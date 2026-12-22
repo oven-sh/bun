@@ -16,5 +16,20 @@ function work(list) {
   return t;
 }
 console.log(work(subjects));
-const names = unseen(["$1", "$2", "input", "$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "multiline"]);
-const p = new Proxy(RegExp, { get: (t, n) => Reflect.get(t, n, t) }); console.log(p.$1, p.lastMatch);
+const names = unseen([
+  "$1",
+  "$2",
+  "input",
+  "$_",
+  "lastMatch",
+  "$&",
+  "lastParen",
+  "$+",
+  "leftContext",
+  "$`",
+  "rightContext",
+  "$'",
+  "multiline",
+]);
+const p = new Proxy(RegExp, { get: (t, n) => Reflect.get(t, n, t) });
+console.log(p.$1, p.lastMatch);

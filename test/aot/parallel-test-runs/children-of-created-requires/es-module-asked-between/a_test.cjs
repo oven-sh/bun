@@ -1,2 +1,5 @@
 const { test } = require("bun:test");
-test("children", () => { globalThis.showsCache = true; require("./piece.cjs"); });
+test("children", () => {
+  globalThis.showsCache = true;
+  require("./piece.cjs");
+});

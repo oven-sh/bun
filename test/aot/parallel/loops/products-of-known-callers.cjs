@@ -8,13 +8,26 @@ function product(a, b, c, m, n, p) {
     }
   return c;
 }
-const show = value => (value === undefined ? "u" : Object.is(value, -0) ? "-0" : typeof value === "number" ? String(value) : Array.isArray(value) ? "[" + Array.from(value, show).join() + ":" + value.length + "]" : String(value));
+const show = value =>
+  value === undefined
+    ? "u"
+    : Object.is(value, -0)
+      ? "-0"
+      : typeof value === "number"
+        ? String(value)
+        : Array.isArray(value)
+          ? "[" + Array.from(value, show).join() + ":" + value.length + "]"
+          : String(value);
 const made = (m, n, f) => Array.from({ length: m }, (_, i) => Array.from({ length: n }, (_, j) => f(i, j)));
 const real = (i, j) => Math.sin(i * 7 + j * 3 + 1);
 const odd = (i, j) => ((i + j) % 5 ? 1e200 * (j + 1) : i === 1 ? NaN : -1e180);
 const whole = (i, j) => ((i * 5 + j * 3) % 7) - 3;
 let size = Number(process.argv[2] || 12);
-const a = made(size, size, real), b = made(size, size, real), c = made(size, size, real), d = made(size, size, odd), e = made(size, size, whole);
+const a = made(size, size, real),
+  b = made(size, size, real),
+  c = made(size, size, real),
+  d = made(size, size, odd),
+  e = made(size, size, whole);
 const work = {
   once: () => product(a, b, c, size, size, size),
   few: () => product(a, b, c, 2, 3, 1),

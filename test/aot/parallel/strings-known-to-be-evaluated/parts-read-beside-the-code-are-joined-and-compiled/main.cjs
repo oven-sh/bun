@@ -24,10 +24,20 @@ for (let round = 0; round < 20; round++) {
   if (round % 6 === 0) console.log(line, kit.measured());
 }
 const second = {};
-new Function("out", texts.slice(0, 2).join("\n") + "\nout.Stack = Stack; out.kinds = [typeof measure, typeof between, typeof report];")(second);
-console.log(second.kinds.join(), second.Stack === kit.Stack, new second.Stack("c").put("4dm").put("x").sum(), kit.measured());
+new Function(
+  "out",
+  texts.slice(0, 2).join("\n") + "\nout.Stack = Stack; out.kinds = [typeof measure, typeof between, typeof report];",
+)(second);
+console.log(
+  second.kinds.join(),
+  second.Stack === kit.Stack,
+  new second.Stack("c").put("4dm").put("x").sum(),
+  kit.measured(),
+);
 const changed = {};
-new Function("out", texts.join("\n").replace("dm: 100", "dm: 1000") + ";out.answer = new Stack('d').put('3dm').sum();")(changed);
+new Function("out", texts.join("\n").replace("dm: 100", "dm: 1000") + ";out.answer = new Stack('d').put('3dm').sum();")(
+  changed,
+);
 console.log(changed.answer, new kit.Stack("e").put("3dm").sum());
 try {
   new Function(texts.join("\n") + "\n}")();

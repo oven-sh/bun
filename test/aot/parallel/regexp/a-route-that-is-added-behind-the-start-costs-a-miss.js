@@ -10,7 +10,11 @@ function match(path) {
   return matcher.test(path);
 }
 setTimeout(() => {
-  console.log(matcher === null, ["/a", "/b/7", "/c", "/d", "/b/x"].map(path => (match(path) ? 1 : 0)).join(""), matcher.source);
+  console.log(
+    matcher === null,
+    ["/a", "/b/7", "/c", "/d", "/b/x"].map(path => (match(path) ? 1 : 0)).join(""),
+    matcher.source,
+  );
 }, 20);
 setTimeout(() => {
   routes.push("/" + "c".repeat(Math.min(1, process.pid)));

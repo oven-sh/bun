@@ -1,4 +1,6 @@
-function id(x) { return x; }
+function id(x) {
+  return x;
+}
 const g = id(globalThis);
 const F = Date.now() > 0 ? g.Function : Math.abs;
 const n = F("return [1, 2, 3].map(x => x * 2).length")();

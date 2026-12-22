@@ -34,5 +34,10 @@ for (let turn = 0; turn < 40; turn++) {
   else await enterLater(desk, async () => amount());
   sizes.push(desk.book.size);
 }
-console.log(heard.length, heard[0], heard[39], sizes.reduce((sum, size) => sum + size, 0));
+console.log(
+  heard.length,
+  heard[0],
+  heard[39],
+  sizes.reduce((sum, size) => sum + size, 0),
+);
 export {};

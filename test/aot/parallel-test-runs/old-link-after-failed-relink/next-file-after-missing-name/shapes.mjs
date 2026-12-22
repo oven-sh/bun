@@ -1,1 +1,2 @@
-export const flat = 2, square = 3;
+export const flat = 2,
+  square = 3;

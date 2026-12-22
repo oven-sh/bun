@@ -10,5 +10,10 @@ function scan(text: string, rows: number, columns: number): number {
   }
   return sum;
 }
-const idle = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
-console.log(scan(idle, Number("0"), Number("4")), scan(read, Number("3"), Number("0")), scan(read, Number("3"), Number("4")));
+const idle = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
+console.log(
+  scan(idle, Number("0"), Number("4")),
+  scan(read, Number("3"), Number("0")),
+  scan(read, Number("3"), Number("4")),
+);

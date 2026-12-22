@@ -1,5 +1,10 @@
 const kinds = {
-  "an accessor under constructor": { get constructor() { console.log("  the accessor is run"); return Object; } },
+  "an accessor under constructor": {
+    get constructor() {
+      console.log("  the accessor is run");
+      return Object;
+    },
+  },
   "a symbol": Symbol("s"),
   "a tag": { [Symbol.toStringTag]: "Tagged" },
   "a literal": {},
@@ -12,7 +17,18 @@ const kinds = {
   "true": true,
   "null": null,
   "undefined": undefined,
-  "a proxy": new Proxy({}, { get() { console.log("  the proxy is asked"); }, getPrototypeOf() { console.log("  the proxy is asked for what is above"); return null; } }),
+  "a proxy": new Proxy(
+    {},
+    {
+      get() {
+        console.log("  the proxy is asked");
+      },
+      getPrototypeOf() {
+        console.log("  the proxy is asked for what is above");
+        return null;
+      },
+    },
+  ),
 };
 for (const name of Object.keys(kinds)) {
   console.log(name);

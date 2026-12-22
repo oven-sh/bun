@@ -10,7 +10,9 @@ class Store {
     this.size = size;
     this.low = banks(3, size, Uint8Array);
     this.high = banks(2, size, Int32Array);
-    for (const list of [this.low, this.high]) for (let bank = 0; bank < list.length; bank++) for (let at = 0; at < size; at++) list[bank][at] = at * (bank + 2) - 9;
+    for (const list of [this.low, this.high])
+      for (let bank = 0; bank < list.length; bank++)
+        for (let at = 0; at < size; at++) list[bank][at] = at * (bank + 2) - 9;
   }
   sum(bank) {
     let sum = 0;
@@ -56,5 +58,11 @@ for (const name of Object.keys(changes)) {
   const one = new Store(12);
   one.sum(0);
   changes[name](one);
-  console.log(name, tried(() => one.sum(0)), tried(() => one.sum(1)), tried(() => one.carry(0, 0)), tried(() => one.carry(1, 1)));
+  console.log(
+    name,
+    tried(() => one.sum(0)),
+    tried(() => one.sum(1)),
+    tried(() => one.carry(0, 0)),
+    tried(() => one.carry(1, 1)),
+  );
 }

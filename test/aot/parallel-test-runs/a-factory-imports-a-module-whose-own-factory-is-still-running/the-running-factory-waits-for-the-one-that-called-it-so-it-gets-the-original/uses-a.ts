@@ -1,1 +1,2 @@
-import { a } from "./a"; export const seen: string = a;
+import { a } from "./a";
+export const seen: string = a;

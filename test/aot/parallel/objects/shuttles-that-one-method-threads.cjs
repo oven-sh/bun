@@ -31,4 +31,12 @@ const first = new Loom("green", 500);
 Reflect.set(first, JSON.parse('"rows"'), JSON.parse("3"));
 first.weave(1);
 const loom = new Loom("blue", 90000).weave(400);
-console.log(first.rows, first.shuttle.left, loom.rows, loom.shuttle.used, loom.shuttle.left, loom.shuttle.side, loom.shuttle.hue);
+console.log(
+  first.rows,
+  first.shuttle.left,
+  loom.rows,
+  loom.shuttle.used,
+  loom.shuttle.left,
+  loom.shuttle.side,
+  loom.shuttle.hue,
+);

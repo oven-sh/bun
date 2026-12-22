@@ -31,16 +31,49 @@ function run(name: string, tried: Tried): void {
 }
 `;
 
-const given = "ends[i], ends[j], ends[j] | 0, ends[i] >>> 0, (ends[i] | 0) * 2097152 + (ends[j] >>> 0), j % 3 ? ends[i] | 0 : undefined, i % 3 ? (j & 1 ? ends[j] * 0.5 : odd[i & 7]) : null, (i + j) % 3 ? i > j : undefined";
+const given =
+  "ends[i], ends[j], ends[j] | 0, ends[i] >>> 0, (ends[i] | 0) * 2097152 + (ends[j] >>> 0), j % 3 ? ends[i] | 0 : undefined, i % 3 ? (j & 1 ? ends[j] * 0.5 : odd[i & 7]) : null, (i + j) % 3 ? i > j : undefined";
 
 export function generate(random: Random): string {
   const below = (limit: number) => random.below(limit);
   const pick = <T>(items: readonly T[]) => random.pick(items);
   const text: string[] = [prelude.replace("ARGUMENTS", given)];
   const count = () => pick(["1", "1", "2", "2", "3", "3", "4", "8", "15", "16", "24", "31", "0"]);
-  const smallInt = () => pick(["1", "2", "3", "4", "5", "7", "8", "10", "16", "255", "256", "-1", "-2", "-8", "65535", "65536"]);
-  const endOfInt = () => pick(["2147483647", "-2147483648", "-2147483647", "2147483646", "1073741824", "-1073741824", "-1", "0", "1", "127", "128", "-128", "-129", "32767", "32768", "1431655765"]);
-  const endOfWide = () => pick(["4294967295", "4294967296", "4294967297", "2147483648", "-2147483649", "-4294967296", "9007199254740991", "-9007199254740991", "4503599627370496", "1099511627776", "281474976710655"]);
+  const smallInt = () =>
+    pick(["1", "2", "3", "4", "5", "7", "8", "10", "16", "255", "256", "-1", "-2", "-8", "65535", "65536"]);
+  const endOfInt = () =>
+    pick([
+      "2147483647",
+      "-2147483648",
+      "-2147483647",
+      "2147483646",
+      "1073741824",
+      "-1073741824",
+      "-1",
+      "0",
+      "1",
+      "127",
+      "128",
+      "-128",
+      "-129",
+      "32767",
+      "32768",
+      "1431655765",
+    ]);
+  const endOfWide = () =>
+    pick([
+      "4294967295",
+      "4294967296",
+      "4294967297",
+      "2147483648",
+      "-2147483649",
+      "-4294967296",
+      "9007199254740991",
+      "-9007199254740991",
+      "4503599627370496",
+      "1099511627776",
+      "281474976710655",
+    ]);
   // Never `l < r`: TypeScript parses `(a) < ((b) > (c) ? d : e)` as a call with type arguments.
   const compared = (l: string, r: string) => {
     const relation = pick(["<", ">", "<=", ">=", "===", "!=="]);
@@ -50,7 +83,12 @@ export function generate(random: Random): string {
   for (let number = 0, functions = random.between(30, 70); number < functions; number++) {
     // A variable of the current shape: `t` once it is declared.
     const more: Record<"I" | "U" | "W" | "D", string[]> = { I: [], U: [], W: [], D: [] };
-    const leaf = (width: "I" | "U" | "W" | "D") => pick([...{ I: ["a", "b", "p"], U: ["u", "v", "q"], W: ["w", "z", "r"], D: ["d", "e", "x"] }[width], ...more[width], ...more[width]]);
+    const leaf = (width: "I" | "U" | "W" | "D") =>
+      pick([
+        ...{ I: ["a", "b", "p"], U: ["u", "v", "q"], W: ["w", "z", "r"], D: ["d", "e", "x"] }[width],
+        ...more[width],
+        ...more[width],
+      ]);
 
     const I = (depth: number): string => {
       if (depth <= 0) return leaf("I");
@@ -128,7 +166,17 @@ export function generate(random: Random): string {
     // In bounds whatever the operators produced: 16 elements to read.
     function index(depth: number): string {
       const [i, u] = [I(Math.max(0, depth)), U(Math.max(0, depth))];
-      return pick([`${i} & 15`, `${u} & 15`, `${u} % 16`, `(${i} << ${pick(["1", "2", "3"])}) & 15`, `((${i} << ${pick(["1", "2", "3"])}) >>> 0) % 16`, `(${i} >>> ${pick(["28", "29", "30"])})`, `(${u} >>> 28)`, `(${W(Math.max(0, depth))} & 15)`, `Math.abs(${i} % 16)`]);
+      return pick([
+        `${i} & 15`,
+        `${u} & 15`,
+        `${u} % 16`,
+        `(${i} << ${pick(["1", "2", "3"])}) & 15`,
+        `((${i} << ${pick(["1", "2", "3"])}) >>> 0) % 16`,
+        `(${i} >>> ${pick(["28", "29", "30"])})`,
+        `(${u} >>> 28)`,
+        `(${W(Math.max(0, depth))} & 15)`,
+        `Math.abs(${i} % 16)`,
+      ]);
     }
     const of = { I, U, W, D };
     const width = () => pick(["I", "I", "U", "U", "W", "W", "D"] as const);
@@ -138,8 +186,10 @@ export function generate(random: Random): string {
 
     let body: string;
     switch (below(22)) {
-      case 0: case 1: body = `return ${any(depth + 1)};`; break; // prettier-ignore
-      case 2: case 3: {
+      case 0:
+      case 1: body = `return ${any(depth + 1)};`; break; // prettier-ignore
+      case 2:
+      case 3: {
         const [first, second] = [width(), below(3) ? undefined : width()];
         body = `let t = ${of[first](depth)};\n  if (${C(depth - 1)}) t = ${of[second ?? first](depth)};\n  `;
         if (!second || second === first) more[first].push("t");
@@ -154,17 +204,68 @@ export function generate(random: Random): string {
         break;
       }
       case 5: {
-        const labels = random.sample(["0", "1", "2", "3", "4", "5", "6", "7", "8", "15", "16", "31", "32", "33", "63", "64", "-1", "-2", "255", "65536", "2147483647", "-2147483648", "1073741824"], random.pick([1, 2, 3, 5, 8, 12]));
+        const labels = random.sample(
+          [
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "15",
+            "16",
+            "31",
+            "32",
+            "33",
+            "63",
+            "64",
+            "-1",
+            "-2",
+            "255",
+            "65536",
+            "2147483647",
+            "-2147483648",
+            "1073741824",
+          ],
+          random.pick([1, 2, 3, 5, 8, 12]),
+        );
         const targets = random.between(1, 3);
         const sharesDefault = below(3) ? -1 : below(targets);
-        body = `switch (${pick([I(depth), `${I(depth)} & ${pick(["7", "63", "255"])}`, U(depth), W(depth - 1), D(0)])}) {\n${Array.from({ length: targets }, (_, target) => `    ${labels.filter((_, at) => at % targets === target).map(each => `case ${each}:`).join(" ")}${target === sharesDefault ? " default:" : ""}\n      return ${any(depth - 1)};`).join("\n")}\n  }\n  return ${any(depth - 1)};`;
+        body = `switch (${pick([I(depth), `${I(depth)} & ${pick(["7", "63", "255"])}`, U(depth), W(depth - 1), D(0)])}) {\n${Array.from(
+          { length: targets },
+          (_, target) =>
+            `    ${labels
+              .filter((_, at) => at % targets === target)
+              .map(each => `case ${each}:`)
+              .join(" ")}${target === sharesDefault ? " default:" : ""}\n      return ${any(depth - 1)};`,
+        ).join("\n")}\n  }\n  return ${any(depth - 1)};`;
         break;
       }
-      case 6: case 7: body = `if (${C(depth)}) return ${any(depth - 1)};\n  ${below(2) ? `if (${C(depth - 1)}) return ${any(depth - 1)};\n  ` : ""}return ${any(depth - 1)};`; break; // prettier-ignore
+      case 6:
+      case 7: body = `if (${C(depth)}) return ${any(depth - 1)};\n  ${below(2) ? `if (${C(depth - 1)}) return ${any(depth - 1)};\n  ` : ""}return ${any(depth - 1)};`; break; // prettier-ignore
       case 8: body = `const t = ${C(depth)};\n  const s = ${C(depth - 1)};\n  ${below(2) ? "tick();\n  " : ""}return (t ? ${pick(["1", I(1)])} : ${pick(["0", I(1)])}) + (s ? 2 : 0) + (t === s ? 4 : 0) + (t && s ? 8 : 0);`; break; // prettier-ignore
       case 9: {
-        const [memory, stored] = pick([["scratch32", any()], ["scratch8", any()], ["scratch16", any()], ["scratch64", any()], ["scratchList", any()], ["scratch32", I(depth)], ["scratch8", U(depth)], ["scratch64", W(depth)]]);
-        const at = () => pick([`${I(depth - 1)} & 7`, `${U(depth - 1)} & 7`, `(${I(0)} << ${pick(["1", "2"])}) & 7`, `${U(0)} >>> 29`, `((${I(0)} << 1) >>> 0) % 8`]);
+        const [memory, stored] = pick([
+          ["scratch32", any()],
+          ["scratch8", any()],
+          ["scratch16", any()],
+          ["scratch64", any()],
+          ["scratchList", any()],
+          ["scratch32", I(depth)],
+          ["scratch8", U(depth)],
+          ["scratch64", W(depth)],
+        ]);
+        const at = () =>
+          pick([
+            `${I(depth - 1)} & 7`,
+            `${U(depth - 1)} & 7`,
+            `(${I(0)} << ${pick(["1", "2"])}) & 7`,
+            `${U(0)} >>> 29`,
+            `((${I(0)} << 1) >>> 0) % 8`,
+          ]);
         body = `${memory}[${at()}] = ${stored};\n  ${below(2) ? `${memory}[${at()}] = ${any(depth - 1)};\n  ` : ""}return ${memory}[${at()}] + ${memory}[${below(8)}];`;
         break;
       }
@@ -176,15 +277,24 @@ export function generate(random: Random): string {
         body += `return ${any()};`;
         break;
       }
-      case 11: case 12: {
-        const [kind, type, make] = pick([["MI", "number | undefined", MI], ["MD", "number | null", MD], ["MB", "boolean | undefined", MB]] as const);
+      case 11:
+      case 12: {
+        const [kind, type, make] = pick([
+          ["MI", "number | undefined", MI],
+          ["MD", "number | null", MD],
+          ["MB", "boolean | undefined", MB],
+        ] as const);
         body = `let t: ${type} = ${make(depth)};\n  let s: ${type} = ${make(depth)};\n  for (let k = 0; k < ${random.between(1, 3)}; k++) {\n    const kept: ${type} = t;\n    t = s;\n    s = kept;\n    ${pick(["tick();", "", `if (${C(0)}) s = ${make(depth - 1)};`])}\n  }\n  `;
         absent[kind].push("t", "s");
         body += `return ${pick([`fold(t) * 31 + fold(s)`, "t", "s", any(), make(1)])};`;
         break;
       }
       case 13: {
-        const [kind, type, make] = pick([["MI", "number | undefined", MI], ["MD", "number | null", MD], ["MB", "boolean | undefined", MB]] as const);
+        const [kind, type, make] = pick([
+          ["MI", "number | undefined", MI],
+          ["MD", "number | null", MD],
+          ["MB", "boolean | undefined", MB],
+        ] as const);
         body = `let t: ${type} = ${make(depth)};\n  if (${C(depth - 1)}) t = ${make(depth)};\n  ${below(2) ? "tick();\n  " : ""}`;
         absent[kind].push("t");
         body += `return ${pick(["t", make(1), any(), `fold(t) + ${I(1)}`])};`;
@@ -193,30 +303,61 @@ export function generate(random: Random): string {
       case 14: {
         // A call on one path only: the other needs no frame.
         const [kept, early] = [any(), any(depth - 1)];
-        body = pick([`if (${C(depth - 1)}) return ${early};\n  const t = ${kept};\n  tick();\n  return t + ${any(depth - 1)};`, `const t = ${kept};\n  if (${C(depth - 1)}) {\n    tick();\n    return t + ${early};\n  }\n  return t;`, `if (${C(0)}) return ${leaf("I")};\n  if (${C(0)}) return ${leaf("D")};\n  tick();\n  return ${kept};`]);
+        body = pick([
+          `if (${C(depth - 1)}) return ${early};\n  const t = ${kept};\n  tick();\n  return t + ${any(depth - 1)};`,
+          `const t = ${kept};\n  if (${C(depth - 1)}) {\n    tick();\n    return t + ${early};\n  }\n  return t;`,
+          `if (${C(0)}) return ${leaf("I")};\n  if (${C(0)}) return ${leaf("D")};\n  tick();\n  return ${kept};`,
+        ]);
         break;
       }
-      case 15: case 16: {
+      case 15:
+      case 16: {
         // The same expression twice: in one block, on both sides of a branch, on both sides of a call.
-        const twice = pick([any(), D(depth), `Math.sqrt(Math.abs(${D(depth - 1)}))`, `Math.floor(${D(depth - 1)})`, `${pick(["i8", "u8", "i16", "u16", "i32", "u32", "f32", "f64", "list"])}[${index(depth - 1)}]`, `Math.imul(${I(depth - 1)}, ${I(0)})`, `((${I(depth - 1)} / ${I(0)}) | 0)`]);
-        body = pick([`return ${twice} + ${twice};`, `const t = ${twice};\n  if (${C(depth - 1)}) return t - ${twice};\n  return t + ${twice} * 3;`, `const t = ${twice};\n  tick();\n  return t * 3 + ${twice};`, `let t = 0;\n  for (let k = 0; k < 3; k++) t += ${twice};\n  return t;`]);
+        const twice = pick([
+          any(),
+          D(depth),
+          `Math.sqrt(Math.abs(${D(depth - 1)}))`,
+          `Math.floor(${D(depth - 1)})`,
+          `${pick(["i8", "u8", "i16", "u16", "i32", "u32", "f32", "f64", "list"])}[${index(depth - 1)}]`,
+          `Math.imul(${I(depth - 1)}, ${I(0)})`,
+          `((${I(depth - 1)} / ${I(0)}) | 0)`,
+        ]);
+        body = pick([
+          `return ${twice} + ${twice};`,
+          `const t = ${twice};\n  if (${C(depth - 1)}) return t - ${twice};\n  return t + ${twice} * 3;`,
+          `const t = ${twice};\n  tick();\n  return t * 3 + ${twice};`,
+          `let t = 0;\n  for (let k = 0; k < 3; k++) t += ${twice};\n  return t;`,
+        ]);
         break;
       }
-      case 17: case 18: {
+      case 17:
+      case 18: {
         // A read, a write that may hit the same element on one path, the read again.
-        const [memory, stored] = pick([["scratch32", I(depth)], ["scratch8", any()], ["scratch16", any()], ["scratch64", any()], ["scratchList", any()]]);
+        const [memory, stored] = pick([
+          ["scratch32", I(depth)],
+          ["scratch8", any()],
+          ["scratch16", any()],
+          ["scratch64", any()],
+          ["scratchList", any()],
+        ]);
         const at = () => pick([`${I(0)} & 7`, `${U(0)} & 7`, `${below(8)}`, `${below(8)}`, `${U(0)} >>> 29`]);
         const [read, write] = [at(), at()];
         body = `const t = ${memory}[${read}];\n  ${pick([`if (${C(depth - 1)}) ${memory}[${write}] = ${stored};`, `${memory}[${write}] = ${stored};`, `if (${C(depth - 1)}) tick();\n  else ${memory}[${write}] = ${stored};`])}\n  return t * 3 + ${memory}[${read}];`;
         break;
       }
-      case 19: case 20: {
+      case 19:
+      case 20: {
         // The same test again, where the first result determines the second.
         const test = C(depth - 1);
         const first = width();
         body = `let t = ${of[first](depth - 1)};\n  if (${test}) t = ${of[first](depth)};\n  ${below(2) ? "tick();\n  " : ""}`;
         more[first].push("t");
-        body += pick([`if (${test}) return ${any()};\n  return ${any()};`, `if (!(${test})) return ${any()};\n  return ${any()};`, `return (${test} ? ${any(depth - 1)} : ${any(depth - 1)}) + (${test} ? 1 : 2);`, `if (${test} && ${C(0)}) return ${any(depth - 1)};\n  if (${test} || ${C(0)}) return ${any(depth - 1)};\n  return t;`]);
+        body += pick([
+          `if (${test}) return ${any()};\n  return ${any()};`,
+          `if (!(${test})) return ${any()};\n  return ${any()};`,
+          `return (${test} ? ${any(depth - 1)} : ${any(depth - 1)}) + (${test} ? 1 : 2);`,
+          `if (${test} && ${C(0)}) return ${any(depth - 1)};\n  if (${test} || ${C(0)}) return ${any(depth - 1)};\n  return t;`,
+        ]);
         break;
       }
       default: {

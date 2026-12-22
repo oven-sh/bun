@@ -1,6 +1,12 @@
 // The buffer that the memory has handed out is detached: the view holds nothing from then on. No code but the engine's own runs between the two reads.
 const show = (value: any): string =>
-  Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : String(value);
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? value + "n"
+      : typeof value === "string"
+        ? JSON.stringify(value)
+        : String(value);
 function sum(view: Int32Array, memory: WebAssembly.Memory, turns: number, when: number): number {
   let total = 0;
   for (let at = 0; at < turns; at++) {
@@ -26,7 +32,10 @@ for (const when of [9, 0, 2]) {
 }
 for (const when of [9, 0, 2]) {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
-  console.log(fill(new Int32Array(memory.buffer), memory, 5, when), new Int32Array(memory.buffer).slice(0, 8).join(" "));
+  console.log(
+    fill(new Int32Array(memory.buffer), memory, 5, when),
+    new Int32Array(memory.buffer).slice(0, 8).join(" "),
+  );
 }
 const memory = new WebAssembly.Memory({ initial: 1, maximum: 4 });
 const view = new Int32Array(memory.buffer);

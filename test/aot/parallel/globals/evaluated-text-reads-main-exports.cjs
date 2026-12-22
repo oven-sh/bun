@@ -7,7 +7,10 @@ delete exports.fetch;
 tell((() => {}) instanceof Function);
 const Evaluator = Function;
 const readMain = new Evaluator("return Object.keys(process.mainModule.exports).join()");
-const store = Evaluator("value", "process.mainModule.exports.held = value; return typeof process.mainModule.exports.later");
+const store = Evaluator(
+  "value",
+  "process.mainModule.exports.held = value; return typeof process.mainModule.exports.later",
+);
 tell(readMain(), store("by text"), exports.held);
 exports.later = () => exports.held;
 tell(readMain(), store(2.5), exports.later());

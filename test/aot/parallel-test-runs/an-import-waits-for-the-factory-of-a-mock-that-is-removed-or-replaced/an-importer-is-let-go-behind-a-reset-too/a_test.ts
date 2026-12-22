@@ -3,9 +3,10 @@ test("what waits, and what is let go", async () => {
   let waits = true;
   const called = Promise.withResolvers<void>();
   vi.doMock("./kept", () => (called.resolve(), new Promise(() => {})));
-  void (import("./user")).finally(() => (waits = false));
+  void import("./user").finally(() => (waits = false));
   await called.promise;
-  vi.resetModules(); vi.doUnmock("./kept");
+  vi.resetModules();
+  vi.doUnmock("./kept");
   console.log("SAID", (await import("./kept")).x);
   await new Promise(resolve => setImmediate(resolve));
   console.log("SAID the first still waits:", waits);

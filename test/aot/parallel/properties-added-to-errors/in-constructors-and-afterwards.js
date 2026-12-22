@@ -1,5 +1,9 @@
-const say = (...values) => console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
-const listed = error => Object.getOwnPropertyNames(error).filter(name => !["stack", "line", "column", "sourceURL", "originalLine", "originalColumn"].includes(name));
+const say = (...values) =>
+  console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
+const listed = error =>
+  Object.getOwnPropertyNames(error).filter(
+    name => !["stack", "line", "column", "sourceURL", "originalLine", "originalColumn"].includes(name),
+  );
 const firstLine = error => String(error.stack).split("\n")[0];
 
 class HttpError extends Error {
@@ -65,10 +69,26 @@ function sloppyAdd(error, value) {
 }
 
 for (let i = 0; i < 40; i++) {
-  const errors = [new HttpError(400 + i * 5, "bad " + i), new NotFound("/" + i), new WithField("f" + i), new WithSetter(i), new WithReadOnly(), withCode("m" + i, "E" + i)];
+  const errors = [
+    new HttpError(400 + i * 5, "bad " + i),
+    new NotFound("/" + i),
+    new WithField("f" + i),
+    new WithSetter(i),
+    new WithReadOnly(),
+    withCode("m" + i, "E" + i),
+  ];
   if (i % 13 === 0)
     for (const error of errors)
-      say(error.constructor.name, error.name, error.message, listed(error), Object.keys(error), Object.keys(error).map(key => error[key]), firstLine(error), String(error));
+      say(
+        error.constructor.name,
+        error.name,
+        error.message,
+        listed(error),
+        Object.keys(error),
+        Object.keys(error).map(key => error[key]),
+        firstLine(error),
+        String(error),
+      );
 }
 
 // The lazy properties, before and after they are made.
@@ -81,7 +101,16 @@ for (let i = 0; i < 40; i++) {
   error.behind = first;
   error.column = 7;
   error.sourceURL = "here";
-  if (i > 35) say(first, Object.keys(error), error.behind, error.column, error.sourceURL, first === 2 ? error.stack : firstLine(error), first === 3 ? error.line : typeof error.line);
+  if (i > 35)
+    say(
+      first,
+      Object.keys(error),
+      error.behind,
+      error.column,
+      error.sourceURL,
+      first === 2 ? error.stack : firstLine(error),
+      first === 3 ? error.line : typeof error.line,
+    );
 }
 
 // Errors that take no more properties.
@@ -105,16 +134,56 @@ for (let i = 0; i < 40; i++) {
 
 // Names that mean something elsewhere, indexes and symbols.
 const symbol = Symbol("mark");
-const names = ["message", "name", "cause", "toString", "constructor", "length", "then", "toJSON", "0", "1", "-1", "01", "code", "__proto__", "errors", "valueOf", symbol];
+const names = [
+  "message",
+  "name",
+  "cause",
+  "toString",
+  "constructor",
+  "length",
+  "then",
+  "toJSON",
+  "0",
+  "1",
+  "-1",
+  "01",
+  "code",
+  "__proto__",
+  "errors",
+  "valueOf",
+  symbol,
+];
 for (const name of names)
   for (let i = 0; i < 12; i++) {
     const error = i % 2 ? new Error() : new TypeError("t");
     error[name] = i;
-    if (i > 9) say(String(name), Object.keys(error), Object.getOwnPropertySymbols(error).length, String(error[name]), Object.getPrototypeOf(error) === (i % 2 ? Error : TypeError).prototype);
+    if (i > 9)
+      say(
+        String(name),
+        Object.keys(error),
+        Object.getOwnPropertySymbols(error).length,
+        String(error[name]),
+        Object.getPrototypeOf(error) === (i % 2 ? Error : TypeError).prototype,
+      );
   }
 
 // All kinds of errors at one site.
-const kinds = [Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError, message => new AggregateError([1], message), message => new DOMException(message, "AbortError"), HttpError, message => Object.assign(new Error(message), { a: 1 }), message => ({ message }), message => [message], message => structuredClone(new Error(message))];
+const kinds = [
+  Error,
+  TypeError,
+  RangeError,
+  SyntaxError,
+  ReferenceError,
+  EvalError,
+  URIError,
+  message => new AggregateError([1], message),
+  message => new DOMException(message, "AbortError"),
+  HttpError,
+  message => Object.assign(new Error(message), { a: 1 }),
+  message => ({ message }),
+  message => [message],
+  message => structuredClone(new Error(message)),
+];
 function make(kind, message) {
   return kind.prototype ? new kind(message) : kind(message);
 }
@@ -123,7 +192,8 @@ for (let round = 0; round < 4; round++)
     const error = make(kind, "k" + index);
     error.kind = index;
     error.round = round;
-    if (round === 3) say(index, Object.keys(error), error.kind, error.round, error instanceof Error, String(error.message));
+    if (round === 3)
+      say(index, Object.keys(error), error.kind, error.round, error instanceof Error, String(error.message));
   });
 
 // A setter that appears on the prototype later.

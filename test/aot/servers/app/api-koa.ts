@@ -2,7 +2,17 @@ import { bodyParser } from "@koa/bodyparser";
 import Router from "@koa/router";
 import Koa from "koa";
 import type { AddressInfo } from "node:net";
-import { ApiError, createTask, findUserByToken, loadTask, loadTaskPage, parseId, type Failure, type NewTask, type User } from "./api-store";
+import {
+  ApiError,
+  createTask,
+  findUserByToken,
+  loadTask,
+  loadTaskPage,
+  parseId,
+  type Failure,
+  type NewTask,
+  type User,
+} from "./api-store";
 
 let served = 0;
 
@@ -58,19 +68,29 @@ router.get("/api/projects/:projectId/tasks/:taskId", authenticate, ctx => {
 });
 
 router.get("/api/projects/:projectId/tasks", authenticate, ctx => {
-  ctx.body = loadTaskPage(ctx.state.user as User, parseId(ctx.params.projectId), text(ctx.query.status), text(ctx.query.limit));
+  ctx.body = loadTaskPage(
+    ctx.state.user as User,
+    parseId(ctx.params.projectId),
+    text(ctx.query.status),
+    text(ctx.query.limit),
+  );
 });
 
-router.post("/api/projects/:projectId/tasks", authenticate, async (ctx, next) => {
-  try {
-    await bodyParser()(ctx, next);
-  } catch (error) {
-    throw error instanceof ApiError ? error : new ApiError(400, "bad body");
-  }
-}, ctx => {
-  ctx.status = 201;
-  ctx.body = createTask(ctx.state.user as User, parseId(ctx.params.projectId), ctx.request.body as NewTask);
-});
+router.post(
+  "/api/projects/:projectId/tasks",
+  authenticate,
+  async (ctx, next) => {
+    try {
+      await bodyParser()(ctx, next);
+    } catch (error) {
+      throw error instanceof ApiError ? error : new ApiError(400, "bad body");
+    }
+  },
+  ctx => {
+    ctx.status = 201;
+    ctx.body = createTask(ctx.state.user as User, parseId(ctx.params.projectId), ctx.request.body as NewTask);
+  },
+);
 
 app.use(assignRequestId).use(setSecurityHeaders).use(answerFailures).use(router.routes());
 

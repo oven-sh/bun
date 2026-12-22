@@ -59,16 +59,73 @@ function resized(x, v, length) {
   x.buffer.resize(length);
   return [x[0], x[7], x.length].join();
 }
-const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
-const values = [0, -0, 1, -1, 255, 256, 300, -129, 65537, 2147483648, 4294967295, -2147483649, 0.5, 1.5, -2.5, 1e300, NaN, Infinity];
+const kinds = [
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+];
+const values = [
+  0,
+  -0,
+  1,
+  -1,
+  255,
+  256,
+  300,
+  -129,
+  65537,
+  2147483648,
+  4294967295,
+  -2147483649,
+  0.5,
+  1.5,
+  -2.5,
+  1e300,
+  NaN,
+  Infinity,
+];
 for (const Kind of kinds) {
   for (const value of values) {
-    const buffer = new ArrayBuffer(128), x = new Kind(buffer, 0, 8), y = new Kind(buffer, x.BYTES_PER_ELEMENT, 8), data = new DataView(buffer);
-    out.push(Kind.name + " " + [stored(x, value, 5), stored(x, value, 1), stored(x, value, 9), aliased(x, x, value), aliased(x, y, value), aliased(y, x, value), viewed(x, data, value), called(x, value)].join(" "));
-    out.push([resized(new Kind(new ArrayBuffer(64, { maxByteLength: 128 })), value, 8), resized(new Kind(new ArrayBuffer(64, { maxByteLength: 128 })), value, 128)].join(" "));
+    const buffer = new ArrayBuffer(128),
+      x = new Kind(buffer, 0, 8),
+      y = new Kind(buffer, x.BYTES_PER_ELEMENT, 8),
+      data = new DataView(buffer);
+    out.push(
+      Kind.name +
+        " " +
+        [
+          stored(x, value, 5),
+          stored(x, value, 1),
+          stored(x, value, 9),
+          aliased(x, x, value),
+          aliased(x, y, value),
+          aliased(y, x, value),
+          viewed(x, data, value),
+          called(x, value),
+        ].join(" "),
+    );
+    out.push(
+      [
+        resized(new Kind(new ArrayBuffer(64, { maxByteLength: 128 })), value, 8),
+        resized(new Kind(new ArrayBuffer(64, { maxByteLength: 128 })), value, 128),
+      ].join(" "),
+    );
   }
 }
-for (const x of [new Int32Array(16), new Uint32Array(16), new Int32Array(13), new Uint32Array(3), new Float64Array(16), new Uint8Array(20)]) {
+for (const x of [
+  new Int32Array(16),
+  new Uint32Array(16),
+  new Int32Array(13),
+  new Uint32Array(3),
+  new Float64Array(16),
+  new Uint8Array(20),
+]) {
   for (let i = 0; i < x.length; i++) x[i] = Math.imul(i + 1, 0x9e3779b9);
   out.push(String(rounds(x, 5 + (x.length & 3))) + " " + Array.from(x).join());
 }

@@ -1,6 +1,9 @@
 // Two strings are made on the way to the handler.
 function spell(text) {
-  let i = 0, sum = 0, seen = "", twice = "";
+  let i = 0,
+    sum = 0,
+    seen = "",
+    twice = "";
   try {
     for (i = 0; i < text.length; i++) {
       seen += text[i];

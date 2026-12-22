@@ -78,7 +78,12 @@ console.log(optional.replace(undefined) === second.value, summarize(optional));
 
 const cleared = new Box<Item | null>(null);
 console.log(cleared.value === null, cleared.get() === null, cleared.value === undefined);
-console.log(cleared.replace(previous) === null, cleared.value === previous, cleared.replace(null) === previous, cleared.get() === null);
+console.log(
+  cleared.replace(previous) === null,
+  cleared.value === previous,
+  cleared.replace(null) === previous,
+  cleared.get() === null,
+);
 
 let total = 0;
 for (let i = 0; i < 1000; i++) {

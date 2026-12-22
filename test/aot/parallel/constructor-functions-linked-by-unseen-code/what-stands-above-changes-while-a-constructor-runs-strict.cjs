@@ -101,19 +101,48 @@ exports.load = function () {
 exports.load();
 
 const changes = {
-  "a setter": (object, name) => Object.defineProperty(Object.getPrototypeOf(object), name, { configurable: true, set(value) { heard.push(`${name}=${value}`); } }),
-  "a setter above": (object, name) => Object.defineProperty(classes.A.Parent.prototype, name, { configurable: true, set(value) { heard.push(`above ${name}=${value}`); } }),
-  "a read-only property": (object, name) => Object.defineProperty(Object.getPrototypeOf(object), name, { configurable: true, value: "above" }),
-  "an accessor without a setter": (object, name) => Object.defineProperty(Object.getPrototypeOf(object), name, { configurable: true, get: () => "above" }),
+  "a setter": (object, name) =>
+    Object.defineProperty(Object.getPrototypeOf(object), name, {
+      configurable: true,
+      set(value) {
+        heard.push(`${name}=${value}`);
+      },
+    }),
+  "a setter above": (object, name) =>
+    Object.defineProperty(classes.A.Parent.prototype, name, {
+      configurable: true,
+      set(value) {
+        heard.push(`above ${name}=${value}`);
+      },
+    }),
+  "a read-only property": (object, name) =>
+    Object.defineProperty(Object.getPrototypeOf(object), name, { configurable: true, value: "above" }),
+  "an accessor without a setter": (object, name) =>
+    Object.defineProperty(Object.getPrototypeOf(object), name, { configurable: true, get: () => "above" }),
   "a plain property": (object, name) => void (Object.getPrototypeOf(object)[name] = "above"),
 };
 const changesOfObject = {
   "not extensible": object => Object.preventExtensions(object),
   "sealed": object => Object.seal(object),
   "frozen": object => Object.freeze(object),
-  "another prototype": object => Object.setPrototypeOf(object, { set third(value) { heard.push(`third=${value}`); }, set fourth(value) { heard.push(`fourth=${value}`); } }),
+  "another prototype": object =>
+    Object.setPrototypeOf(object, {
+      set third(value) {
+        heard.push(`third=${value}`);
+      },
+      set fourth(value) {
+        heard.push(`fourth=${value}`);
+      },
+    }),
   "no prototype": object => Object.setPrototypeOf(object, null),
-  "an own setter": object => Object.defineProperty(object, "third", { configurable: true, enumerable: true, set(value) { heard.push(`own third=${value}`); } }),
+  "an own setter": object =>
+    Object.defineProperty(object, "third", {
+      configurable: true,
+      enumerable: true,
+      set(value) {
+        heard.push(`own third=${value}`);
+      },
+    }),
   "an own read-only property": object => Object.defineProperty(object, "fourth", { enumerable: true, value: "own" }),
 };
 
@@ -134,20 +163,40 @@ for (const name in changes) {
   for (const key of ["second", "third", "fourth", "fifth", "sixth"]) {
     for (const place of [1, 3]) {
       let turns = 0;
-      const number = { valueOf() { if (++turns === 4) changes[name](Object.create(classes.A.Counted.prototype), key); return turns; } };
-      attempt(`Counted: ${name} ${key} at ${place}`, () => (place === 1 ? classes.makeCounted(number, 1) : classes.makeCounted(1, number)));
+      const number = {
+        valueOf() {
+          if (++turns === 4) changes[name](Object.create(classes.A.Counted.prototype), key);
+          return turns;
+        },
+      };
+      attempt(`Counted: ${name} ${key} at ${place}`, () =>
+        place === 1 ? classes.makeCounted(number, 1) : classes.makeCounted(1, number),
+      );
       restore();
     }
   }
   for (const key of ["first", "second", "third", "fourth"]) {
     let turns = 0;
-    const source = { get first() { if (++turns === 4) changes[name](Object.create(classes.A.Read.prototype), key); return turns; }, get third() { return turns; } };
+    const source = {
+      get first() {
+        if (++turns === 4) changes[name](Object.create(classes.A.Read.prototype), key);
+        return turns;
+      },
+      get third() {
+        return turns;
+      },
+    };
     attempt(`Read: ${name} ${key}`, () => classes.makeRead(source));
     restore();
   }
   for (const key of ["total", "second", "third"]) {
     let turns = 0;
-    const text = { toString() { if (++turns === 4) changes[name](Object.create(classes.A.Counter.prototype), key); return `text${turns}`; } };
+    const text = {
+      toString() {
+        if (++turns === 4) changes[name](Object.create(classes.A.Counter.prototype), key);
+        return `text${turns}`;
+      },
+    };
     attempt(`Counter: ${name} ${key}`, () => classes.makeCounter(text));
     restore();
   }
@@ -164,7 +213,13 @@ Object.defineProperty(prototypeOfCounted, "first", {
   configurable: true,
   set(value) {
     heard.push(`first=${value}`);
-    Object.defineProperty(prototypeOfCounted, "third", { configurable: true, set(value) { heard.push(`third=${value}`); Object.freeze(this); } });
+    Object.defineProperty(prototypeOfCounted, "third", {
+      configurable: true,
+      set(value) {
+        heard.push(`third=${value}`);
+        Object.freeze(this);
+      },
+    });
   },
 });
 attempt("Counted: a setter that adds another", () => classes.makeCounted(1, 2));

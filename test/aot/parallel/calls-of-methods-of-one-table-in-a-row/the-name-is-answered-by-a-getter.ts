@@ -1,8 +1,26 @@
 type Sym = { readonly name: unknown; decl: Sym | undefined; flags: number };
 let asked = 0;
 const order: string[] = [];
-function sym(name: unknown, flags: number): Sym { return { get name() { return name; }, decl: undefined, flags }; }
-function counted(name: unknown, flags: number): Sym { return { get name() { asked++; order.push("get " + String(name)); return name; }, decl: undefined, flags }; }
+function sym(name: unknown, flags: number): Sym {
+  return {
+    get name() {
+      return name;
+    },
+    decl: undefined,
+    flags,
+  };
+}
+function counted(name: unknown, flags: number): Sym {
+  return {
+    get name() {
+      asked++;
+      order.push("get " + String(name));
+      return name;
+    },
+    decl: undefined,
+    flags,
+  };
+}
 function add(table: Map<unknown, Sym>, bases: Sym[]): void {
   for (const base of bases) {
     const seen = table.get(base.name);
@@ -13,7 +31,11 @@ function add(table: Map<unknown, Sym>, bases: Sym[]): void {
   }
 }
 (globalThis as any).handed = add;
-function show(table: Map<unknown, Sym>): string { let s = table.size + ":"; for (const [k, v] of table) s += String(k) + "=" + v.flags + ","; return s; }
+function show(table: Map<unknown, Sym>): string {
+  let s = table.size + ":";
+  for (const [k, v] of table) s += String(k) + "=" + v.flags + ",";
+  return s;
+}
 const plain = new Map<unknown, Sym>();
 add(plain, [sym("a", 1), sym("b", 2), sym("c", 3)]);
 console.log("SAID has a " + plain.has("a"));

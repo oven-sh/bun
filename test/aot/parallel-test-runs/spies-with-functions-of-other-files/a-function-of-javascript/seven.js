@@ -1,1 +1,3 @@
-export function giveSeven() { return 7; }
+export function giveSeven() {
+  return 7;
+}

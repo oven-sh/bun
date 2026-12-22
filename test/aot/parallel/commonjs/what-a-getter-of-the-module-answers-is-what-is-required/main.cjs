@@ -14,6 +14,14 @@ function heard(times) {
 }
 console.log(heard(5), heard(0));
 const loud = require("./loud-bell.cjs");
-console.log(loud.early, loud.late, loud.ring(), loud.ring(), loud.rings, require("./loud-bell.cjs") === loud, Object.keys(loud).join());
+console.log(
+  loud.early,
+  loud.late,
+  loud.ring(),
+  loud.ring(),
+  loud.rings,
+  require("./loud-bell.cjs") === loud,
+  Object.keys(loud).join(),
+);
 const descriptor = Object.getOwnPropertyDescriptor(loud, "rings");
 console.log(typeof descriptor.get, descriptor.enumerable);

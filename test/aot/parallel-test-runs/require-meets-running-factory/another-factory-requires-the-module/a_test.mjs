@@ -14,6 +14,10 @@ test("r0", async () => {
   await begun;
   await new Promise(done => setImmediate(done));
   helper.open();
-  const name = load => load.then(module => module.name, error => "threw " + error.name);
+  const name = load =>
+    load.then(
+      module => module.name,
+      error => "threw " + error.name,
+    );
   console.log("SAID r0", await name(first), "|", await name(second), "|", globalThis.bodies ?? "none");
 }, 5000);

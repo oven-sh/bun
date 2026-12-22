@@ -80,7 +80,8 @@ for (let cursor: Cursor | null = top; cursor; cursor = cursor.parent) {
   else if (cursor.line === -2147483646) cursor.line = (cursor.line - 1) | 0;
   else cursor.line = cursor.line ^ 1;
 }
-for (let cursor: Cursor | null = top; cursor; cursor = cursor.parent) console.log(cursor.line, cursor.weight.toFixed(2), Object.is(cursor.line, -0));
+for (let cursor: Cursor | null = top; cursor; cursor = cursor.parent)
+  console.log(cursor.line, cursor.weight.toFixed(2), Object.is(cursor.line, -0));
 console.log(hash);
 
 let span: Span | null = null;
@@ -88,7 +89,8 @@ for (let i = 0; i < 24; i++) {
   span = i % 5 === 4 ? new Wide(at(i), at(i + 3), span, at(i + 1)) : new Span(at(i), at(i + 2), span);
   if (i % 3 === 0) span.move(at(i + 5));
 }
-for (let one: Span | null = span; one; one = one.next) console.log(one.from, one.to, one.length(), one instanceof Wide ? one.depth : "");
+for (let one: Span | null = span; one; one = one.next)
+  console.log(one.from, one.to, one.length(), one instanceof Wide ? one.depth : "");
 
 let early: Early | null = null;
 for (let i = 0; i < 12; i++) early = new Early(at(i), at(i + 1), early);

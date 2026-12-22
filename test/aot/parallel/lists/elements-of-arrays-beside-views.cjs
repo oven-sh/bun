@@ -59,5 +59,6 @@ for (let round = 0; round < 6; round++) {
     out.push([rounds(holders[i]), total(holders[i]), read(readers[i])].join());
   }
 }
-for (const h of holders) out.push(h.constructor.name + " " + Array.from({ length: h.length }, (_, i) => String(h[i])).join());
+for (const h of holders)
+  out.push(h.constructor.name + " " + Array.from({ length: h.length }, (_, i) => String(h[i])).join());
 for (const line of out) console.log(line);

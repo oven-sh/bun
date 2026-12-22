@@ -15,4 +15,10 @@ class Tally {
 const tally = new Tally();
 tally.bytes.set([0, 3, 3, 4, 255, 1]);
 tally.bump(8);
-console.log(tally.at, tally.counts.join(), tally.sums.join(), Object.keys(tally.counts).join(), String((tally.counts as any).undefined));
+console.log(
+  tally.at,
+  tally.counts.join(),
+  tally.sums.join(),
+  Object.keys(tally.counts).join(),
+  String((tally.counts as any).undefined),
+);

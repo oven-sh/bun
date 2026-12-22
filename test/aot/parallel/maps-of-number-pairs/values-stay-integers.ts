@@ -3,8 +3,16 @@ import * as jsc from "bun:jsc";
 const describe: (value: unknown) => string = (jsc as any).describe;
 const kind = (value: unknown) => describe(value).split(":")[0].split(" ")[0];
 const size = process.argv.length + 18;
-const fromLength = new Map<number, number>(Array.from({ length: size }, (_, i) => [(i * 7919) | 0, i] as [number, number]));
-const fractions = new Map<number, number>([[1, 0.5], [2, -0], [3, NaN], [-0, 4], [0.5, 2147483648]]);
+const fromLength = new Map<number, number>(
+  Array.from({ length: size }, (_, i) => [(i * 7919) | 0, i] as [number, number]),
+);
+const fractions = new Map<number, number>([
+  [1, 0.5],
+  [2, -0],
+  [3, NaN],
+  [-0, 4],
+  [0.5, 2147483648],
+]);
 
 function sum(list: number[], map: Map<number, number>): number {
   let total = 0;

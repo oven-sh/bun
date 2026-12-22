@@ -19,7 +19,12 @@ function* records(limit) {
   yield record.list.length;
 }
 console.log([() => records(2)].map(make => make().next().value));
-const ofRecords = { get value() { records.prototype[pick("return")] = override; return 1; } };
+const ofRecords = {
+  get value() {
+    records.prototype[pick("return")] = override;
+    return 1;
+  },
+};
 function walkRecords() {
   for (const value of records(4)) if (ofRecords.value) return value;
 }
@@ -35,7 +40,12 @@ function* spreads(limit) {
   yield kept.length;
 }
 console.log([() => spreads(2)].map(make => make().next().value));
-const ofSpreads = { get value() { spreads.prototype[pick("return")] = override; return 1; } };
+const ofSpreads = {
+  get value() {
+    spreads.prototype[pick("return")] = override;
+    return 1;
+  },
+};
 function walkSpreads() {
   for (const value of spreads(4)) if (ofSpreads.value) return value;
 }

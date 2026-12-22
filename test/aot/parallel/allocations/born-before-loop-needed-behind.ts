@@ -77,7 +77,7 @@ function inEachTurn(limit: number): string {
         break;
       }
     }
-    if (found < 0) keep.push(label), out.push("none " + (keep.at(-1) as typeof label).turn);
+    if (found < 0) (keep.push(label), out.push("none " + (keep.at(-1) as typeof label).turn));
     else out.push(String(found));
   }
   return out.join();
@@ -113,7 +113,19 @@ function labeled(limit: number): unknown {
 }
 
 for (const limit of [0, 2, 8, 9, 100, 900]) {
-  console.log(firstAbove(limit, 7), pairs(limit), sameEachTurn(limit), oneForEachOuterTurn(limit), lastStored(limit), holdsVariable(limit), inEachTurn(limit), behindThrow(limit), labeled(limit), made, keep.length);
+  console.log(
+    firstAbove(limit, 7),
+    pairs(limit),
+    sameEachTurn(limit),
+    oneForEachOuterTurn(limit),
+    lastStored(limit),
+    holdsVariable(limit),
+    inEachTurn(limit),
+    behindThrow(limit),
+    labeled(limit),
+    made,
+    keep.length,
+  );
 }
 
 // The closure that a copied method of lists is handed.

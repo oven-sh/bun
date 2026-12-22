@@ -51,4 +51,9 @@ function firstAbove(generator: any, list: number[], bound: number): any {
   return -1;
 }
 
-for (const bound of [0, 1, 7]) console.log(firstAbove(count(4), [1.5, 2], bound), 1 + firstAbove(count(4), [1, , 3] as number[], bound), firstAbove(count(2), [3], bound) + "s");
+for (const bound of [0, 1, 7])
+  console.log(
+    firstAbove(count(4), [1.5, 2], bound),
+    1 + firstAbove(count(4), [1, , 3] as number[], bound),
+    firstAbove(count(2), [3], bound) + "s",
+  );

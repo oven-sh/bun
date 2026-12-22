@@ -24,7 +24,14 @@ function total(points) {
   for (let i = 0; i < points.length; i++) s = s * 0.5 + sum(points[i]);
   return s;
 }
-for (const points of [doubles(16), integers(16), either(16, 1.5), either(16, 0), either(16, NaN), either(16, Infinity)]) {
+for (const points of [
+  doubles(16),
+  integers(16),
+  either(16, 1.5),
+  either(16, 0),
+  either(16, NaN),
+  either(16, Infinity),
+]) {
   console.log(show(total(points)), points.map(p => p.map(show).join(",")).join(" "));
   points[3][1] = "7";
   points[4][0] = undefined;
@@ -37,5 +44,8 @@ for (const points of [doubles(16), integers(16), either(16, 1.5), either(16, 0),
   points[11][1] = -0;
   points[12][0] += 0.5;
   points[13][0] = 2 ** 40;
-  console.log(show(total(points)), points.map(p => p.length + ":" + Object.keys(p).join("") + ":" + p.map(show).join(",")).join(" "));
+  console.log(
+    show(total(points)),
+    points.map(p => p.length + ":" + Object.keys(p).join("") + ":" + p.map(show).join(",")).join(" "),
+  );
 }

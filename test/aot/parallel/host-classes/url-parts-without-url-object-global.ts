@@ -44,15 +44,167 @@ function partsReadInClosure(text: string) {
 
 let seed = 7;
 const random = () => ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff), seed / 0x7fffffff);
-const pick = <T,>(list: readonly T[]): T => list[Math.floor(random() * list.length)];
-const choose = <T,>(usual: readonly T[], odd: readonly T[]): T => (random() < 0.93 ? pick(usual) : pick(odd));
-const usualHeads = ["http://example.com", "https://example.com", "http://localhost:3000", "http://127.0.0.1:8080", "https://api.example.co.uk", "http://a-b.c:80", "https://x:443"];
-const oddHeads = ["HTTP://example.com", "http:/example.com", "http:example.com", "ftp://example.com", "file:///a", "http://user:word@example.com", "http://EXAMPLE.com", "http://1.2.3", "http://256.1.1.1", "http://01.2.3.4", "http://0x7f.1", "http://a..b", "http://.a", "http://a.", "http://-a.b", "http://xn--a.b", "http://xn--nxasmq6b", "http://[::1]", "http://a_b.c", "http://é.com", "http://", "http://1", "http://a.1", "http://a:65536", "http://a:", "http://a:08", "http://a:8a", " http://a", "http://a b", "about:blank", "", "/only/a/path", "http://a%2eb"];
-const usualPieces = ["/", "/", "/", "a", "b", "users", "42", "%41", "%zz", "+", ";", ":", "@", "~", "!", "$", "&", "(", ")", "*", ",", "=", "-", "_", "a.b"];
-const oddPieces = [".", "..", "/.", "/..", "/./", "/../", "%2e", "/%2e", "/%2E%2e", "/.%2e", " ", "\t", "\n", "\\", "'", "[", "]", "^", "`", "{", "|", "}", "\"", "<", ">", "é", "\u{1F600}", "\ud800"];
-const usualQuery = ["a", "b", "page", "limit", "sort", "=", "=", "&", "&", "1", "20", "new", "?", "/", ":", "@", "a=1", "a=", "=1", "&&", "a=1&a=2", "page=2&limit=10&sort=old"];
-const oddQuery = ["%20", "+", "%", "%zz", "%41", "%61", "%C3%A9", "%ff", "'", "\"", "<", ">", " ", "é", "[", "]", "{", "}", "|", "^", "`", "\\", "\t"];
-const texts: string[] = ["http://example.com/users/7/posts/9?page=2&limit=10&sort=old", "http://example.com", "http://example.com?a=1", "http://example.com#a", "http://example.com/?", "http://example.com/?#", "http://example.com/a?a=1#b?a=2"];
+const pick = <T>(list: readonly T[]): T => list[Math.floor(random() * list.length)];
+const choose = <T>(usual: readonly T[], odd: readonly T[]): T => (random() < 0.93 ? pick(usual) : pick(odd));
+const usualHeads = [
+  "http://example.com",
+  "https://example.com",
+  "http://localhost:3000",
+  "http://127.0.0.1:8080",
+  "https://api.example.co.uk",
+  "http://a-b.c:80",
+  "https://x:443",
+];
+const oddHeads = [
+  "HTTP://example.com",
+  "http:/example.com",
+  "http:example.com",
+  "ftp://example.com",
+  "file:///a",
+  "http://user:word@example.com",
+  "http://EXAMPLE.com",
+  "http://1.2.3",
+  "http://256.1.1.1",
+  "http://01.2.3.4",
+  "http://0x7f.1",
+  "http://a..b",
+  "http://.a",
+  "http://a.",
+  "http://-a.b",
+  "http://xn--a.b",
+  "http://xn--nxasmq6b",
+  "http://[::1]",
+  "http://a_b.c",
+  "http://é.com",
+  "http://",
+  "http://1",
+  "http://a.1",
+  "http://a:65536",
+  "http://a:",
+  "http://a:08",
+  "http://a:8a",
+  " http://a",
+  "http://a b",
+  "about:blank",
+  "",
+  "/only/a/path",
+  "http://a%2eb",
+];
+const usualPieces = [
+  "/",
+  "/",
+  "/",
+  "a",
+  "b",
+  "users",
+  "42",
+  "%41",
+  "%zz",
+  "+",
+  ";",
+  ":",
+  "@",
+  "~",
+  "!",
+  "$",
+  "&",
+  "(",
+  ")",
+  "*",
+  ",",
+  "=",
+  "-",
+  "_",
+  "a.b",
+];
+const oddPieces = [
+  ".",
+  "..",
+  "/.",
+  "/..",
+  "/./",
+  "/../",
+  "%2e",
+  "/%2e",
+  "/%2E%2e",
+  "/.%2e",
+  " ",
+  "\t",
+  "\n",
+  "\\",
+  "'",
+  "[",
+  "]",
+  "^",
+  "`",
+  "{",
+  "|",
+  "}",
+  '"',
+  "<",
+  ">",
+  "é",
+  "\u{1F600}",
+  "\ud800",
+];
+const usualQuery = [
+  "a",
+  "b",
+  "page",
+  "limit",
+  "sort",
+  "=",
+  "=",
+  "&",
+  "&",
+  "1",
+  "20",
+  "new",
+  "?",
+  "/",
+  ":",
+  "@",
+  "a=1",
+  "a=",
+  "=1",
+  "&&",
+  "a=1&a=2",
+  "page=2&limit=10&sort=old",
+];
+const oddQuery = [
+  "%20",
+  "+",
+  "%",
+  "%zz",
+  "%41",
+  "%61",
+  "%C3%A9",
+  "%ff",
+  "'",
+  '"',
+  "<",
+  ">",
+  " ",
+  "é",
+  "[",
+  "]",
+  "{",
+  "}",
+  "|",
+  "^",
+  "`",
+  "\\",
+  "\t",
+];
+const texts: string[] = [
+  "http://example.com/users/7/posts/9?page=2&limit=10&sort=old",
+  "http://example.com",
+  "http://example.com?a=1",
+  "http://example.com#a",
+  "http://example.com/?",
+  "http://example.com/?#",
+  "http://example.com/a?a=1#b?a=2",
+];
 for (let turn = 0; turn < 260; turn++) {
   let text = choose(usualHeads, oddHeads);
   if (random() < 0.95) text += "/";
@@ -68,7 +220,8 @@ for (const text of texts) {
   const shown = JSON.stringify(text);
   say(shown + " pathname", () => pathnameOf(text));
   say(shown + " search", () => searchOf(text));
-  for (const name of ["a", "page", "", "a b", "é", "A"]) say(shown + " get " + JSON.stringify(name), () => [parameterOf(text, name), hasParameter(text, name)]);
+  for (const name of ["a", "page", "", "a b", "é", "A"])
+    say(shown + " get " + JSON.stringify(name), () => [parameterOf(text, name), hasParameter(text, name)]);
   say(shown + " three", () => threeParameters(text));
   say(shown + " parts", () => partsOf(text));
   say(shown + " two names", () => partsThroughTwoNames(text));
@@ -78,8 +231,14 @@ for (const text of texts) {
 const plain = "http://example.com/a/b?a=1&b=2";
 const order: string[] = [];
 say("an input that is not a string", () => new URL({ toString: () => (order.push("text"), plain) } as any).pathname);
-say("a name that is not a string", () => new URL(plain).searchParams.get({ toString: () => (order.push("name"), "b") } as any));
-say("a name that is a number, null, undefined", () => [5, null, undefined].map(name => new URL("http://a/?5=five&null=none&undefined=nothing").searchParams.get(name as any)));
+say("a name that is not a string", () =>
+  new URL(plain).searchParams.get({ toString: () => (order.push("name"), "b") } as any),
+);
+say("a name that is a number, null, undefined", () =>
+  [5, null, undefined].map(name =>
+    new URL("http://a/?5=five&null=none&undefined=nothing").searchParams.get(name as any),
+  ),
+);
 say("a name that throws", () =>
   new URL(plain).searchParams.get({
     toString() {
@@ -107,7 +266,12 @@ say("the error for an invalid input", () => {
   try {
     return new URL("nothing").pathname;
   } catch (error) {
-    return [(error as { code?: string }).code, (error as { input?: string }).input, error instanceof TypeError, Object.keys(error as object)];
+    return [
+      (error as { code?: string }).code,
+      (error as { input?: string }).input,
+      error instanceof TypeError,
+      Object.keys(error as object),
+    ];
   }
 });
 
@@ -152,7 +316,10 @@ say("a missing member", () => {
 });
 say("get without a name, and with two", () => {
   const query = new URL(plain).searchParams;
-  return [(query.get as (...names: string[]) => unknown)("a", "b"), (query.has as (...names: string[]) => unknown)("a", "2")];
+  return [
+    (query.get as (...names: string[]) => unknown)("a", "b"),
+    (query.has as (...names: string[]) => unknown)("a", "2"),
+  ];
 });
 say("get without arguments", () => (new URL(plain).searchParams.get as () => unknown)());
 say("the method is read and called later", () => {

@@ -1,6 +1,10 @@
 import { test, vi } from "bun:test";
 const nextMacrotask = () => new Promise(resolve => setImmediate(resolve));
-const describe = promise => promise.then(it => it.value + ", " + it.call(), error => "rejected with " + error.name);
+const describe = promise =>
+  promise.then(
+    it => it.value + ", " + it.call(),
+    error => "rejected with " + error.name,
+  );
 test("the module fails while a mock is registered over it", async () => {
   let open;
   globalThis.gate = new Promise(resolve => {

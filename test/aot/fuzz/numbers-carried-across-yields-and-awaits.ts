@@ -17,13 +17,13 @@ const locals = ["a", "b", "c", "d", "e", "f"];
 const small = [-1, 0, 1, 2, 3, 5, 7, 9];
 const few = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 100, -1, -2, -7];
 const edges = [
-  255, 256, 32767, 32768, -32768, 65535, 65536, -65536, 2147483647, 2147483646, -2147483648, -2147483647, 1073741824, -1073741824,
-  4294967295, 4294967296, 0.5, -0.5,
+  255, 256, 32767, 32768, -32768, 65535, 65536, -65536, 2147483647, 2147483646, -2147483648, -2147483647, 1073741824,
+  -1073741824, 4294967295, 4294967296, 0.5, -0.5,
 ];
 
 const belowAnEdge = [
-  2147483600, 2147483639, 2147483647, 2147483600, 2147483639, 9007199254740983, 9007199254740991, 9007199254740983, 9007199254740991,
-  -2147483640, -2147483648, 4294967287, 65530, 32760, 250,
+  2147483600, 2147483639, 2147483647, 2147483600, 2147483639, 9007199254740983, 9007199254740991, 9007199254740983,
+  9007199254740991, -2147483640, -2147483648, 4294967287, 65530, 32760, 250,
 ];
 
 export function generate(random: Random, typed: boolean): string {
@@ -38,7 +38,11 @@ export function generate(random: Random, typed: boolean): string {
     const yields = kind !== "async";
     const awaits = kind !== "generator";
     /** How a generator is used. Only a caller that steps it by hand sends numbers in. */
-    const use = random.pick(kind === "generator" ? (["steps", "steps", "two in turn", "for-of", "spread", "pattern"] as const) : (["steps", "for-of"] as const));
+    const use = random.pick(
+      kind === "generator"
+        ? (["steps", "steps", "two in turn", "for-of", "spread", "pattern"] as const)
+        : (["steps", "for-of"] as const),
+    );
     const isSentNumbers = yields && (use === "steps" || use === "two in turn");
     const name = `k${index}`;
     // The counters. The other statements only read them.
@@ -47,7 +51,19 @@ export function generate(random: Random, typed: boolean): string {
     const variable = () => random.pick(free);
     const other = (not: string) => random.pick(free.filter(each => each !== not));
     const ticks = steady.map((v, n) => {
-      const way = random.pick([`${v} += 1`, `${v} += 1`, `${v}++`, `++${v}`, `${v} = 1 + ${v}`, `${v} = ${v} + 1`, `${v} += 3`, `${v} += 7`, `${v} -= 1`, `${v}--`, `${v} += 2`]);
+      const way = random.pick([
+        `${v} += 1`,
+        `${v} += 1`,
+        `${v}++`,
+        `++${v}`,
+        `${v} = 1 + ${v}`,
+        `${v} = ${v} + 1`,
+        `${v} += 3`,
+        `${v} += 7`,
+        `${v} -= 1`,
+        `${v}--`,
+        `${v} += 2`,
+      ]);
       const isCaptured = random.chance(0.6);
       return {
         text: isCaptured ? [`const tick${n} = ()${as("void")} => { ${way}; };`] : [],
@@ -151,7 +167,13 @@ export function generate(random: Random, typed: boolean): string {
     const inner = nested
       ? [
           `for (let i1 = 0; i1 < ${turns()}; i1++) {`,
-          ...random.shuffled([suspension(["i0", "i1"]), ...inside.map(tick => tick.statement), ...statements(["i0", "i1"], random.between(1, 3))]).map(line => "  " + line),
+          ...random
+            .shuffled([
+              suspension(["i0", "i1"]),
+              ...inside.map(tick => tick.statement),
+              ...statements(["i0", "i1"], random.between(1, 3)),
+            ])
+            .map(line => "  " + line),
           "}",
         ]
       : [];
@@ -220,7 +242,10 @@ export function generate(random: Random, typed: boolean): string {
     }[use];
 
     const whole = () => random.pick(random.chance(0.55) ? few : edges);
-    const triples = Array.from({ length: random.between(4, 7) }, () => `(${whole()}, ${whole()}, ${whole()}${yields ? "" : given})`);
+    const triples = Array.from(
+      { length: random.between(4, 7) },
+      () => `(${whole()}, ${whole()}, ${whole()}${yields ? "" : given})`,
+    );
     const called = yields ? `use${index}` : name;
     const results = !awaits
       ? `[${triples.map(triple => called + triple).join(", ")}]`

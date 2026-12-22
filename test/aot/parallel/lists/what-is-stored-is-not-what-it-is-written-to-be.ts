@@ -1,6 +1,14 @@
 type Listener = (...args: unknown[]) => void;
 const show = (x: unknown): string =>
-  typeof x === "function" ? "fn" : Object.is(x, -0) ? "-0" : typeof x === "bigint" ? x + "n" : typeof x === "string" ? JSON.stringify(x) : String(x);
+  typeof x === "function"
+    ? "fn"
+    : Object.is(x, -0)
+      ? "-0"
+      : typeof x === "bigint"
+        ? x + "n"
+        : typeof x === "string"
+          ? JSON.stringify(x)
+          : String(x);
 function all(list: readonly unknown[]): string {
   let text = list.length + ":";
   for (let i = 0; i < list.length; i++) text += (i in list ? show(list[i]) : "hole") + ",";

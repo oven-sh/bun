@@ -1,1 +1,2 @@
-export const round = "module", other = 2;
+export const round = "module",
+  other = 2;

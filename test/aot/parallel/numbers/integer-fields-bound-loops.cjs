@@ -49,7 +49,17 @@ function equals(x, y) {
   return n;
 }
 const digits = () => [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8];
-const show = v => (Array.isArray(v) ? "[" + Array.from({ length: v.length }, (_, k) => (k in v ? show(v[k]) : "hole")).join() + "]" + Object.keys(v).slice(v.length).join() : Object.is(v, -0) ? "-0" : typeof v === "bigint" ? v + "n" : String(v));
+const show = v =>
+  Array.isArray(v)
+    ? "[" +
+      Array.from({ length: v.length }, (_, k) => (k in v ? show(v[k]) : "hole")).join() +
+      "]" +
+      Object.keys(v).slice(v.length).join()
+    : Object.is(v, -0)
+      ? "-0"
+      : typeof v === "bigint"
+        ? v + "n"
+        : String(v);
 const attempt = run => {
   try {
     return show(run());
@@ -58,7 +68,8 @@ const attempt = run => {
   }
 };
 for (let round = 0; round < 60; round++) {
-  const x = new Big(digits(), 4 + (round % 8)), r = new Big([], 0);
+  const x = new Big(digits(), 4 + (round % 8)),
+    r = new Big([], 0);
   x.last();
   sumBelow(x);
   moveBy(x, r);
@@ -67,13 +78,56 @@ for (let round = 0; round < 60; round++) {
   grows(new Big(digits(), 12));
   equals(x, r);
 }
-const counts = [0, 1, 5, 12, 13, -1, 4.5, 5.000000001, -0, NaN, "6", "x", true, null, undefined, { valueOf() { conversions++; return 5; } }, [4], 6n, Symbol("t")];
+const counts = [
+  0,
+  1,
+  5,
+  12,
+  13,
+  -1,
+  4.5,
+  5.000000001,
+  -0,
+  NaN,
+  "6",
+  "x",
+  true,
+  null,
+  undefined,
+  {
+    valueOf() {
+      conversions++;
+      return 5;
+    },
+  },
+  [4],
+  6n,
+  Symbol("t"),
+];
 for (const t of counts) {
   const name = typeof t === "object" && t ? "object" : show(t);
-  const r = new Big([], 0), q = new Big([], 0);
-  console.log(name, attempt(() => sumBelow(new Big(digits(), t))), attempt(() => moveBy(new Big(digits(), t), r)), show(r.array), attempt(() => pairs(new Big(digits(), t), q)), show(q.array), attempt(() => countDown(new Big(digits(), t))), attempt(() => equals(new Big([], t), new Big([], 7))), attempt(() => equals(new Big([], 3), new Big([], t))));
+  const r = new Big([], 0),
+    q = new Big([], 0);
+  console.log(
+    name,
+    attempt(() => sumBelow(new Big(digits(), t))),
+    attempt(() => moveBy(new Big(digits(), t), r)),
+    show(r.array),
+    attempt(() => pairs(new Big(digits(), t), q)),
+    show(q.array),
+    attempt(() => countDown(new Big(digits(), t))),
+    attempt(() => equals(new Big([], t), new Big([], 7))),
+    attempt(() => equals(new Big([], 3), new Big([], t))),
+  );
 }
-console.log(attempt(() => grows(new Big([1, 7, 2, 5, 7, 1], 6))), attempt(() => grows(new Big([5, 5, 5, 5], 2))));
+console.log(
+  attempt(() => grows(new Big([1, 7, 2, 5, 7, 1], 6))),
+  attempt(() => grows(new Big([5, 5, 5, 5], 2))),
+);
 const far = new Big(digits(), 2147483647);
-console.log(attempt(() => equals(far, new Big([], 2147483648))), attempt(() => equals(new Big([], 4294967295), far)), attempt(() => equals(new Big([], -2147483648), new Big([], -2147483649))));
+console.log(
+  attempt(() => equals(far, new Big([], 2147483648))),
+  attempt(() => equals(new Big([], 4294967295), far)),
+  attempt(() => equals(new Big([], -2147483648), new Big([], -2147483649))),
+);
 console.log(conversions);

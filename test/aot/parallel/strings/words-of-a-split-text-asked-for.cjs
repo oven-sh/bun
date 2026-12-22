@@ -36,15 +36,43 @@ for (let round = 0; round < 30; round++) {
   const answer = read("12km 3" + (round % 2 ? "min" : "m") + " 4 h 77xx 9ft 1" + "c".concat(round % 3 ? "m" : "x"));
   if (round % 10 < 2) console.log(round, answer);
 }
-console.log(isUnit("k" + "m"), isUnit("KM"), isUnit(""), isUnit(), placeOf("none", ""), kindOf(""), placeOf("time", "m" + String.fromCharCode(105) + "n"));
-for (const other of [0, null, undefined, NaN, ["m"], { toString: () => "m" }, new String("m"), Symbol.for("m"), 12n, true]) console.log(isUnit(other), placeOf("length", other), kindOf(other));
+console.log(
+  isUnit("k" + "m"),
+  isUnit("KM"),
+  isUnit(""),
+  isUnit(),
+  placeOf("none", ""),
+  kindOf(""),
+  placeOf("time", "m" + String.fromCharCode(105) + "n"),
+);
+for (const other of [
+  0,
+  null,
+  undefined,
+  NaN,
+  ["m"],
+  { toString: () => "m" },
+  new String("m"),
+  Symbol.for("m"),
+  12n,
+  true,
+])
+  console.log(isUnit(other), placeOf("length", other), kindOf(other));
 units.push("li");
 kinds.length[3] = "metre";
 kinds.length.length = 4;
 console.log(isUnit("li"), read("5m 6metre 7km 8li"));
 kinds.time = Object.freeze(["s"]);
 kinds.extra = [NaN, "x"];
-console.log(kindOf("ms"), kindOf("s"), kindOf("x"), kindOf(NaN), [NaN].includes(NaN), kinds.extra.includes(NaN), placeOf("extra", NaN));
+console.log(
+  kindOf("ms"),
+  kindOf("s"),
+  kindOf("x"),
+  kindOf(NaN),
+  [NaN].includes(NaN),
+  kinds.extra.includes(NaN),
+  placeOf("extra", NaN),
+);
 try {
   placeOf("width", "m");
 } catch (error) {

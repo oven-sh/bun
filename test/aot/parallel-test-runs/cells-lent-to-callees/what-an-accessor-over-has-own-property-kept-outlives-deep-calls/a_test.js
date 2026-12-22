@@ -16,7 +16,13 @@ function lend(x) {
   return look({ w: x, h: x + 1 }) + work;
 }
 test("what was kept last is whole", () => {
-  Object.defineProperty(Object.prototype, "hasOwnProperty", { configurable: true, get() { kept = this; return original; } });
+  Object.defineProperty(Object.prototype, "hasOwnProperty", {
+    configurable: true,
+    get() {
+      kept = this;
+      return original;
+    },
+  });
   let total = 0;
   for (let turn = 0; turn < 300; turn++) {
     total += lend(turn);

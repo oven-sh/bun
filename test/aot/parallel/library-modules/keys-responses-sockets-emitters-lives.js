@@ -14,7 +14,11 @@ function word(object, key) {
   return (typeof key === "symbol" ? `@${key.description}` : key) + (flags ? `{${flags}}` : "");
 }
 function list(label, object) {
-  lines.push(`${label}: ${Reflect.ownKeys(object).map(key => word(object, key)).join(" ")}`);
+  lines.push(
+    `${label}: ${Reflect.ownKeys(object)
+      .map(key => word(object, key))
+      .join(" ")}`,
+  );
 }
 function enumerate(label, object) {
   const names = [];
@@ -50,13 +54,23 @@ for (const [label, use] of [
   r.writable = false;
   r.chunkedEncoding = true;
   r.shouldKeepAlive = false;
-  lines.push(`after stores: writable ${r.writable}, chunkedEncoding ${r.chunkedEncoding}, shouldKeepAlive ${r.shouldKeepAlive}`);
+  lines.push(
+    `after stores: writable ${r.writable}, chunkedEncoding ${r.chunkedEncoding}, shouldKeepAlive ${r.shouldKeepAlive}`,
+  );
   list("after stores", r);
 }
 
 for (const [label, make] of [
   ["EventEmitter", options => new events.EventEmitter(options)],
-  ["a subclass with an emit of its own", options => new (class extends events.EventEmitter { emit() { return "of the subclass"; } })(options)],
+  [
+    "a subclass with an emit of its own",
+    options =>
+      new (class extends events.EventEmitter {
+        emit() {
+          return "of the subclass";
+        }
+      })(options),
+  ],
   ["EventEmitterAsyncResource", options => new events.EventEmitterAsyncResource({ name: "n", ...options })],
   ["Readable", options => new stream.Readable(options)],
   ["Writable", options => new stream.Writable(options)],
@@ -81,9 +95,17 @@ for (const [label, make] of [
   list("an emitter that captures rejections", e);
   enumerate("an emitter that captures rejections", e);
   lines.push(`its emit: ${e.emit.name}, the prototype's ${e.emit === events.EventEmitter.prototype.emit}`);
-  e.on("a", () => ({ then() { lines.push("then() of what a listener returned is called"); } }));
+  e.on("a", () => ({
+    then() {
+      lines.push("then() of what a listener returned is called");
+    },
+  }));
   e.emit("a");
-  const sub = new (class extends events.EventEmitter { emit() { return "of the subclass"; } })({ captureRejections: true });
+  const sub = new (class extends events.EventEmitter {
+    emit() {
+      return "of the subclass";
+    }
+  })({ captureRejections: true });
   lines.push(`emit() of a subclass that captures: ${sub.emit("a")}`);
 }
 
@@ -107,8 +129,10 @@ const server = http.createServer((req, res) => {
     if (at === "/end") res.end("hello");
     else if (at === "/empty") res.end();
     else if (at === "/write") (res.write("a"), list(`${at} res after write`, res), res.end());
-    else if (at === "/head") (res.writeHead(200, { "content-length": 2 }), list(`${at} res after writeHead`, res), res.end("ok"));
-    else if (at === "/length") (res.setHeader("content-length", 2), res.write("ok"), list(`${at} res after write`, res), res.end());
+    else if (at === "/head")
+      (res.writeHead(200, { "content-length": 2 }), list(`${at} res after writeHead`, res), res.end("ok"));
+    else if (at === "/length")
+      (res.setHeader("content-length", 2), res.write("ok"), list(`${at} res after write`, res), res.end());
     else if (at === "/callback") (res.write("a", () => {}), list(`${at} res after write`, res), res.end("b", () => {}));
     else if (at === "/flush") (res.flushHeaders(), list(`${at} res after flushHeaders`, res), res.end("b"));
     else res.end("late");
@@ -123,7 +147,20 @@ server.listen(0, "127.0.0.1", () => {
   const port = server.address().port;
   const kept = new http.Agent({ keepAlive: true, maxSockets: 1 });
   const once = new http.Agent({ keepAlive: false });
-  const exchanges = [["/end", kept], ["/end", kept], ["/empty", kept], ["/write", kept], ["/head", kept], ["/length", kept], ["/callback", kept], ["/flush", kept], ["/late", kept], ["/post", kept, "POST"], ["/end", once], ["/late", once]];
+  const exchanges = [
+    ["/end", kept],
+    ["/end", kept],
+    ["/empty", kept],
+    ["/write", kept],
+    ["/head", kept],
+    ["/length", kept],
+    ["/callback", kept],
+    ["/flush", kept],
+    ["/late", kept],
+    ["/post", kept, "POST"],
+    ["/end", once],
+    ["/late", once],
+  ];
   const next = () => {
     const exchange = exchanges.shift();
     if (exchange === undefined) {

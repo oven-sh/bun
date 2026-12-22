@@ -1,13 +1,32 @@
 import { test, vi } from "bun:test";
-const runEventLoop = async count => { for (let i = 0; i < count; i++) await new Promise(done => setImmediate(done)); };
+const runEventLoop = async count => {
+  for (let i = 0; i < count; i++) await new Promise(done => setImmediate(done));
+};
 const describeError = error => "threw " + (/^snapped/.test(error.message) ? error.message : error.constructor.name);
-const tryRequire = name => { try { return String(require(name).label); } catch (error) { return describeError(error); } };
+const tryRequire = name => {
+  try {
+    return String(require(name).label);
+  } catch (error) {
+    return describeError(error);
+  }
+};
 test("failed factory is not recalled", async () => {
-  let openSpoolGate, openBobbinGate, spoolCalls = 0, bobbinCalls = 0;
+  let openSpoolGate,
+    openBobbinGate,
+    spoolCalls = 0,
+    bobbinCalls = 0;
   const spoolGate = new Promise(done => (openSpoolGate = done));
   const bobbinGate = new Promise(done => (openBobbinGate = done));
-  vi.doMock("./spool.mjs", async () => { spoolCalls++; await spoolGate; throw new Error("snapped at first"); });
-  vi.doMock("./bobbin.mjs", async () => { bobbinCalls++; await bobbinGate; return { thread: "wound" }; });
+  vi.doMock("./spool.mjs", async () => {
+    spoolCalls++;
+    await spoolGate;
+    throw new Error("snapped at first");
+  });
+  vi.doMock("./bobbin.mjs", async () => {
+    bobbinCalls++;
+    await bobbinGate;
+    return { thread: "wound" };
+  });
   console.log("the first:", tryRequire("./loom.mjs"));
   openSpoolGate();
   await runEventLoop(5);

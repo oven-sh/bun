@@ -1,12 +1,19 @@
-function* counted() { yield 1; yield 2; }
+function* counted() {
+  yield 1;
+  yield 2;
+}
 const inherited = Object.getPrototypeOf(counted.prototype);
 function members() {
   Object.assign({}, inherited);
-  return Reflect.ownKeys(inherited).map(key => String(key)).join();
+  return Reflect.ownKeys(inherited)
+    .map(key => String(key))
+    .join();
 }
 
 class Own {
-  static *steps() { yield 1; }
+  static *steps() {
+    yield 1;
+  }
 }
 
 // A generator with a next of its own reads no other.

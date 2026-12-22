@@ -1,4 +1,8 @@
-const tools = { load() { return 9; } };
+const tools = {
+  load() {
+    return 9;
+  },
+};
 const holder = {};
 Object.defineProperty(holder, "part", { get: tools.load });
 let told = "";

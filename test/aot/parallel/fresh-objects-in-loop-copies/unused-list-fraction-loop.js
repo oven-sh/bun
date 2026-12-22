@@ -2,14 +2,12 @@
 function fill(values) {
   const spare = [];
   const list = [];
-  for (const value of values)
-    list.push(value);
+  for (const value of values) list.push(value);
   const doubled = [];
   let last = -1;
   const n = list.length + 0.5;
   for (let i = n - 1; i >= 0; i--) {
-    if (list[i] === last)
-      last = list[i];
+    if (list[i] === last) last = list[i];
     doubled[i * 2] = list[i] + 1;
   }
   return spare.length + "/" + last + "/" + doubled.length;

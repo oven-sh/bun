@@ -1,1 +1,2 @@
-import "./helper.mjs"; export const mark = 2;
+import "./helper.mjs";
+export const mark = 2;

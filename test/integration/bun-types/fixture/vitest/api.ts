@@ -112,7 +112,11 @@ const service = {
   typed("1", 2);
 
   const annotated = vi.fn<(id: string) => Promise<number>>();
-  annotated.mockResolvedValue(1).mockResolvedValueOnce(2).mockRejectedValue(new Error("no")).mockRejectedValueOnce("no");
+  annotated
+    .mockResolvedValue(1)
+    .mockResolvedValueOnce(2)
+    .mockRejectedValue(new Error("no"))
+    .mockRejectedValueOnce("no");
   expectTypeOf(annotated("a")).resolves.toBeNumber();
   // @ts-expect-error
   annotated.mockResolvedValue("1");
@@ -137,7 +141,15 @@ const service = {
   bare.mockImplementation(() => {});
   const instance: MockInstance<typeof service.load> = vi.spyOn(service, "load");
   instance.mockResolvedValue(1);
-  const getter = vi.spyOn({ get size() { return 1; } }, "size", "get");
+  const getter = vi.spyOn(
+    {
+      get size() {
+        return 1;
+      },
+    },
+    "size",
+    "get",
+  );
   getter.mockReturnValue(2);
   const setter = vi.spyOn({ set size(_: number) {} }, "size", "set");
   setter.mockImplementation(value => assertType<number>(value));

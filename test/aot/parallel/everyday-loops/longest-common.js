@@ -10,7 +10,7 @@ function common(a, b) {
     }
   }
   const out = [];
-  for (let i = a.length, k = b.length; i && k; ) {
+  for (let i = a.length, k = b.length; i && k;) {
     if (a[i - 1] === b[k - 1]) out.unshift(a[(k--, --i)]);
     else if (table[i - 1][k] >= table[i][k - 1]) i--;
     else k--;

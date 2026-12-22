@@ -49,7 +49,9 @@ function markRegExpState(): void {
 }
 
 function hasMarkedRegExpState(): boolean {
-  return Reflect.apply(lastInput, RegExp, []) === markOfNoMatch && Reflect.apply(lastMatch, RegExp, []) === markOfNoMatch;
+  return (
+    Reflect.apply(lastInput, RegExp, []) === markOfNoMatch && Reflect.apply(lastMatch, RegExp, []) === markOfNoMatch
+  );
 }
 
 function withoutRecording<T>(log: Log, action: () => T): T {
@@ -110,7 +112,9 @@ async function stepIterator(log: Log, iterator: unknown, next: Function): Promis
 
 // Only code of an operand shows that something runs later, and only a job or a task can run it.
 async function waitForTasks(sets: readonly OperandSet[], delay: number): Promise<void> {
-  const hasCode = sets.some(set => [set.receiver, ...set.arguments].some(candidate => candidate.kind === "Instrumented"));
+  const hasCode = sets.some(set =>
+    [set.receiver, ...set.arguments].some(candidate => candidate.kind === "Instrumented"),
+  );
   if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
   else if (hasCode) await new Promise(resolve => setImmediate(resolve));
   else for (let turn = 0; turn < 4; turn++) await undefined;
@@ -143,7 +147,8 @@ function saveMember({ mode, key }: Invocation, realm: Realm, receiver: unknown):
     // A store reaches what native code keeps beside the property, and a definition that changes an attribute does not: the engine goes on calling what was last stored to Error.prepareStackTrace.
     return () => {
       Reflect.set(receiver, key, descriptor.value);
-      if (!Bun.deepEquals(Reflect.getOwnPropertyDescriptor(receiver, key), descriptor, true)) Reflect.defineProperty(receiver, key, descriptor);
+      if (!Bun.deepEquals(Reflect.getOwnPropertyDescriptor(receiver, key), descriptor, true))
+        Reflect.defineProperty(receiver, key, descriptor);
     };
   }
   if (!descriptor) return () => Reflect.deleteProperty(receiver, key);
@@ -157,7 +162,8 @@ function saveMember({ mode, key }: Invocation, realm: Realm, receiver: unknown):
 
 // There is one such value at a time.
 const isHeldByCandidate = ({ prepare, release }: Candidate) => prepare !== undefined || release !== undefined;
-const isMadeAhead = ({ receiver, arguments: candidates }: OperandSet) => isHeldByCandidate(receiver) || candidates.some(isHeldByCandidate);
+const isMadeAhead = ({ receiver, arguments: candidates }: OperandSet) =>
+  isHeldByCandidate(receiver) || candidates.some(isHeldByCandidate);
 
 type Begun = Omit<Run, "after" | "repeated" | "yielded"> & { restoreMember: (() => void) | undefined };
 
@@ -191,10 +197,17 @@ function end(invocation: Invocation, begun: Begun, options: RunOptions): Run | P
   const result = completion.kind === "Returned" ? completion.value : undefined;
   log.isStepping = true;
   const next = nextMethodOf(log, result);
-  return next ? stepIterator(log, result, next).then(yielded => finish(invocation, begun, yielded, options)) : finish(invocation, begun, nothingYielded, options);
+  return next
+    ? stepIterator(log, result, next).then(yielded => finish(invocation, begun, yielded, options))
+    : finish(invocation, begun, nothingYielded, options);
 }
 
-function finish(invocation: Invocation, { restoreMember, ...begun }: Begun, yielded: unknown[], { leavesOperandsAsMade }: RunOptions): Run {
+function finish(
+  invocation: Invocation,
+  { restoreMember, ...begun }: Begun,
+  yielded: unknown[],
+  { leavesOperandsAsMade }: RunOptions,
+): Run {
   const { set, log, receiver, args, completion, before } = begun;
   const result = completion.kind === "Returned" ? completion.value : undefined;
   log.isRecording = false;
@@ -241,6 +254,11 @@ export async function runSets(
   return runs;
 }
 
-export async function runSet(realm: Realm, invocation: Invocation, set: OperandSet, options: RunOptions = {}): Promise<Run | undefined> {
+export async function runSet(
+  realm: Realm,
+  invocation: Invocation,
+  set: OperandSet,
+  options: RunOptions = {},
+): Promise<Run | undefined> {
   return (await runSets(realm, invocation, [set], options))[0];
 }

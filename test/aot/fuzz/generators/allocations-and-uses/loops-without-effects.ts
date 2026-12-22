@@ -89,14 +89,33 @@ const turns: Record<string, string> = {
  * A context may write the iteration number as a literal, which TypeScript does not let a block compare with another
  * literal.
  */
-const named = (stretch: Stretch): Stretch => ({ ...stretch, body: turn => `const now: number = ${turn}; ${stretch.body("now")}` });
+const named = (stretch: Stretch): Stretch => ({
+  ...stretch,
+  body: turn => `const now: number = ${turn}; ${stretch.body("now")}`,
+});
 
 export const oneIn = 400;
 
-const fewPlaces = ["once", "often", "loop", "twoLoops", "loopWithContinue", "handler", "handlerInALoop", "loopUnderAHandler", "cleanup", "copiedIntoALoop", "inAClosure", "aroundAYield", "aroundAnAwait", "moduleLoop"];
+const fewPlaces = [
+  "once",
+  "often",
+  "loop",
+  "twoLoops",
+  "loopWithContinue",
+  "handler",
+  "handlerInALoop",
+  "loopUnderAHandler",
+  "cleanup",
+  "copiedIntoALoop",
+  "inAClosure",
+  "aroundAYield",
+  "aroundAnAwait",
+  "moduleLoop",
+];
 
 export function programs(isTyped?: boolean) {
-  const everywhere: Stretch[] = [], inFewPlaces: Stretch[] = [];
+  const everywhere: Stretch[] = [],
+    inFewPlaces: Stretch[] = [];
   let nth = 0;
   for (const counter in counters)
     for (const bound in bounds)
@@ -106,10 +125,15 @@ export function programs(isTyped?: boolean) {
         (nth++ % 9 ? inFewPlaces : everywhere).push({
           name: `${counter}-${bound}-${turnName}`,
           beside: beside + "let far = 3;\n",
-          before: seed => `const list = [${seed}, 5, 6]; const box = { size: 3 }; const text = "abc"; let total = 0; const readers: (() => number)[] = [];`,
-          body: turn => `${counters[counter].replaceAll("B", () => bounds[bound](turn)).replace("T", () => turns[turnName])} ${turnName === "readsAheadOfTheDeclaration" ? "let late = 1; say(late);" : ""}`,
+          before: seed =>
+            `const list = [${seed}, 5, 6]; const box = { size: 3 }; const text = "abc"; let total = 0; const readers: (() => number)[] = [];`,
+          body: turn =>
+            `${counters[counter].replaceAll("B", () => bounds[bound](turn)).replace("T", () => turns[turnName])} ${turnName === "readsAheadOfTheDeclaration" ? "let late = 1; say(late);" : ""}`,
           after: `total + ":" + readers.map(each => each()).join("")`,
         });
       }
-  return alsoWithTypesErased([...inEveryPlace(everywhere.map(named), isTyped), ...inEveryPlace(inFewPlaces.map(named), isTyped, fewPlaces)], isTyped);
+  return alsoWithTypesErased(
+    [...inEveryPlace(everywhere.map(named), isTyped), ...inEveryPlace(inFewPlaces.map(named), isTyped, fewPlaces)],
+    isTyped,
+  );
 }

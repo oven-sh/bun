@@ -7,7 +7,9 @@ class Own extends Array {
 const items = [1, 2, 3, 4];
 function show(list) {
   const [head, ...rest] = list;
-  return head + "|" + rest.map(value => value + 1) + "|" + list.length + "|" + list.slice(1).join() + list.slice(1).mark;
+  return (
+    head + "|" + rest.map(value => value + 1) + "|" + list.length + "|" + list.slice(1).join() + list.slice(1).mark
+  );
 }
 for (let round = 0; round < 5; round++) {
   console.log(show(items), items.indexOf(undefined), items.includes(undefined));

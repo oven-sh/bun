@@ -15,6 +15,9 @@ function edit(regex: RegExp) {
   };
   return editor;
 }
-const second = edit(/^headAndtail$/).replace("head", "patternBuilt").replace("tail", "ByReplacing").get();
+const second = edit(/^headAndtail$/)
+  .replace("head", "patternBuilt")
+  .replace("tail", "ByReplacing")
+  .get();
 console.log(first.test(source + "12"), first.test(source), first.source, first.flags);
 console.log(second.test("PATTERNBUILTANDBYREPLACING"), second.test("x"), second.source, second.flags);

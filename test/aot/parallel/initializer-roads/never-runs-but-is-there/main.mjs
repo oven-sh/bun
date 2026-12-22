@@ -3,5 +3,12 @@
 import { read } from "./m.mjs";
 import { cfg } from "./cfg.mjs";
 import * as ns from "./cfg.mjs";
-if (globalThis.neverSet) { cfg.name = "second"; cfg.nested.n = 2; }
-try { console.log(read().title, read().deep); } catch (e) { console.log(e.name + ": " + e.message); }
+if (globalThis.neverSet) {
+  cfg.name = "second";
+  cfg.nested.n = 2;
+}
+try {
+  console.log(read().title, read().deep);
+} catch (e) {
+  console.log(e.name + ": " + e.message);
+}

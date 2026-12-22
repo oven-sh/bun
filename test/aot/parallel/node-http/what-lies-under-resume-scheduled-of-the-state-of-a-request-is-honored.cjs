@@ -10,7 +10,8 @@ const deeds = {
   "a getter in between": (state, note) => between(state, { configurable: true, get: note }),
   "a value in between": state => between(state, { configurable: true, writable: true, value: true }),
   "an own getter": (state, note) => Object.defineProperty(state, "resumeScheduled", { configurable: true, get: note }),
-  "an own value": state => Object.defineProperty(state, "resumeScheduled", { configurable: true, writable: true, value: true }),
+  "an own value": state =>
+    Object.defineProperty(state, "resumeScheduled", { configurable: true, writable: true, value: true }),
 };
 const names = Object.keys(deeds);
 let name = "";

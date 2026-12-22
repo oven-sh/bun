@@ -1,7 +1,13 @@
 import { test, vi } from "bun:test";
-const heard = load => load.then(it => "got " + (it.width ?? it.seen), error => error.message);
+const heard = load =>
+  load.then(
+    it => "got " + (it.width ?? it.seen),
+    error => error.message,
+  );
 // Runs the event loop that many times: jobs, unhandled rejections and immediates run each time, and no clock decides.
-const spinEventLoop = async (count = 20) => { while (count-- > 0) await new Promise(done => setImmediate(done)); };
+const spinEventLoop = async (count = 20) => {
+  while (count-- > 0) await new Promise(done => setImmediate(done));
+};
 test("a", async () => {
   globalThis.holdsFactories = true;
   const held = heard(import("./lamp.mjs"));

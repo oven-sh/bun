@@ -19,9 +19,18 @@ const makers = [
   i => Object.assign(["x", "y"], { valueOf: () => i + 1 }),
   i => Object.assign(["x", "y"], { [Symbol.toPrimitive]: hint => hint + i }),
   i => Object.assign(["x", "y"], { join: () => "joined" + i }),
-  i => class List extends Array { toString() { return "heir" + i + this.length; } }.of(1, 2),
+  i =>
+    class List extends Array {
+      toString() {
+        return "heir" + i + this.length;
+      }
+    }.of(1, 2),
   i => Object.setPrototypeOf(["p", "q"], { toString: () => "proto" + i }),
-  i => { const list = ["c"]; list.push(list, i); return list; },
+  i => {
+    const list = ["c"];
+    list.push(list, i);
+    return list;
+  },
   () => [Symbol("s")],
   i => ["日" + i, "b"],
   () => [10n ** 20n, -0, NaN],
@@ -38,7 +47,12 @@ const uses = [
   list => ({ toString: () => (log.push("o"), "O") }) + list,
   list => Symbol("q") + list,
   list => 5n + list,
-  list => { let text = "s"; text += list; text += list; return text; },
+  list => {
+    let text = "s";
+    text += list;
+    text += list;
+    return text;
+  },
   list => `${list}`,
   list => String(list),
   list => list.join(),

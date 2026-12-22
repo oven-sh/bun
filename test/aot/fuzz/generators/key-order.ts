@@ -19,7 +19,10 @@ export function program(seed: number): { file: string; text: string } {
     const fields = required.map(f => ` ${f}: number;`).join("") + optional.map(f => ` ${f}?: number;`).join("");
     if (kind === "type") lines.push(`type T${t} = {${fields} };`);
     else if (kind === "interface") lines.push(`interface T${t} {${fields} }`);
-    else lines.push(`class T${t} {${required.map((f, i) => ` ${f} = ${i + 1};`).join("")}${optional.map(f => ` ${f}?: number;`).join("")} }`);
+    else
+      lines.push(
+        `class T${t} {${required.map((f, i) => ` ${f} = ${i + 1};`).join("")}${optional.map(f => ` ${f}?: number;`).join("")} }`,
+      );
     return { kind, required, optional };
   });
   let n = 0;
@@ -43,7 +46,9 @@ export function program(seed: number): { file: string; text: string } {
       n++;
       const walk = [...head, ...Array.from({ length: upTo(1, 7) }, step)].join(" ");
       const made = kind === "class" ? `new T${t}()` : `{${required.map((f, i) => ` ${f}: ${i + 1}`).join(",")} }`;
-      lines.push(`function w${n}(): object { const o: T${t} = ${made}; ${walk} return o; } say(${JSON.stringify(`T${t} ${kind} | walk ${n} | ${walk}`)}, w${n});`);
+      lines.push(
+        `function w${n}(): object { const o: T${t} = ${made}; ${walk} return o; } say(${JSON.stringify(`T${t} ${kind} | walk ${n} | ${walk}`)}, w${n});`,
+      );
     }
   }
   return { file: "main.ts", text: lines.join("\n") + "\n" };

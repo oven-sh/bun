@@ -13,14 +13,24 @@ function run(label) {
   }
 }
 for (let round = 0; round < 4; round++) run("plain" + round);
-Object.defineProperty(proto, "alpha", { set(value) { log.push("setter alpha " + value); }, configurable: true });
+Object.defineProperty(proto, "alpha", {
+  set(value) {
+    log.push("setter alpha " + value);
+  },
+  configurable: true,
+});
 for (let round = 0; round < 3; round++) run("setter" + round);
 delete proto.alpha;
 for (let round = 0; round < 3; round++) run("deleted" + round);
 Object.defineProperty(above, "beta", { value: 7, writable: false, configurable: true });
 for (let round = 0; round < 3; round++) run("readonly" + round);
 delete above.beta;
-Object.defineProperty(above, "beta", { set(value) { log.push("setter beta " + value); }, configurable: true });
+Object.defineProperty(above, "beta", {
+  set(value) {
+    log.push("setter beta " + value);
+  },
+  configurable: true,
+});
 for (let round = 0; round < 3; round++) run("above" + round);
 delete above.beta;
 for (let round = 0; round < 3; round++) run("end" + round);

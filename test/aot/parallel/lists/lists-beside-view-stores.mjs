@@ -30,7 +30,11 @@ function* summed(array) {
   yield sum;
   yield output.join();
 }
-console.log([...summed(Array.from(JSON.parse("[]")))].join(), [...summed(Array.from(JSON.parse('[1,2.5,"x"]')))].join(), [0, ...summed(Array.from(JSON.parse("[4]"))), 1].length);
+console.log(
+  [...summed(Array.from(JSON.parse("[]")))].join(),
+  [...summed(Array.from(JSON.parse('[1,2.5,"x"]')))].join(),
+  [0, ...summed(Array.from(JSON.parse("[4]"))), 1].length,
+);
 
 function views(bytes) {
   const list = [1, 2, 3];

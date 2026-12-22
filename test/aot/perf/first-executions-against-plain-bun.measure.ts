@@ -22,7 +22,12 @@ const withSteadyCollections = {
   BUN_JSC_useConcurrentGC: "0",
   BUN_JSC_numberOfGCMarkers: "1",
 };
-const skipped = isDebug || isASAN ? "a debug or ASAN build counts other instructions" : !isLinux ? "instructions are counted on Linux" : undefined;
+const skipped =
+  isDebug || isASAN
+    ? "a debug or ASAN build counts other instructions"
+    : !isLinux
+      ? "instructions are counted on Linux"
+      : undefined;
 if (skipped) console.error(`SKIPPED: test/aot/perf/first-executions-against-plain-bun.measure.ts: ${skipped}`);
 
 describe.skipIf(!!skipped)("compile/aot/perf/first-executions-against-plain-bun", () => {
@@ -34,7 +39,13 @@ describe.skipIf(!!skipped)("compile/aot/perf/first-executions-against-plain-bun"
     const folder = join(root, `${[yardstick, ...rows].indexOf(row)}-${count}`);
     const entry = writeProgram(folder, row, count, { marks: false });
     const executable = join(folder, "main");
-    built(await spawned([bunExe(), "build", "--compile", "--aot", ...withoutDebugInformation(), entry, "--outfile", executable], folder, bunEnv));
+    built(
+      await spawned(
+        [bunExe(), "build", "--compile", "--aot", ...withoutDebugInformation(), entry, "--outfile", executable],
+        folder,
+        bunEnv,
+      ),
+    );
     const compiled = await measureCommand(folder, [executable], 300_000, env);
     const plain = await measureCommand(folder, [bunExe(), "run", entry], 300_000, env);
     expect(compiled.stdout).toBe(plain.stdout);
@@ -47,7 +58,13 @@ describe.skipIf(!!skipped)("compile/aot/perf/first-executions-against-plain-bun"
     if (!price) {
       price = slot(async () => {
         const [few, many] = [await countsOf(row, items), await countsOf(row, 2 * items)];
-        if (few.compiled === undefined || few.plain === undefined || many.compiled === undefined || many.plain === undefined) return undefined;
+        if (
+          few.compiled === undefined ||
+          few.plain === undefined ||
+          many.compiled === undefined ||
+          many.plain === undefined
+        )
+          return undefined;
         return { compiled: (many.compiled - few.compiled) / items, plain: (many.plain - few.plain) / items };
       });
       prices.set(row, price);
@@ -64,7 +81,12 @@ describe.skipIf(!!skipped)("compile/aot/perf/first-executions-against-plain-bun"
         const less = pushes(row) ? push : { compiled: 0, plain: 0 };
         const [compiled, plain] = [Math.round(now.compiled - less.compiled), Math.round(now.plain - less.plain)];
         console.error(`FIRST EXECUTIONS AGAINST PLAIN BUN ${row.name}\t${compiled}\t| plain\t${plain}`);
-        expect({ row: row.name, compiled, plain, isDearer: compiled > plain }).toEqual({ row: row.name, compiled, plain, isDearer: false });
+        expect({ row: row.name, compiled, plain, isDearer: compiled > plain }).toEqual({
+          row: row.name,
+          compiled,
+          plain,
+          isDearer: false,
+        });
       },
       900_000,
     );

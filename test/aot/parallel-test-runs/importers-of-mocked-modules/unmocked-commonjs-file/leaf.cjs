@@ -1,1 +1,5 @@
-module.exports = { fire() { return "real"; } };
+module.exports = {
+  fire() {
+    return "real";
+  },
+};

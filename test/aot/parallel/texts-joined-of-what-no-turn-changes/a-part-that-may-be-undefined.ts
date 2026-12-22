@@ -6,5 +6,6 @@ function find(among: string[], names: string[], at: number): number {
   }
   return found;
 }
-const among: string[] = JSON.parse('["x!","undefined!","y!"]'), names: string[] = JSON.parse('["y","x"]');
+const among: string[] = JSON.parse('["x!","undefined!","y!"]'),
+  names: string[] = JSON.parse('["y","x"]');
 console.log(find(among, names, Number("0")), find(among, names, Number("1")), find(among, names, Number("5")));

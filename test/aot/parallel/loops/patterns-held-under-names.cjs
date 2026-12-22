@@ -2,7 +2,8 @@
 
 // Loops match by patterns that properties hold. Some hold another pattern on the way, or an object that only looks like one.
 const lines = [];
-for (let i = 0; i < 40; i++) lines.push(i % 5 === 3 ? "- item " + i : i % 3 ? "key" + i + ": value " + i * 7 : "## head " + i);
+for (let i = 0; i < 40; i++)
+  lines.push(i % 5 === 3 ? "- item " + i : i % 3 ? "key" + i + ": value " + i * 7 : "## head " + i);
 lines.push("kéy: vălue", "", ("key: " + lines[1]).slice(2), "key9: ".concat(lines[4], lines[7]));
 
 class Patterns {
@@ -70,7 +71,10 @@ function items(change) {
 console.log(pairs(), items());
 const lexer = new Lexer();
 console.log(lexer.words(), lexer.spaces(), lexer.steps());
-console.log(new Lexer(/(\d)(\d)?/).words(), new Lexer({ exec: line => (line.length % 2 ? null : [line, line.length]) }).words());
+console.log(
+  new Lexer(/(\d)(\d)?/).words(),
+  new Lexer({ exec: line => (line.length % 2 ? null : [line, line.length]) }).words(),
+);
 
 const { pair, head } = Patterns;
 Patterns.pair = /^(k)/;

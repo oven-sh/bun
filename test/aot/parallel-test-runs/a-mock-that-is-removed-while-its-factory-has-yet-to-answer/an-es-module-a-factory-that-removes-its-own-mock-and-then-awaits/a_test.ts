@@ -9,7 +9,9 @@ test("the import that called the factory waits for it", async () => {
     heard.push("factory ends");
     return { x: "mock" };
   });
-  const loading = import("./kept").then(kept => { heard.push("import has " + kept.x); });
+  const loading = import("./kept").then(kept => {
+    heard.push("import has " + kept.x);
+  });
   for (let turn = 0; turn < 50; turn++) await 0;
   heard.push("gate opens");
   gate.resolve();

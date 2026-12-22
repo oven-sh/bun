@@ -7,7 +7,11 @@ function make(turn) {
   Object.defineProperty(made, "inner", { value: { depth: turn & 1 }, configurable: true });
   return made;
 }
-function use(made) { return made.count * 2 + made.ratio + made.label.length + made.inner.depth; }
-let said = 0; for (let turn = 0; turn < 2000; turn++) said += use(make(turn));
-const last = make(5); last.label = "longer";
+function use(made) {
+  return made.count * 2 + made.ratio + made.label.length + made.inner.depth;
+}
+let said = 0;
+for (let turn = 0; turn < 2000; turn++) said += use(make(turn));
+const last = make(5);
+last.label = "longer";
 console.log(said, use(last), Object.keys(last).join(), JSON.stringify(last));

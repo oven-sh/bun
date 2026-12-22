@@ -1,4 +1,6 @@
-async function load(item) { return item * 2; }
+async function load(item) {
+  return item * 2;
+}
 async function run(lists) {
   let total = 0;
   for (const list of lists) {

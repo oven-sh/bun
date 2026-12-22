@@ -11,8 +11,12 @@ function attempt(action) {
   }
 }
 Object.defineProperty(globalThis, "fixed", { value: "fixed", writable: false, enumerable: true, configurable: false });
-function read() { return fixed; }
-function store(value) { fixed = value; }
+function read() {
+  return fixed;
+}
+function store(value) {
+  fixed = value;
+}
 attempt(read);
 attempt(read);
 attempt(() => store("replaced"));

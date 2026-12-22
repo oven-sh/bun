@@ -1,7 +1,15 @@
 // `Int32Array` is what the checker infers. The place holds a view of uint8.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -21,19 +29,38 @@ function taken<T>(value: unknown): T {
 class Pair {
   first = 1;
   second = 2;
-  sum() { return this.first + this.second; }
+  sum() {
+    return this.first + this.second;
+  }
 }
 class Turned {
   second = "two";
   first = "one";
-  sum() { return this.second + this.first; }
+  sum() {
+    return this.second + this.first;
+  }
 }
 class Words extends Int32Array {
-  get length() { return 2; }
+  get length() {
+    return 2;
+  }
 }
 const held = taken<Int32Array>(Uint8Array.from([10, 200, 30, 40, 50, 60]));
-function use0(): unknown { let total = 0; for (let at = 0; at < 5; at++) total = (Math.imul(total, 31) + (held[at]! >>> 1)) | 0; return total; }
-function use1(): unknown { return held.length; }
-function use2(): unknown { let text = ""; for (let at = 0; at < held.length; at++) text += show(held[at]) + " "; return text; }
-function use3(): unknown { held[1] = 7.5; return held[1]; }
+function use0(): unknown {
+  let total = 0;
+  for (let at = 0; at < 5; at++) total = (Math.imul(total, 31) + (held[at]! >>> 1)) | 0;
+  return total;
+}
+function use1(): unknown {
+  return held.length;
+}
+function use2(): unknown {
+  let text = "";
+  for (let at = 0; at < held.length; at++) text += show(held[at]) + " ";
+  return text;
+}
+function use3(): unknown {
+  held[1] = 7.5;
+  return held[1];
+}
 for (let round = 0; round < 3; round++) console.log(attempt(use0), attempt(use1), attempt(use2), attempt(use3));

@@ -2,7 +2,7 @@
 import http from "node:http";
 let calls = 0;
 const server = http.createServer((req, res) => res.end("ok"));
-server.on("connection", (socket) => {
+server.on("connection", socket => {
   const original = socket._unrefTimer;
   socket._unrefTimer = function () {
     calls++;

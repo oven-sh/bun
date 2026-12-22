@@ -47,7 +47,7 @@ attempt("new", () => new CString(at));
 attempt("bound", () => new (CString.bind(null))(at));
 attempt("Reflect.construct", () => Reflect.construct(CString, [at]));
 attempt("Reflect.construct for another new.target", () => Reflect.construct(CString, [at], Base));
-attempt("a proxy", () => new (new Proxy(CString, {}))(at));
+attempt("a proxy", () => new new Proxy(CString, {})(at));
 attempt("handed down", () => ((C, address) => new C(address))(CString, at));
 // The address is good for as long as the bytes are held.
 console.log("the bytes", bytes.join());

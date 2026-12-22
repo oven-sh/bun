@@ -14,7 +14,8 @@ function settle(line, most) {
 }
 function show(line) {
   let text = String(line.length) + ":";
-  for (let place = 0; place < line.length; place++) text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
+  for (let place = 0; place < line.length; place++)
+    text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
   return text;
 }
 function usual(count, step) {

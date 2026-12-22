@@ -208,12 +208,7 @@ const stageOfFrontEnd: Record<string, StageName> = {
 };
 // Outside the stages: Bun's start and the script that asks for the build, what sets the build up, the engine as a whole, whose own lines count it, and what follows it.
 // The number of the whole command holds them all.
-const outsideStagesOfFrontEnd = new Set([
-  "before the build",
-  "in front of Load",
-  "the engine",
-  "behind the engine",
-]);
+const outsideStagesOfFrontEnd = new Set(["before the build", "in front of Load", "the engine", "behind the engine"]);
 // Facts prints two kinds of line, both inside the border of Plan. By the whole label.
 // These count all threads. They follow one another on the calling thread and overlap nothing, so they are what is counted.
 const stageOfFactsStep: Record<string, StageName> = {

@@ -31,13 +31,13 @@ function descend(depth, turns, f) {
     }
     return sum + work;
   }
-  const below = descend(depth - 1, turns, (x) => f(x) + depth);
+  const below = descend(depth - 1, turns, x => f(x) + depth);
   return below + 1;
 }
 function maker(depth, turns, k) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
-  const got = descend(depth, turns, (x) => x * k);
+  const got = descend(depth, turns, x => x * k);
   return got + work;
 }
 console.log(maker(64, N, 3), scratch.length);

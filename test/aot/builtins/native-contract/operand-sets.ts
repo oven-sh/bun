@@ -189,17 +189,27 @@ export const realObjects: Candidate[] = [
 ];
 
 function kindOfRealObject({ name }: Candidate): string {
-  const family = everyFamily().find(({ scouts, others }) => scouts.some(other => other.name === name) || others.some(other => other.name === name));
+  const family = everyFamily().find(
+    ({ scouts, others }) => scouts.some(other => other.name === name) || others.some(other => other.name === name),
+  );
   if (family) return family.name;
   if (name.startsWith("iterator:")) return "iterators";
   if (name === "instance:class") return "ordinary objects";
   return name.endsWith(":Array") ? "Array" : "views";
 }
 
-export const otherReceivers = ["object:proxy", "object:primitives", "callback:object", "function:class", "primitive:undefined"].map(findCandidate);
+export const otherReceivers = [
+  "object:proxy",
+  "object:primitives",
+  "callback:object",
+  "function:class",
+  "primitive:undefined",
+].map(findCandidate);
 
 export function kindsFor(usesDescriptors: boolean): Candidate[] {
-  return usesDescriptors ? combinedKinds.map(kind => (kind.name === "primitive:1" ? descriptorCandidate : kind)) : combinedKinds;
+  return usesDescriptors
+    ? combinedKinds.map(kind => (kind.name === "primitive:1" ? descriptorCandidate : kind))
+    : combinedKinds;
 }
 
 // By what native code can take them for. The plain objects come first.
@@ -213,8 +223,14 @@ const readingTraps = new Set(["get", "has", "getOwnPropertyDescriptor"]);
 // The names that were looked for in argument `position`, under "" for the argument itself and under a name for what that name held.
 export function collectNamesRead({ log }: Run, position: number, names: NamesRead): void {
   for (const { trap, key, origin } of log.events) {
-    if (!readingTraps.has(trap) || typeof key !== "string" || namesOfProtocols.has(key) || origin.operand !== position) continue;
-    const holder = origin.kind === "Operand" ? "" : origin.kind === "Content" && origin.depth === 1 && typeof origin.key === "string" ? origin.key : undefined;
+    if (!readingTraps.has(trap) || typeof key !== "string" || namesOfProtocols.has(key) || origin.operand !== position)
+      continue;
+    const holder =
+      origin.kind === "Operand"
+        ? ""
+        : origin.kind === "Content" && origin.depth === 1 && typeof origin.key === "string"
+          ? origin.key
+          : undefined;
     if (holder === undefined) continue;
     let known = names.get(holder);
     if (!known) names.set(holder, (known = new Set()));
@@ -229,7 +245,10 @@ const fillers: Filler[] = [
   { name: "numbers", create: () => 1 },
   { name: "true", create: () => true },
   { name: "false", create: () => false },
-  { name: "functions", create: (log, operand, key) => createCallback(log, contentOrigin(operand, "Property", key), () => undefined) },
+  {
+    name: "functions",
+    create: (log, operand, key) => createCallback(log, contentOrigin(operand, "Property", key), () => undefined),
+  },
   { name: "objects", create: () => ({ a: 1 }) },
   { name: "arrays", create: () => ["a", "b"] },
   { name: "buffers", create: () => Buffer.alloc(16) },
@@ -248,11 +267,14 @@ export function optionBags(names: NamesRead): Candidate[] {
   const top = names.get("");
   if (!top || top.size === 0) return [];
   const nestedHolders = [...names.keys()].filter(holder => holder !== "");
-  const bags = fillers.map(filler => realObject(`bag:${filler.name}`, (log, operand) => fill(log, operand, top, filler)));
+  const bags = fillers.map(filler =>
+    realObject(`bag:${filler.name}`, (log, operand) => fill(log, operand, top, filler)),
+  );
   bags.push(
     realObject("bag:recording", (log, operand) => {
       const bag: Record<string, unknown> = {};
-      for (const name of [...top].slice(0, maxNames)) bag[name] = log.track({}, contentOrigin(operand, "Property", name));
+      for (const name of [...top].slice(0, maxNames))
+        bag[name] = log.track({}, contentOrigin(operand, "Property", name));
       return bag;
     }),
   );
@@ -270,7 +292,10 @@ export function optionBags(names: NamesRead): Candidate[] {
 }
 
 const candidatesByName = new Map(
-  [...realObjects, ...pathCandidates, ...ownerCandidates, ...networkCandidates].map(candidate => [candidate.name, candidate]),
+  [...realObjects, ...pathCandidates, ...ownerCandidates, ...networkCandidates].map(candidate => [
+    candidate.name,
+    candidate,
+  ]),
 );
 
 function candidateNamed(name: string): Candidate {
@@ -289,21 +314,70 @@ const writtenSets: [RegExp, string[][]][] = [
       ["descriptor", "filled:DataView", "primitive:0", "primitive:3", "primitive:0"],
     ],
   ],
-  [/%NodeJSFS%\.prototype\.readCb$/, [["callback:undefined", "descriptor", "large:Buffer", "primitive:0", "primitive:3", "primitive:0"]]],
-  [/%NodeJSFS%\.prototype\.readv(Sync)?$/, [["descriptor", "buffers:Array", "primitive:0"], ["descriptor", "buffers:Array"]]],
+  [
+    /%NodeJSFS%\.prototype\.readCb$/,
+    [["callback:undefined", "descriptor", "large:Buffer", "primitive:0", "primitive:3", "primitive:0"]],
+  ],
+  [
+    /%NodeJSFS%\.prototype\.readv(Sync)?$/,
+    [
+      ["descriptor", "buffers:Array", "primitive:0"],
+      ["descriptor", "buffers:Array"],
+    ],
+  ],
   [/%NodeJSFS%\.prototype\.readvCb$/, [["callback:undefined", "descriptor", "buffers:Array", "primitive:0"]]],
   [
     /%Native(Zlib|Brotli|Zstd)%\.prototype\.write(Sync)?$/,
     [["primitive:0", "filled:Buffer", "primitive:0", "primitive:8", "large:Buffer", "primitive:0", "primitive:256"]],
   ],
-  [/%NativeZlib%\.prototype\.init$/, [["primitive:16", "primitive:3", "primitive:8", "primitive:0", "filled:Uint32Array", "callback:undefined", "primitive:undefined"]]],
-  [/%NodeJSFS%\.prototype\.writev(Sync)?$/, [["descriptor", "buffers:Array", "primitive:0"], ["descriptor", "buffers:Array"]]],
+  [
+    /%NativeZlib%\.prototype\.init$/,
+    [
+      [
+        "primitive:16",
+        "primitive:3",
+        "primitive:8",
+        "primitive:0",
+        "filled:Uint32Array",
+        "callback:undefined",
+        "primitive:undefined",
+      ],
+    ],
+  ],
+  [
+    /%NodeJSFS%\.prototype\.writev(Sync)?$/,
+    [
+      ["descriptor", "buffers:Array", "primitive:0"],
+      ["descriptor", "buffers:Array"],
+    ],
+  ],
   [/%NodeJSFS%\.prototype\.writevCb$/, [["callback:undefined", "descriptor", "buffers:Array", "primitive:0"]]],
-  [/%NodeJSFS%\.prototype\.(access|unlink|rm|realpath|realpathNative|statfs)Sync$/, [["path:file"], ["path:file:Buffer"]]],
-  [/%NodeJSFS%\.prototype\.l?chmodSync$/, [["path:file", "primitive:1"], ["path:file:Buffer", "primitive:1"]]],
-  [/%NodeJSFS%\.prototype\.l?chownSync$/, [["path:file", "owner:user", "owner:group"], ["path:file:Buffer", "owner:user", "owner:group"]]],
+  [
+    /%NodeJSFS%\.prototype\.(access|unlink|rm|realpath|realpathNative|statfs)Sync$/,
+    [["path:file"], ["path:file:Buffer"]],
+  ],
+  [
+    /%NodeJSFS%\.prototype\.l?chmodSync$/,
+    [
+      ["path:file", "primitive:1"],
+      ["path:file:Buffer", "primitive:1"],
+    ],
+  ],
+  [
+    /%NodeJSFS%\.prototype\.l?chownSync$/,
+    [
+      ["path:file", "owner:user", "owner:group"],
+      ["path:file:Buffer", "owner:user", "owner:group"],
+    ],
+  ],
   [/%NodeJSFS%\.prototype\.fchownSync$/, [["descriptor", "owner:user", "owner:group"]]],
-  [/%NodeJSFS%\.prototype\.(copyFile|cp|link)Sync$/, [["path:file", "path:free"], ["path:file:Buffer", "path:free:Buffer"]]],
+  [
+    /%NodeJSFS%\.prototype\.(copyFile|cp|link)Sync$/,
+    [
+      ["path:file", "path:free"],
+      ["path:file:Buffer", "path:free:Buffer"],
+    ],
+  ],
   [/%NodeJSFS%\.prototype\.lutimesSync$/, [["path:file", "primitive:1", "primitive:1"]]],
   [/%NodeJSFS%\.prototype\.readdirSync$/, [["path:folder"], ["path:folder:Buffer"]]],
   [/%NodeJSFS%\.prototype\.readlinkSync$/, [["path:link"], ["path:link:Buffer"]]],
@@ -312,15 +386,30 @@ const writtenSets: [RegExp, string[][]][] = [
   [/%BlockList%\.prototype\.addAddress$/, [["host:SocketAddress"]]],
   [/%BlockList%\.prototype\.addRange$/, [["host:SocketAddress", "host:SocketAddress"]]],
   [/%BlockList%\.prototype\.addSubnet$/, [["host:SocketAddress", "primitive:8"]]],
-  [/%UDPSocket%\.prototype\.send$/, [["filled:Buffer", "port:discard", "address:loopback"], ['primitive:"a"', "port:discard", "address:loopback"]]],
+  [
+    /%UDPSocket%\.prototype\.send$/,
+    [
+      ["filled:Buffer", "port:discard", "address:loopback"],
+      ['primitive:"a"', "port:discard", "address:loopback"],
+    ],
+  ],
   [/%UDPSocket%\.prototype\.(add|drop)Membership$/, [["address:multicast"], ["address:multicast", "address:loopback"]]],
   [/%UDPSocket%\.prototype\.(add|drop)SourceSpecificMembership$/, [["address:loopback", "address:multicast"]]],
   [/%(TCPSocket|TLSSocket|Listener)%\.prototype\.reload$/, [["socket:handlers"]]],
-  [/%TLSSocket%\.prototype\.exportKeyingMaterial$/, [["primitive:16", "text:label"], ["primitive:16", "text:label", "filled:Buffer"]]],
+  [
+    /%TLSSocket%\.prototype\.exportKeyingMaterial$/,
+    [
+      ["primitive:16", "text:label"],
+      ["primitive:16", "text:label", "filled:Buffer"],
+    ],
+  ],
   [/%TLSSocket%\.prototype\.setVerifyMode$/, [["primitive:true", "primitive:false"]]],
   [/%TLSSocket%\.prototype\.getPeerCertificate$/, [["primitive:true"], ["primitive:false"]]],
   [/%UDPSocket%\.prototype\.sendMany$/, [["buffers:Array"], ["mixed:Array"]]],
-  [/%(TCP|TLS)Socket%\.prototype\.(write|end)$/, [["large:Buffer", "primitive:0", "primitive:8"], ["large:Uint8Array"]]],
+  [
+    /%(TCP|TLS)Socket%\.prototype\.(write|end)$/,
+    [["large:Buffer", "primitive:0", "primitive:8"], ["large:Uint8Array"]],
+  ],
 ];
 
 export function setsAsWritten(path: string, receiver: Candidate, argumentCount: number): OperandSet[] {
@@ -328,7 +417,10 @@ export function setsAsWritten(path: string, receiver: Candidate, argumentCount: 
   return writtenSets.flatMap(([pattern, vectors]) =>
     pattern.test(path)
       ? vectors.map(vector =>
-          createSet(receiver, [...vector.map(candidateNamed), ...Array<Candidate>(Math.max(argumentCount - vector.length, 0)).fill(notPassed)]),
+          createSet(receiver, [
+            ...vector.map(candidateNamed),
+            ...Array<Candidate>(Math.max(argumentCount - vector.length, 0)).fill(notPassed),
+          ]),
         )
       : [],
   );

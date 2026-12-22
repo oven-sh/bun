@@ -9,8 +9,8 @@ vi.mock("./m1.js", importOriginal => importOriginal().then(own => ({ ...own, dee
 const said = [];
 let kept = {};
 const held = {};
-const one = (it) => (typeof it === "function" ? ":" + it() : typeof it === "object" ? "{}" : String(it));
-const seen = (ns) =>
+const one = it => (typeof it === "function" ? ":" + it() : typeof it === "object" ? "{}" : String(it));
+const seen = ns =>
   Object.keys(ns)
     .map(key => key[0] + one(ns[key]))
     .join("");

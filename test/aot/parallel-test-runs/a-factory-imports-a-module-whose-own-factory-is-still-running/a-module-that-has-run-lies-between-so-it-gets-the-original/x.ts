@@ -1,1 +1,2 @@
-import "./first"; export const x: number = 1;
+import "./first";
+export const x: number = 1;

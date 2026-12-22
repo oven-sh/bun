@@ -12,7 +12,13 @@ function listen(spring) {
 }
 class Spring extends Readable {
   _read() {}
-  get [name]() { seen.push("read"); return kept; }
-  set [name](value) { seen.push("stored"); kept = value; }
+  get [name]() {
+    seen.push("read");
+    return kept;
+  }
+  set [name](value) {
+    seen.push("stored");
+    kept = value;
+  }
 }
 console.log(listen(new Spring()), listen(new Spring()), seen.length > 0);

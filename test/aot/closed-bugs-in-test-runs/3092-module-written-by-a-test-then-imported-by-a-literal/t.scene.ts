@@ -2,7 +2,20 @@ import { test } from "bun:test";
 import { writeFileSync, rmSync, mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-const tryIt = async (label: string, ask: () => unknown) => { try { console.log("SAID", label, await ask()); } catch (error) { console.log("SAID", label, "THROWS", String((error as Error).message).split("'")[0].trim()); } };
+const tryIt = async (label: string, ask: () => unknown) => {
+  try {
+    console.log("SAID", label, await ask());
+  } catch (error) {
+    console.log(
+      "SAID",
+      label,
+      "THROWS",
+      String((error as Error).message)
+        .split("'")[0]
+        .trim(),
+    );
+  }
+};
 test("t", async () => {
   const here = import.meta.dirname;
   writeFileSync(join(here, "beside.mjs"), "export const said = 1;\n");
@@ -22,6 +35,8 @@ test("t", async () => {
   // @ts-ignore
   await tryIt("a literal relative specifier:", async () => (await import("./literal.mjs")).said);
   await tryIt("still missing, import():", async () => (await import(join(here, "never.mjs"))).said);
-  for (const name of ["beside.mjs", "beside.cjs", "unfolded.mjs", "literal.mjs"]) rmSync(join(here, name), { force: true });
-  rmSync(join(here, "sub"), { recursive: true, force: true }); rmSync(temp, { recursive: true, force: true });
+  for (const name of ["beside.mjs", "beside.cjs", "unfolded.mjs", "literal.mjs"])
+    rmSync(join(here, name), { force: true });
+  rmSync(join(here, "sub"), { recursive: true, force: true });
+  rmSync(temp, { recursive: true, force: true });
 });

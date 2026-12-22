@@ -12,6 +12,14 @@ const wanted = { "node:zlib": 1, ["node:dgram"]: 2, "fs/promises": 3, "node:stre
 const listed = Object.keys(wanted);
 const looped = [];
 for (const name in { "node:tty": true, "node:readline/promises": true }) looped.push(name);
-console.log(listed.concat(looped).map(name => name + " " + ask(load, name)).join("\n"));
+console.log(
+  listed
+    .concat(looped)
+    .map(name => name + " " + ask(load, name))
+    .join("\n"),
+);
 console.log(ask(name => process.getBuiltinModule(name), listed[0]));
-console.log(typeof load(listed[0]).gzipSync, load(listed[0]).gunzipSync(load(listed[0]).gzipSync("made up")).toString());
+console.log(
+  typeof load(listed[0]).gzipSync,
+  load(listed[0]).gunzipSync(load(listed[0]).gzipSync("made up")).toString(),
+);

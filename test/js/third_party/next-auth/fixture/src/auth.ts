@@ -37,7 +37,7 @@ export const authConfig: NextAuthConfig = {
       name: "Credentials",
       credentials: {
         email: { label: "Email", type: "email" },
-        password: { label: "Password", type: "password" }
+        password: { label: "Password", type: "password" },
       },
       async authorize(credentials) {
         // This is a demo authentication - in a real app you would validate against a database
@@ -48,12 +48,12 @@ export const authConfig: NextAuthConfig = {
             name: "Demo User",
           };
         }
-        
+
         return null;
-      }
-    })
+      },
+    }),
   ],
-  
+
   session: {
     strategy: "jwt",
   },

@@ -1,15 +1,27 @@
 const kept = [];
-const keeper = { each(job) { kept.push(job); return 0; } };
-const caller = { each(job) { return job(); } };
-const buses = JSON.parse("[1,0]").map((n) => (n ? keeper : caller));
+const keeper = {
+  each(job) {
+    kept.push(job);
+    return 0;
+  },
+};
+const caller = {
+  each(job) {
+    return job();
+  },
+};
+const buses = JSON.parse("[1,0]").map(n => (n ? keeper : caller));
 function make(start, wants) {
   let total = start;
-  function add() { total++; }
+  function add() {
+    total++;
+  }
   add();
   if (wants) return () => total;
 }
 function once(receiver, n) {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   const got = receiver.each(make(n | 0, true));
   return got + work;
 }

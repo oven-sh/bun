@@ -14,7 +14,8 @@ for (const i of [2147483645, 2147483647, 2147483648, -2147483648, -2147483649]) 
 function run(lift, last) {
   const opened = [];
   for (;;) {
-    if (lift.floor === null || lift.floor === undefined || !(lift.floor <= last)) return `${opened.join()} ${lift.floor}`;
+    if (lift.floor === null || lift.floor === undefined || !(lift.floor <= last))
+      return `${opened.join()} ${lift.floor}`;
     const door = doors.get(lift.floor++);
     if (door !== undefined) {
       opened.push(door.number);
@@ -34,7 +35,20 @@ function runBack(lift, first) {
 const lifts = [new Lift(0), { floor: 0 }, { name: "a", floor: 0 }, { floor: 0, name: "b" }];
 globalThis.lifts = lifts;
 for (const lift of lifts) {
-  for (const [first, last] of [[0, 90], [0, 300], [-5, 12], [0.5, 12], [2147483640, 2147483655], [2147483647, 2147483650], [-2147483652, -2147483640], [9007199254740990, 9007199254740992 - 2], [NaN, 4], ["7", 20], [null, 4], [undefined, 4]]) {
+  for (const [first, last] of [
+    [0, 90],
+    [0, 300],
+    [-5, 12],
+    [0.5, 12],
+    [2147483640, 2147483655],
+    [2147483647, 2147483650],
+    [-2147483652, -2147483640],
+    [9007199254740990, 9007199254740992 - 2],
+    [NaN, 4],
+    ["7", 20],
+    [null, 4],
+    [undefined, 4],
+  ]) {
     lift.floor = first;
     const forward = run(lift, last);
     lift.floor = first;

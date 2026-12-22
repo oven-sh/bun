@@ -11,6 +11,9 @@ setTimeout(async () => {
   console.log(self[word(["m", "ap"])].call([1, 2], x => x + 1).join());
   console.log(self[word(["ag", "ain"])].deep.filter.call([1, 2], x => x > 1).join());
   console.log(self[word(["so", "me"])].call([1, 2], x => x > 1));
-  console.log(self[word(["who", "le"])].every.call([1, 2], x => x > 1), self.whole());
+  console.log(
+    self[word(["who", "le"])].every.call([1, 2], x => x > 1),
+    self.whole(),
+  );
   console.log(self[word(["in", "ner"])].held.find.call([1, 2], x => x > 1));
 }, 0);

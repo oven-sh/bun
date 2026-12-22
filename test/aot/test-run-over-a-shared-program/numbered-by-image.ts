@@ -46,13 +46,23 @@ export function textFails() {
   behindCalls++;
   return r;
 }
-export const textThatCatches = new Function("f", "try { f(); return 'nothing'; } catch (e) { return 'their text caught ' + e.message; }") as (f: () => unknown) => string;
+export const textThatCatches = new Function(
+  "f",
+  "try { f(); return 'nothing'; } catch (e) { return 'their text caught ' + e.message; }",
+) as (f: () => unknown) => string;
 export const holder = {
   get failing(): number {
     throw new Failure("their getter");
   },
 };
-export const trapped = new Proxy({}, { get() { throw new Failure("their trap"); } }) as Record<string, unknown>;
+export const trapped = new Proxy(
+  {},
+  {
+    get() {
+      throw new Failure("their trap");
+    },
+  },
+) as Record<string, unknown>;
 export async function* stepsThenFails() {
   yield 1;
   throw new Failure("their async generator");
@@ -75,8 +85,17 @@ export function sorts(list: number[], compare: (a: number, b: number) => number)
   behindCalls++;
   return r;
 }
-export const thenable = { then() { throw new Failure("their then"); } };
-export const converts = { toString() { throw new Failure("their toString"); }, [Symbol.toPrimitive]: undefined };
+export const thenable = {
+  then() {
+    throw new Failure("their then");
+  },
+};
+export const converts = {
+  toString() {
+    throw new Failure("their toString");
+  },
+  [Symbol.toPrimitive]: undefined,
+};
 export function spins(f: () => unknown): never {
   for (;;) f();
 }

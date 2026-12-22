@@ -2,11 +2,17 @@
 // STATISTIC: ByteLiteralsEncoded = 2
 // Build prints: 1 x warn: TS100014: this assignment throws if it runs: built-in objects are read-only in a compiled executable
 function make() {
-  return [String(Uint8Array.fromBase64("aGk=")), String(Uint8Array.fromHex("6869")), String(Uint8Array.of(1, 2))].join(" | ");
+  return [String(Uint8Array.fromBase64("aGk=")), String(Uint8Array.fromHex("6869")), String(Uint8Array.of(1, 2))].join(
+    " | ",
+  );
 }
 console.log("before |", make());
 try {
-  globalThis.Uint8Array = { fromBase64: input => "base64 " + input, fromHex: input => "hex " + input, of: (...numbers) => "of " + numbers };
+  globalThis.Uint8Array = {
+    fromBase64: input => "base64 " + input,
+    fromHex: input => "hex " + input,
+    of: (...numbers) => "of " + numbers,
+  };
   console.log("stored");
 } catch (error) {
   console.log("stored throws", error.name);

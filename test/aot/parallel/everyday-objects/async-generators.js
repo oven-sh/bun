@@ -19,4 +19,6 @@ async function run(n, limit) {
   for await (const value of [1, Promise.resolve(2)]) sum += value;
   console.log(sum, log.join());
 }
-run(3, 100).then(() => run(5, 10)).then(() => run(0, 0));
+run(3, 100)
+  .then(() => run(5, 10))
+  .then(() => run(0, 0));

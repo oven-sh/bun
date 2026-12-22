@@ -1,7 +1,17 @@
 // A function that fills the object of another one: the child stores before the parent defines, and the other way round.
 const log = [];
 function Parent() {
-  Object.defineProperty(this, "b", { configurable: true, enumerable: true, get() { log.push("get"); return 4; }, set(value) { log.push("set " + value); } });
+  Object.defineProperty(this, "b", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      log.push("get");
+      return 4;
+    },
+    set(value) {
+      log.push("set " + value);
+    },
+  });
 }
 function Child() {
   this.b = 7;
@@ -16,7 +26,17 @@ function Base() {
 }
 function Heir() {
   Base.call(this);
-  Object.defineProperty(this, "b", { configurable: true, enumerable: true, get() { log.push("get"); return 4; }, set(value) { log.push("set " + value); } });
+  Object.defineProperty(this, "b", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      log.push("get");
+      return 4;
+    },
+    set(value) {
+      log.push("set " + value);
+    },
+  });
   this.c = 3;
 }
 Heir.prototype = Object.create(Base.prototype);

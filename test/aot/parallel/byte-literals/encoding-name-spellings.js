@@ -13,7 +13,11 @@ function hexOf(bytes) {
 }
 function prototypeOf(value) {
   const prototype = Object.getPrototypeOf(value);
-  return prototype === Buffer.prototype ? "Buffer.prototype" : prototype === Uint8Array.prototype ? "Uint8Array.prototype" : "another prototype";
+  return prototype === Buffer.prototype
+    ? "Buffer.prototype"
+    : prototype === Uint8Array.prototype
+      ? "Uint8Array.prototype"
+      : "another prototype";
 }
 function describe(bytes) {
   return [
@@ -36,7 +40,11 @@ function show(label, make) {
     const second = make();
     for (let index = 0; index < first.length; index++) first[index] ^= 0xa5;
     const third = make();
-    const areIndependent = first !== second && first.buffer !== second.buffer && describe(second) === described && describe(third) === described;
+    const areIndependent =
+      first !== second &&
+      first.buffer !== second.buffer &&
+      describe(second) === described &&
+      describe(third) === described;
     console.log(label, "|", described, "|", areIndependent ? "independent" : "SHARED");
   } catch (error) {
     console.log(label, "| throws", error.name, "|", error.code, "|", error.message);
@@ -78,23 +86,23 @@ show("every UTF-8 length, UtF16lE", () => Buffer.from("aé€😀", "UtF16lE"));
 show("every UTF-8 length, utf-16le", () => Buffer.from("aé€😀", "utf-16le"));
 show("every UTF-8 length, UTF-16LE", () => Buffer.from("aé€😀", "UTF-16LE"));
 show("every UTF-8 length, UtF-16Le", () => Buffer.from("aé€😀", "UtF-16Le"));
-show("every UTF-8 length, unknown \"nope\"", () => Buffer.from("aé€😀", "nope"));
-show("every UTF-8 length, unknown \"\"", () => Buffer.from("aé€😀", ""));
-show("every UTF-8 length, unknown \"utf9\"", () => Buffer.from("aé€😀", "utf9"));
-show("every UTF-8 length, unknown \"utf 8\"", () => Buffer.from("aé€😀", "utf 8"));
-show("every UTF-8 length, unknown \"utf8 \"", () => Buffer.from("aé€😀", "utf8 "));
-show("every UTF-8 length, unknown \" utf8\"", () => Buffer.from("aé€😀", " utf8"));
-show("every UTF-8 length, unknown \"utf_8\"", () => Buffer.from("aé€😀", "utf_8"));
-show("every UTF-8 length, unknown \"utf16\"", () => Buffer.from("aé€😀", "utf16"));
-show("every UTF-8 length, unknown \"utf-16\"", () => Buffer.from("aé€😀", "utf-16"));
-show("every UTF-8 length, unknown \"ucs-4\"", () => Buffer.from("aé€😀", "ucs-4"));
-show("every UTF-8 length, unknown \"base-64\"", () => Buffer.from("aé€😀", "base-64"));
-show("every UTF-8 length, unknown \"buffer\"", () => Buffer.from("aé€😀", "buffer"));
-show("every UTF-8 length, unknown \"BUFFER\"", () => Buffer.from("aé€😀", "BUFFER"));
-show("every UTF-8 length, unknown \"latin-1\"", () => Buffer.from("aé€😀", "latin-1"));
-show("every UTF-8 length, unknown \"us-ascii\"", () => Buffer.from("aé€😀", "us-ascii"));
-show("every UTF-8 length, unknown \"ıtf8\"", () => Buffer.from("aé€😀", "ıtf8"));
-show("every UTF-8 length, unknown \"utf8\\u0000\"", () => Buffer.from("aé€😀", "utf8\x00"));
+show('every UTF-8 length, unknown "nope"', () => Buffer.from("aé€😀", "nope"));
+show('every UTF-8 length, unknown ""', () => Buffer.from("aé€😀", ""));
+show('every UTF-8 length, unknown "utf9"', () => Buffer.from("aé€😀", "utf9"));
+show('every UTF-8 length, unknown "utf 8"', () => Buffer.from("aé€😀", "utf 8"));
+show('every UTF-8 length, unknown "utf8 "', () => Buffer.from("aé€😀", "utf8 "));
+show('every UTF-8 length, unknown " utf8"', () => Buffer.from("aé€😀", " utf8"));
+show('every UTF-8 length, unknown "utf_8"', () => Buffer.from("aé€😀", "utf_8"));
+show('every UTF-8 length, unknown "utf16"', () => Buffer.from("aé€😀", "utf16"));
+show('every UTF-8 length, unknown "utf-16"', () => Buffer.from("aé€😀", "utf-16"));
+show('every UTF-8 length, unknown "ucs-4"', () => Buffer.from("aé€😀", "ucs-4"));
+show('every UTF-8 length, unknown "base-64"', () => Buffer.from("aé€😀", "base-64"));
+show('every UTF-8 length, unknown "buffer"', () => Buffer.from("aé€😀", "buffer"));
+show('every UTF-8 length, unknown "BUFFER"', () => Buffer.from("aé€😀", "BUFFER"));
+show('every UTF-8 length, unknown "latin-1"', () => Buffer.from("aé€😀", "latin-1"));
+show('every UTF-8 length, unknown "us-ascii"', () => Buffer.from("aé€😀", "us-ascii"));
+show('every UTF-8 length, unknown "ıtf8"', () => Buffer.from("aé€😀", "ıtf8"));
+show('every UTF-8 length, unknown "utf8\\u0000"', () => Buffer.from("aé€😀", "utf8\x00"));
 show("every UTF-8 length, encoding undefined", () => Buffer.from("aé€😀", undefined));
 show("every UTF-8 length, encoding null", () => Buffer.from("aé€😀", null));
 show("every UTF-8 length, encoding 1", () => Buffer.from("aé€😀", 1));
@@ -104,7 +112,7 @@ show("every UTF-8 length, encoding false", () => Buffer.from("aé€😀", false
 show("every UTF-8 length, encoding NaN", () => Buffer.from("aé€😀", NaN));
 show("every UTF-8 length, encoding {}", () => Buffer.from("aé€😀", {}));
 show("every UTF-8 length, encoding []", () => Buffer.from("aé€😀", []));
-show("every UTF-8 length, encoding [\"hex\"]", () => Buffer.from("aé€😀", ["hex"]));
+show('every UTF-8 length, encoding ["hex"]', () => Buffer.from("aé€😀", ["hex"]));
 show("every UTF-8 length, encoding Symbol.iterator", () => Buffer.from("aé€😀", Symbol.iterator));
 show("every UTF-8 length, encoding 1n", () => Buffer.from("aé€😀", 1n));
 show("every UTF-8 length, encoding () => 1", () => Buffer.from("aé€😀", () => 1));

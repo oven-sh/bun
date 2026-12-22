@@ -1,1 +1,2 @@
-exports.parent = globalThis.idOf(module.parent); exports.who = "b";
+exports.parent = globalThis.idOf(module.parent);
+exports.who = "b";

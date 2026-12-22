@@ -18,9 +18,11 @@ function make(outer: number, name: string) {
   }
   return Made;
 }
-const First = make(1, "first"), Second = make(20, "second");
+const First = make(1, "first"),
+  Second = make(20, "second");
 for (let i = 0; i < 3; i++) {
-  const a = new First("a" + i, i), b = new Second("b" + i, -i);
+  const a = new First("a" + i, i),
+    b = new Second("b" + i, -i);
   console.log(JSON.stringify(a), JSON.stringify(b), a.read(), b.read(), a.bump(), b.bump());
 }
 const classes: any[] = [];

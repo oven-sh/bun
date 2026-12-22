@@ -64,6 +64,7 @@ function run(way, headers) {
 }
 
 (async () => {
-  for (const way of Object.keys(ways)) for (const headers of [false, true]) console.log(way, headers ? "with a head" : "", ":", await run(way, headers));
+  for (const way of Object.keys(ways))
+    for (const headers of [false, true]) console.log(way, headers ? "with a head" : "", ":", await run(way, headers));
   process.exit(0);
 })();

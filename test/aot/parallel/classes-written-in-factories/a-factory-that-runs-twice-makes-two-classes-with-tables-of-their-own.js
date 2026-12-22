@@ -27,11 +27,18 @@ function factory(exports, weight) {
     kinds = { word: { weight: weight + 1 }, end: { weight: 1 } };
   };
 }
-const first = {}, second = {};
+const first = {},
+  second = {};
 factory(first, 2);
 factory(second, 5);
 const out = [];
-for (let round = 0; round < 14; round++) out.push(hide(first.Reader).read("abcdefg"), hide(second.Reader).read("abcdefg"));
+for (let round = 0; round < 14; round++)
+  out.push(hide(first.Reader).read("abcdefg"), hide(second.Reader).read("abcdefg"));
 first.swap();
-out.push(hide(first.Reader).read("abcdefg"), hide(second.Reader).read("abcdefg"), first.Reader === second.Reader, first.Reader.prototype.all.call(new second.Reader("xy")));
+out.push(
+  hide(first.Reader).read("abcdefg"),
+  hide(second.Reader).read("abcdefg"),
+  first.Reader === second.Reader,
+  first.Reader.prototype.all.call(new second.Reader("xy")),
+);
 console.log(out.slice(-8).join());

@@ -1,8 +1,10 @@
 let Point;
 function define() {
-    let made = 0;
-    function Made(x) { this.x = x + ++made; }
-    Point = Made;
+  let made = 0;
+  function Made(x) {
+    this.x = x + ++made;
+  }
+  Point = Made;
 }
 const table = { define, size: 3 };
 const key = process.argv[3] ?? "size";

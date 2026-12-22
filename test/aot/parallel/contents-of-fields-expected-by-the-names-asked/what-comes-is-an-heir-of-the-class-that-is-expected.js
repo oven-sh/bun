@@ -1,14 +1,27 @@
 const { EventEmitter } = require("node:events");
 const seed = Number(process.argv[2] ?? 3);
 class Reply {
-  constructor(start) { this.replyCode = start; this.replySent = false; }
-  askHeader(name) { return name.length + this.replyCode; }
-  get isShut() { return this.replySent; }
+  constructor(start) {
+    this.replyCode = start;
+    this.replySent = false;
+  }
+  askHeader(name) {
+    return name.length + this.replyCode;
+  }
+  get isShut() {
+    return this.replySent;
+  }
 }
 const shell = {
-  get status() { return this.inner.replyCode; },
-  get done() { return this.inner.isShut; },
-  ask(name) { return this.inner.askHeader(name); },
+  get status() {
+    return this.inner.replyCode;
+  },
+  get done() {
+    return this.inner.isShut;
+  },
+  ask(name) {
+    return this.inner.askHeader(name);
+  },
 };
 function wrap(inner) {
   const made = Object.create(shell);
@@ -16,7 +29,10 @@ function wrap(inner) {
   return made;
 }
 globalThis.kept = new Reply(seed);
-const Heir = new Function("Base", "return class extends Base { askHeader(name) { return 7 + super.askHeader(name); } }")(Reply);
+const Heir = new Function(
+  "Base",
+  "return class extends Base { askHeader(name) { return 7 + super.askHeader(name); } }",
+)(Reply);
 let sum = 0;
 const emitter = new EventEmitter();
 emitter.on("reply", inner => {

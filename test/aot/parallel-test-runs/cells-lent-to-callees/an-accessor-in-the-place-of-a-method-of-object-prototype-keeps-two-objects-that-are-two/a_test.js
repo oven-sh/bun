@@ -14,7 +14,13 @@ function lend(n) {
   return look({ w: n, h: n + 1 }) + work;
 }
 test("two objects are kept", () => {
-  Object.defineProperty(Object.prototype, "toString", { configurable: true, get() { if (armed) kept.push(this); return original; } });
+  Object.defineProperty(Object.prototype, "toString", {
+    configurable: true,
+    get() {
+      if (armed) kept.push(this);
+      return original;
+    },
+  });
   armed = true;
   const first = lend(JSON.parse("5"));
   const second = lend(JSON.parse("6"));

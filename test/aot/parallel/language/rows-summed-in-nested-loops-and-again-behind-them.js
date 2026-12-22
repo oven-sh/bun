@@ -7,5 +7,6 @@ function sumRows(table, every) {
   }
   return sum;
 }
-const table = JSON.parse('{"rows":[[1],[2]],"size":2}'), every = process.argv.length;
+const table = JSON.parse('{"rows":[[1],[2]],"size":2}'),
+  every = process.argv.length;
 console.log(sumRows(table, every));

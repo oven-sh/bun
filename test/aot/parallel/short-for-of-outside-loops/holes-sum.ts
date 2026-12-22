@@ -1,7 +1,12 @@
 // Under: --aot-testing=CheckBoundsAtRunTime: every read of an element is checked against its array
 let count = 0;
-function next(): number { return ++count % 5; }
-function boom(value: any): any { if (value === 3) throw new TypeError("boom " + value); return value; }
+function next(): number {
+  return ++count % 5;
+}
+function boom(value: any): any {
+  if (value === 3) throw new TypeError("boom " + value);
+  return value;
+}
 const extra = [10, 11];
 const kept: (() => string)[] = [];
 function run(a: any, b: any, cells: any[], o: any): string {
@@ -18,7 +23,21 @@ for (const a of inputs)
   for (const b of inputs) {
     const cells: any[] = [3, 1, 3, 4, , 3];
     let line: string;
-    try { line = run(a, b, cells, { x: 1, y: a }); } catch (e: any) { line = "threw " + (e && e.message ? e.message : String(e)); }
+    try {
+      line = run(a, b, cells, { x: 1, y: a });
+    } catch (e: any) {
+      line = "threw " + (e && e.message ? e.message : String(e));
+    }
     console.log(String(a), String(b), line, cells.length, cells.join("/"));
   }
-console.log(kept.map(f => { try { return f(); } catch (e: any) { return e.message; } }).join());
+console.log(
+  kept
+    .map(f => {
+      try {
+        return f();
+      } catch (e: any) {
+        return e.message;
+      }
+    })
+    .join(),
+);

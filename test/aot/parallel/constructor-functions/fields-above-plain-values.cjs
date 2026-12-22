@@ -4,7 +4,13 @@ function Vector(x, y) {
   this.x = x;
   this.y = y;
 }
-Vector.prototype = { x: 0.5, y: 0, sum: function () { return this.x + this.y; } };
+Vector.prototype = {
+  x: 0.5,
+  y: 0,
+  sum: function () {
+    return this.x + this.y;
+  },
+};
 function Point(x) {
   this.x = x;
 }

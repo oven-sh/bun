@@ -28,13 +28,19 @@ const bodies = {
   "a-name-is-narrowed-in-the-turn": `if (maybe !== null) { for (let i = 0; i < times; i++) sum = (sum + maybe.weight) | 0; } sum = (sum + x) | 0;`,
   "a-text-grows-in-an-inner-loop": `for (let i = 0; i < times; i++) text += item.weight; sum = (sum + x + text.length) | 0;`,
 };
-const behinds = { "nothing-behind": ``, "reads-behind-the-loop": `sum = (sum + item.weight + other.weight) | 0;`, "an-inner-loop-behind-the-loop": `for (let i = 0; i < times; i++) sum = (sum + item.weight) | 0;` };
+const behinds = {
+  "nothing-behind": ``,
+  "reads-behind-the-loop": `sum = (sum + item.weight + other.weight) | 0;`,
+  "an-inner-loop-behind-the-loop": `for (let i = 0; i < times; i++) sum = (sum + item.weight) | 0;`,
+};
 let count = 0;
 for (const [generator, text] of Object.entries(generators))
   for (const [body, does] of Object.entries(bodies))
     for (const [behind, after] of Object.entries(behinds)) {
       const uses = name => (does + after).includes(name);
-      writeFileSync(`${out}/${generator}--${body}--${behind}.ts`, `let tally = 0;
+      writeFileSync(
+        `${out}/${generator}--${body}--${behind}.ts`,
+        `let tally = 0;
 class Item {
   skip: boolean;
   weight: number;
@@ -64,7 +70,8 @@ for (let round = 0; round < 300; round++) {
   for (const flag of [false, true]) for (let at = 0; at < 3; at++) last += drive(items, at, 3, flag) + " ";
 }
 console.log(last + tally);
-`);
+`,
+      );
       count++;
     }
 const makers = {
@@ -88,7 +95,9 @@ const takers = {
 for (const [maker, text] of Object.entries(makers))
   for (const [taker, does] of Object.entries(takers))
     for (const calls of ["called-often", "called-once"]) {
-      writeFileSync(`${out}/${maker}--${taker}--${calls}.ts`, `class Item {
+      writeFileSync(
+        `${out}/${maker}--${taker}--${calls}.ts`,
+        `class Item {
   skip: boolean;
   weight: number;
   constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
@@ -102,13 +111,18 @@ function drive(list: Item[], at: number, times: number, flag: boolean): number {
   return sum;
 }
 const items: Item[] = [new Item(false, 2), JSON.parse('{"skip":false,"weight":3}'), new Item(false, 5)];
-${calls === "called-once" ? `console.log(drive(items, process.argv.length > 99 ? 1 : 2, 3, process.argv.length < 99));` : `let last = "";
+${
+  calls === "called-once"
+    ? `console.log(drive(items, process.argv.length > 99 ? 1 : 2, 3, process.argv.length < 99));`
+    : `let last = "";
 for (let round = 0; round < 300; round++) {
   last = "";
   for (const flag of [false, true]) for (let at = 0; at < 3; at++) last += drive(items, at, 3, flag) + " ";
 }
-console.log(last);`}
-`);
+console.log(last);`
+}
+`,
+      );
       count++;
     }
 const throwers = {
@@ -128,8 +142,14 @@ const catchers = {
 };
 for (const [thrower, text] of Object.entries(throwers))
   for (const [catcher, does] of Object.entries(catchers))
-    for (const [behind, after] of Object.entries({ "nothing-behind": ``, "reads-behind": `sum = (sum + item.weight) | 0;`, "an-inner-loop-behind": `for (let i = 0; i < times; i++) sum = (sum + item.weight) | 0;` })) {
-      writeFileSync(`${out}/${thrower}--${catcher}--${behind}.ts`, `let tally = 0;
+    for (const [behind, after] of Object.entries({
+      "nothing-behind": ``,
+      "reads-behind": `sum = (sum + item.weight) | 0;`,
+      "an-inner-loop-behind": `for (let i = 0; i < times; i++) sum = (sum + item.weight) | 0;`,
+    })) {
+      writeFileSync(
+        `${out}/${thrower}--${catcher}--${behind}.ts`,
+        `let tally = 0;
 class Item {
   skip: boolean;
   weight: number;
@@ -157,7 +177,8 @@ for (let round = 0; round < 300; round++) {
   for (const flag of [false, true]) for (let at = 0; at < 3; at++) for (const n of [50, 75, 95, 125]) last += drive(items, at, 3, flag, n) + " ";
 }
 console.log(last + tally);
-`);
+`,
+      );
       count++;
     }
 const loopsInTurns = {
@@ -177,7 +198,9 @@ for (const [generator, text] of Object.entries(generators))
   for (const [loop, does] of Object.entries(loopsInTurns))
     for (const kind of ["a-function", "an-async-function"]) {
       const isAsync = kind === "an-async-function";
-      writeFileSync(`${out}/${generator}--${loop}--${kind}.ts`, `let tally = 0;
+      writeFileSync(
+        `${out}/${generator}--${loop}--${kind}.ts`,
+        `let tally = 0;
 class Item {
   skip: boolean;
   weight: number;
@@ -205,7 +228,8 @@ for (let round = 0; round < 300; round++) {
   for (const flag of [false, true]) for (let at = 0; at < 3; at++) last += ${isAsync ? "(await drive(items, at, flag))" : "drive(items, at, flag)"} + " ";
 }
 console.log(last + tally);
-`);
+`,
+      );
       count++;
     }
 console.log(count + " programs");

@@ -16,5 +16,19 @@ function work(list) {
   return t;
 }
 console.log(work(subjects));
-const names = unseen(["$1", "$2", "input", "$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "multiline"]);
+const names = unseen([
+  "$1",
+  "$2",
+  "input",
+  "$_",
+  "lastMatch",
+  "$&",
+  "lastParen",
+  "$+",
+  "leftContext",
+  "$`",
+  "rightContext",
+  "$'",
+  "multiline",
+]);
 console.log(unseen(HELD).constructor.$1, unseen([HELD])[0].constructor.lastMatch);

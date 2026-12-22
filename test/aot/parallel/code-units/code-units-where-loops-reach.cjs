@@ -10,13 +10,29 @@ function tokenAt(source, position) {
       return String.fromCharCode(code);
   }
 }
-const sources = JSON.parse('[{ "codes": [40, 41, 65, 8364, 65536, 65601, -1, 1.5, "66", null, true, "x", 4294967361] }, { "codes": [40] }]');
+const sources = JSON.parse(
+  '[{ "codes": [40, 41, 65, 8364, 65536, 65601, -1, 1.5, "66", null, true, "x", 4294967361] }, { "codes": [40] }]',
+);
 let text = "";
 for (let k = 0; k < 3; k++) {
   for (const source of sources) {
-    for (let position = 0; position <= source.codes.length; position++) text += JSON.stringify(tokenAt(source, position)) + " ";
+    for (let position = 0; position <= source.codes.length; position++)
+      text += JSON.stringify(tokenAt(source, position)) + " ";
   }
-  text += tokenAt({ codes: [{ valueOf() { text += "asked "; return 67; } }] }, 0) + "\n";
+  text +=
+    tokenAt(
+      {
+        codes: [
+          {
+            valueOf() {
+              text += "asked ";
+              return 67;
+            },
+          },
+        ],
+      },
+      0,
+    ) + "\n";
 }
 console.log(text);
 try {

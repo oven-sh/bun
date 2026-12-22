@@ -6,7 +6,11 @@ const report = (how, worker) =>
   new Promise(done => {
     const end = text => (console.log(how + ": " + text), worker.terminate(), done());
     if (worker.on) worker.on("message", end).on("error", () => end("error"));
-    else [worker.onmessage, worker.onerror] = [event => end(event.data), event => (event.preventDefault(), end("error"))];
+    else
+      [worker.onmessage, worker.onerror] = [event => end(event.data), event => (event.preventDefault(), end("error"))];
   });
 for (const first of [true, false])
-  await report("one of two, " + first, new Worker(new URL(first ? "../../jobs/job.js" : "../../jobs/other.js", import.meta.url)));
+  await report(
+    "one of two, " + first,
+    new Worker(new URL(first ? "../../jobs/job.js" : "../../jobs/other.js", import.meta.url)),
+  );

@@ -1,1 +1,2 @@
-export const lowName = "low"; export const low = () => "low";
+export const lowName = "low";
+export const low = () => "low";

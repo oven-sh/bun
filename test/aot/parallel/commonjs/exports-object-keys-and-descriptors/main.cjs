@@ -3,7 +3,10 @@ const { describe, show } = require("../../../fixtures/commonjs/describe-object.c
 
 function probe(label, object, names) {
   console.log(`${label}:`);
-  for (const name of names) console.log(`  ${name} ${show(object[name])} | in ${name in object} own ${Object.hasOwn(object, name)} descriptor ${show(Object.getOwnPropertyDescriptor(object, name))}`);
+  for (const name of names)
+    console.log(
+      `  ${name} ${show(object[name])} | in ${name in object} own ${Object.hasOwn(object, name)} descriptor ${show(Object.getOwnPropertyDescriptor(object, name))}`,
+    );
 }
 
 function print(label, lines) {
@@ -18,7 +21,12 @@ function walkWithBun(label, object) {
   } catch (error) {
     console.log(`${label}, cloned: threw`, error.name);
   }
-  console.log(`${label}, compared with a copy:`, Bun.deepEquals(object, { ...object }), Bun.deepEquals({ ...object }, object), Bun.deepEquals(object, { ...object }, true));
+  console.log(
+    `${label}, compared with a copy:`,
+    Bun.deepEquals(object, { ...object }),
+    Bun.deepEquals({ ...object }, object),
+    Bun.deepEquals(object, { ...object }, true),
+  );
 }
 
 describe("compiled by TypeScript", require("./typescript-output.cjs"));
@@ -26,12 +34,62 @@ walkWithBun("compiled by TypeScript", require("./typescript-output.cjs"));
 
 const outOfOrder = require("./stored-out-of-order.cjs");
 describe("stored in another order than written", outOfOrder);
-console.log("read by name:", show([outOfOrder.a, outOfOrder.b, outOfOrder.c, outOfOrder.x, outOfOrder.y, outOfOrder.z, outOfOrder.chainA, outOfOrder.chainB, outOfOrder.chainC, outOfOrder.counted, outOfOrder.appended, outOfOrder.afterKey, outOfOrder.inHoisted, outOfOrder.afterAwait]));
+console.log(
+  "read by name:",
+  show([
+    outOfOrder.a,
+    outOfOrder.b,
+    outOfOrder.c,
+    outOfOrder.x,
+    outOfOrder.y,
+    outOfOrder.z,
+    outOfOrder.chainA,
+    outOfOrder.chainB,
+    outOfOrder.chainC,
+    outOfOrder.counted,
+    outOfOrder.appended,
+    outOfOrder.afterKey,
+    outOfOrder.inHoisted,
+    outOfOrder.afterAwait,
+  ]),
+);
 
 const conditional = require("./stored-conditionally.cjs");
 describe("stored on some paths only", conditional);
-console.log("read by name:", show([conditional.never, conditional.alsoNever, conditional.inEmptyLoop, conditional.inLoopThatNeverRuns, conditional.afterThrow, conditional.behindAnd, conditional.absentAnd, conditional.caseA, conditional.caseDefault, conditional.afterBreak, conditional.neverDefined, conditional.afterReturn, conditional.always, conditional.storedOrDefined, conditional.storedOrGetter]));
-probe("in the text but never stored", conditional, ["never", "alsoNever", "inEmptyLoop", "inLoopThatNeverRuns", "afterThrow", "behindAnd", "absentAnd", "caseA", "caseDefault", "afterBreak", "neverDefined", "afterReturn"]);
+console.log(
+  "read by name:",
+  show([
+    conditional.never,
+    conditional.alsoNever,
+    conditional.inEmptyLoop,
+    conditional.inLoopThatNeverRuns,
+    conditional.afterThrow,
+    conditional.behindAnd,
+    conditional.absentAnd,
+    conditional.caseA,
+    conditional.caseDefault,
+    conditional.afterBreak,
+    conditional.neverDefined,
+    conditional.afterReturn,
+    conditional.always,
+    conditional.storedOrDefined,
+    conditional.storedOrGetter,
+  ]),
+);
+probe("in the text but never stored", conditional, [
+  "never",
+  "alsoNever",
+  "inEmptyLoop",
+  "inLoopThatNeverRuns",
+  "afterThrow",
+  "behindAnd",
+  "absentAnd",
+  "caseA",
+  "caseDefault",
+  "afterBreak",
+  "neverDefined",
+  "afterReturn",
+]);
 walkWithBun("stored on some paths only", conditional);
 conditional.never = "stored by another module";
 conditional.neverDefined = "stored by another module";
@@ -59,7 +117,23 @@ describe("through module.exports", require("./through-module-exports.cjs"));
 
 const odd = require("./odd-names.cjs");
 describe("odd names", odd);
-console.log("read by name:", show([odd.a, odd[0], odd[3], odd["1.5"], odd.__proto__, odd.constructor, odd.length, odd.then, odd.ascii, odd.inherited, odd[""], odd.hasOwnProperty]));
+console.log(
+  "read by name:",
+  show([
+    odd.a,
+    odd[0],
+    odd[3],
+    odd["1.5"],
+    odd.__proto__,
+    odd.constructor,
+    odd.length,
+    odd.then,
+    odd.ascii,
+    odd.inherited,
+    odd[""],
+    odd.hasOwnProperty,
+  ]),
+);
 console.log("odd names, printed:", odd);
 
 const defined = require("./defined-properties.cjs");
@@ -73,7 +147,28 @@ describe("nothing stored", require("./nothing-stored.cjs"));
 
 const many = require("./many-names.cjs");
 describe("many names", many);
-console.log("read by name:", show([many.__esModule, many.a0, many.a149, many.a150, many.a299, many.g0, many.g99, many.c49, many.h9, many.n0, many.n3633, many.n3634, many.n3799, many.lastGetter, many.lastHidden, many.last, many.n3800]));
+console.log(
+  "read by name:",
+  show([
+    many.__esModule,
+    many.a0,
+    many.a149,
+    many.a150,
+    many.a299,
+    many.g0,
+    many.g99,
+    many.c49,
+    many.h9,
+    many.n0,
+    many.n3633,
+    many.n3634,
+    many.n3799,
+    many.lastGetter,
+    many.lastHidden,
+    many.last,
+    many.n3800,
+  ]),
+);
 print("many names: deleted and stored again", many.reorder());
 
 late.fillLater().then(lastKeys => {

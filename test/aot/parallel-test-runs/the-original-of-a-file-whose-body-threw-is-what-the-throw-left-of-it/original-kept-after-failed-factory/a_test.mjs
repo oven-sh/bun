@@ -13,6 +13,12 @@ test("t", async () => {
     return { other: 20 };
   });
   console.log("SAID behind the call");
-  console.log("SAID", await saved().then(each => "came " + Object.keys(each).join(), error => "rejected " + error.name));
+  console.log(
+    "SAID",
+    await saved().then(
+      each => "came " + Object.keys(each).join(),
+      error => "rejected " + error.name,
+    ),
+  );
   console.log("SAID ran", globalThis.ran);
 });

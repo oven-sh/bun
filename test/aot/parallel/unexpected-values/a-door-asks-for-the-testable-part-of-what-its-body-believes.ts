@@ -4,7 +4,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 const store = new AsyncLocalStorage<string>();
 async function* yieldsPromises(name: string) {
   yield store.run("inside " + name, () => Promise.resolve(name + " 2"));
-  yield { then(resolve: (value: string) => void) { resolve(name + " 3"); } } as unknown as string;
+  yield {
+    then(resolve: (value: string) => void) {
+      resolve(name + " 3");
+    },
+  } as unknown as string;
 }
 async function byHand(generator: AsyncGenerator<string, unknown, unknown>) {
   const step = await generator.next();

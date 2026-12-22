@@ -1,5 +1,6 @@
 const { fullGC, edenGC } = require("bun:jsc");
-globalThis.collect = () => void fullGC(); globalThis.collectYoung = () => void edenGC();
+globalThis.collect = () => void fullGC();
+globalThis.collectYoung = () => void edenGC();
 const text = `
 "use strict";
 const lines = [], kept = [];

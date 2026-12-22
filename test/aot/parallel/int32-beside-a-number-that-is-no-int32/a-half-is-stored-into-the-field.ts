@@ -1,5 +1,7 @@
 import type { int32 } from "bun";
-class Dial { at: int32 | 0.5 = 1 }
+class Dial {
+  at: int32 | 0.5 = 1;
+}
 const dial = new Dial();
 const seen = [dial.at];
 dial.at = 0.5;

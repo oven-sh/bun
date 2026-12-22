@@ -1,6 +1,6 @@
 import vm from "node:vm";
 const other = vm.runInNewContext("new Map([[1, 2]])");
-const isOurs = (pair) => Object.getPrototypeOf(pair) === Array.prototype;
+const isOurs = pair => Object.getPrototypeOf(pair) === Array.prototype;
 console.log("spread of the map", isOurs([...other][0]));
 console.log("spread of entries()", isOurs([...other.entries()][0]));
 console.log("Array.from of the map", isOurs(Array.from(other)[0]));

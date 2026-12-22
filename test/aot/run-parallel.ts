@@ -270,7 +270,8 @@ const isASAN = (() => {
 const askedOfAll = option("under")?.split(/\s+/).filter(Boolean);
 const isCheck = (flag: string) => flag.startsWith("--aot-check=");
 const oneGuessIn = option("one-guess-in") ?? String([3, 2, 7][Number(process.env.BUILDKITE_BUILD_NUMBER ?? 0) % 3]);
-if (!/^(?:[2-9]|[1-9]\d+)(?::\d+)?$/.test(oneGuessIn)) throw new Error(`--one-guess-in=${oneGuessIn}: <n> or <n>:<seed>, and n over 1`);
+if (!/^(?:[2-9]|[1-9]\d+)(?::\d+)?$/.test(oneGuessIn))
+  throw new Error(`--one-guess-in=${oneGuessIn}: <n> or <n>:<seed>, and n over 1`);
 const whereGuessesFail = [`--aot-testing=FailSpeculations:${oneGuessIn}`];
 const whereProofsAreChecked = ["--aot-harden=proof-checks"];
 const waysBehindTheFirst = ways.map(({ flags }) => flags).filter(flags => flags.length > 0);
@@ -280,7 +281,12 @@ function furtherBuilds({ under, flags: own, buildErrors, isNotBuiltWith }: Progr
   if (takesTheFirstBuildAlone || moreFlags.length || buildErrors !== undefined) return [];
   const asked: (readonly string[])[] = askedOfAll
     ? [askedOfAll]
-    : [...waysBehindTheFirst, whereGuessesFail, whereProofsAreChecked, ...under.filter(flags => !isOneOfTheWays(flags))];
+    : [
+        ...waysBehindTheFirst,
+        whereGuessesFail,
+        whereProofsAreChecked,
+        ...under.filter(flags => !isOneOfTheWays(flags)),
+      ];
   const seen = new Set<string>();
   return asked.filter(flags => {
     const key = flags.join(" ");
@@ -325,14 +331,21 @@ const environment = {
   }),
 };
 // A build is a user's build: with the two variables that Bun's tests run under it would find the modules of Bun's own tests.
-const { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: __, BUN_GARBAGE_COLLECTOR_LEVEL: ___, ...environmentOfUser } = environment;
+const {
+  BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: __,
+  BUN_GARBAGE_COLLECTOR_LEVEL: ___,
+  ...environmentOfUser
+} = environment;
 // But for where it goes: the build writes the program alone, a file that starts as the executable would, and not a copy of Bun with the program behind it.
 // `// Env of the build: BUN_AOT_WRITES_PROGRAM_ALONE=0` is for a program that asks about the file, AOT_REAL_EXECUTABLES=1 around the driver for all of them.
 // On Linux alone: nothing starts such a file on Windows, and nobody has seen one start on macOS.
 const environmentOfBuilds = {
   ...environmentOfUser,
   ...(process.platform === "linux" &&
-    !process.env.AOT_REAL_EXECUTABLES && { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1", BUN_AOT_WRITES_PROGRAM_ALONE: "1" }),
+    !process.env.AOT_REAL_EXECUTABLES && {
+      BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1",
+      BUN_AOT_WRITES_PROGRAM_ALONE: "1",
+    }),
 };
 let hasFailed = false;
 
@@ -706,8 +719,11 @@ const behindTheSameFrames = (path: string) =>
   ].join("\n");
 /** Each line in which `one` and `other` differ is another line in the run of the same side where the frames are others. */
 function differOnlyInLinesWithFrames(one: string, other: string, oneAgain: string, otherAgain: string) {
-  const [lines, others, again, othersAgain] = [one, other, oneAgain, otherAgain].map(text => withoutFrames(text).split("\n"));
-  if (lines.length !== others.length || lines.length !== again.length || lines.length !== othersAgain.length) return false;
+  const [lines, others, again, othersAgain] = [one, other, oneAgain, otherAgain].map(text =>
+    withoutFrames(text).split("\n"),
+  );
+  if (lines.length !== others.length || lines.length !== again.length || lines.length !== othersAgain.length)
+    return false;
   return lines.every((line, at) => line === others[at] || (line !== again[at] && others[at] !== othersAgain[at]));
 }
 let programsWhoseFramesDiffer = 0;
@@ -794,7 +810,12 @@ function settle(program: Program, verdict: Record<string, unknown>) {
     const isHalfJudged = growth && !countsInstructions && !opensCounterOfItsOwn();
     if (failed || moreFlags.length || !runsAreAsUsersRunThem || (isASAN && growth) || isHalfJudged) {
       if (program.todo.startsWith("only frames")) programsMarkedForFramesAlone++;
-      return say({ file: program.file, state: "skip", message: `todo: ${program.todo}`, ...goalsNotMetOf(program.file) });
+      return say({
+        file: program.file,
+        state: "skip",
+        message: `todo: ${program.todo}`,
+        ...goalsNotMetOf(program.file),
+      });
     }
     hasFailed = true;
     return say({
@@ -858,7 +879,13 @@ function readBound(line: string): (Bound & { kind: string }) | undefined {
   if (kind === undefined || (kind !== "COUNT" && name.includes(":"))) return undefined;
   const isTodoHere =
     (platform === undefined || platform === process.platform) && (arch === undefined || arch === process.arch);
-  return { kind: processor === process.arch ? kind.replace(/ on .*/, "") : kind, name, relation, bound: Number(bound), todo: isTodoHere ? todo : undefined };
+  return {
+    kind: processor === process.arch ? kind.replace(/ on .*/, "") : kind,
+    name,
+    relation,
+    bound: Number(bound),
+    todo: isTodoHere ? todo : undefined,
+  };
 }
 
 function read(file: string): Program {
@@ -866,7 +893,9 @@ function read(file: string): Program {
   const text = readFileSync(path, "utf8");
   const head =
     /^(?:#!.*\r?\n)?(?:\/\/.*\r?\n)*/.exec(text)![0] +
-    (/\n((?:\/\/.*\r?\n)+)\/\* (?:Output|Output under ASAN|Build errors):\r?\n(?:(?!\*\/)[^])*\*\/\s*$/.exec(text)?.[1] ?? "");
+    (/\n((?:\/\/.*\r?\n)+)\/\* (?:Output|Output under ASAN|Build errors):\r?\n(?:(?!\*\/)[^])*\*\/\s*$/.exec(
+      text,
+    )?.[1] ?? "");
   const lines = (name: string) =>
     [...head.matchAll(new RegExp(`^// ${name}:[ \\t]+(.*)$`, "gm"))].map(([, value]) => value.trim());
   const words = (name: string) => lines(name).flatMap(value => value.split(/\s+/));
@@ -884,7 +913,10 @@ function read(file: string): Program {
     : [];
   const texts = [text, ...others.map(other => readFileSync(other, "utf8"))];
   const boundLines = texts.flatMap(text =>
-    Array.from(text.matchAll(/^\/\/ (?:STATISTIC(?: on \w+)?|COUNT|COUNTER|COUNTER in every build):.*$/gm), ([line]) => line),
+    Array.from(
+      text.matchAll(/^\/\/ (?:STATISTIC(?: on \w+)?|COUNT|COUNTER|COUNTER in every build):.*$/gm),
+      ([line]) => line,
+    ),
   );
   const bounds = boundLines.map(readBound).filter(bound => bound !== undefined);
   const namesModules = someFileOf(path, text => namesMuchOfTheLibrary.test(text));
@@ -920,7 +952,8 @@ function read(file: string): Program {
     }),
     entryPoints: words("Entry points"),
     comparesWithCompiled: lines("Reference").includes("bun build --compile"),
-    printsWhatIsSaved: lines("Prints what the compiler saves").length + lines("Prints what goes by the copy that runs").length > 0,
+    printsWhatIsSaved:
+      lines("Prints what the compiler saves").length + lines("Prints what goes by the copy that runs").length > 0,
     runsByItself: lines("Runs by itself").length > 0,
     weight: tookMs.has(path)
       ? Math.max(8, Math.round(tookMs.get(path)! / msOfWeight))
@@ -945,7 +978,11 @@ function read(file: string): Program {
         what,
         why,
         head.split(/\r?\n/).includes(line),
-        [...waysBehindTheFirst, whereProofsAreChecked, ...lines("Under").map(said => said.split(": ", 1)[0].split(/\s+/))].map(way => way.join(" ")),
+        [
+          ...waysBehindTheFirst,
+          whereProofsAreChecked,
+          ...lines("Under").map(said => said.split(": ", 1)[0].split(/\s+/)),
+        ].map(way => way.join(" ")),
       );
       return refusal ? [`${line.slice(0, 120)}: ${refusal}`] : [];
     }).flat(),
@@ -1301,11 +1338,7 @@ async function run(program: Program): Promise<void> {
         program.marksNotRead.join("; "),
     );
   if (program.linesThatLeaveOutNotRead.length)
-    return fail(
-      program,
-      "read",
-      program.linesThatLeaveOutNotRead.join("; "),
-    );
+    return fail(program, "read", program.linesThatLeaveOutNotRead.join("; "));
   if ("BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER" in { ...program.env, ...program.envOfExecutable })
     return fail(program, "read", "no user sets BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: what is run runs without it");
   const cwd = dirname(program.path);
@@ -1390,16 +1423,7 @@ async function run(program: Program): Promise<void> {
         const flags = program.flags.filter(flag => !/^--(aot|no-compile-function-source$)/.test(flag));
         const built = await withSlot(() =>
           start(
-            [
-              process.execPath,
-              "build",
-              "--compile",
-              ...flags,
-              entry,
-              ...program.entryPoints,
-              "--outfile",
-              other,
-            ],
+            [process.execPath, "build", "--compile", ...flags, entry, ...program.entryPoints, "--outfile", other],
             cwd,
             environmentOfBuilds,
           ),
@@ -1496,7 +1520,13 @@ async function run(program: Program): Promise<void> {
     };
     if ((moreFlags.length || !runsAreAsUsersRunThem || program.way !== "compiled") && program.printsWhatIsSaved) {
       if (compiled.output.exitCode !== program.exitCode)
-        return fail(program, "run", `it ended with ${describeEnd(compiled.output)}, not with ${program.exitCode}`, compiled.output, plain?.output);
+        return fail(
+          program,
+          "run",
+          `it ended with ${describeEnd(compiled.output)}, not with ${program.exitCode}`,
+          compiled.output,
+          plain?.output,
+        );
       return settle(program, { ...passes, isCompared: false });
     }
     const passesButForFrames = () => (programsWhoseFramesDiffer++, settle(program, { ...passes, framesDiffer: true }));
@@ -1522,7 +1552,8 @@ async function run(program: Program): Promise<void> {
       );
     if (Bun.deepEquals(comparedWithPlain(compiled.output), comparedWithPlain(plain!.output)))
       return settle(program, { ...passes, plainMs: plain!.ms });
-    if (agreeButForFrames(comparedWithPlain(compiled.output), comparedWithPlain(plain!.output))) return passesButForFrames();
+    if (agreeButForFrames(comparedWithPlain(compiled.output), comparedWithPlain(plain!.output)))
+      return passesButForFrames();
     const differs = (again?: Parameters<typeof fail>[6]) =>
       fail(
         program,
@@ -1552,18 +1583,27 @@ async function run(program: Program): Promise<void> {
         return start(cmd, cwd, { ...environmentOfBuilds, ...program.envOfBuild }, timeLimit(cmd, program.weight));
       });
       removeOther = noteExecutable(other);
-      if (rebuilt.output.overLimit || rebuilt.output.exitCode !== 0) return differs({ buildAgain: shown(rebuilt.output) });
-      const compiledAgain = await withSlotOfRun(() => start([other], cwd, { ...envOfRuns, ...program.envOfExecutable }));
+      if (rebuilt.output.overLimit || rebuilt.output.exitCode !== 0)
+        return differs({ buildAgain: shown(rebuilt.output) });
+      const compiledAgain = await withSlotOfRun(() =>
+        start([other], cwd, { ...envOfRuns, ...program.envOfExecutable }),
+      );
       const plainAgain = await runReference(entry);
       compiledAgain.output.stderr = withoutLinesOfImage(compiledAgain.output.stderr);
       const isTheSameAgain = Bun.deepEquals(plainAgain.output, compiledAgain.output);
       const again = {
-        expectedAgain: shown(isTheSameAgain ? plainAgain.output : leavingOutTheSame(plainAgain.output, compiledAgain.output)),
+        expectedAgain: shown(
+          isTheSameAgain ? plainAgain.output : leavingOutTheSame(plainAgain.output, compiledAgain.output),
+        ),
         actualAgain: shown(leavingOutTheSame(compiledAgain.output, plainAgain.output)),
       };
-      if (compiledAgain.output.overLimit || compiledAgain.output.signal || plainAgain.output.overLimit) return differs(again);
-      const [first, reference, second, referenceAgain] = [compiled, plain!, compiledAgain, plainAgain].map(run => comparedWithPlain(run.output));
-      if ([first, second, referenceAgain].some(({ exitCode }) => exitCode !== reference.exitCode)) return differs(again);
+      if (compiledAgain.output.overLimit || compiledAgain.output.signal || plainAgain.output.overLimit)
+        return differs(again);
+      const [first, reference, second, referenceAgain] = [compiled, plain!, compiledAgain, plainAgain].map(run =>
+        comparedWithPlain(run.output),
+      );
+      if ([first, second, referenceAgain].some(({ exitCode }) => exitCode !== reference.exitCode))
+        return differs(again);
       if (
         agreeButForFrames(second, referenceAgain) &&
         differOnlyInLinesWithFrames(first.stdout, reference.stdout, second.stdout, referenceAgain.stdout) &&

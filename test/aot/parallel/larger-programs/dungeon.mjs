@@ -1,7 +1,13 @@
 // A world of rooms that is carved by rules, actors with turns and energy, sight, paths, items with effects, a log, saves and replays
 const DIRECTIONS = {
-  n: [0, -1], s: [0, 1], w: [-1, 0], e: [1, 0], nw: [-1, -1], ne: [1, -1], sw: [-1, 1], se: [1,
-    1]
+  n: [0, -1],
+  s: [0, 1],
+  w: [-1, 0],
+  e: [1, 0],
+  nw: [-1, -1],
+  ne: [1, -1],
+  sw: [-1, 1],
+  se: [1, 1],
 };
 class Dice {
   constructor(seed) {
@@ -52,8 +58,8 @@ class Grid {
     this.cells[y * this.width + x] = v;
   }
   *[Symbol.iterator]() {
-    for (let y = 0; y < this.height; y++) for (let x = 0; x < this.width; x++) yield [x, y,
-      this.cells[y * this.width + x]];
+    for (let y = 0; y < this.height; y++)
+      for (let x = 0; x < this.width; x++) yield [x, y, this.cells[y * this.width + x]];
   }
   count(f) {
     let n = 0;
@@ -70,17 +76,21 @@ class Level {
     this.items = new Map();
     this.seen = new Set();
     for (let i = 0; i < 60 && this.rooms.length < 9; i++) {
-      const w = dice.int(3, 8), h = dice.int(3, 5), x = dice.int(1, width - w - 2),
+      const w = dice.int(3, 8),
+        h = dice.int(3, 5),
+        x = dice.int(1, width - w - 2),
         y = dice.int(1, height - h - 2);
-      if (this.rooms.some(r => x <= r.x + r.w && r.x <= x + w && y <= r.y + r.h &&
-        r.y <= y + h)) continue;
+      if (this.rooms.some(r => x <= r.x + r.w && r.x <= x + w && y <= r.y + r.h && r.y <= y + h)) continue;
       const room = {
-        x, y, w, h, get center() {
+        x,
+        y,
+        w,
+        h,
+        get center() {
           return [this.x + (this.w >> 1), this.y + (this.h >> 1)];
-        }
-    };
-      for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) this.tiles.set(xx,
-        yy, ".");
+        },
+      };
+      for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) this.tiles.set(xx, yy, ".");
       if (this.rooms.length) this.#tunnel(this.rooms.at(-1).center, room.center);
       this.rooms.push(room);
     }
@@ -92,20 +102,22 @@ class Level {
     const across = this.dice.chance(0.5);
     const dig = (a, b) => {
       if (this.tiles.get(a, b) === "#") this.tiles.set(a, b, ".");
-  };
+    };
     if (across) {
       while (x !== tx) {
         dig(x, y);
         x += Math.sign(tx - x);
-    } while (y !== ty) {
-        dig(x, y);
-        y += Math.sign(ty - y);
       }
-  } else {
       while (y !== ty) {
         dig(x, y);
         y += Math.sign(ty - y);
-    } while (x !== tx) {
+      }
+    } else {
+      while (y !== ty) {
+        dig(x, y);
+        y += Math.sign(ty - y);
+      }
+      while (x !== tx) {
         dig(x, y);
         x += Math.sign(tx - x);
       }
@@ -113,9 +125,10 @@ class Level {
     dig(x, y);
   }
   #doors({ x, y, w, h }) {
-    for (let xx = x; xx < x + w; xx++) for (const yy of [y - 1, y + h]) if (this.tiles.get(xx,
-      yy) === "." && this.tiles.get(xx - 1, yy) === "#" && this.tiles.get(xx + 1,
-      yy) === "#") this.tiles.set(xx, yy, "+");
+    for (let xx = x; xx < x + w; xx++)
+      for (const yy of [y - 1, y + h])
+        if (this.tiles.get(xx, yy) === "." && this.tiles.get(xx - 1, yy) === "#" && this.tiles.get(xx + 1, yy) === "#")
+          this.tiles.set(xx, yy, "+");
   }
   open(x, y) {
     const t = this.tiles.get(x, y);
@@ -132,7 +145,8 @@ class Level {
     else this.items.set(k, [item]);
   }
   take(x, y) {
-    const k = `${x},${y}`, l = this.items.get(k);
+    const k = `${x},${y}`,
+      l = this.items.get(k);
     if (!l) return null;
     const item = l.pop();
     if (!l.length) this.items.delete(k);
@@ -152,7 +166,9 @@ class Level {
   }
   path([x, y], [tx, ty], blocked = () => false) {
     const key = (a, b) => b * this.tiles.width + a;
-    const cost = new Map([[key(x, y), 0]]), via = new Map(), queue = [[0, x, y]];
+    const cost = new Map([[key(x, y), 0]]),
+      via = new Map(),
+      queue = [[0, x, y]];
     let visited = 0;
     while (queue.length) {
       let best = 0;
@@ -161,15 +177,17 @@ class Level {
       visited++;
       if (cx === tx && cy === ty) {
         const out = [];
-        for (let k = key(tx,
-          ty); via.has(k); k = via.get(k)) out.unshift([k % this.tiles.width,
-          Math.floor(k / this.tiles.width)]);
+        for (let k = key(tx, ty); via.has(k); k = via.get(k))
+          out.unshift([k % this.tiles.width, Math.floor(k / this.tiles.width)]);
         return {
-          steps: out, visited
-      };
+          steps: out,
+          visited,
+        };
       }
       for (const d in DIRECTIONS) {
-        const [dx, dy] = DIRECTIONS[d], nx = cx + dx, ny = cy + dy;
+        const [dx, dy] = DIRECTIONS[d],
+          nx = cx + dx,
+          ny = cy + dy;
         if (!this.open(nx, ny) || (blocked(nx, ny) && !(nx === tx && ny === ty))) continue;
         const c = cost.get(key(cx, cy)) + (dx && dy ? 1.4 : 1);
         if (c < (cost.get(key(nx, ny)) ?? Infinity)) {
@@ -180,18 +198,23 @@ class Level {
       }
     }
     return {
-      steps: null, visited
-  };
+      steps: null,
+      visited,
+    };
   }
   sight(x, y, radius) {
     const out = new Set([`${x},${y}`]);
     for (let i = 0; i < 72; i++) {
-      const a = (i * Math.PI) / 36, dx = Math.cos(a), dy = Math.sin(a);
-      let px = x + 0.5, py = y + 0.5;
+      const a = (i * Math.PI) / 36,
+        dx = Math.cos(a),
+        dy = Math.sin(a);
+      let px = x + 0.5,
+        py = y + 0.5;
       for (let k = 0; k < radius; k++) {
         px += dx;
         py += dy;
-        const cx = Math.floor(px), cy = Math.floor(py);
+        const cx = Math.floor(px),
+          cy = Math.floor(py);
         if (!this.tiles.has(cx, cy)) break;
         out.add(`${cx},${cy}`);
         if (!this.clear(cx, cy)) break;
@@ -202,34 +225,41 @@ class Level {
 }
 const ITEMS = {
   potion: {
-    weight: 4, use(who, game) {
+    weight: 4,
+    use(who, game) {
       const n = game.dice.roll("2d4+2");
       who.heal(n);
       return `${who.name} heals ${n}`;
-    }
-}, scroll: {
-    weight: 2, use(who, game) {
+    },
+  },
+  scroll: {
+    weight: 2,
+    use(who, game) {
       const [x, y] = game.level.spot();
       who.x = x;
       who.y = y;
       return `${who.name} is elsewhere`;
-    }
-}, sword: {
-    weight: 1, use(who) {
+    },
+  },
+  sword: {
+    weight: 1,
+    use(who) {
       who.power += 2;
       return `${who.name} is armed (${who.power})`;
-    }
-}, bomb: {
-    weight: 1, use(who, game) {
+    },
+  },
+  bomb: {
+    weight: 1,
+    use(who, game) {
       let n = 0;
-      for (const a of [...game.actors]) if (a !== who && Math.max(Math.abs(a.x - who.x),
-        Math.abs(a.y - who.y)) <= 2) {
-        a.hurt(game.dice.roll("3d4"), who, game);
-        n++;
-      }
+      for (const a of [...game.actors])
+        if (a !== who && Math.max(Math.abs(a.x - who.x), Math.abs(a.y - who.y)) <= 2) {
+          a.hurt(game.dice.roll("3d4"), who, game);
+          n++;
+        }
       return `${who.name} bombs ${n}`;
-    }
-  }
+    },
+  },
 };
 class Actor {
   static #next = 1;
@@ -274,7 +304,8 @@ class Actor {
     this.onHit?.(o, game);
   }
   step(dx, dy, game) {
-    const x = this.x + dx, y = this.y + dy;
+    const x = this.x + dx,
+      y = this.y + dy;
     if (!game.level.open(x, y)) return false;
     const other = game.at(x, y);
     if (other) {
@@ -291,8 +322,7 @@ class Actor {
       if (--e.turns <= 0) this.effects.splice(this.effects.indexOf(e), 1);
     }
   }
-  act() {
-  }
+  act() {}
   get side() {
     return "monster";
   }
@@ -325,13 +355,16 @@ class Snake extends Actor {
     if (game.sees(this, game.hero) || game.dice.chance(0.3)) game.approach(this, game.hero);
   }
   onHit(o) {
-    if (!o.effects.some(e => e.name === "poison")) o.effects.push({ name: "poison", turns: 4,
-      run: (who, game) => {
-      who.hp -= 1;
-      game.say(`${who.name} suffers`);
-      if (!who.alive) game.dead(who, { name: "poison", kills: 0 });
-    }
-  });
+    if (!o.effects.some(e => e.name === "poison"))
+      o.effects.push({
+        name: "poison",
+        turns: 4,
+        run: (who, game) => {
+          who.hp -= 1;
+          game.say(`${who.name} suffers`);
+          if (!who.alive) game.dead(who, { name: "poison", kills: 0 });
+        },
+      });
   }
 }
 class Hero extends Actor {
@@ -343,8 +376,7 @@ class Hero extends Actor {
     return "hero";
   }
   act(game) {
-    const near = game.actors.filter(a => a !== this && Math.max(Math.abs(a.x - this.x),
-      Math.abs(a.y - this.y)) <= 1);
+    const near = game.actors.filter(a => a !== this && Math.max(Math.abs(a.x - this.x), Math.abs(a.y - this.y)) <= 1);
     if (this.hp < 12) {
       const i = this.pack.findIndex(n => n === "potion");
       if (i >= 0) {
@@ -377,11 +409,10 @@ class Hero extends Actor {
     }
     const targets = [...game.level.items.keys()].map(k => k.split(",").map(Number));
     const stairs = game.level.rooms.at(-1).center;
-    const goal = targets.sort((a, b) => Math.hypot(a[0] - this.x,
-      a[1] - this.y) - Math.hypot(b[0] - this.x, b[1] - this.y))[0] ?? stairs;
-    const {
-      steps
-  } = game.level.path([this.x, this.y], goal, (x, y) => game.at(x, y) !== undefined);
+    const goal =
+      targets.sort((a, b) => Math.hypot(a[0] - this.x, a[1] - this.y) - Math.hypot(b[0] - this.x, b[1] - this.y))[0] ??
+      stairs;
+    const { steps } = game.level.path([this.x, this.y], goal, (x, y) => game.at(x, y) !== undefined);
     if (steps?.length) this.step(steps[0][0] - this.x, steps[0][1] - this.y, game);
     else game.wander(this);
   }
@@ -396,15 +427,18 @@ class Game {
     this.over = null;
     this.hero = new Hero(name);
     this.level = null;
-    this.deaths = {
-  };
+    this.deaths = {};
     this.enter(1);
   }
   enter(depth) {
     this.level = new Level(44, 18, this.dice, depth);
     this.actors = [this.hero];
     [this.hero.x, this.hero.y] = this.level.rooms[0].center;
-    const kinds = [[Rat, 5], [Orc, depth], [Snake, 2]];
+    const kinds = [
+      [Rat, 5],
+      [Orc, depth],
+      [Snake, 2],
+    ];
     for (let i = 0; i < 4 + depth * 2; i++) {
       const K = this.dice.weighted(kinds);
       const a = new K();
@@ -418,8 +452,11 @@ class Game {
         }
       }
     }
-    for (let i = 0; i < 5; i++) this.level.place(this.dice.weighted(Object.entries(ITEMS).map(([n,
-      { weight }]) => [n, weight])), ...this.level.spot());
+    for (let i = 0; i < 5; i++)
+      this.level.place(
+        this.dice.weighted(Object.entries(ITEMS).map(([n, { weight }]) => [n, weight])),
+        ...this.level.spot(),
+      );
   }
   say(text) {
     this.log.push(`${this.turn}: ${text}`);
@@ -428,24 +465,24 @@ class Game {
     return this.actors.find(a => a.x === x && a.y === y);
   }
   sees(a, b) {
-    return Math.hypot(a.x - b.x, a.y - b.y) < 9 && this.level.sight(a.x, a.y,
-      9).has(`${b.x},${b.y}`);
+    return Math.hypot(a.x - b.x, a.y - b.y) < 9 && this.level.sight(a.x, a.y, 9).has(`${b.x},${b.y}`);
   }
   approach(a, b) {
-    const {
-      steps
-  } = this.level.path([a.x, a.y], [b.x, b.y], (x, y) => this.at(x, y) !== undefined);
+    const { steps } = this.level.path([a.x, a.y], [b.x, b.y], (x, y) => this.at(x, y) !== undefined);
     if (steps?.length) a.step(steps[0][0] - a.x, steps[0][1] - a.y, this);
   }
   flee(a, b) {
     let best = null;
     for (const d of Object.values(DIRECTIONS)) {
-      const x = a.x + d[0], y = a.y + d[1];
+      const x = a.x + d[0],
+        y = a.y + d[1];
       if (!this.level.open(x, y) || this.at(x, y)) continue;
       const far = Math.hypot(x - b.x, y - b.y);
-      if (!best || far > best.far) best = {
-        d, far
-    };
+      if (!best || far > best.far)
+        best = {
+          d,
+          far,
+        };
     }
     if (best) a.step(...best.d, this);
   }
@@ -493,9 +530,13 @@ class Game {
     return this;
   }
   save() {
-    return JSON.stringify({ seed: this.seed, turn: this.turn, depth: this.level.depth,
+    return JSON.stringify({
+      seed: this.seed,
+      turn: this.turn,
+      depth: this.level.depth,
       hero: { hp: this.hero.hp, at: [this.hero.x, this.hero.y], pack: this.hero.pack },
-      rolled: this.dice.rolled });
+      rolled: this.dice.rolled,
+    });
   }
   static replay(text) {
     const s = JSON.parse(text);
@@ -506,32 +547,56 @@ class Game {
 }
 const shown = new Level(44, 18, new Dice(5));
 console.log(shown.text());
-console.log(shown.rooms.length, shown.tiles.count(t => t === "."),
-  shown.tiles.count(t => t === "+"), shown.path(shown.rooms[0].center,
-  shown.rooms.at(-1).center).steps.length, shown.sight(...shown.rooms[0].center, 8).size);
+console.log(
+  shown.rooms.length,
+  shown.tiles.count(t => t === "."),
+  shown.tiles.count(t => t === "+"),
+  shown.path(shown.rooms[0].center, shown.rooms.at(-1).center).steps.length,
+  shown.sight(...shown.rooms[0].center, 8).size,
+);
 let total = 0;
-const ends = {
-};
+const ends = {};
 for (let seed = 1; seed <= 26; seed++) {
   const g = new Game(seed * 7919).run(400);
-  ends[(g.over ?? "going on").replace(/\d+$/,
-    "N")] = (ends[(g.over ?? "going on").replace(/\d+$/, "N")] ?? 0) + 1;
+  ends[(g.over ?? "going on").replace(/\d+$/, "N")] = (ends[(g.over ?? "going on").replace(/\d+$/, "N")] ?? 0) + 1;
   total = (total * 31 + g.log.length + g.dice.rolled + g.hero.hp + 100) >>> 0;
   if (seed <= 4) {
-    console.log(seed, g.over, g.turn, g.level.depth, g.hero.hp, g.hero.kills,
-      g.hero.pack.join("+"), JSON.stringify(g.deaths), g.log.length);
+    console.log(
+      seed,
+      g.over,
+      g.turn,
+      g.level.depth,
+      g.hero.hp,
+      g.hero.kills,
+      g.hero.pack.join("+"),
+      JSON.stringify(g.deaths),
+      g.log.length,
+    );
     console.log(g.log.slice(0, 4).join(" | "), "...", g.log.slice(-2).join(" | "));
-    if (seed === 2) console.log(Game.replay(g.save()).log.length === g.log.length,
-      g.level.text(g.actors).split("\n").slice(4, 9).join("\n"));
+    if (seed === 2)
+      console.log(
+        Game.replay(g.save()).log.length === g.log.length,
+        g.level.text(g.actors).split("\n").slice(4, 9).join("\n"),
+      );
   }
 }
 console.log(total, JSON.stringify(Object.entries(ends).sort()));
 const dice = new Dice(3);
-console.log([1, 2, 3, 4].map(() => dice.roll("3d6-2")).join(), dice.pick(["a", "b"]),
-  dice.weighted([["x", 0], ["y", 1]]));
-for (const bad of [() => dice.roll("x"), () => shown.tiles.set(-1, 0, "."),
-  () => Game.replay('{"seed":7919,"turn":3}')]) try {
-  bad();
-} catch (e) {
-  console.log(e.name, e.message.slice(0, 40));
-}
+console.log(
+  [1, 2, 3, 4].map(() => dice.roll("3d6-2")).join(),
+  dice.pick(["a", "b"]),
+  dice.weighted([
+    ["x", 0],
+    ["y", 1],
+  ]),
+);
+for (const bad of [
+  () => dice.roll("x"),
+  () => shown.tiles.set(-1, 0, "."),
+  () => Game.replay('{"seed":7919,"turn":3}'),
+])
+  try {
+    bad();
+  } catch (e) {
+    console.log(e.name, e.message.slice(0, 40));
+  }

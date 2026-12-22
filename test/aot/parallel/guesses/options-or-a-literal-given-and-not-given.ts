@@ -52,7 +52,9 @@ function inLoop(all: Bag[]) {
 }
 class Options {
   limit = 5;
-  get length() { return 6; }
+  get length() {
+    return 6;
+  }
 }
 function copyOf(from: Bag) {
   const made: Bag = {};
@@ -77,8 +79,14 @@ const given: [string, () => Bag][] = [
   ["a list", () => [1, 2, 3]],
 ];
 const forms: [string, (options?: Bag) => unknown][] = [
-  ["||", byOr], ["??", byNullish], ["a default", byDefault], ["|| { limit: 1 }", withAnsweringLiteral], ["|| { limit: 1 }, other names asked", withLiteralThatAnswersNothingAsked],
-  ["|| []", withList], ["stores on it", storesOnIt], ["a ternary", byTernary],
+  ["||", byOr],
+  ["??", byNullish],
+  ["a default", byDefault],
+  ["|| { limit: 1 }", withAnsweringLiteral],
+  ["|| { limit: 1 }, other names asked", withLiteralThatAnswersNothingAsked],
+  ["|| []", withList],
+  ["stores on it", storesOnIt],
+  ["a ternary", byTernary],
 ];
 const log: string[] = [];
 for (const [form, ask] of forms) {

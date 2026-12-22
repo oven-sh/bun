@@ -1,6 +1,10 @@
-function use(callback) { return callback(); }
+function use(callback) {
+  return callback();
+}
 function outer(n) {
-  function visit() { return () => table.n; }
+  function visit() {
+    return () => table.n;
+  }
   const table = { n };
   return use(use(visit));
 }

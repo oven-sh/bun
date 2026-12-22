@@ -1,6 +1,10 @@
 import { test } from "bun:test";
-let turns = 0, on = true;
-const tick = () => { turns++; if (on) setImmediate(tick); };
+let turns = 0,
+  on = true;
+const tick = () => {
+  turns++;
+  if (on) setImmediate(tick);
+};
 const ask = async label => {
   const before = turns;
   const word = (await import("./late.mjs")).v;

@@ -1,1 +1,2 @@
-import { order } from "./log.js"; order.push("behind");
+import { order } from "./log.js";
+order.push("behind");

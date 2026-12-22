@@ -6,7 +6,17 @@ function M() {
 }
 const before = new M();
 const one = new M();
-Object.defineProperty(one, "b", { configurable: true, enumerable: true, get() { log.push("get"); return 4; }, set(value) { log.push("set " + value); } });
+Object.defineProperty(one, "b", {
+  configurable: true,
+  enumerable: true,
+  get() {
+    log.push("get");
+    return 4;
+  },
+  set(value) {
+    log.push("set " + value);
+  },
+});
 one.b = 9;
 const after = new M();
 after.b++;

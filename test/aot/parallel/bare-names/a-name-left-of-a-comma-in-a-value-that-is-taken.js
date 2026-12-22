@@ -67,7 +67,7 @@ show("a class", () => {
   return first;
 });
 show("in a statement", () => {
-  inner, 1;
+  (inner, 1);
   let inner;
   return 1;
 });

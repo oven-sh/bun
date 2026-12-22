@@ -42,7 +42,9 @@ export async function fortunes(): Promise<Response> {
   const fortunes = await allFortunes();
   fortunes.push({ id: 0, message: "Additional fortune added at request time." });
   fortunes.sort((a, b) => (a.message < b.message ? -1 : a.message > b.message ? 1 : 0));
-  return new Response(renderFortunes(fortunes), { headers: { ...headers, "Content-Type": "text/html; charset=utf-8" } });
+  return new Response(renderFortunes(fortunes), {
+    headers: { ...headers, "Content-Type": "text/html; charset=utf-8" },
+  });
 }
 
 export async function updates(request: Request): Promise<Response> {

@@ -57,4 +57,18 @@ function ofGenerator(n) {
   return total;
 }
 for (const n of [0, 1, 2, 7, 8, 9, 15, 16, 17, 23, 24, 25, 63, 64, 65, 100, 255, 1000, 1023, 1024, 1031])
-  console.log(n, plain(n), seenAt(n, 0), seenAt(n, 7), seenAt(n, 8), seenAt(n, 12), seenAt(n, n - 1), largestSoFar(n), storedEveryTurn(n), leftEarly(n, 40), leftEarly(n, 1e9), downwards(n), ofGenerator(n));
+  console.log(
+    n,
+    plain(n),
+    seenAt(n, 0),
+    seenAt(n, 7),
+    seenAt(n, 8),
+    seenAt(n, 12),
+    seenAt(n, n - 1),
+    largestSoFar(n),
+    storedEveryTurn(n),
+    leftEarly(n, 40),
+    leftEarly(n, 1e9),
+    downwards(n),
+    ofGenerator(n),
+  );

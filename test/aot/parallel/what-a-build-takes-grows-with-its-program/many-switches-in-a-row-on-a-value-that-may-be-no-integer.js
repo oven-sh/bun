@@ -11,11 +11,16 @@ for (let copy = 0; copy < copies; copy++) {
   lines.push(`function f${copy}(k) { hit: {`);
   for (let row = 0; row < size; row++) {
     const first = row & 1 ? 0 : row * 4;
-    lines.push(`  switch (k) { case ${first}: case ${first + 1}: case ${first + 2}: case ${first + 3}: break hit; case ${size * 4 + 9 + row}: break; }`);
+    lines.push(
+      `  switch (k) { case ${first}: case ${first + 1}: case ${first + 2}: case ${first + 3}: break hit; case ${size * 4 + 9 + row}: break; }`,
+    );
   }
   lines.push(`  return ${copy}; } return ${copy + 1}; }`);
 }
 lines.push("let sum = 0;");
-for (let copy = 0; copy < copies; copy++) lines.push(`for (let k = -2; k < ${size * 5 + 12}; k++) sum = sum * 3 % 1000003 + f${copy}(k) + f${copy}(k + 0.5)${copy & 1 ? ` + f${copy}(String(k)) + f${copy}(k & 1 ? null : undefined)` : ""};`);
+for (let copy = 0; copy < copies; copy++)
+  lines.push(
+    `for (let k = -2; k < ${size * 5 + 12}; k++) sum = sum * 3 % 1000003 + f${copy}(k) + f${copy}(k + 0.5)${copy & 1 ? ` + f${copy}(String(k)) + f${copy}(k & 1 ? null : undefined)` : ""};`,
+  );
 lines.push("console.log(sum);");
 console.log(lines.join("\n"));

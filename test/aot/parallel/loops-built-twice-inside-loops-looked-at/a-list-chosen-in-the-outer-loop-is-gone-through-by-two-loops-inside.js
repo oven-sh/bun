@@ -1,6 +1,7 @@
 // The outer loop chooses one of two lists whose elements nobody knows; two loops inside go through the chosen list, and behind the innermost the largest element is kept.
 function tally(first, second) {
-  let hits = 0, largest = 0;
+  let hits = 0,
+    largest = 0;
   for (let turn = 0; turn < first.length; turn++) {
     const chosen = turn % 2 ? first : second;
     for (let at = 0; at < chosen.length; at++) {

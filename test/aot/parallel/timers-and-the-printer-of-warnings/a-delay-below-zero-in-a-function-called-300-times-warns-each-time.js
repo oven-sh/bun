@@ -1,5 +1,7 @@
 let heard = 0;
-process.on("warning", () => { heard++; });
+process.on("warning", () => {
+  heard++;
+});
 let work = 0;
 function arm(delay) {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

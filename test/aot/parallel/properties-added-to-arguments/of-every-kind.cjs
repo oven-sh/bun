@@ -1,5 +1,6 @@
 // Stores that add properties to arguments objects of every kind.
-const say = (...values) => console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
+const say = (...values) =>
+  console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
 const attempt = body => {
   try {
     return body();
@@ -8,14 +9,38 @@ const attempt = body => {
   }
 };
 const own = object => Reflect.ownKeys(object).map(String).join();
-function plain() { return arguments; }
-function mapped(a, b) { a = "changed"; return arguments; }
-function mappedLater(a, b) { const held = arguments; held.tag = a; b = "second"; return held; }
-function captured(a, b) { const set = value => { a = value; }; set("captured"); return arguments; }
-function defaults(a = 1, b) { return arguments; }
-function rest(a, ...others) { return arguments; }
+function plain() {
+  return arguments;
+}
+function mapped(a, b) {
+  a = "changed";
+  return arguments;
+}
+function mappedLater(a, b) {
+  const held = arguments;
+  held.tag = a;
+  b = "second";
+  return held;
+}
+function captured(a, b) {
+  const set = value => {
+    a = value;
+  };
+  set("captured");
+  return arguments;
+}
+function defaults(a = 1, b) {
+  return arguments;
+}
+function rest(a, ...others) {
+  return arguments;
+}
 const strictOnes = require("node:vm").runInThisContext("(function () { 'use strict'; return arguments; })");
-class Strict { static get(a, b) { return arguments; } }
+class Strict {
+  static get(a, b) {
+    return arguments;
+  }
+}
 const kinds = { plain, mapped, mappedLater, captured, defaults, rest, strict: Strict.get, outside: strictOnes };
 
 function add(object, i) {
@@ -26,7 +51,17 @@ function add(object, i) {
 for (const [name, make] of Object.entries(kinds)) {
   let last;
   for (let i = 0; i < 60; i++) last = add(make(i, "two", "three"), i);
-  say(name, own(last), last.length, last[0], last[1], last.tag, last.other, Array.from(last), Object.prototype.toString.call(last));
+  say(
+    name,
+    own(last),
+    last.length,
+    last[0],
+    last[1],
+    last.tag,
+    last.other,
+    Array.from(last),
+    Object.prototype.toString.call(last),
+  );
 }
 
 function addInLoop(count) {
@@ -40,25 +75,67 @@ function addInLoop(count) {
 }
 say("addInLoop", addInLoop(300));
 
-const names = ["0", "1", "2", "7", "-1", "01", "1.5", "length", "callee", "caller", "constructor", "toString", "then", "__proto__", "4294967295"];
+const names = [
+  "0",
+  "1",
+  "2",
+  "7",
+  "-1",
+  "01",
+  "1.5",
+  "length",
+  "callee",
+  "caller",
+  "constructor",
+  "toString",
+  "then",
+  "__proto__",
+  "4294967295",
+];
 for (const [kind, make] of Object.entries(kinds)) {
   for (const key of names) {
     let found;
     for (let i = 0; i < 4; i++) {
       const object = make(1, 2);
-      const result = attempt(() => { object[key] = "new" + i; });
+      const result = attempt(() => {
+        object[key] = "new" + i;
+      });
       object.after = i;
-      found = [result === undefined ? "stored" : result.split(":")[0], own(object), attempt(() => String(object[key])).split(":")[0], attempt(() => Array.from(object).length)];
+      found = [
+        result === undefined ? "stored" : result.split(":")[0],
+        own(object),
+        attempt(() => String(object[key])).split(":")[0],
+        attempt(() => Array.from(object).length),
+      ];
     }
     say(kind, key, found);
   }
 }
-function setLength(object) { object.length = 1; object.tag = 1; return object; }
-function setIterator(object) { object[Symbol.iterator] = function* () { yield "own"; }; object.tag = 2; return object; }
-function setCallee(object) { object.callee = "c"; object.tag = 3; return object; }
+function setLength(object) {
+  object.length = 1;
+  object.tag = 1;
+  return object;
+}
+function setIterator(object) {
+  object[Symbol.iterator] = function* () {
+    yield "own";
+  };
+  object.tag = 2;
+  return object;
+}
+function setCallee(object) {
+  object.callee = "c";
+  object.tag = 3;
+  return object;
+}
 for (const [kind, make] of Object.entries(kinds)) {
   for (let i = 0; i < 5; i++) {
-    const results = [setLength, setIterator, setCallee].map(change => attempt(() => { const object = change(make("a", "b")); return [own(object), [...object], object.length]; }));
+    const results = [setLength, setIterator, setCallee].map(change =>
+      attempt(() => {
+        const object = change(make("a", "b"));
+        return [own(object), [...object], object.length];
+      }),
+    );
     if (i === 4) say("special", kind, results);
   }
 }
@@ -66,10 +143,25 @@ for (const [kind, make] of Object.entries(kinds)) {
   for (let i = 0; i < 9; i++) {
     const object = make(1, 2);
     const seen = [];
-    if (i % 3 === 1) Object.setPrototypeOf(object, { set tag(value) { seen.push(value); } });
+    if (i % 3 === 1)
+      Object.setPrototypeOf(object, {
+        set tag(value) {
+          seen.push(value);
+        },
+      });
     if (i % 3 === 2) Object.freeze(object);
-    const result = attempt(() => { object.tag = i; });
-    if (i > 5) say("prototype", kind, i % 3, seen, Object.prototype.hasOwnProperty.call(object, "tag"), result === undefined ? "" : result.split(":")[0]);
+    const result = attempt(() => {
+      object.tag = i;
+    });
+    if (i > 5)
+      say(
+        "prototype",
+        kind,
+        i % 3,
+        seen,
+        Object.prototype.hasOwnProperty.call(object, "tag"),
+        result === undefined ? "" : result.split(":")[0],
+      );
   }
 }
 function deletes(object, i) {
@@ -104,4 +196,7 @@ for (let i = 0; i < 120; i++) {
   if (i % 40 === 0) Bun.gc(true);
 }
 Bun.gc(true);
-say("kept", kept.map(object => [object.label.deep, object.length]));
+say(
+  "kept",
+  kept.map(object => [object.label.deep, object.length]),
+);

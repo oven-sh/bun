@@ -8,7 +8,15 @@ Bun.connect({
   socket: {
     data() {},
     connectError(socket, error) {
-      console.log(error instanceof Error, Object.getPrototypeOf(error) === Error.prototype, error.name, error.code, error.syscall, typeof error.message, typeof error.stack);
+      console.log(
+        error instanceof Error,
+        Object.getPrototypeOf(error) === Error.prototype,
+        error.name,
+        error.code,
+        error.syscall,
+        typeof error.message,
+        typeof error.stack,
+      );
     },
   },
 }).catch(error => console.log("rejected", error.code));

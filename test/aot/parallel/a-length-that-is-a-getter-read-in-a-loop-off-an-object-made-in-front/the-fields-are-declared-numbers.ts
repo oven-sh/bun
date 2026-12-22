@@ -1,10 +1,24 @@
-class Box { n: number; m: number; declare extra: any; constructor() { this.n = 0; this.m = 7; } get length() { this.n = this.n + 1; return this.n; } }
+class Box {
+  n: number;
+  m: number;
+  declare extra: any;
+  constructor() {
+    this.n = 0;
+    this.m = 7;
+  }
+  get length() {
+    this.n = this.n + 1;
+    return this.n;
+  }
+}
 function run(rows: any, times: any, key: any, index: any, field: any, other: any, list: any): string {
   const out: string[] = [];
   for (let i = 0; i < rows; i++) {
     const c: any = new Box();
     let total = 0;
-    for (let j = 0; j < times; j++) { total = total + c.length; }
+    for (let j = 0; j < times; j++) {
+      total = total + c.length;
+    }
     out.push(total + "/" + c.n + "/" + c.m + "/" + Object.keys(c).join("+"));
   }
   return out.join(" ");

@@ -6,8 +6,12 @@ const p3 = { d: 1, id: 3 };
 const p4 = { id: 4, e: 1 };
 const parts: Part[] = [p0, p1, p2, p3, p4];
 function sum(list: Part[]): string {
-  let total = 0, notes = "";
-  for (const part of list) { total += part.id; if (part.note !== undefined) notes += part.note; }
+  let total = 0,
+    notes = "";
+  for (const part of list) {
+    total += part.id;
+    if (part.note !== undefined) notes += part.note;
+  }
   return total + notes;
 }
 let text = sum(parts);

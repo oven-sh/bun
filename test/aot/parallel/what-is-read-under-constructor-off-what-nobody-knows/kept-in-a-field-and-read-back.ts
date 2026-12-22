@@ -9,5 +9,8 @@ class Holder {
     return typeof this.held;
   }
 }
-const holders = [new Holder(JSON.parse("{}").constructor), new Holder(JSON.parse('{"constructor":"text"}').constructor)];
+const holders = [
+  new Holder(JSON.parse("{}").constructor),
+  new Holder(JSON.parse('{"constructor":"text"}').constructor),
+];
 console.log(holders.map(holder => holder.kind()).join(" "));

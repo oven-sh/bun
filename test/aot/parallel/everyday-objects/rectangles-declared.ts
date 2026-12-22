@@ -7,7 +7,10 @@ abstract class Shape {
   }
 }
 class Rectangle extends Shape {
-  constructor(private width: number, private height: number) {
+  constructor(
+    private width: number,
+    private height: number,
+  ) {
     super("rectangle");
   }
   area(): number {
@@ -19,7 +22,8 @@ class Rectangle extends Shape {
     return this;
   }
 }
-const show = (width: number, height: number): string => new Rectangle(width, height).grow(1).describe() + " " + Object.keys(new Rectangle(1, 1)).join();
+const show = (width: number, height: number): string =>
+  new Rectangle(width, height).grow(1).describe() + " " + Object.keys(new Rectangle(1, 1)).join();
 console.log(show(1, 2));
 console.log(show(10, 20));
 console.log(show(0, -1));

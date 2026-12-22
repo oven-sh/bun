@@ -1,8 +1,24 @@
 // What strict code refuses stays a SyntaxError of the run, in TypeScript too.
 const say = (...a: any[]) => console.log(...a);
-const attempt = (name: number, f: () => any) => { try { say(name, typeof f()); } catch (e: any) { say(name, e.name, e.message); } };
-function own() { "use strict"; }
-function mixed(this: any, x: any): any { if (x) function inner() {} l: for (;;) { break l; } delete x.y; [x.z] = [1]; return new.target; }
+const attempt = (name: number, f: () => any) => {
+  try {
+    say(name, typeof f());
+  } catch (e: any) {
+    say(name, e.name, e.message);
+  }
+};
+function own() {
+  "use strict";
+}
+function mixed(this: any, x: any): any {
+  if (x) function inner() {}
+  l: for (;;) {
+    break l;
+  }
+  delete x.y;
+  [x.z] = [1];
+  return new.target;
+}
 attempt(1, () => new Function("a", "'use strict'; arguments = 1;"));
 attempt(2, () => new Function("a", "'use strict'; arguments++;"));
 attempt(3, () => new Function("a", "'use strict'; var arguments;"));
@@ -23,4 +39,11 @@ attempt(17, () => new Function("a", "return /(/;"));
 attempt(18, () => new Function("a", "return /a/gg;"));
 attempt(19, () => eval("(function () { 'use strict'; arguments = 1; })"));
 attempt(20, () => eval("(function () { 'use strict'; { function f() {} function f() {} } })"));
-attempt(21, () => new Function("a", "if (a) function f() {} l: function g() {} { function h() {} function h() {} } arguments = 1; var yield, let; return typeof f + typeof h;"));
+attempt(
+  21,
+  () =>
+    new Function(
+      "a",
+      "if (a) function f() {} l: function g() {} { function h() {} function h() {} } arguments = 1; var yield, let; return typeof f + typeof h;",
+    ),
+);

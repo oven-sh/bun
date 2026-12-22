@@ -1,5 +1,6 @@
 function take(n) {
-  let s = "", t = "";
+  let s = "",
+    t = "";
   for (let i = 0; i < n; i++) {
     s += "a" + i;
     t += "b";

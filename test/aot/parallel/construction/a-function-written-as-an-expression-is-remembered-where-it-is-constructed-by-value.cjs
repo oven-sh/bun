@@ -3,10 +3,18 @@
 // It is remembered beside the callee now. The memory is wiped at each collection, so the slow road runs about once a collection and not once a birth.
 // COUNTER: CreateThisSlowPaths <= 6400
 "use strict";
-const holders = { plain: function () { }, storing: function (x, y) { this.x = x; this.y = y; } }, keys = JSON.parse('["plain","storing"]');
+const holders = {
+    plain: function () {},
+    storing: function (x, y) {
+      this.x = x;
+      this.y = y;
+    },
+  },
+  keys = JSON.parse('["plain","storing"]');
 let sum = 0;
 for (let turn = 0; turn < 32000; turn++) {
-  const empty = new holders[keys[0]](), filled = new holders[keys[1]](turn, 2);
+  const empty = new holders[keys[0]](),
+    filled = new holders[keys[1]](turn, 2);
   sum = (sum + filled.x + filled.y + Object.keys(empty).length) % 1000003;
 }
 console.log(sum);

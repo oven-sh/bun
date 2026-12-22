@@ -5,5 +5,10 @@ export async function GET() {
   const jar = await cookies();
   jar.set("who", "ada", { httpOnly: true, path: "/", sameSite: "lax" });
   jar.set("second", "1");
-  return NextResponse.json({ set: jar.getAll().map(cookie => cookie.name).sort() });
+  return NextResponse.json({
+    set: jar
+      .getAll()
+      .map(cookie => cookie.name)
+      .sort(),
+  });
 }

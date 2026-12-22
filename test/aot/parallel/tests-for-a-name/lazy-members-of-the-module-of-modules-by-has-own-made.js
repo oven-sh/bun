@@ -1,3 +1,4 @@
 const held = require("node:module");
-for (const word of JSON.parse("[\"_cache\", \"createRequire\", \"nothingOfTheKind\"]")) console.log(word, Object.hasOwn(held, word));
+for (const word of JSON.parse('["_cache", "createRequire", "nothingOfTheKind"]'))
+  console.log(word, Object.hasOwn(held, word));
 console.log("end");

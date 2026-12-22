@@ -37,5 +37,12 @@ const Current: any = class Derived extends mix(Plain) {
 for (let round = 0; round < 5; round++) {
   if (round === 3) Object.setPrototypeOf(Current, Other);
   const made = Current.make();
-  console.log(made.describe(), Current.label(), Current.kind, Current.count, made instanceof Plain, made instanceof Other);
+  console.log(
+    made.describe(),
+    Current.label(),
+    Current.kind,
+    Current.count,
+    made instanceof Plain,
+    made instanceof Other,
+  );
 }

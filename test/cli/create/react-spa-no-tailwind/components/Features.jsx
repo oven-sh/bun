@@ -5,15 +5,13 @@ const FEATURES = [
   {
     icon: "⚡️",
     title: "Lightning Fast",
-    description:
-      "Built from scratch in Zig, Bun is focused on performance and developer experience",
+    description: "Built from scratch in Zig, Bun is focused on performance and developer experience",
     highlight: "Zig",
   },
   {
     icon: "🎯",
     title: "All-in-One",
-    description:
-      "Bundler, test runner, and npm-compatible package manager in a single tool",
+    description: "Bundler, test runner, and npm-compatible package manager in a single tool",
   },
   {
     icon: "🚀",
@@ -24,21 +22,18 @@ const FEATURES = [
   {
     icon: "📦",
     title: "Package Management",
-    description:
-      "Native package manager that can install dependencies up to 30x faster than npm",
+    description: "Native package manager that can install dependencies up to 30x faster than npm",
     highlight: "30x faster",
   },
   {
     icon: "🧪",
     title: "Testing Made Simple",
-    description:
-      "Built-in test runner with Jest-compatible API and snapshot testing",
+    description: "Built-in test runner with Jest-compatible API and snapshot testing",
   },
   {
     icon: "🔥",
     title: "Hot Reloading",
-    description:
-      "Lightning-fast hot module replacement (HMR) for rapid development",
+    description: "Lightning-fast hot module replacement (HMR) for rapid development",
   },
 ];
 

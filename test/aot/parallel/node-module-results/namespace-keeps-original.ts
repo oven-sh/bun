@@ -1,7 +1,9 @@
 import * as paths from "node:path";
 import path from "path";
 function total(count: number): string {
-  let length = 0, text = "", other = 0;
+  let length = 0,
+    text = "",
+    other = 0;
   for (let i = 0; i < count; i++) {
     const joined = paths.join("a", "b" + i);
     if (typeof joined === "string") {

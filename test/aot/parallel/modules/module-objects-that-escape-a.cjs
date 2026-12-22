@@ -3,4 +3,11 @@ const held = module;
 held.exports = function total(box) {
   return box.get("a") + box.get("b");
 };
-console.log(held.exports(new Map([["a", 1], ["b", 2]])));
+console.log(
+  held.exports(
+    new Map([
+      ["a", 1],
+      ["b", 2],
+    ]),
+  ),
+);

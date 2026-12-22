@@ -1,8 +1,11 @@
 "use strict";
-const said = [], more = process.argv.length > 99 ? 1 : 0;
+const said = [],
+  more = process.argv.length > 99 ? 1 : 0;
 const kept = [];
 for (let turn = 0; turn < 6 + more; turn++) {
-  const keys = Object.keys(JSON.parse('{"alpha' + turn + '":1,"beta' + turn + '":2,"gamma' + turn + '":3,"delta' + turn + '":4}'));
+  const keys = Object.keys(
+    JSON.parse('{"alpha' + turn + '":1,"beta' + turn + '":2,"gamma' + turn + '":3,"delta' + turn + '":4}'),
+  );
   let lengths = 0;
   for (const key of keys) lengths += JSON.stringify(key).length;
   Bun.gc(true);

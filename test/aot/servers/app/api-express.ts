@@ -1,6 +1,16 @@
 import express from "express";
 import type { AddressInfo } from "node:net";
-import { ApiError, createTask, findUserByToken, loadTask, loadTaskPage, parseId, type Failure, type NewTask, type User } from "./api-store";
+import {
+  ApiError,
+  createTask,
+  findUserByToken,
+  loadTask,
+  loadTaskPage,
+  parseId,
+  type Failure,
+  type NewTask,
+  type User,
+} from "./api-store";
 
 let served = 0;
 
@@ -45,7 +55,9 @@ app.get("/api/projects/:projectId/tasks/:taskId", (req, res) => {
 });
 
 app.get("/api/projects/:projectId/tasks", (req, res) => {
-  res.json(loadTaskPage(res.locals.user as User, parseId(req.params.projectId), text(req.query.status), text(req.query.limit)));
+  res.json(
+    loadTaskPage(res.locals.user as User, parseId(req.params.projectId), text(req.query.status), text(req.query.limit)),
+  );
 });
 
 app.post("/api/projects/:projectId/tasks", express.text({ type: "application/json" }), (req, res) => {

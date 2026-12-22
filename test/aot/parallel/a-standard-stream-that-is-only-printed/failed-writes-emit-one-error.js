@@ -19,10 +19,14 @@ if (process.env.REPORT_OF_CHILD) {
 } else if (fs.existsSync("/dev/full")) {
   const folder = fs.mkdtempSync(require("node:os").tmpdir() + "/full-");
   const report = folder + "/report";
-  const { status } = require("node:child_process").spawnSync(process.execPath, Bun.main.includes("$bunfs") ? [] : [Bun.main], {
-    stdio: ["ignore", fs.openSync("/dev/full", "w"), "ignore"],
-    env: { ...process.env, REPORT_OF_CHILD: report },
-  });
+  const { status } = require("node:child_process").spawnSync(
+    process.execPath,
+    Bun.main.includes("$bunfs") ? [] : [Bun.main],
+    {
+      stdio: ["ignore", fs.openSync("/dev/full", "w"), "ignore"],
+      env: { ...process.env, REPORT_OF_CHILD: report },
+    },
+  );
   console.log(status + "\n" + fs.readFileSync(report, "utf8"));
   fs.rmSync(folder, { recursive: true });
 }

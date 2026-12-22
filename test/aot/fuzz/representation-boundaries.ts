@@ -46,7 +46,9 @@ function attempt(run: () => unknown): string {
   }
 }`;
 
-const sizes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025];
+const sizes = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025,
+];
 const largeSizes = [4095, 4096, 4097, 9999, 10000, 10001, 65535, 65536, 65537, 99999, 100000, 100001];
 const fillings: Record<string, string> = {
   "bits-7": "i % 100",
@@ -61,7 +63,34 @@ const fillings: Record<string, string> = {
   zeros: "0",
   constant: "7",
 };
-const arrivals = ["127", "128", "-128", "-129", "255", "256", "32767", "32768", "-32768", "-32769", "65535", "65536", "2147483647", "2147483648", "-2147483648", "-2147483649", "4294967295", "4294967296", "0.5", "-0", "NaN", "Infinity", "1e21", "9007199254740992", "1", "0"];
+const arrivals = [
+  "127",
+  "128",
+  "-128",
+  "-129",
+  "255",
+  "256",
+  "32767",
+  "32768",
+  "-32768",
+  "-32769",
+  "65535",
+  "65536",
+  "2147483647",
+  "2147483648",
+  "-2147483648",
+  "-2147483649",
+  "4294967295",
+  "4294967296",
+  "0.5",
+  "-0",
+  "NaN",
+  "Infinity",
+  "1e21",
+  "9007199254740992",
+  "1",
+  "0",
+];
 // `a` is the array, `V` the arriving value, `M` an index in the middle.
 const listSteps: string[] = [
   "a[0] = V;",
@@ -122,10 +151,10 @@ const listSteps: string[] = [
   "for (let k = 0; k < a.length; k++) a[k] = -a[k];",
   "for (let k = 0; k < a.length; k++) a[k] = a[k] / 2;",
   "for (let k = 0; k < a.length; k++) a[k]++;",
-  "out += show(a.includes(V)) + show(a.indexOf(V)) + show(a.lastIndexOf(V)) + \" \";",
-  "out += show(a.at(-1)) + show(a.at(M)) + show(a.find(x => x === (V as number))) + \" \";",
-  "out += show(Math.max(...a.slice(0, 50))) + show(a.reduce((s, x) => s + x, 0)) + \" \";",
-  "out += a.slice(0, 4).join() + JSON.stringify(a.slice(-2)) + \" \";",
+  'out += show(a.includes(V)) + show(a.indexOf(V)) + show(a.lastIndexOf(V)) + " ";',
+  'out += show(a.at(-1)) + show(a.at(M)) + show(a.find(x => x === (V as number))) + " ";',
+  'out += show(Math.max(...a.slice(0, 50))) + show(a.reduce((s, x) => s + x, 0)) + " ";',
+  'out += a.slice(0, 4).join() + JSON.stringify(a.slice(-2)) + " ";',
 ];
 
 const memberValue = (i: number) => [`${i}`, `${i}.5`, `"t${i}"`, `${i % 2 === 0}`, `${i * 100003}`, `-${i}`][i % 6];
@@ -151,10 +180,90 @@ const objectSteps: string[] = [
   "Object.setPrototypeOf(o, { inherited: 1 });",
 ];
 
-const bigBorders = ["9223372036854775807n", "9223372036854775808n", "-9223372036854775808n", "-9223372036854775809n", "18446744073709551615n", "18446744073709551616n", "4294967295n", "4294967296n", "9007199254740993n", "0n", "-1n"];
-const bigReads = ["x + 1n", "x - 1n", "x * x", "x * -1n", "-x", "x / 3n", "x % 7n", "x << 1n", "x >> 1n", "x >> 64n", "x << 64n", "x & 0xffffffffffffffffn", "x | 1n", "x ^ -1n", "~x", "x ** 2n", "BigInt.asIntN(64, x)", "BigInt.asUintN(64, x)", "BigInt.asIntN(63, x)", "BigInt.asUintN(65, x + 1n)", "Number(x)", "x > 9223372036854775807", "(x as any) == 18446744073709551616", "x < 1e19", "new BigInt64Array([x])[0]", "new BigUint64Array([x])[0]", "x.toString(16)", "BigInt(x.toString())", "x === BigInt.asIntN(64, x)", "typeof (x + 1n)", "x ? 1 : 0", "BigInt(Number(x)) - x"];
-const characters = [0, 1, 0x7f, 0x80, 0xff, 0x100, 0x17f, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xfffe, 0xffff, 0x41, 0x61, 0xdf, 0x130];
-const characterReads = ["c.length", "c.charCodeAt(0)", "c.codePointAt(0)", "c + c", '(c + "a").length', '("a" + c).charCodeAt(1)', "c.toUpperCase()", "c.toLowerCase()", 'c === "\\u00ff"', 'c < "a"', 'c > "\\u0100"', "c.repeat(3).length", "[...c].length", "encodeURIComponent(c)", "JSON.stringify(c)", "c.normalize().length", 'c.padStart(3, c)', "c.localeCompare(c)", "new TextEncoder().encode(c).length", '("x" + c + "y").indexOf(c)', '("x" + c + "y").split(c).length', "c.at(0) === c", "c[0] === c", "String.fromCharCode(c.charCodeAt(0) + 1).charCodeAt(0)", "c.trim().length", "/^\\w$/.test(c)", "/^.$/u.test(c)", "(c as any).isWellFormed()", "c.concat(c, c).lastIndexOf(c)", "({ [c]: 1 })[c]", "new Map([[c, 1]]).get(c)"];
+const bigBorders = [
+  "9223372036854775807n",
+  "9223372036854775808n",
+  "-9223372036854775808n",
+  "-9223372036854775809n",
+  "18446744073709551615n",
+  "18446744073709551616n",
+  "4294967295n",
+  "4294967296n",
+  "9007199254740993n",
+  "0n",
+  "-1n",
+];
+const bigReads = [
+  "x + 1n",
+  "x - 1n",
+  "x * x",
+  "x * -1n",
+  "-x",
+  "x / 3n",
+  "x % 7n",
+  "x << 1n",
+  "x >> 1n",
+  "x >> 64n",
+  "x << 64n",
+  "x & 0xffffffffffffffffn",
+  "x | 1n",
+  "x ^ -1n",
+  "~x",
+  "x ** 2n",
+  "BigInt.asIntN(64, x)",
+  "BigInt.asUintN(64, x)",
+  "BigInt.asIntN(63, x)",
+  "BigInt.asUintN(65, x + 1n)",
+  "Number(x)",
+  "x > 9223372036854775807",
+  "(x as any) == 18446744073709551616",
+  "x < 1e19",
+  "new BigInt64Array([x])[0]",
+  "new BigUint64Array([x])[0]",
+  "x.toString(16)",
+  "BigInt(x.toString())",
+  "x === BigInt.asIntN(64, x)",
+  "typeof (x + 1n)",
+  "x ? 1 : 0",
+  "BigInt(Number(x)) - x",
+];
+const characters = [
+  0, 1, 0x7f, 0x80, 0xff, 0x100, 0x17f, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xfffe, 0xffff,
+  0x41, 0x61, 0xdf, 0x130,
+];
+const characterReads = [
+  "c.length",
+  "c.charCodeAt(0)",
+  "c.codePointAt(0)",
+  "c + c",
+  '(c + "a").length',
+  '("a" + c).charCodeAt(1)',
+  "c.toUpperCase()",
+  "c.toLowerCase()",
+  'c === "\\u00ff"',
+  'c < "a"',
+  'c > "\\u0100"',
+  "c.repeat(3).length",
+  "[...c].length",
+  "encodeURIComponent(c)",
+  "JSON.stringify(c)",
+  "c.normalize().length",
+  "c.padStart(3, c)",
+  "c.localeCompare(c)",
+  "new TextEncoder().encode(c).length",
+  '("x" + c + "y").indexOf(c)',
+  '("x" + c + "y").split(c).length',
+  "c.at(0) === c",
+  "c[0] === c",
+  "String.fromCharCode(c.charCodeAt(0) + 1).charCodeAt(0)",
+  "c.trim().length",
+  "/^\\w$/.test(c)",
+  "/^.$/u.test(c)",
+  "(c as any).isWellFormed()",
+  "c.concat(c, c).lastIndexOf(c)",
+  "({ [c]: 1 })[c]",
+  "new Map([[c, 1]]).get(c)",
+];
 
 export function generate(random: Random): string {
   const names: string[] = [];
@@ -163,13 +272,26 @@ export function generate(random: Random): string {
   const scenes = random.between(4, 8);
   const nameOf = (i: number) => "k" + i.toString(36);
   for (let id = 1; id <= scenes; id++) {
-    const family = random.weighted([[6, "list"], [3, "object"], [2, "class"], [3, "table"], [2, "switch"], [1, "text"], [1, "integer"]] as const);
+    const family = random.weighted([
+      [6, "list"],
+      [3, "object"],
+      [2, "class"],
+      [3, "table"],
+      [2, "switch"],
+      [1, "text"],
+      [1, "integer"],
+    ] as const);
     if (family === "list") {
       const size = random.chance(0.2) ? random.pick(largeSizes) : random.pick(sizes);
       const filling = random.pick(Object.keys(fillings));
       const how = random.pick(["pushed", "sized", "from", "literal"]);
       const count = random.between(2, 6);
-      const chosen = Array.from({ length: count }, () => random.pick(listSteps).replaceAll("V", () => random.pick(arrivals)).replace(/\bM\b/g, String(size >> 1)));
+      const chosen = Array.from({ length: count }, () =>
+        random
+          .pick(listSteps)
+          .replaceAll("V", () => random.pick(arrivals))
+          .replace(/\bM\b/g, String(size >> 1)),
+      );
       names.push(["list", size, filling, how, count].join("-"));
       const each = fillings[filling];
       const made =
@@ -180,11 +302,15 @@ export function generate(random: Random): string {
             : how === "from"
               ? `let a: number[] = Array.from({ length: ${size} }, (_, i) => ${each});`
               : `let a: number[] = [];\n  for (let i = 0; i < ${size}; i++) a.push(${each});`;
-      text.push(`function scene${id}(): void {\n  ${made}\n  let out = digestOfList(a);\n${chosen.map(step => `  try {\n  ${step}\n  } catch (error) {\n    out += " " + (error as Error).name;\n  }\n  out += " | " + digestOfList(a);`).join("\n")}\n  console.log("${id}: " + out);\n}`);
+      text.push(
+        `function scene${id}(): void {\n  ${made}\n  let out = digestOfList(a);\n${chosen.map(step => `  try {\n  ${step}\n  } catch (error) {\n    out += " " + (error as Error).name;\n  }\n  out += " | " + digestOfList(a);`).join("\n")}\n  console.log("${id}: " + out);\n}`,
+      );
     } else if (family === "object" || family === "class") {
       const size = random.pick([...sizes.filter(n => n <= 257), 1000]);
       const more = random.pick([1, 2, 3, 5, 8, 9, 17, 33, 65, 129, 300]);
-      const chosen = random.sample(objectSteps, random.between(1, 4)).map(step => step.replaceAll("MORE", String(more)));
+      const chosen = random
+        .sample(objectSteps, random.between(1, 4))
+        .map(step => step.replaceAll("MORE", String(more)));
       names.push([family, size, more, chosen.length].join("-"));
       const members = Array.from({ length: size }, (_, i) => i);
       const extra = random.between(0, 9);
@@ -193,8 +319,18 @@ export function generate(random: Random): string {
           ? `let o: Record<string, unknown> = { ${members.map(i => `m${i}: ${memberValue(i)}`).join(", ")} };`
           : `let o = new Heir${id}() as unknown as Record<string, unknown>;`;
       if (family === "class")
-        text.push(`class Base${id} {\n${members.map(i => `  m${i}: ${memberType(i)} = ${memberValue(i)};`).join("\n")}\n  total(): number {\n    return ${members.filter(i => memberType(i) === "number").slice(-6).map(i => `this.m${i}`).join(" + ") || "0"};\n  }\n}\nclass Heir${id} extends Base${id} {\n${Array.from({ length: extra }, (_, i) => `  h${i}: number = ${i + 0.5};`).join("\n")}\n}`);
-      text.push(`function scene${id}(): void {\n  ${made}\n  let out = digestOfObject(o)${family === "class" ? ` + " total " + new Heir${id}().total()` : ""};\n${chosen.map(step => `  try {\n  ${step}\n  } catch (error) {\n    out += " " + (error as Error).name;\n  }\n  out += " | " + digestOfObject(o);`).join("\n")}\n  out += " " + show(o.m0) + show(o.m${Math.max(0, size - 1)}) + show(o["m" + ${size >> 1}]) + show(o.x0);\n  console.log("${id}: " + out);\n}`);
+        text.push(
+          `class Base${id} {\n${members.map(i => `  m${i}: ${memberType(i)} = ${memberValue(i)};`).join("\n")}\n  total(): number {\n    return ${
+            members
+              .filter(i => memberType(i) === "number")
+              .slice(-6)
+              .map(i => `this.m${i}`)
+              .join(" + ") || "0"
+          };\n  }\n}\nclass Heir${id} extends Base${id} {\n${Array.from({ length: extra }, (_, i) => `  h${i}: number = ${i + 0.5};`).join("\n")}\n}`,
+        );
+      text.push(
+        `function scene${id}(): void {\n  ${made}\n  let out = digestOfObject(o)${family === "class" ? ` + " total " + new Heir${id}().total()` : ""};\n${chosen.map(step => `  try {\n  ${step}\n  } catch (error) {\n    out += " " + (error as Error).name;\n  }\n  out += " | " + digestOfObject(o);`).join("\n")}\n  out += " " + show(o.m0) + show(o.m${Math.max(0, size - 1)}) + show(o["m" + ${size >> 1}]) + show(o.x0);\n  console.log("${id}: " + out);\n}`,
+      );
     } else if (family === "table") {
       const size = random.pick(sizes.filter(n => n <= 257));
       const form = random.pick(["map", "set", "switch", "record"]);
@@ -202,13 +338,21 @@ export function generate(random: Random): string {
       const keys = Array.from({ length: size }, (_, i) => nameOf(i * 7 + 1));
       const asked = `[${[...random.sample(keys, 6), "missing", "", "k", "constructor", "__proto__", "toString"].map(key => JSON.stringify(key)).join(", ")}]`;
       if (form === "map")
-        text.push(`function scene${id}(): void {\n  const m = new Map<unknown, number>([${keys.map((key, i) => `["${key}", ${i}]`).join(", ")}]);\n  let out = "" + m.size;\n  for (const key of ${asked}) out += " " + show(m.get(key)) + m.has(key);\n  m.set("later", -1);\n  m.delete(${JSON.stringify(keys[0] ?? "none")});\n  out += " " + m.size + [...m.keys()].slice(-2).join();\n  m.set(${random.pick(["5", "0.5", "null", "{}", "-0", "NaN", "1n", "undefined"])}, -2);\n  out += " " + m.size + show([...m.values()].reduce((s, x) => s + x, 0));\n  for (const key of ${asked}) out += show(m.get(key + ""));\n  m.clear();\n  out += m.size + show(m.get("later"));\n  console.log("${id}: " + out);\n}`);
+        text.push(
+          `function scene${id}(): void {\n  const m = new Map<unknown, number>([${keys.map((key, i) => `["${key}", ${i}]`).join(", ")}]);\n  let out = "" + m.size;\n  for (const key of ${asked}) out += " " + show(m.get(key)) + m.has(key);\n  m.set("later", -1);\n  m.delete(${JSON.stringify(keys[0] ?? "none")});\n  out += " " + m.size + [...m.keys()].slice(-2).join();\n  m.set(${random.pick(["5", "0.5", "null", "{}", "-0", "NaN", "1n", "undefined"])}, -2);\n  out += " " + m.size + show([...m.values()].reduce((s, x) => s + x, 0));\n  for (const key of ${asked}) out += show(m.get(key + ""));\n  m.clear();\n  out += m.size + show(m.get("later"));\n  console.log("${id}: " + out);\n}`,
+        );
       else if (form === "set")
-        text.push(`function scene${id}(): void {\n  const s = new Set<unknown>([${keys.map(key => `"${key}"`).join(", ")}]);\n  let out = "" + s.size;\n  for (const key of ${asked}) out += " " + s.has(key);\n  s.add("later");\n  s.delete(${JSON.stringify(keys[keys.length - 1] ?? "none")});\n  s.add(${random.pick(["5", "0.5", "null", "{}", "-0", "NaN", "1n", "undefined"])});\n  out += " " + s.size + [...s].slice(-3).map(show).join();\n  for (const key of ${asked}) out += s.has(key + "");\n  console.log("${id}: " + out);\n}`);
+        text.push(
+          `function scene${id}(): void {\n  const s = new Set<unknown>([${keys.map(key => `"${key}"`).join(", ")}]);\n  let out = "" + s.size;\n  for (const key of ${asked}) out += " " + s.has(key);\n  s.add("later");\n  s.delete(${JSON.stringify(keys[keys.length - 1] ?? "none")});\n  s.add(${random.pick(["5", "0.5", "null", "{}", "-0", "NaN", "1n", "undefined"])});\n  out += " " + s.size + [...s].slice(-3).map(show).join();\n  for (const key of ${asked}) out += s.has(key + "");\n  console.log("${id}: " + out);\n}`,
+        );
       else if (form === "switch")
-        text.push(`function pick${id}(key: string): number {\n  switch (key) {\n${keys.map((key, i) => `    case "${key}":\n      return ${i};`).join("\n")}\n    default:\n      return -1;\n  }\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const key of ${asked}) out += " " + pick${id}(key) + pick${id}(key + "") + pick${id}(key.slice(0, 1) + key.slice(1));\n  console.log("${id}: " + out);\n}`);
+        text.push(
+          `function pick${id}(key: string): number {\n  switch (key) {\n${keys.map((key, i) => `    case "${key}":\n      return ${i};`).join("\n")}\n    default:\n      return -1;\n  }\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const key of ${asked}) out += " " + pick${id}(key) + pick${id}(key + "") + pick${id}(key.slice(0, 1) + key.slice(1));\n  console.log("${id}: " + out);\n}`,
+        );
       else
-        text.push(`const record${id}: Record<string, number> = { ${keys.map((key, i) => `${key}: ${i}`).join(", ")} };\nfunction scene${id}(): void {\n  let out = "";\n  for (const key of ${asked}) out += " " + show(record${id}[key]) + (key in record${id}) + Object.hasOwn(record${id}, key);\n  console.log("${id}: " + out);\n}`);
+        text.push(
+          `const record${id}: Record<string, number> = { ${keys.map((key, i) => `${key}: ${i}`).join(", ")} };\nfunction scene${id}(): void {\n  let out = "";\n  for (const key of ${asked}) out += " " + show(record${id}[key]) + (key in record${id}) + Object.hasOwn(record${id}, key);\n  console.log("${id}: " + out);\n}`,
+        );
     } else if (family === "switch") {
       const count = random.pick([1, 2, 3, 4, 5, 8, 9, 16, 17, 64, 65, 256, 300]);
       const base = random.pick([0, 1, -5, 100, 2147483647 - count * 3, -2147483648, 65530, -40000]);
@@ -216,15 +360,21 @@ export function generate(random: Random): string {
       const cases = Array.from({ length: count }, (_, i) => base + i * gap).filter(value => value <= 2147483647 + 5);
       names.push(["switch", count, base, gap].join("-"));
       const asked = [...new Set(random.sample(cases, 5).flatMap(value => [value - 1, value, value + 1, value + 0.5]))];
-      text.push(`function pick${id}(x: number): number {\n  switch (x) {\n${cases.map((value, i) => `    case ${value}:\n      return ${i};`).join("\n")}\n    default:\n      return -1;\n  }\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const x of [${asked.join(", ")}, -0, NaN, Infinity, 4294967296, -4294967296]) out += " " + pick${id}(x);\n  for (const x of ["${cases[0]}", null, undefined, true, ${cases[0]}n] as any[]) out += " " + pick${id}(x);\n  console.log("${id}: " + out);\n}`);
+      text.push(
+        `function pick${id}(x: number): number {\n  switch (x) {\n${cases.map((value, i) => `    case ${value}:\n      return ${i};`).join("\n")}\n    default:\n      return -1;\n  }\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const x of [${asked.join(", ")}, -0, NaN, Infinity, 4294967296, -4294967296]) out += " " + pick${id}(x);\n  for (const x of ["${cases[0]}", null, undefined, true, ${cases[0]}n] as any[]) out += " " + pick${id}(x);\n  console.log("${id}: " + out);\n}`,
+      );
     } else if (family === "text") {
       const chosen = random.sample(characterReads, random.between(3, 8));
       names.push("text-" + chosen.length);
-      text.push(`function read${id}(c: string): string {\n  return [${chosen.map(read => `attempt(() => ${read})`).join(", ")}].join();\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const code of [${characters.join(", ")}]) out += " " + read${id}(String.fromCharCode(code));\n  out += " " + read${id}("") + " " + read${id}(String.fromCharCode(0xd83d, 0xde00));\n  console.log("${id}: " + out);\n}`);
+      text.push(
+        `function read${id}(c: string): string {\n  return [${chosen.map(read => `attempt(() => ${read})`).join(", ")}].join();\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const code of [${characters.join(", ")}]) out += " " + read${id}(String.fromCharCode(code));\n  out += " " + read${id}("") + " " + read${id}(String.fromCharCode(0xd83d, 0xde00));\n  console.log("${id}: " + out);\n}`,
+      );
     } else {
       const chosen = random.sample(bigReads, random.between(3, 8));
       names.push("integer-" + chosen.length);
-      text.push(`function read${id}(x: bigint): string {\n  return [${chosen.map(read => `attempt(() => ${read})`).join(", ")}].join();\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const x of [${bigBorders.join(", ")}]) out += " " + read${id}(x);\n  console.log("${id}: " + out);\n}`);
+      text.push(
+        `function read${id}(x: bigint): string {\n  return [${chosen.map(read => `attempt(() => ${read})`).join(", ")}].join();\n}\nfunction scene${id}(): void {\n  let out = "";\n  for (const x of [${bigBorders.join(", ")}]) out += " " + read${id}(x);\n  console.log("${id}: " + out);\n}`,
+      );
     }
     calls.push(`scene${id}();`);
   }

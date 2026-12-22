@@ -1,6 +1,15 @@
-function read() { try { return late.rate; } catch (error) { return error.name; } }
+function read() {
+  try {
+    return late.rate;
+  } catch (error) {
+    return error.name;
+  }
+}
 let seen = "not run";
-function* steps() { yield 1; seen = read(); }
+function* steps() {
+  yield 1;
+  seen = read();
+}
 const walked = steps();
 walked.next();
 walked.next();

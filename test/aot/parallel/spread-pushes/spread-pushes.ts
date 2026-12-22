@@ -26,15 +26,45 @@ function literal(out: any[], a: any, b: any[]): any[] {
   out.push(...[a, ...b]);
   return out;
 }
-const lists: any[][] = [[], [1], [1, 2, 3], [0.5, -0, NaN], ["a", null, undefined], [{ a: 1 }], Array.from({ length: 300 }, (_, i) => i), [1, , 3]];
+const lists: any[][] = [
+  [],
+  [1],
+  [1, 2, 3],
+  [0.5, -0, NaN],
+  ["a", null, undefined],
+  [{ a: 1 }],
+  Array.from({ length: 300 }, (_, i) => i),
+  [1, , 3],
+];
 class Other extends Array {
   push(...values: any[]): number {
     for (const value of values) super.push([value]);
     return -7;
   }
 }
-const odd: any[] = [new Other(), Object.assign([1, 2], { push: (...values: any[]) => "own" + values.length }), Object.freeze([1]), new Uint8Array(2), { push: (...values: any[]) => values.length, length: 5 }, "text", null, undefined];
-const iterables: any[] = ["abc", new Set([1, 2]), new Map([[1, 2]]), { *[Symbol.iterator]() { yield 4; yield 5; } }, 7, null];
+const odd: any[] = [
+  new Other(),
+  Object.assign([1, 2], { push: (...values: any[]) => "own" + values.length }),
+  Object.freeze([1]),
+  new Uint8Array(2),
+  { push: (...values: any[]) => values.length, length: 5 },
+  "text",
+  null,
+  undefined,
+];
+const iterables: any[] = [
+  "abc",
+  new Set([1, 2]),
+  new Map([[1, 2]]),
+  {
+    *[Symbol.iterator]() {
+      yield 4;
+      yield 5;
+    },
+  },
+  7,
+  null,
+];
 function show(run: () => unknown): string {
   try {
     const value = run();
@@ -44,8 +74,27 @@ function show(run: () => unknown): string {
   }
 }
 for (const list of lists) {
-  console.log(show(() => statement([9], list)), show(() => used([9], list)), show(() => named([9], list)), show(() => itself(list.slice())), show(() => literal([8], 1, list)));
+  console.log(
+    show(() => statement([9], list)),
+    show(() => used([9], list)),
+    show(() => named([9], list)),
+    show(() => itself(list.slice())),
+    show(() => literal([8], 1, list)),
+  );
 }
-console.log(show(() => inLoop(lists.slice(0, 4))), show(() => inLoop(lists).slice(1)));
-for (const out of odd) console.log(show(() => statement(out, [1, 2])), show(() => used(out, [3])), show(() => named(out, [])));
-for (const list of iterables) console.log(show(() => statement([], list)), show(() => used([], list)), show(() => named([], list)));
+console.log(
+  show(() => inLoop(lists.slice(0, 4))),
+  show(() => inLoop(lists).slice(1)),
+);
+for (const out of odd)
+  console.log(
+    show(() => statement(out, [1, 2])),
+    show(() => used(out, [3])),
+    show(() => named(out, [])),
+  );
+for (const list of iterables)
+  console.log(
+    show(() => statement([], list)),
+    show(() => used([], list)),
+    show(() => named([], list)),
+  );

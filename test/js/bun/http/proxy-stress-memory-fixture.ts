@@ -179,7 +179,7 @@ const rss = process.memoryUsage.rss;
 const warmup = Math.floor(iterations / 4);
 let rssStart = -1;
 
-for (let done = 0; done < iterations; ) {
+for (let done = 0; done < iterations;) {
   const batch = Math.min(concurrency, iterations - done);
   await Promise.all(Array.from({ length: batch }, (_, j) => one(done + j)));
   done += batch;

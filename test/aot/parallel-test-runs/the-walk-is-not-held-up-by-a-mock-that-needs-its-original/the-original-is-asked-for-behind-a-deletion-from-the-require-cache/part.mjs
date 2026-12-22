@@ -1,1 +1,2 @@
-globalThis.runs = (globalThis.runs ?? "") + "part "; export const x = "real";
+globalThis.runs = (globalThis.runs ?? "") + "part ";
+export const x = "real";

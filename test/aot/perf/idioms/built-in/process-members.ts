@@ -4,7 +4,8 @@ function held(value: unknown, i: number): number {
 }
 function bench(n: number): number {
   let s = 0;
-  for (let i = 0; i < n; i++) s += held(process.env, i) + held(process.stdout, i) + held(process.version, i) + held(process.pid, i);
+  for (let i = 0; i < n; i++)
+    s += held(process.env, i) + held(process.stdout, i) + held(process.version, i) + held(process.pid, i);
   return s;
 }
 let check = 0;

@@ -9,8 +9,20 @@ const storage = new AsyncLocalStorage();
 const later = value => new Promise(resolve => setImmediate(() => resolve(value)));
 const laterFails = text => new Promise((_, reject) => setImmediate(() => reject(new Error(text))));
 const kind = result => (Array.isArray(result) ? "list" : Object.getPrototypeOf(result) === null ? "bare" : "object");
-const outcome = x => (x.status === "fulfilled" ? "+" + x.value : "-" + (x.reason instanceof Error ? x.reason.message : x.reason)) + Object.keys(x).join("");
-const describe = result => kind(result) + Reflect.ownKeys(result).map(key => " " + String(key) + "=" + (result[key] !== null && typeof result[key] === "object" ? outcome(result[key]) : result[key])).join("");
+const outcome = x =>
+  (x.status === "fulfilled" ? "+" + x.value : "-" + (x.reason instanceof Error ? x.reason.message : x.reason)) +
+  Object.keys(x).join("");
+const describe = result =>
+  kind(result) +
+  Reflect.ownKeys(result)
+    .map(
+      key =>
+        " " +
+        String(key) +
+        "=" +
+        (result[key] !== null && typeof result[key] === "object" ? outcome(result[key]) : result[key]),
+    )
+    .join("");
 
 async function ticks(name, count) {
   for (let tick = 0; tick < count; tick++) {
@@ -33,15 +45,44 @@ async function keyed() {
     sum += first + second;
   }
   log("keyed " + sum);
-  log(describe(await Promise.allKeyed({ value: 1, promise: Promise.resolve("two"), later: later(3), thenable: { then(f) { f("four"); } }, 5: "five", [Symbol("symbol")]: Promise.resolve("six") })));
+  log(
+    describe(
+      await Promise.allKeyed({
+        value: 1,
+        promise: Promise.resolve("two"),
+        later: later(3),
+        thenable: {
+          then(f) {
+            f("four");
+          },
+        },
+        5: "five",
+        [Symbol("symbol")]: Promise.resolve("six"),
+      }),
+    ),
+  );
   log(describe(await Promise.allKeyed({})));
-  try { await Promise.allKeyed({ kept: Promise.resolve(1), broken: Promise.reject(new Error("rejected")) }); } catch (e) { log(e.message); }
-  try { await Promise.allKeyed({ late: later(1), broken: laterFails("rejected later") }); } catch (e) { log(e.message); }
-  try { await Promise.allKeyed(1); } catch (e) { log(e.constructor.name); }
+  try {
+    await Promise.allKeyed({ kept: Promise.resolve(1), broken: Promise.reject(new Error("rejected")) });
+  } catch (e) {
+    log(e.message);
+  }
+  try {
+    await Promise.allKeyed({ late: later(1), broken: laterFails("rejected later") });
+  } catch (e) {
+    log(e.message);
+  }
+  try {
+    await Promise.allKeyed(1);
+  } catch (e) {
+    log(e.constructor.name);
+  }
   const held = Promise.resolve(7);
   const same = await Promise.allKeyed({ a: held, b: held, c: held });
   log(kind(same) + (same.a + same.b + same.c));
-  const many = await Promise.allKeyed(Object.fromEntries(Array.from({ length: 60 }, (_, k) => ["key" + k, k % 3 ? Promise.resolve(k) : k])));
+  const many = await Promise.allKeyed(
+    Object.fromEntries(Array.from({ length: 60 }, (_, k) => ["key" + k, k % 3 ? Promise.resolve(k) : k])),
+  );
   log(kind(many) + Object.keys(many).length + " " + Object.values(many).reduce((a, b) => a + b, 0));
 }
 
@@ -53,12 +94,40 @@ async function settlements() {
     kept.status = "changed";
   }
   log("settled " + sum);
-  log(describe(await Promise.allSettledKeyed({ value: 1, promise: Promise.resolve("two"), rejected: Promise.reject("three"), later: later(4), fails: laterFails("five"), thenable: { then(f, r) { r("six"); } } })));
+  log(
+    describe(
+      await Promise.allSettledKeyed({
+        value: 1,
+        promise: Promise.resolve("two"),
+        rejected: Promise.reject("three"),
+        later: later(4),
+        fails: laterFails("five"),
+        thenable: {
+          then(f, r) {
+            r("six");
+          },
+        },
+      }),
+    ),
+  );
   log(describe(await Promise.allSettledKeyed({})));
   const result = await Promise.allSettledKeyed({ kept: Promise.resolve(1), broken: Promise.reject(2) });
-  log(JSON.stringify(result) + (Object.getPrototypeOf(result.kept) === Object.prototype) + Object.isExtensible(result.broken));
-  const many = await Promise.allSettledKeyed(Object.fromEntries(Array.from({ length: 60 }, (_, k) => ["key" + k, k % 3 ? Promise.resolve([k]) : Promise.reject({ k })])));
-  log(kind(many) + Object.values(many).map(x => (x.value ? x.value[0] : -x.reason.k)).join());
+  log(
+    JSON.stringify(result) +
+      (Object.getPrototypeOf(result.kept) === Object.prototype) +
+      Object.isExtensible(result.broken),
+  );
+  const many = await Promise.allSettledKeyed(
+    Object.fromEntries(
+      Array.from({ length: 60 }, (_, k) => ["key" + k, k % 3 ? Promise.resolve([k]) : Promise.reject({ k })]),
+    ),
+  );
+  log(
+    kind(many) +
+      Object.values(many)
+        .map(x => (x.value ? x.value[0] : -x.reason.k))
+        .join(),
+  );
 }
 
 async function contexts() {

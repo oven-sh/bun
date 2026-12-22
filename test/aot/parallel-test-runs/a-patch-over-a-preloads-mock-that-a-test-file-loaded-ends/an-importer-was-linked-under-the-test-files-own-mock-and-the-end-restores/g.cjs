@@ -1,2 +1,2 @@
-globalThis.runs = (globalThis.runs ?? 0) + 1
-module.exports = { word: 'real' }
+globalThis.runs = (globalThis.runs ?? 0) + 1;
+module.exports = { word: "real" };

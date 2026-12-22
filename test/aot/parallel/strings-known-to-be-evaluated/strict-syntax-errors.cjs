@@ -1,8 +1,24 @@
 // What strict code refuses stays a SyntaxError of the run, beside code of the file that has the same syntax.
 const say = (...a) => console.log(...a);
-const attempt = (name, f) => { try { say(name, typeof f()); } catch (e) { say(name, e.name, e.message); } };
-function own() { "use strict"; }
-function mixed(x) { if (x) function inner() {} l: for (;;) { break l; } delete mixed.y; [mixed.z] = [1]; return new.target; }
+const attempt = (name, f) => {
+  try {
+    say(name, typeof f());
+  } catch (e) {
+    say(name, e.name, e.message);
+  }
+};
+function own() {
+  "use strict";
+}
+function mixed(x) {
+  if (x) function inner() {}
+  l: for (;;) {
+    break l;
+  }
+  delete mixed.y;
+  [mixed.z] = [1];
+  return new.target;
+}
 attempt(1, () => new Function("a", "'use strict'; arguments = 1;"));
 attempt(2, () => new Function("a", "'use strict'; arguments++;"));
 attempt(3, () => new Function("a", "'use strict'; var arguments;"));
@@ -23,4 +39,11 @@ attempt(17, () => new Function("a", "return /(/;"));
 attempt(18, () => new Function("a", "return /a/gg;"));
 attempt(19, () => eval("(function () { 'use strict'; arguments = 1; })"));
 attempt(20, () => eval("(function () { 'use strict'; { function f() {} function f() {} } })"));
-attempt(21, () => new Function("a", "if (a) function f() {} l: function g() {} { function h() {} function h() {} } arguments = 1; var yield, let; return typeof f + typeof h;"));
+attempt(
+  21,
+  () =>
+    new Function(
+      "a",
+      "if (a) function f() {} l: function g() {} { function h() {} function h() {} } arguments = 1; var yield, let; return typeof f + typeof h;",
+    ),
+);

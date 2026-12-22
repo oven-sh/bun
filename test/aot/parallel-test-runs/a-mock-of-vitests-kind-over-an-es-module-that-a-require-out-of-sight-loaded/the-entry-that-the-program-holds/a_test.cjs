@@ -8,5 +8,11 @@ test("t", () => {
   mock.restore();
   console.log("SAID restored", require("./part.mjs").a, entry.exports.a);
   vi.doUnmock("./part.mjs");
-  console.log("SAID behind its end", require("./part.mjs").a, entry.exports.a, held.a, require.cache[require.resolve("./part.mjs")] === entry);
+  console.log(
+    "SAID behind its end",
+    require("./part.mjs").a,
+    entry.exports.a,
+    held.a,
+    require.cache[require.resolve("./part.mjs")] === entry,
+  );
 });

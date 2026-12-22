@@ -3,5 +3,15 @@
 import { read } from "./m.mjs";
 import { cfg } from "./cfg.mjs";
 import * as ns from "./cfg.mjs";
-const s = { set go(c) { c.name = "second"; c.nested.n = 2; } }; s.go = cfg;
-try { console.log(read().title, read().deep); } catch (e) { console.log(e.name + ": " + e.message); }
+const s = {
+  set go(c) {
+    c.name = "second";
+    c.nested.n = 2;
+  },
+};
+s.go = cfg;
+try {
+  console.log(read().title, read().deep);
+} catch (e) {
+  console.log(e.name + ": " + e.message);
+}

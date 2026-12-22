@@ -15,7 +15,9 @@ const Farm = {};
   Farm.Field = Field;
 })();
 (function () {
-  const Farmer = Farm.Farmer, Field = Farm.Field, Rules = Farm.Rules;
+  const Farmer = Farm.Farmer,
+    Field = Farm.Field,
+    Rules = Farm.Rules;
   Field.yields = function (one, other) {
     return one.wide * other.long - one.long / other.wide;
   };
@@ -28,7 +30,8 @@ const Farm = {};
   };
   Farmer.worked = 0;
   Farmer.prototype.work = function () {
-    let day = this.days, stored = 0;
+    let day = this.days,
+      stored = 0;
     while (day > 0) {
       const sown = Rules.sown(day * 0.75, Rules.fewest, Rules.most);
       Farmer.worked += 1;

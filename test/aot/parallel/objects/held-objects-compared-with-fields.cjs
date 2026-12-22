@@ -29,7 +29,8 @@ class Entry {
 
 const held = [first, second, symbol, list, handler, Base, null, undefined, 1, "first"];
 const entries = [];
-for (let index = 0; index < 40; index++) entries.push(new Entry(held[(index * 7) % held.length], held[(index * 3) % held.length]));
+for (let index = 0; index < 40; index++)
+  entries.push(new Entry(held[(index * 7) % held.length], held[(index * 3) % held.length]));
 
 function compare(entry, kind, value) {
   let bits = 0;
@@ -76,4 +77,9 @@ for (let round = 0; round < 12; round++) {
   const entry = entries[(round * 5) % entries.length];
   console.log(round, compare(entry, held[round % held.length], held[(round * 3) % held.length]), count(entries, entry));
 }
-console.log(first.isFirst, second.isFirst, entries.filter(entry => entry.holdsFirst).length, entries.filter(entry => entry.holdsOtherThanSecond).length);
+console.log(
+  first.isFirst,
+  second.isFirst,
+  entries.filter(entry => entry.holdsFirst).length,
+  entries.filter(entry => entry.holdsOtherThanSecond).length,
+);

@@ -1,10 +1,20 @@
 import { mock, test, vi } from "bun:test";
 import { flag } from "./barrel.js";
-const say = (...w) => console.log("SAID", ...w), tried = async read => { try { return String(await read()); } catch (e) { return "threw " + e.name; } };
+const say = (...w) => console.log("SAID", ...w),
+  tried = async read => {
+    try {
+      return String(await read());
+    } catch (e) {
+      return "threw " + e.name;
+    }
+  };
 test("b", async () => {
   say("static", flag);
   say("require", await tried(() => import.meta.require("./dep.cjs").flag));
-  vi.doMock("./dep.cjs", () => { say("factory"); throw new Error("boom"); });
+  vi.doMock("./dep.cjs", () => {
+    say("factory");
+    throw new Error("boom");
+  });
   say("require", await tried(() => import.meta.require("./dep.cjs").flag));
   mock.restore();
   say("barrel", await tried(async () => (await import("./barrel.js")).flag));

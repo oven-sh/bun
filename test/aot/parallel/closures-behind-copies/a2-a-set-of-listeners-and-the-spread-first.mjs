@@ -1,5 +1,6 @@
 function run(sources) {
-  const listeners = new Set(), said = [];
+  const listeners = new Set(),
+    said = [];
   for (let i = 0; i < sources.length; i++) {
     said.push(i);
     let kept;

@@ -1,2 +1,2 @@
-import { basename } from 'node:path';
-export const get = () => basename('/x/y');
+import { basename } from "node:path";
+export const get = () => basename("/x/y");

@@ -11,6 +11,12 @@ class Slot {
 }
 const slot = hide(new Slot());
 const spoil = new Function("slot", "log", "slot.of = () => { log.push('own'); return 'own'; };");
-function step(): number { log.push("step"); spoil(slot, log); return 2; }
-function bump(): string { return slot.of(step()); }
+function step(): number {
+  log.push("step");
+  spoil(slot, log);
+  return 2;
+}
+function bump(): string {
+  return slot.of(step());
+}
 console.log(hide(bump)(), hide(bump)(), log.join());

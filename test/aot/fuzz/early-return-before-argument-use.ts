@@ -77,7 +77,20 @@ const usesOfAnObject = [
   `return P.m?.();`,
 ] as const;
 
-const lists = [``, `tick()`, `tick(), tick()`, `"x", 1, null`, `...list`, `tick(), ...list, tick()`, `{ a: tick() }`, `[tick()]`, `() => tick()`, `undefined`, `...[]`, `1, 2, 3, 4, 5, 6, 7, 8, 9`] as const;
+const lists = [
+  ``,
+  `tick()`,
+  `tick(), tick()`,
+  `"x", 1, null`,
+  `...list`,
+  `tick(), ...list, tick()`,
+  `{ a: tick() }`,
+  `[tick()]`,
+  `() => tick()`,
+  `undefined`,
+  `...[]`,
+  `1, 2, 3, 4, 5, 6, 7, 8, 9`,
+] as const;
 const objects = [
   `{ a: 1, b: 2 }`,
   `{ a: tick(), b: tick() }`,
@@ -126,11 +139,21 @@ export function generate(random: Random): string {
   for (let index = 0; index < count; index++) {
     const name = `f${index}`;
     const isRest = random.chance(0.5);
-    const start = [...new Set([pick(random, starts), ...(random.chance(0.3) ? [pick(random, starts)] : [])])].join("\n");
-    const use = (isRest ? pick(random, usesOfAList) : pick(random, usesOfAnObject)).replace(/\bP\b/g, isRest ? `rest` : `options`).replaceAll(`NAME`, name);
+    const start = [...new Set([pick(random, starts), ...(random.chance(0.3) ? [pick(random, starts)] : [])])].join(
+      "\n",
+    );
+    const use = (isRest ? pick(random, usesOfAList) : pick(random, usesOfAnObject))
+      .replace(/\bP\b/g, isRest ? `rest` : `options`)
+      .replaceAll(`NAME`, name);
     const parameters = isRest
       ? `first, ...rest`
-      : pick(random, [`first, options`, `first, options`, `first, options = {}`, `first, options, depth = 0`, `first, options = { a: say("the default") }`]);
+      : pick(random, [
+          `first, options`,
+          `first, options`,
+          `first, options = {}`,
+          `first, options, depth = 0`,
+          `first, options = { a: say("the default") }`,
+        ]);
     const usesDepth = /\bdepth\b/.test(start + use) && !parameters.includes(`depth`);
     const body = `${usesDepth ? `const depth = typeof first === "number" ? first : 0;\n` : ``}${start}\n${use}`;
     const kind = random.below(8);
@@ -149,7 +172,9 @@ export function generate(random: Random): string {
     const isPlainFunction = kind > 3 || (kind === 0 && usesArguments);
     for (let site = random.between(1, 3); site > 0; site--) {
       const given = isRest ? pick(random, lists) : pick(random, objects);
-      const all = [pick(random, [`round`, `tick()`, `undefined`, `"first"`]), ...(given === `` ? [] : [given])].join(", ");
+      const all = [pick(random, [`round`, `tick()`, `undefined`, `"first"`]), ...(given === `` ? [] : [given])].join(
+        ", ",
+      );
       const way = random.below(10);
       calls.push(
         way === 0

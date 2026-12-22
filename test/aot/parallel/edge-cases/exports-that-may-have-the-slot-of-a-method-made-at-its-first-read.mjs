@@ -22,7 +22,10 @@
   function load(id) {
     const exports = {};
     modules[id].call({}, exports);
-    const values = Object.entries(exports).map(([name, value]) => [name, typeof value === "function" ? value(2) : value]);
+    const values = Object.entries(exports).map(([name, value]) => [
+      name,
+      typeof value === "function" ? value(2) : value,
+    ]);
     console.log(JSON.stringify(values));
   }
   load(0);

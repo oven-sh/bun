@@ -13,13 +13,17 @@ test("a script run in this realm", () => {
   roads.tell("put back:", all);
 });
 test("a function made of text", () => {
-  app.made("globalThis.keptMax = Math.max; Math.max = () => 100; globalThis.keptIsArray = Array.isArray; Array.isArray = () => true");
+  app.made(
+    "globalThis.keptMax = Math.max; Math.max = () => 100; globalThis.keptIsArray = Array.isArray; Array.isArray = () => true",
+  );
   roads.tell("max and isArray replaced:", all);
   app.made("Math.max = globalThis.keptMax; Array.isArray = globalThis.keptIsArray");
   roads.tell("put back:", all);
 });
 test("text evaluated by a name that nobody sees", () => {
-  roads.everything[roads.named("ev", "al")]("globalThis.keptMath = Math; globalThis.Math = { floor: () => 3, max: () => 4 }");
+  roads.everything[roads.named("ev", "al")](
+    "globalThis.keptMath = Math; globalThis.Math = { floor: () => 3, max: () => 4 }",
+  );
   roads.tell("the holder replaced:", all);
   roads.everything[roads.named("ev", "al")]("globalThis.Math = globalThis.keptMath");
   roads.tell("put back:", all);
@@ -31,7 +35,9 @@ test("a file loaded by a name that nobody sees", () => {
   roads.tell("put back:", all);
 });
 test("in the middle of a loop", () => {
-  roads.tell("from the third turn on:", () => app.floorsWith(values, 2, "globalThis.keptFloor = Math.floor; Math.floor = () => 9"));
+  roads.tell("from the third turn on:", () =>
+    app.floorsWith(values, 2, "globalThis.keptFloor = Math.floor; Math.floor = () => 9"),
+  );
   app.here("Math.floor = globalThis.keptFloor");
   roads.tell("put back:", all);
 });

@@ -1,4 +1,6 @@
-function Shape() { this.sides = 4; }
+function Shape() {
+  this.sides = 4;
+}
 function never() {
   var proto = (0, proto);
   Shape.prototype = proto;

@@ -16,11 +16,13 @@ function before(x) {
 }
 function repeated(x) {
   const made = [];
-  for (let i = 0; i < 3; i++) made.push(eval(i === 1 ? "var given = 'in a loop'" : "(function () { return given + typeof i; })"));
+  for (let i = 0; i < 3; i++)
+    made.push(eval(i === 1 ? "var given = 'in a loop'" : "(function () { return given + typeof i; })"));
   return made;
 }
 function again(x) {
-  let made, turn = 0;
+  let made,
+    turn = 0;
   do made = eval(turn ? "var given = 'again'; made" : "(function () { return given + turn; })");
   while (turn++ < 1);
   return made;

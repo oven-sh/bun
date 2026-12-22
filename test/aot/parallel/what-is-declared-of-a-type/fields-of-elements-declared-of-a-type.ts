@@ -12,7 +12,11 @@ for (let round = 0; round < bound; round++) {
   let text = "";
   for (let i = 0; i < entries.length; i++) {
     let product: unknown;
-    try { product = entries[i].price * entries[i].count; } catch (error) { product = (error as Error).name; }
+    try {
+      product = entries[i].price * entries[i].count;
+    } catch (error) {
+      product = (error as Error).name;
+    }
     text += String(product) + ":" + String(entries[i].label).length + " ";
   }
   if (round === 0 || round === bound - 1) said.push(text);

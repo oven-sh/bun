@@ -30,7 +30,13 @@ const operations = {
   },
 };
 const one = new Shapes.Vector(1.5, 2.5);
-const show = made => console.log(made.x, made.y, typeof made.kind === "function" ? made.kind() : made.kind, Object.getPrototypeOf(made) === Shapes.Vector.prototype);
+const show = made =>
+  console.log(
+    made.x,
+    made.y,
+    typeof made.kind === "function" ? made.kind() : made.kind,
+    Object.getPrototypeOf(made) === Shapes.Vector.prototype,
+  );
 const all = () => {
   for (const which of ["add", "double", "add"]) {
     try {

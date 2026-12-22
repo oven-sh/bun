@@ -65,19 +65,55 @@ let all = 0;
 for (let round = 0; round < 400; round++) {
   const rate = rates[round % 4];
   setHeat(rate);
-  all += inflow(new Tank(rate, hours[round % 3], losses[round % 2]), list) + warm(plain) + told(list, rate, hours[round % 3]) + held({ rate, hours: hours[round % 3] }, list) + changed({ rate, hours: 2, loss: 1 }, list);
+  all +=
+    inflow(new Tank(rate, hours[round % 3], losses[round % 2]), list) +
+    warm(plain) +
+    told(list, rate, hours[round % 3]) +
+    held({ rate, hours: hours[round % 3] }, list) +
+    changed({ rate, hours: 2, loss: 1 }, list);
 }
 console.log(all);
 const show = (value: number) => (Object.is(value, -0) ? "-0" : String(value));
 const few = Float64Array.of(1, 0.5, -0, 3, 1e-300);
-for (const rate of [0, -0, -3, 65536, 2147483647, -2147483648, 1e200, NaN, Infinity, "5" as any, null as any, undefined as any]) {
+for (const rate of [
+  0,
+  -0,
+  -3,
+  65536,
+  2147483647,
+  -2147483648,
+  1e200,
+  NaN,
+  Infinity,
+  "5" as any,
+  null as any,
+  undefined as any,
+]) {
   for (const hour of [0, -0, 65536, -1, 0.1, 2147483647]) {
     setHeat(rate);
-    console.log(String(rate), show(hour), [inflow(new Tank(rate, hour, 0), few), inflow(new Tank(hour, rate, -0), few), warm([1, 4]), told(few, rate, hour), held({ rate, hours: hour }, few), changed({ rate, hours: hour, loss: hour }, few)].map(show).join(" "));
+    console.log(
+      String(rate),
+      show(hour),
+      [
+        inflow(new Tank(rate, hour, 0), few),
+        inflow(new Tank(hour, rate, -0), few),
+        warm([1, 4]),
+        told(few, rate, hour),
+        held({ rate, hours: hour }, few),
+        changed({ rate, hours: hour, loss: hour }, few),
+      ]
+        .map(show)
+        .join(" "),
+    );
   }
 }
 for (const box of [{ rate: 2n, hours: 3n, loss: 1n }, {}, { rate: 1, hours: { valueOf: () => 4 }, loss: 2 }]) {
-  for (const work of [(box: any) => inflow(box, few), (box: any) => told(few, box.rate, box.hours), (box: any) => held(box, few), (box: any) => changed(box, few)]) {
+  for (const work of [
+    (box: any) => inflow(box, few),
+    (box: any) => told(few, box.rate, box.hours),
+    (box: any) => held(box, few),
+    (box: any) => changed(box, few),
+  ]) {
     try {
       console.log(show(work(box)));
     } catch (error: any) {

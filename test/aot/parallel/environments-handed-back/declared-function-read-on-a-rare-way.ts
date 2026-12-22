@@ -2,7 +2,10 @@
 // The scope of `maker` is handed back where a run keeps nothing, and the next run takes the cell. A run on which the name of a declared function is read as a value keeps its cell: what it holds is read behind later runs.
 function maker(start: number, keep: boolean): any {
   let held = start;
-  function bump() { held++; return held; }
+  function bump() {
+    held++;
+    return held;
+  }
   bump();
   if (keep) return bump;
   return held;

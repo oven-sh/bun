@@ -1,8 +1,19 @@
 // STATISTIC: StoresResolvedToLiteralKeys = 0
-function add(a, b) { return a + b; }
-function scale(a, s) { return a * s; }
-function other(a) { return "other" + a; }
-const above = { inherited() { return "from above"; }, scale };
+function add(a, b) {
+  return a + b;
+}
+function scale(a, s) {
+  return a * s;
+}
+function other(a) {
+  return "other" + a;
+}
+const above = {
+  inherited() {
+    return "from above";
+  },
+  scale,
+};
 const names = ["add", "scale"];
 names[1] = "__proto__";
 const N = { zero: 0 };

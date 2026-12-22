@@ -2,7 +2,8 @@
 
 // Constants hold the patterns that match() and matchAll() are given in loops.
 const lines = [];
-for (let i = 0; i < 40; i++) lines.push(i % 5 === 3 ? "- item " + i : i % 3 ? "key" + i + ": value " + i * 7 : "## head " + i);
+for (let i = 0; i < 40; i++)
+  lines.push(i % 5 === 3 ? "- item " + i : i % 3 ? "key" + i + ": value " + i * 7 : "## head " + i);
 lines.push("kéy: vălue", "", ("key: " + lines[1]).slice(2), "key9: ".concat(lines[4], lines[7]));
 
 const pair = /^(\w+): (.*)$/;
@@ -87,7 +88,10 @@ word.lastIndex = 5;
 next.lastIndex = 2;
 console.log(all(), word.lastIndex, next.lastIndex);
 word.lastIndex = "3";
-console.log(all(undefined, count => (word.lastIndex = count % 3)), word.lastIndex);
+console.log(
+  all(undefined, count => (word.lastIndex = count % 3)),
+  word.lastIndex,
+);
 word.lastIndex = { valueOf: () => 4 };
 console.log(all(), typeof word.lastIndex);
 word.lastIndex = -7.5;
@@ -111,7 +115,10 @@ console.log(all(), parts());
 
 // What else the methods read.
 pair.lastIndex;
-Object.defineProperty(named, "exec", { value: line => (line.length % 2 ? null : { groups: { key: "own", rest: undefined } }), configurable: true });
+Object.defineProperty(named, "exec", {
+  value: line => (line.length % 2 ? null : { groups: { key: "own", rest: undefined } }),
+  configurable: true,
+});
 console.log(parts());
 delete named.exec;
 named[Symbol.match] = line => ({ groups: { key: line, rest: "" } });

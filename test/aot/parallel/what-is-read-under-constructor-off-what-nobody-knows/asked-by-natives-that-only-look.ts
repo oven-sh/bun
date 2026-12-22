@@ -3,6 +3,14 @@
 function ask(given: any): string {
   const kept = given.constructor;
   const above = kept.prototype;
-  return [Array.isArray(kept), Array.isArray(above), Object.is(kept, above), Object.prototype.hasOwnProperty.call(kept, "from"), Object.prototype.hasOwnProperty.call(above, "push")].map(String).join(" ");
+  return [
+    Array.isArray(kept),
+    Array.isArray(above),
+    Object.is(kept, above),
+    Object.prototype.hasOwnProperty.call(kept, "from"),
+    Object.prototype.hasOwnProperty.call(above, "push"),
+  ]
+    .map(String)
+    .join(" ");
 }
 console.log(ask(JSON.parse("[]")), ask(JSON.parse("{}")));

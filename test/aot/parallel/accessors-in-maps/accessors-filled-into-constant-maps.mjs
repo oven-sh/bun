@@ -8,7 +8,12 @@ var Reader = function Reader(text) {
   this.scopes = [];
   this.enter(1);
 };
-var accessors = { inFunction: { configurable: true }, depth: { configurable: true, enumerable: true }, current: { configurable: false }, mode: {} };
+var accessors = {
+  inFunction: { configurable: true },
+  depth: { configurable: true, enumerable: true },
+  current: { configurable: false },
+  mode: {},
+};
 Reader.prototype.enter = function (flags) {
   this.scopes.push(new Scope(flags));
 };
@@ -31,7 +36,13 @@ Object.defineProperties(Reader.prototype, accessors);
 
 function show(object, name) {
   const descriptor = Object.getOwnPropertyDescriptor(object, name);
-  return name + ":" + (descriptor ? `${typeof descriptor.get},${typeof descriptor.set},${descriptor.enumerable},${descriptor.configurable}` : "none");
+  return (
+    name +
+    ":" +
+    (descriptor
+      ? `${typeof descriptor.get},${typeof descriptor.set},${descriptor.enumerable},${descriptor.configurable}`
+      : "none")
+  );
 }
 for (const name of ["inFunction", "depth", "current", "mode", "missing"]) console.log(show(Reader.prototype, name));
 
@@ -43,7 +54,7 @@ function run(i) {
   if (i % 4 === 2) reader.current.names.push("n" + i);
   seen.push(reader.inFunction, reader.depth, reader.current.names.length, reader.mode);
   try {
-    "use strict";
+    ("use strict");
     reader.depth = 9;
     seen.push("stored");
   } catch (error) {

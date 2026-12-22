@@ -1,13 +1,13 @@
 function total(callback, count) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
-  const each = (n) => callback(n) | 0;
+  const each = n => callback(n) | 0;
   return (work + each(1) + each(count)) | 0;
 }
 function boot(base) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
-  return (work + total((x) => (x + base) | 0, 5)) | 0;
+  return (work + total(x => (x + base) | 0, 5)) | 0;
 }
 function dig(depth) {
   let work = 0;

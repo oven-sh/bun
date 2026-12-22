@@ -1,1 +1,3 @@
-import { order } from "./log.js"; order.push("part"); export const part = "real";
+import { order } from "./log.js";
+order.push("part");
+export const part = "real";

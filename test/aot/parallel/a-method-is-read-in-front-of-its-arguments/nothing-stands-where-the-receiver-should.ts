@@ -10,6 +10,19 @@ class Slot {
   }
 }
 let slot: Slot | null | undefined = hide(new Slot());
-function step(): number { log.push("step"); return 2; }
-function bump(): string { try { return slot!.of(step()); } catch (error) { return (error as Error).name; } }
-console.log(hide(bump)()); slot = hide(null); console.log(hide(bump)()); slot = hide(undefined); console.log(hide(bump)(), log.join());
+function step(): number {
+  log.push("step");
+  return 2;
+}
+function bump(): string {
+  try {
+    return slot!.of(step());
+  } catch (error) {
+    return (error as Error).name;
+  }
+}
+console.log(hide(bump)());
+slot = hide(null);
+console.log(hide(bump)());
+slot = hide(undefined);
+console.log(hide(bump)(), log.join());

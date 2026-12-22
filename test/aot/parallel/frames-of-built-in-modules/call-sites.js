@@ -5,7 +5,15 @@ const { EventEmitter } = require("node:events");
 Error.prepareStackTrace = (error, sites) =>
   sites
     .filter(site => String(site.getFileName()).startsWith("node:"))
-    .map(site => [site.getFunctionName(), site.getFileName(), site.isNative(), typeof site.getLineNumber(), String(site).replace(/:\d+:\d+/, "")].join(" "));
+    .map(site =>
+      [
+        site.getFunctionName(),
+        site.getFileName(),
+        site.isNative(),
+        typeof site.getLineNumber(),
+        String(site).replace(/:\d+:\d+/, ""),
+      ].join(" "),
+    );
 const emitter = new EventEmitter();
 emitter.on("stack", () => console.log(new Error("from a listener").stack));
 emitter.emit("stack");

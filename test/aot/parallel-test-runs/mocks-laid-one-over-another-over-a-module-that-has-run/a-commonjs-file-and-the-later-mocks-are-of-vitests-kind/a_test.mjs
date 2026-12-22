@@ -1,6 +1,14 @@
 import { mock, test, vi } from "bun:test";
 import * as all from "./gauge.cjs";
-const show = (label, it) => console.log("SAID", label, Object.keys(it).sort().map(key => key + "=" + String(it[key])).join(","));
+const show = (label, it) =>
+  console.log(
+    "SAID",
+    label,
+    Object.keys(it)
+      .sort()
+      .map(key => key + "=" + String(it[key]))
+      .join(","),
+  );
 test("what each object shows under each mock", async () => {
   vi.doMock("./gauge.cjs", () => ({ limit: 0, gone: 5 }));
   const first = await import("./gauge.cjs");

@@ -22,10 +22,13 @@ function update(step: number) {
 }
 function acrossCalls(start: any) {
   let sum = 0;
-  const a = words[start & 31], b = unsignedWords[start & 15], c = bytes[start & 7] | 0;
+  const a = words[start & 31],
+    b = unsignedWords[start & 15],
+    c = bytes[start & 7] | 0;
   for (let i = start & 7; i < 40; i++) {
     const j = (i * 5) & 31;
-    const x = same(ints[j]), y = same(doubles[j + 1]);
+    const x = same(ints[j]),
+      y = same(doubles[j + 1]);
     sum = (sum + ints[j] + x + (bytes[i] ?? 9) + (unsignedWords[j] >>> (i & 31)) + y + a + b + c) % 1000003;
     ints[j] = ints[(j + 1) & 31] ^ i;
   }
@@ -35,7 +38,17 @@ function unsigned(start: any) {
   let line = "";
   for (let i = (start >>> 0) - 3, turns = 0; turns < 6; i++, turns++) {
     const word = i >>> 0;
-    line += word + ":" + (word * 0.5) + ":" + (words[word] ?? "-") + ":" + text[word] + ":" + (word < 40 ? ints[word] : -word) + " ";
+    line +=
+      word +
+      ":" +
+      word * 0.5 +
+      ":" +
+      (words[word] ?? "-") +
+      ":" +
+      text[word] +
+      ":" +
+      (word < 40 ? ints[word] : -word) +
+      " ";
   }
   return line;
 }
@@ -43,8 +56,23 @@ function chosen(start: any, wide: boolean) {
   const word = (start | 0) + 1;
   const index = wide ? word >>> 0 : word & 15;
   const other = word > 5 ? word >>> 1 : ~word >>> 28;
-  return index + other * 2 + "," + (doubles[index] ?? "none") + "," + (ints[other] ?? "none") + "," + (index < other) + "," + (1 << index) + "," + (index ^ other);
+  return (
+    index +
+    other * 2 +
+    "," +
+    (doubles[index] ?? "none") +
+    "," +
+    (ints[other] ?? "none") +
+    "," +
+    (index < other) +
+    "," +
+    (1 << index) +
+    "," +
+    (index ^ other)
+  );
 }
-for (const start of starts) console.log(acrossCalls(start), unsigned(start), chosen(start, true), chosen(start, false), calls);
+for (const start of starts)
+  console.log(acrossCalls(start), unsigned(start), chosen(start, true), chosen(start, false), calls);
 console.log(copy(ints, doubles.slice()), copy(doubles, ints.slice()), update(3), update(-0x70000000));
-for (const start of starts) console.log(acrossCalls(start), unsigned(start), chosen(start, true), chosen(start, false), calls);
+for (const start of starts)
+  console.log(acrossCalls(start), unsigned(start), chosen(start, true), chosen(start, false), calls);

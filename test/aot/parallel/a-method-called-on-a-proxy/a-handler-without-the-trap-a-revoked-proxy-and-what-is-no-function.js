@@ -2,7 +2,7 @@
 const target = { name: () => "of the target" };
 const handler = {};
 const proxy = new Proxy(target, handler);
-const ask = (holder) => holder.name();
+const ask = holder => holder.name();
 const said = [];
 for (let i = 0; i < 3; i++) said.push(ask(proxy));
 handler.get = () => () => "of the trap";

@@ -14,6 +14,12 @@ function code(run) {
     return error.code;
   }
 }
-console.log(code(() => Bun.file("s3://bucket/key", { accessKeyId: new Odd() })), asked > 0);
+console.log(
+  code(() => Bun.file("s3://bucket/key", { accessKeyId: new Odd() })),
+  asked > 0,
+);
 asked = 0;
-console.log(code(() => Bun.file("s3://bucket/key", { region: new Odd() })), asked > 0);
+console.log(
+  code(() => Bun.file("s3://bucket/key", { region: new Odd() })),
+  asked > 0,
+);

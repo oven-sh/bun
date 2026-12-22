@@ -1,5 +1,11 @@
 import { test, vi } from "bun:test";
-const tried = async load => { try { return (await load()).look(); } catch (error) { return error.name + " " + String(error.message).replaceAll(",", ";"); } };
+const tried = async load => {
+  try {
+    return (await load()).look();
+  } catch (error) {
+    return error.name + " " + String(error.message).replaceAll(",", ";");
+  }
+};
 test("names", async () => {
   vi.doMock("pack/shapes.mjs", () => ({ round: 100 }));
   vi.doMock("pack/forms.mjs", () => ({ flat: 300 }));

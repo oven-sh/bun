@@ -6,7 +6,13 @@ test("it", async () => {
   vi.doUnmock("node:querystring");
   said.push(typeof user.look() === "function" ? "real" : user.look());
   vi.doMock("node:querystring", () => ({ escape: 6 }));
-  said.push(await import("./fails.mjs").then(() => "loaded", error => error.message), globalThis.seen);
+  said.push(
+    await import("./fails.mjs").then(
+      () => "loaded",
+      error => error.message,
+    ),
+    globalThis.seen,
+  );
   vi.doUnmock("node:querystring");
   said.push(typeof user.look() === "function" ? "real" : user.look());
   for (const a of [7, 8, 9]) {

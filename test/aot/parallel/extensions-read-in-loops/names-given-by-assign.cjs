@@ -1,11 +1,26 @@
 // Names that no class lists, read together in a loop off instances that Object.assign gave them.
 // STATISTIC: NamesReadOutsideFields >= 1
 // STATISTIC: SiteCachedReadGroupsEmitted >= 1
-class Entry { constructor(o) { Object.assign(this, o); } }
-var entries = []; for (var i = 0; i < 16; i++) entries.push(new Entry(JSON.parse('{"first":' + i + ',"second":1}')));
-function total(k) { var s = 0; for (var i = 0; i < k; i++) { var o = entries[i & 15]; s = (s + o.first + o.second) | 0; } return s; }
+class Entry {
+  constructor(o) {
+    Object.assign(this, o);
+  }
+}
+var entries = [];
+for (var i = 0; i < 16; i++) entries.push(new Entry(JSON.parse('{"first":' + i + ',"second":1}')));
+function total(k) {
+  var s = 0;
+  for (var i = 0; i < k; i++) {
+    var o = entries[i & 15];
+    s = (s + o.first + o.second) | 0;
+  }
+  return s;
+}
 console.log(total(5), total(400), total(400));
-function replace(place, text) { entries[place] = new Entry(JSON.parse(text)); console.log(text, total(5), total(400), total(16)); }
+function replace(place, text) {
+  entries[place] = new Entry(JSON.parse(text));
+  console.log(text, total(5), total(400), total(16));
+}
 replace(3, '{"first":0.5,"second":1}');
 replace(4, '{"first":4,"second":"7"}');
 replace(5, '{"second":2,"first":3,"third":4}');

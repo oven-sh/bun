@@ -1,6 +1,8 @@
 // The field of an object is stored by a method that every turn of a loop calls before it reads the field. Nothing has been stored yet in front of the loop.
 class R {
-  reset(b) { this.b = b; }
+  reset(b) {
+    this.b = b;
+  }
 }
 function go(b, n) {
   const r = new R();
@@ -12,7 +14,9 @@ function go(b, n) {
   return s;
 }
 function F() {}
-F.prototype.reset = function (b) { this.b = b; };
+F.prototype.reset = function (b) {
+  this.b = b;
+};
 function goByFunction(b, n) {
   const r = new F();
   let s = 0;
@@ -23,9 +27,12 @@ function goByFunction(b, n) {
   return s;
 }
 class InMethod {
-  reset(b) { this.b = b; }
+  reset(b) {
+    this.b = b;
+  }
   run(b) {
-    let s = 0, k = 0;
+    let s = 0,
+      k = 0;
     do {
       this.reset(b);
       for (let i = 0; i < this.b.length; i++) s += this.b[i];
@@ -35,34 +42,42 @@ class InMethod {
 }
 class InConstructor {
   constructor(b) {
-    let s = 0, k = 0;
+    let s = 0,
+      k = 0;
     do {
       this.reset(b);
       for (let i = 0; i < this.b.length; i++) s += this.b[i];
     } while (++k < 2);
     this.s = s;
   }
-  reset(b) { this.b = b; }
+  reset(b) {
+    this.b = b;
+  }
 }
 class Rows {
-  reset(rows) { this.rows = rows; }
+  reset(rows) {
+    this.rows = rows;
+  }
 }
 function goOverRows(rows, n) {
   const r = new Rows();
   let s = 0;
   for (let k = 0; k < n; k++) {
     r.reset(rows);
-    for (let i = 0; i < r.rows.length; i++)
-      for (let j = 0; j < r.rows[i].length; j++) s += r.rows[i][j];
+    for (let i = 0; i < r.rows.length; i++) for (let j = 0; j < r.rows[i].length; j++) s += r.rows[i][j];
   }
   return s;
 }
 class Inner {
   list;
-  constructor(list) { this.list = list; }
+  constructor(list) {
+    this.list = list;
+  }
 }
 class Outer {
-  reset(list) { this.inner = new Inner(list); }
+  reset(list) {
+    this.inner = new Inner(list);
+  }
 }
 function goThroughTwoFields(list, n) {
   const r = new Outer();
@@ -74,7 +89,9 @@ function goThroughTwoFields(list, n) {
   return s;
 }
 class View {
-  reset(view) { this.view = view; }
+  reset(view) {
+    this.view = view;
+  }
 }
 function goOverView(view, n) {
   const r = new View();
@@ -86,7 +103,9 @@ function goOverView(view, n) {
   return s;
 }
 class Store {
-  reset(b) { this.b = b; }
+  reset(b) {
+    this.b = b;
+  }
 }
 function goAndStore(b, n) {
   const r = new Store();
@@ -97,7 +116,9 @@ function goAndStore(b, n) {
   return b.join();
 }
 class Never {
-  reset(b) { this.b = b; }
+  reset(b) {
+    this.b = b;
+  }
 }
 function goNever(b, n) {
   const r = new Never();
@@ -110,7 +131,9 @@ function goNever(b, n) {
 }
 class Declared {
   b;
-  reset(b) { this.b = b; }
+  reset(b) {
+    this.b = b;
+  }
 }
 function goDeclared(b, n) {
   const r = new Declared();

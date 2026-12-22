@@ -42,7 +42,9 @@ const method = (name: string, body: string, parameters = ""): Member => ({ kind:
 const getter = (name: string, body: string): Member => ({ kind: "get", name, body });
 const setter = (name: string, body: string): Member => ({ kind: "set", name, parameters: "x", body });
 
-const manyValues = Array.from({ length: 70 }, (_, index) => (index % 3 === 0 ? `${index}.5` : index % 3 === 1 ? `"s${index}"` : `${index}`));
+const manyValues = Array.from({ length: 70 }, (_, index) =>
+  index % 3 === 0 ? `${index}.5` : index % 3 === 1 ? `"s${index}"` : `${index}`,
+);
 
 const actions: Action[] = [
   {
@@ -243,7 +245,11 @@ const actions: Action[] = [
     name: "private-field",
     baseFields: [`#p = 1`],
     body: `this.r = this.#p + this.m();`,
-    baseMembers: [method("m", `return 10;`), method("p", `return this.#p;`), { kind: "method", name: "has", parameters: "x", body: `return #p in x;`, isStatic: true }],
+    baseMembers: [
+      method("m", `return 10;`),
+      method("p", `return this.#p;`),
+      { kind: "method", name: "has", parameters: "x", body: `return #p in x;`, isStatic: true },
+    ],
     otherMembers: [method("m", `return 20;`)],
     otherFields: [`s = 5`],
     look: [`$.r`, `$.p()`, `A.has($)`, `$.s`],
@@ -251,7 +257,11 @@ const actions: Action[] = [
   {
     name: "private-method",
     body: `this.r = this.#pm() + this.m();`,
-    baseMembers: [method("#pm", `return "A.#pm ";`), method("m", `return "A.m";`), { kind: "method", name: "has", parameters: "x", body: `return #pm in x;`, isStatic: true }],
+    baseMembers: [
+      method("#pm", `return "A.#pm ";`),
+      method("m", `return "A.m";`),
+      { kind: "method", name: "has", parameters: "x", body: `return #pm in x;`, isStatic: true },
+    ],
     otherMembers: [method("m", `return "B.m";`)],
     look: [`$.r`, `A.has($)`],
   },
@@ -283,7 +293,10 @@ const actions: Action[] = [
   {
     name: "static-private",
     body: `this.r = A.#count(this);`,
-    baseMembers: [{ kind: "method", name: "#count", parameters: "x", body: `return x.m();`, isStatic: true }, method("m", `return "A.m";`)],
+    baseMembers: [
+      { kind: "method", name: "#count", parameters: "x", body: `return x.m();`, isStatic: true },
+      method("m", `return "A.m";`),
+    ],
     otherMembers: [method("m", `return "B.m";`)],
     look: [`$.r`],
   },
@@ -299,7 +312,13 @@ const actions: Action[] = [
     baseMembers: [method("m", `return "A.m";`)],
     otherMembers: [method("m", `return "B.m";`)],
     otherFields: [`s = 5`],
-    look: [`$.level`, `$.child.level`, `$.child.m()`, `$.child.s`, `Object.getPrototypeOf($.child) === Object.getPrototypeOf($)`],
+    look: [
+      `$.level`,
+      `$.child.level`,
+      `$.child.m()`,
+      `$.child.s`,
+      `Object.getPrototypeOf($.child) === Object.getPrototypeOf($)`,
+    ],
   },
   {
     name: "reads-its-prototype",
@@ -595,7 +614,12 @@ const actions: Action[] = [
     before: `let stored = "nothing";`,
     body: `this.prepare(); this.x = 1; this.seen = this.x;`,
     baseMembers: [method("prepare", ``)],
-    otherMembers: [method("prepare", `Object.defineProperty(this, "x", { get() { return "own getter"; }, set(v) { stored = v; }, configurable: true, enumerable: true });`)],
+    otherMembers: [
+      method(
+        "prepare",
+        `Object.defineProperty(this, "x", { get() { return "own getter"; }, set(v) { stored = v; }, configurable: true, enumerable: true });`,
+      ),
+    ],
     look: [`$.x`, `$.seen`, `Object.keys($).join()`],
     lookAfter: [`stored`],
   },
@@ -603,7 +627,12 @@ const actions: Action[] = [
     name: "overridden-method-defines-read-only-property",
     body: `this.prepare(); this.x = 1; this.seen = this.x;`,
     baseMembers: [method("prepare", ``)],
-    otherMembers: [method("prepare", `Object.defineProperty(this, "x", { value: "fixed", writable: false, configurable: true, enumerable: false });`)],
+    otherMembers: [
+      method(
+        "prepare",
+        `Object.defineProperty(this, "x", { value: "fixed", writable: false, configurable: true, enumerable: false });`,
+      ),
+    ],
     look: [`$.x`, `$.seen`, `Object.keys($).join()`],
   },
   {
@@ -652,7 +681,15 @@ const actions: Action[] = [
   {
     name: "passes-this-to-static-of-new-target",
     body: `this.x = 1; this.r = new.target.register ? new.target.register(this) : "no register";`,
-    otherMembers: [{ kind: "method", name: "register", parameters: "o", body: `o.registered = true; return o.x + 1;`, isStatic: true }],
+    otherMembers: [
+      {
+        kind: "method",
+        name: "register",
+        parameters: "o",
+        body: `o.registered = true; return o.x + 1;`,
+        isStatic: true,
+      },
+    ],
     look: [`$.r`, `$.registered`, `Object.keys($).join()`],
   },
   {
@@ -678,7 +715,11 @@ const actions: Action[] = [
   {
     name: "compares-prototype-chain-length",
     body: `let n = 0; for (let o = Object.getPrototypeOf(this); o; o = Object.getPrototypeOf(o)) n++; this.depth = n;`,
-    look: [`$.depth > 0`, `A.prototype.isPrototypeOf($)`, `B.prototype ? Object.prototype.isPrototypeOf.call(B.prototype, $) : "none"`],
+    look: [
+      `$.depth > 0`,
+      `A.prototype.isPrototypeOf($)`,
+      `B.prototype ? Object.prototype.isPrototypeOf.call(B.prototype, $) : "none"`,
+    ],
   },
   {
     name: "getter-of-other-class-reads-unfinished-object",
@@ -694,7 +735,14 @@ const actions: Action[] = [
     baseMembers: [method("m", `return "A.m";`)],
     otherMembers: [method("m", `return "B.m";`)],
     otherFields: [`own = "own"`],
-    look: [`$.level`, `$.name`, `$.inner.level`, `$.inner.name`, `$.inner.own`, `Object.getPrototypeOf($.inner) === Object.getPrototypeOf($)`],
+    look: [
+      `$.level`,
+      `$.name`,
+      `$.inner.level`,
+      `$.inner.name`,
+      `$.inner.own`,
+      `Object.getPrototypeOf($.inner) === Object.getPrototypeOf($)`,
+    ],
   },
   {
     name: "returns-proxy-of-this",
@@ -745,9 +793,20 @@ const actions: Action[] = [
     before: `const shared = { tag: "shared" };`,
     body: `return shared;`,
     otherFields: [`#secret = 5`],
-    otherMembers: [{ kind: "method", name: "read", parameters: "o", body: `return #secret in o ? o.#secret : "no brand";`, isStatic: true }],
+    otherMembers: [
+      {
+        kind: "method",
+        name: "read",
+        parameters: "o",
+        body: `return #secret in o ? o.#secret : "no brand";`,
+        isStatic: true,
+      },
+    ],
     look: [`$ === shared`, `typeof B.read === "function" ? B.read($) : "none"`],
-    lookAfter: [`typeof B.read === "function" ? B.read(shared) : "none"`, `typeof B.read === "function" ? B.read({}) : "none"`],
+    lookAfter: [
+      `typeof B.read === "function" ? B.read(shared) : "none"`,
+      `typeof B.read === "function" ? B.read({}) : "none"`,
+    ],
   },
   {
     name: "returns-object-created-from-new-target",
@@ -764,7 +823,12 @@ const actions: Action[] = [
     baseMembers: [method("m", `return "A.m";`)],
     otherMembers: [method("m", `return "B.m";`)],
     look: [`$.r`],
-    lookAfter: [`early && early.r`, `early && typeof early.m`, `early instanceof A`, `early && Object.getPrototypeOf(early) === A.prototype`],
+    lookAfter: [
+      `early && early.r`,
+      `early && typeof early.m`,
+      `early instanceof A`,
+      `early && Object.getPrototypeOf(early) === A.prototype`,
+    ],
   },
   {
     name: "heir-created-before-the-definition-is-complete",
@@ -803,8 +867,12 @@ const actions: Action[] = [
     name: "own-has-instance",
     baseFields: [],
     body: `this.tag = p; this.r = this instanceof A;`,
-    baseMembers: [{ kind: "method", name: "[Symbol.hasInstance]", parameters: "x", body: `return x.tag === 2;`, isStatic: true }],
-    otherMembers: [{ kind: "method", name: "[Symbol.hasInstance]", parameters: "x", body: `return x.tag === 1;`, isStatic: true }],
+    baseMembers: [
+      { kind: "method", name: "[Symbol.hasInstance]", parameters: "x", body: `return x.tag === 2;`, isStatic: true },
+    ],
+    otherMembers: [
+      { kind: "method", name: "[Symbol.hasInstance]", parameters: "x", body: `return x.tag === 1;`, isStatic: true },
+    ],
     look: [`$.r`, `typeof B === "function" && $ instanceof B`],
   },
   {
@@ -820,7 +888,12 @@ const actions: Action[] = [
     name: "static-field-of-base-written-through-subclass",
     baseFields: [`static count = 0`, `static names = []`],
     body: `new.target.count += 1; new.target.names.push(new.target.name); this.n = new.target.count;`,
-    look: [`$.n`, `A.count`, `A.names.join()`, `typeof B === "function" ? B.count + "," + Object.hasOwn(B, "count") + "," + Object.hasOwn(B, "names") : "none"`],
+    look: [
+      `$.n`,
+      `A.count`,
+      `A.names.join()`,
+      `typeof B === "function" ? B.count + "," + Object.hasOwn(B, "count") + "," + Object.hasOwn(B, "names") : "none"`,
+    ],
   },
   {
     name: "returns-promise-of-this",
@@ -834,7 +907,13 @@ const actions: Action[] = [
     baseMembers: [method("total", `return this.f0 + this.f35 + this.f69;`)],
     otherFields: manyValues.map((value, index) => `g${index} = ${value}`),
     otherMembers: [method("total", `return this.f1 + "|" + this.f36 + "|" + this.f68 + "|" + this.g0;`)],
-    look: [`$.r`, `Object.keys($).length`, `$.f0 + "," + $.f34 + "," + $.f69`, `$.g0 + "," + $.g34 + "," + $.g69`, `JSON.stringify($).length`],
+    look: [
+      `$.r`,
+      `Object.keys($).length`,
+      `$.f0 + "," + $.f34 + "," + $.f69`,
+      `$.g0 + "," + $.g34 + "," + $.g69`,
+      `JSON.stringify($).length`,
+    ],
   },
   {
     name: "store-nobody-reads-meets-setter",
@@ -852,7 +931,10 @@ const actions: Action[] = [
     patch: P =>
       `if ((Object.getPrototypeOf(${P}) ?? Object.prototype) === Object.prototype) Object.setPrototypeOf(${P}, Object.create(Object.getPrototypeOf(${P})));\n` +
       `Object.defineProperty(Object.getPrototypeOf(${P}), "tag", { set(x) { log.push("setter " + x); }, configurable: true });\nObject.defineProperty(${P}, "tag", { value: 0, writable: true, configurable: true });`,
-    look: [`log.join()`, `(() => { const heir = Object.create($); heir.tag = 2; return Object.keys(heir).join() + "|" + log.join(); })()`],
+    look: [
+      `log.join()`,
+      `(() => { const heir = Object.create($); heir.tag = 2; return Object.keys(heir).join() + "|" + log.join(); })()`,
+    ],
   },
   {
     name: "store-nobody-reads-meets-getter-alone",
@@ -874,7 +956,8 @@ const actions: Action[] = [
     name: "store-nobody-reads-meets-proxy-above",
     before: `const log = [];`,
     body: `this.tag = p;`,
-    patch: P => `Object.setPrototypeOf(${P}, new Proxy(Object.getPrototypeOf(${P}) ?? {}, { set(target, key, value, receiver) { log.push("trap " + String(key)); return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true }); } }));`,
+    patch: P =>
+      `Object.setPrototypeOf(${P}, new Proxy(Object.getPrototypeOf(${P}) ?? {}, { set(target, key, value, receiver) { log.push("trap " + String(key)); return Reflect.defineProperty(receiver, key, { value, writable: true, enumerable: true, configurable: true }); } }));`,
     look: [`log.join()`],
   },
   {
@@ -906,7 +989,12 @@ const actions: Action[] = [
     before: `const log = [];`,
     body: `this.prepare(); this.tag = p;`,
     baseMembers: [method("prepare", ``)],
-    otherMembers: [method("prepare", `Object.defineProperty(this, "tag", { set(x) { log.push("own setter " + x); }, configurable: true });`)],
+    otherMembers: [
+      method(
+        "prepare",
+        `Object.defineProperty(this, "tag", { set(x) { log.push("own setter " + x); }, configurable: true });`,
+      ),
+    ],
     look: [`log.join()`],
   },
   {
@@ -914,21 +1002,35 @@ const actions: Action[] = [
     before: `const log = [];`,
     body: `log.push("before"); this.prepare(); this.tag = p; log.push("after");`,
     baseMembers: [method("prepare", ``)],
-    otherMembers: [method("prepare", `Object.defineProperty(this, "tag", { value: 0, writable: false, configurable: true });`)],
+    otherMembers: [
+      method("prepare", `Object.defineProperty(this, "tag", { value: 0, writable: false, configurable: true });`),
+    ],
     look: [`log.join()`],
     lookAfter: [`log.join()`],
   },
 ];
 
-const usesPrivateNames = (members: Member[] | undefined, fields: string[] | undefined) => !!members?.some(member => member.name.startsWith("#") || member.body.includes("#")) || !!fields?.some(field => field.includes("#"));
+const usesPrivateNames = (members: Member[] | undefined, fields: string[] | undefined) =>
+  !!members?.some(member => member.name.startsWith("#") || member.body.includes("#")) ||
+  !!fields?.some(field => field.includes("#"));
 const usesSuper = (members: Member[] | undefined) => !!members?.some(member => member.body.includes("super."));
 
 function inClass(members: Member[] = []): string {
-  return members.map(({ kind, name, parameters = "", body, isStatic }) => `  ${isStatic ? "static " : ""}${kind === "method" ? "" : kind + " "}${name}(${parameters}) { ${body} }\n`).join("");
+  return members
+    .map(
+      ({ kind, name, parameters = "", body, isStatic }) =>
+        `  ${isStatic ? "static " : ""}${kind === "method" ? "" : kind + " "}${name}(${parameters}) { ${body} }\n`,
+    )
+    .join("");
 }
 
 function inLiteral(members: Member[] = []): string {
-  return members.map(({ kind, name, parameters = "", body }) => `  ${kind === "method" ? "" : kind + " "}${name}(${parameters}) { ${body} },\n`).join("");
+  return members
+    .map(
+      ({ kind, name, parameters = "", body }) =>
+        `  ${kind === "method" ? "" : kind + " "}${name}(${parameters}) { ${body} },\n`,
+    )
+    .join("");
 }
 
 function onPrototype(holder: string, members: Member[] = []): string {
@@ -936,7 +1038,8 @@ function onPrototype(holder: string, members: Member[] = []): string {
     .map(({ kind, name, parameters = "", body, isStatic }) => {
       const target = isStatic ? holder : `${holder}.prototype`;
       const key = name.startsWith("[") ? name.slice(1, -1) : JSON.stringify(name);
-      if (kind === "method") return `${target}[${key}] = function (${parameters}) { ${body} };\n`.replace(/\["([A-Za-z]+)"\]/, ".$1");
+      if (kind === "method")
+        return `${target}[${key}] = function (${parameters}) { ${body} };\n`.replace(/\["([A-Za-z]+)"\]/, ".$1");
       return `Object.defineProperty(${target}, ${key}, { ${kind}: function (${parameters}) { ${body} }, configurable: true });\n`;
     })
     .join("");
@@ -958,7 +1061,11 @@ const parentsOfBase = {
   "class-over-array": { name: "Array" },
   "class-over-error": { name: "Error" },
   "class-over-map": { name: "Map" },
-  "class-over-event-emitter": { name: "EventEmitter", before: `const { EventEmitter } = require("node:events");\n`, isOfHost: true },
+  "class-over-event-emitter": {
+    name: "EventEmitter",
+    before: `const { EventEmitter } = require("node:events");\n`,
+    isOfHost: true,
+  },
   "class-over-readable": { name: "Readable", before: `const { Readable } = require("node:stream");\n`, isOfHost: true },
   "class-over-event-target": { name: "EventTarget", isOfHost: true },
   "class-over-url": { name: "URL", arguments: `"http://example.com/path"`, isOfHost: true },
@@ -966,16 +1073,31 @@ const parentsOfBase = {
   "class-over-response": { name: "Response", arguments: `"body"`, isOfHost: true },
   "class-over-blob": { name: "Blob", arguments: `["text"]`, isOfHost: true },
 } as const satisfies Record<string, Parent>;
-type FunctionForm = "function" | "function-with-literal-prototype" | "function-with-prototype-assigned-late" | "function-with-created-prototype";
+type FunctionForm =
+  | "function"
+  | "function-with-literal-prototype"
+  | "function-with-prototype-assigned-late"
+  | "function-with-created-prototype";
 type BaseForm = "class" | FunctionForm | keyof typeof parentsOfBase;
-const functionForms: FunctionForm[] = ["function", "function-with-literal-prototype", "function-with-prototype-assigned-late", "function-with-created-prototype"];
-const allForms: BaseForm[] = ["class", ...functionForms, ...(Object.keys(parentsOfBase) as (keyof typeof parentsOfBase)[])];
+const functionForms: FunctionForm[] = [
+  "function",
+  "function-with-literal-prototype",
+  "function-with-prototype-assigned-late",
+  "function-with-created-prototype",
+];
+const allForms: BaseForm[] = [
+  "class",
+  ...functionForms,
+  ...(Object.keys(parentsOfBase) as (keyof typeof parentsOfBase)[]),
+];
 const isFunctionForm = (form: BaseForm) => (functionForms as BaseForm[]).includes(form);
-const isOverHostClass = (form: BaseForm) => form in parentsOfBase && !!(parentsOfBase[form as keyof typeof parentsOfBase] as Parent).isOfHost;
+const isOverHostClass = (form: BaseForm) =>
+  form in parentsOfBase && !!(parentsOfBase[form as keyof typeof parentsOfBase] as Parent).isOfHost;
 
 function baseText(action: Action, form: BaseForm): string {
   const fields = (action.baseFields ?? []).map(field => `  ${field};\n`).join("");
-  if (form === "class") return `class A {\n${fields}  constructor(p, q) { ${action.body} }\n${inClass(action.baseMembers)}}\n`;
+  if (form === "class")
+    return `class A {\n${fields}  constructor(p, q) { ${action.body} }\n${inClass(action.baseMembers)}}\n`;
   if (form in parentsOfBase) {
     const parent: Parent = parentsOfBase[form as keyof typeof parentsOfBase];
     return `${parent.before ?? ""}class A extends ${parent.name} {\n${fields}  constructor(p, q) { super(${parent.arguments ?? ""}); ${action.body} }\n${inClass(action.baseMembers)}}\n`;
@@ -984,7 +1106,10 @@ function baseText(action: Action, form: BaseForm): string {
     return `function Root() {}\nRoot.prototype.root = function () { return "Root.root"; };\nfunction A(p, q) { ${action.body} }\nA.prototype = Object.create(Root.prototype, { constructor: { value: A, writable: true, configurable: true } });\n${onPrototype("A", action.baseMembers)}`;
   if (form === "function-with-literal-prototype" || form === "function-with-prototype-assigned-late") {
     const members = action.baseMembers ?? [];
-    return `function A(p, q) { ${action.body} }\n${form === "function-with-prototype-assigned-late" ? `try { new A(0, "zero"); } catch {}\n` : ""}A.prototype = {\n  constructor: A,\n${inLiteral(members.filter(member => !member.isStatic))}};\n${onPrototype("A", members.filter(member => member.isStatic))}`;
+    return `function A(p, q) { ${action.body} }\n${form === "function-with-prototype-assigned-late" ? `try { new A(0, "zero"); } catch {}\n` : ""}A.prototype = {\n  constructor: A,\n${inLiteral(members.filter(member => !member.isStatic))}};\n${onPrototype(
+      "A",
+      members.filter(member => member.isStatic),
+    )}`;
   }
   return `function A(p, q) { ${action.body} }\n${onPrototype("A", action.baseMembers)}`;
 }
@@ -1009,7 +1134,8 @@ interface Origin {
   isTranspiled?: boolean;
 }
 
-const classBody = (action: Action, constructor = "") => `${(action.otherFields ?? []).map(field => `  ${field};\n`).join("")}${constructor}${inClass(action.otherMembers)}`;
+const classBody = (action: Action, constructor = "") =>
+  `${(action.otherFields ?? []).map(field => `  ${field};\n`).join("")}${constructor}${inClass(action.otherMembers)}`;
 
 // What a class becomes when a transpiler targets an engine without classes. The helpers are written as such tools emit
 // them.
@@ -1031,7 +1157,10 @@ function definedOnPrototype(holder: string, members: Member[] = []): string {
   return members
     .map(({ kind, name, parameters = "", body, isStatic }) => {
       const key = name.startsWith("[") ? name.slice(1, -1) : JSON.stringify(name);
-      const descriptor = kind === "method" ? `value: function (${parameters}) { ${body} }, writable: true` : `${kind}: function (${parameters}) { ${body} }`;
+      const descriptor =
+        kind === "method"
+          ? `value: function (${parameters}) { ${body} }, writable: true`
+          : `${kind}: function (${parameters}) { ${body} }`;
       return `  Object.defineProperty(${isStatic ? holder : `${holder}.prototype`}, ${key}, { ${descriptor}, enumerable: false, configurable: true });\n`;
     })
     .join("");
@@ -1046,40 +1175,210 @@ const fieldsDefinedOn = (object: string, fields: string[] = []) =>
     .join("");
 
 const origins: Origin[] = [
-  { name: "same", define: () => ({ text: `const B = A;\n`, make: `new A(1, "two")`, prototype: undefined }), skipsOtherConstructor: true },
-  { name: "extends", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `new B(1, "two")` }) },
-  { name: "extends-explicit", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "extends-spread", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(...list) { super(...list); }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "extends-stores-after-super", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); this.own = "own"; }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "factory", define: action => ({ text: `const mix = Base => class extends Base {\n${classBody(action)}};\nconst B = mix(A);\n`, make: `new B(1, "two")` }) },
+  {
+    name: "same",
+    define: () => ({ text: `const B = A;\n`, make: `new A(1, "two")`, prototype: undefined }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "extends",
+    define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `new B(1, "two")` }),
+  },
+  {
+    name: "extends-explicit",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "extends-spread",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(...list) { super(...list); }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "extends-stores-after-super",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); this.own = "own"; }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "factory",
+    define: action => ({
+      text: `const mix = Base => class extends Base {\n${classBody(action)}};\nconst B = mix(A);\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
   {
     name: "factory-twice",
-    define: action => ({ text: `const mix = Base => class extends Base {\n${classBody(action)}};\nconst First = mix(A);\nconst B = mix(A);\ntry { new First(0, "zero"); } catch {}\n`, make: `new B(1, "two")` }),
+    define: action => ({
+      text: `const mix = Base => class extends Base {\n${classBody(action)}};\nconst First = mix(A);\nconst B = mix(A);\ntry { new First(0, "zero"); } catch {}\n`,
+      make: `new B(1, "two")`,
+    }),
   },
   {
     name: "factory-over-factory",
-    define: action => ({ text: `const plain = Base => class extends Base { extra() { return "extra"; } };\nconst mix = Base => class extends Base {\n${classBody(action)}};\nconst B = plain(mix(A));\n`, make: `new B(1, "two")`, prototype: `Object.getPrototypeOf(B.prototype)`, target: `Object.getPrototypeOf(B)` }),
+    define: action => ({
+      text: `const plain = Base => class extends Base { extra() { return "extra"; } };\nconst mix = Base => class extends Base {\n${classBody(action)}};\nconst B = plain(mix(A));\n`,
+      make: `new B(1, "two")`,
+      prototype: `Object.getPrototypeOf(B.prototype)`,
+      target: `Object.getPrototypeOf(B)`,
+    }),
   },
-  { name: "extends-picked", define: action => ({ text: `var picked;\nconst table = { other: Object, undefined: A };\nfunction pickedKey() { return picked; }\nclass B extends table[pickedKey()] {\n${classBody(action)}}\npicked = "other";\n`, make: `new B(1, "two")` }) },
-  { name: "extends-laundered", define: action => ({ text: `class B extends launder(A) {\n${classBody(action)}}\n`, make: `new B(1, "two")` }), needsOutsideHelpers: true },
-  { name: "factory-over-laundered", define: action => ({ text: `const mix = Base => class extends Base {\n${classBody(action)}};\nconst B = mix(launder(A));\n`, make: `new B(1, "two")` }), needsOutsideHelpers: true },
-  { name: "outside-constructs", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `constructIt(B, 1, "two")` }), needsOutsideHelpers: true },
-  { name: "outside-constructs-base", define: () => ({ text: `const B = A;\n`, make: `constructIt(A, 1, "two")`, prototype: undefined }), skipsOtherConstructor: true, needsOutsideHelpers: true },
-  { name: "outside-constructs-for-subclass", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `constructFor(A, B, 1, "two")` }), skipsOtherConstructor: true, needsOutsideHelpers: true },
-  { name: "outside-constructs-for-class", define: action => ({ text: `class B {\n${classBody(action)}}\n`, make: `constructFor(A, B, 1, "two")` }), skipsOtherConstructor: true, needsOutsideHelpers: true },
-  { name: "reflect-laundered-base", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.construct(launder(A), [1, "two"], B)` }), skipsOtherConstructor: true, needsOutsideHelpers: true },
-  { name: "reflect-laundered-target", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.construct(A, [1, "two"], launder(B))` }), skipsOtherConstructor: true, needsOutsideHelpers: true },
-  { name: "two-levels", define: action => ({ text: `class Middle extends A {}\nclass B extends Middle {\n${classBody(action)}}\n`, make: `new B(1, "two")` }) },
-  { name: "two-levels-members-in-middle", define: action => ({ text: `class Middle extends A {\n${classBody(action)}}\nclass B extends Middle {}\n`, make: `new B(1, "two")`, prototype: `Middle.prototype`, target: `Middle` }) },
-  { name: "class-in-function", define: action => ({ text: `function declare() {\n  return class extends A {\n${classBody(action)}  };\n}\nconst B = declare();\n`, make: `new B(1, "two")` }) },
-  { name: "class-in-property", define: action => ({ text: `const holder = { B: class extends A {\n${classBody(action)}} };\nconst B = holder.B;\n`, make: `new holder.B(1, "two")` }) },
-  { name: "reflect-class", define: action => ({ text: `class B {\n${classBody(action)}}\n`, make: `Reflect.construct(A, [1, "two"], B)` }), skipsOtherConstructor: true },
-  { name: "reflect-subclass", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.construct(A, [1, "two"], B)` }), skipsOtherConstructor: true },
-  { name: "reflect-function", define: action => ({ text: `function B() {}\nB.prototype = {\n${inLiteral(action.otherMembers)}};\n`, make: `Reflect.construct(A, [1, "two"], B)` }), usesLiteral: true, skipsOtherConstructor: true },
-  { name: "reflect-function-heir", define: action => ({ text: `function B() {}\nB.prototype = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\n`, make: `Reflect.construct(A, [1, "two"], B)` }), usesLiteral: true, skipsOtherConstructor: true },
-  { name: "reflect-prototype-not-object", define: () => ({ text: `function B() {}\nB.prototype = 1;\n`, make: `Reflect.construct(A, [1, "two"], B)`, prototype: undefined }), skipsOtherConstructor: true },
-  { name: "reflect-bound", define: action => ({ text: `class Target extends A {\n${classBody(action)}}\nconst B = Target.bind(null);\n`, make: `Reflect.construct(A, [1, "two"], B)`, prototype: `Target.prototype`, target: `Target` }), skipsOtherConstructor: true },
-  { name: "reflect-proxy", define: action => ({ text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(Target, {});\n`, make: `Reflect.construct(A, [1, "two"], B)`, prototype: `Target.prototype`, target: `Target` }), skipsOtherConstructor: true },
+  {
+    name: "extends-picked",
+    define: action => ({
+      text: `var picked;\nconst table = { other: Object, undefined: A };\nfunction pickedKey() { return picked; }\nclass B extends table[pickedKey()] {\n${classBody(action)}}\npicked = "other";\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "extends-laundered",
+    define: action => ({ text: `class B extends launder(A) {\n${classBody(action)}}\n`, make: `new B(1, "two")` }),
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "factory-over-laundered",
+    define: action => ({
+      text: `const mix = Base => class extends Base {\n${classBody(action)}};\nconst B = mix(launder(A));\n`,
+      make: `new B(1, "two")`,
+    }),
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "outside-constructs",
+    define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `constructIt(B, 1, "two")` }),
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "outside-constructs-base",
+    define: () => ({ text: `const B = A;\n`, make: `constructIt(A, 1, "two")`, prototype: undefined }),
+    skipsOtherConstructor: true,
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "outside-constructs-for-subclass",
+    define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `constructFor(A, B, 1, "two")` }),
+    skipsOtherConstructor: true,
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "outside-constructs-for-class",
+    define: action => ({ text: `class B {\n${classBody(action)}}\n`, make: `constructFor(A, B, 1, "two")` }),
+    skipsOtherConstructor: true,
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "reflect-laundered-base",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.construct(launder(A), [1, "two"], B)`,
+    }),
+    skipsOtherConstructor: true,
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "reflect-laundered-target",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.construct(A, [1, "two"], launder(B))`,
+    }),
+    skipsOtherConstructor: true,
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "two-levels",
+    define: action => ({
+      text: `class Middle extends A {}\nclass B extends Middle {\n${classBody(action)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "two-levels-members-in-middle",
+    define: action => ({
+      text: `class Middle extends A {\n${classBody(action)}}\nclass B extends Middle {}\n`,
+      make: `new B(1, "two")`,
+      prototype: `Middle.prototype`,
+      target: `Middle`,
+    }),
+  },
+  {
+    name: "class-in-function",
+    define: action => ({
+      text: `function declare() {\n  return class extends A {\n${classBody(action)}  };\n}\nconst B = declare();\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "class-in-property",
+    define: action => ({
+      text: `const holder = { B: class extends A {\n${classBody(action)}} };\nconst B = holder.B;\n`,
+      make: `new holder.B(1, "two")`,
+    }),
+  },
+  {
+    name: "reflect-class",
+    define: action => ({ text: `class B {\n${classBody(action)}}\n`, make: `Reflect.construct(A, [1, "two"], B)` }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-subclass",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-function",
+    define: action => ({
+      text: `function B() {}\nB.prototype = {\n${inLiteral(action.otherMembers)}};\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-function-heir",
+    define: action => ({
+      text: `function B() {}\nB.prototype = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-prototype-not-object",
+    define: () => ({
+      text: `function B() {}\nB.prototype = 1;\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+      prototype: undefined,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-bound",
+    define: action => ({
+      text: `class Target extends A {\n${classBody(action)}}\nconst B = Target.bind(null);\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+      prototype: `Target.prototype`,
+      target: `Target`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-proxy",
+    define: action => ({
+      text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(Target, {});\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+      prototype: `Target.prototype`,
+      target: `Target`,
+    }),
+    skipsOtherConstructor: true,
+  },
   {
     name: "reflect-proxy-with-trap",
     define: action => ({
@@ -1090,64 +1389,412 @@ const origins: Origin[] = [
     usesLiteral: true,
     skipsOtherConstructor: true,
   },
-  { name: "reflect-subclass-for-base", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.construct(B, [1, "two"], A)` }) },
-  { name: "reflect-subclass-for-itself", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.construct(B, [1, "two"])` }) },
-  { name: "reflect-subclass-for-stranger", define: action => ({ text: `class B extends A {\n${classBody(action)}}\nclass Stranger { m() { return "Stranger.m"; } }\n`, make: `Reflect.construct(B, [1, "two"], Stranger)` }) },
-  { name: "new-bound", define: action => ({ text: `class Target extends A {\n${classBody(action)}}\nconst B = Target.bind(null, 1);\n`, make: `new B("two")`, prototype: `Target.prototype`, target: `Target` }) },
-  { name: "new-bound-base", define: () => ({ text: `const B = A.bind(null, 1);\n`, make: `new B("two")`, prototype: undefined }), skipsOtherConstructor: true },
-  { name: "new-proxy", define: action => ({ text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(Target, {});\n`, make: `new B(1, "two")`, prototype: `Target.prototype`, target: `Target` }) },
-  { name: "new-proxy-of-base", define: () => ({ text: `const B = new Proxy(A, {});\n`, make: `new B(1, "two")`, prototype: undefined }), skipsOtherConstructor: true },
+  {
+    name: "reflect-subclass-for-base",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.construct(B, [1, "two"], A)`,
+    }),
+  },
+  {
+    name: "reflect-subclass-for-itself",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.construct(B, [1, "two"])`,
+    }),
+  },
+  {
+    name: "reflect-subclass-for-stranger",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\nclass Stranger { m() { return "Stranger.m"; } }\n`,
+      make: `Reflect.construct(B, [1, "two"], Stranger)`,
+    }),
+  },
+  {
+    name: "new-bound",
+    define: action => ({
+      text: `class Target extends A {\n${classBody(action)}}\nconst B = Target.bind(null, 1);\n`,
+      make: `new B("two")`,
+      prototype: `Target.prototype`,
+      target: `Target`,
+    }),
+  },
+  {
+    name: "new-bound-base",
+    define: () => ({ text: `const B = A.bind(null, 1);\n`, make: `new B("two")`, prototype: undefined }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "new-proxy",
+    define: action => ({
+      text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(Target, {});\n`,
+      make: `new B(1, "two")`,
+      prototype: `Target.prototype`,
+      target: `Target`,
+    }),
+  },
+  {
+    name: "new-proxy-of-base",
+    define: () => ({ text: `const B = new Proxy(A, {});\n`, make: `new B(1, "two")`, prototype: undefined }),
+    skipsOtherConstructor: true,
+  },
   {
     name: "super-after-set-prototype-of",
-    define: action => ({ text: `class First { constructor() { this.first = "First"; } m() { return "First.m"; } }\nclass B extends First {\n${classBody(action)}}\nObject.setPrototypeOf(B, A);\n`, make: `new B(1, "two")` }),
+    define: action => ({
+      text: `class First { constructor() { this.first = "First"; } m() { return "First.m"; } }\nclass B extends First {\n${classBody(action)}}\nObject.setPrototypeOf(B, A);\n`,
+      make: `new B(1, "two")`,
+    }),
   },
   {
     name: "super-away-from-base",
-    define: action => ({ text: `class Second { constructor() { this.second = "Second"; } m() { return "Second.m"; } }\nclass B extends A {\n${classBody(action)}}\ntry { new B(0, "zero"); } catch {}\nObject.setPrototypeOf(B, Second);\n`, make: `new B(1, "two")` }),
+    define: action => ({
+      text: `class Second { constructor() { this.second = "Second"; } m() { return "Second.m"; } }\nclass B extends A {\n${classBody(action)}}\ntry { new B(0, "zero"); } catch {}\nObject.setPrototypeOf(B, Second);\n`,
+      make: `new B(1, "two")`,
+    }),
   },
-  { name: "derived-returns-another", define: action => ({ text: `const replacement = { replaced: true };\nclass B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); return replacement; }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "prototype-property-replaced", define: action => ({ text: `function B() {}\nB.prototype = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst saved = A.prototype;\n`, make: `Reflect.construct(A, [1, "two"], B)` }), usesLiteral: true, skipsOtherConstructor: true },
-  { name: "native-constructs", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Array.of.call(B, 1, "two")` }) },
-  { name: "call-with-create", define: action => ({ text: `function B(p, q) { A.call(this, p, q); }\nB.prototype = Object.create(A.prototype);\nB.prototype.constructor = B;\n${onPrototype("B", action.otherMembers)}`, make: `new B(1, "two")` }), needsFunctionBase: true, skipsOtherConstructor: true, usesLiteral: true },
-  { name: "call-with-set-prototype-of", define: action => ({ text: `function B(p, q) { A.call(this, p, q); }\nObject.setPrototypeOf(B.prototype, A.prototype);\n${onPrototype("B", action.otherMembers)}`, make: `new B(1, "two")` }), needsFunctionBase: true, skipsOtherConstructor: true, usesLiteral: true },
-  { name: "apply-with-instance-as-prototype", define: action => ({ text: `function B() { A.apply(this, arguments); }\nB.prototype = new A(0, "zero");\n${onPrototype("B", action.otherMembers)}`, make: `new B(1, "two")` }), needsFunctionBase: true, skipsOtherConstructor: true, usesLiteral: true, constructsBaseItself: true },
-  { name: "call-on-literal", define: action => ({ text: `const B = function () {};\nconst receiver = {\n${inLiteral(action.otherMembers)}};\n`, make: `(A.call(receiver, 1, "two"), receiver)`, prototype: `receiver` }), needsFunctionBase: true, skipsOtherConstructor: true, usesLiteral: true },
-  { name: "static-factory", define: action => ({ text: `A.create = function (p, q) { return new this(p, q); };\nclass B extends A {\n${classBody(action)}}\n`, make: `B.create(1, "two")` }) },
-  { name: "constructor-property", define: action => ({ text: `class B extends A {\n${classBody(action)}}\nfunction again(o) { return new o.constructor(1, "two"); }\n`, make: `again(B.prototype)` }) },
-  { name: "reflect-construct-called", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.construct.call(null, A, [1, "two"], B)` }), skipsOtherConstructor: true },
-  { name: "reflect-construct-applied", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.construct.apply(null, [A, [1, "two"], B])` }), skipsOtherConstructor: true },
-  { name: "reflect-construct-bound", define: action => ({ text: `class B extends A {\n${classBody(action)}}\nconst construct = Reflect.construct.bind(null, A, [1, "two"]);\n`, make: `construct(B)` }), skipsOtherConstructor: true },
-  { name: "reflect-apply-of-reflect-construct", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Reflect.apply(Reflect.construct, null, [A, [1, "two"], B])` }), skipsOtherConstructor: true },
-  { name: "reflect-construct-as-callback", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `[B].map(Reflect.construct.bind(null, A, [1, "two"]))[0]` }), skipsOtherConstructor: true, usesLibraryFunctions: true },
-  { name: "reflect-target-from-table", define: action => ({ text: `class B extends A {\n${classBody(action)}}\nclass Stranger { m() { return "Stranger.m"; } }\nconst targets = [Stranger, B, A];\nlet turn = 0;\n`, make: `Reflect.construct(A, [1, "two"], targets[++turn % 3])` }), skipsOtherConstructor: true },
-  { name: "reflect-middle-for-lowest", define: action => ({ text: `class Middle extends A { constructor(p, q) { super(p, q); this.middle = "middle"; } }\nclass B extends Middle {\n${classBody(action)}}\n`, make: `Reflect.construct(Middle, [1, "two"], B)` }), skipsOtherConstructor: true },
-  { name: "extends-proxy-of-base", define: action => ({ text: `class B extends new Proxy(A, {}) {\n${classBody(action)}}\n`, make: `new B(1, "two")` }) },
-  { name: "extends-bound-base", define: action => ({ text: `const Bound = A.bind(null);\nObject.defineProperty(Bound, "prototype", { value: A.prototype });\nclass B extends Bound {\n${classBody(action)}}\n`, make: `new B(1, "two")` }) },
-  { name: "super-in-arrow", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { const run = () => super(p, q); run(); }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "super-in-callback", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { [0].forEach(() => { super(p, q); }); }\n`)}}\n`, make: `new B(1, "two")` }), usesLibraryFunctions: true },
-  { name: "super-on-two-paths", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { if (p === 1) super(p, q); else super(q, p); }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "super-in-try", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { try { super(p, q); } finally { B.finished = (B.finished ?? 0) + 1; } }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "derived-reads-after-super", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); this.sawR = this.r; this.sawX = this.x; this.sawM = typeof this.m; }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "prototype-of-prototype-replaced", define: action => ({ text: `class B extends A {\n${classBody(action)}}\nObject.setPrototypeOf(B.prototype, { __proto__: A.prototype, between: true });\n`, make: `new B(1, "two")` }) },
-  { name: "prototype-of-prototype-cut", define: action => ({ text: `class B extends A {\n${classBody(action)}}\nObject.setPrototypeOf(B.prototype, null);\n`, make: `new B(1, "two")` }) },
-  { name: "array-from-constructs", define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Array.from.call(B, [])` }), usesLibraryFunctions: true },
-  { name: "two-subclasses", define: action => ({ text: `class Sibling extends A { s = "sibling"; m() { return "Sibling.m"; } }\nclass B extends A {\n${classBody(action)}}\ntry { new Sibling(0, "zero"); } catch {}\n`, make: `new B(1, "two")` }) },
-  { name: "subclass-defined-after-first-construction", define: action => ({ text: `try { new A(0, "zero"); } catch {}\nclass B extends A {\n${classBody(action)}}\n`, make: `new B(1, "two")` }) },
-  { name: "super-after-proto-assignment", define: action => ({ text: `class First { constructor() { this.first = "First"; } m() { return "First.m"; } }\nclass B extends First {\n${classBody(action)}}\nB.__proto__ = A;\n`, make: `new B(1, "two")` }) },
-  { name: "super-after-reflect-set-prototype-of", define: action => ({ text: `class First { constructor() { this.first = "First"; } m() { return "First.m"; } }\nclass B extends First {\n${classBody(action)}}\nReflect.setPrototypeOf(B, A);\nReflect.setPrototypeOf(B.prototype, A.prototype);\n`, make: `new B(1, "two")` }) },
-  { name: "static-field-constructs", define: action => ({ text: `class B extends A {\n  static made = (() => { try { return new this(1, "two"); } catch (e) { return { failure: e }; } })();\n${classBody(action)}}\nfunction taken() { if (B.made.failure) throw B.made.failure; return B.made; }\n`, make: `taken()` }) },
-  { name: "reflect-bound-with-prototype-getter", define: action => ({ text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nlet reads = 0;\nconst B = function () {}.bind(null);\nObject.defineProperty(B, "prototype", { get() { reads++; return reads & 1 ? given : A.prototype; } });\n`, make: `Reflect.construct(A, [1, "two"], B)`, prototype: `given` }), usesLiteral: true, skipsOtherConstructor: true },
-  { name: "native-constructs-proxy", define: action => ({ text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(Target, {});\n`, make: `Array.of.call(B, 1, "two")`, prototype: `Target.prototype`, target: `Target` }) },
-  { name: "native-constructs-bound", define: action => ({ text: `class Target extends A {\n${classBody(action)}}\nconst B = Target.bind(null, 1, "two");\n`, make: `Array.of.call(B)`, prototype: `Target.prototype`, target: `Target` }) },
-  { name: "derived-stores-through-super", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); super.x = "through super"; super.fresh = 1; }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "prototype-replaced-between-constructions", define: action => ({ text: `function B() {}\nB.prototype = { __proto__: A.prototype, stale: true };\ntry { Reflect.construct(A, [0, "zero"], B); } catch {}\nB.prototype = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\n`, make: `Reflect.construct(A, [1, "two"], B)` }), usesLiteral: true, skipsOtherConstructor: true },
-  { name: "derived-touches-this-before-super", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { try { this.early = 1; } catch (e) { B.error = e.name; } super(p, q); this.error = B.error; }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "derived-never-calls-super", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { if (p !== 1) super(p, q); }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "super-called-twice", define: action => ({ text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); try { super(q, p); } catch (e) { this.second = e.name; } }\n`)}}\n`, make: `new B(1, "two")` }) },
-  { name: "new-proxy-of-base-with-trap", define: action => ({ text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst B = new Proxy(A, { get(target, key, receiver) { return key === "prototype" ? given : Reflect.get(target, key, receiver); } });\n`, make: `new B(1, "two")`, prototype: `given` }), usesLiteral: true, skipsOtherConstructor: true },
-  { name: "native-constructs-proxy-with-trap", define: action => ({ text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst B = new Proxy(A, { get(target, key, receiver) { return key === "prototype" ? given : Reflect.get(target, key, receiver); } });\n`, make: `Array.of.call(B, 1, "two")`, prototype: `given` }), usesLiteral: true, skipsOtherConstructor: true },
-  { name: "outside-constructs-proxy-with-trap", define: action => ({ text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst B = new Proxy(A, { get(target, key, receiver) { return key === "prototype" ? given : Reflect.get(target, key, receiver); } });\n`, make: `constructIt(B, 1, "two")`, prototype: `given` }), usesLiteral: true, skipsOtherConstructor: true, needsOutsideHelpers: true },
-  { name: "proxy-with-construct-trap", define: action => ({ text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(A, { construct(target, list) { return Reflect.construct(target, list, Target); } });\n`, make: `new B(1, "two")`, prototype: `Target.prototype`, target: `Target` }), skipsOtherConstructor: true },
+  {
+    name: "derived-returns-another",
+    define: action => ({
+      text: `const replacement = { replaced: true };\nclass B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); return replacement; }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "prototype-property-replaced",
+    define: action => ({
+      text: `function B() {}\nB.prototype = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst saved = A.prototype;\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "native-constructs",
+    define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Array.of.call(B, 1, "two")` }),
+  },
+  {
+    name: "call-with-create",
+    define: action => ({
+      text: `function B(p, q) { A.call(this, p, q); }\nB.prototype = Object.create(A.prototype);\nB.prototype.constructor = B;\n${onPrototype("B", action.otherMembers)}`,
+      make: `new B(1, "two")`,
+    }),
+    needsFunctionBase: true,
+    skipsOtherConstructor: true,
+    usesLiteral: true,
+  },
+  {
+    name: "call-with-set-prototype-of",
+    define: action => ({
+      text: `function B(p, q) { A.call(this, p, q); }\nObject.setPrototypeOf(B.prototype, A.prototype);\n${onPrototype("B", action.otherMembers)}`,
+      make: `new B(1, "two")`,
+    }),
+    needsFunctionBase: true,
+    skipsOtherConstructor: true,
+    usesLiteral: true,
+  },
+  {
+    name: "apply-with-instance-as-prototype",
+    define: action => ({
+      text: `function B() { A.apply(this, arguments); }\nB.prototype = new A(0, "zero");\n${onPrototype("B", action.otherMembers)}`,
+      make: `new B(1, "two")`,
+    }),
+    needsFunctionBase: true,
+    skipsOtherConstructor: true,
+    usesLiteral: true,
+    constructsBaseItself: true,
+  },
+  {
+    name: "call-on-literal",
+    define: action => ({
+      text: `const B = function () {};\nconst receiver = {\n${inLiteral(action.otherMembers)}};\n`,
+      make: `(A.call(receiver, 1, "two"), receiver)`,
+      prototype: `receiver`,
+    }),
+    needsFunctionBase: true,
+    skipsOtherConstructor: true,
+    usesLiteral: true,
+  },
+  {
+    name: "static-factory",
+    define: action => ({
+      text: `A.create = function (p, q) { return new this(p, q); };\nclass B extends A {\n${classBody(action)}}\n`,
+      make: `B.create(1, "two")`,
+    }),
+  },
+  {
+    name: "constructor-property",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\nfunction again(o) { return new o.constructor(1, "two"); }\n`,
+      make: `again(B.prototype)`,
+    }),
+  },
+  {
+    name: "reflect-construct-called",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.construct.call(null, A, [1, "two"], B)`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-construct-applied",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.construct.apply(null, [A, [1, "two"], B])`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-construct-bound",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\nconst construct = Reflect.construct.bind(null, A, [1, "two"]);\n`,
+      make: `construct(B)`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-apply-of-reflect-construct",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `Reflect.apply(Reflect.construct, null, [A, [1, "two"], B])`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-construct-as-callback",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\n`,
+      make: `[B].map(Reflect.construct.bind(null, A, [1, "two"]))[0]`,
+    }),
+    skipsOtherConstructor: true,
+    usesLibraryFunctions: true,
+  },
+  {
+    name: "reflect-target-from-table",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\nclass Stranger { m() { return "Stranger.m"; } }\nconst targets = [Stranger, B, A];\nlet turn = 0;\n`,
+      make: `Reflect.construct(A, [1, "two"], targets[++turn % 3])`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "reflect-middle-for-lowest",
+    define: action => ({
+      text: `class Middle extends A { constructor(p, q) { super(p, q); this.middle = "middle"; } }\nclass B extends Middle {\n${classBody(action)}}\n`,
+      make: `Reflect.construct(Middle, [1, "two"], B)`,
+    }),
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "extends-proxy-of-base",
+    define: action => ({
+      text: `class B extends new Proxy(A, {}) {\n${classBody(action)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "extends-bound-base",
+    define: action => ({
+      text: `const Bound = A.bind(null);\nObject.defineProperty(Bound, "prototype", { value: A.prototype });\nclass B extends Bound {\n${classBody(action)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "super-in-arrow",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { const run = () => super(p, q); run(); }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "super-in-callback",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { [0].forEach(() => { super(p, q); }); }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+    usesLibraryFunctions: true,
+  },
+  {
+    name: "super-on-two-paths",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { if (p === 1) super(p, q); else super(q, p); }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "super-in-try",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { try { super(p, q); } finally { B.finished = (B.finished ?? 0) + 1; } }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "derived-reads-after-super",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); this.sawR = this.r; this.sawX = this.x; this.sawM = typeof this.m; }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "prototype-of-prototype-replaced",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\nObject.setPrototypeOf(B.prototype, { __proto__: A.prototype, between: true });\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "prototype-of-prototype-cut",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action)}}\nObject.setPrototypeOf(B.prototype, null);\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "array-from-constructs",
+    define: action => ({ text: `class B extends A {\n${classBody(action)}}\n`, make: `Array.from.call(B, [])` }),
+    usesLibraryFunctions: true,
+  },
+  {
+    name: "two-subclasses",
+    define: action => ({
+      text: `class Sibling extends A { s = "sibling"; m() { return "Sibling.m"; } }\nclass B extends A {\n${classBody(action)}}\ntry { new Sibling(0, "zero"); } catch {}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "subclass-defined-after-first-construction",
+    define: action => ({
+      text: `try { new A(0, "zero"); } catch {}\nclass B extends A {\n${classBody(action)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "super-after-proto-assignment",
+    define: action => ({
+      text: `class First { constructor() { this.first = "First"; } m() { return "First.m"; } }\nclass B extends First {\n${classBody(action)}}\nB.__proto__ = A;\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "super-after-reflect-set-prototype-of",
+    define: action => ({
+      text: `class First { constructor() { this.first = "First"; } m() { return "First.m"; } }\nclass B extends First {\n${classBody(action)}}\nReflect.setPrototypeOf(B, A);\nReflect.setPrototypeOf(B.prototype, A.prototype);\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "static-field-constructs",
+    define: action => ({
+      text: `class B extends A {\n  static made = (() => { try { return new this(1, "two"); } catch (e) { return { failure: e }; } })();\n${classBody(action)}}\nfunction taken() { if (B.made.failure) throw B.made.failure; return B.made; }\n`,
+      make: `taken()`,
+    }),
+  },
+  {
+    name: "reflect-bound-with-prototype-getter",
+    define: action => ({
+      text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nlet reads = 0;\nconst B = function () {}.bind(null);\nObject.defineProperty(B, "prototype", { get() { reads++; return reads & 1 ? given : A.prototype; } });\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+      prototype: `given`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "native-constructs-proxy",
+    define: action => ({
+      text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(Target, {});\n`,
+      make: `Array.of.call(B, 1, "two")`,
+      prototype: `Target.prototype`,
+      target: `Target`,
+    }),
+  },
+  {
+    name: "native-constructs-bound",
+    define: action => ({
+      text: `class Target extends A {\n${classBody(action)}}\nconst B = Target.bind(null, 1, "two");\n`,
+      make: `Array.of.call(B)`,
+      prototype: `Target.prototype`,
+      target: `Target`,
+    }),
+  },
+  {
+    name: "derived-stores-through-super",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); super.x = "through super"; super.fresh = 1; }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "prototype-replaced-between-constructions",
+    define: action => ({
+      text: `function B() {}\nB.prototype = { __proto__: A.prototype, stale: true };\ntry { Reflect.construct(A, [0, "zero"], B); } catch {}\nB.prototype = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\n`,
+      make: `Reflect.construct(A, [1, "two"], B)`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "derived-touches-this-before-super",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { try { this.early = 1; } catch (e) { B.error = e.name; } super(p, q); this.error = B.error; }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "derived-never-calls-super",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { if (p !== 1) super(p, q); }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "super-called-twice",
+    define: action => ({
+      text: `class B extends A {\n${classBody(action, `  constructor(p, q) { super(p, q); try { super(q, p); } catch (e) { this.second = e.name; } }\n`)}}\n`,
+      make: `new B(1, "two")`,
+    }),
+  },
+  {
+    name: "new-proxy-of-base-with-trap",
+    define: action => ({
+      text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst B = new Proxy(A, { get(target, key, receiver) { return key === "prototype" ? given : Reflect.get(target, key, receiver); } });\n`,
+      make: `new B(1, "two")`,
+      prototype: `given`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "native-constructs-proxy-with-trap",
+    define: action => ({
+      text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst B = new Proxy(A, { get(target, key, receiver) { return key === "prototype" ? given : Reflect.get(target, key, receiver); } });\n`,
+      make: `Array.of.call(B, 1, "two")`,
+      prototype: `given`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+  },
+  {
+    name: "outside-constructs-proxy-with-trap",
+    define: action => ({
+      text: `const given = {\n  __proto__: A.prototype,\n${inLiteral(action.otherMembers)}};\nconst B = new Proxy(A, { get(target, key, receiver) { return key === "prototype" ? given : Reflect.get(target, key, receiver); } });\n`,
+      make: `constructIt(B, 1, "two")`,
+      prototype: `given`,
+    }),
+    usesLiteral: true,
+    skipsOtherConstructor: true,
+    needsOutsideHelpers: true,
+  },
+  {
+    name: "proxy-with-construct-trap",
+    define: action => ({
+      text: `class Target extends A {\n${classBody(action)}}\nconst B = new Proxy(A, { construct(target, list) { return Reflect.construct(target, list, Target); } });\n`,
+      make: `new B(1, "two")`,
+      prototype: `Target.prototype`,
+      target: `Target`,
+    }),
+    skipsOtherConstructor: true,
+  },
   {
     name: "transpiled-call-super",
     define: action => ({
@@ -1165,12 +1812,43 @@ const origins: Origin[] = [
     isTranspiled: true,
     needsFunctionBase: true,
   },
-  { name: "inherits", define: action => ({ text: `function B(p, q) { A.call(this, p, q); }\nrequire("node:util").inherits(B, A);\n${onPrototype("B", action.otherMembers)}`, make: `new B(1, "two")` }), needsFunctionBase: true, skipsOtherConstructor: true, usesLiteral: true, usesLibraryFunctions: true },
+  {
+    name: "inherits",
+    define: action => ({
+      text: `function B(p, q) { A.call(this, p, q); }\nrequire("node:util").inherits(B, A);\n${onPrototype("B", action.otherMembers)}`,
+      make: `new B(1, "two")`,
+    }),
+    needsFunctionBase: true,
+    skipsOtherConstructor: true,
+    usesLiteral: true,
+    usesLibraryFunctions: true,
+  },
 ];
 
-type Context = "once" | "base-first" | "base-last" | "loop" | "function" | "twice" | "shared" | "in-for-each" | "in-every" | "in-map";
+type Context =
+  | "once"
+  | "base-first"
+  | "base-last"
+  | "loop"
+  | "function"
+  | "twice"
+  | "shared"
+  | "in-for-each"
+  | "in-every"
+  | "in-map";
 type Look = "direct" | "generic" | "local" | "copied";
-const allContexts: Context[] = ["once", "base-first", "base-last", "loop", "function", "twice", "shared", "in-for-each", "in-every", "in-map"];
+const allContexts: Context[] = [
+  "once",
+  "base-first",
+  "base-last",
+  "loop",
+  "function",
+  "twice",
+  "shared",
+  "in-for-each",
+  "in-every",
+  "in-map",
+];
 /** Contexts that call built-ins written in JavaScript. */
 const contextsUsingLibraryFunctions: Context[] = ["in-for-each", "in-every", "in-map"];
 const allLooks: Look[] = ["direct", "generic", "local", "copied"];
@@ -1206,20 +1884,35 @@ function namesOf(o) {
 
 function lookAt(action: Action, variable: string, look: Look, label: string, indent: string): string {
   // A label that starts with "=" is the name of a variable that holds the label.
-  const titled = (title: string) => (label.startsWith("=") ? `${label.slice(1)} + ${JSON.stringify(` ${title}: `)}` : JSON.stringify(`${label} ${title}: `));
-  const lines = action.look.map(expression => `${indent}print(${titled(expression)} + str(${expression.replace(/\$(?!\{)/g, () => variable)}));\n`);
+  const titled = (title: string) =>
+    label.startsWith("=")
+      ? `${label.slice(1)} + ${JSON.stringify(` ${title}: `)}`
+      : JSON.stringify(`${label} ${title}: `);
+  const lines = action.look.map(
+    expression => `${indent}print(${titled(expression)} + str(${expression.replace(/\$(?!\{)/g, () => variable)}));\n`,
+  );
   lines.push(`${indent}print(${titled("instanceof A")} + (${variable} instanceof A));\n`);
   // The object is passed to no built-in, so its allocation could be removed.
   if (look === "local") return lines.join("");
-  lines.push(`${indent}print(${titled("has the prototype of A")} + (Object.getPrototypeOf(${variable}) === A.prototype));\n`);
+  lines.push(
+    `${indent}print(${titled("has the prototype of A")} + (Object.getPrototypeOf(${variable}) === A.prototype));\n`,
+  );
   if (look === "copied") {
     lines.push(`${indent}print(${titled("spread")} + JSON.stringify({ ...${variable} }));\n`);
     lines.push(`${indent}print(${titled("assigned")} + JSON.stringify(Object.assign({}, ${variable})));\n`);
-    lines.push(`${indent}print(${titled("entries")} + Object.entries(${variable}).map(([key, value]) => key + "=" + str(value)).join());\n`);
+    lines.push(
+      `${indent}print(${titled("entries")} + Object.entries(${variable}).map(([key, value]) => key + "=" + str(value)).join());\n`,
+    );
     lines.push(`${indent}print(${titled("values")} + Object.values(${variable}).map(str).join());\n`);
-    lines.push(`${indent}print(${titled("own keys")} + Reflect.ownKeys(${variable}).map(String).filter(name => !saysWhereAnErrorWasMade(name)).join());\n`);
-    lines.push(`${indent}print(${titled("descriptors")} + Object.entries(Object.getOwnPropertyDescriptors(${variable})).filter(([key]) => !saysWhereAnErrorWasMade(key)).map(([key, d]) => key + ":" + ("value" in d ? "v" : "a") + (d.writable ? "w" : "") + (d.enumerable ? "e" : "") + (d.configurable ? "c" : "")).join());\n`);
-    lines.push(`${indent}print(${titled("tag")} + Object.prototype.toString.call(${variable}) + " " + (${variable}.constructor && ${variable}.constructor.name));\n`);
+    lines.push(
+      `${indent}print(${titled("own keys")} + Reflect.ownKeys(${variable}).map(String).filter(name => !saysWhereAnErrorWasMade(name)).join());\n`,
+    );
+    lines.push(
+      `${indent}print(${titled("descriptors")} + Object.entries(Object.getOwnPropertyDescriptors(${variable})).filter(([key]) => !saysWhereAnErrorWasMade(key)).map(([key, d]) => key + ":" + ("value" in d ? "v" : "a") + (d.writable ? "w" : "") + (d.enumerable ? "e" : "") + (d.configurable ? "c" : "")).join());\n`,
+    );
+    lines.push(
+      `${indent}print(${titled("tag")} + Object.prototype.toString.call(${variable}) + " " + (${variable}.constructor && ${variable}.constructor.name));\n`,
+    );
   }
   if (look === "generic") {
     lines.push(`${indent}print(${titled("keys")} + keysOf(${variable}));\n`);
@@ -1229,7 +1922,8 @@ function lookAt(action: Action, variable: string, look: Look, label: string, ind
   return lines.join("");
 }
 
-const guarded = (body: string, label: string) => `try {\n${body}} catch (e) {\n  print(${JSON.stringify(label + " threw ")} + e.name);\n}\n`;
+const guarded = (body: string, label: string) =>
+  `try {\n${body}} catch (e) {\n  print(${JSON.stringify(label + " threw ")} + e.name);\n}\n`;
 
 export interface Combination {
   form: BaseForm;
@@ -1240,10 +1934,18 @@ export interface Combination {
 }
 
 function isPossible(form: BaseForm, origin: Origin, action: Action): boolean {
-  if (isFunctionForm(form) && (action.baseFields || usesPrivateNames(action.baseMembers, undefined) || action.body.includes("#"))) return false;
+  if (
+    isFunctionForm(form) &&
+    (action.baseFields || usesPrivateNames(action.baseMembers, undefined) || action.body.includes("#"))
+  )
+    return false;
   if (origin.needsFunctionBase && !isFunctionForm(form)) return false;
   if (origin.constructsBaseItself && action.refusesBaseItself) return false;
-  if (origin.isTranspiled && (usesPrivateNames(action.otherMembers, action.otherFields) || usesSuper(action.otherMembers))) return false;
+  if (
+    origin.isTranspiled &&
+    (usesPrivateNames(action.otherMembers, action.otherFields) || usesSuper(action.otherMembers))
+  )
+    return false;
   if (origin.usesLiteral && usesPrivateNames(action.otherMembers, action.otherFields)) return false;
   if (origin.needsFunctionBase && usesSuper(action.otherMembers) && origin.name !== "call-on-literal") return false;
   return true;
@@ -1261,10 +1963,14 @@ export function textOf({ form, origin, action, context, look }: Combination, pri
       run = guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "o", "  ")}`, "o");
       break;
     case "base-first":
-      run = guarded(`  const a = ${base};\n${lookAt(action, "a", look, "a", "  ")}`, "a") + guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "o", "  ")}`, "o");
+      run =
+        guarded(`  const a = ${base};\n${lookAt(action, "a", look, "a", "  ")}`, "a") +
+        guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "o", "  ")}`, "o");
       break;
     case "base-last":
-      run = guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "o", "  ")}`, "o") + guarded(`  const a = ${base};\n${lookAt(action, "a", look, "a", "  ")}`, "a");
+      run =
+        guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "o", "  ")}`, "o") +
+        guarded(`  const a = ${base};\n${lookAt(action, "a", look, "a", "  ")}`, "a");
       break;
     case "loop":
       run = `for (let i = 0; i < 4; i++) {\n${guarded(`  const o = i & 1 ? ${defined.make} : ${base};\n${lookAt(action, "o", look, "o", "  ")}`, "o")}}\n`;
@@ -1275,7 +1981,10 @@ export function textOf({ form, origin, action, context, look }: Combination, pri
       run = `[false, true, false, true].${{ "in-for-each": "forEach", "in-every": "every", "in-map": "map" }[context]}(which => {\n${guarded(`  const o = which ? ${defined.make} : ${base};\n${lookAt(action, "o", look, "o", "  ")}`, "o")}  return true;\n});\n`;
       break;
     case "function":
-      run = `function build(which) { return which ? ${defined.make} : ${base}; }\n` + guarded(`  const o = build(true);\n${lookAt(action, "o", look, "o", "  ")}`, "o") + guarded(`  const a = build(false);\n${lookAt(action, "a", look, "a", "  ")}`, "a");
+      run =
+        `function build(which) { return which ? ${defined.make} : ${base}; }\n` +
+        guarded(`  const o = build(true);\n${lookAt(action, "o", look, "o", "  ")}`, "o") +
+        guarded(`  const a = build(false);\n${lookAt(action, "a", look, "a", "  ")}`, "a");
       break;
     case "shared":
       run =
@@ -1286,15 +1995,22 @@ export function textOf({ form, origin, action, context, look }: Combination, pri
         guarded(`  report("again", ${defined.make});\n`, "again");
       break;
     case "twice":
-      run = guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "o", "  ")}`, "o") + guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "second", "  ")}`, "second");
+      run =
+        guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "o", "  ")}`, "o") +
+        guarded(`  const o = ${defined.make};\n${lookAt(action, "o", look, "second", "  ")}`, "second");
       break;
   }
-  const after = (action.lookAfter ?? []).map(expression => guarded(`  print(${JSON.stringify(`after ${expression}: `)} + str(${expression}));\n`, `after ${expression}`)).join("");
+  const after = (action.lookAfter ?? [])
+    .map(expression =>
+      guarded(`  print(${JSON.stringify(`after ${expression}: `)} + str(${expression}));\n`, `after ${expression}`),
+    )
+    .join("");
   const header = print === "print" ? "" : `const print = text => ${print}(text);\n`;
   return `${header}${helpers}${look === "generic" ? genericHelpers : look === "copied" ? positionHelper : ""}${action.before ? action.before + "\n" : ""}${baseText(action, form)}${defined.text}${patch}${run}${after}`;
 }
 
-export const nameOf = ({ form, origin, action, context, look }: Combination) => `${form}.${origin.name}.${action.name}.${context}.${look}`;
+export const nameOf = ({ form, origin, action, context, look }: Combination) =>
+  `${form}.${origin.name}.${action.name}.${context}.${look}`;
 
 export function combinations(contexts: Context[] = allContexts, looks: Look[] = allLooks): Combination[] {
   const result: Combination[] = [];
@@ -1318,10 +2034,14 @@ export function programsByOrigin(contexts: Context[], looks: Look[]): { name: st
   );
   return [...groups].map(([name, group]) => ({
     name,
-    text: group.map(combination => `console.log(${JSON.stringify("## " + nameOf(combination))});
+    text: group
+      .map(
+        combination => `console.log(${JSON.stringify("## " + nameOf(combination))});
 (() => {
 ${textOf(combination, "console.log")}})();
-`).join(""),
+`,
+      )
+      .join(""),
   }));
 }
 
@@ -1329,12 +2049,28 @@ ${textOf(combination, "console.log")}})();
  * One random combination, picked with `pick`. `hasLibrary`: built-ins written in JavaScript and host modules are
  * available. `hasOutsideHelpers`: launder, constructIt and constructFor are defined.
  */
-export function pickCombination(pick: <T>(items: readonly T[]) => T, { hasLibrary, hasOutsideHelpers }: { hasLibrary: boolean; hasOutsideHelpers: boolean }): Combination {
+export function pickCombination(
+  pick: <T>(items: readonly T[]) => T,
+  { hasLibrary, hasOutsideHelpers }: { hasLibrary: boolean; hasOutsideHelpers: boolean },
+): Combination {
   for (;;) {
-    const combination = { form: pick(allForms), origin: pick(origins), action: pick(actions), context: pick(allContexts), look: pick(allLooks) };
+    const combination = {
+      form: pick(allForms),
+      origin: pick(origins),
+      action: pick(actions),
+      context: pick(allContexts),
+      look: pick(allLooks),
+    };
     if (!isPossible(combination.form, combination.origin, combination.action)) continue;
     if (!hasOutsideHelpers && combination.origin.needsOutsideHelpers) continue;
-    if (!hasLibrary && (isOverHostClass(combination.form) || combination.origin.usesLibraryFunctions || looksUsingLibraryFunctions.includes(combination.look) || contextsUsingLibraryFunctions.includes(combination.context))) continue;
+    if (
+      !hasLibrary &&
+      (isOverHostClass(combination.form) ||
+        combination.origin.usesLibraryFunctions ||
+        looksUsingLibraryFunctions.includes(combination.look) ||
+        contextsUsingLibraryFunctions.includes(combination.context))
+    )
+      continue;
     return combination;
   }
 }

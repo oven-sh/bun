@@ -1,6 +1,9 @@
 import { test, vi } from "bun:test";
 
-const told = it => (it instanceof Error ? [it.name, it.code, JSON.stringify(it.message.split(" imported from ")[0])].join(" ") : "came " + Object.keys(it).join());
+const told = it =>
+  it instanceof Error
+    ? [it.name, it.code, JSON.stringify(it.message.split(" imported from ")[0])].join(" ")
+    : "came " + Object.keys(it).join();
 
 const behind = async (path, jobs) => {
   vi.doMock(path, async original => ({ ...(await original()), added: 1 }));

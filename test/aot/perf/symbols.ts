@@ -15,7 +15,9 @@ const [name, ...rest] = process.argv.slice(2);
 const words = ["untyped", "in-a-very-large-program"];
 const builders = rest.filter(word => !words.includes(word));
 if (!name || builders.length !== 2) {
-  console.error("usage: bun test/aot/perf/symbols.ts <idiom> <a Bun> <another Bun> [untyped] [in-a-very-large-program]");
+  console.error(
+    "usage: bun test/aot/perf/symbols.ts <idiom> <a Bun> <another Bun> [untyped] [in-a-very-large-program]",
+  );
   process.exit(2);
 }
 const form = rest.includes("untyped") ? "untyped" : "typed";
@@ -38,7 +40,8 @@ function run(cmd: string[], env: Record<string, string> = {}) {
     stdout: "pipe",
     stderr: "pipe",
   });
-  if (exitCode !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")}: exit code ${exitCode}: ${stderr.toString().slice(0, 600)}`);
+  if (exitCode !== 0)
+    throw new Error(`${cmd.slice(0, 3).join(" ")}: exit code ${exitCode}: ${stderr.toString().slice(0, 600)}`);
   return stdout.toString() + stderr.toString();
 }
 
@@ -50,7 +53,11 @@ function built(bun: string, index: number) {
 }
 
 const instructionsOf = (executable: string, turns: number) =>
-  Number(/^(\d+),/m.exec(run(["perf", "stat", "-x", ",", "-e", "instructions:u", executable], { AOT_PERF_TURNS: String(turns) }))?.[1]);
+  Number(
+    /^(\d+),/m.exec(
+      run(["perf", "stat", "-x", ",", "-e", "instructions:u", executable], { AOT_PERF_TURNS: String(turns) }),
+    )?.[1],
+  );
 
 function bySymbol(executable: string, turns: number) {
   const data = `${executable}.data`;
@@ -60,12 +67,23 @@ function bySymbol(executable: string, turns: number) {
   // A busy machine loses samples, of every function alike: the sum is counted, and the samples only share it out.
   const counted = instructionsOf(executable, turns);
   const samplesOf = new Map<string, number>();
-  for (const [, samples, symbol] of run(["perf", "report", "-i", data, "--no-children", "--sort", "symbol", "-F", "sample,symbol", "--stdio"]).matchAll(
-    /^ +(\d+) +\[.\] (.*)$/gm,
-  )) {
+  for (const [, samples, symbol] of run([
+    "perf",
+    "report",
+    "-i",
+    data,
+    "--no-children",
+    "--sort",
+    "symbol",
+    "-F",
+    "sample,symbol",
+    "--stdio",
+  ]).matchAll(/^ +(\d+) +\[.\] (.*)$/gm)) {
     const named = symbol.replace(/( +-)+ *$/, "").trim();
     // perf gives an address that no function holds to the last name in front of it, with the distance.
-    const key = /^0x[0-9a-f]+$|\+0x[0-9a-f]+$/.test(named) ? "(no name: the code that the compiler made)" : named.slice(0, 110);
+    const key = /^0x[0-9a-f]+$|\+0x[0-9a-f]+$/.test(named)
+      ? "(no name: the code that the compiler made)"
+      : named.slice(0, 110);
     samplesOf.set(key, (samplesOf.get(key) ?? 0) + Number(samples));
   }
   const samples = [...samplesOf.values()].reduce((sum, count) => sum + count, 0);
@@ -79,7 +97,9 @@ try {
   const turns = Math.round(Math.min(4e6, Math.max(200, instructionsOfRun / Math.max(aTurn, 1))));
   const [one, other] = executables.map(executable => bySymbol(executable, turns));
   const sum = (aTurn: Map<string, number>) => [...aTurn.values()].reduce((sum, count) => sum + count, 0);
-  console.log(`${name}, ${form}, ${turns} turns: ${sum(one).toFixed(1)} > ${sum(other).toFixed(1)} instructions a turn`);
+  console.log(
+    `${name}, ${form}, ${turns} turns: ${sum(one).toFixed(1)} > ${sum(other).toFixed(1)} instructions a turn`,
+  );
   const rows = [...new Set([...one.keys(), ...other.keys()])]
     .map(symbol => ({ symbol, one: one.get(symbol) ?? 0, other: other.get(symbol) ?? 0 }))
     .filter(row => Math.abs(row.other - row.one) >= Math.max(3, sum(one) * 0.03))

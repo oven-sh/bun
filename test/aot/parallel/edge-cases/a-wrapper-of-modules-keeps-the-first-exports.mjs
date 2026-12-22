@@ -1,7 +1,5 @@
 var wrap = (cb, mod, done, kept) => () =>
-  done
-    ? kept
-    : (mod || (cb((mod = { exports: {} }).exports, mod), (kept = mod.exports), (done = true)), mod.exports);
+  done ? kept : (mod || (cb((mod = { exports: {} }).exports, mod), (kept = mod.exports), (done = true)), mod.exports);
 var later;
 var load = wrap((exports, module) => {
   module.exports = { a: 1 };

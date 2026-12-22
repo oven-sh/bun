@@ -12,7 +12,7 @@ function Twig(from) {
 }
 globalThis.Twig = Twig;
 
-const factories = { create: (from) => new globalThis.Twig(from) };
+const factories = { create: from => new globalThis.Twig(from) };
 const close = (twig, sort, till) => {
   twig.till = till;
   twig.sort = sort;

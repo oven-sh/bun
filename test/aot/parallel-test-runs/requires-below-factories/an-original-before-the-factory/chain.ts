@@ -1,1 +1,3 @@
-import { shared } from "./shared.cjs"; console.log("chain runs"); export { shared };
+import { shared } from "./shared.cjs";
+console.log("chain runs");
+export { shared };

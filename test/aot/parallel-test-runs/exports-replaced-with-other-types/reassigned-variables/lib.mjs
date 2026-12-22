@@ -4,7 +4,9 @@ export let label = "a";
 export let flag = true;
 export let box = { v: 1 };
 export let list = [1, 2, 3];
-export function double(n) { return n * 2; }
+export function double(n) {
+  return n * 2;
+}
 export function bump() {
   count = count + 1;
   ratio = ratio * 2;

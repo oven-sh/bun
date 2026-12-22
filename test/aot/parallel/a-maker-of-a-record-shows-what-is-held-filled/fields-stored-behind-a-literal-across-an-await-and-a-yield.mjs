@@ -1,9 +1,26 @@
-async function one(n) { return n; }
-async function waited(n) { const w = {}; w.first = await one(n); w.second = n + 1; return w; }
-function readWaited(w) { return w.first + w.second; }
+async function one(n) {
+  return n;
+}
+async function waited(n) {
+  const w = {};
+  w.first = await one(n);
+  w.second = n + 1;
+  return w;
+}
+function readWaited(w) {
+  return w.first + w.second;
+}
 
-function* stepped(n) { const s = {}; s.before = n; yield s; s.after = n + 1; yield s; }
-function readStepped(s) { return s.before + ":" + s.after; }
+function* stepped(n) {
+  const s = {};
+  s.before = n;
+  yield s;
+  s.after = n + 1;
+  yield s;
+}
+function readStepped(s) {
+  return s.before + ":" + s.after;
+}
 
 let last = "";
 for (let turn = 0; turn < 300; turn++) {

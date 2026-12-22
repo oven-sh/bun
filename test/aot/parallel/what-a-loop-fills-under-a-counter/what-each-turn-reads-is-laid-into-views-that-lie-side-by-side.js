@@ -16,7 +16,17 @@ const sources = [
   { 0: 4, 1: "5", length: 2 },
 ];
 const said = [];
-for (const kind of [Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Uint8Array, Float32Array, Float64Array]) {
+for (const kind of [
+  Int8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Uint8Array,
+  Float32Array,
+  Float64Array,
+]) {
   for (const length of [12, 3, 0]) {
     for (const from of sources) {
       const buffer = new ArrayBuffer(160);
@@ -24,7 +34,9 @@ for (const kind of [Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32
       held[0] = new kind(buffer, 32, length);
       held[1] = from;
       copy();
-      said.push(`${kind.name} ${length} ${held[0].join()} ${all.slice(24, 32).join("")} ${all.slice(32 + length * kind.BYTES_PER_ELEMENT).join("")}`);
+      said.push(
+        `${kind.name} ${length} ${held[0].join()} ${all.slice(24, 32).join("")} ${all.slice(32 + length * kind.BYTES_PER_ELEMENT).join("")}`,
+      );
     }
   }
 }

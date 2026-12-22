@@ -1,7 +1,8 @@
 // read in a loop across the start of a worker that shares
 import { SHARE_ENV, Worker, isMainThread, parentPort } from "node:worker_threads";
 if (isMainThread) {
-  const first = process.env, firstOfBun = Bun.env;
+  const first = process.env,
+    firstOfBun = Bun.env;
   const seen: unknown[] = [];
   let worker: Worker | undefined;
   for (let i = 0; i < 4; i++) {
@@ -11,7 +12,11 @@ if (isMainThread) {
   }
   console.log(seen.join());
   worker!.postMessage("go");
-  console.log(await new Promise(resolve => worker!.once("message", resolve)), process.env.SET_BY_WORKER, Bun.env.SET_BY_WORKER);
+  console.log(
+    await new Promise(resolve => worker!.once("message", resolve)),
+    process.env.SET_BY_WORKER,
+    Bun.env.SET_BY_WORKER,
+  );
   await worker!.terminate();
 } else {
   parentPort!.once("message", () => {

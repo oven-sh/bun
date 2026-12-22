@@ -7,6 +7,5 @@ test("the third file imports what it exports now", async () => {
 });
 
 test("a file that spells a reset", () => {
-  if (process.env.NEVER_SET)
-    vi.resetModules();
+  if (process.env.NEVER_SET) vi.resetModules();
 });

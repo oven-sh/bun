@@ -1,6 +1,38 @@
 // Remainders of which only the low word is taken: the dividend is an integer, a fraction, -0, negative, beyond 2 ** 53, infinite or no number.
 const show = value => (Object.is(value, -0) ? "-0" : String(value));
-const dividends = [0, -0, 1, -1, 255, 256, 257, -256, -257, 1023.75, -1023.75, 0.5, -0.5, 2147483647, 2147483648, -2147483648, 4294967295, 4294967296, -4294967297, 9007199254740991, 9007199254740993, -9007199254740991, 1e17, 1e21, -1e21, 2 ** 63, -(2 ** 63), 1e300, NaN, Infinity, -Infinity];
+const dividends = [
+  0,
+  -0,
+  1,
+  -1,
+  255,
+  256,
+  257,
+  -256,
+  -257,
+  1023.75,
+  -1023.75,
+  0.5,
+  -0.5,
+  2147483647,
+  2147483648,
+  -2147483648,
+  4294967295,
+  4294967296,
+  -4294967297,
+  9007199254740991,
+  9007199254740993,
+  -9007199254740991,
+  1e17,
+  1e21,
+  -1e21,
+  2 ** 63,
+  -(2 ** 63),
+  1e300,
+  NaN,
+  Infinity,
+  -Infinity,
+];
 
 function bytes(start, step, count) {
   const view = new Uint8Array(count);
@@ -14,7 +46,8 @@ function words(start, divisor) {
   return view.join();
 }
 function clamped(start) {
-  const view = new Uint8ClampedArray(6), floats = new Float32Array(6);
+  const view = new Uint8ClampedArray(6),
+    floats = new Float32Array(6);
   for (let index = 0; index < 6; index++) {
     view[index] = (start + index) % 300;
     floats[index] = (start + index) % 300;
@@ -24,7 +57,7 @@ function clamped(start) {
 function bitwise(start, divisor) {
   let sum = 0;
   for (let index = 0; index < 5; index++) {
-    sum ^= (start + index) % 256 | 0;
+    sum ^= ((start + index) % 256) | 0;
     sum += ~((start * index) % 1000);
     sum = (sum + (((start + index) % divisor) >>> 1)) | 0;
     sum ^= ((index - start) % 65536) & 4095;
@@ -49,7 +82,27 @@ function stored(start, view) {
   return view.join();
 }
 for (const dividend of dividends) {
-  console.log(show(dividend), bytes(dividend, 1, 5), "|", words(dividend, 1000), "|", clamped(dividend), "|", bitwise(dividend, 7), bitwise(dividend, -7), bitwise(dividend, 0.75), "|", unsigned(dividend), "|", kept(dividend), "|", stored(dividend, new Int8Array(8)), stored(dividend, new Uint32Array(4)), stored(dividend, new Float64Array(3)), stored(dividend, [1, 2]));
+  console.log(
+    show(dividend),
+    bytes(dividend, 1, 5),
+    "|",
+    words(dividend, 1000),
+    "|",
+    clamped(dividend),
+    "|",
+    bitwise(dividend, 7),
+    bitwise(dividend, -7),
+    bitwise(dividend, 0.75),
+    "|",
+    unsigned(dividend),
+    "|",
+    kept(dividend),
+    "|",
+    stored(dividend, new Int8Array(8)),
+    stored(dividend, new Uint32Array(4)),
+    stored(dividend, new Float64Array(3)),
+    stored(dividend, [1, 2]),
+  );
 }
 function* contents() {
   let counter = 1;
@@ -61,7 +114,8 @@ function* contents() {
     yield view;
   }
 }
-let hash = 0, number = 0;
+let hash = 0,
+  number = 0;
 for (const view of contents()) {
   for (const byte of view) hash = (hash * 31 + byte) | 0;
   if (++number === 300) break;

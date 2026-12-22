@@ -2,7 +2,8 @@
 // Under: --aot-harden=bounds-checks: every raw store asks its position and the kind of its list at the run.
 function show(word: string, list: unknown[]): void {
   let places = "";
-  for (let i = 0; i < list.length; i++) places += (i in list ? (Object.is(list[i], -0) ? "-0" : String(list[i])) : "hole") + ";";
+  for (let i = 0; i < list.length; i++)
+    places += (i in list ? (Object.is(list[i], -0) ? "-0" : String(list[i])) : "hole") + ";";
   console.log(word, JSON.stringify(list), places);
 }
 function fill(low: number[], high: number[], from: number[], by: number[]): number {

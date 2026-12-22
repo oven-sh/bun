@@ -1689,7 +1689,10 @@ export function groupsOfRows(described: Row[]): Map<string, Row[]> {
 }
 
 /** The programs of each group. `audited`: what a built-in does while its programs are written is held against its row in that table, for `doubts` in audit.ts. */
-export async function tablePrograms(groups: Map<string, Row[]>, audited: Table | null): Promise<Map<string, Program[]>> {
+export async function tablePrograms(
+  groups: Map<string, Row[]>,
+  audited: Table | null,
+): Promise<Map<string, Program[]>> {
   const programs = new Map<string, Program[]>();
   for (const [words, rows] of groups) {
     const collection = new Collection();

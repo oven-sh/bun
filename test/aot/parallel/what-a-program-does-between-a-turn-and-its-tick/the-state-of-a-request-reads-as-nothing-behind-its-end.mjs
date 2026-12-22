@@ -54,7 +54,15 @@ for (const [label, answer] of Object.entries(answers)) {
     for (const when of ["at end", "a tick behind end"]) {
       uncaught = [];
       const row = await run(answer, hasBody, when);
-      console.log(label, hasBody ? "with a body" : "without a body", when, ":", row, "| uncaught", [...new Set(uncaught)].join());
+      console.log(
+        label,
+        hasBody ? "with a body" : "without a body",
+        when,
+        ":",
+        row,
+        "| uncaught",
+        [...new Set(uncaught)].join(),
+      );
     }
   }
 }

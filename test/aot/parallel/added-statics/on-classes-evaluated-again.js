@@ -1,5 +1,6 @@
 // Static properties added to classes that are evaluated once, twice and many times.
-const say = (...values) => console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
+const say = (...values) =>
+  console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
 const attempt = body => {
   try {
     return body();
@@ -9,21 +10,98 @@ const attempt = body => {
 };
 const own = object => Reflect.ownKeys(object).map(String).join();
 
-function plainFactory() { return class { }; }
-function namedFactory() { return class Named { m() { return 1; } static s() { return "static"; } }; }
-function fieldFactory(i) { return class { static declared = i; instance = i; }; }
-function accessorFactory() { let kept; return class { static get computed() { return kept; } static set computed(value) { kept = [value]; } }; }
-class Root { static inherited = "root"; static get guarded() { return "got"; } static set guarded(value) { this.stored = value; } m() { return "root"; } }
+function plainFactory() {
+  return class {};
+}
+function namedFactory() {
+  return class Named {
+    m() {
+      return 1;
+    }
+    static s() {
+      return "static";
+    }
+  };
+}
+function fieldFactory(i) {
+  return class {
+    static declared = i;
+    instance = i;
+  };
+}
+function accessorFactory() {
+  let kept;
+  return class {
+    static get computed() {
+      return kept;
+    }
+    static set computed(value) {
+      kept = [value];
+    }
+  };
+}
+class Root {
+  static inherited = "root";
+  static get guarded() {
+    return "got";
+  }
+  static set guarded(value) {
+    this.stored = value;
+  }
+  m() {
+    return "root";
+  }
+}
 Object.defineProperty(Root, "fixed", { value: "fixed", writable: false });
-function mixin(Base) { return class extends Base { m() { return "mixin " + super.m(); } }; }
-function emptyMixin(Base) { return class extends Base { }; }
-function nullHeir() { return class extends null { }; }
+function mixin(Base) {
+  return class extends Base {
+    m() {
+      return "mixin " + super.m();
+    }
+  };
+}
+function emptyMixin(Base) {
+  return class extends Base {};
+}
+function nullHeir() {
+  return class extends null {};
+}
 const key = "computed" + "Key";
-function computedFactory(i) { return class { static [key] = i; static ["m" + i]() {} }; }
-function blockFactory() { return class { static { this.fromBlock = "block"; } }; }
-function privateFactory() { return class { static #hidden = 1; static peek() { return this.#hidden; } }; }
+function computedFactory(i) {
+  return class {
+    static [key] = i;
+    static ["m" + i]() {}
+  };
+}
+function blockFactory() {
+  return class {
+    static {
+      this.fromBlock = "block";
+    }
+  };
+}
+function privateFactory() {
+  return class {
+    static #hidden = 1;
+    static peek() {
+      return this.#hidden;
+    }
+  };
+}
 
-const factories = { plainFactory, namedFactory, fieldFactory, accessorFactory, mixinOfRoot: () => mixin(Root), emptyMixinOfRoot: () => emptyMixin(Root), mixinOfPlain: () => emptyMixin(plainFactory()), nullHeir, computedFactory, blockFactory, privateFactory };
+const factories = {
+  plainFactory,
+  namedFactory,
+  fieldFactory,
+  accessorFactory,
+  mixinOfRoot: () => mixin(Root),
+  emptyMixinOfRoot: () => emptyMixin(Root),
+  mixinOfPlain: () => emptyMixin(plainFactory()),
+  nullHeir,
+  computedFactory,
+  blockFactory,
+  privateFactory,
+};
 
 function add(object, i) {
   object.tag = i;
@@ -37,14 +115,45 @@ for (const [name, make] of Object.entries(factories)) {
 }
 
 // The names that a class declares, inherits or treats apart.
-const names = ["tag", "declared", "computed", "computedKey", "s", "inherited", "guarded", "fixed", "name", "length", "prototype", "caller", "arguments", "displayName", "toString", "call", "constructor", "0", "then", "__proto__", "fromBlock", "peek", "hasOwnProperty"];
+const names = [
+  "tag",
+  "declared",
+  "computed",
+  "computedKey",
+  "s",
+  "inherited",
+  "guarded",
+  "fixed",
+  "name",
+  "length",
+  "prototype",
+  "caller",
+  "arguments",
+  "displayName",
+  "toString",
+  "call",
+  "constructor",
+  "0",
+  "then",
+  "__proto__",
+  "fromBlock",
+  "peek",
+  "hasOwnProperty",
+];
 for (const [name, make] of Object.entries(factories)) {
   for (const key of names) {
     let found;
     for (let i = 0; i < 5; i++) {
       const made = make(i);
-      const result = attempt(() => { made[key] = "value" + i; });
-      found = [result === undefined ? "stored" : result.split(":")[0], Object.hasOwn(made, key), attempt(() => typeof made[key]).split(":")[0], own(made).replace(/m\d+/, "m#").length];
+      const result = attempt(() => {
+        made[key] = "value" + i;
+      });
+      found = [
+        result === undefined ? "stored" : result.split(":")[0],
+        Object.hasOwn(made, key),
+        attempt(() => typeof made[key]).split(":")[0],
+        own(made).replace(/m\d+/, "m#").length,
+      ];
     }
     say(name, key, found);
   }
@@ -52,12 +161,30 @@ for (const [name, make] of Object.entries(factories)) {
 
 // One site for each name, so that each is cached apart.
 const sites = [
-  object => { object.schema = 1; return object.schema; },
-  object => { object.declared = 2; return object.declared; },
-  object => { object.guarded = 3; return object.guarded; },
-  object => { object.inherited = 4; return object.inherited; },
-  object => { object.s = 5; return typeof object.s; },
-  object => { object.computed = 6; return object.computed; },
+  object => {
+    object.schema = 1;
+    return object.schema;
+  },
+  object => {
+    object.declared = 2;
+    return object.declared;
+  },
+  object => {
+    object.guarded = 3;
+    return object.guarded;
+  },
+  object => {
+    object.inherited = 4;
+    return object.inherited;
+  },
+  object => {
+    object.s = 5;
+    return typeof object.s;
+  },
+  object => {
+    object.computed = 6;
+    return object.computed;
+  },
 ];
 for (const [name, make] of Object.entries(factories)) {
   const found = sites.map(site => {
@@ -81,12 +208,21 @@ for (const site of sites) {
 // A static setter or read-only static comes later, above a class that is made again.
 for (let round = 0; round < 3; round++) {
   const seen = [];
-  class Late { }
-  const make = () => class extends Late { };
-  const store = object => { object.late = seen.length; return Object.hasOwn(object, "late"); };
+  class Late {}
+  const make = () => class extends Late {};
+  const store = object => {
+    object.late = seen.length;
+    return Object.hasOwn(object, "late");
+  };
   let ownCount = 0;
   for (let i = 0; i < 40; i++) {
-    if (i === 20) Object.defineProperty(Late, "late", { set(value) { seen.push(value); }, configurable: true });
+    if (i === 20)
+      Object.defineProperty(Late, "late", {
+        set(value) {
+          seen.push(value);
+        },
+        configurable: true,
+      });
     if (i === 30) Object.defineProperty(Late, "late", { value: 0, writable: false, configurable: true });
     const result = attempt(() => store(make()));
     ownCount += result === true;
@@ -98,7 +234,9 @@ for (let round = 0; round < 3; round++) {
 for (let i = 0; i < 12; i++) {
   const made = plainFactory();
   [x => x, Object.preventExtensions, Object.seal, Object.freeze][i & 3](made);
-  const result = attempt(() => { made.tag = i; });
+  const result = attempt(() => {
+    made.tag = i;
+  });
   if (i > 7) say("closed", i & 3, result === undefined ? "stored" : result.split(":")[0], own(made));
 }
 for (let i = 0; i < 6; i++) {
@@ -118,12 +256,25 @@ for (let i = 0; i < 4; i++) {
 for (let i = 0; i < 20; i++) {
   const Parent = plainFactory();
   Parent.tag = i;
-  class Child extends Parent { static own = "own"; }
+  class Child extends Parent {
+    static own = "own";
+  }
   Parent.later = "later" + i;
   Child.tag2 = Child.tag + 1;
   const grown = mixin(emptyMixin(Child.prototype.m ? Child : Root));
   grown.level = i;
-  if (i > 17) say("parent", Child.tag, Child.later, Child.tag2, Child.own, own(Child), grown.inherited, new grown().m(), own(grown));
+  if (i > 17)
+    say(
+      "parent",
+      Child.tag,
+      Child.later,
+      Child.tag2,
+      Child.own,
+      own(Child),
+      grown.inherited,
+      new grown().m(),
+      own(grown),
+    );
 }
 const kept = [];
 for (let i = 0; i < 300; i++) {
@@ -137,13 +288,16 @@ for (let i = 0; i < 300; i++) {
   if (i % 60 === 0) Bun.gc(true);
 }
 Bun.gc(true);
-say("kept", kept.map(made => [made.label.deep, made.second, made.third[0], made.fourth, made.fifth, new made() instanceof made]));
+say(
+  "kept",
+  kept.map(made => [made.label.deep, made.second, made.third[0], made.fourth, made.fifth, new made() instanceof made]),
+);
 
 // Written in a loop, with the store right behind the class.
 function inLoop(count) {
   let sum = 0;
   for (let i = 0; i < count; i++) {
-    const made = class { };
+    const made = class {};
     made.tag = i;
     made.next = made.tag + 1;
     sum += made.tag + made.next;
@@ -153,7 +307,7 @@ function inLoop(count) {
 function inLoopWithBase(count) {
   let sum = 0;
   for (let i = 0; i < count; i++) {
-    const made = class extends Root { };
+    const made = class extends Root {};
     made.tag = i;
     made.guarded = i;
     made.inherited = i;
@@ -164,7 +318,12 @@ function inLoopWithBase(count) {
 say("inLoop", inLoop(1), inLoop(2), inLoop(200), inLoopWithBase(1), inLoopWithBase(2), inLoopWithBase(200));
 
 // A class that is evaluated once, then again.
-function seldom() { return class { static count = 0; m() {} }; }
+function seldom() {
+  return class {
+    static count = 0;
+    m() {}
+  };
+}
 const first = seldom();
 first.added = "first";
 const second = seldom();
@@ -177,18 +336,33 @@ say("seldom", own(first), own(second), first.added, second.added, first.more, se
 function Schema(fields) {
   const made = class {
     static fields = fields;
-    constructor(value) { this.value = value; }
-    static make(value) { return new this(value); }
+    constructor(value) {
+      this.value = value;
+    }
+    static make(value) {
+      return new this(value);
+    }
   };
   made.ast = { fields };
   made.annotations = [];
-  made.pipe = function (...steps) { return steps.reduce((value, step) => step(value), this); };
+  made.pipe = function (...steps) {
+    return steps.reduce((value, step) => step(value), this);
+  };
   return made;
 }
 let schemas = "";
 for (let i = 0; i < 40; i++) {
-  class Person extends Schema({ i }) { static label = "person"; }
+  class Person extends Schema({ i }) {
+    static label = "person";
+  }
   Person.extra = i;
-  schemas = [Person.fields, Person.ast, Person.make(i).value, own(Person), own(Object.getPrototypeOf(Person)), Person.pipe(made => made.label)];
+  schemas = [
+    Person.fields,
+    Person.ast,
+    Person.make(i).value,
+    own(Person),
+    own(Object.getPrototypeOf(Person)),
+    Person.pipe(made => made.label),
+  ];
 }
 say("schemas", schemas);

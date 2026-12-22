@@ -22,6 +22,13 @@
 var out = [];
 var one = new exports.Reader("abcd");
 for (var turn = 0; turn < 12; turn++) out.push(one.weigh());
-out.push(one.look("kinds") === one.kinds, one.look("kinds.end"), one.look("kinds = spare, 1"), one.weigh(), new exports.Reader("ab").weigh(), one.look("kinds") === one.kinds);
+out.push(
+  one.look("kinds") === one.kinds,
+  one.look("kinds.end"),
+  one.look("kinds = spare, 1"),
+  one.weigh(),
+  new exports.Reader("ab").weigh(),
+  one.look("kinds") === one.kinds,
+);
 out.push(one.within({}), one.within({ kinds: { word: 1000 } }), one.within({ spare: { end: 5 } }));
 console.log(out.slice(-10).join(" "));

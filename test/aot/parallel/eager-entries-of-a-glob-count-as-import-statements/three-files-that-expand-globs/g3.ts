@@ -1,1 +1,3 @@
-export const third = Object.keys(import.meta.glob("./data/b*.ts")).sort().join();
+export const third = Object.keys(import.meta.glob("./data/b*.ts"))
+  .sort()
+  .join();

@@ -2,8 +2,16 @@
 // Reference: bun build --compile
 // Other classes lie under two names, and nothing reads the variables. With --minify-syntax `bun build --compile` constructs nothing.
 const made = [];
-globalThis.WeakMap = class { constructor() { made.push("WeakMap"); } };
-globalThis.Date = class { constructor(...given) { made.push("Date " + given.length); } };
+globalThis.WeakMap = class {
+  constructor() {
+    made.push("WeakMap");
+  }
+};
+globalThis.Date = class {
+  constructor(...given) {
+    made.push("Date " + given.length);
+  }
+};
 const first = new WeakMap();
 new WeakMap();
 const second = new Date();

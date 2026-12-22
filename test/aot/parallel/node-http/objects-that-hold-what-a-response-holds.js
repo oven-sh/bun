@@ -17,7 +17,9 @@ function attempt(label, body) {
   try {
     const value = body();
     const isObject = typeof value === "object" && value !== null;
-    print(`${label}: ${isObject ? `object ${Object.getPrototypeOf(value)?.constructor?.name}` : `${typeof value} ${String(value)}`}`);
+    print(
+      `${label}: ${isObject ? `object ${Object.getPrototypeOf(value)?.constructor?.name}` : `${typeof value} ${String(value)}`}`,
+    );
   } catch (error) {
     print(`${label}: throws ${textOfError(error)}`);
   }

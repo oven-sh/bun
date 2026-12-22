@@ -13,9 +13,16 @@ class Plank {
     return weight > 1000 ? Plank.weigh(things, from + 1) : weight;
   }
 }
-class Board extends Plank { wide = 1; }
-class Shelf extends Board { long = 2; }
-class Ghost extends Plank { static kind = 5; ghost = 1; }
+class Board extends Plank {
+  wide = 1;
+}
+class Shelf extends Board {
+  long = 2;
+}
+class Ghost extends Plank {
+  static kind = 5;
+  ghost = 1;
+}
 const things: object[] = [];
 for (let i = 0; i < 40; i++) {
   things.push(i % 4 === 0 ? new Plank() : i % 4 === 1 ? new Board() : i % 4 === 2 ? new Shelf() : { i });

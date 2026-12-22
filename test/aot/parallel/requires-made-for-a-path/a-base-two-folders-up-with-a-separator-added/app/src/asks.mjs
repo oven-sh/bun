@@ -7,7 +7,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 function report(way, act) {
   let said;
-  try { said = act(); } catch (error) { said = error.code ?? error.name; }
+  try {
+    said = act();
+  } catch (error) {
+    said = error.code ?? error.name;
+  }
   console.log(way + ":", said);
 }
 report("join and a separator", () => createRequire(join(__dirname, "..", "..") + "/")("./part.cjs").said);

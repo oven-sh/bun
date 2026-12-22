@@ -1,1 +1,4 @@
-export let val = 'real'; export const set = x => { val = x; };
+export let val = "real";
+export const set = x => {
+  val = x;
+};

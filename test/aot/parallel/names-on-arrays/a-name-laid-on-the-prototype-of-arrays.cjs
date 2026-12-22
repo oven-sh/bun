@@ -16,5 +16,10 @@ function read(array) {
 console.log(read(first), read(second));
 store(prototypeOf(first), ["ad", "ded"].join(""), 8);
 console.log(read(first), read(second));
-Object.defineProperty(prototypeOf(second), "late", { get() { return this.length * 10; }, configurable: true });
+Object.defineProperty(prototypeOf(second), "late", {
+  get() {
+    return this.length * 10;
+  },
+  configurable: true,
+});
 console.log(read(first), read(second), read([1, 2, 3, 4]));

@@ -1,7 +1,18 @@
-class Sum { total: number; constructor(total: number) { this.total = total; } }
+class Sum {
+  total: number;
+  constructor(total: number) {
+    this.total = total;
+  }
+}
 class Box {
-  size: number; flags: number; cached: Sum | undefined;
-  constructor(size: number) { this.size = size; this.flags = size & 1; this.cached = undefined; }
+  size: number;
+  flags: number;
+  cached: Sum | undefined;
+  constructor(size: number) {
+    this.size = size;
+    this.flags = size & 1;
+    this.cached = undefined;
+  }
 }
 let measured = 0;
 function measure(box: { size: number }): Sum {
@@ -24,10 +35,18 @@ function markedOf(box: Box): number {
   box.size = made.total + 1;
   return -box.size;
 }
-function user(box: Box): number { return cachedOf(box).total + 1; }
-function marker(box: Box): number { return markedOf(box) * 2; }
+function user(box: Box): number {
+  return cachedOf(box).total + 1;
+}
+function marker(box: Box): number {
+  return markedOf(box) * 2;
+}
 function tell(label: string, run: () => unknown) {
-  try { console.log(label, String(run()), measured); } catch (error) { console.log(label, (error as Error).constructor.name, measured); }
+  try {
+    console.log(label, String(run()), measured);
+  } catch (error) {
+    console.log(label, (error as Error).constructor.name, measured);
+  }
 }
 
 const plain = new Box(4);
@@ -42,14 +61,26 @@ class Counted extends Box {
   declare cached: Sum | undefined;
 }
 const counted = new Counted(3);
-Object.defineProperty(counted, "cached", { get() { reads++; return reads > 2 ? new Sum(100 + reads) : undefined; }, set() {}, configurable: true });
+Object.defineProperty(counted, "cached", {
+  get() {
+    reads++;
+    return reads > 2 ? new Sum(100 + reads) : undefined;
+  },
+  set() {},
+  configurable: true,
+});
 tell("getter, empty", () => user(counted));
 tell("reads", () => reads);
 tell("getter, filled", () => user(counted));
 tell("reads", () => reads);
 
 let traps = 0;
-const watched = new Proxy(new Box(2), { get(target, key, receiver) { traps++; return Reflect.get(target, key, receiver); } });
+const watched = new Proxy(new Box(2), {
+  get(target, key, receiver) {
+    traps++;
+    return Reflect.get(target, key, receiver);
+  },
+});
 tell("proxy", () => user(watched));
 tell("traps", () => traps);
 tell("proxy again", () => user(watched));
@@ -86,9 +117,19 @@ function looseOf(box: any): any {
   box.flags |= 2;
   return made;
 }
-function looseUser(box: any): number { return looseOf(box).total + 1; }
+function looseUser(box: any): number {
+  return looseOf(box).total + 1;
+}
 let looseReads = 0;
-const loose = { size: 3, flags: 0, get cached() { looseReads++; return looseReads > 2 ? new Sum(200 + looseReads) : undefined; }, set cached(_value: unknown) {} };
+const loose = {
+  size: 3,
+  flags: 0,
+  get cached() {
+    looseReads++;
+    return looseReads > 2 ? new Sum(200 + looseReads) : undefined;
+  },
+  set cached(_value: unknown) {},
+};
 tell("nothing is known of the object: getter, empty", () => looseUser(loose));
 tell("reads", () => looseReads);
 tell("getter, empty again", () => looseUser(loose));
@@ -96,6 +137,14 @@ tell("reads", () => looseReads);
 tell("getter, filled", () => looseUser(loose));
 tell("reads", () => looseReads);
 let looseTraps = 0;
-const looseWatched = new Proxy({ size: 2, flags: 0, cached: undefined }, { get(target, key, receiver) { looseTraps++; return Reflect.get(target, key, receiver); } });
+const looseWatched = new Proxy(
+  { size: 2, flags: 0, cached: undefined },
+  {
+    get(target, key, receiver) {
+      looseTraps++;
+      return Reflect.get(target, key, receiver);
+    },
+  },
+);
 tell("proxy", () => looseUser(looseWatched));
 tell("traps", () => looseTraps);

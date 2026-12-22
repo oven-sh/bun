@@ -12,10 +12,24 @@ function check(label) {
   plain.hasOwnProperty = push;
   const lengthHolder = Object.create(Array.prototype);
   lengthHolder.length = 3;
-  console.log(label, new List().push(), heir.concat(), plain.toString(), plain.hasOwnProperty(), Object.hasOwn(lengthHolder, "length"), JSON.stringify(Object.getOwnPropertyDescriptor(heir, "concat")));
+  console.log(
+    label,
+    new List().push(),
+    heir.concat(),
+    plain.toString(),
+    plain.hasOwnProperty(),
+    Object.hasOwn(lengthHolder, "length"),
+    JSON.stringify(Object.getOwnPropertyDescriptor(heir, "concat")),
+  );
 }
 check("before");
-for (const [object, key] of [[Array.prototype, "push"], [Buffer, "concat"], [Object.prototype, "toString"], [Object.prototype, "hasOwnProperty"], [Array.prototype, "length"]])
+for (const [object, key] of [
+  [Array.prototype, "push"],
+  [Buffer, "concat"],
+  [Object.prototype, "toString"],
+  [Object.prototype, "hasOwnProperty"],
+  [Array.prototype, "length"],
+])
   console.log(key, Reflect.defineProperty(object, key, Reflect.getOwnPropertyDescriptor(object, key)));
 Object.defineProperties(Math, Object.getOwnPropertyDescriptors(Math));
 check("after");

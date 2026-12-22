@@ -53,7 +53,9 @@ function tail(list: number[], more: number[]): number[] {
   return out;
 }
 const items: string[] = [];
-function load(name: string) { if (name !== "") items.push(name); }
+function load(name: string) {
+  if (name !== "") items.push(name);
+}
 for (const name of ["a", "", "b"]) {
   const before = items.length;
   load(name);

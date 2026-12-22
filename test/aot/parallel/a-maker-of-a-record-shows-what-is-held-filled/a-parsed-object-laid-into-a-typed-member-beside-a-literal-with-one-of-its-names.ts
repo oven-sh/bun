@@ -1,4 +1,6 @@
-interface Shape { inner: number }
+interface Shape {
+  inner: number;
+}
 function brief(start: number): number {
   const arrived: Shape = JSON.parse('{"other":1}');
   const link: { value: Shape; count: number } = { value: arrived, count: start };

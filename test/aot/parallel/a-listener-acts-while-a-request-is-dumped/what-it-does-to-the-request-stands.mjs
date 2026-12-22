@@ -45,7 +45,20 @@ for (deed in deeds) {
     await new Promise(resolve => setTimeout(resolve, 20));
     const state = last._readableState;
     console.log(deed, "| request", i + 1, "|", arrived.split("\r\n")[0] || "nothing", "|", seen.join(", "));
-    console.log("  destroyed", last.destroyed, "ended", last.readableEnded, "flowing", last.readableFlowing, "paused", last.isPaused(), "closed", state.closed, "dumped", last._dumped);
+    console.log(
+      "  destroyed",
+      last.destroyed,
+      "ended",
+      last.readableEnded,
+      "flowing",
+      last.readableFlowing,
+      "paused",
+      last.isPaused(),
+      "closed",
+      state.closed,
+      "dumped",
+      last._dumped,
+    );
     if (client.destroyed) break;
   }
   client.destroy();

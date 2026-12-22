@@ -180,7 +180,8 @@ for (const a of [true, false]) {
 }
 for (const a of [0, 1, 2]) for (const text of ["wide", "narrow", "other"]) console.log(a, text, someWaysKnow(a, text));
 for (const limit of [-1, 1, 3, 5, 9]) console.log(limit, takenAlongOutOfTurns([1, 2, 4], limit));
-for (const kind of [0, 1, 2]) console.log(kind, areaOf(kind, true, 2), areaOf(kind, false, 3), storedThenRead(kind === 0, kind + 1));
+for (const kind of [0, 1, 2])
+  console.log(kind, areaOf(kind, true, 2), areaOf(kind, false, 3), storedThenRead(kind === 0, kind + 1));
 console.log(sumOfAreas(0), sumOfAreas(1), sumOfAreas(7));
 
 const emptied = new Named();

@@ -1,2 +1,2 @@
 import * as kit from "./index.mjs";
-  console.log("SAID", typeof kit.other);
+console.log("SAID", typeof kit.other);

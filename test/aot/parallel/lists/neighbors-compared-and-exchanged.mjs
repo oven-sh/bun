@@ -9,7 +9,9 @@ function exchange(list, count) {
   return [list, sum];
 }
 function rounds(list, count) {
-  let swapped = true, sum = 0, left = 9;
+  let swapped = true,
+    sum = 0,
+    left = 9;
   while (swapped && left-- > 0) {
     swapped = false;
     for (let i = count - 1; i >= 1; i--) {
@@ -23,5 +25,9 @@ function rounds(list, count) {
   return [list, sum];
 }
 for (const count of [2, 5, 8]) {
-  for (const list of [[5, 3, 9, 1, 7, 2, 8, 4], [3, 1, 2]]) console.log(exchange(list.slice(), count).join(), rounds(list, count).join());
+  for (const list of [
+    [5, 3, 9, 1, 7, 2, 8, 4],
+    [3, 1, 2],
+  ])
+    console.log(exchange(list.slice(), count).join(), rounds(list, count).join());
 }

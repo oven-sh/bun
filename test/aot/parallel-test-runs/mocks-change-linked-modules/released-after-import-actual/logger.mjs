@@ -1,1 +1,1 @@
-export const logger = 'log';
+export const logger = "log";

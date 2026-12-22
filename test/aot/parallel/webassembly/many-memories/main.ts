@@ -31,7 +31,8 @@ for (let i = 0; i < 12; i++) {
   instances.push(new WebAssembly.Instance(module, { env: { memory: memories[i] } }));
 }
 let sum = 0;
-for (let i = 0; i < instances.length; i++) sum += (instances[i].exports.poke as (at: number, value: number) => number)(i * 4, i * 10);
+for (let i = 0; i < instances.length; i++)
+  sum += (instances[i].exports.poke as (at: number, value: number) => number)(i * 4, i * 10);
 console.log(sum);
 console.log(memories.map((memory, i) => new Int32Array(memory.buffer)[i]).join());
 console.log(outcomeOf(() => (instances[11].exports.poke as (at: number, value: number) => number)(65536, 1)));

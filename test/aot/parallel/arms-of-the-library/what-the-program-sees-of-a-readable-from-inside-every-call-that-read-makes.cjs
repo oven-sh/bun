@@ -3,9 +3,39 @@
 const { Readable } = require("node:stream");
 const { createHook } = require("node:async_hooks");
 const turns = Number(process.argv[2] ?? 3);
-const faces = ["readable", "readableFlowing", "readableLength", "readableHighWaterMark", "readableEnded", "readableDidRead", "readableAborted", "destroyed", "closed"];
-const facesOfState = ["reading", "sync", "needReadable", "emittedReadable", "readableListening", "resumeScheduled", "ended", "endEmitted", "flowing", "dataEmitted", "readingMore", "constructed", "errorEmitted", "closeEmitted", "length", "highWaterMark", "bufferIndex", "awaitDrainWriters"];
-const short = value => (value === true ? "1" : value === false ? "0" : value === null ? "n" : value === undefined ? "u" : String(value));
+const faces = [
+  "readable",
+  "readableFlowing",
+  "readableLength",
+  "readableHighWaterMark",
+  "readableEnded",
+  "readableDidRead",
+  "readableAborted",
+  "destroyed",
+  "closed",
+];
+const facesOfState = [
+  "reading",
+  "sync",
+  "needReadable",
+  "emittedReadable",
+  "readableListening",
+  "resumeScheduled",
+  "ended",
+  "endEmitted",
+  "flowing",
+  "dataEmitted",
+  "readingMore",
+  "constructed",
+  "errorEmitted",
+  "closeEmitted",
+  "length",
+  "highWaterMark",
+  "bufferIndex",
+  "awaitDrainWriters",
+];
+const short = value =>
+  value === true ? "1" : value === false ? "0" : value === null ? "n" : value === undefined ? "u" : String(value);
 let lines = [];
 let groups = [];
 let group = "";
@@ -16,9 +46,19 @@ const say = line => {
 const look = (where, stream) => {
   const state = stream._readableState;
   say(
-    where + ": " + faces.map(face => short(stream[face])).join("") + " " + short(stream.isPaused()) + " " +
-      facesOfState.map(face => short(state[face])).join("") + " " + state.buffer.length + " " +
-      stream.listenerCount("data") + stream.listenerCount("readable") + stream.listenerCount("end"),
+    where +
+      ": " +
+      faces.map(face => short(stream[face])).join("") +
+      " " +
+      short(stream.isPaused()) +
+      " " +
+      facesOfState.map(face => short(state[face])).join("") +
+      " " +
+      state.buffer.length +
+      " " +
+      stream.listenerCount("data") +
+      stream.listenerCount("readable") +
+      stream.listenerCount("end"),
   );
 };
 const shown = value => (value === null ? "null" : Buffer.isBuffer(value) ? "bytes " + value : JSON.stringify(value));
@@ -60,7 +100,13 @@ function underAnInitHook(name, stream, run) {
 }
 const plainly = (name, stream, run) => run();
 const kinds = {
-  "read does nothing": options => new Readable({ ...options, read() { look("_read", this); } }),
+  "read does nothing": options =>
+    new Readable({
+      ...options,
+      read() {
+        look("_read", this);
+      },
+    }),
   "read pushes at once": options => {
     let left = 3;
     return new Readable({
@@ -72,12 +118,39 @@ const kinds = {
       },
     });
   },
-  "read throws": options => new Readable({ ...options, read() { look("_read", this); throw new RangeError("made up"); } }),
-  "read pauses": options => new Readable({ ...options, read() { this.pause(); look("_read has paused", this); } }),
-  "read destroys": options => new Readable({ ...options, read() { this.destroy(); look("_read has destroyed", this); } }),
+  "read throws": options =>
+    new Readable({
+      ...options,
+      read() {
+        look("_read", this);
+        throw new RangeError("made up");
+      },
+    }),
+  "read pauses": options =>
+    new Readable({
+      ...options,
+      read() {
+        this.pause();
+        look("_read has paused", this);
+      },
+    }),
+  "read destroys": options =>
+    new Readable({
+      ...options,
+      read() {
+        this.destroy();
+        look("_read has destroyed", this);
+      },
+    }),
   "read asks again": options => {
     let deep = 0;
-    return new Readable({ ...options, read() { if (deep++ < 2) say("within: " + shown(this.read())); look("_read", this); } });
+    return new Readable({
+      ...options,
+      read() {
+        if (deep++ < 2) say("within: " + shown(this.read()));
+        look("_read", this);
+      },
+    });
   },
   "an heir whose _read is a getter that raises the mark": options =>
     new (class extends Readable {
@@ -88,15 +161,33 @@ const kinds = {
       }
     })(options),
 };
-const fills = { nothing: [], "one chunk": ["page"], "three chunks": ["pa", "ge", "s!"], "one chunk and the end": ["page", null], "the end": [null] };
-const manners = { bytes: {}, text: { encoding: "utf8" }, objects: { objectMode: true }, "a mark of nothing": { highWaterMark: 0 }, "a mark of two": { highWaterMark: 2 } };
+const fills = {
+  nothing: [],
+  "one chunk": ["page"],
+  "three chunks": ["pa", "ge", "s!"],
+  "one chunk and the end": ["page", null],
+  "the end": [null],
+};
+const manners = {
+  bytes: {},
+  text: { encoding: "utf8" },
+  objects: { objectMode: true },
+  "a mark of nothing": { highWaterMark: 0 },
+  "a mark of two": { highWaterMark: 2 },
+};
 const listeners = {
   nobody: () => {},
-  "a listener for data, paused": stream => { stream.on("data", chunk => look("in data " + shown(chunk), stream)); stream.pause(); },
+  "a listener for data, paused": stream => {
+    stream.on("data", chunk => look("in data " + shown(chunk), stream));
+    stream.pause();
+  },
   "a listener for readable": stream => stream.on("readable", () => look("in readable", stream)),
   "an emit of the program's": stream => {
     const emit = stream.emit;
-    stream.emit = function (name, ...rest) { look("in emit " + String(name), stream); return emit.call(this, name, ...rest); };
+    stream.emit = function (name, ...rest) {
+      look("in emit " + String(name), stream);
+      return emit.call(this, name, ...rest);
+    };
   },
 };
 async function once() {
@@ -134,7 +225,15 @@ module.exports = (async () => {
   const all = first.split("\n");
   console.log(all.length + " lines, " + createHash("sha1").update(first).digest("hex"));
   const sums = new Map();
-  all.forEach((line, at) => sums.set(groups[at], createHash("sha1").update((sums.get(groups[at]) ?? "") + line).digest("hex").slice(0, 12)));
+  all.forEach((line, at) =>
+    sums.set(
+      groups[at],
+      createHash("sha1")
+        .update((sums.get(groups[at]) ?? "") + line)
+        .digest("hex")
+        .slice(0, 12),
+    ),
+  );
   for (const [key, sum] of sums) console.log(sum + " " + key);
   if (process.argv[3]) all.forEach((line, at) => groups[at] === process.argv[3] && console.log(line));
 })();

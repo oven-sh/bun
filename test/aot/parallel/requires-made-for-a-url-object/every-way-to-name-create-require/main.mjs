@@ -10,8 +10,17 @@ const held = createRequire;
 const required = createRequire(import.meta.url)("node:module");
 function report(way, isLeftAlone, act) {
   let said;
-  try { said = act(); } catch (error) { said = error.code ?? error.name; }
-  console.log(way + (isLeftAlone ? ", left alone: " + said : ", moved: the file beside the program is taken for it: " + (said === "beside main")));
+  try {
+    said = act();
+  } catch (error) {
+    said = error.code ?? error.name;
+  }
+  console.log(
+    way +
+      (isLeftAlone
+        ? ", left alone: " + said
+        : ", moved: the file beside the program is taken for it: " + (said === "beside main")),
+  );
 }
 {
   const own = new URL(import.meta.url);
@@ -51,21 +60,35 @@ function report(way, isLeftAlone, act) {
 }
 {
   const own = new URL(import.meta.url);
-  report("process.getBuiltinModule", true, () => process.getBuiltinModule("node:module").createRequire(own)("./part.cjs").said);
+  report(
+    "process.getBuiltinModule",
+    true,
+    () => process.getBuiltinModule("node:module").createRequire(own)("./part.cjs").said,
+  );
 }
 {
   const own = new URL(import.meta.url);
   if (isMoved) own.pathname = own.pathname.replace("main.mjs", "other/start.cjs");
-  report("process.getBuiltinModule", false, () => process.getBuiltinModule("node:module").createRequire(own)("./part.cjs").said);
+  report(
+    "process.getBuiltinModule",
+    false,
+    () => process.getBuiltinModule("node:module").createRequire(own)("./part.cjs").said,
+  );
 }
 {
   const own = new URL(import.meta.url);
-  report("process.getBuiltinModule, held", true, () => { const load = process.getBuiltinModule("node:module").createRequire(own.href); return load("./part.cjs").said; });
+  report("process.getBuiltinModule, held", true, () => {
+    const load = process.getBuiltinModule("node:module").createRequire(own.href);
+    return load("./part.cjs").said;
+  });
 }
 {
   const own = new URL(import.meta.url);
   if (isMoved) own.pathname = own.pathname.replace("main.mjs", "other/start.cjs");
-  report("process.getBuiltinModule, held", false, () => { const load = process.getBuiltinModule("node:module").createRequire(own.href); return load("./part.cjs").said; });
+  report("process.getBuiltinModule, held", false, () => {
+    const load = process.getBuiltinModule("node:module").createRequire(own.href);
+    return load("./part.cjs").said;
+  });
 }
 {
   const own = new URL(import.meta.url);

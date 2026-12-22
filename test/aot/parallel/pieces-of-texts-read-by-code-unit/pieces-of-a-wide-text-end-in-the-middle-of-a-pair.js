@@ -17,7 +17,7 @@ const out = [];
 for (let round = 0; round < 3; round++) {
   for (const cut of cuts) {
     for (let from = 0; from < wide.length; from++) {
-      for (let to = from; to <= wide.length; to += 1 + (round + from) % 3) {
+      for (let to = from; to <= wide.length; to += 1 + ((round + from) % 3)) {
         const holder = { text: hide(cut)(hide(wide), from, to) };
         const units = [];
         const points = [];

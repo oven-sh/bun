@@ -1,1 +1,1 @@
-export { x } from "./owner.mjs"
+export { x } from "./owner.mjs";

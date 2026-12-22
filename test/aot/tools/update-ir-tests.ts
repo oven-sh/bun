@@ -315,6 +315,6 @@ if (checks !== "print")
   );
 if (takesCounts) {
   let total = 0;
-  for (let rewritten; (rewritten = updateCounts(paths)) > 0; ) total += rewritten;
+  for (let rewritten; (rewritten = updateCounts(paths)) > 0;) total += rewritten;
   console.log(`${total} check lines took other numbers`);
 }

@@ -1,5 +1,8 @@
 // Turns of a loop read views out of variables, compare elements that may lie outside as unsigned numbers, and some turns call what stores into the variables.
-var keys, flags, steps = [], calls = 0;
+var keys,
+  flags,
+  steps = [],
+  calls = 0;
 function unsigned(value) {
   if (value >= 0) return value;
   return value + 4294967296;
@@ -18,7 +21,10 @@ function mark(at) {
 }
 steps.push(grow, mark);
 function pass(from) {
-  var at = from, first, second, moved = 0;
+  var at = from,
+    first,
+    second,
+    moved = 0;
   while (true) {
     first = keys[(at + -4) >> 1];
     second = keys[(at + 6) >> 1];

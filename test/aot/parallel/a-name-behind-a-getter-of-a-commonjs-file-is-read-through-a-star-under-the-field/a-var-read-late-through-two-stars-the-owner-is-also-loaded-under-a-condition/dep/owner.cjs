@@ -1,2 +1,9 @@
-Object.defineProperty(exports, "make", { enumerable: true, get: function () { return held; } });
-var held = function () { return 7; };
+Object.defineProperty(exports, "make", {
+  enumerable: true,
+  get: function () {
+    return held;
+  },
+});
+var held = function () {
+  return 7;
+};

@@ -22,6 +22,17 @@ function quiet() {
   }
   return sum;
 }
-const callbacks = JSON.parse("[0,1]").map(kind => (kind ? (map, key) => { if (key === 32) map.clear(); if (key === 5) map.set(92, 7); return key; } : (map, key) => { if (key === 8) map.set(1000, 1).delete(12); return key * 2; }));
+const callbacks = JSON.parse("[0,1]").map(kind =>
+  kind
+    ? (map, key) => {
+        if (key === 32) map.clear();
+        if (key === 5) map.set(92, 7);
+        return key;
+      }
+    : (map, key) => {
+        if (key === 8) map.set(1000, 1).delete(12);
+        return key * 2;
+      },
+);
 for (const callback of callbacks) log.push(visit(callback), quiet());
 console.log(log.join());

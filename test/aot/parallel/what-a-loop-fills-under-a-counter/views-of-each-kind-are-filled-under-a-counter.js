@@ -9,13 +9,42 @@ function fill(holders, value) {
   lay(value);
   return holders[0];
 }
-const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
+const kinds = [
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+];
 const said = [];
-for (const value of [7, 1.5, -1.5, 300, -300, 2 ** 31, 2 ** 32 + 5, NaN, Infinity, -0, "12", "x", undefined, null, true, { valueOf: () => 9 }]) {
+for (const value of [
+  7,
+  1.5,
+  -1.5,
+  300,
+  -300,
+  2 ** 31,
+  2 ** 32 + 5,
+  NaN,
+  Infinity,
+  -0,
+  "12",
+  "x",
+  undefined,
+  null,
+  true,
+  { valueOf: () => 9 },
+]) {
   for (const kind of kinds) {
     for (const length of [8, 6, 4, 0]) {
       const filled = fill([new kind(length)], value);
-      said.push(`${kind.name} ${length} ${Array.from(filled, each => (Object.is(each, -0) ? "-0" : String(each))).join()}`);
+      said.push(
+        `${kind.name} ${length} ${Array.from(filled, each => (Object.is(each, -0) ? "-0" : String(each))).join()}`,
+      );
     }
   }
 }

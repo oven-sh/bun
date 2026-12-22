@@ -28,7 +28,8 @@ function change(h, t) {
   h.reverse();
   return h.slice(1, 5).join("-") + h.at(-1);
 }
-const a = list(16), b = new Int32Array(list(16));
+const a = list(16),
+  b = new Int32Array(list(16));
 let s = 0;
 for (let t = 0; t < 40; t++) {
   const h = t & 1 ? b : a;
@@ -39,7 +40,9 @@ for (let t = 0; t < 40; t++) {
   });
   if (t % 5 === 0) h.fill(t & 63, 1, 3);
   if (t % 7 === 0) h.reverse();
-  out.push(s + " " + total(h, t) + " " + where(h, t) + " " + walk(h, t) + " " + change(h, t) + " " + String(next(h, t)));
+  out.push(
+    s + " " + total(h, t) + " " + where(h, t) + " " + walk(h, t) + " " + change(h, t) + " " + String(next(h, t)),
+  );
 }
 out.push(a.join(), b.join());
 for (const line of out) console.log(line);

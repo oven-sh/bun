@@ -2,5 +2,8 @@
 "use strict";
 const barrel = require("./barrel.js");
 globalThis.kept = barrel;
-for (let turn = 0; turn < 3; turn++) { Bun.gc(true); console.log("snapshot", turn, typeof Bun.generateHeapSnapshot()); }
+for (let turn = 0; turn < 3; turn++) {
+  Bun.gc(true);
+  console.log("snapshot", turn, typeof Bun.generateHeapSnapshot());
+}
 console.log("names", Object.keys(barrel).sort().join(), barrel.one, barrel.two);

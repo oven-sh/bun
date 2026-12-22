@@ -1,1 +1,3 @@
-export function mid() { require("./helper.cjs"); }
+export function mid() {
+  require("./helper.cjs");
+}

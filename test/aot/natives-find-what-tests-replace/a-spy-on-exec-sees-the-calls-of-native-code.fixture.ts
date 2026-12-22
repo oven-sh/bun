@@ -1,5 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
-function uses(text: string) { return text.search(/c+/) + (/b+/.test(text) ? 1 : 0); }
+function uses(text: string) {
+  return text.search(/c+/) + (/b+/.test(text) ? 1 : 0);
+}
 test("a spy sees the calls that native code makes", () => {
   const spy = spyOn(RegExp.prototype, "exec");
   let last: unknown;

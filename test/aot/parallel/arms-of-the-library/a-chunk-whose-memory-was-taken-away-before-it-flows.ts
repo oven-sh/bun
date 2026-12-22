@@ -21,7 +21,17 @@ async function flow(name: string, ends: boolean, bytes: Buffer, change: (bytes: 
   readable.on("close", () => told.push("close"));
   readable.on("error", error => told.push("error " + error.name));
   await new Promise(resolve => setTimeout(resolve, 60));
-  said.push([name, ends ? "ended" : "open", "|", told.join(" ") || "nothing", "|", readable.readableLength, readable.readableFlowing].join(" "));
+  said.push(
+    [
+      name,
+      ends ? "ended" : "open",
+      "|",
+      told.join(" ") || "nothing",
+      "|",
+      readable.readableLength,
+      readable.readableFlowing,
+    ].join(" "),
+  );
 }
 for (const ends of [false, true]) {
   await flow("left", ends, fresh(), () => {});

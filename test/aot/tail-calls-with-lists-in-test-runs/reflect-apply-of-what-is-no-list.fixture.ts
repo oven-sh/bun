@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 type Make = (n: number, acc: number) => ArrayLike<number>;
 function ring(make: Make): number {
-  function spin(n: number, acc: number): number { return n === 0 ? acc : Reflect.apply(spin, null, make(n - 1, acc + 1)); }
+  function spin(n: number, acc: number): number {
+    return n === 0 ? acc : Reflect.apply(spin, null, make(n - 1, acc + 1));
+  }
   return spin(300000, 0);
 }
 test("an object with a length", () => {

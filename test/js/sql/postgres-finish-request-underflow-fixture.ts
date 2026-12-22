@@ -47,9 +47,7 @@ const { port, server } = await listeningServer(socket => {
       const q = body.toString("utf8", 0, body.indexOf(0));
       state.simpleCount++;
       if (q.includes("reject_once")) {
-        socket.write(
-          Buffer.concat([pgErrorResponse({ S: "ERROR", C: "XX000", M: "boom" }), pgReadyForQuery()]),
-        );
+        socket.write(Buffer.concat([pgErrorResponse({ S: "ERROR", C: "XX000", M: "boom" }), pgReadyForQuery()]));
       } else if (q.includes("reject_then_late_result")) {
         // ErrorResponse first, then a late CommandComplete + ReadyForQuery for
         // the same exchange. The late CommandComplete must be discarded; the
@@ -62,9 +60,7 @@ const { port, server } = await listeningServer(socket => {
           ]),
         );
       } else {
-        socket.write(
-          Buffer.concat([pgCommandComplete(`SELECT ${state.simpleCount}`), pgReadyForQuery()]),
-        );
+        socket.write(Buffer.concat([pgCommandComplete(`SELECT ${state.simpleCount}`), pgReadyForQuery()]));
       }
     });
   });
@@ -85,7 +81,10 @@ const opts = { url: `postgres://u@127.0.0.1:${port}/db`, max: 1, idleTimeout: 5,
 //    must still dispatch on the same connection.
 {
   const sql = new SQL(opts);
-  const err: any = await sql.unsafe("select reject_once").simple().catch(e => e);
+  const err: any = await sql
+    .unsafe("select reject_once")
+    .simple()
+    .catch(e => e);
   if (err?.code !== "ERR_POSTGRES_SERVER_ERROR") {
     throw new Error(`expected ERR_POSTGRES_SERVER_ERROR, got ${err?.code ?? err}`);
   }
@@ -96,7 +95,10 @@ const opts = { url: `postgres://u@127.0.0.1:${port}/db`, max: 1, idleTimeout: 5,
 // 3. ErrorResponse + late CommandComplete + ReadyForQuery for the same request.
 {
   const sql = new SQL(opts);
-  const err: any = await sql.unsafe("select reject_then_late_result").simple().catch(e => e);
+  const err: any = await sql
+    .unsafe("select reject_then_late_result")
+    .simple()
+    .catch(e => e);
   if (err?.code !== "ERR_POSTGRES_SERVER_ERROR") {
     throw new Error(`expected ERR_POSTGRES_SERVER_ERROR, got ${err?.code ?? err}`);
   }

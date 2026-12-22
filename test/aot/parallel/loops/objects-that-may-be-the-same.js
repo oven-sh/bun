@@ -89,7 +89,12 @@ for (const pattern of ["abc", "aab", "aba", "abb", "aaa"]) {
 console.log(changesObjects([make(), make(), make()], 300));
 const same = make();
 console.log(changesObjects([same, same, make()], 300));
-console.log(pairs([1, 2, 3, 4].map(it => new Account(it)), 5));
+console.log(
+  pairs(
+    [1, 2, 3, 4].map(it => new Account(it)),
+    5,
+  ),
+);
 const twice = new Account(7);
 console.log(pairs([new Account(1), twice, new Account(3), twice], 5));
 const first = make();

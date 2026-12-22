@@ -1,6 +1,10 @@
 import { nextTurns } from "../host.ts";
 let kept: unknown;
-const texts: string[] = [0, 1].map(n => Buffer.from(("say " + String.fromCharCode(34) + "hi" + String.fromCharCode(34) + " to number " + n), "latin1").toString("latin1"));
+const texts: string[] = [0, 1].map(n =>
+  Buffer.from("say " + String.fromCharCode(34) + "hi" + String.fromCharCode(34) + " to number " + n, "latin1").toString(
+    "latin1",
+  ),
+);
 function bench(n: number): number {
   let s = 0;
   for (let i = 0; i < n; i++) {

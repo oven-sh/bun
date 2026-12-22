@@ -1,1 +1,1 @@
-module.exports = 'd.js'
+module.exports = "d.js";

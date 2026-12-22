@@ -1,4 +1,4 @@
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 const kit = { round: Math.floor };
 unseen(kit);
 function take(at, tools, quit) {
@@ -10,7 +10,8 @@ function take(at, tools, quit) {
   const [a, b] = pair;
   return a + ":" + b + ":" + work;
 }
-let x = "", y = "";
+let x = "",
+  y = "";
 for (let round = 0; round < 300; round++) {
   x = take(round, kit, false);
   y = take(round, kit, true);

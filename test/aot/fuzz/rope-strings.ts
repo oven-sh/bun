@@ -126,7 +126,7 @@ const textKinds: Text[] = [
   { name: "query", pieces: ["q=1&r", "=2&s=%", "41+b"], filler: "&t=1" },
   { name: "pattern", pieces: ["a+", "(b|c)", "*$"] },
   { name: "percent", pieces: ["%E4%B8", "%AD%2", "0x"], filler: "%41" },
-  { name: "markup", pieces: ["<a href=\"", "x&y\">", "'</a>"], filler: "&<" },
+  { name: "markup", pieces: ['<a href="', 'x&y">', "'</a>"], filler: "&<" },
 ];
 
 const makers: Record<string, string> = {
@@ -134,13 +134,18 @@ const makers: Record<string, string> = {
   "from-the-right": "let s = p[p.length - 1];\n  for (let i = p.length - 2; i >= 0; i--) s = p[i] + s;\n  return s;",
   "added-to": 'let s = "";\n  for (const piece of p) s += piece;\n  return s;',
   "in-halves": "return inHalves(p, 0, p.length);",
-  templates: 'let s = "";\n  for (let i = 0; i < p.length; i += 2) s = i + 1 < p.length ? `${s}${p[i]}${p[i + 1]}` : `${s}${p[i]}`;\n  return s;',
+  templates:
+    'let s = "";\n  for (let i = 0; i < p.length; i += 2) s = i + 1 < p.length ? `${s}${p[i]}${p[i + 1]}` : `${s}${p[i]}`;\n  return s;',
   concat: "return p[0].concat(...p.slice(1));",
   "slice-of-flat": 'const whole = flatTwin("<<" + p.join("") + ">>");\n  return whole.slice(2, whole.length - 2);',
-  "substring-of-flat": 'const whole = flatTwin("<" + p.join("") + ">");\n  return whole.substring(1, whole.length - 1);',
-  "slice-of-pieces": 'let s = "<<";\n  for (const piece of p) s += piece;\n  s += ">>";\n  return s.slice(2, s.length - 2);',
-  "slices-joined": 'const whole = flatTwin(p.join(""));\n  const middle = whole.length >> 1;\n  return whole.slice(0, middle) + whole.slice(middle);',
-  "pieces-of-pieces": "const middle = (p.length + 1) >> 1;\n  const left = inHalves(p, 0, middle);\n  return middle < p.length ? (left + inHalves(p, middle, p.length)) : left + p[0].slice(0, 0);",
+  "substring-of-flat":
+    'const whole = flatTwin("<" + p.join("") + ">");\n  return whole.substring(1, whole.length - 1);',
+  "slice-of-pieces":
+    'let s = "<<";\n  for (const piece of p) s += piece;\n  s += ">>";\n  return s.slice(2, s.length - 2);',
+  "slices-joined":
+    'const whole = flatTwin(p.join(""));\n  const middle = whole.length >> 1;\n  return whole.slice(0, middle) + whole.slice(middle);',
+  "pieces-of-pieces":
+    "const middle = (p.length + 1) >> 1;\n  const left = inHalves(p, 0, middle);\n  return middle < p.length ? (left + inHalves(p, middle, p.length)) : left + p[0].slice(0, 0);",
   flat: 'return flatTwin(p.join(""));',
 };
 
@@ -189,7 +194,11 @@ const uses: Use[] = [
   ["locale-compare", 's.localeCompare("alpha")', small],
   ["well-formed", "(s as any).isWellFormed()"],
   ["to-well-formed", "(s as any).toWellFormed()"],
-  ["for-of", "(() => {\n    let n = 0;\n    for (const c of s) n = (n * 7 + c.length + c.charCodeAt(0)) | 0;\n    return n;\n  })()", 200000],
+  [
+    "for-of",
+    "(() => {\n    let n = 0;\n    for (const c of s) n = (n * 7 + c.length + c.charCodeAt(0)) | 0;\n    return n;\n  })()",
+    200000,
+  ],
   ["spread", "[...s]", small],
   ["array-from", "Array.from(s, c => c.charCodeAt(0))", small],
   ["raw", "String.raw`<${s}>`"],
@@ -212,7 +221,11 @@ const uses: Use[] = [
   ["parse-int", "parseInt(s)"],
   ["parse-int-16", "parseInt(s, 16)"],
   ["parse-float", "parseFloat(s)"],
-  ["big-int", "(() => {\n    try {\n      return BigInt(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", small],
+  [
+    "big-int",
+    "(() => {\n    try {\n      return BigInt(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    small,
+  ],
   ["math-max", "Math.max(s as any, 1)", small],
   ["math-max-apply", "Math.max.apply(null, [s, s] as any)", small],
   ["math-min-spread", "Math.min(...([s, 7] as any[]))", small],
@@ -227,50 +240,90 @@ const uses: Use[] = [
   ["loosely-equal-number", "(s as any) == 42", small],
   ["loosely-equal-text", '(s as any) == "alpha"'],
   ["equal", 's === "alpha"'],
-  ["equal-twin", "s === flatTwin(s + \"\")"],
+  ["equal-twin", 's === flatTwin(s + "")'],
   ["equal-pieces", '(s + "x") === (s + "x")'],
   ["unequal-pieces", '(s + "x") !== (s + "y")'],
   ["less", 's < "b"'],
   ["less-pieces", '(s + "a") < (s + "b")'],
   ["less-number", "(s as any) < 100", small],
   ["object-is", 'Object.is(s, "42")'],
-  ["switch", '(() => {\n    switch (s) {\n      case "alpha":\n        return 1;\n      case "42":\n        return 2;\n      case "length":\n        return 3;\n      case "ab":\n        return 4;\n      default:\n        return 0;\n    }\n  })()'],
+  [
+    "switch",
+    '(() => {\n    switch (s) {\n      case "alpha":\n        return 1;\n      case "42":\n        return 2;\n      case "length":\n        return 3;\n      case "ab":\n        return 4;\n      default:\n        return 0;\n    }\n  })()',
+  ],
   ["truthy", "s ? 1 : 2"],
   ["typeof", "typeof s"],
   ["in", "s in table", small],
   ["read-by", "table[s]", small],
-  ["store-by", "(() => {\n    const o: Record<string, number> = { alpha: 1 };\n    o[s] = 5;\n    return Object.keys(o).length + \":\" + o[s];\n  })()", small],
-  ["delete-by", "(() => {\n    const o: Record<string, number> = { alpha: 1, beta: 2, 42: 3 };\n    delete o[s];\n    return Object.keys(o).join();\n  })()", small],
+  [
+    "store-by",
+    '(() => {\n    const o: Record<string, number> = { alpha: 1 };\n    o[s] = 5;\n    return Object.keys(o).length + ":" + o[s];\n  })()',
+    small,
+  ],
+  [
+    "delete-by",
+    "(() => {\n    const o: Record<string, number> = { alpha: 1, beta: 2, 42: 3 };\n    delete o[s];\n    return Object.keys(o).join();\n  })()",
+    small,
+  ],
   ["computed-key", "Object.keys({ [s]: 1, alpha: 2 })", small],
   ["has-own", "Object.hasOwn(table, s)", small],
   ["reflect-get", "Reflect.get(table, s)", small],
   ["element-by", "list[s as any]", small],
-  ["element-store-by", "(() => {\n    const a: number[] = [1, 2, 3];\n    a[s as any] = 9;\n    return a.length;\n  })()", small],
-  ["field-by", "(new Point(1, 2, \"p\") as any)[s]", small],
+  [
+    "element-store-by",
+    "(() => {\n    const a: number[] = [1, 2, 3];\n    a[s as any] = 9;\n    return a.length;\n  })()",
+    small,
+  ],
+  ["field-by", '(new Point(1, 2, "p") as any)[s]', small],
   ["text-by", "(hay as any)[s]", small],
   ["method-by", "typeof (hay as any)[s]", small],
   ["define-by", "Object.getOwnPropertyNames(Object.defineProperty({}, s, { value: 1 }))", small],
   ["map-get", "byText.get(s)"],
   ["map-has", "byText.has(s)"],
-  ["map-set", "new Map<string, number>([[\"alpha\", 1]]).set(s, 2).size"],
+  ["map-set", 'new Map<string, number>([["alpha", 1]]).set(s, 2).size'],
   ["set-has", "texts.has(s)"],
   ["set-add", 'new Set<string>(["alpha", "42"]).add(s).size'],
-  ["map-of-pieces", '(() => {\n    const m = new Map<string, number>();\n    m.set(s + "k", 1);\n    return m.get(s + "k");\n  })()'],
+  [
+    "map-of-pieces",
+    '(() => {\n    const m = new Map<string, number>();\n    m.set(s + "k", 1);\n    return m.get(s + "k");\n  })()',
+  ],
   ["group-by", "Object.keys((Object as any).groupBy([1, 2], () => s))", small],
   ["from-entries", "Object.fromEntries([[s, 1]])", small],
-  ["symbol-for", "Symbol.for(s) === Symbol.for(flatTwin(s + \"\"))", small],
+  ["symbol-for", 'Symbol.for(s) === Symbol.for(flatTwin(s + ""))', small],
   ["symbol", "Symbol(s)", small],
-  ["json-parse", "(() => {\n    try {\n      return JSON.parse(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", 200000],
+  [
+    "json-parse",
+    "(() => {\n    try {\n      return JSON.parse(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    200000,
+  ],
   ["json-stringify", "JSON.stringify(s)"],
   ["json-of-object", "JSON.stringify({ a: s, [s.slice(0, 5)]: [s] })"],
   ["json-indent", "JSON.stringify([1, [2]], null, s)", small],
-  ["encode-component", "(() => {\n    try {\n      return encodeURIComponent(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", 200000],
-  ["decode-component", "(() => {\n    try {\n      return decodeURIComponent(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", 200000],
-  ["encode-uri", "(() => {\n    try {\n      return encodeURI(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", 200000],
+  [
+    "encode-component",
+    "(() => {\n    try {\n      return encodeURIComponent(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    200000,
+  ],
+  [
+    "decode-component",
+    "(() => {\n    try {\n      return decodeURIComponent(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    200000,
+  ],
+  [
+    "encode-uri",
+    "(() => {\n    try {\n      return encodeURI(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    200000,
+  ],
   ["escape", "(globalThis as any).escape(s)", 200000],
   ["unescape", "(globalThis as any).unescape(s)", 200000],
-  ["btoa", "(() => {\n    try {\n      return btoa(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()"],
-  ["atob", "(() => {\n    try {\n      return atob(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()"],
+  [
+    "btoa",
+    "(() => {\n    try {\n      return btoa(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+  ],
+  [
+    "atob",
+    "(() => {\n    try {\n      return atob(s);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+  ],
   ["encoder", "new TextEncoder().encode(s)"],
   ["encode-into", "new TextEncoder().encodeInto(s, new Uint8Array(16)).written"],
   ["buffer-from", "Buffer.from(s)"],
@@ -284,17 +337,32 @@ const uses: Use[] = [
   ["buffer-index-of", "Buffer.from(hay).indexOf(s)", small],
   ["buffer-includes", "Buffer.from(hay).includes(s)", small],
   ["buffer-concat", "Buffer.concat([Buffer.from(s), Buffer.from(s)]).length"],
-  ["url", '(() => {\n    try {\n      return new URL(s, "http://host/base/").href;\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()', small],
+  [
+    "url",
+    '(() => {\n    try {\n      return new URL(s, "http://host/base/").href;\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()',
+    small,
+  ],
   ["url-parameters", "[...new URLSearchParams(s)].length", small],
-  ["url-parameter-value", '(() => {\n    const q = new URLSearchParams();\n    q.set("k", s);\n    return q.toString();\n  })()', small],
+  [
+    "url-parameter-value",
+    '(() => {\n    const q = new URLSearchParams();\n    q.set("k", s);\n    return q.toString();\n  })()',
+    small,
+  ],
   ["date-parse", "Date.parse(s)", small],
   ["date", "new Date(s)", small],
-  ["pattern-of", "(() => {\n    try {\n      return new RegExp(s).test(hay);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", small],
+  [
+    "pattern-of",
+    "(() => {\n    try {\n      return new RegExp(s).test(hay);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    small,
+  ],
   ["pattern-test", "/b.*a/.test(s)", 200000],
   ["pattern-exec", "/(a)(b)?/.exec(s)?.index", 200000],
-  ["pattern-sticky", "(() => {\n    const r = /[a-z ]/y;\n    let n = 0;\n    while (r.test(s) && n < 50) n++;\n    return n;\n  })()"],
+  [
+    "pattern-sticky",
+    "(() => {\n    const r = /[a-z ]/y;\n    let n = 0;\n    while (r.test(s) && n < 50) n++;\n    return n;\n  })()",
+  ],
   ["error", "new Error(s)"],
-  ["error-cause", "(new Error(\"e\", { cause: s }) as any).cause"],
+  ["error-cause", '(new Error("e", { cause: s }) as any).cause'],
   ["thrown", "(() => {\n    try {\n      throw s;\n    } catch (thrown) {\n      return thrown;\n    }\n  })()"],
   ["join-by", "[1, 2, 3].join(s)"],
   ["joined", "[s, s].join()"],
@@ -311,14 +379,14 @@ const uses: Use[] = [
   ["wrapper", "new String(s).length"],
   ["object-keys", "Object.keys(s).length", small],
   ["value-of", "Object(s).valueOf()"],
-  ["function-name", "Object.defineProperty(() => 1, \"name\", { value: s }).name"],
-  ["collator", "new Intl.Collator(\"en\").compare(s, \"alpha\")", small],
-  ["number-format", "new Intl.NumberFormat(\"en\").format(s as any)", small],
+  ["function-name", 'Object.defineProperty(() => 1, "name", { value: s }).name'],
+  ["collator", 'new Intl.Collator("en").compare(s, "alpha")', small],
+  ["number-format", 'new Intl.NumberFormat("en").format(s as any)', small],
   ["hash", "String(Bun.hash(s))"],
   ["escape-markup", "Bun.escapeHTML(s)"],
   ["width", "Bun.stringWidth(s)", 200000],
   ["inspect", "Bun.inspect(s).length", 200000],
-  ["deep-equals", "Bun.deepEquals({ a: s }, { a: flatTwin(s + \"\") })"],
+  ["deep-equals", 'Bun.deepEquals({ a: s }, { a: flatTwin(s + "") })'],
   ["sha", 'new Bun.CryptoHasher("sha1").update(s).digest("hex")'],
   ["node-hash", 'require("node:crypto").createHash("md5").update(s).digest("hex")'],
   ["path-join", 'require("node:path").join("/r", s, "z")', small],
@@ -328,7 +396,11 @@ const uses: Use[] = [
   ["query-parse", 'Object.keys(require("node:querystring").parse(s))', small],
   ["exists", 'require("node:fs").existsSync(s)', small],
   ["blob", "new Blob([s, s]).size"],
-  ["headers", '(() => {\n    try {\n      return new Headers({ a: s }).get("a");\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()', small],
+  [
+    "headers",
+    '(() => {\n    try {\n      return new Headers({ a: s }).get("a");\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()',
+    small,
+  ],
   ["list-max-apply", "listMax([s, s])", small],
   ["list-min-spread", "listMin([s, s])", small],
   ["list-reflect-apply", "Reflect.apply(Math.max, null, loose)", small],
@@ -347,30 +419,65 @@ const uses: Use[] = [
   ["list-max-call", "Math.max.call(null, loose[0], loose[1])", small],
   ["list-concat-apply", 'String.prototype.concat.apply("", many)'],
   ["list-index-of-apply", "String.prototype.indexOf.apply(hay, loose)"],
-  ["list-push-apply", "(() => {\n    const target: string[] = [];\n    Array.prototype.push.apply(target, many);\n    return target.length + target[1].length;\n  })()"],
+  [
+    "list-push-apply",
+    "(() => {\n    const target: string[] = [];\n    Array.prototype.push.apply(target, many);\n    return target.length + target[1].length;\n  })()",
+  ],
   ["list-join", 'many.join("")'],
   ["list-join-and-read", 'many.join("-").charCodeAt(1)'],
   ["list-sort", "many.sort().length"],
   ["list-includes", 'many.includes("alpha")'],
   ["list-index-of", "many.indexOf(hay)"],
-  ["list-last-index-of", "many.lastIndexOf(flatTwin(s + \"\"))"],
+  ["list-last-index-of", 'many.lastIndexOf(flatTwin(s + ""))'],
   ["list-set", "new Set(many).size"],
   ["list-to-string", "String(many).length"],
   ["list-array-of-numbers", "many.map(Number)", small],
   ["list-typed-array", "new Float64Array(loose)", small],
-  ["list-typed-array-set", "(() => {\n    const view = new Int32Array(4);\n    view.set(loose, 1);\n    return view;\n  })()", small],
+  [
+    "list-typed-array-set",
+    "(() => {\n    const view = new Int32Array(4);\n    view.set(loose, 1);\n    return view;\n  })()",
+    small,
+  ],
   ["list-typed-array-fill", "new Uint8Array(3).fill(loose[0])", small],
-  ["list-typed-array-store", "(() => {\n    const view = new Float32Array(2);\n    view[0] = loose[0];\n    return view;\n  })()", small],
-  ["list-data-view", "(() => {\n    const view = new DataView(new ArrayBuffer(8));\n    view.setFloat64(0, loose[0]);\n    return view.getFloat64(0);\n  })()", small],
-  ["list-array-length", "(() => {\n    try {\n      const a: number[] = [1, 2, 3];\n      a.length = loose[0];\n      return a.length;\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", small],
+  [
+    "list-typed-array-store",
+    "(() => {\n    const view = new Float32Array(2);\n    view[0] = loose[0];\n    return view;\n  })()",
+    small,
+  ],
+  [
+    "list-data-view",
+    "(() => {\n    const view = new DataView(new ArrayBuffer(8));\n    view.setFloat64(0, loose[0]);\n    return view.getFloat64(0);\n  })()",
+    small,
+  ],
+  [
+    "list-array-length",
+    "(() => {\n    try {\n      const a: number[] = [1, 2, 3];\n      a.length = loose[0];\n      return a.length;\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    small,
+  ],
   ["list-slice-by", "list.slice(loose[0], loose[1]).length", small],
   ["list-at-by", "list.at(loose[0])", small],
   ["list-char-at-by", "hay.charAt(loose[0])", small],
-  ["list-repeat-by", "(() => {\n    try {\n      return \"ab\".repeat(loose[0]).length;\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", small],
-  ["list-to-string-radix", "(() => {\n    try {\n      return (255).toString(loose[0]);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", small],
-  ["list-to-fixed-by", "(() => {\n    try {\n      return (1.5).toFixed(loose[0]);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()", small],
+  [
+    "list-repeat-by",
+    '(() => {\n    try {\n      return "ab".repeat(loose[0]).length;\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()',
+    small,
+  ],
+  [
+    "list-to-string-radix",
+    "(() => {\n    try {\n      return (255).toString(loose[0]);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    small,
+  ],
+  [
+    "list-to-fixed-by",
+    "(() => {\n    try {\n      return (1.5).toFixed(loose[0]);\n    } catch (error) {\n      return (error as Error).name;\n    }\n  })()",
+    small,
+  ],
   ["list-set-timeout-by", "(() => {\n    clearTimeout(setTimeout(() => {}, loose[0]));\n    return 1;\n  })()", small],
-  ["environment", "(() => {\n    const e = require(\"node:process\").env;\n    e.PIECES = s;\n    const back = e.PIECES;\n    delete e.PIECES;\n    return back;\n  })()", small],
+  [
+    "environment",
+    '(() => {\n    const e = require("node:process").env;\n    e.PIECES = s;\n    const back = e.PIECES;\n    delete e.PIECES;\n    return back;\n  })()',
+    small,
+  ],
 ];
 
 // The context of the use. `USE` is the expression; `s` is in scope.
@@ -418,7 +525,9 @@ const arounds: Record<string, { isAsync?: boolean; body: string }> = {
   const behind = before + holder.text;
   return show(answer) + behind.length + behind.charCodeAt(behind.length - 1);`,
   },
-  "twice-in-a-row": { body: "const first = show(USE);\n  const second = show(USE);\n  return first === second ? first : first + \" then \" + second;" },
+  "twice-in-a-row": {
+    body: 'const first = show(USE);\n  const second = show(USE);\n  return first === second ? first : first + " then " + second;',
+  },
   "in-a-loop": {
     body: `let all = "";
   for (let i = 0; i < 3; i++) {
@@ -472,10 +581,13 @@ const arounds: Record<string, { isAsync?: boolean; body: string }> = {
 const homes: Record<string, { before: string; read: string }> = {
   argument: { before: "", read: "text" },
   field: { before: "const home = new Holder(text, round);", read: "home.text" },
-  element: { before: "const home: string[] = [\"\", text];", read: "home[1]" },
+  element: { before: 'const home: string[] = ["", text];', read: "home[1]" },
   map: { before: "const home = new Map<number, string>([[round, text]]);", read: "home.get(round)!" },
   closure: { before: "const home = ((held: string) => () => held)(text);", read: "home()" },
-  "optional-field": { before: "const home: { text?: string } = round >= 0 ? { text } : {};", read: "(home.text ?? \"\")" },
+  "optional-field": {
+    before: "const home: { text?: string } = round >= 0 ? { text } : {};",
+    read: '(home.text ?? "")',
+  },
 };
 
 const joints: [string, string][] = [
@@ -484,7 +596,7 @@ const joints: [string, string][] = [
   ["plus-one", 'full + "a"'],
   ["one-plus", '"a" + full'],
   ["plus-number", "full + 7"],
-  ["just-fits", 'long + half + half.length'],
+  ["just-fits", "long + half + half.length"],
   ["added-to", "(() => {\n      let s = long;\n      s += long;\n      return s;\n    })()"],
   ["template", "`${long}${long}`"],
   ["template-of-three", "`${half}${long}${half}`"],
@@ -497,10 +609,24 @@ const joints: [string, string][] = [
   ["pad-start", '"x".padStart(4294967295, long)'],
 ];
 
-export type Point = { text: string; maker: string; use: string; around: string; home: string; size: number; rounds: number };
+export type Point = {
+  text: string;
+  maker: string;
+  use: string;
+  around: string;
+  home: string;
+  size: number;
+  rounds: number;
+};
 /** What another source adds to the factories, the uses and their contexts, and the declarations these need. */
 export type More = { prelude: string; makers: typeof makers; uses: Use[]; arounds: typeof arounds };
-export const dimensions = { texts: textKinds.map(kind => kind.name), makers: Object.keys(makers), uses: uses.map(([name]) => name), arounds: Object.keys(arounds), homes: Object.keys(homes) };
+export const dimensions = {
+  texts: textKinds.map(kind => kind.name),
+  makers: Object.keys(makers),
+  uses: uses.map(([name]) => name),
+  arounds: Object.keys(arounds),
+  homes: Object.keys(homes),
+};
 
 /** One use of one string, as functions whose names end in `id`, and the statement that runs them. */
 function sceneOf(id: number, point: Point, more?: More): { text: string; call: string } {
@@ -539,7 +665,13 @@ const ending = `console.log("wrong: " + [...wrong].sort().join(" ~ "));\nconsole
 /** A program of exactly these points, for enumerating the whole table. */
 export function programOf(points: Point[], more?: More): string {
   const scenes = points.map((point, at) => sceneOf(at + 1, point, more));
-  return [prelude, more?.prelude ?? "", ...scenes.map(scene => scene.text), scenes.map(scene => scene.call).join("\n"), ending].join("\n");
+  return [
+    prelude,
+    more?.prelude ?? "",
+    ...scenes.map(scene => scene.text),
+    scenes.map(scene => scene.call).join("\n"),
+    ending,
+  ].join("\n");
 }
 
 export function generate(random: Random): string {
@@ -578,7 +710,16 @@ ${chosen
       continue;
     }
     const kind = random.pick(textKinds);
-    const size = kind.filler ? random.weighted([[5, 0], [3, 60], [3, 1500], [3, 40000], [4, 600000], [2, 3000000]] as const) : 0;
+    const size = kind.filler
+      ? random.weighted([
+          [5, 0],
+          [3, 60],
+          [3, 1500],
+          [3, 40000],
+          [4, 600000],
+          [2, 3000000],
+        ] as const)
+      : 0;
     const point: Point = {
       text: kind.name,
       maker: random.weighted(Object.keys(makers).map(name => [name === "flat" ? 1 : 4, name] as const)),

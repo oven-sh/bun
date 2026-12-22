@@ -38,14 +38,20 @@ async function rejections() {
   ticks("r", 8);
   nothing()
     .then(() => Promise.reject(new Error("one")))
-    .then(() => log("no"), error => (log("caught " + error.message), nothing()))
+    .then(
+      () => log("no"),
+      error => (log("caught " + error.message), nothing()),
+    )
     .then(() => {
       throw new Error("two");
     })
     .catch(error => (log("caught " + error.message), Promise.reject(new Error("three"))))
     .finally(() => (log("finally"), nothing()))
     .catch(error => log("caught " + error.message));
-  nothing().catch(() => log("no")).catch(() => log("no")).then(() => log("past two handlers"));
+  nothing()
+    .catch(() => log("no"))
+    .catch(() => log("no"))
+    .then(() => log("past two handlers"));
   const self = immediate().then(() => self);
   self.catch(error => log(error.constructor.name));
   await settle();
@@ -60,21 +66,41 @@ async function otherPromises() {
   };
   const extra = Object.assign(Promise.resolve("extra"), { kept: 1 });
   ticks("o", 10);
-  nothing().then(() => Mine.resolve("mine")).then(log);
-  nothing().then(() => own).then(log);
-  nothing().then(() => extra).then(log);
-  nothing().then(() => Object.freeze(Promise.resolve("frozen"))).then(log);
-  nothing().then(() => ({ then: resolve => (log("thenable"), resolve("from thenable")) })).then(log);
-  nothing().then(() => Promise.all([nothing(), pending("all"), 1])).then(list => log(list.join()));
-  nothing().then(() => Promise.race([pending("slow"), immediate().then(() => "race")])).then(log);
-  nothing().then(() => Promise.allSettled([Promise.reject(1), pending(2)])).then(list => log(list.map(entry => entry.status).join()));
-  nothing().then(() => Promise.any([Promise.reject(1), pending("any")])).then(log);
+  nothing()
+    .then(() => Mine.resolve("mine"))
+    .then(log);
+  nothing()
+    .then(() => own)
+    .then(log);
+  nothing()
+    .then(() => extra)
+    .then(log);
+  nothing()
+    .then(() => Object.freeze(Promise.resolve("frozen")))
+    .then(log);
+  nothing()
+    .then(() => ({ then: resolve => (log("thenable"), resolve("from thenable")) }))
+    .then(log);
+  nothing()
+    .then(() => Promise.all([nothing(), pending("all"), 1]))
+    .then(list => log(list.join()));
+  nothing()
+    .then(() => Promise.race([pending("slow"), immediate().then(() => "race")]))
+    .then(log);
+  nothing()
+    .then(() => Promise.allSettled([Promise.reject(1), pending(2)]))
+    .then(list => log(list.map(entry => entry.status).join()));
+  nothing()
+    .then(() => Promise.any([Promise.reject(1), pending("any")]))
+    .then(log);
   (async () => {
     log(await nothing().then(() => pending("awaited")));
   })();
   (async function* () {
     yield* [nothing().then(() => "yielded")];
-  })().next().then(step => log(step.value));
+  })()
+    .next()
+    .then(step => log(step.value));
   await settle();
 }
 
@@ -85,11 +111,15 @@ async function contexts() {
       nothing()
         .then(() => (log(name + store.getStore()), nothing()))
         .then(() => (log(name + store.getStore()), pending(1)))
-        .then(() => (log(name + store.getStore()), store.run("inner", () => nothing().then(() => log(store.getStore())))))
+        .then(
+          () => (log(name + store.getStore()), store.run("inner", () => nothing().then(() => log(store.getStore())))),
+        )
         .then(() => log(name + store.getStore()));
     });
   }
-  nothing().then(() => nothing()).then(() => log(String(store.getStore())));
+  nothing()
+    .then(() => nothing())
+    .then(() => log(String(store.getStore())));
   await settle();
 }
 

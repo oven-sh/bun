@@ -65,7 +65,7 @@ export function withFourCallers(path: string, text: string): string | undefined 
     isPrologue &&= ts.isExpressionStatement(statement) && ts.isStringLiteral(statement.expression);
     if (isPrologue || isDeclaration(statement) || awaits(statement)) keep(statement);
   }
-  for (let grew = true; grew; ) {
+  for (let grew = true; grew;) {
     grew = false;
     for (const statement of source.statements) {
       if (stays.has(statement) || !ts.isVariableStatement(statement)) continue;

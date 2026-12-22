@@ -22,7 +22,9 @@ Object.setPrototypeOf(
 const server = http.createServer({}, (req, res) => {
   const events = [];
   for (const name of ["data", "end", "close", "error", "aborted"]) req.on(name, () => events.push(name));
-  res.on("close", () => setImmediate(() => say("  request:", events.join(" "), "| destroyed", req.destroyed, "| complete", req.complete)));
+  res.on("close", () =>
+    setImmediate(() => say("  request:", events.join(" "), "| destroyed", req.destroyed, "| complete", req.complete)),
+  );
   if (req.url === "/unread") res.end("ok");
   else req.on("end", () => res.end("ok"));
 });
@@ -41,7 +43,13 @@ function send(path, method, text) {
     request.end(text);
   });
 }
-for (const [path, method, text] of [["/read", "GET"], ["/unread", "GET"], ["/read", "POST", "x".repeat(300)], ["/unread", "POST", "x".repeat(300)], ["/read", "GET"]]) {
+for (const [path, method, text] of [
+  ["/read", "GET"],
+  ["/unread", "GET"],
+  ["/read", "POST", "x".repeat(300)],
+  ["/unread", "POST", "x".repeat(300)],
+  ["/read", "GET"],
+]) {
   asked = 0;
   say(method, path);
   await send(path, method, text);

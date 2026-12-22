@@ -49,7 +49,7 @@ await subscriber.connect();
 
 let counter = 0;
 await subscriber.subscribe(CHANNEL, () => {
-  if ((counter++) === 1) {
+  if (counter++ === 1) {
     throw new Error("Intentional callback error");
   }
 

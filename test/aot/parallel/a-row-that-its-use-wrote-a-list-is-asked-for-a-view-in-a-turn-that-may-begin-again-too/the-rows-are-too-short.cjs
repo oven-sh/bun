@@ -12,8 +12,18 @@ function fill(grid, side, weight) {
   }
   return sum;
 }
-const data = JSON.parse("[" + Array.from({ length: 6 }, (_, i) => "[" + Array.from({ length: 6 }, (_, j) => (i * 6 + j) / 4).join() + "]").join() + "]");
-const make = turn => data.map((row, i) => turn & 1 ? Float64Array.from(row.slice(0, 3)) : row.slice(0, 3));
+const data = JSON.parse(
+  "[" +
+    Array.from(
+      { length: 6 },
+      (_, i) => "[" + Array.from({ length: 6 }, (_, j) => (i * 6 + j) / 4).join() + "]",
+    ).join() +
+    "]",
+);
+const make = turn => data.map((row, i) => (turn & 1 ? Float64Array.from(row.slice(0, 3)) : row.slice(0, 3)));
 const said = [];
-for (let turn = 0; turn < 5; turn++) { const grid = make(turn); said.push(fill(grid, 6, turn + 0.25) + ":" + Array.from(grid[1] ?? []).join("+")); }
+for (let turn = 0; turn < 5; turn++) {
+  const grid = make(turn);
+  said.push(fill(grid, 6, turn + 0.25) + ":" + Array.from(grid[1] ?? []).join("+"));
+}
 console.log(said.join(" | "));

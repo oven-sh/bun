@@ -1,8 +1,16 @@
 const kept: Array<() => number> = [];
-function down(n: number, f: (n: number) => void): void { if (n > 0) { f(n); down(n - 1, f); f(-n); } }
+function down(n: number, f: (n: number) => void): void {
+  if (n > 0) {
+    f(n);
+    down(n - 1, f);
+    f(-n);
+  }
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
-  down(3, n => { held += n * 2; });
+  down(3, n => {
+    held += n * 2;
+  });
   if (keep) kept.push(() => start);
   return held;
 }

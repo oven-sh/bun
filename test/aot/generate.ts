@@ -140,10 +140,13 @@ export function packedFiles(topic: string): Record<string, string> {
   const pieces = new Map<string, string>();
   const files: Record<string, string> = {};
   const expanded = (body: string, given: string[] = []): string =>
-    (given.length ? body.replace(/«(\d)»/g, (_, n) => given[n - 1]) : body).replace(/^\/\/\/\/= ([^\n]*)\n/gm, (_, use) => {
-      const [name, ...passed] = use.split("\t");
-      return expanded(pieces.get(name)!, passed);
-    });
+    (given.length ? body.replace(/«(\d)»/g, (_, n) => given[n - 1]) : body).replace(
+      /^\/\/\/\/= ([^\n]*)\n/gm,
+      (_, use) => {
+        const [name, ...passed] = use.split("\t");
+        return expanded(pieces.get(name)!, passed);
+      },
+    );
   for (const pack of packsOf(topic)) {
     const text = readFileSync(resolve(import.meta.dir, "programs", topic, pack), "utf8").replaceAll("\r\n", "\n");
     const marks = [...text.matchAll(/^\/\/\/\/([ !:]) ?([^\n]*)\n/gm)];
@@ -203,8 +206,8 @@ export const generators: Record<string, () => Generator> = {
   "classes": () => require("./generate/classes"),
   "classes-and-closures": () => ({
     programs: () =>
-      ["classes-and-closures", "closures-made-at-the-first-read", "definitions-made-at-the-first-use"].flatMap(
-        part => (require(`./generate/${part}`) as Generator).programs(),
+      ["classes-and-closures", "closures-made-at-the-first-read", "definitions-made-at-the-first-use"].flatMap(part =>
+        (require(`./generate/${part}`) as Generator).programs(),
       ),
   }),
   "classes-below-built-in-classes": () => require("./generate/classes-below-built-in-classes"),
@@ -222,8 +225,8 @@ export const generators: Record<string, () => Generator> = {
   "impostors": () => require("./generate/impostors"),
   "impostors-typed": () => ({
     programs: () =>
-      ["impostors-typed", "strangers-by-roads-that-are-no-calls"].flatMap(
-        part => (require(`./generate/${part}`) as Generator).programs(),
+      ["impostors-typed", "strangers-by-roads-that-are-no-calls"].flatMap(part =>
+        (require(`./generate/${part}`) as Generator).programs(),
       ),
   }),
   "initializers-run-at-the-first-read": () => require("./generate/initializers-run-at-the-first-read"),
@@ -232,9 +235,7 @@ export const generators: Record<string, () => Generator> = {
   "kept-attacks": () => require("./generate/kept-attacks"),
   "language": () => ({
     programs: () =>
-      ["language", "planned-ahead-of-loops"].flatMap(
-        part => (require(`./generate/${part}`) as Generator).programs(),
-      ),
+      ["language", "planned-ahead-of-loops"].flatMap(part => (require(`./generate/${part}`) as Generator).programs()),
   }),
   "lists-changed-behind-their-test": () => require("./generate/lists-changed-behind-their-test"),
   "method-table": () => require("./generate/method-table"),

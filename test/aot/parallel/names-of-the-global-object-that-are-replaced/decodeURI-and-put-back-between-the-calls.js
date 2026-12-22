@@ -6,7 +6,13 @@ function mark(holder, name) {
   holder[name] = () => "mine";
 }
 function change() {
-  if (kept === undefined) { kept = globalThis.decodeURI; globalThis.decodeURI = () => "mine"; } else { globalThis.decodeURI = kept; kept = undefined; }
+  if (kept === undefined) {
+    kept = globalThis.decodeURI;
+    globalThis.decodeURI = () => "mine";
+  } else {
+    globalThis.decodeURI = kept;
+    kept = undefined;
+  }
 }
 const handlers = {
   asked(value) {

@@ -21,7 +21,12 @@ for (const takes of [false, true]) {
         return true;
       }
     }
-    const pool = new Pool({ autoDestroy: false, read() { this.push(null); } });
+    const pool = new Pool({
+      autoDestroy: false,
+      read() {
+        this.push(null);
+      },
+    });
     pool.resume();
     await settle();
     asks = 0;
@@ -35,7 +40,12 @@ for (const takes of [false, true]) {
         return true;
       }
     }
-    const sink = new Sink({ autoDestroy: false, write(chunk, encoding, done) { done(); } });
+    const sink = new Sink({
+      autoDestroy: false,
+      write(chunk, encoding, done) {
+        done();
+      },
+    });
     sink.end();
     await settle();
     asks = 0;
@@ -56,7 +66,12 @@ for (const takes of [false, true]) {
         return null;
       }
     }
-    const hose = new Hose({ read() {}, write(chunk, encoding, done) { done(); } });
+    const hose = new Hose({
+      read() {},
+      write(chunk, encoding, done) {
+        done();
+      },
+    });
     hose.destroy();
     await settle();
     armed = takes;
@@ -64,7 +79,12 @@ for (const takes of [false, true]) {
   }
   {
     let armed = false;
-    const ended = new Readable({ autoDestroy: false, read() { this.push(null); } });
+    const ended = new Readable({
+      autoDestroy: false,
+      read() {
+        this.push(null);
+      },
+    });
     ended.resume();
     await settle();
     class Pool extends Readable {

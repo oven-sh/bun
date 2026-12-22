@@ -46,14 +46,24 @@ for (let k = 0; k < 4; k++) {
     each(holder, (node, index) => {
       seen += node + ":" + index + " ";
       if (k === 1 && index === 1 && holder.nodes.length < 6) insert(holder, 0, "n" + k);
-      if (k === 2 && index === 0) each(holder, inner => { seen += "(" + inner + ")"; });
+      if (k === 2 && index === 0)
+        each(holder, inner => {
+          seen += "(" + inner + ")";
+        });
       return !(k === 3 && index === 2);
     });
     console.log(seen, holder.last, JSON.stringify(holder.slots), Object.keys(holder.slots).length);
   }
-  const cache = holders[0].cache ??= open(JSON.parse('{ "kind": "cache" }'));
+  const cache = (holders[0].cache ??= open(JSON.parse('{ "kind": "cache" }')));
   const make = key => String(key) + "!" + k;
-  console.log(answer(cache, "a", make), answer(cache, "toString", make) === Object.prototype.toString, answer(cache, 7, make), answer(cache, -1, make), answer(cache, 4e9, make), answer(cache, k + 0.5, make));
+  console.log(
+    answer(cache, "a", make),
+    answer(cache, "toString", make) === Object.prototype.toString,
+    answer(cache, 7, make),
+    answer(cache, -1, make),
+    answer(cache, 4e9, make),
+    answer(cache, k + 0.5, make),
+  );
   console.log(JSON.stringify(cache.kept), Object.keys(cache.kept).join(), named(holders[1], k));
 }
 const odd = JSON.parse('{ "nodes": [1] }');

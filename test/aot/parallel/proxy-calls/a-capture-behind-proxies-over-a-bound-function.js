@@ -1,4 +1,4 @@
-const adds = (base) => (x) => base + x;
+const adds = base => x => base + x;
 
 function behindProxies(target) {
   let chain = target;

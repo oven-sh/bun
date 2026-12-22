@@ -6,7 +6,11 @@ const numbers = [
 const show = number => (Object.is(number, -0) ? "-0" : String(number));
 
 // An end of a range: the sign it is told by, where it lies, and the way that leads out of the range there. An end that nobody gives is none.
-const ends = (least, most) => [[">=", least, -1], ["<=", most, 1]].filter(([, place]) => place !== undefined);
+const ends = (least, most) =>
+  [
+    [">=", least, -1],
+    ["<=", most, 1],
+  ].filter(([, place]) => place !== undefined);
 const words = row => row.map(([sign, place]) => `${sign} ${place}`).join(" && ");
 const outside = (number, row) => row.some(([, place, way]) => (number - place) * way > 0);
 const ranged = (number, row, left = outside(number, row)) => (left ? words(row) : "inside");
@@ -25,7 +29,8 @@ module.exports = {
       return known ? said[2] : `${error.name} ${error.code} ${error.message}`;
     }
   },
-  validateInteger: (number, least = Number.MIN_SAFE_INTEGER, most = Number.MAX_SAFE_INTEGER) => whole(number, least, most),
+  validateInteger: (number, least = Number.MIN_SAFE_INTEGER, most = Number.MAX_SAFE_INTEGER) =>
+    whole(number, least, most),
   validateInt32: (number, least = -(2 ** 31), most = 2 ** 31 - 1) => whole(number, least, most),
   validateUint32: (number, positive) => whole(number, positive ? 1 : 0, 2 ** 32 - 1),
   // What is no number at all lies outside of every range that has an end.

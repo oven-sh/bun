@@ -20,7 +20,12 @@ const turn = () => new Promise(resolve => setImmediate(resolve));
     },
   });
   const got = [];
-  const loop = (async () => { for await (const chunk of req) { got.push(String(chunk)); if (got.length === 2) break; } })().catch(error => got.push("failed " + (error.code ?? error.message)));
+  const loop = (async () => {
+    for await (const chunk of req) {
+      got.push(String(chunk));
+      if (got.length === 2) break;
+    }
+  })().catch(error => got.push("failed " + (error.code ?? error.message)));
   await turn();
   req._readableState = own;
   req.push("from its own state");
@@ -38,7 +43,9 @@ const turn = () => new Promise(resolve => setImmediate(resolve));
   const req = new Mine(new net.Socket());
   req.push("never seen");
   const got = [];
-  const loop = (async () => { for await (const chunk of req) got.push(String(chunk)); })().catch(error => got.push("failed " + (error.code ?? error.message)));
+  const loop = (async () => {
+    for await (const chunk of req) got.push(String(chunk));
+  })().catch(error => got.push("failed " + (error.code ?? error.message)));
   await Promise.race([loop, new Promise(resolve => setTimeout(resolve, 300))]);
   console.log("an heir that says it is destroyed |", got.join(" | ") || "nothing");
 }

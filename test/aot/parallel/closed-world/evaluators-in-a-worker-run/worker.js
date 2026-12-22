@@ -7,9 +7,16 @@ function attempt(label, action) {
     return label + ": " + action();
   } catch (error) {
     const message = String(error.message);
-    return label + ": " + (message.includes("the compiler couldn't tell at build time") ? "refused: " + message : error.name);
+    return (
+      label + ": " + (message.includes("the compiler couldn't tell at build time") ? "refused: " + message : error.name)
+    );
   }
 }
 const text = decoded("1 + 1");
 const realm = unknown(globalThis);
-postMessage([attempt("eval in a worker", () => realm[decoded("eval")](text)), attempt("Function in a worker", () => realm[decoded("Function")]("return " + text)())].join("\n"));
+postMessage(
+  [
+    attempt("eval in a worker", () => realm[decoded("eval")](text)),
+    attempt("Function in a worker", () => realm[decoded("Function")]("return " + text)()),
+  ].join("\n"),
+);

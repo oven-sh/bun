@@ -12,5 +12,6 @@ function walk(step, n) {
 }
 const strangers = [undefined, null, 5, { call: 1 }, "text"];
 let total = 0;
-for (let i = 0; i < 400; i++) total = mix(total, i % 7 === 3 ? walk(strangers[i % 5], 0) : walk(picker([i, 1, 2, 3]), 24));
+for (let i = 0; i < 400; i++)
+  total = mix(total, i % 7 === 3 ? walk(strangers[i % 5], 0) : walk(picker([i, 1, 2, 3]), 24));
 console.log(total);

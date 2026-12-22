@@ -1,6 +1,19 @@
-class Box { constructor(v) { this.size = v; this.lid = 1; } }
-class Bag { constructor(v) { this.weight = v; } }
-class Jar { constructor(v) { this.volume = v; } }
+class Box {
+  constructor(v) {
+    this.size = v;
+    this.lid = 1;
+  }
+}
+class Bag {
+  constructor(v) {
+    this.weight = v;
+  }
+}
+class Jar {
+  constructor(v) {
+    this.volume = v;
+  }
+}
 function describe(x) {
   let s = "";
   s += x.size;

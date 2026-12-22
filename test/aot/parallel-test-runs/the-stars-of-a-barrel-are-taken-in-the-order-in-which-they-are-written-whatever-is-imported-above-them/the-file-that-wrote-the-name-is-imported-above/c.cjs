@@ -1,1 +1,2 @@
-exports.y = 1; exports.z = 2;
+exports.y = 1;
+exports.z = 2;

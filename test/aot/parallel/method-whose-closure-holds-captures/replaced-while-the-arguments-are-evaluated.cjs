@@ -6,11 +6,13 @@ class Held {
     return this.#n;
   }
 }
-function other(value) { return "other " + value; }
+function other(value) {
+  return "other " + value;
+}
 const said = [];
 for (let i = 0; i < 5; i++) {
   const held = new Held();
   globalThis.kept = held;
-  said.push(held.set(i === 2 ? (Held.prototype.set = other, i) : i));
+  said.push(held.set(i === 2 ? ((Held.prototype.set = other), i) : i));
 }
 console.log(said.join(" | "));

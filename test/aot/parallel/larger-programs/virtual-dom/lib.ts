@@ -2,27 +2,32 @@
 export type Key = string | number | null;
 export type Child = VNode | string | number | boolean | null | undefined | readonly Child[];
 export type Props = Record<string, unknown> & {
-  key?: Key
+  key?: Key;
 };
 export interface VNode {
   readonly type: string | Component<any>;
   readonly props: Props;
   readonly children: readonly VNode[];
   readonly key: Key;
-  readonly text?: string
+  readonly text?: string;
 }
 export type Component<P> = ((props: P & { children?: readonly VNode[] }) => Child) & {
-  label?: string
+  label?: string;
 };
-export const TEXT = "#text", FRAGMENT = "#fragment";
-export function h<P extends object>(type: string | Component<P>, props: (P & { key?: Key }) | null,
-  ...children: Child[]): VNode {
-  const {
-    key = null, ...rest
-} = (props ?? {}) as Props;
+export const TEXT = "#text",
+  FRAGMENT = "#fragment";
+export function h<P extends object>(
+  type: string | Component<P>,
+  props: (P & { key?: Key }) | null,
+  ...children: Child[]
+): VNode {
+  const { key = null, ...rest } = (props ?? {}) as Props;
   return {
-    type, props: rest, key: key as Key, children: flat(children)
-};
+    type,
+    props: rest,
+    key: key as Key,
+    children: flat(children),
+  };
 }
 export function flat(children: readonly Child[], out: VNode[] = []): VNode[] {
   for (const c of children) {
@@ -31,9 +36,11 @@ export function flat(children: readonly Child[], out: VNode[] = []): VNode[] {
     else if (typeof c === "object") out.push(c as VNode);
     else {
       const last = out.at(-1);
-      if (last?.type === TEXT && last.key === null) out[out.length - 1] = {
-        ...last, text: last.text! + c
-    };
+      if (last?.type === TEXT && last.key === null)
+        out[out.length - 1] = {
+          ...last,
+          text: last.text! + c,
+        };
       else out.push({ type: TEXT, props: {}, key: null, children: [], text: String(c) });
     }
   }
@@ -44,7 +51,7 @@ export interface DomEvent {
   readonly target: DomNode;
   stopped: boolean;
   detail: unknown;
-  path: string[]
+  path: string[];
 }
 export class DomNode {
   static made = 0;
@@ -55,8 +62,7 @@ export class DomNode {
   readonly attributes = new Map<string, string>();
   readonly listeners = new Map<string, (e: DomEvent) => void>();
   text = "";
-  constructor(readonly tag: string) {
-  }
+  constructor(readonly tag: string) {}
   insert(node: DomNode, at: number) {
     if (node.parent) {
       const was = node.parent.children.indexOf(node);
@@ -73,12 +79,13 @@ export class DomNode {
     this.parent = null;
   }
   get html(): string {
-    if (this.tag === TEXT) return this.text.replace(/[&<>]/g, c => ({ "&": "&amp;",
-      "<": "&lt;", ">": "&gt;" })[c]!);
+    if (this.tag === TEXT) return this.text.replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]!);
     const inner = this.children.map(c => c.html).join("");
     if (this.tag === FRAGMENT) return inner;
-    const attrs = [...this.attributes].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k,
-      v]) => (v === "" ? " " + k : ` ${k}="${v}"`)).join("");
+    const attrs = [...this.attributes]
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .map(([k, v]) => (v === "" ? " " + k : ` ${k}="${v}"`))
+      .join("");
     return `<${this.tag}${attrs}>${inner}</${this.tag}>`;
   }
   *find(test: (n: DomNode) => boolean): Generator<DomNode> {
@@ -87,8 +94,12 @@ export class DomNode {
   }
   fire(name: string, detail: unknown = null): DomEvent {
     const e: DomEvent = {
-      name, target: this, stopped: false, detail, path: []
-  };
+      name,
+      target: this,
+      stopped: false,
+      detail,
+      path: [],
+    };
     for (let at: DomNode | null = this; at && !e.stopped; at = at.parent) {
       e.path.push(at.tag);
       at.listeners.get(name)?.(e);
@@ -96,29 +107,37 @@ export class DomNode {
     return e;
   }
 }
-export type HookSlot = {
-  kind: "state";
-  value: any;
-  set: (v: any) => void
-} | {
-  kind: "memo";
-  value: any;
-  deps: readonly unknown[]
-} | {
-  kind: "effect";
-  deps: readonly unknown[] | null;
-  run: (() => void | (() => void)) | null;
-  cleanup: void | (() => void)
-} | {
-  kind: "ref";
-  current: any
-};
+export type HookSlot =
+  | {
+      kind: "state";
+      value: any;
+      set: (v: any) => void;
+    }
+  | {
+      kind: "memo";
+      value: any;
+      deps: readonly unknown[];
+    }
+  | {
+      kind: "effect";
+      deps: readonly unknown[] | null;
+      run: (() => void | (() => void)) | null;
+      cleanup: void | (() => void);
+    }
+  | {
+      kind: "ref";
+      current: any;
+    };
 export class Instance {
   readonly hooks: HookSlot[] = [];
   renders = 0;
   vnode: VNode;
   rendered: Mounted[] = [];
-  constructor(vnode: VNode, readonly root: Root, readonly depth: number) {
+  constructor(
+    vnode: VNode,
+    readonly root: Root,
+    readonly depth: number,
+  ) {
     this.vnode = vnode;
   }
   get label() {
@@ -130,17 +149,19 @@ export interface Mounted {
   vnode: VNode;
   dom: DomNode | null;
   instance: Instance | null;
-  children: Mounted[]
+  children: Mounted[];
 }
 export namespace Hooks {
-  let current: Instance | null = null, at = 0;
+  let current: Instance | null = null,
+    at = 0;
   export function within<T>(instance: Instance, work: () => T): T {
-    const was = current, wasAt = at;
+    const was = current,
+      wasAt = at;
     current = instance;
     at = 0;
     try {
       return work();
-  } finally {
+    } finally {
       if (instance.renders > 0 && at !== instance.hooks.length) {
         current = was;
         at = wasAt;
@@ -156,32 +177,35 @@ export namespace Hooks {
     if (i >= current.hooks.length) current.hooks.push(make(current));
     return current.hooks[i] as S;
   }
-  const same = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length &&
-    a.every((x, i) => Object.is(x, b[i]));
+  const same = (a: readonly unknown[], b: readonly unknown[]) =>
+    a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
   export function useState<T>(initial: T | (() => T)): [T, (v: T | ((old: T) => T)) => void] {
-    const s = slot<HookSlot & {
-      kind: "state"
-    }
+    const s = slot<
+      HookSlot & {
+        kind: "state";
+      }
     >(instance => {
       const made: HookSlot & {
-        kind: "state"
-    } = {
-        kind: "state", value: typeof initial === "function" ? (initial as () => T)() : initial,
-          set: v => {
+        kind: "state";
+      } = {
+        kind: "state",
+        value: typeof initial === "function" ? (initial as () => T)() : initial,
+        set: v => {
           const next = typeof v === "function" ? v(made.value) : v;
           if (Object.is(next, made.value)) return;
           made.value = next;
           instance.root.schedule(instance);
-        }
-    };
+        },
+      };
       return made;
-  });
+    });
     return [s.value, s.set];
   }
   export function useMemo<T>(make: () => T, deps: readonly unknown[]): T {
-    const s = slot<HookSlot & {
-      kind: "memo"
-    }
+    const s = slot<
+      HookSlot & {
+        kind: "memo";
+      }
     >(() => ({ kind: "memo", value: make(), deps }));
     if (!same(s.deps, deps)) {
       s.value = make();
@@ -189,11 +213,11 @@ export namespace Hooks {
     }
     return s.value;
   }
-  export function useEffect(run: () => void | (() => void),
-    deps: readonly unknown[] | null = null) {
-    const s = slot<HookSlot & {
-      kind: "effect"
-    }
+  export function useEffect(run: () => void | (() => void), deps: readonly unknown[] | null = null) {
+    const s = slot<
+      HookSlot & {
+        kind: "effect";
+      }
     >(() => ({ kind: "effect", deps: null, run, cleanup: undefined }));
     if (!s.deps || !deps || !same(s.deps, deps)) {
       s.run = run;
@@ -201,19 +225,18 @@ export namespace Hooks {
     }
   }
   export function useRef<T>(value: T): {
-    current: T
-  }
-  {
-    return slot<HookSlot & {
-      kind: "ref"
-    }
+    current: T;
+  } {
+    return slot<
+      HookSlot & {
+        kind: "ref";
+      }
     >(() => ({ kind: "ref", current: value }));
   }
-  export const useReducer = <S, A>(reduce: (s: S, a: A) => S, start: S): [S,
-    (a: A) => void] => {
+  export const useReducer = <S, A>(reduce: (s: S, a: A) => S, start: S): [S, (a: A) => void] => {
     const [s, set] = useState<S>(start);
     return [s, a => set(old => reduce(old, a))];
-};
+  };
 }
 export class Root {
   readonly dom = new DomNode(FRAGMENT);
@@ -257,8 +280,9 @@ export class Root {
     return list.flatMap(m => (m.dom ? [m.dom] : this.#domOf(m.instance ? m.instance.rendered : m.children)));
   }
   #run(i: Instance): VNode[] {
-    const out = Hooks.within(i, () => (i.vnode.type as Component<any>)({ ...i.vnode.props,
-      children: i.vnode.children }));
+    const out = Hooks.within(i, () =>
+      (i.vnode.type as Component<any>)({ ...i.vnode.props, children: i.vnode.children }),
+    );
     i.renders++;
     for (const s of i.hooks) if (s.kind === "effect" && s.run) this.#effects.push(s);
     return flat([out]);
@@ -275,20 +299,29 @@ export class Root {
       const instance = new Instance(v, this, depth);
       instance.rendered = this.#reconcile(parent, [], this.#run(instance), at, depth + 1);
       return {
-        vnode: v, dom: null, instance, children: []
-    };
+        vnode: v,
+        dom: null,
+        instance,
+        children: [],
+      };
     }
-    if (v.type === FRAGMENT) return {
-      vnode: v, dom: null, instance: null, children: this.#reconcile(parent, [], v.children,
-        at, depth)
-  };
+    if (v.type === FRAGMENT)
+      return {
+        vnode: v,
+        dom: null,
+        instance: null,
+        children: this.#reconcile(parent, [], v.children, at, depth),
+      };
     const dom = new DomNode(v.type);
     if (v.type === TEXT) dom.text = v.text!;
     else this.#props(dom, {}, v.props);
     parent.insert(dom, at);
     return {
-      vnode: v, dom, instance: null, children: this.#reconcile(dom, [], v.children, 0, depth)
-  };
+      vnode: v,
+      dom,
+      instance: null,
+      children: this.#reconcile(dom, [], v.children, 0, depth),
+    };
   }
   #unmount(m: Mounted) {
     this.patches++;
@@ -299,24 +332,34 @@ export class Root {
   }
   #props(dom: DomNode, old: Props, next: Props) {
     for (const k in { ...old, ...next }) {
-      const a = old[k], b = next[k];
+      const a = old[k],
+        b = next[k];
       if (Object.is(a, b)) continue;
       this.patches++;
       if (k.startsWith("on")) {
         const name = k.slice(2).toLowerCase();
         if (b) dom.listeners.set(name, b as (e: DomEvent) => void);
         else dom.listeners.delete(name);
-    } else if (b === undefined || b === null || b === false) dom.attributes.delete(k);
-      else dom.attributes.set(k,
-        b === true ? "" : typeof b === "object" ? Object.entries(b as object).map(p => p.join(":")).join(";") : String(b));
+      } else if (b === undefined || b === null || b === false) dom.attributes.delete(k);
+      else
+        dom.attributes.set(
+          k,
+          b === true
+            ? ""
+            : typeof b === "object"
+              ? Object.entries(b as object)
+                  .map(p => p.join(":"))
+                  .join(";")
+              : String(b),
+        );
     }
   }
-  #reconcile(parent: DomNode, old: readonly Mounted[], next: readonly VNode[], at: number,
-    depth = 0): Mounted[] {
+  #reconcile(parent: DomNode, old: readonly Mounted[], next: readonly VNode[], at: number, depth = 0): Mounted[] {
     const keyed = new Map<Key, Mounted>();
     const loose: Mounted[] = [];
-    for (const m of old) if (m.vnode.key !== null) keyed.set(m.vnode.key, m);
-    else loose.push(m);
+    for (const m of old)
+      if (m.vnode.key !== null) keyed.set(m.vnode.key, m);
+      else loose.push(m);
     const used = new Set<Mounted>();
     const out: Mounted[] = [];
     let place = at;
@@ -325,31 +368,35 @@ export class Root {
       if (v.key !== null) {
         m = keyed.get(v.key);
         if (m && (m.vnode.type !== v.type || used.has(m))) m = undefined;
-    } else {
+      } else {
         const i = loose.findIndex(x => x.vnode.type === v.type && !used.has(x));
         if (i >= 0) m = loose[i];
       }
       if (!m) {
         m = this.#mount(v, parent, place, depth);
-    } else {
+      } else {
         used.add(m);
         const before = m.vnode;
         m.vnode = v;
         if (m.instance) {
           m.instance.vnode = v;
-          if (before.props !== v.props ||
-            before.children !== v.children) m.instance.rendered = this.#update(m.instance,
-            parent);
-      } else if (v.type === TEXT) {
+          if (before.props !== v.props || before.children !== v.children)
+            m.instance.rendered = this.#update(m.instance, parent);
+        } else if (v.type === TEXT) {
           if (m.dom!.text !== v.text) {
             m.dom!.text = v.text!;
             this.patches++;
           }
-      } else if (v.type === FRAGMENT) {
+        } else if (v.type === FRAGMENT) {
           const first = this.#domOf(m.children)[0];
-          m.children = this.#reconcile(parent, m.children, v.children,
-            first ? parent.children.indexOf(first) : place, depth);
-      } else {
+          m.children = this.#reconcile(
+            parent,
+            m.children,
+            v.children,
+            first ? parent.children.indexOf(first) : place,
+            depth,
+          );
+        } else {
           this.#props(m.dom!, before.props, v.props);
           m.children = this.#reconcile(m.dom!, m.children, v.children, 0, depth);
         }

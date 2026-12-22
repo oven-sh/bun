@@ -1,11 +1,25 @@
 let calls = 0;
-function measure(n) { calls++; return n * 2; }
+function measure(n) {
+  calls++;
+  return n * 2;
+}
 function jobs(start, count) {
   let at = start;
   const onDone = () => ++at;
   const out = [];
   for (let i = 0; i < count; i++)
-    out.push({ id: i, cost: measure(i), name: "job", tries: 0, limit: 3, first: true, last: false, now: () => at, next: null, onDone });
+    out.push({
+      id: i,
+      cost: measure(i),
+      name: "job",
+      tries: 0,
+      limit: 3,
+      first: true,
+      last: false,
+      now: () => at,
+      next: null,
+      onDone,
+    });
   return out;
 }
 jobs(1, 1);

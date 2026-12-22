@@ -4,7 +4,8 @@ const view = new Uint16Array(20);
 for (let i = 0; i < 20; i++) view[i] = i * 77;
 const list: number[] = Array.from({ length: 20 }, (_, i) => i * 13);
 type Row = { dy: number; mask: number };
-const rowsOf = (entries: [number, number][]): Row[] => [...new Map<number, number>(entries)].map(([dy, mask]) => ({ dy, mask }));
+const rowsOf = (entries: [number, number][]): Row[] =>
+  [...new Map<number, number>(entries)].map(([dy, mask]) => ({ dy, mask }));
 function fits(rows: Row[], y: number): boolean {
   for (const { dy, mask } of rows) {
     const yy = y + dy;
@@ -35,9 +36,24 @@ function counted(rows: Row[], y: number): number {
   return count;
 }
 const all = [
-  rowsOf([[0, 3], [1, 6], [2, 1]]),
-  rowsOf([[-1, 3], [19, 6], [20, 1], [-20, 9]]),
-  rowsOf([[2147483647, 3], [-2147483648, 6], [4294967295, 1], [9007199254740991, 2], [1, 4]]),
+  rowsOf([
+    [0, 3],
+    [1, 6],
+    [2, 1],
+  ]),
+  rowsOf([
+    [-1, 3],
+    [19, 6],
+    [20, 1],
+    [-20, 9],
+  ]),
+  rowsOf([
+    [2147483647, 3],
+    [-2147483648, 6],
+    [4294967295, 1],
+    [9007199254740991, 2],
+    [1, 4],
+  ]),
 ];
 for (let turn = 0; turn < 4; turn++) {
   for (const rows of all) {

@@ -1,1 +1,1 @@
-exports.load = (name) => require(name);
+exports.load = name => require(name);

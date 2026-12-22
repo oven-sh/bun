@@ -1,2 +1,4 @@
-module.exports = function mine() { return "mine"; };
+module.exports = function mine() {
+  return "mine";
+};
 globalThis.handedOut = module;

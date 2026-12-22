@@ -1,5 +1,9 @@
 const kept: Array<() => number> = [];
-function risky(f: () => number): number { const n = f(); if (n % 7 === 0) throw new Error("seven " + n); return n; }
+function risky(f: () => number): number {
+  const n = f();
+  if (n % 7 === 0) throw new Error("seven " + n);
+  return n;
+}
 function inner(start: number): number {
   let held = start;
   const answer = risky(() => ++held);
@@ -7,7 +11,11 @@ function inner(start: number): number {
 }
 function maker(start: number, keep: boolean): number {
   if (keep) kept.push(() => start);
-  try { return inner(start); } catch (error) { return -(error as Error).message.length; }
+  try {
+    return inner(start);
+  } catch (error) {
+    return -(error as Error).message.length;
+  }
 }
 
 const first = maker(10, true);

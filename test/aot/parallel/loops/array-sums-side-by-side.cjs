@@ -17,11 +17,12 @@ function next() {
 }
 function make(length) {
   const result = [];
-  for (let index = 0; index < length; index++) result.push((next() % 2000 - 1000) / 64 + 0.125);
+  for (let index = 0; index < length; index++) result.push(((next() % 2000) - 1000) / 64 + 0.125);
   return result;
 }
 function show(array) {
-  let result = array.length + ":", hash = 7;
+  let result = array.length + ":",
+    hash = 7;
   for (let index = 0; index < array.length; index++) {
     const value = array[index];
     if (!(index in array)) result += index + "_";
@@ -41,7 +42,8 @@ run(make(size), make(size), make(size));
 run(make(size), make(size), []);
 run(make(size), make(size), make(size - 5));
 run(make(size - 5), make(size), make(size));
-const first = make(size), second = make(size);
+const first = make(size),
+  second = make(size);
 run(first, second, first);
 run(first, second, second);
 run(second, second, second);
@@ -59,7 +61,11 @@ withInfinity[41] = -Infinity;
 run(withInfinity, make(size), make(size));
 const zeros = make(size).map(value => -0);
 run(zeros, make(size), make(size));
-run(make(size).map(value => value | 0), make(size), make(size));
+run(
+  make(size).map(value => value | 0),
+  make(size),
+  make(size),
+);
 run(make(size), make(size), new Array(size).fill(0));
 run([0.5, 1.5, 2.5], make(size), make(size));
 const texts = make(size);
@@ -72,7 +78,17 @@ run(frozen, make(size), make(size));
 run(make(size), make(size), frozen);
 const accessors = make(size);
 let stored = 0;
-Object.defineProperty(accessors, 20, { get() { first[3] = 0.25; return 1.5; }, set(value) { stored += value; second[5] = 0.75; }, configurable: true });
+Object.defineProperty(accessors, 20, {
+  get() {
+    first[3] = 0.25;
+    return 1.5;
+  },
+  set(value) {
+    stored += value;
+    second[5] = 0.75;
+  },
+  configurable: true,
+});
 run(accessors, first, make(size));
 run(first, second, accessors);
 lines.push(String(stored));

@@ -104,14 +104,44 @@ export function generate(random: Random): string {
     const held: { name: string; fold: string; type: string; make: () => string }[] = [];
     const number = () => pick(["k", "sum", "(k + sum)", `${below(50)}`, "(sum & 255)"]);
     const makers: [string, (name: string) => string, () => string][] = [
-      ["Item", name => `seen(${name})`, () => pick([`fresh(${number()})`, `fresh(${number()})`, `new Item(${number()}, "x", 0.5)`, `await laterItem(${number()})`])],
-      ["Item | null", name => `seen(${name})`, () => pick([`sum & 1 ? fresh(${number()}) : null`, `fresh(${number()}).next`, `(null as Item | null)`])],
-      ["Item[]", name => `(${name}.length * 3 + seen(${name}[${name}.length - 1]))`, () => `[fresh(${number()}), fresh(${number()} + 1)${below(2) ? `, fresh(${below(9)})` : ""}]`],
-      ["number[]", name => `(${name}[0] + ${name}.length + ((${name}[1] * 2) | 0))`, () => `[${number()}, ${number()} * 0.5, ${below(9)}]`],
+      [
+        "Item",
+        name => `seen(${name})`,
+        () =>
+          pick([
+            `fresh(${number()})`,
+            `fresh(${number()})`,
+            `new Item(${number()}, "x", 0.5)`,
+            `await laterItem(${number()})`,
+          ]),
+      ],
+      [
+        "Item | null",
+        name => `seen(${name})`,
+        () => pick([`sum & 1 ? fresh(${number()}) : null`, `fresh(${number()}).next`, `(null as Item | null)`]),
+      ],
+      [
+        "Item[]",
+        name => `(${name}.length * 3 + seen(${name}[${name}.length - 1]))`,
+        () => `[fresh(${number()}), fresh(${number()} + 1)${below(2) ? `, fresh(${below(9)})` : ""}]`,
+      ],
+      [
+        "number[]",
+        name => `(${name}[0] + ${name}.length + ((${name}[1] * 2) | 0))`,
+        () => `[${number()}, ${number()} * 0.5, ${below(9)}]`,
+      ],
       ["string", name => `(${name}.length * 31 + ${name}.charCodeAt(0))`, () => `"s" + ${number()} + "-" + (sum & 7)`],
       ["() => number", name => `${name}()`, () => `(held => () => seen(held) + 1)(fresh(${number()}))`],
-      ["Map<number, Item>", name => `(${name}.size + seen(${name}.get(1) ?? null))`, () => `new Map([[1, fresh(${number()})], [2, fresh(${below(9)})]])`],
-      ["{ a: Item; b: number }", name => `(seen(${name}.a) + ((${name}.b * 2) | 0))`, () => `{ a: fresh(${number()}), b: ${number()} * 0.5 }`],
+      [
+        "Map<number, Item>",
+        name => `(${name}.size + seen(${name}.get(1) ?? null))`,
+        () => `new Map([[1, fresh(${number()})], [2, fresh(${below(9)})]])`,
+      ],
+      [
+        "{ a: Item; b: number }",
+        name => `(seen(${name}.a) + ((${name}.b * 2) | 0))`,
+        () => `{ a: fresh(${number()}), b: ${number()} * 0.5 }`,
+      ],
     ];
     const wait = () =>
       pick(["await null;", "await null;", `sum = (sum + (await later(${number()}))) | 0;`, "await microtask();", "await microtask();", `await timer(${pick([0, 1, 1, 2, 2, 5, 12, 30])});`, "await immediate();", `shout(); await Promise.race([gate(), timer(${pick([1, 3, 10])})]);`, `sum = (sum + (await message(${number()}))) | 0;`, `await Promise.resolve(${number()});`,
@@ -130,7 +160,7 @@ export function generate(random: Random): string {
     };
     const statements = (left: number, scope: number): string => {
       let all = "";
-      for (let more = 2 + below(4); more-- && budget > 0; ) {
+      for (let more = 2 + below(4); more-- && budget > 0;) {
         budget--;
         const inner = () => {
           const before = held.length;
@@ -139,15 +169,18 @@ export function generate(random: Random): string {
           return block;
         };
         switch (left > 0 ? below(20) : below(9)) {
-          case 0: case 1: all += declare(); break; // prettier-ignore
-          case 2: case 3: all += wait(); break; // prettier-ignore
+          case 0:
+          case 1: all += declare(); break; // prettier-ignore
+          case 2:
+          case 3: all += wait(); break; // prettier-ignore
           case 4: all += use(); break; // prettier-ignore
           case 5: all += renew(); break; // prettier-ignore
           case 6: all += `sum = (sum + churn(${pick([1, 3, 10, 40])})) | 0;`; break; // prettier-ignore
           // Last read before an await.
           case 7: all += `{ const gone = fresh(${number()}); sum = (sum + seen(gone)) | 0; } ${wait()}`; break; // prettier-ignore
           case 8: all += `${declare()}${wait()}${use()}`; break; // prettier-ignore
-          case 9: case 10: all += `for (let c${names} = 0; c${names} < ${2 + below(4)}; c${names++}++) {${inner()}${wait()}${use()}}`; break; // prettier-ignore
+          case 9:
+          case 10: all += `for (let c${names} = 0; c${names} < ${2 + below(4)}; c${names++}++) {${inner()}${wait()}${use()}}`; break; // prettier-ignore
           case 11: all += `if (${pick(["sum & 1", "k & 1", "sum > k", "(k + sum) % 3 === 0"])}) {${inner()}${wait()}} else {${inner()}}`; break; // prettier-ignore
           case 12: {
             // Only one path assigns it, and only that path reads it, with awaits in between.

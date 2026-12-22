@@ -9,10 +9,25 @@ const log = [];
 const say = (...words) => log.push(words.join(" "));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const name = key => (typeof key === "symbol" ? key.toString() : key);
-const told = title => function (...args) { say("  " + title, args.length, args[0]?.code ?? args[0]?.name ?? String(args[0])); };
+const told = title =>
+  function (...args) {
+    say("  " + title, args.length, args[0]?.code ?? args[0]?.name ?? String(args[0]));
+  };
 
 say("== what is no stream");
-for (const value of [undefined, null, 5, "text", {}, [], () => {}, new EventEmitter(), { on() {} }, { pipe() {} }, { write() {} }]) {
+for (const value of [
+  undefined,
+  null,
+  5,
+  "text",
+  {},
+  [],
+  () => {},
+  new EventEmitter(),
+  { on() {} },
+  { pipe() {} },
+  { write() {} },
+]) {
   try {
     finished(value, () => {});
     say("  taken");
@@ -21,7 +36,15 @@ for (const value of [undefined, null, 5, "text", {}, [], () => {}, new EventEmit
   }
 }
 say("== arguments");
-for (const args of [[new Readable()], [new Readable(), 5], [new Readable(), {}, 5], [new Readable(), 5, () => {}], [new Readable(), null, () => {}], [new Readable(), undefined, () => {}], [new Readable(), { signal: 5 }, () => {}]]) {
+for (const args of [
+  [new Readable()],
+  [new Readable(), 5],
+  [new Readable(), {}, 5],
+  [new Readable(), 5, () => {}],
+  [new Readable(), null, () => {}],
+  [new Readable(), undefined, () => {}],
+  [new Readable(), { signal: 5 }, () => {}],
+]) {
   try {
     say("  taken", typeof finished(...args));
   } catch (error) {
@@ -50,9 +73,28 @@ say("== old streams");
     "it knows aborted": { pipe() {}, aborted: false },
     "it says closed": { pipe() {}, closed: true },
     "it says destroyed": { pipe() {}, readable: true, destroyed: true },
-    "it looks like a message that has gone out and is closed": { write() {}, _closed: true, _defaultKeepAlive: true, _removedConnection: false, _removedContLen: false },
-    "the same, still open": { write() {}, _closed: false, _defaultKeepAlive: true, _removedConnection: false, _removedContLen: false },
-    "the same with _sent100": { write() {}, _closed: false, _defaultKeepAlive: true, _removedConnection: false, _removedContLen: false, _sent100: false },
+    "it looks like a message that has gone out and is closed": {
+      write() {},
+      _closed: true,
+      _defaultKeepAlive: true,
+      _removedConnection: false,
+      _removedContLen: false,
+    },
+    "the same, still open": {
+      write() {},
+      _closed: false,
+      _defaultKeepAlive: true,
+      _removedConnection: false,
+      _removedContLen: false,
+    },
+    "the same with _sent100": {
+      write() {},
+      _closed: false,
+      _defaultKeepAlive: true,
+      _removedConnection: false,
+      _removedContLen: false,
+      _sent100: false,
+    },
   };
   for (const shape in shapes) {
     say(" ", shape);
@@ -67,13 +109,28 @@ say("== old streams");
 say("== states of another implementation");
 {
   const states = {
-    "a readable state of its own": { _readableState: { readable: true, ended: false, endEmitted: false, autoDestroy: true, emitClose: true, closed: false } },
+    "a readable state of its own": {
+      _readableState: {
+        readable: true,
+        ended: false,
+        endEmitted: false,
+        autoDestroy: true,
+        emitClose: true,
+        closed: false,
+      },
+    },
     "that has ended": { _readableState: { ended: true, endEmitted: true, length: 0 } },
     "that has failed": { _readableState: { errored: new Error("foreign"), errorEmitted: true } },
-    "a writable state of its own": { write() {}, _writableState: { writable: true, ended: false, finished: false, pendingcb: 0 } },
+    "a writable state of its own": {
+      write() {},
+      _writableState: { writable: true, ended: false, finished: false, pendingcb: 0 },
+    },
     "that has finished": { write() {}, _writableState: { ended: true, finished: true, length: 0 } },
     "the library's readable state in a foreign stream": { _readableState: new Readable()._readableState },
-    "the library's readable state where the writable one belongs": { write() {}, _writableState: new Readable()._readableState },
+    "the library's readable state where the writable one belongs": {
+      write() {},
+      _writableState: new Readable()._readableState,
+    },
     "states that are no objects": { _readableState: 1, _writableState: "w" },
   };
   for (const title in states) {
@@ -103,15 +160,65 @@ for (const aborted of [false, true]) {
 
 say("== one side is through and the other is awaited");
 {
-  const make = more => new Duplex({ autoDestroy: false, read() {}, write(chunk, encoding, done) { done(); }, ...more });
-  const endReadableSide = stream => { stream.push(null); stream.resume(); };
+  const make = more =>
+    new Duplex({
+      autoDestroy: false,
+      read() {},
+      write(chunk, encoding, done) {
+        done();
+      },
+      ...more,
+    });
+  const endReadableSide = stream => {
+    stream.push(null);
+    stream.resume();
+  };
   const turns = {
-    "ended, nothing left to write, and final() never comes back": [make({ final() {} }), stream => stream.end(), endReadableSide],
-    "ended, final() never comes back, and it is marked as failed": [make({ final() {} }), stream => stream.end(), endReadableSide, stream => { stream._writableState.errored = new Error("marked"); }],
-    "finished, then marked as failed": [make(), stream => stream.end(), endReadableSide, stream => { stream._writableState.errored = new Error("marked"); }],
-    "read to its end, then marked as failed": [make(), endReadableSide, stream => stream.end(), stream => { stream._readableState.errored = new Error("marked"); }],
-    "the readable side alone has emitted an error": [make(), stream => { stream._readableState.errored = new Error("marked"); stream._readableState.errorEmitted = true; }, () => {}],
-    "the writable side alone has emitted an error": [make(), stream => { stream._writableState.errored = new Error("marked"); stream._writableState.errorEmitted = true; }, () => {}],
+    "ended, nothing left to write, and final() never comes back": [
+      make({ final() {} }),
+      stream => stream.end(),
+      endReadableSide,
+    ],
+    "ended, final() never comes back, and it is marked as failed": [
+      make({ final() {} }),
+      stream => stream.end(),
+      endReadableSide,
+      stream => {
+        stream._writableState.errored = new Error("marked");
+      },
+    ],
+    "finished, then marked as failed": [
+      make(),
+      stream => stream.end(),
+      endReadableSide,
+      stream => {
+        stream._writableState.errored = new Error("marked");
+      },
+    ],
+    "read to its end, then marked as failed": [
+      make(),
+      endReadableSide,
+      stream => stream.end(),
+      stream => {
+        stream._readableState.errored = new Error("marked");
+      },
+    ],
+    "the readable side alone has emitted an error": [
+      make(),
+      stream => {
+        stream._readableState.errored = new Error("marked");
+        stream._readableState.errorEmitted = true;
+      },
+      () => {},
+    ],
+    "the writable side alone has emitted an error": [
+      make(),
+      stream => {
+        stream._writableState.errored = new Error("marked");
+        stream._writableState.errorEmitted = true;
+      },
+      () => {},
+    ],
   };
   for (const title in turns) {
     const [stream, first, second, mark] = turns[title];
@@ -142,7 +249,12 @@ say("== the library's states in a stream that says nothing of itself");
   const states = {
     "a readable state that is closed": { pipe() {}, _readableState: closedReadable._readableState },
     "a writable state that is closed": { write() {}, _writableState: closedWritable._writableState },
-    "an open writable state beside a closed readable one": { pipe() {}, write() {}, _writableState: new Writable()._writableState, _readableState: closedReadable._readableState },
+    "an open writable state beside a closed readable one": {
+      pipe() {},
+      write() {},
+      _writableState: new Writable()._writableState,
+      _readableState: closedReadable._readableState,
+    },
   };
   for (const title in states) {
     say(" ", title);
@@ -157,7 +269,9 @@ say("== heirs that tell");
 for (const Base of [Readable, Writable, Duplex]) {
   class Heir extends Base {
     _read() {}
-    _write(chunk, encoding, done) { done(); }
+    _write(chunk, encoding, done) {
+      done();
+    }
     on(type, listener) {
       say("    on", name(type), listener.name);
       return super.on(type, listener);
@@ -224,7 +338,12 @@ say("== on() laid on the stream itself, and on the prototypes");
 
 say("== newListener and removeListener are heard");
 {
-  const stream = new Duplex({ read() {}, write(chunk, encoding, done) { done(); } });
+  const stream = new Duplex({
+    read() {},
+    write(chunk, encoding, done) {
+      done();
+    },
+  });
   stream.on("newListener", (type, listener) => say("    new", name(type), listener.name));
   stream.on("removeListener", (type, listener) => say("    removed", name(type), listener.name));
   finished(stream, told("answered"))();
@@ -245,7 +364,19 @@ say("== a proxy");
 say("== options behind a proxy, and through accessors");
 {
   const reads = [];
-  finished(new Readable({ read() {} }), new Proxy({ writable: false }, { get(target, key) { reads.push(name(key)); return target[key]; } }), told("answered"))();
+  finished(
+    new Readable({ read() {} }),
+    new Proxy(
+      { writable: false },
+      {
+        get(target, key) {
+          reads.push(name(key));
+          return target[key];
+        },
+      },
+    ),
+    told("answered"),
+  )();
   say("  ", reads.join());
 }
 
@@ -274,7 +405,9 @@ say("== signals");
   await tick();
   unused.abort();
   await tick();
-  await finishedPromise(new Readable({ read() {} }), { signal: AbortSignal.abort() }).catch(error => say("  the promise", error.name));
+  await finishedPromise(new Readable({ read() {} }), { signal: AbortSignal.abort() }).catch(error =>
+    say("  the promise", error.name),
+  );
   const kept = new Readable({ read() {} });
   const promise = finishedPromise(kept, { cleanup: true });
   kept.destroy();

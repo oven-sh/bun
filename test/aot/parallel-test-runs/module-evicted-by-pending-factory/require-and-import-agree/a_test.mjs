@@ -29,6 +29,13 @@ test("a file is loaded while a factory waits, and again behind it", async () => 
   await settled;
   await nextTurn();
   const direct = require("./torch.mjs");
-  console.log("SAID behind it " + Object.prototype.toString.call(direct) + " " + Reflect.get(direct, "seen") + " " + (direct === (await import("./torch.mjs"))));
+  console.log(
+    "SAID behind it " +
+      Object.prototype.toString.call(direct) +
+      " " +
+      Reflect.get(direct, "seen") +
+      " " +
+      (direct === (await import("./torch.mjs"))),
+  );
   console.log("SAID calls " + calls);
 });

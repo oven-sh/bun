@@ -6,15 +6,1304 @@
 // EACH PLACE IS WARMED ON ITS OWN: every way has a reader of its own for each kind: first by one kind alone, then 3,000 times in turns by the kind that is tried and two others.
 // Beside each reader stands one that asks `if (props.pad)` alone, at a place of its own: the same answers, of which only the truth is wanted.
 // The ways run in text that the build has not seen, so nothing is known of what a reader is handed and no reader is copied into its caller.
-function propsOf(config) { const props = { }; for (const name in config) props[name] = config[name]; return props; }
-class Box { constructor(n) { this.pad = n; } }
-class Frame { constructor(n) { this.a = n; this.b = n; this.pad = n; } }
-function recordOf(n) { return { x: n, y: n, z: n, pad: n }; }
-const readersOfPad = [o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad, o => o.pad];
-const readersOfGap = [o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap, o => o.gap];
-const askersOfPad = [function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }, function (o) { if (o.pad) return "+"; return "-"; }];
-const askersOfGap = [function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }, function (o) { if (o.gap) return "+"; return "-"; }];
-console.log(new Function("readersOf", "askersOf", "propsOf", "Box", "Frame", "recordOf", "collect", `
+function propsOf(config) {
+  const props = {};
+  for (const name in config) props[name] = config[name];
+  return props;
+}
+class Box {
+  constructor(n) {
+    this.pad = n;
+  }
+}
+class Frame {
+  constructor(n) {
+    this.a = n;
+    this.b = n;
+    this.pad = n;
+  }
+}
+function recordOf(n) {
+  return { x: n, y: n, z: n, pad: n };
+}
+const readersOfPad = [
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+  o => o.pad,
+];
+const readersOfGap = [
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+  o => o.gap,
+];
+const askersOfPad = [
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.pad) return "+";
+    return "-";
+  },
+];
+const askersOfGap = [
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+  function (o) {
+    if (o.gap) return "+";
+    return "-";
+  },
+];
+console.log(
+  new Function(
+    "readersOf",
+    "askersOf",
+    "propsOf",
+    "Box",
+    "Frame",
+    "recordOf",
+    "collect",
+    `
     const lines = [];
     for (const name of ["pad", "gap"]) {
         let next = 0;
@@ -85,4 +1374,14 @@ console.log(new Function("readersOf", "askersOf", "propsOf", "Box", "Frame", "re
         }
     }
     return lines.join("\\n");
-`)({ pad: readersOfPad, gap: readersOfGap }, { pad: askersOfPad, gap: askersOfGap }, propsOf, Box, Frame, recordOf, () => Bun.gc(true)));
+`,
+  )(
+    { pad: readersOfPad, gap: readersOfGap },
+    { pad: askersOfPad, gap: askersOfGap },
+    propsOf,
+    Box,
+    Frame,
+    recordOf,
+    () => Bun.gc(true),
+  ),
+);

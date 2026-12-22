@@ -1,6 +1,13 @@
 // A turn of a loop stores, and then a callback that is copied into the loop finds what the loop does not expect. The turn is run again as written: what it has stored is as before it.
-class Box { constructor() { this.count = 0; this.other = 0; } }
-class Static { static count = 0; }
+class Box {
+  constructor() {
+    this.count = 0;
+    this.other = 0;
+  }
+}
+class Static {
+  static count = 0;
+}
 const box = new Box();
 globalThis.binding = 0;
 function inGlobal(turns, odd) {
@@ -29,7 +36,8 @@ function inStatic(turns, odd) {
 }
 function inInnerLoop(turns, odd) {
   let sum = 0;
-  const one = [3, 1, 2], two = [0.5, 1, 2];
+  const one = [3, 1, 2],
+    two = [0.5, 1, 2];
   outer: for (let j = 0; j < turns; j++) {
     for (let w = 0; w < 2; w++) {
       if (j + w === 9) continue outer;

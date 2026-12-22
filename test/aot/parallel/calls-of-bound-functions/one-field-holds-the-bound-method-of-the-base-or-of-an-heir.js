@@ -20,7 +20,8 @@ function pump(emitter, turns) {
   return sum;
 }
 console.log(pump(new Emitter(), 500), pump(new Loud(), 500));
-const emitter = new Emitter(), loud = new Loud();
+const emitter = new Emitter(),
+  loud = new Loud();
 console.log(pump(emitter, 3), emitter.heard.join(), pump(loud, 2), loud.heard.join());
 loud.onData = emitter.onData;
 console.log(pump(loud, 2), emitter.heard.length, loud.heard.length);

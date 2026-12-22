@@ -1,6 +1,11 @@
 import { nextTurns } from "../host.ts";
 import { isAbsolute } from "node:path";
-const directories: string[] = ["/Users/someone/projects/application/src/components", "/home/user/config/tool/settings/of/the/day", "/usr/local/lib/node_modules/typescript/lib", "/var/www/sites/example/releases/current/public"];
+const directories: string[] = [
+  "/Users/someone/projects/application/src/components",
+  "/home/user/config/tool/settings/of/the/day",
+  "/usr/local/lib/node_modules/typescript/lib",
+  "/var/www/sites/example/releases/current/public",
+];
 const names: string[] = ["button/index.tsx", "file.json", "typescript.js", "assets/app.css"];
 const files: string[] = directories.map((directory, i) => directory + "/" + names[i]);
 function bench(n: number): number {

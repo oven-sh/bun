@@ -7,7 +7,13 @@ function group(words) {
     byFirst.set(word[0], (byFirst.get(word[0]) ?? 0) + 1);
   }
   const ranked = [...byFirst].sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1)).map(([letter, n]) => letter + n);
-  return Object.entries(byLength).map(([n, list]) => n + ":" + list.join("+")).join(" ") + " " + ranked.join();
+  return (
+    Object.entries(byLength)
+      .map(([n, list]) => n + ":" + list.join("+"))
+      .join(" ") +
+    " " +
+    ranked.join()
+  );
 }
 console.log(group(["apple", "fig", "pear", "avocado", "plum"]));
 console.log(group(["a", "b", "a"]));

@@ -1,7 +1,10 @@
 // A throw leaves frames of the shared program and of the test file in turn. Handlers, cleanups and what the frames have kept are on both sides.
 import { expect, test } from "bun:test";
 import * as lib from "./throws";
-const text = (e: unknown) => (e instanceof Error ? e.name + ": " + e.message + ((e as any).code ? " #" + (e as any).code : "") : typeof e + " " + String(e));
+const text = (e: unknown) =>
+  e instanceof Error
+    ? e.name + ": " + e.message + ((e as any).code ? " #" + (e as any).code : "")
+    : typeof e + " " + String(e);
 const rows: string[] = [];
 const say = (label: string, run: () => unknown) => {
   let said: string;
@@ -71,7 +74,11 @@ test("throws across the border", async () => {
   say("the same object arrives", () => {
     const thrown = new OwnFailure("i");
     try {
-      lib.deep(3, () => lib.rethrows([], () => { throw thrown; }));
+      lib.deep(3, () =>
+        lib.rethrows([], () => {
+          throw thrown;
+        }),
+      );
     } catch (e) {
       return e === thrown;
     }
@@ -81,8 +88,12 @@ test("throws across the border", async () => {
   say("in their constructor", () => new lib.Runs(() => ownFails("l")));
   say("in their constructor's parent", () => new lib.RunsToo(() => ownFails("m")));
   say("their constructor runs", () => new lib.RunsToo(() => {}).ran);
-  say("my subclass of their error", () => { throw new OwnFailure("n"); });
-  say("their subclass of their error", () => { throw new lib.DeeperFailure("o"); });
+  say("my subclass of their error", () => {
+    throw new OwnFailure("n");
+  });
+  say("their subclass of their error", () => {
+    throw new lib.DeeperFailure("o");
+  });
   say("a generator of theirs", () => {
     const log: string[] = [];
     const steps = lib.steps(log, () => ownFails("p"));
@@ -98,11 +109,19 @@ test("throws across the border", async () => {
   say("through a built-in", () => lib.overList([1, 2, 3], x => (x === 2 ? ownFails("q") : x)));
   say("they catch through a built-in", () => lib.catches(() => [1].map(() => lib.overList([1], () => ownFails("r")))));
   say("a getter of theirs", () => lib.holder.failing);
-  say("a setter of theirs", () => { lib.holder.failing = 5; });
+  say("a setter of theirs", () => {
+    lib.holder.failing = 5;
+  });
   say("a read of null in their code", () => lib.readsNull({}));
-  say("what their frame kept", () => lib.keeps([1, 2, 3, 4, 5, 6], () => ownCalls(() => lib.deep(4, () => ownFails("s")))));
+  say("what their frame kept", () =>
+    lib.keeps([1, 2, 3, 4, 5, 6], () => ownCalls(() => lib.deep(4, () => ownFails("s")))),
+  );
   say("what my frame kept", () => {
-    let a = rows.length + 1, b = a + 1, c = b + 1, d = c + 1, e = d + 1;
+    let a = rows.length + 1,
+      b = a + 1,
+      c = b + 1,
+      d = c + 1,
+      e = d + 1;
     try {
       lib.deep(5, () => lib.fail("t"));
     } catch {
@@ -137,11 +156,47 @@ test("throws across the border", async () => {
     }
     return caught;
   });
-  say("the frames of their throw", () => { try { lib.deep(2, () => ownCalls(() => lib.fail("1"))); } catch (e) { return names(e); } });
-  say("the frames of my throw", () => { try { lib.deep(2, () => ownCalls(() => ownFails("2"))); } catch (e) { return names(e); } });
-  say("the frames of my subclass", () => { try { lib.calls(() => { throw new OwnFailure("3"); }); } catch (e) { return names(e); } });
-  say("the frames of their subclass", () => { try { lib.calls(() => ownCalls(() => { throw new lib.DeeperFailure("4"); })); } catch (e) { return names(e); } });
-  say("the frames in their constructor", () => { try { new lib.RunsToo(() => ownFails("5")); } catch (e) { return names(e); } });
+  say("the frames of their throw", () => {
+    try {
+      lib.deep(2, () => ownCalls(() => lib.fail("1")));
+    } catch (e) {
+      return names(e);
+    }
+  });
+  say("the frames of my throw", () => {
+    try {
+      lib.deep(2, () => ownCalls(() => ownFails("2")));
+    } catch (e) {
+      return names(e);
+    }
+  });
+  say("the frames of my subclass", () => {
+    try {
+      lib.calls(() => {
+        throw new OwnFailure("3");
+      });
+    } catch (e) {
+      return names(e);
+    }
+  });
+  say("the frames of their subclass", () => {
+    try {
+      lib.calls(() =>
+        ownCalls(() => {
+          throw new lib.DeeperFailure("4");
+        }),
+      );
+    } catch (e) {
+      return names(e);
+    }
+  });
+  say("the frames in their constructor", () => {
+    try {
+      new lib.RunsToo(() => ownFails("5"));
+    } catch (e) {
+      return names(e);
+    }
+  });
   const wait = async (label: string, run: () => Promise<unknown>) => {
     let said: string;
     try {
@@ -153,8 +208,19 @@ test("throws across the border", async () => {
   };
   await wait("their async function rejects", () => lib.later(() => ownFails("6")));
   await wait("their async function catches", () => lib.laterCatches(() => ownFails("7")));
-  await wait("their async function catches mine", () => lib.laterCatches(async () => { await null; ownFails("8"); }));
-  await wait("mine catches theirs", async () => { try { await lib.later(() => lib.fail("9")); } catch (e) { return "caught " + text(e); } });
+  await wait("their async function catches mine", () =>
+    lib.laterCatches(async () => {
+      await null;
+      ownFails("8");
+    }),
+  );
+  await wait("mine catches theirs", async () => {
+    try {
+      await lib.later(() => lib.fail("9"));
+    } catch (e) {
+      return "caught " + text(e);
+    }
+  });
   await wait("a rejection through both", () => lib.later(() => ownCalls(() => lib.calls(() => lib.fail("10")))));
   expect(rows.length).toBeGreaterThan(40);
   expect(rows).toMatchSnapshot();

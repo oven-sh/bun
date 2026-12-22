@@ -1,12 +1,22 @@
 // `at < words.length` asks the object, and the reads ask the view.
 const show = (value: any): string =>
-  Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : String(value);
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? value + "n"
+      : typeof value === "string"
+        ? JSON.stringify(value)
+        : String(value);
 let asked = 0;
 class Words extends Int32Array {
-  get length() { asked++; return 6; }
+  get length() {
+    asked++;
+    return 6;
+  }
 }
 function total(words: Int32Array): string {
-  let sum = 0, turns = 0;
+  let sum = 0,
+    turns = 0;
   for (let at = 0; at < words.length; at++) {
     sum = (sum + (words[at]! | 0)) | 0;
     turns++;

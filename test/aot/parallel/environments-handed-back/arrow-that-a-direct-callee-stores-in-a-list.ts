@@ -3,7 +3,10 @@
 const list: Array<() => number> = [];
 function maker(start: number, keep: boolean): number {
   let held = start;
-  function note(k: boolean) { held++; if (k) list.push(() => held); }
+  function note(k: boolean) {
+    held++;
+    if (k) list.push(() => held);
+  }
   note(keep);
   return held;
 }

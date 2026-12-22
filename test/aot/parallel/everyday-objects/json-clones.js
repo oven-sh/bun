@@ -7,6 +7,11 @@ function clone(rows) {
   }
   return rows.map(row => row.n + row.tags.join("")).join() + " " + copy.map(row => row.n + row.tags.join("")).join();
 }
-console.log(clone([{ n: 1, tags: ["a"] }, { n: 2, tags: [] }]));
+console.log(
+  clone([
+    { n: 1, tags: ["a"] },
+    { n: 2, tags: [] },
+  ]),
+);
 console.log(clone([{ n: 50, tags: ["x", "y"] }]));
 console.log(clone([]));

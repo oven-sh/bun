@@ -29,7 +29,32 @@ const proud = {
     return 0;
   },
 };
-const values: any[] = [0, -0, NaN, 1, 0n, 1n, "", "a", "ab", null, undefined, false, true, [], [1, 2], {}, { length: 2 }, proud, Symbol.iterator, () => 1, (a: any, b: any) => a + b, new String(""), new Boolean(false), new Number(0)];
+const values: any[] = [
+  0,
+  -0,
+  NaN,
+  1,
+  0n,
+  1n,
+  "",
+  "a",
+  "ab",
+  null,
+  undefined,
+  false,
+  true,
+  [],
+  [1, 2],
+  {},
+  { length: 2 },
+  proud,
+  Symbol.iterator,
+  () => 1,
+  (a: any, b: any) => a + b,
+  new String(""),
+  new Boolean(false),
+  new Number(0),
+];
 const said: string[] = [];
 for (const value of values) said.push(says(value));
 console.log(said.join(" "), asked);

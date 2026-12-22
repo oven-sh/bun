@@ -30,12 +30,24 @@ function buildResponse(query: Buffer, flagsHi: number, flagsLo: number, answer?:
 // A single TXT RR "hello" using the 0xc00c compression pointer back to the
 // question name at offset 12.
 const txtAnswer = Buffer.from([
-  0xc0, 0x0c, // NAME
-  0x00, 0x10, // TYPE = TXT
-  0x00, 0x01, // CLASS = IN
-  0x00, 0x00, 0x00, 0x3c, // TTL = 60
-  0x00, 0x06, // RDLENGTH
-  0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f, // <5>"hello"
+  0xc0,
+  0x0c, // NAME
+  0x00,
+  0x10, // TYPE = TXT
+  0x00,
+  0x01, // CLASS = IN
+  0x00,
+  0x00,
+  0x00,
+  0x3c, // TTL = 60
+  0x00,
+  0x06, // RDLENGTH
+  0x05,
+  0x68,
+  0x65,
+  0x6c,
+  0x6c,
+  0x6f, // <5>"hello"
 ]);
 
 // DNS-over-TCP frames are prefixed with a 2-byte big-endian length.

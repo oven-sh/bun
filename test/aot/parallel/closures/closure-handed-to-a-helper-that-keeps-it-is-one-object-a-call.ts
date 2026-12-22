@@ -34,4 +34,10 @@ console.log(inTheBlockOfTheCall([1, 2, 3]), inTheBlockOfTheCall(like), new Set(k
 kept.length = 0;
 console.log(inFrontOfTheLoop(lists), kept.length, new Set(kept).size);
 kept.length = 0;
-console.log(handedOverTwice([4], like), handedOverTwice(like, [5]), handedOverTwice(like, like), kept.length, new Set(kept).size);
+console.log(
+  handedOverTwice([4], like),
+  handedOverTwice(like, [5]),
+  handedOverTwice(like, like),
+  kept.length,
+  new Set(kept).size,
+);

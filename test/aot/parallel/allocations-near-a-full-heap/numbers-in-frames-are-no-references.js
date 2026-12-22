@@ -44,7 +44,12 @@ function isFull(run, count) {
 function wrong() {
   let count = 0;
   for (let link = oldest; link; link = link.next) {
-    if (link.left !== leaves[link.id % 3] || link.right !== leaves[(link.id + 1) % 3] || (link.next && link.next.id !== link.id + 1)) count++;
+    if (
+      link.left !== leaves[link.id % 3] ||
+      link.right !== leaves[(link.id + 1) % 3] ||
+      (link.next && link.next.id !== link.id + 1)
+    )
+      count++;
   }
   return count;
 }

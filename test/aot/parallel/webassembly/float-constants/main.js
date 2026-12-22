@@ -10,4 +10,5 @@
 import path from "./module.wasm";
 const bytes = new Uint8Array(await Bun.file(path).arrayBuffer());
 const { scale, half, many } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
-for (const value of [0, 1, -2, 0.1, 1e308, -0, NaN, Infinity]) console.log(value, scale(value), half(value), many(value));
+for (const value of [0, 1, -2, 0.1, 1e308, -0, NaN, Infinity])
+  console.log(value, scale(value), half(value), many(value));

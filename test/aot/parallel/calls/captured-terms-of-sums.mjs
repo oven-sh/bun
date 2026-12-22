@@ -91,7 +91,13 @@ for (const [name, step] of Object.entries(steps)) {
       for (let i = 0; i < list.length; i++) s = s + h(list[i]);
       return s;
     };
-    console.log(name, kind, [() => sum(f, list), () => sum(g, list), here, both, through, counted, counted, () => sumOfTwo(f, g, list)].map(attempt).join(" | "));
+    console.log(
+      name,
+      kind,
+      [() => sum(f, list), () => sum(g, list), here, both, through, counted, counted, () => sumOfTwo(f, g, list)]
+        .map(attempt)
+        .join(" | "),
+    );
   }
 }
 console.log(calls);

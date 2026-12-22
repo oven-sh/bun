@@ -6,5 +6,7 @@ function listen(worker) {
     worker.onerror = event => (event.preventDefault(), resolve("fails"));
   }).finally(() => worker.terminate());
 }
-const url = process.env.TAKE_THE_ABSENT_JOB ? new URL("./absent.mjs", import.meta.url) : new URL("./job.mjs", import.meta.url);
+const url = process.env.TAKE_THE_ABSENT_JOB
+  ? new URL("./absent.mjs", import.meta.url)
+  : new URL("./job.mjs", import.meta.url);
 console.log(await listen(new Worker(url)));

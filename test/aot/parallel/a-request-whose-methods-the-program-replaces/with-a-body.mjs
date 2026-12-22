@@ -12,7 +12,7 @@ function handle(req, res) {
   req.setEncoding("utf8");
   if (byReadable) {
     req.on("readable", () => {
-      for (let chunk; (chunk = req.read()) !== null; ) body += chunk;
+      for (let chunk; (chunk = req.read()) !== null;) body += chunk;
     });
   } else {
     req.on("data", chunk => (body += chunk));
@@ -31,7 +31,9 @@ function counted(name, original) {
 function ask(port) {
   return new Promise(resolve => {
     let text = "";
-    const socket = net.connect(port, "127.0.0.1", () => socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world"));
+    const socket = net.connect(port, "127.0.0.1", () =>
+      socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world"),
+    );
     socket.setEncoding("latin1");
     socket.on("data", chunk => (text += chunk));
     socket.on("close", () => setTimeout(resolve, 5, text.split("\r\n\r\n")[1]));
@@ -55,7 +57,10 @@ for (const name of ["read", "_read", "push", "destroy", "_destroy"]) {
   };
   await rounds(server, `own ${name}`);
   prepare = () => {};
-  for (const [holder, object] of [["IncomingMessage", http.IncomingMessage.prototype], ["Readable", Readable.prototype]]) {
+  for (const [holder, object] of [
+    ["IncomingMessage", http.IncomingMessage.prototype],
+    ["Readable", Readable.prototype],
+  ]) {
     const had = Object.getOwnPropertyDescriptor(object, name);
     object[name] = counted(`${holder}.${name}`, object[name]);
     await rounds(server, `${holder}.prototype.${name} stored`);

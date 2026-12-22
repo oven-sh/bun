@@ -19,8 +19,12 @@ const forms = {
     (async () => {
       let registry = null;
       let count = 0;
-      function load() { registry = made(form); }
-      function bump() { return ++count; }
+      function load() {
+        registry = made(form);
+      }
+      function bump() {
+        return ++count;
+      }
       load();
       await waited;
       return bump();
@@ -31,8 +35,12 @@ const forms = {
     function* steps() {
       let registry = null;
       let count = 0;
-      function load() { registry = made(form); }
-      function bump() { return ++count; }
+      function load() {
+        registry = made(form);
+      }
+      function bump() {
+        return ++count;
+      }
       load();
       yield 0;
       yield bump();
@@ -46,8 +54,12 @@ const forms = {
     (async () => {
       const registry = made(form);
       let count = 0;
-      function look() { return registry !== null; }
-      function bump() { return ++count; }
+      function look() {
+        return registry !== null;
+      }
+      function bump() {
+        return ++count;
+      }
       look();
       await waited;
       return bump();
@@ -59,8 +71,13 @@ const forms = {
     (async () => {
       let registry = null;
       let count = 0;
-      function bump() { return ++count; }
-      function load() { registry = made(form); bump(); }
+      function bump() {
+        return ++count;
+      }
+      function load() {
+        registry = made(form);
+        bump();
+      }
       load();
       await waited;
       return bump();

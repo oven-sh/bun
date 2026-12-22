@@ -94,13 +94,52 @@ function found(list, turn, value) {
 }
 
 const text = x => (Object.is(x, -0) ? "-0" : String(x));
-const show = answer => (Array.isArray(answer) ? answer.constructor.name + "[" + Array.from(answer, text).join(" ") + "]" : text(answer));
+const show = answer =>
+  Array.isArray(answer) ? answer.constructor.name + "[" + Array.from(answer, text).join(" ") + "]" : text(answer);
 const values = parsed([]);
-for (const list of [parsed(["a", "", "abc"]), [], ["n" + one, "ab" + "c".repeat(one * 30), "\u0660"], [[1, 2], [], new Derived(1, 2, 3), new Array(5), [,]], ["a", 5], ["a", null], ["a", { get length() { return ++seen; } }], [new String("ab"), x => x, new Uint8Array(3)], ["a", , "b"]]) values.push(list);
+for (const list of [
+  parsed(["a", "", "abc"]),
+  [],
+  ["n" + one, "ab" + "c".repeat(one * 30), "\u0660"],
+  [[1, 2], [], new Derived(1, 2, 3), new Array(5), [,]],
+  ["a", 5],
+  ["a", null],
+  [
+    "a",
+    {
+      get length() {
+        return ++seen;
+      },
+    },
+  ],
+  [new String("ab"), x => x, new Uint8Array(3)],
+  ["a", , "b"],
+])
+  values.push(list);
 const named = parsed([]);
-for (const list of [parsed(Array.from({ length: 12 }, (_, i) => ({ id: i, name: "n" + i, tags: Array(i % 4).fill(i) }))), [], [{ name: "n", tags: [1] }, { id: 1, tags: [], name: "nm" }], [{ name: "x", tags: "xy" }, { get name() { return "n" + ++seen; }, tags: [] }], [{ name: "abc" }, { tags: [] }], [Object.create({ name: "n1", tags: [1] })]]) named.push(list);
+for (const list of [
+  parsed(Array.from({ length: 12 }, (_, i) => ({ id: i, name: "n" + i, tags: Array(i % 4).fill(i) }))),
+  [],
+  [
+    { name: "n", tags: [1] },
+    { id: 1, tags: [], name: "nm" },
+  ],
+  [
+    { name: "x", tags: "xy" },
+    {
+      get name() {
+        return "n" + ++seen;
+      },
+      tags: [],
+    },
+  ],
+  [{ name: "abc" }, { tags: [] }],
+  [Object.create({ name: "n1", tags: [1] })],
+])
+  named.push(list);
 const doubles = parsed([]);
-for (const list of [[0.5, 1.5, -0, 2], [1.5, , 0.5], parsed([0.1, 0.2, 2]), [], [0, 0.5], [NaN, 0.5], [0.5, Infinity]]) doubles.push(list);
+for (const list of [[0.5, 1.5, -0, 2], [1.5, , 0.5], parsed([0.1, 0.2, 2]), [], [0, 0.5], [NaN, 0.5], [0.5, Infinity]])
+  doubles.push(list);
 const wanted = [0.5, -0, NaN, 2, "0.5", Infinity];
 function ask() {
   const answers = [];

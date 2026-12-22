@@ -3,7 +3,7 @@ test("what waits, and what is let go", async () => {
   let waits = true;
   const called = Promise.withResolvers<void>();
   vi.doMock("./kept", () => (called.resolve(), new Promise(() => {})));
-  void (import("./kept")).finally(() => (waits = false));
+  void import("./kept").finally(() => (waits = false));
   await called.promise;
   vi.doUnmock("./kept");
   console.log("SAID", (await import("./user")).x);

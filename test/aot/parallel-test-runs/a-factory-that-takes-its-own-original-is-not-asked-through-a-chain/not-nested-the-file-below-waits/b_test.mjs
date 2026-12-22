@@ -12,5 +12,10 @@ test("b", async () => {
   });
   const warp = await import("./warp.mjs");
   console.log("SAID the test has " + Object.keys(warp).sort().join());
-  console.log("SAID the file below has " + Object.keys(await globalThis.fromBelow).sort().join());
+  console.log(
+    "SAID the file below has " +
+      Object.keys(await globalThis.fromBelow)
+        .sort()
+        .join(),
+  );
 }, 4000);

@@ -1,8 +1,12 @@
 // Control: parameters typed as numbers always built.
 function count(list: number[], from: number, to: number) {
-  let zeros = 0, i = from;
+  let zeros = 0,
+    i = from;
   while (i < to) {
-    switch (list[i]) { case 0: zeros++; }
+    switch (list[i]) {
+      case 0:
+        zeros++;
+    }
     i += 1;
   }
   return zeros + "/" + i;

@@ -40,5 +40,13 @@ function squaresOfPushed(bits) {
 }
 console.log(squares(7n, 11n, (1n << 61n) - 1n), squaresOfLiteral(61n), squaresOfLiteral(31n));
 console.log(squaresOfPushed(61n), squaresOfPushed(31n), squaresOfPushed(127n), squaresOfPushed(1n));
-console.log(attempt(() => squares(5n, 0n)), attempt(() => squares(5n, 7)), squares(-13n, 1n << 200n));
-console.log(attempt(() => squaresOfPushed(0n)), attempt(() => squaresOfLiteral(0n)), attempt(() => squaresOfLiteral(5)));
+console.log(
+  attempt(() => squares(5n, 0n)),
+  attempt(() => squares(5n, 7)),
+  squares(-13n, 1n << 200n),
+);
+console.log(
+  attempt(() => squaresOfPushed(0n)),
+  attempt(() => squaresOfLiteral(0n)),
+  attempt(() => squaresOfLiteral(5)),
+);

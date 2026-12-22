@@ -9,5 +9,6 @@ function run(amount: number): void {
   given.then((value: number) => log.push("value " + value));
 }
 const first = Number(process.argv[2] ?? 3);
-run(first); run(first + 1);
+run(first);
+run(first + 1);
 setTimeout(() => console.log(log.join("\n")), 5);

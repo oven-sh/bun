@@ -1,7 +1,8 @@
 import { generate as manyLiveValues } from "./many-live-values";
 import type { Random } from "./random";
 
-const quietTick = /function tick\(\): void \{\n  if \(\+\+calls % 977 === 0\)\n    try \{\n      throw calls;\n    \} catch \{\}\n\}/;
+const quietTick =
+  /function tick\(\): void \{\n  if \(\+\+calls % 977 === 0\)\n    try \{\n      throw calls;\n    \} catch \{\}\n\}/;
 const blowingTick = `let fuse = 0;
 class Blown extends Error {}
 function tick(): void {

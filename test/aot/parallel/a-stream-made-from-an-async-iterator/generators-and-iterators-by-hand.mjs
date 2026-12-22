@@ -78,21 +78,72 @@ function byHand(steps, more = {}) {
   };
 }
 const step = (value, done = false) => ({ value, done });
-await drain("an iterator by hand that answers promises", byHand([async () => step(1), async () => step(2), async () => step(undefined, true)]));
+await drain(
+  "an iterator by hand that answers promises",
+  byHand([async () => step(1), async () => step(2), async () => step(undefined, true)]),
+);
 await drain("one that answers the results themselves", byHand([() => step("bare"), () => step(undefined, true)]));
-await drain("one that answers what can be awaited", byHand([() => ({ then(resolve) { say("  then"); resolve(step("thenable")); } }), () => step(0, true)]));
-await drain("one whose results are asked through accessors", byHand([
-  () => ({ get value() { say("  value is read"); return "v"; }, get done() { say("  done is read"); return false; } }),
-  () => ({ get value() { say("  value is read"); return "last"; }, get done() { say("  done is read"); return 1; } }),
-]));
+await drain(
+  "one that answers what can be awaited",
+  byHand([
+    () => ({
+      then(resolve) {
+        say("  then");
+        resolve(step("thenable"));
+      },
+    }),
+    () => step(0, true),
+  ]),
+);
+await drain(
+  "one whose results are asked through accessors",
+  byHand([
+    () => ({
+      get value() {
+        say("  value is read");
+        return "v";
+      },
+      get done() {
+        say("  done is read");
+        return false;
+      },
+    }),
+    () => ({
+      get value() {
+        say("  value is read");
+        return "last";
+      },
+      get done() {
+        say("  done is read");
+        return 1;
+      },
+    }),
+  ]),
+);
 await drain("one that answers no object", byHand([() => 7]));
 await drain("one that answers undefined", byHand([() => undefined]));
 await drain("one that rejects", byHand([() => Promise.reject(new Error("rejected"))]));
-await drain("one that throws", byHand([() => { throw new Error("thrown by next"); }]));
-await drain("one with return and throw", byHand([() => step(1), () => Promise.reject(new Error("rejected"))], {
-  return() { say("  return"); return step(undefined, true); },
-  throw(error) { say("  throw", error.message); return step(undefined, true); },
-}));
+await drain(
+  "one that throws",
+  byHand([
+    () => {
+      throw new Error("thrown by next");
+    },
+  ]),
+);
+await drain(
+  "one with return and throw",
+  byHand([() => step(1), () => Promise.reject(new Error("rejected"))], {
+    return() {
+      say("  return");
+      return step(undefined, true);
+    },
+    throw(error) {
+      say("  throw", error.message);
+      return step(undefined, true);
+    },
+  }),
+);
 await drain("one without next", { [Symbol.asyncIterator]: () => ({}) });
 
 const own = counts(3);
@@ -113,10 +164,24 @@ await drain("a next on the prototype of the function", counts(2));
 delete counts.prototype.next;
 
 const other = counts(2);
-Object.setPrototypeOf(other, { next: () => (say("  another prototype"), step(undefined, true)), [Symbol.asyncIterator]() { return this; } });
+Object.setPrototypeOf(other, {
+  next: () => (say("  another prototype"), step(undefined, true)),
+  [Symbol.asyncIterator]() {
+    return this;
+  },
+});
 await drain("a generator with another prototype", other);
 
-const borrowed = { inner: counts(2), next() { say("  borrowed"); return original.call(this.inner); }, [Symbol.asyncIterator]() { return this; } };
+const borrowed = {
+  inner: counts(2),
+  next() {
+    say("  borrowed");
+    return original.call(this.inner);
+  },
+  [Symbol.asyncIterator]() {
+    return this;
+  },
+};
 await drain("an object that borrows a generator", borrowed);
 
 function* plain() {

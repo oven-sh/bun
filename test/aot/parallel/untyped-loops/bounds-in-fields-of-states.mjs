@@ -60,13 +60,41 @@ function changes(s) {
   return n;
 }
 let heard = 0;
-const bounds = [text.length, 0, 1, 2.5, -1, NaN, "9", "x", null, undefined, true, 6n, 2147483648, { valueOf: () => (heard++, 12) }];
+const bounds = [
+  text.length,
+  0,
+  1,
+  2.5,
+  -1,
+  NaN,
+  "9",
+  "x",
+  null,
+  undefined,
+  true,
+  6n,
+  2147483648,
+  { valueOf: () => (heard++, 12) },
+];
 const makers = [
   max => Object.assign(new State(text), { max }),
   max => ({ src: text, pos: 0, max, sum: 0 }),
   max => ({ max, pos: 0, src: [...text] }),
-  max => Object.assign(JSON.parse('{"pos":0,"max":3,"src":"a;b\\t(a)"}'), { max: typeof max === "number" ? Math.min(max, 7) : max }),
-  max => ({ src: text, pos: 0, get max() { heard++; return max; }, set max(value) { heard += 2; } }),
+  max =>
+    Object.assign(JSON.parse('{"pos":0,"max":3,"src":"a;b\\t(a)"}'), {
+      max: typeof max === "number" ? Math.min(max, 7) : max,
+    }),
+  max => ({
+    src: text,
+    pos: 0,
+    get max() {
+      heard++;
+      return max;
+    },
+    set max(value) {
+      heard += 2;
+    },
+  }),
 ];
 globalThis["state" + process.pid] = [State, count, find, braces, lines, sums, shrinks, changes];
 for (const scan of [count, find, braces, lines, sums, shrinks, changes]) {

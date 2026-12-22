@@ -8,5 +8,7 @@ test("t", () => {
   const under = require("./part.cjs").a;
   vi.doUnmock("./part.cjs");
   const behind = require("./part.cjs");
-  console.log(`SAID ${gone} ${under} ${require.cache[key] === entry} ${entry.exports.a} ${behind === held} ${globalThis.runsOfPart}`);
+  console.log(
+    `SAID ${gone} ${under} ${require.cache[key] === entry} ${entry.exports.a} ${behind === held} ${globalThis.runsOfPart}`,
+  );
 });

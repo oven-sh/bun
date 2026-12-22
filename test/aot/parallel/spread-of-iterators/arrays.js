@@ -1,5 +1,8 @@
 // Spreads of iterators of arrays: begun, ended, over holes and accessors, with members replaced.
-const show = list => list.length + ":" + list.map(value => (Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + value + "]" : String(value))).join();
+const show = list =>
+  list.length +
+  ":" +
+  list.map(value => (Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + value + "]" : String(value))).join();
 const arrays = {
   empty: () => [],
   integers: () => [3, 4, 5],
@@ -34,7 +37,16 @@ for (let round = 0; round < 8; round++) {
         const array = arrays[name]();
         const iterator = Array.prototype[method].call(array);
         const list = spread(starts[start](), iterator);
-        lines.push([name, method, start, name === "sparse" ? list.length + " " + list[2] + " " + list.at(-1) : show(list), JSON.stringify(iterator.next()), show(spread([1], iterator))].join(" "));
+        lines.push(
+          [
+            name,
+            method,
+            start,
+            name === "sparse" ? list.length + " " + list[2] + " " + list.at(-1) : show(list),
+            JSON.stringify(iterator.next()),
+            show(spread([1], iterator)),
+          ].join(" "),
+        );
         list.push("end");
       }
       const array = arrays[name]();

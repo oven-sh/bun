@@ -6,15 +6,26 @@
 // Grows: the build, linear
 const size = Number(process.env.SIZE ?? 2),
   copies = Number(process.env.PASSES ?? 1);
-const out = ["const make = tag => JSON.parse(JSON.stringify({ tag }));", "let sum = 0;", "function note(value) { sum = (sum * 31 + value) | 0; }"];
+const out = [
+  "const make = tag => JSON.parse(JSON.stringify({ tag }));",
+  "let sum = 0;",
+  "function note(value) { sum = (sum * 31 + value) | 0; }",
+];
 for (let copy = 0; copy < copies; copy++) {
   out.push(`function* steps${copy}(pick) {`);
   for (let at = 0; at < size; at++) out.push(`  const v${at} = make(${at});`);
-  out.push("  yield -1;", `  note(${Array.from({ length: size }, (_, at) => `v${at}.tag`).join(" + ")});`, "  switch (pick) {");
+  out.push(
+    "  yield -1;",
+    `  note(${Array.from({ length: size }, (_, at) => `v${at}.tag`).join(" + ")});`,
+    "  switch (pick) {",
+  );
   for (let at = 0; at < size; at++) out.push(`    case ${at}: yield ${at}; break;`);
   out.push("  }", "  yield -2;", "  return -3;", "}");
 }
-out.push("function run(steps, pick) { const made = steps(pick); globalThis.held = made; for (;;) { const step = made.next(); if (step.done) return; note(step.value); } }");
-for (let copy = 0; copy < copies; copy++) out.push(`run(steps${copy}, 0); run(steps${copy}, ${size - 1}); run(steps${copy}, ${size});`);
+out.push(
+  "function run(steps, pick) { const made = steps(pick); globalThis.held = made; for (;;) { const step = made.next(); if (step.done) return; note(step.value); } }",
+);
+for (let copy = 0; copy < copies; copy++)
+  out.push(`run(steps${copy}, 0); run(steps${copy}, ${size - 1}); run(steps${copy}, ${size});`);
 out.push("console.log(sum);");
 console.log(out.join("\n"));

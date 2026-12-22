@@ -1,7 +1,13 @@
 "use strict";
 const names = JSON.parse('["seen", "length", "0", "push", "other"]');
 const kept = [];
-Object.defineProperty(Array.prototype, names[0], { get() { kept.push(this); return this; }, configurable: true });
+Object.defineProperty(Array.prototype, names[0], {
+  get() {
+    kept.push(this);
+    return this;
+  },
+  configurable: true,
+});
 function fill(n, key) {
   const list = [];
   for (let i = 0; i < n; i++) list.push(i * 2);
@@ -24,7 +30,8 @@ function rolling(a, b, key) {
   for (let j = 0; j <= b; j++) previous.push(j);
   for (let i = 1; i <= a; i++) {
     const current = [i];
-    for (let j = 1; j <= b; j++) current.push(Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (i === j ? 0 : 1)));
+    for (let j = 1; j <= b; j++)
+      current.push(Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (i === j ? 0 : 1)));
     previous = current;
   }
   return previous[key];
@@ -69,8 +76,27 @@ function inTry(n, key) {
     kept.push(list.length, list[3]);
   }
 }
-for (const key of [0, 2, -1, 1.5, "1", "length", names[0], names[4], Symbol.iterator, undefined, null, { toString: () => "2" }, { toString: () => names[0] }]) {
-  const shown = value => Array.isArray(value) ? "[" + value.map(shown).join() + "]" : typeof value === "function" ? value.name : String(value);
+for (const key of [
+  0,
+  2,
+  -1,
+  1.5,
+  "1",
+  "length",
+  names[0],
+  names[4],
+  Symbol.iterator,
+  undefined,
+  null,
+  { toString: () => "2" },
+  { toString: () => names[0] },
+]) {
+  const shown = value =>
+    Array.isArray(value)
+      ? "[" + value.map(shown).join() + "]"
+      : typeof value === "function"
+        ? value.name
+        : String(value);
   const said = [];
   for (const f of [fill, rows, usedBehind, usedInLoop, twoReads, capture, inTry]) {
     let got = f(4, key);
@@ -90,9 +116,10 @@ for (const key of [0, 2, -1, 1.5, "1", "length", names[0], names[4], Symbol.iter
   said.push(shown(last));
   console.log(String(typeof key === "symbol" ? "symbol" : typeof key), said.join(" | "));
 }
-for (const one of kept) if (Array.isArray(one)) {
-  one.push("kept");
-  one[0] = { c: 3 };
-}
-console.log(kept.length, kept.map(one => Array.isArray(one) ? one.length + typeof one[0] : one).join(" "));
+for (const one of kept)
+  if (Array.isArray(one)) {
+    one.push("kept");
+    one[0] = { c: 3 };
+  }
+console.log(kept.length, kept.map(one => (Array.isArray(one) ? one.length + typeof one[0] : one)).join(" "));
 console.log(String(fill(3, 1)), String(rolling(2, 2, 2)), String(rows(2, 1)), usedBehind(2, 1).join());

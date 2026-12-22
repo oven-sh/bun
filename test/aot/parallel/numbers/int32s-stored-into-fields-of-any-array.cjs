@@ -23,11 +23,28 @@ function run(v, w, n) {
   }
   return s;
 }
-const arrays = [() => [0.5, 1.5, 2.5], () => [1, 2, 3], () => [1, , 3], () => [], () => ["a", 1, 2], () => Object.freeze([0.5, 1, 2]), () => new Float64Array([0.5, 1, 2]), () => new Uint8Array(3), () => Object.defineProperty([1, 2, 3], 0, { set(x) { this[1] = x; }, get: () => 4 })];
+const arrays = [
+  () => [0.5, 1.5, 2.5],
+  () => [1, 2, 3],
+  () => [1, , 3],
+  () => [],
+  () => ["a", 1, 2],
+  () => Object.freeze([0.5, 1, 2]),
+  () => new Float64Array([0.5, 1, 2]),
+  () => new Uint8Array(3),
+  () =>
+    Object.defineProperty([1, 2, 3], 0, {
+      set(x) {
+        this[1] = x;
+      },
+      get: () => 4,
+    }),
+];
 for (const a of arrays) {
   for (const b of arrays) {
     for (const n of [4, 12]) {
-      const v = new Vector(a()), w = new Vector(b());
+      const v = new Vector(a()),
+        w = new Vector(b());
       try {
         console.log(show(run(v, w, n)), Array.from(v.d, show).join(), Array.from(w.d, show).join());
       } catch (error) {

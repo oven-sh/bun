@@ -10,7 +10,11 @@ function byKeys(rows, keys) {
   }
   return out.join(" ");
 }
-const people = [{ age: 3, name: "a" }, { age: 4, name: "b" }, { age: 3, name: "a", extra: 1 }];
+const people = [
+  { age: 3, name: "a" },
+  { age: 4, name: "b" },
+  { age: 3, name: "a", extra: 1 },
+];
 console.log(byKeys(people, ["age", "name"]));
 console.log(byKeys(people, ["extra", "none"]));
 console.log(byKeys([], ["x"]), byKeys([{ k: 1.5 }, { k: "1.5" }, { k: null }], ["k"]));

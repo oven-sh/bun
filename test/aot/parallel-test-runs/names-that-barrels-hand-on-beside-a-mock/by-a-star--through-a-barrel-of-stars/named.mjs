@@ -1,2 +1,4 @@
 import { v } from "./p.mjs";
-export function seen() { return v; }
+export function seen() {
+  return v;
+}

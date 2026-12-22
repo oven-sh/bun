@@ -1,1 +1,2 @@
-export const made = 5, mine = 6;
+export const made = 5,
+  mine = 6;

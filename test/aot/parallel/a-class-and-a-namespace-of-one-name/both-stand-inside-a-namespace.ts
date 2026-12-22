@@ -2,7 +2,9 @@ const start = Number(process.argv[2] ?? 3);
 namespace Outer {
   export class Token {
     static #count = 0;
-    static next() { return ++Token.#count; }
+    static next() {
+      return ++Token.#count;
+    }
   }
   export namespace Token {
     export const first = Token.next();

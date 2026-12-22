@@ -3,6 +3,6 @@ const unknown = JSON.parse('{"get": 1, "has": 2, "apply": 3, "construct": 4, "ow
 console.log(unknown.get, unknown.has, unknown.apply, unknown.construct, unknown.ownKeys);
 function reader() {
   const root = globalThis;
-  return (text) => root.parseInt(text, 16) + root.Math.max(1, 2);
+  return text => root.parseInt(text, 16) + root.Math.max(1, 2);
 }
 console.log(reader()("ff"));

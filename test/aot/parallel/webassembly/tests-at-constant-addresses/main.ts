@@ -6,7 +6,8 @@
 // Env of the executable: BUN_JSC_crashIfInterpreterIsUsed=1
 import path from "./module.wasm";
 
-const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()))).exports as any;
+const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer())))
+  .exports as any;
 const bytes = new Uint8Array(e.memory.buffer);
 const rows = new Map<string, string[]>();
 for (const pattern of [0, 0xff, 0x01, 0x80, 0x55]) {

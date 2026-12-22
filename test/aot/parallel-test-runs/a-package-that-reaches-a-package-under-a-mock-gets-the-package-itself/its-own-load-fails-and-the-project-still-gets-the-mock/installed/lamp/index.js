@@ -1,1 +1,7 @@
-exports.seen = () => { try { return require("wick").width(); } catch (error) { return "caught " + error.name; } };
+exports.seen = () => {
+  try {
+    return require("wick").width();
+  } catch (error) {
+    return "caught " + error.name;
+  }
+};

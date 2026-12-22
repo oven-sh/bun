@@ -5,6 +5,10 @@ test("a", async () => {
   await import("loom/weft.mjs");
   await import("reed/dent.mjs");
   let word;
-  try { word = (await import("./whole.mjs")).look(); } catch (error) { word = error.name; }
+  try {
+    word = (await import("./whole.mjs")).look();
+  } catch (error) {
+    word = error.name;
+  }
   console.log(word);
 });

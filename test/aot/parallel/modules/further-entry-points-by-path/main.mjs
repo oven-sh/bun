@@ -3,8 +3,14 @@
 // Env of the executable: BUN_JSC_crashIfInterpreterIsUsed=1
 // Each part exports the promise behind which it has printed its last line. A wait of a millisecond stood here, and `bun main.mjs` itself printed in three orders.
 console.log("# package-names");
-await (await import("./package-names/app/main.cjs")).default;
+await (
+  await import("./package-names/app/main.cjs")
+).default;
 console.log("# exported-names");
-await (await import("./exported-names/app/main.cjs")).default;
+await (
+  await import("./exported-names/app/main.cjs")
+).default;
 console.log("# files");
-await (await import("./files/app/main.cjs")).default;
+await (
+  await import("./files/app/main.cjs")
+).default;

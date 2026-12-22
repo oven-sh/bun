@@ -34,7 +34,9 @@ sayCurrent(`${setUpPrefix}host instances`);
 await addHostInstances(realm);
 sayCurrent(`${setUpPrefix}targets`);
 
-const traceSet = process.env.AOT_NATIVE_CONTRACT_TRACE ? (set: string) => writeFileSync(`${reportsPath}.set`, set) : undefined;
+const traceSet = process.env.AOT_NATIVE_CONTRACT_TRACE
+  ? (set: string) => writeFileSync(`${reportsPath}.set`, set)
+  : undefined;
 const isFinished = new Set(finished);
 const targets = collectTargets(realm, new RegExp(filter));
 for (const [position, target] of targets.entries()) {

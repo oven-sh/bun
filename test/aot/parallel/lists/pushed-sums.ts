@@ -6,11 +6,21 @@ function machine(code: string, given: any[], stack: number[]): string {
     const b = stack.pop()!;
     const a = stack.pop()!;
     switch (code) {
-      case "+": stack.push(a + b); break;
-      case "-": stack.push(a - b); break;
-      case "*": stack.push(a * b); break;
-      case "3*": stack.push(3 * a); break;
-      case "a*a": stack.push(a * a); break;
+      case "+":
+        stack.push(a + b);
+        break;
+      case "-":
+        stack.push(a - b);
+        break;
+      case "*":
+        stack.push(a * b);
+        break;
+      case "3*":
+        stack.push(3 * a);
+        break;
+      case "a*a":
+        stack.push(a * a);
+        break;
     }
   }
   return stack.map(name).join(" ");
@@ -24,4 +34,6 @@ const rows: any[][] = [
   [1, undefined, 3, , 5, 6],
   [9007199254740991, 4503599627370497, 3, -9007199254740992, 2, 1e308],
 ];
-for (const row of rows) for (const code of ["+", "-", "*", "3*", "a*a"]) for (const start of [[], [1], [0.5]]) console.log(machine(code, row, start.slice()));
+for (const row of rows)
+  for (const code of ["+", "-", "*", "3*", "a*a"])
+    for (const start of [[], [1], [0.5]]) console.log(machine(code, row, start.slice()));

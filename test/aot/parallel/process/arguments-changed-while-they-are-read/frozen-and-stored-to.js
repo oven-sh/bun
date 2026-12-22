@@ -20,13 +20,25 @@ function hasFlag(flag) {
 }
 function change() {
   Object.freeze(process.argv);
-  seen.push(attempt(() => (process.argv[2] = "--added")), attempt(() => process.argv.push("--added")));
+  seen.push(
+    attempt(() => (process.argv[2] = "--added")),
+    attempt(() => process.argv.push("--added")),
+  );
 }
 const atStart = process.argv.length;
 const seen = [];
 for (let i = 0; i < 6; i++) {
   if (i === 3) change();
   const now = attempt(length);
-  seen.push([now === String(atStart) ? "as at the start" : now, attempt(first), attempt(third), attempt(() => hasFlag("--added")), typeof process.argv, Array.isArray(process.argv)].join(" "));
+  seen.push(
+    [
+      now === String(atStart) ? "as at the start" : now,
+      attempt(first),
+      attempt(third),
+      attempt(() => hasFlag("--added")),
+      typeof process.argv,
+      Array.isArray(process.argv),
+    ].join(" "),
+  );
 }
 console.log(seen.join("\n"));

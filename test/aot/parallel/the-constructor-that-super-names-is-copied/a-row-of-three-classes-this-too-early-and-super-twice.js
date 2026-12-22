@@ -1,8 +1,28 @@
 // Three classes in a row, each with a field and a store. `this` in front of `super(..)` throws and makes nothing; a second `super(..)` runs the constructors above once more and then throws.
 let made = 0;
-class Top { a; constructor(x) { made++; this.a = x; } }
-class Middle extends Top { b; constructor(x) { super(x + 1); this.b = x; } }
-class Bottom extends Middle { c; constructor(x, fault) { if (fault === 1) this.c = 0; super(x + 1); if (fault === 2) super(x); this.c = x; } }
+class Top {
+  a;
+  constructor(x) {
+    made++;
+    this.a = x;
+  }
+}
+class Middle extends Top {
+  b;
+  constructor(x) {
+    super(x + 1);
+    this.b = x;
+  }
+}
+class Bottom extends Middle {
+  c;
+  constructor(x, fault) {
+    if (fault === 1) this.c = 0;
+    super(x + 1);
+    if (fault === 2) super(x);
+    this.c = x;
+  }
+}
 function run(count) {
   const parts = [];
   for (let i = 0; i < count; i++) {

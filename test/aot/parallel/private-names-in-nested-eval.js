@@ -65,7 +65,11 @@ console.log(new Methods().call(), Methods.callStatic());
 console.log(new (new Outer().make())().both());
 for (const source of ['eval("this.#missing")', 'eval("class X { m() { return this.#other; } }")']) {
   try {
-    console.log(function () { return eval(source); }.call(fields));
+    console.log(
+      function () {
+        return eval(source);
+      }.call(fields),
+    );
   } catch (error) {
     console.log(error.name, error.message);
   }

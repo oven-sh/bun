@@ -4,12 +4,36 @@
 // COUNTER: ObjectsParsedIntoRecords >= 8000
 // COUNTER: ObjectsParsedIntoOrdinaryObjects >= 1000
 // Env of the executable: BUN_JSC_verifyGC=1
-interface Wide { a?: number; b?: number; c?: number; d?: number; e?: number; f?: number; g?: number; h?: number }
-function sum(rows: Wide[]): number { let s = 0; for (const r of rows) s += (r.a ?? 0) * 3 + (r.g ?? 0) + (r.h ?? 0); return s; }
+interface Wide {
+  a?: number;
+  b?: number;
+  c?: number;
+  d?: number;
+  e?: number;
+  f?: number;
+  g?: number;
+  h?: number;
+}
+function sum(rows: Wide[]): number {
+  let s = 0;
+  for (const r of rows) s += (r.a ?? 0) * 3 + (r.g ?? 0) + (r.h ?? 0);
+  return s;
+}
 const texts: string[] = [];
-(function walk(left: string[], done: string[]): void { if (!left.length) { texts.push("{" + done.map((k, i) => '"' + k + '":' + i).join() + "}"); return; } for (const k of left) walk(left.filter(x => x !== k), [...done, k]); })(["a", "b", "c", "d", "e", "f", "g"], []);
+(function walk(left: string[], done: string[]): void {
+  if (!left.length) {
+    texts.push("{" + done.map((k, i) => '"' + k + '":' + i).join() + "}");
+    return;
+  }
+  for (const k of left)
+    walk(
+      left.filter(x => x !== k),
+      [...done, k],
+    );
+})(["a", "b", "c", "d", "e", "f", "g"], []);
 const text = "[" + texts.join() + "]";
 const first: Wide[] = JSON.parse(text);
 Bun.gc(true);
 const second: Wide[] = JSON.parse(text);
-console.log(first.length + second.length, sum(first), sum(second)); export {};
+console.log(first.length + second.length, sum(first), sum(second));
+export {};

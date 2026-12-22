@@ -9,5 +9,11 @@ test("what lies behind the end", async () => {
   vi.resetModules();
   console.log("SAID taken", key in require.cache, require("./part.cjs").n, globalThis.runs);
   vi.doUnmock("./part.cjs");
-  console.log("SAID ended", key in require.cache, require("./part.cjs").n, require("./part.cjs") === held, globalThis.runs);
+  console.log(
+    "SAID ended",
+    key in require.cache,
+    require("./part.cjs").n,
+    require("./part.cjs") === held,
+    globalThis.runs,
+  );
 });

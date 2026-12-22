@@ -3,7 +3,10 @@
 function make(kind) {
   const made = {};
   Object.defineProperty(made, "inner", { value: { kind, seen: 0 }, enumerable: false });
-  made.inner.run = payload => { made.inner.seen++; return payload.value + 1; };
+  made.inner.run = payload => {
+    made.inner.seen++;
+    return payload.value + 1;
+  };
   return made;
 }
 const one = make("first");

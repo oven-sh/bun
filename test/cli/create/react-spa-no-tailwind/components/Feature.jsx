@@ -12,9 +12,7 @@ export default function Feature({ icon, title, description, highlight }) {
             {description.split(highlight).map((part, i, arr) => (
               <React.Fragment key={i}>
                 {part}
-                {i < arr.length - 1 && (
-                  <span className="highlight">{highlight}</span>
-                )}
+                {i < arr.length - 1 && <span className="highlight">{highlight}</span>}
               </React.Fragment>
             ))}
           </>

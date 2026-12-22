@@ -39,7 +39,10 @@ const boxes = {
   missingHeight: () => ({ width: 3 }),
   big: () => ({ width: 3n, height: 4n }),
   mixedBig: () => ({ width: 3n, height: 4 }),
-  objects: () => ({ width: { valueOf: () => (log.push("valueOf width"), 3) }, height: { valueOf: () => (log.push("valueOf height"), 4) } }),
+  objects: () => ({
+    width: { valueOf: () => (log.push("valueOf width"), 3) },
+    height: { valueOf: () => (log.push("valueOf height"), 4) },
+  }),
   list: () => [3, 4],
   text: () => "box",
   nothing: () => null,
@@ -52,11 +55,21 @@ export function seen(name) {
 }
 export function halfSeen(name) {
   const box = boxes[name]();
-  return [area.call(null, box), perimeter.apply(null, [box]), scaled.bind(null, box)(2), [[box, { width: 2, height: 2 }]].map(widest)[0] === box];
+  return [
+    area.call(null, box),
+    perimeter.apply(null, [box]),
+    scaled.bind(null, box)(2),
+    [[box, { width: 2, height: 2 }]].map(widest)[0] === box,
+  ];
 }
 export function unseen(name) {
   const box = boxes[name]();
   const call = new Function("measure", "name", "operands", "return measure[name](...operands)");
-  return [call(measure, "area", [box]), call(measure, "perimeter", [box]), call(measure, "scaled", [box, 2]), call(measure, "widest", [[box, { width: 2, height: 2 }]]) === box];
+  return [
+    call(measure, "area", [box]),
+    call(measure, "perimeter", [box]),
+    call(measure, "scaled", [box, 2]),
+    call(measure, "widest", [[box, { width: 2, height: 2 }]]) === box,
+  ];
 }
 export const names = Object.keys(boxes);

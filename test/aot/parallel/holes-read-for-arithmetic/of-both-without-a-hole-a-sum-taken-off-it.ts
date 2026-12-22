@@ -1,8 +1,12 @@
 // a list of both, without a hole: what is read is a sum taken off it
 function run(list: number[], w: any) {
-  let t = 0, u = 1, n = 0;
+  let t = 0,
+    u = 1,
+    n = 0;
   let last: unknown = "none";
-  for (let i = 0; i < list.length; i++) { t = list[i] - t; }
+  for (let i = 0; i < list.length; i++) {
+    t = list[i] - t;
+  }
   return [t, u, n, String(last), String(w)].join(":");
 }
 const list: number[] = [1, 2.5, 3, 4.5, 5, 6.5];

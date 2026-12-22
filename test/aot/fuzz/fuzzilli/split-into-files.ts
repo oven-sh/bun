@@ -365,7 +365,7 @@ export function splitIntoFiles(text: string, extension: string) {
     lines.filter((_, index) => !items.some(item => index >= item.first && index <= item.last)).join("\n"),
   );
   const byName = new Map([...able].map(item => [item.name, item]));
-  for (let shrank = true; shrank; ) {
+  for (let shrank = true; shrank;) {
     shrank = false;
     for (const item of able) {
       const stays =

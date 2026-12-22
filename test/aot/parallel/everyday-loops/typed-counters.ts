@@ -12,6 +12,13 @@ function classify(grid: number[][]): Record<Kind, number> & { order: Kind[] } {
   }
   return out;
 }
-console.log(JSON.stringify(classify([[0, 1, 2], [0.5, 1.5, 2.5]])));
+console.log(
+  JSON.stringify(
+    classify([
+      [0, 1, 2],
+      [0.5, 1.5, 2.5],
+    ]),
+  ),
+);
 console.log(JSON.stringify(classify([[NaN, -0, Infinity]])));
 console.log(JSON.stringify(classify([])), JSON.stringify(classify([[], [1]])));

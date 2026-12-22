@@ -30,7 +30,7 @@ for (let k = 0; k < 1000; k++) {
   const journey = journeys[k & 1];
   total += journey.turn();
   if (k % 200 === 199) {
-    journey[unknown.deed]([unknown, journeys[0], undefined][(k + 1) / 200 % 3]);
+    journey[unknown.deed]([unknown, journeys[0], undefined][((k + 1) / 200) % 3]);
     const [title, remainder] = journey.plan.given;
     console.log(Object.keys(remainder).join(), title, journeys[0].plan.title, journeys[0].stops.length);
   }
@@ -51,17 +51,55 @@ function withoutComputed(value, key) {
 const named = new Named();
 const literal = { name: "literal", size: 1, deep: { name: "inner" } };
 const frozen = Object.freeze({ name: "frozen", size: 2 });
-const getter = { get name() { return "got"; }, set name(value) {}, size: 4 };
-for (const value of [named, literal, frozen, getter, [1, 2], "text", 5, () => 1, new Map(), Object.create({ name: "above" }), Object.assign(Object.create(null), { name: 1, x: 2 }), new Proxy({ name: "p", q: 1 }, {})]) {
+const getter = {
+  get name() {
+    return "got";
+  },
+  set name(value) {},
+  size: 4,
+};
+for (const value of [
+  named,
+  literal,
+  frozen,
+  getter,
+  [1, 2],
+  "text",
+  5,
+  () => 1,
+  new Map(),
+  Object.create({ name: "above" }),
+  Object.assign(Object.create(null), { name: 1, x: 2 }),
+  new Proxy({ name: "p", q: 1 }, {}),
+]) {
   for (let k = 0; k < 40; k++) without(value);
   const rest = without(value);
-  console.log(show(rest), rest.name, "name" in rest, Object.getPrototypeOf(rest) === Object.prototype, rest instanceof Named, show(withoutTwo(value)), show(withoutComputed(value, "size")));
+  console.log(
+    show(rest),
+    rest.name,
+    "name" in rest,
+    Object.getPrototypeOf(rest) === Object.prototype,
+    rest instanceof Named,
+    show(withoutTwo(value)),
+    show(withoutComputed(value, "size")),
+  );
   rest.name = "new";
   rest.more = 1;
   delete rest.size;
   console.log(show(rest), Object.keys(rest).join());
 }
-console.log(named.name, named.size, named.area, show(named), literal.name, literal.deep.name, show(literal), frozen.name, getter.name, show(getter));
+console.log(
+  named.name,
+  named.size,
+  named.area,
+  show(named),
+  literal.name,
+  literal.deep.name,
+  show(literal),
+  frozen.name,
+  getter.name,
+  show(getter),
+);
 for (const value of [null, undefined]) {
   try {
     without(value);
@@ -70,7 +108,13 @@ for (const value of [null, undefined]) {
   }
 }
 const copy = without(named);
-console.log(copy.size, copy.area, Object.keys(copy).length, show({ ...copy, name: "again" }), show({ ...named, name: undefined }));
+console.log(
+  copy.size,
+  copy.area,
+  Object.keys(copy).length,
+  show({ ...copy, name: "again" }),
+  show({ ...named, name: undefined }),
+);
 let size = 0;
 for (let k = 0; k < 2000; k++) {
   const { name, ...rest } = k % 3 ? new Named() : { name: k, size: 1, k };

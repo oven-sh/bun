@@ -2,20 +2,32 @@ let tally = 0;
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
 }
 const set = new Set<number>([1, 2, 3]);
-const map = new Map<number, number>([[1, 10], [2, 20]]);
+const map = new Map<number, number>([
+  [1, 10],
+  [2, 20],
+]);
 const label: string = "abc";
-function pickList(list: Item[], x: number): Item[] { if (x === 2) throw new RangeError("two"); return list; }
-function* pick(flag: boolean): Generator<number> { for (let i = 0; i < 2; i++) yield i; for (let j = 0; j < (flag ? 2 : 1); j++) yield 10 + j; }
+function pickList(list: Item[], x: number): Item[] {
+  if (x === 2) throw new RangeError("two");
+  return list;
+}
+function* pick(flag: boolean): Generator<number> {
+  for (let i = 0; i < 2; i++) yield i;
+  for (let j = 0; j < (flag ? 2 : 1); j++) yield 10 + j;
+}
 function drive(list: Item[], at: number, flag: boolean): number {
   const item = list[at];
   if (item.skip) return -1;
   let sum = item.weight;
   for (const x of pick(flag)) {
-    
-    const copy = [...list]; sum = (sum + copy.length + copy[0].weight + x) | 0;
+    const copy = [...list];
+    sum = (sum + copy.length + copy[0].weight + x) | 0;
   }
   return sum;
 }

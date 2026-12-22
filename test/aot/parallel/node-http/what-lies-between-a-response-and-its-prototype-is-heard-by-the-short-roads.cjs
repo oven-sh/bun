@@ -4,21 +4,50 @@
 const http = require("node:http");
 const net = require("node:net");
 // Runs the event loop that many times: jobs, errors that nobody handles and what has arrived run each time, and no clock decides.
-const spinEventLoop = async (count = 20) => { while (count-- > 0) await new Promise(done => setImmediate(done)); };
+const spinEventLoop = async (count = 20) => {
+  while (count-- > 0) await new Promise(done => setImmediate(done));
+};
 const names = { response: "_callPendingCallbacks detachSocket getHeader socket" };
 const deeds = ["a getter", "a setter", "not writable", "a function"];
-const define = (object, name, value) => Object.defineProperty(object, name, { value, writable: true, enumerable: true, configurable: true });
+const define = (object, name, value) =>
+  Object.defineProperty(object, name, { value, writable: true, enumerable: true, configurable: true });
 function lay(object, name, deed, note) {
   const above = Object.getPrototypeOf(object);
   let descriptor;
   if (deed === "a getter")
-    descriptor = { configurable: true, get() { note(); return Reflect.get(above, name, this); }, set(value) { define(this, name, value); } };
+    descriptor = {
+      configurable: true,
+      get() {
+        note();
+        return Reflect.get(above, name, this);
+      },
+      set(value) {
+        define(this, name, value);
+      },
+    };
   else if (deed === "a setter")
-    descriptor = { configurable: true, get() { return Reflect.get(above, name, this); }, set(value) { note(); define(this, name, value); } };
-  else if (deed === "not writable") descriptor = { configurable: true, writable: false, value: Reflect.get(above, name, object) };
+    descriptor = {
+      configurable: true,
+      get() {
+        return Reflect.get(above, name, this);
+      },
+      set(value) {
+        note();
+        define(this, name, value);
+      },
+    };
+  else if (deed === "not writable")
+    descriptor = { configurable: true, writable: false, value: Reflect.get(above, name, object) };
   else {
     const found = Reflect.get(above, name, object);
-    descriptor = { configurable: true, writable: true, value: function (...all) { note(); return found.apply(this, all); } };
+    descriptor = {
+      configurable: true,
+      writable: true,
+      value: function (...all) {
+        note();
+        return found.apply(this, all);
+      },
+    };
   }
   Object.setPrototypeOf(object, Object.create(above, { [name]: descriptor }));
 }
@@ -26,7 +55,8 @@ const rows = [];
 for (const object in names) {
   for (const name of names[object].split(" "))
     for (const deed of deeds)
-      for (const moment of ["in the handler, which ends at once", "in the handler", "amid the response"]) rows.push({ object, name, deed, moment });
+      for (const moment of ["in the handler, which ends at once", "in the handler", "amid the response"])
+        rows.push({ object, name, deed, moment });
 }
 const tell = error => (error?.name ?? "thrown") + " " + String(error?.code ?? error?.message ?? error).slice(0, 60);
 let said = [];
@@ -74,7 +104,9 @@ function run(row, done) {
     client?.destroy();
     http.Server.prototype.close.call(server);
     http.Server.prototype.closeAllConnections.call(server);
-    console.log([row.object, row.name, row.deed, row.moment].join(" . ") + ": touched " + touched + " | " + said.join(" | "));
+    console.log(
+      [row.object, row.name, row.deed, row.moment].join(" . ") + ": touched " + touched + " | " + said.join(" | "),
+    );
     spinEventLoop().then(done);
   }
   function ask() {

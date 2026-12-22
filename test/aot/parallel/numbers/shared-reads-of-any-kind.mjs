@@ -28,7 +28,24 @@ function indexed(points) {
   }
   return [a, b, c].map(show).join();
 }
-const values = [1, 0.5, -0, NaN, "7", "", undefined, null, true, 5n, [], [3], { valueOf: () => 4 }, { toString: () => "t" }, Symbol.iterator, 2147483648];
+const values = [
+  1,
+  0.5,
+  -0,
+  NaN,
+  "7",
+  "",
+  undefined,
+  null,
+  true,
+  5n,
+  [],
+  [3],
+  { valueOf: () => 4 },
+  { toString: () => "t" },
+  Symbol.iterator,
+  2147483648,
+];
 for (const run of [sums, indexed]) {
   for (const value of values) {
     for (const at of [0, 3, 7]) {
@@ -43,7 +60,23 @@ for (const run of [sums, indexed]) {
       }
     }
   }
-  const changes = [l => (l[2] = null), l => (l[2] = 5), l => delete l[1].x, l => Object.defineProperty(l[3], "x", { get() { l[4] = { x: "late", y: 1 }; return 2; } }), l => (l[2] = Object.create({ x: 1, y: 2 })), l => (l[1] = { y: 1, z: 2, x: 3 }), l => (l[5] = [1, 2]), l => (l.length = 4), l => (l[6] = new Proxy({ x: 1, y: 2 }, {}))];
+  const changes = [
+    l => (l[2] = null),
+    l => (l[2] = 5),
+    l => delete l[1].x,
+    l =>
+      Object.defineProperty(l[3], "x", {
+        get() {
+          l[4] = { x: "late", y: 1 };
+          return 2;
+        },
+      }),
+    l => (l[2] = Object.create({ x: 1, y: 2 })),
+    l => (l[1] = { y: 1, z: 2, x: 3 }),
+    l => (l[5] = [1, 2]),
+    l => (l.length = 4),
+    l => (l[6] = new Proxy({ x: 1, y: 2 }, {})),
+  ];
   for (const change of changes) {
     const points = parse(Array.from({ length: 8 }, (_, i) => ({ x: i, y: i * 0.5 })));
     change(points);

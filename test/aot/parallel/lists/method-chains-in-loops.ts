@@ -1,6 +1,8 @@
 // In a loop, a chain of methods of lists is walked as a whole behind the test of its first list, so that each further link knows the list it is called on.
 // STATISTIC: MethodChainsKeptInBranches >= 8
-const lists: { [name: string]: number[] } = JSON.parse('{"whole":[1,2,3,4,5,6,7,8,9],"fractions":[0.5,1.5,-2.25,4],"one":[3],"none":[],"beyond":[1,4294967296,9007199254740991]}');
+const lists: { [name: string]: number[] } = JSON.parse(
+  '{"whole":[1,2,3,4,5,6,7,8,9],"fractions":[0.5,1.5,-2.25,4],"one":[3],"none":[],"beyond":[1,4294967296,9007199254740991]}',
+);
 const turns: number = JSON.parse("3");
 const holes: number[] = [1, 2, 3, 4, 5];
 delete holes[2];
@@ -20,10 +22,22 @@ function isKept(value: number): boolean {
 }
 const log: string[] = [];
 function show(value: unknown): string {
-  return Array.isArray(value) ? value.constructor.name + "[" + Array.from(value, show).join() + "]" : typeof value === "object" && value !== null ? JSON.stringify(value) : String(value);
+  return Array.isArray(value)
+    ? value.constructor.name + "[" + Array.from(value, show).join() + "]"
+    : typeof value === "object" && value !== null
+      ? JSON.stringify(value)
+      : String(value);
 }
 function filterMapReduce(list: number[]): void {
-  for (let turn = 0; turn < turns; turn++) log.push(show(list.filter(n => n % 3 !== 0).map(n => n * 2 + turn).reduce((sum, n) => sum + (n & 1023), 0)));
+  for (let turn = 0; turn < turns; turn++)
+    log.push(
+      show(
+        list
+          .filter(n => n % 3 !== 0)
+          .map(n => n * 2 + turn)
+          .reduce((sum, n) => sum + (n & 1023), 0),
+      ),
+    );
 }
 function mapFilter(list: number[]): void {
   for (let turn = 0; turn < turns; turn++) log.push(show(list.map(n => n * 2 + turn).filter(n => n % 4 !== 0)));
@@ -32,19 +46,43 @@ function byName(list: number[]): void {
   for (let turn = 0; turn < turns; turn++) log.push(show(list.filter(isKept).map(half)));
 }
 function overRecords(list: number[]): void {
-  for (let turn = 0; turn < turns; turn++) log.push(show(list.map(n => ({ n, turn })).filter(made => made.n > turn).map(made => made.n - made.turn)));
+  for (let turn = 0; turn < turns; turn++)
+    log.push(
+      show(
+        list
+          .map(n => ({ n, turn }))
+          .filter(made => made.n > turn)
+          .map(made => made.n - made.turn),
+      ),
+    );
 }
 function filterSome(list: number[]): void {
   for (let turn = 0; turn < turns; turn++) log.push(show(list.filter(n => n > turn).some(n => n % 2 === 0)));
 }
 function overTexts(list: number[]): void {
-  for (let turn = 0; turn < turns; turn++) log.push(show(list.map(n => "t" + n).filter(text => text.length > 1).every(text => text.startsWith("t"))));
+  for (let turn = 0; turn < turns; turn++)
+    log.push(
+      show(
+        list
+          .map(n => "t" + n)
+          .filter(text => text.length > 1)
+          .every(text => text.startsWith("t")),
+      ),
+    );
 }
 function filterFind(list: number[]): void {
   for (let turn = 0; turn < turns; turn++) log.push(show(list.filter(n => n > turn).find(n => n % 2 === 1)));
 }
 function overPairs(list: number[]): void {
-  for (let turn = 0; turn < turns; turn++) log.push(show(list.map(n => [n, turn]).map(pair => pair[0] + pair[1]).findIndex(n => n > 4)));
+  for (let turn = 0; turn < turns; turn++)
+    log.push(
+      show(
+        list
+          .map(n => [n, turn])
+          .map(pair => pair[0] + pair[1])
+          .findIndex(n => n > 4),
+      ),
+    );
 }
 function named(list: number[]): void {
   for (let turn = 0; turn < turns; turn++) {
@@ -56,12 +94,30 @@ function named(list: number[]): void {
 function behindReduce(list: number[]): void {
   for (let turn = 0; turn < turns; turn++) {
     log.push(show(list.reduce((built, n) => (built.push(n * turn), built), [] as number[]).map(n => n + 1)));
-    log.push(show(list.reduce((found: any, n) => ({ n, map: (by: (n: number) => number) => by(n) + 1000 }), { map: () => -1 }).map((n: number) => n * 2)));
+    log.push(
+      show(
+        list
+          .reduce((found: any, n) => ({ n, map: (by: (n: number) => number) => by(n) + 1000 }), { map: () => -1 })
+          .map((n: number) => n * 2),
+      ),
+    );
   }
 }
 for (const name of Object.keys(lists)) {
   log.push(name);
-  for (const run of [filterMapReduce, mapFilter, byName, overRecords, filterSome, overTexts, filterFind, overPairs, named, behindReduce]) run(lists[name]);
+  for (const run of [
+    filterMapReduce,
+    mapFilter,
+    byName,
+    overRecords,
+    filterSome,
+    overTexts,
+    filterFind,
+    overPairs,
+    named,
+    behindReduce,
+  ])
+    run(lists[name]);
 }
 // A callback of a later link throws, and one of an earlier link changes the list that it goes over.
 for (let turn = 0; turn < turns + 1; turn++) {

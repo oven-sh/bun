@@ -1,4 +1,5 @@
-const limit = 5, unit = "day";
+const limit = 5,
+  unit = "day";
 let step = 2;
 var last = -1;
 var __defProp = Object.defineProperty;
@@ -10,7 +11,10 @@ __export(lib_exports, { limit: () => limit, unit: () => unit, step: () => step, 
 function add(a, b) {
   return a + b;
 }
-export const sum = values => values.reduce((total, value) => lib_exports.add(total, value) * lib_exports.step, lib_exports.limit);
+export const sum = values =>
+  values.reduce((total, value) => lib_exports.add(total, value) * lib_exports.step, lib_exports.limit);
 export function text() {
-  return [lib_exports.unit, lib_exports.last, () => lib_exports.limit].map(it => (typeof it === "function" ? it() : it)).join();
+  return [lib_exports.unit, lib_exports.last, () => lib_exports.limit]
+    .map(it => (typeof it === "function" ? it() : it))
+    .join();
 }

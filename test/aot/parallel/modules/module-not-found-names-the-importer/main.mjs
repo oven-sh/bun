@@ -4,7 +4,9 @@ import * as esm from "./lib/deep/asks.mjs";
 const say = (what, v) =>
   console.log(
     what + ":",
-    String(v).replaceAll("\n", " ~ ").replaceAll(import.meta.dir, "<dir>"),
+    String(v)
+      .replaceAll("\n", " ~ ")
+      .replaceAll(import.meta.dir, "<dir>"),
   );
 say("require(computed package)", cjs.computed("no-such-" + "package"));
 say("require(computed file)", cjs.computed("./no-such-" + "file.js"));

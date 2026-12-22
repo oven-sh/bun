@@ -28,7 +28,8 @@ for (let k = 0; k < 20000; k++) {
   const d = halves(whole);
   const e = texts(a);
   total += a.length + (a[0] ?? -1) + b.length + b[b.length - 1]! + c[k & 7]! + d[k & 7]! + e.length;
-  if (k % 5000 === 0) last += JSON.stringify([a, b, c, d, e, kept(holey, 2), doubled(holey), Object.keys(doubled(holey))]) + "\n";
+  if (k % 5000 === 0)
+    last += JSON.stringify([a, b, c, d, e, kept(holey, 2), doubled(holey), Object.keys(doubled(holey))]) + "\n";
 }
 console.log(total);
 console.log(last);

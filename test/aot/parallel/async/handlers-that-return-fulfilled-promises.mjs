@@ -4,7 +4,11 @@ const out = [];
 const log = text => out.push(String(text));
 const storage = new AsyncLocalStorage();
 const show = value =>
-  value === null || typeof value !== "object" ? `${typeof value} ${Object.is(value, -0) ? "-0" : String(value)}` : value instanceof Promise ? "promise" : `{${Object.keys(value)}}`;
+  value === null || typeof value !== "object"
+    ? `${typeof value} ${Object.is(value, -0) ? "-0" : String(value)}`
+    : value instanceof Promise
+      ? "promise"
+      : `{${Object.keys(value)}}`;
 
 const never = async value => value;
 const soon = async value => (await null, value);
@@ -31,7 +35,28 @@ ownThen.then = function (onFulfilled, onRejected) {
   return Promise.prototype.then.call(this, onFulfilled, onRejected);
 };
 
-const values = [undefined, null, -0, NaN, 2 ** 53, "text", "ro".repeat(2) + "pe", 10n ** 20n, Symbol.for("symbol"), true, { a: 1 }, [1], Object.freeze({ frozen: 1 }), { then: 5 }, () => 1, kept, Mine.resolve("mine"), ownThen, thenable("inner"), Object.create(null)];
+const values = [
+  undefined,
+  null,
+  -0,
+  NaN,
+  2 ** 53,
+  "text",
+  "ro".repeat(2) + "pe",
+  10n ** 20n,
+  Symbol.for("symbol"),
+  true,
+  { a: 1 },
+  [1],
+  Object.freeze({ frozen: 1 }),
+  { then: 5 },
+  () => 1,
+  kept,
+  Mine.resolve("mine"),
+  ownThen,
+  thenable("inner"),
+  Object.create(null),
+];
 const handlers = {
   resolve: value => Promise.resolve(value),
   empty: () => Promise.resolve(),
@@ -126,7 +151,8 @@ for (const name of Object.keys(handlers)) {
       never("awaited").then(handler),
     ];
     if (name !== "throws") queueMicrotask(() => void handler("dropped")?.catch?.(() => {}));
-    for (const one of await Promise.allSettled(results)) log(one.status + " " + (one.status === "fulfilled" ? show(one.value) : one.reason.message));
+    for (const one of await Promise.allSettled(results))
+      log(one.status + " " + (one.status === "fulfilled" ? show(one.value) : one.reason.message));
     await beside;
     await new Promise(resolve => setImmediate(resolve));
   }

@@ -9,7 +9,10 @@ test("catch calls the then that it finds", () => {
   const list: Promise<number>[] = [];
   for (let i = 0; i < 300; i++) list.push(Promise.resolve(i));
   const real = Promise.prototype.then;
-  Promise.prototype.then = function (this: any, a: any, b: any) { calls++; return real.call(this, a, b); } as any;
+  Promise.prototype.then = function (this: any, a: any, b: any) {
+    calls++;
+    return real.call(this, a, b);
+  } as any;
   try {
     caught(list);
   } finally {

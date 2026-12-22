@@ -1,7 +1,9 @@
 const kept: (() => number)[] = [];
 function walk(depth: number, keepAt: number): number {
   let total = depth * 10;
-  function add(x: number) { total += x; }
+  function add(x: number) {
+    total += x;
+  }
   if (depth === keepAt) kept.push(() => total);
   if (depth) add(walk(depth - 1, keepAt));
   add(1);

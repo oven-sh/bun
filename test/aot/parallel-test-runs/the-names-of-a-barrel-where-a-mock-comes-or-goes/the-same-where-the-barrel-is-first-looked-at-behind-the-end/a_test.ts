@@ -4,5 +4,13 @@ vi.mock("./lib.ts", () => ({ kept: "mock kept", fn: () => "mock fn", added: "moc
 test("t", async () => {
   vi.doUnmock("./lib.ts");
   console.log("SAID later", (await import("./later.ts")).names());
-  console.log("SAID behind a later load", Object.keys(barrel).sort().join("+"), "|", barrel.fn(), barrel.kept, String(barrel.dropped), String(barrel.added));
+  console.log(
+    "SAID behind a later load",
+    Object.keys(barrel).sort().join("+"),
+    "|",
+    barrel.fn(),
+    barrel.kept,
+    String(barrel.dropped),
+    String(barrel.added),
+  );
 });

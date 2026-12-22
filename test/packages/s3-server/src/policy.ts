@@ -22,8 +22,7 @@ export interface PolicyStatement {
 
 /** `"*"` means everyone, anonymous requests included. */
 export type PolicyPrincipal =
-  | "*"
-  | { aws?: string[]; canonicalUser?: string[]; service?: string[]; federated?: string[] };
+  "*" | { aws?: string[]; canonicalUser?: string[]; service?: string[]; federated?: string[] };
 
 export interface BucketPolicy {
   /** The document exactly as the client sent it. GetBucketPolicy returns this text. */

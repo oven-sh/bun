@@ -43,18 +43,34 @@ function inPieces(failsAt: number): ReadableStream {
 const bodies: Record<string, () => string | ReadableStream> = {
   "a text": () => text,
   "pieces": () => inPieces(Infinity),
-  "pieces cut short": () => new ReadableStream({ pull: controller => (controller.enqueue(bytes.slice(0, 6)), controller.close()) }),
+  "pieces cut short": () =>
+    new ReadableStream({ pull: controller => (controller.enqueue(bytes.slice(0, 6)), controller.close()) }),
   "a pull that throws at once": () => inPieces(0),
   "a pull that throws later": () => inPieces(6),
   "an error": () => new ReadableStream({ pull: controller => controller.error(new RangeError("no")) }),
-  "filled at the start": () => new ReadableStream({ start: controller => (controller.enqueue(bytes), controller.close()) }),
+  "filled at the start": () =>
+    new ReadableStream({ start: controller => (controller.enqueue(bytes), controller.close()) }),
   "strings": () => new ReadableStream({ pull: controller => (controller.enqueue(text), controller.close()) }),
-  "a direct stream": () => new ReadableStream({ type: "direct", pull: (controller: any) => (controller.write(bytes), controller.close()) } as any),
+  "a direct stream": () =>
+    new ReadableStream({
+      type: "direct",
+      pull: (controller: any) => (controller.write(bytes), controller.close()),
+    } as any),
   "a stream of a blob": () => new Blob([text]).stream(),
   "a transform": () => new Blob([text]).stream().pipeThrough(new TransformStream()),
 };
 for (const [name, make] of Object.entries(bodies)) {
   const request = () => new Request("http://localhost/", { method: "POST", body: make() });
-  console.log(name + ": response", await turnsOf(() => ofResponse(new Response(make()))), "| untyped", await turnsOf(() => untyped(new Response(make()))));
-  console.log(name + ": request", await turnsOf(() => ofRequest(request())), "| untyped", await turnsOf(() => untyped(request())));
+  console.log(
+    name + ": response",
+    await turnsOf(() => ofResponse(new Response(make()))),
+    "| untyped",
+    await turnsOf(() => untyped(new Response(make()))),
+  );
+  console.log(
+    name + ": request",
+    await turnsOf(() => ofRequest(request())),
+    "| untyped",
+    await turnsOf(() => untyped(request())),
+  );
 }

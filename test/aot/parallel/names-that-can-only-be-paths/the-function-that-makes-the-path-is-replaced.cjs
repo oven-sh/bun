@@ -19,12 +19,36 @@ const last = (...parts) => parts[parts.length - 1];
 let asked = 0;
 const twoTexts = () => ({ toString: () => (asked++ ? name : "/none") });
 
-row("join answers the name", () => (path.join = last), () => require(path.join(__dirname, name)));
-row("resolve answers the name", () => (path.resolve = last), () => require(path.resolve(name)));
-row("resolve answers the name, import", () => (path.resolve = last), () => import(path.resolve(name)));
-row("resolve answers an object", () => (path.resolve = twoTexts), () => require(path.resolve(name)));
-row("join answers another path from the root", () => (path.join = () => "/none"), () => require(path.join(__dirname, name)));
-row("join does what it did", () => (path.join = (...parts) => join(...parts)), () => require(path.join(__dirname, "none-" + name)));
+row(
+  "join answers the name",
+  () => (path.join = last),
+  () => require(path.join(__dirname, name)),
+);
+row(
+  "resolve answers the name",
+  () => (path.resolve = last),
+  () => require(path.resolve(name)),
+);
+row(
+  "resolve answers the name, import",
+  () => (path.resolve = last),
+  () => import(path.resolve(name)),
+);
+row(
+  "resolve answers an object",
+  () => (path.resolve = twoTexts),
+  () => require(path.resolve(name)),
+);
+row(
+  "join answers another path from the root",
+  () => (path.join = () => "/none"),
+  () => require(path.join(__dirname, name)),
+);
+row(
+  "join does what it did",
+  () => (path.join = (...parts) => join(...parts)),
+  () => require(path.join(__dirname, "none-" + name)),
+);
 
 (async () => {
   for (const run of rows) await run();

@@ -5,4 +5,6 @@ test("a", async () => {
   console.log("actual", jest.requireActual("./data.json").v);
 });
 
-afterAll(() => { Bun.gc(true); });
+afterAll(() => {
+  Bun.gc(true);
+});

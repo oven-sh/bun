@@ -2,7 +2,13 @@
 // STATISTIC: ByteLiteralsEncoded = 0
 function kindOf(value) {
   const prototype = Object.getPrototypeOf(value);
-  return [value.constructor.name, prototype === Buffer.prototype, prototype === Uint8Array.prototype, Buffer.isBuffer(value), String(value)].join(" ");
+  return [
+    value.constructor.name,
+    prototype === Buffer.prototype,
+    prototype === Uint8Array.prototype,
+    Buffer.isBuffer(value),
+    String(value),
+  ].join(" ");
 }
 function attempt(label, make) {
   try {

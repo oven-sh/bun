@@ -107,7 +107,18 @@ const environments: Record<string, Record<string, string>> = {
 export function programsOfEveryLocale(): Program[] {
   return Object.entries(programs).flatMap(([name, text]) =>
     Object.entries(environments)
-      .filter(([environment]) => environment === "" || name.includes("environment") || /^(date|number|locale-compare|temporal|case)/.test(name))
-      .map(([environment, env]) => ({ corpus: "locales", name: environment ? `${name}, ${environment}` : name, entry: "program.mjs", files: () => ({ "program.mjs": shown + text + "\n" }), env })),
+      .filter(
+        ([environment]) =>
+          environment === "" ||
+          name.includes("environment") ||
+          /^(date|number|locale-compare|temporal|case)/.test(name),
+      )
+      .map(([environment, env]) => ({
+        corpus: "locales",
+        name: environment ? `${name}, ${environment}` : name,
+        entry: "program.mjs",
+        files: () => ({ "program.mjs": shown + text + "\n" }),
+        env,
+      })),
   );
 }

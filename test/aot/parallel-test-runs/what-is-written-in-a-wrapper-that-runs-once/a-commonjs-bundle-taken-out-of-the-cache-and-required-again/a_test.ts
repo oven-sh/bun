@@ -11,8 +11,19 @@ test("a bundle that is required again", () => {
   const second = require("./bundle.cjs");
   const two = second.make(2);
   console.log("SEEN", first === second, first.Point === second.Point, first.runs(), second.runs());
-  console.log("SEEN", one instanceof first.Point, one instanceof second.Point, two instanceof first.Point, two instanceof second.Point);
-  console.log("SEEN", Object.getPrototypeOf(one) === first.Point.prototype, Object.getPrototypeOf(two) === second.Point.prototype, first.Point.prototype === second.Point.prototype);
+  console.log(
+    "SEEN",
+    one instanceof first.Point,
+    one instanceof second.Point,
+    two instanceof first.Point,
+    two instanceof second.Point,
+  );
+  console.log(
+    "SEEN",
+    Object.getPrototypeOf(one) === first.Point.prototype,
+    Object.getPrototypeOf(two) === second.Point.prototype,
+    first.Point.prototype === second.Point.prototype,
+  );
   console.log("SEEN", first.Point.has(one), first.Point.has(two), second.Point.has(one), second.Point.has(two));
   console.log("SEEN", one.sum(), two.sum(), first.count(), second.count(), first.Point.made, second.Point.made);
   first.make(3);

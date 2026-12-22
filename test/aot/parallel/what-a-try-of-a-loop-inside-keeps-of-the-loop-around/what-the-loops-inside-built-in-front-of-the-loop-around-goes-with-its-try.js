@@ -1,7 +1,55 @@
 // Each loop in the row builds a product of its own in front of the loop around, more of them than are found without a table; the last loop undoes the try of the loop around.
 const unseen = x => [x][JSON.parse("0")];
 function hoists(m, last) {
-  let sum = 0, x0 = 0, x1 = 0, x2 = 0, x3 = 0, x4 = 0, x5 = 0, x6 = 0, x7 = 0, x8 = 0, x9 = 0, x10 = 0, x11 = 0, x12 = 0, x13 = 0, x14 = 0, x15 = 0, x16 = 0, x17 = 0, x18 = 0, x19 = 0, x20 = 0, x21 = 0, x22 = 0, x23 = 0, x24 = 0, x25 = 0, x26 = 0, x27 = 0, x28 = 0, x29 = 0, x30 = 0, x31 = 0, x32 = 0, x33 = 0, x34 = 0, x35 = 0, x36 = 0, x37 = 0, x38 = 0, x39 = 0, x40 = 0, x41 = 0, x42 = 0, x43 = 0, x44 = 0, x45 = 0, x46 = 0, x47 = 0;
+  let sum = 0,
+    x0 = 0,
+    x1 = 0,
+    x2 = 0,
+    x3 = 0,
+    x4 = 0,
+    x5 = 0,
+    x6 = 0,
+    x7 = 0,
+    x8 = 0,
+    x9 = 0,
+    x10 = 0,
+    x11 = 0,
+    x12 = 0,
+    x13 = 0,
+    x14 = 0,
+    x15 = 0,
+    x16 = 0,
+    x17 = 0,
+    x18 = 0,
+    x19 = 0,
+    x20 = 0,
+    x21 = 0,
+    x22 = 0,
+    x23 = 0,
+    x24 = 0,
+    x25 = 0,
+    x26 = 0,
+    x27 = 0,
+    x28 = 0,
+    x29 = 0,
+    x30 = 0,
+    x31 = 0,
+    x32 = 0,
+    x33 = 0,
+    x34 = 0,
+    x35 = 0,
+    x36 = 0,
+    x37 = 0,
+    x38 = 0,
+    x39 = 0,
+    x40 = 0,
+    x41 = 0,
+    x42 = 0,
+    x43 = 0,
+    x44 = 0,
+    x45 = 0,
+    x46 = 0,
+    x47 = 0;
   for (let r = 0; r < m; r++) {
     for (let i = 0; i < m; i++) x0 += i * (m * 0.5) + sum;
     for (let i = 0; i < m; i++) x1 += i * (m * 1.5);
@@ -50,8 +98,68 @@ function hoists(m, last) {
     for (let i = 0; i < m; i++) x44 += i * (m * 44.5);
     for (let i = 0; i < m; i++) x45 += i * (m * 45.5);
     for (let i = 0; i < m; i++) x46 += i * (m * 46.5);
-    for (let i = 0; i < m; i++) { x47 += i * (m * 47.5); if (r === 1 && i === 0) sum = last; }
+    for (let i = 0; i < m; i++) {
+      x47 += i * (m * 47.5);
+      if (r === 1 && i === 0) sum = last;
+    }
   }
-  return typeof sum + ":" + sum + "|" + typeof x0 + ":" + x0 + "|" + (0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11 + x12 + x13 + x14 + x15 + x16 + x17 + x18 + x19 + x20 + x21 + x22 + x23 + x24 + x25 + x26 + x27 + x28 + x29 + x30 + x31 + x32 + x33 + x34 + x35 + x36 + x37 + x38 + x39 + x40 + x41 + x42 + x43 + x44 + x45 + x46 + x47);
+  return (
+    typeof sum +
+    ":" +
+    sum +
+    "|" +
+    typeof x0 +
+    ":" +
+    x0 +
+    "|" +
+    (0 +
+      x1 +
+      x2 +
+      x3 +
+      x4 +
+      x5 +
+      x6 +
+      x7 +
+      x8 +
+      x9 +
+      x10 +
+      x11 +
+      x12 +
+      x13 +
+      x14 +
+      x15 +
+      x16 +
+      x17 +
+      x18 +
+      x19 +
+      x20 +
+      x21 +
+      x22 +
+      x23 +
+      x24 +
+      x25 +
+      x26 +
+      x27 +
+      x28 +
+      x29 +
+      x30 +
+      x31 +
+      x32 +
+      x33 +
+      x34 +
+      x35 +
+      x36 +
+      x37 +
+      x38 +
+      x39 +
+      x40 +
+      x41 +
+      x42 +
+      x43 +
+      x44 +
+      x45 +
+      x46 +
+      x47)
+  );
 }
 for (const last of [7, 0.25, "s", null, undefined, true]) console.log(hoists(unseen(4), unseen(last)));

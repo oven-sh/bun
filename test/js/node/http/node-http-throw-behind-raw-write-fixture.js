@@ -63,7 +63,10 @@ async function scenario(mode) {
   }
 
   const options = isTLS
-    ? { key: fs.readFileSync(path.join(keys, "agent1-key.pem")), cert: fs.readFileSync(path.join(keys, "agent1-cert.pem")) }
+    ? {
+        key: fs.readFileSync(path.join(keys, "agent1-key.pem")),
+        cert: fs.readFileSync(path.join(keys, "agent1-cert.pem")),
+      }
     : {};
   if (mode === "constructor-request") {
     options.IncomingMessage = class extends http.IncomingMessage {

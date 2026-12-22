@@ -31,7 +31,10 @@ show("openSync and readSync", () => {
   fs.closeSync(descriptor);
   return bytes.toString("utf8", 0, count);
 });
-show("require.resolve with paths", () => require.resolve("./data/module.cjs", { paths: [process.cwd()] }) === path.join(__dirname, "data", "module.cjs"));
+show(
+  "require.resolve with paths",
+  () => require.resolve("./data/module.cjs", { paths: [process.cwd()] }) === path.join(__dirname, "data", "module.cjs"),
+);
 show("chdir further in", () => (process.chdir("data"), process.cwd() === path.join(module.path, "data")));
 show("readFileSync there", () => fs.readFileSync("note.txt", "utf8").trim());
 show("chdir to a folder above", () => (process.chdir(".."), process.cwd() === module.path));
@@ -41,15 +44,27 @@ show("cwd is as it was", () => process.cwd() === module.path);
 (async () => {
   console.log("promises.readFile:", (await fs.promises.readFile("data/note.txt", "utf8")).trim());
   console.log("Bun.file:", (await Bun.file("data/note.txt").text()).trim(), Bun.file("data/note.txt").size);
-  console.log("createReadStream:", await new Promise((resolve, reject) => {
-    let text = "";
-    fs.createReadStream("data/note.txt", "utf8").on("data", chunk => (text += chunk)).on("end", () => resolve(text.trim())).on("error", reject);
-  }));
-  console.log("a Worker:", await new Promise((resolve, reject) => {
-    const worker = new Worker(path.join(__dirname, "worker.cjs"));
-    worker.on("message", resolve).on("error", reject);
-  }));
+  console.log(
+    "createReadStream:",
+    await new Promise((resolve, reject) => {
+      let text = "";
+      fs.createReadStream("data/note.txt", "utf8")
+        .on("data", chunk => (text += chunk))
+        .on("end", () => resolve(text.trim()))
+        .on("error", reject);
+    }),
+  );
+  console.log(
+    "a Worker:",
+    await new Promise((resolve, reject) => {
+      const worker = new Worker(path.join(__dirname, "worker.cjs"));
+      worker.on("message", resolve).on("error", reject);
+    }),
+  );
   show("chdir out", () => (process.chdir(started), process.cwd() === started));
   show("path.resolve outside", () => path.resolve("x") === path.join(started, "x"));
-  show("and in again by the whole path", () => (process.chdir(path.join(module.path, "data", "sub")), fs.readFileSync("../note.txt", "utf8").trim()));
+  show(
+    "and in again by the whole path",
+    () => (process.chdir(path.join(module.path, "data", "sub")), fs.readFileSync("../note.txt", "utf8").trim()),
+  );
 })();

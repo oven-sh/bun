@@ -1,5 +1,10 @@
 const { Readable, Writable } = require("node:stream");
-const sink = () => new Writable({ write(chunk, encoding, done) { done(); } });
+const sink = () =>
+  new Writable({
+    write(chunk, encoding, done) {
+      done();
+    },
+  });
 for (const which of [0, 1, 2]) {
   const source = new Readable({ read() {} });
   const sinks = [sink(), sink(), sink()];

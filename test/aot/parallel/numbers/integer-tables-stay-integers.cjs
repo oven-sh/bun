@@ -13,9 +13,22 @@ function knapsack(capacity) {
   }
   return dp;
 }
-for (let k = 0; k < 6; k++) console.log(knapsack(k * 4).map(row => row.map(show).join()).join(" "));
+for (let k = 0; k < 6; k++)
+  console.log(
+    knapsack(k * 4)
+      .map(row => row.map(show).join())
+      .join(" "),
+  );
 values[2] = 2147483647;
-console.log(knapsack(9).map(row => row.map(show).join()).join(" "));
+console.log(
+  knapsack(9)
+    .map(row => row.map(show).join())
+    .join(" "),
+);
 values[2] = 5;
 weights[1] = 2;
-console.log(knapsack(9).map(row => row.map(show).join()).join(" "));
+console.log(
+  knapsack(9)
+    .map(row => row.map(show).join())
+    .join(" "),
+);

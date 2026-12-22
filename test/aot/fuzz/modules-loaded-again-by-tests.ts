@@ -48,12 +48,22 @@ export function generate(random: Random): { text: string; files: Record<string, 
   const count = random.between(1, 5);
   for (let step = 0; step < count; step++) {
     const lines: string[] = [];
-    if (random.chance(0.75)) for (const file of random.sample(names, random.pick([1, 1, 1, 2, 3]))) lines.push(random.pick(evictions)(file));
+    if (random.chance(0.75))
+      for (const file of random.sample(names, random.pick([1, 1, 1, 2, 3]))) lines.push(random.pick(evictions)(file));
     if (random.chance(0.06)) lines.push("for (const key in require.cache) delete require.cache[key];");
     for (const file of random.sample(names, random.pick([1, 1, 2]))) lines.push(random.pick(loads)(file, step));
-    steps.push(`try {\n  ${lines.join("\n  ")}\n  } catch (error) {\n    say("${step} threw " + error.constructor.name + ": " + short(error.message));\n  }\n  await ask("${step}");`);
+    steps.push(
+      `try {\n  ${lines.join("\n  ")}\n  } catch (error) {\n    say("${step} threw " + error.constructor.name + ": " + short(error.message));\n  }\n  await ask("${step}");`,
+    );
   }
-  const opensTheWorld = random.pick(["", "", "", "", 'spyOn(process, "exit").mockImplementation(() => {});\n', "globalThis.structuredClone = value => value;\n"]);
+  const opensTheWorld = random.pick([
+    "",
+    "",
+    "",
+    "",
+    'spyOn(process, "exit").mockImplementation(() => {});\n',
+    "globalThis.structuredClone = value => value;\n",
+  ]);
   const body = `await ask("at first");\n  ${steps.join("\n  ")}`;
   const text = `import { spyOn, test } from "bun:test";
 ${imports.join("\n")}

@@ -1,1 +1,5 @@
-module.exports = { f() { return "a"; } };
+module.exports = {
+  f() {
+    return "a";
+  },
+};

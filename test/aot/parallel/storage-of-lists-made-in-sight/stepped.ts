@@ -16,7 +16,14 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function* stepped(i: number) { const t = [1, 2, 3, 4]; yield t[i & 3]; t[1] = 2.5; yield t[i & 3]; t.push(5); yield t[(i & 3) + 1]; }
+function* stepped(i: number) {
+  const t = [1, 2, 3, 4];
+  yield t[i & 3];
+  t[1] = 2.5;
+  yield t[i & 3];
+  t.push(5);
+  yield t[(i & 3) + 1];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("stepped", i, Array.from(stepped(i)));

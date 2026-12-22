@@ -14,7 +14,8 @@ function settle(line, most) {
 }
 function show(line) {
   let text = String(line.length) + ":";
-  for (let place = 0; place < line.length; place++) text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
+  for (let place = 0; place < line.length; place++)
+    text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
   return text;
 }
 function usual(count, step) {
@@ -28,7 +29,12 @@ function thinned(count, every) {
   for (let place = every; place < count; place += every) delete line[place];
   return line;
 }
-for (const [count, every] of [[7, 4], [8, 3], [10, 5], [11, 6]]) {
+for (const [count, every] of [
+  [7, 4],
+  [8, 3],
+  [10, 5],
+  [11, 6],
+]) {
   const line = thinned(count, every);
   console.log(count, every, settle(line, 10), show(line));
 }

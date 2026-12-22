@@ -15,7 +15,12 @@ test("between the turns of a loop that awaits", async () => {
 test("while the first turn waits", async () => {
   const original = Math.floor;
   let go: (value: unknown) => void = () => {};
-  const running = app.floorsBehindWaits(values, new Promise(resolve => { go = resolve; }));
+  const running = app.floorsBehindWaits(
+    values,
+    new Promise(resolve => {
+      go = resolve;
+    }),
+  );
   Math.floor = () => 10;
   go(0);
   console.log("replaced in front of the first turn:", await running);
@@ -34,7 +39,11 @@ test("between the steps of a generator", () => {
 });
 test("by a function that the loop is handed", () => {
   const original = Math.floor;
-  roads.tell("replaced by the callback at the second turn:", () => app.floorsBy(values, sum => { if (sum === 3) Math.floor = () => 100; }));
+  roads.tell("replaced by the callback at the second turn:", () =>
+    app.floorsBy(values, sum => {
+      if (sum === 3) Math.floor = () => 100;
+    }),
+  );
   Math.floor = original;
   roads.tell("put back:", () => app.floorsBy(values, () => {}));
 });

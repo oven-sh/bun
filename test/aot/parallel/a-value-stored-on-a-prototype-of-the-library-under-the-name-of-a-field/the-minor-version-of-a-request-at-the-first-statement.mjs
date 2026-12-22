@@ -4,7 +4,15 @@ import http from "node:http";
 http.IncomingMessage.prototype.httpVersionMinor = 0;
 const seen = [];
 const server = http.createServer((request, response) => {
-  seen.push([request.httpVersionMajor, request.httpVersionMinor, request.httpVersion, Object.hasOwn(request, "httpVersionMinor"), response.shouldKeepAlive].join(" "));
+  seen.push(
+    [
+      request.httpVersionMajor,
+      request.httpVersionMinor,
+      request.httpVersion,
+      Object.hasOwn(request, "httpVersionMinor"),
+      response.shouldKeepAlive,
+    ].join(" "),
+  );
   response.end("ok");
 });
 server.listen(0, async () => {

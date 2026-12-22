@@ -48,7 +48,10 @@ function makeWithSetter(number) {
 function fill(list) {
   for (const object of list) object.stored = 4;
 }
-for (const list of [[makeWithSetter(1), makeWithSetter(1)], [makeWithSetter(0), makeWithSetter(1), makeWithSetter(0)]]) {
+for (const list of [
+  [makeWithSetter(1), makeWithSetter(1)],
+  [makeWithSetter(0), makeWithSetter(1), makeWithSetter(0)],
+]) {
   fill(list);
   out.push(list.map(object => object.stored).join() + " " + Object.keys(list[0]));
 }

@@ -4,4 +4,9 @@ class Rows extends Array {
   }
 }
 const below = { __proto__: Array };
-console.log(Rows.maker() === Rows, Rows.maker().from("ab") instanceof Rows, below[Symbol.species] === below, below[Symbol.species].from("ab").length);
+console.log(
+  Rows.maker() === Rows,
+  Rows.maker().from("ab") instanceof Rows,
+  below[Symbol.species] === below,
+  below[Symbol.species].from("ab").length,
+);

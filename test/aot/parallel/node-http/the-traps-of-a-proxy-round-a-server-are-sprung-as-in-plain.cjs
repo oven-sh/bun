@@ -27,7 +27,9 @@ function run(throws, done) {
   };
   try {
     server.listen(0, "127.0.0.1", () => {
-      const client = net.connect(inner.address().port, "127.0.0.1", () => client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"));
+      const client = net.connect(inner.address().port, "127.0.0.1", () =>
+        client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"),
+      );
       let text = "";
       client.on("data", bytes => (text += bytes));
       client.on("close", () => {

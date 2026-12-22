@@ -1,5 +1,7 @@
 // The initializer is a conditional expression; both of its branches are `any`.
-function joined(a: any, b: any): any { return { ...a, ...b }; }
+function joined(a: any, b: any): any {
+  return { ...a, ...b };
+}
 function stamped(desk: any, order: any): string {
   const marks: { boxes: { [name: string]: Object }; lids: string[] | false; inks?: number | string[] } =
     order.tray === undefined ? desk.notes.tray : joined(desk.notes.tray, order.tray);

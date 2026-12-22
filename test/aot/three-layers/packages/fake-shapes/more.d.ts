@@ -5,14 +5,25 @@ export function deep(n: number, f: () => number): number;
 export function plain(a: any, b: any): any;
 export const arrow: (a: any) => any;
 export const holder: any;
-export class WithStatics { static a: number; static readonly hidden: number; static method(): number; static fromBlock: string; instanceMethod(): void; }
+export class WithStatics {
+  static a: number;
+  static readonly hidden: number;
+  static method(): number;
+  static fromBlock: string;
+  instanceMethod(): void;
+}
 export const word: RegExp;
 export const sticky: RegExp;
 export function makeRegExp(): RegExp;
 export function matchWith(re: RegExp, text: string): RegExpExecArray | null;
 export function replaceWith(text: string, re: RegExp | string, f: ((...args: any[]) => string) | string): string;
 export const texts: { empty: string; one: string; ascii: string; wide: string; key: string; num: string; long: string };
-export class Base { who(): string; hello(): string; get prop(): string; static make<T>(this: new () => T): T; }
+export class Base {
+  who(): string;
+  hello(): string;
+  get prop(): string;
+  static make<T>(this: new () => T): T;
+}
 export function callWho(o: any): any;
 export function callHello(o: any): any;
 export function readProp(o: any): any;

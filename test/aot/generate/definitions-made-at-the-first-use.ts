@@ -34,8 +34,144 @@ const cases: Record<string, string> = {
   "a-top-level-class-below-a-function-whose-prototype-is-no-object": `function P() { }\nP.prototype = key(3);\nlet reached = "no";\ntry { await import("./IMPORTED"); reached = "yes"; } catch (error) { reached = error.constructor.name; }\nSHOW reached\nFILE globalThis.P2 = function () { }; P2.prototype = 3;\nclass C extends P2 { }\nexport function use() { return C; }`,
   "a-class-below-null": `class C extends null { static s() { return 1; } }\nSHOW shape(C) + C.s() + (Object.getPrototypeOf(C.prototype) === null) + (Object.getPrototypeOf(C) === Function.prototype) + attempt(() => new C())`,
   "classes-below-built-in-classes": `class A extends Array { }\nclass M extends Map { }\nclass E extends Error { }\nclass P extends Promise { }\nclass O extends Object { }\nclass F extends Function { }\nclass R extends RegExp { }\nclass U extends Uint8Array { }\nSHOW [A, M, E, P, O, F, R, U].map(C => Object.getPrototypeOf(C).name + (attempt(() => new C(C === P ? () => { } : undefined)) instanceof C)).join()`,
-  "classes-below-what-is-no-constructor": ["Math", "JSON", "Symbol.iterator", "(() => { })", "(async function () { })", "(function* () { })", "Math.max", "Function.prototype", "parseInt", "undefined", "3", "({})", "Reflect", "Proxy", "globalThis", "Atomics", "Intl", "Object.prototype.toString", "Symbol", "BigInt", "Date.now", "(function () { }).bind()", "new Proxy(class { }, {})", "Object.getPrototypeOf(Uint8Array)", "Object.getPrototypeOf(async function* () { }).constructor", "Iterator", "WeakRef", "FinalizationRegistry", "SharedArrayBuffer", "DataView", "AggregateError", "Intl.Collator", "WebAssembly.Module", "URL", "Blob", "Request", "Response", "Headers", "EventTarget", "Event", "AbortController", "TextDecoder", "Buffer", "ReadableStream", "Bun.Glob", "Bun.Transpiler", "Bun.serve", "Bun.file", "process.nextTick", "setTimeout", "queueMicrotask", "structuredClone", "fetch", "console.log", "require", "performance.now", "crypto.subtle", "crypto.randomUUID"].map((parent, i) => `MODULE m${i} const parent = ${parent};\nclass C extends parent { }\nexport function use() { return C; }`).join("\n") + "\nMODULES",
-  "classes-below-names-of-what-is-no-constructor": ["Math", "JSON", "Reflect", "Proxy", "globalThis", "Atomics", "Intl", "parseInt", "Symbol", "BigInt", "undefined", "NaN", "Infinity", "escape", "isNaN", "setTimeout", "queueMicrotask", "structuredClone", "fetch", "console", "process", "Bun", "performance", "crypto", "navigator", "alert", "WebAssembly", "Iterator", "URL", "Buffer", "EventTarget", "Event", "Blob", "Request", "Response", "Headers", "TextDecoder", "TextEncoder", "ReadableStream", "WritableStream", "AbortSignal", "AbortController", "FormData", "URLSearchParams", "WebSocket", "Worker", "MessageChannel", "BroadcastChannel", "DOMException", "Crypto", "CryptoKey", "SubtleCrypto", "Performance", "File", "CustomEvent", "ErrorEvent", "CloseEvent", "MessageEvent", "HTMLRewriter", "TextDecoderStream", "CompressionStream", "ByteLengthQueuingStrategy", "ReadableStreamDefaultReader", "ReadableByteStreamController", "PerformanceEntry", "PerformanceObserver", "EventSource"].map((parent, i) => `MODULE n${i} class C extends ${parent} { }\nexport function use() { return C; }`).join("\n") + "\nMODULES",
+  "classes-below-what-is-no-constructor":
+    [
+      "Math",
+      "JSON",
+      "Symbol.iterator",
+      "(() => { })",
+      "(async function () { })",
+      "(function* () { })",
+      "Math.max",
+      "Function.prototype",
+      "parseInt",
+      "undefined",
+      "3",
+      "({})",
+      "Reflect",
+      "Proxy",
+      "globalThis",
+      "Atomics",
+      "Intl",
+      "Object.prototype.toString",
+      "Symbol",
+      "BigInt",
+      "Date.now",
+      "(function () { }).bind()",
+      "new Proxy(class { }, {})",
+      "Object.getPrototypeOf(Uint8Array)",
+      "Object.getPrototypeOf(async function* () { }).constructor",
+      "Iterator",
+      "WeakRef",
+      "FinalizationRegistry",
+      "SharedArrayBuffer",
+      "DataView",
+      "AggregateError",
+      "Intl.Collator",
+      "WebAssembly.Module",
+      "URL",
+      "Blob",
+      "Request",
+      "Response",
+      "Headers",
+      "EventTarget",
+      "Event",
+      "AbortController",
+      "TextDecoder",
+      "Buffer",
+      "ReadableStream",
+      "Bun.Glob",
+      "Bun.Transpiler",
+      "Bun.serve",
+      "Bun.file",
+      "process.nextTick",
+      "setTimeout",
+      "queueMicrotask",
+      "structuredClone",
+      "fetch",
+      "console.log",
+      "require",
+      "performance.now",
+      "crypto.subtle",
+      "crypto.randomUUID",
+    ]
+      .map(
+        (parent, i) =>
+          `MODULE m${i} const parent = ${parent};\nclass C extends parent { }\nexport function use() { return C; }`,
+      )
+      .join("\n") + "\nMODULES",
+  "classes-below-names-of-what-is-no-constructor":
+    [
+      "Math",
+      "JSON",
+      "Reflect",
+      "Proxy",
+      "globalThis",
+      "Atomics",
+      "Intl",
+      "parseInt",
+      "Symbol",
+      "BigInt",
+      "undefined",
+      "NaN",
+      "Infinity",
+      "escape",
+      "isNaN",
+      "setTimeout",
+      "queueMicrotask",
+      "structuredClone",
+      "fetch",
+      "console",
+      "process",
+      "Bun",
+      "performance",
+      "crypto",
+      "navigator",
+      "alert",
+      "WebAssembly",
+      "Iterator",
+      "URL",
+      "Buffer",
+      "EventTarget",
+      "Event",
+      "Blob",
+      "Request",
+      "Response",
+      "Headers",
+      "TextDecoder",
+      "TextEncoder",
+      "ReadableStream",
+      "WritableStream",
+      "AbortSignal",
+      "AbortController",
+      "FormData",
+      "URLSearchParams",
+      "WebSocket",
+      "Worker",
+      "MessageChannel",
+      "BroadcastChannel",
+      "DOMException",
+      "Crypto",
+      "CryptoKey",
+      "SubtleCrypto",
+      "Performance",
+      "File",
+      "CustomEvent",
+      "ErrorEvent",
+      "CloseEvent",
+      "MessageEvent",
+      "HTMLRewriter",
+      "TextDecoderStream",
+      "CompressionStream",
+      "ByteLengthQueuingStrategy",
+      "ReadableStreamDefaultReader",
+      "ReadableByteStreamController",
+      "PerformanceEntry",
+      "PerformanceObserver",
+      "EventSource",
+    ]
+      .map((parent, i) => `MODULE n${i} class C extends ${parent} { }\nexport function use() { return C; }`)
+      .join("\n") + "\nMODULES",
   "read-before-the-declaration": `const early = [attempt(() => f.name), attempt(() => C.name), attempt(() => r.source), attempt(() => typeof f), attempt(() => typeof C), attempt(() => typeof r), attempt(peek)];\nfunction peek() { return [f, C, r].length; }\nconst f = () => 1;\nclass C { }\nconst r = /x/;\nSHOW early + "|" + peek()`,
   "a-var-read-before-its-store": `const early = peek();\nfunction peek() { return typeof f + typeof g + typeof r; }\nvar f = () => 1;\nvar g = function () { };\nvar r = /x/;\nSHOW early + peek()`,
   "a-module-that-stops-half-way": `let failed; try { await import("./IMPORTED"); } catch (error) { failed = error.message; }\nSHOW failed + attempt(globalThis.peekF) + attempt(globalThis.peekC) + attempt(globalThis.peekR) + attempt(globalThis.peekG)\nFILE globalThis.peekF = () => typeof f; globalThis.peekC = () => typeof C; globalThis.peekR = () => typeof r; globalThis.peekG = () => typeof g;\nif (process.argv.length < 100) throw new Error("stop");\nconst f = () => 1;\nclass C { }\nconst r = /x/;\nvar g = () => 2;`,
@@ -59,18 +195,35 @@ const files = () => {
   for (const name in cases) {
     let text = cases[name];
     if (text.endsWith("MODULES")) {
-      const modules = text.split(/^MODULE /m).slice(1).map(part => part.replace(/\nMODULES$/, "")).map(part => [part.slice(0, part.indexOf(" ")), part.slice(part.indexOf(" ") + 1)]);
+      const modules = text
+        .split(/^MODULE /m)
+        .slice(1)
+        .map(part => part.replace(/\nMODULES$/, ""))
+        .map(part => [part.slice(0, part.indexOf(" ")), part.slice(part.indexOf(" ") + 1)]);
       for (const [module, body] of modules) written[`made-at-the-first-use-${name}/${module}.js`] = body + "\n";
-      written[`made-at-the-first-use-${name}/main.js`] = `// ${name.replaceAll("-", " ")}\n` + modules.map(([module, body]) => `try { const { use } = await import("./${module}.js"); console.log(${JSON.stringify(body.split("\n")[0])}, "defined", typeof use()); } catch (error) { console.log(${JSON.stringify(body.split("\n")[0])}, error?.constructor?.name); }\n`).join("");
+      written[`made-at-the-first-use-${name}/main.js`] =
+        `// ${name.replaceAll("-", " ")}\n` +
+        modules
+          .map(
+            ([module, body]) =>
+              `try { const { use } = await import("./${module}.js"); console.log(${JSON.stringify(body.split("\n")[0])}, "defined", typeof use()); } catch (error) { console.log(${JSON.stringify(body.split("\n")[0])}, error?.constructor?.name); }\n`,
+          )
+          .join("");
       continue;
     }
     const [main, ...others] = text.split(/\nFILE/);
     for (const other of others) {
-      if (other.startsWith("2 ")) { const rest = other.slice(2); written[`made-at-the-first-use-${name}/${rest.slice(0, rest.indexOf(" "))}`] = rest.slice(rest.indexOf(" ") + 1).replaceAll("IMPORTED", "imported.js") + "\n"; }
-      else written[`made-at-the-first-use-${name}/imported.js`] = other.slice(1).replaceAll("IMPORTED", "imported.js") + "\n";
+      if (other.startsWith("2 ")) {
+        const rest = other.slice(2);
+        written[`made-at-the-first-use-${name}/${rest.slice(0, rest.indexOf(" "))}`] =
+          rest.slice(rest.indexOf(" ") + 1).replaceAll("IMPORTED", "imported.js") + "\n";
+      } else
+        written[`made-at-the-first-use-${name}/imported.js`] =
+          other.slice(1).replaceAll("IMPORTED", "imported.js") + "\n";
     }
     const [body, shown] = main.replaceAll("IMPORTED", "imported.js").split("\nSHOW ");
-    written[`made-at-the-first-use-${name}/main.js`] = `// ${name.replaceAll("-", " ")}\n${head}${body}\n${shown.includes("await") ? "async " : ""}function look() { return ${shown}; }\nconsole.log(await look());\n`;
+    written[`made-at-the-first-use-${name}/main.js`] =
+      `// ${name.replaceAll("-", " ")}\n${head}${body}\n${shown.includes("await") ? "async " : ""}function look() { return ${shown}; }\nconsole.log(await look());\n`;
   }
   return written;
 };

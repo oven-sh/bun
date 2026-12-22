@@ -1,7 +1,9 @@
 // case: a function that is held by a name and replaced
 const far = process.argv.length > 99 ? "y" : "";
 const size = process.argv[2] ? +process.argv[2] : 8;
-let step = function (n) { return n < 1 ? 0 : 1 + step(n - 1); };
+let step = function (n) {
+  return n < 1 ? 0 : 1 + step(n - 1);
+};
 function work(n) {
   const first = step(n);
   const kept = step;

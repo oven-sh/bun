@@ -76,17 +76,26 @@ function textOfFile(tag: string, requires: string[], body: Body) {
 function program(name: string, says: string, graphs: Record<string, [Modules, Step[]]>, usesRequire = false) {
   const files: Record<string, string> = {};
   const main = [`// ${says}`];
-  if (usesRequire) main.push(`import { createRequire } from "node:module";`, `const require = createRequire(import.meta.url);`);
+  if (usesRequire)
+    main.push(`import { createRequire } from "node:module";`, `const require = createRequire(import.meta.url);`);
   main.push(prelude);
-  const outcome = (graph: string, module: string) => `outcome("import(${module})", () => import("./${graph}/${module}"))`;
+  const outcome = (graph: string, module: string) =>
+    `outcome("import(${module})", () => import("./${graph}/${module}"))`;
   for (const [graph, [modules, steps]] of Object.entries(graphs)) {
     for (const [module, [imports, body]] of Object.entries(modules))
-      files[`${name}/${graph}/${module}`] = (module.endsWith(".cjs") ? textOfFile : moduleSourceText)(`${graph}/${module}`, imports, body);
+      files[`${name}/${graph}/${module}`] = (module.endsWith(".cjs") ? textOfFile : moduleSourceText)(
+        `${graph}/${module}`,
+        imports,
+        body,
+      );
     main.push(`errors = [];`, `console.log("== ${graph}");`);
     for (const [kind, ...names] of steps) {
       if (kind === "import") main.push(`console.log(await ${outcome(graph, names[0])});`);
       else if (kind === "require") main.push(`call("require(${names[0]})", () => require("./${graph}/${names[0]}"));`);
-      else main.push(`for (const line of await Promise.all([${names.map(module => outcome(graph, module)).join(", ")}])) console.log(line);`);
+      else
+        main.push(
+          `for (const line of await Promise.all([${names.map(module => outcome(graph, module)).join(", ")}])) console.log(line);`,
+        );
     }
   }
   files[`${name}/main.mjs`] = main.join("\n") + "\n";
@@ -114,11 +123,20 @@ function ringsWithOneLaterAsker() {
       for (const asked of upTo(n)) {
         graphs[`of-${n}-c${thrower}-throws-an-importer-of-c${asked}`] = [
           { ...ring(n, thrower), "late.mjs": [[`c${asked}.mjs`], "ends"] },
-          [["import", "c0.mjs"], ["import", "late.mjs"], ["import", "late.mjs"], ["import", "c0.mjs"]],
+          [
+            ["import", "c0.mjs"],
+            ["import", "late.mjs"],
+            ["import", "late.mjs"],
+            ["import", "c0.mjs"],
+          ],
         ];
         graphs[`of-${n}-c${thrower}-throws-an-import-of-c${asked}`] = [
           ring(n, thrower),
-          [["import", "c0.mjs"], ["import", `c${asked}.mjs`], ["import", `c${asked}.mjs`]],
+          [
+            ["import", "c0.mjs"],
+            ["import", `c${asked}.mjs`],
+            ["import", `c${asked}.mjs`],
+          ],
         ];
       }
   return graphs;
@@ -141,64 +159,187 @@ const pairAndLate: Modules = { ...pair, "late.mjs": [["b.mjs"], "ends"] };
 
 const otherShapes: Record<string, [Modules, Step[]]> = {
   "two-lead-back-to-the-root-the-second-throws": [
-    { "a.mjs": [["b.mjs", "c.mjs"], "ends"], "b.mjs": [["a.mjs"], "ends"], "c.mjs": [["a.mjs"], "throws"], "late.mjs": [["b.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"]],
+    {
+      "a.mjs": [["b.mjs", "c.mjs"], "ends"],
+      "b.mjs": [["a.mjs"], "ends"],
+      "c.mjs": [["a.mjs"], "throws"],
+      "late.mjs": [["b.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+    ],
   ],
   "two-lead-back-to-the-root-which-throws": [
-    { "a.mjs": [["b.mjs", "c.mjs"], "throws"], "b.mjs": [["a.mjs"], "ends"], "c.mjs": [["a.mjs"], "ends"], "lateb.mjs": [["b.mjs"], "ends"], "latec.mjs": [["c.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "lateb.mjs"], ["import", "latec.mjs"]],
+    {
+      "a.mjs": [["b.mjs", "c.mjs"], "throws"],
+      "b.mjs": [["a.mjs"], "ends"],
+      "c.mjs": [["a.mjs"], "ends"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+      "latec.mjs": [["c.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "lateb.mjs"],
+      ["import", "latec.mjs"],
+    ],
   ],
   "two-cycles-share-a-module": [
-    { "a.mjs": [["b.mjs"], "throws"], "b.mjs": [["a.mjs", "c.mjs"], "ends"], "c.mjs": [["b.mjs"], "ends"], "late.mjs": [["c.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"]],
+    {
+      "a.mjs": [["b.mjs"], "throws"],
+      "b.mjs": [["a.mjs", "c.mjs"], "ends"],
+      "c.mjs": [["b.mjs"], "ends"],
+      "late.mjs": [["c.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+    ],
   ],
   "a-cycle-inside-a-cycle": [
-    { "a.mjs": [["b.mjs"], "throws"], "b.mjs": [["c.mjs"], "ends"], "c.mjs": [["d.mjs", "a.mjs"], "ends"], "d.mjs": [["c.mjs"], "ends"], "lated.mjs": [["d.mjs"], "ends"], "lateb.mjs": [["b.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "lated.mjs"], ["import", "lateb.mjs"]],
+    {
+      "a.mjs": [["b.mjs"], "throws"],
+      "b.mjs": [["c.mjs"], "ends"],
+      "c.mjs": [["d.mjs", "a.mjs"], "ends"],
+      "d.mjs": [["c.mjs"], "ends"],
+      "lated.mjs": [["d.mjs"], "ends"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "lated.mjs"],
+      ["import", "lateb.mjs"],
+    ],
   ],
   "a-cycle-that-ended-below-a-module-that-throws-stays-good": [
-    { "p.mjs": [["a.mjs"], "throws"], "a.mjs": [["b.mjs"], "ends"], "b.mjs": [["a.mjs"], "ends"], "lateb.mjs": [["b.mjs"], "ends"], "latea.mjs": [["a.mjs"], "ends"] },
-    [["import", "p.mjs"], ["import", "lateb.mjs"], ["import", "latea.mjs"], ["import", "p.mjs"]],
+    {
+      "p.mjs": [["a.mjs"], "throws"],
+      "a.mjs": [["b.mjs"], "ends"],
+      "b.mjs": [["a.mjs"], "ends"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+      "latea.mjs": [["a.mjs"], "ends"],
+    },
+    [
+      ["import", "p.mjs"],
+      ["import", "lateb.mjs"],
+      ["import", "latea.mjs"],
+      ["import", "p.mjs"],
+    ],
   ],
   "what-a-member-imports-below-the-cycle-stays-good": [
-    { "a.mjs": [["b.mjs"], "throws"], "b.mjs": [["x.mjs", "a.mjs"], "ends"], "x.mjs": [[], "ends"], "latex.mjs": [["x.mjs"], "ends"], "lateb.mjs": [["b.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "latex.mjs"], ["import", "lateb.mjs"]],
+    {
+      "a.mjs": [["b.mjs"], "throws"],
+      "b.mjs": [["x.mjs", "a.mjs"], "ends"],
+      "x.mjs": [[], "ends"],
+      "latex.mjs": [["x.mjs"], "ends"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "latex.mjs"],
+      ["import", "lateb.mjs"],
+    ],
   ],
   "the-module-that-throws-lies-below-the-cycle": [
-    { "a.mjs": [["b.mjs"], "ends"], "b.mjs": [["a.mjs", "x.mjs"], "ends"], "x.mjs": [[], "throws"], "latea.mjs": [["a.mjs"], "ends"], "lateb.mjs": [["b.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "latea.mjs"], ["import", "lateb.mjs"]],
+    {
+      "a.mjs": [["b.mjs"], "ends"],
+      "b.mjs": [["a.mjs", "x.mjs"], "ends"],
+      "x.mjs": [[], "throws"],
+      "latea.mjs": [["a.mjs"], "ends"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "latea.mjs"],
+      ["import", "lateb.mjs"],
+    ],
   ],
   "a-member-ended-and-then-a-module-below-the-root-throws": [
-    { "a.mjs": [["b.mjs", "x.mjs"], "ends"], "b.mjs": [["a.mjs"], "ends"], "x.mjs": [[], "throws"], "lateb.mjs": [["b.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "lateb.mjs"]],
+    {
+      "a.mjs": [["b.mjs", "x.mjs"], "ends"],
+      "b.mjs": [["a.mjs"], "ends"],
+      "x.mjs": [[], "throws"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "lateb.mjs"],
+    ],
   ],
   "an-importer-above-the-cycle-and-what-ran-in-front-of-it": [
-    { "p.mjs": [["s.mjs", "a.mjs"], "ends"], "s.mjs": [[], "ends"], ...pair, "lates.mjs": [["s.mjs"], "ends"], "lateb.mjs": [["b.mjs"], "ends"], "latep.mjs": [["p.mjs"], "ends"] },
-    [["import", "p.mjs"], ["import", "lates.mjs"], ["import", "lateb.mjs"], ["import", "latep.mjs"]],
+    {
+      "p.mjs": [["s.mjs", "a.mjs"], "ends"],
+      "s.mjs": [[], "ends"],
+      ...pair,
+      "lates.mjs": [["s.mjs"], "ends"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+      "latep.mjs": [["p.mjs"], "ends"],
+    },
+    [
+      ["import", "p.mjs"],
+      ["import", "lates.mjs"],
+      ["import", "lateb.mjs"],
+      ["import", "latep.mjs"],
+    ],
   ],
   "the-later-importer-lies-two-levels-above": [
     { ...pair, "between.mjs": [["b.mjs"], "ends"], "late.mjs": [["between.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"], ["import", "between.mjs"]],
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+      ["import", "between.mjs"],
+    ],
   ],
   "the-later-importer-imports-a-good-module-first": [
     { ...pair, "good.mjs": [[], "ends"], "late.mjs": [["good.mjs", "b.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"]],
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+    ],
   ],
   "the-later-importer-is-on-a-cycle-of-its-own": [
-    { ...pair, "l1.mjs": [["l2.mjs"], "ends"], "l2.mjs": [["l1.mjs", "b.mjs"], "ends"], "last.mjs": [["l1.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "l1.mjs"], ["import", "last.mjs"]],
+    {
+      ...pair,
+      "l1.mjs": [["l2.mjs"], "ends"],
+      "l2.mjs": [["l1.mjs", "b.mjs"], "ends"],
+      "last.mjs": [["l1.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "l1.mjs"],
+      ["import", "last.mjs"],
+    ],
   ],
   "a-member-has-no-code-of-its-own": [
-    { "a.mjs": [["between.mjs"], "throws"], "between.mjs": [["a.mjs"], "only hands on"], "late.mjs": [["between.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"]],
+    {
+      "a.mjs": [["between.mjs"], "throws"],
+      "between.mjs": [["a.mjs"], "only hands on"],
+      "late.mjs": [["between.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+    ],
   ],
   "a-member-without-code-leads-to-a-module-that-never-ran": [
-    { "a.mjs": [["between.mjs"], "ends"], "between.mjs": [["x.mjs", "y.mjs"], "only hands on"], "x.mjs": [["a.mjs"], "throws"], "y.mjs": [[], "ends"], "late.mjs": [["between.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"]],
+    {
+      "a.mjs": [["between.mjs"], "ends"],
+      "between.mjs": [["x.mjs", "y.mjs"], "only hands on"],
+      "x.mjs": [["a.mjs"], "throws"],
+      "y.mjs": [[], "ends"],
+      "late.mjs": [["between.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+    ],
   ],
   "a-module-imports-itself": [
     { "a.mjs": [["a.mjs"], "throws"], "late.mjs": [["a.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"]],
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+    ],
   ],
   "asked-for-at-once": [pairAndLate, [["together", "a.mjs", "late.mjs", "a.mjs", "late.mjs"]]],
   "asked-for-at-once-the-later-importer-first": [pairAndLate, [["together", "late.mjs", "a.mjs"]]],
@@ -227,20 +368,56 @@ function cyclesThatAwait() {
       }
   const waiting: Modules = { ...pairAndLate, "a.mjs": [["b.mjs"], "waits and throws"] };
   graphs["asked-for-while-the-root-waits"] = [waiting, [["together", "a.mjs", "late.mjs", "b.mjs"]]];
-  graphs["asked-for-while-the-root-waits-and-again"] = [waiting, [["together", "a.mjs", "late.mjs"], ["import", "late.mjs"]]];
+  graphs["asked-for-while-the-root-waits-and-again"] = [
+    waiting,
+    [
+      ["together", "a.mjs", "late.mjs"],
+      ["import", "late.mjs"],
+    ],
+  ];
   graphs["a-member-waits-and-the-root-throws"] = [
     { ...pairAndLate, "b.mjs": [["a.mjs"], "waits"] },
-    [["together", "a.mjs", "late.mjs"], ["import", "late.mjs"]],
+    [
+      ["together", "a.mjs", "late.mjs"],
+      ["import", "late.mjs"],
+    ],
   ];
   return graphs;
 }
 
 function askedForByRequire() {
   const graphs: Record<string, [Modules, Step[]]> = {
-    "required-and-required": [pairAndLate, [["require", "a.mjs"], ["require", "late.mjs"], ["require", "late.mjs"], ["require", "a.mjs"]]],
-    "required-and-imported": [pairAndLate, [["require", "a.mjs"], ["import", "late.mjs"]]],
-    "imported-and-required": [pairAndLate, [["import", "a.mjs"], ["require", "late.mjs"]]],
-    "the-member-is-required": [pairAndLate, [["require", "a.mjs"], ["require", "b.mjs"], ["import", "b.mjs"]]],
+    "required-and-required": [
+      pairAndLate,
+      [
+        ["require", "a.mjs"],
+        ["require", "late.mjs"],
+        ["require", "late.mjs"],
+        ["require", "a.mjs"],
+      ],
+    ],
+    "required-and-imported": [
+      pairAndLate,
+      [
+        ["require", "a.mjs"],
+        ["import", "late.mjs"],
+      ],
+    ],
+    "imported-and-required": [
+      pairAndLate,
+      [
+        ["import", "a.mjs"],
+        ["require", "late.mjs"],
+      ],
+    ],
+    "the-member-is-required": [
+      pairAndLate,
+      [
+        ["require", "a.mjs"],
+        ["require", "b.mjs"],
+        ["import", "b.mjs"],
+      ],
+    ],
   };
   for (const thrower of upTo(3))
     graphs[`of-3-c${thrower}-throws`] = [
@@ -253,23 +430,47 @@ function askedForByRequire() {
 const besideCommonJSFiles: Record<string, [Modules, Step[]]> = {
   "a-file-requires-its-importer": [
     { "a.mjs": [["b.cjs"], "throws"], "b.cjs": [["a.mjs"], "ends"], "late.mjs": [["b.cjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "late.mjs"], ["require", "b.cjs"]],
+    [
+      ["import", "a.mjs"],
+      ["import", "late.mjs"],
+      ["require", "b.cjs"],
+    ],
   ],
   "a-file-below-the-cycle-stays-good": [
-    { "a.mjs": [["b.mjs"], "throws"], "b.mjs": [["f.cjs", "a.mjs"], "ends"], "f.cjs": [[], "ends"], "latef.mjs": [["f.cjs"], "ends"], "lateb.mjs": [["b.mjs"], "ends"] },
-    [["import", "a.mjs"], ["import", "latef.mjs"], ["import", "lateb.mjs"]],
+    {
+      "a.mjs": [["b.mjs"], "throws"],
+      "b.mjs": [["f.cjs", "a.mjs"], "ends"],
+      "f.cjs": [[], "ends"],
+      "latef.mjs": [["f.cjs"], "ends"],
+      "lateb.mjs": [["b.mjs"], "ends"],
+    },
+    [
+      ["import", "a.mjs"],
+      ["import", "latef.mjs"],
+      ["import", "lateb.mjs"],
+    ],
   ],
   "a-file-requires-the-cycle-and-catches": [
     { "f.cjs": [["a.mjs", "late.mjs"], "ends"], ...pairAndLate },
-    [["require", "f.cjs"], ["import", "late.mjs"]],
+    [
+      ["require", "f.cjs"],
+      ["import", "late.mjs"],
+    ],
   ],
   "a-file-requires-the-cycle-and-throws-what-it-catches": [
     { "f.cjs": [["a.mjs"], "throws what it catches"], ...pairAndLate, "top.mjs": [["f.cjs"], "ends"] },
-    [["import", "top.mjs"], ["import", "late.mjs"], ["import", "top.mjs"]],
+    [
+      ["import", "top.mjs"],
+      ["import", "late.mjs"],
+      ["import", "top.mjs"],
+    ],
   ],
   "a-module-imports-a-file-that-requires-the-cycle": [
     { "top.mjs": [["f.cjs"], "ends"], "f.cjs": [["a.mjs"], "ends"], ...pairAndLate },
-    [["import", "top.mjs"], ["import", "late.mjs"]],
+    [
+      ["import", "top.mjs"],
+      ["import", "late.mjs"],
+    ],
   ],
 };
 

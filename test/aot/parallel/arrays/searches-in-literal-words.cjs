@@ -42,17 +42,77 @@ function none() {
 
 const joined = "in" + "stance" + (process.argv.length > 100 ? "" : "of");
 const source = "xifelse instanceof constructor __proto__ é\u{1f600} 0";
-const texts = ["if", "else", "in", "instanceof", "", "i", "iff", "é", "\u{1f600}", "\ud83d", "__proto__", "0", "constructor", joined, source.slice(1, 3), source.slice(3, 7), source.slice(8, 18), source.slice(8, 10), source.slice(19, 30),
-  "a", "b", "c", "grow", ["i", "f"].join(""), "instance" + String.fromCharCode(111, 102), new String("if"), 0, -0, NaN, 1, null, undefined, true, 12n, Symbol.iterator, ["if"], { toString: () => "if" }, () => "if"];
+const texts = [
+  "if",
+  "else",
+  "in",
+  "instanceof",
+  "",
+  "i",
+  "iff",
+  "é",
+  "\u{1f600}",
+  "\ud83d",
+  "__proto__",
+  "0",
+  "constructor",
+  joined,
+  source.slice(1, 3),
+  source.slice(3, 7),
+  source.slice(8, 18),
+  source.slice(8, 10),
+  source.slice(19, 30),
+  "a",
+  "b",
+  "c",
+  "grow",
+  ["i", "f"].join(""),
+  "instance" + String.fromCharCode(111, 102),
+  new String("if"),
+  0,
+  -0,
+  NaN,
+  1,
+  null,
+  undefined,
+  true,
+  12n,
+  Symbol.iterator,
+  ["if"],
+  { toString: () => "if" },
+  () => "if",
+];
 
 function show(x) {
-  return typeof x === "symbol" ? "symbol" : typeof x === "object" && x !== null ? Object.prototype.toString.call(x) : typeof x + String(x);
+  return typeof x === "symbol"
+    ? "symbol"
+    : typeof x === "object" && x !== null
+      ? Object.prototype.toString.call(x)
+      : typeof x + String(x);
 }
 function round() {
   const rows = [];
   for (const text of texts) {
     const out = [];
-    rows.push([show(text), isKeyword(text), placeOf(text), isOneOfTwo(text), mixed(text), withHole(text), fromPlace(text, 1), fromPlace(text, -1), fromPlace(text, undefined), kept(text), returned(text, out), last(text), spread(text), spread(text, 1), none()].join(" "));
+    rows.push(
+      [
+        show(text),
+        isKeyword(text),
+        placeOf(text),
+        isOneOfTwo(text),
+        mixed(text),
+        withHole(text),
+        fromPlace(text, 1),
+        fromPlace(text, -1),
+        fromPlace(text, undefined),
+        kept(text),
+        returned(text, out),
+        last(text),
+        spread(text),
+        spread(text, 1),
+        none(),
+      ].join(" "),
+    );
   }
   return rows.join("\n");
 }

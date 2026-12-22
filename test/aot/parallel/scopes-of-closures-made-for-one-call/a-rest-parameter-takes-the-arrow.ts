@@ -1,8 +1,15 @@
 const kept: Array<() => number> = [];
-function take(called: () => number, ...others: Array<(() => number) | boolean>): number { if (others[1]) kept.push(others[0] as () => number); return called(); }
+function take(called: () => number, ...others: Array<(() => number) | boolean>): number {
+  if (others[1]) kept.push(others[0] as () => number);
+  return called();
+}
 function maker(start: number, keep: boolean): number {
   let count = start;
-  const answer = take(() => 1, () => ++count, keep);
+  const answer = take(
+    () => 1,
+    () => ++count,
+    keep,
+  );
   return answer + count;
 }
 

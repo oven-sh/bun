@@ -155,7 +155,30 @@ export function generate(random: Random): string {
   ];
   // Iterating over an array of four billion holes takes minutes.
   let isList = false;
-  const value = () => pick(["1", "7", "-1", "0.5", "-0", "NaN", "2147483648", "-2147483649", '"text"', '""', "null", "undefined", "true", "{}", "[1]", "{ x: 1, y: 2 }", "Math.max", "1e300", "4294967295"].filter(each => !isList || (each !== "2147483648" && each !== "4294967295")));
+  const value = () =>
+    pick(
+      [
+        "1",
+        "7",
+        "-1",
+        "0.5",
+        "-0",
+        "NaN",
+        "2147483648",
+        "-2147483649",
+        '"text"',
+        '""',
+        "null",
+        "undefined",
+        "true",
+        "{}",
+        "[1]",
+        "{ x: 1, y: 2 }",
+        "Math.max",
+        "1e300",
+        "4294967295",
+      ].filter(each => !isList || (each !== "2147483648" && each !== "4294967295")),
+    );
   const makers = ["byFunction", "byIndirectEval", "byDirectEval", "byVm"];
   text.push(`function byFunction(names: string, body: string): Text {
   return new Function(...names.split(","), body) as Text;
@@ -193,10 +216,13 @@ function byVm(names: string, body: string): Text {
         () => `o.fill(v); return o;`, () => `return o.map(function (e) { return e; });`, () => `return o.concat(o, [v]);`, () => `o[0] = v; o[1] = v; return o;`, () => `return o.indexOf(v) + "," + o.includes(v);`, () => `o.push(v, v, v, v, v, v, v, v); return o.length;`, () => `return o.slice(1);`] : []),
       ...(subject.isCall ? [() => `return o(v);`, () => `return o.call(null, 2) + o.apply(null, [3]);`, () => `return o.bind(null, 4)();`, () => `o.own = v; return o.own;`] : []),
     ])();
-    const guard = subject.name === "ints" ? pick(["", "Object.preventExtensions"]) : pick(["", "", "", "Object.freeze", "Object.seal", "Object.preventExtensions"]);
+    const guard =
+      subject.name === "ints"
+        ? pick(["", "Object.preventExtensions"])
+        : pick(["", "", "", "Object.freeze", "Object.seal", "Object.preventExtensions"]);
     const made = guard ? `${guard}(${subject.make})` : subject.make;
     text.push(`function make_${subject.name}(i: number): any {\n  return ${made};\n}`);
-    for (let steps = random.between(3, 8); steps--; ) {
+    for (let steps = random.between(3, 8); steps--;) {
       const strict = below(3) ? "" : '"use strict"; ';
       const label = `${subject.name}${guard ? "!" : ""} ${step}`;
       const f = "text" + step++;
@@ -240,7 +266,7 @@ for (const v of [1, 2.5, ${pick(["-1", "2147483648", "0"])}]) console.log("made 
   }
 
   // Shapes are created, collected with their objects and created again, while the same evaluated code keeps using them.
-  for (let blocks = random.between(1, 2); blocks--; ) {
+  for (let blocks = random.between(1, 2); blocks--;) {
     const [id, names, generations, shapes] = [step++, random.between(4, 14), pick([10, 30, 80]), random.between(1, 6)];
     const maker = pick(makers);
     // prettier-ignore
@@ -285,7 +311,7 @@ for (const v of [1, 2.5, ${pick(["-1", "2147483648", "0"])}]) console.log("made 
   // prettier-ignore
   const among = ["local + a", "local = local + a; local", "kept.x = local; kept.x + kept.y", "kept.x++; kept.sum()", "word + local", "word = word + 'w'; word.length", "list.push(local); list.length", "list[0] = 0.5; list[0]", "typeof missing", "(function () { return local * 2; })()", "[local, a, word].join()",
     "kept = { x: 9, y: 9, sum: function () { return 1; } }; kept.x", "flag = !flag; flag", "var fresh = local + 1; fresh", "(() => { local += 5; return local; })()", "delete kept.y; kept.y", "kept.added = a; kept.added"];
-  for (let count = random.between(2, 5); count--; ) {
+  for (let count = random.between(2, 5); count--;) {
     const f = "among" + step++;
     text.push(`function ${f}(a: number, source: string): string {
   let local = a * 2;

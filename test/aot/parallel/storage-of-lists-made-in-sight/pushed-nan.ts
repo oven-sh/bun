@@ -16,7 +16,12 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function pushedNaN(i: number) { const t = [1.5]; t.push(NaN); t.push(2.5); return t[i % 3]; }
+function pushedNaN(i: number) {
+  const t = [1.5];
+  t.push(NaN);
+  t.push(2.5);
+  return t[i % 3];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("pushedNaN", i, pushedNaN(i));

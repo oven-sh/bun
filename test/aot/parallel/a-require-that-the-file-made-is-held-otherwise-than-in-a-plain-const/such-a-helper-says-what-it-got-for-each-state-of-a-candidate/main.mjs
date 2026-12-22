@@ -12,4 +12,12 @@ function tell(here, places) {
     console.log("SAID", line);
   }
 }
-tell(import.meta.url, ["./there.json", "./nothing.json", "./blank.json", "./mark.json", "./broken.json", "./null.json", "./list.json"]);
+tell(import.meta.url, [
+  "./there.json",
+  "./nothing.json",
+  "./blank.json",
+  "./mark.json",
+  "./broken.json",
+  "./null.json",
+  "./list.json",
+]);

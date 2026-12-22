@@ -16,6 +16,14 @@ console.log("resolve, folder", require(path.resolve(__dirname, rulesFolder)).fro
 console.log("text, folder", require(__dirname + "/" + rulesFolder).from);
 console.log("relative, folder", require("./" + rulesFolder).from);
 console.log("no file", require(path.join(__dirname, views)).from, require(`${__dirname}/${views}`).from);
-console.log("no file, resolve", require(path.resolve(__dirname, views)).from, require(path.resolve(__dirname, views + "/")).from);
+console.log(
+  "no file, resolve",
+  require(path.resolve(__dirname, views)).from,
+  require(path.resolve(__dirname, views + "/")).from,
+);
 console.log("code", require(path.join(__dirname, parts)).from, require(path.join(__dirname, partsFolder)).from);
-console.log("code, resolve", require(path.resolve(__dirname, parts)).from, require(path.resolve(__dirname, partsFolder)).from);
+console.log(
+  "code, resolve",
+  require(path.resolve(__dirname, parts)).from,
+  require(path.resolve(__dirname, partsFolder)).from,
+);

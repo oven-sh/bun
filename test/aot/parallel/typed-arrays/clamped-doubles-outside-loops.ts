@@ -17,7 +17,24 @@ class Picture {
 }
 const picture = new Picture();
 const other = new Picture();
-const values = [0.5, 1.5, 2.5, 254.5, 255.5, -0.5, -1, 256, NaN, Infinity, -Infinity, -0, 5e-324, 0.49999999999999994, 254.49999999999997, 300];
+const values = [
+  0.5,
+  1.5,
+  2.5,
+  254.5,
+  255.5,
+  -0.5,
+  -1,
+  256,
+  NaN,
+  Infinity,
+  -Infinity,
+  -0,
+  5e-324,
+  0.49999999999999994,
+  254.49999999999997,
+  300,
+];
 let text = "";
 values.forEach((value, i) => {
   other.color(i, value + 1);

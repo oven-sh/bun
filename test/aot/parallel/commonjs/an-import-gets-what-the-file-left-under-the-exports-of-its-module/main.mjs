@@ -7,8 +7,17 @@ import defined from "./defined.cjs";
 import getter from "./getter.cjs";
 import fixed from "./fixed.cjs";
 
-const say = value => (typeof value === "object" && value !== null ? "{" + Object.keys(value).join() + "}" : String(value));
-console.log(say(untouched), say(deleted), say(deletedByReflect), say(storedAgain), say(defined), say(getter), say(fixed));
+const say = value =>
+  typeof value === "object" && value !== null ? "{" + Object.keys(value).join() + "}" : String(value);
+console.log(
+  say(untouched),
+  say(deleted),
+  say(deletedByReflect),
+  say(storedAgain),
+  say(defined),
+  say(getter),
+  say(fixed),
+);
 for (const name of ["untouched", "deleted", "stored-again", "defined", "getter", "fixed"]) {
   const namespace = await import(`./${name}.cjs`);
   console.log(name, say(namespace.default), Object.keys(namespace).join());

@@ -31,5 +31,10 @@ for (let turn = 0; turn < 40; turn++) {
   });
   sizes.push(desk.roll.size);
 }
-console.log(heard.length, heard[0], heard[39], sizes.reduce((sum, size) => sum + size, 0));
+console.log(
+  heard.length,
+  heard[0],
+  heard[39],
+  sizes.reduce((sum, size) => sum + size, 0),
+);
 export {};

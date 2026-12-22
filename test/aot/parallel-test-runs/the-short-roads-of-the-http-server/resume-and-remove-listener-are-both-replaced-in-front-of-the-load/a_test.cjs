@@ -3,7 +3,9 @@ const { test } = require("bun:test");
 const net = require("node:net");
 const { Readable } = require("node:stream");
 // Runs the event loop that many times: jobs, unhandled rejections and immediates run each time, and no clock decides.
-const spinEventLoop = async (count = 20) => { while (count-- > 0) await new Promise(done => setImmediate(done)); };
+const spinEventLoop = async (count = 20) => {
+  while (count-- > 0) await new Promise(done => setImmediate(done));
+};
 let server;
 const calls = { resume: 0, removeListener: 0 };
 const count = (holder, name) => {

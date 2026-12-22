@@ -12,10 +12,23 @@ function _classApplyDescriptorGet(receiver, descriptor) {
   }
   return descriptor.value;
 }
-function init() { _get = function(receiver, privateMap) {
-  var descriptor = _classExtractFieldDescriptor(receiver, privateMap, "get");
-  return _classApplyDescriptorGet(receiver, descriptor);
-}; }
+function init() {
+  _get = function (receiver, privateMap) {
+    var descriptor = _classExtractFieldDescriptor(receiver, privateMap, "get");
+    return _classApplyDescriptorGet(receiver, descriptor);
+  };
+}
 var _size = new WeakMap();
-class Box { constructor(size) { _size.set(this, { writable: true, value: size }); } get size() { return _get(this, _size); } }
-try { console.log(new Box(2).size); } catch (e) { console.log(e.name, typeof _get); }
+class Box {
+  constructor(size) {
+    _size.set(this, { writable: true, value: size });
+  }
+  get size() {
+    return _get(this, _size);
+  }
+}
+try {
+  console.log(new Box(2).size);
+} catch (e) {
+  console.log(e.name, typeof _get);
+}

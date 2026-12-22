@@ -1,7 +1,12 @@
 function filler() {
   return { a: 1 };
 }
-const held = [class { static ["prototype"]() {} }, filler()];
+const held = [
+  class {
+    static ["prototype"]() {}
+  },
+  filler(),
+];
 function read() {
   return held;
 }

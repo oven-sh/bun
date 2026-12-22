@@ -6,13 +6,14 @@ const base = {
 };
 export const holds = value => base.isPrototypeOf(value);
 class Unused {
-  static Inside = class extends /* @__PURE__ */ (function () {
-  var Inner = function (v) {
-    this.v = v;
-  };
-  Inner.prototype = base;
-  if (!Inner) Inner = null;
-  return Inner;
-})() {};
+  static Inside = class
+    extends /* @__PURE__ */ (function () {
+      var Inner = function (v) {
+        this.v = v;
+      };
+      Inner.prototype = base;
+      if (!Inner) Inner = null;
+      return Inner;
+    })() {};
 }
 console.log(holds({}));

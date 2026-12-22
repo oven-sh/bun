@@ -39,33 +39,82 @@ const asked: [test: string, names: string[]][] = [
 ];
 
 // What a binding of the program's own may be.
-const own = [`undefined`, `null`, `0`, `{}`, `{ version: 7 }`, `{ Bun: undefined }`, `{ versions: {} }`, `{ versions: { bun: "" } }`, `"text"`, `() => 1`, `{ Bun: { version: "own" }, versions: { bun: "own" }, version: "own" }`];
+const own = [
+  `undefined`,
+  `null`,
+  `0`,
+  `{}`,
+  `{ version: 7 }`,
+  `{ Bun: undefined }`,
+  `{ versions: {} }`,
+  `{ versions: { bun: "" } }`,
+  `"text"`,
+  `() => 1`,
+  `{ Bun: { version: "own" }, versions: { bun: "own" }, version: "own" }`,
+];
 
 function scene(random: Random, index: number): string {
   const [test, names] = random.pick(asked);
   const name = random.pick(names);
   const value = random.pick(own);
   const yes = `console.log(${index}, "yes")`;
-  const no = random.chance(0.25) ? `console.log(${index}, "no", require("./not-there-${index}.js"))` : `console.log(${index}, "no")`;
+  const no = random.chance(0.25)
+    ? `console.log(${index}, "no", require("./not-there-${index}.js"))`
+    : `console.log(${index}, "no")`;
   const arms = (held: string) =>
-    random.pick([`if (${held}) ${yes};\nelse ${no};`, `if (!(${held})) ${no};\nelse ${yes};`, `${held} ? ${yes} : ${no};`, `(${held}) && ${yes};\n(${held}) || ${no};`, `console.log(${index}, "is", typeof (${held}), !!(${held}));`, `switch (!!(${held})) {\n  case true:\n    ${yes};\n    break;\n  default:\n    ${no};\n}`]);
-  const safely = (text: string) => `try {\n${text}\n} catch (error) {\n  console.log(${index}, "throws", error.constructor.name);\n}`;
+    random.pick([
+      `if (${held}) ${yes};\nelse ${no};`,
+      `if (!(${held})) ${no};\nelse ${yes};`,
+      `${held} ? ${yes} : ${no};`,
+      `(${held}) && ${yes};\n(${held}) || ${no};`,
+      `console.log(${index}, "is", typeof (${held}), !!(${held}));`,
+      `switch (!!(${held})) {\n  case true:\n    ${yes};\n    break;\n  default:\n    ${no};\n}`,
+    ]);
+  const safely = (text: string) =>
+    `try {\n${text}\n} catch (error) {\n  console.log(${index}, "throws", error.constructor.name);\n}`;
   const held = `is${index}`;
   const holder = random.weighted([
     [4, () => arms(test)],
     [2, () => `const ${held} = ${test};\n${arms(held)}`],
     [2, () => `let ${held} = ${test};\n${arms(held)}`],
     [2, () => `var ${held} = ${test};\n${arms(held)}`],
-    [2, () => `early${index}();\nvar ${held} = ${test};\nearly${index}();\nfunction early${index}() {\n${arms(held)}\n}`],
-    [2, () => `${safely(`early${index}();`)}\n${random.pick(["let", "const"])} ${held} = ${test};\nearly${index}();\nfunction early${index}() {\n${arms(held)}\n}`],
-    [1, () => `let ${held} = ${test};\nconst later${index} = () => {\n${arms(held)}\n};\nlater${index}();\n${held} = !${held};\nlater${index}();`],
-    [1, () => `let ${held} = ${test};\nfunction flip${index}() {\n  ${held} = !${held};\n}\n${arms(held)}\n${random.chance(0.5) ? `flip${index}();` : `if (process.argv.length > 90) flip${index}();`}\n${arms(held)}`],
-    [1, () => `var ${held} = ${test};\nfor (let turn = 0; turn < 4; turn++) {\n  if (turn === 2) ${held} = !${held};\n${arms(held)}\n}`],
+    [
+      2,
+      () => `early${index}();\nvar ${held} = ${test};\nearly${index}();\nfunction early${index}() {\n${arms(held)}\n}`,
+    ],
+    [
+      2,
+      () =>
+        `${safely(`early${index}();`)}\n${random.pick(["let", "const"])} ${held} = ${test};\nearly${index}();\nfunction early${index}() {\n${arms(held)}\n}`,
+    ],
+    [
+      1,
+      () =>
+        `let ${held} = ${test};\nconst later${index} = () => {\n${arms(held)}\n};\nlater${index}();\n${held} = !${held};\nlater${index}();`,
+    ],
+    [
+      1,
+      () =>
+        `let ${held} = ${test};\nfunction flip${index}() {\n  ${held} = !${held};\n}\n${arms(held)}\n${random.chance(0.5) ? `flip${index}();` : `if (process.argv.length > 90) flip${index}();`}\n${arms(held)}`,
+    ],
+    [
+      1,
+      () =>
+        `var ${held} = ${test};\nfor (let turn = 0; turn < 4; turn++) {\n  if (turn === 2) ${held} = !${held};\n${arms(held)}\n}`,
+    ],
     [1, () => `var ${held};\n${arms(held)}\n${held} = ${test};\n${arms(held)}`],
     [1, () => `let ${held};\nif (process.argv.length < 90) ${held} = ${test};\n${arms(held)}`],
     [1, () => `const { ${held} } = { ${held}: ${test} };\n${arms(held)}`],
-    [1, () => `const holds${index} = { ${held}: ${test} };\n${arms(`holds${index}.${held}`)}\nholds${index}.${held} = !holds${index}.${held};\n${arms(`holds${index}.${held}`)}`],
-    [1, () => `function asks${index}(${held} = ${test}) {\n${arms(held)}\n}\nasks${index}();\nasks${index}(0);\nasks${index}(1);`],
+    [
+      1,
+      () =>
+        `const holds${index} = { ${held}: ${test} };\n${arms(`holds${index}.${held}`)}\nholds${index}.${held} = !holds${index}.${held};\n${arms(`holds${index}.${held}`)}`,
+    ],
+    [
+      1,
+      () =>
+        `function asks${index}(${held} = ${test}) {\n${arms(held)}\n}\nasks${index}();\nasks${index}(0);\nasks${index}(1);`,
+    ],
     [1, () => `var ${held} = ${test};\nvar ${held};\n${arms(held)}\nvar ${held} = 0;\n${arms(held)}`],
     [1, () => `let ${held} = ${test};\n${held} &&= 0;\n${arms(held)}`],
     [1, () => `let ${held} = ${test};\n[${held}] = [!${held}];\n${arms(held)}`],
@@ -77,7 +126,11 @@ function scene(random: Random, index: number): string {
     [1, () => `(function () {\n${safely(holder)}\n  var ${name} = ${value};\n})();`],
     [1, () => `(function () {\n${safely(holder)}\n  let ${name} = ${value};\n})();`],
     [1, () => `(function () {\n  function ${name}() {}\n${holder}\n})();`],
-    [1, () => `(function () {\n  class ${name} {\n    static version = "class";\n    static Bun = 1;\n    static versions = {};\n  }\n${holder}\n})();`],
+    [
+      1,
+      () =>
+        `(function () {\n  class ${name} {\n    static version = "class";\n    static Bun = 1;\n    static versions = {};\n  }\n${holder}\n})();`,
+    ],
     [1, () => `try {\n  throw ${value};\n} catch (${name}) {\n${holder}\n}`],
     [1, () => `(function () {\n  {\n    const ${name} = ${value};\n    void ${name};\n  }\n${holder}\n})();`],
     [1, () => `(function () {\n  const inner = ${name} => ${name};\n  void inner;\n${holder}\n})();`],
@@ -88,10 +141,23 @@ function scene(random: Random, index: number): string {
   return safely(name === "undefined" || name === "require" ? `{\n${holder}\n}` : bound);
 }
 
-const stores = [`globalThis.Bun = 1;`, `delete globalThis.Bun;`, `Object.defineProperty(globalThis, "Bun", { value: 1 });`, `Reflect.set(globalThis, "Bun", 1);`, `Reflect.deleteProperty(globalThis, "Bun");`, `globalThis.Deno = {};`, `globalThis.window = { document: {} };`];
+const stores = [
+  `globalThis.Bun = 1;`,
+  `delete globalThis.Bun;`,
+  `Object.defineProperty(globalThis, "Bun", { value: 1 });`,
+  `Reflect.set(globalThis, "Bun", 1);`,
+  `Reflect.deleteProperty(globalThis, "Bun");`,
+  `globalThis.Deno = {};`,
+  `globalThis.window = { document: {} };`,
+];
 
 export function generate(random: Random): string {
   const scenes = Array.from({ length: random.between(3, 9) }, (_, index) => scene(random, index));
-  if (random.chance(0.3)) scenes.splice(random.below(scenes.length), 0, `try {\n  console.log("stored", (() => {\n    ${random.pick(stores)}\n    return typeof Bun + typeof globalThis.Deno + typeof globalThis.window;\n  })());\n} catch (error) {\n  console.log("store throws", error.constructor.name);\n}`);
+  if (random.chance(0.3))
+    scenes.splice(
+      random.below(scenes.length),
+      0,
+      `try {\n  console.log("stored", (() => {\n    ${random.pick(stores)}\n    return typeof Bun + typeof globalThis.Deno + typeof globalThis.window;\n  })());\n} catch (error) {\n  console.log("store throws", error.constructor.name);\n}`,
+    );
   return scenes.join("\n") + "\n";
 }

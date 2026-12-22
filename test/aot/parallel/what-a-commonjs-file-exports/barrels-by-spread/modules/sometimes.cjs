@@ -1,2 +1,3 @@
 "use strict";
-exports.always = 1; if (process.argv.length > 1) exports.maybe = "here";
+exports.always = 1;
+if (process.argv.length > 1) exports.maybe = "here";

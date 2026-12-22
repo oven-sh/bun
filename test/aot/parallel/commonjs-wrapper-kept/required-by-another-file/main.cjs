@@ -1,3 +1,5 @@
 console.log(require("./kept.cjs").key);
-function sum(a, b) { return a + b; }
+function sum(a, b) {
+  return a + b;
+}
 console.log(sum.apply(undefined, [1, 2]), sum.bind(undefined, 1)(2));

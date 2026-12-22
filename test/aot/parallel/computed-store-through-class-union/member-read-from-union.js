@@ -4,11 +4,24 @@ class Ant extends Animal {}
 class Bee extends Animal {}
 class Cat extends Animal {}
 class Dog extends Animal {}
-class Fox extends Animal { constructor() { super(); this.legs = 4; } }
+class Fox extends Animal {
+  constructor() {
+    super();
+    this.legs = 4;
+  }
+}
 class Gnu extends Animal {}
 const zoo = [new Ant(), new Bee(), new Cat(), new Dog(), new Fox(), new Gnu()];
-function echo(n) { return n; }
-function ask(x) { return x.speak ? x.speak(1) : "mute"; }
-function round() { let s = ""; for (let i = 0; i < zoo.length; i++) s += ask(zoo[i]) + ","; return s; }
+function echo(n) {
+  return n;
+}
+function ask(x) {
+  return x.speak ? x.speak(1) : "mute";
+}
+function round() {
+  let s = "";
+  for (let i = 0; i < zoo.length; i++) s += ask(zoo[i]) + ",";
+  return s;
+}
 zoo[8 % zoo.length]["sp" + (zoo.length > 3 ? "eak" : "xx")] = echo;
 console.log(round());

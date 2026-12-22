@@ -14,5 +14,8 @@ const keys = [
   list(named),
 ];
 for (const key of keys) {
-  console.log(pick(function* () {}, key)(JSON.parse('"yield 7"'))().next().value, pick(function () {}, key)(JSON.parse('"return 8"'))());
+  console.log(
+    pick(function* () {}, key)(JSON.parse('"yield 7"'))().next().value,
+    pick(function () {}, key)(JSON.parse('"return 8"'))(),
+  );
 }

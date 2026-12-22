@@ -27,7 +27,7 @@ console.log(
 );
 const handle = fs.opendirSync(dir);
 const names: string[] = [];
-for (let entry; (entry = handle.readSync()); ) names.push(entry.name);
+for (let entry; (entry = handle.readSync());) names.push(entry.name);
 handle.closeSync();
 console.log(names.sort().join(" "));
 try {

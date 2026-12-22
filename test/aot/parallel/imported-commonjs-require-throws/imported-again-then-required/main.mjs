@@ -7,4 +7,14 @@ try {
 } catch (error) {
   asked = "threw " + error.message + " " + (error === both[1].reason);
 }
-console.log(both.map(word).join(), "|", again.map(word).join(), both[1].reason === again[0].reason, "|", asked, "|", globalThis.gates, globalThis.fails);
+console.log(
+  both.map(word).join(),
+  "|",
+  again.map(word).join(),
+  both[1].reason === again[0].reason,
+  "|",
+  asked,
+  "|",
+  globalThis.gates,
+  globalThis.fails,
+);

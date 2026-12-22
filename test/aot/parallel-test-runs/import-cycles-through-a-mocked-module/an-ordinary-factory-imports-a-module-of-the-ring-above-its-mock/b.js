@@ -1,1 +1,2 @@
-import { name } from "./a.js"; export const readA = () => name;
+import { name } from "./a.js";
+export const readA = () => name;

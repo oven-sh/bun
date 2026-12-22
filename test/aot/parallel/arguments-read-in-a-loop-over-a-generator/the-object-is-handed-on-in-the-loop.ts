@@ -1,12 +1,22 @@
-function* pair(a: number, b: number) { yield a; yield b; }
-function slow(list: any): number { return list.length * 1000 + list[0]; }
+function* pair(a: number, b: number) {
+  yield a;
+  yield b;
+}
+function slow(list: any): number {
+  return list.length * 1000 + list[0];
+}
 const plain = {
   add(first: number): number {
     let total = 0;
-    for (const value of pair(first, 2)) { total += value * arguments.length; if (value > 30) total += slow(arguments); }
+    for (const value of pair(first, 2)) {
+      total += value * arguments.length;
+      if (value > 30) total += slow(arguments);
+    }
     return total;
   },
-  other(first: number): number { return first - 1; },
+  other(first: number): number {
+    return first - 1;
+  },
 };
 const table: any[] = [plain.add, plain.other];
 let sum = 0;

@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { nextTurns } from "../host.ts";
-interface Session { id: number; name: string }
+interface Session {
+  id: number;
+  name: string;
+}
 const sessions = new AsyncLocalStorage<Session>();
 const others = [new AsyncLocalStorage<number>(), new AsyncLocalStorage<number>()];
 const root: Session = { id: 1, name: "root" };

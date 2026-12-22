@@ -10,7 +10,11 @@ lists.holes = holes;
 const others: any = JSON.parse('{"nulls":[1,null,3],"texts":[1,"2",3],"objects":[1,{"valueOf":1},3]}');
 const log: string[] = [];
 function show(value: unknown): string {
-  return Array.isArray(value) ? "[" + Array.from(value, show).join() + "]" : Object.is(value, -0) ? "-0" : String(value);
+  return Array.isArray(value)
+    ? "[" + Array.from(value, show).join() + "]"
+    : Object.is(value, -0)
+      ? "-0"
+      : String(value);
 }
 for (let turn = 0; turn < 3; turn++) {
   for (const name of Object.keys(lists)) {
@@ -39,7 +43,17 @@ for (let turn = 0; turn < 3; turn++) {
   }
   for (const name of Object.keys(others)) {
     const list: any[] = others[name];
-    log.push([name, list.filter((n: number) => n % 3 !== 0), list.map((n: number) => n * 2), list.some((n: number) => n % 7 === 2), list.find((n: number) => n > 2)].map(show).join(" "));
+    log.push(
+      [
+        name,
+        list.filter((n: number) => n % 3 !== 0),
+        list.map((n: number) => n * 2),
+        list.some((n: number) => n % 7 === 2),
+        list.find((n: number) => n > 2),
+      ]
+        .map(show)
+        .join(" "),
+    );
   }
 }
 // The list changes its kind while the callback goes over it.

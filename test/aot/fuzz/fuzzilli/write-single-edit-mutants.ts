@@ -1160,41 +1160,31 @@ const loopMutations: Mutation[] = [
       ["spread", (array: string) => `[...${array}]`],
       ["map", (array: string) => `${array}.map(value => value)`],
     ] as [string, (array: string) => string][]
-  ).map(
-    ([method, copy]): Mutation => ({
-      name: "copy-json-with-" + method,
-      findSites: forEachMatch(
-        /(?<![\w$.(]\(|\.\.\.)JSON\.parse\((["'])\[[^"'\n]*\]\1\)(?!\s*[.[])/g,
-        () => true,
-        (seed, match) => replaceRange(seed, match.file, match.start, match.end, copy(match.captures[0])),
-      ),
-    }),
-  ),
+  ).map(([method, copy]): Mutation => ({
+    name: "copy-json-with-" + method,
+    findSites: forEachMatch(
+      /(?<![\w$.(]\(|\.\.\.)JSON\.parse\((["'])\[[^"'\n]*\]\1\)(?!\s*[.[])/g,
+      () => true,
+      (seed, match) => replaceRange(seed, match.file, match.start, match.end, copy(match.captures[0])),
+    ),
+  })),
   ...(
     [
       ["array-from", (array: string) => `Array.from(${array})`],
       ["slice", (array: string) => `${array}.slice()`],
       ["spread", (array: string) => `[...${array}]`],
     ] as [string, (array: string) => string][]
-  ).map(
-    ([method, copy]): Mutation => ({
-      name: "copy-parameter-with-" + method,
-      findSites: forEachMatch(
-        new RegExp(`\\bfunction\\*? ${identifier}\\((${identifier})(?:: [^,)\\n]+)?[,)][^\\n]*\\{$`, "gm"),
-        () => true,
-        (seed, match) =>
-          new RegExp(`\\b${escapeDollar(match.captures[1])}\\[`).test(match.source.slice(match.end, match.end + 600))
-            ? replaceRange(
-                seed,
-                match.file,
-                match.end,
-                match.end,
-                `\n${match.captures[1]} = ${copy(match.captures[1])};`,
-              )
-            : undefined,
-      ),
-    }),
-  ),
+  ).map(([method, copy]): Mutation => ({
+    name: "copy-parameter-with-" + method,
+    findSites: forEachMatch(
+      new RegExp(`\\bfunction\\*? ${identifier}\\((${identifier})(?:: [^,)\\n]+)?[,)][^\\n]*\\{$`, "gm"),
+      () => true,
+      (seed, match) =>
+        new RegExp(`\\b${escapeDollar(match.captures[1])}\\[`).test(match.source.slice(match.end, match.end + 600))
+          ? replaceRange(seed, match.file, match.end, match.end, `\n${match.captures[1]} = ${copy(match.captures[1])};`)
+          : undefined,
+    ),
+  })),
   {
     name: "replace-empty-array-with-json",
     findSites: forEachMatch(

@@ -88,11 +88,23 @@ const odd = {
   toString: { toString: () => (order.push("toString"), "9"), valueOf: () => ({}) },
   toPrimitive: { [Symbol.toPrimitive]: hint => (order.push(hint), 2) },
 };
-const thrown = { big: 5n, symbol: Symbol("s"), throws: { valueOf() { throw new RangeError("no"); } } };
+const thrown = {
+  big: 5n,
+  symbol: Symbol("s"),
+  throws: {
+    valueOf() {
+      throw new RangeError("no");
+    },
+  },
+};
 
 const rows = JSON.parse(JSON.stringify(Array.from({ length: 200 }, (_, i) => ({ a: i, b: (i * 7) % 50 }))));
 const make = (at, key, value) =>
-  rows.map((row, i) => (i % 10 === 9 ? new Other(row.a) : new Priced(i === at && key === "a" ? value : row.a, i === at && key === "b" ? value : row.b)));
+  rows.map((row, i) =>
+    i % 10 === 9
+      ? new Other(row.a)
+      : new Priced(i === at && key === "a" ? value : row.a, i === at && key === "b" ? value : row.b),
+  );
 const attempt = run => {
   order.length = 0;
   let result;
@@ -107,10 +119,20 @@ const attempt = run => {
 };
 
 const check = (name, run) => {
-  console.log(name, attempt(() => run(-1)));
+  console.log(
+    name,
+    attempt(() => run(-1)),
+  );
   for (const at of [0, 101, 198])
     for (const key of ["a", "b"])
-      for (const [kind, value] of [...Object.entries(odd), ...Object.entries(thrown)]) console.log(name, at, key, kind, attempt(() => run(at, key, value)));
+      for (const [kind, value] of [...Object.entries(odd), ...Object.entries(thrown)])
+        console.log(
+          name,
+          at,
+          key,
+          kind,
+          attempt(() => run(at, key, value)),
+        );
 };
 check("sumOfPlus", (at, key, value) => sumOfPlus(make(at, key, value)));
 check("running", (at, key, value) => running(make(at, key, value)));

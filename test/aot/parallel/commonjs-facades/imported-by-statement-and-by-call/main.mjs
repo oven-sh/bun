@@ -4,5 +4,6 @@ import sum from "./sum.cjs";
 import "./start.cjs";
 const all = await import("./sum.cjs");
 let out = String(all.default === sum) + ";";
-for (const key of Object.keys(all)) out += key + ":" + (typeof all[key] === "function" ? all[key]("k", 1) : typeof all[key]) + ";";
+for (const key of Object.keys(all))
+  out += key + ":" + (typeof all[key] === "function" ? all[key]("k", 1) : typeof all[key]) + ";";
 console.log(out);

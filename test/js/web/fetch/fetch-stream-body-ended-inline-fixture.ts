@@ -18,9 +18,7 @@ const upstream = Bun.listen({
   socket: {
     open() {},
     data(sock) {
-      sock.write(
-        "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\npartial-body",
-      );
+      sock.write("HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\npartial-body");
       const delay = 1 + Math.floor(Math.random() * 8);
       setTimeout(() => {
         try {

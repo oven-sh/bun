@@ -16,7 +16,7 @@ export interface TLSRecord {
 /** The complete TLS records in `bytes`. */
 export function tlsRecords(bytes: Buffer): TLSRecord[] {
   const records: TLSRecord[] = [];
-  for (let rest = bytes; rest.length >= 5 && rest.length >= 5 + rest.readUInt16BE(3); ) {
+  for (let rest = bytes; rest.length >= 5 && rest.length >= 5 + rest.readUInt16BE(3);) {
     const end = 5 + rest.readUInt16BE(3);
     records.push({ type: rest[0], body: rest.subarray(5, end).toString("hex") });
     rest = rest.subarray(end);

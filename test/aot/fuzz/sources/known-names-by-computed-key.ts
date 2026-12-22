@@ -1,11 +1,5 @@
 // A list of programs from ../generators/known-names-by-computed-key.ts, which describes them.
-import {
-  isRefusedByEveryBuild,
-  moments,
-  program,
-  targets,
-  writes,
-} from "../generators/known-names-by-computed-key";
+import { isRefusedByEveryBuild, moments, program, targets, writes } from "../generators/known-names-by-computed-key";
 import { family, type Member } from "../family";
 
 const programs: Member[] = [];

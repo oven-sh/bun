@@ -1,7 +1,10 @@
 // after test/aot/parallel/positions-and-lengths-of-views-in-loops/another-thread-grows-shared-memory-under-a-view.ts: there the read goes into `=== undefined`, here into `| 0`
 function wait(view: Int32Array): number {
   let seen = view[0]! | 0;
-  for (let turn = 0; turn < 4000000000; turn++) { seen = view[4]! | 0; if (seen !== 0) break; }
+  for (let turn = 0; turn < 4000000000; turn++) {
+    seen = view[4]! | 0;
+    if (seen !== 0) break;
+  }
   return seen;
 }
 if (Bun.isMainThread) {

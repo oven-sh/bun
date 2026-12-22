@@ -75,7 +75,8 @@ function allFound(list: number[], w: number): string {
 // The nest stores into the array that it reads.
 function smear(list: number[], x: number): number {
   let carried = 0;
-  for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) carried += list[x + i * 2 + j] = (list[x + i + j] + carried) % 13;
+  for (let i = 0; i < 2; i++)
+    for (let j = 0; j < 2; j++) carried += list[x + i * 2 + j] = (list[x + i + j] + carried) % 13;
   return carried;
 }
 function allSmeared(list: number[]): string {

@@ -10,9 +10,7 @@ const traps: ProxyHandler<any> = {
   get(target, name, receiver) {
     reads++;
     const value = Reflect.get(target, name, receiver);
-    return value !== null &&
-      typeof value === "object" &&
-      Object.getPrototypeOf(value) === Object.prototype
+    return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype
       ? wrap(value)
       : value;
   },

@@ -88,7 +88,8 @@ function isFull(run: (count: number) => void, count: number): boolean {
 function wrong(): number {
   let count = 0;
   for (let made: Plain | null = oldest; made; made = made.next) {
-    if (made instanceof Noted ? made.note !== notes[made.id % 3] || made.mark !== made.id + 1 : made.note !== undefined) count++;
+    if (made instanceof Noted ? made.note !== notes[made.id % 3] || made.mark !== made.id + 1 : made.note !== undefined)
+      count++;
   }
   return count;
 }

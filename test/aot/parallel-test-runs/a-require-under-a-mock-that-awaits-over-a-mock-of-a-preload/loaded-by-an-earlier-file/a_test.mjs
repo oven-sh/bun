@@ -1,2 +1,4 @@
-import { test } from 'bun:test';
-test('a', async () => { await import('./index.mjs'); });
+import { test } from "bun:test";
+test("a", async () => {
+  await import("./index.mjs");
+});

@@ -134,7 +134,7 @@ say("== read by hand");
   const stream = Readable.from(numbers("h", 3, true));
   const seen = [];
   stream.on("readable", () => {
-    for (let chunk; (chunk = stream.read()) !== null; ) seen.push(chunk);
+    for (let chunk; (chunk = stream.read()) !== null;) seen.push(chunk);
   });
   await finished(stream);
   say("  seen", seen.join());

@@ -38,9 +38,18 @@ function besideZero(rows, counts) {
   });
   return counts;
 }
-const show = counts => Object.entries(counts).map(([key, value]) => key + ":" + (Object.is(value, -0) ? "-0" : value)).join() + " " + counts.length;
+const show = counts =>
+  Object.entries(counts)
+    .map(([key, value]) => key + ":" + (Object.is(value, -0) ? "-0" : value))
+    .join() +
+  " " +
+  counts.length;
 for (let turn = 0; turn < 4; turn++) {
-  console.log(show(increment([{ key: -0 }], [2])), show(increment([{ key: NaN }], [2])), show(increment([{ key: -0 }], [0.5])));
+  console.log(
+    show(increment([{ key: -0 }], [2])),
+    show(increment([{ key: NaN }], [2])),
+    show(increment([{ key: -0 }], [0.5])),
+  );
   try {
     JSON.stringify(turn);
   } catch {}
@@ -52,15 +61,22 @@ for (let turn = 0; turn < 4; turn++) {
   } catch {}
 }
 for (let turn = 0; turn < 4; turn++) {
-  console.log(show(orOne([{ key: -0 }], [2])), show(orOne([{ key: NaN }], [2])), show(orOne([{ key: 4294967296 }], [2])));
+  console.log(
+    show(orOne([{ key: -0 }], [2])),
+    show(orOne([{ key: NaN }], [2])),
+    show(orOne([{ key: 4294967296 }], [2])),
+  );
   try {
     JSON.stringify(turn);
   } catch {}
 }
-for (let turn = 0; turn < 4; turn++)
-  console.log(show(addInMap([{ key: -0 }], [])), show(addInMap([{ key: NaN }], [])));
+for (let turn = 0; turn < 4; turn++) console.log(show(addInMap([{ key: -0 }], [])), show(addInMap([{ key: NaN }], [])));
 for (let turn = 0; turn < 4; turn++) {
-  console.log(show(besideZero([{ key: -0 }], [2])), show(besideZero([{ key: -0 }, { key: -0 }], [2, 3])), show(besideZero([{ key: NaN }], [2])));
+  console.log(
+    show(besideZero([{ key: -0 }], [2])),
+    show(besideZero([{ key: -0 }, { key: -0 }], [2, 3])),
+    show(besideZero([{ key: NaN }], [2])),
+  );
   try {
     JSON.stringify(turn);
   } catch {}

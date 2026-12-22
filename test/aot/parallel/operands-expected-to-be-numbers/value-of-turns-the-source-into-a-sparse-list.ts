@@ -1,12 +1,25 @@
-interface Crate { id: number; label: string; weight: number; stock: number }
+interface Crate {
+  id: number;
+  label: string;
+  weight: number;
+  stock: number;
+}
 const crates: Crate[] = [];
 const at = Number(process.argv[2] ?? 12);
 let calls = 0;
-const odd: any = { valueOf() { calls++; (crates as any)[5000000] = crates[0]; crates.length = 40; return 1; } };
-for (let id = 1; id <= 40; id++) crates.push({ id, label: `Crate ${id}`, weight: 3 + id * 5, stock: id === at ? (odd as number) : id % 7 });
+const odd: any = {
+  valueOf() {
+    calls++;
+    (crates as any)[5000000] = crates[0];
+    crates.length = 40;
+    return 1;
+  },
+};
+for (let id = 1; id <= 40; id++)
+  crates.push({ id, label: `Crate ${id}`, weight: 3 + id * 5, stock: id === at ? (odd as number) : id % 7 });
 (globalThis as any).keep?.(crates);
 function listed() {
-  return crates.map((crate) => ({ id: crate.id, label: crate.label, weight: crate.weight, inStock: crate.stock > 0 }));
+  return crates.map(crate => ({ id: crate.id, label: crate.label, weight: crate.weight, inStock: crate.stock > 0 }));
 }
 const table = { listed };
 let sum = 0;

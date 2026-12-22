@@ -1,5 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
-function caught(p: Promise<number>) { p.catch(() => -1); return 1; }
+function caught(p: Promise<number>) {
+  p.catch(() => -1);
+  return 1;
+}
 test("a spy sees the calls that native code makes", () => {
   const spy = spyOn(Promise.prototype, "then");
   let last: unknown;

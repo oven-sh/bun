@@ -12,7 +12,12 @@ class Leveled extends Passing {
 function makeGauge(kept) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
-  return { kept: kept + work - 1, set level(value) { this.kept = value; } };
+  return {
+    kept: kept + work - 1,
+    set level(value) {
+      this.kept = value;
+    },
+  };
 }
 function store(gauge) {
   let work = 0;

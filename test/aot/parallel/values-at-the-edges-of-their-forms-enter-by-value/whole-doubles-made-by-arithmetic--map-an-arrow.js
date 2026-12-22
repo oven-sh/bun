@@ -1,8 +1,34 @@
-class Box { value; constructor(value) { this.value = value; } describe() { return "box " + show(this.value); } }
-class Crate extends Box { describe() { return "crate " + show(this.value); } }
-class Other { value; constructor(value) { this.value = value; } describe() { return "other " + show(this.value); } }
-function grown(box) { box.extra = 1; return box; }
-function shrunk(box) { delete box.value; return box; }
+class Box {
+  value;
+  constructor(value) {
+    this.value = value;
+  }
+  describe() {
+    return "box " + show(this.value);
+  }
+}
+class Crate extends Box {
+  describe() {
+    return "crate " + show(this.value);
+  }
+}
+class Other {
+  value;
+  constructor(value) {
+    this.value = value;
+  }
+  describe() {
+    return "other " + show(this.value);
+  }
+}
+function grown(box) {
+  box.extra = 1;
+  return box;
+}
+function shrunk(box) {
+  delete box.value;
+  return box;
+}
 function show(x) {
   if (typeof x === "number") return Object.is(x, -0) ? "-0" : String(x);
   if (typeof x === "bigint") return x + "n";
@@ -14,4 +40,4 @@ function show(x) {
   return Object.prototype.toString.call(x) + Object.keys(x).join();
 }
 const values = [4 / 2, 9 / 3, 2 ** 31, 2 ** 32, 2 ** 53, 1e3];
-console.log(values.map((x) => show(x)).join(" | "));
+console.log(values.map(x => show(x)).join(" | "));

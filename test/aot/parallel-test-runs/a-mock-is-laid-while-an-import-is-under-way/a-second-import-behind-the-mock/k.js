@@ -1,2 +1,3 @@
 console.log("SAID k runs");
-export const x = "real", y = "own";
+export const x = "real",
+  y = "own";

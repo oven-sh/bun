@@ -8,4 +8,11 @@ process.env.MADE_UP_TEXT = word + 1;
 process.env.MADE_UP_PRODUCT = four * 2;
 process.env.MADE_UP_BITS = four | 1;
 process.env.MADE_UP_NOTHING = word * 2;
-console.log(process.env.MADE_UP_SUM, process.env.MADE_UP_TEXT, process.env.MADE_UP_PRODUCT, process.env.MADE_UP_BITS, process.env.MADE_UP_NOTHING, typeof process.env.MADE_UP_SUM);
+console.log(
+  process.env.MADE_UP_SUM,
+  process.env.MADE_UP_TEXT,
+  process.env.MADE_UP_PRODUCT,
+  process.env.MADE_UP_BITS,
+  process.env.MADE_UP_NOTHING,
+  typeof process.env.MADE_UP_SUM,
+);

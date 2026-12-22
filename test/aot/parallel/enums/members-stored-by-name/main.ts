@@ -1,23 +1,62 @@
 // Each enum is stored into through an object that the storing file does not name. Another file reads its member.
 import { held } from "./held";
-import { Method, Static, Instance, Called, Callback, Rest, Spread, Listed, Property, Keyed, Mapped, Answered, Deleted, Stepped, Printed } from "./kinds";
+import {
+  Method,
+  Static,
+  Instance,
+  Called,
+  Callback,
+  Rest,
+  Spread,
+  Listed,
+  Property,
+  Keyed,
+  Mapped,
+  Answered,
+  Deleted,
+  Stepped,
+  Printed,
+} from "./kinds";
 import { reads } from "./reads";
 
 console.log(reads());
-const box = { set(held: any) { held.OfMethod = 9; } };
+const box = {
+  set(held: any) {
+    held.OfMethod = 9;
+  },
+};
 box.set(Method);
-class Kinds { static set(held: any) { held.OfStatic = 9; } }
+class Kinds {
+  static set(held: any) {
+    held.OfStatic = 9;
+  }
+}
 Kinds.set(Static);
-class Patch { constructor(private held: any) {} run() { this.held.OfInstance = 9; } }
+class Patch {
+  constructor(private held: any) {}
+  run() {
+    this.held.OfInstance = 9;
+  }
+}
 new Patch(Instance).run();
-function set(this: any) { this.OfCalled = 9; }
+function set(this: any) {
+  this.OfCalled = 9;
+}
 set.call(Called);
-function using(held: any, run: (held: any) => void) { run(held); }
-using(Callback, held => { held.OfCallback = 9; });
-function all(...held: any[]) { for (const each of held) each.OfRest = 9; }
+function using(held: any, run: (held: any) => void) {
+  run(held);
+}
+using(Callback, held => {
+  held.OfCallback = 9;
+});
+function all(...held: any[]) {
+  for (const each of held) each.OfRest = 9;
+}
 all(Rest);
 const preceding: any[] = [1, 2];
-(function (..._: any[]) { _[2].OfSpread = 9; })(...preceding, Spread);
+(function (..._: any[]) {
+  _[2].OfSpread = 9;
+})(...preceding, Spread);
 const list: any[] = [Listed];
 list[0].OfListed = 9;
 const holder: any = { Property };

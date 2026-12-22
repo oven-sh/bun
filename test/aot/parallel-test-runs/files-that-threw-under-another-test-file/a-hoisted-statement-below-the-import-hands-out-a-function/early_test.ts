@@ -9,4 +9,6 @@ vi.hoisted(() => {
     }
   };
 });
-test("panel", () => { console.log("panel shows", (globalThis as any).shown); });
+test("panel", () => {
+  console.log("panel shows", (globalThis as any).shown);
+});

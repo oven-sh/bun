@@ -1,11 +1,27 @@
 // A constructor function stands below a class and above another. In turn five unseen text replaces a method of the class at the top, which the methods of both below come to.
-class Top { top() { return this.a + 1; } }
-function Middle(a) { this.a = a; }
+class Top {
+  top() {
+    return this.a + 1;
+  }
+}
+function Middle(a) {
+  this.a = a;
+}
 Object.setPrototypeOf(Middle.prototype, Top.prototype);
-Middle.prototype.middle = function () { return this.top() * 2; };
-class Bottom extends Middle { constructor(a) { super(a); this.c = 3; } bottom() { return this.middle() + this.c; } }
+Middle.prototype.middle = function () {
+  return this.top() * 2;
+};
+class Bottom extends Middle {
+  constructor(a) {
+    super(a);
+    this.c = 3;
+  }
+  bottom() {
+    return this.middle() + this.c;
+  }
+}
 globalThis.classes = { Top, Middle, Bottom };
-const change = (text) => (0, eval)(text);
+const change = text => (0, eval)(text);
 function lowestFirst(count) {
   let total = 0;
   for (let i = 0; i < count; i++) {

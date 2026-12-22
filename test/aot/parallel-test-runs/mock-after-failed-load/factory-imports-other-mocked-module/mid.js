@@ -1,1 +1,2 @@
-import "./one.js"; import "./two.js";
+import "./one.js";
+import "./two.js";

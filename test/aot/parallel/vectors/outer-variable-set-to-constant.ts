@@ -3,7 +3,8 @@
 function smooth(values: number[], width: number) {
   let scale = 1.5;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = scale;
+    let at = row * width,
+      carried = scale;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -18,7 +19,8 @@ console.log("smooth", values.join(" "));
 function wholeScale(values: number[], width: number) {
   let scale = 1.5;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = scale;
+    let at = row * width,
+      carried = scale;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -33,7 +35,8 @@ console.log("wholeScale", wholeScaleValues.join(" "));
 function wholeStart(values: number[], width: number) {
   let start = 1;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = start;
+    let at = row * width,
+      carried = start;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -48,7 +51,8 @@ console.log("wholeStart", wholeStartValues.join(" "));
 function skippedCount(values: number[], width: number) {
   let skipped = 1;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = skipped * 0.5;
+    let at = row * width,
+      carried = skipped * 0.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -63,7 +67,8 @@ console.log("skippedCount", skippedCountValues.join(" "));
 function negativeZero(values: number[], width: number) {
   let scale = 4;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1 / scale;
+    let at = row * width,
+      carried = 1 / scale;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -78,7 +83,8 @@ console.log("negativeZero", negativeZeroValues.join(" "));
 function notANumber(values: number[], width: number) {
   let scale = 1.5;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = scale;
+    let at = row * width,
+      carried = scale;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -93,7 +99,8 @@ console.log("notANumber", notANumberValues.join(" "));
 function pastInt32(values: number[], width: number) {
   let start = 1;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = start;
+    let at = row * width,
+      carried = start;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -108,7 +115,8 @@ console.log("pastInt32", pastInt32Values.join(" "));
 function firstRow(values: number[], width: number) {
   let first = true;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = first ? 1.5 : 0.25;
+    let at = row * width,
+      carried = first ? 1.5 : 0.25;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -123,7 +131,8 @@ console.log("firstRow", firstRowValues.join(" "));
 function halved(values: number[], width: number) {
   let scale = 1.5;
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = scale;
+    let at = row * width,
+      carried = scale;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;

@@ -1,5 +1,6 @@
 // Functions and methods that count in arrays and are called in loops: the ends of int32, fractions, both zeros, holes, texts, growth, other stores amid the loop, values that are used, keys out of bounds, throws.
-const show = (v: any): string => (Object.is(v, -0) ? "-0" : typeof v === "object" && v ? JSON.stringify(Array.from(v, show)) : String(v));
+const show = (v: any): string =>
+  Object.is(v, -0) ? "-0" : typeof v === "object" && v ? JSON.stringify(Array.from(v, show)) : String(v);
 const counts: any[] = [0, 0, 0, 0];
 const high: any[] = [2147483640, 0, -2147483645, 1];
 const fractions: any[] = [0.5, -0, 1, 4294967290];
@@ -79,7 +80,18 @@ for (const name of Object.keys(steps)) {
     try {
       let last: any;
       for (let i = 0; i < k; i++) last = step(i);
-      console.log(name, show(last), show(counts), show(high), show(fractions), show(holes), show(texts), show(grown), show(typed), sum);
+      console.log(
+        name,
+        show(last),
+        show(counts),
+        show(high),
+        show(fractions),
+        show(holes),
+        show(texts),
+        show(grown),
+        show(typed),
+        sum,
+      );
     } catch (error: any) {
       console.log(name, error.message, show(counts));
     }

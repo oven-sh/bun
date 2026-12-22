@@ -34,7 +34,8 @@ function up(id: number, n: number): number {
   return sum;
 }
 function beside(id: number, other: number, n: number): string {
-  const start = starts[id]!, from = words[other]!;
+  const start = starts[id]!,
+    from = words[other]!;
   let sum = 0;
   for (let i = 1; i <= n; i++) {
     sum += view[1 + start + i - from - 2]!;

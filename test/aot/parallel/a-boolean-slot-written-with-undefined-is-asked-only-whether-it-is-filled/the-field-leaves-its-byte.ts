@@ -11,7 +11,18 @@ class Server {
     this.loud = !quiet;
   }
 }
-function read(first: Server | undefined, second: Server): string { const server = first ?? second; return (server.joins ? "truthy" : "falsy") + " " + String(server.joins) + " " + (server.quiet ? "truthy" : "falsy") + " " + String(server.quiet); }
+function read(first: Server | undefined, second: Server): string {
+  const server = first ?? second;
+  return (
+    (server.joins ? "truthy" : "falsy") +
+    " " +
+    String(server.joins) +
+    " " +
+    (server.quiet ? "truthy" : "falsy") +
+    " " +
+    String(server.quiet)
+  );
+}
 (globalThis as any).readByStrangers = read;
 (globalThis as any).handBack = (value: unknown) => value;
 const unseen = (value: unknown): any => (globalThis as any).handBack(value);
@@ -37,7 +48,13 @@ unseen(Server).prototype[names[0]] = "from above";
 console.log(readAny(deleted), readAny(new Server()), readAny(new Server(false)));
 delete unseen(Server).prototype[names[0]];
 const withGetter = new Server(false, false);
-unseen(Object).defineProperty(unseen(withGetter), names[1], { get() { heard.push("quiet"); return "by the getter"; }, configurable: true });
+unseen(Object).defineProperty(unseen(withGetter), names[1], {
+  get() {
+    heard.push("quiet");
+    return "by the getter";
+  },
+  configurable: true,
+});
 console.log(readAny(withGetter), heard.join());
 const otherTypes = new Server();
 for (const value of ["text", "", 0, 1, NaN, {}, [], 10n, Symbol.iterator, () => 1, null, undefined, true, false]) {
@@ -50,15 +67,35 @@ unseen(Object).defineProperty(unseen(hidden), names[0], { enumerable: false });
 console.log(readAny(hidden), Object.keys(hidden).join());
 const readOnly = new Server(undefined, true);
 unseen(Object).defineProperty(unseen(readOnly), names[0], { writable: false });
-console.log(readAny(readOnly), readAny(unseen(Object).freeze(new Server())), readAny(unseen(Object).seal(new Server(false, true))));
+console.log(
+  readAny(readOnly),
+  readAny(unseen(Object).freeze(new Server())),
+  readAny(unseen(Object).seal(new Server(false, true))),
+);
 const relinked = new Server();
 unseen(Object).setPrototypeOf(unseen(relinked), made("never seen: the own field answers", "nor this"));
 console.log(readAny(relinked));
 const emptied = new Server(true, true);
 for (const name of names) delete unseen(emptied)[name];
 const above = made(0, "above");
-unseen(Object).defineProperty(above, names[0], { get() { heard.push("above"); return 0; } });
+unseen(Object).defineProperty(above, names[0], {
+  get() {
+    heard.push("above");
+    return 0;
+  },
+});
 unseen(Object).setPrototypeOf(unseen(emptied), above);
 console.log(readAny(emptied), heard.join());
-for (const stranger of [{}, made(1, "x"), Object.create(new Server(true, true)), new Proxy(new Server(true), {}), [], "text", 5, null, undefined]) console.log(readAny(stranger));
+for (const stranger of [
+  {},
+  made(1, "x"),
+  Object.create(new Server(true, true)),
+  new Proxy(new Server(true), {}),
+  [],
+  "text",
+  5,
+  null,
+  undefined,
+])
+  console.log(readAny(stranger));
 console.log(readAny(new Server()), readAny(new Server(true, false)));

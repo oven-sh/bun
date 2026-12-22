@@ -18,12 +18,19 @@ const noData = pgRaw("n", Buffer.alloc(0));
 
 const { server, port } = await pgMockServer((type, _, socket) => {
   switch (type) {
-    case "P": return pgParseComplete();
-    case "D": return [pgParameterDescription([114]), noData];
-    case "B": return pgBindComplete();
-    case "E": return pgCommandComplete("SELECT 0");
-    case "S": return pgReadyForQuery();
-    case "X": socket.end(); break;
+    case "P":
+      return pgParseComplete();
+    case "D":
+      return [pgParameterDescription([114]), noData];
+    case "B":
+      return pgBindComplete();
+    case "E":
+      return pgCommandComplete("SELECT 0");
+    case "S":
+      return pgReadyForQuery();
+    case "X":
+      socket.end();
+      break;
   }
 });
 

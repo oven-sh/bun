@@ -1,6 +1,6 @@
 // The slot of `bins` would be held to the record that the constructor is seen to store. That record lists no name and is filled under keys, so its objects are ordinary objects:
 // the run time can tell them from no other object, and code out of a text stores something else. A slot is held to no such record: what is read out of it is asked each time.
-const poke = (0, eval)("(holder, value) => { Reflect.set(holder, \"bins\", value); }");
+const poke = (0, eval)('(holder, value) => { Reflect.set(holder, "bins", value); }');
 class Shelf {
   constructor(names) {
     const bins = {};
@@ -10,7 +10,8 @@ class Shelf {
   }
 }
 function tell(shelf) {
-  let hits = 0, total = 0;
+  let hits = 0,
+    total = 0;
   for (let i = 0; i < 9; i++) {
     const bins = shelf.bins;
     total = (total + shelf.count) | 0;

@@ -2,7 +2,17 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 try {
-  console.log("read", JSON.stringify(String(readFileSync(process.argv[2] ? process.argv[2] : (process.env.NO_SUCH_VARIABLE_OF_THIS_TEST ?? "/nowhere/at/all"), "utf8"))));
+  console.log(
+    "read",
+    JSON.stringify(
+      String(
+        readFileSync(
+          process.argv[2] ? process.argv[2] : (process.env.NO_SUCH_VARIABLE_OF_THIS_TEST ?? "/nowhere/at/all"),
+          "utf8",
+        ),
+      ),
+    ),
+  );
 } catch (error) {
   console.log("caught", error.code);
 }

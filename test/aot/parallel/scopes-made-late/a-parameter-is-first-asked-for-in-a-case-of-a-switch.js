@@ -12,4 +12,11 @@ function choose(kind, value) {
   }
   return () => value++;
 }
-console.log([0, 1, 2, 3].map((kind) => { const read = choose(kind, 5); return read() + read(); }).join());
+console.log(
+  [0, 1, 2, 3]
+    .map(kind => {
+      const read = choose(kind, 5);
+      return read() + read();
+    })
+    .join(),
+);

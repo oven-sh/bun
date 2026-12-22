@@ -12,7 +12,9 @@ function count(list: Float64Array): number {
 }
 (globalThis as any).kit = { other, count };
 const kit = (globalThis as any).kit;
-const heads = [0x7ff8, 0xfff8, 0x7ff0, 0xfff0, 0x7ffc, 0xfffc, 0x7fff, 0xffff, 0x7ff4, 0xfff4, 0x7ffa, 0xfffa, 0xfffe, 0x7ffe];
+const heads = [
+  0x7ff8, 0xfff8, 0x7ff0, 0xfff0, 0x7ffc, 0xfffc, 0x7fff, 0xffff, 0x7ff4, 0xfff4, 0x7ffa, 0xfffa, 0xfffe, 0x7ffe,
+];
 const tails = [0n, 1n, 0xffffffffffffn, 0x800000000000n, 0x123456789abcn];
 const words = new BigUint64Array(heads.length * tails.length);
 let at = 0;
@@ -26,7 +28,9 @@ const view = new DataView(words.buffer);
 let second = "";
 for (let i = 0; i < numbers.length; i++) second += kit.other(view.getFloat64(i * 8, true)) ? "n" : ".";
 console.log(second === row);
-const singles = new Float32Array(new Uint32Array([0x7fc00000, 0xffc00000, 0x7f800001, 0xff800001, 0x7f800000, 0xff800000, 0x7fffffff, 0]).buffer);
+const singles = new Float32Array(
+  new Uint32Array([0x7fc00000, 0xffc00000, 0x7f800001, 0xff800001, 0x7f800000, 0xff800000, 0x7fffffff, 0]).buffer,
+);
 let third = "";
 for (let i = 0; i < singles.length; i++) third += kit.other(singles[i]) ? "n" : ".";
 console.log(third);

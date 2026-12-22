@@ -7,7 +7,12 @@ test("whoever requires the file next gets nothing once `exports` of its entry is
   const entry = require.cache[require.resolve("./stored-behind.cjs")];
   console.log("SAID", delete entry.exports, "exports" in entry);
   entry.exports = { a: "stored" };
-  console.log("SAID", require("./by-the-operator.cjs")?.a, require("./by-reflect.cjs")?.a, require("./stored-behind.cjs")?.a);
+  console.log(
+    "SAID",
+    require("./by-the-operator.cjs")?.a,
+    require("./by-reflect.cjs")?.a,
+    require("./stored-behind.cjs")?.a,
+  );
   const made = name => require("./" + JSON.parse(`"${name}.cjs"`))?.a;
   console.log("SAID", made("by-the-operator"), made("by-reflect"), made("stored-behind"));
   console.log("SAID", seen());

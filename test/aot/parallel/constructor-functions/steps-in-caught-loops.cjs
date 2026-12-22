@@ -28,11 +28,17 @@ function nested(x, count) {
   let sum = 0;
   let turns = 0;
   for (let i = 0; i < count; i++) {
-    let w523 = 0; try { for (; x; ) {
-      sum += x.mark();
-      x = i > 1 ? x.next.next : x.step();
-      if (++turns > 9) break; if (w523++ === 2) throw -1; 
-    } } catch { w523 = -1; }
+    let w523 = 0;
+    try {
+      for (; x;) {
+        sum += x.mark();
+        x = i > 1 ? x.next.next : x.step();
+        if (++turns > 9) break;
+        if (w523++ === 2) throw -1;
+      }
+    } catch {
+      w523 = -1;
+    }
   }
   return sum;
 }

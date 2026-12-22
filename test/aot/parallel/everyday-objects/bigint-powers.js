@@ -4,7 +4,7 @@ function powers(base, n) {
   let factorial = 1n;
   for (let i = 1n; i <= n; i++) {
     factorial *= i;
-    out.push(base ** i, (base ** i) % 7n);
+    out.push(base ** i, base ** i % 7n);
   }
   let root = factorial;
   for (let next = (root + 1n) / 2n; next < root; next = (root + factorial / root) / 2n) root = next;

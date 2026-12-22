@@ -19,4 +19,8 @@ function empty(base: Base) {
 const bases: Base[] = [new Base(), new Derived(), new Derived()];
 console.log(bases.map(read).join());
 empty(bases[1]);
-console.log(bases.map(read).join(), bases.map(base => "x" in base).join(), bases.map(base => Object.keys(base).join("+")).join());
+console.log(
+  bases.map(read).join(),
+  bases.map(base => "x" in base).join(),
+  bases.map(base => Object.keys(base).join("+")).join(),
+);

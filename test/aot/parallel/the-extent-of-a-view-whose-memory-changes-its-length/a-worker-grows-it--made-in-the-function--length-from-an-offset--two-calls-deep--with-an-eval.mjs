@@ -1,5 +1,7 @@
 import { Worker, isMainThread, workerData } from "node:worker_threads";
-function waitFor(ctl, k) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+function waitFor(ctl, k) {
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   let turns = 0;
   while (Atomics.load(ctl, 0) !== k) turns = (turns + 1) | 0;
   let mixed = turns ^ (turns >>> 7);
@@ -8,11 +10,18 @@ function waitFor(ctl, k) { let work = 0; for (let i = 0; i < 2; i++) work = (wor
   mixed = (mixed + (mixed >>> 11)) | 0;
   return mixed & 1;
 }
-function outer(ctl, k) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0; return waitFor(ctl, k); }
-function step(data, ctl, k) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+function outer(ctl, k) {
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  return waitFor(ctl, k);
+}
+function step(data, ctl, k) {
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   const view = new Uint8Array(data, 2);
   const before = view.length;
-  Atomics.store(ctl, 1, k); outer(ctl, k);
+  Atomics.store(ctl, 1, k);
+  outer(ctl, k);
   return view.length - before;
 }
 if (isMainThread) {

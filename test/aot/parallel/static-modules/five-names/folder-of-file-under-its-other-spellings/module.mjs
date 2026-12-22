@@ -13,6 +13,9 @@ export async function rows(names) {
   for (const name of names) {
     await row("import.meta.dir and a name", () => import(`${import.meta.dir}/lib/${name}.js`));
     await row("import.meta.dirname and a name", () => import(import.meta.dirname + "/lib/" + name + ".js"));
-    await row("join of import.meta.dirname and a name", () => import(path.join(import.meta.dirname, "lib", name + ".js")));
+    await row(
+      "join of import.meta.dirname and a name",
+      () => import(path.join(import.meta.dirname, "lib", name + ".js")),
+    );
   }
 }

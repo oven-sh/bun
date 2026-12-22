@@ -4,5 +4,9 @@ held[JSON.parse('"second"')] = ((depth: number) => 1 + first(depth + 1)).bind(nu
 const first = held[JSON.parse('"first"')];
 const second = held[JSON.parse('"second"')];
 let answer: string;
-try { answer = String(first(JSON.parse("0"))); } catch (error: any) { answer = error.constructor.name; }
+try {
+  answer = String(first(JSON.parse("0")));
+} catch (error: any) {
+  answer = error.constructor.name;
+}
 console.log(answer, typeof first, typeof second);

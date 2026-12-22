@@ -42,8 +42,12 @@ const places = (): [string, object][] => [
 ];
 const found = (): string =>
   [
-    ...places().filter(([, place]) => MARK in place).map(([name]) => name),
-    ...members().filter(([, holder, key]) => (Reflect.get(holder, key) as Function).name === "planted").map(([name]) => name + " replaced"),
+    ...places()
+      .filter(([, place]) => MARK in place)
+      .map(([name]) => name),
+    ...members()
+      .filter(([, holder, key]) => (Reflect.get(holder, key) as Function).name === "planted")
+      .map(([name]) => name + " replaced"),
   ].join() || "nothing";
 
 function plant(): number {
@@ -51,9 +55,11 @@ function plant(): number {
   for (const [, place] of places()) took += Number(Reflect.set(place, MARK, "here"));
   for (const [, holder, key] of members()) {
     const original = Reflect.get(holder, key) as Function;
-    took += Number(Reflect.set(holder, key, function planted(this: unknown, ...values: unknown[]) {
-      return Reflect.apply(original, this, values);
-    }));
+    took += Number(
+      Reflect.set(holder, key, function planted(this: unknown, ...values: unknown[]) {
+        return Reflect.apply(original, this, values);
+      }),
+    );
   }
   return took;
 }
@@ -87,5 +93,7 @@ if (Bun.isMainThread) {
   for (const worker of [before, beside, after, afterMain]) worker.terminate();
 } else {
   const post = postMessage;
-  addEventListener("message", (event: MessageEvent<string>) => post(event.data === "plant" ? String(plant()) : found()));
+  addEventListener("message", (event: MessageEvent<string>) =>
+    post(event.data === "plant" ? String(plant()) : found()),
+  );
 }

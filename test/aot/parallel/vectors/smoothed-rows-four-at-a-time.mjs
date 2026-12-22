@@ -20,7 +20,8 @@ function decay(out, source, width, height, rate) {
     }
   }
 }
-const bits = new Float64Array(1), words = new Uint32Array(bits.buffer);
+const bits = new Float64Array(1),
+  words = new Uint32Array(bits.buffer);
 function hashOf(list) {
   let hash = list.length;
   for (let at = 0; at < list.length; at++) {
@@ -30,9 +31,23 @@ function hashOf(list) {
   }
   return hash;
 }
-const table = (width, height, seed) => Array.from({ length: width * height }, (_, at) => ((at * 37 + seed * 11) % 101) / 8 - 3.25);
-for (const [width, height] of [[8, 4], [16, 9], [31, 6], [64, 13], [160, 5], [7, 8], [161, 4], [20, 1], [20, 3], [1, 5], [0, 4]]) {
-  const source = table(width, height, width), out = table(width, height, 1);
+const table = (width, height, seed) =>
+  Array.from({ length: width * height }, (_, at) => ((at * 37 + seed * 11) % 101) / 8 - 3.25);
+for (const [width, height] of [
+  [8, 4],
+  [16, 9],
+  [31, 6],
+  [64, 13],
+  [160, 5],
+  [7, 8],
+  [161, 4],
+  [20, 1],
+  [20, 3],
+  [1, 5],
+  [0, 4],
+]) {
+  const source = table(width, height, width),
+    out = table(width, height, 1);
   for (let turn = 0; turn < 40; turn++) {
     smooth(out, source, width, height, 0.5 + (turn % 4) / 8, turn / 16);
     decay(source, out, width, height, 0.03125);
@@ -41,11 +56,16 @@ for (const [width, height] of [[8, 4], [16, 9], [31, 6], [64, 13], [160, 5], [7,
 }
 // Values that are no finite numbers, rows that are too short, and one list for both.
 const odd = table(24, 6, 2);
-odd[30] = NaN; odd[60] = Infinity; odd[61] = -Infinity; odd[90] = -0; odd[100] = 1e308;
+odd[30] = NaN;
+odd[60] = Infinity;
+odd[61] = -Infinity;
+odd[90] = -0;
+odd[100] = 1e308;
 const into = table(24, 6, 3);
 smooth(into, odd, 24, 6, 0.5, 0.5);
 console.log(hashOf(into));
-const short = table(24, 4, 5).slice(0, 80), grown = [0.5];
+const short = table(24, 4, 5).slice(0, 80),
+  grown = [0.5];
 smooth(grown, short, 24, 4, 0.5, 0.25);
 console.log(grown.length, hashOf(grown.slice(0, 70)));
 const same = table(32, 8, 4);

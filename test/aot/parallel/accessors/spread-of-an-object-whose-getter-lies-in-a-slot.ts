@@ -10,7 +10,12 @@ function make(count: number): Cart {
 }
 function deed(cart: Cart) {
   const { count, ...others } = cart;
-  return JSON.stringify({ first: 0, ...cart }) + JSON.stringify(others) + JSON.stringify(Object.assign({ first: 0 }, cart)) + String(count);
+  return (
+    JSON.stringify({ first: 0, ...cart }) +
+    JSON.stringify(others) +
+    JSON.stringify(Object.assign({ first: 0 }, cart)) +
+    String(count)
+  );
 }
 console.log(deed(make(1)));
 let last = "";

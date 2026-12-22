@@ -20,7 +20,9 @@ exports.reducedWithoutAStart = function (list, reduce) {
   return list.reduce(reduce);
 };
 exports.replaced = function (list, map) {
-  return "1-2-3".replace(/\d/g, function (digit) { return map(Number(digit), 0, list); });
+  return "1-2-3".replace(/\d/g, function (digit) {
+    return map(Number(digit), 0, list);
+  });
 };
 exports.made = function (list, map) {
   return Array.from(list, map);

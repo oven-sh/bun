@@ -1,7 +1,11 @@
-class Tag { n = 1; m = 2; }
+class Tag {
+  n = 1;
+  m = 2;
+}
 const unseen = (x: any): any => [x][JSON.parse("0")];
 function main() {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   function kindOf(tag: Tag, value: any): string {
     let work = 0;
     for (let i = 0; i < 2; i++) work = (work + tag.n + tag.m) | 0;

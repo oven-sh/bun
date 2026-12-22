@@ -12,7 +12,7 @@ import { SETS, flags, load } from "./oracle.mjs";
 const { named } = flags(process.argv.slice(2));
 const { expected } = await load(named.modules);
 let state = Number(named.seed ?? 1) >>> 0;
-const random = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32);
+const random = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0) / 2 ** 32;
 const pick = list => list[Math.floor(random() * list.length)];
 
 const IMPORTS = [
@@ -46,7 +46,17 @@ if ((named.mode ?? "tokens") === "tokens") {
     `#!/usr/bin/env node\n"use strict";\nimport b from "b";\nimport a from "a";\n`,
     `import { a } from "x";\nimport type { b } from "x";\nimport { c } from "x";\nexport const y = 1;\nimport w from "w";\n`,
   ];
-  const comments = ["/* c */", "// c\n", "\n// c\n", "\n/* c */\n", "\n\n// c\n\n", "/*\n   * c\n   */", "\n/**\n * c\n */\n", "/* c */ /* d */", "// c\n// d\n"];
+  const comments = [
+    "/* c */",
+    "// c\n",
+    "\n// c\n",
+    "\n/* c */\n",
+    "\n\n// c\n\n",
+    "/*\n   * c\n   */",
+    "\n/**\n * c\n */\n",
+    "/* c */ /* d */",
+    "// c\n// d\n",
+  ];
   for (const seed of seeds) {
     const boundaries = new Set([0, seed.length]);
     for (const match of seed.matchAll(/#!.*|"[^"]*"|[\w$]+|[^\s\w]/g)) {
@@ -60,29 +70,125 @@ if ((named.mode ?? "tokens") === "tokens") {
       }
   }
 } else if (named.mode === "names") {
-  const parts = ["Σ", "σ", "ς", "ΑΣ", "ας", "ΟΔΟΣ", "οδος", "οδοσ", "a", "b", "A", "B", "Z", "z", "1", "2", "10", "02", "007", "9", "_", "-", ".", "/", "@", "~", "#", "$", "+", "!", "é", "É", "ß", "ü", "ø", "æ", "ñ", "日本", "я", "😀", " ", "x1", "x10", "x2", "0x1f", "1e3", "1.5"];
+  const parts = [
+    "Σ",
+    "σ",
+    "ς",
+    "ΑΣ",
+    "ας",
+    "ΟΔΟΣ",
+    "οδος",
+    "οδοσ",
+    "a",
+    "b",
+    "A",
+    "B",
+    "Z",
+    "z",
+    "1",
+    "2",
+    "10",
+    "02",
+    "007",
+    "9",
+    "_",
+    "-",
+    ".",
+    "/",
+    "@",
+    "~",
+    "#",
+    "$",
+    "+",
+    "!",
+    "é",
+    "É",
+    "ß",
+    "ü",
+    "ø",
+    "æ",
+    "ñ",
+    "日本",
+    "я",
+    "😀",
+    " ",
+    "x1",
+    "x10",
+    "x2",
+    "0x1f",
+    "1e3",
+    "1.5",
+  ];
   const letters = ["a", "b", "A", "B", "z", "Z", "_", "$", "1", "2", "10", "é", "ß", "Ü", "日", "x"];
   for (let index = 0; index < Number(named.count ?? 500); index++) {
     let text = "";
     const seen = new Set();
     for (let line = 0; line < 8; line++) {
       const source = Array.from({ length: 1 + Math.floor(random() * 4) }, () => pick(parts)).join("");
-      const names = Array.from({ length: 1 + Math.floor(random() * 4) }, () => pick(["a", "B", "_", "$", "é"]) + Array.from({ length: Math.floor(random() * 3) }, () => pick(letters)).join("")).filter(name => !seen.has(name) && seen.add(name));
+      const names = Array.from(
+        { length: 1 + Math.floor(random() * 4) },
+        () =>
+          pick(["a", "B", "_", "$", "é"]) +
+          Array.from({ length: Math.floor(random() * 3) }, () => pick(letters)).join(""),
+      ).filter(name => !seen.has(name) && seen.add(name));
       if (names.length) text += `import { ${names.join(", ")} } from "${source}";\n`;
     }
     inputs.push(text);
   }
 } else {
-  const before = ["", "", "", "", "\n", "// c\n", "// c\n\n", "\n// c\n", "/* c */\n", "/* c */ ", "/**\n * doc\n */\n", "// c\n// d\n", "// prettier-ignore\n", "\n\n", "/* a\n   b */\n"];
+  const before = [
+    "",
+    "",
+    "",
+    "",
+    "\n",
+    "// c\n",
+    "// c\n\n",
+    "\n// c\n",
+    "/* c */\n",
+    "/* c */ ",
+    "/**\n * doc\n */\n",
+    "// c\n// d\n",
+    "// prettier-ignore\n",
+    "\n\n",
+    "/* a\n   b */\n",
+  ];
   const after = ["", "", "", "", "", " // t", " /* t */", " /* t\n  u */", " // prettier-ignore"];
-  const tops = ["", "", "", "// top\n", "// top\n\n", "/**\n * @license\n */\n\n", "#!/usr/bin/env node\n", `"use strict";\n`, `"use strict";\n\n// after\n`, "/* eslint-disable */\n", "// top\n\n// second\n"];
-  const bottoms = ["", "\n", "\nfoo();\n", "foo();\n", "// end\n", "\n// end\nfoo();\n", "\n\n\nexport default 1;\n", "const a = 1; // x\n"];
+  const tops = [
+    "",
+    "",
+    "",
+    "// top\n",
+    "// top\n\n",
+    "/**\n * @license\n */\n\n",
+    "#!/usr/bin/env node\n",
+    `"use strict";\n`,
+    `"use strict";\n\n// after\n`,
+    "/* eslint-disable */\n",
+    "// top\n\n// second\n",
+  ];
+  const bottoms = [
+    "",
+    "\n",
+    "\nfoo();\n",
+    "foo();\n",
+    "// end\n",
+    "\n// end\nfoo();\n",
+    "\n\n\nexport default 1;\n",
+    "const a = 1; // x\n",
+  ];
   for (let index = 0; index < Number(named.count ?? 500); index++) {
     let text = pick(tops);
     const count = 1 + Math.floor(random() * 6);
     for (let line = 0; line < count; line++) {
       text += pick(before) + pick(IMPORTS) + pick(after) + "\n";
-      if (random() < 0.04) text += pick(["foo();\n", ";\n", "export { q } from 'q';\n", "declare module 'm' {\n  import b from 'b';\n  import a from 'a';\n}\n"]);
+      if (random() < 0.04)
+        text += pick([
+          "foo();\n",
+          ";\n",
+          "export { q } from 'q';\n",
+          "declare module 'm' {\n  import b from 'b';\n  import a from 'a';\n}\n",
+        ]);
     }
     inputs.push(text + pick(bottoms));
   }
@@ -96,7 +202,14 @@ for (const plugin of named.plugin ? [named.plugin] : ["trivago", "ianvs"])
     for (const set of chosen) {
       const options = { ...sets[set], parser: "typescript", ...(named.crlf ? { endOfLine: "auto" } : {}) };
       const written = named.crlf ? input.replaceAll("\n", "\r\n") : input;
-      cases.push({ plugin, name: `fuzz/${index}/${set}`, filename: "fuzz.ts", options, input: written, ...(await expected(plugin, written, options, "/fuzz.ts")) });
+      cases.push({
+        plugin,
+        name: `fuzz/${index}/${set}`,
+        filename: "fuzz.ts",
+        options,
+        input: written,
+        ...(await expected(plugin, written, options, "/fuzz.ts")),
+      });
     }
   }
 fs.writeFileSync(named.out, JSON.stringify(cases));

@@ -66,7 +66,11 @@ export const cases: Case[] = [
   callbackOnItems("reduce", `(sum, item) => sum + item.twice()`, "String(result)", ["0"]),
   callbackOnItems("reduceRight", `(text, item) => text + item.twice()`, "String(result)", ["''"]),
   callbackOnItems("flatMap", `item => [item, item.twice()]`, "result.length + ' ' + result[0].n + ' ' + result[1]"),
-  callbackOnItems("sort", `(a, b) => a.twice() - b.twice()`, "result[0].n + ' ' + result[2].n + ' ' + (result === items)"),
+  callbackOnItems(
+    "sort",
+    `(a, b) => a.twice() - b.twice()`,
+    "result[0].n + ' ' + result[2].n + ' ' + (result === items)",
+  ),
   callbackOnItems("toSorted", `(a, b) => b.twice() - a.twice()`, "result[0].n + ' ' + result[2].n + ' ' + items[0].n"),
   {
     name: "Array.prototype.sort without a comparator asks the elements for their text",
@@ -298,7 +302,8 @@ export const cases: Case[] = [
     callee: "Object.defineProperty",
     operands: ["target", "'x'", "descriptor"],
     shown: "String(result === target)",
-    after: "target.x + ' ' + Object.getOwnPropertyDescriptor(target, 'x').writable + ' ' + (() => { try { target.x = 1; return 'stored'; } catch (error) { return error.name; } })()",
+    after:
+      "target.x + ' ' + Object.getOwnPropertyDescriptor(target, 'x').writable + ' ' + (() => { try { target.x = 1; return 'stored'; } catch (error) { return error.name; } })()",
   },
   {
     name: "Object.defineProperties changes two fields",
@@ -346,7 +351,8 @@ export const cases: Case[] = [
     callee: "Object.seal",
     operands: ["target"],
     shown: "String(result === target)",
-    after: "(() => { try { delete target.x; return 'deleted'; } catch (error) { return error.name; } })() + ' ' + target.x",
+    after:
+      "(() => { try { delete target.x; return 'deleted'; } catch (error) { return error.name; } })() + ' ' + target.x",
   },
   {
     name: "Object.preventExtensions stops new properties",
@@ -473,7 +479,8 @@ export const cases: Case[] = [
     callee: "Reflect.defineProperty",
     operands: ["target", "'x'", "{ value: 9, writable: false }"],
     shown: "String(result)",
-    after: "target.sum() + ' ' + (() => { try { target.x = 1; return 'stored'; } catch (error) { return error.name; } })()",
+    after:
+      "target.sum() + ' ' + (() => { try { target.x = 1; return 'stored'; } catch (error) { return error.name; } })()",
   },
   {
     name: "Reflect.setPrototypeOf moves an object below another class",
@@ -1272,7 +1279,8 @@ export const cases: Case[] = [
     callee: "WritableStream",
     operands: ["sink"],
     isConstructed: true,
-    shown: "(await (async writer => { await writer.write('a'); await writer.close(); return 'closed'; })(result.getWriter()))",
+    shown:
+      "(await (async writer => { await writer.write('a'); await writer.close(); return 'closed'; })(result.getWriter()))",
   },
   {
     name: "the TransformStream constructor keeps a transformer of the program",
@@ -1280,7 +1288,8 @@ export const cases: Case[] = [
     callee: "TransformStream",
     operands: ["upper"],
     isConstructed: true,
-    shown: "(await (async stream => { const writer = stream.writable.getWriter(); writer.write('a'); return (await stream.readable.getReader().read()).value; })(result))",
+    shown:
+      "(await (async stream => { const writer = stream.writable.getWriter(); writer.write('a'); return (await stream.readable.getReader().read()).value; })(result))",
   },
   {
     name: "ReadableStream.prototype.pipeTo writes into a sink of the program",
@@ -1583,13 +1592,20 @@ export const cases: Case[] = [
   },
 ];
 
-const call = (callee: string, receiver: string, operands: string[]) => `${callee}.call(${[receiver, ...operands].join(", ")})`;
+const call = (callee: string, receiver: string, operands: string[]) =>
+  `${callee}.call(${[receiver, ...operands].join(", ")})`;
 const held = (from: number, count: number) => Array.from({ length: count }, (_, index) => `held[${from + index}]`);
 const opensTheRealm = `const never = Date.now() < 0;
 log.push(String(Function("return " + (never ? "x" : "1"))()));
 `;
 
-type Way = { before?: (one: Case) => string; call: (one: Case) => string; construct: (one: Case) => string; behind?: string; fits?: (one: Case) => boolean };
+type Way = {
+  before?: (one: Case) => string;
+  call: (one: Case) => string;
+  construct: (one: Case) => string;
+  behind?: string;
+  fits?: (one: Case) => boolean;
+};
 
 const member = /^(\w+)\.prototype\.(\w+)$/;
 const byName = (one: Case) => {
@@ -1603,15 +1619,23 @@ const receiverOf = (one: Case) => one.receiver ?? "undefined";
 
 export const ways: Record<string, Way> = {
   "by its name": { call: byName, construct: constructByName },
-  "by call": { call: one => call(`(${one.callee})`, receiverOf(one), one.operands), construct: one => `Reflect.construct(${one.callee}, [${one.operands.join(", ")}])` },
-  "by its name where built-ins may have been replaced": { call: byName, construct: constructByName, behind: opensTheRealm },
+  "by call": {
+    call: one => call(`(${one.callee})`, receiverOf(one), one.operands),
+    construct: one => `Reflect.construct(${one.callee}, [${one.operands.join(", ")}])`,
+  },
+  "by its name where built-ins may have been replaced": {
+    call: byName,
+    construct: constructByName,
+    behind: opensTheRealm,
+  },
   "out of a parsed array": {
     before: one => `const held = JSON.parse("[]");\nheld.push(${one.callee}, ${receiverOf(one)});\n`,
     call: one => call("held[0]", "held[1]", one.operands),
     construct: one => `new held[0](${one.operands.join(", ")})`,
   },
   "with its operands out of a parsed array": {
-    before: one => `const held = JSON.parse("[]");\nheld.push(${[one.callee, receiverOf(one), ...one.operands].join(", ")});\n`,
+    before: one =>
+      `const held = JSON.parse("[]");\nheld.push(${[one.callee, receiverOf(one), ...one.operands].join(", ")});\n`,
     call: one => call("held[0]", "held[1]", held(2, one.operands.length)),
     construct: one => `new held[0](${held(2, one.operands.length).join(", ")})`,
   },
@@ -1621,17 +1645,20 @@ export const ways: Record<string, Way> = {
     construct: one => `new box.run(${one.operands.join(", ")})`,
   },
   "under a parsed name": {
-    before: one => `const parsedNames = JSON.parse('["run"]');\nconst box = JSON.parse("{}");\nbox[parsedNames[0]] = ${one.callee};\n`,
+    before: one =>
+      `const parsedNames = JSON.parse('["run"]');\nconst box = JSON.parse("{}");\nbox[parsedNames[0]] = ${one.callee};\n`,
     call: one => call("box[parsedNames[0]]", receiverOf(one), one.operands),
     construct: one => `new box[parsedNames[0]](${one.operands.join(", ")})`,
   },
   "inside evaluated text": {
-    before: () => `const run = new Function("callee", "receiver", "operands", "return Reflect.apply(callee, receiver, operands)");\nconst make = new Function("callee", "operands", "return Reflect.construct(callee, operands)");\n`,
+    before: () =>
+      `const run = new Function("callee", "receiver", "operands", "return Reflect.apply(callee, receiver, operands)");\nconst make = new Function("callee", "operands", "return Reflect.construct(callee, operands)");\n`,
     call: one => `run(${one.callee}, ${receiverOf(one)}, [${one.operands.join(", ")}])`,
     construct: one => `make(${one.callee}, [${one.operands.join(", ")}])`,
   },
   "either by its name or out of a parsed array": {
-    before: one => `const held = JSON.parse("[]");\nheld.push(${one.callee});\nconst chosen = held.length > 5 ? held[0] : ${one.callee};\n`,
+    before: one =>
+      `const held = JSON.parse("[]");\nheld.push(${one.callee});\nconst chosen = held.length > 5 ? held[0] : ${one.callee};\n`,
     call: one => call("chosen", receiverOf(one), one.operands),
     construct: one => `new chosen(${one.operands.join(", ")})`,
   },
@@ -1646,7 +1673,8 @@ export const ways: Record<string, Way> = {
     construct: one => `new held[0](${one.operands.join(", ")})`,
   },
   "as a member of a receiver out of a parsed array": {
-    fits: one => !one.isConstructed && !one.isBorrowed && !!one.receiver && member.test(one.callee) && !/^'/.test(one.receiver),
+    fits: one =>
+      !one.isConstructed && !one.isBorrowed && !!one.receiver && member.test(one.callee) && !/^'/.test(one.receiver),
     before: one => `const held = JSON.parse("[]");\nheld.push(${one.receiver});\n`,
     call: one => `held[0].${member.exec(one.callee)![2]}(${one.operands.join(", ")})`,
     construct: constructByName,

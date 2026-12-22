@@ -2,7 +2,14 @@
 const bytes = Buffer.alloc(4);
 let last = 5;
 let asked = 0;
-function tell() { console.log(typeof last, Buffer.isBuffer(last) ? "Buffer " + last.toString("hex") : String(last), asked); }
+function tell() {
+  console.log(typeof last, Buffer.isBuffer(last) ? "Buffer " + last.toString("hex") : String(last), asked);
+}
 tell();
-last = bytes.fill("62", "hex", { valueOf() { asked++; return 2; } });
+last = bytes.fill("62", "hex", {
+  valueOf() {
+    asked++;
+    return 2;
+  },
+});
 tell();

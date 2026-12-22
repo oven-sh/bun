@@ -12,6 +12,12 @@ await timed("20,000 inserts", () => {
   insert.free();
   db.run("commit");
 });
-console.log(JSON.stringify(await timed("a grouped query", () => db.exec("select age % 3 as k, count(*), sum(age) from person group by k order by k"))));
+console.log(
+  JSON.stringify(
+    await timed("a grouped query", () =>
+      db.exec("select age % 3 as k, count(*), sum(age) from person group by k order by k"),
+    ),
+  ),
+);
 db.close();
 console.log("DONE");

@@ -8,7 +8,8 @@ class Slot {
 function fill(size, every) {
   const slots = [];
   for (let i = 0; i < size; i++) slots.push(new Slot(i % every === 0 ? null : i));
-  let empty = 0, sum = 0;
+  let empty = 0,
+    sum = 0;
   for (const slot of slots) {
     if (slot.value === null) {
       empty++;

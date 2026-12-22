@@ -2,7 +2,13 @@
 // and in an executable of `bun build --compile`. A require() with a constant name asks none of them, as in that executable. The expected output is written down: `bun run` asks them.
 const Module = require("node:module");
 const suffix = process.env.NO_SUCH_VARIABLE ?? "";
-const hooks = [[Module.prototype, "require"], [Module, "_load"], [Module, "_resolveFilename"], [Module._extensions, ".cjs"], [Module, "wrap"]];
+const hooks = [
+  [Module.prototype, "require"],
+  [Module, "_load"],
+  [Module, "_resolveFilename"],
+  [Module._extensions, ".cjs"],
+  [Module, "wrap"],
+];
 exports.hooks = hooks;
 exports.suffix = suffix;
 for (const [object, name] of hooks) {

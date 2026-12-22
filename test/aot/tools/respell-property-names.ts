@@ -185,10 +185,7 @@ export function respell(text: string, path: string, spelling: Spelling, choice: 
       // `a?.b` has no token of its own in front of the name, `a.b` has its dot.
       if (node.questionDotToken) edits.push({ start: nameStart, end: node.name.end, text: `[${spelled}]` });
       else
-        edits.push(
-          { start, end: start + 1, text: "[" },
-          { start: nameStart, end: node.name.end, text: `${spelled}]` },
-        );
+        edits.push({ start, end: start + 1, text: "[" }, { start: nameStart, end: node.name.end, text: `${spelled}]` });
       return;
     }
     const key = node.argumentExpression;

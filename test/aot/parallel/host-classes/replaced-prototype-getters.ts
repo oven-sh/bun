@@ -32,7 +32,12 @@ const untyped = (holder: any, name: "pathname" | "size" | "aborted" | "address" 
   }
 };
 
-function all<T extends object>(label: string, name: "pathname" | "size" | "aborted" | "address" | "port", make: () => T, read: (holder: T) => unknown) {
+function all<T extends object>(
+  label: string,
+  name: "pathname" | "size" | "aborted" | "address" | "port",
+  make: () => T,
+  read: (holder: T) => unknown,
+) {
   const holder = make();
   const prototype = Object.getPrototypeOf(holder) as object;
   const original = Object.getOwnPropertyDescriptor(prototype, name);
@@ -46,18 +51,55 @@ function all<T extends object>(label: string, name: "pathname" | "size" | "abort
     return [first, same];
   });
   if (!mayBeRedefined) return;
-  say(label + " replaced by a getter", () => (Object.defineProperty(prototype, name, { get: () => "replaced", configurable: true }), [both(), both(make())]));
-  say(label + " replaced by another getter", () => (Object.defineProperty(prototype, name, { get: () => "replaced again", configurable: true }), [both(), both(make())]));
-  say(label + " replaced by a value", () => (Object.defineProperty(prototype, name, { value: 7, writable: true, configurable: true }), [both(), both(make())]));
-  say(label + " whose value is stored to", () => (((prototype as Record<string, unknown>)[name] = 8), [both(), both(make())]));
+  say(
+    label + " replaced by a getter",
+    () => (
+      Object.defineProperty(prototype, name, { get: () => "replaced", configurable: true }),
+      [both(), both(make())]
+    ),
+  );
+  say(
+    label + " replaced by another getter",
+    () => (
+      Object.defineProperty(prototype, name, { get: () => "replaced again", configurable: true }),
+      [both(), both(make())]
+    ),
+  );
+  say(
+    label + " replaced by a value",
+    () => (
+      Object.defineProperty(prototype, name, { value: 7, writable: true, configurable: true }),
+      [both(), both(make())]
+    ),
+  );
+  say(
+    label + " whose value is stored to",
+    () => (((prototype as Record<string, unknown>)[name] = 8), [both(), both(make())]),
+  );
   say(label + " put back", () => (Object.defineProperty(prototype, name, original), [both(), both(make())]));
   say(label + " deleted", () => [delete (prototype as Record<string, unknown>)[name], both(), both(make())]);
   const behind = Object.getPrototypeOf(prototype) as object;
-  say(label + " inherited from an object put behind", () => (Object.setPrototypeOf(prototype, Object.create(behind, { [name]: { value: "from behind", configurable: true } })), [both(), both(make())]));
-  say(label + " put back in front of it", () => (Object.defineProperty(prototype, name, original), [both(), both(make())]));
+  say(
+    label + " inherited from an object put behind",
+    () => (
+      Object.setPrototypeOf(prototype, Object.create(behind, { [name]: { value: "from behind", configurable: true } })),
+      [both(), both(make())]
+    ),
+  );
+  say(
+    label + " put back in front of it",
+    () => (Object.defineProperty(prototype, name, original), [both(), both(make())]),
+  );
   say(label + " with the chain as it was", () => (Object.setPrototypeOf(prototype, behind), [both(), both(make())]));
-  say(label + " behind an own property", () => (Object.defineProperty(holder, name, { value: "own", configurable: true }), [both(), both(make())]));
-  say(label + " without the own property", () => [delete (holder as Record<string, unknown>)[name], both(), both(make())]);
+  say(
+    label + " behind an own property",
+    () => (Object.defineProperty(holder, name, { value: "own", configurable: true }), [both(), both(make())]),
+  );
+  say(label + " without the own property", () => [
+    delete (holder as Record<string, unknown>)[name],
+    both(),
+    both(make()),
+  ]);
 }
 
 all("URL.pathname", "pathname", () => new URL("http://example.com/a/b?c=d"), pathnameOf);

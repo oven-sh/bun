@@ -5,7 +5,11 @@ test("both are linked anew by one load", async () => {
   console.log("SAID under", first.late());
   await import("./more.mjs");
   vi.doUnmock("./part.mjs");
-  try { await import("./wants-more.mjs"); } catch (error) { console.log("SAID refused", error.constructor.name); }
+  try {
+    await import("./wants-more.mjs");
+  } catch (error) {
+    console.log("SAID refused", error.constructor.name);
+  }
   const second = await import("./later.mjs");
   console.log("SAID behind", second.ask());
 });

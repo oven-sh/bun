@@ -1,1 +1,3 @@
-export function round() { return "other " + typeof this; }
+export function round() {
+  return "other " + typeof this;
+}

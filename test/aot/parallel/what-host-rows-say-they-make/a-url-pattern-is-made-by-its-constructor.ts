@@ -5,13 +5,42 @@ function handOn<T>(value: T): T {
   kept.push(value);
   return value;
 }
-const patterns = [new URLPattern({ pathname: "/books/:id" }), new URLPattern("/a/*", "https://example.test"), new URLPattern("https://*.example.test/:x(\\d+)", { ignoreCase: true }), new URLPattern()];
+const patterns = [
+  new URLPattern({ pathname: "/books/:id" }),
+  new URLPattern("/a/*", "https://example.test"),
+  new URLPattern("https://*.example.test/:x(\\d+)", { ignoreCase: true }),
+  new URLPattern(),
+];
 for (const pattern of patterns.map(handOn)) {
-  console.log(Object.prototype.toString.call(pattern), pattern instanceof URLPattern, Object.getPrototypeOf(pattern) === URLPattern.prototype, pattern.pathname, pattern.hostname, pattern.hasRegExpGroups);
+  console.log(
+    Object.prototype.toString.call(pattern),
+    pattern instanceof URLPattern,
+    Object.getPrototypeOf(pattern) === URLPattern.prototype,
+    pattern.pathname,
+    pattern.hostname,
+    pattern.hasRegExpGroups,
+  );
   const found = pattern.exec("https://shop.example.test/books/12");
-  console.log(pattern.test("https://shop.example.test/books/12"), found === null ? "null" : `${Object.getPrototypeOf(found) === Object.prototype} ${Array.isArray(found.inputs)} ${JSON.stringify(found.pathname)}`);
+  console.log(
+    pattern.test("https://shop.example.test/books/12"),
+    found === null
+      ? "null"
+      : `${Object.getPrototypeOf(found) === Object.prototype} ${Array.isArray(found.inputs)} ${JSON.stringify(found.pathname)}`,
+  );
 }
-for (const operands of [[1], [{ pathname: "(" }], ["/a"], [Symbol.iterator], [{ get pathname() { return "/from-a-getter"; } }]] as unknown[][]) {
+for (const operands of [
+  [1],
+  [{ pathname: "(" }],
+  ["/a"],
+  [Symbol.iterator],
+  [
+    {
+      get pathname() {
+        return "/from-a-getter";
+      },
+    },
+  ],
+] as unknown[][]) {
   try {
     console.log(handOn(new URLPattern(...(operands as [string]))).pathname);
   } catch (error) {

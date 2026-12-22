@@ -37,6 +37,10 @@ const short = (stack: string) =>
     .slice(1, 3)
     .map(line => line.replace(/\(.*[/\\]/, "(").trim())
     .join(" | ");
-for (const [name, holder] of [["literal", written], ["handed on", handedOn], ["class", new Stepper()]] as const) {
+for (const [name, holder] of [
+  ["literal", written],
+  ["handed on", handedOn],
+  ["class", new Stepper()],
+] as const) {
   console.log(name + ":", short(holder[step](1)), "| .name:", holder[step].name);
 }

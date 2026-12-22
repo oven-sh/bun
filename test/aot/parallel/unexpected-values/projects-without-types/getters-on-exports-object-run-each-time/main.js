@@ -1,9 +1,12 @@
 var lazy = require("./lazy");
 var attempt = require("./show").attempt;
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 function size() {
   return lazy.list.length;
@@ -27,8 +30,12 @@ for (round = 0; round < 3; round++) attempt("size of once, round " + round, size
 attempt("helper", helped);
 attempt("store over a fixed member", storedOverFixed);
 attempt("store over a getter", storedOverGetter);
-attempt("a getter that throws", function () { return lazy.throwing; });
-attempt("keys", function () { return Object.keys(lazy).join(); });
+attempt("a getter that throws", function () {
+  return lazy.throwing;
+});
+attempt("keys", function () {
+  return Object.keys(lazy).join();
+});
 attempt("unpacked", function () {
   var { list, once, fixed } = lazy;
   return [list, once, fixed];

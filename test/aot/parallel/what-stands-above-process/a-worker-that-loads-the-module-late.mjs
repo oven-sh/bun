@@ -9,5 +9,7 @@ if (Bun.isMainThread) {
   const native = Object.getPrototypeOf(process);
   const before = Object.getPrototypeOf(native) === Object.prototype;
   const { EventEmitter } = await import("node:events");
-  postMessage([before, Object.getPrototypeOf(native) === EventEmitter.prototype, process instanceof EventEmitter].join());
+  postMessage(
+    [before, Object.getPrototypeOf(native) === EventEmitter.prototype, process instanceof EventEmitter].join(),
+  );
 }

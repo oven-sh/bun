@@ -11,4 +11,12 @@ function tally(things: object[], from: number): number {
   for (let i = from; i < things.length; i++) found += Plank.isPlank(things[i]!) ? 2 : 1;
   return found > 1000 ? tally(things, from + 1) : found;
 }
-console.log(Plank.count(things, 0), countBoards(things, 0), tally(things, 0), Plank.count(things, 2), countBoards(things, 2), tally(things, 2), Ghost.kind);
+console.log(
+  Plank.count(things, 0),
+  countBoards(things, 0),
+  tally(things, 0),
+  Plank.count(things, 2),
+  countBoards(things, 2),
+  tally(things, 2),
+  Ghost.kind,
+);

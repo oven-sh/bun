@@ -13,7 +13,25 @@ function turn(matrix) {
   }
   return matrix.map(row => row.join()).join("/");
 }
-const square = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+const square = [
+  [1, 2, 3],
+  [4, 5, 6],
+  [7, 8, 9],
+];
 console.log(turn(square), turn(square));
-console.log(turn([["a", 1.5], [null, undefined]]));
-console.log(turn([]), turn([[0]]), turn([[-0, NaN, 1, 2], [3, 4, 5, 6], [7, 8, 9, "x"], [{}, [], "y", "z"]]));
+console.log(
+  turn([
+    ["a", 1.5],
+    [null, undefined],
+  ]),
+);
+console.log(
+  turn([]),
+  turn([[0]]),
+  turn([
+    [-0, NaN, 1, 2],
+    [3, 4, 5, 6],
+    [7, 8, 9, "x"],
+    [{}, [], "y", "z"],
+  ]),
+);

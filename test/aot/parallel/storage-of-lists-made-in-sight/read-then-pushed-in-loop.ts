@@ -16,7 +16,15 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function readThenPushedInLoop(n: number) { const t: any[] = [1, 2, 3, 4]; let out = ""; for (let k = 0; k < n; k++) { out += text(t[k & 3]) + ","; t.push(k === 1 ? 0.5 : k === 3 ? "x" : k); } return out + t.length; }
+function readThenPushedInLoop(n: number) {
+  const t: any[] = [1, 2, 3, 4];
+  let out = "";
+  for (let k = 0; k < n; k++) {
+    out += text(t[k & 3]) + ",";
+    t.push(k === 1 ? 0.5 : k === 3 ? "x" : k);
+  }
+  return out + t.length;
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("readThenPushedInLoop", i, readThenPushedInLoop(i * 2));

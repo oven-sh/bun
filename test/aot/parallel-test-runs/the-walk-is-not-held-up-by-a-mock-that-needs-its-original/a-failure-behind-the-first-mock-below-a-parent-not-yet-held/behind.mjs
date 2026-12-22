@@ -1,1 +1,2 @@
-globalThis.runs = (globalThis.runs ?? "") + "behind "; export const x = "real b";
+globalThis.runs = (globalThis.runs ?? "") + "behind ";
+export const x = "real b";

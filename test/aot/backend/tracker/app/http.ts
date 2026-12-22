@@ -16,7 +16,9 @@ export function seeOther(location: string): Response {
 
 /** 304 where the client holds what the tag names, otherwise nothing. */
 export function notModified(request: Request, etag: string): Response | null {
-  return request.headers.get("If-None-Match") === etag ? new Response(null, { status: 304, headers: { ETag: etag } }) : null;
+  return request.headers.get("If-None-Match") === etag
+    ? new Response(null, { status: 304, headers: { ETag: etag } })
+    : null;
 }
 
 export function searchParams(request: Request): URLSearchParams {

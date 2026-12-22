@@ -1,4 +1,6 @@
-const w = JSON.parse('{"head":"alphabet-soup-with-noodles-and-croutons-","tail":"-served-in-a-bowl-of-the-finest-porcelain","wide":"\\u03b2"}');
+const w = JSON.parse(
+  '{"head":"alphabet-soup-with-noodles-and-croutons-","tail":"-served-in-a-bowl-of-the-finest-porcelain","wide":"\\u03b2"}',
+);
 function join(left, right) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -13,7 +15,10 @@ function run(turns, mark) {
     const rope = join(w.head + mark + i, w.tail);
     if (map.get(rope) !== i) return -1 - i;
     kept.push(rope);
-    if ((i & 127) === 127) { map = new Map(); Bun.gc(true); }
+    if ((i & 127) === 127) {
+      map = new Map();
+      Bun.gc(true);
+    }
   }
   let same = 0;
   for (let i = 0; i < turns; i++) if (kept[i] === join(w.head + mark + i, w.tail)) same++;

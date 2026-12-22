@@ -1,6 +1,9 @@
 function outer(code) {
   var count = 0;
-  function bump() { count += 1; return count; }
+  function bump() {
+    count += 1;
+    return count;
+  }
   bump();
   eval(code);
   return String(bump());

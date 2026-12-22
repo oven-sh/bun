@@ -1,12 +1,12 @@
 function mixBytes(bytes: Uint8Array): number {
   let hash = 7;
-  for (let at = 0; at < bytes.length; at++) hash = Math.imul(hash ^ bytes[at], 0x5bd1e995) + at | 0;
+  for (let at = 0; at < bytes.length; at++) hash = (Math.imul(hash ^ bytes[at], 0x5bd1e995) + at) | 0;
   return hash;
 }
 
 function mixList(list: number[]): number {
   let hash = -3;
-  for (let at = 0; at < list.length; at++) hash = Math.imul(hash, 31) + Math.imul(list[at], list[at]) | 0;
+  for (let at = 0; at < list.length; at++) hash = (Math.imul(hash, 31) + Math.imul(list[at], list[at])) | 0;
   return hash;
 }
 
@@ -19,7 +19,7 @@ function zerosInFront(words: Int32Array): number {
 function timesIn32Bits(left: number, right: number): number {
   const low = left & 0xffff;
   const high = left >>> 16;
-  return (low * right + (((high * right) & 0xffff) * 65536 | 0)) | 0;
+  return (low * right + ((((high * right) & 0xffff) * 65536) | 0)) | 0;
 }
 
 function zerosByHand(word: number): number {
@@ -44,9 +44,9 @@ for (let length = 0; length <= 35; length++) {
     list.push(at % 7 === 3 ? -2147483648 : at * 65537 - 40000);
   }
   let byBytes = 7;
-  for (let at = 0; at < length; at++) byBytes = timesIn32Bits((byBytes ^ bytes[at]) | 0, 0x5bd1e995) + at | 0;
+  for (let at = 0; at < length; at++) byBytes = (timesIn32Bits((byBytes ^ bytes[at]) | 0, 0x5bd1e995) + at) | 0;
   let byList = -3;
-  for (let at = 0; at < length; at++) byList = timesIn32Bits(byList, 31) + timesIn32Bits(list[at], list[at]) | 0;
+  for (let at = 0; at < length; at++) byList = (timesIn32Bits(byList, 31) + timesIn32Bits(list[at], list[at])) | 0;
   let byWords = 0;
   for (let at = 0; at < length; at++) byWords += zerosByHand(words[at]);
   asked += 3;

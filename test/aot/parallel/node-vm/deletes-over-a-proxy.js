@@ -25,7 +25,27 @@ for (const [name, sandbox] of Object.entries(sandboxes)) {
       return error.name + ": " + error.message;
     }
   };
-  console.log(name, run("counter = 10; counter"), run("delete counter"), run("typeof counter"), sandbox.counter, "counter" in sandbox);
-  console.log(name, run("created = 11; created"), run("delete created"), run("typeof created"), sandbox.created, run("delete globalThis.counter"), Object.keys(sandbox).join());
-  console.log(name, run("var kept = 1; delete kept"), run("'use strict'; delete globalThis.kept"), run("delete absent"));
+  console.log(
+    name,
+    run("counter = 10; counter"),
+    run("delete counter"),
+    run("typeof counter"),
+    sandbox.counter,
+    "counter" in sandbox,
+  );
+  console.log(
+    name,
+    run("created = 11; created"),
+    run("delete created"),
+    run("typeof created"),
+    sandbox.created,
+    run("delete globalThis.counter"),
+    Object.keys(sandbox).join(),
+  );
+  console.log(
+    name,
+    run("var kept = 1; delete kept"),
+    run("'use strict'; delete globalThis.kept"),
+    run("delete absent"),
+  );
 }

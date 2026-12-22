@@ -1,7 +1,32 @@
 // Descriptions of symbols in loops and out of them; values that weak maps hold already are replaced, over collections too.
-const list = [Symbol("a"), Symbol("bb"), Symbol(), Symbol(""), Symbol.for("registered"), Symbol.iterator, Symbol("日本"), Symbol("x".repeat(60))];
+const list = [
+  Symbol("a"),
+  Symbol("bb"),
+  Symbol(),
+  Symbol(""),
+  Symbol.for("registered"),
+  Symbol.iterator,
+  Symbol("日本"),
+  Symbol("x".repeat(60)),
+];
 const own = { description: "own" };
-const others = [Object(Symbol("boxed")), own, "text", 5, null, undefined, { get description() { return 7; } }, class { static description = "static"; }, Object.create(Object(Symbol("above")))];
+const others = [
+  Object(Symbol("boxed")),
+  own,
+  "text",
+  5,
+  null,
+  undefined,
+  {
+    get description() {
+      return 7;
+    },
+  },
+  class {
+    static description = "static";
+  },
+  Object.create(Object(Symbol("above"))),
+];
 function lengths(turns) {
   let n = 0;
   for (let k = 0; k < turns; k++) n += list[k & 1].description.length;
@@ -45,22 +70,31 @@ function fill(turns, make) {
     const answer = weak.set(key, make(k));
     if (answer === weak) n++;
     const held = weak.get(key);
-    n += typeof held === "number" ? held : held === undefined ? 100 : held?.k ?? held?.length ?? 1000;
+    n += typeof held === "number" ? held : held === undefined ? 100 : (held?.k ?? held?.length ?? 1000);
   }
   return n;
 }
-console.log(fill(60, (k) => k));
-console.log(fill(600, (k) => ({ k, list: [k] })));
+console.log(fill(60, k => k));
+console.log(fill(600, k => ({ k, list: [k] })));
 Bun.gc(true);
-console.log(keys.map((key) => weak.get(key).list[0]).join());
-console.log(fill(60, (k) => (k & 1 ? "text" + k : undefined)), fill(60, (k) => (k % 3 ? [k] : k / 2)), fill(12, () => null && 1) || "none");
+console.log(keys.map(key => weak.get(key).list[0]).join());
+console.log(
+  fill(60, k => (k & 1 ? "text" + k : undefined)),
+  fill(60, k => (k % 3 ? [k] : k / 2)),
+  fill(12, () => null && 1) || "none",
+);
 const many = Array.from({ length: 300 }, (_, i) => ({ i }));
 for (let round = 0; round < 4; round++) {
   for (const key of many) weak.set(key, round ? [weak.get(key), key.i] : key.i);
   if (round === 1) for (const key of many) if (key.i % 3 === 0) weak.delete(key);
   if (round & 1) Bun.gc(true);
 }
-console.log(many.filter((key) => weak.has(key)).length, JSON.stringify(weak.get(many[7])), JSON.stringify(weak.get(many[9])), weak.get(many[0]) === undefined);
+console.log(
+  many.filter(key => weak.has(key)).length,
+  JSON.stringify(weak.get(many[7])),
+  JSON.stringify(weak.get(many[9])),
+  weak.get(many[0]) === undefined,
+);
 console.log(weak.set(many[0], 1).set(many[1], 2).get(many[0]), weak.get(many[1]));
 for (const bad of [1, "s", null, undefined, Symbol.for("registered"), 1n]) {
   try {

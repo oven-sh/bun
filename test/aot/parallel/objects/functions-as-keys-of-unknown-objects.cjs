@@ -33,7 +33,12 @@ const run = count => {
 };
 tell(implemented("{}", Point), implemented('{"a":1}', Circle), run(10), run(1000));
 tell(implemented("{}", Named), implemented("{}", Primitive));
-tell(read(5, Named) === Number, read("text", Named) === String, typeof read(5, Primitive), read(true, Primitive) === Boolean.prototype.valueOf);
+tell(
+  read(5, Named) === Number,
+  read("text", Named) === String,
+  typeof read(5, Primitive),
+  read(true, Primitive) === Boolean.prototype.valueOf,
+);
 tell(typeof read({}, Late), read(7, Late));
 Late.toString = function () {
   return "toFixed";

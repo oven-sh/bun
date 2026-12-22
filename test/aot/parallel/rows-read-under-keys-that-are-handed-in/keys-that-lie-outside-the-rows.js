@@ -17,7 +17,8 @@ function one(d, a, b) {
 }
 function run(d) {
   const said = [];
-  for (const key of [-1, -0, 0, 2, 3, 4294967295, 4294967296, 9007199254740992]) said.push(key + ": " + one(d, key, 1) + " " + one(d, 1, key));
+  for (const key of [-1, -0, 0, 2, 3, 4294967295, 4294967296, 9007199254740992])
+    said.push(key + ": " + one(d, key, 1) + " " + one(d, 1, key));
   return said.join("\n");
 }
 console.log(run(D));

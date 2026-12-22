@@ -7,7 +7,11 @@ test("what the mock gives comes back", async () => {
   const { make, makeForPath } = await import("./src/user.mjs");
   for (given of [5, undefined, null, "text", Symbol.iterator, 5n, true, {}, () => 1]) {
     let said;
-    try { said = (make() === given) + " " + (makeForPath() === given); } catch (error) { said = "threw " + error.name; }
+    try {
+      said = (make() === given) + " " + (makeForPath() === given);
+    } catch (error) {
+      said = "threw " + error.name;
+    }
     console.log("SAID", typeof given, said);
   }
 });

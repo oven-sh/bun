@@ -1,14 +1,6 @@
 // Every built-in function from call-site-with-two-builtins.ts, crossed with every way to reach a call and every use of
 // the result: each triple once, twenty per program. The program's index fixes its triples.
-import {
-  arrivals,
-  builtIns,
-  chooseFor,
-  textOf,
-  uses,
-  type BuiltIn,
-  type Choice,
-} from "./call-site-with-two-builtins";
+import { arrivals, builtIns, chooseFor, textOf, uses, type BuiltIn, type Choice } from "./call-site-with-two-builtins";
 import { Random } from "./random";
 
 const ways = (Object.keys(arrivals) as (keyof typeof arrivals)[]).filter(

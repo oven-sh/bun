@@ -18,10 +18,31 @@ function fetched(name) {
     return error.code === "MODULE_NOT_FOUND" || error.name === "ResolveMessage" ? "not there" : error.constructor.name;
   }
 }
-console.log(typeof fetched("node:path").join, fetched("node:path").sep, fetched("a-package-that-nobody-has"), fetched("./nothing-beside-this-file.cjs"));
-console.log(eval("typ*of tool".replace("*", "e")), eval("1 - 2".replace("-", "+")), eval("'a-a-a'".replace(/-/g, "$&$&")), eval("x => x".replace(/x/g, "value") + " * 2")(21));
-console.log("plain".replace("l", "$`"), "plain".replace(/(a)(i)/, "$2$1"), "plain".replace(/z/, "never"), "plain".replace("", "re"), "plain".replace(/$/, "ly"), "aXbX".replace(/X/gi, (match, at) => match + at));
-for (const [text, mark, by] of [["re-quire", "-", ""], ["REQUIRE", /./g, letter => letter.toLowerCase()], ["none", "none", "undefined"]]) {
+console.log(
+  typeof fetched("node:path").join,
+  fetched("node:path").sep,
+  fetched("a-package-that-nobody-has"),
+  fetched("./nothing-beside-this-file.cjs"),
+);
+console.log(
+  eval("typ*of tool".replace("*", "e")),
+  eval("1 - 2".replace("-", "+")),
+  eval("'a-a-a'".replace(/-/g, "$&$&")),
+  eval("x => x".replace(/x/g, "value") + " * 2")(21),
+);
+console.log(
+  "plain".replace("l", "$`"),
+  "plain".replace(/(a)(i)/, "$2$1"),
+  "plain".replace(/z/, "never"),
+  "plain".replace("", "re"),
+  "plain".replace(/$/, "ly"),
+  "aXbX".replace(/X/gi, (match, at) => match + at),
+);
+for (const [text, mark, by] of [
+  ["re-quire", "-", ""],
+  ["REQUIRE", /./g, letter => letter.toLowerCase()],
+  ["none", "none", "undefined"],
+]) {
   let answer;
   try {
     answer = typeof eval(hidden(text, mark, by));

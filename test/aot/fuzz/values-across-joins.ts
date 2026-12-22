@@ -3,7 +3,26 @@
 // 900 variables per function.
 import type { Random } from "./random";
 
-type Kind = "int" | "uint" | "wide" | "double" | "number" | "flag" | "text" | "word" | "box" | "shape" | "boxes" | "table" | "memory" | "maybeInt" | "maybeDouble" | "maybeFlag" | "maybeText" | "maybeBox" | "any";
+type Kind =
+  | "int"
+  | "uint"
+  | "wide"
+  | "double"
+  | "number"
+  | "flag"
+  | "text"
+  | "word"
+  | "box"
+  | "shape"
+  | "boxes"
+  | "table"
+  | "memory"
+  | "maybeInt"
+  | "maybeDouble"
+  | "maybeFlag"
+  | "maybeText"
+  | "maybeBox"
+  | "any";
 type Form = "plain" | "generator" | "async" | "asyncGenerator";
 interface Variable {
   name: string;
@@ -246,9 +265,45 @@ const types: Record<Exclude<Kind, "memory">, string> = {
   int: "number", uint: "number", wide: "number", double: "number", number: "number", flag: "boolean", text: "string", word: "Word", box: "Box", shape: "Shape", boxes: "Box[]", table: "Map<number, number>", any: "any",
   maybeInt: "number | undefined", maybeDouble: "number | null", maybeFlag: "boolean | undefined", maybeText: "string | undefined", maybeBox: "Box | null",
 }; // prettier-ignore
-const memories = ["Int8Array", "Uint8Array", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "number[]"];
-const edgesOfInt = ["-2147483648", "-2147483647", "-2147483646", "-2147483645", "-2147483644", "-2147483643", "2147483647", "2147483646", "-1", "0", "1", "65535", "-32769", "255"];
-const edgesOfWide = ["9007199254740991", "-9007199254740991", "4503599627370495", "-4503599627370496", "2251799813685248", "2147483648", "-2147483649", "4294967295", "4294967296", "1099511627775"];
+const memories = [
+  "Int8Array",
+  "Uint8Array",
+  "Int16Array",
+  "Uint16Array",
+  "Int32Array",
+  "Uint32Array",
+  "Float32Array",
+  "Float64Array",
+  "number[]",
+];
+const edgesOfInt = [
+  "-2147483648",
+  "-2147483647",
+  "-2147483646",
+  "-2147483645",
+  "-2147483644",
+  "-2147483643",
+  "2147483647",
+  "2147483646",
+  "-1",
+  "0",
+  "1",
+  "65535",
+  "-32769",
+  "255",
+];
+const edgesOfWide = [
+  "9007199254740991",
+  "-9007199254740991",
+  "4503599627370495",
+  "-4503599627370496",
+  "2251799813685248",
+  "2147483648",
+  "-2147483649",
+  "4294967295",
+  "4294967296",
+  "1099511627775",
+];
 
 export function generate(random: Random): string {
   const below = (limit: number) => random.below(limit);
@@ -257,8 +312,38 @@ export function generate(random: Random): string {
   const functions = random.between(2, 5);
 
   const mixes = Array.from({ length: 5 }, (_, number) => {
-    const takes = Array.from({ length: random.pick([3, 5, 7, 9, 14]) }, () => random.pick<Exclude<Kind, "memory">>(["int", "int", "double", "double", "wide", "uint", "flag", "text", "word", "box", "maybeInt", "maybeDouble", "maybeBox"]));
-    const gives = random.pick(["int", "int", "double", "double", "wide", "uint", "flag", "text", "word", "box", "maybeInt", "maybeDouble", "maybeBox"] as const);
+    const takes = Array.from({ length: random.pick([3, 5, 7, 9, 14]) }, () =>
+      random.pick<Exclude<Kind, "memory">>([
+        "int",
+        "int",
+        "double",
+        "double",
+        "wide",
+        "uint",
+        "flag",
+        "text",
+        "word",
+        "box",
+        "maybeInt",
+        "maybeDouble",
+        "maybeBox",
+      ]),
+    );
+    const gives = random.pick([
+      "int",
+      "int",
+      "double",
+      "double",
+      "wide",
+      "uint",
+      "flag",
+      "text",
+      "word",
+      "box",
+      "maybeInt",
+      "maybeDouble",
+      "maybeBox",
+    ] as const);
     // prettier-ignore
     const given = { int: "all", uint: "all >>> 0", double: "all * 0.125", wide: "all * 2097152 + 5", flag: "(all & 1) === 0", text: "String(all & 1023)", word: "words[all & 3]", box: "new Box(all, null)",
       maybeInt: "all & 1 ? all : undefined", maybeDouble: "all & 1 ? all * 0.5 : null", maybeBox: "all & 1 ? new Box(all, null) : null" }[gives];
@@ -289,7 +374,8 @@ export function generate(random: Random): string {
       return { name: "v" + index, kind, type: kind === "memory" ? random.pick(memories) : types[kind] };
     });
     const isUnion = (kind: Kind) => kind.startsWith("maybe") || kind === "word";
-    const read = (variable: Variable) => (isUnion(variable.kind) ? `(${variable.name} as ${variable.type})` : variable.name);
+    const read = (variable: Variable) =>
+      isUnion(variable.kind) ? `(${variable.name} as ${variable.type})` : variable.name;
     const drawn = (kind: Kind) => {
       const all = variables.filter(each => each.kind === kind);
       return all.length ? all[below(all.length)] : undefined;
@@ -299,7 +385,12 @@ export function generate(random: Random): string {
       return variable && read(variable);
     };
     const int = () => drawn("int")!.name;
-    const form: Form = random.weighted([[4, "plain"], [2, "generator"], [2, "async"], [1, "asyncGenerator"]] as const);
+    const form: Form = random.weighted([
+      [4, "plain"],
+      [2, "generator"],
+      [2, "async"],
+      [1, "asyncGenerator"],
+    ] as const);
     const name = "f" + number;
     // The first variables are parameters after `a` and `b`.
     const parameters = variables.slice(0, random.pick([0, 0, 2, 4, 7, 12, 24])).filter(each => each.kind !== "memory");
@@ -313,13 +404,21 @@ export function generate(random: Random): string {
     const value = (kind: Kind): string => {
       const [a, b, c] = [int(), int(), int()];
       const [u, w, d, x] = [of("uint") ?? `(${a} >>> 0)`, of("wide") ?? a, of("double") ?? a, of("number") ?? b];
-      const [f, t, k, o, y] = [of("flag") ?? `(${a} > 0)`, of("text") ?? '"t"', of("word") ?? "(words[1] as Word)", of("box") ?? "spare", of("any") ?? a];
+      const [f, t, k, o, y] = [
+        of("flag") ?? `(${a} > 0)`,
+        of("text") ?? '"t"',
+        of("word") ?? "(words[1] as Word)",
+        of("box") ?? "spare",
+        of("any") ?? a,
+      ];
       const [mi, md, mf, mt, mo] = [of("maybeInt") ?? `(${o}.some as number | undefined)`, of("maybeDouble") ?? `(${o}.ratio as number | null)`, of("maybeFlag") ?? `(${o}.flagged as boolean | undefined)`, of("maybeText") ?? `(${o}.label as string | undefined)`, of("maybeBox") ?? `(${o}.next as Box | null)`]; // prettier-ignore
       const [s, bs, tb] = [of("shape") ?? "round", of("boxes") ?? "row", of("table") ?? "counts"];
       const mem = drawn("memory")?.name ?? "odd";
       const m = `${mem}[${a} & 7]`;
       const shift = () => random.pick(["1", "2", "3", "4", "9"]);
-      const mixed = mixes.filter(each => each.gives === kind).map(each => `${each.name}(${each.takes.map(argument).join(", ")})`);
+      const mixed = mixes
+        .filter(each => each.gives === kind)
+        .map(each => `${each.name}(${each.takes.map(argument).join(", ")})`);
       // prettier-ignore
       switch (kind) {
         case "int":
@@ -387,11 +486,14 @@ export function generate(random: Random): string {
     const store = (variable: Variable): string => {
       if (variable.kind !== "memory") return `${variable.name} = ${value(variable.kind)};`;
       const twin = variables.filter(each => each.type === variable.type && each !== variable);
-      if (twin.length && !below(5)) return `${variable.name} = ${int()} & 1 ? ${random.pick(twin).name} : ${variable.name};`;
+      if (twin.length && !below(5))
+        return `${variable.name} = ${int()} & 1 ? ${random.pick(twin).name} : ${variable.name};`;
       return `${variable.name}[${int()} & 7] = ${value(variable.type.startsWith("Float") ? "double" : variable.type === "number[]" ? "number" : random.pick<Kind>(["int", "int", "uint", "wide", "double"]))};`;
     };
     const copy = (variable: Variable): string => {
-      const twin = variables.filter(each => each.type === variable.type && each.kind === variable.kind && each !== variable);
+      const twin = variables.filter(
+        each => each.type === variable.type && each.kind === variable.kind && each !== variable,
+      );
       return twin.length ? `${variable.name} = ${random.pick(twin).name};` : store(variable);
     };
     const fields: [string, Kind][] = [["n", "int"], ["d", "double"], ["w", "wide"], ["u", "uint"], ["on", "flag"], ["tag", "word"], ["name", "text"], ["some", "maybeInt"], ["ratio", "maybeDouble"], ["flagged", "maybeFlag"], ["label", "maybeText"], ["next", "maybeBox"]]; // prettier-ignore
@@ -403,7 +505,8 @@ export function generate(random: Random): string {
       }
       const [bs, tb, s] = [drawn("boxes"), drawn("table"), drawn("shape")];
       if (bs && !below(12)) return `${bs.name}[${int()} & 3] = ${value("box")};`;
-      if (tb && !below(12)) return random.pick([`${tb.name}.set(${int()} & 7, ${value("number")});`, `${tb.name}.delete(${int()} & 7);`]);
+      if (tb && !below(12))
+        return random.pick([`${tb.name}.set(${int()} & 7, ${value("number")});`, `${tb.name}.delete(${int()} & 7);`]);
       if (s && !below(12)) return `${s.name}.id = ${value("int")};`;
       if (o && !below(16)) return `({ n: ${int()}, on: ${drawn("flag")?.name ?? "sunk"} } = ${o.name});`;
       return store(variables[below(count)]);
@@ -429,7 +532,8 @@ export function generate(random: Random): string {
     const rotation = () => {
       const ring = sameType(random.pick([2, 3, 4, 6, 9, 16, 26, 40]));
       if (ring.length < 2) return assign();
-      if (ring.length <= 4 && !below(3)) return `[${ring.map(each => each.name).join(", ")}] = [${[...ring.slice(1), ring[0]].map(each => each.name).join(", ")}];`;
+      if (ring.length <= 4 && !below(3))
+        return `[${ring.map(each => each.name).join(", ")}] = [${[...ring.slice(1), ring[0]].map(each => each.name).join(", ")}];`;
       const kept = "k" + names++;
       return `const ${kept}: ${ring[0].type} = ${ring[0].name};${ring.map((each, index) => `${each.name} = ${index + 1 < ring.length ? ring[index + 1].name : kept};`).join("")}`;
     };
@@ -438,7 +542,10 @@ export function generate(random: Random): string {
       if (all.length < 2) return assign();
       const first = names;
       names += all.length;
-      return `const ${all.map((each, index) => `k${first + index}: ${each.type} = ${each.name}`).join(", ")};${random.shuffled(all).map(each => `${each.name} = k${first + below(all.length)};`).join("")}`;
+      return `const ${all.map((each, index) => `k${first + index}: ${each.type} = ${each.name}`).join(", ")};${random
+        .shuffled(all)
+        .map(each => `${each.name} = k${first + below(all.length)};`)
+        .join("")}`;
     };
     const arm = (chosen: Variable[]) => random.shuffled(chosen).map(each => (below(3) ? copy(each) : store(each))).join(""); // prettier-ignore
     const wait = (): string => {
@@ -449,8 +556,10 @@ export function generate(random: Random): string {
       const awaits = [`${a} = await later(${b});`, "await null;", `${a} = (${b} + (await ${c})) | 0;`, `${a} = (${b} + (await later(${c})) + Math.imul(${a}, await later(${b}))) | 0;`, `[${a}, ${b === a ? "sink" : b}] = await Promise.all([later(${a}), later(${c})]);`,
         ...(guards || !below(6) ? [`${a} = await laterOrNever(${b});`, `${a} = await laterOrNever(${b});`] : [])];
       if (form === "generator") return random.pick([...yields, `${a} = (${b} + (yield* some(${c} & 3))) | 0;`]);
-      if (form === "async") return random.pick([...awaits, `for await (const each of someLater(${c} & 3)) ${a} = (${a} + each) | 0;`]);
-      if (form === "asyncGenerator") return random.pick([...yields, ...awaits, `${a} = (${b} + (yield* someLater(${c} & 3))) | 0;`]);
+      if (form === "async")
+        return random.pick([...awaits, `for await (const each of someLater(${c} & 3)) ${a} = (${a} + each) | 0;`]);
+      if (form === "asyncGenerator")
+        return random.pick([...yields, ...awaits, `${a} = (${b} + (yield* someLater(${c} & 3))) | 0;`]);
       return assign();
     };
     const called = (callee: string, takes: Kind[], first: string, second: string) => {
@@ -461,7 +570,7 @@ export function generate(random: Random): string {
     // `turns`: the maximum number of times the site runs in one call. Nested loops multiply.
     const statements = (left: number, loops: string[], turns: number): string => {
       let all = "";
-      for (let more = 1 + below(4); more-- && budget > 0; ) {
+      for (let more = 1 + below(4); more-- && budget > 0;) {
         budget--;
         const inner = () => statements(left - 1, loops, turns);
         const guarded = () => {
@@ -472,8 +581,12 @@ export function generate(random: Random): string {
         };
         const kind = left > 0 ? below(44) : below(4);
         switch ([6, 7, 12, 14, 24, 38].includes(kind) && turns > 40 ? 0 : kind) {
-          case 0: case 1: case 2: case 3: all += assign(); break; // prettier-ignore
-          case 4: case 5: all += `if (${condition()}) {${inner()}} else {${inner()}}`; break; // prettier-ignore
+          case 0:
+          case 1:
+          case 2:
+          case 3: all += assign(); break; // prettier-ignore
+          case 4:
+          case 5: all += `if (${condition()}) {${inner()}} else {${inner()}}`; break; // prettier-ignore
           case 6: {
             const [counter, label] = ["c" + names, "L" + names++];
             all += `${label}: for (let ${counter} = 0; ${counter} < ${1 + below(5)}; ${counter}++) {${statements(left - 1, [...loops, label], turns * 5)}}`;
@@ -502,9 +615,11 @@ export function generate(random: Random): string {
           case 15: all += !below(4) ? `if (${condition()} && ${condition()}) return ${int()};` : assign(); break; // prettier-ignore
           case 16: all += `${int()} = ${condition()} ? ${value("int")} : ${value("int")};`; break; // prettier-ignore
           case 17: all += `try {${guarded()}} catch (thrown) {note(thrown);${inner()}}`; break; // prettier-ignore
-          case 18: case 19: all += rotation(); break; // prettier-ignore
+          case 18:
+          case 19: all += rotation(); break; // prettier-ignore
           case 20: all += permutation(); break; // prettier-ignore
-          case 21: case 22: {
+          case 21:
+          case 22: {
             const chosen = random.sample(variables, random.pick([6, 12, 24, 32, 64]));
             all += below(3) ? `if (${condition()}) {${arm(chosen)}} else {${arm(chosen)}}` : `switch (${int()} & 3) { case 0: ${arm(chosen)} break; case 1: ${arm(chosen)} break; case 2: ${arm(chosen)} ${below(2) ? "break;" : ""} default: ${arm(chosen)} }`;
             break;
@@ -518,18 +633,28 @@ export function generate(random: Random): string {
           case 38: {
             const counter = "c" + names++;
             const ring = sameType(random.pick([2, 3, 5, 9, 17]));
-            const step = ring.length < 2 ? "" : ring.slice(1).map((each, index) => `, ${ring[index].name} = ${each.name}`).join("");
+            const step =
+              ring.length < 2
+                ? ""
+                : ring
+                    .slice(1)
+                    .map((each, index) => `, ${ring[index].name} = ${each.name}`)
+                    .join("");
             all += `for (let ${counter} = 0; ${counter} < ${2 + below(3)} && (${condition()} || ${counter} < 1); ${counter}++${step}) {${below(2) ? assign() : rotation()}${below(2) ? `${int()} = opaqueInt(${int()}, ${counter});` : ""}${below(3) ? "" : wait()}}`;
             break;
           }
-          case 39: case 40: {
+          case 39:
+          case 40: {
             // One to three cases, the first body right after the switch; the default is missing, shares a body with a
             // case, or is a loop's back edge.
             const labels = random.sample(["0", "1", "2", "3", "5", "6", "7", "-1", "128"], random.between(1, 3));
             const shared = below(3) ? -1 : below(labels.length);
             const small = `switch (${random.pick([`${int()} & 7`, `${int()} & 3`, `${int()} as number`, `(${condition()} ? ${value("int")} : 128) & 7`])}) {${labels.map((each, index) => `case ${each}: ${index === shared ? "default: " : ""}${below(2) ? assign() : arm(random.sample(variables, random.pick([2, 5, 12])))} ${below(4) ? "break;" : ""}`).join("")}}`;
             const counter = "c" + names++;
-            all += below(2) || turns > 40 ? small : `for (let ${counter} = 0; ${counter} < ${2 + below(3)}; ${counter}++) {${assign()}${below(2) ? rotation() : ""}${small}}`;
+            all +=
+              below(2) || turns > 40
+                ? small
+                : `for (let ${counter} = 0; ${counter} < ${2 + below(3)}; ${counter}++) {${assign()}${below(2) ? rotation() : ""}${small}}`;
             break;
           }
           case 25: {
@@ -540,7 +665,10 @@ export function generate(random: Random): string {
           case 26: all += `switch (${of("word") ?? `words[${int()} & 3]`}) { case "red": ${inner()} break; case "green": ${inner()} case "blue": ${assign()} break; default: ${inner()} }`; break; // prettier-ignore
           case 27: {
             const [o, mo] = [drawn("box"), drawn("maybeBox")];
-            all += o && mo ? `${mo.name} = ${o.name}.next;${o.name}.next = null;${int()} = scribble(${int()} & 7, 1);` : assign();
+            all +=
+              o && mo
+                ? `${mo.name} = ${o.name}.next;${o.name}.next = null;${int()} = scribble(${int()} & 7, 1);`
+                : assign();
             break;
           }
           case 28:
@@ -566,18 +694,38 @@ export function generate(random: Random): string {
             const [o, p] = [of("box") ?? "spare", of("box") ?? "spare"];
             const [field, kind] = random.pick(fields.slice(0, 4));
             const [m, n] = [drawn("memory"), drawn("memory")];
-            const [seen, again] = kind === "int" || !drawn(kind) ? [int(), int()] : [drawn(kind)!.name, drawn(kind)!.name];
+            const [seen, again] =
+              kind === "int" || !drawn(kind) ? [int(), int()] : [drawn(kind)!.name, drawn(kind)!.name];
             const narrowed = kind === "int" || !drawn(kind) ? " | 0" : "";
-            if (m && n && m.type === n.type && below(2)) all += `${int()} = ${m.name}[${below(8)}] | 0;${n.name}[${int()} & 7] = ${value("int")};${int()} = (${m.name}[${below(8)}] + ${m.name}[${int()} & 7]) | 0;`;
-            else all += `${seen} = ${o}.${field}${narrowed};${p}.${field} = ${value(kind)};${below(2) ? `${int()} = opaqueInt(${int()}, 1);` : ""}${again} = ${o}.${field}${narrowed};`;
+            if (m && n && m.type === n.type && below(2))
+              all += `${int()} = ${m.name}[${below(8)}] | 0;${n.name}[${int()} & 7] = ${value("int")};${int()} = (${m.name}[${below(8)}] + ${m.name}[${int()} & 7]) | 0;`;
+            else
+              all += `${seen} = ${o}.${field}${narrowed};${p}.${field} = ${value(kind)};${below(2) ? `${int()} = opaqueInt(${int()}, 1);` : ""}${again} = ${o}.${field}${narrowed};`;
             break;
           }
           case 33: {
             // Cases that share a target.
-            const values = random.sample(Array.from({ length: 72 }, (_, index) => index - 4), random.pick([6, 12, 20]));
+            const values = random.sample(
+              Array.from({ length: 72 }, (_, index) => index - 4),
+              random.pick([6, 12, 20]),
+            );
             const targets = random.between(2, 4);
-            const subject = random.pick([`${int()} & 63`, `(${int()} & 127) - 8`, `${int()} as number`, `${of("number") ?? int()} as number`, `${of("any") ?? int()} as any`, `${of("uint") ?? int()} as number`]);
-            all += `switch (${subject}) {${Array.from({ length: targets }, (_, target) => `${values.filter((_, index) => index % targets === target).map(each => `case ${each}:`).join(" ")} ${below(3) ? assign() : inner()} ${below(5) ? "break;" : ""}`).join("")}${below(2) ? ` default: ${assign()}` : ""}}`;
+            const subject = random.pick([
+              `${int()} & 63`,
+              `(${int()} & 127) - 8`,
+              `${int()} as number`,
+              `${of("number") ?? int()} as number`,
+              `${of("any") ?? int()} as any`,
+              `${of("uint") ?? int()} as number`,
+            ]);
+            all += `switch (${subject}) {${Array.from(
+              { length: targets },
+              (_, target) =>
+                `${values
+                  .filter((_, index) => index % targets === target)
+                  .map(each => `case ${each}:`)
+                  .join(" ")} ${below(3) ? assign() : inner()} ${below(5) ? "break;" : ""}`,
+            ).join("")}${below(2) ? ` default: ${assign()}` : ""}}`;
             break;
           }
           case 34: all += !below(3) ? `if (${condition()} && ${condition()}) return ${random.pick([`opaqueInt(${int()}, ${int()})`, `scribble(${int()} & 7, 1)`, ...mixes.filter(each => each.gives === "int").map(each => `${each.name}(${each.takes.map(argument).join(", ")})`)])};` : assign(); break; // prettier-ignore
@@ -596,10 +744,21 @@ export function generate(random: Random): string {
       maybeText: index => `(a + ${index}) & 1 ? String(b) : undefined`, maybeBox: index => `(a + ${index}) & 1 ? new Box(a, null) : null`, any: index => random.pick([`a + ${index}`, `String(b)`, "undefined", `new Box(a, null)`, `a * 0.5`, "null"]),
     };
     // Early exits before the function needs anything.
-    let body = random.pick(["", "", "if ((a & 15) === 3) return b;", "if (b > 60) return (a + b) | 0;", "if (a === 7) return opaqueInt(a, b);if (a === 9) return a;"]);
-    body += "const spare = new Box(a, null);const round: Shape = new Disc(b, a * 0.5);const row: Box[] = [spare, spare, spare, spare];const counts = new Map<number, number>([[1, a]]);let sunk = false;";
-    variables.forEach((each, index) => parameters.includes(each) || (body += `let ${each.name}: ${each.type} = ${first[each.kind](index, each.type)};`));
-    for (let made = below(3); made--; ) {
+    let body = random.pick([
+      "",
+      "",
+      "if ((a & 15) === 3) return b;",
+      "if (b > 60) return (a + b) | 0;",
+      "if (a === 7) return opaqueInt(a, b);if (a === 9) return a;",
+    ]);
+    body +=
+      "const spare = new Box(a, null);const round: Shape = new Disc(b, a * 0.5);const row: Box[] = [spare, spare, spare, spare];const counts = new Map<number, number>([[1, a]]);let sunk = false;";
+    variables.forEach(
+      (each, index) =>
+        parameters.includes(each) ||
+        (body += `let ${each.name}: ${each.type} = ${first[each.kind](index, each.type)};`),
+    );
+    for (let made = below(3); made--;) {
       const [closure, written] = ["closure" + closures.length, int()];
       body += `const ${closure} = (x: number): number => { ${written} = (${written} + x) | 0; return ${written} ^ ${int()}; };`;
       closures.push(closure);
@@ -607,10 +766,23 @@ export function generate(random: Random): string {
     body += statements(depth, [], 1);
     body += `return (${variables.map(each => (each.kind === "int" ? each.name : `fold(${each.name})`)).join(" ^ ")}) | 0;`;
     const rounds = random.pick(form === "plain" ? [20, 100, 400] : [21, 99]);
-    notes.push(`${form === "plain" ? "" : form + " "}${count} (${parameters.length}) of ${[...new Set(variables.map(each => each.kind))].join("+")}`);
-    const head = { plain: "function", generator: "function*", async: "async function", asyncGenerator: "async function*" }[form];
-    const result = { plain: "number", generator: "Generator<number, number, number>", async: "Promise<number>", asyncGenerator: "AsyncGenerator<number, number, number>" }[form];
-    const call = (a: string) => `(a => ${name}(${["a", "b", ...parameters.map(each => first[each.kind](variables.indexOf(each), each.type))].join(", ")}))(${a})`;
+    notes.push(
+      `${form === "plain" ? "" : form + " "}${count} (${parameters.length}) of ${[...new Set(variables.map(each => each.kind))].join("+")}`,
+    );
+    const head = {
+      plain: "function",
+      generator: "function*",
+      async: "async function",
+      asyncGenerator: "async function*",
+    }[form];
+    const result = {
+      plain: "number",
+      generator: "Generator<number, number, number>",
+      async: "Promise<number>",
+      asyncGenerator: "AsyncGenerator<number, number, number>",
+    }[form];
+    const call = (a: string) =>
+      `(a => ${name}(${["a", "b", ...parameters.map(each => first[each.kind](variables.indexOf(each), each.type))].join(", ")}))(${a})`;
     const stop = "i % 5 ? -1 : (i >> 2) & 15";
     const answer = {
       plain: `try {\n      hash = (Math.imul(hash, 31) + ${call("i")}) | 0;\n    } catch (thrown) {\n      hash = (hash ^ fold(thrown)) | 0;\n    }`,

@@ -61,11 +61,24 @@ for (const key of ["x", "y", "label"] as const) {
   given.push(withGetter(key, key === "label" ? "from a getter" : 40));
   given.push(withGetter(key, undefined));
   given.push(withOtherType(key, key === "label" ? 12 : "twelve"));
-  given.push(withOtherType(key, { valueOf: () => (log.push("valueOf " + key), 3), toString: () => (log.push("toString " + key), "obj") }));
+  given.push(
+    withOtherType(key, {
+      valueOf: () => (log.push("valueOf " + key), 3),
+      toString: () => (log.push("toString " + key), "obj"),
+    }),
+  );
   given.push(without(key));
 }
-given.push(JSON.parse('{"x":"1","y":2,"label":"parsed"}'), JSON.parse('{"x":1,"y":2,"label":null}'), JSON.parse('{"label":"other order","y":2,"x":1}'));
-given.push(Object.freeze(honest(8)), Object.create(honest(9)), new Proxy(honest(10), { get: (target, key) => (log.push("trap " + String(key)), (target as any)[key]) }));
+given.push(
+  JSON.parse('{"x":"1","y":2,"label":"parsed"}'),
+  JSON.parse('{"x":1,"y":2,"label":null}'),
+  JSON.parse('{"label":"other order","y":2,"x":1}'),
+);
+given.push(
+  Object.freeze(honest(8)),
+  Object.create(honest(9)),
+  new Proxy(honest(10), { get: (target, key) => (log.push("trap " + String(key)), (target as any)[key]) }),
+);
 
 for (let round = 0; round < 3; round++) {
   for (const name of names) {

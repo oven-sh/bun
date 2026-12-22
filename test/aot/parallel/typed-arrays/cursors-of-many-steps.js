@@ -2,14 +2,32 @@
 function ten(view, from, turns) {
   let at = from;
   for (let turn = 0; turn < turns; turn++) {
-    view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
   }
   return at;
 }
 function mixed(view, from, turns) {
-  let at = from, sum = 0;
+  let at = from,
+    sum = 0;
   for (let turn = 0; turn < turns; turn++) {
-    view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[++at] = turn; view[++at] = turn; view[++at] = turn; view[++at] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[++at] = turn;
+    view[++at] = turn;
+    view[++at] = turn;
+    view[++at] = turn;
     if (turn === 2) at += 2;
     sum += view[at - 1] | 0;
   }
@@ -18,22 +36,97 @@ function mixed(view, from, turns) {
 function down(view, from, turns) {
   let at = from;
   for (let turn = 0; turn < turns; turn++) {
-    view[--at] = turn; view[--at] = turn; view[--at] = turn; view[--at] = turn; view[--at] = turn; view[--at] = turn; view[--at] = turn; view[--at] = turn; view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
+    view[--at] = turn;
   }
   return at;
 }
 function forty(view, from, turns) {
   let at = from;
   for (let turn = 0; turn < turns; turn++) {
-    view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn; view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
+    view[at++] = turn;
   }
   return at;
 }
 globalThis.unseen = [ten, mixed, down, forty];
 const call = (0, eval)("(function (f, ...rest) { return f(...rest); })");
 const show = value => (Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : String(value));
-const views = [() => new Int32Array(48), () => new Uint8Array(48), () => new Float64Array(48), () => new Uint8ClampedArray(7), () => [1, 2, 3], () => ({}), () => "text", () => new Proxy([], {}), () => Object.freeze([1, 2])];
-const starts = [0, 1, -0, -3, 0.5, 2147483640, 4294967290, 2 ** 53 - 4, NaN, Infinity, "5", "x", undefined, null, true, { valueOf: () => 4 }, 3n];
+const views = [
+  () => new Int32Array(48),
+  () => new Uint8Array(48),
+  () => new Float64Array(48),
+  () => new Uint8ClampedArray(7),
+  () => [1, 2, 3],
+  () => ({}),
+  () => "text",
+  () => new Proxy([], {}),
+  () => Object.freeze([1, 2]),
+];
+const starts = [
+  0,
+  1,
+  -0,
+  -3,
+  0.5,
+  2147483640,
+  4294967290,
+  2 ** 53 - 4,
+  NaN,
+  Infinity,
+  "5",
+  "x",
+  undefined,
+  null,
+  true,
+  { valueOf: () => 4 },
+  3n,
+];
 for (const f of [ten, mixed, down, forty])
   for (const [number, make] of views.entries())
     for (const start of starts) {

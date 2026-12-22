@@ -33,7 +33,10 @@ function catches() {
 }
 const all = [];
 for (let k = 0; k < 200; k++) all.push([pieces(), changed(), nested(text), leaves(), catches()].join("/"));
-console.log(all[0], all.every(a => a === all[0]));
+console.log(
+  all[0],
+  all.every(a => a === all[0]),
+);
 const kept = [];
 for (let k = 0; k < 5; k++) for (const word of "a,b,,c".split(",")) kept.push(word + k);
 console.log(kept.join());

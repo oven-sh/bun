@@ -68,15 +68,33 @@ function caught(x, y, n) {
 }
 const changes = {
   nothing() {},
-  hole(l) { delete l[0][5]; },
-  text(l) { l[1][4] = "7"; },
-  nan(l) { l[0][6] = NaN; },
-  short(l) { l[1].length = 5; },
-  alias(l) { l[1] = l[0]; },
-  view(l) { l[0] = new Float64Array(l[0]); },
-  frozen(l) { Object.freeze(l[1]); },
-  object(l) { l[0][4] = { valueOf: () => (l[1].push(8.5), 6.5) }; },
-  bigint(l) { l[1][3] = 5n; },
+  hole(l) {
+    delete l[0][5];
+  },
+  text(l) {
+    l[1][4] = "7";
+  },
+  nan(l) {
+    l[0][6] = NaN;
+  },
+  short(l) {
+    l[1].length = 5;
+  },
+  alias(l) {
+    l[1] = l[0];
+  },
+  view(l) {
+    l[0] = new Float64Array(l[0]);
+  },
+  frozen(l) {
+    Object.freeze(l[1]);
+  },
+  object(l) {
+    l[0][4] = { valueOf: () => (l[1].push(8.5), 6.5) };
+  },
+  bigint(l) {
+    l[1][3] = 5n;
+  },
 };
 const doubles = k => Array.from({ length: 10 }, (_, i) => ((i * 7 + k) % 10) - 4.25 + k * 0.5);
 for (const name of Object.keys(changes)) {

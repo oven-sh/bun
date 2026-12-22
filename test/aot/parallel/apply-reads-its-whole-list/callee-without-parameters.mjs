@@ -1,6 +1,14 @@
-let calls = 0, reads = 0;
-function tick() { calls++; }
-const descriptor = { get() { reads++; return 1; } };
+let calls = 0,
+  reads = 0;
+function tick() {
+  calls++;
+}
+const descriptor = {
+  get() {
+    reads++;
+    return 1;
+  },
+};
 function byApply() {
   const list = [1, 2];
   Object.defineProperty(list, 0, descriptor);

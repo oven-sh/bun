@@ -6,9 +6,12 @@ import { south } from "./callers/south.js";
 import { west } from "./callers/west.js";
 import { attempt, show } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 const honest = () => [north(), south(), east(), west(), center()];
 attempt("the liar goes first", () => seen("texts"));

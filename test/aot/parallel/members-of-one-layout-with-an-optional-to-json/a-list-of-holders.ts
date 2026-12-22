@@ -10,4 +10,9 @@ function write(make: () => unknown): string {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return work + " " + String(JSON.stringify(make()));
 }
-console.log(write(() => [{ id: 1, owner: entry("a", false) }, { id: 2, owner: entry("b", true) }]));
+console.log(
+  write(() => [
+    { id: 1, owner: entry("a", false) },
+    { id: 2, owner: entry("b", true) },
+  ]),
+);

@@ -44,7 +44,16 @@ class Even {
 }
 const money = new Money(250);
 const any: any = money;
-console.log(money.toString(), money.valueOf(), `${money}`, any + 1, any * 2, JSON.stringify(money), JSON.stringify([money]), String(money));
+console.log(
+  money.toString(),
+  money.valueOf(),
+  `${money}`,
+  any + 1,
+  any * 2,
+  JSON.stringify(money),
+  JSON.stringify([money]),
+  String(money),
+);
 const exact: any = new Exact();
 console.log(`${exact}`, +exact, exact + "");
 console.log([...new Range(3)].join(), Array.from(new Range(2)).join(), Math.max(...(new Range(4) as any)));

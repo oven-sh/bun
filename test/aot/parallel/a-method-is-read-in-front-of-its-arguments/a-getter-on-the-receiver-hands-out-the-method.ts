@@ -10,7 +10,21 @@ class Slot {
   }
 }
 const slot = hide(new Slot());
-Object.defineProperty(slot, "of", { get() { log.push("get"); return (n: number) => { log.push("got" + n); return "got"; }; }, configurable: true });
-function step(): number { log.push("step"); return 2; }
-function bump(): string { return slot.of(step()); }
+Object.defineProperty(slot, "of", {
+  get() {
+    log.push("get");
+    return (n: number) => {
+      log.push("got" + n);
+      return "got";
+    };
+  },
+  configurable: true,
+});
+function step(): number {
+  log.push("step");
+  return 2;
+}
+function bump(): string {
+  return slot.of(step());
+}
 console.log(hide(bump)(), hide(bump)(), log.join());

@@ -50,8 +50,22 @@ typed[last].c = -1;
 untyped[last].late = 9;
 delete untyped[last - 1].h;
 again[last].a = 7;
-console.log(JSON.stringify([list[last], typed[last], untyped[last], again[last], untypedAgain[last], list[last - 1], untyped[last - 1]]));
-console.log(Object.keys(typed[last - 2]).join(), Object.entries(untyped[last - 3]).join(";"), Reflect.ownKeys(again[last - 4]).join());
+console.log(
+  JSON.stringify([
+    list[last],
+    typed[last],
+    untyped[last],
+    again[last],
+    untypedAgain[last],
+    list[last - 1],
+    untyped[last - 1],
+  ]),
+);
+console.log(
+  Object.keys(typed[last - 2]).join(),
+  Object.entries(untyped[last - 3]).join(";"),
+  Reflect.ownKeys(again[last - 4]).join(),
+);
 
 // What a copy does not take along.
 const frozen = Object.freeze({ ...list[last - 5] });
@@ -59,14 +73,25 @@ const ofFrozen: Eight = { ...frozen };
 const ofFrozenUntyped = { ...(frozen as any) };
 ofFrozen.a = 1;
 ofFrozenUntyped.a = 2;
-console.log(Object.isFrozen(frozen), Object.isFrozen(ofFrozen), Object.isFrozen(ofFrozenUntyped), JSON.stringify([frozen, ofFrozen, ofFrozenUntyped]));
+console.log(
+  Object.isFrozen(frozen),
+  Object.isFrozen(ofFrozen),
+  Object.isFrozen(ofFrozenUntyped),
+  JSON.stringify([frozen, ofFrozen, ofFrozenUntyped]),
+);
 
 const above = { inherited: 1 };
 const below: Eight = { ...list[last - 6] };
 Object.setPrototypeOf(below, above);
 const ofBelow: Eight = { ...below };
 const ofBelowUntyped = { ...(below as any) };
-console.log(Object.getPrototypeOf(ofBelow) === Object.prototype, Object.getPrototypeOf(ofBelowUntyped) === Object.prototype, "inherited" in ofBelow, "inherited" in ofBelowUntyped, JSON.stringify([ofBelow, ofBelowUntyped]));
+console.log(
+  Object.getPrototypeOf(ofBelow) === Object.prototype,
+  Object.getPrototypeOf(ofBelowUntyped) === Object.prototype,
+  "inherited" in ofBelow,
+  "inherited" in ofBelowUntyped,
+  JSON.stringify([ofBelow, ofBelowUntyped]),
+);
 
 const isAbove: Eight = { ...list[last - 7] };
 const inheritor = Object.create(isAbove);
@@ -85,7 +110,13 @@ const ofMixedUntyped = { ...(mixed as any) };
 console.log(JSON.stringify([mixed, ofMixed, ofMixedUntyped]));
 
 // Onto members that are there, and two at once.
-console.log(JSON.stringify([{ h: -1, ...list[last - 9] } as Eight, { ...list[last - 10], ...list[last - 11] } as Eight, { ...list[last - 12], a: 0 } as Eight]));
+console.log(
+  JSON.stringify([
+    { h: -1, ...list[last - 9] } as Eight,
+    { ...list[last - 10], ...list[last - 11] } as Eight,
+    { ...list[last - 12], a: 0 } as Eight,
+  ]),
+);
 
 // Members that lie in the cell.
 function whole(names: Name[], seed: number): Inline {

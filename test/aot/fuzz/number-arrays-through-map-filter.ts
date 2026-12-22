@@ -156,9 +156,41 @@ const toNumbers = [
   "index === 2 ? fail() : each",
 ];
 
-const tests = ["each > 1", "each % 2 === 0", "index & 1", "each === each", "Number.isInteger(each)", "list.length > index + 1", "!Object.is(each, -0)", "each", "each < list[0]", "true", "false", "(counter++ & 3) !== 0", "(index === 0 && list.pop(), true)", "(index === 0 && (list[1] = 0.5), true)", "index === 2 ? fail() > 0 : true", "each !== undefined"];
+const tests = [
+  "each > 1",
+  "each % 2 === 0",
+  "index & 1",
+  "each === each",
+  "Number.isInteger(each)",
+  "list.length > index + 1",
+  "!Object.is(each, -0)",
+  "each",
+  "each < list[0]",
+  "true",
+  "false",
+  "(counter++ & 3) !== 0",
+  "(index === 0 && list.pop(), true)",
+  "(index === 0 && (list[1] = 0.5), true)",
+  "index === 2 ? fail() > 0 : true",
+  "each !== undefined",
+];
 
-const toLists = ["[each, each * 2]", "each", "index & 1 ? [] : [each / 2]", "[list.length]", "list.length > 3 ? [each] : each", "[each, index, list.length]", "index === 1 ? [0.5] : [each]", "[list[index + 1]]", "[]", "index === 0 ? list : each", "[[each].length, each]", "(index === 0 && list.push(7), [each])", "new Array<number>(2)", "index === 2 ? [fail()] : each"];
+const toLists = [
+  "[each, each * 2]",
+  "each",
+  "index & 1 ? [] : [each / 2]",
+  "[list.length]",
+  "list.length > 3 ? [each] : each",
+  "[each, index, list.length]",
+  "index === 1 ? [0.5] : [each]",
+  "[list[index + 1]]",
+  "[]",
+  "index === 0 ? list : each",
+  "[[each].length, each]",
+  "(index === 0 && list.push(7), [each])",
+  "new Array<number>(2)",
+  "index === 2 ? [fail()] : each",
+];
 
 const reads = [
   "digest(r)",
@@ -197,13 +229,30 @@ function traversal(random: Random, list: string, name: string): { text: string; 
   const [method, bodies] = random.weighted([[7, ["map", toNumbers]], [3, ["filter", tests]], [3, ["flatMap", toLists]], [1, ["from", toNumbers]]] as const); // prettier-ignore
   const body = random.pick(bodies);
   const result = method === "filter" ? "unknown" : method === "flatMap" ? "number | number[]" : "number";
-  const parameters = method === "from" ? "(each: number, index: number)" : /\blist\b/.test(body) ? "(each: number, index: number, list: number[])" : /\bindex\b/.test(body) ? "(each: number, index: number)" : "(each: number)";
+  const parameters =
+    method === "from"
+      ? "(each: number, index: number)"
+      : /\blist\b/.test(body)
+        ? "(each: number, index: number, list: number[])"
+        : /\bindex\b/.test(body)
+          ? "(each: number, index: number)"
+          : "(each: number)";
   const usable = method === "from" ? body.replace(/\blist\b/g, list) : body;
   const drawn = random.weighted([[5, "in place"], [2, "declared"], [1, "a value"], [1, "a function expression"]] as const); // prettier-ignore
   // Array.from passes no array to its callback, so the callback reads the enclosing function's.
   const how = method === "from" && /\blist\b/.test(body) ? "in place" : drawn;
-  const callback = how === "in place" ? `${parameters.replace(/: number(\[\])?/g, "").replace(/^\((\w+)\)$/, "$1")} => ${usable.startsWith("{") ? `(${usable})` : usable}` : how === "a function expression" ? `function ${parameters}: ${result} {\n    return ${usable};\n  }` : name;
-  const declared = how === "declared" ? `function ${name}${parameters}: ${result} {\n  return ${usable};\n}\n` : how === "a value" ? `const ${name} = [${parameters}: ${result} => ${usable}][0];\n` : "";
+  const callback =
+    how === "in place"
+      ? `${parameters.replace(/: number(\[\])?/g, "").replace(/^\((\w+)\)$/, "$1")} => ${usable.startsWith("{") ? `(${usable})` : usable}`
+      : how === "a function expression"
+        ? `function ${parameters}: ${result} {\n    return ${usable};\n  }`
+        : name;
+  const declared =
+    how === "declared"
+      ? `function ${name}${parameters}: ${result} {\n  return ${usable};\n}\n`
+      : how === "a value"
+        ? `const ${name} = [${parameters}: ${result} => ${usable}][0];\n`
+        : "";
   return { text: method === "from" ? `Array.from(${list}, ${callback})` : `${list}.${method}(${callback})`, declared };
 }
 
@@ -250,5 +299,7 @@ function scene(random: Random, index: number): string {
 }
 
 export function generate(random: Random): string {
-  return [prelude, ...Array.from({ length: random.between(1, 4) }, (_, index) => scene(random, index))].join("\n") + "\n";
+  return (
+    [prelude, ...Array.from({ length: random.between(1, 4) }, (_, index) => scene(random, index))].join("\n") + "\n"
+  );
 }

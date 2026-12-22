@@ -8,14 +8,24 @@ function show(value: unknown): string {
 }
 
 const numbers = [3, 1, 2].map(x => x + 1);
-console.log(show(numbers.concat([4])), show(numbers.concat(5)), show(numbers.concat()), show([0].concat(numbers, numbers)));
+console.log(
+  show(numbers.concat([4])),
+  show(numbers.concat(5)),
+  show(numbers.concat()),
+  show([0].concat(numbers, numbers)),
+);
 
 function total(list: number[]): number {
   let sum = 0;
   for (let i = 0; i < list.length; i++) sum += list[i];
   return sum;
 }
-console.log(total(numbers.concat([0.5])), total(numbers.concat(7, 8)), show(total(numbers.concat(["text"] as any))), show(total(numbers.concat("9" as any))));
+console.log(
+  total(numbers.concat([0.5])),
+  total(numbers.concat(7, 8)),
+  show(total(numbers.concat(["text"] as any))),
+  show(total(numbers.concat("9" as any))),
+);
 console.log(show(numbers.concat(null as any, undefined as any, true as any, 8n as any, Symbol.iterator as any)));
 console.log(show([1].concat([[2, 3]] as any)), show([1].concat([, 2] as any)), show([, 1].concat([2])));
 
@@ -41,7 +51,11 @@ class Stack extends Array<number> {
 console.log(show([0].concat(Stack.of(1, 2) as any).length));
 console.log(show(Array.prototype.concat.call(5 as any, 6, [7]).map(value => Number(value))));
 console.log(show(Array.prototype.concat.apply([1], [[2], 3, "four"] as any)));
-console.log(show(Array.prototype.slice.call("abc")), show(Array.prototype.slice.call(12 as any)), show(Array.prototype.map.call("de", (c: string) => c + c)));
+console.log(
+  show(Array.prototype.slice.call("abc")),
+  show(Array.prototype.slice.call(12 as any)),
+  show(Array.prototype.map.call("de", (c: string) => c + c)),
+);
 
 const grown: number[] = [];
 let all: number[] = [];

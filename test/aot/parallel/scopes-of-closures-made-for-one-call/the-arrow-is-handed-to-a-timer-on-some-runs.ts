@@ -1,11 +1,21 @@
 const kept: Array<() => number> = [];
 let late = 0;
-function soon(f: () => void): void { setTimeout(f, 0); }
-function now(f: () => void): void { f(); }
+function soon(f: () => void): void {
+  setTimeout(f, 0);
+}
+function now(f: () => void): void {
+  f();
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
-  if (keep) soon(() => { late += held; });
-  else now(() => { held++; });
+  if (keep)
+    soon(() => {
+      late += held;
+    });
+  else
+    now(() => {
+      held++;
+    });
   held += 2;
   return held;
 }

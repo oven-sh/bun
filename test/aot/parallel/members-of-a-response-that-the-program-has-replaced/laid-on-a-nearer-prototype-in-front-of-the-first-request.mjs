@@ -46,7 +46,7 @@ server.listen(0, "127.0.0.1", () => {
   };
   let answers = 0;
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     const text = String(bytes);
     if (!text.endsWith("ok") && !text.endsWith("0\r\n\r\n")) return;
     setImmediate(() => {

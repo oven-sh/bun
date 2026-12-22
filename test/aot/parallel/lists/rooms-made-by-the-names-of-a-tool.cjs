@@ -40,7 +40,8 @@ class Counter {
   }
   sum() {
     let all = 0;
-    for (let at = 0; at < this.size; at++) all = (all * 5 + this.heads[at] + this.counts[at] * 2 + this.marks[at]) % 65521;
+    for (let at = 0; at < this.size; at++)
+      all = (all * 5 + this.heads[at] + this.counts[at] * 2 + this.marks[at]) % 65521;
     return all;
   }
 }
@@ -56,7 +57,12 @@ for (let round = 0; round < 24; round++) {
   if (round % 7 === 0) console.log(line);
 }
 choose(true);
-console.log(new tool.Words(2).constructor.name, new tool.Words([70000, -1]).join(), new tool.Bytes("3").length, new tool.Numbers(new tool.Words([9, 8])).join());
+console.log(
+  new tool.Words(2).constructor.name,
+  new tool.Words([70000, -1]).join(),
+  new tool.Bytes("3").length,
+  new tool.Numbers(new tool.Words([9, 8])).join(),
+);
 choose(false);
 console.log(new tool.Words(2).length, new tool.Words(2, 3).join(), new tool.Bytes("3").join());
 tool.Words = class Own extends Float32Array {};

@@ -1,6 +1,12 @@
 // The view is not extensible: in strict code the store under "undefined" throws, in the middle of the loop.
 const show = (value: any): string =>
-  Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : String(value);
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? value + "n"
+      : typeof value === "string"
+        ? JSON.stringify(value)
+        : String(value);
 function fill(outer: Int32Array, inner: Int32Array, turns: number): string {
   let at = 0;
   try {

@@ -1,9 +1,15 @@
 "use strict";
 function makeCoin(tag) {
   var mint = { text: "coin" + tag, rows: new Array(500).fill(tag) };
-  function Coin(n) { this.n = n; }
-  Coin.prototype.worth = function () { return mint.rows[0] + this.n; };
-  Coin.prototype.mint = function () { return mint.text; };
+  function Coin(n) {
+    this.n = n;
+  }
+  Coin.prototype.worth = function () {
+    return mint.rows[0] + this.n;
+  };
+  Coin.prototype.mint = function () {
+    return mint.text;
+  };
   return Coin;
 }
 function spend(tag) {

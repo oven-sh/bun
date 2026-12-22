@@ -7,8 +7,18 @@ function local(k) {
   for (let i = 0; i < a.length; i++) sum += a[i];
   return sum + " " + a.length + " " + a[k];
 }
-console.log(local(-1 - zero), local(1.5 + zero), local(zero / zero), local(1 + zero), local(3 + zero), local(4294967295 + zero));
-function fill(list, k, value) { list[k] = value; return list.length; }
+console.log(
+  local(-1 - zero),
+  local(1.5 + zero),
+  local(zero / zero),
+  local(1 + zero),
+  local(3 + zero),
+  local(4294967295 + zero),
+);
+function fill(list, k, value) {
+  list[k] = value;
+  return list.length;
+}
 function handed(k) {
   const a = [1, 2];
   const length = fill(a, k, 5);

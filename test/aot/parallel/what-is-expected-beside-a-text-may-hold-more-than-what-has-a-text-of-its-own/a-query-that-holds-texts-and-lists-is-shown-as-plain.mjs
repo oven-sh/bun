@@ -12,14 +12,30 @@ function parse(text) {
   }
   return out;
 }
-function show(query) { let out = ""; for (const name in query) out += name + "=" + query[name] + ";"; return out; }
+function show(query) {
+  let out = "";
+  for (const name in query) out += name + "=" + query[name] + ";";
+  return out;
+}
 const said = [];
 for (let round = 0; round < 4; round++) {
   said.push(show(parse("q=red&page=" + round + "&tag=a&tag=b&tag=c&empty=&flag")));
   const odd = parse("a=1&b=2");
-  odd.n = round; odd.none = null; odd.gone = undefined; odd.own = { toString() { return "own" + round; } }; odd.nested = [[1, [2]], "x"];
+  odd.n = round;
+  odd.none = null;
+  odd.gone = undefined;
+  odd.own = {
+    toString() {
+      return "own" + round;
+    },
+  };
+  odd.nested = [[1, [2]], "x"];
   said.push(show(odd));
   odd.mark = Symbol("m");
-  try { said.push(show(odd)); } catch (e) { said.push(e.constructor.name); }
+  try {
+    said.push(show(odd));
+  } catch (e) {
+    said.push(e.constructor.name);
+  }
 }
 console.log(said.join("\n"));

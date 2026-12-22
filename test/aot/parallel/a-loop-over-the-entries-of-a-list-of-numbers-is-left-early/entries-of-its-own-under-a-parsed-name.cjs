@@ -10,7 +10,15 @@ const n = 6;
 for (let t = 0; t < n; t++) {
   let said;
   try {
-    said = T[key](Object.assign([1, 2, 3], { [JSON.parse('"entries"')]: function* () { yield [10, "x"]; yield [20, "y"]; } }), []).join();
+    said = T[key](
+      Object.assign([1, 2, 3], {
+        [JSON.parse('"entries"')]: function* () {
+          yield [10, "x"];
+          yield [20, "y"];
+        },
+      }),
+      [],
+    ).join();
   } catch (e) {
     said = "throws " + e.constructor.name;
   }

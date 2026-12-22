@@ -68,7 +68,15 @@ for (const size of [0, 1, 4, 7, 8, 9, 40, 190, 191, 254, 255, 600, 5000]) {
       map.set(i * step, i);
       set.add(i * step);
     }
-    console.log(size, step, get(map, -10, 300, 1), get(map, 0, size * step, step), get(map, 0.5, 40, 0.5), has(set, -10, 300, 1), has(set, 0, size * step, step));
+    console.log(
+      size,
+      step,
+      get(map, -10, 300, 1),
+      get(map, 0, size * step, step),
+      get(map, 0.5, 40, 0.5),
+      has(set, -10, 300, 1),
+      has(set, 0, size * step, step),
+    );
     if (size > 3) {
       for (let i = 0; i < size; i += 2) map.delete(i * step);
       console.log(get(map, 0, size * step, step), deleteOnTheWay(map, 30, 11));
@@ -85,8 +93,18 @@ for (const size of [0, 1, 4, 7, 8, 9, 40, 190, 191, 254, 255, 600, 5000]) {
 
 console.log(getOrAdd(new Map(), 400), getOrAdd(new Map([["a", 1]]), 400));
 
-const mixed = new Map([["1", "text"], [1, "one"], [-0, "zero"], [NaN, "not a number"], [2147483648, "2 ** 31"], [9007199254740992, "2 ** 53"], [true, "yes"], [null, "nothing"]]);
-for (const key of [1, 0, -0, NaN, 2147483648, 2147483647, 9007199254740992, 9007199254740993, 1.5]) console.log(key, mixed.get(key), mixed.has(key));
+const mixed = new Map([
+  ["1", "text"],
+  [1, "one"],
+  [-0, "zero"],
+  [NaN, "not a number"],
+  [2147483648, "2 ** 31"],
+  [9007199254740992, "2 ** 53"],
+  [true, "yes"],
+  [null, "nothing"],
+]);
+for (const key of [1, 0, -0, NaN, 2147483648, 2147483647, 9007199254740992, 9007199254740993, 1.5])
+  console.log(key, mixed.get(key), mixed.has(key));
 
 const objects = [];
 for (let i = 0; i < 400; i++) objects.push(i % 3 ? { i } : [i]);
@@ -98,7 +116,11 @@ for (const size of [3, 8, 9, 200, 300, 400]) {
   console.log(size, objectsIn(map, objects));
 }
 
-const constant = new Map([[10, "ten"], [20, "twenty"], [30, "thirty"]]);
+const constant = new Map([
+  [10, "ten"],
+  [20, "twenty"],
+  [30, "thirty"],
+]);
 let spoken = "";
 for (let i = 0; i < 40; i++) spoken += constant.get(i) ?? "";
 constant.set(11, "eleven");
@@ -107,7 +129,13 @@ console.log(spoken);
 
 // Strings: constants of the file, strings in other cells, joins, substrings and wide strings.
 const vowels = new Set(["a", "e", "i", "o", "u"]);
-const ranks = new Map([["ace", 1], ["two", 2], ["你", 3], ["", 4], ["constructor", 5]]);
+const ranks = new Map([
+  ["ace", 1],
+  ["two", 2],
+  ["你", 3],
+  ["", 4],
+  ["constructor", 5],
+]);
 const text = "the quick brown fox jumps over the lazy dog: 你 ä";
 function vowelsOf(set, string) {
   let found = 0;
@@ -137,4 +165,9 @@ ranks.delete("ace");
 for (let i = 0; i < 300; i++) ranks.set("word" + i, i);
 console.log(vowelsOf(vowels, text), ranksOf(ranks, words), count(words.concat(words)));
 ranks.set(7, "seven");
-console.log(ranksOf(ranks, words), vowelsOf(new Set(), text), vowelsOf(new Set(text), text), vowelsOf(new Set([1, "a", {}, null]), text));
+console.log(
+  ranksOf(ranks, words),
+  vowelsOf(new Set(), text),
+  vowelsOf(new Set(text), text),
+  vowelsOf(new Set([1, "a", {}, null]), text),
+);

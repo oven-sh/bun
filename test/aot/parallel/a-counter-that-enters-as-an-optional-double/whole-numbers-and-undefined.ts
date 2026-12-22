@@ -25,4 +25,13 @@ function word(text: string, from: any) {
   return String(begin) + ":" + String(at) + ":" + text.slice(begin, at);
 }
 const texts: string[] = JSON.parse('["  plain/text; more", "plain", "ab;", "ab;cd", "ab;cd;", ""]');
-console.log(word(texts[0], 0), word(texts[1], undefined), word(texts[2], 4294967296), word(texts[3], -2), word(texts[4], 3), word(texts[5], 0), word(texts[0], 2147483647), word(texts[0], -5));
+console.log(
+  word(texts[0], 0),
+  word(texts[1], undefined),
+  word(texts[2], 4294967296),
+  word(texts[3], -2),
+  word(texts[4], 3),
+  word(texts[5], 0),
+  word(texts[0], 2147483647),
+  word(texts[0], -5),
+);

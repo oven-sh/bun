@@ -44,10 +44,21 @@ for (const length of [31, 32, 33, 63, 64, 65, 255, 256, 257, 1000]) {
 
 // Ropes that stay in use, substrings, 16-bit pieces.
 const lasting = ["div", "span", "section"].map(tag => "<" + tag + ">");
-for (const pieces of [lasting, [source.slice(3, 9), ...lasting], ["a", "é", "b"], ["a", "b", "中", "c"], ["", "q", ""]]) {
+for (const pieces of [
+  lasting,
+  [source.slice(3, 9), ...lasting],
+  ["a", "é", "b"],
+  ["a", "b", "中", "c"],
+  ["", "q", ""],
+]) {
   for (let round = 0; round < 3; round++) {
     const text = grow(pieces, 1500);
-    console.log(text.length, hash(text), text === expected(pieces, 1500, false), growByTwo(pieces, 800) === expected(pieces, 800, true));
+    console.log(
+      text.length,
+      hash(text),
+      text === expected(pieces, 1500, false),
+      growByTwo(pieces, 800) === expected(pieces, 800, true),
+    );
   }
 }
 
@@ -83,7 +94,8 @@ function shortPieces() {
     const before = text.length;
     text += "#";
     if (text.length !== before + 1) return "wrong length";
-    if (i % 50 === 0 && (text.charCodeAt(before) !== 35 || text.charCodeAt(before + 1) === text.charCodeAt(before + 1))) return "wrong character at " + before;
+    if (i % 50 === 0 && (text.charCodeAt(before) !== 35 || text.charCodeAt(before + 1) === text.charCodeAt(before + 1)))
+      return "wrong character at " + before;
   }
   return text.slice(-5) + hash(text);
 }

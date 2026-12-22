@@ -9,10 +9,17 @@ function scan(text: string, map: Map<string, any>): string {
   return out;
 }
 let text = "";
-for (const part of ["..k128z", "..k146z", "..k87z", "..k5z", ".."]) for (let i = 0; i < part.length; i++) text += String.fromCharCode(part.charCodeAt(i));
+for (const part of ["..k128z", "..k146z", "..k87z", "..k5z", ".."])
+  for (let i = 0; i < part.length; i++) text += String.fromCharCode(part.charCodeAt(i));
 const longer = new Map<string, any>();
-longer.set("k128z", 1); longer.set("k146z", 2); longer.set("k87z", 3); longer.set("k5z", 4);
+longer.set("k128z", 1);
+longer.set("k146z", 2);
+longer.set("k87z", 3);
+longer.set("k5z", 4);
 console.log(scan(text, longer));
 const shorter = new Map<string, any>();
-shorter.set("k128", 1); shorter.set("k146", 2); shorter.set("k87", 3); shorter.set("k5", 4);
+shorter.set("k128", 1);
+shorter.set("k146", 2);
+shorter.set("k87", 3);
+shorter.set("k5", 4);
 console.log(scan(text, shorter));

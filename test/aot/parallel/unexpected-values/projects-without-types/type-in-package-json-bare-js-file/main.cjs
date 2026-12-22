@@ -1,8 +1,11 @@
 const { show } = require("./show.cjs");
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 globalThis.modes = [];
 async function main() {

@@ -1,6 +1,15 @@
 // The shared prelude of several generators: `look` prints what an object answers to every way of querying its
 // properties, one line per way.
-export const tsconfig = JSON.stringify({ compilerOptions: { target: "esnext", module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, types: [] } });
+export const tsconfig = JSON.stringify({
+  compilerOptions: {
+    target: "esnext",
+    module: "preserve",
+    moduleResolution: "bundler",
+    noEmit: true,
+    strict: true,
+    types: [],
+  },
+});
 
 export class Random {
   s: number;

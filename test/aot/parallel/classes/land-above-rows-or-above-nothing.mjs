@@ -3,52 +3,55 @@
 // STATISTIC: LoopsVersionedForOtherClass >= 2
 // Land lies above a list or above nothing: a meadow keeps the heights of its spots in rows of its own, a slope reckons them. What a loop asks of land that comes from elsewhere is asked of either in a version of its own; the gaps
 // between the spots of a row and a fence that runs down the other land are added up for each row.
-const land = Above => class Land extends Above {
-  roughness(from, to) {
-    const wide = this.wide, deep = this.deep;
-    const fence = new Array(deep);
-    for (let x = 0; x < wide; x++) {
-      for (let y = 0; y < deep; y++) fence[y] = from.heightAt(x, y);
-      for (let y = 0; y < deep; y++) {
-        let all = 0;
-        for (let z = 0; z < wide; z++) {
-          const gap = this.heightAt(z, y) - fence[z];
-          all += gap * gap;
+const land = Above =>
+  class Land extends Above {
+    roughness(from, to) {
+      const wide = this.wide,
+        deep = this.deep;
+      const fence = new Array(deep);
+      for (let x = 0; x < wide; x++) {
+        for (let y = 0; y < deep; y++) fence[y] = from.heightAt(x, y);
+        for (let y = 0; y < deep; y++) {
+          let all = 0;
+          for (let z = 0; z < wide; z++) {
+            const gap = this.heightAt(z, y) - fence[z];
+            all += gap * gap;
+          }
+          to.put(x, y, all);
         }
-        to.put(x, y, all);
       }
+      return to;
     }
-    return to;
-  }
-  easing(from, to) {
-    const wide = this.wide, deep = this.deep;
-    const fence = new Array(deep);
-    for (let x = 0; x < wide; x++) {
-      for (let y = 0; y < deep; y++) fence[y] = from.heightAt(x, y);
-      for (let y = 0; y < deep; y++) {
-        let ease = 0.5;
-        for (let z = 0; z < wide; z++) ease = ease / 2 + (this.heightAt(z, y) - fence[z]) * 3;
-        to.put(x, y, ease);
+    easing(from, to) {
+      const wide = this.wide,
+        deep = this.deep;
+      const fence = new Array(deep);
+      for (let x = 0; x < wide; x++) {
+        for (let y = 0; y < deep; y++) fence[y] = from.heightAt(x, y);
+        for (let y = 0; y < deep; y++) {
+          let ease = 0.5;
+          for (let z = 0; z < wide; z++) ease = ease / 2 + (this.heightAt(z, y) - fence[z]) * 3;
+          to.put(x, y, ease);
+        }
       }
+      return to;
     }
-    return to;
-  }
-  raisedBy(from) {
-    let spots = 0;
-    for (let y = 0; y < this.deep; y++) {
-      for (let x = 0; x < this.wide; x++) {
-        this.put(x, y, this.heightAt(x, y) + from.heightAt(x, y));
-        spots++;
+    raisedBy(from) {
+      let spots = 0;
+      for (let y = 0; y < this.deep; y++) {
+        for (let x = 0; x < this.wide; x++) {
+          this.put(x, y, this.heightAt(x, y) + from.heightAt(x, y));
+          spots++;
+        }
       }
+      return spots;
     }
-    return spots;
-  }
-  under(from) {
-    let all = 0;
-    for (let y = 0; y < from.deep; y++) for (let x = 0; x < from.wide; x++) all += from.heightAt(x, y);
-    return all;
-  }
-};
+    under(from) {
+      let all = 0;
+      for (let y = 0; y < from.deep; y++) for (let x = 0; x < from.wide; x++) all += from.heightAt(x, y);
+      return all;
+    }
+  };
 class Meadow extends land(Array) {
   constructor(wide, deep, height) {
     super(deep);
@@ -84,7 +87,8 @@ class Slope extends land(Object) {
   }
 }
 const hills = (x, y) => x * 0.5 + y * 1.25 + 0.125;
-const tell = value => (Object.is(value, -0) ? "-0" : typeof value === "number" ? String(value) : typeof value + " " + String(value));
+const tell = value =>
+  Object.is(value, -0) ? "-0" : typeof value === "number" ? String(value) : typeof value + " " + String(value);
 function told(work) {
   try {
     return tell(work());
@@ -92,7 +96,8 @@ function told(work) {
     return error.constructor.name;
   }
 }
-const spots = at => (at instanceof Meadow ? Array.from(at, row => Array.from(row, tell).join(" ")).join(" / ") : tell(at.step));
+const spots = at =>
+  at instanceof Meadow ? Array.from(at, row => Array.from(row, tell).join(" ")).join(" / ") : tell(at.step);
 const short = text => {
   let hash = 7;
   for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) | 0;
@@ -140,37 +145,70 @@ const kinds = {
     Reflect.defineProperty(at, heightAt, { value: (x, y) => x - y });
     return at;
   },
-  "neither": n => Object.fromEntries([[wide, n], [deep, n], [heightAt, (x, y) => x * y], [put, () => 1]]),
+  "neither": n =>
+    Object.fromEntries([
+      [wide, n],
+      [deep, n],
+      [heightAt, (x, y) => x * y],
+      [put, () => 1],
+    ]),
   "through a proxy": n => new Proxy(new country.Meadow(n, n, hills), {}),
-  "no land": () => Object.fromEntries([[wide, 2], [deep, 2]]),
+  "no land": () =>
+    Object.fromEntries([
+      [wide, 2],
+      [deep, 2],
+    ]),
 };
 function round(label, size) {
   for (const [first, make] of Object.entries(kinds)) {
     const lines = [];
     for (const [second, other] of Object.entries(kinds)) {
       for (const way of ["roughness", "easing"]) {
-        const at = make(size), to = new country.Meadow(size, size, () => 0.5);
-        lines.push(second, told(() => (country.Meadow.prototype[way].call(at, other(size), to), 1)), spots(to));
+        const at = make(size),
+          to = new country.Meadow(size, size, () => 0.5);
+        lines.push(
+          second,
+          told(() => (country.Meadow.prototype[way].call(at, other(size), to), 1)),
+          spots(to),
+        );
         const into = other(size);
-        lines.push(told(() => (country.Meadow.prototype[way].call(new country.Meadow(size, size, hills), at, into), 1)), spots(into.deep && into.put ? into : to));
+        lines.push(
+          told(() => (country.Meadow.prototype[way].call(new country.Meadow(size, size, hills), at, into), 1)),
+          spots(into.deep && into.put ? into : to),
+        );
       }
       const at = make(size);
-      lines.push(told(() => country.Meadow.prototype.raisedBy.call(at, other(size))), told(() => country.Slope.prototype.under.call(at, other(size))), at.deep ? spots(at) : "none");
+      lines.push(
+        told(() => country.Meadow.prototype.raisedBy.call(at, other(size))),
+        told(() => country.Slope.prototype.under.call(at, other(size))),
+        at.deep ? spots(at) : "none",
+      );
     }
     console.log(label, size, first, short(lines.join(" | ")));
   }
 }
 for (let again = 0; again < 30; again++) {
-  const meadow = new country.Meadow(6, 6, hills), other = new country.Meadow(6, 6, (x, y) => y * 0.25 - x), slope = new country.Slope(6, 6, again / 16);
+  const meadow = new country.Meadow(6, 6, hills),
+    other = new country.Meadow(6, 6, (x, y) => y * 0.25 - x),
+    slope = new country.Slope(6, 6, again / 16);
   for (const from of [meadow, other, slope]) {
     const to = new country.Meadow(6, 6, () => 0.5);
     meadow.roughness(from, to);
     other.easing(from, to);
-    if (again === 29) console.log(spots(to), tell(meadow.under(from)), slope.raisedBy(from), other.raisedBy(from), spots(other));
+    if (again === 29)
+      console.log(spots(to), tell(meadow.under(from)), slope.raisedBy(from), other.raisedBy(from), spots(other));
   }
 }
 for (const size of [1, 4, 9]) round("first", size);
-Reflect.defineProperty(country.Slope.prototype, heightAt, { value(x, y) { return y - x * this.step; } });
+Reflect.defineProperty(country.Slope.prototype, heightAt, {
+  value(x, y) {
+    return y - x * this.step;
+  },
+});
 round("another slope", 5);
-Reflect.defineProperty(country.Meadow.prototype, heightAt, { value(x, y) { return this[x]?.[y] ?? 0; } });
+Reflect.defineProperty(country.Meadow.prototype, heightAt, {
+  value(x, y) {
+    return this[x]?.[y] ?? 0;
+  },
+});
 round("another meadow", 5);

@@ -49,7 +49,17 @@ function read(text) {
 }
 function told(pieces) {
   let out = "";
-  for (const piece of pieces) out += piece.kind + piece.from + "-" + piece.to + "[" + (piece.hint ? piece.hint.join("+") : piece.hint) + "]" + (piece.size === undefined ? "" : piece.size) + " ";
+  for (const piece of pieces)
+    out +=
+      piece.kind +
+      piece.from +
+      "-" +
+      piece.to +
+      "[" +
+      (piece.hint ? piece.hint.join("+") : piece.hint) +
+      "]" +
+      (piece.size === undefined ? "" : piece.size) +
+      " ";
   return out;
 }
 for (let round = 0; round < 25; round++) {

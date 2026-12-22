@@ -1,2 +1,2 @@
-const reader = await import('./reader.mjs');
-console.log('SAID ' + reader.look());
+const reader = await import("./reader.mjs");
+console.log("SAID " + reader.look());

@@ -1,4 +1,6 @@
-function show(value) { return "shown " + value; }
+function show(value) {
+  return "shown " + value;
+}
 show.mark = Symbol.for("made.up.mark");
 globalThis.kept = [show];
 class Holder {
@@ -8,13 +10,23 @@ class Holder {
     if (show.mark) this[show.mark] = this.describe;
     this.third = say(this.first) + say(this.second);
   }
-  describe() { return say(this.first) + "|" + say(this.second) + "|" + say(this.third); }
+  describe() {
+    return say(this.first) + "|" + say(this.second) + "|" + say(this.third);
+  }
 }
 const lines = [];
-function say(value) { return typeof value === "function" ? "a function" : String(value); }
+function say(value) {
+  return typeof value === "function" ? "a function" : String(value);
+}
 function turn(i) {
   const holder = new Holder(i, i + 1);
-  return [holder.first, holder.second, holder.third].map(say).join(" ") + " " + typeof holder[Symbol.for("made.up.mark")] + " " + Reflect.ownKeys(holder).map(String).join();
+  return (
+    [holder.first, holder.second, holder.third].map(say).join(" ") +
+    " " +
+    typeof holder[Symbol.for("made.up.mark")] +
+    " " +
+    Reflect.ownKeys(holder).map(String).join()
+  );
 }
 for (let i = 0; i < 120; i++) {
   if (i === 60) {

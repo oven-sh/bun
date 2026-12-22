@@ -235,7 +235,8 @@ export const rows: Row[] = [
   {
     name: "a Set of a list of three strings",
     extension: "ts",
-    item: index => `const l${index} = ["a${index}", "b${index}", "c${index}"];\nsink.push(l${index});\nsink.push(new Set(l${index}));`,
+    item: index =>
+      `const l${index} = ["a${index}", "b${index}", "c${index}"];\nsink.push(l${index});\nsink.push(new Set(l${index}));`,
   },
   {
     name: "a Set of a list of six texts that the run puts together",
@@ -283,7 +284,11 @@ if (import.meta.main) {
   if (!row) throw new Error(`no row is named like ${pattern}`);
   const entry = writeProgram(folder, row, Number(count));
   const executable = join(folder, "main");
-  const { exitCode, stderr } = Bun.spawnSync({ cmd: [bun, "build", "--compile", "--aot", entry, "--outfile", executable], stdout: "ignore", stderr: "pipe" });
+  const { exitCode, stderr } = Bun.spawnSync({
+    cmd: [bun, "build", "--compile", "--aot", entry, "--outfile", executable],
+    stdout: "ignore",
+    stderr: "pipe",
+  });
   if (exitCode !== 0) throw new Error(stderr.toString());
   console.log(`${row.name}, ${count} items:\n${bun} ${join(import.meta.dir, "step-profile.ts")} 20 ${executable}`);
 }

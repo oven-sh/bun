@@ -39,8 +39,20 @@ for (let i = 0; i < 3; i++) kept.push(performance.now(), Bun.nanoseconds());
 console.log("kept", kept.map(value => typeof value).join());
 
 const borrowed = performance.now;
-console.log("borrowed", typeof borrowed(), typeof borrowed.call({}), typeof Reflect.apply(Bun.nanoseconds, undefined, []));
-console.log("operands", typeof (performance.now as (...rest: unknown[]) => number)(1, "two", {}), performance.now.length, performance.now.name, Bun.nanoseconds.length, Bun.nanoseconds.name);
+console.log(
+  "borrowed",
+  typeof borrowed(),
+  typeof borrowed.call({}),
+  typeof Reflect.apply(Bun.nanoseconds, undefined, []),
+);
+console.log(
+  "operands",
+  typeof (performance.now as (...rest: unknown[]) => number)(1, "two", {}),
+  performance.now.length,
+  performance.now.name,
+  Bun.nanoseconds.length,
+  Bun.nanoseconds.name,
+);
 
 function read(): number {
   return performance.now();

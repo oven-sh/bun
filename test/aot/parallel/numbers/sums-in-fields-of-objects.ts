@@ -81,9 +81,24 @@ for (const start of starts) {
   const line: string[] = [];
   for (const k of [0, 1, 3, 4, 9, 40]) {
     const c = () => new Counter(start);
-    line.push(show(c().publicSum(k)), show(c().privateSum(k)), show(c().both(k)), show(c().ofWords(k)), show(c().copies(k)), show(c().breaks(k, 5)), show(c().falls(k)));
+    line.push(
+      show(c().publicSum(k)),
+      show(c().privateSum(k)),
+      show(c().both(k)),
+      show(c().ofWords(k)),
+      show(c().copies(k)),
+      show(c().breaks(k, 5)),
+      show(c().falls(k)),
+    );
     const alias = c();
-    line.push(show(alias.readsOther(alias, k)), alias.writesOther(alias, k), show(c().readsOther(c(), k)), c().writesOther(c(), k), c().throws(Math.min(k, 30), objects), c().throws(k, objects.slice(0, 7)));
+    line.push(
+      show(alias.readsOther(alias, k)),
+      alias.writesOther(alias, k),
+      show(c().readsOther(c(), k)),
+      c().writesOther(c(), k),
+      c().throws(Math.min(k, 30), objects),
+      c().throws(k, objects.slice(0, 7)),
+    );
     const kept = c();
     kept.publicSum(k);
     kept.publicSum(k + 1);
@@ -105,7 +120,9 @@ try {
 } catch (error) {
   console.log((error as Error).constructor.name, frozen.n);
 }
-const proxied: Counter = new Proxy(new Counter(1), { set: (target, key, value) => Reflect.set(target, key, (value as number) + 1) });
+const proxied: Counter = new Proxy(new Counter(1), {
+  set: (target, key, value) => Reflect.set(target, key, (value as number) + 1),
+});
 console.log(proxied.publicSum(9));
 
 class Steady {
@@ -151,10 +168,15 @@ class Steady {
     return this.n;
   }
 }
-const steady = new Steady(), second = new Steady();
+const steady = new Steady(),
+  second = new Steady();
 let all = 0;
 for (let turn = 0; turn < 40; turn++) {
   all += steady.sum(40) + steady.hidden(37) + steady.two(turn) + second.sum(3);
-  all += steady.reads(turn & 1 ? steady : second, 40) + second.reads(steady, 37) + steady.readsFirst(turn & 1 ? steady : second, 33) + second.writes(turn & 2 ? second : steady, 35);
+  all +=
+    steady.reads(turn & 1 ? steady : second, 40) +
+    second.reads(steady, 37) +
+    steady.readsFirst(turn & 1 ? steady : second, 33) +
+    second.writes(turn & 2 ? second : steady, 35);
 }
 console.log(all, steady.n, steady.m, second.n, second.m, steady.hidden(0));

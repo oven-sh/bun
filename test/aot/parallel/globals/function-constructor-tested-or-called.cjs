@@ -41,5 +41,9 @@ exports.held = 1;
 module.exports.later = () => exports.held + 1;
 tell(Object.keys(module.exports).join(), exports.later());
 const Alias = Function;
-tell(attempt(() => Alias.length), attempt(() => Alias.name), Alias.prototype === Function.prototype);
+tell(
+  attempt(() => Alias.length),
+  attempt(() => Alias.name),
+  Alias.prototype === Function.prototype,
+);
 console.log(lines.join("\n"));

@@ -4,7 +4,13 @@ beforeEach(async () => {
 });
 const see = () => {
   const wick = require("./wick.cjs");
-  console.log(require("./lamp.cjs").seen(), wick.width(), wick.length, wick.width.mock?.calls.length ?? "-", globalThis.bodies);
+  console.log(
+    require("./lamp.cjs").seen(),
+    wick.width(),
+    wick.length,
+    wick.width.mock?.calls.length ?? "-",
+    globalThis.bodies,
+  );
 };
 test("first", see);
 test("second", see);

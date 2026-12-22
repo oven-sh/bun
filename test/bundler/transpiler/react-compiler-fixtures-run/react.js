@@ -86,7 +86,8 @@ export function show(value, depth = 0, seen = new Set()) {
   if (typeof value === "function") return "[function]";
   if (typeof value === "symbol" || typeof value === "bigint") return String(value);
   if (value === undefined) return "[undefined]";
-  if (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0))) return `[${Object.is(value, -0) ? "-0" : value}]`;
+  if (typeof value === "number" && (!Number.isFinite(value) || Object.is(value, -0)))
+    return `[${Object.is(value, -0) ? "-0" : value}]`;
   if (value === null || typeof value !== "object") return value;
   if (seen.has(value) || depth > 14) return "[seen]";
   seen.add(value);

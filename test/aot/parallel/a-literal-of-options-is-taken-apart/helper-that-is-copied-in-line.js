@@ -3,14 +3,20 @@ const createResponse = (body, init) => new Response(body, init);
 class Context {
   #status = 200;
   #headers;
-  status(code) { this.#status = code; }
-  header(name, value) { (this.#headers ??= new Headers()).set(name, value); }
+  status(code) {
+    this.#status = code;
+  }
+  header(name, value) {
+    (this.#headers ??= new Headers()).set(name, value);
+  }
   #respond(data, given) {
     const headers = this.#headers ?? new Headers();
     const status = typeof given === "number" ? given : this.#status;
     return createResponse(data, { status, headers });
   }
-  text(text, status) { return this.#respond(text, status); }
+  text(text, status) {
+    return this.#respond(text, status);
+  }
 }
 for (let turn = 0; turn < 4; turn++) {
   const context = new Context();

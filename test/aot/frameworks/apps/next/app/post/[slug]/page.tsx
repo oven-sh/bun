@@ -4,5 +4,10 @@ export function generateStaticParams() {
 
 export default async function Page({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
-  return <article><h1>post {slug}</h1><p>{slug.length} letters</p></article>;
+  return (
+    <article>
+      <h1>post {slug}</h1>
+      <p>{slug.length} letters</p>
+    </article>
+  );
 }

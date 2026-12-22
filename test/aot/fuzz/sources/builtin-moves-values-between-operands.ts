@@ -1,9 +1,6 @@
 // A fixed list of seeds of ../builtin-moves-values-between-operands.ts, which describes the programs.
 import { Random } from "../random";
-import {
-  generate,
-  generateWithOperandsThatHoldEachOther,
-} from "../builtin-moves-values-between-operands";
+import { generate, generateWithOperandsThatHoldEachOther } from "../builtin-moves-values-between-operands";
 import { family } from "../family";
 
 export default family(

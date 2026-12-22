@@ -1,7 +1,17 @@
-function read() { try { return late.rate; } catch (error) { return error.name; } }
+function read() {
+  try {
+    return late.rate;
+  } catch (error) {
+    return error.name;
+  }
+}
 let seen = "not run";
-const registry = new FinalizationRegistry(() => { seen = read(); });
-(() => { registry.register({}, 1); })();
+const registry = new FinalizationRegistry(() => {
+  seen = read();
+});
+(() => {
+  registry.register({}, 1);
+})();
 Bun.gc(true);
 await new Promise(resolve => setTimeout(resolve, 30));
 Bun.gc(true);

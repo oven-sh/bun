@@ -8,5 +8,6 @@ function scan(text: string, from: number): number {
   for (let i = from; i >= 0; i--) sum += text.charCodeAt(i);
   return sum;
 }
-const idle = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
+const idle = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
 console.log(scan(idle, Number("-1")), scan(idle, Number("x")), scan(read, Number("0")), scan(read, read.length - 1));

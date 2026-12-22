@@ -58,10 +58,17 @@ for (const key of Reflect.ownKeys(globalThis)) {
   }
 }
 for (const made of [function* () {}, async function* () {}, async function () {}]) {
-  for (let level = made.prototype ?? null; level !== null; level = Object.getPrototypeOf(level)) notOfTheLibrary.add(level);
+  for (let level = made.prototype ?? null; level !== null; level = Object.getPrototypeOf(level))
+    notOfTheLibrary.add(level);
 }
-for (const made of [[][Symbol.iterator](), new Map()[Symbol.iterator](), new Set()[Symbol.iterator](), ""[Symbol.iterator]()]) {
-  for (let level = Object.getPrototypeOf(made); level !== null; level = Object.getPrototypeOf(level)) notOfTheLibrary.add(level);
+for (const made of [
+  [][Symbol.iterator](),
+  new Map()[Symbol.iterator](),
+  new Set()[Symbol.iterator](),
+  ""[Symbol.iterator](),
+]) {
+  for (let level = Object.getPrototypeOf(made); level !== null; level = Object.getPrototypeOf(level))
+    notOfTheLibrary.add(level);
 }
 
 const textOfKey = key => (typeof key === "symbol" ? `[${key.description}]` : key);
@@ -182,7 +189,9 @@ process.on("unhandledRejection", error => lines.push(`later, a rejection: ${text
 
 function visitModule(id) {
   visit(require(id), id, 0);
-  (makers[id]?.() ?? []).forEach((made, index) => addLevelsFrom(Object.getPrototypeOf(made), `what is above object ${index}`));
+  (makers[id]?.() ?? []).forEach((made, index) =>
+    addLevelsFrom(Object.getPrototypeOf(made), `what is above object ${index}`),
+  );
 }
 passedOver.forEach(visitModule);
 for (const level of levels.keys()) notOfTheLibrary.add(level);

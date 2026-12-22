@@ -30,7 +30,15 @@ const keys = [0, 3, 9, 4, 1, 12];
 const base = process.argv.length > 100 ? 1 : 0;
 for (let turn = 0; turn < 3; turn++) {
   for (let n = base; n < 14; n++) {
-    lines.push([masked(list, n), upToLength(list, n), fromEnd(list, n), underKeys(list, keys, Math.min(n, 7)), beside(list, n >> 2)].join(" "));
+    lines.push(
+      [
+        masked(list, n),
+        upToLength(list, n),
+        fromEnd(list, n),
+        underKeys(list, keys, Math.min(n, 7)),
+        beside(list, n >> 2),
+      ].join(" "),
+    );
   }
 }
 console.log(lines.join("\n"));

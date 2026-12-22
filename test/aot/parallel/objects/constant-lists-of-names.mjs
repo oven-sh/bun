@@ -77,16 +77,24 @@ class Target {
   }
 }
 for (const list of [PUSHED, PASSED, GIVEN, THIRD, COMPUTED, HELD]) say(list.join());
-PUSHED.forEach(name => { Target.prototype[name] = function (x) { return this.v + x; }; });
+PUSHED.forEach(name => {
+  Target.prototype[name] = function (x) {
+    return this.v + x;
+  };
+});
 for (const name of PASSED) Target.prototype[name] = x => "passed" + x;
 for (let i = 0; i < GIVEN.length; i++) Target.prototype[GIVEN[i]] = x => "given" + x;
-THIRD.forEach(name => { Target.prototype[name] = () => name; });
+THIRD.forEach(name => {
+  Target.prototype[name] = () => name;
+});
 for (const name of COMPUTED) Target.prototype[name] = () => name;
 for (let i = 0; i < HELD.length; i++) {
   const name = HELD[i];
   Target.prototype[name] = () => name + i;
 }
-const app = new App(), logger = new Logger(), target = new Target(5);
+const app = new App(),
+  logger = new Logger(),
+  target = new Target(5);
 function run(turns) {
   let sum = 0;
   for (let turn = 0; turn < turns; turn++) {
@@ -97,9 +105,38 @@ function run(turns) {
   return sum;
 }
 for (let round = 0; round < 3; round++) say(run(40), app.list(), app.has("post"), app.has("none"), logger.names());
-for (const name of ["first", "pushed", "second", "passed", "third", "given", "fourth", "fifth", "altered", "sixth", "computed", "seventh", "held", "undefined", "get"]) {
-  say(name, name in target, attempt(() => target[name]?.(2)));
+for (const name of [
+  "first",
+  "pushed",
+  "second",
+  "passed",
+  "third",
+  "given",
+  "fourth",
+  "fifth",
+  "altered",
+  "sixth",
+  "computed",
+  "seventh",
+  "held",
+  "undefined",
+  "get",
+]) {
+  say(
+    name,
+    name in target,
+    attempt(() => target[name]?.(2)),
+  );
 }
-say(attempt(() => target.pushed(1)), attempt(() => target.passed(1)), attempt(() => target.given(2)), attempt(() => target.altered()), attempt(() => target.computed()), attempt(() => target.held()), attempt(() => target.second(1)), attempt(() => target.fifth()));
+say(
+  attempt(() => target.pushed(1)),
+  attempt(() => target.passed(1)),
+  attempt(() => target.given(2)),
+  attempt(() => target.altered()),
+  attempt(() => target.computed()),
+  attempt(() => target.held()),
+  attempt(() => target.second(1)),
+  attempt(() => target.fifth()),
+);
 say(Object.keys(Target.prototype).join(), Object.keys(App.prototype).join(), Object.keys(logger).join());
 console.log(lines.join("\n"));

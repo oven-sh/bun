@@ -6,7 +6,19 @@ test("t", async () => {
   const reader = await import("./reader.mjs");
   const { lib } = await import("./space.mjs");
   const called = await import("./lib.cjs");
-  const say = at => console.log("SAID", at, reader.a, reader.n, lib.a, lib.n, called === lib, Object.keys(called).sort().join(), real.n, globalThis.runs);
+  const say = at =>
+    console.log(
+      "SAID",
+      at,
+      reader.a,
+      reader.n,
+      lib.a,
+      lib.n,
+      called === lib,
+      Object.keys(called).sort().join(),
+      real.n,
+      globalThis.runs,
+    );
   say("under");
   object.n = -2;
   say("changed");

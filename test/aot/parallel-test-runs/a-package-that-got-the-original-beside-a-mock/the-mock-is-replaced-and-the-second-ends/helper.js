@@ -1,1 +1,2 @@
-import { x } from "made-up-dep"; export const h = () => "helper " + x;
+import { x } from "made-up-dep";
+export const h = () => "helper " + x;

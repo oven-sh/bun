@@ -1,7 +1,9 @@
 import { test, describe } from "bun:test";
 const came = [];
 const note = name => () => came.push(name);
-const jobs = async () => { for (let job = 0; job < 40; job++) await Promise.resolve(); };
+const jobs = async () => {
+  for (let job = 0; job < 40; job++) await Promise.resolve();
+};
 const all = [
   import("./helper.mjs").then(note("module"), note("module failed")),
   import("./helper.cjs").then(note("file"), note("file failed")),

@@ -29,7 +29,8 @@ export interface Credentials {
 }
 
 /** Either the value, or where it is wrong. `malformed`: it is no JSON, something has another type than it should have, or is missing. */
-export type Checked<T> = { value: T; invalid?: undefined } | { value?: undefined; invalid: string[]; malformed: boolean };
+export type Checked<T> =
+  { value: T; invalid?: undefined } | { value?: undefined; invalid: string[]; malformed: boolean };
 
 const loginPattern = /^[a-z0-9-]{1,60}$/;
 
@@ -86,7 +87,9 @@ class Checker {
 }
 
 function checker(input: unknown): Checker | null {
-  return typeof input === "object" && input !== null && !Array.isArray(input) ? new Checker(input as Record<string, unknown>) : null;
+  return typeof input === "object" && input !== null && !Array.isArray(input)
+    ? new Checker(input as Record<string, unknown>)
+    : null;
 }
 
 const noObject = { invalid: [""], malformed: true };
@@ -121,7 +124,8 @@ export function checkNewComment(input: unknown): Checked<NewComment> {
   const check = checker(input);
   if (!check) return noObject;
   const value: NewComment = { body: check.text("body", 1, 20000) ?? "" };
-  if (check.has("parentId")) value.parentId = check.input.parentId === null ? null : check.whole("parentId", 1, 2147483647);
+  if (check.has("parentId"))
+    value.parentId = check.input.parentId === null ? null : check.whole("parentId", 1, 2147483647);
   return check.result(value);
 }
 

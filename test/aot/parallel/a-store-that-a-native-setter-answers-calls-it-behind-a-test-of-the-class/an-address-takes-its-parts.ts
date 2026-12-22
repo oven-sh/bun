@@ -16,15 +16,33 @@ function ask(address: URL, path: string, query: string, mark: string): void {
 (globalThis as any).askByStrangers = ask;
 
 const address = new URL("https://example.com/a?b=1#c");
-for (const [host, port] of [["shop.example", "8080"], ["EXAMPLE.org", ""], ["", "70000"], ["a b", "12x"], ["[::1]", "443"], ["xn--mller-kva.example", "0"]]) {
+for (const [host, port] of [
+  ["shop.example", "8080"],
+  ["EXAMPLE.org", ""],
+  ["", "70000"],
+  ["a b", "12x"],
+  ["[::1]", "443"],
+  ["xn--mller-kva.example", "0"],
+]) {
   place(address, host, port);
   console.log(address.href, address.host, address.origin);
 }
-for (const [name, word] of [["zoe", "s3cret"], ["a:b", "c@d"], ["", ""], ["ü", "%"]]) {
+for (const [name, word] of [
+  ["zoe", "s3cret"],
+  ["a:b", "c@d"],
+  ["", ""],
+  ["ü", "%"],
+]) {
   sign(address, name, word);
   console.log(address.href, address.username, address.password);
 }
-for (const [path, query, mark] of [["/x/y", "?q=1", "#top"], ["no-slash", "q=2&r=3", "bottom"], ["", "", ""], ["/ä ö", "?ä=ö", "#ä"], ["/../..", "??", "##"]]) {
+for (const [path, query, mark] of [
+  ["/x/y", "?q=1", "#top"],
+  ["no-slash", "q=2&r=3", "bottom"],
+  ["", "", ""],
+  ["/ä ö", "?ä=ö", "#ä"],
+  ["/../..", "??", "##"],
+]) {
   ask(address, path, query, mark);
   console.log(address.href, address.searchParams.toString());
 }

@@ -4,11 +4,19 @@
 // Bun.gc(false) can go on marking beside the program, and meanwhile the stubs leave their work to the run time.
 const { edenGC } = require("bun:jsc");
 const [OUT, INTO] = JSON.parse('["out","into"]');
-const doors = { out(list, at) { list.splice(at, 1); }, into(list, at, item) { list.splice(at, 0, item); } };
+const doors = {
+  out(list, at) {
+    list.splice(at, 1);
+  },
+  into(list, at, item) {
+    list.splice(at, 0, item);
+  },
+};
 const go = (door, ...rest) => doors[door](...rest);
 const list = [];
 for (let n = 0; n < 12; n++) list.push({ n });
-Bun.gc(true); Bun.gc(true);
+Bun.gc(true);
+Bun.gc(true);
 let sum = 0;
 for (let turn = 0; turn < 400; turn++) {
   go(INTO, list, turn % 12, { n: 1000 + turn, held: ["kept " + turn] });

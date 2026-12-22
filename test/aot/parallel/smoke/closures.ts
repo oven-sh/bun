@@ -21,4 +21,9 @@ console.log(callbacks.map(callback => callback()));
 function compose<A, B, C>(f: (a: A) => B, g: (b: B) => C): (a: A) => C {
   return a => g(f(a));
 }
-console.log(compose((n: number) => n + 1, n => String(n) + "!")(41));
+console.log(
+  compose(
+    (n: number) => n + 1,
+    n => String(n) + "!",
+  )(41),
+);

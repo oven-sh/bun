@@ -1,1 +1,2 @@
-import { paint } from "./t.mjs"; export const seen = paint();
+import { paint } from "./t.mjs";
+export const seen = paint();

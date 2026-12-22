@@ -1,11 +1,29 @@
 // STATISTIC: OwnKeyWalksExpanded >= 1
-interface Given { z: number; y: number }
-interface Options { a: number; b: number }
-function born(z: number, y: number): Given { return { z, y }; }
+interface Given {
+  z: number;
+  y: number;
+}
+interface Options {
+  a: number;
+  b: number;
+}
+function born(z: number, y: number): Given {
+  return { z, y };
+}
 const shelf: Options[] = [];
-function create(a: number, b: number): Options { const options: Options = { a, b }; shelf.push(options); return options; }
+function create(a: number, b: number): Options {
+  const options: Options = { a, b };
+  shelf.push(options);
+  return options;
+}
 const tricky: any = { y: 2, w: 0 };
-Object.defineProperty(tricky, "z", { get() { shelf[shelf.length - 1]!.a = 10; return 3; }, enumerable: true });
+Object.defineProperty(tricky, "z", {
+  get() {
+    shelf[shelf.length - 1]!.a = 10;
+    return 3;
+  },
+  enumerable: true,
+});
 function total(rows: Given[], start: number): number {
   let sum = 0;
   for (let i = 0; i < rows.length; i++) {

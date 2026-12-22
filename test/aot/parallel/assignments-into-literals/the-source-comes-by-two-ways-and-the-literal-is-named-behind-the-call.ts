@@ -10,5 +10,8 @@ function settle(verbose: boolean, depth: number): Options {
   return options;
 }
 let sum = 0;
-for (let i = 0; i < 2000; i++) { const o = settle((i & 1) === 0, i & 7); sum += o.depth + (o.level ?? 0) + (o.quiet ? 1 : 0); }
+for (let i = 0; i < 2000; i++) {
+  const o = settle((i & 1) === 0, i & 7);
+  sum += o.depth + (o.level ?? 0) + (o.quiet ? 1 : 0);
+}
 console.log(sum, JSON.stringify(settle(true, 1)), JSON.stringify(settle(false, 3)));

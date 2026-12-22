@@ -3,7 +3,10 @@ function tidy(list) {
   const copy = [...list];
   const result = { values: copy, changed: 0 };
   for (let i = 0; i < copy.length; i++) {
-    if (copy[i] < 0) { result.values[i] = Math.abs(copy[i]); result.changed++; }
+    if (copy[i] < 0) {
+      result.values[i] = Math.abs(copy[i]);
+      result.changed++;
+    }
   }
   return result;
 }

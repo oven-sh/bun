@@ -39,7 +39,11 @@ function rejects(i) {
   return info.distance;
 }
 console.log(run(9, true), run(9, false), run(3, true));
-console.log(seen.length, seen.map(info => info.distance + ":" + info.hit + ":" + (info.shape && info.shape.i)).join(), new Set(seen).size);
+console.log(
+  seen.length,
+  seen.map(info => info.distance + ":" + info.hit + ":" + (info.shape && info.shape.i)).join(),
+  new Set(seen).size,
+);
 for (let i = 0; i < 6; i++) {
   try {
     console.log(rejects(i));

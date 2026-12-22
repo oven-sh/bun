@@ -1,2 +1,4 @@
-import { test } from 'bun:test';
-test('a', async () => { globalThis.held = require('./e.mjs'); });
+import { test } from "bun:test";
+test("a", async () => {
+  globalThis.held = require("./e.mjs");
+});

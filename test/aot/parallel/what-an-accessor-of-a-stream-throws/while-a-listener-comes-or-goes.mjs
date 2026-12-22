@@ -22,9 +22,24 @@ const deeds = [
 ];
 const kinds = [
   ["Readable", () => new Readable({ read() {} })],
-  ["Duplex", () => new Duplex({ read() {}, write(chunk, encoding, done) { done(); } })],
+  [
+    "Duplex",
+    () =>
+      new Duplex({
+        read() {},
+        write(chunk, encoding, done) {
+          done();
+        },
+      }),
+  ],
   ["PassThrough", () => new PassThrough()],
-  ["an heir", () => new (class extends Readable { _read() {} })()],
+  [
+    "an heir",
+    () =>
+      new (class extends Readable {
+        _read() {}
+      })(),
+  ],
 ];
 for (const [kind, make] of kinds) {
   for (const [title, name, deed] of deeds) {
@@ -51,7 +66,11 @@ for (const [kind, make] of kinds) {
         said = "threw " + error.name;
       }
       Object.defineProperty(stream, "_readableState", { value: state, writable: true, configurable: true });
-      lines.push([kind, title, how, said, "listeners " + stream.listenerCount(name), "flowing " + stream.readableFlowing].join(" | "));
+      lines.push(
+        [kind, title, how, said, "listeners " + stream.listenerCount(name), "flowing " + stream.readableFlowing].join(
+          " | ",
+        ),
+      );
     }
   }
 }

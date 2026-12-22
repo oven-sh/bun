@@ -7,9 +7,13 @@ function run(measure, box) {
 }
 const first = { last: undefined, tag: 1 };
 const second = { last: undefined, tag: 2 };
-let total = 0, missed = 0;
+let total = 0,
+  missed = 0;
 for (let turn = 0; turn < 300; turn++) {
-  try { total += run(turn % 50 === 49 ? undefined : Math.max, turn & 1 ? first : second); }
-  catch (error) { missed += error.name === "TypeError" ? 1 : 100; }
+  try {
+    total += run(turn % 50 === 49 ? undefined : Math.max, turn & 1 ? first : second);
+  } catch (error) {
+    missed += error.name === "TypeError" ? 1 : 100;
+  }
 }
 console.log(total, missed, first.last === Math.max, second.last === Math.max);

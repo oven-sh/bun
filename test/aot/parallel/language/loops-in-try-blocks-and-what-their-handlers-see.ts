@@ -137,12 +137,47 @@ function viewShrinksOnTheWay(): string {
 }
 
 for (let round = 0; round < 3; round++) {
-  lines.push("sum " + sumInTry(floats) + " " + sumInTry(new Float64Array(0)) + " " + sumWithFinally(bytes) + " " + closed);
-  lines.push(throwsAt(list, 40) + " | " + throwsAt(list, 0) + " | " + throwsAt(list, 126) + " | " + throwsAt(list, 1) + " | " + closed);
-  lines.push(readsOfNothing([[1], [1, 2], null, [3]]) + " | " + readsOfNothing([[1], [1, 2]]) + " | " + readsOfNothing([null]));
-  lines.push("returns " + returnsFromTheLoop(floats, 5) + " " + returnsFromTheLoop(floats, 63) + " " + returnsFromTheLoop(floats, 0.5) + " " + closed);
-  lines.push(digits("73912") + " | " + digits("73x12") + " | " + digits("") + " | " + digits("x") + " | " + digits("12".repeat(40) + "-"));
-  lines.push("makes " + makesThenWalks(10) + " " + makesThenWalks(0) + " " + makesThenWalks(-1) + " " + makesThenWalks(1.5));
+  lines.push(
+    "sum " + sumInTry(floats) + " " + sumInTry(new Float64Array(0)) + " " + sumWithFinally(bytes) + " " + closed,
+  );
+  lines.push(
+    throwsAt(list, 40) +
+      " | " +
+      throwsAt(list, 0) +
+      " | " +
+      throwsAt(list, 126) +
+      " | " +
+      throwsAt(list, 1) +
+      " | " +
+      closed,
+  );
+  lines.push(
+    readsOfNothing([[1], [1, 2], null, [3]]) + " | " + readsOfNothing([[1], [1, 2]]) + " | " + readsOfNothing([null]),
+  );
+  lines.push(
+    "returns " +
+      returnsFromTheLoop(floats, 5) +
+      " " +
+      returnsFromTheLoop(floats, 63) +
+      " " +
+      returnsFromTheLoop(floats, 0.5) +
+      " " +
+      closed,
+  );
+  lines.push(
+    digits("73912") +
+      " | " +
+      digits("73x12") +
+      " | " +
+      digits("") +
+      " | " +
+      digits("x") +
+      " | " +
+      digits("12".repeat(40) + "-"),
+  );
+  lines.push(
+    "makes " + makesThenWalks(10) + " " + makesThenWalks(0) + " " + makesThenWalks(-1) + " " + makesThenWalks(1.5),
+  );
   lines.push(innerOfTwo(list, 4) + " " + innerOfTwo(list, 6) + " " + innerOfTwo(list, 5));
   lines.push(tryInTheLoop([[1], null, [1, 2, 3], null]) + " | " + viewShrinksOnTheWay());
 }

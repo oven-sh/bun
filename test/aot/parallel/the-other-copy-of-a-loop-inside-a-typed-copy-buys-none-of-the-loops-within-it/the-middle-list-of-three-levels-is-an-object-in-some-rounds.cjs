@@ -3,7 +3,9 @@
 // Where the middle loop's list is no list, the nest runs in the middle loop's other copy: the innermost loop there is bought as everywhere: without that the round took three times as long.
 const numbers = [];
 for (let place = 0; place < 24; place++) numbers.push(place + 0.5);
-const written = JSON.stringify(numbers), usual = JSON.parse(written), odd = JSON.parse(JSON.stringify(Object.assign({}, numbers)));
+const written = JSON.stringify(numbers),
+  usual = JSON.parse(written),
+  odd = JSON.parse(JSON.stringify(Object.assign({}, numbers)));
 const outer = JSON.parse(written);
 let middle = usual;
 const inner = JSON.parse(written);

@@ -1,7 +1,11 @@
 // A matrix of a class with fields, filled, transposed and summed
 class Matrix {
   readonly rows: number[][] = [];
-  constructor(public height: number, public width: number, start: number) {
+  constructor(
+    public height: number,
+    public width: number,
+    start: number,
+  ) {
     for (let y = 0; y < height; y++) {
       const row: number[] = [];
       for (let x = 0; x < width; x++) row.push(start + y * width + x);

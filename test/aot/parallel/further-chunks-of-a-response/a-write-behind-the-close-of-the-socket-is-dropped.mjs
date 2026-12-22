@@ -8,7 +8,12 @@ const server = http.createServer((req, res) => {
   log.push(`${requests}: ${res.write("first")}`);
   if (requests < 3) return void res.end();
   req.socket.destroy();
-  log.push(res.write("second"), res.write("third", "no-such-encoding"), res.write(""), res.write(Buffer.from("fourth")));
+  log.push(
+    res.write("second"),
+    res.write("third", "no-such-encoding"),
+    res.write(""),
+    res.write(Buffer.from("fourth")),
+  );
   log.push(res.writableLength, res.finished, res.destroyed);
   res.end();
   log.push(res.finished);
@@ -17,7 +22,7 @@ server.listen(0, "127.0.0.1", () => {
   const client = net.connect(server.address().port, "127.0.0.1");
   const ask = () => client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     if (String(bytes).endsWith("0\r\n\r\n")) ask();
   });
   client.on("close", () => {

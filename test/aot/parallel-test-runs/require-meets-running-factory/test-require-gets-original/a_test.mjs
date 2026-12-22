@@ -22,6 +22,10 @@ test("r0", async () => {
     console.log("SAID the test requires and it threw " + error.name);
   }
   helper.open();
-  const name = load => load.then(module => module.name, error => "threw " + error.name);
+  const name = load =>
+    load.then(
+      module => module.name,
+      error => "threw " + error.name,
+    );
   console.log("SAID r0", await name(first), "|", await name(second), "|", globalThis.bodies ?? "none");
 }, 5000);

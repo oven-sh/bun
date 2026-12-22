@@ -10,7 +10,10 @@ function shiftRegister(seed: number, steps: number): number {
   return sum;
 }
 function machine(memory: Uint8Array, steps: number): string {
-  let pc = 0, sp = 255, a = 0, carry = 0;
+  let pc = 0,
+    sp = 255,
+    a = 0,
+    carry = 0;
   for (let i = 0; i < steps; i++) {
     const op = memory[pc];
     pc = (pc + 1) & 0xffff;
@@ -31,7 +34,8 @@ function machine(memory: Uint8Array, steps: number): string {
 }
 function ring(values: number[], steps: number): number {
   const buffer = new Float64Array(64);
-  let at = 0, total = 0;
+  let at = 0,
+    total = 0;
   for (let i = 0; i < steps; i++) {
     total += values[i % values.length] - buffer[at];
     buffer[at] = values[i % values.length];
@@ -40,7 +44,8 @@ function ring(values: number[], steps: number): number {
   return total;
 }
 function remainders(start: number, steps: number): string {
-  let at = start, low = 0;
+  let at = start,
+    low = 0;
   for (let i = 0; i < steps; i++) {
     at = (at * 3 - 100) % 7;
     if (at < low) low = at;
@@ -66,19 +71,21 @@ function sometimesText(steps: number, text: number): unknown {
   return at;
 }
 function nested(rows: number, columns: number): number {
-  let state = 1, seen = 0;
+  let state = 1,
+    seen = 0;
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < columns; x++) {
       state = (state * 5 + y) & 1023;
       if (state === 512) continue;
-      seen = (seen << 1 | state >>> 9) & 0x7fffffff;
+      seen = ((seen << 1) | (state >>> 9)) & 0x7fffffff;
     }
     state = (state >>> 1) | 256;
   }
   return state * 4096 + (seen & 4095);
 }
 function caught(steps: number): string {
-  let at = 0, faults = 0;
+  let at = 0,
+    faults = 0;
   for (let i = 0; i < steps; i++) {
     try {
       at = (at + 17) & 127;
@@ -107,4 +114,8 @@ console.log(sometimesWide(20, 19), sometimesWide(20, 7), sometimesWide(20, 30));
 console.log(sometimesText(20, 19), sometimesText(20, 18), sometimesText(20, 4), sometimesText(20, 30));
 console.log(nested(40, 33), caught(1000));
 const steps = stepped(6);
-console.log([steps.next(), steps.next(), steps.next(70000), steps.next("9" as any), steps.next(), steps.next(-1)].map(step => step.value).join());
+console.log(
+  [steps.next(), steps.next(), steps.next(70000), steps.next("9" as any), steps.next(), steps.next(-1)]
+    .map(step => step.value)
+    .join(),
+);

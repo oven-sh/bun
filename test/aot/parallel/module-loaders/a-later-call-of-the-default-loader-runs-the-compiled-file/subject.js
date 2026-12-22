@@ -1,1 +1,2 @@
-console.log("subject runs"); module.exports = { value: 41 };
+console.log("subject runs");
+module.exports = { value: 41 };

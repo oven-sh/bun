@@ -1,25 +1,143 @@
 // If the result of an operator were a number as soon as its operands held numbers, the bigint that comes later would be added, negated, counted, masked and shifted as a double. A bigint beside a number throws.
 // Under: --aot-testing=ForceStraightCompilation: the closed ways give the same answers
-globalThis.report = value => { console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value)); };
-function toldSum(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldProduct(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldNegation(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldNext(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldBefore(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldBits(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldFlipped(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldShifted(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function toldNumeric(n) { report(typeof n); report("" + n); report("" + n * n); report("" + -n); report(n === n); report(n > 5); let m = n; m++; report("" + m); }
-function add(a, b) { toldSum(a + b); }
-function times(a, b) { toldProduct(a * b); }
-function minus(a) { toldNegation(-a); }
-function next(a) { a++; toldNext(a); }
-function before(a) { let was = a--; toldBefore(was); }
-function bits(a, b) { toldBits((a | b) ^ (a & b)); }
-function flip(a) { toldFlipped(~a); }
-function shift(a, b) { toldShifted(a << b); }
-function numeric(a) { toldNumeric(+a); }
-function tried(f, a, b) { try { f(a, b); } catch (error) { report("threw"); } }
+globalThis.report = value => {
+  console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value));
+};
+function toldSum(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldProduct(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldNegation(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldNext(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldBefore(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldBits(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldFlipped(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldShifted(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function toldNumeric(n) {
+  report(typeof n);
+  report("" + n);
+  report("" + n * n);
+  report("" + -n);
+  report(n === n);
+  report(n > 5);
+  let m = n;
+  m++;
+  report("" + m);
+}
+function add(a, b) {
+  toldSum(a + b);
+}
+function times(a, b) {
+  toldProduct(a * b);
+}
+function minus(a) {
+  toldNegation(-a);
+}
+function next(a) {
+  a++;
+  toldNext(a);
+}
+function before(a) {
+  let was = a--;
+  toldBefore(was);
+}
+function bits(a, b) {
+  toldBits((a | b) ^ (a & b));
+}
+function flip(a) {
+  toldFlipped(~a);
+}
+function shift(a, b) {
+  toldShifted(a << b);
+}
+function numeric(a) {
+  toldNumeric(+a);
+}
+function tried(f, a, b) {
+  try {
+    f(a, b);
+  } catch (error) {
+    report("threw");
+  }
+}
 tried(add, 1, 2);
 tried(times, 3, 4);
 tried(minus, 5);

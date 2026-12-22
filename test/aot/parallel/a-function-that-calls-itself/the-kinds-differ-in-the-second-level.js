@@ -5,7 +5,9 @@ function mix(v) {
   if (typeof v === "string") return v.length > 5 ? v : mix(v + v.length);
   return v < 1 ? mix("x") : mix(v - 1) + v;
 }
-function work(n) { return mix(n); }
+function work(n) {
+  return mix(n);
+}
 function model(n) {
   const held = { ["t" + far]: "x" };
   while (held["t" + far].length <= 5) held["t" + far] += held["t" + far].length;

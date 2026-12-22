@@ -13,4 +13,8 @@ const server = Bun.serve({
     return new Response(String(length));
   },
 });
-Bun.spawnSync(["bash", "-c", `exec 3<>/dev/tcp/127.0.0.1/${server.port}; printf 'POST /made-up HTTP/1.1\\r\\nHost: made.up\\r\\nContent-Length: 7\\r\\n\\r\\nmade up' >&3`]);
+Bun.spawnSync([
+  "bash",
+  "-c",
+  `exec 3<>/dev/tcp/127.0.0.1/${server.port}; printf 'POST /made-up HTTP/1.1\\r\\nHost: made.up\\r\\nContent-Length: 7\\r\\n\\r\\nmade up' >&3`,
+]);

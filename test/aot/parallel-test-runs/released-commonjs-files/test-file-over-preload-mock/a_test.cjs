@@ -4,7 +4,7 @@ const run = globalThis.files;
 mock.module("./gauge.cjs", () => ({ word: "test", default: { word: "test" } }));
 test("t", async () => {
   const said = [require("./gauge.cjs").word];
-  
+
   said.push(require("./gauge.cjs").word);
   vi.doUnmock("./gauge.cjs");
   said.push(require("./gauge.cjs").word);

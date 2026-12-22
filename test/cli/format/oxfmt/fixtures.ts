@@ -40,7 +40,9 @@ export function parse(text: string) {
   const outputs = new Map<string, string>();
   const title = "==================== Output ====================\n";
   const start = text.lastIndexOf(title);
-  const body = text.slice(start < 0 ? 0 : start + title.length).replace(/===================== End =====================\n$/, "");
+  const body = text
+    .slice(start < 0 ? 0 : start + title.length)
+    .replace(/===================== End =====================\n$/, "");
   const headers = [...body.matchAll(/^(-+)\n(\{.*\})\n\1\n/gm)];
   headers.forEach((match, i) => {
     const end = i + 1 < headers.length ? headers[i + 1].index : body.length;

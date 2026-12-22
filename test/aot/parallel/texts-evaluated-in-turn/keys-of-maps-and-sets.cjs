@@ -1,6 +1,13 @@
 // Maps and Sets of every size by numbers, objects, strings and other keys: filled, stored again, read, asked, emptied and walked by evaluated text, with compiled functions in between.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-const program = { collect: () => globalThis.Bun?.gc?.(true), put: (m, k, v) => m.set(k, v), add: (s, k) => s.add(k), get: (m, k) => m.get(k), drop: (m, k) => m.delete(k), objects: Array.from({ length: 700 }, (_, i) => i % 3 ? { i } : i % 2 ? [i] : () => i) };
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  put: (m, k, v) => m.set(k, v),
+  add: (s, k) => s.add(k),
+  get: (m, k) => m.get(k),
+  drop: (m, k) => m.delete(k),
+  objects: Array.from({ length: 700 }, (_, i) => (i % 3 ? { i } : i % 2 ? [i] : () => i)),
+};
 const text = `
 const lines = [], objects = program.objects, symbols = [Symbol("a"), Symbol.iterator, Symbol.for("c")], big = [10n, 2n ** 70n, -1n];
 const show = v => Object.is(v, -0) ? "-0" : Array.isArray(v) ? "[" + v.map(show).join() + "]" : typeof v === "string" ? JSON.stringify(v) : typeof v === "bigint" ? v + "n" : typeof v === "object" && v ? "{" + Object.keys(v).join() + "}" : typeof v === "function" ? "f" + v() : String(v);

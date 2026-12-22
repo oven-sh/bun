@@ -16,7 +16,11 @@ function hexOf(bytes: Uint8Array) {
 }
 function prototypeOf(value: object) {
   const prototype = Object.getPrototypeOf(value);
-  return prototype === Buffer.prototype ? "Buffer.prototype" : prototype === Uint8Array.prototype ? "Uint8Array.prototype" : "another prototype";
+  return prototype === Buffer.prototype
+    ? "Buffer.prototype"
+    : prototype === Uint8Array.prototype
+      ? "Uint8Array.prototype"
+      : "another prototype";
 }
 function describe(bytes: Uint8Array) {
   return [
@@ -39,7 +43,11 @@ function show(label: string, make: () => Uint8Array) {
     const second = make();
     for (let index = 0; index < first.length; index++) first[index] ^= 0xa5;
     const third = make();
-    const areIndependent = first !== second && first.buffer !== second.buffer && describe(second) === described && describe(third) === described;
+    const areIndependent =
+      first !== second &&
+      first.buffer !== second.buffer &&
+      describe(second) === described &&
+      describe(third) === described;
     console.log(label, "|", described, "|", areIndependent ? "independent" : "SHARED");
   } catch (error: any) {
     console.log(label, "| throws", error.name, "|", error.code, "|", error.message);
@@ -82,12 +90,14 @@ show("a const string", () => Buffer.from(constString));
 show("a const string and a const encoding", () => Buffer.from(constString, constEncoding));
 show("a const made of a concatenation", () => Buffer.from(constHex, "hex"));
 show("a concatenation in the call", () => Buffer.from("con" + "cat" + "enated"));
-show("a concatenation of a const and a literal", () => Buffer.from(constString + " and more", ("utf" + "8") as BufferEncoding));
+show("a concatenation of a const and a literal", () =>
+  Buffer.from(constString + " and more", ("utf" + "8") as BufferEncoding),
+);
 show("a concatenation with a number", () => Buffer.from("n" + 1 + 2.5 + true + null));
 show("a template without substitutions", () => Buffer.from(`a template \xe9`));
 show("a template of constants", () => Buffer.from(`${constString}/${1 + 1}`));
 show("a conditional on a constant", () => Buffer.from(true ? "taken" : "not taken"));
-show("a parenthesized literal with a cast", () => Buffer.from(("cast" as string), "latin1" as BufferEncoding));
+show("a parenthesized literal with a cast", () => Buffer.from("cast" as string, "latin1" as BufferEncoding));
 show("a method of a literal", () => Buffer.from("upper".toUpperCase()));
 show("a repeated literal", () => Buffer.from("ab".repeat(3), "utf16le"));
 show("String.fromCharCode of constants", () => Buffer.from(String.fromCharCode(0xd83d, 0x61)));
@@ -174,4 +184,10 @@ class Example {
     return Buffer.from("a method", "ascii");
   }
 }
-console.log("in a class |", hexOf(Example.bytes), hexOf(new Example().field), hexOf(new Example().method()), new Example().field !== new Example().field);
+console.log(
+  "in a class |",
+  hexOf(Example.bytes),
+  hexOf(new Example().field),
+  hexOf(new Example().method()),
+  new Example().field !== new Example().field,
+);

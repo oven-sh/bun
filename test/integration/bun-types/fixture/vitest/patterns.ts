@@ -1,4 +1,13 @@
-import type { ExpectStatic, Mock, Mocked, MockedClass, MockedFunction, MockedObject, MockInstance, TestContext } from "vitest";
+import type {
+  ExpectStatic,
+  Mock,
+  Mocked,
+  MockedClass,
+  MockedFunction,
+  MockedObject,
+  MockInstance,
+  TestContext,
+} from "vitest";
 import { afterEach, beforeAll, beforeEach, describe, expect, expectTypeOf, it, test, vi } from "vitest";
 import * as math from "./math";
 
@@ -167,10 +176,12 @@ describe("vi.fn", () => {
   expectTypeOf(promised()).toEqualTypeOf<Promise<void>>();
   const chained = vi.fn<(n: number) => string>().mockReturnValueOnce("a").mockReturnValueOnce("b").mockReturnValue("c");
   expectTypeOf(chained(1)).toBeString();
-  const withImplementation: Mock<() => number> = vi.fn(() => 1).withImplementation(
-    () => 2,
-    () => {},
-  );
+  const withImplementation: Mock<() => number> = vi
+    .fn(() => 1)
+    .withImplementation(
+      () => 2,
+      () => {},
+    );
   void withImplementation;
   // @ts-expect-error
   vi.fn<(n: number) => string>().mockReturnValue(1);
@@ -197,7 +208,12 @@ describe("vi.spyOn", () => {
   vi.spyOn(Storage.prototype, "setItem");
   vi.spyOn(document, "querySelector").mockReturnValue(null);
   vi.spyOn({ Account }, "Account").mockImplementation(function () {});
-  const optional: Client = { get: async () => ({ status: 1, body: "" }), post: async () => {}, retries: 0, nested: { close() {} } };
+  const optional: Client = {
+    get: async () => ({ status: 1, body: "" }),
+    post: async () => {},
+    retries: 0,
+    nested: { close() {} },
+  };
   vi.spyOn(optional, "onError").mockImplementation(error => void error.message);
   expectTypeOf(vi.spyOn(account, "statement")).toEqualTypeOf<Mock<() => Promise<string[]>>>();
   // @ts-expect-error

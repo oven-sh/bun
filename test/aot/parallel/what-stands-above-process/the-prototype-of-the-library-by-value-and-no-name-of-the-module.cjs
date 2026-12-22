@@ -3,5 +3,13 @@ process.stdout.write("start\n");
 const found = Object.getPrototypeOf(Object.getPrototypeOf(process));
 const emitter = new found.constructor();
 let heard = "";
-emitter.once("madeUp", text => { heard += text; });
-console.log(emitter.emit("madeUp", "one"), emitter.emit("madeUp", "two"), heard, found.constructor.name, typeof found.constructor.once);
+emitter.once("madeUp", text => {
+  heard += text;
+});
+console.log(
+  emitter.emit("madeUp", "one"),
+  emitter.emit("madeUp", "two"),
+  heard,
+  found.constructor.name,
+  typeof found.constructor.once,
+);

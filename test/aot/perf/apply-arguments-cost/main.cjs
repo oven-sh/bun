@@ -7,8 +7,18 @@ function keepsMapped() {
   return arguments;
 }
 const mapped = [keepsMapped(1, 2, 3), keepsMapped(4, 5, 6), keepsMapped(7, 8, 9), keepsMapped(10, 11, 12)];
-const alike = [{ length: 3, 0: 1, 1: 2, 2: 3 }, { length: 3, 0: 4, 1: 5, 2: 6 }, { length: 3, 0: 7, 1: 8, 2: 9 }, { length: 3, 0: 10, 1: 11, 2: 12 }];
-const arrays = [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]];
+const alike = [
+  { length: 3, 0: 1, 1: 2, 2: 3 },
+  { length: 3, 0: 4, 1: 5, 2: 6 },
+  { length: 3, 0: 7, 1: 8, 2: 9 },
+  { length: 3, 0: 10, 1: 11, 2: 12 },
+];
+const arrays = [
+  [1, 2, 3],
+  [4, 5, 6],
+  [7, 8, 9],
+  [10, 11, 12],
+];
 const loops = {
   arrays(n) {
     let sum = 0;
@@ -60,7 +70,15 @@ function fewer(a, b, c) {
   return String(bound.apply(null, arguments));
 }
 function constructs() {
-  return JSON.stringify(Reflect.construct(function (a, b) { this.a = a; this.b = b; }.bind(null), arguments));
+  return JSON.stringify(
+    Reflect.construct(
+      function (a, b) {
+        this.a = a;
+        this.b = b;
+      }.bind(null),
+      arguments,
+    ),
+  );
 }
 
 const which = process.argv[2] ?? "";

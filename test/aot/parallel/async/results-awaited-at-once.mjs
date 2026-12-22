@@ -107,9 +107,26 @@ class Service extends Base {
   }
 }
 const service = new Service();
-const methods = Object.getOwnPropertyNames(Service.prototype).filter(name => name !== "constructor" && name !== "getter");
-const receivers = [service, new Proxy(service, { get: (target, key) => { const value = Reflect.get(target, key, target); return typeof value === "function" ? value.bind(target) : value; } })];
-const functions = [async n => n, async n => (await null, -n), n => n, Service.prototype.never, Service.prototype.throwsAtOnce, Promise.resolve.bind(Promise)];
+const methods = Object.getOwnPropertyNames(Service.prototype).filter(
+  name => name !== "constructor" && name !== "getter",
+);
+const receivers = [
+  service,
+  new Proxy(service, {
+    get: (target, key) => {
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }),
+];
+const functions = [
+  async n => n,
+  async n => (await null, -n),
+  n => n,
+  Service.prototype.never,
+  Service.prototype.throwsAtOnce,
+  Promise.resolve.bind(Promise),
+];
 
 async function ticks(name, count) {
   for (let tick = 0; tick < count; tick++) {
@@ -199,7 +216,9 @@ for (const waiting of [0, 15, 16, 17, 40]) {
     }
     crowd(waiting);
     log(show(await usesResult(receiver, 3)));
-    await Promise.allSettled([failures(receiver, 0), failures(receiver, 1)]).then(all => log(all.map(one => one.reason?.message)));
+    await Promise.allSettled([failures(receiver, 0), failures(receiver, 1)]).then(all =>
+      log(all.map(one => one.reason?.message)),
+    );
     log(await storage.run("inside", () => awaitsMethod(receiver, "context")));
     log(await inLoops(functions, 5));
     for await (const step of steps(receiver)) log(show(step));
@@ -209,7 +228,8 @@ for (const waiting of [0, 15, 16, 17, 40]) {
 const many = [];
 for (let k = 0; k < 2000; k++) many.push(awaitsMethod(service, methods[k % methods.length], k & 3));
 const kept = [];
-for (const one of await Promise.allSettled(many)) kept.push(one.status === "fulfilled" ? show(one.value) : one.reason.message);
+for (const one of await Promise.allSettled(many))
+  kept.push(one.status === "fulfilled" ? show(one.value) : one.reason.message);
 log(kept.filter((text, k) => k < 60 || k % 97 === 0).join("; "));
 await new Promise(resolve => setImmediate(resolve));
 console.log(out.join("\n"));

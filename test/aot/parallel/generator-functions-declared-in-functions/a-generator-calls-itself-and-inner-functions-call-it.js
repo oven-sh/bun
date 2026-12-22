@@ -8,7 +8,8 @@ function f() {
       yield* count(k - 1);
     }
   }
-  const a = () => count(n), b = () => count(1);
+  const a = () => count(n),
+    b = () => count(1);
   return [...a()].join() + " " + String(Object.getPrototypeOf(a()) === Object.getPrototypeOf(b()));
 }
 console.log(f());

@@ -4,5 +4,9 @@ function take(buffer) {
   return typeof a + " " + a + "," + b + "," + c;
 }
 for (let i = 0; i < 3; i++) {
-  try { console.log(take(new ArrayBuffer(Int8Array.BYTES_PER_ELEMENT))); } catch (e) { console.log(e.constructor.name); }
+  try {
+    console.log(take(new ArrayBuffer(Int8Array.BYTES_PER_ELEMENT)));
+  } catch (e) {
+    console.log(e.constructor.name);
+  }
 }

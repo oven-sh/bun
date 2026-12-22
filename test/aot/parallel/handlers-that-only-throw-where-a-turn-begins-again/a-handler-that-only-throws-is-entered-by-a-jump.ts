@@ -1,11 +1,34 @@
 const unseen = (0, eval)("(x) => x");
-class Box { v: number; constructor(v: number) { this.v = v; } }
-class Item { box: Box | null; constructor(box: Box | null) { this.box = box; } }
-class Scale { by: number; constructor(by: number) { this.by = by; } }
+class Box {
+  v: number;
+  constructor(v: number) {
+    this.v = v;
+  }
+}
+class Item {
+  box: Box | null;
+  constructor(box: Box | null) {
+    this.box = box;
+  }
+}
+class Scale {
+  by: number;
+  constructor(by: number) {
+    this.by = by;
+  }
+}
 function pick(item: Item, floor: number): number {
   let got = 0;
-  try { got = item.box!.v; } catch (e) { return e ? -1 : -2; }
-  try { if (got < floor) throw 1; } catch { throw "below the floor"; }
+  try {
+    got = item.box!.v;
+  } catch (e) {
+    return e ? -1 : -2;
+  }
+  try {
+    if (got < floor) throw 1;
+  } catch {
+    throw "below the floor";
+  }
   return got;
 }
 const scales: Scale[] = [new Scale(2)];
@@ -16,6 +39,11 @@ function total(full: Item, empty: Item, n: number, floor: number): number {
   for (let i = 0; i < n; i++) sum += scale.by + pick(i % 7 === 3 ? empty : full, floor);
   return sum;
 }
-const full = new Item(new Box(10)), empty = new Item(null);
+const full = new Item(new Box(10)),
+  empty = new Item(null);
 console.log(total(full, empty, 300, 0));
-try { console.log(total(full, empty, 300, 50)); } catch (e) { console.log(String(e)); }
+try {
+  console.log(total(full, empty, 300, 50));
+} catch (e) {
+  console.log(String(e));
+}

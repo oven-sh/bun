@@ -2,7 +2,22 @@
 // names, objects that are the only one of their shape, prototypes that change in the middle, deleted and redefined names, and constructors whose prototype changes.
 const { edenGC, fullGC } = require("bun:jsc");
 const lines = [];
-globalThis.log = (...values) => void lines.push(values.map(value => (Object.is(value, -0) ? "-0" : typeof value === "bigint" ? `${value}n` : typeof value === "symbol" ? value.toString() : typeof value === "function" ? "function" : JSON.stringify(value) ?? String(value))).join(" "));
+globalThis.log = (...values) =>
+  void lines.push(
+    values
+      .map(value =>
+        Object.is(value, -0)
+          ? "-0"
+          : typeof value === "bigint"
+            ? `${value}n`
+            : typeof value === "symbol"
+              ? value.toString()
+              : typeof value === "function"
+                ? "function"
+                : (JSON.stringify(value) ?? String(value)),
+      )
+      .join(" "),
+  );
 globalThis.collect = () => void fullGC();
 globalThis.collectYoung = () => void edenGC();
 globalThis.compiledObject = () => ({ a: 1, b: "two" });
@@ -25,7 +40,21 @@ const makers = `[
   () => ({ get a() { return "got"; } }), () => Object.freeze({ a: "frozen" }), () => { const o = { a: 1, b: 2 }; delete o.a; return o; }, () => Object.assign([1], { a: "of an array" }), () => Object.assign(function () {}, { a: "of a function" }),
   () => { const o = {}; for (let i = 0; i < 100; i++) o["p" + i] = i; o.a = "of many"; return o; }, () => "text", () => 5, () => compiledObject(), () => new CompiledClass(), () => new Proxy({ a: "proxied" }, {}), () => new Map(),
 ]`;
-for (const change of ["One.prototype.m = () => 'new m'", "Object.defineProperty(One.prototype, 'a', { get() { return 'accessor'; }, configurable: true })", "delete One.prototype.m", "Object.setPrototypeOf(Two.prototype, One.prototype)", "Two.prototype.missing = 'found'", "collect()", "collectYoung()", "for (const o of kept) if (typeof o === 'object') try { delete o.a; } catch {}", "for (const o of kept) if (typeof o === 'object') try { o.missing = 'own'; } catch {}", "for (const o of kept) try { Object.defineProperty(o, 'a', { get() { return 'defined'; }, configurable: true }); } catch {}", "for (const o of kept) try { Object.setPrototypeOf(o, One.prototype); } catch {}", "Function_.prototype = { q: 'other prototype' }", "Function_.prototype = null"])
+for (const change of [
+  "One.prototype.m = () => 'new m'",
+  "Object.defineProperty(One.prototype, 'a', { get() { return 'accessor'; }, configurable: true })",
+  "delete One.prototype.m",
+  "Object.setPrototypeOf(Two.prototype, One.prototype)",
+  "Two.prototype.missing = 'found'",
+  "collect()",
+  "collectYoung()",
+  "for (const o of kept) if (typeof o === 'object') try { delete o.a; } catch {}",
+  "for (const o of kept) if (typeof o === 'object') try { o.missing = 'own'; } catch {}",
+  "for (const o of kept) try { Object.defineProperty(o, 'a', { get() { return 'defined'; }, configurable: true }); } catch {}",
+  "for (const o of kept) try { Object.setPrototypeOf(o, One.prototype); } catch {}",
+  "Function_.prototype = { q: 'other prototype' }",
+  "Function_.prototype = null",
+])
   evaluate(`(function () {
     class One { m() { return "m of one"; } n = 1; } class Two { b = 1; a = "two"; m() { return "m of two"; } } class Heir extends One { own = 1; get n() { return "n"; } }
     function Function_(x) { this.x = x; this.y = 2; } Function_.prototype.q = "q";

@@ -33,7 +33,15 @@ const others: [string, object][] = [
   ["FormData", new FormData()],
 ];
 for (const [name, other] of others) {
-  console.log(name, placeAny(other), (other as any).hostname, (other as any).port, Object.getOwnPropertyNames(other).filter(own => own === "hostname" || own === "port").join());
+  console.log(
+    name,
+    placeAny(other),
+    (other as any).hostname,
+    (other as any).port,
+    Object.getOwnPropertyNames(other)
+      .filter(own => own === "hostname" || own === "port")
+      .join(),
+  );
 }
 const real = new URL("https://real.example/");
 console.log(placeAny(real), real.href);

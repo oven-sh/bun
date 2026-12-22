@@ -1,4 +1,10 @@
-export class HotA { n: number; kind: string; constructor(n: number); value(): number; get twice(): number; }
+export class HotA {
+  n: number;
+  kind: string;
+  constructor(n: number);
+  value(): number;
+  get twice(): number;
+}
 export function sumN(list: any[]): number;
 export function sumValue(list: any[]): number;
 export function sumTwice(list: any[]): number;
@@ -12,7 +18,9 @@ export function newEach(cs: Array<new (x: number) => { value(): number }>, x: nu
 export function makeClosures(f: (x: number) => number): Array<(x: number) => number>;
 export function pingPong(n: number, other: (n: number, back: any) => number): number;
 export function throwAt(n: number, other: (n: number, back: any) => number): number;
-export namespace throwAt { let unwound: number | undefined; }
+export namespace throwAt {
+  let unwound: number | undefined;
+}
 export function catchEvery(n: number, f: (i: number) => unknown): number;
 export const toJSONer: { n: number; toJSON(): unknown };
 export const primitive: any;

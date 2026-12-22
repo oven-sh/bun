@@ -1,8 +1,18 @@
 "use strict";
 const said = [];
-function read(o) { return KEY === undefined ? "early" : o[KEY]; }
-function readLater(o) { return LATER === undefined ? "early" : o[LATER]; }
-function readDeclared(o) { try { return o[DECLARED]; } catch (error) { return error.constructor.name; } }
+function read(o) {
+  return KEY === undefined ? "early" : o[KEY];
+}
+function readLater(o) {
+  return LATER === undefined ? "early" : o[LATER];
+}
+function readDeclared(o) {
+  try {
+    return o[DECLARED];
+  } catch (error) {
+    return error.constructor.name;
+  }
+}
 said.push(read({ a: 1 }));
 var KEY = "a";
 said.push(read({ a: 1 }));

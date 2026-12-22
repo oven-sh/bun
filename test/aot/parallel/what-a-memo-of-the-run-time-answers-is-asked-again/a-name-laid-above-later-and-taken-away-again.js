@@ -5,9 +5,15 @@
 const above = JSON.parse('{"a":1}');
 const made = [];
 for (let i = 0; i < 4; i++) made.push(Object.setPrototypeOf(JSON.parse('{"b":2}'), above));
-function first(x) { return x.late; }
-function second(x) { return x.late; }
-function third(x) { return x.late; }
+function first(x) {
+  return x.late;
+}
+function second(x) {
+  return x.late;
+}
+function third(x) {
+  return x.late;
+}
 let sum = 0;
 for (let i = 0; i < 400; i++) sum += first(made[i & 3]) === undefined ? 1 : 0;
 above.late = 7;

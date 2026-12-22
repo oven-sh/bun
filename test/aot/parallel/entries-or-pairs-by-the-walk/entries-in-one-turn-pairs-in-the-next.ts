@@ -1,6 +1,9 @@
 type Source = { x: number; y: number };
 function byName(o: Source): [string, number][] {
-  return [["x", o.x], ["y", o.y]];
+  return [
+    ["x", o.x],
+    ["y", o.y],
+  ];
 }
 function firstWanted(wanted: number, source: Source): string {
   const listers = [Object.entries, byName];
@@ -15,7 +18,8 @@ function firstWanted(wanted: number, source: Source): string {
   }
   return "none";
 }
-let a = "", b = "";
+let a = "",
+  b = "";
 for (let round = 0; round < 300; round++) {
   a = firstWanted(0, { x: round, y: 2 });
   b = firstWanted(1, { x: round, y: 2 });

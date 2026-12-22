@@ -8,12 +8,35 @@ import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { Random } from "../random";
 
-export const tsconfig = JSON.stringify({ compilerOptions: { target: "esnext", module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, types: [] } });
+export const tsconfig = JSON.stringify({
+  compilerOptions: {
+    target: "esnext",
+    module: "preserve",
+    moduleResolution: "bundler",
+    noEmit: true,
+    strict: true,
+    types: [],
+  },
+});
 
 /** A hole, a form or a use, and the bug it hits. */
 export const filed: Record<string, string> = {};
 
-type Kind = "number" | "string" | "boolean" | "inner" | "function" | "numbers" | "texts" | "enum" | "tuple" | "union" | "shape" | "maybe-inner" | "maybe-number" | "number-or-text";
+type Kind =
+  | "number"
+  | "string"
+  | "boolean"
+  | "inner"
+  | "function"
+  | "numbers"
+  | "texts"
+  | "enum"
+  | "tuple"
+  | "union"
+  | "shape"
+  | "maybe-inner"
+  | "maybe-number"
+  | "number-or-text";
 
 interface Type {
   kind: Kind;
@@ -117,14 +140,22 @@ class Case {
 
   inner(): Type {
     const name = this.name("Inner");
-    this.declare(this.early, "inner", `class ${name} {\n  depth = 1;\n  twice(): number {\n    return this.depth * 2;\n  }\n}`);
+    this.declare(
+      this.early,
+      "inner",
+      `class ${name} {\n  depth = 1;\n  twice(): number {\n    return this.depth * 2;\n  }\n}`,
+    );
     return { kind: "inner", text: name, honest: [`new ${name}()`], check: e => `${e} instanceof ${name}` };
   }
 
   step(): Type {
     const name = this.name("Step");
     this.declare(this.early, "step", `type ${name} = (step: number) => number;`);
-    return { kind: "function", text: name, honest: ["(step: number): number => step + 1", "(step: number): number => step * 2"] };
+    return {
+      kind: "function",
+      text: name,
+      honest: ["(step: number): number => step + 1", "(step: number): number => step * 2"],
+    };
   }
 
   mode(): Type {
@@ -141,7 +172,11 @@ class Case {
 
   figure(): Type {
     const name = this.name("Figure");
-    this.declare(this.early, "figure", `type ${name} = { kind: "circle"; radius: number } | { kind: "square"; side: number };`);
+    this.declare(
+      this.early,
+      "figure",
+      `type ${name} = { kind: "circle"; radius: number } | { kind: "square"; side: number };`,
+    );
     return { kind: "union", text: name, honest: ['{ kind: "circle", radius: 2 }', '{ kind: "square", side: 3 }'] };
   }
 
@@ -152,22 +187,63 @@ class Case {
 
   stranger(): string {
     const name = this.name("Stranger");
-    this.declare(this.early, "stranger", `class ${name} {\n  other = "stranger";\n  total(): string {\n    return "total of a stranger";\n  }\n}`);
+    this.declare(
+      this.early,
+      "stranger",
+      `class ${name} {\n  other = "stranger";\n  total(): string {\n    return "total of a stranger";\n  }\n}`,
+    );
     return name;
   }
 }
 
-const numberType = (isInteger: boolean): Type => ({ kind: "number", text: "number", honest: isInteger ? ["1", "2", "7", "40"] : ["1.5", "2.25", "0.5", "40.75"], check: e => `typeof ${e} === "number"` });
-const stringType: Type = { kind: "string", text: "string", honest: ['"ab"', '"cd"', '"wxyz"'], check: e => `typeof ${e} === "string"` };
-const booleanType: Type = { kind: "boolean", text: "boolean", honest: ["true", "false"], check: e => `typeof ${e} === "boolean"` };
-const numbersType: Type = { kind: "numbers", text: "number[]", honest: ["[1, 2, 3]", "[4, 5]", "[0.5, 6, 7, 8]"], check: e => `Array.isArray(${e})` };
-const textsType: Type = { kind: "texts", text: "string[]", honest: ['["ab", "cd"]', '["x", "y", "z"]'], check: e => `Array.isArray(${e})` };
+const numberType = (isInteger: boolean): Type => ({
+  kind: "number",
+  text: "number",
+  honest: isInteger ? ["1", "2", "7", "40"] : ["1.5", "2.25", "0.5", "40.75"],
+  check: e => `typeof ${e} === "number"`,
+});
+const stringType: Type = {
+  kind: "string",
+  text: "string",
+  honest: ['"ab"', '"cd"', '"wxyz"'],
+  check: e => `typeof ${e} === "string"`,
+};
+const booleanType: Type = {
+  kind: "boolean",
+  text: "boolean",
+  honest: ["true", "false"],
+  check: e => `typeof ${e} === "boolean"`,
+};
+const numbersType: Type = {
+  kind: "numbers",
+  text: "number[]",
+  honest: ["[1, 2, 3]", "[4, 5]", "[0.5, 6, 7, 8]"],
+  check: e => `Array.isArray(${e})`,
+};
+const textsType: Type = {
+  kind: "texts",
+  text: "string[]",
+  honest: ['["ab", "cd"]', '["x", "y", "z"]'],
+  check: e => `Array.isArray(${e})`,
+};
 
 const valuesOf = (c: Case): Value[] => [
   { name: "undefined", text: "undefined", type: "undefined", kinds: ["maybe-number"] },
   { name: "null", text: "null", type: "null", kinds: ["maybe-inner"], isJson: true },
-  { name: "integer", text: "7", type: "number", kinds: ["number", "enum", "maybe-number", "number-or-text"], isJson: true },
-  { name: "fraction", text: "2.5", type: "number", kinds: ["number", "enum", "maybe-number", "number-or-text"], isJson: true },
+  {
+    name: "integer",
+    text: "7",
+    type: "number",
+    kinds: ["number", "enum", "maybe-number", "number-or-text"],
+    isJson: true,
+  },
+  {
+    name: "fraction",
+    text: "2.5",
+    type: "number",
+    kinds: ["number", "enum", "maybe-number", "number-or-text"],
+    isJson: true,
+  },
   { name: "negative-zero", text: "-0", type: "number", kinds: ["number", "enum", "maybe-number", "number-or-text"] },
   { name: "not-a-number", text: "NaN", type: "number", kinds: ["number", "enum", "maybe-number", "number-or-text"] },
   { name: "text", text: '"text"', type: "string", kinds: ["string", "number-or-text"], isJson: true },
@@ -190,27 +266,53 @@ const valuesOf = (c: Case): Value[] => [
   { name: "number-object", text: "Object(3)", kinds: [] },
   { name: "text-object", text: 'Object("ab")', kinds: [] },
   { name: "bare-object", text: "Object.create(null)", kinds: [] },
-  { name: "object-with-value-of", text: `({ valueOf(): number { ${c.conversions()}.push("valueOf"); return 42; } })`, kinds: [] },
-  { name: "object-with-to-string", text: `({ toString(): string { ${c.conversions()}.push("toString"); return "converted"; } })`, kinds: [] },
-  { name: "object-with-to-primitive", text: `({ [Symbol.toPrimitive](hint: string): string | number { ${c.conversions()}.push(hint); return hint === "number" ? 7 : "primitive"; } })`, kinds: [] },
+  {
+    name: "object-with-value-of",
+    text: `({ valueOf(): number { ${c.conversions()}.push("valueOf"); return 42; } })`,
+    kinds: [],
+  },
+  {
+    name: "object-with-to-string",
+    text: `({ toString(): string { ${c.conversions()}.push("toString"); return "converted"; } })`,
+    kinds: [],
+  },
+  {
+    name: "object-with-to-primitive",
+    text: `({ [Symbol.toPrimitive](hint: string): string | number { ${c.conversions()}.push(hint); return hint === "number" ? 7 : "primitive"; } })`,
+    kinds: [],
+  },
 ];
 
 /** Values that are close to an object type but do not satisfy it. */
 function nearValues(c: Case, type: Type): Value[] {
   const shape = type.shape;
   if (!shape) return [];
-  const near: Value[] = [{ name: "members-of-other-kinds", text: `({ ${shape.fields.map(field => `${field.name}: ${field.type.kind === "string" ? "7" : '"other"'}`).join(", ")} })`, kinds: [], isJson: true }];
+  const near: Value[] = [
+    {
+      name: "members-of-other-kinds",
+      text: `({ ${shape.fields.map(field => `${field.name}: ${field.type.kind === "string" ? "7" : '"other"'}`).join(", ")} })`,
+      kinds: [],
+      isJson: true,
+    },
+  ];
   if (shape.base) near.push({ name: "instance-of-the-base", text: shape.base.make, type: shape.base.name, kinds: [] });
   if (shape.base && shape.form === "subclass") {
     c.declare(c.top, "sibling", `class ${c.name("Sibling")} extends ${shape.base.name} {\n  apart = "sibling";\n}`);
-    near.push({ name: "instance-of-a-sibling", text: `new ${c.name("Sibling")}()`, type: c.name("Sibling"), kinds: [] });
+    near.push({
+      name: "instance-of-a-sibling",
+      text: `new ${c.name("Sibling")}()`,
+      type: c.name("Sibling"),
+      kinds: [],
+    });
   }
   return near;
 }
 
 function wrongValue(c: Case, type: Type, accepts: (value: Value) => boolean = () => true): Value {
   const near = nearValues(c, type).filter(accepts);
-  return near.length && c.random.chance(0.4) ? c.random.pick(near) : c.random.pick(valuesOf(c).filter(value => !value.kinds.includes(type.kind) && accepts(value)));
+  return near.length && c.random.chance(0.4)
+    ? c.random.pick(near)
+    : c.random.pick(valuesOf(c).filter(value => !value.kinds.includes(type.kind) && accepts(value)));
 }
 
 /**
@@ -224,7 +326,10 @@ const arrivals: { name: string; fits?: (value: Value) => boolean; from: (text: s
   { name: "out-of-a-native-callback", from: text => `[0].map(() => (${text}))[0]` },
   { name: "out-of-a-promise", from: text => `await Promise.resolve(${text})` },
   { name: "out-of-a-map", from: text => `new Map<string, unknown>([["key", ${text}]]).get("key")` },
-  { name: "out-of-a-computed-member", from: text => `Reflect.get({ first: 0, second: ${text} }, ["first", "second"][table.length - 2])` },
+  {
+    name: "out-of-a-computed-member",
+    from: text => `Reflect.get({ first: 0, second: ${text} }, ["first", "second"][table.length - 2])`,
+  },
 ];
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -252,9 +357,24 @@ function drawField(c: Case, kind: string, taken: Set<string>): Field | undefined
   if (!name) return;
   taken.add(name);
   const unions: Record<string, () => Type> = {
-    "maybe-inner": () => ({ kind: "maybe-inner", text: `${c.inner().text} | null`, honest: c.inner().honest, others: ["null"] }),
-    "maybe-number": () => ({ kind: "maybe-number", text: "number | undefined", honest: ["3", "4.5"], others: ["undefined"] }),
-    "number-or-text": () => ({ kind: "number-or-text", text: "number | string", honest: ["11", "12"], others: ['"thirteen"', '""'] }),
+    "maybe-inner": () => ({
+      kind: "maybe-inner",
+      text: `${c.inner().text} | null`,
+      honest: c.inner().honest,
+      others: ["null"],
+    }),
+    "maybe-number": () => ({
+      kind: "maybe-number",
+      text: "number | undefined",
+      honest: ["3", "4.5"],
+      others: ["undefined"],
+    }),
+    "number-or-text": () => ({
+      kind: "number-or-text",
+      text: "number | string",
+      honest: ["11", "12"],
+      others: ['"thirteen"', '""'],
+    }),
   };
   const type =
     unions[plain]?.() ?? (plain === "number" ? numberType(c.random.chance(0.5)) : plain === "string" ? stringType : plain === "boolean" ? booleanType : plain === "inner" ? c.inner() : plain === "function" ? c.step() : plain === "numbers" ? numbersType : plain === "texts" ? textsType : plain === "enum" ? c.mode() : c.pair()); // prettier-ignore
@@ -263,22 +383,73 @@ function drawField(c: Case, kind: string, taken: Set<string>): Field | undefined
 
 function drawFields(c: Case): Field[] {
   const taken = new Set<string>();
-  const kinds = ["number", "string", ...(c.wantedField ? [c.wantedField] : []), ...c.random.sample(["number", "number", "string", "boolean", "inner", "function", "numbers", "texts", "enum", "tuple", "optional-number", "optional-string", "maybe-inner", "maybe-number", "number-or-text"], c.random.between(0, 4))];
+  const kinds = [
+    "number",
+    "string",
+    ...(c.wantedField ? [c.wantedField] : []),
+    ...c.random.sample(
+      [
+        "number",
+        "number",
+        "string",
+        "boolean",
+        "inner",
+        "function",
+        "numbers",
+        "texts",
+        "enum",
+        "tuple",
+        "optional-number",
+        "optional-string",
+        "maybe-inner",
+        "maybe-number",
+        "number-or-text",
+      ],
+      c.random.between(0, 4),
+    ),
+  ];
   return c.random.shuffled(kinds.flatMap(kind => drawField(c, kind, taken) ?? []));
 }
 
 const isStored = (field: Field) => !field.isOptional && !field.isNeverMade;
 const sumOf = (fields: Field[], object: string) => fields.filter(field => field.type.kind === "number" && !field.isOptional && !field.isGeneric).map(field => `${object}.${field.name}`).join(" + ") || "0"; // prettier-ignore
-const textOf = (fields: Field[], object: string) => [...fields.filter(field => field.type.kind === "string" && !field.isOptional).map(field => `${object}.${field.name}`), '":"', `(${sumOf(fields, object)})`].join(" + ");
-const methodsOf = (fields: Field[], more = "") => [`total(): number {\n    return ${sumOf(fields, "this")};\n  }`, `text(): string {\n    return ${textOf(fields, "this")}${more};\n  }`];
-const needsItsType = (field: Field) => ["function", "enum", "tuple", "maybe-inner", "maybe-number", "number-or-text"].includes(field.type.kind);
+const textOf = (fields: Field[], object: string) =>
+  [
+    ...fields
+      .filter(field => field.type.kind === "string" && !field.isOptional)
+      .map(field => `${object}.${field.name}`),
+    '":"',
+    `(${sumOf(fields, object)})`,
+  ].join(" + ");
+const methodsOf = (fields: Field[], more = "") => [
+  `total(): number {\n    return ${sumOf(fields, "this")};\n  }`,
+  `text(): string {\n    return ${textOf(fields, "this")}${more};\n  }`,
+];
+const needsItsType = (field: Field) =>
+  ["function", "enum", "tuple", "maybe-inner", "maybe-number", "number-or-text"].includes(field.type.kind);
 const declared = (field: Field) => `${field.name}${field.isOptional ? "?" : ""}: ${field.type.text};`;
-const initialized = (field: Field, isExplicit: boolean) => (field.isOptional ? declared(field) : isExplicit || needsItsType(field) ? `${field.name}: ${field.type.text} = ${field.initial};` : `${field.name} = ${field.initial};`);
+const initialized = (field: Field, isExplicit: boolean) =>
+  field.isOptional
+    ? declared(field)
+    : isExplicit || needsItsType(field)
+      ? `${field.name}: ${field.type.text} = ${field.initial};`
+      : `${field.name} = ${field.initial};`;
 const block = (head: string, lines: string[]) => `${head} {\n${lines.map(line => `  ${line}\n`).join("")}}`;
-const literalOf = (fields: Field[], members: string[] = []) => `{ ${[...fields.filter(isStored).map(field => `${field.name}: ${field.initial}`), ...members].join(", ")} }`;
+const literalOf = (fields: Field[], members: string[] = []) =>
+  `{ ${[...fields.filter(isStored).map(field => `${field.name}: ${field.initial}`), ...members].join(", ")} }`;
 const inOneLine = (text: string) => text.replace(/\s*\n\s*/g, " ");
 
-const classForms = ["class-fields", "class-fields-with-types", "class-constructor", "parameter-properties", "subclass", "generic-class", "private-beside", "accessor-pair", "wider-setter"];
+const classForms = [
+  "class-fields",
+  "class-fields-with-types",
+  "class-constructor",
+  "parameter-properties",
+  "subclass",
+  "generic-class",
+  "private-beside",
+  "accessor-pair",
+  "wider-setter",
+];
 const literalForms = ["interface-literal", "type-literal", "interface-without-methods", "static-side"];
 const dynamicForms = ["extends-parameter", "three-mixins", "factory-class", "extends-an-expression"];
 export const forms = [...classForms, ...literalForms, ...dynamicForms];
@@ -288,7 +459,18 @@ function drawShape(c: Case, wanted: string[] = forms): Shape {
   const form = c.random.pick(allowed.length ? allowed : ["class-fields"]);
   const name = c.name(c.random.pick(["Point", "Account", "Parcel", "Track", "Sensor", "Ticket", "Planet", "Recipe"]));
   const fields = drawFields(c);
-  const shape: Shape = { name, typeText: name, form, fields, isClass: true, isNominal: false, hasMethods: true, make: `new ${name}()`, members: [], render: () => "" };
+  const shape: Shape = {
+    name,
+    typeText: name,
+    form,
+    fields,
+    isClass: true,
+    isNominal: false,
+    hasMethods: true,
+    make: `new ${name}()`,
+    members: [],
+    render: () => "",
+  };
   // Members that only native code calls.
   if (classForms.includes(form) && c.random.chance(0.3) && (shape.isNominal = true))
     shape.members.push(
@@ -305,13 +487,23 @@ function drawShape(c: Case, wanted: string[] = forms): Shape {
     );
   const head = () => `class ${name}${shape.heritage ? ` ${shape.heritage}` : ""}`;
   const merged = () => fields.filter(field => field.isNeverMade === "merged-interface").map(field => `interface ${name} {\n  ${declared(field)}\n}\n`).join(""); // prettier-ignore
-  const onlyDeclared = () => fields.filter(field => field.isNeverMade === "declared-field").map(field => `declare ${declared(field)}`);
+  const onlyDeclared = () =>
+    fields.filter(field => field.isNeverMade === "declared-field").map(field => `declare ${declared(field)}`);
   const made = () => fields.filter(field => !field.isNeverMade);
 
   if (form === "class-fields" || form === "class-fields-with-types") {
-    shape.render = () => merged() + block(head(), [...made().map(field => initialized(field, form !== "class-fields")), ...onlyDeclared(), ...methodsOf(fields), ...shape.members]);
+    shape.render = () =>
+      merged() +
+      block(head(), [
+        ...made().map(field => initialized(field, form !== "class-fields")),
+        ...onlyDeclared(),
+        ...methodsOf(fields),
+        ...shape.members,
+      ]);
   } else if (form === "class-constructor") {
-    const given = fields.filter(field => isStored(field) && (field.type.kind === "number" || field.type.kind === "string"));
+    const given = fields.filter(
+      field => isStored(field) && (field.type.kind === "number" || field.type.kind === "string"),
+    );
     shape.make = `new ${name}(${given.map(field => field.initial).join(", ")})`;
     shape.render = () =>
       merged() +
@@ -339,34 +531,68 @@ function drawShape(c: Case, wanted: string[] = forms): Shape {
     shape.render = () => block(`class ${name}<V>`, ["held: V;", ...made().filter(field => !field.isGeneric).map(field => initialized(field, false)), "constructor(held: V) {\n    this.held = held;\n  }", ...methodsOf(fields), ...shape.members]); // prettier-ignore
   } else if (form === "private-beside") {
     shape.isNominal = true;
-    shape.render = () => merged() + block(head(), ["#secret = 7;", ...made().map(field => initialized(field, false)), ...onlyDeclared(), ...methodsOf(fields, " + this.#secret"), ...shape.members]);
+    shape.render = () =>
+      merged() +
+      block(head(), [
+        "#secret = 7;",
+        ...made().map(field => initialized(field, false)),
+        ...onlyDeclared(),
+        ...methodsOf(fields, " + this.#secret"),
+        ...shape.members,
+      ]);
   } else if (form === "accessor-pair" || form === "wider-setter") {
     const behind = fields.find(field => field.type.kind === "number" && isStored(field))!;
     behind.isAccessor = true;
     behind.hasWiderSetter = form === "wider-setter";
     shape.isNominal = true;
     const pair = [`#${behind.name} = ${behind.initial};`, `get ${behind.name}(): number {\n    return this.#${behind.name};\n  }`, behind.hasWiderSetter ? `set ${behind.name}(value: number | string) {\n    this.#${behind.name} = Number(value);\n  }` : `set ${behind.name}(value: number) {\n    this.#${behind.name} = value;\n  }`]; // prettier-ignore
-    shape.render = () => merged() + block(head(), [...made().flatMap(field => (field === behind ? pair : [initialized(field, false)])), ...onlyDeclared(), ...methodsOf(fields), ...shape.members]);
+    shape.render = () =>
+      merged() +
+      block(head(), [
+        ...made().flatMap(field => (field === behind ? pair : [initialized(field, false)])),
+        ...onlyDeclared(),
+        ...methodsOf(fields),
+        ...shape.members,
+      ]);
   } else if (form === "static-side") {
     shape.isClass = false;
     shape.isNominal = true;
     shape.typeText = `typeof ${name}`;
     shape.make = name;
-    shape.render = () => block(`class ${name}`, [...fields.map(field => `static ${initialized(field, false)}`), ...methodsOf(fields).map(method => `static ${method}`)]);
+    shape.render = () =>
+      block(`class ${name}`, [
+        ...fields.map(field => `static ${initialized(field, false)}`),
+        ...methodsOf(fields).map(method => `static ${method}`),
+      ]);
   } else if (form === "extends-an-expression") {
     const root = c.name("Root");
     const cut = c.random.between(1, fields.length - 1);
-    const base = c.random.pick([`${c.name("pickBase")}()`, `(table.length ? ${root} : ${root})`, `new Proxy(${root}, {})`, `Object.assign(${root}.bind(null), { prototype: ${root}.prototype })`, `${c.name("bases")}.first`, `Object.assign(${root}, {})`, `(${c.name("bases")}.first ?? ${root})`]);
+    const base = c.random.pick([
+      `${c.name("pickBase")}()`,
+      `(table.length ? ${root} : ${root})`,
+      `new Proxy(${root}, {})`,
+      `Object.assign(${root}.bind(null), { prototype: ${root}.prototype })`,
+      `${c.name("bases")}.first`,
+      `Object.assign(${root}, {})`,
+      `(${c.name("bases")}.first ?? ${root})`,
+    ]);
     shape.base = { name: root, make: `new ${root}()` };
     shape.render = () =>
       `${block(`class ${root}`, fields.slice(0, cut).map(field => initialized(field, false)))}\nfunction ${c.name("pickBase")}() {\n  return ${root};\n}\nconst ${c.name("bases")} = { first: ${root} };\n` + // prettier-ignore
-      block(`class ${name} extends ${base}`, [...fields.slice(cut).map(field => initialized(field, false)), ...methodsOf(fields), ...shape.members]);
+      block(`class ${name} extends ${base}`, [
+        ...fields.slice(cut).map(field => initialized(field, false)),
+        ...methodsOf(fields),
+        ...shape.members,
+      ]);
   } else if (form === "factory-class") {
-    shape.render = () => `function ${c.name("define")}() {\n  return ${block("class", [...fields.map(field => initialized(field, false)), ...methodsOf(fields), ...shape.members]).replace(/\n/g, "\n  ")};\n}\nconst ${name} = ${c.name("define")}();\ntype ${name} = InstanceType<typeof ${name}>;`;
+    shape.render = () =>
+      `function ${c.name("define")}() {\n  return ${block("class", [...fields.map(field => initialized(field, false)), ...methodsOf(fields), ...shape.members]).replace(/\n/g, "\n  ")};\n}\nconst ${name} = ${c.name("define")}();\ntype ${name} = InstanceType<typeof ${name}>;`;
   } else if (form === "extends-parameter" || form === "three-mixins") {
     const root = c.name("Root");
     const levels = form === "three-mixins" ? 3 : 1;
-    const cuts = Array.from({ length: levels + 1 }, (_, level) => Math.min(fields.length, level === levels ? fields.length : level + 1));
+    const cuts = Array.from({ length: levels + 1 }, (_, level) =>
+      Math.min(fields.length, level === levels ? fields.length : level + 1),
+    );
     shape.base = { name: root, make: `new ${root}()` };
     shape.render = () => {
       let text = block(`class ${root}`, fields.slice(0, cuts[0]).map(field => initialized(field, false))) + "\n"; // prettier-ignore
@@ -392,7 +618,13 @@ function drawShape(c: Case, wanted: string[] = forms): Shape {
   return shape;
 }
 
-const shapeType = (shape: Shape): Type => ({ kind: "shape", text: shape.typeText, honest: [shape.make], shape, check: shape.isClass ? e => `${e} instanceof ${shape.name}` : undefined });
+const shapeType = (shape: Shape): Type => ({
+  kind: "shape",
+  text: shape.typeText,
+  honest: [shape.make],
+  shape,
+  check: shape.isClass ? e => `${e} instanceof ${shape.name}` : undefined,
+});
 
 /**
  * A class with another name that satisfies the type: the same members in reverse order, and methods with other results.
@@ -400,8 +632,21 @@ const shapeType = (shape: Shape): Type => ({ kind: "shape", text: shape.typeText
 function twinOf(c: Case, shape: Shape, hasGetters: boolean): string {
   const name = c.name("Twin");
   const fields = [...shape.fields].reverse().filter(isStored);
-  const lines = fields.map(field => (hasGetters && field.type.kind === "number" ? `get ${field.name}(): number {\n    return ${field.initial};\n  }\n  set ${field.name}(value: number) {}` : initialized(field, true)));
-  c.declare(c.top, "twin", block(`class ${name}`, [...lines, ...(shape.hasMethods ? ["total(): number {\n    return -1;\n  }", 'text(): string {\n    return "twin";\n  }'] : [])]));
+  const lines = fields.map(field =>
+    hasGetters && field.type.kind === "number"
+      ? `get ${field.name}(): number {\n    return ${field.initial};\n  }\n  set ${field.name}(value: number) {}`
+      : initialized(field, true),
+  );
+  c.declare(
+    c.top,
+    "twin",
+    block(`class ${name}`, [
+      ...lines,
+      ...(shape.hasMethods
+        ? ["total(): number {\n    return -1;\n  }", 'text(): string {\n    return "twin";\n  }']
+        : []),
+    ]),
+  );
   return name;
 }
 
@@ -410,7 +655,10 @@ function twinOf(c: Case, shape: Shape, hasGetters: boolean): string {
 
 /** Tests whose result the declared type seems to determine. */
 const typeTests: Use[] = [
-  ...["undefined", "number", "string", "boolean", "object", "function", "bigint", "symbol"].map(name => ({ name: `typeof-is-${name}`, look: (r: string) => `typeof ${r} === "${name}"` })),
+  ...["undefined", "number", "string", "boolean", "object", "function", "bigint", "symbol"].map(name => ({
+    name: `typeof-is-${name}`,
+    look: (r: string) => `typeof ${r} === "${name}"`,
+  })),
   { name: "is-undefined", look: r => `${r} === undefined` },
   { name: "is-null", look: r => `${r} === null` },
   { name: "is-nullish", look: r => `${r} == null` },
@@ -479,11 +727,32 @@ const numberUses: Use[] = [
   { name: "as-length", look: r => `new Array<number>(${r}).length` },
   { name: "as-time", look: r => `new Date(${r}).getTime()` },
   { name: "as-bigint", look: r => `BigInt(${r})` },
-  { name: "counts-a-loop", setup: r => `let turns = 0; for (let i = 0; i < ${r} && i < 50; i++) turns++;`, look: () => "turns" },
-  { name: "switched", setup: r => `let word = "other"; switch (${r}) { case 1: word = "one"; break; case 2: word = "two"; break; case 7: word = "seven"; break; }`, look: () => "word" },
-  { name: "in-a-typed-array", setup: r => `const cells = new Float64Array(2); cells[0] = ${r};`, look: () => "cells[0]" },
-  { name: "in-an-int32-array", setup: r => `const cells = new Int32Array(2); cells[0] = ${r};`, look: () => "cells[0]" },
-  { name: "pushed-to-numbers", setup: r => `const gathered: number[] = [1, 2]; gathered.push(${r});`, look: () => "gathered" },
+  {
+    name: "counts-a-loop",
+    setup: r => `let turns = 0; for (let i = 0; i < ${r} && i < 50; i++) turns++;`,
+    look: () => "turns",
+  },
+  {
+    name: "switched",
+    setup: r =>
+      `let word = "other"; switch (${r}) { case 1: word = "one"; break; case 2: word = "two"; break; case 7: word = "seven"; break; }`,
+    look: () => "word",
+  },
+  {
+    name: "in-a-typed-array",
+    setup: r => `const cells = new Float64Array(2); cells[0] = ${r};`,
+    look: () => "cells[0]",
+  },
+  {
+    name: "in-an-int32-array",
+    setup: r => `const cells = new Int32Array(2); cells[0] = ${r};`,
+    look: () => "cells[0]",
+  },
+  {
+    name: "pushed-to-numbers",
+    setup: r => `const gathered: number[] = [1, 2]; gathered.push(${r});`,
+    look: () => "gathered",
+  },
   { name: "incremented", setup: r => `${r}++;`, look: r => r, stores: true },
   { name: "added-to", setup: r => `${r} += 2;`, look: r => r, stores: true },
   { name: "stored", setup: r => `${r} = 5;`, look: r => r, stores: true },
@@ -508,7 +777,11 @@ const stringUses: Use[] = [
   { name: "last", look: r => `${r}.at(-1)` },
   { name: "repeated", look: r => `${r}.repeat(2)` },
   { name: "as-key", look: r => `lookup[${r}]` },
-  { name: "letters", setup: r => `let seen = ""; for (const letter of ${r}) seen += letter + ".";`, look: () => "seen" },
+  {
+    name: "letters",
+    setup: r => `let seen = ""; for (const letter of ${r}) seen += letter + ".";`,
+    look: () => "seen",
+  },
   { name: "compared", look: r => `${r}.localeCompare("b")` },
   { name: "starts-with", look: r => `${r}.startsWith("a")` },
   { name: "index-of", look: r => `${r}.indexOf("b")` },
@@ -530,9 +803,18 @@ const stringUses: Use[] = [
   { name: "longer-than-one", look: r => `${r}.length > 1` },
   { name: "encoded", look: r => `encodeURIComponent(${r})` },
   { name: "registered", look: r => `Symbol.for(${r}).description` },
-  { name: "switched", setup: r => `let word = 0; switch (${r}) { case "ab": word = 1; break; case "cd": word = 2; break; case "text": word = 3; break; }`, look: () => "word" },
+  {
+    name: "switched",
+    setup: r =>
+      `let word = 0; switch (${r}) { case "ab": word = 1; break; case "cd": word = 2; break; case "text": word = 3; break; }`,
+    look: () => "word",
+  },
   { name: "built-up", setup: r => `let built = ""; for (let i = 0; i < 3; i++) built += ${r};`, look: () => "built" },
-  { name: "pushed-to-texts", setup: r => `const gathered: string[] = ["a"]; gathered.push(${r});`, look: () => 'gathered.join("|")' },
+  {
+    name: "pushed-to-texts",
+    setup: r => `const gathered: string[] = ["a"]; gathered.push(${r});`,
+    look: () => 'gathered.join("|")',
+  },
   { name: "stored", setup: r => `${r} = "new";`, look: r => r, stores: true },
   { name: "appended", setup: r => `${r} += "+";`, look: r => r, stores: true },
 ];
@@ -576,17 +858,37 @@ const arrayUses = (isNumbers: boolean): Use[] => [
   { name: "first-used", look: r => (isNumbers ? `${r}[0] + 1` : `${r}[0].length`) },
   { name: "second-used", look: r => (isNumbers ? `${r}[1] * 2` : `${r}[1].toUpperCase()`) },
   { name: "mapped", look: r => (isNumbers ? `${r}.map(each => each * 2)` : `${r}.map(each => each + "!")`) },
-  { name: "walked", setup: r => (isNumbers ? `let sum = 0; for (const each of ${r}) sum += each;` : `let sum = ""; for (const each of ${r}) sum += each;`), look: () => "sum" },
-  { name: "indexed", setup: r => (isNumbers ? `let sum = 0; for (let i = 0; i < ${r}.length; i++) sum += ${r}[i];` : `let sum = ""; for (let i = 0; i < ${r}.length; i++) sum += ${r}[i];`), look: () => "sum" },
+  {
+    name: "walked",
+    setup: r =>
+      isNumbers
+        ? `let sum = 0; for (const each of ${r}) sum += each;`
+        : `let sum = ""; for (const each of ${r}) sum += each;`,
+    look: () => "sum",
+  },
+  {
+    name: "indexed",
+    setup: r =>
+      isNumbers
+        ? `let sum = 0; for (let i = 0; i < ${r}.length; i++) sum += ${r}[i];`
+        : `let sum = ""; for (let i = 0; i < ${r}.length; i++) sum += ${r}[i];`,
+    look: () => "sum",
+  },
   { name: "joined", look: r => `${r}.join("-")` },
   { name: "spread", look: r => `[...${r}]` },
   { name: "index-of", look: r => `${r}.indexOf(${isNumbers ? "2" : '"cd"'})` },
-  { name: "reduced", look: r => (isNumbers ? `${r}.reduce((sum, each) => sum + each, 0)` : `${r}.reduce((sum, each) => sum + each, "")`) },
+  {
+    name: "reduced",
+    look: r => (isNumbers ? `${r}.reduce((sum, each) => sum + each, 0)` : `${r}.reduce((sum, each) => sum + each, "")`),
+  },
   { name: "slice", look: r => `${r}.slice(1)` },
   { name: "last", look: r => `${r}.at(-1)` },
   { name: "includes", look: r => `${r}.includes(${isNumbers ? "2" : '"cd"'})` },
   { name: "is-array", look: r => `Array.isArray(${r})` },
-  { name: "filtered", look: r => (isNumbers ? `${r}.filter(each => each > 1)` : `${r}.filter(each => each.length > 1)`) },
+  {
+    name: "filtered",
+    look: r => (isNumbers ? `${r}.filter(each => each > 1)` : `${r}.filter(each => each.length > 1)`),
+  },
   { name: "concat", look: r => `${r}.concat(${isNumbers ? "[9]" : '["z"]'})` },
   { name: "has-second", look: r => `1 in ${r}` },
   { name: "keys", look: r => `Object.keys(${r}).join()` },
@@ -607,7 +909,11 @@ const arrayUses = (isNumbers: boolean): Use[] => [
   { name: "typeof-elements", look: r => `${r}.map(each => typeof each).join()` },
   { name: "first-is-undefined", look: r => `${r}[0] === undefined` },
   { name: "second-typeof", look: r => `typeof ${r}[1]` },
-  { name: "reduced-from-the-right", look: r => (isNumbers ? `${r}.reduceRight((sum, each) => sum - each, 0)` : `${r}.reduceRight((sum, each) => sum + each, "")`) },
+  {
+    name: "reduced-from-the-right",
+    look: r =>
+      isNumbers ? `${r}.reduceRight((sum, each) => sum - each, 0)` : `${r}.reduceRight((sum, each) => sum + each, "")`,
+  },
   { name: "flat-mapped", look: r => `${r}.flatMap(each => [each, each])` },
   { name: "flattened", look: r => `${r}.flat()` },
   { name: "reversed-copy", look: r => `${r}.toReversed()` },
@@ -621,7 +927,17 @@ const arrayUses = (isNumbers: boolean): Use[] => [
   { name: "to-string", look: r => `String(${r})` },
   { name: "set-size", look: r => `new Set(${r}).size` },
   { name: "cloned", look: r => `structuredClone(${r})` },
-  ...(isNumbers ? [{ name: "max-of-all", look: (r: string) => `Math.max(...${r})` }, { name: "to-typed-array", look: (r: string) => `Array.from(new Float64Array(${r}))` }, { name: "sum-of-doubles", setup: (r: string) => `let sum = 0.5; for (let i = 0; i < ${r}.length; i++) sum += ${r}[i] * 0.5;`, look: () => "sum" }] : []),
+  ...(isNumbers
+    ? [
+        { name: "max-of-all", look: (r: string) => `Math.max(...${r})` },
+        { name: "to-typed-array", look: (r: string) => `Array.from(new Float64Array(${r}))` },
+        {
+          name: "sum-of-doubles",
+          setup: (r: string) => `let sum = 0.5; for (let i = 0; i < ${r}.length; i++) sum += ${r}[i] * 0.5;`,
+          look: () => "sum",
+        },
+      ]
+    : []),
   { name: "reversed", setup: r => `${r}.reverse();`, look: r => r },
   { name: "sorted", setup: r => `${r}.sort();`, look: r => r },
   { name: "shifted", look: r => `${r}.shift()` },
@@ -629,9 +945,21 @@ const arrayUses = (isNumbers: boolean): Use[] => [
   { name: "spliced", look: r => `${r}.splice(0, 1)` },
   { name: "filled", setup: r => `${r}.fill(${isNumbers ? "3" : '"f"'}, 1);`, look: r => r },
   { name: "copied-within", setup: r => `${r}.copyWithin(0, 1);`, look: r => r },
-  { name: "stored-past-the-end", setup: r => `if (${r}.length < 40) ${r}[${r}.length + 1] = ${isNumbers ? "6" : '"p"'};`, look: r => r },
-  { name: "each", setup: r => `let seen = ""; ${r}.forEach((each, index) => { seen += index + ":" + typeof each + " "; });`, look: () => "seen" },
-  { name: "pushed", setup: r => `if (${r}.length < 40) ${r}.push(${isNumbers ? "4" : '"e"'});`, look: r => `${r}.length` },
+  {
+    name: "stored-past-the-end",
+    setup: r => `if (${r}.length < 40) ${r}[${r}.length + 1] = ${isNumbers ? "6" : '"p"'};`,
+    look: r => r,
+  },
+  {
+    name: "each",
+    setup: r => `let seen = ""; ${r}.forEach((each, index) => { seen += index + ":" + typeof each + " "; });`,
+    look: () => "seen",
+  },
+  {
+    name: "pushed",
+    setup: r => `if (${r}.length < 40) ${r}.push(${isNumbers ? "4" : '"e"'});`,
+    look: r => `${r}.length`,
+  },
   { name: "element-stored", setup: r => `${r}[0] = ${isNumbers ? "7" : '"s"'};`, look: r => `${r}[0]` },
   { name: "popped", look: r => `${r}.pop()` },
   { name: "shortened", setup: r => `${r}.length = 1;`, look: r => r },
@@ -639,8 +967,18 @@ const arrayUses = (isNumbers: boolean): Use[] => [
 
 const enumUses = (name: string): Use[] => [
   { name: "reverse", look: r => `${name}[${r}]` },
-  { name: "switched", setup: r => `let word = ""; const it = ${r}; switch (it) { case ${name}.Off: word = "off"; break; case ${name}.On: word = "on"; break; case ${name}.Auto: word = "auto"; break; default: word = "none of them: " + describe(it); }`, look: () => "word" },
-  { name: "what-is-left", setup: r => `let word = "a member"; const it = ${r}; if (it !== ${name}.Off && it !== ${name}.On && it !== ${name}.Auto) word = "left over: " + describe(it) + " " + (it === undefined);`, look: () => "word" },
+  {
+    name: "switched",
+    setup: r =>
+      `let word = ""; const it = ${r}; switch (it) { case ${name}.Off: word = "off"; break; case ${name}.On: word = "on"; break; case ${name}.Auto: word = "auto"; break; default: word = "none of them: " + describe(it); }`,
+    look: () => "word",
+  },
+  {
+    name: "what-is-left",
+    setup: r =>
+      `let word = "a member"; const it = ${r}; if (it !== ${name}.Off && it !== ${name}.On && it !== ${name}.Auto) word = "left over: " + describe(it) + " " + (it === undefined);`,
+    look: () => "word",
+  },
   { name: "plus", look: r => `${r} + 1` },
   { name: "equal", look: r => `${r} === ${name}.On` },
   { name: "or", look: r => `${r} | ${name}.Auto` },
@@ -654,7 +992,11 @@ const tupleUses: Use[] = [
   { name: "first-plus", look: r => `${r}[0] + 1` },
   { name: "second-length", look: r => `${r}[1].length` },
   { name: "length", look: r => `${r}.length` },
-  { name: "destructured", setup: r => `const [first, second] = ${r};`, look: () => "[first * 2, second.toUpperCase()]" },
+  {
+    name: "destructured",
+    setup: r => `const [first, second] = ${r};`,
+    look: () => "[first * 2, second.toUpperCase()]",
+  },
   { name: "spread", look: r => `[...${r}]` },
   { name: "joined", look: r => `${r}.join()` },
   { name: "json", look: r => `JSON.stringify(${r})` },
@@ -663,9 +1005,23 @@ const tupleUses: Use[] = [
 
 const unionUses: Use[] = [
   { name: "kind", look: r => `${r}.kind` },
-  { name: "narrowed", setup: r => `let area = 0; const it = ${r}; if (it.kind === "circle") area = it.radius * 2; else area = it.side + 1;`, look: () => "area" },
-  { name: "switched", setup: r => `let area = 0; const it = ${r}; switch (it.kind) { case "circle": area = it.radius * 3; break; case "square": area = it.side * it.side; break; }`, look: () => "area" },
-  { name: "by-in", setup: r => `let size = 0; const it = ${r}; if ("radius" in it) size = it.radius; else size = it.side;`, look: () => "size" },
+  {
+    name: "narrowed",
+    setup: r =>
+      `let area = 0; const it = ${r}; if (it.kind === "circle") area = it.radius * 2; else area = it.side + 1;`,
+    look: () => "area",
+  },
+  {
+    name: "switched",
+    setup: r =>
+      `let area = 0; const it = ${r}; switch (it.kind) { case "circle": area = it.radius * 3; break; case "square": area = it.side * it.side; break; }`,
+    look: () => "area",
+  },
+  {
+    name: "by-in",
+    setup: r => `let size = 0; const it = ${r}; if ("radius" in it) size = it.radius; else size = it.side;`,
+    look: () => "size",
+  },
   { name: "keys", look: r => `Object.keys(${r}).join()` },
   { name: "json", look: r => `JSON.stringify(${r})` },
   { name: "spread", look: r => `({ ...${r} })` },
@@ -681,7 +1037,11 @@ const unionFieldUses: Record<string, Use[]> = {
     once("not-null-and-deep", "it !== null && it.depth > 0"),
     once("is-nullish", "it == null"),
     once("typeof", "typeof it"),
-    { name: "guarded", setup: r => `let depth = -2; const it = ${r}; if (it !== null) depth = it.depth + 1;`, look: () => "depth" },
+    {
+      name: "guarded",
+      setup: r => `let depth = -2; const it = ${r}; if (it !== null) depth = it.depth + 1;`,
+      look: () => "depth",
+    },
   ],
   "maybe-number": [
     once("undefined-or-plus", 'it === undefined ? "none" : it + 1'),
@@ -689,7 +1049,11 @@ const unionFieldUses: Record<string, Use[]> = {
     once("or-zero-times", "(it ?? 0) * 2"),
     once("chained-fixed", "it?.toFixed(1)"),
     once("typeof-is-number", 'typeof it === "number"'),
-    { name: "guarded", setup: r => `let sum = 0; const it = ${r}; if (it !== undefined) sum += it;`, look: () => "sum" },
+    {
+      name: "guarded",
+      setup: r => `let sum = 0; const it = ${r}; if (it !== undefined) sum += it;`,
+      look: () => "sum",
+    },
   ],
   "number-or-text": [
     once("number-or-length", 'typeof it === "number" ? it + 1 : it.length'),
@@ -697,7 +1061,11 @@ const unionFieldUses: Record<string, Use[]> = {
     once("as-text", "String(it)"),
     once("joined", 'it + "!"'),
     once("typeof", "typeof it"),
-    { name: "guarded", setup: r => `let sum = 0; const it = ${r}; if (typeof it === "number") sum += it; else sum -= it.length;`, look: () => "sum" },
+    {
+      name: "guarded",
+      setup: r => `let sum = 0; const it = ${r}; if (typeof it === "number") sum += it; else sum -= it.length;`,
+      look: () => "sum",
+    },
   ],
 };
 
@@ -716,7 +1084,11 @@ function wholeUses(c: Case, shape: Shape): Use[] {
     { name: "keys", look: r => `Object.keys(${r}).join()` },
     { name: "json", look: r => `JSON.stringify(${r})` },
     { name: "spread", look: r => `({ ...${r} })` },
-    { name: "for-in", setup: r => `let names = ""; for (const name in ${r}) names += name + ",";`, look: () => "names" },
+    {
+      name: "for-in",
+      setup: r => `let names = ""; for (const name in ${r}) names += name + ",";`,
+      look: () => "names",
+    },
     { name: "entries", look: r => `Object.entries(${r}).length` },
     { name: "values", look: r => `Object.values(${r}).length` },
     { name: "own-names", look: r => `Object.getOwnPropertyNames(${r}).join()` },
@@ -741,10 +1113,25 @@ function wholeUses(c: Case, shape: Shape): Use[] {
     { name: "kinds-of-values", look: r => `Object.values(${r}).map(each => typeof each).join()` },
     { name: "some-value-is-undefined", look: r => `Object.values(${r}).some(each => each === undefined)` },
     { name: "kinds-of-values-of-a-spread", look: r => `Object.values({ ...${r} }).map(each => typeof each).join()` },
-    { name: "values-of-a-spread-walked", setup: r => `let found = ""; for (const each of Object.values({ ...${r} })) found += typeof each + (each === undefined ? "!" : ".");`, look: () => "found" },
-    { name: "kinds-of-values-of-the-rest", setup: r => `const { ${two[0]}, ...rest } = ${r};`, look: () => `[typeof ${two[0]}, Object.values(rest).map(each => typeof each).join()]` },
-    { name: "kinds-of-entries-of-a-spread", look: r => `Object.entries({ ...${r} }).map(([key, value]) => key + " " + typeof value).join()` },
-    { name: "kinds-of-values-of-an-assigned-copy", look: r => `Object.values(Object.assign({}, ${r})).map(each => typeof each).join()` },
+    {
+      name: "values-of-a-spread-walked",
+      setup: r =>
+        `let found = ""; for (const each of Object.values({ ...${r} })) found += typeof each + (each === undefined ? "!" : ".");`,
+      look: () => "found",
+    },
+    {
+      name: "kinds-of-values-of-the-rest",
+      setup: r => `const { ${two[0]}, ...rest } = ${r};`,
+      look: () => `[typeof ${two[0]}, Object.values(rest).map(each => typeof each).join()]`,
+    },
+    {
+      name: "kinds-of-entries-of-a-spread",
+      look: r => `Object.entries({ ...${r} }).map(([key, value]) => key + " " + typeof value).join()`,
+    },
+    {
+      name: "kinds-of-values-of-an-assigned-copy",
+      look: r => `Object.values(Object.assign({}, ${r})).map(each => typeof each).join()`,
+    },
     { name: "kinds-by-reflect-get", look: r => `Object.keys(${r}).map(key => typeof Reflect.get(${r}, key)).join()` },
     { name: "own-keys", look: r => `Reflect.ownKeys(${r}).length` },
     { name: "is-sealed", look: r => `Object.isSealed(${r})` },
@@ -756,7 +1143,10 @@ function wholeUses(c: Case, shape: Shape): Use[] {
     { name: "own-to-string", look: r => `${r}.toString()` },
     { name: "typeof-value-of", look: r => `typeof ${r}.valueOf()` },
     { name: "tag", look: r => `Object.prototype.toString.call(${r})` },
-    { name: "kinds-of-entries", look: r => `Object.entries(${r}).map(([key, value]) => key + " " + typeof value).join()` },
+    {
+      name: "kinds-of-entries",
+      look: r => `Object.entries(${r}).map(([key, value]) => key + " " + typeof value).join()`,
+    },
     { name: "rest", setup: r => `const { ${two[0]}, ...rest } = ${r};`, look: () => `[${two[0]}, rest]` },
     { name: "weak-key", look: r => `new WeakMap([[${r}, 1]]).get(${r})` },
     { name: "is-array", look: r => `Array.isArray(${r})` },
@@ -770,7 +1160,12 @@ function wholeUses(c: Case, shape: Shape): Use[] {
           { name: "total-plus", look: (r: string) => `${r}.total() + 1` },
           { name: "text", look: (r: string) => `${r}.text()` },
           { name: "text-length", look: (r: string) => `${r}.text().length` },
-          { name: "method-taken-off", setup: (r: string) => `const taken = ${r}.total;`, look: () => "taken()", throws: true },
+          {
+            name: "method-taken-off",
+            setup: (r: string) => `const taken = ${r}.total;`,
+            look: () => "taken()",
+            throws: true,
+          },
           { name: "method-on-itself", look: (r: string) => `${r}.total.call(${r})` },
         ]
       : []),
@@ -786,7 +1181,10 @@ function wholeUses(c: Case, shape: Shape): Use[] {
 
 const read: Use = { name: "read", look: r => r };
 
-const usesOf = (c: Case, type: Type): Use[] => [...usesOfKind(c, type), ...c.random.sample(type.kind === "function" ? typeTests.filter(use => use.name !== "is-truthy") : typeTests, 6)];
+const usesOf = (c: Case, type: Type): Use[] => [
+  ...usesOfKind(c, type),
+  ...c.random.sample(type.kind === "function" ? typeTests.filter(use => use.name !== "is-truthy") : typeTests, 6),
+];
 
 function usesOfKind(c: Case, type: Type): Use[] {
   switch (type.kind) {
@@ -825,10 +1223,18 @@ interface Observation {
   on: string;
 }
 
-function observations(c: Case, type: Type, reference: Reference, focus: Field | undefined, mayThrow: boolean): Observation[] {
+function observations(
+  c: Case,
+  type: Type,
+  reference: Reference,
+  focus: Field | undefined,
+  mayThrow: boolean,
+): Observation[] {
   const found: Observation[] = [];
-  const isUsable = (use: Use, canStore: boolean) => c.isAllowed(use.name) && (canStore || !use.stores) && (mayThrow || !use.throws);
-  const add = (prefix: string, use: Use, on: string) => found.push({ label: `${found.length + 1}:${prefix}${use.name}`, use, on });
+  const isUsable = (use: Use, canStore: boolean) =>
+    c.isAllowed(use.name) && (canStore || !use.stores) && (mayThrow || !use.throws);
+  const add = (prefix: string, use: Use, on: string) =>
+    found.push({ label: `${found.length + 1}:${prefix}${use.name}`, use, on });
   if (type.kind !== "shape") {
     add("", read, reference.text);
     for (const use of c.random.sample(usesOf(c, type).filter(use => isUsable(use, reference.canStore)), c.random.between(4, 12))) add("", use, reference.text); // prettier-ignore
@@ -839,7 +1245,9 @@ function observations(c: Case, type: Type, reference: Reference, focus: Field | 
   const at = (field: Field) => `${reference.text}.${field.name}`;
   for (const field of shape.fields) add(field.name + ".", read, at(field));
   const later: (() => void)[] = [];
-  if (focus) for (const use of c.random.sample(ofField(focus), c.random.between(3, 6))) later.push(() => add(focus.name + ".", use, at(focus)));
+  if (focus)
+    for (const use of c.random.sample(ofField(focus), c.random.between(3, 6)))
+      later.push(() => add(focus.name + ".", use, at(focus)));
   for (let count = c.random.between(2, 7); count > 0; count--) {
     const field = c.random.pick(shape.fields);
     const use = c.random.pick(ofField(field));
@@ -853,8 +1261,37 @@ function observations(c: Case, type: Type, reference: Reference, focus: Field | 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // The function that uses the victim.
 
-export const places = ["parameter", "const-local", "let-local", "field", "static-field", "element", "tuple-element", "result", "module-variable", "literal-member", "nested-member"];
-export const contexts = ["plain", "arrow", "loop", "try-finally", "closure", "nested-function", "callback", "method", "constructor", "getter", "async", "generator", "destructured-parameter", "rest-parameter", "default-parameter", "this-parameter"];
+export const places = [
+  "parameter",
+  "const-local",
+  "let-local",
+  "field",
+  "static-field",
+  "element",
+  "tuple-element",
+  "result",
+  "module-variable",
+  "literal-member",
+  "nested-member",
+];
+export const contexts = [
+  "plain",
+  "arrow",
+  "loop",
+  "try-finally",
+  "closure",
+  "nested-function",
+  "callback",
+  "method",
+  "constructor",
+  "getter",
+  "async",
+  "generator",
+  "destructured-parameter",
+  "rest-parameter",
+  "default-parameter",
+  "this-parameter",
+];
 export const styles = ["closure", "deferred", "inline", "bare"];
 
 interface Probe {
@@ -875,9 +1312,12 @@ function probeOf(c: Case, type: Type, focus: Field | undefined, hasBetween: bool
   if (place === "let-local") [setup, reference] = [`let local: ${T} = v;`, { text: "local", canStore: true }];
   if (place === "element") [setup, reference] = [`const list: ${T}[] = [v];`, { text: "list[0]", canStore: true }];
   if (place === "result") [setup, reference] = [`const give = (): ${T} => v;`, { text: "give()", canStore: false }];
-  if (place === "literal-member") [setup, reference] = ["const bag = { held: v };", { text: "bag.held", canStore: true }];
-  if (place === "tuple-element") [setup, reference] = [`const both: [${T}, number] = [v, 1];`, { text: "both[0]", canStore: true }];
-  if (place === "nested-member") [setup, reference] = ["const deep = { within: { held: v } };", { text: "deep.within.held", canStore: true }];
+  if (place === "literal-member")
+    [setup, reference] = ["const bag = { held: v };", { text: "bag.held", canStore: true }];
+  if (place === "tuple-element")
+    [setup, reference] = [`const both: [${T}, number] = [v, 1];`, { text: "both[0]", canStore: true }];
+  if (place === "nested-member")
+    [setup, reference] = ["const deep = { within: { held: v } };", { text: "deep.within.held", canStore: true }];
   if (place === "static-field") {
     c.declare(c.late, "shelf", `class ${c.name("Shelf")} {\n  static held: ${T} = ${type.honest[0]};\n}`);
     [setup, reference] = [`${c.name("Shelf")}.held = v;`, { text: `${c.name("Shelf")}.held`, canStore: true }];
@@ -893,10 +1333,18 @@ function probeOf(c: Case, type: Type, focus: Field | undefined, hasBetween: bool
 
   const lines = observations(c, type, reference, focus, style !== "bare").map(({ label, use, on }) => {
     const [before, look] = [use.setup?.(on) ?? "", use.look(on)];
-    if (style === "closure") return `out += "\\n${label} " + see(() => ${before ? `{ ${before} return ${look}; }` : look});`;
-    if (style === "deferred") return `checks.push(["${label}", () => ${before ? `{ ${before} return ${look}; }` : look}]);`;
-    if (style === "inline") return `try { ${before} out += "\\n${label} " + describe(${look}); } catch (error) { out += "\\n${label} " + errorName(error); }`.replace("{  ", "{ ");
-    return before ? `{ ${before} out += "\\n${label} " + describe(${look}); }` : `out += "\\n${label} " + describe(${look});`;
+    if (style === "closure")
+      return `out += "\\n${label} " + see(() => ${before ? `{ ${before} return ${look}; }` : look});`;
+    if (style === "deferred")
+      return `checks.push(["${label}", () => ${before ? `{ ${before} return ${look}; }` : look}]);`;
+    if (style === "inline")
+      return `try { ${before} out += "\\n${label} " + describe(${look}); } catch (error) { out += "\\n${label} " + errorName(error); }`.replace(
+        "{  ",
+        "{ ",
+      );
+    return before
+      ? `{ ${before} out += "\\n${label} " + describe(${look}); }`
+      : `out += "\\n${label} " + describe(${look});`;
   });
   const middle = lines.length >> 1;
   if (hasBetween) lines.splice(middle, 0, "between();");
@@ -913,8 +1361,19 @@ function probeOf(c: Case, type: Type, focus: Field | undefined, hasBetween: bool
   const parameters = `v: ${T}${hasBetween ? ", between: () => void" : ""}`;
   const given = hasBetween ? "v, between" : "v";
   // The closures of the deferred style run once all of them have been created.
-  const [first, atLast] = style === "deferred" ? [["const checks: [string, () => unknown][] = [];"], [`for (const [label, run] of checks) out += "\\n" + label + " " + see(run);${context === "generator" ? " yield out;" : ""}`]] : [[], []];
-  const body = (last: string) => ['let out = "";', ...first, ...(setup ? [setup] : []), ...wrapped, ...atLast, ...(last ? [last] : [])].map(line => `  ${line}\n`).join("");
+  const [first, atLast] =
+    style === "deferred"
+      ? [
+          ["const checks: [string, () => unknown][] = [];"],
+          [
+            `for (const [label, run] of checks) out += "\\n" + label + " " + see(run);${context === "generator" ? " yield out;" : ""}`,
+          ],
+        ]
+      : [[], []];
+  const body = (last: string) =>
+    ['let out = "";', ...first, ...(setup ? [setup] : []), ...wrapped, ...atLast, ...(last ? [last] : [])]
+      .map(line => `  ${line}\n`)
+      .join("");
   const text =
     context === "async" ? `async function ${name}(${parameters}): Promise<string> {\n${body("return out;")}}`
     : context === "arrow" ? `const ${name} = (${parameters}): string => {\n${body("return out;")}};`
@@ -928,7 +1387,12 @@ function probeOf(c: Case, type: Type, focus: Field | undefined, hasBetween: bool
     : context === "getter" ? `class ${c.name("Looker")} {\n  constructor(\n    readonly seen: ${T},\n    readonly between: () => void,\n  ) {}\n  get out(): string {\n    let v: ${T} = this.seen;\n    const between = this.between;\n${body("return out;").replace(/^/gm, "  ").replace(/ +$/, "")}  }\n}\nfunction ${name}(${parameters}): string {\n  return new ${c.name("Looker")}(v, ${hasBetween ? "between" : "nothing"}).out;\n}`
     : `function ${name}(${parameters}): string {\n${body("return out;")}}`; // prettier-ignore
   const isAsync = context === "async";
-  return { text, isAsync, call: (victim, between) => `${isAsync ? "await " : ""}${name}(${victim}${hasBetween ? `, ${between ?? "nothing"}` : ""})` };
+  return {
+    text,
+    isAsync,
+    call: (victim, between) =>
+      `${isAsync ? "await " : ""}${name}(${victim}${hasBetween ? `, ${between ?? "nothing"}` : ""})`,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -956,21 +1420,27 @@ export const deliveries: Delivery[] = [
   {
     name: "guard-lies",
     open(c, { text: T }, then) {
-      c.top.push(`function ${c.name("isIt")}(value: unknown): value is ${T} {\n  return value !== ${c.name("taken")};\n}`);
+      c.top.push(
+        `function ${c.name("isIt")}(value: unknown): value is ${T} {\n  return value !== ${c.name("taken")};\n}`,
+      );
       return `if (${c.name("isIt")}(raw)) {\n${then("raw")}\n}`;
     },
   },
   {
     name: "assertion-lies",
     open(c, { text: T }, then) {
-      c.top.push(`function ${c.name("assertIt")}(value: unknown): asserts value is ${T} {\n  if (value === ${c.name("taken")}) throw new Error("never");\n}`);
+      c.top.push(
+        `function ${c.name("assertIt")}(value: unknown): asserts value is ${T} {\n  if (value === ${c.name("taken")}) throw new Error("never");\n}`,
+      );
       return `${c.name("assertIt")}(raw);\n${then("raw")}`;
     },
   },
   {
     name: "overload-wider",
     open(c, { text: T }, then) {
-      c.top.push(`function ${c.name("convert")}(value: unknown): ${T};\nfunction ${c.name("convert")}(value: unknown): unknown {\n  return value;\n}`);
+      c.top.push(
+        `function ${c.name("convert")}(value: unknown): ${T};\nfunction ${c.name("convert")}(value: unknown): unknown {\n  return value;\n}`,
+      );
       return then(`${c.name("convert")}(raw)`);
     },
   },
@@ -996,34 +1466,43 @@ export const deliveries: Delivery[] = [
   },
   {
     name: "map-wider-alias",
-    open: (c, { text: T }, then) => `const narrow = new Map<string, ${T}>();\nconst wide: Map<string, unknown> = narrow;\nwide.set("key", raw);\nfor (const each of narrow.values()) {\n${then("each")}\n}`,
+    open: (c, { text: T }, then) =>
+      `const narrow = new Map<string, ${T}>();\nconst wide: Map<string, unknown> = narrow;\nwide.set("key", raw);\nfor (const each of narrow.values()) {\n${then("each")}\n}`,
   },
   {
     name: "set-wider-alias",
-    open: (c, { text: T }, then) => `const narrow = new Set<${T}>();\nconst wide: Set<unknown> = narrow;\nwide.add(raw);\nfor (const each of narrow) {\n${then("each")}\n}`,
+    open: (c, { text: T }, then) =>
+      `const narrow = new Set<${T}>();\nconst wide: Set<unknown> = narrow;\nwide.add(raw);\nfor (const each of narrow) {\n${then("each")}\n}`,
   },
   {
     name: "record-wider-alias",
-    open: (c, { text: T }, then) => `const narrow: Record<string, ${T}> = {};\nconst wide: Record<string, unknown> = narrow;\nwide.key = raw;\n${then("narrow.key")}`,
+    open: (c, { text: T }, then) =>
+      `const narrow: Record<string, ${T}> = {};\nconst wide: Record<string, unknown> = narrow;\nwide.key = raw;\n${then("narrow.key")}`,
   },
   {
     name: "field-wider-alias",
     open(c, { text: T }, then) {
-      c.top.push(`class ${c.name("Holder")} {\n  held: ${T};\n  constructor(held: ${T}) {\n    this.held = held;\n  }\n}`);
+      c.top.push(
+        `class ${c.name("Holder")} {\n  held: ${T};\n  constructor(held: ${T}) {\n    this.held = held;\n  }\n}`,
+      );
       return `const holder = new ${c.name("Holder")}(honest);\nconst wide: { held: unknown } = holder;\nwide.held = raw;\n${then("holder.held")}`;
     },
   },
   {
     name: "assign-over-a-field",
     open(c, { text: T }, then) {
-      c.top.push(`class ${c.name("Holder")} {\n  held: ${T};\n  constructor(held: ${T}) {\n    this.held = held;\n  }\n}`);
+      c.top.push(
+        `class ${c.name("Holder")} {\n  held: ${T};\n  constructor(held: ${T}) {\n    this.held = held;\n  }\n}`,
+      );
       return `const holder = new ${c.name("Holder")}(honest);\n${c.random.pick(["Object.assign(holder, { held: raw });", 'Reflect.set(holder, "held", raw);', 'Object.defineProperty(holder, "held", { value: raw });'])}\n${then("holder.held")}`;
     },
   },
   {
     name: "method-bivariance",
     open(c, { text: T }, then) {
-      c.top.push(`interface ${c.name("Taker")} {\n  take(value: unknown): void;\n}\nclass ${c.name("Strict")} implements ${c.name("Taker")} {\n  take(value: ${T}): void {\n${then("value")}\n  }\n}`);
+      c.top.push(
+        `interface ${c.name("Taker")} {\n  take(value: unknown): void;\n}\nclass ${c.name("Strict")} implements ${c.name("Taker")} {\n  take(value: ${T}): void {\n${then("value")}\n  }\n}`,
+      );
       return `const taker: ${c.name("Taker")} = new ${c.name("Strict")}();\ntaker.take(raw);`;
     },
   },
@@ -1038,18 +1517,55 @@ export const deliveries: Delivery[] = [
     name: "optional-parameter-behind-a-shorter-signature",
     carries: value => value.name !== "undefined",
     open(c, { text: T }, then) {
-      c.top.push(`function ${c.name("long")}(first: number, second?: ${T}): void {\n  if (second !== undefined) {\n${then("second")}\n  }\n}`);
+      c.top.push(
+        `function ${c.name("long")}(first: number, second?: ${T}): void {\n  if (second !== undefined) {\n${then("second")}\n  }\n}`,
+      );
       return `const short: (first: number) => void = ${c.name("long")};\nconst wide: (first: number, second: unknown) => void = short;\nwide(1, raw);`;
     },
   },
-  { name: "result-of-reflect-get", open: (c, { text: T }, then) => `const bag = { held: raw };\nconst key: string = "held";\nconst typed: ${T} = Reflect.get(bag, key);\n${then("typed")}` },
-  { name: "result-of-json-parse", carries: value => !!value.isJson, open: (c, { text: T }, then) => `const typed: ${T} = JSON.parse(JSON.stringify(raw));\n${then("typed")}` },
-  { name: "value-of-a-descriptor", open: (c, { text: T }, then) => `const typed: ${T} = Object.getOwnPropertyDescriptor({ held: raw }, "held")?.value;\n${then("typed")}` },
-  { name: "result-of-object-values", open: (c, { text: T }, then) => `const bag: object = { held: raw };\nconst typed: ${T} = Object.values(bag)[0];\n${then("typed")}` },
-  { name: "result-of-the-function-type", open: (c, { text: T }, then) => `const give: Function = () => raw;\nconst typed: ${T} = ${c.random.pick(["give()", "Reflect.apply(give, undefined, [])"])};\n${then("typed")}` },
-  { name: "index-out-of-range", hasOwnValue: true, open: (c, { text: T }, then) => `const list: ${T}[] = [honest];\n${then(c.random.pick(["list[3]", "list[-1]", "list[1.5]", "list[list.length]", "list[2 ** 32 - 1]", "list[2 ** 32]", "list[NaN]"]))}` },
-  { name: "record-missing-key", hasOwnValue: true, open: (c, { text: T }, then) => `const record: Record<string, ${T}> = { here: honest };\n${then(c.random.pick(["record.missing", 'record["not here"]']))}` },
-  { name: "read-before-assigned", hasOwnValue: true, open: (c, { text: T }, then) => `let late: ${T};\nconst readLate = (): ${T} => late;\n${then("readLate()")}\nlate = honest;` },
+  {
+    name: "result-of-reflect-get",
+    open: (c, { text: T }, then) =>
+      `const bag = { held: raw };\nconst key: string = "held";\nconst typed: ${T} = Reflect.get(bag, key);\n${then("typed")}`,
+  },
+  {
+    name: "result-of-json-parse",
+    carries: value => !!value.isJson,
+    open: (c, { text: T }, then) => `const typed: ${T} = JSON.parse(JSON.stringify(raw));\n${then("typed")}`,
+  },
+  {
+    name: "value-of-a-descriptor",
+    open: (c, { text: T }, then) =>
+      `const typed: ${T} = Object.getOwnPropertyDescriptor({ held: raw }, "held")?.value;\n${then("typed")}`,
+  },
+  {
+    name: "result-of-object-values",
+    open: (c, { text: T }, then) =>
+      `const bag: object = { held: raw };\nconst typed: ${T} = Object.values(bag)[0];\n${then("typed")}`,
+  },
+  {
+    name: "result-of-the-function-type",
+    open: (c, { text: T }, then) =>
+      `const give: Function = () => raw;\nconst typed: ${T} = ${c.random.pick(["give()", "Reflect.apply(give, undefined, [])"])};\n${then("typed")}`,
+  },
+  {
+    name: "index-out-of-range",
+    hasOwnValue: true,
+    open: (c, { text: T }, then) =>
+      `const list: ${T}[] = [honest];\n${then(c.random.pick(["list[3]", "list[-1]", "list[1.5]", "list[list.length]", "list[2 ** 32 - 1]", "list[2 ** 32]", "list[NaN]"]))}`,
+  },
+  {
+    name: "record-missing-key",
+    hasOwnValue: true,
+    open: (c, { text: T }, then) =>
+      `const record: Record<string, ${T}> = { here: honest };\n${then(c.random.pick(["record.missing", 'record["not here"]']))}`,
+  },
+  {
+    name: "read-before-assigned",
+    hasOwnValue: true,
+    open: (c, { text: T }, then) =>
+      `let late: ${T};\nconst readLate = (): ${T} => late;\n${then("readLate()")}\nlate = honest;`,
+  },
   {
     name: "array-of-holes",
     hasOwnValue: true,
@@ -1058,7 +1574,9 @@ export const deliveries: Delivery[] = [
   {
     name: "yield-receives",
     open(c, { text: T }, then) {
-      c.top.push(`function* ${c.name("listen")}(): Generator<undefined, void, ${T}> {\n  const got: ${T} = yield;\n${then("got")}\n}`);
+      c.top.push(
+        `function* ${c.name("listen")}(): Generator<undefined, void, ${T}> {\n  const got: ${T} = yield;\n${then("got")}\n}`,
+      );
       return c.random.pick([
         `const run = ${c.name("listen")}();\nconst wide: Generator<undefined, void, unknown> = run;\nwide.next();\nwide.next(raw);`,
         `const run = ${c.name("listen")}();\nrun.next();\nrun.next();`,
@@ -1077,40 +1595,52 @@ export const deliveries: Delivery[] = [
   },
   {
     name: "narrowing-undone-by-a-call",
-    open: (c, type, then) => type.check && `const holder: { value: unknown } = { value: honest };\nconst swap = (): void => {\n  holder.value = raw;\n};\n${c.random.chance(0.3) ? `switch (true) {\n  case ${type.check("holder.value")}:\n    swap();\n${then("holder.value")}\n}` : `if (${type.check("holder.value")}) {\n  swap();\n${then("holder.value")}\n}`}`,
+    open: (c, type, then) =>
+      type.check &&
+      `const holder: { value: unknown } = { value: honest };\nconst swap = (): void => {\n  holder.value = raw;\n};\n${c.random.chance(0.3) ? `switch (true) {\n  case ${type.check("holder.value")}:\n    swap();\n${then("holder.value")}\n}` : `if (${type.check("holder.value")}) {\n  swap();\n${then("holder.value")}\n}`}`,
   },
   {
     name: "narrowing-undone-by-a-getter",
-    open: (c, type, then) => type.check && `let reads = 0;\nconst holder = {\n  get value(): unknown {\n    return reads++ === 0 ? honest : raw;\n  },\n};\nif (${type.check("holder.value")}) {\n${then("holder.value")}\n}`,
+    open: (c, type, then) =>
+      type.check &&
+      `let reads = 0;\nconst holder = {\n  get value(): unknown {\n    return reads++ === 0 ? honest : raw;\n  },\n};\nif (${type.check("holder.value")}) {\n${then("holder.value")}\n}`,
   },
   {
     name: "narrowing-undone-by-an-await",
-    open: (c, type, then) => type.check && `const holder: { value: unknown } = { value: honest };\nconst later = Promise.resolve().then(() => {\n  holder.value = raw;\n});\nif (${type.check("holder.value")}) {\n  await later;\n${then("holder.value")}\n}`,
+    open: (c, type, then) =>
+      type.check &&
+      `const holder: { value: unknown } = { value: honest };\nconst later = Promise.resolve().then(() => {\n  holder.value = raw;\n});\nif (${type.check("holder.value")}) {\n  await later;\n${then("holder.value")}\n}`,
   },
   {
     name: "has-instance-lies",
     open(c, type, then) {
       const shape = openClassOf(type);
       if (!shape) return;
-      shape.members.push(`static [Symbol.hasInstance](value: unknown): boolean {\n    return value !== ${c.name("taken")};\n  }`);
+      shape.members.push(
+        `static [Symbol.hasInstance](value: unknown): boolean {\n    return value !== ${c.name("taken")};\n  }`,
+      );
       return `if (raw instanceof ${shape.name}) {\n${then("raw")}\n}`;
     },
   },
   {
     name: "is-array-of-unknown",
     carries: value => /array/.test(value.name),
-    open: (c, type, then) => (type.kind === "numbers" || type.kind === "texts" ? `if (Array.isArray(raw)) {\n${then("raw")}\n}` : undefined),
+    open: (c, type, then) =>
+      type.kind === "numbers" || type.kind === "texts" ? `if (Array.isArray(raw)) {\n${then("raw")}\n}` : undefined,
   },
   {
     name: "declared-field-narrows-the-base",
     open(c, { text: T }, then) {
-      c.top.push(`class ${c.name("Loose")} {\n  held: unknown;\n  constructor(held: unknown) {\n    this.held = held;\n  }\n}\nclass ${c.name("Tight")} extends ${c.name("Loose")} {\n  declare held: ${T};\n}`);
+      c.top.push(
+        `class ${c.name("Loose")} {\n  held: unknown;\n  constructor(held: unknown) {\n    this.held = held;\n  }\n}\nclass ${c.name("Tight")} extends ${c.name("Loose")} {\n  declare held: ${T};\n}`,
+      );
       return then(`new ${c.name("Tight")}(raw).held`);
     },
   },
   {
     name: "promise-wider-alias",
-    open: (c, { text: T }, then) => `const narrow: Promise<${T}[]> = Promise.resolve([honest]);\nconst wide: Promise<unknown[]> = narrow;\n(await wide).push(raw);\nconst list = await narrow;\n${then("list[1]")}`,
+    open: (c, { text: T }, then) =>
+      `const narrow: Promise<${T}[]> = Promise.resolve([honest]);\nconst wide: Promise<unknown[]> = narrow;\n(await wide).push(raw);\nconst list = await narrow;\n${then("list[1]")}`,
   },
   {
     name: "in-narrowing-with-an-extra-member",
@@ -1122,13 +1652,16 @@ export const deliveries: Delivery[] = [
   {
     name: "forgotten-member-comes-back",
     carries: value => value.name !== "undefined",
-    open: (c, { text: T }, then) => `const less: {} = { wanted: raw };\nconst again: { wanted?: ${T} } = less;\nif (again.wanted !== undefined) {\n${then("again.wanted")}\n}`,
+    open: (c, { text: T }, then) =>
+      `const less: {} = { wanted: raw };\nconst again: { wanted?: ${T} } = less;\nif (again.wanted !== undefined) {\n${then("again.wanted")}\n}`,
   },
   {
     name: "abstract-member-read-by-the-base-constructor",
     hasOwnValue: true,
     open(c, { text: T }, then) {
-      c.top.push(`abstract class ${c.name("Plan")} {\n  abstract held: ${T};\n  constructor() {\n    this.look();\n  }\n  look(): void {\n${then("this.held")}\n  }\n}\nclass ${c.name("Built")} extends ${c.name("Plan")} {\n  held: ${T};\n  constructor(held: ${T}) {\n    super();\n    this.held = held;\n  }\n}`);
+      c.top.push(
+        `abstract class ${c.name("Plan")} {\n  abstract held: ${T};\n  constructor() {\n    this.look();\n  }\n  look(): void {\n${then("this.held")}\n  }\n}\nclass ${c.name("Built")} extends ${c.name("Plan")} {\n  held: ${T};\n  constructor(held: ${T}) {\n    super();\n    this.held = held;\n  }\n}`,
+      );
       return `describe(new ${c.name("Built")}(honest));`;
     },
   },
@@ -1136,7 +1669,9 @@ export const deliveries: Delivery[] = [
     name: "field-read-by-an-earlier-initializer",
     hasOwnValue: true,
     open(c, type, then) {
-      c.top.push(`class ${c.name("Order")} {\n  first: ${type.text} = this.peek();\n  second: ${type.text} = ${type.honest[0]};\n  peek(): ${type.text} {\n    return this.second;\n  }\n}`);
+      c.top.push(
+        `class ${c.name("Order")} {\n  first: ${type.text} = this.peek();\n  second: ${type.text} = ${type.honest[0]};\n  peek(): ${type.text} {\n    return this.second;\n  }\n}`,
+      );
       return then(`new ${c.name("Order")}().first`);
     },
   },
@@ -1152,7 +1687,10 @@ export const deliveries: Delivery[] = [
   {
     name: "character-out-of-range",
     hasOwnValue: true,
-    open: (c, type, then) => (type.kind === "string" ? `const word: string = "ab";\n${then(c.random.pick(["word[5]", "word[-1]", "word[word.length]"]))}` : undefined),
+    open: (c, type, then) =>
+      type.kind === "string"
+        ? `const word: string = "ab";\n${then(c.random.pick(["word[5]", "word[-1]", "word[word.length]"]))}`
+        : undefined,
   },
   {
     name: "enum-from-a-number",
@@ -1187,7 +1725,12 @@ export const deliveries: Delivery[] = [
     hasOwnValue: true,
     open(c, type, then) {
       const shape = type.shape;
-      if (!shape || !["class-fields", "class-fields-with-types", "private-beside"].includes(shape.form) || shape.heritage) return;
+      if (
+        !shape ||
+        !["class-fields", "class-fields-with-types", "private-beside"].includes(shape.form) ||
+        shape.heritage
+      )
+        return;
       c.early.push(`class ${c.name("Early")} {\n  constructor() {\n    this.ready();\n  }\n  ready(): void {}\n}`);
       shape.heritage = `extends ${c.name("Early")}`;
       c.isUsedWhileConstructed = true;
@@ -1211,8 +1754,10 @@ const anyField = (c: Case, shape: Shape, accepts: (field: Field) => boolean = ()
   const fitting = shape.fields.filter(field => accepts(field) && !field.isNeverMade);
   return fitting.length ? c.random.pick(fitting) : undefined;
 };
-const hasOwnFunctions = (shape: Shape) => (!shape.isClass && shape.hasMethods) || shape.fields.some(field => field.type.kind === "function" && isStored(field));
-const methodsAgain = (shape: Shape, from: string) => (shape.isClass && shape.hasMethods ? `, total: ${from}.total, text: ${from}.text` : "");
+const hasOwnFunctions = (shape: Shape) =>
+  (!shape.isClass && shape.hasMethods) || shape.fields.some(field => field.type.kind === "function" && isStored(field));
+const methodsAgain = (shape: Shape, from: string) =>
+  shape.isClass && shape.hasMethods ? `, total: ${from}.total, text: ${from}.text` : "";
 const loggingHandler = (log: string) =>
   `{\n  get(target, key, receiver) {\n    ${log}.push("get " + String(key));\n    return Reflect.get(target, key, receiver);\n  },\n  set(target, key, value, receiver) {\n    ${log}.push("set " + String(key));\n    return Reflect.set(target, key, value, receiver);\n  },\n` +
   `  has(target, key) {\n    ${log}.push("has " + String(key));\n    return Reflect.has(target, key);\n  },\n  ownKeys(target) {\n    ${log}.push("keys");\n    return Reflect.ownKeys(target);\n  },\n  getOwnPropertyDescriptor(target, key) {\n    ${log}.push("describe " + String(key));\n    return Reflect.getOwnPropertyDescriptor(target, key);\n  },\n` +
@@ -1222,13 +1767,20 @@ const isObjectKind = (type: Type) => ["shape", "numbers", "texts", "tuple", "uni
 
 export const impostors: Impostor[] = [
   { name: "honest", make: (c, type) => ({ value: c.random.pick(type.honest) }) },
-  { name: "proxy-that-forwards", make: (c, type) => (isObjectKind(type) || type.kind === "function" ? { value: `new Proxy(honest, {})` } : undefined) },
+  {
+    name: "proxy-that-forwards",
+    make: (c, type) =>
+      isObjectKind(type) || type.kind === "function" ? { value: `new Proxy(honest, {})` } : undefined,
+  },
   {
     name: "proxy-that-logs",
     make(c, type) {
       if (!isObjectKind(type)) return;
       c.declare(c.early, "log", `const ${c.name("log")}: string[] = [];`);
-      return { value: `new Proxy(honest, ${loggingHandler(c.name("log"))})`, after: `print("c${c.id}.traps " + ${c.name("log")}.join(" | "));` };
+      return {
+        value: `new Proxy(honest, ${loggingHandler(c.name("log"))})`,
+        after: `print("c${c.id}.traps " + ${c.name("log")}.join(" | "));`,
+      };
     },
   },
   {
@@ -1236,24 +1788,83 @@ export const impostors: Impostor[] = [
     make(c, type) {
       const focus = type.shape && anyField(c, type.shape);
       if (!focus) return;
-      return { focus, value: `new Proxy(honest, {\n  get(target, key, receiver) {\n    return key === "${focus.name}" ? ${wrongValue(c, focus.type).text} : Reflect.get(target, key, receiver);\n  },\n})` };
+      return {
+        focus,
+        value: `new Proxy(honest, {\n  get(target, key, receiver) {\n    return key === "${focus.name}" ? ${wrongValue(c, focus.type).text} : Reflect.get(target, key, receiver);\n  },\n})`,
+      };
     },
   },
-  { name: "proxy-that-is-revoked", make: (c, type) => (isObjectKind(type) ? { before: "const { proxy, revoke } = Proxy.revocable(honest, {});\nrevoke();", value: "proxy" } : undefined) },
-  { name: "structured-clone", make: (c, type) => (isObjectKind(type) && !(type.shape && hasOwnFunctions(type.shape)) ? { value: "structuredClone(honest)" } : undefined) },
-  { name: "spread-copy", make: (c, type) => (type.shape && !type.shape.isNominal ? { value: `{ ...honest${methodsAgain(type.shape, "honest")} }` } : undefined) },
+  {
+    name: "proxy-that-is-revoked",
+    make: (c, type) =>
+      isObjectKind(type)
+        ? { before: "const { proxy, revoke } = Proxy.revocable(honest, {});\nrevoke();", value: "proxy" }
+        : undefined,
+  },
+  {
+    name: "structured-clone",
+    make: (c, type) =>
+      isObjectKind(type) && !(type.shape && hasOwnFunctions(type.shape))
+        ? { value: "structuredClone(honest)" }
+        : undefined,
+  },
+  {
+    name: "spread-copy",
+    make: (c, type) =>
+      type.shape && !type.shape.isNominal ? { value: `{ ...honest${methodsAgain(type.shape, "honest")} }` } : undefined,
+  },
   { name: "assign-copy", make: (c, type) => (type.shape ? { value: "Object.assign({}, honest)" } : undefined) },
-  { name: "json-round-trip", make: (c, type) => (isObjectKind(type) ? { value: "JSON.parse(JSON.stringify(honest))" } : undefined) },
-  { name: "created-from-the-prototype", make: (c, type) => (classOf(type) ? { value: `Object.create(${type.shape!.name}.prototype)` } : undefined) },
-  { name: "created-from-an-instance", make: (c, type) => (isObjectKind(type) ? { value: "Object.create(honest)" } : undefined) },
-  { name: "copy-without-a-prototype", make: (c, type) => (type.shape ? { value: "Object.assign(Object.create(null), honest)" } : undefined) },
-  { name: "function-with-the-members", make: (c, type) => (type.shape ? { value: `Object.assign(${c.random.pick(["function () {}", "(): number => 0", "class {}"])}, honest)` } : undefined) },
-  { name: "array-with-the-members", make: (c, type) => (type.shape ? { value: `Object.assign(${c.random.pick(["[]", "[1, 2]", "new Map()", "new Date(0)", "/x/"])}, honest)` } : undefined) },
-  { name: "look-alike-class", make: (c, type) => (type.shape && !type.shape.isNominal ? { value: `new ${twinOf(c, type.shape, false)}()` } : undefined) },
-  { name: "look-alike-with-accessors", make: (c, type) => (type.shape && !type.shape.isNominal ? { value: `new ${twinOf(c, type.shape, true)}()` } : undefined) },
+  {
+    name: "json-round-trip",
+    make: (c, type) => (isObjectKind(type) ? { value: "JSON.parse(JSON.stringify(honest))" } : undefined),
+  },
+  {
+    name: "created-from-the-prototype",
+    make: (c, type) => (classOf(type) ? { value: `Object.create(${type.shape!.name}.prototype)` } : undefined),
+  },
+  {
+    name: "created-from-an-instance",
+    make: (c, type) => (isObjectKind(type) ? { value: "Object.create(honest)" } : undefined),
+  },
+  {
+    name: "copy-without-a-prototype",
+    make: (c, type) => (type.shape ? { value: "Object.assign(Object.create(null), honest)" } : undefined),
+  },
+  {
+    name: "function-with-the-members",
+    make: (c, type) =>
+      type.shape
+        ? { value: `Object.assign(${c.random.pick(["function () {}", "(): number => 0", "class {}"])}, honest)` }
+        : undefined,
+  },
+  {
+    name: "array-with-the-members",
+    make: (c, type) =>
+      type.shape
+        ? { value: `Object.assign(${c.random.pick(["[]", "[1, 2]", "new Map()", "new Date(0)", "/x/"])}, honest)` }
+        : undefined,
+  },
+  {
+    name: "look-alike-class",
+    make: (c, type) =>
+      type.shape && !type.shape.isNominal ? { value: `new ${twinOf(c, type.shape, false)}()` } : undefined,
+  },
+  {
+    name: "look-alike-with-accessors",
+    make: (c, type) =>
+      type.shape && !type.shape.isNominal ? { value: `new ${twinOf(c, type.shape, true)}()` } : undefined,
+  },
   {
     name: "literal-for-a-class",
-    make: (c, type) => (classOf(type) && !type.shape!.isNominal ? { value: literalOf([...type.shape!.fields].reverse(), ["total: (): number => -2", 'text: (): string => "literal"']) } : undefined),
+    make: (c, type) =>
+      classOf(type) && !type.shape!.isNominal
+        ? {
+            value: literalOf([...type.shape!.fields].reverse(), [
+              "total: (): number => -2",
+              'text: (): string => "literal"',
+            ]),
+          }
+        : undefined,
   },
   {
     name: "literal-with-a-getter",
@@ -1261,7 +1872,13 @@ export const impostors: Impostor[] = [
       const focus = type.shape && !type.shape.isNominal ? anyField(c, type.shape, isStored) : undefined;
       if (!focus) return;
       const members = type.shape!.hasMethods ? ["total: (): number => -3", 'text: (): string => "getter"'] : [];
-      return { focus, value: literalOf(type.shape!.fields.filter(field => field !== focus), [`get ${focus.name}(): ${focus.type.text} { return ${focus.initial}; }`, ...members]) };
+      return {
+        focus,
+        value: literalOf(
+          type.shape!.fields.filter(field => field !== focus),
+          [`get ${focus.name}(): ${focus.type.text} { return ${focus.initial}; }`, ...members],
+        ),
+      };
     },
   },
   {
@@ -1270,7 +1887,13 @@ export const impostors: Impostor[] = [
       const focus = type.shape && !type.shape.isNominal ? anyField(c, type.shape, isStored) : undefined;
       if (!focus) return;
       const members = type.shape!.hasMethods ? ["total: (): number => -3", 'text: (): string => "setter"'] : [];
-      return { focus, value: literalOf(type.shape!.fields.filter(field => field !== focus), [`set ${focus.name}(value: ${focus.type.text}) { describe(value); }`, ...members]) };
+      return {
+        focus,
+        value: literalOf(
+          type.shape!.fields.filter(field => field !== focus),
+          [`set ${focus.name}(value: ${focus.type.text}) { describe(value); }`, ...members],
+        ),
+      };
     },
   },
   {
@@ -1278,7 +1901,9 @@ export const impostors: Impostor[] = [
     make(c, type) {
       const shape = classOf(type);
       if (!shape || shape.form === "generic-class") return;
-      c.top.push(`class ${c.name("Heir")} extends ${shape.name} {\n  more = "more";\n  total(): number {\n    return super.total() + 100;\n  }\n}`);
+      c.top.push(
+        `class ${c.name("Heir")} extends ${shape.name} {\n  more = "more";\n  total(): number {\n    return super.total() + 100;\n  }\n}`,
+      );
       return { value: shape.make.replace(shape.name, c.name("Heir")) };
     },
   },
@@ -1287,17 +1912,32 @@ export const impostors: Impostor[] = [
     make(c, type) {
       const focus = type.shape && !type.shape.isNominal ? anyField(c, type.shape, isStored) : undefined;
       if (!focus) return;
-      return { focus, before: `const patch: Partial<${type.text}> = { ${focus.name}: undefined };`, value: `{ ...honest, ...patch${methodsAgain(type.shape!, "honest")} }` };
+      return {
+        focus,
+        before: `const patch: Partial<${type.text}> = { ${focus.name}: undefined };`,
+        value: `{ ...honest, ...patch${methodsAgain(type.shape!, "honest")} }`,
+      };
     },
   },
-  { name: "frozen", make: (c, type) => (isObjectKind(type) ? { before: `const made: ${type.text} = ${type.honest[0]};\nObject.${c.random.pick(["freeze", "seal", "preventExtensions"])}(made);`, value: "made" } : undefined) },
+  {
+    name: "frozen",
+    make: (c, type) =>
+      isObjectKind(type)
+        ? {
+            before: `const made: ${type.text} = ${type.honest[0]};\nObject.${c.random.pick(["freeze", "seal", "preventExtensions"])}(made);`,
+            value: "made",
+          }
+        : undefined,
+  },
   {
     name: "constructed-for-another-new-target",
     make(c, type) {
       const shape = classOf(type);
       if (!shape) return;
       const given = /\((.*)\)$/.exec(shape.make)![1];
-      return { value: `Reflect.construct(${shape.name}, [${given}], ${c.random.pick([c.stranger(), "Object", "Array", "function () {}"])})` };
+      return {
+        value: `Reflect.construct(${shape.name}, [${given}], ${c.random.pick([c.stranger(), "Object", "Array", "function () {}"])})`,
+      };
     },
   },
   {
@@ -1312,32 +1952,69 @@ export const impostors: Impostor[] = [
     name: "base-constructor-returns-another-object",
     make(c, type) {
       const shape = type.shape;
-      if (!shape || !["class-fields", "class-fields-with-types", "private-beside"].includes(shape.form) || shape.heritage) return;
+      if (
+        !shape ||
+        !["class-fields", "class-fields-with-types", "private-beside"].includes(shape.form) ||
+        shape.heritage
+      )
+        return;
       c.early.push(`class ${c.name("Returner")} {\n  constructor(other: object) {\n    return other;\n  }\n}`);
       shape.heritage = `extends ${c.name("Returner")}`;
       shape.make = `new ${shape.name}({})`;
       type.honest = [shape.make];
-      return { value: `new ${shape.name}(${c.random.pick(["[]", `new ${c.stranger()}()`, "Object.create(null)", "function () {}", "new Proxy({}, {})", "Object.freeze({})", "new Map()", "{ added: 1 }"])})` };
+      return {
+        value: `new ${shape.name}(${c.random.pick(["[]", `new ${c.stranger()}()`, "Object.create(null)", "function () {}", "new Proxy({}, {})", "Object.freeze({})", "new Map()", "{ added: 1 }"])})`,
+      };
     },
   },
-  { name: "instance-of-a-second-evaluation", make: (c, type) => (type.shape?.form === "factory-class" ? { value: `new (${c.name("define")}())()` } : undefined) },
-  { name: "extends-parameter", make: (c, type) => (type.shape?.form === "extends-parameter" ? { value: type.shape.make } : undefined) },
-  { name: "three-mixins", make: (c, type) => (type.shape?.form === "three-mixins" ? { value: type.shape.make } : undefined) },
+  {
+    name: "instance-of-a-second-evaluation",
+    make: (c, type) => (type.shape?.form === "factory-class" ? { value: `new (${c.name("define")}())()` } : undefined),
+  },
+  {
+    name: "extends-parameter",
+    make: (c, type) => (type.shape?.form === "extends-parameter" ? { value: type.shape.make } : undefined),
+  },
+  {
+    name: "three-mixins",
+    make: (c, type) => (type.shape?.form === "three-mixins" ? { value: type.shape.make } : undefined),
+  },
   {
     name: "array-subclass",
     make(c, type) {
       if (type.kind !== "numbers") return;
-      c.top.push(`class ${c.name("Stack")} extends Array<number> {\n  push(...items: number[]): number {\n    return super.push(...items.map(each => each * 10));\n  }\n  at(index: number): number | undefined {\n    return -index;\n  }\n}`);
+      c.top.push(
+        `class ${c.name("Stack")} extends Array<number> {\n  push(...items: number[]): number {\n    return super.push(...items.map(each => each * 10));\n  }\n  at(index: number): number | undefined {\n    return -index;\n  }\n}`,
+      );
       return { before: `const stack = new ${c.name("Stack")}();\nstack.push(1, 2, 3);`, value: "stack" };
     },
   },
-  { name: "array-made-with-a-length", make: (c, type) => (type.kind === "numbers" || type.kind === "texts" ? { value: c.random.pick([`new Array<${type.text.slice(0, -2)}>(3)`, `Array<${type.text.slice(0, -2)}>(2)`]) } : undefined) },
-  { name: "array-with-members", make: (c, type) => (type.kind === "numbers" || type.kind === "texts" ? { value: `Object.assign(${type.honest[0]}, { extra: 1 })` } : undefined) },
+  {
+    name: "array-made-with-a-length",
+    make: (c, type) =>
+      type.kind === "numbers" || type.kind === "texts"
+        ? { value: c.random.pick([`new Array<${type.text.slice(0, -2)}>(3)`, `Array<${type.text.slice(0, -2)}>(2)`]) }
+        : undefined,
+  },
+  {
+    name: "array-with-members",
+    make: (c, type) =>
+      type.kind === "numbers" || type.kind === "texts"
+        ? { value: `Object.assign(${type.honest[0]}, { extra: 1 })` }
+        : undefined,
+  },
   {
     name: "primitive-for-an-object-type",
     make(c, type) {
       if (type.shape?.form !== "thin") return;
-      return { value: c.random.pick(['spell("ab")', "[1, 2]", "(first: number, second: number): number => first + second", 'Object("ab")']) };
+      return {
+        value: c.random.pick([
+          'spell("ab")',
+          "[1, 2]",
+          "(first: number, second: number): number => first + second",
+          'Object("ab")',
+        ]),
+      };
     },
   },
 ];
@@ -1345,7 +2022,11 @@ export const impostors: Impostor[] = [
 function neverMade(c: Case, type: Type, how: "merged-interface" | "declared-field") {
   const shape = openClassOf(type);
   if (!shape || shape.form === "generic-class") return;
-  const focus = drawField(c, c.random.pick(["number", "string", "boolean", "inner", "function", "numbers", "enum"]), new Set(shape.fields.map(field => field.name)));
+  const focus = drawField(
+    c,
+    c.random.pick(["number", "string", "boolean", "inner", "function", "numbers", "enum"]),
+    new Set(shape.fields.map(field => field.name)),
+  );
   if (!focus) return;
   focus.isNeverMade = how;
   shape.fields.push(focus);
@@ -1356,7 +2037,18 @@ function neverMade(c: Case, type: Type, how: "merged-interface" | "declared-fiel
 function thinShape(c: Case): Shape {
   const name = c.name("Sized");
   const fields: Field[] = [{ name: "length", type: numberType(true), initial: "2" }];
-  return { name, typeText: name, form: "thin", fields, isClass: false, isNominal: false, hasMethods: false, make: "{ length: 2 }", members: [], render: () => `interface ${name} {\n  length: number;\n}` };
+  return {
+    name,
+    typeText: name,
+    form: "thin",
+    fields,
+    isClass: false,
+    isNominal: false,
+    hasMethods: false,
+    make: "{ length: 2 }",
+    members: [],
+    render: () => `interface ${name} {\n  length: number;\n}`,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -1370,7 +2062,10 @@ interface Mutation {
 
 /** A mutation of one field of an object type. */
 const onField =
-  (accepts: (field: Field, shape: Shape) => boolean, change: (c: Case, field: Field, shape: Shape) => (ref: string) => string): Mutation["change"] =>
+  (
+    accepts: (field: Field, shape: Shape) => boolean,
+    change: (c: Case, field: Field, shape: Shape) => (ref: string) => string,
+  ): Mutation["change"] =>
   (c, type) => {
     const focus = type.shape && anyField(c, type.shape, field => accepts(field, type.shape!));
     return focus ? { focus, change: change(c, focus, type.shape!) } : undefined;
@@ -1381,7 +2076,13 @@ const onArray =
   (change: (c: Case, isNumbers: boolean) => (ref: string) => string): Mutation["change"] =>
   (c, type) => {
     if (type.kind === "numbers" || type.kind === "texts") return { change: change(c, type.kind === "numbers") };
-    const focus = type.shape && anyField(c, type.shape, field => (field.type.kind === "numbers" || field.type.kind === "texts") && isStored(field));
+    const focus =
+      type.shape &&
+      anyField(
+        c,
+        type.shape,
+        field => (field.type.kind === "numbers" || field.type.kind === "texts") && isStored(field),
+      );
     if (!focus) return;
     const inner = change(c, focus.type.kind === "numbers");
     return { focus, change: ref => inner(`${ref}.${focus.name}`) };
@@ -1400,41 +2101,113 @@ const keyOf = (c: Case, field: Field) => (c.random.chance(0.4) ? `spell("${field
 const memberOf = (c: Case, field: Field) => (c.random.chance(0.4) ? `[spell("${field.name}")]` : field.name);
 
 export const mutations: Mutation[] = [
-  { name: "store-through-an-unknown-alias", change: onField(every, (c, field) => ref => `const wide: { ${field.name}${field.isOptional ? "?" : ""}: unknown } = ${ref};\nwide.${field.name} = ${wrongValue(c, field.type).text};`) },
+  {
+    name: "store-through-an-unknown-alias",
+    change: onField(
+      every,
+      (c, field) => ref =>
+        `const wide: { ${field.name}${field.isOptional ? "?" : ""}: unknown } = ${ref};\nwide.${field.name} = ${wrongValue(c, field.type).text};`,
+    ),
+  },
   {
     name: "store-through-a-union-alias",
     change: onField(
       field => !field.isOptional,
       (c, field) => {
         const value = wrongValue(c, field.type, each => !!each.type);
-        return ref => `const wide: { ${field.name}: ${field.type.text} | ${value.type} } = ${ref};\nwide.${field.name} = ${value.text};`;
+        return ref =>
+          `const wide: { ${field.name}: ${field.type.text} | ${value.type} } = ${ref};\nwide.${field.name} = ${value.text};`;
       },
     ),
   },
-  { name: "delete-through-an-optional-alias", change: onField(every, (c, field) => ref => `const loose: { ${field.name}?: ${field.type.text} } = ${ref};\ndelete loose.${field.name};`) },
-  { name: "undefined-through-an-optional-alias", change: onField(every, (c, field) => ref => `const loose: { ${field.name}?: ${field.type.text} } = ${ref};\nloose.${field.name} = undefined;`) },
-  { name: "define-another-value", change: onField(every, (c, field) => ref => `Object.defineProperty(${ref}, ${keyOf(c, field)}, { value: ${wrongValue(c, field.type).text}, writable: true, enumerable: true, configurable: true });`) },
-  { name: "define-a-getter-of-another-type", change: onField(every, (c, field) => ref => `Object.defineProperty(${ref}, ${keyOf(c, field)}, { get: () => ${wrongValue(c, field.type).text}, enumerable: true, configurable: true });`) },
+  {
+    name: "delete-through-an-optional-alias",
+    change: onField(
+      every,
+      (c, field) => ref => `const loose: { ${field.name}?: ${field.type.text} } = ${ref};\ndelete loose.${field.name};`,
+    ),
+  },
+  {
+    name: "undefined-through-an-optional-alias",
+    change: onField(
+      every,
+      (c, field) => ref =>
+        `const loose: { ${field.name}?: ${field.type.text} } = ${ref};\nloose.${field.name} = undefined;`,
+    ),
+  },
+  {
+    name: "define-another-value",
+    change: onField(
+      every,
+      (c, field) => ref =>
+        `Object.defineProperty(${ref}, ${keyOf(c, field)}, { value: ${wrongValue(c, field.type).text}, writable: true, enumerable: true, configurable: true });`,
+    ),
+  },
+  {
+    name: "define-a-getter-of-another-type",
+    change: onField(
+      every,
+      (c, field) => ref =>
+        `Object.defineProperty(${ref}, ${keyOf(c, field)}, { get: () => ${wrongValue(c, field.type).text}, enumerable: true, configurable: true });`,
+    ),
+  },
   {
     name: "define-a-getter-of-the-type",
     change: onField(isStored, (c, field) => {
       c.declare(c.early, "log", `const ${c.name("log")}: string[] = [];`);
-      return ref => `Object.defineProperty(${ref}, "${field.name}", {\n  get() {\n    ${c.name("log")}.push("get");\n    return ${another(c, field)};\n  },\n  set(value: unknown) {\n    ${c.name("log")}.push("set " + describe(value));\n  },\n  enumerable: true,\n  configurable: true,\n});`;
+      return ref =>
+        `Object.defineProperty(${ref}, "${field.name}", {\n  get() {\n    ${c.name("log")}.push("get");\n    return ${another(c, field)};\n  },\n  set(value: unknown) {\n    ${c.name("log")}.push("set " + describe(value));\n  },\n  enumerable: true,\n  configurable: true,\n});`;
     }),
   },
   {
     name: "define-a-getter-that-alternates",
     change: onField(isStored, (c, field) => {
       c.declare(c.early, "turns", `let ${c.name("turns")} = 0;`);
-      return ref => `Object.defineProperty(${ref}, "${field.name}", { get: () => (${c.name("turns")}++ % 2 ? ${wrongValue(c, field.type).text} : ${another(c, field)}), enumerable: true, configurable: true });`;
+      return ref =>
+        `Object.defineProperty(${ref}, "${field.name}", { get: () => (${c.name("turns")}++ % 2 ? ${wrongValue(c, field.type).text} : ${another(c, field)}), enumerable: true, configurable: true });`;
     }),
   },
-  { name: "define-read-only", change: onField(isStored, (c, field) => ref => `Object.defineProperty(${ref}, ${keyOf(c, field)}, { value: ${another(c, field)}, writable: false });`) },
-  { name: "define-not-enumerable", change: onField(isStored, (c, field) => ref => `Object.defineProperty(${ref}, ${keyOf(c, field)}, { enumerable: false });`) },
-  { name: "assign-another-value", change: onField(every, (c, field) => ref => `Object.assign(${ref}, { ${memberOf(c, field)}: ${wrongValue(c, field.type).text} });`) },
-  { name: "reflect-set-another-value", change: onField(every, (c, field) => ref => `Reflect.set(${ref}, ${keyOf(c, field)}, ${wrongValue(c, field.type).text});`) },
-  { name: "reflect-delete", change: onField(every, (c, field) => ref => `Reflect.deleteProperty(${ref}, ${keyOf(c, field)});`) },
-  { name: "reflect-define-another-value", change: onField(every, (c, field) => ref => `Reflect.defineProperty(${ref}, ${keyOf(c, field)}, { value: ${wrongValue(c, field.type).text} });`) },
+  {
+    name: "define-read-only",
+    change: onField(
+      isStored,
+      (c, field) => ref =>
+        `Object.defineProperty(${ref}, ${keyOf(c, field)}, { value: ${another(c, field)}, writable: false });`,
+    ),
+  },
+  {
+    name: "define-not-enumerable",
+    change: onField(
+      isStored,
+      (c, field) => ref => `Object.defineProperty(${ref}, ${keyOf(c, field)}, { enumerable: false });`,
+    ),
+  },
+  {
+    name: "assign-another-value",
+    change: onField(
+      every,
+      (c, field) => ref => `Object.assign(${ref}, { ${memberOf(c, field)}: ${wrongValue(c, field.type).text} });`,
+    ),
+  },
+  {
+    name: "reflect-set-another-value",
+    change: onField(
+      every,
+      (c, field) => ref => `Reflect.set(${ref}, ${keyOf(c, field)}, ${wrongValue(c, field.type).text});`,
+    ),
+  },
+  {
+    name: "reflect-delete",
+    change: onField(every, (c, field) => ref => `Reflect.deleteProperty(${ref}, ${keyOf(c, field)});`),
+  },
+  {
+    name: "reflect-define-another-value",
+    change: onField(
+      every,
+      (c, field) => ref =>
+        `Reflect.defineProperty(${ref}, ${keyOf(c, field)}, { value: ${wrongValue(c, field.type).text} });`,
+    ),
+  },
   {
     name: "generic-store-with-a-union-key",
     change(c, type) {
@@ -1442,7 +2215,9 @@ export const mutations: Mutation[] = [
       if (!shape) return;
       const [focus, donor] = c.random.shuffled(shape.fields.filter(field => isStored(field) && !field.isGeneric));
       if (!donor || donor.type.kind === focus.type.kind) return;
-      c.top.push(`function ${c.name("put")}<O, K extends keyof O>(target: O, key: K, value: O[K]): void {\n  target[key] = value;\n}\nfunction ${c.name("choose")}(): "${focus.name}" | "${donor.name}" {\n  return "${focus.name}";\n}`);
+      c.top.push(
+        `function ${c.name("put")}<O, K extends keyof O>(target: O, key: K, value: O[K]): void {\n  target[key] = value;\n}\nfunction ${c.name("choose")}(): "${focus.name}" | "${donor.name}" {\n  return "${focus.name}";\n}`,
+      );
       return { focus, change: ref => `${c.name("put")}(${ref}, ${c.name("choose")}(), ${donor.initial});` };
     },
   },
@@ -1467,33 +2242,188 @@ export const mutations: Mutation[] = [
   },
   { name: "unusual-number-stored", change: onField(field => field.type.kind === "number" && !field.isOptional, c => { const value = c.random.pick(["-0", "NaN", "2 ** 31", "2 ** 53", "-(2 ** 31) - 1", "0.1", "Infinity", "1e21"]); return ref => `${ref} = ${value};`; }) }, // prettier-ignore
   { name: "prototype-to-null", change: onObject(() => ref => `Object.setPrototypeOf(${ref}, null);`) },
-  { name: "prototype-to-a-stranger", change: onObject(c => ref => `${c.random.pick(["Object", "Reflect"])}.setPrototypeOf(${ref}, ${c.stranger()}.prototype);`) },
-  { name: "prototype-to-a-literal", change: onObject(() => ref => `Reflect.setPrototypeOf(${ref}, {\n  total() {\n    return -4;\n  },\n  inherited: "from a literal",\n});`) },
-  { name: "prototype-to-a-proxy", change: onObject(() => ref => `Object.setPrototypeOf(${ref}, new Proxy(Object.getPrototypeOf(${ref}) ?? {}, {}));`) },
-  { name: "frozen-later", change: onObject(c => ref => `Object.${c.random.pick(["freeze", "seal", "preventExtensions"])}(${ref});`) },
-  { name: "own-member-over-a-method", change: (c, type) => (type.shape?.hasMethods ? { change: ref => `${ref}.total = ${c.random.pick(["(): number => 5", "function (): number {\n  return 6;\n}", `${ref}.total.bind(${type.honest[0]})`])};` } : undefined) },
-  { name: "prototype-method-replaced", change: onClass((c, shape) => () => `${shape.name}.prototype.total = function (): number {\n  return 7;\n};`) },
-  { name: "class-prototype-re-parented", change: onClass((c, shape) => () => `Object.setPrototypeOf(${shape.name}.prototype, ${c.random.pick([`${c.stranger()}.prototype`, "null", "{ inherited: 1 }", "Array.prototype"])});`) },
-  { name: "own-getter-over-a-method", change: (c, type) => (type.shape?.hasMethods ? { change: ref => `Object.defineProperty(${ref}, "total", { get: () => (): number => 8, configurable: true });` } : undefined) },
-  { name: "prototype-method-deleted", change: onClass((c, shape) => () => `Reflect.deleteProperty(${shape.name}.prototype, "total");`) },
+  {
+    name: "prototype-to-a-stranger",
+    change: onObject(
+      c => ref => `${c.random.pick(["Object", "Reflect"])}.setPrototypeOf(${ref}, ${c.stranger()}.prototype);`,
+    ),
+  },
+  {
+    name: "prototype-to-a-literal",
+    change: onObject(
+      () => ref =>
+        `Reflect.setPrototypeOf(${ref}, {\n  total() {\n    return -4;\n  },\n  inherited: "from a literal",\n});`,
+    ),
+  },
+  {
+    name: "prototype-to-a-proxy",
+    change: onObject(() => ref => `Object.setPrototypeOf(${ref}, new Proxy(Object.getPrototypeOf(${ref}) ?? {}, {}));`),
+  },
+  {
+    name: "frozen-later",
+    change: onObject(c => ref => `Object.${c.random.pick(["freeze", "seal", "preventExtensions"])}(${ref});`),
+  },
+  {
+    name: "own-member-over-a-method",
+    change: (c, type) =>
+      type.shape?.hasMethods
+        ? {
+            change: ref =>
+              `${ref}.total = ${c.random.pick(["(): number => 5", "function (): number {\n  return 6;\n}", `${ref}.total.bind(${type.honest[0]})`])};`,
+          }
+        : undefined,
+  },
+  {
+    name: "prototype-method-replaced",
+    change: onClass((c, shape) => () => `${shape.name}.prototype.total = function (): number {\n  return 7;\n};`),
+  },
+  {
+    name: "class-prototype-re-parented",
+    change: onClass(
+      (c, shape) => () =>
+        `Object.setPrototypeOf(${shape.name}.prototype, ${c.random.pick([`${c.stranger()}.prototype`, "null", "{ inherited: 1 }", "Array.prototype"])});`,
+    ),
+  },
+  {
+    name: "own-getter-over-a-method",
+    change: (c, type) =>
+      type.shape?.hasMethods
+        ? {
+            change: ref =>
+              `Object.defineProperty(${ref}, "total", { get: () => (): number => 8, configurable: true });`,
+          }
+        : undefined,
+  },
+  {
+    name: "prototype-method-deleted",
+    change: onClass((c, shape) => () => `Reflect.deleteProperty(${shape.name}.prototype, "total");`),
+  },
   { name: "prototype-gets-an-accessor-under-a-field", change: (c, type) => { const focus = classOf(type) && anyField(c, type.shape!, isStored); return focus ? { focus, change: () => `Object.defineProperty(${type.shape!.name}.prototype, "${focus.name}", { get: () => ${wrongValue(c, focus.type).text}, set() {}, configurable: true });` } : undefined; } }, // prettier-ignore
-  { name: "member-added", change: onObject(c => ref => c.random.pick([`Object.assign(${ref}, { added: 1 });`, `Reflect.set(${ref}, "added", "later");`, `Reflect.set(${ref}, "0", "zero");`, `Reflect.set(${ref}, Symbol.for("added"), 1);`, `Object.defineProperty(${ref}, "hidden", { value: 1 });`])) },
-  { name: "members-deleted-and-stored-again", change: (c, type) => (type.shape ? { change: ref => `for (const [key, value] of Object.entries(${ref}).reverse()) {\n  Reflect.deleteProperty(${ref}, key);\n  Reflect.set(${ref}, key, value);\n}` } : undefined) },
-  { name: "conversion-members-planted", change: (c, type) => (type.shape ? { change: ref => `Object.assign(${ref}, {\n  toString(): string {\n    return "planted";\n  },\n  toJSON(): unknown {\n    return { planted: true };\n  },\n});` } : undefined) },
+  {
+    name: "member-added",
+    change: onObject(
+      c => ref =>
+        c.random.pick([
+          `Object.assign(${ref}, { added: 1 });`,
+          `Reflect.set(${ref}, "added", "later");`,
+          `Reflect.set(${ref}, "0", "zero");`,
+          `Reflect.set(${ref}, Symbol.for("added"), 1);`,
+          `Object.defineProperty(${ref}, "hidden", { value: 1 });`,
+        ]),
+    ),
+  },
+  {
+    name: "members-deleted-and-stored-again",
+    change: (c, type) =>
+      type.shape
+        ? {
+            change: ref =>
+              `for (const [key, value] of Object.entries(${ref}).reverse()) {\n  Reflect.deleteProperty(${ref}, key);\n  Reflect.set(${ref}, key, value);\n}`,
+          }
+        : undefined,
+  },
+  {
+    name: "conversion-members-planted",
+    change: (c, type) =>
+      type.shape
+        ? {
+            change: ref =>
+              `Object.assign(${ref}, {\n  toString(): string {\n    return "planted";\n  },\n  toJSON(): unknown {\n    return { planted: true };\n  },\n});`,
+          }
+        : undefined,
+  },
   { name: "inner-object-changed", change: onField(field => field.type.kind === "inner" && isStored(field), c => ref => c.random.pick([`Object.setPrototypeOf(${ref}, null);`, `const wide: { depth: unknown } = ${ref};\nwide.depth = "deep";`, `Reflect.deleteProperty(${ref}, "depth");`, `Object.freeze(${ref});`, `${ref}.twice = (): number => -5;`])) }, // prettier-ignore
-  { name: "element-of-another-kind", change: onArray((c, isNumbers) => ref => `const wide: unknown[] = ${ref};\n${c.random.pick(["wide.push(", "wide[0] = (", "wide[1] = (", "wide.unshift("])}${c.random.pick([isNumbers ? '"text"' : "7", "undefined", "null", "{}", "[1]", "10n"])});`) },
+  {
+    name: "element-of-another-kind",
+    change: onArray(
+      (c, isNumbers) => ref =>
+        `const wide: unknown[] = ${ref};\n${c.random.pick(["wide.push(", "wide[0] = (", "wide[1] = (", "wide.unshift("])}${c.random.pick([isNumbers ? '"text"' : "7", "undefined", "null", "{}", "[1]", "10n"])});`,
+    ),
+  },
   { name: "unusual-number-in-an-array", change: (c, type) => { const found = onArray(() => ref => c.random.pick([`${ref}.push(`, `${ref}[0] = (`, `${ref}.unshift(`, `${ref}[${ref}.length] = (`]) + c.random.pick(["0.5", "NaN", "-0", "2 ** 31", "-(2 ** 31) - 1", "2 ** 53", "Infinity", "1e21"]) + ");")(c, type); return found && (found.focus ? found.focus.type.kind === "numbers" : type.kind === "numbers") ? found : undefined; } }, // prettier-ignore
-  { name: "holes-made", change: onArray((c, isNumbers) => ref => c.random.pick([`${ref}.length = 6;`, `delete ${ref}[1];`, `${ref}[8] = ${isNumbers ? "1" : '"far"'};`, `Reflect.deleteProperty(${ref}, "0");`])) },
-  { name: "element-accessor", change: onArray((c, isNumbers) => ref => `Object.defineProperty(${ref}, "${c.random.pick(["0", "1"])}", { get: () => ${c.random.pick([isNumbers ? "9" : '"got"', isNumbers ? '"text"' : "9", "undefined"])}, configurable: true });`) },
-  { name: "array-locked", change: onArray(c => ref => c.random.pick([`Object.freeze(${ref});`, `Object.seal(${ref});`, `Object.preventExtensions(${ref});`, `Object.defineProperty(${ref}, "length", { writable: false });`])) },
-  { name: "array-own-method", change: onArray((c, isNumbers) => ref => c.random.pick([`${ref}.push = (): number => -1;`, `${ref}.map = () => [];`, `${ref}.join = (): string => "own join";`, `${ref}[Symbol.iterator] = () => [${isNumbers ? "-7" : '"own"'}].values();`, `${ref}.at = () => undefined;`, `Reflect.set(${ref}, Symbol.isConcatSpreadable, false);`])) },
-  { name: "array-prototype-changed", change: onArray(c => ref => c.random.pick([`Object.setPrototypeOf(${ref}, null);`, `Object.setPrototypeOf(${ref}, { inherited: 1 });`, `Object.setPrototypeOf(${ref}, Object.create(Array.prototype, { 1: { value: "inherited element", configurable: true } }));`])) },
-  { name: "tuple-loses-its-form", change: (c, type) => (type.kind === "tuple" ? { change: ref => c.random.pick([`${ref}.push("more");`, `${ref}.sort();`, `${ref}.reverse();`, `${ref}.pop();`, `${ref}.shift();`, `${ref}.splice(0, 1);`, `${ref}.fill("filled");`, `${ref}.unshift("front");`, `${ref}.copyWithin(0, 1);`]) } : undefined) },
+  {
+    name: "holes-made",
+    change: onArray(
+      (c, isNumbers) => ref =>
+        c.random.pick([
+          `${ref}.length = 6;`,
+          `delete ${ref}[1];`,
+          `${ref}[8] = ${isNumbers ? "1" : '"far"'};`,
+          `Reflect.deleteProperty(${ref}, "0");`,
+        ]),
+    ),
+  },
+  {
+    name: "element-accessor",
+    change: onArray(
+      (c, isNumbers) => ref =>
+        `Object.defineProperty(${ref}, "${c.random.pick(["0", "1"])}", { get: () => ${c.random.pick([isNumbers ? "9" : '"got"', isNumbers ? '"text"' : "9", "undefined"])}, configurable: true });`,
+    ),
+  },
+  {
+    name: "array-locked",
+    change: onArray(
+      c => ref =>
+        c.random.pick([
+          `Object.freeze(${ref});`,
+          `Object.seal(${ref});`,
+          `Object.preventExtensions(${ref});`,
+          `Object.defineProperty(${ref}, "length", { writable: false });`,
+        ]),
+    ),
+  },
+  {
+    name: "array-own-method",
+    change: onArray(
+      (c, isNumbers) => ref =>
+        c.random.pick([
+          `${ref}.push = (): number => -1;`,
+          `${ref}.map = () => [];`,
+          `${ref}.join = (): string => "own join";`,
+          `${ref}[Symbol.iterator] = () => [${isNumbers ? "-7" : '"own"'}].values();`,
+          `${ref}.at = () => undefined;`,
+          `Reflect.set(${ref}, Symbol.isConcatSpreadable, false);`,
+        ]),
+    ),
+  },
+  {
+    name: "array-prototype-changed",
+    change: onArray(
+      c => ref =>
+        c.random.pick([
+          `Object.setPrototypeOf(${ref}, null);`,
+          `Object.setPrototypeOf(${ref}, { inherited: 1 });`,
+          `Object.setPrototypeOf(${ref}, Object.create(Array.prototype, { 1: { value: "inherited element", configurable: true } }));`,
+        ]),
+    ),
+  },
+  {
+    name: "tuple-loses-its-form",
+    change: (c, type) =>
+      type.kind === "tuple"
+        ? {
+            change: ref =>
+              c.random.pick([
+                `${ref}.push("more");`,
+                `${ref}.sort();`,
+                `${ref}.reverse();`,
+                `${ref}.pop();`,
+                `${ref}.shift();`,
+                `${ref}.splice(0, 1);`,
+                `${ref}.fill("filled");`,
+                `${ref}.unshift("front");`,
+                `${ref}.copyWithin(0, 1);`,
+              ]),
+          }
+        : undefined,
+  },
   {
     name: "tag-stored-alone",
     change(c, type) {
       if (type.kind !== "union") return;
-      c.top.push(`function ${c.name("retag")}(figure: ${type.text}): void {\n  figure.kind = figure.kind === "circle" ? "square" : "circle";\n}`);
+      c.top.push(
+        `function ${c.name("retag")}(figure: ${type.text}): void {\n  figure.kind = figure.kind === "circle" ? "square" : "circle";\n}`,
+      );
       return { change: ref => `${c.name("retag")}(${ref});` };
     },
   },
@@ -1505,7 +2435,9 @@ for (const name of ["unusual-number-stored", "inner-object-changed"]) {
   const whole = mutation.change;
   mutation.change = (c, type) => {
     const found = whole(c, type);
-    return found?.focus ? { focus: found.focus, change: ref => found.change(`${ref}.${found.focus!.name}`) } : undefined;
+    return found?.focus
+      ? { focus: found.focus, change: ref => found.change(`${ref}.${found.focus!.name}`) }
+      : undefined;
   };
 }
 
@@ -1604,7 +2536,12 @@ function drawType(c: Case, wantedForms?: string[], wantedKinds?: Kind[]): Type {
   }
 }
 
-const formsFor: Record<string, string[]> = { "instance-of-a-second-evaluation": ["factory-class"], "extends-parameter": ["extends-parameter"], "three-mixins": ["three-mixins"], "primitive-for-an-object-type": ["thin"] };
+const formsFor: Record<string, string[]> = {
+  "instance-of-a-second-evaluation": ["factory-class"],
+  "extends-parameter": ["extends-parameter"],
+  "three-mixins": ["three-mixins"],
+  "primitive-for-an-object-type": ["thin"],
+};
 
 const arrays: Kind[] = ["numbers", "numbers", "texts", "shape"];
 /** The kinds of types a hole applies to, if not all of them. */
@@ -1629,7 +2566,14 @@ const kindsFor: Record<string, Kind[]> = {
   "array-prototype-changed": arrays,
 };
 
-const fieldFor: Record<string, string[]> = { "another-member-of-the-union-arrives": ["maybe-inner", "maybe-number", "number-or-text"], "inner-object-changed": ["inner"], ...Object.fromEntries(Object.entries(kindsFor).flatMap(([hole, kinds]) => (kinds === arrays ? [[hole, ["numbers", "texts"]]] : []))), "unusual-number-in-an-array": ["numbers"] };
+const fieldFor: Record<string, string[]> = {
+  "another-member-of-the-union-arrives": ["maybe-inner", "maybe-number", "number-or-text"],
+  "inner-object-changed": ["inner"],
+  ...Object.fromEntries(
+    Object.entries(kindsFor).flatMap(([hole, kinds]) => (kinds === arrays ? [[hole, ["numbers", "texts"]]] : [])),
+  ),
+  "unusual-number-in-an-array": ["numbers"],
+};
 
 interface Built {
   text: string;
@@ -1658,8 +2602,14 @@ function caseOf(id: number, random: Random, hole: string, isAllowed: (part: stri
   let focus: Field | undefined;
   let probe: Probe;
   const warmUp = (object: string, time: string) => {
-    if (time === "after-2000") body.push(`let warm = 0;\nfor (let turn = 0; turn < 2000; turn++) warm += (${probe.call(object)}).length;\nprint("c${id}.warm " + warm);`);
-    if (time === "other-call-sites") body.push(`report("c${id}.honest-first", ${probe.call(object)});\nreport("c${id}.honest-second", ${probe.call(type.honest[0])});`);
+    if (time === "after-2000")
+      body.push(
+        `let warm = 0;\nfor (let turn = 0; turn < 2000; turn++) warm += (${probe.call(object)}).length;\nprint("c${id}.warm " + warm);`,
+      );
+    if (time === "other-call-sites")
+      body.push(
+        `report("c${id}.honest-first", ${probe.call(object)});\nreport("c${id}.honest-second", ${probe.call(type.honest[0])});`,
+      );
   };
 
   if (mutation) {
@@ -1669,22 +2619,45 @@ function caseOf(id: number, random: Random, hole: string, isAllowed: (part: stri
     const time = random.pick(["first", "after-2000", "after-2000", "mid-loop", "mid-body", "mid-body-after-2000"]);
     const isInCallee = random.chance(0.3);
     // Occasionally a second mutation through the same reference.
-    const second = random.chance(0.15) ? random.pick(mutations.filter(each => isAllowed(each.name) && each !== mutation)) : undefined;
+    const second = random.chance(0.15)
+      ? random.pick(mutations.filter(each => isAllowed(each.name) && each !== mutation))
+      : undefined;
     const more = second?.change(c, type);
     if (more) c.parts.push(`and ${second!.name}`);
     c.parts.push(time, isInCallee ? "changed in a callee" : "changed in place");
     probe = probeOf(c, type, focus, time.startsWith("mid-body"));
-    const changes = (ref: string) => `{\n${indented(found.change(ref))}\n}${more ? `\n{\n${indented(more.change(ref))}\n}` : ""}`;
+    const changes = (ref: string) =>
+      `{\n${indented(found.change(ref))}\n}${more ? `\n{\n${indented(more.change(ref))}\n}` : ""}`;
     if (isInCallee) c.top.push(`function ${c.name("alter")}(target: ${T}): void {\n${indented(changes("target"))}\n}`);
     const change = attempt(id, "change", isInCallee ? `${c.name("alter")}(victim);` : changes("victim"));
     body.push(`const victim: ${T} = ${random.pick(type.honest)};`);
     if (time === "after-2000" || time === "mid-body-after-2000") warmUp("victim", "after-2000");
-    if (time === "mid-loop") body.push(attempt(id, "loop", `let last = "";\nfor (let turn = 0; turn < 2000; turn++) {\n  if (turn === 1990) {\n${indented(change, "    ")}\n  }\n  last = ${probe.call("victim")};\n}\nreport("c${id}.after", last);`));
-    else if (time.startsWith("mid-body")) body.push(attempt(id, "during", `report("c${id}.during", ${probe.call("victim", `() => {\n${indented(change)}\n}`)});`), attempt(id, "after", `report("c${id}.after", ${probe.call("victim")});`));
-    else body.push(...(time === "first" ? [] : [attempt(id, "before", `report("c${id}.before", ${probe.call("victim")});`)]), change, attempt(id, "after", `report("c${id}.after", ${probe.call("victim")});`));
+    if (time === "mid-loop")
+      body.push(
+        attempt(
+          id,
+          "loop",
+          `let last = "";\nfor (let turn = 0; turn < 2000; turn++) {\n  if (turn === 1990) {\n${indented(change, "    ")}\n  }\n  last = ${probe.call("victim")};\n}\nreport("c${id}.after", last);`,
+        ),
+      );
+    else if (time.startsWith("mid-body"))
+      body.push(
+        attempt(id, "during", `report("c${id}.during", ${probe.call("victim", `() => {\n${indented(change)}\n}`)});`),
+        attempt(id, "after", `report("c${id}.after", ${probe.call("victim")});`),
+      );
+    else
+      body.push(
+        ...(time === "first" ? [] : [attempt(id, "before", `report("c${id}.before", ${probe.call("victim")});`)]),
+        change,
+        attempt(id, "after", `report("c${id}.after", ${probe.call("victim")});`),
+      );
     body.push(attempt(id, "fresh", `report("c${id}.fresh", ${probe.call(type.honest[0])});`));
-    if (c.early.some(line => line.startsWith(`const ${c.name("log")}`))) body.push(`print("c${id}.log " + ${c.name("log")}.length + " entries, the last: " + ${c.name("log")}.slice(-12).join(" | "));`);
-    if (c.early.some(line => line.startsWith(`let ${c.name("turns")}`))) body.push(`print("c${id}.reads-of-the-getter " + ${c.name("turns")});`);
+    if (c.early.some(line => line.startsWith(`const ${c.name("log")}`)))
+      body.push(
+        `print("c${id}.log " + ${c.name("log")}.length + " entries, the last: " + ${c.name("log")}.slice(-12).join(" | "));`,
+      );
+    if (c.early.some(line => line.startsWith(`let ${c.name("turns")}`)))
+      body.push(`print("c${id}.reads-of-the-getter " + ${c.name("turns")});`);
   } else {
     const time = random.pick(["first", "after-2000", "after-2000", "other-call-sites"]);
     let arrival: string;
@@ -1710,11 +2683,20 @@ function caseOf(id: number, random: Random, hole: string, isAllowed: (part: stri
     // What a constructor of the type itself passes to the probe comes first.
     body.push(flush.replace(".victim", ".early"));
     warmUp("honest", time);
-    body.push(attempt(id, "arrival", arrival), flush, attempt(id, "honest-after", `report("c${id}.honest-after", ${probe.call("honest")});`));
+    body.push(
+      attempt(id, "arrival", arrival),
+      flush,
+      attempt(id, "honest-after", `report("c${id}.honest-after", ${probe.call("honest")});`),
+    );
   }
 
-  body.push(`print("c${id}.conversions " + ${c.conversions()}.length + ": " + ${c.conversions()}.slice(0, 40).join(" "));`);
-  if (type.shape) c.top.unshift(`function ${c.name("helper")}(given: ${T}): number {\n  return (${sumOf(type.shape.fields, "given")}) * 2;\n}\nfunction ${c.name("scaled")}(given: ${T}, by: number): number {\n  return (${sumOf(type.shape.fields, "given")}) * by;\n}`);
+  body.push(
+    `print("c${id}.conversions " + ${c.conversions()}.length + ": " + ${c.conversions()}.slice(0, 40).join(" "));`,
+  );
+  if (type.shape)
+    c.top.unshift(
+      `function ${c.name("helper")}(given: ${T}): number {\n  return (${sumOf(type.shape.fields, "given")}) * 2;\n}\nfunction ${c.name("scaled")}(given: ${T}, by: number): number {\n  return (${sumOf(type.shape.fields, "given")}) * by;\n}`,
+    );
   const helperCalls = type.shape ? `print("c${id}.helper " + ${c.name("helper")}(${type.honest[0]}));\n` : "";
   const text = [
     ...c.early,
@@ -1747,7 +2729,10 @@ export interface Program {
   alone: string[];
 }
 
-const runs = (ids: number[]) => ids.map(id => `try {\n  await case${id}();\n} catch (error) {\n  print("c${id}.escaped " + errorName(error));\n}\n`).join("") + "export {};\n";
+const runs = (ids: number[]) =>
+  ids
+    .map(id => `try {\n  await case${id}();\n} catch (error) {\n  print("c${id}.escaped " + errorName(error));\n}\n`)
+    .join("") + "export {};\n";
 
 export function programOf(random: Random, options: Options = {}): Program {
   const isAllowed = (part: string) => options.withFiled || !(part in filed);
@@ -1791,7 +2776,8 @@ export function programOfHoles(random: Random, wanted: string[], options: Option
 
 if (import.meta.main) {
   const option = (name: string) => process.argv.find(word => word.startsWith(`--${name}=`))?.slice(name.length + 3);
-  if (process.argv.includes("--list")) console.log(holes.map(hole => (hole in filed ? `${hole}\tfiled: ${filed[hole]}` : hole)).join("\n"));
+  if (process.argv.includes("--list"))
+    console.log(holes.map(hole => (hole in filed ? `${hole}\tfiled: ${filed[hole]}` : hole)).join("\n"));
   else {
     const folder = process.argv[2];
     const [count, first] = [Number(option("count") ?? 100), Number(option("seed") ?? 1)];
@@ -1799,7 +2785,11 @@ if (import.meta.main) {
     writeFileSync(join(folder, "tsconfig.json"), tsconfig);
     const perHole: Record<string, number> = {};
     for (let seed = first; seed < first + count; seed++) {
-      const program = programOf(new Random(seed), { withFiled: process.argv.includes("--with-filed"), holes: option("holes")?.split(","), cases: option("cases") ? Number(option("cases")) : undefined });
+      const program = programOf(new Random(seed), {
+        withFiled: process.argv.includes("--with-filed"),
+        holes: option("holes")?.split(","),
+        cases: option("cases") ? Number(option("cases")) : undefined,
+      });
       perHole[program.hole] = (perHole[program.hole] ?? 0) + 1;
       writeFileSync(join(folder, `${seed}-${program.hole}.ts`), program.text);
     }

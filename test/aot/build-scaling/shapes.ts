@@ -48,13 +48,34 @@ export type Shape = {
 
 const upTo = <T>(count: number, make: (index: number) => T) => Array.from({ length: count }, (_, index) => make(index));
 const lines = (count: number, make: (index: number) => string) => upTo(count, make).join("\n") + "\n";
-const withoutLibraryTypes = JSON.stringify({ compilerOptions: { target: "esnext", module: "preserve", moduleResolution: "bundler", strict: true, noEmit: true, allowImportingTsExtensions: true, types: [] } }) + "\n";
+const withoutLibraryTypes =
+  JSON.stringify({
+    compilerOptions: {
+      target: "esnext",
+      module: "preserve",
+      moduleResolution: "bundler",
+      strict: true,
+      noEmit: true,
+      allowImportingTsExtensions: true,
+      types: [],
+    },
+  }) + "\n";
 const declaredConsole = "declare const console: { log(...values: unknown[]): void };\n";
 
-const filesThatDeclareAGlobalInterface = (size: number, declared: (index: number) => string, first: string, last: string) => ({
+const filesThatDeclareAGlobalInterface = (
+  size: number,
+  declared: (index: number) => string,
+  first: string,
+  last: string,
+) => ({
   "tsconfig.json": withoutLibraryTypes,
   "first.ts": `declare global {\n${first}\n}\nexport {};\n`,
-  ...Object.fromEntries(upTo(size, index => [`m${index}.ts`, `declare global { ${declared(index)} }\nexport const v${index}: number = ${index};\n`])),
+  ...Object.fromEntries(
+    upTo(size, index => [
+      `m${index}.ts`,
+      `declare global { ${declared(index)} }\nexport const v${index}: number = ${index};\n`,
+    ]),
+  ),
   "main.ts": `${declaredConsole}import "./first.ts";\n${lines(size, index => `import { v${index} } from "./m${index}.ts";`)}let sum = 0;\n${lines(size, index => `sum += v${index};`)}${last}`,
 });
 
@@ -75,7 +96,14 @@ const constructorThatStoresOneOfTwoValues = (size: number) => ({
     lines(size, index => `    this.k${index} = flag ? ${index} : ${index + 1};`) +
     `  }\n}\nconst panel = new Panel(JSON.parse("true"));\nconsole.log(Object.keys(panel).length, panel.work);\n`,
 });
-function modulesInARow(size: number, first: string, next: (index: number) => string, main: (last: number) => string, extension: string, mainName: string) {
+function modulesInARow(
+  size: number,
+  first: string,
+  next: (index: number) => string,
+  main: (last: number) => string,
+  extension: string,
+  mainName: string,
+) {
   const files: Record<string, string> = { [`m0.${extension}`]: first };
   for (let index = 1; index <= size; index++) files[`m${index}.${extension}`] = next(index);
   files[mainName] = main(size);
@@ -86,10 +114,16 @@ function modulesInARow(size: number, first: string, next: (index: number) => str
 const levelsAbove = (levels: number, lowest: string, read: string) => ({
   "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
   ...Object.fromEntries(
-    upTo(levels, index => [`e${index}.mjs`, `import below from "./r${index}.cjs";\nexport const level = ${index + 1 < levels ? "below.level" : read};\n`]),
+    upTo(levels, index => [
+      `e${index}.mjs`,
+      `import below from "./r${index}.cjs";\nexport const level = ${index + 1 < levels ? "below.level" : read};\n`,
+    ]),
   ),
   ...Object.fromEntries(
-    upTo(levels, index => [`r${index}.cjs`, index + 1 < levels ? `module.exports = { level: require("./e${index + 1}.mjs").level + 1 };\n` : lowest]),
+    upTo(levels, index => [
+      `r${index}.cjs`,
+      index + 1 < levels ? `module.exports = { level: require("./e${index + 1}.mjs").level + 1 };\n` : lowest,
+    ]),
   ),
 });
 
@@ -100,7 +134,8 @@ const commonJSModulesInARow = (size: number) =>
   modulesInARow(
     size,
     `"use strict";\nexports.c = 1;\nexports.f = function (x) { return x + exports.c; };\n`,
-    index => `"use strict";\nconst a = require("./m${index - 1}");\nexports.c = a.c + 1;\nexports.f = function (x) { return (x & 1) ? a.f(x) + exports.c : exports.c; };\n`,
+    index =>
+      `"use strict";\nconst a = require("./m${index - 1}");\nexports.c = a.c + 1;\nexports.f = function (x) { return (x & 1) ? a.f(x) + exports.c : exports.c; };\n`,
     last => `"use strict";\nconst a = require("./m${last}");\nconsole.log(a.f(2), a.f(1));\n`,
     "js",
     "main.js",
@@ -131,7 +166,22 @@ function functionsOfTheHost(count: number) {
   const named: string[] = [];
   for (const [holder, object] of holders) {
     for (const name of Object.getOwnPropertyNames(object).sort()) {
-      if (!/^[A-Za-z][A-Za-z0-9]*$/.test(name) || ["caller", "callee", "arguments", "prototype", "main", "mainModule", "binding", "stdin", "stdout", "stderr"].includes(name)) continue;
+      if (
+        !/^[A-Za-z][A-Za-z0-9]*$/.test(name) ||
+        [
+          "caller",
+          "callee",
+          "arguments",
+          "prototype",
+          "main",
+          "mainModule",
+          "binding",
+          "stdin",
+          "stdout",
+          "stderr",
+        ].includes(name)
+      )
+        continue;
       const property = Object.getOwnPropertyDescriptor(object, name)!;
       if (typeof property.value === "function") named.push(`${holder}.${name}`);
     }
@@ -172,7 +222,10 @@ function functionsOfTheLanguage(count: number) {
       if (typeof Object.getOwnPropertyDescriptor(object, name)!.value === "function") named.push(`${holder}.${name}`);
     }
   }
-  if (named.length <= 256) throw new Error(`only ${named.length} functions of the language: a type once listed 256 built-in objects, and the shape is to pass that`);
+  if (named.length <= 256)
+    throw new Error(
+      `only ${named.length} functions of the language: a type once listed 256 built-in objects, and the shape is to pass that`,
+    );
   return upTo(count, index => named[index % named.length]);
 }
 
@@ -191,7 +244,12 @@ const statements: ((index: number) => string)[] = [
 ];
 const operand =
   "const o: any = { " +
-  [...upTo(11, i => `f${i}: ${i + 1}`), ...upTo(3, i => `g${i}: ${i + 1}`), ...upTo(7, i => `m${i}(a: number, b: number) { return a + b + ${i}; }`), "p(x: number) { return Promise.resolve(x); }"].join(", ") +
+  [
+    ...upTo(11, i => `f${i}: ${i + 1}`),
+    ...upTo(3, i => `g${i}: ${i + 1}`),
+    ...upTo(7, i => `m${i}(a: number, b: number) { return a + b + ${i}; }`),
+    "p(x: number) { return Promise.resolve(x); }",
+  ].join(", ") +
   " };\n";
 
 // A file whose tsconfig.json sets one of these differently from the entry point's gets a separate checker program.
@@ -223,7 +281,10 @@ export const packagesWithOwnCompilerOptions: Shape = {
         const changed = programWideOptions.filter((_, bit) => ((index + 1) >> bit) & 1);
         const compilerOptions = { ...JSON.parse(withoutLibraryTypes).compilerOptions, ...Object.fromEntries(changed) };
         return [
-          [`node_modules/package-${index}/package.json`, JSON.stringify({ name: `package-${index}`, type: "module", exports: "./index.ts" }) + "\n"],
+          [
+            `node_modules/package-${index}/package.json`,
+            JSON.stringify({ name: `package-${index}`, type: "module", exports: "./index.ts" }) + "\n",
+          ],
           [`node_modules/package-${index}/tsconfig.json`, JSON.stringify({ compilerOptions }) + "\n"],
           [
             `node_modules/package-${index}/index.ts`,
@@ -246,11 +307,24 @@ function recordTypesParsedFromTexts(size: number) {
   const modules = Math.ceil(size / recordsInModule);
   const files: Record<string, string> = { "tsconfig.json": withoutLibraryTypes };
   for (let module = 0; module < modules; module++) {
-    const indexes = upTo(Math.min(recordsInModule, size - module * recordsInModule), index => module * recordsInModule + index);
+    const indexes = upTo(
+      Math.min(recordsInModule, size - module * recordsInModule),
+      index => module * recordsInModule + index,
+    );
     files[`part${module}.ts`] =
-      indexes.map(index => `interface Taken${index} { field${index}: number; name: string }\nfunction take${index}(taken: Taken${index}): number { return taken.field${index} + taken.name.length; }\n`).join("") +
+      indexes
+        .map(
+          index =>
+            `interface Taken${index} { field${index}: number; name: string }\nfunction take${index}(taken: Taken${index}): number { return taken.field${index} + taken.name.length; }\n`,
+        )
+        .join("") +
       `export function run${module}(texts: string[]): number {\n  let sum = 0;\n` +
-      indexes.map(index => `  sum += take${index}({ field${index}: ${index}, name: "n" }) + take${index}(JSON.parse(texts[${index}]) as Taken${index});\n`).join("") +
+      indexes
+        .map(
+          index =>
+            `  sum += take${index}({ field${index}: ${index}, name: "n" }) + take${index}(JSON.parse(texts[${index}]) as Taken${index});\n`,
+        )
+        .join("") +
       `  return sum;\n}\n`;
   }
   files["main.ts"] =
@@ -295,7 +369,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.cjs":
         `"use strict";\nconst HEAP = new Int32Array(4096);\nfunction f(given) {\n  var i1 = 0, i2 = 0, i3 = 0, t = 0;\n  i1 = given | 0;\n` +
-        lines(size, index => `  i2 = (i1 + ${4 + (index % 5)}) | 0;\n  i3 = (i2 + 4) | 0;\n  i1 = (i3 - ${8 + (index % 5)}) | 0;\n  t = (t + HEAP[(i${1 + (index % 3)} + ${index}) & 4095]) | 0;\n  HEAP[i1 & 4095] = t;`) +
+        lines(
+          size,
+          index =>
+            `  i2 = (i1 + ${4 + (index % 5)}) | 0;\n  i3 = (i2 + 4) | 0;\n  i1 = (i3 - ${8 + (index % 5)}) | 0;\n  t = (t + HEAP[(i${1 + (index % 3)} + ${index}) & 4095]) | 0;\n  HEAP[i1 & 4095] = t;`,
+        ) +
         `  return t | 0;\n}\nconsole.log(f(JSON.parse("3")));\n`,
     }),
   },
@@ -321,13 +399,20 @@ export const shapes: Shape[] = [
       modulesInARow(
         size,
         `export const c = 1;\nexport function f(x) { return x + c; }\n`,
-        index => `import * as a from "./m${index - 1}.mjs";\nexport const c = a.c + 1;\nexport function f(x) { return (x & 1) ? a.f(x) + c : c; }\n`,
+        index =>
+          `import * as a from "./m${index - 1}.mjs";\nexport const c = a.c + 1;\nexport function f(x) { return (x & 1) ? a.f(x) + c : c; }\n`,
         last => `import * as a from "./m${last}.mjs";\nconsole.log(a.f(2), a.f(1));\n`,
         "mjs",
         "main.mjs",
       ),
   },
-  { name: "CommonJS modules that require one another in a row", counted: "modules", size: 400, entry: "main.js", write: commonJSModulesInARow },
+  {
+    name: "CommonJS modules that require one another in a row",
+    counted: "modules",
+    size: 400,
+    entry: "main.js",
+    write: commonJSModulesInARow,
+  },
   // Each file was found in a round of its own, and behind every round each entry point was held against all that had been found: 2,000 of them took 119 G instructions, 3 G with constants.
   {
     name: "CommonJS modules that each require the next by a name with a written default",
@@ -345,7 +430,14 @@ export const shapes: Shape[] = [
     }),
   },
   // A step that walked all wrappers for each wrapper, for each round: 2,000 of them took two minutes.
-  { name: "CommonJS modules that a bundler has wrapped into one file", counted: "wrappers", size: 400, entry: "main.js", isBundledFirst: true, write: commonJSModulesInARow },
+  {
+    name: "CommonJS modules that a bundler has wrapped into one file",
+    counted: "wrappers",
+    size: 400,
+    entry: "main.js",
+    isBundledFirst: true,
+    write: commonJSModulesInARow,
+  },
   {
     name: "typed modules that share the types of one module",
     counted: "modules",
@@ -379,7 +471,11 @@ export const shapes: Shape[] = [
         upTo(size, index => [
           `other/f${index}.ts`,
           `export const v${index}: number = ${index};\n` +
-            lines(200, line => `export function f${index}_${line}(x: number, y: string): number { return x + y.length + v${index} + ${line}; }`),
+            lines(
+              200,
+              line =>
+                `export function f${index}_${line}(x: number, y: string): number { return x + y.length + v${index} + ${line}; }`,
+            ),
         ]),
       ),
     }),
@@ -735,7 +831,9 @@ export const shapes: Shape[] = [
               ? `export * from "./hall${level + 1}.js";\n`
               : `export * from "./hall0.js";\nexport * from "./cellar.js";\nexport * from "./vault.js";\n`;
           return [
-            ...(level ? [[`hall${level}.js`, `export * from "./left${level}.js";\nexport * from "./right${level}.js";\n`]] : []),
+            ...(level
+              ? [[`hall${level}.js`, `export * from "./left${level}.js";\nexport * from "./right${level}.js";\n`]]
+              : []),
             [`left${level}.js`, below],
             [`right${level}.js`, below],
           ];
@@ -763,8 +861,9 @@ export const shapes: Shape[] = [
         upTo(size, layer =>
           ["l", "r"].map(side => [
             `${side}${layer}.mjs`,
-            (layer + 1 < size ? `export * from "./l${layer + 1}.mjs";\nexport * from "./r${layer + 1}.mjs";\n` : `export * from "./more.cjs";\n`) +
-              `export const own_${side}${layer} = 1;\n`,
+            (layer + 1 < size
+              ? `export * from "./l${layer + 1}.mjs";\nexport * from "./r${layer + 1}.mjs";\n`
+              : `export * from "./more.cjs";\n`) + `export const own_${side}${layer} = 1;\n`,
           ]),
         ).flat(),
       ),
@@ -773,36 +872,51 @@ export const shapes: Shape[] = [
         : `export const look = () => { throw new Error("none"); };\n`,
       "a.test.js":
         `import { expect, test, vi } from "bun:test";\ntest("it loads", async () => {\n` +
-        lines(size, layer => `  vi.doMock("./l${layer}.mjs", () => ({}));\n  vi.doMock("./r${layer}.mjs", () => ({}));`) +
+        lines(
+          size,
+          layer => `  vi.doMock("./l${layer}.mjs", () => ({}));\n  vi.doMock("./r${layer}.mjs", () => ({}));`,
+        ) +
         `  let said;\n  try { said = (await import("./user.mjs")).look(); } catch (error) { said = error.name; }\n  expect(said).toBe("Error");\n});\n`,
     }),
   },
   // Diamonds: a barrel stars two files, and each of them exports one name from the next barrel. Nobody declares the name, so each file was followed once per path: 16 diamonds took 14 G instructions,
   // and 20 took 206 G and 17 GB. The first shape mocks the barrels, the second the files between them.
-  ...[true, false].map(
-    (mocksBarrels): Shape => ({
-      name: `diamonds of barrels whose two files export one name of the next barrel, ${mocksBarrels ? "the barrels" : "the files between"} mocked, in a test run`,
-      counted: "diamonds",
-      size: 10,
-      entry: "a.test.js",
-      isTestRun: true,
-      write: size => ({
-        "package.json": `{ "name": "p", "type": "module" }\n`,
-        "leaf.cjs": `exports[["fou", "nd"].join("")] = 1;\n`,
-        ...Object.fromEntries(
-          upTo(size, level => [
-            [`barrel${level}.mjs`, level + 1 < size ? `export * from "./left${level}.mjs";\nexport * from "./right${level}.mjs";\n` : `export * from "./leaf.cjs";\n`],
-            ...["left", "right"].map(side => [`${side}${level}.mjs`, level + 1 < size ? `export { found } from "./barrel${level + 1}.mjs";\n` : ""]),
-          ]).flat(),
-        ),
-        "user.mjs": size ? `import { found } from "./barrel0.mjs";\nexport const look = () => found;\n` : `export const look = () => 1;\n`,
-        "a.test.js":
-          `import { expect, test, vi } from "bun:test";\ntest("it loads", async () => {\n  if (process.argv.length > 99) {\n` +
-          lines(size, level => (mocksBarrels ? ["barrel"] : ["left", "right"]).map(name => `    vi.doMock("./${name}${level}.mjs", () => ({}));`).join("\n")) +
-          `  }\n  expect((await import("./user.mjs")).look()).toBe(1);\n});\n`,
-      }),
+  ...[true, false].map((mocksBarrels): Shape => ({
+    name: `diamonds of barrels whose two files export one name of the next barrel, ${mocksBarrels ? "the barrels" : "the files between"} mocked, in a test run`,
+    counted: "diamonds",
+    size: 10,
+    entry: "a.test.js",
+    isTestRun: true,
+    write: size => ({
+      "package.json": `{ "name": "p", "type": "module" }\n`,
+      "leaf.cjs": `exports[["fou", "nd"].join("")] = 1;\n`,
+      ...Object.fromEntries(
+        upTo(size, level => [
+          [
+            `barrel${level}.mjs`,
+            level + 1 < size
+              ? `export * from "./left${level}.mjs";\nexport * from "./right${level}.mjs";\n`
+              : `export * from "./leaf.cjs";\n`,
+          ],
+          ...["left", "right"].map(side => [
+            `${side}${level}.mjs`,
+            level + 1 < size ? `export { found } from "./barrel${level + 1}.mjs";\n` : "",
+          ]),
+        ]).flat(),
+      ),
+      "user.mjs": size
+        ? `import { found } from "./barrel0.mjs";\nexport const look = () => found;\n`
+        : `export const look = () => 1;\n`,
+      "a.test.js":
+        `import { expect, test, vi } from "bun:test";\ntest("it loads", async () => {\n  if (process.argv.length > 99) {\n` +
+        lines(size, level =>
+          (mocksBarrels ? ["barrel"] : ["left", "right"])
+            .map(name => `    vi.doMock("./${name}${level}.mjs", () => ({}));`)
+            .join("\n"),
+        ) +
+        `  }\n  expect((await import("./user.mjs")).look()).toBe(1);\n});\n`,
     }),
-  ),
+  })),
   // One name that only the run can find, read as many times as the barrel that it is read off has stars, and one file behind the stars mocked. Each read asked every star for the name: reads x stars:
   // 4,000 took 43 G instructions, and take 7. The places of the stars by name were kept where the program is linked, and were not handed to the lowering of a read.
   // At these sizes the build holds too little for its memory to be judged: at 1,000 and 2,000 that read 2.00 to 2.06 times, with and without the mend.
@@ -837,7 +951,9 @@ export const shapes: Shape[] = [
     isTestRun: true,
     write: size => ({
       "package.json": `{ "name": "p", "type": "module" }\n`,
-      ...Object.fromEntries(upTo(size, index => [`b${index}.js`, `export * from "./${index + 1 < size ? `b${index + 1}` : "foot"}.js";\n`])),
+      ...Object.fromEntries(
+        upTo(size, index => [`b${index}.js`, `export * from "./${index + 1 < size ? `b${index + 1}` : "foot"}.js";\n`]),
+      ),
       "foot.js": `export { ${upTo(40, index => `n${index}`).join(", ")} } from "./leaf.js";\nexport * from "./mocked.js";\n`,
       "leaf.js": lines(40, index => `export const n${index} = ${index};`),
       "mocked.js": `export const held = 1;\n`,
@@ -861,7 +977,8 @@ export const shapes: Shape[] = [
       ...Object.fromEntries(
         upTo(size, index => [
           `b${index}.js`,
-          [1, 3, 5].map(step => `export * from "./b${(index + step) % size}.js";\n`).join("") + (index ? "" : `export * from "./leaf.js";\n`),
+          [1, 3, 5].map(step => `export * from "./b${(index + step) % size}.js";\n`).join("") +
+            (index ? "" : `export * from "./leaf.js";\n`),
         ]),
       ),
       "a.test.js":
@@ -903,9 +1020,14 @@ export const shapes: Shape[] = [
     write: size => ({
       "package.json": `{ "name": "p", "type": "module" }\n`,
       "leaf.js": `export const leaf = 2;\n`,
-      "ring0.js": upTo(size, other => (other ? `export * from "./ring${other}.js";\n` : "")).join("") + `export * from "./leaf.js";\nexport const shared = 1;\n`,
+      "ring0.js":
+        upTo(size, other => (other ? `export * from "./ring${other}.js";\n` : "")).join("") +
+        `export * from "./leaf.js";\nexport const shared = 1;\n`,
       ...Object.fromEntries(
-        upTo(size, index => [`ring${index}.js`, upTo(size, other => (other === index ? "" : `export * from "./ring${other}.js";\n`)).join("")]).slice(1),
+        upTo(size, index => [
+          `ring${index}.js`,
+          upTo(size, other => (other === index ? "" : `export * from "./ring${other}.js";\n`)).join(""),
+        ]).slice(1),
       ),
       "a.test.js":
         `import { expect, mock, test } from "bun:test";\ntest("it loads", async () => {\n  mock.module("./leaf.js", () => ({ leaf: -2 }));\n` +
@@ -958,7 +1080,8 @@ export const shapes: Shape[] = [
       ...Object.fromEntries(
         upTo(size, index => [
           `b${index}.js`,
-          [1, 7, 12].map(step => `export * from "./b${(index + step) % size}.js";\n`).join("") + `export * from "./leaf.js";\n`,
+          [1, 7, 12].map(step => `export * from "./b${(index + step) % size}.js";\n`).join("") +
+            `export * from "./leaf.js";\n`,
         ]),
       ),
       "a.test.js":
@@ -986,7 +1109,8 @@ export const shapes: Shape[] = [
         ...Object.fromEntries(
           upTo(files + 1, index => [
             `step${index}.js`,
-            `export const name${index} = ${index};\n` + (index < files ? `export * from "./step${index + 1}.js";\n` : ""),
+            `export const name${index} = ${index};\n` +
+              (index < files ? `export * from "./step${index + 1}.js";\n` : ""),
           ]),
         ),
         "a.test.js":
@@ -1049,7 +1173,9 @@ export const shapes: Shape[] = [
     write: size => ({
       "package.json": `{ "name": "p", "type": "module" }\n`,
       "node_modules/chain/package.json": `{ "name": "chain", "main": "f0.mjs", "sideEffects": false }\n`,
-      ...Object.fromEntries(upTo(size, index => [`node_modules/chain/f${index}.mjs`, `export * from "./f${index + 1}.mjs";\n`])),
+      ...Object.fromEntries(
+        upTo(size, index => [`node_modules/chain/f${index}.mjs`, `export * from "./f${index + 1}.mjs";\n`]),
+      ),
       [`node_modules/chain/f${size}.mjs`]: `export const last = 7;\n`,
       "main.mjs": `import { last } from "chain";\nconsole.log(last);\n`,
     }),
@@ -1161,7 +1287,14 @@ export const shapes: Shape[] = [
     write: size => ({
       "package.json": `{ "name": "p", "type": "module" }\n`,
       "h.js": `export const h = 1;\n`,
-      ...Object.fromEntries(upTo(size, index => [`c${index}.js`, index ? `import { c${index - 1} } from "./c${index - 1}.js";\nexport const c${index} = c${index - 1};\n` : `import { h } from "./h.js";\nexport const c0 = h;\n`])),
+      ...Object.fromEntries(
+        upTo(size, index => [
+          `c${index}.js`,
+          index
+            ? `import { c${index - 1} } from "./c${index - 1}.js";\nexport const c${index} = c${index - 1};\n`
+            : `import { h } from "./h.js";\nexport const c0 = h;\n`,
+        ]),
+      ),
       "a.test.js": `import { expect, test } from "bun:test";\nimport { h } from "./h.js";\ntest("it loads", () => { expect(h).toBe(1); });\n`,
     }),
   },
@@ -1191,7 +1324,11 @@ export const shapes: Shape[] = [
     entry: "main.js",
     write: size => ({
       "main.js":
-        lines(size, index => `class T${index} { constructor() { this.a${index} = ${index}; } }\nfunction make${index}() { const t = new T${index}(); t.code = ${index}; return t; }\nfunction fail${index}(x) { const e = new Error("m"); e.code = x + ${index}; return e; }`) +
+        lines(
+          size,
+          index =>
+            `class T${index} { constructor() { this.a${index} = ${index}; } }\nfunction make${index}() { const t = new T${index}(); t.code = ${index}; return t; }\nfunction fail${index}(x) { const e = new Error("m"); e.code = x + ${index}; return e; }`,
+        ) +
         `const all = [${upTo(size, index => `make${index}()`).join(", ")}];\nlet s = all.length;\n` +
         lines(size, index => `s += all[${index}].code + fail${index}(1).code;`) +
         `console.log(s);\n`,
@@ -1205,7 +1342,14 @@ export const shapes: Shape[] = [
     entry: "main.js",
     growsSoFar: "4.13 times in AncestorClassesVisited",
     write: size => ({
-      "main.js": `let count = 0;\n` + lines(size, index => `class C${index}${index ? ` extends C${index - 1}` : ""} { m${index}() { return ${index}; } }\ncount += new C${index}().m${index}() & 1;`) + `console.log(count);\n`,
+      "main.js":
+        `let count = 0;\n` +
+        lines(
+          size,
+          index =>
+            `class C${index}${index ? ` extends C${index - 1}` : ""} { m${index}() { return ${index}; } }\ncount += new C${index}().m${index}() & 1;`,
+        ) +
+        `console.log(count);\n`,
     }),
   },
   // A read by name through a family made a field beside the fields of every member that has a class above it, and an edge from what is found beside each: classes x names in nodes, entries and edges. 8,000 of each took 245 G instructions and 18.5 GB, then 98 G and 3 GB. From 1,000 on it still grows 2.4 times and more: each member is tied to each read.
@@ -1217,7 +1361,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `let count = 0;\nclass Base { common() { return 1; } }\nconst all = [];\nfunction pick(i) { return all[i % all.length]; }\n` +
-        lines(size, index => `class C${index} extends Base { m${index}() { return ${index}; } }\nall.push(new C${index}());`) +
+        lines(
+          size,
+          index => `class C${index} extends Base { m${index}() { return ${index}; } }\nall.push(new C${index}());`,
+        ) +
         lines(size, index => `count += pick(${index}).m${index} ? 1 : 0;`) +
         `console.log(count);\n`,
     }),
@@ -1231,7 +1378,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `class Base { constructor(id) { this.id = id; } }\nfunction show(target, all) { for (const name in all) Object.defineProperty(target, name, { get: all[name], enumerable: true }); }\nconst once = (make, made) => function init() { return make && (made = make(make = 0)), made; };\nlet sum = 0;\n` +
-        lines(size, index => `const m${index} = {};\nshow(m${index}, { C${index}: () => C${index}, f${index}: () => f${index} });\nfunction f${index}(x) { return x; }\nvar C${index};\nconst init${index} = once(() => {\n  C${index} = class C${index} extends Base {\n    constructor(id, props) { super(id); this.a${index} = props.a; this.b${index} = props.b; }\n    static create(props) { return new C${index}(${index}, props); }\n  };\n});\ninit${index}();\nsum += m${index}.f${index}(${index});`) +
+        lines(
+          size,
+          index =>
+            `const m${index} = {};\nshow(m${index}, { C${index}: () => C${index}, f${index}: () => f${index} });\nfunction f${index}(x) { return x; }\nvar C${index};\nconst init${index} = once(() => {\n  C${index} = class C${index} extends Base {\n    constructor(id, props) { super(id); this.a${index} = props.a; this.b${index} = props.b; }\n    static create(props) { return new C${index}(${index}, props); }\n  };\n});\ninit${index}();\nsum += m${index}.f${index}(${index});`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -1261,28 +1412,26 @@ export const shapes: Shape[] = [
       ["sixty-four names", "classes", 2000, {}],
       ["as many names", "classes, and names", 500, { growsSoFarInInstructions: "2.19 times in instructions" }],
     ] as const
-  ).map(
-    ([names, counted, size, mark]): Shape => ({
-      name: `classes below one base with one object out of sight, a value of the family read under ${names} that nobody declares`,
-      counted,
-      size,
-      entry: "main.js",
-      ...mark,
-      write: size => {
-        const numberOfNames = names === "as many names" ? size : 64;
-        return {
-          "main.js":
-            `class Base { constructor() { this.kind = 0; } }\n` +
-            lines(size, index => `class C${index} extends Base { m${index}() { return ${index}; } }`) +
-            `const list = [${upTo(size, index => `new C${index}()`).join(", ")}];\nglobalThis.kept = list[0];\n` +
-            lines(numberOfNames, index => `function f${index}(x) { return x.z${index} ? 1 : 0; }`) +
-            `let sum = 0;\nfor (const x of list) {\n` +
-            lines(numberOfNames, index => `  sum += f${index}(x);`) +
-            `}\nconsole.log("SAID", sum);\n`,
-        };
-      },
-    }),
-  ),
+  ).map(([names, counted, size, mark]): Shape => ({
+    name: `classes below one base with one object out of sight, a value of the family read under ${names} that nobody declares`,
+    counted,
+    size,
+    entry: "main.js",
+    ...mark,
+    write: size => {
+      const numberOfNames = names === "as many names" ? size : 64;
+      return {
+        "main.js":
+          `class Base { constructor() { this.kind = 0; } }\n` +
+          lines(size, index => `class C${index} extends Base { m${index}() { return ${index}; } }`) +
+          `const list = [${upTo(size, index => `new C${index}()`).join(", ")}];\nglobalThis.kept = list[0];\n` +
+          lines(numberOfNames, index => `function f${index}(x) { return x.z${index} ? 1 : 0; }`) +
+          `let sum = 0;\nfor (const x of list) {\n` +
+          lines(numberOfNames, index => `  sum += f${index}(x);`) +
+          `}\nconsole.log("SAID", sum);\n`,
+      };
+    },
+  })),
   // Whether a class at or above the receivers of a read declares the name was asked of every class of the program that declares it: families x classes. 8,000 of each: 2.4 G instructions over 21.9.
   {
     name: "small families, each read under a name that as many other classes declare",
@@ -1298,7 +1447,11 @@ export const shapes: Shape[] = [
           index =>
             `class B${index} { b() { return 1; } }\nclass S${index} extends B${index} { s() { return 2; } }\nconst all${index} = [new B${index}(), new S${index}()];\nfunction pick${index}(i) { return all${index}[i % 2]; }`,
         ) +
-        lines(size, index => `count += (pick${index}(0).p${index} ? 1 : 0) + (pick${index}(1).q${index} ? 1 : 0) + (pick${index}(0).go ? 1 : 0);`) +
+        lines(
+          size,
+          index =>
+            `count += (pick${index}(0).p${index} ? 1 : 0) + (pick${index}(1).q${index} ? 1 : 0) + (pick${index}(0).go ? 1 : 0);`,
+        ) +
         `console.log(count);\n`,
     }),
   },
@@ -1396,8 +1549,13 @@ export const shapes: Shape[] = [
     size: 3000,
     entry: "main.js",
     write: size => ({
-      "main.js": `const lib = require("./lib.js");\nlet s = 0;\n` + lines(size, index => `s += lib.f${index}(1);`) + `console.log(s);\n`,
-      "lib.js": lines(size, index => `function f${index}(x) { return x + ${index}; }`) + `module.exports = { ${upTo(size, index => `f${index}`).join(", ")} };\n`,
+      "main.js":
+        `const lib = require("./lib.js");\nlet s = 0;\n` +
+        lines(size, index => `s += lib.f${index}(1);`) +
+        `console.log(s);\n`,
+      "lib.js":
+        lines(size, index => `function f${index}(x) { return x + ${index}; }`) +
+        `module.exports = { ${upTo(size, index => `f${index}`).join(", ")} };\n`,
     }),
   },
   // Whether a call of super() is a statement that always runs was asked by going through all such statements of the file: 8,000 classes behind 160,000 statements took 7.9 G instructions.
@@ -1425,7 +1583,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `function run(n) {\n` +
-        lines(size + 1, index => `function f${index}(x) { return x < 0 ? ${index ? `f${index - 1}(x)` : "0"} : x + n; }`) +
+        lines(
+          size + 1,
+          index => `function f${index}(x) { return x < 0 ? ${index ? `f${index - 1}(x)` : "0"} : x + n; }`,
+        ) +
         `return f${size}(n);\n}\nconsole.log(run(process.argv.length));\n`,
     }),
   },
@@ -1489,7 +1650,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `let sum = 0;\n` +
-        lines(size, index => `const p${index} = Object.getPrototypeOf(Map.prototype); if (p${index} === Object.prototype) sum += ${index};`) +
+        lines(
+          size,
+          index =>
+            `const p${index} = Object.getPrototypeOf(Map.prototype); if (p${index} === Object.prototype) sum += ${index};`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -1502,7 +1667,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `let sum = 0;\nvar first; first = process; first = process; if (first.madeUp === undefined) sum++;\n` +
-        lines(size, index => `var a${index}; a${index} = process; a${index} = process; if (a${index}.madeUp${index} === undefined) sum += ${index};`) +
+        lines(
+          size,
+          index =>
+            `var a${index}; a${index} = process; a${index} = process; if (a${index}.madeUp${index} === undefined) sum += ${index};`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -1528,7 +1697,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `const unknown = JSON.parse(process.argv[2] ?? "{}");\n` +
-        lines(size, index => `function f${index}(x) { return typeof unknown.m${index % 50} === "function" ? unknown.m${index % 50}(x, f${index + 1}) : f${index + 1}(x + 1); }`) +
+        lines(
+          size,
+          index =>
+            `function f${index}(x) { return typeof unknown.m${index % 50} === "function" ? unknown.m${index % 50}(x, f${index + 1}) : f${index + 1}(x + 1); }`,
+        ) +
         `function f${size}(x) { return x; }\nconsole.log(f0(0));\n`,
     }),
   },
@@ -1544,7 +1717,11 @@ export const shapes: Shape[] = [
       return {
         "main.js":
           `const unknown = JSON.parse(process.argv[2] ?? "{}");\nconst state = { next: f0, held: 0 };\n` +
-          lines(size, index => `function f${index}() { const h = ${named[index]}; if (typeof h === "function") state.held++; state.next = f${index + 1}; if (typeof unknown.m${index % 50} === "function") unknown.m${index % 50}(h); }`) +
+          lines(
+            size,
+            index =>
+              `function f${index}() { const h = ${named[index]}; if (typeof h === "function") state.held++; state.next = f${index + 1}; if (typeof unknown.m${index % 50} === "function") unknown.m${index % 50}(h); }`,
+          ) +
           `function f${size}() { state.next = null; }\nwhile (state.next) state.next();\nconsole.log(state.held);\n`,
       };
     },
@@ -1559,7 +1736,11 @@ export const shapes: Shape[] = [
       "main.ts":
         declaredConsole +
         `interface Shape { area(): number }\n` +
-        lines(size, index => `class C${index} implements Shape { constructor(readonly side${index % 7}: number) {} area() { return this.side${index % 7} * ${index}; } }`) +
+        lines(
+          size,
+          index =>
+            `class C${index} implements Shape { constructor(readonly side${index % 7}: number) {} area() { return this.side${index % 7} * ${index}; } }`,
+        ) +
         `const all: Shape[] = [${upTo(size, index => `new C${index}(${index})`).join(", ")}];\nlet sum = 0;\nfor (const each of all) sum += each.area();\nconsole.log(sum);\n`,
     }),
   },
@@ -1569,8 +1750,7 @@ export const shapes: Shape[] = [
     size: 500,
     entry: "main.js",
     write: size => ({
-      "main.js":
-        `const all = [\n${lines(size, index => `  { n${index}: ${index}, shared: ${index}, m${index % 17}: "t" },`)}];\nlet sum = 0;\nfor (const each of all) sum += each.shared;\nfunction keys(o) { return Object.keys(o).length; }\nfor (const each of all) sum += keys(each);\nconsole.log(sum);\n`,
+      "main.js": `const all = [\n${lines(size, index => `  { n${index}: ${index}, shared: ${index}, m${index % 17}: "t" },`)}];\nlet sum = 0;\nfor (const each of all) sum += each.shared;\nfunction keys(o) { return Object.keys(o).length; }\nfor (const each of all) sum += keys(each);\nconsole.log(sum);\n`,
     }),
   },
   {
@@ -1937,8 +2117,7 @@ export const shapes: Shape[] = [
     isCheckedAlone: true,
     write: size => ({
       "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n`,
-      "main.ts":
-        `const key = "first";\nexport function fill(table: { first: number }) {\n${lines(size, index => `  table[key] = ${index};`)}  return table;\n}\n`,
+      "main.ts": `const key = "first";\nexport function fill(table: { first: number }) {\n${lines(size, index => `  table[key] = ${index};`)}  return table;\n}\n`,
     }),
   },
   {
@@ -2114,7 +2293,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         "const holder = { list: [{ make(n) {\n  return n % 7 === 6 ? true : { n };\n} }] };\nfunction large(from, held) {\n  const by = held.list[0], kept = [];\n" +
-        lines(size, index => `  const v${index} = by.make(from + ${index % 5});\n  if (v${index} === true) return ${index};`) +
+        lines(
+          size,
+          index => `  const v${index} = by.make(from + ${index % 5});\n  if (v${index} === true) return ${index};`,
+        ) +
         lines(size, index => `  kept.push(v${index});`) +
         "  return kept.length;\n}\nconsole.log(large(0, holder));\n",
     }),
@@ -2129,7 +2311,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         "const holder = { list: [{ make(n) {\n  return n % 7 === 6 ? true : { n };\n} }] };\nfunction large(from, held) {\n  const by = held.list[0], kept = [];\n  let hit = -1;\n  out: {\n" +
-        lines(size, index => `    const v${index} = by.make(from + ${index % 5});\n    if (v${index} === true) { hit = ${index}; break out; }`) +
+        lines(
+          size,
+          index =>
+            `    const v${index} = by.make(from + ${index % 5});\n    if (v${index} === true) { hit = ${index}; break out; }`,
+        ) +
         "    kept.push(v0);\n  }\n  return hit + kept.length;\n}\nconsole.log(large(0, holder));\n",
     }),
   },
@@ -2143,7 +2329,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         'const holder = { list: [{ make(n) {\n  return n % 7 === 6 ? true : { n };\n}, touch(n) {\n  if (n < 0) throw new Error("no");\n  return n;\n} }] };\nfunction large(from, held) {\n  const by = held.list[0];\n  let sum = 0;\n' +
-        lines(size, index => `  const v${index} = by.make(from + ${index % 5});\n  if (v${index} === true) return ${index};`) +
+        lines(
+          size,
+          index => `  const v${index} = by.make(from + ${index % 5});\n  if (v${index} === true) return ${index};`,
+        ) +
         lines(size, index => `  try { sum += by.touch(from + ${index % 5}); } catch (error) { return -1; }`) +
         "  return sum;\n}\nconsole.log(large(0, holder));\n",
     }),
@@ -2178,7 +2367,11 @@ export const shapes: Shape[] = [
           const list = "ba"[index % 2];
           return `  ${index % 3 ? "" : `while (${list} !== ${list}) ${list} = [${list}]; `}const v${index} = ${list}[${index}];`;
         }) +
-        lines(size, index => `  ${index % 7 ? "" : "while (s !== s) s = [s]; "}s = mix(s, v${index}.length * 131 + v${index}.charCodeAt(v${index}.length - 1));`) +
+        lines(
+          size,
+          index =>
+            `  ${index % 7 ? "" : "while (s !== s) s = [s]; "}s = mix(s, v${index}.length * 131 + v${index}.charCodeAt(v${index}.length - 1));`,
+        ) +
         "  return s;\n}\nconsole.log(large(a, b));\n",
     }),
   },
@@ -2192,7 +2385,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         "function large(r, n) {\n" +
-        lines(size, index => `  { const l = new Array(n); for (let k = 0; k < n; k++) l[k] = { v: k + ${index} }; r.push(l); }`) +
+        lines(
+          size,
+          index => `  { const l = new Array(n); for (let k = 0; k < n; k++) l[k] = { v: k + ${index} }; r.push(l); }`,
+        ) +
         "  return r;\n}\nconsole.log(large([], 3).length);\n",
     }),
   },
@@ -2210,7 +2406,9 @@ export const shapes: Shape[] = [
           i =>
             `  const a${i} = [${i}, ${i + 1}]; const b${i} = { x: ${i}, y: o.k${i % 7} };\n` +
             `  f(o, ${i}); a${i}.push(p.v${i % 5}); sum += a${i}.length + b${i}.x + o.k${i % 7} + p.v${i % 5};` +
-            (i >= 3 ? `\n  if (a${i - 3}.includes(sum)) sum += a${i - 3}.indexOf(${i}) + b${i - 3}.y; f(b${i - 2});` : ""),
+            (i >= 3
+              ? `\n  if (a${i - 3}.includes(sum)) sum += a${i - 3}.indexOf(${i}) + b${i - 3}.y; f(b${i - 2});`
+              : ""),
         ) +
         "  return sum;\n}\n" +
         "const o = { k0: 1, k1: 2, k2: 3, k3: 4, k4: 5, k5: 6, k6: 7 }, p = { v0: 1, v1: 2, v2: 3, v3: 4, v4: 5 };\n" +
@@ -2226,7 +2424,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         "function large(f, o) {\n  let sum = 0;\n" +
-        lines(size, i => `  const a${i} = [${i}, ${i + 1}]; f(o, ${i}); sum += a${i}.length + a${i}[0] + o.k${i % 7};`) +
+        lines(
+          size,
+          i => `  const a${i} = [${i}, ${i + 1}]; f(o, ${i}); sum += a${i}.length + a${i}[0] + o.k${i % 7};`,
+        ) +
         "  return sum;\n}\n" +
         "const o = { k0: 1, k1: 2, k2: 3, k3: 4, k4: 5, k5: 6, k6: 7 };\n" +
         "for (let i = 0; i < 3; i++) console.log(large(globalThis.process.argv.length > 5 ? eval : function (x) { return x; }, o));\n",
@@ -2295,7 +2496,7 @@ export const shapes: Shape[] = [
     size: 150,
     entry: "main.js",
     write: size => ({
-      "main.js": `function row(n) {\n  let o = { a: n, b: 1 };\n${lines(size, index => `  if (n & ${1 << index % 20}) o = { a: o.a + ${index}, b: o.b }; else o.b += ${index};`)}  return o.a + o.b;\n}\nlet sum = 0;\nfor (let i = 0; i < 50; i++) sum += row(i);\nconsole.log(sum);\n`,
+      "main.js": `function row(n) {\n  let o = { a: n, b: 1 };\n${lines(size, index => `  if (n & ${1 << (index % 20)}) o = { a: o.a + ${index}, b: o.b }; else o.b += ${index};`)}  return o.a + o.b;\n}\nlet sum = 0;\nfor (let i = 0; i < 50; i++) sum += row(i);\nconsole.log(sum);\n`,
     }),
   },
   // What a use means to a cell that may lie in the frame was asked again for each cell that may reach the use: cells x uses.
@@ -2305,7 +2506,7 @@ export const shapes: Shape[] = [
     size: 40,
     entry: "main.js",
     write: size => ({
-      "main.js": `function call(f, d) { return d ? call(f, d - 1) : f(); }\nfunction row(n) {\n  let f = () => n;\n${lines(size, index => `  if (n & ${1 << index % 20}) { const g = f; f = () => call(g, 1) + ${index}; }`)}  return call(f, 1);\n}\nlet sum = 0;\nfor (let i = 0; i < 50; i++) sum += row(i);\nconsole.log(sum);\n`,
+      "main.js": `function call(f, d) { return d ? call(f, d - 1) : f(); }\nfunction row(n) {\n  let f = () => n;\n${lines(size, index => `  if (n & ${1 << (index % 20)}) { const g = f; f = () => call(g, 1) + ${index}; }`)}  return call(f, 1);\n}\nlet sum = 0;\nfor (let i = 0; i < 50; i++) sum += row(i);\nconsole.log(sum);\n`,
     }),
   },
   // Which scopes a closure holds was asked by going down every capture of every closure that it captures, with no memory of what had been looked into: two to the closures.
@@ -2411,23 +2612,24 @@ export const shapes: Shape[] = [
       // What takes a step for each function on the way each time the way leads back to one of them shows from here on.
       ["very many functions that call one another at random", 4800],
     ] as const
-  ).map(
-    ([name, smallerSize]): Shape => ({
-      name,
-      counted: "functions",
-      size: smallerSize,
-      entry: "main.js",
-      write: size => {
-        let seed = 7;
-        const next = () => (seed = (seed * 48_271) % 2_147_483_647) % Math.max(size, 1);
-        return {
-          "main.js":
-            lines(size, index => `function f${index}(node, depth) {\n${[0, 1, 2].map(tag => `  if (node.tag === ${tag}) return f${next()}(node.next, depth + ${tag});`).join("\n")}\n  return node.value;\n}`) +
-            `console.log(${size ? "f0({ tag: 9, value: 1, next: null }, 0)" : "1"});\n`,
-        };
-      },
-    }),
-  ),
+  ).map(([name, smallerSize]): Shape => ({
+    name,
+    counted: "functions",
+    size: smallerSize,
+    entry: "main.js",
+    write: size => {
+      let seed = 7;
+      const next = () => (seed = (seed * 48_271) % 2_147_483_647) % Math.max(size, 1);
+      return {
+        "main.js":
+          lines(
+            size,
+            index =>
+              `function f${index}(node, depth) {\n${[0, 1, 2].map(tag => `  if (node.tag === ${tag}) return f${next()}(node.next, depth + ${tag});`).join("\n")}\n  return node.value;\n}`,
+          ) + `console.log(${size ? "f0({ tag: 9, value: 1, next: null }, 0)" : "1"});\n`,
+      };
+    },
+  })),
   {
     // Whoever follows the calls from one function to the next by recursion runs out of stack on the way round.
     name: "functions that each call the next, and the last the first",
@@ -2436,8 +2638,11 @@ export const shapes: Shape[] = [
     entry: "main.js",
     write: size => ({
       "main.js":
-        lines(size, index => `function f${index}(node, depth) {\n  if (node.tag === 0) return f${(index + 1) % size}(node.next, depth + 1);\n  return node.value;\n}`) +
-        `console.log(${size ? "f0({ tag: 9, value: 1, next: null }, 0)" : "1"});\n`,
+        lines(
+          size,
+          index =>
+            `function f${index}(node, depth) {\n  if (node.tag === 0) return f${(index + 1) % size}(node.next, depth + 1);\n  return node.value;\n}`,
+        ) + `console.log(${size ? "f0({ tag: 9, value: 1, next: null }, 0)" : "1"});\n`,
     }),
   },
   // What a parameter is used as holds what the parameter of the next function is used as, and the part that is handed on nests that until the budget of a
@@ -2445,31 +2650,29 @@ export const shapes: Shape[] = [
   ...[
     { names: 8, inWords: "nine" },
     { names: 80, inWords: "eighty-one" },
-  ].map(
-    ({ names, inWords }): Shape => ({
-      name: `two rings of functions that read one of ${inWords} names of what they get and hand it, or a part of it, to the next`,
-      counted: "functions",
-      size: 1250,
-      entry: "main.js",
-      write: size => {
-        const ring = (name: string, handedOn: string) =>
-          lines(
-            size,
-            index =>
-              `function ${name}${index}(value, steps) {\n  if (steps === 0 || value.rest === null) return value.own${index % names};\n` +
-              `  return value.own${index % names} + ${name}${(index + 1) % size}(${handedOn}, steps - 1);\n}`,
-          );
-        return {
-          "main.js":
-            ring("whole", "value") +
-            ring("part", "value.rest") +
-            `let list = null;\nfor (let index = 0; index < 40; index++) {\n` +
-            `  list = { ${upTo(names, own => `own${own}: index + ${own}`).join(", ")}, rest: list };\n}\n` +
-            `console.log(${size ? "whole0(list, 50), part0(list, 39)" : "list.own4"});\n`,
-        };
-      },
-    }),
-  ),
+  ].map(({ names, inWords }): Shape => ({
+    name: `two rings of functions that read one of ${inWords} names of what they get and hand it, or a part of it, to the next`,
+    counted: "functions",
+    size: 1250,
+    entry: "main.js",
+    write: size => {
+      const ring = (name: string, handedOn: string) =>
+        lines(
+          size,
+          index =>
+            `function ${name}${index}(value, steps) {\n  if (steps === 0 || value.rest === null) return value.own${index % names};\n` +
+            `  return value.own${index % names} + ${name}${(index + 1) % size}(${handedOn}, steps - 1);\n}`,
+        );
+      return {
+        "main.js":
+          ring("whole", "value") +
+          ring("part", "value.rest") +
+          `let list = null;\nfor (let index = 0; index < 40; index++) {\n` +
+          `  list = { ${upTo(names, own => `own${own}: index + ${own}`).join(", ")}, rest: list };\n}\n` +
+          `console.log(${size ? "whole0(list, 50), part0(list, 39)" : "list.own4"});\n`,
+      };
+    },
+  })),
   {
     name: "a union of object types that is told apart by a tag",
     counted: "members",
@@ -2575,7 +2778,11 @@ export const shapes: Shape[] = [
       "main.ts":
         declaredConsole +
         `class Item { skip: boolean; weight: number; constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; } }\nconst items: Item[] = [new Item(false, 2), JSON.parse('{"skip":false,"weight":3}'), new Item(false, 5)];\nfunction drive(list: Item[]): number {\n  let sum = 0;\n` +
-        lines(size, index => `  const i${index} = list[${index % 3}]; if (i${index}.skip) return -1; const w${index} = i${index}.weight;`) +
+        lines(
+          size,
+          index =>
+            `  const i${index} = list[${index % 3}]; if (i${index}.skip) return -1; const w${index} = i${index}.weight;`,
+        ) +
         lines(size, index => `  sum = (sum + w${index}) | 0;`) +
         `  return sum;\n}\nlet last = 0;\nfor (let round = 0; round < 300; round++) last = drive(items);\nconsole.log(last);\n`,
     }),
@@ -2592,7 +2799,11 @@ export const shapes: Shape[] = [
       "main.ts":
         declaredConsole +
         `class Item { skip: boolean; weight: number; constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; } }\nconst items: Item[] = [new Item(false, 2), JSON.parse('{"skip":false,"weight":3}'), new Item(false, 5)];\nfunction drive(list: Item[]): number {\n  let sum = 0;\n` +
-        lines(size, index => `  const i${index} = list[${index % 3}]; if (i${index}.skip) return -1; sum = (sum + i${index}.weight) | 0;`) +
+        lines(
+          size,
+          index =>
+            `  const i${index} = list[${index % 3}]; if (i${index}.skip) return -1; sum = (sum + i${index}.weight) | 0;`,
+        ) +
         `  return sum;\n}\nlet last = 0;\nfor (let round = 0; round < 300; round++) last = drive(items);\nconsole.log(last);\n`,
     }),
   },
@@ -2613,7 +2824,11 @@ export const shapes: Shape[] = [
         `class Item { skip: boolean; weight: number; constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; } }\nconst items: Item[] = [];\n` +
         `for (let index = 0; index < ${size + 1}; index++) items.push(index % 3 === 1 ? JSON.parse('{"skip":false,"weight":3}') : new Item(false, index));\n` +
         `function drive(list: Item[]): number {\n  let sum = 0;\n  let base = 1;\n  if (list.length > 2) base = list.length | 0;\n` +
-        lines(size, index => `  const i${index} = list[${index}]; if (i${index}.skip) return -1; sum = (sum + i${index}.weight) | 0;`) +
+        lines(
+          size,
+          index =>
+            `  const i${index} = list[${index}]; if (i${index}.skip) return -1; sum = (sum + i${index}.weight) | 0;`,
+        ) +
         `  return (sum + base) | 0;\n}\nlet last = 0;\nfor (let round = 0; round < 300; round++) last = drive(items);\nconsole.log(last);\n`,
     }),
   },
@@ -2676,7 +2891,8 @@ export const shapes: Shape[] = [
     size: 2500,
     entry: "main.mjs",
     write: size => ({
-      "all.mjs": lines(size, index => `export function f${index}(x) { return x + ${index}; }`) + "export const none = 0;\n",
+      "all.mjs":
+        lines(size, index => `export function f${index}(x) { return x + ${index}; }`) + "export const none = 0;\n",
       "main.mjs": `import { none${upTo(size, index => `, f${index}`).join("")} } from "./all.mjs";\nlet sum = none;\n${lines(size, index => `sum = f${index}(sum);`)}console.log(sum);\n`,
     }),
   },
@@ -2797,7 +3013,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `function run(a, bounds, n) {\n` +
-        lines(size, index => `  let c${index} = 0;\n  const b${index} = bounds[${index & 3}], d${index} = bounds[${(index + 1) & 3}];`) +
+        lines(
+          size,
+          index =>
+            `  let c${index} = 0;\n  const b${index} = bounds[${index & 3}], d${index} = bounds[${(index + 1) & 3}];`,
+        ) +
         `  let p = 1, s = 0;\n  for (let i = 0; i < n; i++) {\n    p = (p * a[i & 7]) & 1023;\n` +
         lines(size, index => `    if (c${index} < b${index}) c${index}++;\n    s += a[c${index} + d${index}];`) +
         `  }\n  return p + s${upTo(size, index => ` + c${index}`).join("")};\n}\nconst a = [1, 2, 3, 4, 5, 6, 7, 8];\nlet t = 0;\nfor (let r = 0; r < 3; r++) t += run(a, [1, 2, 3, 4], 5 + r);\nconsole.log(t);\n`,
@@ -2904,7 +3124,12 @@ export const shapes: Shape[] = [
     entry: "main.mjs",
     write: size => ({
       "m0.mjs": "export const v0 = 0;\n",
-      ...Object.fromEntries(upTo(size, index => [`m${index + 1}.mjs`, `export * from "./m${index}.mjs";\nexport const v${index + 1} = ${index + 1};\n`])),
+      ...Object.fromEntries(
+        upTo(size, index => [
+          `m${index + 1}.mjs`,
+          `export * from "./m${index}.mjs";\nexport const v${index + 1} = ${index + 1};\n`,
+        ]),
+      ),
       "main.mjs": `import * as all from "./m${size}.mjs";\nconsole.log(all.v0 + all.v${size});\n`,
     }),
   },
@@ -2967,7 +3192,8 @@ export const shapes: Shape[] = [
     size: 160,
     entry: "main.ts",
     write: size => {
-      const row = (level: number, more: string): string => `{"a":${level},"b":2,"c":3,"d":4,"e":5${level ? `,"next":${row(level - 1, more)}` : ""}${more}}`;
+      const row = (level: number, more: string): string =>
+        `{"a":${level},"b":2,"c":3,"d":4,"e":5${level ? `,"next":${row(level - 1, more)}` : ""}${more}}`;
       return {
         "tsconfig.json": withoutLibraryTypes,
         "main.ts":
@@ -2994,7 +3220,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `class C0 { constructor() { this.v0 = 0; } m0() { return 0; } }\n` +
-        lines(size, index => `class C${index + 1} extends C${index} { constructor() { super(); this.v${index + 1} = ${index + 1}; } m${index + 1}() { return this.m${index}() + this.v${index + 1}; } }`) +
+        lines(
+          size,
+          index =>
+            `class C${index + 1} extends C${index} { constructor() { super(); this.v${index + 1} = ${index + 1}; } m${index + 1}() { return this.m${index}() + this.v${index + 1}; } }`,
+        ) +
         `console.log(new C${size}().m${size}());\n`,
     }),
   },
@@ -3009,7 +3239,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `class C0 {\n  constructor() {\n    this.f0 = 0;\n  }\n}\n` +
-        lines(size, index => `class C${index + 1} extends C${index} {\n  constructor() {\n    super();\n    this.f${index + 1} = ${index + 1};\n  }\n}`) +
+        lines(
+          size,
+          index =>
+            `class C${index + 1} extends C${index} {\n  constructor() {\n    super();\n    this.f${index + 1} = ${index + 1};\n  }\n}`,
+        ) +
         `let sum = 0;\n` +
         lines(size + 1, index => `sum += new C${index}().f${index};`) +
         `console.log(sum);\n`,
@@ -3038,7 +3272,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `function F0() { this.a = 1; }\n` +
-        lines(size, index => `function F${index + 1}() { F${index}.call(this); F${index}.call(this); this.f${index + 1} = 1; }\nObject.setPrototypeOf(F${index + 1}.prototype, F${index}.prototype);`) +
+        lines(
+          size,
+          index =>
+            `function F${index + 1}() { F${index}.call(this); F${index}.call(this); this.f${index + 1} = 1; }\nObject.setPrototypeOf(F${index + 1}.prototype, F${index}.prototype);`,
+        ) +
         `function run(count) { let last; for (let i = 0; i < count; i++) last = new F${size}(); return Object.keys(last).length; }\nconsole.log(run(1));\n`,
     }),
   },
@@ -3052,7 +3290,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `function E0() { return this; }\n` +
-        lines(size, index => `function E${index + 1}() { E${index}.call(this); E${index}.call(this); }\nObject.setPrototypeOf(E${index + 1}.prototype, E${index}.prototype);`) +
+        lines(
+          size,
+          index =>
+            `function E${index + 1}() { E${index}.call(this); E${index}.call(this); }\nObject.setPrototypeOf(E${index + 1}.prototype, E${index}.prototype);`,
+        ) +
         `function Last() { E${size}.call(this); this.z = 1; }\nObject.setPrototypeOf(Last.prototype, E${size}.prototype);\n` +
         `function run(count) { let last; for (let i = 0; i < count; i++) last = new Last(); return Object.keys(last).length; }\nconsole.log(run(1));\n`,
     }),
@@ -3098,7 +3340,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `class C0 {\n  m0() {\n    return 0;\n  }\n}\n` +
-        lines(size, index => `class C${index + 1} extends C${index} {\n  m${index + 1}() {\n    return ${index + 1};\n  }\n}`) +
+        lines(
+          size,
+          index => `class C${index + 1} extends C${index} {\n  m${index + 1}() {\n    return ${index + 1};\n  }\n}`,
+        ) +
         `console.log(new C${size}().m0());\n`,
     }),
   },
@@ -3112,7 +3357,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "classes.js":
         `export class C0 {\n  m0() {\n    return 0;\n  }\n}\n` +
-        lines(size, index => `export class C${index + 1} extends C${index} {\n  m${index + 1}() {\n    return ${index + 1};\n  }\n}`),
+        lines(
+          size,
+          index =>
+            `export class C${index + 1} extends C${index} {\n  m${index + 1}() {\n    return ${index + 1};\n  }\n}`,
+        ),
       "main.js": `import { C${size} as last } from "./classes.js";\nconsole.log(typeof last);\n`,
     }),
   },
@@ -3139,7 +3388,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `class C0 { f0 = 0; m() { return 0; } }\n` +
-        lines(size, index => `class C${index + 1} extends C${index} { f${index + 1} = ${index + 1}; m() { return super.m() + 1; } }`) +
+        lines(
+          size,
+          index =>
+            `class C${index + 1} extends C${index} { f${index + 1} = ${index + 1}; m() { return super.m() + 1; } }`,
+        ) +
         `console.log(new C${size}().m());\n`,
     }),
   },
@@ -3182,7 +3435,10 @@ export const shapes: Shape[] = [
     size: 1000,
     entry: "main.js",
     write: size => ({
-      "main.js": `class C0 {}\n` + lines(size, index => `class C${index + 1} extends C${index} {}`) + `console.log(new C${size}() instanceof C0);\n`,
+      "main.js":
+        `class C0 {}\n` +
+        lines(size, index => `class C${index + 1} extends C${index} {}`) +
+        `console.log(new C${size}() instanceof C0);\n`,
     }),
   },
   {
@@ -3194,7 +3450,11 @@ export const shapes: Shape[] = [
       "main.js":
         `class C0 {}\n` +
         lines(size, index => `class C${index + 1} extends C${index} {}`) +
-        lines(100, index => `class D${index} extends ${index ? `D${index - 1}` : `C${size}`} { constructor() { super(); Object.defineProperty(this, "g${index}", { value: ${index} }); } }`) +
+        lines(
+          100,
+          index =>
+            `class D${index} extends ${index ? `D${index - 1}` : `C${size}`} { constructor() { super(); Object.defineProperty(this, "g${index}", { value: ${index} }); } }`,
+        ) +
         `console.log(Object.getOwnPropertyNames(new D99()).length);\n`,
     }),
   },
@@ -3207,7 +3467,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `class Base {\n  constructor() {\n    this.base = 1;\n  }\n}\n` +
-        lines(size, index => `function mix${index}(Above) {\n  return class extends Above {\n    constructor() {\n      super();\n      this.mixed${index} = ${index};\n    }\n  };\n}`) +
+        lines(
+          size,
+          index =>
+            `function mix${index}(Above) {\n  return class extends Above {\n    constructor() {\n      super();\n      this.mixed${index} = ${index};\n    }\n  };\n}`,
+        ) +
         `let Top = Base;\n` +
         lines(size, index => `Top = mix${index}(Top);`) +
         `const top = new Top();\nlet sum = 0;\n` +
@@ -3245,7 +3509,11 @@ export const shapes: Shape[] = [
           40,
           row =>
             `class Base${row} {\n  constructor() {\n    this.base = ${row};\n  }\n}\n` +
-            lines(size, index => `function mix${row}x${index}(Above) {\n  return class extends Above {\n    constructor() {\n      super();\n      this.mixed${index} = ${index};\n    }\n  };\n}`) +
+            lines(
+              size,
+              index =>
+                `function mix${row}x${index}(Above) {\n  return class extends Above {\n    constructor() {\n      super();\n      this.mixed${index} = ${index};\n    }\n  };\n}`,
+            ) +
             `let Top${row} = Base${row};\n` +
             lines(size, index => `Top${row} = mix${row}x${index}(Top${row});`) +
             `const top${row} = new Top${row}();\n` +
@@ -3295,7 +3563,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `const table = []; ` +
-        upTo(size, index => `table.push(function (a) { return a.first("${"\u5b57".repeat(400)}" + a.second) + a.third(${index}); });`).join(" ") +
+        upTo(
+          size,
+          index =>
+            `table.push(function (a) { return a.first("${"\u5b57".repeat(400)}" + a.second) + a.third(${index}); });`,
+        ).join(" ") +
         ` let thrown = 0; for (const f of table) { try { f(null); } catch { thrown++; } } console.log(thrown);\n`,
     }),
   },
@@ -3324,7 +3596,10 @@ export const shapes: Shape[] = [
     size: 10000,
     entry: "main.ts",
     write: size => ({
-      "tsconfig.json": JSON.stringify({ compilerOptions: { ...JSON.parse(withoutLibraryTypes).compilerOptions, resolveJsonModule: true } }) + "\n",
+      "tsconfig.json":
+        JSON.stringify({
+          compilerOptions: { ...JSON.parse(withoutLibraryTypes).compilerOptions, resolveJsonModule: true },
+        }) + "\n",
       "data.json": `[${upTo(size, index => `{ "id": ${index}, "name": "n${index}", "tags": ["a", "b${index % 5}"] }`).join(",\n")}]\n`,
       "main.ts": `${declaredConsole}import data from "./data.json";\nconsole.log(data.length);\n`,
     }),
@@ -3430,7 +3705,9 @@ export const shapes: Shape[] = [
       const declared =
         rows.map(([name, first]) => `const ${name}0 = ${first};`).join(" ") +
         "\n" +
-        lines(size, index => rows.map(([name, , next]) => `const ${name}${index + 1} = ${next(`${name}${index}`)};`).join(" "));
+        lines(size, index =>
+          rows.map(([name, , next]) => `const ${name}${index + 1} = ${next(`${name}${index}`)};`).join(" "),
+        );
       const last = rows.map(([name]) => `${name}${size}`).join(", ");
       return {
         "main.js":
@@ -3446,12 +3723,14 @@ export const shapes: Shape[] = [
     size: 4000,
     entry: "main.js",
     write: size => {
-      const row = (first: string, step: string) => `  const c0 = ${first};\n${lines(size, index => `  const c${index + 1} = c${index}${step};`)}`;
+      const row = (first: string, step: string) =>
+        `  const c0 = ${first};\n${lines(size, index => `  const c${index + 1} = c${index}${step};`)}`;
       const rows = [row("1", " + 1"), row(`"a"`, ` + ""`)];
       return {
         "main.js":
-          rows.map((row, index) => `function row${index}() {\n${row}  return c${size};\n}\nconsole.log(row${index}());\n`).join("") +
-          rows.map(row => `{\n${row}  console.log(c${size});\n}\n`).join(""),
+          rows
+            .map((row, index) => `function row${index}() {\n${row}  return c${size};\n}\nconsole.log(row${index}());\n`)
+            .join("") + rows.map(row => `{\n${row}  console.log(c${size});\n}\n`).join(""),
       };
     },
   },
@@ -3490,7 +3769,11 @@ export const shapes: Shape[] = [
             `class Beside${index} extends Base${index} {\n  beside${index} = ${index};\n}`,
         ) +
         `let sum = 0;\n` +
-        lines(size, index => `sum += new Below${index}().below${index} + Reflect.construct(Below${index}, [], Beside${index}).base${index};`) +
+        lines(
+          size,
+          index =>
+            `sum += new Below${index}().below${index} + Reflect.construct(Below${index}, [], Beside${index}).base${index};`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -3503,7 +3786,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `let sum = 0;\nclass First {}\nglobalThis["k" + sum] = First;\n` +
-        lines(size, index => `class Base${index} {}\nclass Below${index} extends Base${index} {}\nif (new Below${index}() instanceof Base${index}) sum++;\nglobalThis["k" + sum] = Below${index};`) +
+        lines(
+          size,
+          index =>
+            `class Base${index} {}\nclass Below${index} extends Base${index} {}\nif (new Below${index}() instanceof Base${index}) sum++;\nglobalThis["k" + sum] = Below${index};`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -3521,37 +3808,51 @@ export const shapes: Shape[] = [
   ...(
     [
       ["names that a list pattern takes from a typed array or a list", 1000, (index: number) => `e${index}`, "", ""],
-      ["names with defaults that a list pattern takes from a typed array or a list", 1000, (index: number) => `e${index} = ${index}`, "", ""],
-      ["names that a list pattern takes from a typed array or a list, in front of a rest element", 1000, (index: number) => `e${index}`, ", ...more", " + more.length"],
+      [
+        "names with defaults that a list pattern takes from a typed array or a list",
+        1000,
+        (index: number) => `e${index} = ${index}`,
+        "",
+        "",
+      ],
+      [
+        "names that a list pattern takes from a typed array or a list, in front of a rest element",
+        1000,
+        (index: number) => `e${index}`,
+        ", ...more",
+        " + more.length",
+      ],
       // What takes a step for each name at each name shows from here on.
-      ["very many names that a list pattern takes from a typed array or a list", 8000, (index: number) => `e${index}`, "", ""],
+      [
+        "very many names that a list pattern takes from a typed array or a list",
+        8000,
+        (index: number) => `e${index}`,
+        "",
+        "",
+      ],
     ] as const
-  ).map(
-    ([name, smallerSize, element, rest, readsRest]): Shape => ({
-      name,
-      counted: "names",
-      size: smallerSize,
-      entry: "main.js",
-      write: size => ({
-        "main.js":
-          `function apart(list) {\n  const [first, ${upTo(size, element).join(", ")}${rest}] = list;\n  return [first, ${upTo(size, index => `e${index}`).join(", ")}].join()${readsRest};\n}\n` +
-          `console.log(apart(new Uint8Array(${size})).length, apart([${upTo(size, index => index).join(", ")}]).length, apart([]).length);\n`,
-      }),
+  ).map(([name, smallerSize, element, rest, readsRest]): Shape => ({
+    name,
+    counted: "names",
+    size: smallerSize,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `function apart(list) {\n  const [first, ${upTo(size, element).join(", ")}${rest}] = list;\n  return [first, ${upTo(size, index => `e${index}`).join(", ")}].join()${readsRest};\n}\n` +
+        `console.log(apart(new Uint8Array(${size})).length, apart([${upTo(size, index => index).join(", ")}]).length, apart([]).length);\n`,
     }),
-  ),
+  })),
   // The same patterns, many levels deep. The emitter looked through the blocks of the function for the users of each iterator, and each pattern was printed anew for the message of its failure:
   // 4,000 levels took 69 G instructions, and take 6.
-  ...["const ", ""].map(
-    (declares): Shape => ({
-      name: `list patterns nested in one another, many levels deep, ${declares ? "that declare" : "that assign"}`,
-      counted: "levels",
-      size: 1000,
-      entry: "main.js",
-      write: size => ({
-        "main.js": `let value = Number("7");\nfor (let i = 0; i < ${size}; i++) value = [value];\n${declares ? "" : "let inmost;\n"}${declares}${"[".repeat(size)}inmost${"]".repeat(size)} = value;\nconsole.log(inmost);\n`,
-      }),
+  ...["const ", ""].map((declares): Shape => ({
+    name: `list patterns nested in one another, many levels deep, ${declares ? "that declare" : "that assign"}`,
+    counted: "levels",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js": `let value = Number("7");\nfor (let i = 0; i < ${size}; i++) value = [value];\n${declares ? "" : "let inmost;\n"}${declares}${"[".repeat(size)}inmost${"]".repeat(size)} = value;\nconsole.log(inmost);\n`,
     }),
-  ),
+  })),
   // Each pattern takes one element of what the pattern around it has taken, and the iterator of the outer one is open for as long as the inner ones run.
   {
     name: "list patterns nested in one another",
@@ -3616,7 +3917,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `let kept = null;\n` +
-        lines(size, index => `function step${index}(state, other, key) { ${index ? "" : "kept = state; "}return key < 1 ? ${index} : table[key % table.length](state, other, key - 1) + ${index}; }`) +
+        lines(
+          size,
+          index =>
+            `function step${index}(state, other, key) { ${index ? "" : "kept = state; "}return key < 1 ? ${index} : table[key % table.length](state, other, key - 1) + ${index}; }`,
+        ) +
         `const table = [${upTo(size, index => `step${index}`).join(", ")}];\n` +
         `console.log(${size ? "table[0]({ a: 1 }, { b: 2 }, 3)" : 0}, kept !== null);\n`,
     }),
@@ -3629,7 +3934,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `let kept = null;\nconst all = [];\n` +
-        lines(size, index => `class Node${index} { visit(state, other, key) { ${index ? "" : "kept = state; "}return key < 1 ? ${index} : all[key % all.length].visit(state, other, key - 1) + ${index}; } }\nall.push(new Node${index}());`) +
+        lines(
+          size,
+          index =>
+            `class Node${index} { visit(state, other, key) { ${index ? "" : "kept = state; "}return key < 1 ? ${index} : all[key % all.length].visit(state, other, key - 1) + ${index}; } }\nall.push(new Node${index}());`,
+        ) +
         `console.log(${size ? "all[0].visit({ a: 1 }, { b: 2 }, 3)" : 0}, kept !== null);\n`,
     }),
   },
@@ -3641,7 +3950,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `let sum = 0;\nlet current = null;\n` +
-        lines(size, index => `class Kind${index} { weigh() { return ${index}; } }\nif ((sum & ${index}) == 0) current = new Kind${index}();\nsum += current.weigh();`) +
+        lines(
+          size,
+          index =>
+            `class Kind${index} { weigh() { return ${index}; } }\nif ((sum & ${index}) == 0) current = new Kind${index}();\nsum += current.weigh();`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -3710,7 +4023,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `function pick(x) {\n  let a = 0, b = 1, c = 2, d = 3;\n  switch (x & 1048575) {\n` +
-        lines(size, index => `    case ${index}: a += ${index}; b ^= ${index}; c = (c + ${index}) | 0; d = (d ^ c) | 0;`) +
+        lines(
+          size,
+          index => `    case ${index}: a += ${index}; b ^= ${index}; c = (c + ${index}) | 0; d = (d ^ c) | 0;`,
+        ) +
         `  }\n  return a + b + c + d;\n}\nconsole.log(pick(JSON.parse("${Math.max(0, size - 40)}")));\n`,
     }),
   },
@@ -3886,7 +4202,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `const made = {};\nconst copied = {};\n` +
-        lines(size, index => `made.name${index} = function (x) { return x + ${index}; };\ncopied.name${index + 1} = made.name${index};`) +
+        lines(
+          size,
+          index =>
+            `made.name${index} = function (x) { return x + ${index}; };\ncopied.name${index + 1} = made.name${index};`,
+        ) +
         `console.log(${size ? `copied.name${size}(1)` : 0});\n`,
     }),
   },
@@ -3901,7 +4221,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.cjs":
         `const kept = [], handedOut = [];\nlet sum = 0;\nfunction use(value) { sum += typeof value === "number" ? value : 0; }\n` +
-        lines(size, index => `const object${index} = { own${index}: ${index} }; ${index & 1 ? "kept" : "handedOut"}.push(object${index});`) +
+        lines(
+          size,
+          index =>
+            `const object${index} = { own${index}: ${index} }; ${index & 1 ? "kept" : "handedOut"}.push(object${index});`,
+        ) +
         `globalThis.handedOut = handedOut;\ntry { require(process.argv[2]); } catch {}\n` +
         `function pick(which) { return which & 1 ? kept[(which >> 1) % kept.length] : handedOut[(which >> 1) % handedOut.length]; }\n` +
         lines(Math.ceil(size / 10), index => `use(pick(${index * 10 + 1}).own${index * 10 + 1});`) +
@@ -3916,7 +4240,11 @@ export const shapes: Shape[] = [
     entry: "main.js",
     write: size => ({
       "main.js":
-        lines(size, index => `class C${index} {\n  constructor() {\n${lines(8, field => `    this.field${field} = ${index} + ${field};`)}  }\n}`) +
+        lines(
+          size,
+          index =>
+            `class C${index} {\n  constructor() {\n${lines(8, field => `    this.field${field} = ${index} + ${field};`)}  }\n}`,
+        ) +
         `const all = [];\n` +
         lines(size, index => `all.push(new C${index}());`) +
         `let sum = 0;\nfor (const one of all) sum += one.field0 + one.field7;\nconsole.log(sum);\n`,
@@ -3996,7 +4324,12 @@ export const shapes: Shape[] = [
     entry: "main.js",
     write: size => ({
       "lib.js": `export ${lines(size, index => `function h${index}(child, parent) { h${index + 1}(child, parent); }`)}function h${size}(child, parent) { child.prototype = Object.create(parent.prototype); }\n`,
-      ...Object.fromEntries(upTo(size, index => [`part${index}.js`, `import { h0 } from "./lib.js";\nexport function Parent${index}(name) { this.name = name; }\nexport function Child${index}(name) { Parent${index}.call(this, name); }\nh0(Child${index}, Parent${index});\n`])),
+      ...Object.fromEntries(
+        upTo(size, index => [
+          `part${index}.js`,
+          `import { h0 } from "./lib.js";\nexport function Parent${index}(name) { this.name = name; }\nexport function Child${index}(name) { Parent${index}.call(this, name); }\nh0(Child${index}, Parent${index});\n`,
+        ]),
+      ),
       "main.js": `${lines(size, index => `import { Child${index} } from "./part${index}.js";`)}let count = 0;\n${lines(size, index => `count += new Child${index}("a").name.length;`)}console.log(count);\n`,
     }),
   },
@@ -4055,8 +4388,12 @@ export const shapes: Shape[] = [
       // In no regular order, and with a conversion first: each parameter is then tested again and again.
       let seed = 1;
       const draw = (below: number) => (seed = (seed * 48271) % 2147483647) % below;
-      const operands = upTo(size, index => (draw(4) ? ["a", "b", "c", "(a | 0)", "(b >>> 0)"][draw(5)] : `${index}${draw(2) ? ".5" : ""}`));
-      return { "main.js": `function all(a, b, c) {\n  return ${operands.join(" && ") || "a"};\n}\nconsole.log(all(1, 2, 3), all(2147483647, -2147483648, 1), all(0.5, -0, null), all(-0, -0, -0));\n` };
+      const operands = upTo(size, index =>
+        draw(4) ? ["a", "b", "c", "(a | 0)", "(b >>> 0)"][draw(5)] : `${index}${draw(2) ? ".5" : ""}`,
+      );
+      return {
+        "main.js": `function all(a, b, c) {\n  return ${operands.join(" && ") || "a"};\n}\nconsole.log(all(1, 2, 3), all(2147483647, -2147483648, 1), all(0.5, -0, null), all(-0, -0, -0));\n`,
+      };
     },
   },
   {
@@ -4067,8 +4404,12 @@ export const shapes: Shape[] = [
     write: size => {
       let seed = 1;
       const draw = (below: number) => (seed = (seed * 48271) % 2147483647) % below;
-      const operands = upTo(size, index => (draw(4) ? ["a.x", "b.y", "c[0]", "(a.x | 0)", "(b.y >>> 0)"][draw(5)] : `${index}${draw(2) ? ".5" : ""}`));
-      return { "main.js": `function all(a, b, c) {\n  return ${operands.join(" && ") || "a"};\n}\nconsole.log(all({ x: 1 }, { y: 2 }, [3]), all({ x: 2147483647 }, { y: -2147483648 }, [1]), all({ x: 0.5 }, { y: -0 }, [null]));\n` };
+      const operands = upTo(size, index =>
+        draw(4) ? ["a.x", "b.y", "c[0]", "(a.x | 0)", "(b.y >>> 0)"][draw(5)] : `${index}${draw(2) ? ".5" : ""}`,
+      );
+      return {
+        "main.js": `function all(a, b, c) {\n  return ${operands.join(" && ") || "a"};\n}\nconsole.log(all({ x: 1 }, { y: 2 }, [3]), all({ x: 2147483647 }, { y: -2147483648 }, [1]), all({ x: 0.5 }, { y: -0 }, [null]));\n`,
+      };
     },
   },
   {
@@ -4077,7 +4418,12 @@ export const shapes: Shape[] = [
     size: 4000,
     entry: "main.ts",
     write: size => {
-      const key = ['""', ...upTo(size, index => (index % 7 === 6 ? `"p${index}"` : ["i", "`${b}`", '":"', "a.slice(1)", "b", '"-"', "a", "(i % 3)"][index % 8]))].join(" + ");
+      const key = [
+        '""',
+        ...upTo(size, index =>
+          index % 7 === 6 ? `"p${index}"` : ["i", "`${b}`", '":"', "a.slice(1)", "b", '"-"', "a", "(i % 3)"][index % 8],
+        ),
+      ].join(" + ");
       return {
         "tsconfig.json": withoutLibraryTypes,
         "main.ts": `${declaredConsole}function look(a: any, b: any) {\n  const table: any = {};\n  for (let i = 0; i < 40; i++) table[${key}] = i;\n  let found = 0;\n  for (let i = 0; i < 40; i++) found += table[${key}] ?? -100;\n  return found;\n}\nconsole.log(look("xy", "z"), look("", ""));\n`,
@@ -4142,7 +4488,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         "function large(a, n) {\n  let s = 0;\n" +
-        lines(size, index => (index % 2 ? `  for (let k = n; k !== 0; k--) s += a[k] + ${index};` : `  for (let k = 0; k !== n; k++) s += a[k] + ${index};`)) +
+        lines(size, index =>
+          index % 2
+            ? `  for (let k = n; k !== 0; k--) s += a[k] + ${index};`
+            : `  for (let k = 0; k !== n; k++) s += a[k] + ${index};`,
+        ) +
         "  return s;\n}\nconsole.log(large([1, 2, 3, 4], 3));\n",
     }),
   },
@@ -4154,7 +4504,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         "function large(a, n) {\n  let s = 0;\n" +
-        lines(size, index => `  { let k = ${index % 2 ? "n" : "0"}; do { s += a[k] + ${index}; } while (${index % 2 ? "--k > 0" : "++k < n"}); }`) +
+        lines(
+          size,
+          index =>
+            `  { let k = ${index % 2 ? "n" : "0"}; do { s += a[k] + ${index}; } while (${index % 2 ? "--k > 0" : "++k < n"}); }`,
+        ) +
         "  return s;\n}\nconsole.log(large([1, 2, 3, 4], 3));\n",
     }),
   },
@@ -4178,7 +4532,10 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         "function large(a, n) {\n  let c = 0, d = 0;\n" +
-        lines(size, index => `  for (let i = 0; i < n; i++) { for (let j = a[i]; j; j &= j - 1) c++; d += c + ${index}; }`) +
+        lines(
+          size,
+          index => `  for (let i = 0; i < n; i++) { for (let j = a[i]; j; j &= j - 1) c++; d += c + ${index}; }`,
+        ) +
         "  return c + d;\n}\nconsole.log(large([3, 1, 4, 1], 4));\n",
     }),
   },
@@ -4207,7 +4564,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `class P { constructor(w) { this.w = w; } }\nfunction deep(p, turns) {\n  let kept = 0, count = 0;\n` +
-        lines(size, index => `for (let i${index} = 0; i${index} < (count < 50 ? turns : 1); i${index}++) {\nkept = (kept + p.w) | 0;`) +
+        lines(
+          size,
+          index =>
+            `for (let i${index} = 0; i${index} < (count < 50 ? turns : 1); i${index}++) {\nkept = (kept + p.w) | 0;`,
+        ) +
         `count++;\n${"}\n".repeat(size)}  return kept + count;\n}\nconsole.log(deep(new P(1), JSON.parse("2")), deep(JSON.parse('{"w":1}'), JSON.parse("2")));\n`,
     }),
   },
@@ -4338,7 +4699,11 @@ export const shapes: Shape[] = [
     write: size => ({
       "main.js":
         `const unseen = x => [x][JSON.parse("0")];\nfunction run(m) {\n  let sum = 0;\n` +
-        lines(size, index => `  let x${index} = 0; for (let i = 0; i < m; i++) { sum += x${index}; x${index} = x${index} + 0.5; }`) +
+        lines(
+          size,
+          index =>
+            `  let x${index} = 0; for (let i = 0; i < m; i++) { sum += x${index}; x${index} = x${index} + 0.5; }`,
+        ) +
         `  return sum;\n}\nconsole.log(run(unseen(3)));\n`,
     }),
   },
@@ -4353,7 +4718,11 @@ export const shapes: Shape[] = [
         `const unseen = x => [x][JSON.parse("0")];\nfunction c0(a, b) { return a + b; }\n` +
         lines(5, index => `function c${index + 1}(a, b) { return c${index}(a, b) + c${index}(b, a); }`) +
         `function run(m) {\n  let sum = 0;\n` +
-        lines(size, index => `  let x${index} = 0; for (let i = 0; i < m; i++) { sum += c5(x${index}, i); x${index} = x${index} + 0.5; }`) +
+        lines(
+          size,
+          index =>
+            `  let x${index} = 0; for (let i = 0; i < m; i++) { sum += c5(x${index}, i); x${index} = x${index} + 0.5; }`,
+        ) +
         `  return sum;\n}\nconsole.log(run(unseen(3)));\n`,
     }),
   },
@@ -5078,7 +5447,10 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         "function f0(n) { let s = 0; for (let i = 0; i < n; i++) s += i; return s; }\n" +
-        lines(size, index => `function f${index + 1}(n) { let s = 0; for (let i = 0; i < n; i++) s += f${index}(8); return s; }`) +
+        lines(
+          size,
+          index => `function f${index + 1}(n) { let s = 0; for (let i = 0; i < n; i++) s += f${index}(8); return s; }`,
+        ) +
         `console.log(f${size}(0));\n`,
     }),
   },
@@ -5090,7 +5462,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         "function f0(...v) { let s = 0; for (const x of v) s += x; return s; }\n" +
-        lines(size, index => `function f${index + 1}(...v) { let s = 0; for (const x of v) s += f${index}(x, 1, 2, 3, 4, 5, 6, 7); return s; }`) +
+        lines(
+          size,
+          index =>
+            `function f${index + 1}(...v) { let s = 0; for (const x of v) s += f${index}(x, 1, 2, 3, 4, 5, 6, 7); return s; }`,
+        ) +
         `console.log(f${size}());\n`,
     }),
   },
@@ -5115,7 +5491,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         "function copy(target, source) { for (const k in source) target[k] = source[k]; return target; }\nlet sum = 0;\n" +
-        lines(10, table => `sum += Object.keys(copy({}, { ${upTo(size / 10, index => `t${table}_${index}: ${index}`).join(", ")} })).length;`) +
+        lines(
+          10,
+          table =>
+            `sum += Object.keys(copy({}, { ${upTo(size / 10, index => `t${table}_${index}: ${index}`).join(", ")} })).length;`,
+        ) +
         "console.log(sum);\n",
     }),
   },
@@ -5200,7 +5580,11 @@ console.log(typeof outmost.inner);
     entry: "main.js",
     write: size => ({
       "main.js":
-        lines(size, index => `function fill${index}(made) { made.f${index} = ${index}; ${index + 1 < size ? `fill${index + 1}(made); ` : ""}}`) +
+        lines(
+          size,
+          index =>
+            `function fill${index}(made) { made.f${index} = ${index}; ${index + 1 < size ? `fill${index + 1}(made); ` : ""}}`,
+        ) +
         `class Made { constructor() { this.first = 0; ${size ? "fill0(this); " : ""}} }\nconst made = new Made();\n` +
         `console.log(made.first${size ? ` + made.f${size - 1}` : ""});\n`,
     }),
@@ -5230,7 +5614,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `const all = [];\nlet sum = 0;\n` +
-        lines(size, index => `class Kind${index} { weigh() { return ${index}; } }\nall.push(new Kind${index}());\nfunction ask${index}(at) { return all[at % all.length].weigh() + ${index}; }\nsum += ask${index}(${index});`) +
+        lines(
+          size,
+          index =>
+            `class Kind${index} { weigh() { return ${index}; } }\nall.push(new Kind${index}());\nfunction ask${index}(at) { return all[at % all.length].weigh() + ${index}; }\nsum += ask${index}(${index});`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -5243,7 +5631,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `const far = { ${upTo(size + 1, index => `on${index}: ${index}`).join(", ")} };\nlet sum = far.on0;\nconst what = process.argv.length > 5 ? "Open" : "Close";\n` +
-        lines(size, index => `const h${index} = { onOpen() { return ${index}; }, onClose() { return ${index + 1}; }, other: 1 };\nsum += h${index}["on" + what]();`) +
+        lines(
+          size,
+          index =>
+            `const h${index} = { onOpen() { return ${index}; }, onClose() { return ${index + 1}; }, other: 1 };\nsum += h${index}["on" + what]();`,
+        ) +
         "console.log(sum);\n",
     }),
   },
@@ -5271,8 +5663,14 @@ console.log(typeof outmost.inner);
       "main.js": `let sum = 0;\n${lines(size, index => `sum += require("package-${index}").load("node:path");`)}console.log(sum);\n`,
       ...Object.fromEntries(
         upTo(size, index => [
-          [`node_modules/package-${index}/package.json`, `{ "name": "package-${index}", "version": "1.0.0", "main": "index.js" }\n`],
-          [`node_modules/package-${index}/index.js`, `const part = require("./lib/part.js");\nexports.load = name => require(name).sep.length + part.value;\n`],
+          [
+            `node_modules/package-${index}/package.json`,
+            `{ "name": "package-${index}", "version": "1.0.0", "main": "index.js" }\n`,
+          ],
+          [
+            `node_modules/package-${index}/index.js`,
+            `const part = require("./lib/part.js");\nexports.load = name => require(name).sep.length + part.value;\n`,
+          ],
           [`node_modules/package-${index}/lib/part.js`, `exports.value = ${index % 7};\n`],
         ]).flat(),
       ),
@@ -5287,7 +5685,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `let sum = 0;\n` +
-        lines(size, index => `class Kind${index} { weigh() { return ${index}; } }\nfunction ask${index}(x) { return x.weigh()${index ? ` + ask${index - 1}(x)` : ""}; }\nsum += ask${index}(new Kind${index}());`) +
+        lines(
+          size,
+          index =>
+            `class Kind${index} { weigh() { return ${index}; } }\nfunction ask${index}(x) { return x.weigh()${index ? ` + ask${index - 1}(x)` : ""}; }\nsum += ask${index}(new Kind${index}());`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -5438,7 +5840,11 @@ console.log(typeof outmost.inner);
             "  return schema.pattern === undefined || new RegExp(schema.pattern).test(value);\n}",
         ) +
         "let root;\n" +
-        lines(size, index => `root = make${index}({ pattern: process.argv[${50 + index}] ?? "p${index}+", id: ${index % 3 ? "undefined" : `"i${index}"`} }, root);`) +
+        lines(
+          size,
+          index =>
+            `root = make${index}({ pattern: process.argv[${50 + index}] ?? "p${index}+", id: ${index % 3 ? "undefined" : `"i${index}"`} }, root);`,
+        ) +
         `console.log(root === undefined || visit(root, [], "p"));\n`,
     }),
   },
@@ -5468,7 +5874,11 @@ console.log(typeof outmost.inner);
             "  return schema.pattern === undefined || schema.pattern.length > value.length;\n}",
         ) +
         "let root;\n" +
-        lines(size, index => `root = make${index}({ pattern: process.argv[${50 + index}] ?? "p${index}+", id: ${index % 3 ? "undefined" : `"i${index}"`} }, root);`) +
+        lines(
+          size,
+          index =>
+            `root = make${index}({ pattern: process.argv[${50 + index}] ?? "p${index}+", id: ${index % 3 ? "undefined" : `"i${index}"`} }, root);`,
+        ) +
         `console.log(root === undefined || visit(root, [], "p"));\n`,
     }),
   },
@@ -5545,7 +5955,10 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.cjs":
         `"use strict";\nconst list = []; for (let i = 0; i < 64; i++) list.push(i + 0.25);\nfunction big(list, rare) {\n  let unused = 0${upTo(size, index => `, v${index} = 0`).join("")};\n  for (let turn = 0; turn < 3; turn++) {\n` +
-        lines(size, index => `    if (rare) Object.setPrototypeOf(list, null); v${index} = v${index} + list[${index % 64}];`) +
+        lines(
+          size,
+          index => `    if (rare) Object.setPrototypeOf(list, null); v${index} = v${index} + list[${index % 64}];`,
+        ) +
         `  }\n  let sum = unused;\n` +
         lines(size, index => `  sum = (sum * 33 + v${index}) % 1000000007;`) +
         `  return sum;\n}\nconsole.log(big(list, process.argv.length > 99));\n`,
@@ -5561,7 +5974,10 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.cjs":
         `"use strict";\nfunction big(parts, turns) {\n  let unused = ""${upTo(size, index => `, t${index} = ""`).join("")};\n  for (let turn = 0; turn < turns; turn++) {\n` +
-        lines(size, index => `    if (turn & ${1 + (index & 1)}) t${index} += parts[${index & 3}]; else t${index} += "-";`) +
+        lines(
+          size,
+          index => `    if (turn & ${1 + (index & 1)}) t${index} += parts[${index & 3}]; else t${index} += "-";`,
+        ) +
         `  }\n  let sum = unused.length;\n` +
         lines(size, index => `  sum = (sum * 33 + t${index}.length) % 1000000007;`) +
         `  return sum;\n}\nconsole.log(big(["a", "bc", "def", "ghij"], 5));\n`,
@@ -5590,7 +6006,10 @@ console.log(typeof outmost.inner);
       "main.mjs":
         `const seed = process.argv.length;\nfunction g(x) { return (x * 31 + seed) % 1009; }\nconst h = [g, x => x + seed][seed % 2];\n` +
         `function big() {\n  let s = 0;\n` +
-        lines(size / 4, index => `  let v${index} = (seed + ${index}) % 3 ? { a: ${index} } : { a: ${index} + seed };`) +
+        lines(
+          size / 4,
+          index => `  let v${index} = (seed + ${index}) % 3 ? { a: ${index} } : { a: ${index} + seed };`,
+        ) +
         lines(size, index => `  s += h(s + v${index % (size / 4)}.a);`) +
         `  return s;\n}\nconsole.log(big());\n`,
     }),
@@ -5760,9 +6179,16 @@ console.log(typeof outmost.inner);
     entry: "main.js",
     write: size => ({
       "main.js": size
-        ? lines(Math.ceil(size / 4), index => `class T${index} { constructor() { this.size = ${index}; } m${index}(x) { return (x + this.size) & 7; } }`) +
+        ? lines(
+            Math.ceil(size / 4),
+            index =>
+              `class T${index} { constructor() { this.size = ${index}; } m${index}(x) { return (x + this.size) & 7; } }`,
+          ) +
           `const things = [${upTo(Math.ceil(size / 4), index => `new T${index}()`).join(", ")}];\nfunction all(k) {\n  let s = k;\n` +
-          lines(size, index => `  s += things[${index % Math.ceil(size / 4)}].m${index % Math.ceil(size / 4)}(s + ${index});`) +
+          lines(
+            size,
+            index => `  s += things[${index % Math.ceil(size / 4)}].m${index % Math.ceil(size / 4)}(s + ${index});`,
+          ) +
           `  return s;\n}\nconsole.log(all(1));\n`
         : "console.log(0);\n",
     }),
@@ -5800,7 +6226,10 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.ts":
         `type Made = { a: number; b?: number };\nconst out: Made[] = [];\nfunction take(o: Made) { out.push(o); }\nfunction build(seed: number) {\n` +
-        lines(size, index => `  const o${index}: Made = { a: seed + ${index} }; o${index}.b = ${index}; take(o${index});`) +
+        lines(
+          size,
+          index => `  const o${index}: Made = { a: seed + ${index} }; o${index}.b = ${index}; take(o${index});`,
+        ) +
         `}\nbuild(1);\nlet total = 0;\nfor (let i = 0; i < out.length; i++) total += out[i].a + out[i].b!;\nconsole.log(total);\n`,
     }),
   },
@@ -5849,8 +6278,11 @@ console.log(typeof outmost.inner);
     entry: "main.js",
     write: size => ({
       "main.js": size
-        ? lines(size, index => `function f${index}(o, d) { return d <= 0 ? o : f${(index + 1) % size}({ ${"abcdef"[index % 6]}: d, ...o, ${"abcdef"[(index * 5 + 1) % 6]}: ${index} }, d - 1); }`) +
-          `console.log(f0({ a: 1, b: 2 }, ${size + 3}).a);\n`
+        ? lines(
+            size,
+            index =>
+              `function f${index}(o, d) { return d <= 0 ? o : f${(index + 1) % size}({ ${"abcdef"[index % 6]}: d, ...o, ${"abcdef"[(index * 5 + 1) % 6]}: ${index} }, d - 1); }`,
+          ) + `console.log(f0({ a: 1, b: 2 }, ${size + 3}).a);\n`
         : "console.log(0);\n",
     }),
   },
@@ -5951,7 +6383,11 @@ console.log(typeof outmost.inner);
       "tsconfig.json": withoutLibraryTypes,
       "main.ts":
         `${declaredConsole}abstract class Base { abstract area(): number; }\n` +
-        lines(size, index => `class C${index} extends Base { constructor(public a: number, public b${index % 5}: number) { super(); } area(): number { return this.a * this.b${index % 5} + ${index}; } }`) +
+        lines(
+          size,
+          index =>
+            `class C${index} extends Base { constructor(public a: number, public b${index % 5}: number) { super(); } area(): number { return this.a * this.b${index % 5} + ${index}; } }`,
+        ) +
         `const all: Base[] = [];\n` +
         lines(size, index => `all.push(new C${index}(${index}, 2));`) +
         `let sum = 0;\nfor (const one of all) sum += one.area();\nconsole.log(sum);\n`,
@@ -6078,7 +6514,11 @@ console.log(typeof outmost.inner);
       "main.ts":
         `${declaredConsole}const data = [3, 1, 4, 1, 5, 9, 2, 6];\nlet sum = 0;\n` +
         lines(size, index =>
-          index % 3 === 0 ? `for (const x of data) sum += x * ${index};` : index % 3 === 1 ? `for (let i = 0; i < data.length; i++) sum += data[i] + ${index};` : `{ let k = ${index % 5}; while (k-- > 0) sum += k; }`,
+          index % 3 === 0
+            ? `for (const x of data) sum += x * ${index};`
+            : index % 3 === 1
+              ? `for (let i = 0; i < data.length; i++) sum += data[i] + ${index};`
+              : `{ let k = ${index % 5}; while (k-- > 0) sum += k; }`,
         ) +
         `console.log(sum);\n`,
     }),
@@ -6095,7 +6535,11 @@ console.log(typeof outmost.inner);
       "tsconfig.json": withoutLibraryTypes,
       "main.ts":
         `${declaredConsole}const data = [3, 1, 4, 1, 5, 9, 2, 6];\nlet sum = 0;\n` +
-        lines(size, index => (index % 2 ? `for (let i = 0; i < data.length; i++) sum += data[i] + ${index};` : `{ let k = ${index % 5}; while (k-- > 0) sum += k; }`)) +
+        lines(size, index =>
+          index % 2
+            ? `for (let i = 0; i < data.length; i++) sum += data[i] + ${index};`
+            : `{ let k = ${index % 5}; while (k-- > 0) sum += k; }`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -6133,7 +6577,11 @@ console.log(typeof outmost.inner);
       "tsconfig.json": withoutLibraryTypes,
       "main.ts":
         `${declaredConsole}function leaf(x: number): number { return x % 9973; }\nfunction f0(x: number): number { return leaf(x); }\n` +
-        lines(size, index => `function f${index + 1}(x: number): number { return x & 1 ? f${index}(x + ${index + 1}) : leaf(x) + f${Math.max(0, index - 1)}(x >> 1); }`) +
+        lines(
+          size,
+          index =>
+            `function f${index + 1}(x: number): number { return x & 1 ? f${index}(x + ${index + 1}) : leaf(x) + f${Math.max(0, index - 1)}(x >> 1); }`,
+        ) +
         `console.log(f${Math.min(size, 24)}(12345));\n`,
     }),
   },
@@ -6163,7 +6611,11 @@ console.log(typeof outmost.inner);
     write: (size: number) => ({
       "main.mjs":
         `export const nodes = [];\nexport const nodeAt = position => nodes[position];\n` +
-        lines(size, index => `nodes.push({ id: ${index}, field${index}: ${index}, parent: nodeAt(${index >> 1}), add(value) { return value + this.field${index}; } });`) +
+        lines(
+          size,
+          index =>
+            `nodes.push({ id: ${index}, field${index}: ${index}, parent: nodeAt(${index >> 1}), add(value) { return value + this.field${index}; } });`,
+        ) +
         `let sum = 0;\nfor (const node of nodes) sum += node.id;\nconsole.log(sum);\n` +
         (beside ? `export default globalThis.addon ? require("./outside.node") : nodes;\n` : ""),
     }),
@@ -6201,7 +6653,10 @@ console.log(typeof outmost.inner);
     size: 2000,
     entry: "main.js",
     write: size => ({
-      "main.js": rowBehindAFunctionWithALoop(size, index => `{ const o = pick({ k: ${index}, next: null }, 0); o.k = ${index + 1}; }`),
+      "main.js": rowBehindAFunctionWithALoop(
+        size,
+        index => `{ const o = pick({ k: ${index}, next: null }, 0); o.k = ${index + 1}; }`,
+      ),
     }),
   },
   // A slot under another layout may be the same slot, so the object beside them is asked about at each store, and none of the others.
@@ -6225,7 +6680,10 @@ console.log(typeof outmost.inner);
     size: 2000,
     entry: "main.js",
     write: size => ({
-      "main.js": rowBehindAFunctionWithALoop(size, index => `{ const o = pick({ k: ${index}, next: null }, 0); o.j = ${index + 1}; }`),
+      "main.js": rowBehindAFunctionWithALoop(
+        size,
+        index => `{ const o = pick({ k: ${index}, next: null }, 0); o.j = ${index + 1}; }`,
+      ),
     }),
   },
   {
@@ -6248,7 +6706,10 @@ console.log(typeof outmost.inner);
     size: 32000,
     entry: "main.js",
     write: size => ({
-      "main.js": rowBehindAFunctionWithALoop(size, index => `{ let c = ${index}; const f = () => c++; pick({ k: f, next: null }, 0); c += 1; }`),
+      "main.js": rowBehindAFunctionWithALoop(
+        size,
+        index => `{ let c = ${index}; const f = () => c++; pick({ k: f, next: null }, 0); c += 1; }`,
+      ),
     }),
   },
   // Each branch copies what is known, writes the copy, and the two meet again: what makes the stores cheap must not be made anew in each copy.
@@ -6258,7 +6719,10 @@ console.log(typeof outmost.inner);
     size: 4000,
     entry: "main.js",
     write: size => ({
-      "main.js": rowBehindAFunctionWithALoop(size, index => `{ const o = pick({ k: ${index}, next: null }, 0); if (o.k > sum) sum += 1; }`),
+      "main.js": rowBehindAFunctionWithALoop(
+        size,
+        index => `{ const o = pick({ k: ${index}, next: null }, 0); if (o.k > sum) sum += 1; }`,
+      ),
     }),
   },
   // A variable with two writers is known by what was last read from it. A store into a variable ends what is known of those that share its bit, and went through all that are known to find them:
@@ -6305,7 +6769,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `function pick(x, n) {\n` +
-        lines(size, index => `  if (${["Array.isArray(x)", `typeof x === "string"`, "x === null", "x === undefined", `typeof x === "function"`][index % 5]} && n === ${index}) return [x, ${index}];`) +
+        lines(
+          size,
+          index =>
+            `  if (${["Array.isArray(x)", `typeof x === "string"`, "x === null", "x === undefined", `typeof x === "function"`][index % 5]} && n === ${index}) return [x, ${index}];`,
+        ) +
         `  return x;\n}\nconsole.log(pick(process.argv, process.argv.length), pick("text", 1), pick(null, 2));\n`,
     }),
   },
@@ -6317,7 +6785,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `function sum(x) {\n  let total = 0;\n` +
-        lines(size, index => `  if (${["Array.isArray(x)", `typeof x === "string"`, "x != null"][index % 3]}) total += x.length + ${index}; else total -= ${index};`) +
+        lines(
+          size,
+          index =>
+            `  if (${["Array.isArray(x)", `typeof x === "string"`, "x != null"][index % 3]}) total += x.length + ${index}; else total -= ${index};`,
+        ) +
         `  return total;\n}\nconsole.log(sum(process.argv), sum("text"), sum(null));\n`,
     }),
   },
@@ -6329,7 +6801,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `function sum(x, n) {\n  let total = 0;\n  if (x === undefined) return 0;\n  ` +
-        upTo(size, index => `if (${["Array.isArray(x)", `typeof x === "string"`, "x === null", `typeof x === "number"`][index % 4]} && n === ${index}) total = [x, ${index}];`).join("\n  else ") +
+        upTo(
+          size,
+          index =>
+            `if (${["Array.isArray(x)", `typeof x === "string"`, "x === null", `typeof x === "number"`][index % 4]} && n === ${index}) total = [x, ${index}];`,
+        ).join("\n  else ") +
         `\n  return [total, x];\n}\nconsole.log(sum(process.argv, process.argv.length), sum("text", 1), sum(null, 2));\n`,
     }),
   },
@@ -6341,7 +6817,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `function pick(x, n) {\n  if (x === undefined) return 0;\n  if (n < 0` +
-        upTo(size, index => ` ||\n      (${["Array.isArray(x)", `typeof x === "string"`, "x === null", `typeof x === "number"`][index % 4]} && n === ${index})`).join("") +
+        upTo(
+          size,
+          index =>
+            ` ||\n      (${["Array.isArray(x)", `typeof x === "string"`, "x === null", `typeof x === "number"`][index % 4]} && n === ${index})`,
+        ).join("") +
         `) return [x];\n  return x;\n}\nconsole.log(pick(process.argv, process.argv.length), pick("text", 1), pick(null, 2));\n`,
     }),
   },
@@ -6356,7 +6836,11 @@ console.log(typeof outmost.inner);
       "main.ts":
         declaredConsole +
         `function count(value: string | number[], rounds: number): number {\n  let total = 0;\n  for (let round = 0; round < rounds; round++) {\n` +
-        lines(size, index => `    if (Array.isArray(value)) total += value.length + ${index}; else total += value.length - ${index};`) +
+        lines(
+          size,
+          index =>
+            `    if (Array.isArray(value)) total += value.length + ${index}; else total += value.length - ${index};`,
+        ) +
         `  }\n  return total;\n}\nconsole.log(count("text", 2), count([1, 2, 3], 2));\n`,
     }),
   },
@@ -6370,7 +6854,11 @@ console.log(typeof outmost.inner);
       "main.ts":
         declaredConsole +
         `function count(value: string | number[]): number {\n  let total = 0;\n` +
-        lines(size, index => `  if (typeof value === "string") for (const unit of value) total += unit.length + ${index}; else total += value.length;`) +
+        lines(
+          size,
+          index =>
+            `  if (typeof value === "string") for (const unit of value) total += unit.length + ${index}; else total += value.length;`,
+        ) +
         `  return total;\n}\nconsole.log(count("text"), count([1, 2, 3]));\n`,
     }),
   },
@@ -6386,7 +6874,11 @@ console.log(typeof outmost.inner);
       "main.ts":
         declaredConsole +
         `function count(holder: { value: string | number[] }): number {\n  let total = 0;\n` +
-        lines(size, index => `  if (typeof holder.value === "string") for (const unit of holder.value) total += unit.length + ${index}; else total += holder.value.length;`) +
+        lines(
+          size,
+          index =>
+            `  if (typeof holder.value === "string") for (const unit of holder.value) total += unit.length + ${index}; else total += holder.value.length;`,
+        ) +
         `  return total;\n}\nconsole.log(count({ value: "text" }), count({ value: [1, 2, 3] }));\n`,
     }),
   },
@@ -6563,7 +7055,8 @@ console.log(typeof outmost.inner);
     write: size =>
       functionThatHoldsValuesAcrossItsBlocks(
         size,
-        lines(size, index => `const v${index} = ${elementHeldAcrossBlocks(index)};`) + lines(size, index => `s = mix(s, v${index} * 4);`),
+        lines(size, index => `const v${index} = ${elementHeldAcrossBlocks(index)};`) +
+          lines(size, index => `s = mix(s, v${index} * 4);`),
       ),
   },
   {
@@ -6576,7 +7069,8 @@ console.log(typeof outmost.inner);
     write: size =>
       functionThatHoldsValuesAcrossItsBlocks(
         size,
-        lines(size, index => `const v${index} = ${elementHeldAcrossBlocks(index)};`) + lines(size, index => `s = mix(s, v${size - 1 - index} * 4);`),
+        lines(size, index => `const v${index} = ${elementHeldAcrossBlocks(index)};`) +
+          lines(size, index => `s = mix(s, v${size - 1 - index} * 4);`),
       ),
   },
   {
@@ -6636,7 +7130,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `function run(kind, rare, kept) {\n  switch (kind) {\n` +
-        lines(size, index => `    case ${index}: { const o = { kind, at: ${index} }; if (rare === ${index}) { kept.push(o); return ${index}; } break; }`) +
+        lines(
+          size,
+          index =>
+            `    case ${index}: { const o = { kind, at: ${index} }; if (rare === ${index}) { kept.push(o); return ${index}; } break; }`,
+        ) +
         `  }\n  return -1;\n}\nconst kept = []; let sum = 0;\nfor (let i = 0; i < 100; i++) sum += run(i, i & 1 ? i : -2, kept);\nconsole.log(sum, kept.length);\n`,
     }),
   },
@@ -6654,22 +7152,20 @@ console.log(typeof outmost.inner);
     }),
   },
   // The same where each meeting has a name of its own: that was a cube. What is left is the list itself: each meeting has every name that is read behind it.
-  ...[false, true].map(
-    (inLoop): Shape => ({
-      name: `branches in a row that each hand another element on, a name of its own read in front of each${inLoop ? ", in a loop" : ""}`,
-      counted: "branches",
-      size: 250,
-      entry: "main.js",
-      write: size => ({
-        "main.js":
-          `class Shape { constructor(w) {\n${lines(Math.max(size, 1), index => `    this.a${index} = w;`)}  } }\nfunction pick(flags, other) {\n  let x = other[0], s = 0;\n` +
-          (inLoop ? `  for (let t = 0; t < 2; t++) {\n` : "") +
-          lines(size, index => `  s += x.a${index}; if (flags[${index + 1}]) x = other[${index + 1}];`) +
-          (inLoop ? `  }\n` : "") +
-          `  return s;\n}\nconsole.log(new Shape(1).a0, pick(JSON.parse("[]"), JSON.parse('[{"a0":1}]')));\n`,
-      }),
+  ...[false, true].map((inLoop): Shape => ({
+    name: `branches in a row that each hand another element on, a name of its own read in front of each${inLoop ? ", in a loop" : ""}`,
+    counted: "branches",
+    size: 250,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `class Shape { constructor(w) {\n${lines(Math.max(size, 1), index => `    this.a${index} = w;`)}  } }\nfunction pick(flags, other) {\n  let x = other[0], s = 0;\n` +
+        (inLoop ? `  for (let t = 0; t < 2; t++) {\n` : "") +
+        lines(size, index => `  s += x.a${index}; if (flags[${index + 1}]) x = other[${index + 1}];`) +
+        (inLoop ? `  }\n` : "") +
+        `  return s;\n}\nconsole.log(new Shape(1).a0, pick(JSON.parse("[]"), JSON.parse('[{"a0":1}]')));\n`,
     }),
-  ),
+  })),
   // In a loop each walk over the own keys of a record went through all the orders in which the program makes records of its layout: to list where their makers stop, before it asked
   // for its two arms. Orders x walks: 2,000 of each took 7.1 G instructions for 4.1.
   {
@@ -6729,7 +7225,10 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `const unseen = x => [x][JSON.parse("0")];\nfunction run(v, g) {\n  let s = 0;\n` +
-        lines(size, index => `  try { s += g(${index}); } catch { s -= 1; } for (let i = 0; i < 3; i++) s += v[i] + ${index};`) +
+        lines(
+          size,
+          index => `  try { s += g(${index}); } catch { s -= 1; } for (let i = 0; i < 3; i++) s += v[i] + ${index};`,
+        ) +
         "  return s;\n}\nconst g = unseen(x => x);\nconsole.log(run([1, 2, 3], g), run([4, 5, 6], g));\n",
     }),
   },
@@ -6743,7 +7242,12 @@ console.log(typeof outmost.inner);
     write: size => ({
       "main.js":
         `function run(n) {\n` +
-        lines(size, index => `  let v${index} = ${index & 7}; ` + upTo(5, way => `if (n & ${1 << way}) v${index} = (v${index} + ${way + 1}) | 0;`).join(" ")) +
+        lines(
+          size,
+          index =>
+            `  let v${index} = ${index & 7}; ` +
+            upTo(5, way => `if (n & ${1 << way}) v${index} = (v${index} + ${way + 1}) | 0;`).join(" "),
+        ) +
         `  let sum = 0;\n` +
         lines(size, index => `  sum = (sum + v${index}) | 0;`) +
         `  return sum;\n}\nconsole.log(run(JSON.parse("21")));\n`,
@@ -6760,7 +7264,9 @@ console.log(typeof outmost.inner);
       "main.js":
         `function run(n) {\n` +
         lines(size, index => `  let v${index} = ${index & 7};`) +
-        upTo(12, round => lines(size, index => `  if (n & ${1 << round % 5}) v${index} = (v${index} + ${round + 1}) | 0;`)).join("") +
+        upTo(12, round =>
+          lines(size, index => `  if (n & ${1 << (round % 5)}) v${index} = (v${index} + ${round + 1}) | 0;`),
+        ).join("") +
         `  let sum = 0;\n` +
         lines(size, index => `  sum = (sum + v${index}) | 0;`) +
         `  return sum;\n}\nconsole.log(run(JSON.parse("21")));\n`,
@@ -6774,7 +7280,10 @@ console.log(typeof outmost.inner);
     size: 1000,
     entry: "main.js",
     write: size => ({
-      "main.js": `class Shelf {\n` + lines(size, index => `  f${index} = new.target;`) + `}\nconsole.log(Object.keys(new Shelf()).length);\n`,
+      "main.js":
+        `class Shelf {\n` +
+        lines(size, index => `  f${index} = new.target;`) +
+        `}\nconsole.log(Object.keys(new Shelf()).length);\n`,
     }),
   },
   // Each read under the name that a for-in gave walked back to the step of its loop, through every block in between: 1,000 | 2,000 | 4,000 reads took 1.94 | 3.02 | 6.50 G instructions.
@@ -6815,8 +7324,11 @@ console.log(typeof outmost.inner);
     write: size => ({
       "tsconfig.json": withoutLibraryTypes,
       "main.ts":
-        declaredConsole + `namespace Shelf { export const first = 1; }
-` + lines(size, index => `namespace Shelf { export const a${index} = ${index}; }`) + `console.log(Shelf.first);
+        declaredConsole +
+        `namespace Shelf { export const first = 1; }
+` +
+        lines(size, index => `namespace Shelf { export const a${index} = ${index}; }`) +
+        `console.log(Shelf.first);
 export {};
 `,
     }),
@@ -6990,7 +7502,11 @@ export {};
     write: size => ({
       "main.cjs":
         `"use strict";\nconst key = JSON.parse('"go"');\nconst table = { go(s) {\n  let h = 7;\n` +
-        lines(size, index => `  for (let i = 0; i < s.length; i++) { try { h = (h * 31 + s[i] * ${index + 1}) | 0; } catch (e) { return i; } }`) +
+        lines(
+          size,
+          index =>
+            `  for (let i = 0; i < s.length; i++) { try { h = (h * 31 + s[i] * ${index + 1}) | 0; } catch (e) { return i; } }`,
+        ) +
         `  return h;\n} };\nconsole.log(table[key](JSON.parse("[1,2]")));\n`,
     }),
   },
@@ -7059,7 +7575,11 @@ export {};
     write: size => ({
       "main.ts":
         `type Keys = ${upTo(Math.max(size, 1), index => `"k${index}"`).join(" | ")};\n` +
-        lines(12, index => `interface R${index + 1} { n${index + 1}: number;${index < 11 ? ` d${index + 1}: R${index + 2};` : ""} }`) +
+        lines(
+          12,
+          index =>
+            `interface R${index + 1} { n${index + 1}: number;${index < 11 ? ` d${index + 1}: R${index + 2};` : ""} }`,
+        ) +
         `type Deep<T, K> = T extends object ? { readonly [P in keyof T]: Deep<T[P], K> } : T;\n` +
         `const given: Deep<R1, Keys> = JSON.parse('{"n1":1,"d1":{"n2":2}}');\nfunction read(v: Deep<R1, Keys>): number { return v.n1 + v.d1.n2; }\nconsole.log(read(given));\nexport {};\n`,
     }),
@@ -7135,30 +7655,29 @@ export {};
     }),
   },
   // A stretch ends at its first store into the row, so nothing that was read in front is joined again at each later store.
-  ...(["in statements", "in one expression", "beside an object made in the turn"] as const).map(
-    (how): Shape => ({
-      name: `elements of a row that the turn of a loop finds are all read and then all stored ${how}`,
-      counted: "elements",
-      size: 400,
-      entry: "main.js",
-      write: size => {
-        const width = Math.max(size, 1);
-        const factor = how === "beside an object made in the turn" ? "pair.a" : "s";
-        const stored = (index: number) => (how === "beside an object made in the turn" ? `v${index} + pair.b` : `v${index}`);
-        return {
-          "main.js":
-            `"use strict";\nfunction made(count, width) { const grid = []; for (let r = 0; r < count; r++) { const row = []; for (let j = 0; j < width; j++) row.push((r * 7 + j * 3) % 11 + 0.25); grid.push(row); } return grid; }\n` +
-            `function take(x) { return x + 1; }\nfunction turned(rows, s) {\n  let last = 0;\n  for (let k = 0; k < rows.length; k++) {\n    const pair = { a: s + k, b: s - k };\n` +
-            lines(size, index => `    const v${index} = rows[k][${index}] * ${factor};`) +
-            (how === "in one expression"
-              ? `    last += take((${upTo(size, index => `rows[k][${index}] = ${stored(index)}`).join(", ") || "0"}));\n`
-              : lines(size, index => `    rows[k][${index}] = ${stored(index)};`)) +
-            `    last += pair.a;\n  }\n  return last;\n}\nconst grid = made(4, ${width});\nlet got = 0;\nfor (let t = 0; t < 4; t++) got += turned(grid, t & 1 ? 2 : 0.5);\n` +
-            `let sum = 0;\nfor (const row of grid) for (const x of row) sum += x;\nconsole.log(Math.floor(sum * 1000) % 1000003, Math.floor(got * 1000) % 1000003);\n`,
-        };
-      },
-    }),
-  ),
+  ...(["in statements", "in one expression", "beside an object made in the turn"] as const).map((how): Shape => ({
+    name: `elements of a row that the turn of a loop finds are all read and then all stored ${how}`,
+    counted: "elements",
+    size: 400,
+    entry: "main.js",
+    write: size => {
+      const width = Math.max(size, 1);
+      const factor = how === "beside an object made in the turn" ? "pair.a" : "s";
+      const stored = (index: number) =>
+        how === "beside an object made in the turn" ? `v${index} + pair.b` : `v${index}`;
+      return {
+        "main.js":
+          `"use strict";\nfunction made(count, width) { const grid = []; for (let r = 0; r < count; r++) { const row = []; for (let j = 0; j < width; j++) row.push((r * 7 + j * 3) % 11 + 0.25); grid.push(row); } return grid; }\n` +
+          `function take(x) { return x + 1; }\nfunction turned(rows, s) {\n  let last = 0;\n  for (let k = 0; k < rows.length; k++) {\n    const pair = { a: s + k, b: s - k };\n` +
+          lines(size, index => `    const v${index} = rows[k][${index}] * ${factor};`) +
+          (how === "in one expression"
+            ? `    last += take((${upTo(size, index => `rows[k][${index}] = ${stored(index)}`).join(", ") || "0"}));\n`
+            : lines(size, index => `    rows[k][${index}] = ${stored(index)};`)) +
+          `    last += pair.a;\n  }\n  return last;\n}\nconst grid = made(4, ${width});\nlet got = 0;\nfor (let t = 0; t < 4; t++) got += turned(grid, t & 1 ? 2 : 0.5);\n` +
+          `let sum = 0;\nfor (const row of grid) for (const x of row) sum += x;\nconsole.log(Math.floor(sum * 1000) % 1000003, Math.floor(got * 1000) % 1000003);\n`,
+      };
+    },
+  })),
   // Each element is a phi that lives until its last read, and a phi that is to share its spill slot asked whether it is still read on some way on: a search from all its reads back to its definition, once a value.
   {
     name: "elements of a row held in a variable are read and stored one by one and all read again twice behind",
@@ -7297,23 +7816,25 @@ export {};
   // That table filed a chain under its first two names: stores that share them stood in each other's way. It files the whole path, and a variable that is never stored again is a step of it.
   ...[
     { told: "in a field of a field of this", head: "", row: "this.inner.row" },
-    { told: "under a parameter that is never stored again", head: "    const rows = [this.inner.row];\n", row: "rows[k]" },
-  ].map(
-    ({ told, head, row }): Shape => ({
-      name: `elements of a list ${told} under written keys are read and stored one by one`,
-      counted: "elements",
-      size: 800,
-      entry: "main.ts",
-      write: size => ({
-        "main.ts":
-          `class Inner { row: number[] = []; }\nclass Grid {\n  inner = new Inner();\n  constructor(count: number) { for (let j = 0; j < count; j++) this.inner.row.push((j * 3) % 11 + 0.25); }\n  turned(s: number, k: number): number {\n    let last = 0;\n${head}` +
-          lines(size, index => `    const v${index} = ${row}[${index}];\n    ${row}[${index}] = v${index} * s;`) +
-          lines(size, index => `    last += v${index};`) +
-          `    return last;\n  }\n}\nconst grid = new Grid(${Math.max(size, 1)});\nlet got = 0;\nfor (let t = 0; t < 4; t++) got += grid.turned(t & 1 ? 2 : 0.5, 0);\n` +
-          `console.log(Math.floor(got * 1000) % 1000003);\n`,
-      }),
+    {
+      told: "under a parameter that is never stored again",
+      head: "    const rows = [this.inner.row];\n",
+      row: "rows[k]",
+    },
+  ].map(({ told, head, row }): Shape => ({
+    name: `elements of a list ${told} under written keys are read and stored one by one`,
+    counted: "elements",
+    size: 800,
+    entry: "main.ts",
+    write: size => ({
+      "main.ts":
+        `class Inner { row: number[] = []; }\nclass Grid {\n  inner = new Inner();\n  constructor(count: number) { for (let j = 0; j < count; j++) this.inner.row.push((j * 3) % 11 + 0.25); }\n  turned(s: number, k: number): number {\n    let last = 0;\n${head}` +
+        lines(size, index => `    const v${index} = ${row}[${index}];\n    ${row}[${index}] = v${index} * s;`) +
+        lines(size, index => `    last += v${index};`) +
+        `    return last;\n  }\n}\nconst grid = new Grid(${Math.max(size, 1)});\nlet got = 0;\nfor (let t = 0; t < 4; t++) got += grid.turned(t & 1 ? 2 : 0.5, 0);\n` +
+        `console.log(Math.floor(got * 1000) % 1000003);\n`,
     }),
-  ),
+  })),
   // Whatever is said or seen of what a key finds in such a literal names all of its methods: each is gone through once.
   {
     name: "methods of one literal that is read under a key in a loop",
@@ -7371,7 +7892,11 @@ export {};
     write: size => ({
       "main.js":
         `class Holder { constructor(name) { this.name = name; } }\nconst all = [];\nlet sum = 0;\n` +
-        lines(size, index => `function m${index}() { const pair = [new Holder("h${index}"), ${index} * 0.5]; sum += pair[1] + pair[0].name.length; all.push(pair); }\nm${index}();`) +
+        lines(
+          size,
+          index =>
+            `function m${index}() { const pair = [new Holder("h${index}"), ${index} * 0.5]; sum += pair[1] + pair[0].name.length; all.push(pair); }\nm${index}();`,
+        ) +
         `for (const pair of all) sum += pair[1] + pair[0].name.length;\nconsole.log(sum);\n`,
     }),
   },
@@ -7569,7 +8094,11 @@ export {};
     write: size => ({
       "main.cjs":
         `"use strict";\nfunction* some(n) { for (let i = 0; i < n; i++) yield i * 2 + 1; }\nfunction w0(iter) { for (const value of iter) { return value; } return undefined; }\n` +
-        lines(size, index => `function w${index + 1}(iter) { for (const value of iter) { return value > 1 ? w${index}(some(value)) : w${index}(some(2)); } return undefined; }`) +
+        lines(
+          size,
+          index =>
+            `function w${index + 1}(iter) { for (const value of iter) { return value > 1 ? w${index}(some(value)) : w${index}(some(2)); } return undefined; }`,
+        ) +
         `function one(n) { return w${size}(some(n)); }\nglobalThis.handed = one;\nconsole.log(one(1));\n`,
     }),
   },
@@ -7583,7 +8112,11 @@ export {};
     write: size => ({
       "main.cjs":
         `"use strict";\nfunction some(n) { const table = new Map(); for (let i = 0; i < n; i++) table.set(i, i * 2 + 1); return table; }\nfunction w0(steps) { for (const value of steps) { return value; } return undefined; }\n` +
-        lines(size, index => `function w${index + 1}(steps) { for (const value of steps) { return value > 1 ? w${index}(some(value).values()) : w${index}(some(2).values()); } return undefined; }`) +
+        lines(
+          size,
+          index =>
+            `function w${index + 1}(steps) { for (const value of steps) { return value > 1 ? w${index}(some(value).values()) : w${index}(some(2).values()); } return undefined; }`,
+        ) +
         `function one(n) { return w${size}(some(n).values()); }\nglobalThis.handed = one;\nconsole.log(one(1));\n`,
     }),
   },
@@ -7595,7 +8128,11 @@ export {};
     write: size => ({
       "main.ts":
         `const through = new Function("x", "return x");\ninterface Shape { flags: number; id: number; owner: number; [name: string]: unknown }\nlet count = 0; let tracer: undefined | { record(shape: Shape): void } = through(undefined);\nfunction Shape(this: Shape, flags: number) { this.flags = flags; }\nfunction createShape(flags: number): Shape { const result: Shape = new (Shape as any)(flags); count++; result.id = count; tracer?.record(result); return result; }\nfunction makeShape(owner: number): Shape { const made = createShape(8); made.owner = owner; return made; }\ninterface Wider extends Shape { wide: number }\nfunction derive(bits: number): Shape {\n  const made = makeShape(bits);\n` +
-        lines(size, index => `  if (bits & ${1 << (index % 20)}) (made as Wider).a${index} = ${index};\n  made.b${index} = ${index};`) +
+        lines(
+          size,
+          index =>
+            `  if (bits & ${1 << (index % 20)}) (made as Wider).a${index} = ${index};\n  made.b${index} = ${index};`,
+        ) +
         `  return made;\n}\nconsole.log(Object.keys(derive(0)).length, Object.keys(derive(5)).length);\n`,
     }),
   },
@@ -7607,7 +8144,11 @@ export {};
     write: size => ({
       "main.ts":
         `const through = new Function("x", "return x");\ninterface Shape { flags: number; id: number; owner: number; [name: string]: unknown }\nlet count = 0; let tracer: undefined | { record(shape: Shape): void } = through(undefined);\nfunction Shape(this: Shape, flags: number) { this.flags = flags; }\nfunction createShape(flags: number): Shape { const result: Shape = new (Shape as any)(flags); count++; result.id = count; tracer?.record(result); return result; }\nfunction makeShape(owner: number): Shape { const made = createShape(8); made.owner = owner; return made; }\nconst kept = new Map<number, Shape>();\nfunction fill(bits: number): number {\n` +
-        lines(size, index => `  const m${index} = makeShape(bits); kept.set(${index}, m${index}); m${index}.target = bits; m${index}.list = ${index};`) +
+        lines(
+          size,
+          index =>
+            `  const m${index} = makeShape(bits); kept.set(${index}, m${index}); m${index}.target = bits; m${index}.list = ${index};`,
+        ) +
         `  return kept.size;\n}\nconsole.log(fill(3), Object.keys(kept.get(0)!).join());\n`,
     }),
   },
@@ -7619,7 +8160,11 @@ export {};
     write: size => ({
       "main.ts":
         `const through = new Function("x", "return x");\ninterface Shape { flags: number; id: number; owner: number; [name: string]: unknown }\nlet count = 0; let tracer: undefined | { record(shape: Shape): void } = through(undefined);\nfunction Shape(this: Shape, flags: number) { this.flags = flags; }\nfunction createShape(flags: number): Shape { const result: Shape = new (Shape as any)(flags); count++; result.id = count; tracer?.record(result); return result; }\nfunction makeShape(owner: number): Shape { const made = createShape(8); made.owner = owner; return made; }\ninterface Wider extends Shape { wide: number }\n` +
-        lines(size, index => `function derive${index}(bits: number): Shape { const made = makeShape(bits); if (bits & 1) (made as Wider).a${index % 40} = 1; made.b${index % 40} = 2; made.c = ${index}; return made; }`) +
+        lines(
+          size,
+          index =>
+            `function derive${index}(bits: number): Shape { const made = makeShape(bits); if (bits & 1) (made as Wider).a${index % 40} = 1; made.b${index % 40} = 2; made.c = ${index}; return made; }`,
+        ) +
         `let sum = 0;\n` +
         lines(size, index => `sum += Object.keys(derive${index}(${index & 1})).length;`) +
         `console.log(sum);\n`,
@@ -7645,7 +8190,11 @@ export {};
     write: size => ({
       "main.js":
         `"use strict";\nconst k = JSON.parse('"go"');\nconst V = JSON.parse("[" + Array.from({ length: 6 }, (_, i) => '{"a":' + i + ',"b":' + i / 2 + "}").join() + "]");\nconst T = { go(r) { return r.a * 2 + r.b; } };\nlet calls = 0;\n` +
-        lines(size, index => `function g${index}(c) { if (calls++ > 4000) return c; for (let i = 0; i < 6; i++) c += T[k](V[i]) + ${index ? `g${index - 1}(${index})` : "1"}; return c % 1000003; }`) +
+        lines(
+          size,
+          index =>
+            `function g${index}(c) { if (calls++ > 4000) return c; for (let i = 0; i < 6; i++) c += T[k](V[i]) + ${index ? `g${index - 1}(${index})` : "1"}; return c % 1000003; }`,
+        ) +
         `console.log(${size ? `g${size - 1}(0)` : 0});\n`,
     }),
   },
@@ -7676,7 +8225,10 @@ export {};
         `"use strict";\nfunction wide(i) {\n  const o = { ${upTo(Math.max(size, 1), index => `a${index}: i`).join(", ")} };\n` +
         lines(size, index => `  delete o.z${index};`) +
         `  delete o.a0;\n  return o;\n}\nfunction many(i) {\n  let s = 0;\n` +
-        lines(size, index => `  const p${index} = { id: i, name: "x", n: ${index} }; delete p${index}.name; s += p${index}.n;`) +
+        lines(
+          size,
+          index => `  const p${index} = { id: i, name: "x", n: ${index} }; delete p${index}.name; s += p${index}.n;`,
+        ) +
         `  return s;\n}\nconsole.log(Object.keys(wide(1)).length, many(2));\n`,
     }),
   },
@@ -7700,7 +8252,11 @@ export {};
     write: size => ({
       "main.ts":
         `class Leaf { from: number; to: number; constructor(from: number, to: number) { this.from = from; this.to = to; } }\nconst kept: unknown[] = [];\n` +
-        lines(size, index => `function isMadeUp${index}(span: any): boolean { return span.from < ${index} || span.to < 0; }\nfunction weigh${index}(leaf: Leaf): number { return isMadeUp${index}(leaf) ? 3 : 4; }\nkept.push(weigh${index}, isMadeUp${index});`) +
+        lines(
+          size,
+          index =>
+            `function isMadeUp${index}(span: any): boolean { return span.from < ${index} || span.to < 0; }\nfunction weigh${index}(leaf: Leaf): number { return isMadeUp${index}(leaf) ? 3 : 4; }\nkept.push(weigh${index}, isMadeUp${index});`,
+        ) +
         `(globalThis as any).kept = kept;\nlet sum = 0;\nfor (let i = 0; i < kept.length; i += 2) sum += (globalThis as any).kept[i](new Leaf(i, 1));\nconsole.log(sum);\n`,
     }),
   },
@@ -7761,7 +8317,9 @@ export {};
       "package.json": `{}\n`,
       "a.test.js": `import { expect, test } from "bun:test";\nimport { createRequire } from "node:module";\nconst ask = createRequire(import.meta.url);\ntest("it counts", () => {\n  expect(Object.keys(ask("./lib.cjs")).length).toBe(${size + 1});\n});\n`,
       "lib.cjs":
-        `module.exports = (function () {\n  const all = {};\n  all["x" + process.argv.length] = 1;\n` + lines(size, index => `  all.f${index} = () => "an${index}";`) + `  return all;\n})();\n`,
+        `module.exports = (function () {\n  const all = {};\n  all["x" + process.argv.length] = 1;\n` +
+        lines(size, index => `  all.f${index} = () => "an${index}";`) +
+        `  return all;\n})();\n`,
     }),
   },
   {
@@ -7774,7 +8332,9 @@ export {};
       "package.json": `{}\n`,
       "a.test.js": `import { expect, test } from "bun:test";\nimport { createRequire } from "node:module";\nconst ask = createRequire(import.meta.url);\ntest("it counts", () => {\n  expect(Object.keys(ask("./lib.cjs")).length).toBe(${size});\n});\n`,
       "lib.cjs":
-        `module.exports = (function () {\n  const all = {};\n  all.gone = 1;\n  delete all.gone;\n` + lines(size, index => `  all.f${index} = () => "an${index}";`) + `  return all;\n})();\n`,
+        `module.exports = (function () {\n  const all = {};\n  all.gone = 1;\n  delete all.gone;\n` +
+        lines(size, index => `  all.f${index} = () => "an${index}";`) +
+        `  return all;\n})();\n`,
     }),
   },
   {
@@ -7787,7 +8347,9 @@ export {};
       "package.json": `{}\n`,
       "a.test.js": `import { expect, test } from "bun:test";\nimport { createRequire } from "node:module";\nconst ask = createRequire(import.meta.url);\ntest("it counts", () => {\n  expect(Object.keys(ask("./lib.cjs")).length).toBe(${size});\n});\n`,
       "lib.cjs":
-        `module.exports = (function () {\n  const all = {};\n  all.gone = 1;\n  delete all.gone;\n` + lines(size, index => `  all.f${index} = () => "an${index}";`) + `  return all;\n})();\n`,
+        `module.exports = (function () {\n  const all = {};\n  all.gone = 1;\n  delete all.gone;\n` +
+        lines(size, index => `  all.f${index} = () => "an${index}";`) +
+        `  return all;\n})();\n`,
     }),
   },
   // Each sum that a loop carries went through all blocks of the loop for a call: 1,600 statements took 1.3 G instructions.
@@ -7828,7 +8390,11 @@ export {};
     write: size => ({
       "main.js":
         `"use strict";\n` +
-        lines(size, index => `function step${index}(width, options = {}) { return (options.name${index} === undefined ? 1 : 0) + (options.shared | 0) + ${index + 1 < size ? `step${index + 1}(width, options)` : "0"}; }`) +
+        lines(
+          size,
+          index =>
+            `function step${index}(width, options = {}) { return (options.name${index} === undefined ? 1 : 0) + (options.shared | 0) + ${index + 1 < size ? `step${index + 1}(width, options)` : "0"}; }`,
+        ) +
         `console.log(${size ? "step0(1, { shared: 2, name0: 1 }) + step0(1)" : "0"});\n`,
     }),
   },
@@ -7852,9 +8418,17 @@ export {};
     write: size => ({
       "main.js":
         `"use strict";\n` +
-        lines(size, index => `function take${index}(width, options = {}) { return width + (options.first${index} | 0) + (options.second${index} === undefined ? 1 : 0) + (options.shared | 0); }`) +
+        lines(
+          size,
+          index =>
+            `function take${index}(width, options = {}) { return width + (options.first${index} | 0) + (options.second${index} === undefined ? 1 : 0) + (options.shared | 0); }`,
+        ) +
         `const table = { ${upTo(size, index => `take${index}`).join(", ")} }; const keys = JSON.parse(JSON.stringify(Object.keys(table))); let sum = 0;\n` +
-        lines(size, index => `sum += table[keys[${index}]](${index}, { first${index}: 1, shared: 2 }) + table[keys[${index}]](${index});`) +
+        lines(
+          size,
+          index =>
+            `sum += table[keys[${index}]](${index}, { first${index}: 1, shared: 2 }) + table[keys[${index}]](${index});`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -7952,7 +8526,11 @@ export {};
     write: size => ({
       "main.ts":
         `function pointOf(text: string, at: number): number { return text.codePointAt(at) as number; }\nfunction makeReader() {\n  var letters: string;\n  var place: number;\n  var limit: number;\n  function codeAt(at: number) { return letters.charCodeAt(at); }\n  function pointAt(at: number) { return pointOf(letters, at); }\n  function skim(): number {\n    let sum = 0;\n` +
-        lines(size, index => `    for (let code = codeAt(place); place < limit && code !== ${index + 200}; code = pointAt(++place)) {\n      if (code === 123) break;\n    }\n    sum += place;\n    place = 0;`) +
+        lines(
+          size,
+          index =>
+            `    for (let code = codeAt(place); place < limit && code !== ${index + 200}; code = pointAt(++place)) {\n      if (code === 123) break;\n    }\n    sum += place;\n    place = 0;`,
+        ) +
         `    return sum;\n  }\n  function reset(next: string) { letters = next; place = 0; limit = next.length; }\n  return { skim, reset };\n}\n(globalThis as any).kept = makeReader();\n(globalThis as any).kept.reset("abc");\nconsole.log((globalThis as any).kept.skim());\n`,
     }),
   },
@@ -7964,7 +8542,11 @@ export {};
     write: size => ({
       "main.ts":
         `function pointOf(text: string, at: number): number { return text.codePointAt(at) as number; }\nfunction makeReader() {\n  let letters = "";\n  let place = 0;\n  let limit = 0;\n  function codeAt(at: number) { return letters.charCodeAt(at); }\n  function pointAt(at: number) { return pointOf(letters, at); }\n  function skim(): number {\n    let sum = 0;\n` +
-        lines(size, index => `    for (let code = codeAt(place); place < limit && code !== ${index + 200}; code = pointAt(++place)) {\n      if (code === 123) break;\n    }\n    sum += place;\n    place = 0;`) +
+        lines(
+          size,
+          index =>
+            `    for (let code = codeAt(place); place < limit && code !== ${index + 200}; code = pointAt(++place)) {\n      if (code === 123) break;\n    }\n    sum += place;\n    place = 0;`,
+        ) +
         `    return sum;\n  }\n  function reset(next: string) { letters = next; place = 0; limit = next.length; }\n  return { skim, reset };\n}\n(globalThis as any).kept = makeReader();\n(globalThis as any).kept.reset("abc");\nconsole.log((globalThis as any).kept.skim());\n`,
     }),
   },
@@ -7980,11 +8562,21 @@ export {};
         `function mix(s, v) { return (s * 33 + v) % 1000000007; }\nfunction big(rare) {\n  let s = 1;\n` +
         lines(size, index => `  let v${index} = 0;`) +
         `  try {\n` +
-        lines(size, index => (index % 3 ? `` : `    while (v${index} !== v${index}) v${index} = [v${index}];\n`) + `    v${index} = ${index}.25;`) +
+        lines(
+          size,
+          index =>
+            (index % 3 ? `` : `    while (v${index} !== v${index}) v${index} = [v${index}];\n`) +
+            `    v${index} = ${index}.25;`,
+        ) +
         `    if (rare) throw new Error("rare");\n  } catch (e) {\n` +
         lines(size, index => (index % 5 ? `` : `    while (s !== s) s = [s];\n`) + `    s = mix(s, v${index} * 3);`) +
         `  }\n` +
-        lines(size, index => (index % 4 ? `` : `  while (v${index} !== v${index}) v${index} = [v${index}];\n`) + `  s = mix(s, v${index} * 4);`) +
+        lines(
+          size,
+          index =>
+            (index % 4 ? `` : `  while (v${index} !== v${index}) v${index} = [v${index}];\n`) +
+            `  s = mix(s, v${index} * 4);`,
+        ) +
         `  return s;\n}\nconsole.log(big(false), big(true));\n`,
     }),
   },
@@ -8000,7 +8592,12 @@ export {};
         `const a = [], b = [];\nfor (let i = 0; i < ${size}; i++) { a.push(i + 0.25); b.push(i * 7); }\nfunction big(a, b, rare) {\n  let s = 1;\n` +
         lines(size, index => `  let v${index} = 0;`) +
         `  try {\n` +
-        lines(size, index => (index % 3 ? `` : `    while (v${index} !== v${index}) v${index} = [v${index}];\n`) + `    v${index} = ${index % 2 ? "a" : "b"}[${index}];`) +
+        lines(
+          size,
+          index =>
+            (index % 3 ? `` : `    while (v${index} !== v${index}) v${index} = [v${index}];\n`) +
+            `    v${index} = ${index % 2 ? "a" : "b"}[${index}];`,
+        ) +
         `    if (rare) throw new Error("rare");\n  } catch (e) {\n  }\n  return s;\n}\nconsole.log(big(a, b, false), big(a, b, true));\n`,
     }),
   },
@@ -8012,7 +8609,11 @@ export {};
     write: size => ({
       "main.ts":
         `function makeReader() {\n  var letters: string;\n  var place: number;\n  var limit: number;\n  function codeAt(at: number) { return letters.charCodeAt(at); }\n  function pointAt(at: number) { return letters.codePointAt(at) as number; }\n  function skim(): number {\n    let sum = 0;\n` +
-        lines(size, index => `    for (let code = codeAt(place); place < limit && code !== ${index + 200}; code = pointAt(++place)) {\n      if (code === 123) break;\n    }\n    sum += place;\n    place = 0;`) +
+        lines(
+          size,
+          index =>
+            `    for (let code = codeAt(place); place < limit && code !== ${index + 200}; code = pointAt(++place)) {\n      if (code === 123) break;\n    }\n    sum += place;\n    place = 0;`,
+        ) +
         `    return sum;\n  }\n  function reset(next: string) { letters = next; place = 0; limit = next.length; }\n  return { skim, reset };\n}\n(globalThis as any).kept = makeReader();\n(globalThis as any).kept.reset("abc");\nconsole.log((globalThis as any).kept.skim());\n`,
     }),
   },
@@ -8024,7 +8625,11 @@ export {};
     write: size => ({
       "main.js":
         `const crates = JSON.parse('[{"wide":1.5,"tall":2.5,"drift":0.5,"sink":0.25},{"wide":2.5,"tall":3.5,"drift":0.75,"sink":0.5}]');\nfunction weighOne(i) { const crate = { wide: i + 0.5, tall: i * 0.5, drift: i * 0.25, sink: 0.5 }; return crate.wide + crate.tall + crate.drift + crate.sink; }\nlet sum = weighOne(3);\n` +
-        lines(size, index => `function shift${index}(list, by) { for (let i = 0; i < list.length; i++) { const c = list[i]; c.sink += ${index + 1} * by; c.wide += c.drift * by; c.tall += c.sink * by; } }\nshift${index}(crates, 0.5);`) +
+        lines(
+          size,
+          index =>
+            `function shift${index}(list, by) { for (let i = 0; i < list.length; i++) { const c = list[i]; c.sink += ${index + 1} * by; c.wide += c.drift * by; c.tall += c.sink * by; } }\nshift${index}(crates, 0.5);`,
+        ) +
         `console.log(sum + crates[0].wide + crates[1].tall);\n`,
     }),
   },
@@ -8036,7 +8641,11 @@ export {};
     write: size => ({
       "main.ts":
         `const picks: number[] = JSON.parse("[0,1,2,3,2,1,0,3]");\nlet sum = 0;\n` +
-        lines(size, index => `interface Kind${index} { weigh${index}(): number }\nclass A${index} implements Kind${index} { constructor(private a: number) {} weigh${index}(): number { return this.a + ${index}; } }\nclass B${index} implements Kind${index} { constructor(private b: number) {} weigh${index}(): number { return this.b * 2; } }\nclass C${index} implements Kind${index} { constructor(private c: number) {} weigh${index}(): number { return this.c - 1; } }\nclass D${index} implements Kind${index} { constructor(private d: number) {} weigh${index}(): number { return 0 * this.d; } }\nfunction make${index}(pick: number): Kind${index} { return pick === 0 ? new A${index}(pick) : pick === 1 ? new B${index}(pick) : pick === 2 ? new C${index}(pick) : new D${index}(pick); }\nfunction all${index}(list: Kind${index}[]): number { let s = 0; for (const each of list) s += each.weigh${index}(); return s; }\nsum += all${index}(picks.map(make${index}));`) +
+        lines(
+          size,
+          index =>
+            `interface Kind${index} { weigh${index}(): number }\nclass A${index} implements Kind${index} { constructor(private a: number) {} weigh${index}(): number { return this.a + ${index}; } }\nclass B${index} implements Kind${index} { constructor(private b: number) {} weigh${index}(): number { return this.b * 2; } }\nclass C${index} implements Kind${index} { constructor(private c: number) {} weigh${index}(): number { return this.c - 1; } }\nclass D${index} implements Kind${index} { constructor(private d: number) {} weigh${index}(): number { return 0 * this.d; } }\nfunction make${index}(pick: number): Kind${index} { return pick === 0 ? new A${index}(pick) : pick === 1 ? new B${index}(pick) : pick === 2 ? new C${index}(pick) : new D${index}(pick); }\nfunction all${index}(list: Kind${index}[]): number { let s = 0; for (const each of list) s += each.weigh${index}(); return s; }\nsum += all${index}(picks.map(make${index}));`,
+        ) +
         `console.log(sum);\n`,
     }),
   },
@@ -8054,7 +8663,9 @@ export {};
         lines(size, index => `  let v${index} = 0;`) +
         lines(size, index => `  const h${index} = () => { v${index} = v${index} + 1; };`) +
         `  let n = 0;\n  while (n !== turns) {\n` +
-        lines(size, index => (index === size - 1 ? `    h0();` : `    if (v${size - 2 - index} !== 0) h${size - 1 - index}();`)) +
+        lines(size, index =>
+          index === size - 1 ? `    h0();` : `    if (v${size - 2 - index} !== 0) h${size - 1 - index}();`,
+        ) +
         `    n = n + 1;\n  }\n  return [n${upTo(size, index => `, v${index}`).join("")}].join();\n}\nconsole.log(run(0), run(1), run(3));\n`,
     }),
   },
@@ -8070,7 +8681,9 @@ export {};
         lines(size, index => `  let v${index} = 0;`) +
         lines(size, index => `  const h${index} = () => { v${index} = v${index} + 1; };`) +
         `  let n = 0;\n  while (n !== turns) {\n    let m = 0;\n    while (m !== 2) {\n` +
-        lines(size, index => (index === size - 1 ? `      h0();` : `      if (v${size - 2 - index} !== 0) h${size - 1 - index}();`)) +
+        lines(size, index =>
+          index === size - 1 ? `      h0();` : `      if (v${size - 2 - index} !== 0) h${size - 1 - index}();`,
+        ) +
         `      m = m + 1;\n    }\n    n = n + 1;\n  }\n  return [n${upTo(size, index => `, v${index}`).join("")}].join();\n}\nconsole.log(run(0), run(1), run(3));\n`,
     }),
   },
@@ -8100,7 +8713,13 @@ export {};
         `function run(k, which) {\n` +
         lines(size, index => `  let v${index} = ${index};`) +
         `  let s = 0;\n  switch (which) {\n` +
-        lines(40, part => `    case ${part}:\n` + upTo(size, index => (index % 40 === part ? `      v${index} = k + ${index};\n` : ``)).join("") + `      for (let i = 0; i < k; i++) s = s + i;\n      break;`) +
+        lines(
+          40,
+          part =>
+            `    case ${part}:\n` +
+            upTo(size, index => (index % 40 === part ? `      v${index} = k + ${index};\n` : ``)).join("") +
+            `      for (let i = 0; i < k; i++) s = s + i;\n      break;`,
+        ) +
         `  }\n  return s${upTo(size, index => ` + v${index}`).join("")};\n}\nconsole.log(run(JSON.parse("3"), JSON.parse("5")), run(3, -1));\n`,
     }),
   },
@@ -8145,61 +8764,78 @@ export {};
   // A helper lays getters off a table, as bundlers write it. What is expected at the reads is found from each target's own readers: once a target, however often it is filled.
   ...(
     [
-      ["calls of the helper on one target, a name each", 1000, (size: number) => `const ns = {};\n` + lines(size, index => `lay(ns, { a${index}: () => f${index} });`), (index: number) => `ns.a${index}()`],
-      ["targets that the helper fills with a name each", 4000, (size: number) => lines(size, index => `const ns${index} = {}; lay(ns${index}, { a${index}: () => f${index} });`), (index: number) => `ns${index}.a${index}()`],
-      ["names of one table that the helper lays on one target", 1000, (size: number) => `const ns = {};\nlay(ns, { ${upTo(size, index => `a${index}: () => f${index}`).join(", ")} });\n`, (index: number) => `ns.a${index}()`],
+      [
+        "calls of the helper on one target, a name each",
+        1000,
+        (size: number) => `const ns = {};\n` + lines(size, index => `lay(ns, { a${index}: () => f${index} });`),
+        (index: number) => `ns.a${index}()`,
+      ],
+      [
+        "targets that the helper fills with a name each",
+        4000,
+        (size: number) =>
+          lines(size, index => `const ns${index} = {}; lay(ns${index}, { a${index}: () => f${index} });`),
+        (index: number) => `ns${index}.a${index}()`,
+      ],
+      [
+        "names of one table that the helper lays on one target",
+        1000,
+        (size: number) =>
+          `const ns = {};\nlay(ns, { ${upTo(size, index => `a${index}: () => f${index}`).join(", ")} });\n`,
+        (index: number) => `ns.a${index}()`,
+      ],
     ] as const
-  ).map(
-    ([counted, size, fill, call]): Shape => ({
-      name: `getters that a helper lays off a table, each called in one loop: ${counted}`,
-      counted,
-      size,
-      entry: "main.js",
-      write: size => ({
-        "main.js":
-          `function lay(target, all) { for (var name in all) Object.defineProperty(target, name, { get: all[name], enumerable: true }); }\n` +
-          lines(size, index => `function f${index}() { return ${index}; }`) +
-          fill(size) +
-          `let sum = 0;\nfor (let turn = 0; turn < 3; turn++) {\n` +
-          lines(size, index => `  sum += ${call(index)};`) +
-          `}\nconsole.log("SAID", sum);\n`,
-      }),
+  ).map(([counted, size, fill, call]): Shape => ({
+    name: `getters that a helper lays off a table, each called in one loop: ${counted}`,
+    counted,
+    size,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `function lay(target, all) { for (var name in all) Object.defineProperty(target, name, { get: all[name], enumerable: true }); }\n` +
+        lines(size, index => `function f${index}() { return ${index}; }`) +
+        fill(size) +
+        `let sum = 0;\nfor (let turn = 0; turn < 3; turn++) {\n` +
+        lines(size, index => `  sum += ${call(index)};`) +
+        `}\nconsole.log("SAID", sum);\n`,
     }),
-  ),
+  })),
   // K functions `{ ...state, fK: v }` over one record of K fields: every reducer, only larger. The text is K lines; each copy means K fields. What is asked of the record's layout is to be asked once, and
   // a place to add what it writes itself. The type checker builds the type of each literal property by property, twice: that is what is left in instructions.
   ...(
     [
       ["called by name", 400, { growsSoFarInInstructions: "3.50 times in instructions" }],
       ["reached through a table", 250, { growsSoFarInInstructions: "2.81 times in instructions" }],
-      ["reached through a table, that lay one name more", 250, { growsSoFarInInstructions: "2.80 times in instructions" }],
+      [
+        "reached through a table, that lay one name more",
+        250,
+        { growsSoFarInInstructions: "2.80 times in instructions" },
+      ],
     ] as const
-  ).map(
-    ([how, size, mark]): Shape => ({
-      name: `setters by spread of one record, ${how}`,
-      counted: "fields of the record, and as many functions",
-      size,
-      entry: "main.ts",
-      ...mark,
-      write: size => ({
-        "tsconfig.json": withoutLibraryTypes,
-        "main.ts":
-          `${declaredConsole}export {};\ninterface State {\n  first: number;\n${lines(size, index => `  f${index}: number;`)}}\n` +
-          (how.endsWith("more") ? `interface Wide extends State { extra: number; }\n` : ``) +
-          lines(size, index =>
-            how.endsWith("more")
-              ? `function set${index}(state: State, v: number): Wide { return { ...state, extra: v + ${index} }; }`
-              : `function set${index}(state: State, v: number): State { return { ...state, f${index}: v }; }`,
-          ) +
-          `let state: State = { first: 1, ${upTo(size, index => `f${index}: ${index % 7}`).join(", ")} };\n` +
-          (how === "called by name"
-            ? lines(size, index => `state = set${index}(state, ${index % 7});`)
-            : `const table: Record<string, (state: State, v: number) => State> = { ${upTo(size, index => `set${index}`).join(", ")} };\n` +
-              `const keys: string[] = JSON.parse(JSON.stringify(Object.keys(table)));\nfor (const key of keys) state = table[key](state, 3);\n`) +
-          `console.log(Object.keys(state).length, state.first);\n`,
-      }),
+  ).map(([how, size, mark]): Shape => ({
+    name: `setters by spread of one record, ${how}`,
+    counted: "fields of the record, and as many functions",
+    size,
+    entry: "main.ts",
+    ...mark,
+    write: size => ({
+      "tsconfig.json": withoutLibraryTypes,
+      "main.ts":
+        `${declaredConsole}export {};\ninterface State {\n  first: number;\n${lines(size, index => `  f${index}: number;`)}}\n` +
+        (how.endsWith("more") ? `interface Wide extends State { extra: number; }\n` : ``) +
+        lines(size, index =>
+          how.endsWith("more")
+            ? `function set${index}(state: State, v: number): Wide { return { ...state, extra: v + ${index} }; }`
+            : `function set${index}(state: State, v: number): State { return { ...state, f${index}: v }; }`,
+        ) +
+        `let state: State = { first: 1, ${upTo(size, index => `f${index}: ${index % 7}`).join(", ")} };\n` +
+        (how === "called by name"
+          ? lines(size, index => `state = set${index}(state, ${index % 7});`)
+          : `const table: Record<string, (state: State, v: number) => State> = { ${upTo(size, index => `set${index}`).join(", ")} };\n` +
+            `const keys: string[] = JSON.parse(JSON.stringify(Object.keys(table)));\nfor (const key of keys) state = table[key](state, 3);\n`) +
+        `console.log(Object.keys(state).length, state.first);\n`,
     }),
-  ),
+  })),
   // `x instanceof C` in a loop is answered by the shapes of the classes of C's tree. Each asking went through every class of the family, climbed from each to the top and looked each up in two
   // lists that grew with them: classes x classes. 2,000 classes took 2.65 G instructions, then 2.05 G; what a doubling adds grew 2.5 times, then 2.0 times.
   {
@@ -8215,7 +8851,11 @@ export {};
         `const picks = JSON.parse("[" + Array.from({ length: 64 }, (_, i) => (i * 37) % makers.length).join() + "]");\n` +
         `const things = picks.map((pick, i) => new makers[pick](i));\n` +
         `function count() {\n  let sum = 0;\n  for (let i = 0; i < things.length; i++) {\n    const thing = things[i];\n` +
-        lines(6, question => `    if (thing instanceof ${size ? `C${(question * 37) % size}` : "Base"}) sum += ${question + 1};`) +
+        lines(
+          6,
+          question =>
+            `    if (thing instanceof ${size ? `C${(question * 37) % size}` : "Base"}) sum += ${question + 1};`,
+        ) +
         `  }\n  return sum;\n}\nlet all = 0;\nfor (let turn = 0; turn < 30; turn++) all += count();\nconsole.log(all);\n`,
     }),
   },
@@ -8230,7 +8870,11 @@ export {};
       "main.js":
         `let used = 0;\nfunction use(value) { if (value !== undefined) used++; }\n` +
         `function h(type, props, ...children) { return { type, props, children }; }\nfunction First(props) { return h("span", props); }\n` +
-        lines(size, index => `function C${index}(props) { return h("div", { id: ${index}, className: "c" }, h(${index ? `C${(index - 1) >> 1}` : "First"}, props), "text"); }`) +
+        lines(
+          size,
+          index =>
+            `function C${index}(props) { return h("div", { id: ${index}, className: "c" }, h(${index ? `C${(index - 1) >> 1}` : "First"}, props), "text"); }`,
+        ) +
         lines(size, index => `use(C${index}({}).children.length);`) +
         `console.log(used);\n`,
     }),
@@ -8277,7 +8921,11 @@ export {};
     entry: "main.ts",
     write: size => ({
       "main.ts":
-        lines(size, index => `enum E${index} { A = "a${index}", B = "b${index}", C = "c${index}", D = "d${index}" }\nconst label${index}: Record<E${index}, string> = { [E${index}.A]: "first", [E${index}.B]: "second", [E${index}.C]: "third", [E${index}.D]: "fourth" };`) +
+        lines(
+          size,
+          index =>
+            `enum E${index} { A = "a${index}", B = "b${index}", C = "c${index}", D = "d${index}" }\nconst label${index}: Record<E${index}, string> = { [E${index}.A]: "first", [E${index}.B]: "second", [E${index}.C]: "third", [E${index}.D]: "fourth" };`,
+        ) +
         `let sum = 0;\n` +
         lines(size, index => `sum += label${index}[E${index}.D].length;`) +
         `console.log(sum);\n`,
@@ -8290,9 +8938,17 @@ export {};
     size: 400,
     entry: "main.ts",
     write: size => ({
-      ...Object.fromEntries(upTo(size, index => [`m${index}.ts`, `import * as all from "./index.ts";\nexport const a${index} = ${index};\nexport function g${index}(x: number): number { return x < 0 ? all.a${(index + 1) % size} : x + a${index}; }\n`])),
+      ...Object.fromEntries(
+        upTo(size, index => [
+          `m${index}.ts`,
+          `import * as all from "./index.ts";\nexport const a${index} = ${index};\nexport function g${index}(x: number): number { return x < 0 ? all.a${(index + 1) % size} : x + a${index}; }\n`,
+        ]),
+      ),
       "index.ts": lines(size, index => `export * from "./m${index}.ts";`) + `export {};\n`,
-      "main.ts": `import * as all from "./index.ts";\nlet sum = 0;\n` + lines(size, index => `sum += all.g${index}(1);`) + `console.log(sum);\n`,
+      "main.ts":
+        `import * as all from "./index.ts";\nlet sum = 0;\n` +
+        lines(size, index => `sum += all.g${index}(1);`) +
+        `console.log(sum);\n`,
     }),
   },
   {
@@ -8311,7 +8967,10 @@ export {};
         ]),
       ),
       "index.ts": lines(size, index => `export * from "./m${index}.ts";`) + `export {};\n`,
-      "main.ts": `import { ${upTo(size, index => `f${index}`).join(", ")} } from "./index.ts";\nlet sum = 0;\n` + lines(size, index => `sum += f${index}(1);`) + `console.log(sum);\n`,
+      "main.ts":
+        `import { ${upTo(size, index => `f${index}`).join(", ")} } from "./index.ts";\nlet sum = 0;\n` +
+        lines(size, index => `sum += f${index}(1);`) +
+        `console.log(sum);\n`,
     }),
   },
   {
@@ -8324,7 +8983,11 @@ export {};
     write: size => ({
       "main.ts":
         `abstract class Base { abstract name: string; protected log: string[] = []; abstract run(args: string[]): string; protected say(text: string) { this.log.push(text); return text; } }\n` +
-        lines(size, index => `class Command${index} extends Base { name = "c${index}"; private option${index} = ${index}; run(args: string[]) { return this.say(this.name + args.length + this.option${index}); } }`) +
+        lines(
+          size,
+          index =>
+            `class Command${index} extends Base { name = "c${index}"; private option${index} = ${index}; run(args: string[]) { return this.say(this.name + args.length + this.option${index}); } }`,
+        ) +
         `const registry = new Map<string, Base>();\n` +
         lines(size, index => `registry.set("c${index}", new Command${index}());`) +
         `let length = 0;\nfor (const [name, command] of registry) length += command.run([name]).length;\nconsole.log(length);\n`,
@@ -8355,7 +9018,11 @@ export {};
     write: size => ({
       "main.ts":
         `function count(from: { [name: string]: string | number | undefined }): number {\n  let found = 0;\n` +
-        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        lines(
+          size,
+          index =>
+            `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`,
+        ) +
         `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
     }),
   },
@@ -8413,9 +9080,13 @@ export {};
     entry: "a.test.ts",
     isTestRun: true,
     write: size => ({
-      ...Object.fromEntries(upTo(size, index => [`m${index}.ts`, `export function f${index}() { return ${index}; }\n`])),
+      ...Object.fromEntries(
+        upTo(size, index => [`m${index}.ts`, `export function f${index}() { return ${index}; }\n`]),
+      ),
       "barrel.ts": lines(size, index => `export * from "./m${index}.ts";`) + `export {};\n`,
-      "use.ts": size ? `import { ${upTo(size, index => `f${index}`).join(", ")} } from "./barrel.ts";\nexport function sum() { return ${upTo(size, index => `f${index}()`).join(" + ")}; }\n` : `export function sum() { return 0; }\n`,
+      "use.ts": size
+        ? `import { ${upTo(size, index => `f${index}`).join(", ")} } from "./barrel.ts";\nexport function sum() { return ${upTo(size, index => `f${index}()`).join(" + ")}; }\n`
+        : `export function sum() { return 0; }\n`,
       "a.test.ts":
         `import { expect, mock, test } from "bun:test";\n` +
         lines(size, index => `mock.module("./m${index}.ts", () => ({ f${index}: () => 1 }));`) +
@@ -8457,7 +9128,10 @@ export {};
     write: size => ({
       "main.js":
         `class Point { constructor(x) { this.x = x; } }\nfunction run(list) {\n  let sum = 0;\n  const point = list[0];\n` +
-        lines(size, index => `  point.${"abcdefgh"[index % 8]} = sum & ${index + 1} ? ${index} : "t"; sum += point.x;`) +
+        lines(
+          size,
+          index => `  point.${"abcdefgh"[index % 8]} = sum & ${index + 1} ? ${index} : "t"; sum += point.x;`,
+        ) +
         `  return sum;\n}\nconst list = [];\nfor (let k = 0; k < 64; ++k) list.push(new Point(k));\nfor (const p of list) { p.a = 1; p.b = 2; p.c = 3; p.d = 4; p.e = 5; p.f = 6; p.g = 7; p.h = 8; }\nconsole.log(run(list), run(list));\n`,
     }),
   },
@@ -8541,15 +9215,13 @@ export {};
       ["a require() that throws", `throw new Error("nothing here");\n`, "below.level"],
       ["a spread of a number", `module.exports = 1;\n`, "[...below].length"],
     ] as const
-  ).map(
-    ([lowest, text, read]): Shape => ({
-      name: `modules that each import a CommonJS file which requires the next module, above ${lowest}`,
-      counted: "levels",
-      size: 25,
-      entry: "main.cjs",
-      write: size => levelsAbove(size + 1, text, read),
-    }),
-  ),
+  ).map(([lowest, text, read]): Shape => ({
+    name: `modules that each import a CommonJS file which requires the next module, above ${lowest}`,
+    counted: "levels",
+    size: 25,
+    entry: "main.cjs",
+    write: size => levelsAbove(size + 1, text, read),
+  })),
   {
     // The same, and the module that reads from the file that throws is the last file of the program: each module imports the next one first.
     name: "modules that each import the next module and a CommonJS file which requires the module before, the first above a require() that throws",
@@ -8559,10 +9231,18 @@ export {};
     write: size => ({
       "main.cjs": `let first;\ntry { first = require("./e0.mjs").level; } catch (error) { first = "thrown " + error.message; }\nconsole.log("level", first);\n`,
       ...Object.fromEntries(
-        upTo(size + 1, index => [`e${index}.mjs`, `${index < size ? `import "./e${index + 1}.mjs";\n` : ""}import below from "./r${index}.cjs";\nexport const level = below.level;\n`]),
+        upTo(size + 1, index => [
+          `e${index}.mjs`,
+          `${index < size ? `import "./e${index + 1}.mjs";\n` : ""}import below from "./r${index}.cjs";\nexport const level = below.level;\n`,
+        ]),
       ),
       ...Object.fromEntries(
-        upTo(size + 1, index => [`r${index}.cjs`, index > 0 ? `module.exports = { level: require("./e${index - 1}.mjs").level + 1 };\n` : `throw new Error("nothing here");\n`]),
+        upTo(size + 1, index => [
+          `r${index}.cjs`,
+          index > 0
+            ? `module.exports = { level: require("./e${index - 1}.mjs").level + 1 };\n`
+            : `throw new Error("nothing here");\n`,
+        ]),
       ),
     }),
   },
@@ -8575,7 +9255,11 @@ export {};
     write: size => ({
       "main.ts":
         `function count(from: { [name: string]: string | number | undefined }): number {\n  let all = 0;\n  for (let round = 0; round < 2; round++) {\n    let found = 0;\n` +
-        lines(size, index => `    const v${index} = from.k${index};\n    if (typeof v${index} === "string") found += 1;\n    else if (typeof v${index} === "number") found += 1;`) +
+        lines(
+          size,
+          index =>
+            `    const v${index} = from.k${index};\n    if (typeof v${index} === "string") found += 1;\n    else if (typeof v${index} === "number") found += 1;`,
+        ) +
         `    if (found > 1) all += found;\n  }\n  return all;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
     }),
   },
@@ -8603,7 +9287,11 @@ export {};
       "main.ts":
         `enum Kind { A, B, C, D, E, F, G }\nfunction count(from: { [name: string]: string | number | undefined }, kind: Kind): number {\n  let found = 0;\n` +
         `  switch (kind) {\n    case Kind.A:\n    case Kind.B:\n    case Kind.C:\n    case Kind.D:\n    case Kind.E:\n    case Kind.F:\n      found = 1;\n      break;\n  }\n` +
-        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        lines(
+          size,
+          index =>
+            `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`,
+        ) +
         `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, Kind.G));\n`,
     }),
   },
@@ -8617,7 +9305,11 @@ export {};
         `function any(...values: number[]): boolean {\n  return values.length > 7;\n}\n` +
         `function count(from: { [name: string]: string | number | undefined }, a: number, b: number, c: number, d: number, e: number, f: number, g: number): number {\n  let found = 0;\n` +
         `  if (any(a, b, c, d, e, f, g)) found = 1;\n` +
-        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        lines(
+          size,
+          index =>
+            `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`,
+        ) +
         `  return found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }, 0, 1, 2, 3, 4, 5, 6));\n`,
     }),
   },
@@ -8630,7 +9322,11 @@ export {};
     write: size => ({
       "main.ts":
         `function count(from: { [name: string]: string | number | undefined }): string {\n  let found = 0;\n  const early = () => (found ? "some" : "none");\n` +
-        lines(size, index => `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`) +
+        lines(
+          size,
+          index =>
+            `  const v${index} = from.k${index};\n  if (typeof v${index} === "string") found += v${index}.length;\n  else if (typeof v${index} === "number") found += v${index};`,
+        ) +
         `  return early() + found;\n}\nconsole.log(count({ k0: "ab", k1: 3 }));\n`,
     }),
   },
@@ -8657,9 +9353,13 @@ export {};
     entry: "main.ts",
     isCheckedAlone,
     write: size => ({
-      ...(isCheckedAlone && { "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n` }),
+      ...(isCheckedAlone && {
+        "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n`,
+      }),
       "main.ts":
-        (isCheckedAlone ? `declare function ready(): boolean;\nexport ` : `function ready(): boolean {\n  return Date.now() > 0;\n}\n`) +
+        (isCheckedAlone
+          ? `declare function ready(): boolean;\nexport `
+          : `function ready(): boolean {\n  return Date.now() > 0;\n}\n`) +
         `function last(flag: boolean, text: string): number {\n  const length = text.length;\n  let seen = 0;\n  if (flag) {\n    seen = -1;\n  } else {\n` +
         lines(size, index => `    if (ready()) seen = ${index};`) +
         `  }\n` +
@@ -8674,22 +9374,24 @@ export {};
       ["a parameter", "base: number", "base"],
       ["a property", "holder: { base: number }", "holder.base"],
     ] as const
-  ).map(
-    ([what, parameter, read]): Shape => ({
-      name: `reads of ${what} behind switches on the types of other names, in a check`,
-      counted: "switches",
-      size: 400,
-      entry: "main.ts",
-      isCheckedAlone: true,
-      write: size => ({
-        "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n`,
-        "main.ts":
-          `declare function pick(index: number): string | number | undefined;\nexport function count(${parameter}): number {\n` +
-          lines(size, index => `  const v${index} = pick(${index});\n  switch (typeof v${index}) {\n    case "string":\n      void ${read};\n      break;\n    case "number":\n      void ${read};\n      break;\n  }`) +
-          `  return ${read};\n}\n`,
-      }),
+  ).map(([what, parameter, read]): Shape => ({
+    name: `reads of ${what} behind switches on the types of other names, in a check`,
+    counted: "switches",
+    size: 400,
+    entry: "main.ts",
+    isCheckedAlone: true,
+    write: size => ({
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [], "lib": ["es2022"] } }\n`,
+      "main.ts":
+        `declare function pick(index: number): string | number | undefined;\nexport function count(${parameter}): number {\n` +
+        lines(
+          size,
+          index =>
+            `  const v${index} = pick(${index});\n  switch (typeof v${index}) {\n    case "string":\n      void ${read};\n      break;\n    case "number":\n      void ${read};\n      break;\n  }`,
+        ) +
+        `  return ${read};\n}\n`,
     }),
-  ),
+  })),
   {
     // Each assignment under a symbol asked for the symbols of all the assignments in front of it.
     name: "constructor functions with a field under a symbol on their prototypes",
@@ -8698,8 +9400,11 @@ export {};
     entry: "main.js",
     write: size => ({
       "main.js":
-        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype[k${index}] = undefined;\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\nC${index}.prototype.get = function () { return this[k${index}]; };\nnew C${index}().set(${index});`) +
-        `console.log(${size});\n`,
+        lines(
+          size,
+          index =>
+            `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype[k${index}] = undefined;\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\nC${index}.prototype.get = function () { return this[k${index}]; };\nnew C${index}().set(${index});`,
+        ) + `console.log(${size});\n`,
     }),
   },
   {
@@ -8711,7 +9416,11 @@ export {};
     write: size => ({
       "main.js":
         `const o = { x: 0 };\n` +
-        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\n${`o.x = ${index};\n`.repeat(20)}`) +
+        lines(
+          size,
+          index =>
+            `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\n${`o.x = ${index};\n`.repeat(20)}`,
+        ) +
         `console.log(o.x);\n`,
     }),
   },
@@ -8724,7 +9433,11 @@ export {};
     write: size => ({
       "main.js":
         `const kinds = JSON.parse('["A", "B"]');\nconst o = {};\nlet sum = 0;\n` +
-        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype["read" + kind] = function () { return this.own(); };\nsum += new C${index}().readA();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        lines(
+          size,
+          index =>
+            `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype["read" + kind] = function () { return this.own(); };\nsum += new C${index}().readA();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`,
+        ) +
         `console.log(sum, Object.keys(o).length);\n`,
     }),
   },
@@ -8736,7 +9449,11 @@ export {};
     write: size => ({
       "main.js":
         `const kinds = JSON.parse('["a", "b"]');\nconst o = {};\nlet sum = 0;\n` +
-        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype[kind + "Sync"] = function () { return this.own(); };\nsum += new C${index}().aSync();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        lines(
+          size,
+          index =>
+            `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype[kind + "Sync"] = function () { return this.own(); };\nsum += new C${index}().aSync();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`,
+        ) +
         `console.log(sum, Object.keys(o).length);\n`,
     }),
   },
@@ -8759,7 +9476,8 @@ export {};
 if (import.meta.main) {
   const [wanted, size, folder] = process.argv.slice(2);
   const shape = shapes.find(shape => shape.name.includes(wanted));
-  if (!shape || !folder) throw new Error("usage: bun test/aot/build-scaling/shapes.ts <name of a shape, or a part of it> <size> <folder>");
+  if (!shape || !folder)
+    throw new Error("usage: bun test/aot/build-scaling/shapes.ts <name of a shape, or a part of it> <size> <folder>");
   for (const [name, text] of Object.entries(shape.write(Number(size)))) {
     mkdirSync(dirname(join(folder, name)), { recursive: true });
     writeFileSync(join(folder, name), text);

@@ -7,4 +7,6 @@ function three(text: string) {
   const [, second, third = "none"] = text.split(":");
   return second + "+" + third;
 }
-console.log("SAID " + ["a=b", "a", "=", "a=b=c", ""].map(pair).join(" ") + " " + ["a:b:c", "a:b", "a", "::"].map(three).join(" "));
+console.log(
+  "SAID " + ["a=b", "a", "=", "a=b=c", ""].map(pair).join(" ") + " " + ["a:b:c", "a:b", "a", "::"].map(three).join(" "),
+);

@@ -1,7 +1,12 @@
 // Each row of costs is made of pushes, beside the row above it. The two texts are fields of an object of the program or of one that JSON.parse made.
 function costsOf(pair) {
-  const from = pair.from, to = pair.to;
-  let above = (() => { const first = []; for (let at = 0; at < to.length + 1; at++) first.push(at); return first; })();
+  const from = pair.from,
+    to = pair.to;
+  let above = (() => {
+    const first = [];
+    for (let at = 0; at < to.length + 1; at++) first.push(at);
+    return first;
+  })();
   for (let row = 1; row <= from.length; row++) {
     const costs = [row];
     for (let at = 1, last = to.length; at <= last; at++) {
@@ -12,5 +17,12 @@ function costsOf(pair) {
   }
   return above;
 }
-console.log(String(costsOf({ from: "winter", to: "written" })), String(costsOf({ from: "", to: "row" })), String(costsOf({ from: "column", to: "" })));
-console.log(String(costsOf(JSON.parse('{"from":"winter","to":"written"}'))), String(costsOf(JSON.parse('{"from":"left","to":"felt"}'))));
+console.log(
+  String(costsOf({ from: "winter", to: "written" })),
+  String(costsOf({ from: "", to: "row" })),
+  String(costsOf({ from: "column", to: "" })),
+);
+console.log(
+  String(costsOf(JSON.parse('{"from":"winter","to":"written"}'))),
+  String(costsOf(JSON.parse('{"from":"left","to":"felt"}'))),
+);

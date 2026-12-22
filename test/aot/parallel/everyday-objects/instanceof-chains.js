@@ -10,7 +10,8 @@ class Even {
 }
 function kinds(numbers) {
   const out = [];
-  for (const value of [new Dog(), new Animal(), new Old(), {}]) out.push([Animal, Dog, Old].map(type => (value instanceof type ? 1 : 0)).join(""));
+  for (const value of [new Dog(), new Animal(), new Old(), {}])
+    out.push([Animal, Dog, Old].map(type => (value instanceof type ? 1 : 0)).join(""));
   for (const number of numbers) out.push(number instanceof Even);
   return out.join(" ");
 }

@@ -1,1 +1,3 @@
-export function f() { return "other"; }
+export function f() {
+  return "other";
+}

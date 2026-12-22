@@ -10,7 +10,8 @@ function widthOfBreak(text: string, at: number): number {
   return 0;
 }
 export function lines(text: string): number {
-  let at = 0, found = 0;
+  let at = 0,
+    found = 0;
   while (at < text.length) {
     const width = widthOfBreak(text, at);
     if (!width) {

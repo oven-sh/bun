@@ -10,8 +10,18 @@ class Slot {
   }
 }
 const slot = hide(new Slot());
-const spoil = new Function("slot", "turn", "if (turn === 0) { delete slot.tag; slot.more = 1; } else slot.tag = 'again';");
+const spoil = new Function(
+  "slot",
+  "turn",
+  "if (turn === 0) { delete slot.tag; slot.more = 1; } else slot.tag = 'again';",
+);
 let turn = 0;
-function step(): number { log.push("step"); spoil(slot, turn++); return 2; }
-function bump(): string { return slot.of(step()); }
+function step(): number {
+  log.push("step");
+  spoil(slot, turn++);
+  return 2;
+}
+function bump(): string {
+  return slot.of(step());
+}
 console.log(hide(bump)(), hide(bump)(), hide(bump)(), log.join(), Object.keys(slot).join());

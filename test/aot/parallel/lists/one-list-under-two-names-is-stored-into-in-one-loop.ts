@@ -24,7 +24,12 @@ function filledWhileSummed(to: unknown[], from: number[]): number {
 const made: Record<string, () => unknown[]> = {
   int32s: () => Array.from({ length: 13 }, (_, i) => i + 1),
   fractions: () => Array.from({ length: 13 }, (_, i) => i + 0.5),
-  boxed: () => { const l: unknown[] = Array.from({ length: 13 }, (_, i) => i); l.push("x"); l.pop(); return l; },
+  boxed: () => {
+    const l: unknown[] = Array.from({ length: 13 }, (_, i) => i);
+    l.push("x");
+    l.pop();
+    return l;
+  },
   written: () => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
 };
 for (const first of Object.keys(made)) {
@@ -40,10 +45,12 @@ for (const first of Object.keys(made)) {
   const summed = made[first]!();
   console.log("summed", first, filledWhileSummed(summed, summed as number[]), summed.join());
   for (const second of Object.keys(made)) {
-    const a = made[first]!(), b = made[second]!();
+    const a = made[first]!(),
+      b = made[second]!();
     both(a, b);
     console.log("both", first, second, a.join(), b.join());
-    const to = made[first]!() as number[], from = made[second]!() as number[];
+    const to = made[first]!() as number[],
+      from = made[second]!() as number[];
     doubledOneAhead(to, from);
     console.log("one ahead", first, second, to.join());
     const filled = made[first]!();

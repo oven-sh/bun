@@ -1,1 +1,2 @@
-globalThis.runs = (globalThis.runs || 0) + 1; exports.a = 1;
+globalThis.runs = (globalThis.runs || 0) + 1;
+exports.a = 1;

@@ -17,4 +17,6 @@ async function run(numbers) {
   for (const n of numbers) out.push(await risky(n, log).catch(error => error.name + "<" + error.cause.name));
   console.log(out.join(), log.join());
 }
-run([1, 2]).then(() => run([5, 6, 7])).then(() => run([]));
+run([1, 2])
+  .then(() => run([5, 6, 7]))
+  .then(() => run([]));

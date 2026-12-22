@@ -3,7 +3,10 @@ import { HttpClient } from "@angular/common/http";
 import { Component, inject, REQUEST } from "@angular/core";
 import { toSignal } from "@angular/core/rxjs-interop";
 
-interface Someone { id: number; name: string }
+interface Someone {
+  id: number;
+  name: string;
+}
 
 @Component({
   selector: "app-data",

@@ -50,7 +50,7 @@ export function tokenize(source: string): Token[] {
   };
   const skipBraces = (from: number): number => {
     let i = from + 1;
-    for (let depth = 1; i < source.length && depth > 0; ) {
+    for (let depth = 1; i < source.length && depth > 0;) {
       const c = source[i];
       if (c === "{") (depth++, i++);
       else if (c === "}") (depth--, i++);
@@ -114,15 +114,7 @@ export function tokenize(source: string): Token[] {
 }
 
 export type BindingKind =
-  | "object"
-  | "array"
-  | "instance"
-  | "function"
-  | "class"
-  | "number"
-  | "string"
-  | "parameter"
-  | "unknown";
+  "object" | "array" | "instance" | "function" | "class" | "number" | "string" | "parameter" | "unknown";
 
 export interface Binding {
   name: string;

@@ -16,7 +16,8 @@ out.push(
 );
 for (let copy = 0; copy < copies; copy++) {
   out.push(`function work${copy}(lists) {`, "  let sum = 0;");
-  for (let line = 0; line < size; line++) out.push(`  sum += find(lists[${line % 7}], x => x > ${(line + copy) % 13});`);
+  for (let line = 0; line < size; line++)
+    out.push(`  sum += find(lists[${line % 7}], x => x > ${(line + copy) % 13});`);
   out.push("  return sum;", "}");
 }
 out.push('const lists = JSON.parse("[[1,2,3],[4,5],[6],[7,8,9,10],[],[11],[12,13]]");', "let told = 0;");

@@ -1,1 +1,3 @@
-module.exports = function own() { return "own"; };
+module.exports = function own() {
+  return "own";
+};

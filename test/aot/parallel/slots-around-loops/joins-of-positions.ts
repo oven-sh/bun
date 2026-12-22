@@ -10,9 +10,12 @@ function skipBlanks(): void {
   while (pos < text.length) {
     const code = text.charCodeAt(pos);
     if (code === 32 || code === 9) pos++;
-    else if (code === 10) { line++; pos++; }
-    else if (code === 35) { while (pos < text.length && text.charCodeAt(pos) !== 10) pos++; }
-    else return;
+    else if (code === 10) {
+      line++;
+      pos++;
+    } else if (code === 35) {
+      while (pos < text.length && text.charCodeAt(pos) !== 10) pos++;
+    } else return;
   }
 }
 function mixed(): number {
@@ -22,8 +25,9 @@ function mixed(): number {
     sum = (sum + code) | 0;
     if (code === 32) pos += 2;
     else if (code === 10) pos += 1.5;
-    else if (code === 35) { while (pos < text.length && text.charCodeAt(pos) !== 10) pos++; }
-    else if (code > 100) pos += text.length > 5 ? 1 : 0.5;
+    else if (code === 35) {
+      while (pos < text.length && text.charCodeAt(pos) !== 10) pos++;
+    } else if (code > 100) pos += text.length > 5 ? 1 : 0.5;
     else pos++;
   }
   return sum;
@@ -31,12 +35,24 @@ function mixed(): number {
 function moved(): number {
   let sum = 0;
   while (pos < text.length && fuel++ < 40) {
-    if (text.charCodeAt(pos) === 32) { pos++; sum++; } else if (fuel & 1) back(); else pos += 3;
+    if (text.charCodeAt(pos) === 32) {
+      pos++;
+      sum++;
+    } else if (fuel & 1) back();
+    else pos += 3;
   }
   return sum;
 }
-function back(): void { pos -= 1; line += 2; }
-function word(): string { skipBlanks(); const start = pos; while (pos < text.length && text.charCodeAt(pos) > 32) pos++; return text.slice(start, pos); }
+function back(): void {
+  pos -= 1;
+  line += 2;
+}
+function word(): string {
+  skipBlanks();
+  const start = pos;
+  while (pos < text.length && text.charCodeAt(pos) > 32) pos++;
+  return text.slice(start, pos);
+}
 
 class Lexer {
   pos = 0;
@@ -46,12 +62,20 @@ class Lexer {
     while (this.pos < this.text.length) {
       const code = this.text.charCodeAt(this.pos);
       if (code === 32 || code === 9) this.pos++;
-      else if (code === 10) { this.line++; this.pos++; }
-      else if (code === 35) { while (this.pos < this.text.length && this.text.charCodeAt(this.pos) !== 10) this.pos++; }
-      else return;
+      else if (code === 10) {
+        this.line++;
+        this.pos++;
+      } else if (code === 35) {
+        while (this.pos < this.text.length && this.text.charCodeAt(this.pos) !== 10) this.pos++;
+      } else return;
     }
   }
-  word(): string { this.skipBlanks(); const start = this.pos; while (this.pos < this.text.length && this.text.charCodeAt(this.pos) > 32) this.pos++; return this.text.slice(start, this.pos); }
+  word(): string {
+    this.skipBlanks();
+    const start = this.pos;
+    while (this.pos < this.text.length && this.text.charCodeAt(this.pos) > 32) this.pos++;
+    return this.text.slice(start, this.pos);
+  }
 }
 const kept = new Lexer(text);
 

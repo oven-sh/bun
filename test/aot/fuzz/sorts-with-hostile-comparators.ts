@@ -16,8 +16,19 @@ const byOrder = "(a < b ? -1 : a > b ? 1 : 0)";
 
 const kinds: Kind[] = [
   { type: "number", make: rank => `(${rank}) | 0`, literal: rank => String(rank), honest: "a - b", stranger: "0.5" },
-  { type: "number", make: rank => `(${rank}) + 0.5`, literal: rank => rank + ".5", honest: "a - b", stranger: `"text"` },
-  { type: "number", make: rank => `((${rank}) & 1 ? (${rank}) | 0 : (${rank}) + 0.25)`, honest: "a - b", stranger: "{}" },
+  {
+    type: "number",
+    make: rank => `(${rank}) + 0.5`,
+    literal: rank => rank + ".5",
+    honest: "a - b",
+    stranger: `"text"`,
+  },
+  {
+    type: "number",
+    make: rank => `((${rank}) & 1 ? (${rank}) | 0 : (${rank}) + 0.25)`,
+    honest: "a - b",
+    stranger: "{}",
+  },
   {
     type: "number",
     make: rank => `special(${rank})`,
@@ -31,7 +42,10 @@ const kinds: Kind[] = [
   { type: "number | undefined | null", make: rank => `((${rank}) % 5 === 0 ? undefined : (${rank}) % 7 === 0 ? null : (${rank}) + 0.5)`, honest: "open(a) - open(b)", stranger: `"text"` }, // prettier-ignore
 ];
 
-const lengths = [0, 1, 2, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128, 129, 130, 140, 200, 257, 600, 1000, 5000];
+const lengths = [
+  0, 1, 2, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 40, 63, 64, 65, 100, 127, 128, 129, 130, 140, 200, 257, 600, 1000,
+  5000,
+];
 
 function drawOrder(r: Random, length: number): string {
   const half = length >> 1;
@@ -148,11 +162,27 @@ function drawTypedArrayAction(r: Random, length: number, size: number, isResizab
   ]);
 }
 
-function drawComparator(r: Random, typed: boolean, type: string, honest: string, drawAction: () => string, length: number) {
+function drawComparator(
+  r: Random,
+  typed: boolean,
+  type: string,
+  honest: string,
+  drawAction: () => string,
+  length: number,
+) {
   const [answer, isNumber] = drawAnswer(r, honest);
   const steps: string[] = [`calls++;`];
   const mostCalls = Math.max(2, length * 2);
-  for (let k = r.weighted([[3, 0], [5, 1], [2, 2]]); k > 0; k--) // prettier-ignore
+  for (
+    let k = r.weighted([
+      [3, 0],
+      [5, 1],
+      [2, 2],
+    ]);
+    k > 0;
+    k--
+  )
+    // prettier-ignore
     steps.push(`if (calls === ${r.chance(0.5) ? r.between(1, 4) : r.between(1, mostCalls)}) { ${drawAction()} }`);
   if (r.chance(0.15)) steps.push(`if ((calls & ${r.pick([7, 63])}) === 0) churn(${r.pick([20, 200])});`);
   steps.push(`return ${typed && !isNumber ? `open(${answer})` : answer};`);
@@ -239,7 +269,14 @@ function drawTypedArrayScene(r: Random, typed: boolean, scene: number): string {
   const setup = `const buffer${typed ? ": any" : ""} = new (open(ArrayBuffer))(${length * size}${options});
   const list = new ${name}(${view});
   for (let i = 0; i < ${length}; i++) list[i] = ${r.chance(0.2) ? `special(${drawOrder(r, length)})` : `(${drawOrder(r, length)}) + 0.5`};`;
-  const comparator = drawComparator(r, typed, "number", "a - b", () => drawTypedArrayAction(r, length, size, isResizable), length);
+  const comparator = drawComparator(
+    r,
+    typed,
+    "number",
+    "a - b",
+    () => drawTypedArrayAction(r, length, size, isResizable),
+    length,
+  );
   return finish(scene, typed, setup, r.chance(0.7) ? `list.sort(${comparator})` : `list.toSorted(${comparator})`);
 }
 

@@ -99,7 +99,13 @@ function callsThemAll(limit, step) {
 let atTopLevel = 0;
 for (let i = 0; i !== turns; i = (i + one) | 0) atTopLevel = (atTopLevel + 7 * i) | 0;
 
-console.log(sumUpTo(turns, one), halvings(turns + 0.25), collatz(turns + 27), twoLoops(turns, one), sumInTry(turns, one));
+console.log(
+  sumUpTo(turns, one),
+  halvings(turns + 0.25),
+  collatz(turns + 27),
+  twoLoops(turns, one),
+  sumInTry(turns, one),
+);
 console.log(down(turns, 0), up(turns + 1, 5));
 console.log(new Counter().walk(turns), new Counter().sum(turns), Counter.sum(turns, one));
 console.log(callsThemAll(turns, one));

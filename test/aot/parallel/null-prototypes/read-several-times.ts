@@ -1,8 +1,14 @@
 // The field is read twice in a row, in a short loop and in a long one.
 export {};
-class Mark { weight: boolean = true; }
-function makeRecord(weight: number) { return { weight }; }
-function readTwice(holder: any): string { return String(holder.weight) + String(holder.weight); }
+class Mark {
+  weight: boolean = true;
+}
+function makeRecord(weight: number) {
+  return { weight };
+}
+function readTwice(holder: any): string {
+  return String(holder.weight) + String(holder.weight);
+}
 function readInShortLoop(holder: any): string {
   let text = "";
   for (let turn = 0; turn < 2; turn++) text += holder.weight;

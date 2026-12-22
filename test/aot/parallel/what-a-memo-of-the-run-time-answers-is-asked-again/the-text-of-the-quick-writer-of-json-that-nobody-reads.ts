@@ -19,13 +19,30 @@ function write(make: () => unknown): number {
 let ran = 0;
 ran += write(() => ({ first: entry("a", false), second: entry("b", true) }));
 ran += write(() => ({ first: entry("b", true), second: entry("a", false) }));
-ran += write(() => [{ id: 1, owner: entry("a", false) }, { id: 2, owner: entry("b", true) }]);
+ran += write(() => [
+  { id: 1, owner: entry("a", false) },
+  { id: 2, owner: entry("b", true) },
+]);
 ran += write(() => ({ one: entry("a", false), two: entry("b", true), three: entry("c", false) }));
 ran += write(() => ({ outer: { first: entry("a", false), second: entry("b", true) } }));
 ran += write(() => Array.from({ length: 400 }, (_, i) => ({ id: i, owner: entry("n" + i, i % 7 === 3) })));
-ran += write(() => { const late = entry("late", false); const holder = { first: entry("a", false), second: late }; late.toJSON = () => "filled"; return holder; });
-ran += write(() => { const grown: Record<string, unknown> = { first: entry("a", false) }; grown["k" + ran] = entry("b", false); grown.when = new Date(0); return grown; });
-ran += write(() => ({ plain: entry("a", false), deep: { deeper: { deepest: entry("z", false) } }, list: [1, 2.5, "three", null, true] }));
+ran += write(() => {
+  const late = entry("late", false);
+  const holder = { first: entry("a", false), second: late };
+  late.toJSON = () => "filled";
+  return holder;
+});
+ran += write(() => {
+  const grown: Record<string, unknown> = { first: entry("a", false) };
+  grown["k" + ran] = entry("b", false);
+  grown.when = new Date(0);
+  return grown;
+});
+ran += write(() => ({
+  plain: entry("a", false),
+  deep: { deeper: { deepest: entry("z", false) } },
+  list: [1, 2.5, "three", null, true],
+}));
 ran += write(() => ({ a: -0, b: 1e21, c: "  \ud800", d: [undefined, () => 1], e: undefined }));
 for (let i = 0; i < 8; i++) ran += write(() => ({ id: i, owner: entry("p" + i, false), tags: ["x", i] }));
 console.log("ran", ran);

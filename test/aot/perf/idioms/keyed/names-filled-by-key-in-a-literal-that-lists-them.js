@@ -3,7 +3,14 @@ const names = ["close", "error", "end", "finish", "data", "drain", "unpipe", "re
 function listener() {}
 function add(holder, type, fn) {
   let events = holder.events;
-  if (!events) events = holder.events = { close: undefined, error: undefined, data: undefined, end: undefined, readable: undefined };
+  if (!events)
+    events = holder.events = {
+      close: undefined,
+      error: undefined,
+      data: undefined,
+      end: undefined,
+      readable: undefined,
+    };
   else if (events.newListener) holder.count += 100;
   const existing = events[type];
   if (existing === undefined) {

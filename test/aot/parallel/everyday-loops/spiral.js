@@ -1,7 +1,11 @@
 // A grid filled in a spiral by four loops and read in rows
 function spiral(height, width) {
   const grid = Array.from({ length: height }, () => []);
-  let top = 0, left = 0, bottom = height - 1, right = width - 1, n = 0;
+  let top = 0,
+    left = 0,
+    bottom = height - 1,
+    right = width - 1,
+    n = 0;
   while (top <= bottom && left <= right) {
     for (let x = left; x <= right; x++) grid[top][x] = n++;
     for (let y = ++top; y <= bottom; y++) grid[y][right] = n++;

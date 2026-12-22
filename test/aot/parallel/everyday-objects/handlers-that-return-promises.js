@@ -9,7 +9,14 @@ async function run(n) {
   const bare = Promise.resolve(n * 3);
   bare.then = undefined;
   const same = await Promise.resolve(1).then(() => bare);
-  out.push(same === bare, await Promise.resolve().finally(() => bare).then(x => String(x)));
+  out.push(
+    same === bare,
+    await Promise.resolve()
+      .finally(() => bare)
+      .then(x => String(x)),
+  );
   console.log(out.join());
 }
-run(1).then(() => run(20)).then(() => run(-1));
+run(1)
+  .then(() => run(20))
+  .then(() => run(-1));

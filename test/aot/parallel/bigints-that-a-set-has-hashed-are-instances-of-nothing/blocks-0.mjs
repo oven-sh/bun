@@ -1,5 +1,9 @@
-const unseen = (x) => [x][JSON.parse("0")];
-class B { constructor() { this.v = 1; } }
+const unseen = x => [x][JSON.parse("0")];
+class B {
+  constructor() {
+    this.v = 1;
+  }
+}
 class C1 extends B {}
 class C2 extends B {}
 class C3 extends B {}
@@ -255,7 +259,11 @@ class C252 extends B {}
 class C253 extends B {}
 class C254 extends B {}
 class C255 extends B {}
-function isB(x) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0; return x instanceof B; }
+function isB(x) {
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  return x instanceof B;
+}
 let made = 0;
 for (let turn = 0; turn < 2; turn++) {
   if (isB(unseen(new B()))) made++;
@@ -515,6 +523,12 @@ for (let turn = 0; turn < 2; turn++) {
   if (isB(unseen(new C254()))) made++;
   if (isB(unseen(new C255()))) made++;
 }
-const probe = new Set([1n]); let hits = 0, found = 0;
-for (let i = 1; i <= 4000000; i++) { const n = BigInt(i) << 64n; if (probe.has(n)) found++; if (isB(unseen(n))) hits++; }
+const probe = new Set([1n]);
+let hits = 0,
+  found = 0;
+for (let i = 1; i <= 4000000; i++) {
+  const n = BigInt(i) << 64n;
+  if (probe.has(n)) found++;
+  if (isB(unseen(n))) hits++;
+}
 console.log(made, found, hits);

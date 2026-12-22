@@ -19,7 +19,7 @@ server.listen(0, "127.0.0.1", () => {
   let answers = 0;
   const ask = () => client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     if (!String(bytes).endsWith("ok")) return;
     if (++answers < 3) return void ask();
     client.destroy();

@@ -2,15 +2,17 @@
 export type Issue = {
   path: (string | number)[];
   message: string;
-  code: string
+  code: string;
 };
-export type Result<T> = {
-  ok: true;
-  value: T
-} | {
-  ok: false;
-  issues: Issue[]
-};
+export type Result<T> =
+  | {
+      ok: true;
+      value: T;
+    }
+  | {
+      ok: false;
+      issues: Issue[];
+    };
 export type Infer<S> = S extends Schema<infer T> ? T : never;
 export class Invalid extends Error {
   constructor(readonly issues: readonly Issue[]) {
@@ -19,26 +21,23 @@ export class Invalid extends Error {
   }
 }
 export function formatPath(path: readonly (string | number)[]): string {
-  return path.reduce<string>((all,
-    p) => all + (typeof p === "number" ? `[${p}]` : all ? "." + p : p), "") || "value";
+  return path.reduce<string>((all, p) => all + (typeof p === "number" ? `[${p}]` : all ? "." + p : p), "") || "value";
 }
 export class Report {
   readonly issues: Issue[] = [];
   #path: (string | number)[] = [];
   visited = 0;
-  constructor(readonly limit = 20) {
-  }
+  constructor(readonly limit = 20) {}
   at<T>(key: string | number, work: () => T): T {
     this.#path.push(key);
     try {
       return work();
-  } finally {
+    } finally {
       this.#path.pop();
     }
   }
   add(code: string, message: string) {
-    if (this.issues.length < this.limit) this.issues.push({ path: [...this.#path], code,
-      message });
+    if (this.issues.length < this.limit) this.issues.push({ path: [...this.#path], code, message });
   }
   fork(): Report {
     const r = new Report(this.limit);
@@ -52,9 +51,8 @@ export class Report {
 export abstract class Schema<T> {
   protected notes: {
     title?: string;
-    about?: string
-} = {
-};
+    about?: string;
+  } = {};
   abstract readonly kind: string;
   abstract check(v: unknown, r: Report): T;
   abstract json(refs: Map<Schema<any>, string>): Record<string, unknown>;
@@ -67,11 +65,15 @@ export abstract class Schema<T> {
   safe(v: unknown): Result<T> {
     const r = new Report();
     const value = this.check(v, r);
-    return r.issues.length ? {
-      ok: false, issues: r.issues
-  } : {
-      ok: true, value
-  };
+    return r.issues.length
+      ? {
+          ok: false,
+          issues: r.issues,
+        }
+      : {
+          ok: true,
+          value,
+        };
   }
   is(v: unknown): v is T {
     return this.safe(v).ok;
@@ -79,8 +81,9 @@ export abstract class Schema<T> {
   title(title: string): this {
     const c = this.clone();
     c.notes = {
-      ...this.notes, title
-  };
+      ...this.notes,
+      title,
+    };
     return c;
   }
   protected clone(): this {
@@ -105,8 +108,7 @@ export abstract class Schema<T> {
     return new Union<T | U>([this, o]);
   }
   static wrong(r: Report, want: string, v: unknown) {
-    r.add("type",
-      `expected ${want}, got ${v === null ? "null" : Array.isArray(v) ? "list" : typeof v}`);
+    r.add("type", `expected ${want}, got ${v === null ? "null" : Array.isArray(v) ? "list" : typeof v}`);
   }
 }
 export class Text extends Schema<string> {
@@ -156,16 +158,17 @@ export class Text extends Schema<string> {
     const s = this.#trim ? v.trim() : v;
     if (s.length < this.#min) r.add("min", `at least ${this.#min} characters`);
     if (s.length > this.#max) r.add("max", `at most ${this.#max} characters`);
-    if (this.#pattern && !this.#pattern.test(s)) r.add("match",
-      `must match ${this.#pattern.source}`);
+    if (this.#pattern && !this.#pattern.test(s)) r.add("match", `must match ${this.#pattern.source}`);
     return s;
   }
   json() {
     return {
-      type: "string", ...(this.#min ? { minLength: this.#min } : {}),
-        ...(this.#max < Infinity ? { maxLength: this.#max } : {}),
-        ...(this.#pattern ? { pattern: this.#pattern.source } : {}), ...this.notes
-  };
+      type: "string",
+      ...(this.#min ? { minLength: this.#min } : {}),
+      ...(this.#max < Infinity ? { maxLength: this.#max } : {}),
+      ...(this.#pattern ? { pattern: this.#pattern.source } : {}),
+      ...this.notes,
+    };
   }
   sample(n: number) {
     const base = "text" + n;
@@ -174,8 +177,11 @@ export class Text extends Schema<string> {
 }
 export class Num extends Schema<number> {
   readonly kind = "number";
-  constructor(private readonly low = -Infinity, private readonly high = Infinity,
-    private readonly whole = false) {
+  constructor(
+    private readonly low = -Infinity,
+    private readonly high = Infinity,
+    private readonly whole = false,
+  ) {
     super();
   }
   between(a: number, b: number) {
@@ -197,14 +203,14 @@ export class Num extends Schema<number> {
   json() {
     return {
       type: this.whole ? "integer" : "number",
-        ...(this.low > -Infinity ? { minimum: this.low } : {}),
-        ...(this.high < Infinity ? { maximum: this.high } : {})
-  };
+      ...(this.low > -Infinity ? { minimum: this.low } : {}),
+      ...(this.high < Infinity ? { maximum: this.high } : {}),
+    };
   }
   sample(n: number) {
     const low = this.low === -Infinity ? 0 : this.low,
       high = this.high === Infinity ? low + 100 : this.high;
-    const v = low + (n * 7) % (high - low + 1);
+    const v = low + ((n * 7) % (high - low + 1));
     return this.whole ? Math.floor(v) : v;
   }
 }
@@ -217,8 +223,8 @@ export class Bool extends Schema<boolean> {
   }
   json() {
     return {
-      type: "boolean"
-  };
+      type: "boolean",
+    };
   }
   sample(n: number) {
     return n % 2 === 0;
@@ -233,16 +239,18 @@ export class Literal<L extends string | number | boolean | null> extends Schema<
   }
   check(v: unknown, r: Report): L {
     r.visited++;
-    if (!this.values.includes(v as L)) r.add("literal",
-      `expected ${this.values.map(x => JSON.stringify(x)).join(" or ")}`);
+    if (!this.values.includes(v as L))
+      r.add("literal", `expected ${this.values.map(x => JSON.stringify(x)).join(" or ")}`);
     return v as L;
   }
   json() {
-    return this.values.length === 1 ? {
-      const: this.values[0]
-  } : {
-      enum: this.values
-  };
+    return this.values.length === 1
+      ? {
+          const: this.values[0],
+        }
+      : {
+          enum: this.values,
+        };
   }
   sample(n: number) {
     return this.values[n % this.values.length];
@@ -250,8 +258,12 @@ export class Literal<L extends string | number | boolean | null> extends Schema<
 }
 export class List<T> extends Schema<T[]> {
   readonly kind = "list";
-  constructor(readonly item: Schema<T>, readonly min = 0, readonly max = Infinity,
-    readonly distinct = false) {
+  constructor(
+    readonly item: Schema<T>,
+    readonly min = 0,
+    readonly max = Infinity,
+    readonly distinct = false,
+  ) {
     super();
   }
   length(min: number, max = Infinity) {
@@ -266,33 +278,35 @@ export class List<T> extends Schema<T[]> {
       Schema.wrong(r, "list", v);
       return [];
     }
-    if (v.length < this.min || v.length > this.max) r.add("length",
-      `needs ${this.min}..${this.max} items`);
+    if (v.length < this.min || v.length > this.max) r.add("length", `needs ${this.min}..${this.max} items`);
     const out: T[] = [];
     for (let i = 0; i < v.length; i++) out.push(r.at(i, () => this.item.check(v[i], r)));
-    if (this.distinct &&
-      new Set(out.map(x => JSON.stringify(x))).size !== out.length) r.add("unique",
-      "items must differ");
+    if (this.distinct && new Set(out.map(x => JSON.stringify(x))).size !== out.length)
+      r.add("unique", "items must differ");
     return out;
   }
   json(refs: Map<Schema<any>, string>) {
     return {
-      type: "array", items: this.item.json(refs), ...(this.min ? { minItems: this.min } : {}),
-        ...(this.distinct ? { uniqueItems: true } : {})
-  };
+      type: "array",
+      items: this.item.json(refs),
+      ...(this.min ? { minItems: this.min } : {}),
+      ...(this.distinct ? { uniqueItems: true } : {}),
+    };
   }
   sample(n: number) {
-    return Array.from({ length: Math.max(this.min, n % 4) }, (_,
-      i) => this.item.sample(n + i * 3 + 1));
+    return Array.from({ length: Math.max(this.min, n % 4) }, (_, i) => this.item.sample(n + i * 3 + 1));
   }
 }
 export type Shape = Record<string, Schema<any>>;
 export type Fields<S extends Shape> = {
-  [K in keyof S]: Infer<S[K]>
+  [K in keyof S]: Infer<S[K]>;
 };
 export class Obj<S extends Shape> extends Schema<Fields<S>> {
   readonly kind = "object";
-  constructor(readonly shape: S, readonly extra: "strip" | "keep" | "refuse" = "strip") {
+  constructor(
+    readonly shape: S,
+    readonly extra: "strip" | "keep" | "refuse" = "strip",
+  ) {
     super();
   }
   strict() {
@@ -305,24 +319,20 @@ export class Obj<S extends Shape> extends Schema<Fields<S>> {
     return new Obj({ ...this.shape, ...more }, this.extra);
   }
   pick<K extends keyof S>(...keys: K[]): Obj<Pick<S, K>> {
-    const out = {
-  } as Pick<S, K>;
+    const out = {} as Pick<S, K>;
     for (const k of keys) out[k] = this.shape[k];
     return new Obj(out, this.extra);
   }
   partial(): Obj<{
-    [K in keyof S]: Schema<Infer<S[K]> | undefined>
-  }
-  > {
-    const out: any = {
-  };
+    [K in keyof S]: Schema<Infer<S[K]> | undefined>;
+  }> {
+    const out: any = {};
     for (const k in this.shape) out[k] = this.shape[k].optional();
     return new Obj(out, this.extra);
   }
   check(v: unknown, r: Report): Fields<S> {
     r.visited++;
-    const out: Record<string, unknown> = {
-  };
+    const out: Record<string, unknown> = {};
     if (v === null || typeof v !== "object" || Array.isArray(v)) {
       Schema.wrong(r, "object", v);
       return out as Fields<S>;
@@ -331,29 +341,31 @@ export class Obj<S extends Shape> extends Schema<Fields<S>> {
       const value = r.at(k, () => this.shape[k].check((v as Record<string, unknown>)[k], r));
       if (value !== undefined || k in v) out[k] = value;
     }
-    if (this.extra !== "strip") for (const k of Object.keys(v)) if (!Object.prototype.hasOwnProperty.call(this.shape,
-      k)) {
-      if (this.extra === "refuse") r.at(k, () => r.add("unknown", "is not known"));
-      else out[k] = (v as Record<string, unknown>)[k];
-    }
+    if (this.extra !== "strip")
+      for (const k of Object.keys(v))
+        if (!Object.prototype.hasOwnProperty.call(this.shape, k)) {
+          if (this.extra === "refuse") r.at(k, () => r.add("unknown", "is not known"));
+          else out[k] = (v as Record<string, unknown>)[k];
+        }
     return out as Fields<S>;
   }
   json(refs: Map<Schema<any>, string>): Record<string, unknown> {
-    const properties: Record<string, unknown> = {
-  }, required: string[] = [];
+    const properties: Record<string, unknown> = {},
+      required: string[] = [];
     for (const k in this.shape) {
       properties[k] = this.shape[k].json(refs);
-      if (!(this.shape[k] instanceof Optional) &&
-        !(this.shape[k] instanceof Default)) required.push(k);
+      if (!(this.shape[k] instanceof Optional) && !(this.shape[k] instanceof Default)) required.push(k);
     }
     return {
-      type: "object", properties, required,
-        ...(this.extra === "refuse" ? { additionalProperties: false } : {}), ...this.notes
-  };
+      type: "object",
+      properties,
+      required,
+      ...(this.extra === "refuse" ? { additionalProperties: false } : {}),
+      ...this.notes,
+    };
   }
   sample(n: number) {
-    const out: Record<string, unknown> = {
-  };
+    const out: Record<string, unknown> = {};
     let i = 0;
     for (const k in this.shape) {
       const v = this.shape[k].sample(n + ++i);
@@ -387,8 +399,8 @@ export class Nullable<T> extends Schema<T | null> {
   }
   json(refs: Map<Schema<any>, string>) {
     return {
-      anyOf: [this.inner.json(refs), { type: "null" }]
-  };
+      anyOf: [this.inner.json(refs), { type: "null" }],
+    };
   }
   sample(n: number) {
     return n % 2 ? this.inner.sample(n) : null;
@@ -396,18 +408,24 @@ export class Nullable<T> extends Schema<T | null> {
 }
 export class Default<T> extends Schema<T> {
   readonly kind = "default";
-  constructor(readonly inner: Schema<T>, readonly value: T | (() => T)) {
+  constructor(
+    readonly inner: Schema<T>,
+    readonly value: T | (() => T),
+  ) {
     super();
   }
   check(v: unknown, r: Report): T {
-    return v === undefined ? (typeof this.value === "function" ? (this.value as () => T)() : this.value) : this.inner.check(v,
-      r);
+    return v === undefined
+      ? typeof this.value === "function"
+        ? (this.value as () => T)()
+        : this.value
+      : this.inner.check(v, r);
   }
   json(refs: Map<Schema<any>, string>) {
     return {
       ...this.inner.json(refs),
-        default: typeof this.value === "function" ? (this.value as () => T)() : this.value
-  };
+      default: typeof this.value === "function" ? (this.value as () => T)() : this.value,
+    };
   }
   sample(n: number) {
     return n % 2 ? this.inner.sample(n) : undefined;
@@ -415,12 +433,16 @@ export class Default<T> extends Schema<T> {
 }
 export class Refined<T> extends Schema<T> {
   readonly kind = "refined";
-  constructor(readonly inner: Schema<T>, readonly test: (v: T) => boolean,
-    readonly message: string) {
+  constructor(
+    readonly inner: Schema<T>,
+    readonly test: (v: T) => boolean,
+    readonly message: string,
+  ) {
     super();
   }
   check(v: unknown, r: Report): T {
-    const before = r.issues.length, out = this.inner.check(v, r);
+    const before = r.issues.length,
+      out = this.inner.check(v, r);
     if (r.issues.length === before && !this.test(out)) r.add("refine", this.message);
     return out;
   }
@@ -438,15 +460,20 @@ export class Refined<T> extends Schema<T> {
 }
 export class Mapped<T, U> extends Schema<U> {
   readonly kind = "mapped";
-  constructor(readonly inner: Schema<T>, readonly f: (v: T) => U, readonly name: string) {
+  constructor(
+    readonly inner: Schema<T>,
+    readonly f: (v: T) => U,
+    readonly name: string,
+  ) {
     super();
   }
   check(v: unknown, r: Report): U {
-    const before = r.issues.length, out = this.inner.check(v, r);
+    const before = r.issues.length,
+      out = this.inner.check(v, r);
     if (r.issues.length > before) return undefined as U;
     try {
       return this.f(out);
-  } catch (e) {
+    } catch (e) {
       r.add("map", `${this.name}: ${(e as Error).message}`);
       return undefined as U;
     }
@@ -467,70 +494,92 @@ export class Union<T> extends Schema<T> {
     r.visited++;
     let best: Report | null = null;
     for (const o of this.options) {
-      const f = r.fork(), out = o.check(v, f);
+      const f = r.fork(),
+        out = o.check(v, f);
       if (!f.issues.length) return out as T;
       if (!best || f.issues.length < best.issues.length) best = f;
     }
-    r.add("union", "fits no option: " + best!.issues.map(i => i.message).slice(0,
-      2).join(", "));
+    r.add(
+      "union",
+      "fits no option: " +
+        best!.issues
+          .map(i => i.message)
+          .slice(0, 2)
+          .join(", "),
+    );
     return v as T;
   }
   json(refs: Map<Schema<any>, string>) {
     return {
-      anyOf: this.options.map(o => o.json(refs))
-  };
+      anyOf: this.options.map(o => o.json(refs)),
+    };
   }
   sample(n: number) {
     return this.options[n % this.options.length].sample(n);
   }
 }
-export class Tagged<K extends string, T extends Record<string, Obj<any>>> extends Schema<{
-  [P in keyof T]: Infer<T[P]> & {
-    [X in K]: P
-  }
-}[keyof T]> {
+export class Tagged<K extends string, T extends Record<string, Obj<any>>> extends Schema<
+  {
+    [P in keyof T]: Infer<T[P]> & {
+      [X in K]: P;
+    };
+  }[keyof T]
+> {
   readonly kind = "tagged";
-  constructor(readonly tag: K, readonly options: T) {
+  constructor(
+    readonly tag: K,
+    readonly options: T,
+  ) {
     super();
   }
   check(v: unknown, r: Report): any {
     r.visited++;
     const name = (v as any)?.[this.tag];
-    const o = typeof name === "string" && Object.prototype.hasOwnProperty.call(this.options,
-      name) ? this.options[name] : undefined;
+    const o =
+      typeof name === "string" && Object.prototype.hasOwnProperty.call(this.options, name)
+        ? this.options[name]
+        : undefined;
     if (!o) {
       r.at(this.tag, () => r.add("tag", `expected ${Object.keys(this.options).join(" or ")}`));
       return v;
     }
     return {
-      [this.tag]: name, ...o.check(v, r)
-  };
+      [this.tag]: name,
+      ...o.check(v, r),
+    };
   }
   json(refs: Map<Schema<any>, string>) {
     return {
       oneOf: Object.entries(this.options).map(([name, o]) => {
         const j = o.json(refs) as any;
         return {
-          ...j, properties: {
+          ...j,
+          properties: {
             [this.tag]: {
-              const: name
-          }, ...j.properties
-          }
-      };
-    })
-  };
+              const: name,
+            },
+            ...j.properties,
+          },
+        };
+      }),
+    };
   }
   sample(n: number) {
-    const names = Object.keys(this.options), name = names[n % names.length];
+    const names = Object.keys(this.options),
+      name = names[n % names.length];
     return {
-      [this.tag]: name, ...this.options[name].sample(n)
-  };
+      [this.tag]: name,
+      ...this.options[name].sample(n),
+    };
   }
 }
 export class Lazy<T> extends Schema<T> {
   readonly kind = "lazy";
   #made: Schema<T> | null = null;
-  constructor(readonly name: string, readonly make: () => Schema<T>) {
+  constructor(
+    readonly name: string,
+    readonly make: () => Schema<T>,
+  ) {
     super();
   }
   get inner() {
@@ -548,8 +597,8 @@ export class Lazy<T> extends Schema<T> {
       refs.set(this, "#/$defs/" + this.name);
     }
     return {
-      $ref: refs.get(this)
-  };
+      $ref: refs.get(this),
+    };
   }
   sample(n: number) {
     return n % 5 < 3 ? null : this.inner.sample(n >> 1);
@@ -562,12 +611,15 @@ export namespace s {
   export const lit = <L extends string | number | boolean | null>(...v: L[]) => new Literal(...v);
   export const list = <T>(item: Schema<T>) => new List(item);
   export const obj = <S extends Shape>(shape: S) => new Obj(shape);
-  export const tagged = <K extends string, T extends Record<string, Obj<any>>>(tag: K,
-    options: T) => new Tagged(tag, options);
+  export const tagged = <K extends string, T extends Record<string, Obj<any>>>(tag: K, options: T) =>
+    new Tagged(tag, options);
   export const lazy = <T>(name: string, make: () => Schema<T>) => new Lazy(name, make);
-  export const date = () => text().match(/^\d{4}-\d\d-\d\d$/).map(t => {
-    const d = new Date(t + "T00:00:00Z");
-    if (Number.isNaN(d.getTime())) throw new RangeError("no such day");
-    return d;
-}, "date");
+  export const date = () =>
+    text()
+      .match(/^\d{4}-\d\d-\d\d$/)
+      .map(t => {
+        const d = new Date(t + "T00:00:00Z");
+        if (Number.isNaN(d.getTime())) throw new RangeError("no such day");
+        return d;
+      }, "date");
 }

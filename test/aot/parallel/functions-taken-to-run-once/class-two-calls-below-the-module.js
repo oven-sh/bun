@@ -1,10 +1,18 @@
 function inner() {
-  class Leaf { tag() { return "leaf"; } }
+  class Leaf {
+    tag() {
+      return "leaf";
+    }
+  }
   return Leaf;
 }
 function outer() {
   const Leaf = inner();
-  class Branch extends Leaf { tag() { return "branch of " + super.tag(); } }
+  class Branch extends Leaf {
+    tag() {
+      return "branch of " + super.tag();
+    }
+  }
   return [Leaf, Branch];
 }
 const [Leaf, Branch] = outer();

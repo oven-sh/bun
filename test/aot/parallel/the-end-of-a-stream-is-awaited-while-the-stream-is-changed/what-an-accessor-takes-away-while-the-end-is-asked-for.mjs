@@ -46,7 +46,11 @@ for (const takes of [false, true]) {
     await watch("_sent100 of what looks like a reply that is " + (closed ? "closed" : "open") + word, reply, {});
   }
   {
-    const sink = new Writable({ write(chunk, encoding, done) { done(); } });
+    const sink = new Writable({
+      write(chunk, encoding, done) {
+        done();
+      },
+    });
     const options = {
       get writable() {
         if (takes) sink.write = undefined;

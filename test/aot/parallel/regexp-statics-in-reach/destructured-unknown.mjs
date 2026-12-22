@@ -16,5 +16,20 @@ function work(list) {
   return t;
 }
 console.log(work(subjects));
-const names = unseen(["$1", "$2", "input", "$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "multiline"]);
-const { $1, $2, input, lastMatch } = unseen(RegExp); console.log($1, $2, input, lastMatch);
+const names = unseen([
+  "$1",
+  "$2",
+  "input",
+  "$_",
+  "lastMatch",
+  "$&",
+  "lastParen",
+  "$+",
+  "leftContext",
+  "$`",
+  "rightContext",
+  "$'",
+  "multiline",
+]);
+const { $1, $2, input, lastMatch } = unseen(RegExp);
+console.log($1, $2, input, lastMatch);

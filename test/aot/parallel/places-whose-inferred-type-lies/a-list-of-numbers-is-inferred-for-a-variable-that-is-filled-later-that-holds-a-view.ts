@@ -1,7 +1,15 @@
 // `number[]` is what the checker infers. The place holds a view.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -21,22 +29,40 @@ function taken<T>(value: unknown): T {
 class Pair {
   first = 1;
   second = 2;
-  sum() { return this.first + this.second; }
+  sum() {
+    return this.first + this.second;
+  }
 }
 class Turned {
   second = "two";
   first = "one";
-  sum() { return this.second + this.first; }
+  sum() {
+    return this.second + this.first;
+  }
 }
 class Words extends Int32Array {
-  get length() { return 2; }
+  get length() {
+    return 2;
+  }
 }
 let held = taken<number[]>(Int32Array.from([1, 2, 3]));
-function use0(): unknown { let total = 0; for (let at = 0; at < held.length; at++) total += held[at]!; return total; }
-function use1(): unknown { return held.length; }
-function use2(): unknown { return held[1]! * 2; }
-function use3(): unknown { return held.map(each => each + 1).join(); }
-function fill(value: unknown) { held = taken<number[]>(value); }
+function use0(): unknown {
+  let total = 0;
+  for (let at = 0; at < held.length; at++) total += held[at]!;
+  return total;
+}
+function use1(): unknown {
+  return held.length;
+}
+function use2(): unknown {
+  return held[1]! * 2;
+}
+function use3(): unknown {
+  return held.map(each => each + 1).join();
+}
+function fill(value: unknown) {
+  held = taken<number[]>(value);
+}
 for (let round = 0; round < 3; round++) console.log(attempt(use0), attempt(use1), attempt(use2), attempt(use3));
 fill(undefined);
 console.log(attempt(use0), attempt(use1), attempt(use2), attempt(use3));

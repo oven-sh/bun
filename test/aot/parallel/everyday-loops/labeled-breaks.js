@@ -15,7 +15,14 @@ function search(cube, wanted) {
   }
   return path.join(" ");
 }
-const cube = [[[1, 2], [3, null, 9]], [[undefined, 5], [6]], [["a", "b"]]];
+const cube = [
+  [
+    [1, 2],
+    [3, null, 9],
+  ],
+  [[undefined, 5], [6]],
+  [["a", "b"]],
+];
 console.log(search(cube, 9));
 console.log(search(cube, 6));
 console.log(search(cube, "b"), search([], 1));

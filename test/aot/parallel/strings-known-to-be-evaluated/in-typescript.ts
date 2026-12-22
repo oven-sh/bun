@@ -1,8 +1,17 @@
-const say = (...a: any[]) => console.log(...a.map(x => typeof x === "function" ? x.toString() : x));
-interface Op { name: string; op: string; }
-const ops: Op[] = [{ name: "add", op: "+" }, { name: "sub", op: "-" }];
+const say = (...a: any[]) => console.log(...a.map(x => (typeof x === "function" ? x.toString() : x)));
+interface Op {
+  name: string;
+  op: string;
+}
+const ops: Op[] = [
+  { name: "add", op: "+" },
+  { name: "sub", op: "-" },
+];
 class Vector {
-  constructor(public x: number, public y: number) {}
+  constructor(
+    public x: number,
+    public y: number,
+  ) {}
   [key: string]: any;
 }
 function install(target: any): void {
@@ -12,6 +21,10 @@ function install(target: any): void {
 install(Vector.prototype);
 const v = new Vector(1, 2).add(new Vector(3, 4)).sub(new Vector(1, 1)) as Vector;
 say(v.x, v.y, v.add, v.sub.length);
-const n: number = eval("(function (a, b) { return a * b; })")(3, 4); say(n + 1);
-enum E { A, B }
+const n: number = eval("(function (a, b) { return a * b; })")(3, 4);
+say(n + 1);
+enum E {
+  A,
+  B,
+}
 say(eval("(function () { return E.B; })")());

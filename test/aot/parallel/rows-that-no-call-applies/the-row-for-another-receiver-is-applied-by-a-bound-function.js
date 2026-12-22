@@ -1,6 +1,13 @@
-function Other(executor) { executor(value => { this.value = value; }, () => {}); }
+function Other(executor) {
+  executor(
+    value => {
+      this.value = value;
+    },
+    () => {},
+  );
+}
 const table = {};
-const key = JSON.parse("\"a\"");
+const key = JSON.parse('"a"');
 table[key] = () => 1;
 const bound = Promise.resolve.bind(Other);
 const made = bound(7);

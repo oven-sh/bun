@@ -3,7 +3,11 @@
   typeof exports === "object" && typeof module !== "undefined" ? factory(exports) : factory((root.readers = {}));
 })(this, function (exports) {
   "use strict";
-  var kinds = { word: { label: "word", weight: 3 }, mark: { label: "mark", weight: 5 }, end: { label: "end", weight: 7 } };
+  var kinds = {
+    word: { label: "word", weight: 3 },
+    mark: { label: "mark", weight: 5 },
+    end: { label: "end", weight: 7 },
+  };
   var breaks = /[\n;]/;
   var limits = [97, 122];
   var counted = 0;
@@ -61,12 +65,35 @@ kinds.word.weight = 11;
 for (const text of texts) out.push(hide(Reader).read(text));
 widen();
 for (const text of texts) out.push(hide(Reader).read(text));
-const stranger = { text: "zz top", at: 0, sum: 0, lines: 3, low: 1, kind: null, peek: Reader.prototype.peek, isWord: () => false, next: Reader.prototype.next, finish: Reader.prototype.finish };
+const stranger = {
+  text: "zz top",
+  at: 0,
+  sum: 0,
+  lines: 3,
+  low: 1,
+  kind: null,
+  peek: Reader.prototype.peek,
+  isWord: () => false,
+  next: Reader.prototype.next,
+  finish: Reader.prototype.finish,
+};
 out.push(Reader.prototype.all.call(stranger), stranger.kind.label);
-class Heir extends Reader { peek() { return super.peek() | 32; } }
+class Heir extends Reader {
+  peek() {
+    return super.peek() | 32;
+  }
+}
 out.push(Heir.read("ABC def"), new Heir("Q;").all());
-Reader.prototype.isWord = function (unit) { return unit === 97; };
+Reader.prototype.isWord = function (unit) {
+  return unit === 97;
+};
 for (const text of texts) out.push(hide(Reader).read(text));
-function nameOfWhatIsThrown(run) { try { run(); } catch (error) { return error instanceof TypeError ? "TypeError" : "another"; } }
+function nameOfWhatIsThrown(run) {
+  try {
+    run();
+  } catch (error) {
+    return error instanceof TypeError ? "TypeError" : "another";
+  }
+}
 out.push(nameOfWhatIsThrown(() => Reader.prototype.all.call(undefined)));
 console.log(out.length, out.slice(-26).join(), Reader.counted());

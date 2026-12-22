@@ -1,6 +1,9 @@
 export const cases: Record<string, [body: string, output: string]> = {
   "module.require()": [`console.log(module.require("./b.js").x);`, "7"],
-  "module.require() in a function": [`function load() { return module.require("./b.js"); }\nconsole.log(load().x);`, "7"],
+  "module.require() in a function": [
+    `function load() { return module.require("./b.js"); }\nconsole.log(load().x);`,
+    "7",
+  ],
   "module.require() of a name": [`const name = "./b.js";\nconsole.log(module.require(name).x);`, "7"],
   "module['require']()": [`console.log(module["require"]("./b.js").x);`, "7"],
   "module.require?.()": [`console.log(module.require?.("./b.js").x);`, "7"],

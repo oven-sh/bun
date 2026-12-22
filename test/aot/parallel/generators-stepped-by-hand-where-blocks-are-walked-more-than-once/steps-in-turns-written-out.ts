@@ -13,6 +13,10 @@ function firstThree(walk: Walk): number {
   }
   return sum;
 }
-let a = 0, b = 0;
-for (let round = 0; round < 300; round++) { a = firstThree(walkOf(5)); b = firstThree(walkOf(2)); }
+let a = 0,
+  b = 0;
+for (let round = 0; round < 300; round++) {
+  a = firstThree(walkOf(5));
+  b = firstThree(walkOf(2));
+}
 console.log(a, b);

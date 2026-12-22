@@ -8,9 +8,49 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { collect, extract, writeBundle } from "../bundle.ts";
 
-const languages = ["js", "jsx", "typescript", "flow", "json", "css", "less", "scss", "graphql", "yaml", "markdown", "mdx", "handlebars", "html", "vue", "angular", "lwc", "mjml", "misc"];
+const languages = [
+  "js",
+  "jsx",
+  "typescript",
+  "flow",
+  "json",
+  "css",
+  "less",
+  "scss",
+  "graphql",
+  "yaml",
+  "markdown",
+  "mdx",
+  "handlebars",
+  "html",
+  "vue",
+  "angular",
+  "lwc",
+  "mjml",
+  "misc",
+];
 
-const ours = ["babel", "typescript", "json", "json5", "jsonc", "json-stringify", "css", "less", "scss", "graphql", "yaml", "markdown", "mdx", "glimmer", "html", "vue", "angular", "lwc", "mjml"];
+const ours = [
+  "babel",
+  "typescript",
+  "json",
+  "json5",
+  "jsonc",
+  "json-stringify",
+  "css",
+  "less",
+  "scss",
+  "graphql",
+  "yaml",
+  "markdown",
+  "mdx",
+  "glimmer",
+  "html",
+  "vue",
+  "angular",
+  "lwc",
+  "mjml",
+];
 /** The parsers that are tested in a directory. `flow` only where it's the first one: elsewhere `babel` covers it. */
 const parsersIn = (directory: string) => [...ours, ...(directory.startsWith("flow/") ? ["flow", "babel-flow"] : [])];
 /** Returns a file name that selects `parser`. */
@@ -30,8 +70,11 @@ type Options = { errors?: true | Record<string, true | string[]> } & Record<stri
  * file names are written to `snippet-filenames.txt`, one per line: the snippet's name, a tab, the file name.
  */
 async function addFromTests(root: string, files: Map<string, Uint8Array>) {
-  const prettier = { getSupportInfo: async () => ({ options: [{ name: "parser", choices: ours.map(value => ({ value })) }] }) };
-  const separator = (title: string) => "=".repeat(Math.floor((80 - title.length) / 2)) + title + "=".repeat(Math.ceil((80 - title.length) / 2));
+  const prettier = {
+    getSupportInfo: async () => ({ options: [{ name: "parser", choices: ours.map(value => ({ value })) }] }),
+  };
+  const separator = (title: string) =>
+    "=".repeat(Math.floor((80 - title.length) / 2)) + title + "=".repeat(Math.ceil((80 - title.length) / 2));
   const escape = (text: string) => text.replace(/[\\`]|\$\{/g, "\\$&");
 
   for (const test of [...new Bun.Glob(`{${languages.join(",")}}/**/format.test.js`).scanSync(root)].sort()) {
@@ -43,9 +86,16 @@ async function addFromTests(root: string, files: Map<string, Uint8Array>) {
     const counts = new Map<string, number>();
     const runFormatTest = (fixtures: { snippets?: Snippet[] }, parsers: string[], rawOptions: Options = {}) => {
       // As in Prettier's `run-format-test.js` and `shouldThrowOnFormat`
-      const { errors = {}, ...options }: Options = `/${directory}/`.includes("/_errors_/") ? { errors: true, ...rawOptions } : rawOptions;
+      const { errors = {}, ...options }: Options = `/${directory}/`.includes("/_errors_/")
+        ? { errors: true, ...rawOptions }
+        : rawOptions;
       (fixtures.snippets ?? []).forEach((snippet, index) => {
-        const { name = `#${index}`, code, output, filename } = typeof snippet === "string" ? { code: snippet } : snippet;
+        const {
+          name = `#${index}`,
+          code,
+          output,
+          filename,
+        } = typeof snippet === "string" ? { code: snippet } : snippet;
         for (const parser of parsers.filter(it => parsersIn(directory).includes(it))) {
           const list = errors === true || errors[parser];
           if (list === true || (Array.isArray(list) && filename !== undefined && list.includes(filename))) {
@@ -59,21 +109,42 @@ async function addFromTests(root: string, files: Map<string, Uint8Array>) {
         if (filename !== undefined) filenames.add(`${name}\t${filename}\n`);
         if (output === undefined) return;
         // The output is the same for all of them, so the first parser of each language represents the others.
-        const families = new Map(parsers.filter(it => parsersIn(directory).includes(it)).map(it => [/^babel$|^typescript$/.test(it) ? "js" : it, it]).reverse());
+        const families = new Map(
+          parsers
+            .filter(it => parsersIn(directory).includes(it))
+            .map(it => [/^babel$|^typescript$/.test(it) ? "js" : it, it])
+            .reverse(),
+        );
         for (const parser of [...families.values()].reverse()) {
           const title = `snippet: ${name}${Object.keys(options).length ? ` - ${JSON.stringify(options)}` : ""} format`;
           counts.set(title, (counts.get(title) ?? 0) + 1);
-          const lines = [...Object.entries(options), ["parsers", [parser]]].map(([name, value]) => `${name}: ${JSON.stringify(value)}`).sort();
-          const body = [separator("options"), ...lines, separator("input"), code, separator("output"), output, separator("")].join("\n");
+          const lines = [...Object.entries(options), ["parsers", [parser]]]
+            .map(([name, value]) => `${name}: ${JSON.stringify(value)}`)
+            .sort();
+          const body = [
+            separator("options"),
+            ...lines,
+            separator("input"),
+            code,
+            separator("output"),
+            output,
+            separator(""),
+          ].join("\n");
           outputs += `\nexports[\`${escape(title)} ${counts.get(title)}\`] = \`\n${escape(body)}\n\`;\n`;
         }
       });
     };
     // The imports become arguments.
-    const given = new Map<string, unknown>([["runFormatTest", runFormatTest], ["importMeta", { url: pathToFileURL(join(root, test)).href }]]);
+    const given = new Map<string, unknown>([
+      ["runFormatTest", runFormatTest],
+      ["importMeta", { url: pathToFileURL(join(root, test)).href }],
+    ]);
     for (const [, names, from] of code.matchAll(/^import (.+?) from "(.+?)";$/gm)) {
-      const module = from.endsWith("/prettier-entry.js") ? { default: prettier } : await import(from.startsWith(".") ? join(root, directory, from) : Bun.resolveSync(from, root));
-      if (names.startsWith("{")) for (const name of names.slice(1, -1).split(",")) given.set(name.trim(), module[name.trim()]);
+      const module = from.endsWith("/prettier-entry.js")
+        ? { default: prettier }
+        : await import(from.startsWith(".") ? join(root, directory, from) : Bun.resolveSync(from, root));
+      if (names.startsWith("{"))
+        for (const name of names.slice(1, -1).split(",")) given.set(name.trim(), module[name.trim()]);
       else given.set(names, module.default);
     }
     const body = code.replace(/^import .*$/gm, "").replaceAll("import.meta", "importMeta");

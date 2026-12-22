@@ -27,9 +27,24 @@ function kinds(a, b) {
   const sum = a.x + b.x;
   const held = [sum, a.y * b.y, -a.x];
   const bits = new Float64Array([a.x - b.y]);
-  return [typeof sum, held.map(String).join(), String(bits[0]), sum === sum, Object.is(a.x * 1, NaN), (a.x - b.x) | 0, sum > 1 ? "above" : "not above"].join(" ");
+  return [
+    typeof sum,
+    held.map(String).join(),
+    String(bits[0]),
+    sum === sum,
+    Object.is(a.x * 1, NaN),
+    (a.x - b.x) | 0,
+    sum > 1 ? "above" : "not above",
+  ].join(" ");
 }
-const made = [new Vector(1.5, -2), new Vector(undefined, 0.25), new Vector(3, undefined), new Vector(), new Vector(-0, 1e300), new Vector(0 / 0, Infinity)];
+const made = [
+  new Vector(1.5, -2),
+  new Vector(undefined, 0.25),
+  new Vector(3, undefined),
+  new Vector(),
+  new Vector(-0, 1e300),
+  new Vector(0 / 0, Infinity),
+];
 for (const a of made) for (const b of made) console.log(dot(a, b), kinds(a, b));
 for (const a of made) {
   for (const b of made) {

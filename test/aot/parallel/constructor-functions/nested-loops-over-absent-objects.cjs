@@ -28,7 +28,7 @@ function nested(x, count) {
   let sum = 0;
   let turns = 0;
   for (let i = 0; i < count; i++) {
-    for (; x; ) {
+    for (; x;) {
       sum += x.mark();
       x = i > 1 ? x.next.next : x.step();
       if (++turns > 9) break;

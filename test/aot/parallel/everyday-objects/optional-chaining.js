@@ -7,7 +7,12 @@ function city(person, calls) {
 }
 function visit(name) {
   const calls = [];
-  const people = [{ name, address: { city: name + "ville" }, say: n => n * 2 }, { friends: [{ name }] }, { address: {} }, null];
+  const people = [
+    { name, address: { city: name + "ville" }, say: n => n * 2 },
+    { friends: [{ name }] },
+    { address: {} },
+    null,
+  ];
   return people.map(person => city(person, calls)).join(" ");
 }
 console.log(visit("ann"));

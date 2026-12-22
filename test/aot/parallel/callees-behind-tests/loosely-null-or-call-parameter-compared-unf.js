@@ -1,9 +1,17 @@
-function work() { return 1; }
+function work() {
+  return 1;
+}
 function use(f, flag) {
   const first = f == null ? 0 : f();
-  return [first, (f === undefined ? "U" : f === null ? "N" : f === false ? "F" : "other")];
+  return [first, f === undefined ? "U" : f === null ? "N" : f === false ? "F" : "other"];
 }
-function tell(run) { try { return JSON.stringify(run()); } catch (error) { return error.constructor.name; } }
+function tell(run) {
+  try {
+    return JSON.stringify(run());
+  } catch (error) {
+    return error.constructor.name;
+  }
+}
 console.log(tell(() => use(work, true)));
 console.log(tell(() => use(work, false)));
 console.log(tell(() => use(undefined, true)));

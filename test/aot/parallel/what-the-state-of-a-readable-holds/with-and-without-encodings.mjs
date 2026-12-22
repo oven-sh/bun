@@ -5,8 +5,13 @@ const tell = (title, stream) => {
   const state = stream._readableState;
   const own = Reflect.ownKeys(state).map(key => (typeof key === "symbol" ? "[" + key.description + "]" : key));
   lines.push(
-    title + ": " + own.join() + " | " + [state.encoding, state.defaultEncoding, state.decoder?.constructor.name, state.decoder?.encoding].join() +
-      " | " + ["encoding", "defaultEncoding", "decoder"].map(name => Object.hasOwn(state, name) + ":" + (name in state)).join(),
+    title +
+      ": " +
+      own.join() +
+      " | " +
+      [state.encoding, state.defaultEncoding, state.decoder?.constructor.name, state.decoder?.encoding].join() +
+      " | " +
+      ["encoding", "defaultEncoding", "decoder"].map(name => Object.hasOwn(state, name) + ":" + (name in state)).join(),
   );
 };
 const read = () => {};
@@ -21,7 +26,15 @@ for (const [title, options] of [
   ["an empty encoding", { read, encoding: "" }],
 ]) {
   tell("Readable, " + title, new Readable(options));
-  tell("Duplex, " + title, new Duplex({ ...options, write(chunk, encoding, done) { done(); } }));
+  tell(
+    "Duplex, " + title,
+    new Duplex({
+      ...options,
+      write(chunk, encoding, done) {
+        done();
+      },
+    }),
+  );
   tell("Transform, " + title, new Transform({ ...options, read: undefined }));
 }
 for (const defaultEncoding of ["made up", 5, {}]) {

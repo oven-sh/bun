@@ -176,7 +176,9 @@ export class Log {
     if (known && this.#targets?.get(known) === method) return known;
     const depth = holder.kind === "Content" ? holder.depth + 1 : 1;
     const origin: Origin =
-      holder.kind === "CallbackResult" ? holder : { kind: "Content", operand: holder.operand, content: "Property", key, depth };
+      holder.kind === "CallbackResult"
+        ? holder
+        : { kind: "Content", operand: holder.operand, content: "Property", key, depth };
     const member = this.track(method, origin);
     this.#origins?.delete(method);
     (this.#holders ??= new WeakMap()).set(member, holderObject);

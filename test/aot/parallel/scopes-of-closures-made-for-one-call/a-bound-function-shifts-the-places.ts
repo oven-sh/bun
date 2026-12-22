@@ -1,5 +1,8 @@
 const kept: Array<() => number> = [];
-function take(called: () => number, held: () => number, keep: boolean): number { if (keep) kept.push(held); return called(); }
+function take(called: () => number, held: () => number, keep: boolean): number {
+  if (keep) kept.push(held);
+  return called();
+}
 const shifted = take.bind(null, () => 1);
 function maker(start: number, keep: boolean): number {
   let count = start;

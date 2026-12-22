@@ -1,5 +1,6 @@
 // Math.PI, Number.MAX_VALUE and their like, read where they stand, off names for Math and Number, shadowed, written to, deleted, called; parseInt and parseFloat of what may be an integer.
-const show = v => (Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : typeof v === "bigint" ? v + "n" : String(v));
+const show = v =>
+  Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : typeof v === "bigint" ? v + "n" : String(v);
 const lines = [];
 const list = JSON.parse("[3, 1.5, -7, 0, 250, 1e21, 5e-7, -0.0000004, 2147483648, -2147483649]");
 function least(values) {
@@ -21,9 +22,37 @@ function isSafe(x) {
   return x <= Number.MAX_SAFE_INTEGER && x >= Number.MIN_SAFE_INTEGER;
 }
 lines.push(show(least(list)), show(turn(9)), show(turn(-1)), show(scale(list)), list.map(isSafe).join());
-lines.push([Math.E, Math.LN2, Math.LOG2E, Math.LOG10E, Math.SQRT1_2, Number.MIN_VALUE, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN, Infinity, -Infinity, NaN, undefined].map(show).join());
-const M = Math, { PI, E: e } = Math, N = [Number, { MAX_VALUE: 3 }];
-lines.push(show(M.PI), show(PI + e), show(N[0].MAX_VALUE), show(N[1].MAX_VALUE), show(Math["PI"]), show(Math?.PI), show((0, Math).PI));
+lines.push(
+  [
+    Math.E,
+    Math.LN2,
+    Math.LOG2E,
+    Math.LOG10E,
+    Math.SQRT1_2,
+    Number.MIN_VALUE,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.NaN,
+    Infinity,
+    -Infinity,
+    NaN,
+    undefined,
+  ]
+    .map(show)
+    .join(),
+);
+const M = Math,
+  { PI, E: e } = Math,
+  N = [Number, { MAX_VALUE: 3 }];
+lines.push(
+  show(M.PI),
+  show(PI + e),
+  show(N[0].MAX_VALUE),
+  show(N[1].MAX_VALUE),
+  show(Math["PI"]),
+  show(Math?.PI),
+  show((0, Math).PI),
+);
 function shadowed(Math, Number) {
   return Math.PI + Number.MAX_VALUE;
 }
@@ -65,7 +94,32 @@ switch (3.141592653589793) {
   default:
     lines.push("other");
 }
-const things = [3, "3", -0, 0, 1.5, "1.5", "0x1f", " 42px", NaN, Infinity, null, undefined, true, "", {}, [7], 2147483648, -2147483648, 1e21, 5e-7, 10n, { toString: () => "12" }, "-0", new Number(5)];
+const things = [
+  3,
+  "3",
+  -0,
+  0,
+  1.5,
+  "1.5",
+  "0x1f",
+  " 42px",
+  NaN,
+  Infinity,
+  null,
+  undefined,
+  true,
+  "",
+  {},
+  [7],
+  2147483648,
+  -2147483648,
+  1e21,
+  5e-7,
+  10n,
+  { toString: () => "12" },
+  "-0",
+  new Number(5),
+];
 function whole(x) {
   return parseInt(x);
 }
@@ -83,11 +137,21 @@ function field(o) {
 }
 for (let round = 0; round < 3; round++) {
   const t = [];
-  for (let i = 0; i < things.length; i++) t.push(show(whole(things[i])), show(decimal(things[i])), show(hex(things[i])), show(float(things[i])));
+  for (let i = 0; i < things.length; i++)
+    t.push(show(whole(things[i])), show(decimal(things[i])), show(hex(things[i])), show(float(things[i])));
   lines.push(t.join());
 }
-lines.push(show(field({ n: 4 })), show(field({ n: -0 })), show(field({ n: undefined })), show(field({})), show(field({ n: 5.7 })));
-lines.push(refused(() => whole(Symbol("s"))), refused(() => float(Object.create(null))));
+lines.push(
+  show(field({ n: 4 })),
+  show(field({ n: -0 })),
+  show(field({ n: undefined })),
+  show(field({})),
+  show(field({ n: 5.7 })),
+);
+lines.push(
+  refused(() => whole(Symbol("s"))),
+  refused(() => float(Object.create(null))),
+);
 let total = 0;
 for (let i = 0; i < 100; i++) total += whole(i) + decimal(i / 3) + parseInt(list[i % 10]);
 lines.push(show(total));

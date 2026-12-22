@@ -17,19 +17,40 @@ const outcomeOf = run => {
   }
 };
 
-console.log("a typed array", outcomeOf(() => answerOf(new WebAssembly.Module(original.slice()))));
-console.log("an ArrayBuffer", outcomeOf(() => answerOf(new WebAssembly.Module(original.slice().buffer))));
-console.log("a DataView", outcomeOf(() => answerOf(new WebAssembly.Module(new DataView(original.slice().buffer)))));
+console.log(
+  "a typed array",
+  outcomeOf(() => answerOf(new WebAssembly.Module(original.slice()))),
+);
+console.log(
+  "an ArrayBuffer",
+  outcomeOf(() => answerOf(new WebAssembly.Module(original.slice().buffer))),
+);
+console.log(
+  "a DataView",
+  outcomeOf(() => answerOf(new WebAssembly.Module(new DataView(original.slice().buffer)))),
+);
 
 const padded = new Uint8Array(original.length + 24);
 padded.set(original, 16);
-console.log("the middle of a buffer", outcomeOf(() => answerOf(new WebAssembly.Module(padded.subarray(16, 16 + original.length)))));
-console.log("one byte short", outcomeOf(() => answerOf(new WebAssembly.Module(padded.subarray(16, 15 + original.length)))));
-console.log("one byte more", outcomeOf(() => answerOf(new WebAssembly.Module(padded.subarray(16, 17 + original.length)))));
+console.log(
+  "the middle of a buffer",
+  outcomeOf(() => answerOf(new WebAssembly.Module(padded.subarray(16, 16 + original.length)))),
+);
+console.log(
+  "one byte short",
+  outcomeOf(() => answerOf(new WebAssembly.Module(padded.subarray(16, 15 + original.length)))),
+);
+console.log(
+  "one byte more",
+  outcomeOf(() => answerOf(new WebAssembly.Module(padded.subarray(16, 17 + original.length)))),
+);
 
 const shared = new Uint8Array(new SharedArrayBuffer(original.length));
 shared.set(original);
-console.log("shared bytes", outcomeOf(() => answerOf(new WebAssembly.Module(shared))));
+console.log(
+  "shared bytes",
+  outcomeOf(() => answerOf(new WebAssembly.Module(shared))),
+);
 
 {
   const bytes = original.slice();
@@ -39,7 +60,11 @@ console.log("shared bytes", outcomeOf(() => answerOf(new WebAssembly.Module(shar
       return Reflect.get(object, key, receiver);
     },
   });
-  console.log("cleared by new.target's prototype", outcomeOf(() => answerOf(Reflect.construct(WebAssembly.Module, [bytes], target))), bytes[0]);
+  console.log(
+    "cleared by new.target's prototype",
+    outcomeOf(() => answerOf(Reflect.construct(WebAssembly.Module, [bytes], target))),
+    bytes[0],
+  );
 }
 
 {
@@ -54,16 +79,30 @@ console.log("shared bytes", outcomeOf(() => answerOf(new WebAssembly.Module(shar
       return undefined;
     },
   };
-  console.log("cleared by the options' getters", outcomeOf(() => answerOf(new WebAssembly.Module(bytes, options))));
+  console.log(
+    "cleared by the options' getters",
+    outcomeOf(() => answerOf(new WebAssembly.Module(bytes, options))),
+  );
 }
 
 {
   const bytes = original.slice();
   const module = new WebAssembly.Module(bytes);
   bytes.fill(0);
-  console.log("cleared after the constructor", outcomeOf(() => answerOf(module)));
+  console.log(
+    "cleared after the constructor",
+    outcomeOf(() => answerOf(module)),
+  );
 }
 
 class Derived extends WebAssembly.Module {}
-console.log("a derived class", outcomeOf(() => answerOf(new Derived(original.slice()))), new Derived(original.slice()) instanceof Derived);
-console.log("no bytes", outcomeOf(() => new WebAssembly.Module()), outcomeOf(() => new WebAssembly.Module(new Uint8Array(0))));
+console.log(
+  "a derived class",
+  outcomeOf(() => answerOf(new Derived(original.slice()))),
+  new Derived(original.slice()) instanceof Derived,
+);
+console.log(
+  "no bytes",
+  outcomeOf(() => new WebAssembly.Module()),
+  outcomeOf(() => new WebAssembly.Module(new Uint8Array(0))),
+);

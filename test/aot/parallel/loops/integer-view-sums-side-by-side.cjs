@@ -46,11 +46,12 @@ function fill(view) {
 }
 function fractions(length) {
   const view = new Float64Array(length);
-  for (let index = 0; index < length; index++) view[index] = (next() % 2000 - 1000) / 64;
+  for (let index = 0; index < length; index++) view[index] = ((next() % 2000) - 1000) / 64;
   return view;
 }
 function show(y) {
-  let result = 7, nothing = 0;
+  let result = 7,
+    nothing = 0;
   for (let index = 0; index < y.length; index++) {
     const value = y[index];
     if (value !== value) nothing++;
@@ -59,8 +60,17 @@ function show(y) {
   return result + ":" + nothing;
 }
 const lines = [];
-for (const [length, taps, n] of [[60, 8, 8], [61, 9, 13], [40, 33, 20], [200, 16, 31], [9, 8, 9], [64, 70, 7]]) {
-  const output = new Float64Array(length), small = new Uint8ClampedArray(n), floats = new Float32Array(n);
+for (const [length, taps, n] of [
+  [60, 8, 8],
+  [61, 9, 13],
+  [40, 33, 20],
+  [200, 16, 31],
+  [9, 8, 9],
+  [64, 70, 7],
+]) {
+  const output = new Float64Array(length),
+    small = new Uint8ClampedArray(n),
+    floats = new Float32Array(n);
   bytes(fill(new Uint8Array(length)), fractions(taps), output, length, taps);
   lines.push(show(output));
   signedBytes(fill(new Int8Array(length)), fractions(taps), output, length + 2, taps);

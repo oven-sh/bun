@@ -7,6 +7,7 @@
 // Env of the executable: BUN_JSC_crashIfInterpreterIsUsed=1
 import path from "./module.wasm";
 
-const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()))).exports as any;
+const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer())))
+  .exports as any;
 for (const v of [0, 1, 2, 3, 5, 7, 40, 100, 1000]) console.log(v, e.all(v), e.sp());
 for (let round = 0; round < 3; round++) console.log("again", e.all(round), e.sp());

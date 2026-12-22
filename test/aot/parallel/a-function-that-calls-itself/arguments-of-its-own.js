@@ -5,7 +5,9 @@ function all(n) {
   if (arguments[0] < 1) return arguments.length;
   return arguments.length + all(n - 1, n);
 }
-function work(n) { return all(n); }
+function work(n) {
+  return all(n);
+}
 function model(n) {
   const held = { ["s" + far]: 1 };
   for (let i = 0; i < n; i++) held["s" + far] += 2;

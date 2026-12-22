@@ -64,12 +64,33 @@ const lists: Record<string, () => any> = {
   objects: () => [{ valueOf: () => 3 }, 2, 3, 4, 5],
   view: () => new Float64Array([0.5, 1, 2, 3, 4]),
   frozen: () => Object.freeze([1, 2, 3, 4, 5]),
-  "own method": () => Object.assign([1, 2, 3], { map: () => [0, 0, "own"], filter: () => "own", some: () => 1, reduce: () => 7, findIndex: () => 9 }),
+  "own method": () =>
+    Object.assign([1, 2, 3], {
+      map: () => [0, 0, "own"],
+      filter: () => "own",
+      some: () => 1,
+      reduce: () => 7,
+      findIndex: () => 9,
+    }),
   nothing: () => undefined,
 };
 const captures: any[] = JSON.parse('[1, 2.5, "t", null, -3]');
-const functions: Record<string, (a: any, b: any, n: any) => any> = { addsElement, addsCounter, keepsAbove, asksSome, sumsBeside, findsFirst };
-const word = (value: any): string => (Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? "'" + value : String(value));
+const functions: Record<string, (a: any, b: any, n: any) => any> = {
+  addsElement,
+  addsCounter,
+  keepsAbove,
+  asksSome,
+  sumsBeside,
+  findsFirst,
+};
+const word = (value: any): string =>
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? value + "n"
+      : typeof value === "string"
+        ? "'" + value
+        : String(value);
 for (let times = 0; times < 2; times++) {
   for (const kind of Object.keys(lists)) {
     for (const other of ["ints", "doubles", "mixed", "holes"]) {

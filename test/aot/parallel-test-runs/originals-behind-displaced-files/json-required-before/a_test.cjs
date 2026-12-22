@@ -1,7 +1,9 @@
 const { test, vi, mock, jest } = require("bun:test");
 const kept = [];
 const keep = async load => kept.push(await load());
-const actual = () => vi.importActual("./lib.json"), required = () => jest.requireActual("./lib.json"), imported = () => import("./lib.json");
+const actual = () => vi.importActual("./lib.json"),
+  required = () => jest.requireActual("./lib.json"),
+  imported = () => import("./lib.json");
 test("t", async () => {
   kept.push(require("./lib.json"));
   mock.module("./lib.json", () => ({ a: "mock", n: -1 }));

@@ -4,7 +4,7 @@ function grid(height, width, step) {
   const rows = [];
   for (let y = 0; y < height; y++) {
     const row = [];
-    for (let x = 0; x < width; x++) row.push((x * 7 + y * 5) % 11 + step);
+    for (let x = 0; x < width; x++) row.push(((x * 7 + y * 5) % 11) + step);
     rows.push(row);
   }
   return rows;

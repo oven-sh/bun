@@ -6,5 +6,9 @@ function step(hole, n, acc) {
   return step.apply(null, list);
 }
 let answer;
-try { answer = String(step(undefined, 1000000, 0)); } catch (error) { answer = error.constructor.name; }
+try {
+  answer = String(step(undefined, 1000000, 0));
+} catch (error) {
+  answer = error.constructor.name;
+}
 console.log(answer, last.length, 0 in last);

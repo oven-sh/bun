@@ -75,7 +75,9 @@ values.forEach((left, i) => {
   values.forEach((right, j) => {
     const a = point(left, i);
     const b = point(right, i);
-    line.push((Bun.deepEquals(a, b) ? 1 : 0) | (Bun.deepEquals(a, b, true) ? 2 : 0) | (isDeepStrictEqual(a, b) ? 4 : 0));
+    line.push(
+      (Bun.deepEquals(a, b) ? 1 : 0) | (Bun.deepEquals(a, b, true) ? 2 : 0) | (isDeepStrictEqual(a, b) ? 4 : 0),
+    );
   });
   say(`value ${i}`, line.join(""));
 });
@@ -98,7 +100,8 @@ function partly(withA, withB, withC) {
   if (withC) object.c = 3;
   return object;
 }
-for (let i = 0; i < 8; i++) for (let j = i; j < 8; j++) compare(`partly ${i} ${j}`, partly(i & 1, i & 2, i & 4), partly(j & 1, j & 2, j & 4));
+for (let i = 0; i < 8; i++)
+  for (let j = i; j < 8; j++) compare(`partly ${i} ${j}`, partly(i & 1, i & 2, i & 4), partly(j & 1, j & 2, j & 4));
 
 const removed = point(1, 2);
 delete removed.x;
@@ -230,5 +233,6 @@ compare("matcher and value", named("a", matcher), named("a", 1));
 
 // Many, in a loop.
 let equal = 0;
-for (let i = 0; i < 2000; i++) equal += Bun.deepEquals(point(i % 7, "s" + (i % 5)), point(i % 3, "s" + (i % 5))) ? 1 : 0;
+for (let i = 0; i < 2000; i++)
+  equal += Bun.deepEquals(point(i % 7, "s" + (i % 5)), point(i % 3, "s" + (i % 5))) ? 1 : 0;
 say("equal", equal);

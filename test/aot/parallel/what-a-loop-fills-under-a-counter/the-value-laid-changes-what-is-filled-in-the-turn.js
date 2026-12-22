@@ -35,7 +35,11 @@ fill([bytes], {
 });
 said.push(`${bytes.length} ${left.length} ${calls}`);
 const own = [1, 2, 3];
-said.push(fill([own], own).map(each => (each === own ? "own" : each)).join());
+said.push(
+  fill([own], own)
+    .map(each => (each === own ? "own" : each))
+    .join(),
+);
 const sparse = [];
 sparse[100000] = 1;
 said.push(`${fill([sparse], 2).length} ${sparse.slice(0, 7).join()}`);

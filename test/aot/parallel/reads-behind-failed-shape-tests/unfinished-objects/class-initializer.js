@@ -1,8 +1,28 @@
 const seen = [];
-function describe(x) { let s = "" + x.size; if (typeof x !== "number") s += "/" + x.size; return s; }
-class Box { size = 1; shown = (() => { seen.push(describe(this)); return 0; })(); lid = 1; constructor(v) {  } }
-class Other0 { constructor(v) { this.weight0 = v; } }
-class Other1 { constructor(v) { this.weight1 = v; } }
+function describe(x) {
+  let s = "" + x.size;
+  if (typeof x !== "number") s += "/" + x.size;
+  return s;
+}
+class Box {
+  size = 1;
+  shown = (() => {
+    seen.push(describe(this));
+    return 0;
+  })();
+  lid = 1;
+  constructor(v) {}
+}
+class Other0 {
+  constructor(v) {
+    this.weight0 = v;
+  }
+}
+class Other1 {
+  constructor(v) {
+    this.weight1 = v;
+  }
+}
 console.log(describe(new Box(1)));
 console.log(describe(new Other0(2)));
 console.log(describe(new Other1(3)));

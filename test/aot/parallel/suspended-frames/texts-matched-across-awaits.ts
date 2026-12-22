@@ -25,18 +25,33 @@ async function count(text: string, turns: number): Promise<number> {
 }
 async function words(text: string): Promise<string> {
   const found: string[] = [];
-  const letters = /[a-z]+/y, digits = /[0-9]+/y, others = /[^a-z0-9]+/y;
+  const letters = /[a-z]+/y,
+    digits = /[0-9]+/y,
+    others = /[^a-z0-9]+/y;
   let place = 0;
   while (place < text.length) {
     letters.lastIndex = place;
     const letter = letters.exec(text);
-    if (letter) { found.push(letter[0]!); place = letters.lastIndex; current = text; await store(); continue; }
+    if (letter) {
+      found.push(letter[0]!);
+      place = letters.lastIndex;
+      current = text;
+      await store();
+      continue;
+    }
     digits.lastIndex = place;
     const digit = digits.exec(text);
-    if (digit) { found.push(digit[0]!); place = digits.lastIndex; continue; }
+    if (digit) {
+      found.push(digit[0]!);
+      place = digits.lastIndex;
+      continue;
+    }
     others.lastIndex = place;
     const other = others.exec(text);
-    if (other) { place = others.lastIndex; await store(); }
+    if (other) {
+      place = others.lastIndex;
+      await store();
+    }
   }
   return found.join();
 }

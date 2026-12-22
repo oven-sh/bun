@@ -32,7 +32,9 @@ const texts = [
 ];
 for (let round = 0; round < 3; round++) {
   for (const text of texts) {
-    const answer = await add(new TextEncoder().encode(text).buffer as ArrayBuffer).catch((error: Error) => error.name + ": " + error.message);
+    const answer = await add(new TextEncoder().encode(text).buffer as ArrayBuffer).catch(
+      (error: Error) => error.name + ": " + error.message,
+    );
     if (round === 2) console.log(text, answer);
   }
 }

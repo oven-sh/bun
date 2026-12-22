@@ -1,5 +1,11 @@
 import { test, vi } from "bun:test";
-const ask = () => { try { return String(require("./kept").x); } catch (error: any) { return error.constructor.name; } };
+const ask = () => {
+  try {
+    return String(require("./kept").x);
+  } catch (error: any) {
+    return error.constructor.name;
+  }
+};
 test("an import() behind a require() that gave up", async () => {
   vi.doMock("./side", async () => ({ y: "mock side" }));
   vi.doMock("./kept", () => new Promise(() => {}));

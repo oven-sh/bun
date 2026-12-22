@@ -30,7 +30,12 @@ const all: Link[] = [];
 let last: Link | null = null;
 for (let i = 0; i < 24; i++) {
   const before: Link | null = pick(last, i);
-  const link: Link = new Link(i % 5 ? "n" + i : null, before, i % 4 ? (before ?? undefined) : undefined, i % 3 ? "l" + i : undefined);
+  const link: Link = new Link(
+    i % 5 ? "n" + i : null,
+    before,
+    i % 4 ? (before ?? undefined) : undefined,
+    i % 3 ? "l" + i : undefined,
+  );
   all.push(link);
   last = i % 7 === 6 ? null : link;
 }
@@ -42,5 +47,6 @@ for (let i = 0; i + 1 < all.length; i += 3) {
 }
 for (const link of all) console.log(show(link), "|", show(link.next), "|", show(link.other));
 let total = 0;
-for (let link: Link | null = all[all.length - 1]!; link !== null && total < 100; link = link.next) total += (link.name ?? "").length + 1;
+for (let link: Link | null = all[all.length - 1]!; link !== null && total < 100; link = link.next)
+  total += (link.name ?? "").length + 1;
 console.log(total);

@@ -1,9 +1,14 @@
 // No try: the break leaves both loops from the inner one, and the string is made on that edge.
 function spell(text) {
-  let i = 0, sum = 0, seen = "";
+  let i = 0,
+    sum = 0,
+    seen = "";
   outer: for (i = 0; i < text.length; i++) {
     seen += text[i];
-    for (let j = 0; j < 3; j++) { if (i === 2 && j === 1) break outer; sum += j * i; }
+    for (let j = 0; j < 3; j++) {
+      if (i === 2 && j === 1) break outer;
+      sum += j * i;
+    }
   }
   return [i, sum, seen].join("|");
 }

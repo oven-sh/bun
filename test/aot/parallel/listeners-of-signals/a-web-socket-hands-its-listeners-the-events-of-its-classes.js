@@ -18,7 +18,9 @@ socket.addEventListener("open", event => {
   said.push(`${event.constructor.name} ${event.type}`);
   socket.send("a");
 });
-socket.addEventListener("message", event => said.push(`${event.constructor.name} ${event.data} ${event instanceof MessageEvent}`));
+socket.addEventListener("message", event =>
+  said.push(`${event.constructor.name} ${event.data} ${event instanceof MessageEvent}`),
+);
 await new Promise(resolve =>
   socket.addEventListener("close", event => {
     said.push(`${event.constructor.name} ${event.code} ${event.reason} ${event.wasClean}`);

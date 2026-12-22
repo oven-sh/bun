@@ -57,10 +57,18 @@ export function generate(random: Random): string {
 
   for (let number = 0; number < uses; number++) {
     const kind = pick(kinds);
-    const holder = random.weighted([[6, "view"], [2, "data"], [2, "buffer"]] as const);
+    const holder = random.weighted([
+      [6, "view"],
+      [2, "data"],
+      [2, "buffer"],
+    ] as const);
     const element = holder === "view" ? kind : kinds[1];
     const size = element.size;
-    const memoryKind = random.weighted([[3, "fixed"], [5, "resizable"], [1, "shared"]] as const);
+    const memoryKind = random.weighted([
+      [3, "fixed"],
+      [5, "resizable"],
+      [1, "shared"],
+    ] as const);
     const bytes = pick([64, 64, 128, 256, 1024, 4096 + 64]);
     const most = bytes * pick([1, 2, 4]);
     const count = bytes / size;
@@ -70,11 +78,20 @@ export function generate(random: Random): string {
     const one = element.isBig ? "1n" : "1";
     const zero = element.isBig ? "0n" : "0";
     const number_ = (value: number) => (element.isBig ? value + "n" : String(value));
-    const type = holder === "view" ? (random.chance(0.8) ? kind.name : "any") : holder === "data" ? "DataView" : "Buffer";
+    const type =
+      holder === "view" ? (random.chance(0.8) ? kind.name : "any") : holder === "data" ? "DataView" : "Buffer";
 
     const make =
-      memoryKind === "fixed" ? `new ArrayBuffer(${bytes})` : memoryKind === "resizable" ? `new (ArrayBuffer as any)(${bytes}, { maxByteLength: ${most} })` : `new (SharedArrayBuffer as any)(${bytes}, { maxByteLength: ${most} })`;
-    const bounds = tracksLength ? (offset ? `, ${offset}` : "") : `, ${offset}, ${holder === "view" ? windowLength : bytes - offset}`;
+      memoryKind === "fixed"
+        ? `new ArrayBuffer(${bytes})`
+        : memoryKind === "resizable"
+          ? `new (ArrayBuffer as any)(${bytes}, { maxByteLength: ${most} })`
+          : `new (SharedArrayBuffer as any)(${bytes}, { maxByteLength: ${most} })`;
+    const bounds = tracksLength
+      ? offset
+        ? `, ${offset}`
+        : ""
+      : `, ${offset}, ${holder === "view" ? windowLength : bytes - offset}`;
     const window =
       holder === "view"
         ? random.chance(0.2)
@@ -107,9 +124,11 @@ export function generate(random: Random): string {
     const evilText = (result: string) => `({ toString() { ${direct}; return ${result}; } } as any)`;
     const evilIndex = evil(pick(["0", "1", "2", String(Math.max(0, windowLength - 1)), String(windowLength), "-1"]));
     const evilValue = evil(number_(7));
-    const value = (index: string) => (element.isBig ? `BigInt(${index}) + 3n` : pick([`${index} + 3`, `${index} * 1.5`, `-${index}`, "255", "0.5"]));
+    const value = (index: string) =>
+      element.isBig ? `BigInt(${index}) + 3n` : pick([`${index} + 3`, `${index} * 1.5`, `-${index}`, "255", "0.5"]);
     const bound = pick(["view.length", "view.length", "length", "length", String(windowLength), `${windowLength} + 2`]);
-    const loop = (body: string, result = "sum") => `const length = view.length;\n  let sum = ${zero};\n  for (let i = 0; i < ${bound}; i++) {\n    ${body}\n  }\n  return [${result}, length];`;
+    const loop = (body: string, result = "sum") =>
+      `const length = view.length;\n  let sum = ${zero};\n  for (let i = 0; i < ${bound}; i++) {\n    ${body}\n  }\n  return [${result}, length];`;
     const any = "(view as any)";
 
     // prettier-ignore
@@ -160,7 +179,18 @@ export function generate(random: Random): string {
       ...(element.isInteger ? [`return Atomics.add(view as any, ${evilIndex}, ${one} as never);`, `return Atomics.store(view as any, 0, ${evilValue});`, `return Atomics.compareExchange(view as any, 0, ${evilValue}, ${one} as never);`, loop(`${strike};\n    sum += Atomics.load(view as any, i) as never;`)] : []),
       ...(size === 1 ? [`${strike};\n  return new TextDecoder().decode(view as any).length;`, `const result = new TextEncoder().encodeInto("some text that is written", view as any);\n  ${strike};\n  return [result.written, view[0]];`] : []),
     ];
-    const getter = pick(["getInt8", "getUint8", "getInt16", "getUint16", "getInt32", "getUint32", "getFloat32", "getFloat64", "getBigInt64", "getBigUint64"]);
+    const getter = pick([
+      "getInt8",
+      "getUint8",
+      "getInt16",
+      "getUint16",
+      "getInt32",
+      "getUint32",
+      "getFloat32",
+      "getFloat64",
+      "getBigInt64",
+      "getBigUint64",
+    ]);
     const setter = "s" + getter.slice(1);
     const stored = getter.includes("Big") ? "7n" : "7";
     // prettier-ignore
@@ -185,13 +215,20 @@ export function generate(random: Random): string {
     ];
     const drawn = pick(holder === "view" ? viewUses : holder === "data" ? dataUses : bufferUses);
     // An await can only be in the function's own body.
-    const use = strike.startsWith("await") && /=> \{|get \w+\(\)|static get/.test(drawn) ? drawn.replaceAll(strike, direct) : drawn;
+    const use =
+      strike.startsWith("await") && /=> \{|get \w+\(\)|static get/.test(drawn)
+        ? drawn.replaceAll(strike, direct)
+        : drawn;
     const rounds = pick(bytes > 256 ? [3, 3, 5] : [3, 3, 5, 40, 300]);
     const struck = random.between(1, rounds - 2);
     const after =
-      holder === "data" ? "[lengthOf(view), memory.byteLength]" : `[view.length, view.byteLength, view.byteOffset, view[0], view[${Math.max(0, windowLength - 1)}], memory.byteLength${memoryKind === "fixed" ? ", (memory as any).detached" : ""}]`;
+      holder === "data"
+        ? "[lengthOf(view), memory.byteLength]"
+        : `[view.length, view.byteLength, view.byteOffset, view[0], view[${Math.max(0, windowLength - 1)}], memory.byteLength${memoryKind === "fixed" ? ", (memory as any).detached" : ""}]`;
 
-    notes.push(`${strike === direct ? "" : strike.replace(/\s+/g, " ").slice(0, 40) + ": "}${type === "any" ? kind.name + " as any" : holder === "view" ? kind.name : type} ${memoryKind}${tracksLength ? " tracking" : ""} ${damage.replace(/moved = |memory\./g, "")} at ${at}`);
+    notes.push(
+      `${strike === direct ? "" : strike.replace(/\s+/g, " ").slice(0, 40) + ": "}${type === "any" ? kind.name + " as any" : holder === "view" ? kind.name : type} ${memoryKind}${tracksLength ? " tracking" : ""} ${damage.replace(/moved = |memory\./g, "")} at ${at}`,
+    );
     text.push(`function strike${number}(memory: any): void {
   if (--countdown !== 0) return;
   ${damage};

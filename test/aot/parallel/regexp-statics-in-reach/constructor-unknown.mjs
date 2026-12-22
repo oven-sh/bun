@@ -16,6 +16,30 @@ function work(list) {
   return t;
 }
 console.log(work(subjects));
-const names = unseen(["$1", "$2", "input", "$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "multiline"]);
+const names = unseen([
+  "$1",
+  "$2",
+  "input",
+  "$_",
+  "lastMatch",
+  "$&",
+  "lastParen",
+  "$+",
+  "leftContext",
+  "$`",
+  "rightContext",
+  "$'",
+  "multiline",
+]);
 const get = n => unseen(HELD).constructor[n];
-console.log(JSON.stringify(names.map(n => { try { return String(get(n)); } catch (e) { return e.constructor.name; } })));
+console.log(
+  JSON.stringify(
+    names.map(n => {
+      try {
+        return String(get(n));
+      } catch (e) {
+        return e.constructor.name;
+      }
+    }),
+  ),
+);

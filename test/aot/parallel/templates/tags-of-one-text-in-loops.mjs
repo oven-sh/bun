@@ -31,7 +31,8 @@ function both() {
   return [identity`same`, identity`same`];
 }
 
-let equal = 0, unequal = 0;
+let equal = 0,
+  unequal = 0;
 for (let i = 0; i < 4; i++) {
   if (one() === one()) equal++;
   if (one() === other()) unequal++;

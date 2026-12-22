@@ -1,6 +1,8 @@
 import { nextTurns } from "../host.ts";
 let kept: unknown;
-const chunks: Uint8Array[] = ["<div class=\"", "row", "\">", "Product 17", "</div>", "<span>", "1,299.00", "</span>"].map(text => new TextEncoder().encode(text));
+const chunks: Uint8Array[] = ['<div class="', "row", '">', "Product 17", "</div>", "<span>", "1,299.00", "</span>"].map(
+  text => new TextEncoder().encode(text),
+);
 const view = new Uint8Array(4096);
 function bench(n: number): number {
   let written = 0;

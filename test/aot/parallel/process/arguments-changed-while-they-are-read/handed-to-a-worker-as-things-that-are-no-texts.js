@@ -16,5 +16,15 @@ if (Bun.isMainThread) {
   await run({ argv: [] });
   await run({ argv: ["--added"], execArgv: ["--smol"] });
 } else {
-  postMessage([kinds(process.argv), process.argv.length, process.argv.includes("--added"), process.argv.includes("1"), Array.isArray(process.execArgv), process.execArgv.length, process.execArgv.includes("--smol")].join(" | "));
+  postMessage(
+    [
+      kinds(process.argv),
+      process.argv.length,
+      process.argv.includes("--added"),
+      process.argv.includes("1"),
+      Array.isArray(process.execArgv),
+      process.execArgv.length,
+      process.execArgv.includes("--smol"),
+    ].join(" | "),
+  );
 }

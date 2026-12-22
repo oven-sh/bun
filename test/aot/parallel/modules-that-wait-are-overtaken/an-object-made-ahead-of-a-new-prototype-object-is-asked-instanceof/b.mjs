@@ -1,1 +1,2 @@
-import "./a.mjs"; export const b = 1;
+import "./a.mjs";
+export const b = 1;

@@ -1,15 +1,31 @@
 // Beside a definition of the value that a built-in function inherits, everything that could change what the name means is refused as ever.
 const log = console.log;
 const attempt = (what, run) => {
-  try { log(what, run()); } catch (error) { log(what, error.name, error.message.split(" (")[0]); }
+  try {
+    log(what, run());
+  } catch (error) {
+    log(what, error.name, error.message.split(" (")[0]);
+  }
 };
-const same = f => f.call === Function.prototype.call && f.apply === Function.prototype.apply && f.bind === Function.prototype.bind;
-const other = function () { return 1; };
+const same = f =>
+  f.call === Function.prototype.call && f.apply === Function.prototype.apply && f.bind === Function.prototype.bind;
+const other = function () {
+  return 1;
+};
 // The body of a class is strict.
 class Strict {
-  static assign(f, value) { f.call = value; return "assigned"; }
+  static assign(f, value) {
+    f.call = value;
+    return "assigned";
+  }
 }
-const kinds = { native: Math.max, library: Array.from, constructor: WeakSet, locked: Array, module: require("path").join };
+const kinds = {
+  native: Math.max,
+  library: Array.from,
+  constructor: WeakSet,
+  locked: Array,
+  module: require("path").join,
+};
 for (const name of Object.keys(kinds)) {
   const f = kinds[name];
   attempt(name + " another value", () => Object.defineProperty(f, "call", { value: other }));
@@ -20,32 +36,59 @@ for (const name of Object.keys(kinds)) {
   attempt(name + " an accessor", () => Object.defineProperty(f, "call", { get: () => Function.prototype.call }));
   attempt(name + " an accessor without a getter", () => Object.defineProperties(f, { apply: { set() {} } }));
   attempt(name + " Reflect, another value", () => Reflect.defineProperty(f, "bind", { value: other }));
-  attempt(name + " an assignment", () => { f.call = other; });
+  attempt(name + " an assignment", () => {
+    f.call = other;
+  });
   attempt(name + " an assignment of the same", () => Strict.assign(f, Function.prototype.call));
   log(name, Object.prototype.hasOwnProperty.call(f, "call"), same(f));
 }
 // With every attribute, so that plain would take another value behind it.
 for (const name of Object.keys(kinds)) {
   const f = kinds[name];
-  attempt(name + " defined", () => Object.defineProperty(f, "call", { value: f.call, writable: true, enumerable: true, configurable: true }) === f && JSON.stringify(Object.keys(f)));
+  attempt(
+    name + " defined",
+    () =>
+      Object.defineProperty(f, "call", { value: f.call, writable: true, enumerable: true, configurable: true }) === f &&
+      JSON.stringify(Object.keys(f)),
+  );
   attempt(name + " another value", () => Object.defineProperty(f, "call", { value: other }));
   attempt(name + " an accessor", () => Object.defineProperty(f, "call", { get: () => other }));
   attempt(name + " Reflect, another value", () => Reflect.defineProperty(f, "call", { value: other }));
-  attempt(name + " an assignment", () => { f.call = other; });
+  attempt(name + " an assignment", () => {
+    f.call = other;
+  });
   attempt(name + " a strict assignment", () => Strict.assign(f, other));
   attempt(name + " Reflect, an assignment", () => Reflect.set(f, "call", other));
   attempt(name + " a deletion", () => delete f.call);
-  attempt(name + " another inherited value", () => Object.defineProperty(f, "call", { value: f.apply, configurable: false }));
+  attempt(name + " another inherited value", () =>
+    Object.defineProperty(f, "call", { value: f.apply, configurable: false }),
+  );
   log(name, same(f));
   attempt(name + " Object.setPrototypeOf", () => Object.setPrototypeOf(f, {}) === f);
 }
 // What is no function, and what stands above functions.
-attempt("a prototype", () => Object.defineProperty(Function.prototype, "hasOwnProperty", { value: Function.prototype.hasOwnProperty }) === Function.prototype);
-attempt("a prototype of arrays", () => Object.defineProperty(Array.prototype, "hasOwnProperty", { value: Array.prototype.hasOwnProperty }) === Array.prototype);
-attempt("Object.prototype", () => Object.defineProperty(Object.prototype, "call", { value: undefined }) === Object.prototype);
+attempt(
+  "a prototype",
+  () =>
+    Object.defineProperty(Function.prototype, "hasOwnProperty", { value: Function.prototype.hasOwnProperty }) ===
+    Function.prototype,
+);
+attempt(
+  "a prototype of arrays",
+  () =>
+    Object.defineProperty(Array.prototype, "hasOwnProperty", { value: Array.prototype.hasOwnProperty }) ===
+    Array.prototype,
+);
+attempt(
+  "Object.prototype",
+  () => Object.defineProperty(Object.prototype, "call", { value: undefined }) === Object.prototype,
+);
 // A class that stands below it was there first.
 class List extends Set {}
-attempt("a constructor below which a class stands", () => Object.defineProperty(Set, "call", { value: Set.call }) === Set);
+attempt(
+  "a constructor below which a class stands",
+  () => Object.defineProperty(Set, "call", { value: Set.call }) === Set,
+);
 List.call = other;
 log(List.call === other, same(Set));
 /* Output:

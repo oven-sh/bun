@@ -1,7 +1,15 @@
 // `Held` is what the checker says of the head. The second value that is stepped to lets go in a way of its own.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -28,11 +36,23 @@ function taken<T>(value: unknown): T {
 }
 class Held {
   name = "held";
-  [Symbol.dispose]() { console.log("let go of", this.name); }
+  [Symbol.dispose]() {
+    console.log("let go of", this.name);
+  }
 }
 function use(): unknown {
   let text = "";
-  for (using held of taken<Held[]>([new Held(), { name: 7, [Symbol.dispose]() { console.log("its own way out"); } }, new Held()])) text += show(held.name) + " ";
+  for (using held of taken<Held[]>([
+    new Held(),
+    {
+      name: 7,
+      [Symbol.dispose]() {
+        console.log("its own way out");
+      },
+    },
+    new Held(),
+  ]))
+    text += show(held.name) + " ";
   return text;
 }
 function useNothing(): unknown {

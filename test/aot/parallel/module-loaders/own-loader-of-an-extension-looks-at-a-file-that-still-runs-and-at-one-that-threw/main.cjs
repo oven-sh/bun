@@ -8,7 +8,14 @@ globalThis.folderOfLateFiles = folder;
 const seen = [];
 require.extensions[".json"] = function load(made) {
   seen.push(made.parent);
-  made.exports = path.basename(made.parent.id) + " " + made.parent.loaded + " " + typeof made.parent.exports + " " + Object.keys(made.parent.exports ?? {}).join("+");
+  made.exports =
+    path.basename(made.parent.id) +
+    " " +
+    made.parent.loaded +
+    " " +
+    typeof made.parent.exports +
+    " " +
+    Object.keys(made.parent.exports ?? {}).join("+");
 };
 const runs = require("./still-runs.cjs");
 console.log(runs.answer, "|", Object.keys(seen[0].exports).join("+"), seen[0].exports === runs, seen[0].loaded);

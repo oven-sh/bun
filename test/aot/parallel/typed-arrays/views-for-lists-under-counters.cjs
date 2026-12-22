@@ -15,7 +15,12 @@ class Counted {
 function run(lists, target) {
   return new Counted(lists[0], target).count + ":" + Array.from(target).join();
 }
-const makers = [() => JSON.parse("[6,5,4,3,2,1,9,8,7]"), () => new Float64Array([6, 5, 4, 3, 2, 1, 9]), () => new Int32Array([1, 2, 3, 4, 5, 6]), () => [1, , 3, "x", 5, 6]];
+const makers = [
+  () => JSON.parse("[6,5,4,3,2,1,9,8,7]"),
+  () => new Float64Array([6, 5, 4, 3, 2, 1, 9]),
+  () => new Int32Array([1, 2, 3, 4, 5, 6]),
+  () => [1, , 3, "x", 5, 6],
+];
 for (const source of makers) {
   for (const target of makers) console.log(run([source()], target()));
 }

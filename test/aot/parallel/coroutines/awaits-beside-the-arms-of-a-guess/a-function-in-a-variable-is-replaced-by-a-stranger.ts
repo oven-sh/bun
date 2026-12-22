@@ -1,8 +1,17 @@
-async function real(x: unknown) { await null; return "real " + x; }
+async function real(x: unknown) {
+  await null;
+  return "real " + x;
+}
 let current: (x: unknown) => unknown = real;
-function install(next: (x: unknown) => unknown) { current = next; }
-function missed(x: unknown) { return "missed " + x; }
-function ask(x: unknown) { return current(x); }
+function install(next: (x: unknown) => unknown) {
+  current = next;
+}
+function missed(x: unknown) {
+  return "missed " + x;
+}
+function ask(x: unknown) {
+  return current(x);
+}
 async function byChoice(hit: boolean, x: unknown) {
   const got = await (hit ? current(x) : missed(x));
   return typeof got + " " + String(got);

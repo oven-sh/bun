@@ -41,10 +41,10 @@ pp.parse = function () {
   }
   return `${sum} ${this.pos} ${this.words} ${this.escapes}`;
 };
-globalThis.parse = (parser) => parser.parse();
+globalThis.parse = parser => parser.parse();
 
 const Extended = Parser.extend(
-  (Base) =>
+  Base =>
     class extends Base {
       escape() {
         super.escape();
@@ -54,7 +54,23 @@ const Extended = Parser.extend(
 );
 
 const text = "alpha beta \\u gamma  delta\\ " + "café ".repeat(3) + "中😀 end";
-const positions = [0, 1, 3.0, 0.5, -1, -0, NaN, "2", undefined, null, new Float64Array([4])[0], JSON.parse("5.0"), 1e10, 4294967296, Math.sqrt(9)];
+const positions = [
+  0,
+  1,
+  3.0,
+  0.5,
+  -1,
+  -0,
+  NaN,
+  "2",
+  undefined,
+  null,
+  new Float64Array([4])[0],
+  JSON.parse("5.0"),
+  1e10,
+  4294967296,
+  Math.sqrt(9),
+];
 for (let i = 0; i < 300; i++) {
   const position = positions[i % positions.length];
   const parser = new (i % 4 === 3 ? Extended : globalThis.Parser)(text, position);

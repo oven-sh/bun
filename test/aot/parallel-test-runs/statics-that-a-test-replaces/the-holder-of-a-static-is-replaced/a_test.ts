@@ -20,7 +20,9 @@ test("under a name that nobody can read", () => {
 test("a constructor is replaced", () => {
   roads.tell("as built:", () => app.tables(2));
   const original = roads.everything.Map;
-  roads.everything.Map = class { size = "fake"; };
+  roads.everything.Map = class {
+    size = "fake";
+  };
   roads.tell("replaced:", () => app.tables(2));
   roads.everything.Map = original;
   roads.tell("put back:", () => app.tables(2));

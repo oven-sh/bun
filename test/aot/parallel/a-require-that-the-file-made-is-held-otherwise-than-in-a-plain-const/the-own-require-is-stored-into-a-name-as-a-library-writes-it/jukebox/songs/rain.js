@@ -1,1 +1,2 @@
-"use strict"; require("../index.js").lay("rain", "drip drop");
+"use strict";
+require("../index.js").lay("rain", "drip drop");

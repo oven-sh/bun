@@ -72,18 +72,41 @@ const attempt = (make: () => unknown) => {
 };
 for (let turn = 0; turn < 3; turn++) {
   all.length = 0;
-  console.log(attempt(() => new User(1, "ann")), all[0].name, Object.keys(all[0]).join());
-  console.log(attempt(() => new Account(1, "ann")), all[1].name, Object.keys(all[1]).join());
+  console.log(
+    attempt(() => new User(1, "ann")),
+    all[0].name,
+    Object.keys(all[0]).join(),
+  );
+  console.log(
+    attempt(() => new Account(1, "ann")),
+    all[1].name,
+    Object.keys(all[1]).join(),
+  );
   const job = new Job(3, 4);
   Object.defineProperty(job, "b", { value: 9, writable: false, configurable: false });
   pool.push(job);
-  console.log(attempt(() => new Job(5, 6)), job.a, job.a + 1, job.b);
+  console.log(
+    attempt(() => new Job(5, 6)),
+    job.a,
+    job.a + 1,
+    job.b,
+  );
   const gone = new Gone(3, 4);
   delete (gone as any).b;
   Object.preventExtensions(gone);
   pool.push(gone);
-  console.log(attempt(() => new Gone(5, 6)), gone.a, gone.b, Object.keys(gone).join());
+  console.log(
+    attempt(() => new Gone(5, 6)),
+    gone.a,
+    gone.b,
+    Object.keys(gone).join(),
+  );
   const free = new Free(1, 2, "first");
   pool.push(free);
-  console.log(attempt(() => new Free(3, 4, "second")), free.a + free.b, free.c, Object.keys(free).join());
+  console.log(
+    attempt(() => new Free(3, 4, "second")),
+    free.a + free.b,
+    free.c,
+    Object.keys(free).join(),
+  );
 }

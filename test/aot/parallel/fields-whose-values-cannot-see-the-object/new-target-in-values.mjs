@@ -17,6 +17,18 @@ class Heir extends Arrow {
   }
 }
 for (let i = 0; i < 3; i++) {
-  const it = new Arrow(i), heir = new Heir(i);
-  console.log(it.inherited(), it.target(), it.now, it.list.length, it.list[0], it.x.join(), heir.target(), heir.own, heir.x.join(), heir.y);
+  const it = new Arrow(i),
+    heir = new Heir(i);
+  console.log(
+    it.inherited(),
+    it.target(),
+    it.now,
+    it.list.length,
+    it.list[0],
+    it.x.join(),
+    heir.target(),
+    heir.own,
+    heir.x.join(),
+    heir.y,
+  );
 }

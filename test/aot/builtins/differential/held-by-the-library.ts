@@ -36,7 +36,11 @@ function sourceOf(className: string, createStream: () => ReadableStream | Promis
 }
 
 async function createStreamOfResponse(): Promise<ReadableStream> {
-  const server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ type: "direct", pull: controller => void controller.write("text") } as any)) });
+  const server = Bun.serve({
+    port: 0,
+    fetch: () =>
+      new Response(new ReadableStream({ type: "direct", pull: controller => void controller.write("text") } as any)),
+  });
   try {
     return (await fetch(`http://localhost:${server.port}/`)).body!;
   } finally {
@@ -46,9 +50,35 @@ async function createStreamOfResponse(): Promise<ReadableStream> {
 
 // It stays in the handshake with a listener that says nothing.
 const openPostgresConnection: Open = realm => {
-  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: noop, open: noop, close: noop, error: noop } });
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { data: noop, open: noop, close: noop, error: noop },
+  });
   const { createConnection } = bindingOf(realm, "native:Bindgen:postgres.bind.ts:binding");
-  const connection = createConnection("127.0.0.1", listener.port, "user", "password", "database", 0, null, "", "", noop, noop, 0, 0, 0, false, false, undefined, false, 0, undefined, "");
+  const connection = createConnection(
+    "127.0.0.1",
+    listener.port,
+    "user",
+    "password",
+    "database",
+    0,
+    null,
+    "",
+    "",
+    noop,
+    noop,
+    0,
+    0,
+    0,
+    false,
+    false,
+    undefined,
+    false,
+    0,
+    undefined,
+    "",
+  );
   return {
     value: connection,
     close() {
@@ -59,9 +89,34 @@ const openPostgresConnection: Open = realm => {
 };
 
 const openMySQLConnection: Open = realm => {
-  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: noop, open: noop, close: noop, error: noop } });
+  const listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: { data: noop, open: noop, close: noop, error: noop },
+  });
   const { createConnection } = bindingOf(realm, "native:Bindgen:mysql.bind.ts:binding");
-  const connection = createConnection("127.0.0.1", listener.port, "user", "password", "database", 0, null, "", "", noop, noop, 0, 0, 0, false, false, undefined, false, 0, undefined);
+  const connection = createConnection(
+    "127.0.0.1",
+    listener.port,
+    "user",
+    "password",
+    "database",
+    0,
+    null,
+    "",
+    "",
+    noop,
+    noop,
+    0,
+    0,
+    0,
+    false,
+    false,
+    undefined,
+    false,
+    0,
+    undefined,
+  );
   return {
     value: connection,
     close() {
@@ -88,7 +143,10 @@ const openCallbackOfFFI: Open = realm => {
 
 // The function pointer is never called.
 const openLibraryOfFFI: Open = realm => {
-  const value = bindingOf(realm, "native:Bindgen:ffi.bind.ts:linkLibrary")({ never: { ptr: 8, args: [], returns: "void" } });
+  const value = bindingOf(
+    realm,
+    "native:Bindgen:ffi.bind.ts:linkLibrary",
+  )({ never: { ptr: 8, args: [], returns: "void" } });
   return { value, close: () => value.close() };
 };
 

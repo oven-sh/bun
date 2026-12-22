@@ -7,5 +7,6 @@ test("t", async () => {
   console.log("SAID first", look());
   vi.doMock("pack/lib.mjs", () => ({ kept: 30 }));
   console.log("SAID vi", look());
-  vi.doUnmock("pack/lib.mjs"); console.log("SAID ended", look());
+  vi.doUnmock("pack/lib.mjs");
+  console.log("SAID ended", look());
 });

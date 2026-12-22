@@ -75,11 +75,31 @@ function attempt(what: string, run: () => unknown): void {
 
 let lengths = 0;
 for (let round = 0; round < 2000; round++) {
-  lengths += pricesOfEven(sales).length + largeAmongPriced(sales).length + namesOfOwners(sales).length + checkedThenHalved(sales).length + totalOfOwners(sales) + insideTry(sales).length;
+  lengths +=
+    pricesOfEven(sales).length +
+    largeAmongPriced(sales).length +
+    namesOfOwners(sales).length +
+    checkedThenHalved(sales).length +
+    totalOfOwners(sales) +
+    insideTry(sales).length;
 }
 console.log(lengths);
-attempt("every element is there", () => [pricesOfEven(sales), largeAmongPriced(sales), namesOfOwners(sales), checkedThenHalved(sales), totalOfOwners(sales), insideTry(sales)]);
-attempt("no element", () => [pricesOfEven([]), largeAmongPriced([]), namesOfOwners([]), checkedThenHalved([]), totalOfOwners([]), insideTry([])]);
+attempt("every element is there", () => [
+  pricesOfEven(sales),
+  largeAmongPriced(sales),
+  namesOfOwners(sales),
+  checkedThenHalved(sales),
+  totalOfOwners(sales),
+  insideTry(sales),
+]);
+attempt("no element", () => [
+  pricesOfEven([]),
+  largeAmongPriced([]),
+  namesOfOwners([]),
+  checkedThenHalved([]),
+  totalOfOwners([]),
+  insideTry([]),
+]);
 
 const nothing = null as unknown as Sale;
 const absent = undefined as unknown as Sale;
@@ -107,7 +127,14 @@ attempt("no owner, inside try", () => insideTry([sales[2]!, ownerless]));
 const withHoles: Sale[] = new Array<Sale>(6);
 withHoles[1] = sales[4]!;
 withHoles[4] = sales[6]!;
-attempt("holes", () => [pricesOfEven(withHoles), Object.keys(largeAmongPriced(withHoles)), namesOfOwners(withHoles), Object.keys(checkedThenHalved(withHoles)), totalOfOwners(withHoles), insideTry(withHoles)]);
+attempt("holes", () => [
+  pricesOfEven(withHoles),
+  Object.keys(largeAmongPriced(withHoles)),
+  namesOfOwners(withHoles),
+  Object.keys(checkedThenHalved(withHoles)),
+  totalOfOwners(withHoles),
+  insideTry(withHoles),
+]);
 withHoles[5] = nothing;
 withHoles[0] = ownerless;
 attempt("holes, no owner first, null last", () => namesOfOwners(withHoles));

@@ -5,7 +5,15 @@ process.on("unhandledRejection", (reason, promise) => {
   promise.then = resolve => resolve("by the listener");
 });
 try {
-  console.log(await new Response(new ReadableStream({ start(controller) { controller.error(new Error("made up")); } })).text());
+  console.log(
+    await new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.error(new Error("made up"));
+        },
+      }),
+    ).text(),
+  );
 } catch (error) {
   console.log(`caught ${error.message}`);
 }

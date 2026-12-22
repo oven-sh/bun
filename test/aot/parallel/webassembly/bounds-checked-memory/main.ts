@@ -23,12 +23,25 @@ function outcomeOf(run: () => unknown): string {
 }
 
 const module = new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()));
-const fast = new WebAssembly.Instance(module, { env: { memory: new WebAssembly.Memory({ initial: 1 }) } }).exports as any;
-const empty = new WebAssembly.Instance(module, { env: { memory: new WebAssembly.Memory({ initial: 0, maximum: 0 }) } }).exports as any;
+const fast = new WebAssembly.Instance(module, { env: { memory: new WebAssembly.Memory({ initial: 1 }) } })
+  .exports as any;
+const empty = new WebAssembly.Instance(module, { env: { memory: new WebAssembly.Memory({ initial: 0, maximum: 0 }) } })
+  .exports as any;
 console.log("pages", fast.pages(), empty.pages());
 console.log("twice", fast.twice(21), empty.twice(21));
-console.log("poke", fast.poke(8, 5), outcomeOf(() => empty.poke(8, 5)), outcomeOf(() => empty.poke(0, 5)), outcomeOf(() => empty.peek(0)));
-console.log("afterwards", fast.peek(8), fast.poke(65532, 1), outcomeOf(() => fast.poke(65533, 1)));
+console.log(
+  "poke",
+  fast.poke(8, 5),
+  outcomeOf(() => empty.poke(8, 5)),
+  outcomeOf(() => empty.poke(0, 5)),
+  outcomeOf(() => empty.peek(0)),
+);
+console.log(
+  "afterwards",
+  fast.peek(8),
+  fast.poke(65532, 1),
+  outcomeOf(() => fast.poke(65533, 1)),
+);
 let sum = 0;
 for (let i = 0; i < 100000; i++) sum = (sum + fast.twice(i) + empty.twice(i) + fast.poke((i & 1023) * 4, i)) | 0;
 console.log("many", sum);

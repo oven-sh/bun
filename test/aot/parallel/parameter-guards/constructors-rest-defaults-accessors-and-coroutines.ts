@@ -41,7 +41,15 @@ function defaults(a: number = 1, b: string = "b" + a, c: number = a * 2) {
   return a * 3 + "|" + b + b.length + "|" + c * 2;
 }
 function counts(a: number, b: number) {
-  return arguments.length + "|" + a * 2 + "|" + (b === undefined ? "none" : b * 2) + "|" + Array.prototype.join.call(arguments, "+");
+  return (
+    arguments.length +
+    "|" +
+    a * 2 +
+    "|" +
+    (b === undefined ? "none" : b * 2) +
+    "|" +
+    Array.prototype.join.call(arguments, "+")
+  );
 }
 async function later(n: number, s: string) {
   const first = n * 2;
@@ -64,17 +72,59 @@ show("new right again", () => JSON.stringify(new Size(3, "t")));
 show("called", () => (Size as any)(1, "x"));
 show("derived right", () => JSON.stringify(new Wide(1, 2)));
 show("derived wrong", () => JSON.stringify(new Wide(any("1"), any("2"))));
-show("reflect construct", () => JSON.stringify(Reflect.construct(Size, [4, "r"], Wide)) + (Reflect.construct(Size, [4, "r"], Wide) instanceof Wide));
+show(
+  "reflect construct",
+  () =>
+    JSON.stringify(Reflect.construct(Size, [4, "r"], Wide)) + (Reflect.construct(Size, [4, "r"], Wide) instanceof Wide),
+);
 show("legacy new", () => JSON.stringify(new (Legacy as any)(1, "l")));
 show("legacy new wrong", () => JSON.stringify(new (Legacy as any)("1", 5)));
-show("legacy call", () => { const target: any = {}; Legacy.call(target, 2, "m"); return JSON.stringify(target); });
+show("legacy call", () => {
+  const target: any = {};
+  Legacy.call(target, 2, "m");
+  return JSON.stringify(target);
+});
 show("legacy call on a number", () => Legacy.call(5, 2, "m"));
 show("legacy call on undefined", () => Legacy.call(undefined, 2, "m"));
-show("getter and setter", () => { const size = new Size(5); size.half = 9; const a = size.half; size.half = any("9"); return a + "|" + size.half + "|" + size.width; });
-show("rest", () => [rest(1), rest(1, 2, 3), rest(any("1"), 2), rest(1, any("2"), 3), (rest as any)(), rest(1, ...[4, 5, 6])].join(" "));
-show("defaults", () => [defaults(), defaults(2), defaults(2, "x"), defaults(2, "x", 3), defaults(undefined, undefined, 4), defaults(any(null)), defaults(any("2"), any(5), any("3"))].join(" "));
+show("getter and setter", () => {
+  const size = new Size(5);
+  size.half = 9;
+  const a = size.half;
+  size.half = any("9");
+  return a + "|" + size.half + "|" + size.width;
+});
+show("rest", () =>
+  [rest(1), rest(1, 2, 3), rest(any("1"), 2), rest(1, any("2"), 3), (rest as any)(), rest(1, ...[4, 5, 6])].join(" "),
+);
+show("defaults", () =>
+  [
+    defaults(),
+    defaults(2),
+    defaults(2, "x"),
+    defaults(2, "x", 3),
+    defaults(undefined, undefined, 4),
+    defaults(any(null)),
+    defaults(any("2"), any(5), any("3")),
+  ].join(" "),
+);
 show("defaults null text", () => defaults(1, any(null)));
-show("counts", () => [(counts as any)(), (counts as any)(1), counts(1, 2), (counts as any)(1, 2, 3), counts(any("a"), any("b"))].join(" "));
-show("generator", () => [[...steps(1, 2)].join(), [...steps(any("1"), any("2"))].join(), [...steps(any(null), any(undefined))].join(), [...steps(2, 3)].join()].join(" "));
-const results = await Promise.allSettled([later(1, "ab"), later(any("1"), "ab"), later(1, any(null)), later(1, any(5)), later(2, "cd")]);
-for (const result of results) console.log(result.status, result.status === "fulfilled" ? result.value : (result.reason as Error).message);
+show("counts", () =>
+  [(counts as any)(), (counts as any)(1), counts(1, 2), (counts as any)(1, 2, 3), counts(any("a"), any("b"))].join(" "),
+);
+show("generator", () =>
+  [
+    [...steps(1, 2)].join(),
+    [...steps(any("1"), any("2"))].join(),
+    [...steps(any(null), any(undefined))].join(),
+    [...steps(2, 3)].join(),
+  ].join(" "),
+);
+const results = await Promise.allSettled([
+  later(1, "ab"),
+  later(any("1"), "ab"),
+  later(1, any(null)),
+  later(1, any(5)),
+  later(2, "cd"),
+]);
+for (const result of results)
+  console.log(result.status, result.status === "fulfilled" ? result.value : (result.reason as Error).message);

@@ -25,6 +25,12 @@ function lengthsOfRuns(text) {
 }
 const rowsOf = ids => ids.map(id => ({ id }));
 globalThis.kept = [idsOf, lengthsOfRuns];
-console.log(idsOf(rowsOf([1, 2, 3, 7, 9, 10, 4])), idsOf([]) + ".", idsOf(rowsOf([5])), idsOf(rowsOf([1.5, 2.5, 3.5, 0])), idsOf(rowsOf(["a", "a1", 2])));
-console.log(idsOf(rowsOf(Array.from({ length: 300 }, (_, at) => at < 200 ? at : at * 2))));
+console.log(
+  idsOf(rowsOf([1, 2, 3, 7, 9, 10, 4])),
+  idsOf([]) + ".",
+  idsOf(rowsOf([5])),
+  idsOf(rowsOf([1.5, 2.5, 3.5, 0])),
+  idsOf(rowsOf(["a", "a1", 2])),
+);
+console.log(idsOf(rowsOf(Array.from({ length: 300 }, (_, at) => (at < 200 ? at : at * 2)))));
 console.log(lengthsOfRuns("aaabccdddd"), lengthsOfRuns("") + ".", lengthsOfRuns("z"), lengthsOfRuns("ééx"));

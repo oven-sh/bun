@@ -1,6 +1,7 @@
 // the function runs before the module has filled its variable, and no turn takes the arm that reads it; later the variable is filled and the arm is taken.
 var first = weigh(0);
-var KEYS = [], ROWS = [];
+var KEYS = [],
+  ROWS = [];
 for (var k = 0; k < 40; k++) KEYS[k] = k % 9;
 for (k = 0; k < 9; k++) ROWS[k] = 1 << k;
 function weigh(mask) {
@@ -11,9 +12,9 @@ function weigh(mask) {
   }
   return sum;
 }
-var all = first + '|';
+var all = first + "|";
 for (var t = 0; t < 60; t++) {
   var said = weigh(t === 41 ? 0 : 1);
-  if (t >= 40 && t <= 42) all += said + '|';
+  if (t >= 40 && t <= 42) all += said + "|";
 }
 console.log(all);

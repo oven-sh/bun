@@ -27,7 +27,18 @@ async function moduleAt(path: string) {
 let answer: unknown = 0;
 const seen: unknown[] = [];
 const take = (...values: unknown[]) => (seen.push(...values), answer);
-const env = { i32: take, i64: take, f32: take, f64: take, ref: take, fn: take, none: take, pair: take, many: take, vector: take };
+const env = {
+  i32: take,
+  i64: take,
+  f32: take,
+  f64: take,
+  ref: take,
+  fn: take,
+  none: take,
+  pair: take,
+  many: take,
+  vector: take,
+};
 const e = new WebAssembly.Instance(await moduleAt(path), { env }).exports as any;
 const tryEach = (name: string, argument: unknown, answers: unknown[]) => {
   const outcomes = answers.map(value => ((answer = value), outcomeOf(() => e[name](argument)))).join(" | ");
@@ -45,10 +56,26 @@ tryEach("callNone", undefined, [1, "ignored"]);
 tryEach("callPair", undefined, [[1, 0.5], new Set([2, 0.25]), [1], [1, 2, 3], 5, null, ["3", object]]);
 answer = 0.125;
 console.log("callMany", e.callMany(1), seen.splice(0).join());
-console.log("callVector", outcomeOf(() => e.callVector()), seen.length);
+console.log(
+  "callVector",
+  outcomeOf(() => e.callVector()),
+  seen.length,
+);
 answer = 3;
 console.log("sumOfCalls", e.sumOfCalls(1), e.sumOfCalls(100000), seen.splice(0).length);
 env.i32 = () => 0;
 console.log("the import is what it was", e.callI32(1));
-const throwing = new WebAssembly.Instance(await moduleAt(path), { env: { ...env, i32: () => { throw new TypeError("thrown by a function of JavaScript"); } } }).exports as any;
-console.log("throwing", outcomeOf(() => throwing.callI32(1)), outcomeOf(() => throwing.sumOfCalls(3)), throwing.callF64(1));
+const throwing = new WebAssembly.Instance(await moduleAt(path), {
+  env: {
+    ...env,
+    i32: () => {
+      throw new TypeError("thrown by a function of JavaScript");
+    },
+  },
+}).exports as any;
+console.log(
+  "throwing",
+  outcomeOf(() => throwing.callI32(1)),
+  outcomeOf(() => throwing.sumOfCalls(3)),
+  throwing.callF64(1),
+);

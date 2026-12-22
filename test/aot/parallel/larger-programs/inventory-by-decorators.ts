@@ -4,18 +4,24 @@ interface CommandInfo {
   name: string;
   method: string;
   roles: readonly string[];
-  checks: ((v: unknown) => string | null)[]
+  checks: ((v: unknown) => string | null)[];
 }
 const commandsOf = new WeakMap<object, Map<string, CommandInfo>>();
 const trace: string[] = [];
 class Denied extends Error {
-  constructor(readonly role: string, command: string) {
+  constructor(
+    readonly role: string,
+    command: string,
+  ) {
     super(`${role} may not ${command}`);
     this.name = "Denied";
   }
 }
 class BadArgument extends TypeError {
-  constructor(readonly index: number, message: string) {
+  constructor(
+    readonly index: number,
+    message: string,
+  ) {
     super(`argument ${index + 1} ${message}`);
     this.name = "BadArgument";
   }
@@ -35,31 +41,35 @@ function info(name: string): CommandInfo {
   return i;
 }
 function command(label?: string) {
-  return function <This, A extends any[], R>(method: (this: This, ...all: A) => R,
-    context: ClassMethodDecoratorContext<This, (this: This, ...all: A) => R>) {
+  return function <This, A extends any[], R>(
+    method: (this: This, ...all: A) => R,
+    context: ClassMethodDecoratorContext<This, (this: This, ...all: A) => R>,
+  ) {
     const i = info(String(context.name));
     if (label) i.name = label;
     return function (this: This, ...all: A): R {
       i.checks.forEach((check, k) => {
         const wrong = check(all[k]);
         if (wrong) throw new BadArgument(k, wrong);
-    });
+      });
       return method.apply(this, all);
+    };
   };
-};
 }
 function roles(...names: string[]) {
   return function (_: Function, context: ClassMethodDecoratorContext) {
     info(String(context.name)).roles = names;
-};
+  };
 }
 function checks(...list: ((v: unknown) => string | null)[]) {
   return function (_: Function, context: ClassMethodDecoratorContext) {
     info(String(context.name)).checks = list;
-};
+  };
 }
-function logged<This, A extends any[], R>(method: (this: This, ...all: A) => R,
-  context: ClassMethodDecoratorContext): (this: This, ...all: A) => R {
+function logged<This, A extends any[], R>(
+  method: (this: This, ...all: A) => R,
+  context: ClassMethodDecoratorContext,
+): (this: This, ...all: A) => R {
   const name = String(context.name);
   return function (this: This, ...all: A): R {
     trace.push(name + "(" + all.map(x => JSON.stringify(x)).join() + ")");
@@ -67,18 +77,19 @@ function logged<This, A extends any[], R>(method: (this: This, ...all: A) => R,
       const r = method.apply(this, all);
       trace.push(name + "=" + JSON.stringify(r));
       return r;
-  } catch (e) {
+    } catch (e) {
       trace.push(name + "!" + (e as Error).message);
       throw e;
     }
-};
+  };
 }
-function cached<This extends object, V>(getter: (this: This) => V,
-  context: ClassGetterDecoratorContext<This, V>) {
-  const kept = new WeakMap<This, {
-    version: number;
-    value: V
-  }
+function cached<This extends object, V>(getter: (this: This) => V, context: ClassGetterDecoratorContext<This, V>) {
+  const kept = new WeakMap<
+    This,
+    {
+      version: number;
+      value: V;
+    }
   >();
   return function (this: This): V {
     const version = (this as { version?: number }).version ?? 0;
@@ -88,36 +99,39 @@ function cached<This extends object, V>(getter: (this: This) => V,
     kept.set(this, { version, value });
     trace.length < 400 && trace.push("computed " + String(context.name));
     return value;
-};
+  };
 }
-function observed<This, V>(target: ClassAccessorDecoratorTarget<This, V>,
-  context: ClassAccessorDecoratorContext<This, V>): ClassAccessorDecoratorResult<This, V> {
+function observed<This, V>(
+  target: ClassAccessorDecoratorTarget<This, V>,
+  context: ClassAccessorDecoratorContext<This, V>,
+): ClassAccessorDecoratorResult<This, V> {
   const name = String(context.name);
   return {
     get(this: This) {
       return target.get.call(this);
-  }, set(this: This, value: V) {
+    },
+    set(this: This, value: V) {
       const old = target.get.call(this);
       target.set.call(this, value);
       if (!Object.is(old, value)) (this as any).changed?.(name, old, value);
-  }, init(this: This, value: V) {
+    },
+    init(this: This, value: V) {
       return value;
-    }
-};
+    },
+  };
 }
 function limited(low: number, high: number) {
   return function <This>(_: undefined, context: ClassFieldDecoratorContext<This, number>) {
     return function (this: This, value: number): number {
-      if (value < low ||
-        value > high) throw new RangeError(`${String(context.name)} must be in ${low}..${high}`);
+      if (value < low || value > high) throw new RangeError(`${String(context.name)} must be in ${low}..${high}`);
       return value;
+    };
   };
-};
 }
 function bound<This>(_: Function, context: ClassMethodDecoratorContext<This>) {
   context.addInitializer(function (this: any) {
     this[context.name] = this[context.name].bind(this);
-});
+  });
 }
 function service(name: string) {
   return function <T extends Ctor>(type: T, context: ClassDecoratorContext<T>): T {
@@ -126,7 +140,7 @@ function service(name: string) {
     registry.set(name, own);
     context.addInitializer(function () {
       trace.push("registered " + name + ":" + [...own.keys()].join());
-  });
+    });
     return class extends type {
       static readonly serviceName = name;
       static made = 0;
@@ -134,28 +148,27 @@ function service(name: string) {
         super(...all);
         (this.constructor as any).made++;
       }
+    };
   };
-};
 }
 const is = {
   text: (v: unknown) => (typeof v === "string" && v ? null : "must be a text"),
-    count: (v: unknown) => (Number.isInteger(v) &&
-    (v as number) > 0 ? null : "must be a whole number above 0"),
-    price: (v: unknown) => (typeof v === "number" && v >= 0 ? null : "must be a price"),
-    any: () => null
+  count: (v: unknown) => (Number.isInteger(v) && (v as number) > 0 ? null : "must be a whole number above 0"),
+  price: (v: unknown) => (typeof v === "number" && v >= 0 ? null : "must be a price"),
+  any: () => null,
 };
 interface Item {
   sku: string;
   count: number;
   price: number;
-  reserved: number
+  reserved: number;
 }
 type StoredEvent = {
   seq: number;
   command: string;
   all: unknown[];
   role: string;
-  ok: boolean
+  ok: boolean;
 };
 abstract class Observable {
   readonly #watchers = new Set<(name: string, old: unknown, value: unknown) => void>();
@@ -169,7 +182,8 @@ abstract class Observable {
     for (const f of this.#watchers) f(name, old, value);
   }
 }
-@service("inventory") class Inventory extends Observable {
+@service("inventory")
+class Inventory extends Observable {
   readonly items = new Map<string, Item>();
   @observed accessor open = true;
   @observed accessor moved = 0;
@@ -182,20 +196,25 @@ abstract class Observable {
     if (!i) throw new ReferenceError("no item " + sku);
     return i;
   }
-  @command() @roles("clerk", "admin") @checks(is.text, is.count, is.price) receive(sku: string,
-    count: number, price: number): number {
+  @command() @roles("clerk", "admin") @checks(is.text, is.count, is.price) receive(
+    sku: string,
+    count: number,
+    price: number,
+  ): number {
     if (!this.open) throw new Error("is closed");
     if (this.total + count > this.capacity * 10) throw new RangeError("no room for " + count);
     const i = this.items.get(sku);
     if (i) {
-      i.price = Math.round((i.price * i.count + price * count) / (i.count + count) * 100) / 100;
+      i.price = Math.round(((i.price * i.count + price * count) / (i.count + count)) * 100) / 100;
       i.count += count;
-  } else this.items.set(sku, { sku, count, price, reserved: 0 });
+    } else this.items.set(sku, { sku, count, price, reserved: 0 });
     this.moved += count;
     return this.items.get(sku)!.count;
   }
-  @command("take-out") @roles("clerk", "admin") @checks(is.text,
-    is.count) @logged take(sku: string, count: number): number {
+  @command("take-out") @roles("clerk", "admin") @checks(is.text, is.count) @logged take(
+    sku: string,
+    count: number,
+  ): number {
     const i = this.#need(sku);
     if (i.count - i.reserved < count) throw new RangeError(`only ${i.count - i.reserved} of ${sku}`);
     i.count -= count;
@@ -203,8 +222,7 @@ abstract class Observable {
     if (i.count === 0) this.items.delete(sku);
     return i.count;
   }
-  @command() @roles("clerk", "admin", "guest") @checks(is.text, is.count) reserve(sku: string,
-    count: number): number {
+  @command() @roles("clerk", "admin", "guest") @checks(is.text, is.count) reserve(sku: string, count: number): number {
     const i = this.#need(sku);
     if (i.reserved + count > i.count) throw new RangeError("cannot reserve " + count);
     i.reserved += count;
@@ -230,7 +248,8 @@ abstract class Observable {
     return Math.round(v * 100) / 100;
   }
 }
-@service("audit") class Audit {
+@service("audit")
+class Audit {
   readonly notes: string[] = [];
   @command() @roles("admin") @checks(is.text) note(text: string): number {
     return this.notes.push(text);
@@ -242,8 +261,7 @@ abstract class Observable {
 class Dispatcher {
   readonly events: StoredEvent[] = [];
   readonly #services = new Map<string, any>();
-  counts: Record<string, number> = {
-};
+  counts: Record<string, number> = {};
   add(name: string, s: object): this {
     if (!registry.has(name)) throw new ReferenceError("no service " + name);
     this.#services.set(name, s);
@@ -251,20 +269,21 @@ class Dispatcher {
   }
   run(role: string, text: string, ...all: unknown[]): unknown {
     const [name, label] = text.split(".");
-    const target = this.#services.get(name), own = registry.get(name);
+    const target = this.#services.get(name),
+      own = registry.get(name);
     const i = own && [...own.values()].find(x => x.name === label);
     const record = (ok: boolean) => {
       this.events.push({ seq: this.events.length, command: text, all, role, ok });
       const k = (ok ? "" : "!") + text;
       this.counts[k] = (this.counts[k] ?? 0) + 1;
-  };
+    };
     try {
       if (!target || !i) throw new ReferenceError("no command " + text);
       if (!i.roles.includes(role)) throw new Denied(role, text);
       const r = target[i.method](...all);
       record(true);
       return r;
-  } catch (e) {
+    } catch (e) {
       record(false);
       throw e;
     }
@@ -272,25 +291,31 @@ class Dispatcher {
   try(role: string, text: string, ...all: unknown[]): string {
     try {
       return String(this.run(role, text, ...all));
-  } catch (e) {
+    } catch (e) {
       return `${(e as Error).name}: ${(e as Error).message}`;
     }
   }
   replay(into: Dispatcher): number {
     let n = 0;
-    for (const e of this.events) if (e.ok) {
-      into.run(e.role, e.command, ...e.all);
-      n++;
-    }
+    for (const e of this.events)
+      if (e.ok) {
+        into.run(e.role, e.command, ...e.all);
+        n++;
+      }
     return n;
   }
   help(): string {
-    return [...registry].map(([s,
-      own]) => s + ": " + [...own.values()].map(i => `${i.name}/${i.checks.length}(${i.roles.join("+")})`).join(" ")).join("; ");
+    return [...registry]
+      .map(
+        ([s, own]) =>
+          s + ": " + [...own.values()].map(i => `${i.name}/${i.checks.length}(${i.roles.join("+")})`).join(" "),
+      )
+      .join("; ");
   }
 }
 console.log(trace.splice(0).join(" "));
-const inventory = new Inventory("main"), audit = new Audit();
+const inventory = new Inventory("main"),
+  audit = new Audit();
 const d = new Dispatcher().add("inventory", inventory).add("audit", audit);
 console.log(d.help(), (Inventory as any).serviceName, Inventory.name.length > 0);
 let changes = 0;
@@ -298,40 +323,63 @@ const stop = inventory.watch((name, old, value) => {
   changes++;
   if (name === "open") trace.push(`open ${old}>${value}`);
 });
-for (const [role, text, ...all] of [["clerk", "inventory.receive", "nuts", 10, 1.5], ["guest",
-  "inventory.receive", "x", 1, 1], ["clerk", "inventory.receive", "", 1, 1], ["clerk",
-  "inventory.receive", "nuts", 1.5, 1], ["clerk", "inventory.receive", "nuts", 5, 3], ["clerk",
-  "inventory.take-out", "nuts", 4], ["clerk", "inventory.take", "nuts", 4], ["guest",
-  "inventory.reserve", "nuts", 9], ["clerk", "inventory.take-out", "nuts", 4], ["clerk",
-  "inventory.take-out", "bolts", 1], ["clerk", "inventory.close"], ["admin",
-  "inventory.close"], ["clerk", "inventory.receive", "nuts", 1, 1], ["admin",
-  "inventory.reopen"], ["admin", "audit.note", "first"], ["admin", "audit.note"], ["clerk",
-  "audit.show-last"], ["clerk", "nothing.here"], ["clerk", "inventory.receive", "lots", 10000,
-  1]] as [string, string, ...unknown[]][]) console.log(role, text, all.join(), "=>",
-  d.try(role, text, ...all));
-console.log(inventory.total, inventory.value, inventory.moved, changes,
-  trace.splice(0).join(" "));
-const {
-  reopen
-} = inventory;
+for (const [role, text, ...all] of [
+  ["clerk", "inventory.receive", "nuts", 10, 1.5],
+  ["guest", "inventory.receive", "x", 1, 1],
+  ["clerk", "inventory.receive", "", 1, 1],
+  ["clerk", "inventory.receive", "nuts", 1.5, 1],
+  ["clerk", "inventory.receive", "nuts", 5, 3],
+  ["clerk", "inventory.take-out", "nuts", 4],
+  ["clerk", "inventory.take", "nuts", 4],
+  ["guest", "inventory.reserve", "nuts", 9],
+  ["clerk", "inventory.take-out", "nuts", 4],
+  ["clerk", "inventory.take-out", "bolts", 1],
+  ["clerk", "inventory.close"],
+  ["admin", "inventory.close"],
+  ["clerk", "inventory.receive", "nuts", 1, 1],
+  ["admin", "inventory.reopen"],
+  ["admin", "audit.note", "first"],
+  ["admin", "audit.note"],
+  ["clerk", "audit.show-last"],
+  ["clerk", "nothing.here"],
+  ["clerk", "inventory.receive", "lots", 10000, 1],
+] as [string, string, ...unknown[]][])
+  console.log(role, text, all.join(), "=>", d.try(role, text, ...all));
+console.log(inventory.total, inventory.value, inventory.moved, changes, trace.splice(0).join(" "));
+const { reopen } = inventory;
 console.log(reopen(), inventory.open);
 let mixed = 0;
 for (let i = 0; i < 12000; i++) {
-  const role = ["clerk", "admin", "guest"][i % 3], sku = "sku" + ((i * 7) % 23);
-  const text = d.try(role, ["inventory.receive", "inventory.take-out", "inventory.reserve",
-    "audit.note", "inventory.receive"][(i * 11) % 5],
-    ...((i * 11) % 5 === 3 ? ["n" + i] : [sku, 1 + (i % 9), (i % 50) / 4]));
+  const role = ["clerk", "admin", "guest"][i % 3],
+    sku = "sku" + ((i * 7) % 23);
+  const text = d.try(
+    role,
+    ["inventory.receive", "inventory.take-out", "inventory.reserve", "audit.note", "inventory.receive"][(i * 11) % 5],
+    ...((i * 11) % 5 === 3 ? ["n" + i] : [sku, 1 + (i % 9), (i % 50) / 4]),
+  );
   mixed = (mixed * 31 + text.length) >>> 0;
   if (i % 100 === 0) mixed = (mixed + inventory.total + Math.round(inventory.value)) >>> 0;
   if (i === 6000) stop();
   trace.length = Math.min(trace.length, 200);
 }
-console.log(mixed, changes, inventory.items.size, inventory.total, inventory.value,
-  JSON.stringify(Object.entries(d.counts).sort()).slice(0, 200));
-const copy = new Inventory("copy"), other = new Dispatcher().add("inventory",
-  copy).add("audit", new Audit());
-console.log(d.replay(other), copy.total === inventory.total, copy.value === inventory.value,
-  other.events.length, (Inventory as any).made, (Audit as any).made);
+console.log(
+  mixed,
+  changes,
+  inventory.items.size,
+  inventory.total,
+  inventory.value,
+  JSON.stringify(Object.entries(d.counts).sort()).slice(0, 200),
+);
+const copy = new Inventory("copy"),
+  other = new Dispatcher().add("inventory", copy).add("audit", new Audit());
+console.log(
+  d.replay(other),
+  copy.total === inventory.total,
+  copy.value === inventory.value,
+  other.events.length,
+  (Inventory as any).made,
+  (Audit as any).made,
+);
 class Small extends Observable {
   @limited(1, 5) size = 3;
   @observed accessor n = 1;

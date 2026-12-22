@@ -16,7 +16,15 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function changedInInnerLoop(n: number) { const t: any[] = [1, 2, 3, 4]; let out = ""; for (let k = 0; k < n; k++) { out += text(t[k & 3]) + ","; for (let j = 0; j < k; j++) if (j === 2) t.splice(1, 1, "in"); } return out; }
+function changedInInnerLoop(n: number) {
+  const t: any[] = [1, 2, 3, 4];
+  let out = "";
+  for (let k = 0; k < n; k++) {
+    out += text(t[k & 3]) + ",";
+    for (let j = 0; j < k; j++) if (j === 2) t.splice(1, 1, "in");
+  }
+  return out;
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("changedInInnerLoop", i, changedInInnerLoop(i + 2));

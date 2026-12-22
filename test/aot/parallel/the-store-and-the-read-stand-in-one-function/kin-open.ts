@@ -1,7 +1,14 @@
-const enum Tint { None = 0, Red = 1, Blue = 2, Gold = 4 }
+const enum Tint {
+  None = 0,
+  Red = 1,
+  Blue = 2,
+  Gold = 4,
+}
 class Crate {
   tint: Tint;
-  constructor(seed: number) { this.tint = (seed & 7) as Tint; }
+  constructor(seed: number) {
+    this.tint = (seed & 7) as Tint;
+  }
 }
 function spin(turns: number, depth: number): string {
   let sum = 0;
@@ -12,7 +19,7 @@ function spin(turns: number, depth: number): string {
       const seen: unknown = crate.tint;
       if (seen === undefined) holes++;
       else sum += seen as number;
-      crate.tint = ((k & 1) ? Tint.Gold : undefined) as Tint;
+      crate.tint = (k & 1 ? Tint.Gold : undefined) as Tint;
     }
   }
   return holes + " holes, sum " + sum;

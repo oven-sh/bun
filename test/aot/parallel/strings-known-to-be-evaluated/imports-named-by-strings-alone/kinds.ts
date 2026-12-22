@@ -1,1 +1,4 @@
-console.log("kinds"); export enum Kind { First = 1 }
+console.log("kinds");
+export enum Kind {
+  First = 1,
+}

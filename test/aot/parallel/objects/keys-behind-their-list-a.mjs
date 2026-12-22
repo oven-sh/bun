@@ -5,7 +5,8 @@ class Shelf {
     this.label = "shelf";
   }
 }
-const say = (...parts) => console.log(...parts.map(part => (typeof part === "object" ? JSON.stringify(part) : String(part))));
+const say = (...parts) =>
+  console.log(...parts.map(part => (typeof part === "object" ? JSON.stringify(part) : String(part))));
 
 // The first name, the last, and one behind the last.
 function markFirst(shelf, options) {
@@ -19,7 +20,12 @@ function markLast(shelf, options, back) {
   shelf[names[names.length - back]] = 5;
   return shelf;
 }
-say("last", markLast(new Shelf(), { size: 3, label: 2 }, 1), markLast(new Shelf(), {}, 1), markLast(new Shelf(), { size: 1 }, 0));
+say(
+  "last",
+  markLast(new Shelf(), { size: 3, label: 2 }, 1),
+  markLast(new Shelf(), {}, 1),
+  markLast(new Shelf(), { size: 1 }, 0),
+);
 
 // A loop that ends by the length, beside a store that does not, and a loop that goes one too far.
 function copyAll(source) {
@@ -76,7 +82,8 @@ function lookInItself(options) {
   const found = options[Object.keys(options)[0]];
   return found === undefined ? "none" : found + 1;
 }
-for (const options of [{ size: 0 }, { label: 0 }, {}]) say("look", lookInTable(options), lookInBare(options), lookBelow(options), lookInItself(options));
+for (const options of [{ size: 0 }, { label: 0 }, {}])
+  say("look", lookInTable(options), lookInBare(options), lookBelow(options), lookInItself(options));
 
 // Methods.
 const doers = {
@@ -105,7 +112,12 @@ say("taken", taken);
 // Definitions, also where some names do not come to them.
 function defineFirst(options) {
   const made = new Shelf();
-  Object.defineProperty(made, Object.keys(options)[0], { value: 9, enumerable: true, configurable: true, writable: true });
+  Object.defineProperty(made, Object.keys(options)[0], {
+    value: 9,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
   return made;
 }
 say("define", defineFirst({ size: 0 }), defineFirst({}));
@@ -120,10 +132,19 @@ function defineOthers(options, place) {
   Object.defineProperty(made, name, { value: 8, enumerable: true, configurable: true, writable: true });
   return made;
 }
-say("others", defineOthers({ size: 0, label: 0 }, 0), defineOthers({ size: 0, label: 0 }, 1), defineOthers({ size: 0, label: 0 }, 2));
+say(
+  "others",
+  defineOthers({ size: 0, label: 0 }, 0),
+  defineOthers({ size: 0, label: 0 }, 1),
+  defineOthers({ size: 0, label: 0 }, 2),
+);
 
 // `in`, `delete`, and the stores of a module's own code.
-say("in", [{ size: 0 }, {}].map(options => Object.keys(options)[0] in table).join(), [{ size: 0 }, {}].map(options => Object.keys(options)[0] in bare).join());
+say(
+  "in",
+  [{ size: 0 }, {}].map(options => Object.keys(options)[0] in table).join(),
+  [{ size: 0 }, {}].map(options => Object.keys(options)[0] in bare).join(),
+);
 const shrinking = { size: 1, undefined: 2 };
 delete shrinking[Object.keys({ nothing: 1 }.nothing === 1 ? {} : { size: 1 })[0]];
 say("delete", shrinking);

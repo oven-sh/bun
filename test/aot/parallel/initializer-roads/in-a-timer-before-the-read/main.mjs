@@ -2,5 +2,10 @@
 // Here the object changes in between, by one road. The variable holds what the object held where the declaration stands.
 import { read } from "./m.mjs";
 import { cfg } from "./cfg.mjs";
-setTimeout(() => { cfg.name = "second"; cfg.nested.n = 2; }, 0);
-setTimeout(() => { console.log(read().title, read().deep); }, 5);
+setTimeout(() => {
+  cfg.name = "second";
+  cfg.nested.n = 2;
+}, 0);
+setTimeout(() => {
+  console.log(read().title, read().deep);
+}, 5);

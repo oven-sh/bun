@@ -1,6 +1,12 @@
 // The lookup stands in no loop of its own.
 type T = "red" | "green" | "blue";
-const map = new Map<T, number>([["red", 1], ["green", 2], ["blue", 3]]);
+const map = new Map<T, number>([
+  ["red", 1],
+  ["green", 2],
+  ["blue", 3],
+]);
 const text: string = JSON.parse('"xgreenx"');
-function use(x: T) { return map.get(x); }
+function use(x: T) {
+  return map.get(x);
+}
 for (let i = 0; i < 4; i++) console.log(String(use(i === 2 ? (text.slice(1, 6) as T) : "red")));

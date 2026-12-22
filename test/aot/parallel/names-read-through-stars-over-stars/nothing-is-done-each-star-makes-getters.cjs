@@ -1,15 +1,27 @@
 // Nothing is done.
 // COUNT: counter:StarsRecorded >= 2
-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    Object.defineProperty(o, k2, { enumerable: true, get: function() { return m[k]; } });
-}) : (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    o[k2] = m[k];
-}));
-var __exportStar = (this && this.__exportStar) || function(m, exports) {
-    for (var p in m) if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
-};
+var __createBinding =
+  (this && this.__createBinding) ||
+  (Object.create
+    ? function (o, m, k, k2) {
+        if (k2 === undefined) k2 = k;
+        Object.defineProperty(o, k2, {
+          enumerable: true,
+          get: function () {
+            return m[k];
+          },
+        });
+      }
+    : function (o, m, k, k2) {
+        if (k2 === undefined) k2 = k;
+        o[k2] = m[k];
+      });
+var __exportStar =
+  (this && this.__exportStar) ||
+  function (m, exports) {
+    for (var p in m)
+      if (p !== "default" && !Object.prototype.hasOwnProperty.call(exports, p)) __createBinding(exports, m, p);
+  };
 const leaf = { __esModule: true, first: 1, second: 2 };
 const middle = { __esModule: true, ownOfMiddle: "middle" };
 const top = { __esModule: true, ownOfTop: "top" };
@@ -24,4 +36,10 @@ function readOften(turns) {
   return found;
 }
 console.log(String(read(top)), readOften(5), String(read(middle)), String(top.second), "first" in top);
-console.log(readOften(300), String(read(top)), String(read(middle)), Object.keys(top).join(), Object.keys(middle).join());
+console.log(
+  readOften(300),
+  String(read(top)),
+  String(read(middle)),
+  Object.keys(top).join(),
+  Object.keys(middle).join(),
+);

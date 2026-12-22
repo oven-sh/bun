@@ -21,5 +21,6 @@ function upper(text: string): string {
   for (let i = 0; i < text.length; i++) out += text[i]!.toUpperCase() + text.charAt(i).charCodeAt(0).toString(16);
   return out;
 }
-for (const text of ["ab", "þÿĀā", "x😀y", "", "a".repeat(3) + JSON.parse('"b\\u0416"')]) console.log(gather(text), upper(text));
+for (const text of ["ab", "þÿĀā", "x😀y", "", "a".repeat(3) + JSON.parse('"b\\u0416"')])
+  console.log(gather(text), upper(text));
 console.log([...places].map(([c, i]) => c.charCodeAt(0) + ":" + i).join());

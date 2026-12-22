@@ -194,7 +194,7 @@ function whatTheEndHangsOn(source: ts.SourceFile) {
               : undefined;
         ts.forEachChild(node, child => collect(child, test && child !== test ? [...tests, test] : tests));
       })(node, []);
-    for (let known = -1; known !== names.size; ) {
+    for (let known = -1; known !== names.size;) {
       known = names.size;
       for (const { name, parts } of stores)
         if (name !== undefined && names.has(name)) for (const part of parts) namesIn(part, names);
@@ -315,7 +315,7 @@ function whatTheEndHangsOn(source: ts.SourceFile) {
       follow([...testsOfWaysOut(body), ...calls.flatMap(call => [...call.arguments])], [body]);
   }
 
-  for (let next; (next = settling.pop()); ) {
+  for (let next; (next = settling.pop());) {
     const { scope, name, leads } = next;
     ts.forEachChild(scope, function look(node): void {
       const isRead =

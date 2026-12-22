@@ -45,7 +45,12 @@ function bySlice(count: number): string {
   return out;
 }
 function once(): string {
-  return [byEndsWith, byIndex, byCodeUnit, byAt, bySlice].map(join => { const text = join(size); return text.length + text.slice(-7); }).join(" ");
+  return [byEndsWith, byIndex, byCodeUnit, byAt, bySlice]
+    .map(join => {
+      const text = join(size);
+      return text.length + text.slice(-7);
+    })
+    .join(" ");
 }
 let told = "";
 for (let pass = 0; pass < passes; pass++) told = once();

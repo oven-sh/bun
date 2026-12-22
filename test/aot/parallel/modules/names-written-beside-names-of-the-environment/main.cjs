@@ -10,7 +10,10 @@ function ask(label, load) {
 
 ask("a name of the package's imports", () => require(process.env.NAME_OF_A_NEST || "#nest").eggs);
 ask("by a pattern of them", () => require(process.env.NAME_OF_A_FEATHER ?? "#deep/feather").color);
-ask("the package's own name", () => require(process.env.NAME_OF_AN_EGG ? process.env.NAME_OF_AN_EGG : "pond/egg").weight);
+ask(
+  "the package's own name",
+  () => require(process.env.NAME_OF_AN_EGG ? process.env.NAME_OF_AN_EGG : "pond/egg").weight,
+);
 const kept = process.env.NAME_OF_A_NEST || "#nest";
 ask("held in a variable", () => require(kept).eggs);
 ask("one of three", () => require(process.env.NAME_OF_A_NEST || process.env.NAME_OF_AN_EGG || "pond/egg").weight);

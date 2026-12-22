@@ -2,12 +2,17 @@ const http = require("node:http");
 const seen = [];
 let count = 0;
 const server = http.createServer((req, res) => {
-  const side = {}, lays = count++ % 2 === 1;
+  const side = {},
+    lays = count++ % 2 === 1;
   let looks = 0;
   Object.defineProperty(req._events, "close", {
     configurable: true,
     enumerable: true,
-    get() { looks++; if (lays) req._writableState = side; return undefined; },
+    get() {
+      looks++;
+      if (lays) req._writableState = side;
+      return undefined;
+    },
   });
   req.on("end", () => res.end("ok"));
   req.resume();
@@ -19,5 +24,6 @@ server.listen(0, "127.0.0.1", async () => {
     await new Promise(done => setTimeout(done, 40));
   }
   console.log(`SAID ${seen.join(" ")}`);
-  server.closeAllConnections(); server.close();
+  server.closeAllConnections();
+  server.close();
 });

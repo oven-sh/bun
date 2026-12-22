@@ -2,7 +2,22 @@
 // setters of every kind, names that may not be written, prototypes that change in the middle, and objects that are the only one of their shape.
 const { edenGC, fullGC } = require("bun:jsc");
 const lines = [];
-globalThis.log = (...values) => void lines.push(values.map(value => (Object.is(value, -0) ? "-0" : typeof value === "bigint" ? `${value}n` : typeof value === "symbol" ? value.toString() : typeof value === "function" ? "function" : JSON.stringify(value) ?? String(value))).join(" "));
+globalThis.log = (...values) =>
+  void lines.push(
+    values
+      .map(value =>
+        Object.is(value, -0)
+          ? "-0"
+          : typeof value === "bigint"
+            ? `${value}n`
+            : typeof value === "symbol"
+              ? value.toString()
+              : typeof value === "function"
+                ? "function"
+                : (JSON.stringify(value) ?? String(value)),
+      )
+      .join(" "),
+  );
 globalThis.collect = () => void fullGC();
 globalThis.collectYoung = () => void edenGC();
 globalThis.CompiledClass = class {
@@ -21,8 +36,34 @@ const evaluate = text => {
     log(error instanceof Error ? `${error.name}: ${error.message}` : error);
   }
 };
-const setters = ["function (v) { this.hidden = v; }", "function () { this.hidden = arguments.length; }", "function (a, b, c) { this.hidden = [a, b, c, arguments.length].join(); }", "function (v) { throw new Error('thrown ' + v); }", "function (v) { collect(); this.hidden = v; }", "function (v) { if (this.depth-- > 0) this.a = v; else this.hidden = v; }", "function (v) { Object.defineProperty(this, 'a', { value: v, writable: true, configurable: true }); }", "function (v) { delete this.a; this.a = v; }", "function (v) { this.a = v; }", "compiledSetter", "compiledSetter.bind({})", "class {}", "undefined", "Math.max", "new Proxy(function () {}, { apply: (target, self, list) => { self.hidden = 'proxy ' + list; } })"];
-const changes = ["Object.defineProperty(One.prototype, 'late', { set(v) { this.seen = v; }, configurable: true })", "Object.defineProperty(One.prototype, 'late', { value: 1, writable: false, configurable: true })", "Object.setPrototypeOf(Two.prototype, { set late(v) { this.above = v; } })", "for (const o of kept) try { Object.freeze(o); } catch {}", "for (const o of kept) try { Object.preventExtensions(o); } catch {}", "for (const o of kept) try { Object.defineProperty(o, 'a', { writable: false }); } catch {}", "for (const o of kept) if (typeof o === 'object') try { delete o.a; } catch {}", "collect()", "collectYoung()"];
+const setters = [
+  "function (v) { this.hidden = v; }",
+  "function () { this.hidden = arguments.length; }",
+  "function (a, b, c) { this.hidden = [a, b, c, arguments.length].join(); }",
+  "function (v) { throw new Error('thrown ' + v); }",
+  "function (v) { collect(); this.hidden = v; }",
+  "function (v) { if (this.depth-- > 0) this.a = v; else this.hidden = v; }",
+  "function (v) { Object.defineProperty(this, 'a', { value: v, writable: true, configurable: true }); }",
+  "function (v) { delete this.a; this.a = v; }",
+  "function (v) { this.a = v; }",
+  "compiledSetter",
+  "compiledSetter.bind({})",
+  "class {}",
+  "undefined",
+  "Math.max",
+  "new Proxy(function () {}, { apply: (target, self, list) => { self.hidden = 'proxy ' + list; } })",
+];
+const changes = [
+  "Object.defineProperty(One.prototype, 'late', { set(v) { this.seen = v; }, configurable: true })",
+  "Object.defineProperty(One.prototype, 'late', { value: 1, writable: false, configurable: true })",
+  "Object.setPrototypeOf(Two.prototype, { set late(v) { this.above = v; } })",
+  "for (const o of kept) try { Object.freeze(o); } catch {}",
+  "for (const o of kept) try { Object.preventExtensions(o); } catch {}",
+  "for (const o of kept) try { Object.defineProperty(o, 'a', { writable: false }); } catch {}",
+  "for (const o of kept) if (typeof o === 'object') try { delete o.a; } catch {}",
+  "collect()",
+  "collectYoung()",
+];
 for (const strict of ["", "'use strict';"])
   for (let round = 0; round < setters.length; round++)
     evaluate(`(function () { ${strict}

@@ -1,7 +1,9 @@
 function giveName(named, text) {
   Object.defineProperty(named, "name", { value: text, enumerable: false, configurable: true });
 }
-function first() { return "first ran"; }
+function first() {
+  return "first ran";
+}
 function second() {}
 const watched = new Proxy(first, {
   defineProperty(target, key, descriptor) {

@@ -1,7 +1,9 @@
 // case: the stack ends
 const far = process.argv.length > 99 ? "y" : "";
 const size = process.argv[2] ? +process.argv[2] : 1;
-function deep(n) { return 1 + deep(n + 1); }
+function deep(n) {
+  return 1 + deep(n + 1);
+}
 function work(n) {
   try {
     deep(n);

@@ -10,7 +10,15 @@ function middle(low, high, depth) {
   const half = (low + high) >> 1;
   return middle(low, half, depth - 1) - middle(half, high, depth - 1);
 }
-for (const [right, down, left] of [[0, 0, 0], [3, 2, 1], [5, 5, 2], [4, 7, 0], [6, 1, 3], [-1, 2, 2]]) console.log(right, down, left, ways(right, down, left));
+for (const [right, down, left] of [
+  [0, 0, 0],
+  [3, 2, 1],
+  [5, 5, 2],
+  [4, 7, 0],
+  [6, 1, 3],
+  [-1, 2, 2],
+])
+  console.log(right, down, left, ways(right, down, left));
 let sum = 0;
 for (let at = 0; at < 40; at++) sum += ways(at % 5, at % 4, at % 3) + middle(0, at, at % 6);
 console.log(sum, middle(0, 1000, 8), middle(5, 5, 3), middle(-40, 30, 5));

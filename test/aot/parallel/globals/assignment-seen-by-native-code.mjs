@@ -11,7 +11,9 @@ function attempt(action) {
   }
 }
 globalThis.tally = 0;
-function bump() { tally = tally + 1; }
+function bump() {
+  tally = tally + 1;
+}
 for (let round = 0; round < 1000; round++) bump();
 attempt(() => tally);
 attempt(() => globalThis.tally);
@@ -20,8 +22,12 @@ attempt(() => JSON.stringify(Object.getOwnPropertyDescriptor(globalThis, "tally"
 attempt(() => Object.keys(globalThis).includes("tally"));
 
 globalThis.kept = null;
-function keep(value) { kept = value; }
-function readKept() { return kept; }
+function keep(value) {
+  kept = value;
+}
+function readKept() {
+  return kept;
+}
 const ring = new Array(64);
 keep({ n: -1, list: [] });
 Bun.gc(true);

@@ -2,8 +2,13 @@ let worked = 0;
 class Page {
   kept: any;
   words: any;
-  constructor(words: any) { this.kept = undefined; this.words = words; }
-  get length() { return this.kept ??= (worked = worked + 1, this.words * 2); }
+  constructor(words: any) {
+    this.kept = undefined;
+    this.words = words;
+  }
+  get length() {
+    return (this.kept ??= ((worked = worked + 1), this.words * 2));
+  }
 }
 function run(rows: any, times: any): string {
   const out: string[] = [];
@@ -17,5 +22,8 @@ function run(rows: any, times: any): string {
 }
 const [rows, times] = JSON.parse("[2, 4]");
 let said = "";
-for (let turn = 0; turn < 300; turn++) { worked = 0; said = run(rows | 0, times | 0); }
+for (let turn = 0; turn < 300; turn++) {
+  worked = 0;
+  said = run(rows | 0, times | 0);
+}
 console.log(said);

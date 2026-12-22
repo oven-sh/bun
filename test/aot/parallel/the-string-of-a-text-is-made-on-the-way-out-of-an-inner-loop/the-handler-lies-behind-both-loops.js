@@ -1,6 +1,8 @@
 // What may throw in the inner loop leads to the handler behind both loops, which is handed the text: the string is made on the way there.
 function spell(text) {
-  let i = 0, sum = 0, seen = "";
+  let i = 0,
+    sum = 0,
+    seen = "";
   try {
     for (i = 0; i < text.length; i++) {
       seen += text[i];

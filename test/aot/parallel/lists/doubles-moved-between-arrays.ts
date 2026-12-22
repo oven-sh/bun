@@ -31,7 +31,13 @@ function spread(list: number[], to: (number | string)[]): void {
 }
 
 const said: string[] = [];
-for (const [n, scale, otherScale] of [[4, 4, 4], [4, 4, 1], [4, 1, 4], [3, 2, 1], [5, 1, 1]]) {
+for (const [n, scale, otherScale] of [
+  [4, 4, 4],
+  [4, 4, 1],
+  [4, 1, 4],
+  [3, 2, 1],
+  [5, 1, 1],
+]) {
   const from = matrix(n, scale);
   const to = matrix(n, otherScale);
   transpose(from, to);

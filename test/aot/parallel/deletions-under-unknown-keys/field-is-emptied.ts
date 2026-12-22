@@ -18,4 +18,12 @@ const kept = new Point();
 const emptied = new Point();
 console.log(sum(kept), sum(emptied));
 empty(emptied, keyOfX);
-console.log(sum(kept), sum(emptied), "x" in emptied, "x" in kept, Object.keys(emptied).join(), emptied.x, typeof emptied.x);
+console.log(
+  sum(kept),
+  sum(emptied),
+  "x" in emptied,
+  "x" in kept,
+  Object.keys(emptied).join(),
+  emptied.x,
+  typeof emptied.x,
+);

@@ -44,7 +44,18 @@ function table(value) {
   return out;
 }
 for (let round = 0; round < 30; round++) {
-  const line = [told("day", round), told("hour", round), told("both", round), toldDay(round), toldLater(round), counted(round), made(round), spread([round, "+"]), ofThis.call({ scale: 3 }, round), table(round)];
+  const line = [
+    told("day", round),
+    told("hour", round),
+    told("both", round),
+    toldDay(round),
+    toldLater(round),
+    counted(round),
+    made(round),
+    spread([round, "+"]),
+    ofThis.call({ scale: 3 }, round),
+    table(round),
+  ];
   if (round % 11 === 0) console.log(line.join(" | "), calls);
 }
 for (const name of ["none", "toString"]) {

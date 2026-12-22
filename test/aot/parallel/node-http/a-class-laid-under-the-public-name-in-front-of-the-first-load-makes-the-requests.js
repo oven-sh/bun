@@ -3,7 +3,11 @@ const incoming = require("node:_http_incoming");
 const Original = incoming.IncomingMessage;
 let made = 0;
 class Asked extends Original {
-  constructor(...given) { super(...given); made++; this.mark = "of the program"; }
+  constructor(...given) {
+    super(...given);
+    made++;
+    this.mark = "of the program";
+  }
 }
 incoming.IncomingMessage = Asked;
 const http = require("node:http");

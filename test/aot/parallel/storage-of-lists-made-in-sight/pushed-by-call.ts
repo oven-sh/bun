@@ -16,7 +16,12 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function pushedByCall(i: number) { const t: any[] = [1, 2, 3, 4]; Array.prototype.push.call(t, 0.5); Array.prototype.shift.call(t); return t[i & 3]; }
+function pushedByCall(i: number) {
+  const t: any[] = [1, 2, 3, 4];
+  Array.prototype.push.call(t, 0.5);
+  Array.prototype.shift.call(t);
+  return t[i & 3];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("pushedByCall", i, pushedByCall(i));

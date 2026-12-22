@@ -5,14 +5,21 @@ async function say(label: string, work: () => unknown) {
   let text: string;
   try {
     const value = await work();
-    text = value instanceof Response ? await describe(value) : JSON.stringify(value) ?? "undefined";
+    text = value instanceof Response ? await describe(value) : (JSON.stringify(value) ?? "undefined");
   } catch (error) {
     text = "throws " + (error as Error).constructor.name + ": " + (error as Error).message;
   }
   lines.push(label + ": " + text);
 }
 async function describe(response: Response) {
-  return JSON.stringify([response.status, response.statusText, response.ok, [...response.headers], await response.text(), Object.getPrototypeOf(response) === Response.prototype]);
+  return JSON.stringify([
+    response.status,
+    response.statusText,
+    response.ok,
+    [...response.headers],
+    await response.text(),
+    Object.getPrototypeOf(response) === Response.prototype,
+  ]);
 }
 
 function oneHeader(body: string, kind: string) {
@@ -48,7 +55,11 @@ function insideTry(value: number, id: string) {
     return Response.json(positive(value), { status: 200 + positive(value).value, headers: headersFor(id) });
   } catch (error) {
     try {
-      return new Response((error as Error).message, { status: positive(value + 500).value, statusText: "Failed", headers: headersFor(id) });
+      return new Response((error as Error).message, {
+        status: positive(value + 500).value,
+        statusText: "Failed",
+        headers: headersFor(id),
+      });
     } catch {
       return null;
     }
@@ -85,13 +96,34 @@ function jsonAlone(view: View) {
   return Response.json(view);
 }
 
-const usedAsValues = [oneHeader, statusOnly, stringAlone, anythingAlone, headersObject, throughHelper, insideTry, initEscapes, initFromParameter, unknownKey, spreadInit, jsonWithHeaders, jsonWithStatus, jsonWithNumber, jsonAlone];
+const usedAsValues = [
+  oneHeader,
+  statusOnly,
+  stringAlone,
+  anythingAlone,
+  headersObject,
+  throughHelper,
+  insideTry,
+  initEscapes,
+  initFromParameter,
+  unknownKey,
+  spreadInit,
+  jsonWithHeaders,
+  jsonWithStatus,
+  jsonWithNumber,
+  jsonAlone,
+];
 await say("each function is also used as a value", () => usedAsValues.map(each => each.name).join());
 await say("one header", () => oneHeader("a", "text/plain"));
 await say("status only", () => statusOnly("b", 404));
 await say("a string alone", () => stringAlone("alone"));
 await say("an empty string alone", () => stringAlone(""));
-await say("anything alone", async () => [await describe(anythingAlone("text")), await describe(anythingAlone(undefined)), await describe(anythingAlone(new Blob(["b"], { type: "x/y" }))), await describe(anythingAlone(7))]);
+await say("anything alone", async () => [
+  await describe(anythingAlone("text")),
+  await describe(anythingAlone(undefined)),
+  await describe(anythingAlone(new Blob(["b"], { type: "x/y" }))),
+  await describe(anythingAlone(7)),
+]);
 await say("a Headers object", () => headersObject("c", new Headers({ a: "1", b: "2" })));
 await say("a Headers object is copied", () => {
   const headers = new Headers({ a: "1" });
@@ -107,28 +139,67 @@ await say("a spread", () => spreadInit("h", { statusText: "Spread" }));
 
 await say("an empty init", () => new Response("x", {}));
 await say("empty headers", () => new Response("x", { headers: {} }));
-await say("undefined for every key", () => new Response("x", { status: undefined, statusText: undefined, headers: undefined }));
+await say(
+  "undefined for every key",
+  () => new Response("x", { status: undefined, statusText: undefined, headers: undefined }),
+);
 await say("null headers", () => new Response("x", { headers: null as unknown as undefined }));
 await say("null status", () => new Response("x", { status: null as unknown as number }));
-await say("null and empty status text", async () => [await describe(new Response("x", { statusText: null as unknown as string })), await describe(new Response("x", { statusText: "" }))]);
+await say("null and empty status text", async () => [
+  await describe(new Response("x", { statusText: null as unknown as string })),
+  await describe(new Response("x", { statusText: "" })),
+]);
 await say("a number for the status text", () => new Response("x", { statusText: 5 as any }));
-for (const status of [101, 199, 200, 599, 600, 0, -1, 200.9, NaN, Infinity, "201", "x", true, 2 ** 40]) await say("status " + String(status), () => new Response(null, { status: status as any }));
-await say("many headers", () => new Response("x", { headers: { "Content-Type": "text/html", "X-A": "1", "x-b": "2", "Cache-Control": "no-store", "Set-Cookie": "a=1", ETag: '"e"' } }));
-await say("the same name in two cases", () => new Response("x", { headers: { "x-a": "1", "X-A": "2", "content-type": "a/b", "Content-Type": "c/d" } }));
+for (const status of [101, 199, 200, 599, 600, 0, -1, 200.9, NaN, Infinity, "201", "x", true, 2 ** 40])
+  await say("status " + String(status), () => new Response(null, { status: status as any }));
+await say(
+  "many headers",
+  () =>
+    new Response("x", {
+      headers: {
+        "Content-Type": "text/html",
+        "X-A": "1",
+        "x-b": "2",
+        "Cache-Control": "no-store",
+        "Set-Cookie": "a=1",
+        ETag: '"e"',
+      },
+    }),
+);
+await say(
+  "the same name in two cases",
+  () => new Response("x", { headers: { "x-a": "1", "X-A": "2", "content-type": "a/b", "Content-Type": "c/d" } }),
+);
 await say("values with spaces around them", () => new Response("x", { headers: { "x-a": "  1  ", "x-b": "\t2\t" } }));
 await say("an invalid name", () => new Response("x", { headers: { "x a": "1" } }));
 await say("an empty name", () => new Response("x", { headers: { "": "1" } }));
 await say("an invalid value", () => new Response("x", { headers: { "x-a": "1\n2" } }));
 await say("a value outside Latin-1", () => new Response("x", { headers: { "x-a": "\u{1F600}" } }));
 await say("the first invalid header is reported", () => new Response("x", { headers: { "x-a": "1\n", "x b": "2" } }));
-await say("names like numbers come first", () => new Response("x", { headers: { b: "1", "2": "two", a: "3", "1": "one" } }));
+await say(
+  "names like numbers come first",
+  () => new Response("x", { headers: { b: "1", "2": "two", a: "3", "1": "one" } }),
+);
 await say("a computed name", () => {
   const name = ["x", "computed"].join("-");
   return new Response("x", { headers: { [name]: "1", "x-after": "2" } });
 });
 await say("a name __proto__", () => new Response("x", { headers: { ["__proto__"]: "1" } }));
-await say("headers with another prototype", () => new Response("x", { headers: { __proto__: { inherited: "no" }, own: "yes" } as unknown as Record<string, string> }));
-await say("headers as pairs", () => new Response("x", { headers: [["a", "1"], ["b", "2"]] }));
+await say(
+  "headers with another prototype",
+  () =>
+    new Response("x", { headers: { __proto__: { inherited: "no" }, own: "yes" } as unknown as Record<string, string> }),
+);
+await say(
+  "headers as pairs",
+  () =>
+    new Response("x", {
+      headers: [
+        ["a", "1"],
+        ["b", "2"],
+      ],
+    }),
+);
 await say("a getter among the headers", () => {
   const seen: string[] = [];
   const response = new Response("x", {
@@ -164,8 +235,12 @@ await say("values are converted in order, then the status, then the body", () =>
 });
 await say("operands are evaluated in source order", () => {
   const seen: string[] = [];
-  const note = <T,>(name: string, value: T) => (seen.push(name), value);
-  new Response(note("body", "x"), { headers: { a: note("a", "1"), b: note("b", "2") }, status: note("status", 200), statusText: note("statusText", "OK") });
+  const note = <T>(name: string, value: T) => (seen.push(name), value);
+  new Response(note("body", "x"), {
+    headers: { a: note("a", "1"), b: note("b", "2") },
+    status: note("status", 200),
+    statusText: note("statusText", "OK"),
+  });
   return seen;
 });
 await say("a conversion that throws stops the rest", () => {
@@ -199,16 +274,40 @@ await say("a conversion that throws stops the rest", () => {
   return seen;
 });
 await say("a symbol for a value", () => new Response("x", { headers: { a: Symbol.iterator as any } }));
-await say("numbers, booleans, null and undefined for values", () => new Response("x", { headers: { a: 1, b: true, c: null, d: undefined, e: 1.5, f: -0 } as unknown as Record<string, string> }));
+await say(
+  "numbers, booleans, null and undefined for values",
+  () =>
+    new Response("x", {
+      headers: { a: 1, b: true, c: null, d: undefined, e: 1.5, f: -0 } as unknown as Record<string, string>,
+    }),
+);
 
 await say("bodies of every kind", async () => {
-  const bodies: unknown[] = [undefined, null, "", "text", 5, new Blob(["blob"], { type: "x/blob" }), new Uint8Array([104, 105]), new URLSearchParams("a=1"), new ArrayBuffer(2), { toString: () => "object" }];
+  const bodies: unknown[] = [
+    undefined,
+    null,
+    "",
+    "text",
+    5,
+    new Blob(["blob"], { type: "x/blob" }),
+    new Uint8Array([104, 105]),
+    new URLSearchParams("a=1"),
+    new ArrayBuffer(2),
+    { toString: () => "object" },
+  ];
   const out: string[] = [];
-  for (const body of bodies) out.push(await describe(new Response(body as BodyInit, { status: 200, headers: { "x-a": "1" } })));
+  for (const body of bodies)
+    out.push(await describe(new Response(body as BodyInit, { status: 200, headers: { "x-a": "1" } })));
   return out;
 });
-await say("a blob's type does not replace a given content type", () => new Response(new Blob(["b"], { type: "x/blob" }), { headers: { "content-type": "x/given" } }));
-await say("a stream for the body", () => new Response(new Response("streamed").body, { status: 201, headers: { "x-a": "1" } }));
+await say(
+  "a blob's type does not replace a given content type",
+  () => new Response(new Blob(["b"], { type: "x/blob" }), { headers: { "content-type": "x/given" } }),
+);
+await say(
+  "a stream for the body",
+  () => new Response(new Response("streamed").body, { status: 201, headers: { "x-a": "1" } }),
+);
 await say("a used body", () => {
   const first = new Response("used");
   void first.text();
@@ -232,12 +331,14 @@ await say("in a loop", () => {
   return sum;
 });
 
-const view: View = { id: 7, title: "a \"title\"", tags: ["x", "y"] };
+const view: View = { id: 7, title: 'a "title"', tags: ["x", "y"] };
 await say("json with headers", () => jsonWithHeaders(view, "r1"));
 await say("json with a status", () => jsonWithStatus(view, 201));
 await say("json with a number for the init", () => jsonWithNumber(view));
 await say("json alone", () => jsonAlone(view));
-await say("json with a content type of its own", () => Response.json(view, { headers: { "content-type": "application/problem+json" } }));
+await say("json with a content type of its own", () =>
+  Response.json(view, { headers: { "content-type": "application/problem+json" } }),
+);
 await say("json with an empty init", () => Response.json(view, {}));
 await say("json with a Headers object", () => Response.json(view, { headers: new Headers({ a: "1" }) }));
 await say("json with an invalid status", () => Response.json(view, { status: 99 }));
@@ -255,7 +356,8 @@ await say("json of what cannot be serialized", async () => {
 });
 await say("json of primitives, null, arrays and untyped objects", async () => {
   const out: string[] = [];
-  for (const value of [null, 1, "text", true, [1, "a", null], JSON.parse('{"b":1,"a":[2]}'), new Date(0), new Map()]) out.push(await describe(Response.json(value, { status: 201, headers: { a: "1" } })));
+  for (const value of [null, 1, "text", true, [1, "a", null], JSON.parse('{"b":1,"a":[2]}'), new Date(0), new Map()])
+    out.push(await describe(Response.json(value, { status: 201, headers: { a: "1" } })));
   return out;
 });
 await say("the value is serialized before the headers are converted", () => {
@@ -316,7 +418,13 @@ class Subclass extends Response {
     super(body, { status: 210, headers: { "x-subclass": "yes" } });
   }
 }
-await say("super() in a subclass", async () => [await describe(new Subclass("s")), new Subclass("s") instanceof Subclass]);
-await say("Reflect.construct with another new.target", () => Reflect.construct(Response, ["r", { status: 211 }], Subclass) instanceof Subclass);
+await say("super() in a subclass", async () => [
+  await describe(new Subclass("s")),
+  new Subclass("s") instanceof Subclass,
+]);
+await say(
+  "Reflect.construct with another new.target",
+  () => Reflect.construct(Response, ["r", { status: 211 }], Subclass) instanceof Subclass,
+);
 
 console.log(lines.join("\n"));

@@ -1,1 +1,2 @@
-export const kept = 1, fileAlone = "file";
+export const kept = 1,
+  fileAlone = "file";

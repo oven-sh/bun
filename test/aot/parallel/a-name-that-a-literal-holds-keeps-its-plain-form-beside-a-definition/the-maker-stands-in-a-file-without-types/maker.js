@@ -1,1 +1,3 @@
-export function server(host, port) { return { host, port }; }
+export function server(host, port) {
+  return { host, port };
+}

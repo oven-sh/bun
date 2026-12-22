@@ -1,8 +1,14 @@
 const unseen = (0, eval)("(x) => x");
-class Kit { constructor() { this.math = Math; } }
+class Kit {
+  constructor() {
+    this.math = Math;
+  }
+}
 const kits = [new Kit(), new Kit(), new Kit(), new Kit()];
 kits.push(unseen({ math: { floor: () => -1 } }));
-function noise() { return unseen(0); }
+function noise() {
+  return unseen(0);
+}
 function read(i) {
   const kit = kits[i];
   const floor = kit.math.floor;

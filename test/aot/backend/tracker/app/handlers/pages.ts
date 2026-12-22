@@ -4,7 +4,15 @@ import { wordsOf } from "../excerpt";
 import { parseFilters, positiveInteger, wholeNumber } from "../filters";
 import { html, notModified, searchParams, seeOther } from "../http";
 import { adminStats } from "../queries/admin";
-import { commentsOf, countByLabel, countByState, findIssue, findProject, labelsOf, listIssues } from "../queries/issues";
+import {
+  commentsOf,
+  countByLabel,
+  countByState,
+  findIssue,
+  findProject,
+  labelsOf,
+  listIssues,
+} from "../queries/issues";
 import { listProjects, newestIssues } from "../queries/projects";
 import { countHits, searchIssues } from "../queries/search";
 import { commentsBy, countWritten, findUser, issuesBy } from "../queries/users";
@@ -44,7 +52,10 @@ export async function issueListPage(request: BunRequest<"/p/:project/issues">): 
 
 export async function issuePage(request: BunRequest<"/p/:project/issues/:number">): Promise<Response> {
   const number = positiveInteger(request.params.number);
-  const [session, found] = await Promise.all([findSession(request), number === null ? null : findIssue(request.params.project, number)]);
+  const [session, found] = await Promise.all([
+    findSession(request),
+    number === null ? null : findIssue(request.params.project, number),
+  ]);
   if (!found) return notFoundPage(session);
   const { project, issue } = found;
 
@@ -83,7 +94,13 @@ export async function homePage(request: BunRequest<"/">): Promise<Response> {
 export function stylesheetFile(request: Request): Response {
   return (
     notModified(request, stylesheetTag) ??
-    new Response(stylesheet, { headers: { "Content-Type": "text/css; charset=utf-8", ETag: stylesheetTag, "Cache-Control": "public, max-age=3600" } })
+    new Response(stylesheet, {
+      headers: {
+        "Content-Type": "text/css; charset=utf-8",
+        ETag: stylesheetTag,
+        "Cache-Control": "public, max-age=3600",
+      },
+    })
   );
 }
 
@@ -111,7 +128,11 @@ export async function searchPage(request: BunRequest<"/search">): Promise<Respon
 export async function loadProfile(login: string): Promise<Profile | null> {
   const user = await findUser(login);
   if (!user) return null;
-  const [counts, issues, comments] = await Promise.all([countWritten(user.id), issuesBy(user.id, 10), commentsBy(user.id, 10)]);
+  const [counts, issues, comments] = await Promise.all([
+    countWritten(user.id),
+    issuesBy(user.id, 10),
+    commentsBy(user.id, 10),
+  ]);
   return { user, issueCount: counts.issues, commentCount: counts.comments, issues, comments };
 }
 
@@ -124,6 +145,7 @@ export async function profilePage(request: BunRequest<"/u/:login">): Promise<Res
 export async function adminPage(request: BunRequest<"/admin">): Promise<Response> {
   const session = await findSession(request);
   if (!session) return seeOther("/login");
-  if (session.user.role !== "admin") return html(errorPage(session, "Forbidden", "This page is for administrators."), 403);
+  if (session.user.role !== "admin")
+    return html(errorPage(session, "Forbidden", "This page is for administrators."), 403);
   return html(layout({ title: "Admin", session, content: adminView(await adminStats()) }));
 }

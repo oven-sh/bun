@@ -5,7 +5,8 @@ function check(letter) {
 }
 
 function collect(letters, start) {
-  let result = start, caught = "";
+  let result = start,
+    caught = "";
   for (let i = 0; i < letters.length; i++) {
     if (result[i] === "a" || result.charCodeAt(0) === 97) check("b");
     try {

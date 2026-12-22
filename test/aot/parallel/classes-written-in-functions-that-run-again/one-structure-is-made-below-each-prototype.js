@@ -4,7 +4,13 @@
 // COUNT: counter:CompiledStructuresCreated <= 6002
 "use strict";
 function make() {
-  return class Lone { constructor(n) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0; this.size = n + work; } };
+  return class Lone {
+    constructor(n) {
+      let work = 0;
+      for (let i = 0; i < 2; i++) work = (work + i) | 0;
+      this.size = n + work;
+    }
+  };
 }
 const older = [];
 for (let each = 0; each < 6000; each++) older.push(make());

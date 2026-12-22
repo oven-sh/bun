@@ -1,5 +1,9 @@
-interface Box { limit: number }
-interface Holder { box: Box }
+interface Box {
+  limit: number;
+}
+interface Holder {
+  box: Box;
+}
 const unseen = (0, eval)("(x) => x");
 function shape(text: string, holder: Holder, count: number): string {
   const box = holder.box;

@@ -11,7 +11,9 @@ function attempt(action) {
   }
 }
 import leaky from "leaky";
-function read() { return leakedCount; }
+function read() {
+  return leakedCount;
+}
 attempt(read);
 attempt(leaky.bump);
 attempt(read);

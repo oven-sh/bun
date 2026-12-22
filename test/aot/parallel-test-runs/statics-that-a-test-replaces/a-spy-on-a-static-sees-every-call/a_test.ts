@@ -16,15 +16,39 @@ test("a spy on JSON.parse", () => {
   expect(spy).toHaveBeenCalledTimes(0);
 });
 test("a spy on Math.floor, Array.isArray, Object.keys and String.fromCharCode", () => {
-  const spies = [spyOn(Math, "floor"), spyOn(Array, "isArray"), spyOn(Object, "keys"), spyOn(String, "fromCharCode"), spyOn(Number, "isInteger")];
-  roads.tell("spied on:", () => [app.floors(values), app.lists([1, [2], "3", []]), app.names([{ a: 1, b: 2 }, {}]), app.letters([72, 105]), app.whole([1, 1.5, "2"])]);
+  const spies = [
+    spyOn(Math, "floor"),
+    spyOn(Array, "isArray"),
+    spyOn(Object, "keys"),
+    spyOn(String, "fromCharCode"),
+    spyOn(Number, "isInteger"),
+  ];
+  roads.tell("spied on:", () => [
+    app.floors(values),
+    app.lists([1, [2], "3", []]),
+    app.names([{ a: 1, b: 2 }, {}]),
+    app.letters([72, 105]),
+    app.whole([1, 1.5, "2"]),
+  ]);
   console.log(spies.map(spy => spy.mock.calls.length).join(" "));
   spies[0]!.mockImplementation(() => 9);
   spies[1]!.mockImplementation(() => true);
   spies[2]!.mockImplementation(() => ["x"]);
   spies[3]!.mockImplementation(() => "?");
   spies[4]!.mockImplementation(() => false);
-  roads.tell("mocked:", () => [app.floors(values), app.lists([1, [2], "3", []]), app.names([{ a: 1, b: 2 }, {}]), app.letters([72, 105]), app.whole([1, 1.5, "2"])]);
+  roads.tell("mocked:", () => [
+    app.floors(values),
+    app.lists([1, [2], "3", []]),
+    app.names([{ a: 1, b: 2 }, {}]),
+    app.letters([72, 105]),
+    app.whole([1, 1.5, "2"]),
+  ]);
   for (const spy of spies) spy.mockRestore();
-  roads.tell("restored:", () => [app.floors(values), app.lists([1, [2], "3", []]), app.names([{ a: 1, b: 2 }, {}]), app.letters([72, 105]), app.whole([1, 1.5, "2"])]);
+  roads.tell("restored:", () => [
+    app.floors(values),
+    app.lists([1, [2], "3", []]),
+    app.names([{ a: 1, b: 2 }, {}]),
+    app.letters([72, 105]),
+    app.whole([1, 1.5, "2"]),
+  ]);
 });

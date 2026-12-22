@@ -30,7 +30,9 @@ function method(run) {
 }
 function constructed(run) {
   let op = "+";
-  class C { constructor(a, b = (op = "*")) {} }
+  class C {
+    constructor(a, b = (op = "*")) {}
+  }
   op = "-";
   run(() => new C());
   return eval("(function made(a, b) { return a " + op + " b; })")(6, 7);

@@ -8,8 +8,14 @@ test("who calls the factory", async () => {
   vi.doMock("./shelf.mjs", () => ({ before: 7 }));
   await import("./crate.mjs").catch(() => {});
   vi.doUnmock("./shelf.mjs");
-  mock.module("./crate.mjs", () => { order.push("factory"); return { before: 7 }; });
+  mock.module("./crate.mjs", () => {
+    order.push("factory");
+    return { before: 7 };
+  });
   order.push("behind the call");
-  await import("./crate.mjs").then(it => order.push("loaded " + Object.keys(it).sort().join("+")), error => order.push("refused " + error.message));
+  await import("./crate.mjs").then(
+    it => order.push("loaded " + Object.keys(it).sort().join("+")),
+    error => order.push("refused " + error.message),
+  );
   console.log("SAID", order.join(" > "));
 });

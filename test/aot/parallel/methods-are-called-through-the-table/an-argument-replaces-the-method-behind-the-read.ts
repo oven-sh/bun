@@ -1,8 +1,26 @@
-interface Ruler { scaled(by: number): number }
-class Short implements Ruler { constructor(readonly n: number) {} scaled(by: number) { return this.n * by; } }
-class Long implements Ruler { constructor(readonly n: number) {} scaled(by: number) { return this.n * by + 1; } }
+interface Ruler {
+  scaled(by: number): number;
+}
+class Short implements Ruler {
+  constructor(readonly n: number) {}
+  scaled(by: number) {
+    return this.n * by;
+  }
+}
+class Long implements Ruler {
+  constructor(readonly n: number) {}
+  scaled(by: number) {
+    return this.n * by + 1;
+  }
+}
 let asked = 0;
-function next(): number { if (++asked === 20) Short.prototype.scaled = function () { return 1000; }; return 1; }
+function next(): number {
+  if (++asked === 20)
+    Short.prototype.scaled = function () {
+      return 1000;
+    };
+  return 1;
+}
 function sum(rulers: Ruler[], turns: number) {
   let total = 0;
   for (let turn = 0; turn < turns; turn++) total += rulers[turn & 3].scaled(next());

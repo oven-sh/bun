@@ -1,12 +1,16 @@
 // The value on the right of a pattern is evaluated before the keys of its targets and its defaults, which are written before it.
 function keyOfTarget() {
-  const box = { field: {} }, names = {};
+  const box = { field: {} },
+    names = {};
   [names[typeof box.field]] = [((box.field = 1), 5)];
   return Object.keys(names).join();
 }
 function keyOfNestedTarget() {
-  const box = { field: () => 1 }, names = {};
-  ({ a: [...names[typeof box.field]] } = { a: [(box.field = "text")] });
+  const box = { field: () => 1 },
+    names = {};
+  ({
+    a: [...names[typeof box.field]],
+  } = { a: [(box.field = "text")] });
   return Object.keys(names).join();
 }
 function defaultOfItem() {
@@ -28,7 +32,8 @@ function keyOfProperty() {
   return value;
 }
 function keyOfStore() {
-  const box = { field: {} }, names = {};
+  const box = { field: {} },
+    names = {};
   names[typeof box.field] = box.field = 1;
   return Object.keys(names).join();
 }

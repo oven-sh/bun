@@ -244,7 +244,7 @@ export function splitDeclarationsIntoFiles(
       .filter(unit => /^(?:\s|\/\/[^\n]*\n|\/\*[^]*?\*\/)*(?:let|var|using|await\s+using|export)\b/.test(unit.text))
       .flatMap(unit => unit.defines),
   );
-  for (let hasChanged = true; hasChanged; ) {
+  for (let hasChanged = true; hasChanged;) {
     hasChanged = false;
     const staying = new Set(merged.filter(unit => unit.kind === "stays").flatMap(unit => unit.defines));
     for (const unit of merged) {
@@ -257,7 +257,7 @@ export function splitDeclarationsIntoFiles(
     }
     // A function that names what stays can only be called once the first file has run that far. What is worked out while its own file loads may call it, straight or through other functions, so it stays too.
     const late = new Set<string>();
-    for (let hasGrown = true; hasGrown; ) {
+    for (let hasGrown = true; hasGrown;) {
       hasGrown = false;
       for (const unit of merged) {
         if (unit.kind !== "a function" || unit.defines.every(name => late.has(name))) continue;

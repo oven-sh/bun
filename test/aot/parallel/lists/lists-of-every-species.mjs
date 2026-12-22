@@ -1,4 +1,15 @@
-const show = (x) => (typeof x === "symbol" ? "sym" : Array.isArray(x) ? "[" + x.length + "]" : typeof x === "object" && x !== null ? "o" : typeof x === "function" ? "f" : Object.is(x, -0) ? "-0" : String(x));
+const show = x =>
+  typeof x === "symbol"
+    ? "sym"
+    : Array.isArray(x)
+      ? "[" + x.length + "]"
+      : typeof x === "object" && x !== null
+        ? "o"
+        : typeof x === "function"
+          ? "f"
+          : Object.is(x, -0)
+            ? "-0"
+            : String(x);
 const makers = [
   () => [1, 2, 3, 4, 5],
   () => [1.5, 2, 3.25, 4, 5],
@@ -11,8 +22,18 @@ const makers = [
   () => [],
   () => new Array(5),
   () => new Array(0),
-  () => (() => { const a = []; a.length = 6; return a; })(),
-  () => (() => { const a = [1, 2, 3]; a[200000] = 7; return a; })(),
+  () =>
+    (() => {
+      const a = [];
+      a.length = 6;
+      return a;
+    })(),
+  () =>
+    (() => {
+      const a = [1, 2, 3];
+      a[200000] = 7;
+      return a;
+    })(),
   () => Object.freeze([1, 2, 3]),
   () => Object.freeze([1.5, 2.5]),
   () => Object.freeze(["a", "b"]),
@@ -22,13 +43,41 @@ const makers = [
   () => new (class A extends Array {})(),
   () => new (class A extends Array {})("a", "b"),
   () => Object.setPrototypeOf([1, 2, , 4], { 2: "inherited" }),
-  () => Object.setPrototypeOf([1, 2, , 4], Object.defineProperty({}, 2, { get() { return "above"; }, configurable: true })),
-  () => Object.setPrototypeOf(["a", , "c"], Object.defineProperty([], 1, { set(v) {}, get() { return 7; }, configurable: true })),
-  () => Object.setPrototypeOf([1.5, 2.5, , ], new Proxy([], {})),
+  () =>
+    Object.setPrototypeOf(
+      [1, 2, , 4],
+      Object.defineProperty({}, 2, {
+        get() {
+          return "above";
+        },
+        configurable: true,
+      }),
+    ),
+  () =>
+    Object.setPrototypeOf(
+      ["a", , "c"],
+      Object.defineProperty([], 1, {
+        set(v) {},
+        get() {
+          return 7;
+        },
+        configurable: true,
+      }),
+    ),
+  () => Object.setPrototypeOf([1.5, 2.5, ,], new Proxy([], {})),
   () => Object.setPrototypeOf(["a", "b"], null),
-  () => Object.defineProperty([1, 2, 3], 1, { get() { return "got"; }, configurable: true }),
+  () =>
+    Object.defineProperty([1, 2, 3], 1, {
+      get() {
+        return "got";
+      },
+      configurable: true,
+    }),
   () => Object.defineProperty(["a", "b", "c"], 1, { writable: false }),
-  () => (function () { return arguments; })(1, "b", 3),
+  () =>
+    (function () {
+      return arguments;
+    })(1, "b", 3),
   () => ({ 0: "a", 1: 2, length: 3 }),
   () => ({ x: 1 }),
   () => new String("text"),
@@ -52,72 +101,140 @@ const makers = [
   () => [...new Array(3)],
   () => [, , 1].slice(),
   () => new Array(3).slice(),
-  () => (() => { const a = [1, 2, 3]; a.pop(); a.pop(); a.pop(); return a; })(),
-  () => (() => { const a = ["a", "b", "c"]; a.shift(); return a; })(),
-  () => (() => { const a = [1, 2, 3]; a[1] = 2.5; a[2] = "z"; return a; })(),
-  () => (function (a, b) {}),
+  () =>
+    (() => {
+      const a = [1, 2, 3];
+      a.pop();
+      a.pop();
+      a.pop();
+      return a;
+    })(),
+  () =>
+    (() => {
+      const a = ["a", "b", "c"];
+      a.shift();
+      return a;
+    })(),
+  () =>
+    (() => {
+      const a = [1, 2, 3];
+      a[1] = 2.5;
+      a[2] = "z";
+      return a;
+    })(),
+  () => function (a, b) {},
   () => undefined,
   () => null,
   () => 5,
   () => 5n,
   () => Symbol.iterator,
-  () => (() => { const a = new Array(2); a.length = 40; a.length = 3; return a; })(),
+  () =>
+    (() => {
+      const a = new Array(2);
+      a.length = 40;
+      a.length = 3;
+      return a;
+    })(),
 ];
 function readOf(list, i, want) {
-  const x = list[i]; return x === undefined ? "u" : typeof x + ":" + show(x);
+  const x = list[i];
+  return x === undefined ? "u" : typeof x + ":" + show(x);
 }
 function sumOf(list, i, want) {
-  let s = 0; for (let k = 0; k < 4; k++) s += +list[k] || 0.5; return s;
+  let s = 0;
+  for (let k = 0; k < 4; k++) s += +list[k] || 0.5;
+  return s;
 }
 function eqOf(list, i, want) {
-  let c = 0; for (let k = 0; k < 4; k++) if (list[k] === list[k + 1]) c++; return c + ":" + (list[i] === want);
+  let c = 0;
+  for (let k = 0; k < 4; k++) if (list[k] === list[k + 1]) c++;
+  return c + ":" + (list[i] === want);
 }
 function loopOf(list, i, want) {
-  let t = ""; for (let k = 0; k < list.length && k < 8; k++) t += show(list[k]) + ","; return t;
+  let t = "";
+  for (let k = 0; k < list.length && k < 8; k++) t += show(list[k]) + ",";
+  return t;
 }
 function ofOf(list, i, want) {
-  let t = ""; for (const x of list) { t += show(x) + ";"; if (t.length > 60) break; } return t;
+  let t = "";
+  for (const x of list) {
+    t += show(x) + ";";
+    if (t.length > 60) break;
+  }
+  return t;
 }
 function rowsOf(list, i, want) {
-  let c = 0; const all = [list, list]; for (let y = 0; y < 2; y++) for (let k = 0; k < 3; k++) if (all[y][k] !== all[0][0]) c++; return c;
+  let c = 0;
+  const all = [list, list];
+  for (let y = 0; y < 2; y++) for (let k = 0; k < 3; k++) if (all[y][k] !== all[0][0]) c++;
+  return c;
 }
 function includesOf(list, i, want) {
   return list.includes(want) + ":" + list.indexOf(want) + ":" + list.at(-1);
 }
 function findOf(list, i, want) {
-  return show(list.find((x) => x === want)) + list.some((x) => !x) + list.filter(Boolean).length;
+  return show(list.find(x => x === want)) + list.some(x => !x) + list.filter(Boolean).length;
 }
 function hasOf(list, i, want) {
   return (i in list) + ":" + Object.hasOwn(list, i) + ":" + show(list[i]?.x);
 }
 function destrOf(list, i, want) {
-  const [a, b, ...c] = list; return show(a) + show(b) + c.length;
+  const [a, b, ...c] = list;
+  return show(a) + show(b) + c.length;
 }
 function storeOf(list, i, want) {
-  list[i] = want; return show(list[i]) + list.length;
+  list[i] = want;
+  return show(list[i]) + list.length;
 }
 function bumpOf(list, i, want) {
-  list[i]++; return show(list[i]);
+  list[i]++;
+  return show(list[i]);
 }
 function pushOf(list, i, want) {
-  const n = list.push(want); return n + show(list[n - 1]);
+  const n = list.push(want);
+  return n + show(list[n - 1]);
 }
 function swapOf(list, i, want) {
-  const x = list[0]; list[0] = list[1]; list[1] = x; return show(list[0]) + show(list[1]);
+  const x = list[0];
+  list[0] = list[1];
+  list[1] = x;
+  return show(list[0]) + show(list[1]);
 }
 function fillloopOf(list, i, want) {
-  for (let k = 0; k < 4; k++) list[k] = k * 1.5; return show(list[2]) + list.length;
+  for (let k = 0; k < 4; k++) list[k] = k * 1.5;
+  return show(list[2]) + list.length;
 }
 function fillintOf(list, i, want) {
-  for (let k = 0; k < list.length && k < 6; k++) list[k] = k; return show(list[1]) + list.length;
+  for (let k = 0; k < list.length && k < 6; k++) list[k] = k;
+  return show(list[1]) + list.length;
 }
 function popOf(list, i, want) {
   return show(list.pop()) + list.length;
 }
 function compoundOf(list, i, want) {
-  list[i] += want; return show(list[i]);
+  list[i] += want;
+  return show(list[i]);
 }
-for (const f of [readOf, sumOf, eqOf, loopOf, ofOf, rowsOf, includesOf, findOf, hasOf, destrOf, storeOf, bumpOf, pushOf, swapOf, fillloopOf, fillintOf, popOf, compoundOf]) {
+for (const f of [
+  readOf,
+  sumOf,
+  eqOf,
+  loopOf,
+  ofOf,
+  rowsOf,
+  includesOf,
+  findOf,
+  hasOf,
+  destrOf,
+  storeOf,
+  bumpOf,
+  pushOf,
+  swapOf,
+  fillloopOf,
+  fillintOf,
+  popOf,
+  compoundOf,
+]) {
   let line = f.name;
   for (let t = 0; t < 3; t++)
     for (let m = 0; m < makers.length; m++)

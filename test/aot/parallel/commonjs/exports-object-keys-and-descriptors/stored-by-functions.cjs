@@ -19,7 +19,12 @@ exports.storeByName = function storeByName(name, value) {
   exports[name] = value;
 };
 exports.define = function define() {
-  Object.defineProperty(exports, "definedGetter", { enumerable: true, get() { return exports.first; } });
+  Object.defineProperty(exports, "definedGetter", {
+    enumerable: true,
+    get() {
+      return exports.first;
+    },
+  });
   Object.defineProperty(exports, "definedFixed", { value: "fixed" });
   exports.definedFixed = "ignored in sloppy code";
 };

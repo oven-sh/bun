@@ -6,7 +6,8 @@ import tallies from "./tallies.cjs";
 import untouched from "./untouched.cjs";
 import { weights } from "./names.mjs";
 
-const show = value => (typeof value === "object" && value !== null ? "{" + Object.keys(value).join() + "}" : String(value));
+const show = value =>
+  typeof value === "object" && value !== null ? "{" + Object.keys(value).join() + "}" : String(value);
 console.log(show(tallies), show(rooms), show(weights), show(shelf), show(handed), show(emptied), show(untouched));
 try {
   console.log(rooms());

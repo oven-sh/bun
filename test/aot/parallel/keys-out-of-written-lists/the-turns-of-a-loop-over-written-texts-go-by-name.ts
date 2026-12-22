@@ -1,6 +1,10 @@
 // STATISTIC: ConstantKeyLoopsFullyUnrolled >= 2
 // STATISTIC: ConstantArrayElementsFolded >= 5
-class Peg { x = 1; y = 2; z = 3; }
+class Peg {
+  x = 1;
+  y = 2;
+  z = 3;
+}
 function sum(peg: Peg): number {
   let total = 0;
   for (const side of ["x", "y", "z"] as const) total = total * 10 + peg[side];

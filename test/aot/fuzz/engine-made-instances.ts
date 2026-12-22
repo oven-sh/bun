@@ -6,4 +6,5 @@
 import type { Random } from "./random";
 import { generateWith } from "./two-roads";
 
-export const generate = (random: Random, typed: boolean) => generateWith(random, typed, { road: "an instance that is handed out" });
+export const generate = (random: Random, typed: boolean) =>
+  generateWith(random, typed, { road: "an instance that is handed out" });

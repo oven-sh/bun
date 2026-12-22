@@ -1,6 +1,7 @@
 // Control: an `if` in place of the `switch` always built.
 function count(list, from, to) {
-  let zeros = 0, i = from;
+  let zeros = 0,
+    i = from;
   while (i < to) {
     if (list[i] === 0) zeros++;
     i += 1;

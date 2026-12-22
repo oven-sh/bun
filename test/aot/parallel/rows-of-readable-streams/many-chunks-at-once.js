@@ -15,5 +15,12 @@ const now = reader.readMany();
 const later = reader.readMany();
 push(7);
 const then = await later;
-console.log(Object.keys(now).join(), Array.isArray(now.value), now.value[0] === crate, now.value[1], now.size, now.done);
+console.log(
+  Object.keys(now).join(),
+  Array.isArray(now.value),
+  now.value[0] === crate,
+  now.value[1],
+  now.size,
+  now.done,
+);
 console.log(later instanceof Promise, Object.keys(then).join(), then.value.join(), then.done);

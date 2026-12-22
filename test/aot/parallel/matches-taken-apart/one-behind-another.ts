@@ -74,13 +74,30 @@ function subjectWithToString(a: { toString(): string }): string {
 const kept: any[] = [];
 for (const a of unseen(["color=red", "plain", "n=42"]))
   for (const b of unseen(["size:7", "x=12", ""])) {
-    told.push(nested(a, b), withCallBetween(a, b), keptWithCallBetween(a, b, kept), matchOfAGroup(a), replacedBetween(a));
-    told.push(subjectWithToString({ toString() { inner(b); return a; } }));
+    told.push(
+      nested(a, b),
+      withCallBetween(a, b),
+      keptWithCallBetween(a, b, kept),
+      matchOfAGroup(a),
+      replacedBetween(a),
+    );
+    told.push(
+      subjectWithToString({
+        toString() {
+          inner(b);
+          return a;
+        },
+      }),
+    );
     const steps = acrossAYield(a);
     const step = steps.next();
     told.push(String(step.value) + (step.done ? "" : steps.next(b).value));
   }
 told.push(inALoop(unseen(["a=1", "b", "c=23", "d=x"])));
 for (const m of kept) told.push(JSON.stringify(m) + m.index + m.input);
-const waited = await Promise.all([acrossAnAwait(unseen("k=v"), unseen("1")), acrossAnAwait(unseen("q=w9"), unseen("23")), acrossAnAwait(unseen("none"), unseen("4"))]);
+const waited = await Promise.all([
+  acrossAnAwait(unseen("k=v"), unseen("1")),
+  acrossAnAwait(unseen("q=w9"), unseen("23")),
+  acrossAnAwait(unseen("none"), unseen("4")),
+]);
 console.log(told.concat(waited).join("\n"));

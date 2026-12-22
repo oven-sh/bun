@@ -1,10 +1,23 @@
 const notes = [];
 const told = error => "!" + error.name;
-const show = value => (typeof value === "function" ? "function" : Array.isArray(value) ? "[" + value.map(show).join() + "]" : typeof value === "object" && value ? "{" + Object.keys(value).map(name => name + ":" + show(value[name])).join() + "}" : typeof value === "string" ? value : String(value));
+const show = value =>
+  typeof value === "function"
+    ? "function"
+    : Array.isArray(value)
+      ? "[" + value.map(show).join() + "]"
+      : typeof value === "object" && value
+        ? "{" +
+          Object.keys(value)
+            .map(name => name + ":" + show(value[name]))
+            .join() +
+          "}"
+        : typeof value === "string"
+          ? value
+          : String(value);
 const note = value => void notes.push(show(value));
 let outer = 0;
 function* gen(n) {
-  for (let i = 0; i < n; i++) yield () => (outer++);
+  for (let i = 0; i < n; i++) yield () => outer++;
 }
 function* second(n) {
   try {
@@ -27,8 +40,8 @@ function use(it, n) {
 try {
   const n = JSON.parse("3");
   for (let round = 0; round < 2; round++) {
-      const made = gen(n);
-      use(made, n);
+    const made = gen(n);
+    use(made, n);
   }
 } catch (error) {
   notes.push("left" + told(error));

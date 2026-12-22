@@ -1,5 +1,7 @@
 import { test } from "bun:test";
-const jobs = async n => { for (let job = 0; job < n; job++) await 0; };
+const jobs = async n => {
+  for (let job = 0; job < n; job++) await 0;
+};
 test("b", async () => {
   globalThis.late.reject(new RangeError("late"));
   await jobs(60);

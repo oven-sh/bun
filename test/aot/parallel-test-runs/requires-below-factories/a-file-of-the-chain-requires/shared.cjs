@@ -1,1 +1,3 @@
-const { rate } = require("./rate"); console.log("SAID shared runs", rate); exports.shared = () => rate;
+const { rate } = require("./rate");
+console.log("SAID shared runs", rate);
+exports.shared = () => rate;

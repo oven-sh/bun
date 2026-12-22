@@ -1,7 +1,9 @@
 class Bare {}
 class Barer extends Bare {}
 class Barest extends Barer {}
-class Kept { held = 1; }
+class Kept {
+  held = 1;
+}
 class Keeper extends Kept {}
 class Keepest extends Keeper {}
 const bare = [new Bare(), new Barer(), new Barest(), 5];

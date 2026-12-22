@@ -13,7 +13,11 @@ class Short extends Text {
 }
 class Joined extends Text {
   readonly depth: number;
-  constructor(readonly left: Text, readonly right: Text, readonly size: number) {
+  constructor(
+    readonly left: Text,
+    readonly right: Text,
+    readonly size: number,
+  ) {
     super();
     this.depth = (left.depth > right.depth ? left.depth : right.depth) + 1;
   }
@@ -56,4 +60,14 @@ const without: any = new Joined(short, deep, 1);
 delete without.depth;
 others.push(without);
 console.log([short, deep, ...others].map(depthOf).join(" "));
-console.log(others.map(other => { try { return join(other, short).depth; } catch (error) { return (error as Error).constructor.name; } }).join(" "));
+console.log(
+  others
+    .map(other => {
+      try {
+        return join(other, short).depth;
+      } catch (error) {
+        return (error as Error).constructor.name;
+      }
+    })
+    .join(" "),
+);

@@ -4,7 +4,10 @@
 // the difference divided by (rounds * 4096) is instructions per character. main.go and main.rs are the same kernels.
 import type { int32 } from "bun";
 
-const text = Array.from({ length: 4096 }, (_, i) => "the quick brown fox jumps over the lazy dog, again & again. "[i % 60]).join("");
+const text = Array.from(
+  { length: 4096 },
+  (_, i) => "the quick brown fox jumps over the lazy dog, again & again. "[i % 60],
+).join("");
 const bytes = new Uint8Array(8192);
 
 function copy(text: string, bytes: Uint8Array): number {
@@ -51,7 +54,8 @@ function scan32(text: string): number {
   let at: int32 = 0;
   while (at < text.length) {
     const character = text[at];
-    if (character === "`" || character === "*" || character === "[" || character === "@" || character === "#") found = (found + 1) | 0;
+    if (character === "`" || character === "*" || character === "[" || character === "@" || character === "#")
+      found = (found + 1) | 0;
     at++;
   }
   return found + at;
@@ -162,7 +166,6 @@ for (let round = Number(rounds); round > 0; round--) {
     out.length = 0;
     out.rare(text);
     result = out.length;
-  }
-  else result = sum(bytes);
+  } else result = sum(bytes);
 }
 console.log(kernel, result);

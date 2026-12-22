@@ -6,7 +6,16 @@ const server = http.createServer((req, res) => {
   console.log(req.method, req.url, Reflect.ownKeys(req).map(shown).join(" "));
   for (const key of Reflect.ownKeys(req)) {
     const { value, writable, enumerable, configurable } = Object.getOwnPropertyDescriptor(req, key);
-    const kind = value === null ? "null" : Array.isArray(value) ? "list of " + value.length : typeof value === "object" ? "object" : typeof value === "function" ? "function" : String(value);
+    const kind =
+      value === null
+        ? "null"
+        : Array.isArray(value)
+          ? "list of " + value.length
+          : typeof value === "object"
+            ? "object"
+            : typeof value === "function"
+              ? "function"
+              : String(value);
     console.log(" ", shown(key), kind, writable, enumerable, configurable);
   }
   req.resume();

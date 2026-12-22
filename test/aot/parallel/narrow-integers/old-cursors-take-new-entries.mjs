@@ -56,7 +56,11 @@ births(30000);
 for (let i = 0; i < 120; i++) {
   const entry = i % 7 === 3 ? undefined : i % 7 === 5 ? null : chain(i);
   const other = i % 5 === 2 ? null : i % 5 === 4 ? undefined : chain(1000 + i);
-  for (const step of [() => cursor.step(entry), () => cursor.stepBeside(entry, other), () => cursor.stepTwice(entry, other)]) {
+  for (const step of [
+    () => cursor.step(entry),
+    () => cursor.stepBeside(entry, other),
+    () => cursor.stepTwice(entry, other),
+  ]) {
     try {
       step();
     } catch (error) {

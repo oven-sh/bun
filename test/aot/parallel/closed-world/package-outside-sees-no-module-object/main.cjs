@@ -2,7 +2,10 @@
 // the compiler relies on that, and what the files of the program export to each other stays in the program. One line for each road from outside to a module object.
 // Flags: --external outside-package --external outside-esm
 const inner = require("./inner.cjs");
-inner.ask().then(lines => { for (const line of lines) console.log(line); console.log("the program goes on: " + inner.secret()); });
+inner.ask().then(lines => {
+  for (const line of lines) console.log(line);
+  console.log("the program goes on: " + inner.secret());
+});
 /* Output:
 module.parent: nothing of the program (object)
 module.parent.parent: nothing of the program (undefined)

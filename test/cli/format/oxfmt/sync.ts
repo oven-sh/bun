@@ -17,12 +17,14 @@ if (source === "--extract" && rest.length === 2) {
   const prettierRoot = resolve(rest[0], "node_modules/prettier");
   const prettier = await import(join(prettierRoot, "index.mjs"));
   const files = new Map<string, Uint8Array>();
-  for (const language of ["js", "ts"]) collect(join(source, "crates/oxc_formatter/tests/fixtures"), language, files, () => false);
+  for (const language of ["js", "ts"])
+    collect(join(source, "crates/oxc_formatter/tests/fixtures"), language, files, () => false);
   for (const language of ["css", "graphql", "json", "markdown", "yaml"]) {
     const found = new Map<string, Uint8Array>();
     collect(join(source, `crates/oxc_formatter_${language}/tests`), "fixtures", found, name => name.endsWith(".rs"));
     // `embedded` has style sheets with placeholders that replace a template's `${}`.
-    for (const [name, bytes] of found) if (!name.startsWith("fixtures/embedded/")) files.set(name.replace("fixtures", language), bytes);
+    for (const [name, bytes] of found)
+      if (!name.startsWith("fixtures/embedded/")) files.set(name.replace("fixtures", language), bytes);
   }
   // One language embedded in another. oxfmt has no snapshots for these.
   for (const kind of ["css-in-js", "gql-in-js", "md-in-js", "xxx-in-js-comment", "xxx-in-md"]) {
@@ -55,9 +57,15 @@ if (source === "--extract" && rest.length === 2) {
     const outputs: [Options, string][] = [];
     for (const options of rowsOfPairs.get(name) ?? rowsOf(name, files)) {
       // Prettier doesn't have the `jsdoc` options.
-      const known = Object.fromEntries(Object.entries(options).flatMap(([name, value]) => (name.startsWith("jsdoc") ? [] : [[name === "variant" ? "parser" : name, value]])));
+      const known = Object.fromEntries(
+        Object.entries(options).flatMap(([name, value]) =>
+          name.startsWith("jsdoc") ? [] : [[name === "variant" ? "parser" : name, value]],
+        ),
+      );
       const input = Buffer.from(bytes).toString();
-      const output: string = await prettier.format(input, { ...known, filepath: name }).catch((error: Error) => `<${error.name}>`);
+      const output: string = await prettier
+        .format(input, { ...known, filepath: name })
+        .catch((error: Error) => `<${error.name}>`);
       outputs.push([options, output]);
     }
     files.set(`${name}.prettier.snap`, Buffer.from(render(outputs)));
@@ -71,6 +79,8 @@ if (source === "--extract" && rest.length === 2) {
   writeFileSync(join(here, "version.json"), JSON.stringify(version, null, 2) + "\n");
   console.log(`${files.size} files`);
 } else {
-  console.error("usage: bun sync.ts <path to a checkout of oxc> <directory with node_modules/prettier> | --extract <part of a path> <directory>");
+  console.error(
+    "usage: bun sync.ts <path to a checkout of oxc> <directory with node_modules/prettier> | --extract <part of a path> <directory>",
+  );
   process.exit(1);
 }

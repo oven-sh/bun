@@ -1,3 +1,5 @@
 import { unit } from "./index.mjs";
 export const sides = 4;
-export function area(w, h) { return w * h + unit; }
+export function area(w, h) {
+  return w * h + unit;
+}

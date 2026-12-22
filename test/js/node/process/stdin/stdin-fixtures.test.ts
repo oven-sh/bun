@@ -1,6 +1,6 @@
 import { spawn } from "child_process";
-import path from "path";
 import { bunExe } from "harness";
+import path from "path";
 
 type Test = {
   file: string;

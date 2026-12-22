@@ -8,14 +8,18 @@ let lines = [];
 let prepare = () => {};
 const server = http.createServer((req, res) => {
   prepare(req);
-  lines.push(JSON.stringify(req.headers) + " " + JSON.stringify(req.rawHeaders) + " " + JSON.stringify(req.headersDistinct));
+  lines.push(
+    JSON.stringify(req.headers) + " " + JSON.stringify(req.rawHeaders) + " " + JSON.stringify(req.headersDistinct),
+  );
   res.end("ok");
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 
 function ask() {
   return new Promise(resolve => {
-    const socket = net.connect(server.address().port, "127.0.0.1", () => socket.write("GET / HTTP/1.1\r\nHost: a\r\nX-One: 1\r\nConnection: close\r\n\r\n"));
+    const socket = net.connect(server.address().port, "127.0.0.1", () =>
+      socket.write("GET / HTTP/1.1\r\nHost: a\r\nX-One: 1\r\nConnection: close\r\n\r\n"),
+    );
     socket.resume();
     socket.on("close", () => setTimeout(resolve, 5));
   });
@@ -36,7 +40,10 @@ const accessor = { configurable: true, get: () => made, set() {} };
 const value = { configurable: true, writable: true, value: made };
 
 await round("nothing is laid");
-for (const [kind, descriptor] of [["an accessor", accessor], ["a value", value]]) {
+for (const [kind, descriptor] of [
+  ["an accessor", accessor],
+  ["a value", value],
+]) {
   prepare = req => Object.defineProperty(req, "rawHeaders", descriptor);
   await round(`${kind} on each request`);
 

@@ -5,7 +5,9 @@ function fib(n) {
   if (n < 2) return n;
   return (fib((n - 1) | 0) + fib((n - 2) | 0)) | 0;
 }
-function work(n) { return fib(n | 0); }
+function work(n) {
+  return fib(n | 0);
+}
 function model(n) {
   const held = { ["a" + far]: 0, ["b" + far]: 1 };
   for (let i = 0; i < n; i++) {

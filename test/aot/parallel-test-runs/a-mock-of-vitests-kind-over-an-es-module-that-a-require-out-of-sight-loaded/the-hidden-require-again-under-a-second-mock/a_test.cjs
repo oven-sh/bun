@@ -1,6 +1,9 @@
 const { test, vi, mock } = require("bun:test");
 const hidden = [require][JSON.parse("0")];
-const cached = () => { const entry = require.cache[require.resolve("./part.mjs")]; return entry ? String(entry.exports?.a) : "no entry"; };
+const cached = () => {
+  const entry = require.cache[require.resolve("./part.mjs")];
+  return entry ? String(entry.exports?.a) : "no entry";
+};
 test("t", async () => {
   const held = hidden("./part.mjs");
   console.log("SAID first", held.a, cached());

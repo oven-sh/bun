@@ -19,4 +19,14 @@ function over(list, seen) {
   return [() => seen, () => (seen += "!")];
 }
 const [read, add] = over(["a", "b"], ">");
-console.log(sum(0, 7)(), sum(1, 7)(), sum(4, 7)(), until(5, 0)(), until(0, 3)(), read(), add(), read(), over([], "-")[0]());
+console.log(
+  sum(0, 7)(),
+  sum(1, 7)(),
+  sum(4, 7)(),
+  until(5, 0)(),
+  until(0, 3)(),
+  read(),
+  add(),
+  read(),
+  over([], "-")[0](),
+);

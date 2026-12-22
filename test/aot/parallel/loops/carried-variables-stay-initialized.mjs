@@ -6,7 +6,24 @@ const notes = [];
 let total = 0;
 try {
   for (let turn0 = 0; turn0 < list.length && turn0 < 12; turn0++) {
-    notes.push(String(list.some(function (value0, index0, array0) { notes.push(String(list.findIndex((value1, index1, array1) => { total += captured; return value1 > captured; }))); return (value0) === this.mark; }, { mark: 1 })));
+    notes.push(
+      String(
+        list.some(
+          function (value0, index0, array0) {
+            notes.push(
+              String(
+                list.findIndex((value1, index1, array1) => {
+                  total += captured;
+                  return value1 > captured;
+                }),
+              ),
+            );
+            return value0 === this.mark;
+          },
+          { mark: 1 },
+        ),
+      ),
+    );
     total += Number(list[turn0 * 0.5 + 0.5]);
     list[turn0 + 1] = captured;
   }

@@ -1,7 +1,12 @@
 class Tally {
   n: any;
-  constructor() { this.n = 0; }
-  get count() { this.n = this.n + 1; return this.n; }
+  constructor() {
+    this.n = 0;
+  }
+  get count() {
+    this.n = this.n + 1;
+    return this.n;
+  }
 }
 function run(rows: any, times: any, key: any): string {
   const out: string[] = [];

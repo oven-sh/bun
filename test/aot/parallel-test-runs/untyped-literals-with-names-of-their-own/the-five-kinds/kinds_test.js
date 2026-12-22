@@ -62,7 +62,12 @@ test("a variable that holds the one or the other", () => {
 
 test("a list stored under a name of one element", () => {
   function define(tools) {
-    const ring = { parts: [{ tag: "t", begin: tools.word }, { begin: /a/, end: /b/, inner: [] }] };
+    const ring = {
+      parts: [
+        { tag: "t", begin: tools.word },
+        { begin: /a/, end: /b/, inner: [] },
+      ],
+    };
     ring.parts[1].inner = [ring];
     ring.parts[1].more = [ring];
     return ring;
@@ -70,7 +75,11 @@ test("a list stored under a name of one element", () => {
   let n = 0;
   for (let turn = 0; turn < 300; turn++) {
     const ring = define({ word: "w" + turn });
-    n += ring.parts[1].inner.length + ring.parts[1].more.length + (ring.parts[1].inner[0] === ring ? 1 : 0) + (ring.parts[0].inner === undefined ? 1 : 0);
+    n +=
+      ring.parts[1].inner.length +
+      ring.parts[1].more.length +
+      (ring.parts[1].inner[0] === ring ? 1 : 0) +
+      (ring.parts[0].inner === undefined ? 1 : 0);
   }
   console.log(n);
 });

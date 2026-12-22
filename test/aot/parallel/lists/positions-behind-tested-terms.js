@@ -2,7 +2,7 @@
 // STATISTIC: IndexesProvenByTestedTerms >= 300
 function f0_0_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 1); i++) {
+  for (let i = -1; i < a.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -10,7 +10,7 @@ function f0_0_0_0(a, b, c, m) {
 }
 function f0_0_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 2) > i; i++) {
+  for (let i = -1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -18,7 +18,7 @@ function f0_0_1_1(a, b, c, m) {
 }
 function f0_0_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length + 1); i++) {
+  for (let i = -1; i < a.length + 1; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -26,7 +26,7 @@ function f0_0_2_0(a, b, c, m) {
 }
 function f0_0_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - n) > i; i++) {
+  for (let i = -1; a.length - n > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -34,7 +34,7 @@ function f0_0_3_1(a, b, c, m) {
 }
 function f0_0_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (m - 1); i++) {
+  for (let i = -1; i < m - 1; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -42,7 +42,7 @@ function f0_0_4_0(a, b, c, m) {
 }
 function f0_0_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (b.length - 1) > i; i++) {
+  for (let i = -1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -50,7 +50,7 @@ function f0_0_5_1(a, b, c, m) {
 }
 function f0_1_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 1) > i; i++) {
+  for (let i = 0; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -58,7 +58,7 @@ function f0_1_0_1(a, b, c, m) {
 }
 function f0_1_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 2); i++) {
+  for (let i = 0; i < a.length - 2; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -66,7 +66,7 @@ function f0_1_1_0(a, b, c, m) {
 }
 function f0_1_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length + 1) > i; i++) {
+  for (let i = 0; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -74,7 +74,7 @@ function f0_1_2_1(a, b, c, m) {
 }
 function f0_1_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - n); i++) {
+  for (let i = 0; i < a.length - n; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -82,7 +82,7 @@ function f0_1_3_0(a, b, c, m) {
 }
 function f0_1_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (m - 1) > i; i++) {
+  for (let i = 0; m - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -90,7 +90,7 @@ function f0_1_4_1(a, b, c, m) {
 }
 function f0_1_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (b.length - 1); i++) {
+  for (let i = 0; i < b.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -98,7 +98,7 @@ function f0_1_5_0(a, b, c, m) {
 }
 function f0_2_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 1); i++) {
+  for (let i = 1; i < a.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -106,7 +106,7 @@ function f0_2_0_0(a, b, c, m) {
 }
 function f0_2_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 2) > i; i++) {
+  for (let i = 1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -114,7 +114,7 @@ function f0_2_1_1(a, b, c, m) {
 }
 function f0_2_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length + 1); i++) {
+  for (let i = 1; i < a.length + 1; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -122,7 +122,7 @@ function f0_2_2_0(a, b, c, m) {
 }
 function f0_2_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - n) > i; i++) {
+  for (let i = 1; a.length - n > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -130,7 +130,7 @@ function f0_2_3_1(a, b, c, m) {
 }
 function f0_2_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (m - 1); i++) {
+  for (let i = 1; i < m - 1; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -138,7 +138,7 @@ function f0_2_4_0(a, b, c, m) {
 }
 function f0_2_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (b.length - 1) > i; i++) {
+  for (let i = 1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i - 1] + a[i] + a[i + 1];
   }
@@ -146,7 +146,7 @@ function f0_2_5_1(a, b, c, m) {
 }
 function f1_0_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 1) > i; i++) {
+  for (let i = -1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -154,7 +154,7 @@ function f1_0_0_1(a, b, c, m) {
 }
 function f1_0_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 2); i++) {
+  for (let i = -1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -162,7 +162,7 @@ function f1_0_1_0(a, b, c, m) {
 }
 function f1_0_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length + 1) > i; i++) {
+  for (let i = -1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -170,7 +170,7 @@ function f1_0_2_1(a, b, c, m) {
 }
 function f1_0_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - n); i++) {
+  for (let i = -1; i < a.length - n; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -178,7 +178,7 @@ function f1_0_3_0(a, b, c, m) {
 }
 function f1_0_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (m - 1) > i; i++) {
+  for (let i = -1; m - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -186,7 +186,7 @@ function f1_0_4_1(a, b, c, m) {
 }
 function f1_0_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (b.length - 1); i++) {
+  for (let i = -1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -194,7 +194,7 @@ function f1_0_5_0(a, b, c, m) {
 }
 function f1_1_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 1); i++) {
+  for (let i = 0; i < a.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -202,7 +202,7 @@ function f1_1_0_0(a, b, c, m) {
 }
 function f1_1_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 2) > i; i++) {
+  for (let i = 0; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -210,7 +210,7 @@ function f1_1_1_1(a, b, c, m) {
 }
 function f1_1_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length + 1); i++) {
+  for (let i = 0; i < a.length + 1; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -218,7 +218,7 @@ function f1_1_2_0(a, b, c, m) {
 }
 function f1_1_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - n) > i; i++) {
+  for (let i = 0; a.length - n > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -226,7 +226,7 @@ function f1_1_3_1(a, b, c, m) {
 }
 function f1_1_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (m - 1); i++) {
+  for (let i = 0; i < m - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -234,7 +234,7 @@ function f1_1_4_0(a, b, c, m) {
 }
 function f1_1_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (b.length - 1) > i; i++) {
+  for (let i = 0; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -242,7 +242,7 @@ function f1_1_5_1(a, b, c, m) {
 }
 function f1_2_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 1) > i; i++) {
+  for (let i = 1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -250,7 +250,7 @@ function f1_2_0_1(a, b, c, m) {
 }
 function f1_2_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 2); i++) {
+  for (let i = 1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -258,7 +258,7 @@ function f1_2_1_0(a, b, c, m) {
 }
 function f1_2_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length + 1) > i; i++) {
+  for (let i = 1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -266,7 +266,7 @@ function f1_2_2_1(a, b, c, m) {
 }
 function f1_2_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - n); i++) {
+  for (let i = 1; i < a.length - n; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -274,7 +274,7 @@ function f1_2_3_0(a, b, c, m) {
 }
 function f1_2_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (m - 1) > i; i++) {
+  for (let i = 1; m - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -282,7 +282,7 @@ function f1_2_4_1(a, b, c, m) {
 }
 function f1_2_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (b.length - 1); i++) {
+  for (let i = 1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 2] * 2 - a[i - 2];
   }
@@ -290,7 +290,7 @@ function f1_2_5_0(a, b, c, m) {
 }
 function f2_0_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 1); i++) {
+  for (let i = -1; i < a.length - 1; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -298,7 +298,7 @@ function f2_0_0_0(a, b, c, m) {
 }
 function f2_0_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 2) > i; i++) {
+  for (let i = -1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -306,7 +306,7 @@ function f2_0_1_1(a, b, c, m) {
 }
 function f2_0_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length + 1); i++) {
+  for (let i = -1; i < a.length + 1; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -314,7 +314,7 @@ function f2_0_2_0(a, b, c, m) {
 }
 function f2_0_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - n) > i; i++) {
+  for (let i = -1; a.length - n > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -322,7 +322,7 @@ function f2_0_3_1(a, b, c, m) {
 }
 function f2_0_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (m - 1); i++) {
+  for (let i = -1; i < m - 1; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -330,7 +330,7 @@ function f2_0_4_0(a, b, c, m) {
 }
 function f2_0_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (b.length - 1) > i; i++) {
+  for (let i = -1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -338,7 +338,7 @@ function f2_0_5_1(a, b, c, m) {
 }
 function f2_1_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 1) > i; i++) {
+  for (let i = 0; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -346,7 +346,7 @@ function f2_1_0_1(a, b, c, m) {
 }
 function f2_1_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 2); i++) {
+  for (let i = 0; i < a.length - 2; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -354,7 +354,7 @@ function f2_1_1_0(a, b, c, m) {
 }
 function f2_1_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length + 1) > i; i++) {
+  for (let i = 0; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -362,7 +362,7 @@ function f2_1_2_1(a, b, c, m) {
 }
 function f2_1_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - n); i++) {
+  for (let i = 0; i < a.length - n; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -370,7 +370,7 @@ function f2_1_3_0(a, b, c, m) {
 }
 function f2_1_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (m - 1) > i; i++) {
+  for (let i = 0; m - 1 > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -378,7 +378,7 @@ function f2_1_4_1(a, b, c, m) {
 }
 function f2_1_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (b.length - 1); i++) {
+  for (let i = 0; i < b.length - 1; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -386,7 +386,7 @@ function f2_1_5_0(a, b, c, m) {
 }
 function f2_2_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 1); i++) {
+  for (let i = 1; i < a.length - 1; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -394,7 +394,7 @@ function f2_2_0_0(a, b, c, m) {
 }
 function f2_2_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 2) > i; i++) {
+  for (let i = 1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -402,7 +402,7 @@ function f2_2_1_1(a, b, c, m) {
 }
 function f2_2_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length + 1); i++) {
+  for (let i = 1; i < a.length + 1; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -410,7 +410,7 @@ function f2_2_2_0(a, b, c, m) {
 }
 function f2_2_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - n) > i; i++) {
+  for (let i = 1; a.length - n > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -418,7 +418,7 @@ function f2_2_3_1(a, b, c, m) {
 }
 function f2_2_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (m - 1); i++) {
+  for (let i = 1; i < m - 1; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -426,7 +426,7 @@ function f2_2_4_0(a, b, c, m) {
 }
 function f2_2_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (b.length - 1) > i; i++) {
+  for (let i = 1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     c[i] = (a[i - 1] + a[i] + a[i + 1]) / 3;
   }
@@ -434,7 +434,7 @@ function f2_2_5_1(a, b, c, m) {
 }
 function f3_0_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 1) > i; i++) {
+  for (let i = -1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -442,7 +442,7 @@ function f3_0_0_1(a, b, c, m) {
 }
 function f3_0_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 2); i++) {
+  for (let i = -1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -450,7 +450,7 @@ function f3_0_1_0(a, b, c, m) {
 }
 function f3_0_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length + 1) > i; i++) {
+  for (let i = -1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -458,7 +458,7 @@ function f3_0_2_1(a, b, c, m) {
 }
 function f3_0_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - n); i++) {
+  for (let i = -1; i < a.length - n; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -466,7 +466,7 @@ function f3_0_3_0(a, b, c, m) {
 }
 function f3_0_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (m - 1) > i; i++) {
+  for (let i = -1; m - 1 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -474,7 +474,7 @@ function f3_0_4_1(a, b, c, m) {
 }
 function f3_0_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (b.length - 1); i++) {
+  for (let i = -1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -482,7 +482,7 @@ function f3_0_5_0(a, b, c, m) {
 }
 function f3_1_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 1); i++) {
+  for (let i = 0; i < a.length - 1; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -490,7 +490,7 @@ function f3_1_0_0(a, b, c, m) {
 }
 function f3_1_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 2) > i; i++) {
+  for (let i = 0; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -498,7 +498,7 @@ function f3_1_1_1(a, b, c, m) {
 }
 function f3_1_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length + 1); i++) {
+  for (let i = 0; i < a.length + 1; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -506,7 +506,7 @@ function f3_1_2_0(a, b, c, m) {
 }
 function f3_1_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - n) > i; i++) {
+  for (let i = 0; a.length - n > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -514,7 +514,7 @@ function f3_1_3_1(a, b, c, m) {
 }
 function f3_1_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (m - 1); i++) {
+  for (let i = 0; i < m - 1; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -522,7 +522,7 @@ function f3_1_4_0(a, b, c, m) {
 }
 function f3_1_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (b.length - 1) > i; i++) {
+  for (let i = 0; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -530,7 +530,7 @@ function f3_1_5_1(a, b, c, m) {
 }
 function f3_2_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 1) > i; i++) {
+  for (let i = 1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -538,7 +538,7 @@ function f3_2_0_1(a, b, c, m) {
 }
 function f3_2_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 2); i++) {
+  for (let i = 1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -546,7 +546,7 @@ function f3_2_1_0(a, b, c, m) {
 }
 function f3_2_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length + 1) > i; i++) {
+  for (let i = 1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -554,7 +554,7 @@ function f3_2_2_1(a, b, c, m) {
 }
 function f3_2_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - n); i++) {
+  for (let i = 1; i < a.length - n; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -562,7 +562,7 @@ function f3_2_3_0(a, b, c, m) {
 }
 function f3_2_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (m - 1) > i; i++) {
+  for (let i = 1; m - 1 > i; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -570,7 +570,7 @@ function f3_2_4_1(a, b, c, m) {
 }
 function f3_2_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (b.length - 1); i++) {
+  for (let i = 1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     a[i] = a[i + 1] * 0.5 + 1;
   }
@@ -578,439 +578,565 @@ function f3_2_5_0(a, b, c, m) {
 }
 function f4_0_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 1); i++) {
+  for (let i = -1; i < a.length - 1; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_0_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 2) > i; i++) {
+  for (let i = -1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_0_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length + 1); i++) {
+  for (let i = -1; i < a.length + 1; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_0_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - n) > i; i++) {
+  for (let i = -1; a.length - n > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_0_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (m - 1); i++) {
+  for (let i = -1; i < m - 1; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_0_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (b.length - 1) > i; i++) {
+  for (let i = -1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_1_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 1) > i; i++) {
+  for (let i = 0; a.length - 1 > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_1_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 2); i++) {
+  for (let i = 0; i < a.length - 2; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_1_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length + 1) > i; i++) {
+  for (let i = 0; a.length + 1 > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_1_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - n); i++) {
+  for (let i = 0; i < a.length - n; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_1_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (m - 1) > i; i++) {
+  for (let i = 0; m - 1 > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_1_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (b.length - 1); i++) {
+  for (let i = 0; i < b.length - 1; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_2_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 1); i++) {
+  for (let i = 1; i < a.length - 1; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_2_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 2) > i; i++) {
+  for (let i = 1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_2_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length + 1); i++) {
+  for (let i = 1; i < a.length + 1; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_2_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - n) > i; i++) {
+  for (let i = 1; a.length - n > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_2_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (m - 1); i++) {
+  for (let i = 1; i < m - 1; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f4_2_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (b.length - 1) > i; i++) {
+  for (let i = 1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
-    if (a[i] > a[i + 1]) { const t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; s++; }
+    if (a[i] > a[i + 1]) {
+      const t = a[i];
+      a[i] = a[i + 1];
+      a[i + 1] = t;
+      s++;
+    }
   }
   return s;
 }
 function f5_0_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 1) > i; i++) {
+  for (let i = -1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_0_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 2); i++) {
+  for (let i = -1; i < a.length - 2; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_0_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length + 1) > i; i++) {
+  for (let i = -1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_0_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - n); i++) {
+  for (let i = -1; i < a.length - n; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_0_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (m - 1) > i; i++) {
+  for (let i = -1; m - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_0_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (b.length - 1); i++) {
+  for (let i = -1; i < b.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_1_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 1); i++) {
+  for (let i = 0; i < a.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_1_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 2) > i; i++) {
+  for (let i = 0; a.length - 2 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_1_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length + 1); i++) {
+  for (let i = 0; i < a.length + 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_1_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - n) > i; i++) {
+  for (let i = 0; a.length - n > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_1_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (m - 1); i++) {
+  for (let i = 0; i < m - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_1_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (b.length - 1) > i; i++) {
+  for (let i = 0; b.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_2_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 1) > i; i++) {
+  for (let i = 1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_2_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 2); i++) {
+  for (let i = 1; i < a.length - 2; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_2_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length + 1) > i; i++) {
+  for (let i = 1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_2_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - n); i++) {
+  for (let i = 1; i < a.length - n; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_2_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (m - 1) > i; i++) {
+  for (let i = 1; m - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f5_2_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (b.length - 1); i++) {
+  for (let i = 1; i < b.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; if (i === n) a.length = 2;
+    s += a[i + 1];
+    if (i === n) a.length = 2;
   }
   return s;
 }
 function f6_0_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 1); i++) {
+  for (let i = -1; i < a.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_0_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 2) > i; i++) {
+  for (let i = -1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_0_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length + 1); i++) {
+  for (let i = -1; i < a.length + 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_0_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - n) > i; i++) {
+  for (let i = -1; a.length - n > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_0_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (m - 1); i++) {
+  for (let i = -1; i < m - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_0_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (b.length - 1) > i; i++) {
+  for (let i = -1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_1_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 1) > i; i++) {
+  for (let i = 0; a.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_1_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 2); i++) {
+  for (let i = 0; i < a.length - 2; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_1_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length + 1) > i; i++) {
+  for (let i = 0; a.length + 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_1_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - n); i++) {
+  for (let i = 0; i < a.length - n; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_1_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (m - 1) > i; i++) {
+  for (let i = 0; m - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_1_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (b.length - 1); i++) {
+  for (let i = 0; i < b.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_2_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 1); i++) {
+  for (let i = 1; i < a.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_2_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 2) > i; i++) {
+  for (let i = 1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_2_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length + 1); i++) {
+  for (let i = 1; i < a.length + 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_2_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - n) > i; i++) {
+  for (let i = 1; a.length - n > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_2_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (m - 1); i++) {
+  for (let i = 1; i < m - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f6_2_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (b.length - 1) > i; i++) {
+  for (let i = 1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1] || 0; if (a.length < 9) a.push(i);
+    s += a[i + 1] || 0;
+    if (a.length < 9) a.push(i);
   }
   return s;
 }
 function f7_0_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 1) > i; i++) {
+  for (let i = -1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1018,7 +1144,7 @@ function f7_0_0_1(a, b, c, m) {
 }
 function f7_0_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 2); i++) {
+  for (let i = -1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1026,7 +1152,7 @@ function f7_0_1_0(a, b, c, m) {
 }
 function f7_0_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length + 1) > i; i++) {
+  for (let i = -1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1034,7 +1160,7 @@ function f7_0_2_1(a, b, c, m) {
 }
 function f7_0_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - n); i++) {
+  for (let i = -1; i < a.length - n; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1042,7 +1168,7 @@ function f7_0_3_0(a, b, c, m) {
 }
 function f7_0_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (m - 1) > i; i++) {
+  for (let i = -1; m - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1050,7 +1176,7 @@ function f7_0_4_1(a, b, c, m) {
 }
 function f7_0_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (b.length - 1); i++) {
+  for (let i = -1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1058,7 +1184,7 @@ function f7_0_5_0(a, b, c, m) {
 }
 function f7_1_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 1); i++) {
+  for (let i = 0; i < a.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1066,7 +1192,7 @@ function f7_1_0_0(a, b, c, m) {
 }
 function f7_1_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 2) > i; i++) {
+  for (let i = 0; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1074,7 +1200,7 @@ function f7_1_1_1(a, b, c, m) {
 }
 function f7_1_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length + 1); i++) {
+  for (let i = 0; i < a.length + 1; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1082,7 +1208,7 @@ function f7_1_2_0(a, b, c, m) {
 }
 function f7_1_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - n) > i; i++) {
+  for (let i = 0; a.length - n > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1090,7 +1216,7 @@ function f7_1_3_1(a, b, c, m) {
 }
 function f7_1_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (m - 1); i++) {
+  for (let i = 0; i < m - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1098,7 +1224,7 @@ function f7_1_4_0(a, b, c, m) {
 }
 function f7_1_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (b.length - 1) > i; i++) {
+  for (let i = 0; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1106,7 +1232,7 @@ function f7_1_5_1(a, b, c, m) {
 }
 function f7_2_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 1) > i; i++) {
+  for (let i = 1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1114,7 +1240,7 @@ function f7_2_0_1(a, b, c, m) {
 }
 function f7_2_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 2); i++) {
+  for (let i = 1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1122,7 +1248,7 @@ function f7_2_1_0(a, b, c, m) {
 }
 function f7_2_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length + 1) > i; i++) {
+  for (let i = 1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1130,7 +1256,7 @@ function f7_2_2_1(a, b, c, m) {
 }
 function f7_2_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - n); i++) {
+  for (let i = 1; i < a.length - n; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1138,7 +1264,7 @@ function f7_2_3_0(a, b, c, m) {
 }
 function f7_2_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (m - 1) > i; i++) {
+  for (let i = 1; m - 1 > i; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1146,7 +1272,7 @@ function f7_2_4_1(a, b, c, m) {
 }
 function f7_2_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (b.length - 1); i++) {
+  for (let i = 1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     s += a[i + 1] - change(a, i);
   }
@@ -1154,151 +1280,169 @@ function f7_2_5_0(a, b, c, m) {
 }
 function f8_0_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 1); i++) {
+  for (let i = -1; i < a.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_0_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 2) > i; i++) {
+  for (let i = -1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_0_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length + 1); i++) {
+  for (let i = -1; i < a.length + 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_0_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - n) > i; i++) {
+  for (let i = -1; a.length - n > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_0_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (m - 1); i++) {
+  for (let i = -1; i < m - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_0_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (b.length - 1) > i; i++) {
+  for (let i = -1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_1_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 1) > i; i++) {
+  for (let i = 0; a.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_1_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 2); i++) {
+  for (let i = 0; i < a.length - 2; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_1_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length + 1) > i; i++) {
+  for (let i = 0; a.length + 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_1_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - n); i++) {
+  for (let i = 0; i < a.length - n; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_1_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (m - 1) > i; i++) {
+  for (let i = 0; m - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_1_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (b.length - 1); i++) {
+  for (let i = 0; i < b.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_2_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 1); i++) {
+  for (let i = 1; i < a.length - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_2_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 2) > i; i++) {
+  for (let i = 1; a.length - 2 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_2_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length + 1); i++) {
+  for (let i = 1; i < a.length + 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_2_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - n) > i; i++) {
+  for (let i = 1; a.length - n > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_2_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (m - 1); i++) {
+  for (let i = 1; i < m - 1; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f8_2_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (b.length - 1) > i; i++) {
+  for (let i = 1; b.length - 1 > i; i++) {
     if (++steps > 40) break;
-    s += a[i + 1]; i++;
+    s += a[i + 1];
+    i++;
   }
   return s;
 }
 function f9_0_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length - 1) > i; i++) {
+  for (let i = -1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1306,7 +1450,7 @@ function f9_0_0_1(a, b, c, m) {
 }
 function f9_0_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - 2); i++) {
+  for (let i = -1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1314,7 +1458,7 @@ function f9_0_1_0(a, b, c, m) {
 }
 function f9_0_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (a.length + 1) > i; i++) {
+  for (let i = -1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1322,7 +1466,7 @@ function f9_0_2_1(a, b, c, m) {
 }
 function f9_0_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (a.length - n); i++) {
+  for (let i = -1; i < a.length - n; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1330,7 +1474,7 @@ function f9_0_3_0(a, b, c, m) {
 }
 function f9_0_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = -1; (m - 1) > i; i++) {
+  for (let i = -1; m - 1 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1338,7 +1482,7 @@ function f9_0_4_1(a, b, c, m) {
 }
 function f9_0_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = -1; i < (b.length - 1); i++) {
+  for (let i = -1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1346,7 +1490,7 @@ function f9_0_5_0(a, b, c, m) {
 }
 function f9_1_0_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length - 1); i++) {
+  for (let i = 0; i < a.length - 1; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1354,7 +1498,7 @@ function f9_1_0_0(a, b, c, m) {
 }
 function f9_1_1_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - 2) > i; i++) {
+  for (let i = 0; a.length - 2 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1362,7 +1506,7 @@ function f9_1_1_1(a, b, c, m) {
 }
 function f9_1_2_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (a.length + 1); i++) {
+  for (let i = 0; i < a.length + 1; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1370,7 +1514,7 @@ function f9_1_2_0(a, b, c, m) {
 }
 function f9_1_3_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (a.length - n) > i; i++) {
+  for (let i = 0; a.length - n > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1378,7 +1522,7 @@ function f9_1_3_1(a, b, c, m) {
 }
 function f9_1_4_0(a, b, c, m) {
   let s = 0;
-  for (let i = 0; i < (m - 1); i++) {
+  for (let i = 0; i < m - 1; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1386,7 +1530,7 @@ function f9_1_4_0(a, b, c, m) {
 }
 function f9_1_5_1(a, b, c, m) {
   let s = 0;
-  for (let i = 0; (b.length - 1) > i; i++) {
+  for (let i = 0; b.length - 1 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1394,7 +1538,7 @@ function f9_1_5_1(a, b, c, m) {
 }
 function f9_2_0_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length - 1) > i; i++) {
+  for (let i = 1; a.length - 1 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1402,7 +1546,7 @@ function f9_2_0_1(a, b, c, m) {
 }
 function f9_2_1_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - 2); i++) {
+  for (let i = 1; i < a.length - 2; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1410,7 +1554,7 @@ function f9_2_1_0(a, b, c, m) {
 }
 function f9_2_2_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (a.length + 1) > i; i++) {
+  for (let i = 1; a.length + 1 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1418,7 +1562,7 @@ function f9_2_2_1(a, b, c, m) {
 }
 function f9_2_3_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (a.length - n); i++) {
+  for (let i = 1; i < a.length - n; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1426,7 +1570,7 @@ function f9_2_3_0(a, b, c, m) {
 }
 function f9_2_4_1(a, b, c, m) {
   let s = 0;
-  for (let i = 1; (m - 1) > i; i++) {
+  for (let i = 1; m - 1 > i; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
@@ -1434,15 +1578,18 @@ function f9_2_4_1(a, b, c, m) {
 }
 function f9_2_5_0(a, b, c, m) {
   let s = 0;
-  for (let i = 1; i < (b.length - 1); i++) {
+  for (let i = 1; i < b.length - 1; i++) {
     if (++steps > 40) break;
     for (let j = i; j < a.length - 1; j++) s += a[j + 1] - a[i];
   }
   return s;
 }
-let seen = 0, steps = 0, changes = 0;
+let seen = 0,
+  steps = 0,
+  changes = 0;
 class Own extends Array {}
-const n = JSON.parse("3"), log = [];
+const n = JSON.parse("3"),
+  log = [];
 function change(a, i) {
   changes++;
   if (changes % 5 === 0) a.length = 2;
@@ -1452,7 +1599,10 @@ function change(a, i) {
 function show(list) {
   if (list === null || typeof list !== "object") return String(list);
   const all = [];
-  for (let i = 0; i < Math.min(list.length >>> 0, 14); i++) all.push(i in list ? (Object.is(list[i], -0) ? "-0" : typeof list[i] === "object" ? "{}" : String(list[i])) : "hole");
+  for (let i = 0; i < Math.min(list.length >>> 0, 14); i++)
+    all.push(
+      i in list ? (Object.is(list[i], -0) ? "-0" : typeof list[i] === "object" ? "{}" : String(list[i])) : "hole",
+    );
   return list.length + ":" + all.join();
 }
 const kinds = {
@@ -1464,11 +1614,41 @@ const kinds = {
   "none": () => [],
   "holes": () => [0.5, , 2.5, , , 5.5, 6.5],
   "mixed": () => [1, "2", null, 4.5, undefined, 6, 7],
-  "objects": () => [{ valueOf() { seen++; return 2; } }, 2.5, 3],
+  "objects": () => [
+    {
+      valueOf() {
+        seen++;
+        return 2;
+      },
+    },
+    2.5,
+    3,
+  ],
   "made": () => Array.from({ length: n + 6 }, (_, i) => i + 0.25),
   "room": () => new Array(n + 4),
-  "far": () => (() => { const list = [1.5, 2.5]; list[n + 60] = 3; return list; })(),
-  "own prototype": () => (() => { const list = [1.5, , 3.5]; Object.setPrototypeOf(list, Object.create(Array.prototype, { 1: { value: 9.5, writable: true }, 3: { get() { seen++; return 7; } } })); return list; })(),
+  "far": () =>
+    (() => {
+      const list = [1.5, 2.5];
+      list[n + 60] = 3;
+      return list;
+    })(),
+  "own prototype": () =>
+    (() => {
+      const list = [1.5, , 3.5];
+      Object.setPrototypeOf(
+        list,
+        Object.create(Array.prototype, {
+          1: { value: 9.5, writable: true },
+          3: {
+            get() {
+              seen++;
+              return 7;
+            },
+          },
+        }),
+      );
+      return list;
+    })(),
   "heir": () => Own.from([1.5, 2.5, 3.5, 4.5]),
   "frozen": () => Object.freeze([1.5, 2.5, 3.5, 4.5]),
 };
@@ -1667,7 +1847,9 @@ for (const all of [kinds, others]) {
   for (const kind of Object.keys(all)) {
     for (const [name, run] of functions) {
       if (numberOfCase++ % 2) continue;
-      const a = all[kind](), b = [1.5, 2.5, 3.5, 4.5, 5.5], c = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+      const a = all[kind](),
+        b = [1.5, 2.5, 3.5, 4.5, 5.5],
+        c = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
       seen = steps = changes = 0;
       let answer;
       try {

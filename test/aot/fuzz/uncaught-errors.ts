@@ -84,7 +84,10 @@ const roads: readonly (readonly [name: string, statement: string])[] = [
   ["behind-an-await", `void (async () => { await null; throw V; })();`],
   ["behind-a-turn", `void (async () => { await turn(); throw V; })();`],
   ["in-a-finally-of-an-async-function", `void (async () => { try { await null; } finally { finals++; throw V; } })();`],
-  ["through-async-functions", `void (async () => { const inner = async () => { await null; throw V; }; try { await inner(); } finally { finals++; } })();`],
+  [
+    "through-async-functions",
+    `void (async () => { const inner = async () => { await null; throw V; }; try { await inner(); } finally { finals++; } })();`,
+  ],
   ["a-handler", `void Promise.resolve().then(() => { throw V; });`],
   ["through-finally", `void Promise.reject(V).finally(() => { finals++; });`],
   ["promise-all", `void Promise.all([soon(1), Promise.reject(V)]);`],
@@ -96,15 +99,30 @@ const roads: readonly (readonly [name: string, statement: string])[] = [
   ["a-thenable", `void Promise.resolve({ then() { throw V; } });`],
   ["an-async-generator", `void (async function* () { throw V; })().next();`],
   ["for-await", `void (async () => { for await (const each of [soon(1), Promise.reject(V)]) finals += each; })();`],
-  ["caught-late", `{ const late = Promise.reject(V); setTimeout(() => setTimeout(() => void late.catch(() => { lateCatches++; }), 1), 1); }`],
-  ["caught-just-in-time", `{ const late = Promise.reject(V); queueMicrotask(() => void late.catch(() => { lateCatches++; })); }`],
-  ["caught-a-tick-later", `{ const late = Promise.reject(V); process.nextTick(() => void late.catch(() => { lateCatches++; })); }`],
+  [
+    "caught-late",
+    `{ const late = Promise.reject(V); setTimeout(() => setTimeout(() => void late.catch(() => { lateCatches++; }), 1), 1); }`,
+  ],
+  [
+    "caught-just-in-time",
+    `{ const late = Promise.reject(V); queueMicrotask(() => void late.catch(() => { lateCatches++; })); }`,
+  ],
+  [
+    "caught-a-tick-later",
+    `{ const late = Promise.reject(V); process.nextTick(() => void late.catch(() => { lateCatches++; })); }`,
+  ],
   ["a-timer", `setTimeout(() => { throw V; }, 1);`],
   ["a-microtask", `queueMicrotask(() => { throw V; });`],
   ["a-tick", `process.nextTick(() => { throw V; });`],
   ["an-error-event", `setTimeout(() => void new EventEmitter().emit("error", V), 1);`],
-  ["a-listener", `{ const local = new EventEmitter(); local.on("e", () => { throw V; }); setTimeout(() => void local.emit("e"), 1); }`],
-  ["a-listener-of-an-event-target", `{ const target = new EventTarget(); target.addEventListener("e", () => { throw V; }); target.dispatchEvent(new Event("e")); }`],
+  [
+    "a-listener",
+    `{ const local = new EventEmitter(); local.on("e", () => { throw V; }); setTimeout(() => void local.emit("e"), 1); }`,
+  ],
+  [
+    "a-listener-of-an-event-target",
+    `{ const target = new EventTarget(); target.addEventListener("e", () => { throw V; }); target.dispatchEvent(new Event("e")); }`,
+  ],
   ["many-frames-down", `setTimeout(() => void fall(30, () => V), 1);`],
   ["many-frames-down-in-a-handler", `void Promise.resolve().then(() => fall(30, () => V));`],
   ["a-callback-of-map", `setTimeout(() => void [1].map(() => { throw V; }), 1);`],
@@ -114,7 +132,10 @@ const roads: readonly (readonly [name: string, statement: string])[] = [
   ["a-getter-read-by-a-built-in", `setTimeout(() => void Object.assign({}, { get a() { throw V; } }), 1);`],
   ["a-trap", `setTimeout(() => void Reflect.get(new Proxy({}, { get() { throw V; } }), "a"), 1);`],
   ["to-string", `setTimeout(() => void \`\${{ toString() { throw V; } }}\`, 1);`],
-  ["thrown-into-a-generator", `setTimeout(() => { const generator = upTo(3); generator.next(); generator.throw(V); }, 1);`],
+  [
+    "thrown-into-a-generator",
+    `setTimeout(() => { const generator = upTo(3); generator.next(); generator.throw(V); }, 1);`,
+  ],
   ["a-disposer", `setTimeout(() => { using _resource = { [Symbol.dispose]() { throw V; } }; finals++; }, 1);`],
   ["a-constructor", `setTimeout(() => void new (class { field = fall(2, () => V); })(), 1);`],
   ["the-end-of-the-stack", `setTimeout(() => void forever(0), 1);`],
@@ -144,18 +165,35 @@ function works(): string {
       `\n  if (heard${name} === ${random.between(1, 3)}) process.removeAllListeners("${name === "Rejections" ? "unhandledRejection" : "uncaughtException"}");`,
     ]);
   const names: string[] = ["heard-by-" + hears];
-  if (hears === "rejections" || hears === "both") text.push(`let heardRejections = 0;\nprocess.on("unhandledRejection", (reason: unknown, promise: unknown) => {\n  heardRejections++;\n  noteHeard("unhandled", describe(reason), promise instanceof Promise, works());${twist("Rejections")}\n});`);
-  if (hears === "exceptions" || hears === "both") text.push(`let heardExceptions = 0;\nprocess.on("uncaughtException", (error: unknown, origin: unknown) => {\n  heardExceptions++;\n  noteHeard("uncaught", describe(error), origin, works());${twist("Exceptions")}\n});`);
-  if (random.chance(0.5)) text.push(`process.on("rejectionHandled", (promise: unknown) => void (promise instanceof Promise && handledLate++));`);
-  if (random.chance(0.3)) text.push(`process.on("uncaughtExceptionMonitor", (error: unknown, origin: unknown) => noteHeard("monitor", describe(error), origin));`);
-  text.push(`process.on("exit", (code: number) => {\n  for (const line of whatWasHeard.sort()) console.log(line);\n  console.log("exit", code, process.exitCode, works(), finals, reads > 0, lateCatches, handledLate);\n});`);
+  if (hears === "rejections" || hears === "both")
+    text.push(
+      `let heardRejections = 0;\nprocess.on("unhandledRejection", (reason: unknown, promise: unknown) => {\n  heardRejections++;\n  noteHeard("unhandled", describe(reason), promise instanceof Promise, works());${twist("Rejections")}\n});`,
+    );
+  if (hears === "exceptions" || hears === "both")
+    text.push(
+      `let heardExceptions = 0;\nprocess.on("uncaughtException", (error: unknown, origin: unknown) => {\n  heardExceptions++;\n  noteHeard("uncaught", describe(error), origin, works());${twist("Exceptions")}\n});`,
+    );
+  if (random.chance(0.5))
+    text.push(
+      `process.on("rejectionHandled", (promise: unknown) => void (promise instanceof Promise && handledLate++));`,
+    );
+  if (random.chance(0.3))
+    text.push(
+      `process.on("uncaughtExceptionMonitor", (error: unknown, origin: unknown) => noteHeard("monitor", describe(error), origin));`,
+    );
+  text.push(
+    `process.on("exit", (code: number) => {\n  for (const line of whatWasHeard.sort()) console.log(line);\n  console.log("exit", code, process.exitCode, works(), finals, reads > 0, lateCatches, handledLate);\n});`,
+  );
   const episodes = random.between(2, 7);
   const written = (id: number) => {
     const [name, statement] = pick(roads);
     names.push(name);
     return statement.replaceAll("V", `(${pick(values).replaceAll("N", String(id))})`);
   };
-  if (random.chance(0.3)) text.push(`let before = 0;\nprocess.on("beforeExit", (code: number) => {\n  console.log("before exit", code, works());\n  if (before++ === 0) ${written(90)}\n});`);
+  if (random.chance(0.3))
+    text.push(
+      `let before = 0;\nprocess.on("beforeExit", (code: number) => {\n  console.log("before exit", code, works());\n  if (before++ === 0) ${written(90)}\n});`,
+    );
   if (random.chance(0.6)) text.push(`void waitsForever(1);\nconst generator = paused(1);\ngenerator.next();`);
   const threeTurns = "await turn();\nawait turn();\nawait turn();";
   const isTimed = (statement: string) => statement.includes("setTimeout(") || statement.includes("turn()");
@@ -165,10 +203,19 @@ function works(): string {
     const wait = pick([threeTurns, threeTurns, "await null;", "", "await turn();"]);
     // Two throwing timers are never due at the same time: whether the second still fires after the first is
     // timing-dependent, in plain Bun too.
-    text.push(`// ${id}\n${first}${second ? "\n" + (isTimed(first) && isTimed(second) ? threeTurns + "\n" : "") + second : ""}`);
+    text.push(
+      `// ${id}\n${first}${second ? "\n" + (isTimed(first) && isTimed(second) ? threeTurns + "\n" : "") + second : ""}`,
+    );
     text.push(`${isTimed(first) || isTimed(second) ? threeTurns : wait}\nconsole.log(${id}, works());`);
   }
-  const last = pick(["", "", "", `throw (${pick(values).replaceAll("N", "99")});`, `await Promise.reject(${pick(values).replaceAll("N", "99")});`, `process.exit(${random.between(0, 2)});`]);
+  const last = pick([
+    "",
+    "",
+    "",
+    `throw (${pick(values).replaceAll("N", "99")});`,
+    `await Promise.reject(${pick(values).replaceAll("N", "99")});`,
+    `process.exit(${random.between(0, 2)});`,
+  ]);
   text.push(`console.log("the end");${last ? "\n" + last : ""}`);
   return `// ${names.join(" ")}\n${text.join("\n")}`;
 }

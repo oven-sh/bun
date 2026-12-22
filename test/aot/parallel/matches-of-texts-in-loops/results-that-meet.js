@@ -1,7 +1,9 @@
 // STATISTIC: RegExpMatchAllocationsElided >= 6
 const texts = JSON.parse(JSON.stringify(["abc1", "#note", "12 x", "", "\n", "ét", "zz", "=", "x9y", "  q"]));
-const parts = () => texts.concat(texts.map((t) => ("<" + t + ">").slice(1, -1)));
-function scan(source, regexp) { return source.match(regexp); }
+const parts = () => texts.concat(texts.map(t => ("<" + t + ">").slice(1, -1)));
+function scan(source, regexp) {
+  return source.match(regexp);
+}
 function chain(list) {
   let log = "";
   for (const s of list) {
@@ -36,17 +38,18 @@ function escapes(list) {
     else continue;
     log += m[0] + JSON.stringify(m) + m.input.length + ",";
   }
-  return log + kept.map((m) => m.join("-") + m.index).join();
+  return log + kept.map(m => m.join("-") + m.index).join();
 }
 function recorded(list) {
   let log = "";
   for (const s of list) {
     let m;
-    if ((m = scan(s, /^(\w)(\w)/))) ;
-    else if ((m = s.match(/^(.)/))) ;
+    if ((m = scan(s, /^(\w)(\w)/)));
+    else if ((m = s.match(/^(.)/)));
     else continue;
     log += m[1] + RegExp.$1 + RegExp.lastMatch + ",";
   }
   return log;
 }
-for (let round = 0; round < 2; round++) for (const f of [chain, destructured, escapes, recorded]) console.log(f.name, f(parts()));
+for (let round = 0; round < 2; round++)
+  for (const f of [chain, destructured, escapes, recorded]) console.log(f.name, f(parts()));

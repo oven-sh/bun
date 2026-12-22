@@ -4,9 +4,12 @@ import shown from "./show.cjs";
 import sloppy from "./sloppy.cjs";
 import strict from "./strict.cjs";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 const { attempt } = shown;
 attempt("a sloppy CommonJS file", () => sloppy);

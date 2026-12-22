@@ -30,10 +30,22 @@ function Sums(list, limit) {
 Sums.prototype.kind = "sums";
 const given = { own: true };
 function show(made) {
-  return made === given ? "the one given" : typeof made === "function" ? "a function" : Array.isArray(made) ? "a list" : made instanceof Gives ? "a fresh one" : "a stranger";
+  return made === given
+    ? "the one given"
+    : typeof made === "function"
+      ? "a function"
+      : Array.isArray(made)
+        ? "a list"
+        : made instanceof Gives
+          ? "a fresh one"
+          : "a stranger";
 }
 for (let round = 0; round < 3; round++) {
-  console.log([given, 1, "text", null, undefined, Symbol.iterator, 1n, [], () => 1, true].map(value => show(new Gives(value))).join(" . "));
+  console.log(
+    [given, 1, "text", null, undefined, Symbol.iterator, 1n, [], () => 1, true]
+      .map(value => show(new Gives(value)))
+      .join(" . "),
+  );
   try {
     console.log(new Throws("never"));
   } catch (error) {

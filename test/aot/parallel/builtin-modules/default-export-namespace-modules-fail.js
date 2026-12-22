@@ -19,7 +19,10 @@ function describe(specifier, defaultImport, namespace, defaultMember, required, 
   console.log("  default of the namespace object:", describeValue(namespace.default, required));
   console.log("  import() gives the namespace object:", imported === namespace);
   console.log("  names:", names.join(" "));
-  console.log("  not what the property of require() holds:", names.filter(name => !Object.is(namespace[name], required[name])).join(" "));
+  console.log(
+    "  not what the property of require() holds:",
+    names.filter(name => !Object.is(namespace[name], required[name])).join(" "),
+  );
 }
 
 describe("node:events", default0, namespace0, namespace0.default, require("node:events"), await import("node:events"));

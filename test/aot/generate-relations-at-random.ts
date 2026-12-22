@@ -52,13 +52,18 @@ function program(seed: number, attempt: number): string | null {
   const asObject = type(" as Obj");
   const field = () => random.pick(["a", "b"]);
   const rarely = (x: string) => `${x}.n % ${random.pick([31, 37, 41, 53, 61, 71, 89])} === ${random.below(30)}`;
-  const helpers: Helper[] = Array.from({ length: 6 + random.below(5) }, () => ({ objects: 1 + random.below(3), functions: random.chance(0.4) ? 1 : 0 }));
+  const helpers: Helper[] = Array.from({ length: 6 + random.below(5) }, () => ({
+    objects: 1 + random.below(3),
+    functions: random.chance(0.4) ? 1 : 0,
+  }));
   const callsOf: number[][] = helpers.map(() => []);
   let names = 0;
   let sites = 0;
   const fresh = (prefix: string) => prefix + names++;
   const literal = (from: string, a: string) =>
-    random.chance(0.25) ? `new Made("c${sites++}." + ${from}.n, ${from}.n + ${1 + random.below(9)}, ${a})` : `{ tag: "s${sites++}." + ${from}.n, n: ${from}.n + ${1 + random.below(9)}, a: ${a}, b: null }`;
+    random.chance(0.25)
+      ? `new Made("c${sites++}." + ${from}.n, ${from}.n + ${1 + random.below(9)}, ${a})`
+      : `{ tag: "s${sites++}." + ${from}.n, n: ${from}.n + ${1 + random.below(9)}, a: ${a}, b: null }`;
 
   /** One statement that needs nothing but objects that are there. */
   function simple(objects: string[]): string {
@@ -85,15 +90,24 @@ function program(seed: number, attempt: number): string | null {
     const lines = [`(v${object})${nullable} => {`];
     const inside = [...objects, "v"];
     for (let i = random.below(3); i >= 0; i--) lines.push(indent + "  " + simple(inside));
-    lines.push(indent + "  return " + random.pick([...inside, "null", "v", literal("v", random.pick([...inside, "null"]))]) + ";");
+    lines.push(
+      indent +
+        "  return " +
+        random.pick([...inside, "null", "v", literal("v", random.pick([...inside, "null"]))]) +
+        ";",
+    );
     lines.push(indent + "}");
     return lines.join("\n");
   }
 
   function argumentsFor(callee: Helper, objects: string[], functions: string[], depth: string, indent: string): string {
     const list: string[] = [];
-    for (let i = 0; i < callee.objects; i++) list.push(random.chance(0.25) ? literal(random.pick(objects), random.pick([...objects, "null"])) : random.pick(objects));
-    for (let i = 0; i < callee.functions; i++) list.push(functions.length > 0 && random.chance(0.5) ? random.pick(functions) : closure(objects, indent));
+    for (let i = 0; i < callee.objects; i++)
+      list.push(
+        random.chance(0.25) ? literal(random.pick(objects), random.pick([...objects, "null"])) : random.pick(objects),
+      );
+    for (let i = 0; i < callee.functions; i++)
+      list.push(functions.length > 0 && random.chance(0.5) ? random.pick(functions) : closure(objects, indent));
     list.push(depth);
     return list.join(", ");
   }
@@ -154,7 +168,11 @@ function program(seed: number, attempt: number): string | null {
             callsOf[index].push(callee);
             const r = fresh("r");
             const list = argumentsFor(helpers[callee], objects, functions, "d", "");
-            lines.push(random.chance(0.5) ? `const ${r} = h${callee}.call(null, ${list});` : `const ${r} = h${callee}.apply(null, [${list}]);`);
+            lines.push(
+              random.chance(0.5)
+                ? `const ${r} = h${callee}.call(null, ${list});`
+                : `const ${r} = h${callee}.apply(null, [${list}]);`,
+            );
             maybe.push(r);
           }
           break;
@@ -165,7 +183,14 @@ function program(seed: number, attempt: number): string | null {
           break;
         }
         case 25:
-          lines.push("try {", "  " + simple(objects), `  if (${rarely(x)}) throw ${y};`, "} finally {", "  " + simple(objects), "}");
+          lines.push(
+            "try {",
+            "  " + simple(objects),
+            `  if (${rarely(x)}) throw ${y};`,
+            "} finally {",
+            "  " + simple(objects),
+            "}",
+          );
           break;
         case 1:
           if (maybe.length > 0) {
@@ -223,7 +248,14 @@ function program(seed: number, attempt: number): string | null {
             const callee = random.pick(later);
             callsOf[index].push(callee);
             const r = fresh("r");
-            lines.push(`let ${r}${nullable} = null;`, "try {", `  ${r} = h${callee}(${argumentsFor(helpers[callee], objects, functions, "d", "  ")});`, "} catch (e) {", `  ${r} = e${asObject};`, "}");
+            lines.push(
+              `let ${r}${nullable} = null;`,
+              "try {",
+              `  ${r} = h${callee}(${argumentsFor(helpers[callee], objects, functions, "d", "  ")});`,
+              "} catch (e) {",
+              `  ${r} = e${asObject};`,
+              "}",
+            );
             maybe.push(r);
           }
           break;
@@ -244,14 +276,33 @@ function program(seed: number, attempt: number): string | null {
           lines.push(simple(objects));
       }
     }
-    lines.push("return " + random.pick([...objects, ...maybe, "null", literal(random.pick(objects), random.pick([...objects, "null"]))]) + ";");
+    lines.push(
+      "return " +
+        random.pick([...objects, ...maybe, "null", literal(random.pick(objects), random.pick([...objects, "null"]))]) +
+        ";",
+    );
     return lines;
   }
 
   const out: string[] = [];
-  out.push(`// Made by test/aot/generate-relations-at-random.ts, seed ${seed}: helpers that do by chance what a function can do with what it is handed. What is still held at the end is printed as a graph.`);
-  if (typed) out.push("interface Obj {", "  tag: string;", "  n: number;", "  a: Obj | null;", "  b: Obj | null;", "}", "type Fn = (v: Obj) => Obj | null;");
-  out.push(`const kept${type(": Obj[]")} = [];`, `const keptFunctions${type(": Fn[]")} = [];`, `let slot${nullable} = null;`);
+  out.push(
+    `// Made by test/aot/generate-relations-at-random.ts, seed ${seed}: helpers that do by chance what a function can do with what it is handed. What is still held at the end is printed as a graph.`,
+  );
+  if (typed)
+    out.push(
+      "interface Obj {",
+      "  tag: string;",
+      "  n: number;",
+      "  a: Obj | null;",
+      "  b: Obj | null;",
+      "}",
+      "type Fn = (v: Obj) => Obj | null;",
+    );
+  out.push(
+    `const kept${type(": Obj[]")} = [];`,
+    `const keptFunctions${type(": Fn[]")} = [];`,
+    `let slot${nullable} = null;`,
+  );
   out.push(
     `function churn(depth${type(": number")})${type(": number")} {`,
     "  const pair = { left: depth, right: -depth };",
@@ -262,7 +313,23 @@ function program(seed: number, attempt: number): string | null {
     "  return read();",
     "}",
     "class Made {",
-    ...(typed ? ["  b: Obj | null = null;", "  constructor(", "    public tag: string,", "    public n: number,", "    public a: Obj | null,", "  ) {}"] : ["  b = null;", "  constructor(tag, n, a) {", "    this.tag = tag;", "    this.n = n;", "    this.a = a;", "  }"]),
+    ...(typed
+      ? [
+          "  b: Obj | null = null;",
+          "  constructor(",
+          "    public tag: string,",
+          "    public n: number,",
+          "    public a: Obj | null,",
+          "  ) {}",
+        ]
+      : [
+          "  b = null;",
+          "  constructor(tag, n, a) {",
+          "    this.tag = tag;",
+          "    this.n = n;",
+          "    this.a = a;",
+          "  }",
+        ]),
     "}",
     "class Holder {",
     `  held${nullable} = null;`,
@@ -303,20 +370,53 @@ function program(seed: number, attempt: number): string | null {
     "}",
   );
   helpers.forEach((helper, index) => {
-    const parameters = [...Array.from({ length: helper.objects }, (_, i) => `p${i}${object}`), ...Array.from({ length: helper.functions }, (_, i) => `f${i}${type(": Fn")}`), `d${type(": number")}`];
-    out.push(`function h${index}(${parameters.join(", ")})${nullable} {`, ...body(index).flatMap(line => line.split("\n")).map(line => "  " + line), "}");
+    const parameters = [
+      ...Array.from({ length: helper.objects }, (_, i) => `p${i}${object}`),
+      ...Array.from({ length: helper.functions }, (_, i) => `f${i}${type(": Fn")}`),
+      `d${type(": number")}`,
+    ];
+    out.push(
+      `function h${index}(${parameters.join(", ")})${nullable} {`,
+      ...body(index)
+        .flatMap(line => line.split("\n"))
+        .map(line => "  " + line),
+      "}",
+    );
   });
-  const activations = (index: number, depth: number): number => callsOf[index].reduce((sum, callee) => sum + (callee !== index ? activations(callee, depth) : depth > 0 ? activations(index, depth - 1) : 0), 1);
+  const activations = (index: number, depth: number): number =>
+    callsOf[index].reduce(
+      (sum, callee) =>
+        sum + (callee !== index ? activations(callee, depth) : depth > 0 ? activations(index, depth - 1) : 0),
+      1,
+    );
   if (helpers.some((_, index) => activations(index, 2) > 3000)) return null;
   out.push(`const caught${type(": Obj[]")} = [];`, "let sum = 0;", "for (let i = 0; i < 300; i++) {");
   const mine = ["o0", "o1", "o2"];
-  out.push(`  const o0${object} = { tag: "o0." + i, n: i, a: null, b: null };`, `  const o1${object} = i % 59 === 7 ? spy("spy." + i, i) : { tag: "o1." + i, n: i * 2, a: null, b: null };`, `  const o2${object} = { tag: "o2." + i, n: i + 5, a: o0, b: null };`);
+  out.push(
+    `  const o0${object} = { tag: "o0." + i, n: i, a: null, b: null };`,
+    `  const o1${object} = i % 59 === 7 ? spy("spy." + i, i) : { tag: "o1." + i, n: i * 2, a: null, b: null };`,
+    `  const o2${object} = { tag: "o2." + i, n: i + 5, a: o0, b: null };`,
+  );
   for (let count = 3 + random.below(3); count > 0; count--) {
     const callee = random.below(helpers.length);
     const r = fresh("r");
-    out.push("  try {", `    const ${r} = h${callee}(${argumentsFor(helpers[callee], mine, [], String(random.below(3)), "    ")});`, `    if (${r} !== null) {`, `      sum += ${r}.n;`, `      if (${rarely(r)}) kept.push(${r});`, "    }", "  } catch (e) {", `    caught.push(e${asObject});`, "  }");
+    out.push(
+      "  try {",
+      `    const ${r} = h${callee}(${argumentsFor(helpers[callee], mine, [], String(random.below(3)), "    ")});`,
+      `    if (${r} !== null) {`,
+      `      sum += ${r}.n;`,
+      `      if (${rarely(r)}) kept.push(${r});`,
+      "    }",
+      "  } catch (e) {",
+      `    caught.push(e${asObject});`,
+      "  }",
+    );
   }
-  out.push("  sum += o0.n + o2.n + (o0.b !== null ? o0.b.n : 0) + (o2.a !== null ? o2.a.n : 0) + (o0 === o2.a ? 1 : 0);", "  if (i % 100 === 50) churn(20);", "}");
+  out.push(
+    "  sum += o0.n + o2.n + (o0.b !== null ? o0.b.n : 0) + (o2.a !== null ? o2.a.n : 0) + (o0 === o2.a ? 1 : 0);",
+    "  if (i % 100 === 50) churn(20);",
+    "}",
+  );
   out.push(
     "console.log(sum, churn(60), kept.length, keptFunctions.length, caught.length);",
     `const probe${object} = { tag: "probe", n: 3, a: null, b: null };`,
@@ -365,10 +465,20 @@ function program(seed: number, attempt: number): string | null {
     );
     helpers.forEach((helper, index) => {
       const handed = Array.from({ length: helper.objects }, (_, i) => "w" + i);
-      const list = [...handed, ...Array.from({ length: helper.functions }, (_, i) => `watch(${index}, ${helper.objects + i}, (v${object})${nullable} => v)`), "1"];
+      const list = [
+        ...handed,
+        ...Array.from(
+          { length: helper.functions },
+          (_, i) => `watch(${index}, ${helper.objects + i}, (v${object})${nullable} => v)`,
+        ),
+        "1",
+      ];
       out.push(
         "    try {",
-        ...handed.map((name, i) => `      const ${name} = watch(${index}, ${i}, { tag: "w", n: r, a: watch(${index}, ${100 + i}, { tag: "x", n: r, a: null, b: null }${asObject}), b: null }${asObject});`),
+        ...handed.map(
+          (name, i) =>
+            `      const ${name} = watch(${index}, ${i}, { tag: "w", n: r, a: watch(${index}, ${100 + i}, { tag: "x", n: r, a: null, b: null }${asObject}), b: null }${asObject});`,
+        ),
         `      const heldBefore = [${handed.map(name => name + ".a").join(", ")}];`,
         `      answer(${index}, h${index}(${list.join(", ")}), [${handed.join(", ")}], heldBefore);`,
         "    } catch {}",
@@ -414,7 +524,9 @@ if (import.meta.main) {
   };
   const folder = option("--folder", "");
   if (folder === "") {
-    console.error("bun test/aot/generate-relations-at-random.ts --folder <folder> [--seeds <n>] [--first <seed>] [--who-keeps]");
+    console.error(
+      "bun test/aot/generate-relations-at-random.ts --folder <folder> [--seeds <n>] [--first <seed>] [--who-keeps]",
+    );
     process.exit(1);
   }
   mkdirSync(folder, { recursive: true });

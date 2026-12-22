@@ -2,10 +2,12 @@
 // Flags: --aot-harden=proof-checks
 let count = 0;
 function products(first, second, size, kind) {
-  let total = 0, start = BigInt(count);
+  let total = 0,
+    start = BigInt(count);
   const out = [];
   for (let j = 0; j < size; j++) {
-    let sum = 0, k = 0;
+    let sum = 0,
+      k = 0;
     for (;;) {
       sum += first[k] * second[k * size + j];
       if (k >= size - 1) break;

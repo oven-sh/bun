@@ -31,12 +31,16 @@ for (let turn = 0; turn < 30; turn++) {
 }
 
 const between = Object.create(Array.prototype, { 4: { value: 40, writable: true }, 6: { get: () => 60, set() {} } });
-console.log(settle(8, 6, round => {
-  if (round !== 3) return;
-  Object.setPrototypeOf(levels, between);
-  delete levels[4];
-  delete levels[6];
-}), show(levels), levels[6]);
+console.log(
+  settle(8, 6, round => {
+    if (round !== 3) return;
+    Object.setPrototypeOf(levels, between);
+    delete levels[4];
+    delete levels[6];
+  }),
+  show(levels),
+  levels[6],
+);
 console.log(settle(8, 6, null), show(levels), levels[6]);
 Object.setPrototypeOf(levels, Array.prototype);
 console.log(settle(8, 6, null), show(levels));

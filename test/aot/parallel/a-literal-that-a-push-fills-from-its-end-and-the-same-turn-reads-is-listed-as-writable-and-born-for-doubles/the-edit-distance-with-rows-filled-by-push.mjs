@@ -13,8 +13,11 @@ function distance(a, b) {
   return row[b.length];
 }
 const table = { distance };
-const texts = JSON.parse('["", "a", "kitten", "sitting", "abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba0123456789"]');
+const texts = JSON.parse(
+  '["", "a", "kitten", "sitting", "abcdefghijklmnopqrstuvwxyz", "zyxwvutsrqponmlkjihgfedcba0123456789"]',
+);
 texts.push("ab".repeat(70), "ba".repeat(64) + "c");
 const said = [];
-for (let turn = 0; turn < 2; turn++) for (const a of texts) for (const b of texts) said.push(table[JSON.parse('"distance"')](a, b));
+for (let turn = 0; turn < 2; turn++)
+  for (const a of texts) for (const b of texts) said.push(table[JSON.parse('"distance"')](a, b));
 console.log(said.join(" "));

@@ -8,5 +8,14 @@ function total(text) {
   }
   return sum;
 }
-for (const text of ["[1,2,3]", "[1.5,2,3.25]", '[1,"x",3]', "[]", "[7]", "[1,null,3]", '["a","b"]', "[1,2,3,4,5,6,7,8,9]"])
+for (const text of [
+  "[1,2,3]",
+  "[1.5,2,3.25]",
+  '[1,"x",3]',
+  "[]",
+  "[7]",
+  "[1,null,3]",
+  '["a","b"]',
+  "[1,2,3,4,5,6,7,8,9]",
+])
   console.log(text, String(total(text)));

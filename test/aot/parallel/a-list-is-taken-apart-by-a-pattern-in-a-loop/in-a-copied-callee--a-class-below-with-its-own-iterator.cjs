@@ -1,8 +1,26 @@
 "use strict";
 const log = [];
-function dot(a, b) { const [x, y, z] = a, [u, v, w] = b; return x * u + y * v + z * w; }
-const first = new (class Own extends Array { *[Symbol.iterator]() { log.push("own"); yield 9; yield 8; yield 7; } })(3);
-const other = new (class Own extends Array { *[Symbol.iterator]() { log.push("own"); yield 9; yield 8; yield 7; } })(3);
+function dot(a, b) {
+  const [x, y, z] = a,
+    [u, v, w] = b;
+  return x * u + y * v + z * w;
+}
+const first = new (class Own extends Array {
+  *[Symbol.iterator]() {
+    log.push("own");
+    yield 9;
+    yield 8;
+    yield 7;
+  }
+})(3);
+const other = new (class Own extends Array {
+  *[Symbol.iterator]() {
+    log.push("own");
+    yield 9;
+    yield 8;
+    yield 7;
+  }
+})(3);
 const second = [0.5, 0.25, 4];
 function f(a, b, t) {
   let s = t & 1;

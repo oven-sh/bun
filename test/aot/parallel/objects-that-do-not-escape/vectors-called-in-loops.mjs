@@ -65,7 +65,14 @@ const points = [];
 for (let i = 0; i < 6; i++) points.push(new Vector(i, i * 0.5, 3 - i));
 for (let i = 0; i < points.length; i++) {
   const to = direction(points[i], here);
-  console.log(distance(points[i], here).toFixed(6), to.x.toFixed(6), shows(points[i], here, i), throws(points[i], here, i), changes(points[i], here, i), perhaps(points[i], here));
+  console.log(
+    distance(points[i], here).toFixed(6),
+    to.x.toFixed(6),
+    shows(points[i], here, i),
+    throws(points[i], here, i),
+    changes(points[i], here, i),
+    perhaps(points[i], here),
+  );
 }
 console.log(seen.length, seen[0].x, seen[0].y, seen[0] instanceof Vector, Object.keys(seen[0]).join());
 Vector.prototype.dot = () => 1;

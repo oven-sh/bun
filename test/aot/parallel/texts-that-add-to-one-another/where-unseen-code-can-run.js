@@ -1,6 +1,12 @@
 const seen = [];
-function use(text) { seen.push(text); }
-function sumOf(text) { let sum = 0; for (let i = 0; i < text.length; i++) sum = (sum * 31 + text.charCodeAt(i)) | 0; return sum; }
+function use(text) {
+  seen.push(text);
+}
+function sumOf(text) {
+  let sum = 0;
+  for (let i = 0; i < text.length; i++) sum = (sum * 31 + text.charCodeAt(i)) | 0;
+  return sum;
+}
 const unseen = (0, eval)("(x) => x");
 function row(a, n) {
   let s = a;

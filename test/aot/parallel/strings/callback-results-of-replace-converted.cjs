@@ -78,13 +78,29 @@ attempt(() => message("%0", new Tag()));
 out(total(tokens));
 attempt(() => message("%0", { toString: () => ({}), valueOf: () => 5 }));
 attempt(() => message("%0", { toString: () => ({}), valueOf: () => ({}) }));
-attempt(() => message("%0", { toString() { throw new Error("thrown"); } }));
-attempt(() => message("%0", { toString: null, valueOf() { tokens[3].type = "three"; return 1n; } }));
+attempt(() =>
+  message("%0", {
+    toString() {
+      throw new Error("thrown");
+    },
+  }),
+);
+attempt(() =>
+  message("%0", {
+    toString: null,
+    valueOf() {
+      tokens[3].type = "three";
+      return 1n;
+    },
+  }),
+);
 out(typeof tokens[3].type);
 attempt(() => message("%0", Symbol("s")));
 attempt(() => message("%0", Object.create(null)));
 attempt(() => message("%0%1", [tokens[4], [1, [2]]], () => 1));
-attempt(() => message("%0", new Proxy(tokens[5], { get: (target, key) => (key === "toString" ? () => "trap" : target[key]) })));
+attempt(() =>
+  message("%0", new Proxy(tokens[5], { get: (target, key) => (key === "toString" ? () => "trap" : target[key]) })),
+);
 attempt(() => "x-y".replaceAll("-", () => tokens[6]));
 attempt(() => "x1y2".replaceAll(/\d/g, digit => ({ toString: () => "[" + digit + "]" })));
 attempt(() => /b/[Symbol.replace]("abc", () => tokens[7]));

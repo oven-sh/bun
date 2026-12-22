@@ -1,13 +1,26 @@
 import { test, vi } from "bun:test";
-const turns = async count => { for (let turn = 0; turn < count; turn++) await new Promise(done => setImmediate(done)); };
-const asked = name => { try { return String(require(name).seen); } catch { return "threw"; } };
+const turns = async count => {
+  for (let turn = 0; turn < count; turn++) await new Promise(done => setImmediate(done));
+};
+const asked = name => {
+  try {
+    return String(require(name).seen);
+  } catch {
+    return "threw";
+  }
+};
 let open;
 const never = new Promise(() => {});
-const gate = new Promise(opens => { open = opens; });
+const gate = new Promise(opens => {
+  open = opens;
+});
 test("a", async () => {
   vi.doMock("./wick.mjs", () => ({ width: "second", seen: "the second" }));
   console.log(asked("./wick.mjs"));
-  vi.doMock("./wick.mjs", async () => { await gate; throw new RangeError("wick fails"); });
+  vi.doMock("./wick.mjs", async () => {
+    await gate;
+    throw new RangeError("wick fails");
+  });
   console.log(asked("./torch.mjs"));
   open();
   await turns(5);

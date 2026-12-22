@@ -21,7 +21,11 @@ function run(where, option) {
           const held = req.socket.server;
           Object.defineProperty(req.socket, "server", { configurable: true, get: () => (lay(), held), set() {} });
         } else if (where === "httpValidation on the server") {
-          Object.defineProperty(server, "httpValidation", { configurable: true, get: () => (lay(), undefined), set() {} });
+          Object.defineProperty(server, "httpValidation", {
+            configurable: true,
+            get: () => (lay(), undefined),
+            set() {},
+          });
         } else if (where === "no socket on the request") {
           Object.defineProperty(req, "socket", { configurable: true, get: () => (lay(), null), set() {} });
         }
@@ -60,6 +64,15 @@ function run(where, option) {
 }
 
 (async () => {
-  for (const option of ["httpValidation", "insecureHTTPParser"]) for (const where of ["nowhere", "req on the response", "socket on the request", "server on the socket", "httpValidation on the server", "no socket on the request"]) console.log(`${option} laid by ${where}: ${await run(where, option)}`);
+  for (const option of ["httpValidation", "insecureHTTPParser"])
+    for (const where of [
+      "nowhere",
+      "req on the response",
+      "socket on the request",
+      "server on the socket",
+      "httpValidation on the server",
+      "no socket on the request",
+    ])
+      console.log(`${option} laid by ${where}: ${await run(where, option)}`);
   process.exit(0);
 })();

@@ -17,9 +17,24 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-class Square { constructor(public side: number) {} area() { return this.side * this.side; } }
-class Disk { constructor(public radius: number) {} area() { return 3 * this.radius * this.radius; } }
-function madeOfObjects(n: number) { const shapes = [new Square(2), new Disk(1), new Square(3)]; let sum = 0; for (let k = 0; k < n; k++) sum += shapes[k % 3].area(); return sum; }
+class Square {
+  constructor(public side: number) {}
+  area() {
+    return this.side * this.side;
+  }
+}
+class Disk {
+  constructor(public radius: number) {}
+  area() {
+    return 3 * this.radius * this.radius;
+  }
+}
+function madeOfObjects(n: number) {
+  const shapes = [new Square(2), new Disk(1), new Square(3)];
+  let sum = 0;
+  for (let k = 0; k < n; k++) sum += shapes[k % 3].area();
+  return sum;
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("madeOfObjects", i, madeOfObjects(i * 5));

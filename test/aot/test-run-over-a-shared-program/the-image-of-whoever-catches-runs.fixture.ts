@@ -46,12 +46,22 @@ test("the image of whoever catches runs", async () => {
   row("a host function fails in their code, under mine", () => lib.calls(() => keep(lib.hostFails())));
   row("their text throws", () => lib.textFails());
   row("their text throws, they catch", () => lib.catches(() => lib.textFails()));
-  row("my text throws under theirs", () => lib.calls(() => keep(new Function("throw new RangeError('from my text')")())));
-  row("my text throws, they catch", () => lib.catches(() => keep(new Function("throw new RangeError('from my text')")())));
+  row("my text throws under theirs", () =>
+    lib.calls(() => keep(new Function("throw new RangeError('from my text')")())),
+  );
+  row("my text throws, they catch", () =>
+    lib.catches(() => keep(new Function("throw new RangeError('from my text')")())),
+  );
   row("their text catches what I throw", () => lib.textThatCatches(() => mineFails("b")));
   row("their text catches what they throw", () => lib.textThatCatches(() => lib.fail("c")));
-  row("my text catches what they throw", () => new Function("f", "try { f(); } catch (e) { return 'my text caught ' + e.message; }")(() => lib.fail("d")));
-  row("my text catches what they throw under me", () => new Function("f", "try { f(); } catch (e) { return 'my text caught ' + e.message; }")(() => keep(lib.calls(() => [lib.fail("e")][0]))));
+  row("my text catches what they throw", () =>
+    new Function("f", "try { f(); } catch (e) { return 'my text caught ' + e.message; }")(() => lib.fail("d")),
+  );
+  row("my text catches what they throw under me", () =>
+    new Function("f", "try { f(); } catch (e) { return 'my text caught ' + e.message; }")(() =>
+      keep(lib.calls(() => [lib.fail("e")][0])),
+    ),
+  );
   row("my text between us, I catch", () => new Function("f", "return keep(f())")(() => keep(lib.fail("f"))));
   row("their getter", () => lib.holder.failing);
   row("their getter by a name", () => (lib.holder as any)[["fail", "ing"].join("")]);
@@ -65,8 +75,15 @@ test("the image of whoever catches runs", async () => {
   row("their function in my map, they catch", () => lib.catches(() => [1].map(() => lib.fail("l"))));
   row("their toString", () => `${lib.converts}`);
   row("their toString in a host function", () => [lib.converts].join());
-  row("an executor that calls them", () => { new Promise(() => lib.fail("m")).catch(() => {}); return "went on"; });
-  row("their generator", () => { const g = lib.generatorFails(); g.next(); return g.next(); });
+  row("an executor that calls them", () => {
+    new Promise(() => lib.fail("m")).catch(() => {});
+    return "went on";
+  });
+  row("their generator", () => {
+    const g = lib.generatorFails();
+    g.next();
+    return g.next();
+  });
   row("their generator in a spread", () => [...lib.generatorFails()]);
   row("their generator in Array.from", () => Array.from(lib.generatorFails()));
   row("a structured clone of their getter", () => structuredClone(lib.holder));
@@ -82,15 +99,42 @@ test("the image of whoever catches runs", async () => {
     rows.push(label + " | " + answer + " | " + probeMine() + " | " + lib.probeTheirs() + " | " + probeMine());
   };
   await wait("their async function", () => lib.laterFails());
-  await wait("their async generator", async () => { const g = lib.stepsThenFails(); await g.next(); return await g.next(); });
-  await wait("their async generator in for await", async () => { for await (const x of lib.stepsThenFails()) void x; });
+  await wait("their async generator", async () => {
+    const g = lib.stepsThenFails();
+    await g.next();
+    return await g.next();
+  });
+  await wait("their async generator in for await", async () => {
+    for await (const x of lib.stepsThenFails()) void x;
+  });
   await wait("their thenable", async () => await lib.thenable);
   await wait("their thenable resolved", () => Promise.resolve(lib.thenable));
   await wait("Promise.all over theirs", () => Promise.all([lib.laterFails(), 1]));
   await wait("a reaction that calls them", () => Promise.resolve(1).then(() => lib.fail("n")));
-  await wait("their reaction to mine", () => Promise.reject(new Error("o")).catch(e => lib.catches(() => { throw e; })));
-  await wait("a timer that calls them", () => new Promise((resolve, reject) => setTimeout(() => { try { lib.fail("p"); } catch (e) { reject(e); } }, 1)));
-  await wait("a microtask that calls them", () => new Promise(resolve => queueMicrotask(() => resolve(lib.catches(() => mineFails("q"))))));
+  await wait("their reaction to mine", () =>
+    Promise.reject(new Error("o")).catch(e =>
+      lib.catches(() => {
+        throw e;
+      }),
+    ),
+  );
+  await wait(
+    "a timer that calls them",
+    () =>
+      new Promise((resolve, reject) =>
+        setTimeout(() => {
+          try {
+            lib.fail("p");
+          } catch (e) {
+            reject(e);
+          }
+        }, 1),
+      ),
+  );
+  await wait(
+    "a microtask that calls them",
+    () => new Promise(resolve => queueMicrotask(() => resolve(lib.catches(() => mineFails("q"))))),
+  );
   expect(rows.length).toBeGreaterThan(40);
   expect(rows).toMatchSnapshot();
 });

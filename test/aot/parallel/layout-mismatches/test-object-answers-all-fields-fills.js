@@ -4,9 +4,19 @@ const out = [];
 const suffix = process.argv[2] ?? "";
 // What the compiler cannot read: it only knows that the objects go there.
 globalThis.hide = new Function("value", "return value" + suffix);
-const define = new Function("object", "label", "descriptor", "return Object.defineProperty(object, label, descriptor)" + suffix);
+const define = new Function(
+  "object",
+  "label",
+  "descriptor",
+  "return Object.defineProperty(object, label, descriptor)" + suffix,
+);
 const remove = new Function("object", "label", "return delete object[label]" + suffix);
-const construct = new Function("target", "list", "newTarget", "return Reflect.construct(target, list, newTarget)" + suffix);
+const construct = new Function(
+  "target",
+  "list",
+  "newTarget",
+  "return Reflect.construct(target, list, newTarget)" + suffix,
+);
 
 function Bench(mark, label, seat) {
   this.beside = null;
@@ -24,7 +34,18 @@ class Peg {
 }
 
 function readBench(bench) {
-  return [bench.label, typeof bench.label, `${bench.label}`, bench.seat === null ? "no seat" : typeof bench.seat, bench.beside, typeof bench.beside, bench.cloth, typeof bench.cloth, "label" in bench, Object.keys(bench).join()];
+  return [
+    bench.label,
+    typeof bench.label,
+    `${bench.label}`,
+    bench.seat === null ? "no seat" : typeof bench.seat,
+    bench.beside,
+    typeof bench.beside,
+    bench.cloth,
+    typeof bench.cloth,
+    "label" in bench,
+    Object.keys(bench).join(),
+  ];
 }
 function readAcrossACall(bench, between) {
   const before = bench.label;
@@ -62,7 +83,16 @@ delete Bench.prototype.beside;
 
 const accessor = hide(new Bench(4, "accessor", null));
 let reads = 0;
-Object.defineProperty(accessor, "label", { get() { return "got " + ++reads; }, set(v) { reads = 100; }, configurable: true, enumerable: true });
+Object.defineProperty(accessor, "label", {
+  get() {
+    return "got " + ++reads;
+  },
+  set(v) {
+    reads = 100;
+  },
+  configurable: true,
+  enumerable: true,
+});
 show("a field redefined as an accessor", readBench(accessor));
 show("a store calls its setter", storeIntoBench(accessor, "stored"));
 
@@ -70,11 +100,32 @@ const removed = hide(new Bench(13, "removed", null));
 remove(removed, "seat");
 show("a field deleted by code that nobody sees", readBench(removed));
 const redefined = hide(new Bench(14, "redefined", null));
-define(redefined, "cloth", { get() { return "computed"; }, configurable: true, enumerable: false });
+define(redefined, "cloth", {
+  get() {
+    return "computed";
+  },
+  configurable: true,
+  enumerable: false,
+});
 show("a field redefined by code that nobody sees", readBench(redefined));
-show("deleted in the middle of a reader by such code", readAcrossACall(hide(new Bench(15, "there", null)), bench => { remove(bench, "label"); remove(bench, "beside"); }));
-show("deleted in the middle of a reader", readAcrossACall(hide(new Bench(5, "there", null)), bench => { delete bench.label; delete bench.beside; }));
-show("left alone in the middle of a reader", readAcrossACall(hide(new Bench(6, "there", null)), () => {}));
+show(
+  "deleted in the middle of a reader by such code",
+  readAcrossACall(hide(new Bench(15, "there", null)), bench => {
+    remove(bench, "label");
+    remove(bench, "beside");
+  }),
+);
+show(
+  "deleted in the middle of a reader",
+  readAcrossACall(hide(new Bench(5, "there", null)), bench => {
+    delete bench.label;
+    delete bench.beside;
+  }),
+);
+show(
+  "left alone in the middle of a reader",
+  readAcrossACall(hide(new Bench(6, "there", null)), () => {}),
+);
 
 let seen;
 function Early(label) {
@@ -113,24 +164,46 @@ function readThrows(o) {
 }
 const sink = [];
 new Throws(false, sink);
-try { new Throws(true, sink); } catch {}
+try {
+  new Throws(true, sink);
+} catch {}
 show("the constructor threw", sink.map(readThrows));
 
 function Other() {}
 Other.prototype.marker = "other";
 const forOther = hide(construct(Bench, [7, "for another new.target", null], Other));
 show("made for another new.target", [readBench(forOther), forOther.marker, forOther instanceof Bench]);
-class Setter { set label(v) { this.hidden = v; } }
+class Setter {
+  set label(v) {
+    this.hidden = v;
+  }
+}
 const underSetter = hide(construct(Bench, [8, "under a setter", null], Setter));
 show("a setter above takes the store", [readBench(underSetter), underSetter.hidden]);
 
-define(Bench.prototype, "label", { set(v) { this.hidden = v; }, configurable: true });
+define(Bench.prototype, "label", {
+  set(v) {
+    this.hidden = v;
+  },
+  configurable: true,
+});
 const lateSetter = hide(new Bench(10, "a setter has arrived", null));
 show("a setter that arrived above takes the store", [readBench(lateSetter), lateSetter.hidden]);
 remove(Bench.prototype, "label");
 define(Bench.prototype, "beside", { value: "read-only above", writable: false, configurable: true });
-const underReadOnly = hide((() => { try { return new Bench(11, "read-only above", null); } catch (error) { return error.constructor.name; } })());
-show("a read-only property that arrived above refuses the store", typeof underReadOnly === "string" ? underReadOnly : readBench(underReadOnly));
+const underReadOnly = hide(
+  (() => {
+    try {
+      return new Bench(11, "read-only above", null);
+    } catch (error) {
+      return error.constructor.name;
+    }
+  })(),
+);
+show(
+  "a read-only property that arrived above refuses the store",
+  typeof underReadOnly === "string" ? underReadOnly : readBench(underReadOnly),
+);
 remove(Bench.prototype, "beside");
 show("and all is as before", readBench(hide(new Bench(12, "as before", null))));
 

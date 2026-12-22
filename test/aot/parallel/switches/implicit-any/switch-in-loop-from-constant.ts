@@ -1,8 +1,12 @@
 // Control: a constant start always built.
 function count(list, from, to) {
-  let zeros = 0, i = from;
+  let zeros = 0,
+    i = from;
   while (i < to) {
-    switch (list[i]) { case 0: zeros++; }
+    switch (list[i]) {
+      case 0:
+        zeros++;
+    }
     i += 1;
   }
   return zeros + "/" + i;

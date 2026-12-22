@@ -35,5 +35,21 @@ const made = [
   throughAnother("#", "%"),
 ];
 console.log(made.map(each => each.source + "/" + each.flags).join(" "));
-const subjects = ["<abc>", "[abc]", "(abc)", "{abc}", "abbc", "XYY", "12", "aaa", "bbbbbbb", "c", "<!abc>!", "#!abc%!", "<abc]"];
-console.log(made.map(each => subjects.map(subject => ((each.lastIndex = 0), each.test(subject) ? 1 : 0)).join("")).join(" "));
+const subjects = [
+  "<abc>",
+  "[abc]",
+  "(abc)",
+  "{abc}",
+  "abbc",
+  "XYY",
+  "12",
+  "aaa",
+  "bbbbbbb",
+  "c",
+  "<!abc>!",
+  "#!abc%!",
+  "<abc]",
+];
+console.log(
+  made.map(each => subjects.map(subject => ((each.lastIndex = 0), each.test(subject) ? 1 : 0)).join("")).join(" "),
+);

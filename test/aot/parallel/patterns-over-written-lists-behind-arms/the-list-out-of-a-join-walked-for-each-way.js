@@ -7,7 +7,8 @@ function take(at, plain, loud) {
   const [a, b] = pair;
   return a + ":" + b + mark + work;
 }
-let one = "", other = "";
+let one = "",
+  other = "";
 for (let round = 0; round < 300; round++) {
   one = take(round, true, (round & 1) === 1);
   other = take(round, false, (round & 1) === 1);

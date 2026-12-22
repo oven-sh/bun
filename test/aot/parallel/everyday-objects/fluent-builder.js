@@ -17,7 +17,12 @@ class Query {
   }
   toString() {
     const { table, where = [], limit } = this.parts;
-    return "from " + table + (where.length ? " where " + where.join(" and ") : "") + (limit === undefined ? "" : " limit " + limit);
+    return (
+      "from " +
+      table +
+      (where.length ? " where " + where.join(" and ") : "") +
+      (limit === undefined ? "" : " limit " + limit)
+    );
   }
 }
 function build(table, n) {

@@ -4,9 +4,20 @@
 // COUNT: operation:operationAOTMapGet <= 1
 const list: number[] = JSON.parse("[1,2,3]");
 let calls = 0;
-class Counting extends Map<string, number> { get(key: string): number { calls++; return key.length; } }
-function sum(list: number[], table: Map<string, number>, q: string): number { let s = 0; for (let i = 0; i < list.length; i++) s += (table.get(q) ?? 1) + list[i]; return s; }
+class Counting extends Map<string, number> {
+  get(key: string): number {
+    calls++;
+    return key.length;
+  }
+}
+function sum(list: number[], table: Map<string, number>, q: string): number {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += (table.get(q) ?? 1) + list[i];
+  return s;
+}
 (globalThis as any).kept = sum;
-const left: string = JSON.parse('"left "'), right: string = JSON.parse('"right"');
-for (let round = 0; round < 3; round++) console.log(sum(list, new Counting([["x", 1]]), left.repeat(20) + right.repeat(20)), calls);
+const left: string = JSON.parse('"left "'),
+  right: string = JSON.parse('"right"');
+for (let round = 0; round < 3; round++)
+  console.log(sum(list, new Counting([["x", 1]]), left.repeat(20) + right.repeat(20)), calls);
 console.log(sum(list, new Map([["a", 5]]), "a"));

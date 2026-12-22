@@ -7,7 +7,8 @@ const attempt = f => {
     return error.constructor.name;
   }
 };
-const show = value => (typeof value === "function" ? "function " + attempt(() => value.call({ v: 2 }, 3)) : typeof value);
+const show = value =>
+  typeof value === "function" ? "function " + attempt(() => value.call({ v: 2 }, 3)) : typeof value;
 Object.defineProperty(Array.prototype, "grow", {
   get() {
     if (this.length < 3) this.push("added");
@@ -69,8 +70,15 @@ fillBare();
 const box = new Box(5);
 const point = new Point(3);
 function use() {
-  return [box.first, box.added, point.left, point.renamed, point.right, record.one, record.added, bare.up, bare.added].map(show).join();
+  return [box.first, box.added, point.left, point.renamed, point.right, record.one, record.added, bare.up, bare.added]
+    .map(show)
+    .join();
 }
 console.log(use());
 console.log(use(), log.join());
-console.log(Object.keys(Box.prototype).join(), Object.keys(Point.prototype).join(), Object.keys(record).join(), Object.keys(bare).join());
+console.log(
+  Object.keys(Box.prototype).join(),
+  Object.keys(Point.prototype).join(),
+  Object.keys(record).join(),
+  Object.keys(bare).join(),
+);

@@ -1,9 +1,20 @@
 const seed = Number(process.argv[2] ?? 3);
-const map = { first: { get() { return 1; }, configurable: true } };
+const map = {
+  first: {
+    get() {
+      return 1;
+    },
+    configurable: true,
+  },
+};
 function A() {}
 function B() {}
 Object.defineProperties(A.prototype, map);
-map.first = { get() { return "other" + seed; } };
+map.first = {
+  get() {
+    return "other" + seed;
+  },
+};
 map.extra = { value: seed, enumerable: true };
 delete map.gone;
 Object.defineProperties(B.prototype, map);

@@ -2,15 +2,33 @@
 import http from "node:http";
 import { StringDecoder } from "node:string_decoder";
 
-const write = StringDecoder.prototype.write, end = StringDecoder.prototype.end;
+const write = StringDecoder.prototype.write,
+  end = StringDecoder.prototype.end;
 const deeds = {
   "only counts": () => {},
-  "pauses the request": (req, log) => { req.pause(); setTimeout(() => { log.push("resume"); req.resume(); }, 30); },
-  "takes the listener of data off": (req, log, onData) => { req.off("data", onData); req.on("data", chunk => log.push("other " + chunk)); },
-  "destroys the request": req => { req.destroy(); },
-  "dumps the request": req => { req._dump(); },
-  "adds a listener of readable": (req, log) => { req.on("readable", () => log.push("readable")); },
-  "throws": () => { throw new Error("made up"); },
+  "pauses the request": (req, log) => {
+    req.pause();
+    setTimeout(() => {
+      log.push("resume");
+      req.resume();
+    }, 30);
+  },
+  "takes the listener of data off": (req, log, onData) => {
+    req.off("data", onData);
+    req.on("data", chunk => log.push("other " + chunk));
+  },
+  "destroys the request": req => {
+    req.destroy();
+  },
+  "dumps the request": req => {
+    req._dump();
+  },
+  "adds a listener of readable": (req, log) => {
+    req.on("readable", () => log.push("readable"));
+  },
+  "throws": () => {
+    throw new Error("made up");
+  },
 };
 const unanswered = { write: "adds a listener of readable", end: "throws" };
 process.on("uncaughtException", error => console.log("   uncaught: " + error.message));
@@ -25,14 +43,24 @@ for (const method of ["write", "end"]) {
         req.setEncoding("utf8");
         const onData = chunk => log.push("data " + chunk);
         req.on("data", onData);
-        req.on("end", () => { log.push("end"); res.end("ok"); });
-        req.on("close", () => { log.push("close"); if (!res.writableEnded) res.end("closed"); });
+        req.on("end", () => {
+          log.push("end");
+          res.end("ok");
+        });
+        req.on("close", () => {
+          log.push("close");
+          if (!res.writableEnded) res.end("closed");
+        });
         setTimeout(() => {
           let calls = 0;
           const original = method === "write" ? write : end;
           const holder = where === "on the prototype" ? StringDecoder.prototype : req._readableState.decoder;
           holder[method] = function (...rest) {
-            if (calls++ === 0) { log.push(method); if (name === unanswered[method]) expectNoAnswer(); deeds[name](req, log, onData); }
+            if (calls++ === 0) {
+              log.push(method);
+              if (name === unanswered[method]) expectNoAnswer();
+              deeds[name](req, log, onData);
+            }
             return original.apply(this, rest);
           };
           laid();
@@ -40,14 +68,33 @@ for (const method of ["write", "end"]) {
       });
       await new Promise(done => server.listen(0, "127.0.0.1", done));
       await new Promise(finish => {
-        let isDone = false, limit;
-        const done = () => { if (!isDone) { isDone = true; clearTimeout(limit); finish(); } };
-        expectNoAnswer = () => { limit = setTimeout(() => { log.push("no answer"); client.destroy(); done(); }, 500); };
-        const client = http.request({ host: "127.0.0.1", port: server.address().port, method: "POST", headers: { "content-length": 5 } }, answer => {
-          answer.resume();
-          answer.on("end", () => setTimeout(done, 80));
+        let isDone = false,
+          limit;
+        const done = () => {
+          if (!isDone) {
+            isDone = true;
+            clearTimeout(limit);
+            finish();
+          }
+        };
+        expectNoAnswer = () => {
+          limit = setTimeout(() => {
+            log.push("no answer");
+            client.destroy();
+            done();
+          }, 500);
+        };
+        const client = http.request(
+          { host: "127.0.0.1", port: server.address().port, method: "POST", headers: { "content-length": 5 } },
+          answer => {
+            answer.resume();
+            answer.on("end", () => setTimeout(done, 80));
+          },
+        );
+        client.on("error", error => {
+          log.push("client " + error.code);
+          setTimeout(done, 80);
         });
-        client.on("error", error => { log.push("client " + error.code); setTimeout(done, 80); });
         client.flushHeaders();
         isLaid.then(() => client.end("hello"));
       });

@@ -1,32 +1,39 @@
 function Holder(seed) {
-    this.first = "first " + seed;
-    this.second = "second " + seed;
-    this.on = (seed & 1) === 1;
-    this.inner = { seed };
+  this.first = "first " + seed;
+  this.second = "second " + seed;
+  this.on = (seed & 1) === 1;
+  this.inner = { seed };
 }
 
 function finish(holder, seed) {
-    holder.late = seed;
-    holder.later = "later " + seed;
-    holder.latest = { seed: seed + 1 };
-    return holder;
+  holder.late = seed;
+  holder.later = "later " + seed;
+  holder.latest = { seed: seed + 1 };
+  return holder;
 }
 
 function finishHalf(holder, seed) {
-    holder.later = "only later " + seed;
-    return holder;
+  holder.later = "only later " + seed;
+  return holder;
 }
 
 function show(holder) {
-    return [holder.first, holder.second, String(holder.on), String(holder.inner.seed), String(holder.late), String(holder.later), holder.latest ? String(holder.latest.seed) : String(holder.latest)].join(" | ");
+  return [
+    holder.first,
+    holder.second,
+    String(holder.on),
+    String(holder.inner.seed),
+    String(holder.late),
+    String(holder.later),
+    holder.latest ? String(holder.latest.seed) : String(holder.latest),
+  ].join(" | ");
 }
 
 function collect() {
-    let garbage = [];
-    for (let i = 0; i < 2000; i++)
-        garbage.push(finish(new Holder(i), i));
-    garbage = [];
-    Bun.gc(true);
+  let garbage = [];
+  for (let i = 0; i < 2000; i++) garbage.push(finish(new Holder(i), i));
+  garbage = [];
+  Bun.gc(true);
 }
 
 const bare = new Holder(1);
@@ -70,12 +77,16 @@ console.log("copy", show({ ...half }), Object.keys({ ...half }).join(","));
 
 const many = [];
 for (let i = 0; i < 300; i++) {
-    const holder = new Holder(i);
-    many.push(i % 3 === 0 ? holder : i % 3 === 1 ? finish(holder, i) : finishHalf(holder, i));
-    if (i % 100 === 99)
-        collect();
+  const holder = new Holder(i);
+  many.push(i % 3 === 0 ? holder : i % 3 === 1 ? finish(holder, i) : finishHalf(holder, i));
+  if (i % 100 === 99) collect();
 }
 let sum = 0;
 for (const holder of many)
-    sum += holder.first.length + holder.inner.seed + (holder.late === undefined ? 0 : holder.late) + (holder.later === undefined ? 0 : holder.later.length) + (holder.latest ? holder.latest.seed : 0);
+  sum +=
+    holder.first.length +
+    holder.inner.seed +
+    (holder.late === undefined ? 0 : holder.late) +
+    (holder.later === undefined ? 0 : holder.later.length) +
+    (holder.latest ? holder.latest.seed : 0);
 console.log("sum", String(sum));

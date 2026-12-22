@@ -34,7 +34,11 @@ function words(seed) {
   return list;
 }
 function show(list) {
-  return list.constructor.name + " " + Array.from({ length: list.length }, (_, i) => (Object.is(list[i], -0) ? "-0" : String(list[i]))).join();
+  return (
+    list.constructor.name +
+    " " +
+    Array.from({ length: list.length }, (_, i) => (Object.is(list[i], -0) ? "-0" : String(list[i]))).join()
+  );
 }
 function attempt(f) {
   try {
@@ -46,7 +50,8 @@ function attempt(f) {
 const holders = [() => words(1), () => new Int32Array(words(2)), () => new Uint32Array(words(3))];
 for (let round = 0; round < 4; round++) {
   for (const make of holders) {
-    const state = make(), result = holders[round % 3]();
+    const state = make(),
+      result = holders[round % 3]();
     block(state, result);
     out.push(show(state), show(result), String(measure(state)), String(measure(result)));
   }
@@ -60,7 +65,16 @@ structuredClone(moved.buffer, { transfer: [moved.buffer] });
 const holes = words(9);
 delete holes[4];
 const doubles = words(10).map(x => x + 0.5);
-const others = [named, resized, moved, holes, doubles, Object.freeze(words(11)), words(12).slice(0, 7), new Uint32Array(words(18))];
+const others = [
+  named,
+  resized,
+  moved,
+  holes,
+  doubles,
+  Object.freeze(words(11)),
+  words(12).slice(0, 7),
+  new Uint32Array(words(18)),
+];
 for (let round = 0; round < 2; round++) {
   for (const other of others) {
     for (const result of [words(20), new Int32Array(16), Object.freeze(words(21))]) {

@@ -1,7 +1,14 @@
-class Whole { size = 3; }
-class Half { size = 0.5; }
+class Whole {
+  size = 3;
+}
+class Half {
+  size = 0.5;
+}
 type Piece = Whole | Half;
-class Tag { n = 1; m = 2; }
+class Tag {
+  n = 1;
+  m = 2;
+}
 const unseen = (x: any): any => [x][JSON.parse("0")];
 const unit = new Whole();
 const half = new Half();
@@ -11,7 +18,8 @@ function sizeOf(piece: Piece): number {
   return piece.size * 2 + work;
 }
 function main() {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   function mix(ratio: number, steps: number): number {
     let work = 0;
     for (let i = 0; i < 2; i++) work = (work + i) | 0;

@@ -10,7 +10,7 @@ export function readBundle(path: string): Map<string, Buffer> {
 
 export function parseBundle(bytes: Buffer): Map<string, Buffer> {
   const files = new Map<string, Buffer>();
-  for (let at = 0; at < bytes.length; ) {
+  for (let at = 0; at < bytes.length;) {
     const end = bytes.indexOf(10, at);
     const header = bytes.toString("utf8", at + 5, end);
     const space = header.lastIndexOf(" ");
@@ -48,7 +48,12 @@ export function extract(bundle: string, part: string, into: string) {
 }
 
 /** Adds the files under `root`/`directory` to `files`, keyed by their path relative to `root`. */
-export function collect(root: string, directory: string, files: Map<string, Uint8Array>, skip: (name: string) => boolean) {
+export function collect(
+  root: string,
+  directory: string,
+  files: Map<string, Uint8Array>,
+  skip: (name: string) => boolean,
+) {
   for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
     const path = `${directory}/${entry.name}`;
     if (entry.isDirectory()) collect(root, path, files, skip);

@@ -21,7 +21,7 @@ server.listen(0, "127.0.0.1", () => {
   let answers = 0;
   let seen = "";
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     seen += bytes.toString("latin1");
     const isWhole = answers % 2 === 0 ? seen.endsWith("0\r\n\r\n") : seen.length - seen.indexOf("\r\n\r\n") - 4 === 288;
     if (!isWhole) return;

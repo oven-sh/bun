@@ -2,10 +2,17 @@
 "use strict";
 const out = [];
 const lists = {
-  one: "enum".split(" "), two: "enum await".split(" "), seven: "implements interface let package private protected public".split(" "), nine: "implements interface let package private protected public static yield".split(" "),
-  literal: ["a", "ab", "abc", "abcdefgh", "abcdefghi", "", "жук"], sixteen: "a b c d e f g h i j k l m n o pq".split(" "), seventeen: "a b c d e f g h i j k l m n o p qr".split(" "), comma: "eval,arguments".split(","),
+  one: "enum".split(" "),
+  two: "enum await".split(" "),
+  seven: "implements interface let package private protected public".split(" "),
+  nine: "implements interface let package private protected public static yield".split(" "),
+  literal: ["a", "ab", "abc", "abcdefgh", "abcdefghi", "", "жук"],
+  sixteen: "a b c d e f g h i j k l m n o pq".split(" "),
+  seventeen: "a b c d e f g h i j k l m n o p qr".split(" "),
+  comma: "eval,arguments".split(","),
 };
-const source = "enum await implements interface let package private protected public static yield a ab abc abcdefgh abcdefghi pq qr eval arguments é none en um";
+const source =
+  "enum await implements interface let package private protected public static yield a ab abc abcdefgh abcdefghi pq qr eval arguments é none en um";
 const wide = source + " жук 一";
 const find = (words, text) => words.indexOf(text);
 const has = (words, text) => words.includes(text);

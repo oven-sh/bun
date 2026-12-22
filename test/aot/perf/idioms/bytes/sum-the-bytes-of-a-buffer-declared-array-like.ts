@@ -1,6 +1,6 @@
 import { nextTurns } from "../host.ts";
 let kept: unknown;
-const given: { chunks: (ArrayLike<number>)[] } = JSON.parse('{"chunks":[]}');
+const given: { chunks: ArrayLike<number>[] } = JSON.parse('{"chunks":[]}');
 for (let i = 0; i < 4; i++) given.chunks.push(Buffer.alloc(64, i + 1));
 function work(bytes: ArrayLike<number>): number {
   let s = 0;

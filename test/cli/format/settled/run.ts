@@ -48,10 +48,19 @@ export async function compare(
   if (exitCode !== 0 || lines.length !== files.size) {
     throw new Error(`exit code ${exitCode} after ${lines.length} of ${files.size} files: ${lines.at(-1)}`);
   }
-  const formatted = wantsFormatted ? parseBundle(Buffer.from(await Bun.file(join(String(dir), "out.txt")).bytes())) : null;
+  const formatted = wantsFormatted
+    ? parseBundle(Buffer.from(await Bun.file(join(String(dir), "out.txt")).bytes()))
+    : null;
   return lines.map(line => {
     const [verdict, formatter, agreement, path] = line.split(" ");
     const text = files.get(path)!;
-    return { verdict, formatter, agrees: agreement === "agree", path, text, formatted: formatted?.get(path)?.toString() };
+    return {
+      verdict,
+      formatter,
+      agrees: agreement === "agree",
+      path,
+      text,
+      formatted: formatted?.get(path)?.toString(),
+    };
   });
 }

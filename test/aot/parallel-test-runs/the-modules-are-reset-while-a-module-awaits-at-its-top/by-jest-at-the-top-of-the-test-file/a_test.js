@@ -1,5 +1,6 @@
 import { test, vi, jest } from "bun:test";
-const started = Promise.withResolvers(), gate = Promise.withResolvers();
+const started = Promise.withResolvers(),
+  gate = Promise.withResolvers();
 globalThis.started = started.resolve;
 globalThis.gate = gate.promise;
 const evaluating = import("./slow.js");

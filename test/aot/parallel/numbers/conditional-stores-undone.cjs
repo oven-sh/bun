@@ -1,6 +1,15 @@
 // STATISTIC: UndoableStoresMergedAtJoins >= 10
 // Loops that store into arrays on some paths and go on. A later check fails in one iteration: what the path has stored is put back.
-const show = v => (typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : typeof v === "string" ? JSON.stringify(v) : typeof v === "object" && v ? "{}" : String(v));
+const show = v =>
+  typeof v === "bigint"
+    ? v + "n"
+    : Object.is(v, -0)
+      ? "-0"
+      : typeof v === "string"
+        ? JSON.stringify(v)
+        : typeof v === "object" && v
+          ? "{}"
+          : String(v);
 const text = list => Array.prototype.map.call(list, show).join(",") + "#" + list.length;
 function bounce(x, y, vx, vy, n) {
   for (let i = 0; i < n; i++) {
@@ -45,7 +54,7 @@ function integers(p, q, r, n) {
     if (p[i] & 1) q[i] = p[i] + 1;
     else r[i] = p[i] - 1;
     if (q[i] > r[i]) p[i] = q[i] - r[i];
-    r[i] = r[i] + p[i] | 0;
+    r[i] = (r[i] + p[i]) | 0;
   }
 }
 function skip(x, y, n) {
@@ -121,7 +130,17 @@ const log = [];
 const doubles = k => Array.from({ length: 10 }, (_, i) => ((i * 7 + k) % 10) - 4.25 + k * 0.5);
 const whole = k => Array.from({ length: 10 }, (_, i) => ((i * 7 + k) % 10) - k);
 for (const name of Object.keys(changes)) {
-  for (const [work, count, make] of [[bounce, 4, doubles], [clamp, 2, doubles], [relu, 3, doubles], [nested, 3, doubles], [integers, 3, whole], [skip, 2, doubles], [same, 2, doubles], [later, 3, doubles], [laterOfTwo, 3, doubles]]) {
+  for (const [work, count, make] of [
+    [bounce, 4, doubles],
+    [clamp, 2, doubles],
+    [relu, 3, doubles],
+    [nested, 3, doubles],
+    [integers, 3, whole],
+    [skip, 2, doubles],
+    [same, 2, doubles],
+    [later, 3, doubles],
+    [laterOfTwo, 3, doubles],
+  ]) {
     const lists = [];
     for (let k = 0; k < count; k++) lists.push(make(k));
     changes[name](lists);

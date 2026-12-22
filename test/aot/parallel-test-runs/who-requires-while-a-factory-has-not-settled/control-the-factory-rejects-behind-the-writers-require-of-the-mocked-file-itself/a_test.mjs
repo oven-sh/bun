@@ -1,7 +1,14 @@
 import { test, vi } from "bun:test";
 import { byHelper } from "./helper.mjs";
-const byTest = name => { try { return require(name).seen; } catch (error) { return "threw " + error.name; } };
-const gate = Promise.withResolvers(), settles = Promise.withResolvers();
+const byTest = name => {
+  try {
+    return require(name).seen;
+  } catch (error) {
+    return "threw " + error.name;
+  }
+};
+const gate = Promise.withResolvers(),
+  settles = Promise.withResolvers();
 let hasBegun = false;
 const settled = async () => {
   gate.resolve();
@@ -9,7 +16,12 @@ const settled = async () => {
   await new Promise(done => setImmediate(done));
 };
 test("what is reported", async () => {
-  vi.doMock("./pump.mjs", async () => { hasBegun = true; await gate.promise; settles.resolve(); throw new Error("no pump"); });
+  vi.doMock("./pump.mjs", async () => {
+    hasBegun = true;
+    await gate.promise;
+    settles.resolve();
+    throw new Error("no pump");
+  });
   console.log("SAID 1 " + byTest("./tank.mjs"));
   console.log("SAID 2 " + byTest("./pump.mjs"));
   await settled();

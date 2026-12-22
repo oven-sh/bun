@@ -1,12 +1,26 @@
 const { EventEmitter } = require("node:events");
 let calls = 0;
-function measure(n) { calls++; return n * 2; }
+function measure(n) {
+  calls++;
+  return n * 2;
+}
 function jobs(start, count) {
   let at = start;
   const onDone = () => ++at;
   const out = [];
   for (let i = 0; i < count; i++)
-    out.push({ id: i, name: "job", tries: 0, limit: 3, first: true, last: false, next: null, now: () => at, cost: measure(i), onDone });
+    out.push({
+      id: i,
+      name: "job",
+      tries: 0,
+      limit: 3,
+      first: true,
+      last: false,
+      next: null,
+      now: () => at,
+      cost: measure(i),
+      onDone,
+    });
   return out;
 }
 const bus = new EventEmitter();

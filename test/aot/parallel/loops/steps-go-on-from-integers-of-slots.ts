@@ -49,5 +49,7 @@ function far(from: number, turns: number): string {
   for (let turn = 0; turn < turns; turn++) seen += one.twice([1, 2, 3, 4]) + ";";
   return seen;
 }
-for (let round = 0; round < 3; round++) console.log(run(new Stack(), 200), pairs(new Cursor("some text of letters", -1 - round), 12));
-for (const from of [0, -3, 2147483645, 9007199254740988, 9007199254740992, -9007199254740992, 0.5, Number.NaN]) console.log(far(from, 4));
+for (let round = 0; round < 3; round++)
+  console.log(run(new Stack(), 200), pairs(new Cursor("some text of letters", -1 - round), 12));
+for (const from of [0, -3, 2147483645, 9007199254740988, 9007199254740992, -9007199254740992, 0.5, Number.NaN])
+  console.log(far(from, 4));

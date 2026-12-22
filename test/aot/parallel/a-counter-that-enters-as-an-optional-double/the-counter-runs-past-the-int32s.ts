@@ -15,4 +15,10 @@ function count(start: any, limit: any) {
   return String(at) + ":" + String(turns);
 }
 const limits: number[] = JSON.parse("[2147483650, 10, 2147483647, 0]");
-console.log(count(2147483640, limits[0]), count(undefined, limits[1]), count(3, limits[1]), count(2147483645, limits[2]), count(-3, limits[3]));
+console.log(
+  count(2147483640, limits[0]),
+  count(undefined, limits[1]),
+  count(3, limits[1]),
+  count(2147483645, limits[2]),
+  count(-3, limits[3]),
+);

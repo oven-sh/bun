@@ -1,7 +1,8 @@
 // A sum and a count are both read behind the outer loop, and the outer loop may be left early.
 function tally(text, stop) {
   const list = Array.from(JSON.parse(text));
-  let sum = 0, count = 0;
+  let sum = 0,
+    count = 0;
   for (let i = list.length - 1; i >= 0; i--) {
     sum += list[i];
     if (sum > stop) break;

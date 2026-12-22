@@ -1,2 +1,4 @@
 export const kind = "real";
-export function answer() { return 1; }
+export function answer() {
+  return 1;
+}

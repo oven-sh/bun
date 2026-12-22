@@ -1,2 +1,2 @@
-import { mode } from './env';
+import { mode } from "./env";
 export const get = () => mode;

@@ -1,1 +1,1 @@
-exports.size = () => require('./store.mjs').store.size;
+exports.size = () => require("./store.mjs").store.size;

@@ -21,10 +21,18 @@ const server = http.createServer(async (request, response) => {
 await new Promise(resolve => server.listen(0, resolve));
 const send = () =>
   new Promise(resolve => {
-    const sent = http.request({ port: server.address().port, method: "POST", agent: false, headers: { "content-length": 14 } }, answer => {
-      let text = "";
-      answer.setEncoding("utf8").on("data", chunk => { text += chunk; }).on("end", () => resolve(text));
-    });
+    const sent = http.request(
+      { port: server.address().port, method: "POST", agent: false, headers: { "content-length": 14 } },
+      answer => {
+        let text = "";
+        answer
+          .setEncoding("utf8")
+          .on("data", chunk => {
+            text += chunk;
+          })
+          .on("end", () => resolve(text));
+      },
+    );
     sent.on("error", error => resolve("the client: " + error.code));
     sent.flushHeaders();
     setTimeout(() => sent.end("a made-up body"), 8);
@@ -34,7 +42,16 @@ for (let turn = 0; turn < turns; turn++) {
   if (said !== "drained 14") lines.push("a quiet request said " + said);
 }
 let heard = 0;
-deed = request => { const state = request._readableState; Object.defineProperty(request, "_readableState", { get() { heard++; return state; }, set() {} }); };
+deed = request => {
+  const state = request._readableState;
+  Object.defineProperty(request, "_readableState", {
+    get() {
+      heard++;
+      return state;
+    },
+    set() {},
+  });
+};
 lines.push("the readable state counted: " + (await send()) + ", heard " + heard);
 lines.push("behind it: " + (await send()));
 server.close();

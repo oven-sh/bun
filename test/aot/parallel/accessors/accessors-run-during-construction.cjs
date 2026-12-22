@@ -6,14 +6,27 @@ function show(value) {
 }
 class Reads {
   constructor(a) {
-    Object.defineProperty(this, "size", { get() { return this.w; }, enumerable: true });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.w;
+      },
+      enumerable: true,
+    });
     this.last = this.size;
     this.w = a;
   }
 }
 class Stores {
   constructor(a) {
-    Object.defineProperty(this, "size", { get() { return this.w; }, set(x) { this.seen = show(this.w); this.w = x; } });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.w;
+      },
+      set(x) {
+        this.seen = show(this.w);
+        this.w = x;
+      },
+    });
     this.size = 5;
     this.last = this.w;
     this.w = a;
@@ -22,14 +35,26 @@ class Stores {
 class Updates {
   constructor(a) {
     this.n = 1;
-    Object.defineProperty(this, "size", { get() { return this.n; }, set(x) { this.m = x; } });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.n;
+      },
+      set(x) {
+        this.m = x;
+      },
+    });
     this.size++;
     this.w = a;
   }
 }
 class Base {
   constructor() {
-    Object.defineProperty(this, "size", { get() { return [this.w, this.h].map(show).join("+"); }, configurable: true });
+    Object.defineProperty(this, "size", {
+      get() {
+        return [this.w, this.h].map(show).join("+");
+      },
+      configurable: true,
+    });
   }
 }
 class Heir extends Base {
@@ -47,14 +72,24 @@ class HeirWithField extends Base {
 }
 class Spreads {
   constructor(a) {
-    Object.defineProperty(this, "size", { get() { return show(this.w); }, enumerable: true });
+    Object.defineProperty(this, "size", {
+      get() {
+        return show(this.w);
+      },
+      enumerable: true,
+    });
     this.last = { ...this }.size;
     this.w = a;
   }
 }
 class Destructures {
   constructor(a) {
-    Object.defineProperty(this, "size", { get() { return this.w; }, enumerable: true });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.w;
+      },
+      enumerable: true,
+    });
     const { size, ...rest } = this;
     this.last = show(size) + Object.keys(rest);
     this.w = a;
@@ -62,7 +97,11 @@ class Destructures {
 }
 class Sometimes {
   constructor(a) {
-    Object.defineProperty(this, "size", { get() { return this.w; } });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.w;
+      },
+    });
     if (a > 1) this.last = this.size;
     this.w = a;
   }
@@ -131,10 +170,24 @@ function runSometimes() {
   }
   return text;
 }
-lines.push(runReads(), runStores(), runUpdates(), runHeir(), runHeirWithField(), runSpreads(), runDestructures(), runSometimes());
+lines.push(
+  runReads(),
+  runStores(),
+  runUpdates(),
+  runHeir(),
+  runHeirWithField(),
+  runSpreads(),
+  runDestructures(),
+  runSometimes(),
+);
 class Counts {
   constructor(a) {
-    Object.defineProperty(this, "size", { get() { return this.w; }, enumerable: true });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.w;
+      },
+      enumerable: true,
+    });
     this.last = this.size;
     this.w = a;
   }

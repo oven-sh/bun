@@ -22,7 +22,11 @@ function storeIntoNumber() {
   return number.extra;
 }
 function storeOverGetter() {
-  var object = { get a() { return 1; } };
+  var object = {
+    get a() {
+      return 1;
+    },
+  };
   object.a = 2;
   return object.a;
 }
@@ -46,4 +50,16 @@ function lengthOfFirst(list) {
   return list.length;
 }
 
-export { self, kindOfSelf, storeIntoFrozen, storeIntoText, storeIntoNumber, storeOverGetter, removeFixed, changeOperand, changeParameter, addUp, lengthOfFirst };
+export {
+  self,
+  kindOfSelf,
+  storeIntoFrozen,
+  storeIntoText,
+  storeIntoNumber,
+  storeOverGetter,
+  removeFixed,
+  changeOperand,
+  changeParameter,
+  addUp,
+  lengthOfFirst,
+};

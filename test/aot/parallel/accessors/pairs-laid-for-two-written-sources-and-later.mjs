@@ -44,8 +44,17 @@ for (let round = 0; round < 25; round++) {
 const heir = Object.create(panels[0]);
 heir.values = { count: 1000, title: "heir" };
 console.log(heir.count, heir.wide, heir.grow(2), panels[0].count === heir.count, Object.keys(heir).join());
-const other = { values: { count: 7 }, sizes: panels[1].sizes, seen: Object.getOwnPropertyDescriptor(panels[0], "count").get };
-console.log(other.seen(), Reflect.get(panels[0], "count", other), Reflect.set(panels[0], "wide", 70, other), panels[1].wide);
+const other = {
+  values: { count: 7 },
+  sizes: panels[1].sizes,
+  seen: Object.getOwnPropertyDescriptor(panels[0], "count").get,
+};
+console.log(
+  other.seen(),
+  Reflect.get(panels[0], "count", other),
+  Reflect.set(panels[0], "wide", 70, other),
+  panels[1].wide,
+);
 panels[3].values = { title: "lost" };
 console.log(panels[3].count, panels[3].grow(1), Object.keys(panels[3].values).join());
 panels[4].sizes = null;
@@ -54,7 +63,15 @@ try {
 } catch (error) {
   console.log(error.constructor.name, panels[4].count === panels[4].values.count);
 }
-panels[5].values = new Proxy({ count: 2, title: "p" }, { get(target, name) { asked.push(name); return target[name]; } });
+panels[5].values = new Proxy(
+  { count: 2, title: "p" },
+  {
+    get(target, name) {
+      asked.push(name);
+      return target[name];
+    },
+  },
+);
 console.log(panels[5].grow(2), asked.join());
 Object.defineProperty(panels[2], "count", { value: 5, writable: true });
 delete panels[2].wide;

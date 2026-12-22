@@ -4,10 +4,20 @@ function say(label, value) {
   lines.push(label + ": " + (JSON.stringify(value) ?? String(value)));
 }
 
-function storeAlpha(o, v) { o.alpha = v; }
-function storeBeta(o, v) { o.beta = v; }
-function storeGamma(o, v) { o.gamma = v; }
-function storeThree(o, v) { o.alpha = v; o.beta = v + 1; o.gamma = v + 2; }
+function storeAlpha(o, v) {
+  o.alpha = v;
+}
+function storeBeta(o, v) {
+  o.beta = v;
+}
+function storeGamma(o, v) {
+  o.gamma = v;
+}
+function storeThree(o, v) {
+  o.alpha = v;
+  o.beta = v + 1;
+  o.gamma = v + 2;
+}
 function attempt(store, o, v) {
   try {
     store(o, v);
@@ -17,10 +27,19 @@ function attempt(store, o, v) {
   }
 }
 function look(o) {
-  return Object.getOwnPropertyNames(o).map(name => {
-    const d = Object.getOwnPropertyDescriptor(o, name);
-    return name + "=" + ("value" in d ? JSON.stringify(d.value) : "accessor") + (d.writable === false ? "!w" : "") + (d.enumerable ? "" : "!e") + (d.configurable ? "" : "!c");
-  }).join(",");
+  return Object.getOwnPropertyNames(o)
+    .map(name => {
+      const d = Object.getOwnPropertyDescriptor(o, name);
+      return (
+        name +
+        "=" +
+        ("value" in d ? JSON.stringify(d.value) : "accessor") +
+        (d.writable === false ? "!w" : "") +
+        (d.enumerable ? "" : "!e") +
+        (d.configurable ? "" : "!c")
+      );
+    })
+    .join(",");
 }
 
 // Replacing and adding at every place of the object, in the object and outside it.
@@ -47,7 +66,15 @@ function look(o) {
     say("adds", look(o));
   }
   const seen = [];
-  Object.defineProperty(parent, "alpha", { set(v) { seen.push(v); }, get() { return "from getter"; }, configurable: true });
+  Object.defineProperty(parent, "alpha", {
+    set(v) {
+      seen.push(v);
+    },
+    get() {
+      return "from getter";
+    },
+    configurable: true,
+  });
   for (let round = 0; round < 3; round++) {
     const o = make();
     storeAlpha(o, round);
@@ -64,7 +91,11 @@ function look(o) {
     storeAlpha(o, round);
     say("adds again", look(o));
   }
-  const grandparent = { set beta(v) { seen.push("beta " + v); } };
+  const grandparent = {
+    set beta(v) {
+      seen.push("beta " + v);
+    },
+  };
   for (let round = 0; round < 3; round++) {
     const o = make();
     storeBeta(o, round);
@@ -88,9 +119,19 @@ function look(o) {
   Object.defineProperty(o, "alpha", { writable: true, enumerable: false });
   say("hidden", [attempt(storeAlpha, o, 10), look(o)]);
   let got;
-  Object.defineProperty(o, "alpha", { set(v) { got = v; }, configurable: true });
+  Object.defineProperty(o, "alpha", {
+    set(v) {
+      got = v;
+    },
+    configurable: true,
+  });
   say("own setter", [attempt(storeAlpha, o, 11), got, look(o)]);
-  Object.defineProperty(o, "alpha", { get() { return 1; }, set: undefined });
+  Object.defineProperty(o, "alpha", {
+    get() {
+      return 1;
+    },
+    set: undefined,
+  });
   say("getter only", [attempt(storeAlpha, o, 12), attempt(sloppyStoreAlpha, o, 12), look(o)]);
   delete o.alpha;
   say("added anew", [attempt(storeAlpha, o, 13), look(o)]);
@@ -106,17 +147,35 @@ function look(o) {
 {
   const log = [];
   class Base {
-    set alpha(v) { log.push("setter " + v); }
-    get alpha() { return "getter"; }
+    set alpha(v) {
+      log.push("setter " + v);
+    }
+    get alpha() {
+      return "getter";
+    }
   }
-  class WithField extends Base { alpha = 1; }
-  class WithStore extends Base { constructor() { super(); this.alpha = 2; } }
-  for (let round = 0; round < 3; round++) say("field or store", [look(new WithField()), look(new WithStore()), log.length]);
+  class WithField extends Base {
+    alpha = 1;
+  }
+  class WithStore extends Base {
+    constructor() {
+      super();
+      this.alpha = 2;
+    }
+  }
+  for (let round = 0; round < 3; round++)
+    say("field or store", [look(new WithField()), look(new WithStore()), log.length]);
   const literal = v => ({ alpha: v, beta: v, alpha: v + 1 });
   for (let round = 0; round < 3; round++) say("literal", look(literal(round)));
   const spreadThenDefine = (from, v) => ({ ...from, alpha: v });
-  const hidden = Object.defineProperty({}, "alpha", { value: 0, enumerable: true, writable: false, configurable: true });
-  for (let round = 0; round < 3; round++) say("defined over", [look(spreadThenDefine(hidden, round)), look(spreadThenDefine({ beta: 1 }, round))]);
+  const hidden = Object.defineProperty({}, "alpha", {
+    value: 0,
+    enumerable: true,
+    writable: false,
+    configurable: true,
+  });
+  for (let round = 0; round < 3; round++)
+    say("defined over", [look(spreadThenDefine(hidden, round)), look(spreadThenDefine({ beta: 1 }, round))]);
 }
 
 // Dictionaries.
@@ -135,12 +194,52 @@ function look(o) {
 {
   function named() {}
   const trapped = [];
-  const proxy = new Proxy({}, { set(target, key, v) { trapped.push(key + "=" + v); return key !== "beta"; } });
-  const receivers = [named, [1, 2], new String("s"), new Map(), /x/, new Date(0), proxy, () => 1, new Uint8Array(2), new Error("e"), Object.create(null), "text", 12, true, 10n, Symbol("s"), undefined, null];
+  const proxy = new Proxy(
+    {},
+    {
+      set(target, key, v) {
+        trapped.push(key + "=" + v);
+        return key !== "beta";
+      },
+    },
+  );
+  const receivers = [
+    named,
+    [1, 2],
+    new String("s"),
+    new Map(),
+    /x/,
+    new Date(0),
+    proxy,
+    () => 1,
+    new Uint8Array(2),
+    new Error("e"),
+    Object.create(null),
+    "text",
+    12,
+    true,
+    10n,
+    Symbol("s"),
+    undefined,
+    null,
+  ];
   for (let round = 0; round < 3; round++) {
-    say("receivers", receivers.map(o => attempt(storeAlpha, o, round) + "/" + attempt(storeBeta, o, round) + "/" + attempt(sloppyStoreAlpha, o, round)));
+    say(
+      "receivers",
+      receivers.map(
+        o =>
+          attempt(storeAlpha, o, round) +
+          "/" +
+          attempt(storeBeta, o, round) +
+          "/" +
+          attempt(sloppyStoreAlpha, o, round),
+      ),
+    );
   }
-  say("kept", receivers.slice(0, 11).map(o => (o === proxy ? trapped.length : [o.alpha, o.beta])));
+  say(
+    "kept",
+    receivers.slice(0, 11).map(o => (o === proxy ? trapped.length : [o.alpha, o.beta])),
+  );
 }
 
 // Stores and reads interleaved on shapes that come and go.
@@ -234,13 +333,56 @@ function growByStores(o, seed) {
   return o;
 }
 {
-  const kinds = [() => ({}), () => Object.create(null), () => ({ first: 1, second: 2 }), () => { const o = {}; o[0] = "indexed"; o[7] = "too"; return o; }, () => [1, 2, 3], () => function named() {}, () => new (class Plain {})(), () => Object.create({ grown5: "shadowed", set grown9(v) { this.caught = v; } })];
+  const kinds = [
+    () => ({}),
+    () => Object.create(null),
+    () => ({ first: 1, second: 2 }),
+    () => {
+      const o = {};
+      o[0] = "indexed";
+      o[7] = "too";
+      return o;
+    },
+    () => [1, 2, 3],
+    () => function named() {},
+    () => new (class Plain {})(),
+    () =>
+      Object.create({
+        grown5: "shadowed",
+        set grown9(v) {
+          this.caught = v;
+        },
+      }),
+  ];
   for (let round = 0; round < 6; round++) {
     const digests = kinds.map((make, kind) => {
       const o = growByStores(make(), round * 1000 + kind * 100);
       let sum = 0;
-      for (const key of Object.keys(o)) sum = (sum * 31 + key.length * 7 + (typeof o[key] === "number" ? o[key] : 1)) % 1000003;
-      return Object.keys(o).length + ":" + sum + ":" + o.grown0 + ":" + o.grown3 + ":" + o.grown4 + ":" + o.grown11 + ":" + o.grown12 + ":" + o.grown35 + ":" + o.grown36 + ":" + o.grown69 + ":" + o.caught;
+      for (const key of Object.keys(o))
+        sum = (sum * 31 + key.length * 7 + (typeof o[key] === "number" ? o[key] : 1)) % 1000003;
+      return (
+        Object.keys(o).length +
+        ":" +
+        sum +
+        ":" +
+        o.grown0 +
+        ":" +
+        o.grown3 +
+        ":" +
+        o.grown4 +
+        ":" +
+        o.grown11 +
+        ":" +
+        o.grown12 +
+        ":" +
+        o.grown35 +
+        ":" +
+        o.grown36 +
+        ":" +
+        o.grown69 +
+        ":" +
+        o.caught
+      );
     });
     if (round % 5 === 0) gc();
     say("grown " + round, digests);
@@ -252,13 +394,27 @@ function growByStores(o, seed) {
   const list = [1, 2, 3, 4, 5, 6, 7, 8];
   const re = /a/g;
   let seen = 0;
-  const proxy = new Proxy({}, { set(target, key, value) { seen += value; return true; } });
+  const proxy = new Proxy(
+    {},
+    {
+      set(target, key, value) {
+        seen += value;
+        return true;
+      },
+    },
+  );
   const changing = {};
   for (let i = 0; i < 200; i++) changing["k" + i] = i;
   for (let i = 0; i < 150; i++) delete changing["k" + i];
-  function shorten(a, n) { a.length = n; }
-  function rewind(r, n) { r.lastIndex = n; }
-  function tell(p, n) { p.told = n; }
+  function shorten(a, n) {
+    a.length = n;
+  }
+  function rewind(r, n) {
+    r.lastIndex = n;
+  }
+  function tell(p, n) {
+    p.told = n;
+  }
   for (let i = 0; i < 300; i++) {
     shorten(list, 8 - (i % 8));
     rewind(re, i % 5);
@@ -273,29 +429,60 @@ function growByStores(o, seed) {
 // A class with a getter of another name on its prototype: its constructor's stores and its fields' definitions are seen many times; then the chain changes under one of the names.
 {
   const seen = [];
-  class Base { get other() { return "other"; } }
+  class Base {
+    get other() {
+      return "other";
+    }
+  }
   class Made extends Base {
     defined = "field";
     alsoDefined;
-    constructor(v) { super(); this.stored = v; this.storedToo = v + 1; }
-    get unrelated() { return this.stored; }
+    constructor(v) {
+      super();
+      this.stored = v;
+      this.storedToo = v + 1;
+    }
+    get unrelated() {
+      return this.stored;
+    }
   }
   const show = o => [Object.keys(o).join(), o.defined, o.stored, o.storedToo, o.unrelated, o.other];
   for (let i = 0; i < 6; i++) say("made " + i, show(new Made(i)));
-  Object.defineProperty(Base.prototype, "stored", { set(v) { seen.push("stored " + v); }, get() { return "by getter"; }, configurable: true });
+  Object.defineProperty(Base.prototype, "stored", {
+    set(v) {
+      seen.push("stored " + v);
+    },
+    get() {
+      return "by getter";
+    },
+    configurable: true,
+  });
   for (let i = 0; i < 3; i++) say("a setter far up " + i, [show(new Made(i)), seen.length]);
-  Object.defineProperty(Made.prototype, "defined", { set(v) { seen.push("defined " + v); }, configurable: true });
+  Object.defineProperty(Made.prototype, "defined", {
+    set(v) {
+      seen.push("defined " + v);
+    },
+    configurable: true,
+  });
   for (let i = 0; i < 3; i++) say("a definition passes a setter by " + i, [show(new Made(i)), seen.length]);
   delete Base.prototype.stored;
   for (let i = 0; i < 3; i++) say("the setter is gone " + i, [show(new Made(i)), seen.length]);
   Object.defineProperty(Made.prototype, "storedToo", { value: "fixed", writable: false, configurable: true });
   for (let i = 0; i < 3; i++) {
     let outcome;
-    try { outcome = show(new Made(i)); } catch (error) { outcome = error.constructor.name; }
+    try {
+      outcome = show(new Made(i));
+    } catch (error) {
+      outcome = error.constructor.name;
+    }
     say("read-only near " + i, outcome);
   }
   delete Made.prototype.storedToo;
-  Object.setPrototypeOf(Made.prototype, { set stored(v) { seen.push("swapped " + v); } });
+  Object.setPrototypeOf(Made.prototype, {
+    set stored(v) {
+      seen.push("swapped " + v);
+    },
+  });
   for (let i = 0; i < 3; i++) {
     const o = new Made(i);
     say("another parent " + i, [Object.keys(o).join(), o.stored, o.storedToo, seen.length]);

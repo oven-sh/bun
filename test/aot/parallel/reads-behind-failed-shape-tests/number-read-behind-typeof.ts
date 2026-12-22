@@ -1,6 +1,23 @@
-class Box { size: number; lid: number; constructor(v: number) { this.size = v; this.lid = 1; } }
-class Bag { weight: number; constructor(v: number) { this.weight = v; } }
-class Jar { volume: number; constructor(v: number) { this.volume = v; } }
+class Box {
+  size: number;
+  lid: number;
+  constructor(v: number) {
+    this.size = v;
+    this.lid = 1;
+  }
+}
+class Bag {
+  weight: number;
+  constructor(v: number) {
+    this.weight = v;
+  }
+}
+class Jar {
+  volume: number;
+  constructor(v: number) {
+    this.volume = v;
+  }
+}
 function total(x: Box | Bag | Jar | number): number {
   let n = 0;
   for (let i = 0; i < 2; i++) {

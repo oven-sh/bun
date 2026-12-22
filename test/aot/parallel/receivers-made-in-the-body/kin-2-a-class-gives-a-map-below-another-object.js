@@ -1,6 +1,8 @@
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 const above = {
-  set(key, value) { return Map.prototype.set.call(this, key, "above:" + value); },
+  set(key, value) {
+    return Map.prototype.set.call(this, key, "above:" + value);
+  },
   get: Map.prototype.get,
 };
 class Table {
@@ -15,7 +17,7 @@ function gather(n, change) {
   for (let k = 0; k < n; k++) result.set(k, change(k));
   return result;
 }
-const changes = [(k) => k, (k) => k * 2];
+const changes = [k => k, k => k * 2];
 const lines = [];
 for (let round = 0; round < 12; round++) lines.push(round + " " + unseen(gather(4, changes[round % 2])).get(3));
 console.log(lines.join("\n"));

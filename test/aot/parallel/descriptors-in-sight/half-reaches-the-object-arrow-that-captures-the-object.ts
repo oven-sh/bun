@@ -2,10 +2,15 @@
 const spoil: (x: any) => void = (0, eval)("(x) => { x.next = () => 'spoiled'; }");
 const yes = process.argv.length < 50;
 function make(start: number) {
-    let pos = start;
-    const o = { next: () => pos++, peek: () => pos };
-    Object.defineProperty(o, "shown", { get: () => { spoil(o); return 15; } });
-    return o;
+  let pos = start;
+  const o = { next: () => pos++, peek: () => pos };
+  Object.defineProperty(o, "shown", {
+    get: () => {
+      spoil(o);
+      return 15;
+    },
+  });
+  return o;
 }
 const s = make(1);
 let sum = 0;

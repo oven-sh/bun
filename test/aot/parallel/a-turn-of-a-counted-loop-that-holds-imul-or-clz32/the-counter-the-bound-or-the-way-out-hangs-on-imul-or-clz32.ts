@@ -1,6 +1,6 @@
 function stepsByZeros(words: Int32Array): number {
   let sum = 0;
-  for (let at = 0; at < words.length; at += Math.clz32(words[at]) + 1) sum = Math.imul(sum, 7) + at | 0;
+  for (let at = 0; at < words.length; at += Math.clz32(words[at]) + 1) sum = (Math.imul(sum, 7) + at) | 0;
   return sum;
 }
 
@@ -29,7 +29,7 @@ function countsDown(bytes: Uint8Array): number {
 function times(left: number, right: number): number {
   const low = left & 0xffff;
   const high = left >>> 16;
-  return (low * right + (((high * right) & 0xffff) * 65536 | 0)) | 0;
+  return (low * right + ((((high * right) & 0xffff) * 65536) | 0)) | 0;
 }
 
 function zeros(word: number): number {
@@ -52,7 +52,7 @@ for (let length = 0; length <= 34; length++) {
     words[at] = at % 3 === 0 ? -1 - at : 1 << (31 - (at % 4));
   }
   let a = 0;
-  for (let at = 0; at < length; at += zeros(words[at]) + 1) a = times(a, 7) + at | 0;
+  for (let at = 0; at < length; at += zeros(words[at]) + 1) a = (times(a, 7) + at) | 0;
   let b = 1;
   for (let at = 0; at < length * 2; at++) b = times((b ^ bytes[at % bytes.length]) | 0, 13);
   let d = 9;

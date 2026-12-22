@@ -1,16 +1,20 @@
 const sink = [];
 function borrow(job) {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return job() + work;
 }
 function make(start, wants) {
   let total = start;
-  function add() { total++; }
+  function add() {
+    total++;
+  }
   add();
   if (wants) return () => total;
 }
 function once(n) {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   const got = borrow(make(n | 0, true));
   return got + work;
 }

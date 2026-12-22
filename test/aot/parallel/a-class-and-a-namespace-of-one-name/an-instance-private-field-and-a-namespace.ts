@@ -1,7 +1,11 @@
 class Point {
   #x: number;
-  constructor(x: number) { this.#x = x; }
-  get x() { return this.#x; }
+  constructor(x: number) {
+    this.#x = x;
+  }
+  get x() {
+    return this.#x;
+  }
 }
 namespace Point {
   export const origin = new Point(0);

@@ -30,7 +30,20 @@ function down(a, limit) {
   return j + " " + n;
 }
 const object = k => ({ k, valueOf: () => k });
-const arrays = [[3, 1, 2, 5, 4, 0], [0.5, 2.5, 1.5, -1], [1, , 3, 0], [], ["b", "a", "c"], [NaN, 1, 0], [-0, 0], [2147483647, -2147483648, 5], [object(2), object(1), object(3)], new Int8Array([3, 1, 2]), new Float64Array([0.5, -1, 2]), [3, "2", 1, null, undefined]];
+const arrays = [
+  [3, 1, 2, 5, 4, 0],
+  [0.5, 2.5, 1.5, -1],
+  [1, , 3, 0],
+  [],
+  ["b", "a", "c"],
+  [NaN, 1, 0],
+  [-0, 0],
+  [2147483647, -2147483648, 5],
+  [object(2), object(1), object(3)],
+  new Int8Array([3, 1, 2]),
+  new Float64Array([0.5, -1, 2]),
+  [3, "2", 1, null, undefined],
+];
 for (const values of arrays) {
   for (const limit of [0, 1, 2.5, -5, "b", NaN, 2147483647]) {
     const copy = Array.isArray(values) ? values.slice() : values.slice();

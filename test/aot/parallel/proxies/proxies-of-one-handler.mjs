@@ -40,7 +40,23 @@ class Counts {
   }
   reads = 0;
 }
-const targets = [{ size: 1 }, new Sized(2), JSON.parse('{"size":3,"more":4}'), Object.assign(new Sized(4), { more: 1 }), Object.create({ size: 5 }), [6], function size() {}, new Counts(), Object.freeze({ size: 7 }), Object.freeze(new Sized(8)), Object.defineProperty({}, "size", { value: 9 }), Object.defineProperty({}, "size", { get: undefined, set() {} }), new Map(), new Uint8Array(3), wrap({ size: 10 })];
+const targets = [
+  { size: 1 },
+  new Sized(2),
+  JSON.parse('{"size":3,"more":4}'),
+  Object.assign(new Sized(4), { more: 1 }),
+  Object.create({ size: 5 }),
+  [6],
+  function size() {},
+  new Counts(),
+  Object.freeze({ size: 7 }),
+  Object.freeze(new Sized(8)),
+  Object.defineProperty({}, "size", { value: 9 }),
+  Object.defineProperty({}, "size", { get: undefined, set() {} }),
+  new Map(),
+  new Uint8Array(3),
+  wrap({ size: 10 }),
+];
 const attempt = f => {
   try {
     return String(f());
@@ -62,7 +78,9 @@ function all(name) {
 all("first");
 all("again");
 const { get, set } = handler;
-handler.get = function (target, key) { return this === handler ? key + typeof target : "another"; };
+handler.get = function (target, key) {
+  return this === handler ? key + typeof target : "another";
+};
 all("replaced");
 delete handler.get;
 all("without");
@@ -72,15 +90,28 @@ all("refuses");
 handler.set = set;
 handler.get = (target, key) => (key === "size" ? 1000 : undefined);
 all("lies");
-handler.get = () => { throw new RangeError("trap"); };
+handler.get = () => {
+  throw new RangeError("trap");
+};
 all("throws");
 handler.get = get;
-Object.setPrototypeOf(handler, { has() { return true; } });
+Object.setPrototypeOf(handler, {
+  has() {
+    return true;
+  },
+});
 all("below");
 // The trap itself freezes the target.
 let turns = 0;
-handler.get = target => { if (++turns === 4) Object.freeze(target); return turns; };
-lines.push(attempt(() => new Holder({ size: 1 }).sum(6)), attempt(() => new Holder(JSON.parse('{"size":1}')).sum(6)), turns);
+handler.get = target => {
+  if (++turns === 4) Object.freeze(target);
+  return turns;
+};
+lines.push(
+  attempt(() => new Holder({ size: 1 }).sum(6)),
+  attempt(() => new Holder(JSON.parse('{"size":1}')).sum(6)),
+  turns,
+);
 handler.get = get;
 const { proxy, revoke } = Proxy.revocable({ size: 1 }, handler);
 class Changed {
@@ -99,7 +130,10 @@ const held = new Changed();
 held.inner = proxy;
 lines.push(held.sum(3));
 revoke();
-lines.push(attempt(() => held.sum(3)), attempt(() => held.fill(3)));
+lines.push(
+  attempt(() => held.sum(3)),
+  attempt(() => held.fill(3)),
+);
 held[JSON.parse('"inner"')] = { size: 5 };
 lines.push(held.sum(3), held.fill(4), seen);
 held[JSON.parse('"inner"')] = Reflect.construct(Proxy, [{ size: 6 }, { get: () => 60 }]);

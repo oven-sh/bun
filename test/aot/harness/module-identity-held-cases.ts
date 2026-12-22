@@ -346,23 +346,21 @@ export function heldNamespaceCases(): Case[] {
         const project = projectOf(object, way);
         const name = (instances: string, reads: string) => `${way} ${object} ${instances} ${reads}`;
         return ["kept", "collected"].flatMap(instances =>
-          ["warm", "cold"].map(
-            (reads): Case => ({
-              variant: "held",
-              name: name(instances, reads),
-              ...project,
-              subject: path(object, way.startsWith("rerun-each") ? "./main.test.mjs" : "./dep.mjs").slice("./".length),
-              env: { INSTANCES: instances, READS: reads },
-              agreesWith: [
-                ...(reads === "cold"
-                  ? [{ name: name(instances, "warm"), isCompared: isAfterEarly, failure: "depends on a cache" as const }]
-                  : []),
-                ...(instances === "collected"
-                  ? [{ name: name("kept", reads), isCompared: isLate, failure: "depends on a collection" as const }]
-                  : []),
-              ],
-            }),
-          ),
+          ["warm", "cold"].map((reads): Case => ({
+            variant: "held",
+            name: name(instances, reads),
+            ...project,
+            subject: path(object, way.startsWith("rerun-each") ? "./main.test.mjs" : "./dep.mjs").slice("./".length),
+            env: { INSTANCES: instances, READS: reads },
+            agreesWith: [
+              ...(reads === "cold"
+                ? [{ name: name(instances, "warm"), isCompared: isAfterEarly, failure: "depends on a cache" as const }]
+                : []),
+              ...(instances === "collected"
+                ? [{ name: name("kept", reads), isCompared: isLate, failure: "depends on a collection" as const }]
+                : []),
+            ],
+          })),
         );
       }),
   );

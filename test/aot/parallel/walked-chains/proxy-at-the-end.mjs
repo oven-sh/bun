@@ -1,4 +1,11 @@
-const o0 = new Proxy({ v0: 0, inner: { q: 1 } }, { get(target, key) { return key === "v0" ? 40 : target[key]; } });
+const o0 = new Proxy(
+  { v0: 0, inner: { q: 1 } },
+  {
+    get(target, key) {
+      return key === "v0" ? 40 : target[key];
+    },
+  },
+);
 const o1 = { v1: 1, next: o0 };
 const o2 = { v2: 2, next: o1 };
 const o3 = { v3: 3, next: o2 };

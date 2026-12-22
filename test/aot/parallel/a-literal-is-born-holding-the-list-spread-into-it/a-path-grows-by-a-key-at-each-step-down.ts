@@ -2,8 +2,13 @@
 // STATISTIC: ArrayLiteralsAllocatedFromSpread >= 1
 // COUNT: operation:operationAOTAppendElements <= 2
 // COUNT: operation:operationAOTArrayPush <= 40
-interface Knot { name: string; kids: Knot[] }
-function tree(depth: number, name: string): Knot { return { name, kids: depth ? [0, 1, 2].map(i => tree(depth - 1, name + i)) : [] }; }
+interface Knot {
+  name: string;
+  kids: Knot[];
+}
+function tree(depth: number, name: string): Knot {
+  return { name, kids: depth ? [0, 1, 2].map(i => tree(depth - 1, name + i)) : [] };
+}
 const seen: string[] = [];
 function visit(node: Knot, path: string[]): number {
   let count = path.length;

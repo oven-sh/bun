@@ -62,19 +62,25 @@ const failed = [];
 const root = path.join(scratch, "format-project");
 for (const test of cases) {
   if (only && !test.name.includes(only)) continue;
-  const looks = test.args.some(it => ["--check", "-c", "-l", "--list-different", "--find-config-path"].includes(it)) || test.args.some(it => it.startsWith("--stdin-filepath"));
+  const looks =
+    test.args.some(it => ["--check", "-c", "-l", "--list-different", "--find-config-path"].includes(it)) ||
+    test.args.some(it => it.startsWith("--stdin-filepath"));
   const expected = run(["node", prettier], root, test, looks ? test.args : ["--write", ...test.args]);
   const actual = run(bin, root, test, test.args);
   const problems = [];
   if (expected.status !== actual.status) problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
   if (JSON.stringify(expected.files) !== JSON.stringify(actual.files)) {
-    problems.push(`files differ\n--- expected\n${JSON.stringify(expected.files)}\n--- actual\n${JSON.stringify(actual.files)}`);
+    problems.push(
+      `files differ\n--- expected\n${JSON.stringify(expected.files)}\n--- actual\n${JSON.stringify(actual.files)}`,
+    );
   }
   if (looks) {
     for (const stream of ["stdout", "stderr"]) {
       if (test.ignores?.includes(stream)) continue;
       if (normalize(expected[stream]) !== normalize(actual[stream])) {
-        problems.push(`${stream} differs\n--- expected\n${JSON.stringify(expected[stream])}\n--- actual\n${JSON.stringify(actual[stream])}`);
+        problems.push(
+          `${stream} differs\n--- expected\n${JSON.stringify(expected[stream])}\n--- actual\n${JSON.stringify(actual[stream])}`,
+        );
       }
     }
   }

@@ -86,7 +86,13 @@ for (let i = 0; i < values.length * 3; i++) {
   }
   if (objects[1].asked > 2) yes += 1e9;
 }
-console.log(yes, calls, kept.length, kept[0] === kept[1], kept.every(v => v.row === 1));
+console.log(
+  yes,
+  calls,
+  kept.length,
+  kept[0] === kept[1],
+  kept.every(v => v.row === 1),
+);
 const first = new Seat(7, 8);
 let mixed = first;
 for (let i = 0; i < 6; i++) {

@@ -1,4 +1,4 @@
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 const kit = { round: Math.floor };
 unseen(kit);
 function* take(at, tools) {

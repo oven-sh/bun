@@ -20,7 +20,9 @@ function fill(given: number[], rounds: number): number {
   return total;
 }
 
-const integers = basename("1 2 300 70000").split(" ").map(word => parseInt(word, 10));
+const integers = basename("1 2 300 70000")
+  .split(" ")
+  .map(word => parseInt(word, 10));
 const fractions = basename("1.5 -2.25 4294967297 x").split(" ").map(Number);
 const holes = basename("5 6 7 8").split(" ").map(Number);
 delete holes[1];

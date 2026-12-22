@@ -1,6 +1,13 @@
 // A getter of a prototype literal gives an arrow, found through a literal that names its parent by __proto__.
 const notes = [];
-const show = value => (typeof value === "function" ? "function" : Array.isArray(value) ? "[" + value.map(show).join() + "]" : typeof value === "object" && value ? "object" : String(value));
+const show = value =>
+  typeof value === "function"
+    ? "function"
+    : Array.isArray(value)
+      ? "[" + value.map(show).join() + "]"
+      : typeof value === "object" && value
+        ? "object"
+        : String(value);
 const note = ask => {
   try {
     notes.push(show(ask()));
@@ -31,8 +38,8 @@ try {
   (function () {
     Child.prototype = { __proto__: Base.prototype, constructor: Child };
     Child.prototype.ask = function () {
-    return "child" + this.v;
-  };
+      return "child" + this.v;
+    };
   })();
 } catch (error) {
   notes.push(error.name);

@@ -1,5 +1,9 @@
-function sum(n: number, from: number): number { let s = from; for (let i = 0; i < n; i++) s += i; return s; }
-const show = (x: number) => Object.is(x, -0) ? "-0" : String(x);
+function sum(n: number, from: number): number {
+  let s = from;
+  for (let i = 0; i < n; i++) s += i;
+  return s;
+}
+const show = (x: number) => (Object.is(x, -0) ? "-0" : String(x));
 console.log(show(sum(3000000, 0)));
 console.log(show(sum(3000000, -0)));
 console.log(show(sum(3000000, 0.5)));

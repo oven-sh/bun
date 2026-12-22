@@ -36,16 +36,65 @@ const call = (which: number, inst: unknown, x: number) => table[names[which]!]!(
 tell("as made, odd", () => call(0, new Schema(3), 4));
 tell("as made, even", () => call(0, new Schema(4), 4));
 tell("another shape", () => call(0, { name: "n", core: { run: (x: number) => x - 1, depth: 0 } }, 4));
-tell("core of another shape", () => { const s = new Schema(3); (s as any).core = { run: (x: number) => x - 2 }; return call(0, s, 4); });
-tell("run deleted", () => { const s = new Schema(3); delete (s.core as any).run; return call(0, s, 4); });
-tell("run deleted, one above", () => { const s = new Schema(3); delete (s.core as any).run; (Core.prototype as any).run = function (this: Core, x: number) { return x + this.depth * 100; }; const told = call(0, s, 4); delete (Core.prototype as any).run; return told; });
-tell("run is no function", () => { const s = new Schema(3); (s.core as any).run = 7; return call(0, s, 4); });
-tell("core missing", () => { const s = new Schema(3); delete (s as any).core; return call(0, s, 4); });
-tell("core null", () => { const s = new Schema(3); (s as any).core = null; return call(0, s, 4); });
+tell("core of another shape", () => {
+  const s = new Schema(3);
+  (s as any).core = { run: (x: number) => x - 2 };
+  return call(0, s, 4);
+});
+tell("run deleted", () => {
+  const s = new Schema(3);
+  delete (s.core as any).run;
+  return call(0, s, 4);
+});
+tell("run deleted, one above", () => {
+  const s = new Schema(3);
+  delete (s.core as any).run;
+  (Core.prototype as any).run = function (this: Core, x: number) {
+    return x + this.depth * 100;
+  };
+  const told = call(0, s, 4);
+  delete (Core.prototype as any).run;
+  return told;
+});
+tell("run is no function", () => {
+  const s = new Schema(3);
+  (s.core as any).run = 7;
+  return call(0, s, 4);
+});
+tell("core missing", () => {
+  const s = new Schema(3);
+  delete (s as any).core;
+  return call(0, s, 4);
+});
+tell("core null", () => {
+  const s = new Schema(3);
+  (s as any).core = null;
+  return call(0, s, 4);
+});
 tell("nothing handed", () => call(0, undefined, 4));
-tell("this of the call", () => { const s = new Schema(3); (s.core as any).run = function (this: Core, x: number) { return this === s.core ? x : -1; }; return call(0, s, 4); });
-tell("reads counted", () => { const reads: string[] = []; const s = new Proxy(new Schema(3), { get(target, key, receiver) { reads.push(String(key)); return Reflect.get(target, key, receiver); } }); return call(0, s, 4) + " " + reads.join(); });
+tell("this of the call", () => {
+  const s = new Schema(3);
+  (s.core as any).run = function (this: Core, x: number) {
+    return this === s.core ? x : -1;
+  };
+  return call(0, s, 4);
+});
+tell("reads counted", () => {
+  const reads: string[] = [];
+  const s = new Proxy(new Schema(3), {
+    get(target, key, receiver) {
+      reads.push(String(key));
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  return call(0, s, 4) + " " + reads.join();
+});
 tell("the method is read in front of the argument", () => call(1, new Schema(3), 4));
 tell("frozen", () => call(0, Object.freeze(new Schema(5)), 4));
-tell("a class below", () => { class Below extends Schema { more = 1; } return call(0, new Below(5), 4); });
+tell("a class below", () => {
+  class Below extends Schema {
+    more = 1;
+  }
+  return call(0, new Below(5), 4);
+});
 console.log(said.join("\n"));

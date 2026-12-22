@@ -79,7 +79,7 @@ export class App<Variables = {}> {
   private middlewares: { prefix: string; run: Middleware<Variables> }[] = [];
   private table: Record<string, Partial<Record<Method, RouteHandler>>> = {};
   private handleError: (error: Error, c: Context<Variables>) => void = (error, c) => c.text(error.message, 500);
-  private handleNotFound: Handler<Variables> = (c) => c.text("Not Found", 404);
+  private handleNotFound: Handler<Variables> = c => c.text("Not Found", 404);
 
   use(prefix: string, run: Middleware<Variables>): void {
     this.middlewares.push({ prefix, run });
@@ -95,11 +95,11 @@ export class App<Variables = {}> {
 
   private chainFor(path: string, last: Handler<Variables>): Handler<Variables> {
     let run: Handler<Variables> = last;
-    const applicable = this.middlewares.filter((each) => path.startsWith(each.prefix));
+    const applicable = this.middlewares.filter(each => path.startsWith(each.prefix));
     for (let i = applicable.length - 1; i >= 0; i--) {
       const middleware = applicable[i]!.run;
       const inner = run;
-      run = (c) =>
+      run = c =>
         middleware(c, async () => {
           try {
             await inner(c);
@@ -135,7 +135,7 @@ export class App<Variables = {}> {
 
   on(method: Method, path: string, handle: Handler<Variables>): void {
     const run = this.chainFor(path, handle);
-    (this.table[path] ??= {})[method] = (request) => this.respond(run, new Context<Variables>(request, request.params));
+    (this.table[path] ??= {})[method] = request => this.respond(run, new Context<Variables>(request, request.params));
   }
 
   get routes(): Record<string, Partial<Record<Method, RouteHandler>>> {

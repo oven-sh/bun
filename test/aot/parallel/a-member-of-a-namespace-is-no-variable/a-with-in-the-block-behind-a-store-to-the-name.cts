@@ -2,7 +2,11 @@
 namespace Box {
   export var size = "member";
   // @ts-ignore
-  export function peek(over: any) { with (over) { return size; } }
+  export function peek(over: any) {
+    with (over) {
+      return size;
+    }
+  }
 }
 const peek = Box.peek;
 // @ts-ignore

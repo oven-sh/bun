@@ -5,7 +5,13 @@ const hear = (how, worker) =>
   new Promise(done => {
     const end = text => (console.log(how + ": " + text), worker.terminate(), done());
     worker.onmessage = event => end("message " + event.data);
-    worker.onerror = event => (event.preventDefault(), end(String(event.message).split("\n")[0].split(" from ")[0].split(" in module ")[0]));
+    worker.onerror = event => (
+      event.preventDefault(),
+      end(String(event.message).split("\n")[0].split(" from ")[0].split(" in module ")[0])
+    );
   });
-await hear("a name", new Worker("data:text/javascript,import { nothing } from \"./there.js\"; postMessage(String(nothing))"));
+await hear(
+  "a name",
+  new Worker('data:text/javascript,import { nothing } from "./there.js"; postMessage(String(nothing))'),
+);
 console.log("the program goes on");

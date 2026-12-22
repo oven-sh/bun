@@ -5,7 +5,9 @@ function text(a: number, b: number) {
 }
 test("toString calls the join that it finds", () => {
   const real = Array.prototype.join;
-  Array.prototype.join = function () { return "replaced"; };
+  Array.prototype.join = function () {
+    return "replaced";
+  };
   let seen = "";
   try {
     for (let i = 0; i < 300; i++) seen = text(i, i + 1);

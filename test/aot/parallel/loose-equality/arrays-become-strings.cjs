@@ -48,7 +48,8 @@ class Hinted {
 const results = [];
 for (let i = 0; i < 4; i++) {
   const collisions = [];
-  for (let j = 0; j < i; j++) collisions.push(new Collision([new Vector(j, i), new Vector(i, j)], new Vector(i * j, 1)));
+  for (let j = 0; j < i; j++)
+    collisions.push(new Collision([new Vector(j, i), new Vector(i, j)], new Vector(i * j, 1)));
   results.push({ collisions, amounts: [new Amount(i), [new Amount(i + 10)]] });
 }
 for (const result of results) {

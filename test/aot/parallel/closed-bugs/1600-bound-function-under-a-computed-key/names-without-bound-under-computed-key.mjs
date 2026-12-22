@@ -52,8 +52,16 @@ const steps = {
   "read, collected, displayed": (a, b) => [nameOf(a), void Bun.gc(true), display(a)],
   "read, defined": (a, b) => [nameOf(a), Object.defineProperty(a, "name", { value: "defined" }) === a],
   "defined, read": (a, b) => [Object.defineProperty(a, "name", { value: "defined" }) === a, nameOf(a)],
-  "read, defined as it is, displayed": (a, b) => [nameOf(a), Object.defineProperty(a, "name", { value: nameOf(b) }) === a, display(a)],
-  "read, defined, displayed": (a, b) => [nameOf(a), Object.defineProperty(a, "name", { value: "defined" }) === a, display(a)],
+  "read, defined as it is, displayed": (a, b) => [
+    nameOf(a),
+    Object.defineProperty(a, "name", { value: nameOf(b) }) === a,
+    display(a),
+  ],
+  "read, defined, displayed": (a, b) => [
+    nameOf(a),
+    Object.defineProperty(a, "name", { value: "defined" }) === a,
+    display(a),
+  ],
   "read, deleted": (a, b) => [nameOf(a), delete a.name],
   "deleted, read": (a, b) => [delete a.name, nameOf(a)],
   "read, deleted, displayed": (a, b) => [nameOf(a), delete a.name, display(a)],
@@ -61,11 +69,23 @@ const steps = {
   "read, a property added, displayed": (a, b) => [nameOf(a), (a.extra = 1), display(a)],
   "a property added, read, displayed": (a, b) => [(a.extra = 1), nameOf(a), display(a)],
   "a property added, displayed": (a, b) => [(a.extra = 1), display(a)],
-  "read, frozen, displayed": (a, b) => [nameOf(a), Object.isFrozen(Object.freeze(a)), Reflect.set(handedBack(a), "displayName", "displayed")],
+  "read, frozen, displayed": (a, b) => [
+    nameOf(a),
+    Object.isFrozen(Object.freeze(a)),
+    Reflect.set(handedBack(a), "displayName", "displayed"),
+  ],
   "read, keys listed": (a, b) => [nameOf(a), Reflect.ownKeys(a).join()],
   "read, described": (a, b) => [nameOf(a), JSON.stringify(Object.getOwnPropertyDescriptor(a, "name"))],
-  "read, another prototype, displayed": (a, b) => [nameOf(a), Object.setPrototypeOf(a, { name: "above" }) === a, display(a)],
-  "deleted below another prototype": (a, b) => [nameOf(a), Object.setPrototypeOf(a, { name: "above" }) === a, delete a.name],
+  "read, another prototype, displayed": (a, b) => [
+    nameOf(a),
+    Object.setPrototypeOf(a, { name: "above" }) === a,
+    display(a),
+  ],
+  "deleted below another prototype": (a, b) => [
+    nameOf(a),
+    Object.setPrototypeOf(a, { name: "above" }) === a,
+    delete a.name,
+  ],
   "asked for with in, displayed": (a, b) => ["name" in a, display(a)],
   "asked for with hasOwn, displayed": (a, b) => [Object.hasOwn(a, "name"), display(a)],
   "read with Reflect.get, displayed": (a, b) => [Reflect.get(a, "name"), display(a)],
@@ -86,9 +106,18 @@ for (const [maker, make] of Object.entries(makers)) {
       const a = make(1);
       const b = make(2);
       const said = run(a, b);
-      const line = [said.join(" "), firstFrame(a()), firstFrame(b()), nameOf(a), nameOf(b), Object.hasOwn(a, "name"), Object.hasOwn(b, "name")].join(" | ");
+      const line = [
+        said.join(" "),
+        firstFrame(a()),
+        firstFrame(b()),
+        nameOf(a),
+        nameOf(b),
+        Object.hasOwn(a, "name"),
+        Object.hasOwn(b, "name"),
+      ].join(" | ");
       // Plain Bun names a bound function under a computed key "bound " where the specification says "bound made": another row, closed as not ours.
-      if (maker === "a function under a computed key" && (step === "read, bound" || step === "displayed, bound")) continue;
+      if (maker === "a function under a computed key" && (step === "read, bound" || step === "displayed, bound"))
+        continue;
       if (round === 2) console.log(maker + ", " + step + ": " + line);
     }
   }
@@ -105,7 +134,15 @@ for (let round = 0; round < 3; round++) {
   }
   class Plain {}
   const anonymous = class {};
-  console.log("classes:", typeof nameOf(WithMethod), nameOf(WithField), nameOf(Plain), nameOf(anonymous), nameOf(class {}), nameOf(class extends Plain {}));
+  console.log(
+    "classes:",
+    typeof nameOf(WithMethod),
+    nameOf(WithField),
+    nameOf(Plain),
+    nameOf(anonymous),
+    nameOf(class {}),
+    nameOf(class extends Plain {}),
+  );
 }
 
 for (let round = 0; round < 3; round++) {
@@ -121,7 +158,14 @@ for (let round = 0; round < 3; round++) {
   handedBack(get);
   handedBack(set);
   const before = [firstFrame(holder.made), ((holder.made = 1), firstFrame(holder.stack))];
-  console.log("accessors:", before.join(" | "), nameOf(get), nameOf(set), firstFrame(holder.made), ((holder.made = 1), firstFrame(holder.stack)));
+  console.log(
+    "accessors:",
+    before.join(" | "),
+    nameOf(get),
+    nameOf(set),
+    firstFrame(holder.made),
+    ((holder.made = 1), firstFrame(holder.stack)),
+  );
 }
 
 for (let round = 0; round < 3; round++) {
@@ -133,5 +177,16 @@ for (let round = 0; round < 3; round++) {
   console.log("from inside:", inside(), "|", inside());
 }
 
-const named = [async () => {}, async function made() {}, function* made() {}, async function* made() {}, Symbol, Math.max, handedBack, new Proxy(function target() {}, {}), nameOf, nameOf.bind(null)];
+const named = [
+  async () => {},
+  async function made() {},
+  function* made() {},
+  async function* made() {},
+  Symbol,
+  Math.max,
+  handedBack,
+  new Proxy(function target() {}, {}),
+  nameOf,
+  nameOf.bind(null),
+];
 console.log("others:", named.map(nameOf).join(" | "));

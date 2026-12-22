@@ -12,7 +12,15 @@ async function watch(title, stream, then) {
   await settle();
   lines.push(title + ": " + said);
 }
-const both = { autoDestroy: false, read() { this.push(null); }, write(chunk, encoding, done) { done(); } };
+const both = {
+  autoDestroy: false,
+  read() {
+    this.push(null);
+  },
+  write(chunk, encoding, done) {
+    done();
+  },
+};
 
 for (const takes of [false, true]) {
   let armed = false;

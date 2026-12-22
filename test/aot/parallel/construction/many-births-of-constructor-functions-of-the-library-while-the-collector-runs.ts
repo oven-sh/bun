@@ -2,7 +2,9 @@ import { EventEmitter } from "node:events";
 import { Readable, Writable, Duplex, Transform, PassThrough } from "node:stream";
 const kinds: any[] = [EventEmitter, Readable, Writable, Duplex, Transform, PassThrough];
 const table: Record<string, any> = {};
-kinds.forEach((kind, at) => { table[(process.argv.length > 99 ? "x" : "k") + at] = kind; });
+kinds.forEach((kind, at) => {
+  table[(process.argv.length > 99 ? "x" : "k") + at] = kind;
+});
 const turns = Number(process.argv[2] ?? 3) * 2000;
 const kept: any[] = [];
 let sum = 0;

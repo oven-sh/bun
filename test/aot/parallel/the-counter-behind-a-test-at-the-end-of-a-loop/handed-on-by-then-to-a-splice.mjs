@@ -6,7 +6,7 @@ async function find(a, t) {
   } while (--i >= 0);
   return i;
 }
-find(JSON.parse("[28,56,25]"), 30).then((r) => {
+find(JSON.parse("[28,56,25]"), 30).then(r => {
   const l = [1, 2, 3];
   l.splice(r, 1);
   console.log(l.join());

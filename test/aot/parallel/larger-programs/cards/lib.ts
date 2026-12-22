@@ -1,9 +1,20 @@
 // Cards: decks that are shuffled by seed, poker hands that are ranked and compared, a game of trick taking with players that choose, statistics
 export enum Suit {
-  Clubs, Diamonds, Hearts, Spades
+  Clubs,
+  Diamonds,
+  Hearts,
+  Spades,
 }
 export enum HandRank {
-  High, Pair, TwoPairs, Three, Straight, Flush, FullHouse, Four, StraightFlush
+  High,
+  Pair,
+  TwoPairs,
+  Three,
+  Straight,
+  Flush,
+  FullHouse,
+  Four,
+  StraightFlush,
 }
 export class Random {
   #state: number;
@@ -33,12 +44,17 @@ export class Random {
   }
 }
 export class Card {
-  private constructor(readonly rank: number, readonly suit: Suit) {
-  }
-  static readonly all: readonly Card[] = Array.from({ length: 52 }, (_,
-    i) => new Card(2 + (i % 13), Math.floor(i / 13)));
+  private constructor(
+    readonly rank: number,
+    readonly suit: Suit,
+  ) {}
+  static readonly all: readonly Card[] = Array.from(
+    { length: 52 },
+    (_, i) => new Card(2 + (i % 13), Math.floor(i / 13)),
+  );
   static of(text: string): Card {
-    const rank = "23456789TJQKA".indexOf(text[0]) + 2, suit = "cdhs".indexOf(text[1]);
+    const rank = "23456789TJQKA".indexOf(text[0]) + 2,
+      suit = "cdhs".indexOf(text[1]);
     const card = Card.all.find(c => c.rank === rank && c.suit === suit);
     if (!card) throw new RangeError("no card " + text);
     return card;
@@ -55,7 +71,10 @@ export class Card {
 }
 export class Deck {
   readonly #cards: Card[];
-  constructor(readonly random: Random, filter: (c: Card) => boolean = () => true) {
+  constructor(
+    readonly random: Random,
+    filter: (c: Card) => boolean = () => true,
+  ) {
     this.#cards = random.shuffle(Card.all.filter(filter));
   }
   get left() {
@@ -88,17 +107,32 @@ export class Hand implements Iterable<Card> {
     }
     this.order = order;
     const [first, second] = groups.map(([, n]) => n);
-    this.rank = straight &&
-      flush ? HandRank.StraightFlush : first === 4 ? HandRank.Four : first === 3 &&
-      second === 2 ? HandRank.FullHouse : flush ? HandRank.Flush : straight ? HandRank.Straight : first === 3 ? HandRank.Three : first === 2 &&
-      second === 2 ? HandRank.TwoPairs : first === 2 ? HandRank.Pair : HandRank.High;
+    this.rank =
+      straight && flush
+        ? HandRank.StraightFlush
+        : first === 4
+          ? HandRank.Four
+          : first === 3 && second === 2
+            ? HandRank.FullHouse
+            : flush
+              ? HandRank.Flush
+              : straight
+                ? HandRank.Straight
+                : first === 3
+                  ? HandRank.Three
+                  : first === 2 && second === 2
+                    ? HandRank.TwoPairs
+                    : first === 2
+                      ? HandRank.Pair
+                      : HandRank.High;
   }
   *[Symbol.iterator]() {
     yield* this.cards;
   }
   compare(other: Hand): number {
     if (this.rank !== other.rank) return this.rank - other.rank;
-    for (let i = 0; i < this.order.length; i++) if (this.order[i] !== other.order[i]) return this.order[i] - other.order[i];
+    for (let i = 0; i < this.order.length; i++)
+      if (this.order[i] !== other.order[i]) return this.order[i] - other.order[i];
     return 0;
   }
   toString() {
@@ -118,26 +152,24 @@ export function* choose<T>(list: readonly T[], n: number, from = 0): Generator<T
     yield [];
     return;
   }
-  for (let i = from; i <= list.length - n; i++) for (const rest of choose(list, n - 1,
-    i + 1)) yield [list[i], ...rest];
+  for (let i = from; i <= list.length - n; i++) for (const rest of choose(list, n - 1, i + 1)) yield [list[i], ...rest];
 }
 export interface Play {
   player: Player;
-  card: Card
+  card: Card;
 }
 export interface View {
   readonly trick: readonly Play[];
   readonly trump: Suit | null;
   readonly played: ReadonlySet<Card>;
-  legal: readonly Card[]
+  legal: readonly Card[];
 }
 export abstract class Player {
   readonly hand: Card[] = [];
   tricks = 0;
   points = 0;
   bid = 0;
-  constructor(readonly name: string) {
-  }
+  constructor(readonly name: string) {}
   take(cards: Card[]) {
     this.hand.length = 0;
     this.hand.push(...cards.sort(Card.compare));
@@ -145,7 +177,7 @@ export abstract class Player {
   }
   abstract choose(v: View): Card;
   guess(trump: Suit | null): number {
-    return this.hand.filter(c => c.rank >= 13 || c.suit === trump && c.rank >= 11).length;
+    return this.hand.filter(c => c.rank >= 13 || (c.suit === trump && c.rank >= 11)).length;
   }
   play(v: View): Card {
     const c = this.choose(v);
@@ -168,7 +200,10 @@ export class HighPlayer extends Player {
   }
 }
 export class RandomPlayer extends Player {
-  constructor(name: string, readonly random: Random) {
+  constructor(
+    name: string,
+    readonly random: Random,
+  ) {
     super(name);
   }
   choose(v: View) {
@@ -183,15 +218,17 @@ export class ThinkingPlayer extends Player {
     const best = v.trick.length ? Game.winner(v.trick, v.trump).card : null;
     const beats = best ? v.legal.filter(c => Game.beats(c, best, v.trump)) : v.legal;
     if (want && beats.length) {
-      const sure = beats.filter(c => !Card.all.some(o => o.suit === c.suit &&
-        o.rank > c.rank && !v.played.has(o) && !this.hand.includes(o)));
-      return (sure.length ? sure : beats).reduce((a,
-        b) => (v.trick.length === 3 ? b.rank < a.rank : b.rank > a.rank) ? b : a);
+      const sure = beats.filter(
+        c => !Card.all.some(o => o.suit === c.suit && o.rank > c.rank && !v.played.has(o) && !this.hand.includes(o)),
+      );
+      return (sure.length ? sure : beats).reduce((a, b) =>
+        (v.trick.length === 3 ? b.rank < a.rank : b.rank > a.rank) ? b : a,
+      );
     }
     const loses = v.legal.filter(c => !beats.includes(c));
-    return (loses.length ? loses : v.legal).reduce((a,
-      b) => (want ? b.rank < a.rank : b.rank > a.rank &&
-      loses.length > 0 ? true : b.rank < a.rank) ? b : a);
+    return (loses.length ? loses : v.legal).reduce((a, b) =>
+      (want ? b.rank < a.rank : b.rank > a.rank && loses.length > 0 ? true : b.rank < a.rank) ? b : a,
+    );
   }
   get seen() {
     return this.#seen;
@@ -200,7 +237,10 @@ export class ThinkingPlayer extends Player {
 export class Game {
   rounds = 0;
   readonly log: string[] = [];
-  constructor(readonly players: Player[], readonly random: Random) {
+  constructor(
+    readonly players: Player[],
+    readonly random: Random,
+  ) {
     if (players.length < 2) throw new RangeError("two players");
   }
   static beats(a: Card, b: Card, trump: Suit | null) {
@@ -222,16 +262,15 @@ export class Game {
         const player = this.players[(leader + i) % this.players.length];
         const lead = trick[0]?.card.suit;
         const follow = lead === undefined ? [] : player.hand.filter(c => c.suit === lead);
-        const card = player.play({ trick, trump, played,
-          legal: follow.length ? follow : [...player.hand] });
+        const card = player.play({ trick, trump, played, legal: follow.length ? follow : [...player.hand] });
         trick.push({ player, card });
       }
       for (const { card } of trick) played.add(card);
       const w = Game.winner(trick, trump);
       w.player.tricks++;
       leader = this.players.indexOf(w.player);
-      if (this.rounds === 0 &&
-        t < 2) this.log.push(trick.map(p => p.player.name + ":" + p.card).join(" ") + " > " + w.player.name);
+      if (this.rounds === 0 && t < 2)
+        this.log.push(trick.map(p => p.player.name + ":" + p.card).join(" ") + " > " + w.player.name);
     }
     for (const p of this.players) p.points += p.tricks === p.bid ? 10 + p.bid : -Math.abs(p.tricks - p.bid);
     this.rounds++;
@@ -239,8 +278,7 @@ export class Game {
 }
 export namespace Stats {
   export function hands(random: Random, n: number): Record<string, number> {
-    const out: Record<string, number> = {
-  };
+    const out: Record<string, number> = {};
     for (let i = 0; i < n; i++) {
       const name = HandRank[new Hand(new Deck(random).deal(5)).rank];
       out[name] = (out[name] ?? 0) + 1;
@@ -248,12 +286,15 @@ export namespace Stats {
     return out;
   }
   export function duel(random: Random, n: number) {
-    let a = 0, b = 0, even = 0;
+    let a = 0,
+      b = 0,
+      even = 0;
     let top: Hand | null = null;
     for (let i = 0; i < n; i++) {
-      const deck = new Deck(random), table = deck.deal(5);
-      const x = Hand.best([...table, ...deck.deal(2)]), y = Hand.best([...table,
-        ...deck.deal(2)]);
+      const deck = new Deck(random),
+        table = deck.deal(5);
+      const x = Hand.best([...table, ...deck.deal(2)]),
+        y = Hand.best([...table, ...deck.deal(2)]);
       const d = x.compare(y);
       if (d > 0) a++;
       else if (d < 0) b++;
@@ -261,7 +302,10 @@ export namespace Stats {
       if (!top || x.compare(top) > 0) top = x;
     }
     return {
-      a, b, even, top: String(top)
-  };
+      a,
+      b,
+      even,
+      top: String(top),
+    };
   }
 }

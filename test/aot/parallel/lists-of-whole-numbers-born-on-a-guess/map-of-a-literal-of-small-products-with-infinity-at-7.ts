@@ -1,12 +1,30 @@
 const source: number[] = [];
 for (let at = 0; at < 12; at++) source.push(at);
-function one(value: unknown): string { return Object.is(value, -0) ? "-0" : typeof value === "number" ? String(value) : typeof value + ":" + String(value); }
+function one(value: unknown): string {
+  return Object.is(value, -0) ? "-0" : typeof value === "number" ? String(value) : typeof value + ":" + String(value);
+}
 function tell(list: any[]): string {
   let said = list.length + "[";
   for (let at = 0; at < list.length; at++) said += (at in list ? one(list[at]) : "hole") + ",";
   let sum = 0;
   for (const value of list) sum += typeof value === "number" ? value : 1;
-  return said + "] " + one(sum) + " " + list.indexOf(3) + " " + list.includes(NaN) + " " + list.includes(0) + " " + one(list[list.length - 1]) + " " + JSON.stringify(list.slice(2, 5)) + " " + one(source[list[1] as number]);
+  return (
+    said +
+    "] " +
+    one(sum) +
+    " " +
+    list.indexOf(3) +
+    " " +
+    list.includes(NaN) +
+    " " +
+    list.includes(0) +
+    " " +
+    one(list[list.length - 1]) +
+    " " +
+    JSON.stringify(list.slice(2, 5)) +
+    " " +
+    one(source[list[1] as number])
+  );
 }
 function make(season: number, scale: number): number[] {
   return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(k => (k === 7 + season ? Infinity : k * (scale & 7)));

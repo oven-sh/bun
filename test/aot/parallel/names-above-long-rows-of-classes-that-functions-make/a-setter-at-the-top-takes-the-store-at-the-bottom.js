@@ -114,4 +114,8 @@ Top = raise9(Top);
 Top = raise10(Top);
 Top = raise11(Top);
 const top = new Top();
-console.log(seen.join("|"), Object.keys(top).join(), typeof top.level === "function" ? "a function" : String(top.level));
+console.log(
+  seen.join("|"),
+  Object.keys(top).join(),
+  typeof top.level === "function" ? "a function" : String(top.level),
+);

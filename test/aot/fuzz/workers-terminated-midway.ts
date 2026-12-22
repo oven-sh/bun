@@ -21,8 +21,14 @@ const busy: readonly (readonly [name: string, body: string])[] = [
   ["a-loop-that-calls-a-value", `for (;;) spin = steps[spin & 1](spin);`],
   ["a-loop-that-allocates", `for (;;) spin += [spin, { spin }].length;`],
   ["a-loop-that-joins-texts", `for (let text = ""; ; text = text.length > 100 ? "" : text + "x") spin += text.length;`],
-  ["a-loop-that-throws-and-catches", `for (;;)\n    try {\n      throw new Error("again");\n    } catch {\n      spin++;\n    }`],
-  ["a-switch-in-a-loop", `for (;;)\n    switch (spin & 3) {\n      case 0:\n        spin += 3;\n        break;\n      case 1:\n        spin += 2;\n        continue;\n      default:\n        spin++;\n    }`],
+  [
+    "a-loop-that-throws-and-catches",
+    `for (;;)\n    try {\n      throw new Error("again");\n    } catch {\n      spin++;\n    }`,
+  ],
+  [
+    "a-switch-in-a-loop",
+    `for (;;)\n    switch (spin & 3) {\n      case 0:\n        spin += 3;\n        break;\n      case 1:\n        spin += 2;\n        continue;\n      default:\n        spin++;\n    }`,
+  ],
   ["a-callback-of-for-each", `[1].forEach(() => {\n    for (;;) spin++;\n  });`],
   ["for-each-without-end", `for (;;) list.forEach(each => void (spin += each));`],
   ["a-comparer", `[2, 1].sort(() => {\n    for (;;) spin++;\n  });`],
@@ -32,8 +38,14 @@ const busy: readonly (readonly [name: string, body: string])[] = [
   ["a-generator", `for (const each of (function* () {\n    for (;;) yield 1;\n  })())\n    spin += each;`],
   ["a-loop-inside-a-generator", `(function* () {\n    for (;;) spin++;\n  })().next();`],
   ["recursion-again-and-again", `for (;;) spin += descend(200);`],
-  ["built-ins-without-end", `for (;;) spin += JSON.stringify(JSON.parse('{"a":[1,2,3]}')).length + Math.max(...list) + words.indexOf("z");`],
-  ["maps-without-end", `for (const map = new Map<number, number>(); ; map.size > 100 && map.clear()) map.set(spin++, spin);`],
+  [
+    "built-ins-without-end",
+    `for (;;) spin += JSON.stringify(JSON.parse('{"a":[1,2,3]}')).length + Math.max(...list) + words.indexOf("z");`,
+  ],
+  [
+    "maps-without-end",
+    `for (const map = new Map<number, number>(); ; map.size > 100 && map.clear()) map.set(spin++, spin);`,
+  ],
   ["regular-expressions-without-end", `for (;;) spin += /(a+)+b/.test("aaaaaaaaaaaac") ? 1 : 2;`],
   ["a-wait-on-shared-memory", `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);`],
 ];
@@ -42,7 +54,10 @@ const busy: readonly (readonly [name: string, body: string])[] = [
 const busyAsync: readonly (readonly [name: string, body: string])[] = [
   ["awaits-without-end", `for (;;) await null;`],
   ["awaits-of-async-functions-without-end", `for (;;) spin += await soon(spin & 1);`],
-  ["for-await-without-end", `for await (const each of (async function* () {\n    for (;;) yield 1;\n  })())\n    spin += each;`],
+  [
+    "for-await-without-end",
+    `for await (const each of (async function* () {\n    for (;;) yield 1;\n  })())\n    spin += each;`,
+  ],
   ["a-loop-behind-an-await", `await null;\n  for (;;) spin++;`],
   ["handlers-without-end", `const again = (): Promise<void> => Promise.resolve().then(again);\n  await again();`],
   ["microtasks-without-end", `const again = () => queueMicrotask(again);\n  again();\n  await new Promise(() => {});`],
@@ -64,12 +79,23 @@ export function generate(random: Random): string {
       ["bare", call => call],
       ["bare", call => call],
       ["in-a-try-with-a-finally", call => `try {\n    ${call}\n  } finally {\n    told("a finally ran");\n  }`],
-      ["in-a-try-with-a-catch", call => `for (;;)\n    try {\n      ${call}\n    } catch {\n      told("a catch ran");\n    }`],
-      ["beside-a-using", call => `using _resource = {\n    [Symbol.dispose]() {\n      told("a disposer ran");\n    },\n  };\n  ${call}`],
-      ["many-frames-down", call => `${maybeAwait}${isAsync ? "downAsync" : "down"}(30, ${maybeAsync}() => {\n    ${call}\n  });`],
+      [
+        "in-a-try-with-a-catch",
+        call => `for (;;)\n    try {\n      ${call}\n    } catch {\n      told("a catch ran");\n    }`,
+      ],
+      [
+        "beside-a-using",
+        call => `using _resource = {\n    [Symbol.dispose]() {\n      told("a disposer ran");\n    },\n  };\n  ${call}`,
+      ],
+      [
+        "many-frames-down",
+        call => `${maybeAwait}${isAsync ? "downAsync" : "down"}(30, ${maybeAsync}() => {\n    ${call}\n  });`,
+      ],
     ]);
     names.push(`${endsItself ? "process-exit" : name}--${aroundName}${endsItself ? "" : "--terminated"}`);
-    bodies.push(`${maybeAsync}function busy${id}(): ${result} {\n  ${inside}\n}\n${maybeAsync}function case${id}(): ${result} {\n  ${around(`${maybeAwait}busy${id}();`)}\n}`);
+    bodies.push(
+      `${maybeAsync}function busy${id}(): ${result} {\n  ${inside}\n}\n${maybeAsync}function case${id}(): ${result} {\n  ${around(`${maybeAwait}busy${id}();`)}\n}`,
+    );
     ends.push(endsItself ? "false" : "true");
   }
   const together = random.chance(0.3);

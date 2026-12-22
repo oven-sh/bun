@@ -17,7 +17,10 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function texts(i: number) { const t = ["a", "b", "c", "d"]; return t[i & 3]; }
+function texts(i: number) {
+  const t = ["a", "b", "c", "d"];
+  return t[i & 3];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("texts", i, texts(i));

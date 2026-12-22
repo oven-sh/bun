@@ -18,11 +18,35 @@ function pitch(wishes) {
 }
 function show(tent) {
   const link = Object.getPrototypeOf(tent);
-  return (link === Object.prototype ? "plain" : link === null ? "null" : "other") + " " + Object.keys(tent).join() + " " + tent.cloth + " " + typeof tent.smoke + " " + (tent.lamp?.read() ?? tent.lamp);
+  return (
+    (link === Object.prototype ? "plain" : link === null ? "null" : "other") +
+    " " +
+    Object.keys(tent).join() +
+    " " +
+    tent.cloth +
+    " " +
+    typeof tent.smoke +
+    " " +
+    (tent.lamp?.read() ?? tent.lamp)
+  );
 }
 for (let i = 0; i < 6; i++) {
-  console.log(show(pitch({ lamp: new Lamp(i), cloth: i & 1 ? "silk" : undefined, unknown: 1, poles: i * 2, smoke: i === 3 ? () => 1 : null })));
-  console.log(show(pitch(i & 1 ? null : undefined)), show(pitch({})), show(pitch({ __proto__: { lamp: new Lamp(9) } })));
+  console.log(
+    show(
+      pitch({
+        lamp: new Lamp(i),
+        cloth: i & 1 ? "silk" : undefined,
+        unknown: 1,
+        poles: i * 2,
+        smoke: i === 3 ? () => 1 : null,
+      }),
+    ),
+  );
+  console.log(
+    show(pitch(i & 1 ? null : undefined)),
+    show(pitch({})),
+    show(pitch({ __proto__: { lamp: new Lamp(9) } })),
+  );
 }
 console.log(pitch({ lamp: new Lamp(5) }).lamp.read());
 
@@ -32,7 +56,12 @@ function copy(from, to) {
 }
 const owns = JSON.parse('{ "a": 1, "__proto__": { "b": 2 } }');
 const spelled = { a: 1, ["__proto__"]: new Lamp(3) };
-const defined = Object.defineProperty({ a: 1 }, "__proto__", { value: new Lamp(4), enumerable: true, configurable: true, writable: true });
+const defined = Object.defineProperty({ a: 1 }, "__proto__", {
+  value: new Lamp(4),
+  enumerable: true,
+  configurable: true,
+  writable: true,
+});
 const below = Object.create({ a: 1, ["__proto__"]: new Lamp(6) });
 const late = { a: 1 };
 for (const from of [owns, spelled, defined, below, late, "text", 5, null]) {
@@ -51,6 +80,10 @@ function fillFrom(source, value) {
 }
 console.log(Object.keys(fillFrom(table, new Lamp(1))).join(), fillFrom(table, new Lamp(2)).y.read());
 table["__proto__"] = { z: 3 };
-console.log(Object.keys(fillFrom(table, new Lamp(1))).join(), fillFrom(table, new Lamp(2)).z.read(), Object.getPrototypeOf(fillFrom(table, new Lamp(1))) === Object.prototype);
+console.log(
+  Object.keys(fillFrom(table, new Lamp(1))).join(),
+  fillFrom(table, new Lamp(2)).z.read(),
+  Object.getPrototypeOf(fillFrom(table, new Lamp(1))) === Object.prototype,
+);
 Object.defineProperty(table, "__proto__", { value: 1, enumerable: true });
 console.log(Object.keys(fillFrom(table, new Lamp(1))).join(), fillFrom(table, new Lamp(8)).value);

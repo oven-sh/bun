@@ -37,7 +37,9 @@ const server = http.createServer((req, res) => {
 function ask(port) {
   return new Promise(resolve => {
     let text = "";
-    const client = net.connect(port, "127.0.0.1", () => client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"));
+    const client = net.connect(port, "127.0.0.1", () =>
+      client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"),
+    );
     client.on("data", chunk => (text += chunk));
     client.on("error", () => {});
     client.on("close", () => resolve(`${text.slice(0, 12)} made-up ${/x-made-up/i.test(text)}`));
@@ -47,7 +49,8 @@ function ask(port) {
 process.on("uncaughtException", error => console.log("uncaught", error.constructor.name));
 server.listen(0, "127.0.0.1", async () => {
   const { port } = server.address();
-  for (const label of ["through the stand-in", "the next", "the one behind it"]) console.log(label, ":", await ask(port));
+  for (const label of ["through the stand-in", "the next", "the one behind it"])
+    console.log(label, ":", await ask(port));
   console.log("thrown", thrown);
   process.exit(0);
 });

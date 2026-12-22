@@ -1,6 +1,7 @@
 // A value that nobody knows is added between texts: it is converted once, where it is added, by the rules of +, in front of whatever comes behind.
 const log = [];
-let count = 0, suffix = "s";
+let count = 0,
+  suffix = "s";
 const say = (f, ...given) => {
   try {
     const result = f(...given);
@@ -22,7 +23,38 @@ const throwing = {
   },
 };
 const long = "0123456789".repeat(60);
-const values = ["", "a", "Ж", long, long.slice(1, 400) + count, 0, 7, 255, 256, -1, -0, 1.5, NaN, 1e21, true, null, undefined, 12345678901234567890n, Symbol("s"), hinted, changing, throwing, [1, [2]], {}, new Date(0).getTime(), Object(5n), Object("boxed"), Object.create(null), new Proxy({}, {}), { valueOf: () => 3, toString: () => "never" }];
+const values = [
+  "",
+  "a",
+  "Ж",
+  long,
+  long.slice(1, 400) + count,
+  0,
+  7,
+  255,
+  256,
+  -1,
+  -0,
+  1.5,
+  NaN,
+  1e21,
+  true,
+  null,
+  undefined,
+  12345678901234567890n,
+  Symbol("s"),
+  hinted,
+  changing,
+  throwing,
+  [1, [2]],
+  {},
+  new Date(0).getTime(),
+  Object(5n),
+  Object("boxed"),
+  Object.create(null),
+  new Proxy({}, {}),
+  { valueOf: () => 3, toString: () => "never" },
+];
 const between = (x, text) => text + x + "-";
 const inFront = (x, text) => x + ", " + " " + text;
 const twice = (x, text) => "<" + x + ">" + x + "." + text;
@@ -63,9 +95,15 @@ async function awaited(x, text) {
 }
 for (const x of values) {
   for (const text of ["", "t", "Р", long]) {
-    for (const f of [between, inFront, twice, readLater, bracketed, inTemplate, inLoop, inTry, generated, key]) say(f, x, text);
+    for (const f of [between, inFront, twice, readLater, bracketed, inTemplate, inLoop, inTry, generated, key])
+      say(f, x, text);
     say(behindCall, x, text, v => ((suffix = "from call"), v));
-    pending.push(awaited(x, text).then(v => v.length, e => e.constructor.name));
+    pending.push(
+      awaited(x, text).then(
+        v => v.length,
+        e => e.constructor.name,
+      ),
+    );
   }
 }
 console.log(log.join("\n"));

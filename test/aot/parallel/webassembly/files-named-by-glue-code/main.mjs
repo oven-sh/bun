@@ -7,7 +7,11 @@ import load from "./glue.cjs";
 
 for (let turn = 0; turn < 2; turn++) {
   const e = await load();
-  console.log([0, 1, 9, 10, -1].map(i => e.dense(i)).join(), [0, 1, 2, 3].map(i => e.sparse(i)).join(), e.machine(1000));
+  console.log(
+    [0, 1, 9, 10, -1].map(i => e.dense(i)).join(),
+    [0, 1, 2, 3].map(i => e.sparse(i)).join(),
+    e.machine(1000),
+  );
 }
 // Names that no file has, and one that only has the name.
 const others = ["missing.wasm", "folder/missing.wasm", "/module.wasm", "http://localhost/module.wasm"];

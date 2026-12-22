@@ -1,11 +1,17 @@
 class Peg {
-  x = 1; y = 2;
-  get twice(): number { return this.x * 2; }
-  set twice(v: number) { this.x = v / 2; }
+  x = 1;
+  y = 2;
+  get twice(): number {
+    return this.x * 2;
+  }
+  set twice(v: number) {
+    this.x = v / 2;
+  }
 }
 function read(peg: any): string {
   let all = "";
-  for (const name of ["x", "none", "twice", "0", "y", "constructor"]) all += typeof peg[name] + ":" + (typeof peg[name] === "function" ? "f" : String(peg[name])) + " ";
+  for (const name of ["x", "none", "twice", "0", "y", "constructor"])
+    all += typeof peg[name] + ":" + (typeof peg[name] === "function" ? "f" : String(peg[name])) + " ";
   return all;
 }
 function store(peg: any): void {
@@ -19,7 +25,11 @@ function asks(peg: any): string {
 }
 function leaves(peg: Peg): number {
   let total = 0;
-  for (const name of ["x", "y", "x"] as const) { if (total > 5) break; if (peg[name] === 2) continue; total += peg[name] * 3; }
+  for (const name of ["x", "y", "x"] as const) {
+    if (total > 5) break;
+    if (peg[name] === 2) continue;
+    total += peg[name] * 3;
+  }
   return total;
 }
 const peg = new Peg();

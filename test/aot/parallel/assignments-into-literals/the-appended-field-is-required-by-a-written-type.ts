@@ -1,11 +1,18 @@
-interface Options { depth: number; width: number }
-interface Marked extends Options { extra: number }
+interface Options {
+  depth: number;
+  width: number;
+}
+interface Marked extends Options {
+  extra: number;
+}
 let work = 0;
 function only(given: Options) {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return Object.assign({ tag: 1 }, given);
 }
-function fresh(): Options { return { depth: 1, width: 2 }; }
+function fresh(): Options {
+  return { depth: 1, width: 2 };
+}
 function show(o: any): string {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return Object.keys(o).join() + "|" + o.depth + "|" + o.width + "|" + o.extra;

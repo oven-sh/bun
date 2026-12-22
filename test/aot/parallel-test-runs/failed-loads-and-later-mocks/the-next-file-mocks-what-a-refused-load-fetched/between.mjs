@@ -1,2 +1,2 @@
-globalThis.ran = (globalThis.ran ?? '') + 'b';
+globalThis.ran = (globalThis.ran ?? "") + "b";
 export const between = 1;

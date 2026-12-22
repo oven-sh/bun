@@ -22,7 +22,8 @@ function twoPositionsInOneLoop(): Shape[] {
     readStoreReadPlain: "const x = a[i]; a[j] = (x + k) & 1023; s = (s + a[i] - x) | 0;",
     swapRead: "const x = a[i] | 0, y = a[j] | 0; a[i] = y; a[j] = x; s = (s + (a[i] | 0) * 3 - x) | 0;",
     twoStores: "const x = a[i] | 0; a[j] = (x ^ k) & 255; a[i] = (x + 1) & 255; s = (s + (a[j] | 0) + (a[i] | 0)) | 0;",
-    increment: "a[j] = ((a[j] | 0) + 1) & 1023; const x = a[i] | 0; a[j] = ((a[j] | 0) + x) & 1023; s = (s + (a[i] | 0)) | 0;",
+    increment:
+      "a[j] = ((a[j] | 0) + 1) & 1023; const x = a[i] | 0; a[j] = ((a[j] | 0) + x) & 1023; s = (s + (a[i] | 0)) | 0;",
     compound: "const x = a[i] | 0; a[j] += 3; s = (s + (a[i] | 0) - x) | 0;",
   };
   const heads = {
@@ -100,16 +101,61 @@ function everyKindOfStorageAndEveryWayToWrite(): Shape[] {
     "texts": [pushed("'s' + i"), "'t' + ((K) & 63)", "X.length * 7 + X.charCodeAt(X.length - 1)", "list"],
     "objects": [pushed("{ v: i }"), "{ v: (K) & 255 }", "X.v", "list"],
     "whole-then-fractions": [pushed("i"), "((K) & 3) === 3 ? (K) + 0.5 : (K) & 255", "(X * 2)", "list"],
-    "whole-then-texts": [pushed("i"), "((K) & 7) === 5 ? 'x' + (K) : (K) & 255", "(typeof X === 'number' ? X : X.length * 100)", "list"],
+    "whole-then-texts": [
+      pushed("i"),
+      "((K) & 7) === 5 ? 'x' + (K) : (K) & 255",
+      "(typeof X === 'number' ? X : X.length * 100)",
+      "list",
+    ],
     "a-literal": ["const a = [0, 1, 2, 3, 4, 5, 6, 7]; const b = a;", "(K) & 1023", "(X | 0)", "list"],
-    "a-class-below-array": ["class L extends Array {} const a = new L(); for (let i = 0; i < 8; i++) a.push(i); const b = a;", "(K) & 1023", "(X | 0)", "list"],
-    "int32-view": ["const a = new Int32Array(8); for (let i = 0; i < 8; i++) a[i] = i; const b = a;", "(K) & 1023", "X", "view"],
-    "float64-view": ["const a = new Float64Array(8); for (let i = 0; i < 8; i++) a[i] = i + 0.5; const b = a;", "(K) * 0.25", "(X * 4)", "view"],
-    "uint8-view": ["const a = new Uint8Array(8); for (let i = 0; i < 8; i++) a[i] = i; const b = a;", "(K) & 255", "X", "view"],
-    "two-views-int32-uint32": ["const m = new ArrayBuffer(32), a = new Int32Array(m), b = new Uint32Array(m); for (let i = 0; i < 8; i++) a[i] = i;", "(K) & 1023", "X", "view"],
-    "two-views-int32-float32": ["const m = new ArrayBuffer(32), a = new Int32Array(m), b = new Float32Array(m); for (let i = 0; i < 8; i++) a[i] = i;", "(K) * 0.5 + 1", "(X % 1009)", "view"],
-    "two-views-float64-uint8": ["const m = new ArrayBuffer(64), a = new Float64Array(m), b = new Uint8Array(m); for (let i = 0; i < 8; i++) a[i] = i + 0.5;", "(K) & 255", "(Number.isFinite(X) ? Math.round(X * 8) % 1009 : 3)", "view"],
-    "a-view-over-part": ["const w = new Int32Array(12), a = w.subarray(2, 10), b = w.subarray(0, 8); for (let i = 0; i < 12; i++) w[i] = i;", "(K) & 1023", "X", "view"],
+    "a-class-below-array": [
+      "class L extends Array {} const a = new L(); for (let i = 0; i < 8; i++) a.push(i); const b = a;",
+      "(K) & 1023",
+      "(X | 0)",
+      "list",
+    ],
+    "int32-view": [
+      "const a = new Int32Array(8); for (let i = 0; i < 8; i++) a[i] = i; const b = a;",
+      "(K) & 1023",
+      "X",
+      "view",
+    ],
+    "float64-view": [
+      "const a = new Float64Array(8); for (let i = 0; i < 8; i++) a[i] = i + 0.5; const b = a;",
+      "(K) * 0.25",
+      "(X * 4)",
+      "view",
+    ],
+    "uint8-view": [
+      "const a = new Uint8Array(8); for (let i = 0; i < 8; i++) a[i] = i; const b = a;",
+      "(K) & 255",
+      "X",
+      "view",
+    ],
+    "two-views-int32-uint32": [
+      "const m = new ArrayBuffer(32), a = new Int32Array(m), b = new Uint32Array(m); for (let i = 0; i < 8; i++) a[i] = i;",
+      "(K) & 1023",
+      "X",
+      "view",
+    ],
+    "two-views-int32-float32": [
+      "const m = new ArrayBuffer(32), a = new Int32Array(m), b = new Float32Array(m); for (let i = 0; i < 8; i++) a[i] = i;",
+      "(K) * 0.5 + 1",
+      "(X % 1009)",
+      "view",
+    ],
+    "two-views-float64-uint8": [
+      "const m = new ArrayBuffer(64), a = new Float64Array(m), b = new Uint8Array(m); for (let i = 0; i < 8; i++) a[i] = i + 0.5;",
+      "(K) & 255",
+      "(Number.isFinite(X) ? Math.round(X * 8) % 1009 : 3)",
+      "view",
+    ],
+    "a-view-over-part": [
+      "const w = new Int32Array(12), a = w.subarray(2, 10), b = w.subarray(0, 8); for (let i = 0; i < 12; i++) w[i] = i;",
+      "(K) & 1023",
+      "X",
+      "view",
+    ],
   };
   const stores: Record<string, [store: string, fits: "both" | "list" | "view"]> = {
     "by-index": ["a[j] = V;", "both"],

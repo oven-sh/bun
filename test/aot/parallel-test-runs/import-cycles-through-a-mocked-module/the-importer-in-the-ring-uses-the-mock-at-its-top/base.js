@@ -1,2 +1,6 @@
 import "./derived.js";
-export class Base { who() { return "real"; } }
+export class Base {
+  who() {
+    return "real";
+  }
+}

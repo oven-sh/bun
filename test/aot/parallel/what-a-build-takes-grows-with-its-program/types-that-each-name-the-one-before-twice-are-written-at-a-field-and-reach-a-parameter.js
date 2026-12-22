@@ -12,11 +12,13 @@ const size = Number(process.env.SIZE ?? 2),
 const out = [];
 for (let copy = 0; copy < copies; copy++) {
   out.push(`type M${copy}_0 = Map<string, ${copy}>;`);
-  for (let level = 1; level <= size; level++) out.push(`type M${copy}_${level} = Map<M${copy}_${level - 1}, M${copy}_${level - 1}>;`);
+  for (let level = 1; level <= size; level++)
+    out.push(`type M${copy}_${level} = Map<M${copy}_${level - 1}, M${copy}_${level - 1}>;`);
   out.push(`class Box${copy} { held: M${copy}_${size} = new Map(); size() { return this.held.size; } }`);
   out.push(`function size${copy}(held: any) { return held.size; }`);
 }
 out.push("let sizes = 0;");
-for (let copy = 0; copy < copies; copy++) out.push(`{ const box = new Box${copy}(); sizes += box.size() + size${copy}(box.held) + 1; }`);
+for (let copy = 0; copy < copies; copy++)
+  out.push(`{ const box = new Box${copy}(); sizes += box.size() + size${copy}(box.held) + 1; }`);
 out.push("console.log(sizes);");
 console.log(out.join("\n"));

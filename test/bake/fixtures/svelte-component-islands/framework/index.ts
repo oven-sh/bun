@@ -26,7 +26,7 @@ export default function (): Bake.Framework {
         name: "svelte-server-components",
         setup(b) {
           const cssMap = new Map<string, string>();
-          b.onLoad({ filter: /.svelte$/ }, async (args) => {
+          b.onLoad({ filter: /.svelte$/ }, async args => {
             const contents = await fs.readFile(args.path, "utf-8");
             const result = svelte.compile(contents, {
               filename: args.path,
@@ -45,7 +45,7 @@ export default function (): Bake.Framework {
             // Extract a "use client" directive from the file.
             const header = contents.match(/^\s*<script.*?>\s*("[^"\n]*"|'[^'\n]*')/)?.[1];
             if (header) {
-              jsCode = header + ';' + jsCode;
+              jsCode = header + ";" + jsCode;
             }
             return {
               contents: jsCode,
@@ -55,10 +55,10 @@ export default function (): Bake.Framework {
           });
 
           // Resolve CSS files
-          b.onResolve({ filter: /^svelte-css:/ }, async (args) => {
+          b.onResolve({ filter: /^svelte-css:/ }, async args => {
             return { path: args.path.replace(/^svelte-css:/, ""), namespace: "svelte-css" };
           });
-          b.onLoad({ filter: /./, namespace: "svelte-css" }, async (args) => {
+          b.onLoad({ filter: /./, namespace: "svelte-css" }, async args => {
             return { contents: cssMap.get(args.path) ?? "", loader: "css" };
           });
         },

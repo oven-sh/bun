@@ -1,6 +1,10 @@
 const log: string[] = [];
 function resource(name: string, atEnd: () => string) {
-  return { [Symbol.dispose]() { log.push(name + ":" + atEnd()); } };
+  return {
+    [Symbol.dispose]() {
+      log.push(name + ":" + atEnd());
+    },
+  };
 }
 function run(fail: boolean, seed: number) {
   log.push("in");
@@ -27,6 +31,10 @@ function inABlock(fail: boolean) {
   return "end " + (() => outer)();
 }
 console.log(run(false, 1));
-try { run(true, 2); } catch (error) { console.log((error as Error).message); }
+try {
+  run(true, 2);
+} catch (error) {
+  console.log((error as Error).message);
+}
 console.log(inABlock(true), inABlock(false));
 console.log(log.join());

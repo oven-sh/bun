@@ -1,1 +1,3 @@
-export function rate() { return 1; }
+export function rate() {
+  return 1;
+}

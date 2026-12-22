@@ -46,7 +46,29 @@ const object = {
     return 2;
   },
 };
-const texts: any[] = ["3", " 7 ", "0", "65535", "65536", "-1", "0.5", "", "x", "1e3", "0x1f", "9".repeat(20), "Infinity", 4, 0.25, undefined, null, true, object, [6], { toString: () => "8" }];
+const texts: any[] = [
+  "3",
+  " 7 ",
+  "0",
+  "65535",
+  "65536",
+  "-1",
+  "0.5",
+  "",
+  "x",
+  "1e3",
+  "0x1f",
+  "9".repeat(20),
+  "Infinity",
+  4,
+  0.25,
+  undefined,
+  null,
+  true,
+  object,
+  [6],
+  { toString: () => "8" },
+];
 for (let turn = 0; turn < 3; turn++)
   for (const text of texts) {
     values.level = text;
@@ -54,13 +76,37 @@ for (let turn = 0; turn < 3; turn++)
     values.level = text;
     lines.push(show(ofParameter(40, text)), show(ofModule(0)), show(stored(40, turn ? "2" : 0.5)));
     values.level = text;
-    lines.push(show(called(40, i => { if (i === 5) values.level = "6"; if (i === 12) delete values.level; if (i === 20) values.level = 3; })));
+    lines.push(
+      show(
+        called(40, i => {
+          if (i === 5) values.level = "6";
+          if (i === 12) delete values.level;
+          if (i === 20) values.level = 3;
+        }),
+      ),
+    );
     lines.push(show(replaced(40)), String(runs));
   }
-for (const wrong of [5n, Symbol("s"), { valueOf() { throw new RangeError("v"); } }]) {
+for (const wrong of [
+  5n,
+  Symbol("s"),
+  {
+    valueOf() {
+      throw new RangeError("v");
+    },
+  },
+]) {
   values.level = wrong;
-  try { lines.push(show(ofModule(3))); } catch (error) { lines.push((error as Error).constructor.name); }
-  try { lines.push(show(ofParameter(3, wrong))); } catch (error) { lines.push((error as Error).constructor.name); }
+  try {
+    lines.push(show(ofModule(3)));
+  } catch (error) {
+    lines.push((error as Error).constructor.name);
+  }
+  try {
+    lines.push(show(ofParameter(3, wrong)));
+  } catch (error) {
+    lines.push((error as Error).constructor.name);
+  }
   lines.push(show(ofModule(0)));
 }
 const joined = ["1", "2"].join("");

@@ -1,5 +1,7 @@
 function count(view: Int32Array, record: { from: number }, bound: number) {
-  let turns = 0, kept = 0, read = 0;
+  let turns = 0,
+    kept = 0,
+    read = 0;
   let i = record.from;
   while (i < bound) {
     if (++turns) i += 2;

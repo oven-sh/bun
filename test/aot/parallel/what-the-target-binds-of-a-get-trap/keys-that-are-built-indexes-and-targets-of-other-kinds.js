@@ -32,10 +32,7 @@ for (let turn = 0; turn < 3; turn++) {
 const others = {
   list: [marked([1, 2]), ["length", "map", "0"]],
   frozenList: [Object.freeze([1, 2]), ["length", "0", "5"]],
-  ordinaryFunction: [
-    marked(function named() {}),
-    ["prototype", "name", "length", "absent"],
-  ],
+  ordinaryFunction: [marked(function named() {}), ["prototype", "name", "length", "absent"]],
   arrow: [marked(() => 1), ["name", "length", "prototype"]],
   classItself: [marked(class Named {}), ["prototype", "name"]],
   text: [marked(new String("ab")), ["length", "0", "absent"]],
@@ -45,11 +42,7 @@ const others = {
 };
 for (const [kind, [target, names]] of Object.entries(others)) {
   const outer = new Proxy(target, handler);
-  for (let turn = 0; turn < 2; turn++)
-    console.log(
-      kind,
-      names.map((name) => attempt(() => outer[name])).join(" "),
-    );
+  for (let turn = 0; turn < 2; turn++) console.log(kind, names.map(name => attempt(() => outer[name])).join(" "));
   console.log(
     kind,
     attempt(() => outer.length),

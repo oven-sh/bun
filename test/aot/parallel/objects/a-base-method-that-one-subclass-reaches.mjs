@@ -19,7 +19,8 @@ class Grid {
   }
   total() {
     let sum = 0;
-    for (let row = 0; row < this.rows; row++) for (let column = 0; column < this.columns; column++) sum += this.at(row, column);
+    for (let row = 0; row < this.rows; row++)
+      for (let column = 0; column < this.columns; column++) sum += this.at(row, column);
     return sum;
   }
 }
@@ -58,7 +59,10 @@ answer(() => Object.assign(new Grid(), { rows: 3, columns: 2 }).size);
 answer(() => Grid.prototype.total.call({ rows: 2, columns: 2, at: (row, column) => row + "" + column }));
 answer(() => Grid.prototype.product.call(null, two));
 answer(() => new Grid().total());
-const later = Function("Grid", "return class Later extends Grid { at(row, column) { return this.seed + row * column; } put() {} }")(Grid);
+const later = Function(
+  "Grid",
+  "return class Later extends Grid { at(row, column) { return this.seed + row * column; } put() {} }",
+)(Grid);
 const strange = Object.assign(new later(), { rows: 3, columns: 3, seed: "s" });
 answer(() => strange.total());
 answer(() => Reflect.construct(Cells, [2, 2], later).total());

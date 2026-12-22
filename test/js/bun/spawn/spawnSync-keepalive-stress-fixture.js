@@ -11,9 +11,7 @@ const registry = new FinalizationRegistry(() => {});
 const { BUN_JSC_collectContinuously, ...childEnv } = process.env;
 const cmd = process.platform === "win32" ? ["cmd", "/c", "exit 0"] : ["true"];
 
-const worker = new Worker(
-  URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), 1); postMessage(0);`])),
-);
+const worker = new Worker(URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), 1); postMessage(0);`])));
 let received = 0;
 await new Promise(resolve => {
   worker.onmessage = () => {

@@ -36,7 +36,8 @@ class Clock {
   }
 }
 
-const row = (n: number, first: number, step: number): number[] => Array.from({ length: n }, (_, i) => (first + i * step) % 97);
+const row = (n: number, first: number, step: number): number[] =>
+  Array.from({ length: n }, (_, i) => (first + i * step) % 97);
 const fresh = (): Shelf => new Shelf([row(24, 1, 5), row(24, 2, 7)]);
 const other = (): Shelf => new Shelf([row(24, 50, 3), row(24, 60, 11)]);
 

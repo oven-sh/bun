@@ -1,5 +1,12 @@
-class Gauge { level = 1; read() { return this.level; } }
-function isGauge(value: unknown): boolean { return value instanceof Gauge; }
+class Gauge {
+  level = 1;
+  read() {
+    return this.level;
+  }
+}
+function isGauge(value: unknown): boolean {
+  return value instanceof Gauge;
+}
 const made = new Gauge();
 console.log(isGauge(made), isGauge({}));
 const link = Object.create(Gauge.prototype);

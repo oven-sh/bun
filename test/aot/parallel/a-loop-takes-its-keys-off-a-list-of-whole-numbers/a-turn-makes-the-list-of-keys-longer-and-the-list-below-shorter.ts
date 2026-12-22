@@ -11,5 +11,11 @@ function total(cells: number[], keys: number[]): string {
   }
   return `${sum} ${missed} ${keys.join()} ${cells.join()}`;
 }
-for (let round = 0; round < 3; round++) console.log(total([10, 20, 30, 40, 50, 60], [0, 1, 2, 3, 4].map(k => k)));
+for (let round = 0; round < 3; round++)
+  console.log(
+    total(
+      [10, 20, 30, 40, 50, 60],
+      [0, 1, 2, 3, 4].map(k => k),
+    ),
+  );
 export {};

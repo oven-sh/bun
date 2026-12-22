@@ -1,10 +1,22 @@
 // Ordinary objects that names come to and go from many times, in evaluated text and in compiled functions, read, listed, copied, frozen, inherited from and handed over in between.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-function drop(o, k) { delete o[k]; }
-function add(o, k, v) { o[k] = v; }
-function get(o, k) { return o[k]; }
-function named(o) { return [o.a, o.b, o.k3, o.zz]; }
-function sum(o) { let s = 0; for (const k in o) s += +o[k] || 0; return s; }
+function drop(o, k) {
+  delete o[k];
+}
+function add(o, k, v) {
+  o[k] = v;
+}
+function get(o, k) {
+  return o[k];
+}
+function named(o) {
+  return [o.a, o.b, o.k3, o.zz];
+}
+function sum(o) {
+  let s = 0;
+  for (const k in o) s += +o[k] || 0;
+  return s;
+}
 const program = { collect: () => globalThis.Bun?.gc?.(true), drop, add, get, named, sum };
 const text = `
 const lines = [];

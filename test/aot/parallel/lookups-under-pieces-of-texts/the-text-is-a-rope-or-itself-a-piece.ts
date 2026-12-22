@@ -9,7 +9,11 @@ function tally(text: string, length: number, map: Map<string, any>): void {
     map.set(key, (map.get(key) || 0) + 1);
   }
 }
-function joined(n: number): string { let s = ""; for (let i = 0; i < n; i++) s = s + String.fromCharCode(97 + i % 5) + "x"; return s; }
+function joined(n: number): string {
+  let s = "";
+  for (let i = 0; i < n; i++) s = s + String.fromCharCode(97 + (i % 5)) + "x";
+  return s;
+}
 const map = new Map<string, any>();
 tally(joined(20) + joined(9), 3, map);
 console.log(show(map));

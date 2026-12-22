@@ -3,8 +3,17 @@
 const { Readable } = require("node:stream");
 const lines = [];
 const names = where => {
-  const library = new Error("made up").stack.split("\n").map(line => /^\s*at (\S+) \((?:internal|node):/.exec(line)?.[1]).filter(name => name !== undefined);
-  lines.push(where + ": read stands there " + library.filter(name => name === "read").length + " times; below it: " + library.slice(library.lastIndexOf("read") + 1).join(" < "));
+  const library = new Error("made up").stack
+    .split("\n")
+    .map(line => /^\s*at (\S+) \((?:internal|node):/.exec(line)?.[1])
+    .filter(name => name !== undefined);
+  lines.push(
+    where +
+      ": read stands there " +
+      library.filter(name => name === "read").length +
+      " times; below it: " +
+      library.slice(library.lastIndexOf("read") + 1).join(" < "),
+  );
 };
 const installed = process.nextTick;
 for (const options of [{}, { objectMode: true }, { encoding: "utf8" }]) {

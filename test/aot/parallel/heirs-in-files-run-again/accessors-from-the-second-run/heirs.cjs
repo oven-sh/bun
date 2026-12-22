@@ -19,8 +19,19 @@ class Listener extends EventEmitter {
 }
 if (globalThis.kept.length) {
   const stored = globalThis.stored;
-  for (const [made, name] of [[Message, "_hasBody"], [Message, "outputSize"], [Emitter, "_eventsCount"], [Emitter, "_maxListeners"], [Listener, "_eventsCount"], [Listener, "_maxListeners"]])
-    Object.defineProperty(made.prototype, name, { get: () => "taken", set: value => stored.push(`${made.name}.${name}:${typeof value}`), configurable: true });
+  for (const [made, name] of [
+    [Message, "_hasBody"],
+    [Message, "outputSize"],
+    [Emitter, "_eventsCount"],
+    [Emitter, "_maxListeners"],
+    [Listener, "_eventsCount"],
+    [Listener, "_maxListeners"],
+  ])
+    Object.defineProperty(made.prototype, name, {
+      get: () => "taken",
+      set: value => stored.push(`${made.name}.${name}:${typeof value}`),
+      configurable: true,
+    });
 }
 module.exports = { Message, Emitter, Listener };
 globalThis.kept.push(module.exports);

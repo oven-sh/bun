@@ -1,1 +1,1 @@
-export const word = 'plain';
+export const word = "plain";

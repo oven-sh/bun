@@ -10,8 +10,19 @@ for (const name of ["./deleted.cjs", "./getter.cjs", "./untouched.cjs"]) {
     console.log(name, "caught", error.message);
   }
   const kept = globalThis.kept;
-  console.log(name, "exports" in kept, typeof kept.exports, kept.exports?.run, typeof Object.getOwnPropertyDescriptor(kept, "exports")?.get);
+  console.log(
+    name,
+    "exports" in kept,
+    typeof kept.exports,
+    kept.exports?.run,
+    typeof Object.getOwnPropertyDescriptor(kept, "exports")?.get,
+  );
   globalThis.passes = true;
-  const again = name === "./deleted.cjs" ? require("./deleted.cjs") : name === "./getter.cjs" ? require("./getter.cjs") : require("./untouched.cjs");
+  const again =
+    name === "./deleted.cjs"
+      ? require("./deleted.cjs")
+      : name === "./getter.cjs"
+        ? require("./getter.cjs")
+        : require("./untouched.cjs");
   console.log(name, again.run, globalThis.kept === kept, "exports" in kept, typeof kept.exports, kept.exports?.run);
 }

@@ -11,16 +11,16 @@ const markBay = Symbol("bay");
 const markBox = Symbol("box");
 const markFig = Symbol("fig");
 function tellByTests(cask) {
-    if (cask.mark === markOak) return "oak";
-    if (cask.mark === markElm) return "elm";
-    if (cask.mark === markAsh) return "ash";
-    if (cask.mark === markFir) return "fir";
-    if (cask.mark === markYew) return "yew";
-    if (cask.mark === markOld) return "old";
-    if (cask.mark === markBay) return "bay";
-    if (cask.mark === markBox) return "box";
-    if (cask.mark === markFig) return "fig";
-    return "none";
+  if (cask.mark === markOak) return "oak";
+  if (cask.mark === markElm) return "elm";
+  if (cask.mark === markAsh) return "ash";
+  if (cask.mark === markFir) return "fir";
+  if (cask.mark === markYew) return "yew";
+  if (cask.mark === markOld) return "old";
+  if (cask.mark === markBay) return "bay";
+  if (cask.mark === markBox) return "box";
+  if (cask.mark === markFig) return "fig";
+  return "none";
 }
 
 const sealOne = Symbol.for("cask one");
@@ -33,17 +33,25 @@ const sealRed = Symbol.for("cask red");
 const sealWax = Symbol.for("cask wax");
 const sealTin = Symbol.for("cask tin");
 function tellBySwitch(seal) {
-    switch (seal) {
-        case sealOne: return 1;
-        case sealTwo: return 2;
-        case sealSix: return 6;
-        case sealTwoAgain: return 22;
-        case sealTen: return 10;
-        case sealRed: return 100;
-        case sealWax: return 200;
-        case sealTin: return 300;
-    }
-    return -1;
+  switch (seal) {
+    case sealOne:
+      return 1;
+    case sealTwo:
+      return 2;
+    case sealSix:
+      return 6;
+    case sealTwoAgain:
+      return 22;
+    case sealTen:
+      return 10;
+    case sealRed:
+      return 100;
+    case sealWax:
+      return 200;
+    case sealTin:
+      return 300;
+  }
+  return -1;
 }
 
 const tapA = Symbol("tap a");
@@ -56,29 +64,69 @@ const tapG = Symbol("tap g");
 const tapH = Symbol("tap h");
 const tapI = Symbol("tap i");
 function tellTap(tap) {
-    switch (tap) {
-        case tapA: return "a";
-        case tapB: return "b";
-        case tapC: return "c";
-        case tapD: return "d";
-        case tapE: return "e";
-        case tapF: return "f";
-        case tapG: return "g";
-        case tapH: return "h";
-        case tapI: return "i";
-        default: return "?";
-    }
+  switch (tap) {
+    case tapA:
+      return "a";
+    case tapB:
+      return "b";
+    case tapC:
+      return "c";
+    case tapD:
+      return "d";
+    case tapE:
+      return "e";
+    case tapF:
+      return "f";
+    case tapG:
+      return "g";
+    case tapH:
+      return "h";
+    case tapI:
+      return "i";
+    default:
+      return "?";
+  }
 }
 
-const marks = [markOak, markElm, markAsh, markFir, markYew, markOld, markBay, markBox, markFig, null, "elm", chalk[1], undefined];
-const seals = [sealOne, sealTwo, sealSix, sealTwoAgain, sealTen, sealRed, sealWax, sealTin, Symbol.for("cask red"), chalk[4], 2, "cask two"];
+const marks = [
+  markOak,
+  markElm,
+  markAsh,
+  markFir,
+  markYew,
+  markOld,
+  markBay,
+  markBox,
+  markFig,
+  null,
+  "elm",
+  chalk[1],
+  undefined,
+];
+const seals = [
+  sealOne,
+  sealTwo,
+  sealSix,
+  sealTwoAgain,
+  sealTen,
+  sealRed,
+  sealWax,
+  sealTin,
+  Symbol.for("cask red"),
+  chalk[4],
+  2,
+  "cask two",
+];
 const taps = [tapA, tapB, tapC, tapD, tapE, tapF, tapG, tapH, tapI, markOak, sealTwo, chalk[0], 0];
 for (let turn = 0; turn < 40; turn++) {
-    const told = [marks.map(mark => tellByTests({ turn, mark })).join(" "), seals.map(tellBySwitch).join(" "), taps.map(tellTap).join(" ")];
-    if (turn < 2 || turn > 37)
-        console.log(turn, told.join(" | "));
+  const told = [
+    marks.map(mark => tellByTests({ turn, mark })).join(" "),
+    seals.map(tellBySwitch).join(" "),
+    taps.map(tellTap).join(" "),
+  ];
+  if (turn < 2 || turn > 37) console.log(turn, told.join(" | "));
 }
 let sum = 0;
 for (let turn = 0; turn < 2000; turn++)
-    sum += tellBySwitch(seals[turn % seals.length]) + tellTap(taps[turn % taps.length]).length;
+  sum += tellBySwitch(seals[turn % seals.length]) + tellTap(taps[turn % taps.length]).length;
 console.log(sum);

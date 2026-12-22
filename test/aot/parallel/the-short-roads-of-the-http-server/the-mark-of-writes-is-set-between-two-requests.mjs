@@ -14,7 +14,7 @@ server.listen(0, "127.0.0.1", () => {
   const asks = ["/first", "/second", "/third", "/fourth"];
   const ask = () => client.write(`GET ${asks.shift()} HTTP/1.1\r\nHost: a\r\n\r\n`);
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     if (!String(bytes).endsWith("ok")) return;
     if (asks.length === 2) connection._writableState.highWaterMark = 2;
     if (asks.length === 1) connection._writableState.highWaterMark = 3;

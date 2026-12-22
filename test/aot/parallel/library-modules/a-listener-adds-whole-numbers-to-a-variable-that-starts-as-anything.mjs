@@ -21,7 +21,26 @@ function show(label, turns) {
   console.log(label, turns, told, typeof heard, Object.is(heard, -0) ? "-0" : String(heard));
 }
 
-const starts = [0, 1, -0, 0.5, -7.25, 2 ** 31 - 20, -(2 ** 31) - 3, 2 ** 32, 2 ** 53 - 60, 2 ** 53 - 1, 2 ** 53, 2 ** 53 + 2, -(2 ** 53) - 2, 2 ** 60, 1e300, NaN, Infinity, -Infinity];
+const starts = [
+  0,
+  1,
+  -0,
+  0.5,
+  -7.25,
+  2 ** 31 - 20,
+  -(2 ** 31) - 3,
+  2 ** 32,
+  2 ** 53 - 60,
+  2 ** 53 - 1,
+  2 ** 53,
+  2 ** 53 + 2,
+  -(2 ** 53) - 2,
+  2 ** 60,
+  1e300,
+  NaN,
+  Infinity,
+  -Infinity,
+];
 for (const start of starts) {
   for (const turns of [0, 1, 2, 7, 8, 9, 16, 17, 100]) {
     heard = start;

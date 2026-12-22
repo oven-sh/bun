@@ -7,6 +7,6 @@ class Step extends Promise {
     this.bump = () => (seen = (seen + 1) | 0);
   }
 }
-const first = new Step((resolve) => resolve(5));
-const second = first.then((x) => x + 1);
+const first = new Step(resolve => resolve(5));
+const second = first.then(x => x + 1);
 console.log(first.bump(), first.bump(), second.bump(), await second);

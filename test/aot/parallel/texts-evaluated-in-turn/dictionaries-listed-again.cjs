@@ -1,6 +1,18 @@
 // Dictionaries of text made at run time that loops list again and again: unchanged, changed between the listings and under way, listed in nested loops, read and stored to by name, by key and by compiled code in between.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-const program = { collect: () => globalThis.Bun?.gc?.(true), read: o => o.k5 + "," + o.a, byKey: (o, k) => o[k], store: (o, k, v) => { o[k] = v; }, list: o => { let s = ""; for (const k in o) s += k + o[k]; return s; } };
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  read: o => o.k5 + "," + o.a,
+  byKey: (o, k) => o[k],
+  store: (o, k, v) => {
+    o[k] = v;
+  },
+  list: o => {
+    let s = "";
+    for (const k in o) s += k + o[k];
+    return s;
+  },
+};
 const text = `
 const lines = [], fill = (o, n) => { for (let i = 0; i < n; i++) o["k" + i] = i; return o; }, thin = (o, n) => { for (const k of Object.keys(o).slice(n)) delete o[k]; return o; }; let h = 5381; const note = s => { for (let i = 0; i < s.length; i++) h = h * 33 + s.charCodeAt(i) | 0; return s.length + ":" + h; };
 const makers = { named: () => Object.defineProperty({ a: 1, b: "two", k5: 5 }, "__id", { value: 7, writable: true, configurable: true }), namedMany: () => Object.defineProperty(fill({ a: 0 }, 30), "__id", { value: 8, configurable: true }), thinned: () => thin(fill({ a: 1 }, 160), 9), filled: () => fill({ a: 1 }, 170), heir: () => Object.assign(Object.defineProperty(Object.create({ up: 1, a: "above" }), "__id", { value: 1, configurable: true }), { a: 2, k5: 3 }), bare: () => thin(fill(Object.create(null), 150), 12), accessor: () => Object.defineProperty(Object.defineProperty({ a: 1, k5: 2 }, "__id", { value: 1, configurable: true }), "got", { get() { return this.a + "got"; }, enumerable: true, configurable: true }), elements: () => Object.assign(Object.defineProperty({ a: 1 }, "__id", { value: 1, configurable: true }), { 3: "three", 1: "one" }) };

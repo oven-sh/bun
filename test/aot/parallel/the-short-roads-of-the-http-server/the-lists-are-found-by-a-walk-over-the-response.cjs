@@ -10,7 +10,7 @@ const ways = {
 };
 const lists = [];
 const server = http.createServer((req, res) => {
-  const key = Reflect.ownKeys(res).find((name) => typeof name === "symbol" && name.description === "pendingCallbacks");
+  const key = Reflect.ownKeys(res).find(name => typeof name === "symbol" && name.description === "pendingCallbacks");
   const list = ways[req.url](res, key);
   lists.push(list);
   list.push(() => console.log("called for", req.url));

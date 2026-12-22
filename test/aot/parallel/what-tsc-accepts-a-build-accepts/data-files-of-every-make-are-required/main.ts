@@ -18,7 +18,13 @@ const tags: number = records.reduce((count, record) => count + record.tags.lengt
 const last: number = deep.deep.deeper.list[1];
 const text: string = deep.length;
 console.log("SAID", five, one, none, flag, three, names.join(), tags, last, text, deep.then);
-console.log("SAID", Object.keys(emptyRecord).length, emptyList.length, Object.keys(namedDefault).join(), again === records);
+console.log(
+  "SAID",
+  Object.keys(emptyRecord).length,
+  emptyList.length,
+  Object.keys(namedDefault).join(),
+  again === records,
+);
 records.push({ name: "c", tags: ["y", "z"] });
 lists[0].length = 0;
 console.log("SAID", again.length, again[2].tags.join(), JSON.stringify(lists));

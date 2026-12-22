@@ -11,8 +11,29 @@ function visit(moves) {
     if (!order.has(key)) order.set(key, order.size);
   }
   const twice = Object.keys(seen).filter(key => seen[key] > 1);
-  return [...order].map(entry => entry.join("#")).join(" ") + " " + twice.join(";") + " " + String({}) + (order.get(at) ?? "none");
+  return (
+    [...order].map(entry => entry.join("#")).join(" ") +
+    " " +
+    twice.join(";") +
+    " " +
+    String({}) +
+    (order.get(at) ?? "none")
+  );
 }
-console.log(visit([[1, 0], [0, 1], [-1, 0], [1, 0]]));
-console.log(visit([[5, 5], [-5, -5], [5, 5], [0, 0]]));
+console.log(
+  visit([
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [1, 0],
+  ]),
+);
+console.log(
+  visit([
+    [5, 5],
+    [-5, -5],
+    [5, 5],
+    [0, 0],
+  ]),
+);
 console.log(visit([[0, 0]]));

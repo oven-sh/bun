@@ -22,11 +22,17 @@ function atTheLowEnd(kind: number): boolean {
 }
 function threePlaces(kind: number): string {
   switch (kind) {
-    case 1: case 5: case 9: case 13:
+    case 1:
+    case 5:
+    case 9:
+    case 13:
       return "odd";
-    case 2: case 6: case 10:
+    case 2:
+    case 6:
+    case 10:
       return "even";
-    case 3: case 33:
+    case 3:
+    case 33:
       return "third";
     default:
       return "none";
@@ -34,9 +40,11 @@ function threePlaces(kind: number): string {
 }
 function fourPlaces(kind: number): string {
   switch (kind) {
-    case 1: case 5:
+    case 1:
+    case 5:
       return "a";
-    case 2: case 6:
+    case 2:
+    case 6:
       return "b";
     case 3:
       return "c";
@@ -57,8 +65,33 @@ function ofAnything(kind: unknown): boolean {
 }
 const numbers: number[] = [];
 for (let i = -70; i <= 330; i++) numbers.push(i);
-numbers.push(-0, 0.5, 243.5, 246.0000001, NaN, Infinity, -Infinity, 4294967296 + 243, 4294967296 + 10, -4294967296 + 1, 2147483647, 2147483646, 2147483645, 2147483640, 2147483600, 2147483599, 2147483648,
-  -2147483648, -2147483647, -2147483646, -2147483640, -2147483600, -2147483649, 9007199254740991, 1e300);
+numbers.push(
+  -0,
+  0.5,
+  243.5,
+  246.0000001,
+  NaN,
+  Infinity,
+  -Infinity,
+  4294967296 + 243,
+  4294967296 + 10,
+  -4294967296 + 1,
+  2147483647,
+  2147483646,
+  2147483645,
+  2147483640,
+  2147483600,
+  2147483599,
+  2147483648,
+  -2147483648,
+  -2147483647,
+  -2147483646,
+  -2147483640,
+  -2147483600,
+  -2147483649,
+  9007199254740991,
+  1e300,
+);
 const lines: string[] = [];
 for (const predicate of [withoutGap, withGaps, exactly64Wide, wider, aroundZero, atTheEnds, atTheLowEnd]) {
   const passing: number[] = [];
@@ -67,12 +100,34 @@ for (const predicate of [withoutGap, withGaps, exactly64Wide, wider, aroundZero,
 }
 for (const classify of [threePlaces, fourPlaces]) {
   let text = "";
-  for (const n of numbers) { const place = classify(n); if (place !== "none") text += " " + n + "=" + place; }
+  for (const n of numbers) {
+    const place = classify(n);
+    if (place !== "none") text += " " + n + "=" + place;
+  }
   lines.push(classify.name + ":" + text);
 }
 let kept = "";
 for (let i = 5; i < 14; i++) kept += " " + String(leftValueIsKept(i, i % 2 ? "" : "t")) + "|" + joinedByAnd(i, i % 3);
 lines.push("kept:" + kept);
-const odd: unknown[] = [20, 21.0, "20", 25n, null, undefined, true, { valueOf() { return 22; } }, [30], 30, 22, -0, 26, new Number(25)];
+const odd: unknown[] = [
+  20,
+  21.0,
+  "20",
+  25n,
+  null,
+  undefined,
+  true,
+  {
+    valueOf() {
+      return 22;
+    },
+  },
+  [30],
+  30,
+  22,
+  -0,
+  26,
+  new Number(25),
+];
 lines.push("anything: " + odd.map(ofAnything).join(" "));
 console.log(lines.join("\n"));

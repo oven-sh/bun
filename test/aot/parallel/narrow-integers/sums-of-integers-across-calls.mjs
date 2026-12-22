@@ -84,7 +84,13 @@ function without(n, table) {
   return sum;
 }
 for (const table of [small, large, none]) {
-  console.log(told(nested(table)), told(taken(table)), told(fromMinusZero(table)), left(table, 100).join(), left(table, 1e12).join());
+  console.log(
+    told(nested(table)),
+    told(taken(table)),
+    told(fromMinusZero(table)),
+    left(table, 100).join(),
+    left(table, 1e12).join(),
+  );
   console.log(thrown(table), stored(table), told(beyond(table)), told(without(100000, table)));
 }
 console.log(kept.map(told).join());

@@ -1,5 +1,9 @@
-const keys: string[] = JSON.parse("[\"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovA\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovB\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovC\"]");
-const texts: string[] = JSON.parse("[\"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovA\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovB\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovC\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovc\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovZ\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovAx\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahov\", \"dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahov?\"]");
+const keys: string[] = JSON.parse(
+  '["dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovA", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovB", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovC"]',
+);
+const texts: string[] = JSON.parse(
+  '["dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovA", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovB", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovC", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovc", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovZ", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovAx", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahov", "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahov?"]',
+);
 function kindsOf(text: string): unknown[] {
   const half = text.length >> 1;
   return [
@@ -12,16 +16,26 @@ function kindsOf(text: string): unknown[] {
     Buffer.from(text.slice(0, half), "utf16le").toString("utf16le") + text.slice(half),
   ];
 }
-function headOf(text: string, length: number): string { const head = text.slice(0, length); const half = head.length >> 1; return head.slice(0, half) + head.slice(half); }
+function headOf(text: string, length: number): string {
+  const head = text.slice(0, length);
+  const half = head.length >> 1;
+  return head.slice(0, half) + head.slice(half);
+}
 function classify(subject: unknown, depth: number): number {
   if (depth > 0) return classify(subject, depth - 1);
   switch (subject) {
-    case "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovA": return 1;
-    case "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovB": return 2;
-    case "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovC": return 3;
-    case "host": return 4;
-    case "content-length": return 5;
-    default: return 0;
+    case "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovA":
+      return 1;
+    case "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovB":
+      return 2;
+    case "dkryfmtahovcjqxelszgnubipwdkryfmtahovcjqxelszgnubipwdkryfmtahovC":
+      return 3;
+    case "host":
+      return 4;
+    case "content-length":
+      return 5;
+    default:
+      return 0;
   }
 }
 const answers: number[] = [];

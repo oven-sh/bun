@@ -38,4 +38,11 @@ for (let shifts = 2; shifts < 7; shifts++) {
   deal(30, shifts, Hidden.mark);
   Bun.gc(true);
 }
-console.log(sum, kept.length, Object.keys(kept[3]).slice(-2).join(), kept.map(a => a[40] + a[0]).join(), kept.map(Hidden.has).join(""), kept.map(Hidden.has).join(""));
+console.log(
+  sum,
+  kept.length,
+  Object.keys(kept[3]).slice(-2).join(),
+  kept.map(a => a[40] + a[0]).join(),
+  kept.map(Hidden.has).join(""),
+  kept.map(Hidden.has).join(""),
+);

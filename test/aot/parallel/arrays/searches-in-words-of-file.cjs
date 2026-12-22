@@ -2,7 +2,26 @@
 "use strict";
 
 // Lists of words that a file keeps in constants are searched in loops. Some are changed in between, by every road that changes a list.
-const KEYWORDS = ["if", "if", "else", "function", "return", "while", "typeof", "instanceof", "switch", "case", "default", "break", "new", "delete", "in", "var", "this", "if"];
+const KEYWORDS = [
+  "if",
+  "if",
+  "else",
+  "function",
+  "return",
+  "while",
+  "typeof",
+  "instanceof",
+  "switch",
+  "case",
+  "default",
+  "break",
+  "new",
+  "delete",
+  "in",
+  "var",
+  "this",
+  "if",
+];
 const SHORT = ["a", "b"];
 const GROWN = ["if", "else", "x"];
 const CUT = ["if", "else", "in", "x", "y"];
@@ -24,7 +43,19 @@ for (let at = 0, i = 0; i < 12; i++) {
   texts.push(source.slice(at, end), source.slice(at, end).trim());
   at = end;
 }
-texts.push("", undefined, null, 0, NaN, "in" + "stance" + (process.argv.length > 90 ? "" : "of"), new String("if"), Symbol.iterator, 3n, ["if"], "é");
+texts.push(
+  "",
+  undefined,
+  null,
+  0,
+  NaN,
+  "in" + "stance" + (process.argv.length > 90 ? "" : "of"),
+  new String("if"),
+  Symbol.iterator,
+  3n,
+  ["if"],
+  "é",
+);
 
 function count(list) {
   let found = 0;
@@ -39,7 +70,24 @@ function search() {
   const row = [];
   for (let i = 0; i < texts.length; i++) {
     const text = texts[i];
-    row.push(KEYWORDS.includes(text) ? 1 : 0, KEYWORDS.indexOf(text), SHORT.includes(text), GROWN.includes(text), GROWN.indexOf(text), CUT.indexOf(text), SET_AT.includes(text), SORTED.indexOf(text), FROZEN.includes(text), OWNED.includes(text), HEIR.includes(text), HOLED.includes(text), HOLED.indexOf(text), FILLED.includes(text), PASSED.indexOf(text), ALIASED.includes(text));
+    row.push(
+      KEYWORDS.includes(text) ? 1 : 0,
+      KEYWORDS.indexOf(text),
+      SHORT.includes(text),
+      GROWN.includes(text),
+      GROWN.indexOf(text),
+      CUT.indexOf(text),
+      SET_AT.includes(text),
+      SORTED.indexOf(text),
+      FROZEN.includes(text),
+      OWNED.includes(text),
+      HEIR.includes(text),
+      HOLED.includes(text),
+      HOLED.indexOf(text),
+      FILLED.includes(text),
+      PASSED.indexOf(text),
+      ALIASED.includes(text),
+    );
   }
   return row.join("").replaceAll("true", "t").replaceAll("false", "f");
 }
@@ -48,7 +96,7 @@ GROWN.push("in");
 CUT.length = 2;
 SET_AT[1] = "z";
 SORTED.sort();
-OWNED.includes = (text) => text === "own";
+OWNED.includes = text => text === "own";
 Object.setPrototypeOf(HEIR, { includes: () => "heir" });
 delete HOLED[1];
 FILLED.fill("y", 1, 3);

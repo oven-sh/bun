@@ -41,6 +41,6 @@ function energy(bodies, count) {
 }
 const bodies = [];
 for (let k = 0; k < 6; k++) bodies.push(new Body(k % 3, k + 1.5));
-console.log(energy(bodies, 600), bodies.map((body) => Object.keys(body).join("")).join(" "));
-const late = [0, 1, 2, 3].map((kind) => new Late(kind));
-console.log(late.map((made) => [made.some, made.more, Object.keys(made).join("")].join("/")).join(" "));
+console.log(energy(bodies, 600), bodies.map(body => Object.keys(body).join("")).join(" "));
+const late = [0, 1, 2, 3].map(kind => new Late(kind));
+console.log(late.map(made => [made.some, made.more, Object.keys(made).join("")].join("/")).join(" "));

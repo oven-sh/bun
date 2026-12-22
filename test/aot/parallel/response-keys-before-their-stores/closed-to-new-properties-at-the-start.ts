@@ -26,7 +26,8 @@ async function exchanges(count: number, handler: Handler, options: http.ServerOp
   await new Promise<void>(resolve => server.close(() => resolve()));
   console.log(lines.join("\n"));
 }
-const described = (keys: (string | symbol)[]) => keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
+const described = (keys: (string | symbol)[]) =>
+  keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
 function stages(res: http.ServerResponse, look: (stage: string) => void) {
   look("start");
   res.setHeader("x-a", "1");

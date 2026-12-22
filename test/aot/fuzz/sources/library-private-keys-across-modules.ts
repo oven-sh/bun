@@ -1,10 +1,5 @@
 // A list of programs from ../generators/library-private-keys-across-modules.ts, which describes them.
-import {
-  modulesBeside,
-  programAbout,
-  subjects,
-  type Subject,
-} from "../generators/library-private-keys-across-modules";
+import { modulesBeside, programAbout, subjects, type Subject } from "../generators/library-private-keys-across-modules";
 import { family, type Member } from "../family";
 
 const external = "a-package-that-no-program-imports";

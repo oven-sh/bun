@@ -4,15 +4,6 @@ function find(list, wanted) {
   do {
     if (list[i] === wanted) break;
   } while (--i >= 0);
-  return (
-    JSON.stringify(i) +
-    " " +
-    new Date(i).getTime() +
-    " " +
-    (String(i) === "-1" ? "none" : "some")
-  );
+  return JSON.stringify(i) + " " + new Date(i).getTime() + " " + (String(i) === "-1" ? "none" : "some");
 }
-console.log(
-  find(JSON.parse("[28,56,25]"), 30),
-  find(JSON.parse("[28,56,25]"), 25),
-);
+console.log(find(JSON.parse("[28,56,25]"), 30), find(JSON.parse("[28,56,25]"), 25));

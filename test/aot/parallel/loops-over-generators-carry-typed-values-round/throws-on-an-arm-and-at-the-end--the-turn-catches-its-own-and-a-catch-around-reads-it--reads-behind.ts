@@ -2,11 +2,23 @@ let tally = 0;
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
 }
 const most = Number(process.argv.length < 99 ? 100 : 0);
-function check(n: number): void { if (n > most) throw new RangeError("over"); }
-function* pick(flag: boolean, n: number): Generator<number> { yield 1; if (flag) { check(n); yield 2; } check(n - 30); }
+function check(n: number): void {
+  if (n > most) throw new RangeError("over");
+}
+function* pick(flag: boolean, n: number): Generator<number> {
+  yield 1;
+  if (flag) {
+    check(n);
+    yield 2;
+  }
+  check(n - 30);
+}
 function drive(list: Item[], at: number, times: number, flag: boolean, n: number): number {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -15,7 +27,18 @@ function drive(list: Item[], at: number, times: number, flag: boolean, n: number
   const first = item.weight;
   if (first > 90) return -2;
   let sum = work;
-  try { for (const x of pick(flag, n)) { try { for (let i = 0; i < times; i++) sum = (sum + item.weight) | 0; check(n + x * 10); } catch { sum = (sum + item.weight * 3) | 0; } } } catch { sum = (sum + item.weight * 100) | 0; }
+  try {
+    for (const x of pick(flag, n)) {
+      try {
+        for (let i = 0; i < times; i++) sum = (sum + item.weight) | 0;
+        check(n + x * 10);
+      } catch {
+        sum = (sum + item.weight * 3) | 0;
+      }
+    }
+  } catch {
+    sum = (sum + item.weight * 100) | 0;
+  }
   sum = (sum + item.weight) | 0;
   return sum;
 }
@@ -23,6 +46,7 @@ const items: Item[] = [new Item(false, 2), JSON.parse('{"skip":false,"weight":3}
 let last = "";
 for (let round = 0; round < 300; round++) {
   last = "";
-  for (const flag of [false, true]) for (let at = 0; at < 3; at++) for (const n of [50, 75, 95, 125]) last += drive(items, at, 3, flag, n) + " ";
+  for (const flag of [false, true])
+    for (let at = 0; at < 3; at++) for (const n of [50, 75, 95, 125]) last += drive(items, at, 3, flag, n) + " ";
 }
 console.log(last + tally);

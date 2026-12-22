@@ -131,9 +131,7 @@ for (const name of kept().filter(name => !quiet.test(name))) {
   const stem = name.replace(/\/\d+$/, "");
   // run-alone.ts reports the whole command. The entry point and --outfile at its end are not flags of the test.
   const command = (report[1] ?? "").replace(/ \.\/\S+(?: --outfile \S+)?$/, "");
-  const flags = (/ --aot (.*)$/.exec(command)?.[1] ?? "")
-    .split(" ")
-    .filter(flag => flag && flag !== "--aot-threads=1");
+  const flags = (/ --aot (.*)$/.exec(command)?.[1] ?? "").split(" ").filter(flag => flag && flag !== "--aot-threads=1");
   const text = file ? readFileSync(join(folder, file), "latin1") : "";
   if (file && text) {
     // Behind a line "// @filename: ./<path>" stands a further file of the program.

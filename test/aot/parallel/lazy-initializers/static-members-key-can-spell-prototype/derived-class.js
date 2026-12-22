@@ -3,7 +3,12 @@ class Base {}
 function filler() {
   return { a: 1 };
 }
-const held = [class extends Base { static [key]() {} }, filler()];
+const held = [
+  class extends Base {
+    static [key]() {}
+  },
+  filler(),
+];
 function read() {
   return held;
 }

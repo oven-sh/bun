@@ -1,9 +1,14 @@
 // Either arm gives a new object its late fields in an order of its own: the keys come in the order of the stores.
-function Bead(number, color) { this.number = number; this.color = color; }
+function Bead(number, color) {
+  this.number = number;
+  this.color = color;
+}
 Bead.prototype.over = null;
 Bead.prototype.under = null;
 const kinds = { Bead };
-function Chain() { this.top = null; }
+function Chain() {
+  this.top = null;
+}
 Chain.prototype.hang = function (number) {
   const bead = new kinds.Bead(number, null);
   if (number % 3 === 1) {
@@ -16,7 +21,11 @@ Chain.prototype.hang = function (number) {
   if (number % 5 === 0) bead.over = undefined;
   return (this.top = bead);
 };
-class Cell { constructor(name) { this.name = name; } }
+class Cell {
+  constructor(name) {
+    this.name = name;
+  }
+}
 function fill(i) {
   const cell = new Cell("c" + i);
   if (i % 3 === 0) cell.up = i;
@@ -32,10 +41,20 @@ function fill(i) {
 }
 function other(i) {
   const made = i & 4 ? new kinds.Bead(i, i) : new Cell(i);
-  if (i & 1) { made.first = 1; made.second = 2; } else { made.second = 3; made.first = 4; }
+  if (i & 1) {
+    made.first = 1;
+    made.second = 2;
+  } else {
+    made.second = 3;
+    made.first = 4;
+  }
   return made;
 }
-const keys = object => { let names = Object.keys(object).join(); for (const name in object) names += " " + name; return names; };
+const keys = object => {
+  let names = Object.keys(object).join();
+  for (const name in object) names += " " + name;
+  return names;
+};
 function run(from, to) {
   const chain = new Chain();
   const seen = new Map();
@@ -45,21 +64,39 @@ function run(from, to) {
     count("cell", fill(i));
     count("other", other(i));
   }
-  console.log([...seen].map(([kind, n]) => kind + " x" + n).sort().join("\n"));
+  console.log(
+    [...seen]
+      .map(([kind, n]) => kind + " x" + n)
+      .sort()
+      .join("\n"),
+  );
   let depth = 0;
   for (let bead = chain.top; bead && depth < 100; bead = bead.over) depth++;
   console.log(depth, JSON.stringify(fill(6)), JSON.stringify(fill(21)));
 }
 run(1, 60);
-function Short(number) { this.under = number; this.number = number; }
+function Short(number) {
+  this.under = number;
+  this.number = number;
+}
 kinds.Bead = Short;
 run(1, 60);
-kinds.Bead = function (number) { return Object.freeze({ number }); };
+kinds.Bead = function (number) {
+  return Object.freeze({ number });
+};
 try {
   run(1, 60);
 } catch (error) {
   console.log(error.constructor.name);
 }
 kinds.Bead = Bead;
-Object.defineProperty(Bead.prototype, "over", { set(value) { this.seen = typeof value; }, get() { return null; }, configurable: true });
+Object.defineProperty(Bead.prototype, "over", {
+  set(value) {
+    this.seen = typeof value;
+  },
+  get() {
+    return null;
+  },
+  configurable: true,
+});
 run(1, 60);

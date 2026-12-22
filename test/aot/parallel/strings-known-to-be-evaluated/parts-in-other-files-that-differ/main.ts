@@ -20,5 +20,10 @@ try {
   const FIXED = "return 'shadowed';";
   console.log(new Function(FIXED)());
 }
-console.log((function (FIXED: string) { return new Function(FIXED)(); })("return 'passed';"));
-for (const { text } of [{ text: FIXED }, { text: CHANGING }]) console.log(new Function(text).toString().length > 0, new Function(text)());
+console.log(
+  (function (FIXED: string) {
+    return new Function(FIXED)();
+  })("return 'passed';"),
+);
+for (const { text } of [{ text: FIXED }, { text: CHANGING }])
+  console.log(new Function(text).toString().length > 0, new Function(text)());

@@ -1,13 +1,27 @@
 // A direct eval stores into the names of the file. Code that was compiled for the names as they are written is left from then on.
-var run = function (source) { return eval(source); };
-function A(n) { this.n = n; }
-A.prototype.get = function () { return "a" + this.n; };
-function B(n) { this.n = -n; }
-B.prototype.get = function () { return "b" + this.n; };
+var run = function (source) {
+  return eval(source);
+};
+function A(n) {
+  this.n = n;
+}
+A.prototype.get = function () {
+  return "a" + this.n;
+};
+function B(n) {
+  this.n = -n;
+}
+B.prototype.get = function () {
+  return "b" + this.n;
+};
 var C = A;
 var step = 1;
-var helper = function (x) { return x + step; };
-function make(n) { return new C(n); }
+var helper = function (x) {
+  return x + step;
+};
+function make(n) {
+  return new C(n);
+}
 function loop(n) {
   var out = [];
   for (var i = 0; i < n; i++) {

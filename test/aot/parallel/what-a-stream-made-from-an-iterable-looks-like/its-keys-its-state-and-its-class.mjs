@@ -7,12 +7,57 @@ function describe(title, stream) {
   const state = stream._readableState;
   console.log("==", title);
   console.log("  keys", Reflect.ownKeys(stream).map(name).join());
-  console.log("  events", Reflect.ownKeys(stream._events).map(name).join(), stream._eventsCount, stream.eventNames().map(name).join());
+  console.log(
+    "  events",
+    Reflect.ownKeys(stream._events).map(name).join(),
+    stream._eventsCount,
+    stream.eventNames().map(name).join(),
+  );
   console.log("  state keys", Reflect.ownKeys(state).map(name).join());
-  console.log("  state", state.objectMode, state.highWaterMark, state.length, state.flowing, state.ended, state.sync, state.needReadable, state.autoDestroy, state.emitClose, state.defaultEncoding, state.encoding, state.constructed, JSON.stringify(state.buffer), JSON.stringify(state.pipes), state.awaitDrainWriters);
-  console.log("  class", Object.getPrototypeOf(stream) === Readable.prototype, stream instanceof Readable, stream instanceof Duplex, stream.constructor.name, state instanceof Readable.ReadableState);
-  console.log("  asked", stream.readableObjectMode, stream.readableHighWaterMark, stream.readableFlowing, stream.readable, stream.destroyed, stream.closed, stream.getMaxListeners());
-  console.log("  methods", typeof stream._read, Object.hasOwn(stream, "_read"), typeof stream._destroy, Object.hasOwn(stream, "_destroy"), stream._construct);
+  console.log(
+    "  state",
+    state.objectMode,
+    state.highWaterMark,
+    state.length,
+    state.flowing,
+    state.ended,
+    state.sync,
+    state.needReadable,
+    state.autoDestroy,
+    state.emitClose,
+    state.defaultEncoding,
+    state.encoding,
+    state.constructed,
+    JSON.stringify(state.buffer),
+    JSON.stringify(state.pipes),
+    state.awaitDrainWriters,
+  );
+  console.log(
+    "  class",
+    Object.getPrototypeOf(stream) === Readable.prototype,
+    stream instanceof Readable,
+    stream instanceof Duplex,
+    stream.constructor.name,
+    state instanceof Readable.ReadableState,
+  );
+  console.log(
+    "  asked",
+    stream.readableObjectMode,
+    stream.readableHighWaterMark,
+    stream.readableFlowing,
+    stream.readable,
+    stream.destroyed,
+    stream.closed,
+    stream.getMaxListeners(),
+  );
+  console.log(
+    "  methods",
+    typeof stream._read,
+    Object.hasOwn(stream, "_read"),
+    typeof stream._destroy,
+    Object.hasOwn(stream, "_destroy"),
+    stream._construct,
+  );
   stream.destroy();
 }
 async function* steps() {
@@ -65,5 +110,10 @@ delete Readable.prototype._construct;
 
 const before = Readable.from(steps());
 const after = Readable.from(steps());
-console.log("== two of them share nothing", before._events !== after._events, before._readableState !== after._readableState, before._readableState.buffer !== after._readableState.buffer);
+console.log(
+  "== two of them share nothing",
+  before._events !== after._events,
+  before._readableState !== after._readableState,
+  before._readableState.buffer !== after._readableState.buffer,
+);
 console.log("  ", await before.toArray(), await after.toArray());

@@ -9,5 +9,12 @@ for (const text of ["process.finalization", "process.allowedNodeEnvironmentFlags
   } catch (error) {
     message = String(error.message);
   }
-  console.log(text, message.includes("was not compiled") ? "the printer threw the sentence" : message.includes("held") ? "printed" : message.slice(0, 200));
+  console.log(
+    text,
+    message.includes("was not compiled")
+      ? "the printer threw the sentence"
+      : message.includes("held")
+        ? "printed"
+        : message.slice(0, 200),
+  );
 }

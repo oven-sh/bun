@@ -13,9 +13,27 @@ const settle = i => value => {
   return value;
 };
 const kinds = [
-  i => Promise.resolve(i).then(() => { queue(i); return Promise.resolve(i); }).then(settle(i)),
-  i => Promise.resolve(i).then(() => { queue(i); return ended(i); }).then(settle(i)),
-  i => Promise.resolve(i).then(() => { queue(i); return Promise.resolve(); }).then(settle(i)),
+  i =>
+    Promise.resolve(i)
+      .then(() => {
+        queue(i);
+        return Promise.resolve(i);
+      })
+      .then(settle(i)),
+  i =>
+    Promise.resolve(i)
+      .then(() => {
+        queue(i);
+        return ended(i);
+      })
+      .then(settle(i)),
+  i =>
+    Promise.resolve(i)
+      .then(() => {
+        queue(i);
+        return Promise.resolve();
+      })
+      .then(settle(i)),
 ];
 
 let size = 5;

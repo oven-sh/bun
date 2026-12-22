@@ -6,7 +6,10 @@ function make(kind) {
   shared.value = { kind, seen: 0 };
   Object.defineProperty(made, "inner", shared);
   shared.value = undefined;
-  made.inner.run = payload => { made.inner.seen++; return payload.value + 1; };
+  made.inner.run = payload => {
+    made.inner.seen++;
+    return payload.value + 1;
+  };
   return made;
 }
 const one = make("first");

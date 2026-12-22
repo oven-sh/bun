@@ -19,10 +19,10 @@ let requestHeaders = {};
 server.on("upgrade", (request, socket, head) => {
   // Store the headers
   requestHeaders = request.headers;
-  
+
   const key = request.headers["sec-websocket-key"];
   const accept = generateAccept(key);
-  
+
   // Build response headers
   let responseHeaders = [
     "HTTP/1.1 101 Switching Protocols",
@@ -30,29 +30,29 @@ server.on("upgrade", (request, socket, head) => {
     "Connection: Upgrade",
     `Sec-WebSocket-Accept: ${accept}`,
   ];
-  
+
   // Echo back the protocol if provided
   if (request.headers["sec-websocket-protocol"]) {
     // Just echo back the first protocol
     const protocols = request.headers["sec-websocket-protocol"].split(",")[0].trim();
     responseHeaders.push(`Sec-WebSocket-Protocol: ${protocols}`);
   }
-  
+
   responseHeaders.push("", ""); // Empty line to end headers
-  
+
   socket.write(responseHeaders.join("\r\n"));
-  
+
   connectedSocket = socket;
-  
+
   // Send headers as first message (simple text frame)
   const message = JSON.stringify({
     type: "headers",
     headers: requestHeaders,
   });
-  
+
   // Simple WebSocket text frame
   const messageBuffer = Buffer.from(message);
-  
+
   // Handle payload length encoding
   let frame;
   if (messageBuffer.length < 126) {
@@ -74,10 +74,10 @@ server.on("upgrade", (request, socket, head) => {
     frame.writeBigUInt64BE(BigInt(messageBuffer.length), 2);
     messageBuffer.copy(frame, 10);
   }
-  
+
   socket.write(frame);
-  
-  socket.on("data", (data) => {
+
+  socket.on("data", data => {
     // Simple echo - just bounce back any frames we receive
     // This is not a full WebSocket implementation but enough for testing
     if (data[0] === 0x88) {
@@ -85,8 +85,8 @@ server.on("upgrade", (request, socket, head) => {
       socket.end();
     }
   });
-  
-  socket.on("error", (err) => {
+
+  socket.on("error", err => {
     console.error("Socket error:", err);
   });
 });
@@ -94,7 +94,7 @@ server.on("upgrade", (request, socket, head) => {
 server.listen(port, () => {
   const { port } = server.address();
   const url = `ws://localhost:${port}`;
-  
+
   if (process.send) {
     process.send({ href: url });
   } else {

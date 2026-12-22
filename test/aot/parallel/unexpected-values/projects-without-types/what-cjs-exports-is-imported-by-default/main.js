@@ -10,12 +10,22 @@ import untouched from "./kinds/untouched.cjs";
 import { attempt } from "./show.js";
 import * as use from "./use.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 let sum = 0;
-for (let i = 0; i < 2000; i++) sum += use.size(list) + use.first(list) + use.doubled(list)[2] + use.total(list) + use.plusOne(list).length + use.text(list).length;
+for (let i = 0; i < 2000; i++)
+  sum +=
+    use.size(list) +
+    use.first(list) +
+    use.doubled(list)[2] +
+    use.total(list) +
+    use.plusOne(list).length +
+    use.text(list).length;
 console.log("sum", sum);
 
 attempt("seen size(text)", () => use.size(text));

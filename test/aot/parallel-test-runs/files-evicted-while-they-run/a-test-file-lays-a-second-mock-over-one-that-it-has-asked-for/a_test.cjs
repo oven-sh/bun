@@ -4,4 +4,7 @@ vi.doMock("./lib.cjs", () => ({ name: "do" }));
 exports.name = require("./lib.cjs").name;
 vi.doMock("./lib.cjs", () => ({ name: "do" }));
 console.log("SAID a ends", exports.run);
-if (!globalThis.isInTest) test("a", () => { console.log("SAID a runs", exports.run); });
+if (!globalThis.isInTest)
+  test("a", () => {
+    console.log("SAID a runs", exports.run);
+  });

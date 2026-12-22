@@ -2,7 +2,22 @@
 // anew each time, and Array.prototype.push() of several values onto arrays of every kind.
 const { edenGC, fullGC } = require("bun:jsc");
 const lines = [];
-globalThis.log = (...values) => void lines.push(values.map(value => (Object.is(value, -0) ? "-0" : typeof value === "bigint" ? `${value}n` : typeof value === "symbol" ? value.toString() : typeof value === "function" ? "function" : JSON.stringify(value) ?? String(value))).join(" "));
+globalThis.log = (...values) =>
+  void lines.push(
+    values
+      .map(value =>
+        Object.is(value, -0)
+          ? "-0"
+          : typeof value === "bigint"
+            ? `${value}n`
+            : typeof value === "symbol"
+              ? value.toString()
+              : typeof value === "function"
+                ? "function"
+                : (JSON.stringify(value) ?? String(value)),
+      )
+      .join(" "),
+  );
 globalThis.collect = () => void fullGC();
 globalThis.collectYoung = () => void edenGC();
 globalThis.make = text => {
@@ -18,7 +33,24 @@ const evaluate = text => {
   }
 };
 
-const words = ["", "a", "div", "span", "children", "className", "style", "0", "12", "constructor", "__proto__", "toString", "ü", "日本", "x".repeat(40), "onclick"];
+const words = [
+  "",
+  "a",
+  "div",
+  "span",
+  "children",
+  "className",
+  "style",
+  "0",
+  "12",
+  "constructor",
+  "__proto__",
+  "toString",
+  "ü",
+  "日本",
+  "x".repeat(40),
+  "onclick",
+];
 globalThis.words = words;
 for (let round = 0; round < 6; round++) {
   const cases = words.filter((_, index) => (index + round) % 3);
@@ -42,7 +74,27 @@ globalThis.old = ["old"];
 globalThis.fixed = list => Object.defineProperty(list, "length", { writable: false });
 fullGC();
 const values = ["1", "2.5", "'p'", "{}", "undefined", "null", "NaN", "10n", "-0", "true", "Symbol.iterator", "'q'"];
-for (const list of ["[]", "[1]", "[1.5]", "['a']", "['a', , 'b']", "[,]", "new Array(8)", "new Sub()", "old", "fixed(['f'])", "Object.freeze(['x'])", "Object.preventExtensions(['p'])", "'a b c'.split(' ')", "[['a'], ['b']].flat()", "JSON.parse('[1,\"2\"]')", "{ length: 1, 0: 'o' }", "'text'", "null", "(function () { return arguments; })('g')"])
+for (const list of [
+  "[]",
+  "[1]",
+  "[1.5]",
+  "['a']",
+  "['a', , 'b']",
+  "[,]",
+  "new Array(8)",
+  "new Sub()",
+  "old",
+  "fixed(['f'])",
+  "Object.freeze(['x'])",
+  "Object.preventExtensions(['p'])",
+  "'a b c'.split(' ')",
+  "[['a'], ['b']].flat()",
+  "JSON.parse('[1,\"2\"]')",
+  "{ length: 1, 0: 'o' }",
+  "'text'",
+  "null",
+  "(function () { return arguments; })('g')",
+])
   evaluate(`(function () {
     const answers = [], attempt = f => { try { answers.push(f()); } catch (error) { answers.push(error.name); } };
     const show = (list, length) => [length, list.length, ...Array.from({ length: Math.min(list.length, 30) }, (_, index) => index in list ? (Object.is(list[index], -0) ? "-0" : typeof list[index] === "object" ? "o" : String(list[index])) : "hole")].join(" ");

@@ -9,11 +9,18 @@ import "./part.cjs";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 function report(way, act) {
   let said;
-  try { said = act(); } catch (error) { said = error.code ?? error.name; }
+  try {
+    said = act();
+  } catch (error) {
+    said = error.code ?? error.name;
+  }
   console.log(way + ":", said);
 }
 report("dirname of dirname", () => createRequire(dirname(dirname(__dirname)) + "/")("./part.cjs").said);
 report("a URL two folders up", () => createRequire(new URL("../../", import.meta.url))("./part.cjs").said);
 report("a file two folders up", () => createRequire(dirname(dirname(__dirname)) + "/start.cjs")("./part.cjs").said);
-report("a URL of a file two folders up", () => createRequire(new URL("../../start.cjs", import.meta.url))("./part.cjs").said);
+report(
+  "a URL of a file two folders up",
+  () => createRequire(new URL("../../start.cjs", import.meta.url))("./part.cjs").said,
+);
 report("the own folder", () => createRequire(__dirname + "/")("./part.cjs").said);

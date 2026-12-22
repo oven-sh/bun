@@ -12,6 +12,17 @@ function byTag(items: Item[]): string {
   }
   return [...map].map(([tag, list]) => tag + ":" + list.map(item => item.id + "/" + item.score).join("+")).join(" ");
 }
-console.log(byTag([{ id: 1, tags: ["a", "b"] }, { id: 2, tags: ["a"] }]));
+console.log(
+  byTag([
+    { id: 1, tags: ["a", "b"] },
+    { id: 2, tags: ["a"] },
+  ]),
+);
 console.log(byTag([{ id: 0.5, tags: ["x", "x", "y"], score: 3 }]));
-console.log(byTag([]) + "|", byTag([{ id: 1, tags: [] }, { id: -1, tags: ["constructor"] }]));
+console.log(
+  byTag([]) + "|",
+  byTag([
+    { id: 1, tags: [] },
+    { id: -1, tags: ["constructor"] },
+  ]),
+);

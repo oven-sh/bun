@@ -4,9 +4,7 @@ export function Base(a) {
 }
 export function makeLeaf() {
   return class Leaf extends Middle {
-    constructor(a) {
-    }
+    constructor(a) {}
   };
 }
-export function Last(a) {
-}
+export function Last(a) {}

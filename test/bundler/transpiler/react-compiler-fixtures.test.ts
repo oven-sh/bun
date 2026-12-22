@@ -26,10 +26,10 @@
 //   - relaxes the slot-count check when the effective `compilationMode` differs
 //     from Bun's hardcoded `infer` default (upstream's snap default is `all`).
 
-import { describe, test, expect, beforeAll } from "bun:test";
-import { readFileSync, existsSync } from "node:fs";
-import { join, basename } from "node:path";
-import { isDebug, isASAN } from "harness";
+import { beforeAll, describe, expect, test } from "bun:test";
+import { isASAN, isDebug } from "harness";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 const FIXTURE_ROOT = join(import.meta.dir, "react-compiler-fixtures");
 // `parse_fixture_pragmas` and the lint-mode validation passes are

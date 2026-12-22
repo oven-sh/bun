@@ -1,7 +1,11 @@
 var early;
 var late;
-function peek() { return typeof early + " " + typeof late; }
-function same(x) { return x; }
+function peek() {
+  return typeof early + " " + typeof late;
+}
+function same(x) {
+  return x;
+}
 const text = same(String(process.argv.length));
 early = text;
 if (!(process.argv.length > 99)) {

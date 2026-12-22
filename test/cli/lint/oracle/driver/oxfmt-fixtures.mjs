@@ -49,7 +49,18 @@ function run(command, fixtures, test) {
   return { stdout: result.stdout, stderr: result.stderr, status: result.status, files: readAll(scratch) };
 }
 
-const listed = text => [...new Set(text.replace(/\x1b\[[0-9;]*m/g, "").split("\n").map(line => line.replace(/^\[warn\] /, "").replace(/ \(\d+ms\)$/, "")).filter(line => compared.test(line) && !line.includes(" ")))].sort().join("\n");
+const listed = text =>
+  [
+    ...new Set(
+      text
+        .replace(/\x1b\[[0-9;]*m/g, "")
+        .split("\n")
+        .map(line => line.replace(/^\[warn\] /, "").replace(/ \(\d+ms\)$/, ""))
+        .filter(line => compared.test(line) && !line.includes(" ")),
+    ),
+  ]
+    .sort()
+    .join("\n");
 
 // Every file of a directory of fixtures. A link is `{ link }`.
 function fixturesOf(root) {
@@ -92,24 +103,41 @@ for (const name of fs.readdirSync(tests).sort()) {
       gitignore: test.gitignore,
       stdin: test.stdin,
       exitCode: expected.status,
-      changed: Object.fromEntries(Object.entries(expected.files).filter(([file, text]) => before[file] !== text && !test.gitignore?.[file])),
-      listed: test.args.some(it => it === "--check" || it === "--list-different") ? listed(expected.stdout).split("\n").filter(Boolean) : undefined,
+      changed: Object.fromEntries(
+        Object.entries(expected.files).filter(([file, text]) => before[file] !== text && !test.gitignore?.[file]),
+      ),
+      listed: test.args.some(it => it === "--check" || it === "--list-different")
+        ? listed(expected.stdout).split("\n").filter(Boolean)
+        : undefined,
       stdout: test.stdin ? expected.stdout : undefined,
     });
     const problems = [];
-    if (expected.status !== actual.status) problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
+    if (expected.status !== actual.status)
+      problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
     for (const file of new Set([...Object.keys(expected.files), ...Object.keys(actual.files)])) {
-      if (expected.files[file] !== actual.files[file]) problems.push(`${file} differs\n--- expected\n${JSON.stringify(expected.files[file])}\n--- actual\n${JSON.stringify(actual.files[file])}`);
+      if (expected.files[file] !== actual.files[file])
+        problems.push(
+          `${file} differs\n--- expected\n${JSON.stringify(expected.files[file])}\n--- actual\n${JSON.stringify(actual.files[file])}`,
+        );
     }
     const looks = test.args.some(it => it === "--check" || it === "--list-different");
-    if (test.stdin ? expected.stdout !== actual.stdout : looks && listed(expected.stdout) !== listed(actual.stdout + actual.stderr)) {
-      problems.push(`what is printed differs\n--- expected\n${JSON.stringify(expected.stdout)}\n--- actual\n${JSON.stringify(actual.stdout)}`);
+    if (
+      test.stdin
+        ? expected.stdout !== actual.stdout
+        : looks && listed(expected.stdout) !== listed(actual.stdout + actual.stderr)
+    ) {
+      problems.push(
+        `what is printed differs\n--- expected\n${JSON.stringify(expected.stdout)}\n--- actual\n${JSON.stringify(actual.stdout)}`,
+      );
     }
     if (problems.length === 0) passed++;
     else {
       failed.push(title);
       console.log(`FAIL ${title}`);
-      if (show) console.log(`${problems.join("\n")}\n--- stderr of oxfmt\n${expected.stderr}\n--- stderr of bun fmt\n${actual.stderr}\n`);
+      if (show)
+        console.log(
+          `${problems.join("\n")}\n--- stderr of oxfmt\n${expected.stderr}\n--- stderr of bun fmt\n${actual.stderr}\n`,
+        );
     }
   }
 }

@@ -1,6 +1,9 @@
 type Source = { x: number; y: number };
 function byName(o: Source): [string, number][] {
-  return [["x", o.x], ["y", o.y]];
+  return [
+    ["x", o.x],
+    ["y", o.y],
+  ];
 }
 class Kit {
   off = false;
@@ -19,7 +22,8 @@ function tally(at: number, source: Source): string {
   for (const [k, v] of es) parts.push(k + "=" + v);
   return parts.join(" ") + " " + work;
 }
-let a = "", b = "";
+let a = "",
+  b = "";
 for (let round = 0; round < 300; round++) {
   a = tally(0, { x: round, y: 2 });
   b = tally(1, { x: round, y: 2 });

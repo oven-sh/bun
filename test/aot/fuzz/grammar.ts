@@ -35,7 +35,15 @@ type Field = { name: string; kind: Kind };
 type Method = { name: string; parameters: Kind[]; result: Kind };
 type Shape = { name: string; fields: Field[] };
 /** A class, or a constructor function with methods on its prototype, whose instances have the static type `type`. */
-type ClassModel = { name: string; type: string; isFunction: boolean; parent?: ClassModel; fields: Field[]; methods: Method[]; parameters: Kind[] };
+type ClassModel = {
+  name: string;
+  type: string;
+  isFunction: boolean;
+  parent?: ClassModel;
+  fields: Field[];
+  methods: Method[];
+  parameters: Kind[];
+};
 type Variable = { name: string; kind: Kind; mutable: boolean };
 type Place = { text: string; kind: Kind };
 type Context = { top: boolean; loops: number; depth: number };
@@ -50,15 +58,74 @@ const bigint: Kind = { is: "bigint" };
 const arrayOf = (element: Kind): Kind => ({ is: "array", element });
 const mixedOf = (habit: Kind): Kind => ({ is: "mixed", habit });
 
-const int32Literals = ["0", "1", "2", "3", "5", "7", "10", "31", "32", "100", "255", "65535", "(-1)", "(-7)", "1073741823", "2147483647", "(-2147483648)"];
-const doubleLiterals = ["0.5", "1.5", "(-0)", "NaN", "Infinity", "(-Infinity)", "2147483648", "4294967296", "9007199254740991", "1e21", "0.1", "1e-7", "(-2.5)"];
-const stringLiterals = ['""', '"a"', '"abc"', '"10"', '"-0"', '"1.5"', '"x,y"', '"Hello"', '"\\u{1F600}"', '"\\u00e9t\\u00e9"', '"length"', '" pad "', '"0x1f"', '"__proto__x"'];
+const int32Literals = [
+  "0",
+  "1",
+  "2",
+  "3",
+  "5",
+  "7",
+  "10",
+  "31",
+  "32",
+  "100",
+  "255",
+  "65535",
+  "(-1)",
+  "(-7)",
+  "1073741823",
+  "2147483647",
+  "(-2147483648)",
+];
+const doubleLiterals = [
+  "0.5",
+  "1.5",
+  "(-0)",
+  "NaN",
+  "Infinity",
+  "(-Infinity)",
+  "2147483648",
+  "4294967296",
+  "9007199254740991",
+  "1e21",
+  "0.1",
+  "1e-7",
+  "(-2.5)",
+];
+const stringLiterals = [
+  '""',
+  '"a"',
+  '"abc"',
+  '"10"',
+  '"-0"',
+  '"1.5"',
+  '"x,y"',
+  '"Hello"',
+  '"\\u{1F600}"',
+  '"\\u00e9t\\u00e9"',
+  '"length"',
+  '" pad "',
+  '"0x1f"',
+  '"__proto__x"',
+];
 const bigintLiterals = ["0n", "1n", "(-1n)", "7n", "4294967296n", "9007199254740993n", "(-9223372036854775808n)"];
 const fieldNames = ["x", "y", "size", "name", "label", "flag", "tag", "items", "count", "weight", "id", "note"];
 const methodNames = ["area", "step", "describe", "total", "scale", "render"];
 
 /** Values of another type for a place that has only held int32 values or strings. */
-const otherValues = ['"text"', "0.5", "NaN", "(-0)", "undefined", "null", "true", "2147483648", "{ valueOf() { return 42; } }", "[7]", '""'];
+const otherValues = [
+  '"text"',
+  "0.5",
+  "NaN",
+  "(-0)",
+  "undefined",
+  "null",
+  "true",
+  "2147483648",
+  "{ valueOf() { return 42; } }",
+  "[7]",
+  '""',
+];
 const outOfRange = ["0.5", "NaN", "(-0)", "2147483648", "(-2147483649)", "Infinity", "4294967295", "1e21"];
 
 /** What a program without the library must not contain. */
@@ -147,7 +214,11 @@ function same(a: Kind, b: Kind): boolean {
   if (a.is === "map" && b.is === "map") return same(a.key, b.key) && same(a.value, b.value);
   if (a.is === "set" && b.is === "set") return same(a.element, b.element);
   if (a.is === "function" && b.is === "function") {
-    return a.parameters.length === b.parameters.length && a.parameters.every((kind, i) => same(kind, b.parameters[i])) && same(a.result, b.result);
+    return (
+      a.parameters.length === b.parameters.length &&
+      a.parameters.every((kind, i) => same(kind, b.parameters[i])) &&
+      same(a.result, b.result)
+    );
   }
   return true;
 }
@@ -225,14 +296,24 @@ class Generator {
     this.profile = profile;
     this.direct = random.chance(0.5);
     this.sizeLimit = profile.steps ? 150 : random.pick([30, 45, 60, 75, 84]);
-    const kinds: [number, Kind][] = [[4, int32], [2, number], [3, string], [1, boolean], [3, mixedOf(int32)], [1, mixedOf(string)], [2, arrayOf(int32)], [1, bigint]];
+    const kinds: [number, Kind][] = [
+      [4, int32],
+      [2, number],
+      [3, string],
+      [1, boolean],
+      [3, mixedOf(int32)],
+      [1, mixedOf(string)],
+      [2, arrayOf(int32)],
+      [1, bigint],
+    ];
     for (const name of fieldNames) this.fieldKinds.set(name, random.weighted(kinds));
   }
 
   program(): string {
     const { steps } = this.profile;
     if (steps) {
-      for (const name of steps) this.attemptStep([...features, ...attacks, ...lastAttacks].find(step => step.name === name)!);
+      for (const name of steps)
+        this.attemptStep([...features, ...attacks, ...lastAttacks].find(step => step.name === name)!);
     } else {
       this.drawSteps();
       this.sizeLimit = 84;
@@ -248,7 +329,11 @@ class Generator {
   drawSteps(): void {
     const { random } = this;
     const top: Context = { top: true, loops: 0, depth: 2 };
-    const regular = (share: number) => this.attemptStep({ name: "", weight: 1, run: () => this.emit(...this.statements(random.between(1, 2), top)) }, share);
+    const regular = (share: number) =>
+      this.attemptStep(
+        { name: "", weight: 1, run: () => this.emit(...this.statements(random.between(1, 2), top)) },
+        share,
+      );
     if (random.chance(0.35)) {
       // A few features that bring their own disturbance, and little else.
       this.sizeLimit = Math.max(this.sizeLimit, 60);
@@ -284,7 +369,11 @@ class Generator {
       typeLines: this.#typeLines,
       lengths: [this.classes, this.shapes, this.readers].map(list => list.length),
     };
-    if (step.run(this) !== false && this.size() <= this.sizeLimit * share && this.random.allows(this.#body.slice(before.body))) {
+    if (
+      step.run(this) !== false &&
+      this.size() <= this.sizeLimit * share &&
+      this.random.allows(this.#body.slice(before.body))
+    ) {
       if (step.name) this.drawn.push(step.name);
       return true;
     }
@@ -389,7 +478,8 @@ class Generator {
 
   /** A string expression that lists `text` for every `item` of an array or another iterable. */
   listing(iterable: string, item = "item", text = `String(${item})`, isArray = true): string {
-    if (this.library && this.random.chance(0.6)) return `${isArray ? iterable : `[...${iterable}]`}.map(${item.startsWith("[") ? `(${item})` : item} => ${text}).join()`;
+    if (this.library && this.random.chance(0.6))
+      return `${isArray ? iterable : `[...${iterable}]`}.map(${item.startsWith("[") ? `(${item})` : item} => ${text}).join()`;
     return `(() => { let listed = ""; for (const ${item} of ${iterable}) listed += ${text} + ","; return listed; })()`;
   }
 
@@ -457,7 +547,12 @@ class Generator {
   helperTexts(): Record<string, Code[]> {
     const a = (type: string) => this.annotation(type);
     return {
-      mix: [`let checksum = 0;`, `function mix(value${a("number")})${a("void")} {`, [`checksum = (Math.imul(checksum, 31) + value) | 0;`], `}`],
+      mix: [
+        `let checksum = 0;`,
+        `function mix(value${a("number")})${a("void")} {`,
+        [`checksum = (Math.imul(checksum, 31) + value) | 0;`],
+        `}`,
+      ],
       log: [
         `const log${a("string[]")} = [];`,
         `function flush(label${a("string")})${a("void")} {`,
@@ -492,16 +587,24 @@ class Generator {
           `if (depth > 2) return "...";`,
           `const parts${a("string[]")} = [];`,
           `if (Array.isArray(value)) {`,
-          [`for (let i = 0; i < value.length && i < 16; i++) parts.push(i in value ? show(value[i], depth + 1) : "hole");`, `return value.length + "[" + parts.join(", ") + "]";`],
+          [
+            `for (let i = 0; i < value.length && i < 16; i++) parts.push(i in value ? show(value[i], depth + 1) : "hole");`,
+            `return value.length + "[" + parts.join(", ") + "]";`,
+          ],
           `}`,
           `if (value instanceof Map) {`,
-          [`for (const [key, item] of value) parts.push(show(key, depth + 1) + " => " + show(item, depth + 1));`, `return "Map(" + parts.join(", ") + ")";`],
+          [
+            `for (const [key, item] of value) parts.push(show(key, depth + 1) + " => " + show(item, depth + 1));`,
+            `return "Map(" + parts.join(", ") + ")";`,
+          ],
           `}`,
           `if (value instanceof Set) {`,
           [`for (const item of value) parts.push(show(item, depth + 1));`, `return "Set(" + parts.join(", ") + ")";`],
           `}`,
           `for (const key of Reflect.ownKeys(value)) {`,
-          [`parts.push((typeof key === "symbol" ? "[" + String(key.description) + "]" : key) + ": " + show(${this.cast("value")}[key], depth + 1));`],
+          [
+            `parts.push((typeof key === "symbol" ? "[" + String(key.description) + "]" : key) + ": " + show(${this.cast("value")}[key], depth + 1));`,
+          ],
           `}`,
           `return "{" + parts.join(", ") + "}";`,
         ],
@@ -524,20 +627,27 @@ class Generator {
       case "boolean":
         return expression;
       case "number":
-        return random.chance(0.5) ? expression : random.chance(0.5) && !this.direct ? this.show(expression) : `${expression} + "/" + 1 / ${expression}`;
+        return random.chance(0.5)
+          ? expression
+          : random.chance(0.5) && !this.direct
+            ? this.show(expression)
+            : `${expression} + "/" + 1 / ${expression}`;
       case "string":
         return random.chance(0.6) ? expression : `${expression}.length + ":" + ${expression}`;
       case "bigint":
         return `${expression} + "n"`;
       case "mixed":
-        return random.chance(0.5) && !this.direct ? this.show(expression) : `typeof ${expression} + ":" + String(${expression})`;
+        return random.chance(0.5) && !this.direct
+          ? this.show(expression)
+          : `typeof ${expression} + ":" + String(${expression})`;
       case "function":
         return `typeof ${expression}`;
       case "symbol":
         return `String(${expression}.description)`;
     }
     // The text of a function is not compared.
-    if (kind.is === "array" && kind.element.is === "function") return `${expression}.length + ":" + ${this.listing(expression, "item", "typeof item")}`;
+    if (kind.is === "array" && kind.element.is === "function")
+      return `${expression}.length + ":" + ${this.listing(expression, "item", "typeof item")}`;
     if (!this.direct) return this.show(expression);
     switch (kind.is) {
       case "array":
@@ -547,7 +657,11 @@ class Generator {
       case "set":
         return this.listing(expression, "item", "String(item)", false);
       default:
-        return fieldsOf(kind).length > 0 ? fieldsOf(kind).map(field => `String(${expression}.${field.name})`).join(` + "," + `) : `typeof ${expression}`;
+        return fieldsOf(kind).length > 0
+          ? fieldsOf(kind)
+              .map(field => `String(${expression}.${field.name})`)
+              .join(` + "," + `)
+          : `typeof ${expression}`;
     }
   }
 
@@ -574,20 +688,34 @@ class Generator {
     const label = this.fresh("see");
     const fields = fieldsOf(kind);
     if (fields.length > 0) {
-      const sights = [`"${label} " + ${fields.map(field => this.textOf(`${name}.${field.name}`, field.kind)).join(` + " " + `)}`];
+      const sights = [
+        `"${label} " + ${fields.map(field => this.textOf(`${name}.${field.name}`, field.kind)).join(` + " " + `)}`,
+      ];
       if (random.chance(0.6)) {
-        const keys = this.direct ? this.keysOf(name) : random.pick([this.keysOf(name), `JSON.stringify(${name}, (key, value) => (typeof value === "bigint" ? "big" : value))`, this.show(name)]);
+        const keys = this.direct
+          ? this.keysOf(name)
+          : random.pick([
+              this.keysOf(name),
+              `JSON.stringify(${name}, (key, value) => (typeof value === "bigint" ? "big" : value))`,
+              this.show(name),
+            ]);
         sights.push(`"${label} keys " + ${keys}`);
       }
       if (kind.is === "instance") {
         for (const method of random.sample(methodsOf(kind.of), 2)) {
-          sights.push(`"${label} ${method.name} " + ${this.textOf(`${name}.${method.name}(${this.argumentsFor(method.parameters, 0)})`, method.result)}`);
+          sights.push(
+            `"${label} ${method.name} " + ${this.textOf(`${name}.${method.name}(${this.argumentsFor(method.parameters, 0)})`, method.result)}`,
+          );
         }
       }
       return sights;
     }
-    if (kind.is === "array") return [`"${label} " + ${random.chance(0.5) || kind.element.is === "function" ? this.textOf(name, kind) : `${name}.length + " " + ${name}.join()`}`];
-    if (kind.is === "function") return [`"${label} " + ${this.textOf(`${name}(${this.argumentsFor(kind.parameters, 0)})`, kind.result)}`];
+    if (kind.is === "array")
+      return [
+        `"${label} " + ${random.chance(0.5) || kind.element.is === "function" ? this.textOf(name, kind) : `${name}.length + " " + ${name}.join()`}`,
+      ];
+    if (kind.is === "function")
+      return [`"${label} " + ${this.textOf(`${name}(${this.argumentsFor(kind.parameters, 0)})`, kind.result)}`];
     if (kind.is === "symbol") return [`"${label} " + String(${name}.description)`];
     return [`"${label} " + ${this.textOf(name, kind)}`];
   }
@@ -614,7 +742,8 @@ class Generator {
     const found: string[] = [];
     for (const variable of this.visible()) {
       if (fits(variable.kind, want)) found.push(variable.name);
-      for (const field of fieldsOf(variable.kind)) if (fits(field.kind, want)) found.push(`${variable.name}.${field.name}`);
+      for (const field of fieldsOf(variable.kind))
+        if (fits(field.kind, want)) found.push(`${variable.name}.${field.name}`);
     }
     return found;
   }
@@ -629,7 +758,8 @@ class Generator {
     const found: string[] = [];
     for (const variable of this.visible()) {
       if (variable.kind.is === "mixed") found.push(variable.name);
-      for (const field of fieldsOf(variable.kind)) if (field.kind.is === "mixed") found.push(`${variable.name}.${field.name}`);
+      for (const field of fieldsOf(variable.kind))
+        if (field.kind.is === "mixed") found.push(`${variable.name}.${field.name}`);
     }
     return found.length > 0 ? build(this.random.pick(found)) : undefined;
   }
@@ -638,7 +768,8 @@ class Generator {
     const found: Place[] = [];
     for (const variable of this.visible()) {
       if (variable.mutable && accept(variable.kind)) found.push({ text: variable.name, kind: variable.kind });
-      for (const field of fieldsOf(variable.kind)) if (accept(field.kind)) found.push({ text: `${variable.name}.${field.name}`, kind: field.kind });
+      for (const field of fieldsOf(variable.kind))
+        if (accept(field.kind)) found.push({ text: `${variable.name}.${field.name}`, kind: field.kind });
     }
     return found;
   }
@@ -669,7 +800,9 @@ class Generator {
       case "symbol":
         return this.place(kind) ?? `Symbol.for(${this.random.pick(stringLiterals)})`;
       case "mixed":
-        return this.random.chance(0.3) ? (this.place(kind) ?? this.expression(kind.habit, depth)) : this.expression(kind.habit, depth);
+        return this.random.chance(0.3)
+          ? (this.place(kind) ?? this.expression(kind.habit, depth))
+          : this.expression(kind.habit, depth);
       case "array":
         return this.array(kind.element, depth);
       case "instance":
@@ -679,9 +812,15 @@ class Generator {
       case "function":
         return this.closure(kind, depth);
       case "map":
-        return this.place(kind) ?? `new Map${this.typeArguments(`${this.typeText(kind.key)}, ${this.typeText(kind.value)}`)}([[${this.expression(kind.key, 0)}, ${this.expression(kind.value, 0)}]])`;
+        return (
+          this.place(kind) ??
+          `new Map${this.typeArguments(`${this.typeText(kind.key)}, ${this.typeText(kind.value)}`)}([[${this.expression(kind.key, 0)}, ${this.expression(kind.value, 0)}]])`
+        );
       case "set":
-        return this.place(kind) ?? `new Set${this.typeArguments(this.typeText(kind.element))}([${this.expression(kind.element, 0)}, ${this.expression(kind.element, 0)}])`;
+        return (
+          this.place(kind) ??
+          `new Set${this.typeArguments(this.typeText(kind.element))}([${this.expression(kind.element, 0)}, ${this.expression(kind.element, 0)}])`
+        );
     }
   }
 
@@ -695,10 +834,12 @@ class Generator {
     const calls: (() => string)[] = [];
     for (const variable of this.visible()) {
       const { kind, name } = variable;
-      if (kind.is === "function" && fits(kind.result, want)) calls.push(() => this.callFunction(name, this.argumentsFor(kind.parameters, depth - 1)));
+      if (kind.is === "function" && fits(kind.result, want))
+        calls.push(() => this.callFunction(name, this.argumentsFor(kind.parameters, depth - 1)));
       if (kind.is === "instance") {
         for (const method of methodsOf(kind.of)) {
-          if (fits(method.result, want)) calls.push(() => this.callMethod(name, method.name, this.argumentsFor(method.parameters, depth - 1)));
+          if (fits(method.result, want))
+            calls.push(() => this.callMethod(name, method.name, this.argumentsFor(method.parameters, depth - 1)));
         }
       }
     }
@@ -754,14 +895,20 @@ class Generator {
 
   /** An index that is mostly inside a small array and sometimes past its end or negative. */
   index(depth: number): string {
-    return this.random.chance(0.7) ? String(this.random.below(4)) : this.random.chance(0.7) ? `(${this.int32(depth)} & 3)` : this.int32(depth);
+    return this.random.chance(0.7)
+      ? String(this.random.below(4))
+      : this.random.chance(0.7)
+        ? `(${this.int32(depth)} & 3)`
+        : this.int32(depth);
   }
 
   /** An element of an array in scope. A kind whose values get methods called on them has a fallback for a missing element. */
   element(want: Kind, depth: number): string | undefined {
     const array = this.place(arrayOf(want));
     if (!array) return undefined;
-    const read = this.random.chance(0.8) ? `${array}[${this.index(depth)}]` : `${array}.at(${this.random.pick(["-1", "0", "-2", "9"])})`;
+    const read = this.random.chance(0.8)
+      ? `${array}[${this.index(depth)}]`
+      : `${array}.at(${this.random.pick(["-1", "0", "-2", "9"])})`;
     if (want.is === "int32") return read.includes(".at(") ? `((${read} ?? 0) | 0)` : `(${read} | 0)`;
     if (want.is === "number" && !read.includes(".at(")) return read;
     return `(${read} ?? ${this.expression(want, 0)})`;
@@ -788,8 +935,18 @@ class Generator {
       [2, () => this.call(int32, depth)],
       [2, () => this.element(int32, depth - 1)],
       [1, () => this.lengthOfSomething()],
-      [1, () => (this.place(arrayOf(string)) ? `${this.place(arrayOf(string))}.indexOf(${this.string(depth - 1)})` : undefined)],
-      [1, () => (this.place(arrayOf(int32)) ? `(${this.boolean(depth - 1)} ? ${this.place(arrayOf(int32))} : Array.prototype).length` : undefined)],
+      [
+        1,
+        () =>
+          this.place(arrayOf(string)) ? `${this.place(arrayOf(string))}.indexOf(${this.string(depth - 1)})` : undefined,
+      ],
+      [
+        1,
+        () =>
+          this.place(arrayOf(int32))
+            ? `(${this.boolean(depth - 1)} ? ${this.place(arrayOf(int32))} : Array.prototype).length`
+            : undefined,
+      ],
       [1, () => this.withMixed(place => `(${place} | 0)`)],
       [1, () => `Math.${random.pick(["min", "max"])}(${operand()}, ${operand()})`],
       [1, () => `Math.clz32(${operand()})`],
@@ -814,7 +971,10 @@ class Generator {
       [1, () => `(${operand()} ** ${random.pick(["2", "3", "0.5", "(-1)", "31", "0"])})`],
       [1, () => `(-${operand()})`],
       [1, () => `(${this.int32(depth - 1)} >>> ${random.pick(["0", "1", "31"])})`],
-      [2, () => `Math.${random.pick(["floor", "ceil", "round", "trunc", "sign", "abs", "sqrt", "fround"])}(${operand()})`],
+      [
+        2,
+        () => `Math.${random.pick(["floor", "ceil", "round", "trunc", "sign", "abs", "sqrt", "fround"])}(${operand()})`,
+      ],
       [1, () => `Math.${random.pick(["min", "max"])}(${operand()}, ${operand()})`],
       [1, () => `${random.pick(["Number(", "parseFloat(", "(+"])}${this.string(depth - 1)})`],
       [1, () => `parseInt(${this.string(depth - 1)}, ${random.pick(["10", "16", "2"])})`],
@@ -837,23 +997,49 @@ class Generator {
       [2, literal],
       [3, () => `(${operand()} + ${operand()})`],
       [2, () => `(${operand()} + ${this.number(depth - 1)})`],
-      [2, () => "`" + `${random.pick(["", "<", "v="])}\${${this.expression(random.pick([int32, number, string, boolean]), depth - 1)}}${random.pick(["", ">", ";"])}` + "`"],
+      [
+        2,
+        () =>
+          "`" +
+          `${random.pick(["", "<", "v="])}\${${this.expression(random.pick([int32, number, string, boolean]), depth - 1)}}${random.pick(["", ">", ";"])}` +
+          "`",
+      ],
       [1, () => `String(${this.expression(random.pick([int32, number, boolean, bigint]), depth - 1)})`],
-      [2, () => `${operand()}.slice(${random.pick(["0", "1", "-2", small()])}${random.chance(0.5) ? ", " + small() : ""})`],
+      [
+        2,
+        () =>
+          `${operand()}.slice(${random.pick(["0", "1", "-2", small()])}${random.chance(0.5) ? ", " + small() : ""})`,
+      ],
       [1, () => `${operand()}.${random.pick(["toUpperCase", "toLowerCase", "trim"])}()`],
-      [1, () => `${operand()}.${random.pick(["padStart", "padEnd"])}(${small()}, ${random.pick(['"*"', '"ab"', '""'])})`],
+      [
+        1,
+        () => `${operand()}.${random.pick(["padStart", "padEnd"])}(${small()}, ${random.pick(['"*"', '"ab"', '""'])})`,
+      ],
       [1, () => `${operand()}.repeat(${random.below(3)})`],
       [1, () => `${operand()}.charAt(${this.index(0)})`],
       [1, () => `(${operand()}[${this.index(0)}] ?? "none")`],
       [1, () => `(${operand()}.at(${random.pick(["-1", "0", "7"])}) ?? "none")`],
       [1, () => `${operand()}.substring(${small()}, ${small()})`],
       [1, () => `${operand()}.split(${random.pick(['""', '","', '"a"'])}).join(${random.pick(['"-"', '""', '"+"'])})`],
-      [1, () => `${operand()}.replace(${random.pick(['"a"', "/[a-c]/g", "/\\d+/", '""'])}, ${random.pick(['"_"', '"$&$&"', `(match${this.annotation("string")}) => match.length + "!"`])})`],
+      [
+        1,
+        () =>
+          `${operand()}.replace(${random.pick(['"a"', "/[a-c]/g", "/\\d+/", '""'])}, ${random.pick(['"_"', '"$&$&"', `(match${this.annotation("string")}) => match.length + "!"`])})`,
+      ],
       [1, () => `(${this.int32(depth - 1)} | 0).toString(${random.pick(["2", "10", "16", "36"])})`],
       [1, () => `(+${this.number(depth - 1)}).toFixed(${random.below(4)})`],
       [1, () => `String.fromCharCode(65 + (${this.int32(depth - 1)} & 15))`],
-      [1, () => `(typeof ${this.expression(random.pick([int32, string, boolean, bigint, mixedOf(int32)]), depth - 1)})`],
-      [1, () => (this.place(arrayOf(int32)) ? `${this.place(arrayOf(int32))}.join(${random.pick(['"-"', '""', ""])})` : undefined)],
+      [
+        1,
+        () => `(typeof ${this.expression(random.pick([int32, string, boolean, bigint, mixedOf(int32)]), depth - 1)})`,
+      ],
+      [
+        1,
+        () =>
+          this.place(arrayOf(int32))
+            ? `${this.place(arrayOf(int32))}.join(${random.pick(['"-"', '""', ""])})`
+            : undefined,
+      ],
       [1, () => `(${this.boolean(depth - 1)} ? ${operand()} : ${operand()})`],
       [2, () => this.call(string, depth)],
       [2, () => this.element(string, depth - 1)],
@@ -876,34 +1062,82 @@ class Generator {
     return this.choose<string>([
       [2, () => this.place(boolean)],
       [4, () => `(${this.number(depth - 1)} ${random.pick(["<", "<=", ">", ">="])} ${this.number(depth - 1)})`],
-      [3, () => `(${this.wide(random.pick([int32, number]), depth - 1)} ${random.pick(["===", "!==", "==", "!="])} ${this.number(depth - 1).replace(/^NaN$/, "(0 / 0)")})`],
+      [
+        3,
+        () =>
+          `(${this.wide(random.pick([int32, number]), depth - 1)} ${random.pick(["===", "!==", "==", "!="])} ${this.number(depth - 1).replace(/^NaN$/, "(0 / 0)")})`,
+      ],
       [2, () => `(${this.wide(string, depth - 1)} ${random.pick(["===", "!==", "<", ">"])} ${this.string(depth - 1)})`],
       [1, () => `(!${operand()})`],
       [2, () => `(${operand()} ${random.pick(["&&", "||"])} ${operand()})`],
       [1, () => `Object.is(${this.number(depth - 1)}, ${this.number(depth - 1)})`],
-      [1, () => `Number.${random.pick(["isInteger", "isNaN", "isFinite", "isSafeInteger"])}(${this.number(depth - 1)})`],
+      [
+        1,
+        () => `Number.${random.pick(["isInteger", "isNaN", "isFinite", "isSafeInteger"])}(${this.number(depth - 1)})`,
+      ],
       [1, () => `${this.string(depth - 1)}.${random.pick(["startsWith", "endsWith", "includes"])}(${this.string(0)})`],
-      [1, () => (this.place(arrayOf(int32)) ? `${this.place(arrayOf(int32))}.includes(${this.int32(depth - 1)})` : undefined)],
-      [1, () => (this.place(arrayOf(number)) ? `${this.place(arrayOf(number))}.includes(${this.number(depth - 1)})` : undefined)],
-      [1, () => (this.place(arrayOf(string)) ? `${this.place(arrayOf(string))}.includes(${this.string(depth - 1)})` : undefined)],
+      [
+        1,
+        () =>
+          this.place(arrayOf(int32)) ? `${this.place(arrayOf(int32))}.includes(${this.int32(depth - 1)})` : undefined,
+      ],
+      [
+        1,
+        () =>
+          this.place(arrayOf(number))
+            ? `${this.place(arrayOf(number))}.includes(${this.number(depth - 1)})`
+            : undefined,
+      ],
+      [
+        1,
+        () =>
+          this.place(arrayOf(string))
+            ? `${this.place(arrayOf(string))}.includes(${this.string(depth - 1)})`
+            : undefined,
+      ],
       [1, () => this.membership()],
       // The cast keeps the checker from narrowing the place in the branches.
-      [1, () => this.withMixed(place => `(typeof ${this.cast(place)} === ${random.pick(['"number"', '"string"', '"undefined"', '"object"'])})`)],
-      [1, () => this.withMixed(place => `(${place} ${random.pick(["==", "===", "<", ">="])} ${this.expression(random.pick([int32, string]), 0)})`)],
-      [1, () => `(${this.bigint(depth - 1)} ${random.pick(["<", ">", "<="])} ${random.chance(0.5) ? this.bigint(depth - 1) : this.int32(depth - 1)})`],
-      [1, () => `(${this.cast(this.bigint(depth - 1))} == ${random.chance(0.5) ? this.bigint(depth - 1) : this.int32(depth - 1)})`],
+      [
+        1,
+        () =>
+          this.withMixed(
+            place =>
+              `(typeof ${this.cast(place)} === ${random.pick(['"number"', '"string"', '"undefined"', '"object"'])})`,
+          ),
+      ],
+      [
+        1,
+        () =>
+          this.withMixed(
+            place =>
+              `(${place} ${random.pick(["==", "===", "<", ">="])} ${this.expression(random.pick([int32, string]), 0)})`,
+          ),
+      ],
+      [
+        1,
+        () =>
+          `(${this.bigint(depth - 1)} ${random.pick(["<", ">", "<="])} ${random.chance(0.5) ? this.bigint(depth - 1) : this.int32(depth - 1)})`,
+      ],
+      [
+        1,
+        () =>
+          `(${this.cast(this.bigint(depth - 1))} == ${random.chance(0.5) ? this.bigint(depth - 1) : this.int32(depth - 1)})`,
+      ],
       [1, () => this.call(boolean, depth)],
     ]);
   }
 
   membership(): string | undefined {
     const { random } = this;
-    const variable = this.variable(kind => kind.is === "instance" || kind.is === "record" || kind.is === "map" || kind.is === "set");
+    const variable = this.variable(
+      kind => kind.is === "instance" || kind.is === "record" || kind.is === "map" || kind.is === "set",
+    );
     if (!variable) return undefined;
     const { kind, name } = variable;
     if (kind.is === "map") return `${name}.has(${this.expression(kind.key, 1)})`;
     if (kind.is === "set") return `${name}.has(${this.expression(kind.element, 1)})`;
-    if (kind.is === "instance" && random.chance(0.5)) return `(${this.cast(name, "object")} instanceof ${random.pick([...this.classes, kind.of]).name})`;
+    if (kind.is === "instance" && random.chance(0.5))
+      return `(${this.cast(name, "object")} instanceof ${random.pick([...this.classes, kind.of]).name})`;
     const key = `"${random.pick(fieldNames)}"`;
     return random.chance(0.5) ? `(${key} in ${this.cast(name, "object")})` : `Object.hasOwn(${name}, ${key})`;
   }
@@ -929,7 +1163,9 @@ class Generator {
 
   /** `(name) => expression`, with the parameters in scope while the body is built. */
   arrow(parameters: [string, Kind][], result: Kind, depth: number, annotate = false): string {
-    const variables = parameters.filter(([name]) => name !== "_").map(([name, kind]) => ({ name, kind, mutable: false }));
+    const variables = parameters
+      .filter(([name]) => name !== "_")
+      .map(([name, kind]) => ({ name, kind, mutable: false }));
     const body = this.scoped(variables, () => this.expression(result, depth));
     const list = parameters.map(([name, kind]) => name + (annotate ? this.annotation(kind) : "")).join(", ");
     return `(${list}) => ${body.startsWith("{") ? `(${body})` : body}`;
@@ -940,7 +1176,9 @@ class Generator {
     const kind = arrayOf(element);
     const literal = () => {
       const items = Array.from({ length: random.below(5) }, () => this.expression(element, Math.min(depth, 1) - 1));
-      return (items.length > 0 && element.is !== "mixed") || !this.typed ? `[${items.join(", ")}]` : `([${items.join(", ")}] as ${this.typeText(kind)})`;
+      return (items.length > 0 && element.is !== "mixed") || !this.typed
+        ? `[${items.join(", ")}]`
+        : `([${items.join(", ")}] as ${this.typeText(kind)})`;
     };
     if (depth <= 0) return (random.chance(0.6) && this.place(kind)) || literal();
     const operand = () => this.array(element, depth - 1);
@@ -954,9 +1192,24 @@ class Generator {
       [2, () => `${operand()}.map(${this.arrow([[item, element]], element, depth - 1)})`],
       [2, () => `${operand()}.filter(${this.arrow([[item, element]], boolean, depth - 1)})`],
       [1, () => `Array.from(${operand()})`],
-      [1, () => `Array.from({ length: ${random.below(5)} }, ${this.arrow([["_", mixedOf(int32)], [item, int32]], element, depth - 1)})`],
+      [
+        1,
+        () =>
+          `Array.from({ length: ${random.below(5)} }, ${this.arrow(
+            [
+              ["_", mixedOf(int32)],
+              [item, int32],
+            ],
+            element,
+            depth - 1,
+          )})`,
+      ],
       [1, () => `${operand()}.toReversed()`],
-      [1, () => `new Array${this.typeArguments(this.typeText(element))}(${random.below(4)}).fill(${this.expression(element, depth - 1)})`],
+      [
+        1,
+        () =>
+          `new Array${this.typeArguments(this.typeText(element))}(${random.below(4)}).fill(${this.expression(element, depth - 1)})`,
+      ],
       [1, () => this.call(kind, depth)],
     ]);
   }
@@ -964,7 +1217,9 @@ class Generator {
   instance(model: ClassModel, depth: number): string {
     const place = this.place({ is: "instance", of: model });
     if (place && this.random.chance(depth <= 0 ? 0.9 : 0.6)) return place;
-    const heirs = this.classes.filter(candidate => fits({ is: "instance", of: candidate }, { is: "instance", of: model }));
+    const heirs = this.classes.filter(candidate =>
+      fits({ is: "instance", of: candidate }, { is: "instance", of: model }),
+    );
     if (heirs.length === 0) return place ?? this.cast("undefined");
     const chosen = this.random.pick(heirs);
     return this.construct(chosen, this.argumentsFor(chosen.parameters, Math.max(depth - 1, 0)));
@@ -976,7 +1231,10 @@ class Generator {
     return random.weighted<string>([
       [8, `new ${callee}(${list})`],
       [1, `Reflect.construct(${model.name}, [${list}])`],
-      [1, `new ${callee}(...${this.cast(`[${list}]`, `[${model.parameters.map(parameter => this.typeText(parameter)).join(", ")}]`)})`],
+      [
+        1,
+        `new ${callee}(...${this.cast(`[${list}]`, `[${model.parameters.map(parameter => this.typeText(parameter)).join(", ")}]`)})`,
+      ],
     ]);
   }
 
@@ -1005,7 +1263,14 @@ class Generator {
   /** A kind for a new variable, parameter or result. */
   someKind(simple = false): Kind {
     const { random } = this;
-    const options: [number, Kind][] = [[5, int32], [3, number], [4, string], [2, boolean], [1, bigint], [2, mixedOf(int32)]];
+    const options: [number, Kind][] = [
+      [5, int32],
+      [3, number],
+      [4, string],
+      [2, boolean],
+      [1, bigint],
+      [2, mixedOf(int32)],
+    ];
     if (!simple) {
       options.push([2, arrayOf(int32)], [1, arrayOf(number)], [1, arrayOf(string)], [1, arrayOf(mixedOf(int32))]);
       for (const model of this.classes) options.push([2, { is: "instance", of: model }]);
@@ -1035,7 +1300,15 @@ class Generator {
       [4, () => this.output(context)],
       [2, () => this.arrayMutation()],
       [1, () => this.collectionMutation()],
-      [nested ? 2 : 0, () => [`if (${this.boolean(2)}) {`, this.block(random.between(1, 2), context), ...(random.chance(0.5) ? [`} else {`, this.block(1, context)] : []), `}`]],
+      [
+        nested ? 2 : 0,
+        () => [
+          `if (${this.boolean(2)}) {`,
+          this.block(random.between(1, 2), context),
+          ...(random.chance(0.5) ? [`} else {`, this.block(1, context)] : []),
+          `}`,
+        ],
+      ],
       [nested && context.loops < 2 ? 3 : 0, () => this.loop(context)],
       [nested ? 1 : 0, () => this.switchStatement(context)],
       [nested ? 1 : 0, () => this.tryStatement(context)],
@@ -1052,7 +1325,9 @@ class Generator {
 
   assignment(context: Context): Code[] | undefined {
     const { random } = this;
-    const places = this.writablePlaces(kind => ["int32", "number", "string", "boolean", "bigint", "mixed", "array"].includes(kind.is));
+    const places = this.writablePlaces(kind =>
+      ["int32", "number", "string", "boolean", "bigint", "mixed", "array"].includes(kind.is),
+    );
     if (places.length === 0) return undefined;
     const { text, kind } = random.pick(places);
     switch (kind.is) {
@@ -1068,15 +1343,33 @@ class Generator {
           ]),
         ];
       case "number":
-        return [random.chance(0.6) ? `${text} = ${this.number(2)};` : `${text} ${random.pick(["+=", "-=", "*=", "/=", "%=", "**="])} ${this.number(1)};`];
+        return [
+          random.chance(0.6)
+            ? `${text} = ${this.number(2)};`
+            : `${text} ${random.pick(["+=", "-=", "*=", "/=", "%=", "**="])} ${this.number(1)};`,
+        ];
       case "string":
-        return [random.chance(0.5) ? `${text} = ${this.string(2)}.slice(-24);` : context.loops > 0 ? `${text} = (${text} + ${this.string(1)}).slice(-24);` : `${text} += ${this.string(1)};`];
+        return [
+          random.chance(0.5)
+            ? `${text} = ${this.string(2)}.slice(-24);`
+            : context.loops > 0
+              ? `${text} = (${text} + ${this.string(1)}).slice(-24);`
+              : `${text} += ${this.string(1)};`,
+        ];
       case "boolean":
-        return [random.chance(0.6) ? `${text} = ${this.boolean(2)};` : `${text} ${random.pick(["&&=", "||="])} ${this.boolean(1)};`];
+        return [
+          random.chance(0.6)
+            ? `${text} = ${this.boolean(2)};`
+            : `${text} ${random.pick(["&&=", "||="])} ${this.boolean(1)};`,
+        ];
       case "bigint":
         return [`${text} = BigInt.asIntN(64, ${this.bigint(2)});`];
       case "mixed":
-        return [random.chance(0.8) ? `${text} = ${this.expression(kind.habit, 2)};` : `${text} ??= ${this.expression(kind.habit, 1)};`];
+        return [
+          random.chance(0.8)
+            ? `${text} = ${this.expression(kind.habit, 2)};`
+            : `${text} ??= ${this.expression(kind.habit, 1)};`,
+        ];
       default:
         return [`${text} = ${this.expression(kind, 2)}.slice(0, 12);`];
     }
@@ -1101,7 +1394,10 @@ class Generator {
         [2, `${name}.pop();`],
         [1, `${name}.shift();`],
         [1, `${name}.unshift(${value()});`],
-        [2, `${name}[${random.chance(0.8) ? random.below(4) : random.chance(0.8) ? `${this.int32(1)} & 7` : "-1"}] = ${value()};`],
+        [
+          2,
+          `${name}[${random.chance(0.8) ? random.below(4) : random.chance(0.8) ? `${this.int32(1)} & 7` : "-1"}] = ${value()};`,
+        ],
         [1, `${name}[${name}.length] = ${value()};`],
         [1, `${name}.splice(${random.below(3)}, ${random.below(3)}${random.chance(0.5) ? ", " + value() : ""});`],
         [1, `${name}.reverse();`],
@@ -1120,9 +1416,18 @@ class Generator {
     if (!variable) return undefined;
     const { name, kind } = variable;
     if (kind.is === "map") {
-      return [random.chance(0.7) ? `${name}.set(${this.expression(kind.key, 1)}, ${this.expression(kind.value, 1)});` : `${name}.delete(${this.expression(kind.key, 1)});`];
+      return [
+        random.chance(0.7)
+          ? `${name}.set(${this.expression(kind.key, 1)}, ${this.expression(kind.value, 1)});`
+          : `${name}.delete(${this.expression(kind.key, 1)});`,
+      ];
     }
-    if (kind.is === "set") return [random.chance(0.7) ? `${name}.add(${this.expression(kind.element, 1)});` : `${name}.delete(${this.expression(kind.element, 1)});`];
+    if (kind.is === "set")
+      return [
+        random.chance(0.7)
+          ? `${name}.add(${this.expression(kind.element, 1)});`
+          : `${name}.delete(${this.expression(kind.element, 1)});`,
+      ];
     return undefined;
   }
 
@@ -1132,10 +1437,26 @@ class Generator {
     const count = context.loops === 0 && context.top ? random.pick([2, 3, 5, 8, 20, 60]) : random.between(1, 4);
     const index = this.fresh("i");
     const counter: Variable = { name: index, kind: int32, mutable: false };
-    const array = this.variable(kind => kind.is === "array" && ["int32", "number", "string", "mixed"].includes(kind.element.is));
+    const array = this.variable(
+      kind => kind.is === "array" && ["int32", "number", "string", "mixed"].includes(kind.element.is),
+    );
     return this.choose<Code[]>([
-      [4, () => [`for (let ${index} = 0; ${index} < ${count}; ${index}++) {`, this.block(random.between(1, 3), inner, [counter]), `}`]],
-      [1, () => [`for (let ${index} = ${count}; ${index} > 0; ${index} -= ${random.between(1, 2)}) {`, this.block(random.between(1, 2), inner, [counter]), `}`]],
+      [
+        4,
+        () => [
+          `for (let ${index} = 0; ${index} < ${count}; ${index}++) {`,
+          this.block(random.between(1, 3), inner, [counter]),
+          `}`,
+        ],
+      ],
+      [
+        1,
+        () => [
+          `for (let ${index} = ${count}; ${index} > 0; ${index} -= ${random.between(1, 2)}) {`,
+          this.block(random.between(1, 2), inner, [counter]),
+          `}`,
+        ],
+      ],
       [
         2,
         () => {
@@ -1145,14 +1466,37 @@ class Generator {
           // A hole gives undefined, which numbers and `mixed` take without throwing.
           const raw = element.is === "string" ? this.fresh("raw") : item;
           const head: Code[] = element.is === "string" ? [`const ${item} = ${raw} ?? "hole";`] : [];
-          const body = this.block(random.between(1, 2), inner, [{ name: item, kind: element.is === "int32" ? number : element, mutable: false }]);
+          const body = this.block(random.between(1, 2), inner, [
+            { name: item, kind: element.is === "int32" ? number : element, mutable: false },
+          ]);
           // The body may grow the array, so either a copy is iterated or the loop ends early.
           if (random.chance(0.5)) return [`for (const ${raw} of ${array.name}.slice(0, 8)) {`, [...head, ...body], `}`];
-          return [`let ${index} = 0;`, `for (const ${raw} of ${array.name}) {`, [`if (++${index} > 8) break;`, ...head, ...body], `}`];
+          return [
+            `let ${index} = 0;`,
+            `for (const ${raw} of ${array.name}) {`,
+            [`if (++${index} > 8) break;`, ...head, ...body],
+            `}`,
+          ];
         },
       ],
-      [1, () => [`let ${index} = 0;`, `while (${index} < ${count}) {`, [...this.block(random.between(1, 2), inner, [counter]), `${index}++;`], `}`]],
-      [1, () => [`let ${index} = 0;`, `do {`, [...this.block(1, inner, [counter]), `${index} += ${random.between(1, 3)};`], `} while (${index} < ${count});`]],
+      [
+        1,
+        () => [
+          `let ${index} = 0;`,
+          `while (${index} < ${count}) {`,
+          [...this.block(random.between(1, 2), inner, [counter]), `${index}++;`],
+          `}`,
+        ],
+      ],
+      [
+        1,
+        () => [
+          `let ${index} = 0;`,
+          `do {`,
+          [...this.block(1, inner, [counter]), `${index} += ${random.between(1, 3)};`],
+          `} while (${index} < ${count});`,
+        ],
+      ],
       [
         1,
         () => {
@@ -1196,7 +1540,11 @@ class Generator {
     for (const label of labels) {
       cases.push(`case ${label}:`, [...this.block(1, context), ...(random.chance(0.7) ? ["break;"] : [])]);
     }
-    if (random.chance(0.7)) cases.splice(random.chance(0.8) ? cases.length : 0, 0, `default:`, [...this.block(1, context), ...(random.chance(0.5) ? ["break;"] : [])]);
+    if (random.chance(0.7))
+      cases.splice(random.chance(0.8) ? cases.length : 0, 0, `default:`, [
+        ...this.block(1, context),
+        ...(random.chance(0.5) ? ["break;"] : []),
+      ]);
     return [`switch (${subject}) {`, cases, `}`];
   }
 
@@ -1204,7 +1552,13 @@ class Generator {
     const { random } = this;
     this.need("errorName");
     this.need("log");
-    const thrown = random.pick([`new Error("own ${this.fresh("e")}")`, `new RangeError("own r")`, `new TypeError("own t")`, this.int32(0), this.string(0)]);
+    const thrown = random.pick([
+      `new Error("own ${this.fresh("e")}")`,
+      `new RangeError("own r")`,
+      `new TypeError("own t")`,
+      this.int32(0),
+      this.string(0),
+    ]);
     return [
       `try {`,
       [...this.block(1, context), `if (${this.boolean(1)}) throw ${thrown};`, ...this.block(1, context)],
@@ -1243,22 +1597,66 @@ class Generator {
     const returning = (value: string): Code[] => [...statements, `return ${value};`];
     const options: [number, () => Code[]][] = [
       [2, () => statements],
-      [2, () => [`const ${name}${a("(() => void)[]")} = [() => {}, () => {`, statements, `}];`, `for (const action of ${name}) action();`]],
-      [2, () => [`let ${name} = true;`, `[3, 1, 2].sort((a, b) => {`, [`if (${name}) {`, [`${name} = false;`, ...statements], `}`, `return a - b;`], `});`]],
+      [
+        2,
+        () => [
+          `const ${name}${a("(() => void)[]")} = [() => {}, () => {`,
+          statements,
+          `}];`,
+          `for (const action of ${name}) action();`,
+        ],
+      ],
+      [
+        2,
+        () => [
+          `let ${name} = true;`,
+          `[3, 1, 2].sort((a, b) => {`,
+          [`if (${name}) {`, [`${name} = false;`, ...statements], `}`, `return a - b;`],
+          `});`,
+        ],
+      ],
       [2, () => [`"abc".replace("b", () => {`, returning('"x"'), `});`]],
       [1, () => [`"abc".replace(/b/, () => {`, returning('"x"'), `});`]],
       [2, () => [`void { get trigger() {`, returning("1"), `} }.trigger;`]],
       [2, () => [`void +{ valueOf() {`, returning("1"), `} };`]],
       [2, () => ["void `${{ toString() {", returning('"t"'), "} }}`;"]],
-      [1, () => [`void (${this.cast(`{ [Symbol.toPrimitive]() {`, "").slice(0, 0)}${this.typed ? "(" : ""}{ [Symbol.toPrimitive]() {`, returning("2"), `} }${this.typed ? " as any)" : ""} * 2);`]],
+      [
+        1,
+        () => [
+          `void (${this.cast(`{ [Symbol.toPrimitive]() {`, "").slice(0, 0)}${this.typed ? "(" : ""}{ [Symbol.toPrimitive]() {`,
+          returning("2"),
+          `} }${this.typed ? " as any)" : ""} * 2);`,
+        ],
+      ],
       [2, () => [`void new Proxy${this.typeArguments("any")}({}, { get() {`, returning("1"), `} }).anything;`]],
       [1, () => [`void ("key" in new Proxy({}, { has() {`, returning("true"), `} }));`]],
       [2, () => [`void [...{ *[Symbol.iterator]() {`, [...statements, `yield 1;`], `} }];`]],
       [1, () => [`const [${name}] = { [Symbol.iterator]() {`, returning("[1].values()"), `} };`]],
-      [1, () => [`void ({} instanceof ${this.typed ? "(" : ""}{ [Symbol.hasInstance]() {`, returning("true"), `} }${this.typed ? " as any)" : ""});`]],
-      [1, () => [`(function () {`, statements, `}).${random.pick(["call(undefined)", "apply(null, [])", "bind(null)()"])};`]],
+      [
+        1,
+        () => [
+          `void ({} instanceof ${this.typed ? "(" : ""}{ [Symbol.hasInstance]() {`,
+          returning("true"),
+          `} }${this.typed ? " as any)" : ""});`,
+        ],
+      ],
+      [
+        1,
+        () => [
+          `(function () {`,
+          statements,
+          `}).${random.pick(["call(undefined)", "apply(null, [])", "bind(null)()"])};`,
+        ],
+      ],
       [1, () => [`new ${random.pick(["Set([1])", "Map([[1, 1]])"])}.forEach(() => {`, statements, `});`]],
-      [2, () => [`[1].${random.pick(["forEach", "map", "some", "find", "filter", "every", "findLast", "reduce"])}(() => {`, returning("0"), `}${""});`]],
+      [
+        2,
+        () => [
+          `[1].${random.pick(["forEach", "map", "some", "find", "filter", "every", "findLast", "reduce"])}(() => {`,
+          returning("0"),
+          `}${""});`,
+        ],
+      ],
       [1, () => [`({ set trigger(value${a("number")}) {`, statements, `} }).trigger = 1;`]],
       [1, () => [`((value = (() => {`, returning("1"), `})()) => value)();`]],
       [1, () => [`try {`, [`void 0;`], `} finally {`, statements, `}`]],
@@ -1278,7 +1676,14 @@ class Generator {
     if (!bare) {
       options.push(
         [2, () => [`JSON.stringify({ toJSON() {`, returning("0"), `} });`]],
-        [1, () => [`JSON.stringify([1], (key, value) => {`, [`if (key === "0") {`, statements, `}`, `return value;`], `});`]],
+        [
+          1,
+          () => [
+            `JSON.stringify([1], (key, value) => {`,
+            [`if (key === "0") {`, statements, `}`, `return value;`],
+            `});`,
+          ],
+        ],
         [1, () => [`JSON.parse("1", () => {`, statements, `});`]],
         [2, () => [`Array.from({ length: 1 }, () => {`, statements, `});`]],
         [2, () => [`Reflect.apply(() => {`, statements, `}, undefined, []);`]],
@@ -1287,7 +1692,14 @@ class Generator {
         [1, () => [`Object.assign({}, { get source() {`, returning("1"), `} });`]],
         [1, () => [`Object.entries({ get entry() {`, returning("1"), `} });`]],
         [1, () => [`void { ...{ get spread() {`, returning("1"), `} } };`]],
-        [1, () => [`Math.max(${this.cast(`{ valueOf() {`, "").slice(0, 0)}${this.typed ? "(" : ""}{ valueOf() {`, returning("1"), `} }${this.typed ? " as any)" : ""});`]],
+        [
+          1,
+          () => [
+            `Math.max(${this.cast(`{ valueOf() {`, "").slice(0, 0)}${this.typed ? "(" : ""}{ valueOf() {`,
+            returning("1"),
+            `} }${this.typed ? " as any)" : ""});`,
+          ],
+        ],
         [1, () => [`String({ toString() {`, returning('"s"'), `} });`]],
         [1, () => [`new Map([[1, 1]]).forEach(function () {`, statements, `});`]],
       );
@@ -1302,9 +1714,26 @@ function declareClass(g: Generator, parent?: ClassModel): ClassModel {
   const { random } = g;
   const name = g.fresh("C");
   const inherited = parent ? fieldsOf({ is: "instance", of: parent }).map(field => field.name) : [];
-  const fields = random.sample(fieldNames.filter(field => !inherited.includes(field)), random.between(1, 3)).map(field => ({ name: field, kind: g.fieldKinds.get(field)! }));
-  const model: ClassModel = { name, type: name, isFunction: false, parent, fields, methods: [], parameters: [...(parent?.parameters ?? [])] };
-  const self: Variable[] = fieldsOf({ is: "instance", of: model }).map(field => ({ name: `this.${field.name}`, kind: field.kind, mutable: true }));
+  const fields = random
+    .sample(
+      fieldNames.filter(field => !inherited.includes(field)),
+      random.between(1, 3),
+    )
+    .map(field => ({ name: field, kind: g.fieldKinds.get(field)! }));
+  const model: ClassModel = {
+    name,
+    type: name,
+    isFunction: false,
+    parent,
+    fields,
+    methods: [],
+    parameters: [...(parent?.parameters ?? [])],
+  };
+  const self: Variable[] = fieldsOf({ is: "instance", of: model }).map(field => ({
+    name: `this.${field.name}`,
+    kind: field.kind,
+    mutable: true,
+  }));
   const members: Code[] = [];
   const parameters = (parent?.parameters ?? []).map((kind, i) => ({ name: `a${i}`, kind, mutable: false }));
   const stores: Code[] = parent ? [`super(${parameters.map(parameter => parameter.name).join(", ")});`] : [];
@@ -1329,29 +1758,52 @@ function declareClass(g: Generator, parent?: ClassModel): ClassModel {
     members.push(`static made = 0;`);
     stores.push(`${name}.made++;`);
   }
-  members.push(`constructor(${parameters.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")}) {`, stores, `}`);
+  members.push(
+    `constructor(${parameters.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")}) {`,
+    stores,
+    `}`,
+  );
   const overridable = parent ? methodsOf(parent) : [];
   for (const method of random.sample(overridable, random.below(2))) {
     const list = method.parameters.map((kind, i) => ({ name: `p${i}`, kind, mutable: false }));
     const call = `super.${method.name}(${list.map(parameter => parameter.name).join(", ")})`;
-    const body = g.scoped([...self, ...list, { name: call, kind: method.result, mutable: false }], () => g.expression(method.result, 2));
-    members.push(`${method.name}(${list.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")})${g.annotation(method.result)} {`, [`return ${random.chance(0.6) ? combine(g, call, body, method.result) : body};`], `}`);
+    const body = g.scoped([...self, ...list, { name: call, kind: method.result, mutable: false }], () =>
+      g.expression(method.result, 2),
+    );
+    members.push(
+      `${method.name}(${list.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")})${g.annotation(method.result)} {`,
+      [`return ${random.chance(0.6) ? combine(g, call, body, method.result) : body};`],
+      `}`,
+    );
     model.methods.push(method);
   }
   const taken = new Set(overridable.map(method => method.name));
-  for (const methodName of random.sample(methodNames.filter(candidate => !taken.has(candidate)), random.between(1, 2))) {
-    const method: Method = { name: methodName, parameters: Array.from({ length: random.below(3) }, () => g.someKind(true)), result: g.someKind(true) };
+  for (const methodName of random.sample(
+    methodNames.filter(candidate => !taken.has(candidate)),
+    random.between(1, 2),
+  )) {
+    const method: Method = {
+      name: methodName,
+      parameters: Array.from({ length: random.below(3) }, () => g.someKind(true)),
+      result: g.someKind(true),
+    };
     const list = method.parameters.map((kind, i) => ({ name: `p${i}`, kind, mutable: false }));
     const body = g.scoped([...self, ...list], () => [
       ...(random.chance(0.4) ? g.statements(1, { top: false, loops: 0, depth: 1 }) : []),
       `return ${g.expression(method.result, 2)};`,
     ]);
-    members.push(`${methodName}(${list.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")})${g.annotation(method.result)} {`, body, `}`);
+    members.push(
+      `${methodName}(${list.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")})${g.annotation(method.result)} {`,
+      body,
+      `}`,
+    );
     model.methods.push(method);
   }
   if (!parent && random.chance(0.3)) {
     const method: Method = { name: "act", parameters: [], result: g.someKind(true) };
-    members.push(`act = ()${g.annotation(method.result)} => ${g.withoutCalls(() => g.scoped(self, () => g.expression(method.result, 1)))};`);
+    members.push(
+      `act = ()${g.annotation(method.result)} => ${g.withoutCalls(() => g.scoped(self, () => g.expression(method.result, 1)))};`,
+    );
     model.methods.push(method);
   }
   const numeric = fields.find(field => field.kind.is === "int32" || field.kind.is === "number");
@@ -1384,7 +1836,9 @@ function combine(g: Generator, left: string, right: string, kind: Kind): string 
 function makeInstances(g: Generator, model: ClassModel, count: number): void {
   for (let i = 0; i < count; i++) {
     const name = g.fresh("o");
-    g.emit(`const ${name}${g.random.chance(0.5) || model.isFunction ? g.annotation(model.type) : ""} = ${g.construct(model, g.argumentsFor(model.parameters, 1))};`);
+    g.emit(
+      `const ${name}${g.random.chance(0.5) || model.isFunction ? g.annotation(model.type) : ""} = ${g.construct(model, g.argumentsFor(model.parameters, 1))};`,
+    );
     g.emit(...g.look(g.declare(name, { is: "instance", of: model })));
   }
 }
@@ -1399,7 +1853,9 @@ function classes(g: Generator): void {
 }
 
 function declareShape(g: Generator): Shape {
-  const fields = g.random.sample(fieldNames, g.random.between(1, 4)).map(name => ({ name, kind: g.fieldKinds.get(name)! }));
+  const fields = g.random
+    .sample(fieldNames, g.random.between(1, 4))
+    .map(name => ({ name, kind: g.fieldKinds.get(name)! }));
   const shape = { name: g.fresh("S"), fields };
   g.emitType(`type ${shape.name} = { ${fields.map(field => `${field.name}: ${g.typeText(field.kind)}`).join("; ")} };`);
   g.shapes.push(shape);
@@ -1421,10 +1877,25 @@ function functions(g: Generator): void {
   const { random } = g;
   for (let i = random.between(1, 2); i > 0; i--) {
     const name = g.fresh("f");
-    const kind: Kind = { is: "function", parameters: Array.from({ length: random.below(4) }, () => g.someKind()), result: g.someKind(true) };
-    const parameters = kind.parameters.map((parameter, index) => ({ name: `p${index}`, kind: parameter, mutable: random.chance(0.3) }));
-    const body = g.scoped(parameters, () => [...g.statements(random.between(1, 4), { top: false, loops: 0, depth: 2 }), `return ${g.expression(kind.result, 2)};`]);
-    g.emit(`function ${name}(${parameters.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")})${g.annotation(kind.result)} {`, body, `}`);
+    const kind: Kind = {
+      is: "function",
+      parameters: Array.from({ length: random.below(4) }, () => g.someKind()),
+      result: g.someKind(true),
+    };
+    const parameters = kind.parameters.map((parameter, index) => ({
+      name: `p${index}`,
+      kind: parameter,
+      mutable: random.chance(0.3),
+    }));
+    const body = g.scoped(parameters, () => [
+      ...g.statements(random.between(1, 4), { top: false, loops: 0, depth: 2 }),
+      `return ${g.expression(kind.result, 2)};`,
+    ]);
+    g.emit(
+      `function ${name}(${parameters.map(parameter => parameter.name + g.annotation(parameter.kind)).join(", ")})${g.annotation(kind.result)} {`,
+      body,
+      `}`,
+    );
     const variable = g.declare(name, kind);
     g.emit(...g.look(variable));
   }
@@ -1437,7 +1908,11 @@ function closures(g: Generator): void {
   if (random.chance(0.5)) {
     const make = g.fresh("makeCounter");
     const step = g.int32(0);
-    g.emit(`function ${make}(start${a("number")})${a("() => number")} {`, [`let current = start;`, `return () => (current = (current + ${step}) | 0);`], `}`);
+    g.emit(
+      `function ${make}(start${a("number")})${a("() => number")} {`,
+      [`let current = start;`, `return () => (current = (current + ${step}) | 0);`],
+      `}`,
+    );
     for (let i = random.between(1, 2); i > 0; i--) {
       const name = g.fresh("next");
       g.emit(`const ${name} = ${make}(${g.int32(1)});`);
@@ -1458,7 +1933,13 @@ function closures(g: Generator): void {
 
 function arrays(g: Generator): void {
   const { random } = g;
-  const element = random.weighted<Kind>([[4, int32], [2, number], [2, string], [2, mixedOf(int32)], [1, bigint]]);
+  const element = random.weighted<Kind>([
+    [4, int32],
+    [2, number],
+    [2, string],
+    [2, mixedOf(int32)],
+    [1, bigint],
+  ]);
   const kind = arrayOf(element);
   const name = g.fresh("list");
   g.emit(`const ${name}${g.annotation(kind)} = ${g.array(element, 1)};`);
@@ -1466,20 +1947,28 @@ function arrays(g: Generator): void {
   for (let i = random.between(1, 4); i > 0; i--) g.emit(...(g.arrayMutation() ?? []));
   g.emit(...g.look(variable));
   if (element.is === "int32" || element.is === "number") {
-    g.emit(`print("${name} sum " + ${name}.reduce((sum, item) => sum + item, 0) + " " + ${name}.join("+") + " " + ${name}.indexOf(${g.expression(element, 0)}) + " " + ${name}.includes(NaN));`);
+    g.emit(
+      `print("${name} sum " + ${name}.reduce((sum, item) => sum + item, 0) + " " + ${name}.join("+") + " " + ${name}.indexOf(${g.expression(element, 0)}) + " " + ${name}.includes(NaN));`,
+    );
   }
 }
 
 function collections(g: Generator): void {
   const { random } = g;
-  const key = random.weighted<Kind>([[3, int32], [2, string], [2, number]]);
+  const key = random.weighted<Kind>([
+    [3, int32],
+    [2, string],
+    [2, number],
+  ]);
   const name = g.fresh("table");
   if (random.chance(0.6)) {
     const kind: Kind = { is: "map", key, value: random.pick([int32, string, number]) };
     g.emit(`const ${name} = new Map${g.typeArguments(`${g.typeText(kind.key)}, ${g.typeText(kind.value)}`)}();`);
     g.declare(name, kind);
-    for (let i = random.between(2, 5); i > 0; i--) g.emit(`${name}.set(${g.expression(key, 1)}, ${g.expression(kind.value, 1)});`);
-    if (key.is === "number") g.emit(`${name}.set(NaN, ${g.expression(kind.value, 0)}).set(-0, ${g.expression(kind.value, 0)});`);
+    for (let i = random.between(2, 5); i > 0; i--)
+      g.emit(`${name}.set(${g.expression(key, 1)}, ${g.expression(kind.value, 1)});`);
+    if (key.is === "number")
+      g.emit(`${name}.set(NaN, ${g.expression(kind.value, 0)}).set(-0, ${g.expression(kind.value, 0)});`);
     g.emit(`print("${name} " + ${name}.size + " " + ${g.listing(name, "[key, value]", `key + "=" + value`, false)});`);
   } else {
     const kind: Kind = { is: "set", element: key };
@@ -1496,13 +1985,22 @@ function readers(g: Generator): boolean {
   const holders = g.variables(kind => fieldsOf(kind).length > 0);
   if (holders.length === 0) return false;
   const fields = random.sample(fieldsOf(random.pick(holders).kind), random.between(1, 2));
-  const shape: Shape = { name: `{ ${fields.map(field => `${field.name}: ${g.typeText(field.kind)}`).join("; ")} }`, fields };
+  const shape: Shape = {
+    name: `{ ${fields.map(field => `${field.name}: ${g.typeText(field.kind)}`).join("; ")} }`,
+    fields,
+  };
   const name = g.fresh("read");
   const result = g.someKind(true);
   const body = g.scoped([{ name: "o", kind: { is: "record", shape }, mutable: false }], () => g.expression(result, 2));
   const direct = fields.map(field => g.textOf(`o.${field.name}`, field.kind)).join(` + "," + `);
-  g.emit(`function ${name}(o${g.annotation(shape.name)})${g.annotation(string)} {`, [`return ${direct} + ";" + ${g.textOf(body, result)};`], `}`);
-  const takers = holders.filter(holder => fields.every(field => fieldsOf(holder.kind).some(candidate => candidate.name === field.name)));
+  g.emit(
+    `function ${name}(o${g.annotation(shape.name)})${g.annotation(string)} {`,
+    [`return ${direct} + ";" + ${g.textOf(body, result)};`],
+    `}`,
+  );
+  const takers = holders.filter(holder =>
+    fields.every(field => fieldsOf(holder.kind).some(candidate => candidate.name === field.name)),
+  );
   const first = random.pick(takers);
   g.need("mix");
   g.emit(`for (let i = 0; i < ${random.pick([3, 10, 50])}; i++) mix(${name}(${first.name}).length);`);
@@ -1521,14 +2019,30 @@ function signature(g: Generator, parameters: Variable[], receiver?: string): str
 function constructorFunctions(g: Generator): void {
   const { random } = g;
   const name = g.fresh("F");
-  const fields = random.sample(fieldNames, random.between(1, 3)).map(field => ({ name: field, kind: g.fieldKinds.get(field)! }));
-  const model: ClassModel = { name, type: `${name}Instance`, isFunction: true, fields, methods: [], parameters: fields.map(field => field.kind) };
+  const fields = random
+    .sample(fieldNames, random.between(1, 3))
+    .map(field => ({ name: field, kind: g.fieldKinds.get(field)! }));
+  const model: ClassModel = {
+    name,
+    type: `${name}Instance`,
+    isFunction: true,
+    fields,
+    methods: [],
+    parameters: fields.map(field => field.kind),
+  };
   for (const method of random.sample(methodNames, random.between(1, 2))) {
-    model.methods.push({ name: method, parameters: Array.from({ length: random.below(2) }, () => g.someKind(true)), result: g.someKind(true) });
+    model.methods.push({
+      name: method,
+      parameters: Array.from({ length: random.below(2) }, () => g.someKind(true)),
+      result: g.someKind(true),
+    });
   }
   const members = [
     ...fields.map(field => `${field.name}: ${g.typeText(field.kind)}`),
-    ...model.methods.map(method => `${method.name}(${method.parameters.map((kind, i) => `p${i}: ${g.typeText(kind)}`).join(", ")}): ${g.typeText(method.result)}`),
+    ...model.methods.map(
+      method =>
+        `${method.name}(${method.parameters.map((kind, i) => `p${i}: ${g.typeText(kind)}`).join(", ")}): ${g.typeText(method.result)}`,
+    ),
   ];
   g.emitType(`type ${model.type} = { ${members.join("; ")} };`);
   const parameters = fields.map((field, i) => ({ name: `a${i}`, kind: field.kind, mutable: false }));
@@ -1544,11 +2058,23 @@ function constructorFunctions(g: Generator): void {
     return { method, list, body: g.scoped([...self, ...list], () => `return ${g.expression(method.result, 2)};`) };
   });
   if (random.chance(0.7)) {
-    for (const { method, list, body } of bodies) g.emit(`${name}.prototype.${method.name} = function (${signature(g, list, model.type)})${g.annotation(method.result)} {`, [body], `};`);
+    for (const { method, list, body } of bodies)
+      g.emit(
+        `${name}.prototype.${method.name} = function (${signature(g, list, model.type)})${g.annotation(method.result)} {`,
+        [body],
+        `};`,
+      );
   } else {
     g.emit(
       `${name}.prototype = {`,
-      [`constructor: ${name},`, ...bodies.flatMap(({ method, list, body }): Code[] => [`${method.name}(${signature(g, list, model.type)})${g.annotation(method.result)} {`, [body], `},`])],
+      [
+        `constructor: ${name},`,
+        ...bodies.flatMap(({ method, list, body }): Code[] => [
+          `${method.name}(${signature(g, list, model.type)})${g.annotation(method.result)} {`,
+          [body],
+          `},`,
+        ]),
+      ],
       `};`,
     );
   }
@@ -1568,7 +2094,13 @@ function builtinSubclasses(g: Generator): void {
       const species = random.pick(["", "", `static get [Symbol.species]() { return Array; }`]);
       g.emit(
         `class ${name} extends Array${g.typeArguments("number")} {`,
-        [`extra${a("number")} = ${g.int32(0)};`, `last()${a("number")} {`, [`return this[this.length - 1] + this.extra;`], `}`, ...(species ? [species] : [])],
+        [
+          `extra${a("number")} = ${g.int32(0)};`,
+          `last()${a("number")} {`,
+          [`return this[this.length - 1] + this.extra;`],
+          `}`,
+          ...(species ? [species] : []),
+        ],
         `}`,
         `const ${variable} = ${random.pick([`new ${name}()`, `${name}.of(${g.int32(0)}, ${g.int32(0)})`, `${name}.from([${g.int32(0)}])`])}${g.typed ? ` as ${name}` : ""};`,
         `${variable}.push(${g.int32(1)}, ${g.int32(1)});`,
@@ -1601,7 +2133,12 @@ function builtinSubclasses(g: Generator): void {
     case "Set": {
       g.emit(
         `class ${name} extends Set${g.typeArguments("number")} {`,
-        [`added${a("number")} = 0;`, `add(value${a("number")})${a("this")} {`, [`this.added = (this.added | 0) + 1;`, `return super.add(value ${random.pick(["| 0", "& 7", "+ 0"])});`], `}`],
+        [
+          `added${a("number")} = 0;`,
+          `add(value${a("number")})${a("this")} {`,
+          [`this.added = (this.added | 0) + 1;`, `return super.add(value ${random.pick(["| 0", "& 7", "+ 0"])});`],
+          `}`,
+        ],
         `}`,
         `const ${variable} = new ${name}([${g.int32(0)}, ${g.number(0)}, ${g.int32(0)}]);`,
         `${variable}.add(${g.int32(1)});`,
@@ -1615,7 +2152,12 @@ function builtinSubclasses(g: Generator): void {
       g.need("errorName");
       g.emit(
         `class ${name} extends ${base} {`,
-        [`code${a("number")};`, `constructor(message${a("string")}, code${a("number")}) {`, [`super(message);`, `this.code = code;`, ...(random.chance(0.5) ? [`this.name = "${name}";`] : [])], `}`],
+        [
+          `code${a("number")};`,
+          `constructor(message${a("string")}, code${a("number")}) {`,
+          [`super(message);`, `this.code = code;`, ...(random.chance(0.5) ? [`this.name = "${name}";`] : [])],
+          `}`,
+        ],
         `}`,
         `try {`,
         [`throw new ${name}("own " + ${g.string(1)}, ${g.int32(1)});`],
@@ -1630,7 +2172,12 @@ function builtinSubclasses(g: Generator): void {
     default: {
       g.emit(
         `class ${name}${g.typeArguments("T")} extends Promise${g.typeArguments("T")} {`,
-        [`static made = 0;`, `constructor(executor${a("(resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: unknown) => void) => void")}) {`, [`super(executor);`, `${name}.made++;`], `}`],
+        [
+          `static made = 0;`,
+          `constructor(executor${a("(resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: unknown) => void) => void")}) {`,
+          [`super(executor);`, `${name}.made++;`],
+          `}`,
+        ],
         `}`,
         `const ${variable} = ${name}.resolve(${g.int32(1)}).then(value => value + 1);`,
         `print("${variable} " + (${variable} instanceof ${name}) + " " + ${name}.made + " " + (await ${variable}) + " " + (Promise.resolve(${variable}) === ${variable}) + " " + (${name}.resolve(${variable}) === ${variable}));`,
@@ -1646,19 +2193,35 @@ function generators(g: Generator): void {
   g.need("log");
   g.need("errorName");
   const counter: Variable = { name: "i", kind: int32, mutable: false };
-  const delegate = random.pick([undefined, `yield* [${g.int32(0)}, ${g.int32(0)}];`, `yield* new Set([${g.int32(0)}]);`]);
+  const delegate = random.pick([
+    undefined,
+    `yield* [${g.int32(0)}, ${g.int32(0)}];`,
+    `yield* new Set([${g.int32(0)}]);`,
+  ]);
   g.emit(
     `function* ${name}(limit${a("number")})${a("Generator<number, string, number | undefined>")} {`,
     [
       `try {`,
       [
         `for (let i = 0; i < limit; i++) {`,
-        [`const sent = yield ${g.scoped([counter], () => g.int32(2))};`, `if (sent !== undefined) log.push("sent" + sent);`],
+        [
+          `const sent = yield ${g.scoped([counter], () => g.int32(2))};`,
+          `if (sent !== undefined) log.push("sent" + sent);`,
+        ],
         `}`,
         ...(delegate ? [delegate] : []),
         `return "done";`,
       ],
-      ...(random.chance(0.4) ? [`} catch (error) {`, [`log.push("inside " + errorName(error));`, ...(random.chance(0.5) ? [`yield -1;`] : []), `return "recovered";`]] : []),
+      ...(random.chance(0.4)
+        ? [
+            `} catch (error) {`,
+            [
+              `log.push("inside " + errorName(error));`,
+              ...(random.chance(0.5) ? [`yield -1;`] : []),
+              `return "recovered";`,
+            ],
+          ]
+        : []),
       `} finally {`,
       [`log.push("${name} closed");`],
       `}`,
@@ -1676,14 +2239,32 @@ function generators(g: Generator): void {
     },
     () => {
       const it = g.fresh("it");
-      return [`const ${it} = ${name}(3);`, ...(random.chance(0.7) ? [`${it}.next();`] : []), ...g.attempt([`"${it} thrown " + ${step(`${it}.throw(new RangeError("own thrown"))`)} + " " + ${step(`${it}.next()`)}`])];
+      return [
+        `const ${it} = ${name}(3);`,
+        ...(random.chance(0.7) ? [`${it}.next();`] : []),
+        ...g.attempt([
+          `"${it} thrown " + ${step(`${it}.throw(new RangeError("own thrown"))`)} + " " + ${step(`${it}.next()`)}`,
+        ]),
+      ];
     },
-    () => [`for (const value of ${name}(5)) {`, [`if (value ${random.pick([">", "<", "==="])} ${g.int32(0)}) ${random.pick(["break", "continue"])};`, `log.push("v" + value);`], `}`],
-    () => [`print("${g.fresh("spread")} " + [...${name}(${random.below(4)})].join() + " " + Math.max(...${name}(2)) + " " + Array.from(${name}(2), value => value * 2).join());`],
+    () => [
+      `for (const value of ${name}(5)) {`,
+      [
+        `if (value ${random.pick([">", "<", "==="])} ${g.int32(0)}) ${random.pick(["break", "continue"])};`,
+        `log.push("v" + value);`,
+      ],
+      `}`,
+    ],
+    () => [
+      `print("${g.fresh("spread")} " + [...${name}(${random.below(4)})].join() + " " + Math.max(...${name}(2)) + " " + Array.from(${name}(2), value => value * 2).join());`,
+    ],
     () => {
       const [first, third, rest] = [g.fresh("first"), g.fresh("third"), g.fresh("rest")];
       g.declare(first, number);
-      return [`const [${first}, , ${third} = ${g.int32(0)}, ...${rest}] = ${name}(${random.between(0, 5)});`, `print("${first} " + ${first} + " " + ${third} + " " + ${rest}.join());`];
+      return [
+        `const [${first}, , ${third} = ${g.int32(0)}, ...${rest}] = ${name}(${random.between(0, 5)});`,
+        `print("${first} " + ${first} + " " + ${third} + " " + ${rest}.join());`,
+      ];
     },
     () => [`const [${g.fresh("only")}] = ${name}(4);`],
     () => {
@@ -1691,7 +2272,14 @@ function generators(g: Generator): void {
       return [
         `const ${self}${a("{ it?: Generator<number> }")} = {};`,
         `${self}.it = (function* () {`,
-        [`try {`, [`${self}.it?.next();`], `} catch (error) {`, [`log.push("reentered " + errorName(error));`], `}`, `yield 1;`],
+        [
+          `try {`,
+          [`${self}.it?.next();`],
+          `} catch (error) {`,
+          [`log.push("reentered " + errorName(error));`],
+          `}`,
+          `yield 1;`,
+        ],
         `})();`,
         `${self}.it.next();`,
       ];
@@ -1711,51 +2299,113 @@ function asyncOrder(g: Generator): void {
   g.emit(
     `const ${order}${a("string[]")} = [];`,
     `async function ${work}(tag${a("string")}, turns${a("number")})${a("Promise<string>")} {`,
-    [`${order}.push(tag + " starts");`, `for (let i = 0; i < turns; i++) {`, [`await ${random.pick(["null", "i", "Promise.resolve(i)"])};`, `${order}.push(tag + i);`], `}`, `return tag;`],
+    [
+      `${order}.push(tag + " starts");`,
+      `for (let i = 0; i < turns; i++) {`,
+      [`await ${random.pick(["null", "i", "Promise.resolve(i)"])};`, `${order}.push(tag + i);`],
+      `}`,
+      `return tag;`,
+    ],
     `}`,
   );
   const pieces: (() => Code[])[] = [
-    () => [`Promise.resolve(${g.int32(1)}).then(value => ${order}.push("then " + value)).then(value => ${order}.push("length " + value));`],
+    () => [
+      `Promise.resolve(${g.int32(1)}).then(value => ${order}.push("then " + value)).then(value => ${order}.push("length " + value));`,
+    ],
     () => [`${work}("a", ${random.below(3)}).then(tag => ${order}.push("done " + tag));`],
     () => [`${work}("b", ${random.below(3)}).then(tag => ${order}.push("done " + tag));`],
-    () => [`Promise.resolve({ then(resolve${a("(value: number) => void")}) {`, [`${order}.push("then is called");`, `resolve(${g.int32(0)});`], `} }).then(value => ${order}.push("thenable " + value));`],
-    () => [`Promise.reject(new Error("own rejected")).catch(error => ${order}.push(errorName(error))).finally(() => ${order}.push("finally"));`],
+    () => [
+      `Promise.resolve({ then(resolve${a("(value: number) => void")}) {`,
+      [`${order}.push("then is called");`, `resolve(${g.int32(0)});`],
+      `} }).then(value => ${order}.push("thenable " + value));`,
+    ],
+    () => [
+      `Promise.reject(new Error("own rejected")).catch(error => ${order}.push(errorName(error))).finally(() => ${order}.push("finally"));`,
+    ],
     () => [
       `(async () => {`,
-      [`try {`, [`await Promise.reject(new RangeError("own awaited"));`], `} catch (error) {`, [`${order}.push("caught " + errorName(error));`], `} finally {`, [`${order}.push("cleanup");`], `}`],
+      [
+        `try {`,
+        [`await Promise.reject(new RangeError("own awaited"));`],
+        `} catch (error) {`,
+        [`${order}.push("caught " + errorName(error));`],
+        `} finally {`,
+        [`${order}.push("cleanup");`],
+        `}`,
+      ],
       `})();`,
     ],
-    () => [`Promise.${random.pick(["all", "allSettled", "race", "any"])}([${g.int32(0)}, Promise.resolve(${g.int32(0)}), ${work}("c", 1)]).then(result => ${order}.push("combined " + JSON.stringify(result)));`],
+    () => [
+      `Promise.${random.pick(["all", "allSettled", "race", "any"])}([${g.int32(0)}, Promise.resolve(${g.int32(0)}), ${work}("c", 1)]).then(result => ${order}.push("combined " + JSON.stringify(result)));`,
+    ],
     () => [
       `async function* ${ticks}(limit${a("number")}) {`,
-      [`try {`, [`for (let i = 0; i < limit; i++) {`, [`${order}.push("tick" + i);`, `yield i;`], `}`], `} finally {`, [`${order}.push("ticks end");`], `}`],
+      [
+        `try {`,
+        [`for (let i = 0; i < limit; i++) {`, [`${order}.push("tick" + i);`, `yield i;`], `}`],
+        `} finally {`,
+        [`${order}.push("ticks end");`],
+        `}`,
+      ],
       `}`,
       `(async () => {`,
-      [`for await (const tick of ${ticks}(3)) {`, [`${order}.push("got" + tick);`, ...(random.chance(0.5) ? [`if (tick === 1) break;`] : [])], `}`],
+      [
+        `for await (const tick of ${ticks}(3)) {`,
+        [`${order}.push("got" + tick);`, ...(random.chance(0.5) ? [`if (tick === 1) break;`] : [])],
+        `}`,
+      ],
       `})();`,
     ],
-    () => [`new Promise${g.typeArguments("number")}(resolve => {`, [`${order}.push("executor");`, `resolve(${g.int32(0)});`, `${order}.push("resolved");`], `}).then(value => ${order}.push("made " + value));`],
+    () => [
+      `new Promise${g.typeArguments("number")}(resolve => {`,
+      [`${order}.push("executor");`, `resolve(${g.int32(0)});`, `${order}.push("resolved");`],
+      `}).then(value => ${order}.push("made " + value));`,
+    ],
     () => [`${order}.push("top " + (await ${work}("t", ${random.below(2)})));`],
-    () => [`Promise.resolve().then(() => {`, [`${order}.push("outer");`, `Promise.resolve().then(() => ${order}.push("inner"));`], `}).then(() => ${order}.push("after outer"));`],
-    () => [`${order}.push("awaited " + (await { then(resolve${a("(value: string) => void")}) { resolve("thenable"); } }));`],
+    () => [
+      `Promise.resolve().then(() => {`,
+      [`${order}.push("outer");`, `Promise.resolve().then(() => ${order}.push("inner"));`],
+      `}).then(() => ${order}.push("after outer"));`,
+    ],
+    () => [
+      `${order}.push("awaited " + (await { then(resolve${a("(value: string) => void")}) { resolve("thenable"); } }));`,
+    ],
     () => {
       const pending = g.fresh("pending");
-      return [`const ${pending} = ${work}("d", ${random.below(3)});`, `${order}.push("started d");`, `${order}.push("joined " + (await ${pending}));`];
+      return [
+        `const ${pending} = ${work}("d", ${random.below(3)});`,
+        `${order}.push("started d");`,
+        `${order}.push("joined " + (await ${pending}));`,
+      ];
     },
     () => [`(async () => {`, [`${order}.push("nested " + (await ${work}("e", ${random.below(2)})));`], `})();`],
     () => [
       `try {`,
-      [`await { then(resolve${a("(value: number) => void")}, reject${a("(reason: unknown) => void")}) {`, [`${order}.push("rejecting");`, `reject(new TypeError("own refused"));`], `} };`],
+      [
+        `await { then(resolve${a("(value: number) => void")}, reject${a("(reason: unknown) => void")}) {`,
+        [`${order}.push("rejecting");`, `reject(new TypeError("own refused"));`],
+        `} };`,
+      ],
       `} catch (error) {`,
       [`${order}.push("refused " + errorName(error));`],
       `}`,
     ],
     () => [`${order}.push("value " + (await Promise.resolve(${g.int32(0)})) + (await ${g.int32(0)}));`],
-    () => [`for (const flag of [true, false]) ${order}.push("maybe " + (await Promise.resolve(flag ? ${g.int32(0)} : { then(resolve${a("(value: string) => void")}) { resolve("from thenable"); } })));`],
-    () => [`(async () => {`, [`await null;`, `${order}.push("one turn");`, `await null;`, `await null;`, `${order}.push("three turns");`], `})();`],
+    () => [
+      `for (const flag of [true, false]) ${order}.push("maybe " + (await Promise.resolve(flag ? ${g.int32(0)} : { then(resolve${a("(value: string) => void")}) { resolve("from thenable"); } })));`,
+    ],
+    () => [
+      `(async () => {`,
+      [`await null;`, `${order}.push("one turn");`, `await null;`, `await null;`, `${order}.push("three turns");`],
+      `})();`,
+    ],
   ];
   g.emitSome(pieces, random.between(3, 5));
-  g.emit(`${order}.push("sync end");`, `for (let i = 0; i < 12; i++) await null;`, `print("${order} " + ${order}.join(", "));`);
+  g.emit(
+    `${order}.push("sync end");`,
+    `for (let i = 0; i < 12; i++) await null;`,
+    `print("${order} " + ${order}.join(", "));`,
+  );
 }
 
 function destructuring(g: Generator): void {
@@ -1764,7 +2414,10 @@ function destructuring(g: Generator): void {
     () => {
       const element = random.pick([int32, number]);
       const [first, second, rest] = [g.fresh("d"), g.fresh("d"), g.fresh("rest")];
-      const code = [`const [${first} = ${g.expression(element, 1)}, ${second} = ${first}, ...${rest}] = ${g.cast(g.array(element, 1), g.typeText(arrayOf(element)))};`, `print("${first} " + ${first} + " " + ${second} + " " + ${rest}.length + ":" + ${rest}.join());`];
+      const code = [
+        `const [${first} = ${g.expression(element, 1)}, ${second} = ${first}, ...${rest}] = ${g.cast(g.array(element, 1), g.typeText(arrayOf(element)))};`,
+        `print("${first} " + ${first} + " " + ${second} + " " + ${rest}.length + ":" + ${rest}.join());`,
+      ];
       g.declare(first, number);
       g.declare(rest, arrayOf(element));
       return code;
@@ -1775,7 +2428,10 @@ function destructuring(g: Generator): void {
       const fields = fieldsOf(holder.kind);
       const field = random.pick(fields);
       const [picked, others] = [g.fresh("picked"), g.fresh("others")];
-      const code = [`const { ${field.name}: ${picked}, ...${others} } = ${holder.name};`, `print("${picked} " + ${g.textOf(picked, field.kind)} + " " + ${g.keysOf(others)});`];
+      const code = [
+        `const { ${field.name}: ${picked}, ...${others} } = ${holder.name};`,
+        `print("${picked} " + ${g.textOf(picked, field.kind)} + " " + ${g.keysOf(others)});`,
+      ];
       g.declare(picked, field.kind);
       return code;
     },
@@ -1784,12 +2440,19 @@ function destructuring(g: Generator): void {
       if (!holder) return undefined;
       const field = random.pick(fieldsOf(holder.kind));
       const picked = g.fresh("picked");
-      return [`const { [${g.computedKey(field.name)}]: ${picked} } = ${g.cast(holder.name)};`, `print("${picked} " + ${g.show(picked)});`];
+      return [
+        `const { [${g.computedKey(field.name)}]: ${picked} } = ${g.cast(holder.name)};`,
+        `print("${picked} " + ${g.show(picked)});`,
+      ];
     },
     () => {
       const [head, tail, size] = [g.fresh("head"), g.fresh("tail"), g.fresh("size")];
       const text = g.string(1);
-      const code = [`const [${head} = "none", ...${tail}] = ${text};`, `const { length: ${size} } = ${text};`, `print("${head} " + ${head} + " " + ${tail}.length + " " + ${size});`];
+      const code = [
+        `const [${head} = "none", ...${tail}] = ${text};`,
+        `const { length: ${size} } = ${text};`,
+        `print("${head} " + ${head} + " " + ${tail}.length + " " + ${size});`,
+      ];
       g.declare(head, string);
       g.declare(size, int32);
       return code;
@@ -1798,7 +2461,10 @@ function destructuring(g: Generator): void {
       const places = g.writablePlaces(kind => kind.is === "int32" || kind.is === "number");
       if (places.length < 2) return undefined;
       const [left, right] = random.sample(places, 2);
-      return [`[${left.text}, ${right.text}] = [${right.text}, ${left.text}];`, `print("${g.fresh("swapped")} " + ${left.text} + " " + ${right.text});`];
+      return [
+        `[${left.text}, ${right.text}] = [${right.text}, ${left.text}];`,
+        `print("${g.fresh("swapped")} " + ${left.text} + " " + ${right.text});`,
+      ];
     },
     () => {
       const take = g.fresh("take");
@@ -1814,7 +2480,10 @@ function destructuring(g: Generator): void {
       const table = g.variable(kind => kind.is === "map");
       if (!table) return undefined;
       g.need("log");
-      return [`for (const [key, value] of ${table.name}) log.push(key + "=>" + value);`, `flush("${g.fresh("entries")}");`];
+      return [
+        `for (const [key, value] of ${table.name}) log.push(key + "=>" + value);`,
+        `flush("${g.fresh("entries")}");`,
+      ];
     },
   ];
   g.emitSome(pieces, 3);
@@ -1823,7 +2492,11 @@ function destructuring(g: Generator): void {
 function spreads(g: Generator): void {
   const { random } = g;
   const collect = g.fresh("collect");
-  g.emit(`function ${collect}(...values${g.annotation("any[]")})${g.annotation("string")} {`, [`return values.length + ":" + values.map(value => typeof value + String(value)).join();`], `}`);
+  g.emit(
+    `function ${collect}(...values${g.annotation("any[]")})${g.annotation("string")} {`,
+    [`return values.length + ":" + values.map(value => typeof value + String(value)).join();`],
+    `}`,
+  );
   const sources = () =>
     random.weighted<string>([
       [3, `...${g.array(random.pick([int32, number, string]), 1)}`],
@@ -1842,8 +2515,12 @@ function spreads(g: Generator): void {
     const field = random.pick(holder.kind.shape.fields);
     const copy = g.fresh("copy");
     const value = g.expression(field.kind, 1);
-    g.emit(`const ${copy}${g.annotation(holder.kind)} = ${random.chance(0.5) ? `{ ...${holder.name}, ${field.name}: ${value} }` : `{ ${field.name}: ${value}, ...${g.cast(holder.name)} }`};`);
-    g.emit(`print("${copy} " + ${g.keysOf(copy)} + " " + (${copy} === ${holder.name}) + " " + ${g.textOf(`${copy}.${field.name}`, field.kind)});`);
+    g.emit(
+      `const ${copy}${g.annotation(holder.kind)} = ${random.chance(0.5) ? `{ ...${holder.name}, ${field.name}: ${value} }` : `{ ${field.name}: ${value}, ...${g.cast(holder.name)} }`};`,
+    );
+    g.emit(
+      `print("${copy} " + ${g.keysOf(copy)} + " " + (${copy} === ${holder.name}) + " " + ${g.textOf(`${copy}.${field.name}`, field.kind)});`,
+    );
     g.declare(copy, holder.kind);
   }
   // A spread takes the fields of an instance and leaves its class behind.
@@ -1851,10 +2528,19 @@ function spreads(g: Generator): void {
   if (instance) {
     const field = random.pick(fieldsOf(instance.kind));
     const own = g.fresh("own");
-    g.emit(`const ${own} = { ...${instance.name} };`, `print("${own} " + ${g.keysOf(own)} + " " + (Object.getPrototypeOf(${own}) === Object.prototype) + " " + ${g.textOf(`${own}.${field.name}`, field.kind)});`);
+    g.emit(
+      `const ${own} = { ...${instance.name} };`,
+      `print("${own} " + ${g.keysOf(own)} + " " + (Object.getPrototypeOf(${own}) === Object.prototype) + " " + ${g.textOf(`${own}.${field.name}`, field.kind)});`,
+    );
   }
-  if (random.chance(0.5)) g.emit(`print("${g.fresh("odd")} " + JSON.stringify({ ...${g.cast("null")}, ...${g.cast('"ab"')}, ...[${g.int32(0)}], ...${g.cast(g.int32(0))} }));`);
-  if (random.chance(0.5)) g.emit(`print("${g.fresh("passed")} " + (function (..._${g.annotation("number[]")}) { return [...arguments].join() + arguments.length; })(${g.int32(0)}, ...[${g.int32(0)}, ${g.int32(0)}]));`);
+  if (random.chance(0.5))
+    g.emit(
+      `print("${g.fresh("odd")} " + JSON.stringify({ ...${g.cast("null")}, ...${g.cast('"ab"')}, ...[${g.int32(0)}], ...${g.cast(g.int32(0))} }));`,
+    );
+  if (random.chance(0.5))
+    g.emit(
+      `print("${g.fresh("passed")} " + (function (..._${g.annotation("number[]")}) { return [...arguments].join() + arguments.length; })(${g.int32(0)}, ...[${g.int32(0)}, ${g.int32(0)}]));`,
+    );
 }
 
 function optionalChains(g: Generator): boolean {
@@ -1865,7 +2551,11 @@ function optionalChains(g: Generator): boolean {
   const missing = random.pick(["undefined", "null"]);
   const field = random.pick(fieldsOf(holder.kind));
   g.need("mix");
-  g.emit(`function ${maybe}(present${g.annotation("boolean")})${g.annotation(`${g.typeText(holder.kind)} | ${missing}`)} {`, [`return present ? ${holder.name} : ${missing};`], `}`);
+  g.emit(
+    `function ${maybe}(present${g.annotation("boolean")})${g.annotation(`${g.typeText(holder.kind)} | ${missing}`)} {`,
+    [`return present ? ${holder.name} : ${missing};`],
+    `}`,
+  );
   const sights = [
     `String(${maybe}(true)?.${field.name})`,
     `String(${maybe}(false)?.${field.name})`,
@@ -1877,7 +2567,8 @@ function optionalChains(g: Generator): boolean {
     `String(delete ${g.cast(`${maybe}(false)`)}?.${field.name})`,
   ];
   if (holder.kind.is === "instance") {
-    for (const method of methodsOf(holder.kind.of)) sights.push(`String(${maybe}(${g.boolean(1)})?.${method.name}?.(${g.argumentsFor(method.parameters, 0)}))`);
+    for (const method of methodsOf(holder.kind.of))
+      sights.push(`String(${maybe}(${g.boolean(1)})?.${method.name}?.(${g.argumentsFor(method.parameters, 0)}))`);
   }
   g.emit(`print("${maybe} " + ${random.sample(sights, random.between(3, 5)).join(` + " " + `)});`);
   return true;
@@ -1904,7 +2595,12 @@ function finallyFlow(g: Generator): void {
       [
         `try {`,
         [`if (i === n) ${action("t")}`, `trace.push("b" + i);`, `if (i === ${random.below(4)}) ${action("u")}`],
-        ...(random.chance(0.7) ? [`} catch (error) {`, [`trace.push("c" + errorName(error));`, `if (i === ${random.below(4)}) ${action("c")}`]] : []),
+        ...(random.chance(0.7)
+          ? [
+              `} catch (error) {`,
+              [`trace.push("c" + errorName(error));`, `if (i === ${random.below(4)}) ${action("c")}`],
+            ]
+          : []),
         `} finally {`,
         [`trace.push("f" + i);`, ...(random.chance(0.6) ? [`if (i === ${random.below(4)}) ${action("f")}`] : [])],
         `}`,
@@ -1938,7 +2634,10 @@ function symbols(g: Generator): void {
       const holder = g.fresh("primitive");
       return [
         `const ${holder} = { [Symbol.toPrimitive](hint${a("string")}) {`,
-        [`log.push(hint);`, `return hint === "number" ? ${g.int32(0)} : hint === "string" ? ${g.string(0)} : ${random.chance(0.5) ? g.int32(0) : g.string(0)};`],
+        [
+          `log.push(hint);`,
+          `return hint === "number" ? ${g.int32(0)} : hint === "string" ? ${g.string(0)} : ${random.chance(0.5) ? g.int32(0) : g.string(0)};`,
+        ],
         `} };`,
         `print("${holder} " + +${holder} + " " + \`\${${holder}}\` + " " + (${g.cast(holder)} + 1) + " " + (${g.cast(holder)} * 2) + " " + (${g.cast(holder)} == ${g.int32(0)}) + " " + [1, 2, 3][${g.cast(holder)}] + " " + String(${holder}) + " " + (${g.cast(holder)} < 5));`,
         `flush("${holder}");`,
@@ -1948,7 +2647,11 @@ function symbols(g: Generator): void {
       const name = g.fresh("Even");
       return [
         `class ${name} {`,
-        [`static [Symbol.hasInstance](value${a("unknown")})${a("boolean")} {`, [`return typeof value === "number" && value % ${random.between(2, 3)} === 0;`], `}`],
+        [
+          `static [Symbol.hasInstance](value${a("unknown")})${a("boolean")} {`,
+          [`return typeof value === "number" && value % ${random.between(2, 3)} === 0;`],
+          `}`,
+        ],
         `}`,
         `print("${name} " + ${g.listing(`[${g.int32(0)}, ${g.int32(0)}, 6, "6"]`, "value", `(${g.cast("value")} instanceof ${name})`)} + " " + (new ${name}() instanceof ${name}));`,
       ];
@@ -1968,7 +2671,13 @@ function symbols(g: Generator): void {
             `return {`,
             [
               `next: () => (current <= last ? { value: current++, done: false } : { value: -1, done: true }),`,
-              ...(closes ? [`return() {`, [`log.push("${range} closed at " + current);`, `return { value: -1, done: true };`], `},`] : []),
+              ...(closes
+                ? [
+                    `return() {`,
+                    [`log.push("${range} closed at " + current);`, `return { value: -1, done: true };`],
+                    `},`,
+                  ]
+                : []),
             ],
             `};`,
           ],
@@ -2039,12 +2748,21 @@ function taggedTemplates(g: Generator): void {
     [`${seen}.push(strings);`, `return strings.join("_") + "|" + strings.raw.join("_") + "|" + values.join();`],
     `}`,
     `function ${use}(value${g.annotation("number")})${g.annotation("string")} {`,
-    ["return " + tag + "`a${value}\\n${" + g.scoped([{ name: "value", kind: int32, mutable: false }], () => g.expression(g.someKind(true), 1)) + "}\\u0041`;"],
+    [
+      "return " +
+        tag +
+        "`a${value}\\n${" +
+        g.scoped([{ name: "value", kind: int32, mutable: false }], () => g.expression(g.someKind(true), 1)) +
+        "}\\u0041`;",
+    ],
     `}`,
     `print("${tag} " + ${use}(${g.int32(0)}) + " " + ${use}(${g.int32(0)}) + " " + ${tag}\`a\${1}\\n\${2}\\u0041\`);`,
     `print("${seen} " + (${seen}[0] === ${seen}[1]) + " " + (${seen}[0] === ${seen}[2]) + " " + Object.isFrozen(${seen}[0]) + " " + Object.isFrozen(${seen}[0].raw) + " " + ${seen}[0].length + " " + Array.isArray(${seen}[0]));`,
   );
-  if (random.chance(0.5)) g.emit(...g.attempt([`"${seen} store " + (${g.cast(`${seen}[0]`)}[0] = "changed")`, `"${seen} after " + ${use}(3)`]));
+  if (random.chance(0.5))
+    g.emit(
+      ...g.attempt([`"${seen} store " + (${g.cast(`${seen}[0]`)}[0] = "changed")`, `"${seen} after " + ${use}(3)`]),
+    );
   g.declare(use, { is: "function", parameters: [int32], result: string });
 }
 
@@ -2056,7 +2774,9 @@ function argumentsObjects(g: Generator): void {
       const name = g.fresh("count");
       return [
         `function ${name}(${rest})${g.annotation("string")} {`,
-        [`return arguments.length + ":" + Array.prototype.join.call(arguments, "-") + ":" + typeof arguments + ":" + Object.prototype.toString.call(arguments);`],
+        [
+          `return arguments.length + ":" + Array.prototype.join.call(arguments, "-") + ":" + typeof arguments + ":" + Object.prototype.toString.call(arguments);`,
+        ],
         `}`,
         `print("${name} " + ${name}() + " " + ${name}(${g.int32(0)}, ${g.string(0)}) + " " + ${name}(undefined) + " " + ${name}(...[1, 2, 3]));`,
       ];
@@ -2064,8 +2784,16 @@ function argumentsObjects(g: Generator): void {
     () => {
       const name = g.fresh("change");
       return [
-        `function ${name}(a${g.annotation("number")}, b${g.annotation("number")} = 5)${g.annotation("string")} {`.replace(random.chance(0.5) ? " = 5" : "\0", ""),
-        [`arguments[0] = ${g.int32(0)};`, `a += 1;`, `arguments.length = 1;`, `return a + ":" + arguments[0] + ":" + arguments[1] + ":" + arguments.length + ":" + b;`],
+        `function ${name}(a${g.annotation("number")}, b${g.annotation("number")} = 5)${g.annotation("string")} {`.replace(
+          random.chance(0.5) ? " = 5" : "\0",
+          "",
+        ),
+        [
+          `arguments[0] = ${g.int32(0)};`,
+          `a += 1;`,
+          `arguments.length = 1;`,
+          `return a + ":" + arguments[0] + ":" + arguments[1] + ":" + arguments.length + ":" + b;`,
+        ],
         `}`,
         `print("${name} " + ${name}(${g.int32(0)}, ${g.int32(0)}) + " " + ${g.cast(name)}(${g.int32(0)}));`,
       ];
@@ -2085,7 +2813,12 @@ function argumentsObjects(g: Generator): void {
       const name = g.fresh("inner");
       return [
         `function ${name}(${rest})${g.annotation("number")} {`,
-        [`const total = () => {`, [`let sum = 0;`, `for (let i = 0; i < arguments.length; i++) sum += arguments[i];`, `return sum;`], `};`, `return total();`],
+        [
+          `const total = () => {`,
+          [`let sum = 0;`, `for (let i = 0; i < arguments.length; i++) sum += arguments[i];`, `return sum;`],
+          `};`,
+          `return total();`,
+        ],
         `}`,
         `print("${name} " + ${name}(${g.int32(0)}, ${g.number(0)}, ${g.int32(0)}) + " " + ${name}());`,
       ];
@@ -2112,7 +2845,10 @@ function parameters(g: Generator): void {
       g.declare(name, { is: "function", parameters: [int32, int32, int32], result: string });
       return [
         `function ${name}(first${a("number")}, ...others${a("number[]")})${a("string")} {`,
-        [`others.push(first);`, `return first + ":" + others.length + ":" + others.join() + ":" + Array.isArray(others);`],
+        [
+          `others.push(first);`,
+          `return first + ":" + others.length + ":" + others.join() + ":" + Array.isArray(others);`,
+        ],
         `}`,
         `print("${name} " + ${name}(${g.int32(0)}) + " " + ${name}(${g.int32(0)}, ${g.int32(0)}, ${g.number(0)}) + " " + ${name}(...${g.cast(g.cast(g.array(int32, 1), "number[]"), "[number, ...number[]]")}) + " " + ${name}.length);`,
       ];
@@ -2146,12 +2882,20 @@ function objectFunctions(g: Generator): void {
   const holder = g.variable(kind => fieldsOf(kind).length > 0);
   const text = (value: string) => `String(${value})`;
   const pieces: (() => Code[] | undefined)[] = [
-    () => holder && [`print("${g.fresh("entries")} " + Object.entries(${holder.name}).map(([key, value]) => key + "=" + ${text("value")}).join("&") + " " + Object.values(${holder.name}).length + " " + Object.getOwnPropertyNames(${holder.name}).join());`],
-    () => holder && [`print("${g.fresh("turned")} " + Object.keys(Object.fromEntries(Object.entries(${holder.name}).reverse())).join() + " " + Object.keys(Object.assign({}, ${holder.name}, { zz: 1 })).join());`],
+    () =>
+      holder && [
+        `print("${g.fresh("entries")} " + Object.entries(${holder.name}).map(([key, value]) => key + "=" + ${text("value")}).join("&") + " " + Object.values(${holder.name}).length + " " + Object.getOwnPropertyNames(${holder.name}).join());`,
+      ],
+    () =>
+      holder && [
+        `print("${g.fresh("turned")} " + Object.keys(Object.fromEntries(Object.entries(${holder.name}).reverse())).join() + " " + Object.keys(Object.assign({}, ${holder.name}, { zz: 1 })).join());`,
+      ],
     () => {
       if (!holder) return undefined;
       const field = random.pick(fieldsOf(holder.kind));
-      return [`print("${g.fresh("descriptor")} " + JSON.stringify(Object.getOwnPropertyDescriptor(${holder.name}, ${g.computedKey(field.name)}), (key, value) => (typeof value === "bigint" ? "big" : value)) + " " + Object.getOwnPropertyDescriptor(${holder.name}, "nothing"));`];
+      return [
+        `print("${g.fresh("descriptor")} " + JSON.stringify(Object.getOwnPropertyDescriptor(${holder.name}, ${g.computedKey(field.name)}), (key, value) => (typeof value === "bigint" ? "big" : value)) + " " + Object.getOwnPropertyDescriptor(${holder.name}, "nothing"));`,
+      ];
     },
     () => {
       const name = g.fresh("ordered");
@@ -2199,16 +2943,28 @@ function proxies(g: Generator): void {
   const traps: Code[] = [];
   const all: [string, string, string][] = [
     ["get", `target, key, receiver`, random.pick([`Reflect.get(target, key, receiver)`, `${g.cast("target")}[key]`])],
-    ["set", `target, key, value, receiver`, random.pick([`Reflect.set(target, key, value, receiver)`, `((${g.cast("target")}[key] = value), true)`])],
+    [
+      "set",
+      `target, key, value, receiver`,
+      random.pick([`Reflect.set(target, key, value, receiver)`, `((${g.cast("target")}[key] = value), true)`]),
+    ],
     ["has", `target, key`, random.pick([`Reflect.has(target, key)`, `key in target`])],
-    ["deleteProperty", `target, key`, random.pick([`Reflect.deleteProperty(target, key)`, `delete ${g.cast("target")}[key]`])],
+    [
+      "deleteProperty",
+      `target, key`,
+      random.pick([`Reflect.deleteProperty(target, key)`, `delete ${g.cast("target")}[key]`]),
+    ],
     ["ownKeys", `target`, `Reflect.ownKeys(target)`],
     ["getOwnPropertyDescriptor", `target, key`, `Reflect.getOwnPropertyDescriptor(target, key)`],
     ["defineProperty", `target, key, descriptor`, `Reflect.defineProperty(target, key, descriptor)`],
     ["getPrototypeOf", `target`, `Reflect.getPrototypeOf(target)`],
   ];
   for (const [name, list, forward] of random.sample(all, random.between(1, 5))) {
-    traps.push(`${name}(${list}) {`, [`${trace}.push("${name}"${list.includes("key") ? ` + ":" + String(key)` : ""});`, `return ${forward};`], `},`);
+    traps.push(
+      `${name}(${list}) {`,
+      [`${trace}.push("${name}"${list.includes("key") ? ` + ":" + String(key)` : ""});`, `return ${forward};`],
+      `},`,
+    );
   }
   const holder = g.variable(kind => fieldsOf(kind).length > 0);
   const name = g.fresh("proxy");
@@ -2223,7 +2979,17 @@ function proxies(g: Generator): void {
       [`return (value + ${g.int32(0)}) | 0;`],
       `}`,
       `const ${name} = new Proxy(${target}, {`,
-      [`apply(callee, receiver, list) {`, [`${trace}.push("apply:" + list.length);`, `return ${random.pick([`Reflect.apply(callee, receiver, list)`, `callee.apply(receiver, ${g.cast("list", "[number]")})`])} + 1;`], `},`, `construct(callee, list) {`, [`${trace}.push("construct");`, `return { made: list.length };`], `},`],
+      [
+        `apply(callee, receiver, list) {`,
+        [
+          `${trace}.push("apply:" + list.length);`,
+          `return ${random.pick([`Reflect.apply(callee, receiver, list)`, `callee.apply(receiver, ${g.cast("list", "[number]")})`])} + 1;`,
+        ],
+        `},`,
+        `construct(callee, list) {`,
+        [`${trace}.push("construct");`, `return { made: list.length };`],
+        `},`,
+      ],
       `});`,
       `print("${name} " + ${name}(${g.int32(0)}) + " " + ${name}.call(null, ${g.int32(0)}) + " " + JSON.stringify(new ${g.cast(name)}(1, 2)) + " " + typeof ${name});`,
     );
@@ -2248,21 +3014,37 @@ function json(g: Generator): void {
   const big = `(key${a("string")}, value${a("unknown")}) => (typeof value === "bigint" ? "big" : value)`;
   const holder = g.variable(kind => fieldsOf(kind).length > 0);
   const pieces: (() => Code[] | undefined)[] = [
-    () => [`print("${g.fresh("odd")} " + JSON.stringify([NaN, -0, Infinity, undefined, () => 1, Symbol("s"), null, ${g.number(0)}, , "\\u2028\\ud800"]) + " " + JSON.stringify({ a: undefined, b: () => 1, c: Symbol("s"), d: ${g.number(0)} }) + " " + JSON.stringify(undefined) + " " + JSON.stringify(${g.string(0)}));`],
-    () => holder && [`print("${g.fresh("text")} " + JSON.stringify(${holder.name}, ${big}, ${random.pick(["0", "1", '"-"'])}).replaceAll("\\n", "~"));`],
+    () => [
+      `print("${g.fresh("odd")} " + JSON.stringify([NaN, -0, Infinity, undefined, () => 1, Symbol("s"), null, ${g.number(0)}, , "\\u2028\\ud800"]) + " " + JSON.stringify({ a: undefined, b: () => 1, c: Symbol("s"), d: ${g.number(0)} }) + " " + JSON.stringify(undefined) + " " + JSON.stringify(${g.string(0)}));`,
+    ],
+    () =>
+      holder && [
+        `print("${g.fresh("text")} " + JSON.stringify(${holder.name}, ${big}, ${random.pick(["0", "1", '"-"'])}).replaceAll("\\n", "~"));`,
+      ],
     () => {
       if (!holder) return undefined;
       const names = fieldsOf(holder.kind)
         .filter(field => field.kind.is !== "bigint")
         .map(field => field.name);
       if (names.length === 0) return undefined;
-      return [`print("${g.fresh("listed")} " + JSON.stringify({ ...${holder.name}, ${names[0]}: 1 }, [${random.shuffled([...names, "nothing"]).slice(0, 3).map(name => `"${name}"`).join(", ")}]));`];
+      return [
+        `print("${g.fresh("listed")} " + JSON.stringify({ ...${holder.name}, ${names[0]}: 1 }, [${random
+          .shuffled([...names, "nothing"])
+          .slice(0, 3)
+          .map(name => `"${name}"`)
+          .join(", ")}]));`,
+      ];
     },
     () => {
       const name = g.fresh("Custom");
       return [
         `class ${name} {`,
-        [`inner = ${g.int32(0)};`, `toJSON(key${a("string")}) {`, [`return { key, inner: this.inner, nested: key === "" ? new ${name}() : null };`], `}`],
+        [
+          `inner = ${g.int32(0)};`,
+          `toJSON(key${a("string")}) {`,
+          [`return { key, inner: this.inner, nested: key === "" ? new ${name}() : null };`],
+          `}`,
+        ],
         `}`,
         `print("${name} " + JSON.stringify(new ${name}()) + " " + JSON.stringify({ held: new ${name}() }) + " " + JSON.stringify([new ${name}()]));`,
       ];
@@ -2272,24 +3054,37 @@ function json(g: Generator): void {
       return [
         `const ${visits}${a("string[]")} = [];`,
         `const ${visits}Result = JSON.parse('{"b":[1,{"c":2}],"a":-0,"2":"two","1":1e3,"__proto__":{"x":1}}', function (${g.typed ? "this: any, " : ""}key${a("string")}, value${a("any")}) {`,
-        [`${visits}.push(key + ":" + typeof value);`, `return typeof value === "number" ? value ${random.pick(["+ 1", "* 2", "| 0"])} : ${random.chance(0.3) ? `key === "c" ? undefined : value` : "value"};`],
+        [
+          `${visits}.push(key + ":" + typeof value);`,
+          `return typeof value === "number" ? value ${random.pick(["+ 1", "* 2", "| 0"])} : ${random.chance(0.3) ? `key === "c" ? undefined : value` : "value"};`,
+        ],
         `});`,
         `print("${visits} " + ${visits}.join() + " " + JSON.stringify(${visits}Result) + " " + Object.keys(${visits}Result).join() + " " + (Object.getPrototypeOf(${visits}Result) === Object.prototype));`,
       ];
     },
     () => {
-      if (!holder || holder.kind.is !== "record" || holder.kind.shape.fields.some(field => field.kind.is === "bigint")) return undefined;
+      if (!holder || holder.kind.is !== "record" || holder.kind.shape.fields.some(field => field.kind.is === "bigint"))
+        return undefined;
       const back = g.fresh("back");
       const code: Code[] = [`const ${back}${g.annotation(holder.kind)} = JSON.parse(JSON.stringify(${holder.name}));`];
       // NaN, -0 and undefined do not survive, so only a shape of int32, string and boolean fields goes on as a regular variable.
-      if (holder.kind.shape.fields.every(field => ["int32", "string", "boolean"].includes(field.kind.is))) code.push(...g.look(g.declare(back, holder.kind)));
+      if (holder.kind.shape.fields.every(field => ["int32", "string", "boolean"].includes(field.kind.is)))
+        code.push(...g.look(g.declare(back, holder.kind)));
       else code.push(`print("${back} " + ${g.keysOf(back)});`);
       return code;
     },
-    () => g.attempt([`"${g.fresh("bad")} " + JSON.parse(${random.pick([`"{"`, `""`, `"[1,]"`, `"{'a':1}"`, `"01"`, `"nul"`])})`, `"${g.fresh("big")} " + JSON.stringify({ n: ${g.bigint(0)} })`]),
+    () =>
+      g.attempt([
+        `"${g.fresh("bad")} " + JSON.parse(${random.pick([`"{"`, `""`, `"[1,]"`, `"{'a':1}"`, `"01"`, `"nul"`])})`,
+        `"${g.fresh("big")} " + JSON.stringify({ n: ${g.bigint(0)} })`,
+      ]),
     () => {
       const ring = g.fresh("ring");
-      return [`const ${ring}${a("{ inner?: unknown }")} = {};`, `${ring}.inner = ${ring};`, ...g.attempt([`"${ring} " + JSON.stringify(${ring})`])];
+      return [
+        `const ${ring}${a("{ inner?: unknown }")} = {};`,
+        `${ring}.inner = ${ring};`,
+        ...g.attempt([`"${ring} " + JSON.stringify(${ring})`]),
+      ];
     },
   ];
   g.emitSome(pieces, 3);
@@ -2297,10 +3092,22 @@ function json(g: Generator): void {
 
 function typedArrays(g: Generator): void {
   const { random } = g;
-  const type = random.pick(["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array"]);
+  const type = random.pick([
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+  ]);
   const name = g.fresh("bytes");
   const value = () => random.pick([g.int32(1), g.number(1), "256", "-1", "1.7", "NaN", "2147483648", "-0"]);
-  g.emit(`const ${name} = new ${type}(${random.chance(0.5) ? `[${value()}, ${value()}, ${value()}, ${value()}]` : "4"});`);
+  g.emit(
+    `const ${name} = new ${type}(${random.chance(0.5) ? `[${value()}, ${value()}, ${value()}, ${value()}]` : "4"});`,
+  );
   const pieces: (() => Code[])[] = [
     () => [`${name}[${random.below(4)}] = ${value()};`],
     () => [`${name}[${random.pick(["4", "9", "-1", "1.5"])}] = ${value()};`],
@@ -2321,11 +3128,19 @@ function typedArrays(g: Generator): void {
     `print("${name} more " + ${name}.map(item => item * 2).join() + " " + ${name}.slice(-2).join() + " " + ${name}.reduce((sum, item) => sum + item, 0) + " " + Array.from(${name}).length + " " + ${g.keysOf(name)} + " " + (${name}.subarray(1).buffer === ${name}.buffer) + " " + Object.prototype.toString.call(${name}));`,
   );
   const sum = g.fresh("sum");
-  g.emit(`let ${sum} = 0;`, `for (let i = 0; i <= ${name}.length; i++) ${sum} = (${sum} + (${name}[i] | 0)) | 0;`, `print("${sum} " + ${sum});`);
+  g.emit(
+    `let ${sum} = 0;`,
+    `for (let i = 0; i <= ${name}.length; i++) ${sum} = (${sum} + (${name}[i] | 0)) | 0;`,
+    `print("${sum} " + ${sum});`,
+  );
   g.declare(sum, int32, true);
   if (random.chance(0.3)) {
     const wide = g.fresh("wide");
-    g.emit(`const ${wide} = new BigInt64Array([${g.bigint(0)}, ${g.bigint(0)}]);`, `${wide}[0] += ${g.bigint(0)};`, `print("${wide} " + ${wide}.join() + " " + typeof ${wide}[1] + " " + new BigUint64Array(${wide}.buffer)[0]);`);
+    g.emit(
+      `const ${wide} = new BigInt64Array([${g.bigint(0)}, ${g.bigint(0)}]);`,
+      `${wide}[0] += ${g.bigint(0)};`,
+      `print("${wide} " + ${wide}.join() + " " + typeof ${wide}[1] + " " + new BigUint64Array(${wide}.buffer)[0]);`,
+    );
   }
 }
 
@@ -2355,7 +3170,11 @@ function stringLoops(g: Generator): void {
         `const ${holder}${g.annotation("Record<string, string>")} = {};`,
         `const ${list}${g.annotation("string[]")} = ["zero", "one", "two"];`,
         `for (const key of ["1", "01", "1.0", "-0", "0", "1e0", " 1", "2"]) {`,
-        [`${holder}[key] = key + "!";`, `${holder}[Number(key)] = "n" + key;`, `mix((${list}[${g.cast("key")}] ?? "").length);`],
+        [
+          `${holder}[key] = key + "!";`,
+          `${holder}[Number(key)] = "n" + key;`,
+          `mix((${list}[${g.cast("key")}] ?? "").length);`,
+        ],
         `}`,
         `print("${holder} " + Object.keys(${holder}).join("|") + " " + ${holder}[1] + " " + ${holder}["1"] + " " + ${holder}[-0] + " " + ${list}[${g.cast('"1"')}] + " " + ${list}[${g.cast('"01"')}] + " " + ("1" in ${list}) + " " + ("3" in ${list}));`,
       ];
@@ -2384,7 +3203,9 @@ function weakCollections(g: Generator): void {
       `const ${name} = new ${random.pick(["WeakMap", "Map"])}${g.typeArguments("object, number")}([[${keyA}, ${g.int32(0)}]]);`,
       `${name}.set(${keyB}, ${g.int32(0)}).set(${keyA}, (${name}.get(${keyA}) ?? 0) + 1);`,
       `print("${name} " + ${name}.get(${keyA}) + " " + ${name}.get(${keyB}) + " " + ${name}.has({}) + " " + ${name}.get({ ...${keyA} }) + " " + ${name}.delete(${keyB}) + " " + ${name}.has(${keyB}) + " " + ${name}.delete(${keyB}));`,
-      ...g.attempt([`"${name} primitive " + ${name}.set(${g.cast("1")}, 1)`]).slice(0, random.chance(0.5) ? undefined : 0),
+      ...g
+        .attempt([`"${name} primitive " + ${name}.set(${g.cast("1")}, 1)`])
+        .slice(0, random.chance(0.5) ? undefined : 0),
     );
   } else {
     g.emit(
@@ -2426,7 +3247,12 @@ function collectionIteration(g: Generator): void {
 const survivesUndefined = (kind: Kind) => ["int32", "number", "boolean", "mixed"].includes(kind.is);
 
 function someFields(g: Generator, count: number, taken: string[] = []): Field[] {
-  return g.random.sample(fieldNames.filter(name => !taken.includes(name)), count).map(name => ({ name, kind: g.fieldKinds.get(name)! }));
+  return g.random
+    .sample(
+      fieldNames.filter(name => !taken.includes(name)),
+      count,
+    )
+    .map(name => ({ name, kind: g.fieldKinds.get(name)! }));
 }
 
 /** `this` gets out of a constructor before the fields are stored, and is read and written from outside. */
@@ -2436,9 +3262,29 @@ function escapingThis(g: Generator): void {
   const [first] = someFields(g, 1);
   const [second] = someFields(g, 1, [first.name]);
   g.need("log");
-  const parent: ClassModel = { name: base, type: base, isFunction: false, fields: [first], methods: [], parameters: [first.kind] };
-  const child: ClassModel = { name: derived, type: derived, isFunction: false, parent, fields: [second], methods: [], parameters: [first.kind] };
-  const leak = random.pick([`${early}(this);`, `[this].forEach(${early});`, `${early}.call(undefined, this);`, `Reflect.apply(${early}, undefined, [this]);`]);
+  const parent: ClassModel = {
+    name: base,
+    type: base,
+    isFunction: false,
+    fields: [first],
+    methods: [],
+    parameters: [first.kind],
+  };
+  const child: ClassModel = {
+    name: derived,
+    type: derived,
+    isFunction: false,
+    parent,
+    fields: [second],
+    methods: [],
+    parameters: [first.kind],
+  };
+  const leak = random.pick([
+    `${early}(this);`,
+    `[this].forEach(${early});`,
+    `${early}.call(undefined, this);`,
+    `Reflect.apply(${early}, undefined, [this]);`,
+  ]);
   const store = `this.${first.name} = a0;`;
   g.emit(
     `let ${escaped}${g.annotation(`${base} | undefined`)};`,
@@ -2451,7 +3297,12 @@ function escapingThis(g: Generator): void {
     ],
     `}`,
     `class ${base} {`,
-    [`${first.name}${g.annotation(first.kind)}${random.chance(0.4) ? ` = ${g.expression(first.kind, 0)}` : ""};`, `constructor(a0${g.annotation(first.kind)}) {`, random.chance(0.7) ? [leak, store] : [store, leak], `}`],
+    [
+      `${first.name}${g.annotation(first.kind)}${random.chance(0.4) ? ` = ${g.expression(first.kind, 0)}` : ""};`,
+      `constructor(a0${g.annotation(first.kind)}) {`,
+      random.chance(0.7) ? [leak, store] : [store, leak],
+      `}`,
+    ],
     `}`,
     `class ${derived} extends ${base} {`,
     [`${second.name}${g.annotation(second.kind)} = ${g.expression(second.kind, 1)};`],
@@ -2474,23 +3325,47 @@ function earlyVirtualCall(g: Generator): void {
   const [field] = someFields(g, 1);
   g.need("log");
   const parent: ClassModel = { name: base, type: base, isFunction: false, fields: [], methods: [], parameters: [] };
-  const child: ClassModel = { name: derived, type: derived, isFunction: false, parent, fields: [field], methods: [], parameters: [] };
+  const child: ClassModel = {
+    name: derived,
+    type: derived,
+    isFunction: false,
+    parent,
+    fields: [field],
+    methods: [],
+    parameters: [],
+  };
   g.emit(
     `class ${base} {`,
-    [`constructor() {`, [`this.setup();`], `}`, `setup()${g.annotation("void")} {`, [`log.push("${base} setup");`], `}`],
+    [
+      `constructor() {`,
+      [`this.setup();`],
+      `}`,
+      `setup()${g.annotation("void")} {`,
+      [`log.push("${base} setup");`],
+      `}`,
+    ],
     `}`,
     `class ${derived} extends ${base} {`,
     [
       `${field.name}${g.annotation(field.kind)}${random.chance(0.7) || !survivesUndefined(field.kind) ? ` = ${g.expression(field.kind, 1)}` : g.typed ? ` = ${g.cast("undefined")}` : ""};`,
       `setup()${g.annotation("void")} {`,
-      [`log.push("sees " + String(this.${field.name}) + " " + Object.keys(this).length);`, `this.${field.name} = ${g.expression(field.kind, 1)};`, ...(random.chance(0.5) ? [`super.setup();`] : [])],
+      [
+        `log.push("sees " + String(this.${field.name}) + " " + Object.keys(this).length);`,
+        `this.${field.name} = ${g.expression(field.kind, 1)};`,
+        ...(random.chance(0.5) ? [`super.setup();`] : []),
+      ],
       `}`,
     ],
     `}`,
   );
   g.classes.push(parent, child);
   const name = g.fresh("o");
-  g.emit(`const ${name} = new ${derived}();`, ...g.look(g.declare(name, { is: "instance", of: child })), `${name}.setup();`, `flush("${derived}");`);
+  g.emit(
+    `const ${name} = new ${derived}();`,
+    ...g.look(g.declare(name, { is: "instance", of: child })),
+    `${name}.setup();`,
+    `flush("${derived}");`,
+  );
 }
 
 function constructorReturnsOther(g: Generator): void {
@@ -2501,19 +3376,36 @@ function constructorReturnsOther(g: Generator): void {
   g.emit(
     `const ${other}${g.annotation("Record<string, unknown>")} = { original: true };`,
     `class ${base} {`,
-    [`${first.name}${g.annotation(first.kind)} = ${g.expression(first.kind, 1)};`, `constructor(swap${g.annotation("boolean")}) {`, [`if (swap) return ${g.cast(other)};`], `}`],
+    [
+      `${first.name}${g.annotation(first.kind)} = ${g.expression(first.kind, 1)};`,
+      `constructor(swap${g.annotation("boolean")}) {`,
+      [`if (swap) return ${g.cast(other)};`],
+      `}`,
+    ],
     `}`,
     `class ${derived} extends ${base} {`,
-    [`${second.name}${g.annotation(second.kind)} = ${g.expression(second.kind, 1)};`, `#mark = 1;`, `static marked(o${g.annotation("object")})${g.annotation("boolean")} {`, [`return #mark in o;`], `}`],
+    [
+      `${second.name}${g.annotation(second.kind)} = ${g.expression(second.kind, 1)};`,
+      `#mark = 1;`,
+      `static marked(o${g.annotation("object")})${g.annotation("boolean")} {`,
+      [`return #mark in o;`],
+      `}`,
+    ],
     `}`,
     `const ${other}A = new ${base}(true);`,
     `const ${other}B = new ${base}(false);`,
     `print("${other} " + (${g.cast(`${other}A`, "unknown")} === ${other}) + " " + (${g.cast(`${other}B`, "unknown")} === ${other}) + " " + (${other}A instanceof ${base}) + " " + ${g.keysOf(other)} + " " + Object.keys(${other}B).join());`,
     `const ${other}C = new ${derived}(true);`,
     `print("${other} heir " + (${g.cast(`${other}C`, "unknown")} === ${other}) + " " + ${g.keysOf(other)} + " " + ${derived}.marked(${other}) + " " + ${derived}.marked(${other}B) + " " + (${other}C instanceof ${derived}) + " " + String(${other}C.${second.name}));`,
-    ...g.attempt([`"${other} twice " + Object.keys(new ${derived}(true)).join()`, `"${other} plain " + Object.keys(new ${derived}(false)).join()`]),
+    ...g.attempt([
+      `"${other} twice " + Object.keys(new ${derived}(true)).join()`,
+      `"${other} plain " + Object.keys(new ${derived}(false)).join()`,
+    ]),
   );
-  if (random.chance(0.5)) g.emit(`print("${other} construct " + (Reflect.construct(${base}, [false], ${derived}) instanceof ${derived}) + " " + Object.keys(Reflect.construct(${base}, [false], ${derived})).join());`);
+  if (random.chance(0.5))
+    g.emit(
+      `print("${other} construct " + (Reflect.construct(${base}, [false], ${derived}) instanceof ${derived}) + " " + Object.keys(Reflect.construct(${base}, [false], ${derived})).join());`,
+    );
 }
 
 /** A constructor throws between two stores, and the object it was building is used afterwards. */
@@ -2521,21 +3413,45 @@ function halfBuilt(g: Generator): void {
   const { random } = g;
   const [name, half] = [g.fresh("C"), g.fresh("half")];
   const fields = someFields(g, 2);
-  const model: ClassModel = { name, type: name, isFunction: false, fields, methods: [], parameters: [int32, ...fields.map(field => field.kind)] };
+  const model: ClassModel = {
+    name,
+    type: name,
+    isFunction: false,
+    fields,
+    methods: [],
+    parameters: [int32, ...fields.map(field => field.kind)],
+  };
   g.need("errorName");
-  const thrower = random.pick([`throw new Error("own half");`, `${g.cast("undefined")}.missing;`, `${g.cast("null")}();`, `new Array(-1);`, `BigInt(0.5);`]);
+  const thrower = random.pick([
+    `throw new Error("own half");`,
+    `${g.cast("undefined")}.missing;`,
+    `${g.cast("null")}();`,
+    `new Array(-1);`,
+    `BigInt(0.5);`,
+  ]);
   g.emit(
     `const ${half}${g.annotation(`${name}[]`)} = [];`,
     `class ${name} {`,
     [
       ...fields.map(field => `${field.name}${g.annotation(field.kind)};`),
       `constructor(when${g.annotation("number")}, ${fields.map((field, i) => `a${i}${g.annotation(field.kind)}`).join(", ")}) {`,
-      [`${half}.push(this);`, `this.${fields[0].name} = a0;`, `if (when > 1) ${thrower}`, `this.${fields[1].name} = a1;`],
+      [
+        `${half}.push(this);`,
+        `this.${fields[0].name} = a0;`,
+        `if (when > 1) ${thrower}`,
+        `this.${fields[1].name} = a1;`,
+      ],
       `}`,
     ],
     `}`,
     `for (let when = 0; when < 4; when++) {`,
-    [`try {`, [`new ${name}(when, ${g.expression(fields[0].kind, 1)}, ${g.expression(fields[1].kind, 1)});`], `} catch (error) {`, [`print("${half} " + when + " " + errorName(error));`], `}`],
+    [
+      `try {`,
+      [`new ${name}(when, ${g.expression(fields[0].kind, 1)}, ${g.expression(fields[1].kind, 1)});`],
+      `} catch (error) {`,
+      [`print("${half} " + when + " " + errorName(error));`],
+      `}`,
+    ],
     `}`,
     `print("${half} " + ${half}.length + " " + ${g.listing(half, "o", `Object.keys(o).join("+") + ":" + String(o.${fields[0].name}) + ":" + String(o.${fields[1].name})`)});`,
   );
@@ -2549,15 +3465,24 @@ function newTargets(g: Generator): void {
   const [both, base, derived] = [g.fresh("Both"), g.fresh("C"), g.fresh("C")];
   g.emit(
     `function ${both}(${g.typed ? "this: unknown" : ""})${g.annotation("string | void")} {`,
-    [`if (new.target === undefined) return "called";`, `${g.cast("this")}.how = new.target === ${both} ? "constructed" : "inherited";`],
+    [
+      `if (new.target === undefined) return "called";`,
+      `${g.cast("this")}.how = new.target === ${both} ? "constructed" : "inherited";`,
+    ],
     `}`,
     `class ${base} {`,
-    [`made${g.annotation("string")};`, `constructor() {`, [`this.made = new.target.name + (new.target === ${base});`], `}`],
+    [
+      `made${g.annotation("string")};`,
+      `constructor() {`,
+      [`this.made = new.target.name + (new.target === ${base});`],
+      `}`,
+    ],
     `}`,
     `class ${derived} extends ${base} {}`,
     `print("${both} " + ${both}() + " " + new ${g.cast(both)}().how + " " + Reflect.construct(${both}, [], ${base}).how + " " + ${both}.call({}) + " " + new ${base}().made + " " + new ${derived}().made + " " + Reflect.construct(${base}, [], ${derived}).made + " " + (Reflect.construct(${base}, [], ${derived}) instanceof ${derived}) + " " + (Reflect.construct(${base}, [], ${both}) instanceof ${base}));`,
   );
-  if (random.chance(0.5)) g.emit(...g.attempt([`"${base} called " + ${g.cast(base)}()`, `"${base} arrow " + new ${g.cast("(() => 1)")}()`]));
+  if (random.chance(0.5))
+    g.emit(...g.attempt([`"${base} called " + ${g.cast(base)}()`, `"${base} arrow " + new ${g.cast("(() => 1)")}()`]));
 }
 
 function privateMembers(g: Generator): void {
@@ -2596,14 +3521,24 @@ function privateMembers(g: Generator): void {
     ],
     `}`,
   );
-  const model: ClassModel = { name, type: name, isFunction: false, fields: [], methods: [{ name: "total", parameters: [], result: number }], parameters: [int32] };
+  const model: ClassModel = {
+    name,
+    type: name,
+    isFunction: false,
+    fields: [],
+    methods: [{ name: "total", parameters: [], result: number }],
+    parameters: [int32],
+  };
   g.classes.push(model);
   const [first, second] = [g.fresh("o"), g.fresh("o")];
   g.emit(
     `const ${first} = new ${name}(${g.int32(1)});`,
     `const ${second} = new ${name}(${g.int32(1)});`,
     `print("${first} " + ${first}.total() + " " + ${first}.total() + " " + ${first}.same(${second}) + " " + ${first}.same(${first}) + " " + ${name}.has(${first}) + " " + ${name}.has({}) + " " + ${name}.count() + " " + Object.keys(${first}).length + " " + JSON.stringify(${first}));`,
-    ...g.attempt([`"${first} foreign " + ${first}.same(${g.cast("{}")})`, `"${first} borrowed " + ${name}.prototype.total.call(${g.cast(random.pick(["{}", `Object.create(${first})`, `new Proxy(${first}, {})`]))})`]),
+    ...g.attempt([
+      `"${first} foreign " + ${first}.same(${g.cast("{}")})`,
+      `"${first} borrowed " + ${name}.prototype.total.call(${g.cast(random.pick(["{}", `Object.create(${first})`, `new Proxy(${first}, {})`]))})`,
+    ]),
   );
   g.declare(first, { is: "instance", of: model });
 }
@@ -2614,17 +3549,45 @@ function superChanges(g: Generator): void {
   const [one, two, heir, name] = [g.fresh("C"), g.fresh("C"), g.fresh("C"), g.fresh("o")];
   g.emit(
     `class ${one} {`,
-    [`from = "${one}";`, `who()${g.annotation("string")} {`, [`return "${one}";`], `}`, `static make()${g.annotation("string")} {`, [`return "static ${one}";`], `}`],
+    [
+      `from = "${one}";`,
+      `who()${g.annotation("string")} {`,
+      [`return "${one}";`],
+      `}`,
+      `static make()${g.annotation("string")} {`,
+      [`return "static ${one}";`],
+      `}`,
+    ],
     `}`,
     `class ${two} {`,
-    [`from = "${two}";`, `who()${g.annotation("string")} {`, [`return "${two}";`], `}`, `static make()${g.annotation("string")} {`, [`return "static ${two}";`], `}`],
+    [
+      `from = "${two}";`,
+      `who()${g.annotation("string")} {`,
+      [`return "${two}";`],
+      `}`,
+      `static make()${g.annotation("string")} {`,
+      [`return "static ${two}";`],
+      `}`,
+    ],
     `}`,
     `class ${heir} extends ${one} {`,
-    [`who()${g.annotation("string")} {`, [`return "${heir}>" + super.who();`], `}`, `static make()${g.annotation("string")} {`, [`return "heir " + super.make();`], `}`],
+    [
+      `who()${g.annotation("string")} {`,
+      [`return "${heir}>" + super.who();`],
+      `}`,
+      `static make()${g.annotation("string")} {`,
+      [`return "heir " + super.make();`],
+      `}`,
+    ],
     `}`,
     `const ${name} = new ${heir}();`,
     `print("${name} " + ${name}.who() + " " + ${heir}.make() + " " + ${name}.from);`,
-    ...g.indirectly(random.sample([`Object.setPrototypeOf(${heir}.prototype, ${two}.prototype);`, `Object.setPrototypeOf(${heir}, ${two});`], random.between(1, 2))),
+    ...g.indirectly(
+      random.sample(
+        [`Object.setPrototypeOf(${heir}.prototype, ${two}.prototype);`, `Object.setPrototypeOf(${heir}, ${two});`],
+        random.between(1, 2),
+      ),
+    ),
     `print("${name} " + ${name}.who() + " " + ${heir}.make() + " " + new ${heir}().from + " " + new ${heir}().who() + " " + (${name} instanceof ${one}) + " " + (${name} instanceof ${two}));`,
   );
   if (random.chance(0.5)) {
@@ -2658,11 +3621,17 @@ function runsAgain(g: Generator): void {
       `return bump();`,
     ],
     `}`,
-    ...g.indirectly([`${again} = ${random.pick([setup, `depth => ${g.callFunction(setup, "depth")}`, `${setup}.bind(undefined)`, `[${setup}][0]`, `new Proxy(${setup}, {})`])};`]),
+    ...g.indirectly([
+      `${again} = ${random.pick([setup, `depth => ${g.callFunction(setup, "depth")}`, `${setup}.bind(undefined)`, `[${setup}][0]`, `new Proxy(${setup}, {})`])};`,
+    ]),
     `print("${setup} " + ${setup}(${random.between(1, 2)}));`,
     `print("${saved} " + ${g.listing(saved, "bump", "bump()")} + " " + ${g.listing(saved, "bump", "bump()")} + " " + (${made}[0] === ${made}[1]) + " " + new Set(${made}).size);`,
   );
-  if (random.chance(0.4)) g.emit(random.pick([`await Promise.resolve().then(() => ${again}(0));`, `await (async () => ${again}(0))();`]), `print("${saved} later " + ${saved}.length + " " + ${g.listing(saved, "bump", "bump()")});`);
+  if (random.chance(0.4))
+    g.emit(
+      random.pick([`await Promise.resolve().then(() => ${again}(0));`, `await (async () => ${again}(0))();`]),
+      `print("${saved} later " + ${saved}.length + " " + ${g.listing(saved, "bump", "bump()")});`,
+    );
 }
 
 /** An object that looks local to a function gets out through a side door, and is changed from outside. */
@@ -2692,12 +3661,26 @@ function localEscapes(g: Generator): void {
     [`({ held: ${leaked} } = { held: point });`],
     [`${leaked} = Object.freeze([point])[0];`],
   ]);
-  const change = random.sample([`${leaked}.x = ${random.pick(["99", '"text"', "0.5", "undefined"])};`, `${leaked}.extra = 1;`, `delete ${leaked}.y;`, `${leaked}.y++;`, `Object.defineProperty(${leaked}, "x", { get: () => 7, set() {}, configurable: true });`], random.between(1, 2));
+  const change = random.sample(
+    [
+      `${leaked}.x = ${random.pick(["99", '"text"', "0.5", "undefined"])};`,
+      `${leaked}.extra = 1;`,
+      `delete ${leaked}.y;`,
+      `${leaked}.y++;`,
+      `Object.defineProperty(${leaked}, "x", { get: () => 7, set() {}, configurable: true });`,
+    ],
+    random.between(1, 2),
+  );
   g.need("mix");
   g.emit(
     `let ${leaked}${a("any")};`,
     `function ${local}(k${a("number")})${a("string")} {`,
-    [`const point = { x: k${g.typed ? " as any" : ""}, y: ${g.int32(0)}, me() { return this; } };`, ...door, ...change, `return point.x + "," + point.y + "," + Object.keys(point).join("+");`],
+    [
+      `const point = { x: k${g.typed ? " as any" : ""}, y: ${g.int32(0)}, me() { return this; } };`,
+      ...door,
+      ...change,
+      `return point.x + "," + point.y + "," + Object.keys(point).join("+");`,
+    ],
     `}`,
     `print("${local} " + ${local}(${g.int32(0)}) + " " + ${local}(${g.int32(0)}) + " " + typeof ${leaked});`,
   );
@@ -2711,19 +3694,41 @@ function ranges(g: Generator): void {
   const pieces: (() => Code[])[] = [
     () => {
       const start = random.pick(["2147483640", "-2147483640", "1073741820", "4294967290", "0", "65530"]);
-      const step = random.pick([`${name} += 1;`, `${name}++;`, `${name} -= 3;`, `${name}--;`, `${name} += i;`, `${name} *= 2;`, `${name} = ${name} + ${name};`, `${name} = -${name};`, `${name} = ${name} * -1;`, `${name} -= i * 1000000000;`]);
+      const step = random.pick([
+        `${name} += 1;`,
+        `${name}++;`,
+        `${name} -= 3;`,
+        `${name}--;`,
+        `${name} += i;`,
+        `${name} *= 2;`,
+        `${name} = ${name} + ${name};`,
+        `${name} = -${name};`,
+        `${name} = ${name} * -1;`,
+        `${name} -= i * 1000000000;`,
+      ]);
       g.declare(name, number, true);
-      return [`let ${name} = ${start};`, `for (let i = 0; i < ${random.pick([3, 10, 12, 33])}; i++) ${step}`, `print("${name} " + ${tell(name)} + " " + (${name} | 0) + " " + (${name} >>> 0));`];
+      return [
+        `let ${name} = ${start};`,
+        `for (let i = 0; i < ${random.pick([3, 10, 12, 33])}; i++) ${step}`,
+        `print("${name} " + ${tell(name)} + " " + (${name} | 0) + " " + (${name} >>> 0));`,
+      ];
     },
     () => {
       const count = g.fresh("count");
-      return [`let ${count} = 0;`, `for (let i = ${random.pick(["2147483645", "-2147483648", "2147483646"])}; i ${random.pick(["< 2147483650", "<= 2147483647", "!== 2147483649"])} && ${count} < 9; i++) ${count}++;`, `print("${count} " + ${count});`];
+      return [
+        `let ${count} = 0;`,
+        `for (let i = ${random.pick(["2147483645", "-2147483648", "2147483646"])}; i ${random.pick(["< 2147483650", "<= 2147483647", "!== 2147483649"])} && ${count} < 9; i++) ${count}++;`,
+        `print("${count} " + ${count});`,
+      ];
     },
     () => {
       const f = g.fresh("negate");
       return [
         `function ${f}(a${g.annotation("number")}, b${g.annotation("number")})${g.annotation("string")} {`,
-        [`const results = [-a, a * b, a % b, a / b, Math.abs(a), (a / b) | 0, Math.round(a / 4), Math.max(a * 0, b * 0), a - b, a + b, Math.imul(a, b), a << b, a >>> b];`, `return ${g.listing("results", "value", `(Object.is(value, -0) ? "-0" : String(value))`)};`],
+        [
+          `const results = [-a, a * b, a % b, a / b, Math.abs(a), (a / b) | 0, Math.round(a / 4), Math.max(a * 0, b * 0), a - b, a + b, Math.imul(a, b), a << b, a >>> b];`,
+          `return ${g.listing("results", "value", `(Object.is(value, -0) ? "-0" : String(value))`)};`,
+        ],
         `}`,
         `print("${f} " + ${f}(${random.pick(["0", "-2147483648", "2147483647", "-4", "7"])}, ${random.pick(["-1", "0", "2", "-2147483648", "31"])}) + " " + ${f}(${g.int32(0)}, ${g.int32(0)}));`,
       ];
@@ -2739,7 +3744,12 @@ function ranges(g: Generator): void {
     },
     () => {
       const halves = g.fresh("halves");
-      return [`let ${halves} = ${random.pick(["64", "100", "2147483647", "-7"])};`, `const ${halves}Seen${g.annotation("number[]")} = [];`, `for (let i = 0; i < 8; i++) ${halves}Seen.push((${halves} ${random.pick(["/= 2", "= " + halves + " / 2", "%= 5 - i", ">>= 1", "*= 0.5"])}));`, `print("${halves} " + ${halves}Seen.join());`];
+      return [
+        `let ${halves} = ${random.pick(["64", "100", "2147483647", "-7"])};`,
+        `const ${halves}Seen${g.annotation("number[]")} = [];`,
+        `for (let i = 0; i < 8; i++) ${halves}Seen.push((${halves} ${random.pick(["/= 2", "= " + halves + " / 2", "%= 5 - i", ">>= 1", "*= 0.5"])}));`,
+        `print("${halves} " + ${halves}Seen.join());`,
+      ];
     },
   ];
   g.emitSome(pieces, random.between(1, 3));
@@ -2801,9 +3811,15 @@ const throwingExpressions = (g: Generator): string[] => [
 
 function engineErrors(g: Generator): void {
   const { random } = g;
-  const all = throwingExpressions(g).filter(expression => !expression.includes("Missing()") && !expression.includes("Intl"));
+  const all = throwingExpressions(g).filter(
+    expression => !expression.includes("Missing()") && !expression.includes("Intl"),
+  );
   const label = g.fresh("throws");
-  g.emit(...g.attempt(random.sample(all, random.between(3, 6)).map((expression, i) => `"${label}${i} " + String(${expression})`)));
+  g.emit(
+    ...g.attempt(
+      random.sample(all, random.between(3, 6)).map((expression, i) => `"${label}${i} " + String(${expression})`),
+    ),
+  );
 }
 
 /** Stores before and after something that throws: what was stored before the throw has to be there afterwards. */
@@ -2811,18 +3827,29 @@ function partialUpdates(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
   const [state, step, risky] = [g.fresh("state"), g.fresh("step"), g.fresh("risky")];
-  const all = throwingExpressions(g).filter(expression => !expression.includes("Missing()") && !expression.includes("Intl"));
+  const all = throwingExpressions(g).filter(
+    expression => !expression.includes("Missing()") && !expression.includes("Intl"),
+  );
   g.need("errorName");
   g.emit(
     `const ${state} = { a: 0, b: 0, c: 0 };`,
     `function ${risky}(k${a("number")})${a("number")} {`,
-    [`if (k === ${random.below(4)}) ${random.chance(0.4) ? `throw new RangeError("own " + k);` : `${random.pick(all)};`}`, `return k * 2;`],
+    [
+      `if (k === ${random.below(4)}) ${random.chance(0.4) ? `throw new RangeError("own " + k);` : `${random.pick(all)};`}`,
+      `return k * 2;`,
+    ],
     `}`,
     `function ${step}(k${a("number")})${a("number")} {`,
     [
       `let reached = 0;`,
       `try {`,
-      [`${state}.a = k;`, `reached = 1;`, random.chance(0.5) ? `${state}.b = ${risky}(k);` : `${state}.b += ${risky}(k) + (reached = 2);`, `reached += 10;`, `${state}.c = k;`],
+      [
+        `${state}.a = k;`,
+        `reached = 1;`,
+        random.chance(0.5) ? `${state}.b = ${risky}(k);` : `${state}.b += ${risky}(k) + (reached = 2);`,
+        `reached += 10;`,
+        `${state}.c = k;`,
+      ],
       ...(random.chance(0.6) ? [`} catch (error) {`, [`reached += 100;`, `${state}.c = -1;`]] : []),
       `} finally {`,
       [`${state}.a += 1000;`, ...(random.chance(0.3) ? [`return reached + 0.5;`] : [])],
@@ -2846,20 +3873,39 @@ function hoisting(g: Generator): void {
       const name = g.fresh("hoisted");
       return [
         `function ${name}(flag${a("boolean")})${a("string")} {`,
-        [`if (flag) {`, [`var inner${a("number | undefined")} = ${g.int32(0)};`], `}`, `return typeof inner + ":" + inner;`],
+        [
+          `if (flag) {`,
+          [`var inner${a("number | undefined")} = ${g.int32(0)};`],
+          `}`,
+          `return typeof inner + ":" + inner;`,
+        ],
         `}`,
         `print("${name} " + ${name}(true) + " " + ${name}(false));`,
       ];
     },
     () => {
       const name = g.fresh("later");
-      return [`print("${name} " + ${name}(${g.int32(0)}));`, `function ${name}(value${a("number")})${a("number")} {`, [`return (value + ${g.int32(0)}) | 0;`], `}`];
+      return [
+        `print("${name} " + ${name}(${g.int32(0)}));`,
+        `function ${name}(value${a("number")})${a("number")} {`,
+        [`return (value + ${g.int32(0)}) | 0;`],
+        `}`,
+      ];
     },
     () => {
       const name = g.fresh("zone");
       return [
         `function ${name}(early${a("boolean")})${a("string")} {`,
-        [`const read = () => value;`, `try {`, [`if (early) return "early " + read();`], `} catch (error) {`, [`return errorName(error);`], `}`, `let value = ${g.int32(0)};`, `return "late " + read() + value;`],
+        [
+          `const read = () => value;`,
+          `try {`,
+          [`if (early) return "early " + read();`],
+          `} catch (error) {`,
+          [`return errorName(error);`],
+          `}`,
+          `let value = ${g.int32(0)};`,
+          `return "late " + read() + value;`,
+        ],
         `}`,
         `print("${name} " + ${name}(true) + " " + ${name}(false));`,
       ];
@@ -2889,7 +3935,13 @@ function hoisting(g: Generator): void {
           [`seen.push("caught " + value);`],
           `}`,
           `switch (value & 1) {`,
-          [`case 0: {`, [`let value = "zero";`, `seen.push(value);`], `}`, `default:`, [`seen.push("default " + value);`]],
+          [
+            `case 0: {`,
+            [`let value = "zero";`, `seen.push(value);`],
+            `}`,
+            `default:`,
+            [`seen.push("default " + value);`],
+          ],
           `}`,
           `return seen.join();`,
         ],
@@ -2901,7 +3953,14 @@ function hoisting(g: Generator): void {
       const name = g.fresh("named");
       return [
         `const ${name} = function me(depth${a("number")})${a("string")} {`,
-        [`try {`, [`${g.cast("me")} = null;`], `} catch (error) {`, [`return errorName(error) + (depth > 0 ? me(depth - 1) : typeof me);`], `}`, `return "stored " + typeof me;`],
+        [
+          `try {`,
+          [`${g.cast("me")} = null;`],
+          `} catch (error) {`,
+          [`return errorName(error) + (depth > 0 ? me(depth - 1) : typeof me);`],
+          `}`,
+          `return "stored " + typeof me;`,
+        ],
         `};`,
         `print("${name} " + ${name}(1) + " " + ${name}.name);`,
       ];
@@ -2917,12 +3976,23 @@ function calleeChanges(g: Generator): void {
   const [holder, apply] = [g.fresh("op"), g.fresh("apply")];
   const type = "(value: number) => number";
   const first = `(value${a("number")}) => (value + ${g.int32(0)}) | 0`;
-  const second = random.pick([`(value${a("number")}) => value * 0.5`, `(value${a("number")}) => -value`, `Math.sqrt`, `function (value${a("number")}) { return arguments.length; }`, `new Proxy((value${a("number")}) => value, {})`, `Math.abs.bind(null)`, `(value${a("number")}) => NaN`]);
+  const second = random.pick([
+    `(value${a("number")}) => value * 0.5`,
+    `(value${a("number")}) => -value`,
+    `Math.sqrt`,
+    `function (value${a("number")}) { return arguments.length; }`,
+    `new Proxy((value${a("number")}) => value, {})`,
+    `Math.abs.bind(null)`,
+    `(value${a("number")}) => NaN`,
+  ]);
   const [declaration, callee] = random.pick([
     [`let ${holder}${a(type)} = ${first};`, holder],
     [`const ${holder}${a(`{ run: ${type} }`)} = { run: ${first} };`, `${holder}.run`],
     [`const ${holder}${a(`(${type})[]`)} = [${first}];`, `${holder}[0]`],
-    [`const ${holder} = new Map${g.typeArguments(`string, ${type}`)}([["run", ${first}]]);`, `${holder}.get("run")${g.typed ? "!" : ""}`],
+    [
+      `const ${holder} = new Map${g.typeArguments(`string, ${type}`)}([["run", ${first}]]);`,
+      `${holder}.get("run")${g.typed ? "!" : ""}`,
+    ],
   ]);
   const store = callee.includes(".get(") ? `${holder}.set("run", ${second});` : `${callee} = ${second};`;
   g.need("mix");
@@ -2947,7 +4017,19 @@ function capturedVariables(g: Generator): void {
   g.need("mix");
   g.emit(
     `function ${make}(start${a("number")}) {`,
-    [`let state${a("any")} = start;`, `return {`, [`read: () => state,`, `write(value${a("unknown")}) {`, [`state = value;`], `},`, `bump: () => state++,`, `add: (value${a("number")}) => (state += value),`], `};`],
+    [
+      `let state${a("any")} = start;`,
+      `return {`,
+      [
+        `read: () => state,`,
+        `write(value${a("unknown")}) {`,
+        [`state = value;`],
+        `},`,
+        `bump: () => state++,`,
+        `add: (value${a("number")}) => (state += value),`,
+      ],
+      `};`,
+    ],
     `}`,
     `const ${box} = ${make}(${g.int32(0)});`,
     `const ${box}Other = ${make}(${g.int32(0)});`,
@@ -2965,10 +4047,29 @@ function capturedVariables(g: Generator): void {
 function foreignNewTarget(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
-  const [base, heir, leaked, tell, make, other, old] = [g.fresh("Base"), g.fresh("Heir"), g.fresh("leaked"), g.fresh("tell"), g.fresh("make"), g.fresh("Other"), g.fresh("Old")];
+  const [base, heir, leaked, tell, make, other, old] = [
+    g.fresh("Base"),
+    g.fresh("Heir"),
+    g.fresh("leaked"),
+    g.fresh("tell"),
+    g.fresh("make"),
+    g.fresh("Other"),
+    g.fresh("Old"),
+  ];
   const self = g.cast("this");
-  const does = { hook: random.chance(0.75), reads: random.chance(0.6), secret: random.chance(0.5), leaks: random.chance(0.6), storesLate: random.chance(0.6), target: random.chance(0.5) };
-  const saw = [does.target ? `new.target.name` : `"built"`, ...(does.reads ? [`String(${self}.kindName)`] : []), `String(${self}.own)`];
+  const does = {
+    hook: random.chance(0.75),
+    reads: random.chance(0.6),
+    secret: random.chance(0.5),
+    leaks: random.chance(0.6),
+    storesLate: random.chance(0.6),
+    target: random.chance(0.5),
+  };
+  const saw = [
+    does.target ? `new.target.name` : `"built"`,
+    ...(does.reads ? [`String(${self}.kindName)`] : []),
+    `String(${self}.own)`,
+  ];
   const hookOf = (stores: Code[]): Code[] => [`hook(value${a("number")})${a("void")} {`, stores, `}`];
   g.emit(
     `const ${leaked}${a("object[]")} = [];`,
@@ -2986,24 +4087,47 @@ function foreignNewTarget(g: Generator): void {
       ],
       `}`,
       ...hookOf([`this.first = value;`]),
-      ...(does.secret ? [`secret()${a("number")} {`, [`return this.#secret;`], `}`, `static has(o${a("object")})${a("boolean")} {`, [`return #secret in o;`], `}`] : []),
+      ...(does.secret
+        ? [
+            `secret()${a("number")} {`,
+            [`return this.#secret;`],
+            `}`,
+            `static has(o${a("object")})${a("boolean")} {`,
+            [`return #secret in o;`],
+            `}`,
+          ]
+        : []),
     ],
     `}`,
   );
   const heirStores = (): Code[] =>
     random.sample<Code>(
-      [`this.own = value * 2;`, `${self}.extra = value;`, `super.hook(value + 1);`, `this.first++;`, ...(does.secret ? [`this.first += this.secret();`] : []), ...(does.leaks ? [`${leaked}.push(this);`] : [])],
+      [
+        `this.own = value * 2;`,
+        `${self}.extra = value;`,
+        `super.hook(value + 1);`,
+        `this.first++;`,
+        ...(does.secret ? [`this.first += this.secret();`] : []),
+        ...(does.leaks ? [`${leaked}.push(this);`] : []),
+      ],
       random.between(1, 3),
     );
   g.emit(
     `class ${heir} extends ${base} {`,
     [
-      random.pick([`own${a("number")} = ${g.int32(0)};`, `own${g.typed ? "!" : ""}${a("number")};`, ...(g.typed ? [`declare own: number;`] : [`static unused = 0;`])]),
+      random.pick([
+        `own${a("number")} = ${g.int32(0)};`,
+        `own${g.typed ? "!" : ""}${a("number")};`,
+        ...(g.typed ? [`declare own: number;`] : [`static unused = 0;`]),
+      ]),
       ...hookOf(heirStores()),
       ...(random.chance(0.3) ? [`get kindName() {`, [`return "getter";`], `}`] : []),
     ],
     `}`,
-    random.pick([`${g.cast(`${heir}.prototype`)}.kindName ??= "on the prototype";`, `Object.defineProperty(${heir}.prototype, "kindName2", { value: 1 });`]),
+    random.pick([
+      `${g.cast(`${heir}.prototype`)}.kindName ??= "on the prototype";`,
+      `Object.defineProperty(${heir}.prototype, "kindName2", { value: 1 });`,
+    ]),
     `function ${tell}(o${a("any")})${a("string")} {`,
     [
       `let keys = "";`,
@@ -3019,10 +4143,23 @@ function foreignNewTarget(g: Generator): void {
     () => ({ before: [], made: `Reflect.construct(${base}, [${value()}], ${heir})` }),
     () => ({ before: [], made: `Reflect.construct(${heir}, [${value()}], ${base})` }),
     () => ({
-      before: [`const ${make} = (Parent${a(`typeof ${base}`)}) =>`, [`class extends Parent {`, [`made${a("number")} = ${value()};`, ...hookOf([`${self}.fromFactory = value;`, ...(random.chance(0.5) ? [`super.hook(value);`] : [])])], `};`]],
+      before: [
+        `const ${make} = (Parent${a(`typeof ${base}`)}) =>`,
+        [
+          `class extends Parent {`,
+          [
+            `made${a("number")} = ${value()};`,
+            ...hookOf([`${self}.fromFactory = value;`, ...(random.chance(0.5) ? [`super.hook(value);`] : [])]),
+          ],
+          `};`,
+        ],
+      ],
       made: `new (${make}(${random.pick([base, heir, `${make}(${base})`])}))(${value()})`,
     }),
-    () => ({ before: [`class ${other} {`, hookOf([`${self}.other = value;`]), `}`], made: `Reflect.construct(${base}, [${value()}], ${other})` }),
+    () => ({
+      before: [`class ${other} {`, hookOf([`${self}.other = value;`]), `}`],
+      made: `Reflect.construct(${base}, [${value()}], ${other})`,
+    }),
     () => ({
       before: [
         `function ${old}(${g.typed ? "this: unknown, " : ""}a0${a("number")}) {`,
@@ -3035,8 +4172,18 @@ function foreignNewTarget(g: Generator): void {
       ],
       made: random.pick([`new ${g.cast(old)}(${value()})`, `${g.cast(old)}(${value()})`]),
     }),
-    () => ({ before: [], made: `Reflect.construct(${base}, [${value()}], ${random.pick([`${heir}.bind(null)`, `new Proxy(${heir}, {})`, "Object", "Array", "Map", "Error", "function () {}", `Object.assign(function () {}, { prototype: 5 })`, `class { static prototype2 = 1; }`])})` }),
-    () => ({ before: [`${heir}.prototype.hook = function (${g.typed ? `this: ${heir}, ` : ""}value${a("number")}) {`, [`this.own = -value;`], `};`], made: `new ${heir}(${value()})` }),
+    () => ({
+      before: [],
+      made: `Reflect.construct(${base}, [${value()}], ${random.pick([`${heir}.bind(null)`, `new Proxy(${heir}, {})`, "Object", "Array", "Map", "Error", "function () {}", `Object.assign(function () {}, { prototype: 5 })`, `class { static prototype2 = 1; }`])})`,
+    }),
+    () => ({
+      before: [
+        `${heir}.prototype.hook = function (${g.typed ? `this: ${heir}, ` : ""}value${a("number")}) {`,
+        [`this.own = -value;`],
+        `};`,
+      ],
+      made: `new ${heir}(${value()})`,
+    }),
     () => ({ before: [`Object.setPrototypeOf(${heir}.prototype, { hook() {} });`], made: `new ${heir}(${value()})` }),
   ];
   const label = g.fresh("made");
@@ -3044,7 +4191,8 @@ function foreignNewTarget(g: Generator): void {
     const { before, made } = way();
     g.emit(...before, ...g.attempt([`"${label}${i} " + ${tell}(${made})`]));
   });
-  if (does.leaks) g.emit(`print("${leaked} " + ${leaked}.length + " " + ${g.listing(leaked, "o", tell + "(o).length")});`);
+  if (does.leaks)
+    g.emit(`print("${leaked} " + ${leaked}.length + " " + ${g.listing(leaked, "o", tell + "(o).length")});`);
 }
 
 /** One class expression evaluated several times: computed member names, statics named like members of Function.prototype, private names. */
@@ -3083,7 +4231,13 @@ function classFactories(g: Generator): void {
     `const ${second} = ${make}("b", ${g.computedKey(keys[1])});`,
     `print("${make} " + ${first}.${staticName}(1) + " " + ${second}.${staticName}(2) + " " + new ${first}()["${keys[0]}"]() + " " + typeof new ${first}()["${keys[1]}"] + " " + new ${second}()["${keys[1]}"]() + " " + new ${first}().who() + " " + (${first} === ${second}) + " " + (new ${first}() instanceof ${second}) + " " + ${first}.tag + ${second}.tag);`,
   );
-  if (hidden) g.emit(...g.attempt([`"${make} hidden " + new ${first}().reveal() + " " + new ${second}().reveal()`, `"${make} foreign " + ${first}.prototype.reveal.apply(new ${second}())`]));
+  if (hidden)
+    g.emit(
+      ...g.attempt([
+        `"${make} hidden " + new ${first}().reveal() + " " + new ${second}().reveal()`,
+        `"${make} foreign " + ${first}.prototype.reveal.apply(new ${second}())`,
+      ]),
+    );
   g.emit(
     `class ${base} {`,
     [`m()${a("string")} {`, [`return "base m";`], `}`, `n()${a("string")} {`, [`return "base n";`], `}`],
@@ -3124,7 +4278,23 @@ function functionNames(g: Generator): void {
     ],
     `};`,
     `class ${klass} {`,
-    [`static fixed() {}`, `field = () => {};`, `[Symbol.toPrimitive]() {`, [`return 1;`], `}`, `static [Symbol.hasInstance]() {`, [`return false;`], `}`, `get [Symbol.toStringTag]() {`, [`return "tag";`], `}`, `#hidden() {}`, `hiddenName() {`, [`return this.#hidden.name;`], `}`],
+    [
+      `static fixed() {}`,
+      `field = () => {};`,
+      `[Symbol.toPrimitive]() {`,
+      [`return 1;`],
+      `}`,
+      `static [Symbol.hasInstance]() {`,
+      [`return false;`],
+      `}`,
+      `get [Symbol.toStringTag]() {`,
+      [`return "tag";`],
+      `}`,
+      `#hidden() {}`,
+      `hiddenName() {`,
+      [`return this.#hidden.name;`],
+      `}`,
+    ],
     `}`,
   );
   const names = [
@@ -3151,7 +4321,13 @@ function functionNames(g: Generator): void {
   g.emit(`print("${holder} " + [${random.sample(names, random.between(6, 12)).join(", ")}].join("|"));`);
   if (random.chance(0.5)) {
     const late = g.fresh("late");
-    g.emit(`const ${late}${g.annotation("Record<string, Function>")} = {};`, `${late}.assigned = function () {};`, `let ${late}Variable = function () {};`, `${late}Variable = () => {};`, `print("${late} [" + ${late}.assigned.name + "] " + ${late}Variable.name);`);
+    g.emit(
+      `const ${late}${g.annotation("Record<string, Function>")} = {};`,
+      `${late}.assigned = function () {};`,
+      `let ${late}Variable = function () {};`,
+      `${late}Variable = () => {};`,
+      `print("${late} [" + ${late}.assigned.name + "] " + ${late}Variable.name);`,
+    );
   }
 }
 
@@ -3190,11 +4366,29 @@ function methodCallers(g: Generator): void {
     `Object.assign(() => 0, { m: () => ${g.int32(0)} })`,
     `Object.assign([1], { m() { return ${g.int32(0)}; } })`,
   ];
-  g.emit(`print("${run} " + [${random.sample(receivers, random.between(3, 6)).map(receiver => `${run}(${receiver})`).join(", ")}].join());`);
+  g.emit(
+    `print("${run} " + [${random
+      .sample(receivers, random.between(3, 6))
+      .map(receiver => `${run}(${receiver})`)
+      .join(", ")}].join());`,
+  );
   if (random.chance(0.6)) {
     g.emit(
-      ...g.indirectly([random.pick([`${shared}.m = () => ${g.int32(0)};`, `${klass}.prototype.m = () => ${g.int32(0)};`, `${old}.prototype.m = () => ${g.int32(0)};`, `delete ${g.cast(shared)}.m;`, `Object.setPrototypeOf(${klass}.prototype, ${shared});`, `delete ${g.cast(`${klass}.prototype`)}.m;`])]),
-      ...g.attempt([`"${run} shared " + ${run}(Object.create(${shared}))`, `"${run} class " + ${run}(new ${klass}())`, `"${run} function " + ${run}(new ${g.cast(old)}())`]),
+      ...g.indirectly([
+        random.pick([
+          `${shared}.m = () => ${g.int32(0)};`,
+          `${klass}.prototype.m = () => ${g.int32(0)};`,
+          `${old}.prototype.m = () => ${g.int32(0)};`,
+          `delete ${g.cast(shared)}.m;`,
+          `Object.setPrototypeOf(${klass}.prototype, ${shared});`,
+          `delete ${g.cast(`${klass}.prototype`)}.m;`,
+        ]),
+      ]),
+      ...g.attempt([
+        `"${run} shared " + ${run}(Object.create(${shared}))`,
+        `"${run} class " + ${run}(new ${klass}())`,
+        `"${run} function " + ${run}(new ${g.cast(old)}())`,
+      ]),
     );
   }
 }
@@ -3204,7 +4398,12 @@ function accessorForms(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
   const [read, count] = [g.fresh("read"), g.fresh("count")];
-  g.emit(`let ${count} = 0;`, `function ${read}(o${a("{ a: number; b: number }")})${a("string")} {`, [`return o.a + o.b + ":" + typeof o.a;`], `}`);
+  g.emit(
+    `let ${count} = 0;`,
+    `function ${read}(o${a("{ a: number; b: number }")})${a("string")} {`,
+    [`return o.a + o.b + ":" + typeof o.a;`],
+    `}`,
+  );
   const pieces: (() => Code[])[] = [
     () => {
       const name = g.fresh("later");
@@ -3219,14 +4418,26 @@ function accessorForms(g: Generator): void {
         `const ${name} = { a: ${g.int32(0)}, b: ${g.int32(0)} };`,
         `print("${name} " + ${read}(${name}));`,
         ...g.indirectly([define]),
-        ...g.attempt([`"${name} " + ${read}(${name})`, `"${name} store " + (${name}.a = ${g.int32(0)})`, `"${name} " + ${read}(${name}) + " " + ${count} + " " + ${g.keysOf(name)} + " " + typeof ${g.cast(name)}.__lookupGetter__("a") + typeof ${g.cast(name)}.__lookupSetter__("a")`]),
+        ...g.attempt([
+          `"${name} " + ${read}(${name})`,
+          `"${name} store " + (${name}.a = ${g.int32(0)})`,
+          `"${name} " + ${read}(${name}) + " " + ${count} + " " + ${g.keysOf(name)} + " " + typeof ${g.cast(name)}.__lookupGetter__("a") + typeof ${g.cast(name)}.__lookupSetter__("a")`,
+        ]),
       ];
     },
     () => {
       const name = g.fresh("C");
       return [
         `class ${name} {`,
-        [`b = ${g.int32(0)};`, `constructor() {`, [`this.a = ${g.int32(0)};`], `}`, `set a(value${a("number")}) {`, [`${count}++;`], `}`],
+        [
+          `b = ${g.int32(0)};`,
+          `constructor() {`,
+          [`this.a = ${g.int32(0)};`],
+          `}`,
+          `set a(value${a("number")}) {`,
+          [`${count}++;`],
+          `}`,
+        ],
         `}`,
         `const ${name}One = new ${name}();`,
         `${name}One.a = ${g.int32(0)};`,
@@ -3237,7 +4448,12 @@ function accessorForms(g: Generator): void {
       const name = g.fresh("onlyGet");
       return [
         `const ${name} = { get a() { return ${g.int32(0)}; }, b: ${g.int32(0)} };`,
-        ...g.attempt([`"${name} " + ${read}(${name})`, `"${name} store " + (${g.cast(name)}.a = 1)`, `"${name} heir " + (${g.cast(`Object.create(${name})`)}.a = 1)`, `"${name} " + ${read}(${name})`]),
+        ...g.attempt([
+          `"${name} " + ${read}(${name})`,
+          `"${name} store " + (${g.cast(name)}.a = 1)`,
+          `"${name} heir " + (${g.cast(`Object.create(${name})`)}.a = 1)`,
+          `"${name} " + ${read}(${name})`,
+        ]),
       ];
     },
     () => {
@@ -3257,20 +4473,50 @@ function accessorForms(g: Generator): void {
 function definedNames(g: Generator): void {
   const { random } = g;
   const name = g.fresh("defined");
-  const flags = () => [random.pick(["", "writable: true", "writable: false"]), random.pick(["", "enumerable: true"]), random.pick(["", "configurable: true"])].filter(Boolean).join(", ");
+  const flags = () =>
+    [
+      random.pick(["", "writable: true", "writable: false"]),
+      random.pick(["", "enumerable: true"]),
+      random.pick(["", "configurable: true"]),
+    ]
+      .filter(Boolean)
+      .join(", ");
   const descriptor = (value: string) => `{ ${[`value: ${value}`, flags()].filter(Boolean).join(", ")} }`;
   const type = g.annotation("Record<string, unknown>");
   g.emit(
     ...random.pick<Code[]>([
-      [`const ${name}${type} = { a: ${g.string(0)} };`, `Object.defineProperty(${name}, ${g.computedKey("q")}, ${descriptor(g.int32(0))});`, `Object.defineProperty(${name}, "p", ${descriptor(g.string(0))});`],
-      [`const ${name}${type} = {};`, `Object.defineProperties(${name}, { q: ${descriptor(g.int32(0))}, p: ${descriptor(g.string(0))} });`],
-      [`const ${name}${type} = {};`, `Object.defineProperties(${name}, { q: { get() { return ${g.string(0)}; } }, p: ${descriptor(g.string(0))} });`],
-      [`const ${name}${type} = Object.create({ inherited: 1 }, { q: ${descriptor(g.int32(0))}, p: ${descriptor(g.string(0))} });`],
-      [`const ${name}${type} = { q: ${g.int32(0)}, p: ${g.string(0)} };`, `Object.defineProperty(${name}, "q", { ${flags() || "enumerable: false"} });`],
-      [`const ${name}${type} = {};`, `Reflect.defineProperty(${name}, "q", ${descriptor(g.int32(0))});`, `${name}.p = ${g.string(0)};`],
+      [
+        `const ${name}${type} = { a: ${g.string(0)} };`,
+        `Object.defineProperty(${name}, ${g.computedKey("q")}, ${descriptor(g.int32(0))});`,
+        `Object.defineProperty(${name}, "p", ${descriptor(g.string(0))});`,
+      ],
+      [
+        `const ${name}${type} = {};`,
+        `Object.defineProperties(${name}, { q: ${descriptor(g.int32(0))}, p: ${descriptor(g.string(0))} });`,
+      ],
+      [
+        `const ${name}${type} = {};`,
+        `Object.defineProperties(${name}, { q: { get() { return ${g.string(0)}; } }, p: ${descriptor(g.string(0))} });`,
+      ],
+      [
+        `const ${name}${type} = Object.create({ inherited: 1 }, { q: ${descriptor(g.int32(0))}, p: ${descriptor(g.string(0))} });`,
+      ],
+      [
+        `const ${name}${type} = { q: ${g.int32(0)}, p: ${g.string(0)} };`,
+        `Object.defineProperty(${name}, "q", { ${flags() || "enumerable: false"} });`,
+      ],
+      [
+        `const ${name}${type} = {};`,
+        `Reflect.defineProperty(${name}, "q", ${descriptor(g.int32(0))});`,
+        `${name}.p = ${g.string(0)};`,
+      ],
     ]),
     `print("${name} " + typeof ${name}.p + " " + String(${name}.q) + " " + ${g.keysOf(name)});`,
-    ...g.attempt([`"${name} store " + (${name}.q = ${g.int32(0)})`, `"${name} delete " + delete ${name}.p`, `"${name} again " + Object.defineProperty(${name}, "q", { value: ${g.int32(0)} }).q`]),
+    ...g.attempt([
+      `"${name} store " + (${name}.q = ${g.int32(0)})`,
+      `"${name} delete " + delete ${name}.p`,
+      `"${name} again " + Object.defineProperty(${name}, "q", { value: ${g.int32(0)} }).q`,
+    ]),
     `print("${name} " + String(${name}.p) + " " + String(${name}.q) + " " + ${g.keysOf(name)} + " " + JSON.stringify(${name}) + " " + JSON.stringify(Object.getOwnPropertyDescriptor(${name}, "q")) + " " + Object.getOwnPropertyNames(${name}).join());`,
   );
 }
@@ -3282,7 +4528,9 @@ function bindChains(g: Generator): void {
   const optional = g.typed ? "?" : "";
   g.emit(
     `function ${f}(${g.typed ? "this: any, " : ""}a${optional}${a("unknown")}, b${optional}${a("unknown")}, c${optional}${a("unknown")})${a("string")} {`,
-    [`return (b === undefined ? "missing" : typeof b) + ":" + String(a) + ":" + String(c) + ":" + arguments.length + ":" + String(this?.tag);`],
+    [
+      `return (b === undefined ? "missing" : typeof b) + ":" + String(a) + ":" + String(c) + ":" + arguments.length + ":" + String(this?.tag);`,
+    ],
     `}`,
     `const ${h} = ${f}.bind(${random.pick(["null", "undefined", `{ tag: "first" }`])});`,
     `const ${h}s = [${h}.bind(null, 1, 2), ${h}.bind({ tag: "second" }, 2, "x"), ${h}.bind(null, 3), ${h}.bind(null), ${g.cast(h)}.bind(null, 4, 5, 6, 7)];`,
@@ -3294,7 +4542,7 @@ function bindChains(g: Generator): void {
     const most = g.fresh("most");
     g.emit(
       `const ${most} = [Math.max.bind(null, 1, 2), Math.max.bind(null), Math.max.bind(null, ${g.number(0)})];`,
-      `print("${most} " + ${g.listing(most, "item", "item() + \"/\" + item(5)")});`,
+      `print("${most} " + ${g.listing(most, "item", 'item() + "/" + item(5)')});`,
     );
   }
   if (random.chance(0.4)) {
@@ -3324,14 +4572,22 @@ function bindChains(g: Generator): void {
 /** A variable that holds one of several shapes or null goes through a chain of small functions that read and store. */
 function shapeUnions(g: Generator): void {
   const { random } = g;
-  const [make, deep, middle, outer, current] = [g.fresh("makeShape"), g.fresh("deep"), g.fresh("middle"), g.fresh("outer"), g.fresh("current")];
+  const [make, deep, middle, outer, current] = [
+    g.fresh("makeShape"),
+    g.fresh("deep"),
+    g.fresh("middle"),
+    g.fresh("outer"),
+    g.fresh("current"),
+  ];
   const union = g.fresh("U");
   g.emitType(`type ${union} = { x: number; z: number | string; w?: number; y?: number } | null;`);
   const u = g.annotation(union);
   g.need("mix");
   g.emit(
     `function ${make}(c${g.annotation("number")})${u} {`,
-    [`return c % 3 === 0 ? { x: c, z: ${g.int32(0)} } : c % 3 === 1 ? ${random.pick(["null", `{ z: 1, x: c }`])} : { z: ${g.string(0)}, x: c, w: ${g.int32(0)} };`],
+    [
+      `return c % 3 === 0 ? { x: c, z: ${g.int32(0)} } : c % 3 === 1 ? ${random.pick(["null", `{ z: 1, x: c }`])} : { z: ${g.string(0)}, x: c, w: ${g.int32(0)} };`,
+    ],
     `}`,
     `function ${deep}(o${u})${u} {`,
     [`if (o) o.y = (o.y ?? 0) + 1;`, `return o;`],
@@ -3344,7 +4600,10 @@ function shapeUnions(g: Generator): void {
     `}`,
     `let ${current}${u} = { x: ${g.int32(0)}, z: ${g.int32(0)} };`,
     `for (let c = 0; c < ${random.between(4, 9)}; c++) {`,
-    [`if (${random.pick(["c & 1", "c % 3 === 0", "c > 2"])}) ${outer}(${current});`, `else ${current} = ${make}(c)${random.chance(0.5) ? ` ?? ${current}` : ""};`],
+    [
+      `if (${random.pick(["c & 1", "c % 3 === 0", "c > 2"])}) ${outer}(${current});`,
+      `else ${current} = ${make}(c)${random.chance(0.5) ? ` ?? ${current}` : ""};`,
+    ],
     `}`,
     `print("${current} " + (${current} ? ${current}.x + "," + ${current}.z + "," + ${current}.w + "," + ${current}.y + " " + ${g.keysOf(current)} : "null"));`,
   );
@@ -3354,7 +4613,14 @@ function shapeUnions(g: Generator): void {
 function executionOrder(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
-  const [f, plain, table, key, k, use] = [g.fresh("F"), g.fresh("plain"), g.fresh("table"), g.fresh("key"), g.fresh("k"), g.fresh("use")];
+  const [f, plain, table, key, k, use] = [
+    g.fresh("F"),
+    g.fresh("plain"),
+    g.fresh("table"),
+    g.fresh("key"),
+    g.fresh("k"),
+    g.fresh("use"),
+  ];
   g.need("errorName");
   g.emit(
     `function ${f}(${g.typed ? "this: any" : ""}) {`,
@@ -3365,7 +4631,9 @@ function executionOrder(g: Generator): void {
     `function ${key}()${a("string")} {`,
     [`return ${k};`],
     `}`,
-    ...(random.chance(0.5) ? [`${table}[${key}()].m = function () {`, [`return 1;`], `};`, `var ${k} = "a";`] : [`var ${k} = "a";`, `${table}[${key}()].m = function () {`, [`return 1;`], `};`]),
+    ...(random.chance(0.5)
+      ? [`${table}[${key}()].m = function () {`, [`return 1;`], `};`, `var ${k} = "a";`]
+      : [`var ${k} = "a";`, `${table}[${key}()].m = function () {`, [`return 1;`], `};`]),
     `function ${use}(o${a("any")})${a("unknown")} {`,
     [`return o.m();`],
     `}`,
@@ -3417,25 +4685,51 @@ function functionBases(g: Generator): void {
     [`return this.px + (this.py ?? 0) + (this.z ?? 0);`],
     `};`,
     `class ${below} extends ${g.cast(point, `unknown as new (x: number) => ${point}Instance`)} {`,
-    [`z${a("number")} = ${g.int32(0)};`, `py${a("number")};`, `constructor(x${a("number")}) {`, [`super(x);`, `this.py = x + 1;`], `}`],
+    [
+      `z${a("number")} = ${g.int32(0)};`,
+      `py${a("number")};`,
+      `constructor(x${a("number")}) {`,
+      [`super(x);`, `this.py = x + 1;`],
+      `}`,
+    ],
     `}`,
     `class ${unrelated} {}`,
   );
-  const tell = (made: string) => `(o => ${g.keysOf("o")} + " " + JSON.stringify(o) + " " + String(o.sum?.()) + " " + (o instanceof ${below}) + (o instanceof ${point}))(${made})`;
-  const ways = [`new ${below}(${g.int32(0)})`, `Reflect.construct(${below}, [${g.int32(0)}], ${unrelated})`, `Reflect.construct(${below}, [${g.int32(0)}], ${point})`, `Reflect.construct(${point}, [${g.int32(0)}], ${below})`, `new (class extends ${below} { w = 1; })(${g.int32(0)})`, `new ${g.cast(point)}(${g.int32(0)})`, `new ${g.cast(`(class extends class extends ${g.cast(point)} {} {})`)}(${g.int32(0)})`];
-  g.emit(...g.attempt(random.sample(ways, random.between(2, 4)).map((way, i) => `"${below}${i} " + ${tell(g.cast(way))}`)));
+  const tell = (made: string) =>
+    `(o => ${g.keysOf("o")} + " " + JSON.stringify(o) + " " + String(o.sum?.()) + " " + (o instanceof ${below}) + (o instanceof ${point}))(${made})`;
+  const ways = [
+    `new ${below}(${g.int32(0)})`,
+    `Reflect.construct(${below}, [${g.int32(0)}], ${unrelated})`,
+    `Reflect.construct(${below}, [${g.int32(0)}], ${point})`,
+    `Reflect.construct(${point}, [${g.int32(0)}], ${below})`,
+    `new (class extends ${below} { w = 1; })(${g.int32(0)})`,
+    `new ${g.cast(point)}(${g.int32(0)})`,
+    `new ${g.cast(`(class extends class extends ${g.cast(point)} {} {})`)}(${g.int32(0)})`,
+  ];
+  g.emit(
+    ...g.attempt(random.sample(ways, random.between(2, 4)).map((way, i) => `"${below}${i} " + ${tell(g.cast(way))}`)),
+  );
 }
 
 /** Objects told apart by a literal field, handled by a switch. */
 function discriminatedUnions(g: Generator): void {
   const { random } = g;
   const [union, area, list] = [g.fresh("Figure"), g.fresh("measure"), g.fresh("figures")];
-  g.emitType(`type ${union} = { kind: "circle"; r: number } | { kind: "box"; w: number; h: number } | { kind: "dot"; label?: string };`);
+  g.emitType(
+    `type ${union} = { kind: "circle"; r: number } | { kind: "box"; w: number; h: number } | { kind: "dot"; label?: string };`,
+  );
   g.emit(
     `function ${area}(f${g.annotation(union)})${g.annotation("number | string")} {`,
     [
       `switch (f.kind) {`,
-      [`case "circle":`, [`return f.r * f.r * 3;`], `case "box":`, [`return (f.w * f.h) | 0;`], `default:`, [`return f.label ?? "no label";`]],
+      [
+        `case "circle":`,
+        [`return f.r * f.r * 3;`],
+        `case "box":`,
+        [`return (f.w * f.h) | 0;`],
+        `default:`,
+        [`return f.label ?? "no label";`],
+      ],
       `}`,
     ],
     `}`,
@@ -3492,7 +4786,10 @@ function generics(g: Generator): void {
     `const ${nested} = ${numbers}.turn(value => new ${box}(String(value)));`,
     `print("${box} " + ${numbers}.value + " " + ${numbers}.history.join() + " " + ${texts}.value + " " + ${texts}.history.length + " " + ${nested}.value.value + " " + ${identity}(${numbers}).value + " " + ${identity}(${g.string(0)}).length + " " + ${pair}(${identity}(${g.int32(0)}), ${texts})[1].value + " " + ${texts}.turn(value => value.length).value);`,
   );
-  if (random.chance(0.5)) g.emit(`print("${box} mixed " + ${g.listing(`[${numbers}, ${texts}, ${nested}, new ${box}(null), new ${box}([1])]`, "item", `typeof item.value + item.history.length`)});`);
+  if (random.chance(0.5))
+    g.emit(
+      `print("${box} mixed " + ${g.listing(`[${numbers}, ${texts}, ${nested}, new ${box}(null), new ${box}([1])]`, "item", `typeof item.value + item.history.length`)});`,
+    );
 }
 
 /** An enum in TypeScript; in JavaScript the object it stands for. */
@@ -3503,12 +4800,32 @@ function enums(g: Generator): void {
   const first = start ? Number(start.slice(3)) : 0;
   const blue = (first + 1) * 2 + 1;
   g.emitEither(
-    [`enum ${color} {`, [`Red${start},`, `Green,`, `Blue = Green * 2 + 1,`], `}`, `enum ${level} {`, [`Low = "low",`, `High = "high",`], `}`],
-    [`const ${color} = { Red: ${first}, ${first}: "Red", Green: ${first + 1}, ${first + 1}: "Green", Blue: ${blue}, ${blue}: "Blue" };`, `const ${level} = { Low: "low", High: "high" };`],
+    [
+      `enum ${color} {`,
+      [`Red${start},`, `Green,`, `Blue = Green * 2 + 1,`],
+      `}`,
+      `enum ${level} {`,
+      [`Low = "low",`, `High = "high",`],
+      `}`,
+    ],
+    [
+      `const ${color} = { Red: ${first}, ${first}: "Red", Green: ${first + 1}, ${first + 1}: "Green", Blue: ${blue}, ${blue}: "Blue" };`,
+      `const ${level} = { Low: "low", High: "high" };`,
+    ],
   );
   g.emit(
     `function ${name}(color${g.annotation(color)}, level${g.annotation(level)})${g.annotation("string")} {`,
-    [`switch (color) {`, [`case ${color}.Red:`, [`return "red " + level;`], `case ${color}.Blue:`, [`return "blue " + (level === ${level}.High);`]], `}`, `return ${color}[color] + color;`],
+    [
+      `switch (color) {`,
+      [
+        `case ${color}.Red:`,
+        [`return "red " + level;`],
+        `case ${color}.Blue:`,
+        [`return "blue " + (level === ${level}.High);`],
+      ],
+      `}`,
+      `return ${color}[color] + color;`,
+    ],
     `}`,
     `print("${color} " + ${name}(${color}.Red, ${level}.Low) + " " + ${name}(${color}.Green, ${level}.High) + " " + ${name}(${color}.Blue, ${level}.High) + " " + ${color}[${color}.Blue] + " " + Object.keys(${color}).join() + " " + Object.values(${level}).join() + " " + (${color}.Green | ${color}.Blue) + " " + ${name}(${color}.Red | 0, ${level}.Low));`,
   );
@@ -3518,11 +4835,24 @@ function enums(g: Generator): void {
 function interfaces(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
-  const [shape, base, one, two, three, total] = [g.fresh("Sized"), g.fresh("Base"), g.fresh("C"), g.fresh("C"), g.fresh("C"), g.fresh("total")];
+  const [shape, base, one, two, three, total] = [
+    g.fresh("Sized"),
+    g.fresh("Base"),
+    g.fresh("C"),
+    g.fresh("C"),
+    g.fresh("C"),
+    g.fresh("total"),
+  ];
   g.emitType(`interface ${shape} { size(): number; readonly tag: string; extra?: number }`);
   g.emit(
     `${g.typed ? "abstract " : ""}class ${base}${g.typed ? ` implements ${shape}` : ""} {`,
-    [...(g.typed ? [`abstract size(): number;`] : []), `tag${a("string")} = "base";`, `twice()${a("number")} {`, [`return this.size() * 2;`], `}`],
+    [
+      ...(g.typed ? [`abstract size(): number;`] : []),
+      `tag${a("string")} = "base";`,
+      `twice()${a("number")} {`,
+      [`return this.size() * 2;`],
+      `}`,
+    ],
     `}`,
     `class ${one} extends ${base} {`,
     [`n${a("number")} = ${g.int32(0)};`, `size()${a("number")} {`, [`return this.n;`], `}`],
@@ -3534,11 +4864,22 @@ function interfaces(g: Generator): void {
     [`get tag() {`, [`return "three";`], `}`, `size()${a("number")} {`, [`return ${g.int32(0)};`], `}`],
     `}`,
     `function ${total}(items${a(`${shape}[]`)})${a("string")} {`,
-    [`let sum = 0;`, `let tags = "";`, `for (const item of items) {`, [`sum += item.size() + (item.extra ?? 0);`, `tags += item.tag + ",";`], `}`, `return sum + " " + tags;`],
+    [
+      `let sum = 0;`,
+      `let tags = "";`,
+      `for (const item of items) {`,
+      [`sum += item.size() + (item.extra ?? 0);`, `tags += item.tag + ",";`],
+      `}`,
+      `return sum + " " + tags;`,
+    ],
     `}`,
     `print("${total} " + ${total}([new ${one}(), new ${two}(), new ${three}(), { size: () => ${g.int32(0)}, tag: "literal" }]) + " " + new ${one}().twice() + " " + new ${two}().twice());`,
   );
-  if (random.chance(0.5)) g.emit(...g.indirectly([`${random.pick([one, two, three])}.prototype.size = () => ${g.number(0)};`]), `print("${total} " + ${total}([new ${one}(), new ${two}(), new ${three}()]) + " " + new ${one}().twice());`);
+  if (random.chance(0.5))
+    g.emit(
+      ...g.indirectly([`${random.pick([one, two, three])}.prototype.size = () => ${g.number(0)};`]),
+      `print("${total} " + ${total}([new ${one}(), new ${two}(), new ${three}()]) + " " + new ${one}().twice());`,
+    );
 }
 
 function tuples(g: Generator): void {
@@ -3555,7 +4896,10 @@ function tuples(g: Generator): void {
     `print("${entry} " + ${entry}.length + " " + ${entry}.join() + " " + ${swap}(${entry}).join() + " " + ${g.listing(list, "[n, s, flag]", `n + s + flag`)} + " " + ${swap}(${list}[2])[0].length);`,
   );
   const frozen = g.fresh("fixed");
-  g.emit(`const ${frozen} = [${g.int32(0)}, ${g.string(0)}]${g.typed ? " as const" : ""};`, `print("${frozen} " + ${frozen}[0] + ${frozen}[1] + ${frozen}.length + Object.isFrozen(${frozen}));`);
+  g.emit(
+    `const ${frozen} = [${g.int32(0)}, ${g.string(0)}]${g.typed ? " as const" : ""};`,
+    `print("${frozen} " + ${frozen}[0] + ${frozen}[1] + ${frozen}.length + Object.isFrozen(${frozen}));`,
+  );
 }
 
 /** An object used as a dictionary: keys come and go. */
@@ -3564,11 +4908,18 @@ function dictionaries(g: Generator): void {
   const [table, count] = [g.fresh("counts"), g.fresh("countWords")];
   const create = random.pick(["{}", "Object.create(null)", "{ a: 0 }"]);
   // Under an inherited name a typed dictionary would give a value that is no number.
-  const inherited = g.typed && create !== "Object.create(null)" ? ["c", "d", "e", "f"] : ["constructor", "__proto__", "toString", "hasOwnProperty"];
+  const inherited =
+    g.typed && create !== "Object.create(null)"
+      ? ["c", "d", "e", "f"]
+      : ["constructor", "__proto__", "toString", "hasOwnProperty"];
   const words = random.shuffled(["a", "b", "a", "10", "2", "b", "a", "-1", ...inherited]).slice(0, 8);
   g.emit(
     `function ${count}(words${g.annotation("string[]")})${g.annotation("Record<string, number>")} {`,
-    [`const found${g.annotation("Record<string, number>")} = ${create};`, `for (const word of words) found[word] = (${random.pick(["found[word] ?? 0", "found[word] || 0", "Object.hasOwn(found, word) ? found[word] : 0", "word in found ? found[word] : 0"])}) + 1;`, `return found;`],
+    [
+      `const found${g.annotation("Record<string, number>")} = ${create};`,
+      `for (const word of words) found[word] = (${random.pick(["found[word] ?? 0", "found[word] || 0", "Object.hasOwn(found, word) ? found[word] : 0", "word in found ? found[word] : 0"])}) + 1;`,
+      `return found;`,
+    ],
     `}`,
     `const ${table} = ${count}(${JSON.stringify(words)});`,
     `print("${table} " + Object.keys(${table}).join() + " " + ${g.listing(`Object.values(${table})`, "value", `(typeof value === "number" ? value : typeof value)`)} + " " + String(${table}.a) + " " + ("b" in ${table}) + " " + String(Object.getPrototypeOf(${table}) === Object.prototype));`,
@@ -3585,15 +4936,49 @@ function dictionaries(g: Generator): void {
 function parameterProperties(g: Generator): void {
   const [name, heir] = [g.fresh("C"), g.fresh("C")];
   const fields = someFields(g, 2);
-  const model: ClassModel = { name, type: name, isFunction: false, fields: [...fields, { name: "ready", kind: boolean }], methods: [], parameters: fields.map(field => field.kind) };
+  const model: ClassModel = {
+    name,
+    type: name,
+    isFunction: false,
+    fields: [...fields, { name: "ready", kind: boolean }],
+    methods: [],
+    parameters: fields.map(field => field.kind),
+  };
   g.emitEither(
-    [`class ${name} {`, [`ready = true;`, `constructor(public ${fields[0].name}: ${g.typeText(fields[0].kind)}, public ${fields[1].name}: ${g.typeText(fields[1].kind)}) {}`], `}`],
-    [`class ${name} {`, [`${fields[0].name};`, `${fields[1].name};`, `ready = true;`, `constructor(a0, a1) {`, [`this.${fields[0].name} = a0;`, `this.${fields[1].name} = a1;`], `}`], `}`],
+    [
+      `class ${name} {`,
+      [
+        `ready = true;`,
+        `constructor(public ${fields[0].name}: ${g.typeText(fields[0].kind)}, public ${fields[1].name}: ${g.typeText(fields[1].kind)}) {}`,
+      ],
+      `}`,
+    ],
+    [
+      `class ${name} {`,
+      [
+        `${fields[0].name};`,
+        `${fields[1].name};`,
+        `ready = true;`,
+        `constructor(a0, a1) {`,
+        [`this.${fields[0].name} = a0;`, `this.${fields[1].name} = a1;`],
+        `}`,
+      ],
+      `}`,
+    ],
   );
   g.classes.push(model);
   const variable = g.fresh("o");
-  g.emit(`const ${variable} = new ${name}(${g.argumentsFor(model.parameters, 1)});`, `print("${variable} " + ${g.keysOf(variable)});`, ...g.look(g.declare(variable, { is: "instance", of: model })));
-  g.emit(`class ${heir} extends ${name} {`, [`more = ${g.int32(0)};`], `}`, `print("${heir} " + ${g.keysOf(`new ${heir}(${g.argumentsFor(model.parameters, 0)})`)});`);
+  g.emit(
+    `const ${variable} = new ${name}(${g.argumentsFor(model.parameters, 1)});`,
+    `print("${variable} " + ${g.keysOf(variable)});`,
+    ...g.look(g.declare(variable, { is: "instance", of: model })),
+  );
+  g.emit(
+    `class ${heir} extends ${name} {`,
+    [`more = ${g.int32(0)};`],
+    `}`,
+    `print("${heir} " + ${g.keysOf(`new ${heir}(${g.argumentsFor(model.parameters, 0)})`)});`,
+  );
 }
 
 /** Values of unknown type, told apart by typeof, instanceof, `in`, Array.isArray and functions that act as type guards. */
@@ -3623,8 +5008,30 @@ function typeGuards(g: Generator): void {
     ],
     `}`,
   );
-  const values = [g.int32(0), g.number(0), g.string(0), g.bigint(0), "null", "undefined", "[1, 2]", `new ${klass}()`, `{ x: ${g.int32(0)}, y: ${g.number(0)} }`, `{ inner: ${g.string(0)} }`, `Object.create(${klass}.prototype)`, "true", `Symbol("s")`, `(p${a("number")}) => p`, `new Proxy(new ${klass}(), {})`, `new Proxy([1], {})`, `{ x: 1 }`, `Object.create({ x: 1, y: 2 })`, klass];
-  g.emit(`print("${tell} " + ${g.listing(`[${random.sample(values, random.between(5, 9)).join(", ")}]`, "value", `${tell}(value)`)});`);
+  const values = [
+    g.int32(0),
+    g.number(0),
+    g.string(0),
+    g.bigint(0),
+    "null",
+    "undefined",
+    "[1, 2]",
+    `new ${klass}()`,
+    `{ x: ${g.int32(0)}, y: ${g.number(0)} }`,
+    `{ inner: ${g.string(0)} }`,
+    `Object.create(${klass}.prototype)`,
+    "true",
+    `Symbol("s")`,
+    `(p${a("number")}) => p`,
+    `new Proxy(new ${klass}(), {})`,
+    `new Proxy([1], {})`,
+    `{ x: 1 }`,
+    `Object.create({ x: 1, y: 2 })`,
+    klass,
+  ];
+  g.emit(
+    `print("${tell} " + ${g.listing(`[${random.sample(values, random.between(5, 9)).join(", ")}]`, "value", `${tell}(value)`)});`,
+  );
 }
 
 /** An object of a base class is used as an heir, and the other way round. Any object passes a cast to an object type. */
@@ -3643,11 +5050,17 @@ function castsBetweenClasses(g: Generator): void {
     [`more${a("string")} = ${g.string(0)};`, `id${a("number")} = ${g.int32(0)};`],
     `}`,
     `function ${read}(o${a(base)})${a("string")} {`,
-    [`const heir = ${g.cast("o", heir)};`, `return o.id + ":" + String(heir.more) + ":" + (typeof o.who === "function" ? o.who() : "no method");`],
+    [
+      `const heir = ${g.cast("o", heir)};`,
+      `return o.id + ":" + String(heir.more) + ":" + (typeof o.who === "function" ? o.who() : "no method");`,
+    ],
     `}`,
     `print("${read} " + ${read}(new ${base}()) + " " + ${read}(new ${heir}()) + " " + ${read}(${g.cast(`new ${other}()`, `unknown as ${base}`)}) + " " + ${read}(${g.cast(`{ id: ${g.int32(0)} }`, base)}) + " " + ${read}(Object.create(${heir}.prototype)));`,
   );
-  if (random.chance(0.5)) g.emit(`print("${read} list " + ${g.listing(`${g.cast(`[new ${heir}(), new ${base}(), new ${heir}()]`, `${base}[]`)}`, "o", `${read}(o)`)});`);
+  if (random.chance(0.5))
+    g.emit(
+      `print("${read} list " + ${g.listing(`${g.cast(`[new ${heir}(), new ${base}(), new ${heir}()]`, `${base}[]`)}`, "o", `${read}(o)`)});`,
+    );
 }
 
 /** Fields that may be missing. */
@@ -3657,10 +5070,18 @@ function optionalFields(g: Generator): void {
   g.emitType(`type ${type} = { width?: number; title?: string; nested?: { deep?: number }; required: number };`);
   g.emit(
     `function ${make}(level${g.annotation("number")})${g.annotation(type)} {`,
-    [`const made${g.annotation(type)} = { required: level };`, `if (level > 0) made.width = level * ${g.int32(0)};`, `if (level > 1) made.title = "t" + level;`, `if (level > 2) made.nested = level > 3 ? { deep: level } : {};`, `return made;`],
+    [
+      `const made${g.annotation(type)} = { required: level };`,
+      `if (level > 0) made.width = level * ${g.int32(0)};`,
+      `if (level > 1) made.title = "t" + level;`,
+      `if (level > 2) made.nested = level > 3 ? { deep: level } : {};`,
+      `return made;`,
+    ],
     `}`,
     `function ${sum}(o${g.annotation(type)})${g.annotation("string")} {`,
-    [`return (o.width ?? -1) + "," + (o.title ?? "none") + "," + (o.nested?.deep ?? "shallow") + "," + o.required + "," + ("width" in o) + "," + ${g.keysOf("o")};`],
+    [
+      `return (o.width ?? -1) + "," + (o.title ?? "none") + "," + (o.nested?.deep ?? "shallow") + "," + o.required + "," + ("width" in o) + "," + ${g.keysOf("o")};`,
+    ],
     `}`,
     `for (let level = 0; level < 5; level++) print("${sum} " + ${sum}(${make}(level)));`,
     `print("${sum} " + ${sum}({ required: 1, width: undefined }) + " " + ${sum}({ title: ${g.string(0)}, required: ${g.int32(0)} }) + " " + ${sum}({ ...${make}(4), ${random.pick(["width: undefined", "nested: undefined", "required: 0"])} }));`,
@@ -3673,21 +5094,37 @@ function constructionPaths(g: Generator): void {
   const a = (type: string) => g.annotation(type);
   const [name, fill, tell] = [g.fresh("C"), g.fresh("fill"), g.fresh("tell")];
   const self = g.cast("this");
-  const paths = random.sample<Code[]>(
-    [
-      [`if (mode & 1) ${self}.a = mode;`, `${self}.b = "b" + mode;`, `if (!(mode & 1)) ${self}.a = -mode;`],
-      [`${fill}(this, mode);`],
-      [`Object.assign(this, mode > 1 ? { a: mode, b: "assigned" } : { b: "assigned", a: mode });`],
-      [`for (const key of mode > 1 ? ["a", "b"] : ["b", "a", "c"]) ${self}[key] = key + mode;`],
-      [`${self}[mode > 1 ? "a" : "b"] = mode;`, `${self}[mode > 1 ? "b" : "a"] = mode + 0.5;`],
-      [`if (mode === 2) return;`, `${self}.a = mode;`, `${self}.b = mode;`],
-      [`${self}.a = mode;`, `if (mode === 3) delete ${self}.a;`, `${self}.b = mode;`, `if (mode === 3) ${self}.a = "again";`],
-      [`Object.defineProperty(this, "a", { value: mode, enumerable: mode !== 1, writable: true, configurable: true });`, `${self}.b = mode;`],
-      [`({ a: ${self}.a, b: ${self}.b = "default" } = mode > 1 ? { a: mode } : { a: 0, b: mode });`],
-      [`try {`, [`${self}.a = mode;`, `if (mode === 1) throw new Error("own path");`, `${self}.b = mode;`], `} catch {`, [`${self}.c = "caught";`], `}`],
-    ],
-    random.between(1, 2),
-  ).flat();
+  const paths = random
+    .sample<Code[]>(
+      [
+        [`if (mode & 1) ${self}.a = mode;`, `${self}.b = "b" + mode;`, `if (!(mode & 1)) ${self}.a = -mode;`],
+        [`${fill}(this, mode);`],
+        [`Object.assign(this, mode > 1 ? { a: mode, b: "assigned" } : { b: "assigned", a: mode });`],
+        [`for (const key of mode > 1 ? ["a", "b"] : ["b", "a", "c"]) ${self}[key] = key + mode;`],
+        [`${self}[mode > 1 ? "a" : "b"] = mode;`, `${self}[mode > 1 ? "b" : "a"] = mode + 0.5;`],
+        [`if (mode === 2) return;`, `${self}.a = mode;`, `${self}.b = mode;`],
+        [
+          `${self}.a = mode;`,
+          `if (mode === 3) delete ${self}.a;`,
+          `${self}.b = mode;`,
+          `if (mode === 3) ${self}.a = "again";`,
+        ],
+        [
+          `Object.defineProperty(this, "a", { value: mode, enumerable: mode !== 1, writable: true, configurable: true });`,
+          `${self}.b = mode;`,
+        ],
+        [`({ a: ${self}.a, b: ${self}.b = "default" } = mode > 1 ? { a: mode } : { a: 0, b: mode });`],
+        [
+          `try {`,
+          [`${self}.a = mode;`, `if (mode === 1) throw new Error("own path");`, `${self}.b = mode;`],
+          `} catch {`,
+          [`${self}.c = "caught";`],
+          `}`,
+        ],
+      ],
+      random.between(1, 2),
+    )
+    .flat();
   g.emit(
     `function ${fill}(o${a("any")}, mode${a("number")})${a("void")} {`,
     [`o.b = mode * 2;`, `if (mode > 1) o.a = "filled";`],
@@ -3709,7 +5146,9 @@ function nullishSources(g: Generator): void {
   const [orElse, holder] = [g.fresh("orElse"), g.fresh("source")];
   g.emit(
     `function ${orElse}(value${a("unknown")})${a("string")} {`,
-    [`return (value ?? "default") + ":" + (value == null) + ":" + (value === undefined) + ":" + typeof value + ":" + String(${g.cast("value")}?.length);`],
+    [
+      `return (value ?? "default") + ":" + (value == null) + ":" + (value === undefined) + ":" + typeof value + ":" + String(${g.cast("value")}?.length);`,
+    ],
     `}`,
     `const ${holder} = { list: [${g.int32(0)}, ${g.int32(0)}], table: new Map([[1, "one"]]), text: ${g.string(0)}, nothing() {}, get missing() { return; } };`,
   );
@@ -3745,7 +5184,11 @@ function nullishSources(g: Generator): void {
     `(() => { try { return ${loose}.absent.deeper; } catch { return null; } })()`,
   ];
   const label = g.fresh("nullish");
-  g.emit(...random.sample(sources, random.between(4, 7)).map((source, i) => `print("${label}${i} " + ${orElse}(${source}));`));
+  g.emit(
+    ...random
+      .sample(sources, random.between(4, 7))
+      .map((source, i) => `print("${label}${i} " + ${orElse}(${source}));`),
+  );
 }
 
 /** Variables whose first store may be skipped or come after the first read. */
@@ -3758,7 +5201,13 @@ function initializationPaths(g: Generator): void {
       const name = g.fresh("skipped");
       return [
         `function ${name}(fail${a("boolean")})${a("string")} {`,
-        [`let value${a("number | undefined")};`, `try {`, [`if (fail) throw new Error("own skip");`, `value = ${g.int32(0)};`], `} catch {}`, `return typeof value + ":" + value;`],
+        [
+          `let value${a("number | undefined")};`,
+          `try {`,
+          [`if (fail) throw new Error("own skip");`, `value = ${g.int32(0)};`],
+          `} catch {}`,
+          `return typeof value + ":" + value;`,
+        ],
         `}`,
         `print("${name} " + ${name}(false) + " " + ${name}(true));`,
       ];
@@ -3767,7 +5216,13 @@ function initializationPaths(g: Generator): void {
       const name = g.fresh("previous");
       return [
         `function ${name}(turns${a("number")})${a("string")} {`,
-        [`let seen = "";`, `for (let i = 0; i < turns; i++) {`, [`var last${a("number | undefined")};`, `seen += String(last) + ",";`, `last = i * ${g.int32(0)};`], `}`, `return seen;`],
+        [
+          `let seen = "";`,
+          `for (let i = 0; i < turns; i++) {`,
+          [`var last${a("number | undefined")};`, `seen += String(last) + ",";`, `last = i * ${g.int32(0)};`],
+          `}`,
+          `return seen;`,
+        ],
         `}`,
         `print("${name} " + ${name}(3) + " " + ${name}(0) + " " + ${name}(1));`,
       ];
@@ -3778,7 +5233,14 @@ function initializationPaths(g: Generator): void {
         `function ${name}(which${a("number")})${a("string")} {`,
         [
           `switch (which) {`,
-          [`case 0:`, [`var chosen${a("string | undefined")} = "zero";`], `case 1:`, [`return which + ":" + chosen;`], `default:`, [`chosen = chosen ?? "late";`, `return which + ":" + chosen;`]],
+          [
+            `case 0:`,
+            [`var chosen${a("string | undefined")} = "zero";`],
+            `case 1:`,
+            [`return which + ":" + chosen;`],
+            `default:`,
+            [`chosen = chosen ?? "late";`, `return which + ":" + chosen;`],
+          ],
           `}`,
         ],
         `}`,
@@ -3800,7 +5262,15 @@ function initializationPaths(g: Generator): void {
       const name = g.fresh("Statics");
       return [
         `class ${name} {`,
-        [`static first = ${g.int32(0)};`, `static second = ${name}.first + 1;`, `static third${a("string")} = String(${g.cast(name)}.fourth) + ${name}.second;`, `static fourth = "late";`, `static {`, [`${name}.first = ${name}.second * 2;`], `}`],
+        [
+          `static first = ${g.int32(0)};`,
+          `static second = ${name}.first + 1;`,
+          `static third${a("string")} = String(${g.cast(name)}.fourth) + ${name}.second;`,
+          `static fourth = "late";`,
+          `static {`,
+          [`${name}.first = ${name}.second * 2;`],
+          `}`,
+        ],
         `}`,
         `print("${name} " + ${name}.first + " " + ${name}.second + " " + ${name}.third + " " + ${name}.fourth + " " + Object.keys(${name}).join());`,
       ];
@@ -3809,7 +5279,12 @@ function initializationPaths(g: Generator): void {
       const name = g.fresh("Fields");
       return [
         `class ${name} {`,
-        [`a${a("number")} = ${g.int32(0)};`, `b${a("string")} = String(${g.cast("this")}.c) + this.a;`, `c${a("number")} = this.a + 1;`, `d = () => this.c;`],
+        [
+          `a${a("number")} = ${g.int32(0)};`,
+          `b${a("string")} = String(${g.cast("this")}.c) + this.a;`,
+          `c${a("number")} = this.a + 1;`,
+          `d = () => this.c;`,
+        ],
         `}`,
         `print("${name} " + new ${name}().b + " " + new ${name}().c + " " + new ${name}().d());`,
       ];
@@ -3818,7 +5293,14 @@ function initializationPaths(g: Generator): void {
       const name = g.fresh("zone");
       return [
         `function ${name}(early${a("boolean")})${a("string")} {`,
-        [`const read = () => inner;`, `if (early) {`, [`try {`, [`return "read " + read();`], `} catch (error) {`, [`return errorName(error);`], `}`], `}`, `const inner = ${g.int32(0)};`, `return "late " + read();`],
+        [
+          `const read = () => inner;`,
+          `if (early) {`,
+          [`try {`, [`return "read " + read();`], `} catch (error) {`, [`return errorName(error);`], `}`],
+          `}`,
+          `const inner = ${g.int32(0)};`,
+          `return "late " + read();`,
+        ],
         `}`,
         `print("${name} " + ${name}(true) + " " + ${name}(false));`,
       ];
@@ -3834,8 +5316,23 @@ function brokenNarrowing(g: Generator): void {
   const [state, change, use] = [g.fresh("state"), g.fresh("change"), g.fresh("use")];
   const other = random.pick(['"text"', "undefined", "null", "0.5", "{ n: 1 }", "[3]", "true"]);
   const place = random.pick([`${state}.value`, `${state}.list[0]`, `${state}.inner.value`]);
-  const test = random.pick([`typeof ${place} === "number"`, `${place} !== undefined`, `${place} != null`, `Number.isInteger(${place})`, `${place} === 1`, `${place} > 0`, `${place}`]);
-  const trigger = random.pick([`${change}();`, `void \`\${{ toString: ${change} }}\`;`, `void ${state}.poke;`, `[0].indexOf(${g.cast(`{ valueOf: ${change} }`)}, ${g.cast(`{ valueOf: ${change} }`)});`, `"a".replace("a", ${change});`, `void (${g.cast(`{ valueOf: ${change} }`)} + 1);`]);
+  const test = random.pick([
+    `typeof ${place} === "number"`,
+    `${place} !== undefined`,
+    `${place} != null`,
+    `Number.isInteger(${place})`,
+    `${place} === 1`,
+    `${place} > 0`,
+    `${place}`,
+  ]);
+  const trigger = random.pick([
+    `${change}();`,
+    `void \`\${{ toString: ${change} }}\`;`,
+    `void ${state}.poke;`,
+    `[0].indexOf(${g.cast(`{ valueOf: ${change} }`)}, ${g.cast(`{ valueOf: ${change} }`)});`,
+    `"a".replace("a", ${change});`,
+    `void (${g.cast(`{ valueOf: ${change} }`)} + 1);`,
+  ]);
   g.emit(
     `const ${state}${a("any")} = { value: 1, list: [1, 2], inner: { value: 1 }, get poke() { return ${change}(); } };`,
     `let ${state}Armed = false;`,
@@ -3843,7 +5340,12 @@ function brokenNarrowing(g: Generator): void {
     [`if (${state}Armed) ${place} = ${other};`, `return "";`],
     `}`,
     `function ${use}()${a("string")} {`,
-    [`if (${test}) {`, [trigger, `return "narrowed " + (${place} + 1) + " " + typeof ${place};`], `}`, `return "other " + String(${place});`],
+    [
+      `if (${test}) {`,
+      [trigger, `return "narrowed " + (${place} + 1) + " " + typeof ${place};`],
+      `}`,
+      `return "other " + String(${place});`,
+    ],
     `}`,
     `print("${use} " + ${use}() + " " + ${use}());`,
     `${state}Armed = true;`,
@@ -3856,7 +5358,19 @@ function rareResults(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
   const [f, total] = [g.fresh("mostly"), g.fresh("total")];
-  const rare = random.pick(['"seven"', "undefined", "null", "0.5", "NaN", "-0", "2147483648", "{ valueOf: () => 7 }", "[7]", "7n", "true"]);
+  const rare = random.pick([
+    '"seven"',
+    "undefined",
+    "null",
+    "0.5",
+    "NaN",
+    "-0",
+    "2147483648",
+    "{ valueOf: () => 7 }",
+    "[7]",
+    "7n",
+    "true",
+  ]);
   const shape = random.pick<[string, string]>([
     [`function ${f}(n${a("number")})${a("any")} {`, `}`],
     [`const ${f} = (n${a("number")})${a("any")} => {`, `};`],
@@ -3865,11 +5379,18 @@ function rareResults(g: Generator): void {
   g.need("errorName");
   g.emit(
     shape[0],
-    [random.pick([`if (n === 7) return ${rare};`, `if (n > 6 && n < 8) return ${rare};`, `switch (n) {\0`]).replace("switch (n) {\0", `if (String(n) === "7") return ${rare};`), `return n ${random.pick(["+ 1", "* 2", "| 0", "& 3"])};`],
+    [
+      random
+        .pick([`if (n === 7) return ${rare};`, `if (n > 6 && n < 8) return ${rare};`, `switch (n) {\0`])
+        .replace("switch (n) {\0", `if (String(n) === "7") return ${rare};`),
+      `return n ${random.pick(["+ 1", "* 2", "| 0", "& 3"])};`,
+    ],
     shape[1],
     `let ${total}${a("any")} = 0;`,
     `try {`,
-    [`for (let i = 0; i < ${limit}; i++) ${total} ${random.pick(["+=", "-=", "="])} ${f}(i)${random.pick(["", " * 1", " + 0"])};`],
+    [
+      `for (let i = 0; i < ${limit}; i++) ${total} ${random.pick(["+=", "-=", "="])} ${f}(i)${random.pick(["", " * 1", " + 0"])};`,
+    ],
     `} catch (error) {`,
     [`print("${total} " + errorName(error));`],
     `}`,
@@ -3882,14 +5403,32 @@ function virtualObjects(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
   const [walk, kept] = [g.fresh("walk"), g.fresh("kept")];
-  const make = random.pick([`{ x: i, y: i * 2 }`, `[i, i * 2]`, `new ${walk}Point(i, i * 2)`, `{ x: i, y: i * 2, inner: { z: i } }`, `Object.assign({}, { x: i, y: i * 2 })`]);
+  const make = random.pick([
+    `{ x: i, y: i * 2 }`,
+    `[i, i * 2]`,
+    `new ${walk}Point(i, i * 2)`,
+    `{ x: i, y: i * 2, inner: { z: i } }`,
+    `Object.assign({}, { x: i, y: i * 2 })`,
+  ]);
   const isArray = make.startsWith("[");
   const [x, y] = isArray ? ["[0]", "[1]"] : [".x", ".y"];
-  const escape = random.pick([`${kept}.push(point);`, `${kept}[0] = point;`, `${kept}.length = 0; ${kept}.push(point);`, `(() => ${kept}.push(point))();`, `${kept}.push(previous ?? point);`]);
+  const escape = random.pick([
+    `${kept}.push(point);`,
+    `${kept}[0] = point;`,
+    `${kept}.length = 0; ${kept}.push(point);`,
+    `(() => ${kept}.push(point))();`,
+    `${kept}.push(previous ?? point);`,
+  ]);
   g.emit(
     `const ${kept}${a("any[]")} = [];`,
     `class ${walk}Point {`,
-    [`x${a("number")};`, `y${a("number")};`, `constructor(x${a("number")}, y${a("number")}) {`, [`this.x = x;`, `this.y = y;`], `}`],
+    [
+      `x${a("number")};`,
+      `y${a("number")};`,
+      `constructor(x${a("number")}, y${a("number")}) {`,
+      [`this.x = x;`, `this.y = y;`],
+      `}`,
+    ],
     `}`,
     `function ${walk}(turns${a("number")}, rare${a("number")})${a("string")} {`,
     [
@@ -3918,17 +5457,68 @@ function wideArithmetic(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
   const f = g.fresh("wide");
-  const operands = ["2147483647", "-2147483648", "65536", "65535", "4294967295", "46341", "1073741824", "-1", "3", "0", "9007199254740991", "0.1", "1e10", "-0"];
+  const operands = [
+    "2147483647",
+    "-2147483648",
+    "65536",
+    "65535",
+    "4294967295",
+    "46341",
+    "1073741824",
+    "-1",
+    "3",
+    "0",
+    "9007199254740991",
+    "0.1",
+    "1e10",
+    "-0",
+  ];
   const forms = random.sample(
-    [`(a * b) | 0`, `Math.imul(a, b)`, `a * b`, `(a * b) % 1000`, `(a + b) | 0`, `(a + b) >>> 0`, `a << b`, `a >> b`, `a >>> b`, `(a | 0) + (b | 0)`, `a / b`, `(a / b) | 0`, `Math.floor(a / b)`, `a % b`, `~~(a * b)`, `(a - b) | 0`, `a ** 2`, `(a * a * a) | 0`, `-a | 0`, `Math.trunc(a * b)`, `a & b`, `a ^ b`, `(a >>> 0) * (b >>> 0)`, `Math.round(a * 0.5)`, `(a | 0) === a`, `a + b === b + a + 0`, `Number.isSafeInteger(a * b)`],
+    [
+      `(a * b) | 0`,
+      `Math.imul(a, b)`,
+      `a * b`,
+      `(a * b) % 1000`,
+      `(a + b) | 0`,
+      `(a + b) >>> 0`,
+      `a << b`,
+      `a >> b`,
+      `a >>> b`,
+      `(a | 0) + (b | 0)`,
+      `a / b`,
+      `(a / b) | 0`,
+      `Math.floor(a / b)`,
+      `a % b`,
+      `~~(a * b)`,
+      `(a - b) | 0`,
+      `a ** 2`,
+      `(a * a * a) | 0`,
+      `-a | 0`,
+      `Math.trunc(a * b)`,
+      `a & b`,
+      `a ^ b`,
+      `(a >>> 0) * (b >>> 0)`,
+      `Math.round(a * 0.5)`,
+      `(a | 0) === a`,
+      `a + b === b + a + 0`,
+      `Number.isSafeInteger(a * b)`,
+    ],
     random.between(4, 8),
   );
   g.emit(
     `function ${f}(a${a("number")}, b${a("number")})${a("string")} {`,
-    [`const results = [${forms.join(", ")}];`, `let text = "";`, `for (const result of results) text += (Object.is(result, -0) ? "-0" : String(result)) + ",";`, `return text;`],
+    [
+      `const results = [${forms.join(", ")}];`,
+      `let text = "";`,
+      `for (const result of results) text += (Object.is(result, -0) ? "-0" : String(result)) + ",";`,
+      `return text;`,
+    ],
     `}`,
     `for (let i = 0; i < 3; i++) mix(${f}(i, i + 1).length);`,
-    ...Array.from({ length: random.between(2, 4) }, () => `print("${f} " + ${f}(${random.pick(operands)}, ${random.pick(operands)}));`),
+    ...Array.from(
+      { length: random.between(2, 4) },
+      () => `print("${f} " + ${f}(${random.pick(operands)}, ${random.pick(operands)}));`,
+    ),
   );
   g.need("mix");
 }
@@ -3937,7 +5527,13 @@ function wideArithmetic(g: Generator): void {
 function constructorChanges(g: Generator): void {
   const { random } = g;
   const a = (type: string) => g.annotation(type);
-  const [first, second, current, next, order] = [g.fresh("First"), g.fresh("Second"), g.fresh("Current"), g.fresh("next"), g.fresh("order")];
+  const [first, second, current, next, order] = [
+    g.fresh("First"),
+    g.fresh("Second"),
+    g.fresh("Current"),
+    g.fresh("next"),
+    g.fresh("order"),
+  ];
   const base = random.pick(["", "", " extends Map", " extends Array", " extends Error"]);
   g.emit(
     `class ${first}${base} {`,
@@ -3952,7 +5548,11 @@ function constructorChanges(g: Generator): void {
     `}`,
     `const ${order}${a("string[]")} = [];`,
     `for (let i = 0; i < ${random.between(3, 5)}; i++) {`,
-    [`const made = new ${current}();`, `${order}.push(made.tag() + ":" + made.kept + ":" + (made instanceof ${second}) + ":" + ${g.keysOf("made")});`, ...g.indirectly([`${next}();`])],
+    [
+      `const made = new ${current}();`,
+      `${order}.push(made.tag() + ":" + made.kept + ":" + (made instanceof ${second}) + ":" + ${g.keysOf("made")});`,
+      ...g.indirectly([`${next}();`]),
+    ],
     `}`,
     `print("${order} " + ${order}.join(" | "));`,
   );
@@ -3967,11 +5567,18 @@ function closureTables(g: Generator): void {
     `const ${subjects}${g.annotation("[string, () => string][]")} = [["flat", () => ${narrow}], ["other", () => ${narrow} + "x"], ["empty", () => ""], ["changing", () => (${narrow} += "!")]];`,
     `let ${out} = "";`,
     `for (const [name, subject] of ${subjects}) {`,
-    [`${out} += name + ":" + subject() + subject().length + (subject() === subject()) + ";";`, `${out} += [subject(), subject()].join("+") + (subject() + subject()).length + ";";`],
+    [
+      `${out} += name + ":" + subject() + subject().length + (subject() === subject()) + ";";`,
+      `${out} += [subject(), subject()].join("+") + (subject() + subject()).length + ";";`,
+    ],
     `}`,
     `print("${out} " + ${out});`,
   );
-  if (random.chance(0.5)) g.emit(...g.indirectly([`${subjects}[${random.below(4)}][1] = () => "replaced";`]), `print("${subjects} " + ${g.listing(subjects, "[name, subject]", "name + subject()")});`);
+  if (random.chance(0.5))
+    g.emit(
+      ...g.indirectly([`${subjects}[${random.below(4)}][1] = () => "replaced";`]),
+      `print("${subjects} " + ${g.listing(subjects, "[name, subject]", "name + subject()")});`,
+    );
 }
 
 /** Members with names that mean something elsewhere: `constructor`, `name`, `length`, `prototype`, `then`, `__proto__`. */
@@ -3981,7 +5588,17 @@ function oddMemberNames(g: Generator): void {
   const pieces: (() => Code[])[] = [
     () => [
       `class ${name}A {`,
-      [`static *${g.typed ? `["constructor"]` : "constructor"}() {`, [`yield 1;`, `yield 2;`], `}`, `static name() {`, [`return "own name";`], `}`, `["constructor"]() {`, [`return "method";`], `}`],
+      [
+        `static *${g.typed ? `["constructor"]` : "constructor"}() {`,
+        [`yield 1;`, `yield 2;`],
+        `}`,
+        `static name() {`,
+        [`return "own name";`],
+        `}`,
+        `["constructor"]() {`,
+        [`return "method";`],
+        `}`,
+      ],
       `}`,
       `let ${name}Text = "";`,
       `for (const value of ${g.cast(`${name}A`)}.constructor()) ${name}Text += value;`,
@@ -3993,7 +5610,15 @@ function oddMemberNames(g: Generator): void {
     ],
     () => [
       `class ${name}C {`,
-      [`static length = ${g.int32(0)};`, `static prototype2 = 1;`, `length = ${g.int32(0)};`, `then${g.annotation("unknown")} = undefined;`, `0 = "zero";`, `"a b" = 1;`, `[${g.typed ? `"computed"` : g.computedKey("computed")}] = 2;`],
+      [
+        `static length = ${g.int32(0)};`,
+        `static prototype2 = 1;`,
+        `length = ${g.int32(0)};`,
+        `then${g.annotation("unknown")} = undefined;`,
+        `0 = "zero";`,
+        `"a b" = 1;`,
+        `[${g.typed ? `"computed"` : g.computedKey("computed")}] = 2;`,
+      ],
       `}`,
       `print("${name}C " + ${name}C.length + " " + Object.keys(new ${name}C()).join("|") + " " + ${g.cast(`new ${name}C()`)}.computed + " " + Array.prototype.slice.apply(new ${name}C()).length);`,
     ],
@@ -4015,7 +5640,10 @@ function bornWithProperties(g: Generator): void {
     [`${g.cast(`/(\\d)(x)?/.exec("a1b2")`)}`, "index"],
     [`${g.cast(`"a1b2".match(/(?<digit>\\d)/)`)}`, "groups"],
     [`${g.cast(`"a1b2".match(/\\d/g)`)}`, "index"],
-    [`${g.cast(`((strings${g.annotation("TemplateStringsArray")}, ..._${g.annotation("unknown[]")}) => strings)\`a\${1}b\${2}c\``)}`, "raw"],
+    [
+      `${g.cast(`((strings${g.annotation("TemplateStringsArray")}, ..._${g.annotation("unknown[]")}) => strings)\`a\${1}b\${2}c\``)}`,
+      "raw",
+    ],
     [`Object.assign([1, 2], { label: "own" })`, "label"],
     [`${g.cast(`"x,y".split(",")`)}`, "length"],
   ]);
@@ -4161,7 +5789,12 @@ function storeThrough(g: Generator, victim: string, field: string, value: string
     [1, [`for (const key in { ${field}: 0 }) ${loose}[key] = ${value};`]],
     [1, [`Reflect.set({}, ${key}, ${value}, ${victim});`]],
     [1, [`${g.cast(`new Proxy(${victim}, {})`)}[${key}] = ${value};`]],
-    [1, [`${g.cast(`Object.create(new Proxy({}, { set: (target, key, item) => Reflect.set(${victim}, key, item) }))`)}[${key}] = ${value};`]],
+    [
+      1,
+      [
+        `${g.cast(`Object.create(new Proxy({}, { set: (target, key, item) => Reflect.set(${victim}, key, item) }))`)}[${key}] = ${value};`,
+      ],
+    ],
   ]);
 }
 
@@ -4194,7 +5827,13 @@ function storeOtherKindInVariable(g: Generator): boolean {
   const found = g.visible().filter(variable => variable.mutable && variable.kind.is === "mixed");
   if (found.length === 0) return false;
   const victim = g.random.pick(found);
-  strike(g, victim, [g.random.pick([`${victim.name} = ${g.random.pick(otherValues)};`, `[${victim.name}] = [${g.random.pick(otherValues)}];`, `({ a: ${victim.name} } = { a: ${g.random.pick(otherValues)} });`])]);
+  strike(g, victim, [
+    g.random.pick([
+      `${victim.name} = ${g.random.pick(otherValues)};`,
+      `[${victim.name}] = [${g.random.pick(otherValues)}];`,
+      `({ a: ${victim.name} } = { a: ${g.random.pick(otherValues)} });`,
+    ]),
+  ]);
   return true;
 }
 
@@ -4204,7 +5843,9 @@ function leaveInt32Range(g: Generator): boolean {
   const { victim, field } = found;
   const statements = g.random.chance(0.6)
     ? storeThrough(g, victim.name, field.name, g.random.pick(outOfRange))
-    : [`${member(g, victim.name, field.name)} ${g.random.pick(["/= 2", "+= 2147483647", "*= 65536", "*= -0", "%= 0", "**= 40", "-= 0.5", ">>>= 0"])};`];
+    : [
+        `${member(g, victim.name, field.name)} ${g.random.pick(["/= 2", "+= 2147483647", "*= 65536", "*= -0", "%= 0", "**= 40", "-= 0.5", ">>>= 0"])};`,
+      ];
   strike(g, victim, statements);
   return true;
 }
@@ -4221,7 +5862,12 @@ function addProperty(g: Generator): boolean {
     g.random.weighted<Code[]>([
       [4, [`${loose}[${g.computedKey(key)}] = ${value};`]],
       [1, [`Object.assign(${victim.name}, { [${g.computedKey(key)}]: ${value} });`]],
-      [1, [`Object.defineProperty(${victim.name}, ${g.computedKey(key)}, { value: ${value}, enumerable: ${g.random.chance(0.5)}, configurable: true });`]],
+      [
+        1,
+        [
+          `Object.defineProperty(${victim.name}, ${g.computedKey(key)}, { value: ${value}, enumerable: ${g.random.chance(0.5)}, configurable: true });`,
+        ],
+      ],
       [1, [`${loose}[Symbol.for("added")] = ${value};`]],
     ]),
   );
@@ -4233,8 +5879,14 @@ function deleteProperty(g: Generator): boolean {
   const found = holderWith(g, survivesUndefined);
   if (!found) return false;
   const { victim, field } = found;
-  const target = g.random.chance(0.5) ? `${g.cast(victim.name)}.${field.name}` : `${g.cast(victim.name)}[${g.computedKey(field.name)}]`;
-  const statements: Code[] = [g.random.chance(0.7) ? `delete ${target};` : `Reflect.deleteProperty(${victim.name}, ${g.computedKey(field.name)});`];
+  const target = g.random.chance(0.5)
+    ? `${g.cast(victim.name)}.${field.name}`
+    : `${g.cast(victim.name)}[${g.computedKey(field.name)}]`;
+  const statements: Code[] = [
+    g.random.chance(0.7)
+      ? `delete ${target};`
+      : `Reflect.deleteProperty(${victim.name}, ${g.computedKey(field.name)});`,
+  ];
   if (g.random.chance(0.4)) statements.push(`${victim.name}.${field.name} = ${g.expression(field.kind, 1)};`);
   strike(g, victim, statements);
   g.emit(`print("${g.fresh("keys")} " + ${g.keysOf(victim.name)} + " " + ("${field.name}" in ${victim.name}));`);
@@ -4248,13 +5900,21 @@ function redefineAsAccessor(g: Generator): boolean {
   const { victim, field } = found;
   const reads = g.fresh("reads");
   const kept = g.fresh("kept");
-  const neighbor = g.random.pick(fieldsOf(victim.kind).filter(candidate => candidate !== field && ["int32", "number"].includes(candidate.kind.is)).concat(field));
+  const neighbor = g.random.pick(
+    fieldsOf(victim.kind)
+      .filter(candidate => candidate !== field && ["int32", "number"].includes(candidate.kind.is))
+      .concat(field),
+  );
   g.emit(`let ${reads} = 0;`, `let ${kept}${g.annotation(field.kind)} = ${g.expression(field.kind, 1)};`);
   strike(g, victim, [
     `Object.defineProperty(${victim.name}, ${g.computedKey(field.name)}, {`,
     [
       `get() {`,
-      [`${reads}++;`, ...(neighbor !== field && g.random.chance(0.6) ? [`${victim.name}.${neighbor.name}++;`] : []), `return ${kept};`],
+      [
+        `${reads}++;`,
+        ...(neighbor !== field && g.random.chance(0.6) ? [`${victim.name}.${neighbor.name}++;`] : []),
+        `return ${kept};`,
+      ],
       `},`,
       `set(value${g.annotation(field.kind)}) {`,
       [`${kept} = value;`],
@@ -4282,7 +5942,15 @@ function accessorOnPrototype(g: Generator): boolean {
   g.emit(
     ...g.indirectly([
       `Object.defineProperty(${g.prototypeOf(model)}, ${g.computedKey(name)}, {`,
-      [`get() {`, [`${caught}.push("get");`, `return ${g.literal(field?.kind ?? int32)};`], `},`, `set(value) {`, [`${caught}.push("set " + String(value));`], `},`, `configurable: true,`],
+      [
+        `get() {`,
+        [`${caught}.push("get");`, `return ${g.literal(field?.kind ?? int32)};`],
+        `},`,
+        `set(value) {`,
+        [`${caught}.push("set " + String(value));`],
+        `},`,
+        `configurable: true,`,
+      ],
       `});`,
       ...(field ? [`delete ${g.cast(victim.name)}.${name};`] : []),
     ]),
@@ -4304,11 +5972,20 @@ function makeReadOnly(g: Generator): boolean {
     victim.kind.is === "array"
       ? `${victim.name}.push(${g.expression(victim.kind.element, 0)});`
       : `${victim.name}.${g.random.pick(fieldsOf(victim.kind)).name} = ${g.cast("undefined")};`;
-  strike(g, victim, [g.random.pick([`Object.${how}(${victim.name});`, `Object.${how}(${victim.name});`, `Object.${how}(new Proxy(${victim.name}, {}));`, `${g.cast("({}).constructor")}.${how}(${victim.name});`])]);
+  strike(g, victim, [
+    g.random.pick([
+      `Object.${how}(${victim.name});`,
+      `Object.${how}(${victim.name});`,
+      `Object.${how}(new Proxy(${victim.name}, {}));`,
+      `${g.cast("({}).constructor")}.${how}(${victim.name});`,
+    ]),
+  ]);
   g.emit(...g.guarded([store, `print("${g.fresh("stored")}");`]));
   g.emit(...g.guarded([`${g.cast(victim.name)}.extra = 1;`, `print("${g.fresh("extended")}");`]));
   g.emit(...g.lookCarefully(victim));
-  g.emit(`print("${g.fresh("state")} " + Object.isFrozen(${victim.name}) + Object.isSealed(${victim.name}) + Object.isExtensible(${victim.name}));`);
+  g.emit(
+    `print("${g.fresh("state")} " + Object.isFrozen(${victim.name}) + Object.isSealed(${victim.name}) + Object.isExtensible(${victim.name}));`,
+  );
   return true;
 }
 
@@ -4322,7 +5999,13 @@ function instanceWithMethod(g: Generator): { victim: Variable; model: ClassModel
 function replacement(g: Generator, model: ClassModel, method: Method, arrow: boolean): string {
   const parameters = method.parameters.map((kind, i) => ({ name: `q${i}`, kind, mutable: false }));
   const list = parameters.map(parameter => parameter.name + g.annotation(parameter.kind));
-  const self = arrow ? [] : fieldsOf({ is: "instance", of: model }).map(field => ({ name: `this.${field.name}`, kind: field.kind, mutable: false }));
+  const self = arrow
+    ? []
+    : fieldsOf({ is: "instance", of: model }).map(field => ({
+        name: `this.${field.name}`,
+        kind: field.kind,
+        mutable: false,
+      }));
   const body = g.withoutCalls(() => g.scoped([...parameters, ...self], () => g.expression(method.result, 1)));
   if (arrow) return `(${list.join(", ")})${g.annotation(method.result)} => ${body}`;
   if (g.typed) list.unshift(`this: ${model.type}`);
@@ -4342,7 +6025,12 @@ function replaceMethodOnPrototype(g: Generator): boolean {
     victim,
     g.random.weighted<Code[]>([
       [4, [`${member(g, holder, method.name)} = ${body};`]],
-      [1, [`Object.defineProperty(${holder}, ${g.computedKey(method.name)}, { value: ${body}, writable: true, configurable: true });`]],
+      [
+        1,
+        [
+          `Object.defineProperty(${holder}, ${g.computedKey(method.name)}, { value: ${body}, writable: true, configurable: true });`,
+        ],
+      ],
       [1, [`Object.assign(${holder}, { ${method.name}: ${body} });`]],
       [1, [`Reflect.set(${holder}, ${g.computedKey(method.name)}, ${body});`]],
     ]),
@@ -4354,7 +6042,9 @@ function shadowMethodOnInstance(g: Generator): boolean {
   const found = instanceWithMethod(g);
   if (!found) return false;
   const { victim, model, method } = found;
-  strike(g, victim, [`${member(g, victim.name, method.name)} = ${replacement(g, model, method, g.random.chance(0.5))};`]);
+  strike(g, victim, [
+    `${member(g, victim.name, method.name)} = ${replacement(g, model, method, g.random.chance(0.5))};`,
+  ]);
   return true;
 }
 
@@ -4373,7 +6063,9 @@ function changePrototype(g: Generator): boolean {
       [1, `${g.cast(victim.name)}[${g.computedKey("__proto__")}] = ${between};`],
     ]),
   ]);
-  g.emit(`print("${g.fresh("still")} " + (${victim.name} instanceof ${model.name}) + " " + (Object.getPrototypeOf(${victim.name}) === ${g.prototypeOf(model)}));`);
+  g.emit(
+    `print("${g.fresh("still")} " + (${victim.name} instanceof ${model.name}) + " " + (Object.getPrototypeOf(${victim.name}) === ${g.prototypeOf(model)}));`,
+  );
   return true;
 }
 
@@ -4382,7 +6074,9 @@ function callWithOtherReceiver(g: Generator): boolean {
   if (!found) return false;
   const { model, method } = found;
   const receiver = g.variable(kind => fieldsOf(kind).length > 0 && !(kind.is === "instance" && kind.of === model));
-  const other = receiver ? receiver.name : g.random.pick(["{}", "[1, 2]", "Object.create(null)", "7", '"text"', "undefined"]);
+  const other = receiver
+    ? receiver.name
+    : g.random.pick(["{}", "[1, 2]", "Object.create(null)", "7", '"text"', "undefined"]);
   const list = g.argumentsFor(method.parameters, 1);
   const callee = `${g.prototypeOf(model)}.${method.name}`;
   const call = g.random.weighted<string>([
@@ -4390,7 +6084,15 @@ function callWithOtherReceiver(g: Generator): boolean {
     [1, `${callee}.apply(${g.cast(other)}, [${list}])`],
     [1, `Reflect.apply(${callee}, ${other}, [${list}])`],
     [1, `${callee}.bind(${g.cast(other)})(${list})`],
-    [1, `${g.cast(`{ borrowed: ${callee}, ${fieldsOf({ is: "instance", of: model }).slice(0, 1).map(field => `${field.name}: ${g.expression(field.kind, 0)}`).join()} }`)}.borrowed(${list})`],
+    [
+      1,
+      `${g.cast(
+        `{ borrowed: ${callee}, ${fieldsOf({ is: "instance", of: model })
+          .slice(0, 1)
+          .map(field => `${field.name}: ${g.expression(field.kind, 0)}`)
+          .join()} }`,
+      )}.borrowed(${list})`,
+    ],
   ]);
   g.emit(...g.attempt([`"${g.fresh("borrowed")} " + String(${call})`]));
   return true;
@@ -4405,20 +6107,53 @@ function lateProtocol(g: Generator): boolean {
   const use = g.fresh("use");
   const o = g.cast("o");
   const [key, body, sight] = random.pick<[string, string, string]>([
-    [`"valueOf"`, `function () { return ${g.int32(0)}; }`, `(${o} * 2) + " " + (${o} + 1) + " " + (${o} > 1) + " " + (${o} == ${g.int32(0)})`],
-    [`"toString"`, `function () { return ${g.string(0)}; }`, `String(o) + " " + \`\${o}\` + " " + (${o} + "!") + " " + [o, o].join("+") + " " + (${g.cast(`{ [${o}]: 1 }`)}[${g.string(0)}] ?? "no")`],
-    [`Symbol.toPrimitive`, `function (hint${g.annotation("string")}) { return hint === "number" ? ${g.int32(0)} : hint; }`, `+${o} + " " + \`\${o}\` + " " + (${o} + "")`],
-    [`"toJSON"`, `function () { return ${random.pick([g.int32(0), `{ replaced: true }`, `undefined`, `[1]`])}; }`, `JSON.stringify(o, (key, value) => (typeof value === "bigint" ? "big" : value)) + " " + JSON.stringify([o], (key, value) => (typeof value === "bigint" ? "big" : value))`],
-    [`Symbol.iterator`, `function* () { yield ${g.int32(0)}; yield ${g.int32(0)}; }`, `(Symbol.iterator in o ? [...${o}].join() + Array.from(${o}).length + Math.max(...${o}) : "not iterable")`],
+    [
+      `"valueOf"`,
+      `function () { return ${g.int32(0)}; }`,
+      `(${o} * 2) + " " + (${o} + 1) + " " + (${o} > 1) + " " + (${o} == ${g.int32(0)})`,
+    ],
+    [
+      `"toString"`,
+      `function () { return ${g.string(0)}; }`,
+      `String(o) + " " + \`\${o}\` + " " + (${o} + "!") + " " + [o, o].join("+") + " " + (${g.cast(`{ [${o}]: 1 }`)}[${g.string(0)}] ?? "no")`,
+    ],
+    [
+      `Symbol.toPrimitive`,
+      `function (hint${g.annotation("string")}) { return hint === "number" ? ${g.int32(0)} : hint; }`,
+      `+${o} + " " + \`\${o}\` + " " + (${o} + "")`,
+    ],
+    [
+      `"toJSON"`,
+      `function () { return ${random.pick([g.int32(0), `{ replaced: true }`, `undefined`, `[1]`])}; }`,
+      `JSON.stringify(o, (key, value) => (typeof value === "bigint" ? "big" : value)) + " " + JSON.stringify([o], (key, value) => (typeof value === "bigint" ? "big" : value))`,
+    ],
+    [
+      `Symbol.iterator`,
+      `function* () { yield ${g.int32(0)}; yield ${g.int32(0)}; }`,
+      `(Symbol.iterator in o ? [...${o}].join() + Array.from(${o}).length + Math.max(...${o}) : "not iterable")`,
+    ],
     [`Symbol.toStringTag`, g.string(0), `Object.prototype.toString.call(o)`],
-    [`"then"`, `function (resolve${g.annotation("(value: number) => void")}) { resolve(${g.int32(0)}); }`, `typeof ${o}.then`],
+    [
+      `"then"`,
+      `function (resolve${g.annotation("(value: number) => void")}) { resolve(${g.int32(0)}); }`,
+      `typeof ${o}.then`,
+    ],
     [`"constructor"`, `Array`, `o.constructor.name + " " + (o.constructor === Object)`],
   ]);
   g.emit(`function ${use}(o${g.annotation("object")})${g.annotation("string")} {`, [`return ${sight};`], `}`);
   g.emit(...g.attempt([`"${use} " + ${use}(${victim.name})`]));
-  g.emit(...g.indirectly([random.chance(0.6) ? `${g.cast(holder)}[${key.startsWith('"') ? g.computedKey(key.slice(1, -1)) : key}] = ${body};` : `Object.defineProperty(${holder}, ${key}, { value: ${body}, configurable: true, writable: true });`]));
+  g.emit(
+    ...g.indirectly([
+      random.chance(0.6)
+        ? `${g.cast(holder)}[${key.startsWith('"') ? g.computedKey(key.slice(1, -1)) : key}] = ${body};`
+        : `Object.defineProperty(${holder}, ${key}, { value: ${body}, configurable: true, writable: true });`,
+    ]),
+  );
   g.emit(...g.attempt([`"${use} " + ${use}(${victim.name})`]));
-  if (key === `"then"`) g.emit(`print("${use} awaited " + String(await ${victim.name}) + " " + String(await Promise.resolve(${victim.name})) + " " + String(await (async () => ${victim.name})()));`);
+  if (key === `"then"`)
+    g.emit(
+      `print("${use} awaited " + String(await ${victim.name}) + " " + String(await Promise.resolve(${victim.name})) + " " + String(await (async () => ${victim.name})()));`,
+    );
   g.emit(`delete ${g.cast(holder)}[${key}];`);
   return true;
 }
@@ -4434,14 +6169,22 @@ function disturbArray(g: Generator): boolean {
   const statements = random.weighted<Code[]>([
     [element.is === "mixed" ? 4 : 0, [`const ${alias} = ${name};`, `${alias}.push(${random.pick(otherValues)});`]],
     [element.is === "mixed" ? 2 : 0, [`${name}[${random.below(3)}] = ${random.pick(otherValues)};`]],
-    [element.is === "int32" ? 4 : 0, [`const ${alias} = ${name};`, `${alias}[${random.below(3)}] = ${random.pick(outOfRange)};`]],
+    [
+      element.is === "int32" ? 4 : 0,
+      [`const ${alias} = ${name};`, `${alias}[${random.below(3)}] = ${random.pick(outOfRange)};`],
+    ],
     [element.is === "int32" ? 2 : 0, [`${name}.${random.pick(["push", "unshift"])}(${random.pick(outOfRange)});`]],
     [2, [`${name}.length = ${random.pick(["0", "1", `${name}.length + 2`, "7"])};`]],
     [2, [`delete ${name}[${random.below(3)}];`]],
     [2, [`${name}[${name}.length + ${random.between(1, 3)}] = ${value()};`]],
     [1, [`${g.cast(name)}.extra = ${g.int32(0)};`]],
     [1, [`${g.cast(name)}[${g.computedKey("1")}] = ${value()};`]],
-    [1, [`Object.defineProperty(${name}, ${random.pick(['"0"', "1"])}, { value: ${value()}, writable: true, enumerable: ${random.chance(0.7)}, configurable: true });`]],
+    [
+      1,
+      [
+        `Object.defineProperty(${name}, ${random.pick(['"0"', "1"])}, { value: ${value()}, writable: true, enumerable: ${random.chance(0.7)}, configurable: true });`,
+      ],
+    ],
     [1, [`Object.defineProperty(${name}, "length", { value: ${random.below(3)} });`]],
     [1, [`${name}.splice(0, ${name}.length, ${value()}, ${value()});`]],
     [1, [`Reflect.set(${name}, "length", ${random.below(3)});`]],
@@ -4450,14 +6193,23 @@ function disturbArray(g: Generator): boolean {
     [1, [`[${name}[0], ${name}[4]] = [${value()}, ${value()}];`]],
   ]);
   strike(g, victim, statements);
-  g.emit(...g.attempt([`"${g.fresh("walk")} " + ${g.listing(name, "item", "typeof item")} + " " + ${g.keysOf(name)} + " " + (1 in ${name}) + " " + ${name}.indexOf(${g.cast("undefined")}) + " " + ${name}.includes(${g.cast("undefined")}) + " " + ${name}.findIndex(item => item === undefined)`]));
+  g.emit(
+    ...g.attempt([
+      `"${g.fresh("walk")} " + ${g.listing(name, "item", "typeof item")} + " " + ${g.keysOf(name)} + " " + (1 in ${name}) + " " + ${name}.indexOf(${g.cast("undefined")}) + " " + ${name}.includes(${g.cast("undefined")}) + " " + ${name}.findIndex(item => item === undefined)`,
+    ]),
+  );
   return true;
 }
 
 /** An array, a map, a set or a promise stops being like every other one: own members, another prototype, another constructor. */
 function spoilInstance(g: Generator): boolean {
   const { random } = g;
-  const victim = g.variable(kind => (kind.is === "array" && ["int32", "number", "mixed"].includes(kind.element.is)) || kind.is === "map" || kind.is === "set");
+  const victim = g.variable(
+    kind =>
+      (kind.is === "array" && ["int32", "number", "mixed"].includes(kind.element.is)) ||
+      kind.is === "map" ||
+      kind.is === "set",
+  );
   if (!victim) return false;
   const { name, kind } = victim;
   const loose = g.cast(name);
@@ -4473,10 +6225,15 @@ function spoilInstance(g: Generator): boolean {
     ];
     statements = random.pick<Code[]>([
       [`${loose}[Symbol.iterator] = function* () { yield ${value}; };`],
-      [`${loose}.constructor = { [Symbol.species]: function (length${g.annotation("number")}) { return { length, made: "species" }; } };`],
+      [
+        `${loose}.constructor = { [Symbol.species]: function (length${g.annotation("number")}) { return { length, made: "species" }; } };`,
+      ],
       [`${loose}.constructor = undefined;`],
       [`${loose}.map = () => [${value}];`, `${loose}.join = () => "own join";`],
-      [`Object.setPrototypeOf(${name}, Object.create(Array.prototype, { 1: { value: ${value}, configurable: true }, 9: { value: ${value} } }));`, `delete ${name}[1];`],
+      [
+        `Object.setPrototypeOf(${name}, Object.create(Array.prototype, { 1: { value: ${value}, configurable: true }, 9: { value: ${value} } }));`,
+        `delete ${name}[1];`,
+      ],
       [`Object.setPrototypeOf(${name}, class extends Array {}.prototype);`],
       [`Object.setPrototypeOf(${name}, { __proto__: Array.prototype, *[Symbol.iterator]() { yield ${value}; } });`],
       [`${loose}[Symbol.isConcatSpreadable] = false;`],
@@ -4494,9 +6251,15 @@ function spoilInstance(g: Generator): boolean {
       [`${loose}.has = () => "own has";`],
       [`${loose}[Symbol.iterator] = function* () { yield [${key}, ${key}]; };`],
       [`${loose}.forEach = () => undefined;`, `${loose}.keys = () => [1, 2, 3];`],
-      [`Object.setPrototypeOf(${name}, class extends ${kind.is === "map" ? "Map" : "Set"} { has() { return false; } }.prototype);`],
+      [
+        `Object.setPrototypeOf(${name}, class extends ${kind.is === "map" ? "Map" : "Set"} { has() { return false; } }.prototype);`,
+      ],
       [`Object.defineProperty(${name}, "size", { value: -1, configurable: true });`],
-      [`${loose}.extra = 1;`, `Object.freeze(${name});`, kind.is === "map" ? `${loose}.set(${key}, ${key});` : `${loose}.add(${key});`],
+      [
+        `${loose}.extra = 1;`,
+        `Object.freeze(${name});`,
+        kind.is === "map" ? `${loose}.set(${key}, ${key});` : `${loose}.add(${key});`,
+      ],
     ]);
     g.retire(victim);
   }
@@ -4506,11 +6269,22 @@ function spoilInstance(g: Generator): boolean {
 
 function mutateWhileIterating(g: Generator): boolean {
   const { random } = g;
-  const victim = g.variable(kind => kind.is === "array" && ["int32", "number", "string", "mixed"].includes(kind.element.is));
+  const victim = g.variable(
+    kind => kind.is === "array" && ["int32", "number", "string", "mixed"].includes(kind.element.is),
+  );
   if (!victim || victim.kind.is !== "array") return false;
   const { name } = victim;
   const value = g.expression(victim.kind.element, 0);
-  const change = random.pick([`${name}.pop();`, `${name}.length = 0;`, `${name}.shift();`, `if (${name}.length < 9) ${name}.push(${value});`, `${name}.splice(0, 1);`, `delete ${name}[${name}.length - 1];`, `if (${name}.length < 9) ${name}.unshift(${value});`, `${name}.reverse();`]);
+  const change = random.pick([
+    `${name}.pop();`,
+    `${name}.length = 0;`,
+    `${name}.shift();`,
+    `if (${name}.length < 9) ${name}.push(${value});`,
+    `${name}.splice(0, 1);`,
+    `delete ${name}[${name}.length - 1];`,
+    `if (${name}.length < 9) ${name}.unshift(${value});`,
+    `${name}.reverse();`,
+  ]);
   const seen = g.fresh("seen");
   g.emit(`const ${seen}${g.annotation("string[]")} = [];`);
   g.emit(
@@ -4519,9 +6293,23 @@ function mutateWhileIterating(g: Generator): boolean {
       [2, [`${name}.forEach((item, index) => {`, [`${seen}.push(index + ":" + String(item));`, change], `});`]],
       [1, [`${seen}.push(String(${name}.map(item => {`, [change, `return String(item);`], `})));`]],
       [1, [`${seen}.push(String(${name}.findLast(item => {`, [change, `return false;`], `})));`]],
-      [1, [`for (const [index, item] of ${name}.entries()) {`, [`${seen}.push(index + ":" + String(item));`, change], `}`]],
+      [
+        1,
+        [
+          `for (const [index, item] of ${name}.entries()) {`,
+          [`${seen}.push(index + ":" + String(item));`, change],
+          `}`,
+        ],
+      ],
       [1, [`${seen}.push(String(${name}.filter(item => {`, [change, `return true;`], `})));`]],
-      [1, [`${seen}.push(String(${name}.reduce((text, item) => {`, [change, `return text + "|" + String(item);`], `}, "")));`]],
+      [
+        1,
+        [
+          `${seen}.push(String(${name}.reduce((text, item) => {`,
+          [change, `return text + "|" + String(item);`],
+          `}, "")));`,
+        ],
+      ],
       [1, [`${seen}.push(String(${name}.some(item => {`, [change, `return false;`], `})));`]],
       [1, [`${seen}.push(String([...${name}].sort(() => {`, [change, `return 0;`], `})));`]],
       [1, [`for (let i = 0; i < ${name}.length && i < 12; i++) {`, [`${seen}.push(String(${name}[i]));`, change], `}`]],
@@ -4581,7 +6369,9 @@ function patchBuiltin(g: Generator): void {
     `const ${key} = ${g.computedKey(name)};`,
     `let ${calls} = 0;`,
   );
-  const body = random.chance(0.6) ? random.pick([`Reflect.apply(${original}, this, values)`, `${g.cast(original)}.apply(this, values)`]) : random.pick(["7", '"patched"', "undefined"]);
+  const body = random.chance(0.6)
+    ? random.pick([`Reflect.apply(${original}, this, values)`, `${g.cast(original)}.apply(this, values)`])
+    : random.pick(["7", '"patched"', "undefined"]);
   const patch = `function (${g.typed ? "this: unknown, " : ""}...values${g.annotation("any[]")})${g.annotation("any")} { ${calls}++; return ${body}; }`;
   const store = (value: string) =>
     random.weighted<string>([
@@ -4589,7 +6379,10 @@ function patchBuiltin(g: Generator): void {
       [3, `${g.cast(holder)}[${key}] = ${value};`],
       [1, `Object.defineProperty(${holder}, ${key}, { value: ${value}, writable: true, configurable: true });`],
       // Built-in objects are locked in a compiled program. An assignment to one throws; Reflect.set answers false, and nothing would say why the output differs.
-      [1, `if (!Reflect.set(${holder}, ${key}, ${value})) throw new TypeError("Attempted to assign to readonly property.");`],
+      [
+        1,
+        `if (!Reflect.set(${holder}, ${key}, ${value})) throw new TypeError("Attempted to assign to readonly property.");`,
+      ],
       [1, `Object.assign(${holder}, { [${key}]: ${value} });`],
     ]);
   g.emit(
@@ -4668,7 +6461,11 @@ function extendBuiltinPrototype(g: Generator): void {
   const probe = g.fresh("probe");
   g.emit(
     `function ${probe}()${g.annotation("string")} {`,
-    [`const keys${g.annotation("string[]")} = [];`, `for (const key in [1]) keys.push(key);`, `return typeof ${g.cast(receiver)}.${name} + " " + keys.join() + " " + ("${name}" in Object(${receiver}));`],
+    [
+      `const keys${g.annotation("string[]")} = [];`,
+      `for (const key in [1]) keys.push(key);`,
+      `return typeof ${g.cast(receiver)}.${name} + " " + keys.join() + " " + ("${name}" in Object(${receiver}));`,
+    ],
     `}`,
     `print("${label} " + ${probe}());`,
     ...g.indirectly([
@@ -4676,7 +6473,9 @@ function extendBuiltinPrototype(g: Generator): void {
         ? `${g.cast(holder)}[${g.computedKey(name)}] = function (${g.typed ? "this: unknown" : ""}) { return typeof this + ":" + String(this); };`
         : `Object.defineProperty(${holder}, ${g.computedKey(name)}, { value(${g.typed ? "this: unknown" : ""}) { return typeof this + ":" + String(this); }, configurable: true, writable: true });`,
     ]),
-    ...g.attempt([`"${label} " + ${probe}() + " " + ${g.cast(receiver)}.${name}() + " " + ${g.cast(receiver)}[${g.computedKey(name)}].call(1)`]),
+    ...g.attempt([
+      `"${label} " + ${probe}() + " " + ${g.cast(receiver)}.${name}() + " " + ${g.cast(receiver)}[${g.computedKey(name)}].call(1)`,
+    ]),
     ...g.indirectly([`delete ${g.cast(holder)}.${name};`]),
     `print("${label} " + ${probe}());`,
   );
@@ -4698,14 +6497,36 @@ function lateShape(g: Generator): boolean {
       [2, [`const ${name} = { before: 1, ${values().join(", ")}, after: "z" };`]],
       [2, [`const ${name} = { ${values().reverse().join(", ")} };`]],
       [2, [`const ${name}${type} = new Proxy({ ${values().join(", ")} }, {});`]],
-      [2, [`const ${name}${type} = new Proxy({ ${values().join(", ")} }, { get(target, key, receiver) {`, [`mix(String(key).length);`, `return ${random.pick([`Reflect.get(target, key, receiver)`, `${g.cast("target")}[key]`])};`], `} });`]],
-      [2, [`const ${name}${type} = { ${[...values().slice(1), `get ${first.name}() { return ${g.expression(first.kind, 1)}; }`].join(", ")} };`]],
+      [
+        2,
+        [
+          `const ${name}${type} = new Proxy({ ${values().join(", ")} }, { get(target, key, receiver) {`,
+          [
+            `mix(String(key).length);`,
+            `return ${random.pick([`Reflect.get(target, key, receiver)`, `${g.cast("target")}[key]`])};`,
+          ],
+          `} });`,
+        ],
+      ],
+      [
+        2,
+        [
+          `const ${name}${type} = { ${[...values().slice(1), `get ${first.name}() { return ${g.expression(first.kind, 1)}; }`].join(", ")} };`,
+        ],
+      ],
       [2, [`const ${name}${type} = Object.create({ ${values().join(", ")} });`]],
       [named ? 0 : 1, [`const ${name}${type} = Object.assign(() => 1, { ${values().join(", ")} });`]],
       [1, [`const ${name}${type} = Object.assign([1, 2], { ${values().join(", ")} });`]],
       [1, [`const ${name}${type} = Object.freeze({ ${values().join(", ")} });`]],
       [1, [`const ${name}${type} = Object.assign(Object.create(null), { ${values().join(", ")} });`]],
-      [1, [`const ${name}${type} = new (class { ${values().map(value => value.replace(": ", " = ")).join("; ")}; })();`]],
+      [
+        1,
+        [
+          `const ${name}${type} = new (class { ${values()
+            .map(value => value.replace(": ", " = "))
+            .join("; ")}; })();`,
+        ],
+      ],
       [plain ? 1 : 0, [`const ${name}${type} = JSON.parse(JSON.stringify({ ${values().join(", ")} }));`]],
     ]),
   );
@@ -4717,20 +6538,145 @@ function lateShape(g: Generator): boolean {
 // Operations that convert an operand, which runs the program's code in the middle of the operation. `k` is the operand; `list`,
 // `text`, `o` and `bytes` are an array of numbers, a string, an object and a typed array that the code may change.
 const conversions = [
-  "k * 2", "k + 1", "k - 1", "-k", "+k", "~k", "k | 0", "k >>> 0", "k ** 2", "k % 2", "k < 2", "k >= 2", "k == 1", "k != 1", "`${k}`", '"" + k', "o[k]", "k in o", "delete o[k]", "[5, 6, 7][k]",
-  "Number(k)", "String(k)", "parseInt(k)", "parseFloat(k)", "isNaN(k)", "isFinite(k)", "(1.5).toFixed(k)", "(255).toString(k * 2)", "Array.from({ length: k }).length", "new Date(k).getTime()",
-  "Symbol(k).description", "new Error(k).message", "JSON.stringify({ a: 1 }, null, k)", "JSON.parse(k)", "Reflect.get(o, k)", "Reflect.has(o, k)", "Object.hasOwn(o, k)", "Object.getOwnPropertyDescriptor(o, k)",
-  "o.hasOwnProperty(k)", "o.propertyIsEnumerable(k)", "String.fromCharCode(k)", "String.fromCodePoint(k)", "encodeURIComponent(k)", "RegExp(k).source", "/1/.test(k)", "/1/.exec(k)", "new Int8Array(k).length",
-  "new ArrayBuffer(k).byteLength", "Math.max(0, k)", "Math.min(k, 2)", "Math.floor(k)", "Math.pow(k, 2)", "Math.imul(k, 3)", "Math.hypot(k)", "Math.abs(k)", "Math.sign(k)", "Math.clz32(k)", "Math.fround(k)",
-  "Math.trunc(k)", "Math.round(k)", "list.fill(0, k)", "list.slice(k)", "list.indexOf(2, k)", "list.includes(2, k)", "list.lastIndexOf(2, k)", "list.splice(k, 1)", "list.copyWithin(0, k)", "list.at(k)",
-  "list.with(k, 9)", "list.join(k)", "list.flat(k)", "list.toSpliced(k, 1)", "list[k]", "list[k] = 5", "list.length = k", "list.push(k * 1)", "list.concat(k).length", "list.fill(k * 1)", "list.slice(0, k)",
-  "text.slice(k)", "text.charAt(k)", "text.charCodeAt(k)", "text.codePointAt(k)", "text.padStart(k)", "text.repeat(k)", 'text.indexOf("b", k)', "text.substring(k)", "text.at(k)", 'text.startsWith("b", k)',
-  'text.split("", k)', 'text.replace("b", k)', "text.concat(k)", "text + k", "text.includes(k)", "text[k]", "text.padEnd(5, k)", "text.lastIndexOf(k)", "text.endsWith(k)", "text.split(k)", "text.replaceAll(k, k)",
-  "bytes.fill(k)", "bytes.set([k])", "bytes[0] = k", "bytes[k]", "bytes.subarray(k).length", "bytes.slice(k).length", "bytes.at(k)", "bytes.indexOf(k * 1, k)", "bytes.includes(0, k)", "bytes.copyWithin(0, k)",
-  "bytes.with(k, 1)", "bytes.join(k)", "new DataView(bytes.buffer).getInt8(k)", "new DataView(bytes.buffer).setInt8(0, k)", "new Uint8Array(bytes.buffer, k).length", "bytes.buffer.slice(k).byteLength",
-  "Object.defineProperty(o, k, { value: 1, configurable: true })", "o[k] = 3", "({ [k]: 1 })", "Object.fromEntries([[k, 1]])", "new Array(3).fill(0).join(k)", "Array.prototype.slice.call({ length: k, 0: 1 })",
-  "Function.prototype.apply.call(Math.max, null, { length: k, 0: 4 })", "BigInt(k)", "BigInt.asIntN(k, 5n)", "Number.prototype.toPrecision.call(1.25, k)", "new Set([1]).has(k * 1)", "Array(k * 1).length",
-  "[3, 1, 2].sort((a, b) => (a - b) * k)", "[1, 2].map(item => item * k)", "Number.isInteger(k)", "Object.is(k, 1)", "Array.isArray(k)", "typeof k", "k === 1", "k ?? 2", "k || 2", "!k", "[k].includes(1)",
+  "k * 2",
+  "k + 1",
+  "k - 1",
+  "-k",
+  "+k",
+  "~k",
+  "k | 0",
+  "k >>> 0",
+  "k ** 2",
+  "k % 2",
+  "k < 2",
+  "k >= 2",
+  "k == 1",
+  "k != 1",
+  "`${k}`",
+  '"" + k',
+  "o[k]",
+  "k in o",
+  "delete o[k]",
+  "[5, 6, 7][k]",
+  "Number(k)",
+  "String(k)",
+  "parseInt(k)",
+  "parseFloat(k)",
+  "isNaN(k)",
+  "isFinite(k)",
+  "(1.5).toFixed(k)",
+  "(255).toString(k * 2)",
+  "Array.from({ length: k }).length",
+  "new Date(k).getTime()",
+  "Symbol(k).description",
+  "new Error(k).message",
+  "JSON.stringify({ a: 1 }, null, k)",
+  "JSON.parse(k)",
+  "Reflect.get(o, k)",
+  "Reflect.has(o, k)",
+  "Object.hasOwn(o, k)",
+  "Object.getOwnPropertyDescriptor(o, k)",
+  "o.hasOwnProperty(k)",
+  "o.propertyIsEnumerable(k)",
+  "String.fromCharCode(k)",
+  "String.fromCodePoint(k)",
+  "encodeURIComponent(k)",
+  "RegExp(k).source",
+  "/1/.test(k)",
+  "/1/.exec(k)",
+  "new Int8Array(k).length",
+  "new ArrayBuffer(k).byteLength",
+  "Math.max(0, k)",
+  "Math.min(k, 2)",
+  "Math.floor(k)",
+  "Math.pow(k, 2)",
+  "Math.imul(k, 3)",
+  "Math.hypot(k)",
+  "Math.abs(k)",
+  "Math.sign(k)",
+  "Math.clz32(k)",
+  "Math.fround(k)",
+  "Math.trunc(k)",
+  "Math.round(k)",
+  "list.fill(0, k)",
+  "list.slice(k)",
+  "list.indexOf(2, k)",
+  "list.includes(2, k)",
+  "list.lastIndexOf(2, k)",
+  "list.splice(k, 1)",
+  "list.copyWithin(0, k)",
+  "list.at(k)",
+  "list.with(k, 9)",
+  "list.join(k)",
+  "list.flat(k)",
+  "list.toSpliced(k, 1)",
+  "list[k]",
+  "list[k] = 5",
+  "list.length = k",
+  "list.push(k * 1)",
+  "list.concat(k).length",
+  "list.fill(k * 1)",
+  "list.slice(0, k)",
+  "text.slice(k)",
+  "text.charAt(k)",
+  "text.charCodeAt(k)",
+  "text.codePointAt(k)",
+  "text.padStart(k)",
+  "text.repeat(k)",
+  'text.indexOf("b", k)',
+  "text.substring(k)",
+  "text.at(k)",
+  'text.startsWith("b", k)',
+  'text.split("", k)',
+  'text.replace("b", k)',
+  "text.concat(k)",
+  "text + k",
+  "text.includes(k)",
+  "text[k]",
+  "text.padEnd(5, k)",
+  "text.lastIndexOf(k)",
+  "text.endsWith(k)",
+  "text.split(k)",
+  "text.replaceAll(k, k)",
+  "bytes.fill(k)",
+  "bytes.set([k])",
+  "bytes[0] = k",
+  "bytes[k]",
+  "bytes.subarray(k).length",
+  "bytes.slice(k).length",
+  "bytes.at(k)",
+  "bytes.indexOf(k * 1, k)",
+  "bytes.includes(0, k)",
+  "bytes.copyWithin(0, k)",
+  "bytes.with(k, 1)",
+  "bytes.join(k)",
+  "new DataView(bytes.buffer).getInt8(k)",
+  "new DataView(bytes.buffer).setInt8(0, k)",
+  "new Uint8Array(bytes.buffer, k).length",
+  "bytes.buffer.slice(k).byteLength",
+  "Object.defineProperty(o, k, { value: 1, configurable: true })",
+  "o[k] = 3",
+  "({ [k]: 1 })",
+  "Object.fromEntries([[k, 1]])",
+  "new Array(3).fill(0).join(k)",
+  "Array.prototype.slice.call({ length: k, 0: 1 })",
+  "Function.prototype.apply.call(Math.max, null, { length: k, 0: 4 })",
+  "BigInt(k)",
+  "BigInt.asIntN(k, 5n)",
+  "Number.prototype.toPrecision.call(1.25, k)",
+  "new Set([1]).has(k * 1)",
+  "Array(k * 1).length",
+  "[3, 1, 2].sort((a, b) => (a - b) * k)",
+  "[1, 2].map(item => item * k)",
+  "Number.isInteger(k)",
+  "Object.is(k, 1)",
+  "Array.isArray(k)",
+  "typeof k",
+  "k === 1",
+  "k ?? 2",
+  "k || 2",
+  "!k",
+  "[k].includes(1)",
 ];
 
 function hiddenEffects(g: Generator): void {
@@ -4739,7 +6685,22 @@ function hiddenEffects(g: Generator): void {
   const [probe, shared, trigger] = [g.fresh("probe"), g.fresh("shared"), g.fresh("trigger")];
   const operation = random.pick(conversions);
   const effect = random.sample(
-    [`o.x = ${random.pick(["99", "0.5", '"changed"', "undefined"])};`, `o.x++;`, `delete o.x;`, `o[1] = "one";`, `list.length = 0;`, `list.push(9, 9, 9, 9, 9, 9, 9, 9);`, `list[0] = ${random.pick(["0.5", '"s"', "undefined", "{}"])};`, `list.shift();`, `delete list[1];`, `${shared}++;`, `bytes[0] = 77;`, `bytes.fill(3);`, `list.reverse();`, `Object.freeze(o);`],
+    [
+      `o.x = ${random.pick(["99", "0.5", '"changed"', "undefined"])};`,
+      `o.x++;`,
+      `delete o.x;`,
+      `o[1] = "one";`,
+      `list.length = 0;`,
+      `list.push(9, 9, 9, 9, 9, 9, 9, 9);`,
+      `list[0] = ${random.pick(["0.5", '"s"', "undefined", "{}"])};`,
+      `list.shift();`,
+      `delete list[1];`,
+      `${shared}++;`,
+      `bytes[0] = 77;`,
+      `bytes.fill(3);`,
+      `list.reverse();`,
+      `Object.freeze(o);`,
+    ],
     random.between(1, 2),
   );
   const hook = random.pick<Code[]>([
@@ -4758,13 +6719,29 @@ function hiddenEffects(g: Generator): void {
     ],
     `}`,
     `function ${trigger}(o${a("any")}, list${a("any[]")}, bytes${a("Uint8Array")})${a("object")} {`,
-    [`let fired = false;`, `const fire = () => {`, [`if (fired) return;`, `fired = true;`, ...effect], `};`, `return {`, hook, `};`],
+    [
+      `let fired = false;`,
+      `const fire = () => {`,
+      [`if (fired) return;`, `fired = true;`, ...effect],
+      `};`,
+      `return {`,
+      hook,
+      `};`,
+    ],
     `}`,
     `for (const k of [1, 0, 2]) {`,
     g.attempt([`"${probe} " + ${probe}(k, { x: 1, y: 2 }, [1, 2, 3], "abc", new Uint8Array(4))`]),
     `}`,
     `{`,
-    [`const o = { x: 1, y: 2 };`, `const list = [1, 2, 3];`, `const bytes = new Uint8Array(4);`, ...g.attempt([`"${probe} late " + ${probe}(${trigger}(o, list, bytes), o, list, "abc", bytes)`, `"${probe} after " + JSON.stringify(o) + JSON.stringify(list) + bytes.join()`])],
+    [
+      `const o = { x: 1, y: 2 };`,
+      `const list = [1, 2, 3];`,
+      `const bytes = new Uint8Array(4);`,
+      ...g.attempt([
+        `"${probe} late " + ${probe}(${trigger}(o, list, bytes), o, list, "abc", bytes)`,
+        `"${probe} after " + JSON.stringify(o) + JSON.stringify(list) + bytes.join()`,
+      ]),
+    ],
     `}`,
   );
 }
@@ -4777,14 +6754,37 @@ function changeBetweenReads(g: Generator): boolean {
   const { victim, field } = found;
   const [twice, act] = [g.fresh("twice"), g.fresh("act")];
   const place = `o.${field.name}`;
-  const call = random.pick([`act();`, `[0].forEach(act);`, `act.call(undefined);`, `void \`\${{ toString: act }}\`;`, `new Set([1]).forEach(act);`, `[2, 1].sort(act);`, `"a".replace("a", act);`, `Reflect.apply(act, undefined, []);`, `void { get now() { return act(); } }.now;`]);
+  const call = random.pick([
+    `act();`,
+    `[0].forEach(act);`,
+    `act.call(undefined);`,
+    `void \`\${{ toString: act }}\`;`,
+    `new Set([1]).forEach(act);`,
+    `[2, 1].sort(act);`,
+    `"a".replace("a", act);`,
+    `Reflect.apply(act, undefined, []);`,
+    `void { get now() { return act(); } }.now;`,
+  ]);
   g.emit(
     `function ${twice}(o${g.annotation(victim.kind)}, act${g.annotation("() => any")})${g.annotation("string")} {`,
-    [`const first = ${place};`, call, `const second = ${place};`, `return String(first) + "," + String(second) + "," + String(${place});`],
+    [
+      `const first = ${place};`,
+      call,
+      `const second = ${place};`,
+      `return String(first) + "," + String(second) + "," + String(${place});`,
+    ],
     `}`,
     `print("${twice} " + ${twice}(${victim.name}, () => ""));`,
     `const ${act} = () => {`,
-    [...storeThrough(g, victim.name, field.name, field.kind.is === "mixed" ? random.pick(otherValues) : random.pick(outOfRange)), `return "";`],
+    [
+      ...storeThrough(
+        g,
+        victim.name,
+        field.name,
+        field.kind.is === "mixed" ? random.pick(otherValues) : random.pick(outOfRange),
+      ),
+      `return "";`,
+    ],
     `};`,
     `print("${twice} " + ${twice}(${victim.name}, ${act}));`,
   );

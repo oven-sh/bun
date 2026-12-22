@@ -2,14 +2,24 @@
 const above = {};
 function make(step) {
   const made = Object.create(above);
-  Object.defineProperty(made, "rate", { enumerable: true, configurable: true, get: function () { return step; } });
+  Object.defineProperty(made, "rate", {
+    enumerable: true,
+    configurable: true,
+    get: function () {
+      return step;
+    },
+  });
   return made;
 }
-const one = make(3), other = make(5);
+const one = make(3),
+  other = make(5);
 globalThis.kept = [one, other];
 function ask(turns) {
   const list = globalThis.kept;
-  let there = 0, own = 0, has = 0, sum = 0;
+  let there = 0,
+    own = 0,
+    has = 0,
+    sum = 0;
   for (let turn = 0; turn < turns; turn++) {
     const held = list[turn & 1];
     if ("rate" in held) there++;

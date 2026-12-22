@@ -2,7 +2,8 @@
 const lines: string[] = [];
 function shown(value: unknown): string {
   if (typeof value === "number") return Object.is(value, -0) ? "-0" : String(value);
-  if (typeof value === "object" && value !== null) return Array.isArray(value) ? "[" + value.map(shown).join(" ") + "]" : "object";
+  if (typeof value === "object" && value !== null)
+    return Array.isArray(value) ? "[" + value.map(shown).join(" ") + "]" : "object";
   return typeof value + ":" + String(value);
 }
 
@@ -85,8 +86,31 @@ function replace(series: Series): void {
   other = kept;
 }
 
-const methods = ["increment", "halve", "reverse", "bubble", "copy", "pushed", "odd", "cut", "replaced", "replacedByCall", "filledFromItself"] as const;
-const texts = ["[5,3,9,1,7,2,8]", "[5.5,3,9.25,1,7,2]", "[]", "[4]", '[1,"2",3,4]', "[1,null,3]", '{"length":3,"0":7,"1":8,"2":9}', '"abc"', "5", "null"];
+const methods = [
+  "increment",
+  "halve",
+  "reverse",
+  "bubble",
+  "copy",
+  "pushed",
+  "odd",
+  "cut",
+  "replaced",
+  "replacedByCall",
+  "filledFromItself",
+] as const;
+const texts = [
+  "[5,3,9,1,7,2,8]",
+  "[5.5,3,9.25,1,7,2]",
+  "[]",
+  "[4]",
+  '[1,"2",3,4]',
+  "[1,null,3]",
+  '{"length":3,"0":7,"1":8,"2":9}',
+  '"abc"',
+  "5",
+  "null",
+];
 for (const method of methods) {
   for (const text of texts) {
     const series = new Series(JSON.parse(text));
@@ -109,9 +133,20 @@ for (const method of methods) {
       if (change === "frozen") Object.freeze(list);
       if (change === "accessor") {
         let kept = series.list;
-        Object.defineProperty(series, "list", { get: () => kept, set: value => { kept = value; } });
+        Object.defineProperty(series, "list", {
+          get: () => kept,
+          set: value => {
+            kept = value;
+          },
+        });
       }
-      if (change === "getter") Object.defineProperty(list, 2, { get: () => 77, set: () => { series.list = [1, 2]; } });
+      if (change === "getter")
+        Object.defineProperty(list, 2, {
+          get: () => 77,
+          set: () => {
+            series.list = [1, 2];
+          },
+        });
       for (let turn = 0; turn < 3; turn++) answer = series[method]();
     } catch (error) {
       answer = (error as Error).name;

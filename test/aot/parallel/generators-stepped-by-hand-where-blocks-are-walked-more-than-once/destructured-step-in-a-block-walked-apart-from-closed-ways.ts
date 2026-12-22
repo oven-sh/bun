@@ -4,7 +4,14 @@ function* walkOf(limit: number): Walk {
   for (let i = 0; i < limit; i++) sum += (yield i * 10) ?? 0;
   return sum;
 }
-class Item { skip: boolean; weight: number; constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; } }
+class Item {
+  skip: boolean;
+  weight: number;
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
+}
 function take(items: Item[], at: number, walk: Walk): number {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

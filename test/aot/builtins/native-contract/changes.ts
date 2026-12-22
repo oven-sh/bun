@@ -71,7 +71,14 @@ function findTrappedChanges({ log, set }: Run): OperandChange[] {
   return log.events.flatMap(({ trap, key, origin, isDuringStep, isLate }) => {
     const use = useOfTrap[trap];
     if (use === undefined || isDuringStep) return [];
-    return [{ use, where: describeOrigin(origin), what: `${trap}${describeKey(key)}${isLate ? ", after the call returned" : ""}`, set: set.name }];
+    return [
+      {
+        use,
+        where: describeOrigin(origin),
+        what: `${trap}${describeKey(key)}${isLate ? ", after the call returned" : ""}`,
+        set: set.name,
+      },
+    ];
   });
 }
 
@@ -86,7 +93,12 @@ function findSnapshotChanges(run: Run): OperandChange[] {
 
 /** For a change that is made once in a process, so that no single call shows it. */
 export function describeChangeOfBuiltinObject(change: Change): OperandChange {
-  return { use: useOfChange(change), where: `the built-in ${Object.prototype.toString.call(change.object)}`, what: describeChange(change), set: "one of all sets" };
+  return {
+    use: useOfChange(change),
+    where: `the built-in ${Object.prototype.toString.call(change.object)}`,
+    what: describeChange(change),
+    set: "one of all sets",
+  };
 }
 
 function findNewInheritors({ completion, log, before, set }: Run): OperandChange[] {
@@ -95,7 +107,14 @@ function findNewInheritors({ completion, log, before, set }: Run): OperandChange
   const prototype = Reflect.getPrototypeOf(completion.value);
   const origin = log.originOf(prototype);
   if (origin === undefined) return [];
-  return [{ use: "BecomesPrototype", where: describeOrigin(origin), what: "it is the prototype of the result", set: set.name }];
+  return [
+    {
+      use: "BecomesPrototype",
+      where: describeOrigin(origin),
+      what: "it is the prototype of the result",
+      set: set.name,
+    },
+  ];
 }
 
 export function findOperandChanges(run: Run): OperandChange[] {

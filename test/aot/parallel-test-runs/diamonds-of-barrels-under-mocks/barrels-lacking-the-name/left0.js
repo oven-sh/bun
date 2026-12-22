@@ -1,1 +1,1 @@
-export { word } from './barrel1.js';
+export { word } from "./barrel1.js";

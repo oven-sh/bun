@@ -88,53 +88,51 @@ export function reactCompiler(part: number) {
 
   const rowsFor = <Row extends [string, ...unknown[]]>(_words: string, rows: Row[]) => rows;
 
-  describe.concurrent.each(part === 1 ? ways : [])(
-    "bun test --react-compiler, %s",
-    (_, flags, words) => {
-      const everything = "List useTotal Story Other";
-      test.each(
-        rowsFor<[string, string, string[], string]>(words, [
-          ["nothing without it", "", [], ""],
-          ["the flag", "", ["--react-compiler"], everything],
-          ["the flag, in workers", "", ["--react-compiler", "--parallel=2"], everything],
-          ["the flag, with --isolate", "", ["--react-compiler", "--isolate"], everything],
-          ["true", `reactCompiler = true`, [], everything],
-          ["false", `reactCompiler = false`, [], ""],
-          ["false, and the flag", `reactCompiler = false`, ["--react-compiler"], everything],
-          ["folders", `reactCompiler = ["./src/"]`, [], "List useTotal Story"],
-          ["a pattern", `reactCompiler = ["**/*.jsx"]`, [], "Other"],
-          ["exclude alone", `reactCompiler = { exclude = "src" }`, [], "Other"],
-          [
-            "include and exclude",
-            `reactCompiler = { include = ["src", "other"], exclude = ["**/*.stories.*", "other"] }`,
-            [],
-            "List useTotal",
-          ],
-          [
-            "include and exclude, in workers",
-            `reactCompiler = { include = ["src"], exclude = ["**/*.stories.*"] }`,
-            ["--parallel=2"],
-            "List useTotal",
-          ],
-        ]),
-      )("%s", async (_, config, args, expected) => {
-        using directory = tempDir("aot-test-react-compiler", { ...files, "bunfig.toml": `[test]\n${config}` });
-        const all = [...flags, "--preload=./setup.tsx", ...args, "./compiled.test.tsx"];
-        expect(await compiled(String(directory), all, words)).toEqual({ compiled: expected, exitCode: 0 });
-      });
+  describe.concurrent.each(part === 1 ? ways : [])("bun test --react-compiler, %s", (_, flags, words) => {
+    const everything = "List useTotal Story Other";
+    test.each(
+      rowsFor<[string, string, string[], string]>(words, [
+        ["nothing without it", "", [], ""],
+        ["the flag", "", ["--react-compiler"], everything],
+        ["the flag, in workers", "", ["--react-compiler", "--parallel=2"], everything],
+        ["the flag, with --isolate", "", ["--react-compiler", "--isolate"], everything],
+        ["true", `reactCompiler = true`, [], everything],
+        ["false", `reactCompiler = false`, [], ""],
+        ["false, and the flag", `reactCompiler = false`, ["--react-compiler"], everything],
+        ["folders", `reactCompiler = ["./src/"]`, [], "List useTotal Story"],
+        ["a pattern", `reactCompiler = ["**/*.jsx"]`, [], "Other"],
+        ["exclude alone", `reactCompiler = { exclude = "src" }`, [], "Other"],
+        [
+          "include and exclude",
+          `reactCompiler = { include = ["src", "other"], exclude = ["**/*.stories.*", "other"] }`,
+          [],
+          "List useTotal",
+        ],
+        [
+          "include and exclude, in workers",
+          `reactCompiler = { include = ["src"], exclude = ["**/*.stories.*"] }`,
+          ["--parallel=2"],
+          "List useTotal",
+        ],
+      ]),
+    )("%s", async (_, config, args, expected) => {
+      using directory = tempDir("aot-test-react-compiler", { ...files, "bunfig.toml": `[test]\n${config}` });
+      const all = [...flags, "--preload=./setup.tsx", ...args, "./compiled.test.tsx"];
+      expect(await compiled(String(directory), all, words)).toEqual({ compiled: expected, exitCode: 0 });
+    });
 
-      describe("in a workspace, run from apps/web", () => {
-        const workspace = {
-          ...react,
-          "apps/web/Root.tsx": component("Root"),
-          "apps/web/src/Local.tsx": component("Local"),
-          "apps/web/test/Helper.tsx": component("Helper"),
-          "packages/ui/Ui.tsx": component("Ui"),
-          "packages/ui2/Ui2.tsx": component("Ui2"),
-          "packages/linked/package.json": JSON.stringify({ name: "linked", main: "./index.tsx" }),
-          "packages/linked/index.tsx": component("Linked"),
-          "apps/web/node_modules/.keep": "",
-          "apps/web/where.test.tsx": `
+    describe("in a workspace, run from apps/web", () => {
+      const workspace = {
+        ...react,
+        "apps/web/Root.tsx": component("Root"),
+        "apps/web/src/Local.tsx": component("Local"),
+        "apps/web/test/Helper.tsx": component("Helper"),
+        "packages/ui/Ui.tsx": component("Ui"),
+        "packages/ui2/Ui2.tsx": component("Ui2"),
+        "packages/linked/package.json": JSON.stringify({ name: "linked", main: "./index.tsx" }),
+        "packages/linked/index.tsx": component("Linked"),
+        "apps/web/node_modules/.keep": "",
+        "apps/web/where.test.tsx": `
         import { test } from "bun:test";
         import { Linked } from "linked";
         import { Ui } from "../../packages/ui/Ui";
@@ -146,36 +144,32 @@ export function reactCompiler(part: number) {
           const all = { Root, Local, Helper, Ui, Ui2, Linked };
           ${printCompiled}
         });`,
-        };
-        const inWeb = "Root Local Helper";
-        test.each(
-          rowsFor<[string, string, string]>(words, [
-            ["a package linked into node_modules is compiled", `true`, `${inWeb} Ui Ui2 Linked`],
-            ["a linked package is included by its real path", `["../../packages/linked"]`, "Linked"],
-            [`"." is the run directory`, `["."]`, inWeb],
-            ["a path that goes up and back down into the run directory", `["../../apps/web/src/"]`, "Local"],
-            ["a folder above the run directory includes it", `["../.."]`, `${inWeb} Ui Ui2 Linked`],
-            ["an absolute path", `["<dir>/apps/web/src"]`, "Local"],
-            [
-              "exclude with a path that goes up and back down",
-              `{ exclude = ["../../apps/web/test", "../../packages"] }`,
-              "Root Local",
-            ],
-            ["a folder doesn't match a sibling whose name starts the same", `["../../packages/ui"]`, "Ui"],
-            ["a pattern reaches outside the run directory", `{ exclude = ["**/U*.tsx"] }`, `${inWeb} Linked`],
-          ]),
-        )("%s", async (_, config, expected) => {
-          using directory = tempDir("aot-test-react-compiler", workspace);
-          const root = String(directory).replaceAll("\\", "/");
-          symlinkSync(join(root, "packages/linked"), join(root, "apps/web/node_modules/linked"), "junction");
-          await Bun.write(
-            join(root, "apps/web/bunfig.toml"),
-            `[test]\nreactCompiler = ${config.replace("<dir>", root)}`,
-          );
-          const all = [...flags, "./where.test.tsx"];
-          expect(await compiled(join(root, "apps/web"), all, words)).toEqual({ compiled: expected, exitCode: 0 });
-        });
+      };
+      const inWeb = "Root Local Helper";
+      test.each(
+        rowsFor<[string, string, string]>(words, [
+          ["a package linked into node_modules is compiled", `true`, `${inWeb} Ui Ui2 Linked`],
+          ["a linked package is included by its real path", `["../../packages/linked"]`, "Linked"],
+          [`"." is the run directory`, `["."]`, inWeb],
+          ["a path that goes up and back down into the run directory", `["../../apps/web/src/"]`, "Local"],
+          ["a folder above the run directory includes it", `["../.."]`, `${inWeb} Ui Ui2 Linked`],
+          ["an absolute path", `["<dir>/apps/web/src"]`, "Local"],
+          [
+            "exclude with a path that goes up and back down",
+            `{ exclude = ["../../apps/web/test", "../../packages"] }`,
+            "Root Local",
+          ],
+          ["a folder doesn't match a sibling whose name starts the same", `["../../packages/ui"]`, "Ui"],
+          ["a pattern reaches outside the run directory", `{ exclude = ["**/U*.tsx"] }`, `${inWeb} Linked`],
+        ]),
+      )("%s", async (_, config, expected) => {
+        using directory = tempDir("aot-test-react-compiler", workspace);
+        const root = String(directory).replaceAll("\\", "/");
+        symlinkSync(join(root, "packages/linked"), join(root, "apps/web/node_modules/linked"), "junction");
+        await Bun.write(join(root, "apps/web/bunfig.toml"), `[test]\nreactCompiler = ${config.replace("<dir>", root)}`);
+        const all = [...flags, "./where.test.tsx"];
+        expect(await compiled(join(root, "apps/web"), all, words)).toEqual({ compiled: expected, exitCode: 0 });
       });
-    },
-  );
+    });
+  });
 }

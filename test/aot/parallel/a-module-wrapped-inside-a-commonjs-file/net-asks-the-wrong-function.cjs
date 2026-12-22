@@ -10,7 +10,9 @@ function second() {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return typeof total;
 }
-var require_inner = __commonJS((exports, module) => { exports.kind = second(); });
+var require_inner = __commonJS((exports, module) => {
+  exports.kind = second();
+});
 console.log(require_inner().kind);
 total = process.argv.length + 40;
 console.log(first() > 40, second());

@@ -16,7 +16,12 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function pushedOntoConstants(i: number) { const t: any[] = [1, 2]; t.push("x"); t.push(3); return [t[i & 3], t.length]; }
+function pushedOntoConstants(i: number) {
+  const t: any[] = [1, 2];
+  t.push("x");
+  t.push(3);
+  return [t[i & 3], t.length];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("pushedOntoConstants", i, pushedOntoConstants(i));

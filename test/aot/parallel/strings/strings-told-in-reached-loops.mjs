@@ -17,7 +17,19 @@ const count = t => {
   return n;
 };
 const show = v => (Array.isArray(v) ? "[" + v.map(show).join("|") + "]" : String(v));
-const values = [parse("the quick  brown fox"), "", " ", "a,b,,x", parse([" ", "a", "b", " ", "c"]), [..."a b,x"], [], ["a", , " "], Object("a b"), new Uint8Array([32, 97]), { length: 2, 0: "a", 1: " ", slice: (a, b) => a + ":" + b, indexOf: () => 0 }];
+const values = [
+  parse("the quick  brown fox"),
+  "",
+  " ",
+  "a,b,,x",
+  parse([" ", "a", "b", " ", "c"]),
+  [..."a b,x"],
+  [],
+  ["a", , " "],
+  Object("a b"),
+  new Uint8Array([32, 97]),
+  { length: 2, 0: "a", 1: " ", slice: (a, b) => a + ":" + b, indexOf: () => 0 },
+];
 for (let round = 0; round < 3; round++) {
   for (const value of values) {
     for (const f of [words, count]) {

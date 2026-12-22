@@ -32,7 +32,12 @@ for (let i = 0; i < 12; i++) {
   }
 }
 // Small sources between large ones, with names of both.
-for (let i = 0; i < 300; i++) log.push(String(new Function("value" + i, `return value${i} + (function inner(argument${i}) { return argument${i} })(${i})`)(i)));
+for (let i = 0; i < 300; i++)
+  log.push(
+    String(
+      new Function("value" + i, `return value${i} + (function inner(argument${i}) { return argument${i} })(${i})`)(i),
+    ),
+  );
 made.push(indirect(source(99, 50)));
 log.push(String(made.at(-1).member7(1)), String(made[0].member399(2)));
 let hash = 0;

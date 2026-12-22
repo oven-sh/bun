@@ -37,9 +37,23 @@ function rows(height, width, kind) {
   }
   return list;
 }
-const text = list => list.map(row => Array.from(row, number => (typeof number === "number" ? Math.round(number * 1000) / 1000 : String(number))).join()).join(" / ");
+const text = list =>
+  list
+    .map(row =>
+      Array.from(row, number =>
+        typeof number === "number" ? Math.round(number * 1000) / 1000 : String(number),
+      ).join(),
+    )
+    .join(" / ");
 for (const kind of [Float64Array, Float32Array, Array]) {
-  for (const [height, width] of [[3, 3], [6, 9], [7, 12], [10, 5], [2, 8], [9, 2]]) {
+  for (const [height, width] of [
+    [3, 3],
+    [6, 9],
+    [7, 12],
+    [10, 5],
+    [2, 8],
+    [9, 2],
+  ]) {
     let now = rows(height, width, kind);
     let next = rows(height, width, kind);
     let told = "";
@@ -50,18 +64,29 @@ for (const kind of [Float64Array, Float32Array, Array]) {
     console.log(kind.name, height, width, told, text(now).length < 400 ? text(now) : text(now).slice(0, 200));
   }
 }
-for (const [width, height] of [[4, 3], [9, 6], [17, 5], [2, 2], [1, 4]]) {
+for (const [width, height] of [
+  [4, 3],
+  [9, 6],
+  [17, 5],
+  [2, 2],
+  [1, 4],
+]) {
   const view = new Float64Array(width * (height + 1)).map((_, at) => (at * 11) % 17);
   const list = Array.from(view);
   let told = "";
-  for (let round = 0; round < 4; round++) told = drift(view, width, height, round) + " " + drift(list, width, height, round);
+  for (let round = 0; round < 4; round++)
+    told = drift(view, width, height, round) + " " + drift(list, width, height, round);
   console.log(width, height, told, view.join() === list.join(), text([view]).slice(0, 160));
 }
 const same = rows(6, 7, Float64Array);
 console.log(ease(same, same, 6, 7, 0.25), text(same));
 const twice = rows(6, 7, Float64Array);
 twice[3] = twice[2];
-console.log(ease(twice, rows(6, 7, Float64Array), 6, 7, 0.25), ease(rows(6, 7, Float64Array), twice, 6, 7, 0.25), text(twice));
+console.log(
+  ease(twice, rows(6, 7, Float64Array), 6, 7, 0.25),
+  ease(rows(6, 7, Float64Array), twice, 6, 7, 0.25),
+  text(twice),
+);
 const odd = rows(6, 7, Array);
 odd[2][3] = "4";
 odd[4][5] = undefined;
@@ -73,4 +98,8 @@ ints[2] = new Int16Array(6).fill(9);
 const into = rows(5, 6, Float64Array);
 into[1] = new Uint8Array(6);
 console.log(ease(ints, into, 5, 6, 0.5), text(into));
-console.log(drift(new Float64Array(10), 4, 5, 1), drift([1, 2, 3, 4, 5], 2, 3, NaN), drift(new Float32Array(30).fill(1e30), 6, 4, 2));
+console.log(
+  drift(new Float64Array(10), 4, 5, 1),
+  drift([1, 2, 3, 4, 5], 2, 3, NaN),
+  drift(new Float32Array(30).fill(1e30), 6, 4, 2),
+);

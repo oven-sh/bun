@@ -4,13 +4,15 @@ import type { Realm } from "./members";
 
 type Connection = Opened;
 
-const liveCandidate = (instanceOf: string, open: () => Promise<Connection>) => openedCandidate(`live:${instanceOf}`, instanceOf, open);
+const liveCandidate = (instanceOf: string, open: () => Promise<Connection>) =>
+  openedCandidate(`live:${instanceOf}`, instanceOf, open);
 
 function createServer(onRequest: (request: Request) => void, onOpen: (socket: object) => void) {
   return Bun.serve({
     port: 0,
     fetch(request, server) {
-      if (new URL(request.url).pathname === "/socket" && server.upgrade(request, { data: { tag: 1 } })) return undefined;
+      if (new URL(request.url).pathname === "/socket" && server.upgrade(request, { data: { tag: 1 } }))
+        return undefined;
       return new Response("ok");
     },
     routes: {
@@ -30,7 +32,10 @@ function closerOf<T extends object>(value: T, name: keyof T, ...args: unknown[])
 }
 
 async function openServer(): Promise<Connection> {
-  const server = createServer(() => {}, () => {});
+  const server = createServer(
+    () => {},
+    () => {},
+  );
   return { value: server, close: closerOf(server, "stop", true) };
 }
 
@@ -58,7 +63,12 @@ async function openServerWebSocket(): Promise<Connection> {
 async function openSocket(): Promise<{ listener: Bun.TCPSocketListener; accepted: object; close(): void }> {
   const { promise, resolve } = Promise.withResolvers<object>();
   const handlers = { data() {}, close() {}, error() {} };
-  const listener = Bun.listen({ hostname: "localhost", port: 0, data: { tag: 2 }, socket: { ...handlers, open: resolve } });
+  const listener = Bun.listen({
+    hostname: "localhost",
+    port: 0,
+    data: { tag: 2 },
+    socket: { ...handlers, open: resolve },
+  });
   const client = await Bun.connect({ hostname: "localhost", port: listener.port, socket: { ...handlers, open() {} } });
   const stop = closerOf(listener, "stop", true);
   return {

@@ -11,18 +11,42 @@ function run(turns) {
   let v9 = 0;
   let v10 = 0;
   let v11 = 0;
-  const h0 = () => { v0 = v0 + 1; };
-  const h1 = () => { v1 = v1 + 1; };
-  const h2 = () => { v2 = v2 + 1; };
-  const h3 = () => { v3 = v3 + 1; };
-  const h4 = () => { v4 = v4 + 1; };
-  const h5 = () => { v5 = v5 + 1; };
-  const h6 = () => { v6 = v6 + 1; };
-  const h7 = () => { v7 = v7 + 1; };
-  const h8 = () => { v8 = v8 + 1; };
-  const h9 = () => { v9 = v9 + 1; };
-  const h10 = () => { v10 = v10 + 1; };
-  const h11 = () => { v11 = v11 + 1; };
+  const h0 = () => {
+    v0 = v0 + 1;
+  };
+  const h1 = () => {
+    v1 = v1 + 1;
+  };
+  const h2 = () => {
+    v2 = v2 + 1;
+  };
+  const h3 = () => {
+    v3 = v3 + 1;
+  };
+  const h4 = () => {
+    v4 = v4 + 1;
+  };
+  const h5 = () => {
+    v5 = v5 + 1;
+  };
+  const h6 = () => {
+    v6 = v6 + 1;
+  };
+  const h7 = () => {
+    v7 = v7 + 1;
+  };
+  const h8 = () => {
+    v8 = v8 + 1;
+  };
+  const h9 = () => {
+    v9 = v9 + 1;
+  };
+  const h10 = () => {
+    v10 = v10 + 1;
+  };
+  const h11 = () => {
+    v11 = v11 + 1;
+  };
   let n = 0;
   while (n !== turns) {
     if (v10 !== 0) h11();

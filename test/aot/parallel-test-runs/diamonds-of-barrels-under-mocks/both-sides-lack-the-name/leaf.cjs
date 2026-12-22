@@ -1,1 +1,1 @@
-exports[['wo', 'rd'].join('')] = 'leaf';
+exports[["wo", "rd"].join("")] = "leaf";

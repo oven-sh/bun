@@ -1,8 +1,18 @@
 "use strict";
-function make(i) { return { kept: i, other: i * 2 }; }
-function sum(list) { let s = 0; for (let i = 0; i < list.length; i++) s += list[i].kept + list[i].other; return s; }
-const all = []; for (let i = 0; i < 40; i++) all.push(make(i));
-function put(one, key, value) { one[key] = value; return one.kept; }
+function make(i) {
+  return { kept: i, other: i * 2 };
+}
+function sum(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += list[i].kept + list[i].other;
+  return s;
+}
+const all = [];
+for (let i = 0; i < 40; i++) all.push(make(i));
+function put(one, key, value) {
+  one[key] = value;
+  return one.kept;
+}
 const key = process.argv[2] || "tag";
 let seen = 0;
 for (const one of all) {

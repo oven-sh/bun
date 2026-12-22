@@ -3,7 +3,9 @@ const http = require("node:http");
 const net = require("node:net");
 
 // Runs the event loop that many times: jobs, errors that nobody handles and what has arrived run each time, and no clock decides.
-const spinEventLoop = async (count = 20) => { while (count-- > 0) await new Promise(done => setImmediate(done)); };
+const spinEventLoop = async (count = 20) => {
+  while (count-- > 0) await new Promise(done => setImmediate(done));
+};
 let heard = [];
 process.on("uncaughtException", error => heard.push(error.message));
 
@@ -43,8 +45,14 @@ const places = {
 
 const kinds = {
   "untouched, no body": { text: "GET / HTTP/1.1\r\nHost: a\r\n\r\n", handle: (req, res) => res.end("ok") },
-  "resumed, no body": { text: "GET / HTTP/1.1\r\nHost: a\r\n\r\n", handle: (req, res) => (req.resume(), res.end("ok")) },
-  "left unread, a body": { text: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nab", handle: (req, res) => res.end("ok") },
+  "resumed, no body": {
+    text: "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    handle: (req, res) => (req.resume(), res.end("ok")),
+  },
+  "left unread, a body": {
+    text: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nab",
+    handle: (req, res) => res.end("ok"),
+  },
   "read, a body": {
     text: "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nab",
     handle: (req, res) => {
@@ -93,6 +101,7 @@ function run(place, kind) {
 }
 
 (async () => {
-  for (const place of Object.keys(places)) for (const kind of Object.keys(kinds)) console.log(`${place} | ${kind}: ${await run(place, kind)}`);
+  for (const place of Object.keys(places))
+    for (const kind of Object.keys(kinds)) console.log(`${place} | ${kind}: ${await run(place, kind)}`);
   process.exit(0);
 })();

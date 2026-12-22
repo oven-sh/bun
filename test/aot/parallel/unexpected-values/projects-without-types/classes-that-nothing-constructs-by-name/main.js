@@ -2,9 +2,12 @@ import * as shapes from "./shapes.js";
 import { attempt } from "./show.js";
 import * as use from "./use.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 let sum = 0;
 for (let i = 0; i < 2000; i++) {

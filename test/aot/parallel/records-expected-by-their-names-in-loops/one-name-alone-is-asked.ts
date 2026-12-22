@@ -24,8 +24,7 @@ console.log(total(plain, none));
 function crates(text: string): string {
   let names = "";
   for (const item of JSON.parse(text) as unknown[]) {
-    if (isRecord(item))
-      names += String(item.crate);
+    if (isRecord(item)) names += String(item.crate);
   }
   return names;
 }

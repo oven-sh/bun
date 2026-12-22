@@ -1,19 +1,42 @@
 // A new name is let in, whether a file spells it or the build cannot read it, as long as no compiled code has taken it for absent. What replaces a member stays refused.
 const attempt = (what, write) => {
-  try { write(); console.log(what, "done"); } catch (error) { console.log(what, error.name, error.message.split(" (")[0]); }
+  try {
+    write();
+    console.log(what, "done");
+  } catch (error) {
+    console.log(what, error.name, error.message.split(" (")[0]);
+  }
 };
 // The build reads `["made", "up$"].join("")`, and a name that it reads is spelled.
 const computed = Array.from("madeup$").join("");
-attempt("a spelled name", () => { Function.prototype.spelled$ = 1; });
-attempt("a computed name", () => { Function.prototype[computed] = 1; });
-attempt("a spelled name on Object.prototype", () => { Object.prototype.spelled$ = 1; });
-attempt("a computed name on Object.prototype", () => { Object.prototype[computed] = 1; });
-attempt("Function.prototype.call", () => { Function.prototype.call = function () {}; });
-attempt("Array.prototype.sort", () => { Array.prototype.sort = function () {}; });
-attempt("Object.prototype.hasOwnProperty", () => { Object.prototype.hasOwnProperty = function () {}; });
-attempt("delete Function.prototype.apply", () => { delete Function.prototype.apply; });
-attempt("a symbol", () => { Function.prototype[Symbol.iterator] = 1; });
-console.log((function () {}).spelled$, (function () {})[computed], [3, 1, 2].sort().join(), typeof Function.prototype.call);
+attempt("a spelled name", () => {
+  Function.prototype.spelled$ = 1;
+});
+attempt("a computed name", () => {
+  Function.prototype[computed] = 1;
+});
+attempt("a spelled name on Object.prototype", () => {
+  Object.prototype.spelled$ = 1;
+});
+attempt("a computed name on Object.prototype", () => {
+  Object.prototype[computed] = 1;
+});
+attempt("Function.prototype.call", () => {
+  Function.prototype.call = function () {};
+});
+attempt("Array.prototype.sort", () => {
+  Array.prototype.sort = function () {};
+});
+attempt("Object.prototype.hasOwnProperty", () => {
+  Object.prototype.hasOwnProperty = function () {};
+});
+attempt("delete Function.prototype.apply", () => {
+  delete Function.prototype.apply;
+});
+attempt("a symbol", () => {
+  Function.prototype[Symbol.iterator] = 1;
+});
+console.log(function () {}.spelled$, function () {}[computed], [3, 1, 2].sort().join(), typeof Function.prototype.call);
 /* Output:
 a spelled name done
 a computed name done

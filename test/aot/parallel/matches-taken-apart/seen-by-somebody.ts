@@ -6,7 +6,15 @@ const kept: any[] = [];
 
 function describe(m: any): string {
   if (m === null) return "null";
-  return [Array.isArray(m), m.length, m.index, m.input, String(m.groups), Object.keys(m).join("+"), JSON.stringify(m)].join(" ");
+  return [
+    Array.isArray(m),
+    m.length,
+    m.index,
+    m.input,
+    String(m.groups),
+    Object.keys(m).join("+"),
+    JSON.stringify(m),
+  ].join(" ");
 }
 function returnedOnOneWay(line: string, keep: boolean): any {
   const m = /^([a-z]+)=(.*)$/.exec(line);
@@ -95,11 +103,46 @@ for (const line of lines) {
     told.push(typeof returned === "string" ? returned : describe(returned));
     told.push(storedOnOneWay(line, unseen(keep)));
   }
-  told.push(changedByOthers(line, unseen((m: any) => { m[1] = "spoiled"; m.index = 7; m.push("more"); m.input = "other"; })));
-  told.push(changedByOthers(line, unseen((m: any) => { Object.defineProperty(m, 1, { get: () => "got" }); })));
-  told.push(changedByOthers(line, unseen(() => {})));
-  told.push(changedHere(line), readAtAnyPlace(line, unseen(2)), readAtAnyPlace(line, unseen(9)), comparedWithItself(line));
-  told.push(meetsAnother(line, unseen(["x", "y", "z", "w"])), closedOver(line)(), spread(line), named(line), places(line), thrownAway(line), legacy(line));
+  told.push(
+    changedByOthers(
+      line,
+      unseen((m: any) => {
+        m[1] = "spoiled";
+        m.index = 7;
+        m.push("more");
+        m.input = "other";
+      }),
+    ),
+  );
+  told.push(
+    changedByOthers(
+      line,
+      unseen((m: any) => {
+        Object.defineProperty(m, 1, { get: () => "got" });
+      }),
+    ),
+  );
+  told.push(
+    changedByOthers(
+      line,
+      unseen(() => {}),
+    ),
+  );
+  told.push(
+    changedHere(line),
+    readAtAnyPlace(line, unseen(2)),
+    readAtAnyPlace(line, unseen(9)),
+    comparedWithItself(line),
+  );
+  told.push(
+    meetsAnother(line, unseen(["x", "y", "z", "w"])),
+    closedOver(line)(),
+    spread(line),
+    named(line),
+    places(line),
+    thrownAway(line),
+    legacy(line),
+  );
 }
 for (const m of kept) told.push(describe(m));
 told.push(String(kept[0] === kept[0]), String(kept[0] === kept[1]));

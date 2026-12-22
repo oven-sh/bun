@@ -1,1 +1,1 @@
-module.exports = require('zlib');
+module.exports = require("zlib");

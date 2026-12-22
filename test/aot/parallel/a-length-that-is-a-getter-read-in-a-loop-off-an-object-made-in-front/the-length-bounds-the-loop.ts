@@ -1,4 +1,16 @@
-class Box { n: any; m: any; declare extra: any; constructor() { this.n = 0; this.m = 7; } get length() { this.n = this.n + 1; return this.n; } }
+class Box {
+  n: any;
+  m: any;
+  declare extra: any;
+  constructor() {
+    this.n = 0;
+    this.m = 7;
+  }
+  get length() {
+    this.n = this.n + 1;
+    return this.n;
+  }
+}
 function run(rows: any, times: any, key: any, index: any, field: any, other: any, list: any): string {
   const out: string[] = [];
   for (let i = 0; i < rows; i++) {

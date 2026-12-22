@@ -3,10 +3,7 @@ import { generate } from "../unusual-descriptors-on-exports";
 import { Random } from "../random";
 import { endless } from "../family";
 
-export default endless(
-  "unusual descriptors on exports",
-  index => ({
-    name: `seed ${index + 1}.`,
-    make: () => generate(new Random(index + 1)),
-  }),
-);
+export default endless("unusual descriptors on exports", index => ({
+  name: `seed ${index + 1}.`,
+  make: () => generate(new Random(index + 1)),
+}));

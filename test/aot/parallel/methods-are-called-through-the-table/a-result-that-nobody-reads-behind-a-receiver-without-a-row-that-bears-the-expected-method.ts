@@ -32,7 +32,7 @@ function spin(holder: any, other: any): any {
 }
 Reflect.set(idle, ["bump"][0], Counter.prototype.bump);
 try {
-  turn(idle), turn(new Counter())(idle())[(pass(new Stepper()), pass(plain, plain()))](spin(0, new Spare()).join);
+  (turn(idle), turn(new Counter())(idle())[(pass(new Stepper()), pass(plain, plain()))](spin(0, new Spare()).join));
 } catch (error: any) {
   console.log(error.constructor.name);
 }

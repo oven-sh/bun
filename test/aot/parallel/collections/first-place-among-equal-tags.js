@@ -13,5 +13,6 @@ for (let round = 0; round < 3; round++) {
 let text = "";
 for (const number of [0, 7, 10, 99, 100, 1234, 9999, 10000, 70007, 12345678, 90000001]) text += number + ".";
 let order = 0;
-for (const left of keys.slice(0, 60)) for (const right of keys.slice(40, 90)) order = (order * 3 + ("" + left).localeCompare("" + right)) | 0;
+for (const left of keys.slice(0, 60))
+  for (const right of keys.slice(40, 90)) order = (order * 3 + ("" + left).localeCompare("" + right)) | 0;
 console.log(map.size, sum, text, order);

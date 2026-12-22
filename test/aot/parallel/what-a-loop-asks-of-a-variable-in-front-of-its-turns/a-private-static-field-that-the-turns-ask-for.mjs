@@ -10,8 +10,8 @@ class Box {
   static work() {
     let total = 0;
     for (let turn = 0; turn < Number("3"); turn++) {
-      if (Box.#held) total = total * 3 + (Box.#held.step);
-      else total = total * 3 + (-1);
+      if (Box.#held) total = total * 3 + Box.#held.step;
+      else total = total * 3 + -1;
     }
     return total;
   }

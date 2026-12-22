@@ -207,7 +207,7 @@ function multiplyInto(y) { let t = 2; t *= y; return t; }
       use("parse-float", "parseFloat(x)"),
       use("number", "Number(x)"),
       use("multiply", "x * 1"),
-      use("join", "[x, x].join(\"-\")"),
+      use("join", '[x, x].join("-")'),
       use("join-nested", "[[x], 1].join()"),
       use("array-to-string", "[x].toString()"),
       use("sort-default", '[x, "a", "z"].sort().length'),
@@ -238,8 +238,8 @@ function multiplyInto(y) { let t = 2; t *= y; return t; }
       use("string-width", "Bun.stringWidth(x)", { needsHost: true }),
       use("headers-record", 'new Headers({ a: x }).get("a")', { needsHost: true }),
       use("headers-pairs", 'new Headers([["a", x]]).get("a")', { needsHost: true }),
-      use("headers-set", 'setHeader(new Headers(), x)', { needsHost: true }),
-      use("search-params", 'new URLSearchParams({ a: x }).toString()', { needsHost: true }),
+      use("headers-set", "setHeader(new Headers(), x)", { needsHost: true }),
+      use("search-params", "new URLSearchParams({ a: x }).toString()", { needsHost: true }),
       use("event-type", "new Event(x).type", { needsHost: true }),
       use("dom-exception", "new DOMException(x).message", { needsHost: true }),
       use("console-string", '(console.log("%s", x), 1)', { needsHost: true }),
@@ -290,7 +290,18 @@ function deleteUnder(t, k) { delete t[k]; return t; }
     key: "toJSON",
     parameters: "key",
     deliver: returns,
-    results: ["3", '"s"', "{ a: 1 }", "[key]", "undefined", "key", "typeof key", "5n", "{ toJSON() { state.n++; return 1; } }", "{ b: { toJSON() { state.n++; return 2; } } }"],
+    results: [
+      "3",
+      '"s"',
+      "{ a: 1 }",
+      "[key]",
+      "undefined",
+      "key",
+      "typeof key",
+      "5n",
+      "{ toJSON() { state.n++; return 1; } }",
+      "{ b: { toJSON() { state.n++; return 2; } } }",
+    ],
     uses: [
       use("stringify", "JSON.stringify(x)"),
       use("nested", "JSON.stringify({ a: x })"),
@@ -311,7 +322,15 @@ function deleteUnder(t, k) { delete t[k]; return t; }
     key: "then",
     parameters: "resolve, reject",
     deliver: result => `resolve(${result});`,
-    results: ["9", '"s"', "{ then(inner) { state.n++; inner(8); } }", "undefined", "[1]", "Promise.resolve(7)", "{ a: 1 }"],
+    results: [
+      "9",
+      '"s"',
+      "{ then(inner) { state.n++; inner(8); } }",
+      "undefined",
+      "[1]",
+      "Promise.resolve(7)",
+      "{ a: 1 }",
+    ],
     ownBehaviors: {
       rejects: "reject(new Boom(3)); return;",
       "rejects-text": 'reject("no"); return;',
@@ -398,7 +417,12 @@ function settle(v) { const { promise, resolve } = Promise.withResolvers(); resol
     modifier: "async",
     deliver: result => `resolve(${result});`,
     results: ["9", '"s"', "undefined", "[1]"],
-    uses: [later("await", "await x"), later("resolve", "await Promise.resolve(x)"), later("async-return", "await (async () => x)()"), later("all", "await Promise.all([x, 1])")],
+    uses: [
+      later("await", "await x"),
+      later("resolve", "await Promise.resolve(x)"),
+      later("async-return", "await (async () => x)()"),
+      later("all", "await Promise.all([x, 1])"),
+    ],
   },
   {
     name: "next",
@@ -460,7 +484,10 @@ function closeDelegate(it) { const g = delegate(it); g.next(); return g.return(6
       use("yield-star-return", "closeDelegate(iterableOf(x))"),
       use("map-bad-entry", "new Map(iterableOf(x))"),
       use("iterator-take", "Iterator.from(iterableOf(x)).take(1).toArray()"),
-      later("promise-all-bad-resolve", "await Promise.all.call(function (f) { f(() => {}, () => {}); }, iterableOf(x))"),
+      later(
+        "promise-all-bad-resolve",
+        "await Promise.all.call(function (f) { f(() => {}, () => {}); }, iterableOf(x))",
+      ),
     ],
   },
   {
@@ -471,7 +498,8 @@ function closeDelegate(it) { const g = delegate(it); g.next(); return g.return(6
     deliver: result => `return { done: true, value: ${result} };`,
     results: ["1", "error", '"s"', "error.code"],
     membersStoredAfter: ["o.next = function () { return { done: false, value: 1 }; };"],
-    helpers: iterationHelpers + `function throwInto(it) { const g = delegate(it); g.next(); return g.throw(new Boom(1)); }\n`,
+    helpers:
+      iterationHelpers + `function throwInto(it) { const g = delegate(it); g.next(); return g.throw(new Boom(1)); }\n`,
     uses: [use("yield-star-throw", "throwInto(iterableOf(x))")],
   },
   {
@@ -502,28 +530,26 @@ function closeDelegate(it) { const g = delegate(it); g.next(); return g.return(6
       use("instanceof-branch", '(1 instanceof x) ? "yes" : "no"'),
     ],
   },
-  ...(["match", "matchAll", "replace", "search", "split"] as const).map(
-    (name): Family => ({
-      name,
-      kind: "method",
-      key: `[Symbol.${name}]`,
-      parameters: "text, extra",
-      deliver: returns,
-      results: ['"R:" + text', "5", "[text, extra]", "null", "undefined", "{ a: text }"],
-      uses: [
-        use("call", name === "replace" ? '"abc".replace(x, "y")' : `"abc".${name}(x)`),
-        ...(name === "replace" ? [use("replace-all", '"abc".replaceAll(x, "y")')] : []),
-        ...(name === "split" ? [use("split-limit", '"abc".split(x, 2)')] : []),
-      ],
-    }),
-  ),
+  ...(["match", "matchAll", "replace", "search", "split"] as const).map((name): Family => ({
+    name,
+    kind: "method",
+    key: `[Symbol.${name}]`,
+    parameters: "text, extra",
+    deliver: returns,
+    results: ['"R:" + text', "5", "[text, extra]", "null", "undefined", "{ a: text }"],
+    uses: [
+      use("call", name === "replace" ? '"abc".replace(x, "y")' : `"abc".${name}(x)`),
+      ...(name === "replace" ? [use("replace-all", '"abc".replaceAll(x, "y")')] : []),
+      ...(name === "split" ? [use("split-limit", '"abc".split(x, 2)')] : []),
+    ],
+  })),
   {
     name: "exec",
     kind: "method",
     key: "exec",
     parameters: "text",
     deliver: returns,
-    results: ["null", "[text]", "5", "undefined", "{ index: 1, 0: \"b\", length: 1 }"],
+    results: ["null", "[text]", "5", "undefined", '{ index: 1, 0: "b", length: 1 }'],
     membersStoredAfter: ['o.flags = "";', "o.lastIndex = 0;"],
     uses: [
       use("test", 'RegExp.prototype.test.call(x, "abc")'),
@@ -556,7 +582,7 @@ function closeDelegate(it) { const g = delegate(it); g.next(); return g.return(6
     key: "toLocaleString",
     parameters: "",
     deliver: returns,
-    results: ['"local"', "5", "null", "{ toString() { state.n++; return \"deep\"; } }"],
+    results: ['"local"', "5", "null", '{ toString() { state.n++; return "deep"; } }'],
     uses: [use("array", "[x, 1].toLocaleString()")],
   },
   {
@@ -590,41 +616,60 @@ function useStack(resource) { const stack = new DisposableStack(); stack.use(res
       ["set", "target, key, value", ["true", "1"], "storeInto(new Proxy({}, x))"],
       ["deleteProperty", "target, key", ["true", "1"], "delete new Proxy({}, x).p"],
       ["ownKeys", "target", ['["a", "b"]', "[]", "5", '[Symbol.iterator, "z"]'], "Reflect.ownKeys(new Proxy({}, x))"],
-      ["getOwnPropertyDescriptor", "target, key", ["undefined", "{ value: 1, configurable: true }", "5"], 'Object.getOwnPropertyDescriptor(new Proxy({}, x), "p")'],
-      ["defineProperty", "target, key, descriptor", ["true", "1"], 'Reflect.defineProperty(new Proxy({}, x), "p", { value: 1 })'],
-      ["getPrototypeOf", "target", ["Array.prototype", "null", "5"], "Object.getPrototypeOf(new Proxy({}, x)) === Array.prototype"],
+      [
+        "getOwnPropertyDescriptor",
+        "target, key",
+        ["undefined", "{ value: 1, configurable: true }", "5"],
+        'Object.getOwnPropertyDescriptor(new Proxy({}, x), "p")',
+      ],
+      [
+        "defineProperty",
+        "target, key, descriptor",
+        ["true", "1"],
+        'Reflect.defineProperty(new Proxy({}, x), "p", { value: 1 })',
+      ],
+      [
+        "getPrototypeOf",
+        "target",
+        ["Array.prototype", "null", "5"],
+        "Object.getPrototypeOf(new Proxy({}, x)) === Array.prototype",
+      ],
       ["setPrototypeOf", "target, prototype", ["true", "1"], "Reflect.setPrototypeOf(new Proxy({}, x), null)"],
       ["isExtensible", "target", ["true", "1"], "Object.isExtensible(new Proxy({}, x))"],
       ["preventExtensions", "target", ["false", "0"], "Reflect.preventExtensions(new Proxy({}, x))"],
       ["apply", "target, self, list", ["43", "list", "self"], "new Proxy(function () {}, x)(1, 2)"],
       ["construct", "target, list, newTarget", ["{ made: 1 }", "list", "5"], "new (new Proxy(function () {}, x))(1)"],
     ] as const
-  ).map(
-    ([key, parameters, results, text]): Family => ({
-      name: `trap-${key}`,
-      kind: "method",
-      key,
-      parameters,
-      deliver: returns,
-      results: [...results],
-      helpers: `function storeInto(t) { t.p = 1; return "stored"; }\n`,
-      uses: [
-        use("direct", text),
-        ...(key === "get"
-          ? [
-              use("to-primitive", "`${new Proxy({}, x)}`"),
-              use("spread", "({ ...new Proxy({ p: 1 }, x) })"),
-              use("inherited", "Object.create(new Proxy({}, x)).p"),
-              use("json", "JSON.stringify(new Proxy({ p: 1 }, x))"),
-              later("await", "await new Proxy({}, x)"),
-            ]
-          : []),
-        ...(key === "ownKeys" ? [use("keys", "Object.keys(new Proxy({}, x))"), use("for-in", "keysIn(new Proxy({}, x))"), use("spread", "({ ...new Proxy({}, x) })")] : []),
-        ...(key === "has" ? [use("inherited", '"p" in Object.create(new Proxy({}, x))')] : []),
-        ...(key === "getPrototypeOf" ? [use("instanceof", "new Proxy({}, x) instanceof Array")] : []),
-      ],
-    }),
-  ),
+  ).map(([key, parameters, results, text]): Family => ({
+    name: `trap-${key}`,
+    kind: "method",
+    key,
+    parameters,
+    deliver: returns,
+    results: [...results],
+    helpers: `function storeInto(t) { t.p = 1; return "stored"; }\n`,
+    uses: [
+      use("direct", text),
+      ...(key === "get"
+        ? [
+            use("to-primitive", "`${new Proxy({}, x)}`"),
+            use("spread", "({ ...new Proxy({ p: 1 }, x) })"),
+            use("inherited", "Object.create(new Proxy({}, x)).p"),
+            use("json", "JSON.stringify(new Proxy({ p: 1 }, x))"),
+            later("await", "await new Proxy({}, x)"),
+          ]
+        : []),
+      ...(key === "ownKeys"
+        ? [
+            use("keys", "Object.keys(new Proxy({}, x))"),
+            use("for-in", "keysIn(new Proxy({}, x))"),
+            use("spread", "({ ...new Proxy({}, x) })"),
+          ]
+        : []),
+      ...(key === "has" ? [use("inherited", '"p" in Object.create(new Proxy({}, x))')] : []),
+      ...(key === "getPrototypeOf" ? [use("instanceof", "new Proxy({}, x) instanceof Array")] : []),
+    ],
+  })),
   ...(
     [
       ["value", ["45", '"s"', "undefined", "{ a: 1 }"], 'Object.defineProperty({}, "p", x).p'],
@@ -634,25 +679,26 @@ function useStack(resource) { const stack = new DisposableStack(); stack.use(res
       ["writable", ["true", "0"], 'storeLoosely(Object.defineProperty({}, "p", x))'],
       ["configurable", ["true", "0"], 'Reflect.deleteProperty(Object.defineProperty({}, "p", x), "p")'],
     ] as const
-  ).map(
-    ([key, results, text]): Family => ({
-      name: `descriptor-${key}`,
-      kind: "getter",
-      key,
-      parameters: "",
-      deliver: returns,
-      results: [...results],
-      helpers: `
+  ).map(([key, results, text]): Family => ({
+    name: `descriptor-${key}`,
+    kind: "getter",
+    key,
+    parameters: "",
+    deliver: returns,
+    results: [...results],
+    helpers: `
 function storeInto(t) { t.p = 6; return "stored"; }
 function storeLoosely(t) { Reflect.set(t, "p", 5); return t.p; }
 `,
-      uses: [
-        use("define", text),
-        use("create", text.replace('Object.defineProperty({}, "p", x)', "Object.create(null, { p: x })")),
-        use("define-properties", text.replace('Object.defineProperty({}, "p", x)', "Object.defineProperties({}, { p: x })")),
-      ],
-    }),
-  ),
+    uses: [
+      use("define", text),
+      use("create", text.replace('Object.defineProperty({}, "p", x)', "Object.create(null, { p: x })")),
+      use(
+        "define-properties",
+        text.replace('Object.defineProperty({}, "p", x)', "Object.defineProperties({}, { p: x })"),
+      ),
+    ],
+  })),
   {
     name: "own-value",
     kind: "getter",
@@ -766,7 +812,11 @@ function pickRest({ n, ...rest }) { return rest; }
     parameters: "",
     deliver: returns,
     results: ['"T"', "5", "undefined", "{}"],
-    uses: [use("object-to-string", "Object.prototype.toString.call(x)"), use("template", "`${x}`"), use("concat", '"" + x')],
+    uses: [
+      use("object-to-string", "Object.prototype.toString.call(x)"),
+      use("template", "`${x}`"),
+      use("concat", '"" + x'),
+    ],
   },
   {
     name: "cause",
@@ -782,28 +832,24 @@ function pickRest({ n, ...rest }) { return rest; }
       use("call", 'Error("m", x).cause'),
     ],
   },
-  ...(["message", "name"] as const).map(
-    (key): Family => ({
-      name: `error-${key}`,
-      kind: "getter",
-      key,
-      parameters: "",
-      deliver: returns,
-      results: ['"M"', "5", "undefined", "{ toString() { state.n++; return \"deep\"; } }"],
-      uses: [use("to-string", "Error.prototype.toString.call(x)")],
-    }),
-  ),
-  ...(["source", "flags"] as const).map(
-    (key): Family => ({
-      name: `regexp-${key}`,
-      kind: "getter",
-      key,
-      parameters: "",
-      deliver: returns,
-      results: ['"g"', "5", "undefined", "{ toString() { state.n++; return \"i\"; } }"],
-      uses: [use("to-string", "RegExp.prototype.toString.call(x)")],
-    }),
-  ),
+  ...(["message", "name"] as const).map((key): Family => ({
+    name: `error-${key}`,
+    kind: "getter",
+    key,
+    parameters: "",
+    deliver: returns,
+    results: ['"M"', "5", "undefined", '{ toString() { state.n++; return "deep"; } }'],
+    uses: [use("to-string", "Error.prototype.toString.call(x)")],
+  })),
+  ...(["source", "flags"] as const).map((key): Family => ({
+    name: `regexp-${key}`,
+    kind: "getter",
+    key,
+    parameters: "",
+    deliver: returns,
+    results: ['"g"', "5", "undefined", '{ toString() { state.n++; return "i"; } }'],
+    uses: [use("to-string", "RegExp.prototype.toString.call(x)")],
+  })),
   {
     name: "species",
     kind: "getter",
@@ -874,7 +920,10 @@ function pickRest({ n, ...rest }) { return rest; }
     parameters: "",
     deliver: returns,
     results: ["1", '"1"', "{ valueOf() { state.n++; return 1; } }", "undefined", "NaN"],
-    membersStoredAfter: ["o.has = function (v) { return v === 1; };", "o.keys = function () { return [1][Symbol.iterator](); };"],
+    membersStoredAfter: [
+      "o.has = function (v) { return v === 1; };",
+      "o.keys = function () { return [1][Symbol.iterator](); };",
+    ],
     uses: [
       use("union", "[...new Set([1, 2]).union(x)]"),
       use("intersection", "[...new Set([1, 2]).intersection(x)]"),
@@ -953,33 +1002,51 @@ function pickRest({ n, ...rest }) { return rest; }
   },
   ...(
     [
-      ["maximumFractionDigits", ["0", "1", '"1"', "{ valueOf() { state.n++; return 1; } }", "undefined"], 'new Intl.NumberFormat("en", x).format(1.25)', false],
-      ["maximumFractionDigits", ["0", "1", '"1"', "{ valueOf() { state.n++; return 1; } }", "undefined"], '(1.25).toLocaleString("en", x)', false],
-      ["timeZone", ['"UTC"', "undefined", "{ toString() { state.n++; return \"UTC\"; } }"], 'new Intl.DateTimeFormat("en", x).format(0)', false],
-      ["timeZone", ['"UTC"', "undefined", "{ toString() { state.n++; return \"UTC\"; } }"], 'new Date(0).toLocaleDateString("en", x)', false],
+      [
+        "maximumFractionDigits",
+        ["0", "1", '"1"', "{ valueOf() { state.n++; return 1; } }", "undefined"],
+        'new Intl.NumberFormat("en", x).format(1.25)',
+        false,
+      ],
+      [
+        "maximumFractionDigits",
+        ["0", "1", '"1"', "{ valueOf() { state.n++; return 1; } }", "undefined"],
+        '(1.25).toLocaleString("en", x)',
+        false,
+      ],
+      [
+        "timeZone",
+        ['"UTC"', "undefined", '{ toString() { state.n++; return "UTC"; } }'],
+        'new Intl.DateTimeFormat("en", x).format(0)',
+        false,
+      ],
+      [
+        "timeZone",
+        ['"UTC"', "undefined", '{ toString() { state.n++; return "UTC"; } }'],
+        'new Date(0).toLocaleDateString("en", x)',
+        false,
+      ],
       ["sensitivity", ['"base"', "undefined"], '"a".localeCompare("A", "en", x)', false],
       ["detail", ["1", '"s"', "{ a: 1 }"], 'new CustomEvent("e", x).detail', true],
       ["bubbles", ["true", "0", '"yes"'], 'new Event("e", x).bubbles', true],
       ["status", ["201", '"202"', "{ valueOf() { state.n++; return 203; } }"], 'new Response("b", x).status', true],
-      ["method", ['"POST"', "{ toString() { state.n++; return \"PUT\"; } }"], 'new Request("http://h/", x).method', true],
+      ["method", ['"POST"', '{ toString() { state.n++; return "PUT"; } }'], 'new Request("http://h/", x).method', true],
       ["fatal", ["true", "0"], 'new TextDecoder("utf-8", x).fatal', true],
-      ["type", ['"text/plain"', "{ toString() { state.n++; return \"a/b\"; } }"], 'new Blob(["a"], x).type', true],
+      ["type", ['"text/plain"', '{ toString() { state.n++; return "a/b"; } }'], 'new Blob(["a"], x).type', true],
       ["once", ["true", "0"], "dispatchTwice(x)", true],
       ["depth", ["0", "1", "undefined"], "Bun.inspect({ a: { b: { c: 1 } } }, x)", true],
-      ["encoding", ['"utf8"', "undefined"], "typeof require(\"node:fs\").readFileSync(import.meta.path, x)", true],
+      ["encoding", ['"utf8"', "undefined"], 'typeof require("node:fs").readFileSync(import.meta.path, x)', true],
     ] as const
-  ).map(
-    ([key, results, text, needsHost], index): Family => ({
-      name: `option-${key}-${index}`,
-      kind: "getter",
-      key,
-      parameters: "",
-      deliver: returns,
-      results: [...results],
-      helpers: `function dispatchTwice(options) { let n = 0; const target = new EventTarget(); target.addEventListener("e", () => { n++; }, options); target.dispatchEvent(new Event("e")); target.dispatchEvent(new Event("e")); return n; }\n`,
-      uses: [use("read", text, { needsHost })],
-    }),
-  ),
+  ).map(([key, results, text, needsHost], index): Family => ({
+    name: `option-${key}-${index}`,
+    kind: "getter",
+    key,
+    parameters: "",
+    deliver: returns,
+    results: [...results],
+    helpers: `function dispatchTwice(options) { let n = 0; const target = new EventTarget(); target.addEventListener("e", () => { n++; }, options); target.dispatchEvent(new Event("e")); target.dispatchEvent(new Event("e")); return n; }\n`,
+    uses: [use("read", text, { needsHost })],
+  })),
   {
     name: "comparator",
     kind: "callable",
@@ -1032,10 +1099,20 @@ function pickRest({ n, ...rest }) { return rest; }
       later("catch", "await Promise.reject(1).catch(x)"),
       later("finally", "await Promise.resolve(1).finally(x)"),
       later("from-async", "await Array.fromAsync([1, 2], x)"),
-      later("microtask", "await new Promise(done => { queueMicrotask(() => done(x(1, 2, [3]))); })", { needsHost: true }),
+      later("microtask", "await new Promise(done => { queueMicrotask(() => done(x(1, 2, [3]))); })", {
+        needsHost: true,
+      }),
       later("timeout", "await new Promise(done => { setTimeout(() => done(x(1, 2, [3])), 0); })", { needsHost: true }),
-      later("timeout-direct", "await new Promise(done => { setTimeout(x, 0, 1, 2, [3]); setTimeout(done, 1, \"done\"); })", { needsHost: true }),
-      later("next-tick", "await new Promise(done => { process.nextTick(x, 1, 2, [3]); process.nextTick(done, \"done\"); })", { needsHost: true }),
+      later(
+        "timeout-direct",
+        'await new Promise(done => { setTimeout(x, 0, 1, 2, [3]); setTimeout(done, 1, "done"); })',
+        { needsHost: true },
+      ),
+      later(
+        "next-tick",
+        'await new Promise(done => { process.nextTick(x, 1, 2, [3]); process.nextTick(done, "done"); })',
+        { needsHost: true },
+      ),
     ],
   },
   {
@@ -1060,7 +1137,7 @@ function pickRest({ n, ...rest }) { return rest; }
     deliver: returns,
     results: ["v", "k", "undefined", 'typeof v === "number" ? v + 1 : v', "[v]", '"s"'],
     uses: [
-      use("parse", "JSON.parse('{\"a\":[1,2],\"b\":{\"c\":3}}', x)"),
+      use("parse", 'JSON.parse(\'{"a":[1,2],"b":{"c":3}}\', x)'),
       use("parse-number", 'JSON.parse("1", x)'),
       use("stringify", "JSON.stringify({ a: [1, 2], b: { c: 3 } }, x)"),
       use("stringify-number", "JSON.stringify(1, x)"),
@@ -1072,7 +1149,14 @@ function pickRest({ n, ...rest }) { return rest; }
     key: "",
     parameters: "found, ...rest",
     deliver: returns,
-    results: ['"[" + found + "]"', "5", "undefined", "{ toString() { state.n++; return \"T\"; } }", "rest.length", "null"],
+    results: [
+      '"[" + found + "]"',
+      "5",
+      "undefined",
+      '{ toString() { state.n++; return "T"; } }',
+      "rest.length",
+      "null",
+    ],
     uses: [
       use("regexp", '"abcb".replace(/b/, x)'),
       use("regexp-global", '"abcb".replace(/b/g, x)'),
@@ -1114,40 +1198,71 @@ function setFrom(list, source) { list.set(source); return [...list]; }
 function boundLength(t) { function f() {} Object.defineProperty(f, "length", { get() { return t.length; } }); return f.bind(null).length; }
 `;
 
-const behaviors: Record<string, { before: string; usesThis?: boolean; needsOther?: boolean; afterFirstRun?: string }> = {
-  "reads-late-let": { before: 'log += lateLet + ";";', afterFirstRun: "let lateLet = 7;" },
-  "reads-late-const-function": { before: 'log += lateFunction() + ";";', afterFirstRun: "const lateFunction = () => 8;" },
-  "reads-late-class": { before: 'log += new LateClass().tag + ";";', afterFirstRun: "class LateClass { tag = 9; }" },
-  "reads-late-var": { before: 'log += typeof lateVar + ";";', afterFirstRun: "var lateVar = 7;" },
-  "reads-late-property": { before: 'log += typeof state.late + ";";', afterFirstRun: "state.late = 7;" },
-  "reads-late-own-property": { before: 'log += typeof this.late + ";";', usesThis: true, afterFirstRun: "if (typeof o === \"object\" || typeof o === \"function\") o.late = 7;" },
-  "stores-early-let": { before: "lateStored = 1;", afterFirstRun: "let lateStored = 2;" },
-  plain: { before: "" },
-  counts: { before: "calls++;" },
-  writes: { before: "state.n++;" },
-  retypes: { before: 'state.n = typeof state.n === "number" ? "text" : 1;' },
-  reshapes: { before: "delete state.n; state.extra = 1;" },
-  reparents: { before: "Object.setPrototypeOf(state, { n: \"inherited\" }); delete state.n;" },
-  "defines-getter": { before: 'Object.defineProperty(state, "n", { get() { return "computed"; }, configurable: true });' },
-  freezes: { before: "Object.freeze(state);" },
-  "writes-own": { before: "this.n = (this.n | 0) + 1;", usesThis: true },
-  "retypes-own": { before: 'this.n = "own";', usesThis: true },
-  leaks: { before: "leaked = this;", usesThis: true },
-  "leaks-arguments": { before: "leakedArguments = arguments.length;", usesThis: true },
-  throws: { before: "throw new Boom(7);" },
-  "throws-text": { before: 'throw "thrown text";' },
-  "throws-second": { before: "if (++calls > 1) throw new Boom(calls);" },
-  "throws-this": { before: "throw this;", usesThis: true },
-  reenters: { before: "if (depth === 0) { depth = 1; reentered = run(other, state); depth = 0; }", needsOther: true },
-  "writes-list": { before: "shared.push(shared.length); shared[0] = \"first\";" },
-  "empties-list": { before: "shared.length = 0;" },
-  "writes-variable": { before: 'variable = typeof variable === "number" ? "changed" : 2;' },
-  captures: { before: "{ const mine = calls++; captured.push(() => mine); }" },
-  "captures-this": { before: "{ const self = this; captured.push(() => self.n); }", usesThis: true },
-};
+const behaviors: Record<string, { before: string; usesThis?: boolean; needsOther?: boolean; afterFirstRun?: string }> =
+  {
+    "reads-late-let": { before: 'log += lateLet + ";";', afterFirstRun: "let lateLet = 7;" },
+    "reads-late-const-function": {
+      before: 'log += lateFunction() + ";";',
+      afterFirstRun: "const lateFunction = () => 8;",
+    },
+    "reads-late-class": { before: 'log += new LateClass().tag + ";";', afterFirstRun: "class LateClass { tag = 9; }" },
+    "reads-late-var": { before: 'log += typeof lateVar + ";";', afterFirstRun: "var lateVar = 7;" },
+    "reads-late-property": { before: 'log += typeof state.late + ";";', afterFirstRun: "state.late = 7;" },
+    "reads-late-own-property": {
+      before: 'log += typeof this.late + ";";',
+      usesThis: true,
+      afterFirstRun: 'if (typeof o === "object" || typeof o === "function") o.late = 7;',
+    },
+    "stores-early-let": { before: "lateStored = 1;", afterFirstRun: "let lateStored = 2;" },
+    plain: { before: "" },
+    counts: { before: "calls++;" },
+    writes: { before: "state.n++;" },
+    retypes: { before: 'state.n = typeof state.n === "number" ? "text" : 1;' },
+    reshapes: { before: "delete state.n; state.extra = 1;" },
+    reparents: { before: 'Object.setPrototypeOf(state, { n: "inherited" }); delete state.n;' },
+    "defines-getter": {
+      before: 'Object.defineProperty(state, "n", { get() { return "computed"; }, configurable: true });',
+    },
+    freezes: { before: "Object.freeze(state);" },
+    "writes-own": { before: "this.n = (this.n | 0) + 1;", usesThis: true },
+    "retypes-own": { before: 'this.n = "own";', usesThis: true },
+    leaks: { before: "leaked = this;", usesThis: true },
+    "leaks-arguments": { before: "leakedArguments = arguments.length;", usesThis: true },
+    throws: { before: "throw new Boom(7);" },
+    "throws-text": { before: 'throw "thrown text";' },
+    "throws-second": { before: "if (++calls > 1) throw new Boom(calls);" },
+    "throws-this": { before: "throw this;", usesThis: true },
+    reenters: { before: "if (depth === 0) { depth = 1; reentered = run(other, state); depth = 0; }", needsOther: true },
+    "writes-list": { before: 'shared.push(shared.length); shared[0] = "first";' },
+    "empties-list": { before: "shared.length = 0;" },
+    "writes-variable": { before: 'variable = typeof variable === "number" ? "changed" : 2;' },
+    captures: { before: "{ const mine = calls++; captured.push(() => mine); }" },
+    "captures-this": { before: "{ const self = this; captured.push(() => self.n); }", usesThis: true },
+  };
 
-const escapes = ["never", "before", "after", "inside-before", "closure-before", "thrown-before", "callee-before", "deep-before"] as const;
-const mixes = ["alone", "laundered", "beside-unknown", "beside-other", "beside-primitive", "beside-five-escaped", "late-object", "local", "deep-use", "late-deep-object", "late-deep-after-undefined"] as const;
+const escapes = [
+  "never",
+  "before",
+  "after",
+  "inside-before",
+  "closure-before",
+  "thrown-before",
+  "callee-before",
+  "deep-before",
+] as const;
+const mixes = [
+  "alone",
+  "laundered",
+  "beside-unknown",
+  "beside-other",
+  "beside-primitive",
+  "beside-five-escaped",
+  "late-object",
+  "local",
+  "deep-use",
+  "late-deep-object",
+  "late-deep-after-undefined",
+] as const;
 type Escape = (typeof escapes)[number];
 type Mix = (typeof mixes)[number];
 
@@ -1159,28 +1274,42 @@ const getterOf = (code: Code, body = code.body) => `get ${code.key}() { ${body} 
 
 // The analysis only reaches the statement after following three calls, so every use of the object has already been
 // analyzed.
-const deep = (statement: string) => `function third() { ${statement} }\nfunction second() { third(); }\nfunction first() { second(); }\nfirst();`;
+const deep = (statement: string) =>
+  `function third() { ${statement} }\nfunction second() { third(); }\nfunction first() { second(); }\nfirst();`;
 const byCallback = (statement: string) => `[0].forEach(() => { ${statement} });`;
 
 const methodHolders: Record<string, Holder> = {
   "added-deep": (c, e) => `const o = { n: 0 };\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
   "added-by-callback": (c, e) => `const o = { n: 0 };\n${e}\n${byCallback(`${c.member("o")} = ${functionOf(c)};`)}`,
-  "added-deep-to-class": (c, e) => `class C { n = 0; }\nconst o = new C();\n${e}\n${deep(`${c.member("C.prototype")} = ${functionOf(c)};`)}`,
-  "added-deep-to-prototype": (c, e) => `const p = {};\nconst o = Object.create(p);\no.n = 0;\n${e}\n${deep(`${c.member("p")} = ${functionOf(c)};`)}`,
-  "replaced-deep": (c, e) => `const o = { n: 0, ${methodOf(c, c.decoyBody)} };\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
-  "replaced-deep-on-class": (c, e) => `class C { n = 0; ${methodOf(c, c.decoyBody)} }\nconst o = new C();\n${e}\n${deep(`${c.member("C.prototype")} = ${functionOf(c)};`)}`,
-  "prototype-changed-deep": (c, e) => `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\n${deep("Object.setPrototypeOf(o, p);")}`,
-  "prototype-changed-by-callback": (c, e) => `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\n${byCallback("Object.setPrototypeOf(o, p);")}`,
-  "defined-deep": (c, e) => `const o = { n: 0 };\n${e}\n${deep(`Object.defineProperty(o, ${c.keyExpression}, { value: ${functionOf(c)}, writable: true, configurable: true });`)}`,
+  "added-deep-to-class": (c, e) =>
+    `class C { n = 0; }\nconst o = new C();\n${e}\n${deep(`${c.member("C.prototype")} = ${functionOf(c)};`)}`,
+  "added-deep-to-prototype": (c, e) =>
+    `const p = {};\nconst o = Object.create(p);\no.n = 0;\n${e}\n${deep(`${c.member("p")} = ${functionOf(c)};`)}`,
+  "replaced-deep": (c, e) =>
+    `const o = { n: 0, ${methodOf(c, c.decoyBody)} };\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
+  "replaced-deep-on-class": (c, e) =>
+    `class C { n = 0; ${methodOf(c, c.decoyBody)} }\nconst o = new C();\n${e}\n${deep(`${c.member("C.prototype")} = ${functionOf(c)};`)}`,
+  "prototype-changed-deep": (c, e) =>
+    `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\n${deep("Object.setPrototypeOf(o, p);")}`,
+  "prototype-changed-by-callback": (c, e) =>
+    `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\n${byCallback("Object.setPrototypeOf(o, p);")}`,
+  "defined-deep": (c, e) =>
+    `const o = { n: 0 };\n${e}\n${deep(`Object.defineProperty(o, ${c.keyExpression}, { value: ${functionOf(c)}, writable: true, configurable: true });`)}`,
   "array-added-late": (c, e) => `const o = [1, 2];\no.n = 0;\n${e}\n${c.member("o")} = ${functionOf(c)};`,
   "array-added-deep": (c, e) => `const o = [1, 2];\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
-  "array-prototype-changed-deep": (c, e) => `const p = { __proto__: Array.prototype, ${methodOf(c)} };\nconst o = [1, 2];\no.n = 0;\n${e}\n${deep("Object.setPrototypeOf(o, p);")}`,
-  "promise-added-deep": (c, e) => `const o = Promise.resolve(1);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
-  "map-added-deep": (c, e) => `const o = new Map([[1, 2]]);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
-  "date-added-deep": (c, e) => `const o = new Date(5);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
+  "array-prototype-changed-deep": (c, e) =>
+    `const p = { __proto__: Array.prototype, ${methodOf(c)} };\nconst o = [1, 2];\no.n = 0;\n${e}\n${deep("Object.setPrototypeOf(o, p);")}`,
+  "promise-added-deep": (c, e) =>
+    `const o = Promise.resolve(1);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
+  "map-added-deep": (c, e) =>
+    `const o = new Map([[1, 2]]);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
+  "date-added-deep": (c, e) =>
+    `const o = new Date(5);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
   "regexp-added-deep": (c, e) => `const o = /b/;\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
-  "wrapper-added-deep": (c, e) => `const o = Object(5);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
-  "generator-added-deep": (c, e) => `const o = (function* () { yield 1; yield 2; })();\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
+  "wrapper-added-deep": (c, e) =>
+    `const o = Object(5);\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
+  "generator-added-deep": (c, e) =>
+    `const o = (function* () { yield 1; yield 2; })();\no.n = 0;\n${e}\n${deep(`${c.member("o")} = ${functionOf(c)};`)}`,
   own: (c, e) => `const o = { n: 0, ${methodOf(c)} };\n${e}`,
   "own-function": (c, e) => `const o = { n: 0, ${c.key}: ${functionOf(c)} };\n${e}`,
   "class-method": (c, e) => `class C { n = 0; ${methodOf(c)} }\nconst o = new C();\n${e}`,
@@ -1190,72 +1319,101 @@ const methodHolders: Record<string, Holder> = {
   "prototype-object": (c, e) => `const p = { ${methodOf(c)} };\nconst o = Object.create(p);\no.n = 0;\n${e}`,
   "prototype-literal": (c, e) => `const p = { ${methodOf(c)} };\nconst o = { __proto__: p, n: 0 };\n${e}`,
   "two-levels": (c, e) => `const p = { ${methodOf(c)} };\nconst o = Object.create(Object.create(p));\no.n = 0;\n${e}`,
-  "constructor-function": (c, e) => `function F() { this.n = 0; }\n${c.member("F.prototype")} = ${functionOf(c)};\nconst o = new F();\n${e}`,
-  "constructor-prototype-replaced": (c, e) => `function F() { this.n = 0; }\nF.prototype = { ${methodOf(c)} };\nconst o = new F();\n${e}`,
+  "constructor-function": (c, e) =>
+    `function F() { this.n = 0; }\n${c.member("F.prototype")} = ${functionOf(c)};\nconst o = new F();\n${e}`,
+  "constructor-prototype-replaced": (c, e) =>
+    `function F() { this.n = 0; }\nF.prototype = { ${methodOf(c)} };\nconst o = new F();\n${e}`,
   "added-late": (c, e) => `const o = { n: 0 };\n${e}\n${c.member("o")} = ${functionOf(c)};`,
-  "added-late-to-instance": (c, e) => `class C { n = 0; }\nconst o = new C();\n${e}\n${c.member("o")} = ${functionOf(c)};`,
-  "added-late-to-prototype": (c, e) => `const p = {};\nconst o = Object.create(p);\no.n = 0;\n${e}\n${c.member("p")} = ${functionOf(c)};`,
-  "added-late-to-class": (c, e) => `class C { n = 0; }\nconst o = new C();\n${e}\n${c.member("C.prototype")} = ${functionOf(c)};`,
-  "replaced-late": (c, e) => `const o = { n: 0, ${methodOf(c, c.decoyBody)} };\n${e}\n${c.member("o")} = ${functionOf(c)};`,
-  "replaced-late-on-class": (c, e) => `class C { n = 0; ${methodOf(c, c.decoyBody)} }\nconst o = new C();\n${e}\n${c.member("C.prototype")} = ${functionOf(c)};`,
-  "shadowed-late": (c, e) => `class C { n = 0; ${methodOf(c, c.decoyBody)} }\nconst o = new C();\n${e}\n${c.member("o")} = ${functionOf(c)};`,
-  "prototype-changed-late": (c, e) => `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\nObject.setPrototypeOf(o, p);`,
+  "added-late-to-instance": (c, e) =>
+    `class C { n = 0; }\nconst o = new C();\n${e}\n${c.member("o")} = ${functionOf(c)};`,
+  "added-late-to-prototype": (c, e) =>
+    `const p = {};\nconst o = Object.create(p);\no.n = 0;\n${e}\n${c.member("p")} = ${functionOf(c)};`,
+  "added-late-to-class": (c, e) =>
+    `class C { n = 0; }\nconst o = new C();\n${e}\n${c.member("C.prototype")} = ${functionOf(c)};`,
+  "replaced-late": (c, e) =>
+    `const o = { n: 0, ${methodOf(c, c.decoyBody)} };\n${e}\n${c.member("o")} = ${functionOf(c)};`,
+  "replaced-late-on-class": (c, e) =>
+    `class C { n = 0; ${methodOf(c, c.decoyBody)} }\nconst o = new C();\n${e}\n${c.member("C.prototype")} = ${functionOf(c)};`,
+  "shadowed-late": (c, e) =>
+    `class C { n = 0; ${methodOf(c, c.decoyBody)} }\nconst o = new C();\n${e}\n${c.member("o")} = ${functionOf(c)};`,
+  "prototype-changed-late": (c, e) =>
+    `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\nObject.setPrototypeOf(o, p);`,
   "prototype-stored-late": (c, e) => `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\no.__proto__ = p;`,
-  "prototype-reflected-late": (c, e) => `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\nReflect.setPrototypeOf(o, p);`,
-  "grandparent-changed-late": (c, e) => `const g = { ${methodOf(c)} };\nconst p = {};\nconst o = Object.create(p);\no.n = 0;\n${e}\nObject.setPrototypeOf(p, g);`,
+  "prototype-reflected-late": (c, e) =>
+    `const p = { ${methodOf(c)} };\nconst o = { n: 0 };\n${e}\nReflect.setPrototypeOf(o, p);`,
+  "grandparent-changed-late": (c, e) =>
+    `const g = { ${methodOf(c)} };\nconst p = {};\nconst o = Object.create(p);\no.n = 0;\n${e}\nObject.setPrototypeOf(p, g);`,
   getter: (c, e) => `const o = { n: 0, get ${c.key}() { return ${functionOf(c)}; } };\n${e}`,
   "class-getter": (c, e) => `class C { n = 0; get ${c.key}() { return ${functionOf(c)}; } }\nconst o = new C();\n${e}`,
-  "getter-defined-late": (c, e) => `const o = { n: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, { get() { return ${functionOf(c)}; }, configurable: true });`,
+  "getter-defined-late": (c, e) =>
+    `const o = { n: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, { get() { return ${functionOf(c)}; }, configurable: true });`,
   bound: (c, e) => `const target = { n: 0 };\nconst o = { n: 0, ${c.key}: ${functionOf(c)}.bind(target) };\n${e}`,
-  "bound-late": (c, e) => `const target = { n: 0 };\nconst o = { n: 0 };\n${e}\n${c.member("o")} = ${functionOf(c)}.bind(target);`,
+  "bound-late": (c, e) =>
+    `const target = { n: 0 };\nconst o = { n: 0 };\n${e}\n${c.member("o")} = ${functionOf(c)}.bind(target);`,
   "proxy-forwarding": (c, e) => `const target = { n: 0, ${methodOf(c)} };\nconst o = new Proxy(target, {});\n${e}`,
   "proxy-get-trap": (c, e) =>
     `const o = new Proxy({ n: 0 }, { get(t, k, r) { return k === ${c.keyExpression} ? ${functionOf(c)} : Reflect.get(t, k, r); } });\n${e}`,
   "proxy-as-prototype": (c, e) => `const o = Object.create(new Proxy({ ${methodOf(c)} }, {}));\no.n = 0;\n${e}`,
   "proxy-method": (c, e) => `const o = { n: 0, ${c.key}: new Proxy(${functionOf(c)}, {}) };\n${e}`,
-  defined: (c, e) => `const o = { n: 0 };\nObject.defineProperty(o, ${c.keyExpression}, { value: ${functionOf(c)}, writable: true, configurable: true });\n${e}`,
-  "defined-late": (c, e) => `const o = { n: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, { value: ${functionOf(c)}, writable: true, configurable: true });`,
-  "defined-properties-late": (c, e) => `const o = { n: 0 };\n${e}\nObject.defineProperties(o, { ${c.key}: { value: ${functionOf(c)}, writable: true, configurable: true } });`,
+  defined: (c, e) =>
+    `const o = { n: 0 };\nObject.defineProperty(o, ${c.keyExpression}, { value: ${functionOf(c)}, writable: true, configurable: true });\n${e}`,
+  "defined-late": (c, e) =>
+    `const o = { n: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, { value: ${functionOf(c)}, writable: true, configurable: true });`,
+  "defined-properties-late": (c, e) =>
+    `const o = { n: 0 };\n${e}\nObject.defineProperties(o, { ${c.key}: { value: ${functionOf(c)}, writable: true, configurable: true } });`,
   assigned: (c, e) => `const o = Object.assign({ n: 0 }, { ${methodOf(c)} });\n${e}`,
   "assigned-late": (c, e) => `const o = { n: 0 };\n${e}\nObject.assign(o, { ${methodOf(c)} });`,
   "reflect-set-late": (c, e) => `const o = { n: 0 };\n${e}\nReflect.set(o, ${c.keyExpression}, ${functionOf(c)});`,
-  "computed-key-late": (c, e) => `const keys = [${c.keyExpression}];\nconst o = { n: 0 };\n${e}\no[keys[keys.length - 1]] = ${functionOf(c)};`,
-  "stored-through-alias": (c, e) => `const o = { n: 0 };\n${e}\nconst alias = new SuppressedError(o, 0).error;\n${c.member("alias")} = ${functionOf(c)};`,
-  "stored-by-helper-late": (c, e) => `function install(t, f) { ${c.member("t")} = f; }\nconst o = { n: 0 };\n${e}\ninstall(o, ${functionOf(c)});\ninstall({}, function () {});`,
+  "computed-key-late": (c, e) =>
+    `const keys = [${c.keyExpression}];\nconst o = { n: 0 };\n${e}\no[keys[keys.length - 1]] = ${functionOf(c)};`,
+  "stored-through-alias": (c, e) =>
+    `const o = { n: 0 };\n${e}\nconst alias = new SuppressedError(o, 0).error;\n${c.member("alias")} = ${functionOf(c)};`,
+  "stored-by-helper-late": (c, e) =>
+    `function install(t, f) { ${c.member("t")} = f; }\nconst o = { n: 0 };\n${e}\ninstall(o, ${functionOf(c)});\ninstall({}, function () {});`,
   "spread-copy": (c, e) => `const o = { n: 0, ...{ ${methodOf(c)} } };\n${e}`,
-  "made-in-function": (c, e) => `function make() { return { n: 0, ${methodOf(c)} }; }\nmake();\nconst o = make();\n${e}`,
+  "made-in-function": (c, e) =>
+    `function make() { return { n: 0, ${methodOf(c)} }; }\nmake();\nconst o = make();\n${e}`,
   "function-object": (c, e) => `function o() {}\no.n = 0;\n${c.member("o")} = ${functionOf(c)};\n${e}`,
   "array-object": (c, e) => `const o = [1, 2];\no.n = 0;\n${c.member("o")} = ${functionOf(c)};\n${e}`,
   "error-object": (c, e) => `const o = new Error("m");\no.n = 0;\n${c.member("o")} = ${functionOf(c)};\n${e}`,
   "array-subclass": (c, e) => `class C extends Array { n = 0; ${methodOf(c)} }\nconst o = new C();\n${e}`,
   "null-prototype": (c, e) => `const o = Object.create(null);\no.n = 0;\n${c.member("o")} = ${functionOf(c)};\n${e}`,
-  "on-object-prototype-late": (c, e) => `const o = { n: 0 };\n${e}\nconst saved = ${c.member("Object.prototype")};\n${c.member("Object.prototype")} = ${functionOf(c)};`,
+  "on-object-prototype-late": (c, e) =>
+    `const o = { n: 0 };\n${e}\nconst saved = ${c.member("Object.prototype")};\n${c.member("Object.prototype")} = ${functionOf(c)};`,
 };
 
 const getterHolders: Record<string, Holder> = {
-  "defined-deep": (c, e) => `const o = { n: 0 };\n${e}\n${deep(`Object.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
-  "defined-by-callback": (c, e) => `const o = { n: 0 };\n${e}\n${byCallback(`Object.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
+  "defined-deep": (c, e) =>
+    `const o = { n: 0 };\n${e}\n${deep(`Object.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
+  "defined-by-callback": (c, e) =>
+    `const o = { n: 0 };\n${e}\n${byCallback(`Object.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
   "defined-deep-on-class": (c, e) =>
     `class C { n = 0; }\nconst o = new C();\n${e}\n${deep(`Object.defineProperty(C.prototype, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
   "replaces-data-deep": (c, e) =>
     `const o = { n: 0, ${c.key}: 0 };\n${e}\n${deep(`Object.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
-  "prototype-changed-deep": (c, e) => `const p = { ${getterOf(c)} };\nconst o = { n: 0 };\n${e}\n${deep("Object.setPrototypeOf(o, p);")}`,
-  "array-defined-deep": (c, e) => `const o = [65];\no.n = 0;\n${e}\n${deep(`Object.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
+  "prototype-changed-deep": (c, e) =>
+    `const p = { ${getterOf(c)} };\nconst o = { n: 0 };\n${e}\n${deep("Object.setPrototypeOf(o, p);")}`,
+  "array-defined-deep": (c, e) =>
+    `const o = [65];\no.n = 0;\n${e}\n${deep(`Object.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`)}`,
   own: (c, e) => `const o = { n: 0, ${getterOf(c)} };\n${e}`,
   "class-getter": (c, e) => `class C { n = 0; ${getterOf(c)} }\nconst o = new C();\n${e}`,
   "inherited-getter": (c, e) => `class B { ${getterOf(c)} }\nclass C extends B { n = 0; }\nconst o = new C();\n${e}`,
   "static-getter": (c, e) => `class C { static n = 0; static ${getterOf(c)} }\nconst o = C;\n${e}`,
   "prototype-getter": (c, e) => `const p = { ${getterOf(c)} };\nconst o = Object.create(p);\no.n = 0;\n${e}`,
-  defined: (c, e) => `const o = { n: 0 };\nObject.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });\n${e}`,
-  "defined-late": (c, e) => `const o = { n: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`,
+  defined: (c, e) =>
+    `const o = { n: 0 };\nObject.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });\n${e}`,
+  "defined-late": (c, e) =>
+    `const o = { n: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`,
   "defined-late-on-prototype": (c, e) =>
     `const p = {};\nconst o = Object.create(p);\no.n = 0;\n${e}\nObject.defineProperty(p, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`,
   "defined-late-on-class": (c, e) =>
     `class C { n = 0; }\nconst o = new C();\n${e}\nObject.defineProperty(C.prototype, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`,
-  "legacy-define-late": (c, e) => `const o = { n: 0 };\n${e}\no.__defineGetter__(${c.keyExpression}, ${functionOf(c)});`,
+  "legacy-define-late": (c, e) =>
+    `const o = { n: 0 };\n${e}\no.__defineGetter__(${c.keyExpression}, ${functionOf(c)});`,
   "replaces-data-late": (c, e) =>
     `const o = { n: 0, ${c.key}: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`,
-  "prototype-changed-late": (c, e) => `const p = { ${getterOf(c)} };\nconst o = { n: 0 };\n${e}\nObject.setPrototypeOf(o, p);`,
+  "prototype-changed-late": (c, e) =>
+    `const p = { ${getterOf(c)} };\nconst o = { n: 0 };\n${e}\nObject.setPrototypeOf(o, p);`,
   "proxy-get-trap": (c, e) =>
     `const o = new Proxy({ n: 0, ${c.key}: 0 }, { get(t, k, r) { if (k === ${c.keyExpression}) { ${c.body} } return Reflect.get(t, k, r); } });\n${e}`,
   "proxy-forwarding": (c, e) => `const o = new Proxy({ n: 0, ${getterOf(c)} }, {});\n${e}`,
@@ -1263,7 +1421,8 @@ const getterHolders: Record<string, Holder> = {
     `const o = { n: 0 };\nObject.defineProperty(o, ${c.keyExpression}, { get: ${functionOf(c)}.bind({ n: 0 }), enumerable: true, configurable: true });\n${e}`,
   "defined-through-alias": (c, e) =>
     `const o = { n: 0 };\n${e}\nObject.defineProperty(new SuppressedError(o, 0).error, ${c.keyExpression}, { get: ${functionOf(c)}, enumerable: true, configurable: true });`,
-  "made-in-function": (c, e) => `function make() { return { n: 0, ${getterOf(c)} }; }\nmake();\nconst o = make();\n${e}`,
+  "made-in-function": (c, e) =>
+    `function make() { return { n: 0, ${getterOf(c)} }; }\nmake();\nconst o = make();\n${e}`,
   "descriptor-from-function": (c, e) =>
     `function describe(get) { return { get, enumerable: true, configurable: true }; }\nconst o = { n: 0 };\n${e}\nObject.defineProperty(o, ${c.keyExpression}, describe(${functionOf(c)}));`,
 };
@@ -1275,13 +1434,16 @@ const callableHolders: Record<string, Holder & { hasNoThis?: boolean }> = {
   bound: (c, e) => `const o = ${functionOf(c)}.bind({ n: 0 });\n${e}`,
   "bound-twice": (c, e) => `const o = ${functionOf(c)}.bind({ n: 0 }).bind(null);\n${e}`,
   proxy: (c, e) => `const o = new Proxy(${functionOf(c)}, {});\n${e}`,
-  "proxy-apply": (c, e) => `const o = new Proxy(function () {}, { apply(t, self, [${c.parameters}]) { ${c.body} } });\n${e}`,
+  "proxy-apply": (c, e) =>
+    `const o = new Proxy(function () {}, { apply(t, self, [${c.parameters}]) { ${c.body} } });\n${e}`,
   method: (c, e) => `const holder = { m(${c.parameters}) { ${c.body} } };\nconst o = holder.m;\n${e}`,
   "static-method": (c, e) => `class C { static m(${c.parameters}) { ${c.body} } }\nconst o = C.m;\n${e}`,
   "made-in-function": (c, e) => `function make() { return ${functionOf(c)}; }\nmake();\nconst o = make();\n${e}`,
-  "from-list": (c, e) => `const list = [function () { ${c.decoyBody} }, ${functionOf(c)}];\nconst o = list[list.length - 1];\n${e}`,
+  "from-list": (c, e) =>
+    `const list = [function () { ${c.decoyBody} }, ${functionOf(c)}];\nconst o = list[list.length - 1];\n${e}`,
   "from-getter": (c, e) => `const holder = { get f() { return ${functionOf(c)}; } };\nconst o = holder.f;\n${e}`,
-  wrapper: (c, e) => `const inner = ${functionOf(c)};\nconst o = function (...list) { return inner.apply(this, list); };\n${e}`,
+  wrapper: (c, e) =>
+    `const inner = ${functionOf(c)};\nconst o = function (...list) { return inner.apply(this, list); };\n${e}`,
 };
 
 function holdersOf(kind: Kind): Record<string, Holder> {
@@ -1300,7 +1462,9 @@ function codeOf(family: Family, before: string, result: string): Code {
     body: `${before} ${family.deliver(result)}`.trim(),
     decoyBody: family.deliver(family.results[0]),
     methodPrefix: { "": "", "*": "*", async: "async ", "async*": "async *" }[family.modifier ?? ""],
-    functionKeyword: { "": "function", "*": "function*", async: "async function", "async*": "async function*" }[family.modifier ?? ""],
+    functionKeyword: { "": "function", "*": "function*", async: "async function", "async*": "async function*" }[
+      family.modifier ?? ""
+    ],
   };
 }
 
@@ -1318,7 +1482,14 @@ const nameOf = (p: Point) => [`${p.family}.${p.use}`, p.holder, p.escape, p.mix,
 function parseName(name: string): Point {
   const [familyAndUse, holder, escape, mix, behavior] = name.replace(/\.js$/, "").split("--");
   const dot = familyAndUse.indexOf(".");
-  return { family: familyAndUse.slice(0, dot), use: familyAndUse.slice(dot + 1), holder, escape: escape as Escape, mix: mix as Mix, behavior };
+  return {
+    family: familyAndUse.slice(0, dot),
+    use: familyAndUse.slice(dot + 1),
+    holder,
+    escape: escape as Escape,
+    mix: mix as Mix,
+    behavior,
+  };
 }
 
 function behaviorNamesOf(family: Family): string[] {
@@ -1370,23 +1541,43 @@ function programOf(point: Point, flavor: Flavor): string | null {
   } else {
     const match = /^(result|alternates)-([0-9]+)$/.exec(point.behavior);
     if (!match || !family.results[+match[2]]) return null;
-    result = match[1] === "result" ? family.results[+match[2]] : `(calls++ % 2 ? ${family.results[+match[2]]} : ${family.results[0]})`;
+    result =
+      match[1] === "result"
+        ? family.results[+match[2]]
+        : `(calls++ % 2 ? ${family.results[+match[2]]} : ${family.results[0]})`;
   }
-  if (point.holder === "on-object-prototype-late" && !["valueOf", "toString", "toJSON", "then", "toLocaleString"].includes(family.name)) return null;
+  if (
+    point.holder === "on-object-prototype-late" &&
+    !["valueOf", "toString", "toJSON", "then", "toLocaleString"].includes(family.name)
+  )
+    return null;
   if (point.holder === "legacy-define-late" && family.key.startsWith("[")) return null;
   if (point.holder === "date-added-deep" && family.name === "toPrimitive") return null;
   if (point.holder === "function-object" && family.name === "hasInstance") return null;
-  if (point.holder === "regexp-added-deep" && family.membersStoredAfter?.some(text => text.startsWith("o.flags"))) return null;
-  if (point.holder === "map-added-deep" && family.membersStoredAfter?.some(text => text.startsWith("o.size"))) return null;
+  if (point.holder === "regexp-added-deep" && family.membersStoredAfter?.some(text => text.startsWith("o.flags")))
+    return null;
+  if (point.holder === "map-added-deep" && family.membersStoredAfter?.some(text => text.startsWith("o.size")))
+    return null;
   if (chosenUse.needsHost && point.mix === "late-deep-after-undefined") return null;
   if (point.holder === "array-defined-deep" && ["length", "0"].includes(family.key)) return null;
-  if (point.holder.startsWith("array-") && family.membersStoredAfter?.some(text => text.startsWith("o.length") || text.startsWith("o[0]"))) return null;
+  if (
+    point.holder.startsWith("array-") &&
+    family.membersStoredAfter?.some(text => text.startsWith("o.length") || text.startsWith("o[0]"))
+  )
+    return null;
   if (point.holder === "static-getter" && ["length", "name"].includes(family.key)) return null;
   if (point.holder === "function-object" && ["apply", "length", "name"].includes(family.key)) return null;
   if (point.holder === "static-method" && ["apply"].includes(family.key)) return null;
-  if (["static-getter", "static-method", "function-object"].includes(point.holder) && family.membersStoredAfter?.some(text => text.startsWith("o.length"))) return null;
-  const throwsOutOfHost = /^(throws|reads-late-let|reads-late-const|reads-late-class|stores-early)/.test(point.behavior);
-  if ((["timeout-direct", "next-tick"].includes(chosenUse.name) || family.name === "handleEvent") && throwsOutOfHost) return null;
+  if (
+    ["static-getter", "static-method", "function-object"].includes(point.holder) &&
+    family.membersStoredAfter?.some(text => text.startsWith("o.length"))
+  )
+    return null;
+  const throwsOutOfHost = /^(throws|reads-late-let|reads-late-const|reads-late-class|stores-early)/.test(
+    point.behavior,
+  );
+  if ((["timeout-direct", "next-tick"].includes(chosenUse.name) || family.name === "handleEvent") && throwsOutOfHost)
+    return null;
 
   const code = codeOf(family, before, result);
   const plain = codeOf(family, "", family.results[0]);
@@ -1407,7 +1598,14 @@ function programOf(point: Point, flavor: Flavor): string | null {
     "late-deep-after-undefined": "o",
   };
   const isLocal = point.mix === "local";
-  if (isLocal && (point.escape === "after" || point.holder === "on-object-prototype-late" || /this/.test(point.behavior) || shared?.needsOther)) return null;
+  if (
+    isLocal &&
+    (point.escape === "after" ||
+      point.holder === "on-object-prototype-late" ||
+      /this/.test(point.behavior) ||
+      shared?.needsOther)
+  )
+    return null;
   const other =
     family.kind === "callable"
       ? `function other(${plain.parameters}) { ${plain.body} }`
@@ -1417,10 +1615,12 @@ function programOf(point: Point, flavor: Flavor): string | null {
   const storedAfter = (family.membersStoredAfter ?? []).join("\n");
 
   const isDeep = ["deep-use", "late-deep-object", "late-deep-after-undefined"].includes(point.mix);
-  const callThrough = (entry: string, argument: string) => (isAsync ? `${print}(await ${entry}(${argument}, state));` : `${print}(${entry}(${argument}, state));`);
+  const callThrough = (entry: string, argument: string) =>
+    isAsync ? `${print}(await ${entry}(${argument}, state));` : `${print}(${entry}(${argument}, state));`;
   const call = (argument: string) => callThrough(isDeep ? "runFirst" : "run", argument);
   const lines: string[] = [];
-  if (point.mix === "late-object" || point.mix === "late-deep-object") lines.push(callThrough("run", family.kind === "callable" ? "other" : "5"));
+  if (point.mix === "late-object" || point.mix === "late-deep-object")
+    lines.push(callThrough("run", family.kind === "callable" ? "other" : "5"));
   if (point.mix === "late-deep-after-undefined") lines.push(callThrough("run", "undefined"));
   lines.push(call(operand[point.mix]));
   if (isLocal) lines.push("churn(40);");
@@ -1432,15 +1632,17 @@ function programOf(point: Point, flavor: Flavor): string | null {
   if (point.escape === "after") lines.push("sink(o);");
   lines.push(call(operand[point.mix]));
   if (point.holder === "on-object-prototype-late") lines.push(`${code.member("Object.prototype")} = saved;`);
-  lines.push(`${print}(show(state.n), show(variable), show(shared), calls, log, show(reentered), show(leakedArguments));`);
+  lines.push(
+    `${print}(show(state.n), show(variable), show(shared), calls, log, show(reentered), show(leakedArguments));`,
+  );
   lines.push(`{ let text = ""; for (const f of captured) text += show(f()) + ","; ${print}(text); }`);
-  lines.push(`if (leaked !== undefined) { ${print}(show(leaked.n)); leaked.n = 41; ${print}(leaked === o, show(leaked.n)); }`);
+  lines.push(
+    `if (leaked !== undefined) { ${print}(show(leaked.n)); leaked.n = 41; ${print}(leaked === o, show(leaked.n)); }`,
+  );
   if (family.kind !== "callable" && !isLocal) lines.push(`${print}(show(readOwn(o)));`);
 
   const holderText = `${holder(code, escapeStatement(point.escape, flavor))}\n${storedAfter}`;
-  const runHead = isLocal
-    ? `function run(ignored, s) {\n${holderText}\nconst x = o;`
-    : `function run(x, s) {`;
+  const runHead = isLocal ? `function run(ignored, s) {\n${holderText}\nconst x = o;` : `function run(x, s) {`;
 
   return `${flavor === "bun" ? `function report(...list) { console.log(${JSON.stringify(nameOf(point))}, ...list); }\n` : ""}let calls = 0, depth = 0, count = 0, log = "", leaked, leakedArguments, reentered, variable = 1;
 const state = { n: 1 };
@@ -1537,7 +1739,9 @@ if (import.meta.main) {
   if (process.argv.includes("--list")) {
     const uses = families.reduce((total, family) => total + family.uses.length, 0);
     console.log(`${families.length} families, ${uses} uses`);
-    console.log(`${Object.keys(methodHolders).length} holders of a method, ${Object.keys(getterHolders).length} of a getter, ${Object.keys(callableHolders).length} callables`);
+    console.log(
+      `${Object.keys(methodHolders).length} holders of a method, ${Object.keys(getterHolders).length} of a getter, ${Object.keys(callableHolders).length} callables`,
+    );
     console.log(`${escapes.length} escapes, ${mixes.length} mixes, ${Object.keys(behaviors).length} shared behaviors`);
   } else if (argumentOf("name")) {
     const text = programOf(parseName(argumentOf("name")!), flavor);

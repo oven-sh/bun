@@ -38,12 +38,12 @@ function write(seed: number): { name: string; text: string } {
   const group = Math.floor(seed / graphsPerVariant);
   const hasRenamedReexports = group >= 8;
   const variant = hasRenamedReexports ? [2, 3, 6, 7, 6, 7][group - 8] : group;
-  const brokenRandom = group >= 12 ? createRandom(seed % graphsPerVariant ^ 0x7f4a7c15) : undefined;
+  const brokenRandom = group >= 12 ? createRandom((seed % graphsPerVariant) ^ 0x7f4a7c15) : undefined;
   let brokenModuleCount = 0;
   const dynamicImportRandom =
     variant & 1 ? createRandom((graphsPerVariant + (seed % graphsPerVariant)) ^ 0x5bd1e995) : undefined;
-  const reexportRandom = variant & 2 ? createRandom(seed % graphsPerVariant ^ 0x2545f491) : undefined;
-  const treeShakingRandom = variant & 4 ? createRandom(seed % graphsPerVariant ^ 0x1b873593) : undefined;
+  const reexportRandom = variant & 2 ? createRandom((seed % graphsPerVariant) ^ 0x2545f491) : undefined;
+  const treeShakingRandom = variant & 4 ? createRandom((seed % graphsPerVariant) ^ 0x1b873593) : undefined;
   let dynamicImportCount = 0;
   let unusedImportCount = 0;
   let lazyCycleCount = 0;

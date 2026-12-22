@@ -33,7 +33,7 @@ function loops() {
       }
     }
   }
-  return made.map((one) => one() + one()).join();
+  return made.map(one => one() + one()).join();
 }
 console.log(leave("return"), leave("throw"), leave("fall"), log.join());
 console.log(loops());

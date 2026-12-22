@@ -3,7 +3,9 @@ let reads = 0;
 let kept;
 let pick = 1;
 function mark(holder, name) {
-  holder[name] = function () { return { has: () => "mine" }; };
+  holder[name] = function () {
+    return { has: () => "mine" };
+  };
 }
 function change() {
   mark(pick ? globalThis : Math, "WeakMap".slice(0, pick * 100));

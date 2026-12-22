@@ -14,7 +14,11 @@ function createLoggingProxy(target, name) {
       traps.push(prefix + "set " + keyText(key));
       const answer = Reflect.set(...arguments);
       const text = keyText(key);
-      if (traps.at(-1) === prefix + "defineProperty " + text && traps.at(-2) === prefix + "getOwnPropertyDescriptor " + text) traps.length -= 2;
+      if (
+        traps.at(-1) === prefix + "defineProperty " + text &&
+        traps.at(-2) === prefix + "getOwnPropertyDescriptor " + text
+      )
+        traps.length -= 2;
       return answer;
     },
   };
@@ -91,7 +95,14 @@ async function attempt(subject, which, body) {
   for (let index = 0; index < 5; index++) await turn();
   const later = traps;
   traps = [];
-  print(subject, which, text + (now.length ? " | " + formatTraps(now) : "") + (later.length ? " | later " + formatTraps(later) : "") + (late.length ? " | " + late.join(", ") : ""));
+  print(
+    subject,
+    which,
+    text +
+      (now.length ? " | " + formatTraps(now) : "") +
+      (later.length ? " | later " + formatTraps(later) : "") +
+      (late.length ? " | " + late.join(", ") : ""),
+  );
 }
 
 const options = () => ({
@@ -150,7 +161,8 @@ function getInvocations(descriptor) {
   if (typeof descriptor.get === "function") invocations.push(["get", receiver => descriptor.get.call(receiver)]);
   if (typeof descriptor.set === "function") invocations.push(["set", receiver => descriptor.set.call(receiver, 1)]);
   if (typeof descriptor.value === "function") {
-    for (const list of Object.keys(lists)) invocations.push([list, receiver => descriptor.value.apply(receiver, lists[list]())]);
+    for (const list of Object.keys(lists))
+      invocations.push([list, receiver => descriptor.value.apply(receiver, lists[list]())]);
   }
   return invocations;
 }
@@ -185,9 +197,16 @@ async function testConstructors() {
     "()": () => [],
     "(options)": () => [options()],
     "(proxied options)": () => [createLoggingProxy(options(), "options")],
-    "(more options)": () => [{ captureRejections: true, objectMode: true, highWaterMark: 1, emitClose: false, autoDestroy: false }],
+    "(more options)": () => [
+      { captureRejections: true, objectMode: true, highWaterMark: 1, emitClose: false, autoDestroy: false },
+    ],
   };
-  for (const [name, constructor] of [["EventEmitter", EventEmitter], ["Stream", stream.Stream], ...Object.entries(classes), ["PassThrough", stream.PassThrough]]) {
+  for (const [name, constructor] of [
+    ["EventEmitter", EventEmitter],
+    ["Stream", stream.Stream],
+    ...Object.entries(classes),
+    ["PassThrough", stream.PassThrough],
+  ]) {
     for (const list of Object.keys(given)) {
       for (const [which, target] of [
         ["Object.create(prototype)", () => Object.create(constructor.prototype)],
@@ -205,7 +224,13 @@ async function testConstructors() {
 }
 
 async function testArguments() {
-  const holders = { stream, Readable: stream.Readable, Writable: stream.Writable, Duplex: stream.Duplex, promises: stream.promises };
+  const holders = {
+    stream,
+    Readable: stream.Readable,
+    Writable: stream.Writable,
+    Duplex: stream.Duplex,
+    promises: stream.promises,
+  };
   for (const holderName of Object.keys(holders)) {
     const holder = holders[holderName];
     for (const key of Reflect.ownKeys(holder)) {
@@ -221,19 +246,27 @@ async function testArguments() {
             const made = make(name);
             states[state](made);
             await turn();
-            await attempt(holderName + "." + text + form, name + " " + state, () => describe(callee.apply(holder, list(createLoggingProxy(made)))));
+            await attempt(holderName + "." + text + form, name + " " + state, () =>
+              describe(callee.apply(holder, list(createLoggingProxy(made)))),
+            );
             made.destroy();
           }
         }
         const forms = {
-          "(proxy, proxy, callback)": (it, another) => [createLoggingProxy(it, "first"), createLoggingProxy(another, "second"), function callback() {}],
+          "(proxy, proxy, callback)": (it, another) => [
+            createLoggingProxy(it, "first"),
+            createLoggingProxy(another, "second"),
+            function callback() {},
+          ],
           "(signal, proxy)": it => [new AbortController().signal, createLoggingProxy(it)],
           "(stream, proxied options)": it => [it, createLoggingProxy({}, "options")],
         };
         for (const form of Object.keys(forms)) {
           const made = make(name);
           const another = make("Transform");
-          await attempt(holderName + "." + text + form, name, () => describe(callee.apply(holder, forms[form](made, another))));
+          await attempt(holderName + "." + text + form, name, () =>
+            describe(callee.apply(holder, forms[form](made, another))),
+          );
           made.destroy();
           another.destroy();
         }

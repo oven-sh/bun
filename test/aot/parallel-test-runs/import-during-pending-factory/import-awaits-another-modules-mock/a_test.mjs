@@ -1,8 +1,12 @@
 import { test, vi } from "bun:test";
 import { slow } from "./helper.mjs";
 let open;
-globalThis.gate = new Promise(resolve => { open = resolve; });
-const began = new Promise(resolve => { globalThis.began = resolve; });
+globalThis.gate = new Promise(resolve => {
+  open = resolve;
+});
+const began = new Promise(resolve => {
+  globalThis.began = resolve;
+});
 test("the mocked file is imported while its factory waits", async () => {
   vi.doMock("./wick.mjs", slow);
   try {

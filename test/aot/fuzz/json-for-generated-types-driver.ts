@@ -1013,8 +1013,7 @@ function make(description: Description, depth: number): string {
         if (item.length < 40)
           return "[" + (item + ",").repeat(pick([65534, 65535, 65536, 262144])) + make(description.of, depth + 1) + "]";
       }
-      let count =
-        depth > 6 || budget < 0 ? 0 : chance(0.9) ? below(5) : pick([0, 5, 17, 70]);
+      let count = depth > 6 || budget < 0 ? 0 : chance(0.9) ? below(5) : pick([0, 5, 17, 70]);
       let text = "[" + space();
       for (let at = 0; at < count; at++) text += (at ? space() + "," + space() : "") + make(description.of, depth + 1);
       return text + space() + "]";
@@ -1308,8 +1307,7 @@ function ask(test: Case, text: string): void {
   pairs++;
   if (trace)
     console.error(
-      "ASK " +
-        JSON.stringify([test.name, how, text.length > 3000 ? text.slice(0, 3000) : text, text.length]),
+      "ASK " + JSON.stringify([test.name, how, text.length > 3000 ? text.slice(0, 3000) : text, text.length]),
     );
   const tree = slowParse(text);
   const deep = deepest > 400;
@@ -1542,10 +1540,7 @@ function changeValue(value: unknown): void {
 async function askLater(test: Case, text: string): Promise<void> {
   if (!test.parseLater) return;
   pairs++;
-  if (trace)
-    console.error(
-      "ASK LATER " + JSON.stringify([test.name, text.length > 3000 ? text.slice(0, 3000) : text]),
-    );
+  if (trace) console.error("ASK LATER " + JSON.stringify([test.name, text.length > 3000 ? text.slice(0, 3000) : text]));
   const tree = slowParse(text);
   if (deepest > 400) return;
   const expected = tree === noJSON ? "SyntaxError" : "a value: " + spellTree(tree);
@@ -1612,9 +1607,7 @@ async function askServer(test: Case, bytes: Uint8Array<ArrayBuffer>): Promise<vo
   if (deepest > 400) return;
   pairs++;
   if (trace)
-    console.error(
-      "ASK SERVER " + JSON.stringify([test.name, Buffer.from(bytes).toString("hex").slice(0, 6000)]),
-    );
+    console.error("ASK SERVER " + JSON.stringify([test.name, Buffer.from(bytes).toString("hex").slice(0, 6000)]));
   const expected = tree === noJSON ? "SyntaxError" : endOf(() => test.readUntyped(plainParse(decoded)));
   let body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array<ArrayBuffer>> = bytes;
   if (chance(0.4) && bytes.length) {
@@ -1661,9 +1654,7 @@ async function askBody(test: Case, text: string): Promise<void> {
   if (chance(0.3)) await askServer(test, bytes);
   pairs++;
   if (trace)
-    console.error(
-      "ASK BYTES " + JSON.stringify([test.name, Buffer.from(bytes).toString("hex").slice(0, 6000)]),
-    );
+    console.error("ASK BYTES " + JSON.stringify([test.name, Buffer.from(bytes).toString("hex").slice(0, 6000)]));
   const decoded = lenientDecoder.decode(bytes);
   const tree = slowParse(decoded);
   if (deepest > 400) return;

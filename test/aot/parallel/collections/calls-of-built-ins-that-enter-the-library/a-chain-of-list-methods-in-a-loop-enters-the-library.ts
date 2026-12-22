@@ -7,7 +7,10 @@ function heaviest(rounds: number) {
   for (let i = 0; i < 40; i++) parcels.push({ weight: i * 3, pieces: i & 3, sent: (i & 1) === 0 });
   let total = 0;
   for (let round = 0; round < rounds; round++)
-    total += parcels.filter(parcel => parcel.sent).map(parcel => parcel.weight * parcel.pieces).reduce((sum, value) => sum + value, round);
+    total += parcels
+      .filter(parcel => parcel.sent)
+      .map(parcel => parcel.weight * parcel.pieces)
+      .reduce((sum, value) => sum + value, round);
   return total;
 }
 console.log(heaviest(50));

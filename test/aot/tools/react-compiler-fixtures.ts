@@ -30,7 +30,8 @@ const onlyTheSourceThrows = new Set([
   "dont-merge-if-dep-is-inner-declaration-of-previous-scope",
   "preserve-memo-deps-conditional-property-chain-less-precise-deps",
 ]);
-const printsPositions = /^(console-readonly|error\.todo-object-expression-[gs]et-syntax|outlining-in-react-memo|react-namespace|use-operator-)/;
+const printsPositions =
+  /^(console-readonly|error\.todo-object-expression-[gs]et-syntax|outlining-in-react-memo|react-namespace|use-operator-)/;
 
 const room = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "react-compiler-fixtures-")));
 function write(path: string, text: string) {
@@ -143,7 +144,8 @@ async function run(cmd: string[], cwd: string) {
 }
 
 const counts = { same: 0, different: 0, "not as without the compiler": 0, "type errors": 0, "neither builds": 0 };
-const resultsOf = (printed: string) => (printed.startsWith("{") ? JSON.stringify(JSON.parse(printed).results) : printed);
+const resultsOf = (printed: string) =>
+  printed.startsWith("{") ? JSON.stringify(JSON.parse(printed).results) : printed;
 async function compare(file: string) {
   const folder = join("fixtures", file.replace(/\.\w+$/, ""));
   const fixture = "fixture" + (extname(file) === ".js" ? ".jsx" : extname(file));
@@ -171,10 +173,17 @@ async function compare(file: string) {
     else if (/^not built:  \w+: TS\d+: /.test(printed.aot)) counts["type errors"]++;
     else if (printed.bundle !== printed.aot) {
       counts.different++;
-      console.log(`${file} (minify: ${minified})\n  bundle: ${printed.bundle.slice(0, 400)}\n  aot:    ${printed.aot.slice(0, 400)}`);
-    } else if (resultsOf(printed.aot) !== resultsOf(printed.uncompiled) && !onlyTheSourceThrows.has(file.replace(/\.\w+$/, ""))) {
+      console.log(
+        `${file} (minify: ${minified})\n  bundle: ${printed.bundle.slice(0, 400)}\n  aot:    ${printed.aot.slice(0, 400)}`,
+      );
+    } else if (
+      resultsOf(printed.aot) !== resultsOf(printed.uncompiled) &&
+      !onlyTheSourceThrows.has(file.replace(/\.\w+$/, ""))
+    ) {
       counts["not as without the compiler"]++;
-      console.log(`${file} (minify: ${minified})\n  compiled:   ${resultsOf(printed.aot).slice(0, 400)}\n  uncompiled: ${resultsOf(printed.uncompiled).slice(0, 400)}`);
+      console.log(
+        `${file} (minify: ${minified})\n  compiled:   ${resultsOf(printed.aot).slice(0, 400)}\n  uncompiled: ${resultsOf(printed.uncompiled).slice(0, 400)}`,
+      );
     } else counts.same++;
   }
 }
@@ -183,7 +192,7 @@ const queue = [...files];
 const jobs = Number(values.jobs) || availableParallelism();
 await Promise.all(
   Array.from({ length: jobs }, async () => {
-    for (let file; (file = queue.shift()); ) await compare(file);
+    for (let file; (file = queue.shift());) await compare(file);
   }),
 );
 rmSync(room, { recursive: true, force: true });

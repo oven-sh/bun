@@ -1,7 +1,15 @@
 // Whichever build of the loop runs.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -19,6 +27,16 @@ function hidden<T>(value: unknown): T {
   return (globalThis as any).handedOn as T;
 }
 const other = hidden<Float64Array | number[]>(new Float64Array([10, 20, 30, 40, 50]));
-function work(xs: Float64Array | number[]): unknown { const made: (() => number)[] = []; for (let i = 0; i < xs.length; i++) made.push(() => xs[i]! + i); return made.map(each => each()).join(" "); }
-const all = hidden<(Float64Array | number[])[]>([[1.5, 2, 3, 4], new Float64Array([1.5, 2, 3, 4]), [], new Float64Array(0), [9]]);
+function work(xs: Float64Array | number[]): unknown {
+  const made: (() => number)[] = [];
+  for (let i = 0; i < xs.length; i++) made.push(() => xs[i]! + i);
+  return made.map(each => each()).join(" ");
+}
+const all = hidden<(Float64Array | number[])[]>([
+  [1.5, 2, 3, 4],
+  new Float64Array([1.5, 2, 3, 4]),
+  [],
+  new Float64Array(0),
+  [9],
+]);
 for (let round = 0; round < 3; round++) console.log(all.map(each => attempt(() => work(each))).join(" | "));

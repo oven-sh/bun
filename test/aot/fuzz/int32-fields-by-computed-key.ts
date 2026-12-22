@@ -15,7 +15,19 @@ const declarations = [
   `interface A {\n  x: int32;\n  y: int32;\n  [depth]: int32;\n}\ninterface B {\n  x: int32;\n  y: int32;\n  [depth]: int32;\n  name: string;\n}\ntype P = A | B;`,
 ] as const;
 
-const keys = [`k`, `k`, `key`, `name`, `Axis.X`, `Axis.Y`, `depth`, `names[at]`, `pickKey()`, `flag ? "x" : "y"`, `(k satisfies "x" | "y")`] as const;
+const keys = [
+  `k`,
+  `k`,
+  `key`,
+  `name`,
+  `Axis.X`,
+  `Axis.Y`,
+  `depth`,
+  `names[at]`,
+  `pickKey()`,
+  `flag ? "x" : "y"`,
+  `(k satisfies "x" | "y")`,
+] as const;
 const receivers = [`p`, `p`, `p`, `q`, `q`, `holder.p`, `list[at]`, `same(p)`, `(flag ? p : q)`] as const;
 
 // What the documentation lists as provably int32 if its operands are.
@@ -107,12 +119,16 @@ const printed = [
 ] as const;
 
 const bodies = [
-  (e: string, f: string) => `let sum: int32 = 0;\nfor (let i: int32 = 0; i < ${e} && i < 40; i++) sum = (sum + i) | 0;\nreturn sum;`,
+  (e: string, f: string) =>
+    `let sum: int32 = 0;\nfor (let i: int32 = 0; i < ${e} && i < 40; i++) sum = (sum + i) | 0;\nreturn sum;`,
   (e: string, f: string) => `let i: int32 = 0;\nwhile (${e} > i && i < 40) i++;\nreturn i;`,
-  (e: string, f: string) => `let text = "";\nfor (let i = ${e}; i < ${f} && text.length < 40; i++) text += i;\nreturn text;`,
-  (e: string, f: string) => `const half = Math.floor(${e} / 2);\nconst least = Math.min(${e}, ${f});\nreturn take(half) + take(least);`,
+  (e: string, f: string) =>
+    `let text = "";\nfor (let i = ${e}; i < ${f} && text.length < 40; i++) text += i;\nreturn text;`,
+  (e: string, f: string) =>
+    `const half = Math.floor(${e} / 2);\nconst least = Math.min(${e}, ${f});\nreturn take(half) + take(least);`,
   (e: string, f: string) => `let held: int32 = ${e};\nheld = Math.max(held, ${f});\nreturn held;`,
-  (e: string, f: string) => `switch (${e} + 1) {\ncase 6:\nreturn "six";\ncase 0:\nreturn "zero";\ndefault:\nreturn "other";\n}`,
+  (e: string, f: string) =>
+    `switch (${e} + 1) {\ncase 6:\nreturn "six";\ncase 0:\nreturn "zero";\ndefault:\nreturn "other";\n}`,
   (e: string, f: string) => `if (${e} > 0 && ${f} > 0) return ${e} % ${f};\nreturn -1;`,
 ] as const;
 
@@ -149,7 +165,9 @@ export function generate(random: Random): string {
   const read = () => `${pick(random, receivers)}[${pick(random, keys)}]`;
   const object = () => {
     const values = isOrdinary ? held.slice(0, 8) : held;
-    const fields = [`x`, `y`, `depth`].map(name => [name, pick(random, values)] as const).filter(([, value]) => value !== undefined);
+    const fields = [`x`, `y`, `depth`]
+      .map(name => [name, pick(random, values)] as const)
+      .filter(([, value]) => value !== undefined);
     return `made(${JSON.stringify(`{${fields.map(([name, value]) => `"${name}":${value}`).join(",")}}`)})`;
   };
   const lines = [

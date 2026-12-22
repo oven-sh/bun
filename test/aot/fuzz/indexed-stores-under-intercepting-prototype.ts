@@ -35,9 +35,11 @@ const places = [`above`, `Plain.prototype`, `Below.prototype`, `List.prototype`]
 const installs = [
   (place: string, index: number) =>
     `Object.defineProperty(${place}, "${index}", {\nset(value) {\nsay("setter ${index} of ${place} " + show(value));\n},\nget() {\nreturn "got ${index}";\n},\nconfigurable: true,\n});`,
-  (place: string, index: number) => `Object.defineProperty(${place}, "${index}", { value: "fixed ${index}", writable: false, configurable: true });`,
+  (place: string, index: number) =>
+    `Object.defineProperty(${place}, "${index}", { value: "fixed ${index}", writable: false, configurable: true });`,
   (place: string, index: number) => `${place}[${index}] = "inherited ${index}";`,
-  (place: string, index: number) => `Object.defineProperty(${place}, "${index}", { get: () => "only a getter", configurable: true });`,
+  (place: string, index: number) =>
+    `Object.defineProperty(${place}, "${index}", { get: () => "only a getter", configurable: true });`,
 ] as const;
 
 const proxied = [`above`, `Plain.prototype`, `List.prototype`] as const;
@@ -49,15 +51,20 @@ const acts = [
   (index: number) => `for (const target of made) say(attempt(() => show(target[${index}])));`,
   (index: number) => `for (const target of made) say(attempt(() => ${index} in target));`,
   (index: number) => `for (const target of made) if (Array.isArray(target)) say(attempt(() => target.push("p")));`,
-  (index: number) => `for (const target of made) if (Array.isArray(target)) say(attempt(() => target.fill("f", 0, ${index}).length));`,
+  (index: number) =>
+    `for (const target of made) if (Array.isArray(target)) say(attempt(() => target.fill("f", 0, ${index}).length));`,
   (index: number) => `for (const target of made) if (Array.isArray(target)) say(attempt(() => show([...target])));`,
-  (index: number) => `for (const target of made) if (Array.isArray(target)) say(attempt(() => show(target.concat([${index}]))));`,
-  (index: number) => `for (const target of made) if (Array.isArray(target)) say(attempt(() => ((target.length = ${index}), target.length)));`,
+  (index: number) =>
+    `for (const target of made) if (Array.isArray(target)) say(attempt(() => show(target.concat([${index}]))));`,
+  (index: number) =>
+    `for (const target of made) if (Array.isArray(target)) say(attempt(() => ((target.length = ${index}), target.length)));`,
   (index: number) => `for (const target of made) say(attempt(() => Object.keys(target).join()));`,
   (index: number) => `for (const target of made) say(attempt(() => delete target[${index}]));`,
   (index: number) => `for (const target of made) say(attempt(() => Reflect.set(target, ${index}, "r")));`,
-  (index: number) => `for (const target of made) say(attempt(() => (Object.defineProperty(target, ${index}, { value: "d", writable: true, configurable: true, enumerable: true }), show(target[${index}]))));`,
-  (index: number) => `for (const target of made) {\nlet keys = "";\nfor (const key in target) keys += key + ",";\nsay(keys);\n}`,
+  (index: number) =>
+    `for (const target of made) say(attempt(() => (Object.defineProperty(target, ${index}, { value: "d", writable: true, configurable: true, enumerable: true }), show(target[${index}]))));`,
+  (index: number) =>
+    `for (const target of made) {\nlet keys = "";\nfor (const key in target) keys += key + ",";\nsay(keys);\n}`,
 ] as const;
 
 function pick<T>(random: Random, list: readonly T[]): T {
@@ -99,9 +106,16 @@ export function generate(random: Random): string {
       lines.push(
         `for (let count = 0; count < ${pick(random, [3, 50, 400])}; count++) {\nclass Many {\nconstructor() {\nthis[0] = count;\n}\n}\nif (count % ${pick(random, [1, 2, 7])} === 0) Object.setPrototypeOf(Many.prototype, intercept("many"));\nconst one = attempt(() => new Many());\nif (count < 2) made.push(one);\nout.length = Math.min(out.length, 4000);\n}`,
       );
-    else if (way === 18) lines.push(`for (let round = 0; round < 300; round++) for (const make of makers) attempt(() => store(make(), round % 5, round));\nout.length = Math.min(out.length, 4000);`);
+    else if (way === 18)
+      lines.push(
+        `for (let round = 0; round < 300; round++) for (const make of makers) attempt(() => store(make(), round % 5, round));\nout.length = Math.min(out.length, 4000);`,
+      );
     else lines.push(`while (undo.length) attempt(() => undo.pop()());`);
   }
-  lines.push(`while (undo.length) attempt(() => undo.pop()());`, `console.log(out.join("\\n"));`, `console.log(out.length, made.length);`);
+  lines.push(
+    `while (undo.length) attempt(() => undo.pop()());`,
+    `console.log(out.join("\\n"));`,
+    `console.log(out.length, made.length);`,
+  );
   return lines.join("\n") + "\n";
 }

@@ -6,8 +6,19 @@ const kinds = {
   direct: () => new EventEmitter(),
   heir: () => new (class extends EventEmitter {})(),
   readable: () => new Readable({ read() {} }),
-  transform: () => new Transform({ transform(c, _, done) { done(null, c); } }),
-  duplex: () => new Duplex({ read() {}, write(c, _, done) { done(); } }),
+  transform: () =>
+    new Transform({
+      transform(c, _, done) {
+        done(null, c);
+      },
+    }),
+  duplex: () =>
+    new Duplex({
+      read() {},
+      write(c, _, done) {
+        done();
+      },
+    }),
   gzip: () => createGzip(),
   called: () => {
     const o = {};
@@ -55,8 +66,23 @@ const kinds = {
   },
   "a getter in between": () => {
     let asked = 0;
-    const above = Object.create(EventEmitter.prototype, { __proto__: { get() { asked++; return { _events: this._events }; }, configurable: true, enumerable: true } });
-    Object.defineProperty(above, "__proto__", { get() { asked++; return { _events: this._events }; }, configurable: true });
+    const above = Object.create(EventEmitter.prototype, {
+      __proto__: {
+        get() {
+          asked++;
+          return { _events: this._events };
+        },
+        configurable: true,
+        enumerable: true,
+      },
+    });
+    Object.defineProperty(above, "__proto__", {
+      get() {
+        asked++;
+        return { _events: this._events };
+      },
+      configurable: true,
+    });
     const o = Object.create(above);
     o._events = { __proto__: null, kept() {} };
     EventEmitter.call(o);
@@ -71,7 +97,12 @@ for (const [name, make] of Object.entries(kinds)) {
     console.log(name, o);
     continue;
   }
-  const names = o._events ? Reflect.ownKeys(o._events).filter(k => o._events[k] !== undefined).map(String).join() : "none";
+  const names = o._events
+    ? Reflect.ownKeys(o._events)
+        .filter(k => o._events[k] !== undefined)
+        .map(String)
+        .join()
+    : "none";
   console.log(name, "|", names, "|", o._eventsCount, "|", o.asked ?? "");
   if (typeof o.on === "function") {
     o.on("x", () => console.log("  x of " + name));

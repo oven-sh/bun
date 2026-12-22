@@ -53,7 +53,12 @@ function moved(turns: number, at: number, how: number): string {
     if (k === at) {
       if (how === 0) seen += Object.keys(Moved).join();
       else if (how === 1) delete Moved.count;
-      else if (how === 2) Object.defineProperty(Moved, "count", { get: () => 100, set: value => void (seen += "set" + value), configurable: true });
+      else if (how === 2)
+        Object.defineProperty(Moved, "count", {
+          get: () => 100,
+          set: value => void (seen += "set" + value),
+          configurable: true,
+        });
       else if (how === 3) Moved.count = "text";
       else if (how === 4) (Moved as any).other = 1;
       else if (how === 5) Moved.add = (by: number) => -by;
@@ -80,5 +85,6 @@ for (let round = 0; round < 3; round++) {
 }
 for (let how = 0; how < 7; how++) {
   console.log(moved(5, 2, how), how === 2 ? "" : String(Moved.count));
-  if (how === 2) Object.defineProperty(Moved, "count", { value: 3, writable: true, configurable: true, enumerable: true });
+  if (how === 2)
+    Object.defineProperty(Moved, "count", { value: 3, writable: true, configurable: true, enumerable: true });
 }

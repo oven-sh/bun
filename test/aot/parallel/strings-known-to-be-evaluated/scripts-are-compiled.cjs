@@ -8,13 +8,17 @@ function load() {
   evaluate(
     "var total = 0, step = 2; function add(count) { for (var index = 0; index < count; index++) total += step; return total; } " +
       "const own = [typeof print, typeof require, this === globalThis, typeof arguments]; function readOwn() { return own.join(); } " +
-      "for (var last = 0; last < 3; ) var last = last + 1; if (total === 0) { var found = typeof add; }"
+      "for (var last = 0; last < 3; ) var last = last + 1; if (total === 0) { var found = typeof add; }",
   );
 }
 load();
 console.log(add(10), total, last, found, readOwn(), typeof own);
 console.log((0, eval)("var product = add(1) * 2; product + 1"), product);
-console.log(JSON.stringify(Object.getOwnPropertyDescriptor(globalThis, "product")), delete globalThis.product, typeof product);
+console.log(
+  JSON.stringify(Object.getOwnPropertyDescriptor(globalThis, "product")),
+  delete globalThis.product,
+  typeof product,
+);
 total = 100;
 console.log(add(1), globalThis.total, Object.keys(globalThis).includes("readOwn"));
 globalThis.step = 5;

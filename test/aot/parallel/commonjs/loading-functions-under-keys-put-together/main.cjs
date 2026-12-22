@@ -19,7 +19,9 @@ tell("kept first", () => {
   return typeof load.call(module, "node:url").fileURLToPath;
 });
 tell("one function", () => module[key] === module.require);
-tell("keys beside it", () => [typeof module[["ex", "ports"].join("")], module[String(Date.now()).replace(/\d+/, "id")] === module.id].join());
+tell("keys beside it", () =>
+  [typeof module[["ex", "ports"].join("")], module[String(Date.now()).replace(/\d+/, "id")] === module.id].join(),
+);
 tell("a file that a require() names too", () => module[key]("./other.cjs").other);
 tell("its type", () => typeof module[key]);
 tell("whether it is there", () => key in module);

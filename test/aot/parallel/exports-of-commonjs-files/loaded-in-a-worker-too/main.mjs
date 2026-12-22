@@ -3,4 +3,7 @@
 import { Worker } from "node:worker_threads";
 import "./start.cjs";
 const worker = new Worker(new URL("./worker.cjs", import.meta.url));
-worker.on("message", text => { console.log(text); worker.terminate(); });
+worker.on("message", text => {
+  console.log(text);
+  worker.terminate();
+});

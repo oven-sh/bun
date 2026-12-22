@@ -1,2 +1,2 @@
-import { read } from './app';
-read('x');
+import { read } from "./app";
+read("x");

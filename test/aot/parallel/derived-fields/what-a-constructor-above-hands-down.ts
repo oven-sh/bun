@@ -50,35 +50,50 @@ const look = () => {
 const kinds = [
   class extends Plain {
     age: number;
-    constructor(readonly name: string, age: number) {
+    constructor(
+      readonly name: string,
+      age: number,
+    ) {
       super();
       this.age = age;
     }
   },
   class extends Watched {
     age: number;
-    constructor(readonly name: string, age: number) {
+    constructor(
+      readonly name: string,
+      age: number,
+    ) {
       super();
       this.age = age;
     }
   },
   class extends Other {
     age: number;
-    constructor(readonly name: string, age: number) {
+    constructor(
+      readonly name: string,
+      age: number,
+    ) {
       super();
       this.age = age;
     }
   },
   class extends Frozen {
     age: number;
-    constructor(readonly name: string, age: number) {
+    constructor(
+      readonly name: string,
+      age: number,
+    ) {
       super();
       this.age = age;
     }
   },
   class extends Fixed {
     age: number;
-    constructor(readonly name: string, age: number) {
+    constructor(
+      readonly name: string,
+      age: number,
+    ) {
       super();
       this.age = age;
     }
@@ -87,7 +102,10 @@ const kinds = [
     age: number;
     sum: number;
     late: number;
-    constructor(readonly name: string, age: number) {
+    constructor(
+      readonly name: string,
+      age: number,
+    ) {
       super();
       this.age = age;
       this.sum = age + look();

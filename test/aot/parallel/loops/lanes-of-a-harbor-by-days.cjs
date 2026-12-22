@@ -14,20 +14,34 @@ function busy(days, how) {
     }
   }
   switch (how) {
-    case "by size": return lanes.sort();
-    case "without the last": return lanes.pop();
-    case "without the first": return lanes.shift();
-    case "in one row": return lanes.flat();
-    case "how many": return lanes.map(row => row.length);
-    case "one more": return lanes.push(lanes[0].slice());
-    case "two for one": return lanes.splice(0, 1, [7], [8]);
-    case "turned round": return lanes.forEach(row => row.reverse());
-    case "and their number": return [...lanes, lanes.length];
-    case "the greatest": return Math.max(...lanes.map(row => Math.max(...row)));
-    case "filled": return lanes.fill([1], 2);
-    case "written": return JSON.stringify(lanes) + lanes.join("|") + lanes.at(-1);
-    case "asked by place": return lanes.keys().next().value + lanes.entries().next().value.length;
-    case "with others": return lanes.concat([[1]], 2).slice(1);
+    case "by size":
+      return lanes.sort();
+    case "without the last":
+      return lanes.pop();
+    case "without the first":
+      return lanes.shift();
+    case "in one row":
+      return lanes.flat();
+    case "how many":
+      return lanes.map(row => row.length);
+    case "one more":
+      return lanes.push(lanes[0].slice());
+    case "two for one":
+      return lanes.splice(0, 1, [7], [8]);
+    case "turned round":
+      return lanes.forEach(row => row.reverse());
+    case "and their number":
+      return [...lanes, lanes.length];
+    case "the greatest":
+      return Math.max(...lanes.map(row => Math.max(...row)));
+    case "filled":
+      return lanes.fill([1], 2);
+    case "written":
+      return JSON.stringify(lanes) + lanes.join("|") + lanes.at(-1);
+    case "asked by place":
+      return lanes.keys().next().value + lanes.entries().next().value.length;
+    case "with others":
+      return lanes.concat([[1]], 2).slice(1);
   }
   return lanes;
 }
@@ -61,18 +75,62 @@ function grows(days, by) {
   }
   return seen;
 }
-const ways = ["by size", "without the last", "without the first", "in one row", "how many", "one more", "two for one", "turned round", "and their number", "the greatest", "filled", "written", "asked by place", "with others", "none"];
+const ways = [
+  "by size",
+  "without the last",
+  "without the first",
+  "in one row",
+  "how many",
+  "one more",
+  "two for one",
+  "turned round",
+  "and their number",
+  "the greatest",
+  "filled",
+  "written",
+  "asked by place",
+  "with others",
+  "none",
+];
 const harbors = [
-  [[1, 2], [3, 4]],
-  [[1, 2, 3], [4, 5, 6], [7, 8, 9]],
-  [[0.5, 1.5], [2.5, 3.5]],
-  [["a", "b"], ["c", "d"]],
+  [
+    [1, 2],
+    [3, 4],
+  ],
+  [
+    [1, 2, 3],
+    [4, 5, 6],
+    [7, 8, 9],
+  ],
+  [
+    [0.5, 1.5],
+    [2.5, 3.5],
+  ],
+  [
+    ["a", "b"],
+    ["c", "d"],
+  ],
   [[1]],
-  [[1, , 3], [4, 5, 6], [7, 8, 9]],
+  [
+    [1, , 3],
+    [4, 5, 6],
+    [7, 8, 9],
+  ],
 ];
 for (let again = 0; again < 45; again++) for (const days of harbors) busy(days, ways[again % ways.length]);
-for (let again = 0; again < 45; again++) for (const days of JSON.parse("[[[1, 2], [3, 4]], [[0.5, 1.5], [2.5, 3.5]], [[5, 6, 7], [8, 9, 1], [2, 3, 4]]]")) harbor.busyOfAny(days), grows(days, "none");
-const tell = value => JSON.stringify(value, (key, held) => (Object.is(held, -0) ? "-0" : typeof held === "number" && !Number.isFinite(held) ? String(held) : typeof held === "bigint" ? held + "n" : held));
+for (let again = 0; again < 45; again++)
+  for (const days of JSON.parse("[[[1, 2], [3, 4]], [[0.5, 1.5], [2.5, 3.5]], [[5, 6, 7], [8, 9, 1], [2, 3, 4]]]"))
+    (harbor.busyOfAny(days), grows(days, "none"));
+const tell = value =>
+  JSON.stringify(value, (key, held) =>
+    Object.is(held, -0)
+      ? "-0"
+      : typeof held === "number" && !Number.isFinite(held)
+        ? String(held)
+        : typeof held === "bigint"
+          ? held + "n"
+          : held,
+  );
 const tried = work => {
   try {
     return tell(work());
@@ -80,23 +138,69 @@ const tried = work => {
     return error.name;
   }
 };
-for (const days of harbors) for (const how of ways) console.log(how, tried(() => busy(days, how)));
-for (const by of ["none", "longer", "shorter", "another", "a word", "bytes"]) console.log(by, tried(() => grows([[1, 2, 3], [4, 5, 6]], by)), tried(() => grows([[0.5, 1.5], [2, 3, 4]], by)));
+for (const days of harbors)
+  for (const how of ways)
+    console.log(
+      how,
+      tried(() => busy(days, how)),
+    );
+for (const by of ["none", "longer", "shorter", "another", "a word", "bytes"])
+  console.log(
+    by,
+    tried(() =>
+      grows(
+        [
+          [1, 2, 3],
+          [4, 5, 6],
+        ],
+        by,
+      ),
+    ),
+    tried(() =>
+      grows(
+        [
+          [0.5, 1.5],
+          [2, 3, 4],
+        ],
+        by,
+      ),
+    ),
+  );
 const others = {
   "no days": () => [],
   "an empty day": () => [[], [1, 2]],
   "bytes": () => [new Uint8Array([1, 2, 3]), [4, 5, 6]],
   "words": () => ["abc", "def"],
   "nothing": () => [null, [1]],
-  "negative zero": () => [[-0, -0], [-0, 0]],
-  "bigs": () => [[1n, 2n], [3n, 4n]],
+  "negative zero": () => [
+    [-0, -0],
+    [-0, 0],
+  ],
+  "bigs": () => [
+    [1n, 2n],
+    [3n, 4n],
+  ],
   "frozen": () => Object.freeze([Object.freeze([1, 2]), Object.freeze([3, 4])]),
   "a day with a length of its own": () => [{ length: 2, 0: 5, 1: 6 }, [7, 8]],
   "an heir": () => [new (class Day extends Array {})(1, 2, 3), [4, 5, 6]],
   "a hole for a day": () => [[1, 2], , [3, 4]],
   "a length that counts itself": () => {
     let asked = 0;
-    return [{ get length() { return asked++ < 5 ? 2 : 0; }, 0: 1, 1: 2 }, [3, 4]];
+    return [
+      {
+        get length() {
+          return asked++ < 5 ? 2 : 0;
+        },
+        0: 1,
+        1: 2,
+      },
+      [3, 4],
+    ];
   },
 };
-for (const [name, make] of Object.entries(others)) console.log(name, tried(() => harbor.busyOfAny(make())), tried(() => grows(make(), "none")));
+for (const [name, make] of Object.entries(others))
+  console.log(
+    name,
+    tried(() => harbor.busyOfAny(make())),
+    tried(() => grows(make(), "none")),
+  );

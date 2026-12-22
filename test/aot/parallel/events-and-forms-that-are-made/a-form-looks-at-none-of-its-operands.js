@@ -1,7 +1,26 @@
 const read = [];
-const watched = new Proxy({}, { get(target, name) { read.push(String(name)); return undefined; }, ownKeys() { read.push("keys"); return []; } });
-const form = new FormData(watched, { toString() { read.push("text"); return "x"; } });
-console.log(`${read.length} ${form.length} ${[...form].length} ${form instanceof FormData} ${Object.keys(form).length}`);
+const watched = new Proxy(
+  {},
+  {
+    get(target, name) {
+      read.push(String(name));
+      return undefined;
+    },
+    ownKeys() {
+      read.push("keys");
+      return [];
+    },
+  },
+);
+const form = new FormData(watched, {
+  toString() {
+    read.push("text");
+    return "x";
+  },
+});
+console.log(
+  `${read.length} ${form.length} ${[...form].length} ${form instanceof FormData} ${Object.keys(form).length}`,
+);
 form.append("a", "b");
 form.append("a", "c");
 form.set("d", new Blob(["e"]), "f.txt");

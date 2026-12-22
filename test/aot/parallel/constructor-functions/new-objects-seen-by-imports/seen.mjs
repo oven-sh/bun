@@ -5,7 +5,7 @@ export function see(value) {
 export function readFirst(extra, value) {
   return value.size?.inner;
 }
-export const keep = (value) => {
+export const keep = value => {
   kept.push(value);
   return Object.keys(value).length;
 };

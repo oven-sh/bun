@@ -2,7 +2,14 @@ import http from "node:http";
 const said = [];
 const server = http.createServer((req, res) => {
   for (const name of ["error", "close"])
-    Object.defineProperty(req._events, name, { configurable: true, enumerable: true, get() { said.push(name + ":" + req.closed); return undefined; } });
+    Object.defineProperty(req._events, name, {
+      configurable: true,
+      enumerable: true,
+      get() {
+        said.push(name + ":" + req.closed);
+        return undefined;
+      },
+    });
   req.on("end", () => res.end("ok"));
   req.resume();
 });

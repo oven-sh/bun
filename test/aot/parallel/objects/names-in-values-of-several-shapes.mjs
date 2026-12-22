@@ -6,9 +6,25 @@ function attempt(f) {
     return error.constructor.name;
   }
 }
-class Leaf { constructor(v) { this.v = v; } }
-class Pair extends Leaf { constructor(v, w) { super(v); this.w = w; } }
-class Other { constructor(z) { this.z = z; } get late() { return this.z + 1; } }
+class Leaf {
+  constructor(v) {
+    this.v = v;
+  }
+}
+class Pair extends Leaf {
+  constructor(v, w) {
+    super(v);
+    this.w = w;
+  }
+}
+class Other {
+  constructor(z) {
+    this.z = z;
+  }
+  get late() {
+    return this.z + 1;
+  }
+}
 function makeAll() {
   return [{ v: 1 }, { w: 2 }, { v: 4, w: 3 }, { z: 1 }, new Leaf(5), new Pair(6, 7), new Other(8)];
 }
@@ -41,19 +57,58 @@ function run(change, at) {
 }
 const changes = [
   () => {},
-  all => { all[0].w = 11; },
-  all => { delete all[2].v; },
-  all => { delete all[4].v; delete all[5].w; },
-  all => { Pair.prototype.late = 50; },
-  all => { delete Pair.prototype.late; },
-  all => { Leaf.prototype.z = 9; },
-  all => { delete Leaf.prototype.z; },
-  all => { Object.setPrototypeOf(all[1], { v: 30 }); },
-  all => { Object.freeze(all[0]); Object.defineProperty(all[3], "v", { get() { return this.z * 100; }, configurable: true }); },
-  all => { all[6] = new Proxy(all[6], { has(target, key) { return key === "w" || key in target; } }); },
-  all => { all[2] = JSON.parse('{"v":70,"late":2}'); },
-  all => { all[1] = undefined; all[3] = null; },
-  all => { all[5] = 7; all[6] = "text"; },
+  all => {
+    all[0].w = 11;
+  },
+  all => {
+    delete all[2].v;
+  },
+  all => {
+    delete all[4].v;
+    delete all[5].w;
+  },
+  all => {
+    Pair.prototype.late = 50;
+  },
+  all => {
+    delete Pair.prototype.late;
+  },
+  all => {
+    Leaf.prototype.z = 9;
+  },
+  all => {
+    delete Leaf.prototype.z;
+  },
+  all => {
+    Object.setPrototypeOf(all[1], { v: 30 });
+  },
+  all => {
+    Object.freeze(all[0]);
+    Object.defineProperty(all[3], "v", {
+      get() {
+        return this.z * 100;
+      },
+      configurable: true,
+    });
+  },
+  all => {
+    all[6] = new Proxy(all[6], {
+      has(target, key) {
+        return key === "w" || key in target;
+      },
+    });
+  },
+  all => {
+    all[2] = JSON.parse('{"v":70,"late":2}');
+  },
+  all => {
+    all[1] = undefined;
+    all[3] = null;
+  },
+  all => {
+    all[5] = 7;
+    all[6] = "text";
+  },
 ];
 for (const change of changes) for (const at of [0, 7, 33, 59]) console.log(run(change, at));
 const tree = { left: { value: 1 }, right: { left: { expression: "abc" }, right: { value: 4 } } };
@@ -66,4 +121,7 @@ for (let i = 0; i < 12; i++) nothing += attempt(() => askNothing(some, i)) + " "
 console.log(nothing);
 tree.right.right.expression = "later";
 console.log(kindOf(tree));
-console.log(attempt(() => kindOf(Object.create(tree))), attempt(() => kindOf(Object.create({ left: { value: 9 }, right: { value: 8 } }))));
+console.log(
+  attempt(() => kindOf(Object.create(tree))),
+  attempt(() => kindOf(Object.create({ left: { value: 9 }, right: { value: 8 } }))),
+);

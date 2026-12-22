@@ -26,8 +26,10 @@ attempt("Temporal.Duration.compare", ["duration.constructor.compare", "= () => '
 );
 
 globalThis.compiled = (await WebAssembly.instantiate(bytes)).module;
-attempt("WebAssembly.Module.exports", ["compiled.constructor.exports", "= () => 'mine'"], () =>
-  WebAssembly.Module.exports(compiled).length,
+attempt(
+  "WebAssembly.Module.exports",
+  ["compiled.constructor.exports", "= () => 'mine'"],
+  () => WebAssembly.Module.exports(compiled).length,
 );
 
 globalThis.signal = new AbortController().signal;

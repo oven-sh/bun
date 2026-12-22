@@ -1,2 +1,4 @@
-function double(x: number) { return x * 2; }
+function double(x: number) {
+  return x * 2;
+}
 export = double;

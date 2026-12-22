@@ -28,6 +28,11 @@ for (let round = 0; round < 3; round++) {
     const thenObject = fillBehindCase([9, 9, 9, 9, 9].slice(), parsed[at]);
     thenObject[2] = { c: round };
     show("then an object", thenObject);
-    show("sorted", fillBehindCase([9, 9, 9, 9, 9].slice(), parsed[at]).concat([1, 5]).sort((a, b) => a - b));
+    show(
+      "sorted",
+      fillBehindCase([9, 9, 9, 9, 9].slice(), parsed[at])
+        .concat([1, 5])
+        .sort((a, b) => a - b),
+    );
   }
 }

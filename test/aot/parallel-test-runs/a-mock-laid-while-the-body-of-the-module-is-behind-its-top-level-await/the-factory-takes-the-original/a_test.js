@@ -1,5 +1,7 @@
 import { test, vi } from "bun:test";
-const begun = new Promise(tell => { globalThis.tellThatBodyHasBegun = tell; });
+const begun = new Promise(tell => {
+  globalThis.tellThatBodyHasBegun = tell;
+});
 const look = real => {
   let last;
   try {
@@ -10,9 +12,15 @@ const look = real => {
   return real.state + " " + last;
 };
 test("t", async () => {
-  const first = import("./slow.mjs").then(held => held.get(), error => error.message);
+  const first = import("./slow.mjs").then(
+    held => held.get(),
+    error => error.message,
+  );
   await begun;
-  vi.doMock("./slow.mjs", async original => { const seen = look(await original()); return { get: () => "mocked over " + seen }; });
+  vi.doMock("./slow.mjs", async original => {
+    const seen = look(await original());
+    return { get: () => "mocked over " + seen };
+  });
   const second = (await import("./slow.mjs")).get();
   console.log("| " + (await first) + " | " + second + " | " + globalThis.bodies);
 });

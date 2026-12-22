@@ -56,7 +56,8 @@ function show(value: unknown): string {
   if (typeof value === "symbol") return "symbol";
   if (typeof value === "function") return "function";
   if (Object.is(value, -0)) return "-0";
-  if (value !== null && typeof value === "object") return Array.isArray(value) ? "array(" + value.length + ")" : "object";
+  if (value !== null && typeof value === "object")
+    return Array.isArray(value) ? "array(" + value.length + ")" : "object";
   return String(value);
 }
 function attempt(read: () => unknown): string {
@@ -78,10 +79,25 @@ function makePair(left: number, right: string, child: Pair | undefined): Pair {
 function makePairTheOtherWayRound(left: number, right: string, child: Pair | undefined): Pair {
   return { child, right, left };
 }
-function makeCell(count: number, tag: string, flag: boolean, inner: Cell | undefined, items: string[], run: () => number): Cell {
+function makeCell(
+  count: number,
+  tag: string,
+  flag: boolean,
+  inner: Cell | undefined,
+  items: string[],
+  run: () => number,
+): Cell {
   return new Cell(count, tag, flag, inner, items, run);
 }
-function setAll(cell: Cell, count: number, tag: string, flag: boolean, inner: Cell | undefined, items: string[], run: () => number) {
+function setAll(
+  cell: Cell,
+  count: number,
+  tag: string,
+  flag: boolean,
+  inner: Cell | undefined,
+  items: string[],
+  run: () => number,
+) {
   cell.count = count;
   cell.tag = tag;
   cell.flag = flag;
@@ -101,7 +117,12 @@ function spreadOf(pair: Pair, left: number): Pair {
   return { ...pair, left };
 }
 function readPair(pair: Pair): string {
-  return [attempt(() => pair.left + 1), attempt(() => pair.right.length), attempt(() => pair.child!.left), attempt(() => pair.child!.right.length)].join(" ");
+  return [
+    attempt(() => pair.left + 1),
+    attempt(() => pair.right.length),
+    attempt(() => pair.child!.left),
+    attempt(() => pair.child!.right.length),
+  ].join(" ");
 }
 function readCell(cell: Cell): string {
   return [
@@ -126,13 +147,46 @@ for (let turn = 0; turn < 60; turn++) {
   setAll(cell, turn + 1, "set", true, inner, ["q", "r"], () => 5);
   copyOver(honestCell(), cell);
   const pair = makePair(turn, "right", makePairTheOtherWayRound(turn, "child", undefined));
-  warm = readCell(cell) + " / " + readPair(spreadOf(pair, 9)) + " / " + describe(new WithInitializers()) + " / " + describe(new (OldStyle as any)(turn, "old", undefined));
+  warm =
+    readCell(cell) +
+    " / " +
+    readPair(spreadOf(pair, 9)) +
+    " / " +
+    describe(new WithInitializers()) +
+    " / " +
+    describe(new (OldStyle as any)(turn, "old", undefined));
 }
 console.log("honest", warm);
 
 const strangers: unknown[] = [
-  undefined, null, true, false, 0, -0, 7, 2.5, NaN, Infinity, 2 ** 31, 2 ** 53, -(2 ** 31) - 1, "text", "", 10n, Symbol.iterator, [1, 2, 3], ["s"], {}, { count: "c", tag: 5 },
-  () => "called", new Map(), honestCell(), makePair(1, "p", undefined), new Date(0), Object.create(null), new Proxy({}, {}),
+  undefined,
+  null,
+  true,
+  false,
+  0,
+  -0,
+  7,
+  2.5,
+  NaN,
+  Infinity,
+  2 ** 31,
+  2 ** 53,
+  -(2 ** 31) - 1,
+  "text",
+  "",
+  10n,
+  Symbol.iterator,
+  [1, 2, 3],
+  ["s"],
+  {},
+  { count: "c", tag: 5 },
+  () => "called",
+  new Map(),
+  honestCell(),
+  makePair(1, "p", undefined),
+  new Date(0),
+  Object.create(null),
+  new Proxy({}, {}),
 ];
 
 for (const stranger of strangers) {
@@ -158,12 +212,20 @@ for (const stranger of strangers) {
     honest[position] = s;
     const pair = makePair(honest[0], honest[1], honest[2]);
     const other = makePairTheOtherWayRound(honest[0], honest[1], honest[2]);
-    lines.push(readPair(pair) + " {" + describe(pair) + "}", readPair(other) + " {" + describe(other) + "}", readPair(spreadOf(pair, s)) + " {" + describe(spreadOf(pair, s)) + "}");
+    lines.push(
+      readPair(pair) + " {" + describe(pair) + "}",
+      readPair(other) + " {" + describe(other) + "}",
+      readPair(spreadOf(pair, s)) + " {" + describe(spreadOf(pair, s)) + "}",
+    );
   }
   lie = stranger;
   lies = true;
   lines.push(describe(new WithInitializers()));
   lies = false;
-  lines.push(describe(new (OldStyle as any)(s, "old", undefined)), describe(new (OldStyle as any)(1, s, undefined)), describe(new (OldStyle as any)(1, "old", s)));
+  lines.push(
+    describe(new (OldStyle as any)(s, "old", undefined)),
+    describe(new (OldStyle as any)(1, s, undefined)),
+    describe(new (OldStyle as any)(1, "old", s)),
+  );
   console.log(show(stranger), lines.join(" | "));
 }

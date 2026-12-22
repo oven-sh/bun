@@ -5,4 +5,9 @@ function take(list, name) {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return Reflect.get(list, name);
 }
-console.log(take([], "map").call([1], count => count + 1).join(), take([], "some").call([1], count => count > 1));
+console.log(
+  take([], "map")
+    .call([1], count => count + 1)
+    .join(),
+  take([], "some").call([1], count => count > 1),
+);

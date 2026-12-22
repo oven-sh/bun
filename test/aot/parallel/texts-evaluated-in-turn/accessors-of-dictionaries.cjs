@@ -1,7 +1,14 @@
 // Accessors of their own of objects that are dictionaries, read and stored at one site by text made at run time: given by defineProperty, defineProperties, __defineGetter__, literals that became dictionaries; without a getter, without a setter; of compiled functions, bound functions, proxies,
 // functions that throw, that delete the property, replace it, make it a value, collect; strict and sloppy stores; dictionaries that are listed and become ordinary; enums, exports, objects with hundreds of names.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-const seen = []; function compiledGetter() { return "compiled " + this.k5; } function compiledSetter(v) { seen.push("compiled " + v); this.stored = v; }
+const seen = [];
+function compiledGetter() {
+  return "compiled " + this.k5;
+}
+function compiledSetter(v) {
+  seen.push("compiled " + v);
+  this.stored = v;
+}
 const program = { collect: full => globalThis.Bun?.gc?.(full), compiledGetter, compiledSetter, seen };
 const text = `
 const lines = [], { collect, seen } = program;

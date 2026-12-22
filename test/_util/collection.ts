@@ -5,7 +5,5 @@
  * @returns An array containing all combinations of elements from the input arrays.
  */
 export function cartesianProduct<T, U>(left: T[], right: U[]): [T, U][] {
-  return left.flatMap(leftItem =>
-    right.map(rightItem => [leftItem, rightItem] as [T, U])
-  );
+  return left.flatMap(leftItem => right.map(rightItem => [leftItem, rightItem] as [T, U]));
 }

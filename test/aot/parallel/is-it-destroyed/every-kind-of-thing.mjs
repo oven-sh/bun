@@ -4,14 +4,35 @@ import stream, { Duplex, PassThrough, Readable, Writable } from "node:stream";
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const kIsDestroyed = Symbol.for("nodejs.stream.destroyed");
-const ask = (title, value) => console.log(title, "|", stream.isDestroyed(value), stream.isReadable(value), stream.isWritable(value), stream.isErrored(value), stream.isDisturbed(value));
+const ask = (title, value) =>
+  console.log(
+    title,
+    "|",
+    stream.isDestroyed(value),
+    stream.isReadable(value),
+    stream.isWritable(value),
+    stream.isErrored(value),
+    stream.isDisturbed(value),
+  );
 
-for (const value of [undefined, null, 0, 5, "", "text", true, Symbol("s"), 10n, {}, [], () => {}, new EventEmitter()]) ask("what is no stream: " + typeof value + " " + String(typeof value === "symbol" ? "symbol" : value), value);
+for (const value of [undefined, null, 0, 5, "", "text", true, Symbol("s"), 10n, {}, [], () => {}, new EventEmitter()])
+  ask("what is no stream: " + typeof value + " " + String(typeof value === "symbol" ? "symbol" : value), value);
 
 const makers = {
   readable: () => new Readable({ read() {} }),
-  writable: () => new Writable({ write(chunk, encoding, done) { done(); } }),
-  duplex: () => new Duplex({ read() {}, write(chunk, encoding, done) { done(); } }),
+  writable: () =>
+    new Writable({
+      write(chunk, encoding, done) {
+        done();
+      },
+    }),
+  duplex: () =>
+    new Duplex({
+      read() {},
+      write(chunk, encoding, done) {
+        done();
+      },
+    }),
   passthrough: () => new PassThrough(),
 };
 for (const kind in makers) {
@@ -57,16 +78,41 @@ const shapes = {
   "a readable state of its own": { _readableState: { destroyed: true } },
   "a writable state of its own": { _writableState: { destroyed: 1 } },
   "both, and the writable one says no": { _writableState: { destroyed: false }, _readableState: { destroyed: true } },
-  "the library's readable state where the writable one belongs": { _writableState: Object.assign(new Readable()._readableState, { destroyed: true }) },
-  "the library's writable state where the readable one belongs": { _readableState: Object.assign(new Writable()._writableState, { destroyed: true }) },
-  "the same, and the state itself says no": { _writableState: Object.defineProperty(Object.assign(new Readable()._readableState, { destroyed: true }), "destroyed", { value: false }) },
-  "the writable state for the readable one, and the state itself says no": { _readableState: Object.defineProperty(Object.assign(new Writable()._writableState, { destroyed: true }), "destroyed", { value: false }) },
-  "its own kind of state in its own place, and the state itself says no": { _readableState: Object.defineProperty(Object.assign(new Readable()._readableState, { destroyed: true }), "destroyed", { value: false }) },
+  "the library's readable state where the writable one belongs": {
+    _writableState: Object.assign(new Readable()._readableState, { destroyed: true }),
+  },
+  "the library's writable state where the readable one belongs": {
+    _readableState: Object.assign(new Writable()._writableState, { destroyed: true }),
+  },
+  "the same, and the state itself says no": {
+    _writableState: Object.defineProperty(
+      Object.assign(new Readable()._readableState, { destroyed: true }),
+      "destroyed",
+      { value: false },
+    ),
+  },
+  "the writable state for the readable one, and the state itself says no": {
+    _readableState: Object.defineProperty(
+      Object.assign(new Writable()._writableState, { destroyed: true }),
+      "destroyed",
+      { value: false },
+    ),
+  },
+  "its own kind of state in its own place, and the state itself says no": {
+    _readableState: Object.defineProperty(
+      Object.assign(new Readable()._readableState, { destroyed: true }),
+      "destroyed",
+      { value: false },
+    ),
+  },
   "states that are no objects": { _readableState: 1, _writableState: "w" },
   "a state that is a function": { _readableState: Object.assign(() => {}, { destroyed: true }) },
 };
 for (const title in shapes) ask(title, shapes[title]);
-ask("a function that passes for a stream", Object.assign(() => {}, { pipe() {}, on() {}, destroyed: true }));
+ask(
+  "a function that passes for a stream",
+  Object.assign(() => {}, { pipe() {}, on() {}, destroyed: true }),
+);
 
 const reads = [];
 const proxy = new Proxy(new Duplex({ read() {}, write() {} }), {

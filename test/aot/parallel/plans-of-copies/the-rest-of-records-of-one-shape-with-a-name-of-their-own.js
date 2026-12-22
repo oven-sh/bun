@@ -24,7 +24,20 @@ for (let from = 0; from < 900; from += 60) {
   sum += unpack(parcels, from, from + 60);
   sum += Object.keys(kept).length + ("id" in kept ? 100 : 0) + kept.mark;
 }
-const odd = [Object.freeze({ id: 1, label: "frozen", mark: 2 }), Object.defineProperty({ id: 2, label: "hidden" }, "mark", { value: 3, enumerable: false }), { id: 3, get label() { return "got"; }, mark: 4 }, Object.assign(Object.create({ inherited: 1 }), { id: 4, label: "heir", mark: 5 }), { id: 5, [Symbol.for("s")]: 6, label: "symbol", mark: 7 }, { 7: "seven", id: 6, label: "index", mark: 8 }];
+const odd = [
+  Object.freeze({ id: 1, label: "frozen", mark: 2 }),
+  Object.defineProperty({ id: 2, label: "hidden" }, "mark", { value: 3, enumerable: false }),
+  {
+    id: 3,
+    get label() {
+      return "got";
+    },
+    mark: 4,
+  },
+  Object.assign(Object.create({ inherited: 1 }), { id: 4, label: "heir", mark: 5 }),
+  { id: 5, [Symbol.for("s")]: 6, label: "symbol", mark: 7 },
+  { 7: "seven", id: 6, label: "index", mark: 8 },
+];
 for (let round = 0; round < 3; round++) {
   for (let i = 0; i < odd.length; i++) {
     const n = unpack(odd, i, i + 1);

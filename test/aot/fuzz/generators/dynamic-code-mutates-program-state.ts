@@ -9,21 +9,34 @@ export const entries: Record<string, { head?: string; run: string }> = {
   "indirect eval": { run: `(0, eval)(text);` },
   "new Function": { run: `new Function(text)();` },
   "the constructor of an arrow function": { run: `(() => {}).constructor(text)();` },
-  "the constructor of an async function": { run: `await Object.getPrototypeOf(async function () {}).constructor(text)();` },
-  "the constructor of a generator function": { run: `Object.getPrototypeOf(function* () {}).constructor(text)().next();` },
+  "the constructor of an async function": {
+    run: `await Object.getPrototypeOf(async function () {}).constructor(text)();`,
+  },
+  "the constructor of a generator function": {
+    run: `Object.getPrototypeOf(function* () {}).constructor(text)().next();`,
+  },
   "vm.runInThisContext": { head: vm, run: `vm.runInThisContext(text);` },
   "vm.Script": { head: vm, run: `new vm.Script(text).runInThisContext();` },
   "vm.compileFunction": { head: vm, run: `vm.compileFunction(text)();` },
-  "vm.runInNewContext with the objects": { head: vm, run: `vm.runInNewContext(text, { K: C, obj, callMe, list, globalThis, Object });` },
+  "vm.runInNewContext with the objects": {
+    head: vm,
+    run: `vm.runInNewContext(text, { K: C, obj, callMe, list, globalThis, Object });`,
+  },
   "vm.runInContext of the global object": { head: vm, run: `vm.runInContext(text, vm.createContext(globalThis));` },
   "vm out of process.getBuiltinModule": { run: `process.getBuiltinModule("node:vm").runInThisContext(text);` },
   "vm under a computed name": { run: `require(["node", "vm"].join(":")).runInThisContext(text);` },
   "require of a written file": { head: file, run: `write(text); require(file);` },
   "import of a written file": { head: file, run: `write(text); await import(file);` },
   "import.meta.require of a written file": { head: file, run: `write(text); import.meta.require(file);` },
-  "createRequire of a written file": { head: `${file} import { createRequire } from "node:module";`, run: `write(text); createRequire(file)(file);` },
+  "createRequire of a written file": {
+    head: `${file} import { createRequire } from "node:module";`,
+    run: `write(text); createRequire(file)(file);`,
+  },
   "Module._load of a written file": { head: `${file} ${moduleOfNode}`, run: `write(text); Module._load(file);` },
-  "Module._extensions of a written file": { head: `${file} ${moduleOfNode}`, run: `write(text); Module._extensions[".js"](new Module(file), file);` },
+  "Module._extensions of a written file": {
+    head: `${file} ${moduleOfNode}`,
+    run: `write(text); Module._extensions[".js"](new Module(file), file);`,
+  },
   "Module.prototype._compile": { head: moduleOfNode, run: `new Module("x")._compile(text, "/tmp/x.js");` },
   "import of a data URL": { run: `await import("data:text/javascript," + encodeURIComponent(text));` },
   "Reflect.construct of Function": { run: `Reflect.construct(Function, [text])();` },
@@ -39,10 +52,14 @@ export const entries: Record<string, { head?: string; run: string }> = {
   "eval as a reaction": { run: `await Promise.resolve(text).then(eval);` },
   "eval as a member": { run: `({ run: eval }).run(text);` },
   "eval out of its descriptor": { run: `Object.getOwnPropertyDescriptor(globalThis, "eval").value(text);` },
-  "Function out of the descriptors of its prototype": { run: `Object.values(Object.getOwnPropertyDescriptors(Function.prototype)).map(d => d.value).find(v => typeof v === "function" && v.name === "Function")(text)();` },
+  "Function out of the descriptors of its prototype": {
+    run: `Object.values(Object.getOwnPropertyDescriptors(Function.prototype)).map(d => d.value).find(v => typeof v === "function" && v.name === "Function")(text)();`,
+  },
   "a made function as a getter": { run: `Object.defineProperty({}, "x", { get: Function(text) }).x;` },
   "a made function as toString": { run: "`${{ toString: Function(text + '; return String()') }}`;" },
-  "a text that the transpiler has read": { run: `(0, eval)(new Bun.Transpiler({ loader: "js" }).transformSync(text));` },
+  "a text that the transpiler has read": {
+    run: `(0, eval)(new Bun.Transpiler({ loader: "js" }).transformSync(text));`,
+  },
 };
 
 export function textOf(entry: string) {

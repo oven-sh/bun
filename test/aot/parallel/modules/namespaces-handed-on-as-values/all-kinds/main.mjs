@@ -28,15 +28,29 @@ const places = {
   own: o => o.own?.(),
   value: o => o.value,
 };
-const holders = [{ adapter: lib }, { adapter: all }, { adapter: a }, { adapter: common }, { adapter: { name: e => "plain " + e.name, count: -1, arrow: () => "pa", alias: () => "al", step: () => 0, list: [] } }];
+const holders = [
+  { adapter: lib },
+  { adapter: all },
+  { adapter: a },
+  { adapter: common },
+  {
+    adapter: { name: e => "plain " + e.name, count: -1, arrow: () => "pa", alias: () => "al", step: () => 0, list: [] },
+  },
+];
 const round = which => {
   for (const key of Object.keys(places)) {
     for (const i of which) {
       let last;
       for (let n = 0; n < 40; n++) {
         let got;
-        try { got = places[key](holders[i].adapter, parsed); } catch (e) { got = e.name; }
-        if (n === 0 || got !== last) { if (n < 3 || n > 37) say(key, i, n, got); }
+        try {
+          got = places[key](holders[i].adapter, parsed);
+        } catch (e) {
+          got = e.name;
+        }
+        if (n === 0 || got !== last) {
+          if (n < 3 || n > 37) say(key, i, n, got);
+        }
         last = got;
       }
     }
@@ -45,20 +59,47 @@ const round = which => {
 round([0]);
 lib.setLate("late now");
 round([0, 1]);
-for (let i = 0; i < 200; i++) if (i % 50 === 49) { lib.setLate(i); say(places.late(lib), places.late(all), places.count(lib)); } else { places.late(lib); lib.step(); }
+for (let i = 0; i < 200; i++)
+  if (i % 50 === 49) {
+    lib.setLate(i);
+    say(places.late(lib), places.late(all), places.count(lib));
+  } else {
+    places.late(lib);
+    lib.step();
+  }
 round([2, 3, 4, 0, 1]);
 common.default.change(7);
 say(places.value(common), common.default.value);
 for (const key of ["name", "arrow"]) {
-  try { holders[0].adapter[key] = 1; say("stored"); } catch (e) { say(e.name); }
-  try { Object.defineProperty(holders[0].adapter, key, { value: 2 }); say("defined"); } catch (e) { say(e.name); }
-  try { delete holders[0].adapter[key]; say("deleted"); } catch (e) { say(e.name); }
+  try {
+    holders[0].adapter[key] = 1;
+    say("stored");
+  } catch (e) {
+    say(e.name);
+  }
+  try {
+    Object.defineProperty(holders[0].adapter, key, { value: 2 });
+    say("defined");
+  } catch (e) {
+    say(e.name);
+  }
+  try {
+    delete holders[0].adapter[key];
+    say("deleted");
+  } catch (e) {
+    say(e.name);
+  }
 }
 say(a.early);
 say(a.b.look("later"));
 const waits = import("./waits.mjs");
 const w = await waits;
-for (let i = 0; i < 50; i++) if (i % 25 === 0) say(w.before(), w.after(), w.state); else { w.before(); w.after(); }
+for (let i = 0; i < 50; i++)
+  if (i % 25 === 0) say(w.before(), w.after(), w.state);
+  else {
+    w.before();
+    w.after();
+  }
 await new Promise(f => setTimeout(f, 5));
 round([0, 1]);
 say(Object.keys(all).join(), Object.keys({ ...lib }).join());

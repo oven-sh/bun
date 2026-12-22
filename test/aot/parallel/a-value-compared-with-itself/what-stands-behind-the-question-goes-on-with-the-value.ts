@@ -34,4 +34,11 @@ for (let i = 0; i < 16; i++) {
 }
 console.log(out.join(" "));
 console.log(kit.both(1, "x"), kit.both(NaN, NaN), kit.both(NaN, {}), kit.both(null, NaN), kit.both(0.5, 0.25));
-console.log(kit.sumOfKnown([1, NaN, "2", 3.5, null, NaN, -0, 10n, 4]), kit.asOperand(NaN), kit.asOperand(1), kit.asOperand("NaN"), kit.asOperand(undefined), kit.asOperand(0.1));
+console.log(
+  kit.sumOfKnown([1, NaN, "2", 3.5, null, NaN, -0, 10n, 4]),
+  kit.asOperand(NaN),
+  kit.asOperand(1),
+  kit.asOperand("NaN"),
+  kit.asOperand(undefined),
+  kit.asOperand(0.1),
+);

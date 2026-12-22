@@ -2,7 +2,16 @@
 const out = [];
 let hash = 0;
 function take(value) {
-  const text = value === undefined ? "u" : Object.is(value, -0) ? "-0" : typeof value === "object" && value ? "o" + Object.keys(value) : typeof value === "function" ? "f" : String(value);
+  const text =
+    value === undefined
+      ? "u"
+      : Object.is(value, -0)
+        ? "-0"
+        : typeof value === "object" && value
+          ? "o" + Object.keys(value)
+          : typeof value === "function"
+            ? "f"
+            : String(value);
   for (let i = 0; i < text.length; i++) hash = (hash * 31 + text.charCodeAt(i)) | 0;
 }
 class Node0 {
@@ -68,23 +77,46 @@ function listed(object) {
   take(Object.entries({ ...object }).length);
 }
 function read(object) {
-  take(object.count); take(object.name); take(object.ratio); take(object.next); take(object.done); take(object.later); take(object.flag); take(object.small); take("ratio" in object); take(Object.hasOwn(object, "name"));
+  take(object.count);
+  take(object.name);
+  take(object.ratio);
+  take(object.next);
+  take(object.done);
+  take(object.later);
+  take(object.flag);
+  take(object.small);
+  take("ratio" in object);
+  take(Object.hasOwn(object, "name"));
 }
 function readOld(object) {
-  take(object.a); take(object.b); take(object.c); take(object.d); take(object.e); take(object.f); take(object.g);
+  take(object.a);
+  take(object.b);
+  take(object.c);
+  take(object.d);
+  take(object.e);
+  take(object.f);
+  take(object.g);
 }
 for (let x = 0; x < 400; x++) {
   for (const Class of [Node0, Node1, Node2, Node3]) {
     const object = new Class();
     read(object);
     if (x & 8 && object.list) object.list();
-    try { object.fill(x); } catch (error) { take(error.name); }
+    try {
+      object.fill(x);
+    } catch (error) {
+      take(error.name);
+    }
     read(object);
     take(object.sum());
     listed(object);
     if (x % 5 === 0) delete object.name;
     if (x % 7 === 0) Object.freeze(object);
-    try { object.fill(x + 1); } catch (error) { take(error.name); }
+    try {
+      object.fill(x + 1);
+    } catch (error) {
+      take(error.name);
+    }
     read(object);
     listed(object);
   }
@@ -98,8 +130,18 @@ for (let x = 0; x < 400; x++) {
     object.lay(x + 1);
     readOld(object);
   }
-  if (x === 300) Object.defineProperty(Old.prototype, "d", { set(value) { take("set" + value); }, get() { return "got"; }, configurable: true });
-  if (x === 350) Object.defineProperty(Node0.prototype, "next", { value: "above", writable: false, configurable: true });
+  if (x === 300)
+    Object.defineProperty(Old.prototype, "d", {
+      set(value) {
+        take("set" + value);
+      },
+      get() {
+        return "got";
+      },
+      configurable: true,
+    });
+  if (x === 350)
+    Object.defineProperty(Node0.prototype, "next", { value: "above", writable: false, configurable: true });
   if (x % 50 === 0) out.push(hash);
 }
 console.log(out.join(), hash);

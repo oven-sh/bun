@@ -1,5 +1,15 @@
 import { App, type Middleware } from "./thin-framework";
-import { ApiError, createTask, findUserByToken, loadTask, loadTaskPage, parseId, type Failure, type NewTask, type User } from "./api-store";
+import {
+  ApiError,
+  createTask,
+  findUserByToken,
+  loadTask,
+  loadTaskPage,
+  parseId,
+  type Failure,
+  type NewTask,
+  type User,
+} from "./api-store";
 
 type Variables = { requestId: string; user: User };
 
@@ -33,13 +43,17 @@ app.use("/", assignRequestId);
 app.use("/", setSecurityHeaders);
 app.use("/api/", authenticate);
 
-app.on("GET", "/health", (c) => c.text("ok"));
+app.on("GET", "/health", c => c.text("ok"));
 
-app.on("GET", "/api/projects/:projectId/tasks/:taskId", (c) => c.json(loadTask(parseId(c.param("projectId")), parseId(c.param("taskId")))));
+app.on("GET", "/api/projects/:projectId/tasks/:taskId", c =>
+  c.json(loadTask(parseId(c.param("projectId")), parseId(c.param("taskId")))),
+);
 
-app.on("GET", "/api/projects/:projectId/tasks", (c) => c.json(loadTaskPage(c.get("user"), parseId(c.param("projectId")), c.query("status"), c.query("limit"))));
+app.on("GET", "/api/projects/:projectId/tasks", c =>
+  c.json(loadTaskPage(c.get("user"), parseId(c.param("projectId")), c.query("status"), c.query("limit"))),
+);
 
-app.on("POST", "/api/projects/:projectId/tasks", async (c) => {
+app.on("POST", "/api/projects/:projectId/tasks", async c => {
   let task: NewTask;
   try {
     task = (await c.request.json()) as NewTask;
@@ -49,7 +63,7 @@ app.on("POST", "/api/projects/:projectId/tasks", async (c) => {
   c.json(createTask(c.get("user"), parseId(c.param("projectId")), task), 201);
 });
 
-app.notFound((c) => {
+app.notFound(c => {
   const failure: Failure = { error: "not found", requestId: c.get("requestId") };
   c.json(failure, 404);
 });

@@ -44,6 +44,13 @@ function inTurns(turns) {
   return sum;
 }
 for (let turn = 0; turn < 12; turn++) {
-  console.log(stored().join(), storedByName().join(), read(), listed().join(), changedBetween().join(), inTurns(turn * 7));
+  console.log(
+    stored().join(),
+    storedByName().join(),
+    read(),
+    listed().join(),
+    changedBetween().join(),
+    inTurns(turn * 7),
+  );
   bump();
 }

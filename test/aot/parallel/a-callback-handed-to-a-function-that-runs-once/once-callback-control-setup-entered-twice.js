@@ -15,8 +15,12 @@ function setup(report) {
 }
 function main() {
   let total = 1;
-  let work = setup((n) => { total += n; });
-  work += setup((n) => { total += n * 2; });
+  let work = setup(n => {
+    total += n;
+  });
+  work += setup(n => {
+    total += n * 2;
+  });
   Bun.gc(true);
   return total * 100 + work;
 }

@@ -1,4 +1,8 @@
-interface Dish { name: string; tags?: string[]; hidden?: boolean }
+interface Dish {
+  name: string;
+  tags?: string[];
+  hidden?: boolean;
+}
 const soup = { name: "soup", warmth: 3 };
 const salad = { name: "salad", leaves: 5, tags: ["green"] };
 const bread = { name: "bread", length: 30 };

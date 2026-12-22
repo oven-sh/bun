@@ -61,7 +61,8 @@ export function declare(capability: Capability, whyNot: Probe): void {
 export function without(capability: Capability): string | undefined {
   if (answers.has(capability)) return answers.get(capability);
   const probe = probes.get(capability);
-  if (!probe) throw new Error(`no probe for "${capability}" is loaded: import the file that calls declare("${capability}", ...)`);
+  if (!probe)
+    throw new Error(`no probe for "${capability}" is loaded: import the file that calls declare("${capability}", ...)`);
   const reason = probe();
   answers.set(capability, reason);
   if (isTestFile)
@@ -80,7 +81,9 @@ export const cCompiler = process.env.CC || Bun.which("cc") || Bun.which("gcc") |
 declare("C compiler", () => (cCompiler ? undefined : "$CC is not set and none of cc, gcc or clang is in PATH"));
 declare("python3", () => (Bun.which("python3") ? undefined : "python3 is not in PATH"));
 declare("non-root user", () =>
-  process.getuid?.() === 0 ? "the tests run as root, which can open any file, so permission errors can't be tested" : undefined,
+  process.getuid?.() === 0
+    ? "the tests run as root, which can open any file, so permission errors can't be tested"
+    : undefined,
 );
 declare("canary build", () =>
   Bun.spawnSync([bunExe(), "--revision"]).stdout.toString().includes("-canary")

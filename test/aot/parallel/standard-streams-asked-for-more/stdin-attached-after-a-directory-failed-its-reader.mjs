@@ -24,8 +24,13 @@ if (process.argv.includes("child")) {
 }
 
 // The child is this program again, with a directory as its fd 0.
-const self = process.argv[1] && fs.existsSync(process.argv[1]) && process.argv[1] !== process.execPath ? [process.argv[1]] : [];
+const self =
+  process.argv[1] && fs.existsSync(process.argv[1]) && process.argv[1] !== process.execPath ? [process.argv[1]] : [];
 const directory = fs.openSync("/", "r");
-const child = Bun.spawnSync([process.execPath, ...self, "child"], { stdin: directory, stdout: "pipe", stderr: "ignore" });
+const child = Bun.spawnSync([process.execPath, ...self, "child"], {
+  stdin: directory,
+  stdout: "pipe",
+  stderr: "ignore",
+});
 fs.closeSync(directory);
 console.log(child.stdout.toString().trim(), "| exit", child.exitCode);

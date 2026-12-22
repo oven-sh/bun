@@ -1,6 +1,27 @@
 const seen = [];
-const inner = new Proxy({}, { getOwnPropertyDescriptor(target, key) { if (typeof key === "symbol") seen.push(key); return undefined; } });
-const below = Object.create(new Proxy(new Proxy(inner, { get() { return "a"; } }), { set() { return true; } }));
+const inner = new Proxy(
+  {},
+  {
+    getOwnPropertyDescriptor(target, key) {
+      if (typeof key === "symbol") seen.push(key);
+      return undefined;
+    },
+  },
+);
+const below = Object.create(
+  new Proxy(
+    new Proxy(inner, {
+      get() {
+        return "a";
+      },
+    }),
+    {
+      set() {
+        return true;
+      },
+    },
+  ),
+);
 console.log(below);
 console.log(seen.length > 0);
 const mine = {};

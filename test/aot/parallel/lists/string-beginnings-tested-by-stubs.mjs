@@ -109,12 +109,50 @@ function place(list, turn, start) {
   return list.findIndex(x => x.name.startsWith(start));
 }
 
-const show = answer => (Array.isArray(answer) ? answer.length + "[" + answer.map(x => String(x?.name ?? x)).join(" ") + "]" : typeof answer === "object" && answer ? "o" + String(answer.name) : String(answer));
+const show = answer =>
+  Array.isArray(answer)
+    ? answer.length + "[" + answer.map(x => String(x?.name ?? x)).join(" ") + "]"
+    : typeof answer === "object" && answer
+      ? "o" + String(answer.name)
+      : String(answer);
 const starts = ["ab", "", "n1", "\u0660", "ab" + one, "\u00e9", 5, /ab/];
 const texts = parsed([]);
-for (const list of [parsed(["abc", "ab", "a", "xab", "", "abab"]), [], ["ab" + one, "\u0660ab", "\u00e9", "a" + "b".repeat(one * 30)], ["abc", 5, "ab"], ["abc", null], ["abc", { startsWith() { return ++seen; } }], ["ab", , "abc"], ["n1", "n12", "n2"]]) texts.push(list);
+for (const list of [
+  parsed(["abc", "ab", "a", "xab", "", "abab"]),
+  [],
+  ["ab" + one, "\u0660ab", "\u00e9", "a" + "b".repeat(one * 30)],
+  ["abc", 5, "ab"],
+  ["abc", null],
+  [
+    "abc",
+    {
+      startsWith() {
+        return ++seen;
+      },
+    },
+  ],
+  ["ab", , "abc"],
+  ["n1", "n12", "n2"],
+])
+  texts.push(list);
 const named = parsed([]);
-for (const list of [parsed(Array.from({ length: 14 }, (_, i) => ({ id: i, name: "n" + i }))), [], [{ name: "n1" }, { id: 1, name: "n12" }], [{ name: "x" }, { get name() { return "n" + ++seen; } }], [{ name: "abc" }, { id: 3 }], [Object.create({ name: "n1" })], [{ name: new String("n1") }, { name: "n1" }]]) named.push(list);
+for (const list of [
+  parsed(Array.from({ length: 14 }, (_, i) => ({ id: i, name: "n" + i }))),
+  [],
+  [{ name: "n1" }, { id: 1, name: "n12" }],
+  [
+    { name: "x" },
+    {
+      get name() {
+        return "n" + ++seen;
+      },
+    },
+  ],
+  [{ name: "abc" }, { id: 3 }],
+  [Object.create({ name: "n1" })],
+  [{ name: new String("n1") }, { name: "n1" }],
+])
+  named.push(list);
 function ask() {
   const answers = [];
   for (let round = 0; round < 8; round++) {

@@ -4,10 +4,116 @@
 // another object or a Proxy laid above the chain; a store on the prototype of the class; a store above behind the removal of another property; both frozen. The collector runs in between.
 // EACH PLACE IS WARMED ON ITS OWN: every way has a reader of its own for each kind that it is tried on, asked 3,000 times in turns by all six kinds before anything changes.
 // The ways run in text that the build has not seen, so nothing is known of what a reader is handed and no reader is copied into its caller.
-class Options { constructor(n) { this.n = n; } }
-class Settings { constructor(n) { this.m = n; this.n = n; } }
-const readers = [o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal];
-console.log(new Function("readers", "Options", "Settings", "collect", `
+class Options {
+  constructor(n) {
+    this.n = n;
+  }
+}
+class Settings {
+  constructor(n) {
+    this.m = n;
+    this.n = n;
+  }
+}
+const readers = [
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+];
+console.log(
+  new Function(
+    "readers",
+    "Options",
+    "Settings",
+    "collect",
+    `
     const lines = [];
     let next = 0;
     const kinds = [
@@ -56,4 +162,6 @@ console.log(new Function("readers", "Options", "Settings", "collect", `
         }
     }
     return lines.join("\\n");
-`)(readers, Options, Settings, () => Bun.gc(true)));
+`,
+  )(readers, Options, Settings, () => Bun.gc(true)),
+);

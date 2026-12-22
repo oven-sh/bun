@@ -15,5 +15,16 @@ function work(step: Step | undefined, n: number): number {
   return sum;
 }
 let total = 0;
-for (let i = 0; i < 400; i++) total = mix(total, work(i % 97 === 41 ? undefined : i % 97 === 42 ? adder(i) : sampler({ samples: new Float64Array([i, i + 1, i + 2, i + 3]) }), 64));
+for (let i = 0; i < 400; i++)
+  total = mix(
+    total,
+    work(
+      i % 97 === 41
+        ? undefined
+        : i % 97 === 42
+          ? adder(i)
+          : sampler({ samples: new Float64Array([i, i + 1, i + 2, i + 3]) }),
+      64,
+    ),
+  );
 console.log(total);

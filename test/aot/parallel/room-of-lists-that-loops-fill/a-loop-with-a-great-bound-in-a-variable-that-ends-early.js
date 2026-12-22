@@ -8,5 +8,9 @@ function fill(bound) {
 }
 let text = "ab";
 let said = "none";
-try { fill(150000000); } catch (e) { said = e.name; }
+try {
+  fill(150000000);
+} catch (e) {
+  said = e.name;
+}
 console.log(said, process.memoryUsage().rss > 800000000);

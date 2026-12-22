@@ -40,8 +40,18 @@ for (let round = 0; round < 60; round++) {
 console.log(all, cells.join());
 console.log(stirred(square(6), 5, 6), stirred(square(7), 1, 6));
 const handed = [corner, scaled];
-console.log(handed[0](square(4), 4), handed[0](square(3), "3"), handed[0]([7], 1), handed[0](square(2), undefined), handed[0](square(2)));
+console.log(
+  handed[0](square(4), 4),
+  handed[0](square(3), "3"),
+  handed[0]([7], 1),
+  handed[0](square(2), undefined),
+  handed[0](square(2)),
+);
 console.log(handed[1](square(2), 2, 5).join(), handed[1](square(2), 1.5, 5).join(), handed[1]([1, 2, 3], -2, 9).join());
 const named = { corner, also: (...rest) => scaled(...rest).length };
 for (const name of Object.keys(named)) console.log(name, named[name](square(5), 5, 2));
-console.log([square(4), square(3)].map(corner).map(String).join(), Reflect.apply(corner, null, [square(8), 8]), corner.call(null, square(2), 2));
+console.log(
+  [square(4), square(3)].map(corner).map(String).join(),
+  Reflect.apply(corner, null, [square(8), 8]),
+  corner.call(null, square(2), 2),
+);

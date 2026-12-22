@@ -1,1 +1,2 @@
-import { who } from "./dep.js"; export const viaHelper = () => who;
+import { who } from "./dep.js";
+export const viaHelper = () => who;

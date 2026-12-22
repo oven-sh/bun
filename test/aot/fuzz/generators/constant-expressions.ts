@@ -11,7 +11,11 @@ export function randomFrom(seed: number) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-  return { next, choice: <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)], upTo: (least: number, most: number) => least + Math.floor(next() * (most - least + 1)) };
+  return {
+    next,
+    choice: <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)],
+    upTo: (least: number, most: number) => least + Math.floor(next() * (most - least + 1)),
+  };
 }
 
 // prettier-ignore
@@ -41,7 +45,25 @@ export function program(seed: number, isTypeScript: boolean, count = 2500): { fi
   const allowed = (operator: string) => !isTypeScript || !["<", "<<", "<="].includes(operator);
   // prettier-ignore
   const binary = ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>", "<", ">", "<=", ">=", "==", "!=", "===", "!==", "&&", "||", "??"].filter(allowed);
-  const binaryOnBigIntegers = ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", "<", ">", "<=", ">=", "==", "==="].filter(allowed);
+  const binaryOnBigIntegers = [
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "**",
+    "&",
+    "|",
+    "^",
+    "<<",
+    ">>",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "==",
+    "===",
+  ].filter(allowed);
   const inParentheses = (text: string) => "(" + text + ")";
   const value = () => {
     const k = next();
@@ -55,17 +77,33 @@ export function program(seed: number, isTypeScript: boolean, count = 2500): { fi
       let [a, b] = [expression(depth - 1), expression(depth - 1)];
       if (operator === "**") a = inParentheses(a);
       if (operator === "??") return inParentheses(inParentheses(a) + " ?? " + inParentheses(b));
-      if (operator === "&&" || operator === "||") return inParentheses(inParentheses(a) + " " + operator + " " + inParentheses(b));
+      if (operator === "&&" || operator === "||")
+        return inParentheses(inParentheses(a) + " " + operator + " " + inParentheses(b));
       return inParentheses(a + " " + operator + " " + b);
     }
     if (k < 0.6) return inParentheses(choice(unary) + expression(depth - 1));
     if (k < 0.72) return "Math." + choice(ofOne) + inParentheses(expression(depth - 1));
     if (k < 0.8) return "Math." + choice(ofTwo) + inParentheses(expression(depth - 1) + ", " + expression(depth - 1));
     if (k < 0.86) return choice(conversions) + inParentheses(expression(depth - 1));
-    if (k < 0.9) return inParentheses(expression(depth - 1) + " ? " + expression(depth - 1) + " : " + expression(depth - 1));
-    if (k < 0.93) return "`" + choice(["", "a", " "]) + "${" + expression(depth - 1) + "}" + choice(["", "b"]) + "${" + expression(depth - 1) + "}`";
+    if (k < 0.9)
+      return inParentheses(expression(depth - 1) + " ? " + expression(depth - 1) + " : " + expression(depth - 1));
+    if (k < 0.93)
+      return (
+        "`" +
+        choice(["", "a", " "]) +
+        "${" +
+        expression(depth - 1) +
+        "}" +
+        choice(["", "b"]) +
+        "${" +
+        expression(depth - 1) +
+        "}`"
+      );
     if (k < 0.97) return inParentheses(choice(strings) + choice(ofStrings));
-    return inParentheses(inParentheses(choice(numbers.filter(number => !number.startsWith("-") && !number.includes("/")))) + choice(ofNumbers));
+    return inParentheses(
+      inParentheses(choice(numbers.filter(number => !number.startsWith("-") && !number.includes("/")))) +
+        choice(ofNumbers),
+    );
   };
   const bigInteger = (depth: number): string => {
     if (depth <= 0 || next() < 0.25) return inParentheses(choice(bigIntegers));
@@ -74,15 +112,28 @@ export function program(seed: number, isTypeScript: boolean, count = 2500): { fi
       const operator = choice(binaryOnBigIntegers);
       let [a, b] = [bigInteger(depth - 1), bigInteger(depth - 1)];
       if (["**", "<<", ">>"].includes(operator)) b = inParentheses(choice(["0n", "1n", "2n", "3n", "64n", "7n"]));
-      return ["<", ">", "<=", ">=", "==", "==="].includes(operator) ? "BigInt(" + a + " " + operator + " " + b + ")" : inParentheses(inParentheses(a) + " " + operator + " " + b);
+      return ["<", ">", "<=", ">=", "==", "==="].includes(operator)
+        ? "BigInt(" + a + " " + operator + " " + b + ")"
+        : inParentheses(inParentheses(a) + " " + operator + " " + b);
     }
     if (k < 0.9) return inParentheses(choice(["-", "~"]) + bigInteger(depth - 1));
-    return choice(["BigInt.asIntN", "BigInt.asUintN"]) + "(" + choice(["0", "1", "8", "63", "64", "65"]) + ", " + bigInteger(depth - 1) + ")";
+    return (
+      choice(["BigInt.asIntN", "BigInt.asUintN"]) +
+      "(" +
+      choice(["0", "1", "8", "63", "64", "65"]) +
+      ", " +
+      bigInteger(depth - 1) +
+      ")"
+    );
   };
   const lines = ["// @ts-nocheck", helpers];
   for (let i = 0; i < count; i++) {
     const written = next() < 0.12 ? bigInteger(3) : expression(choice([1, 2, 2, 3]));
-    lines.push(next() < 0.3 ? `say(${i}, () => { const c${i} = ${written}; const d${i} = c${i}; return d${i}; });` : `say(${i}, () => ${written});`);
+    lines.push(
+      next() < 0.3
+        ? `say(${i}, () => { const c${i} = ${written}; const d${i} = c${i}; return d${i}; });`
+        : `say(${i}, () => ${written});`,
+    );
   }
   return { file: isTypeScript ? "main.ts" : "main.mjs", text: lines.join("\n") + "\n" };
 }

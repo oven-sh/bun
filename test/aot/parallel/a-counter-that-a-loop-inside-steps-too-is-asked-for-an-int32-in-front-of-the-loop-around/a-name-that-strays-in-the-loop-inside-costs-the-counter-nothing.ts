@@ -12,5 +12,6 @@ function chase(list: number[], from: number, until: number): number {
 }
 const ends: number[] = JSON.parse("[0,12,2,9,0.5,4.5,-1,3,11,40]");
 const out: string[] = [];
-for (let r = 0; r < rounds; r++) for (let e = 0; e + 1 < ends.length; e += 2) out.push(String(chase(next, ends[e]!, ends[e + 1]!)));
+for (let r = 0; r < rounds; r++)
+  for (let e = 0; e + 1 < ends.length; e += 2) out.push(String(chase(next, ends[e]!, ends[e + 1]!)));
 console.log(out.join(" "));

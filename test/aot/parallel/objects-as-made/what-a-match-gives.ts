@@ -1,4 +1,18 @@
-function parts(text: string): string { const found = text.match(/(\d+)-(\d+)/); if (!found) return "none"; let sum = ""; for (let at = 0; at < found.length; at++) sum += found[at] + "/"; return sum + found.index + found.indexOf("12") + found.includes("7") + found.join("+") + found.slice(1).length + [...found].length; }
+function parts(text: string): string {
+  const found = text.match(/(\d+)-(\d+)/);
+  if (!found) return "none";
+  let sum = "";
+  for (let at = 0; at < found.length; at++) sum += found[at] + "/";
+  return (
+    sum +
+    found.index +
+    found.indexOf("12") +
+    found.includes("7") +
+    found.join("+") +
+    found.slice(1).length +
+    [...found].length
+  );
+}
 let all = "";
 for (const text of ["a 12-7 b", "none", "3-44", "12-12"]) all += parts(text) + ";";
 const every = "1a2b3c".matchAll(/\d/g);

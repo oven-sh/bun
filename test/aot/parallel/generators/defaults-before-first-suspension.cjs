@@ -33,10 +33,26 @@ function take(iterator) {
   }
 }
 for (let i = 0; i < 100; i++) {
-  const all = [constants(i), constants(i, 2), constants(i, 2, "y"), chosen(i), chosen(i, 3), tokens.each(), tokens.each(1, true), Tokens.both(i), Tokens.both(i, 7)];
+  const all = [
+    constants(i),
+    constants(i, 2),
+    constants(i, 2, "y"),
+    chosen(i),
+    chosen(i, 3),
+    tokens.each(),
+    tokens.each(1, true),
+    Tokens.both(i),
+    Tokens.both(i, 7),
+  ];
   if (i % 33 === 0) {
     for (const one of all) say(take(one));
-    say(Object.getPrototypeOf(all[0]) === constants.prototype, Object.getPrototypeOf(all[5]) === Object.getPrototypeOf(all[6]), all[0] instanceof constants, all[3] instanceof chosen, all[1] instanceof chosen);
+    say(
+      Object.getPrototypeOf(all[0]) === constants.prototype,
+      Object.getPrototypeOf(all[5]) === Object.getPrototypeOf(all[6]),
+      all[0] instanceof constants,
+      all[3] instanceof chosen,
+      all[1] instanceof chosen,
+    );
   }
   keep.push(all[i % all.length]);
 }
@@ -46,7 +62,12 @@ function* replaced(a = ((replaced.prototype = other), 1)) {
   yield a;
 }
 const before = replaced.prototype;
-say(Object.getPrototypeOf(replaced(5)) === before, Object.getPrototypeOf(replaced()) === other, replaced().own, replaced(3).own);
+say(
+  Object.getPrototypeOf(replaced(5)) === before,
+  Object.getPrototypeOf(replaced()) === other,
+  replaced().own,
+  replaced(3).own,
+);
 function* called(a = helper(), b = 2) {
   yield a + b;
 }

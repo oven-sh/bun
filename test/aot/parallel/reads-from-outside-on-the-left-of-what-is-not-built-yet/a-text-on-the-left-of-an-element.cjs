@@ -11,4 +11,9 @@ function sums(list) {
   }
   return out;
 }
-for (let round = 0; round < 3; round++) console.log(sums(rows).map(value => typeof value + ":" + String(value)).join());
+for (let round = 0; round < 3; round++)
+  console.log(
+    sums(rows)
+      .map(value => typeof value + ":" + String(value))
+      .join(),
+  );

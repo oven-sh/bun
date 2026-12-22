@@ -1,8 +1,13 @@
 const state = { made: 0 };
 class Counted extends Map<string, number> {
-  constructor() { super(); state.made = state.made + 1; }
+  constructor() {
+    super();
+    state.made = state.made + 1;
+  }
 }
-function make() { return new Counted(); }
+function make() {
+  return new Counted();
+}
 function run() {
   const before = state.made;
   const map = make();

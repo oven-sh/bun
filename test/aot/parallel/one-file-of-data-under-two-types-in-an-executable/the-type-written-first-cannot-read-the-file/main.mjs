@@ -17,5 +17,8 @@ await say("a made name between: written toml", () => import("./data/between.txt"
 await say("a made name between: made toml", () => import("./data/" + between, { with: { type: "toml" } }));
 await say("a made name between: written text", () => import("./data/between.txt", { with: { type: "text" } }));
 const asToml = () => import("./data/later.txt", { with: { type: "toml" } });
-await say("the failing type is written first, text runs first", () => import("./data/later.txt", { with: { type: "text" } }));
+await say(
+  "the failing type is written first, text runs first",
+  () => import("./data/later.txt", { with: { type: "text" } }),
+);
 void asToml;

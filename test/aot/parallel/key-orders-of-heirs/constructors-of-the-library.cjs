@@ -10,7 +10,12 @@ function show(object) {
       .map(key => (typeof key === "symbol" ? "@" + key.description : key))
       .join(),
   );
-  out.push(Object.keys({ ...object }).join(), JSON.stringify(Object.entries(object).filter(([key, value]) => typeof value !== "object" && typeof value !== "function")));
+  out.push(
+    Object.keys({ ...object }).join(),
+    JSON.stringify(
+      Object.entries(object).filter(([key, value]) => typeof value !== "object" && typeof value !== "function"),
+    ),
+  );
 }
 function heirs(Base, ...args) {
   function Behind() {
@@ -44,12 +49,23 @@ function heirs(Base, ...args) {
   }
   return [Base, Behind, Before, Twice, Classy, Lower];
 }
-const families = [heirs(EventEmitter), heirs(Readable, { read() {} }), heirs(Writable, { write() {} }), heirs(Duplex, { read() {}, write() {} }), heirs(OutgoingMessage), heirs(ServerResponse, { method: "GET", httpVersionMajor: 1, httpVersionMinor: 1, headers: {} })];
+const families = [
+  heirs(EventEmitter),
+  heirs(Readable, { read() {} }),
+  heirs(Writable, { write() {} }),
+  heirs(Duplex, { read() {}, write() {} }),
+  heirs(OutgoingMessage),
+  heirs(ServerResponse, { method: "GET", httpVersionMajor: 1, httpVersionMinor: 1, headers: {} }),
+];
 function round() {
   for (const family of families) {
     for (const Heir of family) {
       try {
-        show(family[0] === Heir && Heir !== EventEmitter && Heir !== OutgoingMessage ? Object.create(Heir.prototype) : new Heir());
+        show(
+          family[0] === Heir && Heir !== EventEmitter && Heir !== OutgoingMessage
+            ? Object.create(Heir.prototype)
+            : new Heir(),
+        );
       } catch (error) {
         out.push(error.name);
       }
@@ -66,7 +82,15 @@ function round() {
   }
 }
 for (let turn = 0; turn < 12; turn++) round();
-Object.defineProperty(families[4][1].prototype, "_last", { set(value) { out.push("set " + value); }, get() { return "got"; }, configurable: true });
+Object.defineProperty(families[4][1].prototype, "_last", {
+  set(value) {
+    out.push("set " + value);
+  },
+  get() {
+    return "got";
+  },
+  configurable: true,
+});
 round();
 Object.defineProperty(families[1][2].prototype, "_readableState", { value: 5, writable: true, configurable: true });
 Object.defineProperty(families[0][4].prototype, "_maxListeners", { value: 7, writable: false, configurable: true });

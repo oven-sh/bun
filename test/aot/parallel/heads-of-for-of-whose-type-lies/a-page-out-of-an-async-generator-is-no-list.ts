@@ -1,7 +1,15 @@
 // `Row[]` is what the checker says of the outer head, `Row` of the inner one. The pages are a list, a set, a text, a generator and nothing.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -26,7 +34,11 @@ function taken<T>(value: unknown): T {
   (globalThis as any).handedOn = value;
   return (globalThis as any).handedOn as T;
 }
-interface Row { id: number; title: string; price: number }
+interface Row {
+  id: number;
+  title: string;
+  price: number;
+}
 class Listed {
   id = 7;
   title = "listed";
@@ -36,7 +48,11 @@ async function* pages(): AsyncGenerator<Row[]> {
   yield [{ id: 1, title: "one", price: 100 }];
   yield taken<Row[]>(new Set([{ id: 2, title: "two", price: 200 }]));
   yield taken<Row[]>("ab");
-  yield taken<Row[]>((function* () { yield { price: 3, id: 3, title: "three" }; })());
+  yield taken<Row[]>(
+    (function* () {
+      yield { price: 3, id: 3, title: "three" };
+    })(),
+  );
   yield [{ id: 4, title: "four", price: 400 }];
   yield taken<Row[]>(undefined);
 }

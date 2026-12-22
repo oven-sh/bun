@@ -17,6 +17,16 @@ test("b", async () => {
   });
   const weft = await import("./weft.mjs");
   console.log("SAID the test has " + weft.weft);
-  console.log("SAID the file below has " + Object.keys(await globalThis.fromBelow).sort().join());
-  console.log("SAID the file below the outer has " + Object.keys(await globalThis.fromBead).sort().join());
+  console.log(
+    "SAID the file below has " +
+      Object.keys(await globalThis.fromBelow)
+        .sort()
+        .join(),
+  );
+  console.log(
+    "SAID the file below the outer has " +
+      Object.keys(await globalThis.fromBead)
+        .sort()
+        .join(),
+  );
 }, 4000);

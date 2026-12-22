@@ -1,23 +1,29 @@
-require("./a.js"), require("./other/a.js"), require("./lib.js"), require("./lib/index.js");
+(require("./a.js"), require("./other/a.js"), require("./lib.js"), require("./lib/index.js"));
 const path = require("node:path");
 const { join, resolve } = path;
-const intoOther = original => (folder, ...rest) => original(folder, "other", ...rest);
+const intoOther =
+  original =>
+  (folder, ...rest) =>
+    original(folder, "other", ...rest);
 const rows = [];
-const row = (name, load) => rows.push(async () => {
-  try {
-    const loaded = await load();
-    console.log(name, loaded.default ?? loaded);
-  } catch (error) {
-    console.log(name, "throws", error.code ?? error.name);
-  } finally {
-    path.join = join;
-    path.resolve = resolve;
-  }
-});
+const row = (name, load) =>
+  rows.push(async () => {
+    try {
+      const loaded = await load();
+      console.log(name, loaded.default ?? loaded);
+    } catch (error) {
+      console.log(name, "throws", error.code ?? error.name);
+    } finally {
+      path.join = join;
+      path.resolve = resolve;
+    }
+  });
 
 row("join untouched", () => require(path.join(__dirname, "a.js")));
 row("resolve untouched", () => require(path.resolve(__dirname, "a.js")));
-row("join untouched, out of the folder and back", () => require(path.join(__dirname, "..", "path-join-replaced", "a.js")));
+row("join untouched, out of the folder and back", () =>
+  require(path.join(__dirname, "..", "path-join-replaced", "a.js")),
+);
 row("join untouched, out of the folder of another file", () => require("./other/up.js"));
 row("join untouched, a slash at the end", () => require(path.join(__dirname, "lib/")));
 row("join untouched, no slash at the end", () => require(path.join(__dirname, "lib")));

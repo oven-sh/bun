@@ -44,7 +44,9 @@ const server = http.createServer((req, res) => {
   });
   const first = res[headers];
   const second = res[headers];
-  rows.push(`${label}: leniency ${before} . asked ${asked} . thrown ${thrown} . the map ${first === null ? "null" : Object.keys(first).join() || "empty"} . the same twice ${first === second}`);
+  rows.push(
+    `${label}: leniency ${before} . asked ${asked} . thrown ${thrown} . the map ${first === null ? "null" : Object.keys(first).join() || "empty"} . the same twice ${first === second}`,
+  );
   res.end("next");
 });
 

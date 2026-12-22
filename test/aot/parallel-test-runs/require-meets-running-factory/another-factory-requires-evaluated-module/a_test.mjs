@@ -7,7 +7,13 @@ test("the factory of the weft requires the warp", async () => {
   const state = (globalThis.state = {});
   state.gate = new Promise(open => (state.open = open));
   vi.doMock("./warp.mjs", helper.ofWarp);
-  vi.doMock("./weft.mjs", () => { try { return { name: "weft with " + require("./warp.mjs").name }; } catch (error) { return { name: "weft threw " + error.name }; } });
+  vi.doMock("./weft.mjs", () => {
+    try {
+      return { name: "weft with " + require("./warp.mjs").name };
+    } catch (error) {
+      return { name: "weft threw " + error.name };
+    }
+  });
   const warp = import("./warp.mjs");
   const weft = import("./weft.mjs");
   console.log("the weft:", (await weft).name);

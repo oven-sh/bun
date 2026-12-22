@@ -18,7 +18,12 @@ function ways(coins: number[], amount: number): number {
   for (const coin of coins) for (let i = coin; i <= amount; i++) table[i] += table[i - coin];
   return table[amount];
 }
-Object.defineProperty(Array.prototype, names[0], { get() { return this; }, configurable: true });
+Object.defineProperty(Array.prototype, names[0], {
+  get() {
+    return this;
+  },
+  configurable: true,
+});
 const words = JSON.parse('["kitten", "sitting", "", "flaw", "lawn"]');
 for (const a of words) console.log(words.map((b: string) => distance(a, b)).join());
 for (const odd of JSON.parse('[[1, 2, 3], {"length": "seen"}, {"length": 2}, "abc"]')) {

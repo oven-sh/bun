@@ -26,7 +26,10 @@ function sought(list: string[], what: string, from: number): void {
     add(text.lastIndexOf(what, from));
   }
 }
-const lengths = [0, 1, 2, 7, 8, 9, 14, 15, 16, 17, 18, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128, 129, 143, 144, 145, 160, 255, 256, 300];
+const lengths = [
+  0, 1, 2, 7, 8, 9, 14, 15, 16, 17, 18, 30, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128, 129, 143, 144, 145, 160, 255,
+  256, 300,
+];
 for (const filler of fillers) {
   for (const length of lengths) {
     const list: string[] = [filler.repeat(length)];
@@ -35,7 +38,9 @@ for (const filler of fillers) {
         const text = filler.repeat(place) + what + filler.repeat(length - place - 1);
         list.push(text, ("(" + text + ")").slice(1, -1));
       }
-      list.push(filler.repeat(place >> 1) + "/" + filler.repeat(place - (place >> 1)) + "/" + filler.repeat(length - place - 1));
+      list.push(
+        filler.repeat(place >> 1) + "/" + filler.repeat(place - (place >> 1)) + "/" + filler.repeat(length - place - 1),
+      );
     }
     for (const from of [-1, 0, 1, 3, 15, 16, 17, 33, 64, 1000]) {
       slash(list, from);

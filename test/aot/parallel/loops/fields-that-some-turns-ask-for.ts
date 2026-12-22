@@ -1,6 +1,9 @@
 // A loop asks a field of one object in some of its turns alone, and one side of the question calls.
 // STATISTIC: BranchesUnswitched >= 1
-interface Kettle { state: "cold" | "warm" | "boiling"; liters: number }
+interface Kettle {
+  state: "cold" | "warm" | "boiling";
+  liters: number;
+}
 function pour(kettle: Kettle, cups: number[], count: number): number {
   let filled = 0;
   for (let i = 0; i < count; i++) {

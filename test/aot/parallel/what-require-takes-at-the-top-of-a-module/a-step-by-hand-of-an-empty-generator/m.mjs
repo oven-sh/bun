@@ -1,1 +1,2 @@
-async function* g() {} export const v = (await g().next()).done;
+async function* g() {}
+export const v = (await g().next()).done;

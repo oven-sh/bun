@@ -8,13 +8,13 @@ export const holds = value => base.isPrototypeOf(value);
 class Unused {
   m() {
     class Inside extends (function () {
-  var Inner = function (v) {
-    this.v = v;
-  };
-  Inner.prototype = base;
-  if (!Inner) Inner = null;
-  return Inner;
-})() {}
+      var Inner = function (v) {
+        this.v = v;
+      };
+      Inner.prototype = base;
+      if (!Inner) Inner = null;
+      return Inner;
+    })() {}
     return Inside;
   }
 }

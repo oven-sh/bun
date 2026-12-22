@@ -2,9 +2,14 @@
 const stepsKey = Symbol.iterator;
 const testKey = Symbol.hasInstance;
 const shelf = { items: [1, 2] };
-shelf[stepsKey] = function* () { yield* this.items; };
+shelf[stepsKey] = function* () {
+  yield* this.items;
+};
 class Row {}
-Row.prototype[stepsKey] = function* () { yield 7; yield 8; };
+Row.prototype[stepsKey] = function* () {
+  yield 7;
+  yield 8;
+};
 const Even = {};
 Object.defineProperty(Even, testKey, { value: n => n % 2 === 0 });
 const [first] = new Row();

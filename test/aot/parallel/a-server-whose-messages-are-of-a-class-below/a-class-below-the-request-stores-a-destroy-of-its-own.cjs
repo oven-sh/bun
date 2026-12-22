@@ -43,12 +43,19 @@ async function row(isQuiet, isPost) {
     else res.end("ok");
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const text = isPost ? "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello" : "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  const text = isPost
+    ? "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"
+    : "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
   const answers = (await ask(server.address().port, text, 2)) + (await ask(server.address().port, text, 1));
   await new Promise(resolve => server.close(resolve));
   const wasCalled = called > 0;
-  const flags = kept.map(req => `${req.complete} ${req.destroyed} ${req.readableEnded} ${req.rawHeaders.length} ${req.headers.host} ${req instanceof Asked}`);
-  console.log(`${isQuiet ? "quiet" : "heard"} . ${isPost ? "POST" : "GET"} | ${answers} answers . called ${wasCalled} . ${heard.join()} . ${JSON.stringify(body)} | ${flags.join(" | ")}`);
+  const flags = kept.map(
+    req =>
+      `${req.complete} ${req.destroyed} ${req.readableEnded} ${req.rawHeaders.length} ${req.headers.host} ${req instanceof Asked}`,
+  );
+  console.log(
+    `${isQuiet ? "quiet" : "heard"} . ${isPost ? "POST" : "GET"} | ${answers} answers . called ${wasCalled} . ${heard.join()} . ${JSON.stringify(body)} | ${flags.join(" | ")}`,
+  );
 }
 
 (async () => {

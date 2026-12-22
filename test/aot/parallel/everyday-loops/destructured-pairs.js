@@ -10,5 +10,16 @@ function walk(pairs) {
   return keys.join() + " " + low + ".." + high;
 }
 console.log(walk([["a", 5], ["b", 2], ["c"]]));
-console.log(walk([["d", 1.5, { x: 1 }, { x: 2, y: 3 }], ["e", undefined, { x: "p" }]]));
-console.log(walk([]), walk([[null, null], [, "9"]]));
+console.log(
+  walk([
+    ["d", 1.5, { x: 1 }, { x: 2, y: 3 }],
+    ["e", undefined, { x: "p" }],
+  ]),
+);
+console.log(
+  walk([]),
+  walk([
+    [null, null],
+    [, "9"],
+  ]),
+);

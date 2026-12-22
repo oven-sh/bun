@@ -35,7 +35,10 @@ function products(n) {
 }
 function remainders(n) {
   const state = { a: 1 };
-  let list = [3, 1, 2], big = 3n, any = undefined, sum = 0;
+  let list = [3, 1, 2],
+    big = 3n,
+    any = undefined,
+    sum = 0;
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < 3; j++) {
       while (left-- > 0) any = (big * big) % 7n;

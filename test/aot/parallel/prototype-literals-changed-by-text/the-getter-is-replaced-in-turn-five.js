@@ -1,9 +1,21 @@
 "use strict";
-function Tally() { this.sum = 0; this.steps = 0; }
+function Tally() {
+  this.sum = 0;
+  this.steps = 0;
+}
 Tally.prototype = {
-  raise: function (v) { this.sum = this.sum + v; this.steps = this.steps + 1; return this; },
-  lower: function () { this.steps = this.steps - 1; return this.sum; },
-  get paces() { return this.steps; },
+  raise: function (v) {
+    this.sum = this.sum + v;
+    this.steps = this.steps + 1;
+    return this;
+  },
+  lower: function () {
+    this.steps = this.steps - 1;
+    return this.sum;
+  },
+  get paces() {
+    return this.steps;
+  },
 };
 function total(count, change) {
   let all = 0;
@@ -25,9 +37,15 @@ function fresh(count) {
   }
   return all;
 }
-const change = (0, eval)('(t => { Object.defineProperty(Object.getPrototypeOf(t), "paces", { get() { return 50; } }); })');
+const change = (0, eval)(
+  '(t => { Object.defineProperty(Object.getPrototypeOf(t), "paces", { get() { return 50; } }); })',
+);
 try {
-  console.log(total(10, change), fresh(10), total(10, () => {}));
+  console.log(
+    total(10, change),
+    fresh(10),
+    total(10, () => {}),
+  );
 } catch (error) {
   console.log(error.name);
 }

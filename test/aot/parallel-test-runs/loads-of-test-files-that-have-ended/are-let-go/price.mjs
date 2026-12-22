@@ -1,2 +1,2 @@
 import { rate } from "./rates.mjs";
-export const price = (i) => rate(i) * 2;
+export const price = i => rate(i) * 2;

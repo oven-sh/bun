@@ -1,2 +1,4 @@
-class Shape { constructor(public sides: number) {} }
+class Shape {
+  constructor(public sides: number) {}
+}
 export = Shape;

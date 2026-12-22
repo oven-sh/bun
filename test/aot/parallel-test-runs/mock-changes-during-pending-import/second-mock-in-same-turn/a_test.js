@@ -10,7 +10,26 @@ test("turns", async () => {
   let word;
   let same;
   let shared;
-  try { const got = await third; same = got === one; word = got.word; shared = got === (await fourth); } catch (error) { word = error.name; }
-  console.log("SAID " + word + " " + same + " " + shared + " " + (await joiner.then(it => it.word + " " + (it === one), error => error.name)));
+  try {
+    const got = await third;
+    same = got === one;
+    word = got.word;
+    shared = got === (await fourth);
+  } catch (error) {
+    word = error.name;
+  }
+  console.log(
+    "SAID " +
+      word +
+      " " +
+      same +
+      " " +
+      shared +
+      " " +
+      (await joiner.then(
+        it => it.word + " " + (it === one),
+        error => error.name,
+      )),
+  );
   vi.doUnmock("./m.mjs");
 });

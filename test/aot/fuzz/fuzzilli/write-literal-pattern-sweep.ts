@@ -101,42 +101,38 @@ const kindsOfPrograms: Kind[] = [
   { name: "a-zero-among-the-letters", runs: withAnOddOne, odd: "\\x00" },
   { name: "the-last-narrow-character-among-the-letters", runs: withAnOddOne, odd: "\\xff" },
   { name: "a-wide-character-among-the-letters", runs: withAnOddOne, odd: "\\u0100" },
-  ...lengths(5, 15).map(
-    (places): Kind => ({ name: `${places}-places-of-letters-and-marks`, runs: allSplits(places), marks: true }),
-  ),
-  ...lengths(16, 27).map(
-    (places): Kind => ({
-      name: `${places}-places-of-letters-and-few-marks`,
-      runs: () => withFew(places, 4).map((split): Run => [places, split, -1]),
-      marks: true,
-    }),
-  ),
-  ...lengths(5, 15).map(
-    (places): Kind => ({ name: `${places}-places-made-from-a-text`, runs: allSplits(places), made: "written" }),
-  ),
-  ...lengths(5, 15).map(
-    (places): Kind => ({
-      name: `${places}-places-of-letters-and-marks-made-from-a-text`,
-      runs: allSplits(places),
-      marks: true,
-      made: "written",
-    }),
-  ),
-  ...lengths(5, 15).map(
-    (places): Kind => ({
-      name: `${places}-places-made-from-a-text-out-of-data`,
-      runs: allSplits(places),
-      made: "text-from-data",
-    }),
-  ),
-  ...lengths(5, 15).map(
-    (places): Kind => ({
-      name: `${places}-places-of-letters-and-marks-made-from-a-text-out-of-data`,
-      runs: allSplits(places),
-      marks: true,
-      made: "text-from-data",
-    }),
-  ),
+  ...lengths(5, 15).map((places): Kind => ({
+    name: `${places}-places-of-letters-and-marks`,
+    runs: allSplits(places),
+    marks: true,
+  })),
+  ...lengths(16, 27).map((places): Kind => ({
+    name: `${places}-places-of-letters-and-few-marks`,
+    runs: () => withFew(places, 4).map((split): Run => [places, split, -1]),
+    marks: true,
+  })),
+  ...lengths(5, 15).map((places): Kind => ({
+    name: `${places}-places-made-from-a-text`,
+    runs: allSplits(places),
+    made: "written",
+  })),
+  ...lengths(5, 15).map((places): Kind => ({
+    name: `${places}-places-of-letters-and-marks-made-from-a-text`,
+    runs: allSplits(places),
+    marks: true,
+    made: "written",
+  })),
+  ...lengths(5, 15).map((places): Kind => ({
+    name: `${places}-places-made-from-a-text-out-of-data`,
+    runs: allSplits(places),
+    made: "text-from-data",
+  })),
+  ...lengths(5, 15).map((places): Kind => ({
+    name: `${places}-places-of-letters-and-marks-made-from-a-text-out-of-data`,
+    runs: allSplits(places),
+    marks: true,
+    made: "text-from-data",
+  })),
   { name: "made-from-two-halves-out-of-data", runs: short, made: "halves-from-data" },
   { name: "letters-and-marks-made-from-two-halves-out-of-data", runs: short, marks: true, made: "halves-from-data" },
   { name: "made-with-flags-out-of-data", runs: short, made: "flags-from-data" },

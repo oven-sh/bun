@@ -1,3 +1,3 @@
-import { take } from './parcel.ts';
+import { take } from "./parcel.ts";
 
 take();

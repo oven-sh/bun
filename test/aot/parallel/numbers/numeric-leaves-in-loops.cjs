@@ -1,7 +1,8 @@
 // STATISTIC: CallsInlined >= 50
 // Functions with branches that only calculate, called in loops with elements, fields, parameters and captured values: the loop has a copy of them behind guards for numbers.
 let calls = 0;
-const show = v => (typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : String(v));
+const show = v =>
+  typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : String(v);
 function branches(x) {
   let t = x * 0.5;
   if (t > 20) t = t * 1.5;
@@ -73,11 +74,29 @@ function storing(v, n) {
   }
   return s;
 }
-const counted = { valueOf() { calls++; return 24.5; } };
+const counted = {
+  valueOf() {
+    calls++;
+    return 24.5;
+  },
+};
 const lists = [
   [0, 1, 2, 3, 4, 5, 6, 7, 40, 60, 80, 100],
   [0.5, 41.25, 2.75, 63.5, -4, 5, -0, 7, 40, 60, 80, 100],
-  [NaN, Infinity, -Infinity, -0, 2147483647, -2147483648, 2147483648, 9007199254740991, 9007199254740992, 5e-324, 1e300, 4294967295],
+  [
+    NaN,
+    Infinity,
+    -Infinity,
+    -0,
+    2147483647,
+    -2147483648,
+    2147483648,
+    9007199254740991,
+    9007199254740992,
+    5e-324,
+    1e300,
+    4294967295,
+  ],
   [1, , 2, 3, , 5, 6, 7, 8, 9, 10, 11],
   [0.5, , 2.5, 3, , 5, 6, 7, 8, 9, 10, 11.5],
   [1, 2, "3", 4, "x", 5, 6, 7, 8, 9, 10, 11],
@@ -95,10 +114,36 @@ function attempt(f) {
 for (let round = 0; round < 2; round++) {
   for (const v of lists) {
     for (const n of [0, 1, 5, 12]) {
-      console.log(attempt(() => overElements(v, n)), attempt(() => bitsOverElements(v, n)), attempt(() => wavesOverElements(v, lists[(n + round) % 4], n)), calls);
+      console.log(
+        attempt(() => overElements(v, n)),
+        attempt(() => bitsOverElements(v, n)),
+        attempt(() => wavesOverElements(v, lists[(n + round) % 4], n)),
+        calls,
+      );
     }
-    console.log(attempt(() => overFields(v.map((v, k) => ({ v, k })), 12)), attempt(() => storing(v.slice(0, 8), 9)), calls);
+    console.log(
+      attempt(() =>
+        overFields(
+          v.map((v, k) => ({ v, k })),
+          12,
+        ),
+      ),
+      attempt(() => storing(v.slice(0, 8), 9)),
+      calls,
+    );
   }
 }
-for (const x of [0, 1, 50, 64.5, -0, NaN, "7", "x", undefined, null, true, counted, 3n, Symbol.iterator, {}, [5]]) console.log(attempt(() => overParameter(x, 4)), attempt(() => carried(x, 5)), calls);
-console.log(overElements(new Float64Array([1.5, 60, 80, NaN]), 4), bitsOverElements(new Int32Array([1, -2, 60, 2147483647]), 4), bitsOverElements(new Uint8Array([1, 2, 60, 255]), 4), overElements(new Float32Array([1.5, 60.1]), 2), attempt(() => overElements(new BigInt64Array(2), 2)), elements(0, 3));
+for (const x of [0, 1, 50, 64.5, -0, NaN, "7", "x", undefined, null, true, counted, 3n, Symbol.iterator, {}, [5]])
+  console.log(
+    attempt(() => overParameter(x, 4)),
+    attempt(() => carried(x, 5)),
+    calls,
+  );
+console.log(
+  overElements(new Float64Array([1.5, 60, 80, NaN]), 4),
+  bitsOverElements(new Int32Array([1, -2, 60, 2147483647]), 4),
+  bitsOverElements(new Uint8Array([1, 2, 60, 255]), 4),
+  overElements(new Float32Array([1.5, 60.1]), 2),
+  attempt(() => overElements(new BigInt64Array(2), 2)),
+  elements(0, 3),
+);

@@ -1,1 +1,2 @@
-import { sep } from "./t.mjs"; export const seen = sep;
+import { sep } from "./t.mjs";
+export const seen = sep;

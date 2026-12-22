@@ -9,7 +9,8 @@ interface Item {
 }
 
 const parse = (text: string): Item[] => JSON.parse(text);
-const items = (length: number): Item[] => parse(JSON.stringify(Array.from({ length }, (_, i) => ({ id: i, name: "n" + i, ok: i === 5, half: i / 2 }))));
+const items = (length: number): Item[] =>
+  parse(JSON.stringify(Array.from({ length }, (_, i) => ({ id: i, name: "n" + i, ok: i === 5, half: i / 2 }))));
 let seen = 0;
 
 // The functions are too large to be copied into the loop.
@@ -203,7 +204,11 @@ function halves(list: Item[], turn: number): number[] {
 
 function show(answer: unknown): string {
   if (Array.isArray(answer)) return answer.length + ":" + answer.map(x => x?.id ?? x).join("/");
-  return typeof answer === "object" && answer ? "o" + (answer as Item).id : Object.is(answer, -0) ? "-0" : String(answer);
+  return typeof answer === "object" && answer
+    ? "o" + (answer as Item).id
+    : Object.is(answer, -0)
+      ? "-0"
+      : String(answer);
 }
 
 const lists: Item[][] = [
@@ -221,8 +226,17 @@ const changes: ((list: Item[]) => unknown)[] = [
   () => {},
   list => delete list[1],
   list => Object.freeze(list),
-  list => list.push(new Proxy({ id: 3, name: "p" } as Item, { get: (target, key) => (seen++, Reflect.get(target, key)) })),
-  list => list.push({ get id() { return ++seen; }, name: "g", ok: false, half: 2 }),
+  list =>
+    list.push(new Proxy({ id: 3, name: "p" } as Item, { get: (target, key) => (seen++, Reflect.get(target, key)) })),
+  list =>
+    list.push({
+      get id() {
+        return ++seen;
+      },
+      name: "g",
+      ok: false,
+      half: 2,
+    }),
 ];
 
 for (let round = 0; round < 6; round++)

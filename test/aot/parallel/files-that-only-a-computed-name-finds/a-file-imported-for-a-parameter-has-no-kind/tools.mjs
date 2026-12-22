@@ -1,1 +1,1 @@
-export const load = (name) => import(name);
+export const load = name => import(name);

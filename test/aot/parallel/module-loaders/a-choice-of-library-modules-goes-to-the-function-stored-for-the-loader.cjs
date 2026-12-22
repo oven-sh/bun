@@ -7,7 +7,8 @@ const note = name => asked.push(name.replace(/^node:/, ""));
 const requireOfLoader = Module.prototype.require;
 const resolverOfLoader = Module._resolveFilename;
 const one = process.argv.length > 99 ? 2 : 1;
-const kind = got => (typeof got === "string" ? got : [typeof got.EOL, typeof got.parse, typeof got.join, typeof got.version].join());
+const kind = got =>
+  typeof got === "string" ? got : [typeof got.EOL, typeof got.parse, typeof got.join, typeof got.version].join();
 
 Module.prototype.require = function (name) {
   note(name);
@@ -15,9 +16,17 @@ Module.prototype.require = function (name) {
   return requireOfLoader.call(this, name === "util" ? "path" : name);
 };
 console.log(kind(require(one === 1 ? "os" : "url")), kind(require(one === 2 ? "os" : "url")), asked.splice(0).join());
-console.log(kind(require(one === 1 ? "bun:os" : "bun:url")), kind(require(one === 1 ? "node:os" : "node:url")), asked.splice(0).join());
+console.log(
+  kind(require(one === 1 ? "bun:os" : "bun:url")),
+  kind(require(one === 1 ? "node:os" : "node:url")),
+  asked.splice(0).join(),
+);
 console.log(kind(require(one === 3 ? "os" : one === 1 ? "bun:path" : "node:url")), asked.splice(0).join());
-console.log(kind(require(one === 1 ? "punycode" : "url")), kind(require(one === 1 ? "util" : "url")), asked.splice(0).join());
+console.log(
+  kind(require(one === 1 ? "punycode" : "url")),
+  kind(require(one === 1 ? "util" : "url")),
+  asked.splice(0).join(),
+);
 console.log(kind(require(one === 1 ? "bun" : "os")), kind(require(one === 2 ? "bun" : "os")), asked.splice(0).join());
 function load(first) {
   return require(first ? "os" : "url");
@@ -30,4 +39,9 @@ Module._resolveFilename = function (name, ...rest) {
   note(name);
   return resolverOfLoader.call(this, name, ...rest);
 };
-console.log(require.resolve(one === 1 ? "bun:os" : "bun:url"), require.resolve(one === 1 ? "os" : "url"), require.resolve(one === 1 ? "bun" : "os"), asked.splice(0).join());
+console.log(
+  require.resolve(one === 1 ? "bun:os" : "bun:url"),
+  require.resolve(one === 1 ? "os" : "url"),
+  require.resolve(one === 1 ? "bun" : "os"),
+  asked.splice(0).join(),
+);

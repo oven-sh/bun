@@ -110,9 +110,31 @@ function twice(s) {
   }
   return count + s;
 }
-const texts = JSON.parse(JSON.stringify(["abc1 de23, f", "", "a", "  x1 y,z ab", "äöü1 a😀b", "ab,cd.ef gh,", "日本 abcab", "q".repeat(9) + ","]));
+const texts = JSON.parse(
+  JSON.stringify([
+    "abc1 de23, f",
+    "",
+    "a",
+    "  x1 y,z ab",
+    "äöü1 a😀b",
+    "ab,cd.ef gh,",
+    "日本 abcab",
+    "q".repeat(9) + ",",
+  ]),
+);
 texts.push(("abc" + "1 d").slice(1), ("x" + "12 ab cd ef gh ij kl").substring(3));
-for (const text of texts) console.log(joined(text), truth(text), executed(text), helped(text), broken(text), returned(text), tokens(text), prefixes(text), twice(text));
+for (const text of texts)
+  console.log(
+    joined(text),
+    truth(text),
+    executed(text),
+    helped(text),
+    broken(text),
+    returned(text),
+    tokens(text),
+    prefixes(text),
+    twice(text),
+  );
 for (const other of [null, 5, ["a", "b"], { length: 2, match: () => null, slice: () => "", substring: () => "" }]) {
   for (const f of [joined, truth, executed, helped, broken, returned, tokens, prefixes, twice]) {
     try {

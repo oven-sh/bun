@@ -1,13 +1,21 @@
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
 }
 function* pick(kind: number): Generator<number> {
   switch (kind) {
-    case 0: yield 1; break;
-    case 1: yield 2; break;
-    default: return;
+    case 0:
+      yield 1;
+      break;
+    case 1:
+      yield 2;
+      break;
+    default:
+      return;
   }
 }
 function drive(list: Item[], at: number, times: number, kind: number): number {

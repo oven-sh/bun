@@ -3,11 +3,15 @@
 // Columns of sums over a window of readings. Behind its sum each column copies two levels that lie beside each other, and puts one of them, the other one or both there again: raised by the sum, or the sum itself. The levels are of 16 bits with and without a sign, read in both orders and stored in both orders, one column behind the other and two levels a column.
 const size = 128;
 const mask = 31;
-const levels = new Int16Array(size), into = new Int16Array(size);
-const words = new Uint16Array(size), intoWords = new Uint16Array(size);
-const readings = new Int16Array(size), numbers = new Float64Array(size);
+const levels = new Int16Array(size),
+  into = new Int16Array(size);
+const words = new Uint16Array(size),
+  intoWords = new Uint16Array(size);
+const readings = new Int16Array(size),
+  numbers = new Float64Array(size);
 // The tables of weights are longer than the window. A column takes twelve of them.
-const weights = new Int16Array(size), weightsOfNumbers = new Float64Array(size);
+const weights = new Int16Array(size),
+  weightsOfNumbers = new Float64Array(size);
 for (let place = 0; place < size; place++) {
   levels[place] = (place * 7919 - 20011) | 0;
   words[place] = (place * 5501 + 60013) | 0;
@@ -21,7 +25,8 @@ function raiseSecond(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     into[column] = low;
     into[column + 1] = high;
     into[column + 1] = high + sum;
@@ -33,7 +38,8 @@ function raiseFirstInTheOtherOrder(count) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
     const behind = column + 1;
-    const high = levels[behind], low = levels[column];
+    const high = levels[behind],
+      low = levels[column];
     into[behind] = high;
     into[column] = low;
     into[column] = low - sum;
@@ -44,7 +50,8 @@ function sumInPlaceOfSecond(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     into[column] = low;
     into[column + 1] = high;
     into[column + 1] = sum >> 2;
@@ -55,7 +62,8 @@ function raiseFirst(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     into[column] = low;
     into[column + 1] = high;
     into[column] = low + sum;
@@ -66,7 +74,8 @@ function sumInPlaceOfFirst(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const high = levels[column + 1], low = levels[column];
+    const high = levels[column + 1],
+      low = levels[column];
     into[column] = low;
     into[column + 1] = high;
     into[column] = sum;
@@ -77,7 +86,8 @@ function raiseBoth(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     into[column] = low;
     into[column + 1] = high;
     into[column] = low - (sum >> 4);
@@ -89,7 +99,8 @@ function raiseSecondTwice(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     into[column] = low;
     into[column + 1] = high;
     into[column + 1] = high + sum;
@@ -101,7 +112,8 @@ function keepBoth(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     into[column] = low;
     into[column + 1] = high;
     into[column + 2] = sum;
@@ -113,7 +125,8 @@ function raiseSecondOfTwo(count) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
     const at = 2 * column;
-    const low = levels[at], high = levels[at + 1];
+    const low = levels[at],
+      high = levels[at + 1];
     into[at] = low;
     into[at + 1] = high;
     into[at + 1] = high + sum;
@@ -124,7 +137,8 @@ function raiseSecondWithNumbers(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0.5;
     for (let term = 0; term < 12; term++) sum += weightsOfNumbers[term] * numbers[column + term];
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     into[column] = low;
     into[column + 1] = high;
     into[column + 1] = high + sum;
@@ -135,7 +149,8 @@ function raiseSecondOfWords(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = words[column], high = words[column + 1];
+    const low = words[column],
+      high = words[column + 1];
     intoWords[column] = low;
     intoWords[column + 1] = high;
     intoWords[column + 1] = high + sum;
@@ -146,7 +161,8 @@ function raiseFirstOfWordsWithNumbers(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0.5;
     for (let term = 0; term < 12; term++) sum += weightsOfNumbers[term] * numbers[column + term];
-    const high = words[column + 1], low = words[column];
+    const high = words[column + 1],
+      low = words[column];
     intoWords[column + 1] = high;
     intoWords[column] = low;
     intoWords[column] = low + sum;
@@ -157,7 +173,8 @@ function raiseSecondInPlace(count) {
   for (let column = 0; column < columns; column++) {
     let sum = 0;
     for (let term = 0; term < 12; term++) sum = (sum + Math.imul(weights[term], readings[column + term])) | 0;
-    const low = levels[column], high = levels[column + 1];
+    const low = levels[column],
+      high = levels[column + 1];
     levels[column] = low;
     levels[column + 1] = high;
     levels[column + 1] = high + sum;

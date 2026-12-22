@@ -1,8 +1,17 @@
 const { fullGC } = require("bun:jsc");
 globalThis.collect = () => void fullGC();
-globalThis.compiledCalls = function compiledCalls(f) { return f(); };
-globalThis.compiledThrows = function compiledThrows(i) { if (i % 2) throw new RangeError("compiled" + i); return null.x; };
-globalThis.compiledMaps = function compiledMaps(f) { return [1, 2].map(function eachOf(x) { return f(x); }); };
+globalThis.compiledCalls = function compiledCalls(f) {
+  return f();
+};
+globalThis.compiledThrows = function compiledThrows(i) {
+  if (i % 2) throw new RangeError("compiled" + i);
+  return null.x;
+};
+globalThis.compiledMaps = function compiledMaps(f) {
+  return [1, 2].map(function eachOf(x) {
+    return f(x);
+  });
+};
 globalThis.CompiledError = class CompiledError extends Error {};
 const text = `
 const lines = [];
@@ -26,4 +35,8 @@ for (let t = 0; t < 2; t++) {
   console.log((0, eval)("{" + text + "\n}//" + t));
   Error.stackTraceLimit = 10;
 }
-(function inner() { console.log(compiledCalls(() => (0, eval)("(function evaluated() { return new Error('x').stack.split('\\n').length; })()"))); })();
+(function inner() {
+  console.log(
+    compiledCalls(() => (0, eval)("(function evaluated() { return new Error('x').stack.split('\\n').length; })()")),
+  );
+})();

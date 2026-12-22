@@ -2,7 +2,10 @@
 function count(list, from, to) {
   let zeros = 0;
   for (let i = from; i < to; i++) {
-    switch (list[i]) { case 0: zeros++; }
+    switch (list[i]) {
+      case 0:
+        zeros++;
+    }
   }
   return zeros + "/" + to;
 }

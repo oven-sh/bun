@@ -7,8 +7,29 @@ const holder = {
     return (this ? "h" + this.count++ : "u") + match;
   },
 };
-const texts = ["some words here", "", "12 34", "日本 some \u{1f600} words", "ab cd ".repeat(40), "xy zw ".repeat(1500), "a$1 $& b"];
-const patterns = [/\w+/g, /\w+/, /(\w)(\w)?/g, /(\w)(\s)?(x)?/g, /(\w)(\s)?(x)?(y)?/g, /(?<first>\w)(?<rest>\w*)/g, /x*/g, /\S*/gu, /\w/gy, /S(O)/gi, /(?=o)/g, indexed];
+const texts = [
+  "some words here",
+  "",
+  "12 34",
+  "日本 some \u{1f600} words",
+  "ab cd ".repeat(40),
+  "xy zw ".repeat(1500),
+  "a$1 $& b",
+];
+const patterns = [
+  /\w+/g,
+  /\w+/,
+  /(\w)(\w)?/g,
+  /(\w)(\s)?(x)?/g,
+  /(\w)(\s)?(x)?(y)?/g,
+  /(?<first>\w)(?<rest>\w*)/g,
+  /x*/g,
+  /\S*/gu,
+  /\w/gy,
+  /S(O)/gi,
+  /(?=o)/g,
+  indexed,
+];
 const replacers = [
   match => match.length,
   match => match.toUpperCase(),
@@ -16,7 +37,18 @@ const replacers = [
   function () {
     return arguments.length + typeof arguments[arguments.length - 1] + (this === undefined);
   },
-  (...rest) => "<" + rest.map(operand => (typeof operand === "object" && operand ? Object.keys(operand).join() : String(operand).length > 12 ? "text" : String(operand))).join("/") + ">",
+  (...rest) =>
+    "<" +
+    rest
+      .map(operand =>
+        typeof operand === "object" && operand
+          ? Object.keys(operand).join()
+          : String(operand).length > 12
+            ? "text"
+            : String(operand),
+      )
+      .join("/") +
+    ">",
   match => ({ toString: () => (calls++, "O" + match) }),
   () => {
     if (++calls % 5 === 4) throw new RangeError("at " + (calls % 100));
@@ -24,7 +56,7 @@ const replacers = [
   },
   match => match.replace(/./g, unit => unit + "-"),
   match => RegExp.lastMatch + "!" + match + RegExp["$`"].length,
-  match => (indexed.lastIndex = 3, match),
+  match => ((indexed.lastIndex = 3), match),
   (match, place) => place + 0.5,
   () => -0,
   match => BigInt(match.length),

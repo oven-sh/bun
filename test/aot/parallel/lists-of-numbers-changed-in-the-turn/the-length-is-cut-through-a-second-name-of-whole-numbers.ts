@@ -17,7 +17,8 @@ function work(list: number[], second: number[]): number {
   let sum = 0;
   for (let i = 0; i < list.length && i < 9; i++) {
     if (i === 2) {
-      const it: any = second, at = i;
+      const it: any = second,
+        at = i;
       it.length = 2;
     }
     list[i] = list[i] * 2;

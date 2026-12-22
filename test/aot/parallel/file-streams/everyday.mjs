@@ -10,11 +10,20 @@ fs.writeFileSync(at("a"), Array.from({ length: 300 }, (_, i) => "line " + i).joi
 const lines = [];
 for (let round = 0; round < 12; round++) {
   lines.length = 0;
-  await pipeline(fs.createReadStream(at("a"), { highWaterMark: 100 + round }), new Transform({ transform(c, _, done) { done(null, c.toString().toUpperCase()); } }), fs.createWriteStream(at("b"), { highWaterMark: 64 }));
+  await pipeline(
+    fs.createReadStream(at("a"), { highWaterMark: 100 + round }),
+    new Transform({
+      transform(c, _, done) {
+        done(null, c.toString().toUpperCase());
+      },
+    }),
+    fs.createWriteStream(at("b"), { highWaterMark: 64 }),
+  );
   lines.push(fs.readFileSync(at("b"), "utf8").length);
   const r = fs.createReadStream(at("a"), { start: 5, end: 20, encoding: "utf8" });
   const events = [];
-  for (const name of ["open", "ready", "data", "end", "close", "error", "pause", "resume", "readable"]) if (name !== "readable") r.on(name, x => events.push(name + (typeof x === "string" ? ":" + x : "")));
+  for (const name of ["open", "ready", "data", "end", "close", "error", "pause", "resume", "readable"])
+    if (name !== "readable") r.on(name, x => events.push(name + (typeof x === "string" ? ":" + x : "")));
   await new Promise(done => r.on("close", done));
   lines.push(events.join(), r.bytesRead, r.pending, r.readableEnded, r.closed, r.readableLength, r.autoClose);
   const missing = fs.createReadStream(at("none"));
@@ -36,7 +45,17 @@ for (let round = 0; round < 12; round++) {
   const byNumber = fs.createReadStream(null, { fd, autoClose: false, end: 3 });
   lines.push((await byNumber.toArray()).join(), byNumber.fd === fd);
   fs.closeSync(fd);
-  const own = fs.createReadStream("x", { fs: { open: (p, f, m, done) => done(null, 7), read: (d, b, o, l, p, done) => { const s = own.bytesRead ? "" : "own fs"; b.write(s, o); done(null, s.length, b); }, close: (d, done) => done(null) } });
+  const own = fs.createReadStream("x", {
+    fs: {
+      open: (p, f, m, done) => done(null, 7),
+      read: (d, b, o, l, p, done) => {
+        const s = own.bytesRead ? "" : "own fs";
+        b.write(s, o);
+        done(null, s.length, b);
+      },
+      close: (d, done) => done(null),
+    },
+  });
   lines.push((await own.toArray()).join());
   const destroyed = fs.createReadStream(at("a"));
   destroyed.destroy(new Error("stop"));

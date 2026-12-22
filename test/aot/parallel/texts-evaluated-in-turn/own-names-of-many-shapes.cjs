@@ -34,5 +34,7 @@ const text = `(function () {
   return lines.join("\\n");
 })`;
 console.log((0, eval)(text)());
-const own = Object.prototype.hasOwnProperty, names = ["a", "b", "g", "missing", JSON.parse('"a"')];
-for (const object of [{ a: 1 }, { b: 2 }, new CompiledClass(), compiledObject, JSON.parse('{"a":1}'), [1], "a"]) console.log(names.map(name => own.call(object, name)).join(), names.map(name => Object.hasOwn(object, name)).join());
+const own = Object.prototype.hasOwnProperty,
+  names = ["a", "b", "g", "missing", JSON.parse('"a"')];
+for (const object of [{ a: 1 }, { b: 2 }, new CompiledClass(), compiledObject, JSON.parse('{"a":1}'), [1], "a"])
+  console.log(names.map(name => own.call(object, name)).join(), names.map(name => Object.hasOwn(object, name)).join());

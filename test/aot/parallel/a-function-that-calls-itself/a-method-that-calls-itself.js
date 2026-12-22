@@ -2,7 +2,9 @@
 const far = process.argv.length > 99 ? "y" : "";
 const size = process.argv[2] ? +process.argv[2] : 12;
 class Walk {
-  constructor() { this.seen = 0; }
+  constructor() {
+    this.seen = 0;
+  }
   go(n) {
     this.seen++;
     return n < 1 ? 1 : this.go(n - 1) + this.go(n - 1);

@@ -29,7 +29,17 @@ const project = {
 };
 
 const typed = {
-  "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, target: "es2022", module: "esnext", moduleResolution: "bundler", noEmit: true, types: [] }, include: ["src"] }),
+  "tsconfig.json": JSON.stringify({
+    compilerOptions: {
+      strict: true,
+      target: "es2022",
+      module: "esnext",
+      moduleResolution: "bundler",
+      noEmit: true,
+      types: [],
+    },
+    include: ["src"],
+  }),
   "eslint.config.mjs": `import tseslint from "typescript-eslint";
 export default tseslint.config(
   ...tseslint.configs.recommendedTypeChecked,
@@ -352,7 +362,11 @@ export const cases = [
     files: project,
     args: ["--rule", '{"id-length": ["error", { "min": 2 }], "yoda": 0}', "src/e.cjs"],
   },
-  { name: "--rule several in one", files: project, args: ["--rule", "id-length: [2, { min: 2 }], yoda: 0", "src/e.cjs"] },
+  {
+    name: "--rule several in one",
+    files: project,
+    args: ["--rule", "id-length: [2, { min: 2 }], yoda: 0", "src/e.cjs"],
+  },
   { name: "--rule with invalid options", files: project, args: ["--rule", "yoda: [2, nothing]", "a.js"] },
   { name: "--rule with an invalid severity", files: project, args: ["--rule", "yoda: 3", "a.js"] },
   {
@@ -631,15 +645,51 @@ export const cases = [
   { name: "typed fix-dry-run", files: typed, args: ["--fix-dry-run", "."] },
   { name: "typed quiet", files: typed, args: ["--quiet", "."] },
   { name: "typed byte order mark", files: { ...typed, "src/b.ts": "\uFEFF" + typed["src/b.ts"] }, args: ["src/b.ts"] },
-  { name: "typed byte order mark fix", files: { ...typed, "src/b.ts": "\uFEFF" + typed["src/b.ts"] }, args: ["--fix", "src/b.ts"] },
-  { name: "typed byte order mark fix-dry-run json", files: { ...typed, "src/b.ts": "\uFEFF" + typed["src/b.ts"] }, args: ["--fix-dry-run", "-f", "json", "src/b.ts"] },
+  {
+    name: "typed byte order mark fix",
+    files: { ...typed, "src/b.ts": "\uFEFF" + typed["src/b.ts"] },
+    args: ["--fix", "src/b.ts"],
+  },
+  {
+    name: "typed byte order mark fix-dry-run json",
+    files: { ...typed, "src/b.ts": "\uFEFF" + typed["src/b.ts"] },
+    args: ["--fix-dry-run", "-f", "json", "src/b.ts"],
+  },
   { name: "typed json", files: typed, args: ["-f", "json", "src/b.ts"] },
-  { name: "typed crlf fix", files: { ...typed, "src/b.ts": typed["src/b.ts"].replaceAll("\n", "\r\n") }, args: ["--fix", "src/b.ts"] },
-  { name: "typed stdin", files: typed, args: ["--stdin", "--stdin-filename", "src/a.ts"], stdin: 'import { later } from "./b";\nlater();\n' },
-  { name: "typed declaration file", files: { ...typed, "src/c.d.ts": "declare function f(options?: string | undefined): void;\ntype T = string | string;\n" }, args: ["src/c.d.ts"] },
-  { name: "typed syntax error in another file", files: { ...typed, "src/z.ts": "const = 1;\n" }, args: ["src/a.ts", "src/b.ts"] },
+  {
+    name: "typed crlf fix",
+    files: { ...typed, "src/b.ts": typed["src/b.ts"].replaceAll("\n", "\r\n") },
+    args: ["--fix", "src/b.ts"],
+  },
+  {
+    name: "typed stdin",
+    files: typed,
+    args: ["--stdin", "--stdin-filename", "src/a.ts"],
+    stdin: 'import { later } from "./b";\nlater();\n',
+  },
+  {
+    name: "typed declaration file",
+    files: {
+      ...typed,
+      "src/c.d.ts": "declare function f(options?: string | undefined): void;\ntype T = string | string;\n",
+    },
+    args: ["src/c.d.ts"],
+  },
+  {
+    name: "typed syntax error in another file",
+    files: { ...typed, "src/z.ts": "const = 1;\n" },
+    args: ["src/a.ts", "src/b.ts"],
+  },
   { name: "typed with a type error", files: { ...typed, "src/z.ts": 'export const z: number = "";\n' }, args: ["."] },
-  { name: "typed disable comments", files: { ...typed, "src/a.ts": 'import { later } from "./b";\n// eslint-disable-next-line @typescript-eslint/no-floating-promises\nlater();\n// eslint-disable-next-line @typescript-eslint/no-floating-promises\nexport {};\n' }, args: ["."] },
+  {
+    name: "typed disable comments",
+    files: {
+      ...typed,
+      "src/a.ts":
+        'import { later } from "./b";\n// eslint-disable-next-line @typescript-eslint/no-floating-promises\nlater();\n// eslint-disable-next-line @typescript-eslint/no-floating-promises\nexport {};\n',
+    },
+    args: ["."],
+  },
   {
     name: "typed two projects",
     files: {
@@ -654,7 +704,12 @@ export const cases = [
 
   // ───────────── bulk suppressions ─────────────
   { name: "suppress-all", files: project, args: ["--suppress-all", "."], reads: ["eslint-suppressions.json"] },
-  { name: "suppress-rule", files: project, args: ["--suppress-rule", "no-debugger", "."], reads: ["eslint-suppressions.json"] },
+  {
+    name: "suppress-rule",
+    files: project,
+    args: ["--suppress-rule", "no-debugger", "."],
+    reads: ["eslint-suppressions.json"],
+  },
   {
     name: "suppress-rule twice",
     files: project,
@@ -663,7 +718,13 @@ export const cases = [
   },
   {
     name: "suppressions are applied",
-    files: { ...project, "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 1 }, yoda: { count: 1 } }, "src/c.js": { "no-debugger": { count: 1 } } }) },
+    files: {
+      ...project,
+      "eslint-suppressions.json": JSON.stringify({
+        "a.js": { "no-debugger": { count: 1 }, yoda: { count: 1 } },
+        "src/c.js": { "no-debugger": { count: 1 } },
+      }),
+    },
     args: ["."],
   },
   {
@@ -673,27 +734,47 @@ export const cases = [
   },
   {
     name: "more errors than suppressed",
-    files: { "eslint.config.js": basic, "a.js": "debugger;\ndebugger;\n", "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 1 } } }) },
+    files: {
+      "eslint.config.js": basic,
+      "a.js": "debugger;\ndebugger;\n",
+      "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 1 } } }),
+    },
     args: ["."],
   },
   {
     name: "fewer errors than suppressed",
-    files: { "eslint.config.js": basic, "a.js": "debugger;\n", "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 2 } } }) },
+    files: {
+      "eslint.config.js": basic,
+      "a.js": "debugger;\n",
+      "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 2 } } }),
+    },
     args: ["."],
   },
   {
     name: "fewer errors than suppressed, passed",
-    files: { "eslint.config.js": basic, "a.js": "debugger;\n", "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 2 } } }) },
+    files: {
+      "eslint.config.js": basic,
+      "a.js": "debugger;\n",
+      "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 2 } } }),
+    },
     args: ["--pass-on-unpruned-suppressions", "."],
   },
   {
     name: "a suppressed rule that reports nothing",
-    files: { "eslint.config.js": basic, "a.js": "debugger;\n", "eslint-suppressions.json": JSON.stringify({ "a.js": { eqeqeq: { count: 2 } } }) },
+    files: {
+      "eslint.config.js": basic,
+      "a.js": "debugger;\n",
+      "eslint-suppressions.json": JSON.stringify({ "a.js": { eqeqeq: { count: 2 } } }),
+    },
     args: ["."],
   },
   {
     name: "warnings are not suppressed",
-    files: { "eslint.config.js": basic, "a.js": "var a = 1;\nexport { a };\n", "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-var": { count: 1 } } }) },
+    files: {
+      "eslint.config.js": basic,
+      "a.js": "var a = 1;\nexport { a };\n",
+      "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-var": { count: 1 } } }),
+    },
     args: ["--pass-on-unpruned-suppressions", "."],
   },
   {
@@ -701,18 +782,44 @@ export const cases = [
     files: {
       "eslint.config.js": basic,
       "a.js": "debugger;\n",
-      "eslint-suppressions.json": JSON.stringify({ "a.js": { "no-debugger": { count: 3 }, eqeqeq: { count: 1 } }, "gone.js": { yoda: { count: 1 } }, "eslint.config.js": { yoda: { count: 1 } } }),
+      "eslint-suppressions.json": JSON.stringify({
+        "a.js": { "no-debugger": { count: 3 }, eqeqeq: { count: 1 } },
+        "gone.js": { yoda: { count: 1 } },
+        "eslint.config.js": { yoda: { count: 1 } },
+      }),
     },
     args: ["--prune-suppressions", "."],
     reads: ["eslint-suppressions.json"],
   },
-  { name: "suppressions-location", files: project, args: ["--suppress-all", "--suppressions-location", "src/s.json", "a.js"], reads: ["src/s.json"] },
-  { name: "suppressions-location that does not exist", files: project, args: ["--suppressions-location", "nothing.json", "a.js"] },
-  { name: "suppress-all and suppress-rule", files: project, args: ["--suppress-all", "--suppress-rule", "yoda", "a.js"] },
+  {
+    name: "suppressions-location",
+    files: project,
+    args: ["--suppress-all", "--suppressions-location", "src/s.json", "a.js"],
+    reads: ["src/s.json"],
+  },
+  {
+    name: "suppressions-location that does not exist",
+    files: project,
+    args: ["--suppressions-location", "nothing.json", "a.js"],
+  },
+  {
+    name: "suppress-all and suppress-rule",
+    files: project,
+    args: ["--suppress-all", "--suppress-rule", "yoda", "a.js"],
+  },
   { name: "suppress-all and prune", files: project, args: ["--suppress-all", "--prune-suppressions", "a.js"] },
-  { name: "suppress-rule and prune", files: project, args: ["--suppress-rule", "yoda", "--prune-suppressions", "a.js"] },
+  {
+    name: "suppress-rule and prune",
+    files: project,
+    args: ["--suppress-rule", "yoda", "--prune-suppressions", "a.js"],
+  },
   { name: "suppress-all and stdin", files: project, args: ["--suppress-all", "--stdin"], stdin: bad },
-  { name: "suppressions from a subdirectory", files: { ...project, "src/eslint-suppressions.json": JSON.stringify({ "c.js": { "no-debugger": { count: 1 } } }) }, cwd: "src", args: ["c.js"] },
+  {
+    name: "suppressions from a subdirectory",
+    files: { ...project, "src/eslint-suppressions.json": JSON.stringify({ "c.js": { "no-debugger": { count: 1 } } }) },
+    cwd: "src",
+    args: ["c.js"],
+  },
   { name: "suppressions file is invalid", files: { ...project, "eslint-suppressions.json": "{" }, args: ["a.js"] },
 
   // ───────────── other commands ─────────────

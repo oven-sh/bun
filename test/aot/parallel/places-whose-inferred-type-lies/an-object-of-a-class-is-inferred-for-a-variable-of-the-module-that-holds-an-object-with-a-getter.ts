@@ -1,7 +1,15 @@
 // `Pair` is what the checker infers. The place holds an object with a getter.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -21,20 +29,47 @@ function taken<T>(value: unknown): T {
 class Pair {
   first = 1;
   second = 2;
-  sum() { return this.first + this.second; }
+  sum() {
+    return this.first + this.second;
+  }
 }
 class Turned {
   second = "two";
   first = "one";
-  sum() { return this.second + this.first; }
+  sum() {
+    return this.second + this.first;
+  }
 }
 class Words extends Int32Array {
-  get length() { return 2; }
+  get length() {
+    return 2;
+  }
 }
-const held = taken<Pair>({ get first() { return "got"; }, set first(value) {}, second: 3, sum: () => 0 });
-function use0(): unknown { return held.first; }
-function use1(): unknown { return held.second; }
-function use2(): unknown { return held.sum(); }
-function use3(): unknown { let total: any = 0; for (let at = 0; at < 3; at++) total += held.first; return total; }
-function use4(): unknown { held.first = 5; return held.sum(); }
-for (let round = 0; round < 3; round++) console.log(attempt(use0), attempt(use1), attempt(use2), attempt(use3), attempt(use4));
+const held = taken<Pair>({
+  get first() {
+    return "got";
+  },
+  set first(value) {},
+  second: 3,
+  sum: () => 0,
+});
+function use0(): unknown {
+  return held.first;
+}
+function use1(): unknown {
+  return held.second;
+}
+function use2(): unknown {
+  return held.sum();
+}
+function use3(): unknown {
+  let total: any = 0;
+  for (let at = 0; at < 3; at++) total += held.first;
+  return total;
+}
+function use4(): unknown {
+  held.first = 5;
+  return held.sum();
+}
+for (let round = 0; round < 3; round++)
+  console.log(attempt(use0), attempt(use1), attempt(use2), attempt(use3), attempt(use4));

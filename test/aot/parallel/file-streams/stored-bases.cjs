@@ -25,10 +25,27 @@ function Old(options) {
 Old.prototype = Object.create(born.Readable.prototype, { constructor: { value: Old }, old: { value: () => "old" } });
 Object.setPrototypeOf(Old, born.Readable);
 const attempts = [["as built", () => {}]];
-const stored = { none: undefined, old: Old, number: 5, bare: { prototype: undefined }, plain: { prototype: { made: "up" } }, arrow: () => {} }[which];
+const stored = {
+  none: undefined,
+  old: Old,
+  number: 5,
+  bare: { prototype: undefined },
+  plain: { prototype: { made: "up" } },
+  arrow: () => {},
+}[which];
 if (which) stream.Readable = stored;
 const lines = [];
-const tell = (name, o) => lines.push([name, o instanceof born.Readable, o instanceof born.Writable, Object.getPrototypeOf(Object.getPrototypeOf(o)) === born.Readable.prototype, typeof o.old, o.made].join(" "));
+const tell = (name, o) =>
+  lines.push(
+    [
+      name,
+      o instanceof born.Readable,
+      o instanceof born.Writable,
+      Object.getPrototypeOf(Object.getPrototypeOf(o)) === born.Readable.prototype,
+      typeof o.old,
+      o.made,
+    ].join(" "),
+  );
 (async () => {
   try {
     const r = fs.createReadStream(file, { highWaterMark: 5 });
@@ -52,7 +69,13 @@ const tell = (name, o) => lines.push([name, o instanceof born.Readable, o instan
     lines.push(e.constructor.name + " " + e.message);
   }
   try {
-    lines.push(Object.getPrototypeOf(fs.ReadStream)?.name, fs.ReadStream.name, fs.ReadStream.length, Object.getOwnPropertyNames(fs.ReadStream.prototype).sort().join(), Object.getPrototypeOf(fs.WriteStream) === born.Writable);
+    lines.push(
+      Object.getPrototypeOf(fs.ReadStream)?.name,
+      fs.ReadStream.name,
+      fs.ReadStream.length,
+      Object.getOwnPropertyNames(fs.ReadStream.prototype).sort().join(),
+      Object.getPrototypeOf(fs.WriteStream) === born.Writable,
+    );
     class Mine extends fs.ReadStream {
       constructor(p) {
         super(p, { start: 2, end: 5 });

@@ -1,5 +1,10 @@
-const w = JSON.parse('{"left":"alphabet-soup-with-noodles-and-croutons-","right":"served-in-a-bowl-of-the-finest-porcelain"}');
-const written = new Map([["alphabet-soup-with-noodles-and-croutons-served-in-a-bowl-of-the-finest-porcelain", 1], ["salad", 2]]);
+const w = JSON.parse(
+  '{"left":"alphabet-soup-with-noodles-and-croutons-","right":"served-in-a-bowl-of-the-finest-porcelain"}',
+);
+const written = new Map([
+  ["alphabet-soup-with-noodles-and-croutons-served-in-a-bowl-of-the-finest-porcelain", 1],
+  ["salad", 2],
+]);
 function mixed() {
   const made = new Map();
   for (let i = 0; i < 2; i++) made.set(i + 0.5, i);

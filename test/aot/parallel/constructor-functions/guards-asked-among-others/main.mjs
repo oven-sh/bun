@@ -4,21 +4,18 @@ try {
   Base.prototype.kind = function () {
     return "base " + this.b;
   };
-} catch (error) {
-}
+} catch (error) {}
 function Middle(a) {
   Base.call(this, a);
 }
 try {
   Object.setPrototypeOf(Middle.prototype, Base.prototype);
   console.log(JSON.stringify(new Middle(2)));
-} catch (error) {
-}
+} catch (error) {}
 const Leaf = makeLeaf();
 try {
   Last.prototype = Object.create(Leaf.prototype, { constructor: { value: Last, writable: true, configurable: true } });
-} catch (error) {
-}
+} catch (error) {}
 try {
   console.log(new Leaf(3));
 } catch (error) {

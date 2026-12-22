@@ -10,7 +10,8 @@ const Mill = {};
   Mill.Stones = Stones;
 })();
 (function () {
-  const Sack = Mill.Sack, Stones = Mill.Stones;
+  const Sack = Mill.Sack,
+    Stones = Mill.Stones;
   Stones.worn = function (grain, turns, most) {
     const left = grain - turns / 8;
     if (left !== left) return most;

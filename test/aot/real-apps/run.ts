@@ -86,7 +86,8 @@ export class Runner {
     readonly secondsPerStep = 900,
     readonly filesAtATime = 4,
   ) {
-    for (const folder of ["sources", "cache", "home", "scratch", "empty"]) mkdirSync(join(work, folder), { recursive: true });
+    for (const folder of ["sources", "cache", "home", "scratch", "empty"])
+      mkdirSync(join(work, folder), { recursive: true });
   }
 
   sourceOf(project: Project) {
@@ -102,8 +103,25 @@ export class Runner {
     const inFolder = ["/bin/sh", "-c", 'cd "$0" && exec "$@"', cwd, ...cmd];
     const started = performance.now();
     const child = Bun.spawn({
-      cmd: isJailed ? ["bash", join(here, "jail.sh"), source, scratch, "/usr/bin/env", "HOME=/tmp/home", "TMPDIR=/tmp/tmp", ...inFolder] : inFolder,
-      env: { ...environment, HOME: isJailed ? homedir() : home, TMPDIR: home, SEE: visible, BUN_INSTALL_CACHE_DIR: join(this.work, "cache") },
+      cmd: isJailed
+        ? [
+            "bash",
+            join(here, "jail.sh"),
+            source,
+            scratch,
+            "/usr/bin/env",
+            "HOME=/tmp/home",
+            "TMPDIR=/tmp/tmp",
+            ...inFolder,
+          ]
+        : inFolder,
+      env: {
+        ...environment,
+        HOME: isJailed ? homedir() : home,
+        TMPDIR: home,
+        SEE: visible,
+        BUN_INSTALL_CACHE_DIR: join(this.work, "cache"),
+      },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -126,7 +144,9 @@ export class Runner {
     const source = this.sourceOf(project);
     if (!existsSync(join(source, ".git"))) {
       mkdirSync(source, { recursive: true });
-      await $`git init -q && git remote add origin https://github.com/${project.repository} && git fetch -q --depth 1 origin ${project.commit} && git -c advice.detachedHead=false checkout -q FETCH_HEAD`.cwd(source);
+      await $`git init -q && git remote add origin https://github.com/${project.repository} && git fetch -q --depth 1 origin ${project.commit} && git -c advice.detachedHead=false checkout -q FETCH_HEAD`.cwd(
+        source,
+      );
     }
     if (existsSync(join(source, "node_modules"))) return true;
     return (await this.spawn(project, source, [this.bun, "install", "--ignore-scripts"], true)).exitCode === 0;
@@ -138,18 +158,52 @@ export class Runner {
     const config = join(source, project.directory, project.tsconfig);
     const builds = readFileSync(config, "utf8").includes('"references"');
     const empty = join(this.work, "empty");
-    const theirs = await this.spawn(project, empty, builds ? [this.tsc, "-b", config, "--pretty", "false"] : [this.tsc, "-p", config, "--noEmit", "--pretty", "false"]);
-    const ours = await this.spawn(project, empty, [this.bun, "check", ...(builds ? ["-b"] : []), "-p", config, "--no-pretty", "--all"]);
+    const theirs = await this.spawn(
+      project,
+      empty,
+      builds
+        ? [this.tsc, "-b", config, "--pretty", "false"]
+        : [this.tsc, "-p", config, "--noEmit", "--pretty", "false"],
+    );
+    const ours = await this.spawn(project, empty, [
+      this.bun,
+      "check",
+      ...(builds ? ["-b"] : []),
+      "-p",
+      config,
+      "--no-pretty",
+      "--all",
+    ]);
     const [tsc, bunCheck] = [diagnosticsIn(theirs.output, source), diagnosticsIn(ours.output, source)];
-    return { tsc: tsc.size, bunCheck: bunCheck.size, onlyTsc: [...tsc.difference(bunCheck)], onlyBunCheck: [...bunCheck.difference(tsc)] };
+    return {
+      tsc: tsc.size,
+      bunCheck: bunCheck.size,
+      onlyTsc: [...tsc.difference(bunCheck)],
+      onlyBunCheck: [...bunCheck.difference(tsc)],
+    };
   }
 
   async build(project: Project): Promise<Result["build"]> {
     const entryPoint = join(this.sourceOf(project), project.directory, project.entryPoint);
     const one = async (flags: string[]): Promise<Built> => {
       const outfile = this.usesJail ? "/tmp/executable" : join(this.work, "scratch", `${project.name}.executable`);
-      const size = ["/bin/sh", "-c", '"$@"; code=$?; stat -c "SIZE %s" "$0" 2> /dev/null || stat -f "SIZE %z" "$0" 2> /dev/null; exit $code', outfile];
-      const run = await this.spawn(project, join(this.work, "empty"), [...size, this.bun, "build", "--compile", ...flags, "--no-macros", entryPoint, "--outfile", outfile]);
+      const size = [
+        "/bin/sh",
+        "-c",
+        '"$@"; code=$?; stat -c "SIZE %s" "$0" 2> /dev/null || stat -f "SIZE %z" "$0" 2> /dev/null; exit $code',
+        outfile,
+      ];
+      const run = await this.spawn(project, join(this.work, "empty"), [
+        ...size,
+        this.bun,
+        "build",
+        "--compile",
+        ...flags,
+        "--no-macros",
+        entryPoint,
+        "--outfile",
+        outfile,
+      ]);
       rmSync(outfile, { force: true });
       return {
         exitCode: run.exitCode,
@@ -157,7 +211,10 @@ export class Runner {
         seconds: run.seconds,
         peakMegabytes: run.peakMegabytes,
         bytes: Number(/^SIZE (\d+)$/m.exec(run.output)?.[1] ?? 0),
-        firstErrors: run.output.split("\n").filter(line => /^(error|panic)\b/.test(line)).slice(0, 5),
+        firstErrors: run.output
+          .split("\n")
+          .filter(line => /^(error|panic)\b/.test(line))
+          .slice(0, 5),
       };
     };
     return { stock: await one([]), aot: await one(["--aot"]) };
@@ -175,7 +232,8 @@ export class Runner {
   async compareTestsCompiledTogether(project: Project): Promise<Compared> {
     const source = this.sourceOf(project);
     const cwd = join(source, project.directory);
-    const test = (flags: string[]) => this.spawn(project, cwd, [this.bun, "test", "--isolate", ...flags, "--timeout", "60000"]);
+    const test = (flags: string[]) =>
+      this.spawn(project, cwd, [this.bun, "test", "--isolate", ...flags, "--timeout", "60000"]);
     const [first, second, aot] = [await test([]), await test([]), await test(["--aot"])];
     return compare(readTests(first, source), readTests(second, source), readTests(aot, source));
   }
@@ -185,26 +243,50 @@ export class Runner {
     const cwd = join(source, project.directory);
     const test = (flags: string[]) => this.spawn(project, cwd, [this.bun, "test", ...flags, "--timeout", "60000"]);
     const [first, second] = [readTests(await test([]), source), readTests(await test([]), source)];
-    const waiting = [...new Set([...first.verdicts].filter(([, verdict]) => verdict === "pass").map(([name]) => name.slice(0, name.indexOf(" > "))))];
-    const all: Tests = { run: { exitCode: 0, signal: null, output: "", seconds: 0, peakMegabytes: 0 }, verdicts: new Map(), errors: new Map(), filesRefused: 0, typeErrors: 0, source };
-    const [filesNotBuilt, filesEndedBySignal]: [Compared["filesNotBuilt"] & {}, Compared["filesEndedBySignal"] & {}] = [[], []];
+    const waiting = [
+      ...new Set(
+        [...first.verdicts]
+          .filter(([, verdict]) => verdict === "pass")
+          .map(([name]) => name.slice(0, name.indexOf(" > "))),
+      ),
+    ];
+    const all: Tests = {
+      run: { exitCode: 0, signal: null, output: "", seconds: 0, peakMegabytes: 0 },
+      verdicts: new Map(),
+      errors: new Map(),
+      filesRefused: 0,
+      typeErrors: 0,
+      source,
+    };
+    const [filesNotBuilt, filesEndedBySignal]: [Compared["filesNotBuilt"] & {}, Compared["filesEndedBySignal"] & {}] = [
+      [],
+      [],
+    ];
     const filesBuiltUnchecked: Compared["filesBuiltUnchecked"] & {} = [];
     let passOnlyInCompany = 0;
     // Type errors stop a build. The jail throws away what is written, so there the files that the errors name can be marked as unchecked, and the test file runs as compiled code all the same.
     const mark = `bun=$1; test=$2; shift 2; for file; do sed -i '1s;^;// @ts-nocheck\\n;' "$file"; done; exec "$bun" test --debug-aot "$test" --timeout 60000`;
     const worker = async () => {
-      for (let file; (file = waiting.shift()); ) {
+      for (let file; (file = waiting.shift());) {
         let one = readTests(await test(["--debug-aot", "./" + file]), source);
         const unchecked = new Set<string>();
         for (let round = 0; this.usesJail && round < 5 && one.verdicts.size === 0 && !one.run.signal; round++) {
-          const named = new Set(one.run.output.matchAll(/^error: TS\d+: [^]*?\n +at (\/.+?):\d+:\d+$/gm).map(match => match[1]));
+          const named = new Set(
+            one.run.output.matchAll(/^error: TS\d+: [^]*?\n +at (\/.+?):\d+:\d+$/gm).map(match => match[1]),
+          );
           if (named.isSubsetOf(unchecked)) break;
           for (const path of named) unchecked.add(path);
-          one = readTests(await this.spawn(project, cwd, ["/bin/sh", "-c", mark, "sh", this.bun, "./" + file, ...unchecked]), source);
+          one = readTests(
+            await this.spawn(project, cwd, ["/bin/sh", "-c", mark, "sh", this.bun, "./" + file, ...unchecked]),
+            source,
+          );
         }
-        if (unchecked.size && one.verdicts.size) filesBuiltUnchecked.push({ file, unchecked: [...unchecked].map(path => path.replace(source + "/", "")) });
+        if (unchecked.size && one.verdicts.size)
+          filesBuiltUnchecked.push({ file, unchecked: [...unchecked].map(path => path.replace(source + "/", "")) });
         // The plain runs have all files in one process. A test that needs what another file left behind fails alone in plain Bun too, and does not count.
-        const lost = [...first.verdicts].filter(([name, verdict]) => verdict === "pass" && name.startsWith(file + " > ") && one.verdicts.get(name) !== "pass");
+        const lost = [...first.verdicts].filter(
+          ([name, verdict]) => verdict === "pass" && name.startsWith(file + " > ") && one.verdicts.get(name) !== "pass",
+        );
         const alone = lost.length ? readTests(await test(["./" + file]), source) : undefined;
         for (const [name] of lost) {
           if (alone!.verdicts.get(name) === "pass") continue;
@@ -218,12 +300,26 @@ export class Runner {
         all.run.peakMegabytes = Math.max(all.run.peakMegabytes, one.run.peakMegabytes);
         all.run.exitCode = Math.max(all.run.exitCode, one.run.exitCode);
         if (one.run.signal) filesEndedBySignal.push({ file, signal: one.run.signal });
-        else if (one.verdicts.size === 0) filesNotBuilt.push({ file, error: one.run.output.split("\n").find(line => /error|panic/i.test(line))?.slice(0, 300) ?? "(no message)" });
+        else if (one.verdicts.size === 0)
+          filesNotBuilt.push({
+            file,
+            error:
+              one.run.output
+                .split("\n")
+                .find(line => /error|panic/i.test(line))
+                ?.slice(0, 300) ?? "(no message)",
+          });
         all.run.signal ??= one.run.signal;
       }
     };
     await Promise.all(Array.from({ length: this.filesAtATime }, worker));
-    return { ...compare(first, second, all), filesNotBuilt, filesEndedBySignal, filesBuiltUnchecked, passOnlyInCompany };
+    return {
+      ...compare(first, second, all),
+      filesNotBuilt,
+      filesEndedBySignal,
+      filesBuiltUnchecked,
+      passOnlyInCompany,
+    };
   }
 }
 
@@ -232,7 +328,11 @@ function diagnosticsIn(output: string, source: string) {
   for (const line of output.split("\n")) {
     const match = /^(\S+?)\((\d+),(\d+)\): error (TS\d+)/.exec(line) ?? /^()()()error (TS\d+)/.exec(line);
     if (!match) continue;
-    const path = match[1].replace(/^(\.\.\/)+/, "/").replace(source + "/", "").replace(/^.*\/lib\/(lib\.[^/]+)$/, "$1").replace(/^bundled:\/\/\/libs\//, "");
+    const path = match[1]
+      .replace(/^(\.\.\/)+/, "/")
+      .replace(source + "/", "")
+      .replace(/^.*\/lib\/(lib\.[^/]+)$/, "$1")
+      .replace(/^bundled:\/\/\/libs\//, "");
     found.add(`${path}(${match[2]},${match[3]}): ${match[4]}`);
   }
   return found;
@@ -286,9 +386,17 @@ function countsOf(tests: Tests): Counts {
 
 function causeOf(block: string[], source: string) {
   const message = block.find(line => /^(\w*Error|error|panic)\b.*:/.test(line)) ?? "(no message)";
-  const frames = block.flatMap(line => (line.trim().startsWith("at ") ? (/\(?(\/[^():]+:\d+):\d+\)?$/.exec(line.trim())?.[1] ?? []) : []));
+  const frames = block.flatMap(line =>
+    line.trim().startsWith("at ") ? (/\(?(\/[^():]+:\d+):\d+\)?$/.exec(line.trim())?.[1] ?? []) : [],
+  );
   const place = frames.find(frame => frame.startsWith(source) && !frame.includes("/node_modules/")) ?? frames[0] ?? "";
-  return { message: message.replace(/ \(bun compile[^)]*\)/, " [--aot]").replace(/\d+/g, "N").replace(/"[^"]*"/g, '".."'), place: place.replace(source + "/", "") };
+  return {
+    message: message
+      .replace(/ \(bun compile[^)]*\)/, " [--aot]")
+      .replace(/\d+/g, "N")
+      .replace(/"[^"]*"/g, '".."'),
+    place: place.replace(source + "/", ""),
+  };
 }
 
 export function compare(first: Tests, second: Tests, aot: Tests): Compared {
@@ -315,20 +423,27 @@ export function compare(first: Tests, second: Tests, aot: Tests): Compared {
 
 export function rowOf(result: Result) {
   const { types, build, tests, compiled, together } = result;
-  const built = (it: Built) => (it.signal ? it.signal : it.exitCode ? `exit ${it.exitCode}` : `${it.seconds.toFixed(1)} s, ${it.peakMegabytes} MB`);
+  const built = (it: Built) =>
+    it.signal ? it.signal : it.exitCode ? `exit ${it.exitCode}` : `${it.seconds.toFixed(1)} s, ${it.peakMegabytes} MB`;
   return [
     result.name,
     result.installed === false ? "not installed" : "",
     types ? `${types.tsc} | ${types.bunCheck} (${types.onlyTsc.length + types.onlyBunCheck.length} differ)` : "",
     build ? `${built(build.stock)} | ${built(build.aot)}` : "",
     tests ? `${tests.plain.pass} | ${tests.aot.pass}` : "",
-    tests ? `${tests.failedOnlyUnderAot.length} failed, ${tests.neverReportedUnderAot.length} never reported, ${tests.filesRefused} files refused` : "",
+    tests
+      ? `${tests.failedOnlyUnderAot.length} failed, ${tests.neverReportedUnderAot.length} never reported, ${tests.filesRefused} files refused`
+      : "",
     tests?.aot.signal ?? tests?.causes[0]?.message ?? "",
     compiled ? `${compiled.plain.pass} | ${compiled.aot.pass}` : "",
-    compiled ? `${compiled.failedOnlyUnderAot.length} failed, ${compiled.neverReportedUnderAot.length} never reported, ${compiled.filesNotBuilt!.length} files not built, ${compiled.filesBuiltUnchecked!.length} built with files unchecked, ${compiled.filesEndedBySignal!.length} files ended by a signal` : "",
+    compiled
+      ? `${compiled.failedOnlyUnderAot.length} failed, ${compiled.neverReportedUnderAot.length} never reported, ${compiled.filesNotBuilt!.length} files not built, ${compiled.filesBuiltUnchecked!.length} built with files unchecked, ${compiled.filesEndedBySignal!.length} files ended by a signal`
+      : "",
     compiled?.filesEndedBySignal![0]?.file ?? compiled?.causes[0]?.message ?? "",
     together ? `${together.plain.pass} | ${together.aot.pass}` : "",
-    together ? `${together.failedOnlyUnderAot.length} failed, ${together.neverReportedUnderAot.length} never reported, ${together.filesRefused} files refused` : "",
+    together
+      ? `${together.failedOnlyUnderAot.length} failed, ${together.neverReportedUnderAot.length} never reported, ${together.filesRefused} files refused`
+      : "",
     together?.aot.signal ?? together?.causes[0]?.message ?? "",
   ].join(" | ");
 }
@@ -348,17 +463,26 @@ if (import.meta.main) {
     },
   });
   if (!positionals[0]) {
-    console.error("usage: bun run.ts <work folder> [--only <regex>] [--steps fetch,types,build,tests,compiled,together] [--jobs <n>] [--files-at-a-time <n>] [--bun <path>] [--tsc <path>] [--results <name>] [--no-jail]");
+    console.error(
+      "usage: bun run.ts <work folder> [--only <regex>] [--steps fetch,types,build,tests,compiled,together] [--jobs <n>] [--files-at-a-time <n>] [--bun <path>] [--tsc <path>] [--results <name>] [--no-jail]",
+    );
     process.exit(1);
   }
   const work = resolve(positionals[0]);
   const usesJail = !values["no-jail"] && process.platform === "linux";
-  const runner = new Runner(work, resolve(values.bun), values.tsc && resolve(values.tsc), usesJail, 900, Number(values["files-at-a-time"]));
+  const runner = new Runner(
+    work,
+    resolve(values.bun),
+    values.tsc && resolve(values.tsc),
+    usesJail,
+    900,
+    Number(values["files-at-a-time"]),
+  );
   const steps = new Set(values.steps.split(","));
   const waiting = projects.filter(project => new RegExp(values.only).test(project.name));
   const results: Result[] = [];
   const worker = async () => {
-    for (let project; (project = waiting.shift()); ) {
+    for (let project; (project = waiting.shift());) {
       const result: Result = { name: project.name };
       if (steps.has("fetch")) result.installed = await runner.fetch(project);
       if (existsSync(runner.sourceOf(project)) && statSync(runner.sourceOf(project)).isDirectory()) {

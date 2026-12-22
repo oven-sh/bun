@@ -5,16 +5,42 @@ import type { WrittenProgram } from "../generate";
 
 // L stands for the list.
 const consumers: readonly string[] = [
-  "[...L].join()", '["<", ...L, ">"].join()', "[...L, ...L].length", "[...new Set(L)].join()", "new Set(L).size", 'new Set(["z", ...L]).size', "new Set(L).has(first)",
-  "Array.from(L).join()", 'Array.from(L, value => value + "!").join()', "Array.from(new Set(L)).join()",
+  "[...L].join()",
+  '["<", ...L, ">"].join()',
+  "[...L, ...L].length",
+  "[...new Set(L)].join()",
+  "new Set(L).size",
+  'new Set(["z", ...L]).size',
+  "new Set(L).has(first)",
+  "Array.from(L).join()",
+  'Array.from(L, value => value + "!").join()',
+  "Array.from(new Set(L)).join()",
   '(() => { let all = ""; for (const value of L) all += value; return all; })()',
-  "(() => { const [one, two, ...rest] = L; return `${one} ${two} ${rest.length}`; })()", "(() => { const [one] = L; return one; })()", "(([one, two]) => `${one} ${two}`)(L)",
-  "count(...L)", "new Counted(...L).count", "String.prototype.concat.call(...L)", "[...(function* () { yield* L; })()].join()",
-  "(await Promise.all(L)).join()", "(await Promise.allSettled(L)).length", "await Promise.race(L)", "await Promise.any(L)",
-  "Object.keys(Object.groupBy(L, value => value)).join()", "Map.groupBy(L, value => value).size", "Iterator.from(L).toArray().join()",
-  "JSON.stringify(Object.fromEntries(L.map ? [...L].map(value => [value, 1]) : []))", "new Map([...L].map(value => [value, 1])).size",
+  "(() => { const [one, two, ...rest] = L; return `${one} ${two} ${rest.length}`; })()",
+  "(() => { const [one] = L; return one; })()",
+  "(([one, two]) => `${one} ${two}`)(L)",
+  "count(...L)",
+  "new Counted(...L).count",
+  "String.prototype.concat.call(...L)",
+  "[...(function* () { yield* L; })()].join()",
+  "(await Promise.all(L)).join()",
+  "(await Promise.allSettled(L)).length",
+  "await Promise.race(L)",
+  "await Promise.any(L)",
+  "Object.keys(Object.groupBy(L, value => value)).join()",
+  "Map.groupBy(L, value => value).size",
+  "Iterator.from(L).toArray().join()",
+  "JSON.stringify(Object.fromEntries(L.map ? [...L].map(value => [value, 1]) : []))",
+  "new Map([...L].map(value => [value, 1])).size",
   // These go by the elements and the length, whatever the iterator is.
-  "L.join()", "L.includes(first)", "L.indexOf(first)", "L.length", "[].concat(L).join()", "L.map(value => value).join()", "L[0]", "JSON.stringify(L)",
+  "L.join()",
+  "L.includes(first)",
+  "L.indexOf(first)",
+  "L.length",
+  "[].concat(L).join()",
+  "L.map(value => value).join()",
+  "L[0]",
+  "JSON.stringify(L)",
 ];
 
 const other = 'function* () { seen.push("asked"); yield "other"; }';
@@ -51,7 +77,7 @@ const lines = [
   'const out = (label, answer) => console.log(label, String(answer), "|", seen.splice(0).join());',
   "const count = (...all) => all.length;",
   "class Counted { constructor(...all) { this.count = all.length; } }",
-  'const first = String.fromCharCode(97);',
+  "const first = String.fromCharCode(97);",
   "const keyOfIteration = () => [Symbol.iterator][0];",
   "const always = () => Date.now() > 0;",
   `function replaceIn(list) { list[Symbol.iterator] = ${other}; }`,
@@ -61,15 +87,26 @@ let number = 0;
 for (const consumer of consumers) {
   for (const [name, way] of Object.entries(ways)) {
     const label = JSON.stringify(`${consumer} | ${name}`);
-    lines.push(`await (async () => { const list = ["a", "b", "c"]; ${way.replaceAll("L", "list")} try { out(${label}, ${consumer.replaceAll("L", "list")}); } catch (error) { out(${label}, error.constructor.name); } })();`);
+    lines.push(
+      `await (async () => { const list = ["a", "b", "c"]; ${way.replaceAll("L", "list")} try { out(${label}, ${consumer.replaceAll("L", "list")}); } catch (error) { out(${label}, error.constructor.name); } })();`,
+    );
     const variable = `held${number++}`;
     lines.push(`const ${variable} = ["a", "b", "c"]; ${way.replaceAll("L", variable)}`);
-    lines.push(`await (async () => { try { out("  in a variable", ${consumer.replaceAll("L", variable)}); } catch (error) { out("  in a variable", error.constructor.name); } })();`);
+    lines.push(
+      `await (async () => { try { out("  in a variable", ${consumer.replaceAll("L", variable)}); } catch (error) { out("  in a variable", error.constructor.name); } })();`,
+    );
     if (!way) continue;
     const late = `late${number++}`;
-    lines.push(`const ${late} = ["a", "b", "c"]; const read${late} = async () => { try { out("  asked before and behind", ${consumer.replaceAll("L", late)}); } catch (error) { out("  asked before and behind", error.constructor.name); } };`);
+    lines.push(
+      `const ${late} = ["a", "b", "c"]; const read${late} = async () => { try { out("  asked before and behind", ${consumer.replaceAll("L", late)}); } catch (error) { out("  asked before and behind", error.constructor.name); } };`,
+    );
     lines.push(`await read${late}(); ${way.replaceAll("L", late)} await read${late}();`);
   }
 }
 
-export const programs = (): WrittenProgram[] => [{ entry: "lists-whose-iteration-is-replaced.js", files: { "lists-whose-iteration-is-replaced.js": lines.join("\n") + "\n" } }];
+export const programs = (): WrittenProgram[] => [
+  {
+    entry: "lists-whose-iteration-is-replaced.js",
+    files: { "lists-whose-iteration-is-replaced.js": lines.join("\n") + "\n" },
+  },
+];

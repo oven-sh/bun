@@ -11,4 +11,8 @@ function run(from, to) {
   }
   return a;
 }
-console.log(run(JSON.parse("0"), JSON.parse("4")), run(JSON.parse("0"), JSON.parse("9")), run(JSON.parse("5"), JSON.parse("1")));
+console.log(
+  run(JSON.parse("0"), JSON.parse("4")),
+  run(JSON.parse("0"), JSON.parse("9")),
+  run(JSON.parse("5"), JSON.parse("1")),
+);

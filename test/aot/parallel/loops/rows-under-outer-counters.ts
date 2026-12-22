@@ -64,14 +64,22 @@ function shrink(rows: number[][], n: number): string {
 }
 function three(cube: number[][][], n: number): number {
   let sum = 0;
-  for (let i = 0; i < n; i++) for (let j = 0; j < i; j++) for (let k = 0; k < j; k++) sum += cube[i][j][k] - cube[k][j][i];
+  for (let i = 0; i < n; i++)
+    for (let j = 0; j < i; j++) for (let k = 0; k < j; k++) sum += cube[i][j][k] - cube[k][j][i];
   return sum;
 }
-const make = (n: number, scale: number) => Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => (i * 7 + j * 3) % 11 / scale));
+const make = (n: number, scale: number) =>
+  Array.from({ length: n }, (_, i) => Array.from({ length: n }, (_, j) => ((i * 7 + j * 3) % 11) / scale));
 for (const scale of [1, 4]) {
   console.log(below(make(5, scale)), difference(make(5, scale), 5), above(make(5, scale), 5), swap(make(5, scale), 5));
   for (const at of [1, 3, 4]) console.log(replace(make(5, scale), 5, at), drop(make(5, scale), 5, at));
-  console.log(shrink(make(5, scale), 5), three(Array.from({ length: 4 }, (_, i) => make(4, scale + i)), 4));
+  console.log(
+    shrink(make(5, scale), 5),
+    three(
+      Array.from({ length: 4 }, (_, i) => make(4, scale + i)),
+      4,
+    ),
+  );
 }
 const holed = make(5, 1);
 delete holed[3][1];
@@ -92,5 +100,10 @@ texts[3] = "text" as any;
 console.log(below(texts), difference(texts, 4));
 let reads = 0;
 const watched = make(4, 1);
-Object.defineProperty(watched, 2, { get: () => { reads++; return [reads, reads * 2, reads * 3, 4]; } });
+Object.defineProperty(watched, 2, {
+  get: () => {
+    reads++;
+    return [reads, reads * 2, reads * 3, 4];
+  },
+});
 console.log(below(watched), difference(watched, 4), reads);

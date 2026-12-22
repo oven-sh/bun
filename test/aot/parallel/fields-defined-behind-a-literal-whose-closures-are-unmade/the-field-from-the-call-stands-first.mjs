@@ -1,4 +1,8 @@
-class Crate { constructor(size) { this.size = size; } }
+class Crate {
+  constructor(size) {
+    this.size = size;
+  }
+}
 function wide(n) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

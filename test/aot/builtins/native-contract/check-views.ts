@@ -5,7 +5,15 @@ import { arrayBufferViewHasBuffer } from "bun:internal-for-testing";
 import { Unavailable, type Candidate } from "../differential/instances";
 import { Log } from "../differential/log";
 import { perform } from "../differential/observe";
-import { parameterOf, takes, type Atom, type DumpedOverload, type DumpedParameter, type OperandUse, type Table } from "../differential/table-description";
+import {
+  parameterOf,
+  takes,
+  type Atom,
+  type DumpedOverload,
+  type DumpedParameter,
+  type OperandUse,
+  type Table,
+} from "../differential/table-description";
 import type { Target } from "./targets";
 
 export type QuietTarget = Target & {
@@ -49,7 +57,8 @@ const millisecondsPerTarget = 5_000;
 const maxChangesReported = 4;
 
 // A call may give the view another prototype or names of its own.
-const getterOf = (name: string) => Reflect.getOwnPropertyDescriptor(Reflect.getPrototypeOf(Uint8Array.prototype)!, name)!.get!;
+const getterOf = (name: string) =>
+  Reflect.getOwnPropertyDescriptor(Reflect.getPrototypeOf(Uint8Array.prototype)!, name)!.get!;
 const [lengthGetter, byteLengthGetter] = [getterOf("length"), getterOf("byteLength")];
 
 export function changeOf(view: View, lengthAsMade: number): string | undefined {
@@ -61,7 +70,12 @@ export function changeOf(view: View, lengthAsMade: number): string | undefined {
 
 // The positions that the overload speaks of. Behind a rest parameter: two.
 function positionsOf({ parameters }: DumpedOverload): number {
-  return Math.max(0, ...parameters.map(({ operand }) => (operand === "this" ? 0 : "argument" in operand ? operand.argument + 1 : operand.argumentsFrom + 2)));
+  return Math.max(
+    0,
+    ...parameters.map(({ operand }) =>
+      operand === "this" ? 0 : "argument" in operand ? operand.argument + 1 : operand.argumentsFrom + 2,
+    ),
+  );
 }
 
 function fits(table: Table, overload: DumpedOverload, receiver: Atom | undefined, args: Atom[]): boolean {
@@ -89,11 +103,13 @@ function takesObjectsByClassAlone({ accepted }: DumpedParameter): boolean {
 // what it makes of the protocols, which only takes further calls away.
 function isUnknownCodeWithObjectAs(overload: DumpedOverload, parameter: DumpedParameter | null): boolean {
   if (parameter === null) return false;
-  if (parameter.uses.some(use => usesThatStoreByKey.includes(use)) || callsBeforeReturn(overload, parameter)) return true;
+  if (parameter.uses.some(use => usesThatStoreByKey.includes(use)) || callsBeforeReturn(overload, parameter))
+    return true;
   return parameter.roles.includes("DescribedWhenRefused") && !takesObjectsByClassAlone(parameter);
 }
 
-const isObjectAtom = (atom: Atom | undefined) => typeof atom === "object" || atom === "Function" || atom === "OtherObject";
+const isObjectAtom = (atom: Atom | undefined) =>
+  typeof atom === "object" || atom === "Function" || atom === "OtherObject";
 
 export async function checkViews(table: Table, target: QuietTarget): Promise<ViewReport> {
   const { name, path, mode, invocation, overload, overloads } = target;
@@ -120,11 +136,19 @@ export async function checkViews(table: Table, target: QuietTarget): Promise<Vie
     },
   });
   // `undefined` for the atom: a receiver that was made for the function.
-  const call = (receiver: { name: string; atom: Atom | undefined; create(description: string): unknown }, args: Operand[]) => {
+  const call = (
+    receiver: { name: string; atom: Atom | undefined; create(description: string): unknown },
+    args: Operand[],
+  ) => {
     const atoms = args.map(({ atom }) => atom);
     if (overloads.find(other => fits(table, other, receiver.atom, atoms)) !== overload) return;
     if (isObjectAtom(receiver.atom) && isUnknownCodeWithObjectAs(overload, overload.receiver)) return;
-    if (atoms.some((atom, position) => isObjectAtom(atom) && isUnknownCodeWithObjectAs(overload, parameterOf(overload, position)))) return;
+    if (
+      atoms.some(
+        (atom, position) => isObjectAtom(atom) && isUnknownCodeWithObjectAs(overload, parameterOf(overload, position)),
+      )
+    )
+      return;
     const description = `(${args.map(({ name }) => name).join(", ")}) on ${receiver.name}`;
     let self: unknown;
     try {
@@ -135,13 +159,21 @@ export async function checkViews(table: Table, target: QuietTarget): Promise<Vie
     }
     report.callCount++;
     try {
-      const result = perform(invocation, self, args.map(operand => operand.create(description)));
+      const result = perform(
+        invocation,
+        self,
+        args.map(operand => operand.create(description)),
+      );
       report.returned++;
       if (result instanceof Promise) result.catch(() => {});
     } catch {}
     look("behind");
   };
-  const ownReceiver = (candidate: Candidate) => ({ name: candidate.name, atom: undefined, create: () => candidate.create(new Log(), 0, { receiver: undefined }) });
+  const ownReceiver = (candidate: Candidate) => ({
+    name: candidate.name,
+    atom: undefined,
+    create: () => candidate.create(new Log(), 0, { receiver: undefined }),
+  });
 
   const positions = mode === "Get" ? 0 : positionsOf(overload);
   for (const maker of Object.keys(makers)) {
@@ -150,11 +182,19 @@ export async function checkViews(table: Table, target: QuietTarget): Promise<Vie
     const view = viewOf(maker);
     const own = target.receivers.slice(0, 2).map(ownReceiver);
     for (const beside of [...fillers, view]) {
-      if (overload.receiver) call(view, Array.from({ length: positions }, () => beside));
+      if (overload.receiver)
+        call(
+          view,
+          Array.from({ length: positions }, () => beside),
+        );
       for (const receiver of own) {
         for (let position = 0; position < positions; position++) {
           if (performance.now() > deadline) report.isCutShort = true;
-          else call(receiver, Array.from({ length: positions }, (_, index) => (index === position ? view : beside)));
+          else
+            call(
+              receiver,
+              Array.from({ length: positions }, (_, index) => (index === position ? view : beside)),
+            );
         }
       }
     }

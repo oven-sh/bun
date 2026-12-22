@@ -1,10 +1,12 @@
 // An integer that is stored into a narrow float is read back rounded.
-const single = new Float32Array(16), half = new Float16Array(16), whole = new Float64Array(16);
+const single = new Float32Array(16),
+  half = new Float16Array(16),
+  whole = new Float64Array(16);
 function stored(view, n, x) {
   let s = 0;
   for (let i = 0; i < n; i++) {
     view[i] = x;
-    s = s + (view[i] | 0) | 0;
+    s = (s + (view[i] | 0)) | 0;
   }
   return s;
 }
@@ -29,7 +31,7 @@ function inVariable() {
     let s = 0;
     for (let i = 0; i < n; i++) {
       view[i] = x;
-      s = s + (view[i] | 0) | 0;
+      s = (s + (view[i] | 0)) | 0;
     }
     return s;
   };

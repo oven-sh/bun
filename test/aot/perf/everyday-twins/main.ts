@@ -43,5 +43,7 @@ const all: Record<string, Record<string, (n: number) => number>> = {
   "two-records-in-one-literal.ts": twoRecordsInOneLiteral,
 };
 const [file, loop, turns] = process.argv.slice(2);
-if (file === undefined) for (const each of Object.keys(all)) for (const name of Object.keys(all[each]!)) console.log(each, name, all[each]![name]!(40));
+if (file === undefined)
+  for (const each of Object.keys(all))
+    for (const name of Object.keys(all[each]!)) console.log(each, name, all[each]![name]!(40));
 else console.log(all[file]![loop!]!(Number(turns)));

@@ -2,7 +2,9 @@
 const n = +process.argv[2] || 3;
 const above = made => Object.getPrototypeOf(made);
 async function f() {
-  function* gen() { yield n; }
+  function* gen() {
+    yield n;
+  }
   const a = () => gen();
   const first = a();
   await null;
@@ -10,7 +12,9 @@ async function f() {
   return above(first) === above(b());
 }
 function* g() {
-  function* gen() { yield n; }
+  function* gen() {
+    yield n;
+  }
   const a = () => gen();
   const first = a();
   yield 1;

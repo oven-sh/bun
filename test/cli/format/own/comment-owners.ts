@@ -28,7 +28,14 @@ function locStart(node: Node): number {
   const decorator = (node.declaration?.decorators ?? node.decorators)?.[0];
   return decorator ? Math.min(locStart(decorator), rangeStart(node)) : rangeStart(node);
 }
-const endsAtBody = ["ForInStatement", "ForOfStatement", "ForStatement", "LabeledStatement", "WithStatement", "WhileStatement"];
+const endsAtBody = [
+  "ForInStatement",
+  "ForOfStatement",
+  "ForStatement",
+  "LabeledStatement",
+  "WithStatement",
+  "WhileStatement",
+];
 const endsBeforeSemicolon = [
   "ExpressionStatement",
   "Directive",

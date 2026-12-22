@@ -1,7 +1,18 @@
-interface Leaf { nested: number; next: null }
-interface Nest<T> { nested: T; next: Nest<Nest<T>> | null }
-interface Wrap { inner: Nest<number> }
-interface Holder { first: Leaf; later: Wrap }
+interface Leaf {
+  nested: number;
+  next: null;
+}
+interface Nest<T> {
+  nested: T;
+  next: Nest<Nest<T>> | null;
+}
+interface Wrap {
+  inner: Nest<number>;
+}
+interface Holder {
+  first: Leaf;
+  later: Wrap;
+}
 
 function load(text: string): number {
   let work = 0;

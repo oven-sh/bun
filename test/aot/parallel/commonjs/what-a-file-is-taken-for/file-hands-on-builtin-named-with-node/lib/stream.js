@@ -1,1 +1,1 @@
-module.exports = require('node:stream');
+module.exports = require("node:stream");

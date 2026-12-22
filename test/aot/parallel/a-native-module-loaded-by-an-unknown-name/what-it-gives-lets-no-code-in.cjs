@@ -10,7 +10,11 @@ const say = async (what, act) => {
   }
 };
 (async () => {
-  for (const name of [word(98, 117, 110), word(112, 114, 111, 99, 101, 115, 115), word(110, 111, 100, 101, 58, 109, 111, 100, 117, 108, 101)]) {
+  for (const name of [
+    word(98, 117, 110),
+    word(112, 114, 111, 99, 101, 115, 115),
+    word(110, 111, 100, 101, 58, 109, 111, 100, 117, 108, 101),
+  ]) {
     for (const load of [() => require(name), () => import(name)]) {
       const found = await load();
       const holder = found.default ?? found;
@@ -21,8 +25,15 @@ const say = async (what, act) => {
         } catch {}
       }
       console.log(read > 10);
-      const method = holder[Object.getOwnPropertyNames(holder).find(key => /^[a-z]+$/.test(key) && typeof Object.getOwnPropertyDescriptor(holder, key).value === "function")];
-      await say("a function constructor", () => method[word(99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114)]("return 1")());
+      const method =
+        holder[
+          Object.getOwnPropertyNames(holder).find(
+            key => /^[a-z]+$/.test(key) && typeof Object.getOwnPropertyDescriptor(holder, key).value === "function",
+          )
+        ];
+      await say("a function constructor", () =>
+        method[word(99, 111, 110, 115, 116, 114, 117, 99, 116, 111, 114)]("return 1")(),
+      );
     }
   }
   const bun = require(word(98, 117, 110));

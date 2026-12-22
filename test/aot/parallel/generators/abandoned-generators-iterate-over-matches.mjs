@@ -12,7 +12,8 @@ function goOn() {
   for (let i = 0; i < 9; i++) {
     let r;
     try {
-      r = i === how ? raise.call(this, new Error("t" + i)) : i === how - 9 ? finish.call(this, "r") : next.call(this, i);
+      r =
+        i === how ? raise.call(this, new Error("t" + i)) : i === how - 9 ? finish.call(this, "r") : next.call(this, i);
     } catch (e) {
       log.push(e.message);
       break;
@@ -33,7 +34,8 @@ function drive(name, run, prototype) {
       r = e.message;
     }
     Object.setPrototypeOf(prototype, engines);
-    if (turn < 12 || turn === 33 || turn === 59) console.log(name, turn, inspect(r), inspect(log, { depth: 3, breakLength: Infinity }));
+    if (turn < 12 || turn === 33 || turn === 59)
+      console.log(name, turn, inspect(r), inspect(log, { depth: 3, breakLength: Infinity }));
   }
 }
 const heldPattern = /\d\d?/g;
@@ -43,8 +45,18 @@ function* literal(input) {
   yield "end";
 }
 console.log([() => literal(inputs[0])].map(make => make().next().value));
-const ownLiteral = { get value() { Object.setPrototypeOf(literal.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveLiteral(input, at) { for (const v of literal(input)) { if (at-- <= 0 && ownLiteral.value) return v; } return "none"; }
+const ownLiteral = {
+  get value() {
+    Object.setPrototypeOf(literal.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveLiteral(input, at) {
+  for (const v of literal(input)) {
+    if (at-- <= 0 && ownLiteral.value) return v;
+  }
+  return "none";
+}
 drive("literal", leaveLiteral, literal.prototype);
 
 function* parts(input) {
@@ -52,8 +64,18 @@ function* parts(input) {
   yield "end";
 }
 console.log([() => parts(inputs[0])].map(make => make().next().value));
-const ownParts = { get value() { Object.setPrototypeOf(parts.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveParts(input, at) { for (const v of parts(input)) { if (at-- <= 0 && ownParts.value) return v; } return "none"; }
+const ownParts = {
+  get value() {
+    Object.setPrototypeOf(parts.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveParts(input, at) {
+  for (const v of parts(input)) {
+    if (at-- <= 0 && ownParts.value) return v;
+  }
+  return "none";
+}
 drive("parts", leaveParts, parts.prototype);
 
 function* whole(input) {
@@ -61,8 +83,18 @@ function* whole(input) {
   yield "end";
 }
 console.log([() => whole(inputs[0])].map(make => make().next().value));
-const ownWhole = { get value() { Object.setPrototypeOf(whole.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveWhole(input, at) { for (const v of whole(input)) { if (at-- <= 0 && ownWhole.value) return v; } return "none"; }
+const ownWhole = {
+  get value() {
+    Object.setPrototypeOf(whole.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveWhole(input, at) {
+  for (const v of whole(input)) {
+    if (at-- <= 0 && ownWhole.value) return v;
+  }
+  return "none";
+}
 drive("whole", leaveWhole, whole.prototype);
 
 function* ofInput(input) {
@@ -70,8 +102,18 @@ function* ofInput(input) {
   yield "end";
 }
 console.log([() => ofInput(inputs[0])].map(make => make().next().value));
-const ownOfInput = { get value() { Object.setPrototypeOf(ofInput.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveOfInput(input, at) { for (const v of ofInput(input)) { if (at-- <= 0 && ownOfInput.value) return v; } return "none"; }
+const ownOfInput = {
+  get value() {
+    Object.setPrototypeOf(ofInput.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveOfInput(input, at) {
+  for (const v of ofInput(input)) {
+    if (at-- <= 0 && ownOfInput.value) return v;
+  }
+  return "none";
+}
 drive("ofInput", leaveOfInput, ofInput.prototype);
 
 function* ofText(input) {
@@ -84,8 +126,18 @@ function* ofText(input) {
   yield "end";
 }
 console.log([() => ofText(inputs[0])].map(make => make().next().value));
-const ownOfText = { get value() { Object.setPrototypeOf(ofText.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveOfText(input, at) { for (const v of ofText(input)) { if (at-- <= 0 && ownOfText.value) return v; } return "none"; }
+const ownOfText = {
+  get value() {
+    Object.setPrototypeOf(ofText.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveOfText(input, at) {
+  for (const v of ofText(input)) {
+    if (at-- <= 0 && ownOfText.value) return v;
+  }
+  return "none";
+}
 drive("ofText", leaveOfText, ofText.prototype);
 
 function* unicode(input) {
@@ -93,8 +145,18 @@ function* unicode(input) {
   yield "end";
 }
 console.log([() => unicode(inputs[0])].map(make => make().next().value));
-const ownUnicode = { get value() { Object.setPrototypeOf(unicode.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveUnicode(input, at) { for (const v of unicode(input)) { if (at-- <= 0 && ownUnicode.value) return v; } return "none"; }
+const ownUnicode = {
+  get value() {
+    Object.setPrototypeOf(unicode.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveUnicode(input, at) {
+  for (const v of unicode(input)) {
+    if (at-- <= 0 && ownUnicode.value) return v;
+  }
+  return "none";
+}
 drive("unicode", leaveUnicode, unicode.prototype);
 
 function* sets(input) {
@@ -102,8 +164,18 @@ function* sets(input) {
   yield "end";
 }
 console.log([() => sets(inputs[0])].map(make => make().next().value));
-const ownSets = { get value() { Object.setPrototypeOf(sets.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveSets(input, at) { for (const v of sets(input)) { if (at-- <= 0 && ownSets.value) return v; } return "none"; }
+const ownSets = {
+  get value() {
+    Object.setPrototypeOf(sets.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveSets(input, at) {
+  for (const v of sets(input)) {
+    if (at-- <= 0 && ownSets.value) return v;
+  }
+  return "none";
+}
 drive("sets", leaveSets, sets.prototype);
 
 function* held(input) {
@@ -111,8 +183,18 @@ function* held(input) {
   yield "end";
 }
 console.log([() => held(inputs[0])].map(make => make().next().value));
-const ownHeld = { get value() { Object.setPrototypeOf(held.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveHeld(input, at) { for (const v of held(input)) { if (at-- <= 0 && ownHeld.value) return v; } return "none"; }
+const ownHeld = {
+  get value() {
+    Object.setPrototypeOf(held.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveHeld(input, at) {
+  for (const v of held(input)) {
+    if (at-- <= 0 && ownHeld.value) return v;
+  }
+  return "none";
+}
 drive("held", leaveHeld, held.prototype);
 
 function* nested(input) {
@@ -123,8 +205,18 @@ function* nested(input) {
   yield "end";
 }
 console.log([() => nested(inputs[0])].map(make => make().next().value));
-const ownNested = { get value() { Object.setPrototypeOf(nested.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveNested(input, at) { for (const v of nested(input)) { if (at-- <= 0 && ownNested.value) return v; } return "none"; }
+const ownNested = {
+  get value() {
+    Object.setPrototypeOf(nested.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveNested(input, at) {
+  for (const v of nested(input)) {
+    if (at-- <= 0 && ownNested.value) return v;
+  }
+  return "none";
+}
 drive("nested", leaveNested, nested.prototype);
 
 function* underTry(input) {
@@ -143,8 +235,18 @@ function* underTry(input) {
   yield "end";
 }
 console.log([() => underTry(inputs[0])].map(make => make().next().value));
-const ownUnderTry = { get value() { Object.setPrototypeOf(underTry.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveUnderTry(input, at) { for (const v of underTry(input)) { if (at-- <= 0 && ownUnderTry.value) return v; } return "none"; }
+const ownUnderTry = {
+  get value() {
+    Object.setPrototypeOf(underTry.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveUnderTry(input, at) {
+  for (const v of underTry(input)) {
+    if (at-- <= 0 && ownUnderTry.value) return v;
+  }
+  return "none";
+}
 drive("underTry", leaveUnderTry, underTry.prototype);
 
 function* delegated(input) {
@@ -152,8 +254,18 @@ function* delegated(input) {
   yield "end";
 }
 console.log([() => delegated(inputs[0])].map(make => make().next().value));
-const ownDelegated = { get value() { Object.setPrototypeOf(delegated.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveDelegated(input, at) { for (const v of delegated(input)) { if (at-- <= 0 && ownDelegated.value) return v; } return "none"; }
+const ownDelegated = {
+  get value() {
+    Object.setPrototypeOf(delegated.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveDelegated(input, at) {
+  for (const v of delegated(input)) {
+    if (at-- <= 0 && ownDelegated.value) return v;
+  }
+  return "none";
+}
 drive("delegated", leaveDelegated, delegated.prototype);
 
 function* overTexts(input) {
@@ -161,8 +273,18 @@ function* overTexts(input) {
   yield "end";
 }
 console.log([() => overTexts(inputs[0])].map(make => make().next().value));
-const ownOverTexts = { get value() { Object.setPrototypeOf(overTexts.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveOverTexts(input, at) { for (const v of overTexts(input)) { if (at-- <= 0 && ownOverTexts.value) return v; } return "none"; }
+const ownOverTexts = {
+  get value() {
+    Object.setPrototypeOf(overTexts.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveOverTexts(input, at) {
+  for (const v of overTexts(input)) {
+    if (at-- <= 0 && ownOverTexts.value) return v;
+  }
+  return "none";
+}
 drive("overTexts", leaveOverTexts, overTexts.prototype);
 
 function* counted(input) {
@@ -171,8 +293,18 @@ function* counted(input) {
   yield "end";
 }
 console.log([() => counted(inputs[0])].map(make => make().next().value));
-const ownCounted = { get value() { Object.setPrototypeOf(counted.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveCounted(input, at) { for (const v of counted(input)) { if (at-- <= 0 && ownCounted.value) return v; } return "none"; }
+const ownCounted = {
+  get value() {
+    Object.setPrototypeOf(counted.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveCounted(input, at) {
+  for (const v of counted(input)) {
+    if (at-- <= 0 && ownCounted.value) return v;
+  }
+  return "none";
+}
 drive("counted", leaveCounted, counted.prototype);
 
 function* emptyMatches(input) {
@@ -180,6 +312,16 @@ function* emptyMatches(input) {
   yield "end";
 }
 console.log([() => emptyMatches(inputs[0])].map(make => make().next().value));
-const ownEmptyMatches = { get value() { Object.setPrototypeOf(emptyMatches.prototype, { __proto__: engines, [pick("return")]: goOn }); return 1; } };
-function leaveEmptyMatches(input, at) { for (const v of emptyMatches(input)) { if (at-- <= 0 && ownEmptyMatches.value) return v; } return "none"; }
+const ownEmptyMatches = {
+  get value() {
+    Object.setPrototypeOf(emptyMatches.prototype, { __proto__: engines, [pick("return")]: goOn });
+    return 1;
+  },
+};
+function leaveEmptyMatches(input, at) {
+  for (const v of emptyMatches(input)) {
+    if (at-- <= 0 && ownEmptyMatches.value) return v;
+  }
+  return "none";
+}
 drive("emptyMatches", leaveEmptyMatches, emptyMatches.prototype);

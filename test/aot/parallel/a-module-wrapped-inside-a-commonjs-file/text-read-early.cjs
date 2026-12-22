@@ -6,7 +6,11 @@ function width() {
   return label.length;
 }
 var require_inner = __commonJS((exports, module) => {
-  try { exports.out = String(width()); } catch (error) { exports.out = error.name; }
+  try {
+    exports.out = String(width());
+  } catch (error) {
+    exports.out = error.name;
+  }
 });
 console.log(require_inner().out);
 label = "ab".repeat(process.argv.length);

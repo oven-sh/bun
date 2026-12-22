@@ -26,15 +26,18 @@ function copyByKey(from, names) {
 
 function clone(from) {
   const copy = new Plain();
-  Object.keys(from).forEach((key) => {
+  Object.keys(from).forEach(key => {
     copy[key] = from[key];
   });
   return copy;
 }
 
-const describe = (object) => Object.entries(object).map(([key, value]) => `${key}=${Array.isArray(value) ? `[${value}]` : value}`).join();
+const describe = object =>
+  Object.entries(object)
+    .map(([key, value]) => `${key}=${Array.isArray(value) ? `[${value}]` : value}`)
+    .join();
 const seen = new Map();
-const note = (text) => seen.set(text, (seen.get(text) ?? 0) + 1);
+const note = text => seen.set(text, (seen.get(text) ?? 0) + 1);
 
 const full = new Plain().fill(7);
 for (let i = 0; i < 300; i++) {

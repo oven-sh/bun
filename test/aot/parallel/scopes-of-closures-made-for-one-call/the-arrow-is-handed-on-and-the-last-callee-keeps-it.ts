@@ -1,6 +1,12 @@
 const kept: Array<() => number> = [];
-function last(f: () => number, keep: boolean): number { if (keep) kept.push(f); return f(); }
-function middle(f: () => number, keep: boolean): number { const answer = last(f, keep); return answer + 1; }
+function last(f: () => number, keep: boolean): number {
+  if (keep) kept.push(f);
+  return f();
+}
+function middle(f: () => number, keep: boolean): number {
+  const answer = last(f, keep);
+  return answer + 1;
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
   const answer = middle(() => ++held, keep);

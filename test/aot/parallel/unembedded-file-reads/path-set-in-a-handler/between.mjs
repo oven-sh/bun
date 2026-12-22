@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-const one = { valueOf() { throw new Error("no number"); } };
+const one = {
+  valueOf() {
+    throw new Error("no number");
+  },
+};
 let path = "";
 try {
   path = join(import.meta.dirname, "set.txt");

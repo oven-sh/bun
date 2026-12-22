@@ -1,5 +1,6 @@
 import { test, vi } from "bun:test";
-const asked = Promise.withResolvers(), gate = Promise.withResolvers();
+const asked = Promise.withResolvers(),
+  gate = Promise.withResolvers();
 Bun.plugin({
   name: "late",
   setup(build) {

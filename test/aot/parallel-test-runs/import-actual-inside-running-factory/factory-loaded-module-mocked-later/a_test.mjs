@@ -5,5 +5,11 @@ test("t", async () => {
   console.log("SAID", part.kind, part.seen, globalThis.runsOfUses);
   vi.doMock("./uses.mjs");
   const mocked = await import("./uses.mjs");
-  console.log("SAID", typeof mocked.sees, mocked.sees(), jest.requireActual("./uses.mjs").sees(), globalThis.runsOfUses);
+  console.log(
+    "SAID",
+    typeof mocked.sees,
+    mocked.sees(),
+    jest.requireActual("./uses.mjs").sees(),
+    globalThis.runsOfUses,
+  );
 });

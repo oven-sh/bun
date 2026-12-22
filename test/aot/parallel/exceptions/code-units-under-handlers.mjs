@@ -30,9 +30,24 @@ function draw() {
   }
   return [this.plain, bead, this.sign];
 }
-const bad = { valueOf() { throw new Error("no number"); } };
+const bad = {
+  valueOf() {
+    throw new Error("no number");
+  },
+};
 for (let turn = 0; turn < 4; turn++) {
   log.push(scan([65, 70000, 5001, 1.5, -1]), scan([65, "66", undefined, null, true]), scan([65601, bad, 67]));
-  log.push(draw.call({ turns: 5, bead: 41, plain: 0, sign: "" }), draw.call({ turns: 3, bead: 70001, plain: 0, sign: "" }), draw.call({ turns: 3, get bead() { return this.turns > 1 ? 6000 : bad; }, plain: 0, sign: "" }));
+  log.push(
+    draw.call({ turns: 5, bead: 41, plain: 0, sign: "" }),
+    draw.call({ turns: 3, bead: 70001, plain: 0, sign: "" }),
+    draw.call({
+      turns: 3,
+      get bead() {
+        return this.turns > 1 ? 6000 : bad;
+      },
+      plain: 0,
+      sign: "",
+    }),
+  );
 }
 console.log(JSON.stringify(log));

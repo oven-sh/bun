@@ -7,7 +7,9 @@ vi.mock("./config.mjs");
 const keys = value =>
   Object.keys(value)
     .sort()
-    .map(key => key + "=" + (typeof value[key] === "function" ? "f" + vi.isMockFunction(value[key]) : String(value[key])))
+    .map(
+      key => key + "=" + (typeof value[key] === "function" ? "f" + vi.isMockFunction(value[key]) : String(value[key])),
+    )
     .join(",");
 
 test("reads the settings", async () => {

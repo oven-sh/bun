@@ -7,8 +7,10 @@
 const size = Number(process.env.SIZE ?? 2),
   copies = Number(process.env.PASSES ?? 1);
 const out = [];
-for (let copy = 0; copy < copies; copy++) out.push(`function make${copy}() { return ${"[".repeat(size)}${copy}${"]".repeat(size)}; }`);
+for (let copy = 0; copy < copies; copy++)
+  out.push(`function make${copy}() { return ${"[".repeat(size)}${copy}${"]".repeat(size)}; }`);
 out.push("let levels = 0;");
-for (let copy = 0; copy < copies; copy++) out.push(`for (let at = make${copy}(); Array.isArray(at); at = at[0]) levels++;`);
+for (let copy = 0; copy < copies; copy++)
+  out.push(`for (let at = make${copy}(); Array.isArray(at); at = at[0]) levels++;`);
 out.push("console.log(levels);");
 console.log(out.join("\n"));

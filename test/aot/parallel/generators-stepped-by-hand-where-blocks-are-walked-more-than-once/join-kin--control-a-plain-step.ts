@@ -9,7 +9,8 @@ function take(wide: boolean, at: number, walk: Walk): number {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   const options = wide ? { step: at } : { step: at + 1 };
   const step = walk.next(options.step);
-  const value = step.value, done = step.done;
+  const value = step.value,
+    done = step.done;
   if (done) return 1000 + value;
   return value + work;
 }

@@ -1,1 +1,2 @@
-console.log("SAID runs third"); export const third = 3;
+console.log("SAID runs third");
+export const third = 3;

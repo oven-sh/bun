@@ -4,7 +4,7 @@ function mk(a, t) {
   do {
     if (a[i] === t) break;
   } while (--i >= 0);
-  return (list) => {
+  return list => {
     list[i + 1] = 7;
     return list;
   };

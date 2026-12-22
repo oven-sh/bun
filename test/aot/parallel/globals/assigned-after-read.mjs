@@ -11,7 +11,9 @@ function attempt(action) {
   }
 }
 globalThis.counter = 1;
-function read() { return counter; }
+function read() {
+  return counter;
+}
 function total(rounds) {
   let sum = 0;
   for (let round = 0; round < rounds; round++) sum += counter;

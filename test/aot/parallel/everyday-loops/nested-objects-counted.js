@@ -13,6 +13,18 @@ function index(rows) {
   }
   return JSON.stringify(out);
 }
-console.log(index([["p", "abca"], ["q", "zz"], ["p", "ab"]]));
-console.log(index([[1, "x"], [1.5, "xyx"], ["1", "x"]]));
+console.log(
+  index([
+    ["p", "abca"],
+    ["q", "zz"],
+    ["p", "ab"],
+  ]),
+);
+console.log(
+  index([
+    [1, "x"],
+    [1.5, "xyx"],
+    ["1", "x"],
+  ]),
+);
 console.log(index([]), index([["n", "q"]]));

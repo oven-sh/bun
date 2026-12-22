@@ -6,7 +6,9 @@
 // COUNT: counter:RegExpMatchesInterpreted >= 1000
 "use strict";
 const most = Number(process.argv[2] ?? 64);
-const source = Array.from("q[a-z]{5}[#%][0-9]+;", unit => String.fromCharCode(unit.charCodeAt(0) + (process.pid % 1))).join("");
+const source = Array.from("q[a-z]{5}[#%][0-9]+;", unit =>
+  String.fromCharCode(unit.charCodeAt(0) + (process.pid % 1)),
+).join("");
 const literal = /q[a-z]{5}[#%][0-9]+;/g;
 const atRunTime = new RegExp("(?:" + source + ")", "g");
 const filler = JSON.parse('"the quick brown fox jumps over the lazy dog then it eats "');
@@ -24,7 +26,9 @@ function ask(text) {
     const b = atRunTime.exec(text);
     cells++;
     if (a) found++;
-    const isSame = (a ? a.index + ":" + a[0] : "none") === (b ? b.index + ":" + b[0] : "none") && literal.lastIndex === atRunTime.lastIndex;
+    const isSame =
+      (a ? a.index + ":" + a[0] : "none") === (b ? b.index + ":" + b[0] : "none") &&
+      literal.lastIndex === atRunTime.lastIndex;
     if (!isSame && wrong++ < 5) console.log("DIFFERS " + JSON.stringify([text, start, a && a.index, b && b.index]));
   }
 }
@@ -34,7 +38,11 @@ for (let length = 0; length <= most; length++) {
   plain = head + plain.slice(0, length);
   ask(plain);
   for (const piece of [...matches, ...decoys]) {
-    for (let place = head.length; place + piece.length <= plain.length + 2; place += place < 20 || place + piece.length + 20 > plain.length ? 1 : 5) {
+    for (
+      let place = head.length;
+      place + piece.length <= plain.length + 2;
+      place += place < 20 || place + piece.length + 20 > plain.length ? 1 : 5
+    ) {
       ask((plain.slice(0, place) + piece + plain.slice(place + piece.length)).slice(0, plain.length));
     }
   }

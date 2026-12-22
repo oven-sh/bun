@@ -30,5 +30,11 @@ for (const options of [
     messages.push(`${error.code}: ${error.message}`);
   }
 }
-console.log(asked, byGetter.constructor.name, byConversion.constructor.name, bytes().getReader().constructor.name, bytes().getReader(null).constructor.name);
+console.log(
+  asked,
+  byGetter.constructor.name,
+  byConversion.constructor.name,
+  bytes().getReader().constructor.name,
+  bytes().getReader(null).constructor.name,
+);
 console.log(messages.join("\n"));

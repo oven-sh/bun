@@ -1,1 +1,2 @@
-exports.round = "commonjs"; exports.other = 2;
+exports.round = "commonjs";
+exports.other = 2;

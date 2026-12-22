@@ -2,7 +2,16 @@
 const pair = /(\d+)-(\d+)/;
 const every = /([a-z])\d/g;
 const rules = { tag: /<([a-z]+)>/ };
-const left = () => JSON.stringify([RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext, RegExp.input]);
+const left = () =>
+  JSON.stringify([
+    RegExp.lastMatch,
+    RegExp.$1,
+    RegExp.$2,
+    RegExp.lastParen,
+    RegExp.leftContext,
+    RegExp.rightContext,
+    RegExp.input,
+  ]);
 const said = [];
 const deeds = [
   text => pair.test(text),

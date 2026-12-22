@@ -54,7 +54,8 @@ export const mostTurnsOfLoopWithoutCopy = 2 ** 20;
 export const fewestTurnsThatTakeTheCopy = mostTurnsOfLoopWithoutCopy + 4096;
 export function runsOfReading(turns: number) {
   const quarter = turns >> 2;
-  if (turns <= mostTurnsOfLoopWithoutCopy || quarter >= fewestTurnsThatTakeTheCopy) return { short: quarter, long: turns };
+  if (turns <= mostTurnsOfLoopWithoutCopy || quarter >= fewestTurnsThatTakeTheCopy)
+    return { short: quarter, long: turns };
   if (turns <= 2 * mostTurnsOfLoopWithoutCopy) return { short: quarter, long: mostTurnsOfLoopWithoutCopy };
   return { short: fewestTurnsThatTakeTheCopy, long: turns };
 }

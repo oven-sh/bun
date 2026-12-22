@@ -1,4 +1,8 @@
-interface Wrapper<T> { map<R>(f: (value: T, index: number) => R): Wrapper<R>; filter(f: (value: T) => boolean): Wrapper<T>; value(): T[]; }
+interface Wrapper<T> {
+  map<R>(f: (value: T, index: number) => R): Wrapper<R>;
+  filter(f: (value: T) => boolean): Wrapper<T>;
+  value(): T[];
+}
 declare function lodashish<T>(value: T[]): Wrapper<T>;
 declare namespace lodashish {
   function get(object: unknown, path: string | string[], fallback?: unknown): any;

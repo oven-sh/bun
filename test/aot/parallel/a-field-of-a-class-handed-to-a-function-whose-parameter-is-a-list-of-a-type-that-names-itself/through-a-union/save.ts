@@ -1,2 +1,4 @@
 export type Nested = number | (string | Nested[])[];
-export function save(items: Nested[]): number { return items.length; }
+export function save(items: Nested[]): number {
+  return items.length;
+}

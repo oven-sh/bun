@@ -1,5 +1,11 @@
 import { test, vi } from "bun:test";
-const tried = async read => { try { return String(await read()); } catch (error) { return "threw " + error.name; } };
+const tried = async read => {
+  try {
+    return String(await read());
+  } catch (error) {
+    return "threw " + error.name;
+  }
+};
 import "./user.mjs";
 test("t", async () => {
   vi.doMock("./part.mjs", () => ({ kept: 10 }));

@@ -35,31 +35,85 @@ const sources: readonly (readonly [name: string, make: string])[] = [
 type Callee = readonly [name: string, text: string, isConstructor?: true, answer?: (call: string) => string];
 const callees: readonly Callee[] = [
   ["a-rest-parameter", `function F(...rest: unknown[]): string {\n  return digest(rest);\n}`],
-  ["a-rest-parameter-behind-two", `function F(a?: unknown, b?: unknown, ...rest: unknown[]): string {\n  return digest(arguments.length < 2 ? [a, b].slice(0, arguments.length) : [a, b, ...rest]);\n}`],
+  [
+    "a-rest-parameter-behind-two",
+    `function F(a?: unknown, b?: unknown, ...rest: unknown[]): string {\n  return digest(arguments.length < 2 ? [a, b].slice(0, arguments.length) : [a, b, ...rest]);\n}`,
+  ],
   ["arguments", `function F(): string {\n  return digest(arguments);\n}`],
-  ["arguments-and-parameters", `function F(a?: unknown, b?: unknown, c?: unknown): string {\n  const n = arguments.length;\n  if (n > 0 && a !== arguments[0]) return "a";\n  if (n > 2 && c !== arguments[2]) return "c";\n  return digest(arguments);\n}`],
-  ["default-values", `function F(a: unknown = "d", b: unknown = [a], ...rest: unknown[]): string {\n  return digest(Array.prototype.slice.call(arguments));\n}`],
+  [
+    "arguments-and-parameters",
+    `function F(a?: unknown, b?: unknown, c?: unknown): string {\n  const n = arguments.length;\n  if (n > 0 && a !== arguments[0]) return "a";\n  if (n > 2 && c !== arguments[2]) return "c";\n  return digest(arguments);\n}`,
+  ],
+  [
+    "default-values",
+    `function F(a: unknown = "d", b: unknown = [a], ...rest: unknown[]): string {\n  return digest(Array.prototype.slice.call(arguments));\n}`,
+  ],
   ["an-arrow", `const F = (...rest: unknown[]): string => digest(rest);`],
-  ["a-method", `const holderF = {\n  tag: 1,\n  run(...rest: unknown[]): string {\n    return this.tag === 1 ? digest(rest) : "this";\n  },\n};\nconst F = holderF.run.bind(holderF);`],
-  ["a-generator", `function* generatorF(...rest: unknown[]): Generator<string, void, unknown> {\n  yield digest(rest);\n}\nfunction F(...rest: unknown[]): string {\n  return generatorF(...rest).next().value as string;\n}`],
-  ["a-generator-that-reads-arguments", `function* generatorF(): Generator<string, void, unknown> {\n  yield digest(arguments);\n}\nfunction F(): string {\n  return generatorF.apply(null, arguments as any).next().value as string;\n}`],
-  ["a-bound-function", `const F = function (this: unknown, ...rest: unknown[]): string {\n  return digest(rest);\n}.bind(null);`],
-  ["a-proxy", `const F: (...rest: unknown[]) => string = new Proxy(nothing as any, { apply: (_target, _self, given) => digest(given) });`],
-  ["a-function-called-as-a-value", `(globalThis as any).valueF = function (...rest: unknown[]): string {\n  return digest(rest);\n};\nconst F: (...rest: unknown[]) => string = (globalThis as any)[Object.keys(globalThis).find(key => key === "valueF")!];`],
-  ["text-at-run-time", `const F: (...rest: unknown[]) => string = new Function("digest", "return function () { return digest(arguments); }")(digest);`],
-  ["hands-everything-on", `function innerF(...rest: unknown[]): string {\n  return digest(rest);\n}\nfunction F(...rest: unknown[]): string {\n  return innerF(...rest);\n}`],
-  ["hands-its-arguments-on", `function innerF(): string {\n  return digest(arguments);\n}\nfunction F(): string {\n  return innerF.apply(null, arguments as any);\n}`],
-  ["a-constructor", `class F {\n  answer: string;\n  constructor(...rest: unknown[]) {\n    this.answer = digest(rest);\n  }\n}`, true],
-  ["a-derived-constructor", `class BaseF {\n  answer: string;\n  constructor(...rest: unknown[]) {\n    this.answer = digest(rest);\n  }\n}\nclass F extends BaseF {\n  constructor(...rest: unknown[]) {\n    super(...rest);\n  }\n}`, true],
-  ["a-derived-class-without-a-constructor", `class BaseF {\n  answer: string;\n  constructor() {\n    this.answer = digest(arguments);\n  }\n}\nclass F extends BaseF {\n  extra = 1;\n}`, true],
+  [
+    "a-method",
+    `const holderF = {\n  tag: 1,\n  run(...rest: unknown[]): string {\n    return this.tag === 1 ? digest(rest) : "this";\n  },\n};\nconst F = holderF.run.bind(holderF);`,
+  ],
+  [
+    "a-generator",
+    `function* generatorF(...rest: unknown[]): Generator<string, void, unknown> {\n  yield digest(rest);\n}\nfunction F(...rest: unknown[]): string {\n  return generatorF(...rest).next().value as string;\n}`,
+  ],
+  [
+    "a-generator-that-reads-arguments",
+    `function* generatorF(): Generator<string, void, unknown> {\n  yield digest(arguments);\n}\nfunction F(): string {\n  return generatorF.apply(null, arguments as any).next().value as string;\n}`,
+  ],
+  [
+    "a-bound-function",
+    `const F = function (this: unknown, ...rest: unknown[]): string {\n  return digest(rest);\n}.bind(null);`,
+  ],
+  [
+    "a-proxy",
+    `const F: (...rest: unknown[]) => string = new Proxy(nothing as any, { apply: (_target, _self, given) => digest(given) });`,
+  ],
+  [
+    "a-function-called-as-a-value",
+    `(globalThis as any).valueF = function (...rest: unknown[]): string {\n  return digest(rest);\n};\nconst F: (...rest: unknown[]) => string = (globalThis as any)[Object.keys(globalThis).find(key => key === "valueF")!];`,
+  ],
+  [
+    "text-at-run-time",
+    `const F: (...rest: unknown[]) => string = new Function("digest", "return function () { return digest(arguments); }")(digest);`,
+  ],
+  [
+    "hands-everything-on",
+    `function innerF(...rest: unknown[]): string {\n  return digest(rest);\n}\nfunction F(...rest: unknown[]): string {\n  return innerF(...rest);\n}`,
+  ],
+  [
+    "hands-its-arguments-on",
+    `function innerF(): string {\n  return digest(arguments);\n}\nfunction F(): string {\n  return innerF.apply(null, arguments as any);\n}`,
+  ],
+  [
+    "a-constructor",
+    `class F {\n  answer: string;\n  constructor(...rest: unknown[]) {\n    this.answer = digest(rest);\n  }\n}`,
+    true,
+  ],
+  [
+    "a-derived-constructor",
+    `class BaseF {\n  answer: string;\n  constructor(...rest: unknown[]) {\n    this.answer = digest(rest);\n  }\n}\nclass F extends BaseF {\n  constructor(...rest: unknown[]) {\n    super(...rest);\n  }\n}`,
+    true,
+  ],
+  [
+    "a-derived-class-without-a-constructor",
+    `class BaseF {\n  answer: string;\n  constructor() {\n    this.answer = digest(arguments);\n  }\n}\nclass F extends BaseF {\n  extra = 1;\n}`,
+    true,
+  ],
   ["a-constructor-function", `const F: any = function (this: any) {\n  this.answer = digest(arguments);\n};`, true],
 ];
 
 // An async callee finishes later; the call itself must return.
 const asyncCallees: readonly Callee[] = [
   ["an-async-function", `async function F(...rest: unknown[]): Promise<string> {\n  return digest(rest);\n}`],
-  ["an-async-function-that-reads-arguments", `async function F(): Promise<string> {\n  await null;\n  return digest(arguments);\n}`],
-  ["an-async-generator", `async function* generatorF(...rest: unknown[]): AsyncGenerator<string, void, unknown> {\n  yield digest(rest);\n}\nasync function F(...rest: unknown[]): Promise<string> {\n  return (await generatorF(...rest).next()).value as string;\n}`],
+  [
+    "an-async-function-that-reads-arguments",
+    `async function F(): Promise<string> {\n  await null;\n  return digest(arguments);\n}`,
+  ],
+  [
+    "an-async-generator",
+    `async function* generatorF(...rest: unknown[]): AsyncGenerator<string, void, unknown> {\n  yield digest(rest);\n}\nasync function F(...rest: unknown[]): Promise<string> {\n  return (await generatorF(...rest).next()).value as string;\n}`,
+  ],
 ];
 
 // `L` is the array. Each result depends only on the array.
@@ -70,13 +124,23 @@ const builtIns: readonly (readonly [name: string, call: string, expected: string
   ["from-char-code-apply", `String.fromCharCode.apply(null, L).length`, `L.length`, "integers"],
   ["array-of", `digest(Array.of(...L))`, `digest(L)`, ""],
   ["push", `(() => { const grown: unknown[] = []; grown.push(...L); return digest(grown); })()`, `digest(L)`, ""],
-  ["push-apply", `(() => { const grown: unknown[] = [1]; Array.prototype.push.apply(grown, L); return grown.length; })()`, `L.length + 1`, ""],
+  [
+    "push-apply",
+    `(() => { const grown: unknown[] = [1]; Array.prototype.push.apply(grown, L); return grown.length; })()`,
+    `L.length + 1`,
+    "",
+  ],
   ["unshift", `(() => { const grown: unknown[] = [1]; return grown.unshift(...L); })()`, `L.length + 1`, ""],
   ["concat", `([] as unknown[]).concat(...L).length >= 0`, `true`, ""],
   ["object-assign", `Object.keys(Object.assign({}, ...L)).length >= 0`, `true`, "objects"],
   ["path-join", `path.join(...L).length > 0`, `true`, "texts"],
   ["util-format", `typeof util.format(...L)`, `"string"`, ""],
-  ["reflect-apply-of-a-built-in", `Reflect.apply(Math.max, null, L)`, `L.length ? L.length - 1 : -Infinity`, "integers"],
+  [
+    "reflect-apply-of-a-built-in",
+    `Reflect.apply(Math.max, null, L)`,
+    `L.length ? L.length - 1 : -Infinity`,
+    "integers",
+  ],
 ];
 
 // `F` is the callee, `L` the array.
@@ -104,7 +168,11 @@ export function generate(random: Random): string {
   const cases = random.between(2, 5);
   const runs: string[] = [];
   for (let id = 1; id <= cases; id++) {
-    const kind = random.weighted([[5, "callee"], [2, "async"], [2, "built-in"]] as const);
+    const kind = random.weighted([
+      [5, "callee"],
+      [2, "async"],
+      [2, "built-in"],
+    ] as const);
     let [sourceName, make] = pick(sources);
     let call: string, expected: string, name: string;
     if (kind === "built-in") {
@@ -139,7 +207,15 @@ function try${id}(n: number): void {
     note("${id} ${name}", error);
   }
 }`);
-    const sizes = random.sample([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64, 65, 127, 129, 255, 257, 1000, 4095, 4097, 10000, 32767, 65535, 65536, 65537, 100000, 125000, 200000, 500000, 1000000, 3000000], random.between(6, 14)).sort((a, b) => a - b);
+    const sizes = random
+      .sample(
+        [
+          0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 33, 63, 64, 65, 127, 129, 255, 257, 1000, 4095, 4097, 10000,
+          32767, 65535, 65536, 65537, 100000, 125000, 200000, 500000, 1000000, 3000000,
+        ],
+        random.between(6, 14),
+      )
+      .sort((a, b) => a - b);
     runs.push(`for (const n of [${sizes.join(", ")}]) try${id}(n);`);
     // While unwinding: each additional argument takes eight bytes of the remaining stack.
     const most = pick([16, 40, 40, 100]);
@@ -147,18 +223,27 @@ function try${id}(n: number): void {
     text.push(`for (let n = 0; n <= ${most * by}; n += ${by}) list${id}(n);
 let tried${id} = 0;
 function down${id}(level: number): number {
-  ${pick(["", "const kept = [level];", "const kept = level + 0.5, more = \"k\" + level;"])}
+  ${pick(["", "const kept = [level];", 'const kept = level + 0.5, more = "k" + level;'])}
   try {
     return down${id}(level + 1) + 1;
-  } ${pick(["catch (error) {\n    if (tried_ID++ < 400) for (let n = 0; n <= MOST; n += BY) try_ID(n);\n    throw error;\n  }", "finally {\n    if (tried_ID++ < 400) for (let n = 0; n <= MOST; n += BY) try_ID(n);\n  }", "catch (error) {\n    if (tried_ID++ < 4000) try_ID((tried_ID % COUNT) * BY);\n    throw error;\n  }"])
+  } ${pick([
+    "catch (error) {\n    if (tried_ID++ < 400) for (let n = 0; n <= MOST; n += BY) try_ID(n);\n    throw error;\n  }",
+    "finally {\n    if (tried_ID++ < 400) for (let n = 0; n <= MOST; n += BY) try_ID(n);\n  }",
+    "catch (error) {\n    if (tried_ID++ < 4000) try_ID((tried_ID % COUNT) * BY);\n    throw error;\n  }",
+  ])
     .replaceAll("_ID", String(id))
     .replaceAll("MOST", String(most * by))
     .replaceAll("COUNT", String(most + 1))
     .replaceAll("BY", String(by))}
 }`);
-    runs.push(`try {\n  down${id}(0);\n  console.log("${id} came back");\n} catch (error) {\n  console.log("${id}", error instanceof RangeError ? "fine" : "thrown " + String(error));\n}\nfor (const n of [0, 1, 5, 64, 1000]) try${id}(n);`);
+    runs.push(
+      `try {\n  down${id}(0);\n  console.log("${id} came back");\n} catch (error) {\n  console.log("${id}", error instanceof RangeError ? "fine" : "thrown " + String(error));\n}\nfor (const n of [0, 1, 5, 64, 1000]) try${id}(n);`,
+    );
   }
-  text.push(random.shuffled(runs.filter((_, at) => at % 2 === 0)).join("\n"), runs.filter((_, at) => at % 2 === 1).join("\n"));
+  text.push(
+    random.shuffled(runs.filter((_, at) => at % 2 === 0)).join("\n"),
+    runs.filter((_, at) => at % 2 === 1).join("\n"),
+  );
   text.push(`await new Promise(resolve => setTimeout(resolve, 5));
 console.log("strange: " + [...strange].sort().join(", "));
 console.log("wrong: " + [...wrong].sort().join(", "));`);

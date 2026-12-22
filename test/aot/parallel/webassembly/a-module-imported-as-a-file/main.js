@@ -20,5 +20,12 @@ const run = bytes => {
 console.log(typeof written, written === asked);
 console.log("read by node:fs", run(fs.readFileSync(written)));
 console.log("read by Bun.file", run(new Uint8Array(await Bun.file(asked).arrayBuffer())));
-console.log("instantiate", (await WebAssembly.instantiate(fs.readFileSync(asked), imports())).instance.exports.plus77(2));
-console.log("only the name", JSON.stringify(fs.readFileSync(words, "utf8")), WebAssembly.validate(fs.readFileSync(words)));
+console.log(
+  "instantiate",
+  (await WebAssembly.instantiate(fs.readFileSync(asked), imports())).instance.exports.plus77(2),
+);
+console.log(
+  "only the name",
+  JSON.stringify(fs.readFileSync(words, "utf8")),
+  WebAssembly.validate(fs.readFileSync(words)),
+);

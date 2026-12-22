@@ -12,7 +12,8 @@ const server = Bun.serve({
       const country = query.get("country") ?? "";
       const grams = Number(query.get("grams"));
       const base = baseCents[country];
-      if (base === undefined || !Number.isInteger(grams) || grams < 1) return Response.json({ error: "invalid parcel" }, { status: 400 });
+      if (base === undefined || !Number.isInteger(grams) || grams < 1)
+        return Response.json({ error: "invalid parcel" }, { status: 400 });
       const steps = Math.floor(grams / 100);
       return Response.json({
         carrier: "Northwind Freight",

@@ -30,4 +30,12 @@ function area(box) {
   return sum;
 }
 console.log(area({ width: 3, height: 4 }), area(JSON.parse('{"cached":"","width":5,"height":6}')));
-console.log(area({ width: 2 ** 40, height: 9 }), area({ get height() { return 5; }, width: "3" }));
+console.log(
+  area({ width: 2 ** 40, height: 9 }),
+  area({
+    get height() {
+      return 5;
+    },
+    width: "3",
+  }),
+);

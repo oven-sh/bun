@@ -20,10 +20,15 @@ const attempt = (run: () => void) => {
 const module = new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()));
 for (let round = 0; round < 2; round++) {
   const exports = new WebAssembly.Instance(module).exports as any;
-  console.log(hash(new Uint8Array(exports.memory.buffer)), attempt(() => exports.initializeAgain(0)), attempt(() => exports.initializeAgain(1)));
+  console.log(
+    hash(new Uint8Array(exports.memory.buffer)),
+    attempt(() => exports.initializeAgain(0)),
+    attempt(() => exports.initializeAgain(1)),
+  );
 }
 
-const unsigned = (value: number): number[] => (value < 0x80 ? [value] : [(value & 0x7f) | 0x80, ...unsigned(value >>> 7)]);
+const unsigned = (value: number): number[] =>
+  value < 0x80 ? [value] : [(value & 0x7f) | 0x80, ...unsigned(value >>> 7)];
 const signed = (value: number): number[] => (value < 0x40 ? [value] : [(value & 0x7f) | 0x80, ...signed(value >>> 7)]);
 const section = (id: number, body: number[]) => [id, ...unsigned(body.length), ...body];
 const header = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
@@ -35,7 +40,9 @@ function makeModule(kinds: string, size: number) {
     const start = kind === "p" ? [1] : kind === "a" ? [0, ...at] : [2, 0, ...at];
     return [...start, ...unsigned(size), ...bytes(index)];
   });
-  const copy = [...kinds].flatMap((kind, index) => (kind === "p" ? [0x41, ...signed(64 * index), 0x41, 0, 0x41, ...signed(size), 0xfc, 8, ...unsigned(index), 0] : []));
+  const copy = [...kinds].flatMap((kind, index) =>
+    kind === "p" ? [0x41, ...signed(64 * index), 0x41, 0, 0x41, ...signed(size), 0xfc, 8, ...unsigned(index), 0] : [],
+  );
   const code = [0, ...copy, 0x0b];
   return new Uint8Array([
     ...header,
@@ -48,7 +55,22 @@ function makeModule(kinds: string, size: number) {
     ...section(11, [...unsigned(kinds.length), ...segments]),
   ]);
 }
-for (const kinds of ["p", "pp", "ppppp", "ap", "pa", "aaap", "mp", "pm", "am", "mm", "apapap", "p".repeat(700), "a".repeat(300) + "p".repeat(300), "apm".repeat(200)]) {
+for (const kinds of [
+  "p",
+  "pp",
+  "ppppp",
+  "ap",
+  "pa",
+  "aaap",
+  "mp",
+  "pm",
+  "am",
+  "mm",
+  "apapap",
+  "p".repeat(700),
+  "a".repeat(300) + "p".repeat(300),
+  "apm".repeat(200),
+]) {
   for (const size of [0, 1, 5, 100]) {
     const exports = new WebAssembly.Instance(new WebAssembly.Module(makeModule(kinds, size))).exports as any;
     const before = hash(new Uint8Array(exports.m.buffer));

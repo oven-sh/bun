@@ -1,12 +1,20 @@
 // Names that functions hold themselves, read while the class is being defined and declared as static fields behind that.
 const seen = [];
 class C {
-  static m() { return "m"; }
-  static { seen.push(this.m(), this.name, this.length, typeof this.prototype, Object.hasOwn(this, "name"), this.never); }
+  static m() {
+    return "m";
+  }
+  static {
+    seen.push(this.m(), this.name, this.length, typeof this.prototype, Object.hasOwn(this, "name"), this.never);
+  }
   static name = "declared";
-  static { seen.push(this.name, Reflect.ownKeys(this).join()); }
+  static {
+    seen.push(this.name, Reflect.ownKeys(this).join());
+  }
   static length = 7;
-  static { seen.push(this.length, C.name, C.m()); }
+  static {
+    seen.push(this.length, C.name, C.m());
+  }
   static later = C.name + C.length;
 }
 console.log(seen.map(String).join(" "));

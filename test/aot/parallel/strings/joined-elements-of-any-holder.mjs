@@ -33,15 +33,42 @@ const holders = [
   new BigInt64Array([1n, 1n]),
   Buffer.from("aab"),
   { length: 3, 0: "x", 1: "x", 2: { toString: () => ((log += "t"), "o") } },
-  { length: 2, get 0() { log += "g"; return "a"; }, 1: "a" },
-  { get length() { log += "l"; return log.length < 9 ? 2 : 0; }, 0: 1, 1: 2 },
+  {
+    length: 2,
+    get 0() {
+      log += "g";
+      return "a";
+    },
+    1: "a",
+  },
+  {
+    get length() {
+      log += "l";
+      return log.length < 9 ? 2 : 0;
+    },
+    0: 1,
+    1: 2,
+  },
   { length: "2", 0: "a", 1: "b" },
   { length: { valueOf: () => ((log += "v"), 2) }, 0: Symbol.iterator.description, 1: "b" },
   [Symbol("s"), Symbol("s")],
   [{ valueOf: () => ((log += "o"), 7) }, "a"],
-  (function () { return arguments; })("p", "p", "q"),
-  new Proxy(["a", "a"], { get(t, k) { log += String(k)[0]; return t[k]; } }),
-  Object.setPrototypeOf(["a", , "a"], { __proto__: Array.prototype, get 1() { log += "h"; return "a"; } }),
+  (function () {
+    return arguments;
+  })("p", "p", "q"),
+  new Proxy(["a", "a"], {
+    get(t, k) {
+      log += String(k)[0];
+      return t[k];
+    },
+  }),
+  Object.setPrototypeOf(["a", , "a"], {
+    __proto__: Array.prototype,
+    get 1() {
+      log += "h";
+      return "a";
+    },
+  }),
   null,
   undefined,
   5,

@@ -8,7 +8,11 @@ test("an original loaded while another factory of the same file is pending links
   const ran = (globalThis.ran = []);
   let open;
   const gate = new Promise(done => (open = done));
-  vi.doMock("./kettle.mjs", async () => { ran.push("early factory"); await gate; return { name: "early" }; });
+  vi.doMock("./kettle.mjs", async () => {
+    ran.push("early factory");
+    await gate;
+    return { name: "early" };
+  });
   const held = import("./kettle.mjs");
   await settle();
   vi.doMock("./tray.mjs", async original => ({ ...(await original()), more: 1 }));

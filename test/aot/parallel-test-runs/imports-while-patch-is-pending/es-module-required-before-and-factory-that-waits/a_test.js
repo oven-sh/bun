@@ -11,5 +11,10 @@ test("t", async () => {
   console.log((await import("./dep.mjs")).value(), globalThis.ran);
   const loading = load();
   gate.resolve();
-  console.log((await loading).value(), require("./dep.mjs").value(), (await import("./dep.mjs")).value(), globalThis.ran);
+  console.log(
+    (await loading).value(),
+    require("./dep.mjs").value(),
+    (await import("./dep.mjs")).value(),
+    globalThis.ran,
+  );
 });

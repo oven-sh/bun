@@ -2,7 +2,17 @@
 const log = [];
 function M() {
   this.b = 7;
-  Object.defineProperty(this, "b", { configurable: true, enumerable: true, get() { log.push("get"); return 4; }, set(value) { log.push("set " + value); } });
+  Object.defineProperty(this, "b", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      log.push("get");
+      return 4;
+    },
+    set(value) {
+      log.push("set " + value);
+    },
+  });
   this.c = 3;
 }
 const made = new M();

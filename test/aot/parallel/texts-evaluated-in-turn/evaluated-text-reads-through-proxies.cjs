@@ -17,25 +17,39 @@ const attempt = f => {
 const makes = {
   fields: () => ({ a: 1, b: 2 }),
   extraAccessor: () => Object.defineProperty({ b: 2 }, "a", { configurable: true, enumerable: true, get: () => 1 }),
-  extraValue: () => Object.defineProperty({ b: 2 }, "a", { configurable: true, enumerable: true, writable: false, value: 1 }),
+  extraValue: () =>
+    Object.defineProperty({ b: 2 }, "a", { configurable: true, enumerable: true, writable: false, value: 1 }),
   fixedAccessor: () => Object.defineProperty({ b: 2 }, "a", { configurable: false, enumerable: true, get: () => 1 }),
   fixedSetter: () => Object.defineProperty({ b: 2 }, "a", { configurable: false, enumerable: true, set() {} }),
-  fixedValue: () => Object.defineProperty({ b: 2 }, "a", { configurable: false, enumerable: true, writable: false, value: 1 }),
-  fixedWritable: () => Object.defineProperty({ b: 2 }, "a", { configurable: false, enumerable: true, writable: true, value: 1 }),
+  fixedValue: () =>
+    Object.defineProperty({ b: 2 }, "a", { configurable: false, enumerable: true, writable: false, value: 1 }),
+  fixedWritable: () =>
+    Object.defineProperty({ b: 2 }, "a", { configurable: false, enumerable: true, writable: true, value: 1 }),
   fixedField: () => Object.defineProperty({ a: 1, b: 2 }, "a", { configurable: false, writable: false }),
-  fixedBeside: () => Object.defineProperty({ a: 1 }, "b", { configurable: false, enumerable: false, writable: false, value: 3 }),
-  fixedSymbol: () => Object.defineProperty({ a: 1 }, Symbol.iterator, { configurable: false, enumerable: false, writable: false, value: 3 }),
-  fixedElement: () => Object.defineProperty({ a: 1 }, 0, { configurable: false, enumerable: true, writable: false, value: 3 }),
+  fixedBeside: () =>
+    Object.defineProperty({ a: 1 }, "b", { configurable: false, enumerable: false, writable: false, value: 3 }),
+  fixedSymbol: () =>
+    Object.defineProperty({ a: 1 }, Symbol.iterator, {
+      configurable: false,
+      enumerable: false,
+      writable: false,
+      value: 3,
+    }),
+  fixedElement: () =>
+    Object.defineProperty({ a: 1 }, 0, { configurable: false, enumerable: true, writable: false, value: 3 }),
   element: () => Object.defineProperty({ a: 1 }, 0, { configurable: true, enumerable: true, writable: true, value: 3 }),
   elements: () => ({ a: 1, 0: 3, 1: 4 }),
   sealed: () => Object.seal({ a: 1, b: 2 }),
   sealedElements: () => Object.seal({ a: 1, 0: 3 }),
-  sealedExtra: () => Object.seal(Object.defineProperty({ b: 2 }, "a", { configurable: true, enumerable: true, get: () => 1 })),
+  sealedExtra: () =>
+    Object.seal(Object.defineProperty({ b: 2 }, "a", { configurable: true, enumerable: true, get: () => 1 })),
   frozen: () => Object.freeze({ a: 1, b: 2 }),
   frozenElements: () => Object.freeze({ a: 1, 0: 3 }),
-  frozenExtra: () => Object.freeze(Object.defineProperty({ b: 2 }, "a", { configurable: true, enumerable: true, value: 1 })),
+  frozenExtra: () =>
+    Object.freeze(Object.defineProperty({ b: 2 }, "a", { configurable: true, enumerable: true, value: 1 })),
   closed: () => Object.preventExtensions({ b: 2 }),
-  closedExtra: () => Object.preventExtensions(Object.defineProperty({ b: 2 }, "c", { configurable: true, enumerable: true, value: 1 })),
+  closedExtra: () =>
+    Object.preventExtensions(Object.defineProperty({ b: 2 }, "c", { configurable: true, enumerable: true, value: 1 })),
   removed: () => {
     const o = Object.defineProperty({ a: 1, b: 2 }, "c", { configurable: true, get: () => 1 });
     delete o.a;
@@ -48,8 +62,16 @@ const makes = {
   },
   nothing: () => Object.create(null, { a: { configurable: true, enumerable: true, get: () => 1 } }),
   list: () => Object.defineProperty([3, 4], "a", { configurable: true, enumerable: true, get: () => 1 }),
-  fixedList: () => Object.defineProperty([3, 4], "a", { configurable: false, enumerable: true, writable: false, value: 1 }),
-  instance: () => new (class { a = 1; #p = 2; get q() { return this.#p; } })(),
+  fixedList: () =>
+    Object.defineProperty([3, 4], "a", { configurable: false, enumerable: true, writable: false, value: 1 }),
+  instance: () =>
+    new (class {
+      a = 1;
+      #p = 2;
+      get q() {
+        return this.#p;
+      }
+    })(),
 };
 const handlers = {
   same: { get: (target, key) => Reflect.get(target, key) },
@@ -65,11 +87,13 @@ const handlers = {
   },
   fixes: {
     get(target, key) {
-      if (key === "a") Object.defineProperty(target, "a", { configurable: false, enumerable: true, writable: false, value: 9 });
+      if (key === "a")
+        Object.defineProperty(target, "a", { configurable: false, enumerable: true, writable: false, value: 9 });
       return 8;
     },
     has(target, key) {
-      if (key === "a") Object.defineProperty(target, "a", { configurable: false, enumerable: true, writable: false, value: 9 });
+      if (key === "a")
+        Object.defineProperty(target, "a", { configurable: false, enumerable: true, writable: false, value: 9 });
       return false;
     },
   },
@@ -118,7 +142,11 @@ const steps = [
   () => (handler.get = 3),
   () => (handler.get = null),
   () => Object.defineProperty(handler, "get", { configurable: true, get: () => () => "fixed" }),
-  () => Object.defineProperty(handler, "get", { configurable: true, value: (t, key, receiver) => (receiver === proxy ? "fixed" : "other") }),
+  () =>
+    Object.defineProperty(handler, "get", {
+      configurable: true,
+      value: (t, key, receiver) => (receiver === proxy ? "fixed" : "other"),
+    }),
   () => Object.preventExtensions(target),
   () => revoke(),
 ];
@@ -128,8 +156,23 @@ for (const step of steps) {
 }
 // A proxy above an object, and proxies of proxies.
 const above = Object.create(new Proxy({ a: 1 }, { get: (t, key, receiver) => key + (receiver === above) }));
-out.push(read(above), read(new Proxy(new Proxy(Object.freeze({ a: 4 }), {}), { get: t => t.a })), attempt(() => read(new Proxy(new Proxy(Object.freeze({ a: 4 }), {}), { get: t => t.a + 1 }))));
+out.push(
+  read(above),
+  read(new Proxy(new Proxy(Object.freeze({ a: 4 }), {}), { get: t => t.a })),
+  attempt(() => read(new Proxy(new Proxy(Object.freeze({ a: 4 }), {}), { get: t => t.a + 1 }))),
+);
 // The stack of a trap that throws.
-const lines = attempt(() => read(new Proxy({}, { get() { throw new Error("thrown"); } })));
+const lines = attempt(() =>
+  read(
+    new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("thrown");
+        },
+      },
+    ),
+  ),
+);
 out.push(lines);
 console.log(out.join("\n"));

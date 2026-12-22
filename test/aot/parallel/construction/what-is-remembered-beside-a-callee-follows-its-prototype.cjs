@@ -1,7 +1,15 @@
 "use strict";
 const hide = new Function("K", "return [K]");
-function said(run) { try { return String(run()); } catch (error) { return error.constructor.name; } }
-const Made = hide(function (x) { this.x = x; })[0];
+function said(run) {
+  try {
+    return String(run());
+  } catch (error) {
+    return error.constructor.name;
+  }
+}
+const Made = hide(function (x) {
+  this.x = x;
+})[0];
 const first = Made.prototype;
 first.named = "first";
 const lines = [];
@@ -15,7 +23,12 @@ for (let round = 0; round < 4; round++) {
   lines.push(["and it stays", new Made(3).named]);
   for (const nothing of [null, undefined, 7, "text", Symbol.iterator]) {
     Made.prototype = nothing;
-    lines.push(["no object", typeof nothing, Object.getPrototypeOf(new Made(4)) === Object.prototype, new Made(4).named]);
+    lines.push([
+      "no object",
+      typeof nothing,
+      Object.getPrototypeOf(new Made(4)) === Object.prototype,
+      new Made(4).named,
+    ]);
   }
   Made.prototype = first;
   lines.push(["back", new Made(5).named, new Made(5) instanceof Made]);
@@ -27,9 +40,24 @@ for (let round = 0; round < 4; round++) {
   lines.push(["a frozen one", new Made(8).named]);
   Made.prototype = first;
 }
-lines.push(["an accessor is refused", said(() => Object.defineProperty(Made, "prototype", { get() { return {}; } }))]);
+lines.push([
+  "an accessor is refused",
+  said(() =>
+    Object.defineProperty(Made, "prototype", {
+      get() {
+        return {};
+      },
+    }),
+  ),
+]);
 Object.defineProperty(Made, "prototype", { writable: false });
-lines.push(["no longer writable", said(() => { Made.prototype = {}; }), new Made(9).named]);
+lines.push([
+  "no longer writable",
+  said(() => {
+    Made.prototype = {};
+  }),
+  new Made(9).named,
+]);
 Object.freeze(Made);
 lines.push(["the callee is frozen", new Made(10).named, new Made(10).x]);
 for (const line of lines) console.log(line.join(" | "));

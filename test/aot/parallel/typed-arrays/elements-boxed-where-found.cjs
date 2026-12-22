@@ -47,7 +47,11 @@ Holder.prototype.clamped = function (view, from, turns) {
 };
 const unseen = (0, eval)("(holder, view) => { globalThis.held = [holder, view]; }");
 const views = {
-  bytes: [new Uint8Array([1, 2, 250, 255]), new Uint8Array(0), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }), 2)],
+  bytes: [
+    new Uint8Array([1, 2, 250, 255]),
+    new Uint8Array(0),
+    new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }), 2),
+  ],
   signed: [new Int8Array([1, -2, 127, -128]), new Int8Array(0)],
   halves: [new Uint16Array([1, 2, 65535]), new Uint16Array(0)],
   words: [new Uint32Array([1, 2147483648, 4294967295]), new Uint32Array(0)],

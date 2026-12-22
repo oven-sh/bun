@@ -20,6 +20,14 @@ const seen = [];
 for (let i = 0; i < 9; i++) {
   if (i === 3) other.list.push(4, "--added");
   if (i === 6) process[["exec", "Argv"].join("")] = 1.5;
-  seen.push([attempt(length), attempt(first), attempt(() => hasFlag("--added")), typeof process.execArgv, Array.isArray(process.execArgv)].join(" "));
+  seen.push(
+    [
+      attempt(length),
+      attempt(first),
+      attempt(() => hasFlag("--added")),
+      typeof process.execArgv,
+      Array.isArray(process.execArgv),
+    ].join(" "),
+  );
 }
 console.log(seen.join("\n"));

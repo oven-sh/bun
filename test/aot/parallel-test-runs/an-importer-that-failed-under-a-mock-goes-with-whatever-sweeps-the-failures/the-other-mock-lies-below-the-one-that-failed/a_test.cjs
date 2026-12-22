@@ -9,7 +9,10 @@ const late = async at => {
   console.log("SAID", at, es, globalThis.runsOfLib ?? 0, globalThis.runsOfDep ?? 0);
 };
 test("t", async () => {
-  vi.doMock("./lib.cjs", async () => { await 0; throw new RangeError("late"); });
+  vi.doMock("./lib.cjs", async () => {
+    await 0;
+    throw new RangeError("late");
+  });
   vi.doMock("./dep.cjs", () => ({ d: "mocked" }));
   await late("in front");
   delete require.cache[require.resolve("./lib.cjs")];

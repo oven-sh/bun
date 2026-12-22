@@ -1,6 +1,10 @@
-let first = 0, kept = 0;
+let first = 0,
+  kept = 0;
 function watch(view: Int32Array, flags: Int32Array): number {
-  let seen = view[0]! | 0, ready = flags[0]! | 0, early = 0, work = 0;
+  let seen = view[0]! | 0,
+    ready = flags[0]! | 0,
+    early = 0,
+    work = 0;
   Atomics.store(flags, 1, 1);
   while (ready === 0) {
     early = view[4]! | 0;
@@ -9,7 +13,8 @@ function watch(view: Int32Array, flags: Int32Array): number {
     ready = Atomics.load(flags, 0);
     seen = view[4]! | 0;
   }
-  first = early; kept = work;
+  first = early;
+  kept = work;
   return seen;
 }
 if (Bun.isMainThread) {

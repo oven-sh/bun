@@ -1,5 +1,10 @@
 // Patterns that are ropes: of the same strings again, of strings made anew in their places after collections, with other flags, of parts of strings.
-const texts = ["\r\nDate: now\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n", "\r\nConnection: keep-alive\r\n\r\n", "x0y x1y x2y x3y x4y", "AB ab Ab"];
+const texts = [
+  "\r\nDate: now\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+  "\r\nConnection: keep-alive\r\n\r\n",
+  "x0y x1y x2y x3y x4y",
+  "AB ab Ab",
+];
 const out = [];
 let hash = 0;
 function take(value) {
@@ -13,7 +18,18 @@ function headerOf(text, name, flags) {
 function numbered(fiber) {
   return new RegExp("x" + fiber + "y");
 }
-const known = [/x0y/, /x1y/, /x2y/, /x3y/, /x4y/, /\r\nDate: ([^\r]*)\r\n/, /\r\nConnection: ([^\r]*)\r\n/g, /ab/, /ab/i, /ab/g];
+const known = [
+  /x0y/,
+  /x1y/,
+  /x2y/,
+  /x3y/,
+  /x4y/,
+  /\r\nDate: ([^\r]*)\r\n/,
+  /\r\nConnection: ([^\r]*)\r\n/g,
+  /ab/,
+  /ab/i,
+  /ab/g,
+];
 const names = ["Date", "Connection", "Transfer-Encoding"];
 const digits = ["0", "1", "2", "3", "4"];
 let kept = [];
@@ -23,14 +39,14 @@ for (let turn = 0; turn < 4000; turn++) {
   for (let k = 0; k < 5; k++) {
     const fresh = digits[(turn + k) % 5] + "";
     const other = ("z" + digits[(turn * 3 + k) % 5] + "z").substring(1, 2);
-    const long = (digits[(turn + k) % 5] + "y x" + digits[(turn + 2 * k) % 5]);
+    const long = digits[(turn + k) % 5] + "y x" + digits[(turn + 2 * k) % 5];
     made.push(numbered(fresh), numbered(other), numbered(long));
   }
   for (const pattern of made) take(pattern.source + pattern.test(texts[2]) + pattern.lastIndex);
   const letters = turn % 3 ? "a" : "A";
   for (const flags of ["", "i", "g", "gi", "y"]) {
     const pattern = new RegExp(letters + "b" + "", flags);
-    const rope = new RegExp((letters + "") + ("b" + ""), flags);
+    const rope = new RegExp(letters + "" + ("b" + ""), flags);
     take(pattern.flags + rope.flags + texts[3].replace(pattern, "-") + texts[3].replace(rope, "+"));
   }
   kept.push(made, "pad" + turn, [turn]);

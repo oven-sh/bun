@@ -2,7 +2,8 @@
 // The row counter is set to a constant at the end of a row: the build stopped.
 function smooth(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -16,7 +17,8 @@ smooth(values, Number((globalThis as any).missing ?? 12));
 console.log("smooth", values.join(" "));
 function endAtHundred(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -30,7 +32,8 @@ endAtHundred(endAtHundredValues, Number((globalThis as any).missing ?? 12));
 console.log("endAtHundred", endAtHundredValues.join(" "));
 function endPastInt32(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -44,7 +47,8 @@ endPastInt32(endPastInt32Values, Number((globalThis as any).missing ?? 12));
 console.log("endPastInt32", endPastInt32Values.join(" "));
 function endPastUint32(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -58,7 +62,8 @@ endPastUint32(endPastUint32Values, Number((globalThis as any).missing ?? 12));
 console.log("endPastUint32", endPastUint32Values.join(" "));
 function plainRows(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -71,7 +76,8 @@ plainRows(plainRowsValues, Number((globalThis as any).missing ?? 12));
 console.log("plainRows", plainRowsValues.join(" "));
 function raised(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;
@@ -85,7 +91,8 @@ raised(raisedValues, Number((globalThis as any).missing ?? 12));
 console.log("raised", raisedValues.join(" "));
 function conditional(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       values[at++] = carried;

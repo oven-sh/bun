@@ -13,4 +13,5 @@ function withoutId(row) {
   const { id, ...others } = Object.fromEntries(Object.entries(row));
   return others;
 }
-for (const row of rows) console.log(JSON.stringify([await copied(row), await copiedBehindAnAwait(row), withoutId(row)]));
+for (const row of rows)
+  console.log(JSON.stringify([await copied(row), await copiedBehindAnAwait(row), withoutId(row)]));

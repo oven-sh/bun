@@ -70,13 +70,16 @@ if (process.argv[2] === "server") {
     // Transport parameters belong to the endpoint, so each window needs its own.
     const endpoint = new QuicEndpoint();
     try {
-      const session = await connect({ address: "127.0.0.1", port: Number(port) } as any, {
-        endpoint,
-        servername: "localhost",
-        verifyPeer: "manual",
-        transportParams: { ...transportParams, initialMaxStreamDataBidiLocal: Number(window) },
-        onerror() {},
-      } as SessionOptions);
+      const session = await connect(
+        { address: "127.0.0.1", port: Number(port) } as any,
+        {
+          endpoint,
+          servername: "localhost",
+          verifyPeer: "manual",
+          transportParams: { ...transportParams, initialMaxStreamDataBidiLocal: Number(window) },
+          onerror() {},
+        } as SessionOptions,
+      );
       const closed = session.closed.then(
         () => Promise.reject("the connection idled out"),
         error => String(error.message),

@@ -1,4 +1,5 @@
-globalThis.evaluations = (globalThis.evaluations ?? 0) + 1; console.log("SAID tax begins", globalThis.evaluations);
+globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;
+console.log("SAID tax begins", globalThis.evaluations);
 import "./mocks-tax.js";
 import { one } from "./one.js";
 import { two } from "./two.js";

@@ -1,2 +1,2 @@
-require(JSON.parse("\"./asker.cjs\""));
+require(JSON.parse('"./asker.cjs"'));
 module.exports = function serve() {};

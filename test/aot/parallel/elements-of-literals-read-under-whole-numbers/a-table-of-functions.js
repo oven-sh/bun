@@ -1,14 +1,30 @@
-class Node { constructor(kind) { this.kind = kind | 0; } }
+class Node {
+  constructor(kind) {
+    this.kind = kind | 0;
+  }
+}
 const table = {
-  [3]: function three(node) { return "three " + node.kind; },
-  [4]: function four(node) { return "four " + node.kind; },
-  [7]: function seven(node) { return "seven " + node.kind; },
-  [12]: function twelve(node) { return "twelve " + node.kind; },
+  [3]: function three(node) {
+    return "three " + node.kind;
+  },
+  [4]: function four(node) {
+    return "four " + node.kind;
+  },
+  [7]: function seven(node) {
+    return "seven " + node.kind;
+  },
+  [12]: function twelve(node) {
+    return "twelve " + node.kind;
+  },
 };
 function visit(node) {
   if (node === undefined || node.kind <= 1) return "none";
   const found = table[node.kind | 0];
-  return found === undefined ? "nothing under " + node.kind : typeof found === "function" ? found(node) : "a value: " + String(found);
+  return found === undefined
+    ? "nothing under " + node.kind
+    : typeof found === "function"
+      ? found(node)
+      : "a value: " + String(found);
 }
 const lines = [];
 const kinds = [3, 4, 5, 7, 12, 13, 2, 40];

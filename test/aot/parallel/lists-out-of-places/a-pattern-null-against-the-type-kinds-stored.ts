@@ -1,9 +1,23 @@
 // Made by test/aot/tools/generate-lists-out-of-places.py.
-interface Node { kind: number; next: Node | null }
-class Other { next: Node | null = null; kind: number; constructor(kind: number) { this.kind = kind; } }
+interface Node {
+  kind: number;
+  next: Node | null;
+}
+class Other {
+  next: Node | null = null;
+  kind: number;
+  constructor(kind: number) {
+    this.kind = kind;
+  }
+}
 let calls = 0;
-interface Holder { nodes: Node[]; more: number }
-function hold(list: Node[]): Holder { return { nodes: list, more: 1 }; }
+interface Holder {
+  nodes: Node[];
+  more: number;
+}
+function hold(list: Node[]): Holder {
+  return { nodes: list, more: 1 };
+}
 function make(): Node[] {
   const list: Node[] = [];
   for (let i = 0; i < 5; i++) list.push(i === 2 ? (null as any) : { kind: i & 3, next: null });

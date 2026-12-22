@@ -6,7 +6,8 @@ function life(cells) {
     for (let i = 0; i < 16; i++) {
       let n = 0;
       for (let k = 0; k < 9; k++) {
-        const x = (i & 3) + (k % 3) - 1, y = (i >> 2) + ((k / 3) | 0) - 1;
+        const x = (i & 3) + (k % 3) - 1,
+          y = (i >> 2) + ((k / 3) | 0) - 1;
         if (k !== 4 && x >= 0 && x < 4 && y >= 0 && y < 4) n += cells[y * 4 + x];
       }
       next.push(n === 3 || (n === 2 && cells[i] === 1) ? 1 : 0);

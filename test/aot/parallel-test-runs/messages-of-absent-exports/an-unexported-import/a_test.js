@@ -1,12 +1,12 @@
-import { test } from 'bun:test';
+import { test } from "bun:test";
 const show = async make => {
   try {
-    console.log('SAID', String(await make()));
+    console.log("SAID", String(await make()));
   } catch (error) {
-    console.log('SAID', error?.name, String(error?.message).replaceAll(import.meta.dir, ''));
+    console.log("SAID", error?.name, String(error?.message).replaceAll(import.meta.dir, ""));
   }
 };
-test('reads', async () => {
-  await show(async () => (await import('./user.js')).read());
-  await show(async () => (await import('./bad.js')).word);
+test("reads", async () => {
+  await show(async () => (await import("./user.js")).read());
+  await show(async () => (await import("./bad.js")).word);
 });

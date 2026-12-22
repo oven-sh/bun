@@ -1,5 +1,7 @@
 // either length of array step beside array field field.
-function* numbers(n) { yield n; }
+function* numbers(n) {
+  yield n;
+}
 const meeting = { both: undefined };
 const keeperOfObject = { objectKept: undefined };
 const keeperOfRecord = { recordKept: undefined };
@@ -7,7 +9,8 @@ let recordInSight;
 function fill(n) {
   const record = [n, 2].values().next();
   const object = [n, 2];
-  meeting.both = record; if (n > 1) meeting.both = object;
+  meeting.both = record;
+  if (n > 1) meeting.both = object;
   keeperOfObject.objectKept = object;
   keeperOfRecord.recordKept = record;
   recordInSight = record;
@@ -21,6 +24,11 @@ function observe(n) {
 }
 const printed = [];
 for (let n = 1; n <= 3; n++) {
-  try { fill(n); printed.push(String(observe(n))); } catch (error) { printed.push(error.constructor.name); }
+  try {
+    fill(n);
+    printed.push(String(observe(n)));
+  } catch (error) {
+    printed.push(error.constructor.name);
+  }
 }
 console.log(printed.join(" "));

@@ -1,9 +1,17 @@
 "use strict";
 const J = JSON.parse;
-function* two(a) { yield a; yield a + 1; }
-function each(n, f, o) { let s = 0; for (const v of two(n)) s = (s + f(v) * o.k) | 0; return s; }
+function* two(a) {
+  yield a;
+  yield a + 1;
+}
+function each(n, f, o) {
+  let s = 0;
+  for (const v of two(n)) s = (s + f(v) * o.k) | 0;
+  return s;
+}
 function run(n, o, q) {
-  let x = n, s = 0;
+  let x = n,
+    s = 0;
   x = (x * 3 + q.a0) | 0;
   x = (x * 3 + q.a1) | 0;
   x = (x * 3 + q.a2) | 0;
@@ -68,7 +76,7 @@ function run(n, o, q) {
   return (s + x) | 0;
 }
 const o = J('{"k":3,"l":[4,1,5,2]}');
-const q = J("{" + [...Array(60).keys()].map(i => `"a${i}":${i * 7 % 31}`).join() + "}");
+const q = J("{" + [...Array(60).keys()].map(i => `"a${i}":${(i * 7) % 31}`).join() + "}");
 let all = 0;
 for (let t = 0; t < 40; t++) all = (all + run(t, o, q)) | 0;
 console.log(all, run(9, { k: "2", l: ["1", 2] }, q), run(3, { k: 1.5, l: [0.5, , 3] }, q));

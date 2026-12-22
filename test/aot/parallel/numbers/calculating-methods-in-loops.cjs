@@ -1,7 +1,8 @@
 // STATISTIC: CallsInlined >= 45
 // Methods and functions that calculate with fields of their receiver and by other functions, called in loops with elements and fields.
 let calls = 0;
-const show = v => (typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : String(v));
+const show = v =>
+  typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : String(v);
 class Scale {
   constructor(k) {
     this.k = k;
@@ -26,7 +27,8 @@ function clampInt(x, lo, hi) {
 }
 function ycc(r, g, b) {
   const y = 0.299 * r + 0.587 * g + 0.114 * b;
-  const cb = (b - y) * 0.564 + 128, cr = (r - y) * 0.713 + 128;
+  const cb = (b - y) * 0.564 + 128,
+    cr = (r - y) * 0.713 + 128;
   return (clampInt(y, 0, 255) << 16) | (clampInt(cb, 0, 255) << 8) | clampInt(cr, 0, 255);
 }
 function two(x, y) {
@@ -75,11 +77,29 @@ function overBitsOfElements(v, n) {
   for (let i = 0; i < n; i++) s = s * 0.5 + bits(v[i]);
   return s;
 }
-const counted = { valueOf() { calls++; return 24.5; } };
+const counted = {
+  valueOf() {
+    calls++;
+    return 24.5;
+  },
+};
 const lists = [
   [0, 1, 2, 3, 4, 5, 6, 7, 40, 60, 80, 100],
   [0.5, 41.25, 2.75, 63.5, -4, 5, -0, 7, 40, 60, 80, 100],
-  [NaN, Infinity, -Infinity, -0, 2147483647, -2147483648, 2147483648, 9007199254740991, 9007199254740992, 5e-324, 1e300, 4294967295],
+  [
+    NaN,
+    Infinity,
+    -Infinity,
+    -0,
+    2147483647,
+    -2147483648,
+    2147483648,
+    9007199254740991,
+    9007199254740992,
+    5e-324,
+    1e300,
+    4294967295,
+  ],
   [1, , 2, 3, , 5, 6, 7, 8, 9, 10, 11],
   [1, 2, "3", 4, "x", 5, 6, 7, 8, 9, 10, 11],
   [1, 2, undefined, 4, null, 5, true, 7, counted, 9, {}, [12]],
@@ -94,9 +114,32 @@ function attempt(f) {
 }
 for (let round = 0; round < 3; round++) {
   for (const v of lists) {
-    const items = v.map((v, k) => (round === 2 && k === 5 ? { k, get v() { calls++; return v; } } : { v, k }));
-    for (const n of [0, 1, 5, 12]) console.log(attempt(() => overMethod(v, n)), attempt(() => overCallees(v, n)), attempt(() => overFields(items, lists[round], n)), attempt(() => overFields(items, v, n)), attempt(() => overBits(items, n)), attempt(() => overBitsOfElements(v, n)), calls);
+    const items = v.map((v, k) =>
+      round === 2 && k === 5
+        ? {
+            k,
+            get v() {
+              calls++;
+              return v;
+            },
+          }
+        : { v, k },
+    );
+    for (const n of [0, 1, 5, 12])
+      console.log(
+        attempt(() => overMethod(v, n)),
+        attempt(() => overCallees(v, n)),
+        attempt(() => overFields(items, lists[round], n)),
+        attempt(() => overFields(items, v, n)),
+        attempt(() => overBits(items, n)),
+        attempt(() => overBitsOfElements(v, n)),
+        calls,
+      );
   }
   if (round === 1) scale.k = "0.25";
 }
-console.log(overMethod(new Float64Array([1.5, 60, 80, NaN]), 4), overCallees(new Uint8Array([1, 2, 60, 255]), 4), overBitsOfElements(new Int32Array([1, -2, 60, 2147483647]), 4));
+console.log(
+  overMethod(new Float64Array([1.5, 60, 80, NaN]), 4),
+  overCallees(new Uint8Array([1, 2, 60, 255]), 4),
+  overBitsOfElements(new Int32Array([1, -2, 60, 2147483647]), 4),
+);

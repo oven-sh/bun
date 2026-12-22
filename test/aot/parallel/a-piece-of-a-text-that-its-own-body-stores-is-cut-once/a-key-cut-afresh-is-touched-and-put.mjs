@@ -19,4 +19,10 @@ function touch(line, now) {
 }
 let sum = 0;
 for (let turn = 0; turn < 400; turn++) sum = (Math.imul(sum, 31) + touch(lines[turn % lines.length], turn)) | 0;
-console.log(sum >>> 0, missed, [...entries.keys()].join(), [...entries.values()].map(one => one.owner + ":" + one.hits).join(), [...entries].every(([key, one]) => key === one.owner && entries.has(one.owner)));
+console.log(
+  sum >>> 0,
+  missed,
+  [...entries.keys()].join(),
+  [...entries.values()].map(one => one.owner + ":" + one.hits).join(),
+  [...entries].every(([key, one]) => key === one.owner && entries.has(one.owner)),
+);

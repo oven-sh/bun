@@ -61,7 +61,18 @@
     return y;
   }
   [calls, stores, pushes, counts, rounds, storesInRounds].forEach(function (f, k) {
-    [[0, 3, "a"], ["8", 2, "b"], [24, 4, "c"], ["1", 5, "d"], [undefined, 7, "e"], [3, 2, "f"], ["7", 2, "g"], [300, 2, "h"], [1.5, 2, "i"], [-1, 2, "j"]].forEach(function (a) {
+    [
+      [0, 3, "a"],
+      ["8", 2, "b"],
+      [24, 4, "c"],
+      ["1", 5, "d"],
+      [undefined, 7, "e"],
+      [3, 2, "f"],
+      ["7", 2, "g"],
+      [300, 2, "h"],
+      [1.5, 2, "i"],
+      [-1, 2, "j"],
+    ].forEach(function (a) {
       console.log(k, String(a), f(a[0], a[1], a[2]), count, held.count, held.last, seen.join(""));
     });
     console.log(view.join().length, words.join().length);

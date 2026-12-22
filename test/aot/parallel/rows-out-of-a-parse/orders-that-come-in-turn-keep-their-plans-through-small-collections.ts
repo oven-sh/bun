@@ -6,19 +6,47 @@
 // COUNTER: PeakRecordPlansCached <= 1000
 // COUNTER: ObjectsParsedIntoRecords >= 20000
 import { edenGC } from "bun:jsc";
-interface Order { amount?: number; buyer?: number; city?: number; day?: number; email?: number; flag?: number; grade?: number; hours?: number; item?: number; job?: number; kind?: number; level?: number }
+interface Order {
+  amount?: number;
+  buyer?: number;
+  city?: number;
+  day?: number;
+  email?: number;
+  flag?: number;
+  grade?: number;
+  hours?: number;
+  item?: number;
+  job?: number;
+  kind?: number;
+  level?: number;
+}
 const names = ["amount", "buyer", "city", "day", "email", "flag", "grade", "hours", "item", "job", "kind", "level"];
 let seed = Number(process.argv[2] ?? 7) | 0;
-function next(): number { seed = (Math.imul(seed, 1103515245) + 12345) | 0; return (seed >>> 8) & 0xffff; }
-const numberOfOrders = 1000, requests = Number(process.argv[3] ?? 20000), requestsBetweenCollections = Number(process.argv[4] ?? 300);
+function next(): number {
+  seed = (Math.imul(seed, 1103515245) + 12345) | 0;
+  return (seed >>> 8) & 0xffff;
+}
+const numberOfOrders = 1000,
+  requests = Number(process.argv[3] ?? 20000),
+  requestsBetweenCollections = Number(process.argv[4] ?? 300);
 const texts = new Set<string>();
 while (texts.size < numberOfOrders) {
-  const picked = names.filter(() => next() & 1); if (!picked.length) continue;
-  for (let i = picked.length - 1; i > 0; i--) { const j = next() % (i + 1); const t = picked[i]; picked[i] = picked[j]; picked[j] = t; }
+  const picked = names.filter(() => next() & 1);
+  if (!picked.length) continue;
+  for (let i = picked.length - 1; i > 0; i--) {
+    const j = next() % (i + 1);
+    const t = picked[i];
+    picked[i] = picked[j];
+    picked[j] = t;
+  }
   texts.add("[{" + picked.map((name, i) => '"' + name + '":' + (i + 1)).join() + "}]");
 }
 const bodies = [...texts];
-function worth(orders: Order[]): number { let sum = 0; for (const order of orders) sum += (order.amount ?? 0) + (order.grade ?? 0) + (order.level ?? 0); return sum; }
+function worth(orders: Order[]): number {
+  let sum = 0;
+  for (const order of orders) sum += (order.amount ?? 0) + (order.grade ?? 0) + (order.level ?? 0);
+  return sum;
+}
 let sum = 0;
 for (let i = 0; i < requests; i++) {
   const orders: Order[] = JSON.parse(bodies[i % bodies.length]!);

@@ -29,8 +29,16 @@ for (const [name, object, key] of [
     Object.getOwnPropertyDescriptor(object, key).value === object[key],
     refuses(object, key),
   );
-console.log(require("buffer").Buffer === Buffer, flags(Object.getOwnPropertyDescriptor(require("node:buffer").Buffer, "concat")));
-console.log(Object.isFrozen(Buffer), Object.isSealed(Buffer), Object.isExtensible(Buffer), Object.keys(Buffer).includes("concat"));
+console.log(
+  require("buffer").Buffer === Buffer,
+  flags(Object.getOwnPropertyDescriptor(require("node:buffer").Buffer, "concat")),
+);
+console.log(
+  Object.isFrozen(Buffer),
+  Object.isSealed(Buffer),
+  Object.isExtensible(Buffer),
+  Object.keys(Buffer).includes("concat"),
+);
 /* Output:
 Buffer.concat -EC -EC -EC true TypeError
 Buffer.from WEC WEC WEC true TypeError

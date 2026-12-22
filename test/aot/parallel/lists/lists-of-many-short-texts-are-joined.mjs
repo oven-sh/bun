@@ -11,6 +11,10 @@ for (const count of [1, 2, 15, 16, 17, 31, 32, 33, 40])
     }
     const long = list.map(one => one.repeat(20));
     const edge = list.map((_, at) => "x".repeat(at === 0 ? 1024 - count + 1 : 1));
-    said.push(long.join("").length, Bun.hash(long.join(";")).toString(36), Bun.hash(edge.join("") + edge.concat("y").join("")).toString(36));
+    said.push(
+      long.join("").length,
+      Bun.hash(long.join(";")).toString(36),
+      Bun.hash(edge.join("") + edge.concat("y").join("")).toString(36),
+    );
   }
 console.log(said.join("\n"));

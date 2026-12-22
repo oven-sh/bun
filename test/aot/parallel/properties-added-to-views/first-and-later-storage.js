@@ -1,5 +1,6 @@
 // Stores that add properties to typed arrays and Buffers, at sites that see one kind and at sites that see many.
-const say = (...values) => console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
+const say = (...values) =>
+  console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
 const attempt = body => {
   try {
     return body();
@@ -16,8 +17,12 @@ class Tagged extends Uint8Array {
     super(...values);
     this.extra = values.length;
   }
-  set guarded(value) { this.stored = [value]; }
-  get guarded() { return this.stored; }
+  set guarded(value) {
+    this.stored = [value];
+  }
+  get guarded() {
+    return this.stored;
+  }
 }
 Object.defineProperty(Tagged.prototype, "fixed", { value: "fixed", writable: false });
 
@@ -59,8 +64,16 @@ function addMany(view, count) {
 for (const [name, make] of Object.entries(makers)) {
   let last;
   for (let i = 0; i < 60; i++) last = addTwo(make(), i);
-  const named = own(last).split(",").filter(key => !/^\d+$/.test(key));
-  say(name, named, last.tag, last.other, name === "dataView" ? "" : name === "bigint" ? "big" : bytes(last).slice(0, 12));
+  const named = own(last)
+    .split(",")
+    .filter(key => !/^\d+$/.test(key));
+  say(
+    name,
+    named,
+    last.tag,
+    last.other,
+    name === "dataView" ? "" : name === "bigint" ? "big" : bytes(last).slice(0, 12),
+  );
 }
 
 function addInLoop(count) {
@@ -77,36 +90,92 @@ function addInLoop(count) {
 say("addInLoop", addInLoop(300));
 
 // Names that a typed array treats apart.
-for (const key of ["0", "3", "4", "-1", "-0", "1.5", "NaN", "Infinity", "-Infinity", "1e21", "4294967294", "4294967295", "4294967296", "9007199254740993", "01", "+1", "1e3", " 1", "", "length", "byteLength", "byteOffset", "buffer", "constructor", "fill", "name", "then", "__proto__"]) {
+for (const key of [
+  "0",
+  "3",
+  "4",
+  "-1",
+  "-0",
+  "1.5",
+  "NaN",
+  "Infinity",
+  "-Infinity",
+  "1e21",
+  "4294967294",
+  "4294967295",
+  "4294967296",
+  "9007199254740993",
+  "01",
+  "+1",
+  "1e3",
+  " 1",
+  "",
+  "length",
+  "byteLength",
+  "byteOffset",
+  "buffer",
+  "constructor",
+  "fill",
+  "name",
+  "then",
+  "__proto__",
+]) {
   const found = [];
   for (let i = 0; i < 4; i++) {
     const view = new Uint8Array(4);
-    const result = attempt(() => { view[key] = 300 + i; });
-    found.push([result === undefined ? "stored" : result.split(":")[0], Object.hasOwn(view, key), view[0], view[3], own(view).length]);
+    const result = attempt(() => {
+      view[key] = 300 + i;
+    });
+    found.push([
+      result === undefined ? "stored" : result.split(":")[0],
+      Object.hasOwn(view, key),
+      view[0],
+      view[3],
+      own(view).length,
+    ]);
   }
   say("key", JSON.stringify(key), found[0], found[3]);
 }
-function storeNaN(view) { view.NaN = 1; return Object.hasOwn(view, "NaN"); }
-function storeInfinity(view) { view.Infinity = 1; return Object.hasOwn(view, "Infinity"); }
-for (let i = 0; i < 20; i++) if (storeNaN(new Uint8Array(1)) || storeInfinity(Buffer.alloc(1))) say("created a numeric name", i);
+function storeNaN(view) {
+  view.NaN = 1;
+  return Object.hasOwn(view, "NaN");
+}
+function storeInfinity(view) {
+  view.Infinity = 1;
+  return Object.hasOwn(view, "Infinity");
+}
+for (let i = 0; i < 20; i++)
+  if (storeNaN(new Uint8Array(1)) || storeInfinity(Buffer.alloc(1))) say("created a numeric name", i);
 const symbol = Symbol("own");
-function storeSymbol(view, i) { view[symbol] = i; return view; }
+function storeSymbol(view, i) {
+  view[symbol] = i;
+  return view;
+}
 let last;
 for (let i = 0; i < 20; i++) last = storeSymbol(Buffer.alloc(2), i);
 say("symbol", last[symbol], own(last));
 
 // Refusals.
-function refuse(view) { view.tag = 1; return Object.hasOwn(view, "tag"); }
+function refuse(view) {
+  view.tag = 1;
+  return Object.hasOwn(view, "tag");
+}
 for (let i = 0; i < 12; i++) {
   const view = new Uint8Array(i % 3 === 2 ? 0 : 2);
   if (i % 3 === 1) Object.preventExtensions(view);
   if (i % 3 === 2) Object.freeze(view);
-  say("refuse", i % 3, attempt(() => refuse(view)));
+  say(
+    "refuse",
+    i % 3,
+    attempt(() => refuse(view)),
+  );
 }
 for (let i = 0; i < 8; i++) {
   const view = new Tagged(2);
   view.guarded = i;
-  const refused = attempt(() => { view.fixed = i; });
+  const refused = attempt(() => {
+    view.fixed = i;
+  });
   say("heir", own(view), view.guarded, view.fixed, refused === undefined ? "" : refused.split(":")[0]);
 }
 
@@ -125,7 +194,18 @@ for (let i = 0; i < 30; i++) {
   view.fifth = -i;
   const same = new Uint8Array(view.buffer);
   same[0] = 99;
-  if (i > 24) say("buffer", view.first, view.second, view.third, view.fourth, view.fifth, bytes(view), view.buffer.byteLength, own(view));
+  if (i > 24)
+    say(
+      "buffer",
+      view.first,
+      view.second,
+      view.third,
+      view.fourth,
+      view.fifth,
+      bytes(view),
+      view.buffer.byteLength,
+      own(view),
+    );
 }
 
 // Collections.
@@ -138,7 +218,10 @@ for (let i = 0; i < 200; i++) {
   if (i % 50 === 0) Bun.gc(true);
 }
 Bun.gc(true);
-say("kept", keptViews.map(view => [view.label, view.list[1].deep, view[1]]));
+say(
+  "kept",
+  keptViews.map(view => [view.label, view.list[1].deep, view[1]]),
+);
 
 // Many names, deleted names, a detached buffer, a prototype that changes.
 last = addMany(new Uint8Array(2), 100);
@@ -159,7 +242,12 @@ for (let i = 0; i < 6; i++) {
 for (let i = 0; i < 9; i++) {
   const view = new Uint8Array(2);
   const seen = [];
-  if (i % 3 === 1) Object.setPrototypeOf(view, { set tag(value) { seen.push(value); } });
+  if (i % 3 === 1)
+    Object.setPrototypeOf(view, {
+      set tag(value) {
+        seen.push(value);
+      },
+    });
   if (i % 3 === 2) Object.setPrototypeOf(view, null);
   view.tag = i;
   say("prototype", i % 3, seen, Object.prototype.hasOwnProperty.call(view, "tag"));
@@ -167,16 +255,35 @@ for (let i = 0; i < 9; i++) {
 for (let i = 0; i < 6; i++) {
   const seen = [];
   class Late extends Uint8Array {}
-  const make = () => { const view = new Late(1); view.late = seen.length; return view; };
+  const make = () => {
+    const view = new Late(1);
+    view.late = seen.length;
+    return view;
+  };
   make();
-  Object.defineProperty(Late.prototype, "late", { set(value) { seen.push(value); } });
+  Object.defineProperty(Late.prototype, "late", {
+    set(value) {
+      seen.push(value);
+    },
+  });
   const view = make();
   if (i > 4) say("late", seen, own(view));
 }
-for (const define of [view => Object.defineProperty(view, "tag", { value: 1, writable: false, configurable: true }), view => Object.defineProperty(view, "tag", { set(value) { this[0] = value; }, configurable: true })]) {
+for (const define of [
+  view => Object.defineProperty(view, "tag", { value: 1, writable: false, configurable: true }),
+  view =>
+    Object.defineProperty(view, "tag", {
+      set(value) {
+        this[0] = value;
+      },
+      configurable: true,
+    }),
+]) {
   for (let i = 0; i < 5; i++) {
     const view = define(new Uint8Array(2));
-    const result = attempt(() => { view.tag = 5; });
+    const result = attempt(() => {
+      view.tag = 5;
+    });
     if (i === 4) say("own", result === undefined ? "" : result.split(":")[0], view[0], own(view));
   }
 }

@@ -1,5 +1,5 @@
 import { test } from "bun:test";
-const show = (value) => typeof value + " " + JSON.stringify(value);
+const show = value => typeof value + " " + JSON.stringify(value);
 const loads = [
   ["tsconfig.json", () => import("./tsconfig.json")],
   ["tsconfig.json as json", () => import("./tsconfig.json", { with: { type: "json" } })],

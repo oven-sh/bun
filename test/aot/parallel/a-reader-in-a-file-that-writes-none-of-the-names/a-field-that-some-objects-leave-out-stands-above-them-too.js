@@ -22,7 +22,8 @@ for (let turn = 0; turn < 600; turn++) {
   for (let at = 0; at < list.length; at++) {
     const depth = measure(list[at]);
     const asked = truth(list[at]);
-    if (measureElsewhere(list[at]) !== depth || truthElsewhere(list[at]) !== asked) out += "ELSEWHERE " + turn + " " + at + " " + String(measureElsewhere(list[at])) + ",";
+    if (measureElsewhere(list[at]) !== depth || truthElsewhere(list[at]) !== asked)
+      out += "ELSEWHERE " + turn + " " + at + " " + String(measureElsewhere(list[at])) + ",";
     if (turn % 150 === 149) out += String(depth) + ":" + asked + ",";
   }
   if (turn === 300) Shelf.prototype.depth = "moved";

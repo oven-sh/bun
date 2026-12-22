@@ -64,7 +64,17 @@ class Segment {
 function honest(label: string): void {
   const kept: Point = { x: 3, y: 4 };
   const other = { y: 1.5, x: 2 };
-  console.log(label, sum({ x: 1, y: 2 }), sum(kept), sum(other), difference(kept), backwards(other), looped(kept), unpacked(kept), new Segment(kept, other).span());
+  console.log(
+    label,
+    sum({ x: 1, y: 2 }),
+    sum(kept),
+    sum(other),
+    difference(kept),
+    backwards(other),
+    looped(kept),
+    unpacked(kept),
+    new Segment(kept, other).span(),
+  );
 }
 
 (globalThis as any).note = (text: string) => log.push(text);

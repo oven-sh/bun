@@ -1,11 +1,20 @@
 // Behind many births the field of the prototype becomes an accessor: from then on every store of `a` on a new Heir calls the setter.
 "use strict";
-function Base(a) { this.a = a; }
-Base.prototype.area = function () { return this.a + 1; };
-function Heir(a) { this.a = a; this.b = 2; }
+function Base(a) {
+  this.a = a;
+}
+Base.prototype.area = function () {
+  return this.a + 1;
+};
+function Heir(a) {
+  this.a = a;
+  this.b = 2;
+}
 Heir.prototype = new Base(0);
 Heir.prototype.constructor = Heir;
-Heir.prototype.area = function () { return this.a + this.b; };
+Heir.prototype.area = function () {
+  return this.a + this.b;
+};
 const turns = Number(process.argv[2] ?? 2000);
 const seen = [];
 function make(i) {
@@ -22,5 +31,13 @@ function run(name) {
   console.log(name, sum, seen.length, seen.slice(0, 3).join());
 }
 run("as written");
-Object.defineProperty(Heir.prototype, "a", { get() { return 7; }, set(value) { seen.push(value); }, configurable: true });
+Object.defineProperty(Heir.prototype, "a", {
+  get() {
+    return 7;
+  },
+  set(value) {
+    seen.push(value);
+  },
+  configurable: true,
+});
 run("a setter above");

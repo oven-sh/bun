@@ -1,14 +1,38 @@
 // `Object.hasOwn(object, key)` and `hasOwnProperty.call(object, key)` under a key that only the run knows, asked again and again of objects that find the key above them, or nowhere.
 // THE ANSWER CHANGES WITH EVERY WAY IN WHICH THE OBJECT GETS THE PROPERTY OR LOSES IT, AND WITH NOTHING ELSE: not with what happens above.
 // Each kind of object and each way has its own key, so each has a place of its own, asked 60 times before anything changes.
-class Request { constructor(n, socket) { this.n = n; if (socket !== undefined) this.socket = socket; } method() {} get got() { return 1; } }
-class Derived extends Request { constructor(n) { super(n); this.more = n; } }
-function Plain(n) { this.n = n; }
+class Request {
+  constructor(n, socket) {
+    this.n = n;
+    if (socket !== undefined) this.socket = socket;
+  }
+  method() {}
+  get got() {
+    return 1;
+  }
+}
+class Derived extends Request {
+  constructor(n) {
+    super(n);
+    this.more = n;
+  }
+}
+function Plain(n) {
+  this.n = n;
+}
 Plain.prototype.method = function () {};
 const has = (object, key) => Object.hasOwn(object, key);
 const called = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const isIn = (object, key) => key in object;
-console.log(new Function("Request", "Derived", "Plain", "has", "called", "isIn", `
+console.log(
+  new Function(
+    "Request",
+    "Derived",
+    "Plain",
+    "has",
+    "called",
+    "isIn",
+    `
     const lines = [];
     let number = 0;
     const makers = {
@@ -67,4 +91,6 @@ console.log(new Function("Request", "Derived", "Plain", "has", "called", "isIn",
     globalThis.nothingOfTheKind = 1;
     lines.push("globalThis: " + has(globalThis, "nothingOfTheKind") + called(globalThis, "nothingOfTheKind"));
     return lines.join("\\n");
-`)(Request, Derived, Plain, has, called, isIn));
+`,
+  )(Request, Derived, Plain, has, called, isIn),
+);

@@ -1,13 +1,23 @@
 // Third.prototype is an instance of Heir, whose prototype is an instance of Base. Behind many births the middle one gets a setter, which the field of the nearer prototype hides from no store: a store looks at the nearest holder of the name.
 "use strict";
-function Base(a) { this.a = a; }
-function Heir(a) { Base.call(this, a); this.b = 2; }
+function Base(a) {
+  this.a = a;
+}
+function Heir(a) {
+  Base.call(this, a);
+  this.b = 2;
+}
 Heir.prototype = new Base(0);
 Heir.prototype.constructor = Heir;
-function Third(a) { Heir.call(this, a); this.c = 3; }
+function Third(a) {
+  Heir.call(this, a);
+  this.c = 3;
+}
 Third.prototype = new Heir(0);
 Third.prototype.constructor = Third;
-Third.prototype.area = function () { return this.a + this.b + this.c; };
+Third.prototype.area = function () {
+  return this.a + this.b + this.c;
+};
 const turns = Number(process.argv[2] ?? 2000);
 const seen = [];
 function run(name) {
@@ -19,9 +29,25 @@ function run(name) {
   console.log(name, sum, seen.length, seen.slice(0, 3).join());
 }
 run("as written");
-Object.defineProperty(Heir.prototype, "a", { get() { return 7; }, set(value) { seen.push(value); }, configurable: true });
+Object.defineProperty(Heir.prototype, "a", {
+  get() {
+    return 7;
+  },
+  set(value) {
+    seen.push(value);
+  },
+  configurable: true,
+});
 run("a setter in the middle, hidden by the nearer field");
 delete Third.prototype.a;
 run("the nearer field deleted");
-Object.defineProperty(Third.prototype, "b", { get() { return 70; }, set(value) { seen.push(-value); }, configurable: true });
+Object.defineProperty(Third.prototype, "b", {
+  get() {
+    return 70;
+  },
+  set(value) {
+    seen.push(-value);
+  },
+  configurable: true,
+});
 run("a setter on the nearer prototype");

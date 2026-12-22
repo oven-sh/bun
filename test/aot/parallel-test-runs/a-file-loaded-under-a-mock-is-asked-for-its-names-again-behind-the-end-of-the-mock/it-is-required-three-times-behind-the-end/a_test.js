@@ -1,5 +1,13 @@
 import { test, vi } from "bun:test";
-const say = (when, load) => { let said; try { said = load().look(); } catch (error) { said = error.name; } console.log("SAID", when, said); };
+const say = (when, load) => {
+  let said;
+  try {
+    said = load().look();
+  } catch (error) {
+    said = error.name;
+  }
+  console.log("SAID", when, said);
+};
 test("required", () => {
   vi.doMock("./shapes.mjs", () => ({ round: 10 }));
   say("under", () => require("./user.mjs"));

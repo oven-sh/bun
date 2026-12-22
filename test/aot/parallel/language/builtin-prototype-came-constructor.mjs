@@ -15,7 +15,9 @@ for (const [road, find] of Object.entries(roads)) {
   const name = names[index];
   let verdict = "stored";
   try {
-    object[name] = function replaced() { return name + "!"; };
+    object[name] = function replaced() {
+      return name + "!";
+    };
   } catch (error) {
     verdict = "refused (" + error.constructor.name + ")";
   }

@@ -13,6 +13,10 @@ const other: Parcel = { weight: 2 };
 if (!input) price(other, 3);
 console.log(Object.keys(other).join(), Object.keys({ ...other, ...parcel }).join());
 let found = 0;
-for (let k = 0; k < 20; k++) { const o = { a: 1, b: 2, c: 3 } as any; delete o.b; found += Object.keys(o).length; }
+for (let k = 0; k < 20; k++) {
+  const o = { a: 1, b: 2, c: 3 } as any;
+  delete o.b;
+  found += Object.keys(o).length;
+}
 console.log(found);
 export {};

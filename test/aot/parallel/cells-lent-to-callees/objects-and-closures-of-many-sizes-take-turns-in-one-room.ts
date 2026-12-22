@@ -1,5 +1,5 @@
 // In one stretch of a function without a branch, objects and closures of several sizes are lent in turn: a smaller one behind a larger, three alive at once as arguments of one another, and every callee collects and goes deep first.
-const unseen = <T,>(x: T): T => [x][JSON.parse("0")];
+const unseen = <T>(x: T): T => [x][JSON.parse("0")];
 
 function deep(n: number, a: number, b: number): number {
   const x = [a, b, n];
@@ -29,7 +29,13 @@ function mixes(x: any, s: any, u: any): string {
   const r2 = twice(() => x + s.length);
   const r3 = look({ a: x, t: u + s }, 0);
   const r4 = twice(() => x + s.length + u.length + r1 + r2 + r3);
-  const r5 = look({ a: r4, b: u, c: s, h: 1, t: u }, look({ a: x, t: s }, twice(() => r4 + u.length)));
+  const r5 = look(
+    { a: r4, b: u, c: s, h: 1, t: u },
+    look(
+      { a: x, t: s },
+      twice(() => r4 + u.length),
+    ),
+  );
   return [r1, r2, r3, r4, r5, work].join(" ");
 }
 

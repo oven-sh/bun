@@ -45,9 +45,54 @@ class Scanner {
   }
 }
 
-const keys = [0, 1, 3, 60, -1, 0.5, 1.5, NaN, Infinity, 4294967295, 4294967296, 2147483647, 2147483648, -2147483648, "0", "1", "length", "x", null, undefined, true, Symbol.iterator, 2n, { toString: () => "1" }, [2]];
-const sources = JSON.parse('["(ab)", "", "\\u00e9\\ud83d\\ude00(", "a", 12, null, true, ["(", "b", 4, 3], { "0": "(", "1": 5, "-1": 6, "length": 2 }]');
-sources.push(undefined, "left" + "right".repeat(process.argv.length), ("x" + process.argv.length).repeat(20).slice(3, 30), new String("(boxed"), 9n, Symbol("s"), new Uint8Array([40, 41]), new Float64Array([0.5]), (function () { return arguments; })("(", 2), new Proxy(["p"], { get: (target, key) => "trap " + String(key) }), () => 1, Object.assign(Object.create({ 1: "above" }), { 0: "own" }), [1.5, 2.5], [, "hole"]);
+const keys = [
+  0,
+  1,
+  3,
+  60,
+  -1,
+  0.5,
+  1.5,
+  NaN,
+  Infinity,
+  4294967295,
+  4294967296,
+  2147483647,
+  2147483648,
+  -2147483648,
+  "0",
+  "1",
+  "length",
+  "x",
+  null,
+  undefined,
+  true,
+  Symbol.iterator,
+  2n,
+  { toString: () => "1" },
+  [2],
+];
+const sources = JSON.parse(
+  '["(ab)", "", "\\u00e9\\ud83d\\ude00(", "a", 12, null, true, ["(", "b", 4, 3], { "0": "(", "1": 5, "-1": 6, "length": 2 }]',
+);
+sources.push(
+  undefined,
+  "left" + "right".repeat(process.argv.length),
+  ("x" + process.argv.length).repeat(20).slice(3, 30),
+  new String("(boxed"),
+  9n,
+  Symbol("s"),
+  new Uint8Array([40, 41]),
+  new Float64Array([0.5]),
+  (function () {
+    return arguments;
+  })("(", 2),
+  new Proxy(["p"], { get: (target, key) => "trap " + String(key) }),
+  () => 1,
+  Object.assign(Object.create({ 1: "above" }), { 0: "own" }),
+  [1.5, 2.5],
+  [, "hole"],
+);
 
 function show(value) {
   if (typeof value === "symbol") return "symbol";
@@ -71,7 +116,14 @@ for (const source of sources) {
   for (const key of keys) row.push(tell(() => scanner.at(key)));
   for (const index of [0, 1, 2, 5, -1, 0.5, "1", undefined]) {
     scanner.index = index;
-    row.push(tell(() => scanner.current()), tell(() => scanner.next()), tell(() => scanner.isOpen()), tell(() => scanner.kind()), tell(() => scanner.advance()), tell(() => scanner.index));
+    row.push(
+      tell(() => scanner.current()),
+      tell(() => scanner.next()),
+      tell(() => scanner.isOpen()),
+      tell(() => scanner.kind()),
+      tell(() => scanner.advance()),
+      tell(() => scanner.index),
+    );
   }
   console.log(row.join(" "));
 }

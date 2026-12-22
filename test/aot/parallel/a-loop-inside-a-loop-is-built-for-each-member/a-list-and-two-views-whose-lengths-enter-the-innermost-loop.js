@@ -1,5 +1,6 @@
 function f(a, n) {
-  let hits = 0, g = 0;
+  let hits = 0,
+    g = 0;
   let i = 0;
   while (i < n) {
     let j = 0;
@@ -13,11 +14,20 @@ function f(a, n) {
     }
     i++;
   }
-  for (let m = 3; m > 0; --m) { try { if (a[m] === 1) throw m; } catch (e) { hits += 2; break; } }
+  for (let m = 3; m > 0; --m) {
+    try {
+      if (a[m] === 1) throw m;
+    } catch (e) {
+      hits += 2;
+      break;
+    }
+  }
   return hits + g;
 }
 const out = [];
-function go(a, n) { out.push(f(a, n)); }
+function go(a, n) {
+  out.push(f(a, n));
+}
 for (let round = 0; round < 3; round++) {
   go(new Float64Array(5), 2);
   go([1, 2, 3], 2);

@@ -1,5 +1,7 @@
 "use strict";
-let bytes, numbers, log = [];
+let bytes,
+  numbers,
+  log = [];
 function make(size) {
   try {
     bytes = new Uint8Array(size);
@@ -21,7 +23,9 @@ function fill(from, count) {
   return sum;
 }
 function blocks(position) {
-  const first = bytes[position], second = bytes[position + 1], third = bytes[position - 1];
+  const first = bytes[position],
+    second = bytes[position + 1],
+    third = bytes[position - 1];
   bytes[position + 2] = (first | 0) + 1;
   return [first, second, third, bytes[position + 2]].join();
 }
@@ -30,7 +34,17 @@ function double(position) {
 }
 function all(end) {
   store(end - 1, 7);
-  log.push(load(end - 1), load(end), load(end + 5), load(-1), fill(end - 20, 16), fill(end - 8, 16), blocks(end - 4), blocks(end - 1), double(end - 2));
+  log.push(
+    load(end - 1),
+    load(end),
+    load(end + 5),
+    load(-1),
+    fill(end - 20, 16),
+    fill(end - 8, 16),
+    blocks(end - 4),
+    blocks(end - 1),
+    double(end - 2),
+  );
   bytes[end - 3] += 5;
   log.push(bytes[end - 3]++, bytes[end - 3]);
 }

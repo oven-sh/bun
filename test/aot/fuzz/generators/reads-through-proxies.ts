@@ -143,7 +143,9 @@ export function program(answer: string): { file: string; text: string } {
         if (!(h < 4 && r < 6) && (h + r + t) % 7 !== 0) return;
         n++;
         const isFrozenLater = target === "LATER";
-        lines.push(`function f${n}() { const T = ${isFrozenLater ? "{ k: 1 }" : target}; const H = ${handler.replaceAll("TRAP", () => trap)}; const P = new Proxy(T, H); ${isFrozenLater ? "P.k; Object.freeze(T); log.length = 0; " : ""}return ${read.replaceAll("K", key)}; } say(${JSON.stringify(`${name} .${key} | ${has} | ${how}`)}, f${n});`);
+        lines.push(
+          `function f${n}() { const T = ${isFrozenLater ? "{ k: 1 }" : target}; const H = ${handler.replaceAll("TRAP", () => trap)}; const P = new Proxy(T, H); ${isFrozenLater ? "P.k; Object.freeze(T); log.length = 0; " : ""}return ${read.replaceAll("K", key)}; } say(${JSON.stringify(`${name} .${key} | ${has} | ${how}`)}, f${n});`,
+        );
       });
     });
   });

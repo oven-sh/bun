@@ -4,12 +4,19 @@
 import { EventEmitter } from "node:events";
 import util from "node:util";
 import http from "node:http";
-const key = ["get", "Builtin", "Module"].join(""), name = ["node", "vm"].join(":");
+const key = ["get", "Builtin", "Module"].join(""),
+  name = ["node", "vm"].join(":");
 let got;
 let proto = Object.getPrototypeOf(http.createServer());
 while (Object.getPrototypeOf(Object.getPrototypeOf(proto))) proto = Object.getPrototypeOf(proto);
 console.log(proto === EventEmitter.prototype);
-Object.defineProperty(proto, "noDeprecation", { get() { got = this; return false; }, configurable: true });
+Object.defineProperty(proto, "noDeprecation", {
+  get() {
+    got = this;
+    return false;
+  },
+  configurable: true,
+});
 util.deprecate(() => {}, "x")();
 console.log(got === process, typeof got[key]);
 try {

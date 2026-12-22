@@ -11,7 +11,8 @@ class Shelf {
 }
 const bound = Number("3");
 function tell(shelf) {
-  let lists = 0, total = 0;
+  let lists = 0,
+    total = 0;
   for (let i = 0; i < bound; i++) {
     const bins = shelf.bins;
     total = (total + shelf.count) | 0;

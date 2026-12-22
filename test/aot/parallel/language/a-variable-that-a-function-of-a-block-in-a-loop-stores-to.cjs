@@ -3,14 +3,18 @@
 function throughForOf() {
   var found;
   for (const turn of [1, 2]) {
-    function found() { return turn; }
+    function found() {
+      return turn;
+    }
   }
   return typeof found + (found && found());
 }
 function beside(text) {
   var found;
   for (const turn of [1, 2]) {
-    function found() { return turn; }
+    function found() {
+      return turn;
+    }
     eval(text);
   }
   return found ? found() : "nothing";
@@ -18,7 +22,9 @@ function beside(text) {
 function throughFor(text) {
   var found;
   for (let turn = 0; turn < 3; turn++) {
-    function found() { return eval(text); }
+    function found() {
+      return eval(text);
+    }
   }
   return found ? found() : "nothing";
 }
@@ -27,7 +33,9 @@ function throughWhile() {
   let turn = 0;
   while (turn < 2) {
     let here = ++turn;
-    function found() { return here; }
+    function found() {
+      return here;
+    }
     (() => eval("found"))();
   }
   return found === undefined ? "nothing" : found();
@@ -36,17 +44,23 @@ function inAnArm(yes) {
   var found;
   for (const turn of [1, 2]) {
     if (turn === yes) {
-      function found() { return turn; }
+      function found() {
+        return turn;
+      }
     }
   }
   return found ? found() : "nothing";
 }
 function inAClause(turns) {
-  { var found; }
+  {
+    var found;
+  }
   for (const turn of turns) {
     switch (turn) {
       case 1:
-        function found() { return turn; }
+        function found() {
+          return turn;
+        }
     }
   }
   return found ? found() : "nothing";
@@ -56,14 +70,18 @@ function seenByAClosure() {
   const read = () => found;
   let turns = 0;
   do {
-    function found() { return eval("5"); }
+    function found() {
+      return eval("5");
+    }
   } while (!read() && ++turns < 3);
   return read() ? read()() + turns : "nothing";
 }
 function assigned() {
   var found;
   for (const turn of [1]) {
-    function found() { return 8; }
+    function found() {
+      return 8;
+    }
   }
   found ??= () => 9;
   return found();

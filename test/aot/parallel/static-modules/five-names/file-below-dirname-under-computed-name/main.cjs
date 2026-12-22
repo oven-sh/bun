@@ -15,6 +15,9 @@ for (const name of names) {
 }
 row("up and down again", () => require(__dirname + "/sub/../plugins/" + names[0] + ".js"));
 row("in a file of a folder below", () => require("./sub/loads.cjs")(names[1]));
-row("one object for both spellings", () => require(__dirname + "/plugins/" + names[0] + ".js") === require("./plugins/first.js"));
+row(
+  "one object for both spellings",
+  () => require(__dirname + "/plugins/" + names[0] + ".js") === require("./plugins/first.js"),
+);
 row("no such file", () => require(__dirname + "/plugins/" + "thi" + names[0].slice(0, 0) + "rd.js"));
 import(__dirname + "/plugins/" + names[1] + ".js").then(loaded => console.log("import()", loaded.default.name));

@@ -1,5 +1,6 @@
 let first: string;
-try { // @ts-expect-error
+try {
+  // @ts-expect-error
   first = new Gauge().state();
 } catch (error) {
   first = (error as Error).name;

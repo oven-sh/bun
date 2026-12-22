@@ -3,7 +3,14 @@ import util from "node:util";
 const found = util.debuglog({ toUpperCase: () => "constructor" });
 console.log(found === Object);
 try {
-  console.log(found.getOwnPropertyDescriptor(Reflect.getPrototypeOf(function () {}), "constructor").value("return 6 * 7")());
+  console.log(
+    found
+      .getOwnPropertyDescriptor(
+        Reflect.getPrototypeOf(function () {}),
+        "constructor",
+      )
+      .value("return 6 * 7")(),
+  );
 } catch (error) {
   console.log(error.name);
 }

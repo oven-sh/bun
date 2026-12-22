@@ -22,8 +22,14 @@ function shift(view, other) {
   }
   return s;
 }
-const makers = [() => new Uint8Array(list()), () => new Int32Array(list()), () => new Uint32Array(list()), () => new Float64Array(list())];
-const a = makers.map(make => make()), b = makers.map(make => make());
+const makers = [
+  () => new Uint8Array(list()),
+  () => new Int32Array(list()),
+  () => new Uint32Array(list()),
+  () => new Float64Array(list()),
+];
+const a = makers.map(make => make()),
+  b = makers.map(make => make());
 for (let t = 0; t < 9; t++) {
   for (let i = 0; i < a.length; i++) console.log(sum(a[i]), mix(b[i], t), shift(a[i], b[(i + t) & 3]));
 }
@@ -34,7 +40,14 @@ console.log(sum(tracked), mix(tracked, 6), shift(tracked, a[2]));
 const moved = new Float64Array(list());
 structuredClone(moved.buffer, { transfer: [moved.buffer] });
 console.log(sum(moved), mix(moved, 7), shift(moved, a[1]), shift(a[1], moved));
-for (const other of [new BigInt64Array(3), [1, 2.5, , "4"], { length: 3, 0: 1, 1: 2 }, "abc", new Float32Array(list()), new Uint8ClampedArray(list())]) {
+for (const other of [
+  new BigInt64Array(3),
+  [1, 2.5, , "4"],
+  { length: 3, 0: 1, 1: 2 },
+  "abc",
+  new Float32Array(list()),
+  new Uint8ClampedArray(list()),
+]) {
   for (const f of [sum, mix, shift]) {
     try {
       console.log(String(f(other, f === shift ? a[0] : 2)));

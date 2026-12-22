@@ -88,7 +88,9 @@ const pieces: Record<string, (loaded: Loaded) => number> = {
     return encoder.encode(html).length;
   },
   json({ project, issue, comments }) {
-    return encoder.encode(JSON.stringify({ project, issue, participants: participantsOf(comments), comments: buildThread(comments) })).length;
+    return encoder.encode(
+      JSON.stringify({ project, issue, participants: participantsOf(comments), comments: buildThread(comments) }),
+    ).length;
   },
   thread({ comments }) {
     return buildThread(comments).length + participantsOf(comments).length;
@@ -105,7 +107,8 @@ const pieces: Record<string, (loaded: Loaded) => number> = {
   },
   escape({ comments }) {
     let bytes = 0;
-    for (const comment of comments) bytes += encoder.encode(Bun.escapeHTML(comment.body)).length + Bun.escapeHTML(comment.author.name).length;
+    for (const comment of comments)
+      bytes += encoder.encode(Bun.escapeHTML(comment.body)).length + Bun.escapeHTML(comment.author.name).length;
     return bytes;
   },
 };

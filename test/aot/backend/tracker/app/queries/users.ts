@@ -19,7 +19,9 @@ export interface Password {
 }
 
 export async function findUser(login: string): Promise<User | null> {
-  const [user] = await sql<User[]>`SELECT id, login, name, bio, role, created_at AS "createdAt" FROM users WHERE login = ${login}`;
+  const [user] = await sql<
+    User[]
+  >`SELECT id, login, name, bio, role, created_at AS "createdAt" FROM users WHERE login = ${login}`;
   return user ?? null;
 }
 

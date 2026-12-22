@@ -3,7 +3,9 @@ const table = [7, 5, 6, 4];
 function spin(x) {
   for (let round = 0; round < 2; round++) {
     let left = 2;
-    do { x = table[0]; } while (--left >= 0);
+    do {
+      x = table[0];
+    } while (--left >= 0);
   }
   return x;
 }

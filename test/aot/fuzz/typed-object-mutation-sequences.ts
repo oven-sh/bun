@@ -16,9 +16,12 @@ function inSequence(steps: Combination[]): Change {
     text: site =>
       steps
         .map((step, index) => {
-          const subject = step.target === "itself" ? site.object : step.target === "prototype" ? holder.proto! : holder.grand!;
+          const subject =
+            step.target === "itself" ? site.object : step.target === "prototype" ? holder.proto! : holder.grand!;
           const alias = step.change.alias?.(site.key);
-          const text = alias ? `const changed: ${alias} = ${subject};\n${step.change.text({ ...site, object: "changed" })}` : step.change.text({ ...site, object: subject });
+          const text = alias
+            ? `const changed: ${alias} = ${subject};\n${step.change.text({ ...site, object: "changed" })}`
+            : step.change.text({ ...site, object: subject });
           return `try {\n${text}} catch (e) {\nnote("change ${index} THROWS " + kindOf(e));\n}\n`;
         })
         .join(""),
@@ -30,7 +33,8 @@ function oneAfterTheOther(first: Look, second: Look): Look {
   return {
     ...first,
     name: `${first.name}+${second.name}`,
-    text: site => `let seenFirst = "";\ntry {\n${first.text(site)}seenFirst = seen;\n} catch (e) {\nseenFirst = "THROWS " + kindOf(e);\n}\n{\n${second.text(site)}}\nseen = seenFirst + " & " + seen;\n`,
+    text: site =>
+      `let seenFirst = "";\ntry {\n${first.text(site)}seenFirst = seen;\n} catch (e) {\nseenFirst = "THROWS " + kindOf(e);\n}\n{\n${second.text(site)}}\nseen = seenFirst + " & " + seen;\n`,
     before: unique([first.before ?? "", second.before ?? ""]),
     helpers: [...(first.helpers ?? []), ...(second.helpers ?? [])],
   };

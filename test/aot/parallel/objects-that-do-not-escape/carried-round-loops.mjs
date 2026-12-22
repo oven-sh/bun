@@ -134,7 +134,8 @@ function captured(n) {
   }
   return late.map(f => f()).join() + p.x;
 }
-const show = value => JSON.stringify(value, (key, held) => (typeof held === "number" && !Number.isFinite(held) ? String(held) : held));
+const show = value =>
+  JSON.stringify(value, (key, held) => (typeof held === "number" && !Number.isFinite(held) ? String(held) : held));
 for (const run of [replaced, onSomeWays, changed, namedBefore, kept, swapped, leaves, caught, nested, captured]) {
   for (const n of [0, 1, 4, 9, 30]) console.log(run.name, n, show(run(n)));
 }

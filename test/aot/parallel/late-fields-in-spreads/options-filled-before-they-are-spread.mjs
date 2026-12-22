@@ -33,7 +33,16 @@ function fragment(context, text, options) {
 }
 function show(object) {
   let shown = "";
-  for (const key of Object.keys(object)) shown += key + ":" + (typeof object[key] === "object" && object[key] ? (object[key].kind ?? object[key].length) : typeof object[key] === "function" ? "function" : object[key]) + " ";
+  for (const key of Object.keys(object))
+    shown +=
+      key +
+      ":" +
+      (typeof object[key] === "object" && object[key]
+        ? (object[key].kind ?? object[key].length)
+        : typeof object[key] === "function"
+          ? "function"
+          : object[key]) +
+      " ";
   return shown;
 }
 const shared = { depth: 7 };
@@ -41,15 +50,32 @@ for (let round = 0; round < 3; round++) {
   for (let i = 0; i < 9; i++) {
     const options = fill({}, i);
     const reader = new Reader(options);
-    console.log(reader.read(new Node(i)), show(reader.options), show({ ...options }), reader.options.onError?.(i) ?? "none");
+    console.log(
+      reader.read(new Node(i)),
+      show(reader.options),
+      show({ ...options }),
+      reader.options.onError?.(i) ?? "none",
+    );
     options.late = i;
-    console.log(show({ ...options, depth: -1 }), show({ ...fill(shared, i) }), "late" in { ...options }, "late" in reader.options);
+    console.log(
+      show({ ...options, depth: -1 }),
+      show({ ...fill(shared, i) }),
+      "late" in { ...options },
+      "late" in reader.options,
+    );
     if (i === 4) delete options.adapter;
     if (i === 5) Object.defineProperty(options, "hidden", { value: 1, enumerable: false });
-    if (i === 6) Object.defineProperty(options, "depth", { get: () => 60 + round, enumerable: true, configurable: true });
+    if (i === 6)
+      Object.defineProperty(options, "depth", { get: () => 60 + round, enumerable: true, configurable: true });
     console.log(show({ ...defaults, ...options }), new Reader(options).read(new Node(1)));
   }
-  console.log(fragment(null, "x", { depth: 3 }), fragment("text", "ab"), fragment("text", { adapter: adapterB }), fragment(null, "y"), show({ ..."hey" }));
+  console.log(
+    fragment(null, "x", { depth: 3 }),
+    fragment("text", "ab"),
+    fragment("text", { adapter: adapterB }),
+    fragment(null, "y"),
+    show({ ..."hey" }),
+  );
   console.log(show({ ...defaults, ...(round ? "str" : shared) }), show({ ...null, ...undefined, ...5, ...shared }));
 }
 let sum = 0;

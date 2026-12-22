@@ -1,6 +1,7 @@
 // The call used to wait for ever: the factory ran at the call, and the plugin was never asked.
 import { test, vi } from "bun:test";
-const asked = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+const asked = Promise.withResolvers<void>(),
+  gate = Promise.withResolvers<void>();
 Bun.plugin({
   name: "slow",
   setup(build) {
@@ -15,8 +16,16 @@ Bun.plugin({
 });
 test("a", async () => {
   let calls = 0;
-  vi.doMock("./tax", async () => { calls++; console.log("factory runs"); await 0; throw new Error("the factory failed"); });
-  const reader = import("./reader").then(it => it.read, error => "threw " + error.message);
+  vi.doMock("./tax", async () => {
+    calls++;
+    console.log("factory runs");
+    await 0;
+    throw new Error("the factory failed");
+  });
+  const reader = import("./reader").then(
+    it => it.read,
+    error => "threw " + error.message,
+  );
   await asked.promise;
   gate.resolve();
   console.log("a", await reader, calls);

@@ -40,9 +40,15 @@ function sum(items) {
 for (let round = 0; round < 30; round++) {
   const items = [new Shop.Book(100 + round, 5), new Shop.Map(round), new Shop.Item(round), new Shop.Book(50, round)];
   const all = sum(items);
-  if (round % 9 === 0) console.log(round, all, Object.keys(items[1]).join(), items[1] instanceof Shop.Book, items[0] instanceof Shop.Map);
+  if (round % 9 === 0)
+    console.log(round, all, Object.keys(items[1]).join(), items[1] instanceof Shop.Book, items[0] instanceof Shop.Map);
 }
-console.log(Object.keys(Shop.Book.prototype).join(), Shop.Map.prototype.pages, Shop.Book.prototype.constructor === Shop.Item, Object.keys(new Shop.Item(1, 2)).length);
+console.log(
+  Object.keys(Shop.Book.prototype).join(),
+  Shop.Map.prototype.pages,
+  Shop.Book.prototype.constructor === Shop.Item,
+  Object.keys(new Shop.Item(1, 2)).length,
+);
 console.log(String(new Shop.Book().pages), new Shop.Book("9", null).cost(), new Shop.Map("3").pages);
 Shop.Item.prototype.open = function (first) {
   this.first = first;

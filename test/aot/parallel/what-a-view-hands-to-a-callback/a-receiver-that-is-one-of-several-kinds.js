@@ -5,4 +5,5 @@ function told(view) {
   view.forEach(value => said.push(`${typeof value} ${String(value)} ${table[value]}`));
   return said.join();
 }
-for (const view of [new Int32Array([1, 3, -1]), new Float64Array([1, 2.5, NaN]), new BigInt64Array([1n, 2n])]) console.log(told(view));
+for (const view of [new Int32Array([1, 3, -1]), new Float64Array([1, 2.5, NaN]), new BigInt64Array([1n, 2n])])
+  console.log(told(view));

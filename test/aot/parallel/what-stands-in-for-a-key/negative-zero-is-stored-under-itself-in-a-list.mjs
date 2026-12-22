@@ -1,5 +1,8 @@
 function fill(list, from) {
-  for (let i = from | 0; i < 0; i++) { const key = i % 4; list[key] = key; }
+  for (let i = from | 0; i < 0; i++) {
+    const key = i % 4;
+    list[key] = key;
+  }
   return list;
 }
 const from = Number(process.env.NO_SUCH ?? -4);

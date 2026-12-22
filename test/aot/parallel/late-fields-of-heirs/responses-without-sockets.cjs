@@ -35,7 +35,19 @@ class Lower extends Classy {
   }
 }
 function show(value) {
-  return value === undefined ? "u" : value === null ? "n" : Object.is(value, -0) ? "-0" : typeof value === "object" ? (Array.isArray(value) ? "[" + value + "]" : "o") : typeof value === "function" ? "f" : String(value);
+  return value === undefined
+    ? "u"
+    : value === null
+      ? "n"
+      : Object.is(value, -0)
+        ? "-0"
+        : typeof value === "object"
+          ? Array.isArray(value)
+            ? "[" + value + "]"
+            : "o"
+          : typeof value === "function"
+            ? "f"
+            : String(value);
 }
 function keysOf(res) {
   return Reflect.ownKeys(res)
@@ -73,13 +85,50 @@ function respond(Response, method, how) {
     }
   }
   out.push(keysOf(res), written.split("\r\n").join("|"));
-  out.push([res.first, res.second, res.third, res.fourth, res.fifth, res.sixth, res.seventh, res.eighth, res.timeout, res.headersSent, res.finished, res.statusCode, res.statusMessage, res.writableEnded, res.chunkedEncoding, res.shouldKeepAlive, res._header === null].map(show).join());
+  out.push(
+    [
+      res.first,
+      res.second,
+      res.third,
+      res.fourth,
+      res.fifth,
+      res.sixth,
+      res.seventh,
+      res.eighth,
+      res.timeout,
+      res.headersSent,
+      res.finished,
+      res.statusCode,
+      res.statusMessage,
+      res.writableEnded,
+      res.chunkedEncoding,
+      res.shouldKeepAlive,
+      res._header === null,
+    ]
+      .map(show)
+      .join(),
+  );
   const copy = Object.assign({}, res);
-  out.push(Object.keys(copy).length, show(copy.third), show(copy.seventh), Object.keys(res).filter(key => !key.startsWith("_")).join());
+  out.push(
+    Object.keys(copy).length,
+    show(copy.third),
+    show(copy.seventh),
+    Object.keys(res)
+      .filter(key => !key.startsWith("_"))
+      .join(),
+  );
 }
 for (const Response of [http.ServerResponse, Plain, Below, Classy, Lower]) {
   for (let how = 0; how < 64; how += 3) respond(Response, how % 5 ? "GET" : "HEAD", how);
 }
-Object.defineProperty(Below.prototype, "statusMessage", { get() { return "got"; }, set(value) { out.push("set " + show(value)); }, configurable: true });
+Object.defineProperty(Below.prototype, "statusMessage", {
+  get() {
+    return "got";
+  },
+  set(value) {
+    out.push("set " + show(value));
+  },
+  configurable: true,
+});
 for (let how = 0; how < 64; how += 7) respond(Below, "GET", how);
 console.log(out.join("\n"));

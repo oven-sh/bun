@@ -23,7 +23,10 @@ function all(board, rounds) {
   }
   return board;
 }
-const text = board => board.map(row => (row ? Array.from(row, (one, at) => (at in row ? String(one) : "hole")).join(" ") : "none")).join(" / ");
+const text = board =>
+  board
+    .map(row => (row ? Array.from(row, (one, at) => (at in row ? String(one) : "hole")).join(" ") : "none"))
+    .join(" / ");
 const fresh = () => [0, 1, 2, 3].map(y => [0, 1, 2, 3].map(x => y * 40 + x * 7));
 for (let round = 0; round < 30; round++) {
   const board = all(fresh(), 5 + (round % 4));

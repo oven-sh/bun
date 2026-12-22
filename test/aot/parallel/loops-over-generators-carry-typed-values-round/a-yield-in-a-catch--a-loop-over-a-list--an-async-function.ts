@@ -2,13 +2,30 @@ let tally = 0;
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
 }
 const set = new Set<number>([1, 2, 3]);
-const map = new Map<number, number>([[1, 10], [2, 20]]);
+const map = new Map<number, number>([
+  [1, 10],
+  [2, 20],
+]);
 const label: string = "abc";
-function pickList(list: Item[], x: number): Item[] { if (x === 2) throw new RangeError("two"); return list; }
-function* pick(flag: boolean): Generator<number> { try { yield 1; if (flag) throw new Error("own"); yield 2; } catch { yield 7; } }
+function pickList(list: Item[], x: number): Item[] {
+  if (x === 2) throw new RangeError("two");
+  return list;
+}
+function* pick(flag: boolean): Generator<number> {
+  try {
+    yield 1;
+    if (flag) throw new Error("own");
+    yield 2;
+  } catch {
+    yield 7;
+  }
+}
 async function drive(list: Item[], at: number, flag: boolean): Promise<number> {
   const item = list[at];
   if (item.skip) return -1;

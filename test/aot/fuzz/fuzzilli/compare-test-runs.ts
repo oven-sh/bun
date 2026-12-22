@@ -178,7 +178,7 @@ if (options.shrink) {
   console.log(
     `with all ${others.length} others: ${(await fails(others)) ? "fails" : "DOES NOT FAIL: nothing to shrink"}`,
   );
-  for (let parts = 2; others.length > 0; ) {
+  for (let parts = 2; others.length > 0;) {
     const size = Math.max(1, Math.floor(others.length / parts));
     let isCut = false;
     for (let at = 0; at < others.length && !isCut; at += size) {

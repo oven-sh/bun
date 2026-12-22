@@ -31,7 +31,10 @@ const { Worker, isMainThread, parentPort } = require("node:worker_threads");
 const answer = (0, eval)(text);
 console.log(answer);
 console.log((0, eval)(text) === answer);
-const worker = new Worker(`globalThis.collect = () => Bun.gc(true); const { parentPort } = require("node:worker_threads"); parentPort.postMessage([(0, eval)(${JSON.stringify(text)}), (0, eval)(${JSON.stringify(text)})]);`, { eval: true });
+const worker = new Worker(
+  `globalThis.collect = () => Bun.gc(true); const { parentPort } = require("node:worker_threads"); parentPort.postMessage([(0, eval)(${JSON.stringify(text)}), (0, eval)(${JSON.stringify(text)})]);`,
+  { eval: true },
+);
 worker.on("message", answers => {
   console.log(answers.map(one => one === answer).join());
   worker.terminate();

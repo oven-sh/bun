@@ -2,9 +2,15 @@ function run(n, wide, deep) {
   const a = wide ? new Int16Array(n) : new Int8Array(n);
   const b = deep ? new Float64Array(n) : new Float32Array(n);
   const c = wide ? new Uint32Array(n) : new Uint16Array(n);
-  for (let i = 0; i < n; i++) { a[i] = i - 7; }
-  for (let i = 0; i < n; i++) { b[i] = i * 0.5; }
-  for (let i = 0; i < n; i++) { c[i] = i * 5; }
+  for (let i = 0; i < n; i++) {
+    a[i] = i - 7;
+  }
+  for (let i = 0; i < n; i++) {
+    b[i] = i * 0.5;
+  }
+  for (let i = 0; i < n; i++) {
+    c[i] = i * 5;
+  }
   let s = 0;
   for (let i = 0; i < n; i++) s += a[i] * b[i] - c[i];
   return s;

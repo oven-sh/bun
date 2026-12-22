@@ -1,2 +1,2 @@
-import { missing as word } from './lib.ts';
+import { missing as word } from "./lib.ts";
 export { word };

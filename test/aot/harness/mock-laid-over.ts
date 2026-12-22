@@ -12,7 +12,8 @@ import { runsWholeGrids } from "./ways";
 export type Project = { files: Record<string, string>; flags: string[] };
 
 const tried = `const tried = read => { try { const v = read(); return typeof v === "function" ? "function " + v.name : String(v); } catch (e) { return "threw " + String(e.message).slice(0, 60); } };\n`;
-const record = (reads: [string, string][]) => `({ ${reads.map(([key, text]) => `"${key}": tried(() => ${text})`).join(", ")} })`;
+const record = (reads: [string, string][]) =>
+  `({ ${reads.map(([key, text]) => `"${key}": tried(() => ${text})`).join(", ")} })`;
 const print = `for (const [reader, { read }] of Object.entries(readers)) { let seen; try { seen = read(); } catch (e) { seen = { read: "threw " + String(e.message).slice(0, 60) }; } for (const [what, value] of Object.entries(seen)) console.log("KEY", (globalThis.COLUMN ? globalThis.COLUMN + " | " : "") + moment, "|", reader, "|", what, "=", value); }`;
 const head = `import { expect, jest, mock, test, vi } from "bun:test";\n${tried}`;
 const ends: Record<string, (spec: string) => string> = {
@@ -21,7 +22,8 @@ const ends: Record<string, (spec: string) => string> = {
   "vi.mock": spec => `vi.doUnmock("${spec}");`,
   "jest.mock": spec => `jest.unmock("${spec}");`,
 };
-const places = (call: string) => (call === "mock.module" ? ["top", "test"] : call === "vi.doMock" ? ["test"] : ["hoisted"]);
+const places = (call: string) =>
+  call === "mock.module" ? ["top", "test"] : call === "vi.doMock" ? ["test"] : ["hoisted"];
 const root = { "package.json": `{ "name": "p", "type": "module" }`, "tsconfig.json": "{}" };
 
 function body(imports: string, look: string, call: string, where: string, acts: string, end: string) {
@@ -54,7 +56,11 @@ const endings: Record<string, (spec: string) => string> = {
 };
 type Parts = { spec: string; specFromRoot: string; factory: string; imports: string; look: string; acts: string };
 
-function laidByAnother(who: string, end: string, { spec, specFromRoot, factory, imports, look, acts }: Parts): Record<string, string> {
+function laidByAnother(
+  who: string,
+  end: string,
+  { spec, specFromRoot, factory, imports, look, acts }: Parts,
+): Record<string, string> {
   const lay = (at: string) => `mock.module("${at}"${factory})`;
   const runner = `import { mock } from "bun:test";\n`;
   const mockedAlready = `test("mocked", async () => {\n  await look("1 mocked");\n`;
@@ -103,7 +109,8 @@ const beside: Record<string, string> = {
   leaf: `export const handed = "real handed";\n`,
 };
 const types = `export function fn(): string; export const arrow: () => string; export class Klass { static tag: string; who(): string; static make(): string; } export let counter: number; export function bump(): number; export const table: { n: number }; export function grow(): number; export default function main(): string; export const starred: string; export const space: { inner: string }; export const again: { inner: string }; export const Fixed: { A: string }; export const handed: string; export const Color: { Red: string }; export const lazy: string; export const kept: string; export const viaSibling: () => string;\n`;
-const names = "fn, arrow, Klass, counter, table, starred, space, again, Fixed, handed, Color, lazy, kept, bump, grow, viaSibling";
+const names =
+  "fn, arrow, Klass, counter, table, starred, space, again, Fixed, handed, Color, lazy, kept, bump, grow, viaSibling";
 const readsOf = (of: (name: string) => string, main: string): [string, string][] => [
   ["fn", `${of("fn")}()`],
   ["arrow", `${of("arrow")}()`],
@@ -161,7 +168,13 @@ function filesOfModule(kind: string): [string, Record<string, string>] {
     Object.fromEntries(Object.entries(beside).map(([name, source]) => [`${folder}/${name}.${ext}`, source]));
   if (kind === "project") return ["../lib/lib.ts", { "lib/lib.ts": text(""), ...others("lib", "ts") }];
   const isTyped = kind === "typed-package";
-  const manifest = { name: "pkg", version: "1.0.0", type: "module", main: "./index.js", ...(isTyped && { types: "./index.d.ts" }) };
+  const manifest = {
+    name: "pkg",
+    version: "1.0.0",
+    type: "module",
+    main: "./index.js",
+    ...(isTyped && { types: "./index.d.ts" }),
+  };
   return [
     "pkg",
     {
@@ -198,7 +211,14 @@ export function modules(): Map<string, Project> {
                 {
                   ...files,
                   ...readersOf(spec),
-                  "test/a.test.ts": body(imports, look, `${call}("${spec}"${factories[factory]})`, where, acts, ends[call](spec)),
+                  "test/a.test.ts": body(
+                    imports,
+                    look,
+                    `${call}("${spec}"${factories[factory]})`,
+                    where,
+                    acts,
+                    ends[call](spec),
+                  ),
                   "test/b.test.ts": next,
                 },
                 where,
@@ -211,7 +231,11 @@ export function modules(): Map<string, Project> {
         for (const realm of ["isolate", "one-realm"])
           projects.set(
             `${kind}.laid-by-${who}.${end}.${realm}`,
-            project({ ...files, ...readersOf(spec), ...laidByAnother(who, end, parts), "test/b.test.ts": next }, who, realm),
+            project(
+              { ...files, ...readersOf(spec), ...laidByAnother(who, end, parts), "test/b.test.ts": next },
+              who,
+              realm,
+            ),
           );
   }
   return projects;
@@ -227,13 +251,23 @@ const builtins: Record<string, [string[], Record<string, string>, string[], stri
   ],
   os: [
     ["node:os", "os"],
-    { fn: "M.platform()", constant: "typeof M.EOL + M.EOL.length", object: "typeof M.constants", kept: "typeof M.cpus" },
+    {
+      fn: "M.platform()",
+      constant: "typeof M.EOL + M.EOL.length",
+      object: "typeof M.constants",
+      kept: "typeof M.cpus",
+    },
     ["platform", "EOL", "constants", "cpus"],
     "platform: () => 'mock platform', EOL: 'mock EOL', constants: 'mock constants'",
   ],
   fs: [
     ["node:fs", "fs"],
-    { fn: "M.existsSync('/definitely/not/here')", object: "typeof M.promises.readFile", class: "typeof M.Stats", kept: "typeof M.readFileSync" },
+    {
+      fn: "M.existsSync('/definitely/not/here')",
+      object: "typeof M.promises.readFile",
+      class: "typeof M.Stats",
+      kept: "typeof M.readFileSync",
+    },
     ["existsSync", "promises", "Stats", "readFileSync"],
     "existsSync: () => 'mock existsSync', promises: { readFile: 'mock readFile' }, Stats: 'mock Stats'",
   ],
@@ -285,7 +319,8 @@ export function builtinModules(): Map<string, Project> {
   const projects = new Map<string, Project>();
   for (const [spellings, reads, imported, members] of Object.values(builtins))
     for (const spec of spellings) {
-      const through = (M: string) => record(Object.entries(reads).map(([key, source]) => [key, source.replaceAll("M.", M)]));
+      const through = (M: string) =>
+        record(Object.entries(reads).map(([key, source]) => [key, source.replaceAll("M.", M)]));
       const byName = `${tried}import { ${imported.join(", ")} } from "${spec}";\nexport const read = () => ${through("")};\n`;
       const namespace = `${tried}import * as ns from "${spec}";\nexport const read = () => ({ ...${through("ns.")}, "has default": tried(() => "default" in ns), added: tried(() => ns.added) });\n`;
       const byDefault = `${tried}import all from "${spec}";\nexport const read = () => ({ ...${through("all.")}, added: tried(() => all.added) });\n`;
@@ -327,7 +362,14 @@ export function builtinModules(): Map<string, Project> {
                 project(
                   {
                     ...readers,
-                    "test/a.test.ts": body(imports, look, `${call}("${spec}"${factoriesOf[factory]})`, where, "", ends[call](spec)),
+                    "test/a.test.ts": body(
+                      imports,
+                      look,
+                      `${call}("${spec}"${factoriesOf[factory]})`,
+                      where,
+                      "",
+                      ends[call](spec),
+                    ),
                     "test/b.test.ts": next,
                   },
                   where,
@@ -366,7 +408,10 @@ async function keysOf(dir: string, flags: string[]) {
 async function judge(name: string, { files, flags }: Project, fewestKeys: number) {
   using plainDir = tempDir("aot-mock-laid-over", files);
   using compiledDir = tempDir("aot-mock-laid-over", files);
-  const [plain, compiled] = await Promise.all([keysOf(String(plainDir), flags), keysOf(String(compiledDir), ["--aot", ...flags])]);
+  const [plain, compiled] = await Promise.all([
+    keysOf(String(plainDir), flags),
+    keysOf(String(compiledDir), ["--aot", ...flags]),
+  ]);
   // A run in which plain printed little would pass for the wrong reason.
   expect(plain.size).toBeGreaterThan(fewestKeys);
   const moments = new Map<string, string[]>();
@@ -440,8 +485,16 @@ export function mockLaidOver(part: number, parts: number) {
   const all = new Map([...modules(), ...builtinModules()]);
   if (part === 1) {
     const withoutMockingPreload = witnesses.filter(column => !column.includes(".laid-by-preload."));
-    test("the columns of real programs and a witness for each fault", () => judge("packed", packed(all, withoutMockingPreload), 5000), 300_000);
-    test("the same beside preloads that lay mocks", () => judge("packed beside preloads that mock", packed(all, witnesses), 5000), 300_000);
+    test(
+      "the columns of real programs and a witness for each fault",
+      () => judge("packed", packed(all, withoutMockingPreload), 5000),
+      300_000,
+    );
+    test(
+      "the same beside preloads that lay mocks",
+      () => judge("packed beside preloads that mock", packed(all, witnesses), 5000),
+      300_000,
+    );
   }
   const names = [...all.keys()].sort();
   const stretch = Math.ceil(names.length / parts);

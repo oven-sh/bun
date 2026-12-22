@@ -24,15 +24,50 @@ const numberLists: Array<[string, number[]]> = [
   ["subclass", stack],
   ["empty", []],
 ];
-const positions: number[] = [0, 1, 2, -1, -2, 4, 5, -5, -6, 1.5, -1.5, -0, NaN, Infinity, -Infinity, 2 ** 31, -(2 ** 31), 2 ** 32, 2 ** 53, 100000];
+const positions: number[] = [
+  0,
+  1,
+  2,
+  -1,
+  -2,
+  4,
+  5,
+  -5,
+  -6,
+  1.5,
+  -1.5,
+  -0,
+  NaN,
+  Infinity,
+  -Infinity,
+  2 ** 31,
+  -(2 ** 31),
+  2 ** 32,
+  2 ** 53,
+  100000,
+];
 
-function elementAt(list: number[], position: number): number | undefined { return list.at(position); }
-function stringAt(list: string[], position: number): string | undefined { return list.at(position); }
-function joined(first: number[], second: number[]): number[] { return first.concat(second); }
-function joinedWithElement(first: number[], element: number): number[] { return first.concat(element); }
-function sliceFrom(list: number[], from: number): number[] { return list.slice(from); }
-function sliceBetween(list: number[], from: number, to: number): number[] { return list.slice(from, to); }
-const show = (list: number[]) => (list.length > 12 ? `length ${list.length}, last ${list[list.length - 1]}` : JSON.stringify(list)) + (list instanceof Stack ? " Stack" : "");
+function elementAt(list: number[], position: number): number | undefined {
+  return list.at(position);
+}
+function stringAt(list: string[], position: number): string | undefined {
+  return list.at(position);
+}
+function joined(first: number[], second: number[]): number[] {
+  return first.concat(second);
+}
+function joinedWithElement(first: number[], element: number): number[] {
+  return first.concat(element);
+}
+function sliceFrom(list: number[], from: number): number[] {
+  return list.slice(from);
+}
+function sliceBetween(list: number[], from: number, to: number): number[] {
+  return list.slice(from, to);
+}
+const show = (list: number[]) =>
+  (list.length > 12 ? `length ${list.length}, last ${list[list.length - 1]}` : JSON.stringify(list)) +
+  (list instanceof Stack ? " Stack" : "");
 
 for (let round = 0; round < 3; round++) {
   for (const [name, list] of numberLists) {

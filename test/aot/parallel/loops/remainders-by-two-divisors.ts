@@ -12,5 +12,17 @@ function numbers(n: number, m: number): number {
 const list: number[] = [];
 for (let i = 0; i < 40; i++) list.push((i * 7) % 23);
 const said: string[] = [];
-for (const [x, n, m] of [[0, 5, 7], [3, 7, 5], [10, 40, 3], [1, 1, 2], [2, 6, 6], [5, 0, 3], [5, 3, 0], [4, 2.5, 3], [7, -4, 4], [7, 2 ** 31, 9]]) said.push(keys(list, x, n, m) + " " + numbers(n, m));
+for (const [x, n, m] of [
+  [0, 5, 7],
+  [3, 7, 5],
+  [10, 40, 3],
+  [1, 1, 2],
+  [2, 6, 6],
+  [5, 0, 3],
+  [5, 3, 0],
+  [4, 2.5, 3],
+  [7, -4, 4],
+  [7, 2 ** 31, 9],
+])
+  said.push(keys(list, x, n, m) + " " + numbers(n, m));
 console.log(said.join("\n"));

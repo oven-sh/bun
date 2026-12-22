@@ -33,7 +33,7 @@ function spin(holder: any, other: any): any {
 let calls = 0;
 Reflect.set(idle, ["bump"][0], () => void calls++);
 try {
-  turn(idle), turn(new Counter())(idle())[(pass(new Stepper()), pass(plain, plain()))](spin(0, new Spare()).join);
+  (turn(idle), turn(new Counter())(idle())[(pass(new Stepper()), pass(plain, plain()))](spin(0, new Spare()).join));
 } catch (error: any) {
   console.log(error.constructor.name, calls);
 }

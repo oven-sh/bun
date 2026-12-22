@@ -45,7 +45,10 @@ function matrix(n: number): number[][] {
 }
 class Field {
   cells: number[];
-  constructor(readonly width: number, readonly height: number) {
+  constructor(
+    readonly width: number,
+    readonly height: number,
+  ) {
     this.cells = new Array(width * height).fill(0);
   }
   add(x: number, y: number, value: number): void {
@@ -54,7 +57,14 @@ class Field {
 }
 for (const n of [0, 1, 2, 5, 9]) {
   console.log(sums(n, 0.5).join(), sums(n, 2).join(), halves(n).join(), negative(n), untouched(n));
-  if (n) console.log(grown(n), nan(n), matrix(n).map(row => row.map(x => x.toFixed(3)).join()).join("|"));
+  if (n)
+    console.log(
+      grown(n),
+      nan(n),
+      matrix(n)
+        .map(row => row.map(x => x.toFixed(3)).join())
+        .join("|"),
+    );
   console.log(mixed(n, "x"), mixed(n, null), mixed(n, { valueOf: () => 3 }));
 }
 for (const n of [-1, 1.5, NaN, 2 ** 32, Infinity]) {
@@ -68,10 +78,19 @@ for (const n of [-1, 1.5, NaN, 2 ** 32, Infinity]) {
 }
 const field = new Field(3, 2);
 for (let i = 0; i < 12; i++) field.add(i % 3, i % 2, i / 8);
-console.log(field.cells.join(), field.cells.reduce((a, b) => a + b, 0), [...field.cells].sort((a, b) => b - a).join());
+console.log(
+  field.cells.join(),
+  field.cells.reduce((a, b) => a + b, 0),
+  [...field.cells].sort((a, b) => b - a).join(),
+);
 let total = 0;
 for (let i = 0; i < 2000; i++) {
   const list = sums(20, i / 16);
   total += list[19] + list.length;
 }
-console.log(total, Object.keys(sums(3, 0.5)).join(), structuredClone(sums(3, 0.25)).join(), sums(3, 0.25).concat(sums(2, 2)).join());
+console.log(
+  total,
+  Object.keys(sums(3, 0.5)).join(),
+  structuredClone(sums(3, 0.25)).join(),
+  sums(3, 0.25).concat(sums(2, 2)).join(),
+);

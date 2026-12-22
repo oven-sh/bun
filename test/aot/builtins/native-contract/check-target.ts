@@ -4,7 +4,12 @@ import { releaseKeptValues, undefinedCandidate } from "../differential/instances
 import { Log } from "../differential/log";
 import { runSets, type RunOptions } from "../differential/observe";
 import { changesIn, type OperandSet, type Run } from "../differential/runs";
-import { findChangedBuiltinObjects, haveChangedAgain, lookingAtBuiltinObjectsInEveryCall, takeBack } from "../differential/snapshots";
+import {
+  findChangedBuiltinObjects,
+  haveChangedAgain,
+  lookingAtBuiltinObjectsInEveryCall,
+  takeBack,
+} from "../differential/snapshots";
 import { isObject, operandUses, type OperandUse } from "../differential/table-description";
 import { describeChangeOfBuiltinObject, findOperandChanges, keyOfChange, type OperandChange } from "./changes";
 import {
@@ -50,7 +55,14 @@ usesDeclaring.StoresByKey.push("DefinesName", "TakesDescriptor");
 usesDeclaring.TakesDescriptor.push("DefinesName");
 usesDeclaring.DefinesName.push("TakesDescriptor");
 
-type Outcome = { set: OperandSet; didReturn: boolean; message: string; kindOfResult: string; eventCount: number; usesReceiver: boolean };
+type Outcome = {
+  set: OperandSet;
+  didReturn: boolean;
+  message: string;
+  kindOfResult: string;
+  eventCount: number;
+  usesReceiver: boolean;
+};
 
 function kindOf(value: unknown): string {
   return isObject(value) ? Object.prototype.toString.call(value) : typeof value;
@@ -80,7 +92,8 @@ function chooseBaseSets(outcomes: Outcome[]): OperandSet[] {
   const chosen: Outcome[] = [];
   for (const outcome of ranked) {
     if (chosen.length === maxBaseSets) break;
-    if (!chosen.some(other => other.message === outcome.message && other.eventCount === outcome.eventCount)) chosen.push(outcome);
+    if (!chosen.some(other => other.message === outcome.message && other.eventCount === outcome.eventCount))
+      chosen.push(outcome);
   }
   return chosen.map(({ set }) => set);
 }
@@ -104,7 +117,9 @@ class Checker {
     const { name, path, mode, isInTable, hasOwnReceiver, length, argumentCount } = target;
     // A call that returns may have moved, cut or closed the file that a number names.
     const mayReturn = !endsItsReceiver.test(name) && !usesDescriptors.test(path);
-    this.#options = { leavesOperandsAsMade: run => (mayReturn || run.completion.kind === "Threw") && changesIn(run).length === 0 };
+    this.#options = {
+      leavesOperandsAsMade: run => (mayReturn || run.completion.kind === "Threw") && changesIn(run).length === 0,
+    };
     this.names = Array.from({ length: argumentCount }, () => new Map());
     this.report = {
       name,
@@ -146,7 +161,14 @@ class Checker {
     else report.threw++;
     const kindOfResult = run.completion.kind === "Returned" ? kindOf(run.completion.value) : "";
     const usesReceiver = run.log.events.some(({ origin, isDuringStep }) => origin.operand === "this" && !isDuringStep);
-    this.outcomes.set(run.set.name, { set: run.set, didReturn, message: messageOf(run), kindOfResult, eventCount: run.log.events.length, usesReceiver });
+    this.outcomes.set(run.set.name, {
+      set: run.set,
+      didReturn,
+      message: messageOf(run),
+      kindOfResult,
+      eventCount: run.log.events.length,
+      usesReceiver,
+    });
     this.names.forEach((names, position) => collectNamesRead(run, position, names));
     for (const { trap, isLate, isDuringStep } of run.log.events) {
       if ((trap !== "apply" && trap !== "construct") || isDuringStep) continue;
@@ -187,7 +209,11 @@ async function runWithRealObjects(checker: Checker, base: OperandSet): Promise<v
     await checker.run(
       kindsOfRealObjects.flatMap(([first, ...others]) => {
         const outcome = outcomes.get(withObject(first).name);
-        const isTold = outcome !== undefined && (outcome.didReturn !== ofPlainObject?.didReturn || outcome.message !== ofPlainObject.message || outcome.kindOfResult !== ofPlainObject.kindOfResult);
+        const isTold =
+          outcome !== undefined &&
+          (outcome.didReturn !== ofPlainObject?.didReturn ||
+            outcome.message !== ofPlainObject.message ||
+            outcome.kindOfResult !== ofPlainObject.kindOfResult);
         return isTold ? others.map(withObject) : [];
       }),
     );
@@ -197,7 +223,8 @@ async function runWithRealObjects(checker: Checker, base: OperandSet): Promise<v
 async function checkSets(realm: Realm, target: Target, onSet?: (name: string) => void): Promise<TargetReport> {
   const checker = new Checker(realm, target, onSet);
   const withDescriptors = usesDescriptors.test(target.path);
-  const receivers: Candidate[] = target.mode === "Call" || !target.hasOwnReceiver ? [...target.receivers, ...otherReceivers] : target.receivers;
+  const receivers: Candidate[] =
+    target.mode === "Call" || !target.hasOwnReceiver ? [...target.receivers, ...otherReceivers] : target.receivers;
   const [first, ...others] = receivers;
 
   await checker.run(setsAsWritten(target.path, first, target.argumentCount));
@@ -205,13 +232,17 @@ async function checkSets(realm: Realm, target: Target, onSet?: (name: string) =>
   const outcomesOf = (sets: OperandSet[]) => sets.flatMap(({ name }) => checker.outcomes.get(name) ?? []);
   // One kind in every position, for a function that does not say which of its operands it refuses. Then, position by position, each kind in
   // the sets that got furthest so far: with two positions that is every pair.
-  const uniform = [undefinedCandidate, ...kinds].map(kind => createSet(first, Array<Candidate>(target.argumentCount).fill(kind)));
+  const uniform = [undefinedCandidate, ...kinds].map(kind =>
+    createSet(first, Array<Candidate>(target.argumentCount).fill(kind)),
+  );
   await checker.run(uniform);
-  let furthest = target.argumentCount <= positionsTriedInEveryCombination ? uniform : chooseBaseSets(outcomesOf(uniform));
+  let furthest =
+    target.argumentCount <= positionsTriedInEveryCombination ? uniform : chooseBaseSets(outcomesOf(uniform));
   for (let position = 0; position < target.argumentCount; position++) {
     const sets = furthest.flatMap(set => kinds.map(kind => createSet(first, set.arguments.with(position, kind))));
     await checker.run(sets);
-    if (target.argumentCount > positionsTriedInEveryCombination) furthest = chooseBaseSets(outcomesOf([...furthest, ...sets]));
+    if (target.argumentCount > positionsTriedInEveryCombination)
+      furthest = chooseBaseSets(outcomesOf([...furthest, ...sets]));
   }
   const baseSets = chooseBaseSets([...checker.outcomes.values()]);
   // Twice: the first round of objects with the names shows the names that are looked for one level down.

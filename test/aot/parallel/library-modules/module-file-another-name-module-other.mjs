@@ -11,8 +11,13 @@ const call = make(() => {
 });
 await call("u").catch(error => console.log(places(error)));
 await call("u", null).catch(error => console.log(places(error)));
-Error.prepareStackTrace = (error, sites) => [sites[0].getFunctionName(), sites[0].getFileName(), sites[0].getScriptNameOrSourceURL()].join(" ");
+Error.prepareStackTrace = (error, sites) =>
+  [sites[0].getFunctionName(), sites[0].getFileName(), sites[0].getScriptNameOrSourceURL()].join(" ");
 await call("u", null).catch(error => console.log(error.stack));
 const made = text => text.split("").join("");
 console.log((await import(made("@vercel/fetch"))).default === make, require(made("@vercel/fetch")) === make);
-console.log(import.meta.resolve("@vercel/fetch"), require.resolve("@vercel/fetch"), import.meta.resolve(made("@vercel/fetch")));
+console.log(
+  import.meta.resolve("@vercel/fetch"),
+  require.resolve("@vercel/fetch"),
+  import.meta.resolve(made("@vercel/fetch")),
+);

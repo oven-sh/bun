@@ -47,7 +47,14 @@ kept.forEach(every);
 indirect("var shared = 'declared'");
 kept.forEach(every);
 // The variables that these declare hide the global from the closures of their own call alone.
-closures(3, ["var shared = 'injected'; shared", "shared = 'into the variable'", "delete shared", "{ function shared() {} } typeof shared", "eval('var shared = 8; shared')", "with ({ shared: 9 }) { shared }"]);
+closures(3, [
+  "var shared = 'injected'; shared",
+  "shared = 'into the variable'",
+  "delete shared",
+  "{ function shared() {} } typeof shared",
+  "eval('var shared = 8; shared')",
+  "with ({ shared: 9 }) { shared }",
+]);
 kept.forEach(every);
 closures(4, ["function shared() {} typeof shared", "let shared = 5; shared"]);
 kept.forEach(every);
@@ -76,7 +83,11 @@ around({});
 class Holder {
   #secret = 5;
   make() {
-    return [eval("() => this.#secret + typeof shared"), eval("() => typeof unheardOf"), eval("value => { unheardOf = value }")];
+    return [
+      eval("() => this.#secret + typeof shared"),
+      eval("() => typeof unheardOf"),
+      eval("value => { unheardOf = value }"),
+    ];
   }
 }
 const [secret, unheard, assign] = new Holder().make();

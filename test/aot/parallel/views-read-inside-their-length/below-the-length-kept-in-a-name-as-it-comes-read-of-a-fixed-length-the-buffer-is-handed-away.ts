@@ -6,9 +6,32 @@ const apart = new Uint8Array(12);
 for (let i = 0; i < 8; i++) made[i] = i + 1;
 (globalThis as any).deeds = [() => buffer.resize(2)];
 let turns = 0;
-function between() { if (++turns === 3) { buffer.transfer(); } }
-function ask(view: Uint8Array, i: number) { const k = i; const n = view.length; if (k < n) { between(); return view[k]; } return "outside"; }
+function between() {
+  if (++turns === 3) {
+    buffer.transfer();
+  }
+}
+function ask(view: Uint8Array, i: number) {
+  const k = i;
+  const n = view.length;
+  if (k < n) {
+    between();
+    return view[k];
+  }
+  return "outside";
+}
 const seen: unknown[] = [];
-for (const i of [0, 1, 7, 3, 1, 8, -1, 1.5, NaN, 4294967296, 2]) { try { seen.push(String(ask(made, i))); } catch (error) { seen.push((error as Error).name); } }
-try { buffer.resize(16); seen.push(new Uint8Array(buffer).join("")); } catch (error) { seen.push((error as Error).name); }
+for (const i of [0, 1, 7, 3, 1, 8, -1, 1.5, NaN, 4294967296, 2]) {
+  try {
+    seen.push(String(ask(made, i)));
+  } catch (error) {
+    seen.push((error as Error).name);
+  }
+}
+try {
+  buffer.resize(16);
+  seen.push(new Uint8Array(buffer).join(""));
+} catch (error) {
+  seen.push((error as Error).name);
+}
 console.log(seen.join());

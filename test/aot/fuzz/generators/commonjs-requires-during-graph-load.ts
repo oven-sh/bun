@@ -140,8 +140,7 @@ export const cases: Case[] = [];
 for (const loader of Object.keys(loaders) as Case[0][])
   for (const place of Object.keys(places) as Case[1][])
     for (const what of Object.keys(asked) as Case[2][])
-      for (const watcher of Object.keys(watchers) as Case[3][])
-        cases.push([loader, place, what, watcher]);
+      for (const watcher of Object.keys(watchers) as Case[3][]) cases.push([loader, place, what, watcher]);
 
 export const nameOf = (given: Case) => given.join(", ");
 

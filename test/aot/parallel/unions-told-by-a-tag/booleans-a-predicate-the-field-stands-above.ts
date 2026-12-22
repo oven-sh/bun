@@ -1,18 +1,47 @@
 // Made by test/aot/tools/generate-unions-told-by-a-tag.py.
-interface A { kind: true; a: number }
-interface B { kind: false; b: number }
+interface A {
+  kind: true;
+  a: number;
+}
+interface B {
+  kind: false;
+  b: number;
+}
 type N = A | B;
-class Stranger { a = 70; b = 80; kind: unknown; constructor(kind: unknown) { this.kind = kind; } }
+class Stranger {
+  a = 70;
+  b = 80;
+  kind: unknown;
+  constructor(kind: unknown) {
+    this.kind = kind;
+  }
+}
 let calls = 0;
-function show(x: unknown): string { return typeof x + ":" + String(x); }
-function later(x: any, tag: unknown): N { x.kind = tag; return x; }
-function grown(x: any, tag: unknown): N { x.kind = tag; x.a = 77; return x; }
-function isA(x: N): x is A { return x.kind === true; }
+function show(x: unknown): string {
+  return typeof x + ":" + String(x);
+}
+function later(x: any, tag: unknown): N {
+  x.kind = tag;
+  return x;
+}
+function grown(x: any, tag: unknown): N {
+  x.kind = tag;
+  x.a = 77;
+  return x;
+}
+function isA(x: N): x is A {
+  return x.kind === true;
+}
 function tell(x: N): unknown {
   if (isA(x)) return show(x.a);
   return show((x as any).b);
 }
-function members(): N[] { return [{ kind: true, a: 1 }, { kind: false, b: 2 }]; }
+function members(): N[] {
+  return [
+    { kind: true, a: 1 },
+    { kind: false, b: 2 },
+  ];
+}
 function safely(x: N): string {
   try {
     return String(tell(x)) + " " + calls;
@@ -22,5 +51,5 @@ function safely(x: N): string {
 }
 for (let turn = 0; turn < 3; turn++) {
   for (const member of members()) console.log(safely(member));
-  console.log(safely((Object.assign(Object.create({ a: 7 }), { kind: true }) as any)));
+  console.log(safely(Object.assign(Object.create({ a: 7 }), { kind: true }) as any));
 }

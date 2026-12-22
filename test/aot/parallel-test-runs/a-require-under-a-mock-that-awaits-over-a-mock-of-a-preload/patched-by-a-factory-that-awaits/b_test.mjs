@@ -1,9 +1,15 @@
-import { test, vi, mock } from 'bun:test';
-test('b', async () => {
-  
-  mock.module('./e.mjs', async () => { await 0; return { val: 'test' }; });
+import { test, vi, mock } from "bun:test";
+test("b", async () => {
+  mock.module("./e.mjs", async () => {
+    await 0;
+    return { val: "test" };
+  });
   let said;
-  try { said = require('./e.mjs').val; } catch (error) { said = error.name; }
-  console.log('SAID b', said, globalThis.bodies);
-  console.log('SAID import', (await import('./index.mjs')).val, (await import('./e.mjs')).val, globalThis.bodies);
+  try {
+    said = require("./e.mjs").val;
+  } catch (error) {
+    said = error.name;
+  }
+  console.log("SAID b", said, globalThis.bodies);
+  console.log("SAID import", (await import("./index.mjs")).val, (await import("./e.mjs")).val, globalThis.bodies);
 });

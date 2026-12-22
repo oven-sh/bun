@@ -19,7 +19,10 @@ class Agent extends http.Agent {
     request.destroy();
   }
 }
-for (const [name, module, protocol] of [["http", http, "http:"], ["https", https, "https:"]]) {
+for (const [name, module, protocol] of [
+  ["http", http, "http:"],
+  ["https", https, "https:"],
+]) {
   const agent = new Agent();
   agent.defaultPort = 443;
   agent.protocol = protocol;

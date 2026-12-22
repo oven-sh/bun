@@ -41,6 +41,8 @@ function kept(s, n) {
   }
   return out + s + t;
 }
-const texts = JSON.parse(JSON.stringify(["abc1 de23, f", "", "a", "x1 y,z ab9", "äöü1 a😀b", "12 34 56", "zzzxxx", "日本 1a2b"]));
+const texts = JSON.parse(
+  JSON.stringify(["abc1 de23, f", "", "a", "x1 y,z ab9", "äöü1 a😀b", "12 34 56", "zzzxxx", "日本 1a2b"]),
+);
 texts.push(("abc" + "1 d").slice(1), ("x" + "12 ab cd ef gh").substring(3));
 for (const a of texts) for (const b of texts) console.log(both(a, b), met(a, b, a + b), kept(a + b, 1));

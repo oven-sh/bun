@@ -10,13 +10,12 @@ function watch(holder, report) {
     seen = String(this === held);
     return kept(...args);
   };
-  const server = net.createServer().listen(
-    { path: path.join(os.tmpdir(), "listens-" + process.pid + ".sock"), readableAll: true },
-    () => {
+  const server = net
+    .createServer()
+    .listen({ path: path.join(os.tmpdir(), "listens-" + process.pid + ".sock"), readableAll: true }, () => {
       server.close();
       report(seen);
-    },
-  );
+    });
 }
 const stream = createReadStream(null, { fd: 0, autoClose: false });
 const key = Object.getOwnPropertySymbols(stream).find(it => it.description === "kFs");

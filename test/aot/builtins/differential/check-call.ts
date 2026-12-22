@@ -6,10 +6,24 @@ import { createMemberProbe, releaseKeptValues } from "./instances";
 import { Log, type Trap } from "./log";
 import type { Invocation, Realm } from "./members";
 import { runSets, type RunOptions } from "./observe";
-import { isCallThatExists, planFor, reasonNeverCalled, withArgument, withReceiver, type Call, type Outcome } from "./operands";
+import {
+  isCallThatExists,
+  planFor,
+  reasonNeverCalled,
+  withArgument,
+  withReceiver,
+  type Call,
+  type Outcome,
+} from "./operands";
 import { checkPairs } from "./run-pairs";
 import { changesIn, type OperandSet, type Run } from "./runs";
-import { findChangedBuiltinObjects, haveChangedAgain, lookingAtBuiltinObjectsInEveryCall, takeBack, type Change } from "./snapshots";
+import {
+  findChangedBuiltinObjects,
+  haveChangedAgain,
+  lookingAtBuiltinObjectsInEveryCall,
+  takeBack,
+  type Change,
+} from "./snapshots";
 import { isObject, type CallMode, type DumpedEntry, type OperandName } from "./table-description";
 
 export type OverloadReport = {
@@ -46,13 +60,17 @@ function optionsFor(realm: Realm, call: Call): RunOptions {
   return {
     lateDelay: /^(setTimeout|setInterval)$/.test(call.entry.path) ? 5 : 0,
     // What native code keeps beside an object cannot be seen, so the entry is taken at its word.
-    leavesOperandsAsMade: run => changesIn(run).length === 0 && (run.completion.kind === "Threw" || selectFor(realm, call, run)?.writes.length === 0),
+    leavesOperandsAsMade: run =>
+      changesIn(run).length === 0 &&
+      (run.completion.kind === "Threw" || selectFor(realm, call, run)?.writes.length === 0),
   };
 }
 
 function keysReadFrom(run: Run, operand: OperandName): PropertyKey[] {
   return run.log.events.flatMap(({ origin, trap, key, isOwnKey }) =>
-    origin.kind === "Operand" && origin.operand === operand && trap === "get" && key !== undefined && !isOwnKey ? [key] : [],
+    origin.kind === "Operand" && origin.operand === operand && trap === "get" && key !== undefined && !isOwnKey
+      ? [key]
+      : [],
   );
 }
 
@@ -60,13 +78,19 @@ function keysReadFrom(run: Run, operand: OperandName): PropertyKey[] {
 function probeSetsFor(run: Run, invocation: Invocation, probed: Map<OperandName, Set<PropertyKey>>): OperandSet[] {
   const { set } = run;
   if (run.log.events.length === 0) return [];
-  const operands: [OperandName, string][] = [["this", set.receiver.name], ...set.arguments.map((candidate, index): [OperandName, string] => [index, candidate.name])];
+  const operands: [OperandName, string][] = [
+    ["this", set.receiver.name],
+    ...set.arguments.map((candidate, index): [OperandName, string] => [index, candidate.name]),
+  ];
   return operands.flatMap(([operand, name]) => {
     if (!probedCandidates.includes(name)) return [];
     const known = probed.getOrInsertComputed(operand, () => new Set());
     // What a receiver answers under the name of the entry itself is not the entry.
-    const isNameOfEntry = (key: PropertyKey) => operand === "this" && invocation.callsWhatIsRead && key === invocation.key;
-    const keys = [...new Set(keysReadFrom(run, operand))].filter(key => !isNameOfEntry(key) && !known.has(key)).slice(0, maxProbedKeys - known.size);
+    const isNameOfEntry = (key: PropertyKey) =>
+      operand === "this" && invocation.callsWhatIsRead && key === invocation.key;
+    const keys = [...new Set(keysReadFrom(run, operand))]
+      .filter(key => !isNameOfEntry(key) && !known.has(key))
+      .slice(0, maxProbedKeys - known.size);
     return keys.flatMap(key => {
       known.add(key);
       return (["Object", "Function"] as const).map(held => {
@@ -109,11 +133,14 @@ function outcomeOf(run: Run, checked: Checked | undefined): Outcome {
   const asked: Outcome["asked"] = new Map();
   const parts = [
     checked?.overload.token ?? "",
-    completion.kind === "Returned" ? `returned ${describeKind(log, completion.value)}` : `threw ${describeThrown(log, completion.error)}`,
+    completion.kind === "Returned"
+      ? `returned ${describeKind(log, completion.value)}`
+      : `threw ${describeThrown(log, completion.error)}`,
     String(checked?.differences.length ?? 0),
     String(run.yielded.length),
   ];
-  for (const change of changesIn(run)) parts.push(`${change.kind} ${"key" in change ? String(change.key) : ""} ${describeKind(log, change.object)}`);
+  for (const change of changesIn(run))
+    parts.push(`${change.kind} ${"key" in change ? String(change.key) : ""} ${describeKind(log, change.object)}`);
   log.events.forEach(({ origin, trap, key, isLate }, index) => {
     if (index < maxEventsInSignature) parts.push(`${trap} ${String(key)} ${describeOrigin(origin)} ${isLate}`);
     if (origin.kind !== "Operand") return;
@@ -130,7 +157,8 @@ class Reports {
 
   constructor(call: Call) {
     for (const { token, isUndeclared } of call.overloads) {
-      if (!isUndeclared) this.byToken.set(token, { report: { token, returned: 0, threw: 0, differences: [] }, columns: new Set() });
+      if (!isUndeclared)
+        this.byToken.set(token, { report: { token, returned: 0, threw: 0, differences: [] }, columns: new Set() });
     }
   }
 
@@ -157,7 +185,10 @@ function findInvocation(realm: Realm, { entry, mode }: Call): Invocation | strin
   const binding = realm.bindingAnswering(entry.token)?.binding;
   const reason = reasonNeverCalled(entry.path) ?? (binding && reasonTargetIsSkipped(binding.path));
   // A read or a store of the member calls nothing, and a read of such a binding only makes the function. What makes a standard stream is a getter.
-  const isPlainRead = (mode === "Get" || mode === "Set") && (entry.kind === "DataProperty" || /^native:New(Cpp|Rust)Function:/.test(entry.path)) && !/^process\.std/.test(entry.path);
+  const isPlainRead =
+    (mode === "Get" || mode === "Set") &&
+    (entry.kind === "DataProperty" || /^native:New(Cpp|Rust)Function:/.test(entry.path)) &&
+    !/^process\.std/.test(entry.path);
   if (reason !== undefined && !isPlainRead) return reason;
   const hasHolder = entry.holder === null || realm.valueOf(entry.holder) !== undefined;
   if (!hasHolder && realm.valueOf(entry.token) === undefined) return "this realm does not have its holder";
@@ -165,12 +196,25 @@ function findInvocation(realm: Realm, { entry, mode }: Call): Invocation | strin
 }
 
 export function emptyReport({ entry, mode }: Call): CallReport {
-  return { path: entry.path, mode, setCount: 0, skippedSetCount: 0, setNotMade: undefined, unreachable: undefined, overloads: [] };
+  return {
+    path: entry.path,
+    mode,
+    setCount: 0,
+    skippedSetCount: 0,
+    setNotMade: undefined,
+    unreachable: undefined,
+    overloads: [],
+  };
 }
 
 const setsPerWait = 64;
 
-async function checkSets(realm: Realm, call: Call, invocation: Invocation, onSet?: (name: string) => void): Promise<CallReport> {
+async function checkSets(
+  realm: Realm,
+  call: Call,
+  invocation: Invocation,
+  onSet?: (name: string) => void,
+): Promise<CallReport> {
   const reports = new Reports(call);
   const report = emptyReport(call);
   const options = optionsFor(realm, call);
@@ -180,7 +224,7 @@ async function checkSets(realm: Realm, call: Call, invocation: Invocation, onSet
   const seen = new Set<string>();
 
   const run = async (pending: OperandSet[]) => {
-    for (let index = 0; index < pending.length; ) {
+    for (let index = 0; index < pending.length;) {
       const sets: OperandSet[] = [];
       for (; index < pending.length && sets.length < setsPerWait; index++) {
         const set = pending[index];
@@ -231,6 +275,7 @@ export async function checkCall(realm: Realm, call: Call, onSet?: (name: string)
   const again = await lookingAtBuiltinObjectsInEveryCall(() => checkSets(realm, call, invocation, onSet));
   if (haveChangedAgain(logOfNoCall, changes)) return again;
   const message = `once in a process a built-in object changes: ${changes.map(describeChange).join(", ")}`;
-  for (const overload of again.overloads) overload.differences.push({ column: "writes", message, set: "one of all sets" });
+  for (const overload of again.overloads)
+    overload.differences.push({ column: "writes", message, set: "one of all sets" });
   return again;
 }

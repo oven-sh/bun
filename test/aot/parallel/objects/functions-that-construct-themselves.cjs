@@ -76,7 +76,10 @@ function run(turns) {
 for (let round = 0; round < 3; round++) lines.push(run(40));
 lines.push(Tree(4).count(), new Tree(3).count(), Object.keys(Tree(0)).join());
 lines.push(JSON.stringify(new Heir(5)), JSON.stringify(new Called(6)), new Called(7) instanceof Vector);
-lines.push(Object.getPrototypeOf(Point(1, 1)) === Point.prototype, Reflect.construct(Point, [1, 2], Vector) instanceof Vector);
+lines.push(
+  Object.getPrototypeOf(Point(1, 1)) === Point.prototype,
+  Reflect.construct(Point, [1, 2], Vector) instanceof Vector,
+);
 Point.prototype = { add: () => "replaced" };
 lines.push(Point(1, 2).add(), Point(1, 2).constructor === Object);
 console.log(lines.join("\n"));

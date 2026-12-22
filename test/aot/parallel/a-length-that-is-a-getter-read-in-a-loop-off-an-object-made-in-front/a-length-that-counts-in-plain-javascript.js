@@ -1,6 +1,11 @@
 class Counter {
-  constructor() { this.n = 0; }
-  get length() { this.n = this.n + 1; return this.n; }
+  constructor() {
+    this.n = 0;
+  }
+  get length() {
+    this.n = this.n + 1;
+    return this.n;
+  }
 }
 function run(rows, times) {
   const out = [];

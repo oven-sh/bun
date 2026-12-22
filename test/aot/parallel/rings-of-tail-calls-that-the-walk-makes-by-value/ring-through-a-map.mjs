@@ -18,5 +18,9 @@ registry.set("next", new Stage());
 console.log(new Idle().run(1));
 console.log(new Stage().run(10));
 let answer;
-try { answer = new Stage().run(1000000); } catch (e) { answer = e.name; }
+try {
+  answer = new Stage().run(1000000);
+} catch (e) {
+  answer = e.name;
+}
 console.log(answer);

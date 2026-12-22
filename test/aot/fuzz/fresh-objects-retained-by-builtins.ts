@@ -6,14 +6,30 @@ import type { Random } from "./random";
 // `N` is the new object, `P` the location other code reads it from: an expression over `holder` and `made`.
 const roads: [string, string, string][] = [
   ["defineProperty", 'Object.defineProperty(holder, "k", { value: N, configurable: true });', "holder.k"],
-  ["defineProperty with a descriptor out of a variable", 'const descriptor = flag ? { value: N, configurable: true } : { value: N, configurable: true, enumerable: true }; Object.defineProperty(holder, "k", descriptor);', "holder.k"],
-  ["defineProperty under a symbol", 'Object.defineProperty(holder, Symbol.for("k"), { value: N, configurable: true });', 'holder[Symbol.for("k")]'],
-  ["defineProperty with a getter", 'Object.defineProperty(holder, "k", { get() { return N; }, configurable: true });', "holder.k"],
+  [
+    "defineProperty with a descriptor out of a variable",
+    'const descriptor = flag ? { value: N, configurable: true } : { value: N, configurable: true, enumerable: true }; Object.defineProperty(holder, "k", descriptor);',
+    "holder.k",
+  ],
+  [
+    "defineProperty under a symbol",
+    'Object.defineProperty(holder, Symbol.for("k"), { value: N, configurable: true });',
+    'holder[Symbol.for("k")]',
+  ],
+  [
+    "defineProperty with a getter",
+    'Object.defineProperty(holder, "k", { get() { return N; }, configurable: true });',
+    "holder.k",
+  ],
   ["defineProperties", "Object.defineProperties(holder, { k: { value: N, configurable: true } });", "holder.k"],
   ["Reflect.defineProperty", 'Reflect.defineProperty(holder, "k", { value: N, configurable: true });', "holder.k"],
   ["Object.create with descriptors", "made = Object.create(null, { k: { value: N } });", "made.k"],
   ["Object.create as the prototype", "made = Object.create(N);", "Object.getPrototypeOf(made)"],
-  ["getOwnPropertyDescriptors", "made = Object.defineProperties({}, Object.getOwnPropertyDescriptors({ k: N }));", "made.k"],
+  [
+    "getOwnPropertyDescriptors",
+    "made = Object.defineProperties({}, Object.getOwnPropertyDescriptors({ k: N }));",
+    "made.k",
+  ],
   ["getOwnPropertyDescriptor", 'made = Object.getOwnPropertyDescriptor({ k: N }, "k");', "made.value"],
   ["Object.assign", "Object.assign(holder, { k: N });", "holder.k"],
   ["a spread of an object", "made = { ...{ k: N } };", "made.k"],
@@ -52,8 +68,12 @@ const roads: [string, string, string][] = [
   ["bind as an argument", "made = ((each: any) => each).bind(null, N);", "made()"],
   ["Reflect.apply", "made = Reflect.apply(function (each: any) { return [each]; }, null, [N]);", "made[0]"],
   ["Reflect.construct", "made = Reflect.construct(function (this: any, each: any) { this.k = each; }, [N]);", "made.k"],
-  ["a reviver", "made = JSON.parse('{\"k\":1}', (key, value) => (key === \"k\" ? N : value));", "made.k"],
-  ["a replacer", 'JSON.stringify({ k: N }, (key, value) => { if (key === "k") made = [value]; return 1; });', "made[0]"],
+  ["a reviver", 'made = JSON.parse(\'{"k":1}\', (key, value) => (key === "k" ? N : value));', "made.k"],
+  [
+    "a replacer",
+    'JSON.stringify({ k: N }, (key, value) => { if (key === "k") made = [value]; return 1; });',
+    "made[0]",
+  ],
   ["toJSON", "made = []; JSON.stringify({ k: { toJSON() { made.push(N); return 1; } } });", "made[0]"],
   ["the target of a Proxy", "made = new Proxy(N, {});", "made"],
   ["the handler of a Proxy", "made = new Proxy({}, { get() { return N; } });", "made.k"],
@@ -82,7 +102,12 @@ const changers = [
 ];
 
 export function generate(random: Random): string {
-  const lines = ["const holder: any = {};", "let made: any;", "const other: any = { a: -1, 0: -1 };", random.pick(changers)];
+  const lines = [
+    "const holder: any = {};",
+    "let made: any;",
+    "const other: any = { a: -1, 0: -1 };",
+    random.pick(changers),
+  ];
   const declared = new Set<string>();
   const chosen = random.shuffled(roads).slice(0, random.between(8, 20));
   chosen.forEach(([name, road, place], index) => {
@@ -98,17 +123,27 @@ export function generate(random: Random): string {
     else lines.push(`  const before = "";`);
     lines.push(`  ${road.replaceAll(/\bN\b/g, "fresh")}`);
     lines.push(`  change(() => ${place}, ${JSON.stringify(field)});`);
-    lines.push(random.pick([`  return before + " " + ${read};`, `  let sum = 0; for (let turn = 0; turn < 3; turn++) sum += ${read}; return before + " " + sum;`, `  return before + " " + (flag ? ${read} : ${read} + 1);`]));
+    lines.push(
+      random.pick([
+        `  return before + " " + ${read};`,
+        `  let sum = 0; for (let turn = 0; turn < 3; turn++) sum += ${read}; return before + " " + sum;`,
+        `  return before + " " + (flag ? ${read} : ${read} + 1);`,
+      ]),
+    );
     lines.push(`}`);
     lines.push(`{`);
     lines.push(`  let answer = "";`);
-    lines.push(`  try { for (let turn = 0; turn < ${random.pick([1, 3, 300])}; turn++) answer = road${index}(turn, (turn & 1) === 0); } catch (error) { answer = "THROWS " + (error as Error).constructor.name; }`);
+    lines.push(
+      `  try { for (let turn = 0; turn < ${random.pick([1, 3, 300])}; turn++) answer = road${index}(turn, (turn & 1) === 0); } catch (error) { answer = "THROWS " + (error as Error).constructor.name; }`,
+    );
     lines.push(`  console.log(${JSON.stringify(name)} + ": " + answer);`);
     lines.push(`}`);
   });
   lines.push(`{`);
   lines.push(`  const fresh: any = { a: 5 };`);
-  lines.push(`  ${random.pick(["Promise.resolve(fresh)", "Promise.all([fresh]).then(all => all[0])", "(async () => fresh)()", "new Promise(resolve => resolve(fresh))"])}.then((found: any) => { found.a = 77; });`);
+  lines.push(
+    `  ${random.pick(["Promise.resolve(fresh)", "Promise.all([fresh]).then(all => all[0])", "(async () => fresh)()", "new Promise(resolve => resolve(fresh))"])}.then((found: any) => { found.a = 77; });`,
+  );
   lines.push(`  const before = fresh.a;`);
   lines.push(`  await 0; await 0; await 0; await 0;`);
   lines.push(`  console.log("a promise: " + before + " " + fresh.a);`);

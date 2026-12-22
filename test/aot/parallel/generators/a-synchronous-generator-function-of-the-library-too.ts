@@ -20,9 +20,18 @@ function quietly(change: () => void) {
   } catch {}
 }
 above("as made");
-quietly(() => Object.defineProperty(generatorFunctionPrototype, "prototype", { value: Object.create(generatorPrototype, { marker: { value: "replaced" } }) }));
+quietly(() =>
+  Object.defineProperty(generatorFunctionPrototype, "prototype", {
+    value: Object.create(generatorPrototype, { marker: { value: "replaced" } }),
+  }),
+);
 above("with the member above replaced");
 quietly(() => Object.defineProperty(generatorFunctionPrototype, "prototype", { value: generatorPrototype }));
 above("with the member above put back");
 const one = scanner.scanSync({ cwd: import.meta.dir });
-console.log(log.join("\n"), Object.prototype.toString.call(one), JSON.stringify(one.next()), JSON.stringify(one.return!("x" as never)));
+console.log(
+  log.join("\n"),
+  Object.prototype.toString.call(one),
+  JSON.stringify(one.next()),
+  JSON.stringify(one.return!("x" as never)),
+);

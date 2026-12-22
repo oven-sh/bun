@@ -6,7 +6,10 @@ function sumAt(i) {
   return a[0] + a[1] + a[2];
 }
 function lengthAt(i) {
-  const a = rows[i], x = a[0], y = a[1], z = a[2];
+  const a = rows[i],
+    x = a[0],
+    y = a[1],
+    z = a[2];
   return Math.sqrt(x * x + y * y + z * z);
 }
 function mixAt(i, k) {
@@ -43,7 +46,15 @@ rows[5] = [1.5, , 2.5];
 say("hole");
 rows[5] = [1.5, undefined, 2.5];
 say("undefined");
-rows[5] = [1.5, { valueOf() { return 7; } }, 2.5];
+rows[5] = [
+  1.5,
+  {
+    valueOf() {
+      return 7;
+    },
+  },
+  2.5,
+];
 say("object");
 rows[5] = [NaN, -0, Infinity];
 say("NaN");
@@ -56,7 +67,11 @@ rows[23].length = 2;
 say("last row short");
 rows[23].push(4.5);
 say("last row again");
-Object.defineProperty(rows[7], 1, { get() { return 9.5; } });
+Object.defineProperty(rows[7], 1, {
+  get() {
+    return 9.5;
+  },
+});
 say("getter");
 rows[9] = null;
 try {

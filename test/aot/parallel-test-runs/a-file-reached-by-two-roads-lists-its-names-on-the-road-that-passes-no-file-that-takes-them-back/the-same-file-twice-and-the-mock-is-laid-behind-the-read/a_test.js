@@ -1,6 +1,5 @@
 import { test, vi } from "bun:test";
 test("who has the name", async () => {
-  
   const say = async (what, load) => {
     try {
       console.log("SAID", what, String((await load()).look()));

@@ -1,2 +1,2 @@
-globalThis.said.push('text');
-export const v = 'r';
+globalThis.said.push("text");
+export const v = "r";

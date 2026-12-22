@@ -1,5 +1,5 @@
 // STATISTIC: ContentsProofsChecked <= 0
-'use strict';
+"use strict";
 function make(size) {
   const like = { length: size };
   for (let i = 0; i < size; i++) like[i] = i * 3;

@@ -26,8 +26,17 @@ const keys: [string, string][] = [
   ["a substring", join(narrow + "-a-and-more", "").slice(0, 5002)],
 ];
 const child = Object.create(table) as Record<string, number>;
-for (const [what, key] of keys) console.log(what, key.length, table[key], key in table, Object.prototype.hasOwnProperty.call(table, key), child[key]);
+for (const [what, key] of keys)
+  console.log(what, key.length, table[key], key in table, Object.prototype.hasOwnProperty.call(table, key), child[key]);
 for (const [what, key] of keys) console.log(what, table[key]);
 table[join(narrow, "-a")] = 10;
 table[join(narrow, "-c")] = 11;
-console.log(table[join(narrow, "-a")], table[join(narrow, "-c")], delete table[join(narrow, "-b")], table[join(narrow, "-b")], Object.keys(table).map(key => key.length).join());
+console.log(
+  table[join(narrow, "-a")],
+  table[join(narrow, "-c")],
+  delete table[join(narrow, "-b")],
+  table[join(narrow, "-b")],
+  Object.keys(table)
+    .map(key => key.length)
+    .join(),
+);

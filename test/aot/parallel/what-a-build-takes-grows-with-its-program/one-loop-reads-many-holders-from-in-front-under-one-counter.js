@@ -10,7 +10,12 @@
 const size = Number(process.env.SIZE ?? 4);
 const names = Array.from({ length: size }, (_, place) => `a${place}`);
 const out = [];
-out.push('"use strict";', `function run(${names.join(", ")}) {`, "  let s = 0;", "  for (let i = 0; i < a0.length; i++) {");
+out.push(
+  '"use strict";',
+  `function run(${names.join(", ")}) {`,
+  "  let s = 0;",
+  "  for (let i = 0; i < a0.length; i++) {",
+);
 for (const name of names) out.push(`    s += ${name}[i] * 2;`);
 out.push("  }", "  return s;", "}", "const table = { run };");
 out.push(`const lists = Array.from({ length: ${size} }, (_, place) => [place + 0.5, place + 1.5, place + 2.5]);`);

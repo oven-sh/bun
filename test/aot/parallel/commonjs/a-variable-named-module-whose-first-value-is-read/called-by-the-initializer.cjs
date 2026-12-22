@@ -1,3 +1,5 @@
 var module = read();
-function read() { return typeof module; }
+function read() {
+  return typeof module;
+}
 exports.n = module;

@@ -4,4 +4,8 @@ function mark(holder) {
   holder[key] = 1;
   return holder[key];
 }
-console.log(mark(globalThis), mark(globalThis), Object.getOwnPropertySymbols(globalThis).filter(s => s.description === "made up").length);
+console.log(
+  mark(globalThis),
+  mark(globalThis),
+  Object.getOwnPropertySymbols(globalThis).filter(s => s.description === "made up").length,
+);

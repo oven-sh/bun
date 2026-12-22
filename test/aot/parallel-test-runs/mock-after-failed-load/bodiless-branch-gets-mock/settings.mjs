@@ -1,1 +1,3 @@
-export function region() { return "real"; }
+export function region() {
+  return "real";
+}

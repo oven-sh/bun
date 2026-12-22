@@ -1,10 +1,10 @@
 class Base {}
 class Heir extends Base {
-    own = 1;
+  own = 1;
 }
 const lay = new Function("holder", "holder.extra = 5;");
 function ask(heir) {
-    return heir.extra;
+  return heir.extra;
 }
 console.log(ask(new Heir()));
 lay(Base.prototype);

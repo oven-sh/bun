@@ -16,7 +16,6 @@ const { expected } = await load(named.modules);
 const EXTENSIONS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]);
 const PARSERS = { oxc: "babel", "oxc-ts": "typescript" };
 
-
 const modules = fs.mkdtempSync(path.join(os.tmpdir(), "sort-imports-fixtures-"));
 const cases = [];
 async function add(plugin, name, filename, input, options) {
@@ -28,7 +27,10 @@ for (const plugin of ["trivago", "ianvs"]) {
   const root = named[plugin];
   for (const directory of fs.readdirSync(path.join(root, "tests")).sort()) {
     const full = path.join(root, "tests", directory);
-    const spec = fs.existsSync(full) && fs.statSync(full).isDirectory() && fs.readdirSync(full).find(name => name.startsWith("ppsi.spec."));
+    const spec =
+      fs.existsSync(full) &&
+      fs.statSync(full).isDirectory() &&
+      fs.readdirSync(full).find(name => name.startsWith("ppsi.spec."));
     if (!spec) continue;
     const calls = [];
     const code = fs.readFileSync(path.join(full, spec), "utf8").replace(/^import .*$/gm, "");
@@ -47,7 +49,11 @@ for (const plugin of ["trivago", "ianvs"]) {
       for (const name of fs.readdirSync(full).sort()) {
         if (!EXTENSIONS.has(path.extname(name)) || name.startsWith("ppsi.spec.")) continue;
         const input = fs.readFileSync(path.join(full, name), "utf8").replace(/\r\n/g, "\n");
-        await add(plugin, `tests/${directory}/${name}`, path.join(full, name), input, { tabWidth: 4, ...options, parser });
+        await add(plugin, `tests/${directory}/${name}`, path.join(full, name), input, {
+          tabWidth: 4,
+          ...options,
+          parser,
+        });
       }
     }
   }
@@ -67,7 +73,10 @@ for (const plugin of ["trivago", "ianvs"]) {
   for (const input of snippets) {
     count++;
     for (const [index, options] of SETS[plugin].entries())
-      await add(plugin, `snippets/${count}/${index}`, `/snippets/${count}.ts`, input, { ...options, parser: "typescript" });
+      await add(plugin, `snippets/${count}/${index}`, `/snippets/${count}.ts`, input, {
+        ...options,
+        parser: "typescript",
+      });
   }
 }
 fs.rmSync(modules, { recursive: true });

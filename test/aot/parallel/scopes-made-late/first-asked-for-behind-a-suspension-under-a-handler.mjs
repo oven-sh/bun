@@ -20,7 +20,7 @@ async function waits(seed, fail) {
   try {
     await null;
     if (fail) throw new Error("failed");
-    const list = await Promise.all([1, 2].map(async (step) => step + kept));
+    const list = await Promise.all([1, 2].map(async step => step + kept));
     log.push(list.join("+"));
   } catch (error) {
     log.push(error.message + kept);
@@ -29,8 +29,15 @@ async function waits(seed, fail) {
   return log.join() + ":" + kept;
 }
 const run = steps(3);
-console.log(run.next().value, run.next("a").value, run.next("b").value, run.next("c").value, JSON.stringify(run.next()));
+console.log(
+  run.next().value,
+  run.next("a").value,
+  run.next("b").value,
+  run.next("c").value,
+  JSON.stringify(run.next()),
+);
 const cut = steps(7);
-cut.next(); cut.next("a");
+cut.next();
+cut.next("a");
 console.log(JSON.stringify(cut.return("cut")), JSON.stringify(cut.next()));
 console.log(await waits(1, false), await waits(1, true));

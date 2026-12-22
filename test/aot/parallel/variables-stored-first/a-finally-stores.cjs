@@ -1,7 +1,14 @@
 var held;
-function peek() { return typeof held + " " + held.length; }
-function same(x) { return x; }
-function mayThrow(n) { if (n > 99) throw new Error("many"); return n; }
+function peek() {
+  return typeof held + " " + held.length;
+}
+function same(x) {
+  return x;
+}
+function mayThrow(n) {
+  if (n > 99) throw new Error("many");
+  return n;
+}
 try {
   mayThrow(process.argv.length);
 } catch (error) {

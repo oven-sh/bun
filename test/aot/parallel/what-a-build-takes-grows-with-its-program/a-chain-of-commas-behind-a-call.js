@@ -5,4 +5,6 @@
 // Passes: 1
 // Grows: the build, linear
 const size = Number(process.env.SIZE ?? 2);
-console.log(`let calls = 0;\nfunction f() { calls++; }\nconst c = 1;\nconst x = (f()${", c".repeat(size)});\nconsole.log(x, calls);`);
+console.log(
+  `let calls = 0;\nfunction f() { calls++; }\nconst c = 1;\nconst x = (f()${", c".repeat(size)});\nconsole.log(x, calls);`,
+);

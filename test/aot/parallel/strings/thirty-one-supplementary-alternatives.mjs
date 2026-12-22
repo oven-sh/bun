@@ -1,5 +1,5 @@
 // Patterns in a unicode mode of 1, 2, 30, 31 and 32 alternatives, each of one or two supplementary code points: they are matched with a bit for each alternative.
-const faces = (from) => [...Array(40).keys()].map(index => String.fromCodePoint(0x1f600 + ((from + index) % 80)));
+const faces = from => [...Array(40).keys()].map(index => String.fromCodePoint(0x1f600 + ((from + index) % 80)));
 const subjects = [
   "",
   "no face",
@@ -22,7 +22,12 @@ for (const pattern of patterns) {
     const out = [];
     pattern.lastIndex = 0;
     for (let match, turns = 0; (match = pattern.exec(subject)) !== null && turns < 60; turns++) {
-      out.push(match.index, ...[...match].map(part => (part === undefined ? "-" : [...part].map(point => point.codePointAt(0).toString(16)).join("+"))));
+      out.push(
+        match.index,
+        ...[...match].map(part =>
+          part === undefined ? "-" : [...part].map(point => point.codePointAt(0).toString(16)).join("+"),
+        ),
+      );
       if (!pattern.global) break;
     }
     console.log(subject.length, out.join(" "), pattern.test(subject), subject.search(pattern));

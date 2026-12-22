@@ -21,7 +21,19 @@ function exchange(to, from, turns) {
 }
 
 function makeSource(k, round) {
-  return JSON.parse('{"n":0,"m":{"text":"value ' + round + " " + k + '","list":[' + k + "," + round + ']},"k":' + (k & 1 ? "7" : '{"text":"key ' + k + '"}') + "}");
+  return JSON.parse(
+    '{"n":0,"m":{"text":"value ' +
+      round +
+      " " +
+      k +
+      '","list":[' +
+      k +
+      "," +
+      round +
+      ']},"k":' +
+      (k & 1 ? "7" : '{"text":"key ' + k + '"}') +
+      "}",
+  );
 }
 
 function fill(round, step) {

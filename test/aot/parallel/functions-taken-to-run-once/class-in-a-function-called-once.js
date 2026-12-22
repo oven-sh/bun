@@ -1,8 +1,13 @@
 function setUp() {
   class Meter {
     static made = 0;
-    constructor(n) { this.n = n; Meter.made++; }
-    read() { return this.n * 2; }
+    constructor(n) {
+      this.n = n;
+      Meter.made++;
+    }
+    read() {
+      return this.n * 2;
+    }
   }
   return Meter;
 }

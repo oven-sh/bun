@@ -6,7 +6,10 @@
 import path from "./module.wasm";
 
 const module = new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()));
-const { memory, ...functions } = new WebAssembly.Instance(module).exports as Record<string, (address: number) => void> & { memory: WebAssembly.Memory };
+const { memory, ...functions } = new WebAssembly.Instance(module).exports as Record<
+  string,
+  (address: number) => void
+> & { memory: WebAssembly.Memory };
 const bytes = new Uint8Array(memory.buffer);
 
 for (const name of Object.keys(functions)) {
@@ -17,6 +20,8 @@ for (const name of Object.keys(functions)) {
   } catch (error) {
     outcome = (error as Error).constructor.name;
   }
-  const sums = [0, 64, 1024, 4096, 65528].map(begin => bytes.subarray(begin, begin + 64).reduce((sum, byte) => sum + byte, 0));
+  const sums = [0, 64, 1024, 4096, 65528].map(begin =>
+    bytes.subarray(begin, begin + 64).reduce((sum, byte) => sum + byte, 0),
+  );
   console.log(name, outcome, sums.join(" "));
 }

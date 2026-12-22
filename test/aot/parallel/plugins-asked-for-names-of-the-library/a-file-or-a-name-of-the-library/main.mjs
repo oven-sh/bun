@@ -1,9 +1,12 @@
 Bun.plugin({
   name: "swap",
   setup(build) {
-    build.onResolve({ filter: /^os$/, namespace: "node" }, (args) => ({ path: args.path, namespace: "swapped" }));
-    build.onResolve({ filter: /^(os|path)$/ }, (args) => ({ path: args.path, namespace: "swapped" }));
-    build.onLoad({ filter: /.*/, namespace: "swapped" }, (args) => ({ contents: "export default " + JSON.stringify("plugin " + args.path), loader: "js" }));
+    build.onResolve({ filter: /^os$/, namespace: "node" }, args => ({ path: args.path, namespace: "swapped" }));
+    build.onResolve({ filter: /^(os|path)$/ }, args => ({ path: args.path, namespace: "swapped" }));
+    build.onLoad({ filter: /.*/, namespace: "swapped" }, args => ({
+      contents: "export default " + JSON.stringify("plugin " + args.path),
+      loader: "js",
+    }));
   },
 });
 const count = process.argv.length;

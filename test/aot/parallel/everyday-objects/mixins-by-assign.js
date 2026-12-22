@@ -1,5 +1,9 @@
 // Methods copied onto prototypes by Object.assign and by descriptors
-const Walk = { walk(n) { return this.name + " walks " + n; } };
+const Walk = {
+  walk(n) {
+    return this.name + " walks " + n;
+  },
+};
 const Swim = {
   get wet() {
     return this.depth > 0;

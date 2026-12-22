@@ -7,29 +7,58 @@ function attempt(f) {
   }
 }
 function makeFunction(n) {
-  function W(v) { this.v = v; }
-  for (const k of ["get", "put"]) W.prototype[k] = function (x) { return n + k + x + this.v; };
+  function W(v) {
+    this.v = v;
+  }
+  for (const k of ["get", "put"])
+    W.prototype[k] = function (x) {
+      return n + k + x + this.v;
+    };
   return W;
 }
 function makeClass(n) {
-  class W { constructor(v) { this.v = v; } }
-  ["get", "put"].forEach(k => { W.prototype[k] = function (x) { return n + k + x + this.v; }; });
+  class W {
+    constructor(v) {
+      this.v = v;
+    }
+  }
+  ["get", "put"].forEach(k => {
+    W.prototype[k] = function (x) {
+      return n + k + x + this.v;
+    };
+  });
   return W;
 }
 function makeNamed(n) {
-  function W(v) { this.v = v; }
-  W.prototype.get = function (x) { return n + "get" + x + this.v; };
-  W.prototype.put = function (x) { return n + "put" + x + this.v; };
+  function W(v) {
+    this.v = v;
+  }
+  W.prototype.get = function (x) {
+    return n + "get" + x + this.v;
+  };
+  W.prototype.put = function (x) {
+    return n + "put" + x + this.v;
+  };
   return W;
 }
 function makeWrapped(n, source) {
-  function W(v) { this.v = v; }
-  Object.keys(source).forEach(k => { const f = source[k]; W.prototype[k] = function (x) { return n + f(this.v, x); }; });
+  function W(v) {
+    this.v = v;
+  }
+  Object.keys(source).forEach(k => {
+    const f = source[k];
+    W.prototype[k] = function (x) {
+      return n + f(this.v, x);
+    };
+  });
   return W;
 }
 function makeRecord(n) {
   const r = { v: n };
-  for (const k of ["get", "put"]) r[k] = function (x) { return n + k + x + this.v; };
+  for (const k of ["get", "put"])
+    r[k] = function (x) {
+      return n + k + x + this.v;
+    };
   return r;
 }
 const source = { get: (v, x) => v + "-" + x, put: (v, x) => v + "+" + x };
@@ -49,15 +78,42 @@ function single(W, turns) {
   return text;
 }
 for (const make of [makeFunction, makeClass, makeNamed, n => makeWrapped(n, source)]) {
-  const A = make("a"), B = make("b"), C = make("c");
+  const A = make("a"),
+    B = make("b"),
+    C = make("c");
   console.log(single(A, 4), single(B, 4), single(A, 2), single(C, 3));
   const objects = [new A(1), new B(2), new C(3), new A(4)];
   console.log(use(objects, 10, -1, () => {}));
-  console.log(use(objects, 10, 4, () => { A.prototype.get = x => "new" + x; }));
-  console.log(use(objects, 10, 3, () => { B.prototype.put = A.prototype.put; delete C.prototype.get; }));
-  console.log(single(A, 2), attempt(() => single(C, 1)), single(B, 2));
+  console.log(
+    use(objects, 10, 4, () => {
+      A.prototype.get = x => "new" + x;
+    }),
+  );
+  console.log(
+    use(objects, 10, 3, () => {
+      B.prototype.put = A.prototype.put;
+      delete C.prototype.get;
+    }),
+  );
+  console.log(
+    single(A, 2),
+    attempt(() => single(C, 1)),
+    single(B, 2),
+  );
   const D = make("d");
-  console.log(single(D, 2), use([new D(9), ...objects], 10, 5, () => { D.prototype = B.prototype; }), attempt(() => new D(1).get(0)));
+  console.log(
+    single(D, 2),
+    use([new D(9), ...objects], 10, 5, () => {
+      D.prototype = B.prototype;
+    }),
+    attempt(() => new D(1).get(0)),
+  );
 }
 const records = [makeRecord("r"), makeRecord("s"), makeRecord("t")];
-console.log(use(records, 9, 4, () => { records[0].get = records[1].get; delete records[2].put; }), JSON.stringify(records));
+console.log(
+  use(records, 9, 4, () => {
+    records[0].get = records[1].get;
+    delete records[2].put;
+  }),
+  JSON.stringify(records),
+);

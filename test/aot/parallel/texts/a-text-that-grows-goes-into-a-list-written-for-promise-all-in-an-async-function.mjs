@@ -1,6 +1,9 @@
 const unseen = (0, eval)("(x) => x");
-async function loadLate(text) { await null; return text + "?"; }
-const show = (value) => Array.isArray(value) ? "[" + value.map(show).join(",") + "]" : String(value);
+async function loadLate(text) {
+  await null;
+  return text + "?";
+}
+const show = value => (Array.isArray(value) ? "[" + value.map(show).join(",") + "]" : String(value));
 
 async function gather(count, tail) {
   const pending = [];
@@ -8,7 +11,6 @@ async function gather(count, tail) {
   for (let i = 0; i < count; i++) {
     pending.push(Promise.all([i, tail, line]));
     line += "k" + i;
-    
   }
   pending.push(line);
   return pending;

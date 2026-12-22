@@ -6,6 +6,18 @@ function made(kind) {
   if (kind === 2) return ["a", "bb", "ccc", "dddd", "e", "ff", "ggg", "hhhh"];
   return [1, "bb", { v: 3 }, null, undefined, 6, true, 8.5];
 }
-function show(list) { return list.length + ":" + list.map(x => (x && typeof x === "object" ? "o" + x.v : String(x))).join(","); }
-function run(kind, n) { let said = ""; for (let turn = 0; turn < n; turn++) { const list = made(kind); const got = ((long) => long.filter(() => true).length + ":" + long.filter((x, i) => i % 7 === 0).length)(Array.from({ length: 3000 }, (_, i) => list[i % list.length])); said = (typeof got === "string" ? got : show(got)) + "|" + show(list).slice(0, 200); } return said; }
+function show(list) {
+  return list.length + ":" + list.map(x => (x && typeof x === "object" ? "o" + x.v : String(x))).join(",");
+}
+function run(kind, n) {
+  let said = "";
+  for (let turn = 0; turn < n; turn++) {
+    const list = made(kind);
+    const got = (long => long.filter(() => true).length + ":" + long.filter((x, i) => i % 7 === 0).length)(
+      Array.from({ length: 3000 }, (_, i) => list[i % list.length]),
+    );
+    said = (typeof got === "string" ? got : show(got)) + "|" + show(list).slice(0, 200);
+  }
+  return said;
+}
 for (let kind = 0; kind < 4; kind++) console.log(kind, run(kind, turns));

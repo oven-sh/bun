@@ -1,5 +1,8 @@
 const out = [];
-const written = new Map([["a", 1], ["b", 2]]);
+const written = new Map([
+  ["a", 1],
+  ["b", 2],
+]);
 function repeat(turns) {
   let n = 0;
   for (let k = 0; k < turns; k++) n += written.values().next().value;
@@ -58,7 +61,16 @@ function firstAndSecond(map, turns) {
   }
   return seen.join(" ");
 }
-out.push(firstAndSecond(new Map([[1, 2], [3, 4], [5, 6]]), 5));
+out.push(
+  firstAndSecond(
+    new Map([
+      [1, 2],
+      [3, 4],
+      [5, 6],
+    ]),
+    5,
+  ),
+);
 function keptIterators(set, turns) {
   const kept = [];
   for (let k = 0; k < turns; k++) kept.push(set.values());
@@ -82,5 +94,6 @@ function firstOf(collection, turns) {
   for (let k = 0; k < turns; k++) last = collection.values().next().value;
   return last;
 }
-for (const collection of [new Map([[{}, "object"]]), new Set([NaN]), [4, 5], new Map(), queue]) out.push(String(firstOf(collection, 3)));
+for (const collection of [new Map([[{}, "object"]]), new Set([NaN]), [4, 5], new Map(), queue])
+  out.push(String(firstOf(collection, 3)));
 console.log(out.join("|"));

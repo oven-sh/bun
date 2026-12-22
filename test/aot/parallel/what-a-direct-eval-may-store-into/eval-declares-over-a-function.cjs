@@ -1,5 +1,7 @@
 function outer(code) {
-  function inner() { return 1; }
+  function inner() {
+    return 1;
+  }
   const reader = () => inner();
   eval(code);
   return String(inner()) + " " + reader();

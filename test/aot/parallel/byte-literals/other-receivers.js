@@ -3,7 +3,13 @@
 function kindOf(value) {
   if (typeof value !== "object" || value === null) return typeof value + " " + String(value);
   const prototype = Object.getPrototypeOf(value);
-  return [value.constructor.name, prototype === Buffer.prototype, prototype === Uint8Array.prototype, Buffer.isBuffer(value), String(value)].join(" ");
+  return [
+    value.constructor.name,
+    prototype === Buffer.prototype,
+    prototype === Uint8Array.prototype,
+    Buffer.isBuffer(value),
+    String(value),
+  ].join(" ");
 }
 function attempt(label, make) {
   try {
@@ -40,7 +46,7 @@ attempt("encode.call(prototype)", () => TextEncoder.prototype.encode.call(TextEn
 attempt("encode.call(a decoder)", () => TextEncoder.prototype.encode.call(new TextDecoder(), "literal"));
 attempt("encode.call(an encoder)", () => TextEncoder.prototype.encode.call(new TextEncoder(), "literal"));
 attempt("encode, detached", () => (0, new TextEncoder().encode)("literal"));
-attempt("new encode", () => new (new TextEncoder().encode)("literal"));
+attempt("new encode", () => new new TextEncoder().encode("literal"));
 attempt("TextEncoder called without new", () => TextEncoder().encode("literal"));
 attempt("fromBase64.call(undefined)", () => Uint8Array.fromBase64.call(undefined, "aGk="));
 attempt("fromBase64.call(Other)", () => Uint8Array.fromBase64.call(Other, "aGk="));

@@ -17,7 +17,12 @@ function show(value, depth) {
   if (value === null) return "null";
   if (depth > 2) return "...";
   var parent = Object.getPrototypeOf(value);
-  var kind = parent === null ? "no-prototype" : typeof parent.constructor === "function" ? parent.constructor.name : "odd-prototype";
+  var kind =
+    parent === null
+      ? "no-prototype"
+      : typeof parent.constructor === "function"
+        ? parent.constructor.name
+        : "odd-prototype";
   var parts = [];
   if (Array.isArray(value)) {
     for (var i = 0; i < value.length; i++) parts.push(i in value ? show(value[i], depth + 1) : "hole");

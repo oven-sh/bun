@@ -75,7 +75,10 @@ export function mockSequences(...ways: Way[]) {
   for (const { way, title, group, flags } of cases.filter(({ way }) => ways.includes(way))) {
     const ids = group.map(sequence => sequence.id);
     test(`${title}: ${ids.length > 6 ? `${ids.length} from ${ids[0]}` : ids.join(" ")}`, async () => {
-      const files = Object.assign({ "package.json": `{ "type": "module" }` }, ...group.map(sequence => filesOf(sequence, 0)));
+      const files = Object.assign(
+        { "package.json": `{ "type": "module" }` },
+        ...group.map(sequence => filesOf(sequence, 0)),
+      );
       using dir = tempDir("aot-mock-sequences", files);
       const plain = await runOf(String(dir), ids, ...flags);
       const compiled = await runOf(String(dir), ids, "--aot", ...flags);
@@ -90,6 +93,9 @@ export function mockSequences(...ways: Way[]) {
     const kept = now.filter(line => isEntry(line) && !asked.has(withoutName(line).split(" ", 2).join(" ")));
     const mine = seen.map(line => `${names.get(keyOf(line)) ?? "?"} ${line}`);
     const byKey = (a: string, b: string) => (withoutName(a) < withoutName(b) ? -1 : 1);
-    writeFileSync(list, [...now.filter(line => line.startsWith("#")), ...[...kept, ...mine].sort(byKey), ""].join("\n"));
+    writeFileSync(
+      list,
+      [...now.filter(line => line.startsWith("#")), ...[...kept, ...mine].sort(byKey), ""].join("\n"),
+    );
   });
 }

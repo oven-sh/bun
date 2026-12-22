@@ -8,6 +8,8 @@ test("the test ends at once", () => {
     calls++;
     return { ...(await original()), added: 1 };
   });
-  import("./part.mjs").then(it => console.log("came", Object.keys(it).join(), "| calls", calls, "|", String(it.total()), "|", String(it.missing)));
+  import("./part.mjs").then(it =>
+    console.log("came", Object.keys(it).join(), "| calls", calls, "|", String(it.total()), "|", String(it.missing)),
+  );
   console.log("the test ends", calls, String(globalThis.timesRun));
 });

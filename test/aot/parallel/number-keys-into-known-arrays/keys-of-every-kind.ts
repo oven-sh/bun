@@ -17,7 +17,27 @@ class Board {
     return total + " " + missing;
   }
 }
-const pieces: unknown[] = [1, -2, 6, 6.5, -0, NaN, 7, -7, 1e10, -Infinity, 2 ** 31, 2 ** 32, "3", "x", null, undefined, true, [4], { valueOf: () => 5 }];
+const pieces: unknown[] = [
+  1,
+  -2,
+  6,
+  6.5,
+  -0,
+  NaN,
+  7,
+  -7,
+  1e10,
+  -Infinity,
+  2 ** 31,
+  2 ** 32,
+  "3",
+  "x",
+  null,
+  undefined,
+  true,
+  [4],
+  { valueOf: () => 5 },
+];
 let lines = "";
 for (const piece of pieces) {
   const board = new Board();

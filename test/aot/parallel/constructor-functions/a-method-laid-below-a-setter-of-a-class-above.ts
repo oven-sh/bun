@@ -31,5 +31,6 @@ function atEnd(this: Gate) {
 }
 (globalThis as any).kept = { handler: atEnd, make: Gate };
 let all = "";
-for (let turn = 0; turn < 3; turn++) all += (globalThis as any).kept.handler.call(new (globalThis as any).kept.make(turn)) + ";";
+for (let turn = 0; turn < 3; turn++)
+  all += (globalThis as any).kept.handler.call(new (globalThis as any).kept.make(turn)) + ";";
 console.log(all, typeof stored, Object.hasOwn(Gate.prototype, "shut"));

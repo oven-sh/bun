@@ -16,7 +16,11 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function pushedFractionOntoWhole(i: number) { const t = [1, 2, 3, 4]; t.push(0.5); return t[i & 3] + t[4]; }
+function pushedFractionOntoWhole(i: number) {
+  const t = [1, 2, 3, 4];
+  t.push(0.5);
+  return t[i & 3] + t[4];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("pushedFractionOntoWhole", i, pushedFractionOntoWhole(i));

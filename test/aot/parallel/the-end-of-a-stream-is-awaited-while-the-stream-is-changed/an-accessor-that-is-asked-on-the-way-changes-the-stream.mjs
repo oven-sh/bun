@@ -32,7 +32,12 @@ const quiet = { autoDestroy: false, emitClose: false };
 }
 // `writableFinished` lays a state with nothing pending in the place of one with a write pending
 {
-  const other = new Writable({ ...quiet, write(chunk, encoding, done) { done(); } });
+  const other = new Writable({
+    ...quiet,
+    write(chunk, encoding, done) {
+      done();
+    },
+  });
   other.end();
   await settle();
   class Sink extends Writable {

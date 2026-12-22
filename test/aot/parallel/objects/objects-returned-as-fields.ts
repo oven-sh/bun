@@ -62,7 +62,28 @@ function rows(k: number) {
     text = "thrown " + e;
   }
   Object.freeze(b);
-  return [a.found, a.at, a.name, a.far(), a === b, kept.get(a), kept.has(b), Object.isFrozen(b), Object.keys(a).join(), JSON.stringify(b), a instanceof Hit, Object.keys(r).join(), r.min, r.max, r.of === xs, other.max, Object.is(total, -0), total, depth, text].join(" ");
+  return [
+    a.found,
+    a.at,
+    a.name,
+    a.far(),
+    a === b,
+    kept.get(a),
+    kept.has(b),
+    Object.isFrozen(b),
+    Object.keys(a).join(),
+    JSON.stringify(b),
+    a instanceof Hit,
+    Object.keys(r).join(),
+    r.min,
+    r.max,
+    r.of === xs,
+    other.max,
+    Object.is(total, -0),
+    total,
+    depth,
+    text,
+  ].join(" ");
 }
 for (let k = 0; k < 9; k++) console.log(rows(k));
 function last(k: number): Hit {
@@ -72,4 +93,9 @@ function last(k: number): Hit {
 }
 const byValue: ((k: number) => Hit)[] = [last];
 for (const f of byValue) console.log(JSON.stringify(f(3)), last(4).at);
-console.log([1, 8].map(last).map(hit => hit.at).join());
+console.log(
+  [1, 8]
+    .map(last)
+    .map(hit => hit.at)
+    .join(),
+);

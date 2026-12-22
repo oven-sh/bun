@@ -78,7 +78,9 @@ for (const start of odd) {
 }
 for (let turn = 0; turn < 300; turn++) {
   told.push(longest(new Matcher(turn % 40, 2), turn % 50, 40));
-  told.push(unpack({ from: turn % 30, to: turn % 5 }, turn & 1 ? new Reader() : new Matcher(1, 1), turn, turn % 20, 60));
+  told.push(
+    unpack({ from: turn % 30, to: turn % 5 }, turn & 1 ? new Reader() : new Matcher(1, 1), turn, turn % 20, 60),
+  );
 }
 let sum = 0;
 for (const text of told) for (let i = 0; i < text.length; i++) sum = (Math.imul(sum, 31) + text.charCodeAt(i)) | 0;

@@ -7,17 +7,17 @@ const bases: string[] = [
   "",
   "a",
   "ab",
-  "x/y z\"q",
-  "0123456789/0123456789 0123456789\"0123456789/tail",
-  "/" + "-".repeat(15) + "/" + "-".repeat(16) + " " + "-".repeat(33) + "\"" + "/",
-  "café/naïve \"ÿ\"",
-  wide + "/a b" + wide + "\"/",
-  lead + "/" + trail + " " + lead + trail + "\"",
-  makeRope("left part/", "right part \"end"),
-  makeRope(makeRope("a/b", " c\""), makeRope("/d", " e\"")),
-  makeRope("plain/ ", wide + "\""),
-  "zz/0123456789abcdef/zz 0123456789abcdef \"" .slice(2),
-  (wide + "0123456789/abc def \"ghi\" jkl/mno").slice(2),
+  'x/y z"q',
+  '0123456789/0123456789 0123456789"0123456789/tail',
+  "/" + "-".repeat(15) + "/" + "-".repeat(16) + " " + "-".repeat(33) + '"' + "/",
+  'café/naïve "ÿ"',
+  wide + "/a b" + wide + '"/',
+  lead + "/" + trail + " " + lead + trail + '"',
+  makeRope("left part/", 'right part "end'),
+  makeRope(makeRope("a/b", ' c"'), makeRope("/d", ' e"')),
+  makeRope("plain/ ", wide + '"'),
+  'zz/0123456789abcdef/zz 0123456789abcdef "'.slice(2),
+  (wide + '0123456789/abc def "ghi" jkl/mno').slice(2),
   "a".repeat(200) + "/" + "b".repeat(200) + " " + "c".repeat(40),
 ];
 const positions = [0, 1, 2, 3, 5, 8, 9, 15, 16, 17, 31, 32, 33, 60, 200, 4000];
@@ -30,8 +30,43 @@ function narrow(lines: string[], a: number, b: number, c: number): string {
   for (const line of lines) {
     const piece = line.slice(a, b);
     const inner = piece.substring(c, piece.lastIndexOf(" "));
-    out += piece.indexOf("/") + "," + piece.indexOf("\"", c) + "," + piece.lastIndexOf("/") + "," + piece.lastIndexOf(" ", c) + "," + inner.length + "," + inner.indexOf("/") + "," + inner.lastIndexOf("/") + "," +
-      inner.slice(1).length + "," + (inner === "/d" ? 1 : 0) + "," + (piece.includes("/") ? 1 : 0) + "," + (piece.includes("part") ? 1 : 0) + "," + piece.indexOf("9/0") + "," + piece.lastIndexOf("9 0") + "," + piece.indexOf("é") + "," + piece.indexOf("日") + "," + piece.lastIndexOf("本") + "," + piece.indexOf("\ud83d") + "," + piece.indexOf("\ude00") + ";";
+    out +=
+      piece.indexOf("/") +
+      "," +
+      piece.indexOf('"', c) +
+      "," +
+      piece.lastIndexOf("/") +
+      "," +
+      piece.lastIndexOf(" ", c) +
+      "," +
+      inner.length +
+      "," +
+      inner.indexOf("/") +
+      "," +
+      inner.lastIndexOf("/") +
+      "," +
+      inner.slice(1).length +
+      "," +
+      (inner === "/d" ? 1 : 0) +
+      "," +
+      (piece.includes("/") ? 1 : 0) +
+      "," +
+      (piece.includes("part") ? 1 : 0) +
+      "," +
+      piece.indexOf("9/0") +
+      "," +
+      piece.lastIndexOf("9 0") +
+      "," +
+      piece.indexOf("é") +
+      "," +
+      piece.indexOf("日") +
+      "," +
+      piece.lastIndexOf("本") +
+      "," +
+      piece.indexOf("\ud83d") +
+      "," +
+      piece.indexOf("\ude00") +
+      ";";
   }
   return out;
 }
@@ -40,7 +75,25 @@ function negative(lines: string[], a: number, b: number): string {
   for (const line of lines) {
     const piece = line.slice(-a, -b);
     const again = piece.slice(-5, -1);
-    out += piece.length + "," + again.length + "," + again.indexOf("e") + "," + piece.lastIndexOf("e", -1) + "," + piece.lastIndexOf("e", 0) + "," + piece.indexOf("e", -4) + "," + piece.substr(2, 3).indexOf("/") + "," + again.charCodeAt(0) + "," + again.charAt(1) + ";";
+    out +=
+      piece.length +
+      "," +
+      again.length +
+      "," +
+      again.indexOf("e") +
+      "," +
+      piece.lastIndexOf("e", -1) +
+      "," +
+      piece.lastIndexOf("e", 0) +
+      "," +
+      piece.indexOf("e", -4) +
+      "," +
+      piece.substr(2, 3).indexOf("/") +
+      "," +
+      again.charCodeAt(0) +
+      "," +
+      again.charAt(1) +
+      ";";
   }
   return out;
 }
@@ -59,7 +112,17 @@ function numbers(lines: string[], a: number, b: number): string {
   for (const line of lines) {
     const piece = line.slice(a, b);
     const digits = piece.slice(1, 4);
-    out += parseInt(digits, 10) + "," + parseInt(piece) + "," + Number(digits) + "," + +piece.slice(0, 2) + "," + parseInt(digits, 16) + ";";
+    out +=
+      parseInt(digits, 10) +
+      "," +
+      parseInt(piece) +
+      "," +
+      Number(digits) +
+      "," +
+      +piece.slice(0, 2) +
+      "," +
+      parseInt(digits, 16) +
+      ";";
   }
   return out;
 }

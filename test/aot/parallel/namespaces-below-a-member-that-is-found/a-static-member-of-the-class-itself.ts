@@ -1,4 +1,5 @@
-class Shape { // @ts-expect-error
+class Shape {
+  // @ts-expect-error
   static Tools: any = { own: true };
 }
 // @ts-ignore

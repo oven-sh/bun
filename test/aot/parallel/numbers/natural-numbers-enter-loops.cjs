@@ -16,7 +16,37 @@ function find(a, from, value) {
 }
 const show = v => (Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : String(v));
 let conversions = 0;
-const starts = [0, 1, 11, 12, 2147483647, 2147483648, 4294967295, 4294967296, -1, -2147483648, 0.5, 3.0000000001, -0, NaN, Infinity, -Infinity, undefined, null, "2", true, 9007199254740992, { valueOf() { conversions++; return 4; } }, 5n, Symbol("s")];
+const starts = [
+  0,
+  1,
+  11,
+  12,
+  2147483647,
+  2147483648,
+  4294967295,
+  4294967296,
+  -1,
+  -2147483648,
+  0.5,
+  3.0000000001,
+  -0,
+  NaN,
+  Infinity,
+  -Infinity,
+  undefined,
+  null,
+  "2",
+  true,
+  9007199254740992,
+  {
+    valueOf() {
+      conversions++;
+      return 4;
+    },
+  },
+  5n,
+  Symbol("s"),
+];
 const halves = [0.5, 1.5, 2.5].map(v => v * 2);
 for (let round = 0; round < 80; round++) {
   sumFrom(list, round % 4, 5);
@@ -32,6 +62,14 @@ function attempt(run) {
 }
 for (const start of starts.concat(halves)) {
   const name = typeof start === "object" && start ? "counting" : show(start);
-  console.log(name, attempt(() => sumFrom(list, start, 3)), attempt(() => sumFrom(other, start, 3)), attempt(() => copyFrom(list, start, [0, 0, 0, 0], 1, 2)), attempt(() => copyFrom(list, 1, [0, 0, 0, 0], start > 100 ? 2 : start, 2)), attempt(() => find(list, start < -100 ? -3 : start, 5)), attempt(() => sumFrom(list, 2, start > 100 ? 3 : start)));
+  console.log(
+    name,
+    attempt(() => sumFrom(list, start, 3)),
+    attempt(() => sumFrom(other, start, 3)),
+    attempt(() => copyFrom(list, start, [0, 0, 0, 0], 1, 2)),
+    attempt(() => copyFrom(list, 1, [0, 0, 0, 0], start > 100 ? 2 : start, 2)),
+    attempt(() => find(list, start < -100 ? -3 : start, 5)),
+    attempt(() => sumFrom(list, 2, start > 100 ? 3 : start)),
+  );
 }
 console.log(conversions);

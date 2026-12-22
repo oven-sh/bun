@@ -1,6 +1,12 @@
 import { test } from "bun:test";
 import { describeImport } from "./describe-import.mjs";
-console.log("when the second file loads:", globalThis.evaluations ?? 0, "evaluations,", globalThis.factoryCalls ?? 0, "factory calls");
+console.log(
+  "when the second file loads:",
+  globalThis.evaluations ?? 0,
+  "evaluations,",
+  globalThis.factoryCalls ?? 0,
+  "factory calls",
+);
 test("imports the file", async () => {
   globalThis.finishPart?.();
   const lines = [];

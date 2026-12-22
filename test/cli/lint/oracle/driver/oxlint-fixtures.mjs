@@ -27,7 +27,8 @@ for (const name of fs.readdirSync(path.join(app, "src/snapshots"))) {
 }
 
 // Not about linting, or they write.
-const skipped = /^(--fix|--print-config|--debug|--init|--rules|--lsp|--type-check-only|--suppress|--output-file)|\.(vue|astro|svelte)$|^fixtures\/cli\/(vue|astro|svelte)/;
+const skipped =
+  /^(--fix|--print-config|--debug|--init|--rules|--lsp|--type-check-only|--suppress|--output-file)|\.(vue|astro|svelte)$|^fixtures\/cli\/(vue|astro|svelte)/;
 let passed = 0;
 const failed = [];
 let left = 0;
@@ -38,16 +39,29 @@ for (const [name, test] of [...cases].sort()) {
     continue;
   }
   // The format is the script's.
-  const args = test.args.filter((it, at) => !/^(--format|-f)(=|$)/.test(it) && !/^(--format|-f)$/.test(test.args[at - 1] ?? ""));
+  const args = test.args.filter(
+    (it, at) => !/^(--format|-f)(=|$)/.test(it) && !/^(--format|-f)$/.test(test.args[at - 1] ?? ""),
+  );
   const result = spawnSync(
     process.execPath,
-    [path.join(import.meta.dirname, "oxlint-differential.mjs"), `--project=${path.join(scratch, test.cwd)}`, `--oxlint=${flag("oxlint")}`, `--bin=${flag("bin") ?? "bun lint"}`, "--show", "--status", "--", ...args],
+    [
+      path.join(import.meta.dirname, "oxlint-differential.mjs"),
+      `--project=${path.join(scratch, test.cwd)}`,
+      `--oxlint=${flag("oxlint")}`,
+      `--bin=${flag("bin") ?? "bun lint"}`,
+      "--show",
+      "--status",
+      "--",
+      ...args,
+    ],
     { encoding: "utf8" },
   );
   if (result.status === 0) passed++;
   else {
     failed.push(name);
-    const lines = (result.stdout + result.stderr).split("\n").filter(line => /^[-+!] |^(oxlint|bun lint): |not JSON/.test(line));
+    const lines = (result.stdout + result.stderr)
+      .split("\n")
+      .filter(line => /^[-+!] |^(oxlint|bun lint): |not JSON/.test(line));
     console.log(`FAIL ${name}${show ? `\n${lines.slice(0, 14).join("\n")}` : ""}`);
   }
 }

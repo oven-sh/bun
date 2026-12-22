@@ -73,7 +73,8 @@ async function findPrototypeOfServers(options) {
   return getPrototypeOf(server);
 }
 
-const readKey = name => require("node:fs").readFileSync(`${import.meta.dir}/../../js/node/test/fixtures/keys/${name}`, "utf8");
+const readKey = name =>
+  require("node:fs").readFileSync(`${import.meta.dir}/../../js/node/test/fixtures/keys/${name}`, "utf8");
 const tls = { cert: readKey("agent1-cert.pem"), key: readKey("agent1-key.pem") };
 
 function prototypeOfCallbacksOfFFI() {

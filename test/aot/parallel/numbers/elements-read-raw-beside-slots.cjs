@@ -23,7 +23,8 @@ class Filter {
     return this.state[i] + this.gain;
   }
 }
-const a = makeHistogram(1.5), b = makeHistogram(0.25);
+const a = makeHistogram(1.5),
+  b = makeHistogram(0.25);
 const f = new Filter(4, 0.75);
 let sum = 0;
 for (let i = 0; i < 100; i++) {

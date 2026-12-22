@@ -58,10 +58,21 @@ exports.aNameThatIsLongerThanAnyNameAProgrammerWouldWriteByHandAndLongerThanSixt
 exports.hasOwnProperty = undefined;
 Object.defineProperty(exports, 3, { value: "defined index", enumerable: true });
 exports[3] = "ignored in sloppy code";
-Object.defineProperty(exports, "5", { enumerable: true, configurable: true, get() { return "index getter"; } });
+Object.defineProperty(exports, "5", {
+  enumerable: true,
+  configurable: true,
+  get() {
+    return "index getter";
+  },
+});
 Object.defineProperty(exports, "3.5", { value: "defined number text", enumerable: true });
 Object.defineProperty(exports, Symbol.for("defined"), { value: "defined symbol" });
-Object.defineProperty(exports, "__proto__", { value: "own __proto__", writable: true, enumerable: true, configurable: true });
+Object.defineProperty(exports, "__proto__", {
+  value: "own __proto__",
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
 Object.defineProperty(exports, "", { enumerable: false });
 Object.defineProperty(exports, "length", { writable: false });
 exports.length = "ignored in sloppy code";

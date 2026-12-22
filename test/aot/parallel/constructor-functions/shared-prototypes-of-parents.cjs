@@ -72,7 +72,11 @@ Empty.prototype.far = function () {
 };
 const six = new Sixth(6);
 console.log(six.name(), six.far(), six instanceof Empty, Object.getPrototypeOf(Sixth.prototype) === Empty.prototype);
-Object.setPrototypeOf(Sixth.prototype, { far() { return "farther"; } });
+Object.setPrototypeOf(Sixth.prototype, {
+  far() {
+    return "farther";
+  },
+});
 console.log(six.far(), six instanceof Empty);
 Sixth.prototype[["na", "me"].join("")] = () => "changed";
 console.log(six.name());

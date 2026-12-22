@@ -4,4 +4,9 @@ function fill(head: string, tail: string, turns: number): string[] {
   return kept;
 }
 const some = fill(JSON.parse('"usr"'), JSON.parse('"bin"'), Number("3"));
-console.log(some.join(), some.length, some[0] === some[2], fill(JSON.parse('"a"'), JSON.parse('"b"'), Number("0")).length);
+console.log(
+  some.join(),
+  some.length,
+  some[0] === some[2],
+  fill(JSON.parse('"a"'), JSON.parse('"b"'), Number("0")).length,
+);

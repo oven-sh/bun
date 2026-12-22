@@ -1,1 +1,1 @@
-exports.store = require('./store.ts').store;
+exports.store = require("./store.ts").store;

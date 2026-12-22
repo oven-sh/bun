@@ -14,7 +14,8 @@ class Reader {
   }
   sum() {
     let total = this.product();
-    while (this.peek() === "+" || this.peek() === "-") total += this.text[this.at++] === "+" ? this.product() : -this.product();
+    while (this.peek() === "+" || this.peek() === "-")
+      total += this.text[this.at++] === "+" ? this.product() : -this.product();
     return total;
   }
   product() {

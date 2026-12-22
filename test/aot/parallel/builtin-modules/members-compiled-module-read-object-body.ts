@@ -9,4 +9,9 @@ function countCharacters(names: string[]) {
   for (const name of names) if (path.isAbsolute(name)) count += path.basename(name).length + path.extname(name).length;
   return count;
 }
-console.log(countCharacters([process.argv[2] ?? "/a/b.txt", "c/d.js", "/"]), typeof path.join, path.sep, path.posix === path);
+console.log(
+  countCharacters([process.argv[2] ?? "/a/b.txt", "c/d.js", "/"]),
+  typeof path.join,
+  path.sep,
+  path.posix === path,
+);

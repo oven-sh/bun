@@ -4,7 +4,9 @@
 function services(context) {
   const services = context.sourceCode.parserServices;
   if (services?.esTreeNodeToTSNodeMap == null || services.tsNodeToESTreeNodeMap == null || services.program == null) {
-    throw new Error("You have used a rule which requires type information, but don't have parserOptions set to generate type information for this file.");
+    throw new Error(
+      "You have used a rule which requires type information, but don't have parserOptions set to generate type information for this file.",
+    );
   }
   return services;
 }

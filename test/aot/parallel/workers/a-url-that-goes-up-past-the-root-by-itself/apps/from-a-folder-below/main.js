@@ -7,6 +7,7 @@ const report = (how, worker) =>
   new Promise(done => {
     const end = text => (console.log(how + ": " + text), worker.terminate(), done());
     if (worker.on) worker.on("message", end).on("error", () => end("error"));
-    else [worker.onmessage, worker.onerror] = [event => end(event.data), event => (event.preventDefault(), end("error"))];
+    else
+      [worker.onmessage, worker.onerror] = [event => end(event.data), event => (event.preventDefault(), end("error"))];
   });
 await report("from a folder below", start());

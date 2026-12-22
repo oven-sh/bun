@@ -1,1 +1,3 @@
-exports.f = function (x) { return x + 1; };
+exports.f = function (x) {
+  return x + 1;
+};

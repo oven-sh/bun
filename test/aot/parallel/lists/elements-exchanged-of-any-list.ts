@@ -1,5 +1,4 @@
-function show(value: any): any {
-}
+function show(value: any): any {}
 function work1(list: any[], count: number): any {
   const kept: any[] = list;
   let low = 0;

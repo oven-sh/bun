@@ -8,6 +8,9 @@ const written = writer.write(list).then(
   () => "no refusal",
   error => `${error}`,
 );
-readable.getReader().read().catch(() => {});
+readable
+  .getReader()
+  .read()
+  .catch(() => {});
 const text = await written;
 console.log(`SAID ${text.includes("href")} ${text.includes("chunk")}`);

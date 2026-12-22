@@ -50,5 +50,15 @@ delete typed[last].b;
 typed[last].b = 8;
 untyped[last].late = 9;
 delete untyped[last - 1].g;
-console.log(JSON.stringify(list[last]), JSON.stringify(typed[last]), JSON.stringify(untyped[last]), JSON.stringify(list[last - 1]), JSON.stringify(untyped[last - 1]));
-console.log(Object.keys(typed[4999]).join(), Object.entries(untyped[4500]).join(";"), JSON.stringify(behindMember[5000]));
+console.log(
+  JSON.stringify(list[last]),
+  JSON.stringify(typed[last]),
+  JSON.stringify(untyped[last]),
+  JSON.stringify(list[last - 1]),
+  JSON.stringify(untyped[last - 1]),
+);
+console.log(
+  Object.keys(typed[4999]).join(),
+  Object.entries(untyped[4500]).join(";"),
+  JSON.stringify(behindMember[5000]),
+);

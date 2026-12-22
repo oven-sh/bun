@@ -24,7 +24,8 @@ function body(x, y, mass, extra) {
 function pairs(bodies, turns) {
   for (let turn = 0; turn < turns; turn++) {
     for (let i = 0; i < bodies.length - 1; i++) {
-      const a = bodies[i], b = bodies[i + 1];
+      const a = bodies[i],
+        b = bodies[i + 1];
       const along = (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) - a.mass * b.mass;
       const push = along * a.bounce * b.bounce - a.slip * b.slip + a.x * 0.001;
       a.x -= push * b.mass * 0.001;
@@ -83,11 +84,52 @@ say(() => {
   const list = [0, 1, 2].map(n => ({ x: BigInt(n), y: 2n, mass: 3n, bounce: 4n, slip: 1n }));
   return sums(list);
 });
-say(() => pairs([0, 1, 2].map(n => ({ x: thing(n), y: thing(10 + n), mass: thing(20 + n), bounce: thing(30 + n), slip: thing(40 + n) })), 2));
+say(() =>
+  pairs(
+    [0, 1, 2].map(n => ({
+      x: thing(n),
+      y: thing(10 + n),
+      mass: thing(20 + n),
+      bounce: thing(30 + n),
+      slip: thing(40 + n),
+    })),
+    2,
+  ),
+);
 say(() => order.join());
-say(() => rows([[0.5, 1.5], [3.5, 4.5], [6.5, 7.5]], 0.6, 0.8));
-say(() => rows([[0.5, , 1], [, 4.5], [6.5, 7.5]], 0.6, 0.8));
-say(() => rows([["1", 2], [null, {}], [3, 4]], 0.6, 0.8));
+say(() =>
+  rows(
+    [
+      [0.5, 1.5],
+      [3.5, 4.5],
+      [6.5, 7.5],
+    ],
+    0.6,
+    0.8,
+  ),
+);
+say(() =>
+  rows(
+    [
+      [0.5, , 1],
+      [, 4.5],
+      [6.5, 7.5],
+    ],
+    0.6,
+    0.8,
+  ),
+);
+say(() =>
+  rows(
+    [
+      ["1", 2],
+      [null, {}],
+      [3, 4],
+    ],
+    0.6,
+    0.8,
+  ),
+);
 say(() => later(numbers().slice(0, 3), 2));
 say(() => later(numbers().slice(0, 3), 6));
 say(() => later([Object.create({ late: 3, missing: 1 }, { x: { get: () => 1 }, y: { value: 2 } })], 2));

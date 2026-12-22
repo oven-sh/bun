@@ -1,10 +1,27 @@
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 const kit = { round: Math.floor };
 unseen(kit);
 const log = [];
-const desk = { leftValue: 1, rightValue: 2,
-  get left() { log.push("get left"); return this.leftValue; }, set left(v) { log.push("set left " + v); this.leftValue = v; },
-  get right() { log.push("get right"); return this.rightValue; }, set right(v) { log.push("set right " + v); this.rightValue = v; } };
+const desk = {
+  leftValue: 1,
+  rightValue: 2,
+  get left() {
+    log.push("get left");
+    return this.leftValue;
+  },
+  set left(v) {
+    log.push("set left " + v);
+    this.leftValue = v;
+  },
+  get right() {
+    log.push("get right");
+    return this.rightValue;
+  },
+  set right(v) {
+    log.push("set right " + v);
+    this.rightValue = v;
+  },
+};
 function swapMembers(o, tools, at) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -24,7 +41,9 @@ function chained(o, tools, at) {
 }
 let out = "";
 for (let round = 0; round < 300; round++) {
-  log.length = 0; desk.leftValue = 1; desk.rightValue = 2;
+  log.length = 0;
+  desk.leftValue = 1;
+  desk.rightValue = 2;
   out = [swapMembers(desk, kit, 10.5), log.join("|"), reverse([1, 2, 3, 4, 5], kit), chained({}, kit, 3)].join(" / ");
 }
 console.log(out);

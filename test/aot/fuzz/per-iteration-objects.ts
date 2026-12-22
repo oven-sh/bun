@@ -175,37 +175,77 @@ const kinds: Kind[] = [
   {
     type: "Named",
     make: value => `{ n: ${value}, t: "t" + ${value} }`,
-    reads: [it => `${it}.t`, it => `${it}.t.length + ${it}.n`, it => `\`\${${it}.t}:\${${it}.n}\``, it => `(({ t }: Named) => t)(${it})`, ...texts.reads.map(read => (it: string) => read(`${it}.t`))],
-    changes: [it => `${it}.t += "x";`, it => `${it}.n = ${it}.t.length;`, it => `${it}.t += ${it}.n;`, ...texts.changes.map(change => (it: string, value: string) => change(`${it}.t`, value))],
+    reads: [
+      it => `${it}.t`,
+      it => `${it}.t.length + ${it}.n`,
+      it => `\`\${${it}.t}:\${${it}.n}\``,
+      it => `(({ t }: Named) => t)(${it})`,
+      ...texts.reads.map(read => (it: string) => read(`${it}.t`)),
+    ],
+    changes: [
+      it => `${it}.t += "x";`,
+      it => `${it}.n = ${it}.t.length;`,
+      it => `${it}.t += ${it}.n;`,
+      ...texts.changes.map(change => (it: string, value: string) => change(`${it}.t`, value)),
+    ],
   },
   {
     type: "Label",
     make: value => `new Label("l" + ${value})`,
     reads: [it => `${it}.t`, it => `${it}.add("!").t`, ...texts.reads.map(read => (it: string) => read(`${it}.t`))],
-    changes: [it => `${it}.add("x");`, it => `${it}.add("a").add("b");`, ...texts.changes.map(change => (it: string, value: string) => change(`${it}.t`, value))],
+    changes: [
+      it => `${it}.add("x");`,
+      it => `${it}.add("a").add("b");`,
+      ...texts.changes.map(change => (it: string, value: string) => change(`${it}.t`, value)),
+    ],
   },
   {
     type: "Written",
-    make: value => `(() => {\n      let written = "s" + ${value};\n      return { add: (more: string) => (written += more), get: () => written };\n    })()`,
+    make: value =>
+      `(() => {\n      let written = "s" + ${value};\n      return { add: (more: string) => (written += more), get: () => written };\n    })()`,
     reads: [it => `${it}.get()`, it => `${it}.add("!")`, it => `${it}.get().length`, it => `called(${it}.get, 2)`],
-    changes: [it => `${it}.add("x");`, it => `for (let more = 0; more < 3; more++) ${it}.add(String(more));`, it => `${it}.add("a");\n    fails(at === 1);\n    ${it}.add("b");`, it => `${it}.add(${it}.get());`],
+    changes: [
+      it => `${it}.add("x");`,
+      it => `for (let more = 0; more < 3; more++) ${it}.add(String(more));`,
+      it => `${it}.add("a");\n    fails(at === 1);\n    ${it}.add("b");`,
+      it => `${it}.add(${it}.get());`,
+    ],
   },
   {
     type: "string[]",
     make: value => `["a" + ${value}]`,
     reads: [it => `${it}[0]`, it => `${it}.join("|")`, ...texts.reads.map(read => (it: string) => read(`${it}[0]`))],
-    changes: [it => `${it}.push(${it}.join("-"));`, it => `${it}[${it}.length - 1] += "z";`, ...texts.changes.map(change => (it: string, value: string) => change(`${it}[0]`, value))],
+    changes: [
+      it => `${it}.push(${it}.join("-"));`,
+      it => `${it}[${it}.length - 1] += "z";`,
+      ...texts.changes.map(change => (it: string, value: string) => change(`${it}[0]`, value)),
+    ],
   },
   {
     type: "Nest",
     make: value => `{ inner: { n: ${value} }, n: 1 }`,
-    reads: [it => `${it}.inner.n`, it => `same(${it}.inner).n`, it => `back(${it}, 2).inner.n`, it => `JSON.stringify(${it})`, it => `(({ inner: { n } }: Nest) => n)(${it})`],
-    changes: [(it, value) => `${it}.inner = { n: ${value} + 5 };`, it => `${it}.inner.n++;`, it => `${it}.n = ${it}.inner.n;`],
+    reads: [
+      it => `${it}.inner.n`,
+      it => `same(${it}.inner).n`,
+      it => `back(${it}, 2).inner.n`,
+      it => `JSON.stringify(${it})`,
+      it => `(({ inner: { n } }: Nest) => n)(${it})`,
+    ],
+    changes: [
+      (it, value) => `${it}.inner = { n: ${value} + 5 };`,
+      it => `${it}.inner.n++;`,
+      it => `${it}.n = ${it}.inner.n;`,
+    ],
   },
   {
     type: "Box",
     make: value => `new Box(${value})`,
-    reads: [it => `${it}.n`, it => `${it}.twice()`, it => `(${it} instanceof Wide ? -1 : ${it}.n)`, it => `back(${it}, 1).twice()`],
+    reads: [
+      it => `${it}.n`,
+      it => `${it}.twice()`,
+      it => `(${it} instanceof Wide ? -1 : ${it}.n)`,
+      it => `back(${it}, 1).twice()`,
+    ],
     changes: [it => `${it}.n -= 1;`, it => `${it}.n = ${it}.twice();`],
   },
   {
@@ -217,8 +257,18 @@ const kinds: Kind[] = [
   {
     type: "Link",
     make: value => `new Link(${value})`,
-    reads: [it => `${it}.n`, it => `(${it}.next?.n ?? -1)`, it => `(${it}.next?.next?.n ?? -1)`, it => `(${it}.next === ${it} ? "itself" : "another")`],
-    changes: [(it, value) => `${it}.next = new Link(${value} + 1);`, it => `${it}.next = other;`, it => `${it}.next = previous;`, it => `if (${it} !== previous) ${it}.next = previous;`],
+    reads: [
+      it => `${it}.n`,
+      it => `(${it}.next?.n ?? -1)`,
+      it => `(${it}.next?.next?.n ?? -1)`,
+      it => `(${it}.next === ${it} ? "itself" : "another")`,
+    ],
+    changes: [
+      (it, value) => `${it}.next = new Link(${value} + 1);`,
+      it => `${it}.next = other;`,
+      it => `${it}.next = previous;`,
+      it => `if (${it} !== previous) ${it}.next = previous;`,
+    ],
   },
   { type: "number[]", make: value => `[${value}, ${value} + 1, ${value} + 2]`, ...numbers },
   { type: "number[]", make: value => `[${value} + 0.5, ${value}, 2]`, ...numbers },
@@ -227,8 +277,18 @@ const kinds: Kind[] = [
   {
     type: "{ n: number }[]",
     make: value => `[{ n: ${value} }, { n: ${value} + 1 }]`,
-    reads: [(it, at) => `${it}[${at} % 2].n`, it => `${it}.map(each => each.n).join()`, it => `${it}[0].n * 10 + ${it}[1].n`, it => `(${it}[0] === ${it}[1] ? "one" : "two")`],
-    changes: [it => `${it}[0] = ${it}[1];`, it => `${it}[1].n++;`, it => `${it}.reverse();`, (it, value) => `${it}.push({ n: ${value} });`],
+    reads: [
+      (it, at) => `${it}[${at} % 2].n`,
+      it => `${it}.map(each => each.n).join()`,
+      it => `${it}[0].n * 10 + ${it}[1].n`,
+      it => `(${it}[0] === ${it}[1] ? "one" : "two")`,
+    ],
+    changes: [
+      it => `${it}[0] = ${it}[1];`,
+      it => `${it}[1].n++;`,
+      it => `${it}.reverse();`,
+      (it, value) => `${it}.push({ n: ${value} });`,
+    ],
   },
   {
     type: "string[]",
@@ -239,26 +299,81 @@ const kinds: Kind[] = [
   {
     type: "[number, string]",
     make: value => `[${value}, "t" + ${value}] as [number, string]`,
-    reads: [it => `${it}[1]`, it => `${it}[0]`, it => `${it}[1].length + ${it}[0]`, it => `(([n, t]: [number, string]) => t + n)(${it})`],
+    reads: [
+      it => `${it}[1]`,
+      it => `${it}[0]`,
+      it => `${it}[1].length + ${it}[0]`,
+      it => `(([n, t]: [number, string]) => t + n)(${it})`,
+    ],
     changes: [it => `${it}[0]++;`, it => `${it}[1] += "y";`],
   },
-  { type: "() => number", make: value => `() => ${value}`, reads: [it => `${it}()`, it => `same(${it})()`, it => `called(${it}, 2)`, it => `[1, 2].map(${it}).join()`], changes: [] },
-  { type: "() => () => number", make: value => `() => () => ${value}`, reads: [it => `${it}()()`, it => `called(${it}(), 1)`, it => `called(${it}, 1)()`], changes: [] },
-  { type: "() => string", make: value => `((text: string) => () => text)("t" + ${value})`, reads: [it => `${it}()`, it => `${it}().length`, it => `called(${it}, 2)`], changes: [] },
-  { type: "() => { n: number }", make: value => `() => ({ n: ${value} })`, reads: [it => `${it}().n`, it => `called(${it}, 1).n`, it => `(${it}() === ${it}() ? "one" : "two")`], changes: [] },
+  {
+    type: "() => number",
+    make: value => `() => ${value}`,
+    reads: [it => `${it}()`, it => `same(${it})()`, it => `called(${it}, 2)`, it => `[1, 2].map(${it}).join()`],
+    changes: [],
+  },
+  {
+    type: "() => () => number",
+    make: value => `() => () => ${value}`,
+    reads: [it => `${it}()()`, it => `called(${it}(), 1)`, it => `called(${it}, 1)()`],
+    changes: [],
+  },
+  {
+    type: "() => string",
+    make: value => `((text: string) => () => text)("t" + ${value})`,
+    reads: [it => `${it}()`, it => `${it}().length`, it => `called(${it}, 2)`],
+    changes: [],
+  },
+  {
+    type: "() => { n: number }",
+    make: value => `() => ({ n: ${value} })`,
+    reads: [it => `${it}().n`, it => `called(${it}, 1).n`, it => `(${it}() === ${it}() ? "one" : "two")`],
+    changes: [],
+  },
   {
     type: "Counter",
-    make: value => `(() => {\n      let held = ${value};\n      return { up: () => ++held, get: () => held };\n    })()`,
+    make: value =>
+      `(() => {\n      let held = ${value};\n      return { up: () => ++held, get: () => held };\n    })()`,
     reads: [it => `${it}.get()`, it => `(${it}.up(), ${it}.get())`, it => `called(${it}.up, 2)`],
     changes: [it => `${it}.up();`],
   },
-  { type: "{ read: () => number; n: number }", make: value => `{ read: () => ${value}, n: ${value} }`, reads: [it => `${it}.read()`, it => `${it}.read() * 10 + ${it}.n`, it => `called(${it}.read, 1)`], changes: [it => `${it}.n++;`] },
-  { type: "{ readonly n: number }", make: value => `{\n      get n() {\n        return ${value};\n      },\n    }`, reads: [it => `${it}.n`, it => `JSON.stringify(${it})`], changes: [] },
-  { type: "Iterable<number>", make: value => `{\n      *[Symbol.iterator]() {\n        yield ${value};\n        yield ${value} + 1;\n      },\n    }`, reads: [it => `[...${it}].join()`, it => `Math.max(...${it})`], changes: [] },
-  { type: "{ b: bigint }", make: value => `{ b: BigInt(${value}) * 10000000000000000000n }`, reads: [it => `String(${it}.b)`, it => `Number(${it}.b / 10000000000000000000n)`], changes: [it => `${it}.b += 1n;`] },
+  {
+    type: "{ read: () => number; n: number }",
+    make: value => `{ read: () => ${value}, n: ${value} }`,
+    reads: [it => `${it}.read()`, it => `${it}.read() * 10 + ${it}.n`, it => `called(${it}.read, 1)`],
+    changes: [it => `${it}.n++;`],
+  },
+  {
+    type: "{ readonly n: number }",
+    make: value => `{\n      get n() {\n        return ${value};\n      },\n    }`,
+    reads: [it => `${it}.n`, it => `JSON.stringify(${it})`],
+    changes: [],
+  },
+  {
+    type: "Iterable<number>",
+    make: value =>
+      `{\n      *[Symbol.iterator]() {\n        yield ${value};\n        yield ${value} + 1;\n      },\n    }`,
+    reads: [it => `[...${it}].join()`, it => `Math.max(...${it})`],
+    changes: [],
+  },
+  {
+    type: "{ b: bigint }",
+    make: value => `{ b: BigInt(${value}) * 10000000000000000000n }`,
+    reads: [it => `String(${it}.b)`, it => `Number(${it}.b / 10000000000000000000n)`],
+    changes: [it => `${it}.b += 1n;`],
+  },
 ];
 
-const lists = ["[3, 1, 4, 1, 5]", "[0, 1, 2]", "[7]", "([] as number[])", "[2, 1, 0, 1, 2, 3, 4, 5, 6]", "given", "[...given, 1]"];
+const lists = [
+  "[3, 1, 4, 1, 5]",
+  "[0, 1, 2]",
+  "[7]",
+  "([] as number[])",
+  "[2, 1, 0, 1, 2, 3, 4, 5, 6]",
+  "given",
+  "[...given, 1]",
+];
 
 type Loop = { open: string; close: string; isCallback?: boolean; label?: string };
 
@@ -274,22 +389,44 @@ function loopOf(random: Random): Loop {
     { open: `let w = 0;\n  while (w < ${n}) {\n    const at = w++;`, close: "}" },
     { open: `let w = 0;\n  do {\n    const at = w;`, close: `} while (++w < ${n});` },
     { open: `for (const name in { a: 1, bc: 2, def: 3 }) {\n    const at = name.length;`, close: "}" },
-    { open: `outer: for (let o = 0; o < 3; o++) {\n  for (let i = 0; i < ${n}; i++) {\n    const at = o * 2 + i;`, close: "}\n  }", label: "outer" },
-    { open: `outer: for (const o of ${list}) {\n  let i = 0;\n  while (i < 2) {\n    const at = o + i++;`, close: "}\n  }", label: "outer" },
+    {
+      open: `outer: for (let o = 0; o < 3; o++) {\n  for (let i = 0; i < ${n}; i++) {\n    const at = o * 2 + i;`,
+      close: "}\n  }",
+      label: "outer",
+    },
+    {
+      open: `outer: for (const o of ${list}) {\n  let i = 0;\n  while (i < 2) {\n    const at = o + i++;`,
+      close: "}\n  }",
+      label: "outer",
+    },
     { open: `${list}.forEach((_, at) => {`, close: "});", isCallback: true },
   ]);
 }
 
 /** Reads `it` in a separate function, declared before the scenes. */
-function reader(random: Random, kind: Kind, which: number, it: string, at: string, declarations: Map<string, string>): string {
+function reader(
+  random: Random,
+  kind: Kind,
+  which: number,
+  it: string,
+  at: string,
+  declarations: Map<string, string>,
+): string {
   const type = kind.type;
   const name = `${random.pick(["read", "arrow", "bound", "readers.read", "Reads.read"])}${kinds.indexOf(kind)}x${which}`;
   const text = kind.reads[which]("it", "at");
-  if (name.startsWith("readers.")) declarations.set(name, `  ${name.slice(8)}(it: ${type}, at: number) {\n    return ${text};\n  },`);
-  else if (name.startsWith("Reads.")) declarations.set(name, `  static ${name.slice(6)}(it: ${type}, at: number) {\n    return ${text};\n  }`);
-  else if (name.startsWith("read")) declarations.set(name, `function ${name}(it: ${type}, at: number) {\n  return ${text};\n}`);
+  if (name.startsWith("readers."))
+    declarations.set(name, `  ${name.slice(8)}(it: ${type}, at: number) {\n    return ${text};\n  },`);
+  else if (name.startsWith("Reads."))
+    declarations.set(name, `  static ${name.slice(6)}(it: ${type}, at: number) {\n    return ${text};\n  }`);
+  else if (name.startsWith("read"))
+    declarations.set(name, `function ${name}(it: ${type}, at: number) {\n  return ${text};\n}`);
   else if (name.startsWith("arrow")) declarations.set(name, `const ${name} = (it: ${type}, at: number) => ${text};`);
-  else declarations.set(name, `const ${name} = function (this: unknown, it: ${type}, at: number) {\n  return ${text};\n}.bind(null);`);
+  else
+    declarations.set(
+      name,
+      `const ${name} = function (this: unknown, it: ${type}, at: number) {\n  return ${text};\n}.bind(null);`,
+    );
   return random.pick([
     `${name}(${it}, ${at})`,
     `${name}(${it}, ${at})`,
@@ -315,7 +452,12 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
   const canStop = !loop.isCallback && (form === "generator" || form === "async");
   const pause = form === "generator" ? "yield at;" : "await at;";
   const self = form === "method" ? "this.run" : `scene${index}`;
-  const again = form === "module" || (form === "async" && loop.isCallback) ? undefined : form === "async" ? `...(await ${self}(given, depth - 1))` : `...${self}(given, depth - 1)`;
+  const again =
+    form === "module" || (form === "async" && loop.isCallback)
+      ? undefined
+      : form === "async"
+        ? `...(await ${self}(given, depth - 1))`
+        : `...${self}(given, depth - 1)`;
   const usesOwn = random.chance(0.4);
   const number = () => random.pick(["at", "at", "at * 2 + 1", "(at + depth)", "given[at % given.length]", "(at | 0)"]);
   const value = usesOwn ? "own" : number();
@@ -327,13 +469,22 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
     random.chance(0.3)
       ? reader(random, kind, random.below(kind.reads.length), it, at, declarations)
       : random.weighted<(text: string) => string>([
-      [6, text => text],
-      [1, text => `(() => ${text})()`],
-      [1, text => `called(() => ${text}, 2)`],
-      [1, text => `[0].map(() => ${text})[0]`],
-      [1, text => `same(${text})`],
-    ])(random.pick(kind.reads)(it, at));
-  const stop = () => random.pick(loop.isCallback ? ["if (at === 1) return;"] : ["if (at === 1) continue;", "if (at === 2) break;", ...(loop.label ? [`if (at === 1) continue ${loop.label};`, `if (at === 3) break ${loop.label};`] : [])]);
+          [6, text => text],
+          [1, text => `(() => ${text})()`],
+          [1, text => `called(() => ${text}, 2)`],
+          [1, text => `[0].map(() => ${text})[0]`],
+          [1, text => `same(${text})`],
+        ])(random.pick(kind.reads)(it, at));
+  const stop = () =>
+    random.pick(
+      loop.isCallback
+        ? ["if (at === 1) return;"]
+        : [
+            "if (at === 1) continue;",
+            "if (at === 2) break;",
+            ...(loop.label ? [`if (at === 1) continue ${loop.label};`, `if (at === 3) break ${loop.label};`] : []),
+          ],
+    );
 
   const arrival = random.pick<() => string>([
     () => `const it: ${type} = ${fresh()};`,
@@ -343,9 +494,11 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
     () => `const it: ${type} = at % 2 ? ${fresh()} : ${another()};`,
     () => `let it: ${type};\n    if (at % 3) it = ${fresh()};\n    else it = ${another()};`,
     () => `let it: ${type} = other;\n    if (at !== 1) it = ${fresh()};`,
-    () => `const maybe: ${type} | undefined = at % 2 ? ${fresh()} : undefined;\n    const it: ${type} = maybe ?? other;`,
+    () =>
+      `const maybe: ${type} | undefined = at % 2 ? ${fresh()} : undefined;\n    const it: ${type} = maybe ?? other;`,
     () => `const it: ${type} = (at % 2 === 0 && ${fresh()}) || other;`,
-    () => `let it: ${type} = other;\n    switch (at % 3) {\n      case 0:\n        it = ${fresh()};\n        break;\n      case 1:\n        it = ${another()};\n    }`,
+    () =>
+      `let it: ${type} = other;\n    switch (at % 3) {\n      case 0:\n        it = ${fresh()};\n        break;\n      case 1:\n        it = ${another()};\n    }`,
     () => `const it: ${type} = [${fresh()}][0];`,
     () => `const it: ${type} = [${fresh()}, other][at & 1];`,
     () => `const all: ${type}[] = [${fresh()}, ${another()}, other];\n    const it: ${type} = all[at % 3];`,
@@ -363,15 +516,19 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
     () => `const it = hand<${type}>(${fresh()}).next().value as ${type};`,
     () => `let it: ${type} = other;\n    for (const each of hand<${type}>(${fresh()})) it = each;`,
     () => `const it = steps.next(${fresh()}).value as ${type};`,
-    () => `let it: ${type} = other;\n    try {\n      it = ${fresh()};\n      fails(at === 1);\n    } catch {\n      it = ${another()};\n    }`,
-    () => `let it: ${type} = other;\n    try {\n      fails(at === 1);\n      it = ${fresh()};\n    } catch {\n      seen.push("caught");\n    } finally {\n      seen.push(${read()});\n    }`,
-    () => `let it: ${type} = other;\n    for (let inner = 0; inner <= at % 2; inner++) it = inner ? ${another()} : ${fresh()};`,
+    () =>
+      `let it: ${type} = other;\n    try {\n      it = ${fresh()};\n      fails(at === 1);\n    } catch {\n      it = ${another()};\n    }`,
+    () =>
+      `let it: ${type} = other;\n    try {\n      fails(at === 1);\n      it = ${fresh()};\n    } catch {\n      seen.push("caught");\n    } finally {\n      seen.push(${read()});\n    }`,
+    () =>
+      `let it: ${type} = other;\n    for (let inner = 0; inner <= at % 2; inner++) it = inner ? ${another()} : ${fresh()};`,
     () => `const it: ${type} = makers[0](${value});`,
     () => `const it: ${type} = makers[at % makers.length](${value});`,
     () => `const it: ${type} = makers[at % makers.length](${value});`,
     () => `const it: ${type} = makers.at(-1)!(${value});`,
     () => `let it: ${type} = other;\n    for (const make of makers) it = make(${value});`,
-    () => `let it: ${type} = other;\n    let next = 0;\n    while (next < makers.length) it = makers[next++](${value});`,
+    () =>
+      `let it: ${type} = other;\n    let next = 0;\n    while (next < makers.length) it = makers[next++](${value});`,
     () => `const it: ${type} = makers.map(make => make(${value}))[at % makers.length];`,
     () => `const it: ${type} = holders[at % holders.length].make(${value});`,
     () => `const it: ${type} = at % 2 ? makers[0](${value}) : other;`,
@@ -384,7 +541,8 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
 
   const rest: string[] = [];
   if (random.chance(0.2)) rest.push(stop());
-  if (kind.changes.length) for (let more = random.below(3); more > 0; more--) rest.push(random.pick(kind.changes)("it", number()));
+  if (kind.changes.length)
+    for (let more = random.below(3); more > 0; more--) rest.push(random.pick(kind.changes)("it", number()));
   if (canStop && random.chance(0.6)) rest.push(pause);
   if (again && random.chance(0.25)) rest.push(`if (depth > 0) seen.push(${again});`);
   if (random.chance(0.15)) rest.push("fails(at === 2);");
@@ -404,7 +562,11 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
     [5, text => text],
     [1, text => `try {\n  ${text}\n  } catch {\n    seen.push("out");\n  }`],
     [1, text => `try {\n  ${text}\n  } finally {\n    seen.push(${read("last")});\n  }`],
-    [1, text => `try {\n  ${text}\n  } catch {\n    seen.push("out", ${read("kept")});\n  } finally {\n    seen.push(${read("previous")});\n  }`],
+    [
+      1,
+      text =>
+        `try {\n  ${text}\n  } catch {\n    seen.push("out", ${read("kept")});\n  } finally {\n    seen.push(${read("previous")});\n  }`,
+    ],
   ]);
   const made = (value: string) => `(${kind.make(value)})`;
   const makersOf = random.pick([
@@ -416,7 +578,9 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
     `makers.push(value => ${made("value")}, () => other);`,
     `for (let more = 0; more < 2; more++) {\n    const text = "x".repeat(more);\n    makers.push(value => ${made("(value + text.length)")});\n  }`,
   ]);
-  const behind = ["kept", "last", "other", "previous", "older"].filter(() => random.chance(0.4)).map(name => `seen.push(${read(name)});`);
+  const behind = ["kept", "last", "other", "previous", "older"]
+    .filter(() => random.chance(0.4))
+    .map(name => `seen.push(${read(name)});`);
   const body = `const seen: Seen = [];
   const later: (() => number | string | undefined)[] = [];
   const other: ${type} = ${kind.make("-1").replace("...other, ", "m: 7, ")};
@@ -437,17 +601,33 @@ function scene(random: Random, index: number, turns: number, declarations: Map<s
   const head = `(given: number[], depth: number)`;
   const [declaration, call] =
     form === "function"
-      ? [`function scene${index}${head}: Seen {\n  ${body}\n  return seen;\n}`, (given: string) => `scene${index}(${given}, ${depth})`]
+      ? [
+          `function scene${index}${head}: Seen {\n  ${body}\n  return seen;\n}`,
+          (given: string) => `scene${index}(${given}, ${depth})`,
+        ]
       : form === "arrow"
-        ? [`const scene${index} = ${head}: Seen => {\n  ${body}\n  return seen;\n};`, (given: string) => `scene${index}(${given}, ${depth})`]
+        ? [
+            `const scene${index} = ${head}: Seen => {\n  ${body}\n  return seen;\n};`,
+            (given: string) => `scene${index}(${given}, ${depth})`,
+          ]
         : form === "method"
-          ? [`class Holder${index} {\n  run${head}: Seen {\n  ${body}\n  return seen;\n  }\n}`, (given: string) => `new Holder${index}().run(${given}, ${depth})`]
+          ? [
+              `class Holder${index} {\n  run${head}: Seen {\n  ${body}\n  return seen;\n  }\n}`,
+              (given: string) => `new Holder${index}().run(${given}, ${depth})`,
+            ]
           : form === "generator"
-            ? [`function* scene${index}${head}: Generator<number, Seen, unknown> {\n  ${body}\n  return seen;\n}`, (given: string) => `drain(scene${index}(${given}, ${depth}))`]
+            ? [
+                `function* scene${index}${head}: Generator<number, Seen, unknown> {\n  ${body}\n  return seen;\n}`,
+                (given: string) => `drain(scene${index}(${given}, ${depth}))`,
+              ]
             : form === "async"
-              ? [`async function scene${index}${head}: Promise<Seen> {\n  ${body}\n  return seen;\n}`, (given: string) => `await scene${index}(${given}, ${depth})`]
+              ? [
+                  `async function scene${index}${head}: Promise<Seen> {\n  ${body}\n  return seen;\n}`,
+                  (given: string) => `await scene${index}(${given}, ${depth})`,
+                ]
               : ["", () => ""];
-  if (form === "module") return `try {\n  const given = [5, 6, 7];\n  const depth = 0;\n  ${body}\n  console.log(${index}, JSON.stringify(seen));\n} catch (error) {\n  console.log(${index}, "threw", (error as Error).message);\n}`;
+  if (form === "module")
+    return `try {\n  const given = [5, 6, 7];\n  const depth = 0;\n  ${body}\n  console.log(${index}, JSON.stringify(seen));\n} catch (error) {\n  console.log(${index}, "threw", (error as Error).message);\n}`;
   const once = (given: string) => `JSON.stringify(${call(given)})`;
   const asked =
     turns === 1
@@ -464,7 +644,10 @@ export function generate(random: Random): string {
   const turnsOfAll = random.pick([1, 1, 3, 300, undefined, undefined]);
   const declarations = new Map<string, string>();
   const scenes: string[] = [];
-  for (let index = 0; index < count; index++) scenes.push(scene(random, index, turnsOfAll ?? random.pick([1, 200, 300]), declarations, kindOfAll ?? random.pick(kinds)));
+  for (let index = 0; index < count; index++)
+    scenes.push(
+      scene(random, index, turnsOfAll ?? random.pick([1, 200, 300]), declarations, kindOfAll ?? random.pick(kinds)),
+    );
   const of = (start: string) => [...declarations].filter(([name]) => name.startsWith(start)).map(([, text]) => text);
   const readers = [...of("read").filter(text => text.startsWith("function")), ...of("arrow"), ...of("bound")];
   if (of("readers.").length) readers.push(`const readers = {\n${of("readers.").join("\n")}\n};`);

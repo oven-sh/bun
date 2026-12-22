@@ -15,7 +15,11 @@ function queue(make, turns, remove) {
 }
 const pop = array => array.pop();
 for (const make of [i => i, i => i / 4, i => ({ i }), i => "item " + i]) {
-  console.log(queue(make, 60000, pop), queue(make, 30000, array => array.splice(1000)), queue(make, 30000, array => (array.length = 900)));
+  console.log(
+    queue(make, 60000, pop),
+    queue(make, 30000, array => array.splice(1000)),
+    queue(make, 30000, array => (array.length = 900)),
+  );
 }
 function spliced(turns) {
   const array = [];

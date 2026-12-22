@@ -1,1 +1,3 @@
-export function save(items: (number | string | number[])[]): number { return items.length; }
+export function save(items: (number | string | number[])[]): number {
+  return items.length;
+}

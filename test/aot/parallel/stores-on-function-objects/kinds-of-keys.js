@@ -3,14 +3,38 @@ const log = [];
 const mark = Symbol("mark");
 const Kind = { tag: "kind" };
 const Other = { tag: "other" };
-function show(label, made) { log.push(label + " " + Reflect.ownKeys(made).map(String).join() + " | " + Object.getPrototypeOf(made).tag + " | " + made[mark] + " " + made[0] + " " + made[7] + " " + made["1.5"]); }
+function show(label, made) {
+  log.push(
+    label +
+      " " +
+      Reflect.ownKeys(made).map(String).join() +
+      " | " +
+      Object.getPrototypeOf(made).tag +
+      " | " +
+      made[mark] +
+      " " +
+      made[0] +
+      " " +
+      made[7] +
+      " " +
+      made["1.5"],
+  );
+}
 for (let round = 0; round < 4; round++) {
   for (const below of [false, true]) {
     function Made() {}
     if (below) Object.setPrototypeOf(Made, Kind);
-    Made.zeta = 1; Made[mark] = round; Made[7] = "seven"; Made[0] = "zero"; Made["1.5"] = "text"; Made.alpha = 2;
+    Made.zeta = 1;
+    Made[mark] = round;
+    Made[7] = "seven";
+    Made[0] = "zero";
+    Made["1.5"] = "text";
+    Made.alpha = 2;
     show("stores " + below, Made);
-    if (below) { Made.__proto__ = Other; show("proto store", Made); }
+    if (below) {
+      Made.__proto__ = Other;
+      show("proto store", Made);
+    }
     function Next() {}
     if (below) Object.setPrototypeOf(Next, Kind);
     Object.assign(Next, { zeta: 1, [mark]: round, 7: "seven", 0: "zero", ["__proto__"]: Other, alpha: 2 });

@@ -1,5 +1,17 @@
 const bound = 2 ** 32;
-const kinds = [Float64Array, BigInt64Array, BigUint64Array, Float32Array, Int32Array, Uint32Array, Int16Array, Uint16Array, Int8Array, Uint8Array, Uint8ClampedArray];
+const kinds = [
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+  Float32Array,
+  Int32Array,
+  Uint32Array,
+  Int16Array,
+  Uint16Array,
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+];
 for (const kind of kinds) {
   try {
     const view = new kind(bound / kind.BYTES_PER_ELEMENT + 1);
@@ -8,7 +20,11 @@ for (const kind of kinds) {
     console.log(kind.name, (error as Error).name);
   }
 }
-for (const make of [() => new ArrayBuffer(bound + 1), () => new ArrayBuffer(8, { maxByteLength: bound + 1 }), () => new SharedArrayBuffer(bound + 1)]) {
+for (const make of [
+  () => new ArrayBuffer(bound + 1),
+  () => new ArrayBuffer(8, { maxByteLength: bound + 1 }),
+  () => new SharedArrayBuffer(bound + 1),
+]) {
   try {
     console.log("made", make().byteLength);
   } catch (error) {

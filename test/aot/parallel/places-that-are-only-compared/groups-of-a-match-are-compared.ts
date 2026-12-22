@@ -6,4 +6,6 @@ function kind(text: string): string {
   if (found[2] !== "rc") return "plain";
   return "rc";
 }
-console.log(["stable", "v1-beta", "v1-rc", "v1", "v1-", "stable-rc", "-beta", "stable-beta", "v1-betas"].map(kind).join(" | "));
+console.log(
+  ["stable", "v1-beta", "v1-rc", "v1", "v1-", "stable-rc", "-beta", "stable-beta", "v1-betas"].map(kind).join(" | "),
+);

@@ -33,5 +33,11 @@ console.log("loopWithParameter", states.map(state => e.loopWithParameter(state))
 console.log("tableWithValue", states.map(state => e.tableWithValue(state)).join());
 table("otherLocal", (state, other) => e.otherLocal(state, other));
 for (const inner of [0, 1, 2, 3, -1]) table("nested " + inner, (outer, n) => e.nested(outer, inner, n));
-console.log("tableNamesLoop", states.filter(state => state !== 2).map(state => e.tableNamesLoop(state, 0)).join());
+console.log(
+  "tableNamesLoop",
+  states
+    .filter(state => state !== 2)
+    .map(state => e.tableNamesLoop(state, 0))
+    .join(),
+);
 console.log("long run", e.sumBelow(0, 3000000), e.mixed(0, 30), e.computed(0, 3000000), e.conditional(0, -1));

@@ -2,7 +2,9 @@
 import fs from "node:fs";
 const stem = process.argv[2] ?? "data";
 console.log("required", import.meta.require("./info/" + stem + ".json").commit);
-const at = process.argv[3] ? new URL("./info/data.json", import.meta.url) : new URL("./info/../info/data.json", import.meta.url);
+const at = process.argv[3]
+  ? new URL("./info/data.json", import.meta.url)
+  : new URL("./info/../info/data.json", import.meta.url);
 try {
   console.log("read", JSON.parse(fs.readFileSync(at, "utf8")).commit);
 } catch (error) {

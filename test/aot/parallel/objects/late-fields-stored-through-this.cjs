@@ -2,9 +2,18 @@
 // COUNT: operation:operationAOTEnsureExtensionGranules <= 4
 "use strict";
 const log = [];
-const show = (o) =>
+const show = o =>
   Object.keys(o)
-    .map((k) => k + "=" + (Object.is(o[k], -0) ? "-0" : typeof o[k] === "object" && o[k] ? "{" + Object.keys(o[k]).length + "}" : String(o[k])))
+    .map(
+      k =>
+        k +
+        "=" +
+        (Object.is(o[k], -0)
+          ? "-0"
+          : typeof o[k] === "object" && o[k]
+            ? "{" + Object.keys(o[k]).length + "}"
+            : String(o[k])),
+    )
     .join(",");
 
 function Crate(order) {
@@ -92,7 +101,12 @@ Below.prototype.more = function (i) {
 };
 let stored = 0;
 for (let i = 0; i < 60; i++) {
-  if (i === 20) Object.defineProperty(Below.prototype, "b", { configurable: true, get: () => "above", set: (value) => void (stored += value) });
+  if (i === 20)
+    Object.defineProperty(Below.prototype, "b", {
+      configurable: true,
+      get: () => "above",
+      set: value => void (stored += value),
+    });
   if (i === 40) Object.defineProperty(Below.prototype, "e", { value: "fixed", writable: false, configurable: true });
   const below = new Below(i);
   try {

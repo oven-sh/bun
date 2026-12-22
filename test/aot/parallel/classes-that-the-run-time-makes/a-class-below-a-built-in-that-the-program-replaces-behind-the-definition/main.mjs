@@ -5,4 +5,9 @@ class Failure extends Error {
   }
 }
 globalThis.Error = class Other {};
-console.log(Object.getPrototypeOf(Failure) === original, new Failure("x") instanceof original, new Failure("x") instanceof Error, new Failure("text").message);
+console.log(
+  Object.getPrototypeOf(Failure) === original,
+  new Failure("x") instanceof original,
+  new Failure("x") instanceof Error,
+  new Failure("text").message,
+);

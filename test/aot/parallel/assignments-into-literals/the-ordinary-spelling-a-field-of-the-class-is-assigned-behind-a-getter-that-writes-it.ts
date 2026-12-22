@@ -1,7 +1,15 @@
 // STATISTIC: OwnKeyWalksExpanded >= 1
-interface Given { z: number; y: number }
-interface Options { a: number; b: number }
-function born(z: number, y: number): Given { return { z, y }; }
+interface Given {
+  z: number;
+  y: number;
+}
+interface Options {
+  a: number;
+  b: number;
+}
+function born(z: number, y: number): Given {
+  return { z, y };
+}
 class Runner {
   options: Options = { a: 0, b: 0 };
   merge(given: Given, start: number, i: number) {
@@ -11,7 +19,13 @@ class Runner {
 }
 const runner = new Runner();
 const tricky: any = { y: 2, w: 0 };
-Object.defineProperty(tricky, "z", { get() { runner.options.a = 10; return 3; }, enumerable: true });
+Object.defineProperty(tricky, "z", {
+  get() {
+    runner.options.a = 10;
+    return 3;
+  },
+  enumerable: true,
+});
 function total(rows: Given[], start: number): number {
   let sum = 0;
   for (let i = 0; i < rows.length; i++) {

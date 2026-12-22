@@ -1,6 +1,19 @@
 // STATISTIC: NumbersChosenWithoutBranches >= 8
 "use strict";
-const numbers = new Float64Array([0, -0, 1, -1, 0.5, -0.5, NaN, Infinity, -Infinity, 5e-324, -5e-324, 1.7976931348623157e308]);
+const numbers = new Float64Array([
+  0,
+  -0,
+  1,
+  -1,
+  0.5,
+  -0.5,
+  NaN,
+  Infinity,
+  -Infinity,
+  5e-324,
+  -5e-324,
+  1.7976931348623157e308,
+]);
 const words = new BigUint64Array(1);
 const viewed = new Float64Array(words.buffer);
 const bits = number => ((viewed[0] = number), number !== number ? "NaN" : words[0].toString(16));
@@ -33,7 +46,8 @@ function magnitudeFromZero(a) {
 function spread(views, count) {
   let sum = 0;
   for (let k = 0; k < count; k++) {
-    let x = views[k], y = views[(k + 5) % count];
+    let x = views[k],
+      y = views[(k + 5) % count];
     if (x < 0) {
       x = -x;
     }
@@ -50,7 +64,9 @@ function leastOf(views, count) {
   return least;
 }
 function bothOf(views, count) {
-  let low = 1e9, high = -1e9, place = 0;
+  let low = 1e9,
+    high = -1e9,
+    place = 0;
   for (let k = 0; k < count; k++) {
     const x = views[k] * 2;
     low = x < low ? x : low;
@@ -63,9 +79,16 @@ function bothOf(views, count) {
 }
 for (const a of numbers) {
   let line = "";
-  for (const b of numbers) line += " " + [lesser, greater, lesserLast, greaterLast, notLesser, lesserOrEqual].map(choose => bits(choose(a, b))).join(",");
+  for (const b of numbers)
+    line +=
+      " " +
+      [lesser, greater, lesserLast, greaterLast, notLesser, lesserOrEqual].map(choose => bits(choose(a, b))).join(",");
   console.log(bits(a), line);
-  console.log([clampedBelow, magnitude, magnitudeAbove, opposite, oppositeBelow, magnitudeFromZero].map(choose => bits(choose(a))).join(" "));
+  console.log(
+    [clampedBelow, magnitude, magnitudeAbove, opposite, oppositeBelow, magnitudeFromZero]
+      .map(choose => bits(choose(a)))
+      .join(" "),
+  );
 }
 function clampInto(out, views, count) {
   for (let k = 0; k < count; k++) {
@@ -77,13 +100,15 @@ function clampInto(out, views, count) {
 }
 function lesserInto(out, views, count) {
   for (let k = 0; k < count; k++) {
-    const x = views[k], y = views[(k + 3) % count];
+    const x = views[k],
+      y = views[(k + 3) % count];
     out[k] = x < y ? x : y;
   }
 }
 function greaterInto(out, views, count) {
   for (let k = 0; k < count; k++) {
-    const x = views[k], y = views[(k + 4) % count];
+    const x = views[k],
+      y = views[(k + 4) % count];
     out[k] = x < y ? y : x;
   }
 }
@@ -105,7 +130,8 @@ function oppositesInto(out, views, count) {
 }
 function distancesInto(out, views, count) {
   for (let k = 0; k < count; k++) {
-    let x = views[k] - views[(k + 1) % count], y = views[(k + 2) % count] - 1;
+    let x = views[k] - views[(k + 1) % count],
+      y = views[(k + 2) % count] - 1;
     if (0 > x) x = -x;
     y = y > 0 ? y : -y;
     out[k] = x > y ? x : y;
@@ -126,4 +152,11 @@ console.log(shown());
 distancesInto(out, numbers, 12);
 console.log(shown());
 const finite = new Float64Array([3.5, -2, 8.25, -0, 0, -11, 4, 0.125, 7, -7]);
-console.log(spread(finite, 10), leastOf(finite, 10), bothOf(finite, 10), spread(numbers, 6), bits(leastOf(numbers, 12)), bothOf(numbers, 9));
+console.log(
+  spread(finite, 10),
+  leastOf(finite, 10),
+  bothOf(finite, 10),
+  spread(numbers, 6),
+  bits(leastOf(numbers, 12)),
+  bothOf(numbers, 9),
+);

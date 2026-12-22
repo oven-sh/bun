@@ -2,8 +2,19 @@
 // property; of values that become accessors; below prototypes that have it too; of shapes and symbols that die between collections, whose places others take.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
 const shared = Symbol("of the program");
-class Compiled { constructor(v) { this.a = v; this[shared] = "c" + v; } }
-const program = { collect: full => globalThis.Bun?.gc?.(full), shared, Compiled, object: { [shared]: "of an object", b: 1 }, make: v => ({ b: v, [shared]: v }) };
+class Compiled {
+  constructor(v) {
+    this.a = v;
+    this[shared] = "c" + v;
+  }
+}
+const program = {
+  collect: full => globalThis.Bun?.gc?.(full),
+  shared,
+  Compiled,
+  object: { [shared]: "of an object", b: 1 },
+  make: v => ({ b: v, [shared]: v }),
+};
 const text = `
 const lines = [], { shared, collect } = program;
 const show = v => v === undefined ? "u" : typeof v === "symbol" ? "s" : typeof v === "function" ? "f" : typeof v === "object" && v ? "{" + Object.keys(v) + "}" : String(v);

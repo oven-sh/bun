@@ -8,5 +8,9 @@ function make(list) {
   return () => count++;
 }
 let total = 0;
-for (let k = 0; k < 300; k++) { const next = make([1, 2]); next(); total += next(); }
+for (let k = 0; k < 300; k++) {
+  const next = make([1, 2]);
+  next();
+  total += next();
+}
 console.log(total, kept.length);

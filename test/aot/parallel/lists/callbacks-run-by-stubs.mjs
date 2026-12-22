@@ -1,14 +1,14 @@
 // STATISTIC: ArrayCallbacksRunByStubs >= 12
 // Methods of arrays of which nothing is known, by callbacks that do one thing with an element or with a field of it.
 
-const records = length => JSON.parse(JSON.stringify(Array.from({ length }, (_, i) => ({ id: i, name: "n" + i, ok: i === 5, half: i / 2 }))));
+const records = length =>
+  JSON.parse(JSON.stringify(Array.from({ length }, (_, i) => ({ id: i, name: "n" + i, ok: i === 5, half: i / 2 }))));
 const numbers = length => JSON.parse(JSON.stringify(Array.from({ length }, (_, i) => (i * 37) % 11)));
 const fractions = length => JSON.parse(JSON.stringify(Array.from({ length }, (_, i) => i / 4 - 1)));
 let seen = 0;
 class Derived extends Array {}
 
 // The functions are too large to be copied into the loop.
-
 
 function some(list, turn, id) {
   if (turn < -1) {
@@ -250,7 +250,8 @@ function hasSeven(list, turn) {
 }
 
 function show(answer) {
-  if (Array.isArray(answer)) return answer.length + ":" + answer.map(x => (x && x.id) ?? x).join("/") + (answer instanceof Derived ? "D" : "");
+  if (Array.isArray(answer))
+    return answer.length + ":" + answer.map(x => (x && x.id) ?? x).join("/") + (answer instanceof Derived ? "D" : "");
   return typeof answer === "object" && answer ? "o" + answer.id : Object.is(answer, -0) ? "-0" : String(answer);
 }
 
@@ -259,8 +260,11 @@ const pairs = [
   [records(8), numbers(8)],
   [records(0), numbers(0)],
   [records(3), fractions(9)],
-  [parsed('[{"id":1,"name":"n1"},{"name":"n4","id":2,"half":1},{"z":1,"name":"","id":3,"ok":true}]'), parsed('[1,2.5,"x",3]')],
-  [parsed('[{"id":1,"name":"a"},null,{"id":2,"name":"b"}]'), parsed('[0,-0]')],
+  [
+    parsed('[{"id":1,"name":"n1"},{"name":"n4","id":2,"half":1},{"z":1,"name":"","id":3,"ok":true}]'),
+    parsed('[1,2.5,"x",3]'),
+  ],
+  [parsed('[{"id":1,"name":"a"},null,{"id":2,"name":"b"}]'), parsed("[0,-0]")],
   [records(4), parsed("[2147483647,2147483647,2147483647]")],
   [records(2), parsed("[1.5,-0,0,2e308]")],
   [records(6), numbers(5)],

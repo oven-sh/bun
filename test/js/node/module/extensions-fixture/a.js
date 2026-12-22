@@ -1,1 +1,1 @@
-module.exports = 'a unmodified';
+module.exports = "a unmodified";

@@ -52,7 +52,11 @@ delete crates[2].highIn;
 console.log(crates[2].grow(2), Object.hasOwn(crates[2], "highIn"));
 const below = Object.create(plain);
 console.log(swing(below, 2), Object.keys(below).join(), swing(plain, 1));
-console.log(swing(define(define({}, "In"), "Out"), 3), swing({ wideOut: 1, deepOut: "x", highOut: 2 }, 2), Number.isNaN(swing({}, 1)));
+console.log(
+  swing(define(define({}, "In"), "Out"), 3),
+  swing({ wideOut: 1, deepOut: "x", highOut: 2 }, 2),
+  Number.isNaN(swing({}, 1)),
+);
 parts.push("name");
 try {
   define(Object.freeze({}), "In");

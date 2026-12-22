@@ -8,4 +8,3 @@ const report = (how, worker) =>
   });
 await report("three folders above the job", new Worker(new URL("../../jobs/three-up.js", import.meta.url)));
 await report("beside the entry point", new Worker(new URL("./helper.js", import.meta.url)));
-

@@ -9,7 +9,8 @@ function unique(values) {
   const copies = new Set([...seen].map(value => ({ ...value })));
   return seen.size + " " + twice.join() + " " + copies.has(values[0]) + " " + [...copies].map(copy => copy.name).join();
 }
-const a = { name: "a" }, b = { name: "b" };
+const a = { name: "a" },
+  b = { name: "b" };
 console.log(unique([a, b, a]));
 console.log(unique([b, b, b]));
 console.log(unique([{ name: "a" }, a, { name: "a" }]));

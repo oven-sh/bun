@@ -8,22 +8,58 @@ type Source = { needs: (name: string, record: RecordKind) => string; next: strin
 type Holder = { before?: string; type: string; make: string; inners: string };
 
 const records: { [name: string]: RecordKind } = {
-  numbers: { type: "{ a: number; b: number; c: number; flag: boolean }", literal: "{ a: 1, b: 2, c: 3, flag: false }", other: "{ flag: true, c: 30, b: 20, a: 10 }" },
-  references: { type: "{ a: number; text: string; list: number[]; flag: boolean; more: { deep: number } }", literal: '{ a: 1, text: "one", list: [1, 2], flag: false, more: { deep: 1 } }', other: '{ more: { deep: 9 }, flag: true, list: [9], text: "nine", a: 10 }' },
-  reals: { type: "{ a: number; half: number; big: number; flag: boolean }", literal: "{ a: 1, half: 0.5, big: 4294967296, flag: true }", other: "{ big: -0, half: NaN, flag: false, a: 10 }" },
-  optional: { type: "{ a: number; maybe?: number; text?: string; flag: boolean }", literal: "{ a: 1, flag: false }", other: '{ a: 10, maybe: 5, text: "t", flag: true }' },
+  numbers: {
+    type: "{ a: number; b: number; c: number; flag: boolean }",
+    literal: "{ a: 1, b: 2, c: 3, flag: false }",
+    other: "{ flag: true, c: 30, b: 20, a: 10 }",
+  },
+  references: {
+    type: "{ a: number; text: string; list: number[]; flag: boolean; more: { deep: number } }",
+    literal: '{ a: 1, text: "one", list: [1, 2], flag: false, more: { deep: 1 } }',
+    other: '{ more: { deep: 9 }, flag: true, list: [9], text: "nine", a: 10 }',
+  },
+  reals: {
+    type: "{ a: number; half: number; big: number; flag: boolean }",
+    literal: "{ a: 1, half: 0.5, big: 4294967296, flag: true }",
+    other: "{ big: -0, half: NaN, flag: false, a: 10 }",
+  },
+  optional: {
+    type: "{ a: number; maybe?: number; text?: string; flag: boolean }",
+    literal: "{ a: 1, flag: false }",
+    other: '{ a: 10, maybe: 5, text: "t", flag: true }',
+  },
 };
 
 const sources: { [name: string]: Source } = {
   constantOfAnotherModule: { needs: () => `import { constant } from "./constants";`, next: "constant" },
   frozenConstant: { needs: (record, r) => `const frozen: Inner = Object.freeze(${r.literal});`, next: "frozen" },
   theCopyBefore: { needs: () => "", next: "current" },
-  literalsOfTwoOrders: { needs: (record, r) => `const orders: Inner[] = [${r.literal}, ${r.other}];`, next: "orders[round % 2]" },
-  withAnAddedName: { needs: (record, r) => `const added: Inner = ${r.literal};\n(added as any).extra = "extra";`, next: "added" },
-  withAnIndex: { needs: (record, r) => `const indexed: Inner = ${r.literal};\n(indexed as any)[0] = "zero";`, next: "indexed" },
-  parsed: { needs: (record, r) => `const parsed: Inner = JSON.parse(JSON.stringify(${r.other === records.reals.other ? r.literal : r.other}));`, next: "parsed" },
-  withAGetter: { needs: (record, r) => `const computed: Inner = ${r.literal};\nObject.defineProperty(computed, "a", { get() { return 7; }, enumerable: true, configurable: true });`, next: "computed" },
-  underAnotherPrototype: { needs: (record, r) => `const under: Inner = Object.setPrototypeOf(${r.literal}, { inherited: 1 });`, next: "under" },
+  literalsOfTwoOrders: {
+    needs: (record, r) => `const orders: Inner[] = [${r.literal}, ${r.other}];`,
+    next: "orders[round % 2]",
+  },
+  withAnAddedName: {
+    needs: (record, r) => `const added: Inner = ${r.literal};\n(added as any).extra = "extra";`,
+    next: "added",
+  },
+  withAnIndex: {
+    needs: (record, r) => `const indexed: Inner = ${r.literal};\n(indexed as any)[0] = "zero";`,
+    next: "indexed",
+  },
+  parsed: {
+    needs: (record, r) =>
+      `const parsed: Inner = JSON.parse(JSON.stringify(${r.other === records.reals.other ? r.literal : r.other}));`,
+    next: "parsed",
+  },
+  withAGetter: {
+    needs: (record, r) =>
+      `const computed: Inner = ${r.literal};\nObject.defineProperty(computed, "a", { get() { return 7; }, enumerable: true, configurable: true });`,
+    next: "computed",
+  },
+  underAnotherPrototype: {
+    needs: (record, r) => `const under: Inner = Object.setPrototypeOf(${r.literal}, { inherited: 1 });`,
+    next: "under",
+  },
 };
 
 const holders: { [name: string]: Holder } = {
@@ -119,7 +155,13 @@ console.log(show(holdersKept[holdersKept.length - 1]), Object.keys(innersKept[3]
 `;
       const name = `${record}-${spelled(sourceName)}-${spelled(holderName)}`;
       if (sourceName === "constantOfAnotherModule")
-        written.push({ entry: `${name}/main.ts`, files: { [`${name}/main.ts`]: text, [`${name}/constants.ts`]: `export const constant: ${r.type} = ${r.literal};\n` } });
+        written.push({
+          entry: `${name}/main.ts`,
+          files: {
+            [`${name}/main.ts`]: text,
+            [`${name}/constants.ts`]: `export const constant: ${r.type} = ${r.literal};\n`,
+          },
+        });
       else written.push({ entry: `${name}.ts`, files: { [`${name}.ts`]: text } });
     }
 

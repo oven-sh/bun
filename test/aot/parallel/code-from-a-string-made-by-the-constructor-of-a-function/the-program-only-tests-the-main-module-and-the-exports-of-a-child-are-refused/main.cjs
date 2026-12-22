@@ -1,7 +1,15 @@
 const part = require("./part.cjs");
 function own() {}
-function run(made, text) { try { return made.constructor("const child = process.mainModule.children[0]; " + text)(); } catch (error) { return error.name + ": " + error.message.slice(0, 34); } }
-function later() { return require("./part.cjs").add(1); }
+function run(made, text) {
+  try {
+    return made.constructor("const child = process.mainModule.children[0]; " + text)();
+  } catch (error) {
+    return error.name + ": " + error.message.slice(0, 34);
+  }
+}
+function later() {
+  return require("./part.cjs").add(1);
+}
 console.log(typeof require.main, part.add(1));
 console.log(run(own, "child.exports.add = function (x) { return x + 100; }; return 1;"), part.add(1), later());
 console.log(run(own, "child.exports = {}; return 1;"), part.add(1), later());

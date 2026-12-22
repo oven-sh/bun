@@ -76,7 +76,10 @@ function all(text) {
     var leaf = new Leaf(null);
     var branch = new Branch(leaf, new Leaf(leaf));
     var made = [leaf, branch, branch.grow(), new Twig(leaf), new Seed(branch), new Bud(leaf)];
-    if (i === 39) made.forEach(function (o) { show(text, o); });
+    if (i === 39)
+      made.forEach(function (o) {
+        show(text, o);
+      });
   }
 }
 function attempt(text, change) {
@@ -94,32 +97,115 @@ function attempt(text, change) {
 
 all("as made");
 var adopt = Base.prototype.adopt;
-attempt("replaced above", function () { Base.prototype.adopt = function (child) { return "other" + !!child; }; });
-attempt("restored", function () { Base.prototype.adopt = adopt; });
-attempt("laid in front", function () { Branch.prototype.adopt = function () { return "front"; }; });
-attempt("in front replaced", function () { Branch.prototype.adopt = function () { return "front again"; }; });
-attempt("taken away", function () { delete Branch.prototype.adopt; });
-attempt("assigned in front", function () { Object.assign(Leaf.prototype, { adopt: function () { return "assigned"; } }); });
-attempt("taken away again", function () { delete Leaf.prototype.adopt; });
-attempt("a getter in front", function () { Object.defineProperty(Twig.prototype, "adopt", { configurable: true, get: function () { return function () { return "got"; }; } }); });
-attempt("a value in front", function () { Object.defineProperty(Seed.prototype, "name", { configurable: true, writable: true, value: function () { return "seed"; } }); });
-attempt("below a key", function () { Leaf.prototype[["na", "me"].join("")] = function () { return "by key"; }; });
-attempt("a store into a field of the one in front", function () { Branch.prototype.rank = 70; Branch.prototype.value = "above"; });
+attempt("replaced above", function () {
+  Base.prototype.adopt = function (child) {
+    return "other" + !!child;
+  };
+});
+attempt("restored", function () {
+  Base.prototype.adopt = adopt;
+});
+attempt("laid in front", function () {
+  Branch.prototype.adopt = function () {
+    return "front";
+  };
+});
+attempt("in front replaced", function () {
+  Branch.prototype.adopt = function () {
+    return "front again";
+  };
+});
+attempt("taken away", function () {
+  delete Branch.prototype.adopt;
+});
+attempt("assigned in front", function () {
+  Object.assign(Leaf.prototype, {
+    adopt: function () {
+      return "assigned";
+    },
+  });
+});
+attempt("taken away again", function () {
+  delete Leaf.prototype.adopt;
+});
+attempt("a getter in front", function () {
+  Object.defineProperty(Twig.prototype, "adopt", {
+    configurable: true,
+    get: function () {
+      return function () {
+        return "got";
+      };
+    },
+  });
+});
+attempt("a value in front", function () {
+  Object.defineProperty(Seed.prototype, "name", {
+    configurable: true,
+    writable: true,
+    value: function () {
+      return "seed";
+    },
+  });
+});
+attempt("below a key", function () {
+  Leaf.prototype[["na", "me"].join("")] = function () {
+    return "by key";
+  };
+});
+attempt("a store into a field of the one in front", function () {
+  Branch.prototype.rank = 70;
+  Branch.prototype.value = "above";
+});
 var below = new Branch(new Leaf(1), null);
-attempt("laid on one object", function () { below.adopt = function () { return "own"; }; show("own", below); below.said = below.adopt(); show("own", below); });
-attempt("the one in front frozen", function () { Object.freeze(Bud.prototype); Object.freeze(Seed.prototype); });
-attempt("linked elsewhere", function () { Object.setPrototypeOf(Branch.prototype, { adopt: function () { return "elsewhere"; }, name: function () { return "nobody"; } }); });
-attempt("linked back", function () { Object.setPrototypeOf(Branch.prototype, Base.prototype); });
-attempt("another prototype", function () { Leaf.prototype = Object.assign(new Base(), { type: "new Leaf", adopt: function () { return "new"; } }); });
-attempt("nothing above", function () { delete Base.prototype.adopt; });
-attempt("laid above again", function () { Base.prototype.adopt = adopt; });
+attempt("laid on one object", function () {
+  below.adopt = function () {
+    return "own";
+  };
+  show("own", below);
+  below.said = below.adopt();
+  show("own", below);
+});
+attempt("the one in front frozen", function () {
+  Object.freeze(Bud.prototype);
+  Object.freeze(Seed.prototype);
+});
+attempt("linked elsewhere", function () {
+  Object.setPrototypeOf(Branch.prototype, {
+    adopt: function () {
+      return "elsewhere";
+    },
+    name: function () {
+      return "nobody";
+    },
+  });
+});
+attempt("linked back", function () {
+  Object.setPrototypeOf(Branch.prototype, Base.prototype);
+});
+attempt("another prototype", function () {
+  Leaf.prototype = Object.assign(new Base(), {
+    type: "new Leaf",
+    adopt: function () {
+      return "new";
+    },
+  });
+});
+attempt("nothing above", function () {
+  delete Base.prototype.adopt;
+});
+attempt("laid above again", function () {
+  Base.prototype.adopt = adopt;
+});
 
 for (var round = 0; round < 3; round++) {
   var made = family();
   var leaf = new made.Leaf(null);
   var branch = new made.Branch(leaf, leaf);
   show("made " + round, branch);
-  if (round === 1) made.Branch.prototype.name = function () { return "renamed"; };
+  if (round === 1)
+    made.Branch.prototype.name = function () {
+      return "renamed";
+    };
   show("made " + round, branch.grow());
   show("made " + round, new made.Branch(branch, null));
 }

@@ -7,12 +7,18 @@ const log = [];
 const say = (...words) => log.push(words.join(" "));
 let asked = 0;
 const original = Object.getOwnPropertyDescriptor(Readable.prototype, "readableEnded").get;
-Object.defineProperty(http.IncomingMessage.prototype, "readableEnded", { value: false, writable: true, configurable: true });
+Object.defineProperty(http.IncomingMessage.prototype, "readableEnded", {
+  value: false,
+  writable: true,
+  configurable: true,
+});
 
 const server = http.createServer({}, (req, res) => {
   const events = [];
   for (const name of ["data", "end", "close", "error", "aborted"]) req.on(name, () => events.push(name));
-  res.on("close", () => setImmediate(() => say("  request:", events.join(" "), "| destroyed", req.destroyed, "| complete", req.complete)));
+  res.on("close", () =>
+    setImmediate(() => say("  request:", events.join(" "), "| destroyed", req.destroyed, "| complete", req.complete)),
+  );
   if (req.url === "/unread") res.end("ok");
   else req.on("end", () => res.end("ok"));
 });
@@ -31,7 +37,13 @@ function send(path, method, text) {
     request.end(text);
   });
 }
-for (const [path, method, text] of [["/read", "GET"], ["/unread", "GET"], ["/read", "POST", "x".repeat(300)], ["/unread", "POST", "x".repeat(300)], ["/read", "GET"]]) {
+for (const [path, method, text] of [
+  ["/read", "GET"],
+  ["/unread", "GET"],
+  ["/read", "POST", "x".repeat(300)],
+  ["/unread", "POST", "x".repeat(300)],
+  ["/read", "GET"],
+]) {
   asked = 0;
   say(method, path);
   await send(path, method, text);

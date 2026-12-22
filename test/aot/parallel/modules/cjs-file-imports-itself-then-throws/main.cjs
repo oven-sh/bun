@@ -11,7 +11,10 @@ for (const name of ["itself", "above"]) {
     say(name + ": threw", error.message);
   }
   try {
-    say(name + ": the file once more", show(name === "itself" ? require("./itself/file.cjs") : require("./above/file.cjs")));
+    say(
+      name + ": the file once more",
+      show(name === "itself" ? require("./itself/file.cjs") : require("./above/file.cjs")),
+    );
   } catch (error) {
     say(name + ": the file once more threw", error.message);
   }

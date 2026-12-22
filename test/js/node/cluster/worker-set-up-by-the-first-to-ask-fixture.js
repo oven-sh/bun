@@ -3,15 +3,24 @@ if (kind === undefined) {
   const cluster = require("node:cluster");
   const lines = [];
   // A worker cannot share a dgram socket on Windows: ENOTSUP, as in Node.js.
-  const kinds = ["requires-cluster", "net-only", "http-only", "net-then-cluster", "never-listens", "dgram-only", "dgram-exclusive", "dgram-not-a-worker"].filter(
-    k => k !== "dgram-only" || process.platform !== "win32",
-  );
+  const kinds = [
+    "requires-cluster",
+    "net-only",
+    "http-only",
+    "net-then-cluster",
+    "never-listens",
+    "dgram-only",
+    "dgram-exclusive",
+    "dgram-not-a-worker",
+  ].filter(k => k !== "dgram-only" || process.platform !== "win32");
   let left = kinds.length;
   const unfinished = new Map();
   process.on("exit", () => {
     for (const [k, seen] of unfinished) console.log(`${k}: ${seen.sort().join(" | ")} | has not exited`);
   });
-  lines.push(`primary ${cluster.isPrimary} ${cluster.isWorker} ${"NODE_UNIQUE_ID" in process.env} ${Object.keys(cluster).sort().join()}`);
+  lines.push(
+    `primary ${cluster.isPrimary} ${cluster.isWorker} ${"NODE_UNIQUE_ID" in process.env} ${Object.keys(cluster).sort().join()}`,
+  );
   for (const k of kinds) {
     const worker = cluster.fork({ WORKER_KIND: k });
     const seen = [];
@@ -34,7 +43,16 @@ if (kind === undefined) {
   const report = extra => {
     const cluster = require("node:cluster");
     process.on("message", message => message === "end" && process.exit(0));
-    process.send({ had, has: "NODE_UNIQUE_ID" in process.env, isWorker: cluster.isWorker, id: typeof cluster.worker?.id, state: cluster.worker?.state, same: cluster.worker?.process === process, keys: Object.keys(cluster).sort().join(), extra });
+    process.send({
+      had,
+      has: "NODE_UNIQUE_ID" in process.env,
+      isWorker: cluster.isWorker,
+      id: typeof cluster.worker?.id,
+      state: cluster.worker?.state,
+      same: cluster.worker?.process === process,
+      keys: Object.keys(cluster).sort().join(),
+      extra,
+    });
   };
   if (kind === "requires-cluster") {
     const cluster = require("node:cluster");
@@ -52,10 +70,14 @@ if (kind === undefined) {
     server.on("listening", () => report(`same object ${first === require("node:cluster")}`));
   } else if (kind === "dgram-only") {
     const socket = require("node:dgram").createSocket("udp4");
-    socket.bind(0, "127.0.0.1", () => report(`after ${"NODE_UNIQUE_ID" in process.env} ${typeof socket.address().port}`));
+    socket.bind(0, "127.0.0.1", () =>
+      report(`after ${"NODE_UNIQUE_ID" in process.env} ${typeof socket.address().port}`),
+    );
   } else if (kind === "dgram-exclusive") {
     const socket = require("node:dgram").createSocket("udp4");
-    socket.bind({ port: 0, address: "127.0.0.1", exclusive: true }, () => report(`after ${"NODE_UNIQUE_ID" in process.env} ${typeof socket.address().port}`));
+    socket.bind({ port: 0, address: "127.0.0.1", exclusive: true }, () =>
+      report(`after ${"NODE_UNIQUE_ID" in process.env} ${typeof socket.address().port}`),
+    );
   } else if (kind === "dgram-not-a-worker") {
     require("node:cluster").isWorker = false;
     const socket = require("node:dgram").createSocket("udp4");

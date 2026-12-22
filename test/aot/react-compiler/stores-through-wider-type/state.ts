@@ -11,7 +11,9 @@ export type Kept = { name: "kept"; open: false };
 export const kept: Kept = { name: "kept", open: false };
 export function readByItsOwnType(k: Kept): string {
   const { open } = k;
-  return [k.open ? "open" : "closed", open, k.open === false, `${k.open}`, k.open || "falsy", k.open ?? "nothing"].join(" ");
+  return [k.open ? "open" : "closed", open, k.open === false, `${k.open}`, k.open || "falsy", k.open ?? "nothing"].join(
+    " ",
+  );
 }
 
 export type Unarmed = { timer: null; label: string };

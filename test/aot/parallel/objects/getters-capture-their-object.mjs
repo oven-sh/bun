@@ -83,7 +83,10 @@ class Throws {
     if (v > 3) throw new Error("no");
   }
 }
-print(attempt(() => new Throws(4)), new Throws(2).size);
+print(
+  attempt(() => new Throws(4)),
+  new Throws(2).size,
+);
 class Twice {
   constructor(v) {
     Object.defineProperty(this, "size", { get: () => this.v, configurable: true });

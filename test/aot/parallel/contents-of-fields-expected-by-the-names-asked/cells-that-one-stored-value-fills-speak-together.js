@@ -1,13 +1,24 @@
 const { EventEmitter } = require("node:events");
 const seed = Number(process.argv[2] ?? 3);
 class Reply {
-  constructor(start) { this.replyCode = start; this.replySent = false; }
-  askHeader(name) { return name.length + this.replyCode; }
-  get isShut() { return this.replySent; }
+  constructor(start) {
+    this.replyCode = start;
+    this.replySent = false;
+  }
+  askHeader(name) {
+    return name.length + this.replyCode;
+  }
+  get isShut() {
+    return this.replySent;
+  }
 }
 const asking = {
-  get status() { return this.inner.replyCode; },
-  ask(name) { return this.inner.askHeader(name); },
+  get status() {
+    return this.inner.replyCode;
+  },
+  ask(name) {
+    return this.inner.askHeader(name);
+  },
 };
 const silent = { tag: 1 };
 function wrap(inner) {

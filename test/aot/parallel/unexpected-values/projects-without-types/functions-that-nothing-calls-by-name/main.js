@@ -3,9 +3,12 @@ import * as library from "./library.js";
 import App from "./methods.cjs";
 import { attempt, show } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 const decoded = text => Buffer.from(text, "hex").toString();
 attempt("by a computed name", () => library[decoded("627941436f6d70757465644e616d65")]());
@@ -57,5 +60,8 @@ console.log("as then", show(await { then: library.asThen }));
 console.log("by a reaction", show(await Promise.resolve().then(library.byAReaction)));
 console.log("by a timer", show(await new Promise(resolve => setTimeout(() => resolve(library.byATimer()), 0))));
 console.log("by a tick", show(await new Promise(resolve => process.nextTick(() => resolve(library.byATick())))));
-console.log("by a microtask", show(await new Promise(resolve => queueMicrotask(() => resolve(library.byAMicrotask())))));
+console.log(
+  "by a microtask",
+  show(await new Promise(resolve => queueMicrotask(() => resolve(library.byAMicrotask())))),
+);
 process.on("exit", () => console.log("at exit", show(library.atExit())));

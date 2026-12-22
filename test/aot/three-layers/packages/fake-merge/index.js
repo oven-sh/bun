@@ -19,7 +19,8 @@ function layOver(below, above, choose) {
     const chosen = choose === undefined ? undefined : choose(old, given, key, below, above);
     if (chosen !== undefined) set(below, key, chosen);
     else if (isPlain(given)) set(below, key, layOver(isPlain(old) ? old : {}, given, choose));
-    else if (Array.isArray(given)) set(below, key, Array.isArray(old) ? given.concat(old.slice(given.length)) : given.slice());
+    else if (Array.isArray(given))
+      set(below, key, Array.isArray(old) ? given.concat(old.slice(given.length)) : given.slice());
     else if (given !== undefined) set(below, key, given);
     else if (!(key in below)) set(below, key, undefined);
   }
@@ -29,7 +30,8 @@ function layOver(below, above, choose) {
 export function mergeWith(object, ...sourcesAndCustomizer) {
   const last = sourcesAndCustomizer.at(-1);
   const choose = typeof last === "function" ? sourcesAndCustomizer.pop() : undefined;
-  for (const source of sourcesAndCustomizer) if (source !== null && source !== undefined) layOver(object, source, choose);
+  for (const source of sourcesAndCustomizer)
+    if (source !== null && source !== undefined) layOver(object, source, choose);
   return object;
 }
 

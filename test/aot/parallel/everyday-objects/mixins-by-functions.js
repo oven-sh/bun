@@ -1,17 +1,19 @@
 // Classes made by functions that extend their argument
-const Named = Parent => class extends Parent {
-  constructor(...all) {
-    super(...all);
-    this.name = "n" + this.id;
-  }
-};
-const Counted = Parent => class extends Parent {
-  static count = 0;
-  constructor(...all) {
-    super(...all);
-    this.order = ++new.target.count;
-  }
-};
+const Named = Parent =>
+  class extends Parent {
+    constructor(...all) {
+      super(...all);
+      this.name = "n" + this.id;
+    }
+  };
+const Counted = Parent =>
+  class extends Parent {
+    static count = 0;
+    constructor(...all) {
+      super(...all);
+      this.order = ++new.target.count;
+    }
+  };
 class Item {
   constructor(id) {
     this.id = id;

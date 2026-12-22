@@ -12,4 +12,12 @@ const branches = source.tee();
 const left = (await branches[0].getReader().read()).value;
 left.weight += 1;
 const right = (await branches[1].getReader().read()).value;
-console.log(Array.isArray(branches), branches.length, branches[0] === branches[1], branches[0] === source, left === right, right.weight, source.locked);
+console.log(
+  Array.isArray(branches),
+  branches.length,
+  branches[0] === branches[1],
+  branches[0] === source,
+  left === right,
+  right.weight,
+  source.locked,
+);

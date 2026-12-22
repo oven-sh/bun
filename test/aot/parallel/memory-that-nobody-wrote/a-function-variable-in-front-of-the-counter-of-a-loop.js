@@ -12,12 +12,10 @@ function walk(numbers) {
   let step = go;
   for (let at = 0; at < numbers.length; at++) {
     if (numbers[at] === 7) {
-      if (!step(marks, sums))
-        break;
+      if (!step(marks, sums)) break;
       step = stop;
     }
   }
   return sums.length + " " + marks.join() + " " + (step === stop);
 }
-for (const numbers of [[1, 7, 2, 7, 7, 3], [7], [], [1, 2]])
-  console.log(walk(numbers));
+for (const numbers of [[1, 7, 2, 7, 7, 3], [7], [], [1, 2]]) console.log(walk(numbers));

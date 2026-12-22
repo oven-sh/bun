@@ -6,10 +6,14 @@ import util from "node:util";
 const log = [];
 process.noDeprecation = true;
 http.ServerResponse.prototype.getHeader = http.OutgoingMessage.prototype.hasHeader;
-http.ServerResponse.prototype.hasHeader = util.deprecate(function (name) {
-  log.push(`hasHeader ${name}`);
-  return http.OutgoingMessage.prototype.hasHeader.call(this, name);
-}, "made up", "MADE_UP");
+http.ServerResponse.prototype.hasHeader = util.deprecate(
+  function (name) {
+    log.push(`hasHeader ${name}`);
+    return http.OutgoingMessage.prototype.hasHeader.call(this, name);
+  },
+  "made up",
+  "MADE_UP",
+);
 net.Socket.prototype.removeListener = stream.Readable.prototype.on;
 let requests = 0;
 const server = http.createServer((req, res) => {
@@ -25,7 +29,7 @@ server.listen(0, "127.0.0.1", () => {
   let answers = 0;
   const ask = () => client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     if (!String(bytes).endsWith("0\r\n\r\n")) return;
     setImmediate(() => {
       if (++answers < 4) return void ask();

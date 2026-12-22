@@ -104,7 +104,18 @@ function say(name, f) {
 say("wide text", () => wide("abc", [1], 0));
 say("wide number", () => wide(5, [1, 2], 1));
 for (let round = 0; round < 2; round++) {
-  for (const value of [...JSON.parse("[0, 1, 2, 1.5, -0.5, 2147483648, 1e21]"), -0, NaN, "3", "x", null, undefined, true, [2], {}]) {
+  for (const value of [
+    ...JSON.parse("[0, 1, 2, 1.5, -0.5, 2147483648, 1e21]"),
+    -0,
+    NaN,
+    "3",
+    "x",
+    null,
+    undefined,
+    true,
+    [2],
+    {},
+  ]) {
     rate = value;
     say("around", () => around(value));
     say("inside", () => inside(value));

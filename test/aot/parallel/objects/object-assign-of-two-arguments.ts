@@ -45,28 +45,73 @@ attempt("own __proto__", () => {
 attempt("getter order", () => {
   const seen: string[] = [];
   const source = {
-    get a() { seen.push("a"); return 1; },
+    get a() {
+      seen.push("a");
+      return 1;
+    },
     b: 2,
-    get c() { seen.push("c"); return 3; },
+    get c() {
+      seen.push("c");
+      return 3;
+    },
   };
   return [assign({}, source), seen];
 });
 attempt("getter that changes the target", () => {
   const into: any = { x: 0 };
-  return [assign(into, { get a() { into.x = 9; return 1; }, x: 5 }), into.x];
+  return [
+    assign(into, {
+      get a() {
+        into.x = 9;
+        return 1;
+      },
+      x: 5,
+    }),
+    into.x,
+  ];
 });
 attempt("getter that changes the source", () => {
-  const source: any = { get a() { delete source.b; source.c = 3; return 1; }, b: 2 };
+  const source: any = {
+    get a() {
+      delete source.b;
+      source.c = 3;
+      return 1;
+    },
+    b: 2,
+  };
   return assign({}, source);
 });
-attempt("getter that throws", () => assign({ kept: 1 }, { get a(): number { throw new RangeError("from a getter"); } }));
+attempt("getter that throws", () =>
+  assign(
+    { kept: 1 },
+    {
+      get a(): number {
+        throw new RangeError("from a getter");
+      },
+    },
+  ),
+);
 attempt("setter on the target", () => {
   const set: unknown[] = [];
-  return [assign({ set a(value: unknown) { set.push(value); } }, { a: 1, b: 2 }), set];
+  return [
+    assign(
+      {
+        set a(value: unknown) {
+          set.push(value);
+        },
+      },
+      { a: 1, b: 2 },
+    ),
+    set,
+  ];
 });
 attempt("setter below", () => {
   const set: unknown[] = [];
-  const into = Object.create({ set a(value: unknown) { set.push(value); } });
+  const into = Object.create({
+    set a(value: unknown) {
+      set.push(value);
+    },
+  });
   return [assign(into, { a: 1 }), set, Object.keys(into)];
 });
 attempt("read-only below", () => assign(Object.create(Object.freeze({ a: 1 })), { a: 2 }));
@@ -77,16 +122,36 @@ attempt("not extensible, same name", () => assign(Object.preventExtensions({ a: 
 attempt("read-only member", () => assign(Object.defineProperty({}, "a", { value: 1, enumerable: true }), { a: 2 }));
 attempt("proxy source", () => {
   const seen: string[] = [];
-  const source = new Proxy({ a: 1 }, {
-    ownKeys(t) { seen.push("ownKeys"); return Reflect.ownKeys(t); },
-    getOwnPropertyDescriptor(t, k) { seen.push("describe " + String(k)); return Reflect.getOwnPropertyDescriptor(t, k); },
-    get(t, k, r) { seen.push("get " + String(k)); return Reflect.get(t, k, r); },
-  });
+  const source = new Proxy(
+    { a: 1 },
+    {
+      ownKeys(t) {
+        seen.push("ownKeys");
+        return Reflect.ownKeys(t);
+      },
+      getOwnPropertyDescriptor(t, k) {
+        seen.push("describe " + String(k));
+        return Reflect.getOwnPropertyDescriptor(t, k);
+      },
+      get(t, k, r) {
+        seen.push("get " + String(k));
+        return Reflect.get(t, k, r);
+      },
+    },
+  );
   return [assign({}, source), seen];
 });
 attempt("proxy target", () => {
   const seen: string[] = [];
-  const into = new Proxy({}, { set(t, k, v, r) { seen.push("set " + String(k)); return Reflect.set(t, k, v, r); } });
+  const into = new Proxy(
+    {},
+    {
+      set(t, k, v, r) {
+        seen.push("set " + String(k));
+        return Reflect.set(t, k, v, r);
+      },
+    },
+  );
   return [assign(into, { a: 1 }), seen];
 });
 attempt("hidden and symbols", () => {
@@ -100,12 +165,23 @@ attempt("itself", () => {
   return assign(object, object);
 });
 attempt("instance", () => {
-  class Point { x = 1; y = 2; get sum() { return this.x + this.y; } }
+  class Point {
+    x = 1;
+    y = 2;
+    get sum() {
+      return this.x + this.y;
+    }
+  }
   const made = assign({}, new Point());
   return [made, made.sum];
 });
 attempt("onto an instance", () => {
-  class Point { x = 1; set z(value: number) { this.x = value; } }
+  class Point {
+    x = 1;
+    set z(value: number) {
+      this.x = value;
+    }
+  }
   return assign(new Point(), { x: 5, z: 7, w: 8 });
 });
 attempt("a large object", () => {

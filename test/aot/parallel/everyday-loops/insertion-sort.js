@@ -15,4 +15,14 @@ function sort(list, before) {
 }
 console.log(sort([5, 2, 9, 1, 5, -3], (a, b) => a < b));
 console.log(sort(["pear", "fig", "apple", "kiwi"], (a, b) => a.length < b.length));
-console.log(sort([[2, "b"], [1, "a"], [2, "a"]], ([a, x], [b, y]) => a < b || (a === b && x < y)), sort([1.5, NaN, -0, 0.5], (a, b) => a < b));
+console.log(
+  sort(
+    [
+      [2, "b"],
+      [1, "a"],
+      [2, "a"],
+    ],
+    ([a, x], [b, y]) => a < b || (a === b && x < y),
+  ),
+  sort([1.5, NaN, -0, 0.5], (a, b) => a < b),
+);

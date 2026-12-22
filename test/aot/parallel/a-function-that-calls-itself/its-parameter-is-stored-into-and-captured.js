@@ -7,7 +7,9 @@ function grow(n) {
   if (n > 8) return read();
   return grow(n) + read();
 }
-function work(n) { return grow(n - 6); }
+function work(n) {
+  return grow(n - 6);
+}
 function model(n) {
   const held = { ["s" + far]: 0 };
   for (let v = n - 6 + 1; ; v++) {

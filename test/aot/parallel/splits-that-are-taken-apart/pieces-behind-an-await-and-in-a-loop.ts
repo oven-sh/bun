@@ -1,5 +1,5 @@
 // What is printed is what plain Bun prints.
-const later = <T,>(value: T) => new Promise<T>(resolve => setTimeout(resolve, 0, value));
+const later = <T>(value: T) => new Promise<T>(resolve => setTimeout(resolve, 0, value));
 async function handle(path: string) {
   const parts = path.split("/");
   if (parts.length === 3 && parts[1] === "now") return "now " + parts[2];
@@ -12,7 +12,15 @@ async function handle(path: string) {
 }
 function total(paths: string[]) {
   let sum = 0;
-  for (const path of paths) { const parts = path.split("/"); sum += parts.length * 10 + (parts[1] === "a" ? 1 : 0); }
+  for (const path of paths) {
+    const parts = path.split("/");
+    sum += parts.length * 10 + (parts[1] === "a" ? 1 : 0);
+  }
   return sum;
 }
-console.log("SAID " + (await Promise.all(["/now/1", "/shops/7/orders", "/x", ""].map(handle))).join(" ; ") + " " + total(["/a", "/b/c", "", "/a/a/a"]));
+console.log(
+  "SAID " +
+    (await Promise.all(["/now/1", "/shops/7/orders", "/x", ""].map(handle))).join(" ; ") +
+    " " +
+    total(["/a", "/b/c", "", "/a/a/a"]),
+);

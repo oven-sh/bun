@@ -9,7 +9,10 @@ const keep = name => () => {
   console.log(seen.message, seen.mark, seen.rejection);
   clearInterval(timer);
 };
-port1.onmessage = () => { port1.close(); keep("message")(); };
+port1.onmessage = () => {
+  port1.close();
+  keep("message")();
+};
 port2.postMessage(1);
 new PerformanceObserver(keep("mark")).observe({ entryTypes: ["mark"] });
 performance.mark("mark");

@@ -3,7 +3,17 @@
 // objects, a built-in. Every allocation crossed with every position.
 import { spread } from "./case-files";
 
-type Names = { n: number; a: string; b: string; s: string; R: string; src: string; other: string; nums: string; wide: string };
+type Names = {
+  n: number;
+  a: string;
+  b: string;
+  s: string;
+  R: string;
+  src: string;
+  other: string;
+  nums: string;
+  wide: string;
+};
 
 // prettier-ignore
 const objectMakers: Record<string, (x: Names) => string> = {
@@ -44,7 +54,13 @@ const arrayMakers: Record<string, (x: Names) => string> = {
   "array-pushed": () => `pushed(k)`, "array-concat": x => `${x.nums}.concat(k)`,
 };
 
-type Place = (made: string, x: Names, read: (v: string) => string, write: (v: string, w: string) => string, T: string) => string;
+type Place = (
+  made: string,
+  x: Names,
+  read: (v: string) => string,
+  write: (v: string, w: string) => string,
+  T: string,
+) => string;
 // prettier-ignore
 const places: Record<string, Place> = {
   "answered": made => `return ${made};`,
@@ -134,20 +150,33 @@ export const ways: Record<string, string[]> = {
   "types erased": ["--aot-erase-types"],
 };
 
-export const everyCase = [...Object.keys(objectMakers), ...Object.keys(arrayMakers)].flatMap(maker => Object.keys(places).map(place => `${maker} ${place}`));
+export const everyCase = [...Object.keys(objectMakers), ...Object.keys(arrayMakers)].flatMap(maker =>
+  Object.keys(places).map(place => `${maker} ${place}`),
+);
 export const sample = (count: number) => spread(everyCase, count);
 
 export function program(cases: string[], isOpened = false, turns = 300): { file: string; text: string } {
   let text = head(isOpened);
   cases.forEach((name, n) => {
     const [maker, place] = name.split(" ");
-    const x: Names = { n, a: `a${n}`, b: `b${n}`, s: `s${n}`, R: `R${n}`, src: `src${n}`, other: `other${n}`, nums: `nums${n}`, wide: `wide${n}` };
+    const x: Names = {
+      n,
+      a: `a${n}`,
+      b: `b${n}`,
+      s: `s${n}`,
+      R: `R${n}`,
+      src: `src${n}`,
+      other: `other${n}`,
+      nums: `nums${n}`,
+      wide: `wide${n}`,
+    };
     const isArray = maker in arrayMakers;
     const T = isArray ? "number[]" : x.R;
     const made = `((${(isArray ? arrayMakers : objectMakers)[maker](x)}) as ${T})`;
     const read = (v: string) => (isArray ? `${v}[0]` : `${v}.${x.a}`);
     const write = (v: string, w: string) => `${read(v)} = ${w}`;
-    text += declarationsOf(x, made, T) + `function c${n}(k: number): unknown { ${places[place](made, x, read, write, T)} }\n`;
+    text +=
+      declarationsOf(x, made, T) + `function c${n}(k: number): unknown { ${places[place](made, x, read, write, T)} }\n`;
   });
   text += `const CASES: [string, (k: number) => unknown][] = [${cases.map((name, n) => `[${JSON.stringify(name)}, c${n}]`).join(", ")}];
 for (const [name, run] of CASES) {

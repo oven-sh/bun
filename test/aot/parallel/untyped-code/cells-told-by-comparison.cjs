@@ -1,14 +1,29 @@
 // STATISTIC: CellsToldByComparison >= 1
 // Values that hold no number are cells where they lie above undefined: null, undefined, both booleans and holes are told apart from objects, strings, symbols and BigInts.
 "use strict";
-class Link { constructor(value, next) { this.value = value; this.next = next; this.other = undefined; this.mark = null; } }
+class Link {
+  constructor(value, next) {
+    this.value = value;
+    this.next = next;
+    this.other = undefined;
+    this.mark = null;
+  }
+}
 function build(n) {
   let list = null;
-  for (let i = 0; i < n; i++) { const link = new Link("v" + i, list); if (i % 3 === 0) link.other = list; if (i % 4 === 1) link.other = null; list = link; }
+  for (let i = 0; i < n; i++) {
+    const link = new Link("v" + i, list);
+    if (i % 3 === 0) link.other = list;
+    if (i % 4 === 1) link.other = null;
+    list = link;
+  }
   return list;
 }
 function walk(list) {
-  let seen = 0, others = 0, nulls = 0, undefineds = 0;
+  let seen = 0,
+    others = 0,
+    nulls = 0,
+    undefineds = 0;
   for (let link = list; link; link = link.next) {
     seen++;
     if (link.other) others += link.other.value.length;
@@ -20,7 +35,9 @@ function walk(list) {
   return [seen, others, nulls, undefineds, list.mark === list.next].join();
 }
 console.log(walk(build(10)), walk(build(101)));
-function state(flag) { return flag === 0 ? null : flag === 1 ? undefined : flag === 2 ? true : flag === 3 ? false : new Link("s", null); }
+function state(flag) {
+  return flag === 0 ? null : flag === 1 ? undefined : flag === 2 ? true : flag === 3 ? false : new Link("s", null);
+}
 function kinds(n) {
   const counts = [0, 0, 0, 0, 0];
   for (let i = 0; i < n; i++) {
@@ -38,7 +55,17 @@ console.log(kinds(5), kinds(52));
 const table = [];
 for (let i = 0; i < 12; i++) if (i % 3) table[i] = new Link("t" + i, null);
 let found = "";
-for (let i = 0; i < 14; i++) { const held = table[i]; found += held ? held.value : held === undefined ? "-" : "?"; found += held?.next === null ? "n" : "."; }
+for (let i = 0; i < 14; i++) {
+  const held = table[i];
+  found += held ? held.value : held === undefined ? "-" : "?";
+  found += held?.next === null ? "n" : ".";
+}
 console.log(found);
-function texts(list) { let s = ""; for (const held of list) s += held == null ? "0" : held === true ? "T" : held === false ? "F" : typeof held === "string" ? held : typeof held; return s; }
+function texts(list) {
+  let s = "";
+  for (const held of list)
+    s +=
+      held == null ? "0" : held === true ? "T" : held === false ? "F" : typeof held === "string" ? held : typeof held;
+  return s;
+}
 console.log(texts([null, undefined, true, false, "", "x", Symbol.iterator, 1n, {}]));

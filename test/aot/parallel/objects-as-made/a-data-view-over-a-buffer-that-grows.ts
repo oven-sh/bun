@@ -1,5 +1,9 @@
-function bytes(data: DataView): number { return data.byteLength; }
-function first(data: DataView): number { return data.getUint8(0) + data.byteOffset; }
+function bytes(data: DataView): number {
+  return data.byteLength;
+}
+function first(data: DataView): number {
+  return data.getUint8(0) + data.byteOffset;
+}
 const buffer = new ArrayBuffer(4, { maxByteLength: 16 });
 const data = new DataView(buffer);
 data.setUint8(0, 7);

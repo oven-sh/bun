@@ -1,6 +1,13 @@
 // What the engine refuses stays a SyntaxError of the run.
-const say = (...a) => console.log(...a.map(x => typeof x === "function" ? x.toString() : x));
-const attempt = (name, f) => { try { const v = f(); say(name, typeof v, v); } catch (e) { say(name, e.name, e.message); } };
+const say = (...a) => console.log(...a.map(x => (typeof x === "function" ? x.toString() : x)));
+const attempt = (name, f) => {
+  try {
+    const v = f();
+    say(name, typeof v, v);
+  } catch (e) {
+    say(name, e.name, e.message);
+  }
+};
 attempt(1, () => eval("(function () { let a; let a; })"));
 attempt(2, () => eval("(function () { break; })"));
 attempt(3, () => eval("(function (a, a) { 'use strict'; })"));

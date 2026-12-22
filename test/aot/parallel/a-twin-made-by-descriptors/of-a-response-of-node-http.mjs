@@ -3,14 +3,23 @@ import http from "node:http";
 
 const differing = object => {
   const twin = Object.defineProperties({}, Object.getOwnPropertyDescriptors(object));
-  return Reflect.ownKeys(twin).filter(key => !Object.is(twin[key], object[key])).map(String).join();
+  return Reflect.ownKeys(twin)
+    .filter(key => !Object.is(twin[key], object[key]))
+    .map(String)
+    .join();
 };
 const server = http.createServer((req, res) => {
   res.setHeader("X-One", "1");
   const twin = Object.defineProperties({}, Object.getOwnPropertyDescriptors(res));
   const headers = Object.getOwnPropertySymbols(twin).find(symbol => symbol.description === "kOutHeaders");
   console.log(req.url, "the headers of the twin:", JSON.stringify(twin[headers]));
-  console.log(req.url, "differs from its source:", "[" + differing(req) + "]", "[" + differing(req.socket) + "]", "[" + differing(res) + "]");
+  console.log(
+    req.url,
+    "differs from its source:",
+    "[" + differing(req) + "]",
+    "[" + differing(req.socket) + "]",
+    "[" + differing(res) + "]",
+  );
   res.end("b");
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));

@@ -17,8 +17,11 @@ function account(sum) {
   return api;
 }
 function run(start, n) {
-  const a = account(start), b = account(0);
-  a.deposit(n).withdraw(n * 3).withdraw(1);
+  const a = account(start),
+    b = account(0);
+  a.deposit(n)
+    .withdraw(n * 3)
+    .withdraw(1);
   b.deposit(a.sum);
   a.history().push(999);
   return a.sum + " " + b.sum + " " + a.history().join();

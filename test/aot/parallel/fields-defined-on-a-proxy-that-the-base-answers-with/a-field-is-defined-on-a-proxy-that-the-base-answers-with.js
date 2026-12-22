@@ -1,12 +1,15 @@
 let counter = 0;
 class Base {
   constructor() {
-    return new Proxy({}, {
-      defineProperty(target, key, descriptor) {
-        counter++;
-        return Reflect.defineProperty(target, key, descriptor);
+    return new Proxy(
+      {},
+      {
+        defineProperty(target, key, descriptor) {
+          counter++;
+          return Reflect.defineProperty(target, key, descriptor);
+        },
       },
-    });
+    );
   }
 }
 class Heir extends Base {

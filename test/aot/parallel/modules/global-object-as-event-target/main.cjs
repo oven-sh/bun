@@ -2,7 +2,9 @@
 "use strict";
 const lib = require("./lib.cjs");
 let held;
-addEventListener("zz", event => { held = event.target; });
+addEventListener("zz", event => {
+  held = event.target;
+});
 dispatchEvent(new Event("zz"));
 const { mainModule } = held.process;
 console.log(lib.helper(3), typeof mainModule, mainModule.children.length);

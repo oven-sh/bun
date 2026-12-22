@@ -1,6 +1,11 @@
 // The loader calls the getters of lib.cjs while require() loads the module that imports it.
 const { state } = require("./state.cjs");
-function load() { const before = state.reads; const loaded = require("./user.mjs"); const after = state.reads; return [before, after, loaded.value, state.point.x]; }
+function load() {
+  const before = state.reads;
+  const loaded = require("./user.mjs");
+  const after = state.reads;
+  return [before, after, loaded.value, state.point.x];
+}
 console.log(load().join(), load().join());
 const item = state.point;
 let sum = 0;

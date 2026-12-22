@@ -10,7 +10,11 @@ function load() {
   }
 }
 function watch(holder, name, stored) {
-  Object.defineProperty(holder, name, { get: () => "taken", set: value => stored.push(`${name}:${typeof value}`), configurable: true });
+  Object.defineProperty(holder, name, {
+    get: () => "taken",
+    set: value => stored.push(`${name}:${typeof value}`),
+    configurable: true,
+  });
 }
 function make({ Message, Source, Emitter, Listener }, turns) {
   const seen = new Set();
@@ -20,7 +24,21 @@ function make({ Message, Source, Emitter, Listener }, turns) {
     const emitter = new Emitter(turn);
     const listener = new Listener(turn);
     source.on("error", () => {});
-    seen.add([message.outputSize, message.own, message._hasBody, Object.keys(message).indexOf("own"), source.own, source.listenerCount("error"), emitter._eventsCount, emitter.own, Object.keys(emitter).join(), listener.own, listener._maxListeners].join(" "));
+    seen.add(
+      [
+        message.outputSize,
+        message.own,
+        message._hasBody,
+        Object.keys(message).indexOf("own"),
+        source.own,
+        source.listenerCount("error"),
+        emitter._eventsCount,
+        emitter.own,
+        Object.keys(emitter).join(),
+        listener.own,
+        listener._maxListeners,
+      ].join(" "),
+    );
   }
   return [...seen].join(" | ");
 }
@@ -41,7 +59,12 @@ try {
   console.log(error.name);
 }
 console.log(make(globalThis.kept[1], 3), stored.length);
-Object.setPrototypeOf(globalThis.kept[1].Source.prototype, Object.create(Object.getPrototypeOf(globalThis.kept[1].Source.prototype), { _readableState: { get: () => undefined, set: () => stored.push("state"), configurable: true } }));
+Object.setPrototypeOf(
+  globalThis.kept[1].Source.prototype,
+  Object.create(Object.getPrototypeOf(globalThis.kept[1].Source.prototype), {
+    _readableState: { get: () => undefined, set: () => stored.push("state"), configurable: true },
+  }),
+);
 try {
   console.log(make(globalThis.kept[1], 1));
 } catch (error) {

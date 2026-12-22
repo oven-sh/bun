@@ -7,7 +7,10 @@ import path from "./module.wasm";
 
 const module = new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()));
 let calls = 0;
-const exports = new WebAssembly.Instance(module, { env: { hook: () => void calls++ } }).exports as Record<string, (first: number, second: number) => number>;
+const exports = new WebAssembly.Instance(module, { env: { hook: () => void calls++ } }).exports as Record<
+  string,
+  (first: number, second: number) => number
+>;
 
 for (const name of Object.keys(exports)) {
   console.log(name, [0, 1, 2, -1, -590730549].map(second => exports[name](7, second)).join(" "), calls);

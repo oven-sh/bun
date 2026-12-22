@@ -11,7 +11,12 @@ function* pairs(n) {
 function take(n, limit, skip) {
   const out = [];
   const iterator = pairs(n);
-  for (let step = iterator.next(); !step.done && out.length < limit; step = iterator.next(out.length % 3 === 0 ? skip : 0)) out.push(step.value);
+  for (
+    let step = iterator.next();
+    !step.done && out.length < limit;
+    step = iterator.next(out.length % 3 === 0 ? skip : 0)
+  )
+    out.push(step.value);
   for (const value of iterator) out.push("rest " + value);
   return out.join(" ");
 }

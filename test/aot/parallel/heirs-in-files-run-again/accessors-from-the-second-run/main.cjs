@@ -17,7 +17,21 @@ function make({ Message, Emitter, Listener }, turns) {
     const message = new Message(turn);
     const emitter = new Emitter(turn);
     const listener = new Listener(turn);
-    seen.add([message.outputSize, message.own, message._hasBody, Object.keys(message).indexOf("_hasBody") >= 0, emitter._eventsCount, emitter._maxListeners, Object.keys(emitter).join(), listener.own, listener._eventsCount, listener._maxListeners, Object.keys(listener).join()].join(" "));
+    seen.add(
+      [
+        message.outputSize,
+        message.own,
+        message._hasBody,
+        Object.keys(message).indexOf("_hasBody") >= 0,
+        emitter._eventsCount,
+        emitter._maxListeners,
+        Object.keys(emitter).join(),
+        listener.own,
+        listener._eventsCount,
+        listener._maxListeners,
+        Object.keys(listener).join(),
+      ].join(" "),
+    );
   }
   return [...seen].join(" | ");
 }

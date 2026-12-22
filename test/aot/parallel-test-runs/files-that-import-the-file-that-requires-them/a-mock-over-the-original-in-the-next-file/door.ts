@@ -1,1 +1,3 @@
-export function width() { return 10; }
+export function width() {
+  return 10;
+}

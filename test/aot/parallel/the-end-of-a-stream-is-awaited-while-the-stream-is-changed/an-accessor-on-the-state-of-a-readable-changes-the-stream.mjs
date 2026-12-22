@@ -23,7 +23,9 @@ for (let turn = 0; turn < turns; turn++) {
     });
     const atOnce = asks;
     await settle();
-    lines.push("length of the state " + (takes ? "takes pipe away: " : "leaves all as it is: ") + said + " . asked " + atOnce);
+    lines.push(
+      "length of the state " + (takes ? "takes pipe away: " : "leaves all as it is: ") + said + " . asked " + atOnce,
+    );
   }
 }
 console.log(lines.join("\n"));

@@ -1,11 +1,30 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.raised = exports.renamed = exports.Zeta = exports.DELTA = exports.Gamma = exports.BETA = exports.ALPHA = exports.two = exports.uno = void 0;
+exports.raised =
+  exports.renamed =
+  exports.Zeta =
+  exports.DELTA =
+  exports.Gamma =
+  exports.BETA =
+  exports.ALPHA =
+  exports.two =
+  exports.uno =
+    void 0;
 exports.epsilon = epsilon;
 exports.raise = raise;
 var through_module_exports_cjs_1 = require("./through-module-exports.cjs");
-Object.defineProperty(exports, "uno", { enumerable: true, get: function () { return through_module_exports_cjs_1.one; } });
-Object.defineProperty(exports, "two", { enumerable: true, get: function () { return through_module_exports_cjs_1.two; } });
+Object.defineProperty(exports, "uno", {
+  enumerable: true,
+  get: function () {
+    return through_module_exports_cjs_1.one;
+  },
+});
+Object.defineProperty(exports, "two", {
+  enumerable: true,
+  get: function () {
+    return through_module_exports_cjs_1.two;
+  },
+});
 exports.ALPHA = "alpha";
 exports.BETA = 2;
 class Gamma {}

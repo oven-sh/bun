@@ -1,1 +1,2 @@
-import { flag } from "./dep.js"; export const values = () => flag;
+import { flag } from "./dep.js";
+export const values = () => flag;

@@ -40,7 +40,11 @@ async function ask(server: http.Server, paths: string[], between: (turn: number)
     client.write(`GET ${paths[turn]} HTTP/1.1\r\nHost: localhost\r\n\r\n`);
     while (!isWhole() && !client.destroyed) await new Promise<void>(resolve => (arrived = resolve));
     const end = received.indexOf("\r\n\r\n");
-    say(isWhole() ? `${turn}: client ${received.slice(9, 12)} ${JSON.stringify(received.slice(end + 4).replace(/^[0-9a-f]+\r\n|\r\n0\r\n\r\n$/g, ""))}` : `${turn}: client has no answer`);
+    say(
+      isWhole()
+        ? `${turn}: client ${received.slice(9, 12)} ${JSON.stringify(received.slice(end + 4).replace(/^[0-9a-f]+\r\n|\r\n0\r\n\r\n$/g, ""))}`
+        : `${turn}: client has no answer`,
+    );
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   client.destroy();
@@ -49,4 +53,15 @@ async function ask(server: http.Server, paths: string[], between: (turn: number)
   console.log(lines.join("\n"));
 }
 const server: http.Server = http.createServer(listenerNamed("given", () => server));
-await ask(server, ["/a", "/a2", "/b", "/b2", "/c", "/c2"], turn => void (turn === 2 && server.on("request", listenerNamed("second", () => server))));
+await ask(
+  server,
+  ["/a", "/a2", "/b", "/b2", "/c", "/c2"],
+  turn =>
+    void (
+      turn === 2 &&
+      server.on(
+        "request",
+        listenerNamed("second", () => server),
+      )
+    ),
+);

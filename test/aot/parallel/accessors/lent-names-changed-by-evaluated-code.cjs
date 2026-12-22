@@ -11,7 +11,15 @@ function lend(on, through, name) {
     },
   });
 }
-const gate = {}, post = { get tall() { return this.feet * 12; }, set tall(value) { this.feet = value / 12; } };
+const gate = {},
+  post = {
+    get tall() {
+      return this.feet * 12;
+    },
+    set tall(value) {
+      this.feet = value / 12;
+    },
+  };
 for (const name of ["tall", "feet", "wood"]) lend(gate, "post", name);
 function make(feet, wood) {
   const one = Object.create(gate);
@@ -54,6 +62,22 @@ for (const text of changes) {
 const one = make(4, "ash");
 let total = 0;
 for (let turn = 0; turn < 30; turn++) {
-  try { total += measure(one, 10, 3, turn === 20 ? new Function("one", "gate", "post", "gate.name = post.name = 'x' + Object.keys(post).length; this.evaluated = 1;") : () => {}); } catch (error) { total = -turn; }
+  try {
+    total += measure(
+      one,
+      10,
+      3,
+      turn === 20
+        ? new Function(
+            "one",
+            "gate",
+            "post",
+            "gate.name = post.name = 'x' + Object.keys(post).length; this.evaluated = 1;",
+          )
+        : () => {},
+    );
+  } catch (error) {
+    total = -turn;
+  }
 }
 console.log(String(total), gate.name, (0, eval)("typeof evaluated"));

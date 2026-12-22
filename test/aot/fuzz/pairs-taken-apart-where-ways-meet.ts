@@ -156,8 +156,7 @@ export function generate(random: Random, typed: boolean): string {
         [2, () => `{ const held = ${test()} ? ${pair(v, w)} : ${pair(w, v)}; ${v} = held[0]; ${w} = held[1]; }`],
         [
           2,
-          () =>
-            `{ let held${as("any")} = ${pair(v, w)}; if (${test()}) held = ${pair(w, v)}; [${v}, ${w}] = held; }`,
+          () => `{ let held${as("any")} = ${pair(v, w)}; if (${test()}) held = ${pair(w, v)}; [${v}, ${w}] = held; }`,
         ],
         [
           1,

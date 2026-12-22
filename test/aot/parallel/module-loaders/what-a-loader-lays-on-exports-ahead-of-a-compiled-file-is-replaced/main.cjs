@@ -8,7 +8,13 @@ Module._extensions[".js"] = function (module, filename) {
   const base = path.basename(filename);
   if (base === "filled.js") module.exports.kept = 1;
   if (base === "replaced.js") module.exports = { kept: 1 };
-  if (base === "fixed.js") Object.defineProperty(module, "exports", { value: { kept: 1 }, configurable: false, writable: false, enumerable: true });
+  if (base === "fixed.js")
+    Object.defineProperty(module, "exports", {
+      value: { kept: 1 },
+      configurable: false,
+      writable: false,
+      enumerable: true,
+    });
   if (base !== "handed.js") return original(module, filename);
   const own = new Module(filename);
   own.exports = { kept: 1 };

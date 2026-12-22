@@ -4,9 +4,16 @@ type Box = { w: number; h: number; tag: string };
 type Table = { scale: number };
 let deeds = 0;
 let calls = 0;
-function area(box: Box): number { return box.w * box.h + box.tag.length; }
-function checked(box: Box, scale: number): number { if (scale < 0) throw new RangeError("scale"); return area(box) * scale; }
-function measured(box: Box): number { return checked(box, 2) + checked(box, 3) + checked(box, 4) + checked(box, 5) + checked(box, 6) + checked(box, 7); }
+function area(box: Box): number {
+  return box.w * box.h + box.tag.length;
+}
+function checked(box: Box, scale: number): number {
+  if (scale < 0) throw new RangeError("scale");
+  return area(box) * scale;
+}
+function measured(box: Box): number {
+  return checked(box, 2) + checked(box, 3) + checked(box, 4) + checked(box, 5) + checked(box, 6) + checked(box, 7);
+}
 function run(table: Table): number {
   const boxes: Box[] = [];
   for (let i = 0; i < 8; i++) boxes.push({ w: i + 1, h: i + 2, tag: "t" });

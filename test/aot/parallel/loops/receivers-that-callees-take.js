@@ -34,7 +34,7 @@ class Tree {
   }
   add(key) {
     let parent = null;
-    for (let node = this.root; node; ) {
+    for (let node = this.root; node;) {
       parent = node;
       const order = compare(key, node.key);
       if (!order) return false;
@@ -47,11 +47,23 @@ class Tree {
     return true;
   }
 }
-const words = new Tree(), points = new Tree();
-let added = 0, found = 0, said = "";
-for (let i = 0; i < 200; i++) added += +words.add(new Word("w" + ((i * 37) % 151))) + +points.add(new Point((i * 13) % 29, (i * 7) % 11));
-for (let i = 0; i < 260; i++) found = (found * 31 + words.find(new Word("w" + i)) + points.find(new Point(i % 31, i % 13))) | 0;
-for (const odd of [undefined, null, 7, { compareTo: () => 0 }, { compareTo: other => other.text.length - 2 }, new Point(1, 2)])
+const words = new Tree(),
+  points = new Tree();
+let added = 0,
+  found = 0,
+  said = "";
+for (let i = 0; i < 200; i++)
+  added += +words.add(new Word("w" + ((i * 37) % 151))) + +points.add(new Point((i * 13) % 29, (i * 7) % 11));
+for (let i = 0; i < 260; i++)
+  found = (found * 31 + words.find(new Word("w" + i)) + points.find(new Point(i % 31, i % 13))) | 0;
+for (const odd of [
+  undefined,
+  null,
+  7,
+  { compareTo: () => 0 },
+  { compareTo: other => other.text.length - 2 },
+  new Point(1, 2),
+])
   try {
     said += words.find(odd) + " ";
   } catch (error) {

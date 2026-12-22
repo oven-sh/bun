@@ -2,25 +2,25 @@
 type Plot = { breadth: number; depth: number };
 const area = (plot: Plot) => plot.breadth * plot.depth;
 function areasOf(plots: Plot[]): string {
-    const seen: string[] = [];
-    for (let at = 0; at < plots.length; at++) {
-        try {
-            seen.push(String(area(plots[at]!)));
-        } catch (error) {
-            seen.push((error as Error).constructor.name + ": " + (error as Error).message);
-        }
+  const seen: string[] = [];
+  for (let at = 0; at < plots.length; at++) {
+    try {
+      seen.push(String(area(plots[at]!)));
+    } catch (error) {
+      seen.push((error as Error).constructor.name + ": " + (error as Error).message);
     }
-    return seen.join(" ");
+  }
+  return seen.join(" ");
 }
 const anything = (value: unknown) => value as Plot;
 const parsed = (text: string) => JSON.parse(text);
 const outside = (text: string) => (0, eval)("(" + text + ")");
 function often(what: string, plots: Plot[]): void {
-    const first = areasOf(plots);
-    const kinds = new Set<string>([first]);
-    let last = first;
-    for (let round = 1; round < 4000; round++) kinds.add(last = areasOf(plots));
-    console.log(what + ": " + first + (kinds.size > 1 ? " .. " + last + " (" + kinds.size + " answers)" : ""));
+  const first = areasOf(plots);
+  const kinds = new Set<string>([first]);
+  let last = first;
+  for (let round = 1; round < 4000; round++) kinds.add((last = areasOf(plots)));
+  console.log(what + ": " + first + (kinds.size > 1 ? " .. " + last + " (" + kinds.size + " answers)" : ""));
 }
 console.log("written: " + areasOf([{ breadth: 2, depth: 3 }]));
 
@@ -34,10 +34,14 @@ const counts = outside("{ asked: 0, get breadth() { return ++this.asked; }, dept
 often("a getter", [anything(counts)]);
 console.log("asked " + counts.asked);
 
-const throwsLater = outside("{ until: 3000, get breadth() { if (!--this.until) throw new RangeError('no breadth'); return 2; }, depth: 1 }");
+const throwsLater = outside(
+  "{ until: 3000, get breadth() { if (!--this.until) throw new RangeError('no breadth'); return 2; }, depth: 1 }",
+);
 often("a getter that throws at its call of 3000", [anything(throwsLater)]);
 
-const collects = outside("{ calls: 0, get breadth() { if (!(++this.calls % 1000)) Bun.gc(true); return [1, 2, 3].length; }, depth: 2 }");
+const collects = outside(
+  "{ calls: 0, get breadth() { if (!(++this.calls % 1000)) Bun.gc(true); return [1, 2, 3].length; }, depth: 2 }",
+);
 often("a getter that collects", [anything(collects)]);
 
 const above = outside("{}");
@@ -58,7 +62,8 @@ Object.defineProperty(turned, "breadth", outside("{ value: 4, writable: true, co
 often("and back", [anything(turned)]);
 
 const shapes: Plot[] = [];
-for (let shape = 0; shape < 12; shape++) shapes.push(anything(parsed('{"a' + shape + '":1,"breadth":' + (shape + 1) + ',"depth":2}')));
+for (let shape = 0; shape < 12; shape++)
+  shapes.push(anything(parsed('{"a' + shape + '":1,"breadth":' + (shape + 1) + ',"depth":2}')));
 often("twelve shapes in turn", shapes);
 often("and the first shape again", [anything(plain)]);
 often("two shapes in turn", [anything(plain), anything(lacks)]);

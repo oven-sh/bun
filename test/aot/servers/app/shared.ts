@@ -127,7 +127,7 @@ export function catalog(userId: number): Catalog {
       createdAt: user.createdAt,
       visits: user.visits,
     },
-    items: products.map((product) => ({
+    items: products.map(product => ({
       id: product.id,
       title: product.title,
       priceCents: product.priceCents,
@@ -183,7 +183,7 @@ export function placeOrder(shop: string, body: unknown): Receipt | null {
   const parsed = Order.safeParse(body);
   if (!parsed.success) return null;
   const { customer, items, coupon } = parsed.data;
-  const lines: Line[] = items.map((item) => ({ sku: item.sku, lineCents: item.quantity * item.unitCents }));
+  const lines: Line[] = items.map(item => ({ sku: item.sku, lineCents: item.quantity * item.unitCents }));
   const subtotalCents = lines.reduce((sum, line) => sum + line.lineCents, 0);
   const discountCents = coupon === "TENOFF" ? Math.floor(subtotalCents / 10) : 0;
   const taxCents = Math.floor(((subtotalCents - discountCents) * 8) / 100);
@@ -222,7 +222,7 @@ function isValidOrder(order: OrderBody): boolean {
 
 export function placeTypedOrder(shop: string, order: OrderBody): Receipt | null {
   if (shop.length < 1 || shop.length > 32 || !isValidOrder(order)) return null;
-  const lines: Line[] = order.items.map((item) => ({ sku: item.sku, lineCents: item.quantity * item.unitCents }));
+  const lines: Line[] = order.items.map(item => ({ sku: item.sku, lineCents: item.quantity * item.unitCents }));
   const subtotalCents = lines.reduce((sum, line) => sum + line.lineCents, 0);
   const discountCents = order.coupon === "TENOFF" ? Math.floor(subtotalCents / 10) : 0;
   const taxCents = Math.floor(((subtotalCents - discountCents) * 8) / 100);
@@ -250,12 +250,14 @@ export function parseOrder(value: unknown): OrderBody | null {
   if (!isRecord(value) || !hasOnly(value, "customer", "items", "coupon")) return null;
   const { customer, items, coupon } = value;
   if (!isRecord(customer) || !hasOnly(customer, "id", "name", "email")) return null;
-  if (typeof customer.id !== "number" || typeof customer.name !== "string" || typeof customer.email !== "string") return null;
+  if (typeof customer.id !== "number" || typeof customer.name !== "string" || typeof customer.email !== "string")
+    return null;
   if (!Array.isArray(items) || (coupon !== undefined && typeof coupon !== "string")) return null;
   const parsed: OrderBody["items"] = [];
   for (const item of items) {
     if (!isRecord(item) || !hasOnly(item, "sku", "quantity", "unitCents")) return null;
-    if (typeof item.sku !== "string" || typeof item.quantity !== "number" || typeof item.unitCents !== "number") return null;
+    if (typeof item.sku !== "string" || typeof item.quantity !== "number" || typeof item.unitCents !== "number")
+      return null;
     parsed.push({ sku: item.sku, quantity: item.quantity, unitCents: item.unitCents });
   }
   return { customer: { id: customer.id, name: customer.name, email: customer.email }, items: parsed, coupon };

@@ -1,1 +1,2 @@
-await 0; export const ready = 1;
+await 0;
+export const ready = 1;

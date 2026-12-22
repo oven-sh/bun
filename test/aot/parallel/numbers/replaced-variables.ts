@@ -1,6 +1,10 @@
 // A variable that a function reads, stores and reads again: each read gives what the variable holds then.
 function show(value: any): string {
-  return value && typeof value === "object" ? Object.keys(value).map(key => key + ":" + show(value[key])).join() : String(value);
+  return value && typeof value === "object"
+    ? Object.keys(value)
+        .map(key => key + ":" + show(value[key]))
+        .join()
+    : String(value);
 }
 
 class Step {

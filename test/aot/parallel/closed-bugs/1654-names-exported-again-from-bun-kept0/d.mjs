@@ -1,1 +1,2 @@
-import "bun"; console.log("d begins after", globalThis.ticks - globalThis.from);
+import "bun";
+console.log("d begins after", globalThis.ticks - globalThis.from);

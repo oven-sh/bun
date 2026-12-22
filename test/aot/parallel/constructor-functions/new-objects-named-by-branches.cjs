@@ -44,6 +44,14 @@ function Negated(value) {
   this.size = () => value;
 }
 for (const value of [1, 2]) {
-  for (const made of [new Passed(value), new Coalesced(value), new Read(value), new Callee(value), new Kept(value), new Negated(value)]) said.push(typeof made.size, String(made.kind));
+  for (const made of [
+    new Passed(value),
+    new Coalesced(value),
+    new Read(value),
+    new Callee(value),
+    new Kept(value),
+    new Negated(value),
+  ])
+    said.push(typeof made.size, String(made.kind));
 }
 console.log(said.join(" "));

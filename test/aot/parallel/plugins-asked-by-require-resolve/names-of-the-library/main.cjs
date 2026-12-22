@@ -1,9 +1,12 @@
 Bun.plugin({
   name: "swap",
   setup(build) {
-    build.onResolve({ filter: /^(fs|os)$/ }, (args) => ({ path: args.path, namespace: "swapped" }));
-    build.onResolve({ filter: /^(fs|os)$/, namespace: "node" }, (args) => ({ path: args.path, namespace: "swapped" }));
-    build.onLoad({ filter: /.*/, namespace: "swapped" }, (args) => ({ contents: "module.exports = " + JSON.stringify("plugin " + args.path), loader: "js" }));
+    build.onResolve({ filter: /^(fs|os)$/ }, args => ({ path: args.path, namespace: "swapped" }));
+    build.onResolve({ filter: /^(fs|os)$/, namespace: "node" }, args => ({ path: args.path, namespace: "swapped" }));
+    build.onLoad({ filter: /.*/, namespace: "swapped" }, args => ({
+      contents: "module.exports = " + JSON.stringify("plugin " + args.path),
+      loader: "js",
+    }));
   },
 });
 const pick = process.argv.length > 5 ? "os" : "fs";

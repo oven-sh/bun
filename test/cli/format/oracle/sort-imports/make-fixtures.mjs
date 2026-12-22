@@ -34,10 +34,12 @@ for (const file of positional) {
     for (const [options, group] of Map.groupBy(plain, it => JSON.stringify(it.options))) {
       const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "plain-"));
       fs.writeFileSync(path.join(temporary, ".oxfmtrc.json"), options);
-      for (const [index, it] of group.entries()) fs.writeFileSync(path.join(temporary, `${index}-${it.filename}`), it.input);
+      for (const [index, it] of group.entries())
+        fs.writeFileSync(path.join(temporary, `${index}-${it.filename}`), it.input);
       spawnSync(bin, [...args, "--log-level=silent", "."], { cwd: temporary });
       for (const [index, it] of group.entries()) {
-        if (fs.readFileSync(path.join(temporary, `${index}-${it.filename}`), "utf8") !== it.output) differs.add(it.name);
+        if (fs.readFileSync(path.join(temporary, `${index}-${it.filename}`), "utf8") !== it.output)
+          differs.add(it.name);
       }
       fs.rmSync(temporary, { recursive: true });
     }
@@ -46,10 +48,20 @@ for (const file of positional) {
   const isSampled = cases.every(it => it.name.startsWith("fuzz/"));
   const step = isSampled ? Math.max(1, Math.floor(cases.length / Number(named.sample ?? 150))) : 1;
   for (const [index, it] of cases.entries()) {
-    if (index % step !== 0 || UNSUPPORTED.some(pattern => pattern.test(it.name)) || /\bassert\s*\{/.test(it.input) || REFUSED.test(it.input)) continue;
+    if (
+      index % step !== 0 ||
+      UNSUPPORTED.some(pattern => pattern.test(it.name)) ||
+      /\bassert\s*\{/.test(it.input) ||
+      REFUSED.test(it.input)
+    )
+      continue;
     const { parser, flavor, ...options } = it.options;
     // `bun fmt` refuses the syntax of TypeScript in a JavaScript file, as Prettier does, unless such a parser is asked for.
-    if (/\.[cm]?jsx?$/.test(it.filename) && ["typescript", "babel-ts", "flow", "babel-flow"].includes(parser) && /^tests\/(Angular|Typescript)/.test(it.name)) {
+    if (
+      /\.[cm]?jsx?$/.test(it.filename) &&
+      ["typescript", "babel-ts", "flow", "babel-flow"].includes(parser) &&
+      /^tests\/(Angular|Typescript)/.test(it.name)
+    ) {
       options.overrides = [{ files: "*.js", options: { parser } }];
     }
     const name = isSampled ? `${path.basename(file, ".json")}/${it.name.slice(5)}` : it.name;

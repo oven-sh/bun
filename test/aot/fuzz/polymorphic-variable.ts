@@ -30,7 +30,16 @@ function handed(read: () => any, name: string): unknown {
 }
 `;
 
-const called = [`function (this: any) { return this; }.bind({ a: 1 })`, `() => 1`, `function named() { return [1, 2]; }`, `class Made { a = 1; }`, `async () => 3`, `new Proxy({ 1: "p" }, {})`, `Math.max.bind(null, 5)`, `function* () { yield 1; }`];
+const called = [
+  `function (this: any) { return this; }.bind({ a: 1 })`,
+  `() => 1`,
+  `function named() { return [1, 2]; }`,
+  `class Made { a = 1; }`,
+  `async () => 3`,
+  `new Proxy({ 1: "p" }, {})`,
+  `Math.max.bind(null, 5)`,
+  `function* () { yield 1; }`,
+];
 const records = [`Object.groupBy([1, 2], () => "k")`, `Object.create(null)`, `Object.fromEntries([["1", 5], ["length", 2]])`, `JSON.parse('{"1": 7, "size": 2, "a": 3}')`, `{ 0: "zero", 1: "one", length: 2 }`, `{ __proto__: null, 1: 4 }`, `(function (..._: number[]) { return arguments; })(1, 2, 3)`, `Object.assign(Object.create(null), { 1: { a: 3 } })`, `{ a: seed }`, `Object.create({ 1: "above", a: "above" })`]; // prettier-ignore
 const fast = [`new Array(2).fill(fresh)`, `[1, 2, seed]`, `[0.5, 1.5, seed]`, `["a", "b"]`, `[fresh, fresh]`, `[]`, `new Array(3)`, `new Uint8Array([1, 2, 3])`, `new Float64Array([0.5, seed])`, `new Map<number, unknown>([[1, fresh]])`, `new Set([1, seed])`, `/a(b)/g`, `Promise.resolve(1)`, `"text"`, `new String("boxed")`, `new Date(0)`, `null`, `undefined`, `seed`, `seed + 0.5`]; // prettier-ignore
 
@@ -78,13 +87,28 @@ const uses = [
 
 function oneCase(random: Random, k: number): string {
   const things = [random.pick(called), random.pick(records), random.pick(fast)];
-  for (let more = random.below(3); more > 0; more--) things.push(random.pick(random.pick([called, records, fast, fast])));
+  for (let more = random.below(3); more > 0; more--)
+    things.push(random.pick(random.pick([called, records, fast, fast])));
   // The value with the fast representation usually comes first: it is the one in use while the others only appear in
   // the source.
-  const order = random.chance(0.6) ? [things[2], ...things.filter((_, index) => index !== 2)] : things.map((_, index) => things[(index + random.below(things.length)) % things.length]);
+  const order = random.chance(0.6)
+    ? [things[2], ...things.filter((_, index) => index !== 2)]
+    : things.map((_, index) => things[(index + random.below(things.length)) % things.length]);
   const name = random.pick(["module", "shared", "field", "static", "element"] as const);
-  const V = { module: `made${k}`, shared: `made${k}`, field: `box${k}.v`, static: `Box${k}.v`, element: `slots${k}[0]` }[name];
-  const declared = { module: `let made${k}: any;`, shared: ``, field: `const box${k}: { v: any } = { v: undefined };`, static: `class Box${k} {\n  static v: any;\n}`, element: `const slots${k}: any[] = [undefined];` }[name];
+  const V = {
+    module: `made${k}`,
+    shared: `made${k}`,
+    field: `box${k}.v`,
+    static: `Box${k}.v`,
+    element: `slots${k}[0]`,
+  }[name];
+  const declared = {
+    module: `let made${k}: any;`,
+    shared: ``,
+    field: `const box${k}: { v: any } = { v: undefined };`,
+    static: `class Box${k} {\n  static v: any;\n}`,
+    element: `const slots${k}: any[] = [undefined];`,
+  }[name];
   const mine = Array.from({ length: random.between(1, 4) }, () => random.pick(uses));
   const where = random.pick(["there", "closure", "given", "method", "generator"] as const);
   const asked = (use: string) => {
@@ -105,8 +129,14 @@ function oneCase(random: Random, k: number): string {
   const ask = `[${mine.map(asked).join(", ")}].join(" | ")`;
   const turns = random.pick([1, 3, 300, 4000]);
   const onlyTheFirst = random.chance(0.5);
-  const roads = order.map((thing, index) => `function road${k}_${index}(seed: number, index: number): string {\n  const fresh: any = { a: seed };\n  ${V} = ${thing};\n  return ${onlyTheFirst && index ? `"stored"` : ask};\n}`);
-  const runs = order.map((_, index) => `{\n  let answer = "";\n  for (let turn = 0; turn < ${index ? 3 : turns}; turn++) answer = road${k}_${index}(turn, turn & 1);\n  console.log("${k} ${index} " + answer);\n}`);
+  const roads = order.map(
+    (thing, index) =>
+      `function road${k}_${index}(seed: number, index: number): string {\n  const fresh: any = { a: seed };\n  ${V} = ${thing};\n  return ${onlyTheFirst && index ? `"stored"` : ask};\n}`,
+  );
+  const runs = order.map(
+    (_, index) =>
+      `{\n  let answer = "";\n  for (let turn = 0; turn < ${index ? 3 : turns}; turn++) answer = road${k}_${index}(turn, turn & 1);\n  console.log("${k} ${index} " + answer);\n}`,
+  );
   const body = [...roads, ...runs].join("\n");
   return name === "shared" ? `(() => {\nlet made${k}: any;\n${body}\n})();` : `${declared}\n${body}`;
 }

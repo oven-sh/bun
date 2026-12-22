@@ -2,13 +2,25 @@
 const outside: any = globalThis;
 const numberOf = (value: number): number => Number(outside.missing ?? value);
 function fill(turns: number) {
-  const base = { label() { return "base"; } };
-  const shelf: any = { __proto__: base, bins: [[1, 2, 3], [4, 5, 6]], width: 7 };
+  const base = {
+    label() {
+      return "base";
+    },
+  };
+  const shelf: any = {
+    __proto__: base,
+    bins: [
+      [1, 2, 3],
+      [4, 5, 6],
+    ],
+    width: 7,
+  };
   let total = 0;
   for (let round = 0; round < turns; round++) {
     const width = shelf.width;
     for (let i = 0; i < width; i++) {
-      const first = shelf.bins[0], second = shelf.bins[1];
+      const first = shelf.bins[0],
+        second = shelf.bins[1];
       first[i] = i + round;
       total += second[i % second.length];
     }

@@ -1,7 +1,8 @@
 // lodash's isEqual and cloneDeep ask every object for its own symbols. Fields have none, extra properties may.
 const a = Symbol("a");
 const b = Symbol.for("b");
-const show = object => Object.getOwnPropertySymbols(object).map(String).join() + "|" + Reflect.ownKeys(object).map(String).join();
+const show = object =>
+  Object.getOwnPropertySymbols(object).map(String).join() + "|" + Reflect.ownKeys(object).map(String).join();
 class Plain {
   first = 1;
   second = "two";
@@ -15,7 +16,14 @@ class Below extends WithSymbol {
 }
 const computed = { x: 1, [a]: 2, [b]: 3 };
 const later = { x: 1 };
-console.log(show(new Plain()), show(new WithSymbol()), show(new Below()), show(computed), show({}), show({ x: 1, y: { z: 2 } }));
+console.log(
+  show(new Plain()),
+  show(new WithSymbol()),
+  show(new Below()),
+  show(computed),
+  show({}),
+  show({ x: 1, y: { z: 2 } }),
+);
 console.log(show(later));
 later[a] = 1;
 console.log(show(later));
@@ -33,10 +41,43 @@ console.log(show(numbered));
 const hidden = { x: 1 };
 Object.defineProperty(hidden, b, { value: 1, enumerable: false });
 Object.defineProperty(hidden, a, { get: () => 1, configurable: true });
-console.log(show(hidden), Object.getOwnPropertySymbols(hidden).filter(symbol => Object.prototype.propertyIsEnumerable.call(hidden, symbol)).length);
-for (const close of [Object.freeze, Object.seal, Object.preventExtensions]) console.log(show(close({ x: 1 })), show(close({ x: 1, [a]: 1 })), show(close(Object.assign(new Plain(), { [b]: 1 }))));
-console.log(show(Object.create({ [a]: 1 })), show(Object.create(null, { [b]: { value: 1 } })), show(Object.setPrototypeOf({ x: 1 }, { [a]: 1 })), show(JSON.parse('{"x":1}')), show(Object.fromEntries([["x", 1], [a, 2]])));
-console.log(show([1]), show(() => 1), show(class { static [a] = 1; }), show(new Map()), show(/x/), show(new Proxy({ [a]: 1 }, {})), show(Object("text")), show(Symbol.prototype).split("|")[0]);
+console.log(
+  show(hidden),
+  Object.getOwnPropertySymbols(hidden).filter(symbol => Object.prototype.propertyIsEnumerable.call(hidden, symbol))
+    .length,
+);
+for (const close of [Object.freeze, Object.seal, Object.preventExtensions])
+  console.log(
+    show(close({ x: 1 })),
+    show(close({ x: 1, [a]: 1 })),
+    show(close(Object.assign(new Plain(), { [b]: 1 }))),
+  );
+console.log(
+  show(Object.create({ [a]: 1 })),
+  show(Object.create(null, { [b]: { value: 1 } })),
+  show(Object.setPrototypeOf({ x: 1 }, { [a]: 1 })),
+  show(JSON.parse('{"x":1}')),
+  show(
+    Object.fromEntries([
+      ["x", 1],
+      [a, 2],
+    ]),
+  ),
+);
+console.log(
+  show([1]),
+  show(() => 1),
+  show(
+    class {
+      static [a] = 1;
+    },
+  ),
+  show(new Map()),
+  show(/x/),
+  show(new Proxy({ [a]: 1 }, {})),
+  show(Object("text")),
+  show(Symbol.prototype).split("|")[0],
+);
 class Private {
   #hidden = 1;
   get value() {
@@ -47,7 +88,11 @@ console.log(show(new Private()), new Private().value);
 // The list is the caller's own.
 const list = Object.getOwnPropertySymbols(new Plain());
 list.push(1);
-console.log(list.length, Object.getOwnPropertySymbols(new Plain()).length, Object.getOwnPropertySymbols(computed) === Object.getOwnPropertySymbols(computed));
+console.log(
+  list.length,
+  Object.getOwnPropertySymbols(new Plain()).length,
+  Object.getOwnPropertySymbols(computed) === Object.getOwnPropertySymbols(computed),
+);
 const changed = Object.getOwnPropertySymbols(later);
 changed.length = 0;
 changed[3] = b;

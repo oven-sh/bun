@@ -27,7 +27,9 @@ class Third extends First {
   a = this.#own;
   b = (() => this)();
   static made = () => this;
-  static { this.kept = this; }
+  static {
+    this.kept = this;
+  }
   constructor(text) {
     try {
       super("1");
@@ -50,7 +52,19 @@ for (const text of ["1", "super()", "var x = () => super(); x()"]) {
 const third = new Third("this.plain = 9");
 console.log(third.a() === third, third.b === third, third.plain, Third.made() === Third, Third.kept === Third);
 const proxies = [];
-class Shown { constructor() { return new Proxy({}, { defineProperty(target, key, descriptor) { proxies.push(String(key)); return Reflect.defineProperty(target, key, descriptor); } }); } }
+class Shown {
+  constructor() {
+    return new Proxy(
+      {},
+      {
+        defineProperty(target, key, descriptor) {
+          proxies.push(String(key));
+          return Reflect.defineProperty(target, key, descriptor);
+        },
+      },
+    );
+  }
+}
 class Fourth extends Shown {
   #secret = 3;
   plain;

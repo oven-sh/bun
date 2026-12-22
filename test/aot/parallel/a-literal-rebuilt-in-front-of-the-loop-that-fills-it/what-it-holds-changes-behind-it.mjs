@@ -1,5 +1,10 @@
 // A loop fills a literal that holds a value which changes, or is taken out of the literal, between the literal and the loop or inside the loop.
-const show = value => Array.isArray(value) ? "[" + value.map(show).join(" ") + "]" : value && typeof value === "object" ? JSON.stringify(value) : String(value);
+const show = value =>
+  Array.isArray(value)
+    ? "[" + value.map(show).join(" ") + "]"
+    : value && typeof value === "object"
+      ? JSON.stringify(value)
+      : String(value);
 const functions = {
   reassigned(xs, turns) {
     const all = [];
@@ -25,7 +30,9 @@ const functions = {
   captured(xs, turns) {
     const all = [];
     let held;
-    const change = () => { held = "changed"; };
+    const change = () => {
+      held = "changed";
+    };
     for (const x of xs) {
       held = x;
       const row = [held];
@@ -105,7 +112,7 @@ const functions = {
     for (const x of xs) {
       const row = [x];
       for (let k = 0; k < turns; k++) {
-        if (k === 1) row.pop(), row.pop();
+        if (k === 1) (row.pop(), row.pop());
         row.push("p" + k);
       }
       all.push(row);
@@ -162,6 +169,16 @@ const functions = {
   },
 };
 for (const name of Object.keys(functions)) {
-  for (const xs of [[1, 2, 3], [0.5, NaN], ["a", "b"], [null, 1, "c"]]) console.log(name, show(functions[name](xs, 3)), show(functions[name](xs, Number(globalThis.missing ?? 0))));
+  for (const xs of [
+    [1, 2, 3],
+    [0.5, NaN],
+    ["a", "b"],
+    [null, 1, "c"],
+  ])
+    console.log(name, show(functions[name](xs, 3)), show(functions[name](xs, Number(globalThis.missing ?? 0))));
 }
-console.log(show(functions.reassigned([1, 2], 3)), show(functions.storedByTheLoop([1.5], 2)), show(functions.objectPushed([1, 2, 3], 3)));
+console.log(
+  show(functions.reassigned([1, 2], 3)),
+  show(functions.storedByTheLoop([1.5], 2)),
+  show(functions.objectPushed([1, 2, 3], 3)),
+);

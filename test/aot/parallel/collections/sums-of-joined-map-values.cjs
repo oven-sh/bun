@@ -18,5 +18,12 @@ function stepped(m, list) {
 const list = Array.from({ length: 90 }, (_, k) => (k * 7) % 11);
 const show = m => [...m].map(([k, v]) => k + "=" + (Object.is(v, -0) ? "-0" : v)).join(" ");
 console.log(show(counted(new Map(), list)), show(stepped(new Map(), list)));
-const mixed = new Map([[0, 0.5], [1, -0], [2, NaN], [3, 1e300], [4, undefined], [5, -1]]);
+const mixed = new Map([
+  [0, 0.5],
+  [1, -0],
+  [2, NaN],
+  [3, 1e300],
+  [4, undefined],
+  [5, -1],
+]);
 console.log(show(counted(mixed, list)), show(stepped(mixed, list)));

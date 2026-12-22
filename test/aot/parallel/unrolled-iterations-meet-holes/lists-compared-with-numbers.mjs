@@ -2,7 +2,11 @@
 let seen = 0;
 const keep = [];
 function show(value) {
-  return Object.is(value, -0) ? "-0" : typeof value === "object" && value !== null ? "[" + (Array.isArray(value) ? value : Object.entries(value)).map(show).join() + "]" : String(value);
+  return Object.is(value, -0)
+    ? "-0"
+    : typeof value === "object" && value !== null
+      ? "[" + (Array.isArray(value) ? value : Object.entries(value)).map(show).join() + "]"
+      : String(value);
 }
 function isWanted(value, at) {
   return value !== undefined && at > 1;
@@ -20,6 +24,6 @@ function find0(c, count) {
 try {
   for (let round = 0; round < 3; round++) console.log(show(find0([[2], [3, 0, 0], []], 4)));
 } catch (error) {
-  console.log("threw", (error).name);
+  console.log("threw", error.name);
 }
 console.log(seen, show(keep));

@@ -3,7 +3,10 @@ function drain(steps: Iterator<unknown>, most: number): string {
   const said: string[] = [];
   for (let taken = 0; taken < most; taken++) {
     const step = steps.next();
-    if (step.done) { said.push("done"); break; }
+    if (step.done) {
+      said.push("done");
+      break;
+    }
     said.push(JSON.stringify(step.value));
   }
   return said.join(" ");
@@ -14,14 +17,30 @@ function walk(things: Iterable<unknown>): string {
   return said.join(" ");
 }
 const set = new Set<unknown>([1, "two", 3.5, null]);
-const map = new Map<unknown, unknown>([[1, "one"], ["two", 2], [3.5, undefined]]);
+const map = new Map<unknown, unknown>([
+  [1, "one"],
+  ["two", 2],
+  [3.5, undefined],
+]);
 const list = [1, , "three", 4.5];
 const bytes = new Uint8Array([7, 8, 9]);
 const said = [
-  walk(set.values()), walk(set.keys()), walk(set.entries()), walk(set[Symbol.iterator]()),
-  walk(map.values()), walk(map.keys()), walk(map.entries()), walk(map[Symbol.iterator]()),
-  walk(list.values()), walk(list.keys()), walk(list.entries()), walk(bytes.values()), walk(bytes.entries()),
-  drain(set.values(), 2), drain(map.entries(), 9), drain(list.keys(), 9),
+  walk(set.values()),
+  walk(set.keys()),
+  walk(set.entries()),
+  walk(set[Symbol.iterator]()),
+  walk(map.values()),
+  walk(map.keys()),
+  walk(map.entries()),
+  walk(map[Symbol.iterator]()),
+  walk(list.values()),
+  walk(list.keys()),
+  walk(list.entries()),
+  walk(bytes.values()),
+  walk(bytes.entries()),
+  drain(set.values(), 2),
+  drain(map.entries(), 9),
+  drain(list.keys(), 9),
 ];
 const half = set.values();
 said.push(drain(half, 1));

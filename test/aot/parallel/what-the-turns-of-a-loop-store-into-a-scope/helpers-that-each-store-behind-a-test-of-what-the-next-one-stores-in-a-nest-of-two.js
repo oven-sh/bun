@@ -7,14 +7,30 @@ function run(turns) {
   let v5 = 0;
   let v6 = 0;
   let v7 = 0;
-  const h0 = () => { v0 = v0 + 1; };
-  const h1 = () => { v1 = v1 + 1; };
-  const h2 = () => { v2 = v2 + 1; };
-  const h3 = () => { v3 = v3 + 1; };
-  const h4 = () => { v4 = v4 + 1; };
-  const h5 = () => { v5 = v5 + 1; };
-  const h6 = () => { v6 = v6 + 1; };
-  const h7 = () => { v7 = v7 + 1; };
+  const h0 = () => {
+    v0 = v0 + 1;
+  };
+  const h1 = () => {
+    v1 = v1 + 1;
+  };
+  const h2 = () => {
+    v2 = v2 + 1;
+  };
+  const h3 = () => {
+    v3 = v3 + 1;
+  };
+  const h4 = () => {
+    v4 = v4 + 1;
+  };
+  const h5 = () => {
+    v5 = v5 + 1;
+  };
+  const h6 = () => {
+    v6 = v6 + 1;
+  };
+  const h7 = () => {
+    v7 = v7 + 1;
+  };
   let n = 0;
   while (n !== turns) {
     let m = 0;

@@ -46,7 +46,10 @@ export function program(seed: number): { file: string; text: string; files: Reco
   const shareThatAwait = graph.choice([0.2, 0.5, 0.8]);
   const shareThatThrow = graph.choice([0, 0, 0.08, 0.2]);
 
-  const files: Record<string, string> = { "log.js": log, "top.js": 'import { say } from "./log.js";\nimport "./m0.js";\nsay("top runs");\n' };
+  const files: Record<string, string> = {
+    "log.js": log,
+    "top.js": 'import { say } from "./log.js";\nimport "./m0.js";\nsay("top runs");\n',
+  };
   for (let i = 0; i < count; i++) {
     const awaits = graph.next() < shareThatAwait ? graph.choice([0, 1, 1, 2, 3]) : undefined;
     const throws = graph.next() < shareThatThrow ? graph.choice(["first", "last", "last"]) : undefined;

@@ -44,7 +44,8 @@ for (const [name, make] of Object.entries(makers)) {
     say(`${name} as made`, list);
     console.log(close(list) === list);
     say(`${name} after ${how}`, list);
-    for (let i = 0; i < 3; i++) if (Object.isFrozen(list) !== (how === "freeze" || !list.length)) say(`${name} again`, list);
+    for (let i = 0; i < 3; i++)
+      if (Object.isFrozen(list) !== (how === "freeze" || !list.length)) say(`${name} again`, list);
     attempt("store", () => (list[0] = 9));
     attempt("add", () => list.push(9));
     attempt("length", () => (list.length = 0));

@@ -4,7 +4,9 @@
 // Build prints: 3 x warn: TS100098: This reads "set.txt", but the executable has no file at that path. Embed it with --asset set.txt
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-const rejects = async () => { throw new Error("rejected"); };
+const rejects = async () => {
+  throw new Error("rejected");
+};
 let rejected = join(import.meta.dirname, "kept.txt");
 try {
   await rejects();

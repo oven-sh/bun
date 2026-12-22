@@ -17,7 +17,15 @@ function makeList(size, level, root, tail, owner) {
 function describe(object) {
   var names = [];
   for (var name in object) if (Object.prototype.hasOwnProperty.call(object, name)) names.push(name);
-  return Object.keys(object).join() + " | " + names.join() + " | " + JSON.stringify(object) + " | " + (object instanceof List);
+  return (
+    Object.keys(object).join() +
+    " | " +
+    names.join() +
+    " | " +
+    JSON.stringify(object) +
+    " | " +
+    (object instanceof List)
+  );
 }
 
 var lists = [];

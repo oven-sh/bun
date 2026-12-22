@@ -22,7 +22,7 @@ app.get("/json", async () => catalog(42));
 app.get<{
   Params: { userId: string; postId: string };
   Querystring: { page?: string; limit?: string; sort?: string };
-}>("/users/:userId/posts/:postId", async (request) => {
+}>("/users/:userId/posts/:postId", async request => {
   const { page, limit, sort } = request.query;
   return postPage(request.params.userId, request.params.postId, page, limit, sort);
 });
@@ -47,7 +47,7 @@ app.post<{ Params: { shop: string } }>("/shops/:shop/checked-orders", async (req
   return reply.code(400).send(invalidOrder);
 });
 
-app.get<{ Params: { id: string } }>("/async/:id", async (request) => summarize(Number(request.params.id)));
+app.get<{ Params: { id: string } }>("/async/:id", async request => summarize(Number(request.params.id)));
 
 app.get("/stream", (request, reply) => {
   reply.type("text/csv").send(Readable.from(exportProducts()));

@@ -3,10 +3,14 @@ const http = require("node:http");
 const util = require("node:util");
 const log = [];
 process.noDeprecation = true;
-http.ServerResponse.prototype.hasHeader = util.deprecate(function (name) {
-  log.push(`hasHeader ${name}`);
-  return http.OutgoingMessage.prototype.hasHeader.call(this, name);
-}, "made up", "MADE_UP");
+http.ServerResponse.prototype.hasHeader = util.deprecate(
+  function (name) {
+    log.push(`hasHeader ${name}`);
+    return http.OutgoingMessage.prototype.hasHeader.call(this, name);
+  },
+  "made up",
+  "MADE_UP",
+);
 const server = http.createServer((req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain" });
   res.end("x");

@@ -1,7 +1,16 @@
 const box = { count: 1 };
-const noisy = { [Symbol.iterator]() { box.count = box.count + 1; return [][Symbol.iterator](); } };
-function makeMap(entries?: Iterable<[unknown, unknown]>) { return new Map(entries); }
-function makeSet(values?: Iterable<unknown>) { return new Set(values); }
+const noisy = {
+  [Symbol.iterator]() {
+    box.count = box.count + 1;
+    return [][Symbol.iterator]();
+  },
+};
+function makeMap(entries?: Iterable<[unknown, unknown]>) {
+  return new Map(entries);
+}
+function makeSet(values?: Iterable<unknown>) {
+  return new Set(values);
+}
 function run(entries: any) {
   const before = box.count;
   const map = makeMap(entries);

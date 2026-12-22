@@ -2,4 +2,6 @@
 import { test, vi } from "bun:test";
 import { rate, fee } from "./tax";
 vi.mock("./tax", async () => ({ ...(await import("./tax")), rate: "mock rate" }));
-test("a", () => { console.log("a", rate, fee); });
+test("a", () => {
+  console.log("a", rate, fee);
+});

@@ -27,7 +27,9 @@ const listeners = (name, ...streams) =>
   say(
     name,
     "is heard by",
-    streams.map(stream => ["error", "end", "finish", "close"].map(event => stream.listenerCount(event)).join(" ")).join(" | "),
+    streams
+      .map(stream => ["error", "end", "finish", "close"].map(event => stream.listenerCount(event)).join(" "))
+      .join(" | "),
   );
 
 (async () => {
@@ -87,7 +89,10 @@ const listeners = (name, ...streams) =>
   await turns(6);
 
   const controller = new AbortController();
-  promised(new Readable({ read() {} }), sink("aborted"), { signal: controller.signal }).then(ended("aborted"), ended("aborted"));
+  promised(new Readable({ read() {} }), sink("aborted"), { signal: controller.signal }).then(
+    ended("aborted"),
+    ended("aborted"),
+  );
   await turns(2);
   controller.abort();
   await turns(6);

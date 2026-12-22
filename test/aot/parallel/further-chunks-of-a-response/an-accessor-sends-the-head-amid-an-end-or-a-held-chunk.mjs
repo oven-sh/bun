@@ -1,6 +1,7 @@
 // An accessor of the program on a name that end() or write() reads sends the head by flushHeaders(): amid end(), amid the write() that would keep its chunk, and amid a second write() behind a chunk that is kept.
 import http from "node:http";
-let name = "", way = "";
+let name = "",
+  way = "";
 const log = [];
 const server = http.createServer((req, res) => {
   if (way !== "end") res.setHeader("Content-Length", "2");
@@ -29,7 +30,14 @@ const server = http.createServer((req, res) => {
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = "http://127.0.0.1:" + server.address().port;
-for ([way, name] of [["end", "statusCode"], ["end", "_hasBody"], ["end", "_trailer"], ["first", "getHeader"], ["first", "strictContentLength"], ["second", "_hasBody"]]) {
+for ([way, name] of [
+  ["end", "statusCode"],
+  ["end", "_hasBody"],
+  ["end", "_trailer"],
+  ["first", "getHeader"],
+  ["first", "strictContentLength"],
+  ["second", "_hasBody"],
+]) {
   try {
     log.push(`${way} ${name} ${await (await fetch(url)).text()}`);
   } catch {

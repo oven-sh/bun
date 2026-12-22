@@ -17,7 +17,10 @@ export async function apiIssueList(request: BunRequest<"/api/projects/:project/i
   const project = await findProject(request.params.project);
   if (!project) return problem(404, "no such project");
   const filters = parseFilters(searchParams(request), 50, 100);
-  const [issues, counts] = await Promise.all([listIssues(project.id, filters), countByState(project.id, filters.label)]);
+  const [issues, counts] = await Promise.all([
+    listIssues(project.id, filters),
+    countByState(project.id, filters.label),
+  ]);
   return json({ project, filters, total: counts[filters.state], issues });
 }
 
@@ -33,7 +36,9 @@ export async function apiIssue(request: BunRequest<"/api/projects/:project/issue
 
   const [labels, comments] = await Promise.all([labelsOf(issue.id), commentsOf(issue.id)]);
   issue.labels = labels;
-  return json({ project, issue, participants: participantsOf(comments), comments: buildThread(comments) }, 200, { ETag: etag });
+  return json({ project, issue, participants: participantsOf(comments), comments: buildThread(comments) }, 200, {
+    ETag: etag,
+  });
 }
 
 export async function apiProjects(): Promise<Response> {
@@ -46,7 +51,12 @@ export async function apiSearch(request: Request): Promise<Response> {
   if (text === "") return problem(400, "q is missing");
   const page = wholeNumber(params.get("page"), 1, 1, 1000);
   const [hits, total] = await Promise.all([searchIssues(text, 20, (page - 1) * 20), countHits(text)]);
-  return json({ query: text, page, total, hits: hits.map(({ body, ...hit }) => ({ ...hit, summary: summary(body, 30) })) });
+  return json({
+    query: text,
+    page,
+    total,
+    hits: hits.map(({ body, ...hit }) => ({ ...hit, summary: summary(body, 30) })),
+  });
 }
 
 export async function apiUser(request: BunRequest<"/api/users/:login">): Promise<Response> {
@@ -75,7 +85,11 @@ async function bodyOf(request: Request): Promise<string> {
 }
 
 export async function apiCreateIssue(request: BunRequest<"/api/projects/:project/issues">): Promise<Response> {
-  const [session, project, input] = await Promise.all([findBearerSession(request), findProject(request.params.project), bodyOf(request)]);
+  const [session, project, input] = await Promise.all([
+    findBearerSession(request),
+    findProject(request.params.project),
+    bodyOf(request),
+  ]);
   if (!session) return problem(401, "not signed in");
   if (!project) return problem(404, "no such project");
   const checked = parseNewIssue(input);
@@ -112,14 +126,22 @@ export async function apiUpdateIssue(request: BunRequest<"/api/projects/:project
     project,
     issue,
     session,
-    { title: change.title ?? issue.title, body: change.body ?? issue.body, priority: change.priority ?? issue.priority, labels, assigneeId },
+    {
+      title: change.title ?? issue.title,
+      body: change.body ?? issue.body,
+      priority: change.priority ?? issue.priority,
+      labels,
+      assigneeId,
+    },
     change.state ?? issue.state,
     null,
   );
   return json({ number: issue.number, url: `/api/projects/${project.slug}/issues/${issue.number}` });
 }
 
-export async function apiCreateComment(request: BunRequest<"/api/projects/:project/issues/:number/comments">): Promise<Response> {
+export async function apiCreateComment(
+  request: BunRequest<"/api/projects/:project/issues/:number/comments">,
+): Promise<Response> {
   const number = positiveInteger(request.params.number);
   const [session, found, input] = await Promise.all([
     findBearerSession(request),
@@ -133,5 +155,14 @@ export async function apiCreateComment(request: BunRequest<"/api/projects/:proje
   const parentId = checked.value.parentId ?? null;
   if (parentId !== null && !(await commentBelongsTo(parentId, found.issue.id))) return refusal(["parentId"], false);
   const comment = await insertComment(found.issue, session, checked.value.body, parentId, null);
-  return json({ id: comment.id, parentId, author: { login: session.user.login, name: session.user.name }, body: checked.value.body, createdAt: comment.createdAt }, 201);
+  return json(
+    {
+      id: comment.id,
+      parentId,
+      author: { login: session.user.login, name: session.user.name },
+      body: checked.value.body,
+      createdAt: comment.createdAt,
+    },
+    201,
+  );
 }

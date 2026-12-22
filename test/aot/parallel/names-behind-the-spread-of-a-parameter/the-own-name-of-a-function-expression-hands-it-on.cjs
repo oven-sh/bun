@@ -3,15 +3,33 @@ const turns = +process.argv[2] || 30;
 const show = o => JSON.stringify(o) + "|" + Object.keys(o).join() + "|" + Reflect.ownKeys(o).map(String).join();
 const out = [];
 let keep;
-const step = function own(state, i) { keep = own; return { ...state, busy: i > 1, more: i }; };
-const dress = function self(props) { keep2 = self; return { kind: "plain", size: 1, ...props }; };
+const step = function own(state, i) {
+  keep = own;
+  return { ...state, busy: i > 1, more: i };
+};
+const dress = function self(props) {
+  keep2 = self;
+  return { kind: "plain", size: 1, ...props };
+};
 var keep2;
 const door = [
   { id: 1, open: false, text: "x", count: 9 },
   { zeta: 1, id: 2 },
   { more: 5, busy: 6, id: 2 },
-  Object.create({ inherited: 1 }, { count: { value: 9, enumerable: true }, hidden: { value: 1, enumerable: false }, text: { value: "c", enumerable: true } }),
-  { get count() { return 7; }, text: "g" },
+  Object.create(
+    { inherited: 1 },
+    {
+      count: { value: 9, enumerable: true },
+      hidden: { value: 1, enumerable: false },
+      text: { value: "c", enumerable: true },
+    },
+  ),
+  {
+    get count() {
+      return 7;
+    },
+    text: "g",
+  },
   new Proxy({ id: 5, text: "p" }, {}),
   null,
   undefined,

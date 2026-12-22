@@ -1,1 +1,1 @@
-export const p = () => 'real';
+export const p = () => "real";

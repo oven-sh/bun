@@ -6,7 +6,14 @@ const held = {
       while (n-- > 0) t += a;
       return t;
     }
-    return add(b) + [1, 2].map(x => { for (const y of [x]) return y + b; }).join();
+    return (
+      add(b) +
+      [1, 2]
+        .map(x => {
+          for (const y of [x]) return y + b;
+        })
+        .join()
+    );
   },
 };
 module.exports = held;

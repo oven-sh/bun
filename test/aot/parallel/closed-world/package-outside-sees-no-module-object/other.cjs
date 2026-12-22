@@ -1,1 +1,3 @@
-exports.hidden = function hidden() { return "hidden of other"; };
+exports.hidden = function hidden() {
+  return "hidden of other";
+};

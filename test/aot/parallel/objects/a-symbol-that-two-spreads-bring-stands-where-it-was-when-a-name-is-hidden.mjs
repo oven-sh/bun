@@ -11,7 +11,10 @@ function symbolAtEnd(count, prefix) {
 }
 function show(total, front) {
   const behind = Math.max(0, total - front - 4);
-  const object = Object.setPrototypeOf({ ...symbolAtEnd(front, "a"), s0: "t", s1: 0.5, s2: total, s3: 0.5, ...symbolAtEnd(behind, "a") }, null);
+  const object = Object.setPrototypeOf(
+    { ...symbolAtEnd(front, "a"), s0: "t", s1: 0.5, s2: total, s3: 0.5, ...symbolAtEnd(behind, "a") },
+    null,
+  );
   Object.defineProperty(object, "a0", { value: 5, enumerable: false, configurable: true, writable: true });
   const printed = Bun.inspect(object).replace(/\s+/g, " ");
   const names = printed.slice(0, printed.indexOf("[Symbol(sign)]")).split(",").length - 1;

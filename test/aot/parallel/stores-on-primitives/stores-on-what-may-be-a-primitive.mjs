@@ -21,7 +21,24 @@ function link(holder, next) {
 function show(value) {
   return typeof value === "symbol" ? "symbol" : typeof value === "object" && value ? "object" : String(value);
 }
-const holders = ["text", "", 4, -0, NaN, true, 10n, Symbol("s"), null, undefined, new Node(1), {}, [], Object("boxed"), Object.freeze({ next: 1 }), () => 1];
+const holders = [
+  "text",
+  "",
+  4,
+  -0,
+  NaN,
+  true,
+  10n,
+  Symbol("s"),
+  null,
+  undefined,
+  new Node(1),
+  {},
+  [],
+  Object("boxed"),
+  Object.freeze({ next: 1 }),
+  () => 1,
+];
 for (let round = 0; round < 3; round++) {
   for (let i = 0; i < holders.length; i++) {
     console.log(round, show(holders[i]).slice(0, 12), link(holders[i], new Node(i)));

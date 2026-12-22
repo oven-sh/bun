@@ -3,9 +3,13 @@
 const ran = [];
 globalThis.say = word => ran.push(word);
 const first = import("./pages.mjs");
-await null; await null; await null;
+await null;
+await null;
+await null;
 const second = import("./layout.mjs");
-await null; await null; await null;
+await null;
+await null;
+await null;
 const third = import("./menu.mjs");
 await Promise.all([first, second, third]);
 console.log("ran: " + ran.join(" "));

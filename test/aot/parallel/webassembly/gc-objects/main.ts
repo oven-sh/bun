@@ -31,17 +31,54 @@ const leaf = e.makeLeaf(point);
 console.log("read", e.x(point), e.y(point), e.x(point3), e.y(point3), e.z(point3), e.x(leaf));
 e.setX(point, -7);
 console.log("written", e.x(point));
-console.log("null", outcomeOf(() => e.x(null)), outcomeOf(() => e.setX(null, 1)), outcomeOf(() => e.z(null)), outcomeOf(() => e.intAt(null, 0)));
-console.log("cast", outcomeOf(() => e.z(point)), outcomeOf(() => e.z(leaf)));
+console.log(
+  "null",
+  outcomeOf(() => e.x(null)),
+  outcomeOf(() => e.setX(null, 1)),
+  outcomeOf(() => e.z(null)),
+  outcomeOf(() => e.intAt(null, 0)),
+);
+console.log(
+  "cast",
+  outcomeOf(() => e.z(point)),
+  outcomeOf(() => e.z(leaf)),
+);
 console.log("kind", [null, 5, leaf, point3, point, e.makeInts(2), "text", 1.5, {}].map(value => e.kind(value)).join());
 console.log("onCast", e.onCast(point3), e.onCast(point), e.onCast(null), e.onCast(3));
 console.log("small", e.small(5), e.small(-1), e.small(1073741823), e.small(1073741824));
-console.log("sumOfSquares", e.sumOfSquares(0), e.sumOfSquares(1), e.sumOfSquares(10), e.sumOfSquares(1000), e.sumOfSquares(100000));
+console.log(
+  "sumOfSquares",
+  e.sumOfSquares(0),
+  e.sumOfSquares(1),
+  e.sumOfSquares(10),
+  e.sumOfSquares(1000),
+  e.sumOfSquares(100000),
+);
 const ints = e.makeInts(3);
-console.log("intAt", e.intAt(ints, 2), outcomeOf(() => e.intAt(ints, 3)), outcomeOf(() => e.intAt(ints, -1)));
-console.log("byteAt", e.byteAt(0), e.byteAt(11), outcomeOf(() => e.byteAt(12)));
-console.log("shortAt", e.shortAt(0), e.shortAt(4), outcomeOf(() => e.shortAt(5)));
-console.log("intFromText", e.intFromText(0), e.intFromText(2), outcomeOf(() => e.intFromText(3)));
+console.log(
+  "intAt",
+  e.intAt(ints, 2),
+  outcomeOf(() => e.intAt(ints, 3)),
+  outcomeOf(() => e.intAt(ints, -1)),
+);
+console.log(
+  "byteAt",
+  e.byteAt(0),
+  e.byteAt(11),
+  outcomeOf(() => e.byteAt(12)),
+);
+console.log(
+  "shortAt",
+  e.shortAt(0),
+  e.shortAt(4),
+  outcomeOf(() => e.shortAt(5)),
+);
+console.log(
+  "intFromText",
+  e.intFromText(0),
+  e.intFromText(2),
+  outcomeOf(() => e.intFromText(3)),
+);
 console.log("byteAfterInit", [0, 1, 2, 3, 4, 5, 6, 7].map(i => e.byteAfterInit(i)).join());
 console.log("filledAndCopied", [0, 1, 2, 3, 4, 5, 6, 7].map(i => e.filledAndCopied(i)).join());
 console.log("chain", e.chain(0), e.chain(1), e.chain(300000), e.chain(300000));
@@ -61,4 +98,11 @@ for (const opaque of [e.makeIntsOf(-1, 4), e.makeIntsOf(-1, 0), point3, leaf]) {
   );
 }
 const object = {};
-console.log("roundTrip", e.roundTrip(object) === object, e.roundTrip(null), e.roundTrip(1.5), e.roundTrip(7), e.roundTrip("text"));
+console.log(
+  "roundTrip",
+  e.roundTrip(object) === object,
+  e.roundTrip(null),
+  e.roundTrip(1.5),
+  e.roundTrip(7),
+  e.roundTrip("text"),
+);

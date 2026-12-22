@@ -11,7 +11,15 @@ function tally(text: string, length: number, map: Map<string, any>): void {
 }
 const map = new Map<string, any>();
 let armed = false;
-const odd = { valueOf() { if (armed) { armed = false; for (let n = 0; n < 200; n++) map.delete("f" + n); } return 5; } };
+const odd = {
+  valueOf() {
+    if (armed) {
+      armed = false;
+      for (let n = 0; n < 200; n++) map.delete("f" + n);
+    }
+    return 5;
+  },
+};
 for (let n = 0; n < 200; n++) map.set("f" + n, n);
 tally("xabyxabyab", 2, map);
 console.log(show(map).length, map.get("ab"), map.get("xa"));
@@ -19,7 +27,16 @@ for (let round = 0; round < 3; round++) {
   map.set("ab", odd);
   armed = round === 1;
   tally("xabyxabyab", 2, map);
-  console.log(map.size, map.get("ab"), map.get("xa"), map.get("by"), map.get("q2"), map.get("zz"), map.get("k299"), map.get("f199"));
+  console.log(
+    map.size,
+    map.get("ab"),
+    map.get("xa"),
+    map.get("by"),
+    map.get("q2"),
+    map.get("zz"),
+    map.get("k299"),
+    map.get("f199"),
+  );
 }
 const small = new Map<string, any>();
 for (const [key, value] of map) if (key.length === 2) small.set(key, value);

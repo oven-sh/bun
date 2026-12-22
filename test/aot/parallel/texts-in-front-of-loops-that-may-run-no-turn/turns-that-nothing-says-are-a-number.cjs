@@ -10,6 +10,20 @@ function scan(given, turns) {
   for (let turn = 0; turn < turns; turn++) sum += text.charCodeAt(turn);
   return sum;
 }
-const idle = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
+const idle = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
 let asked = 0;
-console.log(scan(idle, JSON.parse("0")), scan(idle, JSON.parse('"0"')), scan(idle, JSON.parse("null")), scan(read, JSON.parse('"3"')), scan(read, JSON.parse("4")), scan(read, { valueOf() { asked++; return 2; } }), asked);
+console.log(
+  scan(idle, JSON.parse("0")),
+  scan(idle, JSON.parse('"0"')),
+  scan(idle, JSON.parse("null")),
+  scan(read, JSON.parse('"3"')),
+  scan(read, JSON.parse("4")),
+  scan(read, {
+    valueOf() {
+      asked++;
+      return 2;
+    },
+  }),
+  asked,
+);

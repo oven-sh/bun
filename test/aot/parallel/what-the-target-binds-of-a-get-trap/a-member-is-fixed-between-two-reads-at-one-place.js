@@ -8,26 +8,22 @@ function read(proxy) {
   }
 }
 const steps = {
-  fixed: (target) =>
+  fixed: target =>
     Object.defineProperty(target, "member", {
       writable: false,
       configurable: false,
     }),
-  frozen: (target) => Object.freeze(target),
-  sealed: (target) => Object.seal(target),
-  closed: (target) => Object.preventExtensions(target),
-  anew: (target) => {
+  frozen: target => Object.freeze(target),
+  sealed: target => Object.seal(target),
+  closed: target => Object.preventExtensions(target),
+  anew: target => {
     delete target.member;
     Object.defineProperty(target, "member", { value: "anew" });
   },
-  withoutGetter: (target) =>
-    Object.defineProperty(target, "member", { set() {}, configurable: false }),
+  withoutGetter: target => Object.defineProperty(target, "member", { set() {}, configurable: false }),
 };
 for (const [name, step] of Object.entries(steps)) {
-  for (const make of [
-    () => ({ member: "true", other: 1 }),
-    () => JSON.parse('{"member":"true","other":1}'),
-  ]) {
+  for (const make of [() => ({ member: "true", other: 1 }), () => JSON.parse('{"member":"true","other":1}')]) {
     const target = make();
     Object.defineProperty(target, mark, { value: 1 });
     const proxy = new Proxy(target, { get: () => "a lie" });

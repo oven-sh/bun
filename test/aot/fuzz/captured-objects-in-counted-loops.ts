@@ -13,39 +13,52 @@ import type { Random } from "./random";
 export function generate(random: Random, typed: boolean): string {
   const box = typed ? ": Box" : "";
   const classes: string[] = [];
-  const text = generateNumbers(random, typed).replace(/^function (k\d+)\([^\n]*\n([\s\S]*?)\n}$/gm, (whole, name: string) => {
-    const [head, ...lines] = whole.split("\n");
-    const holder = random.chance(0.3) ? `S${name}` : "";
-    const body = lines
-      .map(line => {
-        // The declaration of the six: each starts as a fresh object.
-        const declared = /^(\s*)let (a(?:: number)? = .*);$/.exec(line);
-        if (declared)
-          return `${declared[1]}let ${declared[2]
-            .split(", ")
-            .map(each => each.replace(/^([a-f])(?:: number)? = (.*)$/, (_, variable, value) => `${variable}${box} = { v: ${value} }`))
-            .join(", ")};`;
-        let changed = line.replace(/(?<![.\w$"])([a-f])(?![\w$":])/g, "$1.v");
-        // Half of the swaps exchange the objects.
-        changed = changed.replace(/const t = ([a-f])\.v; \1\.v = ([a-f])\.v; \2\.v = t;/g, (found, v, w) =>
-          random.chance(0.5) ? `const t = ${v}; ${v} = ${w}; ${w} = t;` : found,
-        );
-        // Half of the plain stores put a fresh object into the variable. A store in brackets is an expression, whose value is the number.
-        return changed.replace(/(?<![.\w$(])([a-f])\.v = ([^;=][^;]*);/g, (found, v, value) =>
-          random.chance(0.5) ? `${v} = { v: ${value} };` : found,
-        );
-      })
-      .join("\n");
-    if (!holder) return `${head}\n${body}`;
-    // The variable f lives in a static field, which every call sets anew.
-    classes.push(`class ${holder} { static a = 7; static f${box} = { v: 0 }; static b = 9; }${random.chance(0.5) ? `\nleave(${holder});` : ""}`);
-    const halves = random.chance(0.6) ? `${holder}.f = { v: ${holder}.f.v / 2 }; ` : "";
-    return `${head}\n${body
-      .replace(/, f(?:: Box)? = (\{ v: [^}]*\});/, `; ${holder}.f = $1; const held = keep(${holder}); const seen${typed ? ": number[]" : ""} = [];`)
-      .replace(/(?<![.\w$"])f(?![\w$":])/g, `${holder}.f`)
-      .replace(/^(  for \(let i0 = [^\n]*\{)$/m, `$1\n    ${halves}seen.push(held.f.v);`)
-      .replace(/^  return (?!\{)(.*);$/m, `  return $1 + "|" + seen.map(show).join();`)}`;
-  });
+  const text = generateNumbers(random, typed).replace(
+    /^function (k\d+)\([^\n]*\n([\s\S]*?)\n}$/gm,
+    (whole, name: string) => {
+      const [head, ...lines] = whole.split("\n");
+      const holder = random.chance(0.3) ? `S${name}` : "";
+      const body = lines
+        .map(line => {
+          // The declaration of the six: each starts as a fresh object.
+          const declared = /^(\s*)let (a(?:: number)? = .*);$/.exec(line);
+          if (declared)
+            return `${declared[1]}let ${declared[2]
+              .split(", ")
+              .map(each =>
+                each.replace(
+                  /^([a-f])(?:: number)? = (.*)$/,
+                  (_, variable, value) => `${variable}${box} = { v: ${value} }`,
+                ),
+              )
+              .join(", ")};`;
+          let changed = line.replace(/(?<![.\w$"])([a-f])(?![\w$":])/g, "$1.v");
+          // Half of the swaps exchange the objects.
+          changed = changed.replace(/const t = ([a-f])\.v; \1\.v = ([a-f])\.v; \2\.v = t;/g, (found, v, w) =>
+            random.chance(0.5) ? `const t = ${v}; ${v} = ${w}; ${w} = t;` : found,
+          );
+          // Half of the plain stores put a fresh object into the variable. A store in brackets is an expression, whose value is the number.
+          return changed.replace(/(?<![.\w$(])([a-f])\.v = ([^;=][^;]*);/g, (found, v, value) =>
+            random.chance(0.5) ? `${v} = { v: ${value} };` : found,
+          );
+        })
+        .join("\n");
+      if (!holder) return `${head}\n${body}`;
+      // The variable f lives in a static field, which every call sets anew.
+      classes.push(
+        `class ${holder} { static a = 7; static f${box} = { v: 0 }; static b = 9; }${random.chance(0.5) ? `\nleave(${holder});` : ""}`,
+      );
+      const halves = random.chance(0.6) ? `${holder}.f = { v: ${holder}.f.v / 2 }; ` : "";
+      return `${head}\n${body
+        .replace(
+          /, f(?:: Box)? = (\{ v: [^}]*\});/,
+          `; ${holder}.f = $1; const held = keep(${holder}); const seen${typed ? ": number[]" : ""} = [];`,
+        )
+        .replace(/(?<![.\w$"])f(?![\w$":])/g, `${holder}.f`)
+        .replace(/^(  for \(let i0 = [^\n]*\{)$/m, `$1\n    ${halves}seen.push(held.f.v);`)
+        .replace(/^  return (?!\{)(.*);$/m, `  return $1 + "|" + seen.map(show).join();`)}`;
+    },
+  );
   const helpers = `let current${typed ? ": unknown" : ""};
 let trapped = 0;
 function keep${typed ? "<T>" : ""}(holder${typed ? ": T" : ""})${typed ? ": T" : ""} { current = holder; return holder; }

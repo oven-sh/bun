@@ -71,7 +71,7 @@ function flightLength(bytes, secret) {
   let keys;
   let messages = Buffer.alloc(0);
   let sequence = 0;
-  for (let at = 0; at + 5 <= bytes.length; ) {
+  for (let at = 0; at + 5 <= bytes.length;) {
     const end = at + 5 + bytes.readUInt16BE(at + 3);
     if (end > bytes.length) return 0;
     if (bytes[at] === 23) {
@@ -85,7 +85,7 @@ function flightLength(bytes, secret) {
       // A record holds its content, then the content type, then zero padding.
       const contentType = inner.findLastIndex(byte => byte !== 0);
       messages = Buffer.concat([messages, inner.subarray(0, contentType)]);
-      for (let message = 0; message + 4 <= messages.length; ) {
+      for (let message = 0; message + 4 <= messages.length;) {
         const next = message + 4 + messages.readUIntBE(message + 1, 3);
         if (next > messages.length) break;
         // Handshake message type 20 is Finished.
@@ -133,7 +133,7 @@ function sealedHelloRequest(clientHello, serverHello, masterSecret) {
 // The types of the whole records in `bytes`.
 function recordTypes(bytes) {
   const types = [];
-  for (let at = 0; at + 5 <= bytes.length && at + 5 + bytes.readUInt16BE(at + 3) <= bytes.length; ) {
+  for (let at = 0; at + 5 <= bytes.length && at + 5 + bytes.readUInt16BE(at + 3) <= bytes.length;) {
     types.push({ 20: "ChangeCipherSpec", 21: "Alert", 22: "Handshake", 23: "ApplicationData" }[bytes[at]]);
     at += 5 + bytes.readUInt16BE(at + 3);
   }

@@ -10,5 +10,7 @@ function gather(parts: readonly Part[], bonus: number): number {
   for (const part of parts) sum += part.weight;
   return sum;
 }
-const made: Part[][] = JSON.parse('[[],[{"weight":3}],[{"weight":3},{"weight":4}],[{"weight":1},{"weight":2},{"weight":3}]]');
+const made: Part[][] = JSON.parse(
+  '[[],[{"weight":3}],[{"weight":3},{"weight":4}],[{"weight":1},{"weight":2},{"weight":3}]]',
+);
 console.log(made.map(parts => gather(parts, 5)).join());

@@ -1,1 +1,3 @@
-import { one } from "./one.js"; import { two } from "./two.js"; export const seen = one + " & " + two;
+import { one } from "./one.js";
+import { two } from "./two.js";
+export const seen = one + " & " + two;

@@ -1,6 +1,9 @@
 // The constants of `condition ? one : zero` are used elsewhere in the function too.
 function after(n) {
-  let one = 1, zero = 0, s = 0, t = 0;
+  let one = 1,
+    zero = 0,
+    s = 0,
+    t = 0;
   for (let i = 0; i < n; i++) {
     s += i > 2 ? one : zero;
     t += one * 10;
@@ -8,7 +11,10 @@ function after(n) {
   return s + " " + t + " " + one + " " + zero;
 }
 function inverted(n) {
-  let one = 1, zero = 0, s = 0, t = 0;
+  let one = 1,
+    zero = 0,
+    s = 0,
+    t = 0;
   for (let i = 0; i < n; i++) {
     s += i > 2 ? zero : one;
     t += one * 10 + zero;
@@ -16,7 +22,10 @@ function inverted(n) {
   return s + " " + t + " " + one + " " + zero;
 }
 function compared(a, n) {
-  let one = 1, zero = 0, s = 0, below = 0;
+  let one = 1,
+    zero = 0,
+    s = 0,
+    below = 0;
   for (let i = 0; i < n; i++) {
     s = (a.length | (a[i] > one ? one : zero)) + s;
     if (i < one) below++;
@@ -25,7 +34,10 @@ function compared(a, n) {
   return s + " " + below + " " + one + " " + zero;
 }
 function nested(a, given) {
-  let zero = 0, one = 1, v = 0, i = 0;
+  let zero = 0,
+    one = 1,
+    v = 0,
+    i = 0;
   for (;;) {
     if (i++ > 1) break;
     let j = 0;
@@ -42,7 +54,10 @@ function nested(a, given) {
   return [zero, one, v, given].join();
 }
 function twice(n) {
-  let one = 1, zero = 0, s = 0, t = 0;
+  let one = 1,
+    zero = 0,
+    s = 0,
+    t = 0;
   for (let i = 0; i < n; i++) {
     s += i & 1 ? one : zero;
     t -= i & 2 ? one : zero;
@@ -51,7 +66,8 @@ function twice(n) {
   return s + " " + t;
 }
 function returned(n) {
-  let one = 1, s = 0;
+  let one = 1,
+    s = 0;
   for (let i = 0; i < n; i++) {
     s += i % 3 === 0 ? one : 0;
     if (s > 4) return one + 100;

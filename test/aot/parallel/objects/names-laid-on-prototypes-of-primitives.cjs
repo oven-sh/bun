@@ -27,7 +27,12 @@ class Box {
   }
   text() {
     let text = "";
-    for (let i = 0; i < this.list.length; i++) text += typeof this.list[i].x + typeof this.list[i].kept + (this.list[i].depth === undefined ? "-" : this.list[i].depth) + " ";
+    for (let i = 0; i < this.list.length; i++)
+      text +=
+        typeof this.list[i].x +
+        typeof this.list[i].kept +
+        (this.list[i].depth === undefined ? "-" : this.list[i].depth) +
+        " ";
     return text;
   }
   take(point) {
@@ -49,8 +54,13 @@ const prototypes = [Number, Boolean].map(made => made.prototype);
 put(prototypes[0], "kept", 3);
 tell(run(1));
 put(Object.getPrototypeOf(true), ["de", "pth"].join(""), 4);
-tell(run(1), (false).depth, (1).depth);
-Object.defineProperty((1).constructor.prototype, "x", { configurable: true, get() { return this + 1; } });
+tell(run(1), false.depth, (1).depth);
+Object.defineProperty((1).constructor.prototype, "x", {
+  configurable: true,
+  get() {
+    return this + 1;
+  },
+});
 tell(run(1), (4).x, new Box(1).list[0].x + 1);
 Reflect.set(String.prototype, "take", function (point) {
   return point;

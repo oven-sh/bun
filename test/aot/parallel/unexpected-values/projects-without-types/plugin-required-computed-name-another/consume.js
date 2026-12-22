@@ -35,4 +35,14 @@ function unpacked(value) {
   return [a, b];
 }
 
-module.exports = { size: size, first: first, total: total, indexed: indexed, sorted: sorted, counted: counted, asked: asked, each: each, unpacked: unpacked };
+module.exports = {
+  size: size,
+  first: first,
+  total: total,
+  indexed: indexed,
+  sorted: sorted,
+  counted: counted,
+  asked: asked,
+  each: each,
+  unpacked: unpacked,
+};

@@ -2,13 +2,18 @@
 function show(value) {
   if (typeof value === "function") return `function ${value.name}`;
   if (typeof value === "symbol") return value.toString();
-  if (typeof value === "object" && value !== null) return Array.isArray(value) ? `[${value.map(show).join()}]` : `{${Object.keys(value).join()}}`;
+  if (typeof value === "object" && value !== null)
+    return Array.isArray(value) ? `[${value.map(show).join()}]` : `{${Object.keys(value).join()}}`;
   return typeof value === "string" ? JSON.stringify(value) : String(value);
 }
 
 const showKeys = keys => keys.map(String).join();
-const showProperties = copy => Reflect.ownKeys(copy).map(key => `${String(key)}=${show(copy[key])}`).join();
-const showForm = descriptor => `${descriptor.writable === undefined ? "-" : descriptor.writable ? "w" : "_"}${descriptor.enumerable ? "e" : "_"}${descriptor.configurable ? "c" : "_"}`;
+const showProperties = copy =>
+  Reflect.ownKeys(copy)
+    .map(key => `${String(key)}=${show(copy[key])}`)
+    .join();
+const showForm = descriptor =>
+  `${descriptor.writable === undefined ? "-" : descriptor.writable ? "w" : "_"}${descriptor.enumerable ? "e" : "_"}${descriptor.configurable ? "c" : "_"}`;
 
 function listWithForIn(object) {
   const listed = [];
@@ -18,7 +23,9 @@ function listWithForIn(object) {
 
 function showDescriptors(object) {
   const descriptors = Object.getOwnPropertyDescriptors(object);
-  return Reflect.ownKeys(descriptors).map(key => `${String(key)} ${showForm(descriptors[key])}`).join();
+  return Reflect.ownKeys(descriptors)
+    .map(key => `${String(key)} ${showForm(descriptors[key])}`)
+    .join();
 }
 
 function copyWithoutFirstKey(object) {
@@ -35,21 +42,33 @@ function observeThroughProxy(object) {
 
 function compareWithCopy(object) {
   const copy = { ...object };
-  return [Bun.deepEquals(object, copy), Bun.deepEquals(copy, object), Bun.deepEquals(object, copy, true), Bun.deepEquals(copy, object, true)].join(" ");
+  return [
+    Bun.deepEquals(object, copy),
+    Bun.deepEquals(copy, object),
+    Bun.deepEquals(object, copy, true),
+    Bun.deepEquals(copy, object, true),
+  ].join(" ");
 }
 
 // A function or an accessor that is only created when somebody asks for it is the same object for everybody who asks.
 function answersAlike(object, key, descriptor) {
-  if ("value" in descriptor) return Object.is(object[key], descriptor.value) && Object.is(Reflect.get(object, key), descriptor.value);
+  if ("value" in descriptor)
+    return Object.is(object[key], descriptor.value) && Object.is(Reflect.get(object, key), descriptor.value);
   const again = Object.getOwnPropertyDescriptor(object, key);
   const getter = Object.prototype.__lookupGetter__.call(object, key);
   const setter = Object.prototype.__lookupSetter__.call(object, key);
-  return again.get === descriptor.get && again.set === descriptor.set && getter === descriptor.get && setter === descriptor.set;
+  return (
+    again.get === descriptor.get &&
+    again.set === descriptor.set &&
+    getter === descriptor.get &&
+    setter === descriptor.set
+  );
 }
 
 function describeProperty(object, key) {
   const descriptor = Object.getOwnPropertyDescriptor(object, key);
-  const held = "value" in descriptor ? show(descriptor.value) : `get ${show(descriptor.get)} set ${show(descriptor.set)}`;
+  const held =
+    "value" in descriptor ? show(descriptor.value) : `get ${show(descriptor.get)} set ${show(descriptor.set)}`;
   const isFound = key in object && Reflect.has(object, key);
   const isOwn = Object.prototype.hasOwnProperty.call(object, key) && Object.hasOwn(object, key);
   const isListed = Object.prototype.propertyIsEnumerable.call(object, key);
@@ -62,7 +81,13 @@ const lists = [
   ["symbols", object => showKeys(Object.getOwnPropertySymbols(object))],
   ["own keys", object => showKeys(Reflect.ownKeys(object))],
   ["for-in", listWithForIn],
-  ["entries", object => Object.entries(object).map(([key, value]) => `${key}=${show(value)}`).join()],
+  [
+    "entries",
+    object =>
+      Object.entries(object)
+        .map(([key, value]) => `${key}=${show(value)}`)
+        .join(),
+  ],
   ["values", object => Object.values(object).map(show).join()],
 ];
 
@@ -75,7 +100,17 @@ const walks = [
   ["assign", object => showProperties(Object.assign({}, object))],
   ["rest", copyWithoutFirstKey],
   ["proxy", observeThroughProxy],
-  ["state", object => [Object.isExtensible(object), Object.isSealed(object), Object.isFrozen(object), Object.getPrototypeOf(object) === Object.prototype, Object.prototype.toString.call(object)].join(" ")],
+  [
+    "state",
+    object =>
+      [
+        Object.isExtensible(object),
+        Object.isSealed(object),
+        Object.isFrozen(object),
+        Object.getPrototypeOf(object) === Object.prototype,
+        Object.prototype.toString.call(object),
+      ].join(" "),
+  ],
   ["Bun.inspect", object => Bun.inspect(object, { depth: 1, compact: true })],
   ["Bun.deepEquals", compareWithCopy],
   ["structuredClone", object => showProperties(structuredClone(object))],

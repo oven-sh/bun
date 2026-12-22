@@ -1,7 +1,11 @@
 import { test, vi } from "bun:test";
 const say = async (when, load) => {
   let said;
-  try { said = await load(); } catch (error) { said = error.name; }
+  try {
+    said = await load();
+  } catch (error) {
+    said = error.name;
+  }
   console.log("SAID", when, said);
 };
 test("t", async () => {

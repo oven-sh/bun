@@ -3,9 +3,16 @@
 const lib = require("./lib.cjs");
 const held = [];
 const { cwd, emitWarning } = process;
-process.cwd = function () { held.push(this); return cwd(); };
+process.cwd = function () {
+  held.push(this);
+  return cwd();
+};
 replace(process, "emitWarning");
-function replace(p, name) { p[name] = function () { held.push(this); }; }
+function replace(p, name) {
+  p[name] = function () {
+    held.push(this);
+  };
+}
 process.cwd();
 process.emitWarning("never printed");
 process.cwd = cwd;

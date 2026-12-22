@@ -26,7 +26,8 @@ async function exchanges(count: number, handler: Handler, options: http.ServerOp
   await new Promise<void>(resolve => server.close(() => resolve()));
   console.log(lines.join("\n"));
 }
-const described = (keys: (string | symbol)[]) => keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
+const described = (keys: (string | symbol)[]) =>
+  keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
 function stages(res: http.ServerResponse, look: (stage: string) => void) {
   look("start");
   res.setHeader("x-a", "1");
@@ -41,8 +42,15 @@ function stages(res: http.ServerResponse, look: (stage: string) => void) {
   look("end");
 }
 const seen = new Set<symbol>();
-const collect = (res: object) => { for (const key of Object.getOwnPropertySymbols(res)) seen.add(key); };
-await exchanges(2, (req, res, turn) => stages(res, stage => {
-  if (turn) say(`${turn} ${stage}: ${[...seen].map(key => `@${key.description}:${key in res ? "in" : "-"}:${Object.hasOwn(res, key) ? "own" : "-"}:${Object.prototype.propertyIsEnumerable.call(res, key) ? "e" : "-"}:${typeof (res as any)[key]}`).join(" ")}`);
-  collect(res);
-}));
+const collect = (res: object) => {
+  for (const key of Object.getOwnPropertySymbols(res)) seen.add(key);
+};
+await exchanges(2, (req, res, turn) =>
+  stages(res, stage => {
+    if (turn)
+      say(
+        `${turn} ${stage}: ${[...seen].map(key => `@${key.description}:${key in res ? "in" : "-"}:${Object.hasOwn(res, key) ? "own" : "-"}:${Object.prototype.propertyIsEnumerable.call(res, key) ? "e" : "-"}:${typeof (res as any)[key]}`).join(" ")}`,
+      );
+    collect(res);
+  }),
+);

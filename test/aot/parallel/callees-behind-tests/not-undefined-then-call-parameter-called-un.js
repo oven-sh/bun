@@ -1,9 +1,18 @@
-function work() { return 1; }
-function use(f, flag) {
-  let first = 0; if (f !== undefined) first = f();
-  return [first, (f ? f() + 1 : "none")];
+function work() {
+  return 1;
 }
-function tell(run) { try { return JSON.stringify(run()); } catch (error) { return error.constructor.name; } }
+function use(f, flag) {
+  let first = 0;
+  if (f !== undefined) first = f();
+  return [first, f ? f() + 1 : "none"];
+}
+function tell(run) {
+  try {
+    return JSON.stringify(run());
+  } catch (error) {
+    return error.constructor.name;
+  }
+}
 console.log(tell(() => use(work, true)));
 console.log(tell(() => use(work, false)));
 console.log(tell(() => use(undefined, true)));

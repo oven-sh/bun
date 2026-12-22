@@ -1,8 +1,13 @@
 const unseen = (0, eval)("(x) => x");
-class Kit { ns = Math; bias = 1; }
+class Kit {
+  ns = Math;
+  bias = 1;
+}
 const kits = [new Kit(), new Kit(), new Kit()];
 kits.push(unseen({ ns: { floor: () => -1 }, bias: 1 }));
-function noise() { return unseen(0); }
+function noise() {
+  return unseen(0);
+}
 function read(i) {
   const kit = kits[i];
   const ns = kit.ns;

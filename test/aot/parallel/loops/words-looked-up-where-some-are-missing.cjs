@@ -24,7 +24,13 @@ console.log(greeted(new Proxy(plain, { get: (o, k) => (asked++, o[k] + "!") }), 
 const changed = { fr: "salut", it: "ciao" };
 console.log(greeted(changed, guests, n => (n === 1 ? delete changed.fr : n === 6 && (changed.it = "addio"))));
 const turned = guests.map(guest => ({ tongue: guest.tongue }));
-console.log(greeted(plain, turned, (n, guest) => n < 11 && (turned[n + 1].tongue = guest.tongue === "fr" ? Symbol.iterator : "fr")));
+console.log(
+  greeted(
+    plain,
+    turned,
+    (n, guest) => n < 11 && (turned[n + 1].tongue = guest.tongue === "fr" ? Symbol.iterator : "fr"),
+  ),
+);
 for (const words of [null, undefined])
   try {
     console.log(greeted(words, guests));

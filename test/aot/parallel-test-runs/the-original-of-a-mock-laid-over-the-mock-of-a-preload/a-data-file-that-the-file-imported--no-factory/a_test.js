@@ -1,6 +1,8 @@
 import { test, vi, mock } from "bun:test";
 const say = (at, what) => console.log("SAID", at, what.who, what.other, Object.keys(what).sort().join("+"));
-const wait = () => { for (const began = performance.now(); performance.now() - began < 50; ); };
+const wait = () => {
+  for (const began = performance.now(); performance.now() - began < 50;);
+};
 import top from "./data.json";
 test("t", async () => {
   say("the top", top);

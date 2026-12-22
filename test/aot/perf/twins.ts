@@ -75,7 +75,9 @@ export function describeTwins(
       const less = await measureCommand(folder, [...command, String(few)], 60_000, env);
       const more = await measureCommand(folder, [...command, String(many)], 60_000, env);
       if (less.instructions === undefined || more.instructions === undefined)
-        throw new Error("instruction counts are unavailable here, but what-this-lane-can.json says this lane has an instruction counter");
+        throw new Error(
+          "instruction counts are unavailable here, but what-this-lane-can.json says this lane has an instruction counter",
+        );
       return Math.max(1, (more.instructions - less.instructions) / (many - few));
     }
     const costs = new Map<string, number>();

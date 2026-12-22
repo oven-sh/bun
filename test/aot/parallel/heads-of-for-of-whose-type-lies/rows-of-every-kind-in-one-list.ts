@@ -1,7 +1,15 @@
 // `Row` is what the checker says of each head. One list holds what is no such row, and what is one in another way than the literal that the type was written for.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -26,7 +34,11 @@ function taken<T>(value: unknown): T {
   (globalThis as any).handedOn = value;
   return (globalThis as any).handedOn as T;
 }
-interface Row { id: number; title: string; price: number }
+interface Row {
+  id: number;
+  title: string;
+  price: number;
+}
 class Listed {
   id = 7;
   title = "listed";
@@ -44,8 +56,17 @@ function rows(): Row[] {
     new Listed(),
     new Longer(),
     { price: 400, title: "four", id: 4 },
-    { id: 8, get title() { return "got"; }, price: 800 },
-    new Proxy({ id: 9, title: "nine", price: 900 }, { get: (target, key, receiver) => (key === "title" ? "from the proxy" : Reflect.get(target, key, receiver)) }),
+    {
+      id: 8,
+      get title() {
+        return "got";
+      },
+      price: 800,
+    },
+    new Proxy(
+      { id: 9, title: "nine", price: 900 },
+      { get: (target, key, receiver) => (key === "title" ? "from the proxy" : Reflect.get(target, key, receiver)) },
+    ),
     { id: 10, title: "ten", price: 1000 },
   ]);
 }
@@ -86,4 +107,5 @@ function total(list: Iterable<Row>): number {
   for (const row of list) sum += row?.price ?? -1;
   return sum;
 }
-for (let round = 0; round < 3; round++) console.log(attempt(use), await attemptLater(useLater), [...some()].join(" "), total(rows()), total(new Set(rows())));
+for (let round = 0; round < 3; round++)
+  console.log(attempt(use), await attemptLater(useLater), [...some()].join(" "), total(rows()), total(new Set(rows())));

@@ -1,6 +1,13 @@
 // STATISTIC: ArrayRowsHoisted >= 8
 // The rows of an array that a function makes are expected to be the arrays that it puts there: c[i] = new Array(n); .. c[i][j] = s. Rows that were replaced, emptied, frozen or given away in the meantime give the answers of the written loop.
-const show = value => (value === undefined ? "u" : Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + Array.from(value, (x, i) => (i in value ? show(x) : "!")).join() + "]" + value.length : String(value));
+const show = value =>
+  value === undefined
+    ? "u"
+    : Object.is(value, -0)
+      ? "-0"
+      : Array.isArray(value)
+        ? "[" + Array.from(value, (x, i) => (i in value ? show(x) : "!")).join() + "]" + value.length
+        : String(value);
 let given;
 const table = {
   product(a, b, n, p) {
@@ -19,7 +26,9 @@ const table = {
     const d = [];
     for (let i = 0; i <= n; i++) {
       d[i] = [];
-      for (let j = 0; j <= p; j++) d[i][j] = i === 0 || j === 0 ? 0 : b[i - 1][j - 1] > 0 ? d[i - 1][j - 1] + 1 : Math.max(d[i - 1][j], d[i][j - 1]);
+      for (let j = 0; j <= p; j++)
+        d[i][j] =
+          i === 0 || j === 0 ? 0 : b[i - 1][j - 1] > 0 ? d[i - 1][j - 1] + 1 : Math.max(d[i - 1][j], d[i][j - 1]);
     }
     return d;
   },
@@ -65,15 +74,26 @@ const table = {
   },
 };
 const rows = (n, m, f) => Array.from({ length: n }, (_, i) => Array.from({ length: m }, (_, j) => f(i, j)));
-const makes = [(i, j) => Math.sin(i * 7 + j * 3 + 1), (i, j) => i * 3 - j, (i, j) => (j === 4 ? NaN : i - j / 2), (i, j) => (i === 2 && j === 1 ? "x" + j : -0)];
+const makes = [
+  (i, j) => Math.sin(i * 7 + j * 3 + 1),
+  (i, j) => i * 3 - j,
+  (i, j) => (j === 4 ? NaN : i - j / 2),
+  (i, j) => (i === 2 && j === 1 ? "x" + j : -0),
+];
 globalThis["own" + process.pid] = table;
 for (const name of Object.keys(table)) {
   const line = [];
-  for (const [m, n, p] of [[1, 1, 1], [2, 3, 0], [3, 6, 5], [6, 5, 12]]) {
+  for (const [m, n, p] of [
+    [1, 1, 1],
+    [2, 3, 0],
+    [3, 6, 5],
+    [6, 5, 12],
+  ]) {
     let hash = 0;
     for (const make of makes) {
       for (const change of [0, 1, 2, 3]) {
-        const a = rows(m, n, make), b = rows(n, p, makes[0]);
+        const a = rows(m, n, make),
+          b = rows(n, p, makes[0]);
         if (change === 1 && n > 2) b[2] = undefined;
         if (change === 2 && p > 3) delete b[0][3];
         if (change === 3 && n > 2)

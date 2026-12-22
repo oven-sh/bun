@@ -14,7 +14,11 @@ class Table {
   }
 }
 function sum(n) {
-  const table = new Table().add("a", n).add("b", 0).add("a", n + 1).add("c", -n);
+  const table = new Table()
+    .add("a", n)
+    .add("b", 0)
+    .add("a", n + 1)
+    .add("c", -n);
   const out = [];
   table.forEach((value, key, all) => out.push(key + value + (all === table)));
   return out.join() + " " + JSON.stringify(Object.fromEntries(table));

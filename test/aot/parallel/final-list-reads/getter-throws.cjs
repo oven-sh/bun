@@ -1,8 +1,22 @@
 "use strict";
 const names = JSON.parse('["boom", "take"]');
 let taken = null;
-Object.defineProperty(Array.prototype, names[0], { get() { taken = this; throw new Error("boom"); }, configurable: true });
-Object.defineProperty(Array.prototype, names[1], { get() { taken = this; this.push("in getter"); this[0] = "zero"; return this.length; }, configurable: true });
+Object.defineProperty(Array.prototype, names[0], {
+  get() {
+    taken = this;
+    throw new Error("boom");
+  },
+  configurable: true,
+});
+Object.defineProperty(Array.prototype, names[1], {
+  get() {
+    taken = this;
+    this.push("in getter");
+    this[0] = "zero";
+    return this.length;
+  },
+  configurable: true,
+});
 function total(n, key) {
   const list = [];
   for (let i = 0; i < n; i++) list.push(i * 1.5);

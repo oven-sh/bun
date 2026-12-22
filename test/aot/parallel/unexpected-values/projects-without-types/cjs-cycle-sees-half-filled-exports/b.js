@@ -26,7 +26,9 @@ function nextStep() {
 
 exports.seen = {
   keys: Object.keys(a).join(),
-  early: tried(function () { return a.early.length; }),
+  early: tried(function () {
+    return a.early.length;
+  }),
   late: tried(lengthOfLate),
   count: tried(nextCount),
   doubled: tried(doubled),
@@ -36,5 +38,15 @@ exports.now = function () {
   return [Object.keys(a).join(), tried(lengthOfLate), tried(nextCount), tried(doubled), tried(nextStep)];
 };
 exports.copies = function () {
-  return [tried(function () { return late.length; }), tried(function () { return count + 1; }), tried(function () { return double(4); })];
+  return [
+    tried(function () {
+      return late.length;
+    }),
+    tried(function () {
+      return count + 1;
+    }),
+    tried(function () {
+      return double(4);
+    }),
+  ];
 };

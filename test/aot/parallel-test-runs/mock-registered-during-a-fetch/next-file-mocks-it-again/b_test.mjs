@@ -1,6 +1,12 @@
 import { test, vi } from "bun:test";
 import { describeImport } from "./describe-import.mjs";
-console.log("when the second file loads:", globalThis.evaluations ?? 0, "evaluations,", globalThis.factoryCalls ?? 0, "factory calls");
+console.log(
+  "when the second file loads:",
+  globalThis.evaluations ?? 0,
+  "evaluations,",
+  globalThis.factoryCalls ?? 0,
+  "factory calls",
+);
 test("mocks the file again", async () => {
   vi.doMock("./part.mjs", () => ({ name: "second mock" }));
   globalThis.finishPart?.();

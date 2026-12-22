@@ -4,7 +4,15 @@
 // Env of the executable: BUN_JSC_useZombieMode=1
 // Env of the executable: BUN_JSC_scribbleFreeCells=1
 // Env of the executable: BUN_JSC_useEdenCollectionsAtSlowPathAllocs=1
-class NoStore<T> { getStore(): T | undefined { return undefined; } run<R>(_: T, call: () => R): R { return call(); } enterWith(_: T) {} }
+class NoStore<T> {
+  getStore(): T | undefined {
+    return undefined;
+  }
+  run<R>(_: T, call: () => R): R {
+    return call();
+  }
+  enterWith(_: T) {}
+}
 const store = new NoStore<string>();
 const lines: string[] = [];
 const seen = (where: string) => void lines.push(where + " | " + String(store.getStore()));
@@ -13,11 +21,19 @@ let release: ((value: number) => void) | undefined;
 const gate = () => new Promise<number>(resolve => (release = resolve));
 
 async function* atOnce(name: string) {
-  for (let i = 0; i < 3; i++) { seen(name + " body " + i); yield i; }
+  for (let i = 0; i < 3; i++) {
+    seen(name + " body " + i);
+    yield i;
+  }
   return "end of " + name;
 }
 async function* waits(name: string) {
-  for (let i = 0; i < 2; i++) { seen(name + " before"); await tick(); seen(name + " behind"); yield i; }
+  for (let i = 0; i < 2; i++) {
+    seen(name + " before");
+    await tick();
+    seen(name + " behind");
+    yield i;
+  }
 }
 async function* gated(name: string) {
   seen(name + " before the gate");
@@ -48,7 +64,12 @@ async function* enters(name: string) {
 async function* yieldsPromises(name: string) {
   yield Promise.resolve(name + " 1");
   yield store.run("inside " + name, () => tick().then(() => name + " 2"));
-  yield { then(resolve: (value: string) => void) { seen(name + " then"); resolve(name + " 3"); } } as unknown as string;
+  yield {
+    then(resolve: (value: string) => void) {
+      seen(name + " then");
+      resolve(name + " 3");
+    },
+  } as unknown as string;
 }
 
 async function byHand<T>(name: string, generator: AsyncGenerator<T, unknown, unknown>, steps: number) {
@@ -69,15 +90,24 @@ async function* byHandInGenerator<T>(name: string, generator: AsyncGenerator<T, 
   }
 }
 async function busy(name: string, turns: number) {
-  for (let i = 0; i < turns; i++) { await null; seen(name + " turn " + i); }
+  for (let i = 0; i < turns; i++) {
+    await null;
+    seen(name + " turn " + i);
+  }
 }
 
 async function main() {
   await store.run("a", () => byHand("at once", atOnce("g1"), 5));
-  await Promise.all([store.run("b", () => byHand("among jobs", atOnce("g2"), 5)), store.run("other", () => busy("busy", 6))]);
+  await Promise.all([
+    store.run("b", () => byHand("among jobs", atOnce("g2"), 5)),
+    store.run("other", () => busy("busy", 6)),
+  ]);
   await store.run("c", () => byHand("waits", waits("g3"), 3));
   const shared = waits("g4");
-  await Promise.all([store.run("d1", () => byHand("first of two", shared, 2)), store.run("d2", () => byHand("second of two", shared, 2))]);
+  await Promise.all([
+    store.run("d1", () => byHand("first of two", shared, 2)),
+    store.run("d2", () => byHand("second of two", shared, 2)),
+  ]);
   const waiting = store.run("e", () => byHand("gated", gated("g5"), 2));
   await tick();
   store.run("opener", () => release!(7));
@@ -87,7 +117,9 @@ async function main() {
   await store.run("h", () => byHand("enters", enters("g8"), 4));
   seen("behind enters");
   await store.run("i", () => byHand("promises", yieldsPromises("g9"), 4));
-  await store.run("j", async () => { for await (const value of byHandInGenerator("in a generator", waits("g10"), 2)) seen("loop got " + value); });
+  await store.run("j", async () => {
+    for await (const value of byHandInGenerator("in a generator", waits("g10"), 2)) seen("loop got " + value);
+  });
   await store.run("k", () => byHand("over one that steps by hand", byHandInGenerator("inner", atOnce("g11"), 2), 3));
 
   // The body starts loops over its own generator and ends: their requests wait behind the one that is being answered, and the end of the body answers them all.
@@ -98,9 +130,17 @@ async function main() {
         let self: AsyncGenerator<number, unknown, unknown> | undefined;
         const started: Promise<void>[] = [];
         const loop = async (which: number) => {
-          try { for await (const value of self!) seen(name + ": loop " + which + " got " + value); seen(name + ": loop " + which + " ends"); } catch (error) { seen(name + ": loop " + which + " caught " + (error as Error).message); }
+          try {
+            for await (const value of self!) seen(name + ": loop " + which + " got " + value);
+            seen(name + ": loop " + which + " ends");
+          } catch (error) {
+            seen(name + ": loop " + which + " caught " + (error as Error).message);
+          }
         };
-        const byCall = async () => { const step = await self!.next(); seen(name + ": a call got " + JSON.stringify(step.value) + " " + step.done); };
+        const byCall = async () => {
+          const step = await self!.next();
+          seen(name + ": a call got " + JSON.stringify(step.value) + " " + step.done);
+        };
         self = (async function* (): AsyncGenerator<number, unknown, unknown> {
           yield 1;
           for (let which = 0; which < loops; which++) started.push(store.run("loop " + which, () => loop(which)));
@@ -110,7 +150,15 @@ async function main() {
           if (end === "returns") return "returned by " + name;
         })();
         if (consumer === "function") await store.run("l", () => byHand(name, self!, 3));
-        else await store.run("l", async () => { try { for await (const value of byHandInGenerator(name, self!, 3)) seen(name + ": outer got " + JSON.stringify(value)); } catch (error) { seen(name + ": outer caught " + (error as Error).message); } });
+        else
+          await store.run("l", async () => {
+            try {
+              for await (const value of byHandInGenerator(name, self!, 3))
+                seen(name + ": outer got " + JSON.stringify(value));
+            } catch (error) {
+              seen(name + ": outer caught " + (error as Error).message);
+            }
+          });
         await Promise.all(started);
       }
     }

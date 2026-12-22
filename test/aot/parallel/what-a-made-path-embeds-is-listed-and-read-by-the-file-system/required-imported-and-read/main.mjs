@@ -8,6 +8,12 @@ for (const name of fs.readdirSync(folder).sort()) {
   console.log(name, first === require(file), first.is, text.length);
   first.touched = 1;
   const imported = (await import(file)).default;
-  console.log(name, fs.readFileSync(file, "utf8") === text, imported.is, imported.touched ?? "none", imported === first);
+  console.log(
+    name,
+    fs.readFileSync(file, "utf8") === text,
+    imported.is,
+    imported.touched ?? "none",
+    imported === first,
+  );
 }
 process.exit(0);

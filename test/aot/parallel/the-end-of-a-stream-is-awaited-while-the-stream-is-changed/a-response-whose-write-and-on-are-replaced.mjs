@@ -36,10 +36,18 @@ for (let turn = 0; turn < turns; turn++) {
     const on = res.on;
     let writes = 0;
     let listens = 0;
-    res.write = function (...args) { writes++; return write.apply(this, args); };
-    res.on = function (...args) { listens++; return on.apply(this, args); };
+    res.write = function (...args) {
+      writes++;
+      return write.apply(this, args);
+    };
+    res.on = function (...args) {
+      listens++;
+      return on.apply(this, args);
+    };
     probe("write and on replaced", res);
-    pipeline(Readable.from(pages()), res, error => lines.push("pipeline: " + (error ? error.code : "done") + " . writes " + writes + " . listens " + listens));
+    pipeline(Readable.from(pages()), res, error =>
+      lines.push("pipeline: " + (error ? error.code : "done") + " . writes " + writes + " . listens " + listens),
+    );
   });
   lines.push("body " + body);
 }

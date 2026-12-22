@@ -29,9 +29,27 @@ function tried(one) {
   }
 }
 let count = 0;
-for (let round = 0; round < 200; round++) count += sum([new Step(round, 1), new Step(2, -round)]).size() + sizeOf(new Step(1, round));
+for (let round = 0; round < 200; round++)
+  count += sum([new Step(round, 1), new Step(2, -round)]).size() + sizeOf(new Step(1, round));
 console.log(count);
-const others = [[], [1, 2], "text", 5, true, null, undefined, {}, () => 1, new Map([[1, 2]]), new Set([1]), Object.create(Step.prototype), 4n, Symbol.iterator, new (class extends Array {})(), [new Step(1, 2)]];
+const others = [
+  [],
+  [1, 2],
+  "text",
+  5,
+  true,
+  null,
+  undefined,
+  {},
+  () => 1,
+  new Map([[1, 2]]),
+  new Set([1]),
+  Object.create(Step.prototype),
+  4n,
+  Symbol.iterator,
+  new (class extends Array {})(),
+  [new Step(1, 2)],
+];
 console.log(others.map(tried).join());
 console.log(typeof all.Array, all.eval("typeof Array.prototype.size"), (0, eval)("[].size === undefined"));
 class Sized extends Array {
@@ -39,7 +57,12 @@ class Sized extends Array {
     return this.length * 10;
   }
 }
-console.log(tried(Sized.from([1, 2, 3])), tried(Object.assign([], { size: () => "own" })), tried({ size: () => "literal" }), tried(Object.assign(() => 1, { size: () => "function" })));
+console.log(
+  tried(Sized.from([1, 2, 3])),
+  tried(Object.assign([], { size: () => "own" })),
+  tried({ size: () => "literal" }),
+  tried(Object.assign(() => 1, { size: () => "function" })),
+);
 try {
   sum([new Step(1, 1), [2, 3]]);
 } catch (error) {

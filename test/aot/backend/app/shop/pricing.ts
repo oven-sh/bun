@@ -37,7 +37,13 @@ export function totalWeight(lines: Line[]): number {
   return lines.reduce((grams, line) => grams + line.weightGrams, 0);
 }
 
-export function priceOrder(shop: string, customer: Customer, order: Order, lines: Line[], rates: Rate[]): Quote | undefined {
+export function priceOrder(
+  shop: string,
+  customer: Customer,
+  order: Order,
+  lines: Line[],
+  rates: Rate[],
+): Quote | undefined {
   const options = rates.toSorted((a, b) => a.cents - b.cents);
   const chosen = options[0];
   if (!chosen) return undefined;

@@ -7,7 +7,9 @@ const T = {
   },
 };
 class Below extends Array {}
-Below.prototype[JSON.parse('"entries"')] = function* () { yield [7, "z"]; };
+Below.prototype[JSON.parse('"entries"')] = function* () {
+  yield [7, "z"];
+};
 const n = 6;
 for (let t = 0; t < n; t++) {
   let said;

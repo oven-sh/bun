@@ -4,7 +4,8 @@ import { greet as fromMid } from "./mid.mjs";
 import { greet as fromFile, other } from "./dep.cjs";
 import * as dep from "./dep.cjs";
 test("mocks", async () => {
-  const read = when => console.log(when, fromMid(), fromFile(), dep.greet(), useGreet(), viaSpace(), other, require("./dep.cjs").greet());
+  const read = when =>
+    console.log(when, fromMid(), fromFile(), dep.greet(), useGreet(), viaSpace(), other, require("./dep.cjs").greet());
   read("first");
   mock.module("./dep.cjs", () => ({ greet: () => "mock" }));
   read("mocked");

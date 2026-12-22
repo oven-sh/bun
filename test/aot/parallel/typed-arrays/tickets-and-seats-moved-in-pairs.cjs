@@ -81,12 +81,30 @@ for (let round = 0; round < 300; round++) {
   copyOwn(128);
   moveWithin(round % 40, (round * 7) % 60, 50);
   crossed(120);
-  between(100 + round % 20);
-  sum = sum + other[round & 127] + pairs[round & 127] + shorts[round & 127] + local(round) | 0;
+  between(100 + (round % 20));
+  sum = (sum + other[round & 127] + pairs[round & 127] + shorts[round & 127] + local(round)) | 0;
 }
 console.log(sum, pairs.join(), other.join(), shorts.join());
-const fill = () => { for (let at = 0; at < 128; at++) pairs[at] = at * 300 + 7; };
-for (const [from, to, count] of [[0, 1, 20], [1, 0, 20], [5, 6, 3], [6, 5, 3], [3, 3, 9], [1, 64, 30], [100, 20, 60], [20, 100, 60], [126, 0, 4], [0, 126, 4], [-1, 5, 4], [5, -1, 4], [0.5, 2, 3], [2, 0.5, 3], [200, 3, 2]]) {
+const fill = () => {
+  for (let at = 0; at < 128; at++) pairs[at] = at * 300 + 7;
+};
+for (const [from, to, count] of [
+  [0, 1, 20],
+  [1, 0, 20],
+  [5, 6, 3],
+  [6, 5, 3],
+  [3, 3, 9],
+  [1, 64, 30],
+  [100, 20, 60],
+  [20, 100, 60],
+  [126, 0, 4],
+  [0, 126, 4],
+  [-1, 5, 4],
+  [5, -1, 4],
+  [0.5, 2, 3],
+  [2, 0.5, 3],
+  [200, 3, 2],
+]) {
   fill();
   moveWithin(from, to, count);
   console.log(from, to, count, pairs.join(), Object.keys(pairs).length);

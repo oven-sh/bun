@@ -10,7 +10,13 @@ class Counter {
     return this.#hidden;
   }
 }
-const helpers = { alpha: 1, twice(value: number) { return value * 2; }, arrow: (value: number) => value + 1 };
+const helpers = {
+  alpha: 1,
+  twice(value: number) {
+    return value * 2;
+  },
+  arrow: (value: number) => value + 1,
+};
 for (let round = 0; round < 5; round++) {
   const source = new Counter();
   const made = Object.assign(Object.create(Counter.prototype), source) as Counter;
@@ -20,7 +26,22 @@ for (let round = 0; round < 5; round++) {
   } catch (error) {
     peeked = (error as Error).name;
   }
-  console.log(round, Object.keys(made).join(), Counter.has(made), Counter.has(source), made.run === source.run, made.run(), peeked);
+  console.log(
+    round,
+    Object.keys(made).join(),
+    Counter.has(made),
+    Counter.has(source),
+    made.run === source.run,
+    made.run(),
+    peeked,
+  );
   const copied = Object.assign(Object.create(null), helpers);
-  console.log(round, copied.twice === helpers.twice, copied.arrow === helpers.arrow, copied.twice(4), copied.arrow(4), Object.keys(copied).join());
+  console.log(
+    round,
+    copied.twice === helpers.twice,
+    copied.arrow === helpers.arrow,
+    copied.twice(4),
+    copied.arrow(4),
+    Object.keys(copied).join(),
+  );
 }

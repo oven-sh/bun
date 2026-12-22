@@ -66,9 +66,11 @@ const files = () => {
   const written: Record<string, string> = {};
   for (const name in cases) {
     const at = cases[name].lastIndexOf("SHOW ");
-    written[`planned-ahead-${name}.js`] = `// ${name.replaceAll("-", " ")}\n${head}${cases[name].slice(0, at)}async function look() { return ${cases[name].slice(at + 5)}; }\nconsole.log(String(await look()));\n`;
+    written[`planned-ahead-${name}.js`] =
+      `// ${name.replaceAll("-", " ")}\n${head}${cases[name].slice(0, at)}async function look() { return ${cases[name].slice(at + 5)}; }\nconsole.log(String(await look()));\n`;
   }
-  written["planned-ahead-text-too-long.todo.txt"] = "the text is never read, the operation that joins it goes, and with it the RangeError of a text that is too long: 40 for RangeError30\n";
+  written["planned-ahead-text-too-long.todo.txt"] =
+    "the text is never read, the operation that joins it goes, and with it the RangeError of a text that is too long: 40 for RangeError30\n";
   return written;
 };
 

@@ -15,12 +15,27 @@ const holder6 = { next: () => holder5.next() };
 const holder7 = { next: () => holder6.next() };
 if (index >= 0) source = holder7.next();
 
-const x = { build() { return { success: "own", outputs: [] }; }, ...source };
+const x = {
+  build() {
+    return { success: "own", outputs: [] };
+  },
+  ...source,
+};
 const seen = [];
 try {
   const result = await x.build({
     entrypoints: [join(process.cwd(), "entry.js")],
-    plugins: [{ name: "watch", setup(build) { build.onLoad({ filter: /entry\.js$/ }, args => { seen.push("loaded"); return undefined; }); } }],
+    plugins: [
+      {
+        name: "watch",
+        setup(build) {
+          build.onLoad({ filter: /entry\.js$/ }, args => {
+            seen.push("loaded");
+            return undefined;
+          });
+        },
+      },
+    ],
   });
   console.log(result.success, result.outputs.length, seen.join());
   if (result.outputs.length) console.log((await result.outputs[0].text()).includes("bundled"));

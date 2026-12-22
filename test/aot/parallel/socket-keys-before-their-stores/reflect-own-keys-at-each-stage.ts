@@ -6,7 +6,12 @@ const say = (line: string) => void lines.push(line);
 process.on("uncaughtException", error => say(`uncaught ${(error as Error).name}`));
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse, turn: number) => void;
 // Every connection serves so many requests, one behind the other, and is closed behind the last.
-async function connections(count: number, requestsOfEach: number, handler: Handler, onConnection: (socket: Socket, connection: number) => void = () => {}) {
+async function connections(
+  count: number,
+  requestsOfEach: number,
+  handler: Handler,
+  onConnection: (socket: Socket, connection: number) => void = () => {},
+) {
   let turn = 0;
   let connection = 0;
   let closed: () => void = () => {};
@@ -39,7 +44,8 @@ async function connections(count: number, requestsOfEach: number, handler: Handl
   await new Promise<void>(resolve => server.close(() => resolve()));
   console.log(lines.join("\n"));
 }
-const described = (keys: (string | symbol)[]) => keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
+const described = (keys: (string | symbol)[]) =>
+  keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
 function stages(req: http.IncomingMessage, res: http.ServerResponse, look: (stage: string) => void) {
   look("start");
   req.on("end", () => look("end of the request"));
@@ -56,7 +62,8 @@ const late = new Set<symbol>();
 function noteLateSymbols(atConnection: symbol[], socket: Socket) {
   for (const symbol of Object.getOwnPropertySymbols(socket)) if (!atConnection.includes(symbol)) late.add(symbol);
 }
-const byDescription = (symbols: Iterable<symbol>) => [...symbols].sort((a, b) => String(a.description).localeCompare(String(b.description)));
+const byDescription = (symbols: Iterable<symbol>) =>
+  [...symbols].sort((a, b) => String(a.description).localeCompare(String(b.description)));
 await connections(
   2,
   2,

@@ -138,8 +138,30 @@ const ways = {
   },
 };
 const sources = [{}, { size: 5 }, { label: 6 }, { size: 7, label: 8 }];
-for (const name of ["equal", "unequal", "unequalToOne", "greater", "greaterByOneTooFew", "atLeast", "atLeastNothing", "less", "lessOnTheOtherWay", "atMost"])
+for (const name of [
+  "equal",
+  "unequal",
+  "unequalToOne",
+  "greater",
+  "greaterByOneTooFew",
+  "atLeast",
+  "atLeastNothing",
+  "less",
+  "lessOnTheOtherWay",
+  "atMost",
+])
   console.log(name, sources.map(source => JSON.stringify(ways[name](source))).join(" "));
-for (const name of ["atMostOnTheOtherWay", "turned", "truth", "untruth", "truthOfOneAskedForTheSecond", "joined", "both", "inLoops", "read"])
+for (const name of [
+  "atMostOnTheOtherWay",
+  "turned",
+  "truth",
+  "untruth",
+  "truthOfOneAskedForTheSecond",
+  "joined",
+  "both",
+  "inLoops",
+  "read",
+])
   console.log(name, sources.map(source => JSON.stringify(ways[name](source))).join(" "));
-for (const other of sources) console.log("anotherList", sources.map(source => JSON.stringify(ways.anotherList(source, other))).join(" "));
+for (const other of sources)
+  console.log("anotherList", sources.map(source => JSON.stringify(ways.anotherList(source, other))).join(" "));

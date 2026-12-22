@@ -1,5 +1,12 @@
-function Parcel(weight) { this.weight = weight; this.sent = false; }
-function mark(parcel, at) { parcel.sent = true; parcel.sentAt = at; parcel.carrier = "van" + at; }
+function Parcel(weight) {
+  this.weight = weight;
+  this.sent = false;
+}
+function mark(parcel, at) {
+  parcel.sent = true;
+  parcel.sentAt = at;
+  parcel.carrier = "van" + at;
+}
 const out = [];
 for (let i = 0; i < 6; i++) {
   const parcel = new Parcel(i);

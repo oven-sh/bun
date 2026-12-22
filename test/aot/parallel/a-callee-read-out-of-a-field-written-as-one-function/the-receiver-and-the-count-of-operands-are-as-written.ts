@@ -1,6 +1,14 @@
 namespace Tools {
   export function whose(this: unknown, first?: unknown, second?: unknown): string {
-    return (this === Tools ? "the namespace" : typeof this) + " " + arguments.length + " " + String(first) + " " + String(second);
+    return (
+      (this === Tools ? "the namespace" : typeof this) +
+      " " +
+      arguments.length +
+      " " +
+      String(first) +
+      " " +
+      String(second)
+    );
   }
 }
 const said: string[] = [];

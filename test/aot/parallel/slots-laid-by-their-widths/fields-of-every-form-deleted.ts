@@ -1,50 +1,57 @@
 class Part {
-    name: string;
-    constructor(name: string) {
-        this.name = name;
-    }
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
 }
 
 class Mixed {
-    flag?: boolean = false;
-    count?: number = 1;
-    ratio?: number = 0.5;
-    text?: string = "t";
-    part?: Part = new Part("p");
-    call?: () => number = () => 7;
-    otherFlag: boolean = true;
-    otherCount: number = 2;
-    otherRatio: number = 1.5;
-    otherText: string = "u";
-    otherPart: Part = new Part("q");
-    otherCall: () => number = () => 8;
+  flag?: boolean = false;
+  count?: number = 1;
+  ratio?: number = 0.5;
+  text?: string = "t";
+  part?: Part = new Part("p");
+  call?: () => number = () => 7;
+  otherFlag: boolean = true;
+  otherCount: number = 2;
+  otherRatio: number = 1.5;
+  otherText: string = "u";
+  otherPart: Part = new Part("q");
+  otherCall: () => number = () => 8;
 }
 
 function describe(value: unknown): string {
-    if (typeof value === "function")
-        return "function " + String(value());
-    if (typeof value === "object" && value !== null)
-        return "object " + String((value as Part).name);
-    return typeof value + " " + String(value);
+  if (typeof value === "function") return "function " + String(value());
+  if (typeof value === "object" && value !== null) return "object " + String((value as Part).name);
+  return typeof value + " " + String(value);
 }
 
 function show(mixed: Mixed): string {
-    return [
-        describe(mixed.flag), describe(mixed.count), describe(mixed.ratio), describe(mixed.text), describe(mixed.part), describe(mixed.call),
-        describe(mixed.otherFlag), describe(mixed.otherCount), describe(mixed.otherRatio), describe(mixed.otherText), describe(mixed.otherPart), describe(mixed.otherCall),
-    ].join(" | ");
+  return [
+    describe(mixed.flag),
+    describe(mixed.count),
+    describe(mixed.ratio),
+    describe(mixed.text),
+    describe(mixed.part),
+    describe(mixed.call),
+    describe(mixed.otherFlag),
+    describe(mixed.otherCount),
+    describe(mixed.otherRatio),
+    describe(mixed.otherText),
+    describe(mixed.otherPart),
+    describe(mixed.otherCall),
+  ].join(" | ");
 }
 
 function keys(mixed: Mixed): string {
-    return Object.keys(mixed).join(",");
+  return Object.keys(mixed).join(",");
 }
 
 function collect(): void {
-    let garbage: Part[] = [];
-    for (let i = 0; i < 2000; i++)
-        garbage.push(new Part("garbage " + i));
-    garbage = [];
-    Bun.gc(true);
+  let garbage: Part[] = [];
+  for (let i = 0; i < 2000; i++) garbage.push(new Part("garbage " + i));
+  garbage = [];
+  Bun.gc(true);
 }
 
 const mixed = new Mixed();

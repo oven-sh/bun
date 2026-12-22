@@ -1,28 +1,38 @@
 // Expressions compiled to automata: a parser, Thompson's construction, subsets, minimal machines, matching by sets of states, texts drawn from a machine
-type Ast = {
-  kind: "empty"
-} | {
-  kind: "set";
-  ranges: readonly (readonly [number, number])[]
-} | {
-  kind: "seq";
-  list: Ast[]
-} | {
-  kind: "alt";
-  list: Ast[]
-} | {
-  kind: "repeat";
-  of: Ast;
-  min: number;
-  max: number
-} | {
-  kind: "group";
-  of: Ast;
-  index: number
-};
+type Ast =
+  | {
+      kind: "empty";
+    }
+  | {
+      kind: "set";
+      ranges: readonly (readonly [number, number])[];
+    }
+  | {
+      kind: "seq";
+      list: Ast[];
+    }
+  | {
+      kind: "alt";
+      list: Ast[];
+    }
+  | {
+      kind: "repeat";
+      of: Ast;
+      min: number;
+      max: number;
+    }
+  | {
+      kind: "group";
+      of: Ast;
+      index: number;
+    };
 const ALL: readonly [number, number] = [0, 127];
 class PatternError extends SyntaxError {
-  constructor(message: string, readonly pattern: string, readonly at: number) {
+  constructor(
+    message: string,
+    readonly pattern: string,
+    readonly at: number,
+  ) {
     super(`${message} at ${at} of /${pattern}/`);
     this.name = "PatternError";
   }
@@ -30,11 +40,20 @@ class PatternError extends SyntaxError {
 class PatternParser {
   #i = 0;
   groups = 0;
-  constructor(readonly text: string) {
-  }
+  constructor(readonly text: string) {}
   static readonly classes: Record<string, (readonly [number, number])[]> = {
-    d: [[48, 57]], w: [[48, 57], [65, 90], [95, 95], [97, 122]], s: [[9, 13], [32, 32]]
-};
+    d: [[48, 57]],
+    w: [
+      [48, 57],
+      [65, 90],
+      [95, 95],
+      [97, 122],
+    ],
+    s: [
+      [9, 13],
+      [32, 32],
+    ],
+  };
   static negate(ranges: readonly (readonly [number, number])[]): (readonly [number, number])[] {
     const out: [number, number][] = [];
     let from = 0;
@@ -59,19 +78,26 @@ class PatternParser {
       this.#i++;
       list.push(this.#seq());
     }
-    return list.length === 1 ? list[0] : {
-      kind: "alt", list
-  };
+    return list.length === 1
+      ? list[0]
+      : {
+          kind: "alt",
+          list,
+        };
   }
   #seq(): Ast {
     const list: Ast[] = [];
-    while (this.#i < this.text.length &&
-      !"|)".includes(this.text[this.#i])) list.push(this.#repeat());
-    return list.length === 0 ? {
-      kind: "empty"
-  } : list.length === 1 ? list[0] : {
-      kind: "seq", list
-  };
+    while (this.#i < this.text.length && !"|)".includes(this.text[this.#i])) list.push(this.#repeat());
+    return list.length === 0
+      ? {
+          kind: "empty",
+        }
+      : list.length === 1
+        ? list[0]
+        : {
+            kind: "seq",
+            list,
+          };
   }
   #repeat(): Ast {
     let of = this.#atom();
@@ -88,11 +114,14 @@ class PatternParser {
         max = m![2] ? (m![3] ? +m![3] : Infinity) : min;
         if (max < min) this.#fail("repeat out of order");
         this.#i += m![0].length - 1;
-    } else return of;
+      } else return of;
       this.#i++;
       of = {
-        kind: "repeat", of, min, max
-    };
+        kind: "repeat",
+        of,
+        min,
+        max,
+      };
     }
   }
   #escape(): (readonly [number, number])[] {
@@ -115,9 +144,13 @@ class PatternParser {
           this.#i--;
           this.#fail("open group");
         }
-        return plain ? of : {
-          kind: "group", of, index
-      };
+        return plain
+          ? of
+          : {
+              kind: "group",
+              of,
+              index,
+            };
       }
       case "[": {
         const not = this.text[this.#i] === "^";
@@ -135,32 +168,40 @@ class PatternParser {
             continue;
           }
           const a = x.charCodeAt(0);
-          if (this.text[this.#i] === "-" && this.text[this.#i + 1] !== "]" &&
-            this.text[this.#i + 1] !== undefined) {
+          if (this.text[this.#i] === "-" && this.text[this.#i + 1] !== "]" && this.text[this.#i + 1] !== undefined) {
             const b = this.text.charCodeAt(this.#i + 1);
             this.#i += 2;
             if (b < a) this.#fail("range out of order");
             ranges.push([a, b]);
-        } else ranges.push([a, a]);
+          } else ranges.push([a, a]);
         }
         this.#i++;
         return {
-          kind: "set", ranges: not ? PatternParser.negate(ranges) : ranges
-      };
+          kind: "set",
+          ranges: not ? PatternParser.negate(ranges) : ranges,
+        };
       }
-      case ".": return {
-        kind: "set", ranges: PatternParser.negate([[10, 10]])
-    };
-      case "\\": return {
-        kind: "set", ranges: this.#escape()
-    };
-      case "*": case "+": case "?": this.#i--;
-      return this.#fail("nothing to repeat");
+      case ".":
+        return {
+          kind: "set",
+          ranges: PatternParser.negate([[10, 10]]),
+        };
+      case "\\":
+        return {
+          kind: "set",
+          ranges: this.#escape(),
+        };
+      case "*":
+      case "+":
+      case "?":
+        this.#i--;
+        return this.#fail("nothing to repeat");
       default: {
         const code = c.charCodeAt(0);
         return {
-          kind: "set", ranges: [[code, code]]
-      };
+          kind: "set",
+          ranges: [[code, code]],
+        };
       }
     }
   }
@@ -172,15 +213,15 @@ class NfaState {
   readonly edges: {
     readonly from: number;
     readonly to: number;
-    readonly state: NfaState
-}[] = [];
+    readonly state: NfaState;
+  }[] = [];
   static reset() {
     NfaState.#next = 0;
   }
 }
 interface Fragment {
   start: NfaState;
-  end: NfaState
+  end: NfaState;
 }
 class Nfa {
   readonly start: NfaState;
@@ -196,40 +237,49 @@ class Nfa {
   #build(a: Ast): Fragment {
     switch (a.kind) {
       case "empty": {
-        const s = new NfaState(), e = new NfaState();
+        const s = new NfaState(),
+          e = new NfaState();
         s.free.push(e);
         return {
-          start: s, end: e
-      };
+          start: s,
+          end: e,
+        };
       }
       case "set": {
-        const s = new NfaState(), e = new NfaState();
+        const s = new NfaState(),
+          e = new NfaState();
         for (const [from, to] of a.ranges) s.edges.push({ from, to, state: e });
         return {
-          start: s, end: e
-      };
+          start: s,
+          end: e,
+        };
       }
-      case "group": return this.#build(a.of);
+      case "group":
+        return this.#build(a.of);
       case "seq": {
         const parts = a.list.map(x => this.#build(x));
         for (let i = 1; i < parts.length; i++) parts[i - 1].end.free.push(parts[i].start);
         return {
-          start: parts[0].start, end: parts[parts.length - 1].end
-      };
+          start: parts[0].start,
+          end: parts[parts.length - 1].end,
+        };
       }
       case "alt": {
-        const s = new NfaState(), e = new NfaState();
+        const s = new NfaState(),
+          e = new NfaState();
         for (const x of a.list) {
           const f = this.#build(x);
           s.free.push(f.start);
           f.end.free.push(e);
         }
         return {
-          start: s, end: e
-      };
+          start: s,
+          end: e,
+        };
       }
       case "repeat": {
-        const s = new NfaState(), e = new NfaState();
+        const s = new NfaState(),
+          e = new NfaState();
         let at = s;
         for (let i = 0; i < a.min; i++) {
           const f = this.#build(a.of);
@@ -240,7 +290,7 @@ class Nfa {
           const f = this.#build(a.of);
           at.free.push(f.start, e);
           f.end.free.push(f.start, e);
-      } else {
+        } else {
           at.free.push(e);
           for (let i = a.min; i < a.max; i++) {
             const f = this.#build(a.of);
@@ -250,41 +300,49 @@ class Nfa {
           }
         }
         return {
-          start: s, end: e
-      };
+          start: s,
+          end: e,
+        };
       }
     }
   }
   static closure(states: Iterable<NfaState>): NfaState[] {
-    const seen = new Set<NfaState>(states), stack = [...seen];
-    while (stack.length) for (const s of stack.pop()!.free) if (!seen.has(s)) {
-      seen.add(s);
-      stack.push(s);
-    }
+    const seen = new Set<NfaState>(states),
+      stack = [...seen];
+    while (stack.length)
+      for (const s of stack.pop()!.free)
+        if (!seen.has(s)) {
+          seen.add(s);
+          stack.push(s);
+        }
     return [...seen].sort((a, b) => a.id - b.id);
   }
   test(text: string): boolean {
     let now = Nfa.closure([this.start]);
     for (let i = 0; i < text.length && now.length; i++) {
-      const c = text.charCodeAt(i), next = new Set<NfaState>();
-      for (const s of now) for (const e of s.edges) if (c >= e.from &&
-        c <= e.to) next.add(e.state);
+      const c = text.charCodeAt(i),
+        next = new Set<NfaState>();
+      for (const s of now) for (const e of s.edges) if (c >= e.from && c <= e.to) next.add(e.state);
       now = Nfa.closure(next);
     }
     return now.includes(this.end);
   }
 }
 class Dfa {
-  private constructor(readonly table: Int16Array[], readonly accepting: Uint8Array,
-    readonly classes: Uint8Array, readonly representatives: number[]) {
-  }
+  private constructor(
+    readonly table: Int16Array[],
+    readonly accepting: Uint8Array,
+    readonly classes: Uint8Array,
+    readonly representatives: number[],
+  ) {}
   get size() {
     return this.table.length;
   }
   static from(nfa: Nfa, limit = 2000): Dfa {
     const starts = Nfa.closure([nfa.start]);
     const marks = new Set<number>([0, 128]);
-    const visit = [...starts], seen = new Set(visit);
+    const visit = [...starts],
+      seen = new Set(visit);
     while (visit.length) {
       const s = visit.pop()!;
       for (const e of s.edges) {
@@ -295,13 +353,15 @@ class Dfa {
           visit.push(e.state);
         }
       }
-      for (const f of s.free) if (!seen.has(f)) {
-        seen.add(f);
-        visit.push(f);
-      }
+      for (const f of s.free)
+        if (!seen.has(f)) {
+          seen.add(f);
+          visit.push(f);
+        }
     }
     const points = [...marks].filter(p => p <= 128).sort((a, b) => a - b);
-    const classes = new Uint8Array(128), representatives: number[] = [];
+    const classes = new Uint8Array(128),
+      representatives: number[] = [];
     for (let i = 0; i + 1 < points.length; i++) {
       representatives.push(points[i]);
       classes.fill(i, points[i], points[i + 1]);
@@ -313,11 +373,12 @@ class Dfa {
     for (let i = 0; i < sets.length; i++) {
       const row = new Int16Array(representatives.length).fill(-1);
       for (let k = 0; k < representatives.length; k++) {
-        const c = representatives[k], next = new Set<NfaState>();
-        for (const s of sets[i]) for (const e of s.edges) if (c >= e.from &&
-          c <= e.to) next.add(e.state);
+        const c = representatives[k],
+          next = new Set<NfaState>();
+        for (const s of sets[i]) for (const e of s.edges) if (c >= e.from && c <= e.to) next.add(e.state);
         if (!next.size) continue;
-        const list = Nfa.closure(next), id = key(list);
+        const list = Nfa.closure(next),
+          id = key(list);
         let to = ids.get(id);
         if (to === undefined) {
           to = sets.length;
@@ -329,11 +390,16 @@ class Dfa {
       }
       table.push(row);
     }
-    return new Dfa(table, Uint8Array.from(sets, s => (s.includes(nfa.end) ? 1 : 0)), classes,
-      representatives);
+    return new Dfa(
+      table,
+      Uint8Array.from(sets, s => (s.includes(nfa.end) ? 1 : 0)),
+      classes,
+      representatives,
+    );
   }
   minimal(): Dfa {
-    const n = this.size, dead = n;
+    const n = this.size,
+      dead = n;
     let group = new Int32Array(n + 1);
     for (let i = 0; i < n; i++) group[i] = this.accepting[i];
     group[dead] = 0;
@@ -359,8 +425,13 @@ class Dfa {
     const order = new Map<number, number>();
     const queue = [0];
     const first: number[] = [];
-    if (group[0] === deadGroup) return new Dfa([new Int16Array(this.representatives.length).fill(-1)],
-      Uint8Array.of(0), this.classes, this.representatives);
+    if (group[0] === deadGroup)
+      return new Dfa(
+        [new Int16Array(this.representatives.length).fill(-1)],
+        Uint8Array.of(0),
+        this.classes,
+        this.representatives,
+      );
     order.set(group[0], 0);
     first.push(0);
     while (queue.length) {
@@ -373,9 +444,12 @@ class Dfa {
         queue.push(to);
       }
     }
-    return new Dfa(first.map(i => this.table[i].map(to => (to < 0 ||
-      group[to] === deadGroup ? -1 : order.get(group[to])!))), Uint8Array.from(first,
-      i => this.accepting[i]), this.classes, this.representatives);
+    return new Dfa(
+      first.map(i => this.table[i].map(to => (to < 0 || group[to] === deadGroup ? -1 : order.get(group[to])!))),
+      Uint8Array.from(first, i => this.accepting[i]),
+      this.classes,
+      this.representatives,
+    );
   }
   test(text: string): boolean {
     let s = 0;
@@ -388,7 +462,8 @@ class Dfa {
     return this.accepting[s] === 1;
   }
   longest(text: string, from: number): number {
-    let s = 0, best = this.accepting[0] ? from : -1;
+    let s = 0,
+      best = this.accepting[0] ? from : -1;
     for (let i = from; i < text.length; i++) {
       const c = text.charCodeAt(i);
       if (c > 127) break;
@@ -399,12 +474,12 @@ class Dfa {
     return best;
   }
   *matches(text: string): Generator<[number, number]> {
-    for (let i = 0; i <= text.length; ) {
+    for (let i = 0; i <= text.length;) {
       const end = this.longest(text, i);
       if (end > i) {
         yield [i, end];
         i = end;
-    } else i++;
+      } else i++;
     }
   }
   samples(limit: number, length: number): string[] {
@@ -415,23 +490,23 @@ class Dfa {
       if (text.length === length) return;
       for (let c = 0; c < this.representatives.length; c++) {
         const to = this.table[s][c];
-        if (to >= 0) walk(to, text + String.fromCharCode(Math.max(33,
-          this.representatives[c])));
+        if (to >= 0) walk(to, text + String.fromCharCode(Math.max(33, this.representatives[c])));
       }
-  };
+    };
     walk(0, "");
     return out;
   }
   count(length: number): bigint {
-    let now = new Map<number, bigint>([[0, 1n]]), total = this.accepting[0] ? 1n : 0n;
-    const sizes = this.representatives.map((_,
-      i) => BigInt(this.classes.filter(c => c === i).length));
+    let now = new Map<number, bigint>([[0, 1n]]),
+      total = this.accepting[0] ? 1n : 0n;
+    const sizes = this.representatives.map((_, i) => BigInt(this.classes.filter(c => c === i).length));
     for (let l = 0; l < length; l++) {
       const next = new Map<number, bigint>();
-      for (const [s, n] of now) for (let c = 0; c < sizes.length; c++) {
-        const to = this.table[s][c];
-        if (to >= 0) next.set(to, (next.get(to) ?? 0n) + n * sizes[c]);
-      }
+      for (const [s, n] of now)
+        for (let c = 0; c < sizes.length; c++) {
+          const to = this.table[s][c];
+          if (to >= 0) next.set(to, (next.get(to) ?? 0n) + n * sizes[c]);
+        }
       now = next;
       for (const [s, n] of now) if (this.accepting[s]) total += n;
     }
@@ -441,83 +516,146 @@ class Dfa {
 class Scanner<K extends string> {
   readonly #rules: {
     kind: K;
-    dfa: Dfa
-}[];
+    dfa: Dfa;
+  }[];
   constructor(rules: Record<K, string>) {
-    this.#rules = (Object.keys(rules) as K[]).map(kind => ({ kind,
-      dfa: Dfa.from(new Nfa(new PatternParser(rules[kind]).parse())).minimal() }));
+    this.#rules = (Object.keys(rules) as K[]).map(kind => ({
+      kind,
+      dfa: Dfa.from(new Nfa(new PatternParser(rules[kind]).parse())).minimal(),
+    }));
   }
   *scan(text: string): Generator<{
     kind: K | "error";
-    text: string
-  }
-  > {
-    for (let i = 0; i < text.length; ) {
+    text: string;
+  }> {
+    for (let i = 0; i < text.length;) {
       let best: {
         kind: K;
-        end: number
-    } | null = null;
+        end: number;
+      } | null = null;
       for (const { kind, dfa } of this.#rules) {
         const end = dfa.longest(text, i);
-        if (end > i && (!best || end > best.end)) best = {
-          kind, end
-      };
+        if (end > i && (!best || end > best.end))
+          best = {
+            kind,
+            end,
+          };
       }
       if (!best) {
         yield {
-          kind: "error", text: text[i]
-      };
+          kind: "error",
+          text: text[i],
+        };
         i++;
         continue;
       }
       yield {
-        kind: best.kind, text: text.slice(i, best.end)
-    };
+        kind: best.kind,
+        text: text.slice(i, best.end),
+      };
       i = best.end;
     }
   }
 }
-const patterns = ["a*b", "(a|b)*abb", "[a-c]{2,4}", "\\d+(\\.\\d+)?", "(foo|bar)+baz?",
-  "x?y?z?", "([0-9a-f]{2}:){3}[0-9a-f]{2}", "(a?){5}a{5}", "[^\\w\\s]+",
-  "\\w+@\\w+\\.(com|org)", "(ab|cd|ef)*(gh)?", "", "(a|aa|aaa)*b", ".*end"];
-const texts = ["", "b", "aab", "abb", "babb", "abc", "abcd", "abcde", "3", "3.14", "3.",
-  "foobarbaz", "barba", "xz", "yx", "0a:1b:2c:3d", "0a:1b:2c", "aaaaa", "aaaaaaaaaa", "!?#",
-  "me@x.com", "me@x.net", "abcdgh", "the end", "end\nend"];
-let differ = 0, tested = 0;
+const patterns = [
+  "a*b",
+  "(a|b)*abb",
+  "[a-c]{2,4}",
+  "\\d+(\\.\\d+)?",
+  "(foo|bar)+baz?",
+  "x?y?z?",
+  "([0-9a-f]{2}:){3}[0-9a-f]{2}",
+  "(a?){5}a{5}",
+  "[^\\w\\s]+",
+  "\\w+@\\w+\\.(com|org)",
+  "(ab|cd|ef)*(gh)?",
+  "",
+  "(a|aa|aaa)*b",
+  ".*end",
+];
+const texts = [
+  "",
+  "b",
+  "aab",
+  "abb",
+  "babb",
+  "abc",
+  "abcd",
+  "abcde",
+  "3",
+  "3.14",
+  "3.",
+  "foobarbaz",
+  "barba",
+  "xz",
+  "yx",
+  "0a:1b:2c:3d",
+  "0a:1b:2c",
+  "aaaaa",
+  "aaaaaaaaaa",
+  "!?#",
+  "me@x.com",
+  "me@x.net",
+  "abcdgh",
+  "the end",
+  "end\nend",
+];
+let differ = 0,
+  tested = 0;
 for (const p of patterns) {
   const nfa = new Nfa(new PatternParser(p).parse());
-  const dfa = Dfa.from(nfa), small = dfa.minimal();
+  const dfa = Dfa.from(nfa),
+    small = dfa.minimal();
   const real = new RegExp(`^(?:${p})$`);
-  const row = texts.map(t => {
-    tested++;
-    const a = nfa.test(t), b = dfa.test(t), c = small.test(t), d = real.test(t);
-    if (a !== b || b !== c || (c !== d && !t.includes("\n"))) differ++;
-    return c ? 1 : 0;
-}).join("");
-  console.log(p || "(empty)", nfa.size, dfa.size, small.size, row, small.samples(3,
-    6).join(","), String(small.count(6)));
+  const row = texts
+    .map(t => {
+      tested++;
+      const a = nfa.test(t),
+        b = dfa.test(t),
+        c = small.test(t),
+        d = real.test(t);
+      if (a !== b || b !== c || (c !== d && !t.includes("\n"))) differ++;
+      return c ? 1 : 0;
+    })
+    .join("");
+  console.log(
+    p || "(empty)",
+    nfa.size,
+    dfa.size,
+    small.size,
+    row,
+    small.samples(3, 6).join(","),
+    String(small.count(6)),
+  );
 }
 console.log("differ", differ, tested);
-const scanner = new Scanner({ number: "\\d+(\\.\\d+)?", word: "[A-Za-z_]\\w*", space: "\\s+",
-  string: '"[^"]*"', op: "(==|<=|>=|=>|[-+*/=<>();{}])" });
-let counts: Record<string, number> = {
-}, length = 0;
-for (let i = 0; i < 500; i++) for (const t of scanner.scan(`let x${i} = (${i} + 2.5) * "text ${i}" ; if (a <= b${i % 7}) { f(x) ; } @ 1.2.3`)) {
-  counts[t.kind] = (counts[t.kind] ?? 0) + 1;
-  length += t.text.length;
-}
+const scanner = new Scanner({
+  number: "\\d+(\\.\\d+)?",
+  word: "[A-Za-z_]\\w*",
+  space: "\\s+",
+  string: '"[^"]*"',
+  op: "(==|<=|>=|=>|[-+*/=<>();{}])",
+});
+let counts: Record<string, number> = {},
+  length = 0;
+for (let i = 0; i < 500; i++)
+  for (const t of scanner.scan(`let x${i} = (${i} + 2.5) * "text ${i}" ; if (a <= b${i % 7}) { f(x) ; } @ 1.2.3`)) {
+    counts[t.kind] = (counts[t.kind] ?? 0) + 1;
+    length += t.text.length;
+  }
 console.log(JSON.stringify(counts), length);
 const words = Dfa.from(new Nfa(new PatternParser("[a-z]+(ing|ed)").parse())).minimal();
 const prose = "he was running and jumped singing while the red king fed " + "x".repeat(50);
 let found = 0;
 for (let i = 0; i < 2000; i++) for (const [a, b] of words.matches(prose)) found += b - a;
 console.log(found, [...words.matches(prose)].map(([a, b]) => prose.slice(a, b)).join());
-for (const bad of ["(", "a)", "*a", "[b-a]", "[a", "a{3,1}", "a{x}", "\\"]) try {
-  new PatternParser(bad).parse();
-  console.log("fine", bad);
-} catch (e) {
-  console.log((e as Error).name, (e as Error).message);
-}
+for (const bad of ["(", "a)", "*a", "[b-a]", "[a", "a{3,1}", "a{x}", "\\"])
+  try {
+    new PatternParser(bad).parse();
+    console.log("fine", bad);
+  } catch (e) {
+    console.log((e as Error).name, (e as Error).message);
+  }
 try {
   Dfa.from(new Nfa(new PatternParser("(a|b)*a(a|b){12}").parse()), 500);
 } catch (e) {

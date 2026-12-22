@@ -1,6 +1,8 @@
 function walk(depth: number, width: number): number {
   let total = depth;
-  function add(x: number) { total += x; }
+  function add(x: number) {
+    total += x;
+  }
   for (let i = 0; i < width; i++) add(depth ? walk(depth - 1, width) : i);
   add(1);
   return total;

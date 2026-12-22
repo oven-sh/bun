@@ -15,12 +15,18 @@ class Pairs extends Array {
   }
 }
 function run(a, b, c) {
-  const scores = new Scores([["x", a], ["y", b], ["z", c]]);
+  const scores = new Scores([
+    ["x", a],
+    ["y", b],
+    ["z", c],
+  ]);
   const list = Pairs.of(a, b, c);
   const out = [];
   for (const name of scores.above(b - 1)) out.push(name);
   for (const [left, right] of list.pairs()) out.push(right - left);
-  return out.join() + " " + scores.sum() + " " + list.map(n => n * 2).length + (list.filter(n => n === a) instanceof Pairs);
+  return (
+    out.join() + " " + scores.sum() + " " + list.map(n => n * 2).length + (list.filter(n => n === a) instanceof Pairs)
+  );
 }
 console.log(run(1, 2, 3));
 console.log(run(30, 20, 10));

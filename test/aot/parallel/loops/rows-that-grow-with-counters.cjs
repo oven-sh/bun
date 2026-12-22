@@ -1,6 +1,13 @@
 // STATISTIC: RowStoresMaybeAppending >= 4
 // Rows that start as a literal of constants, [] above all, grow with the counter of the loop that fills them: c[i] = []; for (..) c[i][j] = ... Rows that end, change or are no arrays in the meantime give the answers of the written loop.
-const show = value => (value === undefined ? "u" : Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + Array.from(value, (x, i) => (i in value ? show(x) : "!")).join() + "]" + value.length : String(value));
+const show = value =>
+  value === undefined
+    ? "u"
+    : Object.is(value, -0)
+      ? "-0"
+      : Array.isArray(value)
+        ? "[" + Array.from(value, (x, i) => (i in value ? show(x) : "!")).join() + "]" + value.length
+        : String(value);
 const table = {
   halves(a, n, m) {
     const c = [];
@@ -30,7 +37,9 @@ const table = {
     const d = [];
     for (let i = 0; i <= n; i++) {
       d[i] = [];
-      for (let j = 0; j <= m; j++) d[i][j] = i === 0 || j === 0 ? 0 : a[i - 1][j - 1] > 0 ? d[i - 1][j - 1] + 1 : Math.max(d[i - 1][j], d[i][j - 1]);
+      for (let j = 0; j <= m; j++)
+        d[i][j] =
+          i === 0 || j === 0 ? 0 : a[i - 1][j - 1] > 0 ? d[i - 1][j - 1] + 1 : Math.max(d[i - 1][j], d[i][j - 1]);
     }
     return d;
   },
@@ -83,11 +92,22 @@ const table = {
   },
 };
 const rows = (n, m, f) => Array.from({ length: n }, (_, i) => Array.from({ length: m }, (_, j) => f(i, j)));
-const makes = [(i, j) => Math.sin(i * 7 + j * 3 + 1), (i, j) => i * 3 - j, (i, j) => (j === 4 ? NaN : i - j), (i, j) => (i === 2 ? "x" + j : -0)];
+const makes = [
+  (i, j) => Math.sin(i * 7 + j * 3 + 1),
+  (i, j) => i * 3 - j,
+  (i, j) => (j === 4 ? NaN : i - j),
+  (i, j) => (i === 2 ? "x" + j : -0),
+];
 globalThis["growing" + process.pid] = table;
 for (const name of Object.keys(table)) {
   const line = [];
-  for (const [n, m] of [[1, 1], [2, 0], [3, 6], [4, 30], [2, 300]]) {
+  for (const [n, m] of [
+    [1, 1],
+    [2, 0],
+    [3, 6],
+    [4, 30],
+    [2, 300],
+  ]) {
     let hash = 0;
     for (const make of makes) {
       for (const change of [0, 1, 2]) {

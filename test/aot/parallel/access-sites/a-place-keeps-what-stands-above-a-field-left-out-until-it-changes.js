@@ -5,14 +5,109 @@
 // The collector runs in between. An instance that has the property, and one that has gained other properties, come to the same place.
 // EACH PLACE IS WARMED ON ITS OWN: every way has a reader of its own for each of the three beginnings, asked 3,000 times before anything changes.
 // The ways run in text that the build has not seen, so nothing is known of what a reader is handed and no reader is copied into its caller.
-class Request { constructor(n, signal) { this.n = n; if (signal !== undefined) this.signal = signal; } }
-class First { constructor() { this.signal = "of a first kind"; this.a = 1; } }
-class Second { constructor() { this.b = 1; this.signal = "of a second kind"; } }
-class Third { constructor() { this.c = 1; this.d = 2; this.signal = "of a third kind"; } }
-class Fourth { constructor() { this.e = 1; this.f = 2; this.g = 3; this.signal = "of a fourth kind"; } }
-const others = [new First, new Second, new Third, new Fourth];
-const readers = [o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal];
-console.log(new Function("readers", "others", "Request", "collect", `
+class Request {
+  constructor(n, signal) {
+    this.n = n;
+    if (signal !== undefined) this.signal = signal;
+  }
+}
+class First {
+  constructor() {
+    this.signal = "of a first kind";
+    this.a = 1;
+  }
+}
+class Second {
+  constructor() {
+    this.b = 1;
+    this.signal = "of a second kind";
+  }
+}
+class Third {
+  constructor() {
+    this.c = 1;
+    this.d = 2;
+    this.signal = "of a third kind";
+  }
+}
+class Fourth {
+  constructor() {
+    this.e = 1;
+    this.f = 2;
+    this.g = 3;
+    this.signal = "of a fourth kind";
+  }
+}
+const others = [new First(), new Second(), new Third(), new Fourth()];
+const readers = [
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+];
+console.log(
+  new Function(
+    "readers",
+    "others",
+    "Request",
+    "collect",
+    `
     const lines = [];
     let next = 0;
     const filledAnew = n => { try { return new Request(n, "its own too"); } catch (error) { return { signal: "refused: " + error.constructor.name }; } };
@@ -60,4 +155,6 @@ console.log(new Function("readers", "others", "Request", "collect", `
         }
     }
     return lines.join("\\n");
-`)(readers, others, Request, () => Bun.gc(true)));
+`,
+  )(readers, others, Request, () => Bun.gc(true)),
+);

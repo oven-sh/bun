@@ -2,5 +2,11 @@
 "use strict";
 const show = list => list.length + ":" + JSON.stringify(list);
 const make = n => Array.from({ length: n }, (_, i) => i + 1);
-function f(v, w) { for (let i = 0; i + 2 < w.length; i += 3) { v[i] = i + 7; v[i + 1] = i + 7; } return v; }
+function f(v, w) {
+  for (let i = 0; i + 2 < w.length; i += 3) {
+    v[i] = i + 7;
+    v[i + 1] = i + 7;
+  }
+  return v;
+}
 for (const n of [0, 1, 2, 3, 8]) console.log(n, show(f(make(n), make(9))), show(f(make(9), make(n))));

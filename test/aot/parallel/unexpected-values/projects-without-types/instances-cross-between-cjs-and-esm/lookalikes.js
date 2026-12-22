@@ -14,13 +14,35 @@ module.exports = function lookalikes(Account) {
     }
   }
   return {
-    real: function () { return new Account("real", 1); },
-    heir: function () { return new Savings("heir", 1); },
-    old: function () { return new OldAccount("old", 1); },
-    literal: function () { return { owner: "literal", balance: "1", deposit: function (amount) { return this.balance += amount; } }; },
-    created: function () { return Object.create(Account.prototype); },
-    proxied: function () { return new Proxy(new Account("proxied", 1), {}); },
-    textBalance: function () { return new Account("text balance", "1"); },
-    reparented: function () { return Object.setPrototypeOf(new Account("reparented", 1), OldAccount.prototype); },
+    real: function () {
+      return new Account("real", 1);
+    },
+    heir: function () {
+      return new Savings("heir", 1);
+    },
+    old: function () {
+      return new OldAccount("old", 1);
+    },
+    literal: function () {
+      return {
+        owner: "literal",
+        balance: "1",
+        deposit: function (amount) {
+          return (this.balance += amount);
+        },
+      };
+    },
+    created: function () {
+      return Object.create(Account.prototype);
+    },
+    proxied: function () {
+      return new Proxy(new Account("proxied", 1), {});
+    },
+    textBalance: function () {
+      return new Account("text balance", "1");
+    },
+    reparented: function () {
+      return Object.setPrototypeOf(new Account("reparented", 1), OldAccount.prototype);
+    },
   };
 };

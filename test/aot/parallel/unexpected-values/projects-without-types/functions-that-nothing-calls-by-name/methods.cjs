@@ -7,7 +7,18 @@ function App() {
     return this;
   };
 });
-var extras = { describe: function () { return this.routes.join(", "); }, count: function () { return this.routes.length; } };
+var extras = {
+  describe: function () {
+    return this.routes.join(", ");
+  },
+  count: function () {
+    return this.routes.length;
+  },
+};
 for (var name in extras) App.prototype[name] = extras[name];
-Object.defineProperty(App.prototype, "first", { get: function () { return this.routes[0]; } });
+Object.defineProperty(App.prototype, "first", {
+  get: function () {
+    return this.routes[0];
+  },
+});
 module.exports = App;

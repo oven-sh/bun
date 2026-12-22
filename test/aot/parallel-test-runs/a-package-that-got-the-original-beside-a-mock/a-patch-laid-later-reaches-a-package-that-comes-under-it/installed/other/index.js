@@ -1,1 +1,2 @@
-import { x } from "../../k.js"; export const p = () => "other " + x;
+import { x } from "../../k.js";
+export const p = () => "other " + x;

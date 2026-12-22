@@ -1,4 +1,7 @@
-const stores = new Function("ask", "ask('node:_http_common')._checkInvalidHeaderChar = function (text) { return 'another ' + text; }; return 1");
+const stores = new Function(
+  "ask",
+  "ask('node:_http_common')._checkInvalidHeaderChar = function (text) { return 'another ' + text; }; return 1",
+);
 console.log(stores(require));
 const { _checkInvalidHeaderChar: checkInvalidHeaderChar } = require("node:_http_common");
 function asks(text) {

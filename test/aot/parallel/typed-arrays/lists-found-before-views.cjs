@@ -27,6 +27,10 @@ const numbers = () => JSON.parse("[6,5,4,3,2,1]");
 const views = [() => new Float64Array(numbers()), () => new Int32Array(numbers()), () => new Uint8Array(numbers())];
 for (const run of [merge, mergeFields]) {
   for (const make of [numbers, ...views]) {
-    for (const count of [6, 8]) console.log(Array.from(run([JSON.parse("[1,2,3,4,5,6]")], make(), count)).join(), Array.from(run([make()], numbers(), count)).join());
+    for (const count of [6, 8])
+      console.log(
+        Array.from(run([JSON.parse("[1,2,3,4,5,6]")], make(), count)).join(),
+        Array.from(run([make()], numbers(), count)).join(),
+      );
   }
 }

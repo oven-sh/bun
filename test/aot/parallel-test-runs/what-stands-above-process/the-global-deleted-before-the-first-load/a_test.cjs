@@ -4,4 +4,6 @@ const real = process;
 const isDeleted = delete globalThis.process;
 const EventEmitter = require("node:events");
 globalThis.process = real;
-test("a", () => { console.log("a", isDeleted, real instanceof EventEmitter); });
+test("a", () => {
+  console.log("a", isDeleted, real instanceof EventEmitter);
+});

@@ -3,7 +3,14 @@
 
 // A char code read at a position that may be no int32 keeps its code unit past the test of the position: it is compared, switched on and boxed without a double.
 const out = [];
-const show = value => (typeof value === "bigint" ? value + "n" : Object.is(value, -0) ? "-0" : typeof value === "object" && value ? "object" : String(value));
+const show = value =>
+  typeof value === "bigint"
+    ? value + "n"
+    : Object.is(value, -0)
+      ? "-0"
+      : typeof value === "object" && value
+        ? "object"
+        : String(value);
 const attempt = step => {
   try {
     return show(step());
@@ -55,7 +62,8 @@ class Walker {
     return !(this.place < this.limit);
   }
   pass() {
-    let blanks = 0, rows = 0;
+    let blanks = 0,
+      rows = 0;
     for (let steps = 0; steps <= 50 && !this.isOver(); steps++) {
       const code = this.path.charCodeAt(this.place);
       if (code === 47) keep(code);
@@ -70,7 +78,23 @@ class Walker {
     const list = [];
     for (let k = 0; k < 6; k++) {
       const code = this.path.charCodeAt(this.place);
-      list.push(code, kindOf(code), code < 64, code <= 64, code > 64, code >= 64, code == 40, code != 40, code | 0, -code, code + 1, typeof code, code ? "t" : "f", code & 1, code === code);
+      list.push(
+        code,
+        kindOf(code),
+        code < 64,
+        code <= 64,
+        code > 64,
+        code >= 64,
+        code == 40,
+        code != 40,
+        code | 0,
+        -code,
+        code + 1,
+        typeof code,
+        code ? "t" : "f",
+        code & 1,
+        code === code,
+      );
       keep(code);
       this.place++;
     }
@@ -79,7 +103,7 @@ class Walker {
   told() {
     const code = this.path.charCodeAt(this.place);
     if (code === 40 || code === 41) return "bow";
-    if (code >= 48 && code <= 57) return this.place++, "figure";
+    if (code >= 48 && code <= 57) return (this.place++, "figure");
     if (code > 0xd7ff && code < 0xe000) return "half";
     if (code !== code) return "end";
     this.place++;
@@ -107,18 +131,57 @@ function start(path, place, limit) {
   mark.limit = limit;
   return new Walker(path).back(mark);
 }
-const paths = JSON.parse('["", "a", "(a) 12/", "\\t\\u00a0 /x", "\\r\\n\\n\\r\\u2028 \\u1680\\u2000/9", "\\ud83d\\ude00(\\udc00", 12, null, {"charCodeAt": 5}, ["(", 1]]');
-paths.push("left" + " /(".repeat(process.argv.length), new String(" /a"), { charCodeAt: at => at * 1.5 }, { charCodeAt: at => "40" }, { charCodeAt: () => ({}) }, { charCodeAt: at => (at > 2 ? NaN : 32) }, undefined, Symbol("s"));
-const places = [0, 1, 2.5, -1, "1", null, undefined, NaN, 2147483647, 4294967296, { valueOf: () => 1 }, true, 1n, [2], Infinity, -0];
+const paths = JSON.parse(
+  '["", "a", "(a) 12/", "\\t\\u00a0 /x", "\\r\\n\\n\\r\\u2028 \\u1680\\u2000/9", "\\ud83d\\ude00(\\udc00", 12, null, {"charCodeAt": 5}, ["(", 1]]',
+);
+paths.push(
+  "left" + " /(".repeat(process.argv.length),
+  new String(" /a"),
+  { charCodeAt: at => at * 1.5 },
+  { charCodeAt: at => "40" },
+  { charCodeAt: () => ({}) },
+  { charCodeAt: at => (at > 2 ? NaN : 32) },
+  undefined,
+  Symbol("s"),
+);
+const places = [
+  0,
+  1,
+  2.5,
+  -1,
+  "1",
+  null,
+  undefined,
+  NaN,
+  2147483647,
+  4294967296,
+  { valueOf: () => 1 },
+  true,
+  1n,
+  [2],
+  Infinity,
+  -0,
+];
 for (const path of paths) {
   for (const place of places) {
     for (const limit of [6, 3.5, "4", undefined]) {
-      const line = [attempt(() => start(path, place, limit).pass()), attempt(() => start(path, place, limit).rest()), attempt(() => start(path, place, limit).told()), attempt(() => start(path, place, limit).beads(2))].join(" | ");
+      const line = [
+        attempt(() => start(path, place, limit).pass()),
+        attempt(() => start(path, place, limit).rest()),
+        attempt(() => start(path, place, limit).told()),
+        attempt(() => start(path, place, limit).beads(2)),
+      ].join(" | ");
       out.push(line);
     }
   }
 }
 let sum = 0;
 for (const line of out) for (let k = 0; k < line.length; k++) sum = (Math.imul(sum, 31) + line.charCodeAt(k)) | 0;
-console.log(out.length, sum, codes.length, codes.filter(code => code === 47).length, codes.filter(code => code !== code).length);
+console.log(
+  out.length,
+  sum,
+  codes.length,
+  codes.filter(code => code === 47).length,
+  codes.filter(code => code !== code).length,
+);
 for (let k = 0; k < out.length; k += 17) console.log(k, out[k].slice(0, 300));

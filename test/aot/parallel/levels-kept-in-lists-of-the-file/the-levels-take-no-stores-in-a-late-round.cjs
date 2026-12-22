@@ -37,9 +37,18 @@ function tried(change) {
     return error.constructor.name;
   }
 }
-console.log(tried(round => round === 3 && Object.defineProperty(levels, 5, { writable: false })), show(levels));
+console.log(
+  tried(round => round === 3 && Object.defineProperty(levels, 5, { writable: false })),
+  show(levels),
+);
 console.log(tried(null), show(levels));
 Object.defineProperty(levels, 5, { writable: true });
-console.log(tried(round => round === 4 && Object.preventExtensions(levels)), show(levels));
-console.log(tried(round => round === 2 && Object.freeze(levels)), show(levels));
+console.log(
+  tried(round => round === 4 && Object.preventExtensions(levels)),
+  show(levels),
+);
+console.log(
+  tried(round => round === 2 && Object.freeze(levels)),
+  show(levels),
+);
 console.log(tried(null), show(levels));

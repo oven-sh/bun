@@ -1,5 +1,8 @@
 const n = +process.argv[2] || 3000;
-interface Node { kind: number; next: Node | null }
+interface Node {
+  kind: number;
+  next: Node | null;
+}
 const list: Node[] = [];
 for (let i = 0; i < 1000; i++) list.push({ kind: i & 7, next: null });
 function run(list: Node[]): number {

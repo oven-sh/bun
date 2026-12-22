@@ -4,7 +4,10 @@ async function work(amount: number): Promise<number> {
 }
 const makers: ((amount: number) => any)[] = [amount => Promise.resolve(amount), amount => work(amount)];
 function run(amount: number): void {
-  Promise.resolve().then(() => log.push("first beside " + amount)).then(() => log.push("second beside " + amount)).then(() => log.push("third beside " + amount));
+  Promise.resolve()
+    .then(() => log.push("first beside " + amount))
+    .then(() => log.push("second beside " + amount))
+    .then(() => log.push("third beside " + amount));
   makers[amount % 2](amount)
     .catch(() => log.push("never"))
     .then((value: number) => log.push("unknown receiver gives " + value));

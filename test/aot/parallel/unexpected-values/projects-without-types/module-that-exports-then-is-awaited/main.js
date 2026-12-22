@@ -1,8 +1,11 @@
 import { show } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 async function sizeOfValue(name) {
   const loaded = await import("./modules/" + name);
@@ -14,7 +17,16 @@ async function kind(name) {
 let sum = 0;
 for (let i = 0; i < 200; i++) sum += await sizeOfValue("plain.js");
 console.log("sum", sum);
-for (const name of ["plain.js", "with-then.js", "then-rejects.js", "then-throws.js", "then-is-a-number.js", "then-resolves-with-a-thenable.js", "commonjs-then.cjs", "plain.js"]) {
+for (const name of [
+  "plain.js",
+  "with-then.js",
+  "then-rejects.js",
+  "then-throws.js",
+  "then-is-a-number.js",
+  "then-resolves-with-a-thenable.js",
+  "commonjs-then.cjs",
+  "plain.js",
+]) {
   for (const [label, use] of Object.entries({ sizeOfValue, kind })) {
     try {
       console.log(label + "(" + name + ")", show(await use(name)));

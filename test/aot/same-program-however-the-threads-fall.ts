@@ -179,7 +179,10 @@ export function sameProgram(part: number) {
         "main.js":
           `let left = 0, sum = 0;\nfunction more() { return left-- > 0; }\n` +
           nests
-            .map(nest => `function nest${nest}(box) {\n${"while (more()) ".repeat(2000)}sum += box.weight;\nreturn sum;\n}\n`)
+            .map(
+              nest =>
+                `function nest${nest}(box) {\n${"while (more()) ".repeat(2000)}sum += box.weight;\nreturn sum;\n}\n`,
+            )
             .join("") +
           `console.log(${nests.map(nest => `(left = 2000, nest${nest}({ weight: ${nest + 1} }))`).join(", ")});\n`,
       });
@@ -350,7 +353,9 @@ exports.Farther = Farther;
           `export function parse(text: string): { pick: Port0 | Star0 } { return JSON.parse(text) as { pick: Port0 | Star0 }; }\n`,
         "late.ts":
           `import type { ${chains.map(({ name }) => name).join(", ")} } from "./links";\n` +
-          chains.map(({ name }) => `function late${name}(link: ${name}): number { return link.mark${name}; }\n`).join("") +
+          chains
+            .map(({ name }) => `function late${name}(link: ${name}): number { return link.mark${name}; }\n`)
+            .join("") +
           `export const late = [${chains.map(({ name }) => `late${name}`).join(", ")}];\n`,
         "main.ts":
           `import { early } from "./early";\n` +

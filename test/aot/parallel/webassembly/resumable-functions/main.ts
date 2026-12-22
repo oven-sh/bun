@@ -7,7 +7,8 @@
 // Env of the executable: BUN_JSC_crashIfInterpreterIsUsed=1
 import path from "./module.wasm";
 
-const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()))).exports as any;
+const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer())))
+  .exports as any;
 const words = new BigInt64Array(e.memory.buffer);
 for (let i = 0; i < words.length; i++) words[i] = BigInt(i * 7 + 1);
 const digest = () => words.reduce((sum, word) => BigInt.asIntN(64, sum * 31n + word), 0n);

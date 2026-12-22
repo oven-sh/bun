@@ -14,7 +14,11 @@ const byName = { tally };
 const name = JSON.parse('"tally"');
 const said = [];
 said.push(byName[name](1000));
-try { said.push(byName[name](150)); } catch (error) { said.push(error.name, seen.join("")); }
+try {
+  said.push(byName[name](150));
+} catch (error) {
+  said.push(error.name, seen.join(""));
+}
 const weights = JSON.parse("[0.5, 53.5, 106.5, 159.5]");
 said.push(byName[name](150), byName[name](1000));
 console.log(said.join(" "));

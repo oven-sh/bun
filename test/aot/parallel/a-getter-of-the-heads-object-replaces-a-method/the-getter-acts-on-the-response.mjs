@@ -1,6 +1,7 @@
 // A getter of the object that writeHead() is handed calls writeHead(), flushHeaders(), write() or end() on the response, or wraps setHeader() of outgoing messages: the header whose value it gives is refused or goes through the wrapper, as without compilation.
 import http from "node:http";
-let way = "", line = "";
+let way = "",
+  line = "";
 const log = [];
 const called = [];
 const original = http.OutgoingMessage.prototype.setHeader;
@@ -19,7 +20,14 @@ const acts = {
 const server = http.createServer((req, res) => {
   const act = acts[way];
   try {
-    res.writeHead(200, { "x-first": "0", get "x-made-up"() { act(res); return "1"; }, "x-last": "2" });
+    res.writeHead(200, {
+      "x-first": "0",
+      get "x-made-up"() {
+        act(res);
+        return "1";
+      },
+      "x-last": "2",
+    });
     line = "taken";
   } catch (error) {
     line = "refused " + error.code;

@@ -15,7 +15,12 @@ import {
 } from "../../../../src/codegen/builtins/dump.ts";
 
 export type * from "../../../../src/codegen/builtins/dump.ts";
-export { conversionProtocols, needsDifferentialTest, operandUses, protocolKeys } from "../../../../src/codegen/builtins/dump.ts";
+export {
+  conversionProtocols,
+  needsDifferentialTest,
+  operandUses,
+  protocolKeys,
+} from "../../../../src/codegen/builtins/dump.ts";
 
 export type OperandName = "this" | number;
 
@@ -131,7 +136,8 @@ export class Table {
   }
 }
 
-export type Atom = "NotPassed" | "Undefined" | "Null" | "Boolean" | "Number" | "String" | "Symbol" | "BigInt" | ObjectAtom;
+export type Atom =
+  "NotPassed" | "Undefined" | "Null" | "Boolean" | "Number" | "String" | "Symbol" | "BigInt" | ObjectAtom;
 export type ObjectAtom = "Function" | "OtherObject" | { class: string };
 
 function flagsAdmit(table: Table, type: DumpedType, atom: ObjectAtom): boolean {

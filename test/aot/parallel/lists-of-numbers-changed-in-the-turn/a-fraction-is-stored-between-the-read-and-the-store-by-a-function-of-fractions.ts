@@ -9,7 +9,9 @@ function describe(list: any): string {
   return text + " ]";
 }
 function change(it: any, at: number): number {
-  if (at === 2) { it[at] = 0.25; }
+  if (at === 2) {
+    it[at] = 0.25;
+  }
   return 0;
 }
 function make(): number[] {

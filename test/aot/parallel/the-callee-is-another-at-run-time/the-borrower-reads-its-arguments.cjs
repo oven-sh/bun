@@ -1,13 +1,33 @@
 const kept = [];
-function work(n) { let t = 0; for (let i = 0; i < 2; i++) t = (t + i + n) | 0; return t; }
-function borrow(value, visit) { const t = work(value); visit(value); return t; }
-function keeper(value, visit) { const t = work(value); kept.push(visit); visit(value); return t; }
+function work(n) {
+  let t = 0;
+  for (let i = 0; i < 2; i++) t = (t + i + n) | 0;
+  return t;
+}
+function borrow(value, visit) {
+  const t = work(value);
+  visit(value);
+  return t;
+}
+function keeper(value, visit) {
+  const t = work(value);
+  kept.push(visit);
+  visit(value);
+  return t;
+}
 let keeps = false;
-function viaArguments(value, visit) { const t = work(value); if (keeps) kept.push(arguments[1]); visit(value); return t; }
-function change() { keeps = true; }
+function viaArguments(value, visit) {
+  const t = work(value);
+  if (keeps) kept.push(arguments[1]);
+  visit(value);
+  return t;
+}
+function change() {
+  keeps = true;
+}
 function maker(start) {
   let count = start * 3;
-  const t = viaArguments(start, (x) => count + (x & 0));
+  const t = viaArguments(start, x => count + (x & 0));
   count += 1;
   return t + count;
 }

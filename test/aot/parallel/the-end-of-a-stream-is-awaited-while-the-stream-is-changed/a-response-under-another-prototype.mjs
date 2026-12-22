@@ -34,11 +34,19 @@ for (let turn = 0; turn < turns; turn++) {
   const body = await serve((req, res) => {
     let asks = 0;
     const above = Object.create(http.ServerResponse.prototype, {
-      write: { configurable: true, get() { asks++; return http.ServerResponse.prototype.write; } },
+      write: {
+        configurable: true,
+        get() {
+          asks++;
+          return http.ServerResponse.prototype.write;
+        },
+      },
     });
     Object.setPrototypeOf(res, above);
     probe("an accessor for write laid between", res);
-    pipeline(Readable.from(pages()), res, error => lines.push("pipeline: " + (error ? error.code : "done") + " . asked " + asks));
+    pipeline(Readable.from(pages()), res, error =>
+      lines.push("pipeline: " + (error ? error.code : "done") + " . asked " + asks),
+    );
   });
   lines.push("body " + body);
 }

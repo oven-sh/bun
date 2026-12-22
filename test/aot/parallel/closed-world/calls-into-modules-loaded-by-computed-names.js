@@ -5,11 +5,18 @@ const unknown = value => new CustomEvent("unknown", { detail: value }).detail;
 const decoded = text => Buffer.from(text).toString();
 function outcome(error) {
   const message = String(error.message);
-  const isRefusal = message.includes("the compiler couldn't tell at build time") || error.code === "ERR_CODE_NOT_COMPILED" || message.includes("bun compile differs from bun run here");
+  const isRefusal =
+    message.includes("the compiler couldn't tell at build time") ||
+    error.code === "ERR_CODE_NOT_COMPILED" ||
+    message.includes("bun compile differs from bun run here");
   return isRefusal ? "refused: " + message.replace(/'.*?'/, "'..'") : error.name;
 }
 function attempt(label, action) {
-  try { console.log(label + ": " + action()); } catch (error) { console.log(label + ": " + outcome(error)); }
+  try {
+    console.log(label + ": " + action());
+  } catch (error) {
+    console.log(label + ": " + outcome(error));
+  }
 }
 // A built-in module that is written in JavaScript is in the executable only where the program names it.
 const named = [require("node:vm"), require("bun:ffi"), require("node:worker_threads")];
@@ -18,7 +25,9 @@ const load = name => unknown(require(decoded(name)));
 const vm = load("node:vm");
 const ffi = load("bun:ffi");
 const threads = load("node:worker_threads");
-attempt("the modules by their constant names", () => [vm, ffi, threads].every((loaded, index) => loaded === named[index]));
+attempt("the modules by their constant names", () =>
+  [vm, ffi, threads].every((loaded, index) => loaded === named[index]),
+);
 attempt("process.getBuiltinModule", () => process.getBuiltinModule(decoded("node:vm")) === vm);
 const text = decoded("1 + 1");
 const missing = decoded("/no/such/folder/library");
@@ -34,8 +43,13 @@ attempt("vm.runInContext", () => call(vm, "runInContext", text, call(vm, "create
 attempt("vm.Script", () => call(construct(vm, "Script", text), "runInThisContext"));
 attempt("vm.compileFunction", () => call(vm, "compileFunction", "return " + text)());
 attempt("vm.SourceTextModule", () => typeof construct(vm, "SourceTextModule", "export default " + text));
-attempt("module._compile", () => call(unknown(module), "_compile", "module.exports = " + text, decoded("/made-at-run-time.js")));
+attempt("module._compile", () =>
+  call(unknown(module), "_compile", "module.exports = " + text, decoded("/made-at-run-time.js")),
+);
 attempt("ffi.dlopen", () => call(ffi, "dlopen", missing, { nothing: { args: [], returns: "void" } }));
 attempt("ffi.linkSymbols", () => typeof call(ffi, "linkSymbols", { nothing: { ptr: 1, args: [], returns: "void" } }));
 attempt("ffi.CFunction", () => typeof call(ffi, "CFunction", { ptr: 1, args: [], returns: "void" }));
-attempt("a Worker of node:worker_threads from text", () => typeof call(construct(threads, "Worker", "process.exit(0)", { eval: true }), "terminate"));
+attempt(
+  "a Worker of node:worker_threads from text",
+  () => typeof call(construct(threads, "Worker", "process.exit(0)", { eval: true }), "terminate"),
+);

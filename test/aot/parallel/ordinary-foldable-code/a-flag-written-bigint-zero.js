@@ -152,7 +152,7 @@ function pick_37(c, a, b) {
 }
 const R_37 = pick_37(flag_37, "http://localhost", "https://example.com");
 const flag_38 = 0n;
-const pick_38 = (c) => (c ? "http://localhost" : "https://example.com");
+const pick_38 = c => (c ? "http://localhost" : "https://example.com");
 const R_38 = pick_38(flag_38);
 const flag_39 = 0n;
 function value_39() {
@@ -239,9 +239,19 @@ const c2_60 = c1_60;
 const c3_60 = [c2_60];
 const R_60 = c3_60[0];
 const flag_61 = 0n;
-const R_61 = [flag_61 ? "http://localhost" : "https://example.com", flag_61 ? "http://localhost" : "https://example.com"];
+const R_61 = [
+  flag_61 ? "http://localhost" : "https://example.com",
+  flag_61 ? "http://localhost" : "https://example.com",
+];
 const flag_62 = 0n;
-const R_62 = [flag_62 ? "http://localhost" : "https://example.com", flag_62 && "http://localhost", flag_62 || "https://example.com", !flag_62, flag_62 ? 1 : 2, `${flag_62 ? "a" : "b"}`];
+const R_62 = [
+  flag_62 ? "http://localhost" : "https://example.com",
+  flag_62 && "http://localhost",
+  flag_62 || "https://example.com",
+  !flag_62,
+  flag_62 ? 1 : 2,
+  `${flag_62 ? "a" : "b"}`,
+];
 const flag_63 = 0n;
 const get = () => flag_63;
 const R_63 = get() ? "http://localhost" : "https://example.com";
@@ -341,7 +351,12 @@ const R_93 = (flag_93 ? "Dev Mode" : "Prod Mode").toLowerCase().split(" ").join(
 const flag_94 = 0n;
 const R_94 = Math.round((flag_94 ? 1.5 : 2.5) * 10) / 10;
 const flag_95 = 0n;
-const R_95 = [{ on: flag_95, v: "http://localhost" }, { on: !flag_95, v: "https://example.com" }].filter((x_95) => x_95.on).map((x_95) => x_95.v);
+const R_95 = [
+  { on: flag_95, v: "http://localhost" },
+  { on: !flag_95, v: "https://example.com" },
+]
+  .filter(x_95 => x_95.on)
+  .map(x_95 => x_95.v);
 const flag_96 = 0n;
 const R_96 = [flag_96 ? 1 : 2, 3, 4].reduce((a, b) => a + b, 0);
 const flag_99 = 0n;

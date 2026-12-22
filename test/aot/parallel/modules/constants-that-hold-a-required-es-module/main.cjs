@@ -76,7 +76,12 @@ attempt("a body that has thrown:", () => {
 });
 
 const exporter = require("./exports-the-constant.mjs");
-say("an exported constant holds the namespace:", typeof exporter.held, exporter.held.one, Object.keys(exporter.renamed).join());
+say(
+  "an exported constant holds the namespace:",
+  typeof exporter.held,
+  exporter.held.one,
+  Object.keys(exporter.renamed).join(),
+);
 require("./imports-the-constant.mjs");
 const word = ["AKeyAlone"][lines.length - lines.length];
 attempt("what nobody names, through an exported constant:", () => exporter["unn" + "amed"]["reachedBy" + word]());

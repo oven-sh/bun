@@ -18,15 +18,18 @@ const bin = (flag("bin") ?? "bun fmt").split(" ");
 const only = flag("only");
 const show = process.argv.includes("--show");
 
-const compared = /\.([cm]?[jt]sx?|jsonc?|json5|css|scss|less|graphql|gql|ya?ml|md|markdown|hbs|handlebars|html?|vue|mjml)$/;
+const compared =
+  /\.([cm]?[jt]sx?|jsonc?|json5|css|scss|less|graphql|gql|ya?ml|md|markdown|hbs|handlebars|html?|vue|mjml)$/;
 // The languages that `bun fmt` leaves alone.
 const notCompared = /\.mdx$/;
 // What `bun fmt` does not have, or has on purpose in another way.
-const leftOut = /^--(cache|debug-|file-info|support-info|plugin|help|version|experimental-cli|no-plugin-search|log-level=?debug|find-config-path|(no-)?unknown)|^-[hva]$/;
+const leftOut =
+  /^--(cache|debug-|file-info|support-info|plugin|help|version|experimental-cli|no-plugin-search|log-level=?debug|find-config-path|(no-)?unknown)|^-[hva]$/;
 // Plugins do not load.
 const leftOutDirectories = /infer-plugins|config\/plugins/;
 // The flags that take a value. Without a file, a directory or a pattern Prettier formats standard input and `bun fmt` the directory.
-const takesValue = /^--(config|parser|config-precedence|log-level|end-of-line|ignore-path|stdin-filepath|tab-width|print-width|trailing-comma|range-start|range-end|cursor-offset)$/;
+const takesValue =
+  /^--(config|parser|config-precedence|log-level|end-of-line|ignore-path|stdin-filepath|tab-width|print-width|trailing-comma|range-start|range-end|cursor-offset)$/;
 const hasPattern = args => args.some((arg, index) => !arg.startsWith("-") && !takesValue.test(args[index - 1] ?? ""));
 
 /**
@@ -47,7 +50,10 @@ function literal(text) {
     throw new SyntaxError(`not a literal at ${at}`);
   };
   const escapes = { n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", v: "\v", 0: "\0", "\n": "" };
-  const unescape = body => body.replace(/\\(?:u\{([\da-f]+)\}|u([\da-f]{4})|x([\da-f]{2})|([^]))/gi, (_, a, b, c, one) => (one === undefined ? String.fromCodePoint(parseInt(a ?? b ?? c, 16)) : (escapes[one] ?? one)));
+  const unescape = body =>
+    body.replace(/\\(?:u\{([\da-f]+)\}|u([\da-f]{4})|x([\da-f]{2})|([^]))/gi, (_, a, b, c, one) =>
+      one === undefined ? String.fromCodePoint(parseInt(a ?? b ?? c, 16)) : (escapes[one] ?? one),
+    );
   function members(close, member) {
     const all = [];
     while (!take(close)) {
@@ -61,11 +67,13 @@ function literal(text) {
   }
   function value() {
     let match;
-    if ((match = take(/^"((?:[^"\\\n]|\\[^])*)"|^'((?:[^'\\\n]|\\[^])*)'|^`((?:[^`\\$]|\\[^])*)`/))) return unescape(match[1] ?? match[2] ?? match[3]);
+    if ((match = take(/^"((?:[^"\\\n]|\\[^])*)"|^'((?:[^'\\\n]|\\[^])*)'|^`((?:[^`\\$]|\\[^])*)`/)))
+      return unescape(match[1] ?? match[2] ?? match[3]);
     if ((match = take(/^-?\d+(?:\.\d+)?\b/))) return Number(match[0]);
     if ((match = take(/^(?:true|false|null)\b/))) return JSON.parse(match[0]);
     if (take(/^\[/)) return members(/^\]/, value);
-    if (take(/^\{/)) return Object.fromEntries(members(/^\}/, () => [take(/^[\w$]+/)?.[0] ?? value(), (expect(/^:/), value())]));
+    if (take(/^\{/))
+      return Object.fromEntries(members(/^\}/, () => [take(/^[\w$]+/)?.[0] ?? value(), (expect(/^:/), value())]));
     return fail();
   }
   const result = value();
@@ -75,9 +83,14 @@ function literal(text) {
 
 function commandLines() {
   const found = [];
-  for (const name of fs.readdirSync(path.join(integration, "__tests__")).filter(it => it.endsWith(".js")).sort()) {
+  for (const name of fs
+    .readdirSync(path.join(integration, "__tests__"))
+    .filter(it => it.endsWith(".js"))
+    .sort()) {
     const text = fs.readFileSync(path.join(integration, "__tests__", name), "utf8");
-    for (const [, directory, args, options] of text.matchAll(/runCli\(\s*"([^"]*)",\s*(\[[^\]]*\])\s*(?:,\s*(\{[^}]*\}))?,?\s*\)/g)) {
+    for (const [, directory, args, options] of text.matchAll(
+      /runCli\(\s*"([^"]*)",\s*(\[[^\]]*\])\s*(?:,\s*(\{[^}]*\}))?,?\s*\)/g,
+    )) {
       try {
         found.push({ test: name, directory, args: literal(args), options: options ? literal(options) : {} });
       } catch {}
@@ -90,7 +103,8 @@ function readAll(root) {
   const files = {};
   for (const entry of fs.readdirSync(root, { withFileTypes: true, recursive: true })) {
     const file = path.join(entry.parentPath, entry.name);
-    if (entry.isFile() && !notCompared.test(entry.name)) files[path.relative(root, file)] = fs.readFileSync(file, "utf8");
+    if (entry.isFile() && !notCompared.test(entry.name))
+      files[path.relative(root, file)] = fs.readFileSync(file, "utf8");
   }
   return files;
 }
@@ -108,7 +122,17 @@ function run(command, it, args) {
   return { stdout: result.stdout, stderr: result.stderr, status: result.status, files: readAll(scratch) };
 }
 
-const listed = text => [...new Set(text.split("\n").map(line => line.replace(/^\[warn\] /, "")).filter(line => compared.test(line) && !line.includes(" ")))].sort().join("\n");
+const listed = text =>
+  [
+    ...new Set(
+      text
+        .split("\n")
+        .map(line => line.replace(/^\[warn\] /, ""))
+        .filter(line => compared.test(line) && !line.includes(" ")),
+    ),
+  ]
+    .sort()
+    .join("\n");
 
 // Every file of a directory of fixtures. A link is `{ link }`.
 function fixturesOf(root) {
@@ -131,7 +155,12 @@ for (const it of commandLines()) {
   const title = `${it.test}: ${it.directory} $ ${it.args.join(" ")}`;
   if (seen.has(title) || (only && !title.includes(only))) continue;
   seen.add(title);
-  if (!it.directory.startsWith("cli/") || !fs.existsSync(path.join(integration, it.directory)) || it.args.some(arg => typeof arg !== "string" || leftOut.test(arg)) || leftOutDirectories.test(it.directory)) {
+  if (
+    !it.directory.startsWith("cli/") ||
+    !fs.existsSync(path.join(integration, it.directory)) ||
+    it.args.some(arg => typeof arg !== "string" || leftOut.test(arg)) ||
+    leftOutDirectories.test(it.directory)
+  ) {
     skipped++;
     continue;
   }
@@ -141,7 +170,11 @@ for (const it of commandLines()) {
     continue;
   }
   const looks = it.args.some(arg => ["--check", "-c", "-l", "--list-different"].includes(arg));
-  const expected = run(prettier, it, looks || isStdin || it.args.includes("--write") ? it.args : ["--write", ...it.args]);
+  const expected = run(
+    prettier,
+    it,
+    looks || isStdin || it.args.includes("--write") ? it.args : ["--write", ...it.args],
+  );
   const actual = run(bin, it, it.args);
   const top = it.directory.split("/").slice(0, 2).join("/");
   record.fixtures[top] ??= fixturesOf(path.join(integration, top));
@@ -151,23 +184,42 @@ for (const it of commandLines()) {
     args: it.args,
     input: it.options.input,
     exitCode: expected.status,
-    changed: Object.fromEntries(Object.entries(expected.files).filter(([file, text]) => record.fixtures[top][path.relative(top, file)] !== text)),
-    listed: looks && !isStdin ? listed(expected.stdout + expected.stderr).split("\n").filter(Boolean) : undefined,
+    changed: Object.fromEntries(
+      Object.entries(expected.files).filter(([file, text]) => record.fixtures[top][path.relative(top, file)] !== text),
+    ),
+    listed:
+      looks && !isStdin
+        ? listed(expected.stdout + expected.stderr)
+            .split("\n")
+            .filter(Boolean)
+        : undefined,
     stdout: isStdin ? expected.stdout : undefined,
   });
   const problems = [];
   if (expected.status !== actual.status) problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
   for (const file of new Set([...Object.keys(expected.files), ...Object.keys(actual.files)])) {
-    if (expected.files[file] !== actual.files[file]) problems.push(`${file} differs\n--- expected\n${JSON.stringify(expected.files[file])}\n--- actual\n${JSON.stringify(actual.files[file])}`);
+    if (expected.files[file] !== actual.files[file])
+      problems.push(
+        `${file} differs\n--- expected\n${JSON.stringify(expected.files[file])}\n--- actual\n${JSON.stringify(actual.files[file])}`,
+      );
   }
-  if (isStdin ? expected.stdout !== actual.stdout : looks && listed(expected.stdout + expected.stderr) !== listed(actual.stdout + actual.stderr)) {
-    problems.push(`what is printed differs\n--- expected\n${JSON.stringify(expected.stdout)}\n--- actual\n${JSON.stringify(actual.stdout)}`);
+  if (
+    isStdin
+      ? expected.stdout !== actual.stdout
+      : looks && listed(expected.stdout + expected.stderr) !== listed(actual.stdout + actual.stderr)
+  ) {
+    problems.push(
+      `what is printed differs\n--- expected\n${JSON.stringify(expected.stdout)}\n--- actual\n${JSON.stringify(actual.stdout)}`,
+    );
   }
   if (problems.length === 0) passed++;
   else {
     failed.push(title);
     console.log(`FAIL ${title}`);
-    if (show) console.log(`${problems.join("\n")}\n--- stderr of Prettier\n${expected.stderr}\n--- stderr of bun fmt\n${actual.stderr}\n`);
+    if (show)
+      console.log(
+        `${problems.join("\n")}\n--- stderr of Prettier\n${expected.stderr}\n--- stderr of bun fmt\n${actual.stderr}\n`,
+      );
   }
 }
 if (flag("record")) fs.writeFileSync(flag("record"), JSON.stringify(record, null, 1) + "\n");

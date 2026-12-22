@@ -27,6 +27,7 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const url = "http://127.0.0.1:" + server.address().port;
 name = "sendDate";
 await (await fetch(url)).text();
-for (name of ["strictContentLength", "_hasBody", "statusCode", "_callPendingCallbacks", "getHeader"]) log.push(`${name} ${await (await fetch(url)).text()}`);
+for (name of ["strictContentLength", "_hasBody", "statusCode", "_callPendingCallbacks", "getHeader"])
+  log.push(`${name} ${await (await fetch(url)).text()}`);
 await new Promise(resolve => server.close(resolve));
 console.log(log.join("\n"));

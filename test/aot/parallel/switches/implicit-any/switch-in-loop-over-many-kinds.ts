@@ -2,9 +2,13 @@
 // Under: --aot-harden=proof-checks,bounds-checks: the build stopped with UseNotDominated in every mode
 // Runs every version of the loop: plain arrays, arrays that fail the pristine check, typed arrays, a Buffer, an object, a string and primitives. The build stopped.
 function count(list, from, to) {
-  let zeros = 0, i = from;
+  let zeros = 0,
+    i = from;
   while (i < to) {
-    switch (list[i]) { case 0: zeros++; }
+    switch (list[i]) {
+      case 0:
+        zeros++;
+    }
     i += 1;
   }
   return zeros + "/" + i;

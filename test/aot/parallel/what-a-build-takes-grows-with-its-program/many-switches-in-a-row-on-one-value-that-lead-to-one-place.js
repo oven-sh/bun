@@ -16,6 +16,7 @@ for (let copy = 0; copy < copies; copy++) {
   lines.push(`  return ${copy}; } return ${copy + 1}; }`);
 }
 lines.push("let sum = 0;");
-for (let copy = 0; copy < copies; copy++) lines.push(`for (let k = -2; k < ${size * 4 + 3}; k++) sum = sum * 3 % 1000003 + f${copy}(k);`);
+for (let copy = 0; copy < copies; copy++)
+  lines.push(`for (let k = -2; k < ${size * 4 + 3}; k++) sum = sum * 3 % 1000003 + f${copy}(k);`);
 lines.push("console.log(sum);");
 console.log(lines.join("\n"));

@@ -1,6 +1,12 @@
 // Made by test/aot/tools/generate-lists-of-numbers.py.
 function show(x: unknown): string {
-  return Object.is(x, -0) ? "-0" : typeof x === "string" ? JSON.stringify(x) : typeof x === "object" && x !== null ? "object" : String(x);
+  return Object.is(x, -0)
+    ? "-0"
+    : typeof x === "string"
+      ? JSON.stringify(x)
+      : typeof x === "object" && x !== null
+        ? "object"
+        : String(x);
 }
 function make(minus: number): number[] {
   const list: number[] = Array.from({ length: 6 }, (_, i) => i / 2);

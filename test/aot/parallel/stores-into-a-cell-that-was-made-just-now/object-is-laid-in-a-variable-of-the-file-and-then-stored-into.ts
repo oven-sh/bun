@@ -6,8 +6,18 @@
 type Leaf = { text: string };
 type Node = { name: string; leaf?: Leaf };
 let newest: Node | null = null;
-function deed(leaf: Leaf, i: number) { const node: Node = { name: "node" + i }; newest = node; node.leaf = leaf; return node.name.length; }
-function leafOf(i: number): Leaf { return { text: "leaf" + i }; }
+function deed(leaf: Leaf, i: number) {
+  const node: Node = { name: "node" + i };
+  newest = node;
+  node.leaf = leaf;
+  return node.name.length;
+}
+function leafOf(i: number): Leaf {
+  return { text: "leaf" + i };
+}
 let letters = 0;
-for (let turn = 0; turn < 60000; turn++) { letters += deed(leafOf(turn), turn); if (turn % 7 === 0) letters += newest!.leaf!.text.length; }
+for (let turn = 0; turn < 60000; turn++) {
+  letters += deed(leafOf(turn), turn);
+  if (turn % 7 === 0) letters += newest!.leaf!.text.length;
+}
 console.log(letters, newest!.leaf!.text);

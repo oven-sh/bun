@@ -3,10 +3,14 @@ let reads = 0;
 let kept;
 let pick = 1;
 function mark(holder, name) {
-  holder[name] = function () { return { message: "mine" }; };
+  holder[name] = function () {
+    return { message: "mine" };
+  };
 }
 function change() {
-  globalThis.Error = function () { return { message: "mine" }; };
+  globalThis.Error = function () {
+    return { message: "mine" };
+  };
 }
 const handlers = {
   asked(value) {

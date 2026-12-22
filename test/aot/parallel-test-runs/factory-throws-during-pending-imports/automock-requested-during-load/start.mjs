@@ -1,4 +1,5 @@
-const begun = Promise.withResolvers(), settings = Promise.withResolvers();
+const begun = Promise.withResolvers(),
+  settings = Promise.withResolvers();
 globalThis.begin = begun.resolve;
 globalThis.settings = settings.promise;
 export const hasBegun = begun.promise;

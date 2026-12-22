@@ -22,11 +22,17 @@ function meddle(list: any[], how: number): void {
   else if (how === 4) list[1] = 0.25;
   else if (how === 5) delete list[2];
 }
-function make(): number[] { return [1, 2, 3, 4]; }
+function make(): number[] {
+  return [1, 2, 3, 4];
+}
 const numbers = [5, 2.5, NaN, -0, 2147483648, -1];
 const values: unknown[] = ["text", 1, 0.5, null, undefined, NaN];
 
-function filled(i: number, x: unknown) { const t: any[] = [1, 2, 3, 4]; t.fill(x); return t[i & 3]; }
+function filled(i: number, x: unknown) {
+  const t: any[] = [1, 2, 3, 4];
+  t.fill(x);
+  return t[i & 3];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("filled", i, filled(i, values[i]));

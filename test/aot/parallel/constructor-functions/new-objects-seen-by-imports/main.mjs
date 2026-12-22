@@ -32,6 +32,7 @@ function Chosen(value) {
   this.size = value;
 }
 for (const value of [1, 2, 3]) {
-  for (const made of [new Record(value), new Text(value), new Kept(value), new Heir(value), new Chosen(value)]) said.push(typeof made.size);
+  for (const made of [new Record(value), new Text(value), new Kept(value), new Heir(value), new Chosen(value)])
+    said.push(typeof made.size);
 }
 console.log(said.join(" "), kept.length);

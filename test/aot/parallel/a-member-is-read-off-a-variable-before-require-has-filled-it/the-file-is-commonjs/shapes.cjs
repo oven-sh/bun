@@ -1,1 +1,3 @@
-exports.area = function () { return 1; };
+exports.area = function () {
+  return 1;
+};

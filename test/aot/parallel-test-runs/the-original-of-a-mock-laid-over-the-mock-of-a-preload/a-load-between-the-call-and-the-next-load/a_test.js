@@ -1,6 +1,19 @@
 import { test, vi, jest, mock } from "bun:test";
 import * as held from "./dep.js";
-const say = (at, o, same) => { try { console.log("SAID", at, Object.keys(o).sort().join("+"), o.who, o.other, same === undefined ? "" : "the same object: " + same); } catch (e) { console.log("SAID", at, "threw", String(e.message).slice(0, 60)); } };
+const say = (at, o, same) => {
+  try {
+    console.log(
+      "SAID",
+      at,
+      Object.keys(o).sort().join("+"),
+      o.who,
+      o.other,
+      same === undefined ? "" : "the same object: " + same,
+    );
+  } catch (e) {
+    console.log("SAID", at, "threw", String(e.message).slice(0, 60));
+  }
+};
 test("t", async () => {
   say("first", held);
   vi.doMock("./dep.js", () => ({ who: "later", other: "later other" }));

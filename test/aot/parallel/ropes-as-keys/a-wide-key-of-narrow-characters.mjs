@@ -10,8 +10,20 @@ for (let turn = 0; turn < 300; turn++) {
   const around = b + key + b;
   const twice = key + key;
   said.push(map.get(key), map.has(key), key.length, key.charCodeAt(1), key === "xyalpha", key === wideKey);
-  said.push(around, around.length, twice, twice.toUpperCase(), JSON.stringify(around), Buffer.from(twice).length, new TextEncoder().encode(around).length, around.indexOf("alpha"), [...twice].length);
-  const set = new Set([wideKey]); const other = y + x + a; const outer = other + "|" + key;
+  said.push(
+    around,
+    around.length,
+    twice,
+    twice.toUpperCase(),
+    JSON.stringify(around),
+    Buffer.from(twice).length,
+    new TextEncoder().encode(around).length,
+    around.indexOf("alpha"),
+    [...twice].length,
+  );
+  const set = new Set([wideKey]);
+  const other = y + x + a;
+  const outer = other + "|" + key;
   said.push(set.has(x + y + a), set.has(other), outer, outer.split("|").length);
 }
 console.log(said.join("\n"));

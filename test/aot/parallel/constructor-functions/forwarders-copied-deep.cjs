@@ -73,5 +73,6 @@ function run(count) {
   }
   return total;
 }
-const sum = run(20).toFixed(6), names = kept.map(v => Object.keys(v).join());
+const sum = run(20).toFixed(6),
+  names = kept.map(v => Object.keys(v).join());
 console.log(sum, new Shop.Label("a").text, names.length ? names.join(" ") : "");

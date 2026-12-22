@@ -28,4 +28,8 @@ function caught(text) {
   }
   return sum;
 }
-console.log([...steps(JSON.parse('"yield"'))].join(), [...steps({ length: 2, charCodeAt: place => -place })].join(), caught(JSON.parse('"thrown"')));
+console.log(
+  [...steps(JSON.parse('"yield"'))].join(),
+  [...steps({ length: 2, charCodeAt: place => -place })].join(),
+  caught(JSON.parse('"thrown"')),
+);

@@ -1,2 +1,3 @@
 import { box, run, plain } from "pack";
-export const look = () => [run(), box.f.mock?.calls.length ?? "none", plain(), plain.mock?.calls.length ?? "none"].join(" ");
+export const look = () =>
+  [run(), box.f.mock?.calls.length ?? "none", plain(), plain.mock?.calls.length ?? "none"].join(" ");

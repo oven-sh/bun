@@ -12,8 +12,11 @@ function loaded(drum, tickets, turn, limit) {
   }
   return at + " tickets, " + blanks + " blanks, " + weight;
 }
-var drum = new Uint8Array(60).map(function (_, n) { return (n * 7) % 50; });
+var drum = new Uint8Array(60).map(function (_, n) {
+  return (n * 7) % 50;
+});
 var tickets = Buffer.alloc(4000);
 for (var n = 0; n < 4000; n++) tickets[n] = n * 37;
 var turns = JSON.parse("[63, 31]");
-for (var k = 0; k < turns.length; k++) console.log(loaded(drum, tickets, turns[k], 9000), loaded(drum, tickets, turns[k], 1e9));
+for (var k = 0; k < turns.length; k++)
+  console.log(loaded(drum, tickets, turns[k], 9000), loaded(drum, tickets, turns[k], 1e9));

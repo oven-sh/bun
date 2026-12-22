@@ -6,7 +6,18 @@ import { withLoopsOf } from "./code-block-placement";
 /** There are 35,000 programs: one in this many runs every time. */
 export const oneIn = 800;
 
-export function programs(isTyped: boolean | "through any" | "as the first kind" | "as the first kind, through any" | "as the first kind, which never comes" | "as the first kind, which never comes, through any" = false, grain: "pair" | "many" | "use" = "pair", places = 256, ballast = grain === "use" ? 0 : 8) {
+export function programs(
+  isTyped:
+    | boolean
+    | "through any"
+    | "as the first kind"
+    | "as the first kind, through any"
+    | "as the first kind, which never comes"
+    | "as the first kind, which never comes, through any" = false,
+  grain: "pair" | "many" | "use" = "pair",
+  places = 256,
+  ballast = grain === "use" ? 0 : 8,
+) {
   const made: { name: string; file: string; readonly text: string }[] = [];
   // `n` is a number that is only known at run time at the allocation site.
   const births: Record<string, string> = {
@@ -32,7 +43,8 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
     old: "new Old(n, 2)",
     oldChild: "new OldChild(n, 2)",
     created: "Object.create({ a: n, sum() { return 5; } })",
-    createdWith: "Object.create(Point.prototype, { a: { value: n, enumerable: true, writable: true, configurable: true }, b: { value: 2 } })",
+    createdWith:
+      "Object.create(Point.prototype, { a: { value: n, enumerable: true, writable: true, configurable: true }, b: { value: 2 } })",
     bare: "Object.create(null)",
     bareFilled: "Object.assign(Object.create(null), { a: n, b: 2 })",
     frozen: "Object.freeze({ a: n, b: 2 })",
@@ -42,10 +54,11 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
     defined: 'Object.defineProperty({ b: 2 }, "a", { value: n })',
     definedGetter: 'Object.defineProperty({ b: 2 }, "a", { get() { return n + 3; }, enumerable: true })',
     proxy: "new Proxy({ a: n, b: 2 }, {})",
-    proxyTraps: 'new Proxy({ a: n, b: 2 }, { get: (target, name) => (name === "a" ? 7 : target[name]), has: () => true, set: () => true, deleteProperty: () => true })',
+    proxyTraps:
+      'new Proxy({ a: n, b: 2 }, { get: (target, name) => (name === "a" ? 7 : target[name]), has: () => true, set: () => true, deleteProperty: () => true })',
     proxyOfInstance: "new Proxy(new Point(n, 2), {})",
     parsed: "JSON.parse('{\"a\":' + n + ',\"b\":2}')",
-    parsedOther: "JSON.parse('{\"b\":\"x\",\"a\":null,\"n\":' + n + '}')",
+    parsedOther: 'JSON.parse(\'{"b":"x","a":null,"n":\' + n + \'}\')',
     cloned: "structuredClone({ a: n, b: 2 })",
     spread: "{ ...{ a: n, b: 2 } }",
     spreadInstance: "{ ...new Point(n, 2) }",
@@ -57,17 +70,19 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
     grown: "grow({}, n)",
     reparented: "Object.setPrototypeOf({ a: n, b: 2 }, Point.prototype)",
     constructedBelow: "Reflect.construct(Point, [n, 2], Old)",
-    classValue: 'class { static a = n; static b = 2; static sum() { return this.a + this.b; } static toString() { return "a class"; } }',
+    classValue:
+      'class { static a = n; static b = 2; static sum() { return this.a + this.b; } static toString() { return "a class"; } }',
     bag: "new Bag([n, 2])",
     dictionary: 'new Dictionary([["a", n], ["b", 2]])',
-    walkedByGenerator: "{ a: n, b: 2, *[Symbol.iterator]() { yield this.a; yield this.b; }, *entries() { yield [0, this.a]; } }",
+    walkedByGenerator:
+      "{ a: n, b: 2, *[Symbol.iterator]() { yield this.a; yield this.b; }, *entries() { yield [0, this.a]; } }",
     ring: "ringOf(n)",
     sometimesMore: "new Sometimes(n)",
     locked: "new Locked(n)",
     shared: "source",
     sharedInstance: "origin",
     spreadOfNothing: "{ ...null, a: n, b: 2 }",
-    parsedWithProtoKey: "JSON.parse('{\"__proto__\":{\"a\":1},\"b\":' + n + '}')",
+    parsedWithProtoKey: 'JSON.parse(\'{"__proto__":{"a":1},"b":\' + n + \'}\')',
     clonedInstance: "structuredClone(new Point(n, 2))",
     toPrimitive: "{ [Symbol.toPrimitive]() { return n; }, a: n, b: 2 }",
     withValueOf: "{ valueOf() { return n; }, a: n, b: 2 }",
@@ -127,26 +142,136 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
   };
   const record = "{ a: number; b: number }";
   const types: Record<string, string> = {
-    literal: record, otherOrder: record, otherTypes: "{ a: string; b: number }", more: "{ z: number; a: number; b: number; c: number }", onlyB: "{ b: number }", sliced: "{ a: string; b: number }", empty: "{}",
-    withMethod: "{ a: number; b: number; sum(): number }", nested: "{ a: { a: number; b: number }; b: number[] }", getter: "{ readonly a: number; b: number }", setter: record, symbolKey: "{ [key]: number; a: number; b: number }",
-    indexed: "{ 0: string; 1: number; a: number; length: number }", computed: record, belowLiteral: "{ a: number; b: number; sum(): number }", belowNull: record, instance: "Point", child: "Point3", fields: "Fields",
-    old: "{ a: number; b: number; sum(): number }", oldChild: "{ a: number; b: number; c: number; sum(): number }", created: "{ a: number; sum(): number }", createdWith: "Point", bare: "{}", bareFilled: record,
-    frozen: "Readonly<{ a: number; b: number }>", sealed: record, closed: record, frozenInstance: "Readonly<Point>", defined: "{ readonly a: number; b: number }", definedGetter: "{ readonly a: number; b: number }", proxy: record,
-    proxyTraps: record, proxyOfInstance: "Point", parsed: record, parsedOther: "{ b: string; a: null; n: number }", cloned: record, spread: record, spreadInstance: record, spreadAndMore: record, assigned: record,
-    assignedOnto: "Point", fromEntries: "Record<string, number>", shrunk: record, grown: record, reparented: "Point", constructedBelow: "Point", classValue: "{ a: number; b: number; sum(): number }", bag: "Bag",
-    dictionary: "Dictionary", walkedByGenerator: "{ a: number; b: number; [Symbol.iterator](): Generator<number>; entries(): Generator<[number, number]> }", nothing: "null", missing: "undefined", integer: "number",
-    ring: "{ a: number; next: any }", sometimesMore: "Sometimes", locked: "Locked", shared: record, sharedInstance: "Point", spreadOfNothing: record, parsedWithProtoKey: "{ b: number }", clonedInstance: record,
-    toPrimitive: "{ [Symbol.toPrimitive](): number; a: number; b: number }", withValueOf: "{ valueOf(): number; a: number; b: number }", withToJSON: "{ toJSON(): { j: number }; a: number; b: number }",
-    tagged: "{ [Symbol.toStringTag]: string; a: number; b: number }", error: "RangeError", date: "Date", pattern: "RegExp", boxedNumber: "Number", boxedText: "String", argumentsObject: "IArguments",
-    iteratorResult: "IteratorResult<number>", generatorResult: "IteratorResult<number>", groups: "Record<string, string> | undefined", descriptorOrNot: "PropertyDescriptor | undefined", matchOrNot: "RegExpExecArray | null",
-    foundOrNot: "{ a: number; b: number } | undefined", gotOrNot: "{ a: number; b: number } | undefined",
-    grouped: "Partial<Record<string, number[]>>", restOfPattern: record, pathParsed: "path.ParsedPath", queryParsed: "querystring.ParsedUrlQuery", ownError: "OwnError", aggregate: "AggregateError", namespace: "typeof path",
-    url: "URL", promise: "Promise<number>", generatorObject: "Generator<number>", mathObject: "Math",
-    fine: "{ ok: true; value: number }", failed: "{ ok: false; error: string }", circle: '{ kind: "circle"; r: number }', square: '{ kind: "square"; side: number; a: number }', leaf: "Link", twoLinks: "Link",
-    emptyInstance: "Empty", createdEmpty: "Empty", filledEmpty: "Empty", reparentedEmpty: "Empty", belowEmpty: "Empty", createdPoint: "Point", createdFields: "Fields", sometimesGrown: "{ a: number; b: number; c?: () => number }",
-    text: "string", list: "number[]", map: "Map<string, number>", arrow: "() => number",
+    literal: record,
+    otherOrder: record,
+    otherTypes: "{ a: string; b: number }",
+    more: "{ z: number; a: number; b: number; c: number }",
+    onlyB: "{ b: number }",
+    sliced: "{ a: string; b: number }",
+    empty: "{}",
+    withMethod: "{ a: number; b: number; sum(): number }",
+    nested: "{ a: { a: number; b: number }; b: number[] }",
+    getter: "{ readonly a: number; b: number }",
+    setter: record,
+    symbolKey: "{ [key]: number; a: number; b: number }",
+    indexed: "{ 0: string; 1: number; a: number; length: number }",
+    computed: record,
+    belowLiteral: "{ a: number; b: number; sum(): number }",
+    belowNull: record,
+    instance: "Point",
+    child: "Point3",
+    fields: "Fields",
+    old: "{ a: number; b: number; sum(): number }",
+    oldChild: "{ a: number; b: number; c: number; sum(): number }",
+    created: "{ a: number; sum(): number }",
+    createdWith: "Point",
+    bare: "{}",
+    bareFilled: record,
+    frozen: "Readonly<{ a: number; b: number }>",
+    sealed: record,
+    closed: record,
+    frozenInstance: "Readonly<Point>",
+    defined: "{ readonly a: number; b: number }",
+    definedGetter: "{ readonly a: number; b: number }",
+    proxy: record,
+    proxyTraps: record,
+    proxyOfInstance: "Point",
+    parsed: record,
+    parsedOther: "{ b: string; a: null; n: number }",
+    cloned: record,
+    spread: record,
+    spreadInstance: record,
+    spreadAndMore: record,
+    assigned: record,
+    assignedOnto: "Point",
+    fromEntries: "Record<string, number>",
+    shrunk: record,
+    grown: record,
+    reparented: "Point",
+    constructedBelow: "Point",
+    classValue: "{ a: number; b: number; sum(): number }",
+    bag: "Bag",
+    dictionary: "Dictionary",
+    walkedByGenerator:
+      "{ a: number; b: number; [Symbol.iterator](): Generator<number>; entries(): Generator<[number, number]> }",
+    nothing: "null",
+    missing: "undefined",
+    integer: "number",
+    ring: "{ a: number; next: any }",
+    sometimesMore: "Sometimes",
+    locked: "Locked",
+    shared: record,
+    sharedInstance: "Point",
+    spreadOfNothing: record,
+    parsedWithProtoKey: "{ b: number }",
+    clonedInstance: record,
+    toPrimitive: "{ [Symbol.toPrimitive](): number; a: number; b: number }",
+    withValueOf: "{ valueOf(): number; a: number; b: number }",
+    withToJSON: "{ toJSON(): { j: number }; a: number; b: number }",
+    tagged: "{ [Symbol.toStringTag]: string; a: number; b: number }",
+    error: "RangeError",
+    date: "Date",
+    pattern: "RegExp",
+    boxedNumber: "Number",
+    boxedText: "String",
+    argumentsObject: "IArguments",
+    iteratorResult: "IteratorResult<number>",
+    generatorResult: "IteratorResult<number>",
+    groups: "Record<string, string> | undefined",
+    descriptorOrNot: "PropertyDescriptor | undefined",
+    matchOrNot: "RegExpExecArray | null",
+    foundOrNot: "{ a: number; b: number } | undefined",
+    gotOrNot: "{ a: number; b: number } | undefined",
+    grouped: "Partial<Record<string, number[]>>",
+    restOfPattern: record,
+    pathParsed: "path.ParsedPath",
+    queryParsed: "querystring.ParsedUrlQuery",
+    ownError: "OwnError",
+    aggregate: "AggregateError",
+    namespace: "typeof path",
+    url: "URL",
+    promise: "Promise<number>",
+    generatorObject: "Generator<number>",
+    mathObject: "Math",
+    fine: "{ ok: true; value: number }",
+    failed: "{ ok: false; error: string }",
+    circle: '{ kind: "circle"; r: number }',
+    square: '{ kind: "square"; side: number; a: number }',
+    leaf: "Link",
+    twoLinks: "Link",
+    emptyInstance: "Empty",
+    createdEmpty: "Empty",
+    filledEmpty: "Empty",
+    reparentedEmpty: "Empty",
+    belowEmpty: "Empty",
+    createdPoint: "Point",
+    createdFields: "Fields",
+    sometimesGrown: "{ a: number; b: number; c?: () => number }",
+    text: "string",
+    list: "number[]",
+    map: "Map<string, number>",
+    arrow: "() => number",
   };
-  const first = ["literal", "instance", "child", "fields", "old", "bare", "frozen", "proxy", "parsed", "spread", "getter", "nothing", "bag", "fine", "circle", "leaf", "emptyInstance", "sometimesGrown"];
+  const first = [
+    "literal",
+    "instance",
+    "child",
+    "fields",
+    "old",
+    "bare",
+    "frozen",
+    "proxy",
+    "parsed",
+    "spread",
+    "getter",
+    "nothing",
+    "bag",
+    "fine",
+    "circle",
+    "leaf",
+    "emptyInstance",
+    "sometimesGrown",
+  ];
   const groups: Record<string, Record<string, string>> = {
     reads: {
       a: "return v.a;",
@@ -181,7 +306,8 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
       hidden: "return Fields.prototype.sum.call(v);",
       ifCallable: 'return typeof v.sum === "function" ? v.sum() : -1;',
       ifPoint: "return v instanceof Point ? v.sum() : v.a;",
-      again: 'if (v.constructor === Function) return "made by Function"; const w = new v.constructor(n, 3); return [w.a, w.b];',
+      again:
+        'if (v.constructor === Function) return "made by Function"; const w = new v.constructor(n, 3); return [w.a, w.b];',
       ofMember: "return v.a.toFixed(1);",
     },
     walks: {
@@ -201,7 +327,8 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
       throughText: "return JSON.parse(JSON.stringify(v));",
       throughEntries: "return Object.fromEntries(Object.entries(v));",
       intoMap: 'return new Map(Object.entries(v)).get("a");',
-      sumOfValues: 'let s = 0; for (const name of Object.keys(v)) s += typeof v[name] === "function" ? 1 : v[name]; return s;',
+      sumOfValues:
+        'let s = 0; for (const name of Object.keys(v)) s += typeof v[name] === "function" ? 1 : v[name]; return s;',
     },
     walksByItsOwnMethods: {
       fillFromEntries: "const r = []; for (const each of v.entries()) r.push(each); return r;",
@@ -235,7 +362,8 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
       sameAsAnother: "const w = { a: n, b: 2 }; return [v === w, v !== w, w === w];",
       isNothing: "return v == null;",
       tag: "return Object.prototype.toString.call(v);",
-      byKind: 'if (v === null) return "null"; if (v instanceof Point3) return v.c; if (v instanceof Point) return v.b; if (typeof v === "object") return v.a; return typeof v;',
+      byKind:
+        'if (v === null) return "null"; if (v instanceof Point3) return v.c; if (v instanceof Point) return v.b; if (typeof v === "object") return v.a; return typeof v;',
     },
     storesOfTheSameKind: {
       a: "v.a = 9; return [v.a, v.b];",
@@ -294,7 +422,8 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
       copy: "const copy = { ...v, c: 3 }; return [copy.a, copy.c];",
       orElse: "const w = v ?? { a: -1, b: -2 }; return w.a;",
       orItsMember: 'const w = typeof v.a === "object" && v.a !== null ? v.a : v; return w.b;',
-      inOneTurn: "let kept = null; for (let i = 0; i < 4; i++) if (i === n % 5) kept = { held: v, i }; return kept === null ? -1 : kept.held.a;",
+      inOneTurn:
+        "let kept = null; for (let i = 0; i < 4; i++) if (i === n % 5) kept = { held: v, i }; return kept === null ? -1 : kept.held.a;",
       swapped: "let p = v, q = { a: -1, b: -2 }; for (let i = 0; i < n % 3; i++) [p, q] = [q, p]; return [p.a, q.b];",
     },
     // A second value, allocated at the use as one kind or the other ($A, $B), meets the first: four pairs of kinds at
@@ -302,12 +431,14 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
     withAnother: {
       both: "const w = n % 3 === 0 ? $B : $A; return [v.a, w.a, v === w];",
       inOneBox: "const w = n % 3 === 0 ? $B : $A; const box = { held: v, other: w }; return [box.held.a, box.other.a];",
-      inEitherBox: "const w = n % 3 === 0 ? $B : $A; const box = n % 2 ? { held: v, other: w } : { held: w }; return [box.held.a, box.other?.a];",
+      inEitherBox:
+        "const w = n % 3 === 0 ? $B : $A; const box = n % 2 ? { held: v, other: w } : { held: w }; return [box.held.a, box.other?.a];",
       heldByTheOther: "const w = n % 3 === 0 ? $B : $A; w.c = v; return [w.c.a, w.a];",
       ring: "const w = n % 3 === 0 ? $B : $A; w.next = v; v.next = w; return [v.next.next === v, w.next.a];",
       merged: "const w = n % 3 === 0 ? $B : $A; return { ...v, ...w };",
       assigned: "const w = n % 3 === 0 ? $B : $A; return Object.assign({}, v, w);",
-      swapped: "let p = v, q = n % 3 === 0 ? $B : $A; for (let i = 0; i < n % 4; i++) [p, q] = [q, p]; return [p.a, q.b];",
+      swapped:
+        "let p = v, q = n % 3 === 0 ? $B : $A; for (let i = 0; i < n % 4; i++) [p, q] = [q, p]; return [p.a, q.b];",
       chosen: "const w = n % 3 === 0 ? $B : $A; const x = n % 2 ? v : w; return [x.a, x.b];",
       copied: "const w = n % 3 === 0 ? $B : $A; w.a = v.a; v.b = w.b; return [v.a, v.b, w.a, w.b];",
     },
@@ -330,11 +461,15 @@ export function programs(isTyped: boolean | "through any" | "as the first kind" 
     chains: {
       walk: "let s = 0; for (let x = v, i = 0; x !== null && x !== undefined && i < 9; x = x.next, i++) s += x.a; return s;",
       walkByTruth: "let count = 0; for (let x = v; x && count < 9; x = x.next) count++; return count;",
-      grownInFront: "let head = v; for (let i = 0; i < 3; i++) head = { a: i, next: head }; let s = 0; for (let x = head, i = 0; x && i < 9; x = x.next, i++) s += x.a; return s;",
+      grownInFront:
+        "let head = v; for (let i = 0; i < 3; i++) head = { a: i, next: head }; let s = 0; for (let x = head, i = 0; x && i < 9; x = x.next, i++) s += x.a; return s;",
       lastLink: "let x = v, i = 0; while (x.next && i++ < 9) x = x.next; return x.a;",
-      keptLink: "let kept = null; for (let x = v, i = 0; x && i < 9; x = x.next, i++) if (x.a % 2 === 1) kept = x; return kept === null ? -1 : kept.a;",
-      turnedRound: "let back = null; for (let x = v, i = 0; x && i < 9; x = x.next, i++) back = { a: x.a, next: back }; return back === null ? -1 : [back.a, back.next === null];",
-      eitherEnd: "let head = n % 2 ? v : null; head = { a: -1, next: head }; return head.next === null ? head.a : head.next.a;",
+      keptLink:
+        "let kept = null; for (let x = v, i = 0; x && i < 9; x = x.next, i++) if (x.a % 2 === 1) kept = x; return kept === null ? -1 : kept.a;",
+      turnedRound:
+        "let back = null; for (let x = v, i = 0; x && i < 9; x = x.next, i++) back = { a: x.a, next: back }; return back === null ? -1 : [back.a, back.next === null];",
+      eitherEnd:
+        "let head = n % 2 ? v : null; head = { a: -1, next: head }; return head.next === null ? head.a : head.next.a;",
     },
     // TypeScript only: what a program writes to tell the checker more than it knows. None of it has a run-time effect.
     casts: {
@@ -384,7 +519,8 @@ function grow(o, n) { o.a = n; o.b = 2; return o; }
 function growSometimes(o, n) { if (n % 2) o.c = function () { return n; }; return o; }
 function show(v, depth = 0) { if (v === null) return "null"; if (Array.isArray(v)) { if (depth > 3) return "[..]"; let t = "["; for (let i = 0; i < v.length; i++) t += (i ? "," : "") + (i in v ? show(v[i], depth + 1) : "hole"); return t + "]#" + v.length; } if (typeof v === "object") { if (depth > 3) return "{..}"; let t = "{"; for (const k of Object.keys(v)) t += k + ":" + show(v[k], depth + 1) + ","; return t + "}"; } if (typeof v === "function") return "function"; if (typeof v === "symbol") return "symbol"; return typeof v + ":" + (Object.is(v, -0) ? "-0" : String(v)); }
 `;
-  const headTyped = `import * as path from "node:path";
+  const headTyped =
+    `import * as path from "node:path";
 import * as querystring from "node:querystring";
 const only: string | undefined = process.argv[2];
 const extraTurns: number = process.argv.length > 99 ? 1 : 0;
@@ -413,13 +549,21 @@ function ringOf(n: number) { const one: { a: number; next: any } = { a: n, next:
 function shrink(o: { a: number; z?: number; b: number }) { delete o.z; return o; }
 function grow(o: any, n: number): { a: number; b: number } { o.a = n; o.b = 2; return o; }
 function growSometimes(o: { a: number; b: number; c?: () => number }, n: number) { if (n % 2) o.c = function () { return n; }; return o; }
-` + head.slice(head.indexOf("function show(")).replace("function show(v, depth = 0)", "function show(v: any, depth: number = 0): string");
+` +
+    head
+      .slice(head.indexOf("function show("))
+      .replace("function show(v, depth = 0)", "function show(v: any, depth: number = 0): string");
   const show = (isTyped ? headTyped : head).slice((isTyped ? headTyped : head).indexOf("function show("));
   const ballasts: Record<number, string> = {};
-  const runOnce = (count: number) => (ballasts[count] ??= Array.from({ length: count }, (_, k) => show.replace("function show(", `function runsOnce${k + 1}(`) + `runsOnce${k + 1}(${k + 1});\n`).join(""));
+  const runOnce = (count: number) =>
+    (ballasts[count] ??= Array.from(
+      { length: count },
+      (_, k) => show.replace("function show(", `function runsOnce${k + 1}(`) + `runsOnce${k + 1}(${k + 1});\n`,
+    ).join(""));
   const N = isTyped ? "n: number" : "n";
   const as = (name: string, type: string) => (isTyped ? `${name}: ${type}` : name);
-  const attempt = (u: string, call: string, parameters: string) => `function attempt_${u}(${parameters}) { try { return show(${call}); } catch (e) { return "threw " + (e && e.name); } }\n`;
+  const attempt = (u: string, call: string, parameters: string) =>
+    `function attempt_${u}(${parameters}) { try { return show(${call}); } catch (e) { return "threw " + (e && e.name); } }\n`;
   // Each site runs behind a test of the program's first argument, so a crashing program can be rerun site by site.
   const given = (u: string, a: string, b: string) => `if (wanted("${u}")) {
 last = "";
@@ -437,61 +581,228 @@ ${behind}}
 `;
   // u: the site's name; a, b: the two allocations; t: the declared type of the value
   const roads: Record<string, (u: string, use: string, a: string, b: string, t: string) => string> = {
-    handed: (u, use, a, b, t) => `function use_${u}(${as("v", t)}, ${N}) { ${use} }\n` + attempt(u, `use_${u}(v, n)`, `${as("v", t)}, ${N}`) + given(u, a, b),
-    member: (u, use, a, b, t) => `class Holder_${u} { ${isTyped ? `held: ${t}; ` : ""}constructor(${as("held", t)}) { this.held = held; } }\nfunction use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction ask_${u}(${as("holder", "Holder_" + u)}, ${N}) { return use_${u}(holder.held, n); }\n` + attempt(u, `ask_${u}(new Holder_${u}(v), n)`, `${as("v", t)}, ${N}`) + given(u, a, b),
-    property: (u, use, a, b, t) => `function use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction ask_${u}(${as("holder", `{ held_${u}: ${t}; n: number }`)}, ${N}) { return use_${u}(holder.held_${u}, n); }\n` + attempt(u, `ask_${u}({ held_${u}: v, n }, n)`, `${as("v", t)}, ${N}`) + given(u, a, b),
-    hidden: (u, use, a, b, t) => `class Keeper_${u} { ${as("#held", t)}; constructor(${as("held", t)}) { this.#held = held; } ask(${N}) { const v = this.#held; ${use} } }\n` + attempt(u, `new Keeper_${u}(v).ask(n)`, `${as("v", t)}, ${N}`) + given(u, a, b),
-    either: (u, use, a, b) => `function main_${u}(${N}) { const v = n % 10 === 7 ? ${b} : ${a}; ${use} }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    oneTurn: (u, use, a, b, t) => `function main_${u}(${N}) { let ${as("v", t)} = ${a}; for (let i = 0; i < 100; i++) { const made = ${b}; if (i === 77 && n % 4 !== 3) v = made; } ${use} }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 30),
-    maker: (u, use, a, b, t) => `function make_${u}(${N}, ${as("keep", "boolean")}) { const made = ${b}; if (keep) return made; return n + 1; }
+    handed: (u, use, a, b, t) =>
+      `function use_${u}(${as("v", t)}, ${N}) { ${use} }\n` +
+      attempt(u, `use_${u}(v, n)`, `${as("v", t)}, ${N}`) +
+      given(u, a, b),
+    member: (u, use, a, b, t) =>
+      `class Holder_${u} { ${isTyped ? `held: ${t}; ` : ""}constructor(${as("held", t)}) { this.held = held; } }\nfunction use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction ask_${u}(${as("holder", "Holder_" + u)}, ${N}) { return use_${u}(holder.held, n); }\n` +
+      attempt(u, `ask_${u}(new Holder_${u}(v), n)`, `${as("v", t)}, ${N}`) +
+      given(u, a, b),
+    property: (u, use, a, b, t) =>
+      `function use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction ask_${u}(${as("holder", `{ held_${u}: ${t}; n: number }`)}, ${N}) { return use_${u}(holder.held_${u}, n); }\n` +
+      attempt(u, `ask_${u}({ held_${u}: v, n }, n)`, `${as("v", t)}, ${N}`) +
+      given(u, a, b),
+    hidden: (u, use, a, b, t) =>
+      `class Keeper_${u} { ${as("#held", t)}; constructor(${as("held", t)}) { this.#held = held; } ask(${N}) { const v = this.#held; ${use} } }\n` +
+      attempt(u, `new Keeper_${u}(v).ask(n)`, `${as("v", t)}, ${N}`) +
+      given(u, a, b),
+    either: (u, use, a, b) =>
+      `function main_${u}(${N}) { const v = n % 10 === 7 ? ${b} : ${a}; ${use} }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    oneTurn: (u, use, a, b, t) =>
+      `function main_${u}(${N}) { let ${as("v", t)} = ${a}; for (let i = 0; i < 100; i++) { const made = ${b}; if (i === 77 && n % 4 !== 3) v = made; } ${use} }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 30),
+    maker: (u, use, a, b, t) =>
+      `function make_${u}(${N}, ${as("keep", "boolean")}) { const made = ${b}; if (keep) return made; return n + 1; }
 function main_${u}(${N}) { let total = 0, ${as("v", t)} = ${a}; for (let i = 0; i < 200; i++) { const result = make_${u}(i, i === 177 && n % 4 !== 3); if (typeof result === "number") total += result; else v = result; } ${use} }
-` + attempt(u, `main_${u}(n)`, N) + `function replace_${u}() { make_${u} = new Proxy(make_${u}, {}); }\n` + called(u, 30, `if (last === "") replace_${u}();\n`),
-    returned: (u, use, a, b, t) => `const ${as("kept_" + u, `(${t})[]`)} = [];
+` +
+      attempt(u, `main_${u}(n)`, N) +
+      `function replace_${u}() { make_${u} = new Proxy(make_${u}, {}); }\n` +
+      called(u, 30, `if (last === "") replace_${u}();\n`),
+    returned: (u, use, a, b, t) =>
+      `const ${as("kept_" + u, `(${t})[]`)} = [];
 function keep_${u}(${as("v", t)}) { try { for (let i = 0; i < 2; i++) if (kept_${u}.length < 6 + i) kept_${u}.push(v); } catch { kept_${u}.length = 0; } }
 function make_${u}(${N}) { if (n % 3 === 0) return ${b}; return ${a}; }
 function main_${u}(${N}) { const v = make_${u}(n); if (n % 7 === 0) keep_${u}(v); ${use} }
-` + attempt(u, `main_${u}(n)`, N) + called(u, 1000, `try { console.log(show(kept_${u})); } catch (e) { console.log("cannot be shown", e && e.name); }\n`),
-    thrown: (u, use, a, b) => `function main_${u}(${N}) { try { throw n % 10 === 7 ? ${b} : ${a}; } catch (v) { ${use} } }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    captured: (u, use, a, b, t) => `function main_${u}(${N}) { let ${as("v", t)} = ${a}; const look = () => { ${use} }; if (n % 10 === 7) v = ${b}; return look(); }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    element: (u, use, a, b, t) => `function use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction main_${u}(${N}) { const all = [${a}, ${b}], ${as("answers", "unknown[]")} = []; for (const v of all) { try { answers.push(use_${u}(v, n)); } catch (e) { answers.push("threw " + (e && e.name)); } } return answers; }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    acrossCatch: (u, use, a, b, t) => `function fails_${u}(${N}) { if (n % 3 === 1) throw new Error("fails"); return n; }\nfunction main_${u}(${N}) { let ${as("v", t)} = ${a}; try { if (n % 10 === 7 || n % 10 === 2) v = ${b}; fails_${u}(n); } catch { n++; } ${use} }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    acrossYield: (u, use, a, b) => `function* steps_${u}(${N}) { const v = n % 10 === 7 ? ${b} : ${a}; yield n; ${use} }\nfunction main_${u}(${N}) { const steps = steps_${u}(n); steps.next(); return steps.next().value; }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    acrossAwait: (u, use, a, b) => `async function main_${u}(${N}) { const v = n % 10 === 7 ? ${b} : ${a}; await null; ${use} }\n` + attempt(u, `await main_${u}(n)`, N).replace("function", "async function") + called(u, 1000).replace("last = attempt_", "last = await attempt_"),
-    defaulted: (u, use, a, b, t) => `function use_${u}(${N}, ${as("v", t)} = ${a}) { ${use} }\nfunction main_${u}(${N}) { return use_${u}(n, n % 10 === 7 ? ${b} : undefined); }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    rest: (u, use, a, b, t) => `function use_${u}(${N}, ...${as("all", `(${t})[]`)}) { const v = all[0]; ${use} }\nfunction main_${u}(${N}) { return n % 10 === 7 ? use_${u}(n, ${b}) : use_${u}(n, ${a}, n); }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    receiver: (u, use, a, b, t) => `function use_${u}(${isTyped ? `this: ${t}, ` : ""}${N}) { const v = this; ${use} }\nfunction main_${u}(${N}) { return use_${u}.call(n % 10 === 7 ? ${b} : ${a}, n); }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    variable: (u, use, a, b, t) => `let ${as("current_" + u, `${t} | null`)} = null;\nfunction set_${u}(${N}) { current_${u} = n % 10 === 7 ? ${b} : ${a}; }\nfunction main_${u}(${N}) { set_${u}(n); const v = current_${u}; ${use} }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    large: (u, use, a, b, t) => `const kept_${u}${isTyped ? `: (${t})[]` : ""} = [], seen_${u}${isTyped ? ": number[]" : ""} = [];
+` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(
+        u,
+        1000,
+        `try { console.log(show(kept_${u})); } catch (e) { console.log("cannot be shown", e && e.name); }\n`,
+      ),
+    thrown: (u, use, a, b) =>
+      `function main_${u}(${N}) { try { throw n % 10 === 7 ? ${b} : ${a}; } catch (v) { ${use} } }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    captured: (u, use, a, b, t) =>
+      `function main_${u}(${N}) { let ${as("v", t)} = ${a}; const look = () => { ${use} }; if (n % 10 === 7) v = ${b}; return look(); }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    element: (u, use, a, b, t) =>
+      `function use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction main_${u}(${N}) { const all = [${a}, ${b}], ${as("answers", "unknown[]")} = []; for (const v of all) { try { answers.push(use_${u}(v, n)); } catch (e) { answers.push("threw " + (e && e.name)); } } return answers; }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    acrossCatch: (u, use, a, b, t) =>
+      `function fails_${u}(${N}) { if (n % 3 === 1) throw new Error("fails"); return n; }\nfunction main_${u}(${N}) { let ${as("v", t)} = ${a}; try { if (n % 10 === 7 || n % 10 === 2) v = ${b}; fails_${u}(n); } catch { n++; } ${use} }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    acrossYield: (u, use, a, b) =>
+      `function* steps_${u}(${N}) { const v = n % 10 === 7 ? ${b} : ${a}; yield n; ${use} }\nfunction main_${u}(${N}) { const steps = steps_${u}(n); steps.next(); return steps.next().value; }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    acrossAwait: (u, use, a, b) =>
+      `async function main_${u}(${N}) { const v = n % 10 === 7 ? ${b} : ${a}; await null; ${use} }\n` +
+      attempt(u, `await main_${u}(n)`, N).replace("function", "async function") +
+      called(u, 1000).replace("last = attempt_", "last = await attempt_"),
+    defaulted: (u, use, a, b, t) =>
+      `function use_${u}(${N}, ${as("v", t)} = ${a}) { ${use} }\nfunction main_${u}(${N}) { return use_${u}(n, n % 10 === 7 ? ${b} : undefined); }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    rest: (u, use, a, b, t) =>
+      `function use_${u}(${N}, ...${as("all", `(${t})[]`)}) { const v = all[0]; ${use} }\nfunction main_${u}(${N}) { return n % 10 === 7 ? use_${u}(n, ${b}) : use_${u}(n, ${a}, n); }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    receiver: (u, use, a, b, t) =>
+      `function use_${u}(${isTyped ? `this: ${t}, ` : ""}${N}) { const v = this; ${use} }\nfunction main_${u}(${N}) { return use_${u}.call(n % 10 === 7 ? ${b} : ${a}, n); }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    variable: (u, use, a, b, t) =>
+      `let ${as("current_" + u, `${t} | null`)} = null;\nfunction set_${u}(${N}) { current_${u} = n % 10 === 7 ? ${b} : ${a}; }\nfunction main_${u}(${N}) { set_${u}(n); const v = current_${u}; ${use} }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    large: (u, use, a, b, t) =>
+      `const kept_${u}${isTyped ? `: (${t})[]` : ""} = [], seen_${u}${isTyped ? ": number[]" : ""} = [];
 function keep_${u}(${as("v", t)}) { try { for (let i = 0; i < 2; i++) if (kept_${u}.length < 6 + i) kept_${u}.push(v); } catch { kept_${u}.length = 0; } }
 function make_${u}(${N}) { try { for (let i = 0; i < 2; i++) if (seen_${u}.length < 3 + i) seen_${u}.push(n); } catch { seen_${u}.length = 0; } if (n % 3 === 0) return ${b}; return ${a}; }
 function main_${u}(${N}) { const v = make_${u}(n); if (n % 7 === 0) keep_${u}(v); ${use} }
-` + attempt(u, `main_${u}(n)`, N) + called(u, 1000, `try { console.log(show(kept_${u})); } catch (e) { console.log("cannot be shown", e && e.name); }\n`),
-    largeAndJoined: (u, use, a, b, t) => `const seen_${u}${isTyped ? ": number[]" : ""} = [];
+` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(
+        u,
+        1000,
+        `try { console.log(show(kept_${u})); } catch (e) { console.log("cannot be shown", e && e.name); }\n`,
+      ),
+    largeAndJoined: (u, use, a, b, t) =>
+      `const seen_${u}${isTyped ? ": number[]" : ""} = [];
 function make_${u}(${N}) { try { for (let i = 0; i < 2; i++) if (seen_${u}.length < 3 + i) seen_${u}.push(n); } catch { seen_${u}.length = 0; } let ${as("made", t)} = ${a}; if (n % 3 === 0) made = ${b}; return made; }
 function main_${u}(${N}) { const v = make_${u}(n); ${use} }
-` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    onlyTheSecond: (u, use, a, b, t) => `let ${as("current_" + u, `${t} | null`)} = null;\nfunction main_${u}(${N}) { const v = current_${u}; if (v === null) return "nothing"; ${use} }\nfunction set_${u}(${N}) { current_${u} = n % 10 === 3 ? null : ${b}; }\n` + attempt(u, `(set_${u}(n), main_${u}(n))`, N) + called(u, 1000),
-    onlyTheSecondCaptured: (u, use, a, b, t) => `function main_${u}(${N}) { let ${as("held", `${t} | undefined`)} = undefined; const look = () => { const v = held; if (v === undefined) return "nothing"; ${use} }; if (n % 10 !== 3) held = ${b}; return look(); }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 1000),
-    aroundTheLoop: (u, use, a, b, t) => `function use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction main_${u}(${N}) { const ${as("answers", "unknown[]")} = []; let ${as("v", `${t} | null`)} = null; for (let i = 0; i < 7; i++) { if (v !== null) { try { answers.push(use_${u}(v, n)); } catch (e) { answers.push("threw " + (e && e.name)); } } v = i % 3 === 0 ? ${a} : i % 3 === 1 ? ${b} : null; } return answers; }\n` + attempt(u, `main_${u}(n)`, N) + called(u, 300),
+` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    onlyTheSecond: (u, use, a, b, t) =>
+      `let ${as("current_" + u, `${t} | null`)} = null;\nfunction main_${u}(${N}) { const v = current_${u}; if (v === null) return "nothing"; ${use} }\nfunction set_${u}(${N}) { current_${u} = n % 10 === 3 ? null : ${b}; }\n` +
+      attempt(u, `(set_${u}(n), main_${u}(n))`, N) +
+      called(u, 1000),
+    onlyTheSecondCaptured: (u, use, a, b, t) =>
+      `function main_${u}(${N}) { let ${as("held", `${t} | undefined`)} = undefined; const look = () => { const v = held; if (v === undefined) return "nothing"; ${use} }; if (n % 10 !== 3) held = ${b}; return look(); }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 1000),
+    aroundTheLoop: (u, use, a, b, t) =>
+      `function use_${u}(${as("v", t)}, ${N}) { ${use} }\nfunction main_${u}(${N}) { const ${as("answers", "unknown[]")} = []; let ${as("v", `${t} | null`)} = null; for (let i = 0; i < 7; i++) { if (v !== null) { try { answers.push(use_${u}(v, n)); } catch (e) { answers.push("threw " + (e && e.name)); } } v = i % 3 === 0 ? ${a} : i % 3 === 1 ? ${b} : null; } return answers; }\n` +
+      attempt(u, `main_${u}(n)`, N) +
+      called(u, 300),
   };
   // Where many second kinds share one program: a program that freezes an instance, replaces a prototype or deletes a
   // member tells the compiler so about every object of that class or shape, so those allocations are kept apart from
   // the ones that do nothing of the kind.
-  const wild = ["getter", "setter", "symbolKey", "indexed", "belowLiteral", "belowNull", "created", "createdWith", "bare", "bareFilled", "frozen", "sealed", "closed", "frozenInstance", "defined", "definedGetter", "proxy", "proxyTraps", "proxyOfInstance", "assignedOnto", "shrunk", "reparented", "constructedBelow", "classValue", "walkedByGenerator", "locked", "parsedWithProtoKey", "toPrimitive", "withValueOf", "withToJSON", "tagged", "error", "date", "pattern", "boxedNumber", "boxedText", "argumentsObject", "grouped", "pathParsed", "queryParsed", "ownError", "aggregate", "namespace", "url", "promise", "generatorObject", "mathObject", "createdEmpty", "filledEmpty", "reparentedEmpty", "belowEmpty", "createdPoint", "createdFields"];
+  const wild = [
+    "getter",
+    "setter",
+    "symbolKey",
+    "indexed",
+    "belowLiteral",
+    "belowNull",
+    "created",
+    "createdWith",
+    "bare",
+    "bareFilled",
+    "frozen",
+    "sealed",
+    "closed",
+    "frozenInstance",
+    "defined",
+    "definedGetter",
+    "proxy",
+    "proxyTraps",
+    "proxyOfInstance",
+    "assignedOnto",
+    "shrunk",
+    "reparented",
+    "constructedBelow",
+    "classValue",
+    "walkedByGenerator",
+    "locked",
+    "parsedWithProtoKey",
+    "toPrimitive",
+    "withValueOf",
+    "withToJSON",
+    "tagged",
+    "error",
+    "date",
+    "pattern",
+    "boxedNumber",
+    "boxedText",
+    "argumentsObject",
+    "grouped",
+    "pathParsed",
+    "queryParsed",
+    "ownError",
+    "aggregate",
+    "namespace",
+    "url",
+    "promise",
+    "generatorObject",
+    "mathObject",
+    "createdEmpty",
+    "filledEmpty",
+    "reparentedEmpty",
+    "belowEmpty",
+    "createdPoint",
+    "createdFields",
+  ];
   // The groups that get their own programs: all that mutate something, and those added later.
-  const changing = ["storesOfTheSameKind", "storesOfAnotherKind", "storesOfNewMembers", "changes", "withAnother", "discriminants", "chains", "casts"];
+  const changing = [
+    "storesOfTheSameKind",
+    "storesOfAnotherKind",
+    "storesOfNewMembers",
+    "changes",
+    "withAnother",
+    "discriminants",
+    "chains",
+    "casts",
+  ];
   const grouped: Record<string, Record<string, string>> = {};
   for (const [g, uses] of Object.entries(groups))
-    for (const [u, use] of Object.entries(uses)) (grouped[grain === "use" ? g + "_" + u : changing.includes(g) ? g : "looks"] ??= {})[g + "_" + u] = use;
+    for (const [u, use] of Object.entries(uses))
+      (grouped[grain === "use" ? g + "_" + u : changing.includes(g) ? g : "looks"] ??= {})[g + "_" + u] = use;
   // And so do those whose members have other types, or that are not objects: without them the members a and b of a
   // literal are integers throughout the program.
-  const mixed = ["otherTypes", "sliced", "nested", "parsedOther", "integer", "text", "list", "map", "arrow", "iteratorResult", "generatorResult", "groups", "descriptorOrNot", "matchOrNot", "foundOrNot", "gotOrNot"];
-  const cast = (use: string) => (typeof isTyped === "string" && isTyped.endsWith("through any") ? use.replace(/\b([vwxpq]|head|kept|back)(?=\.|\[|\?\.)/g, "($1 as any)") : use);
+  const mixed = [
+    "otherTypes",
+    "sliced",
+    "nested",
+    "parsedOther",
+    "integer",
+    "text",
+    "list",
+    "map",
+    "arrow",
+    "iteratorResult",
+    "generatorResult",
+    "groups",
+    "descriptorOrNot",
+    "matchOrNot",
+    "foundOrNot",
+    "gotOrNot",
+  ];
+  const cast = (use: string) =>
+    typeof isTyped === "string" && isTyped.endsWith("through any")
+      ? use.replace(/\b([vwxpq]|head|kept|back)(?=\.|\[|\?\.)/g, "($1 as any)")
+      : use;
   const comes = (a: string, b: string) => (typeof isTyped === "string" && isTyped.includes("never comes") ? b : a);
   const inBrackets = (birth: string) => (birth.startsWith("{") ? `(${birth})` : birth);
   // A site: the path, the second kind, the use.
   const add = (name: string, a: string, uses: Record<string, string>, ofRoads: string[], seconds: string[]) => {
-    const list = () => ofRoads.flatMap(r => seconds.filter(b => a !== b && !(r === "maker" && b === "integer")).flatMap(b => Object.keys(uses).map(u => [r, b, u])));
+    const list = () =>
+      ofRoads.flatMap(r =>
+        seconds
+          .filter(b => a !== b && !(r === "maker" && b === "integer"))
+          .flatMap(b => Object.keys(uses).map(u => [r, b, u])),
+      );
     const count = list().length;
     for (let from = 0, part = 1; from < count; from += places, part++)
       made.push({
@@ -502,18 +813,39 @@ function main_${u}(${N}) { const v = make_${u}(n); ${use} }
           const some = list().slice(from, from + places);
           const dealt = withLoopsOf;
           let text = (isTyped ? headTyped : head) + 'let last = "";\n' + runOnce(ballast * some.length);
-          for (const [r, b, u] of some) text += dealt(`${name}-${r}-${b}-${u}`, roads[r](grain === "many" ? u + "_" + b : grain === "pair" ? u + "_" + r : u, cast(uses[u]).replaceAll("$A", () => inBrackets(births[comes(a, b)])).replaceAll("$B", () => inBrackets(births[b])), inBrackets(births[comes(a, b)]), inBrackets(births[b]), isTyped === true || isTyped === "through any" ? `${types[a]} | ${types[b].includes("=>") ? `(${types[b]})` : types[b]}` : types[a]));
+          for (const [r, b, u] of some)
+            text += dealt(
+              `${name}-${r}-${b}-${u}`,
+              roads[r](
+                grain === "many" ? u + "_" + b : grain === "pair" ? u + "_" + r : u,
+                cast(uses[u])
+                  .replaceAll("$A", () => inBrackets(births[comes(a, b)]))
+                  .replaceAll("$B", () => inBrackets(births[b])),
+                inBrackets(births[comes(a, b)]),
+                inBrackets(births[b]),
+                isTyped === true || isTyped === "through any"
+                  ? `${types[a]} | ${types[b].includes("=>") ? `(${types[b]})` : types[b]}`
+                  : types[a],
+              ),
+            );
           if (!text.includes(" + extraTurns")) text = text.replace(/^const extraTurns.*\n/m, "");
-          return isTyped ? text.replace(/^/gm, "// @ts-ignore\n").replace(/\/\/ @ts-ignore\n$/, "") + "export {};\n" : text;
+          return isTyped
+            ? text.replace(/^/gm, "// @ts-ignore\n").replace(/\/\/ @ts-ignore\n$/, "") + "export {};\n"
+            : text;
         },
       });
   };
   const sets = { tame: Object.keys(births).filter(b => !wild.includes(b) && !mixed.includes(b)), mixed, wild };
   for (const [g, uses] of Object.entries(grouped))
     for (const a of first) {
-      if (grain === "pair") for (const b of Object.keys(births)) add(`${g}-${a}-${b}`, a, uses, Object.keys(roads), [b]);
-      else if (grain === "many") for (const r of Object.keys(roads)) for (const [name, set] of Object.entries(sets)) add(`${g}-${a}-${name}-${r}`, a, uses, [r], set);
-      else for (const r of Object.keys(roads)) for (const b of Object.keys(births)) add(`${g}-${a}-${b}-${r}`, a, uses, [r], [b]);
+      if (grain === "pair")
+        for (const b of Object.keys(births)) add(`${g}-${a}-${b}`, a, uses, Object.keys(roads), [b]);
+      else if (grain === "many")
+        for (const r of Object.keys(roads))
+          for (const [name, set] of Object.entries(sets)) add(`${g}-${a}-${name}-${r}`, a, uses, [r], set);
+      else
+        for (const r of Object.keys(roads))
+          for (const b of Object.keys(births)) add(`${g}-${a}-${b}-${r}`, a, uses, [r], [b]);
     }
   return made;
 }

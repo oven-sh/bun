@@ -34,5 +34,11 @@ export async function adminStats(): Promise<AdminStats> {
       ORDER BY comments DESC, p.id
       LIMIT 10`,
   ]);
-  return { totals: totals[0] ?? { users: 0, projects: 0, openIssues: 0, closedIssues: 0, comments: 0 }, months, priorities, commenters, busiest };
+  return {
+    totals: totals[0] ?? { users: 0, projects: 0, openIssues: 0, closedIssues: 0, comments: 0 },
+    months,
+    priorities,
+    commenters,
+    busiest,
+  };
 }

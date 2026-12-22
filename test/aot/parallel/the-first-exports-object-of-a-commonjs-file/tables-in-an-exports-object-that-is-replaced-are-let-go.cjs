@@ -1,5 +1,6 @@
 "use strict";
-const refs = [], out = [];
+const refs = [],
+  out = [];
 for (let k = 0; k < 10; k++) {
   (function (exports) {
     var table = { rows: new Array(2000).fill(k) };

@@ -6,7 +6,9 @@ function f(flag) {
   const early = () => gen();
   let first = null;
   if (flag) first = early();
-  function* gen() { yield n; }
+  function* gen() {
+    yield n;
+  }
   const late = () => gen();
   const own = flag ? gen() : null;
   let inLoop = null;

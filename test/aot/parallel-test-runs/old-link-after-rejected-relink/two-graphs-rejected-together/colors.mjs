@@ -1,1 +1,2 @@
-export const red = 1, blue = 2;
+export const red = 1,
+  blue = 2;

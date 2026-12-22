@@ -1,7 +1,11 @@
 // A text that grows in a loop is kept in a builder while the loop runs. In the body of a coroutine the builder lies in the frame as elsewhere: the loop cannot suspend, and the frame may lie elsewhere each time the body goes on.
 const said: string[] = [];
 const words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"];
-const sum = (text: string) => { let hash = 7; for (let at = 0; at < text.length; at++) hash = (hash * 31 + text.charCodeAt(at)) | 0; return `${text.length}:${hash}`; };
+const sum = (text: string) => {
+  let hash = 7;
+  for (let at = 0; at < text.length; at++) hash = (hash * 31 + text.charCodeAt(at)) | 0;
+  return `${text.length}:${hash}`;
+};
 
 async function betweenAwaits(turns: number, tag: string): Promise<string> {
   let text = "";
@@ -25,7 +29,10 @@ function* yieldsTexts(rows: number): Generator<string, string, number> {
 }
 function* yieldsInsideTheLoop(): Generator<string> {
   let text = "";
-  for (const word of words) { text += word; yield text; }
+  for (const word of words) {
+    text += word;
+    yield text;
+  }
 }
 async function* pages(size: number, wide: boolean): AsyncGenerator<string> {
   for (let first = 0; first < words.length; first += size) {
@@ -50,7 +57,9 @@ async function leavesEarly(limit: number): Promise<string> {
   return text;
 }
 let open: () => void = () => {};
-const gate = new Promise<void>(resolve => { open = resolve; });
+const gate = new Promise<void>(resolve => {
+  open = resolve;
+});
 async function standsWhileTheCollectorRuns(turns: number, tag: string): Promise<string> {
   let text = "";
   for (let turn = 0; turn < turns; turn++) text += tag + turn + ",";

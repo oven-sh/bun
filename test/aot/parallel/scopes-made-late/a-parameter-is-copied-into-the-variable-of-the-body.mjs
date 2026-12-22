@@ -4,5 +4,6 @@ function pick(first, second = 1) {
   var first;
   return [() => first + second, work];
 }
-const [a, w] = pick(4), [b] = pick(4, 6);
+const [a, w] = pick(4),
+  [b] = pick(4, 6);
 console.log(a(), b(), w);

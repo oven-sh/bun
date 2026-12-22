@@ -30,7 +30,14 @@ const nodes: Base[] = [leaf, new Pair(leaf, leaf, "m"), new Leaf(2)];
 for (let round = 0; round < 5; round++) {
   for (const node of nodes) {
     const made = copy(node, { notes: { round } });
-    console.log(round, made.describe(), made instanceof Base, made === node, Object.keys(made).join(), JSON.stringify(made));
+    console.log(
+      round,
+      made.describe(),
+      made instanceof Base,
+      made === node,
+      Object.keys(made).join(),
+      JSON.stringify(made),
+    );
     console.log(JSON.stringify(node));
   }
 }

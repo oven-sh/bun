@@ -97,7 +97,10 @@ describe("react-compiler upstream fixtures, run", () => {
       });
       const root = String(dir);
       await build(join(root, "node_modules/shared-runtime"), [join(FIXTURES, "shared-runtime.ts")], false);
-      const [a, b] = [await build(join(root, "plain"), inputs, false), await build(join(root, "compiled"), inputs, true)];
+      const [a, b] = [
+        await build(join(root, "plain"), inputs, false),
+        await build(join(root, "compiled"), inputs, true),
+      ];
       built = new Set(names.filter((_, i) => a.has(inputs[i]) && b.has(inputs[i])));
       await Bun.write(join(root, "names.json"), JSON.stringify([...built]));
       [plain, compiled] = await Promise.all([renderAll(root, "plain"), renderAll(root, "compiled")]);

@@ -1,5 +1,7 @@
 // COUNTER: operationAOTConcatenatePair <= 60000
-function suffix(of: { alias?: string }): string { return of.alias ? "@" + of.alias : ""; }
+function suffix(of: { alias?: string }): string {
+  return of.alias ? "@" + of.alias : "";
+}
 function run(ids: number, rounds: number): number {
   const seen = new Map<string, number>();
   const plain = {};

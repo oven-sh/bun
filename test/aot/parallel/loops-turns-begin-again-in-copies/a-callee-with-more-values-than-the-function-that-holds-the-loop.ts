@@ -12,7 +12,11 @@ function weigh(box: Box): number {
   const sixth = box.f.value + box.f.more;
   return first + second + third + fourth + fifth + sixth;
 }
-function run(table: Table, holder: Holder): number { let total = 0; for (let i = 0; i < 1000; i++) total += weigh(holder.box) * table.scale; return total; }
+function run(table: Table, holder: Holder): number {
+  let total = 0;
+  for (let i = 0; i < 1000; i++) total += weigh(holder.box) * table.scale;
+  return total;
+}
 function main() {
   const make = (n: number): Inner => ({ value: n, more: n + 1 });
   const holder: Holder = { box: { a: make(1), b: make(2), c: make(3), d: make(4), e: make(5), f: make(6) } };

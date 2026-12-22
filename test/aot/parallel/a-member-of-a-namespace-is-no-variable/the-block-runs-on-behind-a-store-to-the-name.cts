@@ -5,6 +5,8 @@ namespace Box {
   // @ts-ignore
   Box = { size: "another object" };
   export var depth = size;
-  export function self() { return Box; }
+  export function self() {
+    return Box;
+  }
 }
 console.log(JSON.stringify(Box));

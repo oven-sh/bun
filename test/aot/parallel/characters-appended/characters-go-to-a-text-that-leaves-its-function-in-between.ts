@@ -25,4 +25,9 @@ function words(text: string): string[] {
   return list;
 }
 console.log(copy("a-bĀ-c😀-d".repeat(40), 37).length, seen.join("/"));
-console.log(words("the quick ЖЖ fox  jumps ÿĀ over").join("|"), words("x".repeat(300) + " " + "中".repeat(300)).map(word => word.length).join());
+console.log(
+  words("the quick ЖЖ fox  jumps ÿĀ over").join("|"),
+  words("x".repeat(300) + " " + "中".repeat(300))
+    .map(word => word.length)
+    .join(),
+);

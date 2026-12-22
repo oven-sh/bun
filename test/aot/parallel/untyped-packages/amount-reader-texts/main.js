@@ -8,9 +8,31 @@ for (let round = 0; round < 120; round++) {
   if (round % 35 === 0) console.log(round, words[round], found.map(String).join("|"));
 }
 console.log(words.join().length, words.filter((word, at) => at > 0 && word.length < words[at - 1].length).length);
-for (const text of ["", " ", "12", "-3h", "+4.25 d", "1e5 s", "7 KiB7MiB", "3..5m", "5furlongs 6m", "∞ kg", "2m3", "0.1cm 0.2cm", "100000000000000000000mm"]) console.log(JSON.stringify(text), read(text).join(" "), read(text, ["length"]).join(" "));
-for (const other of [null, undefined, 42, 3.5, true, ["4m", "5kg"], { toString: () => "6t" }, 9n]) console.log(typeof other, read(other).join(" "));
-console.log(String(timeOfDay("7:05")), String(timeOfDay("24:00")), String(new Amount("angle", -0.00049, "deg")), String(new Amount("angle", 1 / 3, "turn").as("grad")), `${new Amount("size", NaN, "B")}`);
+for (const text of [
+  "",
+  " ",
+  "12",
+  "-3h",
+  "+4.25 d",
+  "1e5 s",
+  "7 KiB7MiB",
+  "3..5m",
+  "5furlongs 6m",
+  "∞ kg",
+  "2m3",
+  "0.1cm 0.2cm",
+  "100000000000000000000mm",
+])
+  console.log(JSON.stringify(text), read(text).join(" "), read(text, ["length"]).join(" "));
+for (const other of [null, undefined, 42, 3.5, true, ["4m", "5kg"], { toString: () => "6t" }, 9n])
+  console.log(typeof other, read(other).join(" "));
+console.log(
+  String(timeOfDay("7:05")),
+  String(timeOfDay("24:00")),
+  String(new Amount("angle", -0.00049, "deg")),
+  String(new Amount("angle", 1 / 3, "turn").as("grad")),
+  `${new Amount("size", NaN, "B")}`,
+);
 Amount.prototype.toString = function () {
   return "<" + this.number + " " + this.unit + ">";
 };

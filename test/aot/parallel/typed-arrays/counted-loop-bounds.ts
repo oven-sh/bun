@@ -271,7 +271,8 @@ function from(a: Uint8Array, start: number, n: number): number {
   return s;
 }
 
-for (const start of [-2, -1, -0, 0, 2, 5, 6, 0.5, NaN]) console.log("from", start, from(viewOf(5), start, 5), from(viewOf(5), start, 6), from(viewOf(5), start, 0));
+for (const start of [-2, -1, -0, 0, 2, 5, 6, 0.5, NaN])
+  console.log("from", start, from(viewOf(5), start, 5), from(viewOf(5), start, 6), from(viewOf(5), start, 0));
 
 function floats(a: Float64Array, n: number): number {
   let s = 0;
@@ -285,13 +286,22 @@ function bytes(a: Buffer, n: number): number {
   return s;
 }
 
-for (const n of bounds) console.log("kinds", n, floats(new Float64Array([0.5, 1.5, 2.5, 4]), n), bytes(Buffer.from("counted"), n));
+for (const n of bounds)
+  console.log("kinds", n, floats(new Float64Array([0.5, 1.5, 2.5, 4]), n), bytes(Buffer.from("counted"), n));
 
 const resizable: any = new (ArrayBuffer as any)(8, { maxByteLength: 16 });
 const follows = new Uint8Array(resizable);
 const fixed = new Uint8Array(resizable, 0, 6);
 follows.set([1, 2, 3, 4, 5, 6, 7, 8]);
-console.log("resizable", up(follows, 8), up(follows, 9), up(fixed, 6), up(fixed, 7), down(follows, 8), byFour(fixed, 6));
+console.log(
+  "resizable",
+  up(follows, 8),
+  up(follows, 9),
+  up(fixed, 6),
+  up(fixed, 7),
+  down(follows, 8),
+  byFour(fixed, 6),
+);
 
 function shrinksOnTheWay(a: Uint8Array, buffer: any, n: number): number {
   let s = 0;
@@ -303,8 +313,27 @@ function shrinksOnTheWay(a: Uint8Array, buffer: any, n: number): number {
   return s;
 }
 
-console.log("shrinks", shrinksOnTheWay(follows, resizable, 5), follows.length, fixed.length, up(follows, 3), up(follows, 4), up(fixed, 1), up(fixed, 0));
+console.log(
+  "shrinks",
+  shrinksOnTheWay(follows, resizable, 5),
+  follows.length,
+  fixed.length,
+  up(follows, 3),
+  up(follows, 4),
+  up(fixed, 1),
+  up(fixed, 0),
+);
 
 const gone = viewOf(6);
 (gone.buffer as any).transfer();
-console.log("detached", gone.length, up(gone, 0), up(gone, 1), down(gone, 0), down(gone, 2), testAtFoot(gone, 0), stores(gone, 2), meeting(gone, 3));
+console.log(
+  "detached",
+  gone.length,
+  up(gone, 0),
+  up(gone, 1),
+  down(gone, 0),
+  down(gone, 2),
+  testAtFoot(gone, 0),
+  stores(gone, 2),
+  meeting(gone, 3),
+);

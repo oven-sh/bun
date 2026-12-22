@@ -2,5 +2,7 @@
 // Exit code: 1
 globalThis.runs = 0;
 globalThis.atExit = [];
-process.on("exit", () => { for (const hook of globalThis.atExit) hook(); });
+process.on("exit", () => {
+  for (const hook of globalThis.atExit) hook();
+});
 require("./store.cjs");

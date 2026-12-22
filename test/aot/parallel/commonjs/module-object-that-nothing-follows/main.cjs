@@ -8,4 +8,8 @@ let found;
 for (const each of [module]) found = each;
 console.log(describe(found));
 console.log(describe(found.children[1]));
-console.log(found.children[1].children[0].parent === found.children[1], found.children[1].parent === module, require.main === found);
+console.log(
+  found.children[1].children[0].parent === found.children[1],
+  found.children[1].parent === module,
+  require.main === found,
+);

@@ -4,13 +4,31 @@ import net from "node:net";
 import { Readable, Stream } from "node:stream";
 import { EventEmitter } from "node:events";
 
-const names = ["emit", "_dump", "removeAllListeners", "resume", "read", "_read", "push", "destroy", "_destroy", "listenerCount"];
-const holders = { IncomingMessage: http.IncomingMessage.prototype, Readable: Readable.prototype, Stream: Stream.prototype, EventEmitter: EventEmitter.prototype };
+const names = [
+  "emit",
+  "_dump",
+  "removeAllListeners",
+  "resume",
+  "read",
+  "_read",
+  "push",
+  "destroy",
+  "_destroy",
+  "listenerCount",
+];
+const holders = {
+  IncomingMessage: http.IncomingMessage.prototype,
+  Readable: Readable.prototype,
+  Stream: Stream.prototype,
+  EventEmitter: EventEmitter.prototype,
+};
 let calls = [];
 let prepare = () => {};
 const server = http.createServer((req, res) => {
   prepare(req);
-  res.on("finish", () => setImmediate(() => calls.push(`ended ${req.readableEnded} destroyed ${req.destroyed} complete ${req.complete}`)));
+  res.on("finish", () =>
+    setImmediate(() => calls.push(`ended ${req.readableEnded} destroyed ${req.destroyed} complete ${req.complete}`)),
+  );
   res.end("ok");
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -18,7 +36,9 @@ await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 function ask() {
   return new Promise(resolve => {
     let text = "";
-    const socket = net.connect(server.address().port, "127.0.0.1", () => socket.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"));
+    const socket = net.connect(server.address().port, "127.0.0.1", () =>
+      socket.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"),
+    );
     socket.setEncoding("latin1");
     socket.on("data", chunk => (text += chunk));
     socket.on("close", () => setTimeout(resolve, 5, text.split("\r\n")[0]));
@@ -33,7 +53,10 @@ async function round(label) {
 
 function counted(name, original) {
   return function (...args) {
-    calls.push(name + (name === "emit" || name === "listenerCount" || name === "removeAllListeners" ? ":" + String(args[0]) : ""));
+    calls.push(
+      name +
+        (name === "emit" || name === "listenerCount" || name === "removeAllListeners" ? ":" + String(args[0]) : ""),
+    );
     return original.apply(this, args);
   };
 }
@@ -68,7 +91,16 @@ for (const name of names) {
   const had = Object.getOwnPropertyDescriptor(object, name);
   const inherited = object[name];
   let reads = 0;
-  Object.defineProperty(object, name, { configurable: true, get() { reads++; return inherited; }, set(value) { Object.defineProperty(this, name, { value, writable: true, configurable: true, enumerable: true }); } });
+  Object.defineProperty(object, name, {
+    configurable: true,
+    get() {
+      reads++;
+      return inherited;
+    },
+    set(value) {
+      Object.defineProperty(this, name, { value, writable: true, configurable: true, enumerable: true });
+    },
+  });
   await round(`an accessor under ${name}`);
   console.log("  was read:", reads > 0);
   if (had) Object.defineProperty(object, name, had);
@@ -76,11 +108,27 @@ for (const name of names) {
 }
 
 prepare = req => {
-  Object.setPrototypeOf(req, Object.create(http.IncomingMessage.prototype, { read: { value: counted("below.read", Readable.prototype.read), writable: true, configurable: true }, _dump: { value: counted("below._dump", http.IncomingMessage.prototype._dump), writable: true, configurable: true } }));
+  Object.setPrototypeOf(
+    req,
+    Object.create(http.IncomingMessage.prototype, {
+      read: { value: counted("below.read", Readable.prototype.read), writable: true, configurable: true },
+      _dump: {
+        value: counted("below._dump", http.IncomingMessage.prototype._dump),
+        writable: true,
+        configurable: true,
+      },
+    }),
+  );
 };
 await round("a prototype laid below with read and _dump");
 prepare = req => {
-  Object.defineProperty(req, "readableEnded", { configurable: true, get() { calls.push("own readableEnded"); return false; } });
+  Object.defineProperty(req, "readableEnded", {
+    configurable: true,
+    get() {
+      calls.push("own readableEnded");
+      return false;
+    },
+  });
 };
 await round("an own readableEnded");
 prepare = () => {};

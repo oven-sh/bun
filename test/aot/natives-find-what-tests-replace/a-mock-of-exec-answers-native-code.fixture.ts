@@ -1,5 +1,7 @@
 import { jest, spyOn, test } from "bun:test";
-function uses(text: string) { return text.search(/c+/) + (/b+/.test(text) ? 1 : 0); }
+function uses(text: string) {
+  return text.search(/c+/) + (/b+/.test(text) ? 1 : 0);
+}
 test("what a mock gives is what native code goes by", () => {
   const spy = spyOn(RegExp.prototype, "exec").mockImplementation((() => null) as any);
   let last: unknown;

@@ -1,12 +1,33 @@
 abstract class Base {
   count = 0;
   tag = "b";
-  step(by: number): number { return (this.count += by); }
+  step(by: number): number {
+    return (this.count += by);
+  }
   abstract name(): string;
 }
-class First extends Base { name() { return "first" + this.count; } }
-class Second extends Base { step(by: number) { return (this.count = (this.count + by * 2) & 255); } name() { return "second"; } }
-class Third extends Base { step(by: number) { this.tag = by & 1 ? "odd" : "even"; return this.tag.length; } name() { return "third" + this.tag; } }
+class First extends Base {
+  name() {
+    return "first" + this.count;
+  }
+}
+class Second extends Base {
+  step(by: number) {
+    return (this.count = (this.count + by * 2) & 255);
+  }
+  name() {
+    return "second";
+  }
+}
+class Third extends Base {
+  step(by: number) {
+    this.tag = by & 1 ? "odd" : "even";
+    return this.tag.length;
+  }
+  name() {
+    return "third" + this.tag;
+  }
+}
 
 function run(all: Base[], by: number): string {
   let sum = 0;
@@ -40,5 +61,11 @@ report();
 (Unrelated as any).prototype = null;
 all.push(Reflect.construct(First, [], Unrelated));
 report();
-all.push(new (class extends Base { name() { return "anonymous"; } })());
+all.push(
+  new (class extends Base {
+    name() {
+      return "anonymous";
+    }
+  })(),
+);
 report();

@@ -2,7 +2,8 @@
 const lines = [];
 const list = (n, of) => Array.from({ length: n }, (_, i) => of(i));
 function fill(values) {
-  const map = new Map(), set = new Set();
+  const map = new Map(),
+    set = new Set();
   for (const value of values) {
     map.set(value, map.size);
     set.add(value);
@@ -12,10 +13,27 @@ function fill(values) {
   return map.size + "/" + set.size + "/" + sum;
 }
 for (const n of [0, 1, 4, 5, 31, 32, 33, 64, 255, 256, 257, 300, 1000, 5000])
-  lines.push(n + " " + fill(list(n, (i) => i)) + " " + fill(list(n, (i) => "key" + i)) + " " + fill(list(n, (i) => i % 10)) + " " + fill(list(n, (i) => (i % 3 ? i / 2 : "t" + i))));
-lines.push(fill([1, , 3, , undefined]), fill(new Array(40)), fill("some text of letters"), fill(new Set(list(90, (i) => i & 31))), fill(new Map([["a", 1]])));
+  lines.push(
+    n +
+      " " +
+      fill(list(n, i => i)) +
+      " " +
+      fill(list(n, i => "key" + i)) +
+      " " +
+      fill(list(n, i => i % 10)) +
+      " " +
+      fill(list(n, i => (i % 3 ? i / 2 : "t" + i))),
+  );
+lines.push(
+  fill([1, , 3, , undefined]),
+  fill(new Array(40)),
+  fill("some text of letters"),
+  fill(new Set(list(90, i => i & 31))),
+  fill(new Map([["a", 1]])),
+);
 function grows(n) {
-  const values = list(n, (i) => i), set = new Set();
+  const values = list(n, i => i),
+    set = new Set();
   for (const value of values) {
     set.add(value);
     if (value < 100) values.push(value + 1000);
@@ -24,7 +42,8 @@ function grows(n) {
   return set.size;
 }
 function shrinks(n) {
-  const values = list(n, (i) => "v" + i), map = new Map();
+  const values = list(n, i => "v" + i),
+    map = new Map();
   for (const value of values) {
     map.set(value, 1);
     if (map.size === 7) values.length = 9;
@@ -34,7 +53,7 @@ function shrinks(n) {
 function thrown(n) {
   const map = new Map();
   try {
-    for (const value of list(n, (i) => i)) {
+    for (const value of list(n, i => i)) {
       map.set(value, value);
       if (value === 70) throw new Error("seventy");
     }
@@ -44,8 +63,9 @@ function thrown(n) {
   return map.size;
 }
 function pairs(n) {
-  const map = new Map(), back = new Map();
-  for (const [key, value] of list(n, (i) => ["k" + i, i * 1.5])) {
+  const map = new Map(),
+    back = new Map();
+  for (const [key, value] of list(n, i => ["k" + i, i * 1.5])) {
     map.set(key, value);
     back.set(value, key);
   }

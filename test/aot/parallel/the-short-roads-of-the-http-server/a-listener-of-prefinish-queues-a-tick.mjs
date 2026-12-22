@@ -8,7 +8,10 @@ const server = http.createServer((req, res) => {
 });
 server.listen(0, "127.0.0.1", () => {
   const client = net.connect(server.address().port, "127.0.0.1");
-  client.on("data", () => { client.destroy(); server.close(); });
+  client.on("data", () => {
+    client.destroy();
+    server.close();
+  });
   client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
 });
 /* Output:

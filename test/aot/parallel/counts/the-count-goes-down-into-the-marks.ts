@@ -3,14 +3,31 @@ let nextId = -2147483638;
 class Thing {
   id: number;
   name: string;
-  constructor(name: string) { this.id = 0; this.name = name; }
+  constructor(name: string) {
+    this.id = 0;
+    this.name = name;
+  }
 }
-function idOf(t: Thing): number { return t.id || (t.id = nextId--); }
-function isLater(a: Thing, b: Thing): boolean { return idOf(a) > idOf(b); }
-function keyOf(t: Thing): string { return "#" + t.id; }
-function half(t: Thing): number { return t.id / 2; }
-function hasId(t: Thing): boolean { return t.id !== 0; }
-function sum(list: Thing[]): number { let all = 0; for (const t of list) all += t.id; return all; }
+function idOf(t: Thing): number {
+  return t.id || (t.id = nextId--);
+}
+function isLater(a: Thing, b: Thing): boolean {
+  return idOf(a) > idOf(b);
+}
+function keyOf(t: Thing): string {
+  return "#" + t.id;
+}
+function half(t: Thing): number {
+  return t.id / 2;
+}
+function hasId(t: Thing): boolean {
+  return t.id !== 0;
+}
+function sum(list: Thing[]): number {
+  let all = 0;
+  for (const t of list) all += t.id;
+  return all;
+}
 function attempt(what: () => unknown): string {
   try {
     const got = what();
@@ -28,15 +45,37 @@ Object.assign(globalThis, { things, readers: [idOf, isLater, keyOf, half, hasId,
 // What is brought comes from where nobody sees: neither the text nor Link shows what it is.
 const brought: any = (globalThis as any).brought;
 function show(label: string) {
-  console.log(label, [
-    attempt(() => keyOf(victim)), attempt(() => half(victim)), attempt(() => 1 / victim.id), attempt(() => hasId(victim)), attempt(() => sum(things)),
-    attempt(() => things.map(t => t.id).join()), attempt(() => idOf(victim)), attempt(() => isLater(victim, things[2])),
-  ].join(" | "));
-  console.log(label, attempt(() => JSON.stringify(victim)), attempt(() => Object.keys(victim).join()), attempt(() => "id" in victim), attempt(() => Object.hasOwn(victim, "id")));
+  console.log(
+    label,
+    [
+      attempt(() => keyOf(victim)),
+      attempt(() => half(victim)),
+      attempt(() => 1 / victim.id),
+      attempt(() => hasId(victim)),
+      attempt(() => sum(things)),
+      attempt(() => things.map(t => t.id).join()),
+      attempt(() => idOf(victim)),
+      attempt(() => isLater(victim, things[2])),
+    ].join(" | "),
+  );
+  console.log(
+    label,
+    attempt(() => JSON.stringify(victim)),
+    attempt(() => Object.keys(victim).join()),
+    attempt(() => "id" in victim),
+    attempt(() => Object.hasOwn(victim, "id")),
+  );
 }
 show("before");
-for (const t of things) { (t as any).id = 0; console.log(attempt(() => idOf(t))); }
+for (const t of things) {
+  (t as any).id = 0;
+  console.log(attempt(() => idOf(t)));
+}
 show("after");
 console.log(attempt(() => (victim.id = 3)));
 show("again");
-console.log(attempt(() => idOf(things[6])), attempt(() => idOf(things[7])), attempt(() => idOf(new Thing("late"))));
+console.log(
+  attempt(() => idOf(things[6])),
+  attempt(() => idOf(things[7])),
+  attempt(() => idOf(new Thing("late"))),
+);

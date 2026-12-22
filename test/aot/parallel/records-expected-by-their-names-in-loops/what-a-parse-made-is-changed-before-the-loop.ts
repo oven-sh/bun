@@ -28,13 +28,20 @@ function changed(text: string, change: (list: unknown[]) => void): string {
   let names = "";
   let sum = 0;
   for (const item of list) {
-    if (!isRecord(item))
-      continue;
+    if (!isRecord(item)) continue;
     names += String(item.crate);
     sum += (item.weight as number) * (item.price as number);
     copies.push({ crate: item.crate, weight: item.weight, price: item.price });
   }
   return names + "|" + sum;
 }
-for (const body of ["delete list[0].weight", "list[0].more = 1", "Object.freeze(list[0])", "Object.defineProperty(list[0], 'price', { get() { return 100; } })", "Object.setPrototypeOf(list[0], { weight: 50 }); delete list[0].weight", "list[0].price = 'text'", "list[1] = Object.assign({}, list[0])"])
+for (const body of [
+  "delete list[0].weight",
+  "list[0].more = 1",
+  "Object.freeze(list[0])",
+  "Object.defineProperty(list[0], 'price', { get() { return 100; } })",
+  "Object.setPrototypeOf(list[0], { weight: 50 }); delete list[0].weight",
+  "list[0].price = 'text'",
+  "list[1] = Object.assign({}, list[0])",
+])
   console.log(changed(plain, new Function("list", body) as (list: unknown[]) => void));

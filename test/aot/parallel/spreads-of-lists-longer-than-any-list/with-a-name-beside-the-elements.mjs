@@ -10,7 +10,13 @@ const sparse = [1, 2, 3];
 sparse["-1"] = 7;
 sparse[4294967292] = 5;
 const count = (...all) => all.length;
-console.log(sparse.length, refused(() => [...sparse].length), refused(() => [0, ...sparse].length), refused(() => count(...sparse)), refused(() => Math.max(...sparse)));
+console.log(
+  sparse.length,
+  refused(() => [...sparse].length),
+  refused(() => [0, ...sparse].length),
+  refused(() => count(...sparse)),
+  refused(() => Math.max(...sparse)),
+);
 
 const short = [1, 2];
 short[100000] = 3;

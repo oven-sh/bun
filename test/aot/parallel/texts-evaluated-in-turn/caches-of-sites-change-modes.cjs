@@ -1,9 +1,31 @@
 const { fullGC, edenGC } = require("bun:jsc");
 globalThis.collect = () => void fullGC();
 globalThis.collectYoung = () => void edenGC();
-globalThis.compiledObject = i => ({ a: i % 2 ? undefined : {}, k: i, m() { return "compiled" + this.k; }, v: i / 2 });
-globalThis.CompiledClass = class { a; k = 1; constructor(i) { this.k = i; if (i % 2) this.a = i; } m() { return "class" + this.k; } };
-globalThis.compiledLate = i => { const o = { k: i }; if (i % 3) o.a = "late" + i; o.extra = o; return o; };
+globalThis.compiledObject = i => ({
+  a: i % 2 ? undefined : {},
+  k: i,
+  m() {
+    return "compiled" + this.k;
+  },
+  v: i / 2,
+});
+globalThis.CompiledClass = class {
+  a;
+  k = 1;
+  constructor(i) {
+    this.k = i;
+    if (i % 2) this.a = i;
+  }
+  m() {
+    return "class" + this.k;
+  }
+};
+globalThis.compiledLate = i => {
+  const o = { k: i };
+  if (i % 3) o.a = "late" + i;
+  o.extra = o;
+  return o;
+};
 const text = `
 const lines = [], show = v => typeof v === "function" ? "F" : v && typeof v === "object" ? (Array.isArray(v) ? "[" + v.map(show).join() + "]" : "O") : Object.is(v, -0) ? "-0" : String(v);
 const attempt = f => { try { return show(f()); } catch (e) { return e.name; } };
@@ -29,7 +51,15 @@ function scopes() {
     return (function () { const five = [5]; return () => { lines.push(attempt(() => late) + attempt(() => late()) + attempt(() => { late = 1; })); const read = [one, two, three.in, five[0], typeof Four, Four === Four].join(); let late = read + one; return () => { one++; late += two; return late + one + five.length; }; }; })();
 }
 for (let i = 0; i < 4; i++) { const f = scopes()(); lines.push(f(), f()); }
-${Array.from({ length: 42 }, (_, n) => `function frame${n}(${n % 3 ? "p, q" : ""}) { var ${Array.from({ length: n }, (_, j) => "v" + j).concat("end").join(", ")}; ${n % 4 ? "v0 = 1;" : ""} return [${Array.from({ length: n }, (_, j) => "v" + j).concat("end", n % 3 ? "p, q" : "0").join(", ")}].map(String).join(); }`).join("\n")}
+${Array.from(
+  { length: 42 },
+  (_, n) =>
+    `function frame${n}(${n % 3 ? "p, q" : ""}) { var ${Array.from({ length: n }, (_, j) => "v" + j)
+      .concat("end")
+      .join(", ")}; ${n % 4 ? "v0 = 1;" : ""} return [${Array.from({ length: n }, (_, j) => "v" + j)
+      .concat("end", n % 3 ? "p, q" : "0")
+      .join(", ")}].map(String).join(); }`,
+).join("\n")}
 for (let i = 0; i < 2; i++) lines.push(${Array.from({ length: 42 }, (_, n) => `frame${n}(1)`).join(", ")});
 const callees = [x => x, function (x, y) { return [x, y, arguments.length]; }, (x, y = 2, ...z) => [x, y, z], Math.max, String, class {}, undefined, 5, (function () { "use strict"; return this; }), function () { return this === globalThis; }, (function (x) { return x; }).bind(null, "bound"), compiledLate];
 const call = f => f(1), ignore = f => { f(1); return "ignored"; }, few = f => f(), many = f => f(1, 2, 3, 4);
@@ -41,7 +71,15 @@ lines.length + " " + lines.reduce((h, l) => { l = String(l); for (let k = 0; k <
 for (let t = 0; t < 2; t++) console.log((0, eval)("{" + text + "\n}//" + t));
 // The VM of this worker has no compiled code, but runs the same interpreter.
 const { Worker } = require("node:worker_threads");
-const inWorker = text.replace(/\bcompiledObject\b|\bcompiledLate\b/g, "Object").replace(/new CompiledClass\(i\)/g, "new Plain(i)");
-const worker = new Worker(`const { edenGC, fullGC } = require("bun:jsc"); globalThis.collect = () => void fullGC(); globalThis.collectYoung = () => void edenGC(); globalThis.Plain = class { constructor(i) { this.k = i; } }; const { parentPort } = require("node:worker_threads"); parentPort.postMessage([0, 1].map(t => { try { return (0, eval)("{" + ${JSON.stringify(inWorker)} + "\\n}//" + t); } catch (e) { return "THROWN " + e.message; } }));`, { eval: true });
-worker.on("message", m => { console.log(m.join("\n")); worker.terminate(); });
+const inWorker = text
+  .replace(/\bcompiledObject\b|\bcompiledLate\b/g, "Object")
+  .replace(/new CompiledClass\(i\)/g, "new Plain(i)");
+const worker = new Worker(
+  `const { edenGC, fullGC } = require("bun:jsc"); globalThis.collect = () => void fullGC(); globalThis.collectYoung = () => void edenGC(); globalThis.Plain = class { constructor(i) { this.k = i; } }; const { parentPort } = require("node:worker_threads"); parentPort.postMessage([0, 1].map(t => { try { return (0, eval)("{" + ${JSON.stringify(inWorker)} + "\\n}//" + t); } catch (e) { return "THROWN " + e.message; } }));`,
+  { eval: true },
+);
+worker.on("message", m => {
+  console.log(m.join("\n"));
+  worker.terminate();
+});
 worker.on("error", e => console.log("error", e.message));

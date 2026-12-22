@@ -19,7 +19,8 @@ export function generate(random: Random) {
       () => `(function () { if (mayThrow()) throw new Error("inside"); })();`,
       () => `mayThrow() && JSON.parse("{");`,
       () => `const [${unique("thrown")}] = mayThrow() ? undefined : [1];`,
-      () => `${exported()} = mayFail(); function mayFail() { if (mayThrow()) throw new TypeError("called"); return 1; }`,
+      () =>
+        `${exported()} = mayFail(); function mayFail() { if (mayThrow()) throw new TypeError("called"); return 1; }`,
     ])();
 
   // prettier-ignore
@@ -71,7 +72,13 @@ export function generate(random: Random) {
     if (replacesExports && random.chance(0.15)) return `module.exports = { a: ${value()}, own() { return held; } };`;
     return random.pick(statements)();
   });
-  for (let left = random.weighted([[4, 1], [1, 2]] as const); left--; )
+  for (
+    let left = random.weighted([
+      [4, 1],
+      [1, 2],
+    ] as const);
+    left--;
+  )
     body.splice(random.below(body.length + 1), 0, throws());
 
   const loads = random.pick(["file.cjs", "holds.cjs"]);
@@ -84,7 +91,11 @@ export function generate(random: Random) {
     `  } catch (error) {\n    console.log("caught", error.constructor.name);\n  }\n  ${runsKept}}\nrunKept();\n`;
   const files: Record<string, string> = {
     "start.cjs":
-      `globalThis.runs = 0;\nglobalThis.throwing = ${random.weighted([[4, 1], [2, 2], [1, 0]] as const)};\n` +
+      `globalThis.runs = 0;\nglobalThis.throwing = ${random.weighted([
+        [4, 1],
+        [2, 2],
+        [1, 0],
+      ] as const)};\n` +
       `globalThis.mayThrow = () => runs++ < throwing;\n` +
       `globalThis.say = ask => {\n  try {\n    const answer = ask();\n` +
       `    return typeof answer === "function" ? "called " + JSON.stringify(answer()) : typeof answer + " " + JSON.stringify(answer);\n` +

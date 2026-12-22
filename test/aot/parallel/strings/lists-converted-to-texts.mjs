@@ -11,7 +11,16 @@ function keys(o) {
   return "keys " + Object.keys(o) + ` ${Object.keys(o)} ` + (Object.keys(o) + 1);
 }
 function plain(x, s) {
-  return ["p" + [x, s], [x, s] + "p", `${[x, s]}|${[]}|${[s]}`, x + [x], [x] + [s], "" + [null, undefined, true, -0, NaN, x], "n" + [[x, s], s], "" + [, x]];
+  return [
+    "p" + [x, s],
+    [x, s] + "p",
+    `${[x, s]}|${[]}|${[s]}`,
+    x + [x],
+    [x] + [s],
+    "" + [null, undefined, true, -0, NaN, x],
+    "n" + [[x, s], s],
+    "" + [, x],
+  ];
 }
 function changed(x, s) {
   const a = [x, s];
@@ -26,7 +35,15 @@ function changed(x, s) {
   e.join = () => "joined";
   const f = [x, s];
   f[Symbol.toPrimitive] = hint => hint;
-  const g = [x, { toString() { log.push("t"); return "o"; } }];
+  const g = [
+    x,
+    {
+      toString() {
+        log.push("t");
+        return "o";
+      },
+    },
+  ];
   return ["a" + a, "b" + b, "c" + c, "d" + d, "e" + e, "f" + f + `${f}`, "g" + g + log.splice(0).length];
 }
 function rounds(n, s) {
@@ -40,7 +57,12 @@ function rounds(n, s) {
 }
 for (let round = 0; round < 3; round++) {
   console.log(keys(new Point(round)), keys({}), keys([7, 8]));
-  for (const [x, s] of [[1, "s"], [-0, ""], [0.5, "a,b"], [NaN, "€"]]) {
+  for (const [x, s] of [
+    [1, "s"],
+    [-0, ""],
+    [0.5, "a,b"],
+    [NaN, "€"],
+  ]) {
     console.log(plain(x, s).map(show).join(" "));
     console.log(changed(x, s).map(show).join(" "));
   }

@@ -1,1 +1,2 @@
-exports.both = "file"; exports.own = 1;
+exports.both = "file";
+exports.own = 1;

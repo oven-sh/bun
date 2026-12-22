@@ -100,4 +100,15 @@ show("new Box", new Box(2));
 show("new Heir", new Heir(3));
 show("new HeirOfSomething", new HeirOfSomething(4));
 show("new Stranger", new Stranger());
-console.log(new Point(5).norm(), "|", new Box(6).area(), "|", new Heir(7).norm(), "|", new HeirOfSomething(8).norm(), "|", new Stranger().mark(), new Stranger().stamp);
+console.log(
+  new Point(5).norm(),
+  "|",
+  new Box(6).area(),
+  "|",
+  new Heir(7).norm(),
+  "|",
+  new HeirOfSomething(8).norm(),
+  "|",
+  new Stranger().mark(),
+  new Stranger().stamp,
+);

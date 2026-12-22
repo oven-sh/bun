@@ -1,6 +1,7 @@
 // Modules that fill their exports by a loop over the names of other exports.
 const lines = [];
-const say = (...values) => lines.push(values.map(value => (typeof value === "function" ? "function " + value() : String(value))).join());
+const say = (...values) =>
+  lines.push(values.map(value => (typeof value === "function" ? "function " + value() : String(value))).join());
 const commonjs = (body, mod) => () => (mod || body((mod = { exports: {} }).exports, mod), mod.exports);
 const core = commonjs(function (exports) {
   function step() {

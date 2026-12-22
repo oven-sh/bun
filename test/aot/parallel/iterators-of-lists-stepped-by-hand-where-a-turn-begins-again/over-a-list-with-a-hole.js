@@ -11,4 +11,8 @@ function run(from, to, byKeys) {
   }
   return a;
 }
-console.log(run(JSON.parse("0"), JSON.parse("4"), false), run(JSON.parse("0"), JSON.parse("9"), false), run(JSON.parse("0"), JSON.parse("9"), true));
+console.log(
+  run(JSON.parse("0"), JSON.parse("4"), false),
+  run(JSON.parse("0"), JSON.parse("9"), false),
+  run(JSON.parse("0"), JSON.parse("9"), true),
+);

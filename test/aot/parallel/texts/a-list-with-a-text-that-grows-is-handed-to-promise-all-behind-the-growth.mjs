@@ -1,6 +1,9 @@
 const unseen = (0, eval)("(x) => x");
-async function loadLate(text) { await null; return text + "?"; }
-const show = (value) => Array.isArray(value) ? "[" + value.map(show).join(",") + "]" : String(value);
+async function loadLate(text) {
+  await null;
+  return text + "?";
+}
+const show = value => (Array.isArray(value) ? "[" + value.map(show).join(",") + "]" : String(value));
 
 function gather(count, tail) {
   const pending = [];

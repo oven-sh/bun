@@ -27,7 +27,16 @@ test("a mock of what can't be read", async () => {
   const barrel: any = await import("./barrel");
   console.log("loaded", reads);
   said(() => mock.module("./barrel", () => ({ ReadStream: () => "mocked" })));
-  console.log("mocked", reads, said(() => barrel.ReadStream()));
-  console.log("unmocked", said(() => vi.doUnmock("./barrel") && "done"), reads, said(() => barrel.ReadStream()));
+  console.log(
+    "mocked",
+    reads,
+    said(() => barrel.ReadStream()),
+  );
+  console.log(
+    "unmocked",
+    said(() => vi.doUnmock("./barrel") && "done"),
+    reads,
+    said(() => barrel.ReadStream()),
+  );
   throws = false;
 });

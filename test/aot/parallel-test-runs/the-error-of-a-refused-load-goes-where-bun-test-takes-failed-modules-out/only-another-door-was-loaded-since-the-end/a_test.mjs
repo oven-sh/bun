@@ -1,7 +1,16 @@
 import { test, vi } from "bun:test";
 test("twice", async () => {
-  const errors = { one: [], two: [] }, said = [];
-  const load = async door => { try { await import("./" + door + ".mjs"); } catch (error) { const list = errors[door]; said.push(door + " " + (list.length ? (error === list.at(-1) ? "kept" : "anew") : "first")); list.push(error); } };
+  const errors = { one: [], two: [] },
+    said = [];
+  const load = async door => {
+    try {
+      await import("./" + door + ".mjs");
+    } catch (error) {
+      const list = errors[door];
+      said.push(door + " " + (list.length ? (error === list.at(-1) ? "kept" : "anew") : "first"));
+      list.push(error);
+    }
+  };
   await load("one");
   await load("two");
   vi.doMock("./far.mjs", () => ({ far: 10 }));

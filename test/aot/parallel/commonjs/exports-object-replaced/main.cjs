@@ -67,7 +67,15 @@ report("exports-variable-assigned", assigned);
 console.log("  members", assigned.a, assigned.b, assigned.c, assigned.local);
 
 const owner = globalThis.moduleOfTheSameObject;
-for (const replacement of [42, "text", null, undefined, Symbol.for("replacement"), { a: "of the replacement", tell: () => "told by the replacement" }, same]) {
+for (const replacement of [
+  42,
+  "text",
+  null,
+  undefined,
+  Symbol.for("replacement"),
+  { a: "of the replacement", tell: () => "told by the replacement" },
+  same,
+]) {
   owner.exports = replacement;
   console.log(`replaced later with ${show(replacement)}:`, require("./with-the-same-object.cjs") === replacement);
   attempt("  read", () => require("./with-the-same-object.cjs").a);

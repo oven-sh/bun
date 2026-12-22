@@ -1,4 +1,8 @@
-class Tools { static load() { return 10; } }
+class Tools {
+  static load() {
+    return 10;
+  }
+}
 const holder = {};
 Object.defineProperty(holder, "part", { get: Tools.load });
 let told = "";

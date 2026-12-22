@@ -35,7 +35,21 @@ const tells = {
   },
 };
 const learns = {};
-const depots = [new Shed(1), new Barn(2), JSON.parse('{"grain":1,"iron":4}'), Object.assign(new Shed(3), { wool: 1 }), Object.create({ salt: 1 }), Object.freeze({ oil: 1 }), [1, 2], Object.create(null), Object.create({ set grain(value) { heard.push(value, this === counters[8]); } })];
+const depots = [
+  new Shed(1),
+  new Barn(2),
+  JSON.parse('{"grain":1,"iron":4}'),
+  Object.assign(new Shed(3), { wool: 1 }),
+  Object.create({ salt: 1 }),
+  Object.freeze({ oil: 1 }),
+  [1, 2],
+  Object.create(null),
+  Object.create({
+    set grain(value) {
+      heard.push(value, this === counters[8]);
+    },
+  }),
+];
 const clerks = [zero, {}, zero, learns, {}, zero, zero, defines, zero];
 const counters = depots.map((depot, at) => new Proxy(depot, clerks[at]));
 counters.push(new Proxy(new Shed(5), tells));
@@ -70,10 +84,12 @@ function fill(turns) {
   return sum;
 }
 function show(depot) {
-  return Reflect.ownKeys(depot).map(key => {
-    const { value, writable, enumerable, configurable } = Reflect.getOwnPropertyDescriptor(depot, key);
-    return String(key) + +writable + +enumerable + +configurable + JSON.stringify(value);
-  }).join(" ");
+  return Reflect.ownKeys(depot)
+    .map(key => {
+      const { value, writable, enumerable, configurable } = Reflect.getOwnPropertyDescriptor(depot, key);
+      return String(key) + +writable + +enumerable + +configurable + JSON.stringify(value);
+    })
+    .join(" ");
 }
 for (const turns of [5, 60, 700, 2500]) console.log(turns, fill(turns), asked, heard.length);
 console.log(depots.map(show).join("\n"));

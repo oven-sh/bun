@@ -1,1 +1,2 @@
-console.log("SAID k runs"); exports.x = "real";
+console.log("SAID k runs");
+exports.x = "real";

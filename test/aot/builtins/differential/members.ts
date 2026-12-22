@@ -54,7 +54,14 @@ function createHiddenRoots(): Map<string, () => unknown> {
     ["%AsyncGeneratorFunction%", () => Reflect.get(asyncGeneratorFunction, "constructor")],
     ["%AsyncGenerator%.prototype", asyncGeneratorPrototype],
     ["%AsyncIterator%.prototype", () => prototypeOf(asyncGeneratorPrototype())],
-    ["%AsyncFunction%", () => Reflect.get(prototypeOf(async function () {}), "constructor")],
+    [
+      "%AsyncFunction%",
+      () =>
+        Reflect.get(
+          prototypeOf(async function () {}),
+          "constructor",
+        ),
+    ],
     ["%IntlSegments%.prototype", () => prototypeOf(new Intl.Segmenter().segment(""))],
     ["%IntlSegmentIterator%.prototype", () => prototypeOf(new Intl.Segmenter().segment("")[Symbol.iterator]())],
     ["%HeadersIterator%.prototype", () => prototypeOf(new Headers().entries())],
@@ -112,7 +119,9 @@ export class Realm {
     if (hidden) return hidden();
     if (entry.scope === "Module") return this.#findInAnswersOfBindings(entry.token);
     // A package that Bun answers for by itself where none is installed.
-    return entry.path.startsWith("%") || !(isBuiltin(entry.path) || modulesInPlaceOfPackages.includes(entry.path)) ? undefined : require(entry.path);
+    return entry.path.startsWith("%") || !(isBuiltin(entry.path) || modulesInPlaceOfPackages.includes(entry.path))
+      ? undefined
+      : require(entry.path);
   }
 
   // The native binding that answers the object, by itself or as a field of what it answers.
@@ -124,10 +133,14 @@ export class Realm {
   #findAnsweringBindings(): Map<string, AnsweringBinding> {
     const found = new Map<string, AnsweringBinding>();
     const add = ({ parts }: DumpedType, answering: AnsweringBinding) => {
-      for (const part of parts) if (part.part === "Builtin" && !found.has(part.builtin)) found.set(part.builtin, answering);
+      for (const part of parts)
+        if (part.part === "Builtin" && !found.has(part.builtin)) found.set(part.builtin, answering);
     };
     for (const binding of this.table.dump.entries) {
-      const answer = binding.kind === "NativeBinding" ? binding.overloads.find(({ mode }) => mode === "Get")?.result.type : undefined;
+      const answer =
+        binding.kind === "NativeBinding"
+          ? binding.overloads.find(({ mode }) => mode === "Get")?.result.type
+          : undefined;
       if (answer === undefined) continue;
       add(answer, { binding, field: undefined });
       for (const part of answer.parts) {
@@ -217,7 +230,9 @@ export class Realm {
     }
     // Under a holder that is only a heading of the table there is nothing to read from.
     if (mode === "Get" && !isAccessor && entry.holder !== null && this.valueOf(entry.holder) === undefined) {
-      return this.#findById(entry) === undefined ? undefined : { mode, callee: () => this.#findById(entry), key, callsWhatIsRead: false };
+      return this.#findById(entry) === undefined
+        ? undefined
+        : { mode, callee: () => this.#findById(entry), key, callsWhatIsRead: false };
     }
     const descriptor = this.memberOf(entry)?.descriptor;
     const accessor = mode === "Set" ? descriptor?.set : descriptor?.get;
@@ -254,7 +269,8 @@ export class Realm {
     let current: object | null = value;
     while (current !== null && !types.isProxy(current)) {
       const token = current === value ? undefined : prototypes.get(current);
-      if (token !== undefined) for (const ancestor of this.table.ancestryOf(token)) if (!classes.includes(ancestor)) classes.push(ancestor);
+      if (token !== undefined)
+        for (const ancestor of this.table.ancestryOf(token)) if (!classes.includes(ancestor)) classes.push(ancestor);
       current = Reflect.getPrototypeOf(current);
     }
     const native = this.#nativeClassOf(value);
@@ -263,12 +279,14 @@ export class Realm {
     const isKnownByCell = native !== undefined && this.table.classes.get(native)?.instanceTest === "ClassInfoInherits";
     const isBelow = native !== undefined && general !== undefined && this.table.isSameOrSubclass(native, general);
     const isAbove = native !== undefined && general !== undefined && this.table.isSameOrSubclass(general, native);
-    const brand = native !== undefined && (general === undefined || isBelow || (isKnownByCell && !isAbove)) ? native : general;
+    const brand =
+      native !== undefined && (general === undefined || isBelow || (isKnownByCell && !isAbove)) ? native : general;
     const branded = brand === undefined ? [] : this.table.ancestryOf(brand);
     // The prototype says nothing about a class that native code recognizes by the cell.
     const derived = classes.filter(token => {
       if (branded.includes(token)) return false;
-      if (this.table.classes.get(token)?.instanceTest === "None") return brand === undefined || this.table.isSameOrSubclass(token, brand);
+      if (this.table.classes.get(token)?.instanceTest === "None")
+        return brand === undefined || this.table.isSameOrSubclass(token, brand);
       return false;
     });
     return [...derived, ...branded];
@@ -287,9 +305,19 @@ export class Realm {
     if (this.#nativeNames) return this.#nativeNames;
     const tokens = Map.groupBy(
       this.table.dump.classes.filter(({ instanceTest }) => instanceTest === "ClassInfoInherits"),
-      ({ prototype }) => this.table.entries.get(prototype ?? "")?.path.replace(/\.prototype$/, "").split(".").at(-1)!.replaceAll("%", ""),
+      ({ prototype }) =>
+        this.table.entries
+          .get(prototype ?? "")
+          ?.path.replace(/\.prototype$/, "")
+          .split(".")
+          .at(-1)!
+          .replaceAll("%", ""),
     );
-    this.#nativeNames = new Map([...tokens].flatMap(([name, classes]) => (name !== undefined && classes.length === 1 ? [[name, classes[0].token]] : [])));
+    this.#nativeNames = new Map(
+      [...tokens].flatMap(([name, classes]) =>
+        name !== undefined && classes.length === 1 ? [[name, classes[0].token]] : [],
+      ),
+    );
     return this.#nativeNames;
   }
 

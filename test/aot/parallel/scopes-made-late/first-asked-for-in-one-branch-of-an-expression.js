@@ -14,12 +14,19 @@ function shortCircuit(flag, seed) {
   flag || log.push("not");
   const later = flag ?? (() => kept);
   log.push(typeof later === "function" ? later() : later);
-  log.push([1, 2].map((step) => step + kept).join("+"));
+  log.push([1, 2].map(step => step + kept).join("+"));
   return log.join();
 }
 function inAnArgument(flag, list) {
   let sum = 0;
-  const seen = [flag ? list.forEach((item) => { sum += item; }) : undefined, sum];
+  const seen = [
+    flag
+      ? list.forEach(item => {
+          sum += item;
+        })
+      : undefined,
+    sum,
+  ];
   return seen.join("|") + ":" + (() => sum)();
 }
 console.log(choose(true, 1), choose(false, 1));

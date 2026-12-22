@@ -54,36 +54,98 @@ function echoes(sky) {
 
 const all = 49152;
 function digest(sky, length = sky.length) {
-  let sum = 17, none = 0;
-  for (let at = 0; at < length; at++) { const value = sky[at]; value === undefined ? none++ : sum = (sum * 31 + Math.round(value * 8)) | 0; }
+  let sum = 17,
+    none = 0;
+  for (let at = 0; at < length; at++) {
+    const value = sky[at];
+    value === undefined ? none++ : (sum = (sum * 31 + Math.round(value * 8)) | 0);
+  }
   return length + ":" + sum + (none ? " without " + none : "");
 }
-const told = make => { try { return make(); } catch (error) { return error.name; } };
+const told = make => {
+  try {
+    return make();
+  } catch (error) {
+    return error.name;
+  }
+};
 
-for (const View of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Int32Array, Float32Array, Float64Array]) console.log(View.name, digest(day(new View(all), 3)), digest(day(new View(all), 90.5)), digest(echoes(new View(all).fill(2))));
+for (const View of [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Int32Array, Float32Array, Float64Array])
+  console.log(
+    View.name,
+    digest(day(new View(all), 3)),
+    digest(day(new View(all), 90.5)),
+    digest(echoes(new View(all).fill(2))),
+  );
 
 // Views that end early, that begin late, that lie over one another, that have lost their memory or lose it on the way.
-for (const length of [0, 1, 4096, 4097, 20000, all - 1]) console.log("length", length, digest(day(new Int8Array(length), 29)), digest(echoes(new Int8Array(length))));
+for (const length of [0, 1, 4096, 4097, 20000, all - 1])
+  console.log("length", length, digest(day(new Int8Array(length), 29)), digest(echoes(new Int8Array(length))));
 const memory = new ArrayBuffer(all + 64);
-day(new Int8Array(memory, 64), 1); day(new Int8Array(memory, 8, all), 77);
+day(new Int8Array(memory, 64), 1);
+day(new Int8Array(memory, 8, all), 77);
 console.log("one memory", digest(new Uint8Array(memory)));
-const gone = new Int16Array(all); structuredClone(gone.buffer, { transfer: [gone.buffer] });
+const gone = new Int16Array(all);
+structuredClone(gone.buffer, { transfer: [gone.buffer] });
 console.log("no memory", gone.length, digest(day(gone, 3), 10));
-const grows = new Int8Array(new ArrayBuffer(30000, { maxByteLength: all })); day(grows, 8); grows.buffer.resize(all);
+const grows = new Int8Array(new ArrayBuffer(30000, { maxByteLength: all }));
+day(grows, 8);
+grows.buffer.resize(all);
 console.log("grown", digest(grows), digest(day(grows, 9)));
-let asked = 0; const leaves = new Int8Array(all), shrinks = new Int8Array(new ArrayBuffer(all, { maxByteLength: all }));
-day(leaves, { valueOf() { if (++asked === 2000) structuredClone(leaves.buffer, { transfer: [leaves.buffer] }); return asked; } });
+let asked = 0;
+const leaves = new Int8Array(all),
+  shrinks = new Int8Array(new ArrayBuffer(all, { maxByteLength: all }));
+day(leaves, {
+  valueOf() {
+    if (++asked === 2000) structuredClone(leaves.buffer, { transfer: [leaves.buffer] });
+    return asked;
+  },
+});
 console.log("left on the way", asked, leaves.length);
-day(shrinks, { valueOf() { if (++asked === 9000) shrinks.buffer.resize(9000); return asked; } });
+day(shrinks, {
+  valueOf() {
+    if (++asked === 9000) shrinks.buffer.resize(9000);
+    return asked;
+  },
+});
 console.log("shrunk on the way", asked, digest(shrinks));
 
 // No views: lists, an object, what a setter hears; values that no such view takes.
 console.log("list", digest(day(new Array(all).fill(0), 6)), digest(day([], 6)), digest(echoes(new Array(all).fill(1))));
 console.log("object", Object.keys(day({}, 6)).length);
 const heard = [];
-day(new Proxy({}, { set(target, name, value) { if (heard.length < 30) heard.push(name + "=" + value); return true; } }), 6);
+day(
+  new Proxy(
+    {},
+    {
+      set(target, name, value) {
+        if (heard.length < 30) heard.push(name + "=" + value);
+        return true;
+      },
+    },
+  ),
+  6,
+);
 console.log("heard", heard.join(" "));
-console.log("others", told(() => day(new BigInt64Array(all), 3)), told(() => day("text", 3)), told(() => day(null, 3)), told(() => day(new Int8Array(all), 4n)), told(() => day(new Int8Array(all), Symbol())));
-console.log("odd warmth", digest(day(new Int8Array(all), "9")), digest(day(new Float32Array(all), NaN)), digest(day(new Int8Array(all))));
+console.log(
+  "others",
+  told(() => day(new BigInt64Array(all), 3)),
+  told(() => day("text", 3)),
+  told(() => day(null, 3)),
+  told(() => day(new Int8Array(all), 4n)),
+  told(() => day(new Int8Array(all), Symbol())),
+);
+console.log(
+  "odd warmth",
+  digest(day(new Int8Array(all), "9")),
+  digest(day(new Float32Array(all), NaN)),
+  digest(day(new Int8Array(all))),
+);
 
-for (const hours of [0, 1, 4095, 4096, 4097, 5000, 8193, 13000, 12.5, "70", NaN]) console.log("hours", hours, digest(anyHours(new Int8Array(all + 9000), hours, 11)), digest(anyHours(new Float64Array(all), hours, 5)));
+for (const hours of [0, 1, 4095, 4096, 4097, 5000, 8193, 13000, 12.5, "70", NaN])
+  console.log(
+    "hours",
+    hours,
+    digest(anyHours(new Int8Array(all + 9000), hours, 11)),
+    digest(anyHours(new Float64Array(all), hours, 5)),
+  );

@@ -1,5 +1,6 @@
 import { test, mock } from "bun:test";
-const say = (label, value) => console.log(label, typeof value, value && typeof value === "object" ? JSON.stringify(value) : String(value));
+const say = (label, value) =>
+  console.log(label, typeof value, value && typeof value === "object" ? JSON.stringify(value) : String(value));
 test("t", async () => {
   mock.module("./lib.cjs", () => ({ __esModule: true, default: "d1" }));
   say("through", (await import("./reader.mjs")).read);

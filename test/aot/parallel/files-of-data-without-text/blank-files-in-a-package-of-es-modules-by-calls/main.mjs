@@ -1,4 +1,4 @@
-const show = (value) => typeof value + " " + JSON.stringify(value);
+const show = value => typeof value + " " + JSON.stringify(value);
 {
   const all = await import("./blank.jsonc");
   console.log("jsonc", show(all.default), Object.keys(all).join());

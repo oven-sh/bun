@@ -9,7 +9,12 @@ function gather(count, holder) {
   }
   return line + "/" + kept.join("|");
 }
-const given = unseen({ mark: "!", run(a, b, c) { return this.mark + a + b + c.length; } });
+const given = unseen({
+  mark: "!",
+  run(a, b, c) {
+    return this.mark + a + b + c.length;
+  },
+});
 let last = "";
 for (let turn = 0; turn < 300; turn++) last = gather(unseen(4), given);
 console.log(last);

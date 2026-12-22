@@ -1,7 +1,11 @@
 import { test, vi } from "bun:test";
 test("t", async () => {
-  const answer = Promise.withResolvers(), called = Promise.withResolvers();
-  vi.doMock("./m.cjs", () => { called.resolve(); return answer.promise; });
+  const answer = Promise.withResolvers(),
+    called = Promise.withResolvers();
+  vi.doMock("./m.cjs", () => {
+    called.resolve();
+    return answer.promise;
+  });
   const first = import("./m.cjs");
   await called.promise;
   vi.doMock("./m.cjs", () => ({ x: "new x" }));

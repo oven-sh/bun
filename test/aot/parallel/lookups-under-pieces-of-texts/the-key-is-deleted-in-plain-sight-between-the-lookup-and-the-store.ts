@@ -20,5 +20,7 @@ function empty(text: string, map: Map<string, any>): void {
   }
 }
 const map = new Map<string, any>();
-move("abcabcabd", map); console.log(show(map));
-empty("abcabcabdababab", map); console.log(show(map));
+move("abcabcabd", map);
+console.log(show(map));
+empty("abcabcabdababab", map);
+console.log(show(map));

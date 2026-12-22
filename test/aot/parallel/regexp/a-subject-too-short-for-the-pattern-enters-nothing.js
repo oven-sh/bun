@@ -4,8 +4,15 @@
 // COUNT: operation:operationAOTRegExpTest <= 200
 // COUNT: operation:operationAOTRegExpExec <= 200
 const atRunTime = text => text.slice(Math.min(0, process.pid));
-const routes = ["/users/:user/posts/:post", "/shops/:shop/orders", "/a-long-path/of/many/parts"].map(path => new RegExp("^" + path.replace(/:[a-z]+/g, "([^/]+)") + "(?:/$)?$", "i"));
-const literals = [/^\/users\/\d+\/posts$/, /^\/shops\/[a-z]+\/orders$/, /a-plain-text-of-some-length/, /^\u{1F600}{3}-faces$/u];
+const routes = ["/users/:user/posts/:post", "/shops/:shop/orders", "/a-long-path/of/many/parts"].map(
+  path => new RegExp("^" + path.replace(/:[a-z]+/g, "([^/]+)") + "(?:/$)?$", "i"),
+);
+const literals = [
+  /^\/users\/\d+\/posts$/,
+  /^\/shops\/[a-z]+\/orders$/,
+  /a-plain-text-of-some-length/,
+  /^\u{1F600}{3}-faces$/u,
+];
 let hits = 0;
 for (let round = 0; round < 2000; round++) {
   for (const route of routes) {
@@ -62,6 +69,11 @@ lines.push(RegExp.$1 + " " + RegExp.lastMatch + " " + RegExp.leftContext);
 // A lastIndex that is no number is converted, whatever the length of the subject, by a pattern that reads it.
 const asked = [];
 const sticky = /^a-long-text-that-is-not-there$/y;
-sticky.lastIndex = { valueOf() { asked.push("asked"); return 0; } };
+sticky.lastIndex = {
+  valueOf() {
+    asked.push("asked");
+    return 0;
+  },
+};
 lines.push(sticky.test("no") + " " + asked.join() + " " + sticky.lastIndex);
 console.log(lines.join("\n"));

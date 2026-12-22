@@ -7,7 +7,9 @@ function add(name) {
   registry.push(name);
   return registry.length;
 }
-var require_inner = __commonJS((exports, module) => { exports.count = add("first"); });
+var require_inner = __commonJS((exports, module) => {
+  exports.count = add("first");
+});
 console.log(require_inner().count);
 registry = ["fresh"];
 console.log(add("second"));

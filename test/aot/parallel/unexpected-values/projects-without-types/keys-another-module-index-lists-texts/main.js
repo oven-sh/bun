@@ -2,9 +2,12 @@ import odd from "./keys.cjs";
 import { show } from "./show.js";
 import * as uses from "./uses.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 let count = 0;
 for (let i = 0; i < 2000; i++) for (const use in uses) count += uses[use](i % 3) === undefined ? 0 : 1;

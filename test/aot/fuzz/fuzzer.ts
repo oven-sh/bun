@@ -363,7 +363,7 @@ export async function fuzz(settings: Settings): Promise<Summary> {
     const until = now() > deadline ? 0 : now() + settings.reduceSeconds * 1000;
     for (let size = Math.max(1, others.length >> 1); others.length && now() < until; size = Math.max(1, size >> 1)) {
       let removed = false;
-      for (let at = 0; at < others.length && now() < until; ) {
+      for (let at = 0; at < others.length && now() < until;) {
         const fewer = [...others.slice(0, at), ...others.slice(at + size)];
         if (await failsWith(generated, fewer)) [others, removed] = [fewer, true];
         else at += size;

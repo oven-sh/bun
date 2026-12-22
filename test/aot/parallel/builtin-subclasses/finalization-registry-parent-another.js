@@ -14,11 +14,21 @@ class Late extends FinalizationRegistry {
     return "static of " + this.name;
   }
 }
-tell("another parent", () => Object.setPrototypeOf(FinalizationRegistry, { above: () => "above" }) === FinalizationRegistry);
+tell(
+  "another parent",
+  () => Object.setPrototypeOf(FinalizationRegistry, { above: () => "above" }) === FinalizationRegistry,
+);
 tell("inherited", () => Late.above());
 tell("an instance", () => {
   const one = new Late(() => {});
-  return [typeof one.register, one instanceof Late, one instanceof FinalizationRegistry, one.method(), one.constructor === Late, Object.getPrototypeOf(Late) === FinalizationRegistry].join(" ");
+  return [
+    typeof one.register,
+    one instanceof Late,
+    one instanceof FinalizationRegistry,
+    one.method(),
+    one.constructor === Late,
+    Object.getPrototypeOf(Late) === FinalizationRegistry,
+  ].join(" ");
 });
 /* Output:
 another parent threw TypeError

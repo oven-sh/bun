@@ -77,16 +77,42 @@ function run(library, second, turns) {
 }
 let sum = 0;
 for (let turn = 0; turn < 80; turn++) {
-  const a = run(old, "t", 12), b = run(fresh, 2, 9);
-  sum += a.sum().units + b.sum().units + a.most().units + b.most().parts.length + (a.last.over(a.held[0]) ? 1 : 0) + (b.last.over(b.held[1]) ? 2 : 0);
+  const a = run(old, "t", 12),
+    b = run(fresh, 2, 9);
+  sum +=
+    a.sum().units +
+    b.sum().units +
+    a.most().units +
+    b.most().parts.length +
+    (a.last.over(a.held[0]) ? 1 : 0) +
+    (b.last.over(b.held[1]) ? 2 : 0);
 }
 console.log(sum);
 // Instances of the one go to methods of the other, and so do literals and values that are no objects.
-const mixed = new old.Basket().put(new fresh.Amount(4, 3)).put(new old.Amount(9, "x")).put({ units: 2, over: () => true });
+const mixed = new old.Basket()
+  .put(new fresh.Amount(4, 3))
+  .put(new old.Amount(9, "x"))
+  .put({ units: 2, over: () => true });
 console.log(mixed.sum().units, mixed.last.units, mixed.held.length);
-try { console.log(mixed.most().units); } catch (error) { console.log(error.constructor.name); }
-console.log(new old.Amount(1, "a").plus({ units: "2" }).units, new fresh.Amount(1, 2).plus(new old.Amount(5, "y")).units, new old.Amount(3).over(7), new fresh.Amount(3, 1).over("text"));
-for (const none of [null, undefined]) {
-  try { new old.Amount(1).plus(none); } catch (error) { console.log(error.constructor.name); }
+try {
+  console.log(mixed.most().units);
+} catch (error) {
+  console.log(error.constructor.name);
 }
-console.log(fresh.Basket.prototype.sum.call({ held: [new fresh.Amount(2, 5), new fresh.Amount(1, 1)] }).parts.join(), new fresh.Basket("n").most());
+console.log(
+  new old.Amount(1, "a").plus({ units: "2" }).units,
+  new fresh.Amount(1, 2).plus(new old.Amount(5, "y")).units,
+  new old.Amount(3).over(7),
+  new fresh.Amount(3, 1).over("text"),
+);
+for (const none of [null, undefined]) {
+  try {
+    new old.Amount(1).plus(none);
+  } catch (error) {
+    console.log(error.constructor.name);
+  }
+}
+console.log(
+  fresh.Basket.prototype.sum.call({ held: [new fresh.Amount(2, 5), new fresh.Amount(1, 1)] }).parts.join(),
+  new fresh.Basket("n").most(),
+);

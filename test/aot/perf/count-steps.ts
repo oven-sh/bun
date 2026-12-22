@@ -12,7 +12,11 @@ const { symbols: c } = dlopen("libc.so.6", {
   kill: { args: ["i32", "i32"], returns: "i32" },
   __errno_location: { args: [], returns: "ptr" },
 });
-const PTRACE_PEEKUSER = 3, PTRACE_CONT = 7, PTRACE_SINGLESTEP = 9, PTRACE_GETREGSET = 0x4204, PTRACE_SEIZE = 0x4206;
+const PTRACE_PEEKUSER = 3,
+  PTRACE_CONT = 7,
+  PTRACE_SINGLESTEP = 9,
+  PTRACE_GETREGSET = 0x4204,
+  PTRACE_SEIZE = 0x4206;
 /** Of `rip` in `struct user`. */
 const offsetOfProgramCounter = 16 * 8;
 /** arm64 hands out `struct user_pt_regs` as a whole: x0 to x30, sp, pc, pstate. */
@@ -24,8 +28,12 @@ function programCounter(pid: number) {
   c.ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, ptr(whereRegistersGo));
   return Number(registers[32]);
 }
-const WUNTRACED = 2, __WALL = 0x40000000;
-const SIGTRAP = 5, SIGKILL = 9, SIGUSR2 = 12, SIGCONT = 18;
+const WUNTRACED = 2,
+  __WALL = 0x40000000;
+const SIGTRAP = 5,
+  SIGKILL = 9,
+  SIGUSR2 = 12,
+  SIGCONT = 18;
 
 // Nothing runs between fork and exec here, so the child stops itself and goes on into the command once it is watched.
 const child = Bun.spawn({
@@ -48,11 +56,16 @@ if (c.ptrace(PTRACE_SEIZE, pid, 0, 0) !== 0) {
   const errno = read.i32(c.__errno_location()!, 0);
   const lineOf = (path: string, start: string) => {
     try {
-      return readFileSync(path, "utf8").split("\n").find(line => line.startsWith(start))?.trim();
+      return readFileSync(path, "utf8")
+        .split("\n")
+        .find(line => line.startsWith(start))
+        ?.trim();
     } catch {}
   };
   const name = { 1: "EPERM", 3: "ESRCH", 13: "EACCES", 38: "ENOSYS" }[errno] ?? `errno ${errno}`;
-  giveUp(`ptrace(PTRACE_SEIZE) of a child answers ${name}; yama/ptrace_scope: ${lineOf("/proc/sys/kernel/yama/ptrace_scope", "") ?? "none"}; ${lineOf("/proc/self/status", "Seccomp:") ?? "Seccomp: ?"}; ${lineOf("/proc/self/status", "CapEff:") ?? "CapEff: ?"}`);
+  giveUp(
+    `ptrace(PTRACE_SEIZE) of a child answers ${name}; yama/ptrace_scope: ${lineOf("/proc/sys/kernel/yama/ptrace_scope", "") ?? "none"}; ${lineOf("/proc/self/status", "Seccomp:") ?? "Seccomp: ?"}; ${lineOf("/proc/self/status", "CapEff:") ?? "CapEff: ?"}`,
+  );
 }
 wait(__WALL);
 c.kill(pid, SIGCONT);
@@ -65,7 +78,14 @@ function findCompiledCode() {
   const mappings = readFileSync(`/proc/${pid}/maps`, "utf8")
     .split("\n")
     .map(line => /^([0-9a-f]+)-([0-9a-f]+) r-xp ([0-9a-f]+) \S+ \S+ +(\/.*)$/.exec(line))
-    .filter(found => found && found[4] === readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0].replace(/^\.\//, process.cwd() + "/"))
+    .filter(
+      found =>
+        found &&
+        found[4] ===
+          readFileSync(`/proc/${pid}/cmdline`, "utf8")
+            .split("\0")[0]
+            .replace(/^\.\//, process.cwd() + "/"),
+    )
     .map(found => ({ start: parseInt(found![1], 16), end: parseInt(found![2], 16), offset: parseInt(found![3], 16) }))
     .sort((one, other) => one.offset - other.offset);
   return mappings.slice(1);

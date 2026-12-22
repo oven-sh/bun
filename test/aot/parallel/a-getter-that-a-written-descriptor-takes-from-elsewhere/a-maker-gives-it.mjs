@@ -1,4 +1,8 @@
-function make() { return function () { return 8; }; }
+function make() {
+  return function () {
+    return 8;
+  };
+}
 const holder = {};
 Object.defineProperty(holder, "part", { get: make() });
 let told = "";

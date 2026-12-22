@@ -1,5 +1,11 @@
-function keepAll(..._: unknown[]): any { return arguments; }
-function keep(...values: unknown[]): any { const grown: unknown[] = []; for (const value of values) grown.push(value); return keepAll(...grown); }
+function keepAll(..._: unknown[]): any {
+  return arguments;
+}
+function keep(...values: unknown[]): any {
+  const grown: unknown[] = [];
+  for (const value of values) grown.push(value);
+  return keepAll(...grown);
+}
 const say = (label: string, value: unknown) => console.log(label, JSON.stringify(value));
 const fractions = keep(1.5, 2.5, -0.25);
 say("the first spread of the program", [...fractions]);
@@ -9,7 +15,11 @@ say("again", spread(keep(3.5)));
 const into: unknown[] = [];
 into.push(...[]);
 say("behind nothing", [...[], ...keep(7.5, 8.5)]);
-function fresh(kept: any) { const list = []; list.push(...kept); return list; }
+function fresh(kept: any) {
+  const list = [];
+  list.push(...kept);
+  return list;
+}
 say("pushed onto an empty list", fresh(keep(9.5, 10.5)));
 say("mixed with whole numbers", spread(keep(1, 2.5, 3)));
 say("behind fractions", [0.5, ...keep(1.5, 2.5)]);

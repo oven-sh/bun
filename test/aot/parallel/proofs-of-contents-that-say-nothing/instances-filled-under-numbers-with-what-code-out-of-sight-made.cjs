@@ -1,7 +1,11 @@
 // STATISTIC: ContentsProofsChecked <= 1
-'use strict';
-const data = JSON.parse('[0,1,2,3,4,5,6,7]');
-class Row { constructor() { this.length = 0; } }
+"use strict";
+const data = JSON.parse("[0,1,2,3,4,5,6,7]");
+class Row {
+  constructor() {
+    this.length = 0;
+  }
+}
 const all = [];
 for (const value of data) {
   const row = new Row();

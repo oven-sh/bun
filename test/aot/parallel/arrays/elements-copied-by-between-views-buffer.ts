@@ -128,7 +128,11 @@ function everyPlace(name: string, size: number, copy: (to: number, from: number,
   console.log(name, sum);
 }
 
-function everyPlaceOfNumbers(name: string, whole: Float32Array | Float64Array, copy: (to: number, from: number, length: number) => void): void {
+function everyPlaceOfNumbers(
+  name: string,
+  whole: Float32Array | Float64Array,
+  copy: (to: number, from: number, length: number) => void,
+): void {
   let sum = 0;
   for (const first of [40, 41, 43]) {
     for (let distance = -40; distance <= 40; distance++) {
@@ -142,20 +146,48 @@ function everyPlaceOfNumbers(name: string, whole: Float32Array | Float64Array, c
   console.log(name, sum);
 }
 
-everyPlace("Int8Array", 1, (to, from, length) => copyInt8(new Int8Array(buffer, to, length), new Int8Array(buffer, from, length)));
-everyPlace("Uint8Array", 1, (to, from, length) => copyUint8(new Uint8Array(buffer, to, length), new Uint8Array(buffer, from, length)));
-everyPlace("Uint8ClampedArray", 1, (to, from, length) => copyUint8Clamped(new Uint8ClampedArray(buffer, to, length), new Uint8ClampedArray(buffer, from, length)));
-everyPlace("Int16Array", 2, (to, from, length) => copyInt16(new Int16Array(buffer, to, length), new Int16Array(buffer, from, length)));
-everyPlace("Uint16Array", 2, (to, from, length) => copyUint16(new Uint16Array(buffer, to, length), new Uint16Array(buffer, from, length)));
-everyPlace("Int32Array", 4, (to, from, length) => copyInt32(new Int32Array(buffer, to, length), new Int32Array(buffer, from, length)));
-everyPlace("Uint32Array", 4, (to, from, length) => copyUint32(new Uint32Array(buffer, to, length), new Uint32Array(buffer, from, length)));
-everyPlace("BigInt64Array", 8, (to, from, length) => copyBigInt64(new BigInt64Array(buffer, to, length), new BigInt64Array(buffer, from, length)));
-everyPlaceOfNumbers("Float32Array", new Float32Array(buffer), (to, from, length) => copyFloat32(new Float32Array(buffer, to, length), new Float32Array(buffer, from, length)));
-everyPlaceOfNumbers("Float64Array", new Float64Array(buffer), (to, from, length) => copyFloat64(new Float64Array(buffer, to, length), new Float64Array(buffer, from, length)));
-everyPlace("Uint8Array downward", 1, (to, from, length) => copyDownwardUint8(new Uint8Array(buffer, to, length), new Uint8Array(buffer, from, length)));
-everyPlace("Int32Array downward", 4, (to, from, length) => copyDownwardInt32(new Int32Array(buffer, to, length), new Int32Array(buffer, from, length)));
-everyPlaceOfNumbers("Float64Array downward", new Float64Array(buffer), (to, from, length) => copyDownwardFloat64(new Float64Array(buffer, to, length), new Float64Array(buffer, from, length)));
-everyPlace("Uint8Array swapped", 1, (to, from, length) => swapUint8(new Uint8Array(buffer, to, length), new Uint8Array(buffer, from, length)));
+everyPlace("Int8Array", 1, (to, from, length) =>
+  copyInt8(new Int8Array(buffer, to, length), new Int8Array(buffer, from, length)),
+);
+everyPlace("Uint8Array", 1, (to, from, length) =>
+  copyUint8(new Uint8Array(buffer, to, length), new Uint8Array(buffer, from, length)),
+);
+everyPlace("Uint8ClampedArray", 1, (to, from, length) =>
+  copyUint8Clamped(new Uint8ClampedArray(buffer, to, length), new Uint8ClampedArray(buffer, from, length)),
+);
+everyPlace("Int16Array", 2, (to, from, length) =>
+  copyInt16(new Int16Array(buffer, to, length), new Int16Array(buffer, from, length)),
+);
+everyPlace("Uint16Array", 2, (to, from, length) =>
+  copyUint16(new Uint16Array(buffer, to, length), new Uint16Array(buffer, from, length)),
+);
+everyPlace("Int32Array", 4, (to, from, length) =>
+  copyInt32(new Int32Array(buffer, to, length), new Int32Array(buffer, from, length)),
+);
+everyPlace("Uint32Array", 4, (to, from, length) =>
+  copyUint32(new Uint32Array(buffer, to, length), new Uint32Array(buffer, from, length)),
+);
+everyPlace("BigInt64Array", 8, (to, from, length) =>
+  copyBigInt64(new BigInt64Array(buffer, to, length), new BigInt64Array(buffer, from, length)),
+);
+everyPlaceOfNumbers("Float32Array", new Float32Array(buffer), (to, from, length) =>
+  copyFloat32(new Float32Array(buffer, to, length), new Float32Array(buffer, from, length)),
+);
+everyPlaceOfNumbers("Float64Array", new Float64Array(buffer), (to, from, length) =>
+  copyFloat64(new Float64Array(buffer, to, length), new Float64Array(buffer, from, length)),
+);
+everyPlace("Uint8Array downward", 1, (to, from, length) =>
+  copyDownwardUint8(new Uint8Array(buffer, to, length), new Uint8Array(buffer, from, length)),
+);
+everyPlace("Int32Array downward", 4, (to, from, length) =>
+  copyDownwardInt32(new Int32Array(buffer, to, length), new Int32Array(buffer, from, length)),
+);
+everyPlaceOfNumbers("Float64Array downward", new Float64Array(buffer), (to, from, length) =>
+  copyDownwardFloat64(new Float64Array(buffer, to, length), new Float64Array(buffer, from, length)),
+);
+everyPlace("Uint8Array swapped", 1, (to, from, length) =>
+  swapUint8(new Uint8Array(buffer, to, length), new Uint8Array(buffer, from, length)),
+);
 
 {
   let sum = 0;
@@ -211,7 +243,11 @@ everyPlace("Uint8Array swapped", 1, (to, from, length) => swapUint8(new Uint8Arr
     for (let second = -6; second <= 6; second++) {
       for (let length = 0; length <= 40; length++) {
         fill(first * 13 + second * 169 + length);
-        copyToTwoInt32(new Int32Array(buffer, 400 + first * 4, length), new Int32Array(buffer, 400 + second * 4, length), new Int32Array(buffer, 400, length));
+        copyToTwoInt32(
+          new Int32Array(buffer, 400 + first * 4, length),
+          new Int32Array(buffer, 400 + second * 4, length),
+          new Int32Array(buffer, 400, length),
+        );
         sum = (Math.imul(sum, 33) + digest()) | 0;
       }
     }

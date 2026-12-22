@@ -8,7 +8,9 @@ function stride(at: number): number {
 }
 const handedOn = (value: any): any => [value][JSON.parse("0")];
 function hops(from: number, first: any): string {
-  let last = -1, mixed: number = first, turns = 0;
+  let last = -1,
+    mixed: number = first,
+    turns = 0;
   const read = () => last + "|" + mixed + "|" + turns;
   for (let at = from; at < 5000000000; at += stride(at)) {
     mixed = mixed + 1;
@@ -17,7 +19,18 @@ function hops(from: number, first: any): string {
   }
   return read();
 }
-for (const first of [10, "t", 0.25, undefined, null, { valueOf() { return 5; } }]) {
+for (const first of [
+  10,
+  "t",
+  0.25,
+  undefined,
+  null,
+  {
+    valueOf() {
+      return 5;
+    },
+  },
+]) {
   for (const from of [0, 1, 0.5, -0, 2147483647, 4999999999, 6000000000]) show(hops(from, handedOn(first)));
 }
 console.log(shown.join(" "));

@@ -14,15 +14,23 @@ import {
 
 const app = new Hono();
 
-app.get("/text", (c) => c.text("Hello, World!"));
+app.get("/text", c => c.text("Hello, World!"));
 
-app.get("/json", (c) => c.json(catalog(42)));
+app.get("/json", c => c.json(catalog(42)));
 
-app.get("/users/:userId/posts/:postId", (c) =>
-  c.json(postPage(c.req.param("userId"), c.req.param("postId"), c.req.query("page"), c.req.query("limit"), c.req.query("sort"))),
+app.get("/users/:userId/posts/:postId", c =>
+  c.json(
+    postPage(
+      c.req.param("userId"),
+      c.req.param("postId"),
+      c.req.query("page"),
+      c.req.query("limit"),
+      c.req.query("sort"),
+    ),
+  ),
 );
 
-app.post("/shops/:shop/orders", async (c) => {
+app.post("/shops/:shop/orders", async c => {
   let body: unknown;
   try {
     body = await c.req.json();
@@ -33,7 +41,7 @@ app.post("/shops/:shop/orders", async (c) => {
   return receipt ? c.json(receipt) : c.json(invalidOrder, 400);
 });
 
-app.post("/shops/:shop/typed-orders", async (c) => {
+app.post("/shops/:shop/typed-orders", async c => {
   try {
     const order = (await c.req.json()) as OrderBody;
     const receipt = placeTypedOrder(c.req.param("shop"), order);
@@ -43,7 +51,7 @@ app.post("/shops/:shop/typed-orders", async (c) => {
   }
 });
 
-app.post("/shops/:shop/checked-orders", async (c) => {
+app.post("/shops/:shop/checked-orders", async c => {
   let body: unknown;
   try {
     body = await c.req.json();
@@ -54,11 +62,11 @@ app.post("/shops/:shop/checked-orders", async (c) => {
   return receipt ? c.json(receipt) : c.json(invalidOrder, 400);
 });
 
-app.get("/async/:id", async (c) => c.json(await summarize(Number(c.req.param("id")))));
+app.get("/async/:id", async c => c.json(await summarize(Number(c.req.param("id")))));
 
-app.get("/stream", (c) => {
+app.get("/stream", c => {
   c.header("Content-Type", "text/csv");
-  return stream(c, async (out) => {
+  return stream(c, async out => {
     for await (const chunk of exportProducts()) await out.write(chunk);
   });
 });

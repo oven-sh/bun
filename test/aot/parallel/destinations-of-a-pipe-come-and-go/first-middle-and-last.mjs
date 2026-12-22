@@ -4,7 +4,11 @@ import { Readable, Writable } from "node:stream";
 const make = count => {
   const source = new Readable({ read() {} });
   const sinks = Array.from({ length: count }, (_, i) => {
-    const sink = new Writable({ write(chunk, encoding, done) { done(); } });
+    const sink = new Writable({
+      write(chunk, encoding, done) {
+        done();
+      },
+    });
     sink.on("unpipe", (from, info) => console.log("    sink", i, "is told", from === source, JSON.stringify(info)));
     return sink;
   });
@@ -18,11 +22,26 @@ for (let count = 1; count <= 4; count++) {
     const all = make(count);
     console.log(count, "destinations,", gone, "goes");
     const answer = all.source.unpipe(all.sinks[gone]);
-    console.log("  left", left(all), "| flowing", all.source.readableFlowing, "| itself", answer === all.source, "| listeners of data", all.source.listenerCount("data"));
+    console.log(
+      "  left",
+      left(all),
+      "| flowing",
+      all.source.readableFlowing,
+      "| itself",
+      answer === all.source,
+      "| listeners of data",
+      all.source.listenerCount("data"),
+    );
     all.source.unpipe(all.sinks[gone]);
     console.log("  again", left(all));
     for (let i = count - 1; i >= 0; i--) all.source.unpipe(all.sinks[i]);
-    console.log("  all from the last", left(all), "| flowing", all.source.readableFlowing, all.source._readableState.pipes.length);
+    console.log(
+      "  all from the last",
+      left(all),
+      "| flowing",
+      all.source.readableFlowing,
+      all.source._readableState.pipes.length,
+    );
   }
 }
 

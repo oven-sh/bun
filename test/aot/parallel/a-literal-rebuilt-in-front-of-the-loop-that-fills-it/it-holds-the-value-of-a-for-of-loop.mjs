@@ -31,7 +31,14 @@ function texts(xs) {
 }
 texts([1.5, NaN]);
 
-const show = value => Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + value.map(show).join(" ") + "]" : value && typeof value === "object" ? JSON.stringify(value) : String(value);
+const show = value =>
+  Object.is(value, -0)
+    ? "-0"
+    : Array.isArray(value)
+      ? "[" + value.map(show).join(" ") + "]"
+      : value && typeof value === "object"
+        ? JSON.stringify(value)
+        : String(value);
 function kept(xs) {
   const all = [];
   for (const x of xs) {
@@ -96,4 +103,11 @@ function destructured(entries) {
   }
   return all;
 }
-console.log(show(destructured([["one", 1], ["two", NaN]])));
+console.log(
+  show(
+    destructured([
+      ["one", 1],
+      ["two", NaN],
+    ]),
+  ),
+);

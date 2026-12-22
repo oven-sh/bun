@@ -21,20 +21,48 @@ interface Kind {
 
 const kinds: Record<string, Kind> = {
   number: { head: [], type: "number", honest: ["1.5", "2.5"], lie: '"text"', read: "h.field + 1" },
-  enum: { head: ["enum Flags { None, Union = 1, Object = 2 }"], type: "Flags", honest: ["Flags.Union", "Flags.Object"], lie: '"text"', read: "(h.field & 3) + 1" },
+  enum: {
+    head: ["enum Flags { None, Union = 1, Object = 2 }"],
+    type: "Flags",
+    honest: ["Flags.Union", "Flags.Object"],
+    lie: '"text"',
+    read: "(h.field & 3) + 1",
+  },
   boolean: { head: [], type: "boolean", honest: ["true", "false"], lie: "7", read: '(h.field ? "yes" : "no")' },
   string: { head: [], type: "string", honest: ['"one"', '"three"'], lie: "7", read: "h.field.length" },
-  class: { head: ["class Point { x: number; constructor(x: number) { this.x = x; } }"], type: "Point", honest: ["new Point(1)", "new Point(2)"], lie: '{ "x": "ordinary" }', read: "h.field.x + 1" },
-  interface: { head: ["interface Named { name: string; size: number }", 'function named(size: number): Named { return { name: "n", size }; }'], type: "Named", honest: ["named(1)", "named(2)"], lie: '{ "name": 5 }', read: "h.field.size + h.field.name" },
-  union: { head: [], type: "number | string", honest: ["1", '"two"'], lie: "[true]", read: "h.field + \"!\"" },
-  function: { head: [], type: "(by: number) => number", honest: ["by => by + 1", "by => by + 2"], lie: '"no function"', read: "h.field(1)" },
+  class: {
+    head: ["class Point { x: number; constructor(x: number) { this.x = x; } }"],
+    type: "Point",
+    honest: ["new Point(1)", "new Point(2)"],
+    lie: '{ "x": "ordinary" }',
+    read: "h.field.x + 1",
+  },
+  interface: {
+    head: [
+      "interface Named { name: string; size: number }",
+      'function named(size: number): Named { return { name: "n", size }; }',
+    ],
+    type: "Named",
+    honest: ["named(1)", "named(2)"],
+    lie: '{ "name": 5 }',
+    read: "h.field.size + h.field.name",
+  },
+  union: { head: [], type: "number | string", honest: ["1", '"two"'], lie: "[true]", read: 'h.field + "!"' },
+  function: {
+    head: [],
+    type: "(by: number) => number",
+    honest: ["by => by + 1", "by => by + 2"],
+    lie: '"no function"',
+    read: "h.field(1)",
+  },
 };
 
 const roads: Record<string, string> = {
   "any-stored-into": "(h as any).field = lie; return h;",
   "object-assign-into": "return Object.assign(h, { field: lie });",
   "spread-over": "return { ...h, field: lie } as any;",
-  "define-property-on": 'return Object.defineProperty(h, "field", { value: lie, writable: true, enumerable: true, configurable: true });',
+  "define-property-on":
+    'return Object.defineProperty(h, "field", { value: lie, writable: true, enumerable: true, configurable: true });',
   "reflect-set-on": 'Reflect.set(h, "field", lie); return h;',
   "delete-of": "delete (h as any).field; return h;",
   "reviver-stores-into": 'JSON.parse("[0]", () => { (h as any).field = lie; return 0; }); return h;',

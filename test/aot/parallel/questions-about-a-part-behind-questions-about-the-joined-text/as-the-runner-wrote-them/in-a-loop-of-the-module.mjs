@@ -1,4 +1,4 @@
-const hide = (x) => [x][JSON.parse("0")];
+const hide = x => [x][JSON.parse("0")];
 const paths = hide(["src2/a", "src/a", "lib/a"]);
 const dir = String(hide("src"));
 let seen = "";

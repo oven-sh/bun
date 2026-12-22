@@ -27,7 +27,7 @@ function frozenAt(i: any): any {
   return fixed[i & 1];
 }
 function both(i: any): any {
-  return daysIn(i % 12) + state[0] % 7;
+  return daysIn(i % 12) + (state[0] % 7);
 }
 function run(k: number): any {
   let s = 0;

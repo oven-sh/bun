@@ -14,7 +14,8 @@ function settle(line, most) {
 }
 function show(line) {
   let text = String(line.length) + ":";
-  for (let place = 0; place < line.length; place++) text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
+  for (let place = 0; place < line.length; place++)
+    text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
   return text;
 }
 function usual(count, step) {
@@ -23,7 +24,15 @@ function usual(count, step) {
   return line;
 }
 
-for (const [count, step] of [[4, 1], [5, 3], [7, 2], [7, 5], [9, 4], [11, 7], [12, 5]]) {
+for (const [count, step] of [
+  [4, 1],
+  [5, 3],
+  [7, 2],
+  [7, 5],
+  [9, 4],
+  [11, 7],
+  [12, 5],
+]) {
   const line = usual(count, step);
   const turns = settle(line, 4000);
   console.log(count, step, turns, show(line));

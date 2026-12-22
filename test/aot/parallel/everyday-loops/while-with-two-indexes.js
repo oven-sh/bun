@@ -2,7 +2,8 @@
 function merge(a, b) {
   const both = [];
   const all = [];
-  let i = 0, k = 0;
+  let i = 0,
+    k = 0;
   while (i < a.length || k < b.length) {
     if (k >= b.length || a[i] < b[k]) all.push(a[i++]);
     else if (i >= a.length || b[k] < a[i]) all.push(b[k++]);

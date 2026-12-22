@@ -1,5 +1,9 @@
 import { test, vi } from "bun:test";
-const show = all => Object.keys(all).sort().map(key => key + "=" + all[key]).join();
+const show = all =>
+  Object.keys(all)
+    .sort()
+    .map(key => key + "=" + all[key])
+    .join();
 const load = name => import(name).then(show, error => error.name);
 test("the barrel", async () => {
   console.log("SAID user", await load("./user.mjs"));

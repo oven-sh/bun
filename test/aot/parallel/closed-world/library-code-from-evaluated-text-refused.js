@@ -6,9 +6,14 @@ function outcome(error) {
   return message.includes("bun compile differs from bun run here") ? "refused: " + message : error.name;
 }
 function attempt(text) {
-  try { console.log(text + ": " + (0, eval)(decoded(text))); } catch (error) { console.log(text + ": " + outcome(error)); }
+  try {
+    console.log(text + ": " + (0, eval)(decoded(text)));
+  } catch (error) {
+    console.log(text + ": " + outcome(error));
+  }
 }
-const refusedMembersOf = "(object => Reflect.ownKeys(object).filter(key => { try { object[key]; return false; } catch { return true; } }).map(String).sort().join())";
+const refusedMembersOf =
+  "(object => Reflect.ownKeys(object).filter(key => { try { object[key]; return false; } catch { return true; } }).map(String).sort().join())";
 
 attempt("typeof process.stdout.write");
 attempt("typeof process.stderr.write");

@@ -8,7 +8,9 @@ interface Row {
 }
 
 function textOf(prefix: string): string {
-  return "[" + Array.from({ length: 64 }, (_, i) => `{"id":${i},"name":"${prefix}${i}","score":${i * 0.5}}`).join() + "]";
+  return (
+    "[" + Array.from({ length: 64 }, (_, i) => `{"id":${i},"name":"${prefix}${i}","score":${i * 0.5}}`).join() + "]"
+  );
 }
 
 function sum(rows: Row[]): string {

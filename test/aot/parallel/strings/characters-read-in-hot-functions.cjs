@@ -3,7 +3,14 @@
 
 // A character that a function without loops reads, where recursion or nested loops reach it: the field is expected to be a string and may hold anything.
 const log = [];
-const show = value => (typeof value === "bigint" ? value + "n" : Object.is(value, -0) ? "-0" : typeof value === "object" && value ? "object" : String(value));
+const show = value =>
+  typeof value === "bigint"
+    ? value + "n"
+    : Object.is(value, -0)
+      ? "-0"
+      : typeof value === "object" && value
+        ? "object"
+        : String(value);
 const attempt = step => {
   try {
     log.push(show(step()));
@@ -46,8 +53,19 @@ class Scanner {
     return list.join();
   }
 }
-const sources = JSON.parse('["", "a", "(a) 12/3", "\\u00a0\\u2028(1", "\\ud83d\\ude00(", 12, null, {"charCodeAt": 5}, ["(", 1]]');
-sources.push("(" + "1 ".repeat(process.argv.length), new String("(2a"), { charCodeAt: at => at * 20 }, { charCodeAt: () => "40" }, { charCodeAt: () => ({}) }, undefined, Symbol("s"), () => 1);
+const sources = JSON.parse(
+  '["", "a", "(a) 12/3", "\\u00a0\\u2028(1", "\\ud83d\\ude00(", 12, null, {"charCodeAt": 5}, ["(", 1]]',
+);
+sources.push(
+  "(" + "1 ".repeat(process.argv.length),
+  new String("(2a"),
+  { charCodeAt: at => at * 20 },
+  { charCodeAt: () => "40" },
+  { charCodeAt: () => ({}) },
+  undefined,
+  Symbol("s"),
+  () => 1,
+);
 const indexes = [0, 1, 2.5, -1, "1", null, undefined, NaN, 4294967296, { valueOf: () => 1 }, true, 1n, [2], -0];
 for (const source of sources) {
   for (const index of indexes) {

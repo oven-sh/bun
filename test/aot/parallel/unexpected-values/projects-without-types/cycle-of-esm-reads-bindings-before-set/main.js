@@ -1,9 +1,12 @@
 import { early, grow, look } from "./first.js";
 import { attempt } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 attempt("while the first module had not run", () => early);
 attempt("afterwards", look);

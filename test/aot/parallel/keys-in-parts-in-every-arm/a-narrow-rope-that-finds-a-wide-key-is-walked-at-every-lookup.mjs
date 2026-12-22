@@ -1,4 +1,6 @@
-const words = JSON.parse('{"left":"alphabet-soup-with-noodles-and-croutons-","right":"served-in-a-bowl-of-the-finest-porcelain","text":"alphabet-soup-with-noodles-and-croutons-served-in-a-bowl-of-the-finest-porcelain \\u03b1"}');
+const words = JSON.parse(
+  '{"left":"alphabet-soup-with-noodles-and-croutons-","right":"served-in-a-bowl-of-the-finest-porcelain","text":"alphabet-soup-with-noodles-and-croutons-served-in-a-bowl-of-the-finest-porcelain \\u03b1"}',
+);
 function fill(text) {
   const made = new Map();
   for (let i = 0; i < 2; i++) made.set(text.substring(0, 80 - i), i);

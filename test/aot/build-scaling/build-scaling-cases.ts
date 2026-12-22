@@ -95,7 +95,11 @@ const countsOfCharacters = new Set([
 // SharedCodeBytesEmitted, WasmCodeBytesEmitted, FFICodeBytesEmitted, RegExpCodeBytesEmitted.
 const countsOfWholePages = new Set(["CodeBytesEmitted"]);
 // What is laid between two things so that the second begins on a boundary goes by where the first happens to end.
-const countsOfPadding = new Set(["PaddingBytesBetweenFunctions", "PaddingBytesBetweenCodeParts", "PaddingBytesBetweenConstants"]);
+const countsOfPadding = new Set([
+  "PaddingBytesBetweenFunctions",
+  "PaddingBytesBetweenCodeParts",
+  "PaddingBytesBetweenConstants",
+]);
 
 // The code of an image ends on a boundary of 16 KB, and so do parts of its tables. So what a size adds to these counts is up to a step more or less than what the program added: 28 KB more code for each
 // thousand names read as one step, then three: "3.00 times". They are judged by the least growth that the steps allow.
@@ -120,18 +124,18 @@ async function measure(shape: Shape, size: number, carrier: string[]): Promise<B
         : shape.isTestRun
           ? [...onOneProcessor, bunExe(), "test", "--aot", ...(shape.flags ?? []), entry]
           : [
-            bunExe(),
-            "build",
-            "--compile",
-            "--aot",
-            withThreads(1),
-            ...(shape.flags ?? []),
-            ...(shape.isRefused ? [] : ["--explain=statistics"]),
-            ...carrier,
-            entry,
-            "--outfile",
-            executable,
-          ],
+              bunExe(),
+              "build",
+              "--compile",
+              "--aot",
+              withThreads(1),
+              ...(shape.flags ?? []),
+              ...(shape.isRefused ? [] : ["--explain=statistics"]),
+              ...carrier,
+              entry,
+              "--outfile",
+              executable,
+            ],
       900_000,
       envOfShapeBuilds,
       shape.isRefused ? 1 : 0,
@@ -199,7 +203,10 @@ export const buildScaling = (part: number, parts: number) =>
           };
           const grownInCount = ([none, once, twice]: Costs, name: string) => {
             const step = countsThatMoveInSteps.has(name) ? bytesOfStep : 0;
-            return (twice.counts[name] - none.counts[name] - step) / Math.max(once!.counts[name] - none.counts[name] + step, 1);
+            return (
+              (twice.counts[name] - none.counts[name] - step) /
+              Math.max(once!.counts[name] - none.counts[name] + step, 1)
+            );
           };
           let leastSeen: Costs | undefined;
           const costs = await measureUntilWithinBounds(
@@ -249,7 +256,9 @@ export const buildScaling = (part: number, parts: number) =>
               );
           const growsInMemory = once && growth.peakBytes !== undefined && growth.peakBytes > mostGrowthInMemory;
           const half =
-            suspects.length || growsInMemory ? await slot(() => measure(shape, Math.round(size / 2), carrier)) : undefined;
+            suspects.length || growsInMemory
+              ? await slot(() => measure(shape, Math.round(size / 2), carrier))
+              : undefined;
           // A build of nothing may hold its most memory in another stage than the one that grows with the shape. Then the memory is a straight line that starts BELOW what size 0 takes, and measured from
           // there twice the size adds more than twice as much: 113 MB at 0, 201 at 40,000 cases, 299 at 80,000 reads 2.11, and 152 at 20,000 shows 49, then 98 more. So a growth over the bound is judged
           // again by what each doubling adds. Of a square the second doubling adds four times what the first added.
@@ -263,7 +272,11 @@ export const buildScaling = (part: number, parts: number) =>
           // Of a square that doubling too adds four times what the one before it added.
           let builtAtFourTimes: Promise<Built> | undefined;
           const buildAtFourTimes = () => (builtAtFourTimes ??= slot(() => measure(shape, 4 * size, carrier)));
-          if (growsInMemory && growth.peakBytes! > mostGrowthInMemory && (growth.instructions ?? 0) <= mostGrowthInInstructions) {
+          if (
+            growsInMemory &&
+            growth.peakBytes! > mostGrowthInMemory &&
+            (growth.instructions ?? 0) <= mostGrowthInInstructions
+          ) {
             const fourTimes = await buildAtFourTimes();
             const [added, addedBefore] = [fourTimes.peakBytes - twice.peakBytes, twice.peakBytes - once.peakBytes];
             growth.peakBytes = Math.min(growth.peakBytes!, added / Math.max(addedBefore, leastBytesJudged / 4));
@@ -280,7 +293,8 @@ export const buildScaling = (part: number, parts: number) =>
           const growsAtHalfTheSizeToo = (name: string) =>
             half!.counts[name] > none.counts[name] &&
             grownInCount([none, half, once!], name) > mostGrowth &&
-            (twice.counts[name] - once!.counts[name]) / Math.max(once!.counts[name] - half!.counts[name], 1) > mostGrowth;
+            (twice.counts[name] - once!.counts[name]) / Math.max(once!.counts[name] - half!.counts[name], 1) >
+              mostGrowth;
           // Past such a limit each may also count for more than in front of it: a name adds 5 edges to Link's flow up to 4,095 names and 12 from there on. That is a straight line with a bend, and with the bend
           // between half the size and the size all three readings take it for a square: 2.66, 2.89, 2.54. Behind the bend it is straight, so it is asked at twice the size again, as memory is: 2.00.
           let growing = suspects.filter(growsAtHalfTheSizeToo);
@@ -288,7 +302,8 @@ export const buildScaling = (part: number, parts: number) =>
             const fourTimes = await buildAtFourTimes();
             growing = growing.filter(
               name =>
-                (fourTimes.counts[name] - twice.counts[name]) / Math.max(twice.counts[name] - once!.counts[name], 1) > mostGrowth,
+                (fourTimes.counts[name] - twice.counts[name]) / Math.max(twice.counts[name] - once!.counts[name], 1) >
+                mostGrowth,
             );
           }
           const growthOfCounts = [...(shape.counts ?? []), ...growing].map(
@@ -303,7 +318,10 @@ export const buildScaling = (part: number, parts: number) =>
           );
 
           const worse: string[] = [];
-          for (const [what, most] of [["instructions", mostGrowthInInstructions], ["peakBytes", mostGrowthInMemory]] as const) {
+          for (const [what, most] of [
+            ["instructions", mostGrowthInInstructions],
+            ["peakBytes", mostGrowthInMemory],
+          ] as const) {
             if (growth[what] !== undefined && growth[what] > most)
               worse.push(
                 `twice as many ${shape.counted} cost ${growth[what].toFixed(2)} times the ${what}; allowed: ${most}`,

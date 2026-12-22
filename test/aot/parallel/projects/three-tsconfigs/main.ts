@@ -6,7 +6,14 @@ class Square extends Named {
     return "square " + super.describe();
   }
 }
-const shapes: Shape[] = [new Shape("point"), new Shape("line", 2), new Named(), new Square(), withoutSides(), keptShape];
+const shapes: Shape[] = [
+  new Shape("point"),
+  new Shape("line", 2),
+  new Named(),
+  new Square(),
+  withoutSides(),
+  keptShape,
+];
 for (const shape of shapes) console.log(shape.describe(), Object.keys(shape).join());
 console.log(count(shapes), area({ width: 3 }), area({ width: 3, height: 2 }), areaOfNothing());
 console.log(callLoosely());

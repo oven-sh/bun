@@ -1,6 +1,16 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { ApiError, createTask, findUserByToken, loadTask, loadTaskPage, parseId, type Failure, type NewTask, type User } from "./api-store";
+import {
+  ApiError,
+  createTask,
+  findUserByToken,
+  loadTask,
+  loadTaskPage,
+  parseId,
+  type Failure,
+  type NewTask,
+  type User,
+} from "./api-store";
 
 interface Context {
   req: IncomingMessage;
@@ -67,9 +77,14 @@ const route: Middleware = async ({ req, res, url, user, requestId }) => {
     return;
   }
   if (parts[1] === "api" && parts[2] === "projects" && parts[4] === "tasks") {
-    if (req.method === "GET" && parts.length === 6) return sendJson(res, 200, loadTask(parseId(parts[3]!), parseId(parts[5]!)));
+    if (req.method === "GET" && parts.length === 6)
+      return sendJson(res, 200, loadTask(parseId(parts[3]!), parseId(parts[5]!)));
     if (req.method === "GET" && parts.length === 5)
-      return sendJson(res, 200, loadTaskPage(user!, parseId(parts[3]!), url.searchParams.get("status"), url.searchParams.get("limit")));
+      return sendJson(
+        res,
+        200,
+        loadTaskPage(user!, parseId(parts[3]!), url.searchParams.get("status"), url.searchParams.get("limit")),
+      );
     if (req.method === "POST" && parts.length === 5) {
       let task: NewTask;
       try {

@@ -5,7 +5,9 @@ const lines = [];
 process.on("uncaughtException", error => lines.push("uncaught: " + error.message));
 const server = http.createServer((req, res) => {
   req.on("error", error => lines.push("the request emits error: " + error.message));
-  req.on("close", () => lines.push("the request closes, destroyed " + req.destroyed + ", errored " + (req.errored && req.errored.message)));
+  req.on("close", () =>
+    lines.push("the request closes, destroyed " + req.destroyed + ", errored " + (req.errored && req.errored.message)),
+  );
   req.on("end", () => {
     let reads = 0;
     Object.defineProperty(process, "nextTick", {

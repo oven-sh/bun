@@ -1,6 +1,12 @@
-const crates = JSON.parse(JSON.stringify(Array.from({ length: 20 }, (_, i) => ({ id: i, weight: 1 + (i % 4), label: "crate" + i }))));
-function isLight(crate) { return crate.weight < 2; }
-const work = (crates, turn) => { return crates.some(isLight) ? turn : 0; };
+const crates = JSON.parse(
+  JSON.stringify(Array.from({ length: 20 }, (_, i) => ({ id: i, weight: 1 + (i % 4), label: "crate" + i }))),
+);
+function isLight(crate) {
+  return crate.weight < 2;
+}
+const work = (crates, turn) => {
+  return crates.some(isLight) ? turn : 0;
+};
 const works = new Map([["work", work]]);
 const job = JSON.parse('["work"]')[0];
 let sum = 0;

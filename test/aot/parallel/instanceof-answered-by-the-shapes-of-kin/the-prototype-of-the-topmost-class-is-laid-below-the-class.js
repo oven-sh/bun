@@ -2,14 +2,22 @@
 const sizes = JSON.parse("[1,2,3,4]");
 class Marked {}
 class Stamped extends Marked {}
-class Animal { constructor(n) { this.n = n; } }
+class Animal {
+  constructor(n) {
+    this.n = n;
+  }
+}
 class Cat extends Animal {}
 class Dog extends Animal {}
-const things = sizes.map((n, i) => i % 2 ? new Cat(n) : new Dog(n));
+const things = sizes.map((n, i) => (i % 2 ? new Cat(n) : new Dog(n)));
 things.push(new Stamped(), new Marked());
 function marked() {
   let count = 0;
-  for (let i = 0; i < things.length; i++) { if (things[i] instanceof Marked) count += 10; if (things[i] instanceof Stamped) count += 1; if (things[i] instanceof Cat) count += 100; }
+  for (let i = 0; i < things.length; i++) {
+    if (things[i] instanceof Marked) count += 10;
+    if (things[i] instanceof Stamped) count += 1;
+    if (things[i] instanceof Cat) count += 100;
+  }
   return count;
 }
 const said = [];

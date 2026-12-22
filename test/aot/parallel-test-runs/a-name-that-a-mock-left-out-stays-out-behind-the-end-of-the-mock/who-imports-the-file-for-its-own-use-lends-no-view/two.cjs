@@ -1,1 +1,2 @@
-globalThis.ran = (globalThis.ran ?? "") + "t"; exports.two = 2;
+globalThis.ran = (globalThis.ran ?? "") + "t";
+exports.two = 2;

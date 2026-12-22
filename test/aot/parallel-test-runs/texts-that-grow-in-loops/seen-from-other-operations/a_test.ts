@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 const unseen = (0, eval)("(x) => x") as <T>(x: T) => T;
-const hidden = unseen(function (a: unknown, b: unknown): string { return a + ":" + b; });
+const hidden = unseen(function (a: unknown, b: unknown): string {
+  return a + ":" + b;
+});
 function lists(count: number): string {
   const kept: string[] = [];
   let line = "";

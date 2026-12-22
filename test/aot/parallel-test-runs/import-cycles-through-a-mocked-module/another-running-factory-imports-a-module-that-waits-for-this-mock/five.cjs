@@ -1,1 +1,4 @@
-try { require("./three.js"); } catch {} exports.c = "real";
+try {
+  require("./three.js");
+} catch {}
+exports.c = "real";

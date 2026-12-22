@@ -3,7 +3,39 @@ function show(value: number) {
   return Object.is(value, -0) ? "-0" : String(value);
 }
 
-const dividends = [0, 0.1, 0.5, 1, 1.5, 1.9999999999999998, 2, 2.5, 3, 3.75, 4, 5e-324, 1.5e-323, 2.2250738585072014e-308, 255.999, 256, 2 ** 31 - 1, 2 ** 31, 2 ** 31 + 0.5, 2 ** 32, 2 ** 32 + 1.25, 2 ** 52 + 0.5, 2 ** 53 - 1, 2 ** 53, 2 ** 53 + 2, 2 ** 63, 2 ** 64, 1e300, Number.MAX_VALUE, Infinity, NaN];
+const dividends = [
+  0,
+  0.1,
+  0.5,
+  1,
+  1.5,
+  1.9999999999999998,
+  2,
+  2.5,
+  3,
+  3.75,
+  4,
+  5e-324,
+  1.5e-323,
+  2.2250738585072014e-308,
+  255.999,
+  256,
+  2 ** 31 - 1,
+  2 ** 31,
+  2 ** 31 + 0.5,
+  2 ** 32,
+  2 ** 32 + 1.25,
+  2 ** 52 + 0.5,
+  2 ** 53 - 1,
+  2 ** 53,
+  2 ** 53 + 2,
+  2 ** 63,
+  2 ** 64,
+  1e300,
+  Number.MAX_VALUE,
+  Infinity,
+  NaN,
+];
 const signed = dividends.concat(dividends.map(dividend => -dividend));
 
 function wrap(t: number) {
@@ -34,7 +66,19 @@ function byThree(x: number) {
   return x % 3;
 }
 
-for (const x of signed) console.log(show(x), "|", show(byTwo(x)), show(byMinusFour(x)), show(by256(x)), show(byTwoTo31(x)), show(byTwoTo53(x)), show(byHalf(x)), show(byThree(x)), show(wrap(x)));
+for (const x of signed)
+  console.log(
+    show(x),
+    "|",
+    show(byTwo(x)),
+    show(byMinusFour(x)),
+    show(by256(x)),
+    show(byTwoTo31(x)),
+    show(byTwoTo53(x)),
+    show(byHalf(x)),
+    show(byThree(x)),
+    show(wrap(x)),
+  );
 
 // A remainder that is an index, a word of 32 bits and a number at once.
 const table = [10, 11, 12, 13, 14, 15, 16, 17];

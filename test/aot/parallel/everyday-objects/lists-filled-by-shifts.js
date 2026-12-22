@@ -1,7 +1,8 @@
 // Lists filled at keys that are shifted, with bits put together
 function stack(bricks) {
   const rows = [];
-  for (let brick = 0; brick < bricks.length; brick++) rows[brick >> 1] |= bricks[brick] % 4096 << (brick % 2 ? 0 : 12);
+  for (let brick = 0; brick < bricks.length; brick++)
+    rows[brick >> 1] |= (bricks[brick] % 4096) << (brick % 2 ? 0 : 12);
   rows[0] ^= 5;
   const again = [];
   for (let brick = 0; brick < bricks.length; brick++) again.push((rows[brick >>> 1] >>> (brick % 2 ? 0 : 12)) & 4095);

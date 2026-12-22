@@ -1,9 +1,14 @@
-function* pair(a: number, b: number) { yield a; yield b; }
+function* pair(a: number, b: number) {
+  yield a;
+  yield b;
+}
 const table: any[] = [
   (limit: number, ...rest: number[]): number => {
     found: {
       for (let round = 0; round < 3; ++round) {
-        for (const value of pair(round, 2)) { if (value > limit) break found; }
+        for (const value of pair(round, 2)) {
+          if (value > limit) break found;
+        }
       }
       return 0;
     }

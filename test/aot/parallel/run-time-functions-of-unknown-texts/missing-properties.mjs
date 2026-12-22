@@ -4,9 +4,18 @@ const unknown = process.argv.slice(1000).join("");
 const collect = typeof gc === "function" ? gc : () => Bun.gc(true);
 const readers = Object.create(null);
 const reader = name => (readers[name] ??= new Function("value", unknown + "return value." + name + ";"));
-const numeric = new Function("value", unknown + "return value['0.5'];"), negativeZero = new Function("value", unknown + "return value['-0'];");
-const defaults = new Function("{ first = 'one', second, third = second } = {}", unknown + "return first + ' ' + second + ' ' + third;");
-const show = value => (typeof value === "function" ? "function" : typeof value === "object" && value !== null ? JSON.stringify(value) : String(value));
+const numeric = new Function("value", unknown + "return value['0.5'];"),
+  negativeZero = new Function("value", unknown + "return value['-0'];");
+const defaults = new Function(
+  "{ first = 'one', second, third = second } = {}",
+  unknown + "return first + ' ' + second + ' ' + third;",
+);
+const show = value =>
+  typeof value === "function"
+    ? "function"
+    : typeof value === "object" && value !== null
+      ? JSON.stringify(value)
+      : String(value);
 const say = (label, run) => {
   const seen = [];
   for (let turn = 0; turn < 6; turn++) {
@@ -31,13 +40,19 @@ say("after it is added", () => reader("later")(plain));
 delete plain.later;
 say("after it is deleted", () => reader("later")(plain));
 
-const root = {}, make = () => Object.create(root);
+const root = {},
+  make = () => Object.create(root);
 say("before the root has it", () => reader("onTheRoot")(make()));
 root.onTheRoot = "inherited";
 say("while it has it", () => reader("onTheRoot")(make()));
 delete root.onTheRoot;
 say("after it lost it", () => reader("onTheRoot")(make()));
-Object.defineProperty(root, "onTheRoot", { get() { return "got by " + typeof this; }, configurable: true });
+Object.defineProperty(root, "onTheRoot", {
+  get() {
+    return "got by " + typeof this;
+  },
+  configurable: true,
+});
 say("while it has a getter", () => reader("onTheRoot")(make()));
 delete root.onTheRoot;
 say("after the getter went", () => reader("onTheRoot")(make()));
@@ -63,7 +78,17 @@ say("no prototype", () => reader("toString")(bare));
 const behindProxy = Object.create(new Proxy({}, { get: (target, key) => "trapped " + String(key), has: () => true }));
 say("a proxy in the chain", () => reader("anything")(behindProxy));
 let traps = 0;
-const counting = Object.create(new Proxy({}, { get() { traps++; return undefined; } }));
+const counting = Object.create(
+  new Proxy(
+    {},
+    {
+      get() {
+        traps++;
+        return undefined;
+      },
+    },
+  ),
+);
 say("a proxy that answers undefined", () => reader("counted")(counting));
 lines.push("traps " + traps);
 say("a proxy itself", () => reader("absent")(new Proxy({}, {})));
@@ -78,15 +103,27 @@ say("null", () => reader("absent")(null));
 
 say("an array", () => reader("absent")([1, 2]));
 say("a function", () => reader("absent")(() => 1));
-say("arguments", () => reader("absent")((function () { return arguments; })(1)));
+say("arguments", () =>
+  reader("absent")(
+    (function () {
+      return arguments;
+    })(1),
+  ),
+);
 say("a typed array", () => reader("absent")(new Uint8Array(2)));
 say("a typed array and a number as a name", () => numeric(new Uint8Array(2)));
 class Bytes extends Uint8Array {}
 Bytes.prototype["0.5"] = "half";
 Bytes.prototype["-0"] = "negative zero";
 Bytes.prototype.named = "a name";
-say("a typed array stops the search for a number", () => numeric(new Bytes(2)) + " " + negativeZero(new Bytes(2)) + " " + reader("named")(new Bytes(2)));
-say("an object does not", () => numeric(Object.create(Bytes.prototype)) + " " + negativeZero(Object.create(Bytes.prototype)));
+say(
+  "a typed array stops the search for a number",
+  () => numeric(new Bytes(2)) + " " + negativeZero(new Bytes(2)) + " " + reader("named")(new Bytes(2)),
+);
+say(
+  "an object does not",
+  () => numeric(Object.create(Bytes.prototype)) + " " + negativeZero(Object.create(Bytes.prototype)),
+);
 say("a map", () => reader("absent")(new Map()));
 say("a regular expression", () => reader("absent")(/x/));
 say("a date", () => reader("absent")(new Date(0)));
@@ -112,8 +149,19 @@ say("it gets the name", () => reader("inParent")(child));
 delete dictionaryParent.inParent;
 say("it loses the name", () => reader("inParent")(child));
 
-const shapes = [{}, { a: 1 }, { b: 2 }, { a: 1, b: 2 }, { wanted: "here" }, Object.create({ wanted: "inherited" }), [], () => 1, "s"];
-for (let round = 0; round < 4; round++) lines.push("many shapes: " + shapes.map(shape => show(reader("wanted")(shape))).join(" "));
+const shapes = [
+  {},
+  { a: 1 },
+  { b: 2 },
+  { a: 1, b: 2 },
+  { wanted: "here" },
+  Object.create({ wanted: "inherited" }),
+  [],
+  () => 1,
+  "s",
+];
+for (let round = 0; round < 4; round++)
+  lines.push("many shapes: " + shapes.map(shape => show(reader("wanted")(shape))).join(" "));
 
 let total = 0;
 for (let turn = 0; turn < 40000; turn++) {

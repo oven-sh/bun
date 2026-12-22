@@ -4,7 +4,9 @@ function doubled(seed: string, times: number): string {
   return text;
 }
 const texts: string[] = [doubled(JSON.parse('"ab"'), 1), doubled(JSON.parse('"ab"'), 29)];
-interface Row { name: string; }
+interface Row {
+  name: string;
+}
 const lists: Row[][] = JSON.parse('[[{"name":"x"},{"name":"abab-abab"}],[null]]');
 function find(among: Row[], name: string, tail: string): number {
   let found = 0;

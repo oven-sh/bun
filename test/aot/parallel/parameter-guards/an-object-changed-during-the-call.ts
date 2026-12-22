@@ -22,7 +22,8 @@ function touch(box: unknown) {
 function measure(box: Box): string {
   const before = box.width + "," + box.height + "," + box.label + "," + box.area();
   touch(box);
-  const after = box.width + "," + box.height + "," + box.label + "," + ("width" in box) + "," + Object.keys(box).join("+");
+  const after =
+    box.width + "," + box.height + "," + box.label + "," + ("width" in box) + "," + Object.keys(box).join("+");
   let stored = "stored";
   try {
     box.width = 7;
@@ -42,17 +43,78 @@ const changes: [string, Change][] = [
   ["deleted and added again", box => (delete box.width, (box.width = 40))],
   ["all deleted", box => (delete box.width, delete box.height, delete box.label)],
   ["getter", box => Object.defineProperty(box, "width", { get: () => 50, configurable: true, enumerable: true })],
-  ["getter and setter", box => { let held = 60; Object.defineProperty(box, "width", { get: () => held, set: value => { held = value * 2; }, configurable: true, enumerable: true }); }],
+  [
+    "getter and setter",
+    box => {
+      let held = 60;
+      Object.defineProperty(box, "width", {
+        get: () => held,
+        set: value => {
+          held = value * 2;
+        },
+        configurable: true,
+        enumerable: true,
+      });
+    },
+  ],
   ["read only", box => Object.defineProperty(box, "width", { value: 70, writable: false })],
   ["not enumerable", box => Object.defineProperty(box, "width", { enumerable: false })],
-  ["another type", box => { box.width = "wide"; box.label = 5; }],
-  ["undefined stored", box => { box.width = undefined; }],
-  ["a new property", box => { box.depth = 3; }],
+  [
+    "another type",
+    box => {
+      box.width = "wide";
+      box.label = 5;
+    },
+  ],
+  [
+    "undefined stored",
+    box => {
+      box.width = undefined;
+    },
+  ],
+  [
+    "a new property",
+    box => {
+      box.depth = 3;
+    },
+  ],
   ["prototype null", box => Object.setPrototypeOf(box, null)],
-  ["another prototype", box => Object.setPrototypeOf(box, { area() { return -1; }, width: 80 })],
-  ["deleted under another prototype", box => (Object.setPrototypeOf(box, { area() { return -1; }, width: 80 }), delete box.width)],
-  ["method of its own", box => { box.area = () => 90; }],
-  ["method of the class replaced", () => { Box.prototype.area = function () { return 1000 + this.width; }; }],
+  [
+    "another prototype",
+    box =>
+      Object.setPrototypeOf(box, {
+        area() {
+          return -1;
+        },
+        width: 80,
+      }),
+  ],
+  [
+    "deleted under another prototype",
+    box => (
+      Object.setPrototypeOf(box, {
+        area() {
+          return -1;
+        },
+        width: 80,
+      }),
+      delete box.width
+    ),
+  ],
+  [
+    "method of its own",
+    box => {
+      box.area = () => 90;
+    },
+  ],
+  [
+    "method of the class replaced",
+    () => {
+      Box.prototype.area = function () {
+        return 1000 + this.width;
+      };
+    },
+  ],
 ];
 for (const [name, how] of changes) {
   change = how;

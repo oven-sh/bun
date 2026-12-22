@@ -1,11 +1,25 @@
 const reply = {
-  get code() { return this.out; },
-  set code(value) { this.out = value; },
+  get code() {
+    return this.out;
+  },
+  set code(value) {
+    this.out = value;
+  },
 };
 globalThis.held = [reply];
-Object.defineProperty(globalThis.held[0], ["c", "o", "d", "e"].join(""), { get() { return "another getter"; }, set(value) { this.out = "another setter"; }, configurable: true });
+Object.defineProperty(globalThis.held[0], ["c", "o", "d", "e"].join(""), {
+  get() {
+    return "another getter";
+  },
+  set(value) {
+    this.out = "another setter";
+  },
+  configurable: true,
+});
 class Server {
-  constructor() { this.reply = Object.create(reply); }
+  constructor() {
+    this.reply = Object.create(reply);
+  }
   make(out) {
     const made = Object.create(this.reply);
     made.out = out;

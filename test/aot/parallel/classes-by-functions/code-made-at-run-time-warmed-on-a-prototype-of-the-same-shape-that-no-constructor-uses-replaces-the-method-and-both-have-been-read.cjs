@@ -1,14 +1,27 @@
 // The same by code made at run time. Both methods have been read off their holders by one read many times before.
 "use strict";
-function Base(a) { this.a = a; }
-Base.prototype.area = function () { return this.a + 1; };
-function Heir(a) { this.a = a; this.b = 2; }
+function Base(a) {
+  this.a = a;
+}
+Base.prototype.area = function () {
+  return this.a + 1;
+};
+function Heir(a) {
+  this.a = a;
+  this.b = 2;
+}
 Heir.prototype = new Base(0);
 Heir.prototype.constructor = Heir;
-Heir.prototype.area = function () { return this.a + this.b; };
+Heir.prototype.area = function () {
+  return this.a + this.b;
+};
 const turns = Number(process.argv[2] ?? 2000);
-const second = function () { return 1000 + this.a; };
-const third = function () { return 5000 + this.a; };
+const second = function () {
+  return 1000 + this.a;
+};
+const third = function () {
+  return 5000 + this.a;
+};
 const spare = new Base(0);
 spare.constructor = Heir;
 spare.area = third;
@@ -19,7 +32,9 @@ function run(name) {
   console.log(name, sum, below.area.call({ a: 1 }));
 }
 const lay = new Function("holder", "method", "holder.area = method;");
-function look(holder) { return holder.area; }
+function look(holder) {
+  return holder.area;
+}
 let looked = 0;
 for (let i = 0; i < turns; i++) looked += look(i & 1 ? Heir.prototype : spare).length;
 console.log("looked", looked);

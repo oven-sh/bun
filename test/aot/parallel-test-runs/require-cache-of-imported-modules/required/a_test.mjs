@@ -6,7 +6,11 @@ test("entry", async () => {
   const path = fileURLToPath(new URL("./module.mjs", import.meta.url));
   const say = what => {
     const entry = require.cache[path];
-    console.log("SAID", what, entry && [entry.loaded, entry.parent === undefined, entry.exports.value, typeof entry.exports.read].join());
+    console.log(
+      "SAID",
+      what,
+      entry && [entry.loaded, entry.parent === undefined, entry.exports.value, typeof entry.exports.read].join(),
+    );
   };
   require("./module.mjs");
   say("after");

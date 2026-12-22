@@ -16,7 +16,15 @@ function show(n) {
   const entry = new Entry(n);
   const copy = { ...entry };
   entry[id]++;
-  return [String(entry), JSON.stringify(entry), copy[id], entry[Symbol.for("twice")](), Object.keys(entry).length, Reflect.ownKeys(entry).length, id.description].join();
+  return [
+    String(entry),
+    JSON.stringify(entry),
+    copy[id],
+    entry[Symbol.for("twice")](),
+    Object.keys(entry).length,
+    Reflect.ownKeys(entry).length,
+    id.description,
+  ].join();
 }
 console.log(show(1));
 console.log(show(50));

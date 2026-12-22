@@ -1,5 +1,9 @@
 // Hits are the rule: the count is stored at the place that the lookup found. The piece is kept in an object at its first sight alone.
-const text = String(JSON.parse('"' + Array.from({ length: 60 }, (_, i) => "w" + String.fromCharCode(97 + ((i * 7) % 23)) + "x").join("") + '"'));
+const text = String(
+  JSON.parse(
+    '"' + Array.from({ length: 60 }, (_, i) => "w" + String.fromCharCode(97 + ((i * 7) % 23)) + "x").join("") + '"',
+  ),
+);
 const counts = new Map();
 const firsts = [];
 function count(turn) {
@@ -16,4 +20,11 @@ function count(turn) {
 }
 let sum = 0;
 for (let turn = 0; turn < 50; turn++) sum = (Math.imul(sum, 31) + count(turn)) | 0;
-console.log(sum >>> 0, counts.get("wdx"), counts.get("wax"), firsts.length, firsts.map(one => one.word + one.turn).join(), [...counts.keys()].join());
+console.log(
+  sum >>> 0,
+  counts.get("wdx"),
+  counts.get("wax"),
+  firsts.length,
+  firsts.map(one => one.word + one.turn).join(),
+  [...counts.keys()].join(),
+);

@@ -10,7 +10,10 @@ test("a", async () => {
   vi.doMock("./dep.mjs", async () => {
     await new Promise(() => {});
   });
-  console.log("first", attempt(() => require("./user.mjs")));
+  console.log(
+    "first",
+    attempt(() => require("./user.mjs")),
+  );
   vi.doUnmock("./dep.mjs");
   console.log("second", (await import("./user.mjs")).seen());
   vi.doMock("./dep.mjs", () => ({ value: "mock" }));

@@ -4,9 +4,21 @@ function describe(x) {
   if (typeof x !== "number") s += "/" + x.size;
   return s;
 }
-function Box(v) { this.size = v; this.lid = 1; seen.push(describe(this)); }
-class Bag { constructor(v) { this.weight = v; } }
-class Jar { constructor(v) { this.volume = v; } }
+function Box(v) {
+  this.size = v;
+  this.lid = 1;
+  seen.push(describe(this));
+}
+class Bag {
+  constructor(v) {
+    this.weight = v;
+  }
+}
+class Jar {
+  constructor(v) {
+    this.volume = v;
+  }
+}
 console.log(describe(new Box(1)));
 console.log(describe(new Bag(2)));
 console.log(describe(new Jar(3)));

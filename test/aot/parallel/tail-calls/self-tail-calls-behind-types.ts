@@ -27,7 +27,9 @@ function swapped(n: number, a: number, b: number): number {
 }
 function nested(n: number, a: number): number {
   if (n === 0) return a;
-  return n % 2 === 1 ? nested(n - 1, a) : (Number(n), (n > 3 ? nested(n - 1, a + 1)! : nested(n - 1, a + 2) satisfies number)!);
+  return n % 2 === 1
+    ? nested(n - 1, a)
+    : (Number(n), (n > 3 ? nested(n - 1, a + 1)! : (nested(n - 1, a + 2) satisfies number))!);
 }
 function defaulted(n: number, a: number, b: number = 7): number {
   if (n === 0) return a + b;
@@ -67,5 +69,13 @@ function fewer(n: number, a?: number, b?: string): string {
   if (n > 100) return fewer(n - 1, 1, b);
   return (fewer as (n: number, a?: number) => string)(n - 1, a)!;
 }
-console.log(omitted(2, 1, 9), omitted(0, 1, 9), omitted(0, 1), omittedOrGiven(7, 1, 2), omittedOrGiven(6, 1), fewer(2, 1, "b"), fewer(0, 1, "b"));
+console.log(
+  omitted(2, 1, 9),
+  omitted(0, 1, 9),
+  omitted(0, 1),
+  omittedOrGiven(7, 1, 2),
+  omittedOrGiven(6, 1),
+  fewer(2, 1, "b"),
+  fewer(0, 1, "b"),
+);
 export {};

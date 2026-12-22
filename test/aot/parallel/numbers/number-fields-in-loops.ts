@@ -104,7 +104,12 @@ const uses: [string, (list: any[], dt: any) => void][] = [
   ["variables", throughVariables],
   ["sums", sums],
 ];
-const born = (kind: string, o: any): any => (kind === "class" ? new Body(o) : kind === "literal" ? { x: o.x, y: o.y, vx: o.vx } : Object.assign(JSON.parse('{"x":0.25,"y":1,"vx":2}'), o));
+const born = (kind: string, o: any): any =>
+  kind === "class"
+    ? new Body(o)
+    : kind === "literal"
+      ? { x: o.x, y: o.y, vx: o.vx }
+      : Object.assign(JSON.parse('{"x":0.25,"y":1,"vx":2}'), o);
 for (const kind of ["class", "literal", "parsed"])
   for (const [name, use] of uses)
     for (const key of ["x", "y", "vx"])
@@ -121,7 +126,9 @@ for (const kind of ["class", "literal", "parsed"])
           } catch (e: any) {
             said = e.constructor.name + " " + e.message;
           }
-          lines.push(`${kind} ${name} ${key}: ${said} ${results.map(shown).join(" ")} | ${list.map(b => [b.x, b.y, b.vx].map(shown).join(",")).join(" ")} ${trace.join("")}`);
+          lines.push(
+            `${kind} ${name} ${key}: ${said} ${results.map(shown).join(" ")} | ${list.map(b => [b.x, b.y, b.vx].map(shown).join(",")).join(" ")} ${trace.join("")}`,
+          );
         }
 console.log(lines.length);
 let sum = 0;

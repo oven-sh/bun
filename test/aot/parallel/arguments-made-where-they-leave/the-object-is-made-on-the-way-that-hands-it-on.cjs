@@ -2,7 +2,15 @@
 const out = [];
 const seen = [];
 function show(list) {
-  return Object.prototype.toString.call(list) + " " + list.length + " [" + Array.prototype.join.call(list, ",") + "] " + Reflect.ownKeys(list).map(String).join("|");
+  return (
+    Object.prototype.toString.call(list) +
+    " " +
+    list.length +
+    " [" +
+    Array.prototype.join.call(list, ",") +
+    "] " +
+    Reflect.ownKeys(list).map(String).join("|")
+  );
 }
 function keep(list) {
   seen.push(list);

@@ -32,7 +32,8 @@ const handlers = {
 };
 const rows = [];
 for (const handler in handlers)
-  for (const method of ["GET", "POST"]) for (const place in places) for (const what in laid) rows.push({ handler, method, place, what });
+  for (const method of ["GET", "POST"])
+    for (const place in places) for (const what in laid) rows.push({ handler, method, place, what });
 
 let row;
 let notes = [];
@@ -61,7 +62,9 @@ function next() {
   const client = net.connect(server.address().port, "127.0.0.1", send);
   function send() {
     client.write(
-      row.method === "GET" ? "GET / HTTP/1.1\r\nHost: a\r\n\r\n" : "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nposted",
+      row.method === "GET"
+        ? "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+        : "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nposted",
     );
   }
   client.on("data", piece => {
@@ -76,7 +79,9 @@ function next() {
   client.on("error", error => notes.push("client " + error.code));
   client.on("close", () =>
     setTimeout(() => {
-      console.log(`${row.handler}, ${row.method}, ${row.what} ${row.place}: ${states.map(show).join(" | ")} . answers ${answers.join(" | ") || "none"} . ${notes.join(" . ")}`);
+      console.log(
+        `${row.handler}, ${row.method}, ${row.what} ${row.place}: ${states.map(show).join(" | ")} . answers ${answers.join(" | ") || "none"} . ${notes.join(" . ")}`,
+      );
       next();
     }, 2),
   );

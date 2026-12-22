@@ -12,7 +12,15 @@ function anyBesideSome(a) {
   return o.any(x => x);
 }
 function all(a, b) {
-  return { length: "2", 0: a, 1: b, all: Array.prototype.every, every() { return "its own"; } }.all(x => x > 0);
+  return {
+    length: "2",
+    0: a,
+    1: b,
+    all: Array.prototype.every,
+    every() {
+      return "its own";
+    },
+  }.all(x => x > 0);
 }
 function first(a, b) {
   const o = Object.assign({ length: 2, 0: a, 1: b, find: () => "its own" }, { first: Array.prototype.find });
@@ -27,11 +35,25 @@ function sum(a, b) {
   return o.sum((s, x) => s + x);
 }
 function raised(a) {
-  const o = { length: 1, 0: a, raised: Array.prototype.map, map() { return ["its own"]; } };
+  const o = {
+    length: 1,
+    0: a,
+    raised: Array.prototype.map,
+    map() {
+      return ["its own"];
+    },
+  };
   return o.raised(x => x + 1)[0];
 }
 function read(a) {
-  const o = { 0: a, length: 1, get some() { reads++; return Array.prototype.some; } };
+  const o = {
+    0: a,
+    length: 1,
+    get some() {
+      reads++;
+      return Array.prototype.some;
+    },
+  };
   return o.some(x => x);
 }
 

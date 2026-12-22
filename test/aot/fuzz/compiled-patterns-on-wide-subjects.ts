@@ -7,9 +7,48 @@
 // Every pattern object serves one method alone and is asked about every subject, so it is asked more than once.
 import type { Random } from "./random";
 
-const narrow = ["a", "b", "k", "s", "_", ".", "[ab]", "[^a]", "[a-c]", "\\w", "\\W", "\\d", "\\s", "\\S", "\\xe5", "\\xb5", "\\xff", "[^\\s\\S]"];
-const wide = ["\\u2603", "\\u212a", "\\u017f", "[\\u2500-\\u2603]", "\\ud83d", "\\ude00", "\\ud83d\\ude00", "[^\\u2603]", "\\u2028"];
-const inUnicodeMode = ["\\u{1F600}", "[\\u{1F600}-\\u{1F64F}]", "[^\\u{1F600}]", "\\u{10400}", "\\u{10428}", "\\p{L}", "\\P{L}", "\\p{Lu}", "\\p{Emoji_Presentation}"];
+const narrow = [
+  "a",
+  "b",
+  "k",
+  "s",
+  "_",
+  ".",
+  "[ab]",
+  "[^a]",
+  "[a-c]",
+  "\\w",
+  "\\W",
+  "\\d",
+  "\\s",
+  "\\S",
+  "\\xe5",
+  "\\xb5",
+  "\\xff",
+  "[^\\s\\S]",
+];
+const wide = [
+  "\\u2603",
+  "\\u212a",
+  "\\u017f",
+  "[\\u2500-\\u2603]",
+  "\\ud83d",
+  "\\ude00",
+  "\\ud83d\\ude00",
+  "[^\\u2603]",
+  "\\u2028",
+];
+const inUnicodeMode = [
+  "\\u{1F600}",
+  "[\\u{1F600}-\\u{1F64F}]",
+  "[^\\u{1F600}]",
+  "\\u{10400}",
+  "\\u{10428}",
+  "\\p{L}",
+  "\\P{L}",
+  "\\p{Lu}",
+  "\\p{Emoji_Presentation}",
+];
 const flagSets = ["", "", "i", "s", "m", "g", "y", "gi", "d"];
 const flagSetsInUnicodeMode = ["u", "u", "v", "iu", "iv", "su", "mu", "du", "gu", "yu", "giu", "gv"];
 const texts = [
@@ -56,17 +95,41 @@ const texts = [
 ];
 
 /** A string literal in plain ASCII. */
-const quoted = (text: string) => JSON.stringify(text).replace(/[^\x20-\x7e]/g, unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"));
+const quoted = (text: string) =>
+  JSON.stringify(text).replace(/[^\x20-\x7e]/g, unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"));
 
 export function generate(random: Random, typed: boolean): string {
   const as = (type: string) => (typed ? `: ${type}` : "");
-  const origin = random.pick(["a literal", "a constant", "a table", "a table", "a table in a frame", "joined parts", "a text of the run", "a text of the run"] as const);
+  const origin = random.pick([
+    "a literal",
+    "a constant",
+    "a table",
+    "a table",
+    "a table in a frame",
+    "joined parts",
+    "a text of the run",
+    "a text of the run",
+  ] as const);
 
   const patternFor = (unicode: boolean): string => {
     const atom = () => random.pick(random.chance(0.45) ? narrow : unicode && random.chance(0.6) ? inUnicodeMode : wide);
     const noWidth = () => {
       const x = atom();
-      return random.pick(["\\b", "\\B", "\\B", "^", "$", "(?:)", `(?=${x})`, `(?!${x})`, `(?<=${x})`, `(?<!${x})`, "(?!.)", "(?<!^)", "(?<=.)"]);
+      return random.pick([
+        "\\b",
+        "\\B",
+        "\\B",
+        "^",
+        "$",
+        "(?:)",
+        `(?=${x})`,
+        `(?!${x})`,
+        `(?<=${x})`,
+        `(?<!${x})`,
+        "(?!.)",
+        "(?<!^)",
+        "(?<=.)",
+      ]);
     };
     const item = (): string => {
       const x = random.chance(0.25) ? noWidth() : atom();
@@ -143,11 +206,14 @@ export function generate(random: Random, typed: boolean): string {
       "subject.search(RE)",
       'code(subject.replace(RE, "[$&]"))',
       'code(subject.replace(RE, "<$1>"))',
-      'code(subject.replace(RE, (all' + as("string") + ') => "(" + all.length + ")"))',
+      "code(subject.replace(RE, (all" + as("string") + ') => "(" + all.length + ")"))',
       'subject.split(RE).map(code).join("|")',
       'subject.split(RE, 3).map(code).join("|")',
       ...(isGlobal
-        ? ['[...subject.matchAll(RE)].map(each => each.index + ":" + code(each[0])).join()', 'code(subject.replaceAll(RE, "<$&>"))']
+        ? [
+            '[...subject.matchAll(RE)].map(each => each.index + ":" + code(each[0])).join()',
+            'code(subject.replaceAll(RE, "<$&>"))',
+          ]
         : []),
     ];
     return random.sample(all, random.between(2, 4));
@@ -174,7 +240,16 @@ export function generate(random: Random, typed: boolean): string {
   if (origin === "a table" || origin === "a table in a frame") {
     for (let table = 0, tables = random.between(2, 3); table < tables; table++) {
       const flags = someFlags();
-      const [open, close] = origin === "a table" ? ["", ""] : random.pick([["^", "$"], ["^(?:", ")$"], ["(?:", ")"], ["", "$"], ["(", ")"]]);
+      const [open, close] =
+        origin === "a table"
+          ? ["", ""]
+          : random.pick([
+              ["^", "$"],
+              ["^(?:", ")$"],
+              ["(?:", ")"],
+              ["", "$"],
+              ["(", ")"],
+            ]);
       const members: string[] = [];
       while (members.length < 4) {
         const source = drawn(flags);
@@ -183,7 +258,13 @@ export function generate(random: Random, typed: boolean): string {
           members.push(source);
         } catch {}
       }
-      const text = origin === "a table" ? "text" : random.pick([`${quoted(open)} + text + ${quoted(close)}`, "`" + open.replaceAll("\\", "\\\\") + "${text}" + close.replaceAll("\\", "\\\\") + "`"]);
+      const text =
+        origin === "a table"
+          ? "text"
+          : random.pick([
+              `${quoted(open)} + text + ${quoted(close)}`,
+              "`" + open.replaceAll("\\", "\\\\") + "${text}" + close.replaceAll("\\", "\\\\") + "`",
+            ]);
       blocks.push(`for (const text of [${members.map(quoted).join(", ")}]) {
   ${asks(`"${table}", code(text)`, flags, `new RegExp(${text}, ${quoted(flags)})`)}
 }`);

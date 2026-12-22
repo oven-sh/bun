@@ -11,6 +11,39 @@ function reach(edges, start, limit) {
   }
   return order.join() + "|" + [...seen].join();
 }
-console.log(reach([[1, 2], [2, 3], [3, 1], [4, 5]], 1, 9));
-console.log(reach([["a", "b"], ["b", "c"], ["c", "b"], ["b", "d"]], "a", 1));
-console.log(reach([[0.5, 1], [1, 0.5], [1, 2]], 0.5, 0), reach([], null, 1));
+console.log(
+  reach(
+    [
+      [1, 2],
+      [2, 3],
+      [3, 1],
+      [4, 5],
+    ],
+    1,
+    9,
+  ),
+);
+console.log(
+  reach(
+    [
+      ["a", "b"],
+      ["b", "c"],
+      ["c", "b"],
+      ["b", "d"],
+    ],
+    "a",
+    1,
+  ),
+);
+console.log(
+  reach(
+    [
+      [0.5, 1],
+      [1, 0.5],
+      [1, 2],
+    ],
+    0.5,
+    0,
+  ),
+  reach([], null, 1),
+);

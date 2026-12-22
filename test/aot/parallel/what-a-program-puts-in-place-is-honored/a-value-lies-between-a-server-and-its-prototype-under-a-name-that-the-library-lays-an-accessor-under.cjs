@@ -9,8 +9,19 @@ server.listen(0, "127.0.0.1", async () => {
   between.maxHeadersCount = 7;
   Object.setPrototypeOf(server, between);
   const url = "http://127.0.0.1:" + server.address().port;
-  const a = await fetch(url), first = await a.text(), b = await fetch(url), second = await b.text();
-  console.log("SAID", a.status, first, b.status, second, server.maxHeadersCount, Object.getPrototypeOf(server).maxHeadersCount);
+  const a = await fetch(url),
+    first = await a.text(),
+    b = await fetch(url),
+    second = await b.text();
+  console.log(
+    "SAID",
+    a.status,
+    first,
+    b.status,
+    second,
+    server.maxHeadersCount,
+    Object.getPrototypeOf(server).maxHeadersCount,
+  );
   server.closeAllConnections();
   server.close();
 });

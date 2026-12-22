@@ -23,5 +23,18 @@ function sums(rows, n) {
   }
   return list;
 }
-const whole = made(6, 5, (i, j) => i * j), halves = made(5, 6, (i, j) => i + j / 2), words = made(2, 2, (i, j) => "w" + i + j);
-console.log(JSON.stringify([whole, halves, words, filled(9), sums(whole, 6), sums(halves, 5), made(0, 3, Math.max), made(3, 0, Math.max)]));
+const whole = made(6, 5, (i, j) => i * j),
+  halves = made(5, 6, (i, j) => i + j / 2),
+  words = made(2, 2, (i, j) => "w" + i + j);
+console.log(
+  JSON.stringify([
+    whole,
+    halves,
+    words,
+    filled(9),
+    sums(whole, 6),
+    sums(halves, 5),
+    made(0, 3, Math.max),
+    made(3, 0, Math.max),
+  ]),
+);

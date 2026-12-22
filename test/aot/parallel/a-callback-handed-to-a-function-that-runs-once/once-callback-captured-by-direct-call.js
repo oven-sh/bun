@@ -1,5 +1,8 @@
 function trample(depth) {
-  let a = depth, b = a + 1, c = b + 1, d = c + 1;
+  let a = depth,
+    b = a + 1,
+    c = b + 1,
+    d = c + 1;
   if (depth > 0) a += trample(depth - 1);
   return (a + b + c + d) | 0;
 }
@@ -20,7 +23,9 @@ function setup(report) {
 }
 function main() {
   let total = 1;
-  const work = setup((n) => { total += n; });
+  const work = setup(n => {
+    total += n;
+  });
   Bun.gc(true);
   return total * 100 + work;
 }

@@ -1,6 +1,13 @@
 // Two literals name two parents by __proto__: each object finds what stands above it.
 const notes = [];
-const show = value => (typeof value === "function" ? "function" : Array.isArray(value) ? "[" + value.map(show).join() + "]" : typeof value === "object" && value ? "object" : String(value));
+const show = value =>
+  typeof value === "function"
+    ? "function"
+    : Array.isArray(value)
+      ? "[" + value.map(show).join() + "]"
+      : typeof value === "object" && value
+        ? "object"
+        : String(value);
 const note = ask => {
   try {
     notes.push(show(ask()));

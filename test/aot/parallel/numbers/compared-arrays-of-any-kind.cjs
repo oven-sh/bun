@@ -1,5 +1,6 @@
 // if (p[0] < least[0]) least[0] = p[0]; if (p[1] < least[1]) ..: both arrays are asked before the first comparison, and the iteration restarts where one is of another kind.
-const show = v => (Object.is(v, -0) ? "-0" : typeof v === "bigint" ? v + "n" : typeof v === "object" && v ? "o" : String(v));
+const show = v =>
+  Object.is(v, -0) ? "-0" : typeof v === "bigint" ? v + "n" : typeof v === "object" && v ? "o" : String(v);
 const log = [];
 function grow(box, p) {
   if (p[0] < box[0]) box[0] = p[0];
@@ -29,7 +30,8 @@ function early(box, p) {
   if (p[2] > box[2]) box[2] = p[2];
   return box[2];
 }
-const low = [-3.5, 0.5], high = [4.5, 2.25];
+const low = [-3.5, 0.5],
+  high = [4.5, 2.25];
 function clamps(list, n) {
   let s = 0;
   for (let i = 0; i < n; i++) {
@@ -54,29 +56,120 @@ function earlies(list, b, n) {
   for (let i = 0; i < n; i++) s = s * 0.25 + early(b, list[i % list.length]);
   return s;
 }
-const fresh = () => [[0.5, 1.5, 2.5], [-0.5, 0.25, 7.5], [3.5, -2.5, 0.75]];
+const fresh = () => [
+  [0.5, 1.5, 2.5],
+  [-0.5, 0.25, 7.5],
+  [3.5, -2.5, 0.75],
+];
 const start = () => [1.25, 1.25, 1.25];
 const lists = {
   doubles: () => [fresh(), start()],
-  integers: () => [[[1, 2, 3], [-4, 5, 6], [7, -8, 9]], [0, 0, 0]],
-  mixed: () => [[[1, 2, 3], [-0.5, 5, 6], [7, -8.5, 9]], start()],
-  integersIntoDoubles: () => [[[1, 2, 3], [-4, 5, 6]], start()],
+  integers: () => [
+    [
+      [1, 2, 3],
+      [-4, 5, 6],
+      [7, -8, 9],
+    ],
+    [0, 0, 0],
+  ],
+  mixed: () => [
+    [
+      [1, 2, 3],
+      [-0.5, 5, 6],
+      [7, -8.5, 9],
+    ],
+    start(),
+  ],
+  integersIntoDoubles: () => [
+    [
+      [1, 2, 3],
+      [-4, 5, 6],
+    ],
+    start(),
+  ],
   doublesIntoIntegers: () => [fresh(), [1, 1, 1]],
-  texts: () => [[[0.5, "-1", 2], ["a", 1, "9"], [1, 2, 3]], start()],
+  texts: () => [
+    [
+      [0.5, "-1", 2],
+      ["a", 1, "9"],
+      [1, 2, 3],
+    ],
+    start(),
+  ],
   short: () => [[[0.5], [-0.5, 1.5], [3.5, -2.5, 7.75]], start()],
   shortBox: () => [fresh(), [1.5]],
-  holes: () => [[[0.5, , 2.5], [, 0.25, 7.5]], [1.5, , 1.5]],
-  notNumbers: () => [[[NaN, 1.5, NaN], [-0.5, NaN, 7.5], [-Infinity, -0, Infinity]], [NaN, 0, NaN]],
-  zeros: () => [[[-0, 0, -0], [0, -0, 0]], [0, 0, -0]],
-  alias: () => { const l = fresh(); return [l, l[1]]; },
+  holes: () => [
+    [
+      [0.5, , 2.5],
+      [, 0.25, 7.5],
+    ],
+    [1.5, , 1.5],
+  ],
+  notNumbers: () => [
+    [
+      [NaN, 1.5, NaN],
+      [-0.5, NaN, 7.5],
+      [-Infinity, -0, Infinity],
+    ],
+    [NaN, 0, NaN],
+  ],
+  zeros: () => [
+    [
+      [-0, 0, -0],
+      [0, -0, 0],
+    ],
+    [0, 0, -0],
+  ],
+  alias: () => {
+    const l = fresh();
+    return [l, l[1]];
+  },
   views: () => [[new Float64Array([0.5, 1.5, 2.5]), new Float32Array([-0.1, 0.2, 9.3])], new Float64Array(3)],
-  getter: () => { const l = fresh(); Object.defineProperty(l[1], 1, { get() { log.push("get"); return -9; }, configurable: true }); return [l, start()]; },
-  setter: () => { const b = start(); Object.defineProperty(b, 0, { get: () => 5, set(x) { log.push("set " + x); } }); return [fresh(), b]; },
+  getter: () => {
+    const l = fresh();
+    Object.defineProperty(l[1], 1, {
+      get() {
+        log.push("get");
+        return -9;
+      },
+      configurable: true,
+    });
+    return [l, start()];
+  },
+  setter: () => {
+    const b = start();
+    Object.defineProperty(b, 0, {
+      get: () => 5,
+      set(x) {
+        log.push("set " + x);
+      },
+    });
+    return [fresh(), b];
+  },
   frozen: () => [fresh(), Object.freeze(start())],
-  objects: () => [[[{ valueOf() { log.push("valueOf"); return -7; } }, 1, 2], [0.5, 1.5, 2.5]], start()],
+  objects: () => [
+    [
+      [
+        {
+          valueOf() {
+            log.push("valueOf");
+            return -7;
+          },
+        },
+        1,
+        2,
+      ],
+      [0.5, 1.5, 2.5],
+    ],
+    start(),
+  ],
   big: () => [[[-5n, 1.5, 9n]], start()],
   nothing: () => [[undefined, [0.5, 1.5, 2.5]], start()],
-  inherited: () => { const l = fresh(); Object.setPrototypeOf(l[2], { 3: 1, __proto__: Array.prototype }); return [l, start()]; },
+  inherited: () => {
+    const l = fresh();
+    Object.setPrototypeOf(l[2], { 3: 1, __proto__: Array.prototype });
+    return [l, start()];
+  },
 };
 for (let turn = 0; turn < 2; turn++) {
   for (const key of Object.keys(lists)) {

@@ -13,7 +13,11 @@ let verdict;
 
 function report() {
   if (closed !== N || verdict === undefined) return;
-  const sorted = Object.fromEntries(Object.keys(results).sort().map(k => [k, results[k]]));
+  const sorted = Object.fromEntries(
+    Object.keys(results)
+      .sort()
+      .map(k => [k, results[k]]),
+  );
   console.log(JSON.stringify(sorted));
   console.log(verdict);
   server.close();

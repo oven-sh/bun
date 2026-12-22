@@ -2,7 +2,16 @@
 // Sizes: 250 1000 4000
 // Passes: 40
 // Grows: linear
-interface Wide { a?: number; b?: number; c?: number; d?: number; e?: number; f?: number; g?: number; h?: number }
+interface Wide {
+  a?: number;
+  b?: number;
+  c?: number;
+  d?: number;
+  e?: number;
+  f?: number;
+  g?: number;
+  h?: number;
+}
 const size = Number(process.env.SIZE ?? 100),
   passes = Number(process.env.PASSES ?? 1);
 function orderNumbered(index: number): string[] {
@@ -15,7 +24,14 @@ function orderNumbered(index: number): string[] {
   return order;
 }
 const texts: string[] = [];
-for (let i = 0; i < size; i++) texts.push("{" + orderNumbered(i * 7).map((name, at) => '"' + name + '":' + at).join() + "}");
+for (let i = 0; i < size; i++)
+  texts.push(
+    "{" +
+      orderNumbered(i * 7)
+        .map((name, at) => '"' + name + '":' + at)
+        .join() +
+      "}",
+  );
 const text = "[" + texts.join() + "]";
 function once(): number {
   const rows: Wide[] = JSON.parse(text);

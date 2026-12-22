@@ -1,4 +1,6 @@
-function make() { return new Map<string, number>(); }
+function make() {
+  return new Map<string, number>();
+}
 function run() {
   const first = make();
   const second = make();

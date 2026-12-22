@@ -8,8 +8,16 @@ const size = Number(process.env.SIZE ?? 2),
   copies = Number(process.env.PASSES ?? 1);
 const out = ['const given = JSON.parse("[3,0]");'];
 for (let copy = 0; copy < copies; copy++) {
-  out.push(`function run${copy}(n, mask) {`, "  const xs = [9, 9, 9, 9, 9, 9, 9, 0];", "  let y = 0, sum = 0, r = 0;", "  while (r < n) {", "    r++;", "    y = xs.indexOf(r & mask);");
-  for (let at = 0; at < size; at++) out.push(`    if ((r + ${at}) & mask) y = (y + ${at & 7}) | 0; if ((r ^ ${at}) & mask) continue;`);
+  out.push(
+    `function run${copy}(n, mask) {`,
+    "  const xs = [9, 9, 9, 9, 9, 9, 9, 0];",
+    "  let y = 0, sum = 0, r = 0;",
+    "  while (r < n) {",
+    "    r++;",
+    "    y = xs.indexOf(r & mask);",
+  );
+  for (let at = 0; at < size; at++)
+    out.push(`    if ((r + ${at}) & mask) y = (y + ${at & 7}) | 0; if ((r ^ ${at}) & mask) continue;`);
   out.push("    sum = (sum + r) | 0;", "  }", "  return sum + y;", "}");
 }
 out.push("let told = 0;");

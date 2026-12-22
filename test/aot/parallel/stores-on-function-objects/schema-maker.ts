@@ -28,7 +28,23 @@ for (let round = 0; round < 4; round++) {
   const second = first.rebuild({ leaf: round + 10 });
   const bare = make({ leaf: -round });
   for (const made of [first, second, bare]) {
-    log.push([typeof made, made.tag, made.pipe(), made.lazy, made.lazy, made.mode, JSON.stringify(made.fields), Object.keys(made).join(), Reflect.ownKeys(made).map(String).join(), Object.getPrototypeOf(made) === Kind, made instanceof Function, made.name, made.length].join(" | "));
+    log.push(
+      [
+        typeof made,
+        made.tag,
+        made.pipe(),
+        made.lazy,
+        made.lazy,
+        made.mode,
+        JSON.stringify(made.fields),
+        Object.keys(made).join(),
+        Reflect.ownKeys(made).map(String).join(),
+        Object.getPrototypeOf(made) === Kind,
+        made instanceof Function,
+        made.name,
+        made.length,
+      ].join(" | "),
+    );
   }
 }
 console.log(log.join("\n"));

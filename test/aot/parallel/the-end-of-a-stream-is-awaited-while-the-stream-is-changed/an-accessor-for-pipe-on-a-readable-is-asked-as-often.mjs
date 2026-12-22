@@ -29,7 +29,13 @@ for (let turn = 0; turn < turns; turn++) {
   let asks = 0;
   const spool = new Readable({ read() {} });
   const pipe = spool.pipe;
-  Object.defineProperty(spool, "pipe", { configurable: true, get() { asks++; return pipe; } });
+  Object.defineProperty(spool, "pipe", {
+    configurable: true,
+    get() {
+      asks++;
+      return pipe;
+    },
+  });
   probe("an accessor lies under pipe", spool);
   await watch("the end of it", spool, () => spool.push(null));
   lines.push("asked " + asks);

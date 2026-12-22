@@ -1,2 +1,4 @@
 export const far = 1;
-await new Promise(release => { globalThis.release = release; });
+await new Promise(release => {
+  globalThis.release = release;
+});

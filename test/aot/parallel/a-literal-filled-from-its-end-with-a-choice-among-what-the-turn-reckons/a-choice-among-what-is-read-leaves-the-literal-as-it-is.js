@@ -1,6 +1,6 @@
 // STATISTIC: ArrayLiteralsAllocatedForLoops = 0
 // STATISTIC: IndexedStoresCompiledAsAppends = 0
-'use strict';
+"use strict";
 function pick(first, names) {
   const kept = [first];
   for (let j = 1; j <= 10; j++) {

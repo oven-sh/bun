@@ -2,11 +2,18 @@ import { test } from "bun:test";
 const hits: unknown[] = [];
 Object.defineProperty(Object.prototype, "Ready", {
   configurable: true,
-  get() { return "above"; },
-  set(value) { hits.push(value); },
+  get() {
+    return "above";
+  },
+  set(value) {
+    hits.push(value);
+  },
 });
 function make() {
-  enum State { Ready, Done }
+  enum State {
+    Ready,
+    Done,
+  }
   return State as any;
 }
 test("the member Ready of an enum meets the setter above", () => {

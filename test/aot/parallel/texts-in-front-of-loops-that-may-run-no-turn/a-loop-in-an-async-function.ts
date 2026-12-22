@@ -8,5 +8,6 @@ async function scan(text: string, turns: number): Promise<number> {
   for (let turn = 0; turn < turns; turn++) sum += text.charCodeAt(turn);
   return sum + (await Promise.resolve(text.length));
 }
-const idle = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
+const idle = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
 console.log(await scan(idle, Number("0")), await scan(read, Number("7")));

@@ -1,8 +1,11 @@
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 class Item {
   flags = 0;
   kind = 0;
-  constructor(flags, kind) { this.flags = flags; this.kind = kind; }
+  constructor(flags, kind) {
+    this.flags = flags;
+    this.kind = kind;
+  }
 }
 function firstBad(items, j, limit, rounds) {
   let work = 0;

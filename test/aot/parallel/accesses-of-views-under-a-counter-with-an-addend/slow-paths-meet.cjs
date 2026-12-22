@@ -34,7 +34,19 @@ function long(p, q) {
 }
 for (let k = 0; k < 64; k++) octets[k] = k * 37;
 for (const f of [unseen, long]) {
-  for (const [p, q] of [[undefined, null], [2 ** 40, 1], [1n, 0], [4, 2], [8, 8], ["1", 0], ["x", 1], [-1, 0], [60, 61], [NaN, 63], [1.5, 2]]) {
+  for (const [p, q] of [
+    [undefined, null],
+    [2 ** 40, 1],
+    [1n, 0],
+    [4, 2],
+    [8, 8],
+    ["1", 0],
+    ["x", 1],
+    [-1, 0],
+    [60, 61],
+    [NaN, 63],
+    [1.5, 2],
+  ]) {
     let o;
     try {
       o = f(p, q);

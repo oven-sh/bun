@@ -1,13 +1,6 @@
 // A list of programs from ../tracked-objects-listed-after-builtin.ts, which describes them.
 import { family } from "../family";
-import {
-  generate,
-  isUnseen,
-  listings,
-  nameOf,
-  roads,
-  subjects,
-} from "../tracked-objects-listed-after-builtin";
+import { generate, isUnseen, listings, nameOf, roads, subjects } from "../tracked-objects-listed-after-builtin";
 
 export default family(
   "tracked objects listed after builtin",

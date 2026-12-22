@@ -1,13 +1,22 @@
 // Two class objects of one class share a structure until something is done to one of them. Whatever moves `prototype` in its storage, changes the structure
 // or clears what is remembered: an instance stands below the prototype of the class object that it was made with.
 "use strict";
-function written(step) { return class Written { constructor(n) { this.size = n + step; } }; }
-const First = written(1), Second = written(2);
+function written(step) {
+  return class Written {
+    constructor(n) {
+      this.size = n + step;
+    }
+  };
+}
+const First = written(1),
+  Second = written(2);
 function look(what) {
-    const first = new First(1), second = new Second(1);
-    const right = Object.getPrototypeOf(first) === First.prototype && Object.getPrototypeOf(second) === Second.prototype;
-    const apart = first instanceof First && !(first instanceof Second) && second instanceof Second && !(second instanceof First);
-    console.log(what, right, apart, first.size, second.size);
+  const first = new First(1),
+    second = new Second(1);
+  const right = Object.getPrototypeOf(first) === First.prototype && Object.getPrototypeOf(second) === Second.prototype;
+  const apart =
+    first instanceof First && !(first instanceof Second) && second instanceof Second && !(second instanceof First);
+  console.log(what, right, apart, first.size, second.size);
 }
 look("as made");
 look("again");
@@ -36,6 +45,11 @@ Object.freeze(Second);
 look("the other is frozen");
 Object.preventExtensions(First);
 look("one takes no more names");
-const third = written(3), fourth = written(4);
-console.log(Object.getPrototypeOf(new third(1)) === third.prototype, Object.getPrototypeOf(new fourth(1)) === fourth.prototype, third.prototype !== fourth.prototype);
+const third = written(3),
+  fourth = written(4);
+console.log(
+  Object.getPrototypeOf(new third(1)) === third.prototype,
+  Object.getPrototypeOf(new fourth(1)) === fourth.prototype,
+  third.prototype !== fourth.prototype,
+);
 look("two more evaluations");

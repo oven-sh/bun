@@ -1,5 +1,12 @@
 const kept: Array<() => number> = [];
-function down(n: number, f: () => number, keep: boolean): number { if (n > 0) { const below = down(n - 1, f, keep); return below + f(); } if (keep) kept.push(f); return 0; }
+function down(n: number, f: () => number, keep: boolean): number {
+  if (n > 0) {
+    const below = down(n - 1, f, keep);
+    return below + f();
+  }
+  if (keep) kept.push(f);
+  return 0;
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
   const answer = down(3, () => ++held, keep);

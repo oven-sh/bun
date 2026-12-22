@@ -1,8 +1,51 @@
 const { fullGC } = require("bun:jsc");
 globalThis.collect = () => void fullGC();
-globalThis.Point = class { constructor(x, y) { this.x = x; this.y = y; this.kind = "point"; } get left() { return this.x; } get sum() { return this.x + this.y; } get type() { return this.kind; } get self() { return this; } set left(v) { this.x = v; } };
-globalThis.Point3 = class extends Point { constructor(x, y, z) { super(x, y); this.z = z; } get depth() { return this.z; } get left() { return super.left + 100; } };
-globalThis.Sparse = class { constructor(x) { if (x > 2) this.late = x; this.a = x; } get later() { return this.late; } get twice() { return this.a * 2; } };
+globalThis.Point = class {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    this.kind = "point";
+  }
+  get left() {
+    return this.x;
+  }
+  get sum() {
+    return this.x + this.y;
+  }
+  get type() {
+    return this.kind;
+  }
+  get self() {
+    return this;
+  }
+  set left(v) {
+    this.x = v;
+  }
+};
+globalThis.Point3 = class extends Point {
+  constructor(x, y, z) {
+    super(x, y);
+    this.z = z;
+  }
+  get depth() {
+    return this.z;
+  }
+  get left() {
+    return super.left + 100;
+  }
+};
+globalThis.Sparse = class {
+  constructor(x) {
+    if (x > 2) this.late = x;
+    this.a = x;
+  }
+  get later() {
+    return this.late;
+  }
+  get twice() {
+    return this.a * 2;
+  }
+};
 const text = `
 const lines = [];
 const show = v => v && typeof v === "object" ? "o" + Object.keys(v) : String(v);

@@ -1,6 +1,18 @@
 // Loops that allocate an array of a given length in each iteration and store it at the counter: lengths of every kind, arrays that are too short or hold other kinds, subclasses, many rows, and sites whose arrays come to hold
 // ints, doubles and other values.
-const show = value => (value === undefined ? "u" : Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + value.length + (value.length ? ":" + [0, 1, value.length >> 1, value.length - 1].map(i => (i in value ? show(value[i]) : "hole")).join() : "") + "]" : String(value));
+const show = value =>
+  value === undefined
+    ? "u"
+    : Object.is(value, -0)
+      ? "-0"
+      : Array.isArray(value)
+        ? "[" +
+          value.length +
+          (value.length
+            ? ":" + [0, 1, value.length >> 1, value.length - 1].map(i => (i in value ? show(value[i]) : "hole")).join()
+            : "") +
+          "]"
+        : String(value);
 function mixin(Base) {
   class Rows extends Base {}
   return Rows;
@@ -56,8 +68,39 @@ function fill(a, f) {
   }
   return a;
 }
-const lengths = [1, 2, 3, 4, 5, 16, 17, 18, 20, 33, 126, 127, 128, 200, 0, -1, 1.5, "3", undefined, null, NaN, 2 ** 32, -0];
-const values = [(i, j) => i + j, (i, j) => i + j + 0.5, (i, j) => "x" + i, (i, j) => ((i + j) % 3 ? i : 0.25), (i, j) => undefined, (i, j) => NaN];
+const lengths = [
+  1,
+  2,
+  3,
+  4,
+  5,
+  16,
+  17,
+  18,
+  20,
+  33,
+  126,
+  127,
+  128,
+  200,
+  0,
+  -1,
+  1.5,
+  "3",
+  undefined,
+  null,
+  NaN,
+  2 ** 32,
+  -0,
+];
+const values = [
+  (i, j) => i + j,
+  (i, j) => i + j + 0.5,
+  (i, j) => "x" + i,
+  (i, j) => ((i + j) % 3 ? i : 0.25),
+  (i, j) => undefined,
+  (i, j) => NaN,
+];
 let text = "";
 let hash = 0;
 function add(f) {
@@ -71,7 +114,20 @@ function add(f) {
 }
 for (const m of [0, 1, 2, 3, 4, 16, 64, 300]) {
   for (const n of lengths) {
-    for (const make of [() => new Table(m, n), () => new Other(m, n), () => new Longer(m, n, 3), () => new Late(m, n, 2), () => made(m, n), () => grown(m, n), () => put([1, 2, 3], 0, m, n), () => put([0.5], 0, m, n), () => put(new Array(40), 1, m, n), () => put([{}, {}, {}], 2, m, n), () => put(Object.freeze([{}, {}]), 0, m, n), () => put({}, 0, m, n)]) {
+    for (const make of [
+      () => new Table(m, n),
+      () => new Other(m, n),
+      () => new Longer(m, n, 3),
+      () => new Late(m, n, 2),
+      () => made(m, n),
+      () => grown(m, n),
+      () => put([1, 2, 3], 0, m, n),
+      () => put([0.5], 0, m, n),
+      () => put(new Array(40), 1, m, n),
+      () => put([{}, {}, {}], 2, m, n),
+      () => put(Object.freeze([{}, {}]), 0, m, n),
+      () => put({}, 0, m, n),
+    ]) {
       add(make);
       if (m < 64) for (const value of values) add(() => fill(make(), value));
     }
@@ -86,4 +142,7 @@ for (let k = 0; k < 400; k++) {
 let sum = 0;
 for (const table of kept) for (const row of table) for (const element of row) sum += element;
 console.log(sum, kept.map(table => table.rows * table.columns).join());
-console.log(made(20000, 3).length, made(20000, 3).every(row => row.length === 3 && !(0 in row)));
+console.log(
+  made(20000, 3).length,
+  made(20000, 3).every(row => row.length === 3 && !(0 in row)),
+);

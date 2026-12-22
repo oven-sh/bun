@@ -3,7 +3,7 @@ enum Mode {
   Off,
 }
 function plain(value: any) {
-  return typeof value === "object"? "object" : value;
+  return typeof value === "object" ? "object" : value;
 }
 function add(total: any, value: any) {
   return plain + plain(value);
@@ -14,8 +14,7 @@ function show(value: any): string {
 interface Holder {
   mode: Mode;
 }
-class Global {
-}
+class Global {}
 function read0(holder: Holder, count: number): any {
   let total: any = 0;
   const get0 = (): Mode => holder.mode;
@@ -25,26 +24,27 @@ function read0(holder: Holder, count: number): any {
 }
 async function read2(holder: Holder, count: number): Promise<any> {
   let total: any = 0;
-    for (let inner = 0; inner < 3; inner++) {
-      try {
-      } catch (error) {
-        total = add(total, (error as any).name);
-      }
+  for (let inner = 0; inner < 3; inner++) {
+    try {
+    } catch (error) {
+      total = add(total, (error as any).name);
     }
+  }
 }
-const holders: any[] = [() => (Global), () => (Object.assign(Global, { mode: Mode.Off })), () => (Object.assign(Global, { mode: Mode.Off }))];
+const holders: any[] = [
+  () => Global,
+  () => Object.assign(Global, { mode: Mode.Off }),
+  () => Object.assign(Global, { mode: Mode.Off }),
+];
 for (const make of holders) {
   let holder: any;
   try {
     holder = make();
-  } catch (error) {
-  }
+  } catch (error) {}
   try {
     console.log(show(read0(holder, 4)));
-  } catch (error) {
-  }
+  } catch (error) {}
   try {
     console.log(show(await read2(holder, 3)));
-  } catch (error) {
-  }
+  } catch (error) {}
 }

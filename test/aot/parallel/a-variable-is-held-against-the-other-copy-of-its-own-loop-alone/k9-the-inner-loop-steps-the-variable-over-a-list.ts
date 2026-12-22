@@ -5,7 +5,10 @@ function run(rows: number, cells: number[], mark: any): number {
   for (let r = 0; r < rows; r++) {
     ticks++;
     latest = r;
-    for (const cell of cells) { latest++; if (cell === 3) latest = mark; }
+    for (const cell of cells) {
+      latest++;
+      if (cell === 3) latest = mark;
+    }
   }
   return rows;
 }

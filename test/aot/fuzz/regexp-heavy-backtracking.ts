@@ -4,7 +4,16 @@
 // and a line that says something else ends with it.
 import type { Random } from "./random";
 
-type Case = { pieces: string[]; flags: string; head: string; unit: string; count: number; tail: string; use: string; right: string };
+type Case = {
+  pieces: string[];
+  flags: string;
+  head: string;
+  unit: string;
+  count: number;
+  tail: string;
+  use: string;
+  right: string;
+};
 
 // A group over x, and the length at which `<group>c` on a subject of only x takes a hundred million steps.
 const doubling: [string, number][] = [
@@ -70,7 +79,18 @@ const uses: Record<string, string> = {
 // The first alternative wants a c, which no subject has, so the last one takes the whole run of the letter. split() also
 // answers with what each group has captured.
 const rightOf = (use: string, pattern: string, count: number, tail: string) =>
-  String({ exec: count, test: true, match: count, matchAll: 1, replace: 2 + tail.length, replaceAll: 2 + tail.length, search: 0, split: 2 + pattern.split(/\((?!\?)|\(\?<(?![=!])/).length - 1 }[use]);
+  String(
+    {
+      exec: count,
+      test: true,
+      match: count,
+      matchAll: 1,
+      replace: 2 + tail.length,
+      replaceAll: 2 + tail.length,
+      search: 0,
+      split: 2 + pattern.split(/\((?!\?)|\(\?<(?![=!])/).length - 1,
+    }[use],
+  );
 
 /** Why the two runs may print these two texts: wherever they differ, plain Bun's line says that it is wrong, and the executable is right. */
 export function meant(plain: string, compiled: string): string | undefined {
@@ -96,17 +116,41 @@ export function generate(random: Random): string {
     const use = random.pick(Object.keys(uses));
     if (random.chance(0.15)) {
       const [pattern, head, unit, tail, limit] = random.pick(squares);
-      cases.push({ pieces: cut(pattern), flags: random.pick(["", "", "s", "u"]), head, unit, count: limit + random.pick([-4000, -1000, -2, -1, 0, 1]), tail, use: "test", right: "true" });
+      cases.push({
+        pieces: cut(pattern),
+        flags: random.pick(["", "", "s", "u"]),
+        head,
+        unit,
+        count: limit + random.pick([-4000, -1000, -2, -1, 0, 1]),
+        tail,
+        use: "test",
+        right: "true",
+      });
       continue;
     }
     const [group, limit] = random.pick(doubling);
     const [before, after, neededFlag] = random.pick(around);
     const isWide = random.chance(0.3);
     // A final 16-bit character is one more position for the group to stop before.
-    const length = Math.max(1, limit - (isWide ? 1 : 0) + random.pick([-3, -2, -1, -1, -1, 0, 0, 1]) * (limit > 50 ? 3 : limit > 30 ? 2 : 1));
+    const length = Math.max(
+      1,
+      limit - (isWide ? 1 : 0) + random.pick([-3, -2, -1, -1, -1, 0, 0, 1]) * (limit > 50 ? 3 : limit > 30 ? 2 : 1),
+    );
     const letter = random.pick(["a", "a", "b", "z"]);
-    const text = (before + group + "c" + after + "|x+").replaceAll("COUNT", String(length)).replaceAll("LESS", String(length - 1)).replaceAll("x", letter);
-    cases.push({ pieces: cut(text), flags: neededFlag || random.pick(["", "", "", "i", "m", "s", "d", "y", "u", "v"]), head: "", unit: letter, count: length, tail: isWide ? "中" : "", use, right: rightOf(use, text, length, isWide ? "中" : "") });
+    const text = (before + group + "c" + after + "|x+")
+      .replaceAll("COUNT", String(length))
+      .replaceAll("LESS", String(length - 1))
+      .replaceAll("x", letter);
+    cases.push({
+      pieces: cut(text),
+      flags: neededFlag || random.pick(["", "", "", "i", "m", "s", "d", "y", "u", "v"]),
+      head: "",
+      unit: letter,
+      count: length,
+      tail: isWide ? "中" : "",
+      use,
+      right: rightOf(use, text, length, isWide ? "中" : ""),
+    });
   }
   return `// ${cases.map(one => one.use).join(" ")}
 type Case = { pieces: string[]; flags: string; head: string; unit: string; count: number; tail: string; use: string; right: string };

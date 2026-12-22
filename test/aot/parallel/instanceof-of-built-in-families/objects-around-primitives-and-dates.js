@@ -1,26 +1,111 @@
 const report = value => console.log(typeof value === "string" ? value : String(value));
 // Generated: classes that share a prototype object, a kind of cell or a row of classes, each asked about the values of all.
-const show = (value) => value === true ? "1" : value === false ? "0" : String(value);
-function attempt(act) { try { return act(); } catch (error) { return "T"; } }
-function maybe(name, make, values) { try { values.push([name, make()]); } catch (error) { values.push([name + ", which cannot be made: " + error.name, undefined]); } }
+const show = value => (value === true ? "1" : value === false ? "0" : String(value));
+function attempt(act) {
+  try {
+    return act();
+  } catch (error) {
+    return "T";
+  }
+}
+function maybe(name, make, values) {
+  try {
+    values.push([name, make()]);
+  } catch (error) {
+    values.push([name + ", which cannot be made: " + error.name, undefined]);
+  }
+}
 
-function isNumber(x) { return x instanceof Number; }
-function countNumber(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof Number) count++; } return count; }
-function isString(x) { return x instanceof String; }
-function countString(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof String) count++; } return count; }
-function isBoolean(x) { return x instanceof Boolean; }
-function countBoolean(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof Boolean) count++; } return count; }
-function isDate(x) { return x instanceof Date; }
-function countDate(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof Date) count++; } return count; }
-function isRegExp(x) { return x instanceof RegExp; }
-function countRegExp(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof RegExp) count++; } return count; }
-function isSymbol(x) { return x instanceof Symbol; }
-function countSymbol(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof Symbol) count++; } return count; }
-function isBigInt(x) { return x instanceof BigInt; }
-function countBigInt(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof BigInt) count++; } return count; }
-function isObject(x) { return x instanceof Object; }
-function countObject(x) { let count = 0; for (let turn = 0; turn < 3; turn++) { if (x instanceof Object) count++; } return count; }
-const tests = [["Number", isNumber, countNumber], ["String", isString, countString], ["Boolean", isBoolean, countBoolean], ["Date", isDate, countDate], ["RegExp", isRegExp, countRegExp], ["Symbol", isSymbol, countSymbol], ["BigInt", isBigInt, countBigInt], ["Object", isObject, countObject]];
+function isNumber(x) {
+  return x instanceof Number;
+}
+function countNumber(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof Number) count++;
+  }
+  return count;
+}
+function isString(x) {
+  return x instanceof String;
+}
+function countString(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof String) count++;
+  }
+  return count;
+}
+function isBoolean(x) {
+  return x instanceof Boolean;
+}
+function countBoolean(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof Boolean) count++;
+  }
+  return count;
+}
+function isDate(x) {
+  return x instanceof Date;
+}
+function countDate(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof Date) count++;
+  }
+  return count;
+}
+function isRegExp(x) {
+  return x instanceof RegExp;
+}
+function countRegExp(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof RegExp) count++;
+  }
+  return count;
+}
+function isSymbol(x) {
+  return x instanceof Symbol;
+}
+function countSymbol(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof Symbol) count++;
+  }
+  return count;
+}
+function isBigInt(x) {
+  return x instanceof BigInt;
+}
+function countBigInt(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof BigInt) count++;
+  }
+  return count;
+}
+function isObject(x) {
+  return x instanceof Object;
+}
+function countObject(x) {
+  let count = 0;
+  for (let turn = 0; turn < 3; turn++) {
+    if (x instanceof Object) count++;
+  }
+  return count;
+}
+const tests = [
+  ["Number", isNumber, countNumber],
+  ["String", isString, countString],
+  ["Boolean", isBoolean, countBoolean],
+  ["Date", isDate, countDate],
+  ["RegExp", isRegExp, countRegExp],
+  ["Symbol", isSymbol, countSymbol],
+  ["BigInt", isBigInt, countBigInt],
+  ["Object", isObject, countObject],
+];
 const values = [];
 maybe("created below Number.prototype", () => Object.create(Number.prototype), values);
 maybe("Number.prototype", () => Number.prototype, values);
@@ -82,44 +167,140 @@ maybe("new Object without its prototype", () => Object.setPrototypeOf(new Object
 maybe("new Object below Number.prototype", () => Object.setPrototypeOf(new Object(), Number.prototype), values);
 maybe("a proxy of new Object", () => new Proxy(new Object(), {}), values);
 maybe("Object made for Number as new.target", () => Reflect.construct(Object, [], Number), values);
-maybe("1", () => (1), values);
-maybe(`"a"`, () => ("a"), values);
-maybe("true", () => (true), values);
-maybe("1n", () => (1n), values);
-maybe("Symbol.iterator", () => (Symbol.iterator), values);
-maybe("Object(1)", () => (Object(1)), values);
-maybe(`Object("a")`, () => (Object("a")), values);
-maybe("Object(true)", () => (Object(true)), values);
-maybe("Object(1n)", () => (Object(1n)), values);
-maybe("Object(Symbol.iterator)", () => (Object(Symbol.iterator)), values);
-maybe("/a/", () => (/a/), values);
-maybe("Number(1)", () => (Number(1)), values);
-maybe(`String("a")`, () => (String("a")), values);
-maybe("Date()", () => (Date()), values);
-maybe(`RegExp("a")`, () => (RegExp("a")), values);
-maybe("RegExp(/a/)", () => (RegExp(/a/)), values);
-maybe("new RegExp(/a/)", () => (new RegExp(/a/)), values);
-maybe("Number.prototype", () => (Number.prototype), values);
-maybe("String.prototype", () => (String.prototype), values);
-maybe("Boolean.prototype", () => (Boolean.prototype), values);
-maybe("Date.prototype", () => (Date.prototype), values);
-maybe("RegExp.prototype", () => (RegExp.prototype), values);
-maybe("Symbol.prototype", () => (Symbol.prototype), values);
-maybe("BigInt.prototype", () => (BigInt.prototype), values);
-maybe("null", () => (null), values);
-maybe("undefined", () => (undefined), values);
+maybe("1", () => 1, values);
+maybe(`"a"`, () => "a", values);
+maybe("true", () => true, values);
+maybe("1n", () => 1n, values);
+maybe("Symbol.iterator", () => Symbol.iterator, values);
+maybe("Object(1)", () => Object(1), values);
+maybe(`Object("a")`, () => Object("a"), values);
+maybe("Object(true)", () => Object(true), values);
+maybe("Object(1n)", () => Object(1n), values);
+maybe("Object(Symbol.iterator)", () => Object(Symbol.iterator), values);
+maybe("/a/", () => /a/, values);
+maybe("Number(1)", () => Number(1), values);
+maybe(`String("a")`, () => String("a"), values);
+maybe("Date()", () => Date(), values);
+maybe(`RegExp("a")`, () => RegExp("a"), values);
+maybe("RegExp(/a/)", () => RegExp(/a/), values);
+maybe("new RegExp(/a/)", () => new RegExp(/a/), values);
+maybe("Number.prototype", () => Number.prototype, values);
+maybe("String.prototype", () => String.prototype, values);
+maybe("Boolean.prototype", () => Boolean.prototype, values);
+maybe("Date.prototype", () => Date.prototype, values);
+maybe("RegExp.prototype", () => RegExp.prototype, values);
+maybe("Symbol.prototype", () => Symbol.prototype, values);
+maybe("BigInt.prototype", () => BigInt.prototype, values);
+maybe("null", () => null, values);
+maybe("undefined", () => undefined, values);
 for (const [name, value] of values) {
   let answers = "";
   for (const [, is, count] of tests) answers += show(attempt(() => is(value))) + show(attempt(() => count(value)));
   report(answers + " " + name);
 }
 const ordinary = Function.prototype[Symbol.hasInstance];
-report("Number: " + (Number[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(Number, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(Number, value))) + show(attempt(() => Number[Symbol.hasInstance](value)))).join(""));
-report("String: " + (String[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(String, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(String, value))) + show(attempt(() => String[Symbol.hasInstance](value)))).join(""));
-report("Boolean: " + (Boolean[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(Boolean, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(Boolean, value))) + show(attempt(() => Boolean[Symbol.hasInstance](value)))).join(""));
-report("Date: " + (Date[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(Date, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(Date, value))) + show(attempt(() => Date[Symbol.hasInstance](value)))).join(""));
-report("RegExp: " + (RegExp[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(RegExp, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(RegExp, value))) + show(attempt(() => RegExp[Symbol.hasInstance](value)))).join(""));
-report("Symbol: " + (Symbol[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(Symbol, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(Symbol, value))) + show(attempt(() => Symbol[Symbol.hasInstance](value)))).join(""));
-report("BigInt: " + (BigInt[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(BigInt, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(BigInt, value))) + show(attempt(() => BigInt[Symbol.hasInstance](value)))).join(""));
-report("Object: " + (Object[Symbol.hasInstance] === ordinary) + " " + Object.hasOwn(Object, Symbol.hasInstance) + " " + values.map(([, value]) => show(attempt(() => ordinary.call(Object, value))) + show(attempt(() => Object[Symbol.hasInstance](value)))).join(""));
+report(
+  "Number: " +
+    (Number[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(Number, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(Number, value))) + show(attempt(() => Number[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
+report(
+  "String: " +
+    (String[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(String, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(String, value))) + show(attempt(() => String[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
+report(
+  "Boolean: " +
+    (Boolean[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(Boolean, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(Boolean, value))) + show(attempt(() => Boolean[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
+report(
+  "Date: " +
+    (Date[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(Date, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(Date, value))) + show(attempt(() => Date[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
+report(
+  "RegExp: " +
+    (RegExp[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(RegExp, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(RegExp, value))) + show(attempt(() => RegExp[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
+report(
+  "Symbol: " +
+    (Symbol[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(Symbol, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(Symbol, value))) + show(attempt(() => Symbol[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
+report(
+  "BigInt: " +
+    (BigInt[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(BigInt, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(BigInt, value))) + show(attempt(() => BigInt[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
+report(
+  "Object: " +
+    (Object[Symbol.hasInstance] === ordinary) +
+    " " +
+    Object.hasOwn(Object, Symbol.hasInstance) +
+    " " +
+    values
+      .map(
+        ([, value]) =>
+          show(attempt(() => ordinary.call(Object, value))) + show(attempt(() => Object[Symbol.hasInstance](value))),
+      )
+      .join(""),
+);
 process.exit(0);

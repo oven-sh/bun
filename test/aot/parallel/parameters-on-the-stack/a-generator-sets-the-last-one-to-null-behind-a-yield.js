@@ -24,5 +24,6 @@ function* late(a, b, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v11) {
   return (got + v7 + v8 + v9 + fold(v11)) | 0;
 }
 let hash = 0;
-for (let i = 0; i < 21; i++) hash = (Math.imul(hash, 31) + drained(late(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i }), 99)) | 0;
+for (let i = 0; i < 21; i++)
+  hash = (Math.imul(hash, 31) + drained(late(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i }), 99)) | 0;
 console.log("behind two yields", hash >>> 0);

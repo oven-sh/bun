@@ -11,7 +11,15 @@ function fill(holder, count) {
   return list.length + seen;
 }
 let asked = 0;
-const other = new Proxy({}, { has() { if (++asked === 3) throw new Error("left"); return false; } });
+const other = new Proxy(
+  {},
+  {
+    has() {
+      if (++asked === 3) throw new Error("left");
+      return false;
+    },
+  },
+);
 try {
   console.log(fill(other, turns));
 } catch (error) {

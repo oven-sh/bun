@@ -28,7 +28,9 @@ function makeSections(count: number): Section[] {
   return Array.from({ length: count }, (_, index) => ({
     id: `section-${index}`,
     title: sentence(4 + next(4)).slice(0, -1),
-    paragraphs: Array.from({ length: 3 + next(3) }, () => Array.from({ length: 4 + next(4) }, () => sentence(9 + next(14)))),
+    paragraphs: Array.from({ length: 3 + next(3) }, () =>
+      Array.from({ length: 4 + next(4) }, () => sentence(9 + next(14))),
+    ),
     quote: next(3) === 0 ? sentence(18) : null,
     points: next(2) === 0 ? Array.from({ length: 3 + next(3) }, () => sentence(6 + next(5))) : [],
   }));

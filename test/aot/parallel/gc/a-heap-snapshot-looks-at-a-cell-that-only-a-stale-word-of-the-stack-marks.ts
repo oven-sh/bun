@@ -37,13 +37,29 @@ function stillWhole(made: Kit) {
 }
 // Deep equality.
 const compared = kit("d");
-say("deep", isDeepStrictEqual(compared, compared), isDeepStrictEqual(kit("d"), kit("d")), Bun.deepEquals(compared, compared), Bun.deepEquals(kit("d"), kit("d")));
-say("deep with nothing", isDeepStrictEqual(without("d", null), without("d", undefined)), Bun.deepEquals(without("d", null), without("d", null), true));
+say(
+  "deep",
+  isDeepStrictEqual(compared, compared),
+  isDeepStrictEqual(kit("d"), kit("d")),
+  Bun.deepEquals(compared, compared),
+  Bun.deepEquals(kit("d"), kit("d")),
+);
+say(
+  "deep with nothing",
+  isDeepStrictEqual(without("d", null), without("d", undefined)),
+  Bun.deepEquals(without("d", null), without("d", null), true),
+);
 const comparedWithCopy = kit("e");
-say("deep with copy", isDeepStrictEqual(comparedWithCopy, { ...comparedWithCopy }), Bun.deepEquals(comparedWithCopy, { ...comparedWithCopy }, true), stillWhole(comparedWithCopy));
+say(
+  "deep with copy",
+  isDeepStrictEqual(comparedWithCopy, { ...comparedWithCopy }),
+  Bun.deepEquals(comparedWithCopy, { ...comparedWithCopy }, true),
+  stillWhole(comparedWithCopy),
+);
 // The collector and the heap snapshots.
 const collected: Kit[] = [];
-for (let i = 0; i < 200; i++) collected.push(i % 3 === 0 ? kit("k" + i) : without("k" + i, i % 3 === 1 ? null : undefined));
+for (let i = 0; i < 200; i++)
+  collected.push(i % 3 === 0 ? kit("k" + i) : without("k" + i, i % 3 === 1 ? null : undefined));
 Bun.gc(true);
 say("snapshots", typeof Bun.generateHeapSnapshot(), typeof Bun.generateHeapSnapshot("v8"));
 Bun.gc(true);

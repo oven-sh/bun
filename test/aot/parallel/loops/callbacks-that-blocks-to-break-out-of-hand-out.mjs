@@ -119,9 +119,10 @@ function makers(count) {
   }
   do {
     for (let id = 0; id < count; id++) {
-      if (id === 1) Part.prototype.say = function () {
-        return "part " + this.id;
-      };
+      if (id === 1)
+        Part.prototype.say = function () {
+          return "part " + this.id;
+        };
       all.push(new Part(id));
     }
   } while (0);

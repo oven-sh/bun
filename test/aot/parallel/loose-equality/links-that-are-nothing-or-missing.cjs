@@ -46,7 +46,8 @@ function sizes(root) {
 function alike(one, two) {
   let same = 0;
   for (; one != null && two != null; one = one.above, two = two.above) {
-    same = same * 2 + (one == two) + 2 * (one.near == two.far) + 4 * (one.mark == two.mark) + 8 * (one.mark == two.near);
+    same =
+      same * 2 + (one == two) + 2 * (one.near == two.far) + 4 * (one.mark == two.mark) + 8 * (one.mark == two.near);
     same %= 1000003;
   }
   return same + ":" + (one == two) + ":" + (one === two);
@@ -68,7 +69,15 @@ const odd = new Branch(1, null);
 for (const mark of [0, "", false, NaN, [], "undefined", null, undefined, 0n, Symbol.iterator]) {
   odd.mark = mark;
   const other = new Branch(1, undefined);
-  console.log(typeof mark, odd.mark == other.mark, odd.mark == odd.near, odd.mark != odd.above, odd.near == other.above, other.above == odd.above, odd.mark == odd.mark);
+  console.log(
+    typeof mark,
+    odd.mark == other.mark,
+    odd.mark == odd.near,
+    odd.mark != odd.above,
+    odd.near == other.above,
+    other.above == odd.above,
+    odd.mark == odd.mark,
+  );
 }
 odd.mark = { valueOf: () => 7, toString: () => "odd" };
 console.log(odd.mark == 7, odd.mark == null, odd.mark == odd, odd == odd.mark, odd.mark == "odd");

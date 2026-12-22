@@ -6,7 +6,9 @@ try {
 } catch {
   // a machine without room for it says what is expected
 }
-const short = new Uint8Array(8), last = 4294967295, name = String(last);
+const short = new Uint8Array(8),
+  last = 4294967295,
+  name = String(last);
 const read = (view, key) => view[key];
 let absent = 0;
 for (let round = 0; round < 40; round++) {
@@ -18,7 +20,17 @@ for (let round = 0; round < 40; round++) {
   short[4294967295] = 5;
 }
 if (longest) longest[4294967295] = 7;
-const said = longest ? [longest[4294967295], read(longest, last), 4294967295 in longest, name in longest, longest.at(-1), longest[4294967294], longest[4294967296]] : [7, 7, true, true, 7, 0, undefined];
+const said = longest
+  ? [
+      longest[4294967295],
+      read(longest, last),
+      4294967295 in longest,
+      name in longest,
+      longest.at(-1),
+      longest[4294967294],
+      longest[4294967296],
+    ]
+  : [7, 7, true, true, 7, 0, undefined];
 console.log(absent, ...said);
 console.log(short[4294967295], read(short, last), 4294967295 in short);
 const table = { 4294967295: "a", 4294967294: "b" };

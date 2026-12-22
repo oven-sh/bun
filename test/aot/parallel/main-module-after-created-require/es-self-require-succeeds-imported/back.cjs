@@ -1,2 +1,4 @@
-try { require("./piece.mjs"); } catch {}
+try {
+  require("./piece.mjs");
+} catch {}
 exports.back = 1;

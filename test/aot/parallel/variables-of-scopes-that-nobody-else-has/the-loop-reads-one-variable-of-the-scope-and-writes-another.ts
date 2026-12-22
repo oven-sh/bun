@@ -1,32 +1,41 @@
-interface Row { id: number; name: string; }
+interface Row {
+  id: number;
+  name: string;
+}
 
-function each<T>(list: T[], f: (x: T) => void): void { for (let i = 0; i < list.length; i++) f(list[i]); }
+function each<T>(list: T[], f: (x: T) => void): void {
+  for (let i = 0; i < list.length; i++) f(list[i]);
+}
 
 function above(rows: Row[], least: number): number {
-    let limit = least;
-    if (least < 0) limit = 0;
-    let label = "from " + limit;
-    if (least > 8) label = "high";
-    let count = 0;
-    let sum = 0;
-    each(rows, row => {
-        if (row.id > limit) {
-            count += 1;
-            sum += row.id + label.length;
-        }
-    });
-    limit += 1;
-    return count * 10000 + sum * 10 + limit + label.length;
+  let limit = least;
+  if (least < 0) limit = 0;
+  let label = "from " + limit;
+  if (least > 8) label = "high";
+  let count = 0;
+  let sum = 0;
+  each(rows, row => {
+    if (row.id > limit) {
+      count += 1;
+      sum += row.id + label.length;
+    }
+  });
+  limit += 1;
+  return count * 10000 + sum * 10 + limit + label.length;
 }
 
 function aboveTwice(rows: Row[], others: Row[], least: number): number {
-    let limit = least;
-    if (least < 0) limit = 0;
-    let count = 0;
-    each(rows, row => { if (row.id > limit) count += 1; });
-    limit = count;
-    each(others, row => { if (row.id > limit) count += 2; });
-    return count * 100 + limit;
+  let limit = least;
+  if (least < 0) limit = 0;
+  let count = 0;
+  each(rows, row => {
+    if (row.id > limit) count += 1;
+  });
+  limit = count;
+  each(others, row => {
+    if (row.id > limit) count += 2;
+  });
+  return count * 100 + limit;
 }
 
 const world: any = { above, aboveTwice };
@@ -38,7 +47,18 @@ const alike: any = { length: 3, 0: { id: 5, name: "a" }, 1: { id: 7, name: "bcd"
 
 let printed = 0;
 for (let turn = 0; turn < 40; turn++)
-    printed += (globalThis as any).world.above(turn % 4 === 3 ? alike : rows, turn % 11 - 2);
+  printed += (globalThis as any).world.above(turn % 4 === 3 ? alike : rows, (turn % 11) - 2);
 console.log(printed);
-console.log(world.above(rows, 4), world.above(alike, 6), world.above([], 3), world.above(rows, -3), world.above(rows, 9));
-console.log(world.aboveTwice(rows, alike, 1), world.aboveTwice(alike, rows, 2), world.aboveTwice(alike, alike, -1), world.aboveTwice(rows, rows, 4));
+console.log(
+  world.above(rows, 4),
+  world.above(alike, 6),
+  world.above([], 3),
+  world.above(rows, -3),
+  world.above(rows, 9),
+);
+console.log(
+  world.aboveTwice(rows, alike, 1),
+  world.aboveTwice(alike, rows, 2),
+  world.aboveTwice(alike, alike, -1),
+  world.aboveTwice(rows, rows, 4),
+);

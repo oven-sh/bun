@@ -1,8 +1,15 @@
 const kept = [];
-function take(called) { if (arguments.length > 2 && arguments[2]) kept.push(arguments[1]); return called(); }
+function take(called) {
+  if (arguments.length > 2 && arguments[2]) kept.push(arguments[1]);
+  return called();
+}
 function maker(start, keep) {
   let count = start;
-  const answer = take(() => 1, () => ++count, keep);
+  const answer = take(
+    () => 1,
+    () => ++count,
+    keep,
+  );
   return answer + count;
 }
 

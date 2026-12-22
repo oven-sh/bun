@@ -39,7 +39,7 @@ const values = {
 const same = (a, b, isKey) => (isKey ? a === b || (a !== a && b !== b) : Object.is(a, b));
 let failures = 0;
 const check = (name, holds) => {
-  if (!holds) failures++, console.log("WRONG", name);
+  if (!holds) (failures++, console.log("WRONG", name));
 };
 const checkNumber = (name, number) => {
   if (number !== number) check(name + " has the bits of NaN", bitsOf(number) === "7ff8000000000000");
@@ -60,7 +60,10 @@ const checkMap = (name, pairs) => {
     checkNumber(name + " value " + i, entries[i][1]);
   }
   clone.set("only in the clone", 1).delete(expected[0][0]);
-  check(name + " is as it was", map.size === expected.length && map.has(expected[0][0]) && !map.has("only in the clone"));
+  check(
+    name + " is as it was",
+    map.size === expected.length && map.has(expected[0][0]) && !map.has("only in the clone"),
+  );
 };
 const checkSet = (name, members) => {
   const set = new Set(members());
@@ -88,15 +91,26 @@ const names = Object.keys(values);
 for (const name of names) {
   const make = values[name];
   checkMap("Map of " + name, () => [[make(), make()]]);
-  checkMap("Map to " + name, () => [["key", make()], [1, 2]]);
-  checkMap("Map from " + name, () => [[1, 2], [make(), "value"]]);
+  checkMap("Map to " + name, () => [
+    ["key", make()],
+    [1, 2],
+  ]);
+  checkMap("Map from " + name, () => [
+    [1, 2],
+    [make(), "value"],
+  ]);
   checkSet("Set of " + name, () => [make()]);
   checkSet("Set with " + name, () => ["first", make(), 3]);
   checkObject(name, make);
 }
 checkMap("Map of all", () => names.map(name => [values[name](), values[name]()]));
 checkSet("Set of all", () => names.map(name => values[name]()));
-const nested = structuredClone(new Map([["inner", new Map([[NaN, negativeNaNs[0]]])], ["set", new Set([negativeNaNs[0], join(long, "!")])]]));
+const nested = structuredClone(
+  new Map([
+    ["inner", new Map([[NaN, negativeNaNs[0]]])],
+    ["set", new Set([negativeNaNs[0], join(long, "!")])],
+  ]),
+);
 check("nested Map", nested.get("inner").has(NaN) && bitsOf(nested.get("inner").get(NaN)) === "7ff8000000000000");
 check("nested Set", nested.get("set").has(NaN) && nested.get("set").has(long + "!"));
 console.log("failures", failures);

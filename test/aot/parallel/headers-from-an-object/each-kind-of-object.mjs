@@ -71,7 +71,11 @@ const kinds = {
   "other primitives": () => ({ "x-a": null, "x-b": undefined, "x-c": true, "x-d": 12n }),
   "symbol value": () => ({ "x-a": "1", "x-b": Symbol("s") }),
   objects: () => ({ "x-a": noting("a", "1"), "x-b": "2", "x-c": noting("c", "3") }),
-  "object before bad name": () => ({ "x-a": noting("a", "1"), "bad name": noting("bad", "2"), "x-c": noting("c", "3") }),
+  "object before bad name": () => ({
+    "x-a": noting("a", "1"),
+    "bad name": noting("bad", "2"),
+    "x-c": noting("c", "3"),
+  }),
   "bad value before object": () => ({ "x-a": "Ā", "x-b": noting("b", "1") }),
   "toString adds one": () => {
     const init = { "x-a": { toString: () => ((init["x-late"] = "l"), "1") }, "x-b": "2" };
@@ -123,14 +127,39 @@ const kinds = {
   frozen: () => Object.freeze({ "x-a": "1", "x-b": "2" }),
   "spread over": () => ({ "x-a": "1", ...{ "X-A": "2", "x-b": "3" } }),
   many: () => Object.fromEntries(Array.from({ length: 40 }, (_, i) => ["x-" + i, "v" + i])),
-  seventeen: () => ({ a: "1", b: "2", c: "3", d: "4", e: "5", f: "6", g: "7", h: "8", i: "9", j: "10", k: "11", l: "12", m: "13", n: "14", o: "15", p: "16", q: "17" }),
+  seventeen: () => ({
+    a: "1",
+    b: "2",
+    c: "3",
+    d: "4",
+    e: "5",
+    f: "6",
+    g: "7",
+    h: "8",
+    i: "9",
+    j: "10",
+    k: "11",
+    l: "12",
+    m: "13",
+    n: "14",
+    o: "15",
+    p: "16",
+    q: "17",
+  }),
   "class instance": () => new Plain("1"),
   "class with an iterator": () => new WithIterator(),
   "null prototype": () => ({ __proto__: null, "x-a": "1" }),
   "prototype with a header": () => ({ __proto__: { "x-inherited": "1" }, "x-a": "2" }),
   "prototype with an iterator": () => ({ __proto__: new WithIterator(), "x-a": "2" }),
   "prototype replaced": () => Object.setPrototypeOf({ "x-a": "2" }, new WithIterator()),
-  proxy: () => new Proxy({ "x-a": "1" }, { ownKeys: target => (notes.push("ownKeys"), Reflect.ownKeys(target)), get: (target, key) => (notes.push("get " + String(key)), target[key]) }),
+  proxy: () =>
+    new Proxy(
+      { "x-a": "1" },
+      {
+        ownKeys: target => (notes.push("ownKeys"), Reflect.ownKeys(target)),
+        get: (target, key) => (notes.push("get " + String(key)), target[key]),
+      },
+    ),
 };
 
 for (const [road, make] of Object.entries(roads)) {

@@ -24,6 +24,11 @@ for (let i = 0; i < 3; i++) {
 }
 const nested = loadNested();
 for (let i = 0; i < found.length; i += 2) {
-  console.log(JSON.stringify(found[i]), found[i] === nested, found[i + 1]().exports === found[i], found[i + 1]().exports === nested);
+  console.log(
+    JSON.stringify(found[i]),
+    found[i] === nested,
+    found[i + 1]().exports === found[i],
+    found[i + 1]().exports === nested,
+  );
 }
 setTimeout(() => console.log(nested.later, found[0].later, nestedRuns), 1);

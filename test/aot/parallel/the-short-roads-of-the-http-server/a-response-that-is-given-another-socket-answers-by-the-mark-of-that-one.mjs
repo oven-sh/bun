@@ -15,7 +15,7 @@ server.listen(0, "127.0.0.1", () => {
   const asks = ["/first", "/second", "/third"];
   const ask = () => client.write(`GET ${asks.shift()} HTTP/1.1\r\nHost: a\r\n\r\n`);
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     if (!String(bytes).endsWith("ok")) return;
     if (asks.length) return void ask();
     client.destroy();

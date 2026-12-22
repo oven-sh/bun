@@ -29,7 +29,9 @@ function makeAbovePrivateField() {
   class Derived extends Base {
     [Symbol.asyncIterator]() {}
     derived() {}
-    isMarked() { return #mark in this; }
+    isMarked() {
+      return #mark in this;
+    }
     #mark = 1;
   }
   return Object.create(new Derived());
@@ -42,7 +44,9 @@ function makeWithPrivateMethod() {
   }
   class Derived extends Base {
     #hidden() {}
-    static isDerived(value) { return #hidden in value; }
+    static isDerived(value) {
+      return #hidden in value;
+    }
   }
   return Object.create(new Derived());
 }

@@ -8,6 +8,14 @@ function fill(text: string, first: number): number {
   return list.length;
 }
 export const loops: Record<string, (n: number) => number> = {
-  "seventeen values": n => { let s = 0; for (let i = 0, end = n | 0; i < end; i++) s = (s + fill(sixteen!, i)) | 0; return s + kept.length; },
-  "nine values": n => { let s = 0; for (let i = 0, end = n | 0; i < end; i++) s = (s + fill(eight!, i)) | 0; return s + kept.length; },
+  "seventeen values": n => {
+    let s = 0;
+    for (let i = 0, end = n | 0; i < end; i++) s = (s + fill(sixteen!, i)) | 0;
+    return s + kept.length;
+  },
+  "nine values": n => {
+    let s = 0;
+    for (let i = 0, end = n | 0; i < end; i++) s = (s + fill(eight!, i)) | 0;
+    return s + kept.length;
+  },
 };

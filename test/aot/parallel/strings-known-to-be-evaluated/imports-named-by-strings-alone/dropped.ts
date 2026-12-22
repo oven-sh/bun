@@ -1,1 +1,2 @@
-console.log("dropped"); export const unused = 7;
+console.log("dropped");
+export const unused = 7;

@@ -1,4 +1,8 @@
-function made(n: number): string { let s = ""; for (let i = 0; i < n; i++) s += String.fromCharCode(97 + (i * 7) % 11); return s; }
+function made(n: number): string {
+  let s = "";
+  for (let i = 0; i < n; i++) s += String.fromCharCode(97 + ((i * 7) % 11));
+  return s;
+}
 function pieces(text: string, width: number): string {
   const out: string[] = [];
   for (let i = 0; ; i++) {

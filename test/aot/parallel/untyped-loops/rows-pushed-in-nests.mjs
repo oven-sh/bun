@@ -4,7 +4,8 @@ function distance(a, b) {
   for (let j = 0; j <= b.length; j++) prev[j] = j;
   for (let i = 0; i < a.length; i++) {
     const cur = [i + 1];
-    for (let j = 0; j < b.length; j++) cur.push(Math.min(prev[j + 1] + 1, cur[j] + 1, prev[j] + (a[i] === b[j] ? 0 : 1)));
+    for (let j = 0; j < b.length; j++)
+      cur.push(Math.min(prev[j + 1] + 1, cur[j] + 1, prev[j] + (a[i] === b[j] ? 0 : 1)));
     prev = cur;
   }
   return prev[b.length];
@@ -65,8 +66,13 @@ function changed(l, at, value) {
 globalThis["rows" + process.pid] = [distance, pushed, triangle, averages, wide, changed];
 const texts = JSON.parse('["kitten sitting", "sitting kitten", "", "a", "éaĀ"]');
 for (const a of texts) for (const b of texts) console.log(distance(a, b), pushed(a, b));
-console.log(distance([1, 2, 3], [1, 3]), distance(new Uint8Array([1, 2]), "12"), distance("ab", { length: "2", 0: "a" }));
-for (const n of [1, 2, 5, 12]) console.log(triangle(n, 1), triangle(n, 2.5), triangle(n, "3"), triangle(n, { valueOf: () => 4 }));
+console.log(
+  distance([1, 2, 3], [1, 3]),
+  distance(new Uint8Array([1, 2]), "12"),
+  distance("ab", { length: "2", 0: "a" }),
+);
+for (const n of [1, 2, 5, 12])
+  console.log(triangle(n, 1), triangle(n, 2.5), triangle(n, "3"), triangle(n, { valueOf: () => 4 }));
 for (const l of [[1, 2, 3], [1.5, 2, 4], [], ["1", "2", "3"], [1, , 3], [1n, 2], Object.freeze([4, 6, 8])]) {
   try {
     console.log(averages(l, 3), averages(l, "5"));
@@ -74,5 +80,7 @@ for (const l of [[1, 2, 3], [1.5, 2, 4], [], ["1", "2", "3"], [1, , 3], [1n, 2],
     console.log(error.constructor.name);
   }
 }
-for (const k of [0, 2147483645, -2147483648, 0.5, "s", undefined]) console.log(wide([1, 2], k), wide([2147483647, 1], k));
-for (const value of [1, -0, 0.5, NaN, "t", undefined, null, { toString: () => "o" }, 2147483648]) console.log(changed([1, 2, 3, 4], 1, value), changed([0.5, , "u"], 0, value));
+for (const k of [0, 2147483645, -2147483648, 0.5, "s", undefined])
+  console.log(wide([1, 2], k), wide([2147483647, 1], k));
+for (const value of [1, -0, 0.5, NaN, "t", undefined, null, { toString: () => "o" }, 2147483648])
+  console.log(changed([1, 2, 3, 4], 1, value), changed([0.5, , "u"], 0, value));

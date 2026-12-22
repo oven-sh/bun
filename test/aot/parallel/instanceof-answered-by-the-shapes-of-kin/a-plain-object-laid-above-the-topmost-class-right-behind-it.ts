@@ -1,8 +1,15 @@
 // A plain object is laid between the topmost animal's prototype and Object.prototype right behind the class; later IT is laid below Marked's prototype: every animal is Marked from then on.
 // STATISTIC: InstanceOfMissesDecidedByHierarchy = 2
-class Marked { mark = 1; }
+class Marked {
+  mark = 1;
+}
 class Stamped extends Marked {}
-class Animal { n: number; constructor(n: number) { this.n = n; } }
+class Animal {
+  n: number;
+  constructor(n: number) {
+    this.n = n;
+  }
+}
 const middle: object = {};
 Object.setPrototypeOf(Animal.prototype, middle);
 class Cat extends Animal {}
@@ -11,7 +18,9 @@ type Thing = Marked | Stamped | Animal | Cat | Dog;
 const sizes: number[] = JSON.parse("[1,2,3,4]");
 const things: Thing[] = sizes.map((n, i) => (i % 2 ? new Cat(n) : new Dog(n)));
 things.push(new Stamped(), new Marked());
-function holder(): { list: Thing[] } { return JSON.parse("[0]")[0] === 0 ? { list: things } : { list: [] }; }
+function holder(): { list: Thing[] } {
+  return JSON.parse("[0]")[0] === 0 ? { list: things } : { list: [] };
+}
 function marked(list: Thing[]): number {
   let count = 0;
   for (let i = 0; i < list.length; i++) {

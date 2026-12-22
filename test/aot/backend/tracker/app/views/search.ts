@@ -18,7 +18,14 @@ function hitItem(hit: SearchHit, terms: string[]): string {
   )}, ${formatCount(hit.commentCount, "comment")}</div></li>`;
 }
 
-export function searchView(text: string, terms: string[], hits: SearchHit[], total: number, page: number, perPage: number): string {
+export function searchView(
+  text: string,
+  terms: string[],
+  hits: SearchHit[],
+  total: number,
+  page: number,
+  perPage: number,
+): string {
   if (text === "") return `<h1>Search</h1>\n<p>Type some words into the box above.</p>`;
   return `<h1>${formatCount(total, "issue")} for “${escape(text)}”</h1>
 ${hits.length === 0 ? `<p class="empty">Nothing here.</p>` : `<ul class="hits">\n${hits.map(hit => hitItem(hit, terms)).join("\n")}\n</ul>`}

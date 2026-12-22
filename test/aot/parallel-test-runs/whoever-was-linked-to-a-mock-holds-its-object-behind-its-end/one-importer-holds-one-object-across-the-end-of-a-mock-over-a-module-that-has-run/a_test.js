@@ -8,5 +8,11 @@ test("t", async () => {
   console.log("SAID while", two.seen(), under === two.held());
   vi.doUnmock("./dep.mjs");
   const behind = two.held();
-  console.log("SAID behind", two.seen(), under === behind, behind === two.held(), new Set([under, behind, two.kept]).size);
+  console.log(
+    "SAID behind",
+    two.seen(),
+    under === behind,
+    behind === two.held(),
+    new Set([under, behind, two.kept]).size,
+  );
 });

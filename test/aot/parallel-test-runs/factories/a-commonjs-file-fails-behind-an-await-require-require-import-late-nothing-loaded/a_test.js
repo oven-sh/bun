@@ -11,7 +11,10 @@ const ask = async (how, read) => {
   console.log(step, how, got);
 };
 test("one", async () => {
-  vi.doMock("./dep.cjs", async () => { await 0; throw new Error("boom " + ++globalThis.booms); });
+  vi.doMock("./dep.cjs", async () => {
+    await 0;
+    throw new Error("boom " + ++globalThis.booms);
+  });
   step = "1 mocked";
   await ask("require", () => import.meta.require("./dep.cjs").flag);
   await ask("require", () => import.meta.require("./dep.cjs").flag);

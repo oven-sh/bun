@@ -25,7 +25,10 @@ first.end("done");
 
 const counts = { Cipheriv: "as written", [Cipheriv.name]: "by name" };
 console.log(counts[Cipheriv.name], Object.keys(counts).length, Object.getOwnPropertyDescriptor(Cipheriv, "name"));
-console.log(Reflect.ownKeys(Cipheriv), new Cipheriv("aes-128-cbc", Buffer.alloc(16), Buffer.alloc(16)).constructor.name);
+console.log(
+  Reflect.ownKeys(Cipheriv),
+  new Cipheriv("aes-128-cbc", Buffer.alloc(16), Buffer.alloc(16)).constructor.name,
+);
 try {
   Cipheriv("no such cipher", Buffer.alloc(16), Buffer.alloc(16));
 } catch (error) {

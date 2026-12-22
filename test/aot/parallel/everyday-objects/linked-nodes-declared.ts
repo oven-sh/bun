@@ -15,7 +15,7 @@ class Link {
 function sum(values: number[]): string {
   let total = 0;
   let last: Link | null = null;
-  for (let at = Link.of(...values); at !== null; ) {
+  for (let at = Link.of(...values); at !== null;) {
     total += at.value;
     const next: Link | null = at.next;
     at.next = last;

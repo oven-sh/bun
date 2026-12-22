@@ -25,8 +25,7 @@ function fillBelow(list, low, high) {
   }
 }
 const points = [];
-for (let i = 0; i < 6; i++)
-  points.push(new Point(i));
+for (let i = 0; i < 6; i++) points.push(new Point(i));
 fillByAnotherCount(points, 4);
 fillUntilItIsLate(points);
 fillBelow(points, 2, 5);

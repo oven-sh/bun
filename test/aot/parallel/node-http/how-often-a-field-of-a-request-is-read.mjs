@@ -24,7 +24,12 @@ const server = http.createServer((request, response) => {
 });
 await new Promise(resolve => server.listen(0, resolve));
 const send = async method =>
-  (await fetch("http://127.0.0.1:" + server.address().port + "/", method === "GET" ? {} : { method, body: "a made-up body" })).text();
+  (
+    await fetch(
+      "http://127.0.0.1:" + server.address().port + "/",
+      method === "GET" ? {} : { method, body: "a made-up body" },
+    )
+  ).text();
 for (way in ways) {
   for (const method of ["POST", "GET"]) {
     for (let turn = 0; turn < 20; turn++) await send(method);
@@ -47,7 +52,9 @@ for (way in ways) {
       };
       const said = await send(method);
       await new Promise(resolve => setTimeout(resolve, 5));
-      console.log(`${way}, ${method}, ${name}: ${said} . read ${reads} . stored ${stores} . behind it ${await send(method)}`);
+      console.log(
+        `${way}, ${method}, ${name}: ${said} . read ${reads} . stored ${stores} . behind it ${await send(method)}`,
+      );
     }
   }
 }

@@ -38,7 +38,19 @@ export const generators: [name: string, extension: "ts" | "js", options?: Option
   ["unescaped-constructor-functions", "js", once],
   ["control-flow", "ts"],
   ["host-deep-equality", "ts"],
-  ["external-data-into-classes", "ts", { seeds: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112] }],
+  [
+    "external-data-into-classes",
+    "ts",
+    {
+      seeds: [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+        58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+        86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110,
+        111, 112,
+      ],
+    },
+  ],
   ["element-reads-and-stores", "ts"],
   ["class-families", "ts"],
   ["for-in-loops", "ts"],
@@ -93,21 +105,89 @@ export const generators: [name: string, extension: "ts" | "js", options?: Option
   ["tail-calls", "ts"],
   ["tail-calls-permuting-arguments", "ts"],
   ["async-context", "ts"],
-  ["typed-objects-through-builtins", "ts", { seeds: [5, 42, 79, 116, 153, 190, 227, 264, 301, 338, 375, 412, 449, 486, 523, 560, 597, 634, 671, 708, 745, 782, 819] }],
+  [
+    "typed-objects-through-builtins",
+    "ts",
+    {
+      seeds: [
+        5, 42, 79, 116, 153, 190, 227, 264, 301, 338, 375, 412, 449, 486, 523, 560, 597, 634, 671, 708, 745, 782, 819,
+      ],
+    },
+  ],
   ["infinite-types", "ts"],
   ["unions-of-look-alike-classes", "ts"],
   ["unions-of-string-literals", "ts"],
-  ["field-type-boundary-values", "ts", { seeds: [3, 74, 145, 216, 287, 358, 429, 500, 571, 642, 713, 784, 855, 926, 997, 1068, 1139, 1210, 1281, 1352, 1423, 1494, 1565] }],
-  ["well-typed-values", "ts", { seeds: [16, 244, 261, 266, 282, 347, 678, 1009, 1325, 1620, 1946, 2277, 2475, 2631, 2632, 2688, 2765, 2926, 4855, 5186, 5513] }],
+  [
+    "field-type-boundary-values",
+    "ts",
+    {
+      seeds: [
+        3, 74, 145, 216, 287, 358, 429, 500, 571, 642, 713, 784, 855, 926, 997, 1068, 1139, 1210, 1281, 1352, 1423,
+        1494, 1565,
+      ],
+    },
+  ],
+  [
+    "well-typed-values",
+    "ts",
+    {
+      seeds: [
+        16, 244, 261, 266, 282, 347, 678, 1009, 1325, 1620, 1946, 2277, 2475, 2631, 2632, 2688, 2765, 2926, 4855, 5186,
+        5513,
+      ],
+    },
+  ],
   ["statement-exits", "js", as("js")],
   ["statement-exits", "ts", as("ts")],
-  ["well-typed-value-constructions", "ts", { seeds: [5, 72, 139, 206, 273, 340, 407, 474, 541, 608, 675, 742, 809, 876, 943, 1010, 1077, 1144, 1211, 1278, 1345, 1412, 1479, 1546, 1613] }],
-  ["well-typed-generic-values", "ts", { seeds: [46, 51, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47, 48, 49, 50, 52, 53, 54] }],
-  ["well-typed-unusual-values", "ts", { seeds: [25, 8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99] }],
+  [
+    "well-typed-value-constructions",
+    "ts",
+    {
+      seeds: [
+        5, 72, 139, 206, 273, 340, 407, 474, 541, 608, 675, 742, 809, 876, 943, 1010, 1077, 1144, 1211, 1278, 1345,
+        1412, 1479, 1546, 1613,
+      ],
+    },
+  ],
+  [
+    "well-typed-generic-values",
+    "ts",
+    {
+      seeds: [
+        46, 51, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+        28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 47, 48, 49, 50, 52, 53, 54,
+      ],
+    },
+  ],
+  [
+    "well-typed-unusual-values",
+    "ts",
+    {
+      seeds: [
+        25, 8, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 27, 28, 29,
+        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+        58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85,
+        86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+      ],
+    },
+  ],
   ["function-own-stores", "ts", once],
   ["typed-fields-widened-then-compared", "ts", once],
   ["throw-and-catch-pairs", "ts"],
-  ["js-mutates-typed-objects", "ts", { seeds: [0, 2, 3, 4, 10, 23, 24, 25, 26, 27, 28, 33, 46, 48, 49, 50, 54, 56, 63, 69, 71, 72, 73, 77, 79, 86, 91, 92, 93, 99, 114, 115, 116, 122, 137, 138, 139, 145, 161, 168, 183, 184, 185, 191, 206, 207, 208, 214, 230, 253, 276, 299, 322, 341, 342, 343, 345, 349, 364, 365, 366, 368, 372, 391, 414, 437, 456, 457, 458, 460, 464, 478, 479, 480, 481, 482, 483, 487, 502, 503, 504, 506, 508, 510, 517, 525, 526, 527, 529, 531, 533, 540, 545, 546, 547, 552, 553, 568, 569, 570, 575, 576, 591, 592, 593, 598, 599, 621, 622, 637, 638, 639, 644, 645, 660, 661, 662, 667, 668] }],
+  [
+    "js-mutates-typed-objects",
+    "ts",
+    {
+      seeds: [
+        0, 2, 3, 4, 10, 23, 24, 25, 26, 27, 28, 33, 46, 48, 49, 50, 54, 56, 63, 69, 71, 72, 73, 77, 79, 86, 91, 92, 93,
+        99, 114, 115, 116, 122, 137, 138, 139, 145, 161, 168, 183, 184, 185, 191, 206, 207, 208, 214, 230, 253, 276,
+        299, 322, 341, 342, 343, 345, 349, 364, 365, 366, 368, 372, 391, 414, 437, 456, 457, 458, 460, 464, 478, 479,
+        480, 481, 482, 483, 487, 502, 503, 504, 506, 508, 510, 517, 525, 526, 527, 529, 531, 533, 540, 545, 546, 547,
+        552, 553, 568, 569, 570, 575, 576, 591, 592, 593, 598, 599, 621, 622, 637, 638, 639, 644, 645, 660, 661, 662,
+        667, 668,
+      ],
+    },
+  ],
   ["undefined-sentinel-among-numbers", "ts"],
   ["host-visible-values", "ts"],
   ["this-in-native-callbacks", "js"],
@@ -124,14 +204,28 @@ export const generators: [name: string, extension: "ts" | "js", options?: Option
 
 export const python = Bun.which("python3");
 
-export function program(name: string, extension: string, options: Options, seed: number): { file: string; text: string; files?: Record<string, string> } {
+export function program(
+  name: string,
+  extension: string,
+  options: Options,
+  seed: number,
+): { file: string; text: string; files?: Record<string, string> } {
   const words = options.words?.(seed) ?? [seed];
-  const { exitCode, stdout, stderr } = spawnSync({ cmd: [python!, "-B", join(import.meta.dir, "python", `${name}.py`), ...words.map(String)], env: { ...process.env, PYTHONUTF8: "1" }, stderr: "pipe", timeout: 60_000 });
-  if (exitCode !== 0) throw new Error(`${name}.py ${words.join(" ")}: ${exitCode === null ? "it did not end in a minute" : stderr}`);
+  const { exitCode, stdout, stderr } = spawnSync({
+    cmd: [python!, "-B", join(import.meta.dir, "python", `${name}.py`), ...words.map(String)],
+    env: { ...process.env, PYTHONUTF8: "1" },
+    stderr: "pipe",
+    timeout: 60_000,
+  });
+  if (exitCode !== 0)
+    throw new Error(`${name}.py ${words.join(" ")}: ${exitCode === null ? "it did not end in a minute" : stderr}`);
   const [text, ...others] = stdout.toString().replaceAll("\r\n", "\n").split("\n//// ");
-  const files = Object.fromEntries(others.map(other => [other.slice(0, other.indexOf("\n")), other.slice(other.indexOf("\n") + 1) + "\n"]));
+  const files = Object.fromEntries(
+    others.map(other => [other.slice(0, other.indexOf("\n")), other.slice(other.indexOf("\n") + 1) + "\n"]),
+  );
   return { file: `main.${extension}`, text: others.length ? text + "\n" : text, files };
 }
 
 /** Two generators with the same name differ in their output language. */
-export const headingOf = (name: string, extension: string) => (generators.filter(other => other[0] === name).length > 1 ? `${name} in ${extension}` : name);
+export const headingOf = (name: string, extension: string) =>
+  generators.filter(other => other[0] === name).length > 1 ? `${name} in ${extension}` : name;

@@ -3,35 +3,27 @@
 
 export function collectionOfArrays() {
   // Returns an array containing 3+ arrays - this triggers the crash
-  return [
-    { a: [] },
-    { b: [] },
-    { c: [] }
-  ];
+  return [{ a: [] }, { b: [] }, { c: [] }];
 }
 
 export function collectionOfObjects() {
   // Returns an array containing 3+ objects - this also triggers the crash
-  return [
-    { a: {} },
-    { b: {} },
-    { c: {} }
-  ];
+  return [{ a: {} }, { b: {} }, { c: {} }];
 }
 
 export function deeplyNested() {
   // Complex nested structure with multiple arrays and objects
   const base = {
-    type: 'root',
+    type: "root",
     children: [
-      { type: 'child1', data: { arrays: [[], [], []] } },
-      { type: 'child2', data: { objects: [{}, {}, {}] } },
-      { type: 'child3', nested: { deep: { values: [1, 2, 3] } } }
+      { type: "child1", data: { arrays: [[], [], []] } },
+      { type: "child2", data: { objects: [{}, {}, {}] } },
+      { type: "child3", nested: { deep: { values: [1, 2, 3] } } },
     ],
     meta: Array.from({ length: 5 }, (_, i) => ({
       id: i,
-      value: { empty: {} }
-    }))
+      value: { empty: {} },
+    })),
   };
 
   // Return multiple copies using JSON parse/stringify pattern (from issue #11730)
@@ -45,17 +37,18 @@ export function largeArrayWithSpreading() {
     name: `item_${i}`,
     data: {
       arrays: [[], [], []],
-      objects: [{}, {}, {}]
-    }
+      objects: [{}, {}, {}],
+    },
   }));
 
-  const arr = () => baseArray.map(x => ({
-    ...x,
-    extra: {
-      arrays: [{ a: [] }, { b: [] }, { c: [] }],
-      objects: [{ x: {} }, { y: {} }, { z: {} }]
-    }
-  }));
+  const arr = () =>
+    baseArray.map(x => ({
+      ...x,
+      extra: {
+        arrays: [{ a: [] }, { b: [] }, { c: [] }],
+        objects: [{ x: {} }, { y: {} }, { z: {} }],
+      },
+    }));
 
   // Spreading multiple times
   return [...arr(), ...arr(), ...arr()];

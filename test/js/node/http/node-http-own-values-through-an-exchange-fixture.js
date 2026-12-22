@@ -86,7 +86,16 @@ server.on("connection", socket => {
 server.listen(0, "127.0.0.1", () => {
   const port = server.address().port;
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
-  const exchanges = [["/end"], ["/header"], ["/removed"], ["/head"], ["/length"], ["/write"], ["/late"], ["/post", "POST"]];
+  const exchanges = [
+    ["/end"],
+    ["/header"],
+    ["/removed"],
+    ["/head"],
+    ["/length"],
+    ["/write"],
+    ["/late"],
+    ["/post", "POST"],
+  ];
   const next = () => {
     const exchange = exchanges.shift();
     if (exchange === undefined) {

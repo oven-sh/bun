@@ -2,14 +2,29 @@
 // COUNT: operation:operationAOTSetConstructPrototype <= 4000
 "use strict";
 function Plain(n) {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
-  this.a = n; this.b = n + 1; this.c = "c" + (n & 3); this.d = n / 2 + work;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  this.a = n;
+  this.b = n + 1;
+  this.c = "c" + (n & 3);
+  this.d = n / 2 + work;
 }
-Plain.prototype.kind = function () { return 1; };
-function plain(n) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0; return new Plain(n + work); }
-const other = { kind() { return 2; } };
+Plain.prototype.kind = function () {
+  return 1;
+};
+function plain(n) {
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  return new Plain(n + work);
+}
+const other = {
+  kind() {
+    return 2;
+  },
+};
 const later = other;
-let sum = 0, wrong = 0;
+let sum = 0,
+  wrong = 0;
 for (let turn = 0; turn < 3; turn++) sum += plain(turn).kind();
 Plain.prototype = later;
 for (let turn = 0; turn < 200000; turn++) {

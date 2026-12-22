@@ -36,7 +36,8 @@ const lists = [
 const seen = new Map();
 const lines = [];
 function tell(label, object) {
-  const said = Reflect.ownKeys(object).map(String).join() + " | " + Object.keys(object).join() + " | " + JSON.stringify(object);
+  const said =
+    Reflect.ownKeys(object).map(String).join() + " | " + Object.keys(object).join() + " | " + JSON.stringify(object);
   let inLoop = "";
   for (const key in object) inLoop += key + ",";
   const whole = said.replace(/\d+(?=[,}])/g, "n") + " | " + inLoop;

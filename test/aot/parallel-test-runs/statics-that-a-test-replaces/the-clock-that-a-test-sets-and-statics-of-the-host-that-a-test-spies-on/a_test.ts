@@ -11,7 +11,8 @@ test("the clock that a test sets", () => {
   roads.tell("the real one:", () => app.clocks(1).split(",")[0]!.length);
 });
 test("a spy on Date.now and on Math.random", () => {
-  const now = spyOn(Date, "now").mockReturnValue(5), random = spyOn(Math, "random").mockReturnValue(2);
+  const now = spyOn(Date, "now").mockReturnValue(5),
+    random = spyOn(Math, "random").mockReturnValue(2);
   roads.tell("mocked:", () => [app.clocks(1).split(",")[0], app.draws(2)]);
   expect(now).toHaveBeenCalledTimes(1);
   expect(random).toHaveBeenCalledTimes(2);
@@ -29,7 +30,8 @@ test("a spy on console.log", () => {
 });
 test("a spy on process.cwd and performance.now", () => {
   roads.tell("as built:", () => [app.folders(1).slice(0, 6), app.ticks(1)]);
-  const cwd = spyOn(process, "cwd").mockReturnValue("/x"), now = spyOn(performance, "now").mockReturnValue(-1);
+  const cwd = spyOn(process, "cwd").mockReturnValue("/x"),
+    now = spyOn(performance, "now").mockReturnValue(-1);
   roads.tell("mocked:", () => [app.folders(2), app.ticks(1)]);
   console.log(cwd.mock.calls.length, now.mock.calls.length);
   cwd.mockRestore();
@@ -37,7 +39,9 @@ test("a spy on process.cwd and performance.now", () => {
   roads.tell("restored:", () => [app.folders(1).slice(0, 6), app.ticks(1)]);
 });
 test("globals of the host that a test stores over", () => {
-  const fetchBefore = roads.everything.fetch, cloneBefore = roads.everything.structuredClone, laterBefore = roads.everything.setTimeout;
+  const fetchBefore = roads.everything.fetch,
+    cloneBefore = roads.everything.structuredClone,
+    laterBefore = roads.everything.setTimeout;
   roads.everything.fetch = mock((url: string) => "got " + url);
   roads.everything.structuredClone = (row: object) => ({ copied: Object.keys(row).length });
   roads.everything.setTimeout = () => "no timer";

@@ -3,9 +3,12 @@ var values = require("./values");
 var attempt = require("./show").attempt;
 var show = require("./show").show;
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 var operands = { has: "c", glued: ["e"], contains: "c" };
 
@@ -23,8 +26,19 @@ function table(round) {
 var lengths = 0;
 for (var i = 0; i < 2000; i++) {
   var honest = values.honest();
-  lengths += lists.last(honest).length + lists.part(honest).length + lists.glued(honest, ["e"]).length + lists.size(honest) + lists.spread(honest).length + lists.joined(honest).length;
-  lengths += lists.has(honest, "c") + lists.contains(honest, "q") + lists.fromTheEnd(honest).length + lists.stored(honest).length + lists.shortened(honest);
+  lengths +=
+    lists.last(honest).length +
+    lists.part(honest).length +
+    lists.glued(honest, ["e"]).length +
+    lists.size(honest) +
+    lists.spread(honest).length +
+    lists.joined(honest).length;
+  lengths +=
+    lists.has(honest, "c") +
+    lists.contains(honest, "q") +
+    lists.fromTheEnd(honest).length +
+    lists.stored(honest).length +
+    lists.shortened(honest);
 }
 console.log("lengths", lengths);
 attempt("seen last(text)", function () {

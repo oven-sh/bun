@@ -12,8 +12,13 @@ function deed(): State {
 function swapped(): State {
   return { b: 4, a: 3 };
 }
-console.log(Object.keys(widen({ a: 1, b: 2 }, 0)).join(), Object.keys(widen(deed(), 0)).join(), Object.keys(widen(swapped(), 0)).join());
+console.log(
+  Object.keys(widen({ a: 1, b: 2 }, 0)).join(),
+  Object.keys(widen(deed(), 0)).join(),
+  Object.keys(widen(swapped(), 0)).join(),
+);
 let last = "";
-for (let i = 0; i < 300; i++) last = JSON.stringify(widen(i % 3 === 0 ? deed() : i % 3 === 1 ? swapped() : { a: i, b: i }, i));
+for (let i = 0; i < 300; i++)
+  last = JSON.stringify(widen(i % 3 === 0 ? deed() : i % 3 === 1 ? swapped() : { a: i, b: i }, i));
 console.log(last);
 console.log(JSON.stringify(widen(swapped(), 9)));

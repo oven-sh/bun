@@ -15,7 +15,8 @@ function drain(walk: Walk, weights: number[]): number {
 }
 const plain = [1, 2, 3];
 const strange: number[] = JSON.parse("[1.5,2,3]");
-let a = 0, b = 0;
+let a = 0,
+  b = 0;
 for (let round = 0; round < 300; round++) {
   a = drain(walkOf(3), plain);
   if (round % 50 === 49) b = drain(walkOf(3), strange);

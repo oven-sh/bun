@@ -2,9 +2,10 @@ import { test } from "bun:test";
 import { createRequire } from "node:module";
 const load = createRequire(import.meta.url);
 test("t", async () => {
-const started = Promise.withResolvers(), gate = Promise.withResolvers();
-globalThis.started = started.resolve;
-globalThis.gate = gate.promise;
+  const started = Promise.withResolvers(),
+    gate = Promise.withResolvers();
+  globalThis.started = started.resolve;
+  globalThis.gate = gate.promise;
   const evaluating = import("./slow.js");
   await started.promise;
   const cache = load[["ca", "che"].join("")];

@@ -52,12 +52,26 @@ case "\${1:-}" in run|test) command=$1; shift; exec "${bun}" "$command" ${insert
     chmodSync(wrapper, 0o755);
     const sharded = shards ? [`--shard=${shard}`, `--max-shards=${shards}`] : [];
     spawnSync({
-      cmd: ["node", "scripts/runner.node.ts", "--quiet", `--exec-path=${wrapper}`, "--retries=0", `--results-json=${results}`, ...sharded, ...filters],
+      cmd: [
+        "node",
+        "scripts/runner.node.ts",
+        "--quiet",
+        `--exec-path=${wrapper}`,
+        "--retries=0",
+        `--results-json=${results}`,
+        ...sharded,
+        ...filters,
+      ],
       cwd: repository,
       stdio: ["ignore", "inherit", "inherit"],
     });
   }
-  return new Map((JSON.parse(readFileSync(results, "utf8")) as Result[]).map(result => [result.testPath.replaceAll("\\", "/"), result]));
+  return new Map(
+    (JSON.parse(readFileSync(results, "utf8")) as Result[]).map(result => [
+      result.testPath.replaceAll("\\", "/"),
+      result,
+    ]),
+  );
 }
 
 const plain = run("plain", "");
@@ -95,13 +109,19 @@ for (const [path, result] of plain) {
   else lost.push(other ?? { testPath: path, ok: false, status: "not run" });
 }
 
-for (const [folder, { passPlain, passBoth }] of [...folders].sort()) console.log(`${String(passBoth).padStart(5)} of ${String(passPlain).padStart(5)}  ${folder}`);
+for (const [folder, { passPlain, passBoth }] of [...folders].sort())
+  console.log(`${String(passBoth).padStart(5)} of ${String(passPlain).padStart(5)}  ${folder}`);
 const total = [...folders.values()].reduce((sum, { passPlain }) => sum + passPlain, 0);
-console.log(`${total - lost.length} of the ${total} files that pass as they are pass with ${flag}; ${plain.size} files were run. The results: ${out}`);
+console.log(
+  `${total - lost.length} of the ${total} files that pass as they are pass with ${flag}; ${plain.size} files were run. The results: ${out}`,
+);
 const unknown = lost.filter(result => !known.has(result.testPath.replaceAll("\\", "/")));
 for (const result of lost) {
   const end = (result.stdoutPreview ?? "").trimEnd().split("\n").slice(-6).join("\n    ");
-  console.log(`\n${unknown.includes(result) ? "NEW" : "known"}: ${result.testPath}: ${result.error ?? result.status}\n    ${end}`);
+  console.log(
+    `\n${unknown.includes(result) ? "NEW" : "known"}: ${result.testPath}: ${result.error ?? result.status}\n    ${end}`,
+  );
 }
-for (const path of known) if (flagged.get(path)?.ok) console.log(`\nno longer fails, take it out of whole-suite.known.txt: ${path}`);
+for (const path of known)
+  if (flagged.get(path)?.ok) console.log(`\nno longer fails, take it out of whole-suite.known.txt: ${path}`);
 process.exit(unknown.length ? 1 : 0);

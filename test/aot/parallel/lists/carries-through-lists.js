@@ -1,5 +1,16 @@
 // Loops that add whole numbers to the elements of an array: its storage stays that of int32s where the elements do.
-const show = v => (typeof v === "number" ? (Object.is(v, -0) ? "-0" : String(v)) : typeof v === "string" ? JSON.stringify(v) : typeof v === "bigint" ? v + "n" : typeof v === "object" ? "object" : String(v));
+const show = v =>
+  typeof v === "number"
+    ? Object.is(v, -0)
+      ? "-0"
+      : String(v)
+    : typeof v === "string"
+      ? JSON.stringify(v)
+      : typeof v === "bigint"
+        ? v + "n"
+        : typeof v === "object"
+          ? "object"
+          : String(v);
 const list = a => {
   let s = a.length + ":";
   for (let i = 0; i < Math.min(a.length, 10); i++) s += (i in a ? show(a[i]) : "_") + ",";
@@ -65,7 +76,11 @@ const make = {
   getter: () => {
     const a = [1, 300000000, 3, 4, 5, 6, 7, 8];
     let held = 400000000;
-    Object.defineProperty(a, 2, { get: () => (log.push("get"), held), set: v => void (log.push("set"), (held = v)), configurable: true });
+    Object.defineProperty(a, 2, {
+      get: () => (log.push("get"), held),
+      set: v => void (log.push("set"), (held = v)),
+      configurable: true,
+    });
     return a;
   },
   nan: () => [NaN, 300000000, -0, 4, Infinity, 6, 7, 8],

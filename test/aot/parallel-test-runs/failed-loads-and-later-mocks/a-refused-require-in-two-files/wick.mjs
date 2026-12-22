@@ -1,2 +1,2 @@
-globalThis.ran = (globalThis.ran ?? '') + 'w';
+globalThis.ran = (globalThis.ran ?? "") + "w";
 export const width = "real";

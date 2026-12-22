@@ -1,6 +1,7 @@
 // What the turns laid out have summed and counted is what the handler finds when something throws behind the loop.
 function add(n) {
-  let total = 0, i = 0;
+  let total = 0,
+    i = 0;
   try {
     for (i = 0; i < n; i++) total = (total + i * 3) | 0;
     if (total > 100) throw new Error("large");

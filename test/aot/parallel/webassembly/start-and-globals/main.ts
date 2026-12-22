@@ -29,6 +29,16 @@ const e = new WebAssembly.Instance(await moduleAt(path), { env: { base: 41, coun
 console.log("start", e.started(), e.fromImport(), counter.value);
 console.log("bump", e.bump(1), counter.value, ((counter.value = 100), e.bump(-1)));
 console.log("big", e.big.value, e.addToBig(2n), e.big.value, e.ratio.value, e.scaled(9));
-console.log("divmod", String(e.divmod(17, 5)), e.sumOfDivmod(17, 5), outcomeOf(() => e.divmod(1, 0)), outcomeOf(() => e.divmod(-2147483648, -1)));
+console.log(
+  "divmod",
+  String(e.divmod(17, 5)),
+  e.sumOfDivmod(17, 5),
+  outcomeOf(() => e.divmod(1, 0)),
+  outcomeOf(() => e.divmod(-2147483648, -1)),
+);
 console.log("fib", e.fib(0), e.fib(1), e.fib(20));
-console.log("forever", outcomeOf(() => e.forever(1)), e.fib(10));
+console.log(
+  "forever",
+  outcomeOf(() => e.forever(1)),
+  e.fib(10),
+);

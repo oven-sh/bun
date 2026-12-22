@@ -7,7 +7,13 @@ function ask(...operands) {
     return [error.name, error.code, error.message].join(" | ");
   }
 }
-console.log(ask("a/b.txt", "a/*.txt"), ask("a/b.txt", "a/*.txt"), ask("a/b.md", "a/*.txt"), path.win32.matchesGlob("a\\b.txt", "a/*.txt"));
-for (const odd of [5, undefined, null, {}, Symbol("made"), new String("a/b.txt"), () => {}]) console.log(ask(odd, "a/*.txt"));
+console.log(
+  ask("a/b.txt", "a/*.txt"),
+  ask("a/b.txt", "a/*.txt"),
+  ask("a/b.md", "a/*.txt"),
+  path.win32.matchesGlob("a\\b.txt", "a/*.txt"),
+);
+for (const odd of [5, undefined, null, {}, Symbol("made"), new String("a/b.txt"), () => {}])
+  console.log(ask(odd, "a/*.txt"));
 for (const odd of [5, undefined, null, {}, Symbol("made"), new String("a/*.txt")]) console.log(ask("a/b.txt", odd));
 console.log(ask(5, 5), path.matchesGlob.name, path.matchesGlob.length, path.posix.matchesGlob === path.matchesGlob);

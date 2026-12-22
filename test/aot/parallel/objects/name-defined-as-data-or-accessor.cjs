@@ -5,7 +5,12 @@ function ticket(row, wait) {
   const made = { wait, row };
   Object.defineProperty(made, "stamp", { value: "row " + row, writable: true });
   if (!(wait < 0)) Object.defineProperty(made, "price", { value: null });
-  else Object.defineProperty(made, "price", { get() { return row - wait; } });
+  else
+    Object.defineProperty(made, "price", {
+      get() {
+        return row - wait;
+      },
+    });
   return Object.seal(made);
 }
 let sum = 0;
@@ -17,8 +22,25 @@ const tickets = [ticket(3, 0), ticket(4, -2)];
 for (const made of tickets) {
   const { get, writable, enumerable, configurable } = Object.getOwnPropertyDescriptor(made, "price");
   let stored = "stored";
-  try { made.price = 8; } catch ({ name }) { stored = name; }
+  try {
+    made.price = 8;
+  } catch ({ name }) {
+    stored = name;
+  }
   made.stamp = "late " + made.row;
-  console.log(made.price, typeof get, writable, enumerable, configurable, Object.keys(made).join(), Object.getOwnPropertyNames(made).join(), JSON.stringify(made), stored, made.stamp, Object.isSealed(made), Object.isFrozen(made));
+  console.log(
+    made.price,
+    typeof get,
+    writable,
+    enumerable,
+    configurable,
+    Object.keys(made).join(),
+    Object.getOwnPropertyNames(made).join(),
+    JSON.stringify(made),
+    stored,
+    made.stamp,
+    Object.isSealed(made),
+    Object.isFrozen(made),
+  );
 }
 console.log(sum);

@@ -36,7 +36,13 @@ const lists: number[][] = [
   [4294967296, 9007199254740991],
 ];
 for (let turn = 0; turn < 3; turn++) {
-  lines.push(String(holes(lists[0]!, 10)), String(holes(lists[0]!, 12)), String(holes(lists[1]!, 6)), String(holes(lists[2]!, 3)), String(holes(lists[3]!, 3)));
+  lines.push(
+    String(holes(lists[0]!, 10)),
+    String(holes(lists[0]!, 12)),
+    String(holes(lists[1]!, 6)),
+    String(holes(lists[2]!, 3)),
+    String(holes(lists[3]!, 3)),
+  );
   for (const list of lists.slice(0, 4)) lines.push(above(list));
   for (const list of lists) lines.push(shown(list, 20), shown(list, 2147483650), shown(list, 9007199254740992));
   lists[0]![3] = turn ? 0.5 : 30;

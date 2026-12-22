@@ -17,7 +17,23 @@ function sum(rows, m) {
 }
 const strings = ["123", 3];
 console.log(sum(...strings));
-console.log(sum([[4, 2], [3, 5]], 2), sum([["4", "2"], ["3", "5"]], 2), sum("12", 3));
+console.log(
+  sum(
+    [
+      [4, 2],
+      [3, 5],
+    ],
+    2,
+  ),
+  sum(
+    [
+      ["4", "2"],
+      ["3", "5"],
+    ],
+    2,
+  ),
+  sum("12", 3),
+);
 function join(rows, m) {
   let text = "";
   for (let i = 0; i < rows.length; i++) {
@@ -27,4 +43,14 @@ function join(rows, m) {
   return text;
 }
 const others = ["248", 2];
-console.log(join(...others), join([[1, 2], [3, 4]], 2), join(["ab", "cd"], 1));
+console.log(
+  join(...others),
+  join(
+    [
+      [1, 2],
+      [3, 4],
+    ],
+    2,
+  ),
+  join(["ab", "cd"], 1),
+);

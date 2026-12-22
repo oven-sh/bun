@@ -13,7 +13,9 @@ Object.assign(helpers, {
 });
 
 function read(stream) {
-  let { state, input, next, have } = stream, { hold, bits } = state, result = 0;
+  let { state, input, next, have } = stream,
+    { hold, bits } = state,
+    result = 0;
   const buffer = helpers.makeBuffer(4);
   leave: for (;;) {
     switch (state.mode) {
@@ -90,8 +92,19 @@ function read(stream) {
 module.exports = { read };
 
 const bytes = Uint8Array.from({ length: 50 }, (_, i) => (i * 37) & 255);
-const kinds = { bytes: () => bytes, list: () => Array.from(bytes), doubles: () => Float64Array.from(bytes), fractions: () => [...bytes.slice(0, 20), 1.5, 2.5, 3.5], none: () => [] };
-const buffers = { bytes: n => new Uint8Array(n), list: n => Array(n).fill(0), record: () => ({}), floats: n => new Float32Array(n) };
+const kinds = {
+  bytes: () => bytes,
+  list: () => Array.from(bytes),
+  doubles: () => Float64Array.from(bytes),
+  fractions: () => [...bytes.slice(0, 20), 1.5, 2.5, 3.5],
+  none: () => [],
+};
+const buffers = {
+  bytes: n => new Uint8Array(n),
+  list: n => Array(n).fill(0),
+  record: () => ({}),
+  floats: n => new Float32Array(n),
+};
 for (const kind of Object.keys(kinds))
   for (const buffer of Object.keys(buffers))
     for (const wrap of [0, 1, 2, 3]) {
@@ -102,5 +115,14 @@ for (const kind of Object.keys(kinds))
       const results = [module.exports.read(stream)];
       state.mode = 3;
       results.push(module.exports.read(stream), module.exports.read({ ...stream, state: { ...state, mode: 9 } }));
-      console.log(kind, buffer, wrap, results.join(), state.mode, state.check, state.out.length, state.out.reduce((sum, value) => (sum * 7 + value) | 0, 0));
+      console.log(
+        kind,
+        buffer,
+        wrap,
+        results.join(),
+        state.mode,
+        state.check,
+        state.out.length,
+        state.out.reduce((sum, value) => (sum * 7 + value) | 0, 0),
+      );
     }

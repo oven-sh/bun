@@ -7,9 +7,13 @@
 // COUNTER: RegExpMatchesInterpreted = 0
 // COUNTER: PredictedRegExpsGivenCode = 3
 // The old compiler walked back from each call of RegExp and counted where it gave up: RegExpTextsLostToOperation = 0, RegExpTextsLostToUnknownCode = 0. The build now runs the code that leads to RegExp, and keeps no cause.
-import { INNER, ONE } from "./ranges"
-import { others } from "./keep"
-const WHOLE = RegExp(`^[${INNER}]+$`, "u")
-const OTHERS = RegExp(`[^${INNER}]`, "gu")
-console.log(others.length, WHOLE.source, OTHERS.source, ONE.source)
-console.log(["AZ_", "a", "ĀZ", "ab", "_"].map(text => `${WHOLE.test(text)}:${text.replace(OTHERS, "")}:${ONE.test(text)}`).join(" "))
+import { INNER, ONE } from "./ranges";
+import { others } from "./keep";
+const WHOLE = RegExp(`^[${INNER}]+$`, "u");
+const OTHERS = RegExp(`[^${INNER}]`, "gu");
+console.log(others.length, WHOLE.source, OTHERS.source, ONE.source);
+console.log(
+  ["AZ_", "a", "ĀZ", "ab", "_"]
+    .map(text => `${WHOLE.test(text)}:${text.replace(OTHERS, "")}:${ONE.test(text)}`)
+    .join(" "),
+);

@@ -1,6 +1,6 @@
 // STATISTIC: DivisorVariableReadsHoisted >= 1
 var held;
-if (Number("1")) (held = Number("7"));
+if (Number("1")) held = Number("7");
 let total = 0;
 for (let turn = 0; turn < Number("3"); turn++) {
   total = total * 3 + (turn % held);

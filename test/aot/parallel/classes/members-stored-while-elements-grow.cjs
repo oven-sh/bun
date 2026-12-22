@@ -1,13 +1,22 @@
 // A member of a prototype that is stored again is read again after its object has grown.
 const out = [];
-function first() { return "first"; }
-function second() { return "second"; }
-function third() { return "third"; }
-function call(o) { return o.get(); }
+function first() {
+  return "first";
+}
+function second() {
+  return "second";
+}
+function third() {
+  return "third";
+}
+function call(o) {
+  return o.get();
+}
 function Wide() {}
 for (let i = 0; i < 12; i++) Wide.prototype["name" + i] = i;
 Wide.prototype.get = first;
-const wide = new Wide(), below = Object.create(Wide.prototype);
+const wide = new Wide(),
+  below = Object.create(Wide.prototype);
 for (let i = 0; i < 40; i++) {
   for (const stored of [first, second, third]) {
     Wide.prototype.get = stored;
@@ -17,9 +26,15 @@ for (let i = 0; i < 40; i++) {
   Wide.prototype.get = second;
   out.push(call(wide), Wide.prototype.get === second, wide[i]);
 }
-class Narrow { get() { return "declared"; } }
+class Narrow {
+  get() {
+    return "declared";
+  }
+}
 const narrow = new Narrow();
-function store(value) { Narrow.prototype.get = value; }
+function store(value) {
+  Narrow.prototype.get = value;
+}
 for (let i = 0; i < 60; i++) {
   store(i & 1 ? first : second);
   out.push(call(narrow));

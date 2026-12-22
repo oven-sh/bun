@@ -15,7 +15,8 @@ const note = words => {
 let amid = () => {};
 async function handle(req, res) {
   told = new Set();
-  let chunks = 0, bytes = 0;
+  let chunks = 0,
+    bytes = 0;
   try {
     for await (const chunk of req) {
       chunks++;

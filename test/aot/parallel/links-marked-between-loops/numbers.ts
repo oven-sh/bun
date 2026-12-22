@@ -30,15 +30,23 @@ function make(): Link {
   first.next.next = new Link(3, 30);
   return first;
 }
-walk(JSON.parse("0", () => make()), 6, (x, r) => {
-  if (r === 0) x.w = undefined;
-  if (r === 1) x.w = "5";
-  if (r === 2) Object.defineProperty(x, "w", { get: () => 7, configurable: true });
-  if (r === 3) delete x.w;
-  if (r === 4) x.w = -0;
-});
-walk(JSON.parse("0", () => make()), 3, (x, r) => {
-  if (r === 0) delete x.v;
-  if (r === 1) (Link.prototype as any).v = 50;
-});
+walk(
+  JSON.parse("0", () => make()),
+  6,
+  (x, r) => {
+    if (r === 0) x.w = undefined;
+    if (r === 1) x.w = "5";
+    if (r === 2) Object.defineProperty(x, "w", { get: () => 7, configurable: true });
+    if (r === 3) delete x.w;
+    if (r === 4) x.w = -0;
+  },
+);
+walk(
+  JSON.parse("0", () => make()),
+  3,
+  (x, r) => {
+    if (r === 0) delete x.v;
+    if (r === 1) (Link.prototype as any).v = 50;
+  },
+);
 console.log(out.map(value => (Object.is(value, -0) ? "-0" : String(value))).join(" "));

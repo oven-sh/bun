@@ -1,6 +1,7 @@
 // As test/aot/unmock-while-loading.test.ts, with a CommonJS file.
 import { test, vi } from "bun:test";
-const asked = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+const asked = Promise.withResolvers<void>(),
+  gate = Promise.withResolvers<void>();
 Bun.plugin({
   name: "slow",
   setup(build) {
@@ -14,7 +15,10 @@ Bun.plugin({
   },
 });
 test("a", async () => {
-  vi.doMock("./tax.cjs", () => { console.log("factory runs"); return { rate: "mock rate" }; });
+  vi.doMock("./tax.cjs", () => {
+    console.log("factory runs");
+    return { rate: "mock rate" };
+  });
   const reader = import("./reader");
   await asked.promise;
   vi.doUnmock("./tax.cjs");

@@ -1,14 +1,35 @@
 // Two members of a union of three keep one field at different places. The field is deleted from an object of one of them, and read, asked for and stored through the two.
-interface Dot { kind: "dot" }
-interface Circle { kind: "circle"; radius: number; scale?: number }
-interface Square { kind: "square"; scale?: number }
+interface Dot {
+  kind: "dot";
+}
+interface Circle {
+  kind: "circle";
+  radius: number;
+  scale?: number;
+}
+interface Square {
+  kind: "square";
+  scale?: number;
+}
 type Shape = Dot | Circle | Square;
-function scaleOf(s: Shape): unknown { return s.kind === "dot" ? "dot" : s.scale; }
-function hasScale(s: Shape): boolean { return s.kind !== "dot" && "scale" in s; }
-function setScale(s: Shape, v: number): void { if (s.kind !== "dot") s.scale = v; }
-function tellOf(s: Shape): string { return String(scaleOf(s)) + " " + hasScale(s) + " " + Object.keys(s).join(); }
-function circle(): Circle { return { kind: "circle", radius: 2, scale: 3 }; }
-function square(): Square { return { kind: "square", scale: 5 }; }
+function scaleOf(s: Shape): unknown {
+  return s.kind === "dot" ? "dot" : s.scale;
+}
+function hasScale(s: Shape): boolean {
+  return s.kind !== "dot" && "scale" in s;
+}
+function setScale(s: Shape, v: number): void {
+  if (s.kind !== "dot") s.scale = v;
+}
+function tellOf(s: Shape): string {
+  return String(scaleOf(s)) + " " + hasScale(s) + " " + Object.keys(s).join();
+}
+function circle(): Circle {
+  return { kind: "circle", radius: 2, scale: 3 };
+}
+function square(): Square {
+  return { kind: "square", scale: 5 };
+}
 
 function deed(s: Circle | Square): Shape {
   delete s.scale;

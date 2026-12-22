@@ -1,5 +1,7 @@
 import { test, vi } from "bun:test";
-class Made { helper() {} }
+class Made {
+  helper() {}
+}
 test("t", async () => {
   vi.doMock("./part.cjs", () => Object.assign(new Made(), { kept: 10 }));
   const user = await import("./user.mjs");

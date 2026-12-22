@@ -30,7 +30,9 @@ if (import.meta.main) {
   const tablePath = option("--table");
   const rowsPath = option("--rows");
   if (tablePath === null || !existsSync(tablePath) || rowsPath === null) {
-    console.error("bun test/aot/generate-built-ins-asked-in-place.ts --table <aot_builtin_table.json> --rows <file.tsv>");
+    console.error(
+      "bun test/aot/generate-built-ins-asked-in-place.ts --table <aot_builtin_table.json> --rows <file.tsv>",
+    );
     process.exit(1);
   }
   process.on("unhandledRejection", () => {});
@@ -38,8 +40,20 @@ if (import.meta.main) {
   const rows = describedRows(readTable(tablePath));
   const made = [...(await inPlacePrograms(rowsByHolder(rows))).values()].flat();
   const programsOfRow = new Map<string, string[]>();
-  for (const program of made) for (const row of program.rows) programsOfRow.set(row, [...(programsOfRow.get(row) ?? []), program.name]);
-  console.log(`${made.length} programs; ${rows.filter(row => programsOfRow.has(row.path)).length} of ${rows.length} rows that the compiler trusts are asked about`);
-  writeFileSync(rowsPath, rows.map(row => [row.path, row.origin, (programsOfRow.get(row.path) ?? []).join(" "), rowsNotAsked.get(row.path) ?? ""].join("\t")).join("\n") + "\n");
+  for (const program of made)
+    for (const row of program.rows) programsOfRow.set(row, [...(programsOfRow.get(row) ?? []), program.name]);
+  console.log(
+    `${made.length} programs; ${rows.filter(row => programsOfRow.has(row.path)).length} of ${rows.length} rows that the compiler trusts are asked about`,
+  );
+  writeFileSync(
+    rowsPath,
+    rows
+      .map(row =>
+        [row.path, row.origin, (programsOfRow.get(row.path) ?? []).join(" "), rowsNotAsked.get(row.path) ?? ""].join(
+          "\t",
+        ),
+      )
+      .join("\n") + "\n",
+  );
   process.exit(0);
 }

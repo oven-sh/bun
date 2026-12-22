@@ -6,5 +6,12 @@ for (const name of names) {
   const first = (await import(file)).default;
   first.touched = 1;
   const second = require(file);
-  console.log(name, first === second, second.touched ?? "none", second.is ?? second.default?.is, (await import(file)).default === first, require(file) === second);
+  console.log(
+    name,
+    first === second,
+    second.touched ?? "none",
+    second.is ?? second.default?.is,
+    (await import(file)).default === first,
+    require(file) === second,
+  );
 }

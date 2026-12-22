@@ -1,1 +1,2 @@
-export * from "./barrel.js"; export const second = "second";
+export * from "./barrel.js";
+export const second = "second";

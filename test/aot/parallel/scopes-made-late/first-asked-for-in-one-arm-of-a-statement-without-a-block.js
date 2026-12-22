@@ -15,7 +15,8 @@ function nested(a, b) {
   const log = [];
   while (a-- > 0) if (b) for (const step of [1, 2]) total += step;
   log.push((() => total)());
-  do if (!b) total -= 1; while (total > -2 && !b);
+  do if (!b) total -= 1;
+  while (total > -2 && !b);
   log.push((() => total)());
   return log.join();
 }

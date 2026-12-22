@@ -27,7 +27,8 @@ server.listen(0, "127.0.0.1", () => {
     client.on("error", () => {});
     client.on("close", () => {
       if (--open) return;
-      for (const text of texts) console.log(JSON.stringify(text.replace(/^(Date|Connection|Keep-Alive): .*\r\n/gim, "")));
+      for (const text of texts)
+        console.log(JSON.stringify(text.replace(/^(Date|Connection|Keep-Alive): .*\r\n/gim, "")));
       server.close();
       server.closeAllConnections();
     });

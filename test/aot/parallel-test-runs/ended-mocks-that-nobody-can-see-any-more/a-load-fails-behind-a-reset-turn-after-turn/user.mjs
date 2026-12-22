@@ -1,2 +1,2 @@
-import { x } from './part.mjs';
+import { x } from "./part.mjs";
 export const look = () => x;

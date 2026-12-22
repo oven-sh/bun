@@ -17,17 +17,40 @@ export const PACKAGES = {
 export const SETS = {
   trivago: [
     {},
-    { importOrder: ["^@core/(.*)$", "^@server/(.*)$", "^@ui/(.*)$", "^[./]"], importOrderSeparation: true, importOrderSortSpecifiers: true },
-    { importOrder: ["<BUILTIN_MODULES>", "<THIRD_PARTY_MODULES>", "^[./]"], importOrderSideEffects: false, importOrderCaseInsensitive: true },
-    { importOrder: ["<THIRD_PARTY_TS_TYPES>", "<TS_TYPES>^[./]", "^[./]"], importOrderGroupNamespaceSpecifiers: true, importOrderSeparation: true },
-    { importOrder: ["^react", "<SEPARATOR>", "<THIRD_PARTY_MODULES>", "^[./]"], importOrderSeparation: true, importOrderSortByLength: "asc" },
+    {
+      importOrder: ["^@core/(.*)$", "^@server/(.*)$", "^@ui/(.*)$", "^[./]"],
+      importOrderSeparation: true,
+      importOrderSortSpecifiers: true,
+    },
+    {
+      importOrder: ["<BUILTIN_MODULES>", "<THIRD_PARTY_MODULES>", "^[./]"],
+      importOrderSideEffects: false,
+      importOrderCaseInsensitive: true,
+    },
+    {
+      importOrder: ["<THIRD_PARTY_TS_TYPES>", "<TS_TYPES>^[./]", "^[./]"],
+      importOrderGroupNamespaceSpecifiers: true,
+      importOrderSeparation: true,
+    },
+    {
+      importOrder: ["^react", "<SEPARATOR>", "<THIRD_PARTY_MODULES>", "^[./]"],
+      importOrderSeparation: true,
+      importOrderSortByLength: "asc",
+    },
   ],
   ianvs: [
     {},
     { importOrder: ["^@core/(.*)$", "", "^@server/(.*)$", "^@ui/(.*)$", "", "^[./]"] },
-    { importOrder: ["", "<BUILTIN_MODULES>", "", "<THIRD_PARTY_MODULES>", "", "^[./]"], importOrderTypeScriptVersion: "5.0.0" },
+    {
+      importOrder: ["", "<BUILTIN_MODULES>", "", "<THIRD_PARTY_MODULES>", "", "^[./]"],
+      importOrderTypeScriptVersion: "5.0.0",
+    },
     { importOrder: ["<TYPES>", "<THIRD_PARTY_MODULES>", "<TYPES>^[./]", "^[./]"], importOrderCaseSensitive: true },
-    { importOrder: ["^[./]", "<THIRD_PARTY_MODULES>"], importOrderTypeScriptVersion: "5.0.0", importOrderSafeSideEffects: ["\\.css$"] },
+    {
+      importOrder: ["^[./]", "<THIRD_PARTY_MODULES>"],
+      importOrderTypeScriptVersion: "5.0.0",
+      importOrderSafeSideEffects: ["\\.css$"],
+    },
   ],
 };
 
@@ -79,7 +102,8 @@ export async function load(modules) {
 }
 
 export function flags(argv) {
-  const named = {}, positional = [];
+  const named = {},
+    positional = [];
   for (const arg of argv) {
     const match = /^--([^=]+)(?:=(.*))?$/s.exec(arg);
     if (match) named[match[1]] = match[2] ?? "true";

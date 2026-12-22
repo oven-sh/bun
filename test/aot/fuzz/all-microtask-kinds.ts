@@ -209,7 +209,12 @@ function leave(at: number): void {
   free.push(at);
 }`);
   const members = pick([0, 1000, 50_000]);
-  notes.push(`${trees} trees`, `a shelf of ${shelf}`, `work ${works.join(" ")}`, hasContexts ? "contexts" : "no contexts");
+  notes.push(
+    `${trees} trees`,
+    `a shelf of ${shelf}`,
+    `work ${works.join(" ")}`,
+    hasContexts ? "contexts" : "no contexts",
+  );
 
   let names = 0;
   // How many iterations of churn() the code written so far takes, and how often the code being written runs.
@@ -221,19 +226,57 @@ function leave(at: number): void {
     ["One", name => `one(${name})`, x => `new One(${x})`],
     ["Two", name => `two(${name})`, x => `new Two(new One(${x}), ${pick(["null", `new One(${below(99)})`])})`],
     ["Two | null", name => `two(${name})`, x => `(${x}) & 1 ? new Two(new One(${x}), new One(1)) : null`],
-    ["Three", name => `three(${name})`, x => pick([`make(${x})`, `new Three(${x}, "t" + (${x}), new One(${below(99)}))`])],
+    [
+      "Three",
+      name => `three(${name})`,
+      x => pick([`make(${x})`, `new Three(${x}, "t" + (${x}), new One(${below(99)}))`]),
+    ],
     ["Three", name => `three(${name})`, x => `make(${x})`],
     ["Seven", name => `seven(${name})`, x => `new Seven(${x})`],
-    ["string", name => `text(${name})`, x => pick([`String(${x})`, `String(${x})`, `"s" + (${x})`, `(${x}).toString(36)`, `JSON.stringify([${x}])`, `[${x}, 1].join("+")`, `("abcdefgh" + (${x})).slice(2)`, `"ab".repeat(((${x}) & 3) + 1)`])],
+    [
+      "string",
+      name => `text(${name})`,
+      x =>
+        pick([
+          `String(${x})`,
+          `String(${x})`,
+          `"s" + (${x})`,
+          `(${x}).toString(36)`,
+          `JSON.stringify([${x}])`,
+          `[${x}, 1].join("+")`,
+          `("abcdefgh" + (${x})).slice(2)`,
+          `"ab".repeat(((${x}) & 3) + 1)`,
+        ]),
+    ],
     ["bigint", name => `Number(${name} % 1000003n)`, x => `BigInt(${x}) * 1000000007n + 12345678901234567890n`],
     ["symbol", name => `text(${name}.description ?? "")`, x => `Symbol("y" + (${x}))`],
     ["() => number", name => `${name}()`, x => `(held => () => three(held) + 1)(make(${x}))`],
-    ["One[]", name => `(${name}.length * 3 + one(${name}[${name}.length - 1]))`, x => `[new One(${x}), new One(${below(99)})${below(2) ? `, new One(${below(9)})` : ""}]`],
+    [
+      "One[]",
+      name => `(${name}.length * 3 + one(${name}[${name}.length - 1]))`,
+      x => `[new One(${x}), new One(${below(99)})${below(2) ? `, new One(${below(9)})` : ""}]`,
+    ],
     ["number[]", name => `(${name}.length + ((${name}[1] * 4) | 0))`, x => `[${x}, (${x}) * 0.25, ${below(9)}]`],
-    ["Map<number, Three>", name => `(${name}.size + three(${name}.get(1)!))`, x => `new Map([[1, make(${x})], [2, make(${below(9)})]])`],
-    ["Set<One>", name => `(${name}.size * 5 + one([...${name}][0]))`, x => `new Set([new One(${x}), new One(${below(9)})])`],
-    ["{ a: One; b: number }", name => `(one(${name}.a) + ((${name}.b * 2) | 0))`, x => `{ a: new One(${x}), b: (${x}) * 0.5 }`],
-    ["{ a: One; b: Two; c: string; d: number; e: Three }", name => `(one(${name}.a) + two(${name}.b) + text(${name}.c) + ${name}.d + three(${name}.e))`, x => `{ a: new One(${x}), b: new Two(new One(2), null), c: String(${x}), d: ${below(99)}, e: make(${x}) }`],
+    [
+      "Map<number, Three>",
+      name => `(${name}.size + three(${name}.get(1)!))`,
+      x => `new Map([[1, make(${x})], [2, make(${below(9)})]])`,
+    ],
+    [
+      "Set<One>",
+      name => `(${name}.size * 5 + one([...${name}][0]))`,
+      x => `new Set([new One(${x}), new One(${below(9)})])`,
+    ],
+    [
+      "{ a: One; b: number }",
+      name => `(one(${name}.a) + ((${name}.b * 2) | 0))`,
+      x => `{ a: new One(${x}), b: (${x}) * 0.5 }`,
+    ],
+    [
+      "{ a: One; b: Two; c: string; d: number; e: Three }",
+      name => `(one(${name}.a) + two(${name}.b) + text(${name}.c) + ${name}.d + three(${name}.e))`,
+      x => `{ a: new One(${x}), b: new Two(new One(2), null), c: String(${x}), d: ${below(99)}, e: make(${x}) }`,
+    ],
     ["Generator<One, number, unknown>", name => `step(${name})`, x => `counts(${x})`],
     ["Float64Array", name => `((${name}[1] * 8) | 0)`, x => `new Float64Array([${x}, (${x}) * 0.125])`],
     ["Uint8Array", name => `(${name}[0] + ${name}.length)`, x => `new Uint8Array([${x}, 2, 3])`],
@@ -244,7 +287,9 @@ function leave(at: number): void {
   // One ring buffer per kind of value, as old as the program: an iteration reads what an earlier one stored and stores
   // something new. Iterations are numbered in order, so the sum does not depend on who runs them.
   const ringSize = pick([61, 257, 257, 1021]);
-  values.forEach(([type], at) => text.push(`const ring${at}: ((${type}) | null)[] = new Array(${ringSize}).fill(null);`));
+  values.forEach(([type], at) =>
+    text.push(`const ring${at}: ((${type}) | null)[] = new Array(${ringSize}).fill(null);`),
+  );
   text.push(`let spun = 0;
 let spinSum = 0;
 function spin(n: number): number {
@@ -265,7 +310,10 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
     const depth = pick([1, 2, 4, 8, 12, 14]);
     for (let level = 0; level < depth; level++) {
       const mine = Array.from({ length: random.between(1, 3) }, () => pick(values));
-      const call = level + 1 < depth ? `down${chain}_${level + 1}(${pick(["carried", "make(carried.n + 1)", "carried"])}, work)` : "churn(work)";
+      const call =
+        level + 1 < depth
+          ? `down${chain}_${level + 1}(${pick(["carried", "make(carried.n + 1)", "carried"])}, work)`
+          : "churn(work)";
       text.push(`function down${chain}_${level}(carried: Three, work: number): number {
   ${mine.map(([type, , make], at) => `const m${at}: ${type} = ${make(pick(["carried.n", "work", `${below(99)}`]))};`).join("\n  ")}
   const below = ${call};
@@ -278,7 +326,15 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
   const work = (x: string) => {
     const turns = pick(works);
     cost += (turns + 2) * times;
-    return pick([`churn(${turns})`, `churn(${turns})`, `spin(${Math.ceil(turns / 8)})`, `spin(${Math.ceil(turns / 8)})`, `${pick(chains)}(make(${x}), ${turns})`, `${pick(chains)}(make(${x}), ${turns})`, `sink(${pick([1, 3, 6, 12])}, make(${x}), ${turns})`]);
+    return pick([
+      `churn(${turns})`,
+      `churn(${turns})`,
+      `spin(${Math.ceil(turns / 8)})`,
+      `spin(${Math.ceil(turns / 8)})`,
+      `${pick(chains)}(make(${x}), ${turns})`,
+      `${pick(chains)}(make(${x}), ${turns})`,
+      `sink(${pick([1, 3, 6, 12])}, make(${x}), ${turns})`,
+    ]);
   };
 
   /**
@@ -310,12 +366,24 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
       const name = "h" + names++;
       // With its type, or as a value the compiler knows nothing about.
       const isHidden = !below(5);
-      held.push({ name, fold: fold(isHidden ? `(${name} as ${type.includes("=>") || type.includes("|") ? `(${type})` : type})` : name), renew: () => `${name} = ${make(number())};` });
+      held.push({
+        name,
+        fold: fold(isHidden ? `(${name} as ${type.includes("=>") || type.includes("|") ? `(${type})` : type})` : name),
+        renew: () => `${name} = ${make(number())};`,
+      });
       return `let ${name}: ${isHidden ? "unknown" : type} = ${make(number())};`;
     };
     const use = () => (held.length ? plus(pick(held).fold) : plus("1"));
     const renew = () => (held.length ? pick(held).renew() : declare());
-    const start = () => pick([`Promise.resolve(${number()})`, `Promise.resolve(${number()})`, `later(${number()})`, `timer(${pick([0, 1, 2])}).then(() => ${number() === "sum" ? "k" : "k + 1"})`, `message(${number()})`, `microtask().then(() => k)`]);
+    const start = () =>
+      pick([
+        `Promise.resolve(${number()})`,
+        `Promise.resolve(${number()})`,
+        `later(${number()})`,
+        `timer(${pick([0, 1, 2])}).then(() => ${number() === "sum" ? "k" : "k + 1"})`,
+        `message(${number()})`,
+        `microtask().then(() => k)`,
+      ]);
     const seen = ["v", "k"] as const;
     const wait = () =>
       pick(["await null;", "await null;", plus(`(await later(${number()}))`), plus(`(await later(${number()}))`), "await microtask();", `await timer(${pick([0, 0, 1, 1, 2, 5, 12])});`, "await immediate();", `shout(); await Promise.race([gate(), timer(${pick([1, 3])})]);`,
@@ -327,14 +395,32 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
     };
     const jobs: (() => string)[] = [
       // A chain of handlers. Nothing references the promises between them.
-      () => plus(`(await ${start()}.then(v => ${handler(seen)})${below(2) ? `.then(v => ${handler(seen)})` : ""}${below(3) ? "" : `.then(v => ${handler(seen)})`})`),
+      () =>
+        plus(
+          `(await ${start()}.then(v => ${handler(seen)})${below(2) ? `.then(v => ${handler(seen)})` : ""}${below(3) ? "" : `.then(v => ${handler(seen)})`})`,
+        ),
       // Nothing references the last promise either.
-      () => plus(`(await new Promise<number>(done => { void ${start()}.then(v => ${handler(seen)}).then(v => { done((() => ${handler(seen)})()); }); }))`),
-      () => plus(`(await refuses(${number()}).then(v => v, (thrown: unknown) => { const v = three(thrown as Three); return (() => ${handler(seen)})(); }))`),
-      () => plus(`(await refuses(${number()}).catch((thrown: unknown) => { const v = three(thrown as Three); return (() => ${handler(seen)})(); }).finally(() => { const v = 1; (() => ${handler(seen)})(); }))`),
+      () =>
+        plus(
+          `(await new Promise<number>(done => { void ${start()}.then(v => ${handler(seen)}).then(v => { done((() => ${handler(seen)})()); }); }))`,
+        ),
+      () =>
+        plus(
+          `(await refuses(${number()}).then(v => v, (thrown: unknown) => { const v = three(thrown as Three); return (() => ${handler(seen)})(); }))`,
+        ),
+      () =>
+        plus(
+          `(await refuses(${number()}).catch((thrown: unknown) => { const v = three(thrown as Three); return (() => ${handler(seen)})(); }).finally(() => { const v = 1; (() => ${handler(seen)})(); }))`,
+        ),
       () => plus(`(await thenable(v => ${handler(seen)}))`),
-      () => plus(`(await new Promise<number>(done => queueMicrotask(() => { const v = 3; done((() => ${handler(seen)})()); })))`),
-      () => plus(`(await new Promise<number>(done => ${pick([`setTimeout(() => { const v = 4; done((() => ${handler(seen)})()); }, ${pick([0, 1, 3])})`, `setImmediate(() => { const v = 5; done((() => ${handler(seen)})()); })`])}))`),
+      () =>
+        plus(
+          `(await new Promise<number>(done => queueMicrotask(() => { const v = 3; done((() => ${handler(seen)})()); })))`,
+        ),
+      () =>
+        plus(
+          `(await new Promise<number>(done => ${pick([`setTimeout(() => { const v = 4; done((() => ${handler(seen)})()); }, ${pick([0, 1, 3])})`, `setImmediate(() => { const v = 5; done((() => ${handler(seen)})()); })`])}))`,
+        ),
       // A promise that is settled long before it is awaited.
       () => {
         const name = "p" + names++;
@@ -355,31 +441,51 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
     ];
     if (hasContexts)
       jobs.push(
-        () => plus(`(await storage.run(make(${number()}), async () => { ${wait().replace(/sum = \(sum \+ (.*)\) \| 0;/, "$1;").replace(/\bsum\b/g, "k")} const before = stored(); const worked = ${work("k")}; await ${pick(["null", "timer(1)", "microtask()", "later(1)"])}; return (before + worked + stored()) | 0; }))`),
-        () => plus(`(await storage.run(make(${number()}), () => ${start().replace(/\bsum\b/g, "k")}.then(v => ${handler(seen)}).then(v => (v + stored()) | 0)))`),
+        () =>
+          plus(
+            `(await storage.run(make(${number()}), async () => { ${wait()
+              .replace(/sum = \(sum \+ (.*)\) \| 0;/, "$1;")
+              .replace(
+                /\bsum\b/g,
+                "k",
+              )} const before = stored(); const worked = ${work("k")}; await ${pick(["null", "timer(1)", "microtask()", "later(1)"])}; return (before + worked + stored()) | 0; }))`,
+          ),
+        () =>
+          plus(
+            `(await storage.run(make(${number()}), () => ${start().replace(/\bsum\b/g, "k")}.then(v => ${handler(seen)}).then(v => (v + stored()) | 0)))`,
+          ),
       );
     if (place.level > 0) {
       const mine = helpers[place.level - 1];
-      const elements = (count: number) => Array.from({ length: count }, (_, at) => `${called(mine)}(${at ? `k + ${at}` : number()})`).join(", ");
+      const elements = (count: number) =>
+        Array.from({ length: count }, (_, at) => `${called(mine)}(${at ? `k + ${at}` : number()})`).join(", ");
       jobs.push(
         () => plus(`(await ${called(mine)}(${number()}))`),
         () => plus(`(await ${called(mine)}(${number()}))`),
         () => plus(`(await Promise.all([${elements(pick([2, 3, 3, 8, 31, 32, 33, 40]))}])).reduce(add, 0)`),
-        () => plus(`(await Promise.all([${elements(pick([2, 3, 5]))}].map(each => each.then(v => ${handler(seen)})))).reduce(add, 0)`),
+        () =>
+          plus(
+            `(await Promise.all([${elements(pick([2, 3, 5]))}].map(each => each.then(v => ${handler(seen)})))).reduce(add, 0)`,
+          ),
         () => plus(`(await Promise.allSettled([${elements(pick([2, 4]))}, refuses(k)])).length`),
         // The losers keep running; the program waits for them at its end.
-        () => `const racers = [${elements(2)}]; loose.push(...racers); await Promise.race([...racers, timer(${pick([0, 1, 4])})]);`,
+        () =>
+          `const racers = [${elements(2)}]; loose.push(...racers); await Promise.race([...racers, timer(${pick([0, 1, 4])})]);`,
         () => `const racers = [${elements(2)}]; loose.push(...racers); await Promise.any([refuses(k), ...racers]);`,
       );
     }
     if (streams.length && place.level > 0) {
       const stream = () => `${called(streams)}(${1 + below(5)}, ${number()})`;
       jobs.push(
-        () => `for await (const item of ${stream()}) {${below(2) ? wait() : ""}${plus("three(item)")}${use()}${below(2) ? plus(work(number())) : ""}${below(3) ? "" : "if (sum & 1) break;"}}`,
+        () =>
+          `for await (const item of ${stream()}) {${below(2) ? wait() : ""}${plus("three(item)")}${use()}${below(2) ? plus(work(number())) : ""}${below(3) ? "" : "if (sum & 1) break;"}}`,
         () => `for await (const item of ${stream()}) {${plus("three(item)")}}`,
         // Nothing references the generator once it has been stepped.
         () => plus(`taken(await ${stream()}.next())`),
-        () => plus(`(await ${stream()}.next().then(result => { const v = taken(result); return (() => ${handler(seen)})(); }))`),
+        () =>
+          plus(
+            `(await ${stream()}.next().then(result => { const v = taken(result); return (() => ${handler(seen)})(); }))`,
+          ),
         () => {
           const name = "g" + names++;
           return `const ${name} = ${stream()}; ${plus(`(await Promise.all([${name}.next(), ${name}.next(), ${name}.next()${below(2) ? `, ${name}.return(${below(9)})` : ""}${below(2) ? `, ${name}.next()` : ""}])).map(taken).reduce(add, 0)`)}${below(2) ? plus(`taken(await ${name}.return(7))`) : ""}`;
@@ -392,7 +498,7 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
     }
     const statements = (left: number): string => {
       let all = "";
-      for (let more = 2 + below(4); more-- && place.budget > 0; ) {
+      for (let more = 2 + below(4); more-- && place.budget > 0;) {
         place.budget--;
         const inner = () => {
           const before = held.length;
@@ -408,17 +514,27 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
           return written;
         };
         switch (left > 0 ? below(26) : below(18)) {
-          case 0: case 1: all += declare(); break; // prettier-ignore
-          case 2: case 3: all += wait(); break; // prettier-ignore
+          case 0:
+          case 1: all += declare(); break; // prettier-ignore
+          case 2:
+          case 3: all += wait(); break; // prettier-ignore
           case 4: all += use(); break; // prettier-ignore
           case 5: all += renew(); break; // prettier-ignore
-          case 6: case 7: all += `${wait()}${plus(work(number()))}${use()}`; break; // prettier-ignore
+          case 6:
+          case 7: all += `${wait()}${plus(work(number()))}${use()}`; break; // prettier-ignore
           case 8: all += `${declare()}${wait()}${use()}`; break; // prettier-ignore
           // Last read before an await.
           case 9: all += `{ const gone = make(${number()}); ${plus("three(gone)")} } ${wait()}`; break; // prettier-ignore
-          case 10: case 11: case 12: case 13: case 14: case 15: case 16: all += `{ ${pick(jobs)()} }`; break; // prettier-ignore
+          case 10:
+          case 11:
+          case 12:
+          case 13:
+          case 14:
+          case 15:
+          case 16: all += `{ ${pick(jobs)()} }`; break; // prettier-ignore
           case 17: all += place.isGenerator ? `${below(2) ? declare() : ""}yield make(${number()});${use()}` : `{ ${pick(jobs)()} }`; break; // prettier-ignore
-          case 18: case 19: all += repeated(turns => `for (let c${names} = 0; c${names} < ${turns}; c${names++}++) {${inner()}${wait()}${use()}}`); break; // prettier-ignore
+          case 18:
+          case 19: all += repeated(turns => `for (let c${names} = 0; c${names} < ${turns}; c${names++}++) {${inner()}${wait()}${use()}}`); break; // prettier-ignore
           case 20: all += `if (${pick(["sum & 1", "k & 1", "sum > k", "(k + sum) % 3 === 0"])}) {${inner()}${wait()}} else {${inner()}}`; break; // prettier-ignore
           case 21: {
             // Only one path assigns it, and only that path reads it, with awaits in between.
@@ -472,7 +588,9 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
         streams.push({ name, cost: mine });
       }
       const inner = streams[0];
-      text.push(`async function* relay(count: number, k: number): AsyncGenerator<Three, number, unknown> {\n  const mine = make(k);\n  const sum = yield* ${inner.name}(count, k);\n  yield mine;\n  return (sum + three(mine)) | 0;\n}`);
+      text.push(
+        `async function* relay(count: number, k: number): AsyncGenerator<Three, number, unknown> {\n  const mine = make(k);\n  const sum = yield* ${inner.name}(count, k);\n  yield mine;\n  return (sum + three(mine)) | 0;\n}`,
+      );
       streams.push({ name: "relay", cost: inner.cost });
     }
   }
@@ -494,13 +612,25 @@ ${values.map(([, fold, make], at) => `    const old${at} = ring${at}[slot];\n   
   const kinds = random.between(1, 3);
   for (let kind = 0; kind < kinds; kind++) {
     const { result, cost: mine } = written(() => {
-      const { text, tail } = body({ level: 2, isGenerator: false, budget: pick([8, 16, 30, 60]) }, pick([0, 0, 2, 6, 30, 70]));
+      const { text, tail } = body(
+        { level: 2, isGenerator: false, budget: pick([8, 16, 30, 60]) },
+        pick([0, 0, 2, 6, 30, 70]),
+      );
       return `async function task${kind}(k: number): Promise<number> {\n  let sum = k | 0;\n  ${text}\n  return (sum${tail}) | 0;\n}`;
     });
     text.push(result);
     const tasks = Math.max(3, Math.min(pick([8, 40, 150, 400]), Math.floor(300_000 / kinds / mine)));
     notes.push(`${tasks} tasks of ${result.length} characters and ${mine} turns`);
-    const begin = pick([`task${kind}(k)`, `task${kind}(k)`, `new Promise<number>(resolve => setTimeout(() => resolve(task${kind}(k)), k % 7))`, `Promise.resolve(k).then(task${kind})`, `new Promise<number>(resolve => setImmediate(() => resolve(task${kind}(k))))`, ...(hasContexts ? [`storage.run(make(k), () => task${kind}(k))`, `storage.run(make(k), () => task${kind}(k))`] : [])]);
+    const begin = pick([
+      `task${kind}(k)`,
+      `task${kind}(k)`,
+      `new Promise<number>(resolve => setTimeout(() => resolve(task${kind}(k)), k % 7))`,
+      `Promise.resolve(k).then(task${kind})`,
+      `new Promise<number>(resolve => setImmediate(() => resolve(task${kind}(k))))`,
+      ...(hasContexts
+        ? [`storage.run(make(k), () => task${kind}(k))`, `storage.run(make(k), () => task${kind}(k))`]
+        : []),
+    ]);
     text.push(`const started${kind} = Array.from({ length: ${tasks} }, (_, k) => ${begin});`);
   }
   text.push(`{

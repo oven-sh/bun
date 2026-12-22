@@ -1,25 +1,67 @@
 // What the body of a module makes out of the text alone and only stores in a variable is made at the first read of the variable.
 // Under: --aot-testing=ForceStraightCompilation: the closed ways give the same answers
-(globalThis as any).report = (value: unknown) => { console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value)); };
+(globalThis as any).report = (value: unknown) => {
+  console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value));
+};
 declare function report(value: unknown): void;
-function tell(read: () => unknown) { try { return String(read()); } catch (e: any) { return e.name; } }
-function readPattern() { return pattern; }
-function readPatternAgain() { return pattern; }
-function readTable() { return table; }
-function readTableAgain() { return table; }
-function readList() { return list; }
-function readListAgain() { return list; }
-function readArrow() { return arrow; }
-function readArrowAgain() { return arrow; }
-function readNamed() { return named; }
-function readNamedAgain() { return named; }
-function readOlder() { return older; }
-function readOlderAgain() { return older; }
-function readOlderList() { return olderList; }
-function readOlderListAgain() { return olderList; }
-function kindOfPattern() { return typeof pattern; }
-function callArrow(x: number) { return arrow(x); }
-function callNamed() { return named(); }
+function tell(read: () => unknown) {
+  try {
+    return String(read());
+  } catch (e: any) {
+    return e.name;
+  }
+}
+function readPattern() {
+  return pattern;
+}
+function readPatternAgain() {
+  return pattern;
+}
+function readTable() {
+  return table;
+}
+function readTableAgain() {
+  return table;
+}
+function readList() {
+  return list;
+}
+function readListAgain() {
+  return list;
+}
+function readArrow() {
+  return arrow;
+}
+function readArrowAgain() {
+  return arrow;
+}
+function readNamed() {
+  return named;
+}
+function readNamedAgain() {
+  return named;
+}
+function readOlder() {
+  return older;
+}
+function readOlderAgain() {
+  return older;
+}
+function readOlderList() {
+  return olderList;
+}
+function readOlderListAgain() {
+  return olderList;
+}
+function kindOfPattern() {
+  return typeof pattern;
+}
+function callArrow(x: number) {
+  return arrow(x);
+}
+function callNamed() {
+  return named();
+}
 report(tell(readPattern));
 report(tell(readTable));
 report(tell(readList));
@@ -37,7 +79,9 @@ const pattern = /a+/g;
 const table = { a: 1, inner: { b: "x" }, list: [1, 2, 3] };
 const list = ["p", "q", "r"];
 const arrow = (x: number) => x + 1;
-const named = function inner(): unknown { return inner; };
+const named = function inner(): unknown {
+  return inner;
+};
 var older = /z+/y;
 var olderList = [4, 5, 6];
 report(tell(kindOfPattern));

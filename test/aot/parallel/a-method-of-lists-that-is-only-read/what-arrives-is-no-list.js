@@ -16,6 +16,19 @@ Object.defineProperty(hidden, "concat", {
   },
 });
 const said = [];
-for (const c of [[1, 2.5, 3], "123", new Float64Array([1.5, 2]), { length: 2, 0: 7, 1: 8 }, { length: 2, 0: 7, 1: 8, concat: true }, listLike(1, 2), own, hidden, hidden, [], ["a", 1], [, 2]])
+for (const c of [
+  [1, 2.5, 3],
+  "123",
+  new Float64Array([1.5, 2]),
+  { length: 2, 0: 7, 1: 8 },
+  { length: 2, 0: 7, 1: 8, concat: true },
+  listLike(1, 2),
+  own,
+  hidden,
+  hidden,
+  [],
+  ["a", 1],
+  [, 2],
+])
   for (let x = 1; x < 3; x++) said.push(horner(c, x));
 console.log(said.join("\n"));

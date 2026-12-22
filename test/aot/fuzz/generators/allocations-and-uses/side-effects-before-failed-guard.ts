@@ -57,18 +57,22 @@ const strangers: Record<string, (turn: string) => string> = {
   aLiteral: turn => `{ value: ${turn}, more: 1 }`,
   aLiteralInAnotherOrder: turn => `{ more: 1, value: ${turn} }`,
   withAnAccessor: turn => `Object.defineProperty(new Box(0, 1), "value", { get() { say("get"); return ${turn}; } })`,
-  withAnAccessorForTheSecondField: turn => `Object.defineProperty(new Box(${turn}, 1), "more", { get() { say("get more"); return 2; }, set() { say("set more"); } })`,
+  withAnAccessorForTheSecondField: turn =>
+    `Object.defineProperty(new Box(${turn}, 1), "more", { get() { say("get more"); return 2; }, set() { say("set more"); } })`,
   frozen: turn => `Object.freeze(new Box(${turn}, 1))`,
   aChild: turn => `new Child(${turn}, 1)`,
   withMoreNames: turn => `Object.assign(new Box(${turn}, 1), { extra: 1 })`,
   withoutAField: turn => `((box: Box) => { delete (box as Partial<Box>).more; return box; })(new Box(${turn}, 1))`,
   belowAnotherObject: turn => `Object.setPrototypeOf(new Box(${turn}, 1), { other: true })`,
-  createdBelowThePrototype: turn => `Object.create(Box.prototype, { value: { value: ${turn}, writable: true }, more: { value: 1, writable: true } })`,
-  aProxy: turn => `new Proxy(new Box(${turn}, 1), { get(target, key) { say("trap", String(key)); return Reflect.get(target, key); } })`,
+  createdBelowThePrototype: turn =>
+    `Object.create(Box.prototype, { value: { value: ${turn}, writable: true }, more: { value: 1, writable: true } })`,
+  aProxy: turn =>
+    `new Proxy(new Box(${turn}, 1), { get(target, key) { say("trap", String(key)); return Reflect.get(target, key); } })`,
   null: () => `null`,
   undefined: () => `undefined`,
   aNumber: turn => `${turn}`,
-  withVeryManyNames: turn => `((box: any) => { for (let at = 0; at < 70; at++) box["n" + at] = at; return box; })(new Box(${turn}, 1))`,
+  withVeryManyNames: turn =>
+    `((box: any) => { for (let at = 0; at < 70; at++) box["n" + at] = at; return box; })(new Box(${turn}, 1))`,
   withFractions: turn => `new Box(${turn} + 0.5, 1.5)`,
   withTexts: turn => `new Box("v" + ${turn} as never, "m" as never)`,
 };
@@ -77,14 +81,32 @@ const strangers: Record<string, (turn: string) => string> = {
  * A context may write the iteration number as a literal, which TypeScript does not let a block compare with another
  * literal.
  */
-const named = (stretch: Stretch): Stretch => ({ ...stretch, body: turn => `const now: number = ${turn}; ${stretch.body("now")}` });
+const named = (stretch: Stretch): Stretch => ({
+  ...stretch,
+  body: turn => `const now: number = ${turn}; ${stretch.body("now")}`,
+});
 
 export const oneIn = 500;
 
-const fewPlaces = ["once", "often", "loop", "loopOften", "handler", "handlerInALoop", "copiedIntoALoop", "alsoCalledWhereItSeldomRuns", "inAClosure", "method", "loopWithAYield", "loopWithAnAwait", "moduleLoop"];
+const fewPlaces = [
+  "once",
+  "often",
+  "loop",
+  "loopOften",
+  "handler",
+  "handlerInALoop",
+  "copiedIntoALoop",
+  "alsoCalledWhereItSeldomRuns",
+  "inAClosure",
+  "method",
+  "loopWithAYield",
+  "loopWithAnAwait",
+  "moduleLoop",
+];
 
 export function programs(isTyped?: boolean) {
-  const everywhere: Stretch[] = [], inFewPlaces: Stretch[] = [];
+  const everywhere: Stretch[] = [],
+    inFewPlaces: Stretch[] = [];
   let nth = 0;
   for (const effect in effects)
     for (const body in bodies)
@@ -93,8 +115,12 @@ export function programs(isTyped?: boolean) {
           name: `${effect}-${body}-${stranger}`,
           beside: common + bodies[body].replace("E", () => effects[effect]) + "\n",
           before: seed => `let sum = ${seed};`,
-          body: turn => `for (let at = 0; at < 3; at++) sum += work(new Box(at, 1), ${turn}); say(work((${strangers[stranger](turn)}) as unknown as Box, ${turn} + 10));`,
+          body: turn =>
+            `for (let at = 0; at < 3; at++) sum += work(new Box(at, 1), ${turn}); say(work((${strangers[stranger](turn)}) as unknown as Box, ${turn} + 10));`,
           after: `sum + ":" + count + ":" + log.length + ":" + other.value + ":" + bumped + ":" + seenBoxes.size + ":" + steps.next().value`,
         });
-  return alsoWithTypesErased([...inEveryPlace(everywhere.map(named), isTyped), ...inEveryPlace(inFewPlaces.map(named), isTyped, fewPlaces)], isTyped);
+  return alsoWithTypesErased(
+    [...inEveryPlace(everywhere.map(named), isTyped), ...inEveryPlace(inFewPlaces.map(named), isTyped, fewPlaces)],
+    isTyped,
+  );
 }

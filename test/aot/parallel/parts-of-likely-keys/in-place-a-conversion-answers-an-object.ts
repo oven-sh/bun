@@ -2,9 +2,35 @@
 type Item = { id: number; name: string };
 const said: string[] = [];
 const table = new Map<string, number>();
-function look(a: Item, b: Item) { let found = table.get(`${a.id},${b.id}`); if (found === undefined) { found = table.size; table.set(`${a.id},${b.id}`, found); } return found + ":" + [...table.keys()].pop(); }
+function look(a: Item, b: Item) {
+  let found = table.get(`${a.id},${b.id}`);
+  if (found === undefined) {
+    found = table.size;
+    table.set(`${a.id},${b.id}`, found);
+  }
+  return found + ":" + [...table.keys()].pop();
+}
 
-function attempt(a: any, b: any) { try { said.push(look(a, b)); } catch (e) { said.push((e as Error).constructor.name); } }
+function attempt(a: any, b: any) {
+  try {
+    said.push(look(a, b));
+  } catch (e) {
+    said.push((e as Error).constructor.name);
+  }
+}
 (globalThis as any).kept = look;
-attempt({ id: { toString() { return {}; }, valueOf() { return {}; } }, name: "n" }, { id: 2, name: "n" });
+attempt(
+  {
+    id: {
+      toString() {
+        return {};
+      },
+      valueOf() {
+        return {};
+      },
+    },
+    name: "n",
+  },
+  { id: 2, name: "n" },
+);
 console.log(said.join(" | "));

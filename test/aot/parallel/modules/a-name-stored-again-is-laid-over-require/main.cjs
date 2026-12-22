@@ -2,7 +2,9 @@
 "use strict";
 const lib = require("./lib.cjs");
 let resolve = () => undefined;
-resolve = function () { return this.main; };
+resolve = function () {
+  return this.main;
+};
 require.resolve = resolve;
 const main = require.resolve("./lib.cjs");
 console.log(lib.helper(3), typeof main, main.children.length);

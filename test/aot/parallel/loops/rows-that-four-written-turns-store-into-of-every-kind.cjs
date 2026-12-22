@@ -22,7 +22,10 @@ function all(board, rounds) {
   }
   return board;
 }
-const text = board => board.map(row => (row ? Array.from(row, (one, at) => (at in row ? String(one) : "hole")).join(" ") : "none")).join(" / ");
+const text = board =>
+  board
+    .map(row => (row ? Array.from(row, (one, at) => (at in row ? String(one) : "hole")).join(" ") : "none"))
+    .join(" / ");
 const fresh = () => [0, 1, 2, 3].map(y => [0, 1, 2, 3].map(x => y * 40 + x * 7));
 for (let round = 0; round < 30; round++) {
   const board = all(fresh(), 5 + (round % 4));
@@ -50,4 +53,13 @@ odd(board => (board[2] = new Int16Array(3)));
 odd(board => Object.freeze(board[1]));
 odd(board => board.pop());
 odd(board => (board[0] = new Proxy([1, 2, 3, 4], {})));
-odd(board => Object.defineProperty(board[2], 1, { get() { board[2] = [5, 5, 5, 5]; return 6; }, set() {}, configurable: true }));
+odd(board =>
+  Object.defineProperty(board[2], 1, {
+    get() {
+      board[2] = [5, 5, 5, 5];
+      return 6;
+    },
+    set() {},
+    configurable: true,
+  }),
+);

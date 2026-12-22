@@ -12,7 +12,10 @@ const ask = async (how, read) => {
 };
 // The require() runs the body of dep.js for the first time. Nothing runs it again.
 test("one", async () => {
-  vi.doMock("./dep.cjs", async () => { await 0; throw new Error("boom " + ++globalThis.booms); });
+  vi.doMock("./dep.cjs", async () => {
+    await 0;
+    throw new Error("boom " + ++globalThis.booms);
+  });
   step = "1 mocked";
   await ask("import", async () => (await import("./dep.cjs")).flag);
   console.log(step, "bodies", globalThis.bodiesThatRan ?? 0, "users", globalThis.usersThatRan ?? 0);

@@ -26,7 +26,7 @@ console.log(
 );
 const open = fs.opendirSync(folder);
 const names = [];
-for (let entry; (entry = open.readSync()); ) names.push(entry.name);
+for (let entry; (entry = open.readSync());) names.push(entry.name);
 open.closeSync();
 console.log("opendir: " + names.sort().join());
 console.log(

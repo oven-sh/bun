@@ -13,10 +13,18 @@ function tally(text: string, length: number, map: Map<string, any>): void {
   }
 }
 const map = new Map<any, any>();
-map.set(1.5, "a"); map.set(12, "b"); map.set(null, "c"); map.set(undefined, "d"); map.set(2 ** 40, "e"); map.set(Symbol.iterator, "f"); map.set(12n, "g"); map.set(map, "h");
+map.set(1.5, "a");
+map.set(12, "b");
+map.set(null, "c");
+map.set(undefined, "d");
+map.set(2 ** 40, "e");
+map.set(Symbol.iterator, "f");
+map.set(12n, "g");
+map.set(map, "h");
 tally("12121.51.5nullnull", 2, map);
 tally("12121.51.5nullnull", 3, map);
 tally("12121.51.5nullnull", 4, map);
 let out = "";
-for (const [key, value] of map) out += typeof key + ":" + (typeof key === "string" ? key : "") + "=" + String(value === map ? "map" : value) + " ";
+for (const [key, value] of map)
+  out += typeof key + ":" + (typeof key === "string" ? key : "") + "=" + String(value === map ? "map" : value) + " ";
 console.log(map.size, out);

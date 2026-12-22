@@ -21,7 +21,17 @@ function attempt(read: () => unknown): string {
   }
 }
 function show(node: TreeNode): string {
-  return attempt(() => node.parent.pos) + " " + (node.pos + 1) + " " + attempt(() => node.text.length) + " " + (node.open ? "open" : "shut") + " " + String(node.open);
+  return (
+    attempt(() => node.parent.pos) +
+    " " +
+    (node.pos + 1) +
+    " " +
+    attempt(() => node.text.length) +
+    " " +
+    (node.open ? "open" : "shut") +
+    " " +
+    String(node.open)
+  );
 }
 function find(list: TreeNode[], pos: number): TreeNode | undefined {
   for (let i = 0; i < list.length; i++) {

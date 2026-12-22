@@ -4,7 +4,11 @@ const out = [];
 const log = text => out.push(String(text));
 const storage = new AsyncLocalStorage();
 const show = value =>
-  value === null || typeof value !== "object" ? `${typeof value} ${Object.is(value, -0) ? "-0" : String(value)}` : value instanceof Promise ? "promise" : `{${Object.keys(value)}}`;
+  value === null || typeof value !== "object"
+    ? `${typeof value} ${Object.is(value, -0) ? "-0" : String(value)}`
+    : value instanceof Promise
+      ? "promise"
+      : `{${Object.keys(value)}}`;
 
 const ends = [
   undefined,
@@ -51,10 +55,22 @@ async function* awaitsInGenerator(promise) {
 }
 
 const waiters = {
-  then: promise => promise.then(value => log("then " + show(value)), error => log("else " + show(error))),
-  fulfilled: promise => promise.then(value => log("fulfilled " + show(value))).catch(error => log("caught " + show(error))),
-  rejected: promise => promise.catch(error => log("rejected " + show(error))).then(value => log("after " + show(value))),
-  finally: promise => promise.finally(() => log("finally")).then(value => log("then " + show(value)), error => log("else " + show(error))),
+  then: promise =>
+    promise.then(
+      value => log("then " + show(value)),
+      error => log("else " + show(error)),
+    ),
+  fulfilled: promise =>
+    promise.then(value => log("fulfilled " + show(value))).catch(error => log("caught " + show(error))),
+  rejected: promise =>
+    promise.catch(error => log("rejected " + show(error))).then(value => log("after " + show(value))),
+  finally: promise =>
+    promise
+      .finally(() => log("finally"))
+      .then(
+        value => log("then " + show(value)),
+        error => log("else " + show(error)),
+      ),
   all: async promise => {
     try {
       log("all " + (await Promise.all([promise, 1, endsWith(2, 1)])).map(show));
@@ -62,7 +78,8 @@ const waiters = {
       log("all threw " + show(error));
     }
   },
-  allOfMany: async promise => log("settled " + (await Promise.allSettled([promise, promise, endsWith(3, 2)])).map(one => one.status)),
+  allOfMany: async promise =>
+    log("settled " + (await Promise.allSettled([promise, promise, endsWith(3, 2)])).map(one => one.status)),
   race: async promise => {
     try {
       log("race " + show(await Promise.race([promise, endsWith("late", 40)])));
@@ -88,7 +105,11 @@ const waiters = {
     const both = [waiters.await(promise), waiters.then(promise), waiters.await(promise)];
     await Promise.all(both);
   },
-  resolved: promise => new Promise(resolve => resolve(promise)).then(value => log("resolved " + show(value)), error => log("not resolved " + show(error))),
+  resolved: promise =>
+    new Promise(resolve => resolve(promise)).then(
+      value => log("resolved " + show(value)),
+      error => log("not resolved " + show(error)),
+    ),
   generator: async promise => {
     try {
       for await (const value of awaitsInGenerator(promise)) log("step " + show(value));
@@ -138,7 +159,9 @@ let sum = 0;
 for (let round = 0; round < 20; round++) {
   const promises = [];
   for (let k = 0; k < 500; k++) promises.push(endsWith(k % 3 ? k : { k }, k % 4));
-  const reactions = promises.map((promise, k) => (k % 2 ? promise.then(value => (typeof value === "number" ? value : value.k)) : promise));
+  const reactions = promises.map((promise, k) =>
+    k % 2 ? promise.then(value => (typeof value === "number" ? value : value.k)) : promise,
+  );
   for (const value of await Promise.all(reactions)) sum += typeof value === "number" ? value : value.k;
 }
 log(sum);

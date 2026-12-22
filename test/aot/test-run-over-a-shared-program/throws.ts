@@ -2,7 +2,10 @@
 let behindCalls = 0;
 export const countBehindCalls = () => behindCalls;
 export class Failure extends Error {
-  constructor(message: string, public code = 7) {
+  constructor(
+    message: string,
+    public code = 7,
+  ) {
     super(message);
     this.name = "Failure";
   }
@@ -138,7 +141,12 @@ export function readsNull(value: any) {
   return r;
 }
 export function keeps(values: number[], f: () => unknown) {
-  let a = values[0], b = values[1], c = values[2], d = values[3], e = values[4], g = values[5];
+  let a = values[0],
+    b = values[1],
+    c = values[2],
+    d = values[3],
+    e = values[4],
+    g = values[5];
   try {
     f();
   } catch {

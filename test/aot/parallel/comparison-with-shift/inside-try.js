@@ -2,7 +2,11 @@
 function settle(shift, value) {
   let kept = 0;
   try {
-    for (let turn = 0; turn < 4; turn++) { if ((+kept) !== (value >> shift)) { kept = value; } }
+    for (let turn = 0; turn < 4; turn++) {
+      if (+kept !== value >> shift) {
+        kept = value;
+      }
+    }
   } catch (e) {}
   return kept;
 }

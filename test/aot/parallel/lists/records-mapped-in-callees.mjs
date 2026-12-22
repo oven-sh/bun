@@ -39,7 +39,8 @@ function destructure(list, turn) {
 function show(list) {
   return list.length + ":" + list.map(x => JSON.stringify(x)).join("/");
 }
-const records = length => JSON.parse(JSON.stringify(Array.from({ length }, (_, i) => ({ id: i, name: "n" + i, half: i / 2 }))));
+const records = length =>
+  JSON.parse(JSON.stringify(Array.from({ length }, (_, i) => ({ id: i, name: "n" + i, half: i / 2 }))));
 const lists = JSON.parse("[]");
 for (const length of [0, 1, 4, 7]) lists.push(records(length));
 const changes = [

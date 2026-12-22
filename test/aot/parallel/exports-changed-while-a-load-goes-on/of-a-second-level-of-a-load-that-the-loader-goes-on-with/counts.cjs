@@ -1,2 +1,7 @@
 let reads = 0;
-Object.defineProperty(exports, "count", { enumerable: true, get() { return ++reads; } });
+Object.defineProperty(exports, "count", {
+  enumerable: true,
+  get() {
+    return ++reads;
+  },
+});

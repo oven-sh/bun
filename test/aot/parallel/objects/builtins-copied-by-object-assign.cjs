@@ -3,10 +3,20 @@ const tell = (...values) => lines.push(values.map(String).join(" "));
 function who() {
   return this;
 }
-const quiet = Object.assign({}, console, { log() { return "quiet"; } });
+const quiet = Object.assign({}, console, {
+  log() {
+    return "quiet";
+  },
+});
 const numbers = Object.assign({}, Math, { max: () => -1 });
 const spread = { ...JSON, stringify: () => "text" };
-tell(quiet.log("x"), typeof quiet.warn, quiet.warn === console.warn, Object.hasOwn(quiet, "error"), Object.keys(numbers).join());
+tell(
+  quiet.log("x"),
+  typeof quiet.warn,
+  quiet.warn === console.warn,
+  Object.hasOwn(quiet, "error"),
+  Object.keys(numbers).join(),
+);
 tell(spread.stringify({}), typeof spread.parse, JSON.stringify([1]), Math.max(1, 2));
 
 const Lib = {};
@@ -38,7 +48,14 @@ tell(typeof both[0], both[1] === Math, both[2] === quiet);
 const relinked = Object.assign({}, JSON.parse('{"__proto__": {"deep": 3}, "own": 1}'));
 tell(relinked.deep, relinked.own, Object.getPrototypeOf(relinked) === Object.prototype);
 const stored = [];
-const watched = Object.assign({ set a(value) { stored.push(value); } }, { a: 5, b: 6 });
+const watched = Object.assign(
+  {
+    set a(value) {
+      stored.push(value);
+    },
+  },
+  { a: 5, b: 6 },
+);
 tell(stored.join(), watched.b, Object.keys(watched).join());
 
 const name = ["parse", "Int"].join("");

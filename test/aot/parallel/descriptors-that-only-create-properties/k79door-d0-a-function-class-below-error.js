@@ -1,11 +1,20 @@
 "use strict";
-function Fault(text) { this.text = text; }
+function Fault(text) {
+  this.text = text;
+}
 Fault.prototype = Object.create(Error.prototype);
 Fault.prototype.constructor = Fault;
-class Box { constructor(n) { this.held = new Fault("a" + n); } }
+class Box {
+  constructor(n) {
+    this.held = new Fault("a" + n);
+  }
+}
 function tell(box, turns) {
   let lists = 0;
-  for (let i = 0; i < turns; i++) { const held = box.held; if (Array.isArray(held)) lists++; }
+  for (let i = 0; i < turns; i++) {
+    const held = box.held;
+    if (Array.isArray(held)) lists++;
+  }
   return lists;
 }
 const boxes = [];

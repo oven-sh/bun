@@ -37,9 +37,21 @@ const holes = ids.slice(0, 5);
 holes.length = 7;
 console.log(tally(ids, ranks), tally([2147483647, -2147483648, 0], ranks), tally(holes, ranks), tally([], ranks));
 
-const weights = new Map<any, number>([[1, 1], [2147483647, 2], [-2147483648, 4], [0, 8], [0.5, 16], [undefined, 32]]);
+const weights = new Map<any, number>([
+  [1, 1],
+  [2147483647, 2],
+  [-2147483648, 4],
+  [0, 8],
+  [0.5, 16],
+  [undefined, 32],
+]);
 console.log(total([1, 2147483647, -2147483648, 1, 7], weights));
-console.log(total([3, 1, , 0] as number[], weights), total([0.5, 1], weights), total([-0, 7], weights), total([], weights));
+console.log(
+  total([3, 1, , 0] as number[], weights),
+  total([0.5, 1], weights),
+  total([-0, 7], weights),
+  total([], weights),
+);
 console.log(run([1, 2147483647, -2147483648, 1, 7], 7));
 console.log(run([3, 3, , 3] as number[], 4));
 console.log(run([-0, 0], 2));

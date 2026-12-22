@@ -1,6 +1,12 @@
 // The head of the call holds the function in a word of the instance. The member is deleted, the collector runs, and the same site is asked again.
 const said = [];
-function ask(value) { try { return JSON.stringify(value); } catch (e) { return e.constructor.name; } }
+function ask(value) {
+  try {
+    return JSON.stringify(value);
+  } catch (e) {
+    return e.constructor.name;
+  }
+}
 said.push(ask("a"), ask("b"));
 delete JSON.stringify;
 for (let round = 0; round < 4; round++) {

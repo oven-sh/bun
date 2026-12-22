@@ -1,2 +1,2 @@
-import path from 'node:path';
+import path from "node:path";
 export const read = x => path.basename(x);

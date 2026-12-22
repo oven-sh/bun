@@ -13,7 +13,17 @@ function row(label, f) {
     said = "threw " + error.constructor.name + " in the program";
   }
   if (typeof said === "string" && said.startsWith("threw ")) said = said.replace(/:.*/s, "");
-  console.log(String(++at).padStart(3) + " HIDDEN " + label + ": " + JSON.stringify(said) + " | after: " + JSON.stringify(look()) + " | before: " + before);
+  console.log(
+    String(++at).padStart(3) +
+      " HIDDEN " +
+      label +
+      ": " +
+      JSON.stringify(said) +
+      " | after: " +
+      JSON.stringify(look()) +
+      " | before: " +
+      before,
+  );
 }
 class Point {
   constructor(x, y) {
@@ -42,5 +52,9 @@ const path = ["process", "main" + "Module".slice(0, process.argv.length * 6), "e
 row("an exported object", () => attack.storeAtGlobalPath([...path, "state"], "x", 10));
 row("an export", () => attack.storeAtGlobalPath(path, "limit", 50));
 row("an exported function", () => attack.callMethodAtGlobalPath(path, "bump", 3));
-row("an exported class", () => attack.storeAtGlobalPath([...path, "Point", "prototype"], "sum", function () { return -1; }));
+row("an exported class", () =>
+  attack.storeAtGlobalPath([...path, "Point", "prototype"], "sum", function () {
+    return -1;
+  }),
+);
 row("the exports object is replaced", () => attack.storeAtGlobalPath(path.slice(0, 2), "exports", { limit: 7 }));

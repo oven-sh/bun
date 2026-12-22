@@ -2,7 +2,12 @@
 const text = hex => Buffer.from(hex, "hex").toString();
 const handler = () => 1;
 function lay(holder, key, value) {
-  try { holder[key] = value; return "stored"; } catch (error) { return error.name + ": " + error.message.slice(0, 48); }
+  try {
+    holder[key] = value;
+    return "stored";
+  } catch (error) {
+    return error.name + ": " + error.message.slice(0, 48);
+  }
 }
 console.log(typeof handler.once);
 console.log(lay(Object.getPrototypeOf(handler), text("6f6e6365"), () => 2));

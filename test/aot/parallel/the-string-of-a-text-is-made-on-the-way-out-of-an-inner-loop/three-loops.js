@@ -1,6 +1,8 @@
 // The way to the handler leaves three loops.
 function spell(text) {
-  let i = 0, sum = 0, seen = "";
+  let i = 0,
+    sum = 0,
+    seen = "";
   try {
     for (i = 0; i < text.length; i++) {
       seen += text[i];

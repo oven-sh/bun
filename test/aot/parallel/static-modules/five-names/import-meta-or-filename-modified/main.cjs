@@ -1,4 +1,4 @@
-require("./a.js"), require("./other/a.js");
+(require("./a.js"), require("./other/a.js"));
 const row = async (name, load) => {
   try {
     const loaded = await load();

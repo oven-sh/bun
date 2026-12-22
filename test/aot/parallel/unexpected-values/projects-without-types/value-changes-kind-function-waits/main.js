@@ -2,9 +2,12 @@ import { setCurrent, shared } from "./shared.js";
 import { show } from "./show.js";
 import * as waiters from "./waiters.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 async function attempt(label, run) {
   try {
@@ -24,7 +27,15 @@ for (let i = 0; i < 500; i++) {
   await waiters.parameterAroundAnAwait({ value: i }, 0);
   await waiters.bindingAroundAnAwait(0);
 }
-const kinds = { text: "ab", like: { length: "long" }, number: 7, none: null, big: 2n, object: { valueOf: () => 5, length: 9 }, list: [4] };
+const kinds = {
+  text: "ab",
+  like: { length: "long" },
+  number: 7,
+  none: null,
+  big: 2n,
+  object: { valueOf: () => 5, length: 9 },
+  list: [4],
+};
 for (const kind in kinds) {
   shared.list = [1, 2, 3];
   shared.count = 1;
@@ -63,7 +74,12 @@ for (const kind in kinds) {
 
   const loopBox = { value: 1 };
   const gates = [gate(), gate(), gate()];
-  const looping = attempt("loop, " + kind, () => waiters.loopWithAwaits(loopBox, gates.map(each => each.promise)));
+  const looping = attempt("loop, " + kind, () =>
+    waiters.loopWithAwaits(
+      loopBox,
+      gates.map(each => each.promise),
+    ),
+  );
   gates[0].open();
   await gates[0].promise;
   loopBox.value = kinds[kind];

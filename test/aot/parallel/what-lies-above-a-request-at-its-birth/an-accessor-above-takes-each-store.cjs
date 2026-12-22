@@ -35,7 +35,9 @@ let look = () => "";
 
 function ask(port) {
   return new Promise(resolve => {
-    const client = net.connect(port, "127.0.0.1", () => client.write("GET /path HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"));
+    const client = net.connect(port, "127.0.0.1", () =>
+      client.write("GET /path HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"),
+    );
     let text = "";
     client.on("data", chunk => (text += chunk));
     client.on("error", () => {});

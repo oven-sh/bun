@@ -20,7 +20,13 @@ function run(n: number): string {
   const numbers = new Stack<number>(n, n * 2, n * 3);
   const texts = new Stack("a" + n);
   texts.push("b");
-  return [numbers.pop(), numbers.map((item, depth) => item * depth).join("+"), texts.map(text => text.length).join("+"), texts.pop(), numbers.push(1)].join();
+  return [
+    numbers.pop(),
+    numbers.map((item, depth) => item * depth).join("+"),
+    texts.map(text => text.length).join("+"),
+    texts.pop(),
+    numbers.push(1),
+  ].join();
 }
 console.log(run(1));
 console.log(run(50));

@@ -114,7 +114,8 @@ function defined() {
   const list: Item[] = [item(1), item(2), item(3)];
   let sum = 0;
   for (let turn = 0; turn < turns; turn++) {
-    if (turn === 3) Object.defineProperty(list, 6, { value: item(50), writable: true, enumerable: true, configurable: true });
+    if (turn === 3)
+      Object.defineProperty(list, 6, { value: item(50), writable: true, enumerable: true, configurable: true });
     for (let i = 0; i < list.length; i++) sum += valueOf(list[i]);
   }
   return sum;
@@ -168,7 +169,10 @@ function cutOut() {
 }
 function copiedOnceMore() {
   const first: Item[] = [item(1), , item(3)] as Item[];
-  const list = first.slice().slice().map(read => read);
+  const list = first
+    .slice()
+    .slice()
+    .map(read => read);
   let sum = 0;
   for (let turn = 0; turn < turns; turn++) for (let i = 0; i < list.length; i++) sum += valueOf(list[i]);
   return sum;
@@ -224,8 +228,29 @@ function whole() {
 }
 
 for (const run of [
-  storedElsewhere, storedByPattern, storedByHeadOfLoop, storedIfAbsent, lengthened, shortenedAndLengthened, emptiedAndLengthened, emptied,
-  lengthOfPattern, takenAway, defined, written, () => writtenWithValues(turns), mapped, copied, joined, joinedWithSpreadable, cutOut,
-  copiedOnceMore, () => oneOfTwo(true), () => oneOfTwo(false), rowOfSeveral, storedThroughThis, whole,
+  storedElsewhere,
+  storedByPattern,
+  storedByHeadOfLoop,
+  storedIfAbsent,
+  lengthened,
+  shortenedAndLengthened,
+  emptiedAndLengthened,
+  emptied,
+  lengthOfPattern,
+  takenAway,
+  defined,
+  written,
+  () => writtenWithValues(turns),
+  mapped,
+  copied,
+  joined,
+  joinedWithSpreadable,
+  cutOut,
+  copiedOnceMore,
+  () => oneOfTwo(true),
+  () => oneOfTwo(false),
+  rowOfSeveral,
+  storedThroughThis,
+  whole,
 ])
   console.log(run());

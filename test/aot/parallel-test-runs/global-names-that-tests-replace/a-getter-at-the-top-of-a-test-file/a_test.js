@@ -2,7 +2,13 @@
 import { test } from "bun:test";
 let reads = 0;
 const real = Object.getOwnPropertyDescriptor(globalThis, "structuredClone");
-Object.defineProperty(globalThis, "structuredClone", { configurable: true, get() { reads++; return undefined; } });
+Object.defineProperty(globalThis, "structuredClone", {
+  configurable: true,
+  get() {
+    reads++;
+    return undefined;
+  },
+});
 const unused = structuredClone;
 structuredClone;
 Object.defineProperty(globalThis, "structuredClone", real);

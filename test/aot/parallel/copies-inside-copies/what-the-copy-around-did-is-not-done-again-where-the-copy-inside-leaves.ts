@@ -60,7 +60,9 @@ function reads(holder: { range: Span }, pos: number, end: number) {
 }
 const said: string[] = [];
 function show(value: any) {
-  return value === null || typeof value !== "object" ? String(value) : `${value.constructor?.name} ${JSON.stringify(value)}`;
+  return value === null || typeof value !== "object"
+    ? String(value)
+    : `${value.constructor?.name} ${JSON.stringify(value)}`;
 }
 const seen: string[] = [];
 const makers: (() => any)[] = [
@@ -70,8 +72,21 @@ const makers: (() => any)[] = [
   () => Object.freeze(new Span()),
   () => Object.seal(new Span()),
   () => Object.create(new Span()),
-  () => new Proxy(new Span(), { set(target, key, value) { seen.push(`${String(key)}=${value}`); return Reflect.set(target, key, value); } }),
-  () => ({ set pos(value: number) { seen.push(`pos<-${value}`); }, set end(value: number) { seen.push(`end<-${value}`); } }),
+  () =>
+    new Proxy(new Span(), {
+      set(target, key, value) {
+        seen.push(`${String(key)}=${value}`);
+        return Reflect.set(target, key, value);
+      },
+    }),
+  () => ({
+    set pos(value: number) {
+      seen.push(`pos<-${value}`);
+    },
+    set end(value: number) {
+      seen.push(`end<-${value}`);
+    },
+  }),
   () => null,
   () => undefined,
   () => 7,
@@ -80,8 +95,23 @@ const makers: (() => any)[] = [
 ];
 for (let round = 0; round < 3; round++) {
   for (const make of makers) {
-    for (const [pos, end] of [[1, 2], [1.5, 2], [1, "two"], [undefined, 4]] as any[]) {
-      for (const each of [quiet, counts, writes, makes, deep, overQuiet, overCounts, overCountsThenQuiet, overWritesThenQuiet]) {
+    for (const [pos, end] of [
+      [1, 2],
+      [1.5, 2],
+      [1, "two"],
+      [undefined, 4],
+    ] as any[]) {
+      for (const each of [
+        quiet,
+        counts,
+        writes,
+        makes,
+        deep,
+        overQuiet,
+        overCounts,
+        overCountsThenQuiet,
+        overWritesThenQuiet,
+      ]) {
         let line: string;
         try {
           line = show(each(make(), pos, end));
@@ -94,7 +124,18 @@ for (let round = 0; round < 3; round++) {
       let gets = 0;
       try {
         const made = make();
-        line = show(reads({ get range() { gets++; return made; } }, pos, end));
+        line = show(
+          reads(
+            {
+              get range() {
+                gets++;
+                return made;
+              },
+            },
+            pos,
+            end,
+          ),
+        );
       } catch (error: any) {
         line = error.constructor.name;
       }

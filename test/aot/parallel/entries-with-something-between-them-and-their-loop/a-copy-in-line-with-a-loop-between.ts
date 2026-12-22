@@ -1,5 +1,9 @@
 type Stock = Record<string, number>;
-function weigh(n: number): number { let w = 0; for (let i = 0; i < n; i++) w = (w + i) | 0; return w; }
+function weigh(n: number): number {
+  let w = 0;
+  for (let i = 0; i < n; i++) w = (w + i) | 0;
+  return w;
+}
 function tally(stock: Stock, n: number): string {
   const rows = Object.entries(stock);
   let total = weigh(n);

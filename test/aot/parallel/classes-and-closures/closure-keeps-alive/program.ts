@@ -1,6 +1,8 @@
 declare function gc(): void;
 
-interface Body { bytes: number[] }
+interface Body {
+  bytes: number[];
+}
 
 let watched: WeakRef<Body>[] = [];
 let kept: unknown[] = [];
@@ -45,7 +47,10 @@ function aCounterBeside(i: number) {
 }
 function moreThanFourVariables(i: number) {
   const request = body();
-  const a = i, b = i + 1, c = i + 2, d = i + 3;
+  const a = i,
+    b = i + 1,
+    c = i + 2,
+    d = i + 3;
   once(() => request.bytes.length + a);
   return () => a + b + c + d;
 }
@@ -139,7 +144,9 @@ function aCaughtError(i: number) {
   return () => ++count;
 }
 function threeSets(i: number) {
-  let first = body(), second = body(), count = i;
+  let first = body(),
+    second = body(),
+    count = i;
   once(() => {
     first = first;
     return first.bytes.length;
@@ -204,10 +211,46 @@ function startedGenerator(i: number) {
 }
 function fortyVariables(i: number) {
   const request = body();
-  const a0 = i, a1 = i, a2 = i, a3 = i, a4 = i, a5 = i, a6 = i, a7 = i, a8 = i, a9 = i;
-  const b0 = i, b1 = i, b2 = i, b3 = i, b4 = i, b5 = i, b6 = i, b7 = i, b8 = i, b9 = i;
-  const c0 = i, c1 = i, c2 = i, c3 = i, c4 = i, c5 = i, c6 = i, c7 = i, c8 = i, c9 = i;
-  const d0 = i, d1 = i, d2 = i, d3 = i, d4 = i, d5 = i, d6 = i, d7 = i, d8 = i, d9 = i;
+  const a0 = i,
+    a1 = i,
+    a2 = i,
+    a3 = i,
+    a4 = i,
+    a5 = i,
+    a6 = i,
+    a7 = i,
+    a8 = i,
+    a9 = i;
+  const b0 = i,
+    b1 = i,
+    b2 = i,
+    b3 = i,
+    b4 = i,
+    b5 = i,
+    b6 = i,
+    b7 = i,
+    b8 = i,
+    b9 = i;
+  const c0 = i,
+    c1 = i,
+    c2 = i,
+    c3 = i,
+    c4 = i,
+    c5 = i,
+    c6 = i,
+    c7 = i,
+    c8 = i,
+    c9 = i;
+  const d0 = i,
+    d1 = i,
+    d2 = i,
+    d3 = i,
+    d4 = i,
+    d5 = i,
+    d6 = i,
+    d7 = i,
+    d8 = i,
+    d9 = i;
   once(() => request.bytes.length);
   return [
     () => a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9,
@@ -308,7 +351,12 @@ async function judge(name: string, scenario: (i: number) => unknown) {
   gc();
   let alive = 0;
   for (const each of watched) if (each.deref() !== undefined) alive++;
-  const verdict = alive * 4 <= watched.length ? "collected" : alive * 4 >= watched.length * 3 ? "kept" : alive + " of " + watched.length;
+  const verdict =
+    alive * 4 <= watched.length
+      ? "collected"
+      : alive * 4 >= watched.length * 3
+        ? "kept"
+        : alive + " of " + watched.length;
   emitter.emit();
   release();
   let sum = 0;

@@ -31,5 +31,13 @@ class WithField {
     return #hidden in object;
   }
 }
-log.push(new Plain().m(), String(new Counted().m()), typeof Blocked, new Keyed().computed(), String(new WithField().read()), String(WithField.has(new WithField())), String(WithField.has({})));
+log.push(
+  new Plain().m(),
+  String(new Counted().m()),
+  typeof Blocked,
+  new Keyed().computed(),
+  String(new WithField().read()),
+  String(WithField.has(new WithField())),
+  String(WithField.has({})),
+);
 console.log(log.join(" . "));

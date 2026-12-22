@@ -1,6 +1,9 @@
 const { expect, jest, test } = require("bun:test");
 const { basename } = require("node:path");
-const keys = () => Object.keys(require.cache).map(path => basename(path)).join(" ");
+const keys = () =>
+  Object.keys(require.cache)
+    .map(path => basename(path))
+    .join(" ");
 const parentOf = path => {
   const { parent } = require.cache[require.resolve(path)];
   return parent && basename(parent.id);

@@ -1,4 +1,4 @@
-const n = (value) => Number(process.argv[8] ?? value);
+const n = value => Number(process.argv[8] ?? value);
 function run(turns) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -9,7 +9,9 @@ function run(turns) {
     if (last !== null) last();
     seen += count;
     count += 2;
-    last = () => { count += 1; };
+    last = () => {
+      count += 1;
+    };
   }
   return seen + " " + count + " " + work;
 }

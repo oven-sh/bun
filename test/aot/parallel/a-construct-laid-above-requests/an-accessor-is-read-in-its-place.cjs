@@ -7,9 +7,24 @@ let log = [];
 const said = [];
 for (const name of ["url", "method", "complete"]) {
   let held;
-  Object.defineProperty(above, name, { configurable: true, get() { return held; }, set(value) { held = value; log.push(name); } });
+  Object.defineProperty(above, name, {
+    configurable: true,
+    get() {
+      return held;
+    },
+    set(value) {
+      held = value;
+      log.push(name);
+    },
+  });
 }
-Object.defineProperty(above, "_construct", { configurable: true, get() { log.push("_construct"); return undefined; } });
+Object.defineProperty(above, "_construct", {
+  configurable: true,
+  get() {
+    log.push("_construct");
+    return undefined;
+  },
+});
 
 const server = http.createServer((req, res) => {
   said.push(log.join(","));

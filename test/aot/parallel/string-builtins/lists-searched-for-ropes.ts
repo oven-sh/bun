@@ -1,6 +1,10 @@
 // Lists searched for strings of every make: ropes, pieces, wide strings and flat ones among elements of every make, in empty lists and behind other values.
-function Holder(this: any) { this.list = []; }
-Holder.prototype.places = function (x: any) { return this.list.indexOf(x) + (this.list.includes(x) ? "+" : "-"); };
+function Holder(this: any) {
+  this.list = [];
+}
+Holder.prototype.places = function (x: any) {
+  return this.list.indexOf(x) + (this.list.includes(x) ? "+" : "-");
+};
 const quote = process.argv.length > 99 ? "'" : '"';
 const base = "abcabdbabc";
 const makers: ((word: string) => any)[] = [

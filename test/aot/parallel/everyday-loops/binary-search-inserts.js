@@ -3,7 +3,8 @@ function insertAll(values) {
   const list = [];
   let looks = 0;
   for (const value of values) {
-    let low = 0, high = list.length;
+    let low = 0,
+      high = list.length;
     while (low < high) {
       const middle = (low + high) >>> 1;
       looks++;

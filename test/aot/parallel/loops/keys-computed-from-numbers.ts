@@ -71,12 +71,40 @@ function* steps(list: number[], x: number, width: number) {
   for (let i = 0; i < 3; i++) yield list[i * width + x];
 }
 
-const numbers = [0, 1, 2, 3, 6, -1, -0, 0.5, 2.5, 1 << 20, (1 << 20) + 1, 2 ** 31 - 1, 2 ** 31, 2 ** 32, 2 ** 53, 1e300, NaN, Infinity];
+const numbers = [
+  0,
+  1,
+  2,
+  3,
+  6,
+  -1,
+  -0,
+  0.5,
+  2.5,
+  1 << 20,
+  (1 << 20) + 1,
+  2 ** 31 - 1,
+  2 ** 31,
+  2 ** 32,
+  2 ** 53,
+  1e300,
+  NaN,
+  Infinity,
+];
 const said: string[] = [];
 for (const a of numbers) {
   for (const b of numbers) {
     const grid = new Grid(a, b, flat, rows);
-    said.push([grid.near(2, 1), grid.around(2, 1), new Grid(6, 6, flat, rows).near(a, b), new Grid(6, 6, flat, rows).around(a, b), grid.growing(1), grid.growing(2)].join());
+    said.push(
+      [
+        grid.near(2, 1),
+        grid.around(2, 1),
+        new Grid(6, 6, flat, rows).near(a, b),
+        new Grid(6, 6, flat, rows).around(a, b),
+        grid.growing(1),
+        grid.growing(2),
+      ].join(),
+    );
     said.push([window3(flat, a, 1, b), window3(flat, 1, a, b), store(a, b), [...steps(flat, a, b)]].join());
   }
   shared = a;

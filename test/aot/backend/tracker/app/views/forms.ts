@@ -37,7 +37,8 @@ export function issueFormView(
   invalid: string[],
 ): string {
   const issues = `/p/${project.slug}/issues`;
-  const option = (value: string | number, name: string, selected: boolean) => `<option value="${value}"${selected ? " selected" : ""}>${name}</option>`;
+  const option = (value: string | number, name: string, selected: boolean) =>
+    `<option value="${value}"${selected ? " selected" : ""}>${name}</option>`;
   return `<nav class="breadcrumb"><a href="/">Projects</a> / <a href="${issues}">${escape(project.name)}</a> / ${
     number === null ? "New issue" : `<a href="${issues}/${number}">#${number}</a> / Edit`
   }</nav>
@@ -53,7 +54,10 @@ ${
     : `<label>State <select name="state">${option("open", "open", values.state === "open")}${option("closed", "closed", values.state === "closed")}</select></label>\n`
 }<fieldset><legend>Labels</legend>
 ${labels
-  .map(label => `<label><input type="checkbox" name="labels" value="${escape(label.name)}"${values.labels.includes(label.name) ? " checked" : ""}> ${escape(label.name)}</label>`)
+  .map(
+    label =>
+      `<label><input type="checkbox" name="labels" value="${escape(label.name)}"${values.labels.includes(label.name) ? " checked" : ""}> ${escape(label.name)}</label>`,
+  )
   .join("\n")}
 </fieldset>
 <label>Assignee <input name="assignee" value="${escape(values.assignee)}" placeholder="login"></label>

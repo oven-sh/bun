@@ -17,7 +17,10 @@ class Folder {
   }
 }
 function run(name) {
-  const root = new Folder("root"), a = new Folder(name, root), b = new Folder(name + 2, a), c = new Folder("c", root);
+  const root = new Folder("root"),
+    a = new Folder(name, root),
+    b = new Folder(name + 2, a),
+    c = new Folder("c", root);
   c.add(b);
   return [b.path, root.children.map(one => one.name).join("+"), a.children.length, b.parent.parent === root].join();
 }

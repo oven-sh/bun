@@ -13,41 +13,243 @@ type Walked = { text: string; made?: string; found: Found[] };
 
 const maxDepth = 2;
 const wellKnown = new Map<symbol, string>();
-for (const name of Object.getOwnPropertyNames(Symbol)) if (typeof (Symbol as any)[name] === "symbol") wellKnown.set((Symbol as any)[name], "Symbol." + name);
+for (const name of Object.getOwnPropertyNames(Symbol))
+  if (typeof (Symbol as any)[name] === "symbol") wellKnown.set((Symbol as any)[name], "Symbol." + name);
 const isIdentifier = (text: string) => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(text);
 const keyText = (key: string | symbol) => (typeof key === "symbol" ? wellKnown.get(key) : JSON.stringify(key));
-const member = (base: string, key: string | symbol) => (typeof key === "string" && isIdentifier(key) ? base + "." + key : base + "[" + keyText(key) + "]");
+const member = (base: string, key: string | symbol) =>
+  typeof key === "string" && isIdentifier(key) ? base + "." + key : base + "[" + keyText(key) + "]";
 
 // Reading these opens a file, a channel or a debugger.
-const neverRead = /^(stdin|openStdin|mainModule|binding|_linkedBinding|dlopen|debugPort|report|channel|connected|webkitURL)$/;
+const neverRead =
+  /^(stdin|openStdin|mainModule|binding|_linkedBinding|dlopen|debugPort|report|channel|connected|webkitURL)$/;
 // A compiled program has no ShadowRealm. The others are the global object again, belong to the file rather than the
 // realm, or are installed by the fuzzer's runner.
-const skippedRoots = new Set(["ShadowRealm", "globalThis", "self", "window", "global", "Loader", "$", "require", "module", "exports", "__filename", "__dirname", "onmessage", "onerror", "name"]);
+const skippedRoots = new Set([
+  "ShadowRealm",
+  "globalThis",
+  "self",
+  "window",
+  "global",
+  "Loader",
+  "$",
+  "require",
+  "module",
+  "exports",
+  "__filename",
+  "__dirname",
+  "onmessage",
+  "onerror",
+  "name",
+]);
 // These depend on the machine, on how the program was started, or on what the executable contains.
-const skippedBases = /^(process\.env|Bun\.env|process\.versions|process\.release|process\.argv|process\.execArgv|Bun\.argv|require\.cache)$/;
+const skippedBases =
+  /^(process\.env|Bun\.env|process\.versions|process\.release|process\.argv|process\.execArgv|Bun\.argv|require\.cache)$/;
 
 const made: readonly string[] = [
-  `new URL("http://a.example/b?c=d#e")`, `new URLSearchParams("a=b")`, `new Headers({ a: "b" })`, `new Request("http://a.example/")`, `new Response("a")`, `new Blob(["a"])`, `new File(["a"], "a.txt")`, `new FormData()`,
-  `new TextDecoder()`, `new TextEncoder()`, `new AbortController()`, `new AbortController().signal`, `new Event("a")`, `new CustomEvent("a", { detail: 1 })`, `new EventTarget()`, `new MessageChannel()`, `new MessageChannel().port1`,
-  `new ErrorEvent("a")`, `new MessageEvent("a")`, `new CloseEvent("a")`, `new DOMException("a")`, `new BroadcastChannel("a")`, `new ReadableStream()`, `new WritableStream()`, `new TransformStream()`, `new ReadableStream().getReader()`,
-  `new Date(0)`, `/a/g`, `new Map()`, `new Set()`, `new WeakMap()`, `new WeakSet()`, `new WeakRef({})`, `new Error("a")`, `new TypeError("a")`, `new AggregateError([])`, `new ArrayBuffer(8)`, `new SharedArrayBuffer(8)`, `new Uint8Array(2)`, `new Float64Array(2)`,
-  `new DataView(new ArrayBuffer(8))`, `new Proxy({}, {})`, `Promise.resolve(1)`, `new String("ab")`, `new Number(1)`, `new Boolean(true)`, `Object(Symbol.iterator)`, `Object(1n)`, `[1, 2]`, `[1, 2].values()`, `new Map().entries()`, `new Set().values()`, `"a".matchAll(/a/g)`,
-  `"ab"[Symbol.iterator]()`, `(function () { return arguments; })(1, 2)`, `(function () { "use strict"; return arguments; })(1, 2)`, `function () {}`, `() => 1`, `class {}`, `async function () {}`, `function* () {}`, `(function* () {})()`, `(async function* () {})()`,
-  `(function () {}).bind(null)`, `/(?<a>a)/d.exec("a")`, `/(?<a>a)/d.exec("a").groups`, `/(?<a>a)/d.exec("a").indices`, `Object.getOwnPropertyDescriptor({ a: 1 }, "a")`, `Object.entries({ a: 1 })[0]`, `new Intl.NumberFormat()`, `new Intl.DateTimeFormat()`, `new Intl.Collator()`,
-  `new Intl.DateTimeFormat().resolvedOptions()`, `new Intl.Locale("en")`, `new Intl.Segmenter()`, `Iterator.from([1])`, `[1].values().map(each => each)`, `new FinalizationRegistry(() => {})`, `structuredClone({ a: 1 })`, `JSON.parse('{"a":1}')`,
-  `Buffer.alloc(2)`, `Buffer.from("ab")`, `process.memoryUsage()`, `process.cpuUsage()`, `process.hrtime()`, `process.resourceUsage()`, `process.config`, `process.features`, `process.stdout`, `process.stderr`,
-  `process.emitWarning`, `process.nextTick`, `process.allowedNodeEnvironmentFlags`, `process.getActiveResourcesInfo()`, `process.title`, `performance.timeOrigin`, `performance.toJSON()`, `performance.mark("a")`, `performance.timing`, `performance.eventLoopUtilization()`,
-  `Bun.version`, `Bun.file("a")`, `Bun.stdout`, `Bun.stderr`, `Bun.stdin`, `new Bun.Glob("*")`, `new Bun.Transpiler()`, `new Bun.CryptoHasher("sha256")`, `Bun.hash`, `Bun.password`, `Bun.semver`, `Bun.TOML`, `Bun.unsafe`, `Bun.dns`, `Bun.nanoseconds()`, `Bun.inspect`, `Bun.inspect.custom`,
-  `new Bun.ArrayBufferSink()`, `Bun.color`, `new Bun.Cookie("a", "b")`, `new Bun.CookieMap()`, `Bun.S3Client`, `Bun.s3`, `Bun.sql`, `Bun.redis`, `Bun.which`, `Bun.spawnSync`, `Bun.FFI`, `Bun.SHA256`, `new Bun.SHA256()`, `new Bun.MD5()`,
-  `require("node:fs").statSync(".")`, `require("node:fs").statSync(".", { bigint: true })`, `require("node:fs").readdirSync(".", { withFileTypes: true })[0]`, `new (require("node:events"))()`, `new (require("node:stream").Readable)()`, `new (require("node:stream").Writable)()`, `new (require("node:stream").Duplex)()`,
-  `new (require("node:stream").Transform)()`, `new (require("node:stream").PassThrough)()`, `require("node:os").cpus()[0]`, `require("node:os").userInfo()`, `require("node:os").networkInterfaces()`, `require("node:os").constants`, `require("node:path").parse("/a/b.c")`, `require("node:url").parse("http://a.example/b?c")`,
-  `require("node:util").inspect`, `require("node:util").promisify`, `new (require("node:util").TextDecoder)()`, `require("node:util").parseArgs({ args: [] })`, `require("node:crypto").createHash("sha256")`, `require("node:crypto").createHmac("sha256", "a")`, `require("node:crypto").randomBytes(2)`, `require("node:crypto").webcrypto`,
-  `require("node:crypto").createSecretKey(Buffer.alloc(16))`, `require("node:crypto").generateKeyPairSync("ed25519").publicKey`, `require("node:zlib").createGzip()`, `require("node:zlib").constants`, `new (require("node:async_hooks").AsyncLocalStorage)()`, `new (require("node:async_hooks").AsyncResource)("a")`,
-  `require("node:http").createServer()`, `new (require("node:http").Agent)()`, `require("node:http").globalAgent`, `new (require("node:http").IncomingMessage)(null)`, `new (require("node:http").ServerResponse)({})`, `new (require("node:http").OutgoingMessage)()`, `require("node:http").STATUS_CODES`, `require("node:net").createServer()`, `new (require("node:net").Socket)()`,
-  `new (require("node:net").BlockList)()`, `new (require("node:net").SocketAddress)()`, `new (require("node:string_decoder").StringDecoder)()`, `require("node:querystring").parse("a=b")`, `require("node:vm").createContext({})`, `setTimeout(() => {}, 0)`, `setImmediate(() => {})`,
-  `require("node:worker_threads")`, `new (require("node:worker_threads").MessageChannel)().port1`, `require("node:perf_hooks").performance`, `require("node:perf_hooks").createHistogram()`, `require("node:module")`, `require("node:module").createRequire("/a/b.js")`, `require`, `module`, `require.main`, `require.extensions`, `require.resolve`,
-  `require("node:child_process").spawnSync("true")`, `require("node:readline").createInterface({ input: new (require("node:stream").Readable)({ read() {} }) })`, `require("node:tty")`, `require("node:dgram").createSocket("udp4")`, `require("node:dns").getServers()`, `new (require("node:dns").Resolver)()`, `require("node:assert").AssertionError`, `new (require("node:assert").AssertionError)({ message: "a" })`,
-  `require("node:diagnostics_channel").channel("a")`, `require("node:tls").createSecureContext()`, `require("node:tls").rootCertificates`, `require("node:v8").getHeapStatistics()`, `require("node:buffer").constants`, `new (require("node:buffer").Blob)(["a"])`, `require("node:timers")`, `require("node:constants")`,
+  `new URL("http://a.example/b?c=d#e")`,
+  `new URLSearchParams("a=b")`,
+  `new Headers({ a: "b" })`,
+  `new Request("http://a.example/")`,
+  `new Response("a")`,
+  `new Blob(["a"])`,
+  `new File(["a"], "a.txt")`,
+  `new FormData()`,
+  `new TextDecoder()`,
+  `new TextEncoder()`,
+  `new AbortController()`,
+  `new AbortController().signal`,
+  `new Event("a")`,
+  `new CustomEvent("a", { detail: 1 })`,
+  `new EventTarget()`,
+  `new MessageChannel()`,
+  `new MessageChannel().port1`,
+  `new ErrorEvent("a")`,
+  `new MessageEvent("a")`,
+  `new CloseEvent("a")`,
+  `new DOMException("a")`,
+  `new BroadcastChannel("a")`,
+  `new ReadableStream()`,
+  `new WritableStream()`,
+  `new TransformStream()`,
+  `new ReadableStream().getReader()`,
+  `new Date(0)`,
+  `/a/g`,
+  `new Map()`,
+  `new Set()`,
+  `new WeakMap()`,
+  `new WeakSet()`,
+  `new WeakRef({})`,
+  `new Error("a")`,
+  `new TypeError("a")`,
+  `new AggregateError([])`,
+  `new ArrayBuffer(8)`,
+  `new SharedArrayBuffer(8)`,
+  `new Uint8Array(2)`,
+  `new Float64Array(2)`,
+  `new DataView(new ArrayBuffer(8))`,
+  `new Proxy({}, {})`,
+  `Promise.resolve(1)`,
+  `new String("ab")`,
+  `new Number(1)`,
+  `new Boolean(true)`,
+  `Object(Symbol.iterator)`,
+  `Object(1n)`,
+  `[1, 2]`,
+  `[1, 2].values()`,
+  `new Map().entries()`,
+  `new Set().values()`,
+  `"a".matchAll(/a/g)`,
+  `"ab"[Symbol.iterator]()`,
+  `(function () { return arguments; })(1, 2)`,
+  `(function () { "use strict"; return arguments; })(1, 2)`,
+  `function () {}`,
+  `() => 1`,
+  `class {}`,
+  `async function () {}`,
+  `function* () {}`,
+  `(function* () {})()`,
+  `(async function* () {})()`,
+  `(function () {}).bind(null)`,
+  `/(?<a>a)/d.exec("a")`,
+  `/(?<a>a)/d.exec("a").groups`,
+  `/(?<a>a)/d.exec("a").indices`,
+  `Object.getOwnPropertyDescriptor({ a: 1 }, "a")`,
+  `Object.entries({ a: 1 })[0]`,
+  `new Intl.NumberFormat()`,
+  `new Intl.DateTimeFormat()`,
+  `new Intl.Collator()`,
+  `new Intl.DateTimeFormat().resolvedOptions()`,
+  `new Intl.Locale("en")`,
+  `new Intl.Segmenter()`,
+  `Iterator.from([1])`,
+  `[1].values().map(each => each)`,
+  `new FinalizationRegistry(() => {})`,
+  `structuredClone({ a: 1 })`,
+  `JSON.parse('{"a":1}')`,
+  `Buffer.alloc(2)`,
+  `Buffer.from("ab")`,
+  `process.memoryUsage()`,
+  `process.cpuUsage()`,
+  `process.hrtime()`,
+  `process.resourceUsage()`,
+  `process.config`,
+  `process.features`,
+  `process.stdout`,
+  `process.stderr`,
+  `process.emitWarning`,
+  `process.nextTick`,
+  `process.allowedNodeEnvironmentFlags`,
+  `process.getActiveResourcesInfo()`,
+  `process.title`,
+  `performance.timeOrigin`,
+  `performance.toJSON()`,
+  `performance.mark("a")`,
+  `performance.timing`,
+  `performance.eventLoopUtilization()`,
+  `Bun.version`,
+  `Bun.file("a")`,
+  `Bun.stdout`,
+  `Bun.stderr`,
+  `Bun.stdin`,
+  `new Bun.Glob("*")`,
+  `new Bun.Transpiler()`,
+  `new Bun.CryptoHasher("sha256")`,
+  `Bun.hash`,
+  `Bun.password`,
+  `Bun.semver`,
+  `Bun.TOML`,
+  `Bun.unsafe`,
+  `Bun.dns`,
+  `Bun.nanoseconds()`,
+  `Bun.inspect`,
+  `Bun.inspect.custom`,
+  `new Bun.ArrayBufferSink()`,
+  `Bun.color`,
+  `new Bun.Cookie("a", "b")`,
+  `new Bun.CookieMap()`,
+  `Bun.S3Client`,
+  `Bun.s3`,
+  `Bun.sql`,
+  `Bun.redis`,
+  `Bun.which`,
+  `Bun.spawnSync`,
+  `Bun.FFI`,
+  `Bun.SHA256`,
+  `new Bun.SHA256()`,
+  `new Bun.MD5()`,
+  `require("node:fs").statSync(".")`,
+  `require("node:fs").statSync(".", { bigint: true })`,
+  `require("node:fs").readdirSync(".", { withFileTypes: true })[0]`,
+  `new (require("node:events"))()`,
+  `new (require("node:stream").Readable)()`,
+  `new (require("node:stream").Writable)()`,
+  `new (require("node:stream").Duplex)()`,
+  `new (require("node:stream").Transform)()`,
+  `new (require("node:stream").PassThrough)()`,
+  `require("node:os").cpus()[0]`,
+  `require("node:os").userInfo()`,
+  `require("node:os").networkInterfaces()`,
+  `require("node:os").constants`,
+  `require("node:path").parse("/a/b.c")`,
+  `require("node:url").parse("http://a.example/b?c")`,
+  `require("node:util").inspect`,
+  `require("node:util").promisify`,
+  `new (require("node:util").TextDecoder)()`,
+  `require("node:util").parseArgs({ args: [] })`,
+  `require("node:crypto").createHash("sha256")`,
+  `require("node:crypto").createHmac("sha256", "a")`,
+  `require("node:crypto").randomBytes(2)`,
+  `require("node:crypto").webcrypto`,
+  `require("node:crypto").createSecretKey(Buffer.alloc(16))`,
+  `require("node:crypto").generateKeyPairSync("ed25519").publicKey`,
+  `require("node:zlib").createGzip()`,
+  `require("node:zlib").constants`,
+  `new (require("node:async_hooks").AsyncLocalStorage)()`,
+  `new (require("node:async_hooks").AsyncResource)("a")`,
+  `require("node:http").createServer()`,
+  `new (require("node:http").Agent)()`,
+  `require("node:http").globalAgent`,
+  `new (require("node:http").IncomingMessage)(null)`,
+  `new (require("node:http").ServerResponse)({})`,
+  `new (require("node:http").OutgoingMessage)()`,
+  `require("node:http").STATUS_CODES`,
+  `require("node:net").createServer()`,
+  `new (require("node:net").Socket)()`,
+  `new (require("node:net").BlockList)()`,
+  `new (require("node:net").SocketAddress)()`,
+  `new (require("node:string_decoder").StringDecoder)()`,
+  `require("node:querystring").parse("a=b")`,
+  `require("node:vm").createContext({})`,
+  `setTimeout(() => {}, 0)`,
+  `setImmediate(() => {})`,
+  `require("node:worker_threads")`,
+  `new (require("node:worker_threads").MessageChannel)().port1`,
+  `require("node:perf_hooks").performance`,
+  `require("node:perf_hooks").createHistogram()`,
+  `require("node:module")`,
+  `require("node:module").createRequire("/a/b.js")`,
+  `require`,
+  `module`,
+  `require.main`,
+  `require.extensions`,
+  `require.resolve`,
+  `require("node:child_process").spawnSync("true")`,
+  `require("node:readline").createInterface({ input: new (require("node:stream").Readable)({ read() {} }) })`,
+  `require("node:tty")`,
+  `require("node:dgram").createSocket("udp4")`,
+  `require("node:dns").getServers()`,
+  `new (require("node:dns").Resolver)()`,
+  `require("node:assert").AssertionError`,
+  `new (require("node:assert").AssertionError)({ message: "a" })`,
+  `require("node:diagnostics_channel").channel("a")`,
+  `require("node:tls").createSecureContext()`,
+  `require("node:tls").rootCertificates`,
+  `require("node:v8").getHeapStatistics()`,
+  `require("node:buffer").constants`,
+  `new (require("node:buffer").Blob)(["a"])`,
+  `require("node:timers")`,
+  `require("node:constants")`,
 ];
 
 const families: Record<string, (found: Found, name: string) => string> = {
@@ -75,26 +277,63 @@ const families: Record<string, (found: Found, name: string) => string> = {
 function rootsOfRunningBun(): Root[] {
   const roots: Root[] = [];
   // In a separate file each is created once, in a variable.
-  made.forEach((text, index) => roots.push({ text: "made" + index, made: text, read: () => (0, eval)("(" + text + ")") }));
-  for (const key of Object.getOwnPropertyNames(globalThis)) if (isIdentifier(key) && !skippedRoots.has(key)) roots.push({ text: key, read: () => (globalThis as any)[key] });
+  made.forEach((text, index) =>
+    roots.push({ text: "made" + index, made: text, read: () => (0, eval)("(" + text + ")") }),
+  );
+  for (const key of Object.getOwnPropertyNames(globalThis))
+    if (isIdentifier(key) && !skippedRoots.has(key)) roots.push({ text: key, read: () => (globalThis as any)[key] });
   roots.push({ text: "globalThis", read: () => globalThis, only: true });
-  const modules = (require("node:module").builtinModules as string[]).filter(name => !/^(bun:|internal|_|node:test|test|repl|node:repl|inspector|trace_events|wasi|sqlite|node:sqlite|vm$|node:vm$)/.test(name) && !name.includes("/"));
-  for (const name of [...new Set(modules.map(name => name.replace(/^node:/, "")))]) roots.push({ text: `require("node:${name}")`, read: () => require("node:" + name) });
-  for (const name of ["bun:ffi", "bun:jsc", "bun:sqlite"]) roots.push({ text: `require("${name}")`, read: () => require(name) });
-  for (const name of ["fs/promises", "path/posix", "path/win32", "stream/promises", "stream/web", "timers/promises", "util/types", "dns/promises", "readline/promises", "assert/strict"]) roots.push({ text: `require("node:${name}")`, read: () => require("node:" + name) });
+  const modules = (require("node:module").builtinModules as string[]).filter(
+    name =>
+      !/^(bun:|internal|_|node:test|test|repl|node:repl|inspector|trace_events|wasi|sqlite|node:sqlite|vm$|node:vm$)/.test(
+        name,
+      ) && !name.includes("/"),
+  );
+  for (const name of [...new Set(modules.map(name => name.replace(/^node:/, "")))])
+    roots.push({ text: `require("node:${name}")`, read: () => require("node:" + name) });
+  for (const name of ["bun:ffi", "bun:jsc", "bun:sqlite"])
+    roots.push({ text: `require("${name}")`, read: () => require(name) });
+  for (const name of [
+    "fs/promises",
+    "path/posix",
+    "path/win32",
+    "stream/promises",
+    "stream/web",
+    "timers/promises",
+    "util/types",
+    "dns/promises",
+    "readline/promises",
+    "assert/strict",
+  ])
+    roots.push({ text: `require("node:${name}")`, read: () => require("node:" + name) });
   return roots;
 }
 
 function walk(found: Found[], seen: Set<unknown>, text: string, object: unknown, depth: number, only: boolean) {
-  if ((typeof object !== "object" && typeof object !== "function") || object === null || seen.has(object) || skippedBases.test(text)) return;
+  if (
+    (typeof object !== "object" && typeof object !== "function") ||
+    object === null ||
+    seen.has(object) ||
+    skippedBases.test(text)
+  )
+    return;
   seen.add(object);
   let keys: (string | symbol)[];
   try {
-    keys = Reflect.ownKeys(object).filter(key => keyText(key) !== undefined && key !== "ShadowRealm").slice(0, 400);
+    keys = Reflect.ownKeys(object)
+      .filter(key => keyText(key) !== undefined && key !== "ShadowRealm")
+      .slice(0, 400);
   } catch {
     return;
   }
-  for (const key of keys) found.push({ base: text, key: keyText(key)!, read: member(text, key), copied: member("copy", key), mayBeRead: typeof key !== "string" || !neverRead.test(key) });
+  for (const key of keys)
+    found.push({
+      base: text,
+      key: keyText(key)!,
+      read: member(text, key),
+      copied: member("copy", key),
+      mayBeRead: typeof key !== "string" || !neverRead.test(key),
+    });
   if (depth >= maxDepth || only) return;
   for (const key of keys) {
     if (typeof key === "string" && (neverRead.test(key) || /^\d+$/.test(key))) continue;
@@ -138,7 +377,10 @@ let walked: Walked[] | undefined;
 export function generate(random: Random): { file: string; text: string } {
   if (!walked) {
     const folder = mkdtempSync(join(tmpdir(), "written-names-"));
-    Bun.spawnSync([process.execPath, import.meta.path, join(folder, "walked.json")], { stdout: "ignore", stderr: "ignore" });
+    Bun.spawnSync([process.execPath, import.meta.path, join(folder, "walked.json")], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
     walked = JSON.parse(readFileSync(join(folder, "walked.json"), "utf8")) as Walked[];
     rmSync(folder, { recursive: true });
   }

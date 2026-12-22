@@ -82,7 +82,8 @@ async function judge(name: string, start: (i: number) => Promise<number>): Promi
   gc();
   let alive = 0;
   for (const each of watched) if (each.deref()) alive++;
-  const verdict = alive <= 2 ? "collected" : alive === watched.length ? "kept" : alive + " of " + watched.length + " kept";
+  const verdict =
+    alive <= 2 ? "collected" : alive === watched.length ? "kept" : alive + " of " + watched.length + " kept";
   open();
   let sum = 0;
   for (const each of running) sum += await each;

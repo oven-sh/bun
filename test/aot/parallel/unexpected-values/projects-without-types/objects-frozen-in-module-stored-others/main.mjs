@@ -3,9 +3,12 @@ import shown from "./show.cjs";
 import sloppy from "./stores.cjs";
 import * as strict from "./stores.mjs";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 const { attempt } = shown;
 console.log("modes", sloppy.mode, strict.mode);

@@ -2,7 +2,11 @@ import { test, vi } from "bun:test";
 const turns = async count => {
   for (let turn = 0; turn < count; turn++) await new Promise(done => setImmediate(done));
 };
-const short = error => "threw " + String(error.message).replace(/\/\S*\//g, "").slice(0, 30);
+const short = error =>
+  "threw " +
+  String(error.message)
+    .replace(/\/\S*\//g, "")
+    .slice(0, 30);
 const required = name => {
   try {
     return String(require(name).label);

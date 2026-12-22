@@ -1,1 +1,3 @@
-exports.then = function (resolve) { resolve(6); };
+exports.then = function (resolve) {
+  resolve(6);
+};

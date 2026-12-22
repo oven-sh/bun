@@ -40,4 +40,7 @@ for (const document of documents) {
     same += +(summary(part + " \n\t\r ") === summary(own));
   }
 }
-console.log(same, documents.reduce((sum, document) => sum + 3 * (document.length + 1), 0));
+console.log(
+  same,
+  documents.reduce((sum, document) => sum + 3 * (document.length + 1), 0),
+);

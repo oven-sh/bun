@@ -58,7 +58,10 @@ function markOf(folder: string) {
   const lines = readFileSync(join(folder, "todo.txt"), "utf8").trimEnd().split(/\r?\n/);
   const marks = lines.map(line => {
     const [, one, other] = /^"([^"]+)" \| "([^"]+)": \S/.exec(line) ?? [];
-    if (other === undefined) throw new Error(`${folder}/todo.txt has a line that is not of the form \`"<words>" | "<the words for them>": <why>\``);
+    if (other === undefined)
+      throw new Error(
+        `${folder}/todo.txt has a line that is not of the form \`"<words>" | "<the words for them>": <why>\``,
+      );
     return [one, other];
   });
   return (outcome: unknown) =>

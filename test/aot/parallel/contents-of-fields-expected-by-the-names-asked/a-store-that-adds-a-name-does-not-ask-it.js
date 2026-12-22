@@ -1,15 +1,31 @@
 const { EventEmitter } = require("node:events");
 const seed = Number(process.argv[2] ?? 3);
 class Reply {
-  constructor(start) { this.replyCode = start; this.replySent = false; }
-  askHeader(name) { return name.length + this.replyCode; }
-  get isShut() { return this.replySent; }
+  constructor(start) {
+    this.replyCode = start;
+    this.replySent = false;
+  }
+  askHeader(name) {
+    return name.length + this.replyCode;
+  }
+  get isShut() {
+    return this.replySent;
+  }
 }
 const shell = {
-  get status() { return this.inner.replyCode; },
-  get done() { return this.inner.isShut; },
-  ask(name) { return this.inner.askHeader(name); },
-  mark(value) { this.inner.lateName = value; return this.inner.replyCode; },
+  get status() {
+    return this.inner.replyCode;
+  },
+  get done() {
+    return this.inner.isShut;
+  },
+  ask(name) {
+    return this.inner.askHeader(name);
+  },
+  mark(value) {
+    this.inner.lateName = value;
+    return this.inner.replyCode;
+  },
 };
 function wrap(inner) {
   const made = Object.create(shell);

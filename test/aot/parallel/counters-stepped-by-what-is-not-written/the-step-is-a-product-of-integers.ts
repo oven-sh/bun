@@ -8,7 +8,8 @@ function times(a: number, b: number): number {
 }
 function run(text: string, from: number, scale: number): string {
   const log: unknown[] = [];
-  let at = from, turns = 0;
+  let at = from,
+    turns = 0;
   while (at < 1e18 && at > -1e18) {
     if (++turns > 7) break;
     log.push(text.charCodeAt(at), Object.is(at, -0) ? "-0" : at);

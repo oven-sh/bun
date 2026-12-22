@@ -1,7 +1,10 @@
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 const said = [];
 const above = Object.create(Array.prototype);
-above.push = function (...given) { said.push("push"); return Array.prototype.push.apply(this, given); };
+above.push = function (...given) {
+  said.push("push");
+  return Array.prototype.push.apply(this, given);
+};
 class Shelf {
   constructor(parent) {
     const made = [];
@@ -16,7 +19,7 @@ function gather(n, change) {
   said.push(sum);
   return result;
 }
-const changes = [(k) => k, (k) => k * 2];
+const changes = [k => k, k => k * 2];
 let kept = null;
 for (let round = 0; round < 12; round++) kept = unseen(gather(3, changes[round % 2]));
 console.log(said.slice(-8).join(","), typeof kept);

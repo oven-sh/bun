@@ -1,14 +1,38 @@
 // Getters that the flow analysis cannot list: they come out of a place nobody sees, or there are too many of them.
 const hidden: Record<string, unknown> = {};
-(globalThis as any)[process.argv.length > 99 ? process.argv[9] : "makers"] = { plain: () => () => "plain", bound: () => (function (this: unknown) { return "bound"; }).bind(null), native: () => Math.random, none: () => undefined };
+(globalThis as any)[process.argv.length > 99 ? process.argv[9] : "makers"] = {
+  plain: () => () => "plain",
+  bound: () =>
+    function (this: unknown) {
+      return "bound";
+    }.bind(null),
+  native: () => Math.random,
+  none: () => undefined,
+};
 function withUnknownGetter(kind: string): { readonly value: unknown; own: number } {
-    const made = { own: 1 } as { readonly value: unknown; own: number };
-    Object.defineProperty(made, "value", { get: (globalThis as any).makers[kind](), enumerable: true, configurable: true });
-    return made;
+  const made = { own: 1 } as { readonly value: unknown; own: number };
+  Object.defineProperty(made, "value", {
+    get: (globalThis as any).makers[kind](),
+    enumerable: true,
+    configurable: true,
+  });
+  return made;
 }
-const plain = withUnknownGetter("plain"), bound = withUnknownGetter("bound"), native = withUnknownGetter("native"), none = withUnknownGetter("none");
-function read(o: { readonly value: unknown }) { return o.value; }
-console.log(read(plain), read(bound), typeof read(native), read(none), Object.keys(none).join(), typeof Object.getOwnPropertyDescriptor(none, "value")!.get);
+const plain = withUnknownGetter("plain"),
+  bound = withUnknownGetter("bound"),
+  native = withUnknownGetter("native"),
+  none = withUnknownGetter("none");
+function read(o: { readonly value: unknown }) {
+  return o.value;
+}
+console.log(
+  read(plain),
+  read(bound),
+  typeof read(native),
+  read(none),
+  Object.keys(none).join(),
+  typeof Object.getOwnPropertyDescriptor(none, "value")!.get,
+);
 
 const makers: (() => number)[] = [];
 makers.push(() => 0);
@@ -92,9 +116,14 @@ makers.push(() => 77);
 makers.push(() => 78);
 makers.push(() => 79);
 const many = {} as Record<"a" | "b", number>;
-function define(target: object, name: string, index: number) { Object.defineProperty(target, name, { get: makers[index], enumerable: true, configurable: true }); }
-define(many, "a", 7); define(many, "b", 79);
-function readMany() { return many.a + many.b; }
+function define(target: object, name: string, index: number) {
+  Object.defineProperty(target, name, { get: makers[index], enumerable: true, configurable: true });
+}
+define(many, "a", 7);
+define(many, "b", 79);
+function readMany() {
+  return many.a + many.b;
+}
 let sum = 0;
 for (let i = 0; i < 1000; i++) sum += readMany();
 define(many, "a", 8);

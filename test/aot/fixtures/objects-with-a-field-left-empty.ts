@@ -113,14 +113,45 @@ export function tried(label: string, run: () => unknown) {
 
 export function round(label: string) {
   console.log(label);
-  console.log("  literals made before:", attempt(() => readOptions(options)));
-  console.log("  literals made now:", attempt(() => readOptions(listOf(makeOptions))));
-  console.log("  instances made before:", attempt(() => readPoints(points)), attempt(() => readThroughChain(points)));
-  console.log("  instances made now:", attempt(() => readPoints(listOf(makePoint))));
-  console.log("  objects of a function made before:", attempt(() => readOptions(olds)));
-  console.log("  objects of a function made now:", attempt(() => readOptions(listOf(makeOld))));
+  console.log(
+    "  literals made before:",
+    attempt(() => readOptions(options)),
+  );
+  console.log(
+    "  literals made now:",
+    attempt(() => readOptions(listOf(makeOptions))),
+  );
+  console.log(
+    "  instances made before:",
+    attempt(() => readPoints(points)),
+    attempt(() => readThroughChain(points)),
+  );
+  console.log(
+    "  instances made now:",
+    attempt(() => readPoints(listOf(makePoint))),
+  );
+  console.log(
+    "  objects of a function made before:",
+    attempt(() => readOptions(olds)),
+  );
+  console.log(
+    "  objects of a function made now:",
+    attempt(() => readOptions(listOf(makeOld))),
+  );
   const stored = [listOf(makeOptions), listOf(makeOld)];
   const storedPoints = listOf(makePoint);
-  console.log("  stores:", attempt(() => storeIntoOptions(stored[0])), attempt(() => storeIntoOptions(stored[1])), attempt(() => storeIntoPoints(storedPoints)));
-  console.log("  behind the stores:", attempt(() => readOptions(stored[0])), "|", attempt(() => readOptions(stored[1])), "|", attempt(() => readPoints(storedPoints)));
+  console.log(
+    "  stores:",
+    attempt(() => storeIntoOptions(stored[0])),
+    attempt(() => storeIntoOptions(stored[1])),
+    attempt(() => storeIntoPoints(storedPoints)),
+  );
+  console.log(
+    "  behind the stores:",
+    attempt(() => readOptions(stored[0])),
+    "|",
+    attempt(() => readOptions(stored[1])),
+    "|",
+    attempt(() => readPoints(storedPoints)),
+  );
 }

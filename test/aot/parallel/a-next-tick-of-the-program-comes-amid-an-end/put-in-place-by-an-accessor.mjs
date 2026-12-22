@@ -2,7 +2,8 @@
 import http from "node:http";
 const original = process.nextTick;
 const turn = () => new Promise(resolve => setImmediate(resolve));
-let name = "", seen = [];
+let name = "",
+  seen = [];
 const server = http.createServer((req, res) => {
   const own = res[name];
   let isReplaced = false;
@@ -12,7 +13,9 @@ const server = http.createServer((req, res) => {
       if (!isReplaced) {
         isReplaced = true;
         process.nextTick = function (callback, ...all) {
-          seen.push(callback.name + " " + all.map(one => (one === res ? "res" : one === req ? "req" : typeof one)).join(","));
+          seen.push(
+            callback.name + " " + all.map(one => (one === res ? "res" : one === req ? "req" : typeof one)).join(","),
+          );
           return original.call(this, callback, ...all);
         };
       }

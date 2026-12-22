@@ -1,1 +1,2 @@
-exports.shared = "d"; exports.onlyD = 1;
+exports.shared = "d";
+exports.onlyD = 1;

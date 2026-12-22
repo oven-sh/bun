@@ -1,1 +1,1 @@
-exports.twice = (x) => x + x;
+exports.twice = x => x + x;

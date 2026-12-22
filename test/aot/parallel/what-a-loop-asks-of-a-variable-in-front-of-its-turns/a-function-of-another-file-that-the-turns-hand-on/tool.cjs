@@ -1,4 +1,4 @@
 exports.lay = value => {
   exports.held = value;
 };
-(exports.held = turn => turn + 10);
+exports.held = turn => turn + 10;

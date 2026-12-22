@@ -1,2 +1,4 @@
 import { v } from "./dep";
-export function readV() { return v(); }
+export function readV() {
+  return v();
+}

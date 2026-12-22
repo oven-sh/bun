@@ -16,6 +16,15 @@ for (var name in exports) {
   exports["kind of " + name] = typeof require;
 }
 console.log(Object.keys(exports).sort().join());
-console.log(exports.right0(4), exports.up1, exports.shown2, String(exports.kept2), exports["kind of down1"], typeof module, module === tables[2], place);
+console.log(
+  exports.right0(4),
+  exports.up1,
+  exports.shown2,
+  String(exports.kept2),
+  exports["kind of down1"],
+  typeof module,
+  module === tables[2],
+  place,
+);
 module.late = "stored on the last table";
 console.log(tables[2].late, exports.late, Object.keys(exports).length);

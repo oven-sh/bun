@@ -1,1 +1,2 @@
-export const width = 1, length = 2;
+export const width = 1,
+  length = 2;

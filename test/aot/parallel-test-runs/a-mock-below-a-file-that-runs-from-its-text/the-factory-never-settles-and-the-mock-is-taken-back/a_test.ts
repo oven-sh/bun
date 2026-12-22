@@ -1,8 +1,12 @@
 // The fetch that waits for the factory is let go when the mock is taken back.
 import { test, vi } from "bun:test";
 // Runs the event loop that many times: jobs, unhandled rejections and immediates run each time, and no clock decides.
-const spinEventLoop = async (count = 20) => { while (count-- > 0) await new Promise(done => setImmediate(done)); };
-const asked = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>(), called = Promise.withResolvers<void>();
+const spinEventLoop = async (count = 20) => {
+  while (count-- > 0) await new Promise(done => setImmediate(done));
+};
+const asked = Promise.withResolvers<void>(),
+  gate = Promise.withResolvers<void>(),
+  called = Promise.withResolvers<void>();
 Bun.plugin({
   name: "slow",
   setup(build) {
@@ -16,7 +20,11 @@ Bun.plugin({
   },
 });
 test("a", async () => {
-  vi.doMock("./tax", () => { console.log("factory runs"); called.resolve(); return new Promise(() => {}); });
+  vi.doMock("./tax", () => {
+    console.log("factory runs");
+    called.resolve();
+    return new Promise(() => {});
+  });
   const reader = import("./reader");
   await asked.promise;
   gate.resolve();

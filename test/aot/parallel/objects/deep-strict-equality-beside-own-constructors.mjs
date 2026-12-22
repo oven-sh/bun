@@ -21,7 +21,12 @@ class Marked {
   }
 }
 function own(object, constructor) {
-  return Object.defineProperty(object, "constructor", { value: constructor, enumerable: false, configurable: true, writable: true });
+  return Object.defineProperty(object, "constructor", {
+    value: constructor,
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
 }
 let asked = 0;
 const made = {
@@ -70,10 +75,18 @@ for (const word of ["late", "later"]) {
   const two = own({ id: 1, note: "n" }, Order);
   const three = Object.defineProperty({ id: 1, note: "n" }, "hidden", { value: 1, enumerable: false });
   one[word] = two[word] = three[word] = word;
-  console.log(word, [one, two, three].map(left => [one, two, three].map(right => (isDeepStrictEqual(left, right) ? "=" : ".")).join("")).join(" "));
+  console.log(
+    word,
+    [one, two, three]
+      .map(left => [one, two, three].map(right => (isDeepStrictEqual(left, right) ? "=" : ".")).join(""))
+      .join(" "),
+  );
 }
 const marks = [null, Order, Refund, Marked, Object];
-for (const left of marks) console.log(marks.map(right => (isDeepStrictEqual(new Marked(1, left), new Marked(1, right)) ? "same" : "other")).join(" "));
+for (const left of marks)
+  console.log(
+    marks.map(right => (isDeepStrictEqual(new Marked(1, left), new Marked(1, right)) ? "same" : "other")).join(" "),
+  );
 
 const later = new Order(5);
 console.log(isDeepStrictEqual(new Order(5), later));

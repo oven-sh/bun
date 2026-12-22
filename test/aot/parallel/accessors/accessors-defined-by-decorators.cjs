@@ -1,12 +1,25 @@
 // Property decorators define accessors, or nothing, under names that constructors store: births do not wait for such a field.
 const said = [];
-const __decorate = (decorators, target, key) => { for (const decorator of decorators) decorator(target, key); };
+const __decorate = (decorators, target, key) => {
+  for (const decorator of decorators) decorator(target, key);
+};
 const underscored = (target, key) => {
   const hidden = "_" + key;
-  Object.defineProperty(target, key, { get() { return this[hidden]; }, set(value) { this[hidden] = value; }, configurable: true, enumerable: true });
+  Object.defineProperty(target, key, {
+    get() {
+      return this[hidden];
+    },
+    set(value) {
+      this[hidden] = value;
+    },
+    configurable: true,
+    enumerable: true,
+  });
 };
 const lists = [];
-const listed = (target, key) => { lists.push(key); };
+const listed = (target, key) => {
+  lists.push(key);
+};
 class Watched {
   constructor(wood, legs) {
     this.below = undefined;
@@ -41,7 +54,17 @@ class Basket {
   }
   static weave(key) {
     const inside = "kept " + key;
-    Object.defineProperty(this.prototype, key, { enumerable: true, configurable: true, set(value) { this.recount(); this[inside] = value; }, get() { return this[inside]; } });
+    Object.defineProperty(this.prototype, key, {
+      enumerable: true,
+      configurable: true,
+      set(value) {
+        this.recount();
+        this[inside] = value;
+      },
+      get() {
+        return this[inside];
+      },
+    });
   }
 }
 const woven = (target, key) => target.constructor.weave(key);
@@ -66,7 +89,11 @@ let Late = class Late {
   }
 };
 __decorate([], Late.prototype, "value", void 0);
-const makers = { Watched: wood => new Watched(wood, 1), Plain: wood => new Plain(wood, 1), Hamper: wood => new Hamper(wood, 1) };
+const makers = {
+  Watched: wood => new Watched(wood, 1),
+  Plain: wood => new Plain(wood, 1),
+  Hamper: wood => new Hamper(wood, 1),
+};
 function depth(stool) {
   let sum = 0;
   while (stool) {
@@ -87,7 +114,14 @@ for (const [name, make] of Object.entries(makers)) {
     }
     sum += depth(last);
   }
-  said.push(name, sum, Object.keys(make(1)).join(), JSON.stringify(make(2)), "nails" in make(1), Object.hasOwn(make(1), "nails"));
+  said.push(
+    name,
+    sum,
+    Object.keys(make(1)).join(),
+    JSON.stringify(make(2)),
+    "nails" in make(1),
+    Object.hasOwn(make(1), "nails"),
+  );
 }
 const late = () => {
   let sum = 0;
@@ -103,10 +137,24 @@ said.push(late());
 delete Late.prototype.value;
 said.push(late());
 Object.defineProperty(Late.prototype, "other", { value: 2, writable: false, configurable: true });
-"use strict";
-said.push((() => { try { return late(); } catch (error) { return error.constructor.name; } })(), lists.join());
+("use strict");
+said.push(
+  (() => {
+    try {
+      return late();
+    } catch (error) {
+      return error.constructor.name;
+    }
+  })(),
+  lists.join(),
+);
 const own = new Plain(1, 2);
-Object.defineProperty(own, "nails", { get() { return 11; }, configurable: true });
+Object.defineProperty(own, "nails", {
+  get() {
+    return 11;
+  },
+  configurable: true,
+});
 said.push(depth(own), Object.keys(own).join());
 delete own.nails;
 said.push(Object.keys(own).join(), own.nails);

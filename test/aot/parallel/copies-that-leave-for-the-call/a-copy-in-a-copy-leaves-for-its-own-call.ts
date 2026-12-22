@@ -24,7 +24,19 @@ class Pipe {
     this.meter = meter;
   }
 }
-const meters: unknown[] = [new Meter(1, "m"), new Dial(2), { reading: 3 }, new Meter(4, "m"), { get reading() { return 5; } }, Object.create(new Meter(6, "m")), new Meter(7, "m")];
+const meters: unknown[] = [
+  new Meter(1, "m"),
+  new Dial(2),
+  { reading: 3 },
+  new Meter(4, "m"),
+  {
+    get reading() {
+      return 5;
+    },
+  },
+  Object.create(new Meter(6, "m")),
+  new Meter(7, "m"),
+];
 const pipes: Pipe[] = meters.map((meter, place) => new Pipe("pipe " + place, meter as Meter));
 let calls = 0;
 function plainReadingIn(pipe: Pipe): number {

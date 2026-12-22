@@ -11,7 +11,8 @@ function makeFilter(taps) {
     return sum;
   };
 }
-const f = makeFilter([0.1, 0.2, 0.4, 0.2, 0.1]), g = makeFilter([0.5, 0.25]);
+const f = makeFilter([0.1, 0.2, 0.4, 0.2, 0.1]),
+  g = makeFilter([0.5, 0.25]);
 let total = 0;
 for (let i = 0; i < 50; i++) total = total * 0.5 + f(i * 0.5) - g(i);
 console.log(total, f(1), g(2));

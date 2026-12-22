@@ -30,7 +30,11 @@ const hashOf = (bytes: Uint8Array | string) => new Bun.CryptoHasher("sha256").up
 
 /** The machine code of the image inside an executable. The image begins with eight known bytes; its header holds its size and where its code lies. */
 export function codeOfImage(executable: Buffer): Buffer {
-  for (let at = executable.indexOf("BUNAOT01", 0, "latin1"); at >= 0; at = executable.indexOf("BUNAOT01", at + 1, "latin1")) {
+  for (
+    let at = executable.indexOf("BUNAOT01", 0, "latin1");
+    at >= 0;
+    at = executable.indexOf("BUNAOT01", at + 1, "latin1")
+  ) {
     if (at + 64 > executable.length) break;
     const imageSize = Number(executable.readBigUInt64LE(at + 32));
     const codeOffset = Number(executable.readBigUInt64LE(at + 40));
@@ -62,7 +66,14 @@ async function build(bun: string, program: string, work: string, flags: string[]
   await using child = Bun.spawn({
     cmd: [bun, "build", "--compile", "--aot", ...flags, `--aot-out=${ir}`, program, "--outfile", executable],
     cwd: dirname(program),
-    env: { PATH: process.env.PATH, HOME: work, NO_COLOR: "1", BUN_ENABLE_CRASH_REPORTING: "0", DO_NOT_TRACK: "1", BUN_JSC_aotMapFilePath: map },
+    env: {
+      PATH: process.env.PATH,
+      HOME: work,
+      NO_COLOR: "1",
+      BUN_ENABLE_CRASH_REPORTING: "0",
+      DO_NOT_TRACK: "1",
+      BUN_JSC_aotMapFilePath: map,
+    },
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
@@ -70,7 +81,8 @@ async function build(bun: string, program: string, work: string, flags: string[]
   const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
   try {
     // A build that fails the same way on both sides is the same output.
-    if (exitCode !== 0) return { ir: "", functions: new Map(), failure: hashOf((stdout + stderr).replaceAll(work, "")) };
+    if (exitCode !== 0)
+      return { ir: "", functions: new Map(), failure: hashOf((stdout + stderr).replaceAll(work, "")) };
     const parts = readdirSync(work).filter(name => name.startsWith("program.ir")).sort(); // prettier-ignore
     return {
       ir: hashOf(parts.map(name => hashOf(readFileSync(join(work, name)))).join()),
@@ -81,7 +93,13 @@ async function build(bun: string, program: string, work: string, flags: string[]
   }
 }
 
-export async function compareBuilds(before: string, after: string, program: string, work: string, flags: string[] = []): Promise<Outcome> {
+export async function compareBuilds(
+  before: string,
+  after: string,
+  program: string,
+  work: string,
+  flags: string[] = [],
+): Promise<Outcome> {
   // Both builds use a folder of the same name, one after the other: a path of another length is another program.
   const was = await build(before, program, join(work, "build"), flags);
   const is = await build(after, program, join(work, "build"), flags);
@@ -104,7 +122,13 @@ export async function compareBuilds(before: string, after: string, program: stri
   return { difference: { program, what, functions: [...resized, ...rewritten] }, builtByNeither: false };
 }
 
-export async function compareProgram(before: string, after: string, program: string, work: string, flags: string[] = []): Promise<Difference | undefined> {
+export async function compareProgram(
+  before: string,
+  after: string,
+  program: string,
+  work: string,
+  flags: string[] = [],
+): Promise<Difference | undefined> {
   return (await compareBuilds(before, after, program, work, flags)).difference;
 }
 
@@ -132,7 +156,9 @@ if (import.meta.main) {
     console.error("usage: bun test/aot/tools/same-output.ts --before <bun> --after <bun> [<program or folder>..]");
     process.exit(2);
   }
-  const programs = (positionals.length ? positionals : [join(import.meta.dir, "..", "perf", "idioms")]).flatMap(path => programsIn(resolve(path)));
+  const programs = (positionals.length ? positionals : [join(import.meta.dir, "..", "perf", "idioms")]).flatMap(path =>
+    programsIn(resolve(path)),
+  );
   const work = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "same-output-")));
   const differences: Difference[] = [];
   let unbuilt = 0;

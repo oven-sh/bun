@@ -2,7 +2,10 @@ import { test, vi, mock } from "bun:test";
 test("a", async () => {
   mock.module("./b.js", () => ({ b: "mocked" }));
   vi.doMock("./k.js", () => ({ x: "first" }));
-  const k = (await import("./k.js")).x, one = await import("one"), two = await import("two"), three = await import("three");
+  const k = (await import("./k.js")).x,
+    one = await import("one"),
+    two = await import("two"),
+    three = await import("three");
   console.log("SAID loaded", k, "|", one.p(), ".", two.p(), ".", three.p());
   vi.doUnmock("./k.js");
   mock.module("./k.js", () => ({ x: "second" }));

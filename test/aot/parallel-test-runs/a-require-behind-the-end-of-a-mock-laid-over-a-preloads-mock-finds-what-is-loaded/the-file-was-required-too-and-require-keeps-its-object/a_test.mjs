@@ -5,6 +5,10 @@ test("t", async () => {
   said.push(before === globalThis.got);
   vi.doMock("./g.cjs", () => ({ word: "own" }));
   vi.doUnmock("./g.cjs");
-  said.push(require("./g.cjs") === globalThis.got, require("./g.cjs") === before, Object.prototype.toString.call(require("./g.cjs")));
+  said.push(
+    require("./g.cjs") === globalThis.got,
+    require("./g.cjs") === before,
+    Object.prototype.toString.call(require("./g.cjs")),
+  );
   console.log("SAID " + said.join(" ") + " " + (globalThis.runs ?? 0));
 });

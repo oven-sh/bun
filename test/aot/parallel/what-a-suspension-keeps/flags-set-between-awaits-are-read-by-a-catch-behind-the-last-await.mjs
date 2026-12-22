@@ -1,7 +1,14 @@
 let litter = [];
-function make(x) { litter = [{ x }, { x }]; return { x }; }
+function make(x) {
+  litter = [{ x }, { x }];
+  return { x };
+}
 async function tally(list, check, later) {
-  let sawOdd = false, sawBig = false, sawZero = false, sawThree = false, sawLast = false;
+  let sawOdd = false,
+    sawBig = false,
+    sawZero = false,
+    sawThree = false,
+    sawLast = false;
   let count = 0;
   try {
     for (let i = 0; i < list.length; i++) {
@@ -44,12 +51,21 @@ for (let round = 0; round < Number(process.argv[2] ?? 1); round++) {
   let n = 0;
   for (let k = -1; k < 14; k++) {
     for (let start = 0; start < 3; start++) {
-      const list = Array.from({ length: 8 }, (_, i) => i === k ? Promise.reject("at " + i) : Promise.resolve(i * 2 + start));
-      const check = length => { if (k === 8) throw "checked " + length; };
-      const later = step => { if (k === 8 + step) throw "later " + step; };
+      const list = Array.from({ length: 8 }, (_, i) =>
+        i === k ? Promise.reject("at " + i) : Promise.resolve(i * 2 + start),
+      );
+      const check = length => {
+        if (k === 8) throw "checked " + length;
+      };
+      const later = step => {
+        if (k === 8 + step) throw "later " + step;
+      };
       const said = await tally(list, check, later);
       if (!round) lines.push(said);
-      else if (said !== lines[n]) { console.log("DIFFERS IN ROUND", round, said, lines[n]); process.exit(1); }
+      else if (said !== lines[n]) {
+        console.log("DIFFERS IN ROUND", round, said, lines[n]);
+        process.exit(1);
+      }
       n++;
     }
   }

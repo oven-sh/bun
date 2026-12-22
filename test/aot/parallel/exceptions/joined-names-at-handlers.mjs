@@ -59,7 +59,13 @@ for (let i = 0; i < 3; i++) {
     console.log(error.name);
   }
 }
-for (const [water, turns] of [[0, 2], [5, 6], [null, 3], [2, 4], [null, 5]]) {
+for (const [water, turns] of [
+  [0, 2],
+  [5, 6],
+  [null, 3],
+  [2, 4],
+  [null, 5],
+]) {
   try {
     console.log(filled(water, turns));
   } catch (error) {

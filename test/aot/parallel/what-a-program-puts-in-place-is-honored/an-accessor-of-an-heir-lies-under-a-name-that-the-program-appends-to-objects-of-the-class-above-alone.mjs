@@ -9,7 +9,8 @@ class Heir extends Readable {
 }
 class Lower extends Heir {}
 const made = [new Heir(), new Lower()];
-const ask = () => made.map(stream => `${stream.destroyed} ${stream.closed} ${stream.readable} ${stream.extra}`).join(" | ");
+const ask = () =>
+  made.map(stream => `${stream.destroyed} ${stream.closed} ${stream.readable} ${stream.extra}`).join(" | ");
 console.log("in front:", ask());
 const grown = new Readable({ read() {} });
 grown.extra = 1;

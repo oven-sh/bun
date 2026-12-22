@@ -2,7 +2,8 @@ import { nextTurns } from "../host.ts";
 function bench(request: Request, n: number) {
   let s = 0;
   for (let i = 0; i < n; i++) {
-    s += request.url.length + request.method.length; if (request.headers !== undefined) s++;
+    s += request.url.length + request.method.length;
+    if (request.headers !== undefined) s++;
   }
   return s;
 }

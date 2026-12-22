@@ -91,8 +91,18 @@ const built = new RegExp(`^(?:${joined})$`);
 // What only the run knows stays unknown.
 register("YEAR", `^year-${new Date(0).getUTCFullYear()}$`);
 
-console.log(patterns[numbers.EITHER].source, patterns[numbers.EITHER].test("abc"), patterns[numbers.EITHER].test("a1"), patterns[numbers.DIGITS].test("7"));
-console.log(registry.compile("TAG").source, registry.compile("LINE").source, registry.compile("LINE").test("<b>  "), registry.compile("LINE").test("<B>"));
+console.log(
+  patterns[numbers.EITHER].source,
+  patterns[numbers.EITHER].test("abc"),
+  patterns[numbers.EITHER].test("a1"),
+  patterns[numbers.DIGITS].test("7"),
+);
+console.log(
+  registry.compile("TAG").source,
+  registry.compile("LINE").source,
+  registry.compile("LINE").test("<b>  "),
+  registry.compile("LINE").test("<B>"),
+);
 console.log(color.source, color.test("a green b"), color.test("grey"));
 console.log(words.pattern().source, words.pattern().test("a two"), words.pattern().test("three"));
 console.log(prefixed.pattern().source, prefixed.pattern().test("item-12"), prefixed.pattern().test("item-"));

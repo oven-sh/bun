@@ -1,1 +1,3 @@
-exports.it = function part() { return "part"; };
+exports.it = function part() {
+  return "part";
+};

@@ -2,13 +2,13 @@ const handlers = [];
 function install(callback) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
-  handlers.push((n) => callback(n));
+  handlers.push(n => callback(n));
   return work;
 }
 function boot(base) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
-  install(async (x) => (x + base) | 0);
+  install(async x => (x + base) | 0);
   return work;
 }
 function dig(depth) {

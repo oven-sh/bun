@@ -10,7 +10,12 @@ const name = ["B", "un"].join(process.argv.length > 99 ? "x" : "");
 const values = Object.values(globalThis);
 const index = Object.keys(globalThis).indexOf(name);
 const source = values[index];
-const x = { build() { return { success: "own", outputs: [] }; }, ...source };
+const x = {
+  build() {
+    return { success: "own", outputs: [] };
+  },
+  ...source,
+};
 try {
   const result = await x.build({ entrypoints: [entry] });
   console.log(result.success, result.outputs.length);

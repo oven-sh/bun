@@ -1,6 +1,12 @@
 import { jest, test, vi } from "bun:test";
 jest.mock("./place.mjs", () => ({ ...jest.requireActual("./place.mjs"), rate: 9 }));
-const say = (name, it) => console.log("SAID", name, it.rate, [it.later(), it.defaulted(), it.resolved(), it.made()].join(" ").replaceAll(import.meta.dir, "HERE"));
+const say = (name, it) =>
+  console.log(
+    "SAID",
+    name,
+    it.rate,
+    [it.later(), it.defaulted(), it.resolved(), it.made()].join(" ").replaceAll(import.meta.dir, "HERE"),
+  );
 test("the original has an import.meta of its own", async () => {
   say("mocked", await import("./place.mjs"));
   const actual = await vi.importActual("./place.mjs");

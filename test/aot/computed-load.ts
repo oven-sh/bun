@@ -98,9 +98,7 @@ export function computedLoads(part: number) {
       expect(await testRun(String(directory), [])).toEqual([...loaded, ...ofTests]);
     });
 
-  const forms = [
-    ["as one program", "TestRunLayers:0"],
-  ];
+  const forms = [["as one program", "TestRunLayers:0"]];
 
   if (part === 1)
     test("an executable refuses them", async () => {

@@ -336,38 +336,36 @@ function entriesOfStreams(pick: <T>(from: readonly T[]) => T): Entry[] {
       `new ${kind === "old" || kind === "request" ? "Readable" : base}($options)`,
       `new ${kind === "old" || kind === "request" ? "Transform" : base}($options)`,
       `Readable.from(["a", "b"], $options)`,
-    ].map(
-      (made): Entry => ({
-        imports: [streams, emitters],
-        make: [`let raw = {};`, `const other = {};`],
-        watched: [
-          {
-            who: "options",
-            names: namesOfOptionsOfStreams,
-          },
-        ],
-        run: [
-          `raw = ${made}; raw.on("error", error => said("error event " + words(error)));`,
-          `said(Object.keys(raw).join()); said([raw.readableHighWaterMark, raw.writableHighWaterMark, raw.readableObjectMode, raw.writableObjectMode, raw.readable, raw.writable, raw.destroyed].join());`,
-          `raw.on("data", chunk => said("data " + chunk)); raw.on("close", () => said("closed")); raw.write?.("w"); raw.end?.();`,
-          later,
-        ],
-        deeds: [
-          "",
-          `throw new Error("from the hand");`,
-          `options.objectMode = true;`,
-          `options.highWaterMark = 0;`,
-          `options.read = function () { said("another read"); this.push(null); };`,
-          `options.write = (chunk, encoding, done) => { said("another write"); done(); };`,
-          `options.destroy = (error, done) => { said("another destroy"); done(error); };`,
-          `options.autoDestroy = false;`,
-          `options.emitClose = false;`,
-          `options.signal = AbortSignal.abort(new Error("given up"));`,
-          `options.readable = false;`,
-          `options.writable = false;`,
-        ],
-      }),
-    ),
+    ].map((made): Entry => ({
+      imports: [streams, emitters],
+      make: [`let raw = {};`, `const other = {};`],
+      watched: [
+        {
+          who: "options",
+          names: namesOfOptionsOfStreams,
+        },
+      ],
+      run: [
+        `raw = ${made}; raw.on("error", error => said("error event " + words(error)));`,
+        `said(Object.keys(raw).join()); said([raw.readableHighWaterMark, raw.writableHighWaterMark, raw.readableObjectMode, raw.writableObjectMode, raw.readable, raw.writable, raw.destroyed].join());`,
+        `raw.on("data", chunk => said("data " + chunk)); raw.on("close", () => said("closed")); raw.write?.("w"); raw.end?.();`,
+        later,
+      ],
+      deeds: [
+        "",
+        `throw new Error("from the hand");`,
+        `options.objectMode = true;`,
+        `options.highWaterMark = 0;`,
+        `options.read = function () { said("another read"); this.push(null); };`,
+        `options.write = (chunk, encoding, done) => { said("another write"); done(); };`,
+        `options.destroy = (error, done) => { said("another destroy"); done(error); };`,
+        `options.autoDestroy = false;`,
+        `options.emitClose = false;`,
+        `options.signal = AbortSignal.abort(new Error("given up"));`,
+        `options.readable = false;`,
+        `options.writable = false;`,
+      ],
+    })),
   ];
 }
 

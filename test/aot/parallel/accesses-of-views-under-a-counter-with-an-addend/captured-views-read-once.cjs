@@ -14,7 +14,8 @@ const make = function (global) {
     }
   }
   function store(count) {
-    var sum = 0, last = 0;
+    var sum = 0,
+      last = 0;
     for (var index = 0; index < count; index++) {
       words[0] = (words[index & 7] | 0) + 1;
       words[index] = 1e10;
@@ -23,7 +24,8 @@ const make = function (global) {
     return sum + "," + last;
   }
   function mix(count, first, half) {
-    var sum = 0, last = 0;
+    var sum = 0,
+      last = 0;
     var index = 0;
     do {
       between(index);

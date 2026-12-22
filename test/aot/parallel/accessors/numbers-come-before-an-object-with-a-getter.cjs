@@ -12,9 +12,14 @@ function kindsOf(list) {
   let text = "";
   for (let i = 0; i < list.length; i++) {
     switch (list[i]) {
-      case held.FIRST: text += "f"; break;
-      case held.SECOND: text += "s"; break;
-      default: text += "-";
+      case held.FIRST:
+        text += "f";
+        break;
+      case held.SECOND:
+        text += "s";
+        break;
+      default:
+        text += "-";
     }
   }
   return text;
@@ -27,10 +32,24 @@ console.log(count(list), kindsOf(list));
 held = kinds;
 console.log(count(list), kindsOf(list));
 let calls = 0;
-Object.defineProperty(kinds, "FIRST", { get() { calls++; return 2; }, configurable: true });
+Object.defineProperty(kinds, "FIRST", {
+  get() {
+    calls++;
+    return 2;
+  },
+  configurable: true,
+});
 console.log(count(list), kindsOf(list), calls);
 held = 7;
 console.log(count(list), kindsOf(list), calls);
 held = kinds;
-Object.defineProperty(kinds, "SECOND", { get() { throw new RangeError("second"); } });
-try { kindsOf(list); } catch (error) { console.log(error.name, calls); }
+Object.defineProperty(kinds, "SECOND", {
+  get() {
+    throw new RangeError("second");
+  },
+});
+try {
+  kindsOf(list);
+} catch (error) {
+  console.log(error.name, calls);
+}

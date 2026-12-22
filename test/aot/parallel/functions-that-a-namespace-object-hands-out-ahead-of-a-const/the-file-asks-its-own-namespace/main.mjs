@@ -2,10 +2,15 @@
 import * as self from "./main.mjs";
 const member = Object.values(self)[0];
 let seen = "none";
-try { seen = String(member()); } catch (e) { seen = e.name; }
+try {
+  seen = String(member());
+} catch (e) {
+  seen = e.name;
+}
 const late = 5;
 console.log(seen);
 export function readLate() {
-    let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
-    return late + work;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  return late + work;
 }

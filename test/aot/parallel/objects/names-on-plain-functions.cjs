@@ -5,7 +5,7 @@ function counted(step) {
   return counted.calls;
 }
 counted.calls = 0;
-const squares = (value) => {
+const squares = value => {
   if (squares.found[value] === undefined) squares.found[value] = value * value;
   return squares.found[value];
 };
@@ -20,7 +20,8 @@ const Kitchen = {};
   Kitchen.Scales = Scales;
 })();
 (function () {
-  const Scales = Kitchen.Scales, Weights = Kitchen.Weights;
+  const Scales = Kitchen.Scales,
+    Weights = Kitchen.Weights;
   Weights.step = 0.5;
   Weights.least = 0.125;
   Scales.hung = function () {};
@@ -53,9 +54,14 @@ for (let k = 0; k < 3; k++) {
 let total = 0;
 for (let k = 0; k < 20; k++) total += counted(k) + squares(k % 4);
 console.log(total, counted.calls, Object.keys(squares.found).join());
-console.log(Kitchen.Scales.sum([0, 1, 2, 3]), holders.map((holder) => holder()).join());
+console.log(Kitchen.Scales.sum([0, 1, 2, 3]), holders.map(holder => holder()).join());
 Kitchen.Weights.step = 0.75;
 console.log(Kitchen.Scales.sum([0, 1, 2, 3]), Kitchen.Weights.none, typeof Kitchen.Scales.hung);
 counted.calls = "n";
 console.log(counted(1), counted(2));
-console.log(new Kitchen.Weights() instanceof Kitchen.Weights, Object.keys(Kitchen.Weights).join(), Object.keys(counted).join(), Object.keys(new Kitchen.Scales(2)).length);
+console.log(
+  new Kitchen.Weights() instanceof Kitchen.Weights,
+  Object.keys(Kitchen.Weights).join(),
+  Object.keys(counted).join(),
+  Object.keys(new Kitchen.Scales(2)).length,
+);

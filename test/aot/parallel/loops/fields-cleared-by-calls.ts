@@ -35,7 +35,8 @@ function clear(cell: Cell, depth: number, value: any): number {
   cell.part = value;
   return 0;
 }
-const told = (value: unknown) => (value === undefined ? "u" : value === null ? "n" : typeof value === "object" ? "o" : String(value));
+const told = (value: unknown) =>
+  value === undefined ? "u" : value === null ? "n" : typeof value === "object" ? "o" : String(value);
 function numbers(turns: number, value: any): string {
   let seen = "";
   let sum = 0;

@@ -1,6 +1,19 @@
 // Long-lived objects that are born with a short array in a field: what the collector pays for them, beside what the births cost.
-interface Node3 { id: number; items: number[]; next: Node3 | null }
-class Bag { id: number; items: number[]; next: Bag | null; constructor(id: number, next: Bag | null) { this.id = id; this.items = []; this.next = next; } }
+interface Node3 {
+  id: number;
+  items: number[];
+  next: Node3 | null;
+}
+class Bag {
+  id: number;
+  items: number[];
+  next: Bag | null;
+  constructor(id: number, next: Bag | null) {
+    this.id = id;
+    this.items = [];
+    this.next = next;
+  }
+}
 function make(n: number): Node3 | null {
   let head: Node3 | null = null;
   for (let i = 0; i < n; i++) head = { id: i, items: [i, i + 1, i + 2], next: head };
@@ -8,7 +21,10 @@ function make(n: number): Node3 | null {
 }
 function makeBags(n: number): Bag | null {
   let head: Bag | null = null;
-  for (let i = 0; i < n; i++) { head = new Bag(i, head); if ((i & 3) === 0) head.items.push(i); }
+  for (let i = 0; i < n; i++) {
+    head = new Bag(i, head);
+    if ((i & 3) === 0) head.items.push(i);
+  }
   return head;
 }
 function sum(head: Node3 | null): number {

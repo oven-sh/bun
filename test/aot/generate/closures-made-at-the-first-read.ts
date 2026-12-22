@@ -6,30 +6,51 @@ import { programsOf } from "../generate";
 const makers: Record<string, string> = {
   "a-literal-with-an-arrow-over-nothing": "function make#(x) { return { a#: x, f#: () => 7, z#: 1 }; }",
   "a-literal-with-an-arrow-over-a-parameter": "function make#(x) { return { a#: x, f#: () => x, z#: 1 }; }",
-  "a-literal-with-two-arrows-over-a-variable": "function make#(x) { let kept = x; return { a#: x, f#: () => kept, s#: value => { kept = value; }, z#: 1 }; }",
-  "a-literal-with-a-function-that-reads-this": "function make#(x) { return { a#: x, f#: function () { return this.a#; }, z#: 1 }; }",
+  "a-literal-with-two-arrows-over-a-variable":
+    "function make#(x) { let kept = x; return { a#: x, f#: () => kept, s#: value => { kept = value; }, z#: 1 }; }",
+  "a-literal-with-a-function-that-reads-this":
+    "function make#(x) { return { a#: x, f#: function () { return this.a#; }, z#: 1 }; }",
   "a-literal-with-a-method": "function make#(x) { return { a#: x, f#() { return this.a#; }, z#: 1 }; }",
-  "a-literal-with-a-method-that-reads-super": "const above# = { b#() { return this.a#; } };\nfunction make#(x) { const made = { a#: x, f#() { return super.b#(); }, z#: 1 }; Object.setPrototypeOf(made, above#); return made; }",
-  "a-literal-with-a-function-that-names-itself": "function make#(x) { return { a#: x, f#: function self(again) { return again ? self : x; }, z#: 1 }; }",
+  "a-literal-with-a-method-that-reads-super":
+    "const above# = { b#() { return this.a#; } };\nfunction make#(x) { const made = { a#: x, f#() { return super.b#(); }, z#: 1 }; Object.setPrototypeOf(made, above#); return made; }",
+  "a-literal-with-a-function-that-names-itself":
+    "function make#(x) { return { a#: x, f#: function self(again) { return again ? self : x; }, z#: 1 }; }",
   "a-literal-with-an-async-arrow": "function make#(x) { return { a#: x, f#: async () => x, z#: 1 }; }",
   "a-literal-with-a-generator": "function make#(x) { return { a#: x, f#: function* () { yield x; }, z#: 1 }; }",
-  "a-literal-filled-by-stores": "function make#(x) { const made = {}; made.a# = x; made.f# = () => x; made.z# = 1; return made; }",
-  "a-literal-filled-by-stores-with-an-arrow-over-the-object": "function make#(x) { const made = { a#: x }; made.f# = () => made.a#; made.z# = 1; return made; }",
-  "a-literal-filled-by-stores-between-calls": "function make#(x) { const made = { a#: x }; count(); made.f# = () => made.a#; made.z# = count(); return made; }",
-  "a-class-with-an-arrow-in-a-field": "class C# { a#; f# = () => this.a#; z# = 1; constructor(x) { this.a# = x; } }\nfunction make#(x) { return new C#(x); }",
-  "a-class-with-an-arrow-over-nothing-in-a-field": "class C# { a#; f# = () => 7; z# = 1; constructor(x) { this.a# = x; } }\nfunction make#(x) { return new C#(x); }",
-  "a-class-whose-constructor-stores-an-arrow": "class C# { constructor(x) { this.a# = x; this.f# = () => this.a#; this.z# = 1; } }\nfunction make#(x) { return new C#(x); }",
-  "a-class-whose-constructor-stores-an-arrow-over-its-parameter": "class C# { constructor(x) { this.a# = x; this.f# = () => x; this.z# = 1; } }\nfunction make#(x) { return new C#(x); }",
-  "a-class-whose-constructor-calls-a-method-that-stores": "class C# { constructor(x) { this.a# = x; this.fill#(); this.z# = 1; } fill#() { this.f# = () => this.a#; } }\nfunction make#(x) { return new C#(x); }",
-  "a-class-whose-constructor-calls-two-levels-of-methods": "class C# { constructor(x) { this.first#(x); this.z# = 1; } first#(x) { this.a# = x; this.second#(); } second#() { this.f# = () => this.a#; } }\nfunction make#(x) { return new C#(x); }",
-  "a-function-called-with-new": "function C#(x) { this.a# = x; this.f# = function () { return x; }; this.z# = 1; }\nfunction make#(x) { return new C#(x); }",
-  "a-function-called-with-new-and-an-arrow-over-this": "function C#(x) { this.a# = x; this.f# = () => this.a#; this.z# = 1; }\nfunction make#(x) { return new C#(x); }",
-  "a-class-below-a-class-with-the-field": "class B# { a#; f# = () => this.a#; constructor(x) { this.a# = x; } }\nclass C# extends B# { z# = 1; }\nfunction make#(x) { return new C#(x); }",
-  "a-class-that-gives-the-field-of-the-class-above-anew": "class B# { a#; f# = () => -1; constructor(x) { this.a# = x; } }\nclass C# extends B# { f# = () => this.a#; z# = 1; }\nfunction make#(x) { return new C#(x); }",
-  "two-classes-below-one-with-the-field": "class B# { a#; f# = () => this.a#; constructor(x) { this.a# = x; } }\nclass C# extends B# { z# = 1; }\nclass D# extends B# { z# = 1; y# = 2; }\nfunction make#(x) { return x % 2 ? new C#(x) : new D#(x); }",
-  "two-literals-of-one-shape-with-different-functions": "function make#(x) { return x % 2 ? { a#: x, f#: () => x, z#: 1 } : { a#: x, f#: () => x + 0, z#: 1 }; }",
-  "a-literal-whose-member-is-sometimes-null": "function make#(x) { return x > 100 ? { a#: x, f#: null, z#: 1 } : { a#: x, f#: () => x, z#: 1 }; }",
-  "a-literal-made-in-a-loop": "function make#(x) { let last; for (let i = 0; i <= x; i++) last = { a#: i, f#: () => i, z#: 1 }; return last; }",
+  "a-literal-filled-by-stores":
+    "function make#(x) { const made = {}; made.a# = x; made.f# = () => x; made.z# = 1; return made; }",
+  "a-literal-filled-by-stores-with-an-arrow-over-the-object":
+    "function make#(x) { const made = { a#: x }; made.f# = () => made.a#; made.z# = 1; return made; }",
+  "a-literal-filled-by-stores-between-calls":
+    "function make#(x) { const made = { a#: x }; count(); made.f# = () => made.a#; made.z# = count(); return made; }",
+  "a-class-with-an-arrow-in-a-field":
+    "class C# { a#; f# = () => this.a#; z# = 1; constructor(x) { this.a# = x; } }\nfunction make#(x) { return new C#(x); }",
+  "a-class-with-an-arrow-over-nothing-in-a-field":
+    "class C# { a#; f# = () => 7; z# = 1; constructor(x) { this.a# = x; } }\nfunction make#(x) { return new C#(x); }",
+  "a-class-whose-constructor-stores-an-arrow":
+    "class C# { constructor(x) { this.a# = x; this.f# = () => this.a#; this.z# = 1; } }\nfunction make#(x) { return new C#(x); }",
+  "a-class-whose-constructor-stores-an-arrow-over-its-parameter":
+    "class C# { constructor(x) { this.a# = x; this.f# = () => x; this.z# = 1; } }\nfunction make#(x) { return new C#(x); }",
+  "a-class-whose-constructor-calls-a-method-that-stores":
+    "class C# { constructor(x) { this.a# = x; this.fill#(); this.z# = 1; } fill#() { this.f# = () => this.a#; } }\nfunction make#(x) { return new C#(x); }",
+  "a-class-whose-constructor-calls-two-levels-of-methods":
+    "class C# { constructor(x) { this.first#(x); this.z# = 1; } first#(x) { this.a# = x; this.second#(); } second#() { this.f# = () => this.a#; } }\nfunction make#(x) { return new C#(x); }",
+  "a-function-called-with-new":
+    "function C#(x) { this.a# = x; this.f# = function () { return x; }; this.z# = 1; }\nfunction make#(x) { return new C#(x); }",
+  "a-function-called-with-new-and-an-arrow-over-this":
+    "function C#(x) { this.a# = x; this.f# = () => this.a#; this.z# = 1; }\nfunction make#(x) { return new C#(x); }",
+  "a-class-below-a-class-with-the-field":
+    "class B# { a#; f# = () => this.a#; constructor(x) { this.a# = x; } }\nclass C# extends B# { z# = 1; }\nfunction make#(x) { return new C#(x); }",
+  "a-class-that-gives-the-field-of-the-class-above-anew":
+    "class B# { a#; f# = () => -1; constructor(x) { this.a# = x; } }\nclass C# extends B# { f# = () => this.a#; z# = 1; }\nfunction make#(x) { return new C#(x); }",
+  "two-classes-below-one-with-the-field":
+    "class B# { a#; f# = () => this.a#; constructor(x) { this.a# = x; } }\nclass C# extends B# { z# = 1; }\nclass D# extends B# { z# = 1; y# = 2; }\nfunction make#(x) { return x % 2 ? new C#(x) : new D#(x); }",
+  "two-literals-of-one-shape-with-different-functions":
+    "function make#(x) { return x % 2 ? { a#: x, f#: () => x, z#: 1 } : { a#: x, f#: () => x + 0, z#: 1 }; }",
+  "a-literal-whose-member-is-sometimes-null":
+    "function make#(x) { return x > 100 ? { a#: x, f#: null, z#: 1 } : { a#: x, f#: () => x, z#: 1 }; }",
+  "a-literal-made-in-a-loop":
+    "function make#(x) { let last; for (let i = 0; i <= x; i++) last = { a#: i, f#: () => i, z#: 1 }; return last; }",
   "a-literal-in-a-literal": "function make#(x) { return { inner#: { a#: x, f#: () => x, z#: 1 } }.inner#; }",
 };
 
@@ -46,18 +67,22 @@ const looks: Record<string, string> = {
   "values-then-a-call": "show(Object.values(o).find(each => typeof each === 'function').call(o))",
   "entries": "Object.entries(o).map(([name, each]) => name + typeof each).join()",
   "from-entries": "show(Object.fromEntries(Object.entries(o)).f#())",
-  "a-descriptor": "JSON.stringify(Object.getOwnPropertyDescriptor(o, 'f#')) + typeof Object.getOwnPropertyDescriptor(o, 'f#').value",
-  "descriptors": "Object.entries(Object.getOwnPropertyDescriptors(o)).map(([name, each]) => name + typeof each.value + each.writable).join()",
+  "a-descriptor":
+    "JSON.stringify(Object.getOwnPropertyDescriptor(o, 'f#')) + typeof Object.getOwnPropertyDescriptor(o, 'f#').value",
+  "descriptors":
+    "Object.entries(Object.getOwnPropertyDescriptors(o)).map(([name, each]) => name + typeof each.value + each.writable).join()",
   "json": "JSON.stringify(o) + JSON.stringify(o, (name, each) => (typeof each === 'function' ? 'function' : each))",
   "a-spread": "show({ ...o }.f#()) + ({ ...o }.f# === o.f#) + Object.keys({ ...o })",
   "a-spread-before-any-read": "(c => show(c.f#.call(c)) + (c.f# === o.f#))({ ...o, a#: 9 })",
   "assign-to-an-empty-object": "(c => show(c.f#()) + (c.f# === o.f#))(Object.assign({}, o))",
   "assign-to-the-other": "(Object.assign(p, o), p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
-  "a-loop-over-names-to-the-other": "(() => { for (const name in o) p[name] = o[name]; p.a# = 8; return show(p.f#()) + (p.f# === o.f#); })()",
+  "a-loop-over-names-to-the-other":
+    "(() => { for (const name in o) p[name] = o[name]; p.a# = 8; return show(p.f#()) + (p.f# === o.f#); })()",
   "a-store-of-the-others": "(p.f# = o.f#, p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
   "a-store-by-key-of-the-others": "(p[key('f#')] = o.f#, p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
   "reflect-set-of-the-others": "(Reflect.set(p, 'f#', o.f#), p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
-  "a-definition-of-the-others": "(Object.defineProperty(p, 'f#', { value: o.f# }), p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
+  "a-definition-of-the-others":
+    "(Object.defineProperty(p, 'f#', { value: o.f# }), p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
   "a-swap": "(() => { const kept = o.f#; o.f# = p.f#; p.f# = kept; return show(o.f#()) + show(p.f#()); })()",
   "a-pattern": "(({ f# }) => show(f#.call(o)))(o)",
   "a-pattern-with-a-rest": "(({ a#, ...rest }) => show(rest.f#.call(o)) + Object.keys(rest) + (rest.f# === o.f#))(o)",
@@ -74,14 +99,17 @@ const looks: Record<string, string> = {
   "deleted-by-key": "(delete o[key('f#')]) + String(o.f#) + ('f#' in o) + Object.keys(o) + show(p.f#())",
   "deleted-and-stored-again": "(delete o.f#, o.f# = () => 'again', o.f#() + Object.keys(o))",
   "the-member-before-it-deleted": "(delete o.a#, typeof o.f# + Object.keys(o) + (o.f# === o.f#))",
-  "in-and-has-own": "('f#' in o) + '' + Object.hasOwn(o, 'f#') + o.hasOwnProperty(key('f#')) + o.propertyIsEnumerable('f#')",
+  "in-and-has-own":
+    "('f#' in o) + '' + Object.hasOwn(o, 'f#') + o.hasOwnProperty(key('f#')) + o.propertyIsEnumerable('f#')",
   "frozen": "(Object.freeze(o), Object.isFrozen(o) + show(o.f#()) + (o.f# === o.f#))",
   "frozen-then-stored": "(Object.freeze(o), attempt(() => { 'use strict'; o.f# = 1; }) + show(o.f#()))",
   "sealed": "(Object.seal(o), Object.isSealed(o) + show(o.f#()) + Object.isFrozen(o))",
   "no-more-members": "(Object.preventExtensions(o), Object.isExtensible(o) + show(o.f#()))",
-  "made-a-getter": "(Object.defineProperty(o, 'f#', { get() { return () => 'got'; } }), o.f#() + Object.keys(o) + show(p.f#()))",
+  "made-a-getter":
+    "(Object.defineProperty(o, 'f#', { get() { return () => 'got'; } }), o.f#() + Object.keys(o) + show(p.f#()))",
   "made-hidden": "(Object.defineProperty(o, 'f#', { enumerable: false }), Object.keys(o) + show(o.f#()))",
-  "made-read-only": "(Object.defineProperty(o, 'f#', { writable: false }), attempt(() => { 'use strict'; o.f# = 1; }) + show(o.f#()))",
+  "made-read-only":
+    "(Object.defineProperty(o, 'f#', { writable: false }), attempt(() => { 'use strict'; o.f# = 1; }) + show(o.f#()))",
   "an-heir": "show(Object.create(o).f#())",
   "an-heir-with-a-member-of-its-own": "(h => (h.a# = 9, show(h.f#()) + (h.f# === o.f#)))(Object.create(o))",
   "another-prototype": "(Object.setPrototypeOf(o, { more: 1 }), show(o.f#()) + o.more)",
@@ -95,17 +123,21 @@ const looks: Record<string, string> = {
   "another-receiver": "show(o.f#.call(p)) + show(o.f#.apply({ a#: 'x' })) + show(o.f#.bind(p)())",
   "taken-off-the-object": "(f => show(attempt(() => f())))(o.f#)",
   "collected-in-between": "(Bun.gc(true), show(o.f#()) + (Bun.gc(true), show(p.f#())))",
-  "collected-with-the-maker-gone": "(list => (Bun.gc(true), list.map(each => show(each.f#())).join()))(Array.from({ length: 40 }, (_, i) => make#(i)))",
+  "collected-with-the-maker-gone":
+    "(list => (Bun.gc(true), list.map(each => show(each.f#())).join()))(Array.from({ length: 40 }, (_, i) => make#(i)))",
   "constructed": "attempt(() => typeof new o.f#())",
-  "optional-and-tests": "show(o.f#?.()) + !o.f# + (o.f# ?? 1 ? 'y' : 'n') + (o.f# instanceof Function) + (o.f# == null)",
+  "optional-and-tests":
+    "show(o.f#?.()) + !o.f# + (o.f# ?? 1 ? 'y' : 'n') + (o.f# instanceof Function) + (o.f# == null)",
   "through-a-global": "(globalThis.held# = o, show(globalThis.held#.f#()) + (globalThis.held#.f# === o.f#))",
   "through-text": "show(new Function('given', 'return given.f#()')(o))",
-  "stored-by-text": "(new Function('given', 'from', 'given.f# = from.f#')(p, o), p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
+  "stored-by-text":
+    "(new Function('given', 'from', 'given.f# = from.f#')(p, o), p.a# = 8, show(p.f#()) + (p.f# === o.f#))",
   "a-number-stored-by-text": "(new Function('given', 'given.f# = 4')(o), o.f# + '|' + Object.keys(o) + show(p.f#()))",
   "the-member-it-reads-changes-first": "(o.a# = 'late', show(o.f#()))",
   "in-an-array-and-sorted": "[p, o].sort((l, r) => l.a# - r.a#).map(each => show(each.f#())).join()",
   "a-member-added-behind": "(o.more# = 1, show(o.f#()) + Object.keys(o))",
-  "many-members-added-behind": "(() => { for (let i = 0; i < 70; i++) o['m' + i] = i; return show(o.f#()) + Object.keys(o).length; })()",
+  "many-members-added-behind":
+    "(() => { for (let i = 0; i < 70; i++) o['m' + i] = i; return show(o.f#()) + Object.keys(o).length; })()",
   "held-across-an-await": "await (async () => { await null; return show(o.f#()); })()",
   "an-index-added": "(o[0] = 'zero', show(o.f#()) + Object.keys(o))",
   "given-to-a-map-as-a-callback": "[1].map(o.f#).map(show).join()",
@@ -230,7 +262,8 @@ const makersLeftHalfWay: Record<string, string> = {
 };
 const everyMakerLeftHalfWay = () => {
   const written: Record<string, string> = {};
-  let n = 0, all = headOfMakers;
+  let n = 0,
+    all = headOfMakers;
   for (const name in makersLeftHalfWay) {
     n++;
     const [declarations, shown] = makersLeftHalfWay[name].replaceAll("#", String(n)).split(/\n\s*SHOW /);
@@ -238,7 +271,8 @@ const everyMakerLeftHalfWay = () => {
     written[`a-function-in-a-member-${name}.js`] = `// ${name.replaceAll("-", " ")}\n${headOfMakers}${text}`;
     all += text;
   }
-  written["functions-in-members-makers-left-half-way-all-together.js"] = `// Makers that are left half way, entered again, or entered by another road, in one program.\n${all}`;
+  written["functions-in-members-makers-left-half-way-all-together.js"] =
+    `// Makers that are left half way, entered again, or entered by another road, in one program.\n${all}`;
   return written;
 };
 

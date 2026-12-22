@@ -1,12 +1,25 @@
 // A method, a getter and a setter under a symbol are replaced, deleted and shadowed behind hundreds of calls.
-const step = Symbol("step"), size = Symbol("size"), plainKey = "plainKey";
+const step = Symbol("step"),
+  size = Symbol("size"),
+  plainKey = "plainKey";
 class Meter {
   total = 0;
-  [step](by) { this.total = (this.total + by) | 0; return this.total; }
-  get [size]() { return this.total * 2; }
-  set [size](value) { this.total = value | 0; }
-  [plainKey](by) { return by + 1; }
-  named(by) { return by + 2; }
+  [step](by) {
+    this.total = (this.total + by) | 0;
+    return this.total;
+  }
+  get [size]() {
+    return this.total * 2;
+  }
+  set [size](value) {
+    this.total = value | 0;
+  }
+  [plainKey](by) {
+    return by + 1;
+  }
+  named(by) {
+    return by + 2;
+  }
 }
 function run(meters, turns) {
   let work = 0;
@@ -23,18 +36,37 @@ function run(meters, turns) {
 const meters = [];
 for (let i = 0; i < 300; i++) meters.push(new Meter());
 console.log("warm", run(meters, 900));
-Meter.prototype[step] = function (by) { return -by; };
+Meter.prototype[step] = function (by) {
+  return -by;
+};
 console.log("method replaced by a store", run(meters, 900));
-Object.defineProperty(Meter.prototype, size, { get() { return 7; }, set(value) { this.total = 1; }, configurable: true });
+Object.defineProperty(Meter.prototype, size, {
+  get() {
+    return 7;
+  },
+  set(value) {
+    this.total = 1;
+  },
+  configurable: true,
+});
 console.log("accessor replaced by a descriptor", run(meters, 900));
 delete Meter.prototype[step];
-try { run(meters, 3); } catch (e) { console.log("method deleted", e.name); }
+try {
+  run(meters, 3);
+} catch (e) {
+  console.log("method deleted", e.name);
+}
 meters[1][step] = by => 1000;
 Meter.prototype[step] = by => 1;
 console.log("one object shadows", run(meters, 900));
 Reflect.defineProperty(Meter.prototype, plainKey, { value: by => 5, configurable: true, writable: true });
 console.log("text key replaced", run(meters, 900));
-Object.setPrototypeOf(Meter.prototype, { [size]: 1, named() { return 0; } });
+Object.setPrototypeOf(Meter.prototype, {
+  [size]: 1,
+  named() {
+    return 0;
+  },
+});
 delete Meter.prototype[size];
 delete Meter.prototype.named;
 console.log("found further up", run(meters, 900));

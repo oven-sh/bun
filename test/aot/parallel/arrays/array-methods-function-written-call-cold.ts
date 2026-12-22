@@ -37,9 +37,12 @@ const scenarios: Record<string, (round: number) => unknown> = {
   },
   forEachTakesThis() {
     const seen: unknown[] = [];
-    whole.forEach(function (this: { tag: string }, value) {
-      seen.push(this.tag + value);
-    }, { tag: "t" });
+    whole.forEach(
+      function (this: { tag: string }, value) {
+        seen.push(this.tag + value);
+      },
+      { tag: "t" },
+    );
     return seen.join();
   },
   forEachWhileTheArrayGrows() {
@@ -104,7 +107,10 @@ const scenarios: Record<string, (round: number) => unknown> = {
     return whole.map(value => (value % 2 ? value : value % 4 ? "two" : { round: round > 99 })).length;
   },
   filterObjects() {
-    return parts.filter(part => part.type === "text").map(part => part.size).join();
+    return parts
+      .filter(part => part.type === "text")
+      .map(part => part.size)
+      .join();
   },
   filterSkipsHoles() {
     return withHoles.filter(() => true).length;
@@ -135,13 +141,23 @@ const scenarios: Record<string, (round: number) => unknown> = {
     }
   },
   reduceToAnObject() {
-    return JSON.stringify(parts.reduce<Record<string, number>>((sizes, part) => ((sizes[part.type] = (sizes[part.type] ?? 0) + part.size), sizes), {}));
+    return JSON.stringify(
+      parts.reduce<Record<string, number>>(
+        (sizes, part) => ((sizes[part.type] = (sizes[part.type] ?? 0) + part.size), sizes),
+        {},
+      ),
+    );
   },
   reduceRight() {
     return texts.reduceRight((all, text) => all + text, "");
   },
   someAndEvery(round) {
-    return [whole.some(value => value > 3 + (round & 1)), whole.every(value => value > 0), nothing.some(() => true), nothing.every(() => false)].join();
+    return [
+      whole.some(value => value > 3 + (round & 1)),
+      whole.every(value => value > 0),
+      nothing.some(() => true),
+      nothing.every(() => false),
+    ].join();
   },
   someStopsEarly() {
     let visits = 0;
@@ -157,7 +173,11 @@ const scenarios: Record<string, (round: number) => unknown> = {
     return parts.find(part => part.size === (round % 4) + 1)?.type ?? "none";
   },
   findLastAndIndex() {
-    return [whole.findLast(value => value < 3), whole.findLastIndex(value => value > 9), parts.findIndex(part => part.type === "tool")].join();
+    return [
+      whole.findLast(value => value < 3),
+      whole.findLastIndex(value => value > 9),
+      parts.findIndex(part => part.type === "tool"),
+    ].join();
   },
   flatMapParts() {
     return parts.flatMap(part => (part.size > 1 ? [part.type, part.size] : [])).join();

@@ -22,6 +22,8 @@ function keptBehindACall(seed: number, pick: any, sink: (list: any[]) => void) {
 let said = 0;
 for (let turn = 0; turn < 300; turn++) {
   said += throughTheList(turn & 7, turn & 1) + throughTheName(turn & 7, turn & 1);
-  said += keptBehindACall(turn & 7, turn & 1, list => { if (typeof list[0] === "object") list[0].x = 500; });
+  said += keptBehindACall(turn & 7, turn & 1, list => {
+    if (typeof list[0] === "object") list[0].x = 500;
+  });
 }
 console.log(said, throughTheList(3, 1), throughTheList(3, 0), throughTheName(3, 1), throughTheName(3, 0));

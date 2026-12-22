@@ -41,7 +41,7 @@ function makeRequest(
 }
 
 function listenOnRandomPort(server: net.Server): Promise<number> {
-  return new Promise((resolve) => {
+  return new Promise(resolve => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address() as AddressInfo;
       resolve(addr.port);
@@ -125,7 +125,10 @@ describe("HTTP server with proxy-style absolute URLs", () => {
         });
         assert.strictEqual(result.statusCode, 200);
         assert.ok(result.body.includes(`/post${i}`), `Expected body to contain "/post${i}", got: ${result.body}`);
-        assert.ok(result.body.includes(`body=data${i}`), `Expected body to contain "body=data${i}", got: ${result.body}`);
+        assert.ok(
+          result.body.includes(`body=data${i}`),
+          `Expected body to contain "body=data${i}", got: ${result.body}`,
+        );
       }
     } finally {
       agent.destroy();

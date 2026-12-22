@@ -1,4 +1,9 @@
-const crate = { undefined: "under the word", *[Symbol.iterator]() { yield 1; } };
+const crate = {
+  undefined: "under the word",
+  *[Symbol.iterator]() {
+    yield 1;
+  },
+};
 function early() {
   return typeof crate[late];
 }

@@ -1,9 +1,9 @@
-'use strict';
+"use strict";
 // ES6, sorted price levels, time priority, as the matching engines on npm are
 let nextOrderId = 1;
 
 class Order {
-  constructor({ side, type = 'limit', price = 0, quantity, owner, tif = 'GTC' }) {
+  constructor({ side, type = "limit", price = 0, quantity, owner, tif = "GTC" }) {
     this.id = nextOrderId++;
     this.side = side;
     this.type = type;
@@ -65,7 +65,8 @@ class Side {
     this.byPrice = new Map();
   }
   find(price) {
-    let low = 0, high = this.levels.length;
+    let low = 0,
+      high = this.levels.length;
     while (low < high) {
       const middle = (low + high) >> 1;
       if (this.better(this.levels[middle].price, price)) low = middle + 1;
@@ -97,8 +98,8 @@ class Side {
 class OrderBook {
   constructor(symbol) {
     this.symbol = symbol;
-    this.bids = new Side('buy', (a, b) => a > b);
-    this.asks = new Side('sell', (a, b) => a < b);
+    this.bids = new Side("buy", (a, b) => a > b);
+    this.asks = new Side("sell", (a, b) => a < b);
     this.orders = new Map();
     this.trades = [];
     this.handlers = {};
@@ -114,24 +115,24 @@ class OrderBook {
   submit(fields) {
     const order = new Order(fields);
     if (order.quantity <= 0) {
-      this.fire('rejected', order, 'quantity');
+      this.fire("rejected", order, "quantity");
       return order;
     }
-    const opposite = order.side === 'buy' ? this.asks : this.bids;
-    if (order.tif === 'FOK' && !this.canFill(order, opposite)) {
-      this.fire('rejected', order, 'fok');
+    const opposite = order.side === "buy" ? this.asks : this.bids;
+    if (order.tif === "FOK" && !this.canFill(order, opposite)) {
+      this.fire("rejected", order, "fok");
       return order;
     }
     this.match(order, opposite);
-    if (order.remaining > 0 && order.type === 'limit' && order.tif === 'GTC') {
-      (order.side === 'buy' ? this.bids : this.asks).levelAt(order.price).append(order);
+    if (order.remaining > 0 && order.type === "limit" && order.tif === "GTC") {
+      (order.side === "buy" ? this.bids : this.asks).levelAt(order.price).append(order);
       this.orders.set(order.id, order);
-      this.fire('rested', order);
+      this.fire("rested", order);
     }
     return order;
   }
   crosses(order, price) {
-    return order.type === 'market' || (order.side === 'buy' ? price <= order.price : price >= order.price);
+    return order.type === "market" || (order.side === "buy" ? price <= order.price : price >= order.price);
   }
   canFill(order, side) {
     let left = order.remaining;
@@ -156,7 +157,7 @@ class OrderBook {
       level.volume -= quantity;
       const trade = { price: level.price, quantity, maker: maker.owner, taker: taker.owner };
       this.trades.push(trade);
-      this.fire('trade', trade, maker, taker);
+      this.fire("trade", trade, maker, taker);
       if (maker.remaining === 0) {
         level.remove(maker);
         this.orders.delete(maker.id);
@@ -167,15 +168,17 @@ class OrderBook {
   cancel(id) {
     const order = this.orders.get(id);
     if (!order) return false;
-    const level = order.level, side = order.side === 'buy' ? this.bids : this.asks;
+    const level = order.level,
+      side = order.side === "buy" ? this.bids : this.asks;
     level.remove(order);
     if (level.count === 0) side.drop(level);
     this.orders.delete(id);
-    this.fire('cancelled', order);
+    this.fire("cancelled", order);
     return true;
   }
   get spread() {
-    const bid = this.bids.best, ask = this.asks.best;
+    const bid = this.bids.best,
+      ask = this.asks.best;
     return bid && ask ? ask.price - bid.price : NaN;
   }
   snapshot(n = 5) {
@@ -193,7 +196,8 @@ class Trader {
     this.open = [];
   }
   act(mid) {
-    const r = this.random(), side = this.random() < 0.5 ? 'buy' : 'sell';
+    const r = this.random(),
+      side = this.random() < 0.5 ? "buy" : "sell";
     if (r < 0.15 && this.open.length) {
       this.book.cancel(this.open.shift());
       return;
@@ -201,11 +205,11 @@ class Trader {
     const away = Math.floor(this.random() * 8) - 2;
     const order = this.book.submit({
       side,
-      type: r > 0.9 ? 'market' : 'limit',
-      price: side === 'buy' ? mid - away : mid + away,
+      type: r > 0.9 ? "market" : "limit",
+      price: side === "buy" ? mid - away : mid + away,
       quantity: 1 + Math.floor(this.random() * 9),
       owner: this.name,
-      tif: r > 0.8 && r <= 0.9 ? 'FOK' : r > 0.9 ? 'IOC' : undefined
+      tif: r > 0.8 && r <= 0.9 ? "FOK" : r > 0.9 ? "IOC" : undefined,
     });
     if (order.remaining && order.level) this.open.push(order.id);
   }
@@ -222,26 +226,39 @@ function f(t) {
     z = Math.imul(z, 0x735a2d97);
     return ((z ^ (z >>> 15)) >>> 0) / 4294967296;
   };
-  const book = new OrderBook('ACME');
-  const traders = ['ann', 'bob', 'cy', 'dan', 'eve'].map(name => new Trader(name, book, random));
+  const book = new OrderBook("ACME");
+  const traders = ["ann", "bob", "cy", "dan", "eve"].map(name => new Trader(name, book, random));
   const byName = Object.fromEntries(traders.map(x => [x.name, x]));
   const counts = { rested: 0, rejected: 0, cancelled: 0 };
   let mid = 100;
-  book.on('trade', ({ price, quantity }, maker, taker) => {
+  book.on("trade", ({ price, quantity }, maker, taker) => {
     for (const order of [maker, taker]) {
-      const trader = byName[order.owner], sign = order.side === 'buy' ? 1 : -1;
+      const trader = byName[order.owner],
+        sign = order.side === "buy" ? 1 : -1;
       trader.cash -= sign * price * quantity;
       trader.position += sign * quantity;
     }
     mid = price;
   });
-  for (const key of Object.keys(counts)) book.on(key, () => { counts[key]++; });
+  for (const key of Object.keys(counts))
+    book.on(key, () => {
+      counts[key]++;
+    });
   for (let step = 0; step < 140; step++) traders[step % traders.length].act(mid);
   let queued = 0;
   for (const level of book.bids.levels) for (const order of level) queued += order.remaining * order.price;
   const text = JSON.stringify(book.snapshot());
   const money = traders.reduce((s, x) => s + Math.abs(x.cash) + Math.abs(x.position) * 3, 0);
-  return money + text.length + queued + counts.rested * 3 + counts.rejected + counts.cancelled + book.trades.length * 5 + (book.spread || 0);
+  return (
+    money +
+    text.length +
+    queued +
+    counts.rested * 3 +
+    counts.rejected +
+    counts.cancelled +
+    book.trades.length * 5 +
+    (book.spread || 0)
+  );
 }
 
 var n = Number(process.argv[2] || 3);

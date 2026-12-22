@@ -2,7 +2,13 @@
 type Kind = "open" | "close" | "move" | "x" | "\u4e2d" | "a kind that only workers send";
 type Message = { type: Kind; size: number };
 function count(list: Message[]): Record<string, number> {
-  let open = 0, close = 0, move = 0, x = 0, wide = 0, other = 0, rest = 0;
+  let open = 0,
+    close = 0,
+    move = 0,
+    x = 0,
+    wide = 0,
+    other = 0,
+    rest = 0;
   for (const m of list) {
     if (m.type === "open") open += m.size;
     if (m.type === "close") close += m.size;
@@ -29,7 +35,12 @@ if (Bun.isMainThread) {
   console.log("mine, here", JSON.stringify(count(mine)));
   console.log("mine, there", JSON.stringify(counted));
   console.log("theirs, here", JSON.stringify(count(made)));
-  console.log("both", JSON.stringify(count([...mine, ...made, ...structuredClone(made), ...(JSON.parse(JSON.stringify(made)) as Message[])])));
+  console.log(
+    "both",
+    JSON.stringify(
+      count([...mine, ...made, ...structuredClone(made), ...(JSON.parse(JSON.stringify(made)) as Message[])]),
+    ),
+  );
   worker.terminate();
 } else {
   self.onmessage = event => postMessage({ made: make(60), counted: count(event.data) });

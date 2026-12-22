@@ -1,5 +1,6 @@
 // The two halves of a surrogate pair join where constant strings meet, so both spellings are one key.
-const high = "\ud83d", low = "\ude00";
+const high = "\ud83d",
+  low = "\ude00";
 const joined = `${high}${low}`;
 console.log(Object.keys({ [joined]: 1, "\u{1F600}": 2 }).length);
 console.log(Object.keys({ [`\ud83d${""}\ude00`]: 1, "\u{1F600}": 2 }).length);

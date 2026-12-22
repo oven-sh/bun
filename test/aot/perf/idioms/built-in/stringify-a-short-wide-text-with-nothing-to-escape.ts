@@ -1,6 +1,6 @@
 import { nextTurns } from "../host.ts";
 let kept: unknown;
-const texts: string[] = [0, 1].map(n => ("done \u2728 with task number " + n));
+const texts: string[] = [0, 1].map(n => "done \u2728 with task number " + n);
 function bench(n: number): number {
   let s = 0;
   for (let i = 0; i < n; i++) {

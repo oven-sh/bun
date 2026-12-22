@@ -1,4 +1,7 @@
-interface Link { value: number; next: Link | null | undefined }
+interface Link {
+  value: number;
+  next: Link | null | undefined;
+}
 const taken: unknown[] = [];
 function take(link: Link | null | undefined) {
   if (link == null) return -1;
@@ -18,4 +21,6 @@ function takeNonNull(link: Link | null | undefined) {
 const chain: Link = { value: 1, next: { value: 2, next: null } };
 const inputs = [chain, chain.next, null, undefined];
 console.log(inputs.map(take).join(), inputs.map(takeDefined).join(), inputs.map(takeNonNull).join());
-console.log(taken.map(each => (each === null ? "null" : each === undefined ? "undefined" : (each as Link).value)).join());
+console.log(
+  taken.map(each => (each === null ? "null" : each === undefined ? "undefined" : (each as Link).value)).join(),
+);

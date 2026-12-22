@@ -111,7 +111,7 @@ app.get<{
       },
     },
   },
-  async (request) => {
+  async request => {
     const { page, limit, sort } = request.query;
     return postPage(request.params.userId, request.params.postId, page, limit, sort);
   },
@@ -160,7 +160,7 @@ app.get<{ Params: { id: string } }>(
       },
     },
   },
-  async (request) => summarize(Number(request.params.id)),
+  async request => summarize(Number(request.params.id)),
 );
 
 app.get("/stream", (request, reply) => {

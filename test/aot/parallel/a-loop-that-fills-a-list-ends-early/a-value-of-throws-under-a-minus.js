@@ -11,7 +11,12 @@ function fill(part, count) {
   return list.length + sum;
 }
 let asked = 0;
-const other = { valueOf() { if (++asked === 3) throw new Error("left"); return 1; } };
+const other = {
+  valueOf() {
+    if (++asked === 3) throw new Error("left");
+    return 1;
+  },
+};
 try {
   console.log(fill(other, turns));
 } catch (error) {

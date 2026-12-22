@@ -1,1 +1,1 @@
-exports = module.exports = require('events');
+exports = module.exports = require("events");

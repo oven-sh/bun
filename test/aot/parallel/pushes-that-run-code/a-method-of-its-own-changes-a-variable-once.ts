@@ -3,7 +3,10 @@ let count = 0;
 function make(): number[] {
   const list: number[] = [];
   for (let i = 0; i < 4; i++) list.push(i + 1);
-  (list as any).push = function (x: number) { count++; return Array.prototype.push.call(this, x); };
+  (list as any).push = function (x: number) {
+    count++;
+    return Array.prototype.push.call(this, x);
+  };
   return list;
 }
 function put(list: number[], seen: number): string {

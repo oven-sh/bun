@@ -5,10 +5,24 @@ class Node {
     this.next = next;
   }
 }
-const made = ["re" + "d".slice(0), ["bl", "ack"].join(""), "RED".toLowerCase(), "blac" + String.fromCharCode(107), "reds", "", "r", "gréen"];
+const made = [
+  "re" + "d".slice(0),
+  ["bl", "ack"].join(""),
+  "RED".toLowerCase(),
+  "blac" + String.fromCharCode(107),
+  "reds",
+  "",
+  "r",
+  "gréen",
+];
 let list = null;
-for (let i = 0; i < 120; i++) list = new Node(i % 4 === 0 ? "red" : i % 4 === 1 ? "black" : i % 4 === 2 ? "gréen" : made[i % made.length], list);
-let red = 0, black = 0, green = 0, other = 0, text = "";
+for (let i = 0; i < 120; i++)
+  list = new Node(i % 4 === 0 ? "red" : i % 4 === 1 ? "black" : i % 4 === 2 ? "gréen" : made[i % made.length], list);
+let red = 0,
+  black = 0,
+  green = 0,
+  other = 0,
+  text = "";
 for (let round = 0; round < 5; round++)
   for (let node = list; node; node = node.next) {
     if (node.color == "red") red++;

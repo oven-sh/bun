@@ -1,3 +1,3 @@
 export function* loads() {
-  yield (0, eval)("import(\"./dep.mjs\")");
+  yield (0, eval)('import("./dep.mjs")');
 }

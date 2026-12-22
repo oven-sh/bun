@@ -7,6 +7,11 @@ setTimeout(() => {
   Bun.gc(true);
   setTimeout(() => {
     Bun.gc(true);
-    console.log(partner.read(), partner.isSame(module.exports), partner.isSame(exports), require("./partner.cjs") === partner);
+    console.log(
+      partner.read(),
+      partner.isSame(module.exports),
+      partner.isSame(exports),
+      require("./partner.cjs") === partner,
+    );
   }, 2);
 }, 2);

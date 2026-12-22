@@ -7,12 +7,22 @@ abstract class Cord {
   }
 }
 class Strand extends Cord {
-  constructor(readonly text: string) { super(); }
-  get size(): number { return this.text.length; }
+  constructor(readonly text: string) {
+    super();
+  }
+  get size(): number {
+    return this.text.length;
+  }
 }
 class Pair extends Cord {
   readonly size: number;
-  constructor(readonly left: Cord, readonly right: Cord) { super(); this.size = left.size + right.size; }
+  constructor(
+    readonly left: Cord,
+    readonly right: Cord,
+  ) {
+    super();
+    this.size = left.size + right.size;
+  }
 }
 let all = 0;
 for (let turn = 0; turn < 3000; turn++) {

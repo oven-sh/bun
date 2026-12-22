@@ -24,5 +24,9 @@ for (let i = 0; i < 200; i++) {
 }
 test("the end", async () => {
   await settle();
-  console.log("SAID without a reset", refs.length, refs.filter(ref => ref.deref() !== undefined).length <= 20 ? "few" : "many");
+  console.log(
+    "SAID without a reset",
+    refs.length,
+    refs.filter(ref => ref.deref() !== undefined).length <= 20 ? "few" : "many",
+  );
 }, 60000);

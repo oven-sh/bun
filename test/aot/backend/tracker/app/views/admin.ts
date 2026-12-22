@@ -39,14 +39,20 @@ ${chart(stats.months)}
 <table>
 <tr><th>Month</th><th>Opened</th><th>Closed</th><th>Net</th></tr>
 ${stats.months
-  .map(({ month, opened, closed }) => `<tr><td>${month}</td><td>${formatNumber(opened)}</td><td>${formatNumber(closed)}</td><td>${formatNumber(opened - closed)}</td></tr>`)
+  .map(
+    ({ month, opened, closed }) =>
+      `<tr><td>${month}</td><td>${formatNumber(opened)}</td><td>${formatNumber(closed)}</td><td>${formatNumber(opened - closed)}</td></tr>`,
+  )
   .join("\n")}
 </table>
 <h2>By priority</h2>
 <table>
 <tr><th>Priority</th><th>Open</th><th>Mean time to close</th></tr>
 ${stats.priorities
-  .map(({ priority, open, minutesToClose }) => `<tr><td>${priorityNames[priority]}</td><td>${formatNumber(open)}</td><td>${duration(minutesToClose)}</td></tr>`)
+  .map(
+    ({ priority, open, minutesToClose }) =>
+      `<tr><td>${priorityNames[priority]}</td><td>${formatNumber(open)}</td><td>${duration(minutesToClose)}</td></tr>`,
+  )
   .join("\n")}
 </table>
 <h2>Who comments most</h2>
@@ -56,7 +62,10 @@ ${stats.commenters.map(user => `<li>${userLink(user)} <span class="count">${form
 <h2>Where most is said</h2>
 <ol>
 ${stats.busiest
-  .map(project => `<li><a href="/p/${project.slug}/issues">${escape(project.name)}</a> <span class="count">${formatNumber(project.comments)}</span></li>`)
+  .map(
+    project =>
+      `<li><a href="/p/${project.slug}/issues">${escape(project.name)}</a> <span class="count">${formatNumber(project.comments)}</span></li>`,
+  )
   .join("\n")}
 </ol>`;
 }

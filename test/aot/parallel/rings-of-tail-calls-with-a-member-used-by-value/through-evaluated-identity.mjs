@@ -9,7 +9,11 @@ function odd(n) {
   if (n === 0) return 0;
   return even(n - 1);
 }
-console.log((0, eval)('(f) => f')(odd)(3));
+console.log((0, eval)("(f) => f")(odd)(3));
 let answer;
-try { answer = even(4000000); } catch (error) { answer = error.constructor.name; }
+try {
+  answer = even(4000000);
+} catch (error) {
+  answer = error.constructor.name;
+}
 console.log(answer);

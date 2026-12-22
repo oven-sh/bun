@@ -10,7 +10,15 @@ function third() {
   return 3;
 }
 function read() {
-  return [first.cache, "cache" in first, second.cache, "cache" in second, third.cache, "cache" in third, first() + second() + third()].join(" ");
+  return [
+    first.cache,
+    "cache" in first,
+    second.cache,
+    "cache" in second,
+    third.cache,
+    "cache" in third,
+    first() + second() + third(),
+  ].join(" ");
 }
 function deed() {
   Object.assign(first, { cache: "assigned" });

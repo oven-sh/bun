@@ -5,4 +5,10 @@ function told(view) {
   for (const value of view) said.push(`${typeof value} ${table[value]}`);
   return said.join();
 }
-console.log(told(new Int32Array([3, 0, -1, 9])), "|", told(new BigUint64Array([1n, 3n])), "|", told(new Uint32Array([4294967295, 2])));
+console.log(
+  told(new Int32Array([3, 0, -1, 9])),
+  "|",
+  told(new BigUint64Array([1n, 3n])),
+  "|",
+  told(new Uint32Array([4294967295, 2])),
+);

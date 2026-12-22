@@ -2,18 +2,26 @@
 "use strict";
 const said = [];
 const shelf = {
-  get label() { return this._label; },
+  get label() {
+    return this._label;
+  },
   set label(value) {
     const before = this._label;
     this._label = value;
     if (before === undefined) this._first = value;
     this.turns = this.turns + 1;
   },
-  get first() { return this._first; },
-  describe() { return this.tag + ":" + this._label + ":" + this._first + ":" + this.turns; },
+  get first() {
+    return this._first;
+  },
+  describe() {
+    return this.tag + ":" + this._label + ":" + this._first + ":" + this.turns;
+  },
 };
 class Store {
-  constructor() { this.shelf = Object.create(shelf); }
+  constructor() {
+    this.shelf = Object.create(shelf);
+  }
   make(tag) {
     const made = Object.create(this.shelf);
     made.tag = tag;
@@ -25,7 +33,8 @@ const store = new Store();
 let length = 0;
 for (let round = 0; round < 2000; round++) {
   const made = store.make(round);
-  if (made.label !== undefined || made.first !== undefined) said.push("round " + round + " finds a name that nobody has laid");
+  if (made.label !== undefined || made.first !== undefined)
+    said.push("round " + round + " finds a name that nobody has laid");
   made.label = "a" + round;
   made.label = "b";
   length += made.label.length + made.first.length + made.turns;

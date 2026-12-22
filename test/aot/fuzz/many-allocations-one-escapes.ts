@@ -24,7 +24,7 @@ const made: Made[] = [
 ];
 
 const stores: ((i: number) => string)[] = [
-  i => `((c & ${1 << i % 8}) ? x${i} : y${i}).f = "s${i}";`,
+  i => `((c & ${1 << (i % 8)}) ? x${i} : y${i}).f = "s${i}";`,
   i => `x${i}.f = "x${i}"; y${i}.f = c + ${i};`,
   i => `if (c > ${i}) x${i}.f = "s${i}"; else y${i}.f = "t${i}";`,
   i => (i ? `((c & 1) ? x${i} : y${i}).f = x${i - 1}.f;` : `x0.f = "first";`),

@@ -16,7 +16,11 @@ async function exchanges(count: number, handler: Handler, body?: string) {
   for (; turn < count; turn++) {
     const isClosed = new Promise<void>(resolve => (closed = resolve));
     try {
-      const answer = await fetch(`http://127.0.0.1:${port}/`, { method: body === undefined ? "GET" : "POST", body, headers: { connection: "close" } });
+      const answer = await fetch(`http://127.0.0.1:${port}/`, {
+        method: body === undefined ? "GET" : "POST",
+        body,
+        headers: { connection: "close" },
+      });
       say(`${turn}: client ${answer.status} ${JSON.stringify(await answer.text())}`);
     } catch (error) {
       say(`${turn}: client fails`);
@@ -27,7 +31,8 @@ async function exchanges(count: number, handler: Handler, body?: string) {
   await new Promise<void>(resolve => server.close(() => resolve()));
   console.log(lines.join("\n"));
 }
-const described = (keys: (string | symbol)[]) => keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
+const described = (keys: (string | symbol)[]) =>
+  keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
 function stages(req: http.IncomingMessage, res: http.ServerResponse, look: (stage: string) => void) {
   look("start");
   req.on("end", () => look("end of the request"));
@@ -39,4 +44,6 @@ function stages(req: http.IncomingMessage, res: http.ServerResponse, look: (stag
   res.end("body");
   look("end of the response");
 }
-await exchanges(2, (req, res, turn) => stages(req, res, stage => say(`${turn} ${stage}: ${described(Reflect.ownKeys(req))}`)));
+await exchanges(2, (req, res, turn) =>
+  stages(req, res, stage => say(`${turn} ${stage}: ${described(Reflect.ownKeys(req))}`)),
+);

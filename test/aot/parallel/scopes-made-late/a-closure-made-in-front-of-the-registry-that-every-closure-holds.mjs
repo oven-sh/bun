@@ -2,9 +2,15 @@ function makeShelf() {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   const table = new Map();
-  const drop = (key) => { table.delete(key); };
+  const drop = key => {
+    table.delete(key);
+  };
   const registry = new FinalizationRegistry(drop);
-  const put = (key, value) => { table.set(key, 1); registry.register(value, key); return table.size; };
+  const put = (key, value) => {
+    table.set(key, 1);
+    registry.register(value, key);
+    return table.size;
+  };
   return { put, drop, work };
 }
 const shelf = makeShelf();

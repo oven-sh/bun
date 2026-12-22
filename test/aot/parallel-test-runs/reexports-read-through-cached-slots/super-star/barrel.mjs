@@ -8,4 +8,8 @@ export let own5 = 2.25;
 export let own6 = [6];
 export let own7 = null;
 export let own8 = () => "barrel function";
-export function turn() { own1 += "."; own3--; own5 += 1; }
+export function turn() {
+  own1 += ".";
+  own3--;
+  own5 += 1;
+}

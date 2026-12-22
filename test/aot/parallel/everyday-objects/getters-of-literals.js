@@ -11,7 +11,13 @@ function box(width, height) {
   };
   const copy = { ...shape };
   shape.area = 60;
-  return [shape.width, shape.area, copy.area, copy.width, typeof Object.getOwnPropertyDescriptor(copy, "area").get].join();
+  return [
+    shape.width,
+    shape.area,
+    copy.area,
+    copy.width,
+    typeof Object.getOwnPropertyDescriptor(copy, "area").get,
+  ].join();
 }
 console.log(box(2, 3));
 console.log(box(10, 4));

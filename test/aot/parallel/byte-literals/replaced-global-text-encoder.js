@@ -5,7 +5,11 @@ function make() {
 }
 console.log("before |", make());
 try {
-  globalThis.TextEncoder = class { encode(input) { return "the replacement got " + input; } };
+  globalThis.TextEncoder = class {
+    encode(input) {
+      return "the replacement got " + input;
+    }
+  };
   console.log("stored");
 } catch (error) {
   console.log("stored throws", error.name);

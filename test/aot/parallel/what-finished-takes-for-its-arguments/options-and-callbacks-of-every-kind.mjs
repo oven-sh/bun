@@ -25,7 +25,9 @@ const kinds = {
   "a proxy of a function": new Proxy(() => {}, {}),
   "an heir of a list": new (class extends Array {})(),
   "an object whose prototype is a list": Object.create([]),
-  "arguments": (function () { return arguments; })(),
+  "arguments": (function () {
+    return arguments;
+  })(),
   "bytes": new Uint8Array(2),
 };
 function attempt(title, ...args) {

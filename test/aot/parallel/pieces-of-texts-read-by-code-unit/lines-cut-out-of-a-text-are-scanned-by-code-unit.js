@@ -1,6 +1,10 @@
 "use strict";
 const hide = value => [value][JSON.parse("0")];
-const page = JSON.parse(JSON.stringify("alpha = 1;\nbeta(gamma, 22);\n\nif (delta) { epsilon(); }\n// zeta eta theta\nx\nlast line without an end"));
+const page = JSON.parse(
+  JSON.stringify(
+    "alpha = 1;\nbeta(gamma, 22);\n\nif (delta) { epsilon(); }\n// zeta eta theta\nx\nlast line without an end",
+  ),
+);
 function Scanner(input) {
   this.input = input;
   this.position = 0;

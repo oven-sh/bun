@@ -1,1 +1,2 @@
-const { peek } = await import("./parts.mjs"); console.log("SAID", peek(Promise.resolve(1)));
+const { peek } = await import("./parts.mjs");
+console.log("SAID", peek(Promise.resolve(1)));

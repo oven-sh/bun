@@ -21,4 +21,8 @@ function find2(c, count) {
   return total;
 }
 globalThis.find2 = find2;
-console.log(globalThis.find2([1, 2], JSON.parse("8")), globalThis.find2("a" + JSON.parse("12"), 3), globalThis.find2("", 1));
+console.log(
+  globalThis.find2([1, 2], JSON.parse("8")),
+  globalThis.find2("a" + JSON.parse("12"), 3),
+  globalThis.find2("", 1),
+);

@@ -1,1 +1,3 @@
-exports[["o", "ther"].join("")] = function (resolve) { resolve(7); };
+exports[["o", "ther"].join("")] = function (resolve) {
+  resolve(7);
+};

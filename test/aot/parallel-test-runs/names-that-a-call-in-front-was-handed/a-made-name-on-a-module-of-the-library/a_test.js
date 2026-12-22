@@ -12,4 +12,5 @@ test("names that end in name", () => {
   }
   console.log(byName("/a/b.txt"), byDefault("/a/b.txt"), byStar("/a/b.txt"), byRequire("/a/b.txt"));
 });
-test("restored", () => console.log(byName("/a/b.txt"), byDefault("/a/b.txt"), byStar("/a/b.txt"), byRequire("/a/b.txt")));
+test("restored", () =>
+  console.log(byName("/a/b.txt"), byDefault("/a/b.txt"), byStar("/a/b.txt"), byRequire("/a/b.txt")));

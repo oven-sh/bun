@@ -27,7 +27,8 @@ function relax(d: number[][], k: number): void {
   for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) if (d[i][k] + d[k][j] < d[i][j]) d[i][j] = d[i][k] + d[k][j];
 }
 function cube(a: number[][][]): void {
-  for (let i = 0; i < a.length; i++) for (let j = 0; j < a[i].length; j++) for (let k = 0; k < a[i][j].length; k++) a[i][j][k] = a[i][j][k] + 1;
+  for (let i = 0; i < a.length; i++)
+    for (let j = 0; j < a[i].length; j++) for (let k = 0; k < a[i][j].length; k++) a[i][j][k] = a[i][j][k] + 1;
 }
 // What is read behind the store of the iteration does not run the iteration again at a hole.
 function stepAndSum(a: number[], b: number[]): number {
@@ -56,7 +57,8 @@ const holes = (): number[] => {
 };
 const short = (): number[] => ints().slice(0, 13);
 const lines: string[] = [];
-const say = (label: string, list: number[]) => lines.push(label + " " + list.length + " " + list.map(x => (Object.is(x, -0) ? "-0" : String(x))).join(" "));
+const say = (label: string, list: number[]) =>
+  lines.push(label + " " + list.length + " " + list.map(x => (Object.is(x, -0) ? "-0" : String(x))).join(" "));
 const makes = [ints, large, doubles, zeros, holes, short];
 for (const make of makes) {
   say("bump", bump(make()));
@@ -83,7 +85,10 @@ for (const make of makes) {
     const rows = [make(), other(), make(), other(), ints(), holes()].map(row => row.slice(0, 6));
     for (let k = 0; k < 6; k++) relax(rows, k);
     for (const row of rows) say("relax", row);
-    const nest = [[make(), other()], [other(), make()]];
+    const nest = [
+      [make(), other()],
+      [other(), make()],
+    ];
     cube(nest);
     say("cube", nest[1][0]);
     say("cube", nest[1][1]);

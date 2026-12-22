@@ -7,7 +7,11 @@ function kindOf(thing) {
   return 4;
 }
 const things = [() => 1, new Set(), new Map(), new RangeError("made up"), {}, 1, "text", null];
-let functions = 0, sets = 0, maps = 0, errors = 0, others = 0;
+let functions = 0,
+  sets = 0,
+  maps = 0,
+  errors = 0,
+  others = 0;
 for (let turn = 0; turn < 3000; turn++) {
   const kind = kindOf(things[turn % things.length]);
   if (kind === 0) functions++;

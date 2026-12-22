@@ -1,5 +1,9 @@
 // STATISTIC: ImageFunctionsEmitted <= 40
-const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => new Response(`made up ${request.method}`) });
+const upstream = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: request => new Response(`made up ${request.method}`),
+});
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,

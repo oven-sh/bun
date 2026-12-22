@@ -17,12 +17,13 @@ export function generate(random: Random, typed: boolean): string {
   const helpers = new Set<string>();
   const guarded = (call: string) => `safe(() => ${call})`;
   const turnOf = () => random.pick(["0", "1", "1", "2", "3", "turns - 1"]);
-  const when = (j: string) => random.weighted([
-    [5, `${j} === ${turnOf()}`],
-    [2, `${j} % 3 === ${random.below(3)}`],
-    [1, `${j} > ${random.between(0, 2)}`],
-    [1, `(${j} & 1) === 0`],
-  ]);
+  const when = (j: string) =>
+    random.weighted([
+      [5, `${j} === ${turnOf()}`],
+      [2, `${j} % 3 === ${random.below(3)}`],
+      [1, `${j} > ${random.between(0, 2)}`],
+      [1, `(${j} & 1) === 0`],
+    ]);
   const stored = () => random.pick(["50", "50", "-7", "0", "1000", "j", "(j * 10) | 0"]);
   const stepOf = (place: string) =>
     random.weighted([
@@ -72,7 +73,14 @@ export function generate(random: Random, typed: boolean): string {
 
     if (place === "a field") {
       const field = random.pick(["n", "n", "m"]);
-      const held = random.sample(classes, random.weighted([[2, 1], [5, 2], [3, 3]]));
+      const held = random.sample(
+        classes,
+        random.weighted([
+          [2, 1],
+          [5, 2],
+          [3, 3],
+        ]),
+      );
       const second = random.chance(0.75) ? [random.pick(held)] : random.sample(held, Math.min(2, held.length));
       const narrow = random.pick(classes.filter(each => held.includes(each)));
       const test = random.weighted([
@@ -119,9 +127,13 @@ export function generate(random: Random, typed: boolean): string {
         "}",
       );
       const calls: string[] = [];
-      for (const first of held) for (const other of second) calls.push(`${name}(new ${first}(), new ${other}(), turns)`);
+      for (const first of held)
+        for (const other of second) calls.push(`${name}(new ${first}(), new ${other}(), turns)`);
       for (const both of second) calls.push(`((one${as(both)}) => ${name}(one, one, turns))(new ${both}())`);
-      body.push(...lines, `console.log("r${at}", ${random.shuffled(calls).map(guarded).join(", ")}, looked.splice(0).join());`);
+      body.push(
+        ...lines,
+        `console.log("r${at}", ${random.shuffled(calls).map(guarded).join(", ")}, looked.splice(0).join());`,
+      );
       continue;
     }
 
@@ -136,10 +148,21 @@ export function generate(random: Random, typed: boolean): string {
           [1, `if (${when("j")}) put(same, k2, ${stored()});`],
           [1, `if (${when("j")}) same.length = 1;`],
         ]),
-        ...random.sample(["sum = (sum + same[k2]) | 0;", "sum = (sum + list[k]) | 0;", "if (j < 0) sum = (sum + list[k]) | 0;", "sum = (sum + list.length) | 0;", "if (j === 1000) kept.push(list);"], random.between(0, 2)),
+        ...random.sample(
+          [
+            "sum = (sum + same[k2]) | 0;",
+            "sum = (sum + list[k]) | 0;",
+            "if (j < 0) sum = (sum + list[k]) | 0;",
+            "sum = (sum + list.length) | 0;",
+            "if (j === 1000) kept.push(list);",
+          ],
+          random.between(0, 2),
+        ),
         ...someWaysOut("(same[k2] | 0)"),
       ];
-      helpers.add(`function put(list${as("number[]")}, at${as("number")}, v${as("number")})${as("void")} { list[at] = v; }`);
+      helpers.add(
+        `function put(list${as("number[]")}, at${as("number")}, v${as("number")})${as("void")} { list[at] = v; }`,
+      );
       body.push(
         `function ${name}(list${as("number[]")}, same${as("number[]")}, k${as("number")}, k2${as("number")}, turns${as("number")})${as("number")} {`,
         "  let sum = 0;",
@@ -168,12 +191,21 @@ export function generate(random: Random, typed: boolean): string {
         ["Float64Array", "Int32Array"],
         ["Int32Array", "DataView"],
       ] as const);
-      const write = (value: string) => (secondView === "DataView" ? `bytes.setInt32(0, ${value}, true);` : `bytes[k2] = ${value};`);
+      const write = (value: string) =>
+        secondView === "DataView" ? `bytes.setInt32(0, ${value}, true);` : `bytes[k2] = ${value};`;
       const read = secondView === "DataView" ? "bytes.getInt32(0, true)" : "bytes[k2]";
       const inLoop = [
         stepOf("view[k]"),
         `if (${when("j")}) ${write(stored())}`,
-        ...random.sample([`sum = (sum + ${read}) | 0;`, "sum = (sum + view[k]) | 0;", "if (j < 0) sum = (sum + view[k]) | 0;", "if (j === 1000) kept.push(view);"], random.between(0, 2)),
+        ...random.sample(
+          [
+            `sum = (sum + ${read}) | 0;`,
+            "sum = (sum + view[k]) | 0;",
+            "if (j < 0) sum = (sum + view[k]) | 0;",
+            "if (j === 1000) kept.push(view);",
+          ],
+          random.between(0, 2),
+        ),
         ...someWaysOut(`(${read} | 0)`),
       ];
       const made = (buffer: string, view: string) => `new ${view}(${buffer})`;
@@ -204,7 +236,14 @@ export function generate(random: Random, typed: boolean): string {
           [2, `if (${when("j")}) writers${at}[zero](${stored()});`],
           [2, `if (${when("j")}) write(${stored()});`],
         ]),
-        ...random.sample([`sum = (sum + total${at}) | 0;`, `sum = (sum + readTotal${at}()) | 0;`, `if (j < 0) sum = (sum + total${at}) | 0;`], random.between(0, 2)),
+        ...random.sample(
+          [
+            `sum = (sum + total${at}) | 0;`,
+            `sum = (sum + readTotal${at}()) | 0;`,
+            `if (j < 0) sum = (sum + total${at}) | 0;`,
+          ],
+          random.between(0, 2),
+        ),
         ...someWaysOut(`readTotal${at}()`),
       ];
       body.push(
@@ -229,7 +268,10 @@ export function generate(random: Random, typed: boolean): string {
         [2, `if (${when("j")}) Counted.set(${stored()});`],
         [2, `if (${when("j")}) alias.set(${stored()});`],
       ]),
-      ...random.sample(["sum = (sum + alias.n) | 0;", "sum = (sum + Counted.n) | 0;", "if (j < 0) sum = (sum + Counted.n) | 0;"], random.between(0, 2)),
+      ...random.sample(
+        ["sum = (sum + alias.n) | 0;", "sum = (sum + Counted.n) | 0;", "if (j < 0) sum = (sum + Counted.n) | 0;"],
+        random.between(0, 2),
+      ),
       ...someWaysOut("alias.n"),
     ];
     helpers.add(`class Counted { static n = 1; static set(v${as("number")})${as("void")} { Counted.n = v; } }`);
@@ -244,7 +286,8 @@ export function generate(random: Random, typed: boolean): string {
     );
   }
 
-  const member = (field: string, step: string) => `bump${field.toUpperCase()}()${as("void")} { this.${field} = (this.${field} + ${step}) | 0; }`;
+  const member = (field: string, step: string) =>
+    `bump${field.toUpperCase()}()${as("void")} { this.${field} = (this.${field} + ${step}) | 0; }`;
   return [
     `class Plain { tag = 0; n = 1; m = 2; step = 2; ${member("n", "2")} ${member("m", "2")} }`,
     `class Other { tag = 1; n = 1; k = 3; m = 2; step = 3; ${member("n", "this.k")} ${member("m", "this.k")} }`,

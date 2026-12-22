@@ -1,12 +1,123 @@
 // for (x of it) in evaluated text where next() of the program or of the text makes its results: done and value in every order, of every kind, absent, more than them, the same object again, frozen, changed while it runs, of one layout and of several at one loop, loops that end at once, behind collections.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-class Result { constructor(done, value) { this.done = done; this.value = value; } } class Turned { constructor(done, value) { this.value = value; this.done = done; } } class Wide { constructor(done, value) { this.a = 1; this.b = 2.5; this.c = "c"; this.done = done; this.d = null; this.value = value; } } class Getter { constructor(d, v) { this.d = d; this.v = v; } get done() { return this.d; } get value() { return this.v; } } class Heir extends Result { constructor(d, v) { super(d, v); this.more = 1; } }
+class Result {
+  constructor(done, value) {
+    this.done = done;
+    this.value = value;
+  }
+}
+class Turned {
+  constructor(done, value) {
+    this.value = value;
+    this.done = done;
+  }
+}
+class Wide {
+  constructor(done, value) {
+    this.a = 1;
+    this.b = 2.5;
+    this.c = "c";
+    this.done = done;
+    this.d = null;
+    this.value = value;
+  }
+}
+class Getter {
+  constructor(d, v) {
+    this.d = d;
+    this.v = v;
+  }
+  get done() {
+    return this.d;
+  }
+  get value() {
+    return this.v;
+  }
+}
+class Heir extends Result {
+  constructor(d, v) {
+    super(d, v);
+    this.more = 1;
+  }
+}
 const kept = { done: false, value: 0 };
 const make = {
-  literal: (d, v) => ({ done: d, value: v }), turned: (d, v) => ({ value: v, done: d }), only: (d, v) => d ? { done: true } : { done: false, value: v }, noDone: (d, v) => d ? { done: d } : { value: v }, klass: (d, v) => new Result(d, v), klassTurned: (d, v) => new Turned(d, v), wide: (d, v) => new Wide(d, v), getter: (d, v) => new Getter(d, v), heir: (d, v) => new Heir(d, v), again: (d, v) => { kept.done = d; kept.value = v; return kept; }, frozen: (d, v) => Object.freeze({ done: d, value: v }), numbers: (d, v) => ({ done: d ? 1 : 0, value: typeof v === "number" ? v : 0.5 }), texts: (d, v) => ({ done: d ? "yes" : "", value: String(v) }), undef: (d, v) => ({ done: d ? true : undefined, value: v }), nulls: (d, v) => ({ done: d ? {} : null, value: v }), more: (d, v) => ({ done: d, value: v, index: 1, extra: "x" }), inherited: (d, v) => Object.create({ done: d, value: v }), bare: (d, v) => Object.assign(Object.create(null), { done: d, value: v }), proxied: (d, v) => new Proxy({ done: d, value: v }, {}), spread: (d, v) => ({ ...{ done: d }, value: v }), parsed: (d, v) => JSON.parse(d ? '{"done":true}' : '{"done":false,"value":7}'), big: (d, v) => ({ done: d, value: 2 ** 40 + (typeof v === "number" ? v : 0) }), ints: (d, v) => ({ done: d, value: typeof v === "number" ? v | 0 : 1 }), flags: (d, v) => ({ done: d, value: d }), deleted: (d, v) => { const o = { done: d, value: v, z: 1 }; delete o.z; return o; },
+  literal: (d, v) => ({ done: d, value: v }),
+  turned: (d, v) => ({ value: v, done: d }),
+  only: (d, v) => (d ? { done: true } : { done: false, value: v }),
+  noDone: (d, v) => (d ? { done: d } : { value: v }),
+  klass: (d, v) => new Result(d, v),
+  klassTurned: (d, v) => new Turned(d, v),
+  wide: (d, v) => new Wide(d, v),
+  getter: (d, v) => new Getter(d, v),
+  heir: (d, v) => new Heir(d, v),
+  again: (d, v) => {
+    kept.done = d;
+    kept.value = v;
+    return kept;
+  },
+  frozen: (d, v) => Object.freeze({ done: d, value: v }),
+  numbers: (d, v) => ({ done: d ? 1 : 0, value: typeof v === "number" ? v : 0.5 }),
+  texts: (d, v) => ({ done: d ? "yes" : "", value: String(v) }),
+  undef: (d, v) => ({ done: d ? true : undefined, value: v }),
+  nulls: (d, v) => ({ done: d ? {} : null, value: v }),
+  more: (d, v) => ({ done: d, value: v, index: 1, extra: "x" }),
+  inherited: (d, v) => Object.create({ done: d, value: v }),
+  bare: (d, v) => Object.assign(Object.create(null), { done: d, value: v }),
+  proxied: (d, v) => new Proxy({ done: d, value: v }, {}),
+  spread: (d, v) => ({ ...{ done: d }, value: v }),
+  parsed: (d, v) => JSON.parse(d ? '{"done":true}' : '{"done":false,"value":7}'),
+  big: (d, v) => ({ done: d, value: 2 ** 40 + (typeof v === "number" ? v : 0) }),
+  ints: (d, v) => ({ done: d, value: typeof v === "number" ? v | 0 : 1 }),
+  flags: (d, v) => ({ done: d, value: d }),
+  deleted: (d, v) => {
+    const o = { done: d, value: v, z: 1 };
+    delete o.z;
+    return o;
+  },
 };
-class Iterator2 { constructor(kind, n) { this.kind = kind; this.n = n; this.i = 0; } [Symbol.iterator]() { return this; } next() { const i = this.i++; return make[this.kind](i >= this.n, i); } return() { this.ended = true; return {}; } }
-const program = { collect: () => globalThis.Bun?.gc?.(true), make, kinds: Object.keys(make), over: (kind, n) => new Iterator2(kind, n), mixed: (kinds, n) => { let i = 0; return { [Symbol.iterator]() { return this; }, next() { const k = i++; return make[kinds[k % kinds.length]](k >= n, k); } }; }, generator: function* (n) { for (let i = 0; i < n; i++) yield i; }, change: o => { kept.value = o; } };
+class Iterator2 {
+  constructor(kind, n) {
+    this.kind = kind;
+    this.n = n;
+    this.i = 0;
+  }
+  [Symbol.iterator]() {
+    return this;
+  }
+  next() {
+    const i = this.i++;
+    return make[this.kind](i >= this.n, i);
+  }
+  return() {
+    this.ended = true;
+    return {};
+  }
+}
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  make,
+  kinds: Object.keys(make),
+  over: (kind, n) => new Iterator2(kind, n),
+  mixed: (kinds, n) => {
+    let i = 0;
+    return {
+      [Symbol.iterator]() {
+        return this;
+      },
+      next() {
+        const k = i++;
+        return make[kinds[k % kinds.length]](k >= n, k);
+      },
+    };
+  },
+  generator: function* (n) {
+    for (let i = 0; i < n; i++) yield i;
+  },
+  change: o => {
+    kept.value = o;
+  },
+};
 const text = `
 const lines = [], show = v => typeof v === "object" && v ? "o" : String(v) + typeof v;
 let hash = 5381; const put = s => { for (let i = 0; i < s.length; i++) hash = hash * 33 + s.charCodeAt(i) | 0; };

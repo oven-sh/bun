@@ -2,7 +2,11 @@ import { test, vi } from "bun:test";
 const turns = async count => {
   for (let turn = 0; turn < count; turn++) await new Promise(done => setImmediate(done));
 };
-const short = error => "threw " + String(error.message).replace(/\/\S*\//g, "").slice(0, 30);
+const short = error =>
+  "threw " +
+  String(error.message)
+    .replace(/\/\S*\//g, "")
+    .slice(0, 30);
 const required = name => {
   try {
     return String(require(name).label);
@@ -27,7 +31,14 @@ const leave = async () => {
 test("the next load evaluates the importer again, and the first instance stays", async () => {
   await leave();
   const again = await import("./loom.mjs");
-  console.log("again:", again.label, "| same", again === (await import("./loom.mjs")), "| keys", Object.keys(again).join());
+  console.log(
+    "again:",
+    again.label,
+    "| same",
+    again === (await import("./loom.mjs")),
+    "| keys",
+    Object.keys(again).join(),
+  );
   again.bump();
   console.log("views:", views());
 });

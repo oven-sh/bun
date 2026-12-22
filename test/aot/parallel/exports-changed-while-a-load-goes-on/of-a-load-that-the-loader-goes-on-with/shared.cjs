@@ -1,1 +1,3 @@
-module.exports = class { static kind = "shared"; };
+module.exports = class {
+  static kind = "shared";
+};

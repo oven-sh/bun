@@ -62,7 +62,12 @@ Shape.prototype.corners = function () {
 };
 const square = new Square();
 console.log(square.area(), square.corners(), new Shape().area, new Shape().corners.length);
-console.log(Object.keys(Square.prototype).join(), "area" in square, Object.hasOwn(Square.prototype, "area"), Object.hasOwn(square, "area"));
+console.log(
+  Object.keys(Square.prototype).join(),
+  "area" in square,
+  Object.hasOwn(Square.prototype, "area"),
+  Object.hasOwn(square, "area"),
+);
 
 // Two constructed prototypes above each other.
 function Base() {

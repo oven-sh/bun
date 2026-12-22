@@ -10,8 +10,20 @@ fs.writeFileSync(path.join(folder, "late.json"), "{}");
 let above;
 require.extensions[".json"] = function load(made) {
   above = made.parent;
-  made.exports = [path.basename(above.id), Object.keys(above.exports).join("+"), above.exports === asks, above.exports.sum("a", "b"), typeof above.require, above.parent === module, above.children.length].join(" ");
+  made.exports = [
+    path.basename(above.id),
+    Object.keys(above.exports).join("+"),
+    above.exports === asks,
+    above.exports.sum("a", "b"),
+    typeof above.require,
+    above.parent === module,
+    above.children.length,
+  ].join(" ");
 };
 console.log(total, asks.load(path.join(folder, "late.json")));
-console.log(above.children.map(child => path.basename(child.id)).join("+"), above.children[0].parent === above, above === asks.own());
+console.log(
+  above.children.map(child => path.basename(child.id)).join("+"),
+  above.children[0].parent === above,
+  above === asks.own(),
+);
 fs.rmSync(folder, { recursive: true });

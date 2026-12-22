@@ -8,4 +8,8 @@ class Below extends Base {
     }
   }
 }
-try { console.log(new Below(unseen(3)).a); } catch (error) { console.log(error.name); }
+try {
+  console.log(new Below(unseen(3)).a);
+} catch (error) {
+  console.log(error.name);
+}

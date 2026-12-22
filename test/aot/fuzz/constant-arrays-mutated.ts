@@ -22,7 +22,10 @@ const roads: [string, string][] = [
   ["Object.assign", "Object.assign(L, { 0: V });"],
   ["Object.defineProperty", "Object.defineProperty(L, 0, { value: V });"],
   ["Object.defineProperties", "Object.defineProperties(L, { 0: { value: V } });"],
-  ["Reflect.defineProperty", "Reflect.defineProperty(L, 0, { value: V, writable: true, enumerable: true, configurable: true });"],
+  [
+    "Reflect.defineProperty",
+    "Reflect.defineProperty(L, 0, { value: V, writable: true, enumerable: true, configurable: true });",
+  ],
   ["push", "L.push(V);"],
   ["unshift", "L.unshift(V);"],
   ["pop", "L.pop();"],
@@ -42,7 +45,7 @@ const roads: [string, string][] = [
   ["a list pattern", "[L[0]] = [V];"],
   ["an object pattern", "({ x: L[0] } = { x: V });"],
   ["the target of a for-of", "for (L[0] of [V]);"],
-  ["the target of a for-in", 'for ((L as any)[0] in { z: 1 });'],
+  ["the target of a for-in", "for ((L as any)[0] in { z: 1 });"],
   ["a Proxy", "new Proxy(L, {})[0] = V;"],
   ["new Function", 'new Function("list", "value", "list[0] = value")(L, V);'],
   ["an indirect eval", '(globalThis as any).handed = [L, V]; (0, eval)("handed[0][0] = handed[1]");'],
@@ -60,7 +63,7 @@ const roads: [string, string][] = [
   ["a comparator of another list", "[2, 1].sort(() => { L[0] = V; return 0; });"],
   ["a callback of its own method", "L.forEach((_, index, list) => { if (!index) list[0] = V; });"],
   ["a getter that a copy runs", "({ ...{ get x() { L[0] = V; return 1; } } });"],
-  ["a conversion", "`${{ toString() { L[0] = V; return \"\"; } }}`;"],
+  ["a conversion", '`${{ toString() { L[0] = V; return ""; } }}`;'],
   ["an own iterator", "(L as any)[Symbol.iterator] = function* () { yield V; };"],
   ["toSpliced, which changes nothing", "L.toSpliced(0, 1, V);"],
   ["with, which changes nothing", "L.with(0, V);"],
@@ -84,7 +87,7 @@ const questions = [
   "L.some(each => Object.is(each, X))",
   "L.every(each => !Object.is(each, X))",
   "L.find(each => Object.is(each, X))",
-  "(() => { let text = \"\"; for (const each of L) text += String(each) + \",\"; return text; })()",
+  '(() => { let text = ""; for (const each of L) text += String(each) + ","; return text; })()',
   "(() => { const [first, second] = L; return String(first) + String(second); })()",
 ];
 
@@ -97,16 +100,24 @@ export function generate(random: Random): string {
   const chosen = random.shuffled(roads).slice(0, random.between(8, 20));
   chosen.forEach(([name, road], index) => {
     const kind = random.pick(["strings", "strings", "wholeNumbers", "wholeNumbers", "fractions", "mixed"] as const);
-    const pool = kind === "mixed" ? [...elements.strings, ...elements.wholeNumbers, ...elements.fractions, ...elements.others] : elements[kind];
+    const pool =
+      kind === "mixed"
+        ? [...elements.strings, ...elements.wholeNumbers, ...elements.fractions, ...elements.others]
+        : elements[kind];
     const drawn = random.shuffled(pool);
     const held = drawn.slice(0, random.between(2, 5));
     const stranger = drawn[5];
     const list = `list${index}`;
     const asked = random.shuffled(questions).slice(0, random.between(2, 5));
-    lines.push(`${random.chance(0.2) ? "export " : ""}${random.chance(0.2) ? "let" : "const"} ${list}: any[] = [${held.join(", ")}];`);
-    if (random.chance(0.2)) lines.push(`const alsoNamed${index} = ${random.pick([list, `{ list: ${list} }`, `[${list}]`])};`);
+    lines.push(
+      `${random.chance(0.2) ? "export " : ""}${random.chance(0.2) ? "let" : "const"} ${list}: any[] = [${held.join(", ")}];`,
+    );
+    if (random.chance(0.2))
+      lines.push(`const alsoNamed${index} = ${random.pick([list, `{ list: ${list} }`, `[${list}]`])};`);
     lines.push(`function ask${index}(): string {`);
-    lines.push(`  return [${asked.flatMap(question => [held[0], stranger].map(value => `show(${question.replaceAll("L", list).replaceAll("X", value)})`)).join(", ")}].join(" ");`);
+    lines.push(
+      `  return [${asked.flatMap(question => [held[0], stranger].map(value => `show(${question.replaceAll("L", list).replaceAll("X", value)})`)).join(", ")}].join(" ");`,
+    );
     lines.push(`}`);
     lines.push(`function change${index}(): void {`);
     lines.push(`  ${road.replaceAll(/\bL\b/g, list).replaceAll(/\bV\b/g, stranger)}`);
@@ -115,7 +126,9 @@ export function generate(random: Random): string {
     lines.push(`  let before = "";`);
     lines.push(`  for (let turn = 0; turn < ${random.pick([1, 3, 200])}; turn++) before = ask${index}();`);
     lines.push(`  let thrown = "";`);
-    lines.push(`  try { change${index}(); } catch (error) { thrown = " THROWS " + (error as Error).constructor.name; }`);
+    lines.push(
+      `  try { change${index}(); } catch (error) { thrown = " THROWS " + (error as Error).constructor.name; }`,
+    );
     lines.push(`  console.log(${JSON.stringify(name)} + ": " + before + " > " + ask${index}() + thrown);`);
     lines.push(`}`);
   });

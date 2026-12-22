@@ -13,16 +13,12 @@ const proxy = new Proxy(target, {
     return lies ? () => "a lie" : target[name];
   },
 });
-const calls = [
-  (holder) => holder.fixed(),
-  (holder) => holder.free(),
-  (holder) => holder.unread(),
-];
+const calls = [holder => holder.fixed(), holder => holder.free(), holder => holder.unread()];
 for (const now of [false, true, false]) {
   lies = now;
   console.log(
     calls
-      .map((call) => {
+      .map(call => {
         try {
           return call(proxy);
         } catch (error) {

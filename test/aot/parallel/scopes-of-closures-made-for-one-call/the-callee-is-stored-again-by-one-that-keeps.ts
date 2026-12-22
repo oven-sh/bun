@@ -2,7 +2,11 @@ const kept: Array<() => number> = [];
 let take = (f: () => number): number => f();
 function maker(start: number, keep: boolean): number {
   let count = start;
-  if (keep) take = f => { kept.push(f); return f(); };
+  if (keep)
+    take = f => {
+      kept.push(f);
+      return f();
+    };
   const answer = take(() => ++count);
   if (keep) take = f => f();
   return answer + count;

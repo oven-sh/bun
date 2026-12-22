@@ -24,7 +24,11 @@ verbs.forEach(function (verb) {
 });
 const router = new Router();
 function bench(n: number): number {
-  for (let i = 0; i < n; i++) router.get(i & 3).post(1).head(2);
+  for (let i = 0; i < n; i++)
+    router
+      .get(i & 3)
+      .post(1)
+      .head(2);
   const counts = router.route.counts;
   return counts.get + counts.post + counts.head;
 }

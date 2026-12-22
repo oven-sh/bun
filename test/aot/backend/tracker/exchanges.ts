@@ -57,7 +57,16 @@ function generator(seed: number): (below: number) => number {
 /** The project whose issues the benchmark comments on. An answer that shows one of them does not stay the same. */
 let quietSlug = "";
 
-const labelNames = ["bug", "feature", "docs", "performance", "question", "regression", "good first issue", "help wanted"];
+const labelNames = [
+  "bug",
+  "feature",
+  "docs",
+  "performance",
+  "question",
+  "regression",
+  "good first issue",
+  "help wanted",
+];
 
 export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   const projects = await sql<ProjectRow[]>`SELECT id, slug, next_number - 1 AS issues FROM projects ORDER BY id`;
@@ -67,10 +76,17 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   const busy = projects.filter(project => project.issues > 0 && project !== quiet);
   const total = busy.reduce((sum, project) => sum + project.issues, 0);
   const exchanges: Exchange[] = [];
-  const get = (set: string, path: string, headers: Record<string, string> = {}) => exchanges.push({ set, method: "GET", path, headers, body: null });
+  const get = (set: string, path: string, headers: Record<string, string> = {}) =>
+    exchanges.push({ set, method: "GET", path, headers, body: null });
   const cookie = (user: number) => ({ Cookie: `sid=${sessionToken(user)}` });
   const bearer = (user: number) => ({ Authorization: `Bearer ${sessionToken(user)}` });
-  const form = (set: string, path: string, user: number | null, fields: Record<string, string | string[]>, csrf = user === null ? null : csrfToken(user)) => {
+  const form = (
+    set: string,
+    path: string,
+    user: number | null,
+    fields: Record<string, string | string[]>,
+    csrf = user === null ? null : csrfToken(user),
+  ) => {
     const params = new URLSearchParams();
     if (csrf !== null) params.set("csrf", csrf);
     for (const [name, value] of Object.entries(fields)) for (const one of [value].flat()) params.append(name, one);
@@ -135,7 +151,22 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
     get("api-list", `/api/projects/${slug}/issues?${params}`);
   }
 
-  const words = ["server", "timeout", "deadlock", "crash", "cache", "parser", "session", "upload", "regression", "heap", "router", "fails", "leaks", "stale"];
+  const words = [
+    "server",
+    "timeout",
+    "deadlock",
+    "crash",
+    "cache",
+    "parser",
+    "session",
+    "upload",
+    "regression",
+    "heap",
+    "router",
+    "fails",
+    "leaks",
+    "stale",
+  ];
   // Most searches name something rare, a build or a host, and some only words that half of all issues hold.
   const rare = await sql<{ build: string; host: string }[]>`
     SELECT substring(body FROM 'build (b[0-9]+) on') AS build, substring(body FROM 'host (h[0-9]+)\\.') AS host FROM issues WHERE id % 250 = 3 ORDER BY id`;
@@ -176,7 +207,9 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
     const writer = 601 + k + Math.floor(k / 99);
     const text = `Seen here as well, on **${words[random(words.length)]}** ${k}.\r\n\r\n- \`${words[random(words.length)]}.${words[random(words.length)]}()\` ${words[random(words.length)]}\r\n- see #${1 + random(quiet.issues)}`;
     form("comment", `/p/${quiet.slug}/issues/${1 + random(quiet.issues)}/comments`, writer, { body: text });
-    api("api-comment", "POST", `/api/projects/${quiet.slug}/issues/${1 + random(quiet.issues)}/comments`, writer, { body: text.replaceAll("\r\n", "\n") });
+    api("api-comment", "POST", `/api/projects/${quiet.slug}/issues/${1 + random(quiet.issues)}/comments`, writer, {
+      body: text.replaceAll("\r\n", "\n"),
+    });
     exchanges.at(-1)!.varies = true;
   }
 
@@ -218,7 +251,13 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   get("edge", `/p/${first.slug}/issues/2?reply_to=x`, cookie(1));
   if (empty) get("edge", `/p/${empty.slug}/issues`, cookie(2));
   if (empty) get("edge", `/api/projects/${empty.slug}/issues`);
-  for (const path of ["/nothing", "/p/none/issues", "/p/none/issues/1", `/p/${first.slug}/issues/0`, `/p/${first.slug}/issues/999999`])
+  for (const path of [
+    "/nothing",
+    "/p/none/issues",
+    "/p/none/issues/1",
+    `/p/${first.slug}/issues/0`,
+    `/p/${first.slug}/issues/999999`,
+  ])
     get("edge", path, cookie(2));
   for (const number of ["abc", "1x", "01", "-1", "1.5", "99999999999", "%31"]) {
     get("edge", `/p/${first.slug}/issues/${number}`);
@@ -255,9 +294,17 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
     SELECT i.id, (extract(epoch FROM i.updated_at) * 1000)::float8 AS updated, i.comment_count AS comments
     FROM issues i WHERE i.project_id = ${first.id} AND i.number = 3`;
   if (tag) {
-    get("edge", `/p/${first.slug}/issues/3`, { ...cookie(5), "If-None-Match": `"${tag.id}-${tag.updated}-${tag.comments}-5"` });
-    get("edge", `/p/${first.slug}/issues/3`, { ...cookie(6), "If-None-Match": `"${tag.id}-${tag.updated}-${tag.comments}-5"` });
-    get("edge", `/api/projects/${first.slug}/issues/3`, { "If-None-Match": `"${tag.id}-${tag.updated}-${tag.comments}"` });
+    get("edge", `/p/${first.slug}/issues/3`, {
+      ...cookie(5),
+      "If-None-Match": `"${tag.id}-${tag.updated}-${tag.comments}-5"`,
+    });
+    get("edge", `/p/${first.slug}/issues/3`, {
+      ...cookie(6),
+      "If-None-Match": `"${tag.id}-${tag.updated}-${tag.comments}-5"`,
+    });
+    get("edge", `/api/projects/${first.slug}/issues/3`, {
+      "If-None-Match": `"${tag.id}-${tag.updated}-${tag.comments}"`,
+    });
     get("edge", `/api/projects/${first.slug}/issues/3`, { "If-None-Match": `"other"` });
   }
   const second = busy[1]!;
@@ -296,21 +343,41 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   get("edge", `/p/${first.slug}/issues/1/edit`, cookie(999));
   get("edge", `/p/${first.slug}/issues/0/edit`, cookie(1));
   if (mine) get("edge", `/p/${first.slug}/issues/${mine.number}/edit`, cookie(mine.author));
-  for (const path of ["/", "/logout", "/search", `/p/${first.slug}/issues/1`, `/p/${first.slug}/issues/1/comments`, "/api/projects", `/api/projects/${first.slug}/issues/1`])
+  for (const path of [
+    "/",
+    "/logout",
+    "/search",
+    `/p/${first.slug}/issues/1`,
+    `/p/${first.slug}/issues/1/comments`,
+    "/api/projects",
+    `/api/projects/${first.slug}/issues/1`,
+  ])
     exchanges.push({ set: "edge", method: "DELETE", path, headers: {}, body: null });
   get("edge", "/logout");
   get("edge", `/p/${first.slug}/issues/1/comments`);
 
   // What changes the database. Every refusal first: it must change nothing.
   const issues = `/p/${second.slug}/issues`;
-  const good = { title: "The cache is <stale> after a deploy", body: "## Steps\r\n\r\n1. Deploy\r\n2. Reload & look\r\n\r\nSee #3, cc @nobody-1 🎉", priority: "2", labels: ["bug", "docs"], assignee: "" };
+  const good = {
+    title: "The cache is <stale> after a deploy",
+    body: "## Steps\r\n\r\n1. Deploy\r\n2. Reload & look\r\n\r\nSee #3, cc @nobody-1 🎉",
+    priority: "2",
+    labels: ["bug", "docs"],
+    assignee: "",
+  };
   form("writes", issues, null, good);
   form("writes", issues, 100, good);
   form("writes", issues, 11, good, "wrong");
   form("writes", issues, 11, good, null);
   form("writes", "/p/none/issues", 11, good);
   form("writes", issues, 11, { ...good, title: "   " });
-  form("writes", issues, 11, { ...good, title: "x".repeat(201), body: "y".repeat(20001), priority: "7", assignee: "No Such" });
+  form("writes", issues, 11, {
+    ...good,
+    title: "x".repeat(201),
+    body: "y".repeat(20001),
+    priority: "7",
+    assignee: "No Such",
+  });
   form("writes", issues, 11, { ...good, title: "山".repeat(200), priority: "" });
   form("writes", issues, 11, { ...good, title: "🎉".repeat(101), priority: "abc" });
   form("writes", issues, 11, { ...good, labels: Array.from({ length: 13 }, (_, k) => `label ${k}`) });
@@ -321,7 +388,13 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   form("writes", issues, 11, good);
   get("writes", `${issues}/${second.issues + 1}`, cookie(11));
   get("writes", `${issues}/${second.issues + 1}`, cookie(11));
-  form("writes", issues, 12, { title: "Second", body: "", priority: "0", assignee: logins[20]!.login, labels: ["nothing like it", "bug"] });
+  form("writes", issues, 12, {
+    title: "Second",
+    body: "",
+    priority: "0",
+    assignee: logins[20]!.login,
+    labels: ["nothing like it", "bug"],
+  });
   get("writes", `${issues}/${second.issues + 2}`, cookie(13));
   get("writes", issues, cookie(12));
   get("writes", `${issues}?label=bug&sort=created`, cookie(12));
@@ -350,7 +423,14 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   form("writes", made, 11, { ...good, priority: "", state: "closed" });
   form("writes", made, 11, { ...good, assignee: "nobody-at-all", state: "closed" });
   form("writes", `${issues}/999999`, 11, good);
-  form("writes", made, 11, { title: "Closed now", body: "Done.", priority: "3", labels: ["feature"], assignee: logins[30]!.login, state: "closed" });
+  form("writes", made, 11, {
+    title: "Closed now",
+    body: "Done.",
+    priority: "3",
+    labels: ["feature"],
+    assignee: logins[30]!.login,
+    state: "closed",
+  });
   get("writes", made, cookie(11));
   get("writes", `${made}/edit`, cookie(11));
   form("writes", made, 1, { title: "Opened again by an admin", body: "Not done.", priority: "1", state: "open" });
@@ -359,7 +439,13 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   get("writes", `${issues}?state=closed`, cookie(17));
 
   const apiIssues = `/api/projects/${second.slug}/issues`;
-  const input = { title: "Made through the API", body: "With `code` & more", priority: 1, labels: ["bug"], assignee: null };
+  const input = {
+    title: "Made through the API",
+    body: "With `code` & more",
+    priority: 1,
+    labels: ["bug"],
+    assignee: null,
+  };
   api("writes", "POST", apiIssues, null, input);
   api("writes", "POST", apiIssues, 100, input);
   api("writes", "POST", "/api/projects/none/issues", 21, input);
@@ -396,7 +482,18 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   api("writes", "PATCH", apiMade, null, { state: "closed" });
   api("writes", "PATCH", apiMade, 22, { state: "closed" });
   api("writes", "PATCH", `${apiIssues}/999999`, 21, { state: "closed" });
-  for (const body of ["", "[]", { state: "all" }, { state: null }, { title: null }, { title: "" }, { priority: 9 }, { labels: [""] }, { assignee: "nobody-at-all" }, { assignee: 1 }])
+  for (const body of [
+    "",
+    "[]",
+    { state: "all" },
+    { state: null },
+    { title: null },
+    { title: "" },
+    { priority: 9 },
+    { labels: [""] },
+    { assignee: "nobody-at-all" },
+    { assignee: 1 },
+  ])
     api("writes", "PATCH", apiMade, 21, body);
   api("writes", "PATCH", apiMade, 21, {});
   get("writes", apiMade);
@@ -408,7 +505,16 @@ export async function makeExchanges(sql: SQL): Promise<Exchange[]> {
   get("writes", apiMade);
   api("writes", "POST", `${apiMade}/comments`, null, { body: "Hello" });
   api("writes", "POST", `${apiIssues}/999999/comments`, 24, { body: "Hello" });
-  for (const body of ["", "[]", {}, { body: 1 }, { body: "" }, { body: "Hello", parentId: 1 }, { body: "Hello", parentId: 0 }, { body: "Hello", parentId: "1" }])
+  for (const body of [
+    "",
+    "[]",
+    {},
+    { body: 1 },
+    { body: "" },
+    { body: "Hello", parentId: 1 },
+    { body: "Hello", parentId: 0 },
+    { body: "Hello", parentId: "1" },
+  ])
     api("writes", "POST", `${apiMade}/comments`, 24, body);
   api("writes", "POST", `${apiMade}/comments`, 24, { body: "Through the API" });
   api("writes", "POST", `${apiMade}/comments`, 25, { body: "A reply", parentId: 347874 });
@@ -450,7 +556,9 @@ const seeded = Date.parse("2026-08-01T00:00:00Z");
 function masked(text: string): string {
   return text
     .replace(/20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, moment => (Date.parse(moment) > seeded ? "(now)" : moment))
-    .replace(/[A-Z][a-z]{2} \d{1,2}, 20\d\d(, \d\d:\d\d)?/g, moment => (Date.parse(`${moment.slice(0, 12).replace(/,\s*$/, "")} UTC`) > seeded ? "(now)" : moment));
+    .replace(/[A-Z][a-z]{2} \d{1,2}, 20\d\d(, \d\d:\d\d)?/g, moment =>
+      Date.parse(`${moment.slice(0, 12).replace(/,\s*$/, "")} UTC`) > seeded ? "(now)" : moment,
+    );
 }
 
 /** `asItIs`: nothing is masked. */
@@ -468,7 +576,8 @@ export async function send(port: number, exchange: Exchange, asItIs = false): Pr
   }
   const body = await response.bytes();
   if (asItIs) return { status: response.status, headers, body };
-  if (headers.location) headers.location = headers.location.replace(/#comment-\d+$/, exchange.set === "writes" ? "$&" : "#comment-(new)");
+  if (headers.location)
+    headers.location = headers.location.replace(/#comment-\d+$/, exchange.set === "writes" ? "$&" : "#comment-(new)");
   if (exchange.set !== "writes" && !exchange.varies) return { status: response.status, headers, body };
 
   const token = /^sid=[0-9a-f]{64}/.exec(headers["set-cookie"] ?? "");
@@ -476,7 +585,8 @@ export async function send(port: number, exchange: Exchange, asItIs = false): Pr
     cookies.set(port, token[0]);
     headers["set-cookie"] = headers["set-cookie"]!.replace(token[0], "sid=(token)");
   }
-  if (headers.etag) headers.etag = headers.etag.replace(/-(\d{13})-/, (all, moment) => (Number(moment) > seeded ? "-(now)-" : all));
+  if (headers.etag)
+    headers.etag = headers.etag.replace(/-(\d{13})-/, (all, moment) => (Number(moment) > seeded ? "-(now)-" : all));
   let text = masked(new TextDecoder().decode(body));
   if (exchange.varies) text = text.replace(/^\{"id":\d+/, '{"id":(new)');
   if (exchange.signedIn) text = text.replace(/name="csrf" value="[0-9a-f]{32}"/g, 'name="csrf" value="(token)"');
@@ -486,12 +596,14 @@ export async function send(port: number, exchange: Exchange, asItIs = false): Pr
 /** Where two answers part, or nothing. */
 export function difference(a: Answer, b: Answer): string | null {
   if (a.status !== b.status) return `status ${a.status} | ${b.status}`;
-  if (JSON.stringify(a.headers) !== JSON.stringify(b.headers)) return `headers ${JSON.stringify(a.headers)} | ${JSON.stringify(b.headers)}`;
+  if (JSON.stringify(a.headers) !== JSON.stringify(b.headers))
+    return `headers ${JSON.stringify(a.headers)} | ${JSON.stringify(b.headers)}`;
   const length = Math.min(a.body.length, b.body.length);
   let at = 0;
   while (at < length && a.body[at] === b.body[at]) at++;
   if (at === a.body.length && at === b.body.length) return null;
-  const around = (body: Uint8Array) => JSON.stringify(new TextDecoder().decode(body.subarray(Math.max(0, at - 60), at + 60)));
+  const around = (body: Uint8Array) =>
+    JSON.stringify(new TextDecoder().decode(body.subarray(Math.max(0, at - 60), at + 60)));
   return `byte ${at} of ${a.body.length} | ${b.body.length}: ${around(a.body)} | ${around(b.body)}`;
 }
 
@@ -513,7 +625,9 @@ if (import.meta.main) {
         const parted = difference(answers[0]!, answers[k]!);
         if (parted === null) continue;
         if (++differences <= Number(process.env.SHOW ?? 12))
-          console.log(`${servers[0]![0]} | ${servers[k]![0]}: ${exchange.method} ${exchange.path} ${JSON.stringify(exchange.headers).slice(0, 60)}\n    ${parted}`);
+          console.log(
+            `${servers[0]![0]} | ${servers[k]![0]}: ${exchange.method} ${exchange.path} ${JSON.stringify(exchange.headers).slice(0, 60)}\n    ${parted}`,
+          );
       }
     }
     for (const [set, bytes] of sizes) {
@@ -529,7 +643,11 @@ if (import.meta.main) {
       if (exchange.set === "writes") continue;
       const answer = await send(Number(port), exchange, true);
       const text = new TextDecoder().decode(answer.body);
-      if (exchange.method === "GET" && (text.includes(`/p/${quietSlug}/issues/`) || text.includes(`"project":{"slug":"${quietSlug}"`))) continue;
+      if (
+        exchange.method === "GET" &&
+        (text.includes(`/p/${quietSlug}/issues/`) || text.includes(`"project":{"slug":"${quietSlug}"`))
+      )
+        continue;
       const list = sets.get(exchange.set) ?? [];
       sets.set(exchange.set, list);
       list.push({

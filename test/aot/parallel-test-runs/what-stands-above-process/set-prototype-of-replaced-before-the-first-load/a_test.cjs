@@ -3,7 +3,12 @@ const { test } = require("bun:test");
 const original = Object.setPrototypeOf;
 const native = Object.getPrototypeOf(process);
 let seen = 0;
-Object.setPrototypeOf = function (object, above) { if (object === native) seen++; return original(object, above); };
+Object.setPrototypeOf = function (object, above) {
+  if (object === native) seen++;
+  return original(object, above);
+};
 const EventEmitter = require("node:events");
 Object.setPrototypeOf = original;
-test("a", () => { console.log("a", seen, process instanceof EventEmitter); });
+test("a", () => {
+  console.log("a", seen, process instanceof EventEmitter);
+});

@@ -2,7 +2,8 @@
 
 // Constants hold the patterns that loops step through with matchAll(), which begins where each pattern says.
 const lines = [];
-for (let i = 0; i < 40; i++) lines.push(i % 5 === 3 ? "- item " + i : i % 3 ? "key" + i + ": value " + i * 7 : "## head " + i);
+for (let i = 0; i < 40; i++)
+  lines.push(i % 5 === 3 ? "- item " + i : i % 3 ? "key" + i + ": value " + i * 7 : "## head " + i);
 lines.push("kéy: vălue", "", ("key: " + lines[1]).slice(2), "key9: ".concat(lines[4], lines[7]));
 
 const word = /[a-z]+(\d*)/g;
@@ -60,7 +61,10 @@ console.log(steps(), sticky(), first(), lists(), pairs());
 word.lastIndex = 5;
 next.lastIndex = 2;
 console.log(steps(), sticky(), first(), word.lastIndex, next.lastIndex);
-console.log(steps(index => index % 4), word.lastIndex);
+console.log(
+  steps(index => index % 4),
+  word.lastIndex,
+);
 word.lastIndex = "3";
 console.log(steps(), typeof word.lastIndex);
 let reads = 0;

@@ -6,5 +6,8 @@ test("runs", async () => {
   await import("./services");
   mock.module("./services", () => ({ send: () => "stub", save: () => "stub", log: () => "stub" }));
   const original: any = await vi.importActual("./services");
-  console.log("a", Object.keys(original).some(name => original[name]() === "stub"));
+  console.log(
+    "a",
+    Object.keys(original).some(name => original[name]() === "stub"),
+  );
 });

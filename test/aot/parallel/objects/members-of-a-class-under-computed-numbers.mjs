@@ -2,7 +2,11 @@
 const out = [];
 const log = (...values) => out.push(values.map(String).join(" "));
 const Kinds = { sphere: 1, plane: 2, box: 4, none: undefined };
-const Pairs = { sphereSphere: Kinds.sphere, spherePlane: Kinds.sphere | Kinds.plane, planeBox: Kinds.plane | Kinds.box };
+const Pairs = {
+  sphereSphere: Kinds.sphere,
+  spherePlane: Kinds.sphere | Kinds.plane,
+  planeBox: Kinds.plane | Kinds.box,
+};
 
 class Body {
   constructor(x, y) {
@@ -68,7 +72,22 @@ class Heir extends Resolver {
     return () => "heir's own";
   }
 }
-const named = value => [value[1], value["1"], value[6], value["6"], value[5], value.NaN, value.undefined, value.true, value["0"], value["1099511627776"], value["1.5"]].map(found => typeof found).join();
+const named = value =>
+  [
+    value[1],
+    value["1"],
+    value[6],
+    value["6"],
+    value[5],
+    value.NaN,
+    value.undefined,
+    value.true,
+    value["0"],
+    value["1099511627776"],
+    value["1.5"],
+  ]
+    .map(found => typeof found)
+    .join();
 for (const resolver of [new Resolver("a"), new Heir("b")]) {
   for (let turn = 0; turn < 40; turn++) {
     const a = new Body(turn, turn / 2);
@@ -83,7 +102,15 @@ for (const resolver of [new Resolver("a"), new Heir("b")]) {
   }
   resolver[1.5] = 8;
   resolver["1.5"] = 9;
-  log(named(resolver), resolver.seen.length, resolver.seen.at(-1), resolver.owner, 1 in resolver, 6 in resolver, 7 in resolver);
+  log(
+    named(resolver),
+    resolver.seen.length,
+    resolver.seen.at(-1),
+    resolver.owner,
+    1 in resolver,
+    6 in resolver,
+    7 in resolver,
+  );
   log(Object.keys(resolver), Object.getOwnPropertyNames(Object.getPrototypeOf(resolver)).sort());
 }
 console.log(out.join("\n"));

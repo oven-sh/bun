@@ -11,7 +11,12 @@ function fill(kind, count) {
   return list.length + seen;
 }
 let asked = 0;
-const other = { [Symbol.hasInstance]() { if (++asked === 3) throw new Error("left"); return false; } };
+const other = {
+  [Symbol.hasInstance]() {
+    if (++asked === 3) throw new Error("left");
+    return false;
+  },
+};
 try {
   console.log(fill(other, turns));
 } catch (error) {

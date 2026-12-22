@@ -47,8 +47,34 @@ function setTwoInLoop(form, values) {
   return told;
 }
 let converted = 0;
-const name = { toString() { converted++; return "x"; } };
-console.log(setInLoop(new FormData(), "b"), setInLoop(new FormData(), undefined), setInLoop(new FormData(), name), converted);
+const name = {
+  toString() {
+    converted++;
+    return "x";
+  },
+};
+console.log(
+  setInLoop(new FormData(), "b"),
+  setInLoop(new FormData(), undefined),
+  setInLoop(new FormData(), name),
+  converted,
+);
 console.log(appendInLoop(new FormData()));
-console.log(setUnknownInLoop(new FormData(), ["a", 1, null, {}], "b"), setUnknownInLoop(new FormData(), [new Blob(["x"])], name), converted);
-console.log(setTwoInLoop(new FormData(), ["a", 1, null, undefined, { toString() { return "o"; } }]));
+console.log(
+  setUnknownInLoop(new FormData(), ["a", 1, null, {}], "b"),
+  setUnknownInLoop(new FormData(), [new Blob(["x"])], name),
+  converted,
+);
+console.log(
+  setTwoInLoop(new FormData(), [
+    "a",
+    1,
+    null,
+    undefined,
+    {
+      toString() {
+        return "o";
+      },
+    },
+  ]),
+);

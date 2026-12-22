@@ -6,7 +6,11 @@ class Held {
     return this.#n;
   }
 }
-class Below extends Held { set(value) { return "below " + super.set(value); } }
+class Below extends Held {
+  set(value) {
+    return "below " + super.set(value);
+  }
+}
 const said = [];
 for (let i = 0; i < 5; i++) {
   const held = new Held();

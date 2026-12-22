@@ -14,5 +14,6 @@ function either(flag, count) {
   count *= 2;
   return read;
 }
-const a = bump(true, 1), b = bump(false, 1);
+const a = bump(true, 1),
+  b = bump(false, 1);
 console.log(a(), a(), b(), b(), either(true, 5)(), either(false, 5)());

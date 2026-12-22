@@ -16,11 +16,23 @@ await say("a made name again", () => import("./typed/" + odd, { with: { type: "j
 await say("a written name", () => import("./own/commented.json"));
 await say("a written name, required", () => ({ default: require("./own/commented.json") }));
 await say("a file of code that holds JSON", () => import("./code/" + list, { with: { type: "json" } }));
-await say("a file of code that the program imports as code too", () => import("./code/" + other, { with: { type: "json" } }));
+await say(
+  "a file of code that the program imports as code too",
+  () => import("./code/" + other, { with: { type: "json" } }),
+);
 console.log(tag);
 const isExecutable = /\$bunfs|~BUN/.test(import.meta.url);
 const own = isExecutable ? readFileSync(process.execPath, "latin1") : "";
 const holds = words => own.includes(JSON.parse(words).join("-"));
-console.log("the executable holds the line that JSON refuses in typed/odd.txt:", holds('["THE", "LINE", "THAT", "JSON", "REFUSES"]'));
-console.log("the executable holds typed/other.txt, which the program never asks for:", holds('["A", "VALUE", "THAT", "NOBODY", "ASKS", "FOR"]'));
-console.log("the executable holds the comment of own/commented.json:", holds('["THE", "COMMENT", "OF", "A", "WRITTEN", "FILE"]'));
+console.log(
+  "the executable holds the line that JSON refuses in typed/odd.txt:",
+  holds('["THE", "LINE", "THAT", "JSON", "REFUSES"]'),
+);
+console.log(
+  "the executable holds typed/other.txt, which the program never asks for:",
+  holds('["A", "VALUE", "THAT", "NOBODY", "ASKS", "FOR"]'),
+);
+console.log(
+  "the executable holds the comment of own/commented.json:",
+  holds('["THE", "COMMENT", "OF", "A", "WRITTEN", "FILE"]'),
+);

@@ -5,6 +5,10 @@ test("Bun's own code meets what the test has put on Object", () => {
   const kept = holder.keys;
   holder.keys = () => ["b"];
   let made: unknown;
-  try { made = (util as any)._extend({}, { a: 1, b: 2 }); } finally { holder.keys = kept; }
+  try {
+    made = (util as any)._extend({}, { a: 1, b: 2 });
+  } finally {
+    holder.keys = kept;
+  }
   console.log(JSON.stringify(made));
 });

@@ -52,9 +52,38 @@ const odd = [
   () => Object.freeze([1, 2, 3]),
   () => ({ 0: 1, 1: 2, 2: 3 }),
   () => [1n, 2, 3],
-  () => Object.setPrototypeOf([1, , 3], { __proto__: Array.prototype, get 1() { log += "g"; return 4; }, set 1(v) { log += "s"; } }),
-  () => Object.defineProperty([1, 2, 3], 0, { get() { log += "G"; return 5; }, set(v) { log += "S"; list.length = 7; } }),
-  () => Object.defineProperty([0.5, 2, 3], 2, { get() { return 5; }, set(v) { log += "T"; list[7] = new V([9, 9, 9]); } }),
+  () =>
+    Object.setPrototypeOf([1, , 3], {
+      __proto__: Array.prototype,
+      get 1() {
+        log += "g";
+        return 4;
+      },
+      set 1(v) {
+        log += "s";
+      },
+    }),
+  () =>
+    Object.defineProperty([1, 2, 3], 0, {
+      get() {
+        log += "G";
+        return 5;
+      },
+      set(v) {
+        log += "S";
+        list.length = 7;
+      },
+    }),
+  () =>
+    Object.defineProperty([0.5, 2, 3], 2, {
+      get() {
+        return 5;
+      },
+      set(v) {
+        log += "T";
+        list[7] = new V([9, 9, 9]);
+      },
+    }),
 ];
 const text = v => (v && v.d ? Array.from(v.d, show).join() : String(v));
 for (const make of odd) {

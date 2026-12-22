@@ -1,5 +1,9 @@
 import { test, vi } from "bun:test";
-const named = load => load.then(found => found.name, error => error.name);
+const named = load =>
+  load.then(
+    found => found.name,
+    error => error.name,
+  );
 test("t", async () => {
   const gate = Promise.withResolvers();
   let called = "";

@@ -1,45 +1,129 @@
-function use(x) { return x; }
-function f0(x) { return x; }
-function f1(x) { return f0(x); }
-function f2(x) { return f1(x); }
-function f3(x) { return f2(x); }
-function f4(x) { return f3(x); }
-function f5(x) { return f4(x); }
-function f6(x) { return f5(x); }
-function f7(x) { return f6(x); }
-function f8(x) { return f7(x); }
-function f9(x) { return f8(x); }
-function f10(x) { return f9(x); }
-function f11(x) { return f10(x); }
-function f12(x) { return f11(x); }
-function f13(x) { return f12(x); }
-function f14(x) { return f13(x); }
-function f15(x) { return f14(x); }
-function f16(x) { return f15(x); }
-function f17(x) { return f16(x); }
-function f18(x) { return f17(x); }
-function f19(x) { return f18(x); }
-function f20(x) { return f19(x); }
-function f21(x) { return f20(x); }
-function f22(x) { return f21(x); }
-function f23(x) { return f22(x); }
-function f24(x) { return f23(x); }
-function f25(x) { return f24(x); }
-function f26(x) { return f25(x); }
-function f27(x) { return f26(x); }
-function f28(x) { return f27(x); }
-function f29(x) { return f28(x); }
-function f30(x) { return f29(x); }
-function f31(x) { return f30(x); }
-function f32(x) { return f31(x); }
-function f33(x) { return f32(x); }
-function f34(x) { return f33(x); }
-function f35(x) { return f34(x); }
-function f36(x) { return f35(x); }
-function f37(x) { return f36(x); }
-function f38(x) { return f37(x); }
-function f39(x) { return f38(x); }
-function f40(x) { return f39(x); }
+function use(x) {
+  return x;
+}
+function f0(x) {
+  return x;
+}
+function f1(x) {
+  return f0(x);
+}
+function f2(x) {
+  return f1(x);
+}
+function f3(x) {
+  return f2(x);
+}
+function f4(x) {
+  return f3(x);
+}
+function f5(x) {
+  return f4(x);
+}
+function f6(x) {
+  return f5(x);
+}
+function f7(x) {
+  return f6(x);
+}
+function f8(x) {
+  return f7(x);
+}
+function f9(x) {
+  return f8(x);
+}
+function f10(x) {
+  return f9(x);
+}
+function f11(x) {
+  return f10(x);
+}
+function f12(x) {
+  return f11(x);
+}
+function f13(x) {
+  return f12(x);
+}
+function f14(x) {
+  return f13(x);
+}
+function f15(x) {
+  return f14(x);
+}
+function f16(x) {
+  return f15(x);
+}
+function f17(x) {
+  return f16(x);
+}
+function f18(x) {
+  return f17(x);
+}
+function f19(x) {
+  return f18(x);
+}
+function f20(x) {
+  return f19(x);
+}
+function f21(x) {
+  return f20(x);
+}
+function f22(x) {
+  return f21(x);
+}
+function f23(x) {
+  return f22(x);
+}
+function f24(x) {
+  return f23(x);
+}
+function f25(x) {
+  return f24(x);
+}
+function f26(x) {
+  return f25(x);
+}
+function f27(x) {
+  return f26(x);
+}
+function f28(x) {
+  return f27(x);
+}
+function f29(x) {
+  return f28(x);
+}
+function f30(x) {
+  return f29(x);
+}
+function f31(x) {
+  return f30(x);
+}
+function f32(x) {
+  return f31(x);
+}
+function f33(x) {
+  return f32(x);
+}
+function f34(x) {
+  return f33(x);
+}
+function f35(x) {
+  return f34(x);
+}
+function f36(x) {
+  return f35(x);
+}
+function f37(x) {
+  return f36(x);
+}
+function f38(x) {
+  return f37(x);
+}
+function f39(x) {
+  return f38(x);
+}
+function f40(x) {
+  return f39(x);
+}
 let sum = 0;
 sum += use(f1({ k: 0 })).k;
 sum += use(f2({ k: 1 })).k;

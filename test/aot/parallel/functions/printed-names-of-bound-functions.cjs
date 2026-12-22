@@ -8,7 +8,9 @@ class Declared {
   static field = () => 1;
   static method() {}
   own = () => 2;
-  get getter() { return () => 3; }
+  get getter() {
+    return () => 3;
+  }
 }
 function declaration() {}
 async function asynchronous() {}
@@ -17,12 +19,20 @@ const object = { method() {}, property: () => 1, "two words"() {}, 7: () => 1, 8
 const assigned = { later: null };
 assigned.later = function () {};
 const { byDefault = () => 1 } = {};
-function Constructor() { this.arrow = () => 1; }
+function Constructor() {
+  this.arrow = () => 1;
+}
 
 console.log(arrow.bind(), expression.bind(), named.bind(), anonymousClass.bind(), Declared.bind());
 console.log(Declared.field.bind(), Declared.method.bind(), new Declared().own.bind(), new Declared().getter.bind());
 console.log(declaration.bind(), asynchronous.bind(), generator.bind());
-console.log(object.method.bind(), object.property.bind(), object["two words"].bind(), object[7].bind(), object[8].bind());
+console.log(
+  object.method.bind(),
+  object.property.bind(),
+  object["two words"].bind(),
+  object[7].bind(),
+  object[8].bind(),
+);
 console.log(assigned.later.bind(), byDefault.bind(), new Constructor().arrow.bind());
 console.log([arrow.bind()], { bound: arrow.bind() }, arrow.bind().bind(), declaration.bind().bind());
 const bound = arrow.bind();

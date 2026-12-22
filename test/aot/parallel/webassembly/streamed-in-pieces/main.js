@@ -37,13 +37,22 @@ const inPieces = async (bytes, size) => {
     },
   });
   try {
-    return facts(await WebAssembly.compileStreaming(new Response(body, { headers: { "content-type": "application/wasm" } })));
+    return facts(
+      await WebAssembly.compileStreaming(new Response(body, { headers: { "content-type": "application/wasm" } })),
+    );
   } catch (error) {
     return said(error);
   }
 };
 
-for (const [name, path] of Object.entries({ branchTables, bulkOperations, exceptions, floatConstants, severalMemories, vectors })) {
+for (const [name, path] of Object.entries({
+  branchTables,
+  bulkOperations,
+  exceptions,
+  floatConstants,
+  severalMemories,
+  vectors,
+})) {
   const whole = new Uint8Array(await Bun.file(path).arrayBuffer());
   const inputs = [["whole", whole]];
   const step = Math.max(1, Math.floor(whole.length / 24));
@@ -66,7 +75,9 @@ for (const [name, path] of Object.entries({ branchTables, bulkOperations, except
       if (actual !== expected) different.push(`${what}, pieces of ${size}: ${actual} | at once: ${expected}`);
     }
   }
-  console.log(`${name}: ${inputs.length} inputs, ${modules} of them modules, ${cases} cases, ${different.length} differ`);
+  console.log(
+    `${name}: ${inputs.length} inputs, ${modules} of them modules, ${cases} cases, ${different.length} differ`,
+  );
   for (const line of different.slice(0, 3)) console.log("  " + line);
 }
 

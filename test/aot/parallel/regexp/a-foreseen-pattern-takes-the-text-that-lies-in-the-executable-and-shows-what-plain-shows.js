@@ -21,21 +21,37 @@ out.push(kept[3].source, kept[11].source.length, kept[0].flags === "", kept[4].l
 
 const sameTextOtherFlags = ["g", "i", "gi", "m", "s", "u", "y"].map(function (flags) {
   switch (flags) {
-    case "g": return new RegExp(join(["a", "+", "b"]), "g");
-    case "i": return new RegExp(join(["a", "+", "b"]), "i");
-    case "gi": return new RegExp(join(["a", "+", "b"]), "gi");
-    case "m": return new RegExp(join(["a", "+", "b"]), "m");
-    case "s": return new RegExp(join(["a", "+", "b"]), "s");
-    case "u": return new RegExp(join(["a", "+", "b"]), "u");
-    default: return new RegExp(join(["a", "+", "b"]), "y");
+    case "g":
+      return new RegExp(join(["a", "+", "b"]), "g");
+    case "i":
+      return new RegExp(join(["a", "+", "b"]), "i");
+    case "gi":
+      return new RegExp(join(["a", "+", "b"]), "gi");
+    case "m":
+      return new RegExp(join(["a", "+", "b"]), "m");
+    case "s":
+      return new RegExp(join(["a", "+", "b"]), "s");
+    case "u":
+      return new RegExp(join(["a", "+", "b"]), "u");
+    default:
+      return new RegExp(join(["a", "+", "b"]), "y");
   }
 });
-out.push(sameTextOtherFlags.map(pattern => pattern.flags + ":" + pattern.test("xAAB") + ":" + pattern.test("aab") + ":" + pattern.lastIndex).join(","));
+out.push(
+  sameTextOtherFlags
+    .map(pattern => pattern.flags + ":" + pattern.test("xAAB") + ":" + pattern.test("aab") + ":" + pattern.lastIndex)
+    .join(","),
+);
 
 const wideFiber = "中^q[0-9]+";
 const narrowOutOfWide = makePlain([wideFiber.slice(1), "z", "$"]);
 const narrowTwin = makePlain(["^q", "[0-9]+", "z$"]);
-out.push(narrowOutOfWide.source === narrowTwin.source, narrowOutOfWide.test("q12z"), narrowOutOfWide !== narrowTwin, narrowOutOfWide.source);
+out.push(
+  narrowOutOfWide.source === narrowTwin.source,
+  narrowOutOfWide.test("q12z"),
+  narrowOutOfWide !== narrowTwin,
+  narrowOutOfWide.source,
+);
 
 const wide = makePlain(["^", "中文", "+", "😀", "?$"]);
 out.push(wide.test("中文文"), wide.source.length, wide.source.charCodeAt(1), wide.source.charCodeAt(4));

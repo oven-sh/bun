@@ -8,16 +8,9 @@ export default function Hero() {
       <h1>
         Welcome to <span className="gradient-text">Bun</span>
       </h1>
-      <p className="description">
-        The all-in-one JavaScript runtime & toolkit designed for speed
-      </p>
+      <p className="description">The all-in-one JavaScript runtime & toolkit designed for speed</p>
       <div className="cta-buttons">
-        <a
-          href="https://bun.com"
-          className={classNames("button", "primary")}
-          target="_blank"
-          rel="noopener noreferrer"
-        >
+        <a href="https://bun.com" className={classNames("button", "primary")} target="_blank" rel="noopener noreferrer">
           Get Started
         </a>
         <a

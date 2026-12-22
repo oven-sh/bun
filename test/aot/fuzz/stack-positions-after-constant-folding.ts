@@ -3,7 +3,24 @@
 // to the transpiled text.
 import type { Random } from "./random";
 
-const literals = ["1", "0", "2.5", "-3", '"x"', '""', '"5"', '"é"', "true", "false", "null", "undefined", "Infinity", "NaN", "`t`", "void 0"];
+const literals = [
+  "1",
+  "0",
+  "2.5",
+  "-3",
+  '"x"',
+  '""',
+  '"5"',
+  '"é"',
+  "true",
+  "false",
+  "null",
+  "undefined",
+  "Infinity",
+  "NaN",
+  "`t`",
+  "void 0",
+];
 const arithmetic = ["-", "*", "/", "%", "**", "|", "&", "^", "<<", ">>", ">>>"];
 const relations = ["<", "<=", ">", ">="];
 const equalities = ["==", "!=", "===", "!=="];
@@ -65,7 +82,11 @@ function drawOperator(random: Random, name: string, value: Value, wasJoined: boo
   const convertsToNumber = typeof value !== "string" || (!wasJoined && !isWide(value));
   const add = (left: string, right: string): Step => {
     const isText = typeof value === "string" || typeof other === "string";
-    return { text: `${left} + ${right}`, isFolded: isText ? !isWide(value) && !isWide(other) : areNumbers, isJoined: isText };
+    return {
+      text: `${left} + ${right}`,
+      isFolded: isText ? !isWide(value) && !isWide(other) : areNumbers,
+      isJoined: isText,
+    };
   };
   const isEqualityFolded = (op: string, left: Value, right: Value) =>
     isNullish(left) ||
@@ -83,7 +104,9 @@ function drawOperator(random: Random, name: string, value: Value, wasJoined: boo
       () => ({
         text: `${name} ${random.pick(relations)} ${literal}`,
         isFolded: areNumbers
-          ? !Number.isNaN(value) && !Number.isNaN(other) && (!isFinite(value) || !isFinite(other) || (isSafe(value) && isSafe(other)))
+          ? !Number.isNaN(value) &&
+            !Number.isNaN(other) &&
+            (!isFinite(value) || !isFinite(other) || (isSafe(value) && isSafe(other)))
           : typeof value === "string" && typeof other === "string" && isWide(value) === isWide(other),
       }),
     ],
@@ -99,7 +122,10 @@ function drawOperator(random: Random, name: string, value: Value, wasJoined: boo
       () => {
         const op = random.pick(equalities);
         // A literal on the left moves to the right of an identifier.
-        return { text: `${literal} ${op} ${name}`, isFolded: isInlined ? isEqualityFolded(op, other, value) : isEqualityFolded(op, value, other) };
+        return {
+          text: `${literal} ${op} ${name}`,
+          isFolded: isInlined ? isEqualityFolded(op, other, value) : isEqualityFolded(op, value, other),
+        };
       },
     ],
     [3, () => ({ text: `${name} ? ${literal} : ${random.pick(literals)}`, isFolded: true })],

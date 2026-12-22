@@ -12,11 +12,20 @@ const words: any = new Int32Array(2);
 console.log(attempt(() => (bytes as any).set()));
 console.log(attempt(() => bytes.set(undefined as any)));
 console.log(attempt(() => bytes.set(null as any)));
-console.log(attempt(() => bytes.set([9])), bytes.join());
-console.log(attempt(() => bytes.set(new Uint8Array([7, 8]), 1)), bytes.join());
+console.log(
+  attempt(() => bytes.set([9])),
+  bytes.join(),
+);
+console.log(
+  attempt(() => bytes.set(new Uint8Array([7, 8]), 1)),
+  bytes.join(),
+);
 console.log(attempt(() => words.set()));
 console.log(attempt(() => words.set(...([] as any[]))));
-console.log(attempt(() => words.set(...[[4, 5]])), words.join());
+console.log(
+  attempt(() => words.set(...[[4, 5]])),
+  words.join(),
+);
 console.log(attempt(() => Uint8Array.prototype.set.call(bytes as any, ...([] as unknown as [any]))));
 
 function setInLoop(view: any, count: number): string {

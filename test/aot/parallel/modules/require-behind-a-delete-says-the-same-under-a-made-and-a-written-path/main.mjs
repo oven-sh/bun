@@ -5,4 +5,8 @@ import two from "./written.json" with { type: "json" };
 const kind = it => (it.default === undefined ? "the value" : "the namespace");
 delete require.cache[require.resolve("./made.json")];
 delete require.cache[require.resolve("./written.json")];
-console.log(typeof one, typeof two, kind(require(process.argv[2] ?? "./made.json")) === kind(require("./written.json")));
+console.log(
+  typeof one,
+  typeof two,
+  kind(require(process.argv[2] ?? "./made.json")) === kind(require("./written.json")),
+);

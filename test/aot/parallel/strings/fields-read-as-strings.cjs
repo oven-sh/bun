@@ -66,28 +66,28 @@ class Wide extends Reader {
 }
 
 const steps = [
-  (reader) => reader.unit(0),
-  (reader) => reader.point(),
-  (reader) => reader.mark(),
-  (reader) => reader.isQuote(),
-  (reader) => reader.peek(),
-  (reader) => reader.take(2),
-  (reader) => reader.unit(1),
-  (reader) => reader.isEnd(),
-  (reader) => reader.find("b"),
-  (reader) => reader.joined(),
-  (reader) => reader.isSame("ab\"c"),
-  (reader) => reader.kind(),
-  (reader) => reader.take(1.5),
-  (reader) => reader.mark(),
-  (reader) => reader.at,
+  reader => reader.unit(0),
+  reader => reader.point(),
+  reader => reader.mark(),
+  reader => reader.isQuote(),
+  reader => reader.peek(),
+  reader => reader.take(2),
+  reader => reader.unit(1),
+  reader => reader.isEnd(),
+  reader => reader.find("b"),
+  reader => reader.joined(),
+  reader => reader.isSame('ab"c'),
+  reader => reader.kind(),
+  reader => reader.take(1.5),
+  reader => reader.mark(),
+  reader => reader.at,
 ];
 
 const own = {
   charCodeAt(at) {
     return 1000 + at;
   },
-  codePointAt: (at) => -at,
+  codePointAt: at => -at,
   slice: (from, to) => [from, to],
   substr: undefined,
   indexOf: () => 77,
@@ -97,8 +97,22 @@ const own = {
     return "own";
   },
 };
-const sources = JSON.parse('["ab\\"c", "", "\\u00e9\\ud83d\\ude00b", 12, null, true, ["a", "b", "c"], { "length": 2, "0": "x" }]');
-sources.push(own, undefined, new String("boxed"), 12n, Symbol("s"), new Uint8Array([97, 98]), "x".repeat(40) + "yb", ("left" + process.argv.length).repeat(3), Object.create(null), () => 1, new Proxy(["p", "q"], {}));
+const sources = JSON.parse(
+  '["ab\\"c", "", "\\u00e9\\ud83d\\ude00b", 12, null, true, ["a", "b", "c"], { "length": 2, "0": "x" }]',
+);
+sources.push(
+  own,
+  undefined,
+  new String("boxed"),
+  12n,
+  Symbol("s"),
+  new Uint8Array([97, 98]),
+  "x".repeat(40) + "yb",
+  ("left" + process.argv.length).repeat(3),
+  Object.create(null),
+  () => 1,
+  new Proxy(["p", "q"], {}),
+);
 
 function show(value) {
   if (typeof value === "bigint") return value + "n";
@@ -119,7 +133,7 @@ for (const Kind of [Reader, Lazy, Wide]) {
   for (const source of sources) {
     const reader = new Kind(source, { Kind });
     globalThis.readers.push(reader);
-    console.log(Kind.name, show(source), steps.map((step) => tell(reader, step)).join(" , "));
+    console.log(Kind.name, show(source), steps.map(step => tell(reader, step)).join(" , "));
   }
 }
 
@@ -136,8 +150,8 @@ console.log(round);
 // The field becomes an accessor, is deleted, is frozen.
 const changed = new Reader("abc", 2);
 Object.defineProperty(changed, "source", { get: () => "got", configurable: true });
-console.log(steps.map((step) => tell(changed, step)).join(" , "));
+console.log(steps.map(step => tell(changed, step)).join(" , "));
 delete changed.source;
 changed.at = 0;
-console.log(steps.map((step) => tell(changed, step)).join(" , "));
-console.log(steps.map((step) => tell(Object.freeze(new Reader("frozen", 3)), step)).join(" , "));
+console.log(steps.map(step => tell(changed, step)).join(" , "));
+console.log(steps.map(step => tell(Object.freeze(new Reader("frozen", 3)), step)).join(" , "));

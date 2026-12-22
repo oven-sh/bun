@@ -1,5 +1,8 @@
 const kept: Array<() => number> = [];
-function run(f: () => number, keep: boolean): number { if (keep) kept.push(f); return f(); }
+function run(f: () => number, keep: boolean): number {
+  if (keep) kept.push(f);
+  return f();
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
   const answer = run(() => ++held, keep);

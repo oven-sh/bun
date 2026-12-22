@@ -7,7 +7,9 @@ last.forEach(name => {
   process.on(name, code => console.log(name, code));
 });
 for (const name of last) process.prependListener(name, () => console.log("first at", name));
-console.log(["SIGINT", "SIGTERM", "SIGUSR2", "SIGHUP", "beforeExit", "exit"].map(name => process.listenerCount(name)).join());
+console.log(
+  ["SIGINT", "SIGTERM", "SIGUSR2", "SIGHUP", "beforeExit", "exit"].map(name => process.listenerCount(name)).join(),
+);
 process.emit("SIGTERM");
 process.emit("SIGHUP");
 process.emit("SIGHUP");

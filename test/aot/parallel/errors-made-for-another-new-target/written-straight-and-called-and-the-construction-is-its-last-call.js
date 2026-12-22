@@ -10,6 +10,17 @@ function Strict(text) {
   return Reflect.construct(Error, [text], Strict);
 }
 Strict.prototype = Object.create(Error.prototype);
-function once() { return new Old("c"); }
-const first = Old("a"), second = Strict("b"), third = once();
-console.log(typeof first.stack, typeof second.stack, typeof third.stack, first instanceof Old, second instanceof Strict, first.message + second.message + third.message);
+function once() {
+  return new Old("c");
+}
+const first = Old("a"),
+  second = Strict("b"),
+  third = once();
+console.log(
+  typeof first.stack,
+  typeof second.stack,
+  typeof third.stack,
+  first instanceof Old,
+  second instanceof Strict,
+  first.message + second.message + third.message,
+);

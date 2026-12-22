@@ -1,2 +1,2 @@
-globalThis.ran = (globalThis.ran ?? '') + 't';
+globalThis.ran = (globalThis.ran ?? "") + "t";
 export const rate = "real rate";

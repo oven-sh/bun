@@ -1,5 +1,6 @@
 import { test } from "bun:test";
-const say = (label, module) => console.log(label, module.value, module.own, "ran", globalThis.barrel ?? 0, globalThis.ran ?? 0);
+const say = (label, module) =>
+  console.log(label, module.value, module.own, "ran", globalThis.barrel ?? 0, globalThis.ran ?? 0);
 test("a require of what an import has run", async () => {
   const typed = await import("./barrel.ts", { with: { type: "ts" } });
   say("typed", typed);

@@ -52,8 +52,19 @@ for (let turn = 0; turn < turns; turn++) {
   if (turn % 13 === 0 && mask & 4) {
     delete made.c;
     const shorter = Object.keys(made);
-    if (shorter.includes("c") || shorter.length !== Object.getOwnPropertyNames(made).length) console.log("STILL LISTED", mask, shorter.join());
+    if (shorter.includes("c") || shorter.length !== Object.getOwnPropertyNames(made).length)
+      console.log("STILL LISTED", mask, shorter.join());
   }
   if (turn % 1000 === 0) Bun.gc(true);
 }
-console.log(warmed, sum, texts.size, texts.get(63), texts.get(5), texts.get(40), Object.getOwnPropertyNames(backwards(21)).join(), Reflect.ownKeys(backwards(42)).join(), JSON.stringify(Object.entries(backwards(9))));
+console.log(
+  warmed,
+  sum,
+  texts.size,
+  texts.get(63),
+  texts.get(5),
+  texts.get(40),
+  Object.getOwnPropertyNames(backwards(21)).join(),
+  Reflect.ownKeys(backwards(42)).join(),
+  JSON.stringify(Object.entries(backwards(9))),
+);

@@ -75,7 +75,7 @@ say("the getter replaced");
 let calls = 0;
 const heard = tracingChannel("heard");
 heard.traceSync(() => calls++);
-heard.subscribe({ start: () => calls += 10, end: () => calls += 100, error: () => calls += 1000 });
+heard.subscribe({ start: () => (calls += 10), end: () => (calls += 100), error: () => (calls += 1000) });
 heard.traceSync(() => calls++);
 try {
   heard.traceSync(() => {

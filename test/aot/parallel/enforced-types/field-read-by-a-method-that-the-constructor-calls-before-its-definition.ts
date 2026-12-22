@@ -21,7 +21,17 @@ class Circle extends Base {
     this.look("stored");
   }
   look(when: string) {
-    seen.push(when + ": " + (this.area + 1) + " " + typeof this.area + " " + (this.round ? "round" : "not round") + " " + ("area" in this));
+    seen.push(
+      when +
+        ": " +
+        (this.area + 1) +
+        " " +
+        typeof this.area +
+        " " +
+        (this.round ? "round" : "not round") +
+        " " +
+        ("area" in this),
+    );
   }
 }
 function areaOf(circle: Circle): number {

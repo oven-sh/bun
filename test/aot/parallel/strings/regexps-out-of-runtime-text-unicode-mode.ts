@@ -61,7 +61,10 @@ const patterns: [string, string][] = [
   ["[x\\q{xx}]", "gv"],
 ];
 
-const show = (text: string | undefined) => (text === undefined ? "-" : [...text].map(c => (c >= " " && c <= "~" ? c : "\\u{" + c.codePointAt(0)!.toString(16) + "}")).join(""));
+const show = (text: string | undefined) =>
+  text === undefined
+    ? "-"
+    : [...text].map(c => (c >= " " && c <= "~" ? c : "\\u{" + c.codePointAt(0)!.toString(16) + "}")).join("");
 for (const [source, flags] of patterns) {
   const expression = new RegExp(atRunTime(source), flags);
   const line: string[] = [];
@@ -70,14 +73,31 @@ for (const [source, flags] of patterns) {
     const first = expression.exec(subject);
     const found = first ? first.index + ":" + first.map(show).join(",") + "@" + expression.lastIndex : "no";
     expression.lastIndex = 0;
-    const all = expression.global ? [...subject.matchAll(expression)].map(match => match.index).join(".") : String(expression.test(subject));
+    const all = expression.global
+      ? [...subject.matchAll(expression)].map(match => match.index).join(".")
+      : String(expression.test(subject));
     expression.lastIndex = 0;
-    line.push(found + " " + all + " " + show(subject.replace(expression, "<$&>")).length + " " + subject.split(expression).length);
+    line.push(
+      found +
+        " " +
+        all +
+        " " +
+        show(subject.replace(expression, "<$&>")).length +
+        " " +
+        subject.split(expression).length,
+    );
   }
   out.push("/" + source + "/" + flags + " " + line.join(" | "));
 }
 
-for (const [source, flags] of [["x*", "gu"], ["x*", "yu"], ["", "gu"], ["[x\\u4e00]?", "gu"], ["(?=x)", "gu"], ["\\b", "gu"]] as const) {
+for (const [source, flags] of [
+  ["x*", "gu"],
+  ["x*", "yu"],
+  ["", "gu"],
+  ["[x\\u4e00]?", "gu"],
+  ["(?=x)", "gu"],
+  ["\\b", "gu"],
+] as const) {
   const expression = new RegExp(atRunTime(source), flags);
   const subject = "\u{1f600}x\u{1f600}";
   const line: string[] = [];

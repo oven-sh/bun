@@ -7,7 +7,9 @@ function none(n) {
   if (n < 0) eval(late("1"));
   return total;
 }
-function late(text) { return process.argv.length ? text : ""; }
+function late(text) {
+  return process.argv.length ? text : "";
+}
 function declares(text) {
   const before = () => given + typeof Math + typeof later;
   const made = [before()];
@@ -16,14 +18,17 @@ function declares(text) {
   return made.join();
 }
 function nested(text) {
-  function inner() { eval(late(text)); return () => given; }
+  function inner() {
+    eval(late(text));
+    return () => given;
+  }
   const read = inner();
   return read() + given;
 }
 function deletes(text) {
   eval(late(text));
   const had = given;
-  return had + (delete given) + given;
+  return had + delete given + given;
 }
 function assigns(text) {
   eval(late(text));

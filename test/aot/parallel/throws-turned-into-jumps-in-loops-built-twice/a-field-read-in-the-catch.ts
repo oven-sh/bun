@@ -1,12 +1,18 @@
 let calls = 0;
 class Refusal {
   rows: number[];
-  constructor(rows: number[]) { this.rows = rows; }
+  constructor(rows: number[]) {
+    this.rows = rows;
+  }
 }
 class Counter {
   total = 0;
   constructor(public step: number) {}
-  add(value: number): number { this.total = (this.total + value * this.step) | 0; calls++; return this.total; }
+  add(value: number): number {
+    this.total = (this.total + value * this.step) | 0;
+    calls++;
+    return this.total;
+  }
 }
 const counter = new Counter(3);
 function check(list: number[], rounds: number): number {

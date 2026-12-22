@@ -1,5 +1,7 @@
 // list.map(x => x.name), where nothing is known of `list`: the stub answers for arrays, and the method is called for every other receiver.
-const records = JSON.parse(JSON.stringify(Array.from({ length: 12 }, (_, i) => ({ id: i, name: "n" + i, age: i * 2.5, ok: i % 3 === 0 }))));
+const records = JSON.parse(
+  JSON.stringify(Array.from({ length: 12 }, (_, i) => ({ id: i, name: "n" + i, age: i * 2.5, ok: i % 3 === 0 }))),
+);
 class List {
   constructor(items) {
     this.items = items;
@@ -84,25 +86,66 @@ const own = [{ name: "a" }];
 own.map = f => ["own map", f({ name: "b" })];
 const holes = [, 1, , 2];
 const proxy = new Proxy([{ name: "p", id: 1, age: 2 }], {});
-const odd = [{ get name() { log.push("read"); return "r"; } }, { name: "s", id: 3 }];
+const odd = [
+  {
+    get name() {
+      log.push("read");
+      return "r";
+    },
+  },
+  { name: "s", id: 3 },
+];
 const log = [];
 globalThis.receiversOfCallbacks = {
-  records, list: new List(records), extended: Extended.from(records), getter, own, holes, proxy, odd,
-  empty: [], numbers: [3, 1, 2], doubles: [1.5, -0, 2.25], strings: ["a", "bb"], view: new Float64Array([1.5, 2.5]), nothing: undefined, none: null, number: 5, string: "text", bare: {}, notCallable: { map: 1, filter: 2 },
-  nulls: [null, { name: "t" }], frozen: Object.freeze([{ name: "f", id: 9, age: 1, ok: true }]), like: { length: 1, 0: { name: "l" }, __proto__: Array.prototype },
+  records,
+  list: new List(records),
+  extended: Extended.from(records),
+  getter,
+  own,
+  holes,
+  proxy,
+  odd,
+  empty: [],
+  numbers: [3, 1, 2],
+  doubles: [1.5, -0, 2.25],
+  strings: ["a", "bb"],
+  view: new Float64Array([1.5, 2.5]),
+  nothing: undefined,
+  none: null,
+  number: 5,
+  string: "text",
+  bare: {},
+  notCallable: { map: 1, filter: 2 },
+  nulls: [null, { name: "t" }],
+  frozen: Object.freeze([{ name: "f", id: 9, age: 1, ok: true }]),
+  like: { length: 1, 0: { name: "l" }, __proto__: Array.prototype },
 };
-const show = v => (v === undefined ? "undefined" : typeof v === "object" && v ? JSON.stringify(v) : Object.is(v, -0) ? "-0" : String(v));
+const show = v =>
+  v === undefined ? "undefined" : typeof v === "object" && v ? JSON.stringify(v) : Object.is(v, -0) ? "-0" : String(v);
 const receivers = Object.assign(JSON.parse('{"first": [{"name": "j", "id": 1}]}'), globalThis.receiversOfCallbacks);
 let total = 0;
 for (let turn = 0; turn < 60; turn++) {
   const list = receivers[turn % 3 ? "records" : "list"];
-  total += names(list).length + lengths(list).length + older(list) + (some(list) ? 1 : 2) + (every(list, 3) ? 1 : 2) + (found(list, 4) ? 1 : 2) + (index(list, "n5") > 0 ? 1 : 2) + (sum(list) ? 1 : 2) + next(list).length + (great(list) ? 1 : 2) + twice(list).length + (positive(list) ? 1 : 2);
+  total +=
+    names(list).length +
+    lengths(list).length +
+    older(list) +
+    (some(list) ? 1 : 2) +
+    (every(list, 3) ? 1 : 2) +
+    (found(list, 4) ? 1 : 2) +
+    (index(list, "n5") > 0 ? 1 : 2) +
+    (sum(list) ? 1 : 2) +
+    next(list).length +
+    (great(list) ? 1 : 2) +
+    twice(list).length +
+    (positive(list) ? 1 : 2);
 }
 console.log(total);
 const say = (...words) => console.log(...words);
 for (let turn = 0; turn < 3; turn++) {
   for (const key of Object.keys(receivers)) {
-    const list = receivers[key], sought = turn < 2 ? 7 : "n3";
+    const list = receivers[key],
+      sought = turn < 2 ? 7 : "n3";
     try {
       say(turn, key, "names", show(names(list)));
     } catch (e) {

@@ -7,10 +7,23 @@ exports.square = function () {
   return new shapes.Square(2);
 };
 exports.literal = function () {
-  return { name: "literal", tags: [], radius: 2, area: function () { return "an area in words"; } };
+  return {
+    name: "literal",
+    tags: [],
+    radius: 2,
+    area: function () {
+      return "an area in words";
+    },
+  };
 };
 exports.heirOfACircle = function () {
-  return Object.create(new shapes.Circle(2), { radius: { get: function () { return "a radius from a getter"; } } });
+  return Object.create(new shapes.Circle(2), {
+    radius: {
+      get: function () {
+        return "a radius from a getter";
+      },
+    },
+  });
 };
 exports.circleWithATextRadius = function () {
   return new shapes.Circle("2");
@@ -27,7 +40,9 @@ exports.circleWithTextTags = function () {
 };
 exports.circleWithItsOwnArea = function () {
   var circle = new shapes.Circle(2);
-  circle.area = function () { return -0; };
+  circle.area = function () {
+    return -0;
+  };
   return circle;
 };
 exports.circleMovedToSquares = function () {

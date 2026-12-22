@@ -17,7 +17,8 @@ for (let turn = 0; turn < turns; turn++) {
     const taken = without(entry(i + turn));
     const copy = again(taken.others);
     sum = (sum + taken.alpha + copy.beta + copy.gamma + copy.delta.length) | 0;
-    if (turn < 2 && i < 3) out.push(Object.keys(taken.others).join() + "|" + Object.keys(copy).join() + "|" + JSON.stringify(copy));
+    if (turn < 2 && i < 3)
+      out.push(Object.keys(taken.others).join() + "|" + Object.keys(copy).join() + "|" + JSON.stringify(copy));
   }
 }
 console.log(out.join("\n"));

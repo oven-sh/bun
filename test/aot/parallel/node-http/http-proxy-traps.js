@@ -18,7 +18,8 @@ function createLoggingProxy(target) {
       traps.push("set " + keyText(key));
       const answer = Reflect.set(...arguments);
       const text = keyText(key);
-      if (traps.at(-1) === "defineProperty " + text && traps.at(-2) === "getOwnPropertyDescriptor " + text) traps.length -= 2;
+      if (traps.at(-1) === "defineProperty " + text && traps.at(-2) === "getOwnPropertyDescriptor " + text)
+        traps.length -= 2;
       return answer;
     },
   };
@@ -102,7 +103,11 @@ const lists = {
 
 function collectMembers(sample, wanted) {
   const members = [];
-  for (let level = Object.getPrototypeOf(sample); level !== null && level !== Object.prototype; level = Object.getPrototypeOf(level)) {
+  for (
+    let level = Object.getPrototypeOf(sample);
+    level !== null && level !== Object.prototype;
+    level = Object.getPrototypeOf(level)
+  ) {
     for (const key of Reflect.ownKeys(level)) {
       if (key === "constructor" || members.some(member => member[0] === key)) continue;
       if (wanted !== undefined && !wanted.includes(key)) continue;
@@ -116,7 +121,8 @@ function getInvocations(descriptor) {
   if (typeof descriptor.get === "function") invocations.push(["get", receiver => descriptor.get.call(receiver)]);
   if (typeof descriptor.set === "function") invocations.push(["set", receiver => descriptor.set.call(receiver, 1)]);
   if (typeof descriptor.value === "function") {
-    for (const list of Object.keys(lists)) invocations.push([list, receiver => descriptor.value.apply(receiver, lists[list]())]);
+    for (const list of Object.keys(lists))
+      invocations.push([list, receiver => descriptor.value.apply(receiver, lists[list]())]);
   }
   return invocations;
 }
@@ -167,7 +173,15 @@ async function testLiveObject(what, pick, wanted) {
           for (let index = 0; index < 3; index++) await turn();
           const later = traps;
           traps = [];
-          print(what + " " + keyText(key) + " " + way, method + " " + when, text + ", answered " + answer + (now.length ? " | " + formatTraps(now) : "") + (later.length ? " | later " + formatTraps(later) : ""));
+          print(
+            what + " " + keyText(key) + " " + way,
+            method + " " + when,
+            text +
+              ", answered " +
+              answer +
+              (now.length ? " | " + formatTraps(now) : "") +
+              (later.length ? " | later " + formatTraps(later) : ""),
+          );
         }
       }
     }
@@ -181,10 +195,18 @@ async function testServerProxy() {
     "pipelined": "GET /a HTTP/1.1\r\nHost: h\r\n\r\nGET /b HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
     "HTTP/1.0": "GET /a HTTP/1.0\r\n\r\n",
     "no host": "GET /a HTTP/1.1\r\nConnection: close\r\n\r\n",
-    "expect continue": "POST /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi",
-    chunked: "POST /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
+    "expect continue":
+      "POST /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi",
+    chunked:
+      "POST /a HTTP/1.1\r\nHost: h\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n",
   };
-  for (const options of [undefined, { uniqueHeaders: ["x-a"] }, { optimizeEmptyRequests: true }, { joinDuplicateHeaders: true }, { maxRequestsPerSocket: 1 }]) {
+  for (const options of [
+    undefined,
+    { uniqueHeaders: ["x-a"] },
+    { optimizeEmptyRequests: true },
+    { joinDuplicateHeaders: true },
+    { maxRequestsPerSocket: 1 },
+  ]) {
     const subject = "createServer " + JSON.stringify(options ?? null);
     const real = options === undefined ? http.createServer() : http.createServer(options);
     real.on("request", (req, res) => {
@@ -231,7 +253,11 @@ async function testDetachedMessages() {
         for (let index = 0; index < 4; index++) await turn();
         const later = traps;
         traps = [];
-        print("IncomingMessage " + keyText(key) + " " + way, which, text + (now.length ? " | " + formatTraps(now) : "") + (later.length ? " | later " + formatTraps(later) : ""));
+        print(
+          "IncomingMessage " + keyText(key) + " " + way,
+          which,
+          text + (now.length ? " | " + formatTraps(now) : "") + (later.length ? " | later " + formatTraps(later) : ""),
+        );
       }
     }
   }
@@ -240,7 +266,19 @@ async function testDetachedMessages() {
 (async function () {
   await testDetachedMessages();
   await testLiveObject("req", req => req);
-  await testLiveObject("req.socket", req => req.socket, ["_write", "_writev", "_final", "_destroy", "write", "end", "destroy", "destroySoon", "bytesWritten", "destroyed", "setTimeout"]);
+  await testLiveObject("req.socket", req => req.socket, [
+    "_write",
+    "_writev",
+    "_final",
+    "_destroy",
+    "write",
+    "end",
+    "destroy",
+    "destroySoon",
+    "bytesWritten",
+    "destroyed",
+    "setTimeout",
+  ]);
   await testServerProxy();
   const lines = [];
   for (const [subject, group] of groups) {

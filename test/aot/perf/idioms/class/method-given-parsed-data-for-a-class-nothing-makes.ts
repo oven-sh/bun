@@ -1,16 +1,24 @@
 import { nextTurns } from "../host.ts";
 let sink: unknown;
-class Host { name = "host"; }
-class Holder {
-    #count: number;
-    constructor(count: number) { this.#count = count | 0; }
-    read(host: Host): number { return this.#count ^ host.name.length; }
+class Host {
+  name = "host";
 }
-function sum(holder: Holder, host: Host, i: number): number { return (holder.read(host) + i) | 0; }
+class Holder {
+  #count: number;
+  constructor(count: number) {
+    this.#count = count | 0;
+  }
+  read(host: Host): number {
+    return this.#count ^ host.name.length;
+  }
+}
+function sum(holder: Holder, host: Host, i: number): number {
+  return (holder.read(host) + i) | 0;
+}
 function bench(holder: Holder, host: Host, n: number): number {
-    let s = 0;
-    for (let i = 0; i < n; i++) s = (s + sum(holder, host, i)) | 0;
-    return s;
+  let s = 0;
+  for (let i = 0; i < n; i++) s = (s + sum(holder, host, i)) | 0;
+  return s;
 }
 const holder = new Holder(3);
 const parsed = JSON.parse('{"name":"no","more":1}') as Host;

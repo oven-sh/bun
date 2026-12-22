@@ -1,1 +1,2 @@
-export const fileAlone = "file", low = "low";
+export const fileAlone = "file",
+  low = "low";

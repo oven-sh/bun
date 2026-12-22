@@ -1,7 +1,10 @@
 // Keys of loops that the compiler folds out of texts: templates, trim, case, slices, sums, numbers, a text that names __proto__, and texts that the program spells elsewhere.
 const said = [];
 function show(o) {
-  return JSON.stringify(o) + (Object.getPrototypeOf(o) === Object.prototype ? "" : "/" + JSON.stringify(Object.getPrototypeOf(o)));
+  return (
+    JSON.stringify(o) +
+    (Object.getPrototypeOf(o) === Object.prototype ? "" : "/" + JSON.stringify(Object.getPrototypeOf(o)))
+  );
 }
 function template(n) {
   const o = {};
@@ -56,7 +59,8 @@ function index(n) {
 }
 function beside(n) {
   const o = { a: 1 };
-  const first = "fir".concat("st"), second = "SECOND".toLowerCase();
+  const first = "fir".concat("st"),
+    second = "SECOND".toLowerCase();
   for (let i = 0; i < n; i++) {
     o[first] = o.a;
     o[second] = o[first] + i;
@@ -72,8 +76,24 @@ function parsed(n) {
   return o;
 }
 for (const n of [0, 1, 4, 40]) {
-  said.push(show(template(n)), show(trimmed(n)), upper(n).map(String).join(), show(upper(n)[0]), show(sliced({}, n)), show(sliced({ cde: "held", z: 1 }, n)), show(sliced(Object.create({ cde: 5 }), n)));
-  said.push(read({}, n), read({ xxx: 2 }, n), show(named(n)), show(proto(n)), show(index(n)), show(beside(n)), show(parsed(n)));
+  said.push(
+    show(template(n)),
+    show(trimmed(n)),
+    upper(n).map(String).join(),
+    show(upper(n)[0]),
+    show(sliced({}, n)),
+    show(sliced({ cde: "held", z: 1 }, n)),
+    show(sliced(Object.create({ cde: 5 }), n)),
+  );
+  said.push(
+    read({}, n),
+    read({ xxx: 2 }, n),
+    show(named(n)),
+    show(proto(n)),
+    show(index(n)),
+    show(beside(n)),
+    show(parsed(n)),
+  );
   for (const o of [[], function f() {}, new Map(), "text", 5]) {
     try {
       said.push(String(sliced(o, n).cde), read(o, n));

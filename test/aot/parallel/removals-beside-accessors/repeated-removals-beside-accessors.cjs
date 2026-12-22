@@ -2,12 +2,31 @@
 // COUNTER: FieldsEvictedByDelete <= 1000
 "use strict";
 const mark = Symbol("mark");
-class Item { text = "t"; done = false; count = 0; tags = []; constructor(list) { this.list = list; Object.defineProperty(this, mark, { value: 1, enumerable: false, writable: true, configurable: true }); } }
+class Item {
+  text = "t";
+  done = false;
+  count = 0;
+  tags = [];
+  constructor(list) {
+    this.list = list;
+    Object.defineProperty(this, mark, { value: 1, enumerable: false, writable: true, configurable: true });
+  }
+}
 const pairs = {};
-const pairOf = (key) => pairs[key] || (pairs[key] = { get() { return key; }, set(value) { this.kept = value; } });
+const pairOf = key =>
+  pairs[key] ||
+  (pairs[key] = {
+    get() {
+      return key;
+    },
+    set(value) {
+      this.kept = value;
+    },
+  });
 function observe(item, key) {
   if (Object.hasOwnProperty.call(item, key)) delete item[key];
-  const pair = pairOf(key), descriptor = { configurable: true, enumerable: key !== "tags", get: pair.get, set: pair.set };
+  const pair = pairOf(key),
+    descriptor = { configurable: true, enumerable: key !== "tags", get: pair.get, set: pair.set };
   Object.defineProperty(item, key, descriptor);
 }
 const seen = new Map();

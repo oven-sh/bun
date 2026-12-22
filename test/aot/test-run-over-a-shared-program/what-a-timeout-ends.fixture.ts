@@ -17,10 +17,20 @@ function keep<T>(x: T): T {
   return x;
 }
 function probeMine() {
-  return ["m.i.n.e".replace(/\./g, "/"), "mine abc".replace(/[a-c]+$/, "L"), /^m(..)e$/.exec("mine")?.[1], tag`my${1}own${2}template${3}`, Marked.has(new Marked()), "a1b22c".split(/\d+/).length].join(" ");
+  return [
+    "m.i.n.e".replace(/\./g, "/"),
+    "mine abc".replace(/[a-c]+$/, "L"),
+    /^m(..)e$/.exec("mine")?.[1],
+    tag`my${1}own${2}template${3}`,
+    Marked.has(new Marked()),
+    "a1b22c".split(/\d+/).length,
+  ].join(" ");
 }
 let turns = 0;
-const mine = () => { turns++; return turns; };
+const mine = () => {
+  turns++;
+  return turns;
+};
 function mineSpins(f: () => unknown): never {
   for (;;) f();
 }
@@ -44,7 +54,10 @@ test("what is ended by a timeout leaves the image of whoever goes on", () => {
   row("they spin under try and finally", () => lib.spinsUnderTry(mine));
   row("they spin inside my forEach", () => [1].forEach(() => lib.spins(mine)));
   row("I spin inside their catch", () => lib.catches(() => mineSpins(mine)));
-  row("they spin under eight of their frames", () => { const deep = (n: number): unknown => keep(n ? lib.calls(() => deep(n - 1)) : lib.spins(mine)); return deep(8); });
+  row("they spin under eight of their frames", () => {
+    const deep = (n: number): unknown => keep(n ? lib.calls(() => deep(n - 1)) : lib.spins(mine));
+    return deep(8);
+  });
   row("nothing spins, afterwards", () => lib.calls(() => 2), 60_000);
   expect(rows.filter(text => text.includes("ERR_SCRIPT_EXECUTION_TIMEOUT")).length).toBe(9);
   expect(rows).toMatchSnapshot();

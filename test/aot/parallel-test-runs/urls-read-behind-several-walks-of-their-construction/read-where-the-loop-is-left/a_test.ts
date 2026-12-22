@@ -1,6 +1,8 @@
 // `for (..) { const u = new URL(text, base); if (..) return u.search; }` in a test file: the loop is built twice, and the read stands where the loop is left. So do two turns written out, and a block that closed ways walk apart.
 import { test } from "bun:test";
-interface Flagged { flags: number }
+interface Flagged {
+  flags: number;
+}
 const unseen = (0, eval)("(x) => x");
 function leftByReturn(text: string, count: number): string {
   for (let i = unseen(0); i < count; i = i + 1) {
@@ -29,11 +31,17 @@ test("a loop that is built twice", () => {
 });
 test("two turns written out", () => {
   let total = 0;
-  for (let turn = 0; turn < 300; turn++) total += twoTurns(unseen("/two/three?q=1"), unseen("/five"), unseen(turn % 3)).length;
+  for (let turn = 0; turn < 300; turn++)
+    total += twoTurns(unseen("/two/three?q=1"), unseen("/five"), unseen(turn % 3)).length;
   console.log(total, twoTurns("/a?b=1", "/c?d=2", 1));
 });
 test("a block that closed ways walk apart", () => {
   let total = 0;
-  for (let turn = 0; turn < 300; turn++) total += walkedApart(unseen({ flags: turn % 4 }), unseen("/two/three?q=1")).length;
-  console.log(total, walkedApart(unseen({ flags: 2 }), unseen("/four?r=2")), walkedApart(unseen({ flags: 4 }), unseen("/four?r=2")));
+  for (let turn = 0; turn < 300; turn++)
+    total += walkedApart(unseen({ flags: turn % 4 }), unseen("/two/three?q=1")).length;
+  console.log(
+    total,
+    walkedApart(unseen({ flags: 2 }), unseen("/four?r=2")),
+    walkedApart(unseen({ flags: 4 }), unseen("/four?r=2")),
+  );
 });

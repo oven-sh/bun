@@ -1,5 +1,7 @@
 const unseen = (0, eval)("(x) => x");
-const hidden = unseen(function (a, b) { return a + ":" + b; });
+const hidden = unseen(function (a, b) {
+  return a + ":" + b;
+});
 function gather(count) {
   const kept = [];
   let line = "";

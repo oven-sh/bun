@@ -8,7 +8,14 @@ process.on("warning", warning => warnings.push(`${warning.name} ${warning.code} 
 
 for (const name of ["_headers", "_headerNames"]) {
   const descriptor = Object.getOwnPropertyDescriptor(http.OutgoingMessage.prototype, name);
-  console.log(name, "enumerable", descriptor.enumerable, "configurable", descriptor.configurable, Object.keys(descriptor).sort().join());
+  console.log(
+    name,
+    "enumerable",
+    descriptor.enumerable,
+    "configurable",
+    descriptor.configurable,
+    Object.keys(descriptor).sort().join(),
+  );
   for (const kind of ["get", "set"]) {
     const half = descriptor[kind];
     const above = Object.getPrototypeOf(half);

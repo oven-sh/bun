@@ -1,8 +1,18 @@
-function a(x) { return x + 1; }
-function b(x) { return x + 2; }
-function c(x) { return x + 3; }
-function d(x) { return x + 4; }
-function e(x) { return x + 5; }
+function a(x) {
+  return x + 1;
+}
+function b(x) {
+  return x + 2;
+}
+function c(x) {
+  return x + 3;
+}
+function d(x) {
+  return x + 4;
+}
+function e(x) {
+  return x + 5;
+}
 function run(n) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

@@ -8,7 +8,9 @@ function make(): Record<string, unknown> {
   return State as unknown as Record<string, unknown>;
 }
 test("unseen code lays the accessor", () => {
-  const lay = (0, eval)("(hits) => Object.defineProperty(Object.prototype, 'Ready', { configurable: true, get() { return 'above'; }, set(value) { hits.push(value); } })");
+  const lay = (0, eval)(
+    "(hits) => Object.defineProperty(Object.prototype, 'Ready', { configurable: true, get() { return 'above'; }, set(value) { hits.push(value); } })",
+  );
   let thrown = "nothing";
   try {
     lay(hits);

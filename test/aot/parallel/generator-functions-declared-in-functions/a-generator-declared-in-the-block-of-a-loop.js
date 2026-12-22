@@ -5,11 +5,15 @@ function f() {
   "use strict";
   const turns = [];
   for (let i = 0; i < n; i++) {
-    function* gen() { yield i; }
+    function* gen() {
+      yield i;
+    }
     turns.push([() => gen(), () => gen()]);
   }
   const within = turns.map(([a, b]) => above(a()) === above(b())).join(" ");
-  const across = [above(turns[0][0]()) === above(turns[1][0]()), above(turns[1][1]()) === above(turns[2][0]())].join(" ");
+  const across = [above(turns[0][0]()) === above(turns[1][0]()), above(turns[1][1]()) === above(turns[2][0]())].join(
+    " ",
+  );
   return within + " | " + across + " | " + turns.map(([a]) => a().next().value).join(" ");
 }
 console.log(f());

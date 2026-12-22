@@ -2,8 +2,18 @@
 // COUNT: counter:BuiltinSubclassStructuresAccepted >= 1
 // COUNT: counter:BuiltinSubclassStructuresExamined <= 5000
 "use strict";
-class M extends Map { own() { return 1; } }
-function f(t) { const m = new M(); m["p" + t % 900] = 1; m.set("a", t & 7); return m.get("a") + m.size; }
-const turns = +(process.argv[2] ?? 20000); let sum = 0;
+class M extends Map {
+  own() {
+    return 1;
+  }
+}
+function f(t) {
+  const m = new M();
+  m["p" + (t % 900)] = 1;
+  m.set("a", t & 7);
+  return m.get("a") + m.size;
+}
+const turns = +(process.argv[2] ?? 20000);
+let sum = 0;
 for (let t = 0; t < turns; t++) sum = (sum + f(t)) % 1000003;
 console.log(sum);

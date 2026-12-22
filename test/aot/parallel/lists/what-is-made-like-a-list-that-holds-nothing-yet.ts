@@ -3,7 +3,17 @@ const log: string[] = [];
 function tell(label: string, make: () => unknown) {
   try {
     const list = make();
-    log.push(label + ": " + JSON.stringify(list) + " " + (list as unknown[]).length + " " + Object.keys(list as object).join() + " " + Object.getPrototypeOf(list)?.constructor?.name);
+    log.push(
+      label +
+        ": " +
+        JSON.stringify(list) +
+        " " +
+        (list as unknown[]).length +
+        " " +
+        Object.keys(list as object).join() +
+        " " +
+        Object.getPrototypeOf(list)?.constructor?.name,
+    );
   } catch (error) {
     log.push(label + " threw " + (error as Error).constructor.name);
   }
@@ -29,12 +39,28 @@ for (let turn = 0; turn < 3; turn++) {
   under("keys", () => Object.keys({}));
   under("of a length", () => new Array(3));
   under("of a long length", () => new Array(200));
-  under("emptied", () => { const list = JSON.parse("[1,2]"); list.length = 0; return list; });
-  under("holes parsed then stretched", () => { const list = JSON.parse("[]"); list.length = 4; return list; });
+  under("emptied", () => {
+    const list = JSON.parse("[1,2]");
+    list.length = 0;
+    return list;
+  });
+  under("holes parsed then stretched", () => {
+    const list = JSON.parse("[]");
+    list.length = 4;
+    return list;
+  });
   class Shelf extends Array {}
   under("a subclass", () => new Shelf());
-  under("a species", () => { const list = JSON.parse("[]"); list.constructor = { [Symbol.species]: Shelf }; return list; });
-  under("no constructor", () => { const list = JSON.parse("[]"); list.constructor = undefined; return list; });
+  under("a species", () => {
+    const list = JSON.parse("[]");
+    list.constructor = { [Symbol.species]: Shelf };
+    return list;
+  });
+  under("no constructor", () => {
+    const list = JSON.parse("[]");
+    list.constructor = undefined;
+    return list;
+  });
   under("frozen", () => Object.freeze(JSON.parse("[]")) as any[]);
   under("with a name", () => Object.assign(JSON.parse("[]"), { extra: 1 }));
 }

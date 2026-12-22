@@ -1,1 +1,3 @@
-export function one() { return 1; }
+export function one() {
+  return 1;
+}

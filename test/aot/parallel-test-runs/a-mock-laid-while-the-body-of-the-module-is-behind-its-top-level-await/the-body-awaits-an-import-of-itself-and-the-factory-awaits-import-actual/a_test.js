@@ -7,7 +7,10 @@ test("the body waits for its own mock", async () => {
     open = done;
   });
   const call = Promise.withResolvers();
-  globalThis.warm = () => { call.resolve(); return gate.then(() => import("./slow.mjs")); };
+  globalThis.warm = () => {
+    call.resolve();
+    return gate.then(() => import("./slow.mjs"));
+  };
   const first = import("./slow.mjs");
   first.catch(() => {});
   await call.promise;

@@ -6,7 +6,14 @@ function list(n) {
   const all = [];
   for (const key in child) all.push(key + (Object.hasOwn(child, key) ? "!" : "") + child[key]);
   const bare = Object.assign(Object.create(null), child);
-  return all.join() + " " + ["hidden", "toString", "none"].map(key => key in child).join() + " " + ("toString" in bare) + Object.keys(bare).join();
+  return (
+    all.join() +
+    " " +
+    ["hidden", "toString", "none"].map(key => key in child).join() +
+    " " +
+    ("toString" in bare) +
+    Object.keys(bare).join()
+  );
 }
 console.log(list(1));
 console.log(list(40));

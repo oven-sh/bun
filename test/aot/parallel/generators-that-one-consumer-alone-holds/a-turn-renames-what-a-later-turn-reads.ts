@@ -1,7 +1,10 @@
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
 }
 function* pick(flag: boolean): Generator<number> {
   if (flag) yield 1;

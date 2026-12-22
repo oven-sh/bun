@@ -1,2 +1,4 @@
 export const v = "real";
-export function helper() { return "helper"; }
+export function helper() {
+  return "helper";
+}

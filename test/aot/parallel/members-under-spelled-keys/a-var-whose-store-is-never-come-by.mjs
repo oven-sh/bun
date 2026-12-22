@@ -6,8 +6,12 @@ function makeCrate() {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return class Crate {
-    [LABEL]() { return 7; }
-    plain() { return 1 + work; }
+    [LABEL]() {
+      return 7;
+    }
+    plain() {
+      return 1 + work;
+    }
   };
 }
 const Made = makeCrate();

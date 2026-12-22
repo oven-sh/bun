@@ -7,14 +7,17 @@ async function leaf(value) {
   return value;
 }
 async function straight(seed) {
-  const held = { seed }, text = "s" + seed, half = seed / 2;
+  const held = { seed },
+    text = "s" + seed,
+    half = seed / 2;
   const a = await later(seed);
   const b = await leaf(a + 1);
   const c = await leaf(b + half);
   return [held.seed, text, c].join(":");
 }
 async function looping(seed, turns) {
-  let sum = 0.5, list = [];
+  let sum = 0.5,
+    list = [];
   for (let turn = 0; turn < turns; turn++) {
     sum += await later(turn);
     list.push(await leaf(seed + turn));
@@ -56,7 +59,13 @@ function hash(values) {
 }
 for (const count of [1, 2, 3, 7, 8, 15, 16, 17, 18, 31, 33, 64, 500, 3000]) {
   const jobs = [];
-  for (let index = 0; index < count; index++) jobs.push(straight(index), looping(index, (index % 4) + 1), failing(index).catch(error => error.message), reads(index));
+  for (let index = 0; index < count; index++)
+    jobs.push(
+      straight(index),
+      looping(index, (index % 4) + 1),
+      failing(index).catch(error => error.message),
+      reads(index),
+    );
   const order = [];
   jobs.forEach((job, index) => job.then(() => order.push(index)));
   const values = await Promise.all(jobs);
@@ -68,6 +77,9 @@ let ring = Promise.resolve(0);
 for (let index = 0; index < 200; index++) ring = (async before => (await before) + (await leaf(index)))(ring);
 out.push(await ring);
 const held = Array.from({ length: 40 }, (_, index) => looping(index, 5));
-out.push(hash(await Promise.all(held)), (await Promise.allSettled([...held.slice(0, 20), failing(1)])).map(entry => entry.status[0]).join(""));
+out.push(
+  hash(await Promise.all(held)),
+  (await Promise.allSettled([...held.slice(0, 20), failing(1)])).map(entry => entry.status[0]).join(""),
+);
 console.log(out.join("\n"));
 setTimeout(async () => console.log(await looping(3, 4), await straight(9)), 0);

@@ -11,5 +11,9 @@ function odd(n) {
 }
 console.log([3].map(odd).join());
 let answer;
-try { answer = even(4000000); } catch (error) { answer = error.name; }
+try {
+  answer = even(4000000);
+} catch (error) {
+  answer = error.name;
+}
 console.log(answer);

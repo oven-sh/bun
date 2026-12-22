@@ -6,5 +6,7 @@ for (const key of Object.keys(whole))
 let text;
 try {
   text = import.meta.glob("./mods/*.txt", { eager: true, query: "?raw", import: "default" })["./mods/note.txt"];
-} catch (e) { text = e.name; }
+} catch (e) {
+  text = e.name;
+}
 console.log(String(text).trim());

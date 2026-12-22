@@ -10,6 +10,8 @@ test("t", async () => {
     vi.doUnmock("./g.cjs");
     const required = require("./g.cjs").word;
     const imported = (await import("./g.cjs")).word;
-    console.log("SAID " + round + " " + required + " " + imported + " " + between.join() + " " + (globalThis.runs ?? 0));
+    console.log(
+      "SAID " + round + " " + required + " " + imported + " " + between.join() + " " + (globalThis.runs ?? 0),
+    );
   }
 });

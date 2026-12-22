@@ -5,4 +5,6 @@ for (const name of process.env.NAMES_OF_MODULES.split(",")) {
   const made = await import(name);
   console.log(name, typeof made, Object.keys(made).length > 3);
 }
-console.log((await import(process.env.NAMES_OF_MODULES.split(",")[2])).createHash("sha1").update("a").digest("hex").slice(0, 8));
+console.log(
+  (await import(process.env.NAMES_OF_MODULES.split(",")[2])).createHash("sha1").update("a").digest("hex").slice(0, 8),
+);

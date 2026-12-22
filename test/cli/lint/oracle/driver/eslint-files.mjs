@@ -20,19 +20,31 @@ const { ConfigLoader } = require(path.join(eslint, "lib/config/config-loader.js"
 process.chdir(project);
 const started = performance.now();
 const configLoader = new ConfigLoader({ cwd: project, ignoreEnabled: true });
-const found = await findFiles({ patterns, globInputPaths: true, cwd: project, configLoader, errorOnUnmatchedPattern: true });
+const found = await findFiles({
+  patterns,
+  globInputPaths: true,
+  cwd: project,
+  configLoader,
+  errorOnUnmatchedPattern: true,
+});
 // A file that is named and has no configuration is in the list too.
 const expected = new Set(found.filter(file => configLoader.getCachedConfigArrayForFile(file).getConfig(file)));
 const theirs = performance.now() - started;
 
 const before = performance.now();
-const result = spawnSync(bin[0], [...bin.slice(1), "--list-files", ...patterns], { cwd: project, encoding: "utf8", maxBuffer: 1 << 28 });
+const result = spawnSync(bin[0], [...bin.slice(1), "--list-files", ...patterns], {
+  cwd: project,
+  encoding: "utf8",
+  maxBuffer: 1 << 28,
+});
 const ours = performance.now() - before;
 const actual = new Set(result.stdout.split("\n").filter(Boolean));
 
 const onlyEslint = [...expected].filter(it => !actual.has(it));
 const onlyBun = [...actual].filter(it => !expected.has(it));
-console.log(`ESLint: ${expected.size} files in ${theirs.toFixed(0)} ms. bun lint: ${actual.size} files in ${ours.toFixed(0)} ms. Only ESLint: ${onlyEslint.length}. Only bun lint: ${onlyBun.length}.`);
+console.log(
+  `ESLint: ${expected.size} files in ${theirs.toFixed(0)} ms. bun lint: ${actual.size} files in ${ours.toFixed(0)} ms. Only ESLint: ${onlyEslint.length}. Only bun lint: ${onlyBun.length}.`,
+);
 if (own.includes("--show")) {
   for (const file of onlyEslint.slice(0, 40)) console.log(`- ${path.relative(project, file)}`);
   for (const file of onlyBun.slice(0, 40)) console.log(`+ ${path.relative(project, file)}`);

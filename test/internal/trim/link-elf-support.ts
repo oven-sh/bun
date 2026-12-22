@@ -117,8 +117,7 @@ async function compile(folder: string, name: string, flags: string[] = []) {
   expect(await run(command, folder)).toEqual(cleanExit);
 }
 
-const isSharedObject = (name: string, compilesFeatureCode: boolean) =>
-  name === "feature_code" && !compilesFeatureCode;
+const isSharedObject = (name: string, compilesFeatureCode: boolean) => name === "feature_code" && !compilesFeatureCode;
 export const objectPath = (folder: string, name: string, compilesFeatureCode = false) =>
   isSharedObject(name, compilesFeatureCode) ? featureCodeObject : join(folder, `${name}.o`);
 

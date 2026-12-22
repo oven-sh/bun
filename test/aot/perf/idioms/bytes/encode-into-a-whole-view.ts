@@ -1,7 +1,9 @@
 import { nextTurns } from "../host.ts";
 let kept: unknown;
 const encoder = new TextEncoder();
-const pieces: string[] = JSON.parse('["<div class=\\"","row","\\">","Product 17","</div>","<span>","1,299.00","</span>"]');
+const pieces: string[] = JSON.parse(
+  '["<div class=\\"","row","\\">","Product 17","</div>","<span>","1,299.00","</span>"]',
+);
 const view = new Uint8Array(4096);
 function bench(n: number): number {
   let s = 0;

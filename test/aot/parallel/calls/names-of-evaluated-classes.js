@@ -30,11 +30,25 @@ for (let i = 0; i < 60; i++) {
   const label = new Type().label();
   const descriptor = Object.getOwnPropertyDescriptor(Type, "name");
   const after = Object.getOwnPropertyNames(Type).join();
-  const all = functions(i).map((f) => f.name + f.hasOwnProperty("name"));
+  const all = functions(i).map(f => f.name + f.hasOwnProperty("name"));
   const Frozen = Object.freeze(define(i));
   const Deleted = define(i);
   delete Deleted.name;
   const Closed = Object.preventExtensions(define(i));
-  if (i % 29 === 0) text += [before, label, descriptor.value, descriptor.writable, descriptor.configurable, after, all, Frozen.name, Deleted.name, Closed.name, Type.make() instanceof Type].join(" ") + "\n";
+  if (i % 29 === 0)
+    text +=
+      [
+        before,
+        label,
+        descriptor.value,
+        descriptor.writable,
+        descriptor.configurable,
+        after,
+        all,
+        Frozen.name,
+        Deleted.name,
+        Closed.name,
+        Type.make() instanceof Type,
+      ].join(" ") + "\n";
 }
 console.log(text);

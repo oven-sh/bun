@@ -25,7 +25,9 @@ class Straight {
   }
 }
 const out = [];
-const made = k => new Made(k), late = k => new Late(k), straight = k => new Straight(k);
+const made = k => new Made(k),
+  late = k => new Late(k),
+  straight = k => new Straight(k);
 function run(k) {
   [0, 1, 2, 3].forEach(k => {
     try {

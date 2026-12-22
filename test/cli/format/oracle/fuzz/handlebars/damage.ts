@@ -18,13 +18,18 @@ const options = { parser: "glimmer" };
 const tree = async (text: string) =>
   JSON.stringify((await prettier.__debug.parse(text, options, { massage: true })).ast, function (key, value) {
     if (key === "chained") return undefined;
-    if (key === "inverse" && value?.body.length === 1 && value.body[0].type === "BlockStatement") delete value.body[0].closeStrip;
+    if (key === "inverse" && value?.body.length === 1 && value.body[0].type === "BlockStatement")
+      delete value.body[0].closeStrip;
     if (key === "value" && this.type === "MustacheCommentStatement") return value.replace(/^-+|-+$/g, "");
     return value;
   });
 
-const result = Bun.spawnSync([...bin.split(" "), "--check", "--no-config", "--parser", "glimmer", "."], { cwd: directory });
-const reported = new Set([...result.stderr.toString().matchAll(/^\[error\] (.*?): formatting .*would change/gm)].map(it => it[1]));
+const result = Bun.spawnSync([...bin.split(" "), "--check", "--no-config", "--parser", "glimmer", "."], {
+  cwd: directory,
+});
+const reported = new Set(
+  [...result.stderr.toString().matchAll(/^\[error\] (.*?): formatting .*would change/gm)].map(it => it[1]),
+);
 
 const count = { templates: 0, "the same tree": 0, "of which told": 0, "another tree": 0, "of which not told": 0 };
 let shown = 0;
@@ -45,7 +50,8 @@ for (const name of readdirSync(directory).sort()) {
     count["the same tree"]++;
     if (reported.has(name)) {
       count["of which told"]++;
-      if (args.includes("-told") && shown++ < show) console.log(`##### told ${name}\n${text}\n--- formatted\n${formatted}`);
+      if (args.includes("-told") && shown++ < show)
+        console.log(`##### told ${name}\n${text}\n--- formatted\n${formatted}`);
     }
   } else {
     count["another tree"]++;
@@ -55,4 +61,8 @@ for (const name of readdirSync(directory).sort()) {
     }
   }
 }
-console.log(Object.entries(count).map(([what, number]) => `${what} ${number}`).join(", "));
+console.log(
+  Object.entries(count)
+    .map(([what, number]) => `${what} ${number}`)
+    .join(", "),
+);

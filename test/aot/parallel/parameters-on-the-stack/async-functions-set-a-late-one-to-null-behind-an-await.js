@@ -23,11 +23,17 @@ async function* stream(a, b, v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v11) {
   yield (v4 + v5 + v6 + v7 + v8 + v9 + fold(v11)) | 0;
 }
 let hash = 0;
-for (let i = 0; i < 21; i++) hash = (Math.imul(hash, 31) + (await later(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i }))) | 0;
+for (let i = 0; i < 21; i++)
+  hash = (Math.imul(hash, 31) + (await later(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i }))) | 0;
 console.log("an async function", hash >>> 0);
-for (let i = 0; i < 21; i++) hash = (Math.imul(hash, 31) + (await arrow(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i }))) | 0;
+for (let i = 0; i < 21; i++)
+  hash = (Math.imul(hash, 31) + (await arrow(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i }))) | 0;
 console.log("an async arrow", hash >>> 0);
-for (let i = 0; i < 21; i++) for await (const value of stream(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i })) hash = (Math.imul(hash, 31) + value) | 0;
+for (let i = 0; i < 21; i++)
+  for await (const value of stream(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i }))
+    hash = (Math.imul(hash, 31) + value) | 0;
 console.log("an async generator", hash >>> 0);
-const all = await Promise.all([0, 1, 2, 3, 4, 5, 6, 7].map(i => later(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i })));
+const all = await Promise.all(
+  [0, 1, 2, 3, 4, 5, 6, 7].map(i => later(i, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, { id: i })),
+);
 console.log("eight at once", all.join());

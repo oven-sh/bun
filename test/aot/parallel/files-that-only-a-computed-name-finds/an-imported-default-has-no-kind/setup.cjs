@@ -1,1 +1,3 @@
-globalThis.madeUpKind = (function () { return this === undefined ? "strict" : "sloppy"; })();
+globalThis.madeUpKind = (function () {
+  return this === undefined ? "strict" : "sloppy";
+})();

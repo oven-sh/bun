@@ -190,7 +190,8 @@ export const nameOf = ({ place, guard, call, way }: Case) => [call.name, guard.n
 
 export function programOf({ place, guard, call, way }: Case) {
   // How many frames the call needs depends on the frame size: the probe finds the depth at which the call just fits.
-  const goesOn = call.text.startsWith("kept =") && !call.hangsOnTheFirstCall ? " || (kept === undefined && turn <= 5000)" : "";
+  const goesOn =
+    call.text.startsWith("kept =") && !call.hangsOnTheFirstCall ? " || (kept === undefined && turn <= 5000)" : "";
   return `const isOn = process.argv.length > 0;
 const list = [3, 1, 2];
 let kept;

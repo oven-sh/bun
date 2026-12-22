@@ -1,5 +1,12 @@
-class A { v = 1; w = 2; }
-class B { z = 0; w = 5; v = 7; }
+class A {
+  v = 1;
+  w = 2;
+}
+class B {
+  z = 0;
+  w = 5;
+  v = 7;
+}
 class Ring {
   even(n: number, t: A): number {
     let work = 0;
@@ -17,5 +24,9 @@ class Ring {
 const ring = new Ring();
 console.log(ring.even(1000000, new A()));
 let answer: number | string;
-try { answer = ring.even(1000000, new B() as unknown as A); } catch (e) { answer = (e as Error).name; }
+try {
+  answer = ring.even(1000000, new B() as unknown as A);
+} catch (e) {
+  answer = (e as Error).name;
+}
 console.log(answer);

@@ -6,9 +6,26 @@ import EventEmitter from "node:events";
 
 let seen = [];
 let watched = new Map();
-const kinds = value => (value === null ? "null" : Array.isArray(value) ? "list" : typeof value === "string" && value.length < 12 ? JSON.stringify(value) : typeof value);
+const kinds = value =>
+  value === null
+    ? "null"
+    : Array.isArray(value)
+      ? "list"
+      : typeof value === "string" && value.length < 12
+        ? JSON.stringify(value)
+        : typeof value;
 const text = key => (typeof key === "symbol" ? "[" + String(key.description) + "]" : key);
-const holders = new Map([["ServerResponse", http.ServerResponse.prototype], ["OutgoingMessage", http.OutgoingMessage.prototype], ["IncomingMessage", http.IncomingMessage.prototype], ["Socket", net.Socket.prototype], ["Duplex", stream.Duplex.prototype], ["Writable", stream.Writable.prototype], ["Readable", stream.Readable.prototype], ["Stream", stream.Stream.prototype], ["EventEmitter", EventEmitter.prototype]]);
+const holders = new Map([
+  ["ServerResponse", http.ServerResponse.prototype],
+  ["OutgoingMessage", http.OutgoingMessage.prototype],
+  ["IncomingMessage", http.IncomingMessage.prototype],
+  ["Socket", net.Socket.prototype],
+  ["Duplex", stream.Duplex.prototype],
+  ["Writable", stream.Writable.prototype],
+  ["Readable", stream.Readable.prototype],
+  ["Stream", stream.Stream.prototype],
+  ["EventEmitter", EventEmitter.prototype],
+]);
 for (const [holderName, holder] of holders)
   for (const key of Reflect.ownKeys(holder)) {
     const descriptor = Reflect.getOwnPropertyDescriptor(holder, key);
@@ -22,21 +39,68 @@ for (const [holderName, holder] of holders)
   }
 const answers = {
   "end with a text": (req, res) => res.end("ok"),
-  "a head, two writes, end": (req, res) => { res.writeHead(200, { "content-type": "text/plain" }); res.write("a"); res.write("b"); res.end(); },
-  "headers set one by one": (req, res) => { res.statusCode = 202; res.setHeader("x-made-up", "1"); res.setHeader("x-other", ["a", "b"]); res.removeHeader("x-made-up"); res.end("ok"); },
-  "the body by listeners": (req, res) => { const parts = []; req.on("data", part => parts.push(part)); req.on("end", () => res.end(String(Buffer.concat(parts).length))); },
-  "the body in a loop": async (req, res) => { let size = 0; for await (const part of req) size += part.length; res.end(String(size)); },
-  "the body thrown away": (req, res) => { req.resume(); req.on("end", () => res.end("ok")); },
-  "the body piped back": (req, res) => { req.pipe(res); },
-  "both ends awaited": (req, res) => { stream.finished(req, () => {}); stream.finished(res, () => {}); req.resume(); res.end("ok"); },
-  "a json": (req, res) => { const body = JSON.stringify({ a: 1 }); res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(body) }); res.end(body); },
-  "the request destroyed": (req, res) => { req.destroy(); res.end("ok"); },
+  "a head, two writes, end": (req, res) => {
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.write("a");
+    res.write("b");
+    res.end();
+  },
+  "headers set one by one": (req, res) => {
+    res.statusCode = 202;
+    res.setHeader("x-made-up", "1");
+    res.setHeader("x-other", ["a", "b"]);
+    res.removeHeader("x-made-up");
+    res.end("ok");
+  },
+  "the body by listeners": (req, res) => {
+    const parts = [];
+    req.on("data", part => parts.push(part));
+    req.on("end", () => res.end(String(Buffer.concat(parts).length)));
+  },
+  "the body in a loop": async (req, res) => {
+    let size = 0;
+    for await (const part of req) size += part.length;
+    res.end(String(size));
+  },
+  "the body thrown away": (req, res) => {
+    req.resume();
+    req.on("end", () => res.end("ok"));
+  },
+  "the body piped back": (req, res) => {
+    req.pipe(res);
+  },
+  "both ends awaited": (req, res) => {
+    stream.finished(req, () => {});
+    stream.finished(res, () => {});
+    req.resume();
+    res.end("ok");
+  },
+  "a json": (req, res) => {
+    const body = JSON.stringify({ a: 1 });
+    res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(body) });
+    res.end(body);
+  },
+  "the request destroyed": (req, res) => {
+    req.destroy();
+    res.end("ok");
+  },
 };
 let current;
 const server = http.createServer((req, res) => {
-  if (req.url === "/first") { req.resume(); return void res.end("first"); }
-  watched = new Map([[req, "req"], [res, "res"], [req.socket, "socket"]]);
-  try { Promise.resolve(answers[current](req, res)).catch(error => seen.push("REJECTED " + (error?.code ?? error?.name))); } catch (error) { seen.push("THREW " + (error?.code ?? error?.name)); }
+  if (req.url === "/first") {
+    req.resume();
+    return void res.end("first");
+  }
+  watched = new Map([
+    [req, "req"],
+    [res, "res"],
+    [req.socket, "socket"],
+  ]);
+  try {
+    Promise.resolve(answers[current](req, res)).catch(error => seen.push("REJECTED " + (error?.code ?? error?.name)));
+  } catch (error) {
+    seen.push("THREW " + (error?.code ?? error?.name));
+  }
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const port = server.address().port;
@@ -47,8 +111,21 @@ function send(agent, path, method, body) {
       response.on("data", part => parts.push(part));
       response.on("close", () => {
         const heads = [];
-        for (let at = 0; at < response.rawHeaders.length; at += 2) heads.push(response.rawHeaders[at] + ": " + (response.rawHeaders[at].toLowerCase() === "date" ? "*" : response.rawHeaders[at + 1]));
-        resolve(response.statusCode + " " + response.statusMessage + " {" + heads.join("; ") + "} " + JSON.stringify(String(Buffer.concat(parts)).slice(0, 24)));
+        for (let at = 0; at < response.rawHeaders.length; at += 2)
+          heads.push(
+            response.rawHeaders[at] +
+              ": " +
+              (response.rawHeaders[at].toLowerCase() === "date" ? "*" : response.rawHeaders[at + 1]),
+          );
+        resolve(
+          response.statusCode +
+            " " +
+            response.statusMessage +
+            " {" +
+            heads.join("; ") +
+            "} " +
+            JSON.stringify(String(Buffer.concat(parts)).slice(0, 24)),
+        );
       });
     });
     request.on("error", error => resolve("failed " + error.code));
@@ -58,7 +135,9 @@ function send(agent, path, method, body) {
 const turn = () => new Promise(resolve => setImmediate(resolve));
 process.on("uncaughtException", error => seen.push("UNCAUGHT " + (error?.code ?? error?.name)));
 for (const answer in answers) {
-  current = answer; seen = []; watched = new Map();
+  current = answer;
+  seen = [];
+  watched = new Map();
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
   await send(agent, "/first", "GET");
   for (let i = 0; i < 4; i++) await turn();

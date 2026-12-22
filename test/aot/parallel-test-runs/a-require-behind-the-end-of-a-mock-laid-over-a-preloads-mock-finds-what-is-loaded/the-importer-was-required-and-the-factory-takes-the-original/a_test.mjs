@@ -8,6 +8,10 @@ test("t", async () => {
   const own = require("./g.cjs");
   said.push(own.word, own.same);
   vi.doUnmock("./g.cjs");
-  said.push(require("./g.cjs").word, require("./g.cjs") === globalThis.got, Object.prototype.toString.call(require("./g.cjs")));
+  said.push(
+    require("./g.cjs").word,
+    require("./g.cjs") === globalThis.got,
+    Object.prototype.toString.call(require("./g.cjs")),
+  );
   console.log("SAID " + said.join(" ") + " " + (globalThis.runs ?? 0));
 });

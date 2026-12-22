@@ -1,6 +1,14 @@
 const { fullGC } = require("bun:jsc");
 globalThis.collect = () => void fullGC();
-globalThis.CompiledTarget = class { constructor() { this.a = 1; this.deep = 2; } set c(v) { this.hidden = v; } };
+globalThis.CompiledTarget = class {
+  constructor() {
+    this.a = 1;
+    this.deep = 2;
+  }
+  set c(v) {
+    this.hidden = v;
+  }
+};
 const text = `
 const lines = [];
 const show = o => { try { return typeof o === "object" && o ? Object.keys(o).map(k => k + "=" + (typeof o[k] === "function" ? "F" : String(o[k]))).join() + (Array.isArray(o) ? "#" + o.length : "") : String(o); } catch (e) { return e.name; } };

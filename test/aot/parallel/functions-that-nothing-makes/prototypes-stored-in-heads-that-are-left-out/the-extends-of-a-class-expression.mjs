@@ -5,12 +5,15 @@ const base = {
   },
 };
 export const holds = value => base.isPrototypeOf(value);
-const unused = [class extends /* @__PURE__ */ (function () {
-  var Inner = function (v) {
-    this.v = v;
-  };
-  Inner.prototype = base;
-  if (!Inner) Inner = null;
-  return Inner;
-})() {}];
+const unused = [
+  class
+    extends /* @__PURE__ */ (function () {
+      var Inner = function (v) {
+        this.v = v;
+      };
+      Inner.prototype = base;
+      if (!Inner) Inner = null;
+      return Inner;
+    })() {},
+];
 console.log(holds({}));

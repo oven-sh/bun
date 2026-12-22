@@ -14,5 +14,14 @@ test("a", async () => {
   const outer = import("./kiln.mjs");
   const glaze = load();
   gate.resolve();
-  console.log(String(glaze.shade ?? glaze.default?.shade), "|", (await inner).heat, "|", (await outer).heat, "|", globalThis.glazes ?? 0, globalThis.kilns ?? 0);
+  console.log(
+    String(glaze.shade ?? glaze.default?.shade),
+    "|",
+    (await inner).heat,
+    "|",
+    (await outer).heat,
+    "|",
+    globalThis.glazes ?? 0,
+    globalThis.kilns ?? 0,
+  );
 });

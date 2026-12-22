@@ -1,4 +1,6 @@
-enum Name { Send = "dispatchEvent" }
+enum Name {
+  Send = "dispatchEvent",
+}
 const { signal } = new AbortController();
 const event = new Event("ping");
 const send = (signal as any)[Name.Send];

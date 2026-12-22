@@ -1,6 +1,9 @@
 // A helper applies a generator function. What the handler of its try block names is seen by others.
 const common = Object.getPrototypeOf(function* () {}).prototype;
-const look = generator => [Object.getPrototypeOf(generator) === common, Object.getPrototypeOf(Object.getPrototypeOf(generator)) === common];
+const look = generator => [
+  Object.getPrototypeOf(generator) === common,
+  Object.getPrototypeOf(Object.getPrototypeOf(generator)) === common,
+];
 
 let failures = 0;
 function driveAndReturn(generatorFunction) {

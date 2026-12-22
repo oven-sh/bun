@@ -4,7 +4,11 @@ import { Old, olds, Point, points, round } from "../../fixtures/objects-with-a-f
 const few = process.argv.length < 99;
 const word = (...parts: string[]) => parts.join(few ? "" : "-");
 round("before");
-(Object as any)[word("define", "Property")](Point.prototype, "late", { value: "text", configurable: true, writable: true });
+(Object as any)[word("define", "Property")](Point.prototype, "late", {
+  value: "text",
+  configurable: true,
+  writable: true,
+});
 round("Object under a computed name");
 delete (Point.prototype as any).late;
 (Reflect as any)[word("set", "PrototypeOf")]((Old as any).prototype, { late: 7 });

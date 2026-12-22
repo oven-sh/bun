@@ -1,6 +1,12 @@
 import { test, vi } from "bun:test";
 const DEP = "./dep.js";
-const tried = async read => { try { return String(await read()); } catch (e) { return "threw " + e.name; } };
+const tried = async read => {
+  try {
+    return String(await read());
+  } catch (e) {
+    return "threw " + e.name;
+  }
+};
 test("t", async () => {
   globalThis.moment = "one";
   vi.doMock(DEP, async original => ({ ...(await original()), flag: "over1" }));

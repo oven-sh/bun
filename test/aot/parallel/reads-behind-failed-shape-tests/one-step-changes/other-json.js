@@ -25,5 +25,12 @@ function show(item) {
 }
 const edited = new Order(7);
 delete edited.note;
-const rows = [...JSON.parse('[{"total":1,"note":2},{"amount":3}]'), new Order(2), new Refund(3), new Coupon(4), edited, 9];
+const rows = [
+  ...JSON.parse('[{"total":1,"note":2},{"amount":3}]'),
+  new Order(2),
+  new Refund(3),
+  new Coupon(4),
+  edited,
+  9,
+];
 for (let i = 0; i < rows.length; i++) console.log(show(rows[i]));

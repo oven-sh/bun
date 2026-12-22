@@ -4,24 +4,41 @@ abstract class Shelf {
   abstract label(): string;
 }
 class Box extends Shelf {
-  constructor(public items: string) { super(); }
+  constructor(public items: string) {
+    super();
+  }
   get count(): number {
     if (this.items === "boom") throw new RangeError("a box that cannot be counted");
     return this.items.length;
   }
-  label(): string { return "box"; }
+  label(): string {
+    return "box";
+  }
 }
 class Crate extends Shelf {
   readonly count: number;
-  constructor(public left: Shelf | null, readonly right: Shelf) {
+  constructor(
+    public left: Shelf | null,
+    readonly right: Shelf,
+  ) {
     super();
     this.count = left!.count + right.count;
   }
-  label(): string { return "crate"; }
-  weigh(): number { return this.left!.count * 100 + this.right.count; }
-  heavier(): string { return this.left!.count > this.right.count ? this.left!.label() : this.right.label(); }
-  twice(): number { return this.left!.count + this.left!.count; }
-  handedOn(): string { return describe(this.left!.count, this.right.count); }
+  label(): string {
+    return "crate";
+  }
+  weigh(): number {
+    return this.left!.count * 100 + this.right.count;
+  }
+  heavier(): string {
+    return this.left!.count > this.right.count ? this.left!.label() : this.right.label();
+  }
+  twice(): number {
+    return this.left!.count + this.left!.count;
+  }
+  handedOn(): string {
+    return describe(this.left!.count, this.right.count);
+  }
   guarded(): string {
     try {
       return "counted " + this.left!.count;
@@ -35,15 +52,31 @@ class Crate extends Shelf {
     return sum;
   }
 }
-function describe(first: number, second: number): string { return first + "/" + second; }
-function show(what: string, crate: Crate): void {
-  console.log(what, crate.weigh(), crate.heavier(), crate.twice(), crate.handedOn(), crate.guarded(), crate.inLoop(3), crate.count);
+function describe(first: number, second: number): string {
+  return first + "/" + second;
 }
-const small = new Box("ab"), large = new Box("abcdefg");
+function show(what: string, crate: Crate): void {
+  console.log(
+    what,
+    crate.weigh(),
+    crate.heavier(),
+    crate.twice(),
+    crate.handedOn(),
+    crate.guarded(),
+    crate.inLoop(3),
+    crate.count,
+  );
+}
+const small = new Box("ab"),
+  large = new Box("abcdefg");
 const inner = new Crate(small, large);
 const mixed = [new Crate(small, inner), new Crate(inner, small), new Crate(inner, inner), new Crate(small, large)];
 for (let round = 0; round < 3; round++) for (const crate of mixed) show("round " + round, crate);
 const empty = new Crate(small, small);
 empty.left = null;
-try { empty.weigh(); } catch (error) { console.log("nothing on the left", (error as Error).name, (error as Error).message); }
+try {
+  empty.weigh();
+} catch (error) {
+  console.log("nothing on the left", (error as Error).name, (error as Error).message);
+}
 console.log(empty.guarded());

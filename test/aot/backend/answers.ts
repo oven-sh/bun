@@ -21,9 +21,15 @@ const escapes: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;"
 
 export const fortunesPage =
   "<!DOCTYPE html><html><head><title>Fortunes</title></head><body><table><tr><th>id</th><th>message</th></tr>" +
-  [{ id: 0, message: "Additional fortune added at request time." }, ...fortuneMessages.map((message, index) => ({ id: index + 1, message }))]
+  [
+    { id: 0, message: "Additional fortune added at request time." },
+    ...fortuneMessages.map((message, index) => ({ id: index + 1, message })),
+  ]
     .sort((a, b) => Buffer.compare(Buffer.from(a.message), Buffer.from(b.message)))
-    .map(({ id, message }) => `<tr><td>${id}</td><td>${message.replace(/[&<>"']/g, character => escapes[character]!)}</td></tr>`)
+    .map(
+      ({ id, message }) =>
+        `<tr><td>${id}</td><td>${message.replace(/[&<>"']/g, character => escapes[character]!)}</td></tr>`,
+    )
     .join("") +
   "</table></body></html>";
 
@@ -106,7 +112,13 @@ export function quote(shop: string, customerId: number, order: Order) {
   const taxCents = percentOf(subtotalCents - discountCents + giftWrapCents, taxPercent);
   return JSON.stringify({
     shop,
-    customer: { id: buyer.id, name: buyer.name, email: buyer.email, tier: buyer.tier, returning: buyer.ordersPlaced > 0 },
+    customer: {
+      id: buyer.id,
+      name: buyer.name,
+      email: buyer.email,
+      tier: buyer.tier,
+      returning: buyer.ordersPlaced > 0,
+    },
     shipTo: order.shipTo,
     lines,
     shipping: { chosen: options[0], options, weightGrams },

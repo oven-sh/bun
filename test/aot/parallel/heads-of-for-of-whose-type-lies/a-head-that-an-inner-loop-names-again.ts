@@ -1,7 +1,15 @@
 // Two heads of one name: `Pair` is what the checker says of the outer one, `number` of the inner one. Each list holds what the other promises.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -29,16 +37,22 @@ function taken<T>(value: unknown): T {
 class Pair {
   first = 1;
   second = 2;
-  sum() { return this.first + this.second; }
+  sum() {
+    return this.first + this.second;
+  }
 }
 class Wider extends Pair {
   third = 3;
-  sum() { return this.first + this.second + this.third; }
+  sum() {
+    return this.first + this.second + this.third;
+  }
 }
 class Turned {
   second = "two";
   first = "one";
-  sum() { return this.second + this.first; }
+  sum() {
+    return this.second + this.first;
+  }
 }
 function use(): unknown {
   let text = "";

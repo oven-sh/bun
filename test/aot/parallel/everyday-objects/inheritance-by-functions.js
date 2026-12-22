@@ -18,7 +18,11 @@ Derived.prototype.say = function (text) {
   return this.loud ? said.toUpperCase() : said;
 };
 function talk(name, text) {
-  return [new Base(name), new Derived(name, true), new Derived(name, false)].map(one => one.say(text) + "/" + one.constructor.name).join(" ") + Base.made;
+  return (
+    [new Base(name), new Derived(name, true), new Derived(name, false)]
+      .map(one => one.say(text) + "/" + one.constructor.name)
+      .join(" ") + Base.made
+  );
 }
 console.log(talk("a", "hi"));
 console.log(talk("b", "yes"));

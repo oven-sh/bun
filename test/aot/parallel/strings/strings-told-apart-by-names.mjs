@@ -19,7 +19,8 @@ function tokens(text) {
   return out;
 }
 function numbers(text) {
-  let i = 0, s = 0;
+  let i = 0,
+    s = 0;
   while (i < text.length) {
     let c = text[i];
     if (c >= "0" && c <= "9") {
@@ -69,11 +70,36 @@ class Source {
 }
 const growing = [" ", "a", " "];
 const values = {
-  plain: parse("the quick  brown 12 fox-7 jumps"), empty: parse(""), blank: parse("   "), wide: parse("a\u{1F600} \uD800 bā 34"), rope: parse("12 ") + parse(["34 56"])[0] + " x", quotes: parse('say "a b" and "c" "'),
-  list: parse([" ", "a", "b", " ", 5, null, "7"]), chars: [..."a b, c 12"], none: parse([]), holes: ["a", , " ", "b"], numbers: parse([1, 2, 3]), doubles: [1.5, 2.5], view: new Uint8Array([32, 49, 50]), frozen: Object.freeze(["1", " ", "2"]),
-  string: Object("a b 1"), source: new Source("a b 12"), like: { length: 3, 0: "a", 1: " ", 2: "1", slice: (a, b) => a + ":" + b, indexOf: () => -1 }, nothing: null, undefined: undefined, number: 5, bare: {}, long: parse("word ".repeat(40)), growing,
+  plain: parse("the quick  brown 12 fox-7 jumps"),
+  empty: parse(""),
+  blank: parse("   "),
+  wide: parse("a\u{1F600} \uD800 bā 34"),
+  rope: parse("12 ") + parse(["34 56"])[0] + " x",
+  quotes: parse('say "a b" and "c" "'),
+  list: parse([" ", "a", "b", " ", 5, null, "7"]),
+  chars: [..."a b, c 12"],
+  none: parse([]),
+  holes: ["a", , " ", "b"],
+  numbers: parse([1, 2, 3]),
+  doubles: [1.5, 2.5],
+  view: new Uint8Array([32, 49, 50]),
+  frozen: Object.freeze(["1", " ", "2"]),
+  string: Object("a b 1"),
+  source: new Source("a b 12"),
+  like: { length: 3, 0: "a", 1: " ", 2: "1", slice: (a, b) => a + ":" + b, indexOf: () => -1 },
+  nothing: null,
+  undefined: undefined,
+  number: 5,
+  bare: {},
+  long: parse("word ".repeat(40)),
+  growing,
 };
-const show = v => (Array.isArray(v) ? "[" + v.map(show).join("|") + "]" : typeof v === "object" && v ? Object.prototype.toString.call(v) : String(v));
+const show = v =>
+  Array.isArray(v)
+    ? "[" + v.map(show).join("|") + "]"
+    : typeof v === "object" && v
+      ? Object.prototype.toString.call(v)
+      : String(v);
 for (let turn = 0; turn < 3; turn++) {
   for (const key of Object.keys(values)) {
     for (const of of [tokens, numbers, quoted, commas]) {
@@ -88,7 +114,10 @@ for (let turn = 0; turn < 3; turn++) {
   }
 }
 console.log(log.length);
-const text0 = parse("the quick brown fox 12 jumps over 34 dogs"), list0 = parse(["a", " ", "b"]), quote0 = parse('x "y z" w');
+const text0 = parse("the quick brown fox 12 jumps over 34 dogs"),
+  list0 = parse(["a", " ", "b"]),
+  quote0 = parse('x "y z" w');
 let total = 0;
-for (let k = 0; k < 60; k++) total += tokens(text0).length + numbers(text0) + quoted(quote0).length + tokens(list0).length + commas(text0);
+for (let k = 0; k < 60; k++)
+  total += tokens(text0).length + numbers(text0) + quoted(quote0).length + tokens(list0).length + commas(text0);
 console.log(total);

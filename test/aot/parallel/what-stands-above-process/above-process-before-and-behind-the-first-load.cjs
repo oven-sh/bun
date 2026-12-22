@@ -2,4 +2,8 @@
 const native = Object.getPrototypeOf(process);
 console.log(Object.getPrototypeOf(native) === Object.prototype);
 const EventEmitter = require("node:events");
-console.log(native instanceof EventEmitter, Object.getPrototypeOf(native) === EventEmitter.prototype, Object.getPrototypeOf(process) === native);
+console.log(
+  native instanceof EventEmitter,
+  Object.getPrototypeOf(native) === EventEmitter.prototype,
+  Object.getPrototypeOf(process) === native,
+);

@@ -47,5 +47,11 @@ for (const change in changes) {
   } catch {
     loosely = false;
   }
-  console.log(change, Bun.deepEquals(one, other), Bun.deepEquals(one, other, true), isDeepStrictEqual(one, other), loosely);
+  console.log(
+    change,
+    Bun.deepEquals(one, other),
+    Bun.deepEquals(one, other, true),
+    isDeepStrictEqual(one, other),
+    loosely,
+  );
 }

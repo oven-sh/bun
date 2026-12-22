@@ -7,7 +7,11 @@ function tally(start) {
 const byName = { tally };
 const name = JSON.parse('"tally"');
 const said = [];
-try { said.push(byName[name](1)); } catch (error) { said.push(error.name); }
+try {
+  said.push(byName[name](1));
+} catch (error) {
+  said.push(error.name);
+}
 const rows = JSON.parse("[7, 8, 9]");
 said.push(byName[name](1));
 console.log(said.join(" "));

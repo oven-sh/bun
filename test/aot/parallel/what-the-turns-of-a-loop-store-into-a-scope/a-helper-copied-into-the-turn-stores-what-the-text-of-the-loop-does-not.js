@@ -18,7 +18,7 @@ function run(n, rare) {
       if (i & 1) swap();
     }
     if (rare) throw new Error("rare");
-    while (b > 100) bump(), (b = b - 50);
+    while (b > 100) (bump(), (b = b - 50));
   } catch (e) {
     d = e.message + a + b + c;
   }

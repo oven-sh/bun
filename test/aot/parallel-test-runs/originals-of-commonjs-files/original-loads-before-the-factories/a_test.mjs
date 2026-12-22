@@ -1,7 +1,12 @@
 import { test, vi } from "bun:test";
 const log = (globalThis.log ??= []);
 test("the jar runs once and the factory gets that run", async () => {
-  vi.doMock("./lid.mjs", async original => { log.push("l<"); const all = await original(); log.push("l>"); return { ...all, word: "mock lid" }; });
+  vi.doMock("./lid.mjs", async original => {
+    log.push("l<");
+    const all = await original();
+    log.push("l>");
+    return { ...all, word: "mock lid" };
+  });
   vi.doMock("./jar.cjs", async original => {
     log.push("j<");
     const all = await original();

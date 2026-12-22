@@ -33,7 +33,32 @@ const text = `(function (name, host) {
   }
   return lines.join("\\n");
 })`;
-class Compiled { constructor(x) { this.x = x; } get doubled() { return this.x * 2; } set doubled(v) { this.x = v; } method() { return "compiled" + this.x; } }
-const host = { object: { x: 1, method() { return "host"; } }, make: x => new Compiled(x) };
-const realms = [["this", vm.runInThisContext(hidden(text))], ["first", vm.runInContext(hidden(text), vm.createContext({}))], ["second", vm.runInNewContext(hidden(text))]];
+class Compiled {
+  constructor(x) {
+    this.x = x;
+  }
+  get doubled() {
+    return this.x * 2;
+  }
+  set doubled(v) {
+    this.x = v;
+  }
+  method() {
+    return "compiled" + this.x;
+  }
+}
+const host = {
+  object: {
+    x: 1,
+    method() {
+      return "host";
+    },
+  },
+  make: x => new Compiled(x),
+};
+const realms = [
+  ["this", vm.runInThisContext(hidden(text))],
+  ["first", vm.runInContext(hidden(text), vm.createContext({}))],
+  ["second", vm.runInNewContext(hidden(text))],
+];
 for (let turn = 0; turn < 2; turn++) for (const [name, run] of realms) console.log(name + "\n" + run(name, host));

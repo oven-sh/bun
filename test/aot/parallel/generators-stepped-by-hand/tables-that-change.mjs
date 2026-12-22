@@ -45,9 +45,11 @@ const setOf = n => new Set(Array.from({ length: n }, (_, k) => k * 3));
 const grow = n => c => {
   for (let k = 0; k < n; k++) c instanceof Map ? c.set("n" + c.size, k) : c.add("n" + c.size);
 };
-const drop = (...keys) => c => {
-  for (const key of keys) c.delete(key);
-};
+const drop =
+  (...keys) =>
+  c => {
+    for (const key of keys) c.delete(key);
+  };
 const clear = c => c.clear();
 const refill = n => c => {
   c.clear();
@@ -68,7 +70,12 @@ const plans = [
 ];
 for (let turn = 0; turn < 40; turn++) {
   for (const [place, plan] of plans.entries()) {
-    const results = [stepsOfValues(mapOf(8), plan), stepsOfEntries(mapOf(8), plan), stepsOfSet(setOf(8), plan), stepsOfSet(setOf(0), plan)];
+    const results = [
+      stepsOfValues(mapOf(8), plan),
+      stepsOfEntries(mapOf(8), plan),
+      stepsOfSet(setOf(8), plan),
+      stepsOfSet(setOf(0), plan),
+    ];
     if (turn % 39 === 0) console.log(place, results.join(" | "));
   }
 }
@@ -125,7 +132,12 @@ function endedThenGrown(c) {
   return n + ":" + behind.done + ":" + it.next().value + ":" + [...it].length;
 }
 for (let turn = 0; turn < 60; turn++) {
-  const texts = [endedThenGrown(mapOf(5)), endedThenGrown(setOf(5)), endedThenGrown(mapOf(0)), endedThenGrown(setOf(8))];
+  const texts = [
+    endedThenGrown(mapOf(5)),
+    endedThenGrown(setOf(5)),
+    endedThenGrown(mapOf(0)),
+    endedThenGrown(setOf(8)),
+  ];
   if (turn === 59) console.log(texts.join("\n"));
 }
 

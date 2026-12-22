@@ -106,7 +106,10 @@ const takers: { call: string; module?: [string, string]; reads?: string[] }[] = 
   { call: "URL.canParse(V)" },
   { call: "new URLSearchParams(V)", reads: ["a", "extra"] },
   { call: "new Request(V)" },
-  { call: `new Request("http://a.test/", V)`, reads: ["method", "headers", "body", "signal", "redirect", "keepalive", "duplex"] },
+  {
+    call: `new Request("http://a.test/", V)`,
+    reads: ["method", "headers", "body", "signal", "redirect", "keepalive", "duplex"],
+  },
   { call: "new Response(V)" },
   { call: `new Response("", V)`, reads: ["status", "statusText", "headers"] },
   { call: "Response.json(V)", reads: ["extra", "more"] },
@@ -121,7 +124,10 @@ const takers: { call: string; module?: [string, string]; reads?: string[] }[] = 
   { call: `new Event("x", V)`, reads: ["bubbles", "cancelable", "composed"] },
   { call: `new CustomEvent("x", V)`, reads: ["detail", "bubbles", "cancelable"] },
   { call: "new EventTarget().dispatchEvent(V)" },
-  { call: `new EventTarget().addEventListener("x", V, V)`, reads: ["handleEvent", "once", "passive", "capture", "signal"] },
+  {
+    call: `new EventTarget().addEventListener("x", V, V)`,
+    reads: ["handleEvent", "once", "passive", "capture", "signal"],
+  },
   { call: "AbortSignal.timeout(V)" },
   { call: "AbortSignal.any(V)" },
   { call: "AbortSignal.any([V])" },
@@ -206,7 +212,10 @@ const takers: { call: string; module?: [string, string]; reads?: string[] }[] = 
   { call: "Error.prototype.toString.call(V)" },
   { call: "Function.prototype.toString.call(V)" },
   { call: "new Intl.NumberFormat(V)" },
-  { call: `new Intl.NumberFormat("en", V)`, reads: ["style", "currency", "minimumFractionDigits", "notation", "localeMatcher"] },
+  {
+    call: `new Intl.NumberFormat("en", V)`,
+    reads: ["style", "currency", "minimumFractionDigits", "notation", "localeMatcher"],
+  },
   { call: `"a".localeCompare("b", V)` },
   { call: `"a".normalize(V)` },
   { call: `"a".repeat(V)` },
@@ -249,7 +258,10 @@ export function generate(random: Random, typed: boolean): string {
     const asReceiver = random.chance(0.4);
     const taker = random.chance(0.35) ? random.pick(takers.filter(each => each.reads)) : random.pick(takers);
     const [host, method, operands] = random.pick(receivers);
-    const above = asReceiver || random.chance(0.3) ? `${host}.prototype` : random.pick(["Object.prototype", "null", "Array.prototype", "Function.prototype", "Error.prototype"]);
+    const above =
+      asReceiver || random.chance(0.3)
+        ? `${host}.prototype`
+        : random.pick(["Object.prototype", "null", "Array.prototype", "Function.prototype", "Error.prototype"]);
 
     // What describes the value. Each is a member of the value, or of what its `constructor` answers.
     const namer = random.pick([
@@ -267,7 +279,11 @@ export function generate(random: Random, typed: boolean): string {
       [2, "toString", `value() { ${ran("toString")} return "${described}"; }, writable: true, configurable: true`],
       [1, "valueOf", `value() { ${ran("valueOf")} return "${described}"; }, writable: true, configurable: true`],
       [2, "[Symbol.toPrimitive]", `value() { ${ran("toPrimitive")} return "${described}"; }, configurable: true`],
-      [2, `[Symbol.for("nodejs.util.inspect.custom")]`, `value() { ${ran("inspect")} return "${described}"; }, configurable: true`],
+      [
+        2,
+        `[Symbol.for("nodejs.util.inspect.custom")]`,
+        `value() { ${ran("inspect")} return "${described}"; }, configurable: true`,
+      ],
       [1, "toJSON", `value() { ${ran("toJSON")} return "${described}"; }, writable: true, configurable: true`],
       [1, "name", `get() { ${ran("own name")} return "${described}"; }, configurable: true, enumerable: true`],
       [1, "message", `get() { ${ran("message")} return "${described}"; }, configurable: true, enumerable: true`],
@@ -278,8 +294,19 @@ export function generate(random: Random, typed: boolean): string {
     const chosen = new Map<string, string>();
     if (!asReceiver && taker.reads && random.chance(0.8))
       for (const name of random.sample(taker.reads, random.between(1, 3)))
-        chosen.set(/^\d/.test(name) ? `[${name}]` : name, `get() { ${ran(name)} return undefined; }, configurable: true, enumerable: ${random.chance(0.7)}`);
-    for (let count = random.weighted([[5, 1], [3, 2], [1, 3]]); count > 0; count--) {
+        chosen.set(
+          /^\d/.test(name) ? `[${name}]` : name,
+          `get() { ${ran(name)} return undefined; }, configurable: true, enumerable: ${random.chance(0.7)}`,
+        );
+    for (
+      let count = random.weighted([
+        [5, 1],
+        [3, 2],
+        [1, 3],
+      ]);
+      count > 0;
+      count--
+    ) {
       const [, key, descriptor] = random.weighted(members.map(member => [member[0], member] as const));
       chosen.set(key, descriptor);
     }
@@ -309,7 +336,9 @@ export function generate(random: Random, typed: boolean): string {
 
     let call: string;
     if (asReceiver)
-      call = random.chance(0.5) ? `${value}.${method}(${operands})` : `${any(`${host}.prototype`)}.${method}.call(${[value, operands].filter(Boolean).join(", ")})`;
+      call = random.chance(0.5)
+        ? `${value}.${method}(${operands})`
+        : `${any(`${host}.prototype`)}.${method}.call(${[value, operands].filter(Boolean).join(", ")})`;
     else {
       if (taker.module) imports.set(taker.module[0], taker.module[1]);
       call = taker.call.replaceAll(/\bV\b/g, value);

@@ -45,12 +45,27 @@ const odd = {
   closed: Object.preventExtensions(filled(3, 3)),
   withSymbol: Object.assign(filled(3, 4), { [symbol]: 1 }),
   withIndex: Object.assign(filled(3, 5), { 7: "seven", 2: "two" }),
-  withGetter: Object.defineProperty(filled(3, 6), "got", { get() { return this.k0 + 1; }, enumerable: true }),
+  withGetter: Object.defineProperty(filled(3, 6), "got", {
+    get() {
+      return this.k0 + 1;
+    },
+    enumerable: true,
+  }),
   withHidden: Object.defineProperty(filled(3, 7), "hidden", { value: 1, enumerable: false }),
   withReadOnly: Object.defineProperty(filled(3, 8), "fixed", { value: 1, enumerable: true, writable: false }),
-  withDeleted: (() => { const made = filled(6, 9); delete made.k2; delete made.k5; made.k2 = "again"; return made; })(),
+  withDeleted: (() => {
+    const made = filled(6, 9);
+    delete made.k2;
+    delete made.k5;
+    made.k2 = "again";
+    return made;
+  })(),
   withProto: Object.setPrototypeOf(filled(3, 10), { inherited: 1 }),
-  asProto: (() => { const made = filled(3, 11); Object.create(made); return made; })(),
+  asProto: (() => {
+    const made = filled(3, 11);
+    Object.create(made);
+    return made;
+  })(),
   many: filled(100, 12),
 };
 for (const name in odd) {
@@ -58,8 +73,19 @@ for (const name in odd) {
   for (let i = 0; i < 5; i++) made = copy(odd[name]);
   made.k0 = "changed";
   made.fresh = 1;
-  console.log(name, show(made).length, Object.keys(made).join().length, Object.isFrozen(made), Object.isExtensible(made), Object.getOwnPropertySymbols(made).length,
-    Object.getPrototypeOf(made) === Object.prototype, JSON.stringify(Object.getOwnPropertyDescriptor(made, "fixed") ?? Object.getOwnPropertyDescriptor(made, "got") ?? null), odd[name].k0);
+  console.log(
+    name,
+    show(made).length,
+    Object.keys(made).join().length,
+    Object.isFrozen(made),
+    Object.isExtensible(made),
+    Object.getOwnPropertySymbols(made).length,
+    Object.getPrototypeOf(made) === Object.prototype,
+    JSON.stringify(
+      Object.getOwnPropertyDescriptor(made, "fixed") ?? Object.getOwnPropertyDescriptor(made, "got") ?? null,
+    ),
+    odd[name].k0,
+  );
 }
 
 // Copies live on when their sources are gone, and the other way round.

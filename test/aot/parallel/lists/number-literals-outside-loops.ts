@@ -1,5 +1,12 @@
 // Literals that are written to hold numbers, outside loops, with elements that nobody has proven: int32s, doubles, -0, NaN, what is no number after all.
-const show = (v: unknown): string => (Array.isArray(v) ? "[" + v.map(show).join() + "]" : Object.is(v, -0) ? "-0" : typeof v === "string" ? JSON.stringify(v) : String(v));
+const show = (v: unknown): string =>
+  Array.isArray(v)
+    ? "[" + v.map(show).join() + "]"
+    : Object.is(v, -0)
+      ? "-0"
+      : typeof v === "string"
+        ? JSON.stringify(v)
+        : String(v);
 const line = (...all: unknown[]): void => console.log(all.map(show).join(" "));
 interface Pair {
   a: number;
@@ -20,7 +27,9 @@ function four(p: Pair): number[] {
 function five(p: Pair): number[] {
   return [p.a, p.b, p.a, p.b, p.a];
 }
-const pairs: Pair[] = JSON.parse('[{"a":1,"b":2},{"a":1,"b":2.5},{"a":-0,"b":2147483647},{"a":2147483648,"b":-2147483648},{"a":0.1,"b":0.2},{"a":"x","b":1},{"a":null,"b":1.5},{"b":3}]');
+const pairs: Pair[] = JSON.parse(
+  '[{"a":1,"b":2},{"a":1,"b":2.5},{"a":-0,"b":2147483647},{"a":2147483648,"b":-2147483648},{"a":0.1,"b":0.2},{"a":"x","b":1},{"a":null,"b":1.5},{"b":3}]',
+);
 pairs.push({ a: NaN, b: 1 }, { a: 1, b: NaN }, { a: 1e308 * 10, b: 5e-324 });
 const first: Pair = pairs[0]!;
 line(one(first), two(first), three(first), four(first), five(first));

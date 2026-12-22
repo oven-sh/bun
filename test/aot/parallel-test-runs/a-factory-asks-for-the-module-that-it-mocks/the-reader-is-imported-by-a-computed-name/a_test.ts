@@ -5,4 +5,7 @@ mock.module("./tax", async () => {
   const [one, two] = await Promise.all([import("./tax"), import("./tax")]);
   return { ...one, rate: "mock rate", same: one === two };
 });
-test("a", async () => { const reader = await import(name("./reader")); console.log("a", reader.read()); });
+test("a", async () => {
+  const reader = await import(name("./reader"));
+  console.log("a", reader.read());
+});

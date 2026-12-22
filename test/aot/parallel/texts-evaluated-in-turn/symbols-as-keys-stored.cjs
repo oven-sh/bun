@@ -1,8 +1,20 @@
 // Evaluated text stores under symbols: over own values, new ones, inherited ones, accessors, what is read-only, frozen or sealed, on objects of every kind, prototypes and objects that others watch, with collections between.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
 const key = Symbol("key");
-class Compiled { [key] = 1; set [Symbol.for("set")](v) { this.seen = v; } }
-const program = { collect: () => globalThis.Bun?.gc?.(true), key, Compiled, literal: { [key]: 1 }, read: o => [o[key], o[Symbol.toStringTag]], name: o => Object.prototype.toString.call(o) };
+class Compiled {
+  [key] = 1;
+  set [Symbol.for("set")](v) {
+    this.seen = v;
+  }
+}
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  key,
+  Compiled,
+  literal: { [key]: 1 },
+  read: o => [o[key], o[Symbol.toStringTag]],
+  name: o => Object.prototype.toString.call(o),
+};
 const text = `
 const lines = [];
 const show = v => Object.is(v, -0) ? "-0" : Array.isArray(v) ? "[" + v.map(show).join() + "]" : typeof v === "string" ? JSON.stringify(v) : typeof v === "object" && v ? "{}" : typeof v === "function" ? "f" : typeof v === "symbol" ? "s" : String(v);

@@ -2,9 +2,42 @@
 // a store on the object, a definition on it, a store, a definition and an accessor on an object above, another prototype for the object, another object or a Proxy laid above the chain.
 // EACH PLACE IS WARMED ON ITS OWN: every way has a reader of its own for each kind of object, which is one place, asked 400 times before anything changes.
 // The ways run in text that the build has not seen, so nothing is known of what a reader is handed and no reader is copied into its caller.
-class Options { constructor(n) { this.n = n; } }
-const readers = [o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal, o => o.signal];
-console.log(new Function("readers", "Options", `
+class Options {
+  constructor(n) {
+    this.n = n;
+  }
+}
+const readers = [
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+  o => o.signal,
+];
+console.log(
+  new Function(
+    "readers",
+    "Options",
+    `
     const lines = [];
     let next = 0;
     const makers = [
@@ -37,4 +70,6 @@ console.log(new Function("readers", "Options", `
         }
     }
     return lines.join("\\n");
-`)(readers, Options));
+`,
+  )(readers, Options),
+);

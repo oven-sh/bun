@@ -1,6 +1,7 @@
 // The factory runs inside the fetch of tax, behind its turn. What it imports of tax is the module itself.
 import { test, vi } from "bun:test";
-const asked = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+const asked = Promise.withResolvers<void>(),
+  gate = Promise.withResolvers<void>();
 Bun.plugin({
   name: "slow",
   setup(build) {
@@ -14,7 +15,10 @@ Bun.plugin({
   },
 });
 test("a", async () => {
-  vi.doMock("./tax", async () => { console.log("factory runs"); return { ...(await import("./tax")), rate: "mock rate" }; });
+  vi.doMock("./tax", async () => {
+    console.log("factory runs");
+    return { ...(await import("./tax")), rate: "mock rate" };
+  });
   const reader = import("./reader");
   await asked.promise;
   gate.resolve();

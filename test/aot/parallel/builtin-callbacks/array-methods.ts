@@ -24,7 +24,12 @@ console.log(show([{ a: 1 }].map(Object.keys as any)));
 console.log(show(["a", "b"].map(Symbol as any)));
 console.log(show([1, 2].map(BigInt as any)));
 console.log(show([3, 4].map(Array as any)));
-console.log(show(["1"].some(Number)), show(["0"].every(Number)), show(["x", "2"].find(Number)), show(["x", "2"].findIndex(Number)));
+console.log(
+  show(["1"].some(Number)),
+  show(["0"].every(Number)),
+  show(["x", "2"].find(Number)),
+  show(["x", "2"].findIndex(Number)),
+);
 console.log(show(["1", "2"].flatMap(Number as any)));
 console.log(show([4, 9].reduce(Math.max as any)), show([4, 9].reduceRight(Math.min as any, 5)));
 console.log(show(Array.from(["5", "6"], Number)), show(Array.from("78", Number)));

@@ -21,7 +21,15 @@ function hasMiddle(value: Record3): boolean {
   return "middle" in value;
 }
 function state(mark: string, value: Record3): void {
-  console.log(mark + ":", String(firstOf(value)), String(middleOf(value)), String(lastOf(value)), hasMiddle(value), Object.keys(value).join(), JSON.stringify(value));
+  console.log(
+    mark + ":",
+    String(firstOf(value)),
+    String(middleOf(value)),
+    String(lastOf(value)),
+    hasMiddle(value),
+    Object.keys(value).join(),
+    JSON.stringify(value),
+  );
 }
 
 const untouched = new Record3();

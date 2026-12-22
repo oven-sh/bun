@@ -5,7 +5,11 @@ export function look(when) {
   for (const key of Object.keys(reads)) {
     for (let i = 0; i < 30; i++) {
       let got;
-      try { got = reads[key](a); } catch (e) { got = e.name; }
+      try {
+        got = reads[key](a);
+      } catch (e) {
+        got = e.name;
+      }
       if (i === 0 || seen.at(-1) !== key + got) seen.push(key + got);
     }
   }

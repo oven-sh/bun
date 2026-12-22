@@ -48,7 +48,13 @@ const shuttles = {
     delete shuttle.used;
     return shuttle;
   },
-  other: () => Object.setPrototypeOf(threaded(), { get used() { return 100; }, tail: 1 }),
+  other: () =>
+    Object.setPrototypeOf(threaded(), {
+      get used() {
+        return 100;
+      },
+      tail: 1,
+    }),
   alone: () => Object.setPrototypeOf(threaded(), null),
   asked: () => Object.defineProperty(threaded(), "left", { get: () => 9, set: () => {}, configurable: true }),
   record: () => ({ hue: "x", left: 10, used: "2", side: 0.5 }),
@@ -81,7 +87,13 @@ for (const rows of [0, 1]) {
   }
   console.log(swapping.rows, JSON.stringify(swapping.shuttle));
 }
-Object.defineProperty(Shuttle.prototype, "used", { get: () => 7, set(value) { this.seen = value; }, configurable: true });
+Object.defineProperty(Shuttle.prototype, "used", {
+  get: () => 7,
+  set(value) {
+    this.seen = value;
+  },
+  configurable: true,
+});
 const late = new Shuttle();
 late.thread("late", 300);
 const loom = note(new Loom("green", 500), name, late).weave(1);

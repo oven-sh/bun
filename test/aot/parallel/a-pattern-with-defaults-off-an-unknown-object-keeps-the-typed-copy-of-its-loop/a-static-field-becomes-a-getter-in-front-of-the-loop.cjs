@@ -13,6 +13,12 @@ function run(turns) {
 const turns = Number(process.argv[2] || 40);
 console.log(run(turns), run(0));
 let asked = 0;
-Object.defineProperty(Board, "options", { configurable: true, get() { asked++; return { size: 5, wrap: true }; } });
+Object.defineProperty(Board, "options", {
+  configurable: true,
+  get() {
+    asked++;
+    return { size: 5, wrap: true };
+  },
+});
 console.log(run(turns), asked);
 console.log(run(turns), run(0));

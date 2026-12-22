@@ -67,7 +67,9 @@ for (const { path, formatted } of await run(whole)) {
 const shapeOf = (path: string, text: string) =>
   path.split("/")[0] +
   extensionOf(path) +
-  text.replace(/\b(?!(?:as|do|if|in|is|of|for|get|let|new|set|try|var)\b)[A-Za-z_$][\w$]{0,2}\b/g, "x").replace(/\d+/g, "1");
+  text
+    .replace(/\b(?!(?:as|do|if|in|is|of|for|get|let|new|set|try|var)\b)[A-Za-z_$][\w$]{0,2}\b/g, "x")
+    .replace(/\d+/g, "1");
 const corpus = readBundle(corpusPath);
 const shapes = new Set([...corpus].map(([path, text]) => shapeOf(path, text.toString())));
 const before = corpus.size;

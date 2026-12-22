@@ -20,14 +20,21 @@ import { join } from "node:path";
 
 const flags = process.argv.slice(2).filter(word => word.startsWith("--"));
 const [first, second, ...roots] = process.argv.slice(2).filter(word => !word.startsWith("--"));
-if (!first || !second || !roots.length) throw new Error("usage: same-image-by-two-engines.ts <testaot> <testaot> <file.ir | folder> ..");
+if (!first || !second || !roots.length)
+  throw new Error("usage: same-image-by-two-engines.ts <testaot> <testaot> <file.ir | folder> ..");
 const valueOf = (name: string) => flags.find(flag => flag.startsWith(`--${name}=`))?.slice(name.length + 3);
 const jobs = Number(valueOf("jobs") ?? 8);
 const wordsOfSecond = (valueOf("second-takes") ?? "").split(" ").filter(Boolean);
 const printed = valueOf("prints");
 
 const filesUnder = (path: string): string[] =>
-  statSync(path).isDirectory() ? readdirSync(path).sort().flatMap(name => filesUnder(join(path, name))) : path.endsWith(".ir") ? [path] : [];
+  statSync(path).isDirectory()
+    ? readdirSync(path)
+        .sort()
+        .flatMap(name => filesUnder(join(path, name)))
+    : path.endsWith(".ir")
+      ? [path]
+      : [];
 const files = roots.flatMap(filesUnder);
 
 const folder = mkdtempSync(join(tmpdir(), "same-image-"));
@@ -37,7 +44,11 @@ async function compile(engine: string, file: string, image: string, words: strin
     const said = Buffer.from(await new Response(child.stdout).arrayBuffer());
     return (await child.exited) === 0 ? said : null;
   }
-  const child = Bun.spawn([engine, "compile", file, `--output=${image}`, "threads=1", ...words], { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+  const child = Bun.spawn([engine, "compile", file, `--output=${image}`, "threads=1", ...words], {
+    stdout: "ignore",
+    stderr: "ignore",
+    stdin: "ignore",
+  });
   return (await child.exited) === 0 ? readFileSync(image) : null;
 }
 
@@ -64,7 +75,9 @@ await Promise.all(
           const [lines, otherLines] = [one.toString().split("\n"), other.toString().split("\n")];
           let at = 0;
           while (at < lines.length && at < otherLines.length && lines[at] === otherLines[at]) at++;
-          differing.push(`${file}: ${lines.length} | ${otherLines.length} lines, the first that differs is ${at + 1}:\n    ${(lines[at] ?? "").slice(0, 300)}\n    ${(otherLines[at] ?? "").slice(0, 300)}`);
+          differing.push(
+            `${file}: ${lines.length} | ${otherLines.length} lines, the first that differs is ${at + 1}:\n    ${(lines[at] ?? "").slice(0, 300)}\n    ${(otherLines[at] ?? "").slice(0, 300)}`,
+          );
         }
       } else if (withoutStamp(one).equals(withoutStamp(other))) {
         same++;
@@ -78,16 +91,32 @@ await Promise.all(
         for (let at = 16; at < Math.min(one.length, other.length); at++) {
           if (one[at] === other[at]) continue;
           if (first < 0) first = at;
-          bytes[at < 544 ? "head" : at >= codeOffset && at < endOfFunctions ? "functionsAndStubs" : at >= endOfFunctions && at < endOfCode ? "codeBehind" : "rest"]++;
+          bytes[
+            at < 544
+              ? "head"
+              : at >= codeOffset && at < endOfFunctions
+                ? "functionsAndStubs"
+                : at >= endOfFunctions && at < endOfCode
+                  ? "codeBehind"
+                  : "rest"
+          ]++;
         }
-        for (const part of ["head", "functionsAndStubs", "codeBehind", "rest"] as const) if (bytes[part]) programsByPart[part]++;
-        differing.push(`${file}: ${one.length} | ${other.length} bytes, the first difference at ${first}; bytes that differ: head ${bytes.head}, functions and stubs ${bytes.functionsAndStubs} of ${endOfFunctions - codeOffset}, code behind them ${bytes.codeBehind} of ${endOfCode - endOfFunctions}, rest ${bytes.rest}`);
+        for (const part of ["head", "functionsAndStubs", "codeBehind", "rest"] as const)
+          if (bytes[part]) programsByPart[part]++;
+        differing.push(
+          `${file}: ${one.length} | ${other.length} bytes, the first difference at ${first}; bytes that differ: head ${bytes.head}, functions and stubs ${bytes.functionsAndStubs} of ${endOfFunctions - codeOffset}, code behind them ${bytes.codeBehind} of ${endOfCode - endOfFunctions}, rest ${bytes.rest}`,
+        );
       }
     }
   }),
 );
 rmSync(folder, { recursive: true, force: true });
 for (const line of differing) console.log(line);
-console.log(`${files.length} programs: ${same} ${printed ? `prints of ${printed}` : "images"} the same (${stampsDiffer} of them but for the stamp), ${differing.length} differ, ${refusedByBoth} refused by both`);
-if (differing.length && !printed) console.log(`programs that differ in the head ${programsByPart.head}, in functions and stubs ${programsByPart.functionsAndStubs}, in the code behind them ${programsByPart.codeBehind}, in the rest ${programsByPart.rest}`);
+console.log(
+  `${files.length} programs: ${same} ${printed ? `prints of ${printed}` : "images"} the same (${stampsDiffer} of them but for the stamp), ${differing.length} differ, ${refusedByBoth} refused by both`,
+);
+if (differing.length && !printed)
+  console.log(
+    `programs that differ in the head ${programsByPart.head}, in functions and stubs ${programsByPart.functionsAndStubs}, in the code behind them ${programsByPart.codeBehind}, in the rest ${programsByPart.rest}`,
+  );
 process.exit(differing.length ? 1 : 0);

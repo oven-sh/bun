@@ -5,7 +5,9 @@ function make() {
 }
 console.log("before |", make());
 try {
-  Object.defineProperty(globalThis[JSON.parse('"Uint8Array"')], "fromBase64", { value: input => "the replacement got " + input });
+  Object.defineProperty(globalThis[JSON.parse('"Uint8Array"')], "fromBase64", {
+    value: input => "the replacement got " + input,
+  });
   console.log("defined");
 } catch (error) {
   console.log("defined throws", error.name);

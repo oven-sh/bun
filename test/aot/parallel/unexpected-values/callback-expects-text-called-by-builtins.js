@@ -44,7 +44,8 @@ const seen = [];
 function note(text) {
   let line;
   try {
-    line = typeof text + " " + text.length + " " + text.toUpperCase() + " " + (text === "hello") + " " + text.charCodeAt(0);
+    line =
+      typeof text + " " + text.length + " " + text.toUpperCase() + " " + (text === "hello") + " " + text.charCodeAt(0);
   } catch (error) {
     line = typeof text + " threw " + error.constructor.name;
   }
@@ -81,9 +82,15 @@ async function main() {
   flush("forEach over a text");
   new Set(values).forEach(note);
   flush("Set.forEach");
-  new Map([["hello", 5], [lookAlike, "hello"]]).forEach(note);
+  new Map([
+    ["hello", 5],
+    [lookAlike, "hello"],
+  ]).forEach(note);
   flush("Map.forEach passes the value first");
-  new Map([["hello", 5], [lookAlike, "hello"]]).forEach((value, key) => note(key));
+  new Map([
+    ["hello", 5],
+    [lookAlike, "hello"],
+  ]).forEach((value, key) => note(key));
   flush("Map.forEach keys");
   new Uint8Array([104, 105]).forEach(note);
   flush("typed array forEach");
@@ -150,9 +157,13 @@ async function main() {
   await Promise.reject(new RangeError("hello")).catch(error => note(error.message));
   await Promise.resolve("hello").finally(note);
   flush("promise reactions");
-  await Promise.all(["hello", Promise.resolve(5), { then: resolve => resolve(lookAlike) }]).then(results => results.forEach(value => note(value)));
+  await Promise.all(["hello", Promise.resolve(5), { then: resolve => resolve(lookAlike) }]).then(results =>
+    results.forEach(value => note(value)),
+  );
   flush("Promise.all");
-  (await Promise.allSettled([Promise.reject("hello"), 5])).forEach(result => (note(result.status), note(result.reason), note(result.value)));
+  (await Promise.allSettled([Promise.reject("hello"), 5])).forEach(
+    result => (note(result.status), note(result.reason), note(result.value)),
+  );
   flush("Promise.allSettled");
   note("hello");
   flush("honest again");

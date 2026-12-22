@@ -22,7 +22,13 @@ function drain(...queues) {
 globalThis.sumOf = sumOf;
 globalThis.drain = drain;
 for (let turn = 0; turn < 3; turn++) {
-  console.log(globalThis.sumOf(library.makeBuffer("text", "some text"), library.makeBuffer("doubled", [turn, 0.5])), globalThis.sumOf(library.makeBuffer("bytes", new Uint8Array(40).fill(turn)), library.makeBuffer("reversed", [1, "a", 2])));
+  console.log(
+    globalThis.sumOf(library.makeBuffer("text", "some text"), library.makeBuffer("doubled", [turn, 0.5])),
+    globalThis.sumOf(
+      library.makeBuffer("bytes", new Uint8Array(40).fill(turn)),
+      library.makeBuffer("reversed", [1, "a", 2]),
+    ),
+  );
   console.log(globalThis.drain(library.makeQueue(false)), globalThis.drain(library.makeQueue(true)));
 }
 let left = 4;
@@ -31,13 +37,27 @@ console.log(globalThis.sumOf(named(["left", () => left--], ["takeNumber", () => 
 console.log(globalThis.drain(named(["isDrained", () => left++ > 2], ["drainOne", () => "x"])));
 console.log(globalThis.sumOf(library.makeBuffer("buffer", "")));
 const own = library.makeBuffer("text", "text");
-own["take" + "Number"] = function () { this.position += 2; return "own"; };
+own["take" + "Number"] = function () {
+  this.position += 2;
+  return "own";
+};
 console.log(globalThis.sumOf(own));
-Object.getPrototypeOf(own)["take" + "Number"] = function () { this.position = this.data.length; return -1; };
+Object.getPrototypeOf(own)["take" + "Number"] = function () {
+  this.position = this.data.length;
+  return -1;
+};
 console.log(globalThis.sumOf(library.makeBuffer("text", "text")));
 const countdown = library.makeQueue(true);
 Object.setPrototypeOf(countdown, Object.getPrototypeOf(library.makeQueue(false)));
 countdown.items = ["a", "b"];
 console.log(globalThis.drain(countdown));
-try { globalThis.sumOf(null); } catch (error) { console.log(error.name); }
-try { globalThis.drain(named(["isDrained", () => false])); } catch (error) { console.log(error.name); }
+try {
+  globalThis.sumOf(null);
+} catch (error) {
+  console.log(error.name);
+}
+try {
+  globalThis.drain(named(["isDrained", () => false]));
+} catch (error) {
+  console.log(error.name);
+}

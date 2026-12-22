@@ -89,7 +89,17 @@ interface Handed {
 }
 
 const toAnObject = (fields: string[]) => [
-  ...fields.flatMap(field => [`o.${field} = "text";`, `o.${field} = undefined;`, `o.${field} = { valueOf() { return 7; } };`, `o.${field} = 0.5;`, `o.${field} = -0;`, `o.${field} = 2 ** 40;`, `o.${field} = null;`, `o.${field} = 9n;`, `delete o.${field};`]),
+  ...fields.flatMap(field => [
+    `o.${field} = "text";`,
+    `o.${field} = undefined;`,
+    `o.${field} = { valueOf() { return 7; } };`,
+    `o.${field} = 0.5;`,
+    `o.${field} = -0;`,
+    `o.${field} = 2 ** 40;`,
+    `o.${field} = null;`,
+    `o.${field} = 9n;`,
+    `delete o.${field};`,
+  ]),
   ...fields.flatMap(field => [
     `let reads = 0; Object.defineProperty(o, "${field}", { get() { return ++reads; }, set(value) { reads = 100; }, configurable: true, enumerable: true });`,
     `Object.defineProperty(o, "${field}", { value: 41, writable: false });`,
@@ -112,9 +122,39 @@ const handed: Handed[] = [
     name: "thing",
     type: "Thing",
     make: "new Thing(3)",
-    turns: ["o.count + o.ratio", "o.total()", "o.bump()", "o.link.n + o.count", "o.label.length + (o.late ?? 1)", "o.double", "(o.on ? 1 : 2) + o.count"],
-    looks: ["o.count", "typeof o.count", "o.ratio", "o.label", "o.on", "o.link", "o.late", "o.total()", "o.double", "Object.keys(o)", "o instanceof Thing", "Object.isFrozen(o)", "JSON.stringify(o)"],
-    stores: ["o.count = 5", "o.ratio = 1.5", `o.label = "again"`, "o.late = 8", "o.link = { next: o.link, n: 2 }", "o.count++", "o.on = !o.on"],
+    turns: [
+      "o.count + o.ratio",
+      "o.total()",
+      "o.bump()",
+      "o.link.n + o.count",
+      "o.label.length + (o.late ?? 1)",
+      "o.double",
+      "(o.on ? 1 : 2) + o.count",
+    ],
+    looks: [
+      "o.count",
+      "typeof o.count",
+      "o.ratio",
+      "o.label",
+      "o.on",
+      "o.link",
+      "o.late",
+      "o.total()",
+      "o.double",
+      "Object.keys(o)",
+      "o instanceof Thing",
+      "Object.isFrozen(o)",
+      "JSON.stringify(o)",
+    ],
+    stores: [
+      "o.count = 5",
+      "o.ratio = 1.5",
+      `o.label = "again"`,
+      "o.late = 8",
+      "o.link = { next: o.link, n: 2 }",
+      "o.count++",
+      "o.on = !o.on",
+    ],
     changes: [
       ...toAnObject(["count", "ratio", "label", "on", "link", "late"]),
       `o.link.n = "deep";`,
@@ -132,8 +172,18 @@ const handed: Handed[] = [
     name: "pair",
     type: "Pair",
     make: "{ x: 1, y: 2 }",
-    turns: ["o.x + o.y", "o.x * o.y + i", "(o.tag ?? \"\").length + o.x", "(o.x += 1)", "o.y - o.x"],
-    looks: ["o.x", "o.y", "o.tag", "typeof o.x", "Object.keys(o)", `"x" in o`, "JSON.stringify(o)", "({ ...o })", "Object.isSealed(o)"],
+    turns: ["o.x + o.y", "o.x * o.y + i", '(o.tag ?? "").length + o.x', "(o.x += 1)", "o.y - o.x"],
+    looks: [
+      "o.x",
+      "o.y",
+      "o.tag",
+      "typeof o.x",
+      "Object.keys(o)",
+      `"x" in o`,
+      "JSON.stringify(o)",
+      "({ ...o })",
+      "Object.isSealed(o)",
+    ],
     stores: ["o.x = 4", "o.y = 0.5", `o.tag = "set"`, "o.x++", "delete o.tag"],
     changes: toAnObject(["x", "y", "tag"]),
   },
@@ -141,8 +191,29 @@ const handed: Handed[] = [
     name: "wholes",
     type: "number[]",
     make: "[1, 2, 3, 4, 5, 6, 7, 8]",
-    turns: ["o[i % o.length] + 1", "o.length", "o[0] + o[o.length - 1]", "o.reduce((sum, each) => sum + each, 0)", "o.map(each => each * 2)[1]", "o.indexOf(3)", "(o[1] = i)", "o.push(i)"],
-    looks: ["o", "o.length", "typeof o[2]", "o.map(each => each + 1)", "o.filter(each => each > 2).length", "o.join()", "2 in o", "o.includes(NaN)", "[...o].length", "o.slice(1, 3)", "Object.isFrozen(o)"],
+    turns: [
+      "o[i % o.length] + 1",
+      "o.length",
+      "o[0] + o[o.length - 1]",
+      "o.reduce((sum, each) => sum + each, 0)",
+      "o.map(each => each * 2)[1]",
+      "o.indexOf(3)",
+      "(o[1] = i)",
+      "o.push(i)",
+    ],
+    looks: [
+      "o",
+      "o.length",
+      "typeof o[2]",
+      "o.map(each => each + 1)",
+      "o.filter(each => each > 2).length",
+      "o.join()",
+      "2 in o",
+      "o.includes(NaN)",
+      "[...o].length",
+      "o.slice(1, 3)",
+      "Object.isFrozen(o)",
+    ],
     stores: ["o[0] = 9", "o[2] = 0.5", "o.push(1)", "o.length = 3", "o.pop()", "o[o.length] = 4"],
     changes: [
       `o[2] = 0.5;`,
@@ -182,17 +253,49 @@ const handed: Handed[] = [
     name: "fractions",
     type: "number[]",
     make: "[0.5, 1.5, 2.5, 3.5]",
-    turns: ["o[i % o.length] * 2", "o[0] + o[1]", "o.reduce((sum, each) => sum + each, 0)", "(o[1] = i / 2)", "Math.floor(o[2])"],
+    turns: [
+      "o[i % o.length] * 2",
+      "o[0] + o[1]",
+      "o.reduce((sum, each) => sum + each, 0)",
+      "(o[1] = i / 2)",
+      "Math.floor(o[2])",
+    ],
     looks: ["o", "typeof o[1]", "o.map(each => each * 2)", "o.indexOf(2.5)", "o.includes(NaN)", "1 in o", "o.join()"],
     stores: ["o[0] = 1", "o[1] = 0.25", "o.push(2)", "o.length = 2"],
-    changes: [`o[1] = "text";`, `o[1] = undefined;`, `o[1] = NaN;`, `delete o[1];`, `o[1] = {};`, `o.length = 0;`, `o[900] = 0.5;`, `o.push(null);`, `o.fill(1);`, `o.sort();`, `Object.freeze(o);`, `o.splice(0, 2, 7);`, `Object.defineProperty(o, 0, { get() { return 0.125; } });`],
+    changes: [
+      `o[1] = "text";`,
+      `o[1] = undefined;`,
+      `o[1] = NaN;`,
+      `delete o[1];`,
+      `o[1] = {};`,
+      `o.length = 0;`,
+      `o[900] = 0.5;`,
+      `o.push(null);`,
+      `o.fill(1);`,
+      `o.sort();`,
+      `Object.freeze(o);`,
+      `o.splice(0, 2, 7);`,
+      `Object.defineProperty(o, 0, { get() { return 0.125; } });`,
+    ],
   },
   {
     name: "pairs",
     type: "Pair[]",
     make: "[{ x: 1, y: 2 }, { x: 3, y: 4 }, { x: 5, y: 6 }]",
-    turns: ["o[i % o.length].x", "o.reduce((sum, each) => sum + each.x + each.y, 0)", "o[0].x + o[o.length - 1].y", "(o[1].x += 1)", "o.map(each => each.y)[0]"],
-    looks: ["o", "o.map(each => each.x)", "o.filter(each => each.y > 2).length", "o.find(each => each.x === 3)", "JSON.stringify(o)"],
+    turns: [
+      "o[i % o.length].x",
+      "o.reduce((sum, each) => sum + each.x + each.y, 0)",
+      "o[0].x + o[o.length - 1].y",
+      "(o[1].x += 1)",
+      "o.map(each => each.y)[0]",
+    ],
+    looks: [
+      "o",
+      "o.map(each => each.x)",
+      "o.filter(each => each.y > 2).length",
+      "o.find(each => each.x === 3)",
+      "JSON.stringify(o)",
+    ],
     stores: ["o[0].x = 7", "o[1] = { x: 0, y: 0 }", "o.push({ x: 9, y: 9 })", `o[0].tag = "t"`],
     changes: [
       `o[1] = { y: 40, x: 30 };`,
@@ -214,19 +317,49 @@ const handed: Handed[] = [
     name: "table",
     type: "Map<number, number>",
     make: "new Map([[1, 10], [2, 20], [3, 30]])",
-    turns: ["o.get(1 + (i % 3)) ?? -1", "o.size", "[...o.values()].reduce((sum, each) => sum + each, 0)", "(o.set(i % 5, i), o.size)"],
+    turns: [
+      "o.get(1 + (i % 3)) ?? -1",
+      "o.size",
+      "[...o.values()].reduce((sum, each) => sum + each, 0)",
+      "(o.set(i % 5, i), o.size)",
+    ],
     looks: ["o.size", "[...o]", "o.get(2)", "typeof o.get(1)", "o.has(3)"],
     stores: ["o.set(1, 1)", "o.delete(2)", "o.set(9, 0.5)"],
-    changes: [`o.clear();`, `o.set(1, "text");`, `o.set("1", 5);`, `o.delete(2);`, `o.set(2, undefined);`, `o.get = () => 55;`, `for (const key of o.keys()) if (key < 50) o.set(key + 100, key);`, `Object.setPrototypeOf(o, { __proto__: Map.prototype, get size() { return 1000; } });`, `Object.freeze(o); o.set(8, 8);`],
+    changes: [
+      `o.clear();`,
+      `o.set(1, "text");`,
+      `o.set("1", 5);`,
+      `o.delete(2);`,
+      `o.set(2, undefined);`,
+      `o.get = () => 55;`,
+      `for (const key of o.keys()) if (key < 50) o.set(key + 100, key);`,
+      `Object.setPrototypeOf(o, { __proto__: Map.prototype, get size() { return 1000; } });`,
+      `Object.freeze(o); o.set(8, 8);`,
+    ],
   },
   {
     name: "bytes",
     type: "Uint8Array",
     make: "new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])",
-    turns: ["o[i % 8] ?? -1", "o.length", "o.byteLength + (o[0] ?? 0)", "(o[1] = i)", "o.reduce((sum, each) => sum + each, 0)"],
+    turns: [
+      "o[i % 8] ?? -1",
+      "o.length",
+      "o.byteLength + (o[0] ?? 0)",
+      "(o[1] = i)",
+      "o.reduce((sum, each) => sum + each, 0)",
+    ],
     looks: ["o.length", "o[0]", "o[7]", "o.byteOffset", "[...o]", "o.subarray(2).length"],
     stores: ["o[0] = 300", "o[9] = 1", "o.fill(2)", "o.set([1, 2], 1)"],
-    changes: [`o.buffer.transfer();`, `structuredClone(o.buffer, { transfer: [o.buffer] });`, `o.fill(255);`, `o[0] = 1.9;`, `o.extra = 1;`, `Object.setPrototypeOf(o, { __proto__: Uint8Array.prototype, get length() { return 2; } });`, `o.sort().reverse();`, `new Uint32Array(o.buffer)[0] = 0xffffffff;`],
+    changes: [
+      `o.buffer.transfer();`,
+      `structuredClone(o.buffer, { transfer: [o.buffer] });`,
+      `o.fill(255);`,
+      `o[0] = 1.9;`,
+      `o.extra = 1;`,
+      `Object.setPrototypeOf(o, { __proto__: Uint8Array.prototype, get length() { return 2; } });`,
+      `o.sort().reverse();`,
+      `new Uint32Array(o.buffer)[0] = 0xffffffff;`,
+    ],
   },
   {
     name: "closure",
@@ -235,12 +368,41 @@ const handed: Handed[] = [
     turns: ["o(1)", "o(i)", "o(i & 3) + o(0)"],
     looks: ["o(0)", "typeof o(1)", "o.length", "o.name", "Object.keys(o)"],
     stores: ["o(2)", "o(0.5)"],
-    changes: [`o("text");`, `o();`, `o(0.5);`, `o({ valueOf() { return 2; } });`, `o.call(null, 1, 2, 3);`, `new o(1);`, `o(o);`, `o.extra = 1;`, `Object.defineProperty(o, "name", { value: "renamed" });`, `o(2 ** 53);`, `o(-0);`, `o(1n);`, `o(null);`, `[1, 2, 3].forEach(o);`],
+    changes: [
+      `o("text");`,
+      `o();`,
+      `o(0.5);`,
+      `o({ valueOf() { return 2; } });`,
+      `o.call(null, 1, 2, 3);`,
+      `new o(1);`,
+      `o(o);`,
+      `o.extra = 1;`,
+      `Object.defineProperty(o, "name", { value: "renamed" });`,
+      `o(2 ** 53);`,
+      `o(-0);`,
+      `o(1n);`,
+      `o(null);`,
+      `[1, 2, 3].forEach(o);`,
+    ],
   },
 ];
 
 // What comes back where the program declares a number.
-const answers = [`return 1;`, `return 0.5;`, `return "text";`, `return undefined;`, `return null;`, `return { valueOf() { return 6; } };`, `return -0;`, `return NaN;`, `return 2 ** 31;`, `return 3n;`, `return o;`, `return [1];`, `return i & 1 ? 1 : "odd one out";`];
+const answers = [
+  `return 1;`,
+  `return 0.5;`,
+  `return "text";`,
+  `return undefined;`,
+  `return null;`,
+  `return { valueOf() { return 6; } };`,
+  `return -0;`,
+  `return NaN;`,
+  `return 2 ** 31;`,
+  `return 3n;`,
+  `return o;`,
+  `return [1];`,
+  `return i & 1 ? 1 : "odd one out";`,
+];
 
 const extensions = ["js", "mjs", "cjs", "ts"] as const;
 
@@ -250,7 +412,13 @@ function scene(random: Random, index: number): string {
   const isCommon = extension === "cjs";
   const changes = random.sample(thing.changes, random.between(1, 3));
   const answer = random.chance(0.4) ? random.pick(answers) : `return 1;`;
-  const typed = (names: string) => (extension === "ts" ? names.split(", ").map(name => `${name}: any`).join(", ") : names);
+  const typed = (names: string) =>
+    extension === "ts"
+      ? names
+          .split(", ")
+          .map(name => `${name}: any`)
+          .join(", ")
+      : names;
   const through = random.weighted([[5, "argument"], [2, "holder"], [1, "global"], [2, "emitter"]] as const); // prettier-ignore
   const functions = changes.map((body, at) => `function change${at}(${typed("o, i")}) {\n  ${body}\n}`);
   const inner = `${changes.map((_, at) => `  if (i === at + ${at * 3}) change${at}(o, i);`).join("\n")}\n  ${answer}`;
@@ -269,17 +437,30 @@ function scene(random: Random, index: number): string {
   const text = `${functions.join("\n")}\n${body}\n${below}\n${isCommon ? "module.exports = { visit, below };" : "export { visit, below };"}\n`;
   const path = `path${index}`;
   const load = isCommon
-    ? random.pick([`require(${path})`, `createRequire(import.meta.url)(${path})`, `import.meta.require(${path})`, `(await import(${path})).default`])
-    : random.pick([`await import(${path})`, `await import(pathToFileURL(${path}).href)`, `require(${path})`, `createRequire(join(folder, "x.js"))(${path})`, `import.meta.require(${path})`]);
+    ? random.pick([
+        `require(${path})`,
+        `createRequire(import.meta.url)(${path})`,
+        `import.meta.require(${path})`,
+        `(await import(${path})).default`,
+      ])
+    : random.pick([
+        `await import(${path})`,
+        `await import(pathToFileURL(${path}).href)`,
+        `require(${path})`,
+        `createRequire(join(folder, "x.js"))(${path})`,
+        `import.meta.require(${path})`,
+      ]);
   const declared = random.weighted([[2, "any"], [3, `{ visit(o: ${through === "holder" ? `{ held: ${thing.type} }` : through === "emitter" ? "EventEmitter" : through === "global" ? "null" : thing.type}, i: number, at: number): number; below(Base: typeof Thing): Thing }`]] as const); // prettier-ignore
-  const given = through === "holder" ? "{ held: o }" : through === "global" ? "null" : through === "emitter" ? "emitter" : "o";
+  const given =
+    through === "holder" ? "{ held: o }" : through === "global" ? "null" : through === "emitter" ? "emitter" : "o";
   const turns = random.pick([30, 200, 2000]);
   const at = random.between(0, turns - 8);
   const late = random.chance(0.3);
   const turn = random.sample(thing.turns, random.between(1, 2));
   const looks = random.sample(thing.looks, random.between(3, 6));
   const stores = random.sample(thing.stores, random.between(1, 3));
-  const printed = (label: string) => looks.map(look => `  attempt(${JSON.stringify(`${index} ${label} ${look}`)}, () => ${look});`).join("\n");
+  const printed = (label: string) =>
+    looks.map(look => `  attempt(${JSON.stringify(`${index} ${label} ${look}`)}, () => ${look});`).join("\n");
   return `const ${path} = laid(${JSON.stringify(`file${index}.${extension}`)}, ${JSON.stringify(text)});
 ${late ? `let file${index}: ${declared} | undefined;` : `const file${index}: ${declared} = ${load};`}
 ${late ? "async " : ""}function read${index}(o: ${thing.type}): ${late ? "Promise<string>" : "string"} {
@@ -366,12 +547,35 @@ function theOtherWay(random: Random, index: number): string {
   const isCommon = random.chance(0.3);
   const names = "Base, record, steps, later, each, soon, fails";
   const text =
-    made.replace("ODD", random.pick([`{ b: i, a: i }`, `{ a: "odd", b: i }`, `{ a: i }`, `{ a: i, b: i, c: i }`, `Object.create({ a: i, b: 1 })`, `{ get a() { return i; }, b: 0.5 }`, `[i, i]`, `null`])).replace("STEP", random.pick([`i / 2`, `"step"`, `undefined`, `-0`, `2 ** 31`, `{ valueOf() { return 1; } }`])) +
+    made
+      .replace(
+        "ODD",
+        random.pick([
+          `{ b: i, a: i }`,
+          `{ a: "odd", b: i }`,
+          `{ a: i }`,
+          `{ a: i, b: i, c: i }`,
+          `Object.create({ a: i, b: 1 })`,
+          `{ get a() { return i; }, b: 0.5 }`,
+          `[i, i]`,
+          `null`,
+        ]),
+      )
+      .replace("STEP", random.pick([`i / 2`, `"step"`, `undefined`, `-0`, `2 ** 31`, `{ valueOf() { return 1; } }`])) +
     (isCommon ? `module.exports = { ${names} };\n` : `export { ${names} };\n`);
   const path = `path${index}`;
-  const load = isCommon ? random.pick([`require(${path})`, `createRequire(import.meta.url)(${path})`]) : random.pick([`await import(${path})`, `require(${path})`, `await import(pathToFileURL(${path}).href)`]);
+  const load = isCommon
+    ? random.pick([`require(${path})`, `createRequire(import.meta.url)(${path})`])
+    : random.pick([`await import(${path})`, `require(${path})`, `await import(pathToFileURL(${path}).href)`]);
   const turns = random.pick([50, 700]);
-  const inTheCallback = random.pick(["", "if (i === 1) all.push(0.5);", "if (i === 1) all.length = 2;", "if (i === 0) all[2] = each / 2;", `if (i === 2) throw new RangeError("of the program");`, "if (i === 1) all.reverse();"]);
+  const inTheCallback = random.pick([
+    "",
+    "if (i === 1) all.push(0.5);",
+    "if (i === 1) all.length = 2;",
+    "if (i === 0) all[2] = each / 2;",
+    `if (i === 2) throw new RangeError("of the program");`,
+    "if (i === 1) all.reverse();",
+  ]);
   return `interface Made${index} {
   Base: { new (n: number): { n: number; kind: string; size(): number; readonly twice: number }; make(n: number): { n: number; size(): number } };
   record(i: number): { a: number; b: number };
@@ -450,5 +654,12 @@ for (let kind = 0; kind < 5; kind++) {
 }
 
 export function generate(random: Random): string {
-  return [prelude, ...Array.from({ length: random.between(1, 3) }, (_, index) => (random.chance(0.3) ? theOtherWay(random, index) : scene(random, index)))].join("\n") + "\n";
+  return (
+    [
+      prelude,
+      ...Array.from({ length: random.between(1, 3) }, (_, index) =>
+        random.chance(0.3) ? theOtherWay(random, index) : scene(random, index),
+      ),
+    ].join("\n") + "\n"
+  );
 }

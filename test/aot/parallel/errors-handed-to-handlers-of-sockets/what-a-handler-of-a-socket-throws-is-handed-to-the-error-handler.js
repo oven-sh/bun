@@ -7,7 +7,16 @@ class Refusal {
     return "refused: " + this.why;
   }
 }
-const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open(socket) { socket.end(); }, data() {} } });
+const listener = Bun.listen({
+  hostname: "127.0.0.1",
+  port: 0,
+  socket: {
+    open(socket) {
+      socket.end();
+    },
+    data() {},
+  },
+});
 Bun.connect({
   hostname: "127.0.0.1",
   port: listener.port,

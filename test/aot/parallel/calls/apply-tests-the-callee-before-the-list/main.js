@@ -20,4 +20,12 @@ for (const receiver of [undefined, null, 1, "text", {}, []]) {
     console.log(error.constructor.name, "reads:", reads.join());
   }
 }
-console.log(Function.prototype.apply.call(unknown(value => value), undefined, unknown(list)), "reads:", reads.join());
+console.log(
+  Function.prototype.apply.call(
+    unknown(value => value),
+    undefined,
+    unknown(list),
+  ),
+  "reads:",
+  reads.join(),
+);

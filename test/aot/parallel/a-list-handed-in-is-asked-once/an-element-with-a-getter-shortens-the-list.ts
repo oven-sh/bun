@@ -8,5 +8,11 @@ function gather(parts: readonly number[]): string {
 (globalThis as any).gatherOfThisTest = gather;
 const byName: (parts: unknown) => string = new Function("x", "return x")((globalThis as any).gatherOfThisTest);
 const trapped = [0, 8];
-Object.defineProperty(trapped, 0, { get() { trapped.length = 1; return 7; }, configurable: true });
+Object.defineProperty(trapped, 0, {
+  get() {
+    trapped.length = 1;
+    return 7;
+  },
+  configurable: true,
+});
 console.log(byName(trapped), byName(trapped), byName([1, 2]), byName([]));

@@ -6,11 +6,22 @@ const original = Module._extensions[".js"];
 let last;
 Module._extensions[".js"] = function (module, filename) {
   last = filename.endsWith("late.js") ? new Module(filename) : module;
-  try { original(last, filename); } catch (error) { console.log("caught", error.message); original(last, filename); }
+  try {
+    original(last, filename);
+  } catch (error) {
+    console.log("caught", error.message);
+    original(last, filename);
+  }
   if (last !== module) module.exports = last.exports;
 };
-const made = (word) => "./" + JSON.parse(process.env.NO_SUCH_VARIABLE_HERE ?? JSON.stringify(word)) + ".js";
-const ask = (how, load) => { try { console.log(how, JSON.stringify(load())); } catch (error) { console.log(how, "threw", error.name); } };
+const made = word => "./" + JSON.parse(process.env.NO_SUCH_VARIABLE_HERE ?? JSON.stringify(word)) + ".js";
+const ask = (how, load) => {
+  try {
+    console.log(how, JSON.stringify(load()));
+  } catch (error) {
+    console.log(how, "threw", error.name);
+  }
+};
 ask("made", () => require(made("subject")));
 ask("written", () => require("./subject.js"));
 ask("made again", () => require(made("subject")));

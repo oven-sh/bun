@@ -9,17 +9,22 @@ function nameOf(value) {
 }
 function chainOf(value) {
   const names = [];
-  for (let at = value, steps = 0; at !== null && steps < 12; at = Object.getPrototypeOf(at), steps++) names.push(nameOf(at));
+  for (let at = value, steps = 0; at !== null && steps < 12; at = Object.getPrototypeOf(at), steps++)
+    names.push(nameOf(at));
   return names.join(" > ");
 }
 const net = require("node:net");
 const Real = net.Socket;
 function heirOf(Base, label) {
-  function Made(options) { Base.call(this, options); }
+  function Made(options) {
+    Base.call(this, options);
+  }
   Object.defineProperty(Made, "name", { value: label });
   Object.setPrototypeOf(Made.prototype, Base.prototype);
   Object.setPrototypeOf(Made, Base);
-  Made.prototype.label = function () { return label; };
+  Made.prototype.label = function () {
+    return label;
+  };
   return Made;
 }
 const corner = "an-accessor-that-answers-otherwise";
@@ -28,12 +33,20 @@ let reads = 0;
 if (corner === "stored-behind-the-load") net.Socket = heirOf(Real, "Late");
 if (corner === "an-accessor-that-answers-otherwise") {
   const answers = [heirOf(Real, "First"), heirOf(Real, "Second"), heirOf(Real, "Third")];
-  Object.defineProperty(net, "Socket", { configurable: true, get() { return answers[Math.min(reads++, 2)]; } });
+  Object.defineProperty(net, "Socket", {
+    configurable: true,
+    get() {
+      return answers[Math.min(reads++, 2)];
+    },
+  });
 }
 if (corner === "a-number") net.Socket = 5;
 if (corner === "an-arrow") net.Socket = () => {};
 if (corner === "null") net.Socket = null;
-process.on("uncaughtException", error => { say("uncaught", error && error.name, String(error && error.message).slice(0, 70)); process.exit(0); });
+process.on("uncaughtException", error => {
+  say("uncaught", error && error.name, String(error && error.message).slice(0, 70));
+  process.exit(0);
+});
 const server = http.createServer((request, response) => {
   const socket = request.socket;
   say("the socket:", chainOf(socket));
@@ -43,9 +56,19 @@ const server = http.createServer((request, response) => {
 try {
   server.listen(0, () => {
     say("listening");
-    http.get({ port: server.address().port, agent: false, createConnection: options => new Real().connect(options) }, answer => {
-      answer.resume();
-      answer.on("end", () => server.close(() => say("closed; some read of the accessor", String(reads > 0))));
-    }).on("error", error => { say("the request fails", error && error.code); server.close(); });
+    http
+      .get(
+        { port: server.address().port, agent: false, createConnection: options => new Real().connect(options) },
+        answer => {
+          answer.resume();
+          answer.on("end", () => server.close(() => say("closed; some read of the accessor", String(reads > 0))));
+        },
+      )
+      .on("error", error => {
+        say("the request fails", error && error.code);
+        server.close();
+      });
   });
-} catch (error) { say("listen throws", error && error.name, String(error && error.message).slice(0, 70)); }
+} catch (error) {
+  say("listen throws", error && error.name, String(error && error.message).slice(0, 70));
+}

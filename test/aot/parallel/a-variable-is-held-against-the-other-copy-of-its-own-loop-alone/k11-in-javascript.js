@@ -1,4 +1,4 @@
-const n = (value) => Number(process.argv[8] ?? value);
+const n = value => Number(process.argv[8] ?? value);
 let ticks = 0;
 let latest = 0;
 function run(rows, cols, mark) {

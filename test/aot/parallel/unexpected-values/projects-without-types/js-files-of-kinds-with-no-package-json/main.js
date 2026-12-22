@@ -3,9 +3,12 @@ import commonjs from "./commonjs-lists.js";
 import * as es from "./es-lists.js";
 import shown from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 const { attempt } = shown;
 attempt("modes", () => [es.mode, commonjs.mode, both.mode]);

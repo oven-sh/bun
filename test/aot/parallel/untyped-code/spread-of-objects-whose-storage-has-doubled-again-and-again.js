@@ -20,7 +20,8 @@ const mix = text => {
 
 // On both sides of each doubling: the cell of an ordinary object holds six names, that of a second object two, and the storage outside holds 4, 8, 16, 32, 64 and 128.
 const sources = [];
-for (const count of [17, 18, 19, 22, 23, 33, 34, 35, 38, 39, 65, 66, 67, 70, 71, 100, 120]) sources.push(filled(count, count * 100), grown(count, count + 1));
+for (const count of [17, 18, 19, 22, 23, 33, 34, 35, 38, 39, 65, 66, 67, 70, 71, 100, 120])
+  sources.push(filled(count, count * 100), grown(count, count + 1));
 for (let round = 0; round < 40; round++) {
   for (const source of sources) {
     const once = copy(source);

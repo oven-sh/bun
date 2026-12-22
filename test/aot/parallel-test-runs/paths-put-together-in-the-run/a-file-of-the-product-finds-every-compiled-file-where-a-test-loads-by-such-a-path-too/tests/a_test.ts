@@ -6,7 +6,10 @@ import { byRequire } from "../product/requires.cjs";
 
 // A file of the tests loads under such a path too. Where only files of the product do, they find what the build found, as in the executable:
 // ../../../a-load-written-in-the-product-finds-in-a-test-run-what-it-finds-in-the-executable.test.ts.
-const byRequireOfTest = (parts: string[]) => Object.keys(require(parts.join("/"))).sort().join();
+const byRequireOfTest = (parts: string[]) =>
+  Object.keys(require(parts.join("/")))
+    .sort()
+    .join();
 
 test("a file of the product loads under paths that are put together in the run", async () => {
   console.log("the test itself:", byRequireOfTest(JSON.parse('["..", "product", "shelf", "old.cjs"]')));

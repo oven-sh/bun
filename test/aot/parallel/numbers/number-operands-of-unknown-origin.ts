@@ -55,11 +55,41 @@ class Body {
     return -this.vx;
   }
 }
-const fields: any[] = [1.5, -0, NaN, 3, "2", undefined, null, 7n, () => log("field", 2.5), () => log("field", "throws")];
-const amounts: any[] = [0.5, 2, NaN, "3", undefined, true, 5n, () => log("amount", 4), () => log("amount", "throws"), Symbol("s")];
+const fields: any[] = [
+  1.5,
+  -0,
+  NaN,
+  3,
+  "2",
+  undefined,
+  null,
+  7n,
+  () => log("field", 2.5),
+  () => log("field", "throws"),
+];
+const amounts: any[] = [
+  0.5,
+  2,
+  NaN,
+  "3",
+  undefined,
+  true,
+  5n,
+  () => log("amount", 4),
+  () => log("amount", "throws"),
+  Symbol("s"),
+];
 const born = (v: any) => (typeof v === "function" ? v() : v);
 const shown = (v: any): string =>
-  typeof v === "symbol" ? "symbol" : typeof v === "object" && v !== null ? "o" : typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : typeof v + v;
+  typeof v === "symbol"
+    ? "symbol"
+    : typeof v === "object" && v !== null
+      ? "o"
+      : typeof v === "bigint"
+        ? v + "n"
+        : Object.is(v, -0)
+          ? "-0"
+          : typeof v + v;
 for (const name of ["move", "put", "swap", "half", "choose"] as const)
   for (const key of ["x", "y", "vx", "vy"])
     for (const field of fields)

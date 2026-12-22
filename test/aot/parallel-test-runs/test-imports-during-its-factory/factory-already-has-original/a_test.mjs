@@ -18,5 +18,7 @@ test("the file that wrote the factory asks while it runs", async () => {
   const second = await import("./clay.mjs");
   console.log("SAID while the factory waits: " + second.name);
   open();
-  console.log("SAID " + (await first).name + ", " + second.name + ", one object made: " + ((await first).made === second.made));
+  console.log(
+    "SAID " + (await first).name + ", " + second.name + ", one object made: " + ((await first).made === second.made),
+  );
 }, 3000);

@@ -48,7 +48,11 @@ process.on("exit", () => attempt(() => fs.unlinkSync(file)));
 
 type Kind = "record" | "numbers" | "objects" | "map" | "bytes";
 const made: [Kind, string, string][] = [
-  ["record", `{ a: seed, b: "b", c: { d: seed } as { d: number } | null }`, `N.a + "," + N.b + "," + attempt(() => N.c!.d) + "," + Object.keys(N).join("+")`],
+  [
+    "record",
+    `{ a: seed, b: "b", c: { d: seed } as { d: number } | null }`,
+    `N.a + "," + N.b + "," + attempt(() => N.c!.d) + "," + Object.keys(N).join("+")`,
+  ],
   ["record", `new Point(seed)`, `N.a + "," + N.b + "," + attempt(() => N.c!.d) + "," + Object.keys(N).join("+")`],
   ["numbers", `[seed, 2, 3]`, `sum(N) + "," + N.length + "," + N[0]`],
   ["numbers", `[seed + 0.5, 1.5]`, `sum(N) + "," + N.length + "," + N[1]`],
@@ -58,8 +62,28 @@ const made: [Kind, string, string][] = [
 ];
 const changes: Record<Kind, string[]> = {
   record: [`back.a = "text";`, `back.a = 0.5;`, `delete back.b;`, `back.c = null;`, `back.c.d = "deep";`, `back.extra = 1;`, `Object.defineProperty(back, "a", { get() { return "got"; } });`, `Object.setPrototypeOf(back, { b: "above" }); delete back.b;`, `Object.freeze(back);`, `for (let i = 0; i < 70; i++) back["more" + i] = i; back.a = -1;`, ``], // prettier-ignore
-  numbers: [`back[0] = "text";`, `back[1] = 0.25;`, `back.length = 0;`, `back.push("more");`, `back[5] = 1;`, `delete back[0];`, `back.reverse();`, `back[0] = null;`, `back[0] = 2 ** 40;`, ``],
-  objects: [`back[0] = null;`, `back[0] = { d: "x" };`, `back[1].d = 0.5;`, `back.length = 1;`, `back.push({ e: 1 });`, `delete back[1];`, `back[0] = 7;`, ``],
+  numbers: [
+    `back[0] = "text";`,
+    `back[1] = 0.25;`,
+    `back.length = 0;`,
+    `back.push("more");`,
+    `back[5] = 1;`,
+    `delete back[0];`,
+    `back.reverse();`,
+    `back[0] = null;`,
+    `back[0] = 2 ** 40;`,
+    ``,
+  ],
+  objects: [
+    `back[0] = null;`,
+    `back[0] = { d: "x" };`,
+    `back[1].d = 0.5;`,
+    `back.length = 1;`,
+    `back.push({ e: 1 });`,
+    `delete back[1];`,
+    `back[0] = 7;`,
+    ``,
+  ],
   map: [`back.set(1, "text");`, `back.clear();`, `back.delete(1);`, `back.set(2, 2);`, ``],
   bytes: [`back[0] = 200;`, `back.fill(9);`, `structuredClone(back.buffer, { transfer: [back.buffer] });`, ``],
 };
@@ -124,7 +148,9 @@ function road(random: Random, k: number): string {
   const [kind, make, read] = random.pick(made);
   const byItself = kind === "bytes" && random.chance(0.6);
   const change = byItself ? "" : random.pick(changes[kind]);
-  const keep = byItself ? random.pick(writers).replace(/\bN\b/g, "fresh").replace(/\bD\b/g, "ended") : random.pick(keepers).replace(/\bN\b/g, "fresh").replace(/\bF\b/g, "given");
+  const keep = byItself
+    ? random.pick(writers).replace(/\bN\b/g, "fresh").replace(/\bD\b/g, "ended")
+    : random.pick(keepers).replace(/\bN\b/g, "fresh").replace(/\bF\b/g, "given");
   const look = read.replace(/\bN\b/g, "fresh");
   const turns = random.pick([1, 3, 40]);
   return `async function road${k}(seed: number): Promise<string> {

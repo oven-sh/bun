@@ -1,8 +1,14 @@
 Bun.plugin({
   name: "made",
   setup(build) {
-    build.onResolve({ filter: /^(virtual:thing|kit-that-is-missing|kit-that-is-missing\/sub|\.\/missing\.mjs|\.\/missing)$/ }, (args) => ({ path: args.path, namespace: "made" }));
-    build.onLoad({ filter: /.*/, namespace: "made" }, (args) => ({ exports: { default: "made " + args.path, a: 1 }, loader: "object" }));
+    build.onResolve(
+      { filter: /^(virtual:thing|kit-that-is-missing|kit-that-is-missing\/sub|\.\/missing\.mjs|\.\/missing)$/ },
+      args => ({ path: args.path, namespace: "made" }),
+    );
+    build.onLoad({ filter: /.*/, namespace: "made" }, args => ({
+      exports: { default: "made " + args.path, a: 1 },
+      loader: "object",
+    }));
   },
 });
 try {

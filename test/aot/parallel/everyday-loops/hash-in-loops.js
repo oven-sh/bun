@@ -1,7 +1,8 @@
 // A hash of bytes mixed in rounds, its words pushed behind every round
 function hash(bytes) {
   const words = [];
-  let a = 0x12345678, b = 0x9abcdef0 | 0;
+  let a = 0x12345678,
+    b = 0x9abcdef0 | 0;
   for (let round = 0; round < 3; round++) {
     for (let k = 0; k < 4; k++) {
       a = (a ^ bytes[k]) + ((b << 5) | (b >>> 27));

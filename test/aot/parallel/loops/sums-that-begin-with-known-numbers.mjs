@@ -1,8 +1,9 @@
 // A bit operator takes a sum that begins with known numbers and goes on with values that nobody knows, or with none.
-const held = JSON.parse('[1, 4294967295, -3, 0.5, 2147483648]');
+const held = JSON.parse("[1, 4294967295, -3, 0.5, 2147483648]");
 function known(turns) {
   let sum = 0;
-  for (let i = 0; i < turns; i++) sum = (((i + 1) + (i + 2) + (i + 3) + sum) | 0) ^ ((i + sum) << 1) ^ ((i + 4 + sum) >>> 3);
+  for (let i = 0; i < turns; i++)
+    sum = ((i + 1 + (i + 2) + (i + 3) + sum) | 0) ^ ((i + sum) << 1) ^ ((i + 4 + sum) >>> 3);
   return sum;
 }
 function mixed(turns, a, b) {

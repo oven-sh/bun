@@ -4,6 +4,10 @@ test("under the mock", async () => {
   const wide = await import("./wide.mjs");
   console.log("SAID", Object.keys(wide).sort().join(), wide.round);
   let said;
-  try { said = (await import("./reader.mjs")).said(); } catch (error) { said = error.name; }
+  try {
+    said = (await import("./reader.mjs")).said();
+  } catch (error) {
+    said = error.name;
+  }
   console.log("SAID", said);
 });

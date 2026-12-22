@@ -1,1 +1,2 @@
-export const both = "other", extra = 3;
+export const both = "other",
+  extra = 3;

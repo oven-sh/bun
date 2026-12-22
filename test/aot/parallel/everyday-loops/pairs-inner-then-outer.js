@@ -8,6 +8,24 @@ function parts(pairs) {
   }
   return out.join() + " " + out.length;
 }
-console.log(parts([[1, 2], [3, 4], [5, 6]]));
-console.log(parts([[7, 70], [8, 80], [9, 90]]));
-console.log(parts([[10, 1], [20, 2], [30, 3]]));
+console.log(
+  parts([
+    [1, 2],
+    [3, 4],
+    [5, 6],
+  ]),
+);
+console.log(
+  parts([
+    [7, 70],
+    [8, 80],
+    [9, 90],
+  ]),
+);
+console.log(
+  parts([
+    [10, 1],
+    [20, 2],
+    [30, 3],
+  ]),
+);

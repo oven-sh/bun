@@ -5,9 +5,15 @@ function doubled(seed: string, times: number): string {
 }
 const texts: string[] = [doubled(JSON.parse('"ab"'), 1), doubled(JSON.parse('"ab"'), 12)];
 const among: string[] = JSON.parse('["x","abab-abab","y"]');
-const small = texts[0]!, big = texts[1]!;
+const small = texts[0]!,
+  big = texts[1]!;
 let prefix = small;
-const hooks: (() => void)[] = [() => { prefix = big; }, () => { }];
+const hooks: (() => void)[] = [
+  () => {
+    prefix = big;
+  },
+  () => {},
+];
 function last(turns: number, tail: string, at: number, hook: () => void): number {
   let out = "";
   for (let k = 0; k < turns; k++) {
@@ -16,7 +22,10 @@ function last(turns: number, tail: string, at: number, hook: () => void): number
   }
   return out.length;
 }
-function reset(): number { prefix = small; return Number("3"); }
+function reset(): number {
+  prefix = small;
+  return Number("3");
+}
 let all = "";
 for (let i = 0; i < 4; i++) {
   try {

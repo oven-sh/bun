@@ -139,12 +139,15 @@ export const optionsThatHelpDoesNotList = [
 ];
 
 export const casesOfOtherOptions: Case[] = [
-  ...optionsThatHelpDoesNotList.map(
-    (option): Case => ({ name: "BUN_OPTIONS=" + option, env: { BUN_OPTIONS: option }, files: filesOfOptions }),
-  ),
-  ...["--trace-own", "--trace-warnings", "--stack-trace-limit=1", "--stack-trace-limited"].map(
-    (arg): Case => ({ name: "an argument of the program's own: " + arg, args: [arg] }),
-  ),
+  ...optionsThatHelpDoesNotList.map((option): Case => ({
+    name: "BUN_OPTIONS=" + option,
+    env: { BUN_OPTIONS: option },
+    files: filesOfOptions,
+  })),
+  ...["--trace-own", "--trace-warnings", "--stack-trace-limit=1", "--stack-trace-limited"].map((arg): Case => ({
+    name: "an argument of the program's own: " + arg,
+    args: [arg],
+  })),
 ];
 
 export function casesOfVariables(names: string[]): Case[] {
@@ -175,9 +178,12 @@ export const cases: Case[] = [
   { name: "BUN_BE_BUN=1 and nothing else", env: { BUN_BE_BUN: "1" }, programs: ["hello"] },
   { name: "BUN_BE_BUN=0", env: { BUN_BE_BUN: "0" }, args: ["--version"], programs: shows },
 
-  ...["node", "bun", "bunx", "bun-debug", "npm", "sh"].map(
-    (calledAs): Case => ({ name: "called as " + calledAs, calledAs, args: ["--version"], programs: shows }),
-  ),
+  ...["node", "bun", "bunx", "bun-debug", "npm", "sh"].map((calledAs): Case => ({
+    name: "called as " + calledAs,
+    calledAs,
+    args: ["--version"],
+    programs: shows,
+  })),
   { name: "started with a channel to its parent", ipc: "json", programs: ["hello", "serve", "tells"] },
   {
     name: "started with a channel to its parent that carries structured clones",
@@ -396,19 +402,21 @@ export const cases: Case[] = [
     stderr: "terminal",
     programs: ["hello", "tells", "throws"],
   },
-  ...(["pipe", "closed", "file", "null"] as const).map(
-    (stdin): Case => ({ name: "stdin: " + stdin, stdin, programs: ["hello", "tells", "reads"] }),
-  ),
-  ...(["closed", "file", "null"] as const).map(
-    (stdout): Case => ({ name: "stdout: " + stdout, stdout, programs: ["hello", "tells", "throws", "warns"] }),
-  ),
-  ...(["closed", "file", "null"] as const).map(
-    (stderr): Case => ({
-      name: "stderr: " + stderr,
-      stderr,
-      programs: ["hello", "tells", "throws", "warns", "rejects"],
-    }),
-  ),
+  ...(["pipe", "closed", "file", "null"] as const).map((stdin): Case => ({
+    name: "stdin: " + stdin,
+    stdin,
+    programs: ["hello", "tells", "reads"],
+  })),
+  ...(["closed", "file", "null"] as const).map((stdout): Case => ({
+    name: "stdout: " + stdout,
+    stdout,
+    programs: ["hello", "tells", "throws", "warns"],
+  })),
+  ...(["closed", "file", "null"] as const).map((stderr): Case => ({
+    name: "stderr: " + stderr,
+    stderr,
+    programs: ["hello", "tells", "throws", "warns", "rejects"],
+  })),
   {
     name: "stdin, stdout and stderr closed",
     stdin: "closed",
@@ -544,14 +552,12 @@ export const cases: Case[] = [
         { BUN_FEATURE_FLAG_DISABLE_FETCH_TLS_SESSION_CACHE: "1", NODE_TLS_REJECT_UNAUTHORIZED: "0" },
       ],
     ] as [string, Record<string, string>][]
-  ).map(
-    ([name, env]): Case => ({
-      name: "fetch: " + name,
-      env,
-      files: { "right.pem": "<certificate>", "not.pem": "not a certificate\n" },
-      programs: ["fetches"],
-    }),
-  ),
+  ).map(([name, env]): Case => ({
+    name: "fetch: " + name,
+    env,
+    files: { "right.pem": "<certificate>", "not.pem": "not a certificate\n" },
+    programs: ["fetches"],
+  })),
 
   { name: "NODE_OPTIONS=--require", env: { NODE_OPTIONS: "--require <run>/pre.ts" }, files: preloaded },
   { name: "NODE_OPTIONS=--inspect", env: { NODE_OPTIONS: "--inspect=127.0.0.1:0" } },

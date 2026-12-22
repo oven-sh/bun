@@ -14,7 +14,14 @@ function lengthen(rows, from, width) {
   }
   return rows;
 }
-const text = rows => rows.map(row => (Array.isArray(row) ? "[" + Array.from(row, (one, at) => (at in row ? String(one) : "hole")).join(" ") + "]" : JSON.stringify(row))).join("");
+const text = rows =>
+  rows
+    .map(row =>
+      Array.isArray(row)
+        ? "[" + Array.from(row, (one, at) => (at in row ? String(one) : "hole")).join(" ") + "]"
+        : JSON.stringify(row),
+    )
+    .join("");
 for (let round = 0; round < 30; round++) {
   const rows = grid(3 + (round % 3), 4 + (round % 5));
   if (round % 11 === 0) console.log(text(rows), text(lengthen([[1], [2, 3], []], 1, 4)));

@@ -1,7 +1,13 @@
 class Queue {
-  reads = 0; items: any[];
-  constructor(items: any[]) { this.items = items; }
-  get length(): number { this.reads++; return this.items.length; }
+  reads = 0;
+  items: any[];
+  constructor(items: any[]) {
+    this.items = items;
+  }
+  get length(): number {
+    this.reads++;
+    return this.items.length;
+  }
 }
 function drain(rows: any[]): string {
   const out: string[] = [];

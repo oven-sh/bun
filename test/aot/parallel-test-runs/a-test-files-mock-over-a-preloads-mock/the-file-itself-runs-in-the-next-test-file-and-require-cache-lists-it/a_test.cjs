@@ -1,5 +1,8 @@
 const { test, vi } = require("bun:test");
-const ask = () => { const it = require("./lib.cjs"); return it.a + " " + it.n; };
+const ask = () => {
+  const it = require("./lib.cjs");
+  return it.a + " " + it.n;
+};
 test("a", () => {
   console.log("SAID a", ask());
   vi.doMock("./lib.cjs", () => ({ a: "mine", n: -1 }));

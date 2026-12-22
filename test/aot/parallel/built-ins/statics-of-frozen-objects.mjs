@@ -9,7 +9,7 @@ function read(text) {
 }
 console.log(read("12:30"), read("13:45"), String(Temporal.Duration.from({ hours: 2 })));
 try {
-  "use strict";
+  ("use strict");
   Temporal.PlainTime = null;
 } catch (error) {
   console.log(error.name);

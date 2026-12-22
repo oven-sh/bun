@@ -2,7 +2,12 @@ import { test, vi } from "bun:test";
 test("b", async () => {
   vi.doMock("./warp.mjs", async () => {
     const real = await vi.importActual("./warp.mjs");
-    console.log("SAID the inner has " + Object.keys(await import("./weft.mjs")).sort().join());
+    console.log(
+      "SAID the inner has " +
+        Object.keys(await import("./weft.mjs"))
+          .sort()
+          .join(),
+    );
     let found = "nothing";
     globalThis.fromBelow.then(it => {
       found = Object.keys(it).sort().join();
@@ -17,5 +22,10 @@ test("b", async () => {
   });
   const weft = await import("./weft.mjs");
   console.log("SAID the test has " + weft.weft);
-  console.log("SAID the file below has " + Object.keys(await globalThis.fromBelow).sort().join());
+  console.log(
+    "SAID the file below has " +
+      Object.keys(await globalThis.fromBelow)
+        .sort()
+        .join(),
+  );
 }, 4000);

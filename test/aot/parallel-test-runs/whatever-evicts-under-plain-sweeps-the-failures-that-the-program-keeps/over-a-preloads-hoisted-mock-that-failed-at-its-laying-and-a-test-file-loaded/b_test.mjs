@@ -7,7 +7,11 @@ const cup = () => {
 };
 async function say(step) {
   let answer;
-  try { answer = (await import("./all.mjs")).both; } catch (error) { answer = error.message; }
+  try {
+    answer = (await import("./all.mjs")).both;
+  } catch (error) {
+    answer = error.message;
+  }
   console.log("b", step, "calls", calls, answer);
 }
 test("b", async () => {

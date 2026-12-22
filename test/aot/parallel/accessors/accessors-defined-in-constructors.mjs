@@ -32,7 +32,11 @@ class Counted {
 }
 function Queue() {
   const items = [1, 2];
-  Object.defineProperty(this, "size", { get: function () { return items.length; } });
+  Object.defineProperty(this, "size", {
+    get: function () {
+      return items.length;
+    },
+  });
   this.push = x => items.push(x);
 }
 Queue.prototype.twice = function () {
@@ -41,7 +45,13 @@ Queue.prototype.twice = function () {
 class Base {
   constructor(v) {
     this.v = v;
-    Object.defineProperty(this, "size", { get() { return this.v; }, enumerable: true, configurable: true });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.v;
+      },
+      enumerable: true,
+      configurable: true,
+    });
   }
 }
 class Heir extends Base {
@@ -61,27 +71,49 @@ class Shadowed extends Base {
 class Late {
   constructor(isLate) {
     this.v = 5;
-    if (isLate) Object.defineProperty(this, "size", { get() { return this.v; } });
+    if (isLate)
+      Object.defineProperty(this, "size", {
+        get() {
+          return this.v;
+        },
+      });
   }
 }
 class Shown {
   constructor() {
     kept.push(this);
     this.v = 6;
-    Object.defineProperty(this, "size", { get() { return this.v; } });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.v;
+      },
+    });
   }
 }
 class Stored {
   constructor() {
     this.v = 7;
     this.size = "stored";
-    Object.defineProperty(this, "size", { get() { return this.v; }, configurable: true });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.v;
+      },
+      configurable: true,
+    });
   }
 }
 function Parent() {
   this.v = 8;
   this.size = 9;
-  Object.defineProperty(this, "size", { get() { return this.v; }, set(x) { this.v = x; }, configurable: true });
+  Object.defineProperty(this, "size", {
+    get() {
+      return this.v;
+    },
+    set(x) {
+      this.v = x;
+    },
+    configurable: true,
+  });
 }
 function Child() {
   Parent.call(this);
@@ -108,8 +140,25 @@ for (let round = 0; round < 3; round++) print(run(20));
 queue.push(3);
 counted.items.push("c");
 print(run(5), counted.first, JSON.stringify(counted), Object.keys(queue).join(), JSON.stringify(heirs));
-print(attempt(() => { queue.size = 1; }), attempt(() => { counted.length = 1; }), attempt(() => { delete box.size; }), box.size);
-print(new Late(true).size, new Late(false).size, new Shown().size, kept.map(one => one.size), new Stored().size);
+print(
+  attempt(() => {
+    queue.size = 1;
+  }),
+  attempt(() => {
+    counted.length = 1;
+  }),
+  attempt(() => {
+    delete box.size;
+  }),
+  box.size,
+);
+print(
+  new Late(true).size,
+  new Late(false).size,
+  new Shown().size,
+  kept.map(one => one.size),
+  new Stored().size,
+);
 for (const made of [new Parent(), new Child()]) {
   let sum = 0;
   for (let turn = 0; turn < 5; turn++) {
@@ -125,7 +174,14 @@ for (const one of [new Box(1), new Heir(2), new Counted([]), new Stored()]) {
 const redefined = new Base(10);
 print(redefined.size);
 Object.defineProperty(redefined, "size", { value: "data", writable: true });
-print(redefined.size, new Base(11).size, attempt(() => { redefined.size = 12; return redefined.size; }));
+print(
+  redefined.size,
+  new Base(11).size,
+  attempt(() => {
+    redefined.size = 12;
+    return redefined.size;
+  }),
+);
 const deleted = new Heir(13);
 delete deleted.size;
 print(deleted.size, deleted.twice(), "size" in deleted, heirs[1].size);
@@ -134,5 +190,12 @@ copy.v = 15;
 print(copy.size, Object.assign({}, new Base(16)).size, structuredClone(new Base(17)).size);
 const below = Object.create(box);
 below.v = 18;
-print(below.size, attempt(() => { below.size = 19; return below.v; }), box.v);
+print(
+  below.size,
+  attempt(() => {
+    below.size = 19;
+    return below.v;
+  }),
+  box.v,
+);
 console.log(printed.join("\n"));

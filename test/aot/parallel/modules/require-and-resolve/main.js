@@ -6,7 +6,8 @@ const nestedCommonJS = require("./nested/resolver.cjs");
 const computed = name => "./" + name;
 // require.resolve() says where a file lay when the program was built. import.meta.resolve() and a message name it as the module system knows it.
 const folderURL = pathToFileURL(module.path).href;
-const scrub = text => String(text).replaceAll(folderURL, "<url>").replaceAll(module.path, "<folder>").replaceAll(__dirname, "<folder>");
+const scrub = text =>
+  String(text).replaceAll(folderURL, "<url>").replaceAll(module.path, "<folder>").replaceAll(__dirname, "<folder>");
 
 function describeError(error) {
   return [error.name, error.code, scrub(error.message)].join(" | ");
@@ -34,7 +35,13 @@ function requireESModules() {
   console.log("plain twice", require("./esm-plain.mjs") === plain, require(computed("esm-plain.mjs")) === plain);
 
   const replaced = require("./esm-module-exports.mjs");
-  console.log("module.exports", typeof replaced, replaced.name, replaced.ignored, require("./esm-module-exports.mjs") === replaced);
+  console.log(
+    "module.exports",
+    typeof replaced,
+    replaced.name,
+    replaced.ignored,
+    require("./esm-module-exports.mjs") === replaced,
+  );
 
   const nullish = require("./esm-null-module-exports.mjs");
   console.log("null module.exports", Object.keys(nullish).join(), nullish.value);
@@ -67,7 +74,11 @@ function requireCommonJS() {
 async function importAll(plain) {
   const namespace = await import("./esm-plain.mjs");
   console.log("import", namespace.value, namespace === plain, (await import(computed("esm-plain.mjs"))) === namespace);
-  console.log("import of commonjs", (await import("./counted.cjs")).default.runs, (await import(computed("counted.cjs"))).default.runs);
+  console.log(
+    "import of commonjs",
+    (await import("./counted.cjs")).default.runs,
+    (await import(computed("counted.cjs"))).default.runs,
+  );
   console.log("import of json", (await import("./data.json")).default.name, (await import(computed("data.json"))).name);
   console.log("import from nested", await nestedCommonJS.importSibling(), await nestedCommonJS.importParent());
 }
@@ -106,12 +117,14 @@ async function missingFiles(nestedESM) {
   await attemptAsync("import missing package", () => import("not-installed-package"));
   await attemptAsync("nested import missing", () => nestedCommonJS.importComputed("missing.mjs"));
   await attemptAsync("import with options that are not an object", () => import(computed("esm-plain.mjs"), 1));
-  await attemptAsync("import of a specifier that throws", () =>
-    import({
-      toString() {
-        throw new RangeError("thrown by toString");
-      },
-    }),
+  await attemptAsync(
+    "import of a specifier that throws",
+    () =>
+      import({
+        toString() {
+          throw new RangeError("thrown by toString");
+        },
+      }),
   );
 }
 

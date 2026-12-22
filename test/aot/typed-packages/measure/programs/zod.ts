@@ -42,7 +42,10 @@ const Order = z
     metadata: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
   })
   .refine(order => order.items.reduce((sum, item) => sum + item.quantity, 0) <= 500, { message: "too many pieces" })
-  .transform(order => ({ ...order, totalCents: order.items.reduce((sum, item) => sum + item.quantity * item.unitCents, 0) }));
+  .transform(order => ({
+    ...order,
+    totalCents: order.items.reduce((sum, item) => sum + item.quantity * item.unitCents, 0),
+  }));
 
 function makeOrder(items: number, valid: boolean): unknown {
   return {

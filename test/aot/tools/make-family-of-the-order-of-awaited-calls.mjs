@@ -50,28 +50,79 @@ const callees = {
 
 const forms = {
   "awaited-at-once": [``, `mark("before"); const got = await callee("a"); mark("after " + String(got));`],
-  "awaited-later": [``, `const made = callee("a"); mark("behind the call"); const got = await made; mark("after " + String(got));`],
-  "two-started-then-awaited": [``, `const first = callee("a"), second = callee("b"); mark("behind the calls"); mark("after " + String(await first) + String(await second));`],
-  "under-promise-all": [``, `const got = await Promise.all([callee("a"), callee("b")]); mark("after " + got.map(String).join());`],
-  "under-try-catch-finally": [``, `try { mark("after " + String(await callee("a"))); } catch (error) { mark("caught " + error.message); } finally { mark("finally"); } mark("behind the try");`],
+  "awaited-later": [
+    ``,
+    `const made = callee("a"); mark("behind the call"); const got = await made; mark("after " + String(got));`,
+  ],
+  "two-started-then-awaited": [
+    ``,
+    `const first = callee("a"), second = callee("b"); mark("behind the calls"); mark("after " + String(await first) + String(await second));`,
+  ],
+  "under-promise-all": [
+    ``,
+    `const got = await Promise.all([callee("a"), callee("b")]); mark("after " + got.map(String).join());`,
+  ],
+  "under-try-catch-finally": [
+    ``,
+    `try { mark("after " + String(await callee("a"))); } catch (error) { mark("caught " + error.message); } finally { mark("finally"); } mark("behind the try");`,
+  ],
   "in-a-loop": [``, `for (let i = 0; i < 3; i++) mark("after " + String(await callee("a" + i)));`],
-  "in-a-loop-under-a-catch-that-reads-nothing": [``, `for (let i = 0; i < 3; i++) { try { mark("after " + String(await callee("a" + i))); } catch { mark("caught " + i); } }`],
-  "in-a-loop-under-a-finally": [``, `for (let i = 0; i < 3; i++) { try { mark("after " + String(await callee("a" + i))); } finally { mark("finally " + i); } }`],
-  "started-in-a-loop-and-awaited-later": [``, `const made = []; for (let i = 0; i < 3; i++) { made.push(callee("a" + i)); mark("behind the call " + i); } for (const one of made) { try { mark("after " + String(await one)); } catch (error) { mark("caught " + error.message); } }`],
-  "in-a-loop-the-promise-is-looked-at": [``, `for (let i = 0; i < 3; i++) { const made = callee("a" + i); mark(String(made instanceof Promise) + " " + typeof made); try { mark("after " + String(await made)); } catch (error) { mark("caught " + error.message); } }`],
-  "three-deep": [`async function middle(tag) { mark(tag + " middle in"); const got = await callee(tag); mark(tag + " middle on"); return got; }
-async function upper(tag) { mark(tag + " upper in"); const got = await middle(tag); mark(tag + " upper on"); return got; }`, `mark("before"); const got = await upper("a"); mark("after " + String(got));`],
-  "handed-on-by-return": [`async function withAwait(tag) { return await callee(tag); }
-async function withoutAwait(tag) { return callee(tag); }`, `mark("after " + String(await withAwait("a"))); mark("after " + String(await withoutAwait("b")));`],
-  "twice-in-a-row": [``, `mark("after " + String(await callee("a"))); mark("between"); mark("after " + String(await callee("b")));`],
-  "a-caught-failure-then-a-call-awaited-later": [``, `try { mark("after " + String(await callee("a"))); } catch (error) { mark("caught " + error.message); } const made = callee("b"); mark("behind the call"); try { mark("after " + String(await made)); } catch (error) { mark("caught " + error.message); }`],
-  "a-caught-failure-then-another-function-awaited-later": [`async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); await tag; mark(tag + " helper out"); return tag; }`, `try { mark("after " + String(await callee("a"))); } catch (error) { mark("caught " + error.message); } const made = helper("h"); mark("behind the helper"); mark("after " + String(await made));`],
-  "awaited-at-once-then-another-function-awaited-later": [`async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); return tag; }`, `mark("after " + String(await callee("a"))); const made = helper("h"); mark("behind the helper"); mark("after " + String(await made));`],
-  "through-a-function-that-starts-a-helper": [`async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); return tag; }
-async function starter(tag) { mark(tag + " starter in"); await null; const made = helper(tag); mark(tag + " behind the helper"); const got = await callee(tag); mark(tag + " starter on"); return String(got) + String(await made); }`, `mark("after " + String(await starter("a")));`],
-  "with-more-arguments-than-registers": [`async function wide(a, b, c, d, e, f, g, h, i, j, k, l) { mark("wide in " + l); const got = await callee(a); mark("wide on " + [b, c, d, e, f, g, h, i, j, k, l].join("")); return got; }`, `mark("after " + String(await wide("a", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)));`],
-  "a-failure-caught-two-frames-up": [`async function middle(tag) { mark(tag + " middle in"); const got = await callee(tag); mark(tag + " middle on"); return got; }
-async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); return tag; }`, `try { mark("after " + String(await middle("a"))); } catch (error) { mark("caught " + error.message); } const made = helper("h"), other = middle("m"); mark("behind the calls"); mark("after " + String(await made)); try { mark("after " + String(await other)); } catch (error) { mark("caught " + error.message); }`],
+  "in-a-loop-under-a-catch-that-reads-nothing": [
+    ``,
+    `for (let i = 0; i < 3; i++) { try { mark("after " + String(await callee("a" + i))); } catch { mark("caught " + i); } }`,
+  ],
+  "in-a-loop-under-a-finally": [
+    ``,
+    `for (let i = 0; i < 3; i++) { try { mark("after " + String(await callee("a" + i))); } finally { mark("finally " + i); } }`,
+  ],
+  "started-in-a-loop-and-awaited-later": [
+    ``,
+    `const made = []; for (let i = 0; i < 3; i++) { made.push(callee("a" + i)); mark("behind the call " + i); } for (const one of made) { try { mark("after " + String(await one)); } catch (error) { mark("caught " + error.message); } }`,
+  ],
+  "in-a-loop-the-promise-is-looked-at": [
+    ``,
+    `for (let i = 0; i < 3; i++) { const made = callee("a" + i); mark(String(made instanceof Promise) + " " + typeof made); try { mark("after " + String(await made)); } catch (error) { mark("caught " + error.message); } }`,
+  ],
+  "three-deep": [
+    `async function middle(tag) { mark(tag + " middle in"); const got = await callee(tag); mark(tag + " middle on"); return got; }
+async function upper(tag) { mark(tag + " upper in"); const got = await middle(tag); mark(tag + " upper on"); return got; }`,
+    `mark("before"); const got = await upper("a"); mark("after " + String(got));`,
+  ],
+  "handed-on-by-return": [
+    `async function withAwait(tag) { return await callee(tag); }
+async function withoutAwait(tag) { return callee(tag); }`,
+    `mark("after " + String(await withAwait("a"))); mark("after " + String(await withoutAwait("b")));`,
+  ],
+  "twice-in-a-row": [
+    ``,
+    `mark("after " + String(await callee("a"))); mark("between"); mark("after " + String(await callee("b")));`,
+  ],
+  "a-caught-failure-then-a-call-awaited-later": [
+    ``,
+    `try { mark("after " + String(await callee("a"))); } catch (error) { mark("caught " + error.message); } const made = callee("b"); mark("behind the call"); try { mark("after " + String(await made)); } catch (error) { mark("caught " + error.message); }`,
+  ],
+  "a-caught-failure-then-another-function-awaited-later": [
+    `async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); await tag; mark(tag + " helper out"); return tag; }`,
+    `try { mark("after " + String(await callee("a"))); } catch (error) { mark("caught " + error.message); } const made = helper("h"); mark("behind the helper"); mark("after " + String(await made));`,
+  ],
+  "awaited-at-once-then-another-function-awaited-later": [
+    `async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); return tag; }`,
+    `mark("after " + String(await callee("a"))); const made = helper("h"); mark("behind the helper"); mark("after " + String(await made));`,
+  ],
+  "through-a-function-that-starts-a-helper": [
+    `async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); return tag; }
+async function starter(tag) { mark(tag + " starter in"); await null; const made = helper(tag); mark(tag + " behind the helper"); const got = await callee(tag); mark(tag + " starter on"); return String(got) + String(await made); }`,
+    `mark("after " + String(await starter("a")));`,
+  ],
+  "with-more-arguments-than-registers": [
+    `async function wide(a, b, c, d, e, f, g, h, i, j, k, l) { mark("wide in " + l); const got = await callee(a); mark("wide on " + [b, c, d, e, f, g, h, i, j, k, l].join("")); return got; }`,
+    `mark("after " + String(await wide("a", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)));`,
+  ],
+  "a-failure-caught-two-frames-up": [
+    `async function middle(tag) { mark(tag + " middle in"); const got = await callee(tag); mark(tag + " middle on"); return got; }
+async function helper(tag) { mark(tag + " helper in"); await null; mark(tag + " helper on"); return tag; }`,
+    `try { mark("after " + String(await middle("a"))); } catch (error) { mark("caught " + error.message); } const made = helper("h"), other = middle("m"); mark("behind the calls"); mark("after " + String(await made)); try { mark("after " + String(await other)); } catch (error) { mark("caught " + error.message); }`,
+  ],
 };
 
 const ended = `.then(() => mark("outer done"), error => mark("outer failed " + error.message))`;
@@ -80,7 +131,10 @@ const entries = {
   "called-by-ordinary-code": [``, `outer()${ended}; mark("main behind outer");`],
   "called-by-a-reaction": [``, `Promise.resolve().then(() => { outer()${ended}; mark("reaction behind outer"); });`],
   "called-by-a-timer": [``, `setTimeout(() => { outer()${ended}; mark("timer behind outer"); }, 0);`],
-  "resumed-behind-a-timer": [`await new Promise(resolve => setTimeout(resolve, 1));`, `outer()${ended}; mark("main behind outer");`],
+  "resumed-behind-a-timer": [
+    `await new Promise(resolve => setTimeout(resolve, 1));`,
+    `outer()${ended}; mark("main behind outer");`,
+  ],
   "called-by-a-tick": [``, `process.nextTick(() => { outer()${ended}; mark("tick behind outer"); });`],
 };
 
@@ -109,14 +163,21 @@ for (const [form, [helpers, use]] of Object.entries(forms)) {
   for (const [entry, [first, start]] of Object.entries(entries)) {
     for (const [bystander, beside] of Object.entries(bystanders)) {
       for (const [callee, body] of Object.entries(callees)) {
-        for (const value of callee === "awaits" ? Object.keys(values) : callee.startsWith("never-awaits-") ? ["a-plain-value"] : fewValues) {
-          write(`${form}--${callee}--${value}--${entry}--${bystander}`, `${head}${values[value]}
+        for (const value of callee === "awaits"
+          ? Object.keys(values)
+          : callee.startsWith("never-awaits-")
+            ? ["a-plain-value"]
+            : fewValues) {
+          write(
+            `${form}--${callee}--${value}--${entry}--${bystander}`,
+            `${head}${values[value]}
 async function callee(tag) { ${body} }
 ${helpers}
 async function outer() { ${first} ${use} }
 ${beside}
 ${start}
-${tail}`);
+${tail}`,
+          );
         }
       }
     }
@@ -189,7 +250,10 @@ const contextMoves = {
   "entered-behind": ["", `storage.enterWith(tag + " behind");`],
   "entered-in-front-and-behind": [`storage.enterWith(tag + " front");`, `storage.enterWith(tag + " behind");`],
   "disabled-behind": ["", `storage.disable();`],
-  "run-round-the-rest": ["", `await storage.run(tag + " scoped", async () => { mark(tag + " scoped sees " + storage.getStore()); await tag; mark(tag + " scoped on sees " + storage.getStore()); });`],
+  "run-round-the-rest": [
+    "",
+    `await storage.run(tag + " scoped", async () => { mark(tag + " scoped sees " + storage.getStore()); await tag; mark(tag + " scoped on sees " + storage.getStore()); });`,
+  ],
 };
 const contextEnds = {
   "returns": `return tag;`,
@@ -199,9 +263,15 @@ const contextEnds = {
 };
 const contextDepths = {
   "one-deep": [``, `callee("a")`],
-  "two-deep": [`async function middle(tag) { mark(tag + " middle in sees " + storage.getStore()); try { return await callee(tag); } finally { mark(tag + " middle on sees " + storage.getStore()); } }`, `middle("a")`],
-  "three-deep-with-a-move-in-the-middle": [`async function middle(tag) { mark(tag + " middle in sees " + storage.getStore()); const got = await callee(tag); mark(tag + " middle on sees " + storage.getStore()); storage.enterWith(tag + " middle"); return got; }
-async function upper(tag) { mark(tag + " upper in sees " + storage.getStore()); let got; try { got = await middle(tag); } catch (error) { got = "caught " + error.message; } mark(tag + " upper on sees " + storage.getStore()); return got; }`, `upper("a")`],
+  "two-deep": [
+    `async function middle(tag) { mark(tag + " middle in sees " + storage.getStore()); try { return await callee(tag); } finally { mark(tag + " middle on sees " + storage.getStore()); } }`,
+    `middle("a")`,
+  ],
+  "three-deep-with-a-move-in-the-middle": [
+    `async function middle(tag) { mark(tag + " middle in sees " + storage.getStore()); const got = await callee(tag); mark(tag + " middle on sees " + storage.getStore()); storage.enterWith(tag + " middle"); return got; }
+async function upper(tag) { mark(tag + " upper in sees " + storage.getStore()); let got; try { got = await middle(tag); } catch (error) { got = "caught " + error.message; } mark(tag + " upper on sees " + storage.getStore()); return got; }`,
+    `upper("a")`,
+  ],
 };
 const contextEntries = {
   "resumed-by-the-job-loop": `await null;`,
@@ -212,14 +282,16 @@ for (const [move, [front, behind]] of Object.entries(contextMoves))
   for (const [end, last] of Object.entries(contextEnds))
     for (const [depth, [helpers, call]] of Object.entries(contextDepths))
       for (const [entry, first] of Object.entries(contextEntries))
-        write(`context--${move}--${end}--${depth}--${entry}`, `import { AsyncLocalStorage } from "node:async_hooks";
+        write(
+          `context--${move}--${end}--${depth}--${entry}`,
+          `import { AsyncLocalStorage } from "node:async_hooks";
 ${head}const storage = new AsyncLocalStorage();
 async function callee(tag) { mark(tag + " in sees " + storage.getStore()); ${front} await tag; mark(tag + " on sees " + storage.getStore()); ${behind} mark(tag + " moved sees " + storage.getStore()); ${last} }
 ${helpers}
 async function outer() { ${first} mark("before sees " + storage.getStore()); try { mark("after " + await ${call} + " sees " + storage.getStore()); } catch (error) { mark("caught " + error.message + " sees " + storage.getStore()); } await null; mark("a turn on sees " + storage.getStore()); mark("again " + await callee("b") + " sees " + storage.getStore()); }
 storage.run("main", () => { outer().then(() => mark("done sees " + storage.getStore()), error => mark("failed " + error.message)); mark("main behind outer sees " + storage.getStore()); });
-${tail}`);
+${tail}`,
+        );
 
-for (const [name, text] of Object.entries(others))
-  write(name, head + text + "\n" + tail);
+for (const [name, text] of Object.entries(others)) write(name, head + text + "\n" + tail);
 console.log(count + " programs");

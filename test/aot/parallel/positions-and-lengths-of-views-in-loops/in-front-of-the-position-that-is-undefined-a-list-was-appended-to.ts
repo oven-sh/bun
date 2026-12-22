@@ -1,6 +1,12 @@
 // What a turn has done in front of the read is done once.
 const show = (value: any): string =>
-  Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : String(value);
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? value + "n"
+      : typeof value === "string"
+        ? JSON.stringify(value)
+        : String(value);
 const seen: number[] = [];
 function sum(words: Int32Array, table: Int32Array, turns: number): number {
   let total = 0;

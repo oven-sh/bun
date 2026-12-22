@@ -5,7 +5,9 @@ exports.popped = function (list) {
   return list.pop();
 };
 exports.mapped = function (list) {
-  return list.map(function (item) { return item + item; });
+  return list.map(function (item) {
+    return item + item;
+  });
 };
 exports.found = function (list) {
   return list.indexOf("b");

@@ -20,5 +20,12 @@ class Calculator {
   }
 }
 console.log(new Calculator().run([["add", 5], ["multiply", 3], ["negate"]]));
-console.log(new Calculator().run([["add", 100], ["run", 1], ["value", 2], ["add", -1]]));
+console.log(
+  new Calculator().run([
+    ["add", 100],
+    ["run", 1],
+    ["value", 2],
+    ["add", -1],
+  ]),
+);
 console.log(new Calculator().run([["negate"], ["nothing", 0]]));

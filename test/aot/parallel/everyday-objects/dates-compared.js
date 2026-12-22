@@ -5,7 +5,15 @@ function span(days) {
   dates.sort((a, b) => a - b);
   const gaps = [];
   for (let i = 1; i < dates.length; i++) gaps.push((dates[i] - dates[i - 1]) / 864e5);
-  return dates.map(date => byTime.get(+date)).join() + " " + gaps.join() + " " + byTime.size + " " + (dates[0] <= dates[dates.length - 1]);
+  return (
+    dates.map(date => byTime.get(+date)).join() +
+    " " +
+    gaps.join() +
+    " " +
+    byTime.size +
+    " " +
+    (dates[0] <= dates[dates.length - 1])
+  );
 }
 console.log(span([3, 1, 2]));
 console.log(span([60, 31, 60]));

@@ -18,7 +18,8 @@ const handled = Promise.withResolvers();
 async function handle(req, res) {
   begins();
   told = new Set();
-  let chunks = 0, bytes = 0;
+  let chunks = 0,
+    bytes = 0;
   try {
     for await (const chunk of req) {
       chunks++;
@@ -57,7 +58,13 @@ const port = server.address().port;
 const body = "x".repeat(1000);
 
 say("== all requests say that they are destroyed");
-Object.defineProperty(http.IncomingMessage.prototype, "destroyed", { configurable: true, get() { return true; }, set() {} });
+Object.defineProperty(http.IncomingMessage.prototype, "destroyed", {
+  configurable: true,
+  get() {
+    return true;
+  },
+  set() {},
+});
 await send(port, body, true);
 say("== the accessor is taken away");
 delete http.IncomingMessage.prototype.destroyed;

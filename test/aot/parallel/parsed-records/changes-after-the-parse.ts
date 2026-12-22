@@ -2,7 +2,11 @@ const leak = new Function("value", process.argv.length > 99 ? "" : "return value
 function parse(text: string, reviver?: any): any {
   return JSON.parse(text, reviver);
 }
-interface Config { host: string; port: number; secure?: boolean }
+interface Config {
+  host: string;
+  port: number;
+  secure?: boolean;
+}
 function url(config: Config): string {
   return `${config.secure ? "https" : "http"}://${config.host}:${config.port}`;
 }
@@ -19,7 +23,13 @@ function report(label: string, value: any) {
   } catch (error) {
     shown = String(error);
   }
-  console.log(label, shown, Object.keys(value).join(), JSON.stringify(value), JSON.stringify(Object.getOwnPropertyDescriptors(value)));
+  console.log(
+    label,
+    shown,
+    Object.keys(value).join(),
+    JSON.stringify(value),
+    JSON.stringify(Object.getOwnPropertyDescriptors(value)),
+  );
 }
 for (let round = 0; round < 3; round++) {
   let value = parseText();
@@ -44,7 +54,7 @@ for (let round = 0; round < 3; round++) {
   value = parseText();
   Object.defineProperty(value, "host", { value: "fixed", writable: false });
   try {
-    "use strict";
+    ("use strict");
     value.host = "changed";
   } catch (error) {
     console.log((error as Error).constructor.name);
@@ -60,7 +70,12 @@ for (let round = 0; round < 3; round++) {
   }
   report("frozen", value);
   value = parseText();
-  Object.setPrototypeOf(value, { inherited: 1, get port2() { return (this as any).port + 1; } });
+  Object.setPrototypeOf(value, {
+    inherited: 1,
+    get port2() {
+      return (this as any).port + 1;
+    },
+  });
   console.log(value.inherited, value.port2, value instanceof Object);
   report("prototype", value);
   value = parseText();

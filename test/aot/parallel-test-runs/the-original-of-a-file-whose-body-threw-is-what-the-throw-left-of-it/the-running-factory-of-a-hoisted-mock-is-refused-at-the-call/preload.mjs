@@ -1,2 +1,4 @@
 import "bun:test";
-try { require("./lib.mjs"); } catch {}
+try {
+  require("./lib.mjs");
+} catch {}

@@ -1,2 +1,4 @@
-export function real() { return "real"; }
+export function real() {
+  return "real";
+}
 export const value = 1;

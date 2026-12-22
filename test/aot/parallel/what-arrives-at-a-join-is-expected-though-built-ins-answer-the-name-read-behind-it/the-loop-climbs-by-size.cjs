@@ -1,5 +1,11 @@
 "use strict";
-function Rung(kind, above) { this.kind = kind; this.marks = 0; this.size = above; this.other = null; this.held = null; }
+function Rung(kind, above) {
+  this.kind = kind;
+  this.marks = 0;
+  this.size = above;
+  this.other = null;
+  this.held = null;
+}
 const lamp = { on: null };
 function climb(from) {
   let found = 0;
@@ -11,11 +17,15 @@ function climb(from) {
   }
   return found;
 }
-const table = { climb }, key = ["cli", "mb"].join("");
-let top = null; for (let i = 0; i < 60; i++) top = new Rung(i % 12, top);
+const table = { climb },
+  key = ["cli", "mb"].join("");
+let top = null;
+for (let i = 0; i < 60; i++) top = new Rung(i % 12, top);
 lamp.on = top;
-const parsed = JSON.parse('{ "kind": 7, "other": 1 }'); parsed[["size"].join("")] = top;
+const parsed = JSON.parse('{ "kind": 7, "other": 1 }');
+parsed[["size"].join("")] = top;
 const others = [parsed, new Map([[1, 2]]), new Set()];
 let said = new Map([[1, 2]]).size;
-for (let turn = 0; turn < 3000; turn++) said = (said + (turn % 500 === 499 ? table[key](others[(turn / 500 | 0) % others.length]) : climb(top))) % 1000003;
+for (let turn = 0; turn < 3000; turn++)
+  said = (said + (turn % 500 === 499 ? table[key](others[((turn / 500) | 0) % others.length]) : climb(top))) % 1000003;
 console.log(said);

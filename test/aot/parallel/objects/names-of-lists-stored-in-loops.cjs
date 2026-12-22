@@ -1,5 +1,6 @@
 // A loop stores a name on an object of any kind. The storage of a list moves beside it, and iterations are undone.
-let held = null, other = [1, 2, 3];
+let held = null,
+  other = [1, 2, 3];
 function grow(count) {
   let sum = 0;
   for (let i = 0; i < count; i++) {
@@ -14,7 +15,11 @@ held = JSON.parse("[1]", () => other);
 for (let k = 0; k < 6; k++) console.log(grow(300), other.first, other.length, other[3], other.at(-1));
 
 let held0;
-class Entry { constructor(o) { Object.assign(this, o); } }
+class Entry {
+  constructor(o) {
+    Object.assign(this, o);
+  }
+}
 const entries = [];
 for (let i = 0; i < 16; i++) entries.push(new Entry(JSON.parse('{"first":' + i + ',"second":1}')));
 function total(count) {
@@ -30,7 +35,28 @@ function replace(place, text) {
   entries[place] = new Entry(JSON.parse(text));
   console.log(total(5), total(400), total(16));
 }
-const kinds = [() => entries, () => [1.5], () => new (class extends Array {})(), () => new Map(), () => new Set(), () => () => 1, () => class {}, () => new Error("e"), () => new Date(0), () => /a/, () => new Uint8Array(4), () => Promise.resolve(1), () => Object.defineProperty(JSON.parse('{"first":1}'), "z", { get() { return 1; } }), () => Object.defineProperty(JSON.parse('{"q":1}'), "z", { value: 1 }), () => JSON.parse('{"q":1}')];
+const kinds = [
+  () => entries,
+  () => [1.5],
+  () => new (class extends Array {})(),
+  () => new Map(),
+  () => new Set(),
+  () => () => 1,
+  () => class {},
+  () => new Error("e"),
+  () => new Date(0),
+  () => /a/,
+  () => new Uint8Array(4),
+  () => Promise.resolve(1),
+  () =>
+    Object.defineProperty(JSON.parse('{"first":1}'), "z", {
+      get() {
+        return 1;
+      },
+    }),
+  () => Object.defineProperty(JSON.parse('{"q":1}'), "z", { value: 1 }),
+  () => JSON.parse('{"q":1}'),
+];
 for (const make of kinds) {
   held0 = null;
   replace(7, '{"first":7,"second":1}');

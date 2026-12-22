@@ -8,7 +8,13 @@ function name(p) {
   if (p === Object.prototype) return "Object.prototype";
   if (p === Function.prototype) return "Function.prototype";
   if (p === Array.prototype) return "Array.prototype";
-  return typeof p === "object" || typeof p === "function" ? (Object.hasOwn(p, "tag") ? p.tag : p.constructor ? p.constructor.name + ".prototype" : "other") : typeof p + " " + String(p);
+  return typeof p === "object" || typeof p === "function"
+    ? Object.hasOwn(p, "tag")
+      ? p.tag
+      : p.constructor
+        ? p.constructor.name + ".prototype"
+        : "other"
+    : typeof p + " " + String(p);
 }
 const lines = [];
 const show = (label, o) => lines.push(label + ": " + name(read(o)));
@@ -36,11 +42,28 @@ const bare = Object.create(null);
 const list = [1, 2];
 const closure = () => 1;
 for (let i = 0; i < 200; i++) {
-  read(plain), read(a), read(b), read(old), read(bare), read(list), read(closure), read("text"), read(7), read(true), read(Symbol.iterator), read(9n);
+  (read(plain),
+    read(a),
+    read(b),
+    read(old),
+    read(bare),
+    read(list),
+    read(closure),
+    read("text"),
+    read(7),
+    read(true),
+    read(Symbol.iterator),
+    read(9n));
 }
-show("plain", plain), show("a", a), show("b", b), show("old", old), show("bare", bare), show("list", list), show("closure", closure);
-show("text", "text"), show("number", 7), show("boolean", true), show("symbol", Symbol.iterator), show("bigint", 9n);
-show("class", B), show("null proto class", class extends null {});
+(show("plain", plain),
+  show("a", a),
+  show("b", b),
+  show("old", old),
+  show("bare", bare),
+  show("list", list),
+  show("closure", closure));
+(show("text", "text"), show("number", 7), show("boolean", true), show("symbol", Symbol.iterator), show("bigint", 9n));
+(show("class", B), show("null proto class", class extends null {}));
 try {
   read(undefined);
 } catch (e) {
@@ -93,11 +116,11 @@ show("own deleted of an instance", a);
 
 // A property under the name on a prototype in between.
 const late = new A();
-for (let i = 0; i < 50; i++) read(late), read(b);
+for (let i = 0; i < 50; i++) (read(late), read(b));
 Object.defineProperty(A.prototype, "__proto__", { value: "on A.prototype", configurable: true });
-show("late", late), show("b below A.prototype", b);
+(show("late", late), show("b below A.prototype", b));
 delete A.prototype.__proto__;
-show("late after the deletion", late), show("b after the deletion", b);
+(show("late after the deletion", late), show("b after the deletion", b));
 Object.defineProperty(A.prototype, "__proto__", {
   get() {
     return this.x;
@@ -109,9 +132,21 @@ delete A.prototype.__proto__;
 show("late once more", late);
 
 // What asks for the name alone.
-const asks = o => ["__proto__" in o, Object.hasOwn(o, "__proto__"), Object.getOwnPropertyNames(o).includes("__proto__")].join();
-for (let i = 0; i < 50; i++) asks(a), asks(plain), asks(bare);
-lines.push("asks " + [asks(a), asks(plain), asks(bare), asks(own), asks(JSON.parse('{"__proto__": 5}')), asks(Object.prototype), asks(new WithMember())].join(" "));
+const asks = o =>
+  ["__proto__" in o, Object.hasOwn(o, "__proto__"), Object.getOwnPropertyNames(o).includes("__proto__")].join();
+for (let i = 0; i < 50; i++) (asks(a), asks(plain), asks(bare));
+lines.push(
+  "asks " +
+    [
+      asks(a),
+      asks(plain),
+      asks(bare),
+      asks(own),
+      asks(JSON.parse('{"__proto__": 5}')),
+      asks(Object.prototype),
+      asks(new WithMember()),
+    ].join(" "),
+);
 
 // Keys that are computed, and stores.
 const key = ["__proto__", "x"][lines.length > 1 ? 0 : 1];
@@ -124,5 +159,10 @@ show("stored a number", target);
 const held = {};
 held[key] = tagged;
 show("stored by a key", held);
-lines.push("inherits " + (Object.create(tagged).__proto__ === tagged) + " " + (Object.create(Object.create(null)).__proto__ === undefined));
+lines.push(
+  "inherits " +
+    (Object.create(tagged).__proto__ === tagged) +
+    " " +
+    (Object.create(Object.create(null)).__proto__ === undefined),
+);
 console.log(lines.join("\n"));

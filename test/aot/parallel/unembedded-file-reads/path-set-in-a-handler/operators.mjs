@@ -1,6 +1,13 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-const one = { valueOf() { throw new Error("no number"); }, toString() { throw new Error("no text"); } };
+const one = {
+  valueOf() {
+    throw new Error("no number");
+  },
+  toString() {
+    throw new Error("no text");
+  },
+};
 let spare = 0;
 function sum() {
   let path = join(import.meta.dirname, "kept.txt");

@@ -20,7 +20,7 @@ const make = () => {
   }
   return { Base, List };
 };
-const some = JSON.parse("[1,2.5,\"a\",null,{},6,7,8,9,10,11,12]");
+const some = JSON.parse('[1,2.5,"a",null,{},6,7,8,9,10,11,12]');
 const warm = (List, n = 40) => {
   let last;
   for (let i = 0; i < n; i++) last = new List(some.slice(0, i % 13));
@@ -40,7 +40,13 @@ for (const where of ["Base", "List"]) {
       warm(made.List);
       const seen = [];
       const descriptor = {
-        accessor: { get: () => "got", set(v) { seen.push(v); }, configurable: true },
+        accessor: {
+          get: () => "got",
+          set(v) {
+            seen.push(v);
+          },
+          configurable: true,
+        },
         getter: { get: () => "got", configurable: true },
         readonly: { value: "fixed", writable: false, configurable: true },
         value: { value: "usual", writable: true, configurable: true },
@@ -68,7 +74,21 @@ for (const where of ["Base", "List"]) {
   const { Base, List } = make();
   warm(List);
   const seen = [];
-  Object.setPrototypeOf(Base.prototype, new Proxy({}, { set(t, k, v, r) { seen.push(String(k)); return Reflect.set(t, k, v, r); }, get(t, k, r) { return Reflect.get(t, k, r); } }));
+  Object.setPrototypeOf(
+    Base.prototype,
+    new Proxy(
+      {},
+      {
+        set(t, k, v, r) {
+          seen.push(String(k));
+          return Reflect.set(t, k, v, r);
+        },
+        get(t, k, r) {
+          return Reflect.get(t, k, r);
+        },
+      },
+    ),
+  );
   const list = new List(some.slice(0, 4));
   look("proxy", list);
   say(seen.join());
@@ -87,7 +107,8 @@ for (const where of ["Base", "List"]) {
   const { List } = make();
   const kept = warm(List);
   for (const close of [Object.preventExtensions, Object.seal, Object.freeze]) {
-    const list = new List(some.slice(0, 2)), none = new List();
+    const list = new List(some.slice(0, 2)),
+      none = new List();
     close(list);
     close(none);
     for (const o of [list, none]) {
@@ -126,16 +147,29 @@ for (const where of ["Base", "List"]) {
   child[1] = "own";
   say(Object.keys(child).join(), child[0], child[2]);
   const other = new List(some.slice(0, 2));
-  Object.setPrototypeOf(other, { get 2() { return "above"; }, set 2(v) { say("set", v); } });
+  Object.setPrototypeOf(other, {
+    get 2() {
+      return "above";
+    },
+    set 2(v) {
+      say("set", v);
+    },
+  });
   other[2] = 5;
   other[3] = 6;
   say(Object.keys(other).join(), other[2]);
 }
 {
   class Numbered {
-    constructor() { this.n = 1; }
-    get 1() { return "class"; }
-    set 1(v) { say("class set", v); }
+    constructor() {
+      this.n = 1;
+    }
+    get 1() {
+      return "class";
+    }
+    set 1(v) {
+      say("class set", v);
+    }
   }
   for (let i = 0; i < 3; i++) {
     const it = new Numbered();
@@ -144,7 +178,9 @@ for (const where of ["Base", "List"]) {
   }
   class Fields {
     0 = "f";
-    constructor(n) { for (let k = 0; k < n; k++) this[k] = k; }
+    constructor(n) {
+      for (let k = 0; k < n; k++) this[k] = k;
+    }
   }
   for (let i = 0; i < 4; i++) say(Object.entries(new Fields(i)).join());
 }

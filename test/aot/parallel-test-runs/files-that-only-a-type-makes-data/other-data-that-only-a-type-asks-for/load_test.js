@@ -1,5 +1,5 @@
 import { test } from "bun:test";
-const show = (value) => typeof value + " " + JSON.stringify(value);
+const show = value => typeof value + " " + JSON.stringify(value);
 const loads = [
   ["broken-toml.txt as toml", () => import("./broken-toml.txt", { with: { type: "toml" } })],
   ["sound-toml.txt as toml", () => import("./sound-toml.txt", { with: { type: "toml" } })],

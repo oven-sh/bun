@@ -25,7 +25,8 @@ function stripes(out, width, height) {
     }
   }
 }
-const bits = new Float64Array(1), words = new Uint32Array(bits.buffer);
+const bits = new Float64Array(1),
+  words = new Uint32Array(bits.buffer);
 function hashOf(list) {
   let hash = list.length;
   for (let at = 0; at < list.length; at++) {
@@ -35,8 +36,20 @@ function hashOf(list) {
   return hash;
 }
 const table = (width, height) => Array.from({ length: width * height }, (_, at) => ((at * 41) % 89) / 4 + 0.125);
-for (const [width, height] of [[8, 1], [8, 2], [9, 3], [12, 4], [16, 5], [24, 7], [40, 8], [64, 11], [150, 9], [5, 6]]) {
-  const source = table(width, height), out = source.map(value => value / 2);
+for (const [width, height] of [
+  [8, 1],
+  [8, 2],
+  [9, 3],
+  [12, 4],
+  [16, 5],
+  [24, 7],
+  [40, 8],
+  [64, 11],
+  [150, 9],
+  [5, 6],
+]) {
+  const source = table(width, height),
+    out = source.map(value => value / 2);
   let last = 0;
   for (let turn = 0; turn < 30; turn++) {
     last = tilt(out, source, width, height, 0.5);

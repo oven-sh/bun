@@ -16,6 +16,31 @@ function work(list) {
   return t;
 }
 console.log(work(subjects));
-const names = unseen(["$1", "$2", "input", "$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "multiline"]);
-class Sub extends RegExp {} const get = n => Sub[n];
-console.log(JSON.stringify(names.map(n => { try { return String(get(n)); } catch (e) { return e.constructor.name; } })));
+const names = unseen([
+  "$1",
+  "$2",
+  "input",
+  "$_",
+  "lastMatch",
+  "$&",
+  "lastParen",
+  "$+",
+  "leftContext",
+  "$`",
+  "rightContext",
+  "$'",
+  "multiline",
+]);
+class Sub extends RegExp {}
+const get = n => Sub[n];
+console.log(
+  JSON.stringify(
+    names.map(n => {
+      try {
+        return String(get(n));
+      } catch (e) {
+        return e.constructor.name;
+      }
+    }),
+  ),
+);

@@ -130,7 +130,15 @@ function tried(named: string, fire: () => number, of: readonly unknown[]): void 
   }
   console.log(named, end, of.join(" "));
 }
-for (const [many, rounds, most] of [[3, 4, 100], [4, 20, 2.5], [8, 30, 5.5], [5, 12, 0.75], [16, 9, 3], [1, 40, 2], [33, 25, 1.125]] as const) {
+for (const [many, rounds, most] of [
+  [3, 4, 100],
+  [4, 20, 2.5],
+  [8, 30, 5.5],
+  [5, 12, 0.75],
+  [16, 9, 3],
+  [1, 40, 2],
+  [33, 25, 1.125],
+] as const) {
   const runs: [string, (over: number[], by: number[]) => number][] = [
     ["first", (over, by) => firstOver(over, by, rounds, most)],
     ["last", (over, by) => lastOver(over, by, rounds, most)],
@@ -141,7 +149,7 @@ for (const [many, rounds, most] of [[3, 4, 100], [4, 20, 2.5], [8, 30, 5.5], [5,
     ["named", (over, by) => underAnotherName(over, over, by, rounds, most)],
     ["apart", (over, by) => underAnotherName(over, over.slice(), by, rounds, most)],
     ["flame", (over, by) => ofTheFlame(over, by, rounds, most)],
-    ["itself", (over) => firstOver(over, over, rounds, most)],
+    ["itself", over => firstOver(over, over, rounds, most)],
     ["row", (over, by) => ofARow([over, by], by, rounds, most)],
     ["front", (over, by) => inFront(over, by, rounds, most)],
     ["three", (over, by) => inThree(over, by, 3, rounds, most)],

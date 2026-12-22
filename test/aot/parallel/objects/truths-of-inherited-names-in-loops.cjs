@@ -49,7 +49,8 @@ function both(l) {
 }
 const lines = [];
 function round(name) {
-  for (let i = 0; i < 3; i++) lines.push([name, visible(list), hidden(list), label(list), title(list), absent(list), both(list)].join(" "));
+  for (let i = 0; i < 3; i++)
+    lines.push([name, visible(list), hidden(list), label(list), title(list), absent(list), both(list)].join(" "));
 }
 fill(i => new Node(i), 50);
 round("nodes");
@@ -70,7 +71,12 @@ delete Leaf.prototype.visible;
 round("unshadowed");
 fill(i => (i & 1 ? new Node(i) : new Leaf(i)), 50);
 round("both");
-Object.defineProperty(parent, "absent", { get() { return this.id % 3; }, configurable: true });
+Object.defineProperty(parent, "absent", {
+  get() {
+    return this.id % 3;
+  },
+  configurable: true,
+});
 round("getter");
 delete parent.absent;
 list[7].absent = 1;

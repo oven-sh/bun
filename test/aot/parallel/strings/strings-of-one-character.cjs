@@ -19,7 +19,9 @@ function doubled(n) {
   return text;
 }
 const seen = new Map();
-let one = 0, same = 0, last = "";
+let one = 0,
+  same = 0,
+  last = "";
 for (let i = 0; i < 400; i++) {
   const text = digits(i % 41);
   seen.set(text, (seen.get(text) ?? 0) + 1);

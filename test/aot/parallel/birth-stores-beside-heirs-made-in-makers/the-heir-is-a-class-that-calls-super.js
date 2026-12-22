@@ -1,8 +1,18 @@
 // One deed: a class declared inside a maker that runs twice enters the function above by `super()`.
-function Base(a, b) { this.a = a; this.b = b; }
-Base.prototype.sum = function () { return this.a + this.b; };
+function Base(a, b) {
+  this.a = a;
+  this.b = b;
+}
+Base.prototype.sum = function () {
+  return this.a + this.b;
+};
 function make(extra) {
-  return class Heir extends Base { constructor(a, b) { super(a, b); this.late = extra; } };
+  return class Heir extends Base {
+    constructor(a, b) {
+      super(a, b);
+      this.late = extra;
+    }
+  };
 }
 globalThis.table = { Make: Base, One: make(1), Two: make(2) };
 let sum = 0;

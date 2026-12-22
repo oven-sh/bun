@@ -1,6 +1,7 @@
 import { test, vi } from "bun:test";
 test("t", async () => {
-  const gate = Promise.withResolvers(), began = Promise.withResolvers();
+  const gate = Promise.withResolvers(),
+    began = Promise.withResolvers();
   globalThis.gate = gate.promise;
   globalThis.began = began.resolve;
   vi.doMock("./part.js", async original => ({ ...(await original()), x: "mocked" }));

@@ -51,18 +51,29 @@ function told(purse, times, bits) {
   }
   return [Number(over), rolls];
 }
-const long = [], short = [], gains = [];
+const long = [],
+  short = [],
+  gains = [];
 for (let roll = 0; roll < 41; roll++) {
   long.push((roll * 1234567 + 1) & 16777215);
   short.push((roll * 7654321 + 2) & 1048575);
   gains.push((roll * 3456789) & 16777215);
 }
-let last = 0, wrong = 0;
+let last = 0,
+  wrong = 0;
 for (let day = 0; day < 300; day++) {
   const times = 16383 - day * 7;
-  const [over, rolls] = told(long, times, 24), [overOfShort, shortRolls] = told(short, times, 20);
-  const said = worth(long, times), saidOfShort = worthOfShort(short, times);
-  if (said !== over || saidOfShort !== overOfShort || rolls.some((coins, roll) => coins !== long[roll]) || shortRolls.some((coins, roll) => coins !== short[roll])) wrong++;
+  const [over, rolls] = told(long, times, 24),
+    [overOfShort, shortRolls] = told(short, times, 20);
+  const said = worth(long, times),
+    saidOfShort = worthOfShort(short, times);
+  if (
+    said !== over ||
+    saidOfShort !== overOfShort ||
+    rolls.some((coins, roll) => coins !== long[roll]) ||
+    shortRolls.some((coins, roll) => coins !== short[roll])
+  )
+    wrong++;
   last = (last + said + saidOfShort + worthBeside(long, gains, times)) | 0;
 }
 console.log(wrong, last, long.join(), short.join(), gains.join());
@@ -98,7 +109,19 @@ const purses = {
 const rates = [0, 1, 3, 16383, 16384, -1, 2.5, "77", NaN, 2 ** 31, undefined];
 for (const [name, make] of Object.entries(purses)) {
   for (const rate of rates) {
-    const one = make(), two = make(), three = make(), beside = [5, 16777215, 7, 8, , 9, 10, 11, 12];
-    console.log(name, tell(rate), tried(() => worth(one, rate)), tried(() => Array.from(one).map(tell)), tried(() => worthOfShort(two, rate)), tried(() => Array.from(two).map(tell)), tried(() => worthBeside(three, beside, rate)), Array.from(beside).map(tell).join());
+    const one = make(),
+      two = make(),
+      three = make(),
+      beside = [5, 16777215, 7, 8, , 9, 10, 11, 12];
+    console.log(
+      name,
+      tell(rate),
+      tried(() => worth(one, rate)),
+      tried(() => Array.from(one).map(tell)),
+      tried(() => worthOfShort(two, rate)),
+      tried(() => Array.from(two).map(tell)),
+      tried(() => worthBeside(three, beside, rate)),
+      Array.from(beside).map(tell).join(),
+    );
   }
 }

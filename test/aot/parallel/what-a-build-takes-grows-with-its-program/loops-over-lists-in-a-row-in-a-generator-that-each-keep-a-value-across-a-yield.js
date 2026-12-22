@@ -12,11 +12,13 @@ const out = [];
 for (let copy = 0; copy < copies; copy++) {
   out.push(`function* steps${copy}(list) {`, "  let sum = 0;");
   for (let at = 0; at < size; at++)
-    out.push(`  for (const x${at} of list) { const o${at} = list[(x${at}.i + ${at}) % list.length]; yield sum; sum += o${at}.i; }`);
+    out.push(
+      `  for (const x${at} of list) { const o${at} = list[(x${at}.i + ${at}) % list.length]; yield sum; sum += o${at}.i; }`,
+    );
   out.push("  return sum;", "}");
 }
 out.push(
-  "function run(steps) { const made = steps(JSON.parse('[{\"i\":1},{\"i\":2},{\"i\":3}]')); globalThis.held = made; for (;;) { const step = made.next(); if (step.done) return step.value; } }",
+  'function run(steps) { const made = steps(JSON.parse(\'[{"i":1},{"i":2},{"i":3}]\')); globalThis.held = made; for (;;) { const step = made.next(); if (step.done) return step.value; } }',
   "let told = 0;",
 );
 for (let copy = 0; copy < copies; copy++) out.push(`told = (told + run(steps${copy})) | 0;`);

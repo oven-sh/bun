@@ -2,10 +2,22 @@ let tally = 0;
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
-  twice(): number { return this.weight * 2; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
+  twice(): number {
+    return this.weight * 2;
+  }
 }
-function* pick(flag: boolean): Generator<number> { try { if (flag) yield 1; yield 2; } finally { tally++; } }
+function* pick(flag: boolean): Generator<number> {
+  try {
+    if (flag) yield 1;
+    yield 2;
+  } finally {
+    tally++;
+  }
+}
 function drive(list: Item[], at: number, times: number, flag: boolean): number {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -15,12 +27,20 @@ function drive(list: Item[], at: number, times: number, flag: boolean): number {
   if (first > 90) return -2;
   let sum = work;
   for (const x of pick(flag)) {
-    for (let i = 0; i < times; i++) { item.weight = (item.weight + 1) | 0; sum = (sum + item.weight) | 0; } item.weight = (item.weight - times) | 0; sum = (sum + x) | 0;
+    for (let i = 0; i < times; i++) {
+      item.weight = (item.weight + 1) | 0;
+      sum = (sum + item.weight) | 0;
+    }
+    item.weight = (item.weight - times) | 0;
+    sum = (sum + x) | 0;
   }
   for (let i = 0; i < times; i++) sum = (sum + item.weight) | 0;
   return sum;
 }
-const stranger = JSON.parse('{"skip":false,"weight":3}'); stranger.twice = function () { return this.weight * 2; };
+const stranger = JSON.parse('{"skip":false,"weight":3}');
+stranger.twice = function () {
+  return this.weight * 2;
+};
 const items: Item[] = [new Item(false, 2), stranger, new Item(false, 5)];
 let last = "";
 for (let round = 0; round < 300; round++) {

@@ -15,4 +15,11 @@ function run(counter: Counter): number {
 (Counter.prototype as { count?: number }).count = 1000;
 const spare = new Counter();
 delete spare.count;
-console.log(run(new Counter()), spare.count, "count" in spare, Object.hasOwn(spare, "count"), spare.step(1), Object.hasOwn(spare, "count"));
+console.log(
+  run(new Counter()),
+  spare.count,
+  "count" in spare,
+  Object.hasOwn(spare, "count"),
+  spare.step(1),
+  Object.hasOwn(spare, "count"),
+);

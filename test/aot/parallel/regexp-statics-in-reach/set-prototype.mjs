@@ -16,5 +16,25 @@ function work(list) {
   return t;
 }
 console.log(work(subjects));
-const names = unseen(["$1", "$2", "input", "$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "multiline"]);
-const o = {}; Object.setPrototypeOf(o, RegExp); try { console.log(o.lastMatch, Reflect.get(o, "$1", RegExp)); } catch (e) { console.log(e.constructor.name); }
+const names = unseen([
+  "$1",
+  "$2",
+  "input",
+  "$_",
+  "lastMatch",
+  "$&",
+  "lastParen",
+  "$+",
+  "leftContext",
+  "$`",
+  "rightContext",
+  "$'",
+  "multiline",
+]);
+const o = {};
+Object.setPrototypeOf(o, RegExp);
+try {
+  console.log(o.lastMatch, Reflect.get(o, "$1", RegExp));
+} catch (e) {
+  console.log(e.constructor.name);
+}

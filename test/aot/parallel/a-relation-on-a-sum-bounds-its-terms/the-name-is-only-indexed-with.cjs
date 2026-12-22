@@ -8,4 +8,8 @@ function control(list, a, b, n) {
   return "not below";
 }
 globalThis.kept = control;
-console.log(control([1, 2, 3], -2147483648, 4294967295, 4294967295), control([1, 2, 3], 0, 1073741825, 9), control([1, 2, 3], 5, 1073741825, 2));
+console.log(
+  control([1, 2, 3], -2147483648, 4294967295, 4294967295),
+  control([1, 2, 3], 0, 1073741825, 9),
+  control([1, 2, 3], 5, 1073741825, 2),
+);

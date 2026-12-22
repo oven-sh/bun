@@ -35,10 +35,53 @@ interface Key {
 }
 
 const keys: Key[] = [
-  { name: "k", constant: `"k"`, inLiteral: "k", at: object => `${object}.k`, computed: `spell("k")`, computedType: "string", type: "number", sameTypeValue: "9", storedValue: "5" },
-  { name: "m", constant: `"m"`, inLiteral: "m", at: object => `${object}.m`, computed: `spell("m")`, computedType: "string", type: "() => string", sameTypeValue: `() => "replaced"`, storedValue: `() => "five"`, isMethod: true },
-  { name: "inner", constant: `"inner"`, inLiteral: "inner", at: object => `${object}.inner`, computed: `spell("inner")`, computedType: "string", type: "Inner", sameTypeValue: "new DeepInner()", storedValue: "new Inner()", isObject: true },
-  { name: "index-1", constant: "1", inLiteral: "1", at: object => `${object}[1]`, computed: "tally(1)", computedType: "number", type: "number", sameTypeValue: "9", storedValue: "5", isIndex: true },
+  {
+    name: "k",
+    constant: `"k"`,
+    inLiteral: "k",
+    at: object => `${object}.k`,
+    computed: `spell("k")`,
+    computedType: "string",
+    type: "number",
+    sameTypeValue: "9",
+    storedValue: "5",
+  },
+  {
+    name: "m",
+    constant: `"m"`,
+    inLiteral: "m",
+    at: object => `${object}.m`,
+    computed: `spell("m")`,
+    computedType: "string",
+    type: "() => string",
+    sameTypeValue: `() => "replaced"`,
+    storedValue: `() => "five"`,
+    isMethod: true,
+  },
+  {
+    name: "inner",
+    constant: `"inner"`,
+    inLiteral: "inner",
+    at: object => `${object}.inner`,
+    computed: `spell("inner")`,
+    computedType: "string",
+    type: "Inner",
+    sameTypeValue: "new DeepInner()",
+    storedValue: "new Inner()",
+    isObject: true,
+  },
+  {
+    name: "index-1",
+    constant: "1",
+    inLiteral: "1",
+    at: object => `${object}[1]`,
+    computed: "tally(1)",
+    computedType: "number",
+    type: "number",
+    sameTypeValue: "9",
+    storedValue: "5",
+    isIndex: true,
+  },
 ];
 
 /** The property made optional. */
@@ -83,10 +126,14 @@ const method = `m(): string {\n    return "m";\n  }`;
 const ownNumber = (hasKey: boolean) => (hasKey ? "this.k" : "(this.k ?? 0)");
 const double = (hasKey: boolean) => `double(): number {\n    return ${ownNumber(hasKey)} * 2;\n  }`;
 const methods = (hasKey: boolean) => `${method}\n  ${double(hasKey)}`;
-const fields = (hasKey: boolean) => `  a = 1;\n${hasKey ? "  k = 2;\n" : "  declare k?: number;\n"}  z = 3;\n  inner = new Inner();\n`;
-const reversedFields = (hasKey: boolean) => `  inner = new Inner();\n  z = 3;\n${hasKey ? "  k = 2;\n" : "  declare k?: number;\n"}  a = 1;\n`;
-const shape = (hasKey: boolean) => `interface Shape {\n  a: number;\n  k${hasKey ? "" : "?"}: number;\n  z: number;\n  inner: Inner;\n  m(): string;\n  double(): number;\n}\n`;
-const literal = (hasKey: boolean) => `{ a: 1, ${hasKey ? "k: 2, " : ""}z: 3, inner: new Inner(), m() { return "m"; }, double() { return ${ownNumber(hasKey)} * 2; } }`;
+const fields = (hasKey: boolean) =>
+  `  a = 1;\n${hasKey ? "  k = 2;\n" : "  declare k?: number;\n"}  z = 3;\n  inner = new Inner();\n`;
+const reversedFields = (hasKey: boolean) =>
+  `  inner = new Inner();\n  z = 3;\n${hasKey ? "  k = 2;\n" : "  declare k?: number;\n"}  a = 1;\n`;
+const shape = (hasKey: boolean) =>
+  `interface Shape {\n  a: number;\n  k${hasKey ? "" : "?"}: number;\n  z: number;\n  inner: Inner;\n  m(): string;\n  double(): number;\n}\n`;
+const literal = (hasKey: boolean) =>
+  `{ a: 1, ${hasKey ? "k: 2, " : ""}z: 3, inner: new Inner(), m() { return "m"; }, double() { return ${ownNumber(hasKey)} * 2; } }`;
 
 const loggingHandler = `{
   get(target, key, receiver) { note("trap get " + String(key)); return Reflect.get(target, key, receiver); },
@@ -103,7 +150,14 @@ const loggingHandler = `{
 }`;
 
 const holders: Holder[] = [
-  { name: "class-fields", define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`, make: () => `return new A();`, type: "A", proto: "A.prototype", class: "A" },
+  {
+    name: "class-fields",
+    define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`,
+    make: () => `return new A();`,
+    type: "A",
+    proto: "A.prototype",
+    class: "A",
+  },
   {
     name: "class-constructor",
     define: hasKey =>
@@ -115,7 +169,8 @@ const holders: Holder[] = [
   },
   {
     name: "class-parameter-properties",
-    define: () => `class A {\n  constructor(\n    public a: number,\n    public k: number,\n    public z: number,\n    public inner: Inner,\n  ) {}\n  ${methods(true)}\n}\n`,
+    define: () =>
+      `class A {\n  constructor(\n    public a: number,\n    public k: number,\n    public z: number,\n    public inner: Inner,\n  ) {}\n  ${methods(true)}\n}\n`,
     make: () => `return new A(1, 2, 3, new Inner());`,
     type: "A",
     proto: "A.prototype",
@@ -124,7 +179,8 @@ const holders: Holder[] = [
   },
   {
     name: "class-private-beside",
-    define: hasKey => `class A {\n  #hidden = 7;\n${fields(hasKey)}  #last = 8;\n  m(): string {\n    return "m" + this.#hidden + this.#last;\n  }\n  ${double(hasKey)}\n}\n`,
+    define: hasKey =>
+      `class A {\n  #hidden = 7;\n${fields(hasKey)}  #last = 8;\n  m(): string {\n    return "m" + this.#hidden + this.#last;\n  }\n  ${double(hasKey)}\n}\n`,
     make: () => `return new A();`,
     type: "A",
     proto: "A.prototype",
@@ -132,7 +188,8 @@ const holders: Holder[] = [
   },
   {
     name: "class-read-only-field",
-    define: () => `class A {\n  a = 1;\n  readonly k: number = 2;\n  z = 3;\n  inner = new Inner();\n  ${methods(true)}\n}\n`,
+    define: () =>
+      `class A {\n  a = 1;\n  readonly k: number = 2;\n  z = 3;\n  inner = new Inner();\n  ${methods(true)}\n}\n`,
     make: () => `return new A();`,
     type: "A",
     proto: "A.prototype",
@@ -142,7 +199,8 @@ const holders: Holder[] = [
   },
   {
     name: "subclass",
-    define: hasKey => `class Base {\n  a = 1;\n${hasKey ? "  k = 2;\n" : "  declare k?: number;\n"}  inner = new Inner();\n  ${methods(hasKey)}\n}\nclass A extends Base {\n  z = 3;\n}\n`,
+    define: hasKey =>
+      `class Base {\n  a = 1;\n${hasKey ? "  k = 2;\n" : "  declare k?: number;\n"}  inner = new Inner();\n  ${methods(hasKey)}\n}\nclass A extends Base {\n  z = 3;\n}\n`,
     make: () => `return new A();`,
     type: "A",
     proto: "A.prototype",
@@ -151,7 +209,8 @@ const holders: Holder[] = [
   },
   {
     name: "subclass-held-as-parent",
-    define: hasKey => `class Base {\n${fields(hasKey)}  ${methods(hasKey)}\n}\nclass A extends Base {\n  extra = 4;\n  m(): string {\n    return "m of the subclass";\n  }\n}\n`,
+    define: hasKey =>
+      `class Base {\n${fields(hasKey)}  ${methods(hasKey)}\n}\nclass A extends Base {\n  extra = 4;\n  m(): string {\n    return "m of the subclass";\n  }\n}\n`,
     make: () => `return new A();`,
     type: "Base",
     proto: "A.prototype",
@@ -160,7 +219,8 @@ const holders: Holder[] = [
   },
   {
     name: "abstract-parent",
-    define: hasKey => `abstract class Base {\n${fields(hasKey)}  abstract m(): string;\n  ${double(hasKey)}\n}\nclass A extends Base {\n  ${method}\n}\n`,
+    define: hasKey =>
+      `abstract class Base {\n${fields(hasKey)}  abstract m(): string;\n  ${double(hasKey)}\n}\nclass A extends Base {\n  ${method}\n}\n`,
     make: () => `return new A();`,
     type: "Base",
     proto: "A.prototype",
@@ -169,7 +229,8 @@ const holders: Holder[] = [
   },
   {
     name: "generic-class",
-    define: () => `class Cell<V> {\n  a = 1;\n  k: V;\n  z = 3;\n  inner = new Inner();\n  constructor(k: V) {\n    this.k = k;\n  }\n  ${method}\n}\n`,
+    define: () =>
+      `class Cell<V> {\n  a = 1;\n  k: V;\n  z = 3;\n  inner = new Inner();\n  constructor(k: V) {\n    this.k = k;\n  }\n  ${method}\n}\n`,
     make: () => `return new Cell(2);`,
     type: "Cell<number>",
     proto: "Cell.prototype",
@@ -190,7 +251,8 @@ const holders: Holder[] = [
   },
   {
     name: "field-on-the-prototype",
-    define: () => `interface A {\n  k: number;\n}\nclass A {\n  a = 1;\n  z = 3;\n  inner = new Inner();\n  ${methods(true)}\n}\nA.prototype.k = 2;\n`,
+    define: () =>
+      `interface A {\n  k: number;\n}\nclass A {\n  a = 1;\n  z = 3;\n  inner = new Inner();\n  ${methods(true)}\n}\nA.prototype.k = 2;\n`,
     make: () => `return new A();`,
     type: "A",
     proto: "A.prototype",
@@ -198,54 +260,118 @@ const holders: Holder[] = [
     needsKey: true,
   },
   // Values that satisfy a class's type without being instances of it.
-  { name: "proxy-held-as-class", define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`, make: () => `return new Proxy(new A(), {});`, type: "A", proto: "A.prototype", class: "A", isProxy: true },
+  {
+    name: "proxy-held-as-class",
+    define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`,
+    make: () => `return new Proxy(new A(), {});`,
+    type: "A",
+    proto: "A.prototype",
+    class: "A",
+    isProxy: true,
+  },
   {
     name: "logging-proxy-held-as-class",
-    define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\nconst handler: ProxyHandler<A> = ${loggingHandler};\n`,
+    define: hasKey =>
+      `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\nconst handler: ProxyHandler<A> = ${loggingHandler};\n`,
     make: () => `return new Proxy(new A(), handler);`,
     type: "A",
     proto: "A.prototype",
     class: "A",
     isProxy: true,
   },
-  { name: "literal-held-as-class", define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`, make: hasKey => `return ${literal(hasKey)};`, type: "A", class: "A" },
-  { name: "structured-clone-held-as-class", define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`, make: () => `return structuredClone(new A());`, type: "A", class: "A" },
-  { name: "assigned-copy-held-as-class", define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`, make: () => `return Object.assign({}, new A());`, type: "A", class: "A" },
+  {
+    name: "literal-held-as-class",
+    define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`,
+    make: hasKey => `return ${literal(hasKey)};`,
+    type: "A",
+    class: "A",
+  },
+  {
+    name: "structured-clone-held-as-class",
+    define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`,
+    make: () => `return structuredClone(new A());`,
+    type: "A",
+    class: "A",
+  },
+  {
+    name: "assigned-copy-held-as-class",
+    define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`,
+    make: () => `return Object.assign({}, new A());`,
+    type: "A",
+    class: "A",
+  },
   {
     name: "accessor-held-as-field",
     define: shape,
-    make: () => `return { a: 1, get k() { note("own get"); return 2; }, set k(v: number) { note("own set " + str(v)); }, z: 3, inner: new Inner(), m() { return "m"; }, double() { return this.k * 2; } };`,
+    make: () =>
+      `return { a: 1, get k() { note("own get"); return 2; }, set k(v: number) { note("own set " + str(v)); }, z: 3, inner: new Inner(), m() { return "m"; }, double() { return this.k * 2; } };`,
     type: "Shape",
     needsKey: true,
     hasTypedSetter: true,
   },
   { name: "interface-literal", define: shape, make: hasKey => `return ${literal(hasKey)};`, type: "Shape" },
-  { name: "interface-class", define: hasKey => `${shape(hasKey)}class A implements Shape {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`, make: () => `return new A();`, type: "Shape", proto: "A.prototype", class: "A" },
+  {
+    name: "interface-class",
+    define: hasKey => `${shape(hasKey)}class A implements Shape {\n${fields(hasKey)}  ${methods(hasKey)}\n}\n`,
+    make: () => `return new A();`,
+    type: "Shape",
+    proto: "A.prototype",
+    class: "A",
+  },
   {
     name: "interface-two-layouts",
-    define: hasKey => `${shape(hasKey)}class A implements Shape {\n${reversedFields(hasKey)}  ${methods(hasKey)}\n}\nlet turn = 0;\n`,
+    define: hasKey =>
+      `${shape(hasKey)}class A implements Shape {\n${reversedFields(hasKey)}  ${methods(hasKey)}\n}\nlet turn = 0;\n`,
     make: hasKey => `return turn++ & 1 ? new A() : ${literal(hasKey)};`,
     type: "Shape",
     class: "A",
   },
   {
     name: "type-alias-literal",
-    define: hasKey => `type Shape = { a: number; k${hasKey ? "" : "?"}: number; z: number; inner: Inner; m: () => string; double(): number };\n`,
-    make: hasKey => `return { a: 1, ${hasKey ? "k: 2, " : ""}z: 3, inner: new Inner(), m: () => "m", double() { return ${ownNumber(hasKey)} * 2; } };`,
+    define: hasKey =>
+      `type Shape = { a: number; k${hasKey ? "" : "?"}: number; z: number; inner: Inner; m: () => string; double(): number };\n`,
+    make: hasKey =>
+      `return { a: 1, ${hasKey ? "k: 2, " : ""}z: 3, inner: new Inner(), m: () => "m", double() { return ${ownNumber(hasKey)} * 2; } };`,
     type: "Shape",
   },
-  { name: "inferred-literal", define: () => `type Made = ReturnType<typeof make>;\n`, make: () => `return ${literal(true)};`, type: "Made", isInferred: true, needsKey: true },
+  {
+    name: "inferred-literal",
+    define: () => `type Made = ReturnType<typeof make>;\n`,
+    make: () => `return ${literal(true)};`,
+    type: "Made",
+    isInferred: true,
+    needsKey: true,
+  },
   {
     name: "union-of-two-classes",
-    define: hasKey => `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\nclass Other {\n${reversedFields(hasKey)}  ${methods(hasKey)}\n}\ntype Either = A | Other;\nlet turn = 0;\n`,
+    define: hasKey =>
+      `class A {\n${fields(hasKey)}  ${methods(hasKey)}\n}\nclass Other {\n${reversedFields(hasKey)}  ${methods(hasKey)}\n}\ntype Either = A | Other;\nlet turn = 0;\n`,
     make: () => `return turn++ & 1 ? new Other() : new A();`,
     type: "Either",
     class: "A",
   },
   { name: "array", define: () => "", make: () => `return [10, 20, 30];`, type: "number[]", isArray: true },
-  { name: "array-of-doubles", define: () => "", make: () => `return [1.5, 2.5, 3.5];`, type: "number[]", isArray: true },
-  { name: "array-of-length", define: () => "", make: () => `return new Array<number>(3);`, type: "number[]", isArray: true },
-  { name: "tuple", define: () => "", make: () => `return [10, 20, 30];`, type: "[number, number, number]", isArray: true },
+  {
+    name: "array-of-doubles",
+    define: () => "",
+    make: () => `return [1.5, 2.5, 3.5];`,
+    type: "number[]",
+    isArray: true,
+  },
+  {
+    name: "array-of-length",
+    define: () => "",
+    make: () => `return new Array<number>(3);`,
+    type: "number[]",
+    isArray: true,
+  },
+  {
+    name: "tuple",
+    define: () => "",
+    make: () => `return [10, 20, 30];`,
+    type: "[number, number, number]",
+    isArray: true,
+  },
   {
     name: "array-subclass",
     define: () => `class A extends Array<number> {\n  ${method}\n}\n`,
@@ -271,13 +397,23 @@ const getterAbove = `{ note("get above"); return "got above"; }`;
 const setterAbove = `{ note("set above " + str(v)); }`;
 const aboves: Above[] = [
   { name: "nothing-above" },
-  { name: "planted-accessor", planted: `{ get() ${getterAbove}, set(v) ${setterAbove}, enumerable: true, configurable: true }` },
+  {
+    name: "planted-accessor",
+    planted: `{ get() ${getterAbove}, set(v) ${setterAbove}, enumerable: true, configurable: true }`,
+  },
   { name: "planted-setter", planted: `{ set(v) ${setterAbove}, configurable: true }` },
   { name: "planted-getter", planted: `{ get() ${getterAbove}, configurable: true }` },
-  { name: "planted-read-only", planted: `{ value: "read-only above", writable: false, enumerable: true, configurable: true }` },
+  {
+    name: "planted-read-only",
+    planted: `{ value: "read-only above", writable: false, enumerable: true, configurable: true }`,
+  },
   { name: "planted-data", planted: `{ value: "data above", writable: true, enumerable: true, configurable: true }` },
   { name: "planted-far-setter", planted: `{ set(v) ${setterAbove}, configurable: true }`, isFar: true },
-  { name: "planted-far-read-only", planted: `{ value: "read-only above", writable: false, enumerable: true, configurable: true }`, isFar: true },
+  {
+    name: "planted-far-read-only",
+    planted: `{ value: "read-only above", writable: false, enumerable: true, configurable: true }`,
+    isFar: true,
+  },
 ];
 
 type Target = "itself" | "prototype" | "prototype-above";
@@ -313,7 +449,13 @@ type Descriptor = string | ((key: Key) => string);
 const accessor = `get() { note("get"); return "got"; }, set(v) { note("set " + str(v)); }`;
 const defines = (name: string, ...descriptors: Descriptor[]): Change => ({
   name,
-  text: s => descriptors.map(descriptor => `Object.defineProperty(${s.object}, ${s.keyText}, ${typeof descriptor === "string" ? descriptor : descriptor(s.key)});\n`).join(""),
+  text: s =>
+    descriptors
+      .map(
+        descriptor =>
+          `Object.defineProperty(${s.object}, ${s.keyText}, ${typeof descriptor === "string" ? descriptor : descriptor(s.key)});\n`,
+      )
+      .join(""),
 });
 /** A store through the alias that allows the value. */
 const stores = (name: string, value: string, fits: (key: Key) => boolean): Change => ({
@@ -322,9 +464,22 @@ const stores = (name: string, value: string, fits: (key: Key) => boolean): Chang
   text: s => `${s.key.at(s.object)} = ${value};\n`,
   namesKey: true,
 });
-const setsPrototype = (name: string, prototype: (s: Site) => string, before?: string): Change => ({ name, text: s => `Object.setPrototypeOf(${s.object}, ${prototype(s)});\n`, before, namesKey: true });
-const adds = (count: number): Change => ({ name: `add-${count}`, text: s => `for (let i = 0; i < ${count}; i++) Reflect.set(${s.object}, "p" + i, i);\n` });
-const onArray = (name: string, call: string): Change => ({ name, alias: exactAlias, text: s => `${s.object}.${call};\n`, needsArray: true });
+const setsPrototype = (name: string, prototype: (s: Site) => string, before?: string): Change => ({
+  name,
+  text: s => `Object.setPrototypeOf(${s.object}, ${prototype(s)});\n`,
+  before,
+  namesKey: true,
+});
+const adds = (count: number): Change => ({
+  name: `add-${count}`,
+  text: s => `for (let i = 0; i < ${count}; i++) Reflect.set(${s.object}, "p" + i, i);\n`,
+});
+const onArray = (name: string, call: string): Change => ({
+  name,
+  alias: exactAlias,
+  text: s => `${s.object}.${call};\n`,
+  needsArray: true,
+});
 const isNumber = (key: Key) => key.type === "number";
 const proxyAbove = `new Proxy({}, {
   get(target, key, receiver) { note("above get " + String(key)); return undefined; },
@@ -334,9 +489,15 @@ const proxyAbove = `new Proxy({}, {
 
 const changes: Change[] = [
   defines("define-data", `{ value: "defined", writable: true, enumerable: true, configurable: true }`),
-  defines("define-same-type", key => `{ value: ${key.sameTypeValue}, writable: true, enumerable: true, configurable: true }`),
+  defines(
+    "define-same-type",
+    key => `{ value: ${key.sameTypeValue}, writable: true, enumerable: true, configurable: true }`,
+  ),
   defines("define-read-only", `{ value: "read-only", writable: false, enumerable: true, configurable: true }`),
-  defines("define-read-only-same-type", key => `{ value: ${key.sameTypeValue}, writable: false, enumerable: true, configurable: true }`),
+  defines(
+    "define-read-only-same-type",
+    key => `{ value: ${key.sameTypeValue}, writable: false, enumerable: true, configurable: true }`,
+  ),
   defines("define-hidden", `{ value: "hidden", writable: true, enumerable: false, configurable: true }`),
   defines("define-permanent", `{ value: "permanent", writable: true, enumerable: true, configurable: false }`),
   defines("define-value-alone", `{ value: "bare" }`),
@@ -346,20 +507,62 @@ const changes: Change[] = [
   defines("switch-off-configurable", `{ configurable: false }`),
   defines("switch-off-one-by-one", `{ writable: false }`, `{ enumerable: false }`, `{ configurable: false }`),
   defines("define-accessor", `{ ${accessor}, enumerable: true, configurable: true }`),
-  defines("define-accessor-of-same-type", key => `{ get() { note("get"); return ${key.sameTypeValue}; }, set(v) { note("set " + str(v)); }, enumerable: true, configurable: true }`),
+  defines(
+    "define-accessor-of-same-type",
+    key =>
+      `{ get() { note("get"); return ${key.sameTypeValue}; }, set(v) { note("set " + str(v)); }, enumerable: true, configurable: true }`,
+  ),
   defines("define-getter", `{ get() { note("get"); return "got"; }, enumerable: true, configurable: true }`),
-  defines("define-getter-of-same-type", key => `{ get() { note("get"); return ${key.sameTypeValue}; }, enumerable: true, configurable: true }`),
+  defines(
+    "define-getter-of-same-type",
+    key => `{ get() { note("get"); return ${key.sameTypeValue}; }, enumerable: true, configurable: true }`,
+  ),
   defines("define-setter", `{ set(v) { note("set " + str(v)); }, enumerable: true, configurable: true }`),
   defines("define-hidden-accessor", `{ ${accessor}, enumerable: false, configurable: true }`),
-  defines("define-accessor-that-throws", `{ get() { note("get"); throw new RangeError("get"); }, set(v) { note("set"); throw new RangeError("set"); }, enumerable: true, configurable: true }`),
-  defines("accessor-then-data", `{ ${accessor}, enumerable: true, configurable: true }`, `{ value: "data", writable: true }`),
-  defines("data-then-accessor", `{ value: "data", writable: true, enumerable: true, configurable: true }`, `{ ${accessor} }`),
-  { name: "reflect-define", text: s => `note("defined " + Reflect.defineProperty(${s.object}, ${s.keyText}, { value: "reflected", writable: false, enumerable: true, configurable: false }));\nnote("again " + Reflect.defineProperty(${s.object}, ${s.keyText}, { value: "other" }));\n` },
-  { name: "define-properties", text: s => `Object.defineProperties(${s.object}, { extra: { value: 1, enumerable: true }, ${s.key.inLiteral}: { ${accessor}, enumerable: true, configurable: true } });\n`, namesKey: true },
+  defines(
+    "define-accessor-that-throws",
+    `{ get() { note("get"); throw new RangeError("get"); }, set(v) { note("set"); throw new RangeError("set"); }, enumerable: true, configurable: true }`,
+  ),
+  defines(
+    "accessor-then-data",
+    `{ ${accessor}, enumerable: true, configurable: true }`,
+    `{ value: "data", writable: true }`,
+  ),
+  defines(
+    "data-then-accessor",
+    `{ value: "data", writable: true, enumerable: true, configurable: true }`,
+    `{ ${accessor} }`,
+  ),
+  {
+    name: "reflect-define",
+    text: s =>
+      `note("defined " + Reflect.defineProperty(${s.object}, ${s.keyText}, { value: "reflected", writable: false, enumerable: true, configurable: false }));\nnote("again " + Reflect.defineProperty(${s.object}, ${s.keyText}, { value: "other" }));\n`,
+  },
+  {
+    name: "define-properties",
+    text: s =>
+      `Object.defineProperties(${s.object}, { extra: { value: 1, enumerable: true }, ${s.key.inLiteral}: { ${accessor}, enumerable: true, configurable: true } });\n`,
+    namesKey: true,
+  },
 
-  { name: "delete", alias: looseAlias, text: s => `note("deleted " + delete ${s.key.at(s.object)});\n`, namesKey: true },
-  { name: "delete-twice", alias: looseAlias, text: s => `note("deleted " + delete ${s.key.at(s.object)});\nnote("deleted " + delete ${s.key.at(s.object)});\n`, namesKey: true },
-  { name: "delete-and-store", alias: looseAlias, text: s => `delete ${s.key.at(s.object)};\n${s.key.at(s.object)} = ${s.key.sameTypeValue};\n`, namesKey: true },
+  {
+    name: "delete",
+    alias: looseAlias,
+    text: s => `note("deleted " + delete ${s.key.at(s.object)});\n`,
+    namesKey: true,
+  },
+  {
+    name: "delete-twice",
+    alias: looseAlias,
+    text: s => `note("deleted " + delete ${s.key.at(s.object)});\nnote("deleted " + delete ${s.key.at(s.object)});\n`,
+    namesKey: true,
+  },
+  {
+    name: "delete-and-store",
+    alias: looseAlias,
+    text: s => `delete ${s.key.at(s.object)};\n${s.key.at(s.object)} = ${s.key.sameTypeValue};\n`,
+    namesKey: true,
+  },
   { name: "reflect-delete", text: s => `note("deleted " + Reflect.deleteProperty(${s.object}, ${s.keyText}));\n` },
 
   stores("store-number", `9`, isNumber),
@@ -374,44 +577,113 @@ const changes: Change[] = [
   { ...stores("store-literal-of-the-type", `{ w() { return 70; }, v: 7 }`, () => true), needsObject: true },
   { ...stores("store-proxy-of-the-type", `new Proxy(new Inner(), {})`, () => true), needsObject: true },
   { ...stores("store-instance-of-another-class", `new OtherInner()`, () => false), needsObject: true },
-  { name: "change-the-object-it-holds", alias: exactAlias, text: s => `Object.defineProperty(${s.key.at(s.object)}, "v", { get() { note("get v"); return 8; }, configurable: true });\n`, namesKey: true, needsObject: true },
-  { name: "increment", alias: exactAlias, text: s => `${s.key.at(s.object)}++;\n`, namesKey: true, needsKey: true, needsNumber: true },
+  {
+    name: "change-the-object-it-holds",
+    alias: exactAlias,
+    text: s =>
+      `Object.defineProperty(${s.key.at(s.object)}, "v", { get() { note("get v"); return 8; }, configurable: true });\n`,
+    namesKey: true,
+    needsObject: true,
+  },
+  {
+    name: "increment",
+    alias: exactAlias,
+    text: s => `${s.key.at(s.object)}++;\n`,
+    namesKey: true,
+    needsKey: true,
+    needsNumber: true,
+  },
 
   { name: "freeze", text: s => `Object.freeze(${s.object});\n` },
   { name: "seal", text: s => `Object.seal(${s.object});\n` },
   { name: "prevent-extensions", text: s => `Object.preventExtensions(${s.object});\n` },
   { name: "reflect-prevent-extensions", text: s => `note("prevented " + Reflect.preventExtensions(${s.object}));\n` },
-  { name: "accessor-then-freeze", text: s => `Object.defineProperty(${s.object}, ${s.keyText}, { ${accessor}, enumerable: true, configurable: true });\nObject.freeze(${s.object});\n` },
+  {
+    name: "accessor-then-freeze",
+    text: s =>
+      `Object.defineProperty(${s.object}, ${s.keyText}, { ${accessor}, enumerable: true, configurable: true });\nObject.freeze(${s.object});\n`,
+  },
 
   setsPrototype("prototype-to-null", () => `null`),
   setsPrototype("prototype-to-empty", () => `{}`),
-  setsPrototype("prototype-to-data", s => (s.key.isMethod ? `{ m() { return "other m"; } }` : `{ ${s.key.inLiteral}: "inherited", m() { return "other m"; } }`)),
-  setsPrototype("prototype-to-accessor", s => `{ get ${s.key.inLiteral}() { note("get above"); return "got above"; }, set ${s.key.inLiteral}(v: unknown) { note("set above " + str(v)); } }`),
+  setsPrototype("prototype-to-data", s =>
+    s.key.isMethod ? `{ m() { return "other m"; } }` : `{ ${s.key.inLiteral}: "inherited", m() { return "other m"; } }`,
+  ),
+  setsPrototype(
+    "prototype-to-accessor",
+    s =>
+      `{ get ${s.key.inLiteral}() { note("get above"); return "got above"; }, set ${s.key.inLiteral}(v: unknown) { note("set above " + str(v)); } }`,
+  ),
   setsPrototype("prototype-to-getter", s => `{ get ${s.key.inLiteral}() { note("get above"); return "got above"; } }`),
   setsPrototype("prototype-to-read-only", s => `Object.freeze({ ${s.key.inLiteral}: "frozen above" })`),
   setsPrototype("prototype-to-proxy", () => proxyAbove),
   setsPrototype("prototype-to-its-heir", s => `Object.create(${s.object})`),
-  setsPrototype("prototype-to-another-class", () => `Stranger.prototype`, `class Stranger {\n  m(): string {\n    return "m of a stranger";\n  }\n}\n`),
-  { name: "prototype-by-reflect", text: s => `note("set " + Reflect.setPrototypeOf(${s.object}, { set ${s.key.inLiteral}(v: unknown) { note("set above " + str(v)); } }));\n`, namesKey: true },
-  { name: "prototype-away-and-back", text: s => `const kept: object | null = Object.getPrototypeOf(${s.object});\nObject.setPrototypeOf(${s.object}, null);\nObject.setPrototypeOf(${s.object}, kept);\n` },
+  setsPrototype(
+    "prototype-to-another-class",
+    () => `Stranger.prototype`,
+    `class Stranger {\n  m(): string {\n    return "m of a stranger";\n  }\n}\n`,
+  ),
+  {
+    name: "prototype-by-reflect",
+    text: s =>
+      `note("set " + Reflect.setPrototypeOf(${s.object}, { set ${s.key.inLiteral}(v: unknown) { note("set above " + str(v)); } }));\n`,
+    namesKey: true,
+  },
+  {
+    name: "prototype-away-and-back",
+    text: s =>
+      `const kept: object | null = Object.getPrototypeOf(${s.object});\nObject.setPrototypeOf(${s.object}, null);\nObject.setPrototypeOf(${s.object}, kept);\n`,
+  },
 
   adds(1),
   adds(7),
   adds(65),
   adds(1025),
-  { name: "assign", text: s => `Object.assign(${s.object}, { early: 1, ${s.key.inLiteral}: "assigned", late: 2 });\n`, namesKey: true },
-  { name: "assign-same-type", text: s => `Object.assign(${s.object}, { ${s.key.inLiteral}: ${s.key.sameTypeValue} });\n`, namesKey: true },
-  { name: "assign-undefined", text: s => `const given: { ${s.key.inLiteral}?: ${s.key.type} } = { ${s.key.inLiteral}: undefined };\nObject.assign(${s.object}, given);\n`, namesKey: true },
-  { name: "assign-from-getter", text: s => `Object.assign(${s.object}, { get ${s.key.inLiteral}() { note("source get"); return "from getter"; } });\n`, namesKey: true },
+  {
+    name: "assign",
+    text: s => `Object.assign(${s.object}, { early: 1, ${s.key.inLiteral}: "assigned", late: 2 });\n`,
+    namesKey: true,
+  },
+  {
+    name: "assign-same-type",
+    text: s => `Object.assign(${s.object}, { ${s.key.inLiteral}: ${s.key.sameTypeValue} });\n`,
+    namesKey: true,
+  },
+  {
+    name: "assign-undefined",
+    text: s =>
+      `const given: { ${s.key.inLiteral}?: ${s.key.type} } = { ${s.key.inLiteral}: undefined };\nObject.assign(${s.object}, given);\n`,
+    namesKey: true,
+  },
+  {
+    name: "assign-from-getter",
+    text: s =>
+      `Object.assign(${s.object}, { get ${s.key.inLiteral}() { note("source get"); return "from getter"; } });\n`,
+    namesKey: true,
+  },
   { name: "reflect-set", text: s => `note("set " + Reflect.set(${s.object}, ${s.keyText}, "reflected"));\n` },
-  { name: "reflect-set-same-type", text: s => `note("set " + Reflect.set(${s.object}, ${s.keyText}, ${s.key.sameTypeValue}));\n` },
-  { name: "reflect-set-as-receiver", text: s => `note("set " + Reflect.set({}, ${s.keyText}, "reflected", ${s.object}));\n` },
-  { name: "reflect-set-for-another-receiver", text: s => `const receiver = {};\nnote("set " + Reflect.set(${s.object}, ${s.keyText}, "reflected", receiver));\nnote("receiver has " + Reflect.ownKeys(receiver).length);\n` },
+  {
+    name: "reflect-set-same-type",
+    text: s => `note("set " + Reflect.set(${s.object}, ${s.keyText}, ${s.key.sameTypeValue}));\n`,
+  },
+  {
+    name: "reflect-set-as-receiver",
+    text: s => `note("set " + Reflect.set({}, ${s.keyText}, "reflected", ${s.object}));\n`,
+  },
+  {
+    name: "reflect-set-for-another-receiver",
+    text: s =>
+      `const receiver = {};\nnote("set " + Reflect.set(${s.object}, ${s.keyText}, "reflected", receiver));\nnote("receiver has " + Reflect.ownKeys(receiver).length);\n`,
+  },
 
   { name: "length-to-zero", alias: exactAlias, text: s => `${s.object}.length = 0;\n`, needsArray: true },
   { name: "length-shrinks", alias: exactAlias, text: s => `${s.object}.length = 1;\n`, needsArray: true },
   { name: "length-grows", alias: exactAlias, text: s => `${s.object}.length = 9;\n`, needsArray: true },
-  { name: "length-read-only", text: s => `Object.defineProperty(${s.object}, "length", { writable: false });\n`, needsArray: true },
+  {
+    name: "length-read-only",
+    text: s => `Object.defineProperty(${s.object}, "length", { writable: false });\n`,
+    needsArray: true,
+  },
   { name: "make-hole", alias: looseAlias, text: s => `delete ${s.object}[1];\n`, needsArray: true },
   { name: "store-past-the-end", alias: exactAlias, text: s => `${s.object}[5] = 50;\n`, needsArray: true },
   { name: "store-far-past-the-end", alias: exactAlias, text: s => `${s.object}[100000] = 50;\n`, needsArray: true },
@@ -464,40 +736,124 @@ const looks: Look[] = [
   { name: "read-twice", text: s => `seen = str(${s.key.at(s.object)}) + " " + str(${s.key.at(s.object)});\n` },
   { name: "type-of", text: s => `seen = typeof ${s.key.at(s.object)};\n` },
   { name: "add-one", text: s => `seen = str(${asNumber(s)} + 1);\n`, needsNumber: true },
-  { name: "to-fixed", text: s => (s.isRequired ? `seen = ${s.key.at(s.object)}.toFixed(1);\n` : `seen = str(${s.key.at(s.object)}?.toFixed(1));\n`), needsNumber: true },
-  { name: "passed-to-typed-function", before: `function twice(n: number): number {\n  return n * 2;\n}\n`, text: s => `seen = str(twice(${asNumber(s)}));\n`, needsNumber: true },
-  { name: "compared", text: s => `seen = str(${s.key.at(s.object)} === 2) + " " + str(${s.key.at(s.object)} > 1);\n`, needsNumber: true, needsRequiredKey: true },
-  { name: "summed-in-a-loop", text: s => `let sum = 0;\nfor (let i = 0; i < 100; i++) sum += ${asNumber(s)};\nseen = str(sum);\n`, needsNumber: true },
+  {
+    name: "to-fixed",
+    text: s =>
+      s.isRequired ? `seen = ${s.key.at(s.object)}.toFixed(1);\n` : `seen = str(${s.key.at(s.object)}?.toFixed(1));\n`,
+    needsNumber: true,
+  },
+  {
+    name: "passed-to-typed-function",
+    before: `function twice(n: number): number {\n  return n * 2;\n}\n`,
+    text: s => `seen = str(twice(${asNumber(s)}));\n`,
+    needsNumber: true,
+  },
+  {
+    name: "compared",
+    text: s => `seen = str(${s.key.at(s.object)} === 2) + " " + str(${s.key.at(s.object)} > 1);\n`,
+    needsNumber: true,
+    needsRequiredKey: true,
+  },
+  {
+    name: "summed-in-a-loop",
+    text: s => `let sum = 0;\nfor (let i = 0; i < 100; i++) sum += ${asNumber(s)};\nseen = str(sum);\n`,
+    needsNumber: true,
+  },
   { name: "read-in-template", text: s => `seen = \`\${${s.key.at(s.object)}}\`;\n`, needsNumber: true },
-  { name: "destructure", text: s => `const { ${s.key.inLiteral}: taken = -1 } = ${s.object};\nseen = str(taken);\n`, needsNumber: true, refusesArray: true },
+  {
+    name: "destructure",
+    text: s => `const { ${s.key.inLiteral}: taken = -1 } = ${s.object};\nseen = str(taken);\n`,
+    needsNumber: true,
+    refusesArray: true,
+  },
   { name: "call-method", text: s => `seen = str(${s.object}.m());\n`, refusesArray: true },
-  { name: "method-reads-field", text: s => `seen = str(${s.object}.double());\n`, needsNumber: true, needsDouble: true },
+  {
+    name: "method-reads-field",
+    text: s => `seen = str(${s.object}.double());\n`,
+    needsNumber: true,
+    needsDouble: true,
+  },
   { name: "field-of-the-object-it-holds", text: s => `seen = str(${s.key.at(s.object)}.v + 1);\n`, needsObject: true },
   { name: "method-of-the-object-it-holds", text: s => `seen = str(${s.key.at(s.object)}.w());\n`, needsObject: true },
-  { name: "field-of-the-object-it-holds-in-a-loop", text: s => `let sum = 0;\nfor (let i = 0; i < 100; i++) sum += ${s.key.at(s.object)}.v;\nseen = str(sum);\n`, needsObject: true },
-  { name: "method-compared-with-itself", text: s => `const taken = ${s.object}.m;\nseen = str(taken === ${s.object}.m) + " " + str(${s.object}.m === ${s.object}.m);\n`, refusesArray: true },
-  { name: "method-taken-off", text: s => `const taken = ${s.key.at(s.object)};\nseen = str(taken());\n`, needsMethod: true },
+  {
+    name: "field-of-the-object-it-holds-in-a-loop",
+    text: s => `let sum = 0;\nfor (let i = 0; i < 100; i++) sum += ${s.key.at(s.object)}.v;\nseen = str(sum);\n`,
+    needsObject: true,
+  },
+  {
+    name: "method-compared-with-itself",
+    text: s =>
+      `const taken = ${s.object}.m;\nseen = str(taken === ${s.object}.m) + " " + str(${s.object}.m === ${s.object}.m);\n`,
+    refusesArray: true,
+  },
+  {
+    name: "method-taken-off",
+    text: s => `const taken = ${s.key.at(s.object)};\nseen = str(taken());\n`,
+    needsMethod: true,
+  },
   { name: "in", text: s => `seen = str(${s.key.constant} in ${s.object});\n` },
   { name: "has-own", text: s => `seen = str(Object.hasOwn(${s.object}, ${s.key.constant}));\n` },
   { name: "keys", text: s => `seen = listed(Object.keys(${s.object}));\n`, helpers: ["listed"] },
-  { name: "for-in", text: s => `const found: string[] = [];\nfor (const key in ${s.object}) found.push(key);\nseen = listed(found);\n`, helpers: ["listed"] },
+  {
+    name: "for-in",
+    text: s => `const found: string[] = [];\nfor (const key in ${s.object}) found.push(key);\nseen = listed(found);\n`,
+    helpers: ["listed"],
+  },
   { name: "json", text: s => `seen = shortened(str(JSON.stringify(${s.object})));\n`, helpers: ["listed"] },
   { name: "spread", text: s => `seen = contents({ ...${s.object} });\n`, helpers: ["listed", "contents"] },
-  { name: "descriptor", text: s => `seen = described(Object.getOwnPropertyDescriptor(${s.object}, ${s.key.constant}));\n`, helpers: ["described"] },
-  { name: "integrity", text: s => `seen = Object.isFrozen(${s.object}) + " " + Object.isSealed(${s.object}) + " " + Object.isExtensible(${s.object});\n` },
+  {
+    name: "descriptor",
+    text: s => `seen = described(Object.getOwnPropertyDescriptor(${s.object}, ${s.key.constant}));\n`,
+    helpers: ["described"],
+  },
+  {
+    name: "integrity",
+    text: s =>
+      `seen = Object.isFrozen(${s.object}) + " " + Object.isSealed(${s.object}) + " " + Object.isExtensible(${s.object});\n`,
+  },
   { name: "instance-of", text: s => `seen = str(${s.object} instanceof ${s.holder.class});\n`, needsClass: true },
   { name: "neighbors", text: s => `seen = str(${s.object}.a) + " " + str(${s.object}.z);\n`, refusesArray: true },
   { name: "length", text: s => `seen = str(${s.object}.length);\n`, needsArray: true },
-  { name: "elements", text: s => `const found: string[] = [];\nfor (let i = 0; i < ${s.object}.length && i < 12; i++) found.push(str(${s.object}[i]));\nseen = listed(found);\n`, helpers: ["listed"], needsArray: true },
-  { name: "sum-of-elements", text: s => `let sum = 0;\nfor (const element of ${s.object}) sum += element;\nseen = str(sum);\n`, needsArray: true },
-  { name: "sum-by-index", text: s => `let sum = 0;\nfor (let i = 0; i < ${s.object}.length && i < 12; i++) sum += ${s.object}[i];\nseen = str(sum);\n`, needsArray: true },
+  {
+    name: "elements",
+    text: s =>
+      `const found: string[] = [];\nfor (let i = 0; i < ${s.object}.length && i < 12; i++) found.push(str(${s.object}[i]));\nseen = listed(found);\n`,
+    helpers: ["listed"],
+    needsArray: true,
+  },
+  {
+    name: "sum-of-elements",
+    text: s => `let sum = 0;\nfor (const element of ${s.object}) sum += element;\nseen = str(sum);\n`,
+    needsArray: true,
+  },
+  {
+    name: "sum-by-index",
+    text: s =>
+      `let sum = 0;\nfor (let i = 0; i < ${s.object}.length && i < 12; i++) sum += ${s.object}[i];\nseen = str(sum);\n`,
+    needsArray: true,
+  },
   { name: "join", text: s => `seen = shortened(${s.object}.join());\n`, helpers: ["listed"], needsArray: true },
 
   // Inspections that read nothing: only a side effect shows.
-  { name: "store", text: s => `${s.key.at(s.object)} = ${s.key.storedValue};\nseen = "stored";\n`, needsWritableKey: true },
-  { name: "store-twice", text: s => `${s.key.at(s.object)} = 5;\n${s.key.at(s.object)} = 6;\nseen = "stored";\n`, needsNumber: true, needsWritableKey: true },
+  {
+    name: "store",
+    text: s => `${s.key.at(s.object)} = ${s.key.storedValue};\nseen = "stored";\n`,
+    needsWritableKey: true,
+  },
+  {
+    name: "store-twice",
+    text: s => `${s.key.at(s.object)} = 5;\n${s.key.at(s.object)} = 6;\nseen = "stored";\n`,
+    needsNumber: true,
+    needsWritableKey: true,
+  },
   { name: "store-neighbor", text: s => `${s.object}.z = 5;\nseen = "stored";\n`, refusesArray: true },
-  { name: "increment", text: s => `${s.key.at(s.object)}++;\nseen = "incremented";\n`, needsNumber: true, needsRequiredKey: true, needsWritableKey: true },
+  {
+    name: "increment",
+    text: s => `${s.key.at(s.object)}++;\nseen = "incremented";\n`,
+    needsNumber: true,
+    needsRequiredKey: true,
+    needsWritableKey: true,
+  },
   { name: "read-unused", text: s => `${s.key.at(s.object)};\nseen = "read";\n` },
   { name: "make-another", text: () => `make();\nseen = "made";\n` },
   { name: "push", text: s => `seen = "pushed " + ${s.object}.push(40);\n`, needsArray: true },
@@ -533,7 +889,8 @@ const inFunction = (body: string, isAsync = false) =>
  * The object is created, `setup` stores the typed reference somewhere, and the object is inspected through `reference`
  * before and after `between`, which defaults to the mutation.
  */
-const held = (p: Parts, reference: string, setup = "", between = p.change(p.subject("o"))) => `const o: ${p.type} = ${p.make};\n${setup}${p.look(reference, `"before"`)}${between}${p.look(reference, `"after"`)}`;
+const held = (p: Parts, reference: string, setup = "", between = p.change(p.subject("o"))) =>
+  `const o: ${p.type} = ${p.make};\n${setup}${p.look(reference, `"before"`)}${between}${p.look(reference, `"after"`)}`;
 const printWhenItDiffers = `if (line !== last || i === 150) {\nprint(i + ": " + line);\nlast = line;\n}\n`;
 const once = (body: string) => `if (!isDone) {\nisDone = true;\n${body}}\n`;
 
@@ -563,43 +920,68 @@ const triggers: Trigger[] = [
   { name: "in-generator-step", text: body => `(function* () {\n${body}yield 1;\n})().next();\n` },
   { name: "after-await", text: body => `await null;\n${body}`, isAsync: true },
   { name: "in-then", text: body => `await Promise.resolve().then(() => {\n${body}});\n`, isAsync: true },
-  { name: "in-another-task", text: body => `const other = (async () => {\nawait null;\n${body}})();\nawait other;\n`, isAsync: true },
+  {
+    name: "in-another-task",
+    text: body => `const other = (async () => {\nawait null;\n${body}})();\nawait other;\n`,
+    isAsync: true,
+  },
 ];
 
 const places: Place[] = [
-  { name: "before-first-use", text: p => inFunction(`const o: ${p.type} = ${p.make};\n${p.change(p.subject("o"))}${p.look("o", `"after"`)}`) },
-  { name: "before-first-instance", text: p => inFunction(`${p.change(p.subject("o"))}const o: ${p.type} = ${p.make};\n${p.look("o", `"after"`)}`), needsOtherTarget: true },
+  {
+    name: "before-first-use",
+    text: p => inFunction(`const o: ${p.type} = ${p.make};\n${p.change(p.subject("o"))}${p.look("o", `"after"`)}`),
+  },
+  {
+    name: "before-first-instance",
+    text: p => inFunction(`${p.change(p.subject("o"))}const o: ${p.type} = ${p.make};\n${p.look("o", `"after"`)}`),
+    needsOtherTarget: true,
+  },
   { name: "between-uses", text: p => inFunction(held(p, "o")) },
   {
     name: "between-instances",
     text: p =>
-      inFunction(`const first: ${p.type} = ${p.make};\n${p.look("first", `"first before"`)}${p.change(p.subject("first"))}const second: ${p.type} = ${p.make};\n${p.look("second", `"second"`)}${p.look("first", `"first after"`)}`),
+      inFunction(
+        `const first: ${p.type} = ${p.make};\n${p.look("first", `"first before"`)}${p.change(p.subject("first"))}const second: ${p.type} = ${p.make};\n${p.look("second", `"second"`)}${p.look("first", `"first after"`)}`,
+      ),
   },
   { name: "held-in-second-variable", text: p => inFunction(held(p, "kept", `const kept: ${p.type} = o;\n`)) },
-  { name: "held-in-field", text: p => inFunction(held(p, "box.held", `const box: { held: ${p.type} } = { held: o };\n`)) },
+  {
+    name: "held-in-field",
+    text: p => inFunction(held(p, "box.held", `const box: { held: ${p.type} } = { held: o };\n`)),
+  },
   {
     name: "held-in-class-field",
-    text: p => `class Box {\n  held: ${p.type};\n  constructor(held: ${p.type}) {\n    this.held = held;\n  }\n}\n${inFunction(held(p, "box.held", `const box = new Box(o);\n`))}`,
+    text: p =>
+      `class Box {\n  held: ${p.type};\n  constructor(held: ${p.type}) {\n    this.held = held;\n  }\n}\n${inFunction(held(p, "box.held", `const box = new Box(o);\n`))}`,
   },
   {
     name: "held-in-private-field",
-    text: p => `class Box {\n  #held: ${p.type};\n  constructor(held: ${p.type}) {\n    this.#held = held;\n  }\n  take(): ${p.type} {\n    return this.#held;\n  }\n}\n${inFunction(held(p, "box.take()", `const box = new Box(o);\n`))}`,
+    text: p =>
+      `class Box {\n  #held: ${p.type};\n  constructor(held: ${p.type}) {\n    this.#held = held;\n  }\n  take(): ${p.type} {\n    return this.#held;\n  }\n}\n${inFunction(held(p, "box.take()", `const box = new Box(o);\n`))}`,
   },
   { name: "held-in-element", text: p => inFunction(held(p, "list[0]", `const list: Array<${p.type}> = [o];\n`)) },
   {
     name: "held-in-map",
     text: p => {
-      const lookAt = (label: string) => `{\nconst got = table.get("held");\nif (got !== undefined) {\n${p.look("got", label)}}\n}\n`;
-      return inFunction(`const o: ${p.type} = ${p.make};\nconst table = new Map<string, ${p.type}>();\ntable.set("held", o);\n${lookAt(`"before"`)}${p.change(p.subject("o"))}${lookAt(`"after"`)}`);
+      const lookAt = (label: string) =>
+        `{\nconst got = table.get("held");\nif (got !== undefined) {\n${p.look("got", label)}}\n}\n`;
+      return inFunction(
+        `const o: ${p.type} = ${p.make};\nconst table = new Map<string, ${p.type}>();\ntable.set("held", o);\n${lookAt(`"before"`)}${p.change(p.subject("o"))}${lookAt(`"after"`)}`,
+      );
     },
   },
   {
     name: "held-in-captured-variable",
-    text: p => inFunction(`const o: ${p.type} = ${p.make};\nconst peek = (label: string): void => {\n${locals}${p.look("o", "label")}};\npeek("before");\n${p.change(p.subject("o"))}peek("after");\n`),
+    text: p =>
+      inFunction(
+        `const o: ${p.type} = ${p.make};\nconst peek = (label: string): void => {\n${locals}${p.look("o", "label")}};\npeek("before");\n${p.change(p.subject("o"))}peek("after");\n`,
+      ),
   },
   {
     name: "look-in-callee",
-    text: p => `function report(x: ${p.type}, label: string): void {\n${locals}${p.look("x", "label")}}\n${inFunction(`const o: ${p.type} = ${p.make};\nreport(o, "before");\n${p.change(p.subject("o"))}report(o, "after");\n`)}`,
+    text: p =>
+      `function report(x: ${p.type}, label: string): void {\n${locals}${p.look("x", "label")}}\n${inFunction(`const o: ${p.type} = ${p.make};\nreport(o, "before");\n${p.change(p.subject("o"))}report(o, "after");\n`)}`,
   },
   {
     name: "held-in-this",
@@ -608,20 +990,36 @@ const places: Place[] = [
   },
   {
     name: "held-in-module-variable",
-    text: p => `const shared: ${p.type} = ${p.make};\nfunction report(label: string): void {\n${locals}${p.look("shared", "label")}}\n${inFunction(`report("before");\n${p.change(p.subject("shared"))}report("after");\n`)}`,
+    text: p =>
+      `const shared: ${p.type} = ${p.make};\nfunction report(label: string): void {\n${locals}${p.look("shared", "label")}}\n${inFunction(`report("before");\n${p.change(p.subject("shared"))}report("after");\n`)}`,
   },
   {
     name: "held-in-narrowed-union",
-    text: p => inFunction(`const maybe: ${p.type} | null = count >= 0 ? ${p.make} : null;\nif (maybe !== null) {\n${p.look("maybe", `"before"`)}${p.change(p.subject("maybe"))}${p.look("maybe", `"after"`)}}\n`),
+    text: p =>
+      inFunction(
+        `const maybe: ${p.type} | null = count >= 0 ? ${p.make} : null;\nif (maybe !== null) {\n${p.look("maybe", `"before"`)}${p.change(p.subject("maybe"))}${p.look("maybe", `"after"`)}}\n`,
+      ),
   },
   {
     name: "one-of-many",
-    text: p => inFunction(`const all: Array<${p.type}> = [];\nfor (let i = 0; i < 6; i++) all.push(${p.make});\n${p.change(p.subject("all[3]"))}for (let i = 0; i < 6; i++) {\nconst o = all[i];\n${p.look("o", `"object " + i`)}}\n`),
+    text: p =>
+      inFunction(
+        `const all: Array<${p.type}> = [];\nfor (let i = 0; i < 6; i++) all.push(${p.make});\n${p.change(p.subject("all[3]"))}for (let i = 0; i < 6; i++) {\nconst o = all[i];\n${p.look("o", `"object " + i`)}}\n`,
+      ),
   },
-  { name: "on-one-path", text: p => inFunction(`for (let i = 0; i < 4; i++) {\nconst o: ${p.type} = ${p.make};\nif (i & 1) {\n${p.change(p.subject("o"))}}\n${p.look("o", `"round " + i`)}}\n`) },
+  {
+    name: "on-one-path",
+    text: p =>
+      inFunction(
+        `for (let i = 0; i < 4; i++) {\nconst o: ${p.type} = ${p.make};\nif (i & 1) {\n${p.change(p.subject("o"))}}\n${p.look("o", `"round " + i`)}}\n`,
+      ),
+  },
   {
     name: "at-iteration",
-    text: p => inFunction(`const o: ${p.type} = ${p.make};\nlet last = "";\nfor (let i = 0; i < 300; i++) {\nif (i === 150) {\n${p.change(p.subject("o"))}}\n${p.observe("o")}${printWhenItDiffers}}\n`),
+    text: p =>
+      inFunction(
+        `const o: ${p.type} = ${p.make};\nlet last = "";\nfor (let i = 0; i < 300; i++) {\nif (i === 150) {\n${p.change(p.subject("o"))}}\n${p.observe("o")}${printWhenItDiffers}}\n`,
+      ),
   },
   {
     name: "parameter-in-a-hot-loop",
@@ -631,7 +1029,9 @@ const places: Place[] = [
   {
     name: "at-iteration-over-many",
     text: p =>
-      inFunction(`const all: Array<${p.type}> = [];\nfor (let i = 0; i < 8; i++) all.push(${p.make});\nlet last = "";\nfor (let i = 0; i < 300; i++) {\nconst o = all[i & 7];\nif (i === 150) {\n${p.change(p.subject("o"))}}\n${p.observe("o")}${printWhenItDiffers}}\n`),
+      inFunction(
+        `const all: Array<${p.type}> = [];\nfor (let i = 0; i < 8; i++) all.push(${p.make});\nlet last = "";\nfor (let i = 0; i < 300; i++) {\nconst o = all[i & 7];\nif (i === 150) {\n${p.change(p.subject("o"))}}\n${p.observe("o")}${printWhenItDiffers}}\n`,
+      ),
   },
   {
     name: "between-yields",
@@ -643,7 +1043,10 @@ const places: Place[] = [
     text: p =>
       `let release: () => void = () => {};\nconst gate = new Promise<void>(resolve => {\n  release = resolve;\n});\n${inFunction(`const o: ${p.type} = ${p.make};\nPromise.resolve().then(() => {\n${p.change(p.subject("o"))}release();\n});\n${p.look("o", `"before"`)}await gate;\n${p.look("o", `"after"`)}`, true)}`,
   },
-  ...triggers.map((trigger): Place => ({ name: trigger.name, text: p => inFunction(held(p, "o", "", trigger.text(p.change(p.subject("o")))), trigger.isAsync) })),
+  ...triggers.map((trigger): Place => ({
+    name: trigger.name,
+    text: p => inFunction(held(p, "o", "", trigger.text(p.change(p.subject("o")))), trigger.isAsync),
+  })),
 ];
 
 const helperTexts: Record<string, string> = {
@@ -786,7 +1189,14 @@ export function bodyOf(combination: Combination): string {
     make: "make()",
     subject: object => (target === "itself" ? object : target === "prototype" ? holder.proto! : holder.grand!),
     change: subject =>
-      isChangedInCallee ? `change(${subject});\n` : guarded(alias ? `const changed: ${alias} = ${subject};\n${change.text({ object: "changed", key, keyText })}` : change.text({ object: subject, key, keyText }), noteFailure),
+      isChangedInCallee
+        ? `change(${subject});\n`
+        : guarded(
+            alias
+              ? `const changed: ${alias} = ${subject};\n${change.text({ object: "changed", key, keyText })}`
+              : change.text({ object: subject, key, keyText }),
+            noteFailure,
+          ),
     observe,
     look: (reference, label) => `${observe(reference)}print(${label} + ": " + line);\n`,
   };
@@ -797,9 +1207,13 @@ export function bodyOf(combination: Combination): string {
     holder.isArray ? "" : innerClasses,
     holder.define(hasKey),
     `function make()${holder.isInferred ? "" : `: ${holder.type}`} {\n  ${holder.make(hasKey)}\n}\n`,
-    above.planted ? `Object.defineProperty(${above.isFar ? holder.grand : holder.proto}, ${key.constant}, ${above.planted});\n` : "",
+    above.planted
+      ? `Object.defineProperty(${above.isFar ? holder.grand : holder.proto}, ${key.constant}, ${above.planted});\n`
+      : "",
     change.before ?? "",
-    isChangedInCallee ? `function change(x: ${alias ?? "object"}): void {\n${guarded(change.text({ object: "x", key, keyText }), noteFailure)}}\n` : "",
+    isChangedInCallee
+      ? `function change(x: ${alias ?? "object"}): void {\n${guarded(change.text({ object: "x", key, keyText }), noteFailure)}}\n`
+      : "",
     look.before ?? "",
     place.text(parts),
     `print("end: " + trail);\n`,
@@ -809,10 +1223,30 @@ export function bodyOf(combination: Combination): string {
 /** The program: a module, so that its declarations are private. */
 export const textOf = (combination: Combination) => `${bodyOf(combination)}export {};\n`;
 
-export const nameOf = ({ holder, above, target, change, key, isOwn, spelling, place, isChangedInCallee, look }: Combination) =>
+export const nameOf = ({
+  holder,
+  above,
+  target,
+  change,
+  key,
+  isOwn,
+  spelling,
+  place,
+  isChangedInCallee,
+  look,
+}: Combination) =>
   `${holder.name}.${above.name}.${target}.${change.name}.${key.name}${isOwn ? "+own" : ""}.${spelling}-constant.${place.name}${isChangedInCallee ? "+callee" : ""}.${look.name}`;
 
-export const tsconfig = JSON.stringify({ compilerOptions: { target: "esnext", module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, types: [] } });
+export const tsconfig = JSON.stringify({
+  compilerOptions: {
+    target: "esnext",
+    module: "preserve",
+    moduleResolution: "bundler",
+    noEmit: true,
+    strict: true,
+    types: [],
+  },
+});
 
 export interface Axes {
   holders: Holder[];
@@ -827,7 +1261,18 @@ export interface Axes {
   looks: Look[];
 }
 
-export const allAxes: Axes = { holders, aboves, targets, changes, keys, presences: [true, false], spellings: ["constant", "computed"], places, callees: [false, true], looks };
+export const allAxes: Axes = {
+  holders,
+  aboves,
+  targets,
+  changes,
+  keys,
+  presences: [true, false],
+  spellings: ["constant", "computed"],
+  places,
+  callees: [false, true],
+  looks,
+};
 
 const chosen = <T extends { name: string }>(items: T[], names: string[] | undefined) => {
   if (!names) return items;
@@ -844,10 +1289,16 @@ export function axesOf(names: Partial<Record<keyof Axes, string[]>>): Axes {
     targets: names.targets ? targets.filter(target => names.targets!.includes(target)) : targets,
     changes: chosen(changes, names.changes),
     keys: chosen(keys, names.keys),
-    presences: names.presences ? [true, false].filter(isOwn => names.presences!.includes(isOwn ? "own" : "absent")) : [true, false],
-    spellings: names.spellings ? allAxes.spellings.filter(spelling => names.spellings!.includes(spelling)) : allAxes.spellings,
+    presences: names.presences
+      ? [true, false].filter(isOwn => names.presences!.includes(isOwn ? "own" : "absent"))
+      : [true, false],
+    spellings: names.spellings
+      ? allAxes.spellings.filter(spelling => names.spellings!.includes(spelling))
+      : allAxes.spellings,
     places: chosen(places, names.places),
-    callees: names.callees ? [false, true].filter(isChangedInCallee => names.callees!.includes(isChangedInCallee ? "callee" : "inline")) : [false, true],
+    callees: names.callees
+      ? [false, true].filter(isChangedInCallee => names.callees!.includes(isChangedInCallee ? "callee" : "inline"))
+      : [false, true],
     looks: chosen(looks, names.looks),
   };
 }
@@ -865,7 +1316,18 @@ export function* combinations(axes: Axes = allAxes): Generator<Combination> {
                 for (const place of axes.places)
                   for (const isChangedInCallee of axes.callees)
                     for (const look of axes.looks) {
-                      const combination = { holder, above, target, change, key, isOwn, spelling, place, isChangedInCallee, look };
+                      const combination = {
+                        holder,
+                        above,
+                        target,
+                        change,
+                        key,
+                        isOwn,
+                        spelling,
+                        place,
+                        isChangedInCallee,
+                        look,
+                      };
                       if (isPossible(combination)) yield combination;
                     }
 }
@@ -875,7 +1337,18 @@ export function combinationOf(name: string): Combination {
   const [holder, above, target, change, key, spelling, place, look] = name.split(".");
   const [keyName, presence = "absent"] = key.split("+");
   const [placeName, callee = "inline"] = place.split("+");
-  const axes = axesOf({ holders: [holder], aboves: [above], targets: [target], changes: [change], keys: [keyName], presences: [presence], spellings: [spelling.split("-")[0]], places: [placeName], callees: [callee], looks: [look] });
+  const axes = axesOf({
+    holders: [holder],
+    aboves: [above],
+    targets: [target],
+    changes: [change],
+    keys: [keyName],
+    presences: [presence],
+    spellings: [spelling.split("-")[0]],
+    places: [placeName],
+    callees: [callee],
+    looks: [look],
+  });
   const [combination] = combinations(axes);
   if (!combination) throw new Error(`no such combination: ${name}`);
   return combination;
@@ -907,7 +1380,13 @@ export function programsBy(group: (combination: Combination) => string, axes: Ax
   const groups = Map.groupBy(combinations(axes), group);
   return [...groups].map(([name, members]) => ({
     name,
-    text: members.map(combination => `console.log(${JSON.stringify("## " + nameOf(combination))});\n(() => {\n${bodyOf(combination)}})();\n`).join("") + "export {};\n",
+    text:
+      members
+        .map(
+          combination =>
+            `console.log(${JSON.stringify("## " + nameOf(combination))});\n(() => {\n${bodyOf(combination)}})();\n`,
+        )
+        .join("") + "export {};\n",
   }));
 }
 
@@ -924,9 +1403,19 @@ export function testPlanes(): Plane[] {
   const byHolder = ({ holder }: Combination) => holder.name;
   const objects = holders.filter(holder => !holder.isArray).map(holder => holder.name);
   // If a setter rejects the value, the object is unchanged, and every following line differs.
-  const objectsWithoutSetter = holders.filter(holder => !holder.isArray && !holder.hasTypedSetter).map(holder => holder.name);
-  const arrays = holders.filter(holder => holder.isArray && holder.name !== "array-of-length").map(holder => holder.name);
-  const references = ["between-uses", "held-in-field", "held-in-element", "held-in-captured-variable", "parameter-in-a-hot-loop"];
+  const objectsWithoutSetter = holders
+    .filter(holder => !holder.isArray && !holder.hasTypedSetter)
+    .map(holder => holder.name);
+  const arrays = holders
+    .filter(holder => holder.isArray && holder.name !== "array-of-length")
+    .map(holder => holder.name);
+  const references = [
+    "between-uses",
+    "held-in-field",
+    "held-in-element",
+    "held-in-captured-variable",
+    "parameter-in-a-hot-loop",
+  ];
   const once = { aboves: ["nothing-above"], targets: ["itself"], spellings: ["constant"], callees: ["inline"] };
   return [
     {
@@ -937,7 +1426,20 @@ export function testPlanes(): Plane[] {
         axesOf({
           ...once,
           holders: objects,
-          changes: ["define-same-type", "define-read-only-same-type", "define-accessor-of-same-type", "define-getter-of-same-type", "switch-off-writable", "switch-off-enumerable", "delete-and-store", "store-double", "freeze", "seal", "add-65", "prototype-to-null"],
+          changes: [
+            "define-same-type",
+            "define-read-only-same-type",
+            "define-accessor-of-same-type",
+            "define-getter-of-same-type",
+            "switch-off-writable",
+            "switch-off-enumerable",
+            "delete-and-store",
+            "store-double",
+            "freeze",
+            "seal",
+            "add-65",
+            "prototype-to-null",
+          ],
           keys: ["k"],
           presences: ["own"],
           places: references,
@@ -953,7 +1455,17 @@ export function testPlanes(): Plane[] {
         axesOf({
           ...once,
           holders: objectsWithoutSetter,
-          changes: ["define-data", "define-accessor", "delete", "reflect-delete", "store-undefined", "store-text", "store-object", "assign", "reflect-set"],
+          changes: [
+            "define-data",
+            "define-accessor",
+            "delete",
+            "reflect-delete",
+            "store-undefined",
+            "store-text",
+            "store-object",
+            "assign",
+            "reflect-set",
+          ],
           keys: ["k"],
           presences: ["own"],
           places: references,
@@ -969,7 +1481,15 @@ export function testPlanes(): Plane[] {
         axesOf({
           ...once,
           holders: objects,
-          changes: ["define-same-type", "define-accessor-of-same-type", "delete-and-store", "store-literal-of-the-type", "store-proxy-of-the-type", "change-the-object-it-holds", "freeze"],
+          changes: [
+            "define-same-type",
+            "define-accessor-of-same-type",
+            "delete-and-store",
+            "store-literal-of-the-type",
+            "store-proxy-of-the-type",
+            "change-the-object-it-holds",
+            "freeze",
+          ],
           keys: ["inner"],
           places: references,
           looks: ["field-of-the-object-it-holds", "method-of-the-object-it-holds", "store"],
@@ -984,7 +1504,14 @@ export function testPlanes(): Plane[] {
         axesOf({
           ...once,
           holders: objects,
-          changes: ["store-instance-of-another-class", "store-null", "store-undefined", "store-number", "delete", "reflect-set"],
+          changes: [
+            "store-instance-of-another-class",
+            "store-null",
+            "store-undefined",
+            "store-number",
+            "delete",
+            "reflect-set",
+          ],
           keys: ["inner"],
           places: references,
           looks: ["field-of-the-object-it-holds", "method-of-the-object-it-holds"],
@@ -1000,7 +1527,14 @@ export function testPlanes(): Plane[] {
           ...once,
           holders: objects,
           targets: ["itself", "prototype"],
-          changes: ["store-function", "define-same-type", "define-getter-of-same-type", "delete", "prototype-to-another-class", "prototype-to-null"],
+          changes: [
+            "store-function",
+            "define-same-type",
+            "define-getter-of-same-type",
+            "delete",
+            "prototype-to-another-class",
+            "prototype-to-null",
+          ],
           keys: ["m"],
           places: ["between-uses", "held-in-field", "parameter-in-a-hot-loop"],
           looks: ["call-method"],
@@ -1017,7 +1551,13 @@ export function testPlanes(): Plane[] {
           holders: ["class-fields", "class-constructor", "subclass", "interface-class"],
           aboves: ["nothing-above", "planted-data", "planted-accessor", "planted-read-only"],
           targets: ["prototype"],
-          changes: ["define-same-type", "define-data", "define-accessor-of-same-type", "define-read-only-same-type", "freeze"],
+          changes: [
+            "define-same-type",
+            "define-data",
+            "define-accessor-of-same-type",
+            "define-read-only-same-type",
+            "freeze",
+          ],
           keys: ["k"],
           presences: ["absent"],
           places: ["before-first-instance", "between-uses", "between-instances"],
@@ -1033,7 +1573,18 @@ export function testPlanes(): Plane[] {
         axesOf({
           ...once,
           holders: arrays,
-          changes: ["length-to-zero", "length-read-only", "define-accessor-of-same-type", "define-read-only-same-type", "freeze", "seal", "reverse", "push", "shift", "element-double"],
+          changes: [
+            "length-to-zero",
+            "length-read-only",
+            "define-accessor-of-same-type",
+            "define-read-only-same-type",
+            "freeze",
+            "seal",
+            "reverse",
+            "push",
+            "shift",
+            "element-double",
+          ],
           keys: ["index-1"],
           places: ["between-uses", "held-in-field", "parameter-in-a-hot-loop"],
           looks: ["length", "elements", "store", "push"],
@@ -1048,7 +1599,15 @@ export function testPlanes(): Plane[] {
         axesOf({
           ...once,
           holders: arrays,
-          changes: ["element-of-another-kind", "push-of-another-kind", "make-hole", "length-grows", "store-past-the-end", "store-undefined", "define-accessor"],
+          changes: [
+            "element-of-another-kind",
+            "push-of-another-kind",
+            "make-hole",
+            "length-grows",
+            "store-past-the-end",
+            "store-undefined",
+            "define-accessor",
+          ],
           keys: ["index-1"],
           places: ["between-uses", "held-in-field", "parameter-in-a-hot-loop"],
           looks: ["add-one", "sum-by-index", "sum-of-elements"],
@@ -1073,10 +1632,13 @@ if (import.meta.main) {
   const folder = process.argv[2];
   const option = (name: string) => process.argv.find(word => word.startsWith(`--${name}=`))?.slice(name.length + 3);
   const filter = new RegExp(option("filter") ?? ".");
-  const axes = axesOf(Object.fromEntries(Object.keys(allAxes).flatMap(axis => (option(axis) ? [[axis, option(axis)!.split(",")]] : []))));
+  const axes = axesOf(
+    Object.fromEntries(Object.keys(allAxes).flatMap(axis => (option(axis) ? [[axis, option(axis)!.split(",")]] : []))),
+  );
   const sample = Number(option("sample") ?? 0);
   const names = option("names");
-  if (!sample && !names && !process.argv.includes("--planes") && sizeOf(axes) > 5_000_000) throw new Error(`${sizeOf(axes)} combinations: narrow the axes or pass --sample=<how many>`);
+  if (!sample && !names && !process.argv.includes("--planes") && sizeOf(axes) > 5_000_000)
+    throw new Error(`${sizeOf(axes)} combinations: narrow the axes or pass --sample=<how many>`);
   mkdirSync(folder, { recursive: true });
   writeFileSync(join(folder, "tsconfig.json"), tsconfig);
   const written = new Set<string>();
@@ -1087,12 +1649,20 @@ if (import.meta.main) {
     writeFileSync(join(folder, name + ".ts"), textOf(combination));
   };
   if (process.argv.includes("--planes")) {
-    testPlanes().forEach((plane, index) => plane.programs.forEach(({ name, text }) => (written.add(`${index}-${name}`), writeFileSync(join(folder, `plane-${index}-${plane.mayBeRefused ? "refusable" : "strict"}-${name}.ts`), text))));
+    testPlanes().forEach((plane, index) =>
+      plane.programs.forEach(
+        ({ name, text }) => (
+          written.add(`${index}-${name}`),
+          writeFileSync(join(folder, `plane-${index}-${plane.mayBeRefused ? "refusable" : "strict"}-${name}.ts`), text)
+        ),
+      ),
+    );
   } else if (names) {
     for (const name of readFileSync(names, "utf8").split("\n")) if (name) write(combinationOf(name));
   } else if (sample) {
     const pick = picker(Number(option("seed") ?? 1));
-    for (let attempts = 0; written.size < sample && attempts < sample * 200; attempts++) write(pickCombination(pick, axes));
+    for (let attempts = 0; written.size < sample && attempts < sample * 200; attempts++)
+      write(pickCombination(pick, axes));
   } else for (const combination of combinations(axes)) write(combination);
   console.log(`${written.size} programs`);
 }

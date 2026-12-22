@@ -1,5 +1,6 @@
 const re = /a/g;
-let wrong = 0, kept = 0;
+let wrong = 0,
+  kept = 0;
 for (let i = 0; i < 200000; i++) {
   re.lastIndex = { i };
   if (i % 500) continue;

@@ -619,11 +619,7 @@ export function writeLinkInputs(
   return { features, builtinUses };
 }
 
-export function linkArguments(
-  inputs: LinkInputs,
-  command: string[],
-  options?: { demangler?: string },
-): string[] {
+export function linkArguments(inputs: LinkInputs, command: string[], options?: { demangler?: string }): string[] {
   return [
     bunExe(),
     linkScript,

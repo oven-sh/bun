@@ -1,3 +1,3 @@
-import './before.js';
-import * as all from './bad.js';
+import "./before.js";
+import * as all from "./bad.js";
 export const read = () => all.word;

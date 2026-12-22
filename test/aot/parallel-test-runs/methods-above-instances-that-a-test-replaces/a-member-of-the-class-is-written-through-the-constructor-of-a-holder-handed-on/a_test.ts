@@ -7,7 +7,9 @@ test("a member of the class is written through the constructor of the holder tha
   console.log("replaced:", Object.keys({ a: 1 }));
   roads.put(roads.aboveAll.constructor, roads.named("ke", "ys"), keys);
   console.log("put back:", Object.keys({ a: 1 }));
-  const own = roads.put(roads.aboveAll, roads.named("to", "String"), function () { return "replaced"; });
+  const own = roads.put(roads.aboveAll, roads.named("to", "String"), function () {
+    return "replaced";
+  });
   console.log("its own:", String({}));
   roads.put(roads.aboveAll, roads.named("to", "String"), own);
   console.log("put back:", String({}));

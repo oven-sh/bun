@@ -11,7 +11,7 @@ function build(values, drop) {
   let reversed = null;
   while (head) [head.next, reversed, head] = [reversed, head, head.next];
   while (reversed && reversed.value === drop) reversed = reversed.next;
-  for (let node = reversed; node && node.next; ) {
+  for (let node = reversed; node && node.next;) {
     if (node.next.value === drop) node.next = node.next.next;
     else node = node.next;
   }

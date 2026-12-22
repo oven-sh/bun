@@ -10,7 +10,7 @@ export interface Game<M> {
   evaluate(): number;
   readonly key: bigint;
   show(): string;
-  label(move: M): string
+  label(move: M): string;
 }
 export class Zobrist {
   #state = 88172645463325252n;
@@ -32,13 +32,15 @@ export abstract class Board<M> implements Game<M> {
   key = 0n;
   protected readonly zobrist: Zobrist;
   abstract readonly name: string;
-  constructor(readonly width: number, readonly height: number) {
+  constructor(
+    readonly width: number,
+    readonly height: number,
+  ) {
     this.cells = new Int8Array(width * height);
     this.zobrist = new Zobrist(width * height * 2 + 1);
   }
   protected at(x: number, y: number) {
-    return x < 0 || y < 0 || x >= this.width ||
-      y >= this.height ? 2 : this.cells[y * this.width + x];
+    return x < 0 || y < 0 || x >= this.width || y >= this.height ? 2 : this.cells[y * this.width + x];
   }
   protected set(i: number, side: Side | 0) {
     const old = this.cells[i];
@@ -53,7 +55,8 @@ export abstract class Board<M> implements Game<M> {
   show() {
     let out = "";
     for (let y = 0; y < this.height; y++) {
-      for (let x = 0; x < this.width; x++) out += ".xo"[this.cells[y * this.width + x] & 3 ? (this.cells[y * this.width + x] === 1 ? 1 : 2) : 0];
+      for (let x = 0; x < this.width; x++)
+        out += ".xo"[this.cells[y * this.width + x] & 3 ? (this.cells[y * this.width + x] === 1 ? 1 : 2) : 0];
       out += "/";
     }
     return out;
@@ -76,25 +79,37 @@ export class ConnectFour extends Board<number> {
     super(7, 6);
     this.#heights = new Array(7).fill(0);
     const lines: Int32Array[] = [];
-    for (let y = 0; y < 6; y++) for (let x = 0; x < 7; x++) for (const [dx, dy] of [[1, 0], [0,
-      1], [1, 1], [1, -1]]) {
-      const ex = x + dx * 3, ey = y + dy * 3;
-      if (ex < 7 && ey < 6 && ey >= 0) lines.push(Int32Array.from([0, 1, 2, 3],
-        k => (y + dy * k) * 7 + x + dx * k));
-    }
+    for (let y = 0; y < 6; y++)
+      for (let x = 0; x < 7; x++)
+        for (const [dx, dy] of [
+          [1, 0],
+          [0, 1],
+          [1, 1],
+          [1, -1],
+        ]) {
+          const ex = x + dx * 3,
+            ey = y + dy * 3;
+          if (ex < 7 && ey < 6 && ey >= 0)
+            lines.push(Int32Array.from([0, 1, 2, 3], k => (y + dy * k) * 7 + x + dx * k));
+        }
     this.#lines = lines;
   }
   moves() {
     return this.#won ? [] : ConnectFour.order.filter(c => this.#heights[c] < 6);
   }
   play(c: number) {
-    const y = this.#heights[c]++, i = y * 7 + c;
+    const y = this.#heights[c]++,
+      i = y * 7 + c;
     this.set(i, this.turn);
     this.#done.push(c);
-    for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
+    for (const [dx, dy] of [
+      [1, 0],
+      [0, 1],
+      [1, 1],
+      [1, -1],
+    ]) {
       let n = 1;
-      for (const s of [1, -1]) for (let k = 1; this.at(c + dx * k * s,
-        y + dy * k * s) === this.turn; k++) n++;
+      for (const s of [1, -1]) for (let k = 1; this.at(c + dx * k * s, y + dy * k * s) === this.turn; k++) n++;
       if (n >= 4) this.#won = this.turn;
     }
     this.pass();
@@ -112,7 +127,8 @@ export class ConnectFour extends Board<number> {
   evaluate() {
     let score = 0;
     for (const line of this.#lines) {
-      let a = 0, b = 0;
+      let a = 0,
+        b = 0;
       for (let k = 0; k < 4; k++) {
         const v = this.cells[line[k]];
         if (v === 1) a++;
@@ -129,13 +145,15 @@ export class ConnectFour extends Board<number> {
 }
 export interface Flip {
   at: number;
-  flipped: number[]
+  flipped: number[];
 }
 export class Reversi extends Board<number> {
   readonly name = "reversi";
   readonly #done: (Flip | null)[] = [];
-  static readonly weights = [9, -3, 2, 2, -3, 9, -3, -4, 0, 0, -4, -3, 2, 0, 1, 1, 0, 2, 2, 0,
-    1, 1, 0, 2, -3, -4, 0, 0, -4, -3, 9, -3, 2, 2, -3, 9];
+  static readonly weights = [
+    9, -3, 2, 2, -3, 9, -3, -4, 0, 0, -4, -3, 2, 0, 1, 1, 0, 2, 2, 0, 1, 1, 0, 2, -3, -4, 0, 0, -4, -3, 9, -3, 2, 2, -3,
+    9,
+  ];
   constructor() {
     super(6, 6);
     this.set(14, -1);
@@ -145,14 +163,17 @@ export class Reversi extends Board<number> {
   }
   #flips(i: number, side: Side): number[] {
     if (this.cells[i]) return [];
-    const out: number[] = [], x = i % 6, y = (i / 6) | 0;
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-      if (!dx && !dy) continue;
-      let k = 1;
-      while (this.at(x + dx * k, y + dy * k) === -side) k++;
-      if (k > 1 && this.at(x + dx * k,
-        y + dy * k) === side) for (let j = 1; j < k; j++) out.push((y + dy * j) * 6 + x + dx * j);
-    }
+    const out: number[] = [],
+      x = i % 6,
+      y = (i / 6) | 0;
+    for (let dy = -1; dy <= 1; dy++)
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        let k = 1;
+        while (this.at(x + dx * k, y + dy * k) === -side) k++;
+        if (k > 1 && this.at(x + dx * k, y + dy * k) === side)
+          for (let j = 1; j < k; j++) out.push((y + dy * j) * 6 + x + dx * j);
+      }
     return out;
   }
   #any(side: Side) {
@@ -200,21 +221,25 @@ export class Reversi extends Board<number> {
   }
 }
 export const enum Bound {
-  Exact, Lower, Upper
+  Exact,
+  Lower,
+  Upper,
 }
 export interface Stored<M> {
   depth: number;
   score: number;
   bound: Bound;
-  move: M | null
+  move: M | null;
 }
 export class Search<M> {
   readonly table = new Map<bigint, Stored<M>>();
   nodes = 0;
   hits = 0;
   cuts = 0;
-  constructor(readonly game: Game<M>, readonly limit = 1e9) {
-  }
+  constructor(
+    readonly game: Game<M>,
+    readonly limit = 1e9,
+  ) {}
   static readonly WIN = 100000;
   #negamax(depth: number, alpha: number, beta: number, ply: number): number {
     this.nodes++;
@@ -230,7 +255,8 @@ export class Search<M> {
       else beta = Math.min(beta, kept.score);
       if (alpha >= beta) return kept.score;
     }
-    let best = -Infinity, move: M | null = null;
+    let best = -Infinity,
+      move: M | null = null;
     const moves = this.game.moves();
     if (kept?.move !== null && kept?.move !== undefined) {
       const i = moves.indexOf(kept.move);
@@ -254,36 +280,38 @@ export class Search<M> {
       }
       if (this.nodes > this.limit) break;
     }
-    this.table.set(this.game.key, { depth, score: best,
-      bound: best <= from ? Bound.Upper : best >= beta ? Bound.Lower : Bound.Exact, move });
+    this.table.set(this.game.key, {
+      depth,
+      score: best,
+      bound: best <= from ? Bound.Upper : best >= beta ? Bound.Lower : Bound.Exact,
+      move,
+    });
     return best;
   }
   best(depth: number): {
     move: M;
     score: number;
-    line: M[]
-  }
-  {
+    line: M[];
+  } {
     let score = 0;
-    for (let d = 1; d <= depth && this.nodes <= this.limit; d++) score = this.#negamax(d,
-      -Infinity, Infinity, 0);
+    for (let d = 1; d <= depth && this.nodes <= this.limit; d++) score = this.#negamax(d, -Infinity, Infinity, 0);
     const line: M[] = [];
     for (let i = 0; i < depth; i++) {
       const m = this.table.get(this.game.key)?.move;
-      if (m === null || m === undefined || this.game.winner() !== null ||
-        !this.game.moves().includes(m)) break;
+      if (m === null || m === undefined || this.game.winner() !== null || !this.game.moves().includes(m)) break;
       line.push(m);
       this.game.play(m);
     }
     for (const _ of line) this.game.undo();
     return {
-      move: line[0], score, line
-  };
+      move: line[0],
+      score,
+      line,
+    };
   }
 }
 export abstract class Player<M> {
-  constructor(readonly name: string) {
-  }
+  constructor(readonly name: string) {}
   abstract choose(g: Game<M>): M;
 }
 export class Searcher<M> extends Player<M> {
@@ -293,9 +321,7 @@ export class Searcher<M> extends Player<M> {
   }
   choose(g: Game<M>) {
     const s = new Search(g);
-    const {
-      move
-  } = s.best(this.depth);
+    const { move } = s.best(this.depth);
     this.nodes += s.nodes;
     return move;
   }
@@ -305,7 +331,8 @@ export class Greedy<M> extends Player<M> {
     super("greedy");
   }
   choose(g: Game<M>) {
-    let best: M | null = null, top = -Infinity;
+    let best: M | null = null,
+      top = -Infinity;
     for (const m of g.moves()) {
       g.play(m);
       const v = g.winner() === null ? -g.evaluate() : 1e6;
@@ -330,12 +357,15 @@ export class Dice<M> extends Player<M> {
     return m[this.#seed % m.length];
   }
 }
-export function match<M>(make: () => Game<M>, a: Player<M>, b: Player<M>): {
+export function match<M>(
+  make: () => Game<M>,
+  a: Player<M>,
+  b: Player<M>,
+): {
   winner: Side | 0;
   moves: string;
-  end: string
-}
-{
+  end: string;
+} {
   const g = make();
   let moves = "";
   let w: Side | 0 | null;
@@ -346,6 +376,8 @@ export function match<M>(make: () => Game<M>, a: Player<M>, b: Player<M>): {
     g.play(m);
   }
   return {
-    winner: w, moves, end: g.show()
-};
+    winner: w,
+    moves,
+    end: g.show(),
+  };
 }

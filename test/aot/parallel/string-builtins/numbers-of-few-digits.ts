@@ -1,7 +1,56 @@
 // parseInt and Number of strings of few digits: every length, every place of a character that is no digit, signs, spaces, ropes, pieces and wide strings.
-const others = ["/", ":", " ", "-", "+", ".", "e", "x", "a", "\u0000", "\t", " ", "ÿ", "Ā", " ", "﻿", "１", "\ud800", "٠"];
+const others = [
+  "/",
+  ":",
+  " ",
+  "-",
+  "+",
+  ".",
+  "e",
+  "x",
+  "a",
+  "\u0000",
+  "\t",
+  " ",
+  "ÿ",
+  "Ā",
+  " ",
+  "﻿",
+  "１",
+  "\ud800",
+  "٠",
+];
 const digits = "9876543210123456789";
-const subjects: string[] = ["", "0", "00", "-0", "+0", "0x10", "0X1f", " 12", "12 ", "\n7", "1e3", "Infinity", "-Infinity", "NaN", "2147483647", "2147483648", "-2147483648", "4294967295", "4294967296", "9007199254740991", "9007199254740992", "9007199254740993", "999999999999999", "000000000000001", "0000000000000001", "99999999", "100000000", "123456789012345678901234567890"];
+const subjects: string[] = [
+  "",
+  "0",
+  "00",
+  "-0",
+  "+0",
+  "0x10",
+  "0X1f",
+  " 12",
+  "12 ",
+  "\n7",
+  "1e3",
+  "Infinity",
+  "-Infinity",
+  "NaN",
+  "2147483647",
+  "2147483648",
+  "-2147483648",
+  "4294967295",
+  "4294967296",
+  "9007199254740991",
+  "9007199254740992",
+  "9007199254740993",
+  "999999999999999",
+  "000000000000001",
+  "0000000000000001",
+  "99999999",
+  "100000000",
+  "123456789012345678901234567890",
+];
 for (let length = 1; length <= 18; length++) {
   const whole = digits.slice(0, length);
   subjects.push(whole);
@@ -57,6 +106,26 @@ for (let turn = 0; turn < 3; turn++) {
   readPieces(source);
   console.log(turn, digest);
 }
-for (const text of subjects.slice(0, 28)) console.log(JSON.stringify(text), parseInt(text), Object.is(parseInt(text), -0), Number(text), once(text, 10), once(text, undefined), once(text, "16"), once(text, null), once(text, 37));
-console.log(parseInt("12" as any, { valueOf: () => 8 } as any), parseInt(undefined as any), parseInt(null as any, 36), parseInt([4] as any));
-try { parseInt(Symbol() as any); } catch (error: any) { console.log(error.name); }
+for (const text of subjects.slice(0, 28))
+  console.log(
+    JSON.stringify(text),
+    parseInt(text),
+    Object.is(parseInt(text), -0),
+    Number(text),
+    once(text, 10),
+    once(text, undefined),
+    once(text, "16"),
+    once(text, null),
+    once(text, 37),
+  );
+console.log(
+  parseInt("12" as any, { valueOf: () => 8 } as any),
+  parseInt(undefined as any),
+  parseInt(null as any, 36),
+  parseInt([4] as any),
+);
+try {
+  parseInt(Symbol() as any);
+} catch (error: any) {
+  console.log(error.name);
+}

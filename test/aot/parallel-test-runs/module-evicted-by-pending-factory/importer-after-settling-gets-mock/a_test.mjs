@@ -1,9 +1,15 @@
 import { test, vi } from "bun:test";
 let open;
-globalThis.gate = new Promise(resolve => { open = resolve; });
+globalThis.gate = new Promise(resolve => {
+  open = resolve;
+});
 let calls = 0;
 const turn = () => new Promise(resolve => setImmediate(resolve));
-const files = { first: () => require("./first.mjs"), outer: () => require("./outer.mjs"), side: () => require("./side.mjs") };
+const files = {
+  first: () => require("./first.mjs"),
+  outer: () => require("./outer.mjs"),
+  side: () => require("./side.mjs"),
+};
 const asked = file => {
   try {
     return String(files[file]().seen);

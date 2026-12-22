@@ -1,6 +1,6 @@
 import { nextTurns } from "../host.ts";
 let kept: unknown;
-const given: { chunks: (Int32Array)[] } = JSON.parse('{"chunks":[]}');
+const given: { chunks: Int32Array[] } = JSON.parse('{"chunks":[]}');
 for (let i = 0; i < 4; i++) given.chunks.push(new Int32Array(64).fill(i + 1));
 function work(bytes: Int32Array): number {
   let s = 0;

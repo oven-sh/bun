@@ -4,7 +4,8 @@ unseen(kit);
 type Tools = { round: (x: number) => number; size: (x: number) => number; parse: (t: string) => number };
 function take(at: number, tools: Tools): string {
   const first = tools.round(at + 0.5);
-  let a = first, b = at + 1;
+  let a = first,
+    b = at + 1;
   [a, b] = [b, a];
   return a + ":" + b;
 }

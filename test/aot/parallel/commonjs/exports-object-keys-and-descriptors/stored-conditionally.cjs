@@ -42,20 +42,43 @@ if (flag) Object.defineProperty(exports, "definedOrStored", { value: "defined" }
 else exports.definedOrStored = "stored";
 if (flag) exports.storedOrDefined = "stored";
 else Object.defineProperty(exports, "storedOrDefined", { value: "defined" });
-if (flag) Object.defineProperty(exports, "getterOrStored", { enumerable: true, get() { return "getter"; } });
+if (flag)
+  Object.defineProperty(exports, "getterOrStored", {
+    enumerable: true,
+    get() {
+      return "getter";
+    },
+  });
 else exports.getterOrStored = "stored";
 if (flag) exports.storedOrGetter = "stored";
-else Object.defineProperty(exports, "storedOrGetter", { enumerable: true, get() { return "getter"; } });
+else
+  Object.defineProperty(exports, "storedOrGetter", {
+    enumerable: true,
+    get() {
+      return "getter";
+    },
+  });
 if (flag) Object.defineProperty(exports, "oneFormOrAnother", { value: "one form", enumerable: true });
 else Object.defineProperty(exports, "oneFormOrAnother", { value: "another form", writable: true });
-if (flag) Object.defineProperty(exports, "getterOrValue", { configurable: true, get() { return "getter"; } });
+if (flag)
+  Object.defineProperty(exports, "getterOrValue", {
+    configurable: true,
+    get() {
+      return "getter";
+    },
+  });
 else Object.defineProperty(exports, "getterOrValue", { configurable: true, value: "value" });
 if (flag) Object.defineProperty(exports, "neverDefined", { value: "defined", enumerable: true });
 
 exports.storedOrDefined = "ignored in sloppy code";
 exports.storedOrGetter = "ignored in sloppy code";
 exports.oneFormOrAnother = "stored";
-exports.deletions = [delete exports.storedOrDefined, delete exports.definedOrStored, delete exports.getterOrValue, delete exports.neverDefined].join();
+exports.deletions = [
+  delete exports.storedOrDefined,
+  delete exports.definedOrStored,
+  delete exports.getterOrValue,
+  delete exports.neverDefined,
+].join();
 exports.definedOrStored = "stored again";
 exports.getterOrValue = "stored again";
 

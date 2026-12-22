@@ -11,9 +11,11 @@ say("fewer and more arguments than parameters", [
   loose(1, 2, 3),
   loose(1, 2, 3, 4, 5, 6, 7),
   Reflect.apply(five, null, [9]),
-  new (function Made(this: { n: number }, a?: number, b?: number) {
-    this.n = (a ?? 1) + (b ?? 2);
-  } as unknown as new (a?: number) => { n: number })(5).n,
+  new (
+    function Made(this: { n: number }, a?: number, b?: number) {
+      this.n = (a ?? 1) + (b ?? 2);
+    } as unknown as new (a?: number) => { n: number }
+  )(5).n,
 ]);
 
 class Animal {

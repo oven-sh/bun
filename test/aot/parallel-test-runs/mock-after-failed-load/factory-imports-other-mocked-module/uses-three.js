@@ -1,1 +1,2 @@
-import "./three.js"; export const seen = "three came";
+import "./three.js";
+export const seen = "three came";

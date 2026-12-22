@@ -6,6 +6,10 @@ let out = "";
 for (let i = 0; i < 4; i++) out += user.use(i) + ";";
 const child = module.children[0].children[0];
 out += child.exports.sum("t", "x") + ";";
-child.exports.sum = function other(a, b) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0; return "other" + a + b; };
+child.exports.sum = function other(a, b) {
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  return "other" + a + b;
+};
 for (let i = 0; i < 4; i++) out += user.use(i) + ";";
 console.log(out);

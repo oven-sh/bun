@@ -3,9 +3,24 @@ const define: typeof Object.defineProperty = (Object as any)[JSON.parse('"define
 const freeze: typeof Object.freeze = (Object as any)[JSON.parse('"freeze"')];
 const unseen = (x: any): any => [x][JSON.parse("0")];
 const say = (value: unknown): string => typeof value + ":" + String(value);
-interface Pair { left: number; right: number; name: string }
-function total(p: Pair): string { const a: unknown = p.left, b: unknown = p.right, c: unknown = p.name; return say(a) + say(b) + say(c); }
-function hurtIt(p: Pair, c: boolean): void { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0; if (c) { freeze(p); } }
+interface Pair {
+  left: number;
+  right: number;
+  name: string;
+}
+function total(p: Pair): string {
+  const a: unknown = p.left,
+    b: unknown = p.right,
+    c: unknown = p.name;
+  return say(a) + say(b) + say(c);
+}
+function hurtIt(p: Pair, c: boolean): void {
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  if (c) {
+    freeze(p);
+  }
+}
 function run(seed: number, c: boolean): string {
   const p: Pair = { left: seed, right: seed + 1, name: "p" + seed };
   const before = total(p);

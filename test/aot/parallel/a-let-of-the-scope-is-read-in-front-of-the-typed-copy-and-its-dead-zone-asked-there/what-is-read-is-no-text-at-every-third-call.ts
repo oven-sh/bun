@@ -1,7 +1,13 @@
 // At every third call an object with the two methods stands where the text is expected.
 // STATISTIC: CapturedVariableReadsHoisted >= 1
 const said: string[] = [];
-function tell(what: () => unknown) { try { said.push(String(what())); } catch (error: any) { said.push(error.constructor.name + ": " + error.message); } }
+function tell(what: () => unknown) {
+  try {
+    said.push(String(what()));
+  } catch (error: any) {
+    said.push(error.constructor.name + ": " + error.message);
+  }
+}
 const through = new Function("x", "return x");
 function makeReader(first: string) {
   let letters = first;
@@ -9,8 +15,12 @@ function makeReader(first: string) {
   let limit = first.length;
   let begun = 0;
   let meddler: ((at: number) => void) | undefined;
-  function codeAt(at: number) { return letters.charCodeAt(at); }
-  function pointAt(at: number) { return letters.codePointAt(at) as number; }
+  function codeAt(at: number) {
+    return letters.charCodeAt(at);
+  }
+  function pointAt(at: number) {
+    return letters.codePointAt(at) as number;
+  }
   function skim(quoted: boolean): number {
     begun = place;
     if (place >= limit) return -1;
@@ -32,11 +42,36 @@ function makeReader(first: string) {
     }
     return at;
   }
-  function reset(next: string, from = 0, to = next.length) { letters = next; place = from; limit = to; }
-  return { skim, count, reset, where: () => place, meddle(with_: typeof meddler) { meddler = with_; }, what: () => letters };
+  function reset(next: string, from = 0, to = next.length) {
+    letters = next;
+    place = from;
+    limit = to;
+  }
+  return {
+    skim,
+    count,
+    reset,
+    where: () => place,
+    meddle(with_: typeof meddler) {
+      meddler = with_;
+    },
+    what: () => letters,
+  };
 }
 (globalThis as any).kept = makeReader("x");
 const reader: ReturnType<typeof makeReader> = (globalThis as any).kept;
-const sly = { length: 9, charCodeAt(at: number) { return 65 + at; }, codePointAt(at: number) { return at === 5 ? 96 : 65 + at; } };
-for (let turn = 0; turn < 12; turn++) tell(() => { reader.reset(turn % 3 === 2 ? through(sly) : "abcdefg{hij", 0, 9); return reader.skim(turn % 2 === 0) + ":" + reader.count(false) + ":" + reader.where(); });
+const sly = {
+  length: 9,
+  charCodeAt(at: number) {
+    return 65 + at;
+  },
+  codePointAt(at: number) {
+    return at === 5 ? 96 : 65 + at;
+  },
+};
+for (let turn = 0; turn < 12; turn++)
+  tell(() => {
+    reader.reset(turn % 3 === 2 ? through(sly) : "abcdefg{hij", 0, 9);
+    return reader.skim(turn % 2 === 0) + ":" + reader.count(false) + ":" + reader.where();
+  });
 console.log(said.join(" | "));

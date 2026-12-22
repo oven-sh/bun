@@ -1,6 +1,12 @@
 const { test, vi, jest, mock } = require("bun:test");
 const key = require.resolve("./lib.cjs");
-const ask = () => { try { return require("./lib.cjs"); } catch (error) { return { a: error.constructor.name }; } };
+const ask = () => {
+  try {
+    return require("./lib.cjs");
+  } catch (error) {
+    return { a: error.constructor.name };
+  }
+};
 test("t", async () => {
   const first = ask();
   const entry = require.cache[key];
@@ -11,5 +17,11 @@ test("t", async () => {
   const second = ask();
   console.log("SAID", key in require.cache, require.cache[key] === entry, require.cache[key].exports === second);
   vi.doUnmock("./lib.cjs");
-  console.log("SAID", key in require.cache, require.cache[key] === entry, require.cache[key]?.exports === first, globalThis.runsOfLib);
+  console.log(
+    "SAID",
+    key in require.cache,
+    require.cache[key] === entry,
+    require.cache[key]?.exports === first,
+    globalThis.runsOfLib,
+  );
 });

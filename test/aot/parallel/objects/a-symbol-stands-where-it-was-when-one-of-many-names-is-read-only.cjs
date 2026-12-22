@@ -9,7 +9,10 @@ function make(front, behind) {
   return { __proto__: empty, own: 1, ...front, late: 2, ...behind };
 }
 function show(count, behind) {
-  const object = make({ [sign]: 1, ...many(count, "a") }, Object.fromEntries(Object.entries(many(behind, "a")).reverse()));
+  const object = make(
+    { [sign]: 1, ...many(count, "a") },
+    Object.fromEntries(Object.entries(many(behind, "a")).reverse()),
+  );
   Object.defineProperty(object, "a2", { writable: false });
   const printed = Bun.inspect(object).replace(/\s+/g, " ");
   const names = printed.slice(0, printed.indexOf("[Symbol(sign)]")).split(",").length - 1;

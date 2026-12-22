@@ -142,4 +142,12 @@ function addTable(kind, table) {
   return Object.keys(TABLES).length;
 }
 
-module.exports = { Amount: Amount, read: read, sum: sum, shortest: shortest, timeOfDay: timeOfDay, price: price, addTable: addTable };
+module.exports = {
+  Amount: Amount,
+  read: read,
+  sum: sum,
+  shortest: shortest,
+  timeOfDay: timeOfDay,
+  price: price,
+  addTable: addTable,
+};

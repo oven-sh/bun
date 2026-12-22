@@ -1,4 +1,14 @@
-import { ApiError, createTask, findUserByToken, loadTask, loadTaskPage, parseId, type Failure, type NewTask, type User } from "./api-store";
+import {
+  ApiError,
+  createTask,
+  findUserByToken,
+  loadTask,
+  loadTaskPage,
+  parseId,
+  type Failure,
+  type NewTask,
+  type User,
+} from "./api-store";
 
 let served = 0;
 
@@ -21,35 +31,43 @@ function headersFor(requestId: string): Record<string, string> {
 function fail(error: unknown, requestId: string): Response {
   if (!(error instanceof Error)) throw error;
   const failure: Failure = { error: error.message, requestId };
-  return Response.json(failure, { status: error instanceof ApiError ? error.status : 500, headers: headersFor(requestId) });
+  return Response.json(failure, {
+    status: error instanceof ApiError ? error.status : 500,
+    headers: headersFor(requestId),
+  });
 }
 
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: Number(process.env.PORT ?? 3000),
   routes: {
-    "/health": (request) => new Response("ok", { headers: headersFor(requestIdOf(request)) }),
-    "/api/projects/:projectId/tasks/:taskId": (request) => {
+    "/health": request => new Response("ok", { headers: headersFor(requestIdOf(request)) }),
+    "/api/projects/:projectId/tasks/:taskId": request => {
       const requestId = requestIdOf(request);
       try {
         authenticate(request);
-        return Response.json(loadTask(parseId(request.params.projectId), parseId(request.params.taskId)), { headers: headersFor(requestId) });
+        return Response.json(loadTask(parseId(request.params.projectId), parseId(request.params.taskId)), {
+          headers: headersFor(requestId),
+        });
       } catch (error) {
         return fail(error, requestId);
       }
     },
     "/api/projects/:projectId/tasks": {
-      GET: (request) => {
+      GET: request => {
         const requestId = requestIdOf(request);
         try {
           const user = authenticate(request);
           const query = new URL(request.url).searchParams;
-          return Response.json(loadTaskPage(user, parseId(request.params.projectId), query.get("status"), query.get("limit")), { headers: headersFor(requestId) });
+          return Response.json(
+            loadTaskPage(user, parseId(request.params.projectId), query.get("status"), query.get("limit")),
+            { headers: headersFor(requestId) },
+          );
         } catch (error) {
           return fail(error, requestId);
         }
       },
-      POST: async (request) => {
+      POST: async request => {
         const requestId = requestIdOf(request);
         try {
           const user = authenticate(request);
@@ -59,7 +77,10 @@ const server = Bun.serve({
           } catch {
             throw new ApiError(400, "bad body");
           }
-          return Response.json(createTask(user, parseId(request.params.projectId), task), { status: 201, headers: headersFor(requestId) });
+          return Response.json(createTask(user, parseId(request.params.projectId), task), {
+            status: 201,
+            headers: headersFor(requestId),
+          });
         } catch (error) {
           return fail(error, requestId);
         }

@@ -1,4 +1,10 @@
-const written = ["quire".replace(/^/, "re"), "requir".replace(/$/, "e"), ("b" + "c").replace(/^/, `a`), "".replace(/$/, ""), "a\nb".replace(/$/, "!")];
+const written = [
+  "quire".replace(/^/, "re"),
+  "requir".replace(/$/, "e"),
+  ("b" + "c").replace(/^/, `a`),
+  "".replace(/$/, ""),
+  "a\nb".replace(/$/, "!"),
+];
 console.log(written.join("|"));
 function mark(turns) {
   let length = 0;

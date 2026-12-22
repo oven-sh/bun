@@ -54,8 +54,18 @@ for (let round = 0; round < 20; round++) {
   const line = all(30 + round);
   if (round % 7 === 0) console.log(line);
 }
-console.log(new Shape().given, new Shape(1, 2, 3, 4).given, Object.keys(new Box(1)).join(), Object.keys(new Crate(1, 2)).join(), new Box("2", "3").area());
-console.log(Shape.prototype.area.call({ sides: 77 }), Box.prototype.area.apply({ wide: 3, high: 5 }, [1]), Shape.prototype.told.call(new Box(6), "?"));
+console.log(
+  new Shape().given,
+  new Shape(1, 2, 3, 4).given,
+  Object.keys(new Box(1)).join(),
+  Object.keys(new Crate(1, 2)).join(),
+  new Box("2", "3").area(),
+);
+console.log(
+  Shape.prototype.area.call({ sides: 77 }),
+  Box.prototype.area.apply({ wide: 3, high: 5 }, [1]),
+  Shape.prototype.told.call(new Box(6), "?"),
+);
 Shape.prototype.setUp = function (...rest) {
   this.rest = rest.length;
   return { name: "unused" };

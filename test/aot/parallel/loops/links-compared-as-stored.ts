@@ -26,7 +26,7 @@ class Train {
   }
   nearest(load: number): number {
     let steps = 0;
-    for (let wagon = this.head; wagon !== null; wagon = steps & 1 ? wagon.behind : wagon.coupled ?? wagon.behind) {
+    for (let wagon = this.head; wagon !== null; wagon = steps & 1 ? wagon.behind : (wagon.coupled ?? wagon.behind)) {
       if (wagon.load === load) return steps;
       if (wagon.ahead == wagon.behind) steps += 100;
       if (wagon.coupled != wagon.ahead) steps++;

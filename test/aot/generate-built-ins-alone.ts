@@ -57,20 +57,28 @@ if (import.meta.main) {
   const rowsPath = option("--rows");
   const doubtsPath = option("--doubts");
   if (tablePath === null || !existsSync(tablePath) || (rowsPath === null && doubtsPath === null)) {
-    console.error("bun test/aot/generate-built-ins-alone.ts --table <aot_builtin_table.json> [--rows <file.tsv>] [--doubts <file.tsv>]");
+    console.error(
+      "bun test/aot/generate-built-ins-alone.ts --table <aot_builtin_table.json> [--rows <file.tsv>] [--doubts <file.tsv>]",
+    );
     process.exit(1);
   }
   process.on("unhandledRejection", () => {});
   process.on("uncaughtException", () => {});
   const table = readTable(tablePath);
   const rows = describedRows(table);
-  const made = [...listed(), ...[...(await tablePrograms(groupsOfRows(rows), doubtsPath === null ? null : table)).values()].flat()];
+  const made = [
+    ...listed(),
+    ...[...(await tablePrograms(groupsOfRows(rows), doubtsPath === null ? null : table)).values()].flat(),
+  ];
 
   const programsOfRow = new Map<string, string[]>();
-  for (const program of made) for (const row of program.rows) programsOfRow.set(row, [...(programsOfRow.get(row) ?? []), program.name]);
+  for (const program of made)
+    for (const row of program.rows) programsOfRow.set(row, [...(programsOfRow.get(row) ?? []), program.name]);
   const known = new Set(rows.map(row => row.path));
   const unknown = [...programsOfRow.keys()].filter(row => !known.has(row)).sort();
-  console.log(`${made.length} programs; ${rows.filter(row => programsOfRow.has(row.path)).length} of ${rows.length} rows that the compiler trusts have one`);
+  console.log(
+    `${made.length} programs; ${rows.filter(row => programsOfRow.has(row.path)).length} of ${rows.length} rows that the compiler trusts have one`,
+  );
   if (unknown.length > 0) console.log(`named by a program and not such a row: ${unknown.join(" ")}`);
 
   if (rowsPath !== null) {
@@ -83,7 +91,10 @@ if (import.meta.main) {
   }
   if (doubtsPath !== null) {
     auditTable(table);
-    writeFileSync(doubtsPath, doubts.map(each => [each.overload, each.kind, each.text, each.call].join("\t")).join("\n") + "\n");
+    writeFileSync(
+      doubtsPath,
+      doubts.map(each => [each.overload, each.kind, each.text, each.call].join("\t")).join("\n") + "\n",
+    );
   }
   process.exit(0);
 }

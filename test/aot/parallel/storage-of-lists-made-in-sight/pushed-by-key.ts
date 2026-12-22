@@ -16,7 +16,11 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function pushedByKey(i: number, name: string) { const t: any = [1, 2, 3, 4]; t[name](); return t[i & 3]; }
+function pushedByKey(i: number, name: string) {
+  const t: any = [1, 2, 3, 4];
+  t[name]();
+  return t[i & 3];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("pushedByKey", i, pushedByKey(i, i & 1 ? "pop" : "reverse"));

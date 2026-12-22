@@ -6,7 +6,8 @@ function atPath(path, object) {
   return value;
 }
 function render(text, object) {
-  let out = "", i = 0;
+  let out = "",
+    i = 0;
   while (i < text.length) {
     if (text[i] === "{") {
       const end = text.indexOf("}", i);
@@ -96,11 +97,24 @@ for (let i = 0; i < 2; i++) {
   console.log(byMatches("a b", { a: { b: i } }), byMatches("c", { c: "Z" }), byMatches("x", undefined));
   console.log(besideMatches("ab", "kept" + i), besideMatches("", i));
 }
-const two = new Map([[1, "a"], [2, "b"]]), one = new Map([[1, "c"]]);
+const two = new Map([
+    [1, "a"],
+    [2, "b"],
+  ]),
+  one = new Map([[1, "c"]]);
 console.log(byValues(two, { a: { b: 3 } }), byValues(one, { c: "Z" }));
 console.log(byKeysOfSet(new Set(["a", "b"]), { a: { b: 4 } }), byKeysOfSet(new Set(["c"]), { c: "Y" }));
 console.log(byValuesOfList(["a", "b"], { a: { b: 5 } }), byValuesOfList(["c"], { c: "X" }));
-console.log(byEntries(new Map([["a", 1], ["b", 2]]), { a: { b: 6 } }), byEntries(new Map([["c", 1]]), { c: "W" }));
+console.log(
+  byEntries(
+    new Map([
+      ["a", 1],
+      ["b", 2],
+    ]),
+    { a: { b: 6 } },
+  ),
+  byEntries(new Map([["c", 1]]), { c: "W" }),
+);
 console.log(bySpreads([two, one], { a: { b: 7 }, c: "V" }), bySpreads([one], null));
 console.log(byPatterns([two, one], { a: { b: 8 }, c: "U" }), byPatterns([two], null));
 console.log(lengthsWithout(["abc", "a", "xyz"], /a/g, { 2: "two", 0: "none" }), lengthsWithout(["b"], /c/g, null));

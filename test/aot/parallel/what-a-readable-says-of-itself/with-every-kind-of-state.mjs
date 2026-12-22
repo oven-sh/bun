@@ -41,15 +41,44 @@ await tick();
 ask("failed, later", failed);
 ask("a duplex", new Duplex({ read() {}, write() {} }));
 
-for (const value of [undefined, null, 0, "", false, NaN, 1, "state", true, {}, [], () => {}, { destroyed: "yes", closed: "shut", errored: "bad", endEmitted: "over", readable: 0 }, Object.create(fresh._readableState), Object.create(Readable.ReadableState.prototype)]) {
+for (const value of [
+  undefined,
+  null,
+  0,
+  "",
+  false,
+  NaN,
+  1,
+  "state",
+  true,
+  {},
+  [],
+  () => {},
+  { destroyed: "yes", closed: "shut", errored: "bad", endEmitted: "over", readable: 0 },
+  Object.create(fresh._readableState),
+  Object.create(Readable.ReadableState.prototype),
+]) {
   const stream = new Readable({ read() {} });
   stream._readableState = value;
-  ask("a state that is " + (typeof value === "object" && value !== null ? JSON.stringify(value) : typeof value + " " + String(value)), stream);
+  ask(
+    "a state that is " +
+      (typeof value === "object" && value !== null ? JSON.stringify(value) : typeof value + " " + String(value)),
+    stream,
+  );
 }
 const without = new Readable({ read() {} });
 delete without._readableState;
 ask("no state at all", without);
-for (const receiver of [{}, Object.create(null), [], () => {}, 5, "text", { _readableState: destroyed._readableState }, { _readableState: failed._readableState }]) {
+for (const receiver of [
+  {},
+  Object.create(null),
+  [],
+  () => {},
+  5,
+  "text",
+  { _readableState: destroyed._readableState },
+  { _readableState: failed._readableState },
+]) {
   ask("asked of " + (typeof receiver === "object" ? JSON.stringify(Object.keys(receiver)) : typeof receiver), receiver);
 }
 

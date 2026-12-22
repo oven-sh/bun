@@ -15,19 +15,34 @@
   console.log(String(arguments), arguments[0]);
 })(4);
 (function (...rest) {
-  { function arguments() { return rest.length; } }
+  {
+    function arguments() {
+      return rest.length;
+    }
+  }
   console.log(arguments());
 })(4, 5, 6);
 (function () {
   for (let i = 0; i < 3; i++) {
     console.log(typeof arguments, arguments.length);
-    { function arguments(a, b, c) {} }
+    {
+      function arguments(a, b, c) {}
+    }
   }
   return () => console.log(arguments.length);
 })(7)();
 (function () {
   var arguments;
-  { function arguments() {} }
+  {
+    function arguments() {}
+  }
   console.log(typeof arguments);
 })(8);
-console.log((() => { { function arguments() {} } return typeof arguments; })());
+console.log(
+  (() => {
+    {
+      function arguments() {}
+    }
+    return typeof arguments;
+  })(),
+);

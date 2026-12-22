@@ -2,4 +2,7 @@
 import { test, vi } from "bun:test";
 import { ask } from "asks";
 vi.mock("./tax", () => ({ rate: () => "mock rate", fee: () => "mock fee" }));
-test("a", async () => { const tax = await import("./tax"); console.log("a", tax.rate(), await ask()); });
+test("a", async () => {
+  const tax = await import("./tax");
+  console.log("a", tax.rate(), await ask());
+});

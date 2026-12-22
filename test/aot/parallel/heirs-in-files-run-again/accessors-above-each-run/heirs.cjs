@@ -16,7 +16,9 @@ function Emitter(own) {
   EventEmitter.call(this);
   this.own = own - own;
 }
-Emitter.prototype = Object.create(EventEmitter.prototype, { constructor: { value: Emitter, writable: true, configurable: true } });
+Emitter.prototype = Object.create(EventEmitter.prototype, {
+  constructor: { value: Emitter, writable: true, configurable: true },
+});
 class Listener extends EventEmitter {
   constructor(own) {
     super();

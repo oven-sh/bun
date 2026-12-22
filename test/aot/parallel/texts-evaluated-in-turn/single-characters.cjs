@@ -1,5 +1,20 @@
 // Evaluated text is interpreted in an executable: single characters of strings by index, charAt() and String.fromCharCode(), of whole strings, pieces and ropes with characters of one byte and of two.
-const strings = ["", "a", "hello", "é", "ÿĀ", "日本語", "a😀b", "x".repeat(300), "piece of a text".slice(3, 9), JSON.parse('"parsed"'), String(12345), "0123456789abcdef", "\0\x7f\x80\xff", new String("boxed")];
+const strings = [
+  "",
+  "a",
+  "hello",
+  "é",
+  "ÿĀ",
+  "日本語",
+  "a😀b",
+  "x".repeat(300),
+  "piece of a text".slice(3, 9),
+  JSON.parse('"parsed"'),
+  String(12345),
+  "0123456789abcdef",
+  "\0\x7f\x80\xff",
+  new String("boxed"),
+];
 strings.push("ro" + strings[2] + "pe" + strings[4]);
 const text = `(function (strings) {
   const lines = [], show = x => typeof x === "string" ? JSON.stringify(x).replace(/[^ -~]/g, c => c.charCodeAt(0).toString(16)) : typeof x + String(x);

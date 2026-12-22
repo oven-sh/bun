@@ -1,4 +1,4 @@
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 function take(n, give) {
   let s = "";
   for (let i = 0; i < n; i++) s += "k" + i;
@@ -6,4 +6,13 @@ function take(n, give) {
   s += "!";
   return a + ":" + b + ":" + c + ":" + s;
 }
-console.log(take(3, unseen((t) => t.length)), take(1, unseen((t) => t + t)));
+console.log(
+  take(
+    3,
+    unseen(t => t.length),
+  ),
+  take(
+    1,
+    unseen(t => t + t),
+  ),
+);

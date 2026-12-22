@@ -1,1 +1,2 @@
-import * as buf from "node:buffer"; export { buf };
+import * as buf from "node:buffer";
+export { buf };

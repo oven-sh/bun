@@ -39,7 +39,27 @@ function stopped(list) {
   return [seen, map.size, [...map]].join();
 }
 let walks = 0;
-const looks = [table => { for (const one of table) walks++; }, table => { walks += table.size; }, table => { if (table.size === 2) table.clear(); }, table => { table.delete("a"); table.delete(1); }, table => { if (!table.size) table instanceof Map ? table.set("first", 0) : table.add("first"); }, table => { walks += [...table].length; }];
+const looks = [
+  table => {
+    for (const one of table) walks++;
+  },
+  table => {
+    walks += table.size;
+  },
+  table => {
+    if (table.size === 2) table.clear();
+  },
+  table => {
+    table.delete("a");
+    table.delete(1);
+  },
+  table => {
+    if (!table.size) table instanceof Map ? table.set("first", 0) : table.add("first");
+  },
+  table => {
+    walks += [...table].length;
+  },
+];
 for (const list of lists) {
   log.push(count(list), stopped(list));
   for (const look of looks) log.push(walked(list, look), collected(list, look));

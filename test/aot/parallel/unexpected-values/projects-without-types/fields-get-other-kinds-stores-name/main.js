@@ -3,9 +3,12 @@ var patch = require("./patch");
 var patches = require("./patches.json");
 var show = require("./show").show;
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 var methods = ["bump", "double", "title", "keep", "span"];
 var sum = 0;

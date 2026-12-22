@@ -5,7 +5,9 @@ const base: any = {
   },
 };
 export const holds = (value: any) => base.isPrototypeOf(value);
-const take = (_f: any) => (..._a: any[]): any => {};
+const take =
+  (_f: any) =>
+  (..._a: any[]): any => {};
 class Unused {
   m() {
     @take(

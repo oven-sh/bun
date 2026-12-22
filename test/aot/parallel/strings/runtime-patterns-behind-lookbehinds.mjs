@@ -1,7 +1,7 @@
 // Patterns that were created at run time and begin with lookbehinds, a ^ with m, or lookaheads. An attempt is made only where the unit in front, and the unit that the lookaheads let through, allow one.
 // Every answer is plain Bun's, at the start and at the end of a string, behind wide units and halves of surrogate pairs, and at each lastIndex.
 // COUNTER: RegExpsSearchedByPrecedingUnit >= 20
-const atRunTime = (text) => text.slice(Math.min(0, process.pid));
+const atRunTime = text => text.slice(Math.min(0, process.pid));
 const sources = [
   "(?<!\\+\\+|--)(?<=[(*,:=>?\\[{]|&&|\\|\\||\\?|\\*\\/|^await|[^$._\\p{Alpha}\\p{Nd}]await|^return|[^$._\\p{Alpha}\\p{Nd}]return|^)\\p{space}*(?=<)",
   "(?<![$_\\w])(?:(?<=\\.\\.\\.)|(?<!\\.))(new|return)(?![$_\\w])",
@@ -79,7 +79,12 @@ for (const source of sources) {
         const match = pattern.exec(subject);
         out.push(match === null ? "null" : match.index + JSON.stringify([...match]), pattern.lastIndex);
       }
-      out.push(JSON.stringify(subject.split(pattern)), subject.replace(pattern, "<$&>"), subject.search(pattern), JSON.stringify(subject.match(pattern)));
+      out.push(
+        JSON.stringify(subject.split(pattern)),
+        subject.replace(pattern, "<$&>"),
+        subject.search(pattern),
+        JSON.stringify(subject.match(pattern)),
+      );
     }
   }
 }

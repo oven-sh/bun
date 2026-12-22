@@ -2,12 +2,17 @@
 // Env: WORDS=A B New WhatNobodySpells
 const words = process.env.WORDS.split(" ");
 class Holder {
-  constructor() { this.x = 1; }
+  constructor() {
+    this.x = 1;
+  }
 }
 const early = new Holder();
 const ask = holder => holder.readA?.();
 console.log(ask(early));
-for (const word of words) Holder.prototype["read" + word] = function () { return this.x + word; };
+for (const word of words)
+  Holder.prototype["read" + word] = function () {
+    return this.x + word;
+  };
 console.log(ask(early), ask(new Holder()));
 delete Holder.prototype.readA;
 console.log(ask(early), ask(new Holder()));

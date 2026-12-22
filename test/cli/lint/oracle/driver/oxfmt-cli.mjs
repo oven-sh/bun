@@ -34,7 +34,12 @@ const project = {
   "node_modules/pkg/i.js": ugly,
   "vendor/node_modules/pkg/j.js": ugly,
 };
-const configured = (config, more = {}) => ({ "a.js": ugly + wide, "src/b.ts": ugly + wide, ".oxfmtrc.json": JSON.stringify(config), ...more });
+const configured = (config, more = {}) => ({
+  "a.js": ugly + wide,
+  "src/b.ts": ugly + wide,
+  ".oxfmtrc.json": JSON.stringify(config),
+  ...more,
+});
 const git = { ".git/HEAD": "ref: refs/heads/main\n" };
 
 const cases = [
@@ -55,7 +60,11 @@ const cases = [
   { name: "glob and a directory", files: project, args: ["*.mjs", "src/deep"] },
   { name: "a file that looks like a glob", files: project, args: ["src/[id].js"] },
   { name: "glob that matches nothing", files: project, args: ["nothing/*.js"] },
-  { name: "glob that matches nothing, tolerated", files: project, args: ["--no-error-on-unmatched-pattern", "nothing/*.js"] },
+  {
+    name: "glob that matches nothing, tolerated",
+    files: project,
+    args: ["--no-error-on-unmatched-pattern", "nothing/*.js"],
+  },
   { name: "a file that does not exist", files: project, args: ["nothing.js", "a.js"] },
   { name: "only a file that does not exist", files: project, args: ["nothing.js"] },
   { name: "exclude", files: project, args: ["src", "!src/deep", "!*.ts"] },
@@ -74,73 +83,338 @@ const cases = [
 
   // ───────────── ignoring ─────────────
   { name: "prettierignore", files: { ...project, ".prettierignore": "src/deep\n*.mjs\n/a.js\n" }, args: [] },
-  { name: "prettierignore, the file is named", files: { ...project, ".prettierignore": "a.js\nsrc/deep\n" }, args: ["a.js", "src/c.ts", "src/deep/er/g.jsx"] },
-  { name: "prettierignore, the directory is named", files: { ...project, ".prettierignore": "src/deep\n" }, args: ["src/deep/er", "a.js"] },
+  {
+    name: "prettierignore, the file is named",
+    files: { ...project, ".prettierignore": "a.js\nsrc/deep\n" },
+    args: ["a.js", "src/c.ts", "src/deep/er/g.jsx"],
+  },
+  {
+    name: "prettierignore, the directory is named",
+    files: { ...project, ".prettierignore": "src/deep\n" },
+    args: ["src/deep/er", "a.js"],
+  },
   { name: "prettierignore negation", files: { ...project, ".prettierignore": "src/*\n!src/c.ts\n" }, args: [] },
-  { name: "prettierignore of the working directory only", files: { ...project, ".prettierignore": "c.ts\n", "src/deep/.prettierignore": "g.jsx\n" }, cwd: "src", args: [] },
+  {
+    name: "prettierignore of the working directory only",
+    files: { ...project, ".prettierignore": "c.ts\n", "src/deep/.prettierignore": "g.jsx\n" },
+    cwd: "src",
+    args: [],
+  },
   { name: "gitignore", files: { ...project, ...git, ".gitignore": "src/deep/\n*.cjs\n" }, args: [] },
   { name: "gitignore without a repository", files: { ...project, ".gitignore": "src/deep/\n*.cjs\n" }, args: [] },
-  { name: "nested gitignore", files: { ...project, ...git, "src/.gitignore": "c.ts\n/deep\n!e.mjs\n", ".gitignore": "e.mjs\n" }, args: [] },
-  { name: "gitignore above the working directory", files: { ...project, ...git, ".gitignore": "c.ts\n" }, cwd: "src", args: [] },
+  {
+    name: "nested gitignore",
+    files: { ...project, ...git, "src/.gitignore": "c.ts\n/deep\n!e.mjs\n", ".gitignore": "e.mjs\n" },
+    args: [],
+  },
+  {
+    name: "gitignore above the working directory",
+    files: { ...project, ...git, ".gitignore": "c.ts\n" },
+    cwd: "src",
+    args: [],
+  },
   { name: "gitignore, the file is named", files: { ...project, ...git, ".gitignore": "a.js\n" }, args: ["a.js"] },
   { name: "git info exclude", files: { ...project, ...git, ".git/info/exclude": "a.js\n" }, args: [] },
-  { name: "gitignore and prettierignore", files: { ...project, ...git, ".gitignore": "a.js\n", ".prettierignore": "!a.js\nsrc\n" }, args: [] },
-  { name: "ignore-path", files: { ...project, ".prettierignore": "a.js\n", "other.ignore": "src\n" }, args: ["--ignore-path", "other.ignore"] },
-  { name: "ignore-path twice", files: { ...project, "one.ignore": "a.js\n", "two.ignore": "src/deep\n" }, args: ["--ignore-path", "one.ignore", "--ignore-path", "two.ignore"] },
-  { name: "ignore-path in a directory", files: { ...project, "src/x.ignore": "c.ts\n" }, args: ["--ignore-path", "src/x.ignore"] },
-  { name: "ignore-path that does not exist", files: project, args: ["--ignore-path", "nothing.ignore"], ignoresStatus: true },
-  { name: "ignorePatterns", files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["src/deep", "*.mjs", "/a.js"] }) }, args: [] },
-  { name: "ignorePatterns, the file is named", files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["a.js", "src/deep"] }) }, args: ["a.js", "src/c.ts", "src/deep/er/g.jsx"] },
-  { name: "ignorePatterns negation", files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["src/*", "!src/c.ts"] }) }, args: [] },
-  { name: "ignorePatterns from a subdirectory", files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["src/c.ts", "/e.mjs"] }) }, cwd: "src", args: [] },
+  {
+    name: "gitignore and prettierignore",
+    files: { ...project, ...git, ".gitignore": "a.js\n", ".prettierignore": "!a.js\nsrc\n" },
+    args: [],
+  },
+  {
+    name: "ignore-path",
+    files: { ...project, ".prettierignore": "a.js\n", "other.ignore": "src\n" },
+    args: ["--ignore-path", "other.ignore"],
+  },
+  {
+    name: "ignore-path twice",
+    files: { ...project, "one.ignore": "a.js\n", "two.ignore": "src/deep\n" },
+    args: ["--ignore-path", "one.ignore", "--ignore-path", "two.ignore"],
+  },
+  {
+    name: "ignore-path in a directory",
+    files: { ...project, "src/x.ignore": "c.ts\n" },
+    args: ["--ignore-path", "src/x.ignore"],
+  },
+  {
+    name: "ignore-path that does not exist",
+    files: project,
+    args: ["--ignore-path", "nothing.ignore"],
+    ignoresStatus: true,
+  },
+  {
+    name: "ignorePatterns",
+    files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["src/deep", "*.mjs", "/a.js"] }) },
+    args: [],
+  },
+  {
+    name: "ignorePatterns, the file is named",
+    files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["a.js", "src/deep"] }) },
+    args: ["a.js", "src/c.ts", "src/deep/er/g.jsx"],
+  },
+  {
+    name: "ignorePatterns negation",
+    files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["src/*", "!src/c.ts"] }) },
+    args: [],
+  },
+  {
+    name: "ignorePatterns from a subdirectory",
+    files: { ...project, ".oxfmtrc.json": JSON.stringify({ ignorePatterns: ["src/c.ts", "/e.mjs"] }) },
+    cwd: "src",
+    args: [],
+  },
 
   // ───────────── configuration ─────────────
   { name: "defaults: 100 columns", files: configured({}), write: true },
-  { name: "options", files: configured({ semi: false, singleQuote: true, tabWidth: 4, printWidth: 60, trailingComma: "none", arrowParens: "avoid" }), write: true },
-  { name: "useTabs", files: configured({ useTabs: true, bracketSpacing: false, quoteProps: "consistent" }), write: true },
+  {
+    name: "options",
+    files: configured({
+      semi: false,
+      singleQuote: true,
+      tabWidth: 4,
+      printWidth: 60,
+      trailingComma: "none",
+      arrowParens: "avoid",
+    }),
+    write: true,
+  },
+  {
+    name: "useTabs",
+    files: configured({ useTabs: true, bracketSpacing: false, quoteProps: "consistent" }),
+    write: true,
+  },
   { name: "endOfLine", files: configured({ endOfLine: "crlf" }), write: true },
   { name: "insertFinalNewline", files: configured({ insertFinalNewline: false }), write: true },
   { name: "insertFinalNewline crlf", files: configured({ insertFinalNewline: false, endOfLine: "crlf" }), write: true },
-  { name: "jsonc", files: { ...configured({}), ".oxfmtrc.json": undefined, ".oxfmtrc.jsonc": `{ // comment\n "semi": false, }` }, write: true },
-  { name: "comments in .oxfmtrc.json", files: { ...configured({}), ".oxfmtrc.json": `{ /* c */ "semi": false }` }, write: true },
-  { name: "oxfmt.config.ts", files: { ...configured({}), ".oxfmtrc.json": undefined, "oxfmt.config.ts": `export default { semi: false as boolean };` }, write: true, args: ["a.js", "src"] },
+  {
+    name: "jsonc",
+    files: { ...configured({}), ".oxfmtrc.json": undefined, ".oxfmtrc.jsonc": `{ // comment\n "semi": false, }` },
+    write: true,
+  },
+  {
+    name: "comments in .oxfmtrc.json",
+    files: { ...configured({}), ".oxfmtrc.json": `{ /* c */ "semi": false }` },
+    write: true,
+  },
+  {
+    name: "oxfmt.config.ts",
+    files: {
+      ...configured({}),
+      ".oxfmtrc.json": undefined,
+      "oxfmt.config.ts": `export default { semi: false as boolean };`,
+    },
+    write: true,
+    args: ["a.js", "src"],
+  },
   { name: "configuration above the working directory", files: configured({ semi: false }), cwd: "src", write: true },
-  { name: "nested configuration", files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"singleQuote": true}` }), write: true },
-  { name: "nested configuration, disabled", files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"singleQuote": true}` }), args: ["--disable-nested-config"], write: true },
-  { name: "nested configuration, a file is named", files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"singleQuote": true}` }), args: ["src/b.ts"], write: true },
-  { name: "nested configuration with ignorePatterns", files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"ignorePatterns": ["b.ts"]}`, "src/c.ts": ugly }), args: [] },
-  { name: ".prettierrc is not read", files: configured({ semi: false }, { "src/.prettierrc": `{"singleQuote": true}`, ".prettierrc": `{"tabWidth": 8}` }), write: true },
-  { name: "-c", files: configured({ semi: false }, { "other.json": `{"singleQuote": true}`, "src/.oxfmtrc.json": `{"tabWidth": 8}` }), args: ["-c=other.json"], write: true, ignoresFlavor: true },
-  { name: "--config", files: configured({ semi: false }, { "configs/.oxfmtrc.json": `{"singleQuote": true}` }), args: ["--config", "configs/.oxfmtrc.json"], write: true },
-  { name: "overrides", files: configured({ semi: false, overrides: [{ files: ["*.ts"], options: { semi: true, singleQuote: true } }] }), write: true },
-  { name: "overrides with a path", files: configured({ overrides: [{ files: ["src/**/*.ts", "nothing/*"], options: { semi: false } }] }), write: true },
-  { name: "overrides with dot slash", files: configured({ overrides: [{ files: ["./a.js", "./b.ts"], options: { semi: false } }] }), write: true },
-  { name: "overrides excludeFiles", files: configured({ overrides: [{ files: ["*.{js,ts}"], excludeFiles: ["b.ts"], options: { semi: false } }] }), write: true },
-  { name: "overrides excludeFiles with a path", files: configured({ overrides: [{ files: ["*.{js,ts}"], excludeFiles: ["src/*.ts"], options: { semi: false } }] }), write: true },
-  { name: "overrides with a path, excludeFiles without", files: configured({ overrides: [{ files: ["src/*.ts"], excludeFiles: ["b.ts"], options: { semi: false } }] }), write: true },
-  { name: "overrides in order", files: configured({ overrides: [{ files: ["*.ts"], options: { semi: false } }, { files: ["b.*"], options: { semi: true, tabWidth: 8 } }] }), write: true },
-  { name: "overrides of a nested configuration", files: configured({}, { "src/.oxfmtrc.json": JSON.stringify({ overrides: [{ files: ["b.ts"], options: { semi: false } }, { files: ["src/b.ts"], options: { singleQuote: true } }] }) }), write: true },
+  {
+    name: "nested configuration",
+    files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"singleQuote": true}` }),
+    write: true,
+  },
+  {
+    name: "nested configuration, disabled",
+    files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"singleQuote": true}` }),
+    args: ["--disable-nested-config"],
+    write: true,
+  },
+  {
+    name: "nested configuration, a file is named",
+    files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"singleQuote": true}` }),
+    args: ["src/b.ts"],
+    write: true,
+  },
+  {
+    name: "nested configuration with ignorePatterns",
+    files: configured({ semi: false }, { "src/.oxfmtrc.json": `{"ignorePatterns": ["b.ts"]}`, "src/c.ts": ugly }),
+    args: [],
+  },
+  {
+    name: ".prettierrc is not read",
+    files: configured(
+      { semi: false },
+      { "src/.prettierrc": `{"singleQuote": true}`, ".prettierrc": `{"tabWidth": 8}` },
+    ),
+    write: true,
+  },
+  {
+    name: "-c",
+    files: configured(
+      { semi: false },
+      { "other.json": `{"singleQuote": true}`, "src/.oxfmtrc.json": `{"tabWidth": 8}` },
+    ),
+    args: ["-c=other.json"],
+    write: true,
+    ignoresFlavor: true,
+  },
+  {
+    name: "--config",
+    files: configured({ semi: false }, { "configs/.oxfmtrc.json": `{"singleQuote": true}` }),
+    args: ["--config", "configs/.oxfmtrc.json"],
+    write: true,
+  },
+  {
+    name: "overrides",
+    files: configured({ semi: false, overrides: [{ files: ["*.ts"], options: { semi: true, singleQuote: true } }] }),
+    write: true,
+  },
+  {
+    name: "overrides with a path",
+    files: configured({ overrides: [{ files: ["src/**/*.ts", "nothing/*"], options: { semi: false } }] }),
+    write: true,
+  },
+  {
+    name: "overrides with dot slash",
+    files: configured({ overrides: [{ files: ["./a.js", "./b.ts"], options: { semi: false } }] }),
+    write: true,
+  },
+  {
+    name: "overrides excludeFiles",
+    files: configured({ overrides: [{ files: ["*.{js,ts}"], excludeFiles: ["b.ts"], options: { semi: false } }] }),
+    write: true,
+  },
+  {
+    name: "overrides excludeFiles with a path",
+    files: configured({ overrides: [{ files: ["*.{js,ts}"], excludeFiles: ["src/*.ts"], options: { semi: false } }] }),
+    write: true,
+  },
+  {
+    name: "overrides with a path, excludeFiles without",
+    files: configured({ overrides: [{ files: ["src/*.ts"], excludeFiles: ["b.ts"], options: { semi: false } }] }),
+    write: true,
+  },
+  {
+    name: "overrides in order",
+    files: configured({
+      overrides: [
+        { files: ["*.ts"], options: { semi: false } },
+        { files: ["b.*"], options: { semi: true, tabWidth: 8 } },
+      ],
+    }),
+    write: true,
+  },
+  {
+    name: "overrides of a nested configuration",
+    files: configured(
+      {},
+      {
+        "src/.oxfmtrc.json": JSON.stringify({
+          overrides: [
+            { files: ["b.ts"], options: { semi: false } },
+            { files: ["src/b.ts"], options: { singleQuote: true } },
+          ],
+        }),
+      },
+    ),
+    write: true,
+  },
 
   // ───────────── .editorconfig ─────────────
-  { name: "editorconfig", files: configured({}, { ".editorconfig": "root = true\n[*]\nindent_style = tab\nmax_line_length = 40\nend_of_line = crlf\n" }), write: true },
-  { name: "editorconfig indent_size", files: configured({}, { ".editorconfig": "[*]\nindent_style = space\nindent_size = 4\n" }), write: true },
+  {
+    name: "editorconfig",
+    files: configured(
+      {},
+      { ".editorconfig": "root = true\n[*]\nindent_style = tab\nmax_line_length = 40\nend_of_line = crlf\n" },
+    ),
+    write: true,
+  },
+  {
+    name: "editorconfig indent_size",
+    files: configured({}, { ".editorconfig": "[*]\nindent_style = space\nindent_size = 4\n" }),
+    write: true,
+  },
   { name: "editorconfig tab_width", files: configured({}, { ".editorconfig": "[*]\ntab_width = 8\n" }), write: true },
-  { name: "editorconfig sections", files: configured({}, { ".editorconfig": "[*.js]\nindent_size = 4\nindent_style = space\n[*.ts]\nindent_size = 8\nindent_style = space\n[src/**]\nmax_line_length = 40\n" }), write: true },
-  { name: "editorconfig max_line_length off", files: configured({}, { ".editorconfig": "[*]\nmax_line_length = off\n" }), write: true },
-  { name: "editorconfig quote_type", files: configured({}, { ".editorconfig": "[*]\nquote_type = single\n" }), write: true },
-  { name: "editorconfig insert_final_newline", files: configured({}, { ".editorconfig": "[*]\ninsert_final_newline = false\n" }), write: true },
-  { name: "editorconfig nested is not read", files: configured({}, { ".editorconfig": "[*]\nindent_style = space\nindent_size = 4\n", "src/.editorconfig": "[*]\nindent_size = 8\n" }), write: true },
-  { name: "editorconfig above the working directory", files: configured({}, { ".editorconfig": "[*]\nindent_style = space\nindent_size = 4\n" }), cwd: "src", write: true },
-  { name: "editorconfig and the configuration", files: configured({ tabWidth: 3 }, { ".editorconfig": "[*]\nindent_style = space\nindent_size = 8\nmax_line_length = 40\n" }), write: true },
+  {
+    name: "editorconfig sections",
+    files: configured(
+      {},
+      {
+        ".editorconfig":
+          "[*.js]\nindent_size = 4\nindent_style = space\n[*.ts]\nindent_size = 8\nindent_style = space\n[src/**]\nmax_line_length = 40\n",
+      },
+    ),
+    write: true,
+  },
+  {
+    name: "editorconfig max_line_length off",
+    files: configured({}, { ".editorconfig": "[*]\nmax_line_length = off\n" }),
+    write: true,
+  },
+  {
+    name: "editorconfig quote_type",
+    files: configured({}, { ".editorconfig": "[*]\nquote_type = single\n" }),
+    write: true,
+  },
+  {
+    name: "editorconfig insert_final_newline",
+    files: configured({}, { ".editorconfig": "[*]\ninsert_final_newline = false\n" }),
+    write: true,
+  },
+  {
+    name: "editorconfig nested is not read",
+    files: configured(
+      {},
+      {
+        ".editorconfig": "[*]\nindent_style = space\nindent_size = 4\n",
+        "src/.editorconfig": "[*]\nindent_size = 8\n",
+      },
+    ),
+    write: true,
+  },
+  {
+    name: "editorconfig above the working directory",
+    files: configured({}, { ".editorconfig": "[*]\nindent_style = space\nindent_size = 4\n" }),
+    cwd: "src",
+    write: true,
+  },
+  {
+    name: "editorconfig and the configuration",
+    files: configured(
+      { tabWidth: 3 },
+      { ".editorconfig": "[*]\nindent_style = space\nindent_size = 8\nmax_line_length = 40\n" },
+    ),
+    write: true,
+  },
 
   // ───────────── stdin ─────────────
-  { name: "types in JavaScript", files: configured({}, { "t.js": "const x: number = 0;\n", "u.mjs": "a as T;\n" }), write: true },
-  { name: "lock files", files: configured({}, { "package-lock.json": '{"a":1}', "pnpm-lock.yaml": "a:   1\n", "bun.lock": '{"a":1}', "deno.lock": '{"a":1}', "b.yaml": "a:   1\n" }), write: true },
-  { name: "a lock file that is named", files: configured({}, { "package-lock.json": '{"a":1}' }), args: ["package-lock.json"], write: true },
+  {
+    name: "types in JavaScript",
+    files: configured({}, { "t.js": "const x: number = 0;\n", "u.mjs": "a as T;\n" }),
+    write: true,
+  },
+  {
+    name: "lock files",
+    files: configured(
+      {},
+      {
+        "package-lock.json": '{"a":1}',
+        "pnpm-lock.yaml": "a:   1\n",
+        "bun.lock": '{"a":1}',
+        "deno.lock": '{"a":1}',
+        "b.yaml": "a:   1\n",
+      },
+    ),
+    write: true,
+  },
+  {
+    name: "a lock file that is named",
+    files: configured({}, { "package-lock.json": '{"a":1}' }),
+    args: ["package-lock.json"],
+    write: true,
+  },
   { name: "a lock file on stdin", files: project, args: ["--stdin-filepath", "package-lock.json"], stdin: '{"a":1}' },
   { name: "stdin", files: project, args: ["--stdin-filepath", "x.js"], stdin: ugly },
-  { name: "stdin with a configuration", files: configured({ semi: false }), args: ["--stdin-filepath=src/x.ts"], stdin: ugly },
-  { name: "stdin with a nested configuration", files: configured({}, { "src/.oxfmtrc.json": `{"semi": false}` }), args: ["--stdin-filepath", "src/x.ts"], stdin: ugly },
+  {
+    name: "stdin with a configuration",
+    files: configured({ semi: false }),
+    args: ["--stdin-filepath=src/x.ts"],
+    stdin: ugly,
+  },
+  {
+    name: "stdin with a nested configuration",
+    files: configured({}, { "src/.oxfmtrc.json": `{"semi": false}` }),
+    args: ["--stdin-filepath", "src/x.ts"],
+    stdin: ugly,
+  },
 ];
 
 function write(root, files) {
@@ -165,7 +439,11 @@ function run(command, root, test, args) {
   });
   const files = {};
   for (const name of Object.keys(test.files)) {
-    if (!/\.([cm]?[jt]sx?|jsonc?|json5|css|scss|less|graphql|gql|ya?ml|md|markdown)$/.test(name) || /config\.ts$/.test(name)) continue;
+    if (
+      !/\.([cm]?[jt]sx?|jsonc?|json5|css|scss|less|graphql|gql|ya?ml|md|markdown)$/.test(name) ||
+      /config\.ts$/.test(name)
+    )
+      continue;
     try {
       files[name] = fs.readFileSync(path.join(root, name), "utf8");
     } catch {}
@@ -182,15 +460,26 @@ for (const test of cases) {
   const expected = run(oxfmt, root, test, args);
   const actual = run(bin, root, test, args);
   const problems = [];
-  if (!test.ignoresStatus && expected.status !== actual.status) problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
-  if (test.ignoresStatus && (expected.status === 0) !== (actual.status === 0)) problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
+  if (!test.ignoresStatus && expected.status !== actual.status)
+    problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
+  if (test.ignoresStatus && (expected.status === 0) !== (actual.status === 0))
+    problems.push(`exit code: expected ${expected.status}, got ${actual.status}`);
   if (JSON.stringify(expected.files) !== JSON.stringify(actual.files)) {
-    problems.push(`files differ\n--- expected\n${JSON.stringify(expected.files)}\n--- actual\n${JSON.stringify(actual.files)}`);
+    problems.push(
+      `files differ\n--- expected\n${JSON.stringify(expected.files)}\n--- actual\n${JSON.stringify(actual.files)}`,
+    );
   }
   // Without the files in other languages, what oxfmt says about itself, and what it lists twice.
-  const listed = text => [...new Set(text.split("\n").filter(line => line && !/^Finished in |\.(html|toml)$/.test(line)))].join("\n");
-  if (test.stdin !== undefined ? expected.stdout !== actual.stdout : !test.write && listed(expected.stdout) !== listed(actual.stdout)) {
-    problems.push(`stdout differs\n--- expected\n${JSON.stringify(expected.stdout)}\n--- actual\n${JSON.stringify(actual.stdout)}`);
+  const listed = text =>
+    [...new Set(text.split("\n").filter(line => line && !/^Finished in |\.(html|toml)$/.test(line)))].join("\n");
+  if (
+    test.stdin !== undefined
+      ? expected.stdout !== actual.stdout
+      : !test.write && listed(expected.stdout) !== listed(actual.stdout)
+  ) {
+    problems.push(
+      `stdout differs\n--- expected\n${JSON.stringify(expected.stdout)}\n--- actual\n${JSON.stringify(actual.stdout)}`,
+    );
   }
   if (problems.length === 0) passed++;
   else {

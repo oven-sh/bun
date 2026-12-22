@@ -1,7 +1,21 @@
 const base = { inherited: "from the base" };
 const mark = Symbol("mark");
-function show(x) { return JSON.stringify(x) + " " + Object.keys(x).join() + " " + String(x.inherited) + " " + String(x[0]) + " " + String(x[mark]); }
-function pass(x) { return show(x); }
+function show(x) {
+  return (
+    JSON.stringify(x) +
+    " " +
+    Object.keys(x).join() +
+    " " +
+    String(x.inherited) +
+    " " +
+    String(x[0]) +
+    " " +
+    String(x[mark])
+  );
+}
+function pass(x) {
+  return show(x);
+}
 console.log(pass({ 0: 1 }));
 console.log(pass({ 0: 2 }));
 console.log(pass({ 1: 2 }));
@@ -24,7 +38,10 @@ console.log(pass({ "-0": 1 }));
 console.log(pass({ "-0": 2 }));
 console.log(pass({ "": 1 }));
 console.log(pass({ "": 2 }));
-function grow(x, name) { x[name] = "later"; return x; }
+function grow(x, name) {
+  x[name] = "later";
+  return x;
+}
 console.log(pass(grow({ NaN: 3 }, "a")));
 console.log(pass(grow({ NaN: 4 }, "b")));
 console.log(pass(grow({ 0: 3 }, "a")));

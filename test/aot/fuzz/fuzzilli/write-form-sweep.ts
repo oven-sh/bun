@@ -107,9 +107,10 @@ const views = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Ui
 const told = (expression: string) => `return tell(${expression});`;
 const sinks: Sink[] = [
   ...lists.flatMap(([kind, made, type]) =>
-    intoLists.map(
-      ([how, store]): Sink => [`a-list-of-${kind}-${how}`, `let to: ${type} = ${made}; ${store} return showList(to);`],
-    ),
+    intoLists.map(([how, store]): Sink => [
+      `a-list-of-${kind}-${how}`,
+      `let to: ${type} = ${made}; ${store} return showList(to);`,
+    ]),
   ),
   ["a-list-written-around-it", "const to = [x, 1, x]; return showList(to);"],
   ["a-list-of-it-alone", "const to = [x]; return showList(to);"],

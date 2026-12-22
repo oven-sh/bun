@@ -3,14 +3,22 @@ const n = +process.argv[2] || 3;
 const above = made => Object.getPrototypeOf(made);
 function f() {
   "use strict";
-  function* gen() { yield n; }
+  function* gen() {
+    yield n;
+  }
   class Holder {
     made = gen();
     static first = gen();
   }
-  const box = { get made() { return gen(); } };
+  const box = {
+    get made() {
+      return gen();
+    },
+  };
   const byDefault = (made = gen()) => made;
   const a = () => gen();
-  return [above(new Holder().made), above(Holder.first), above(box.made), above(byDefault())].map(it => it === above(a())).join(" ");
+  return [above(new Holder().made), above(Holder.first), above(box.made), above(byDefault())]
+    .map(it => it === above(a()))
+    .join(" ");
 }
 console.log(f());

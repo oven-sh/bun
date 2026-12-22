@@ -25,4 +25,10 @@ function underHandler(text: string, stop: number): string {
   }
   return out;
 }
-for (const text of ["ab", "", "Жÿ", "x".repeat(200)]) console.log(claimed(text).slice(-14), named(text).slice(-24), underHandler(text, 1).slice(-24), underHandler(text, 500).slice(-24));
+for (const text of ["ab", "", "Жÿ", "x".repeat(200)])
+  console.log(
+    claimed(text).slice(-14),
+    named(text).slice(-24),
+    underHandler(text, 1).slice(-24),
+    underHandler(text, 500).slice(-24),
+  );

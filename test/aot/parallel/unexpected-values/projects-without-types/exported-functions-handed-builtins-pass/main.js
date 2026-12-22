@@ -3,9 +3,12 @@ import { honest } from "./honest.js";
 import { labelled, log, noted, parsed, scaled, sizeOf, total } from "./library.js";
 import { attempt, show } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 for (let i = 0; i < 2000; i++) honest();
 log.length = 0;
@@ -45,7 +48,12 @@ console.log("an event target", log.splice(0).join(", "));
 
 console.log("then(scaled)", show(await Promise.resolve(4).then(scaled)));
 console.log("then(scaled) of a text", show(await Promise.resolve("4").then(scaled)));
-console.log("then(sizeOf) of nothing", await Promise.resolve().then(sizeOf).catch(error => "threw " + error.constructor.name));
+console.log(
+  "then(sizeOf) of nothing",
+  await Promise.resolve()
+    .then(sizeOf)
+    .catch(error => "threw " + error.constructor.name),
+);
 console.log("catch(sizeOf)", show(await Promise.reject("abc").catch(sizeOf)));
 await new Promise(resolve => setTimeout((...operands) => resolve(noted(...operands)), 0, "from a timer", 1));
 await new Promise(resolve => setTimeout(noted, 0) && setTimeout(resolve, 1));

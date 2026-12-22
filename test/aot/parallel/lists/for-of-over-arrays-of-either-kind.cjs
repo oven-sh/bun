@@ -8,7 +8,8 @@ function total(h) {
   return s;
 }
 function grow(h, other) {
-  let s = 0, n = 0;
+  let s = 0,
+    n = 0;
   for (const x of h) {
     s += x;
     if (++n === 3 && Array.isArray(h)) h.push(n);
@@ -25,7 +26,8 @@ function list(n) {
 }
 const holders = [list(16), new Int32Array(list(16)), list(6), new Int32Array(list(9)), [], new Int32Array(0)];
 for (let round = 0; round < 5; round++) {
-  for (let i = 0; i < holders.length; i++) out.push(total(holders[i]) + " " + grow(holders[i], holders[(i + round) % 6]));
+  for (let i = 0; i < holders.length; i++)
+    out.push(total(holders[i]) + " " + grow(holders[i], holders[(i + round) % 6]));
 }
 const resized = new Int32Array(new ArrayBuffer(32, { maxByteLength: 64 }));
 resized.set(list(8));
@@ -45,5 +47,6 @@ holders[1][Symbol.iterator] = function* () {
   yield 41;
 };
 out.push(total(holders[1]), total(holders[3]));
-for (const h of holders) out.push(h.constructor.name + " " + Array.from({ length: h.length }, (_, i) => String(h[i])).join());
+for (const h of holders)
+  out.push(h.constructor.name + " " + Array.from({ length: h.length }, (_, i) => String(h[i])).join());
 for (const line of out) console.log(line);

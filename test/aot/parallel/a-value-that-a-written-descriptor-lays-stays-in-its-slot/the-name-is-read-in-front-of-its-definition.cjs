@@ -1,6 +1,8 @@
 "use strict";
 const holder = {};
-function read() { return holder.mark; }
+function read() {
+  return holder.mark;
+}
 let before = 0;
 for (let turn = 0; turn < 200; turn++) if (read() === undefined) before++;
 Object.defineProperty(holder, "mark", { value: "laid" });

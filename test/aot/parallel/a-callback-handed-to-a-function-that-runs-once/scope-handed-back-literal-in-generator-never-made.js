@@ -3,10 +3,19 @@ function round(n) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   let total = n;
-  function bump(by) { total += by; return total; }
+  function bump(by) {
+    total += by;
+    return total;
+  }
   function* steps() {
     yield 1;
-    yield { read: () => total, add: (by) => { total += by; return total; } };
+    yield {
+      read: () => total,
+      add: by => {
+        total += by;
+        return total;
+      },
+    };
     yield 2;
   }
   if (n & 1) {

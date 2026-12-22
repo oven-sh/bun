@@ -16,7 +16,16 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function changedInFinally(i: number) { const t: any[] = [1, 2, 3, 4]; try { if (i & 1) return t[i & 3]; } finally { t.reverse(); t.push("last"); } return [t[i & 3], t[4]]; }
+function changedInFinally(i: number) {
+  const t: any[] = [1, 2, 3, 4];
+  try {
+    if (i & 1) return t[i & 3];
+  } finally {
+    t.reverse();
+    t.push("last");
+  }
+  return [t[i & 3], t[4]];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("changedInFinally", i, changedInFinally(i));

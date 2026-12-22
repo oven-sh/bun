@@ -2,8 +2,14 @@
 const log = [];
 const inner = { tag: "inner" };
 const proxied = new Proxy(inner, {
-  set(target, key, value, receiver) { log.push("set trap " + String(key) + " " + typeof receiver); return Reflect.set(target, key, value, receiver); },
-  getOwnPropertyDescriptor(target, key) { log.push("descriptor trap " + String(key)); return Reflect.getOwnPropertyDescriptor(target, key); },
+  set(target, key, value, receiver) {
+    log.push("set trap " + String(key) + " " + typeof receiver);
+    return Reflect.set(target, key, value, receiver);
+  },
+  getOwnPropertyDescriptor(target, key) {
+    log.push("descriptor trap " + String(key));
+    return Reflect.getOwnPropertyDescriptor(target, key);
+  },
 });
 const Kind = Object.setPrototypeOf({ kind: 1 }, proxied);
 for (let round = 0; round < 4; round++) {

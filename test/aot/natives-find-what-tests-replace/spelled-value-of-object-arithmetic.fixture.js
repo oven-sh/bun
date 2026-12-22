@@ -1,10 +1,15 @@
 import { test } from "bun:test";
 test("value-of-object-arithmetic", () => {
-  
   const kept = Object.prototype.valueOf;
-  let asked = 0; let before = "", during = "", after = "";
+  let asked = 0;
+  let before = "",
+    during = "",
+    after = "";
   for (let turn = 0; turn < 300; turn++) before = String({} * 2) + ({ a: turn } - 1);
-  Object.prototype.valueOf = function () { asked++; return 5; };
+  Object.prototype.valueOf = function () {
+    asked++;
+    return 5;
+  };
   try {
     for (let turn = 0; turn < 300; turn++) during = String({} * 2) + ({ a: turn } - 1);
   } finally {

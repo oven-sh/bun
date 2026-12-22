@@ -21,8 +21,8 @@ function never(key) {
   ({ a: star.property } = { a: 1 });
   for (star.ofLoop of [1]);
   for (star.inLoop in { a: 1 });
-  (star).behindParentheses = 1;
-  (star.insideParentheses) = 1;
+  star.behindParentheses = 1;
+  star.insideParentheses = 1;
   delete star.deleted;
   delete star["deletedQuoted"];
   delete deletedByKey[key];

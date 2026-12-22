@@ -1,5 +1,9 @@
 import { test, vi } from "bun:test";
-const say = () => import("./slow.mjs").then(held => held.get(), error => error.message);
+const say = () =>
+  import("./slow.mjs").then(
+    held => held.get(),
+    error => error.message,
+  );
 test("t", async () => {
   const first = say();
   vi.doMock("./slow.mjs", () => ({ get: () => "mocked" }));

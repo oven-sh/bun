@@ -1,17 +1,68 @@
 // What stands in front of a loop runs where the loop has no turn, and where a turn passes by the operation. So no getter runs, nothing throws for undefined, null or a variable in its dead zone, and nothing is read through what is no object.
 // Under: --aot-testing=ForceStraightCompilation: the closed ways give the same answers
-globalThis.report = value => { console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value)); };
-class Box { x; constructor(x) { this.x = x; } }
+globalThis.report = value => {
+  console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value));
+};
+class Box {
+  x;
+  constructor(x) {
+    this.x = x;
+  }
+}
 let log = "";
-const trap = { get x() { log += "x"; return 1; }, get length() { log += "l"; return 2; } };
-function nameOf(thrown) { return thrown.name; }
-function sum(o, n) { let s = 0; for (let i = 0;i < n; i++) s += o.x; return s; }
-function lengths(a, n) { let s = 0; for (let i = 0;i < n; i++) s += a.length; return s; }
-function texts(t, n) { let s = 0; for (let i = 0;i < n; i++) s += t.length; return s; }
-function deep(o, n) { let s = 0; for (let i = 0;i < n; i++) s += o.box.x; return s; }
-function behindBranch(o, n, wanted) { let s = 0; for (let i = 0;i < n; i++) { if (wanted) s += o.x; else s += 1; } return s; }
-function early(n) { let s = 0; for (let i = 0;i < n; i++) s += late; return s; }
-function tell(f) { try { report(f()); } catch (thrown) { report(nameOf(thrown)); } }
+const trap = {
+  get x() {
+    log += "x";
+    return 1;
+  },
+  get length() {
+    log += "l";
+    return 2;
+  },
+};
+function nameOf(thrown) {
+  return thrown.name;
+}
+function sum(o, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += o.x;
+  return s;
+}
+function lengths(a, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += a.length;
+  return s;
+}
+function texts(t, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += t.length;
+  return s;
+}
+function deep(o, n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += o.box.x;
+  return s;
+}
+function behindBranch(o, n, wanted) {
+  let s = 0;
+  for (let i = 0; i < n; i++) {
+    if (wanted) s += o.x;
+    else s += 1;
+  }
+  return s;
+}
+function early(n) {
+  let s = 0;
+  for (let i = 0; i < n; i++) s += late;
+  return s;
+}
+function tell(f) {
+  try {
+    report(f());
+  } catch (thrown) {
+    report(nameOf(thrown));
+  }
+}
 tell(() => sum(new Box(2), 3));
 tell(() => sum(trap, 0));
 report(log);

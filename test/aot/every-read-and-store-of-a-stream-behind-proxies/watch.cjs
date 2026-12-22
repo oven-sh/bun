@@ -82,7 +82,12 @@ function watch(stream, log, what) {
   }
   return stream;
 }
-const turns = count => new Promise(done => (function turn(left) { left ? setImmediate(turn, left - 1) : done(); })(count));
+const turns = count =>
+  new Promise(done =>
+    (function turn(left) {
+      left ? setImmediate(turn, left - 1) : done();
+    })(count),
+  );
 function shorten(log) {
   const out = [];
   for (const entry of log) {

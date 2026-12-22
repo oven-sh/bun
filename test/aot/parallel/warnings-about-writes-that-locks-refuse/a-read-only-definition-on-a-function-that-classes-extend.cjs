@@ -2,8 +2,8 @@
 // Build prints: 4 x warn: TS100014: this assignment fails if it makes a read-only property of a function that a class already extends: built-in objects are read-only in a compiled executable
 // Build prints: 0 x warn: TS100014: this assignment throws if it runs: built-in objects are read-only in a compiled executable
 // Build prints: 0 x warn: TS100014: this assignment has no effect: built-in objects are read-only in a compiled executable
-class Cache extends Map { }
-class Names extends Set { }
+class Cache extends Map {}
+class Names extends Set {}
 const told = (label, define) => {
   try {
     define();

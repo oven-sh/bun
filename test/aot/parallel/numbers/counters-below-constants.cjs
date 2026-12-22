@@ -37,7 +37,31 @@ function below(n) {
   else say(n - 1);
   return () => kept;
 }
-for (const n of [0, 9, 10, 15, 20, 21, 999, 1000, -1, -0, 4294967295, 9007199254740991, 9007199254740992, 9.5, NaN, -Infinity, "3", "30", null, undefined, true, 7n, { valueOf: () => 4 }])
+for (const n of [
+  0,
+  9,
+  10,
+  15,
+  20,
+  21,
+  999,
+  1000,
+  -1,
+  -0,
+  4294967295,
+  9007199254740991,
+  9007199254740992,
+  9.5,
+  NaN,
+  -Infinity,
+  "3",
+  "30",
+  null,
+  undefined,
+  true,
+  7n,
+  { valueOf: () => 4 },
+])
   say(below(n)());
 function* steps(n) {
   while (n < 4) yield n++;

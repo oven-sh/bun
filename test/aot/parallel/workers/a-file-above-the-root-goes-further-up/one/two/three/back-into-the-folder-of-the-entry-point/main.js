@@ -7,4 +7,7 @@ const report = (how, worker) =>
     const end = text => (console.log(how + ": " + text), worker.terminate(), done());
     [worker.onmessage, worker.onerror] = [event => end(event.data), event => (event.preventDefault(), end("error"))];
   });
-await report("back into the folder of the entry point", new Worker(new URL("../../jobs/back-down.js", import.meta.url)));
+await report(
+  "back into the folder of the entry point",
+  new Worker(new URL("../../jobs/back-down.js", import.meta.url)),
+);

@@ -12,6 +12,12 @@ const worker = new Worker(10);
 console.log(worker.raise(1));
 const text = JSON.stringify(Object.getOwnPropertyNames(Worker.prototype));
 const found: any = (Worker.prototype as any)[JSON.parse(text)[1]];
-console.log(text, found.call(worker, 2), Object.entries(Object.getOwnPropertyDescriptors(Worker.prototype)).map(([key, d]) => key + typeof d.value).join());
+console.log(
+  text,
+  found.call(worker, 2),
+  Object.entries(Object.getOwnPropertyDescriptors(Worker.prototype))
+    .map(([key, d]) => key + typeof d.value)
+    .join(),
+);
 (globalThis as any).kept = worker;
 console.log((globalThis as any).kept.raise(3), eval("1 + 1"));

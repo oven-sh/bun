@@ -1,12 +1,17 @@
 // An object of one class stands below a plain object that stands below the class's prototype: nothing is hidden on the way. Later the plain object is laid below the prototype of a sister class.
 // STATISTIC: InstanceOfMissesDecidedByHierarchy >= 1
 const sizes = JSON.parse("[1,2,3,4,5,6]");
-class Animal { constructor(n) { this.n = n; } }
+class Animal {
+  constructor(n) {
+    this.n = n;
+  }
+}
 class Cat extends Animal {}
 class Dog extends Animal {}
 const animals = sizes.map((n, i) => (i % 2 ? new Cat(n) : new Dog(n)));
 const named = text => JSON.parse('"' + text + '"');
-const lay = Object[named("setPrototypeOf")], create = Object[named("create")];
+const lay = Object[named("setPrototypeOf")],
+  create = Object[named("create")];
 const between = create(Dog.prototype);
 lay(animals[0], between);
 const made = create(between);

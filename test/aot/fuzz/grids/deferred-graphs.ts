@@ -34,7 +34,11 @@ const linesOf = (stdout: string) =>
 // node, `bun build --compile` and an executable run it behind, in jobs, as ECMA-262 has it (`c< c> a< a> b< b> + cb+` | `c< c> a< a> + b< b> cb+`, with or without `import defer`).
 // Nothing else runs these graphs, so such a cell is held to the line of `bun run` in parts: the modules run in the same order and see the same,
 // the require() ends the same way, and each call settles the same way. Which of two calls settles first goes by the jobs between them, and is not held.
-const wordsOf = (line: string | undefined) => (line ?? "").replace(/ (late )?threw /g, " $1threw_").split(" ").slice(2);
+const wordsOf = (line: string | undefined) =>
+  (line ?? "")
+    .replace(/ (late )?threw /g, " $1threw_")
+    .split(" ")
+    .slice(2);
 const isEndOfRequire = (word: string) => word === "+" || word.startsWith("threw_");
 const isEndOfCall = (word: string) => /^[abc][abc][+!]/.test(word);
 function ranInsideRequire(words: string[]) {

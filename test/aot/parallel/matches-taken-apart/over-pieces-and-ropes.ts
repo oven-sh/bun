@@ -12,7 +12,8 @@ function plain(text: string, keep: boolean, other: boolean): string {
   if (!m) return "none";
   if (keep) kept.push(m);
   let between = "";
-  if (other) between = "o"; else between = "n";
+  if (other) between = "o";
+  else between = "n";
   return m[1] + between + m[2] + m.index;
 }
 function global(text: string, keep: boolean, other: boolean): string {
@@ -20,7 +21,8 @@ function global(text: string, keep: boolean, other: boolean): string {
   if (!m) return "none";
   if (keep) kept.push(m);
   let between = "";
-  if (other) between = "o"; else between = "n";
+  if (other) between = "o";
+  else between = "n";
   return m[1] + between + m[2] + m.index;
 }
 function sticky(text: string, keep: boolean): string {
@@ -39,7 +41,8 @@ function behindAMeeting(text: string, other: boolean): string {
   const m = /([a-z]+)=(\S*)/g.exec(text);
   if (!m) return "none";
   let between = "";
-  if (other) between = "o"; else between = "n";
+  if (other) between = "o";
+  else between = "n";
   return m[1] + between + m[2] + m.index + m.input.length;
 }
 function stickyApart(text: string): string {
@@ -53,12 +56,37 @@ function returned(text: string): RegExpExecArray | null {
   return m;
 }
 for (const keep of unseen([false, true]))
-  for (const [from, to] of unseen([[3, 12], [16, 24], [0, 2], [28, 31], [3, 40], [5, 5]])) {
+  for (const [from, to] of unseen([
+    [3, 12],
+    [16, 24],
+    [0, 2],
+    [28, 31],
+    [3, 40],
+    [5, 5],
+  ])) {
     const other: boolean = unseen(from > 4);
-    told.push(plain(whole.slice(from, to), keep, other), global(whole.slice(from, to), keep, other), sticky(whole.slice(from, to), keep), byMatch(whole.substring(from, to), keep));
-    told.push(plain(whole.slice(from, to) + unseen(" a=b"), keep, other), global(unseen("q=") + whole.slice(from, to), keep, other), sticky(whole.slice(from, to).slice(1), keep));
-    told.push(behindAMeeting(whole.slice(from, to), other), behindAMeeting(whole.slice(from, to) + unseen(" z=9"), other), stickyApart(whole.slice(from, to)), stickyApart(whole.slice(from, to).slice(1)), stickyApart(unseen("w=") + whole.slice(from, to)));
-    told.push(describe(returned(whole.slice(from, to))), describe(returned(whole.slice(from, to).slice(2) + whole.slice(0, 2))));
+    told.push(
+      plain(whole.slice(from, to), keep, other),
+      global(whole.slice(from, to), keep, other),
+      sticky(whole.slice(from, to), keep),
+      byMatch(whole.substring(from, to), keep),
+    );
+    told.push(
+      plain(whole.slice(from, to) + unseen(" a=b"), keep, other),
+      global(unseen("q=") + whole.slice(from, to), keep, other),
+      sticky(whole.slice(from, to).slice(1), keep),
+    );
+    told.push(
+      behindAMeeting(whole.slice(from, to), other),
+      behindAMeeting(whole.slice(from, to) + unseen(" z=9"), other),
+      stickyApart(whole.slice(from, to)),
+      stickyApart(whole.slice(from, to).slice(1)),
+      stickyApart(unseen("w=") + whole.slice(from, to)),
+    );
+    told.push(
+      describe(returned(whole.slice(from, to))),
+      describe(returned(whole.slice(from, to).slice(2) + whole.slice(0, 2))),
+    );
   }
 for (const m of kept) told.push(describe(m));
 console.log(told.join("\n"));

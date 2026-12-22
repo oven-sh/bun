@@ -9,7 +9,12 @@ function work(n) {
   try {
     return down(n);
   } catch (error) {
-    return error.message + String(error.stack).split("\n").filter(it => it.includes("down")).length;
+    return (
+      error.message +
+      String(error.stack)
+        .split("\n")
+        .filter(it => it.includes("down")).length
+    );
   }
 }
 function model(n) {

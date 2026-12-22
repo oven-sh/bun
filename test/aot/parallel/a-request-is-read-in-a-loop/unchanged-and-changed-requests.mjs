@@ -24,22 +24,42 @@ const turns = {
     };
   },
   "destroyed through an accessor of its own": req => {
-    Object.defineProperty(req, "destroyed", { configurable: true, get() { note("destroyed is read"); return false; } });
+    Object.defineProperty(req, "destroyed", {
+      configurable: true,
+      get() {
+        note("destroyed is read");
+        return false;
+      },
+    });
   },
   "destroyed says yes": req => {
     Object.defineProperty(req, "destroyed", { configurable: true, value: true });
   },
   "another prototype in between": req => {
-    Object.setPrototypeOf(req, Object.create(Object.getPrototypeOf(req), { read: { value(n) { note("the read in between"); return Readable.prototype.read.call(this, n); } } }));
+    Object.setPrototypeOf(
+      req,
+      Object.create(Object.getPrototypeOf(req), {
+        read: {
+          value(n) {
+            note("the read in between");
+            return Readable.prototype.read.call(this, n);
+          },
+        },
+      }),
+    );
   },
-  "a property that has nothing to do with it": req => { req.mine = 1; },
+  "a property that has nothing to do with it": req => {
+    req.mine = 1;
+  },
   "an encoding": req => req.setEncoding("utf8"),
   "a state of its own kind": req => {
     const state = req._readableState;
     Object.setPrototypeOf(state, Object.create(Object.getPrototypeOf(state)));
   },
 };
-let turn = "as it comes", leavesEarly = false, destroysAmid = false;
+let turn = "as it comes",
+  leavesEarly = false,
+  destroysAmid = false;
 class Heir extends http.IncomingMessage {
   read(n) {
     note("the read of the heir");
@@ -61,7 +81,17 @@ async function handle(req, res) {
         else req.destroy();
       }
     }
-    say("  read", sizes.length > 0, sizes.reduce((sum, size) => sum + Number(size.replace(/\D/g, "")), 0), "| destroyed", Reflect.get(Readable.prototype, "destroyed", req), "ended", req.readableEnded, "listeners", req.eventNames().map(String).join() || "none");
+    say(
+      "  read",
+      sizes.length > 0,
+      sizes.reduce((sum, size) => sum + Number(size.replace(/\D/g, "")), 0),
+      "| destroyed",
+      Reflect.get(Readable.prototype, "destroyed", req),
+      "ended",
+      req.readableEnded,
+      "listeners",
+      req.eventNames().map(String).join() || "none",
+    );
   } catch (error) {
     say("  failed", error.code ?? error.message);
   }
@@ -95,7 +125,12 @@ for (const options of [{}, { IncomingMessage: Heir }]) {
   const port = server.address().port;
   for (turn in turns) {
     for (leavesEarly of [false, true]) {
-      say("==", options.IncomingMessage ? "an heir," : "a request,", turn, leavesEarly ? "| the loop leaves early" : "");
+      say(
+        "==",
+        options.IncomingMessage ? "an heir," : "a request,",
+        turn,
+        leavesEarly ? "| the loop leaves early" : "",
+      );
       await send(port, "x".repeat(1000));
       await tick();
     }
@@ -112,8 +147,22 @@ for (const options of [{}, { IncomingMessage: Heir }]) {
   for (const name of ["destroyed", "read"]) {
     say("== the prototype of all requests gets a", name, "of the program's");
     const home = http.IncomingMessage.prototype;
-    if (name === "read") home.read = function (n) { note("the read of all requests"); return Readable.prototype.read.call(this, n); };
-    else Object.defineProperty(home, name, { configurable: true, get() { note("destroyed of all requests is read"); return Reflect.get(Readable.prototype, name, this); }, set(value) { Reflect.set(Readable.prototype, name, value, this); } });
+    if (name === "read")
+      home.read = function (n) {
+        note("the read of all requests");
+        return Readable.prototype.read.call(this, n);
+      };
+    else
+      Object.defineProperty(home, name, {
+        configurable: true,
+        get() {
+          note("destroyed of all requests is read");
+          return Reflect.get(Readable.prototype, name, this);
+        },
+        set(value) {
+          Reflect.set(Readable.prototype, name, value, this);
+        },
+      });
     await send(port, "x".repeat(1000));
     delete home[name];
     say("== and loses it again");

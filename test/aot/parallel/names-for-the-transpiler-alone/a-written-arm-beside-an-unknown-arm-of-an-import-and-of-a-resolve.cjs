@@ -24,5 +24,8 @@ const say = async (name, load) => {
   await say("resolve reads no arm that is joined", () => require.resolve(flag === 1 ? "bun:" + "os" : maybe));
   await say("import reads an arm that is joined", () => import(flag === 1 ? "bun:" + "os" : maybe));
   await say("resolve, the unknown arm makes the same text", () => require.resolve(flag === 2 ? "bun:os" : made));
-  await say("resolve under another name", () => { const load = require; return load.resolve(flag === 1 ? "bun:os" : maybe); });
+  await say("resolve under another name", () => {
+    const load = require;
+    return load.resolve(flag === 1 ? "bun:os" : maybe);
+  });
 })();

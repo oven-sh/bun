@@ -7,6 +7,11 @@ import { EventEmitter } from "node:events";
 const emitter = new EventEmitter();
 emitter.on("message", (text: string) => console.log("got", text));
 emitter.once("disconnect", () => console.log("disconnected"));
-console.log(emitter.emit("message", "one"), emitter.emit("disconnect"), emitter.emit("disconnect"), emitter.listenerCount("message"));
+console.log(
+  emitter.emit("message", "one"),
+  emitter.emit("disconnect"),
+  emitter.emit("disconnect"),
+  emitter.listenerCount("message"),
+);
 process.on("exit", code => console.log("exit", code, process.listenerCount("exit"), process.listenerCount("message")));
 console.log(Object.getPrototypeOf(Object.getPrototypeOf(process)) === EventEmitter.prototype);

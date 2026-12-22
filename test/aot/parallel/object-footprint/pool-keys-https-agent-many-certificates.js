@@ -4,7 +4,8 @@ import https from "node:https";
 Bun.gc(true);
 const usedBefore = process.memoryUsage().heapUsed;
 const ca = [];
-for (let i = 0; i < 150; i++) ca.push("-----BEGIN CERTIFICATE-----\n" + String(i).repeat(800) + "\n-----END CERTIFICATE-----");
+for (let i = 0; i < 150; i++)
+  ca.push("-----BEGIN CERTIFICATE-----\n" + String(i).repeat(800) + "\n-----END CERTIFICATE-----");
 const agent = new https.Agent({ keepAlive: true });
 const names = [];
 let length = 0;

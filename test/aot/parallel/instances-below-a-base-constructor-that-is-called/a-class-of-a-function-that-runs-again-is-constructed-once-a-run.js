@@ -2,7 +2,14 @@
 // COUNT: counter:InstanceTemplatesCached <= 100
 "use strict";
 function once(round) {
-  class Lone { constructor(n) { let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0; this.size = n + work; this.name = "l" + (n & 1); } }
+  class Lone {
+    constructor(n) {
+      let work = 0;
+      for (let i = 0; i < 2; i++) work = (work + i) | 0;
+      this.size = n + work;
+      this.name = "l" + (n & 1);
+    }
+  }
   return new Lone(round);
 }
 let sum = 0;

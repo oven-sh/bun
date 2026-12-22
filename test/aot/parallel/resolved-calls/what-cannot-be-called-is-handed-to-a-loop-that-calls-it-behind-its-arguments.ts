@@ -1,7 +1,17 @@
 // what cannot be called is handed to a loop that calls it in every turn: the arguments are evaluated first, the TypeError comes in the first turn, and never without one
 let log = "";
-function each(cb: any, n: number) { for (let i = 0; i < n; i++) cb((log = log + "a" + i)); return log; }
-function deed(cb: unknown, n: number) { log = ""; try { return each(cb, n); } catch (e) { return (e as Error).name + " " + log; } }
+function each(cb: any, n: number) {
+  for (let i = 0; i < n; i++) cb((log = log + "a" + i));
+  return log;
+}
+function deed(cb: unknown, n: number) {
+  log = "";
+  try {
+    return each(cb, n);
+  } catch (e) {
+    return (e as Error).name + " " + log;
+  }
+}
 class Made {}
 const revoked = Proxy.revocable(() => {}, {});
 revoked.revoke();

@@ -1,12 +1,18 @@
 function each(list, visit) {
   for (let at = 0; at < list.length; at++) {
-    try { visit(list[at]); } catch (e) { }
+    try {
+      visit(list[at]);
+    } catch (e) {}
   }
 }
 function run(list, reps) {
   let sum = 0;
   for (let r = 0; r < reps; r++)
-    each(list, v => { sum += v; if (v === 2) throw new Error("two"); sum += 100; });
+    each(list, v => {
+      sum += v;
+      if (v === 2) throw new Error("two");
+      sum += 100;
+    });
   return sum;
 }
 console.log(run(JSON.parse("[1,2,3]"), JSON.parse("2")));

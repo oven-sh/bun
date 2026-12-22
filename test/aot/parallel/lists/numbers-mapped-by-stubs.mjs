@@ -145,14 +145,79 @@ function agesAdded(list, turn, bound) {
 
 function show(list) {
   if (!Array.isArray(list)) return String(list);
-  return list.constructor.name + "[" + Array.from({ length: list.length }, (_, i) => (!(i in list) ? "hole" : Object.is(list[i], -0) ? "-0" : typeof list[i] === "string" ? JSON.stringify(list[i]) : String(list[i]))).join(" ") + "]";
+  return (
+    list.constructor.name +
+    "[" +
+    Array.from({ length: list.length }, (_, i) =>
+      !(i in list)
+        ? "hole"
+        : Object.is(list[i], -0)
+          ? "-0"
+          : typeof list[i] === "string"
+            ? JSON.stringify(list[i])
+            : String(list[i]),
+    ).join(" ") +
+    "]"
+  );
 }
 
 const numbers = parsed([]);
-for (const list of [[1, 2, 3], [], [0, -1, 2147483647], [0.5, 1.25, -2], [1, 2.5, 3], ["a", 1], [1, "b", 3], [1, undefined, null], [-2147483648, 5], [1073741824, 1], [0, -0, 0], [1, NaN, Infinity], [5n, 6n], [1, , 3], [1, { valueOf() { seen++; return 4; } }, 2], parsed([7, 8, 9]), parsed([0.1, 0.2])]) numbers.push(list);
+for (const list of [
+  [1, 2, 3],
+  [],
+  [0, -1, 2147483647],
+  [0.5, 1.25, -2],
+  [1, 2.5, 3],
+  ["a", 1],
+  [1, "b", 3],
+  [1, undefined, null],
+  [-2147483648, 5],
+  [1073741824, 1],
+  [0, -0, 0],
+  [1, NaN, Infinity],
+  [5n, 6n],
+  [1, , 3],
+  [
+    1,
+    {
+      valueOf() {
+        seen++;
+        return 4;
+      },
+    },
+    2,
+  ],
+  parsed([7, 8, 9]),
+  parsed([0.1, 0.2]),
+])
+  numbers.push(list);
 const people = parsed([]);
-for (const list of [parsed([{ age: 1 }, { age: 2 }]), parsed([{ age: 1.5 }, { name: "n", age: 2 }]), [], parsed([{ age: "x" }, { age: 1 }]), parsed([{ age: 1 }, null]), [{ age: 1 }, { get age() { return ++seen; } }], [{ age: -0 }, { age: 2147483647 }], [Object.create({ age: 3 }), { age: 4 }]]) people.push(list);
-const changes = [() => {}, list => list.push(2.5), list => Object.setPrototypeOf(list, Derived.prototype), list => Object.freeze(list), list => (list.map = () => "own"), list => (list.length = 1)];
+for (const list of [
+  parsed([{ age: 1 }, { age: 2 }]),
+  parsed([{ age: 1.5 }, { name: "n", age: 2 }]),
+  [],
+  parsed([{ age: "x" }, { age: 1 }]),
+  parsed([{ age: 1 }, null]),
+  [
+    { age: 1 },
+    {
+      get age() {
+        return ++seen;
+      },
+    },
+  ],
+  [{ age: -0 }, { age: 2147483647 }],
+  [Object.create({ age: 3 }), { age: 4 }],
+])
+  people.push(list);
+const changes = [
+  () => {},
+  list => list.push(2.5),
+  list => Object.setPrototypeOf(list, Derived.prototype),
+  list => Object.freeze(list),
+  list => (list.map = () => "own"),
+  list => (list.length = 1),
+];
 function askAll() {
   const answers = [];
   for (let round = 0; round < 6; round++) {

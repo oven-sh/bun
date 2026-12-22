@@ -10,7 +10,12 @@ export interface IssueFields {
 }
 
 /** Makes the issue and says which number it got. `flash` is shown to the author on the next page. */
-export async function insertIssue(project: Project, session: Session, fields: IssueFields, flash: string | null): Promise<number> {
+export async function insertIssue(
+  project: Project,
+  session: Session,
+  fields: IssueFields,
+  flash: string | null,
+): Promise<number> {
   return await sql.begin(async tx => {
     const [taken] = await tx<{ number: number }[]>`
       UPDATE projects SET next_number = next_number + 1, open_issues = open_issues + 1

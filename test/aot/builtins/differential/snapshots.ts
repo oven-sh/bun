@@ -113,7 +113,10 @@ function visit(walk: Walk, value: unknown, reach: Reach): void {
   const target = log.targetOf(value);
   if (snapshot.has(target) || types.isProxy(target)) return;
   const isBuiltinObject = walk.isBuiltinObject(target);
-  const state = isBuiltinObject && !looksAtBuiltinObjectsInEveryCall ? builtinStateOf(log, target, reach) : stateOf(log, target, reach);
+  const state =
+    isBuiltinObject && !looksAtBuiltinObjectsInEveryCall
+      ? builtinStateOf(log, target, reach)
+      : stateOf(log, target, reach);
   snapshot.set(target, state);
   if (reach.depth < maxDepth && !isBuiltinObject) {
     const held: Reach = { ...reach, depth: reach.depth + 1 };
@@ -146,7 +149,12 @@ function makesItsValueAtEachLook(object: object, key: PropertyKey, { value }: Pr
   return descriptor !== undefined && Object.hasOwn(descriptor, "value") && !Object.is(descriptor.value, value);
 }
 
-function compareProperty(object: object, key: PropertyKey, before: PropertyDescriptor, after: PropertyDescriptor): Change[] {
+function compareProperty(
+  object: object,
+  key: PropertyKey,
+  before: PropertyDescriptor,
+  after: PropertyDescriptor,
+): Change[] {
   const changes: Change[] = [];
   const wasData = Object.hasOwn(before, "value");
   const isData = Object.hasOwn(after, "value");
@@ -178,7 +186,8 @@ function hasSameProperties(before: ObjectState, after: ObjectState): boolean {
   if (keys.length !== after.keys.length) return false;
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index];
-    if (key !== after.keys[index] || !isSameDescriptor(before.descriptors.get(key)!, after.descriptors.get(key))) return false;
+    if (key !== after.keys[index] || !isSameDescriptor(before.descriptors.get(key)!, after.descriptors.get(key)))
+      return false;
   }
   return true;
 }
@@ -191,7 +200,8 @@ function compareProperties(object: object, before: ObjectState, after: ObjectSta
   for (const [key, descriptor] of after.descriptors) {
     const earlier = before.descriptors.get(key);
     if (earlier) changes.push(...compareProperty(object, key, earlier, descriptor));
-    else if (Object.hasOwn(descriptor, "value")) changes.push({ kind: "Define", object, key, values: [descriptor.value] });
+    else if (Object.hasOwn(descriptor, "value"))
+      changes.push({ kind: "Define", object, key, values: [descriptor.value] });
     else changes.push({ kind: "DefineAccessor", object, key, values: valuesIn(descriptor) });
   }
   for (const key of before.keys) if (!after.descriptors.has(key)) changes.push({ kind: "Delete", object, key });
@@ -209,7 +219,8 @@ function compareInternals(object: object, before: Internal[], after: Internal[])
     const inGroup = ({ slot, name }: Internal) => `${slot} ${name ?? ""}` === group;
     const earlier = before.filter(inGroup).map(({ value }) => value);
     const later = after.filter(inGroup);
-    const isSame = earlier.length === later.length && later.every(({ value }, index) => Object.is(value, earlier[index]));
+    const isSame =
+      earlier.length === later.length && later.every(({ value }, index) => Object.is(value, earlier[index]));
     if (isSame) continue;
     const { slot, name } = later[0] ?? before.find(inGroup)!;
     const values = later.map(({ value }) => value).filter(value => !earlier.some(other => Object.is(other, value)));
@@ -231,7 +242,11 @@ export function compareSnapshots(before: Snapshot, after: Snapshot): Change[] {
   return changes;
 }
 
-export function retakeSnapshot(log: Log, before: Snapshot, looksAtBuiltinObjects = looksAtBuiltinObjectsInEveryCall): Snapshot {
+export function retakeSnapshot(
+  log: Log,
+  before: Snapshot,
+  looksAtBuiltinObjects = looksAtBuiltinObjectsInEveryCall,
+): Snapshot {
   const after: Snapshot = new Map();
   for (const [object, state] of before) {
     after.set(object, !looksAtBuiltinObjects && builtinStates.has(object) ? state : stateOf(log, object, state));

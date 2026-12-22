@@ -8,7 +8,7 @@ test("b", async () => {
   mock.module("./spring.mjs", () => ({ pull: "mock" }));
   const under = (await import("./gauge.mjs")).read();
   const kept = (await import("./gauge.mjs")).kept;
-  
+
   const behind = (await import("./gauge.mjs")).read();
   console.log("SAID B", under, kept, behind, globalThis.turns);
 });

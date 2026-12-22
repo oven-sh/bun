@@ -27,7 +27,8 @@ function joined(x: string): string {
 }
 function table(): string {
   let text = "";
-  for (let y = 0; y < factors.length; y++) for (let x = 0; x < weights.length; x++) text += factors[y]! * weights[x]! + (x + 1 === weights.length ? ";" : ",");
+  for (let y = 0; y < factors.length; y++)
+    for (let x = 0; x < weights.length; x++) text += factors[y]! * weights[x]! + (x + 1 === weights.length ? ";" : ",");
   return text;
 }
 const sumOf = (list: number[]): number => {
@@ -54,7 +55,8 @@ try {
 }
 const after = [1, 2];
 for (let turn = 0; turn < 5; turn++) {
-  for (const x of [0, 1, 0.5, -3, NaN]) lines.push([horner(x), weighed(x), joined(String(x)), table().length, sumOf(weights)].join(" "));
+  for (const x of [0, 1, 0.5, -3, NaN])
+    lines.push([horner(x), weighed(x), joined(String(x)), table().length, sumOf(weights)].join(" "));
   lines.push(changing(), String(early()));
   if (turn === 1) pushed.push(4);
   if (turn === 2) kept.list.splice(1, 1);
@@ -70,7 +72,9 @@ const given = [1, 2, 3, 4];
 const indexes = [-1, 0, 3, 4, 9];
 const show = (value: unknown) => (Object.is(value, -0) ? "-0" : String(value));
 function at(): string {
-  return [zeros[0], zeros[1], zeros[3], mixed[0], mixed[1], mixed[2], mixed[3], zeros[4], zeros[-1], given[0], given[3]].map(show).join();
+  return [zeros[0], zeros[1], zeros[3], mixed[0], mixed[1], mixed[2], mixed[3], zeros[4], zeros[-1], given[0], given[3]]
+    .map(show)
+    .join();
 }
 function over(): string {
   let text = "";

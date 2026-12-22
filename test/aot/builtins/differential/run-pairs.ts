@@ -7,7 +7,15 @@ import { Log } from "./log";
 import type { Invocation, Realm } from "./members";
 import { runSet } from "./observe";
 import { readsOfOperandCode } from "./operand-code";
-import { admitsValue, baseSetOf, isCallThatExists, mayStandFor, withArgument, withReceiver, type Call } from "./operands";
+import {
+  admitsValue,
+  baseSetOf,
+  isCallThatExists,
+  mayStandFor,
+  withArgument,
+  withReceiver,
+  type Call,
+} from "./operands";
 import { candidateOf, isReentrant, valueOf, type Completion, type OperandSet, type Run } from "./runs";
 import {
   conversionProtocols,
@@ -296,7 +304,8 @@ async function checkStateBeforeConversions(
       const positions = convertedPositions(overload, plain).filter(position => position !== operand);
       if (positions.length === 0) break;
       const parameter = parameterOf(overload, operand);
-      if (parameter && !mayStandFor(realm, parameter, candidate) && stepForCandidate(parameter) === "LeaveToBuiltin") continue;
+      if (parameter && !mayStandFor(realm, parameter, candidate) && stepForCandidate(parameter) === "LeaveToBuiltin")
+        continue;
       const run = await runIfCallExists(realm, call, invocation, plain);
       if (!isAcceptedReceiver(realm, call, overload, run) || !isResolved(realm, overload, run)) continue;
       for (const position of positions) {
@@ -535,7 +544,13 @@ const handsOutTheSame = (left: Run, right: Run) => isSameValue(valuesHandedOut(l
 const showsTheSame = (left: Run, right: Run) =>
   hasSameOutcome(left.completion, right.completion) && handsOutTheSame(left, right);
 
-function isDeclaredRead(realm: Realm, overload: DumpedOverload, parameter: DumpedParameter, value: unknown, heaps: readonly string[]): boolean {
+function isDeclaredRead(
+  realm: Realm,
+  overload: DumpedOverload,
+  parameter: DumpedParameter,
+  value: unknown,
+  heaps: readonly string[],
+): boolean {
   if (heaps.some(heap => overload.reads.includes(heap))) return true;
   const ofOperandCode = readsOfOperandCode(realm, parameter, value);
   return ofOperandCode === "Everything" || heaps.some(heap => ofOperandCode.includes(heap));
@@ -662,7 +677,9 @@ async function checkReads(
       if (!parameter || !mayStandFor(realm, parameter, candidate)) continue;
       const sample = candidate.create(new Log(), operand, { receiver: undefined });
       // A store to what the entry says it reads shows nothing new.
-      const indexes = [...changesOf(sample).entries()].flatMap(([index, { heaps }]) => (isDeclaredRead(realm, overload, parameter, sample, heaps) ? [] : [index]));
+      const indexes = [...changesOf(sample).entries()].flatMap(([index, { heaps }]) =>
+        isDeclaredRead(realm, overload, parameter, sample, heaps) ? [] : [index],
+      );
       if (indexes.length === 0) continue;
       for (const set of setsNamingPlaces(overload, withOperand(base, operand, candidate), operand)) {
         const run = await callAsMade(realm, call, invocation, overload, set, operand);
@@ -671,7 +688,9 @@ async function checkReads(
           let outcome = await callBehindStore(realm, call, invocation, overload, set, operand, index, run);
           for (let time = 1; time < timesToShow && typeof outcome === "object"; time++) {
             const anew = await callAsMade(realm, call, invocation, overload, set, operand);
-            const again = anew ? await callBehindStore(realm, call, invocation, overload, set, operand, index, anew) : "NoVerdict";
+            const again = anew
+              ? await callBehindStore(realm, call, invocation, overload, set, operand, index, anew)
+              : "NoVerdict";
             outcome = typeof again === "object" && !isSameDifference(outcome, again) ? "NoVerdict" : again;
           }
           if (outcome === "NoVerdict") break;

@@ -14,7 +14,8 @@ function work(n) {
   return a;
 }
 function caught(n) {
-  let a = n, seen = "";
+  let a = n,
+    seen = "";
   try {
     JSON.parse(n > 4 ? "{" : "1");
   } catch (error) {
@@ -26,7 +27,10 @@ function caught(n) {
     a = a + 10;
     a ^= a >>> 1;
   }
-  const part = () => { for (let i = 0; i < n; i++) a = (a * 3 + i) | 0; return seen; };
+  const part = () => {
+    for (let i = 0; i < n; i++) a = (a * 3 + i) | 0;
+    return seen;
+  };
   return part() + a;
 }
 function straight(n) {
@@ -34,13 +38,21 @@ function straight(n) {
   a = a + 1;
   a = a * 2;
   if (n === 3) return a;
-  const read = () => a, write = v => { a = v; a = a + 1; };
+  const read = () => a,
+    write = v => {
+      a = v;
+      a = a + 1;
+    };
   let sum = 0;
-  for (let i = 0; i < 4; i++) { write(sum + i); sum += read(); }
+  for (let i = 0; i < 4; i++) {
+    write(sum + i);
+    sum += read();
+  }
   return sum;
 }
 function branches(n) {
-  let a = 0, b = 0;
+  let a = 0,
+    b = 0;
   a = n;
   b = a;
   a = b + 1;

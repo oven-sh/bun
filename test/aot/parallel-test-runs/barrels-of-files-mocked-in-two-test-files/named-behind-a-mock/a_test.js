@@ -1,5 +1,12 @@
 import { test, vi } from "bun:test";
-const say = (...w) => console.log("SAID", ...w), tried = async read => { try { return String(await read()); } catch (e) { return "threw " + e.name; } };
+const say = (...w) => console.log("SAID", ...w),
+  tried = async read => {
+    try {
+      return String(await read());
+    } catch (e) {
+      return "threw " + e.name;
+    }
+  };
 test("a", async () => {
   vi.doMock("./dep.cjs", () => ({ flag: "first", plain: "p" }));
   say("require", await tried(() => import.meta.require("./dep.cjs").flag));

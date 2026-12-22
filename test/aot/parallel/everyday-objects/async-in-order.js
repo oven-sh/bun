@@ -13,4 +13,7 @@ async function run(a, b) {
   const texts = await both;
   return log.join(" ") + " = " + texts.join("+");
 }
-run(2, 3).then(text => (console.log(text), run(1, 1))).then(text => (console.log(text), run(0, 2))).then(console.log);
+run(2, 3)
+  .then(text => (console.log(text), run(1, 1)))
+  .then(text => (console.log(text), run(0, 2)))
+  .then(console.log);

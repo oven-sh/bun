@@ -1,1 +1,4 @@
-export const ofWarp = async () => { await globalThis.state.gate; return { name: "mocked warp" }; };
+export const ofWarp = async () => {
+  await globalThis.state.gate;
+  return { name: "mocked warp" };
+};

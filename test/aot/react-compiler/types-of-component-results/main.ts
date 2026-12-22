@@ -3,7 +3,14 @@ import { View } from "./View";
 import { currentRoot, describe, items, keptChoice, topOf } from "./state";
 
 let sum = 0;
-for (let i = 0; i < 1000; i++) sum += currentRoot().id.length + currentRoot().owner.use() + (topOf(currentRoot()) ?? "").length;
+for (let i = 0; i < 1000; i++)
+  sum += currentRoot().id.length + currentRoot().owner.use() + (topOf(currentRoot()) ?? "").length;
 console.log(sum, describe(currentRoot()));
 console.log(View({ title: "held" }));
-console.log(describe(currentRoot()), JSON.stringify(items), keptChoice()!.root === currentRoot(), keptChoice()!.item === items[1], keptChoice()!.note);
+console.log(
+  describe(currentRoot()),
+  JSON.stringify(items),
+  keptChoice()!.root === currentRoot(),
+  keptChoice()!.item === items[1],
+  keptChoice()!.note,
+);

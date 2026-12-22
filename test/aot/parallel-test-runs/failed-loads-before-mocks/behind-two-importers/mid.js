@@ -1,1 +1,1 @@
-export { word } from './bad.js';
+export { word } from "./bad.js";

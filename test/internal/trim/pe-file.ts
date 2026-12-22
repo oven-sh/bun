@@ -33,7 +33,9 @@ export function readPe(path: string) {
     };
   });
   function bytesAt(address: number, size: number) {
-    const section = sections.find(({ address: start, rawSize }) => start <= address && address + size <= start + rawSize);
+    const section = sections.find(
+      ({ address: start, rawSize }) => start <= address && address + size <= start + rawSize,
+    );
     if (section === undefined) throw new Error(`0x${address.toString(16)} of ${path} has no ${size} bytes in the file`);
     const offset = section.rawPointer + address - section.address;
     return file.subarray(offset, offset + size);
@@ -77,9 +79,7 @@ const startOfPayload = (pe: PeFile) =>
 export function functionEntriesOfPayload(pe: PeFile) {
   const ofPayload = functionEntriesOf(pe).filter(({ start }) => start >= startOfPayload(pe));
   return ofPayload.map(({ bytes, start, record }) => {
-    const size = pe.isArm64
-      ? (pe.bytesAt(record!, 4).readUInt32LE(0) & 0x3_ffff) * 4
-      : bytes.readUInt32LE(4) - start;
+    const size = pe.isArm64 ? (pe.bytesAt(record!, 4).readUInt32LE(0) & 0x3_ffff) * 4 : bytes.readUInt32LE(4) - start;
     return { bytes, start, end: start + size, record: record! };
   });
 }

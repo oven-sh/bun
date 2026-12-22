@@ -1,1 +1,4 @@
-export enum Kind { valueOf = 7, other = 8 }
+export enum Kind {
+  valueOf = 7,
+  other = 8,
+}

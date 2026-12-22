@@ -118,7 +118,7 @@ export async function reduce(text: string, { parses, fails, width, seconds }: Re
 
   // Tries the edits on the pieces and returns the pieces with every edit that could be applied.
   const attempt = async (pieces: string[], edits: Edit[]): Promise<string[]> => {
-    for (let at = 0; at < edits.length && Date.now() < deadline; ) {
+    for (let at = 0; at < edits.length && Date.now() < deadline;) {
       const group: { edit: Edit; text: string }[] = [];
       const size = pieces.join("").length;
       for (; at < edits.length && group.length < width; at++) {
@@ -154,7 +154,7 @@ export async function reduce(text: string, { parses, fails, width, seconds }: Re
   };
 
   const bySize = async (cut: (text: string) => string[], largest: number) => {
-    for (let size = Math.min(largest, Math.max(1, cut(text).length >> 1)); size >= 1 && Date.now() < deadline; ) {
+    for (let size = Math.min(largest, Math.max(1, cut(text).length >> 1)); size >= 1 && Date.now() < deadline;) {
       const progress = await pass(cut, pieces => chunks(pieces.length, size));
       if (!(progress && size === 1)) size = size === 1 ? 0 : size >> 1;
     }
@@ -271,7 +271,7 @@ export async function reduceFiles(
 
   // Takes the first candidate that still fails, then computes new candidates from the result.
   const removeWhileFailing = async (candidates: () => Map<string, string>[]) => {
-    for (let hasChanged = true; hasChanged && Date.now() < deadline; ) {
+    for (let hasChanged = true; hasChanged && Date.now() < deadline;) {
       hasChanged = false;
       const wellFormed = candidates().filter(isWellFormed);
       for (let at = 0; at < wellFormed.length && !hasChanged && Date.now() < deadline; at += width) {

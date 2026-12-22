@@ -18,7 +18,14 @@ class Season extends Ticket {
   static next = 50;
 }
 function buy(kind) {
-  return [Ticket.make(kind).id, Season.make(kind).id, Ticket.next, Season.next, Season.made === Ticket.made, Ticket.made.length].join();
+  return [
+    Ticket.make(kind).id,
+    Season.make(kind).id,
+    Ticket.next,
+    Season.next,
+    Season.made === Ticket.made,
+    Ticket.made.length,
+  ].join();
 }
 console.log(buy("a"));
 console.log(buy("b"));

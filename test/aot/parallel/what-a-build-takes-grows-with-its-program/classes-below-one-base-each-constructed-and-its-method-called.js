@@ -8,7 +8,9 @@ const out = [];
 out.push("abstract class Base { abstract area(): number; }");
 out.push("let sum = 0;");
 for (let index = 0; index < size; index++) {
-  out.push(`class C${index} extends Base { constructor(public a: number, public b${index}: number) { super(); } area() { return this.a * this.b${index}; } }`);
+  out.push(
+    `class C${index} extends Base { constructor(public a: number, public b${index}: number) { super(); } area() { return this.a * this.b${index}; } }`,
+  );
   out.push(`sum += new C${index}(${index % 7}, 2).area();`);
 }
 out.push("console.log(sum);");

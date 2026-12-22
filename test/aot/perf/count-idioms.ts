@@ -68,7 +68,9 @@ export function idiomsInExecutables(
     BUN_JSC_smallHeapSize: "2000000000",
     BUN_JSC_largeHeapSize: "2000000000",
   };
-  const environmentOfBuilds: Record<string, string> = buildFlags.some(flag => flag.startsWith("--aot-testing=")) ? { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" } : {};
+  const environmentOfBuilds: Record<string, string> = buildFlags.some(flag => flag.startsWith("--aot-testing="))
+    ? { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" }
+    : {};
 
   async function run(cwd: string, cmd: string[], extra: Record<string, string> = {}) {
     await using child = Bun.spawn({
@@ -98,7 +100,16 @@ export function idiomsInExecutables(
         executable,
         run(
           sources[form],
-          [bun, "build", "--compile", "--aot", ...buildFlags, join(sources[form], name + extensions[form]), "--outfile", executable],
+          [
+            bun,
+            "build",
+            "--compile",
+            "--aot",
+            ...buildFlags,
+            join(sources[form], name + extensions[form]),
+            "--outfile",
+            executable,
+          ],
           environmentOfBuilds,
         ).then(() => executable),
       );
@@ -116,6 +127,9 @@ export function idiomsInExecutables(
     run,
     executableOf,
     remove,
-    start: (_form: Form, _name: string, turns: number) => ({ AOT_PERF_WARM_UP_TURNS: "10", AOT_PERF_TURNS: String(turns) }),
+    start: (_form: Form, _name: string, turns: number) => ({
+      AOT_PERF_WARM_UP_TURNS: "10",
+      AOT_PERF_TURNS: String(turns),
+    }),
   };
 }

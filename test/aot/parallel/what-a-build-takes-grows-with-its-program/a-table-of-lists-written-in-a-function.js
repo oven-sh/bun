@@ -13,6 +13,9 @@ for (let copy = 0; copy < copies; copy++) {
   out.push(`function records${copy}() { return [${upTo(at => `{k:"k${at}",v:["a${at}","b${copy}"]}`)}]; }`);
 }
 out.push("let sum = 0;");
-for (let copy = 0; copy < copies; copy++) out.push(`for (let turn = 0; turn < 2; turn++) { const made = lists${copy}(), held = records${copy}(); made[0][0] = 7; held[0].v.push("c"); sum += made.length + made[${"0"}][0] + held[0].v.length + held[held.length - 1].v[0].length; }`);
+for (let copy = 0; copy < copies; copy++)
+  out.push(
+    `for (let turn = 0; turn < 2; turn++) { const made = lists${copy}(), held = records${copy}(); made[0][0] = 7; held[0].v.push("c"); sum += made.length + made[${"0"}][0] + held[0].v.length + held[held.length - 1].v[0].length; }`,
+  );
 out.push("console.log(sum);");
 console.log(out.join("\n"));

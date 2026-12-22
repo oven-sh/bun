@@ -15,9 +15,15 @@ const births: Birth[] = [
   { name: "object", text: `{ a: seed, b: "t" + seed }` },
   { name: "nested-object", text: `{ inner: { n: seed, deeper: { m: seed + 1 } }, list: [seed, seed + 1] }` },
   { name: "copy-with-more", text: `{ ...{ a: seed, b: [seed] }, extra: seed + 0.5 }` },
-  { name: "copy-in-a-holder", text: `{ tally: { ...{ tries: seed, last: "l" + seed }, tries: seed + 1 }, verdict: seed % 3 }` },
+  {
+    name: "copy-in-a-holder",
+    text: `{ tally: { ...{ tries: seed, last: "l" + seed }, tries: seed + 1 }, verdict: seed % 3 }`,
+  },
   { name: "object-of-doubles", text: `{ x: seed / 3, y: seed * 1.5, z: -0 }` },
-  { name: "object-with-many-fields", text: `{ a: seed, b: seed + 1, c: "c" + seed, d: [seed], e: { f: seed }, g: seed / 7, h: null, i: undefined, j: true, k: seed + 2, l: "l", m: seed + 3 }` },
+  {
+    name: "object-with-many-fields",
+    text: `{ a: seed, b: seed + 1, c: "c" + seed, d: [seed], e: { f: seed }, g: seed / 7, h: null, i: undefined, j: true, k: seed + 2, l: "l", m: seed + 3 }`,
+  },
   { name: "object-with-a-computed-key", text: `{ ["k" + (seed % 4)]: seed, [seed % 5]: "index" }` },
   { name: "object-without-a-prototype", text: `Object.assign(Object.create(null), { a: seed })` },
   { name: "integers", text: `[seed, seed + 1, seed + 2]` },
@@ -30,7 +36,7 @@ const births: Birth[] = [
   { name: "empty-array", text: `[]` },
   { name: "joined-text", text: `"left" + seed + "right".repeat(1 + (seed % 3))` },
   { name: "slice-of-a-text", text: `("abcdefghijklmnopqrstuvwxyz" + seed).slice(seed % 5, 12 + (seed % 9))` },
-  { name: "template", text: "`<${seed}|${seed / 4}|${\"x\".padStart(seed % 6, \"-\")}>`" },
+  { name: "template", text: '`<${seed}|${seed / 4}|${"x".padStart(seed % 6, "-")}>`' },
   { name: "one-character", text: `String.fromCharCode(97 + (seed % 26))` },
   { name: "long-text", text: `("w" + seed).repeat(300)` },
   { name: "text-of-a-number", text: `String(seed * 1000003)` },
@@ -45,11 +51,30 @@ const births: Birth[] = [
   { name: "boolean", text: `seed % 2 === 0` },
   { name: "closure", text: `(captured => () => "closed over " + captured.n)({ n: seed })` },
   { name: "closure-over-the-seed", text: `() => seed + 1` },
-  { name: "bound-function", text: `function (this: { n: number }, more: number) { return this.n + more; }.bind({ n: seed }, 2)` },
-  { name: "instance", text: `new Point(seed, seed + 0.5)`, before: `class Point {\n  x: number;\n  y: number;\n  label: string;\n  constructor(x: number, y: number) {\n    this.x = x;\n    this.y = y;\n    this.label = "p" + x;\n  }\n}` },
-  { name: "instance-of-a-subclass", text: `new Leaf(seed)`, before: `class Branch {\n  below: { n: number }[] = [];\n  constructor(public n: number) {\n    this.below.push({ n });\n  }\n}\nclass Leaf extends Branch {\n  tip = "tip" + this.n;\n}` },
-  { name: "instance-with-a-private-field", text: `new Sealed(seed)`, before: `class Sealed {\n  #secret: { n: number };\n  constructor(n: number) {\n    this.#secret = { n };\n  }\n  toJSON() {\n    return "sealed " + this.#secret.n;\n  }\n}` },
-  { name: "made-by-a-function", text: `new (Made as any)(seed)`, before: `function Made(this: any, n: number) {\n  this.n = n;\n  this.list = [n, n + 1];\n}` },
+  {
+    name: "bound-function",
+    text: `function (this: { n: number }, more: number) { return this.n + more; }.bind({ n: seed }, 2)`,
+  },
+  {
+    name: "instance",
+    text: `new Point(seed, seed + 0.5)`,
+    before: `class Point {\n  x: number;\n  y: number;\n  label: string;\n  constructor(x: number, y: number) {\n    this.x = x;\n    this.y = y;\n    this.label = "p" + x;\n  }\n}`,
+  },
+  {
+    name: "instance-of-a-subclass",
+    text: `new Leaf(seed)`,
+    before: `class Branch {\n  below: { n: number }[] = [];\n  constructor(public n: number) {\n    this.below.push({ n });\n  }\n}\nclass Leaf extends Branch {\n  tip = "tip" + this.n;\n}`,
+  },
+  {
+    name: "instance-with-a-private-field",
+    text: `new Sealed(seed)`,
+    before: `class Sealed {\n  #secret: { n: number };\n  constructor(n: number) {\n    this.#secret = { n };\n  }\n  toJSON() {\n    return "sealed " + this.#secret.n;\n  }\n}`,
+  },
+  {
+    name: "made-by-a-function",
+    text: `new (Made as any)(seed)`,
+    before: `function Made(this: any, n: number) {\n  this.n = n;\n  this.list = [n, n + 1];\n}`,
+  },
   { name: "map", text: `new Map([[seed, { n: seed }], [seed + 1, { n: seed + 1 }]])` },
   { name: "map-with-object-keys", text: `new Map([[{ key: seed }, "value" + seed]])` },
   { name: "set", text: `new Set(["a" + seed, "b" + seed])` },
@@ -64,7 +89,11 @@ const births: Birth[] = [
   { name: "settled-promise", text: `Promise.resolve({ n: seed })` },
   { name: "iterator-of-an-array", text: `[seed, seed + 1, seed + 2].values()` },
   { name: "iterator-of-a-map", text: `new Map([[seed, "v" + seed]]).entries()` },
-  { name: "started-generator", text: `counting(seed)`, before: `function counting(from: number) {\n  const made = (function* () {\n    const kept = { n: from };\n    while (true) yield kept.n++;\n  })();\n  made.next();\n  return made;\n}` },
+  {
+    name: "started-generator",
+    text: `counting(seed)`,
+    before: `function counting(from: number) {\n  const made = (function* () {\n    const kept = { n: from };\n    while (true) yield kept.n++;\n  })();\n  made.next();\n  return made;\n}`,
+  },
   { name: "wrapped-text", text: `Object("wrapped" + seed)` },
   { name: "proxy", text: `new Proxy({ n: seed }, {})` },
   { name: "frozen-object", text: `Object.freeze({ n: seed, list: Object.freeze([seed]) })` },
@@ -77,7 +106,11 @@ const births: Birth[] = [
   { name: "parts-of-a-text", text: `("a,b," + seed + ",c").split(",")` },
   { name: "match", text: `/(\\d+)-(?<word>\\w+)/.exec("x " + seed + "-word y")` },
   { name: "entries", text: `Object.entries({ a: seed, b: "b" + seed })` },
-  { name: "ring", text: `ringOf(seed)`, before: `function ringOf(n: number) {\n  const first: { n: number; next: any } = { n, next: null };\n  const second = { n: n + 1, next: first };\n  first.next = second;\n  return first;\n}` },
+  {
+    name: "ring",
+    text: `ringOf(seed)`,
+    before: `function ringOf(n: number) {\n  const first: { n: number; next: any } = { n, next: null };\n  const second = { n: n + 1, next: first };\n  first.next = second;\n  return first;\n}`,
+  },
 ];
 
 interface Holder {
@@ -89,50 +122,192 @@ interface Holder {
 }
 
 const holders: Holder[] = [
-  { name: "constant", body: ({ V, S }) => `const held = ${V};\nconst answer = ${S("1")};\nreturn show(held) + answer;` },
-  { name: "two-constants", body: ({ V, W, S }) => `const held = ${V};\nconst other = ${W};\nconst answer = ${S("1")};\nreturn show(held) + answer + show(other);` },
-  { name: "variable-in-a-loop", body: ({ V, W, S, type }) => `let held: ${type} = ${V};\nlet text = "";\nfor (let turn = 0; turn < 3; turn++) {\n  const answer = ${S("turn")};\n  text += show(held) + answer;\n  held = ${W};\n}\nreturn text + show(held);` },
-  { name: "parameter", parameters: ({ V, type }) => ({ declared: `held: ${type}`, passed: V }), body: ({ S }) => `const answer = ${S("1")};\nreturn show(held) + answer;` },
-  { name: "rest-parameter", parameters: ({ V, type }) => ({ declared: `...all: ${type}[]`, passed: `${V}, ${V}` }), body: ({ S }) => `const answer = ${S("1")};\nreturn show(all) + answer;` },
-  { name: "parameter-with-a-default", parameters: ({ V, type }) => ({ declared: `held: ${type} = ${V}`, passed: "" }), body: ({ S }) => `const answer = ${S("1")};\nreturn show(held) + answer;` },
-  { name: "arguments-object", isNoArrow: true, parameters: ({ V, type }) => ({ declared: `_unused?: ${type}`, passed: V }), body: ({ S }) => `const answer = ${S("1")};\nreturn show(arguments[1]) + answer + arguments.length;` },
-  { name: "taken-out-of-an-object", body: ({ V, W, S }) => `const { held, ...rest } = { held: ${V}, other: seed, more: ${W} };\nconst answer = ${S("1")};\nreturn show(held) + answer + show(rest);` },
-  { name: "taken-out-of-an-array", body: ({ V, W, S }) => `const [first, , ...others] = [${V}, 0, ${W}, seed];\nconst answer = ${S("1")};\nreturn show(first) + answer + show(others);` },
-  { name: "read-by-a-closure", body: ({ V, S }) => `const held = ${V};\nconst read = () => held;\nconst answer = ${S("1")};\nreturn show(read()) + answer;` },
-  { name: "stored-by-a-closure", body: ({ V, W, S, type }) => `let held: ${type} = ${V};\nconst store = (next: ${type}) => {\n  held = next;\n};\nconst first = ${S("1")};\nconst before = show(held);\nstore(${W});\nconst second = ${S("2")};\nreturn before + first + show(held) + second;` },
-  { name: "closures-of-a-loop", body: ({ V, S }) => `const readers: (() => string)[] = [];\nfor (let turn = 0; turn < 3; turn++) {\n  const held = ${V};\n  readers.push(() => show(held) + turn);\n  if (${S("turn")} !== turn) return "wrong answer";\n}\nreturn readers.map(read => read()).join();` },
-  { name: "variable-of-a-walk", body: ({ V, W, S }) => `let text = "";\nfor (const held of [${V}, ${W}]) {\n  const answer = ${S("1")};\n  text += show(held) + answer;\n}\nreturn text;` },
-  { name: "pairs-of-a-walk", body: ({ V, W, S }) => `let text = "";\nfor (const [at, held] of [${V}, ${W}].entries()) {\n  const answer = ${S("at")};\n  text += show(held) + answer;\n}\nreturn text;` },
-  { name: "walk-over-a-map", body: ({ V, W, S }) => `let text = "";\nfor (const [key, held] of new Map([["first" + seed, ${V}], ["second", ${W}]])) {\n  const answer = ${S("1")};\n  text += key + show(held) + answer;\n}\nreturn text;` },
-  { name: "walk-over-the-names", body: ({ V, W, S }) => `let text = "";\nconst holder: Record<string, unknown> = { first: ${V}, second: ${W} };\nfor (const name in holder) {\n  const answer = ${S("1")};\n  text += name + show(holder[name]) + answer;\n}\nreturn text;` },
+  {
+    name: "constant",
+    body: ({ V, S }) => `const held = ${V};\nconst answer = ${S("1")};\nreturn show(held) + answer;`,
+  },
+  {
+    name: "two-constants",
+    body: ({ V, W, S }) =>
+      `const held = ${V};\nconst other = ${W};\nconst answer = ${S("1")};\nreturn show(held) + answer + show(other);`,
+  },
+  {
+    name: "variable-in-a-loop",
+    body: ({ V, W, S, type }) =>
+      `let held: ${type} = ${V};\nlet text = "";\nfor (let turn = 0; turn < 3; turn++) {\n  const answer = ${S("turn")};\n  text += show(held) + answer;\n  held = ${W};\n}\nreturn text + show(held);`,
+  },
+  {
+    name: "parameter",
+    parameters: ({ V, type }) => ({ declared: `held: ${type}`, passed: V }),
+    body: ({ S }) => `const answer = ${S("1")};\nreturn show(held) + answer;`,
+  },
+  {
+    name: "rest-parameter",
+    parameters: ({ V, type }) => ({ declared: `...all: ${type}[]`, passed: `${V}, ${V}` }),
+    body: ({ S }) => `const answer = ${S("1")};\nreturn show(all) + answer;`,
+  },
+  {
+    name: "parameter-with-a-default",
+    parameters: ({ V, type }) => ({ declared: `held: ${type} = ${V}`, passed: "" }),
+    body: ({ S }) => `const answer = ${S("1")};\nreturn show(held) + answer;`,
+  },
+  {
+    name: "arguments-object",
+    isNoArrow: true,
+    parameters: ({ V, type }) => ({ declared: `_unused?: ${type}`, passed: V }),
+    body: ({ S }) => `const answer = ${S("1")};\nreturn show(arguments[1]) + answer + arguments.length;`,
+  },
+  {
+    name: "taken-out-of-an-object",
+    body: ({ V, W, S }) =>
+      `const { held, ...rest } = { held: ${V}, other: seed, more: ${W} };\nconst answer = ${S("1")};\nreturn show(held) + answer + show(rest);`,
+  },
+  {
+    name: "taken-out-of-an-array",
+    body: ({ V, W, S }) =>
+      `const [first, , ...others] = [${V}, 0, ${W}, seed];\nconst answer = ${S("1")};\nreturn show(first) + answer + show(others);`,
+  },
+  {
+    name: "read-by-a-closure",
+    body: ({ V, S }) =>
+      `const held = ${V};\nconst read = () => held;\nconst answer = ${S("1")};\nreturn show(read()) + answer;`,
+  },
+  {
+    name: "stored-by-a-closure",
+    body: ({ V, W, S, type }) =>
+      `let held: ${type} = ${V};\nconst store = (next: ${type}) => {\n  held = next;\n};\nconst first = ${S("1")};\nconst before = show(held);\nstore(${W});\nconst second = ${S("2")};\nreturn before + first + show(held) + second;`,
+  },
+  {
+    name: "closures-of-a-loop",
+    body: ({ V, S }) =>
+      `const readers: (() => string)[] = [];\nfor (let turn = 0; turn < 3; turn++) {\n  const held = ${V};\n  readers.push(() => show(held) + turn);\n  if (${S("turn")} !== turn) return "wrong answer";\n}\nreturn readers.map(read => read()).join();`,
+  },
+  {
+    name: "variable-of-a-walk",
+    body: ({ V, W, S }) =>
+      `let text = "";\nfor (const held of [${V}, ${W}]) {\n  const answer = ${S("1")};\n  text += show(held) + answer;\n}\nreturn text;`,
+  },
+  {
+    name: "pairs-of-a-walk",
+    body: ({ V, W, S }) =>
+      `let text = "";\nfor (const [at, held] of [${V}, ${W}].entries()) {\n  const answer = ${S("at")};\n  text += show(held) + answer;\n}\nreturn text;`,
+  },
+  {
+    name: "walk-over-a-map",
+    body: ({ V, W, S }) =>
+      `let text = "";\nfor (const [key, held] of new Map([["first" + seed, ${V}], ["second", ${W}]])) {\n  const answer = ${S("1")};\n  text += key + show(held) + answer;\n}\nreturn text;`,
+  },
+  {
+    name: "walk-over-the-names",
+    body: ({ V, W, S }) =>
+      `let text = "";\nconst holder: Record<string, unknown> = { first: ${V}, second: ${W} };\nfor (const name in holder) {\n  const answer = ${S("1")};\n  text += name + show(holder[name]) + answer;\n}\nreturn text;`,
+  },
   { name: "operands-of-a-call", body: ({ V, W, S }) => `return three(${V}, ${S("1")}, ${W});` },
-  { name: "operands-of-two-calls", body: ({ V, W, S }) => `return three(${V}, ${S("1")}, three(${W}, ${S("2")}, ${V}));` },
+  {
+    name: "operands-of-two-calls",
+    body: ({ V, W, S }) => `return three(${V}, ${S("1")}, three(${W}, ${S("2")}, ${V}));`,
+  },
   { name: "operands-of-a-construction", body: ({ V, W, S }) => `return show(new Three(${V}, ${S("1")}, ${W}));` },
   { name: "half-built-array", body: ({ V, W, S }) => `return show([${V}, ${S("1")}, ${W}]);` },
   { name: "half-built-object", body: ({ V, W, S }) => `return show({ first: ${V}, second: ${S("1")}, third: ${W} });` },
-  { name: "half-built-nested-object", body: ({ V, W, S }) => `return show({ outer: { first: ${V}, second: ${S("1")} }, list: [${W}, ${S("2")}] });` },
+  {
+    name: "half-built-nested-object",
+    body: ({ V, W, S }) => `return show({ outer: { first: ${V}, second: ${S("1")} }, list: [${W}, ${S("2")}] });`,
+  },
   { name: "half-spread-array", body: ({ V, W, S }) => `return show([...[${V}], ${S("1")}, ...[${W}, seed]]);` },
-  { name: "half-spread-call", body: ({ V, W, S }) => `return three(...([${V}, ${S("1")}, ${W}] as [unknown, number, unknown]));` },
-  { name: "half-built-template", body: ({ V, W, S }) => "return `${show(" + V + ")}|${" + S("1") + "}|${show(" + W + ")}`;" },
+  {
+    name: "half-spread-call",
+    body: ({ V, W, S }) => `return three(...([${V}, ${S("1")}, ${W}] as [unknown, number, unknown]));`,
+  },
+  {
+    name: "half-built-template",
+    body: ({ V, W, S }) => "return `${show(" + V + ")}|${" + S("1") + "}|${show(" + W + ")}`;",
+  },
   { name: "receiver-of-a-call", body: ({ V, S }) => `return boxed(${V}).with(${S("1")});` },
   { name: "left-of-a-sum", body: ({ V, S }) => `return show(${V}) + ${S("1")};` },
   { name: "left-of-an-assignment", body: ({ V, S }) => `let text = show(${V});\ntext += ${S("1")};\nreturn text;` },
-  { name: "place-of-an-assignment", body: ({ V, S }) => `const holder = { field: show(${V}), list: [seed / 3, seed] };\nholder.field += ${S("1")};\nholder.list[seed % 2] += ${S("2")};\nreturn show(holder);` },
-  { name: "number-left-of-an-assignment", body: ({ S }) => `let whole = seed | 0;\nlet part = seed / 3;\nlet huge = BigInt(seed) << 70n;\nwhole += ${S("1")};\npart *= ${S("2")};\nhuge += BigInt(${S("3")});\nreturn whole + " " + part + " " + huge;` },
-  { name: "used-in-finally", body: ({ V, S }) => `const held = ${V};\nlet text = "";\ntry {\n  text += ${S("1")};\n} finally {\n  text += show(held);\n}\nreturn text;` },
-  { name: "result-that-waits-for-finally", beside: ({ V, id }) => `function late${id}(seed: number) {\n  return show(${V});\n}`, body: ({ S, id }) => `try {\n  return late${id}(seed);\n} finally {\n  if (${S("1")} !== 1) trail.push("wrong answer");\n}` },
-  { name: "caught", body: ({ V, S }) => `try {\n  throw ${V};\n} catch (caught) {\n  const answer = ${S("1")};\n  return show(caught) + answer;\n}` },
-  { name: "thrown-through-finally", body: ({ V, S }) => `try {\n  try {\n    throw ${V};\n  } finally {\n    if (${S("1")} !== 1) trail.push("wrong answer");\n  }\n} catch (caught) {\n  return show(caught);\n}` },
-  { name: "field-of-a-local-object", body: ({ V, S }) => `const box = { held: ${V}, n: seed };\nconst answer = ${S("1")};\nreturn show(box.held) + box.n + answer;` },
-  { name: "element-of-a-local-array", body: ({ V, W, S }) => `const list = [${V}, ${W}];\nconst answer = ${S("1")};\nreturn show(list[answer]) + list.length;` },
-  { name: "born-on-one-path", body: ({ V, S, type }) => `let held: ${type} | null = null;\nif (seed % 2) held = ${V};\nconst answer = ${S("1")};\nreturn (held === null ? "none" : show(held)) + answer;` },
-  { name: "born-on-one-path-in-a-loop", body: ({ V, S, type }) => `let held: ${type} | null = null;\nlet text = "";\nfor (let turn = 0; turn < 4; turn++) {\n  if ((seed + turn) % 3 === 0) held = ${V};\n  const answer = ${S("turn")};\n  text += (held === null ? "none" : show(held)) + answer;\n}\nreturn text;` },
-  { name: "one-of-two-kinds", body: ({ V, S, type }) => `const held: ${type} | number[] = seed % 2 ? ${V} : [seed, seed + 1];\nconst answer = ${S("1")};\nreturn show(held) + answer;` },
-  { name: "subject-of-a-switch", body: ({ V, S }) => `const held = ${V};\nswitch (${S("seed % 3")}) {\n  case 0:\n    return "zero" + show(held);\n  case 1:\n    return "one" + show(held);\n  default:\n    return "more" + show(held);\n}` },
-  { name: "behind-a-condition", body: ({ V, W, S }) => `const held = ${V};\nreturn ${S("seed % 2")} ? show(held) : show(${W}) + show(held);` },
-  { name: "many-variables", body: ({ V, W, S }) => `const a = seed | 0, b = seed / 3, c = "c" + seed, d = ${V}, e = [seed], f = { n: seed }, g = seed % 2 === 0, h = ${W}, i = BigInt(seed), j = seed * 4294967311, k = c + c, l = null, m = b * 2, n = a + 1;\nconst answer = ${S("1")};\nreturn [a, b, c, show(d), show(e), show(f), g, show(h), i, j, k, l, m, n, answer].join();` },
-  { name: "waits-many-times", body: ({ V, S }) => `const held = ${V};\nlet sum = 0;\nfor (let turn = 0; turn < 12; turn++) sum += ${S("turn")};\nreturn show(held) + sum;` },
-  { name: "handed-to-a-function-that-waits", beside: ({ type, id }) => `async function inner${id}(held: ${type}, wait: () => Promise<number>) {\n  const answer = await wait();\n  return show(held) + answer;\n}`, body: ({ V, S, id }) => `const held = ${V};\nconst first = ${S("1")};\nreturn show(held) + first + show(startedOnly(inner${id}(held, () => Promise.resolve(2))));` },
+  {
+    name: "place-of-an-assignment",
+    body: ({ V, S }) =>
+      `const holder = { field: show(${V}), list: [seed / 3, seed] };\nholder.field += ${S("1")};\nholder.list[seed % 2] += ${S("2")};\nreturn show(holder);`,
+  },
+  {
+    name: "number-left-of-an-assignment",
+    body: ({ S }) =>
+      `let whole = seed | 0;\nlet part = seed / 3;\nlet huge = BigInt(seed) << 70n;\nwhole += ${S("1")};\npart *= ${S("2")};\nhuge += BigInt(${S("3")});\nreturn whole + " " + part + " " + huge;`,
+  },
+  {
+    name: "used-in-finally",
+    body: ({ V, S }) =>
+      `const held = ${V};\nlet text = "";\ntry {\n  text += ${S("1")};\n} finally {\n  text += show(held);\n}\nreturn text;`,
+  },
+  {
+    name: "result-that-waits-for-finally",
+    beside: ({ V, id }) => `function late${id}(seed: number) {\n  return show(${V});\n}`,
+    body: ({ S, id }) =>
+      `try {\n  return late${id}(seed);\n} finally {\n  if (${S("1")} !== 1) trail.push("wrong answer");\n}`,
+  },
+  {
+    name: "caught",
+    body: ({ V, S }) =>
+      `try {\n  throw ${V};\n} catch (caught) {\n  const answer = ${S("1")};\n  return show(caught) + answer;\n}`,
+  },
+  {
+    name: "thrown-through-finally",
+    body: ({ V, S }) =>
+      `try {\n  try {\n    throw ${V};\n  } finally {\n    if (${S("1")} !== 1) trail.push("wrong answer");\n  }\n} catch (caught) {\n  return show(caught);\n}`,
+  },
+  {
+    name: "field-of-a-local-object",
+    body: ({ V, S }) =>
+      `const box = { held: ${V}, n: seed };\nconst answer = ${S("1")};\nreturn show(box.held) + box.n + answer;`,
+  },
+  {
+    name: "element-of-a-local-array",
+    body: ({ V, W, S }) =>
+      `const list = [${V}, ${W}];\nconst answer = ${S("1")};\nreturn show(list[answer]) + list.length;`,
+  },
+  {
+    name: "born-on-one-path",
+    body: ({ V, S, type }) =>
+      `let held: ${type} | null = null;\nif (seed % 2) held = ${V};\nconst answer = ${S("1")};\nreturn (held === null ? "none" : show(held)) + answer;`,
+  },
+  {
+    name: "born-on-one-path-in-a-loop",
+    body: ({ V, S, type }) =>
+      `let held: ${type} | null = null;\nlet text = "";\nfor (let turn = 0; turn < 4; turn++) {\n  if ((seed + turn) % 3 === 0) held = ${V};\n  const answer = ${S("turn")};\n  text += (held === null ? "none" : show(held)) + answer;\n}\nreturn text;`,
+  },
+  {
+    name: "one-of-two-kinds",
+    body: ({ V, S, type }) =>
+      `const held: ${type} | number[] = seed % 2 ? ${V} : [seed, seed + 1];\nconst answer = ${S("1")};\nreturn show(held) + answer;`,
+  },
+  {
+    name: "subject-of-a-switch",
+    body: ({ V, S }) =>
+      `const held = ${V};\nswitch (${S("seed % 3")}) {\n  case 0:\n    return "zero" + show(held);\n  case 1:\n    return "one" + show(held);\n  default:\n    return "more" + show(held);\n}`,
+  },
+  {
+    name: "behind-a-condition",
+    body: ({ V, W, S }) => `const held = ${V};\nreturn ${S("seed % 2")} ? show(held) : show(${W}) + show(held);`,
+  },
+  {
+    name: "many-variables",
+    body: ({ V, W, S }) =>
+      `const a = seed | 0, b = seed / 3, c = "c" + seed, d = ${V}, e = [seed], f = { n: seed }, g = seed % 2 === 0, h = ${W}, i = BigInt(seed), j = seed * 4294967311, k = c + c, l = null, m = b * 2, n = a + 1;\nconst answer = ${S("1")};\nreturn [a, b, c, show(d), show(e), show(f), g, show(h), i, j, k, l, m, n, answer].join();`,
+  },
+  {
+    name: "waits-many-times",
+    body: ({ V, S }) =>
+      `const held = ${V};\nlet sum = 0;\nfor (let turn = 0; turn < 12; turn++) sum += ${S("turn")};\nreturn show(held) + sum;`,
+  },
+  {
+    name: "handed-to-a-function-that-waits",
+    beside: ({ type, id }) =>
+      `async function inner${id}(held: ${type}, wait: () => Promise<number>) {\n  const answer = await wait();\n  return show(held) + answer;\n}`,
+    body: ({ V, S, id }) =>
+      `const held = ${V};\nconst first = ${S("1")};\nreturn show(held) + first + show(startedOnly(inner${id}(held, () => Promise.resolve(2))));`,
+  },
 ];
 
 interface Kind {
@@ -146,13 +321,56 @@ interface Kind {
 const indented = (text: string, by = "  ") => text.split("\n").map(line => (line ? by + line : line)).join("\n"); // prettier-ignore
 
 const kinds: Kind[] = [
-  { name: "async-function", isGenerator: false, isAsync: true, declare: ({ id, parameters, body }) => `async function waits${id}(${parameters}): Promise<string> {\n${indented(body)}\n}` },
-  { name: "async-arrow", isGenerator: false, isAsync: true, isArrow: true, declare: ({ id, parameters, body }) => `const waits${id} = async (${parameters}): Promise<string> => {\n${indented(body)}\n};` },
-  { name: "async-method", isGenerator: false, isAsync: true, declare: ({ id, parameters, body }) => `const owner${id} = {\n  async waits(${parameters}): Promise<string> {\n${indented(body, "    ")}\n  },\n};\nconst waits${id} = (...all: Parameters<typeof owner${id}.waits>) => owner${id}.waits(...all);` },
-  { name: "async-method-of-a-class", isGenerator: false, isAsync: true, declare: ({ id, parameters, body }) => `class Owner${id} {\n  kept = { n: ${id} };\n  async waits(${parameters}): Promise<string> {\n${indented(body, "    ")}\n  }\n}\nconst waits${id} = (...all: Parameters<Owner${id}["waits"]>) => new Owner${id}().waits(...all);` },
-  { name: "generator", isGenerator: true, isAsync: false, declare: ({ id, parameters, body }) => `function* waits${id}(${parameters}): Generator<number, string, number> {\n${indented(body)}\n}` },
-  { name: "generator-method", isGenerator: true, isAsync: false, declare: ({ id, parameters, body }) => `const owner${id} = {\n  *waits(${parameters}): Generator<number, string, number> {\n${indented(body, "    ")}\n  },\n};\nconst waits${id} = (...all: Parameters<typeof owner${id}.waits>) => owner${id}.waits(...all);` },
-  { name: "async-generator", isGenerator: true, isAsync: true, declare: ({ id, parameters, body }) => `async function* waits${id}(${parameters}): AsyncGenerator<number, string, number> {\n${indented(body)}\n}` },
+  {
+    name: "async-function",
+    isGenerator: false,
+    isAsync: true,
+    declare: ({ id, parameters, body }) =>
+      `async function waits${id}(${parameters}): Promise<string> {\n${indented(body)}\n}`,
+  },
+  {
+    name: "async-arrow",
+    isGenerator: false,
+    isAsync: true,
+    isArrow: true,
+    declare: ({ id, parameters, body }) =>
+      `const waits${id} = async (${parameters}): Promise<string> => {\n${indented(body)}\n};`,
+  },
+  {
+    name: "async-method",
+    isGenerator: false,
+    isAsync: true,
+    declare: ({ id, parameters, body }) =>
+      `const owner${id} = {\n  async waits(${parameters}): Promise<string> {\n${indented(body, "    ")}\n  },\n};\nconst waits${id} = (...all: Parameters<typeof owner${id}.waits>) => owner${id}.waits(...all);`,
+  },
+  {
+    name: "async-method-of-a-class",
+    isGenerator: false,
+    isAsync: true,
+    declare: ({ id, parameters, body }) =>
+      `class Owner${id} {\n  kept = { n: ${id} };\n  async waits(${parameters}): Promise<string> {\n${indented(body, "    ")}\n  }\n}\nconst waits${id} = (...all: Parameters<Owner${id}["waits"]>) => new Owner${id}().waits(...all);`,
+  },
+  {
+    name: "generator",
+    isGenerator: true,
+    isAsync: false,
+    declare: ({ id, parameters, body }) =>
+      `function* waits${id}(${parameters}): Generator<number, string, number> {\n${indented(body)}\n}`,
+  },
+  {
+    name: "generator-method",
+    isGenerator: true,
+    isAsync: false,
+    declare: ({ id, parameters, body }) =>
+      `const owner${id} = {\n  *waits(${parameters}): Generator<number, string, number> {\n${indented(body, "    ")}\n  },\n};\nconst waits${id} = (...all: Parameters<typeof owner${id}.waits>) => owner${id}.waits(...all);`,
+  },
+  {
+    name: "async-generator",
+    isGenerator: true,
+    isAsync: true,
+    declare: ({ id, parameters, body }) =>
+      `async function* waits${id}(${parameters}): AsyncGenerator<number, string, number> {\n${indented(body)}\n}`,
+  },
 ];
 
 interface Suspension {
@@ -166,11 +384,31 @@ const suspensions: Suspension[] = [
   { name: "a-timer", for: "async", text: answer => `(await afterATimer(${answer}))` },
   { name: "an-immediate", for: "async", text: answer => `(await afterAnImmediate(${answer}))` },
   { name: "a-thenable", for: "async", text: answer => `(await thenable(${answer}))` },
-  { name: "a-plain-value", for: "async", text: answer => `(queueMicrotask(meanwhile), await ${answer.includes(" ") ? `(${answer})` : answer})` },
-  { name: "a-settled-promise", for: "async", text: answer => `(queueMicrotask(meanwhile), await Promise.resolve(${answer}))` },
-  { name: "a-rejection", for: "async", text: answer => `(await afterAJob(${answer}, true).catch((reason: number) => reason))` },
-  { name: "another-function-that-waits", for: "async", text: answer => `(await (async (value: number) => (await afterAJob(0)) + value)(${answer}))` },
-  { name: "all-of-two", for: "async", text: answer => `(await Promise.all([afterAJob(${answer}), afterATimer(0)]))[0]` },
+  {
+    name: "a-plain-value",
+    for: "async",
+    text: answer => `(queueMicrotask(meanwhile), await ${answer.includes(" ") ? `(${answer})` : answer})`,
+  },
+  {
+    name: "a-settled-promise",
+    for: "async",
+    text: answer => `(queueMicrotask(meanwhile), await Promise.resolve(${answer}))`,
+  },
+  {
+    name: "a-rejection",
+    for: "async",
+    text: answer => `(await afterAJob(${answer}, true).catch((reason: number) => reason))`,
+  },
+  {
+    name: "another-function-that-waits",
+    for: "async",
+    text: answer => `(await (async (value: number) => (await afterAJob(0)) + value)(${answer}))`,
+  },
+  {
+    name: "all-of-two",
+    for: "async",
+    text: answer => `(await Promise.all([afterAJob(${answer}), afterATimer(0)]))[0]`,
+  },
   { name: "a-yield", for: "generator", text: answer => `(yield ${answer})` },
   { name: "a-yield-of-another-generator", for: "generator", text: answer => `(yield* passing(${answer}))` },
   { name: "a-yield", for: "async-generator", text: answer => `(yield ${answer})` },
@@ -204,10 +442,19 @@ export function pickCombination(pick: <T>(items: readonly T[]) => T): Combinatio
   const holder = pick(holders);
   const kind = pick(kinds.filter(kind => !(holder.isNoArrow && kind.isArrow)));
   const wanted = kind.isGenerator ? (kind.isAsync ? "async-generator" : "generator") : "async";
-  return { birth: pick(births), holder, kind, suspension: pick(suspensions.filter(each => each.for === wanted)), disturbance: pick(disturbances), heat: pick(heats), place: pick(places) };
+  return {
+    birth: pick(births),
+    holder,
+    kind,
+    suspension: pick(suspensions.filter(each => each.for === wanted)),
+    disturbance: pick(disturbances),
+    heat: pick(heats),
+    place: pick(places),
+  };
 }
 
-export const nameOf = ({ birth, holder, kind, suspension, disturbance, heat, place }: Combination) => [birth.name, place, holder.name, kind.name, suspension.name, disturbance.name, heat].join("--");
+export const nameOf = ({ birth, holder, kind, suspension, disturbance, heat, place }: Combination) =>
+  [birth.name, place, holder.name, kind.name, suspension.name, disturbance.name, heat].join("--");
 
 const head = `declare const Bun: { gc(isFull: boolean): void };
 declare const Buffer: { from(text: string): Uint8Array };
@@ -342,10 +589,24 @@ function caseOf(combination: Combination, id: number) {
   const type = `Held${id}`;
   const V = place === "here" ? `(${birth.text})` : `born${id}(seed)`;
   const more = holder.parameters?.({ V, type });
-  const body = withLoopsOf(nameOf(combination), holder.body({ V, W: `again${id}(seed + 1)`, S: suspension.text, type, id }));
-  const call = (seed: string) => `waits${id}(${[seed, more?.passed.replace(/\bseed\b/g, seed)].filter(Boolean).join(", ")})`;
-  const run = (seed: string) => (kind.isGenerator ? (kind.isAsync ? `await driveAsync(${call(seed)})` : `drive(${call(seed)})`) : `await ${call(seed)}`);
-  const started = (seed: string) => (kind.isGenerator ? (kind.isAsync ? `driveAsync(${call(seed)})` : `Promise.resolve().then(() => drive(${call(seed)}))`) : call(seed));
+  const body = withLoopsOf(
+    nameOf(combination),
+    holder.body({ V, W: `again${id}(seed + 1)`, S: suspension.text, type, id }),
+  );
+  const call = (seed: string) =>
+    `waits${id}(${[seed, more?.passed.replace(/\bseed\b/g, seed)].filter(Boolean).join(", ")})`;
+  const run = (seed: string) =>
+    kind.isGenerator
+      ? kind.isAsync
+        ? `await driveAsync(${call(seed)})`
+        : `drive(${call(seed)})`
+      : `await ${call(seed)}`;
+  const started = (seed: string) =>
+    kind.isGenerator
+      ? kind.isAsync
+        ? `driveAsync(${call(seed)})`
+        : `Promise.resolve().then(() => drive(${call(seed)}))`
+      : call(seed);
   const lines = [
     `// ${id}: ${nameOf(combination)}`,
     `function born${id}(seed: number) {\n  return ${birth.text};\n}`,
@@ -379,12 +640,31 @@ export interface Large {
 
 export function pickLarge(pick: <T>(items: readonly T[]) => T, count: number): Large {
   const kind = pick(kinds);
-  const ways = suspensions.filter(each => each.for === (kind.isGenerator ? (kind.isAsync ? "async-generator" : "generator") : "async"));
+  const ways = suspensions.filter(
+    each => each.for === (kind.isGenerator ? (kind.isAsync ? "async-generator" : "generator") : "async"),
+  );
   const fitting = holders.filter(holder => !holder.parameters);
-  return { kind, disturbance: pick(disturbances), heat: pick(heats), parts: Array.from({ length: count }, () => ({ birth: pick(births), holder: pick(fitting), suspension: pick(ways), place: pick(places) })) };
+  return {
+    kind,
+    disturbance: pick(disturbances),
+    heat: pick(heats),
+    parts: Array.from({ length: count }, () => ({
+      birth: pick(births),
+      holder: pick(fitting),
+      suspension: pick(ways),
+      place: pick(places),
+    })),
+  };
 }
 
-export const nameOfLarge = ({ kind, disturbance, heat, parts }: Large) => [`${parts.length}-in-one`, kind.name, disturbance.name, heat, ...parts.map(part => `${part.birth.name}.${part.holder.name}.${part.suspension.name}`)].join("--");
+export const nameOfLarge = ({ kind, disturbance, heat, parts }: Large) =>
+  [
+    `${parts.length}-in-one`,
+    kind.name,
+    disturbance.name,
+    heat,
+    ...parts.map(part => `${part.birth.name}.${part.holder.name}.${part.suspension.name}`),
+  ].join("--");
 
 export function largeProgramOf(large: Large) {
   const { kind, disturbance, heat, parts } = large;
@@ -394,7 +674,10 @@ export function largeProgramOf(large: Large) {
     const id = at + 2;
     const type = `Held${id}`;
     const V = place === "here" ? `(${birth.text})` : `born${id}(seed)`;
-    beside.push(`function born${id}(seed: number) {\n  return ${birth.text};\n}\nconst again${id} = born${id};\ntype ${type} = ReturnType<typeof born${id}>;`, holder.beside?.({ V, type, id }) ?? "");
+    beside.push(
+      `function born${id}(seed: number) {\n  return ${birth.text};\n}\nconst again${id} = born${id};\ntype ${type} = ReturnType<typeof born${id}>;`,
+      holder.beside?.({ V, type, id }) ?? "",
+    );
     const body = holder
       .body({ V: "BORN_HERE", W: `again${id}(seed + 1)`, S: suspension.text, type, id })
       .replace(/\breturn ([^\n]*);$/gm, `{\n  texts.push($1);\n  break part${id};\n}`)
@@ -402,11 +685,28 @@ export function largeProgramOf(large: Large) {
     return `part${id}: {\n${indented(body)}\n}`;
   });
   const whole = `const texts: string[] = [];\n${blocks.join("\n")}\nreturn texts.join("|");`;
-  const one: Combination = { birth: parts[0].birth, holder: { name: "large", body: () => whole }, kind, suspension: parts[0].suspension, disturbance, heat, place: "in-a-function" };
+  const one: Combination = {
+    birth: parts[0].birth,
+    holder: { name: "large", body: () => whole },
+    kind,
+    suspension: parts[0].suspension,
+    disturbance,
+    heat,
+    place: "in-a-function",
+  };
   return `${head}${before}\n${beside.filter(Boolean).join("\n")}\n${caseOf(one, 1)}\nawait case1();\nawait new Promise(resolve => setTimeout(resolve, 5));\nconsole.log(trail.sort().join("\\n"));\n`;
 }
 
-export const tsconfig = JSON.stringify({ compilerOptions: { target: "esnext", module: "preserve", moduleResolution: "bundler", noEmit: true, strict: true, types: [] } });
+export const tsconfig = JSON.stringify({
+  compilerOptions: {
+    target: "esnext",
+    module: "preserve",
+    moduleResolution: "bundler",
+    noEmit: true,
+    strict: true,
+    types: [],
+  },
+});
 
 export function testPrograms() {
   const cases: Combination[] = [];
@@ -414,15 +714,39 @@ export function testPrograms() {
     const holder = holders[at % holders.length];
     const fitting = kinds.filter(kind => !(holder.isNoArrow && kind.isArrow));
     const kind = fitting[(at * 3 + (at >> 3)) % fitting.length];
-    const ways = suspensions.filter(each => each.for === (kind.isGenerator ? (kind.isAsync ? "async-generator" : "generator") : "async"));
-    cases.push({ birth: births[(at * 5) % births.length], holder, kind, suspension: ways[(at >> 1) % ways.length], disturbance: disturbances[1 + (at % (disturbances.length - 1))], heat: heats[at % heats.length], place: places[(at >> 2) % places.length] });
+    const ways = suspensions.filter(
+      each => each.for === (kind.isGenerator ? (kind.isAsync ? "async-generator" : "generator") : "async"),
+    );
+    cases.push({
+      birth: births[(at * 5) % births.length],
+      holder,
+      kind,
+      suspension: ways[(at >> 1) % ways.length],
+      disturbance: disturbances[1 + (at % (disturbances.length - 1))],
+      heat: heats[at % heats.length],
+      place: places[(at >> 2) % places.length],
+    });
   }
   const programs: { name: string; text: string }[] = [];
   for (let at = 0; at < cases.length; at += 4) programs.push({ name: cases.slice(at, at + 4).map(each => `${each.birth.name} as ${each.holder.name}`).join(", "), text: programOf(cases.slice(at, at + 4)) }); // prettier-ignore
   for (let at = 0; at < kinds.length; at++) {
     let turn = at * 7;
     const large = pickLarge(items => items[turn++ % items.length], 12 + at * 4);
-    programs.push({ name: `${large.parts.length} values held in one ${large.kind.name}`, text: largeProgramOf({ ...large, kind: kinds[at], parts: large.kind === kinds[at] ? large.parts : pickLarge(items => (items === (kinds as readonly unknown[]) ? (kinds[at] as never) : items[turn++ % items.length]), 12 + at * 4).parts }) });
+    programs.push({
+      name: `${large.parts.length} values held in one ${large.kind.name}`,
+      text: largeProgramOf({
+        ...large,
+        kind: kinds[at],
+        parts:
+          large.kind === kinds[at]
+            ? large.parts
+            : pickLarge(
+                items =>
+                  items === (kinds as readonly unknown[]) ? (kinds[at] as never) : items[turn++ % items.length],
+                12 + at * 4,
+              ).parts,
+      }),
+    });
   }
   return programs;
 }
@@ -432,6 +756,7 @@ if (import.meta.main) {
   const folder = process.argv[2];
   mkdirSync(folder, { recursive: true });
   let state = Number(option("seed") ?? 1);
-  const pick = <T>(items: readonly T[]) => items[(state = (Math.imul(state, 1103515245) + 12345) >>> 0) % items.length >>> 0 || 0];
+  const pick = <T>(items: readonly T[]) =>
+    items[((state = (Math.imul(state, 1103515245) + 12345) >>> 0) % items.length) >>> 0 || 0];
   for (let at = 0; at < Number(option("count") ?? 20); at++) writeFileSync(join(folder, `${at}.ts`), programOf(Array.from({ length: Number(option("cases") ?? 4) }, () => pickCombination(pick)))); // prettier-ignore
 }

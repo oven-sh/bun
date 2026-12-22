@@ -58,16 +58,43 @@ for (const [name, namespace] of Object.entries(written)) {
     require.resolve(made(name)),
   );
 }
-for (const [name, namespace] of Object.entries({ buffer, constants, module: nodeModule, process: nodeProcess, string_decoder: stringDecoder, "util/types": types }))
+for (const [name, namespace] of Object.entries({
+  buffer,
+  constants,
+  module: nodeModule,
+  process: nodeProcess,
+  string_decoder: stringDecoder,
+  "util/types": types,
+}))
   console.log(name + ":", (await ask(made(name))) === namespace, import.meta.resolve(made(name)));
 
-console.log("a prefix and the rest:", (await ask("bun:" + made("jsc"))) === jsc, require("bun:" + made("jsc")) === jsc.default);
-console.log("bun:", (await ask(made("bun"))) === bun, (await ask(made("bun"))) === (await ask(made("bun"))), (await import("bun")) === bun, require(made("bun")) === bun.default);
+console.log(
+  "a prefix and the rest:",
+  (await ask("bun:" + made("jsc"))) === jsc,
+  require("bun:" + made("jsc")) === jsc.default,
+);
+console.log(
+  "bun:",
+  (await ask(made("bun"))) === bun,
+  (await ask(made("bun"))) === (await ask(made("bun"))),
+  (await import("bun")) === bun,
+  require(made("bun")) === bun.default,
+);
 
 for (const name of ["node:buffer", "bun:jsc"]) {
   require.cache[made(name)] = { exports: 1 };
-  console.log("an entry of the cache:", require.cache[made(name)].exports, made(name) in require.cache, Object.keys(require.cache).includes(name), require(made(name)) === 1);
-  console.log(delete require.cache[made(name)], made(name) in require.cache, require(made(name)) === written[name].default);
+  console.log(
+    "an entry of the cache:",
+    require.cache[made(name)].exports,
+    made(name) in require.cache,
+    Object.keys(require.cache).includes(name),
+    require(made(name)) === 1,
+  );
+  console.log(
+    delete require.cache[made(name)],
+    made(name) in require.cache,
+    require(made(name)) === written[name].default,
+  );
 }
 /* Output:
 abort-controller: 10 10 true true true true true true abort-controller abort-controller

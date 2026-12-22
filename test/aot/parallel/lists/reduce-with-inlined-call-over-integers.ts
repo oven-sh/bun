@@ -54,7 +54,8 @@ class Code {
   roots(received: readonly number[], length: number): number[] {
     const polynomial = new Polynomial(this.field, received);
     const found: number[] = [];
-    for (let i = 0; i < length; i++) if (polynomial.evaluate(this.field.power(2, 255 - i)) === 0) found.push(length - 1 - i);
+    for (let i = 0; i < length; i++)
+      if (polynomial.evaluate(this.field.power(2, 255 - i)) === 0) found.push(length - 1 - i);
     return found;
   }
 }
@@ -64,9 +65,14 @@ const code = new Code(field, JSON.parse("8"));
 const messages: number[][] = JSON.parse("[[32,91,11,120,209,114,220,77,67,64],[0,0,0,1],[255,254,253],[],[1]]");
 const fractions: number[][] = JSON.parse("[[32.5,91,11.25],[0.5],[300,-1,2147483648,4294967297]]");
 for (const message of messages) {
-  console.log(code.syndromes(message).join(), code.roots(message, 40).join(), new Polynomial(field, message).scale(7).terms.join());
+  console.log(
+    code.syndromes(message).join(),
+    code.roots(message, 40).join(),
+    new Polynomial(field, message).scale(7).terms.join(),
+  );
 }
-for (const message of fractions) console.log(new Polynomial(field, message).evaluate(3), code.syndromes(message).join());
+for (const message of fractions)
+  console.log(new Polynomial(field, message).evaluate(3), code.syndromes(message).join());
 const holes: number[] = [1, 2, 3];
 delete holes[1];
 console.log(new Polynomial(field, holes).evaluate(5), code.syndromes(holes).join());

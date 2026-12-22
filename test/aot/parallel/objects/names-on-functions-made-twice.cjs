@@ -10,7 +10,8 @@ function make(limit) {
   Counter.made = 0;
   return Counter;
 }
-const Small = make(2), Large = make(5);
+const Small = make(2),
+  Large = make(5);
 Small.made = -1;
 for (const Counter of [Small, Large]) {
   const counter = new Counter(0);

@@ -5,7 +5,8 @@ function topFrame(run) {
   } catch (error) {
     for (const line of error.stack.split("\n")) {
       const frame = /^\s*at (?:(.*?) \()?[^()]*:\d+:\d+\)?$/.exec(line) ?? /^(?:(.*?)@)?.*:\d+:\d+$/.exec(line);
-      if (frame) return frame[1] === undefined || frame[1] === "<anonymous>" ? "(anonymous)" : frame[1].replace(/^new /, "");
+      if (frame)
+        return frame[1] === undefined || frame[1] === "<anonymous>" ? "(anonymous)" : frame[1].replace(/^new /, "");
     }
   }
   return "(no frame)";
@@ -48,32 +49,67 @@ function setName(f, value) {
 }
 
 // The function is named by its binding where its name is defined and where it is read.
-function Kept() { this.made = true; throw new Error("Kept"); }
+function Kept() {
+  this.made = true;
+  throw new Error("Kept");
+}
 Object.defineProperty(Kept, "name", { value: "Kept", enumerable: false, configurable: true });
-console.log(`the name it has: frame ${topFrame(() => new Kept())}, reads ${show(Kept.name)}, bound ${show(Kept.bind(null).name)}, ${everything(Kept)}`);
+console.log(
+  `the name it has: frame ${topFrame(() => new Kept())}, reads ${show(Kept.name)}, bound ${show(Kept.bind(null).name)}, ${everything(Kept)}`,
+);
 
-function Changed() { this.made = true; throw new Error("Changed"); }
+function Changed() {
+  this.made = true;
+  throw new Error("Changed");
+}
 Object.defineProperty(Changed, "name", { value: "another", enumerable: false, configurable: true });
-console.log(`another name: frame ${topFrame(() => new Changed())}, reads ${show(Changed.name)}, bound ${show(Changed.bind(null).name)}, ${everything(Changed)}`);
+console.log(
+  `another name: frame ${topFrame(() => new Changed())}, reads ${show(Changed.name)}, bound ${show(Changed.bind(null).name)}, ${everything(Changed)}`,
+);
 
-function Unlocked() { this.made = true; throw new Error("Unlocked"); }
+function Unlocked() {
+  this.made = true;
+  throw new Error("Unlocked");
+}
 Object.defineProperty(Unlocked, "name", { value: "Unlocked", writable: true });
-console.log(`the name it has, writable: frame ${topFrame(() => new Unlocked())}, reads ${show(Unlocked.name)}, ${everything(Unlocked)}`);
+console.log(
+  `the name it has, writable: frame ${topFrame(() => new Unlocked())}, reads ${show(Unlocked.name)}, ${everything(Unlocked)}`,
+);
 Unlocked.name = "stored";
-console.log(`the name it has, writable, then a store: reads ${show(Unlocked.name)}, bound ${show(Unlocked.bind(null).name)}, ${everything(Unlocked)}`);
+console.log(
+  `the name it has, writable, then a store: reads ${show(Unlocked.name)}, bound ${show(Unlocked.bind(null).name)}, ${everything(Unlocked)}`,
+);
 
-function Removed() { this.made = true; throw new Error("Removed"); }
+function Removed() {
+  this.made = true;
+  throw new Error("Removed");
+}
 delete Removed.name;
-console.log(`after delete: frame ${topFrame(() => new Removed())}, reads ${show(Removed.name)}, ${everything(Removed)}`);
+console.log(
+  `after delete: frame ${topFrame(() => new Removed())}, reads ${show(Removed.name)}, ${everything(Removed)}`,
+);
 Object.defineProperty(Removed, "name", { value: "Removed", enumerable: false, configurable: true });
-console.log(`the name it had, after delete: frame ${topFrame(() => new Removed())}, reads ${show(Removed.name)}, ${everything(Removed)}`);
+console.log(
+  `the name it had, after delete: frame ${topFrame(() => new Removed())}, reads ${show(Removed.name)}, ${everything(Removed)}`,
+);
 
 // Several names in turn, for functions that have one function object in the whole program.
 // The frame of a function that is only called has the name that the function had at the build, so its frames are not asked for once the name has changed.
-function declared() { throw new Error("declared"); }
-function targeted() { if (!new.target) throw new Error("targeted"); }
-function Constructed() { this.made = true; throw new Error("Constructed"); }
-class Shape { constructor() { throw new Error("Shape"); } }
+function declared() {
+  throw new Error("declared");
+}
+function targeted() {
+  if (!new.target) throw new Error("targeted");
+}
+function Constructed() {
+  this.made = true;
+  throw new Error("Constructed");
+}
+class Shape {
+  constructor() {
+    throw new Error("Shape");
+  }
+}
 for (const [what, f, own, run, isConstructed] of [
   ["a declaration", declared, "declared", declared, false],
   ["a declaration that reads new.target", targeted, "targeted", targeted, false],
@@ -92,32 +128,72 @@ for (const [what, f, own, run, isConstructed] of [
 function oneDefinition(what, f, name, run) {
   const before = topFrame(run);
   setName(f, name);
-  console.log(`${what} defined as ${show(name)}: frame ${before}, then ${topFrame(run)}, ${everything(f)}, frame ${topFrame(run)}`);
+  console.log(
+    `${what} defined as ${show(name)}: frame ${before}, then ${topFrame(run)}, ${everything(f)}, frame ${topFrame(run)}`,
+  );
 }
 
 const literal = {
-  kept() { throw new Error("kept"); },
-  changed() { throw new Error("changed"); },
-  *keptItems() { throw new Error("keptItems"); },
-  *changedItems() { throw new Error("changedItems"); },
-  get keptTotal() { throw new Error("keptTotal"); },
-  get changedTotal() { throw new Error("changedTotal"); },
-  set keptLimit(value) { throw new Error("keptLimit"); },
-  set changedLimit(value) { throw new Error("changedLimit"); },
+  kept() {
+    throw new Error("kept");
+  },
+  changed() {
+    throw new Error("changed");
+  },
+  *keptItems() {
+    throw new Error("keptItems");
+  },
+  *changedItems() {
+    throw new Error("changedItems");
+  },
+  get keptTotal() {
+    throw new Error("keptTotal");
+  },
+  get changedTotal() {
+    throw new Error("changedTotal");
+  },
+  set keptLimit(value) {
+    throw new Error("keptLimit");
+  },
+  set changedLimit(value) {
+    throw new Error("changedLimit");
+  },
 };
 class Members {
-  kept() { throw new Error("kept"); }
-  changed() { throw new Error("changed"); }
-  static keptStatic() { throw new Error("keptStatic"); }
-  static changedStatic() { throw new Error("changedStatic"); }
+  kept() {
+    throw new Error("kept");
+  }
+  changed() {
+    throw new Error("changed");
+  }
+  static keptStatic() {
+    throw new Error("keptStatic");
+  }
+  static changedStatic() {
+    throw new Error("changedStatic");
+  }
 }
-const keptArrow = () => { throw new Error("keptArrow"); };
-const changedArrow = () => { throw new Error("changedArrow"); };
-const keptExpression = function () { throw new Error("keptExpression"); };
-const changedExpression = function () { throw new Error("changedExpression"); };
-function* keptGenerator() { throw new Error("keptGenerator"); }
-function* changedGenerator() { throw new Error("changedGenerator"); }
-function target() { throw new Error("target"); }
+const keptArrow = () => {
+  throw new Error("keptArrow");
+};
+const changedArrow = () => {
+  throw new Error("changedArrow");
+};
+const keptExpression = function () {
+  throw new Error("keptExpression");
+};
+const changedExpression = function () {
+  throw new Error("changedExpression");
+};
+function* keptGenerator() {
+  throw new Error("keptGenerator");
+}
+function* changedGenerator() {
+  throw new Error("changedGenerator");
+}
+function target() {
+  throw new Error("target");
+}
 const keptBound = target.bind(null);
 const changedBound = target.bind(null);
 
@@ -125,10 +201,24 @@ oneDefinition("a method of a literal", literal.kept, "kept", () => literal.kept(
 oneDefinition("a method of a literal", literal.changed, "another", () => literal.changed());
 oneDefinition("a generator method", literal.keptItems, "keptItems", () => literal.keptItems().next());
 oneDefinition("a generator method", literal.changedItems, "another", () => literal.changedItems().next());
-oneDefinition("a getter", Object.getOwnPropertyDescriptor(literal, "keptTotal").get, "get keptTotal", () => literal.keptTotal);
-oneDefinition("a getter", Object.getOwnPropertyDescriptor(literal, "changedTotal").get, "another", () => literal.changedTotal);
-oneDefinition("a setter", Object.getOwnPropertyDescriptor(literal, "keptLimit").set, "set keptLimit", () => { literal.keptLimit = 1; });
-oneDefinition("a setter", Object.getOwnPropertyDescriptor(literal, "changedLimit").set, "another", () => { literal.changedLimit = 1; });
+oneDefinition(
+  "a getter",
+  Object.getOwnPropertyDescriptor(literal, "keptTotal").get,
+  "get keptTotal",
+  () => literal.keptTotal,
+);
+oneDefinition(
+  "a getter",
+  Object.getOwnPropertyDescriptor(literal, "changedTotal").get,
+  "another",
+  () => literal.changedTotal,
+);
+oneDefinition("a setter", Object.getOwnPropertyDescriptor(literal, "keptLimit").set, "set keptLimit", () => {
+  literal.keptLimit = 1;
+});
+oneDefinition("a setter", Object.getOwnPropertyDescriptor(literal, "changedLimit").set, "another", () => {
+  literal.changedLimit = 1;
+});
 oneDefinition("a method of a class", Members.prototype.kept, "kept", () => new Members().kept());
 oneDefinition("a method of a class", Members.prototype.changed, "another", () => new Members().changed());
 oneDefinition("a static method", Members.keptStatic, "keptStatic", () => Members.keptStatic());
@@ -152,12 +242,23 @@ let lastMade;
 const kinds = {
   "a function that is only called": () => function called() {},
   "a function that is constructed": () => {
-    function Built() { this.made = true; }
+    function Built() {
+      this.made = true;
+    }
     new Built();
     return Built;
   },
-  "a function that reads new.target": () => function aware() { return new.target; },
-  "a function with six captures": () => capture((a, b, c, d, e, g) => function summed() { return a + b + c + d + e + g; }),
+  "a function that reads new.target": () =>
+    function aware() {
+      return new.target;
+    },
+  "a function with six captures": () =>
+    capture(
+      (a, b, c, d, e, g) =>
+        function summed() {
+          return a + b + c + d + e + g;
+        },
+    ),
   "a function expression in a variable": () => {
     const inferred = function () {};
     lastMade = inferred;
@@ -188,21 +289,52 @@ const kinds = {
   "an async generator": () => async function* streamed() {},
   "a method of a literal": () => ({ run() {} }).run,
   "a generator method": () => ({ *walk() {} }).walk,
-  "a method of a class": () => (class { area() {} }).prototype.area,
-  "a static method": () => (class { static make() {} }).make,
+  "a method of a class": () =>
+    class {
+      area() {}
+    }.prototype.area,
+  "a static method": () =>
+    class {
+      static make() {}
+    }.make,
   "a method with a computed key": () => ({ [computedKey]() {} })[computedKey],
   "a method with a symbol key": () => ({ [tag]() {} })[tag],
-  "a getter": () => Object.getOwnPropertyDescriptor({ get total() { return 0; } }, "total").get,
-  "a getter with six captures": () => capture((a, b, c, d, e, g) => Object.getOwnPropertyDescriptor({ get sum() { return a + b + c + d + e + g; } }, "sum").get),
+  "a getter": () =>
+    Object.getOwnPropertyDescriptor(
+      {
+        get total() {
+          return 0;
+        },
+      },
+      "total",
+    ).get,
+  "a getter with six captures": () =>
+    capture(
+      (a, b, c, d, e, g) =>
+        Object.getOwnPropertyDescriptor(
+          {
+            get sum() {
+              return a + b + c + d + e + g;
+            },
+          },
+          "sum",
+        ).get,
+    ),
   "a setter": () => Object.getOwnPropertyDescriptor({ set limit(value) {} }, "limit").set,
-  "an arrow function in a class field": () => new (class { handler = () => {}; })().handler,
+  "an arrow function in a class field": () =>
+    new (class {
+      handler = () => {};
+    })().handler,
   "a class": () => class Circle {},
   "a class in a variable": () => {
     const Square = class {};
     lastMade = Square;
     return Square;
   },
-  "a class with a static field called name": () => class Labeled { static name = "given"; },
+  "a class with a static field called name": () =>
+    class Labeled {
+      static name = "given";
+    },
   "a bound function": () => function aimed() {}.bind(null),
 };
 
@@ -261,7 +393,8 @@ const questions = {
   "bind": f => show(f.bind(null).name),
   "another name": f => `${define(f, { value: "another" })}, ${everything(f)}`,
   "another name, then bind": f => `${define(f, { value: "another" })}, ${show(f.bind(null).name)}`,
-  "writable, then a store": f => `${define(f, { writable: true })}, ${Reflect.set(f, "name", "stored")}, ${everything(f)}`,
+  "writable, then a store": f =>
+    `${define(f, { writable: true })}, ${Reflect.set(f, "name", "stored")}, ${everything(f)}`,
   "not configurable, then the same definition": (f, own) =>
     `${define(f, { configurable: false })}, ${define(f, { value: own, enumerable: false, configurable: true })}, ${define(f, { value: own })}, ${everything(f)}`,
   "freeze, then the same definition": (f, own) =>
@@ -272,10 +405,15 @@ const ways = {
   "Reflect.defineProperty": (f, descriptor) => Reflect.defineProperty(f, "name", descriptor),
   "Object.defineProperties": (f, descriptor) => Object.defineProperties(f, { name: descriptor }) === f,
   "a key put together at run time": (f, descriptor) => Reflect.defineProperty(f, ["na", "me"].join(""), descriptor),
-  "a descriptor that inherits its members": (f, descriptor) => Reflect.defineProperty(f, "name", Object.create(descriptor)),
+  "a descriptor that inherits its members": (f, descriptor) =>
+    Reflect.defineProperty(f, "name", Object.create(descriptor)),
   "a proxy without traps": (f, descriptor) => Reflect.defineProperty(new Proxy(f, {}), "name", descriptor),
   "a proxy that passes it on": (f, descriptor) =>
-    Reflect.defineProperty(new Proxy(f, { defineProperty: (inner, key, passed) => Reflect.defineProperty(inner, key, passed) }), "name", descriptor),
+    Reflect.defineProperty(
+      new Proxy(f, { defineProperty: (inner, key, passed) => Reflect.defineProperty(inner, key, passed) }),
+      "name",
+      descriptor,
+    ),
 };
 
 for (const [kind, create] of Object.entries(kinds)) {
@@ -298,7 +436,9 @@ for (const [kind, create] of Object.entries(kinds)) {
   }
   for (const [way, apply] of Object.entries(ways)) {
     const f = create();
-    console.log(`${kind}, through ${way}: ${apply(f, { value: own, enumerable: false, configurable: true })}, ${everything(f)}`);
+    console.log(
+      `${kind}, through ${way}: ${apply(f, { value: own, enumerable: false, configurable: true })}, ${everything(f)}`,
+    );
   }
   const [first, second, third] = [create(), create(), create()];
   setName(first, own);
@@ -306,7 +446,9 @@ for (const [kind, create] of Object.entries(kinds)) {
   console.log(`${kind}, three function objects: ${[first, second, third].map(f => show(f.name)).join()}`);
 }
 
-function Repeated() { this.made = true; }
+function Repeated() {
+  this.made = true;
+}
 for (let i = 0; i < 10000; i++) setName(Repeated, "Repeated");
 console.log(`the same definition 10000 times: ${everything(Repeated)}, makes ${show(new Repeated().constructor.name)}`);
 

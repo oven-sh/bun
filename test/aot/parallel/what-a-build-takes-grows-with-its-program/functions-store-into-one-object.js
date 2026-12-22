@@ -7,6 +7,7 @@
 const size = Number(process.env.SIZE ?? 4);
 let text = `import fs from "node:fs";\nconst state = { root: process.argv[9] ?? "nothing" };\n`;
 for (let i = 0; i < size; i++) text += `function store${i}(state) { state.v${i} = ${i}; return state.root; }\n`;
-for (let i = 0; i < size; i++) text += `if (process.argv.length > ${i + 9}) console.log(fs.readFileSync(store${i}(state) + "/y").length);\n`;
+for (let i = 0; i < size; i++)
+  text += `if (process.argv.length > ${i + 9}) console.log(fs.readFileSync(store${i}(state) + "/y").length);\n`;
 text += `console.log(state.root);\n`;
 console.log(text);

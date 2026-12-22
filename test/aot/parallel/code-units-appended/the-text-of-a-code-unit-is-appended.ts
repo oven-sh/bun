@@ -24,5 +24,34 @@ function check(text: string): string {
 }
 const bytes = new Uint8Array(700);
 for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 37 + 11) & 255;
-const odd = [65, 45, 255, 256, 65535, 65536, 65601, -1, -65471, 1.9, -1.9, NaN, Infinity, -Infinity, 4294967361, 2147483713, -2147483583, 1e21, 0, -0, 0xd83d, 0xde00];
-console.log(check(decode(bytes)), check(decode(new Uint8Array(0))), check(ofNumbers(odd)), JSON.stringify(ofNumbers(odd).slice(0, 12)), check(wide(300)));
+const odd = [
+  65,
+  45,
+  255,
+  256,
+  65535,
+  65536,
+  65601,
+  -1,
+  -65471,
+  1.9,
+  -1.9,
+  NaN,
+  Infinity,
+  -Infinity,
+  4294967361,
+  2147483713,
+  -2147483583,
+  1e21,
+  0,
+  -0,
+  0xd83d,
+  0xde00,
+];
+console.log(
+  check(decode(bytes)),
+  check(decode(new Uint8Array(0))),
+  check(ofNumbers(odd)),
+  JSON.stringify(ofNumbers(odd).slice(0, 12)),
+  check(wide(300)),
+);

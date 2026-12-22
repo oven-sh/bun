@@ -98,7 +98,13 @@ for (const [label, place] of Object.entries(places)) {
   for (const when of ["ahead of the birth", "in the handler", "behind one header"]) {
     if (label === "on the response" && when === "ahead of the birth") continue;
     for (const hasSetter of [true, false]) {
-      console.log(label, when, hasSetter ? "with a setter" : "without a setter", ":", await run(place, when, hasSetter));
+      console.log(
+        label,
+        when,
+        hasSetter ? "with a setter" : "without a setter",
+        ":",
+        await run(place, when, hasSetter),
+      );
     }
   }
 }

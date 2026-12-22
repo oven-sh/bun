@@ -22,6 +22,7 @@ function partitionOf(list) {
 }
 console.log(partition(), bytes.join(), bytes.toString());
 console.log(partition(), bytes.join(), bytes.toString());
-for (const list of [buffer, words, bytes, new Uint8Array(0), Buffer.alloc(2)]) console.log(partitionOf(list), list.join(), list.toString());
+for (const list of [buffer, words, bytes, new Uint8Array(0), Buffer.alloc(2)])
+  console.log(partitionOf(list), list.join(), list.toString());
 Object.defineProperty(bytes, "length", { value: 2 });
 console.log(partition(), Array.from(bytes).join());

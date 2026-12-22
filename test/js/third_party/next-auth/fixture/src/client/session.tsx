@@ -1,16 +1,11 @@
-"use client"
-import { useSession } from "next-auth/react"
-import { useEffect } from "react"
+"use client";
+import { useSession } from "next-auth/react";
+import { useEffect } from "react";
 
 export function SessionState() {
+  const { data: session, status } = useSession();
 
-  const { data: session, status } = useSession()
+  useEffect(() => {});
 
-  useEffect( ()=> {
-    
-
-  });
-
-  return  <div>status: {status}</div>
-
+  return <div>status: {status}</div>;
 }

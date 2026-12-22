@@ -14,6 +14,14 @@ function* made() {
   using ofMatches = "a1".matchAll(/[0-9]/g);
   using ofGenerator = made();
   using ofHelper = [5].values().map(count => count + 1);
-  console.log(ofMap.next().value, ofSet.next().value, ofText.next().value, ofBytes.next().value, ofMatches.next().value[0], ofGenerator.next().value, ofHelper.next().value);
+  console.log(
+    ofMap.next().value,
+    ofSet.next().value,
+    ofText.next().value,
+    ofBytes.next().value,
+    ofMatches.next().value[0],
+    ofGenerator.next().value,
+    ofHelper.next().value,
+  );
 }
 console.log("after");

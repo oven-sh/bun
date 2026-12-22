@@ -13,7 +13,13 @@ const server = http.createServer((req, res) => {
 });
 server.listen(0, "127.0.0.1", () => {
   const client = net.connect(server.address().port, "127.0.0.1");
-  client.on("data", () => setTimeout(() => { console.log(said.join(" | ")); client.destroy(); server.close(); }, 20));
+  client.on("data", () =>
+    setTimeout(() => {
+      console.log(said.join(" | "));
+      client.destroy();
+      server.close();
+    }, 20),
+  );
   client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
 });
 /* Output:

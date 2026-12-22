@@ -6,7 +6,9 @@ function look() {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return total;
 }
-var init_inner = __esm(() => { seen = typeof look(); });
+var init_inner = __esm(() => {
+  seen = typeof look();
+});
 init_inner();
 console.log(seen);
 total = process.argv.length + 40;

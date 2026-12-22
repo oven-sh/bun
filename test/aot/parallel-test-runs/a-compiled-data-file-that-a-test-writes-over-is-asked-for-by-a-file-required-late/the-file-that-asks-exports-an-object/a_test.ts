@@ -5,5 +5,9 @@ test("t", () => {
   const names = JSON.parse(readFileSync(import.meta.dir + "/names.txt", "utf8"));
   writeFileSync(process.cwd() + names[0], '{"value":"written by the test"}\n');
   const asks = require("./asks.cjs");
-  try { console.log("SAID", asks.read()); } catch (error) { console.log("SAID", (error as Error).name); }
+  try {
+    console.log("SAID", asks.read());
+  } catch (error) {
+    console.log("SAID", (error as Error).name);
+  }
 });

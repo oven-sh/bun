@@ -1,6 +1,15 @@
-function read() { try { return late.rate; } catch (error) { return error.name; } }
+function read() {
+  try {
+    return late.rate;
+  } catch (error) {
+    return error.name;
+  }
+}
 let seen = "not run";
-async function later() { await null; seen = read(); }
+async function later() {
+  await null;
+  seen = read();
+}
 later();
 await null;
 await null;

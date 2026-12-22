@@ -23,5 +23,6 @@ function held(a, b) {
   return bits[2].toString(16) + "/" + (a.x === b.x ? "" : bits[3].toString(16));
 }
 const made = [new Vector(1, 2), new Vector(3, 4), new Vector(undefined, 1), new Vector(2)];
-for (let turn = 0; turn < 3; turn++) console.log(difference(made[0], made[1]), quotient(made[0], made[1]), held(made[0], made[1]), String(numbers));
+for (let turn = 0; turn < 3; turn++)
+  console.log(difference(made[0], made[1]), quotient(made[0], made[1]), held(made[0], made[1]), String(numbers));
 console.log(difference(made[2], made[0]), quotient(made[2], made[3]), String(numbers));

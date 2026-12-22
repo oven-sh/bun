@@ -17,7 +17,9 @@ class Both extends Length {
   }
 }
 function compare(a, b) {
-  const x = new Length(a, "m"), y = new Length(b, "km"), z = new Both(a, "!");
+  const x = new Length(a, "m"),
+    y = new Length(b, "km"),
+    z = new Both(a, "!");
   return [x < y, x + y, `${x}${y}`, y - x, [y, x].sort().join(), +z, z + "", `${z}`, z * 2, x == a].join();
 }
 console.log(compare(1, 2));

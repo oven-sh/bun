@@ -9,6 +9,9 @@ const size = Number(process.env.SIZE ?? 2),
 const out = ["let sum = 0;"];
 for (let copy = 0; copy < copies; copy++)
   for (let at = 0; at < size; at++)
-    out.push(`class C${copy}x${at} { constructor(given) { this.a = given; this.b = given + ${at}; } both() { return this.a + this.b; } }`, `sum += new C${copy}x${at}(${copy}).both();`);
+    out.push(
+      `class C${copy}x${at} { constructor(given) { this.a = given; this.b = given + ${at}; } both() { return this.a + this.b; } }`,
+      `sum += new C${copy}x${at}(${copy}).both();`,
+    );
 out.push("console.log(sum);");
 console.log(out.join("\n"));

@@ -5,7 +5,9 @@ function written(ms: number) {
 }
 test("toJSON calls the toISOString that it finds", () => {
   const real = Date.prototype.toISOString;
-  Date.prototype.toISOString = function () { return "replaced"; };
+  Date.prototype.toISOString = function () {
+    return "replaced";
+  };
   let seen: string | null = "";
   try {
     for (let i = 0; i < 300; i++) seen = written(i);

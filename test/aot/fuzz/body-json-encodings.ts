@@ -48,9 +48,55 @@ function inPieces(bytes: Uint8Array<ArrayBuffer>, size: number): ReadableStream 
 }
 `;
 
-const number = (random: Random) => random.pick(["0", "-0", "1", "-1", "7", "2147483647", "2147483648", "-2147483648", "-2147483649", "4294967296", "9007199254740993", "1e21", "1e-7", "1.5", "0.1", "1E400", "-1e400", "123456789012345678901234567890", "1.0", "10e-1"]);
-const letters = ["a", "z", "Z", " ", "é", "ÿ", "ß", "€", "中", "\u{1f600}", "\u{10ffff}", "\\n", "\\\\", '\\"', "\\u0000", "\\u00e9", "\\ud83d\\ude00", "\\ud83d", "\\ude00", "\\u2028", "\\/", "\u007f"];
-const text = (random: Random) => '"' + Array.from({ length: random.pick([0, 1, 1, 2, 3, 8, 40]) }, () => random.pick(letters)).join("") + '"';
+const number = (random: Random) =>
+  random.pick([
+    "0",
+    "-0",
+    "1",
+    "-1",
+    "7",
+    "2147483647",
+    "2147483648",
+    "-2147483648",
+    "-2147483649",
+    "4294967296",
+    "9007199254740993",
+    "1e21",
+    "1e-7",
+    "1.5",
+    "0.1",
+    "1E400",
+    "-1e400",
+    "123456789012345678901234567890",
+    "1.0",
+    "10e-1",
+  ]);
+const letters = [
+  "a",
+  "z",
+  "Z",
+  " ",
+  "é",
+  "ÿ",
+  "ß",
+  "€",
+  "中",
+  "\u{1f600}",
+  "\u{10ffff}",
+  "\\n",
+  "\\\\",
+  '\\"',
+  "\\u0000",
+  "\\u00e9",
+  "\\ud83d\\ude00",
+  "\\ud83d",
+  "\\ude00",
+  "\\u2028",
+  "\\/",
+  "\u007f",
+];
+const text = (random: Random) =>
+  '"' + Array.from({ length: random.pick([0, 1, 1, 2, 3, 8, 40]) }, () => random.pick(letters)).join("") + '"';
 const space = (random: Random) => random.pick(["", "", "", " ", "\n", "\t", "\r\n", "  "]);
 
 function anything(random: Random, depth: number): string {
@@ -60,21 +106,62 @@ function anything(random: Random, depth: number): string {
   if (kind === 2) return random.pick(["null", "true", "false"]);
   if (kind === 3) return "[]";
   if (kind === 4) return "{}";
-  if (kind === 5) return "[" + Array.from({ length: random.between(1, 4) }, () => anything(random, depth + 1)).join("," + space(random)) + "]";
-  return "{" + Array.from({ length: random.between(1, 4) }, () => `${random.pick(['"id"', '"name"', '"x"', '"0"', '"1"', '"__proto__"', '"constructor"', '"length"', '""', text(random)])}:${space(random)}${anything(random, depth + 1)}`).join(",") + "}";
+  if (kind === 5)
+    return (
+      "[" +
+      Array.from({ length: random.between(1, 4) }, () => anything(random, depth + 1)).join("," + space(random)) +
+      "]"
+    );
+  return (
+    "{" +
+    Array.from(
+      { length: random.between(1, 4) },
+      () =>
+        `${random.pick(['"id"', '"name"', '"x"', '"0"', '"1"', '"__proto__"', '"constructor"', '"length"', '""', text(random)])}:${space(random)}${anything(random, depth + 1)}`,
+    ).join(",") +
+    "}"
+  );
 }
 
 function order(random: Random): string {
-  let members = [`"id":${number(random)}`, `"name":${text(random)}`, `"tags":[${Array.from({ length: random.below(4) }, () => text(random)).join(",")}]`, `"inner":{"x":${number(random)},"y":${number(random)}}`];
+  let members = [
+    `"id":${number(random)}`,
+    `"name":${text(random)}`,
+    `"tags":[${Array.from({ length: random.below(4) }, () => text(random)).join(",")}]`,
+    `"inner":{"x":${number(random)},"y":${number(random)}}`,
+  ];
   if (random.chance(0.4)) members.push(`"note":${text(random)}`);
-  const change = random.pick(["as declared", "as declared", "as declared", "another order", "one is missing", "one of another kind", "one twice", "one more", "inner in another order", "__proto__"]);
+  const change = random.pick([
+    "as declared",
+    "as declared",
+    "as declared",
+    "another order",
+    "one is missing",
+    "one of another kind",
+    "one twice",
+    "one more",
+    "inner in another order",
+    "__proto__",
+  ]);
   if (change === "another order") members = random.shuffled(members);
   if (change === "one is missing") members.splice(random.below(members.length), 1);
-  if (change === "one of another kind") members[random.below(members.length)] = `${random.pick(['"id"', '"name"', '"tags"', '"inner"'])}:${anything(random, 1)}`;
+  if (change === "one of another kind")
+    members[random.below(members.length)] =
+      `${random.pick(['"id"', '"name"', '"tags"', '"inner"'])}:${anything(random, 1)}`;
   if (change === "one twice") members.splice(random.below(members.length + 1), 0, random.pick(members));
-  if (change === "one more") members.splice(random.below(members.length + 1), 0, `${random.pick(['"extra"', '"0"', '"é"', '"constructor"', '"toString"'])}:${anything(random, 1)}`);
+  if (change === "one more")
+    members.splice(
+      random.below(members.length + 1),
+      0,
+      `${random.pick(['"extra"', '"0"', '"é"', '"constructor"', '"toString"'])}:${anything(random, 1)}`,
+    );
   if (change === "inner in another order") members[3] = `"inner":{"y":${number(random)},"x":${number(random)}}`;
-  if (change === "__proto__") members.splice(random.below(members.length + 1), 0, `"__proto__":${random.pick(["null", "{}", '{"id":5}', "[]", "1"])}`);
+  if (change === "__proto__")
+    members.splice(
+      random.below(members.length + 1),
+      0,
+      `"__proto__":${random.pick(["null", "{}", '{"id":5}', "[]", "1"])}`,
+    );
   return space(random) + "{" + members.join("," + space(random)) + "}" + space(random);
 }
 
@@ -82,11 +169,43 @@ function written(random: Random): string {
   const whole = random.weighted<() => string>([
     [6, () => order(random)],
     [2, () => `[${number(random)},${text(random)}]`],
-    [2, () => random.pick([`{"kind":"a","a":${number(random)}}`, `{"kind":"b","b":${text(random)}}`, `{"kind":"c"}`, `{"kind":"a","b":${text(random)}}`])],
+    [
+      2,
+      () =>
+        random.pick([
+          `{"kind":"a","a":${number(random)}}`,
+          `{"kind":"b","b":${text(random)}}`,
+          `{"kind":"c"}`,
+          `{"kind":"a","b":${text(random)}}`,
+        ]),
+    ],
     [3, () => anything(random, 0)],
     [1, () => "[".repeat(100) + number(random) + "]".repeat(100)],
     [1, () => '{"inner":'.repeat(60) + "null" + "}".repeat(60)],
-    [1, () => random.pick(["", " ", "nul", "undefined", "NaN", "'a'", "{,}", "[1,]", '{"id":1,}', '{"id"}', "01", "1.", "+1", '"\t"', "{}{}", "[1] 2", '"\\x41"', '"\\ud83d'])],
+    [
+      1,
+      () =>
+        random.pick([
+          "",
+          " ",
+          "nul",
+          "undefined",
+          "NaN",
+          "'a'",
+          "{,}",
+          "[1,]",
+          '{"id":1,}',
+          '{"id"}',
+          "01",
+          "1.",
+          "+1",
+          '"\t"',
+          "{}{}",
+          "[1] 2",
+          '"\\x41"',
+          '"\\ud83d',
+        ]),
+    ],
   ])();
   if (random.chance(0.06)) return whole.slice(0, random.below(whole.length + 1));
   return whole;
@@ -97,20 +216,43 @@ function bytesOf(random: Random): string {
   const json = written(random);
   const encoded = [...new TextEncoder().encode(json)];
   const mark = [0xef, 0xbb, 0xbf];
-  const damage = random.pick(["none", "none", "none", "none", "none", "a mark in front", "a mark in front", "two marks", "a mark inside", "a mark at the end", "a byte that is no UTF-8", "a letter cut in two", "an overlong form", "a half of a pair as three bytes", "a mark of UTF-16"]);
+  const damage = random.pick([
+    "none",
+    "none",
+    "none",
+    "none",
+    "none",
+    "a mark in front",
+    "a mark in front",
+    "two marks",
+    "a mark inside",
+    "a mark at the end",
+    "a byte that is no UTF-8",
+    "a letter cut in two",
+    "an overlong form",
+    "a half of a pair as three bytes",
+    "a mark of UTF-16",
+  ]);
   const somewhere = () => random.below(encoded.length + 1);
   if (damage === "a mark in front") encoded.unshift(...mark);
   if (damage === "two marks") encoded.unshift(...mark, ...mark);
   if (damage === "a mark inside") encoded.splice(somewhere(), 0, ...mark);
   if (damage === "a mark at the end") encoded.push(...mark);
-  if (damage === "a byte that is no UTF-8") encoded.splice(somewhere(), 0, random.pick([0x80, 0xbf, 0xc0, 0xf8, 0xff, 0xfe]));
+  if (damage === "a byte that is no UTF-8")
+    encoded.splice(somewhere(), 0, random.pick([0x80, 0xbf, 0xc0, 0xf8, 0xff, 0xfe]));
   if (damage === "a letter cut in two") {
     const lead = encoded.findIndex(byte => byte >= 0xc2);
     if (lead >= 0) encoded.splice(lead + 1, 1);
   }
   if (damage === "an overlong form") encoded.splice(somewhere(), 0, 0xc0, 0xaf);
   if (damage === "a half of a pair as three bytes") encoded.splice(somewhere(), 0, 0xed, 0xa0, 0x80);
-  if (damage === "a mark of UTF-16") encoded.unshift(...random.pick([[0xff, 0xfe], [0xfe, 0xff]]));
+  if (damage === "a mark of UTF-16")
+    encoded.unshift(
+      ...random.pick([
+        [0xff, 0xfe],
+        [0xfe, 0xff],
+      ]),
+    );
   return `new Uint8Array([${encoded.join(",")}])`;
 }
 
@@ -123,7 +265,10 @@ const holders: readonly (readonly [string, (random: Random) => string])[] = [
   ["response of a buffer", () => `new Response(bytes.buffer.slice(0) as ArrayBuffer)`],
   ["response of a view", () => `new Response(new DataView(bytes.buffer))`],
   ["response of a stream", random => `new Response(inPieces(bytes, ${random.between(1, 7)}))`],
-  ["request of a stream", random => `new Request("http://localhost/", { method: "POST", body: inPieces(bytes, ${random.between(1, 7)}) })`],
+  [
+    "request of a stream",
+    random => `new Request("http://localhost/", { method: "POST", body: inPieces(bytes, ${random.between(1, 7)}) })`,
+  ],
   ["response of a text", () => `new Response(new TextDecoder().decode(bytes))`],
   ["a clone", () => `new Response(bytes).clone()`],
 ];
@@ -151,16 +296,27 @@ export function generate(random: Random): string {
     const chosen = random.sample(readers, random.between(2, 5));
     const make = holder(random);
     lines.push(`async function case${index}(bytes: Uint8Array<ArrayBuffer>, label: string) {`);
-    for (const [readerName, reader] of chosen) lines.push(`  say(label, ${JSON.stringify(`${holderName} ${readerName}`)}, await attempt(async () => {\n    const holder = ${make};\n${holderName.startsWith("blob") ? "    // @ts-ignore: not every set of types knows the json() of a Blob\n" : ""}    return ${reader};\n  }));`);
+    for (const [readerName, reader] of chosen)
+      lines.push(
+        `  say(label, ${JSON.stringify(`${holderName} ${readerName}`)}, await attempt(async () => {\n    const holder = ${make};\n${holderName.startsWith("blob") ? "    // @ts-ignore: not every set of types knows the json() of a Blob\n" : ""}    return ${reader};\n  }));`,
+      );
     lines.push(`}`);
     if (random.chance(0.3)) {
       // One function sees forty bodies of one form, and one unusual one among them.
       const usual = bytesOf(random);
       const odd = bytesOf(random);
       const at = random.below(40);
-      lines.push(`for (let turn = 0; turn < 40; turn++) {\n  const bytes = turn === ${at} ? ${odd} : ${usual};\n  if (turn === ${at} || turn === 0 || turn === 39) await case${index}(bytes, "${index}." + turn);\n  else {\n    quiet = true;\n    await case${index}(bytes, "");\n    quiet = false;\n  }\n}`);
-    } else for (let body = random.between(1, 3); body > 0; body--) lines.push(`await case${index}(${bytesOf(random)}, "${index}.${body}");`);
+      lines.push(
+        `for (let turn = 0; turn < 40; turn++) {\n  const bytes = turn === ${at} ? ${odd} : ${usual};\n  if (turn === ${at} || turn === 0 || turn === 39) await case${index}(bytes, "${index}." + turn);\n  else {\n    quiet = true;\n    await case${index}(bytes, "");\n    quiet = false;\n  }\n}`,
+      );
+    } else
+      for (let body = random.between(1, 3); body > 0; body--)
+        lines.push(`await case${index}(${bytesOf(random)}, "${index}.${body}");`);
   }
-  lines.splice(2, 0, `let quiet = false;\nfunction say(...words: string[]) {\n  if (!quiet) console.log(words.join(" "));\n}\n`);
+  lines.splice(
+    2,
+    0,
+    `let quiet = false;\nfunction say(...words: string[]) {\n  if (!quiet) console.log(words.join(" "));\n}\n`,
+  );
   return lines.join("\n") + "\n";
 }

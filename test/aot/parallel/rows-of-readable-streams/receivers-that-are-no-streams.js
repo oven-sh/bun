@@ -19,10 +19,16 @@ async function ask(holder, name, ...operands) {
   lines.push(`${name}: ${outcome}`);
 }
 const ofStream = ReadableStream.prototype;
-for (const name of ["cancel", "getReader", "pipeThrough", "pipeTo", "tee", "values", "text", "json", "bytes", "blob"]) await ask(ofStream, name);
+for (const name of ["cancel", "getReader", "pipeThrough", "pipeTo", "tee", "values", "text", "json", "bytes", "blob"])
+  await ask(ofStream, name);
 const ofReader = ReadableStreamDefaultReader.prototype;
 for (const name of ["cancel", "read", "readMany", "releaseLock"]) await ask(ofReader, name);
 const ofIterator = Object.getPrototypeOf(known().values());
 for (const name of ["next", "return"]) await ask(ofIterator, name);
 console.log(lines.join("\n"));
-console.log(ofStream[Symbol.asyncIterator] === ofStream.values, Reflect.ownKeys(ofIterator).join(), Object.getPrototypeOf(ofIterator) === Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))));
+console.log(
+  ofStream[Symbol.asyncIterator] === ofStream.values,
+  Reflect.ownKeys(ofIterator).join(),
+  Object.getPrototypeOf(ofIterator) ===
+    Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))),
+);

@@ -1,2 +1,6 @@
 let n = 0;
-module.exports = { count: function () { return ++n % 5; } };
+module.exports = {
+  count: function () {
+    return ++n % 5;
+  },
+};

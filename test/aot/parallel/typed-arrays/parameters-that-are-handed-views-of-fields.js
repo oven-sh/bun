@@ -50,7 +50,15 @@ console.log(list.map(String).join(), list.length, 0 in list);
 move([1, "2", null, undefined, {}], 0, panel.sums, 0, 5);
 move("98765", 1, panel.dots, 0, 6);
 console.log(panel.sums.slice(0, 6).join(), panel.dots.slice(0, 6).join());
-console.log(count("3140", 3), count([0.5, "7", [9]], 1), count({ length: 3, 1: 5 }, 2), count(new Set([1]), 0), widest([]), widest("12"), widest(new Float32Array([NaN, 1])));
+console.log(
+  count("3140", 3),
+  count([0.5, "7", [9]], 1),
+  count({ length: 3, 1: 5 }, 2),
+  count(new Set([1]), 0),
+  widest([]),
+  widest("12"),
+  widest(new Float32Array([NaN, 1])),
+);
 for (const values of [null, undefined]) {
   try {
     count(values, 1);

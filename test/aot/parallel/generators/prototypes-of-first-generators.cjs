@@ -29,7 +29,12 @@ for (let round = 0; round < 40; round++) {
   const second = make();
   kept.push(first);
   if (round % 4 === 0) {
-    say(round, Object.getPrototypeOf(first) === make.prototype, Object.getPrototypeOf(second) === make.prototype, first instanceof make);
+    say(
+      round,
+      Object.getPrototypeOf(first) === make.prototype,
+      Object.getPrototypeOf(second) === make.prototype,
+      first instanceof make,
+    );
   } else if (round % 4 === 1) {
     make.prototype.extra = round;
     say(round, first.extra, second.extra, make().extra, "extra" in kept[0], Object.keys(make.prototype).join());
@@ -40,14 +45,25 @@ for (let round = 0; round < 40; round++) {
     say(round, before === make.prototype, third.replaced, first.replaced, typeof third.next, typeof first.next);
   } else {
     const parent = Object.getPrototypeOf(Object.getPrototypeOf(first));
-    say(round, parent === Object.getPrototypeOf(make.prototype), Object.getOwnPropertyNames(make).join(), JSON.stringify(Object.getOwnPropertyDescriptor(make, "prototype")));
+    say(
+      round,
+      parent === Object.getPrototypeOf(make.prototype),
+      Object.getOwnPropertyNames(make).join(),
+      JSON.stringify(Object.getOwnPropertyDescriptor(make, "prototype")),
+    );
   }
   say([...first].join(), second.next().value);
 }
 for (let round = 0; round < 8; round++) {
   const make = makeAsyncGenerator(round);
   const first = make();
-  say(round, Object.getPrototypeOf(first) === make.prototype, first instanceof make, make() instanceof make, Object.getPrototypeOf(make.prototype) === Object.getPrototypeOf(Object.getPrototypeOf(first)));
+  say(
+    round,
+    Object.getPrototypeOf(first) === make.prototype,
+    first instanceof make,
+    make() instanceof make,
+    Object.getPrototypeOf(make.prototype) === Object.getPrototypeOf(Object.getPrototypeOf(first)),
+  );
   if (round % 2) {
     make.prototype = null;
     say(Object.getPrototypeOf(make()) === Object.getPrototypeOf(Object.getPrototypeOf(first)));
@@ -63,7 +79,13 @@ for (let round = 0; round < 6; round++) {
   if (round % 2) make.tag = round;
   else Object.defineProperty(make, "name", { value: "renamed" + round });
   const first = make();
-  say(make.name, make.tag, first instanceof make, Object.getPrototypeOf(first) === make.prototype, Object.getOwnPropertyNames(make).sort().join());
+  say(
+    make.name,
+    make.tag,
+    first instanceof make,
+    Object.getPrototypeOf(first) === make.prototype,
+    Object.getOwnPropertyNames(make).sort().join(),
+  );
 }
 const frozen = makeGenerator(3);
 const before = frozen();
@@ -81,15 +103,17 @@ const await_ = function (thisValue, parameters, generator) {
         reject(error);
       }
     };
-    const step = result => (result.done ? resolve(result.value) : Promise.resolve(result.value).then(fulfilled, reject));
+    const step = result =>
+      result.done ? resolve(result.value) : Promise.resolve(result.value).then(fulfilled, reject);
     step((generator = generator.apply(thisValue, parameters || [])).next());
   });
 };
-const work = value => await_(undefined, undefined, function* () {
-  const first = yield value;
-  const second = yield Promise.resolve(first + 1);
-  return first + second;
-});
+const work = value =>
+  await_(undefined, undefined, function* () {
+    const first = yield value;
+    const second = yield Promise.resolve(first + 1);
+    return first + second;
+  });
 (async () => {
   let sum = 0;
   for (let i = 0; i < 200; i++) sum += await work(i);

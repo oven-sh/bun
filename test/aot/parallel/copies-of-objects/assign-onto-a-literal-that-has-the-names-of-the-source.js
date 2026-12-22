@@ -16,12 +16,23 @@ for (let n = 0; n < 300; n++) last = use(make(n), -1);
 console.log(last);
 console.log(use(make(undefined), -1));
 console.log(use(Object.freeze(make(7)), -1));
-const gone = make(8); delete gone.b;
+const gone = make(8);
+delete gone.b;
 console.log(use(gone, -1));
-const again = make(9); delete again.b; again.b = 10;
+const again = make(9);
+delete again.b;
+again.b = 10;
 console.log(use(again, -1));
-const hidden = make(11); Object.defineProperty(hidden, "b", { enumerable: false });
+const hidden = make(11);
+Object.defineProperty(hidden, "b", { enumerable: false });
 console.log(use(hidden, -1));
-const got = make(12); Object.defineProperty(got, "b", { get() { log += "g"; return 13; }, enumerable: true });
+const got = make(12);
+Object.defineProperty(got, "b", {
+  get() {
+    log += "g";
+    return 13;
+  },
+  enumerable: true,
+});
 console.log(use(got, -1), log);
 console.log(use(null, -1), use("", -1));

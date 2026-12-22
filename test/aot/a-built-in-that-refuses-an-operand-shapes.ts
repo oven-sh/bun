@@ -19,7 +19,9 @@ const watchers = [
 ];
 
 const methodsThatTakeFunction =
-  "every some map filter forEach find findIndex findLast findLastIndex flatMap reduce reduceRight sort toSorted".split(" ");
+  "every some map filter forEach find findIndex findLast findLastIndex flatMap reduce reduceRight sort toSorted".split(
+    " ",
+  );
 
 const ends = [
   "catch { end = 'threw'; }",

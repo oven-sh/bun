@@ -81,7 +81,13 @@ const heavy = 1_600_000;
 export const kinds: readonly Kind[] = [
   ["literals", "{ a: number; b: number }", "{ a: i, b: i * 2 + 1 }", "x.a === i && x.b === i * 2 + 1", light],
   ["instances", "Point", "new Point(i, 1)", "x.sum === i + 1", light],
-  ["nested-objects", "{ inner: { i: number }; list: number[] }", "{ inner: { i }, list: [i] }", "x.inner.i === i && x.list[0] === i && x.list.length === 1", heavy],
+  [
+    "nested-objects",
+    "{ inner: { i: number }; list: number[] }",
+    "{ inner: { i }, list: [i] }",
+    "x.inner.i === i && x.list[0] === i && x.list.length === 1",
+    heavy,
+  ],
   ["closures", "() => number", "() => i", "x() === i", light],
   ["texts", "string", `"n" + i`, `x === "n" + i`, light],
   ["small-arrays", "number[]", "[i, i + 1, i + 2]", "x.length === 3 && x[0] === i && x[2] === i + 2", light],
@@ -98,10 +104,22 @@ export const kinds: readonly Kind[] = [
   ["regular-expressions", "RegExp", "/a+/g", "x.lastIndex === 0 && x.global", heavy],
   ["errors", "Failure", "new Failure(i)", "x.code === i", heavy],
   ["proxies", "{ i: number }", "new Proxy({ i }, {})", "x.i === i", heavy],
-  ["typed-arrays", "Uint32Array", "new Uint32Array([i, i + 1])", "x[0] === i && x[1] === i + 1 && x.length === 2", heavy],
+  [
+    "typed-arrays",
+    "Uint32Array",
+    "new Uint32Array([i, i + 1])",
+    "x[0] === i && x[1] === i + 1 && x.length === 2",
+    heavy,
+  ],
   ["buffers", "ArrayBuffer", "new ArrayBuffer(8)", "x.byteLength === 8", heavy],
   ["weak-references", "WeakRef<Point>", "new WeakRef(anchor)", "x.deref() === anchor", heavy],
-  ["arguments", "IArguments", "(function (..._all: number[]) { return arguments; })(i, i)", "x.length === 2 && x[1] === i", heavy],
+  [
+    "arguments",
+    "IArguments",
+    "(function (..._all: number[]) { return arguments; })(i, i)",
+    "x.length === 2 && x[1] === i",
+    heavy,
+  ],
   ["wrapped-numbers", "Number", "new Number(i)", "x.valueOf() === i", light],
   ["private-fields", "Hidden", "new Hidden(i)", "x.value === i", heavy],
   ["subclasses", "Deeper", "new Deeper(i)", "x.sum + x.z === 2 * i + 1", light],
@@ -114,47 +132,209 @@ export const kinds: readonly Kind[] = [
 ];
 
 // What a built-in allocates on its own, `size` objects at a time.
-type Whole = readonly [name: string, type: string, beside: (id: number, size: number) => string, make: (id: number) => string, holds: string, most: number];
+type Whole = readonly [
+  name: string,
+  type: string,
+  beside: (id: number, size: number) => string,
+  make: (id: number) => string,
+  holds: string,
+  most: number,
+];
 const wholes: readonly Whole[] = [
-  ["json-parse", "{ a: number; b: number[] }", (id, size) => `const text${id} = "[" + '{"a":1,"b":[2]},'.repeat(${size - 1}) + '{"a":1,"b":[2]}]';`, id => `JSON.parse(text${id})`, "x.a === 1 && x.b[0] === 2", heavy],
-  ["structured-clone", "{ a: number; b: number[] }", (id, size) => `const sample${id} = Array.from({ length: ${size} }, () => ({ a: 1, b: [2] }));`, id => `structuredClone(sample${id})`, "x.a === 1 && x.b[0] === 2", heavy],
-  ["object-entries", "[string, number]", (id, size) => `const wide${id}: Record<string, number> = {};\nfor (let i = 0; i < ${size}; i++) wide${id}["k" + i] = 7;`, id => `Object.entries(wide${id})`, "x.length === 2 && x[1] === 7", heavy],
-  ["split", "string", (id, size) => `const text${id} = "ab,".repeat(${size - 1}) + "ab";`, id => `text${id}.split(",")`, `x === "ab"`, light],
-  ["match-all", "RegExpExecArray", (id, size) => `const text${id} = "12 ".repeat(${size});`, id => `[...text${id}.matchAll(/\\d+/g)]`, `x[0] === "12"`, heavy],
-  ["a-spread-of-each", "{ a: number; b: number }", (id, size) => `const sample${id} = Array.from({ length: ${size} }, () => ({ a: 1, b: 2 }));`, id => `sample${id}.map(each => ({ ...each }))`, "x.a === 1 && x.b === 2", light],
-  ["array-from-a-map", "[number, number]", (id, size) => `const table${id} = new Map<number, number>();\nfor (let i = 0; i < ${size}; i++) table${id}.set(i, 7);`, id => `Array.from(table${id})`, "x.length === 2 && x[1] === 7", heavy],
-  ["texts-of-numbers", "string", (id, size) => `const numbers${id} = Array.from({ length: ${size} }, (_, at) => at + 1000000);`, id => `numbers${id}.map(String)`, "x.length === 7", light],
+  [
+    "json-parse",
+    "{ a: number; b: number[] }",
+    (id, size) => `const text${id} = "[" + '{"a":1,"b":[2]},'.repeat(${size - 1}) + '{"a":1,"b":[2]}]';`,
+    id => `JSON.parse(text${id})`,
+    "x.a === 1 && x.b[0] === 2",
+    heavy,
+  ],
+  [
+    "structured-clone",
+    "{ a: number; b: number[] }",
+    (id, size) => `const sample${id} = Array.from({ length: ${size} }, () => ({ a: 1, b: [2] }));`,
+    id => `structuredClone(sample${id})`,
+    "x.a === 1 && x.b[0] === 2",
+    heavy,
+  ],
+  [
+    "object-entries",
+    "[string, number]",
+    (id, size) =>
+      `const wide${id}: Record<string, number> = {};\nfor (let i = 0; i < ${size}; i++) wide${id}["k" + i] = 7;`,
+    id => `Object.entries(wide${id})`,
+    "x.length === 2 && x[1] === 7",
+    heavy,
+  ],
+  [
+    "split",
+    "string",
+    (id, size) => `const text${id} = "ab,".repeat(${size - 1}) + "ab";`,
+    id => `text${id}.split(",")`,
+    `x === "ab"`,
+    light,
+  ],
+  [
+    "match-all",
+    "RegExpExecArray",
+    (id, size) => `const text${id} = "12 ".repeat(${size});`,
+    id => `[...text${id}.matchAll(/\\d+/g)]`,
+    `x[0] === "12"`,
+    heavy,
+  ],
+  [
+    "a-spread-of-each",
+    "{ a: number; b: number }",
+    (id, size) => `const sample${id} = Array.from({ length: ${size} }, () => ({ a: 1, b: 2 }));`,
+    id => `sample${id}.map(each => ({ ...each }))`,
+    "x.a === 1 && x.b === 2",
+    light,
+  ],
+  [
+    "array-from-a-map",
+    "[number, number]",
+    (id, size) =>
+      `const table${id} = new Map<number, number>();\nfor (let i = 0; i < ${size}; i++) table${id}.set(i, 7);`,
+    id => `Array.from(table${id})`,
+    "x.length === 2 && x[1] === 7",
+    heavy,
+  ],
+  [
+    "texts-of-numbers",
+    "string",
+    (id, size) => `const numbers${id} = Array.from({ length: ${size} }, (_, at) => at + 1000000);`,
+    id => `numbers${id}.map(String)`,
+    "x.length === 7",
+    light,
+  ],
 ];
 
 // Each allocates `size` objects, pushes them on `items` and counts them in `made`. `MAKE` is a placeholder for the
 // expression, which reads `i`.
-type Road = readonly [name: string, fill: (id: number, size: number) => string, beside?: (id: number, size: number) => string, most?: number];
+type Road = readonly [
+  name: string,
+  fill: (id: number, size: number) => string,
+  beside?: (id: number, size: number) => string,
+  most?: number,
+];
 const one = (id: number) => `made${id}++`;
 const roads: readonly Road[] = [
-  ["a-loop", (id, size) => `for (let at = 0; at < ${size}; at++) {\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n    }`],
-  ["a-function", (id, size) => `for (let at = 0; at < ${size}; at++) {\n      items.push(make${id}(made${id}));\n      ${one(id)};\n    }`, id => `function make${id}(i: number): TYPE {\n  return MAKE;\n}`],
-  ["functions-that-call-themselves", (id, size) => `build${id}(items, ${Math.round(Math.log2(size))});`, id => `function build${id}(items: Array<TYPE>, depth: number): void {\n  if (depth === 0) {\n    const i = made${id};\n    items.push(MAKE);\n    ${one(id)};\n    return;\n  }\n  build${id}(items, depth - 1);\n  build${id}(items, depth - 1);\n}`],
-  ["map", id => `const from = made${id};\n    part.items = base${id}.map((_, at) => {\n      const i = from + at;\n      return MAKE;\n    });\n    made${id} += part.items.length;`, (id, size) => `const base${id}: number[] = new Array(${size}).fill(0);`],
-  ["array-from", (id, size) => `const from = made${id};\n    part.items = Array.from({ length: ${size} }, (_, at) => {\n      const i = from + at;\n      return MAKE;\n    });\n    made${id} += part.items.length;`],
-  ["for-each", id => `base${id}.forEach(() => {\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n    });`, (id, size) => `const base${id}: number[] = new Array(${size}).fill(0);`],
-  ["a-constructor", (id, size) => `for (let at = 0; at < ${size}; at++) {\n      items.push(new Maker${id}(made${id}).result);\n      ${one(id)};\n    }`, id => `class Maker${id} {\n  result: TYPE;\n  constructor(i: number) {\n    this.result = MAKE;\n  }\n}`],
-  ["a-field-initializer", (id, size) => `for (let at = 0; at < ${size}; at++) {\n      items.push(new Field${id}().result);\n      ${one(id)};\n    }`, id => `class Field${id} {\n  result: TYPE = ((i: number): TYPE => MAKE)(made${id});\n}`],
-  ["a-getter", (id, size) => `for (let at = 0; at < ${size}; at++) {\n      items.push(getter${id}.next);\n      ${one(id)};\n    }`, id => `const getter${id} = {\n  get next(): TYPE {\n    const i = made${id};\n    return MAKE;\n  },\n};`],
-  ["a-generator", (id, size) => `for (const each of makes${id}(made${id}, ${size})) {\n      items.push(each);\n      ${one(id)};\n    }`, id => `function* makes${id}(from: number, count: number): Generator<TYPE, void, unknown> {\n  for (let at = 0; at < count; at++) {\n    const i = from + at;\n    yield MAKE;\n  }\n}`],
-  ["a-spread", (id, size) => `part.items = [...makes${id}(made${id}, ${size})];\n    made${id} += part.items.length;`, id => `function* makes${id}(from: number, count: number): Generator<TYPE, void, unknown> {\n  for (let at = 0; at < count; at++) {\n    const i = from + at;\n    yield MAKE;\n  }\n}`],
-  ["a-comparer", (id, size) => `for (let at = 0; at < ${size}; at++)\n      [2, 1].sort((a, b) => {\n        const i = made${id};\n        items.push(MAKE);\n        ${one(id)};\n        return a - b;\n      });`, undefined, 2],
-  ["a-replacer", id => `letters${id}.replace(/a/g, () => {\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n      return "";\n    });`, (id, size) => `const letters${id} = "a".repeat(${size});`],
-  ["a-reviver", id => `JSON.parse(zeros${id}, (key, value) => {\n      if (key === "") return value;\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n      return value;\n    });`, (id, size) => `const zeros${id} = "[" + "0,".repeat(${size - 1}) + "0]";`],
-  ["to-string", (id, size) => `for (let at = 0; at < ${size}; at++) void ("" + text${id});`, id => `let into${id}: Array<TYPE> = [];\nconst text${id} = {\n  toString(): string {\n    const i = made${id};\n    into${id}.push(MAKE);\n    ${one(id)};\n    return "";\n  },\n};`],
-  ["a-proxy", (id, size) => `for (let at = 0; at < ${size}; at++) {\n      items.push(proxy${id}[made${id}]);\n      ${one(id)};\n    }`, id => `const proxy${id}: Record<number, TYPE> = new Proxy({}, {\n  get: (_target, key) => {\n    const i = Number(key as string);\n    return MAKE;\n  },\n});`, 2],
-  ["text-at-run-time", (id, size) => `text${id}(items, ${size});`, id => `function make${id}(): TYPE {\n  const i = made${id};\n  return MAKE;\n}\nfunction count${id}(): void {\n  ${one(id)};\n}\nconst text${id}: (items: Array<TYPE>, count: number) => void = new Function("make", "counted", "return function (items, count) { for (let at = 0; at < count; at++) { items.push(make()); counted(); } }")(make${id}, count${id});`],
+  [
+    "a-loop",
+    (id, size) =>
+      `for (let at = 0; at < ${size}; at++) {\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n    }`,
+  ],
+  [
+    "a-function",
+    (id, size) =>
+      `for (let at = 0; at < ${size}; at++) {\n      items.push(make${id}(made${id}));\n      ${one(id)};\n    }`,
+    id => `function make${id}(i: number): TYPE {\n  return MAKE;\n}`,
+  ],
+  [
+    "functions-that-call-themselves",
+    (id, size) => `build${id}(items, ${Math.round(Math.log2(size))});`,
+    id =>
+      `function build${id}(items: Array<TYPE>, depth: number): void {\n  if (depth === 0) {\n    const i = made${id};\n    items.push(MAKE);\n    ${one(id)};\n    return;\n  }\n  build${id}(items, depth - 1);\n  build${id}(items, depth - 1);\n}`,
+  ],
+  [
+    "map",
+    id =>
+      `const from = made${id};\n    part.items = base${id}.map((_, at) => {\n      const i = from + at;\n      return MAKE;\n    });\n    made${id} += part.items.length;`,
+    (id, size) => `const base${id}: number[] = new Array(${size}).fill(0);`,
+  ],
+  [
+    "array-from",
+    (id, size) =>
+      `const from = made${id};\n    part.items = Array.from({ length: ${size} }, (_, at) => {\n      const i = from + at;\n      return MAKE;\n    });\n    made${id} += part.items.length;`,
+  ],
+  [
+    "for-each",
+    id => `base${id}.forEach(() => {\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n    });`,
+    (id, size) => `const base${id}: number[] = new Array(${size}).fill(0);`,
+  ],
+  [
+    "a-constructor",
+    (id, size) =>
+      `for (let at = 0; at < ${size}; at++) {\n      items.push(new Maker${id}(made${id}).result);\n      ${one(id)};\n    }`,
+    id => `class Maker${id} {\n  result: TYPE;\n  constructor(i: number) {\n    this.result = MAKE;\n  }\n}`,
+  ],
+  [
+    "a-field-initializer",
+    (id, size) =>
+      `for (let at = 0; at < ${size}; at++) {\n      items.push(new Field${id}().result);\n      ${one(id)};\n    }`,
+    id => `class Field${id} {\n  result: TYPE = ((i: number): TYPE => MAKE)(made${id});\n}`,
+  ],
+  [
+    "a-getter",
+    (id, size) =>
+      `for (let at = 0; at < ${size}; at++) {\n      items.push(getter${id}.next);\n      ${one(id)};\n    }`,
+    id => `const getter${id} = {\n  get next(): TYPE {\n    const i = made${id};\n    return MAKE;\n  },\n};`,
+  ],
+  [
+    "a-generator",
+    (id, size) =>
+      `for (const each of makes${id}(made${id}, ${size})) {\n      items.push(each);\n      ${one(id)};\n    }`,
+    id =>
+      `function* makes${id}(from: number, count: number): Generator<TYPE, void, unknown> {\n  for (let at = 0; at < count; at++) {\n    const i = from + at;\n    yield MAKE;\n  }\n}`,
+  ],
+  [
+    "a-spread",
+    (id, size) => `part.items = [...makes${id}(made${id}, ${size})];\n    made${id} += part.items.length;`,
+    id =>
+      `function* makes${id}(from: number, count: number): Generator<TYPE, void, unknown> {\n  for (let at = 0; at < count; at++) {\n    const i = from + at;\n    yield MAKE;\n  }\n}`,
+  ],
+  [
+    "a-comparer",
+    (id, size) =>
+      `for (let at = 0; at < ${size}; at++)\n      [2, 1].sort((a, b) => {\n        const i = made${id};\n        items.push(MAKE);\n        ${one(id)};\n        return a - b;\n      });`,
+    undefined,
+    2,
+  ],
+  [
+    "a-replacer",
+    id =>
+      `letters${id}.replace(/a/g, () => {\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n      return "";\n    });`,
+    (id, size) => `const letters${id} = "a".repeat(${size});`,
+  ],
+  [
+    "a-reviver",
+    id =>
+      `JSON.parse(zeros${id}, (key, value) => {\n      if (key === "") return value;\n      const i = made${id};\n      items.push(MAKE);\n      ${one(id)};\n      return value;\n    });`,
+    (id, size) => `const zeros${id} = "[" + "0,".repeat(${size - 1}) + "0]";`,
+  ],
+  [
+    "to-string",
+    (id, size) => `for (let at = 0; at < ${size}; at++) void ("" + text${id});`,
+    id =>
+      `let into${id}: Array<TYPE> = [];\nconst text${id} = {\n  toString(): string {\n    const i = made${id};\n    into${id}.push(MAKE);\n    ${one(id)};\n    return "";\n  },\n};`,
+  ],
+  [
+    "a-proxy",
+    (id, size) =>
+      `for (let at = 0; at < ${size}; at++) {\n      items.push(proxy${id}[made${id}]);\n      ${one(id)};\n    }`,
+    id =>
+      `const proxy${id}: Record<number, TYPE> = new Proxy({}, {\n  get: (_target, key) => {\n    const i = Number(key as string);\n    return MAKE;\n  },\n});`,
+    2,
+  ],
+  [
+    "text-at-run-time",
+    (id, size) => `text${id}(items, ${size});`,
+    id =>
+      `function make${id}(): TYPE {\n  const i = made${id};\n  return MAKE;\n}\nfunction count${id}(): void {\n  ${one(id)};\n}\nconst text${id}: (items: Array<TYPE>, count: number) => void = new Function("make", "counted", "return function (items, count) { for (let at = 0; at < count; at++) { items.push(make()); counted(); } }")(make${id}, count${id});`,
+  ],
 ];
 
 export function generate(random: Random): string {
   const pick = <T>(items: readonly T[]) => random.pick(items);
   const text: string[] = [prelude, beside];
   // These catch a RangeError internally and return it.
-  const used = [...random.sample(callbacks, random.between(1, 3)), ...random.sample(probes.filter(([name]) => name !== "errors-of-every-kind"), random.between(1, 3))];
+  const used = [
+    ...random.sample(callbacks, random.between(1, 3)),
+    ...random.sample(
+      probes.filter(([name]) => name !== "errors-of-every-kind"),
+      random.between(1, 3),
+    ),
+  ];
   used.forEach(([, body], at) => text.push(`function probe${at}(): unknown {\n  ${body}\n}`));
   text.push(`const expected = [${used.map((_, at) => `probe${at}()`).join(", ")}];`);
   const names: string[] = [];
@@ -171,7 +351,10 @@ export function generate(random: Random): string {
     const [maybeAsync, maybeAwait, result] = isAsync ? ["async ", "await ", "Promise<void>"] : ["", "", "void"];
     const written = (template: string) => template.replaceAll("MAKE", kind[2]).replaceAll("TYPE", type);
     const levels = pick([1, 2, 5, 20, 200]);
-    const mine = random.sample(used.map((_, at) => at), random.between(1, 3));
+    const mine = random.sample(
+      used.map((_, at) => at),
+      random.between(1, 3),
+    );
     const variables = pick([0, 0, 2, 6]);
     const [givenName, given] = pick<readonly [string, string]>([
       ["nothing", ""],
@@ -184,16 +367,25 @@ export function generate(random: Random): string {
       ["everything-at-the-first-level", `parts${id}.length = 0;`],
     ]);
     const down = `${maybeAwait}up${id}(level - 1)`;
-    const stillThere = Array.from({ length: variables }, (_, at) => `\n    if (${[`v${at} !== level + ${at}.5`, `v${at}.length < 2`, `v${at}[0] !== level`, `v${at}.level !== level`][at % 4]}) wrong.add("${id} a variable");`).join("");
+    const stillThere = Array.from(
+      { length: variables },
+      (_, at) =>
+        `\n    if (${[`v${at} !== level + ${at}.5`, `v${at}.length < 2`, `v${at}[0] !== level`, `v${at}.level !== level`][at % 4]}) wrong.add("${id} a variable");`,
+    ).join("");
     const after = `give${id}(level);\n    work${id}(level);${stillThere}`;
     const [caughtName, caught] = pick<readonly [string, string]>([
       ["thrown-on", `try {\n    ${down};\n  } catch (error) {\n    ${after}\n    throw error;\n  }`],
       ["thrown-on", `try {\n    ${down};\n  } catch (error) {\n    ${after}\n    throw error;\n  }`],
       ["in-a-finally", `try {\n    ${down};\n  } finally {\n    ${after}\n  }`],
       ["thrown-anew", `try {\n    ${down};\n  } catch {\n    ${after}\n    anew();\n  }`],
-      ["filled-again", `try {\n    ${down};\n  } catch (error) {\n    ${after}\n    if (again${id}++ >= 3) throw error;\n    ${down};\n  }`],
+      [
+        "filled-again",
+        `try {\n    ${down};\n  } catch (error) {\n    ${after}\n    if (again${id}++ >= 3) throw error;\n    ${down};\n  }`,
+      ],
     ]);
-    names.push(`${kindName}--${whole ? "by-a-built-in" : road[0]}${isAsync ? "--" + waiting : ""}--${caughtName}--${levels}-levels--${givenName}--${size}-a-part--${mine.map(at => used[at][0]).join("+")}`);
+    names.push(
+      `${kindName}--${whole ? "by-a-built-in" : road[0]}${isAsync ? "--" + waiting : ""}--${caughtName}--${levels}-levels--${givenName}--${size}-a-part--${mine.map(at => used[at][0]).join("+")}`,
+    );
     text.push(`// ${id}: ${names[names.length - 1]}`);
     text.push(`type Part${id} = { first: number; items: Array<${type}>; open: () => void; isCutShort: boolean };
 let parts${id}: Part${id}[] = [];
@@ -213,12 +405,15 @@ function seal${id}(): void {
     if (whole) text.push(whole[2](id, size));
     else if (road[2]) text.push(written(road[2](id, size)));
     const opens = !whole && kind[0] === "functions-that-wait";
-    const fillsOnePart = whole ? `part.items = ${whole[3](id)};\n    made${id} += part.items.length;` : written(road[1](id, size));
+    const fillsOnePart = whole
+      ? `part.items = ${whole[3](id)};\n    made${id} += part.items.length;`
+      : written(road[1](id, size));
     const onePart = `const items: Array<${type}> = [];
     ${opens ? `const { promise, resolve } = Promise.withResolvers<void>();\n    gate = promise;\n    ` : ""}const part: Part${id} = { first: made${id}, items, open: ${opens ? "resolve" : "nothing"}, isCutShort: false };
     parts${id}.push(part);${!whole && road[0] === "to-string" ? `\n    into${id} = items;` : ""}
     ${fillsOnePart}`;
-    if (waiting === "a-handler-of-a-promise" || waiting === "a-timer") text.push(`function part${id}(): void {\n    ${onePart}\n}`);
+    if (waiting === "a-handler-of-a-promise" || waiting === "a-timer")
+      text.push(`function part${id}(): void {\n    ${onePart}\n}`);
     text.push(`${maybeAsync}function fill${id}(): ${result} {
   seal${id}();
   for (;;) {

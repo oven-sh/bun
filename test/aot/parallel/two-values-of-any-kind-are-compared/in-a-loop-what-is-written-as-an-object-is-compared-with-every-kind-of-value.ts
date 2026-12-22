@@ -2,34 +2,33 @@
 // Text that the build has not seen hands over every pair out of 35 values of every kind, on both sides: what is written arrives, and so do numbers in both forms, NaN, texts that are flat,
 // joined and equal in content, big integers equal in content, symbols, functions, a Proxy. Each answer is held against the same question asked in the unseen text.
 function countOnLeft(wanted: object | null | undefined, next: () => unknown, times: number): number {
-    let found = 0;
-    for (let i = 0; i < times; i++)
-        if (wanted === next())
-            found++;
-    return found;
+  let found = 0;
+  for (let i = 0; i < times; i++) if (wanted === next()) found++;
+  return found;
 }
 function countOnRight(next: () => unknown, wanted: object | null | undefined, times: number): number {
-    let found = 0;
-    for (let i = 0; i < times; i++)
-        if (next() !== wanted)
-            found--;
-        else
-            found++;
-    return found;
+  let found = 0;
+  for (let i = 0; i < times; i++)
+    if (next() !== wanted) found--;
+    else found++;
+  return found;
 }
 function lastAnswer(wanted: object | null | undefined, next: () => unknown, times: number): boolean {
-    let answer = false;
-    for (let i = 0; i < times; i++)
-        answer = wanted === next();
-    return answer;
+  let answer = false;
+  for (let i = 0; i < times; i++) answer = wanted === next();
+  return answer;
 }
 function indexOf(list: unknown[], wanted: object): number {
-    for (let i = 0; i < list.length; i++)
-        if (list[i] === wanted)
-            return i;
-    return -1;
+  for (let i = 0; i < list.length; i++) if (list[i] === wanted) return i;
+  return -1;
 }
-console.log(new Function("countOnLeft", "countOnRight", "lastAnswer", "indexOf", `
+console.log(
+  new Function(
+    "countOnLeft",
+    "countOnRight",
+    "lastAnswer",
+    "indexOf",
+    `
     const joined = (a, b) => a + b;
     const half = Number("0.5");
     const shared = { };
@@ -49,4 +48,6 @@ console.log(new Function("countOnLeft", "countOnRight", "lastAnswer", "indexOf",
         lines.push(line + " " + indexOf(values, a));
     }
     return lines.join("\\n");
-`)(countOnLeft, countOnRight, lastAnswer, indexOf));
+`,
+  )(countOnLeft, countOnRight, lastAnswer, indexOf),
+);

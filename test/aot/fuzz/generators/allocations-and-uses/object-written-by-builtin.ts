@@ -5,26 +5,71 @@ type Victim = { make: string; before?: string; fields?: Record<string, Kind>; el
 
 const victims: Record<string, Victim> = {
   literal: { make: `{ la: { qb: 3 }, lb: 4 }`, fields: { la: "object", lb: "number" } },
-  literalWithALength: { make: `{ la: { qb: 3 }, lb: 4, length: 0 }`, fields: { la: "object", lb: "number", length: "number" } },
-  literalWithALongLength: { make: `{ la: { qb: 3 }, lb: 4, length: 3 }`, fields: { la: "object", lb: "number", length: "number" } },
-  literalWhoseLengthIsAText: { make: `{ la: { qb: 3 }, lb: 4, length: "text" }`, fields: { la: "object", lb: "number", length: "text" } },
-  literalWhoseLengthIsAFraction: { make: `{ la: { qb: 3 }, lb: 4, length: 1.5 }`, fields: { la: "object", lb: "number", length: "number" } },
-  literalWithElements: { make: `{ 0: 10, 1: 11, la: { qb: 3 }, lb: 4, length: 2 }`, fields: { la: "object", lb: "number", length: "number" } },
-  literalWithASetterOfLength: { make: `{ la: { qb: 3 }, lb: 4, set length(value: unknown) { said.push("length is given " + String(value)); }, get length(): unknown { return 1; } }`, fields: { la: "object", lb: "number" } },
-  literalWithASetterOfAnElement: { make: `{ la: { qb: 3 }, lb: 4, set 0(value: unknown) { said.push("0 is given " + String(value)); } }`, fields: { la: "object", lb: "number" } },
+  literalWithALength: {
+    make: `{ la: { qb: 3 }, lb: 4, length: 0 }`,
+    fields: { la: "object", lb: "number", length: "number" },
+  },
+  literalWithALongLength: {
+    make: `{ la: { qb: 3 }, lb: 4, length: 3 }`,
+    fields: { la: "object", lb: "number", length: "number" },
+  },
+  literalWhoseLengthIsAText: {
+    make: `{ la: { qb: 3 }, lb: 4, length: "text" }`,
+    fields: { la: "object", lb: "number", length: "text" },
+  },
+  literalWhoseLengthIsAFraction: {
+    make: `{ la: { qb: 3 }, lb: 4, length: 1.5 }`,
+    fields: { la: "object", lb: "number", length: "number" },
+  },
+  literalWithElements: {
+    make: `{ 0: 10, 1: 11, la: { qb: 3 }, lb: 4, length: 2 }`,
+    fields: { la: "object", lb: "number", length: "number" },
+  },
+  literalWithASetterOfLength: {
+    make: `{ la: { qb: 3 }, lb: 4, set length(value: unknown) { said.push("length is given " + String(value)); }, get length(): unknown { return 1; } }`,
+    fields: { la: "object", lb: "number" },
+  },
+  literalWithASetterOfAnElement: {
+    make: `{ la: { qb: 3 }, lb: 4, set 0(value: unknown) { said.push("0 is given " + String(value)); } }`,
+    fields: { la: "object", lb: "number" },
+  },
   literalBelowSetters: {
     make: `Object.setPrototypeOf({ la: { qb: 3 }, lb: 4 }, { set length(value: unknown) { said.push("length is given " + String(value)); }, set 0(value: unknown) { said.push("0 is given " + String(value)); } }) as { la: { qb: number }; lb: number }`,
     fields: { la: "object", lb: "number" },
   },
-  literalBelowNothing: { make: `Object.assign(Object.create(null) as { la: { qb: number }; lb: number }, { la: { qb: 3 }, lb: 4 })`, fields: { la: "object", lb: "number" } },
+  literalBelowNothing: {
+    make: `Object.assign(Object.create(null) as { la: { qb: number }; lb: number }, { la: { qb: 3 }, lb: 4 })`,
+    fields: { la: "object", lb: "number" },
+  },
   frozenLiteral: { make: `Object.freeze({ la: { qb: 3 }, lb: 4 })`, fields: { la: "object", lb: "number" } },
-  sealedLiteral: { make: `Object.seal({ la: { qb: 3 }, lb: 4, length: 0 })`, fields: { la: "object", lb: "number", length: "number" } },
-  literalThatTakesNoMore: { make: `Object.preventExtensions({ la: { qb: 3 }, lb: 4 })`, fields: { la: "object", lb: "number" } },
-  literalWithAFieldThatIsOnlyRead: { make: `Object.defineProperty({ la: { qb: 3 }, lb: 4 }, "lb", { writable: false })`, fields: { la: "object", lb: "number" } },
+  sealedLiteral: {
+    make: `Object.seal({ la: { qb: 3 }, lb: 4, length: 0 })`,
+    fields: { la: "object", lb: "number", length: "number" },
+  },
+  literalThatTakesNoMore: {
+    make: `Object.preventExtensions({ la: { qb: 3 }, lb: 4 })`,
+    fields: { la: "object", lb: "number" },
+  },
+  literalWithAFieldThatIsOnlyRead: {
+    make: `Object.defineProperty({ la: { qb: 3 }, lb: 4 }, "lb", { writable: false })`,
+    fields: { la: "object", lb: "number" },
+  },
   instance: { before: `class A { la = { qb: 3 }; lb = 4; }`, make: `new A()`, fields: { la: "object", lb: "number" } },
-  instanceWithALength: { before: `class A { la = { qb: 3 }; lb = 4; length = 0; }`, make: `new A()`, fields: { la: "object", lb: "number", length: "number" } },
-  instanceWithASetterOfLength: { before: `class A { la = { qb: 3 }; lb = 4; set length(value: unknown) { said.push("length is given " + String(value)); } }`, make: `new A()`, fields: { la: "object", lb: "number" } },
-  instanceOfAnHeir: { before: `class Above { la = { qb: 3 }; length = 0; }\nclass A extends Above { lb = 4; }`, make: `new A()`, fields: { la: "object", lb: "number", length: "number" } },
+  instanceWithALength: {
+    before: `class A { la = { qb: 3 }; lb = 4; length = 0; }`,
+    make: `new A()`,
+    fields: { la: "object", lb: "number", length: "number" },
+  },
+  instanceWithASetterOfLength: {
+    before: `class A { la = { qb: 3 }; lb = 4; set length(value: unknown) { said.push("length is given " + String(value)); } }`,
+    make: `new A()`,
+    fields: { la: "object", lb: "number" },
+  },
+  instanceOfAnHeir: {
+    before: `class Above { la = { qb: 3 }; length = 0; }\nclass A extends Above { lb = 4; }`,
+    make: `new A()`,
+    fields: { la: "object", lb: "number", length: "number" },
+  },
   wholeNumbers: { make: `[1, 2, 3, 4]`, elements: "number" },
   fractions: { make: `[1.5, 2.5, 3.5]`, elements: "number" },
   objects: { make: `[{ qb: 5 }, { qb: 6 }, { qb: 7 }]`, elements: "object" },
@@ -32,15 +77,27 @@ const victims: Record<string, Victim> = {
   emptyList: { make: `[] as number[]`, elements: "number" },
   listWithAHole: { make: `[1, , 3] as number[]`, elements: "number" },
   frozenList: { make: `Object.freeze([1, 2, 3]) as number[]`, elements: "number" },
-  listWithAName: { make: `Object.assign([1, 2, 3], { la: { qb: 3 }, lb: 4 })`, fields: { la: "object", lb: "number" }, elements: "number" },
+  listWithAName: {
+    make: `Object.assign([1, 2, 3], { la: { qb: 3 }, lb: 4 })`,
+    fields: { la: "object", lb: "number" },
+    elements: "number",
+  },
   bytes: { make: `new Uint8Array([1, 2, 3, 4])`, elements: "number" },
-  aFunction: { make: `Object.assign(function () {}, { la: { qb: 3 }, lb: 4 })`, fields: { la: "object", lb: "number" } },
-  aMap: { make: `Object.assign(new Map<string, number>(), { la: { qb: 3 }, lb: 4 })`, fields: { la: "object", lb: "number" } },
+  aFunction: {
+    make: `Object.assign(function () {}, { la: { qb: 3 }, lb: 4 })`,
+    fields: { la: "object", lb: "number" },
+  },
+  aMap: {
+    make: `Object.assign(new Map<string, number>(), { la: { qb: 3 }, lb: 4 })`,
+    fields: { la: "object", lb: "number" },
+  },
 };
 
 const answering = `function () { return victim; }`;
-const bySpecies = (source: string, call: string) => `const source: any = ${source}; source.constructor = { [Symbol.species]: ${answering} }; return source.${call};`;
-const asReceiver = (method: string, ...given: string[]) => `return (Array.prototype.${method} as Function).call(${["victim", ...given].join(", ")});`;
+const bySpecies = (source: string, call: string) =>
+  `const source: any = ${source}; source.constructor = { [Symbol.species]: ${answering} }; return source.${call};`;
+const asReceiver = (method: string, ...given: string[]) =>
+  `return (Array.prototype.${method} as Function).call(${["victim", ...given].join(", ")});`;
 
 /** The body of a function that passes `victim` to the built-in. */
 const roads: Record<string, string> = {
@@ -84,7 +141,11 @@ const roads: Record<string, string> = {
   lastIndexOfAMatch: `return (RegExp.prototype as any)[Symbol.match].call(Object.assign(victim, { exec: () => null, flags: "g" }), "text");`,
 };
 
-const read: Record<Kind, (place: string) => string> = { number: place => `${place} + 1`, object: place => `${place}.qb`, text: place => `${place}.length` };
+const read: Record<Kind, (place: string) => string> = {
+  number: place => `${place} + 1`,
+  object: place => `${place}.qb`,
+  text: place => `${place}.length`,
+};
 
 export const oneIn = 3;
 

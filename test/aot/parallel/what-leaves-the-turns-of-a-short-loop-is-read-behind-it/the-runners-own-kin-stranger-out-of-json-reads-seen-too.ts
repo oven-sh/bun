@@ -2,7 +2,10 @@ const unseen = (x: any): any => [x][JSON.parse("0")];
 class Item {
   flags: number = 0;
   kind: number = 0;
-  constructor(flags: number, kind: number) { this.flags = flags; this.kind = kind; }
+  constructor(flags: number, kind: number) {
+    this.flags = flags;
+    this.kind = kind;
+  }
 }
 function firstBad(items: Item[], j: number, limit: number, rounds: number): number {
   let work = 0;

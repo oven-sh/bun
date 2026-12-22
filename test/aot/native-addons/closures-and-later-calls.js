@@ -40,7 +40,10 @@ function counter() {
   say("called at once", [attack.call(undefined, c.bump, 5), c.read()]);
   attack.keep(0, c.bump);
   say("called in a later call", [attack.callKept(0, 7), c.read()]);
-  say("called inside a loop that reads what it captures", c.readAround(round => attack.callKept(0, round)));
+  say(
+    "called inside a loop that reads what it captures",
+    c.readAround(round => attack.callKept(0, round)),
+  );
   say("read back from the addon", [attack.keptValue(0) === c.bump, attack.keptValue(0)(1), c.read()]);
 }
 {
@@ -49,7 +52,11 @@ function counter() {
   say("reached through an object", [attack.call(undefined, attack.read(methods, "run"), 3), c.read()]);
   let made = 0;
   const makes = () => ({ made: ++made });
-  say("a closure that makes objects", [attack.callAndStore(makes, "tag", 1), attack.callAndStore(makes, "tag", 2), made]);
+  say("a closure that makes objects", [
+    attack.callAndStore(makes, "tag", 1),
+    attack.callAndStore(makes, "tag", 2),
+    made,
+  ]);
 }
 {
   class Account {

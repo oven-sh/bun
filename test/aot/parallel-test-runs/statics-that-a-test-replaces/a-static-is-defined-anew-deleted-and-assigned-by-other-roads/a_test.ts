@@ -9,7 +9,13 @@ test("defineProperty", () => {
   Object.defineProperty(Math, "max", { value: () => 55, configurable: true, writable: true });
   roads.tell("a value:", () => app.most(values));
   let reads = 0;
-  Object.defineProperty(Math, "max", { get() { reads++; return () => 66; }, configurable: true });
+  Object.defineProperty(Math, "max", {
+    get() {
+      reads++;
+      return () => 66;
+    },
+    configurable: true,
+  });
   roads.tell("a getter:", () => [app.most(values), reads]);
   Object.defineProperty(Math, "max", before);
   roads.tell("put back:", () => app.most(values));
@@ -23,7 +29,8 @@ test("delete", () => {
   roads.tell("put back:", () => app.least(values));
 });
 test("Reflect.set and Object.assign", () => {
-  const floor = Math.floor, abs = Math.abs;
+  const floor = Math.floor,
+    abs = Math.abs;
   Reflect.set(Math, "floor", () => 3);
   Object.assign(Math, { abs: () => 4 });
   roads.tell("both:", () => [app.floors(values), app.most(values)]);

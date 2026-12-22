@@ -68,7 +68,14 @@ function make(salt: number) {
 }
 
 for (let i = 0; i < 3; i++) {
-  for (const made of [new ParameterProperty(i), new Stored(i), new StoredOver(i), new Private(i), new Mixed(i), new (make(i))(i)]) {
+  for (const made of [
+    new ParameterProperty(i),
+    new Stored(i),
+    new StoredOver(i),
+    new Private(i),
+    new Mixed(i),
+    new (make(i))(i),
+  ]) {
     console.log(JSON.stringify(made), Object.keys(made).join());
   }
   console.log(new Private(i).u);

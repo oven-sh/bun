@@ -8,8 +8,8 @@ vi.mock("./m3.js", async () => {
 const said = [];
 let kept = {};
 const held = {};
-const one = (it) => (typeof it === "function" ? ":" + it() : typeof it === "object" ? "{}" : String(it));
-const seen = (ns) =>
+const one = it => (typeof it === "function" ? ":" + it() : typeof it === "object" ? "{}" : String(it));
+const seen = ns =>
   Object.keys(ns)
     .map(key => key[0] + one(ns[key]))
     .join("");

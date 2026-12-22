@@ -41,7 +41,13 @@ function reorder(row: Row, n: number): Row {
 
 function describe(row: Row): string {
   const proto = Object.getPrototypeOf(row) as { base?: number; who?: () => string } | null;
-  return JSON.stringify(row) + " " + Object.keys(row).join() + " " + (proto?.who ? proto.who.call(row) + proto.base : proto === null ? "null" : "plain");
+  return (
+    JSON.stringify(row) +
+    " " +
+    Object.keys(row).join() +
+    " " +
+    (proto?.who ? proto.who.call(row) + proto.base : proto === null ? "null" : "plain")
+  );
 }
 
 let sum = 0;
@@ -117,4 +123,10 @@ for (let n = 0; n < 300; n++) {
 }
 let total = 0;
 for (const node of nodes) total += typeof node.twice === "function" ? node.twice() : Object.keys(node).length;
-console.log(total, Object.keys(nodes[33]).join(), Object.keys(nodes[34]).join(), nodes[36] instanceof Leaf, nodes[34] instanceof Node2);
+console.log(
+  total,
+  Object.keys(nodes[33]).join(),
+  Object.keys(nodes[34]).join(),
+  nodes[36] instanceof Leaf,
+  nodes[34] instanceof Node2,
+);

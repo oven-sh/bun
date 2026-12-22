@@ -89,7 +89,7 @@ function rakedByTwo(grass, evening, night) {
 function told(grass) {
   let sum = 0;
   let said = "";
-  for (let i = 0; i < grass.length; i++) sum += grass[i] * (i % 5 + 1);
+  for (let i = 0; i < grass.length; i++) sum += grass[i] * ((i % 5) + 1);
   for (let i = 9; i < grass.length; i += WIDTH) said += " " + grass[i].toFixed(3);
   return sum.toFixed(6) + said;
 }

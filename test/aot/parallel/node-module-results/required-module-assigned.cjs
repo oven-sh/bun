@@ -1,6 +1,8 @@
 const path = require("path");
 function total(count) {
-  let length = 0, text = "", other = 0;
+  let length = 0,
+    text = "",
+    other = 0;
   for (let i = 0; i < count; i++) {
     const joined = path.join("a", "b" + i);
     if (typeof joined === "string") {

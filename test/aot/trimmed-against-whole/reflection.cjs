@@ -31,7 +31,9 @@ function walk(root, path, value, depth) {
   }
 }
 
-const modules = [...new Set([...require("node:module").builtinModules, "bun", "bun:ffi", "bun:jsc", "bun:sqlite", "bun:wrap"])].sort();
+const modules = [
+  ...new Set([...require("node:module").builtinModules, "bun", "bun:ffi", "bun:jsc", "bun:sqlite", "bun:wrap"]),
+].sort();
 const loaded = [];
 for (const name of modules) {
   if (/^(bun:test|bun:internal-for-testing|node:test|test|repl|node:repl)$/.test(name)) continue;

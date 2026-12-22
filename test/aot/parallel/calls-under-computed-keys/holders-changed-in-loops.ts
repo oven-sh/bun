@@ -41,7 +41,15 @@ function storedByName() {
   }
   return s + fields.count;
 }
-const swapped = { n: 1, go(x: number) { return x + this.n; }, no(x: number) { return x * 2; } };
+const swapped = {
+  n: 1,
+  go(x: number) {
+    return x + this.n;
+  },
+  no(x: number) {
+    return x * 2;
+  },
+};
 function swappedInEachIteration() {
   let s = 0;
   for (let i = 0; i < xs.length; i++) {
@@ -58,7 +66,8 @@ function getterLaid() {
   let s = 0;
   for (let i = 0; i < xs.length; i++) {
     s += withGetter[key]!(xs[i]!);
-    if (i === 10) Object.defineProperty(withGetter, "go", { configurable: true, get: () => (asked++, (x: number) => x * 3) });
+    if (i === 10)
+      Object.defineProperty(withGetter, "go", { configurable: true, get: () => (asked++, (x: number) => x * 3) });
   }
   return s + asked;
 }
@@ -109,22 +118,34 @@ function keyIsAssigned() {
 }
 class Tool {
   n = 1;
-  go(x: number) { return x + this.n; }
-  no(x: number) { this.n++; return x * 2; }
+  go(x: number) {
+    return x + this.n;
+  }
+  no(x: number) {
+    this.n++;
+    return x * 2;
+  }
 }
 const tool: any = new Tool();
 function prototypeChanged() {
   let s = 0;
   for (let i = 0; i < xs.length; i++) {
     s += tool[names[i & 1]!](xs[i]);
-    if (i === 9) (Tool.prototype as any).go = function (this: Tool, x: number) { return x + 100 * this.n; };
+    if (i === 9)
+      (Tool.prototype as any).go = function (this: Tool, x: number) {
+        return x + 100 * this.n;
+      };
     if (i === 30) tool.no = (x: number) => -x;
   }
   return s;
 }
 class Statics {
-  static go(x: number) { return x + 1; }
-  static no(x: number) { return x * 2; }
+  static go(x: number) {
+    return x + 1;
+  }
+  static no(x: number) {
+    return x * 2;
+  }
 }
 function staticChanged() {
   let s = 0;
@@ -140,7 +161,12 @@ function frozenInTheLoop() {
   for (let i = 0; i < xs.length; i++) {
     s += frozen[key](xs[i]);
     if (i === 5) Object.freeze(frozen);
-    if (i > 5) try { frozen.go = null; } catch { s += 1; }
+    if (i > 5)
+      try {
+        frozen.go = null;
+      } catch {
+        s += 1;
+      }
   }
   return s;
 }
@@ -155,7 +181,13 @@ function shadowed() {
   }
   return s;
 }
-const throwing: Table = { go: x => { if (x === 9) throw new RangeError("nine"); return x; }, no: x => x };
+const throwing: Table = {
+  go: x => {
+    if (x === 9) throw new RangeError("nine");
+    return x;
+  },
+  no: x => x,
+};
 function thrown() {
   let s = 0;
   for (let i = 0; i < xs.length; i++) {
@@ -167,7 +199,24 @@ function thrown() {
   }
   return s;
 }
-for (const [name, run] of Object.entries({ replacedByItself, storedInTheLoop, storedByName, swappedInEachIteration, getterLaid, deletedInTheLoop, keyIsAList, keyIsConverted, keyNamesAnElement, keyIsAssigned, prototypeChanged, staticChanged, frozenInTheLoop, shadowed, thrown })) show(name, run, null);
+for (const [name, run] of Object.entries({
+  replacedByItself,
+  storedInTheLoop,
+  storedByName,
+  swappedInEachIteration,
+  getterLaid,
+  deletedInTheLoop,
+  keyIsAList,
+  keyIsConverted,
+  keyNamesAnElement,
+  keyIsAssigned,
+  prototypeChanged,
+  staticChanged,
+  frozenInTheLoop,
+  shadowed,
+  thrown,
+}))
+  show(name, run, null);
 let total = 0;
 const own: Table = make();
 for (let round = 0; round < 3; round++) {

@@ -16,7 +16,11 @@ async function exchanges(count: number, handler: Handler, body?: string) {
   for (; turn < count; turn++) {
     const isClosed = new Promise<void>(resolve => (closed = resolve));
     try {
-      const answer = await fetch(`http://127.0.0.1:${port}/`, { method: body === undefined ? "GET" : "POST", body, headers: { connection: "close" } });
+      const answer = await fetch(`http://127.0.0.1:${port}/`, {
+        method: body === undefined ? "GET" : "POST",
+        body,
+        headers: { connection: "close" },
+      });
       say(`${turn}: client ${answer.status} ${JSON.stringify(await answer.text())}`);
     } catch (error) {
       say(`${turn}: client fails`);
@@ -27,7 +31,8 @@ async function exchanges(count: number, handler: Handler, body?: string) {
   await new Promise<void>(resolve => server.close(() => resolve()));
   console.log(lines.join("\n"));
 }
-const described = (keys: (string | symbol)[]) => keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
+const described = (keys: (string | symbol)[]) =>
+  keys.map(key => (typeof key === "symbol" ? `@${key.description}` : key)).join(" ");
 function stages(req: http.IncomingMessage, res: http.ServerResponse, look: (stage: string) => void) {
   look("start");
   req.on("end", () => look("end of the request"));
@@ -42,7 +47,9 @@ function stages(req: http.IncomingMessage, res: http.ServerResponse, look: (stag
 await exchanges(3, (req, res, turn) => {
   if (turn === 1) Object.preventExtensions(req);
   try {
-    stages(req, res, stage => say(`${turn} ${stage}: ${Object.isExtensible(req)} ${described(Object.getOwnPropertySymbols(req))}`));
+    stages(req, res, stage =>
+      say(`${turn} ${stage}: ${Object.isExtensible(req)} ${described(Object.getOwnPropertySymbols(req))}`),
+    );
   } catch (error) {
     say(`${turn}: ${(error as Error).name} ${described(Object.getOwnPropertySymbols(req))}`);
     req.socket.destroy();

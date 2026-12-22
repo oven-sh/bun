@@ -31,7 +31,16 @@ const holders = [list(16), new Int32Array(list(16)), list(5), new Int32Array(lis
 for (let round = 0; round < 8; round++) {
   for (const h of holders) {
     const mapped = next(h, round);
-    out.push([total(h, round), where(h, round), mapped.constructor.name, Array.from(mapped).join(), walk(h, round), change(h, round)].join(" "));
+    out.push(
+      [
+        total(h, round),
+        where(h, round),
+        mapped.constructor.name,
+        Array.from(mapped).join(),
+        walk(h, round),
+        change(h, round),
+      ].join(" "),
+    );
     if (round === 5 && Array.isArray(h)) {
       h.length = 3;
       h.push(7);
@@ -47,7 +56,18 @@ const renamed = new Int32Array(list(6));
 renamed.map = f => [f(1), f(2)];
 const moved = new Int32Array(list(6));
 structuredClone(moved.buffer, { transfer: [moved.buffer] });
-const others = [new Own(4), renamed, moved, Object.freeze(list(6)), [1, , 3], [1.5, -0, NaN], new Float64Array([1.5, -0, NaN]), { reduce: () => 1, indexOf: () => 2, lastIndexOf: () => 3, includes: () => true }, "text", null];
+const others = [
+  new Own(4),
+  renamed,
+  moved,
+  Object.freeze(list(6)),
+  [1, , 3],
+  [1.5, -0, NaN],
+  new Float64Array([1.5, -0, NaN]),
+  { reduce: () => 1, indexOf: () => 2, lastIndexOf: () => 3, includes: () => true },
+  "text",
+  null,
+];
 for (const other of others) {
   for (const f of [total, where, next, walk, change]) {
     try {

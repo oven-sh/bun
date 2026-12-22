@@ -1,7 +1,14 @@
-const enum Tint { None = 0, Red = 1, Blue = 2, Gold = 4 }
+const enum Tint {
+  None = 0,
+  Red = 1,
+  Blue = 2,
+  Gold = 4,
+}
 class Crate {
   tint: Tint;
-  constructor(seed: number) { this.tint = (seed & 7) as Tint; }
+  constructor(seed: number) {
+    this.tint = (seed & 7) as Tint;
+  }
 }
 function strip(one: Crate): void {
   let work = 0;
@@ -13,7 +20,7 @@ function tally(turns: number): string {
   let holes = 0;
   for (let i = 0; i < turns; i++) {
     const crate = new Crate(i);
-    const next = (i & 2) ? Tint.Gold : null;
+    const next = i & 2 ? Tint.Gold : null;
     if (i & 1) crate.tint = next as Tint;
     const seen: unknown = crate.tint;
     if (seen === undefined || seen === null) holes++;

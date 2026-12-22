@@ -7,7 +7,14 @@ function read(source) {
   return found;
 }
 const list = JSON.parse("[1]");
-Object.defineProperty(list, "trap", { get() { delete list.flatMap; return 1; }, enumerable: false, configurable: true });
+Object.defineProperty(list, "trap", {
+  get() {
+    delete list.flatMap;
+    return 1;
+  },
+  enumerable: false,
+  configurable: true,
+});
 list.flatMap = 1;
 const found = read(list);
 console.log(typeof found === "function" ? found.call([1, 2], value => [value, value]).join() : `${found}`);

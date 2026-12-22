@@ -27,5 +27,7 @@ row("no such file", () => require(path.join(__dirname, "lib", names[0].slice(0, 
 // A folder beside this one whose path is as long as this one's: what follows the first letters alone would spell a file of `lib`.
 const beside = ["..", "..", path.basename(__dirname).slice(0, -1) + "_", "lib", "first.js"].join("/");
 row("a name that leads out of the folder", () => require(path.join(__dirname, "lib", beside)));
-row("a name that leads out and back in", () => require(path.join(__dirname, "lib", ["..", "lib", "second.js"].join("/"))));
+row("a name that leads out and back in", () =>
+  require(path.join(__dirname, "lib", ["..", "lib", "second.js"].join("/"))),
+);
 import("./module.mjs").then(module => module.rows(names));

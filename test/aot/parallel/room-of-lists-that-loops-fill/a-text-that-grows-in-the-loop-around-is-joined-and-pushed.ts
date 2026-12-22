@@ -1,5 +1,6 @@
 function report(rows: number): string {
-  let text = ""; let cells = 0;
+  let text = "";
+  let cells = 0;
   for (let row = 0; row < rows; row++) {
     text += "ab";
     const out: string[] = [];

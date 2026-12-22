@@ -21,5 +21,12 @@ test("the factory is called once", async () => {
   console.log("the require", pulled);
   (await Promise.allSettled(held)).forEach((it, at) => console.log("call", at, told(it)));
   console.log("calls", calls, "bodies", String(globalThis.timesRun));
-  console.log("later", (await Promise.allSettled([import("./ledger.mjs")])).map(told).join(), "calls", calls, "bodies", String(globalThis.timesRun));
+  console.log(
+    "later",
+    (await Promise.allSettled([import("./ledger.mjs")])).map(told).join(),
+    "calls",
+    calls,
+    "bodies",
+    String(globalThis.timesRun),
+  );
 });

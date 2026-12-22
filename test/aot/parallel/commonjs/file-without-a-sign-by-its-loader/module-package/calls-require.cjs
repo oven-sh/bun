@@ -1,1 +1,7 @@
-console.log("module-package/calls-require.cjs", typeof require, (function () { return typeof this; })());
+console.log(
+  "module-package/calls-require.cjs",
+  typeof require,
+  (function () {
+    return typeof this;
+  })(),
+);

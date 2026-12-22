@@ -11,7 +11,15 @@ function tally(text: string, length: number, map: Map<string, any>): void {
 }
 const map = new Map<string, any>();
 let armed = false;
-const odd = { valueOf() { if (armed) { armed = false; map.clear(); } return 5; } };
+const odd = {
+  valueOf() {
+    if (armed) {
+      armed = false;
+      map.clear();
+    }
+    return 5;
+  },
+};
 tally("abab", 2, map);
 for (let round = 0; round < 3; round++) {
   map.set("ab", odd);

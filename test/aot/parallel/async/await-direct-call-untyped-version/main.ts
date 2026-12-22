@@ -32,7 +32,12 @@ console.log(suspended < 2500 ? "a call holds the gate's promise and its own" : "
 console.log(suspended >= 1990 ? "the promises that are kept are there" : "too few promises: " + suspended);
 for (const resume of waiting) resume();
 const values = await Promise.all(results);
-console.log(values.length, values[0], values[999], values.reduce((a, b) => a + b, 0));
+console.log(
+  values.length,
+  values[0],
+  values[999],
+  values.reduce((a, b) => a + b, 0),
+);
 /* Output:
 3696680 140
 [ 2, 0 ]

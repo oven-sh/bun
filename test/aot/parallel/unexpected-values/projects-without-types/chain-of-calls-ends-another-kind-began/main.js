@@ -2,18 +2,32 @@ import { from } from "./query.js";
 import { honest, odd } from "./rows.js";
 import { attempt } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 const chains = {
   sumOfIds: rows => from(rows).pluck("id").sum(),
-  firstName: rows => from(rows).where(row => row.id > 1).first().name,
+  firstName: rows =>
+    from(rows)
+      .where(row => row.id > 1)
+      .first().name,
   countTaken: rows => from(rows).take(2).count(),
   firstIdPlusOne: rows => from(rows).pluck("id").first() + 1,
   lengthOfFirstName: rows => from(rows).pluck("name").first().length,
-  maybe: rows => from(rows).where(row => row.id > 2).orNothing().count(),
-  optional: rows => from(rows).where(row => row.id > 2).orNothing()?.count(),
+  maybe: rows =>
+    from(rows)
+      .where(row => row.id > 2)
+      .orNothing()
+      .count(),
+  optional: rows =>
+    from(rows)
+      .where(row => row.id > 2)
+      .orNothing()
+      ?.count(),
   unwrapped: rows => from(rows).take(1).unwrap().length,
   asANumber: rows => from(rows) + 1,
   compared: rows => from(rows) > 1,

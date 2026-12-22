@@ -1,11 +1,27 @@
-class Ground { declare n: any; declare m: any; declare extra: any; get length() { this.n = this.n + 1; return this.n; } }
-class Box extends Ground { constructor() { super(); this.n = 0; this.m = 7; } }
+class Ground {
+  declare n: any;
+  declare m: any;
+  declare extra: any;
+  get length() {
+    this.n = this.n + 1;
+    return this.n;
+  }
+}
+class Box extends Ground {
+  constructor() {
+    super();
+    this.n = 0;
+    this.m = 7;
+  }
+}
 function run(rows: any, times: any, key: any, index: any, field: any, other: any, list: any): string {
   const out: string[] = [];
   for (let i = 0; i < rows; i++) {
     const c: any = new Box();
     let total = 0;
-    for (let j = 0; j < times; j++) { total = total + c.length; }
+    for (let j = 0; j < times; j++) {
+      total = total + c.length;
+    }
     out.push(total + "/" + c.n + "/" + c.m + "/" + Object.keys(c).join("+"));
   }
   return out.join(" ");

@@ -10,4 +10,10 @@ let got = 0;
 mine.on("x", value => {
   got = value;
 });
-console.log(mine.hi(), got, new EventEmitter().listenerCount("x"), mine instanceof EventEmitter, EventEmitter.EventEmitter === EventEmitter);
+console.log(
+  mine.hi(),
+  got,
+  new EventEmitter().listenerCount("x"),
+  mine instanceof EventEmitter,
+  EventEmitter.EventEmitter === EventEmitter,
+);

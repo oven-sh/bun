@@ -7,4 +7,6 @@ export const handle: Handle = async ({ event, resolve }) => {
   return response;
 };
 
-export const handleError: HandleServerError = ({ error, status }) => ({ message: "the hook saw " + (error as Error).name + " with " + status });
+export const handleError: HandleServerError = ({ error, status }) => ({
+  message: "the hook saw " + (error as Error).name + " with " + status,
+});

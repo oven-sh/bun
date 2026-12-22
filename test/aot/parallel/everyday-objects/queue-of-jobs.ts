@@ -1,8 +1,13 @@
 // An asynchronous queue of declared jobs with limits and errors
-interface Job { name: string; turns: number; fails?: boolean }
+interface Job {
+  name: string;
+  turns: number;
+  fails?: boolean;
+}
 async function work(jobs: Job[], limit: number): Promise<string> {
   const log: string[] = [];
-  let running = 0, most = 0;
+  let running = 0,
+    most = 0;
   const next = jobs[Symbol.iterator]();
   const worker = async (): Promise<void> => {
     for (const job of { [Symbol.iterator]: () => next }) {
@@ -22,4 +27,7 @@ async function work(jobs: Job[], limit: number): Promise<string> {
   return log.join() + " " + most + running;
 }
 const jobs = (turns: number): Job[] => ["a", "b", "c"].map((name, i) => ({ name, turns: turns - i, fails: i === 1 }));
-work(jobs(5), 1).then(text => (console.log(text), work(jobs(9), 2))).then(text => (console.log(text), work([], 3))).then(text => console.log(text));
+work(jobs(5), 1)
+  .then(text => (console.log(text), work(jobs(9), 2)))
+  .then(text => (console.log(text), work([], 3)))
+  .then(text => console.log(text));

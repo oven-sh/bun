@@ -1,8 +1,12 @@
 // a list of int32s, holes at the end: what is read is held against null loosely
 function run(list: number[], w: any) {
-  let t = 0, u = 1, n = 0;
+  let t = 0,
+    u = 1,
+    n = 0;
   let last: unknown = "none";
-  for (let i = 0; i < list.length; i++) { if (list[i] == null) n++; }
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] == null) n++;
+  }
   return [t, u, n, String(last), String(w)].join(":");
 }
 const list: number[] = [1, 2, 3, 4, 5, 6];

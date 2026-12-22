@@ -2,7 +2,8 @@
 
 // has(), then get() of one key in loops: numbers, objects, strings and mixed keys, in maps that the loop changes and maps that it does not.
 function sum(map, keys) {
-  let found = 0, total = "";
+  let found = 0,
+    total = "";
   for (const key of keys) {
     if (map.has(key)) {
       found++;
@@ -13,8 +14,13 @@ function sum(map, keys) {
 }
 
 function sumOfCounter(map, to, step) {
-  let found = 0, total = 0;
-  for (let i = -3; i < to; i += step) if (map.has(i)) { found++; total += map.get(i) || 1; }
+  let found = 0,
+    total = 0;
+  for (let i = -3; i < to; i += step)
+    if (map.has(i)) {
+      found++;
+      total += map.get(i) || 1;
+    }
   return [found, total];
 }
 
@@ -57,8 +63,14 @@ const halves = numbers.map(n => n / 2);
 const mixed = [1, "1", objects[2], null, undefined, NaN, -0, 0, 2.5, "key1", true, 1n];
 for (const keys of [numbers, halves, objects, strings, pieces, mixed]) {
   for (const size of [0, 3, 8, 9, 30, 300]) {
-    const of = n => new Map(Array.from({ length: n }, (_, i) => [i < keys.length ? keys[(i * 2) % keys.length] : i * 65536 + 0.25, i % 4 ? i : i / 8]));
+    const of = n =>
+      new Map(
+        Array.from({ length: n }, (_, i) => [
+          i < keys.length ? keys[(i * 2) % keys.length] : i * 65536 + 0.25,
+          i % 4 ? i : i / 8,
+        ]),
+      );
     console.log(size, sum(of(size), keys), sumOfCounter(of(size), 40, 1), sumOfCounter(of(size), 20, 0.5));
-    console.log(count(of(0), keys), getOrMake(new Map, keys), without(of(size), keys));
+    console.log(count(of(0), keys), getOrMake(new Map(), keys), without(of(size), keys));
   }
 }

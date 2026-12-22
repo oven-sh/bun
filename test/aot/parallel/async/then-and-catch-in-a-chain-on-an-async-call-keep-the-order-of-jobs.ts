@@ -5,7 +5,9 @@ async function work(amount: number): Promise<number> {
   return amount * 2;
 }
 function run(amount: number): Promise<string> {
-  Promise.resolve().then(() => log.push("beside " + amount)).then(() => log.push("beside again " + amount));
+  Promise.resolve()
+    .then(() => log.push("beside " + amount))
+    .then(() => log.push("beside again " + amount));
   return work(amount)
     .then(value => {
       log.push("then " + value);

@@ -27,7 +27,12 @@ lookThenStore(chosen(1), key, { k: 5 });
 lookThenStore(chosen(2), "b", 3);
 copyOf(new Set([1, "two"]));
 copyOf([3, { k: 4 }]);
-copyOf(new Map([["x", { k: 6 }], ["y", 7]]));
+copyOf(
+  new Map([
+    ["x", { k: 6 }],
+    ["y", 7],
+  ]),
+);
 copyOf(new Float64Array([0.5]));
 
 console.log(out.join(", "));

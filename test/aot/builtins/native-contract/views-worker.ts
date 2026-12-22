@@ -33,7 +33,11 @@ await addHostInstances(realm);
 sayCurrent(`${setUpPrefix}targets`);
 
 const isFinished = new Set(finished);
-const targets = collectTargetsQuietForViews(realm, new RegExp(filter), toldQuiet === undefined ? undefined : new RegExp(toldQuiet));
+const targets = collectTargetsQuietForViews(
+  realm,
+  new RegExp(filter),
+  toldQuiet === undefined ? undefined : new RegExp(toldQuiet),
+);
 for (const [position, target] of targets.entries()) {
   if (position % count !== index || isFinished.has(target.name)) continue;
   sayCurrent(target.name);

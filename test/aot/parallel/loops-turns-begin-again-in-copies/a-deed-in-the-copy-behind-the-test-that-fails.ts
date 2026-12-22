@@ -4,7 +4,11 @@ type Box = { w: number; h: number; tag: string };
 type Table = { scale: number };
 let deeds = 0;
 let calls = 0;
-function area(box: Box): number { const found = box.w * box.h + box.tag.length; calls++; return found; }
+function area(box: Box): number {
+  const found = box.w * box.h + box.tag.length;
+  calls++;
+  return found;
+}
 function run(table: Table): number {
   const boxes: Box[] = [];
   for (let i = 0; i < 8; i++) boxes.push({ w: i + 1, h: i + 2, tag: "t" });

@@ -60,7 +60,8 @@ exports.load = function () {
     classes.A = A;
     classes.make = function () {
       const made = [];
-      for (let turn = 0; turn < 5; turn++) made.push(new A.Parent(turn, 1), new A.Pair(turn, 2), new A.Child(turn, 3), new A.Other(turn, 4));
+      for (let turn = 0; turn < 5; turn++)
+        made.push(new A.Parent(turn, 1), new A.Pair(turn, 2), new A.Child(turn, 3), new A.Other(turn, 4));
       return made.slice(-4).map(describe).join(" ");
     };
     classes.makeParent = (first, second) => new A.Parent(first, second);
@@ -69,7 +70,12 @@ exports.load = function () {
 exports.load();
 const { A } = classes;
 function setterOf(name) {
-  return { configurable: true, set(value) { heard.push(`${name}=${value}`); } };
+  return {
+    configurable: true,
+    set(value) {
+      heard.push(`${name}=${value}`);
+    },
+  };
 }
 function constructSeveral(target, newTarget) {
   let made;
@@ -83,7 +89,16 @@ Object.defineProperty(unrelated.prototype, "second", setterOf("second"));
 const locked = function locked() {};
 locked.prototype = Object.freeze({ second: "above", third: "above" });
 const bound = A.Pair.bind(null);
-const proxy = new Proxy(A.Pair, { get: (target, name, receiver) => (name === "prototype" ? { set first(value) { heard.push(`first=${value}`); } } : Reflect.get(target, name, receiver)) });
+const proxy = new Proxy(A.Pair, {
+  get: (target, name, receiver) =>
+    name === "prototype"
+      ? {
+          set first(value) {
+            heard.push(`first=${value}`);
+          },
+        }
+      : Reflect.get(target, name, receiver),
+});
 const withoutPrototype = function () {};
 withoutPrototype.prototype = null;
 class Below extends A.Pair {
@@ -106,9 +121,25 @@ class Further extends Below {
     heard.push(`further third=${value}`);
   }
 }
-const targets = { unrelated, locked, bound, proxy, withoutPrototype, Below, BelowChild, Further, Array, Object, Map, Pair: A.Pair, Child: A.Child, Other: A.Other };
+const targets = {
+  unrelated,
+  locked,
+  bound,
+  proxy,
+  withoutPrototype,
+  Below,
+  BelowChild,
+  Further,
+  Array,
+  Object,
+  Map,
+  Pair: A.Pair,
+  Child: A.Child,
+  Other: A.Other,
+};
 for (const name in targets) {
-  for (const own of ["Parent", "Pair", "Child", "Other"]) attempt(`${own} for ${name}`, () => constructSeveral(A[own], targets[name]));
+  for (const own of ["Parent", "Pair", "Child", "Other"])
+    attempt(`${own} for ${name}`, () => constructSeveral(A[own], targets[name]));
 }
 attempt("new Below", () => new Below(1, 2));
 attempt("new BelowChild", () => new BelowChild(1, 2));
@@ -147,7 +178,10 @@ attempt("a setter above all", classes.make);
 attempt("a setter above all, in an arrow function", () => classes.makeParent(1, 2));
 delete A.Parent.prototype.second;
 attempt("no setter above all", classes.make);
-Object.setPrototypeOf(A.Parent.prototype, A.Other.prototype.constructor === A.Other ? Object.defineProperty({}, "first", setterOf("top first")) : null);
+Object.setPrototypeOf(
+  A.Parent.prototype,
+  A.Other.prototype.constructor === A.Other ? Object.defineProperty({}, "first", setterOf("top first")) : null,
+);
 attempt("another object above all", classes.make);
 Object.setPrototypeOf(A.Parent.prototype, null);
 attempt("nothing above all", classes.make);

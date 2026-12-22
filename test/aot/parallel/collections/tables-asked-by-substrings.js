@@ -1,5 +1,9 @@
 // Maps and sets are asked by substrings of every length, of narrow and of wide strings, before and after their tables have grown.
-const digest = text => { let h = 0; for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0; return h; };
+const digest = text => {
+  let h = 0;
+  for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0;
+  return h;
+};
 const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJéÿß0123456789_$";
 let seed = 12345;
 const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff);
@@ -13,14 +17,17 @@ function ask(numberOfKeys, isWideBase) {
   for (let i = 0; i < numberOfKeys; i++) keys.push(word(1 + (i % 19), i % 11 === 10));
   const tail = isWideBase ? "中" : ";";
   const source = keys.join(";") + tail;
-  const map = new Map(), set = new Set();
+  const map = new Map(),
+    set = new Set();
   const starts = [];
   let at = 0;
   for (let i = 0; i < keys.length; i++) {
     starts.push(at);
     at += keys[i].length + 1;
   }
-  let found = 0, absent = 0, sum = 0;
+  let found = 0,
+    absent = 0,
+    sum = 0;
   for (let round = 0; round < 3; round++) {
     for (let i = 0; i < keys.length; i++) {
       const piece = source.substring(starts[i], starts[i] + keys[i].length);
@@ -52,12 +59,26 @@ for (const count of [1, 3, 4, 5, 8, 9, 16, 33, 63, 64, 65, 127, 200, 254, 255, 2
 // Keys of every kind, in tables that grow past the first sizes, with entries deleted on the way.
 const objects = Array.from({ length: 400 }, (_, i) => ({ i }));
 const mixed = new Map();
-const keyAt = i => i % 7 === 0 ? i : i % 7 === 1 ? i + 0.5 : i % 7 === 2 ? "k" + i : i % 7 === 3 ? objects[i % 400] : i % 7 === 4 ? BigInt(i) : i % 7 === 5 ? -i : "Ж" + i;
+const keyAt = i =>
+  i % 7 === 0
+    ? i
+    : i % 7 === 1
+      ? i + 0.5
+      : i % 7 === 2
+        ? "k" + i
+        : i % 7 === 3
+          ? objects[i % 400]
+          : i % 7 === 4
+            ? BigInt(i)
+            : i % 7 === 5
+              ? -i
+              : "Ж" + i;
 for (let i = 0; i < 4000; i++) {
   mixed.set(keyAt(i), i);
   if (i % 3 === 0) mixed.delete(keyAt(i >> 1));
 }
-let right = 0, missing = 0;
+let right = 0,
+  missing = 0;
 for (let i = 0; i < 4000; i++) {
   const value = mixed.get(keyAt(i));
   if (value === undefined) missing++;

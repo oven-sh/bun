@@ -1,8 +1,13 @@
 // What an inherited function prints as may be the name of a field. A compiled executable may throw a TypeError there instead of finding the field.
 const names = { a: "x" };
 class Point {
-  constructor() { this.x = 1; this.y = 2; }
-  set(key, value) { this[names[key]] = value; }
+  constructor() {
+    this.x = 1;
+    this.y = 2;
+  }
+  set(key, value) {
+    this[names[key]] = value;
+  }
 }
 Function.prototype.toString = () => "y";
 Object.prototype.hasOwnProperty[Symbol.toPrimitive] = () => "y";

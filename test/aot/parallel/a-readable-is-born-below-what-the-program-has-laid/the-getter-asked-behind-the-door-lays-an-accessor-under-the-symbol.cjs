@@ -40,7 +40,9 @@ const bearAll = when => {
   }
 };
 bearAll("before");
-const kCapture = Object.getOwnPropertySymbols(EventEmitter.prototype).find(symbol => String(symbol) === "Symbol(kCapture)");
+const kCapture = Object.getOwnPropertySymbols(EventEmitter.prototype).find(
+  symbol => String(symbol) === "Symbol(kCapture)",
+);
 say("the symbol is", String(kCapture));
 let lays = true;
 for (let turn = 0; turn < 3; turn++) {

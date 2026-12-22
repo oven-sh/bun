@@ -2,7 +2,8 @@ const z = JSON.parse("0");
 const options = JSON.parse('{"skip":false}');
 const limit = JSON.parse("7");
 function kept(s, n) {
-  let t = "", out = "";
+  let t = "",
+    out = "";
   for (let i = 0; i < 10; i++) {
     if (z) continue;
     if (s[i] === "b") out += t[n] ?? "?";
@@ -22,7 +23,8 @@ function countedDown(s) {
   return out + s;
 }
 function whileLonger(s) {
-  let r = 0, i = 0;
+  let r = 0,
+    i = 0;
   while (i < 25) {
     i++;
     if (z) continue;

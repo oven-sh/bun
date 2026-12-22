@@ -13,7 +13,9 @@ export function program(seed: number, isTypeScript: boolean): { file: string; te
   const inParentheses = (text: string) => "(" + text + ")";
   const anyDouble = (): string => {
     for (;;) {
-      const value = new Float64Array(new Uint32Array([Math.floor(next() * 4294967296), Math.floor(next() * 4294967296)]).buffer)[0];
+      const value = new Float64Array(
+        new Uint32Array([Math.floor(next() * 4294967296), Math.floor(next() * 4294967296)]).buffer,
+      )[0];
       if (Number.isFinite(value)) return String(value);
     }
   };
@@ -27,23 +29,71 @@ export function program(seed: number, isTypeScript: boolean): { file: string; te
   const unusual = [...special, ...times(10, anyDouble)];
   const operand = () => inParentheses(choice(unusual));
   const expressions = numbers.map(inParentheses);
-  for (const operator of ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>"]) expressions.push(...times(420, () => `(${operand()} ${operator} ${operand()})`));
+  for (const operator of ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>"])
+    expressions.push(...times(420, () => `(${operand()} ${operator} ${operand()})`));
   // TypeScript parses `a < ((b) > (c))` as type arguments.
-  for (const operator of ["<", "<=", ">", ">=", "==", "!=", "===", "!=="]) if (!isTypeScript || !operator.startsWith("<")) expressions.push(...times(60, () => `(${operand()} ${operator} ${operand()})`));
-  for (const operator of ["-", "+", "~", "!", "- -", "~~", "!!"]) expressions.push(...times(40, () => `(${operator}${operand()})`));
-  expressions.push(...times(300, () => inParentheses(times(upTo(2, 4), () => choice([choice(strings), operand(), choice(strings)])).join(" + "))));
-  const substituted = () => choice([operand(), choice(strings), choice(others), `(${operand()} ${choice(["+", "*", "/", "%", "|", ">>>"])} ${operand()})`]);
-  expressions.push(...times(200, () => "`" + times(upTo(1, 3), () => choice(["", "a", " ", "-", "\\n", "$", "{"]) + "${" + substituted() + "}").join("") + "`"));
-  expressions.push(...times(60, () => "String.raw`" + times(upTo(1, 3), () => choice(["", "a\\n", "\\u0041", "\\\\", "\\x41"]) + "${" + choice([operand(), choice(strings)]) + "}").join("") + "`"));
-  expressions.push(...times(120, () => `(${choice([...strings, ...others])} ${choice(["===", "!==", "==", "!="])} ${choice([...strings, ...others])})`));
+  for (const operator of ["<", "<=", ">", ">=", "==", "!=", "===", "!=="])
+    if (!isTypeScript || !operator.startsWith("<"))
+      expressions.push(...times(60, () => `(${operand()} ${operator} ${operand()})`));
+  for (const operator of ["-", "+", "~", "!", "- -", "~~", "!!"])
+    expressions.push(...times(40, () => `(${operator}${operand()})`));
+  expressions.push(
+    ...times(300, () =>
+      inParentheses(times(upTo(2, 4), () => choice([choice(strings), operand(), choice(strings)])).join(" + ")),
+    ),
+  );
+  const substituted = () =>
+    choice([
+      operand(),
+      choice(strings),
+      choice(others),
+      `(${operand()} ${choice(["+", "*", "/", "%", "|", ">>>"])} ${operand()})`,
+    ]);
+  expressions.push(
+    ...times(
+      200,
+      () =>
+        "`" +
+        times(upTo(1, 3), () => choice(["", "a", " ", "-", "\\n", "$", "{"]) + "${" + substituted() + "}").join("") +
+        "`",
+    ),
+  );
+  expressions.push(
+    ...times(
+      60,
+      () =>
+        "String.raw`" +
+        times(
+          upTo(1, 3),
+          () => choice(["", "a\\n", "\\u0041", "\\\\", "\\x41"]) + "${" + choice([operand(), choice(strings)]) + "}",
+        ).join("") +
+        "`",
+    ),
+  );
+  expressions.push(
+    ...times(
+      120,
+      () =>
+        `(${choice([...strings, ...others])} ${choice(["===", "!==", "==", "!="])} ${choice([...strings, ...others])})`,
+    ),
+  );
 
-  const mayBeMember = (text: string) => isTypeScript && !["true", "false", "null", "undefined", "==", "!", "<=", ">=", " < ", " > ", "String.raw"].some(word => text.includes(word));
+  const mayBeMember = (text: string) =>
+    isTypeScript &&
+    !["true", "false", "null", "undefined", "==", "!", "<=", ">=", " < ", " > ", "String.raw"].some(word =>
+      text.includes(word),
+    );
   const lines = [
     "// @ts-nocheck",
     'const one = v => typeof v === "number" ? (Object.is(v, -0) ? "-0" : v !== v ? "NaN" : v.toPrecision(17) + " " + String(v)) : typeof v === "string" ? JSON.stringify(v) : String(v);',
     'const say = (n, ...v) => console.log(n, v.map(one).join(" | "));',
   ];
-  if (isTypeScript) lines.push("enum E {", ...expressions.flatMap((text, i) => (mayBeMember(text) ? [`  M${i} = ${text},`] : [])), "}");
-  expressions.forEach((e, i) => lines.push(`const c${i} = ${e}; say(${i}, ${e} ?? "s", ${e} || "s", ${e} && "s", \`\${${e}}\`, "" + ${e}, !${e}, ${e} ? 1 : 2, \`\${c${i}}\`, c${i}${mayBeMember(e) ? `, E.M${i}` : ""});`));
+  if (isTypeScript)
+    lines.push("enum E {", ...expressions.flatMap((text, i) => (mayBeMember(text) ? [`  M${i} = ${text},`] : [])), "}");
+  expressions.forEach((e, i) =>
+    lines.push(
+      `const c${i} = ${e}; say(${i}, ${e} ?? "s", ${e} || "s", ${e} && "s", \`\${${e}}\`, "" + ${e}, !${e}, ${e} ? 1 : 2, \`\${c${i}}\`, c${i}${mayBeMember(e) ? `, E.M${i}` : ""});`,
+    ),
+  );
   return { file: isTypeScript ? "main.ts" : "main.mjs", text: lines.join("\n") + "\n" };
 }

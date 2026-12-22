@@ -74,7 +74,15 @@ function next() {
     setTimeout(() => {
       const [head, ...body] = text.split("\r\n\r\n");
       const lines = head.split("\r\n").filter(line => !/^date:/i.test(line));
-      console.log(row.join(" . ") + ": " + said.join(" | ") + " | " + JSON.stringify(lines.join(";")) + " " + JSON.stringify(body.join("\r\n\r\n")));
+      console.log(
+        row.join(" . ") +
+          ": " +
+          said.join(" | ") +
+          " | " +
+          JSON.stringify(lines.join(";")) +
+          " " +
+          JSON.stringify(body.join("\r\n\r\n")),
+      );
       next();
     }, 5),
   );

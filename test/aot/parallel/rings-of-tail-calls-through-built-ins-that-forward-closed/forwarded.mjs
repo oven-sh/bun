@@ -9,5 +9,9 @@ function pong(n) {
   return ping(n - 1);
 }
 let answer;
-try { answer = ping(3000000); } catch (error) { answer = error.name; }
+try {
+  answer = ping(3000000);
+} catch (error) {
+  answer = error.name;
+}
 console.log(answer);

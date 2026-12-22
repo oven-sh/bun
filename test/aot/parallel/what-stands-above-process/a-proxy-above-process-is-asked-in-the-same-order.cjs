@@ -2,9 +2,18 @@
 const native = Object.getPrototypeOf(process);
 const asked = [];
 const proxy = new Proxy(Object.create(native), {
-  getPrototypeOf(target) { asked.push("getPrototypeOf"); return Reflect.getPrototypeOf(target); },
-  setPrototypeOf(target, above) { asked.push("setPrototypeOf " + typeof above.listenerCount); return Reflect.setPrototypeOf(target, above); },
-  get(target, key, receiver) { if (typeof key === "string" && key.startsWith("madeUp")) asked.push("get " + key); return Reflect.get(target, key, receiver); },
+  getPrototypeOf(target) {
+    asked.push("getPrototypeOf");
+    return Reflect.getPrototypeOf(target);
+  },
+  setPrototypeOf(target, above) {
+    asked.push("setPrototypeOf " + typeof above.listenerCount);
+    return Reflect.setPrototypeOf(target, above);
+  },
+  get(target, key, receiver) {
+    if (typeof key === "string" && key.startsWith("madeUp")) asked.push("get " + key);
+    return Reflect.get(target, key, receiver);
+  },
 });
 Object.setPrototypeOf(process, proxy);
 const EventEmitter = require("node:events");

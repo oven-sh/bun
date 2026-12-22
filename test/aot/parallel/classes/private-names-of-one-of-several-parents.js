@@ -190,7 +190,12 @@ class Half {
 const halves = [Half, Plain];
 class HalfBelow extends halves[pick] {}
 class PlainBelow extends halves[1 - pick] {}
-for (let i = 0; i < 3; i++) say(attempt(() => new HalfBelow()), Half.look(escaped), Half.look(new PlainBelow()));
+for (let i = 0; i < 3; i++)
+  say(
+    attempt(() => new HalfBelow()),
+    Half.look(escaped),
+    Half.look(new PlainBelow()),
+  );
 
 // A class evaluated again has names of its own.
 const makeBox = tag =>
@@ -213,7 +218,9 @@ for (let i = 0; i < 3; i++) {
   const a = new OverA();
   const b = new OverB();
   say(
-    boxes.map(box => [box.has(a), box.has(b), attempt(() => box.tagOf(a)), attempt(() => box.tagOf(b))].join()).join(" "),
+    boxes
+      .map(box => [box.has(a), box.has(b), attempt(() => box.tagOf(a)), attempt(() => box.tagOf(b))].join())
+      .join(" "),
   );
 }
 
@@ -230,7 +237,12 @@ class Stamp extends Given {
   }
 }
 for (const one of [new Either(1), new OverLeaf(1), new Other(1), {}, []]) {
-  say(attempt(() => Stamp.read(one)), attempt(() => Stamp.read(new Stamp(one))), attempt(() => new Stamp(one)), Stamp.read(one));
+  say(
+    attempt(() => Stamp.read(one)),
+    attempt(() => Stamp.read(new Stamp(one))),
+    attempt(() => new Stamp(one)),
+    Stamp.read(one),
+  );
 }
 
 // A class with a name of its own and no private method, below parents of which one has private methods.

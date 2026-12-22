@@ -3,17 +3,39 @@ import type { int32 } from "bun";
 
 const given: number[] = JSON.parse("[1.5]");
 const n: number = given[0];
-interface FromALiteral { x: int32 }
-interface FromAGetter { x: int32 }
-interface FromAnInstance { x: int32 }
-interface Optional { y?: int32 }
-function ofLiteral(point: FromALiteral): int32 { return point.x; }
-function ofGetter(point: FromAGetter): int32 { return point.x; }
-function ofInstance(point: FromAnInstance): int32 { return point.x; }
-function ofOptional(holder: Optional): int32 { return holder.y ?? -1; }
-class Pixel { x: number = n; }
+interface FromALiteral {
+  x: int32;
+}
+interface FromAGetter {
+  x: int32;
+}
+interface FromAnInstance {
+  x: int32;
+}
+interface Optional {
+  y?: int32;
+}
+function ofLiteral(point: FromALiteral): int32 {
+  return point.x;
+}
+function ofGetter(point: FromAGetter): int32 {
+  return point.x;
+}
+function ofInstance(point: FromAnInstance): int32 {
+  return point.x;
+}
+function ofOptional(holder: Optional): int32 {
+  return holder.y ?? -1;
+}
+class Pixel {
+  x: number = n;
+}
 const literal = { x: n };
-const getter = { get x(): number { return n; } };
+const getter = {
+  get x(): number {
+    return n;
+  },
+};
 const optional = { y: n };
 
 console.log(ofLiteral(literal), ofGetter(getter), ofInstance(new Pixel()), ofOptional(optional));

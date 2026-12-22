@@ -6,7 +6,12 @@ let sum = 0;
 for (let turn = 0; turn < 2000; turn++) {
   const made = new Made();
   Object.defineProperty(made, "b", { value: turn, enumerable: true });
-  Object.defineProperty(made, "c", { get() { return 2; }, configurable: true });
+  Object.defineProperty(made, "c", {
+    get() {
+      return 2;
+    },
+    configurable: true,
+  });
   Object.defineProperty(made, "y", { value: turn, writable: true });
   Object.defineProperty(made, "z", { value: 3 });
   sum += made.b + made.c + made.y + made.z;

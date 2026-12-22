@@ -52,8 +52,7 @@ export const bunInitCompilerOptions = {
  * runner's.
  */
 export function typeChecker({ typings, options: written }: { typings?: string; options?: object } = {}):
-  | Checker
-  | undefined {
+  Checker | undefined {
   let ts: typeof import("typescript");
   try {
     ts = createRequire(import.meta.url)(process.env.AOT_FUZZ_TYPESCRIPT ?? "typescript");

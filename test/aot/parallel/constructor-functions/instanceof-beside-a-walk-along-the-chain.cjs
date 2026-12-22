@@ -9,7 +9,8 @@ function walk(value, constructor) {
   if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
   var wanted = constructor.prototype;
   if (wanted === null || (typeof wanted !== "object" && typeof wanted !== "function")) return "TypeError";
-  for (var at = Object.getPrototypeOf(value); at !== null; at = Object.getPrototypeOf(at)) if (at === wanted) return true;
+  for (var at = Object.getPrototypeOf(value); at !== null; at = Object.getPrototypeOf(at))
+    if (at === wanted) return true;
   return false;
 }
 function ask(value, constructor) {
@@ -19,7 +20,9 @@ function ask(value, constructor) {
     return error.name;
   }
 }
-var asked = 0, wrong = 0, found = 0;
+var asked = 0,
+  wrong = 0,
+  found = 0;
 function check(value, constructor) {
   var answer = ask(value, constructor);
   asked++;
@@ -63,7 +66,21 @@ class D extends C {}
 class E extends D {}
 var classes = [A, B, C, D, E, Object, Function, Array, Error, Map, RegExp];
 var constructors = grow(300, 9).concat(classes);
-var values = [null, undefined, 1, "text", {}, [], function () {}, new Error("e"), new Map(), /r/, new Uint8Array(1), Object.create(null), new Proxy({}, {})];
+var values = [
+  null,
+  undefined,
+  1,
+  "text",
+  {},
+  [],
+  function () {},
+  new Error("e"),
+  new Map(),
+  /r/,
+  new Uint8Array(1),
+  Object.create(null),
+  new Proxy({}, {}),
+];
 for (var i = 0; i < 150; i++) values.push(new constructors[i * 2]());
 for (var i = 0; i < 5; i++) values.push(new classes[i]());
 values.push(Object.create(values[40]), Object.create(new Proxy(values[41], {})), new Proxy(values[42], {}));
@@ -72,7 +89,9 @@ askAll(constructors, values, 3);
 console.log("as made", asked, found, wrong);
 
 for (var round = 0; round < 60; round++) {
-  var one = constructors[next(300)], other = constructors[next(300)], value = values[13 + next(150)];
+  var one = constructors[next(300)],
+    other = constructors[next(300)],
+    value = values[13 + next(150)];
   switch (round % 10) {
     case 0:
       one.prototype = Object.create(other.prototype);
@@ -127,9 +146,15 @@ for (var round = 0; round < 60; round++) {
 }
 console.log("changed", asked, found, wrong);
 
-var last = constructors[20], held = values[30];
+var last = constructors[20],
+  held = values[30];
 for (var i = 0; i < 100; i++) check(held, last);
-Object.defineProperty(last, Symbol.hasInstance, { configurable: true, value: function () { return 1; } });
+Object.defineProperty(last, Symbol.hasInstance, {
+  configurable: true,
+  value: function () {
+    return 1;
+  },
+});
 console.log(held instanceof last, 5 instanceof last);
 delete last[Symbol.hasInstance];
 check(held, last);

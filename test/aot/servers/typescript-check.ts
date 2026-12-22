@@ -51,7 +51,13 @@ async function later(): Promise<number> { return area({ kind: "square", side: "4
 `;
 
 const files: Record<string, string> = { "globals.d.ts": globals, "main.ts": program };
-const options: ts.CompilerOptions = { noLib: true, strict: true, noEmit: true, target: ts.ScriptTarget.ES2022, types: [] };
+const options: ts.CompilerOptions = {
+  noLib: true,
+  strict: true,
+  noEmit: true,
+  target: ts.ScriptTarget.ES2022,
+  types: [],
+};
 const host: ts.CompilerHost = {
   getSourceFile: (name, version) => (name in files ? ts.createSourceFile(name, files[name], version) : undefined),
   getDefaultLibFileName: () => "globals.d.ts",
@@ -68,6 +74,7 @@ const units = Number(process.argv[2]);
 const codes: number[] = [];
 for (let unit = 0; unit < units; unit++) {
   codes.length = 0;
-  for (const diagnostic of ts.getPreEmitDiagnostics(ts.createProgram(Object.keys(files), options, host))) codes.push(diagnostic.code);
+  for (const diagnostic of ts.getPreEmitDiagnostics(ts.createProgram(Object.keys(files), options, host)))
+    codes.push(diagnostic.code);
 }
 console.log(codes.join(" "));

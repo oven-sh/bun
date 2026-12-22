@@ -1,1 +1,1 @@
-export { missing as word } from './lib.js';
+export { missing as word } from "./lib.js";

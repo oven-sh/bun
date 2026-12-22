@@ -9,7 +9,19 @@ function make(text) {
   const turned = new Map([...map].map(([letter, i]) => [i, letter]));
   const copy = new Map(map);
   copy.delete(text[0]);
-  return [set.size, again.size, [...again][0]?.length, turned.get(0), copy.size, map.size, new Set(letters(text)).size, Array.from(map.keys()).join(""), new Set(new Set(set).keys()).size].map(String).join();
+  return [
+    set.size,
+    again.size,
+    [...again][0]?.length,
+    turned.get(0),
+    copy.size,
+    map.size,
+    new Set(letters(text)).size,
+    Array.from(map.keys()).join(""),
+    new Set(new Set(set).keys()).size,
+  ]
+    .map(String)
+    .join();
 }
 console.log(make("hello"));
 console.log(make("aaaa"));

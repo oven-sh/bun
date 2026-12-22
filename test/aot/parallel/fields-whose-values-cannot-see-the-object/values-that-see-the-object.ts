@@ -25,7 +25,10 @@ class Reads {
 class Property {
   copy = (this as any).x;
   late = () => (this as any).x;
-  constructor(public x: number, public y = 2) {}
+  constructor(
+    public x: number,
+    public y = 2,
+  ) {}
 }
 class Getter {
   m = {
@@ -72,9 +75,33 @@ class Pushes {
 }
 const all: Pushes[] = [];
 for (let i = 0; i < 3; i++) {
-  const looks = new Looks(i, i + 1), reads = new Reads(i, i + 1), property = new Property(i), called = new Called(i), above = new Super(i);
-  console.log(looks.m, looks.x, looks.y, reads.m, reads.n, reads.x, reads.y, property.copy, property.late(), property.x, property.y);
-  console.log(called.list.join(), called.x, above.m, above.x, above.y, new Getter(i).m.x, Object.keys(new Getter(i).m).join());
+  const looks = new Looks(i, i + 1),
+    reads = new Reads(i, i + 1),
+    property = new Property(i),
+    called = new Called(i),
+    above = new Super(i);
+  console.log(
+    looks.m,
+    looks.x,
+    looks.y,
+    reads.m,
+    reads.n,
+    reads.x,
+    reads.y,
+    property.copy,
+    property.late(),
+    property.x,
+    property.y,
+  );
+  console.log(
+    called.list.join(),
+    called.x,
+    above.m,
+    above.x,
+    above.y,
+    new Getter(i).m.x,
+    Object.keys(new Getter(i).m).join(),
+  );
   console.log(JSON.stringify(new Pushes(i)));
 }
 console.log(seen.join(" "));

@@ -1,6 +1,11 @@
-function Animal() {} Animal.create = function () { return 1; };
-function Dog() {} Object.setPrototypeOf(Dog, Animal);
-globalThis.Dog = Dog; globalThis.Animal = Animal;
+function Animal() {}
+Animal.create = function () {
+  return 1;
+};
+function Dog() {}
+Object.setPrototypeOf(Dog, Animal);
+globalThis.Dog = Dog;
+globalThis.Animal = Animal;
 function run(count) {
   let sum = 0;
   for (let i = 0; i < count; i++) {

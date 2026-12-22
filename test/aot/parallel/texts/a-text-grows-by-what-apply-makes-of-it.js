@@ -1,5 +1,7 @@
 const unseen = (0, eval)("(x) => x");
-const hidden = unseen(function (a, b) { return "<" + a.length + ":" + b + ">"; });
+const hidden = unseen(function (a, b) {
+  return "<" + a.length + ":" + b + ">";
+});
 function gather(count) {
   let line = "";
   for (let i = 0; i < count; i++) {

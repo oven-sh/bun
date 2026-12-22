@@ -8,7 +8,11 @@ const jug = () => {
 };
 async function say(step) {
   let answer;
-  try { answer = (await import("./table.mjs")).served; } catch (error) { answer = error.message; }
+  try {
+    answer = (await import("./table.mjs")).served;
+  } catch (error) {
+    answer = error.message;
+  }
   console.log("SAID", step, "pours", pours, answer, "bodies", globalThis.bodies ?? 0);
 }
 test("the failure of another mock's factory", async () => {

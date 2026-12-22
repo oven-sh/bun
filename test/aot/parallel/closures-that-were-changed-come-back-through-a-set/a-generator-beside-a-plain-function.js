@@ -1,5 +1,9 @@
-function* gen(x) { yield x; }
-function plain(x) { return x + 1; }
+function* gen(x) {
+  yield x;
+}
+function plain(x) {
+  return x + 1;
+}
 function run(f, n) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

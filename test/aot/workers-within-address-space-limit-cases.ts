@@ -701,7 +701,9 @@ async function runEach(runs: Run[], program: string, ...args: string[]) {
     const command = run.limitInKB ? `ulimit -v ${run.limitInKB * scale} && exec ./program "$@"` : `exec ./program "$@"`;
     const start = () =>
       runProgram(["sh", "-c", command, "sh", ...args], String(folder), { ...env, ...run.env, ...which });
-    const { stdout, stderr, exitCode } = await (run.limitInKB && run.limitInKB * scale >= 2 * GB ? oneAtATime(start) : start());
+    const { stdout, stderr, exitCode } = await (run.limitInKB && run.limitInKB * scale >= 2 * GB
+      ? oneAtATime(start)
+      : start());
     results.push({ stdout, stderr, exitCode });
   }
   return results;

@@ -1,1 +1,3 @@
-exports.paint = function paint(x, y) { return x + y; };
+exports.paint = function paint(x, y) {
+  return x + y;
+};

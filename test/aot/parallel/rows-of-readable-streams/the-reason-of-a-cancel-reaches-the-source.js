@@ -16,4 +16,12 @@ const three = { name: "three" };
 console.log(await made(log).cancel(one), one.seen);
 console.log(await made(log).getReader().cancel(two), two.seen);
 const ended = await made(log).values().return(three);
-console.log(ended.value === three, ended.done, three.seen, log[0] === one, log[1] === two, log[2] === three, log.length);
+console.log(
+  ended.value === three,
+  ended.done,
+  three.seen,
+  log[0] === one,
+  log[1] === two,
+  log[2] === three,
+  log.length,
+);

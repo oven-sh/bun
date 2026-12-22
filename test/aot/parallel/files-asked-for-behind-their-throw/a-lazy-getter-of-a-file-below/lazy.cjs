@@ -1,1 +1,5 @@
-globalThis.lazy = { get index() { return require("./index.cjs"); } };
+globalThis.lazy = {
+  get index() {
+    return require("./index.cjs");
+  },
+};

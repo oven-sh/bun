@@ -16,6 +16,14 @@ function make(name) {
 }
 for (let round = 0; round < 3; round++) {
   const [first, second] = make("n" + round);
-  console.log(made, first.more, first.from, first instanceof Derived, second.from, second instanceof Bare, second instanceof Base);
+  console.log(
+    made,
+    first.more,
+    first.from,
+    first instanceof Derived,
+    second.from,
+    second instanceof Bare,
+    second instanceof Base,
+  );
   console.log(Object.getPrototypeOf(first) === Derived.prototype, Object.getPrototypeOf(second) === Bare.prototype);
 }

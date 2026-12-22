@@ -1,9 +1,21 @@
 "use strict";
-class Fault extends Error { constructor(text) { super(text); this.text = text; } }
-class Box { constructor(n) { this.held = new Fault("a" + n); } }
+class Fault extends Error {
+  constructor(text) {
+    super(text);
+    this.text = text;
+  }
+}
+class Box {
+  constructor(n) {
+    this.held = new Fault("a" + n);
+  }
+}
 function tell(box, turns) {
   let lists = 0;
-  for (let i = 0; i < turns; i++) { const held = box.held; if (Array.isArray(held)) lists++; }
+  for (let i = 0; i < turns; i++) {
+    const held = box.held;
+    if (Array.isArray(held)) lists++;
+  }
   return lists;
 }
 const boxes = [];

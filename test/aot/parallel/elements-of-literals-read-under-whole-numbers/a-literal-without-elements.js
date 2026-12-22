@@ -1,6 +1,12 @@
-class Node { constructor(kind) { this.kind = kind | 0; } }
+class Node {
+  constructor(kind) {
+    this.kind = kind | 0;
+  }
+}
 const table = { name: "no elements" };
-function at(node) { return table[node.kind | 0]; }
+function at(node) {
+  return table[node.kind | 0];
+}
 const lines = [];
 for (let i = 0; i < 120; i++) {
   if (i === 60) table[2] = "the first element";

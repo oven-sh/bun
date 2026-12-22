@@ -1,9 +1,17 @@
 const other = { name: "other" };
 const many = {
   name: "many",
-  bound: function (this: { name: string }, more: string) { return this.name + more; }.bind(other),
-  async later(more: string) { await null; return this.name + more; },
-  *each(more: string) { yield this.name; yield more; },
+  bound: function (this: { name: string }, more: string) {
+    return this.name + more;
+  }.bind(other),
+  async later(more: string) {
+    await null;
+    return this.name + more;
+  },
+  *each(more: string) {
+    yield this.name;
+    yield more;
+  },
 };
 const callBound = (more: string) => many.bound(more);
 const callLater = (more: string) => many.later(more);

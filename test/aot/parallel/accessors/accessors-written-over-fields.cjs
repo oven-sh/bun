@@ -13,8 +13,12 @@ class Node {
 }
 const early = new Node(1, 2);
 Object.defineProperty(Node.prototype, "flags", {
-  get() { return this._flags; },
-  set(value) { this._flags = value; },
+  get() {
+    return this._flags;
+  },
+  set(value) {
+    this._flags = value;
+  },
 });
 function create(kind, parent) {
   const node = new Node(kind, 1);
@@ -61,7 +65,9 @@ class Conditional {
 Object.defineProperty(Conditional.prototype, "value", {
   configurable: true,
   enumerable: true,
-  get: function () { return this.held; },
+  get: function () {
+    return this.held;
+  },
   set: function (value) {
     if (value > 2) this.held = value;
     else this.small = value;
@@ -79,7 +85,16 @@ function Old(a) {
   this.a = a;
   this.b = 2;
 }
-Object.defineProperty(Old.prototype, "a", { get() { return this.x + 1; }, set(value) { this.x = value; this.y = this; }, configurable: true });
+Object.defineProperty(Old.prototype, "a", {
+  get() {
+    return this.x + 1;
+  },
+  set(value) {
+    this.x = value;
+    this.y = this;
+  },
+  configurable: true,
+});
 said.push(Object.keys(new Old(4)).join(), new Old(4).a, new Old(4).y.b);
 
 class Unused {
@@ -89,7 +104,14 @@ class Unused {
   }
 }
 function never() {
-  Object.defineProperty(Unused.prototype, "name", { get() { return 0; }, set(value) { this.hidden = value; } });
+  Object.defineProperty(Unused.prototype, "name", {
+    get() {
+      return 0;
+    },
+    set(value) {
+      this.hidden = value;
+    },
+  });
 }
 said.push(Object.keys(new Unused()).join(), new Unused().name + new Unused().other);
 if (said.length > 1000) never();
@@ -97,10 +119,18 @@ if (said.length > 1000) never();
 class Getter {
   constructor() {
     this.first = 1;
-    try { this.fixed = 2; } catch (error) { this.error = error.constructor.name; }
+    try {
+      this.fixed = 2;
+    } catch (error) {
+      this.error = error.constructor.name;
+    }
   }
 }
-Object.defineProperty(Getter.prototype, "fixed", { get() { return 7; } });
+Object.defineProperty(Getter.prototype, "fixed", {
+  get() {
+    return 7;
+  },
+});
 said.push(Object.keys(new Getter()).join(), new Getter().fixed, new Getter().error);
 
 class Twice {
@@ -109,9 +139,25 @@ class Twice {
     this.w = 1;
   }
 }
-Object.defineProperty(Twice.prototype, "v", { get() { return 1; }, set(v) { this.one = v; }, configurable: true });
+Object.defineProperty(Twice.prototype, "v", {
+  get() {
+    return 1;
+  },
+  set(v) {
+    this.one = v;
+  },
+  configurable: true,
+});
 said.push(Object.keys(new Twice(3)).join(), new Twice(3).v);
-Reflect.defineProperty(Twice.prototype, "v", { get() { return 2; }, set(v) { this.two = v; }, configurable: true });
+Reflect.defineProperty(Twice.prototype, "v", {
+  get() {
+    return 2;
+  },
+  set(v) {
+    this.two = v;
+  },
+  configurable: true,
+});
 said.push(Object.keys(new Twice(3)).join(), new Twice(3).v);
 Object.defineProperty(Twice.prototype, "v", { value: 4, writable: true });
 said.push(Object.keys(new Twice(3)).join(), new Twice(3).v);
@@ -122,6 +168,13 @@ let Held = class {
     this.q = 1;
   }
 };
-Object.defineProperty(Held.prototype, "p", { get() { return this.kept; }, set(v) { eval("this.kept = v + 1"); } });
+Object.defineProperty(Held.prototype, "p", {
+  get() {
+    return this.kept;
+  },
+  set(v) {
+    eval("this.kept = v + 1");
+  },
+});
 said.push(Object.keys(new Held(3)).join(), new Held(3).p);
 console.log(said.join("\n"));

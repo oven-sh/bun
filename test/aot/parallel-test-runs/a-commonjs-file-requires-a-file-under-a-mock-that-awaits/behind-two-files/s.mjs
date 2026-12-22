@@ -1,1 +1,1 @@
-export { store } from './store.mjs';
+export { store } from "./store.mjs";

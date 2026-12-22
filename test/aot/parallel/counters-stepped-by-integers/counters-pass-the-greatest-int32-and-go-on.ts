@@ -1,5 +1,6 @@
 function walk(limit: number, from: number, to: number, seen: number[]): string {
-  let sum = 0, turns = 0;
+  let sum = 0,
+    turns = 0;
   for (let i = from; i <= to; i++) {
     for (let j = i * 2; j <= limit; j += i) {
       seen[j & 7] = j;
@@ -10,10 +11,15 @@ function walk(limit: number, from: number, to: number, seen: number[]): string {
   return sum + " " + turns + " " + seen.join(",");
 }
 function down(limit: number, from: number, step: number, seen: number[]): string {
-  let turns = 0, last = 0;
+  let turns = 0,
+    last = 0;
   for (let i = 1; i <= 3; i++) {
     const by = step * i;
-    for (let j = from; j < limit && turns < 40; j += by) { seen[j & 3] = j; last = j; turns++; }
+    for (let j = from; j < limit && turns < 40; j += by) {
+      seen[j & 3] = j;
+      last = j;
+      turns++;
+    }
   }
   return turns + " " + last + " " + seen.join(",");
 }

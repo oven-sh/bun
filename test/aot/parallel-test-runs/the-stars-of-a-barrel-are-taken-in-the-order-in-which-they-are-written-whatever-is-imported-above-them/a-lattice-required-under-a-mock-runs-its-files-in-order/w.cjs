@@ -1,1 +1,2 @@
-console.log("SAID runs w"); exports.ofW = 2;
+console.log("SAID runs w");
+exports.ofW = 2;

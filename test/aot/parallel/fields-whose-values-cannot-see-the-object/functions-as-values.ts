@@ -52,8 +52,28 @@ const made: Arrows[] = [];
 for (let i = 0; i < 4; i++) made.push(new Arrows("n" + i, i));
 for (const it of made) {
   const { arrow, nested, plain, target, inherited, sum } = it;
-  console.log(arrow(), nested()()[0], nested()()[1](), plain(), plain.call(5 as any), target(), inherited(), sum(1), sum(1, 2, 3, 4), it.hidden());
-  console.log(arrow.name, nested.name, plain.name, it.named.name, it.walk.name, it.deferred.name, [...it.each()].join(), it.sum.length);
+  console.log(
+    arrow(),
+    nested()()[0],
+    nested()()[1](),
+    plain(),
+    plain.call(5 as any),
+    target(),
+    inherited(),
+    sum(1),
+    sum(1, 2, 3, 4),
+    it.hidden(),
+  );
+  console.log(
+    arrow.name,
+    nested.name,
+    plain.name,
+    it.named.name,
+    it.walk.name,
+    it.deferred.name,
+    [...it.each()].join(),
+    it.sum.length,
+  );
   it.table.set("renamed");
   console.log(it.table.get(), arrow(), it.list[0]());
 }

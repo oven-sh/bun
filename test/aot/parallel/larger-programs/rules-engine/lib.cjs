@@ -1,5 +1,5 @@
 // Rules over facts: patterns with variables, joins that are kept, an agenda by priority and age, actions that assert and retract, truth that is kept, explanations, queries
-'use strict';
+"use strict";
 function Fact(type, fields, id) {
   this.type = type;
   this.fields = fields;
@@ -11,15 +11,29 @@ function Fact(type, fields, id) {
 }
 Fact.prototype.toString = function () {
   var f = this.fields;
-  return this.type + '(' + Object.keys(f).map(function (k) {
-    return k + '=' + f[k];
-}).join(',') + ')';
+  return (
+    this.type +
+    "(" +
+    Object.keys(f)
+      .map(function (k) {
+        return k + "=" + f[k];
+      })
+      .join(",") +
+    ")"
+  );
 };
 Fact.prototype.key = function () {
   var f = this.fields;
-  return this.type + ':' + Object.keys(f).sort().map(function (k) {
-    return k + '=' + typeof f[k] + f[k];
-}).join(';');
+  return (
+    this.type +
+    ":" +
+    Object.keys(f)
+      .sort()
+      .map(function (k) {
+        return k + "=" + typeof f[k] + f[k];
+      })
+      .join(";")
+  );
 };
 function Pattern(type, tests, options) {
   this.type = type;
@@ -34,17 +48,18 @@ Pattern.prototype.match = function (fact, env) {
   if (fact.type !== this.type) return null;
   var out = null;
   for (var k in this.tests) {
-    var want = this.tests[k], have = fact.fields[k];
+    var want = this.tests[k],
+      have = fact.fields[k];
     if (have === undefined) return null;
-    if (typeof want === 'function') {
+    if (typeof want === "function") {
       if (!want(have, out || env)) return null;
-  } else if (typeof want === 'string' && want[0] === '?') {
+    } else if (typeof want === "string" && want[0] === "?") {
       var bound = (out || env)[want];
       if (bound === undefined) {
         out = out || Object.assign({}, env);
         out[want] = have;
-    } else if (bound !== have) return null;
-  } else if (want !== have) return null;
+      } else if (bound !== have) return null;
+    } else if (want !== have) return null;
   }
   if (this.guard && !this.guard(out || env)) return null;
   out = out || Object.assign({}, env);
@@ -65,9 +80,14 @@ function Activation(rule, env, facts, age) {
   this.env = env;
   this.facts = facts;
   this.age = age;
-  this.key = rule.name + '|' + facts.map(function (f) {
-    return f ? f.id : '-';
-}).join();
+  this.key =
+    rule.name +
+    "|" +
+    facts
+      .map(function (f) {
+        return f ? f.id : "-";
+      })
+      .join();
 }
 function Engine() {
   this.facts = new Map();
@@ -81,28 +101,34 @@ function Engine() {
   this.log = [];
   this.current = null;
   this.listeners = {
-    assert: [], retract: [], fire: []
-};
+    assert: [],
+    retract: [],
+    fire: [],
+  };
   this.clock = 0;
 }
 Engine.prototype.on = function (event, f) {
-  if (!this.listeners[event]) throw new TypeError('no event ' + event);
+  if (!this.listeners[event]) throw new TypeError("no event " + event);
   this.listeners[event].push(f);
   return this;
 };
 Engine.prototype.tell = function (event, what) {
-  for (var i = 0; i < this.listeners[event].length; i++) this.listeners[event][i].call(this,
-    what);
+  for (var i = 0; i < this.listeners[event].length; i++) this.listeners[event][i].call(this, what);
 };
 Engine.prototype.rule = function (name, when, then, options) {
-  if (this.rules.some(function (r) {
-    return r.name === name;
-})) throw new TypeError('rule twice: ' + name);
+  if (
+    this.rules.some(function (r) {
+      return r.name === name;
+    })
+  )
+    throw new TypeError("rule twice: " + name);
   this.rules.push(new Rule(name, when, then, options));
   return this;
 };
 Engine.prototype.assert = function (type, fields) {
-  var fact = new Fact(type, fields, this.next), key = fact.key(), old = this.keys.get(key);
+  var fact = new Fact(type, fields, this.next),
+    key = fact.key(),
+    old = this.keys.get(key);
   if (old) {
     if (!this.current) old.given = true;
     else this.support(old);
@@ -116,7 +142,7 @@ Engine.prototype.assert = function (type, fields) {
   else this.byType.set(type, [fact]);
   if (this.current) this.support(fact);
   else fact.given = true;
-  this.tell('assert', fact);
+  this.tell("assert", fact);
   this.activate(fact);
   return fact;
 };
@@ -127,12 +153,15 @@ Engine.prototype.support = function (fact) {
     return;
   }
   var s = {
-    rule: a.rule.name, facts: a.facts.filter(Boolean), of: fact, gone: false
-};
+    rule: a.rule.name,
+    facts: a.facts.filter(Boolean),
+    of: fact,
+    gone: false,
+  };
   fact.because.push(s);
   s.facts.forEach(function (f) {
     f.supports.push(s);
-});
+  });
 };
 Engine.prototype.retract = function (fact) {
   if (!fact.alive) return false;
@@ -143,17 +172,17 @@ Engine.prototype.retract = function (fact) {
   list.splice(list.indexOf(fact), 1);
   this.agenda = this.agenda.filter(function (a) {
     return a.facts.indexOf(fact) < 0;
-});
-  this.tell('retract', fact);
+  });
+  this.tell("retract", fact);
   var self = this;
   fact.supports.forEach(function (s) {
     if (s.gone || !s.of.alive) return;
     s.gone = true;
     s.of.because = s.of.because.filter(function (x) {
       return x !== s;
-  });
+    });
     if (!s.of.given && !s.of.because.length) self.retract(s.of);
-});
+  });
   this.reactivate(fact);
   return true;
 };
@@ -185,40 +214,65 @@ Engine.prototype.join = function (rule, i, env, facts, must, found) {
 Engine.prototype.activate = function (fact) {
   var self = this;
   this.rules.forEach(function (rule) {
-    if (!rule.when.some(function (p) {
-      return p.type === fact.type;
-  })) return;
-    if (rule.when.some(function (p) {
-      return p.negated && p.type === fact.type;
-  })) self.agenda = self.agenda.filter(function (a) {
-      return a.rule !== rule || rule.when.every(function (p) {
-        return !p.negated || p.type !== fact.type || !p.match(fact, a.env);
-    });
-  });
+    if (
+      !rule.when.some(function (p) {
+        return p.type === fact.type;
+      })
+    )
+      return;
+    if (
+      rule.when.some(function (p) {
+        return p.negated && p.type === fact.type;
+      })
+    )
+      self.agenda = self.agenda.filter(function (a) {
+        return (
+          a.rule !== rule ||
+          rule.when.every(function (p) {
+            return !p.negated || p.type !== fact.type || !p.match(fact, a.env);
+          })
+        );
+      });
     var found = [];
-    self.join(rule, 0, {}, [], rule.when.some(function (p) {
-      return !p.negated && p.type === fact.type;
-  }) ? fact : null, found);
+    self.join(
+      rule,
+      0,
+      {},
+      [],
+      rule.when.some(function (p) {
+        return !p.negated && p.type === fact.type;
+      })
+        ? fact
+        : null,
+      found,
+    );
     self.enqueue(rule, found);
-});
+  });
 };
 Engine.prototype.reactivate = function (fact) {
   var self = this;
   this.rules.forEach(function (rule) {
-    if (!rule.when.some(function (p) {
-      return p.negated && p.type === fact.type;
-  })) return;
+    if (
+      !rule.when.some(function (p) {
+        return p.negated && p.type === fact.type;
+      })
+    )
+      return;
     var found = [];
     self.join(rule, 0, {}, [], null, found);
     self.enqueue(rule, found);
-});
+  });
 };
 Engine.prototype.enqueue = function (rule, found) {
   for (var i = 0; i < found.length; i++) {
     var a = new Activation(rule, found[i].env, found[i].facts, ++this.clock);
-    if (this.done.has(a.key) || this.agenda.some(function (b) {
-      return b.key === a.key;
-  })) continue;
+    if (
+      this.done.has(a.key) ||
+      this.agenda.some(function (b) {
+        return b.key === a.key;
+      })
+    )
+      continue;
     this.agenda.push(a);
   }
 };
@@ -227,9 +281,9 @@ Engine.prototype.run = function (limit) {
     if (!this.agenda.length) return n;
     var best = 0;
     for (var i = 1; i < this.agenda.length; i++) {
-      var a = this.agenda[i], b = this.agenda[best];
-      if (a.rule.priority > b.rule.priority || (a.rule.priority === b.rule.priority &&
-        a.age > b.age)) best = i;
+      var a = this.agenda[i],
+        b = this.agenda[best];
+      if (a.rule.priority > b.rule.priority || (a.rule.priority === b.rule.priority && a.age > b.age)) best = i;
     }
     var act = this.agenda.splice(best, 1)[0];
     this.done.add(act.key);
@@ -237,33 +291,51 @@ Engine.prototype.run = function (limit) {
     act.rule.fired++;
     this.steps++;
     this.current = act;
-    this.tell('fire', act);
+    this.tell("fire", act);
     try {
       act.rule.then.call(this, act.env, act.facts);
-  } catch (e) {
-      this.log.push(act.rule.name + ' failed: ' + e.message);
-  } finally {
+    } catch (e) {
+      this.log.push(act.rule.name + " failed: " + e.message);
+    } finally {
       this.current = null;
     }
   }
-  throw new RangeError('rules do not end');
+  throw new RangeError("rules do not end");
 };
 Engine.prototype.query = function () {
-  var patterns = [].slice.call(arguments), found = [];
+  var patterns = [].slice.call(arguments),
+    found = [];
   this.join({ when: patterns }, 0, {}, [], null, found);
   return found.map(function (f) {
     return f.env;
-});
+  });
 };
 Engine.prototype.explain = function (fact, depth) {
   depth = depth || 0;
-  var pad = '  '.repeat(depth), self = this;
-  if (depth > 6) return pad + '...\n';
-  return pad + fact + (fact.given ? ' given' : '') + '\n' + fact.because.map(function (s) {
-    return pad + ' by ' + s.rule + '\n' + s.facts.map(function (f) {
-      return self.explain(f, depth + 1);
-  }).join('');
-}).join('');
+  var pad = "  ".repeat(depth),
+    self = this;
+  if (depth > 6) return pad + "...\n";
+  return (
+    pad +
+    fact +
+    (fact.given ? " given" : "") +
+    "\n" +
+    fact.because
+      .map(function (s) {
+        return (
+          pad +
+          " by " +
+          s.rule +
+          "\n" +
+          s.facts
+            .map(function (f) {
+              return self.explain(f, depth + 1);
+            })
+            .join("")
+        );
+      })
+      .join("")
+  );
 };
 function P(type, tests, options) {
   return new Pattern(type, tests || {}, options);

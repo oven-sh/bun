@@ -25,4 +25,9 @@ tagOfOne();
 tagsOfTwo();
 tagsOfTwo();
 console.log(only.data, table.data);
-console.log(kept.length, kept.every((strings, index) => strings === kept[index % 2]), kept[0] === kept[1], kept[0].raw.join());
+console.log(
+  kept.length,
+  kept.every((strings, index) => strings === kept[index % 2]),
+  kept[0] === kept[1],
+  kept[0].raw.join(),
+);

@@ -14,7 +14,16 @@ function split(key, value) {
   return (key.bits | 0x80000000) + (4294967295 >>> (value & 7)) + (2147483648 >> (value & 3)) + (key.bits << 33);
 }
 function odd(value) {
-  return [value & 1e12, value | -4294967297, value ^ 0.5, value & NaN, value >>> 4294967297, value << -1, 1e300 & value, Infinity | value].join("/");
+  return [
+    value & 1e12,
+    value | -4294967297,
+    value ^ 0.5,
+    value & NaN,
+    value >>> 4294967297,
+    value << -1,
+    1e300 & value,
+    Infinity | value,
+  ].join("/");
 }
 function big(value) {
   try {

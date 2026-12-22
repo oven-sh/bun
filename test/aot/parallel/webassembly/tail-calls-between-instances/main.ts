@@ -26,12 +26,20 @@ async function moduleAt(path: string) {
 }
 
 const other = new WebAssembly.Instance(await moduleAt(otherPath)).exports;
-const e = new WebAssembly.Instance(await moduleAt(path), { other, env: { twice: (n: number) => n * 2 } }).exports as any;
+const e = new WebAssembly.Instance(await moduleAt(path), { other, env: { twice: (n: number) => n * 2 } })
+  .exports as any;
 console.log("peekThenOwn", e.peekThenOwn(0), e.peekThenOwn(1));
-console.log("indirectThenOwn", e.indirectThenOwn(0, 0), e.indirectThenOwn(1, 0), e.indirectThenOwn(2, 21), outcomeOf(() => e.indirectThenOwn(3, 0)));
+console.log(
+  "indirectThenOwn",
+  e.indirectThenOwn(0, 0),
+  e.indirectThenOwn(1, 0),
+  e.indirectThenOwn(2, 21),
+  outcomeOf(() => e.indirectThenOwn(3, 0)),
+);
 console.log("twiceThenOwn", e.twiceThenOwn(4));
 console.log("count", e.count(0, 1), e.count(10, 0), e.count(5000000, 0));
 console.log("spreadThenOwn", e.spreadThenOwn(1), e.spreadThenOwn(-3));
 let total = 0;
-for (let i = 0; i < 20000; i++) total = (total + e.peekThenOwn(i & 1) + e.indirectThenOwn(i % 3, i & 7) + e.twiceThenOwn(i) + e.spreadThenOwn(i)) | 0;
+for (let i = 0; i < 20000; i++)
+  total = (total + e.peekThenOwn(i & 1) + e.indirectThenOwn(i % 3, i & 7) + e.twiceThenOwn(i) + e.spreadThenOwn(i)) | 0;
 console.log("many", total);

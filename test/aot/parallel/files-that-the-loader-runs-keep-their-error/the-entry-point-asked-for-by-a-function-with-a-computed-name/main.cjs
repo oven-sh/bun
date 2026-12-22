@@ -6,9 +6,13 @@ function loadLater(name) {
   return require(name);
 }
 if (globalThis.runs === 1) {
-  process.on("uncaughtException", (error) => {
+  process.on("uncaughtException", error => {
     console.log("caught:", error.message);
-    try { console.log("again:", loadLater("./main" + ".cjs").value, total); } catch (second) { console.log("again threw:", second.message, second === error, total, globalThis.runs); }
+    try {
+      console.log("again:", loadLater("./main" + ".cjs").value, total);
+    } catch (second) {
+      console.log("again threw:", second.message, second === error, total, globalThis.runs);
+    }
   });
   throw new Error("first run");
 }

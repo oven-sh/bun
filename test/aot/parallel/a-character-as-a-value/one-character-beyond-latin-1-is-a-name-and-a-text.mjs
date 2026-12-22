@@ -13,7 +13,15 @@ console.log(
     .join(),
 );
 console.log(Reflect.ownKeys(object).join(), Object.getOwnPropertyNames(object).join());
-console.log(object.π, object["π"], object[chosen], object[made], object[cut], chosen in object, Object.hasOwn(object, made));
+console.log(
+  object.π,
+  object["π"],
+  object[chosen],
+  object[made],
+  object[cut],
+  chosen in object,
+  Object.hasOwn(object, made),
+);
 
 // The keys that were listed are keys again.
 const copy = {};
@@ -26,8 +34,23 @@ console.log(Object.keys(copy).join(), "π" in copy, copy.中);
 // A text of one such character as a value.
 const text = "π";
 const list = [text, "中", "π", made, cut];
-console.log(list.indexOf("π"), list.lastIndexOf(chosen), list.includes("中"), text === chosen, text + chosen + made, [...new Set(list)].join());
-console.log(text.charAt(0) === text, "aπb".charAt(1) === text, cut === chosen, "aπb".slice(1, 2) === "π", "aπb".substring(1, 2), made === text, made.codePointAt(0));
+console.log(
+  list.indexOf("π"),
+  list.lastIndexOf(chosen),
+  list.includes("中"),
+  text === chosen,
+  text + chosen + made,
+  [...new Set(list)].join(),
+);
+console.log(
+  text.charAt(0) === text,
+  "aπb".charAt(1) === text,
+  cut === chosen,
+  "aπb".slice(1, 2) === "π",
+  "aπb".substring(1, 2),
+  made === text,
+  made.codePointAt(0),
+);
 const map = new Map([[text, 1]]);
 map.set(cut, 2);
 map.set(made, 3);
@@ -46,7 +69,16 @@ class Circle {
   }
 }
 const circle = new Circle();
-console.log(Object.keys(circle).join(), circle.ω, Circle.中, circle.λ(), circle.λ.name, circle.λ.name === "λ", JSON.stringify(circle), JSON.stringify(object));
+console.log(
+  Object.keys(circle).join(),
+  circle.ω,
+  Circle.中,
+  circle.λ(),
+  circle.λ.name,
+  circle.λ.name === "λ",
+  JSON.stringify(circle),
+  JSON.stringify(object),
+);
 console.log(Object.getOwnPropertyNames(Circle.prototype).join(), Object.getOwnPropertyNames(Circle).includes("中"));
 const { π, ...rest } = object;
 console.log(π, Object.keys(rest).join(), rest.中);

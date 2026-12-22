@@ -3,7 +3,10 @@ const key = require.resolve("./lib.mjs");
 test("made up", async () => {
   vi.doMock("./dep.mjs", () => ({ d: "mocked d" }));
   require("./lib.mjs");
-  vi.doMock("./lib.mjs", async () => { await 0; return { a: "mocked", n: -1 }; });
+  vi.doMock("./lib.mjs", async () => {
+    await 0;
+    return { a: "mocked", n: -1 };
+  });
   vi.doUnmock("./dep.mjs");
   await import("./reader.mjs").catch(() => {});
   require.cache[key] = { exports: { a: "fake" } };

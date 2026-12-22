@@ -3,9 +3,25 @@
 const out = [];
 const log = text => out.push(String(text));
 
-log(typeof Promise.allKeyed + " " + typeof Promise.allSettledKeyed + " " + ("allKeyed" in Promise) + " " + Object.getOwnPropertyNames(Promise).filter(name => name.endsWith("Keyed")).length);
-try { await Promise.allKeyed({ a: 1 }); } catch (error) { log(error.constructor.name); }
-try { await Promise.allSettledKeyed({ a: 1 }); } catch (error) { log(error.constructor.name); }
+log(
+  typeof Promise.allKeyed +
+    " " +
+    typeof Promise.allSettledKeyed +
+    " " +
+    ("allKeyed" in Promise) +
+    " " +
+    Object.getOwnPropertyNames(Promise).filter(name => name.endsWith("Keyed")).length,
+);
+try {
+  await Promise.allKeyed({ a: 1 });
+} catch (error) {
+  log(error.constructor.name);
+}
+try {
+  await Promise.allSettledKeyed({ a: 1 });
+} catch (error) {
+  log(error.constructor.name);
+}
 log((await Promise.all([1, Promise.resolve(2)])).join());
 log(JSON.stringify(await Promise.allSettled([Promise.reject(3)])));
 

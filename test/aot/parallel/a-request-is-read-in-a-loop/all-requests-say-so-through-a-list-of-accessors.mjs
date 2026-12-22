@@ -18,7 +18,8 @@ const handled = Promise.withResolvers();
 async function handle(req, res) {
   begins();
   told = new Set();
-  let chunks = 0, bytes = 0;
+  let chunks = 0,
+    bytes = 0;
   try {
     for await (const chunk of req) {
       chunks++;

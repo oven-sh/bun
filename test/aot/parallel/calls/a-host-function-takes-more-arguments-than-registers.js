@@ -1,10 +1,22 @@
 // A function of the host or of the engine, called with more arguments than the convention has registers for, or with as many as a list holds: the call has its count in a register and some arguments on the stack.
 // EVERY ARGUMENT ARRIVES, IN ITS PLACE, WITH `this`; what the function throws goes up through the call; what it calls back runs and may throw; a collection in the middle of it finds the arguments; a list that is too long is refused as plain Bun refuses it.
 // The callees come out of a table that text which the build has not seen has shuffled, so no call knows its callee.
-const table = new Function("return [Math.max, Math.min, Math.hypot, String.fromCharCode, Array.of, Array.prototype.concat, Array.prototype.push, Array.prototype.unshift, Array.prototype.splice, String.prototype.concat, Object.assign, Reflect.apply, Array.prototype.includes, Math.imul]")();
-const [max, min, hypot, fromCharCode, of, concat, push, unshift, splice, concatText, assign, apply, includes, imul] = table;
+const table = new Function(
+  "return [Math.max, Math.min, Math.hypot, String.fromCharCode, Array.of, Array.prototype.concat, Array.prototype.push, Array.prototype.unshift, Array.prototype.splice, String.prototype.concat, Object.assign, Reflect.apply, Array.prototype.includes, Math.imul]",
+)();
+const [max, min, hypot, fromCharCode, of, concat, push, unshift, splice, concatText, assign, apply, includes, imul] =
+  table;
 const lines = [];
-const say = (name, value) => lines.push(name + ": " + (Array.isArray(value) ? "[" + value.join(",") + "]" : typeof value === "object" && value ? JSON.stringify(value) : String(value)));
+const say = (name, value) =>
+  lines.push(
+    name +
+      ": " +
+      (Array.isArray(value)
+        ? "[" + value.join(",") + "]"
+        : typeof value === "object" && value
+          ? JSON.stringify(value)
+          : String(value)),
+  );
 
 // By count, from none to twelve: the same callee at calls of every width.
 say("of 0", of());
@@ -40,45 +52,73 @@ say("includes of too many", includes.call([1, 2, 3], 3, 0, "x", "y", "z", "w"));
 
 // As many as a list holds.
 for (const length of [0, 1, 3, 4, 5, 6, 7, 8, 9, 16, 17, 100, 1000, 20000]) {
-    const numbers = Array.from({ length }, (_, i) => (i * 7919) % 1009);
-    say("max of a list of " + length, max(...numbers));
-    say("max behind two of a list of " + length, max(-1, 2000 - length, ...numbers));
-    say("the last of a list of " + length, of(...numbers).at(-1));
-    say("apply of a list of " + length, apply(min, null, numbers));
+  const numbers = Array.from({ length }, (_, i) => (i * 7919) % 1009);
+  say("max of a list of " + length, max(...numbers));
+  say("max behind two of a list of " + length, max(-1, 2000 - length, ...numbers));
+  say("the last of a list of " + length, of(...numbers).at(-1));
+  say("apply of a list of " + length, apply(min, null, numbers));
 }
 
 // What it throws goes up, from an argument in a register and from one on the stack, and the arguments in front have been asked in their order.
 for (const place of [0, 3, 4, 5, 8]) {
-    const asked = [];
-    const numbers = Array.from({ length: 9 }, (_, i) => ({ valueOf() { asked.push(i); if (i === place) throw new RangeError("the argument at " + i); return i; } }));
-    try {
-        say("max that throws", max(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5], numbers[6], numbers[7], numbers[8]));
-    } catch (error) {
-        say("thrown", error.constructor.name + " " + error.message + " behind " + asked.join(""));
-    }
+  const asked = [];
+  const numbers = Array.from({ length: 9 }, (_, i) => ({
+    valueOf() {
+      asked.push(i);
+      if (i === place) throw new RangeError("the argument at " + i);
+      return i;
+    },
+  }));
+  try {
+    say(
+      "max that throws",
+      max(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5], numbers[6], numbers[7], numbers[8]),
+    );
+  } catch (error) {
+    say("thrown", error.constructor.name + " " + error.message + " behind " + asked.join(""));
+  }
 }
 
 // What it calls back calls such a function itself, eight deep.
-function deep(n) { return { valueOf() { return n ? max(0, 1, 2, 3, 4, deep(n - 1), n) : 40; } }; }
+function deep(n) {
+  return {
+    valueOf() {
+      return n ? max(0, 1, 2, 3, 4, deep(n - 1), n) : 40;
+    },
+  };
+}
 say("eight deep", max(1, 2, 3, 4, 5, 6, deep(8)));
 
 // A collection in the middle finds the arguments that lie on the stack alone.
-const fresh = n => ({ valueOf() { for (let i = 0; i < 20000; i++) ({ i, n, text: "t" + i }); if (typeof Bun !== "undefined") Bun.gc(true); return n; } });
+const fresh = n => ({
+  valueOf() {
+    for (let i = 0; i < 20000; i++) ({ i, n, text: "t" + i });
+    if (typeof Bun !== "undefined") Bun.gc(true);
+    return n;
+  },
+});
 say("behind collections", of(fresh(1), fresh(2), fresh(3), fresh(4), fresh(5), fresh(6), fresh(7)).map(Number));
-say("max behind collections", max(fresh(1), fresh(2), fresh(3), fresh(4), { valueOf: () => 50 }, fresh(6), { valueOf: () => 7 }));
+say(
+  "max behind collections",
+  max(fresh(1), fresh(2), fresh(3), fresh(4), { valueOf: () => 50 }, fresh(6), { valueOf: () => 7 }),
+);
 
 // In tail position, and as a method of an object that is only known when the program runs.
-function inTailPosition(a, b, c, d, e, f) { return max(a, b, c, d, e, f, 0); }
+function inTailPosition(a, b, c, d, e, f) {
+  return max(a, b, c, d, e, f, 0);
+}
 say("in tail position", inTailPosition(1, 2, 3, 9, 5, 6));
-const holder = new Function("of", "return { of, name: 'holder' }")(function (...all) { return this.name + all.length; });
+const holder = new Function("of", "return { of, name: 'holder' }")(function (...all) {
+  return this.name + all.length;
+});
 holder.native = of;
 say("as a method", holder.native(1, 2, 3, 4, 5, 6, 7));
 say("a function of the program beside it", holder.of(1, 2, 3, 4, 5, 6, 7));
 
 // A list that is too long.
 try {
-    say("a list of three million", max(...new Array(3000000).fill(1)));
+  say("a list of three million", max(...new Array(3000000).fill(1)));
 } catch (error) {
-    say("a list of three million", error.constructor.name);
+  say("a list of three million", error.constructor.name);
 }
 console.log(lines.join("\n"));

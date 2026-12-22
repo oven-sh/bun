@@ -1,7 +1,11 @@
 class Watcher {
   held: (() => number) | undefined;
   changes = 0;
-  watch(f: () => number): number { if (this.held !== f) this.changes++; this.held = f; return f(); }
+  watch(f: () => number): number {
+    if (this.held !== f) this.changes++;
+    this.held = f;
+    return f();
+  }
 }
 const watcher = new Watcher();
 const steady = () => 1;

@@ -11,5 +11,10 @@ function scan(text: string, turns: number, stop: number): number {
   }
   return sum * 1000 + text.charCodeAt(1);
 }
-const idle = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
-console.log(scan(idle, Number("0"), Number("0")), scan(read, Number("9"), Number("0")), scan(read, Number("9"), Number("3")));
+const idle = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
+console.log(
+  scan(idle, Number("0"), Number("0")),
+  scan(read, Number("9"), Number("0")),
+  scan(read, Number("9"), Number("3")),
+);

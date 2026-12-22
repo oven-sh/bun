@@ -1,5 +1,6 @@
 import { mock, test } from "bun:test";
-let calls = 0, asked;
+let calls = 0,
+  asked;
 const seen = [];
 mock.module("./kiln.js", async () => {
   calls++;

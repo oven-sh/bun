@@ -10,7 +10,11 @@ const size = Number(process.env.SIZE ?? 2),
 const all = Array.from({ length: size }, (_, at) => at);
 const out = [];
 for (let copy = 0; copy < copies; copy++) {
-  out.push(`function run${copy}(limit: number) {`, `  let ${all.map(at => `x${at} = () => ${at}`).join(", ")};`, "  for (let i = 0; i < limit; i++) {");
+  out.push(
+    `function run${copy}(limit: number) {`,
+    `  let ${all.map(at => `x${at} = () => ${at}`).join(", ")};`,
+    "  for (let i = 0; i < limit; i++) {",
+  );
   for (let at = size - 1; at > 0; at--) out.push(`    x${at} = x${at - 1};`);
   out.push("  }", `  return ${all.map(at => `x${at}()`).join(" + ")};`, "}");
 }

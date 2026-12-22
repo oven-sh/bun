@@ -36,16 +36,34 @@ function attempt(label, answers, makeRun) {
   console.log(`${label}: ${outcome}, ${target.count}: ${log.join(", ")}`);
 }
 attempt("strict, the name stays", [], shelf => {
-  with (shelf) return class { static run() { count = 2; } }.run;
+  with (shelf)
+    return class {
+      static run() {
+        count = 2;
+      }
+    }.run;
 });
 attempt("strict, the second answer is no", [true, false], shelf => {
-  with (shelf) return class { static run() { count = 2; } }.run;
+  with (shelf)
+    return class {
+      static run() {
+        count = 2;
+      }
+    }.run;
 });
 attempt("sloppy, the second answer is no", [true, false], shelf => {
-  with (shelf) return function () { count = 2; };
+  with (shelf)
+    return function () {
+      count = 2;
+    };
 });
 attempt("strict, read and store", [true, false], shelf => {
-  with (shelf) return class { static run() { count += 2; } }.run;
+  with (shelf)
+    return class {
+      static run() {
+        count += 2;
+      }
+    }.run;
 });
 /* Output:
 strict, the name stays: stored, 2: has count, get Symbol(Symbol.unscopables), has count, set count, describe count, define count

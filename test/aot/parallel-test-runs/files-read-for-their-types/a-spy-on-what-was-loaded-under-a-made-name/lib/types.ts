@@ -1,2 +1,4 @@
-export interface Shape { side: number }
+export interface Shape {
+  side: number;
+}
 export type Name = string;

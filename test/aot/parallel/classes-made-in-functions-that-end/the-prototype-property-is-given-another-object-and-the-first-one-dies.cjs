@@ -2,13 +2,21 @@
 const out = [];
 function makeFlag(tag) {
   var silk = { text: "flag" + tag, rows: new Array(500).fill(tag) };
-  function Flag(n) { this.n = n + silk.rows.length; }
-  Flag.prototype.name = function () { return silk.text + ":" + this.n; };
+  function Flag(n) {
+    this.n = n + silk.rows.length;
+  }
+  Flag.prototype.name = function () {
+    return silk.text + ":" + this.n;
+  };
   return Flag;
 }
 const Flag = makeFlag(1);
 out.push(new Flag(1).name());
-Flag.prototype = { name: function () { return "second:" + this.n; } };
+Flag.prototype = {
+  name: function () {
+    return "second:" + this.n;
+  },
+};
 setTimeout(() => {
   Bun.gc(true);
   setTimeout(() => {

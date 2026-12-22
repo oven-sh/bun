@@ -11,7 +11,16 @@ const ways = {
   "the URL itself and a name": () => import(new URL("./rows/", import.meta.url) + pick("four.mjs")),
   "a path joined with a name": () => import(path.join(folder, pick("five.mjs"))),
   "the folder of the file joined with two names": () => import(path.join(here, "rows", pick("six.mjs"))),
-  "up from the path in the own URL": () => import(path.join(fileURLToPath(import.meta.url), "..", "rows", pick("one.mjs"))),
-  "a URL against a URL": () => import(path.resolve(fileURLToPath(new URL("rows", new URL("./", import.meta.url))), pick("two.mjs"))),
+  "up from the path in the own URL": () =>
+    import(path.join(fileURLToPath(import.meta.url), "..", "rows", pick("one.mjs"))),
+  "a URL against a URL": () =>
+    import(path.resolve(fileURLToPath(new URL("rows", new URL("./", import.meta.url))), pick("two.mjs"))),
 };
-for (const [way, load] of Object.entries(ways)) console.log(way + ":", await load().then(module => module.row, error => error.name));
+for (const [way, load] of Object.entries(ways))
+  console.log(
+    way + ":",
+    await load().then(
+      module => module.row,
+      error => error.name,
+    ),
+  );

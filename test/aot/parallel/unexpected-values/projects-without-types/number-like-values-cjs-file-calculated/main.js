@@ -2,9 +2,12 @@ import * as math from "./math.js";
 import numbers from "./numbers.cjs";
 import { show } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 let checksum = 0;
 for (let i = 0; i < 2000; i++) {

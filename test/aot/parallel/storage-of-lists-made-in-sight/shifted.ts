@@ -16,7 +16,11 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function shifted(i: number) { const t = [1, 2, 3, 4]; t.shift(); return t[i & 3]; }
+function shifted(i: number) {
+  const t = [1, 2, 3, 4];
+  t.shift();
+  return t[i & 3];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("shifted", i, shifted(i));

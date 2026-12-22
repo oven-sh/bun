@@ -12,22 +12,38 @@ console.log(readInLoop(50));
 Error.captureStackTrace(A);
 console.log(readInLoop(50), typeof A.stack, A.other);
 A.stack = "mine";
-console.log(readInLoop(3), Object.keys(A).join(), Reflect.ownKeys(A).filter(key => !key.startsWith("original")).join());
+console.log(
+  readInLoop(3),
+  Object.keys(A).join(),
+  Reflect.ownKeys(A)
+    .filter(key => !key.startsWith("original"))
+    .join(),
+);
 
 class B {
   static first = 1;
   static stack = 2;
   static last = 3;
-  static next() { return B.stack + B.last; }
+  static next() {
+    return B.stack + B.last;
+  }
 }
 console.log(B.next());
 Object.keys(B);
 Error.captureStackTrace(B);
-console.log(typeof B.next(), B.next() === 5, Reflect.ownKeys(B).filter(key => !key.startsWith("original")).join());
+console.log(
+  typeof B.next(),
+  B.next() === 5,
+  Reflect.ownKeys(B)
+    .filter(key => !key.startsWith("original"))
+    .join(),
+);
 
 class C {
   static stack = "held";
-  static take() { return this.stack; }
+  static take() {
+    return this.stack;
+  }
 }
 class D extends C {}
 console.log(C.take(), D.take(), D.stack);
@@ -51,7 +67,9 @@ const capture = Error.captureStackTrace;
 class F {
   static stack = 1;
   static #hidden = 2;
-  static get hidden() { return F.#hidden; }
+  static get hidden() {
+    return F.#hidden;
+  }
 }
 capture(F);
 console.log(typeof F.stack, F.hidden, Object.getOwnPropertyDescriptor(F, "stack").enumerable);

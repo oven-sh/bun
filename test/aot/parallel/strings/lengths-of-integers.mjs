@@ -1,8 +1,12 @@
 // The length of a number's string: digits at every border, in and outside loops, of numbers that are no integers too.
-const edges = [0, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000, 99999, 100000, 999999, 1000000, 9999999, 10000000, 99999999, 100000000, 999999999, 1000000000, 2147483647];
+const edges = [
+  0, 1, 9, 10, 99, 100, 999, 1000, 9999, 10000, 99999, 100000, 999999, 1000000, 9999999, 10000000, 99999999, 100000000,
+  999999999, 1000000000, 2147483647,
+];
 function small(turns) {
   let n = 0;
-  for (let k = 0; k < turns; k++) n = (n * 7 + String(k % 1000).length + (k % 100 + "").length + ("" + (k & 15)).length + `${k & 255}`.length) | 0;
+  for (let k = 0; k < turns; k++)
+    n = (n * 7 + String(k % 1000).length + ((k % 100) + "").length + ("" + (k & 15)).length + `${k & 255}`.length) | 0;
   return n;
 }
 function wide(turns) {
@@ -32,11 +36,12 @@ function kept(turns) {
 }
 function noIntegers(turns) {
   let n = 0;
-  for (let k = 0; k < turns; k++) n += String(k / 4).length + String(-(k % 3)).length + String(k * 1e15).length + (k % 37).toString(2).length;
+  for (let k = 0; k < turns; k++)
+    n += String(k / 4).length + String(-(k % 3)).length + String(k * 1e15).length + (k % 37).toString(2).length;
   return n;
 }
 function outsideLoops(v) {
-  return String(v & 7).length + String(v & 63).length + String(v & 1023).length + (v % 10 + "").length;
+  return String(v & 7).length + String(v & 63).length + String(v & 1023).length + ((v % 10) + "").length;
 }
 function frames(turns) {
   let text = "";

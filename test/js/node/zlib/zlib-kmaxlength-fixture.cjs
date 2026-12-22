@@ -12,13 +12,15 @@ const encoded = Buffer.from(encodedHex, "hex");
 
 assert.throws(() => zlib[syncName](encoded), RangeError, `${syncName} should throw RangeError`);
 
-util.promisify(zlib[asyncName])(encoded).then(
-  () => {
-    console.error(`expected ${asyncName} to reject`);
-    process.exit(1);
-  },
-  err => {
-    assert.ok(err instanceof RangeError, `expected ${asyncName} to reject with RangeError, got ${err}`);
-    console.log("ok");
-  },
-);
+util
+  .promisify(zlib[asyncName])(encoded)
+  .then(
+    () => {
+      console.error(`expected ${asyncName} to reject`);
+      process.exit(1);
+    },
+    err => {
+      assert.ok(err instanceof RangeError, `expected ${asyncName} to reject with RangeError, got ${err}`);
+      console.log("ok");
+    },
+  );

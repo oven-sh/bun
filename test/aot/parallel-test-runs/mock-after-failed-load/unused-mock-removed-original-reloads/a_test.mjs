@@ -1,6 +1,10 @@
 import { test, vi } from "bun:test";
 const log = [];
-const outcome = load => Promise.resolve(load).then(it => String(it.served ?? it.dough), error => error.message);
+const outcome = load =>
+  Promise.resolve(load).then(
+    it => String(it.served ?? it.dough),
+    error => error.message,
+  );
 test("the dough fails once", async () => {
   vi.doMock("./dough.mjs", async original => {
     log.push("factory");

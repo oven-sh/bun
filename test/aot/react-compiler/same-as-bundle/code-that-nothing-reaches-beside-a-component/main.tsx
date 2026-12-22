@@ -5,5 +5,13 @@ import { useFirst, useSecond } from "./between-two.jsx";
 import { useRequired } from "./a-function-in-front.jsx";
 
 for (const a of [1, 1, 2]) {
-  console.log(JSON.stringify([render(useLabel, a), render(useArrow, a), render(useFirst, a), render(useSecond, a), render(useRequired, a)]));
+  console.log(
+    JSON.stringify([
+      render(useLabel, a),
+      render(useArrow, a),
+      render(useFirst, a),
+      render(useSecond, a),
+      render(useRequired, a),
+    ]),
+  );
 }

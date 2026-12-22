@@ -19,9 +19,13 @@ const server = http.createServer((req, res) => {
     if (direct) req._events[name] = nothing;
     else if (name !== "data") req.on(name, nothing);
   }
-  said.push(`${direct ? "stored" : "added"} ${order.join()}: keys ${Object.keys(req._events).join()} . names ${req.eventNames().join()} . count ${req._eventsCount}`);
+  said.push(
+    `${direct ? "stored" : "added"} ${order.join()}: keys ${Object.keys(req._events).join()} . names ${req.eventNames().join()} . count ${req._eventsCount}`,
+  );
   for (const name of order) if (!direct && name !== "data") req.removeListener(name, nothing);
-  said.push(`  behind the removals: keys ${Object.keys(req._events).join()} . names ${req.eventNames().join()} . count ${req._eventsCount}`);
+  said.push(
+    `  behind the removals: keys ${Object.keys(req._events).join()} . names ${req.eventNames().join()} . count ${req._eventsCount}`,
+  );
   if (direct) for (const name of order) req._events[name] = undefined;
   res.end("ok");
 });

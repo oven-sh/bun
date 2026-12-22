@@ -6,7 +6,11 @@ function findStep(limit) {
   for (const value of numbers(limit)) {
     if (value > 3) {
       const step = (value * 3) | 0;
-      found = () => { let sum = 0; for (let i = 0; i < 10; i++) sum += step; return sum; };
+      found = () => {
+        let sum = 0;
+        for (let i = 0; i < 10; i++) sum += step;
+        return sum;
+      };
       break;
     }
   }

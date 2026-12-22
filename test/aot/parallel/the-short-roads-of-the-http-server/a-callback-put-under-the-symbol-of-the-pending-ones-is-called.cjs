@@ -3,7 +3,7 @@ const http = require("node:http");
 const net = require("node:net");
 const lists = [];
 const server = http.createServer((req, res) => {
-  const key = Object.getOwnPropertySymbols(res).find((symbol) => symbol.description === "pendingCallbacks");
+  const key = Object.getOwnPropertySymbols(res).find(symbol => symbol.description === "pendingCallbacks");
   const list = res[key];
   lists.push(list);
   list.push(() => console.log("called for", req.url));

@@ -6,6 +6,10 @@ const listed = fs.readdirSync(folder).sort();
 console.log(listed.join(" "));
 for (const name of listed) {
   if (!name.endsWith(".json")) continue;
-  console.log(name, require("./words/" + name.slice(0, -5) + ".json").hello, fs.readFileSync(path.join(folder, name), "utf8").length);
+  console.log(
+    name,
+    require("./words/" + name.slice(0, -5) + ".json").hello,
+    fs.readFileSync(path.join(folder, name), "utf8").length,
+  );
 }
 console.log(many);

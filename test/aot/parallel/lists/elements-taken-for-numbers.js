@@ -9,11 +9,15 @@ function greater(a, c) {
   return 0;
 }
 function greatest(a, c) {
-  let m = -1; for (let i = 0; i < a.length; i++) m = Math.max(m, a[i]); return m;
+  let m = -1;
+  for (let i = 0; i < a.length; i++) m = Math.max(m, a[i]);
+  return m;
   return 0;
 }
 function floors(a, c) {
-  let s = 0; for (let i = 0; i < a.length; i++) s += Math.floor(a[i]) + Math.ceil(c[i]); return s;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.floor(a[i]) + Math.ceil(c[i]);
+  return s;
   return 0;
 }
 function rounds(a, c) {
@@ -25,15 +29,21 @@ function absolutes(a, c) {
   return 0;
 }
 function roots(a, c) {
-  let s = 0; for (let i = 0; i < a.length; i++) s += Math.sqrt(a[i]) + Math.hypot(a[i], c[i]); return s;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.sqrt(a[i]) + Math.hypot(a[i], c[i]);
+  return s;
   return 0;
 }
 function powers(a, c) {
-  let s = 0; for (let i = 0; i < a.length; i++) s += Math.pow(a[i], 2) * Math.imul(c[i], 3) + Math.clz32(a[i]); return s;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.pow(a[i], 2) * Math.imul(c[i], 3) + Math.clz32(a[i]);
+  return s;
   return 0;
 }
 function angles(a, c) {
-  let s = 0; for (let i = 0; i < a.length; i++) s += Math.atan2(a[i], c[i]) + Math.sin(a[i]); return s;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += Math.atan2(a[i], c[i]) + Math.sin(a[i]);
+  return s;
   return 0;
 }
 function added(a, c) {
@@ -45,15 +55,21 @@ function addedNext(a, c) {
   return 0;
 }
 function sumsOfBoth(a, c) {
-  let s = 0; for (let i = 0; i < a.length; i++) s += a[i] + c[i]; return s;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += a[i] + c[i];
+  return s;
   return 0;
 }
 function joins(a, c) {
-  let s = ""; for (let i = 0; i < a.length; i++) s += a[i] + c[i]; return s;
+  let s = "";
+  for (let i = 0; i < a.length; i++) s += a[i] + c[i];
+  return s;
   return 0;
 }
 function eitherOne(a, c) {
-  let s = 0; for (let i = 0; i < a.length; i++) s += (i & 1 ? a[i] : c[i]) * 2; return s;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) s += (i & 1 ? a[i] : c[i]) * 2;
+  return s;
   return 0;
 }
 function storesEither(a, c) {
@@ -61,28 +77,49 @@ function storesEither(a, c) {
   return 0;
 }
 function someTurns(a, c) {
-  let s = 0; for (let i = 0; i < 8; i++) if (i & 1) s += a[i] * 2; return s;
+  let s = 0;
+  for (let i = 0; i < 8; i++) if (i & 1) s += a[i] * 2;
+  return s;
   return 0;
 }
 function neverRead(a, c) {
-  let s = 0; for (let i = 0; i < c.length; i++) { s += c[i] * 1; if (i > 50) s += a[i]; } return s;
+  let s = 0;
+  for (let i = 0; i < c.length; i++) {
+    s += c[i] * 1;
+    if (i > 50) s += a[i];
+  }
+  return s;
   return 0;
 }
 function ofValues(a, c) {
-  let k = 0; for (const x of a) c[k++] = x; return k;
+  let k = 0;
+  for (const x of a) c[k++] = x;
+  return k;
   return 0;
 }
 function ofSums(a, c) {
-  let k = 0; for (const x of a) { c[k] = x + c[k]; k++; } return k;
+  let k = 0;
+  for (const x of a) {
+    c[k] = x + c[k];
+    k++;
+  }
+  return k;
   return 0;
 }
 function calls(a, c) {
-  let s = 0; for (let i = 0; i < a.length; i++) { s += Math.max(a[i], 3); change(a, i); } return s;
+  let s = 0;
+  for (let i = 0; i < a.length; i++) {
+    s += Math.max(a[i], 3);
+    change(a, i);
+  }
+  return s;
   return 0;
 }
-let seen = 0, changes = 0;
+let seen = 0,
+  changes = 0;
 class Own extends Array {}
-const n = JSON.parse("3"), log = [];
+const n = JSON.parse("3"),
+  log = [];
 function change(list, i) {
   changes++;
   if (changes % 11 === 0) list.length = 2;
@@ -91,7 +128,20 @@ function change(list, i) {
 function show(list) {
   if (list === null || typeof list !== "object") return String(list);
   const all = [];
-  for (let i = 0; i < Math.min(list.length >>> 0, 14); i++) all.push(i in list ? (Object.is(list[i], -0) ? "-0" : typeof list[i] === "object" ? "{}" : typeof list[i] === "bigint" ? list[i] + "n" : typeof list[i] === "string" ? "'" + list[i] : String(list[i])) : "hole");
+  for (let i = 0; i < Math.min(list.length >>> 0, 14); i++)
+    all.push(
+      i in list
+        ? Object.is(list[i], -0)
+          ? "-0"
+          : typeof list[i] === "object"
+            ? "{}"
+            : typeof list[i] === "bigint"
+              ? list[i] + "n"
+              : typeof list[i] === "string"
+                ? "'" + list[i]
+                : String(list[i])
+        : "hole",
+    );
   return list.length + ":" + all.join();
 }
 const kinds = {
@@ -110,17 +160,82 @@ const kinds = {
   "late text of doubles": () => [1.5, 2, 3, 4, 5, "6", 7, 8],
   "bigints": () => [1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n],
   "late bigint": () => [1, 2, 3, 4, 5n, 6, 7, 8],
-  "objects": () => [1, { valueOf() { seen++; return 2; } }, 3, 4, 5, 6, 7, 8],
-  "throws": () => [1, 2, 3, { valueOf() { throw new RangeError("no"); } }, 5, 6, 7, 8],
+  "objects": () => [
+    1,
+    {
+      valueOf() {
+        seen++;
+        return 2;
+      },
+    },
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+  ],
+  "throws": () => [
+    1,
+    2,
+    3,
+    {
+      valueOf() {
+        throw new RangeError("no");
+      },
+    },
+    5,
+    6,
+    7,
+    8,
+  ],
   "symbols": () => [1, 2, Symbol.iterator, 4, 5, 6, 7, 8],
   "nothing": () => [1, null, undefined, true, false, 6, 7, 8],
   "lists": () => [[1], [2, 3], [], ["4"], 5, 6, 7, 8],
   "short": () => [1, 2.5, 3],
   "none": () => [],
-  "far": () => (() => { const list = [1.5, 2.5]; list[n + 90] = 3; return list; })(),
+  "far": () =>
+    (() => {
+      const list = [1.5, 2.5];
+      list[n + 90] = 3;
+      return list;
+    })(),
   "frozen": () => Object.freeze([1.5, 2, 3, 4, 5, 6, 7, 8]),
-  "accessor": () => (() => { const list = [1.5, 2, 3, 4, 5, 6, 7, 8]; Object.defineProperty(list, 5, { get() { seen++; return 0.25; }, set(value) { seen += 10; }, configurable: true }); return list; })(),
-  "own prototype": () => (() => { const list = [1.5, , 3.5, 4]; Object.setPrototypeOf(list, Object.create(Array.prototype, { 1: { value: 9.5, writable: true }, 6: { get() { seen++; return 7; }, set(value) { seen += 100; } } })); return list; })(),
+  "accessor": () =>
+    (() => {
+      const list = [1.5, 2, 3, 4, 5, 6, 7, 8];
+      Object.defineProperty(list, 5, {
+        get() {
+          seen++;
+          return 0.25;
+        },
+        set(value) {
+          seen += 10;
+        },
+        configurable: true,
+      });
+      return list;
+    })(),
+  "own prototype": () =>
+    (() => {
+      const list = [1.5, , 3.5, 4];
+      Object.setPrototypeOf(
+        list,
+        Object.create(Array.prototype, {
+          1: { value: 9.5, writable: true },
+          6: {
+            get() {
+              seen++;
+              return 7;
+            },
+            set(value) {
+              seen += 100;
+            },
+          },
+        }),
+      );
+      return list;
+    })(),
   "heir": () => Own.from([1.5, 2.5, 3.5, 4.5]),
   "view": () => new Float64Array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5]),
   "bytes": () => new Uint8Array([255, 2, 3, 4, 5, 6, 7, 254]),
@@ -128,16 +243,44 @@ const kinds = {
   "undefined": () => undefined,
   "null": () => null,
   "like": () => ({ length: 8, 0: 1.5, 1: 2, 3: 4 }),
-  "proxy": () => new Proxy([1.5, 2, 3, 4, 5, 6, 7, 8], { get(target, key, receiver) { seen++; return Reflect.get(target, key, receiver); } }),
+  "proxy": () =>
+    new Proxy([1.5, 2, 3, 4, 5, 6, 7, 8], {
+      get(target, key, receiver) {
+        seen++;
+        return Reflect.get(target, key, receiver);
+      },
+    }),
 };
-const functions = { clamps, greater, greatest, floors, rounds, absolutes, roots, powers, angles, added, addedNext, sumsOfBoth, joins, eitherOne, storesEither, someTurns, neverRead, ofValues, ofSums, calls };
+const functions = {
+  clamps,
+  greater,
+  greatest,
+  floors,
+  rounds,
+  absolutes,
+  roots,
+  powers,
+  angles,
+  added,
+  addedNext,
+  sumsOfBoth,
+  joins,
+  eitherOne,
+  storesEither,
+  someTurns,
+  neverRead,
+  ofValues,
+  ofSums,
+  calls,
+};
 let numberOfCase = 0;
 for (let times = 0; times < 2; times++) {
   for (const kindOfA of Object.keys(kinds)) {
     for (const kindOfC of Object.keys(kinds).concat("same")) {
       for (const name of Object.keys(functions)) {
         if (numberOfCase++ % 13) continue;
-        const a = kinds[kindOfA](), c = kindOfC === "same" ? a : kinds[kindOfC]();
+        const a = kinds[kindOfA](),
+          c = kindOfC === "same" ? a : kinds[kindOfC]();
         seen = changes = 0;
         let answer;
         try {

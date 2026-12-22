@@ -57,7 +57,8 @@ function remove(key) {
 }
 function pairs(key) {
   let count = 0;
-  for (let one = table[key & 7]; one; one = one.next) for (let other = one.next; other; other = other.next) count += other.key < one.key ? 1 : 100;
+  for (let one = table[key & 7]; one; one = one.next)
+    for (let other = one.next; other; other = other.next) count += other.key < one.key ? 1 : 100;
   return count;
 }
 function stops(key) {
@@ -81,7 +82,17 @@ for (let round = 0; round < 3; round++) {
     head = new Entry(i, i * 2, i % 9 ? head : null);
   }
   for (let key = 0; key < 40; key++) {
-    out.push(find(key)?.value, findAsked(key), findFrom(head, key), findFrom(table[key & 3], key), sum(table[key & 7]), sumAsked(key), last(head), pairs(key), stops(key));
+    out.push(
+      find(key)?.value,
+      findAsked(key),
+      findFrom(head, key),
+      findFrom(table[key & 3], key),
+      sum(table[key & 7]),
+      sumAsked(key),
+      last(head),
+      pairs(key),
+      stops(key),
+    );
     if (key % 5 === round) out.push(remove(key), find(key) === null);
   }
 }

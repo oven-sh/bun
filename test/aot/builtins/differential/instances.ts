@@ -78,7 +78,13 @@ export function contentOrigin(operand: OperandName, content: ContentKind, key?: 
   return { kind: "Content", operand, content, key, depth };
 }
 
-export function createContent(log: Log, operand: OperandName, content: ContentKind, key?: PropertyKey, depth = 1): object {
+export function createContent(
+  log: Log,
+  operand: OperandName,
+  content: ContentKind,
+  key?: PropertyKey,
+  depth = 1,
+): object {
   return log.track({}, contentOrigin(operand, content, key, depth));
 }
 
@@ -138,14 +144,72 @@ noInline(concatenate);
 export const undefinedCandidate = primitive(undefined);
 
 export const numbers: Candidate[] = [
-  1, 0, 2, -1, 3, 8, 16, 65, 1.5, -0, NaN, Infinity, -Infinity, 0.1, -1.5, 255, 256, 2 ** 31 - 1, 2 ** 31, -(2 ** 31), -(2 ** 31) - 1,
-  2 ** 32 - 1, 2 ** 32, 2 ** 53 - 1, 2 ** 53, -(2 ** 53), 1e21, 1e-7, Number.MAX_VALUE, Number.MIN_VALUE, 8.64e15, 8.64e15 + 1,
+  1,
+  0,
+  2,
+  -1,
+  3,
+  8,
+  16,
+  65,
+  1.5,
+  -0,
+  NaN,
+  Infinity,
+  -Infinity,
+  0.1,
+  -1.5,
+  255,
+  256,
+  2 ** 31 - 1,
+  2 ** 31,
+  -(2 ** 31),
+  -(2 ** 31) - 1,
+  2 ** 32 - 1,
+  2 ** 32,
+  2 ** 53 - 1,
+  2 ** 53,
+  -(2 ** 53),
+  1e21,
+  1e-7,
+  Number.MAX_VALUE,
+  Number.MIN_VALUE,
+  8.64e15,
+  8.64e15 + 1,
 ].map(value => primitive(value));
 
 export const strings: Candidate[] = [
-  ...["a", "", "abc", "1", "-1", "1.5", " 12 ", "0x1f", "ab ab", "A", "length", "a,b", "\u{1F600}x", "\uD800", "ß", "İ", "en-US", "utf8", "2020-01-01T00:00:00Z", "{\"a\":1}", "http://localhost/a?b=c", "default", "number", "string", "set-cookie", "calendar", "hex", "region", "#ff0000"].map(
-    value => primitive(value),
-  ),
+  ...[
+    "a",
+    "",
+    "abc",
+    "1",
+    "-1",
+    "1.5",
+    " 12 ",
+    "0x1f",
+    "ab ab",
+    "A",
+    "length",
+    "a,b",
+    "\u{1F600}x",
+    "\uD800",
+    "ß",
+    "İ",
+    "en-US",
+    "utf8",
+    "2020-01-01T00:00:00Z",
+    '{"a":1}',
+    "http://localhost/a?b=c",
+    "default",
+    "number",
+    "string",
+    "set-cookie",
+    "calendar",
+    "hex",
+    "region",
+    "#ff0000",
+  ].map(value => primitive(value)),
   { name: "primitive:rope", kind: "Primitive", create: () => concatenate("ab", "cdefghijklmnopqrstuvwxyz") },
   { name: "primitive:long", kind: "Primitive", create: () => "ab".repeat(600) },
 ];
@@ -224,12 +288,16 @@ const plainObjects: Candidate[] = [
   })),
   instrumented("object:conversionGivesObject", (log, operand) => createConverting(log, operand, {}, {})),
   // Native code that asks whether a value is a string often says yes to a String object, and then runs the object's own conversion.
-  instrumented("boxed:StringThatConverts", (log, operand) => Object.assign(new String("ab"), createConverting(log, operand, "a", "a"))),
+  instrumented("boxed:StringThatConverts", (log, operand) =>
+    Object.assign(new String("ab"), createConverting(log, operand, "a", "a")),
+  ),
   customized("object:plain", (log, operand) => createProperties(log, operand)),
   customized("object:primitives", () => ({ a: 1, b: "x", c: null, d: undefined, e: true })),
   customized("object:fieldNobodyReads", () => ({ [fieldNobodyReads]: valueNobodyReads })),
   customized("object:instanceWithFieldNobodyReads", () => new WithFieldNobodyReads()),
-  customized("object:nullPrototype", (log, operand) => Object.assign(Object.create(null), createProperties(log, operand))),
+  customized("object:nullPrototype", (log, operand) =>
+    Object.assign(Object.create(null), createProperties(log, operand)),
+  ),
   customized("object:frozen", (log, operand) => Object.freeze(createProperties(log, operand))),
   customized("object:sealed", (log, operand) => Object.seal(createProperties(log, operand))),
   customized("object:notExtensible", (log, operand) => Object.preventExtensions(createProperties(log, operand))),
@@ -278,7 +346,12 @@ const plainObjects: Candidate[] = [
     log.track(
       {
         c: log.track(
-          { value: createContent(log, operand, "Property", "value", 2), writable: true, enumerable: true, configurable: true },
+          {
+            value: createContent(log, operand, "Property", "value", 2),
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          },
           contentOrigin(operand, "Property", "c"),
         ),
       },
@@ -338,7 +411,9 @@ function createIterator(
     if (call === throwsAt) throwTracked(log, operand);
     return call < values.length ? createResult(false, values[call]) : createResult(true, undefined);
   });
-  const close = createCallback(log, contentOrigin(operand, "Property", "return", depth), () => createResult(true, undefined));
+  const close = createCallback(log, contentOrigin(operand, "Property", "return", depth), () =>
+    createResult(true, undefined),
+  );
   return log.track({ next, return: close }, origin);
 }
 
@@ -373,7 +448,11 @@ const iterables: Candidate[] = [
   ),
   instrumented("iterable:promises", (log, operand) =>
     createIterable(log, operand, [
-      identifyContent(log, Promise.resolve(createContent(log, operand, "Value", undefined, 2)), contentOrigin(operand, "Iterated")),
+      identifyContent(
+        log,
+        Promise.resolve(createContent(log, operand, "Value", undefined, 2)),
+        contentOrigin(operand, "Iterated"),
+      ),
       1,
     ]),
   ),
@@ -397,8 +476,14 @@ const iterables: Candidate[] = [
   pristine("setIterator", (log, operand) => new Set(createContents(log, operand, "Iterated")).values()),
   pristine("stringIterator", () => "a\u{1F600}"[Symbol.iterator]()),
   pristine("regExpStringIterator", () => "ab ab".matchAll(/(a)(b)?/g)),
-  pristine("iteratorHelper", (log, operand) => createContents(log, operand, "Iterated").values().map(value => value)),
-  pristine("wrappedIterator", (log, operand) => Iterator.from(createIterator(log, operand, createContents(log, operand, "Iterated")) as any)),
+  pristine("iteratorHelper", (log, operand) =>
+    createContents(log, operand, "Iterated")
+      .values()
+      .map(value => value),
+  ),
+  pristine("wrappedIterator", (log, operand) =>
+    Iterator.from(createIterator(log, operand, createContents(log, operand, "Iterated")) as any),
+  ),
   pristine("headersIterator", () => new Headers({ a: "1" }).entries()),
   pristine("searchParamsIterator", () => new URLSearchParams("a=1").entries()),
   pristine("segmentIterator", () => new Intl.Segmenter("en").segment("ab")[Symbol.iterator]()),
@@ -424,7 +509,10 @@ export function changeState(value: unknown): void {
   }
 }
 
-function callbackCandidate(name: string, createAnswer: (log: Log, origin: Origin, context: CreationContext) => Answer): Candidate {
+function callbackCandidate(
+  name: string,
+  createAnswer: (log: Log, origin: Origin, context: CreationContext) => Answer,
+): Candidate {
   return instrumented(`callback:${name}`, (log, operand, context) => {
     const origin = operandOrigin(operand);
     return createCallback(log, origin, createAnswer(log, origin, context));
@@ -439,13 +527,20 @@ const callbacks: Candidate[] = [
   callbackCandidate("undefined", () => () => undefined),
   callbackCandidate("string", () => () => "a"),
   callbackCandidate("NaN", () => () => NaN),
-  callbackCandidate("firstArgument", () => (_, __, [first]) => first),
+  callbackCandidate(
+    "firstArgument",
+    () =>
+      (_, __, [first]) =>
+        first,
+  ),
   callbackCandidate("throws", (log, origin) => () => throwTracked(log, origin.operand)),
   callbackCandidate("array", (log, origin) => call => [
     log.track({}, { kind: "CallbackResult", operand: origin.operand, callee: origin, call }),
   ]),
-  callbackCandidate("promise", (log, origin) => call =>
-    Promise.resolve(log.track({}, { kind: "CallbackResult", operand: origin.operand, callee: origin, call })),
+  callbackCandidate(
+    "promise",
+    (log, origin) => call =>
+      Promise.resolve(log.track({}, { kind: "CallbackResult", operand: origin.operand, callee: origin, call })),
   ),
   {
     ...callbackCandidate("changesReceiver", (_, __, context) => () => {
@@ -521,8 +616,12 @@ const typedArrays: Candidate[] = [
   pristine("shared:Int32Array", () => new Int32Array(new SharedArrayBuffer(bytesPerBuffer))),
   pristine("shared:BigInt64Array", () => new BigInt64Array(new SharedArrayBuffer(bytesPerBuffer))),
   customized("subclass:Uint8Array", () => new (class extends Uint8Array {})([1, 2, 3])),
-  instrumented("loggingPrototype:Uint8Array", (log, operand) => withLoggingPrototype(log, operand, new Uint8Array([1, 2, 3]))),
-  instrumented("species:Uint8Array", (log, operand) => withSpecies(log, operand, new Uint8Array([1, 2, 3]), Uint8Array)),
+  instrumented("loggingPrototype:Uint8Array", (log, operand) =>
+    withLoggingPrototype(log, operand, new Uint8Array([1, 2, 3])),
+  ),
+  instrumented("species:Uint8Array", (log, operand) =>
+    withSpecies(log, operand, new Uint8Array([1, 2, 3]), Uint8Array),
+  ),
   pristine("filled:Buffer", () => Buffer.from(createBytes(8))),
   pristine("empty:Buffer", () => Buffer.alloc(0)),
   pristine("text:Buffer", () => Buffer.from("héllo wörld \u{1F600}")),
@@ -540,20 +639,30 @@ const buffers: Candidate[] = [
   pristine("empty:DataView", () => new DataView(new ArrayBuffer(0))),
   pristine("detached:DataView", () => detach(new DataView(createBytes(bytesPerBuffer).buffer))),
   pristine("lengthTracking:DataView", () => new DataView(createResizable(bytesPerBuffer))),
-  pristine("outOfBounds:DataView", () => shrinkToNothing(new DataView(createResizable(bytesPerBuffer), 0, bytesPerBuffer))),
+  pristine("outOfBounds:DataView", () =>
+    shrinkToNothing(new DataView(createResizable(bytesPerBuffer), 0, bytesPerBuffer)),
+  ),
 ];
 
 function withSpecies<T extends object>(log: Log, operand: OperandName, value: T, base: Function): T {
   const origin = contentOrigin(operand, "Property", "constructor");
   const subclass = class extends (base as any) {};
-  Reflect.defineProperty(value, "constructor", { value: log.track(subclass, origin), writable: true, configurable: true });
+  Reflect.defineProperty(value, "constructor", {
+    value: log.track(subclass, origin),
+    writable: true,
+    configurable: true,
+  });
   return value;
 }
 
 function withAccessorElement(log: Log, operand: OperandName): unknown[] {
   const elements: unknown[] = createContents(log, operand, "Element");
   const held = elements[1];
-  Reflect.defineProperty(elements, 1, createAccessor(log, operand, "1", () => held));
+  Reflect.defineProperty(
+    elements,
+    1,
+    createAccessor(log, operand, "1", () => held),
+  );
   return elements;
 }
 
@@ -563,7 +672,15 @@ const arrays: Candidate[] = [
   pristine("numbers:Array", () => [1, 2, 3]),
   pristine("doubles:Array", () => [1.5, -0, NaN, 3]),
   pristine("strings:Array", () => ["b", "a", "c"]),
-  pristine("mixed:Array", (log, operand) => [1, "a", undefined, null, createContent(log, operand, "Element", 4), 1n, -0]),
+  pristine("mixed:Array", (log, operand) => [
+    1,
+    "a",
+    undefined,
+    null,
+    createContent(log, operand, "Element", 4),
+    1n,
+    -0,
+  ]),
   pristine("holes:Array", (log, operand) => {
     const elements = createContents(log, operand, "Element");
     delete elements[1];
@@ -601,7 +718,7 @@ const arrays: Candidate[] = [
   customized("ownProperty:Array", (log, operand) =>
     Object.assign(createContents(log, operand, "Element"), { extra: createContent(log, operand, "Property", "extra") }),
   ),
-  customized("subclass:Array", (log, operand) => (class extends Array {}).from(createContents(log, operand, "Element"))),
+  customized("subclass:Array", (log, operand) => class extends Array {}.from(createContents(log, operand, "Element"))),
   customized("notSpreadable:Array", (log, operand) =>
     Object.assign(createContents(log, operand, "Element"), { [Symbol.isConcatSpreadable]: false }),
   ),
@@ -609,8 +726,12 @@ const arrays: Candidate[] = [
   instrumented("loggingPrototype:Array", (log, operand) =>
     withLoggingPrototype(log, operand, createContents(log, operand, "Element")),
   ),
-  instrumented("species:Array", (log, operand) => withSpecies(log, operand, createContents(log, operand, "Element"), Array)),
-  instrumented("proxy:Array", (log, operand) => log.track(createContents(log, operand, "Element"), operandOrigin(operand))),
+  instrumented("species:Array", (log, operand) =>
+    withSpecies(log, operand, createContents(log, operand, "Element"), Array),
+  ),
+  instrumented("proxy:Array", (log, operand) =>
+    log.track(createContents(log, operand, "Element"), operandOrigin(operand)),
+  ),
   pristine("arguments", (log, operand) =>
     (function () {
       return arguments;
@@ -628,19 +749,33 @@ function createEntries(log: Log, operand: OperandName): [object, object][] {
 const collections: Candidate[] = [
   pristine("filled:Map", (log, operand) => new Map(createEntries(log, operand))),
   pristine("empty:Map", () => new Map()),
-  pristine("primitives:Map", () => new Map<unknown, unknown>([[1, "a"], ["b", -0], [NaN, undefined]])),
+  pristine(
+    "primitives:Map",
+    () =>
+      new Map<unknown, unknown>([
+        [1, "a"],
+        ["b", -0],
+        [NaN, undefined],
+      ]),
+  ),
   pristine("filled:Set", (log, operand) => new Set(createContents(log, operand, "Element"))),
   pristine("empty:Set", () => new Set()),
   pristine("primitives:Set", () => new Set([1, "a", NaN, undefined])),
   pristine("filled:WeakMap", (log, operand) => new WeakMap(createEntries(log, operand))),
   pristine("filled:WeakSet", (log, operand) => new WeakSet(createContents(log, operand, "Element"))),
   pristine("filled:WeakRef", (log, operand) => new WeakRef(createContent(log, operand, "State", "target"))),
-  pristine("filled:FinalizationRegistry", (log, operand) =>
-    new FinalizationRegistry(createCallback(log, contentOrigin(operand, "State", "cleanup"), () => undefined) as () => void),
+  pristine(
+    "filled:FinalizationRegistry",
+    (log, operand) =>
+      new FinalizationRegistry(
+        createCallback(log, contentOrigin(operand, "State", "cleanup"), () => undefined) as () => void,
+      ),
   ),
   customized("subclass:Map", (log, operand) => new (class extends Map {})(createEntries(log, operand))),
   customized("subclass:Set", (log, operand) => new (class extends Set {})(createContents(log, operand, "Element"))),
-  instrumented("loggingPrototype:Map", (log, operand) => withLoggingPrototype(log, operand, new Map(createEntries(log, operand)))),
+  instrumented("loggingPrototype:Map", (log, operand) =>
+    withLoggingPrototype(log, operand, new Map(createEntries(log, operand))),
+  ),
   instrumented("loggingPrototype:Set", (log, operand) =>
     withLoggingPrototype(log, operand, new Set(createContents(log, operand, "Element"))),
   ),
@@ -654,9 +789,13 @@ function withHandledRejection<T>(promise: Promise<T>): Promise<T> {
 const promises: Candidate[] = [
   pristine("fulfilled:Promise", (log, operand) => Promise.resolve(createContent(log, operand, "Value"))),
   pristine("pending:Promise", () => new Promise(() => {})),
-  pristine("rejected:Promise", (log, operand) => withHandledRejection(Promise.reject(createContent(log, operand, "State", "reason")))),
+  pristine("rejected:Promise", (log, operand) =>
+    withHandledRejection(Promise.reject(createContent(log, operand, "State", "reason"))),
+  ),
   pristine("primitive:Promise", () => Promise.resolve(1)),
-  customized("subclass:Promise", (log, operand) => (class extends Promise<unknown> {}).resolve(createContent(log, operand, "Value"))),
+  customized("subclass:Promise", (log, operand) =>
+    class extends Promise<unknown> {}.resolve(createContent(log, operand, "Value")),
+  ),
   instrumented("species:Promise", (log, operand) =>
     withSpecies(log, operand, Promise.resolve(createContent(log, operand, "Value")), Promise),
   ),
@@ -686,7 +825,9 @@ const regExps: Candidate[] = [
   pristine("pastEnd:RegExp", () => withLastIndex(/(a)(b)?/g, 100)),
   customized("negativeLastIndex:RegExp", () => withLastIndex(/(a)(b)?/g, -1)),
   customized("fixedLastIndex:RegExp", () => Object.defineProperty(/(a)(b)?/g, "lastIndex", { writable: false })),
-  instrumented("objectLastIndex:RegExp", (log, operand) => withLastIndex(/(a)(b)?/g, createConverting(log, operand, 0, "0"))),
+  instrumented("objectLastIndex:RegExp", (log, operand) =>
+    withLastIndex(/(a)(b)?/g, createConverting(log, operand, 0, "0")),
+  ),
   instrumented("ownExec:RegExp", (log, operand) =>
     Object.assign(/(a)(b)?/g, { exec: createCallback(log, contentOrigin(operand, "Property", "exec"), () => null) }),
   ),
@@ -694,7 +835,12 @@ const regExps: Candidate[] = [
     const origin = contentOrigin(operand, "Property", "exec");
     return Object.assign(/(a)(b)?/, {
       exec: createCallback(log, origin, call =>
-        log.track(Object.assign(["a"], { index: 0, input: "a" }), { kind: "CallbackResult", operand, callee: origin, call }),
+        log.track(Object.assign(["a"], { index: 0, input: "a" }), {
+          kind: "CallbackResult",
+          operand,
+          callee: origin,
+          call,
+        }),
       ),
     });
   }),
@@ -719,9 +865,15 @@ const otherInstances: Candidate[] = [
   pristine("early:Date", () => new Date(-8.64e15)),
   instrumented("loggingPrototype:Date", (log, operand) => withLoggingPrototype(log, operand, new Date(0))),
   ...[Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError].map(errorClass =>
-    pristine(`filled:${errorClass.name}`, (log, operand) => new errorClass("message", { cause: createContent(log, operand, "Property", "cause") })),
+    pristine(
+      `filled:${errorClass.name}`,
+      (log, operand) => new errorClass("message", { cause: createContent(log, operand, "Property", "cause") }),
+    ),
   ),
-  pristine("filled:AggregateError", (log, operand) => new AggregateError(createContents(log, operand, "Element"), "message")),
+  pristine(
+    "filled:AggregateError",
+    (log, operand) => new AggregateError(createContents(log, operand, "Element"), "message"),
+  ),
   customized("subclass:Error", () => new (class extends Error {})("message")),
   pristine("boxed:Number", () => new Number(1.5)),
   pristine("boxed:String", () => new String("ab")),
@@ -741,73 +893,197 @@ const otherInstances: Candidate[] = [
   customized("constructor:Array", () => class extends Array {}),
   customized("constructor:Promise", () => class extends Promise<unknown> {}),
   customized("constructor:Uint8Array", () => class extends Uint8Array {}),
-  pristine("filled:Headers", available(() => new Headers({ a: "1", b: "2" }))),
-  pristine("filled:Request", available(() => new Request("http://localhost/a", { method: "POST", body: "text" }))),
-  pristine("filled:Response", available(() => new Response("text", { status: 201, headers: { a: "1" } }))),
-  pristine("filled:URL", available(() => new URL("http://user:pw@localhost:81/a/b?c=d#e"))),
-  pristine("filled:URLSearchParams", available(() => new URLSearchParams("a=1&b=2&a=3"))),
-  pristine("filled:Blob", available(() => new Blob(["text"], { type: "text/plain" }))),
-  pristine("filled:File", available(() => new File(["text"], "name.txt"))),
-  pristine("filled:FormData", available(() => {
-    const form = new FormData();
-    form.append("a", "1");
-    form.append("b", new Blob(["text"]));
-    return form;
-  })),
-  pristine("filled:CookieMap", available(() => new Bun.CookieMap("a=1; b=2"))),
-  pristine("filled:Cookie", available(() => new Bun.Cookie("a", "1"))),
-  pristine("cookieMapIterator", available(() => new Bun.CookieMap("a=1").entries())),
-  pristine("filled:AbortSignal", available(() => new AbortController().signal)),
-  pristine("aborted:AbortSignal", available(() => AbortSignal.abort())),
-  pristine("filled:ReadableStream", available(() => new Blob(["text"]).stream())),
-  pristine("filled:TextEncoder", available(() => new TextEncoder())),
-  pristine("filled:TextDecoder", available(() => new TextDecoder())),
-  pristine("filled:EventTarget", available(() => new EventTarget())),
-  pristine("filled:Event", available(() => new Event("a"))),
-  pristine("filled:IntlCollator", available(() => new Intl.Collator("en"))),
-  pristine("filled:IntlNumberFormat", available(() => new Intl.NumberFormat("en"))),
-  pristine("filled:IntlDateTimeFormat", available(() => new Intl.DateTimeFormat("en", { timeZone: "UTC" }))),
-  pristine("filled:IntlLocale", available(() => new Intl.Locale("en-US"))),
-  pristine("filled:IntlSegmenter", available(() => new Intl.Segmenter("en"))),
-  pristine("filled:IntlPluralRules", available(() => new Intl.PluralRules("en"))),
-  pristine("filled:IntlListFormat", available(() => new Intl.ListFormat("en"))),
-  pristine("filled:IntlRelativeTimeFormat", available(() => new Intl.RelativeTimeFormat("en"))),
-  pristine("filled:IntlDisplayNames", available(() => new Intl.DisplayNames("en", { type: "region" }))),
-  pristine("filled:IntlDurationFormat", available(() => new (Intl as any).DurationFormat("en"))),
-  pristine("filled:IntlSegments", available(() => new Intl.Segmenter("en").segment("ab cd"))),
+  pristine(
+    "filled:Headers",
+    available(() => new Headers({ a: "1", b: "2" })),
+  ),
+  pristine(
+    "filled:Request",
+    available(() => new Request("http://localhost/a", { method: "POST", body: "text" })),
+  ),
+  pristine(
+    "filled:Response",
+    available(() => new Response("text", { status: 201, headers: { a: "1" } })),
+  ),
+  pristine(
+    "filled:URL",
+    available(() => new URL("http://user:pw@localhost:81/a/b?c=d#e")),
+  ),
+  pristine(
+    "filled:URLSearchParams",
+    available(() => new URLSearchParams("a=1&b=2&a=3")),
+  ),
+  pristine(
+    "filled:Blob",
+    available(() => new Blob(["text"], { type: "text/plain" })),
+  ),
+  pristine(
+    "filled:File",
+    available(() => new File(["text"], "name.txt")),
+  ),
+  pristine(
+    "filled:FormData",
+    available(() => {
+      const form = new FormData();
+      form.append("a", "1");
+      form.append("b", new Blob(["text"]));
+      return form;
+    }),
+  ),
+  pristine(
+    "filled:CookieMap",
+    available(() => new Bun.CookieMap("a=1; b=2")),
+  ),
+  pristine(
+    "filled:Cookie",
+    available(() => new Bun.Cookie("a", "1")),
+  ),
+  pristine(
+    "cookieMapIterator",
+    available(() => new Bun.CookieMap("a=1").entries()),
+  ),
+  pristine(
+    "filled:AbortSignal",
+    available(() => new AbortController().signal),
+  ),
+  pristine(
+    "aborted:AbortSignal",
+    available(() => AbortSignal.abort()),
+  ),
+  pristine(
+    "filled:ReadableStream",
+    available(() => new Blob(["text"]).stream()),
+  ),
+  pristine(
+    "filled:TextEncoder",
+    available(() => new TextEncoder()),
+  ),
+  pristine(
+    "filled:TextDecoder",
+    available(() => new TextDecoder()),
+  ),
+  pristine(
+    "filled:EventTarget",
+    available(() => new EventTarget()),
+  ),
+  pristine(
+    "filled:Event",
+    available(() => new Event("a")),
+  ),
+  pristine(
+    "filled:IntlCollator",
+    available(() => new Intl.Collator("en")),
+  ),
+  pristine(
+    "filled:IntlNumberFormat",
+    available(() => new Intl.NumberFormat("en")),
+  ),
+  pristine(
+    "filled:IntlDateTimeFormat",
+    available(() => new Intl.DateTimeFormat("en", { timeZone: "UTC" })),
+  ),
+  pristine(
+    "filled:IntlLocale",
+    available(() => new Intl.Locale("en-US")),
+  ),
+  pristine(
+    "filled:IntlSegmenter",
+    available(() => new Intl.Segmenter("en")),
+  ),
+  pristine(
+    "filled:IntlPluralRules",
+    available(() => new Intl.PluralRules("en")),
+  ),
+  pristine(
+    "filled:IntlListFormat",
+    available(() => new Intl.ListFormat("en")),
+  ),
+  pristine(
+    "filled:IntlRelativeTimeFormat",
+    available(() => new Intl.RelativeTimeFormat("en")),
+  ),
+  pristine(
+    "filled:IntlDisplayNames",
+    available(() => new Intl.DisplayNames("en", { type: "region" })),
+  ),
+  pristine(
+    "filled:IntlDurationFormat",
+    available(() => new (Intl as any).DurationFormat("en")),
+  ),
+  pristine(
+    "filled:IntlSegments",
+    available(() => new Intl.Segmenter("en").segment("ab cd")),
+  ),
   customized("options:type", () => ({ type: "region", style: "long" })),
   // Without them a key is derived with work that takes a thirtieth of a second.
   customized("options:littleWork", () => ({ N: 2, r: 1, p: 1 })),
-  pristine("file:Blob", available(() => Bun.file("differential-scratch.txt"))),
-  pristine("filled:Timeout", available(() => {
-    const timeout = setTimeout(() => {}, 1);
-    clearTimeout(timeout);
-    return timeout;
-  })),
-  ...["Instant", "Duration", "PlainDate", "PlainTime", "PlainDateTime", "PlainYearMonth", "PlainMonthDay", "ZonedDateTime"].map(name =>
-    pristine(`filled:Temporal${name}`, available(() => {
-      const texts: Record<string, string> = {
-        Instant: "2020-01-01T00:00:00Z",
-        Duration: "P1D",
-        PlainDate: "2020-01-01",
-        PlainTime: "01:02:03",
-        PlainDateTime: "2020-01-01T01:02:03",
-        PlainYearMonth: "2020-01",
-        PlainMonthDay: "01-01",
-        ZonedDateTime: "2020-01-01T00:00:00+00:00[UTC]",
-      };
-      return (globalThis as any).Temporal[name].from(texts[name]);
-    })),
+  pristine(
+    "file:Blob",
+    available(() => Bun.file("differential-scratch.txt")),
   ),
-  pristine("filled:WebAssemblyGlobal", available(() => new WebAssembly.Global({ value: "i32", mutable: true }, 1))),
-  pristine("filled:WebAssemblyMemory", available(() => new WebAssembly.Memory({ initial: 1 }))),
-  pristine("filled:WebAssemblyTable", available(() => new WebAssembly.Table({ initial: 1, element: "anyfunc" }))),
-  pristine("filled:WebAssemblyModule", available(() => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])))),
-  pristine("filled:WebAssemblyInstance", available(
-    () => new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))),
-  )),
-  pristine("filled:DisposableStack", available(() => new DisposableStack())),
-  pristine("filled:AsyncDisposableStack", available(() => new AsyncDisposableStack())),
+  pristine(
+    "filled:Timeout",
+    available(() => {
+      const timeout = setTimeout(() => {}, 1);
+      clearTimeout(timeout);
+      return timeout;
+    }),
+  ),
+  ...[
+    "Instant",
+    "Duration",
+    "PlainDate",
+    "PlainTime",
+    "PlainDateTime",
+    "PlainYearMonth",
+    "PlainMonthDay",
+    "ZonedDateTime",
+  ].map(name =>
+    pristine(
+      `filled:Temporal${name}`,
+      available(() => {
+        const texts: Record<string, string> = {
+          Instant: "2020-01-01T00:00:00Z",
+          Duration: "P1D",
+          PlainDate: "2020-01-01",
+          PlainTime: "01:02:03",
+          PlainDateTime: "2020-01-01T01:02:03",
+          PlainYearMonth: "2020-01",
+          PlainMonthDay: "01-01",
+          ZonedDateTime: "2020-01-01T00:00:00+00:00[UTC]",
+        };
+        return (globalThis as any).Temporal[name].from(texts[name]);
+      }),
+    ),
+  ),
+  pristine(
+    "filled:WebAssemblyGlobal",
+    available(() => new WebAssembly.Global({ value: "i32", mutable: true }, 1)),
+  ),
+  pristine(
+    "filled:WebAssemblyMemory",
+    available(() => new WebAssembly.Memory({ initial: 1 })),
+  ),
+  pristine(
+    "filled:WebAssemblyTable",
+    available(() => new WebAssembly.Table({ initial: 1, element: "anyfunc" })),
+  ),
+  pristine(
+    "filled:WebAssemblyModule",
+    available(() => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))),
+  ),
+  pristine(
+    "filled:WebAssemblyInstance",
+    available(() => new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])))),
+  ),
+  pristine(
+    "filled:DisposableStack",
+    available(() => new DisposableStack()),
+  ),
+  pristine(
+    "filled:AsyncDisposableStack",
+    available(() => new AsyncDisposableStack()),
+  ),
 ];
 
 // A built-in that visits every index never comes back from these.
@@ -836,14 +1112,46 @@ export const candidatesForTheirClass: Candidate[] = [];
 // Values that native code can only tell from values of another family by one test: of the kind of a primitive, of the class of a cell, of
 // whether it can be called. The scouts of a family are passed in every position, the others where a scout shows that the test is made.
 // "Names": ordinary objects, which differ in the names that they answer to.
-export type Family = { name: string; kind: "Primitives" | "Instances" | "Names"; scouts: Candidate[]; others: Candidate[] };
+export type Family = {
+  name: string;
+  kind: "Primitives" | "Instances" | "Names";
+  scouts: Candidate[];
+  others: Candidate[];
+};
 export const familyOfTheHost = "objects of the host";
 
 const namesOfScouts = new Set([
-  ...["object:proxy", "object:ordinary", "object:plain", "callback:object", "arrayIterator", "filled:Array", "filled:Map", "filled:Set", "filled:WeakMap"],
+  ...[
+    "object:proxy",
+    "object:ordinary",
+    "object:plain",
+    "callback:object",
+    "arrayIterator",
+    "filled:Array",
+    "filled:Map",
+    "filled:Set",
+    "filled:WeakMap",
+  ],
   ...["object:fieldNobodyReads", "object:instanceWithFieldNobodyReads", "boxed:StringThatConverts"],
-  ...["fulfilled:Promise", "global:RegExp", "filled:Uint8Array", "filled:ArrayBuffer", "filled:DataView", "valid:Date", "filled:Error", "boxed:Number"],
-  ...["revoked:Proxy", "filled:Headers", "filled:Blob", "filled:IntlCollator", "filled:TemporalInstant", "filled:WebAssemblyGlobal", "filled:DisposableStack"],
+  ...[
+    "fulfilled:Promise",
+    "global:RegExp",
+    "filled:Uint8Array",
+    "filled:ArrayBuffer",
+    "filled:DataView",
+    "valid:Date",
+    "filled:Error",
+    "boxed:Number",
+  ],
+  ...[
+    "revoked:Proxy",
+    "filled:Headers",
+    "filled:Blob",
+    "filled:IntlCollator",
+    "filled:TemporalInstant",
+    "filled:WebAssemblyGlobal",
+    "filled:DisposableStack",
+  ],
   ...["1", '"a"', "undefined", "null", "true", "Symbol(s)", "1n"].map(text => `primitive:${text}`),
 ]);
 
@@ -851,7 +1159,12 @@ function familyNameOf({ name, kind }: Candidate, sample: () => unknown): string 
   if (kind === "Primitive") return sample() === null ? "null" : typeof sample();
   const [, className] = /^\w+:(\w+)$/.exec(name) ?? [];
   if (/^(callback|function|constructor):|^revokedFunction:/.test(name)) return "functions";
-  if (/^(object|arrayLike|descriptor|thenable|iterable|options):|^(descriptorMap|thenable|toJSON|setLike|iterable|iterator)$/.test(name)) return "ordinary objects";
+  if (
+    /^(object|arrayLike|descriptor|thenable|iterable|options):|^(descriptorMap|thenable|toJSON|setLike|iterable|iterator)$/.test(
+      name,
+    )
+  )
+    return "ordinary objects";
   if (/[iI]terator(Helper)?$|[gG]enerator$/.test(name)) return "iterators";
   if (name === "arguments") return "Array";
   if (/^Weak|^FinalizationRegistry$/.test(className)) return "weak collections";
@@ -861,7 +1174,9 @@ function familyNameOf({ name, kind }: Candidate, sample: () => unknown): string 
   if (name.startsWith("boxed:")) return "boxed primitives";
   for (const prefix of ["Intl", "Temporal", "WebAssembly"]) if (className.startsWith(prefix)) return prefix;
   if (/DisposableStack$/.test(className)) return "stacks";
-  return ["Array", "Map", "Set", "Promise", "RegExp", "DataView", "Date", "Proxy"].includes(className) ? className : familyOfTheHost;
+  return ["Array", "Map", "Set", "Promise", "RegExp", "DataView", "Date", "Proxy"].includes(className)
+    ? className
+    : familyOfTheHost;
 }
 
 let families: { count: number; list: Family[] } | undefined;
@@ -884,7 +1199,8 @@ export function everyFamily(): Family[] {
 const candidatesByName = new Map<string, Candidate>();
 
 export function findCandidateIfAny(name: string): Candidate | undefined {
-  if (candidatesByName.size !== everyCandidate.length) for (const candidate of everyCandidate) candidatesByName.set(candidate.name, candidate);
+  if (candidatesByName.size !== everyCandidate.length)
+    for (const candidate of everyCandidate) candidatesByName.set(candidate.name, candidate);
   return candidatesByName.get(name);
 }
 
@@ -899,7 +1215,8 @@ export function createMemberProbe(key: PropertyKey, held: "Object" | "Function")
   const name = `member:${String(key)}:${held}`;
   return instrumented(name, (log, operand) => {
     const origin = contentOrigin(operand, "Property", key);
-    const value = held === "Object" ? log.track({}, origin) : createCallback(log, origin, answerWithObjects(log, origin));
+    const value =
+      held === "Object" ? log.track({}, origin) : createCallback(log, origin, answerWithObjects(log, origin));
     return log.track({ [key]: value }, operandOrigin(operand));
   });
 }

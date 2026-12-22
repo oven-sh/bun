@@ -1,4 +1,11 @@
-import { largeProgramOf, nameOf, nameOfLarge, pickCombination, pickLarge, programOf } from "./generators/live-across-suspensions";
+import {
+  largeProgramOf,
+  nameOf,
+  nameOfLarge,
+  pickCombination,
+  pickLarge,
+  programOf,
+} from "./generators/live-across-suspensions";
 import type { Random } from "./random";
 
 export function generate(random: Random): string {

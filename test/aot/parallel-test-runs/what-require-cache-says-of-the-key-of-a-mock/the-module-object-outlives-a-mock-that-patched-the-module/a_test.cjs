@@ -1,7 +1,8 @@
 const { test, vi } = require("bun:test");
 
 const entry = () => require.cache[require.resolve("./library.mjs")];
-const ask = () => `${require("./library.mjs").value}, the parent ${entry()?.parent?.filename?.split(/[\\/]/).pop()}, children ${module.children.length}`;
+const ask = () =>
+  `${require("./library.mjs").value}, the parent ${entry()?.parent?.filename?.split(/[\\/]/).pop()}, children ${module.children.length}`;
 
 globalThis.runsOfA = (globalThis.runsOfA ?? 0) + 1;
 if (globalThis.runsOfA === 1) ask();

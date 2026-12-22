@@ -9,7 +9,13 @@ const settled = async () => {
   if (globalThis.hasBegun) await globalThis.settles.promise;
   await new Promise(done => setImmediate(done));
 };
-const ask = name => { try { return require(name).seen; } catch (error) { return "threw " + error.name; } };
+const ask = name => {
+  try {
+    return require(name).seen;
+  } catch (error) {
+    return "threw " + error.name;
+  }
+};
 test("who is given what", async () => {
   layMock();
   console.log("SAID first " + ask("./tank.mjs"));

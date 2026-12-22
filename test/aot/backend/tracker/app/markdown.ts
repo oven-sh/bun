@@ -97,7 +97,8 @@ export function renderMarkdown(source: string, projectSlug: string): string {
   // Takes the lines from here on that belong to one block, without the first `skip(line)` characters of each.
   const take = (belongs: (line: string) => boolean, skip: (line: string) => number): string[] => {
     const taken: string[] = [];
-    for (let line = lines[at]; line !== undefined && belongs(line); line = lines[++at]) taken.push(line.slice(skip(line)));
+    for (let line = lines[at]; line !== undefined && belongs(line); line = lines[++at])
+      taken.push(line.slice(skip(line)));
     return taken;
   };
   const items = (taken: string[]) => taken.map(item => `<li>${renderInline(item, projectSlug)}</li>`).join("");

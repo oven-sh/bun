@@ -5,7 +5,8 @@ function pairs(data: ArrayLike<number>, start: number, end: number): number {
   return sum;
 }
 function strided(start: number, end: number, step: number): string {
-  let turns = 0, last = -1;
+  let turns = 0,
+    last = -1;
   for (let i = start & 255; i < end; i += step) {
     last = i;
     if (++turns === 1000) break;
@@ -13,7 +14,8 @@ function strided(start: number, end: number, step: number): string {
   return turns + ":" + last;
 }
 function byBillions(start: number, end: number): string {
-  let turns = 0, sum = 0;
+  let turns = 0,
+    sum = 0;
   for (let i = start & 15; i < end; i += 1000000000) {
     turns++;
     sum += i;
@@ -26,7 +28,8 @@ function bothWays(start: number, turns: number): number {
   return at;
 }
 function downAndUp(start: number, floor: number): number {
-  let at = start & 127, seen = 0;
+  let at = start & 127,
+    seen = 0;
   while (at > floor) {
     at -= 3;
     seen += at;
@@ -48,10 +51,38 @@ function found(text: string, from: number): string {
 }
 const list = Array.from({ length: 300 }, (_, i) => (i * 37) & 255);
 const fractions = list.map(value => value / 4);
-for (const data of [list, new Uint8Array(list), new Float64Array(fractions), fractions, { length: 3, 0: 1, 1: 2, 2: 3 }]) {
-  console.log(pairs(data, 0, data.length), pairs(data, 255, data.length), pairs(data, 10, 1000), pairs(data, 3, 2 ** 10), pairs(data, 0, 4294967296 * 0 + 5));
+for (const data of [
+  list,
+  new Uint8Array(list),
+  new Float64Array(fractions),
+  fractions,
+  { length: 3, 0: 1, 1: 2, 2: 3 },
+]) {
+  console.log(
+    pairs(data, 0, data.length),
+    pairs(data, 255, data.length),
+    pairs(data, 10, 1000),
+    pairs(data, 3, 2 ** 10),
+    pairs(data, 0, 4294967296 * 0 + 5),
+  );
 }
-console.log(strided(0, 2 ** 31 + 5, 2 ** 29), strided(255, 2 ** 53, 2 ** 45), strided(9, 100, 0.5), strided(1, 2 ** 32, 2 ** 31 - 1), strided(200, NaN, 1), strided(3, 10, -(2 ** 31)), strided(7, Infinity, 1e300), strided(2, 50, 0));
+console.log(
+  strided(0, 2 ** 31 + 5, 2 ** 29),
+  strided(255, 2 ** 53, 2 ** 45),
+  strided(9, 100, 0.5),
+  strided(1, 2 ** 32, 2 ** 31 - 1),
+  strided(200, NaN, 1),
+  strided(3, 10, -(2 ** 31)),
+  strided(7, Infinity, 1e300),
+  strided(2, 50, 0),
+);
 console.log(byBillions(5, 5e9), byBillions(15, 2147483648), byBillions(0, 2147483647), byBillions(3, 9.5e9));
-console.log(bothWays(0, 5000), bothWays(1023, 3), downAndUp(127, -300), downAndUp(5, -2147483648 + 2147483640), nested(list, 2), nested([1, 2, 3], 12));
+console.log(
+  bothWays(0, 5000),
+  bothWays(1023, 3),
+  downAndUp(127, -300),
+  downAndUp(5, -2147483648 + 2147483640),
+  nested(list, 2),
+  nested([1, 2, 3], 12),
+);
 console.log(found("the quick brown fox jumps over the lazy dog and runs away from the bear that sleeps", 3));

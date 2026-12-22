@@ -6,8 +6,14 @@ test("who calls the factory", async () => {
   mock.module("./tools.cjs", () => ({ name: 5 }));
   delete require.cache[require.resolve("./tools.cjs")];
   vi.doUnmock("./tools.cjs");
-  mock.module("./shelf.mjs", () => { order.push("factory"); return { before: 7 }; });
+  mock.module("./shelf.mjs", () => {
+    order.push("factory");
+    return { before: 7 };
+  });
   order.push("behind the call");
-  await import("./shelf.mjs").then(it => order.push("loaded " + Object.keys(it).sort().join("+")), error => order.push("refused " + error.message));
+  await import("./shelf.mjs").then(
+    it => order.push("loaded " + Object.keys(it).sort().join("+")),
+    error => order.push("refused " + error.message),
+  );
   console.log(order.join(" > "));
 });

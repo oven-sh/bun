@@ -63,7 +63,13 @@ function inVariables(receiver) {
 }
 function inSum(receiver) {
   const steps = three();
-  return receiver.mark(steps.next().value) + ", " + receiver.mark(steps.next().value) + ", " + receiver.mark(steps.next().value);
+  return (
+    receiver.mark(steps.next().value) +
+    ", " +
+    receiver.mark(steps.next().value) +
+    ", " +
+    receiver.mark(steps.next().value)
+  );
 }
 function made(holder) {
   const steps = three();
@@ -101,7 +107,12 @@ function whileReceiverChanges(number) {
     yield 3;
   }
   const steps = change();
-  out.push(receiver.mark(steps.next().value), receiver.mark(steps.next().value), receiver.mark(steps.next().value), receiver.mark(0));
+  out.push(
+    receiver.mark(steps.next().value),
+    receiver.mark(steps.next().value),
+    receiver.mark(steps.next().value),
+    receiver.mark(0),
+  );
 }
 
 for (let turn = 0; turn < 7; turn++) {

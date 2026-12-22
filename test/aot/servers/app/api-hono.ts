@@ -1,6 +1,16 @@
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
-import { ApiError, createTask, findUserByToken, loadTask, loadTaskPage, parseId, type Failure, type NewTask, type User } from "./api-store";
+import {
+  ApiError,
+  createTask,
+  findUserByToken,
+  loadTask,
+  loadTaskPage,
+  parseId,
+  type Failure,
+  type NewTask,
+  type User,
+} from "./api-store";
 
 type Env = { Variables: { requestId: string; user: User } };
 
@@ -34,17 +44,17 @@ app.use("*", assignRequestId);
 app.use("*", setSecurityHeaders);
 app.use("/api/*", authenticate);
 
-app.get("/health", (c) => c.text("ok"));
+app.get("/health", c => c.text("ok"));
 
-app.get("/api/projects/:projectId/tasks/:taskId", (c) =>
+app.get("/api/projects/:projectId/tasks/:taskId", c =>
   c.json(loadTask(parseId(c.req.param("projectId")), parseId(c.req.param("taskId")))),
 );
 
-app.get("/api/projects/:projectId/tasks", (c) =>
+app.get("/api/projects/:projectId/tasks", c =>
   c.json(loadTaskPage(c.get("user"), parseId(c.req.param("projectId")), c.req.query("status"), c.req.query("limit"))),
 );
 
-app.post("/api/projects/:projectId/tasks", async (c) => {
+app.post("/api/projects/:projectId/tasks", async c => {
   let task: NewTask;
   try {
     task = (await c.req.json()) as NewTask;
@@ -54,7 +64,7 @@ app.post("/api/projects/:projectId/tasks", async (c) => {
   return c.json(createTask(c.get("user"), parseId(c.req.param("projectId")), task), 201);
 });
 
-app.notFound((c) => {
+app.notFound(c => {
   const failure: Failure = { error: "not found", requestId: c.get("requestId") };
   return c.json(failure, 404);
 });

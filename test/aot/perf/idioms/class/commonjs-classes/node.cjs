@@ -14,7 +14,11 @@ const MARK = Symbol.for("mark");
 class Wrapped extends _index.Base {
   static #_ = (prop = MARK);
   constructor(_req) {
-    super(_req.method.toUpperCase(), _req.url, _req), (this._req = _req), (this.headers = this._req.headers), (this[MARK] = this._req[MARK] || {}), (this.streaming = false);
+    (super(_req.method.toUpperCase(), _req.url, _req),
+      (this._req = _req),
+      (this.headers = this._req.headers),
+      (this[MARK] = this._req[MARK] || {}),
+      (this.streaming = false));
   }
   get original() {
     return this._req;

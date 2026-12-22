@@ -6,15 +6,21 @@ globalThis.rest = "b.cjs";
 globalThis.own = require;
 const loaders = [
   require.bind(null),
-  (name) => globalThis.own(name),
-  (name) => require("node:module").prototype.require.call(module, name),
-  (name) => eval("require(name)"),
-  (name) => new Function("require", "name", "return require(name)")(require, name),
+  name => globalThis.own(name),
+  name => require("node:module").prototype.require.call(module, name),
+  name => eval("require(name)"),
+  name => new Function("require", "name", "return require(name)")(require, name),
 ];
 function show() {
-  for (const k of globalThis.kept) console.log(k.tell(), k.box.bump(), new k.Box(5).get(), globalThis.kept.map((o) => Number(o.box instanceof k.Box)).join(""));
+  for (const k of globalThis.kept)
+    console.log(
+      k.tell(),
+      k.box.bump(),
+      new k.Box(5).get(),
+      globalThis.kept.map(o => Number(o.box instanceof k.Box)).join(""),
+    );
 }
-process.on("uncaughtException", (error) => {
+process.on("uncaughtException", error => {
   console.log("uncaught", error.message);
   show();
   for (const load of loaders) {

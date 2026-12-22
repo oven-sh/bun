@@ -1,5 +1,6 @@
 function count(among: string[], seed: string, rounds: number): number {
-  let hits = 0, grown = seed;
+  let hits = 0,
+    grown = seed;
   for (let round = 0; round < rounds; round++) {
     for (let k = 0; k < among.length; k++) {
       if (among[k] === grown + "-") hits += k + 1;

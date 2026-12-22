@@ -45,7 +45,10 @@ export const instanceOf = (className: string, changes: Partial<DumpedType> = {})
   parts: [{ part: "Instance", class: className, pristine: [], contents: [] }],
   ...changes,
 });
-export const operandType = (operand: DumpedOperand): DumpedType => ({ ...never, parts: [{ part: "Operand", operand }] });
+export const operandType = (operand: DumpedOperand): DumpedType => ({
+  ...never,
+  parts: [{ part: "Operand", operand }],
+});
 
 export const argument = (index: number): DumpedOperand => ({ argument: index });
 export const noPlace: DumpedPlace = { place: "None" };
@@ -86,7 +89,9 @@ export function callback(callee: DumpedOperand, changes: Partial<DumpedCallback>
   };
 }
 
-export function action(changes: Pick<DumpedPropertyAction, "action" | "object"> & Partial<DumpedPropertyAction>): DumpedPropertyAction {
+export function action(
+  changes: Pick<DumpedPropertyAction, "action" | "object"> & Partial<DumpedPropertyAction>,
+): DumpedPropertyAction {
   return { key: { key: "None" }, value: noPlace, integrityLevel: null, ...changes };
 }
 
@@ -124,19 +129,35 @@ export function overload(changes: Partial<DumpedOverload> = {}): DumpedOverload 
     callbacks: [],
     propertyActions: [],
     handlerCalls: [],
-    implementation: { how: "HostCall", otherwise: null, callee: "Function", inlineBuiltin: null, maximumArgumentCount: null, function: null },
+    implementation: {
+      how: "HostCall",
+      otherwise: null,
+      callee: "Function",
+      inlineBuiltin: null,
+      maximumArgumentCount: null,
+      function: null,
+    },
     model: null,
     ...changes,
   };
 }
 
-export const otherwise = overload({ isUndeclared: true, parameters: [parameter({ argumentsFrom: 0 }, { mode: "Rest" })], throws: true });
+export const otherwise = overload({
+  isUndeclared: true,
+  parameters: [parameter({ argumentsFrom: 0 }, { mode: "Rest" })],
+  throws: true,
+});
 
-export const returning = (type: DumpedType): Pick<DumpedOverload, "result"> => ({ result: { ...overload().result, type } });
+export const returning = (type: DumpedType): Pick<DumpedOverload, "result"> => ({
+  result: { ...overload().result, type },
+});
 
 export type EntryChanges = { flags?: BuiltinFlag[]; mutability?: Mutability; kind?: DumpedEntry["kind"] };
 
-function entryOf(overloads: DumpedOverload[], { flags = [], mutability = "ConstantUnlessWritten", kind = "Function" }: EntryChanges): DumpedEntry {
+function entryOf(
+  overloads: DumpedOverload[],
+  { flags = [], mutability = "ConstantUnlessWritten", kind = "Function" }: EntryChanges,
+): DumpedEntry {
   return {
     id: -1,
     token: doubleToken,
@@ -161,7 +182,11 @@ function entryOf(overloads: DumpedOverload[], { flags = [], mutability = "Consta
 const dump = aotBuiltinEntries();
 
 // Where what the function does is more than what the overloads declare.
-export async function differencesOf(double: Function, overloads: DumpedOverload[], changes: EntryChanges = {}): Promise<Difference[]> {
+export async function differencesOf(
+  double: Function,
+  overloads: DumpedOverload[],
+  changes: EntryChanges = {},
+): Promise<Difference[]> {
   const numbered = overloads.map((declared, index) => ({ ...declared, token: `${doubleToken}/${index}` }));
   const entry = entryOf(numbered, changes);
   const realm = new Realm(new Table({ ...dump, entries: [...dump.entries, entry] }));
@@ -171,6 +196,10 @@ export async function differencesOf(double: Function, overloads: DumpedOverload[
   return report.overloads.flatMap(({ differences }) => differences);
 }
 
-export async function differingColumnsOf(double: Function, overloads: DumpedOverload[], changes: EntryChanges = {}): Promise<string[]> {
+export async function differingColumnsOf(
+  double: Function,
+  overloads: DumpedOverload[],
+  changes: EntryChanges = {},
+): Promise<string[]> {
   return (await differencesOf(double, overloads, changes)).map(({ column }) => column);
 }

@@ -140,7 +140,23 @@ exports.load = function () {
         this.third = third;
       },
     };
-    inheritMany(null, [A.Parent0, A.Parent1, A.Parent2, A.Parent3, A.Parent4, A.Parent5, A.Parent6, A.Parent7, A.Parent8, A.Parent9, A.Parent10, A.Parent11, A.Parent12, A.Parent13, A.Parent14]);
+    inheritMany(null, [
+      A.Parent0,
+      A.Parent1,
+      A.Parent2,
+      A.Parent3,
+      A.Parent4,
+      A.Parent5,
+      A.Parent6,
+      A.Parent7,
+      A.Parent8,
+      A.Parent9,
+      A.Parent10,
+      A.Parent11,
+      A.Parent12,
+      A.Parent13,
+      A.Parent14,
+    ]);
     inheritMany(A.Parent0, [A.Triple0]);
     inheritMany(A.Parent1, [A.Triple1]);
     inheritMany(A.Parent2, [A.Triple2]);
@@ -255,7 +271,12 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a setter: before", classes.make0);
-  Object.defineProperty(P, 'second', { configurable: true, set(value) { heard.push(`second=${value}`); } });
+  Object.defineProperty(P, "second", {
+    configurable: true,
+    set(value) {
+      heard.push(`second=${value}`);
+    },
+  });
   attempt("a setter: first", classes.make0);
   delete P.second;
   attempt("a setter: then", classes.make0);
@@ -265,7 +286,12 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a setter of the first name: before", classes.make1);
-  Object.defineProperty(P, 'first', { configurable: true, set(value) { heard.push(`first=${value}`); } });
+  Object.defineProperty(P, "first", {
+    configurable: true,
+    set(value) {
+      heard.push(`first=${value}`);
+    },
+  });
   attempt("a setter of the first name: first", classes.make1);
   delete P.first;
   attempt("a setter of the first name: then", classes.make1);
@@ -275,7 +301,12 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("an accessor without a setter: before", classes.make2);
-  Object.defineProperty(P, 'third', { configurable: true, get() { return 1; } });
+  Object.defineProperty(P, "third", {
+    configurable: true,
+    get() {
+      return 1;
+    },
+  });
   attempt("an accessor without a setter: first", classes.make2);
   delete P.third;
   attempt("an accessor without a setter: then", classes.make2);
@@ -285,9 +316,9 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a read-only property: before", classes.make3);
-  Object.defineProperty(P, 'second', { configurable: true, writable: false, value: 'above' });
+  Object.defineProperty(P, "second", { configurable: true, writable: false, value: "above" });
   attempt("a read-only property: first", classes.make3);
-  Object.defineProperty(P, 'second', { writable: true });
+  Object.defineProperty(P, "second", { writable: true });
   attempt("a read-only property: then", classes.make3);
 }
 {
@@ -295,9 +326,9 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a property that becomes read-only: before", classes.make4);
-  P.second = 'above';
+  P.second = "above";
   attempt("a property that becomes read-only: first", classes.make4);
-  Object.defineProperty(P, 'second', { writable: false });
+  Object.defineProperty(P, "second", { writable: false });
   attempt("a property that becomes read-only: then", classes.make4);
 }
 {
@@ -305,7 +336,7 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a frozen prototype: before", classes.make5);
-  P.third = 'above';
+  P.third = "above";
   attempt("a frozen prototype: first", classes.make5);
   Object.freeze(P);
   attempt("a frozen prototype: then", classes.make5);
@@ -315,7 +346,7 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a sealed prototype: before", classes.make6);
-  P.third = 'above';
+  P.third = "above";
   attempt("a sealed prototype: first", classes.make6);
   Object.seal(P);
   attempt("a sealed prototype: then", classes.make6);
@@ -325,9 +356,14 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a setter of the class above: before", classes.make7);
-  Object.defineProperty(Q, 'second', { configurable: true, set(value) { heard.push(`above second=${value}`); } });
+  Object.defineProperty(Q, "second", {
+    configurable: true,
+    set(value) {
+      heard.push(`above second=${value}`);
+    },
+  });
   attempt("a setter of the class above: first", classes.make7);
-  P.second = 'between';
+  P.second = "between";
   attempt("a setter of the class above: then", classes.make7);
 }
 {
@@ -335,7 +371,7 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a frozen class above: before", classes.make8);
-  Q.first = 'above';
+  Q.first = "above";
   attempt("a frozen class above: first", classes.make8);
   Object.freeze(Q);
   attempt("a frozen class above: then", classes.make8);
@@ -345,7 +381,15 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a proxy above: before", classes.make9);
-  Object.setPrototypeOf(P, new Proxy(Q, { set(target, name, value, receiver) { heard.push(`trap ${String(name)}`); return name !== 'second' && Reflect.set(target, name, value, receiver); } }));
+  Object.setPrototypeOf(
+    P,
+    new Proxy(Q, {
+      set(target, name, value, receiver) {
+        heard.push(`trap ${String(name)}`);
+        return name !== "second" && Reflect.set(target, name, value, receiver);
+      },
+    }),
+  );
   attempt("a proxy above: first", classes.make9);
   Object.setPrototypeOf(P, Q);
   attempt("a proxy above: then", classes.make9);
@@ -355,7 +399,18 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a proxy between: before", classes.make10);
-  Object.setPrototypeOf(Q, new Proxy({}, { set(target, name, value, receiver) { heard.push(`trap ${String(name)}`); return Reflect.set(target, name, value, receiver); } }));
+  Object.setPrototypeOf(
+    Q,
+    new Proxy(
+      {},
+      {
+        set(target, name, value, receiver) {
+          heard.push(`trap ${String(name)}`);
+          return Reflect.set(target, name, value, receiver);
+        },
+      },
+    ),
+  );
   attempt("a proxy between: first", classes.make10);
   Object.setPrototypeOf(Q, null);
   attempt("a proxy between: then", classes.make10);
@@ -365,7 +420,11 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("another object above: before", classes.make11);
-  Object.setPrototypeOf(P, { set third(value) { heard.push(`third=${value}`); } });
+  Object.setPrototypeOf(P, {
+    set third(value) {
+      heard.push(`third=${value}`);
+    },
+  });
   attempt("another object above: first", classes.make11);
   Object.setPrototypeOf(P, Object.prototype);
   attempt("another object above: then", classes.make11);
@@ -385,9 +444,13 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a prototype in its place: before", classes.make13);
-  C.prototype = { set first(value) { heard.push(`first=${value}`); } };
+  C.prototype = {
+    set first(value) {
+      heard.push(`first=${value}`);
+    },
+  };
   attempt("a prototype in its place: first", classes.make13);
-  C.prototype = { first: 'above' };
+  C.prototype = { first: "above" };
   attempt("a prototype in its place: then", classes.make13);
 }
 {
@@ -395,7 +458,7 @@ exports.load();
   const P = C.prototype;
   const Q = Object.getPrototypeOf(P);
   attempt("a frozen prototype in its place: before", classes.make14);
-  C.prototype = Object.freeze({ second: 'above' });
+  C.prototype = Object.freeze({ second: "above" });
   attempt("a frozen prototype in its place: first", classes.make14);
   C.prototype = null;
   attempt("a frozen prototype in its place: then", classes.make14);

@@ -5,7 +5,8 @@ const count = require("./count.cjs");
 exports.name = "b";
 const readers = (globalThis.readers ??= []);
 const own = module;
-const read = () => `${load} ${turn()} ${count.load} ${say()} ${exports.name} ${module.exports.name} ${module === own} ${typeof require}`;
+const read = () =>
+  `${load} ${turn()} ${count.load} ${say()} ${exports.name} ${module.exports.name} ${module === own} ${typeof require}`;
 readers.push(read);
 function* steps() {
   for (;;) yield read();
@@ -13,7 +14,7 @@ function* steps() {
 const step = steps();
 step.next();
 readers.push(() => step.next().value);
-readers.push(() => ((q) => [1].map(() => q + read()).join())("q "));
+readers.push(() => (q => [1].map(() => q + read()).join())("q "));
 afterAll(() => console.log("b ends", read()));
 
 test("b", async () => {

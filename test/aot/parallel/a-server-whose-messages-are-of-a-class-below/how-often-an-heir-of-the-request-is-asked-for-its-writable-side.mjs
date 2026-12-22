@@ -61,7 +61,9 @@ for (way in ways) {
       let said;
       for (let turn = 0; turn < requests; turn++) said = await send(method, late);
       await new Promise(resolve => setTimeout(resolve, 40));
-      console.log(`${way}, ${method}${late ? " with a late body" : ""}, ${requests}: ${said} . _writableState ${state} . writable ${side}`);
+      console.log(
+        `${way}, ${method}${late ? " with a late body" : ""}, ${requests}: ${said} . _writableState ${state} . writable ${side}`,
+      );
     }
   }
 }

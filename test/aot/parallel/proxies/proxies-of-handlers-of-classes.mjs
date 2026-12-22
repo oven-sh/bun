@@ -52,12 +52,15 @@ const attempt = f => {
   }
 };
 function all(name) {
-  for (let turn = 0; turn < 3; turn++) lines.push([name, attempt(readOnce), attempt(() => writeOnce(turn)), attempt(() => loop(5)), seen].join(" "));
+  for (let turn = 0; turn < 3; turn++)
+    lines.push([name, attempt(readOnce), attempt(() => writeOnce(turn)), attempt(() => loop(5)), seen].join(" "));
 }
 all("first");
 const { get } = BaseHandler.prototype;
 const { set } = MutableHandler.prototype;
-BaseHandler.prototype.get = function (target, key) { return this === mutable ? get.call(this, target, key) : "another"; };
+BaseHandler.prototype.get = function (target, key) {
+  return this === mutable ? get.call(this, target, key) : "another";
+};
 all("replaced");
 MutableHandler.prototype.get = (target, key) => (key === "count" ? 50 : target[key]);
 all("in front");
@@ -79,7 +82,13 @@ all("another above");
 Object.setPrototypeOf(mutable, null);
 all("nothing above");
 Object.setPrototypeOf(mutable, MutableHandler.prototype);
-Object.defineProperty(BaseHandler.prototype, "get", { get() { seen += 1000; return get; }, configurable: true });
+Object.defineProperty(BaseHandler.prototype, "get", {
+  get() {
+    seen += 1000;
+    return get;
+  },
+  configurable: true,
+});
 all("by an accessor");
 Object.defineProperty(BaseHandler.prototype, "get", { value: get, writable: true, configurable: true });
 delete BaseHandler.prototype.get;
@@ -107,18 +116,41 @@ function read(turns) {
 const getOfPlain = Plain.prototype.get;
 for (const change of [
   () => {},
-  () => { Plain.prototype.get = () => 7; },
-  () => { Plain.prototype.get = getOfPlain; },
-  () => { plain.get = () => 8; },
-  () => { delete plain.get; },
-  () => { delete Plain.prototype.get; },
-  () => { Plain.prototype.get = getOfPlain; },
-  () => { Object.setPrototypeOf(plain, { get: () => 9 }); },
-  () => { Object.setPrototypeOf(plain, Plain.prototype); },
-  () => { Object.freeze(plain); },
+  () => {
+    Plain.prototype.get = () => 7;
+  },
+  () => {
+    Plain.prototype.get = getOfPlain;
+  },
+  () => {
+    plain.get = () => 8;
+  },
+  () => {
+    delete plain.get;
+  },
+  () => {
+    delete Plain.prototype.get;
+  },
+  () => {
+    Plain.prototype.get = getOfPlain;
+  },
+  () => {
+    Object.setPrototypeOf(plain, { get: () => 9 });
+  },
+  () => {
+    Object.setPrototypeOf(plain, Plain.prototype);
+  },
+  () => {
+    Object.freeze(plain);
+  },
 ]) {
   change();
-  lines.push(attempt(() => read(4)), attempt(() => read(4)), attempt(() => wrapped.n), plain.reads);
+  lines.push(
+    attempt(() => read(4)),
+    attempt(() => read(4)),
+    attempt(() => wrapped.n),
+    plain.reads,
+  );
 }
 
 const drafts = {
@@ -155,5 +187,8 @@ drafts.set = setOfDrafts;
 drafts.get = () => 9;
 lines.push(attempt(() => produceOften(5)));
 delete drafts.get;
-lines.push(attempt(() => produceOften(5)), sum);
+lines.push(
+  attempt(() => produceOften(5)),
+  sum,
+);
 console.log(lines.join("\n"));

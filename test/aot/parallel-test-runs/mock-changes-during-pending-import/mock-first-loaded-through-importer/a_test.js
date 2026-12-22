@@ -6,6 +6,10 @@ test("x4", async () => {
   vi.doUnmock("./m.mjs");
   const joiner = import("./m.mjs");
   let word;
-  try { word = (await third).word; } catch (error) { word = error.name; }
+  try {
+    word = (await third).word;
+  } catch (error) {
+    word = error.name;
+  }
   console.log("SAID x4 " + word + " " + (await joiner).word + " " + user.seen());
 });

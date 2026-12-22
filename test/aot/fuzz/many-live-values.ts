@@ -87,14 +87,27 @@ export function generate(random: Random): string {
       return all.length ? "v" + all[below(all.length)] : undefined;
     };
     const int = () => of("int")!;
-    const form = count > 400 ? "plain" : random.weighted([[4, "plain"], [1, "generator"], [1, "async"]] as const);
+    const form =
+      count > 400
+        ? "plain"
+        : random.weighted([
+            [4, "plain"],
+            [1, "generator"],
+            [1, "async"],
+          ] as const);
     let budget = size;
     let names = 0;
     const closures: string[] = [];
 
     const value = (kind: Kind): string => {
       const [a, b] = [int(), int()];
-      const [d, t, o, m, f] = [of("double") ?? a, of("text") ?? '"t"', of("box") ?? "spare", of("any") ?? a, of("flag") ?? `(${a} > 0)`];
+      const [d, t, o, m, f] = [
+        of("double") ?? a,
+        of("text") ?? '"t"',
+        of("box") ?? "spare",
+        of("any") ?? a,
+        of("flag") ?? `(${a} > 0)`,
+      ];
       // prettier-ignore
       switch (kind) {
         case "int":
@@ -127,13 +140,17 @@ export function generate(random: Random): string {
     // `turns`: the maximum number of times the site runs in one call. Nested loops multiply.
     const statements = (left: number, loops: string[], turns: number): string => {
       let all = "";
-      for (let more = 1 + below(4); more-- && budget > 0; ) {
+      for (let more = 1 + below(4); more-- && budget > 0;) {
         budget--;
         const inner = () => statements(left - 1, loops, turns);
         const drawn = left > 0 ? below(20) : below(4);
         switch ([6, 7, 12, 14].includes(drawn) && turns > 40 ? 0 : drawn) {
-          case 0: case 1: case 2: case 3: all += assign(); break; // prettier-ignore
-          case 4: case 5: all += `if (${condition()}) {${inner()}} else {${inner()}}`; break; // prettier-ignore
+          case 0:
+          case 1:
+          case 2:
+          case 3: all += assign(); break; // prettier-ignore
+          case 4:
+          case 5: all += `if (${condition()}) {${inner()}} else {${inner()}}`; break; // prettier-ignore
           case 6: {
             const [counter, label] = ["c" + names, "L" + names++];
             all += `${label}: for (let ${counter} = 0; ${counter} < ${1 + below(5)}; ${counter}++) {${statements(left - 1, [...loops, label], turns * 5)}}`;
@@ -163,7 +180,16 @@ export function generate(random: Random): string {
           case 16: all += `${int()} = ${condition()} ? ${value("int")} : ${value("int")};`; break; // prettier-ignore
           case 17: all += `try {${inner()}} finally { switch (${int()} & 3) { case 0: ${assign()} break; case 1: ${assign()} case 2: ${assign()} break; default: ${assign()} } }`; break; // prettier-ignore
           default:
-            all += form === "generator" ? random.pick([`yield ${int()};`, `${int()} = ((yield ${int()}) + ${int()}) | 0;`]) : form === "async" ? random.pick([`${int()} = await opaqueLater(${int()});`, `await null;`, `${int()} = (${int()} + (await ${int()})) | 0;`]) : assign();
+            all +=
+              form === "generator"
+                ? random.pick([`yield ${int()};`, `${int()} = ((yield ${int()}) + ${int()}) | 0;`])
+                : form === "async"
+                  ? random.pick([
+                      `${int()} = await opaqueLater(${int()});`,
+                      `await null;`,
+                      `${int()} = (${int()} + (await ${int()})) | 0;`,
+                    ])
+                  : assign();
         }
       }
       return all;
@@ -174,10 +200,17 @@ export function generate(random: Random): string {
       int: index => `(a * ${index + 1} + b * ${below(9)} + ${below(50)}) | 0`, double: index => `a * ${index}.5 + b / 4`, flag: index => `((a + ${index}) & 1) === 0`, text: index => `String((a + ${index}) & 31)`,
       box: index => `new Box(b + ${index}, null)`, any: index => random.pick([`a + ${index}`, `String(b)`, "undefined", `new Box(a, null)`, `a * 0.5`, "null"]),
     };
-    const types: Record<Kind, string> = { int: "number", double: "number", flag: "boolean", text: "string", box: "Box", any: "any" };
+    const types: Record<Kind, string> = {
+      int: "number",
+      double: "number",
+      flag: "boolean",
+      text: "string",
+      box: "Box",
+      any: "any",
+    };
     let body = "const spare = new Box(a, null);";
     kinds.forEach((kind, index) => (body += `let v${index}: ${types[kind]} = ${first[kind](index)};`));
-    for (let made = below(3); made--; ) {
+    for (let made = below(3); made--;) {
       const [name, written] = ["closure" + closures.length, int()];
       body += `const ${name} = (x: number): number => { ${written} = (${written} + x) | 0; return ${written} ^ ${int()}; };`;
       closures.push(name);

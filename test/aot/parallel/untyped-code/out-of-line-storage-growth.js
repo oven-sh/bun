@@ -196,13 +196,16 @@ function add(a, b) {
 }
 
 const inspectFields = object => [object.first, object.second, object.third].join();
-const inspectFunction = callee => [typeof callee, callee.name, callee.length, callee(2, 3), typeof callee.prototype].join();
+const inspectFunction = callee =>
+  [typeof callee, callee.name, callee.length, callee(2, 3), typeof callee.prototype].join();
 const inspectClass = callee => [callee.name, callee.length, new callee(2, 3).sum, typeof callee.prototype].join();
 const inspectElements = object =>
   Object.keys(object)
     .filter(key => /^\d+$/.test(key))
     .map(key => key + "=" + object[key])
-    .join() + " length=" + object.length;
+    .join() +
+  " length=" +
+  object.length;
 
 function pushEveryFifth(array, index) {
   if (index % 5 === 4) array.push(index);
@@ -215,19 +218,44 @@ function setEveryNinthElement(object, index) {
 // The kinds from "array" on have an indexing header, or get one, so their storage never grows on the fast path.
 const kinds = [
   { label: "object literal", create: () => ({}), inspect: inspectFields },
-  { label: "object literal with properties", create: () => ({ first: 1, second: "two", third: 3.5 }), inspect: inspectFields },
+  {
+    label: "object literal with properties",
+    create: () => ({ first: 1, second: "two", third: 3.5 }),
+    inspect: inspectFields,
+  },
   { label: "parsed object", create: () => JSON.parse('{"first":1}'), inspect: inspectFields },
   { label: "object without prototype", create: () => Object.create(null), inspect: inspectFields },
   { label: "class instance", create: () => new Point(1, 2), inspect: point => [point.x, point.y, point.sum()].join() },
-  { label: "function", create: () => function multiply(a, b) { return a * b; }, inspect: inspectFunction },
+  {
+    label: "function",
+    create: () =>
+      function multiply(a, b) {
+        return a * b;
+      },
+    inspect: inspectFunction,
+  },
   { label: "arrow function", create: () => (a, b) => a - b, inspect: inspectFunction },
   { label: "bound function", create: () => add.bind(null, 1), inspect: inspectFunction },
-  { label: "class", create: () => class Pair { constructor(a, b) { this.sum = a + b; } }, inspect: inspectClass },
+  {
+    label: "class",
+    create: () =>
+      class Pair {
+        constructor(a, b) {
+          this.sum = a + b;
+        }
+      },
+    inspect: inspectClass,
+  },
   { label: "array", create: () => [1, 2, 3], inspect: inspectElements, touch: pushEveryFifth },
   { label: "array of doubles", create: () => [0.5, 1.5], inspect: inspectElements, touch: pushEveryFifth },
   { label: "empty array", create: () => [], inspect: inspectElements },
   { label: "object with elements", create: () => ({ 0: "zero", 1: "one" }), inspect: inspectElements },
-  { label: "object that gets elements", create: () => JSON.parse("{}"), inspect: inspectElements, touch: setEveryNinthElement },
+  {
+    label: "object that gets elements",
+    create: () => JSON.parse("{}"),
+    inspect: inspectElements,
+    touch: setEveryNinthElement,
+  },
   { label: "typed array", create: () => new Uint8Array([7, 8, 9]), inspect: inspectElements },
 ];
 
@@ -282,4 +310,6 @@ for (let index = 0; index < propertyCount; index++) {
   else edenGC();
   for (const { kind, storeKind, object } of survivors) verify(kind, storeKind, object, index + 1, survivorSeed);
 }
-console.log(`${survivors.length} objects have every property after ${propertyCount} additions with a collection after each`);
+console.log(
+  `${survivors.length} objects have every property after ${propertyCount} additions with a collection after each`,
+);

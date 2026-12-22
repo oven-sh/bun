@@ -1,2 +1,4 @@
 console.log("d1 runs");
-export function one() { return "real one"; }
+export function one() {
+  return "real one";
+}

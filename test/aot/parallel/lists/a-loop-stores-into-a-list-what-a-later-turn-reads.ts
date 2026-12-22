@@ -16,7 +16,12 @@ function times(list: number[], by: number): void {
 const made: Record<string, (length: number) => number[]> = {
   int32s: length => Array.from({ length }, (_, i) => i + 1),
   fractions: length => Array.from({ length }, (_, i) => i + 0.5),
-  boxed: length => { const l = Array.from({ length }, (_, i) => (i & 1 ? i + 0.5 : i)) as unknown[]; l.push("x"); l.pop(); return l as number[]; },
+  boxed: length => {
+    const l = Array.from({ length }, (_, i) => (i & 1 ? i + 0.5 : i)) as unknown[];
+    l.push("x");
+    l.pop();
+    return l as number[];
+  },
 };
 const steps: Record<string, (list: number[]) => void> = {
   runningSum,

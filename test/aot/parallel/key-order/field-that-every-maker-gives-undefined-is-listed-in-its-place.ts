@@ -14,7 +14,14 @@ function make(): WideLinks {
   return made;
 }
 function deed(made: WideLinks) {
-  return [Object.keys(made).join(), "wide" in made, Object.hasOwn(made, "wide"), JSON.stringify(made), Object.keys({ ...made }).join(), String(made.wide)].join(" ");
+  return [
+    Object.keys(made).join(),
+    "wide" in made,
+    Object.hasOwn(made, "wide"),
+    JSON.stringify(made),
+    Object.keys({ ...made }).join(),
+    String(made.wide),
+  ].join(" ");
 }
 console.log(deed(make()));
 const later = make();

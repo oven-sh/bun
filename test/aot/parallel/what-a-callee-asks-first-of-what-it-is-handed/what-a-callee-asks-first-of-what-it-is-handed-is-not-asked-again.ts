@@ -41,5 +41,6 @@ for (let kind = 150; kind < 280; kind++) {
   const piece = new Piece(kind, kind & 1 ? label : undefined);
   yes += Number(asked(piece, undefined)) + 2 * Number(asked(piece, label));
 }
-for (const text of ['{"kind":187}', '{"kind":263}', '{"kind":173,"label":1}', '{"kind":220}', '{"kind":5}']) yes = yes * 2 + Number(asked(JSON.parse(text), undefined));
+for (const text of ['{"kind":187}', '{"kind":263}', '{"kind":173,"label":1}', '{"kind":220}', '{"kind":5}'])
+  yes = yes * 2 + Number(asked(JSON.parse(text), undefined));
 console.log(yes);

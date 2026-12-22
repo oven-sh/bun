@@ -38,8 +38,30 @@ const ThemeContext = createContext<"light" | "dark">("light");
 const brands = ["Northwind", "Acme & Sons", "Fjord", "Kettle <Works>", "Lumen", "Harbor", "Ridge"];
 const categories = ["Kitchen", "Outdoor", "Office", "Audio", "Lighting", "Travel"];
 const colors = ["black", "white", "olive", "rust", "navy", "sand"];
-const words = ["compact", "durable", "hand-finished", "lightweight", "insulated", "modular", "water-resistant", "rechargeable", "foldable", "quiet"];
-const nouns = ["kettle", "lamp", "backpack", "speaker", "desk mat", "bottle", "notebook", "charger", "stool", "blanket"];
+const words = [
+  "compact",
+  "durable",
+  "hand-finished",
+  "lightweight",
+  "insulated",
+  "modular",
+  "water-resistant",
+  "rechargeable",
+  "foldable",
+  "quiet",
+];
+const nouns = [
+  "kettle",
+  "lamp",
+  "backpack",
+  "speaker",
+  "desk mat",
+  "bottle",
+  "notebook",
+  "charger",
+  "stool",
+  "blanket",
+];
 
 function stockOf(size: number): Product[] {
   let seed = 12345;
@@ -59,12 +81,20 @@ function stockOf(size: number): Product[] {
     reviews: next(3000),
     stock: next(5) === 0 ? 0 : 1 + next(60),
     tags: Array.from({ length: next(4) }, () => words[next(words.length)]),
-    variants: Array.from({ length: 1 + next(4) }, (_, index) => ({ id: `${id}-${index}`, color: colors[next(colors.length)], inStock: next(6) !== 0 })),
+    variants: Array.from({ length: 1 + next(4) }, (_, index) => ({
+      id: `${id}-${index}`,
+      color: colors[next(colors.length)],
+      inStock: next(6) !== 0,
+    })),
   }));
 }
 
 const products = stockOf(240);
-const cart: Cart = { quantities: new Map(products.filter(product => product.id % 17 === 0).map(product => [product.id, 1 + (product.id % 3)])) };
+const cart: Cart = {
+  quantities: new Map(
+    products.filter(product => product.id % 17 === 0).map(product => [product.id, 1 + (product.id % 3)]),
+  ),
+};
 
 function formatCents(currency: string, cents: number): string {
   const whole = Math.floor(cents / 100);
@@ -79,7 +109,8 @@ function Price({ cents, discountPercent }: { cents: number; discountPercent: num
     <p className="price">
       {discountPercent > 0 ? (
         <>
-          <s className="price-before">{formatCents(currency, cents)}</s> <strong className="price-now">{formatCents(currency, reduced)}</strong>
+          <s className="price-before">{formatCents(currency, cents)}</s>{" "}
+          <strong className="price-now">{formatCents(currency, reduced)}</strong>
           <span className="price-saved">-{discountPercent}%</span>
         </>
       ) : (
@@ -112,8 +143,18 @@ function Swatches({ variants, name }: { variants: Variant[]; name: string }) {
     <fieldset className="swatches">
       <legend className="hidden">Color of {name}</legend>
       {variants.map((variant, index) => (
-        <label key={variant.id} className={variant.inStock ? "swatch" : "swatch swatch-gone"} style={{ backgroundColor: variant.color, borderWidth: 1 }}>
-          <input type="radio" name={group} value={variant.id} defaultChecked={index === 0} disabled={!variant.inStock} />
+        <label
+          key={variant.id}
+          className={variant.inStock ? "swatch" : "swatch swatch-gone"}
+          style={{ backgroundColor: variant.color, borderWidth: 1 }}
+        >
+          <input
+            type="radio"
+            name={group}
+            value={variant.id}
+            defaultChecked={index === 0}
+            disabled={!variant.inStock}
+          />
           <span className="hidden">{variant.color}</span>
         </label>
       ))}
@@ -131,13 +172,29 @@ const ProductCard = memo(function ProductCard({ product, position }: { product: 
   const inCart = quantities.get(product.id) ?? 0;
   const heading = useId();
   return (
-    <article className={`card card-${theme}`} aria-labelledby={heading} data-product={product.id} data-position={position}>
+    <article
+      className={`card card-${theme}`}
+      aria-labelledby={heading}
+      data-product={product.id}
+      data-position={position}
+    >
       <a href={`/products/${product.id}`} className="card-image">
-        <img src={`/images/${product.id}-400.webp`} srcSet={`/images/${product.id}-400.webp 1x, /images/${product.id}-800.webp 2x`} alt={product.name} width={400} height={300} loading={position < 8 ? "eager" : "lazy"} />
+        <img
+          src={`/images/${product.id}-400.webp`}
+          srcSet={`/images/${product.id}-400.webp 1x, /images/${product.id}-800.webp 2x`}
+          alt={product.name}
+          width={400}
+          height={300}
+          loading={position < 8 ? "eager" : "lazy"}
+        />
       </a>
       <ul className="badges">
         {product.discountPercent > 0 && <Badge kind="sale">Sale</Badge>}
-        {product.stock === 0 ? <Badge kind="gone">Sold out</Badge> : product.stock < 5 ? <Badge kind="low">Only {product.stock} left</Badge> : null}
+        {product.stock === 0 ? (
+          <Badge kind="gone">Sold out</Badge>
+        ) : product.stock < 5 ? (
+          <Badge kind="low">Only {product.stock} left</Badge>
+        ) : null}
         {product.tags.map((tag, index) => (
           <Badge key={index} kind="tag">
             {tag}
@@ -176,7 +233,8 @@ function Filters({ all }: { all: Product[] }) {
       <form method="get">
         {counts.map(([category, count]) => (
           <label key={category} className="filter">
-            <input type="checkbox" name="category" value={category} defaultChecked={category === "Kitchen"} /> {category} <span className="count">({count})</span>
+            <input type="checkbox" name="category" value={category} defaultChecked={category === "Kitchen"} />{" "}
+            {category} <span className="count">({count})</span>
           </label>
         ))}
         <label>

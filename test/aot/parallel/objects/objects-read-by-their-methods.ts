@@ -111,7 +111,10 @@ class Late {
 function late(value: Late, k: number): number {
   let total = 0;
   for (const x of xs) if (x < 100) total += value.sum();
-  if (k === 6) Late.prototype.sum = function (this: Late) { return this.a * 1000; };
+  if (k === 6)
+    Late.prototype.sum = function (this: Late) {
+      return this.a * 1000;
+    };
   return total + value.sum();
 }
 

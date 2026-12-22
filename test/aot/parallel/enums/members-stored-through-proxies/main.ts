@@ -1,8 +1,35 @@
 // What a program stores into a proxy, or a trap of it stores into its target, is what every file reads off the enum below it.
-import { Asked, Assigned, Constructed, Defined, Deleted, Kept, Made, Nested, Renamed, Revocable, Stored, Trapped } from "./kinds";
+import {
+  Asked,
+  Assigned,
+  Constructed,
+  Defined,
+  Deleted,
+  Kept,
+  Made,
+  Nested,
+  Renamed,
+  Revocable,
+  Stored,
+  Trapped,
+} from "./kinds";
 import { make, named, set } from "./helpers";
 
-const reads = () => [Stored.A, Trapped.B, Defined.C, Deleted.D, Revocable.E, Made.F, Renamed.G, Nested.H, Assigned.I, Asked.J, Constructed.L, Kept.K].join();
+const reads = () =>
+  [
+    Stored.A,
+    Trapped.B,
+    Defined.C,
+    Deleted.D,
+    Revocable.E,
+    Made.F,
+    Renamed.G,
+    Nested.H,
+    Assigned.I,
+    Asked.J,
+    Constructed.L,
+    Kept.K,
+  ].join();
 console.log(reads());
 
 const stored: any = new Proxy(Stored, {});
@@ -24,7 +51,12 @@ renamed["G"] = 9;
 const nested: any = new Proxy(new Proxy(Nested, {}), {});
 nested.H++;
 Object.assign(new Proxy(Assigned, {}), JSON.parse('{"I":9}'));
-const asked: any = new Proxy(Asked, { get(target: any, key: string) { target[key] = 9; return target[key]; } });
+const asked: any = new Proxy(Asked, {
+  get(target: any, key: string) {
+    target[key] = 9;
+    return target[key];
+  },
+});
 console.log(asked.J);
 Object.defineProperty(Reflect.construct(Proxy, [Constructed, {}]), "L", { value: 9 });
 

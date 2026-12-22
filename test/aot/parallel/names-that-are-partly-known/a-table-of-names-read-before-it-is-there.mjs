@@ -1,7 +1,11 @@
 // A constant object of strings that is read before its declaration has run throws.
 class Holder {
-  constructor() { this.onA = 0; }
-  on(key, value) { this[names[key]] = value; }
+  constructor() {
+    this.onA = 0;
+  }
+  on(key, value) {
+    this[names[key]] = value;
+  }
 }
 try {
   new Holder().on("a", 1);

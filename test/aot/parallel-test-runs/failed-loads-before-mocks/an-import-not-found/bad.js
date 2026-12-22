@@ -1,2 +1,2 @@
-import { x } from './nowhere.js';
+import { x } from "./nowhere.js";
 export const word = x;

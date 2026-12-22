@@ -14,7 +14,13 @@ function settle(totals, limit) {
     order.total = 0;
   }
   for (let i = orders.length - 1; i >= 0; i--) if (orders[i].paid) orders.splice(i, 1);
-  return small.length + " " + orders.map(order => order.id + ":" + order.total).join() + " " + small.every(order => order.total === 0);
+  return (
+    small.length +
+    " " +
+    orders.map(order => order.id + ":" + order.total).join() +
+    " " +
+    small.every(order => order.total === 0)
+  );
 }
 console.log(settle([5, 50, 7], 10));
 console.log(settle([100, 200], 10));

@@ -10,7 +10,8 @@ class Shelf {
   }
 }
 function tell(shelf) {
-  let hits = 0, total = 0;
+  let hits = 0,
+    total = 0;
   for (let i = 0; i < 9; i++) {
     const bins = shelf.bins;
     total = (total + shelf.count) | 0;

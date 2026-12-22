@@ -11,7 +11,8 @@ class Vector {
     return this;
   }
 }
-const v = new Vector(0.5, 1.5, 2.5), w = new Vector(0.25, 0.5, 0.75);
+const v = new Vector(0.5, 1.5, 2.5),
+  w = new Vector(0.25, 0.5, 0.75);
 function work(i) {
   v.d[0] = i;
   return v.add(w).d[0];

@@ -36,7 +36,13 @@ for (const key of keys) {
   console.log("accessors under all |", seen.join(" . "));
 }
 {
-  const { Heir, seen } = heirWith(keys, new Map([["_events", { close: undefined }], ["_maxListeners", 5]]));
+  const { Heir, seen } = heirWith(
+    keys,
+    new Map([
+      ["_events", { close: undefined }],
+      ["_maxListeners", 5],
+    ]),
+  );
   new Heir({ captureRejections: false });
   console.log("accessors under all, events and a limit are there |", seen.join(" . "));
 }

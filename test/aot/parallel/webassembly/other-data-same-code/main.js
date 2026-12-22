@@ -9,7 +9,8 @@
 // COUNTER in every build: WasmModulesFoundBeforeParsing = 3
 import path from "./module.wasm";
 const bytes = new Uint8Array(await Bun.file(path).arrayBuffer());
-const describe = ({ load, answer }) => Array.from({ length: 12 }, (_, index) => String.fromCharCode(load(16 + index))).join("") + " " + answer(1);
+const describe = ({ load, answer }) =>
+  Array.from({ length: 12 }, (_, index) => String.fromCharCode(load(16 + index))).join("") + " " + answer(1);
 const run = source => describe(new WebAssembly.Instance(new WebAssembly.Module(source)).exports);
 function replace(before, after) {
   const at = bytes.findIndex((_, start) => before.every((byte, index) => bytes[start + index] === byte));

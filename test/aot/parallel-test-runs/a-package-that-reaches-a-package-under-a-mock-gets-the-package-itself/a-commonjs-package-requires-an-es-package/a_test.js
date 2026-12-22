@@ -1,8 +1,16 @@
 import { test, vi, mock, jest } from "bun:test";
-const keys = it => Object.keys(it).sort().map(key => key + "=" + String(it[key])).join(",");
+const keys = it =>
+  Object.keys(it)
+    .sort()
+    .map(key => key + "=" + String(it[key]))
+    .join(",");
 const word = promise => promise.then(keys, error => "threw " + error.name);
-const counts = () => "lamp " + globalThis.bodiesOfLamp + " wick " + globalThis.bodiesOfWick + " calls " + globalThis.calls;
-vi.mock("wick", () => { globalThis.calls = (globalThis.calls || 0) + 1; return { width: 2 }; });
+const counts = () =>
+  "lamp " + globalThis.bodiesOfLamp + " wick " + globalThis.bodiesOfWick + " calls " + globalThis.calls;
+vi.mock("wick", () => {
+  globalThis.calls = (globalThis.calls || 0) + 1;
+  return { width: 2 };
+});
 test("a", async () => {
   console.log(await word(import("lamp")), "&", counts());
 });

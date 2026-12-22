@@ -11,9 +11,14 @@ class Filter {
   run(list) {
     const a = list.filter(this.keep, this);
     const b = list.filter(n => this.keep(n));
-    const c = list.map(function (n) { return n * this.limit; }, this);
+    const c = list.map(function (n) {
+      return n * this.limit;
+    }, this);
     let sum = 0;
-    list.forEach(function (n, i) { this.seen += i; sum += n; }, this);
+    list.forEach(function (n, i) {
+      this.seen += i;
+      sum += n;
+    }, this);
     return [a.join("+"), b.length, c.join("+"), sum, this.seen].join();
   }
 }

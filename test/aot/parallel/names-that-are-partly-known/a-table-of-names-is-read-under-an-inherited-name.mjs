@@ -2,11 +2,19 @@
 const names = { a: "x" };
 const table = { x: 1, undefined: 2 };
 class Reader {
-  constructor(key) { this.value = table[names[key]]; }
+  constructor(key) {
+    this.value = table[names[key]];
+  }
 }
 class Writer {
-  constructor() { this.x = 1; this.undefined = 5; }
-  set(key, value) { this[names[key]] = value; return this; }
+  constructor() {
+    this.x = 1;
+    this.undefined = 5;
+  }
+  set(key, value) {
+    this[names[key]] = value;
+    return this;
+  }
 }
 for (const key of (process.argv[9] ?? "a none valueOf __proto__").split(" ")) {
   console.log(key, new Reader(key).value + 1);

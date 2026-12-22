@@ -2,7 +2,8 @@
 import http from "node:http";
 import net from "node:net";
 
-const kind = value => (value === null ? "null" : typeof value === "object" ? value.constructor?.name ?? "object" : typeof value);
+const kind = value =>
+  value === null ? "null" : typeof value === "object" ? (value.constructor?.name ?? "object") : typeof value;
 const seen = [];
 class Request extends http.IncomingMessage {
   constructor(...list) {
@@ -16,7 +17,13 @@ class Response extends http.ServerResponse {
     seen.push("a response of " + list.length + ": " + list.map(kind).join(" "));
   }
 }
-console.log("lengths:", http.IncomingMessage.length, http.ServerResponse.length, http.OutgoingMessage.length, http.ClientRequest.length);
+console.log(
+  "lengths:",
+  http.IncomingMessage.length,
+  http.ServerResponse.length,
+  http.OutgoingMessage.length,
+  http.ClientRequest.length,
+);
 const server = http.createServer({ IncomingMessage: Request, ServerResponse: Response }, (req, res) => res.end("ok"));
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const client = net.connect(server.address().port, "127.0.0.1");

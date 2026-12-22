@@ -30,9 +30,20 @@ for (let turn = 0; turn < 30; turn++) {
   if (turn % 13 === 0) console.log(last, show(levels));
 }
 
-console.log(settle(8, 6, round => round === 3 && (levels.length = 5)), show(levels));
-console.log(settle(8, 6, round => round === 2 && (marks.length = 3)), show(marks), show(levels));
-console.log(settle(8, 6, round => {
-  if (round === 4) levels.length = marks.length = 0;
-}), show(levels), show(marks));
+console.log(
+  settle(8, 6, round => round === 3 && (levels.length = 5)),
+  show(levels),
+);
+console.log(
+  settle(8, 6, round => round === 2 && (marks.length = 3)),
+  show(marks),
+  show(levels),
+);
+console.log(
+  settle(8, 6, round => {
+    if (round === 4) levels.length = marks.length = 0;
+  }),
+  show(levels),
+  show(marks),
+);
 console.log(settle(0, 3, null), show(levels));

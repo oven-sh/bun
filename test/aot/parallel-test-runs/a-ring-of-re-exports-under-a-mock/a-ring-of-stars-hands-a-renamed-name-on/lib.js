@@ -1,1 +1,2 @@
-export const x = () => "real", other = 1;
+export const x = () => "real",
+  other = 1;

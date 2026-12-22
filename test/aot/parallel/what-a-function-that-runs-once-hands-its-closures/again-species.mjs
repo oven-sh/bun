@@ -8,5 +8,5 @@ class Ledger extends Array {
   }
 }
 const first = new Ledger(4, 5, 6);
-const second = first.map((x) => x + 1);
+const second = first.map(x => x + 1);
 console.log(first.bump(), first.bump(), second.bump());

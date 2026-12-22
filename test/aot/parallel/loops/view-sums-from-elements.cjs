@@ -8,7 +8,8 @@ function multiply(a, x, y, n) {
   }
 }
 function layer(weights, biases, input, output) {
-  const inputs = input.length, outputs = output.length;
+  const inputs = input.length,
+    outputs = output.length;
   for (let o = 0; o < outputs; o++) {
     let sum = biases[o];
     for (let i = 0; i < inputs; i++) sum += weights[o * inputs + i] * input[i];
@@ -37,11 +38,12 @@ function next() {
   return seed;
 }
 function fill(view) {
-  for (let index = 0; index < view.length; index++) view[index] = (next() % 2000 - 1000) / 64;
+  for (let index = 0; index < view.length; index++) view[index] = ((next() % 2000) - 1000) / 64;
   return view;
 }
 function show(y) {
-  let result = 7, nothing = 0;
+  let result = 7,
+    nothing = 0;
   for (let index = 0; index < y.length; index++) {
     const value = y[index];
     if (value !== value) nothing++;
@@ -50,8 +52,20 @@ function show(y) {
   return result + ":" + nothing;
 }
 const lines = [];
-for (const [length, vector, results, n] of [[256, 16, 16, 16], [400, 20, 20, 20], [399, 20, 20, 20], [400, 19, 20, 20], [400, 20, 13, 20], [81, 9, 9, 9], [64, 8, 8, 8], [49, 7, 7, 7], [1000, 40, 40, 31]]) {
-  const a = fill(new Float64Array(length)), x = fill(new Float64Array(vector)), y = fill(new Float64Array(results));
+for (const [length, vector, results, n] of [
+  [256, 16, 16, 16],
+  [400, 20, 20, 20],
+  [399, 20, 20, 20],
+  [400, 19, 20, 20],
+  [400, 20, 13, 20],
+  [81, 9, 9, 9],
+  [64, 8, 8, 8],
+  [49, 7, 7, 7],
+  [1000, 40, 40, 31],
+]) {
+  const a = fill(new Float64Array(length)),
+    x = fill(new Float64Array(vector)),
+    y = fill(new Float64Array(results));
   multiply(a, x, y, n);
   lines.push(show(y));
   accumulate(a, x, y, n);
@@ -59,14 +73,26 @@ for (const [length, vector, results, n] of [[256, 16, 16, 16], [400, 20, 20, 20]
   const singles = fill(new Float32Array(results));
   restart(a, x, singles, n);
   lines.push(show(singles));
-  const weights = fill(new Float32Array(length)), biases = fill(new Float32Array(results)), input = fill(new Float32Array(vector)), output = new Float32Array(n);
+  const weights = fill(new Float32Array(length)),
+    biases = fill(new Float32Array(results)),
+    input = fill(new Float32Array(vector)),
+    output = new Float32Array(n);
   layer(weights, biases, input, output);
   lines.push(show(output));
 }
 const shared = new ArrayBuffer(8192);
-for (const [first, second] of [[2048, 4096], [0, 2048], [2048, 2048], [2048, 2056], [2048, 2040]]) {
+for (const [first, second] of [
+  [2048, 4096],
+  [0, 2048],
+  [2048, 2048],
+  [2048, 2056],
+  [2048, 2040],
+]) {
   fill(new Float64Array(shared));
-  const a = new Float64Array(shared, 0, 256), x = new Float64Array(shared, 6400, 16), from = new Float64Array(shared, first, 16), into = new Float64Array(shared, second, 16);
+  const a = new Float64Array(shared, 0, 256),
+    x = new Float64Array(shared, 6400, 16),
+    from = new Float64Array(shared, first, 16),
+    into = new Float64Array(shared, second, 16);
   layer(a, from, x, into);
   lines.push(show(into));
   accumulate(a, from, into, 16);

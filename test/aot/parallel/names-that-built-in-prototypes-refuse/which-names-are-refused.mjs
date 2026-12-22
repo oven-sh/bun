@@ -1,13 +1,61 @@
-const unseen = (x) => [x][JSON.parse("0")];
-const holders = { Array: Array.prototype, Map: Map.prototype, Set: Set.prototype, WeakMap: WeakMap.prototype, String: String.prototype, Number: Number.prototype, Boolean: Boolean.prototype, BigInt: BigInt.prototype, Symbol: Symbol.prototype, Promise: Promise.prototype, RegExp: RegExp.prototype, Date: Date.prototype, Error: Error.prototype, Uint8Array: Uint8Array.prototype, ArrayBuffer: ArrayBuffer.prototype };
-const names = ["last", "toJSON", "then", "valueOf", "toString", "toLocaleString", "constructor", "length", "inspect", Symbol.toPrimitive, Symbol.toStringTag, Symbol.isConcatSpreadable, Symbol.asyncIterator, Symbol.iterator, Symbol.hasInstance, Symbol.species, Symbol.unscopables, Symbol.dispose, Symbol.for("nodejs.util.inspect.custom"), Symbol("own")];
+const unseen = x => [x][JSON.parse("0")];
+const holders = {
+  Array: Array.prototype,
+  Map: Map.prototype,
+  Set: Set.prototype,
+  WeakMap: WeakMap.prototype,
+  String: String.prototype,
+  Number: Number.prototype,
+  Boolean: Boolean.prototype,
+  BigInt: BigInt.prototype,
+  Symbol: Symbol.prototype,
+  Promise: Promise.prototype,
+  RegExp: RegExp.prototype,
+  Date: Date.prototype,
+  Error: Error.prototype,
+  Uint8Array: Uint8Array.prototype,
+  ArrayBuffer: ArrayBuffer.prototype,
+};
+const names = [
+  "last",
+  "toJSON",
+  "then",
+  "valueOf",
+  "toString",
+  "toLocaleString",
+  "constructor",
+  "length",
+  "inspect",
+  Symbol.toPrimitive,
+  Symbol.toStringTag,
+  Symbol.isConcatSpreadable,
+  Symbol.asyncIterator,
+  Symbol.iterator,
+  Symbol.hasInstance,
+  Symbol.species,
+  Symbol.unscopables,
+  Symbol.dispose,
+  Symbol.for("nodejs.util.inspect.custom"),
+  Symbol("own"),
+];
 for (const name of names) {
-  const refused = [], had = [];
+  const refused = [],
+    had = [];
   for (const [label, holder] of Object.entries(holders)) {
-    if (Object.hasOwn(holder, name)) { had.push(label); continue; }
-    try { Object.defineProperty(unseen(holder), unseen(name), { value: 1, configurable: true, writable: true }); delete holder[name]; } catch (error) { refused.push(label); }
+    if (Object.hasOwn(holder, name)) {
+      had.push(label);
+      continue;
+    }
+    try {
+      Object.defineProperty(unseen(holder), unseen(name), { value: 1, configurable: true, writable: true });
+      delete holder[name];
+    } catch (error) {
+      refused.push(label);
+    }
   }
-  console.log(String(name) + ": refused on: " + (refused.join(" ") || "none") + " | has it: " + (had.join(" ") || "none"));
+  console.log(
+    String(name) + ": refused on: " + (refused.join(" ") || "none") + " | has it: " + (had.join(" ") || "none"),
+  );
 }
 /* Output:
 last: refused on: none | has it: none

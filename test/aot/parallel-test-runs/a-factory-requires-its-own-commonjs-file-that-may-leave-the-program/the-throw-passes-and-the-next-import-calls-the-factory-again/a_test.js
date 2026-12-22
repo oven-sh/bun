@@ -1,5 +1,9 @@
 import { test, vi } from "bun:test";
-const said = load => Promise.resolve(load).then(it => String(it.kept ?? it.default?.kept), error => error.message);
+const said = load =>
+  Promise.resolve(load).then(
+    it => String(it.kept ?? it.default?.kept),
+    error => error.message,
+  );
 globalThis.calls = 0;
 test("t", async () => {
   vi.doMock("./unit.cjs", () => {

@@ -60,11 +60,49 @@ function resized(x, v, length) {
   x.buffer.resize(length);
   return [x[0], x[7], x.length].join();
 }
-const values = [0, -0, 1, -1, 255, 256, 300, -129, 65537, 2147483648, 4294967295, -2147483649, 0.5, 1.5, -2.5, 1e300, NaN, Infinity];
+const values = [
+  0,
+  -0,
+  1,
+  -1,
+  255,
+  256,
+  300,
+  -129,
+  65537,
+  2147483648,
+  4294967295,
+  -2147483649,
+  0.5,
+  1.5,
+  -2.5,
+  1e300,
+  NaN,
+  Infinity,
+];
 for (const value of values) {
-  const buffer = new ArrayBuffer(128), x = new Int32Array(buffer, 0, 8), y = new Int32Array(buffer, 4, 8), data = new DataView(buffer);
-  out.push([stored(x, value, 5), stored(x, value, 1), stored(x, value, 9), aliased(x, x, value), aliased(x, y, value), aliased(y, x, value), viewed(x, data, value), called(x, value)].join(" "));
-  out.push([resized(new Int32Array(new ArrayBuffer(64, { maxByteLength: 128 })), value, 8), resized(new Int32Array(new ArrayBuffer(64, { maxByteLength: 128 })), value, 128)].join(" "));
+  const buffer = new ArrayBuffer(128),
+    x = new Int32Array(buffer, 0, 8),
+    y = new Int32Array(buffer, 4, 8),
+    data = new DataView(buffer);
+  out.push(
+    [
+      stored(x, value, 5),
+      stored(x, value, 1),
+      stored(x, value, 9),
+      aliased(x, x, value),
+      aliased(x, y, value),
+      aliased(y, x, value),
+      viewed(x, data, value),
+      called(x, value),
+    ].join(" "),
+  );
+  out.push(
+    [
+      resized(new Int32Array(new ArrayBuffer(64, { maxByteLength: 128 })), value, 8),
+      resized(new Int32Array(new ArrayBuffer(64, { maxByteLength: 128 })), value, 128),
+    ].join(" "),
+  );
 }
 for (const length of [16, 20, 13, 3, 0]) {
   const x = new Int32Array(length);

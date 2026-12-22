@@ -3,7 +3,10 @@ function shape(text: string, count: number): string {
   let found = "";
   for (let i = unseen(0); i < count; i = i + 1) {
     const u = new URL(text, "http://127.0.0.1");
-    if (i >= 1) { found = u.pathname; break; }
+    if (i >= 1) {
+      found = u.pathname;
+      break;
+    }
   }
   return found;
 }

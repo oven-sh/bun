@@ -107,7 +107,13 @@ const loops: Record<string, (k: number, x: any) => any> = {
   },
 };
 for (const name of Object.keys(loops)) {
-  for (const [k, x] of [[0, 1], [1, 2], [40, 3], [60, 0.5], [17, "t"]] as [number, any][]) {
+  for (const [k, x] of [
+    [0, 1],
+    [1, 2],
+    [40, 3],
+    [60, 0.5],
+    [17, "t"],
+  ] as [number, any][]) {
     try {
       console.log(name, show(loops[name](k, x)));
     } catch (error: any) {

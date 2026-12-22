@@ -1,5 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
-function text(a: number, b: number) { const list = [a, b]; return list.toString(); }
+function text(a: number, b: number) {
+  const list = [a, b];
+  return list.toString();
+}
 test("a spy sees the calls that native code makes", () => {
   const spy = spyOn(Array.prototype, "join");
   let last: unknown;

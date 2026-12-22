@@ -1,9 +1,13 @@
-class Tag { n = 1; m = 2; }
+class Tag {
+  n = 1;
+  m = 2;
+}
 const unseen = (x: any): any => [x][JSON.parse("0")];
 const shown: any = unseen(5);
 const text: any = unseen("text");
 function main() {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   function probe(tag: Tag, value: any): any {
     let work = 0;
     for (let i = 0; i < 2; i++) work = (work + tag.n + tag.m) | 0;

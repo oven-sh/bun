@@ -15,11 +15,29 @@ function firstOf(steps) {
 function run(turns) {
   const said = [];
   for (let turn = 0; turn < turns; turn++) {
-    const table = new Map([["a" + turn, turn], ["b", turn + 1], [turn, "c"]]);
+    const table = new Map([
+      ["a" + turn, turn],
+      ["b", turn + 1],
+      [turn, "c"],
+    ]);
     const members = new Set([turn, "x", turn + 0.5]);
-    said.push(listOf(table.values()).join(), listOf(table.keys()).join(), listOf(table.entries(), pair => pair.join(":")).join());
-    said.push(listOf(members.values()).join(), listOf(members.keys(), member => member + "!").join(), listOf(members.entries()).join("|"));
-    said.push(pairsOf(table.entries()), pairsOf(members.entries()), firstOf(table.values()), firstOf(new Map().keys()), firstOf(members.values()));
+    said.push(
+      listOf(table.values()).join(),
+      listOf(table.keys()).join(),
+      listOf(table.entries(), pair => pair.join(":")).join(),
+    );
+    said.push(
+      listOf(members.values()).join(),
+      listOf(members.keys(), member => member + "!").join(),
+      listOf(members.entries()).join("|"),
+    );
+    said.push(
+      pairsOf(table.entries()),
+      pairsOf(members.entries()),
+      firstOf(table.values()),
+      firstOf(new Map().keys()),
+      firstOf(members.values()),
+    );
     said.push(listOf(table[Symbol.iterator]()).join("/"), listOf(members[Symbol.iterator]()).join("/"));
   }
   return said.join("\n");

@@ -1,2 +1,3 @@
 globalThis.ran += " part";
-export const kept = 1, left = 2;
+export const kept = 1,
+  left = 2;

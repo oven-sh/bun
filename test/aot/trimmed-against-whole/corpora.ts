@@ -8,7 +8,9 @@ function filesUnder(folder: string, isWanted: (path: string) => boolean): string
   if (!existsSync(folder)) throw new Error(`there is no folder ${folder}`);
   const found: string[] = [];
   const walk = (at: string) => {
-    for (const entry of readdirSync(at, { withFileTypes: true }).sort((one, other) => (one.name < other.name ? -1 : 1))) {
+    for (const entry of readdirSync(at, { withFileTypes: true }).sort((one, other) =>
+      one.name < other.name ? -1 : 1,
+    )) {
       const path = join(at, entry.name);
       if (entry.isDirectory()) {
         if (entry.name !== "node_modules") walk(path);
@@ -21,11 +23,17 @@ function filesUnder(folder: string, isWanted: (path: string) => boolean): string
 
 const slashes = (path: string) => path.replaceAll("\\", "/");
 
-const startsProcesses = /child_process|cluster|worker_threads|\bWorker\b|execPath|execArgv|\bspawn|\bfork\b|\bexec(File)?(Sync)?\b|Bun\s*\.\s*\$|\$`|bunExe|bunRun/;
+const startsProcesses =
+  /child_process|cluster|worker_threads|\bWorker\b|execPath|execArgv|\bspawn|\bfork\b|\bexec(File)?(Sync)?\b|Bun\s*\.\s*\$|\$`|bunExe|bunRun/;
 
 function markedIfTheyStartProcesses(programs: Program[]): Program[] {
   return programs.map(program =>
-    !program.setAside && startsProcesses.test(program.files ? Object.values(program.files()).join("\n") : readFileSync(program.entry, "utf8")) ? { ...program, mayStartProcesses: true } : program,
+    !program.setAside &&
+    startsProcesses.test(
+      program.files ? Object.values(program.files()).join("\n") : readFileSync(program.entry, "utf8"),
+    )
+      ? { ...program, mayStartProcesses: true }
+      : program,
   );
 }
 
@@ -52,7 +60,11 @@ function metadataOf(text: string): Metadata {
           .map(item => item.trim().slice(1).trim())
       : [];
   };
-  return { includes: list("includes"), flags: list("flags"), isRejectedBeforeItRuns: /negative:[^]*?phase:\s*(parse|resolution)/.test(yaml) };
+  return {
+    includes: list("includes"),
+    flags: list("flags"),
+    isRejectedBeforeItRuns: /negative:[^]*?phase:\s*(parse|resolution)/.test(yaml),
+  };
 }
 
 function hostObject(text: string, isModule: boolean): string {
@@ -65,12 +77,16 @@ function hostObject(text: string, isModule: boolean): string {
   if (text.includes("evalScript")) members.push("evalScript(text) { return evaluate(text); }");
   if (text.includes("createRealm")) {
     lines.push(isModule ? `import test262VM from "node:vm";` : `var test262VM = require("node:vm");`);
-    members.push(`createRealm() { var context = test262VM.createContext({}); return test262Host(test262VM.runInContext("this", context), function (text) { return test262VM.runInContext(text, context); }); }`);
+    members.push(
+      `createRealm() { var context = test262VM.createContext({}); return test262Host(test262VM.runInContext("this", context), function (text) { return test262VM.runInContext(text, context); }); }`,
+    );
   }
   lines.push(`function test262Host(realm, evaluate) { return { ${members.join(", ")} }; }`);
   const needsGlobal = text.includes("$262.global");
   const needsEval = text.includes("evalScript");
-  lines.push(`var $262 = test262Host(${needsGlobal ? "globalThis" : "undefined"}, ${needsEval ? "function (text) { return (0, eval)(text); }" : "undefined"});`);
+  lines.push(
+    `var $262 = test262Host(${needsGlobal ? "globalThis" : "undefined"}, ${needsEval ? "function (text) { return (0, eval)(text); }" : "undefined"});`,
+  );
   return lines.join("\n") + "\n";
 }
 
@@ -90,7 +106,15 @@ export function test262(root: string): Program[] {
       continue;
     }
     const isModule = flags.includes("module");
-    const modes = flags.includes("raw") ? ["raw"] : isModule ? ["module"] : flags.includes("onlyStrict") ? ["strict"] : flags.includes("noStrict") ? ["sloppy"] : ["sloppy", "strict too"];
+    const modes = flags.includes("raw")
+      ? ["raw"]
+      : isModule
+        ? ["module"]
+        : flags.includes("onlyStrict")
+          ? ["strict"]
+          : flags.includes("noStrict")
+            ? ["sloppy"]
+            : ["sloppy", "strict too"];
     for (const mode of modes) {
       const entry = isModule ? "test.mjs" : "test.cjs";
       programs.push({
@@ -101,8 +125,17 @@ export function test262(root: string): Program[] {
           const text = readFileSync(path, "utf8");
           if (mode === "raw") return { [entry]: text };
           const { includes } = metadataOf(text);
-          const included = ["assert.js", "sta.js", ...(flags.includes("async") ? ["doneprintHandle.js"] : []), ...includes].map(harnessFile).join("\n");
-          const files: Record<string, string> = { [entry]: `${mode.startsWith("strict") ? `"use strict";\n` : ""}${hostObject(included + text, isModule)}${included}\n${text}` };
+          const included = [
+            "assert.js",
+            "sta.js",
+            ...(flags.includes("async") ? ["doneprintHandle.js"] : []),
+            ...includes,
+          ]
+            .map(harnessFile)
+            .join("\n");
+          const files: Record<string, string> = {
+            [entry]: `${mode.startsWith("strict") ? `"use strict";\n` : ""}${hostObject(included + text, isModule)}${included}\n${text}`,
+          };
           const waiting = [[path, text]];
           for (let next = waiting.pop(); next; next = waiting.pop()) {
             for (const [, specifier] of next[1].matchAll(/['"](\.{1,2}\/[^'"\n]*_FIXTURE[^'"\n]*)['"]/g)) {
@@ -139,9 +172,16 @@ var asyncTestStart = function () {}, asyncTestPassed = function () {};
 function shellFunctionsFor(text: string): string {
   const lines = [shellFunctions];
   if (text.includes("drainMicrotasks")) lines.push(`var drainMicrotasks = require("bun:jsc").drainMicrotasks;`);
-  if (text.includes("createGlobalObject")) lines.push(`var createGlobalObject = function () { return require("node:vm").runInNewContext("globalThis"); };`);
-  if (text.includes("runString")) lines.push(`var runString = function (text) { var context = require("node:vm").createContext({}); require("node:vm").runInContext(text, context); return require("node:vm").runInContext("globalThis", context); };`);
-  if (text.includes("WScript")) lines.push(`var WScript = { Echo: print, LoadScriptFile: function () {}, Arguments: [], SetTimeout: setTimeout, ClearTimeout: clearTimeout };`);
+  if (text.includes("createGlobalObject"))
+    lines.push(`var createGlobalObject = function () { return require("node:vm").runInNewContext("globalThis"); };`);
+  if (text.includes("runString"))
+    lines.push(
+      `var runString = function (text) { var context = require("node:vm").createContext({}); require("node:vm").runInContext(text, context); return require("node:vm").runInContext("globalThis", context); };`,
+    );
+  if (text.includes("WScript"))
+    lines.push(
+      `var WScript = { Echo: print, LoadScriptFile: function () {}, Arguments: [], SetTimeout: setTimeout, ClearTimeout: clearTimeout };`,
+    );
   return lines.join("\n") + "\n";
 }
 
@@ -149,20 +189,26 @@ function loadedBefore(root: string, folder: string, path: string, text: string):
   const before: string[] = [];
   if (folder === "mozilla") {
     const parts = relative(join(root, folder), dirname(path)).split(/[\\/]/);
-    for (let depth = 1; depth <= parts.length; depth++) before.push(join(root, folder, ...parts.slice(0, depth), "shell.js"));
+    for (let depth = 1; depth <= parts.length; depth++)
+      before.push(join(root, folder, ...parts.slice(0, depth), "shell.js"));
   }
-  for (const [, loaded] of text.matchAll(/WScript\.LoadScriptFile\(\s*["']([^"']+)["']/g)) before.push(resolve(dirname(path), loaded.replace(/\\+/g, "/")));
+  for (const [, loaded] of text.matchAll(/WScript\.LoadScriptFile\(\s*["']([^"']+)["']/g))
+    before.push(resolve(dirname(path), loaded.replace(/\\+/g, "/")));
   return before
     .filter(file => existsSync(file))
     .map(file => readFileSync(file, "utf8") + "\n")
     .join("");
 }
 
-export function jsTests(root: string, folders = ["stress", "es6", "microbenchmarks", "ChakraCore/test", "mozilla", "modules", "regexp"]): Program[] {
+export function jsTests(
+  root: string,
+  folders = ["stress", "es6", "microbenchmarks", "ChakraCore/test", "mozilla", "modules", "regexp"],
+): Program[] {
   const programs: Program[] = [];
   for (const folder of folders) {
     if (!existsSync(join(root, folder))) continue;
-    const isWanted = (path: string) => /\.m?js$/.test(path) && !/[\\/]resources[\\/]|[\\/](shell|browser|template)\.js$|UnitTestFramework/.test(path);
+    const isWanted = (path: string) =>
+      /\.m?js$/.test(path) && !/[\\/]resources[\\/]|[\\/](shell|browser|template)\.js$|UnitTestFramework/.test(path);
     for (const path of filesUnder(join(root, folder), isWanted)) {
       const isModule = path.endsWith(".mjs") || folder === "modules";
       if (folder === "modules" && dirname(path) !== join(root, folder)) continue;
@@ -186,7 +232,12 @@ export function jsTests(root: string, folders = ["stress", "es6", "microbenchmar
 
 function inPlace(corpus: string, folder: string, isWanted: (path: string) => boolean): Program[] {
   const root = join(repository, folder);
-  return filesUnder(root, isWanted).map(path => ({ corpus, name: slashes(relative(root, path)), entry: path, mayStartProcesses: true }));
+  return filesUnder(root, isWanted).map(path => ({
+    corpus,
+    name: slashes(relative(root, path)),
+    entry: path,
+    mayStartProcesses: true,
+  }));
 }
 
 const isScript = (path: string) => /\.(js|mjs|cjs|ts|mts|cts|tsx|jsx)$/.test(path) && !path.endsWith(".d.ts");
@@ -201,7 +252,10 @@ export function bunTests(): Program[] {
   const programs: Program[] = [];
   for (const folder of ["bun", "node", "web"]) {
     const root = join(repository, "test/js", folder);
-    for (const path of filesUnder(root, path => /\.test\.(ts|tsx|js|mjs)$/.test(path) && !/[\\/]test[\\/](parallel|sequential)[\\/]/.test(path))) {
+    for (const path of filesUnder(
+      root,
+      path => /\.test\.(ts|tsx|js|mjs)$/.test(path) && !/[\\/]test[\\/](parallel|sequential)[\\/]/.test(path),
+    )) {
       const entry = `copy${/\.[a-z]+$/.exec(path)![0]}`;
       programs.push({
         corpus: `bun-tests/${folder}`,
@@ -211,7 +265,10 @@ export function bunTests(): Program[] {
         files: () => ({
           [entry]: readFileSync(path, "utf8")
             .replace(/(["'])bun:test\1/g, standIn)
-            .replace(/(\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(["'])(\.{1,2}\/[^"'\n]*)\2/g, (_, before, __, specifier) => before + JSON.stringify(resolve(dirname(path), specifier))),
+            .replace(
+              /(\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(["'])(\.{1,2}\/[^"'\n]*)\2/g,
+              (_, before, __, specifier) => before + JSON.stringify(resolve(dirname(path), specifier)),
+            ),
           "tsconfig.json": JSON.stringify({ extends: join(repository, "test/tsconfig.json") }),
         }),
       });
@@ -220,7 +277,8 @@ export function bunTests(): Program[] {
   return programs;
 }
 
-export const benches = () => inPlace("bench", "bench", path => isScript(path) && !/[\\/](fixtures?|site|install)[\\/]/.test(path));
+export const benches = () =>
+  inPlace("bench", "bench", path => isScript(path) && !/[\\/](fixtures?|site|install)[\\/]/.test(path));
 
 export function documentedExamples(): Program[] {
   const root = join(repository, "docs");
@@ -228,9 +286,19 @@ export function documentedExamples(): Program[] {
   const programs: Program[] = [];
   for (const path of filesUnder(root, path => /\.mdx?$/.test(path))) {
     let number = 0;
-    for (const [, language, text] of readFileSync(path, "utf8").matchAll(/^ *```(ts|tsx|js|jsx|mjs|cjs|typescript|javascript)\b[^\n]*\n(.*?)^ *```/gms)) {
+    for (const [, language, text] of readFileSync(path, "utf8").matchAll(
+      /^ *```(ts|tsx|js|jsx|mjs|cjs|typescript|javascript)\b[^\n]*\n(.*?)^ *```/gms,
+    )) {
       const entry = `example.${extensions[language] ?? language}`;
-      programs.push({ corpus: "docs", name: `${slashes(relative(root, path))} ${++number}`, entry, files: () => ({ [entry]: text, "tsconfig.json": `{ "compilerOptions": { "strict": false, "noImplicitAny": false } }` }) });
+      programs.push({
+        corpus: "docs",
+        name: `${slashes(relative(root, path))} ${++number}`,
+        entry,
+        files: () => ({
+          [entry]: text,
+          "tsconfig.json": `{ "compilerOptions": { "strict": false, "noImplicitAny": false } }`,
+        }),
+      });
     }
   }
   return markedIfTheyStartProcesses(programs);
@@ -245,18 +313,32 @@ export function aotPrograms(): Program[] {
     if (main) return void found.push(join(folder, main.name));
     for (const entry of entries) {
       if (entry.isDirectory()) walk(join(folder, entry.name));
-      else if (/\.(ts|tsx|js)$/.test(entry.name) && !entry.name.endsWith(".d.ts") && folder !== root) found.push(join(folder, entry.name));
+      else if (/\.(ts|tsx|js)$/.test(entry.name) && !entry.name.endsWith(".d.ts") && folder !== root)
+        found.push(join(folder, entry.name));
     }
   };
   walk(root);
   const programs = found.flatMap(path => {
     const beside = path.replace(/[\\/]main\.[a-z]+$/, "").replace(/\.[a-z]+$/, "");
     if (existsSync(beside + ".build-errors.txt") || existsSync(beside + ".todo.txt")) return [];
-    const options: { build?: string[]; env?: Record<string, string>; skipInVariant?: Record<string, string>; onlyInShell?: string } = existsSync(beside + ".json") ? JSON.parse(readFileSync(beside + ".json", "utf8")) : {};
+    const options: {
+      build?: string[];
+      env?: Record<string, string>;
+      skipInVariant?: Record<string, string>;
+      onlyInShell?: string;
+    } = existsSync(beside + ".json") ? JSON.parse(readFileSync(beside + ".json", "utf8")) : {};
     // It says itself why it does not behave the same with --trim.
     if (options.skipInVariant?.["trimmed-runtime"]) return [];
     if (options.onlyInShell) return [];
-    return [{ corpus: "aot-programs", name: slashes(relative(root, path)), entry: path, flags: options.build, env: options.env }];
+    return [
+      {
+        corpus: "aot-programs",
+        name: slashes(relative(root, path)),
+        entry: path,
+        flags: options.build,
+        env: options.env,
+      },
+    ];
   });
   return markedIfTheyStartProcesses(programs);
 }

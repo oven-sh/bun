@@ -5,6 +5,7 @@ import { read } from "./reader.js";
 
 afterEach(() => mock.restore());
 test("each", () => {
-  for (const kind of ["ha", "ad"].map(it => it[0].toUpperCase() + it.slice(1) + (it === "ha" ? "lf" : "d"))) spyOn(holders.math, `log${kind}`).mockReturnValue(kind);
+  for (const kind of ["ha", "ad"].map(it => it[0].toUpperCase() + it.slice(1) + (it === "ha" ? "lf" : "d")))
+    spyOn(holders.math, `log${kind}`).mockReturnValue(kind);
   console.log(read());
 });

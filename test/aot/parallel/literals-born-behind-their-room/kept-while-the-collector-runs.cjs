@@ -1,7 +1,11 @@
 // Many lists born with room are kept, some filled past it, while the collector runs: each still holds what was put into it.
 "use strict";
 const kept = [];
-function make(first, n) { const list = [first]; for (let i = 0; i < n; i++) list.push({ of: first, at: i }); return list; }
+function make(first, n) {
+  const list = [first];
+  for (let i = 0; i < n; i++) list.push({ of: first, at: i });
+  return list;
+}
 for (let round = 0; round < 40; round++) {
   for (let n = 0; n < 24; n++) kept.push(make(round * 100 + n, n));
   if (typeof Bun !== "undefined") Bun.gc(true);

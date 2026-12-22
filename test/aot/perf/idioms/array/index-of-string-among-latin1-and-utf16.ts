@@ -5,9 +5,9 @@ const list: string[] = [];
 for (let i = 0; i < 32; i++) list.push(fresh(i & 1 ? "name" + (10 + i) : "nĀme" + (10 + i)));
 const asked: string[] = list.map(fresh);
 function bench(n: number): number {
-    let s = 0;
-    for (let i = 0; i < n; i++) s = (s + list.indexOf(asked[i & 31]!)) | 0;
-    return s;
+  let s = 0;
+  for (let i = 0; i < n; i++) s = (s + list.indexOf(asked[i & 31]!)) | 0;
+  return s;
 }
 sink = [bench];
 let check = 0;

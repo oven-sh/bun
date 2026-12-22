@@ -3,7 +3,22 @@
 const { edenGC, fullGC } = require("bun:jsc");
 const lines = [];
 globalThis.collectYoung = () => void edenGC();
-globalThis.log = (...values) => void lines.push(values.map(value => (Object.is(value, -0) ? "-0" : typeof value === "bigint" ? `${value}n` : typeof value === "symbol" ? value.toString() : typeof value === "function" ? "function" : JSON.stringify(value) ?? String(value))).join(" "));
+globalThis.log = (...values) =>
+  void lines.push(
+    values
+      .map(value =>
+        Object.is(value, -0)
+          ? "-0"
+          : typeof value === "bigint"
+            ? `${value}n`
+            : typeof value === "symbol"
+              ? value.toString()
+              : typeof value === "function"
+                ? "function"
+                : (JSON.stringify(value) ?? String(value)),
+      )
+      .join(" "),
+  );
 globalThis.collect = () => void fullGC();
 globalThis.compiled = function (a, b) {
   return `${a} ${b} ${arguments.length}`;
@@ -16,7 +31,21 @@ const evaluate = text => {
   }
 };
 
-for (const callee of ["plain", "compiled", "Math.max", "bound", "proxy", "object.method", "object?.method", "object?.none", "null", "5", "Class", "arrow", "rest"])
+for (const callee of [
+  "plain",
+  "compiled",
+  "Math.max",
+  "bound",
+  "proxy",
+  "object.method",
+  "object?.method",
+  "object?.none",
+  "null",
+  "5",
+  "Class",
+  "arrow",
+  "rest",
+])
   evaluate(`(function () {
     const plain = function (a, b) { return [a, b, arguments.length, this === undefined || this === globalThis]; }, object = { method(a) { return [this === object, a]; } };
     const bound = plain.bind(1, "bound"), proxy = new Proxy(plain, { apply: (target, self, list) => "proxy " + list.length }), arrow = (a, b = 3) => [a, b], rest = (a, ...list) => [a, list];
@@ -33,10 +62,28 @@ for (const callee of ["plain", "compiled", "Math.max", "bound", "proxy", "object
     return last;
   })()`);
 
-evaluate(`(function () { "use strict"; const down = (n, sum) => (n ? down(n - 1, sum + n) : sum); return down(100000, 0); })()`);
-evaluate(`(function () { "use strict"; const even = (n, ...rest) => (n ? odd(n - 1) : "even"), odd = (n, a, b, c, d) => (n ? even(n - 1, 1, 2, 3, 4, 5, 6) : "odd"); return even(50001) + even(50000); })()`);
+evaluate(
+  `(function () { "use strict"; const down = (n, sum) => (n ? down(n - 1, sum + n) : sum); return down(100000, 0); })()`,
+);
+evaluate(
+  `(function () { "use strict"; const even = (n, ...rest) => (n ? odd(n - 1) : "even"), odd = (n, a, b, c, d) => (n ? even(n - 1, 1, 2, 3, 4, 5, 6) : "odd"); return even(50001) + even(50000); })()`,
+);
 
-for (const value of ["2147483647", "-2147483648", "0", "-0", "1.5", "null", "undefined", "'12'", "'x'", "10n", "({ valueOf: () => 4 })", "Symbol.iterator", "NaN"])
+for (const value of [
+  "2147483647",
+  "-2147483648",
+  "0",
+  "-0",
+  "1.5",
+  "null",
+  "undefined",
+  "'12'",
+  "'x'",
+  "10n",
+  "({ valueOf: () => 4 })",
+  "Symbol.iterator",
+  "NaN",
+])
   evaluate(`(function () {
     const answers = [], attempt = f => { try { answers.push(Object.is(f(), -0) ? "-0" : String(f())); } catch (error) { answers.push(error.name); } };
     attempt(() => { let x = ${value}; x++; return x; });

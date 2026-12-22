@@ -8,7 +8,11 @@ const settle = async () => {
   open();
   for (let turn = 0; turn < 20; turn++) await new Promise(done => setImmediate(done));
 };
-const short = error => "threw " + String(error.message).replace(/\/\S*\//g, "").slice(0, 34);
+const short = error =>
+  "threw " +
+  String(error.message)
+    .replace(/\/\S*\//g, "")
+    .slice(0, 34);
 const required = name => {
   try {
     return String(require(name).label);

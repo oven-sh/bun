@@ -1,1 +1,3 @@
-if (globalThis.never) { var module; }
+if (globalThis.never) {
+  var module;
+}

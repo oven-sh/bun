@@ -12,5 +12,9 @@ const first = new Array(70).fill(2);
 first[0] = 300000;
 first[69] = 0;
 let answer;
-try { answer = String(step.apply(null, first)); } catch (error) { answer = error.constructor.name; }
+try {
+  answer = String(step.apply(null, first));
+} catch (error) {
+  answer = error.constructor.name;
+}
 console.log(answer, last.length, 35 in last);

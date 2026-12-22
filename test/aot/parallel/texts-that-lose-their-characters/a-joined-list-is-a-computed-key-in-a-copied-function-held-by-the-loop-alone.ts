@@ -13,7 +13,10 @@ function equalKey(n: number): string {
 function churn() {
   Bun.gc(true);
   let sum = 0;
-  for (let i = 0; i < 300; i++) sum += ("\u0100" + String(i % 10).repeat(700 + (i & 63))).slice(1).charCodeAt(3) + ("y" + String(i % 10).repeat(700 + (i & 63))).slice(1).charCodeAt(3);
+  for (let i = 0; i < 300; i++)
+    sum +=
+      ("\u0100" + String(i % 10).repeat(700 + (i & 63))).slice(1).charCodeAt(3) +
+      ("y" + String(i % 10).repeat(700 + (i & 63))).slice(1).charCodeAt(3);
   return sum;
 }
 function deed(text: string): number {

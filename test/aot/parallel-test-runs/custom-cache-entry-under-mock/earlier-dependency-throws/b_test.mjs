@@ -7,6 +7,9 @@ test("the second test file stores under the key and asks for the original", asyn
   vi.doMock("./lib.mjs", () => ({ a: "mocked again" }));
   require.cache[key] = { exports: { a: "fake" } };
   console.log("SAID stored", ran());
-  const word = await vi.importActual("./lib.mjs").then(actual => actual.seen(), error => "fell: " + error.message);
+  const word = await vi.importActual("./lib.mjs").then(
+    actual => actual.seen(),
+    error => "fell: " + error.message,
+  );
   console.log("SAID asked", word, ran());
 });

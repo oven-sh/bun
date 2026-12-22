@@ -1,5 +1,9 @@
 // One store gives the bound a number; an eval that runs late stores others.
-var total = 4096, half = 8, to, from, texts = [];
+var total = 4096,
+  half = 8,
+  to,
+  from,
+  texts = [];
 function flush() {
   while (texts.length) eval(texts.pop());
 }

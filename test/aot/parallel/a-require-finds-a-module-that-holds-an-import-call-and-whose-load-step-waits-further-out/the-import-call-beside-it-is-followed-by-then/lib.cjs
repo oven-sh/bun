@@ -1,1 +1,4 @@
-import("./more.cjs").then(() => {}, () => {});
+import("./more.cjs").then(
+  () => {},
+  () => {},
+);

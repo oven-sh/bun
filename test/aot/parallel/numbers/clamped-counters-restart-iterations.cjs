@@ -3,7 +3,10 @@
 // Where `half` is added to an index, it is tested for an integer in front of the loop and no counter is clamped. Those of copyKeys are: there it is in the bound alone.
 const show = v => (Object.is(v, -0) ? "-0" : typeof v === "bigint" ? v + "n" : String(v));
 const N = 64;
-const high = [], low = [], cosT = [], sinT = [];
+const high = [],
+  low = [],
+  cosT = [],
+  sinT = [];
 for (let i = 0; i < N; i++) {
   high.push(Math.sin(i));
   low.push(0.5);
@@ -12,7 +15,8 @@ for (let i = 0; i < N; i++) {
 }
 function swell(high, low) {
   for (let width = 2; width <= N; width *= 2) {
-    const half = width / 2, step = N / width;
+    const half = width / 2,
+      step = N / width;
     for (let from = 0; from < N; from += width) {
       for (let at = from, k = 0; at < from + half; at++, k += step) {
         const tide = high[at + half] * cosT[k] - low[at];
@@ -50,7 +54,8 @@ function spread(list, n, divisor) {
 function spreadKeys(im, re, n, divisor) {
   let sum = 0;
   for (let size = 2; size <= n; size *= 2) {
-    const half = size / divisor, step = n / size;
+    const half = size / divisor,
+      step = n / size;
     if (!(half > -50 && half < 50)) break;
     for (let i = 0; i < n; i += size) for (let j = i, k = 0; j <= i + half - 1; j++, k += step) im[k] = re[j + half];
     for (let i = 0; i < n; i += size) for (let j = i, k = 0; j < i + half; j++, k += step) im[k] = re[j + half];
@@ -61,7 +66,8 @@ function spreadKeys(im, re, n, divisor) {
 function copyKeys(im, re, n, divisor) {
   let sum = 0;
   for (let size = 2; size <= n; size *= 2) {
-    const half = size / divisor, step = n / size;
+    const half = size / divisor,
+      step = n / size;
     if (!(half > -50 && half < 50)) break;
     for (let i = 0; i < n; i += size) for (let j = i, k = 0; j <= i + half - 1; j++, k += step) im[k] = re[j];
     for (let i = 0; i < n; i += size) for (let j = i, k = 0; j < i + half; j++, k += step) im[k] = re[j];
@@ -74,14 +80,41 @@ const lists = {
   doubles: () => Array.from({ length: 16 }, (_, i) => i + 0.5),
   integers: () => Array.from({ length: 16 }, (_, i) => i * 2),
   short: () => [0.5, 1.5, 2.5],
-  holes: () => { const l = Array.from({ length: 16 }, (_, i) => i + 0.25); delete l[5]; return l; },
+  holes: () => {
+    const l = Array.from({ length: 16 }, (_, i) => i + 0.25);
+    delete l[5];
+    return l;
+  },
   texts: () => Array.from({ length: 16 }, (_, i) => (i === 9 ? "x" : i + 0.5)),
-  objects: () => Array.from({ length: 16 }, (_, i) => (i === 6 ? { valueOf() { log.push("v"); return 3; } } : i + 0.5)),
+  objects: () =>
+    Array.from({ length: 16 }, (_, i) =>
+      i === 6
+        ? {
+            valueOf() {
+              log.push("v");
+              return 3;
+            },
+          }
+        : i + 0.5,
+    ),
   notNumbers: () => Array.from({ length: 16 }, (_, i) => (i % 5 ? i + 0.5 : NaN)),
-  setter: () => { const l = Array.from({ length: 16 }, (_, i) => i + 0.5); Object.defineProperty(l, 3, { get: () => 7.5, set(x) { log.push(show(x)); } }); return l; },
+  setter: () => {
+    const l = Array.from({ length: 16 }, (_, i) => i + 0.5);
+    Object.defineProperty(l, 3, {
+      get: () => 7.5,
+      set(x) {
+        log.push(show(x));
+      },
+    });
+    return l;
+  },
   frozen: () => Object.freeze(Array.from({ length: 16 }, (_, i) => i + 0.5)),
   view: () => new Float32Array(16).fill(1.25),
-  sparse: () => { const l = [1.5]; l[40] = 2.5; return l; },
+  sparse: () => {
+    const l = [1.5];
+    l[40] = 2.5;
+    return l;
+  },
 };
 for (let turn = 0; turn < 2; turn++) {
   for (const key of Object.keys(lists)) {
@@ -93,13 +126,24 @@ for (let turn = 0; turn < 2; turn++) {
       } catch (e) {
         said = e.constructor.name;
       }
-      console.log(turn, key, divisor, said, list.length, Object.keys(list).slice(0, 44).map(k => k + "=" + show(typeof list[k] === "object" ? "o" : list[k])).join());
+      console.log(
+        turn,
+        key,
+        divisor,
+        said,
+        list.length,
+        Object.keys(list)
+          .slice(0, 44)
+          .map(k => k + "=" + show(typeof list[k] === "object" ? "o" : list[k]))
+          .join(),
+      );
     }
   }
 }
 for (const key of Object.keys(lists)) {
   for (const divisor of [2, 3, 1]) {
-    const im = lists[key](), re = lists.doubles();
+    const im = lists[key](),
+      re = lists.doubles();
     let said;
     try {
       said = show(spreadKeys(im, re, 16, divisor));
@@ -111,7 +155,8 @@ for (const key of Object.keys(lists)) {
 }
 for (const key of Object.keys(lists)) {
   for (const divisor of [2, 3, 1]) {
-    const im = lists[key](), re = lists.doubles();
+    const im = lists[key](),
+      re = lists.doubles();
     let said;
     try {
       said = show(copyKeys(im, re, 16, divisor));

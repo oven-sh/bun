@@ -111,9 +111,7 @@ switch (mode) {
     const ws = new WritableStream({ write() {} });
     const writer = ws.getWriter();
     const ts = new TransformStream({ transform() {} });
-    const pipePromise = ts.readable
-      .pipeTo(new WritableStream({ write() {} }))
-      .catch(() => {});
+    const pipePromise = ts.readable.pipeTo(new WritableStream({ write() {} })).catch(() => {});
 
     const json = JSON.parse(Bun.generateHeapSnapshot("v8"));
     // Referenced after the snapshot so nothing above is dead before it runs.

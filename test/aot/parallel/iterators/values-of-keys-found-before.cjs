@@ -20,7 +20,8 @@ function valueOf(holder, key) {
   return "new";
 }
 const names = new Caseless();
-for (let turn = 0; turn < 3; turn++) for (let k = 0; k < 12; k++) out.push(valueOf(names, k & 1 ? word(k).toUpperCase() : word(k)));
+for (let turn = 0; turn < 3; turn++)
+  for (let k = 0; k < 12; k++) out.push(valueOf(names, k & 1 ? word(k).toUpperCase() : word(k)));
 
 const a = new Map();
 const b = new Map();
@@ -65,8 +66,12 @@ for (const change of between) {
   }
 }
 const set = new Set(["x", word(4)]);
-const beside = new Map([["x", "map"], [word(4), "map too"]]);
-for (const key of ["x", word(4), "y"]) out.push(set.has(key), beside.get(key), beside.has(key), set.has(key), beside.get(key));
+const beside = new Map([
+  ["x", "map"],
+  [word(4), "map too"],
+]);
+for (const key of ["x", word(4), "y"])
+  out.push(set.has(key), beside.get(key), beside.has(key), set.has(key), beside.get(key));
 class Heir extends Map {
   get(key) {
     return "heir " + super.get(key);

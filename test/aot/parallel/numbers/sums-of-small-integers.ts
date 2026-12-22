@@ -45,7 +45,19 @@ function downward(n: number): number {
   for (let i = n - 1; i >= 0; i--) sum += bytes[i]! >>> 3;
   return sum;
 }
-const starts = [0, -7, 0.5, -0, 2147483647, -2147483648, 9007199254740990, 9007199254740992, -9007199254740991, NaN, Infinity];
+const starts = [
+  0,
+  -7,
+  0.5,
+  -0,
+  2147483647,
+  -2147483648,
+  9007199254740990,
+  9007199254740992,
+  -9007199254740991,
+  NaN,
+  Infinity,
+];
 for (let turn = 0; turn < 3; turn++) {
   for (const start of starts) lines.push([ofBytes(40, start), ofBytes(41, start), ofShorts(turn, start)].join(" "));
   for (const n of [0, 1, 39, 100]) lines.push([ofMasks(n), ofZeros(n), nested(n), downward(Math.min(n, 41))].join(" "));
@@ -71,7 +83,8 @@ class Reader {
   }
 }
 const read: string[] = [];
-for (const view of [bytes, new Uint8Array(0), Buffer.alloc(30, 200)]) for (let turn = 0; turn < 3; turn++) read.push(new Reader(view).sum() + " " + new Reader(view).rest(turn + 1));
+for (const view of [bytes, new Uint8Array(0), Buffer.alloc(30, 200)])
+  for (let turn = 0; turn < 3; turn++) read.push(new Reader(view).sum() + " " + new Reader(view).rest(turn + 1));
 console.log(read.join());
 
 const pair = { first: 1, second: { third: 2 } };
@@ -81,7 +94,10 @@ function small(x: number): number {
 function destructured(n: number): number {
   let sum = 0;
   for (let k = 0; k < n; k++) {
-    const { first: a, second: { third: b } } = pair;
+    const {
+      first: a,
+      second: { third: b },
+    } = pair;
     sum += a + b;
   }
   return sum;
@@ -125,6 +141,8 @@ function readBetween(n: number): string {
   }
   return seen.join();
 }
-for (const n of [0, 1, 12, 100]) console.log(destructured(n), called(n), chosen(n), joined(n), readBetween(Math.min(n, 12)));
+for (const n of [0, 1, 12, 100])
+  console.log(destructured(n), called(n), chosen(n), joined(n), readBetween(Math.min(n, 12)));
 console.log(rounded(), destructured(5), called(37), chosen(1000), joined(1000));
-for (const value of [0.5, NaN, -0, Infinity, 2 ** 31, 2 ** 53, 1e300]) console.log(withLateValue(20, 3, value), withLateValue(20, 19, value), withLateValue(3, 19, value));
+for (const value of [0.5, NaN, -0, Infinity, 2 ** 31, 2 ** 53, 1e300])
+  console.log(withLateValue(20, 3, value), withLateValue(20, 19, value), withLateValue(3, 19, value));

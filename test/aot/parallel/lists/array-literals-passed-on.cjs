@@ -1,6 +1,11 @@
 // STATISTIC: ArrayLiteralsWithOwnStorage >= 5
 // An array literal that a callee stores into, and one that a function returns to a caller that stores into it, has elements of its own from the start.
-const show = v => (Array.isArray(v) ? "[" + Array.from(v, (e, i) => (i in v ? show(e) : "_")).join() + "]" : Object.is(v, -0) ? "-0" : String(v));
+const show = v =>
+  Array.isArray(v)
+    ? "[" + Array.from(v, (e, i) => (i in v ? show(e) : "_")).join() + "]"
+    : Object.is(v, -0)
+      ? "-0"
+      : String(v);
 const line = (...all) => console.log(all.map(show).join(" "));
 
 function add(target, a, b) {

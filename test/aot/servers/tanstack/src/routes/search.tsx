@@ -6,7 +6,8 @@ import { fetchItems } from "../utils/items";
 export const Route = createFileRoute("/search")({
   validateSearch: z.object({ page: z.coerce.number().int().min(1).catch(1), word: z.string().catch("") }),
   loaderDeps: ({ search }) => search,
-  loader: async ({ deps }) => (await fetchItems()).filter(item => item.title.includes(deps.word)).slice((deps.page - 1) * 5, deps.page * 5),
+  loader: async ({ deps }) =>
+    (await fetchItems()).filter(item => item.title.includes(deps.word)).slice((deps.page - 1) * 5, deps.page * 5),
   head: ({ loaderData }) => ({ meta: [{ title: `${loaderData?.length ?? 0} found` }] }),
   component: Search,
 });

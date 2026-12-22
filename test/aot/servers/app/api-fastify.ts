@@ -1,6 +1,16 @@
 import Fastify from "fastify";
 import type { AddressInfo } from "node:net";
-import { ApiError, createTask, findUserByToken, loadTask, loadTaskPage, parseId, type Failure, type NewTask, type User } from "./api-store";
+import {
+  ApiError,
+  createTask,
+  findUserByToken,
+  loadTask,
+  loadTaskPage,
+  parseId,
+  type Failure,
+  type NewTask,
+  type User,
+} from "./api-store";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -42,8 +52,10 @@ app.get<{ Params: { projectId: string; taskId: string } }>("/api/projects/:proje
   loadTask(parseId(request.params.projectId), parseId(request.params.taskId)),
 );
 
-app.get<{ Params: { projectId: string }; Querystring: { status?: string; limit?: string } }>("/api/projects/:projectId/tasks", async request =>
-  loadTaskPage(request.user!, parseId(request.params.projectId), request.query.status, request.query.limit),
+app.get<{ Params: { projectId: string }; Querystring: { status?: string; limit?: string } }>(
+  "/api/projects/:projectId/tasks",
+  async request =>
+    loadTaskPage(request.user!, parseId(request.params.projectId), request.query.status, request.query.limit),
 );
 
 app.post<{ Params: { projectId: string } }>("/api/projects/:projectId/tasks", async (request, reply) => {

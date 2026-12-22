@@ -9,7 +9,13 @@ const list = names => [...names].sort().join(" ");
 console.log(existsSync(join(box, "crate.js")), statSync(join(box, "crate.js")).size > 0);
 console.log(list(readdirSync(box)));
 console.log(list(readdirSync(box, { recursive: true })));
-console.log(list(readdirSync(box, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)));
+console.log(
+  list(
+    readdirSync(box, { withFileTypes: true })
+      .filter(entry => entry.isFile())
+      .map(entry => entry.name),
+  ),
+);
 console.log(list(new Bun.Glob("*").scanSync({ cwd: box })));
 const copy = mkdtempSync(join(tmpdir(), "box-"));
 cpSync(box, copy, { recursive: true });

@@ -1,7 +1,18 @@
-class Low { constructor() { this.kind = "low"; } }
-class Mid extends Low { constructor() { super(); this.kind = "mid"; } }
+class Low {
+  constructor() {
+    this.kind = "low";
+  }
+}
+class Mid extends Low {
+  constructor() {
+    super();
+    this.kind = "mid";
+  }
+}
 class Top extends Mid {
-  own() { return 1; }
+  own() {
+    return 1;
+  }
   probe() {
     let work = 0;
     for (let i = 0; i < 2; i++) work = (work + i) | 0;

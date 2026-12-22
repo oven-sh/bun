@@ -2,7 +2,9 @@
 // Flags: --aot-threads=1
 class Plank {
   #grain = 1;
-  #knot() { return 2; }
+  #knot() {
+    return 2;
+  }
   static count(things: object[], from: number): number {
     let found = 0;
     for (const thing of things) found += #grain in thing ? 1 : 0;
@@ -15,15 +17,26 @@ class Plank {
     return found > 10000 ? Plank.knots(things, from + 1) : found + from;
   }
 }
-class Board extends Plank { wide = 1; }
-class Shelf extends Board { long = 2; }
-class Ghost extends Board { static kind = 5; ghost = 1; }
+class Board extends Plank {
+  wide = 1;
+}
+class Shelf extends Board {
+  long = 2;
+}
+class Ghost extends Board {
+  static kind = 5;
+  ghost = 1;
+}
 function make(kind: number): object {
   switch (kind % 4) {
-    case 0: return new Plank();
-    case 1: return new Board();
-    case 2: return new Shelf();
-    default: return { kind };
+    case 0:
+      return new Plank();
+    case 1:
+      return new Board();
+    case 2:
+      return new Shelf();
+    default:
+      return { kind };
   }
 }
 function fill(count: number): object[] {

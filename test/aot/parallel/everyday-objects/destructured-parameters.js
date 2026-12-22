@@ -3,7 +3,12 @@ function area({ width = 1, height = width, unit: { name = "cm", scale = 1 } = {}
   return width * height * scale + name + (left + top);
 }
 function all(width) {
-  return [area(), area({ width }), area({ width, height: 2 }, [1]), area({ width, unit: { scale: 10 } }, [1, width])].join(" ");
+  return [
+    area(),
+    area({ width }),
+    area({ width, height: 2 }, [1]),
+    area({ width, unit: { scale: 10 } }, [1, width]),
+  ].join(" ");
 }
 console.log(all(3));
 console.log(all(10));

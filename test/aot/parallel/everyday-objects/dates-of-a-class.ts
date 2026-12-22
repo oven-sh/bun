@@ -20,7 +20,9 @@ class Day {
 function plan(year: number, month: number, days: number): string {
   const first = Day.of(year, month, 1);
   const all = Array.from({ length: days }, (_, i) => first.plus(i * 5));
-  return all.map(day => day.text.slice(5) + (day.weekend ? "*" : "")).join(" ") + " " + first.until(Day.of(year + 1, 1, 1));
+  return (
+    all.map(day => day.text.slice(5) + (day.weekend ? "*" : "")).join(" ") + " " + first.until(Day.of(year + 1, 1, 1))
+  );
 }
 console.log(plan(2026, 11, 3));
 console.log(plan(2024, 2, 5));

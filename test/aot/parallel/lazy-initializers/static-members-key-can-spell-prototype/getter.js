@@ -2,7 +2,14 @@ const key = "prototype";
 function filler() {
   return { a: 1 };
 }
-const held = [class { static get [key]() { return 1; } }, filler()];
+const held = [
+  class {
+    static get [key]() {
+      return 1;
+    }
+  },
+  filler(),
+];
 function read() {
   return held;
 }

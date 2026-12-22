@@ -80,11 +80,68 @@ function run(k: number): any[] {
   const out: any[] = [];
   for (let i = 0; i < k; i++) {
     out.length = 0;
-    out.push(grade(95), grade(90), grade(52), grade(50), grade(0), grade(2), grade("60"), grade(0.5), grade(-0), grade(NaN), grade(undefined), grade(i));
-    out.push(sign(0), sign(-0), sign(5), sign(5, 2), sign(undefined, 3), sign(NaN, 2), sign(0, 5), sign(-3, 0), sign(1e308, 1e10), sign(0.1, 3));
-    out.push(count(0, 5), count(2, 0.5), count(9, "x"), count("2", "n"), count(undefined, true), count(3, -0), count(1e9, 1));
-    out.push(word("a"), word("é"), word("日本"), word(1), word(null), word(true), word(""), word(0), word(-0), word("b"), word(undefined));
-    out.push(counted(3), counted(0.5), counted(-1), early(4), early(6), refuse(2), refuse(-1), own(4), own(7), holder.own(8), own(0.5), (own as any)(1, 2, 3));
+    out.push(
+      grade(95),
+      grade(90),
+      grade(52),
+      grade(50),
+      grade(0),
+      grade(2),
+      grade("60"),
+      grade(0.5),
+      grade(-0),
+      grade(NaN),
+      grade(undefined),
+      grade(i),
+    );
+    out.push(
+      sign(0),
+      sign(-0),
+      sign(5),
+      sign(5, 2),
+      sign(undefined, 3),
+      sign(NaN, 2),
+      sign(0, 5),
+      sign(-3, 0),
+      sign(1e308, 1e10),
+      sign(0.1, 3),
+    );
+    out.push(
+      count(0, 5),
+      count(2, 0.5),
+      count(9, "x"),
+      count("2", "n"),
+      count(undefined, true),
+      count(3, -0),
+      count(1e9, 1),
+    );
+    out.push(
+      word("a"),
+      word("é"),
+      word("日本"),
+      word(1),
+      word(null),
+      word(true),
+      word(""),
+      word(0),
+      word(-0),
+      word("b"),
+      word(undefined),
+    );
+    out.push(
+      counted(3),
+      counted(0.5),
+      counted(-1),
+      early(4),
+      early(6),
+      refuse(2),
+      refuse(-1),
+      own(4),
+      own(7),
+      holder.own(8),
+      own(0.5),
+      (own as any)(1, 2, 3),
+    );
     out.push(swapped(4), Table.row(9), Table.row(-2), Table.row(1.5));
   }
   return out;

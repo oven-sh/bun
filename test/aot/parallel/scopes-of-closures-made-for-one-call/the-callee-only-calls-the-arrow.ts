@@ -1,8 +1,13 @@
 const kept: Array<() => number> = [];
-function twice(f: () => void): void { f(); f(); }
+function twice(f: () => void): void {
+  f();
+  f();
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
-  twice(() => { held++; });
+  twice(() => {
+    held++;
+  });
   if (keep) kept.push(() => start);
   return held;
 }

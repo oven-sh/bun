@@ -51,7 +51,11 @@ const stores = [
   `module.exports = { default: "own default", one: 1 };`,
 ] as const;
 
-const others = [`exports.one = "of the other";`, `module.exports = { two: "of the other" };`, `module.exports = function other() {};`] as const;
+const others = [
+  `exports.one = "of the other";`,
+  `module.exports = { two: "of the other" };`,
+  `module.exports = function other() {};`,
+] as const;
 
 // `needs` are the names that the statement imports from its module. The build rejects a module that is not CommonJS and
 // has no such export, so such a program is not generated.
@@ -65,7 +69,11 @@ const takes: readonly Take[] = [
   { text: `import { one } from FROM;`, needs: [`one`], reads: [`one`] },
   { text: `import { one, two } from FROM;`, needs: [`one`, `two`], reads: [`one`, `two`] },
   { text: `import { absent } from FROM;`, needs: [`absent`], reads: [`absent`] },
-  { text: `import { one as first, absent as second } from FROM;`, needs: [`one`, `absent`], reads: [`first`, `second`] },
+  {
+    text: `import { one as first, absent as second } from FROM;`,
+    needs: [`one`, `absent`],
+    reads: [`first`, `second`],
+  },
   { text: `import whole from FROM;`, needs: [`default`], reads: [`typeof whole`, `whole?.one`] },
   { text: `import whole, { one } from FROM;`, needs: [`default`, `one`], reads: [`typeof whole`, `one`] },
   { text: `import { default as whole, two } from FROM;`, needs: [`default`, `two`], reads: [`typeof whole`, `two`] },
@@ -102,7 +110,11 @@ const hands: readonly Hand[] = [
   { text: `import { one } from FROM;\nexport { one };`, needs: [`one`], gives: [`one`] },
   { text: `import { absent } from FROM;\nexport { absent as one };`, needs: [`absent`], gives: [`one`] },
   { text: `import * as all from FROM;\nexport const one = all.one;`, needs: [], gives: [`one`] },
-  { text: `import whole from FROM;\nexport const { one, two } = whole ?? {};`, needs: [`default`], gives: [`one`, `two`] },
+  {
+    text: `import whole from FROM;\nexport const { one, two } = whole ?? {};`,
+    needs: [`default`],
+    gives: [`one`, `two`],
+  },
   { text: `export { one } from FROM;\nexport * from FROM;`, needs: [`one`], gives: [`one`], givesAll: true },
   { text: `export * from FROM;\nexport const one = "of the module";`, needs: [], gives: [`one`], givesAll: true },
   { text: `export type { one } from FROM;`, needs: [], gives: [], isTyped: true },
@@ -175,7 +187,9 @@ export function generate(random: Random): { file: string; text: string; files: R
     `function show(label, read) {\n  try {\n    console.log(label, String(read()));\n  } catch (error) {\n    console.log(label, "threw", error.name);\n  }\n}`,
     ...(areRead ? take.reads.map(read => `show(${JSON.stringify(read)}, () => ${read});`) : []),
     ...(areRead && random.chance(0.4)
-      ? [`setTimeout(() => {\n${take.reads.map(read => `  show(${JSON.stringify(`later ` + read)}, () => ${read});`).join("\n")}\n}, 5);`]
+      ? [
+          `setTimeout(() => {\n${take.reads.map(read => `  show(${JSON.stringify(`later ` + read)}, () => ${read});`).join("\n")}\n}, 5);`,
+        ]
       : []),
     ``,
   ].join("\n");

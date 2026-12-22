@@ -1,5 +1,7 @@
 type State = { a: number; b: number };
-function written(state: State, c: number) { return { ...state, c }; }
+function written(state: State, c: number) {
+  return { ...state, c };
+}
 (globalThis as any).keep = written;
 const widen: typeof written = (globalThis as any).keep;
 (globalThis as any).literal = { a: 0, b: 0, c: 0 };

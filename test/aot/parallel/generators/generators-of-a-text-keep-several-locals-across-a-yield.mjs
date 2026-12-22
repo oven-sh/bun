@@ -4,7 +4,12 @@ const make = count => {
   const names = Array.from({ length: count }, (_, i) => "v" + i);
   const source =
     "return function* (seed) { " +
-    names.map((name, i) => `let ${name} = ${i % 3 === 2 ? `{ held: seed + ${i} }` : i % 3 === 1 ? `"t" + (seed + ${i})` : `seed + ${i} / 2`};`).join(" ") +
+    names
+      .map(
+        (name, i) =>
+          `let ${name} = ${i % 3 === 2 ? `{ held: seed + ${i} }` : i % 3 === 1 ? `"t" + (seed + ${i})` : `seed + ${i} / 2`};`,
+      )
+      .join(" ") +
     " let step = 0; while (step < 3) { const sent = yield [" +
     names.map((name, i) => (i % 3 === 2 ? `${name}.held` : name)).join(", ") +
     "].join(); step++; " +
@@ -31,10 +36,12 @@ for (const count of [1, 2, 3, 8, 40]) {
 
 // An await suspends a function as a yield does.
 const awaits = new Function(
-  "return async function (a) { let x = a + 1, y = { a }, z = 'z' + a, w = 0.5 * a; await null; x += 1; y = { a: y.a + x }; await null; return [x, y.a, z, w].join(); }" + part,
+  "return async function (a) { let x = a + 1, y = { a }, z = 'z' + a, w = 0.5 * a; await null; x += 1; y = { a: y.a + x }; await null; return [x, y.a, z, w].join(); }" +
+    part,
 )();
 console.log(await awaits(4), await awaits(7));
 const yieldsAndAwaits = new Function(
-  "return async function* (a) { let x = a + 1, y = [a], z = 'z' + a; for (let i = 0; i < 3; i++) { await null; y.push(x + i); yield y.join() + z; x *= 2; } return x; }" + part,
+  "return async function* (a) { let x = a + 1, y = [a], z = 'z' + a; for (let i = 0; i < 3; i++) { await null; y.push(x + i); yield y.join() + z; x *= 2; } return x; }" +
+    part,
 )();
 for await (const value of yieldsAndAwaits(3)) console.log(value);

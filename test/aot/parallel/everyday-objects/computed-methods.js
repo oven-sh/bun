@@ -17,7 +17,16 @@ class Box {
 }
 function read(width, height) {
   const box = new Box(width, height);
-  return [box.getWidth(), box.height, Box.WidthHeight, box.sum2(), ...names.map(name => box[name]), box[prefix + "Height"]?.()].map(String).join();
+  return [
+    box.getWidth(),
+    box.height,
+    Box.WidthHeight,
+    box.sum2(),
+    ...names.map(name => box[name]),
+    box[prefix + "Height"]?.(),
+  ]
+    .map(String)
+    .join();
 }
 console.log(read(1, 2));
 console.log(read(30, 40));

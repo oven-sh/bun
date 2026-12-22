@@ -1,1 +1,3 @@
-export function f() { return "real"; }
+export function f() {
+  return "real";
+}

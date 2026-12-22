@@ -1,14 +1,27 @@
 import { test, vi } from "bun:test";
-const pause = async () => { for (let job = 0; job < 30; job++) await 0; };
-const said = promise => promise.then(all => "value " + all.x, error => "threw " + error.message);
+const pause = async () => {
+  for (let job = 0; job < 30; job++) await 0;
+};
+const said = promise =>
+  promise.then(
+    all => "value " + all.x,
+    error => "threw " + error.message,
+  );
 test("x", async () => {
-  const gates = {}; const answers = {};
+  const gates = {};
+  const answers = {};
   gates.all ??= Promise.withResolvers();
-  vi.doMock("./m.mjs", async () => { await gates.all.promise; throw new Error("one"); });
+  vi.doMock("./m.mjs", async () => {
+    await gates.all.promise;
+    throw new Error("one");
+  });
   answers.one = said(import("./m.mjs"));
   await pause();
   gates.all ??= Promise.withResolvers();
-  vi.doMock("./m.mjs", async () => { await gates.all.promise; throw new Error("two"); });
+  vi.doMock("./m.mjs", async () => {
+    await gates.all.promise;
+    throw new Error("two");
+  });
   answers.two = said(import("./m.mjs"));
   await pause();
   vi.doMock("./m.mjs", () => ({ x: "last" }));

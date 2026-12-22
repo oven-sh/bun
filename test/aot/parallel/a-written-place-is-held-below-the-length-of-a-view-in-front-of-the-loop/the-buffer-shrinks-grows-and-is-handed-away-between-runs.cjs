@@ -1,10 +1,13 @@
-'use strict';
+"use strict";
 const buffer = new ArrayBuffer(24, { maxByteLength: 64 });
-const tracking = new Float64Array(buffer), one = new Float64Array(JSON.parse('[1.5,2.5,3.5]'));
+const tracking = new Float64Array(buffer),
+  one = new Float64Array(JSON.parse("[1.5,2.5,3.5]"));
 function run(out, a) {
   let sum = 0;
   for (let i = 0; i < 20; i++) {
-    out[0] = a[0] + i; out[1] = a[1] + i; out[2] = a[2] + i;
+    out[0] = a[0] + i;
+    out[1] = a[1] + i;
+    out[2] = a[2] + i;
     sum += out[0] + out[1] + (out[2] === undefined ? 1000 : out[2]);
   }
   return sum;

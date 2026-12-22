@@ -13,7 +13,22 @@ function run(flag: boolean, also: boolean): void {
   }
 }
 const kept = Checks.check;
-const found: unknown[] = [5, undefined, null, "text", {}, Math.abs, kept.bind(null, false), class { constructor() {} }, async () => "later", function* () {}, new Proxy(kept, {}), kept];
+const found: unknown[] = [
+  5,
+  undefined,
+  null,
+  "text",
+  {},
+  Math.abs,
+  kept.bind(null, false),
+  class {
+    constructor() {}
+  },
+  async () => "later",
+  function* () {},
+  new Proxy(kept, {}),
+  kept,
+];
 for (const value of found) {
   (Checks as any).check = value;
   run(flags[0], flags[0]);

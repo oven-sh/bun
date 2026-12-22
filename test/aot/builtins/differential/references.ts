@@ -35,7 +35,11 @@ export function typedArrayLengthOf(value: NodeJS.TypedArray): number {
 const weakRefPrototype = WeakRef.prototype;
 
 function inheritsFromWeakRef(value: object): boolean {
-  for (let current = Reflect.getPrototypeOf(value); current !== null && !types.isProxy(current); current = Reflect.getPrototypeOf(current)) {
+  for (
+    let current = Reflect.getPrototypeOf(value);
+    current !== null && !types.isProxy(current);
+    current = Reflect.getPrototypeOf(current)
+  ) {
     if (current === weakRefPrototype) return true;
   }
   return false;
@@ -93,7 +97,10 @@ function collectState(value: object, internals: Internal[]): void {
   } else if (types.isDate(value)) {
     internals.push(state("time", Reflect.apply(dateGetTime, value, [])));
   } else if (types.isArrayBuffer(value)) {
-    internals.push(state("byteLength", Reflect.apply(arrayBufferByteLength, value, [])), state("bytes", bytesOf(value)));
+    internals.push(
+      state("byteLength", Reflect.apply(arrayBufferByteLength, value, [])),
+      state("bytes", bytesOf(value)),
+    );
   } else if (types.isSharedArrayBuffer(value)) {
     internals.push(
       state("byteLength", Reflect.apply(sharedArrayBufferByteLength, value, [])),

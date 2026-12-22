@@ -1,6 +1,9 @@
 type Source = { x: number; y: number };
 function byName(o: Source): [string, number][] {
-  return [["x", o.x], ["y", o.y]];
+  return [
+    ["x", o.x],
+    ["y", o.y],
+  ];
 }
 function both(source: Source): string {
   const listers = [Object.entries, byName];

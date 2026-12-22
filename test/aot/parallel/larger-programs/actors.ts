@@ -2,23 +2,29 @@
 type Ref<M> = {
   readonly path: string;
   tell(m: M, from?: Ref<any> | null): void;
-  readonly alive: boolean
+  readonly alive: boolean;
 };
 type Directive = "resume" | "restart" | "stop" | "escalate";
 interface Envelope {
   readonly message: unknown;
   readonly from: Ref<any> | null;
-  readonly at: number
+  readonly at: number;
 }
-type Signal = {
-  signal: "stopped";
-  ref: Ref<any>
-} | {
-  signal: "timeout";
-  key: string
-};
+type Signal =
+  | {
+      signal: "stopped";
+      ref: Ref<any>;
+    }
+  | {
+      signal: "timeout";
+      key: string;
+    };
 class ActorError extends Error {
-  constructor(message: string, readonly path: string, options?: ErrorOptions) {
+  constructor(
+    message: string,
+    readonly path: string,
+    options?: ErrorOptions,
+  ) {
     super(`${path}: ${message}`, options);
     this.name = "ActorError";
   }
@@ -26,14 +32,10 @@ class ActorError extends Error {
 abstract class Actor<M> {
   context!: Context<M>;
   abstract receive(m: M, from: Ref<any> | null): void;
-  started(): void {
-  }
-  stopped(): void {
-  }
-  restarted(_: Error): void {
-  }
-  signal(_: Signal): void {
-  }
+  started(): void {}
+  stopped(): void {}
+  restarted(_: Error): void {}
+  signal(_: Signal): void {}
   supervise(e: Error, _: Ref<any>): Directive {
     return e instanceof RangeError ? "resume" : e instanceof TypeError ? "stop" : "restart";
   }
@@ -52,16 +54,22 @@ class Cell<M> {
   handled = 0;
   restarts = 0;
   readonly context: Context<M>;
-  constructor(readonly system: System, readonly parent: Cell<any> | null,
-    readonly name: string, readonly make: () => Actor<M>) {
+  constructor(
+    readonly system: System,
+    readonly parent: Cell<any> | null,
+    readonly name: string,
+    readonly make: () => Actor<M>,
+  ) {
     const cell = this;
     this.ref = {
-      path: (parent ? parent.ref.path + "/" : "") + name, tell(m, from = null) {
+      path: (parent ? parent.ref.path + "/" : "") + name,
+      tell(m, from = null) {
         system.deliver(cell, m, from);
-    }, get alive() {
+      },
+      get alive() {
         return cell.alive;
-      }
-  };
+      },
+    };
     this.context = new Context(this);
     this.actor = make();
     this.actor.context = this.context;
@@ -72,8 +80,7 @@ class Context<M> {
   readonly #timers = new Map<string, number>();
   behavior: ((m: M, from: Ref<any> | null) => boolean) | null = null;
   readonly stash: Envelope[] = [];
-  constructor(readonly cell: Cell<M>) {
-  }
+  constructor(readonly cell: Cell<M>) {}
   get ref() {
     return this.cell.ref;
   }
@@ -84,8 +91,7 @@ class Context<M> {
     return this.system.now;
   }
   spawn<N>(name: string, make: () => Actor<N>): Ref<N> {
-    if (this.cell.children.has(name)) throw new ActorError("child twice: " + name,
-      this.ref.path);
+    if (this.cell.children.has(name)) throw new ActorError("child twice: " + name, this.ref.path);
     const c = new Cell<N>(this.system, this.cell, name, make);
     this.cell.children.set(name, c);
     this.system.count++;
@@ -120,11 +126,13 @@ class Context<M> {
 }
 class System {
   readonly #queue: Cell<any>[] = [];
-  readonly #timers = new Map<number, {
-    at: number;
-    cell: Cell<any>;
-    key: string
-  }
+  readonly #timers = new Map<
+    number,
+    {
+      at: number;
+      cell: Cell<any>;
+      key: string;
+    }
   >();
   #nextTimer = 1;
   now = 0;
@@ -136,8 +144,7 @@ class System {
   readonly root: Cell<any>;
   constructor(readonly throughput = 5) {
     class Root extends Actor<any> {
-      receive() {
-      }
+      receive() {}
       supervise(): Directive {
         return "stop";
       }
@@ -186,8 +193,7 @@ class System {
     cell.actor.stopped();
     for (const e of cell.box.splice(0)) this.dead.push(`${cell.ref.path}<${JSON.stringify(e.message)}`);
     cell.parent?.children.delete(cell.name);
-    for (const w of cell.watchers) if (w.alive) w.actor.signal({ signal: "stopped",
-      ref: cell.ref });
+    for (const w of cell.watchers) if (w.alive) w.actor.signal({ signal: "stopped", ref: cell.ref });
     this.log.push("stop " + cell.ref.path);
   }
   #fail(cell: Cell<any>, error: Error, depth = 0): void {
@@ -196,7 +202,8 @@ class System {
     const what = parent.actor.supervise(error, cell.ref);
     this.log.push(`${what} ${cell.ref.path} ${error.message}`);
     switch (what) {
-      case "resume": return;
+      case "resume":
+        return;
       case "restart": {
         for (const c of [...cell.children.values()]) this.stop(c);
         const old = cell.actor;
@@ -209,10 +216,11 @@ class System {
         cell.actor.started();
         return;
       }
-      case "stop": this.stop(cell);
-      return;
-      case "escalate": this.#fail(parent, new ActorError("escalated", cell.ref.path,
-        { cause: error }), depth + 1);
+      case "stop":
+        this.stop(cell);
+        return;
+      case "escalate":
+        this.#fail(parent, new ActorError("escalated", cell.ref.path, { cause: error }), depth + 1);
     }
   }
   #step(cell: Cell<any>) {
@@ -224,11 +232,10 @@ class System {
       cell.handled++;
       try {
         const b = cell.context.behavior;
-        if (!b || !b(e.message as never, e.from)) cell.actor.receive(e.message as never,
-          e.from);
-    } catch (error) {
+        if (!b || !b(e.message as never, e.from)) cell.actor.receive(e.message as never, e.from);
+      } catch (error) {
         this.#fail(cell, error as Error);
-    } finally {
+      } finally {
         this.current = null;
       }
     }
@@ -241,8 +248,8 @@ class System {
         if (c.alive) this.#step(c);
       }
       let next: [number, { at: number; cell: Cell<any>; key: string }] | null = null;
-      for (const t of this.#timers) if (!next || t[1].at < next[1].at ||
-        (t[1].at === next[1].at && t[0] < next[0])) next = t;
+      for (const t of this.#timers)
+        if (!next || t[1].at < next[1].at || (t[1].at === next[1].at && t[0] < next[0])) next = t;
       if (!next || next[1].at > until) {
         if (until < Infinity) this.now = until;
         return this;
@@ -251,57 +258,71 @@ class System {
       this.now = next[1].at;
       try {
         next[1].cell.actor.signal({ signal: "timeout", key: next[1].key });
-    } catch (error) {
+      } catch (error) {
         this.#fail(next[1].cell, error as Error);
       }
     }
   }
   tree(c: Cell<any> = this.root, depth = 0): string {
-    return "  ".repeat(depth) + (c.name ||
-      "/") + `(${c.handled})\n` + [...c.children.values()].map(x => this.tree(x,
-      depth + 1)).join("");
+    return (
+      "  ".repeat(depth) +
+      (c.name || "/") +
+      `(${c.handled})\n` +
+      [...c.children.values()].map(x => this.tree(x, depth + 1)).join("")
+    );
   }
 }
-type AccountMessage = {
-  kind: "deposit";
-  n: number
-} | {
-  kind: "withdraw";
-  n: number;
-  reply: Ref<BankMessage>;
-  id: number
-} | {
-  kind: "ask";
-  reply: Ref<BankMessage>
-} | {
-  kind: "freeze"
-} | {
-  kind: "thaw"
-};
-type BankMessage = {
-  kind: "transfer";
-  from: string;
-  to: string;
-  n: number
-} | {
-  kind: "taken";
-  id: number;
-  ok: boolean
-} | {
-  kind: "balance";
-  name: string;
-  n: number
-} | {
-  kind: "open";
-  name: string;
-  n: number
-} | {
-  kind: "audit"
-} | {
-  kind: "freeze";
-  name: string;
-  ms: number
-};
+type AccountMessage =
+  | {
+      kind: "deposit";
+      n: number;
+    }
+  | {
+      kind: "withdraw";
+      n: number;
+      reply: Ref<BankMessage>;
+      id: number;
+    }
+  | {
+      kind: "ask";
+      reply: Ref<BankMessage>;
+    }
+  | {
+      kind: "freeze";
+    }
+  | {
+      kind: "thaw";
+    };
+type BankMessage =
+  | {
+      kind: "transfer";
+      from: string;
+      to: string;
+      n: number;
+    }
+  | {
+      kind: "taken";
+      id: number;
+      ok: boolean;
+    }
+  | {
+      kind: "balance";
+      name: string;
+      n: number;
+    }
+  | {
+      kind: "open";
+      name: string;
+      n: number;
+    }
+  | {
+      kind: "audit";
+    }
+  | {
+      kind: "freeze";
+      name: string;
+      ms: number;
+    };
 const journal = new Map<string, number[]>();
 class Account extends Actor<AccountMessage> {
   #sum = 0;
@@ -318,30 +339,34 @@ class Account extends Actor<AccountMessage> {
   }
   receive(m: AccountMessage): void {
     switch (m.kind) {
-      case "deposit": if (m.n <= 0) throw new RangeError("deposit " + m.n);
-      if (m.n === 13) throw new Error("unlucky");
-      this.#apply(m.n);
-      break;
+      case "deposit":
+        if (m.n <= 0) throw new RangeError("deposit " + m.n);
+        if (m.n === 13) throw new Error("unlucky");
+        this.#apply(m.n);
+        break;
       case "withdraw": {
         const ok = this.#sum >= m.n;
         if (ok) this.#apply(-m.n);
         m.reply.tell({ kind: "taken", id: m.id, ok }, this.self);
         break;
       }
-      case "ask": m.reply.tell({ kind: "balance", name: this.name, n: this.#sum }, this.self);
-      break;
-      case "freeze": this.context.become(x => {
-        if (x.kind === "thaw") {
-          this.context.become(null);
-          this.context.unstash();
+      case "ask":
+        m.reply.tell({ kind: "balance", name: this.name, n: this.#sum }, this.self);
+        break;
+      case "freeze":
+        this.context.become(x => {
+          if (x.kind === "thaw") {
+            this.context.become(null);
+            this.context.unstash();
+            return true;
+          }
+          if (x.kind === "ask") return false;
+          this.context.keep();
           return true;
-        }
-        if (x.kind === "ask") return false;
-        this.context.keep();
-        return true;
-    });
-      break;
-      case "thaw": break;
+        });
+        break;
+      case "thaw":
+        break;
     }
   }
   signal(s: Signal) {
@@ -350,11 +375,13 @@ class Account extends Actor<AccountMessage> {
 }
 class Bank extends Actor<BankMessage> {
   readonly #accounts = new Map<string, Ref<AccountMessage>>();
-  readonly #pending = new Map<number, {
-    to: string;
-    n: number;
-    from: string
-  }
+  readonly #pending = new Map<
+    number,
+    {
+      to: string;
+      n: number;
+      from: string;
+    }
   >();
   #next = 1;
   done = 0;
@@ -386,14 +413,15 @@ class Bank extends Actor<BankMessage> {
         if (m.ok) {
           this.done++;
           this.#accounts.get(p.to)?.tell({ kind: "deposit", n: p.n }, this.self);
-      } else this.refused++;
+        } else this.refused++;
         break;
       }
-      case "balance": this.balances.set(m.name, m.n);
-      break;
-      case "audit": for (const a of this.#accounts.values()) a.tell({ kind: "ask",
-        reply: this.self });
-      break;
+      case "balance":
+        this.balances.set(m.name, m.n);
+        break;
+      case "audit":
+        for (const a of this.#accounts.values()) a.tell({ kind: "ask", reply: this.self });
+        break;
       case "freeze": {
         const c = this.context.cell.children.get(m.name);
         c?.ref.tell({ kind: "freeze" });
@@ -409,14 +437,19 @@ class Bank extends Actor<BankMessage> {
     return this.#accounts.size;
   }
 }
-type Work = {
-  item: number
-} | {
-  done: true
-};
+type Work =
+  | {
+      item: number;
+    }
+  | {
+      done: true;
+    };
 class Stage extends Actor<Work> {
   seen = 0;
-  constructor(readonly f: (n: number) => number | null, readonly next: Ref<Work> | null) {
+  constructor(
+    readonly f: (n: number) => number | null,
+    readonly next: Ref<Work> | null,
+  ) {
     super();
   }
   receive(m: Work) {
@@ -432,7 +465,10 @@ class Stage extends Actor<Work> {
 }
 class Collector extends Actor<Work> {
   readonly items: number[] = [];
-  constructor(readonly parts: number, readonly report: (items: number[]) => void) {
+  constructor(
+    readonly parts: number,
+    readonly report: (items: number[]) => void,
+  ) {
     super();
   }
   #done = 0;
@@ -442,12 +478,15 @@ class Collector extends Actor<Work> {
         this.report(this.items);
         this.context.stop();
       }
-  } else this.items.push(m.item);
+    } else this.items.push(m.item);
   }
 }
 class Router<M> extends Actor<M> {
   #next = 0;
-  constructor(readonly routees: Ref<M>[], readonly all: (m: M) => boolean) {
+  constructor(
+    readonly routees: Ref<M>[],
+    readonly all: (m: M) => boolean,
+  ) {
     super();
   }
   receive(m: M, from: Ref<any> | null) {
@@ -465,44 +504,67 @@ let seed = 17;
 const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
 for (let i = 0; i < 9000; i++) {
   const r = random(100);
-  if (r < 90) bankRef.tell({ kind: "transfer", from: names[random(12)], to: names[random(12)],
-    n: 1 + random(200) });
-  else if (r < 93) bankRef.tell({ kind: "freeze", name: names[random(12)],
-    ms: 5 + random(50) });
-  else if (r < 96) system.find("bank/" + names[random(12)])?.ref.tell({ kind: "deposit",
-    n: r === 95 ? 13 : -5 });
+  if (r < 90) bankRef.tell({ kind: "transfer", from: names[random(12)], to: names[random(12)], n: 1 + random(200) });
+  else if (r < 93) bankRef.tell({ kind: "freeze", name: names[random(12)], ms: 5 + random(50) });
+  else if (r < 96) system.find("bank/" + names[random(12)])?.ref.tell({ kind: "deposit", n: r === 95 ? 13 : -5 });
   else if (r === 99 && i % 500 < 4) bankRef.tell({ kind: "audit" });
   if (i % 50 === 49) system.run(system.now + 20);
 }
 system.run();
 bankRef.tell({ kind: "audit" });
 system.run();
-console.log(bank.done, bank.refused, bank.open,
-  [...bank.balances].map(b => b.join("=")).join(" "), [...bank.balances.values()].reduce((a,
-  b) => a + b, 0));
-console.log(system.processed, system.now, system.dead.length, system.log.length,
+console.log(
+  bank.done,
+  bank.refused,
+  bank.open,
+  [...bank.balances].map(b => b.join("=")).join(" "),
+  [...bank.balances.values()].reduce((a, b) => a + b, 0),
+);
+console.log(
+  system.processed,
+  system.now,
+  system.dead.length,
+  system.log.length,
   system.log.slice(0, 3).join("; "),
   [...system.root.children.get("bank")!.children.values()].reduce((s, c) => s + c.restarts, 0),
-  [...journal.values()].reduce((s, e) => s + e.length, 0));
+  [...journal.values()].reduce((s, e) => s + e.length, 0),
+);
 console.log(system.tree());
 for (const workers of [1, 3]) {
   const s = new System(7);
   let result: number[] = [];
-  const collector = s.spawn<Work>("collector", () => new Collector(workers, items => {
-    result = items;
-}));
-  const squares = Array.from({ length: workers }, (_, i) => s.spawn<Work>("square" + i,
-    () => new Stage(n => n * n, collector)));
+  const collector = s.spawn<Work>(
+    "collector",
+    () =>
+      new Collector(workers, items => {
+        result = items;
+      }),
+  );
+  const squares = Array.from({ length: workers }, (_, i) =>
+    s.spawn<Work>("square" + i, () => new Stage(n => n * n, collector)),
+  );
   const router = s.spawn<Work>("router", () => new Router<Work>(squares, m => "done" in m));
-  const evens = s.spawn<Work>("evens", () => new Stage(n => {
-    if (n === 404) throw new RangeError("no 404");
-    return n % 2 ? null : n;
-}, router));
+  const evens = s.spawn<Work>(
+    "evens",
+    () =>
+      new Stage(n => {
+        if (n === 404) throw new RangeError("no 404");
+        return n % 2 ? null : n;
+      }, router),
+  );
   for (let i = 0; i < 4000; i++) evens.tell({ item: i });
   evens.tell({ done: true });
   s.run();
-  console.log(workers, result.length, result.reduce((a, b) => (a + b) % 1000003, 0),
-    s.processed, s.log.length, s.dead.length, evens.alive, s.log.slice(0, 2).join("; "));
+  console.log(
+    workers,
+    result.length,
+    result.reduce((a, b) => (a + b) % 1000003, 0),
+    s.processed,
+    s.log.length,
+    s.dead.length,
+    evens.alive,
+    s.log.slice(0, 2).join("; "),
+  );
 }
 const e = new System();
 class Child extends Actor<string> {

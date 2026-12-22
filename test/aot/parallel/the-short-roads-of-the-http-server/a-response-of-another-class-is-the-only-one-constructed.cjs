@@ -27,7 +27,10 @@ server.listen(0, "127.0.0.1", async () => {
     const answer = await fetch(`http://127.0.0.1:${server.address().port}${path}`);
     console.log(answer.status, answer.headers.get("x-path"), answer.headers.get("x-written"), await answer.text());
   }
-  console.log(constructed.size, [...constructed].every(each => each instanceof Answer));
+  console.log(
+    constructed.size,
+    [...constructed].every(each => each instanceof Answer),
+  );
   server.close();
   server.closeAllConnections();
 });

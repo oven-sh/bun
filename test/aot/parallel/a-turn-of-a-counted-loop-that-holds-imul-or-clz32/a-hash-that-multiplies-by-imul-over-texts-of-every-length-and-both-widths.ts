@@ -15,7 +15,7 @@ function hashByHand(text: string): number {
     const mixed = (hash ^ text.charCodeAt(at)) >>> 0;
     const low = mixed & 0xffff;
     const high = mixed >>> 16;
-    hash = (low * 16777619 + (((high * 16777619) & 0xffff) * 65536)) % 4294967296;
+    hash = (low * 16777619 + ((high * 16777619) & 0xffff) * 65536) % 4294967296;
     at += 1;
   }
   return hash >>> 0;

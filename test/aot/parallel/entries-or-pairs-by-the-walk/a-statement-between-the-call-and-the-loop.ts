@@ -8,7 +8,8 @@ function tally(loud: boolean, source: Source): string {
   for (const [k, v] of es) parts.push(k + "=" + v + mark);
   return parts.join(" ") + " " + work;
 }
-let a = "", b = "";
+let a = "",
+  b = "";
 for (let round = 0; round < 300; round++) {
   a = tally(true, { x: round, y: 2 });
   b = tally(false, { x: round, y: 2 });

@@ -1,1 +1,2 @@
-export * from "./outer.mjs"; export * from "./first.mjs";
+export * from "./outer.mjs";
+export * from "./first.mjs";

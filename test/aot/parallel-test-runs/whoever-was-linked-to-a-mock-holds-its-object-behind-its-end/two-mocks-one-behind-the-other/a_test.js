@@ -10,5 +10,15 @@ test("t", async () => {
   console.log("SAID under the second", one.seen(), "|", two.seen());
   vi.doUnmock("dep");
   const three = await import("./three.mjs");
-  console.log("SAID behind both", one.seen(), "|", two.seen(), "|", three.seen(), "|", one.held() === two.held(), two.held() === three.held());
+  console.log(
+    "SAID behind both",
+    one.seen(),
+    "|",
+    two.seen(),
+    "|",
+    three.seen(),
+    "|",
+    one.held() === two.held(),
+    two.held() === three.held(),
+  );
 });

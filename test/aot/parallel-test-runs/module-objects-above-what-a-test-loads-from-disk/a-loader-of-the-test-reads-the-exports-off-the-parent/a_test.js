@@ -9,7 +9,12 @@ test("t", () => {
   fs.writeFileSync(path.join(folder, "late.json"), "{}");
   const former = require.extensions[".json"];
   require.extensions[".json"] = function load(made) {
-    made.exports = [path.basename(made.parent.id), Object.keys(made.parent.exports).join("+"), made.parent.exports === asks, made.parent.exports.sum("a", "b")].join(" ");
+    made.exports = [
+      path.basename(made.parent.id),
+      Object.keys(made.parent.exports).join("+"),
+      made.parent.exports === asks,
+      made.parent.exports.sum("a", "b"),
+    ].join(" ");
   };
   console.log(asks.sum(1, 2), asks.load(path.join(folder, "late.json")));
   require.extensions[".json"] = former;

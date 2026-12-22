@@ -2,32 +2,47 @@
 // three(): a THIRD name is stored through between them; it may be the source, the target, an object of its own, or null (then the first store has run when the TypeError comes).
 // late(): the source is read off the target, and is null, or has lost a field, when the first store has run. plain(): the row alone, for targets and sources that have lost a field or had one changed:
 // the order of the keys shows a store that took an emptied slot for a filled one.
-function Pair(a, b, c) { this.a = a; this.b = b; this.c = c; this.other = null; }
-function pair(a, b, c) { return new Pair(a, b, c); }
+function Pair(a, b, c) {
+  this.a = a;
+  this.b = b;
+  this.c = c;
+  this.other = null;
+}
+function pair(a, b, c) {
+  return new Pair(a, b, c);
+}
 function plain(from) {
-    var to = from.other;
-    to.a = from.a;
-    to.b = from.b;
-    to.c = from.c;
-    return to;
+  var to = from.other;
+  to.a = from.a;
+  to.b = from.b;
+  to.c = from.c;
+  return to;
 }
 function three(from) {
-    var to = from.other, third = to.other;
-    to.a = from.a;
-    third.b = 70;
-    to.b = from.b;
-    third.c = 80;
-    to.c = from.c;
-    return to;
+  var to = from.other,
+    third = to.other;
+  to.a = from.a;
+  third.b = 70;
+  to.b = from.b;
+  third.c = 80;
+  to.c = from.c;
+  return to;
 }
 function late(from) {
-    var to = from.other, source = to.other;
-    to.a = 1;
-    to.b = source.b;
-    to.c = source.c;
-    return to;
+  var to = from.other,
+    source = to.other;
+  to.a = 1;
+  to.b = source.b;
+  to.c = source.c;
+  return to;
 }
-console.log(new Function("pair", "plain", "three", "late", `
+console.log(
+  new Function(
+    "pair",
+    "plain",
+    "three",
+    "late",
+    `
     const said = [];
     const show = value => { try { return JSON.stringify(value, (key, held) => key === "other" ? undefined : held); } catch (error) { return error.constructor.name; } };
     const linked = (from, to, third) => { from.other = to; if (third !== undefined) to.other = third; return from; };
@@ -59,4 +74,6 @@ console.log(new Function("pair", "plain", "three", "late", `
         say("the third is a number", () => linked(pair(1, 2, 3), pair(4, 5, 6), 5));
     }
     return said.join("\\n");
-`)(pair, plain, three, late));
+`,
+  )(pair, plain, three, late),
+);

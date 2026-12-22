@@ -6,9 +6,35 @@ function all(): string {
   const shown: unknown[] = [];
   const key = {};
   for (const ask of [
-    () => { const ledger = new Ledger(); for (const line of [" a,1", "b ,2", "a,3"]) ledger.add(line); return ledger.says(); },
-    () => emptied(new Set<any>([new Map([[1, 2]]), new Set([3]), new Map(), { size: 9, clear() { this.size = 4; } }])),
-    () => asked(new Map([[key, 1]]), key) + " " + asked(new Set([1]), 2) + " " + asked(new WeakMap([[key, 1]]), key) + " " + asked(new WeakSet([key]), {}) + " " + asked({ has: () => "own" }, 0),
+    () => {
+      const ledger = new Ledger();
+      for (const line of [" a,1", "b ,2", "a,3"]) ledger.add(line);
+      return ledger.says();
+    },
+    () =>
+      emptied(
+        new Set<any>([
+          new Map([[1, 2]]),
+          new Set([3]),
+          new Map(),
+          {
+            size: 9,
+            clear() {
+              this.size = 4;
+            },
+          },
+        ]),
+      ),
+    () =>
+      asked(new Map([[key, 1]]), key) +
+      " " +
+      asked(new Set([1]), 2) +
+      " " +
+      asked(new WeakMap([[key, 1]]), key) +
+      " " +
+      asked(new WeakSet([key]), {}) +
+      " " +
+      asked({ has: () => "own" }, 0),
     () => got(new Map([[named("k"), 5]]), () => named("k")) + " " + got(new WeakMap([[key, 6]]), () => key),
     () => cut(named(" a", "b ")),
     () => matched(new RegExp(named("b", "+")), named("ab", "bc")),
@@ -25,7 +51,9 @@ function all(): string {
 test("trimLeft and trimStart hold one function; only one of the names is written.", () => {
   console.log(all());
   const original = String.prototype.trimLeft;
-  String.prototype.trimLeft = function () { return "left"; };
+  String.prototype.trimLeft = function () {
+    return "left";
+  };
   console.log(all());
   String.prototype.trimLeft = original;
   console.log(all());

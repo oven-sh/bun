@@ -12,7 +12,8 @@ class Matrix {
     for (let row = 0; row < this.rows; row++) {
       for (let column = 0; column < other.columns; column++) {
         let sum = 0;
-        for (let term = 0; term < this.columns; term++) sum += this.data[row * this.columns + term] * other.data[term * other.columns + column];
+        for (let term = 0; term < this.columns; term++)
+          sum += this.data[row * this.columns + term] * other.data[term * other.columns + column];
         result.data[row * other.columns + column] = sum;
       }
     }
@@ -20,7 +21,11 @@ class Matrix {
   }
   local(other) {
     const result = new Matrix(this.rows, other.columns);
-    const a = this.data, b = other.data, c = result.data, m = other.columns, n = this.columns;
+    const a = this.data,
+      b = other.data,
+      c = result.data,
+      m = other.columns,
+      n = this.columns;
     for (let row = 0; row < this.rows; row++) {
       for (let column = 0; column < m; column++) {
         let sum = 0;
@@ -38,11 +43,12 @@ function next() {
 }
 function make(rows, columns) {
   const result = new Matrix(rows, columns);
-  for (let index = 0; index < rows * columns; index++) result.data[index] = (next() % 2000 - 1000) / 64 + 0.125;
+  for (let index = 0; index < rows * columns; index++) result.data[index] = ((next() % 2000) - 1000) / 64 + 0.125;
   return result;
 }
 function show(array) {
-  let hash = 7, nothing = 0;
+  let hash = 7,
+    nothing = 0;
   for (let index = 0; index < array.length; index++) {
     const value = array[index];
     if (value !== value) nothing++;
@@ -54,7 +60,14 @@ const lines = [];
 function run(a, b) {
   lines.push(show(a.multiply(b).data), show(a.local(b).data));
 }
-for (const [rows, terms, columns] of [[12, 12, 12], [3, 20, 9], [20, 9, 4], [5, 8, 33], [1, 64, 64]]) run(make(rows, terms), make(terms, columns));
+for (const [rows, terms, columns] of [
+  [12, 12, 12],
+  [3, 20, 9],
+  [20, 9, 4],
+  [5, 8, 33],
+  [1, 64, 64],
+])
+  run(make(rows, terms), make(terms, columns));
 const short = make(12, 12);
 short.data.length = 140;
 run(short, make(12, 12));

@@ -43,7 +43,8 @@ for (let turn = 0; turn < 8; turn++) {
   if (turn === 6) (changing as any)[0] = "8";
   if (turn === 7) delete changing[4];
   const told: unknown[] = [];
-  for (const list of lists) told.push(sum(list), falls(list), placesOf(list, 9), thirds(list), intoView(list), product(list, whole));
+  for (const list of lists)
+    told.push(sum(list), falls(list), placesOf(list, 9), thirds(list), intoView(list), product(list, whole));
   console.log(told.map(String).join(" "));
 }
 try {

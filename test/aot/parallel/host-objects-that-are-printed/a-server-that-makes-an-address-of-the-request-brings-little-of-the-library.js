@@ -12,4 +12,8 @@ const server = Bun.serve({
     return new Response(url.pathname);
   },
 });
-Bun.spawnSync(["bash", "-c", `exec 3<>/dev/tcp/127.0.0.1/${server.port}; printf 'GET /made-up?a=1 HTTP/1.1\\r\\nHost: made.up\\r\\n\\r\\n' >&3`]);
+Bun.spawnSync([
+  "bash",
+  "-c",
+  `exec 3<>/dev/tcp/127.0.0.1/${server.port}; printf 'GET /made-up?a=1 HTTP/1.1\\r\\nHost: made.up\\r\\n\\r\\n' >&3`,
+]);

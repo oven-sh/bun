@@ -1,5 +1,15 @@
-function add(a, b) { return (a + b) | 0; }
+function add(a, b) {
+  return (a + b) | 0;
+}
 const lib = {};
-Object.defineProperty(lib, "add", { get: function () { return arguments.length ? null : add; } });
-function drive(turns) { let s = 1; for (let i = 0; i < turns; i++) s = lib.add(s, i); return s; }
+Object.defineProperty(lib, "add", {
+  get: function () {
+    return arguments.length ? null : add;
+  },
+});
+function drive(turns) {
+  let s = 1;
+  for (let i = 0; i < turns; i++) s = lib.add(s, i);
+  return s;
+}
 console.log(drive(+(process.argv[2] ?? 50)));

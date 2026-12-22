@@ -4,7 +4,13 @@ process.on("unhandledRejection", (reason, promise) => {
   promise.constructor = undefined;
   promise.then = resolve => resolve({ answered: "by the listener" });
 });
-const held = new Response(new ReadableStream({ start(controller) { controller.error(new Error("made up")); } })).text();
+const held = new Response(
+  new ReadableStream({
+    start(controller) {
+      controller.error(new Error("made up"));
+    },
+  }),
+).text();
 await new Promise(resolve => setTimeout(resolve, 20));
 const text = await held;
 console.log(typeof text, text.answered);

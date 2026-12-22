@@ -14,7 +14,11 @@ const lines = [
   "function counts() { return arguments.length === 0; }",
 ];
 for (let copy = 0; copy < copies; copy++) {
-  const answer = [`${names[size - 1]} === undefined`, `counts(${names.join(", ")})`, "`" + names.map(name => "${" + name + "}").join("") + "`.length === 0"][copy % 3];
+  const answer = [
+    `${names[size - 1]} === undefined`,
+    `counts(${names.join(", ")})`,
+    "`" + names.map(name => "${" + name + "}").join("") + "`.length === 0",
+  ][copy % 3];
   lines.push(`function many${copy}(${names.join(", ")}) { return ${answer}; }`);
   lines.push(`function isPutOff${copy}(piece, last) {`);
   lines.push(`  if (piece.kind !== 220 && piece.kind !== 219) return many${copy}(${handed}) || piece.kind === 173;`);
@@ -29,7 +33,9 @@ lines.push("  for (let kind = 150; kind < 280; kind++) {");
 lines.push("    const piece = new Piece(kind, kind & 1 ? label : undefined);");
 lines.push("    yes += Number(asked(piece, undefined)) + 2 * Number(asked(piece, label));");
 lines.push("  }");
-lines.push(`  for (const text of ['{"kind":187}', '{"kind":173,"label":1}', '{"kind":220}']) yes = (yes * 2 + Number(asked(JSON.parse(text), undefined))) % 1000003;`);
+lines.push(
+  `  for (const text of ['{"kind":187}', '{"kind":173,"label":1}', '{"kind":220}']) yes = (yes * 2 + Number(asked(JSON.parse(text), undefined))) % 1000003;`,
+);
 lines.push("}");
 lines.push("console.log(yes);");
 console.log(lines.join("\n"));

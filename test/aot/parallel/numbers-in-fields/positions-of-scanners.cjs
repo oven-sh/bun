@@ -37,18 +37,46 @@ class Scanner {
     return out;
   }
 }
-const unseen = (0, eval)(Buffer.from("KHsgc3RvcmUobywgbiwgdikgeyBvW25dID0gdiB9LCByZW1vdmUobywgbikgeyBkZWxldGUgb1tuXSB9IH0p", "base64").toString());
+const unseen = (0, eval)(
+  Buffer.from(
+    "KHsgc3RvcmUobywgbiwgdikgeyBvW25dID0gdiB9LCByZW1vdmUobywgbikgeyBkZWxldGUgb1tuXSB9IH0p",
+    "base64",
+  ).toString(),
+);
 globalThis.kept = { Scanner, unseen };
 const text = "let a = (b + c) // note\nif (a) (d)\n// end\nlast";
 const show = v => (Object.is(v, -0) ? "-0" : typeof v === "object" && v ? "{}" : String(v));
 const state = s => `${show(s.pos)} ${show(s.line)} ${show(s.depth)} ${Object.keys(s)}`;
 const tell = (what, f) => {
   let said;
-  try { said = f(); } catch (e) { said = e.constructor.name; }
+  try {
+    said = f();
+  } catch (e) {
+    said = e.constructor.name;
+  }
   console.log(what, said);
 };
-tell("plain", () => { const s = new Scanner(text); return s.all(100) + state(s); });
-const values = [2, 0.5, -0, NaN, 2147483647, 2147483648, -2147483648, -2147483645, 2 ** 53, "3", "x", true, null, undefined, {}];
+tell("plain", () => {
+  const s = new Scanner(text);
+  return s.all(100) + state(s);
+});
+const values = [
+  2,
+  0.5,
+  -0,
+  NaN,
+  2147483647,
+  2147483648,
+  -2147483648,
+  -2147483645,
+  2 ** 53,
+  "3",
+  "x",
+  true,
+  null,
+  undefined,
+  {},
+];
 for (const name of ["pos", "line", "depth"])
   for (const value of values)
     tell(`${name} ${show(value)}`, () => {
@@ -66,7 +94,30 @@ tell("wide", () => {
   for (let i = 0; i < 5; i++) ++s.line;
   return out + state(s) + (s.line > 2147483647);
 });
-tell("removed", () => { const s = new Scanner(text); unseen.remove(s, "line"); const out = s.all(100) + state(s); unseen.store(s, "line", 4); s.pos = 0; return out + s.all(100) + state(s); });
-tell("copied", () => { const s = new Scanner(text); s.all(5); return state(Object.assign(new Scanner("x"), s)) + state({ ...s }) + state(Object.assign({}, s)); });
-class Deep extends Scanner { constructor(text) { super(text); this.own = 0; } next() { this.own++; return super.next(); } }
-tell("heir", () => { const s = new Deep(text); return s.all(100) + state(s) + s.own; });
+tell("removed", () => {
+  const s = new Scanner(text);
+  unseen.remove(s, "line");
+  const out = s.all(100) + state(s);
+  unseen.store(s, "line", 4);
+  s.pos = 0;
+  return out + s.all(100) + state(s);
+});
+tell("copied", () => {
+  const s = new Scanner(text);
+  s.all(5);
+  return state(Object.assign(new Scanner("x"), s)) + state({ ...s }) + state(Object.assign({}, s));
+});
+class Deep extends Scanner {
+  constructor(text) {
+    super(text);
+    this.own = 0;
+  }
+  next() {
+    this.own++;
+    return super.next();
+  }
+}
+tell("heir", () => {
+  const s = new Deep(text);
+  return s.all(100) + state(s) + s.own;
+});

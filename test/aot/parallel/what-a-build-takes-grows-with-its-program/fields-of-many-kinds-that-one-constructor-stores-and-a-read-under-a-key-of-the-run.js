@@ -7,8 +7,14 @@
 // Grows: the build, linear
 const size = Number(process.env.SIZE ?? 5),
   copies = Number(process.env.PASSES ?? 1);
-const kinds = [at => String(at), at => at + ".5", at => JSON.stringify("t" + at), at => (at % 2 ? "true" : "false"), at => `{ v: ${at} }`];
-const out = ['const pick = JSON.parse(\'["f3"]\')[0];'];
+const kinds = [
+  at => String(at),
+  at => at + ".5",
+  at => JSON.stringify("t" + at),
+  at => (at % 2 ? "true" : "false"),
+  at => `{ v: ${at} }`,
+];
+const out = ["const pick = JSON.parse('[\"f3\"]')[0];"];
 for (let copy = 0; copy < copies; copy++) {
   out.push(`class Wide${copy} {`, "  constructor() {");
   for (let at = 0; at < size; at++) out.push(`    this.f${at} = ${kinds[at % 5](at)};`);

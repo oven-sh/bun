@@ -87,7 +87,16 @@ async function runWorker(options: RunOptions, index: number, results: Results): 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const reports = new Map<string, Report>();
     readReports(reportsPath, reports);
-    writeFileSync(requestPath, JSON.stringify({ filter, index, count: workerCount, finished: [...reports.keys(), ...ended], toldQuiet } satisfies WorkerRequest));
+    writeFileSync(
+      requestPath,
+      JSON.stringify({
+        filter,
+        index,
+        count: workerCount,
+        finished: [...reports.keys(), ...ended],
+        toldQuiet,
+      } satisfies WorkerRequest),
+    );
     writeFileSync(currentPath, '""');
     // What a function does to the files that its operands name stays in a folder that nothing else uses.
     const workingFolder = join(folder, `work.${index}.${attempt}`);
@@ -95,7 +104,12 @@ async function runWorker(options: RunOptions, index: number, results: Results): 
     const worker = Bun.spawn({
       cmd: [executable, "--expose-internals", join(import.meta.dir, workerFile), requestPath, reportsPath],
       cwd: workingFolder,
-      env: { ...environment, ...settingsOfEngine, AWS_ENDPOINT: "http://127.0.0.1:1", S3_ENDPOINT: "http://127.0.0.1:1" },
+      env: {
+        ...environment,
+        ...settingsOfEngine,
+        AWS_ENDPOINT: "http://127.0.0.1:1",
+        S3_ENDPOINT: "http://127.0.0.1:1",
+      },
       stdin: "ignore",
       stdout: "ignore",
       stderr: "ignore",

@@ -45,8 +45,14 @@ function run(command, args) {
 const rules = new Set(
   bin[1] === "cli"
     ? JSON.parse(spawnSync(bin[0], ["linter", "rules", "--oxlint"], { encoding: "utf8" }).stdout)
-    : JSON.parse(spawnSync(bin[0], [...bin.slice(1), "--rules", "-f", "json"], { encoding: "utf8", cwd: project }).stdout).map(it =>
-        it.scope === "eslint" ? it.value : it.scope === "typescript" ? `@typescript-eslint/${it.value}` : `${it.scope}/${it.value}`,
+    : JSON.parse(
+        spawnSync(bin[0], [...bin.slice(1), "--rules", "-f", "json"], { encoding: "utf8", cwd: project }).stdout,
+      ).map(it =>
+        it.scope === "eslint"
+          ? it.value
+          : it.scope === "typescript"
+            ? `@typescript-eslint/${it.value}`
+            : `${it.scope}/${it.value}`,
       ),
 );
 
@@ -69,7 +75,10 @@ const canonical = rule => (rule.startsWith("@typescript-eslint/") ? rule.slice("
 let last = { file: null, bytes: null };
 function position(file, span) {
   if (last.file !== file) last = { file, bytes: fs.readFileSync(file) };
-  const before = last.bytes.subarray(0, span.offset).toString("utf8").replace(/^\uFEFF/, "");
+  const before = last.bytes
+    .subarray(0, span.offset)
+    .toString("utf8")
+    .replace(/^\uFEFF/, "");
   const lines = before.split(/\r\n|[\r\n\u2028\u2029]/);
   return { line: lines.length, column: lines.at(-1).length + 1 };
 }
@@ -96,7 +105,12 @@ function tuplesOf(stdout, isOurs) {
     if (!span || (diagnostic.code && !rule)) continue;
     const file = path.resolve(project, diagnostic.filename);
     // Without a code: a syntax error, or a comment that disables nothing.
-    tuples.push({ file: path.relative(project, file), ...position(file, span), length: span.length, rule: rule ?? "(none)" });
+    tuples.push({
+      file: path.relative(project, file),
+      ...position(file, span),
+      length: span.length,
+      rule: rule ?? "(none)",
+    });
   }
   return { tuples, files: parsed.number_of_files };
 }
@@ -110,7 +124,11 @@ const actual = tuplesOf(ours.stdout, true).tuples;
 const prefixes = new Set(actual.map(it => it.rule.split("/")[0]).filter(it => it !== "@typescript-eslint"));
 // `TS2322`: what the type checker reports with `--type-check`.
 const isShared = rule =>
-  rule === "(none)" || /^@typescript-eslint\/TS\d+$/.test(rule) || rules.has(rule) || rules.has(`@typescript-eslint/${rule}`) || (rule.includes("/") && prefixes.has(rule.split("/")[0]));
+  rule === "(none)" ||
+  /^@typescript-eslint\/TS\d+$/.test(rule) ||
+  rules.has(rule) ||
+  rules.has(`@typescript-eslint/${rule}`) ||
+  (rule.includes("/") && prefixes.has(rule.split("/")[0]));
 // The second diagnostic of a rule at a position is another key than the first: `a!.b!` has two at `a`.
 const keyed = tuples => {
   const seen = new Map();

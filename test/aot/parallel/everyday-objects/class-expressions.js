@@ -20,7 +20,15 @@ function define(factor) {
 }
 function run(factor) {
   const Type = define(factor);
-  return [new registry.small().size, registry.small.name, registry.Big.make().size, registry.Big.name, new Type().label(), Type === define(factor), Type.make().size].join();
+  return [
+    new registry.small().size,
+    registry.small.name,
+    registry.Big.make().size,
+    registry.Big.name,
+    new Type().label(),
+    Type === define(factor),
+    Type.make().size,
+  ].join();
 }
 console.log(run(1));
 console.log(run(21));

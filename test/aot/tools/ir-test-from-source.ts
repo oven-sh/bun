@@ -78,7 +78,14 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
   const flags = /^\/\/ Flags:.* --aot-erase-types\b/m.test(sourceText) ? ["--aot-erase-types"] : [];
   run(
     // Only the program is wanted. The executable is as large as Bun, and writing it takes longer than the build.
-    [resolve(frontEnd ?? bunExe()), "compile", ...flags, `--aot-out=${program}`, "--aot-testing=NoExecutable", basename(source)],
+    [
+      resolve(frontEnd ?? bunExe()),
+      "compile",
+      ...flags,
+      `--aot-out=${program}`,
+      "--aot-testing=NoExecutable",
+      basename(source),
+    ],
     dirname(resolve(source)),
     bunEnv,
     program,

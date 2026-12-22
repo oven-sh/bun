@@ -119,16 +119,22 @@ export function loadTask(projectId: number, taskId: number): TaskView {
   throw new ApiError(404, `no task ${taskId}`);
 }
 
-export function loadTaskPage(user: User, projectId: number, status: string | null | undefined, limitText: string | null | undefined): TaskPage {
+export function loadTaskPage(
+  user: User,
+  projectId: number,
+  status: string | null | undefined,
+  limitText: string | null | undefined,
+): TaskPage {
   const limit = limitText ? Math.min(parseId(limitText), 50) : 10;
-  const matching = tasksOf(projectId).filter((task) => !status || task.status === status);
+  const matching = tasksOf(projectId).filter(task => !status || task.status === status);
   return { projectId, requestedBy: user.name, total: matching.length, tasks: matching.slice(0, limit).map(viewOf) };
 }
 
 export function createTask(user: User, projectId: number, task: NewTask): Created {
   tasksOf(projectId);
   if (task.title.length < 1 || task.title.length > 80) throw new ApiError(400, "bad title");
-  if (!Number.isInteger(task.priority) || task.priority < 1 || task.priority > 4) throw new ApiError(400, "bad priority");
+  if (!Number.isInteger(task.priority) || task.priority < 1 || task.priority > 4)
+    throw new ApiError(400, "bad priority");
   const assignee = usersById.get(task.assigneeId);
   if (!assignee) throw new ApiError(400, "no such assignee");
   if (task.tags.length > 8) throw new ApiError(400, "too many tags");

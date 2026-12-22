@@ -36,8 +36,15 @@ function run(Class, holder, kind, when, between) {
       };
       try {
         if (kind === "a stored value") object.rawHeaders = laid;
-        else if (kind === "a defined value") Object.defineProperty(object, "rawHeaders", { configurable: true, writable: true, enumerable: true, value: laid });
-        else if (kind === "an accessor") Object.defineProperty(object, "rawHeaders", { configurable: true, get: () => laid, set() {} });
+        else if (kind === "a defined value")
+          Object.defineProperty(object, "rawHeaders", {
+            configurable: true,
+            writable: true,
+            enumerable: true,
+            value: laid,
+          });
+        else if (kind === "an accessor")
+          Object.defineProperty(object, "rawHeaders", { configurable: true, get: () => laid, set() {} });
         else if (!delete object.rawHeaders) said.push("not deleted");
       } catch (error) {
         said.push("laying throws " + error.constructor.name);
@@ -87,7 +94,9 @@ process.on("uncaughtException", error => console.log("  escaped: " + error.messa
       for (const kind of ["a stored value", "a defined value", "an accessor", "a delete"])
         for (const when of isOfOneRequest ? ["in the midst"] : ["before the server listens", "in the midst"])
           for (const between of holder === "a prototype laid between" ? [true] : [false, true])
-            console.log(`${Class.name} . ${holder} . ${kind} . ${when}${between ? " . re-parented" : ""}: ${await run(Class, holder, kind, when, between)}`);
+            console.log(
+              `${Class.name} . ${holder} . ${kind} . ${when}${between ? " . re-parented" : ""}: ${await run(Class, holder, kind, when, between)}`,
+            );
     }
   process.exit(0);
 })();

@@ -34,9 +34,19 @@ Clock.prototype.run = function (turns) {
 };
 globalThis.clocks = { Clock, store: (clock, name, value) => (clock[name] = value) };
 const store = (0, eval)("(clock, name, value) => globalThis.clocks.store(clock, name, value)");
-const noisy = name => ({ valueOf() { log.push(name); return 3; } });
+const noisy = name => ({
+  valueOf() {
+    log.push(name);
+    return 3;
+  },
+});
 const odd = [0.5, -0, NaN, 2 ** 31, 2 ** 40, -(2 ** 31), "7", "text", true, null, undefined, noisy("a"), noisy("b")];
-const views = [new Uint8Array([1, 2, 3, 4, 5, 6, 7, 250]), new Uint32Array([1, 2 ** 32 - 1, 3, 4, 5, 6, 7, 8]), new Float64Array([0.5, 1, 2, 3, 4, 5, 6, 7]), [1, 2, "x", 3.5, , 6, 7, 8]];
+const views = [
+  new Uint8Array([1, 2, 3, 4, 5, 6, 7, 250]),
+  new Uint32Array([1, 2 ** 32 - 1, 3, 4, 5, 6, 7, 8]),
+  new Float64Array([0.5, 1, 2, 3, 4, 5, 6, 7]),
+  [1, 2, "x", 3.5, , 6, 7, 8],
+];
 for (const table of views) {
   const clock = new Clock(table);
   clock.tune(5);
@@ -46,7 +56,11 @@ for (const table of views) {
     for (const value of odd) {
       const other = new Clock(table);
       other.tune(5);
-      other.handlers = [(c, turn) => turn === 3 && store(c, name, value), () => {}, (c, turn) => turn === 20 && c.tune(6)];
+      other.handlers = [
+        (c, turn) => turn === 3 && store(c, name, value),
+        () => {},
+        (c, turn) => turn === 20 && c.tune(6),
+      ];
       let said;
       try {
         said = other.run(30);

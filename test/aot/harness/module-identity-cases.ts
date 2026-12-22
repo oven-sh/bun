@@ -792,18 +792,16 @@ export function moduleIdentityCases(): Case[] {
     for (const word of axes[axis])
       if (!sample.some(choices => choices[axis] === word)) throw new Error(`No sampled case has ${axis} ${word}.`);
   return [
-    ...Object.entries(reducedProjects).map(
-      ([name, files]): Case => ({
-        variant: "reduced",
-        name,
-        files: { "package.json": `{ "type": "module" }\n`, ...files },
-        args: Object.keys(files)
-          .filter(file => file.endsWith(".test.mjs"))
-          .sort()
-          .map(file => "./" + file),
-        subject: "user.mjs",
-      }),
-    ),
+    ...Object.entries(reducedProjects).map(([name, files]): Case => ({
+      variant: "reduced",
+      name,
+      files: { "package.json": `{ "type": "module" }\n`, ...files },
+      args: Object.keys(files)
+        .filter(file => file.endsWith(".test.mjs"))
+        .sort()
+        .map(file => "./" + file),
+      subject: "user.mjs",
+    })),
     ...all.map(choices => projectOf(choices, "straight")),
     ...sample.map(choices => projectOf(choices, "looped")),
     ...sample.map(choices => projectOf(choices, "shared")),

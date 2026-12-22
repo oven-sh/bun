@@ -18,7 +18,12 @@ function fill(list: number[], height: number, width: number): number {
   return total + row;
 }
 
-for (const [height, width] of [[9, 12], [14, 5], [2, 7], [1, 3]]) {
+for (const [height, width] of [
+  [9, 12],
+  [14, 5],
+  [2, 7],
+  [1, 3],
+]) {
   const list: number[] = [];
   for (let i = 0; i < height * width; i++) list.push(((i * 7) % 16) / 8 + 0.125);
   report.first = height > 8 ? null : 3;

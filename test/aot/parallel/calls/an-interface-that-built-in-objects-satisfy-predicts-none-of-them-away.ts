@@ -4,7 +4,16 @@
 interface Counted {
   length: number;
 }
-const queue: Counted[] = ["four", [1, 2, 3], new Float64Array(2), new Int8Array(5), new Uint16Array(7), new Int32Array(1), "ab", [4]];
+const queue: Counted[] = [
+  "four",
+  [1, 2, 3],
+  new Float64Array(2),
+  new Int8Array(5),
+  new Uint16Array(7),
+  new Int32Array(1),
+  "ab",
+  [4],
+];
 const total = { sum: 0 };
 function add(list: Counted): void {
   if (list.length === 0) return;

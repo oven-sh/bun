@@ -8,7 +8,7 @@ function run(a, b, n) {
   }
   return [s, t];
 }
-const show = x => (Object.is(x, -0) ? '-0' : String(x));
+const show = x => (Object.is(x, -0) ? "-0" : String(x));
 for (let turn = 0; turn < 3; turn++) {
   const a = Array.from({ length: 1 }, (_, k) => 250 + (k % 12));
   let b = Array.from({ length: 1 }, (_, k) => 250 + (k % 12)).reverse();

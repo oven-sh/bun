@@ -1,12 +1,31 @@
 // A literal of words that a callee changes and answers with is searched as it is then.
-function longer(list) { list.length = 4; return list; }
-function pushed(list, word) { list.push(word); return list; }
-function holed(list) { delete list[1]; return list; }
-function replaced(list, word) { list[0] = word; return list; }
-function same(list) { return list; }
+function longer(list) {
+  list.length = 4;
+  return list;
+}
+function pushed(list, word) {
+  list.push(word);
+  return list;
+}
+function holed(list) {
+  delete list[1];
+  return list;
+}
+function replaced(list, word) {
+  list[0] = word;
+  return list;
+}
+function same(list) {
+  return list;
+}
 const kept = [];
-function remembered(list) { kept.push(list); return list; }
-function sorted(list) { return list.reverse(); }
+function remembered(list) {
+  kept.push(list);
+  return list;
+}
+function sorted(list) {
+  return list.reverse();
+}
 function search(word) {
   const list = longer(["a", "b"]);
   const more = pushed(["a", "b"], "c");
@@ -15,10 +34,25 @@ function search(word) {
   const first = same(["a", "b"]);
   const held = remembered(["a", "b"]);
   const back = sorted(["a", "b", "c"]);
-  return [list.includes(word), more.includes(word), more.length, fewer.includes(word), other.includes(word), first.includes(word), held.includes(word), back.length];
+  return [
+    list.includes(word),
+    more.includes(word),
+    more.length,
+    fewer.includes(word),
+    other.includes(word),
+    first.includes(word),
+    held.includes(word),
+    back.length,
+  ];
 }
 function places(word) {
-  return [pushed(["a", "b"], "c").indexOf(word), holed(["a", "b", "c"]).indexOf(word), replaced(["a", "b"], "z").indexOf(word), sorted(["a", "b", "c"]).indexOf(word), same(["a", "b"]).indexOf(word)];
+  return [
+    pushed(["a", "b"], "c").indexOf(word),
+    holed(["a", "b", "c"]).indexOf(word),
+    replaced(["a", "b"], "z").indexOf(word),
+    sorted(["a", "b", "c"]).indexOf(word),
+    same(["a", "b"]).indexOf(word),
+  ];
 }
 function unknown() {
   const list = longer(["a", "b"]);
@@ -34,5 +68,6 @@ function inLoop(words) {
   }
   return found;
 }
-for (const word of ["a", "b", "c", "z", undefined, null]) console.log(String(word), search(word).join(), places(word).join());
+for (const word of ["a", "b", "c", "z", undefined, null])
+  console.log(String(word), search(word).join(), places(word).join());
 console.log(unknown(), inLoop(["a", "b", "c", "d", "x"]), kept.length);

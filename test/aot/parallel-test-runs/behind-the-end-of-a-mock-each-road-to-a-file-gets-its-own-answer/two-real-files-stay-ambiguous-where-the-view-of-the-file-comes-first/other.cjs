@@ -1,1 +1,2 @@
-exports.both = "other"; exports.two = 2;
+exports.both = "other";
+exports.two = 2;

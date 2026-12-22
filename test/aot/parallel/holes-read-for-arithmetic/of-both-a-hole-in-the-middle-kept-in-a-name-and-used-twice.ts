@@ -1,8 +1,14 @@
 // a list of both, a hole in the middle: what is read is kept in a name and used twice
 function run(list: number[], w: any) {
-  let t = 0, u = 1, n = 0;
+  let t = 0,
+    u = 1,
+    n = 0;
   let last: unknown = "none";
-  for (let i = 0; i < list.length; i++) { const x = list[i]; t += x; if (x === undefined) n++; }
+  for (let i = 0; i < list.length; i++) {
+    const x = list[i];
+    t += x;
+    if (x === undefined) n++;
+  }
   return [t, u, n, String(last), String(w)].join(":");
 }
 const list: number[] = [1, 2.5, 3, 4.5, 5, 6.5];

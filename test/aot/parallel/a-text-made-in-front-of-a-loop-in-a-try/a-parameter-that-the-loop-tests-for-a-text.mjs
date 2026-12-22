@@ -8,8 +8,12 @@ function finallyBehindIt(x, a, b) {
       d = g(x);
       d = a + b;
     }
-    try { a = typeof x; } finally {}
-  } finally {}
+    try {
+      a = typeof x;
+    } finally {
+    }
+  } finally {
+  }
   return [a, d];
 }
 function catchInsideIt(x, a, b) {
@@ -19,8 +23,11 @@ function catchInsideIt(x, a, b) {
       d = g(x);
       d = a + b;
     }
-    try { a = typeof x; } catch {}
-  } finally {}
+    try {
+      a = typeof x;
+    } catch {}
+  } finally {
+  }
   return [a, d];
 }
 function catchesWhatThrows(x, a, b) {
@@ -30,12 +37,28 @@ function catchesWhatThrows(x, a, b) {
       d = x(i);
       d = a + b;
     }
-    try { a = typeof x; } catch {}
+    try {
+      a = typeof x;
+    } catch {}
   } catch (e) {
     return [a, d, e.message];
   }
   return [a, d];
 }
-for (const a of [["s", 0.5], ["s", "t", 0.5], ["s", "t", "u"], ["s", 1, 2]]) console.log(finallyBehindIt(...a), catchInsideIt(...a));
-const throwing = i => { if (i) throw new Error("turn " + i); return 7; };
-for (const a of [[throwing, "t", 0.5], [throwing, 2, 0.5], [x => x, "t", 1.5]]) console.log(JSON.stringify(catchesWhatThrows(...a)));
+for (const a of [
+  ["s", 0.5],
+  ["s", "t", 0.5],
+  ["s", "t", "u"],
+  ["s", 1, 2],
+])
+  console.log(finallyBehindIt(...a), catchInsideIt(...a));
+const throwing = i => {
+  if (i) throw new Error("turn " + i);
+  return 7;
+};
+for (const a of [
+  [throwing, "t", 0.5],
+  [throwing, 2, 0.5],
+  [x => x, "t", 1.5],
+])
+  console.log(JSON.stringify(catchesWhatThrows(...a)));

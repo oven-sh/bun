@@ -1,1 +1,1 @@
-export { nothingThere as word } from 'node:fs';
+export { nothingThere as word } from "node:fs";

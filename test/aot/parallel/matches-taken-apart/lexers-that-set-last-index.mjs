@@ -2,13 +2,22 @@
 // STATISTIC: LastIndexStoresDeferred >= 3
 const unseen = x => [x][JSON.parse("0")];
 const log = [];
-const say = (...parts) => log.push(parts.map(p => (typeof p === "string" ? JSON.stringify(p) : Object.is(p, -0) ? "-0" : String(p))).join(" "));
-const statics = () => say(RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext, RegExp.input);
+const say = (...parts) =>
+  log.push(parts.map(p => (typeof p === "string" ? JSON.stringify(p) : Object.is(p, -0) ? "-0" : String(p))).join(" "));
+const statics = () =>
+  say(RegExp.lastMatch, RegExp.$1, RegExp.$2, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext, RegExp.input);
 const lexer = () => {
-  var Word = /([a-z])\w*/y, Digits = /(\d+)(\.\d*)?/y, Mark = /[-+*\/]/gy, Late = /=(>)?/g, Plain = /#(\w)/;
+  var Word = /([a-z])\w*/y,
+    Digits = /(\d+)(\.\d*)?/y,
+    Mark = /[-+*\/]/gy,
+    Late = /=(>)?/g,
+    Plain = /#(\w)/;
   return (text, start, every) => {
     const input = String(text);
-    var last = start, m, turns = 0, length = input.length;
+    var last = start,
+      m,
+      turns = 0,
+      length = input.length;
     while (last < length) {
       turns++;
       Word.lastIndex = last;
@@ -45,7 +54,17 @@ const lexer = () => {
   };
 };
 const halves = unseen(["alpha beta 12.5", " + gamma=>7 #x ="]);
-const inputs = unseen(["", "abc", "a1 22.5+b-3*c => #d =e", "  =  ", "9.9.9", "café 12 é", "w日 12 + ab", "-".repeat(50), "x".repeat(300) + " 1"]);
+const inputs = unseen([
+  "",
+  "abc",
+  "a1 22.5+b-3*c => #d =e",
+  "  =  ",
+  "9.9.9",
+  "café 12 é",
+  "w日 12 + ab",
+  "-".repeat(50),
+  "x".repeat(300) + " 1",
+]);
 for (const every of unseen([1, 2, 3])) {
   for (const input of inputs) for (let start = 0; start < 4; start++) lexer()(input, start === 3 ? 99 : start, every);
   const lex = lexer();

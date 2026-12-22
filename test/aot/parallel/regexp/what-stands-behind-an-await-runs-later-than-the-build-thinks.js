@@ -10,4 +10,7 @@ async function change() {
 }
 change();
 const made = new RegExp(parts.join(""));
-console.log(made.source, ["sooner-1", "later-2", "sooner-", "SOONER-3"].map(subject => (made.test(subject) ? 1 : 0)).join(""));
+console.log(
+  made.source,
+  ["sooner-1", "later-2", "sooner-", "SOONER-3"].map(subject => (made.test(subject) ? 1 : 0)).join(""),
+);

@@ -10,5 +10,13 @@ export function all(value: unknown) {
     case Kind.Second:
       arm = "second";
   }
-  return [Kind.First, Kind["First"], Renamed.First, kinds.Kind.First, Kind.Second, Kind.First === (1 as any), arm].join();
+  return [
+    Kind.First,
+    Kind["First"],
+    Renamed.First,
+    kinds.Kind.First,
+    Kind.Second,
+    Kind.First === (1 as any),
+    arm,
+  ].join();
 }

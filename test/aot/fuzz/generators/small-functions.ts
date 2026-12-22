@@ -8,12 +8,24 @@ export function program(seed: number, isTypeScript: boolean): { file: string; te
   const { next, choice, upTo } = randomFrom(seed);
   const N = isTypeScript ? ": number" : "";
   const lines = isTypeScript ? ["// @ts-nocheck"] : [];
-  lines.push(`let shared = 0; const trail${isTypeScript ? ": number[]" : ""} = [], extraTurns = process.argv.length > 99 ? 1 : 0;`);
+  lines.push(
+    `let shared = 0; const trail${isTypeScript ? ": number[]" : ""} = [], extraTurns = process.argv.length > 99 ? 1 : 0;`,
+  );
   const names: string[] = [];
   const call = (depth = 0): string => {
     if (names.length === 0 || next() < 0.15) return choice(["a", "b", "(a + b | 0)", "(a ^ b)", String(upTo(-3, 9))]);
     const f = choice(names.slice(-12));
-    const given = Array.from({ length: choice([2, 2, 2, 1, 3]) }, () => choice(["a", "b", "a + 1 | 0", "b - 1 | 0", "a & 7", String(upTo(0, 5)), ...(depth < 2 ? [call(depth + 1)] : [])]));
+    const given = Array.from({ length: choice([2, 2, 2, 1, 3]) }, () =>
+      choice([
+        "a",
+        "b",
+        "a + 1 | 0",
+        "b - 1 | 0",
+        "a & 7",
+        String(upTo(0, 5)),
+        ...(depth < 2 ? [call(depth + 1)] : []),
+      ]),
+    );
     return `${f}(${given.join(", ")})`;
   };
   // prettier-ignore
@@ -51,6 +63,9 @@ export function program(seed: number, isTypeScript: boolean): { file: string; te
     lines.push(withLoopsOf(`${seed}-f${i}`, choice(forms)("f" + i)));
     names.push("f" + i);
   }
-  for (const n of names) lines.push(`{ let h = 0; const first = []; for (let i = 0; i < 40; i++) { let r; try { r = ${n}(i * 7 - 20, i % 5); } catch (e) { r = -777; } h = (h * 31 + (r | 0)) | 0; if (i < 4) first.push(r); } console.log("${n} ==> " + h + " " + first.join() + " " + shared + " " + trail.length); }`);
+  for (const n of names)
+    lines.push(
+      `{ let h = 0; const first = []; for (let i = 0; i < 40; i++) { let r; try { r = ${n}(i * 7 - 20, i % 5); } catch (e) { r = -777; } h = (h * 31 + (r | 0)) | 0; if (i < 4) first.push(r); } console.log("${n} ==> " + h + " " + first.join() + " " + shared + " " + trail.length); }`,
+    );
   return { file: isTypeScript ? "main.ts" : "main.mjs", text: lines.join("\n") + "\n" };
 }

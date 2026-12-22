@@ -25,7 +25,11 @@ const products = Array.from({ length: 50 }, (_, index) => {
 
 const order = {
   customer: { id: 4711, name: "Zoë Müller", email: "zoe@example.com" },
-  items: Array.from({ length: 10 }, (_, n) => ({ sku: `SKU-${1000 + 37 * n}`, quantity: 1 + ((2 * n) % 5), unitCents: 199 + 350 * n })),
+  items: Array.from({ length: 10 }, (_, n) => ({
+    sku: `SKU-${1000 + 37 * n}`,
+    quantity: 1 + ((2 * n) % 5),
+    unitCents: 199 + 350 * n,
+  })),
   coupon: "TENOFF",
 };
 
@@ -83,7 +87,12 @@ export const routes: Route[] = [
     method: "GET",
     path: "/async/42",
     type: "application/json",
-    expectedBody: JSON.stringify({ id: 42, name: "User 42", orders: 5, totalCents: [0, 1, 2, 3, 4].reduce((sum, n) => sum + 1000 + n * 250 + 42, 0) }),
+    expectedBody: JSON.stringify({
+      id: 42,
+      name: "User 42",
+      orders: 5,
+      totalCents: [0, 1, 2, 3, 4].reduce((sum, n) => sum + 1000 + n * 250 + 42, 0),
+    }),
   },
   {
     name: "stream",
@@ -93,11 +102,32 @@ export const routes: Route[] = [
     expectedBody: products.map(({ id, title, priceCents }) => `${id},${title},${priceCents}\n`).join(""),
   },
   // The order is validated with zod.
-  { name: "post", method: "POST", path: "/shops/west/orders", type: "application/json", request: JSON.stringify(order), expectedBody: receipt },
+  {
+    name: "post",
+    method: "POST",
+    path: "/shops/west/orders",
+    type: "application/json",
+    request: JSON.stringify(order),
+    expectedBody: receipt,
+  },
   // The order is validated by hand: a typeof check for every property, and unknown keys are rejected.
-  { name: "hand", method: "POST", path: "/shops/west/checked-orders", type: "application/json", request: JSON.stringify(order), expectedBody: receipt },
+  {
+    name: "hand",
+    method: "POST",
+    path: "/shops/west/checked-orders",
+    type: "application/json",
+    request: JSON.stringify(order),
+    expectedBody: receipt,
+  },
   // The order is parsed and cast to its type without validation. Only value ranges are checked.
-  { name: "typed", method: "POST", path: "/shops/west/typed-orders", type: "application/json", request: JSON.stringify(order), expectedBody: receipt },
+  {
+    name: "typed",
+    method: "POST",
+    path: "/shops/west/typed-orders",
+    type: "application/json",
+    request: JSON.stringify(order),
+    expectedBody: receipt,
+  },
 ];
 
 export const invalidOrderBody = JSON.stringify({ error: "invalid order" });
@@ -111,23 +141,33 @@ export const invalidOrders: Record<string, string> = {
   "an unknown key": JSON.stringify({ ...order, note: "leave at the door" }),
   "an unknown key in an item": JSON.stringify({ ...order, items: [{ ...first, color: "red" }, ...rest] }),
   "a quantity that is not an integer": JSON.stringify({ ...order, items: [{ ...first, quantity: 1.5 }, ...rest] }),
-  "an email address without @": JSON.stringify({ ...order, customer: { ...order.customer, email: "zoe at example.com" } }),
+  "an email address without @": JSON.stringify({
+    ...order,
+    customer: { ...order.customer, email: "zoe at example.com" },
+  }),
   "no customer": JSON.stringify({ items: order.items, coupon: order.coupon }),
   "a coupon that is null": JSON.stringify({ ...order, coupon: null }),
   "text that is not JSON": '{"customer":',
 };
 
 /** The routes that take an order once more, with an order whose last item is wrong: everything is checked, and then refused. */
-export const refusedRoutes: Route[] = routes.filter(route => route.method === "POST").map(route => ({
-  ...route,
-  name: route.name + "-refused",
-  request: JSON.stringify({ ...order, items: [...order.items.slice(0, -1), { ...order.items.at(-1), quantity: 0 }] }),
-  status: 400,
-  expectedBody: invalidOrderBody,
-}));
+export const refusedRoutes: Route[] = routes
+  .filter(route => route.method === "POST")
+  .map(route => ({
+    ...route,
+    name: route.name + "-refused",
+    request: JSON.stringify({ ...order, items: [...order.items.slice(0, -1), { ...order.items.at(-1), quantity: 0 }] }),
+    status: 400,
+    expectedBody: invalidOrderBody,
+  }));
 
 function summary(id: number) {
-  return { id, name: `User ${id}`, orders: 5, totalCents: [0, 1, 2, 3, 4].reduce((sum, n) => sum + 1000 + n * 250 + id, 0) };
+  return {
+    id,
+    name: `User ${id}`,
+    orders: 5,
+    totalCents: [0, 1, 2, 3, 4].reduce((sum, n) => sum + 1000 + n * 250 + id, 0),
+  };
 }
 
 export const effectInvalidOrderBody = JSON.stringify({ _tag: "InvalidOrder", error: "invalid order" });
@@ -135,7 +175,13 @@ export const effectInvalidOrderBody = JSON.stringify({ _tag: "InvalidOrder", err
 /** The routes of the servers under ./effect: six of the routes above, with the same bodies, and five of their own. */
 export const effectRoutes: Route[] = [
   ...routes.filter(route => ["text", "json", "params", "async", "stream", "post"].includes(route.name)),
-  { name: "profile", method: "GET", path: "/users/42", type: "application/json", expectedBody: JSON.stringify(profile(42)) },
+  {
+    name: "profile",
+    method: "GET",
+    path: "/users/42",
+    type: "application/json",
+    expectedBody: JSON.stringify(profile(42)),
+  },
   {
     name: "list",
     method: "GET",
@@ -153,10 +199,31 @@ export const effectRoutes: Route[] = [
     ),
   },
   // Fails with a typed error that the API maps to a status.
-  { name: "missing", method: "GET", path: "/users/1000", type: "application/json", status: 404, expectedBody: JSON.stringify({ _tag: "UserNotFound", id: 1000 }) },
+  {
+    name: "missing",
+    method: "GET",
+    path: "/users/1000",
+    type: "application/json",
+    status: 404,
+    expectedBody: JSON.stringify({ _tag: "UserNotFound", id: 1000 }),
+  },
   // Ten summaries, each three effects in sequence, computed concurrently.
-  { name: "concurrent", method: "GET", path: "/summaries?from=20", type: "application/json", expectedBody: JSON.stringify(Array.from({ length: 10 }, (_, n) => summary(20 + n))) },
-  { name: "refused", method: "POST", path: "/shops/west/orders", type: "application/json", request: invalidOrders["a quantity of zero"], status: 400, expectedBody: effectInvalidOrderBody },
+  {
+    name: "concurrent",
+    method: "GET",
+    path: "/summaries?from=20",
+    type: "application/json",
+    expectedBody: JSON.stringify(Array.from({ length: 10 }, (_, n) => summary(20 + n))),
+  },
+  {
+    name: "refused",
+    method: "POST",
+    path: "/shops/west/orders",
+    type: "application/json",
+    request: invalidOrders["a quantity of zero"],
+    status: 400,
+    expectedBody: effectInvalidOrderBody,
+  },
 ];
 
 // The routes of ./app/api-bun.ts, ./app/api-thin.ts and ./app/api-hono.ts.
@@ -174,7 +241,14 @@ const signedIn = { ...anonymous, authorization: "Bearer token-7" };
 export const apiRoutes: Route[] = [
   // Hono clones the Response to add a header after the handler, and the clone of `new Response("ok")` has another Content-Type.
   { name: "health", method: "GET", path: "/health", type: "-", headers: anonymous, expectedBody: "ok" },
-  { name: "task", method: "GET", path: "/api/projects/3/tasks/317", type: "application/json", headers: signedIn, expectedBody: JSON.stringify(task(17)) },
+  {
+    name: "task",
+    method: "GET",
+    path: "/api/projects/3/tasks/317",
+    type: "application/json",
+    headers: signedIn,
+    expectedBody: JSON.stringify(task(17)),
+  },
   {
     name: "list",
     method: "GET",
@@ -190,12 +264,43 @@ export const apiRoutes: Route[] = [
     type: "application/json",
     status: 201,
     headers: signedIn,
-    request: JSON.stringify({ title: "Write the report", priority: 2, assigneeId: 5, tags: ["docs", "q4"], note: "before Friday" }),
-    expectedBody: JSON.stringify({ id: 399, projectId: 3, title: "Write the report", priority: 2, assignee: "User 5", tagCount: 2, createdBy: "User 7" }),
+    request: JSON.stringify({
+      title: "Write the report",
+      priority: 2,
+      assigneeId: 5,
+      tags: ["docs", "q4"],
+      note: "before Friday",
+    }),
+    expectedBody: JSON.stringify({
+      id: 399,
+      projectId: 3,
+      title: "Write the report",
+      priority: 2,
+      assignee: "User 5",
+      tagCount: 2,
+      createdBy: "User 7",
+    }),
   },
-  { name: "denied", method: "GET", path: "/api/projects/3/tasks/317", type: "application/json", status: 401, headers: anonymous, expectedBody: JSON.stringify({ error: "missing token", requestId: "r-1" }) },
-  { name: "missing", method: "GET", path: "/nothing/here", type: "application/json", status: 404, headers: anonymous, expectedBody: JSON.stringify({ error: "not found", requestId: "r-1" }) },
+  {
+    name: "denied",
+    method: "GET",
+    path: "/api/projects/3/tasks/317",
+    type: "application/json",
+    status: 401,
+    headers: anonymous,
+    expectedBody: JSON.stringify({ error: "missing token", requestId: "r-1" }),
+  },
+  {
+    name: "missing",
+    method: "GET",
+    path: "/nothing/here",
+    type: "application/json",
+    status: 404,
+    headers: anonymous,
+    expectedBody: JSON.stringify({ error: "not found", requestId: "r-1" }),
+  },
 ];
 
 // Used by ./measure/measure.py.
-if (import.meta.main) console.log(JSON.stringify({ routes, effectRoutes, apiRoutes, refusedRoutes, invalidOrders, invalidOrderBody }));
+if (import.meta.main)
+  console.log(JSON.stringify({ routes, effectRoutes, apiRoutes, refusedRoutes, invalidOrders, invalidOrderBody }));

@@ -9,7 +9,11 @@ Hut.prototype.roof = "straw";
 function Barn(wide) {
   this.wide = wide;
 }
-Barn.prototype = Object.lent(new Hut(), { told: function () { return "barn" + this.wide; } });
+Barn.prototype = Object.lent(new Hut(), {
+  told: function () {
+    return "barn" + this.wide;
+  },
+});
 console.log(new Barn(1).told(), new Barn(2).roof, Object.keys(Object).join());
 const key = ["le", "nt"].join("");
 Reflect.set(Object, key, function (to, given) {
@@ -20,12 +24,23 @@ Reflect.set(Object, key, function (to, given) {
 function Mill(wide) {
   this.wide = wide;
 }
-Mill.prototype = Object.lent(new Hut(), { told: function () { return "mill" + this.wide; } });
+Mill.prototype = Object.lent(new Hut(), {
+  told: function () {
+    return "mill" + this.wide;
+  },
+});
 console.log(typeof new Mill(1).told, new Mill(2).roof, seen[0] === Mill.prototype);
-Object.defineProperty(Object, "lent", { get() { return () => "got"; }, configurable: true });
+Object.defineProperty(Object, "lent", {
+  get() {
+    return () => "got";
+  },
+  configurable: true,
+});
 console.log(Object.lent(1, 2), Object.lent.call(null));
 delete Object.lent;
-Function.prototype.lent = function () { return "above"; };
+Function.prototype.lent = function () {
+  return "above";
+};
 console.log(Object.lent(1, 2), typeof Barn.lent);
 delete Function.prototype.lent;
 console.log(typeof Object.lent);
@@ -38,7 +53,11 @@ try {
 function Shed(wide) {
   this.wide = wide;
 }
-Shed.prototype = Object.lent(new Hut(), { told: function () { return "shed" + this.wide; } });
+Shed.prototype = Object.lent(new Hut(), {
+  told: function () {
+    return "shed" + this.wide;
+  },
+});
 console.log(new Shed(3).told());
 class Sub extends Object {
   static reach() {

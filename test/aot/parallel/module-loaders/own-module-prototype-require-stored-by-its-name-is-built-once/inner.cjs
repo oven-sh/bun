@@ -1,3 +1,5 @@
-exports.hidden = function () { return "hidden ran"; };
+exports.hidden = function () {
+  return "hidden ran";
+};
 const box = { load: require };
 console.log(box.load("asked"));

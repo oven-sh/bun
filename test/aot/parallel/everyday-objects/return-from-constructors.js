@@ -15,7 +15,9 @@ class Child extends Single {
   own = kept.size;
 }
 function run(key) {
-  const a = new Single(key), b = new Single(key), c = new Child(key);
+  const a = new Single(key),
+    b = new Single(key),
+    c = new Child(key);
   a.use();
   return [a === b, a === c, b.use(), c.own, c.use(), Object.keys(a).join("+"), c instanceof Child].join();
 }

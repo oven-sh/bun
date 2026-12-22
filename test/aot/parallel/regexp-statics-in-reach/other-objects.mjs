@@ -16,5 +16,20 @@ function work(list) {
   return t;
 }
 console.log(work(subjects));
-const names = unseen(["$1", "$2", "input", "$_", "lastMatch", "$&", "lastParen", "$+", "leftContext", "$`", "rightContext", "$'", "multiline"]);
-const o = unseen({ $1: "own", input: "own input", lastMatch: 3 }); console.log(o.$1, o.input, o.lastMatch, names.map(n => o[n]).join());
+const names = unseen([
+  "$1",
+  "$2",
+  "input",
+  "$_",
+  "lastMatch",
+  "$&",
+  "lastParen",
+  "$+",
+  "leftContext",
+  "$`",
+  "rightContext",
+  "$'",
+  "multiline",
+]);
+const o = unseen({ $1: "own", input: "own input", lastMatch: 3 });
+console.log(o.$1, o.input, o.lastMatch, names.map(n => o[n]).join());

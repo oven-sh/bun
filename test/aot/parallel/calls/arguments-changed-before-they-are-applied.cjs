@@ -1,6 +1,12 @@
 // What the fields hold where the arguments object was changed before it was passed on.
-function Stored() { arguments[0] = arguments[0] + "!"; this.initialize.apply(this, arguments); }
-Stored.prototype.initialize = function (value, count) { this.value = value; this.count = count; };
+function Stored() {
+  arguments[0] = arguments[0] + "!";
+  this.initialize.apply(this, arguments);
+}
+Stored.prototype.initialize = function (value, count) {
+  this.value = value;
+  this.count = count;
+};
 function sumOfStored(count) {
   const made = [];
   for (let i = 0; i < count; i++) made.push(new Stored(i, i));

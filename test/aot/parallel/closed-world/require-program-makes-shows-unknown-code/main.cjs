@@ -4,12 +4,18 @@ const { createRequire } = require("node:module");
 const inner = require("./inner.cjs");
 const made = createRequire(__filename);
 const nameOf = path => path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
-console.log("the program resolves:", nameOf(made.resolve("./inner.cjs")), typeof made.resolve.paths, made("node:path").basename("/a/b.txt"));
+console.log(
+  "the program resolves:",
+  nameOf(made.resolve("./inner.cjs")),
+  typeof made.resolve.paths,
+  made("node:path").basename("/a/b.txt"),
+);
 
 globalThis.report = (road, found) => console.log("the text, " + road + ":", found);
 globalThis.made = made;
 globalThis.pathOfInner = made.resolve("./inner.cjs");
-const text = Buffer.from(`
+const text = Buffer.from(
+  `
   const filesIn = cache => cache ? Object.keys(cache).filter(key => key.endsWith(".cjs")).length + " files of the program" : String(cache);
   const attempt = (road, look) => { try { report(road, look()); } catch (error) { report(road, "throws " + error.name); } };
   attempt("its cache", () => filesIn(made.cache));
@@ -18,7 +24,8 @@ const text = Buffer.from(`
   attempt("a file under a path that it computes", () => typeof made(pathOfInner.slice(0)).count);
   attempt("a file under a relative name that it computes", () => typeof made("./inn" + "er.cjs").count);
   attempt("a module of the library", () => made("node:" + "path").basename("/c/d.txt"));
-`).toString();
+`,
+).toString();
 new Function(text)();
 console.log("the program goes on:", inner.count(1), inner.count(2), inner.count(3));
 /* Output:

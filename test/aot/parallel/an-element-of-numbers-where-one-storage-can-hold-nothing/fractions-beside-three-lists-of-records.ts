@@ -12,4 +12,8 @@ note(fractions);
 note([{ value: 100 }]);
 note([{ other: 1 }]);
 note([{ third: "x" }]);
-try { (null as any).gone; } catch (error) { note("threw " + (error as any)?.constructor?.name); }
+try {
+  (null as any).gone;
+} catch (error) {
+  note("threw " + (error as any)?.constructor?.name);
+}

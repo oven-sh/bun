@@ -6,9 +6,57 @@ const keeping = new TextDecoder("utf-8", { ignoreBOM: true });
 const latin = new TextDecoder("latin1");
 const sixteen = new TextDecoder("utf-16le");
 const wide = "日本語";
-const texts: string[] = ["", "a", "\u007f", "\u0080", "ÿ", "café", wide, "😀", "\ud83d", "\ude00", "a\ud83db", "\ude00\ud83d", "\ud83d😀", "￿￾", "﻿", "﻿abc", "a﻿", "x".repeat(15), "x".repeat(16), "x".repeat(64), "x".repeat(127) + "é",
-  (wide + "x").repeat(31), (wide + "x").repeat(32), (wide + "x").repeat(33), "😀".repeat(64), "😀".repeat(65), "\ud83d".repeat(128), "\ud83d".repeat(129), "y".repeat(5000), "y".repeat(5000) + wide, "a" + "é".repeat(3000), (wide + "abc").slice(3), ("(" + wide + ")").slice(1, -1), "left " + "right".repeat(3) + wide];
-const invalid: number[][] = [[0x80], [0xc0, 0x80], [0xe0, 0x80, 0x80], [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80], [0xf0, 0x9f, 0x98], [0x61, 0xff, 0x62], [0xe6, 0x97], [0xef, 0xbb], [0xef, 0xbb, 0xbf], [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x41], [0xc3, 0x28], [0xf8, 0x88, 0x80, 0x80, 0x80]];
+const texts: string[] = [
+  "",
+  "a",
+  "\u007f",
+  "\u0080",
+  "ÿ",
+  "café",
+  wide,
+  "😀",
+  "\ud83d",
+  "\ude00",
+  "a\ud83db",
+  "\ude00\ud83d",
+  "\ud83d😀",
+  "￿￾",
+  "﻿",
+  "﻿abc",
+  "a﻿",
+  "x".repeat(15),
+  "x".repeat(16),
+  "x".repeat(64),
+  "x".repeat(127) + "é",
+  (wide + "x").repeat(31),
+  (wide + "x").repeat(32),
+  (wide + "x").repeat(33),
+  "😀".repeat(64),
+  "😀".repeat(65),
+  "\ud83d".repeat(128),
+  "\ud83d".repeat(129),
+  "y".repeat(5000),
+  "y".repeat(5000) + wide,
+  "a" + "é".repeat(3000),
+  (wide + "abc").slice(3),
+  ("(" + wide + ")").slice(1, -1),
+  "left " + "right".repeat(3) + wide,
+];
+const invalid: number[][] = [
+  [0x80],
+  [0xc0, 0x80],
+  [0xe0, 0x80, 0x80],
+  [0xed, 0xa0, 0x80],
+  [0xf4, 0x90, 0x80, 0x80],
+  [0xf0, 0x9f, 0x98],
+  [0x61, 0xff, 0x62],
+  [0xe6, 0x97],
+  [0xef, 0xbb],
+  [0xef, 0xbb, 0xbf],
+  [0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x41],
+  [0xc3, 0x28],
+  [0xf8, 0x88, 0x80, 0x80, 0x80],
+];
 let digest = 0;
 const add = (text: string) => {
   for (let i = 0; i < text.length; i++) digest = (Math.imul(digest, 31) + text.charCodeAt(i)) | 0;
@@ -47,16 +95,42 @@ function roundTrips(list: string[]): number {
 for (let turn = 0; turn < 3; turn++) console.log(roundTrips(texts), digest);
 for (const bytes of invalid) {
   const view = new Uint8Array(bytes);
-  console.log(tryDecode(decoder, view), tryDecode(fatal, view), tryDecode(keeping, view), tryDecode(latin, view), tryDecode(decoder, view, { stream: true }), tryDecode(decoder, encoder.encode("é")), tryDecode(decoder, view, { stream: true }), tryDecode(decoder, undefined), tryDecode(decoder, view, null));
+  console.log(
+    tryDecode(decoder, view),
+    tryDecode(fatal, view),
+    tryDecode(keeping, view),
+    tryDecode(latin, view),
+    tryDecode(decoder, view, { stream: true }),
+    tryDecode(decoder, encoder.encode("é")),
+    tryDecode(decoder, view, { stream: true }),
+    tryDecode(decoder, undefined),
+    tryDecode(decoder, view, null),
+  );
 }
-for (let i = 0; i < 3; i++) console.log(tryDecode(decoder, wide), tryDecode(decoder, null), tryDecode(decoder, undefined), tryDecode(decoder, 1), tryDecode(decoder, []), tryDecode(decoder, new Uint8Array(0)), encoder.encode(undefined as any).length, encoder.encode().length, encoder.encode(null as any).length, encoder.encode(12 as any).join(), encoder.encode({ toString: () => wide } as any).join());
+for (let i = 0; i < 3; i++)
+  console.log(
+    tryDecode(decoder, wide),
+    tryDecode(decoder, null),
+    tryDecode(decoder, undefined),
+    tryDecode(decoder, 1),
+    tryDecode(decoder, []),
+    tryDecode(decoder, new Uint8Array(0)),
+    encoder.encode(undefined as any).length,
+    encoder.encode().length,
+    encoder.encode(null as any).length,
+    encoder.encode(12 as any).join(),
+    encoder.encode({ toString: () => wide } as any).join(),
+  );
 // Bytes drawn from a seed: mostly leads and continuations, so that most sequences break off somewhere.
 let seed = 12345;
 const draw = (n: number): number => {
   seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
   return (seed >>> 8) % n;
 };
-const kinds = [0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf3, 0xf4, 0xf5, 0xff, 0xbb, 0x9f, 0x98, 0x80];
+const kinds = [
+  0x41, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0,
+  0xf1, 0xf3, 0xf4, 0xf5, 0xff, 0xbb, 0x9f, 0x98, 0x80,
+];
 for (let round = 0; round < 40; round++) {
   const list: Uint8Array[] = [];
   for (let i = 0; i < 60; i++) {
@@ -74,7 +148,8 @@ for (let round = 0; round < 40; round++) {
 }
 for (let length = 0; length < 300; length++) {
   let text = "";
-  for (let k = 0; k < length; k++) text += String.fromCharCode([0x41, 0xe9, 0x4e00, 0xd83d, 0xde00, 0x7ff, 0x800, 0xffff][draw(8)]);
+  for (let k = 0; k < length; k++)
+    text += String.fromCharCode([0x41, 0xe9, 0x4e00, 0xd83d, 0xde00, 0x7ff, 0x800, 0xffff][draw(8)]);
   for (const part of [text, text.slice(1), text + "\ud83d"]) {
     const bytes = encoder.encode(part);
     add(String(bytes.length));
@@ -87,16 +162,39 @@ const shared = new Uint8Array(new SharedArrayBuffer(4)).fill(0x62);
 const resizable = new Uint8Array(new ArrayBuffer(4, { maxByteLength: 8 })).fill(0x63);
 const detached = new Uint8Array(4);
 structuredClone(detached.buffer, { transfer: [detached.buffer] });
-class Encoder extends TextEncoder { encode(text?: string) { return super.encode(text + "!"); } }
-class Decoder extends TextDecoder { decode(bytes?: any, options?: any) { return super.decode(bytes, options) + "?"; } }
+class Encoder extends TextEncoder {
+  encode(text?: string) {
+    return super.encode(text + "!");
+  }
+}
+class Decoder extends TextDecoder {
+  decode(bytes?: any, options?: any) {
+    return super.decode(bytes, options) + "?";
+  }
+}
 const own: any = new TextDecoder();
 own.decode = () => "own";
 for (let i = 0; i < 3; i++) {
-  console.log(tryDecode(decoder, shared), tryDecode(decoder, resizable), tryDecode(decoder, detached), new Decoder().decode(new Encoder().encode("sub")), own.decode(shared), decoder.decode.call(keeping, encoder.encode("﻿a")).length);
+  console.log(
+    tryDecode(decoder, shared),
+    tryDecode(decoder, resizable),
+    tryDecode(decoder, detached),
+    new Decoder().decode(new Encoder().encode("sub")),
+    own.decode(shared),
+    decoder.decode.call(keeping, encoder.encode("﻿a")).length,
+  );
   (resizable.buffer as any).resize(2 + i);
 }
-try { (encoder.encode as any).call({}, "a"); } catch (error: any) { console.log(error.name); }
-try { (decoder.decode as any).call({}, shared); } catch (error: any) { console.log(error.name); }
+try {
+  (encoder.encode as any).call({}, "a");
+} catch (error: any) {
+  console.log(error.name);
+}
+try {
+  (decoder.decode as any).call({}, shared);
+} catch (error: any) {
+  console.log(error.name);
+}
 // Valid text of every width with a few bytes broken, at every distance from its ends.
 const pieces = ["x", "é", wide, "😀", "ab", "￿", "߿", "ࠀ", "\u{10ffff}"];
 for (let round = 0; round < 600; round++) {

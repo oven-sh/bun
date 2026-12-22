@@ -1,19 +1,78 @@
 // A value that no turn changes is tested and converted in front of the loop. Where it is not what the source says every turn does what is written: an object is converted anew in each turn, a BigInt and a symbol throw in the first turn and not where there is none.
 // Under: --aot-testing=ForceStraightCompilation: the closed ways give the same answers
-globalThis.report = value => { console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value)); };
-class Box { x; constructor(x) { this.x = x; } }
-class Other { y; x; constructor(x) { this.y = 0; this.x = x; } }
-function nameOf(thrown) { return thrown.name; }
-function tell(f) { try { report(f()); } catch (thrown) { report(nameOf(thrown)); } }
-function remainders(u, n) { let s = 0; for (let j = 0;j < n; j++) s = s + j % u; return s; }
-function products(k, n) { let s = 0; for (let j = 0;j < n; j++) s = s + j * k; return s; }
-function bits(k, n) { let s = 0; for (let j = 0;j < n; j++) s = s ^ j & k; return s; }
-function bound(limit) { let c = 0; for (let j = 0;j < limit; j++) { c++; if (c > 20) break; } return c; }
-function fields(o, n) { let s = 0; for (let j = 0;j < n; j++) s = s + o.x * j; return s; }
-function elements(a, u, n) { for (let i = 0;i < a.length; i++) { for (let j = 0;j < n; j++) a[i] = a[i] + j % u; } return a[a.length - 1]; }
-function joined(t, n) { let s = ""; for (let j = 0;j < n; j++) s = s + t; return s; }
+globalThis.report = value => {
+  console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value));
+};
+class Box {
+  x;
+  constructor(x) {
+    this.x = x;
+  }
+}
+class Other {
+  y;
+  x;
+  constructor(x) {
+    this.y = 0;
+    this.x = x;
+  }
+}
+function nameOf(thrown) {
+  return thrown.name;
+}
+function tell(f) {
+  try {
+    report(f());
+  } catch (thrown) {
+    report(nameOf(thrown));
+  }
+}
+function remainders(u, n) {
+  let s = 0;
+  for (let j = 0; j < n; j++) s = s + (j % u);
+  return s;
+}
+function products(k, n) {
+  let s = 0;
+  for (let j = 0; j < n; j++) s = s + j * k;
+  return s;
+}
+function bits(k, n) {
+  let s = 0;
+  for (let j = 0; j < n; j++) s = s ^ (j & k);
+  return s;
+}
+function bound(limit) {
+  let c = 0;
+  for (let j = 0; j < limit; j++) {
+    c++;
+    if (c > 20) break;
+  }
+  return c;
+}
+function fields(o, n) {
+  let s = 0;
+  for (let j = 0; j < n; j++) s = s + o.x * j;
+  return s;
+}
+function elements(a, u, n) {
+  for (let i = 0; i < a.length; i++) {
+    for (let j = 0; j < n; j++) a[i] = a[i] + (j % u);
+  }
+  return a[a.length - 1];
+}
+function joined(t, n) {
+  let s = "";
+  for (let j = 0; j < n; j++) s = s + t;
+  return s;
+}
 let calls = 0;
-const counted = { valueOf() { calls++; return 3; } };
+const counted = {
+  valueOf() {
+    calls++;
+    return 3;
+  },
+};
 tell(() => remainders(3, 10));
 tell(() => remainders(2.5, 10));
 tell(() => remainders(0, 3));

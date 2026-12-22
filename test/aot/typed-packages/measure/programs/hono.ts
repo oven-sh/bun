@@ -32,7 +32,11 @@ app.post("/api/items", async c => {
   const body = await c.req.json<Item>();
   return c.json({ id: items.length, name: body.name, cents: body.cents }, 201);
 });
-app.get("/page", c => c.html(`<!doctype html><title>${items.length} items</title><ul>${items.map(item => `<li>${item.name}</li>`).join("")}</ul>`));
+app.get("/page", c =>
+  c.html(
+    `<!doctype html><title>${items.length} items</title><ul>${items.map(item => `<li>${item.name}</li>`).join("")}</ul>`,
+  ),
+);
 app.notFound(c => c.text("nothing here", 404));
 
 const headers = { authorization: "Bearer zoe", accept: "application/json" };
@@ -42,7 +46,11 @@ const requests = (): Request[] => [
   new Request("http://localhost/api/items/7", { headers }),
   new Request("http://localhost/api/items/700", { headers }),
   new Request("http://localhost/api/shops/west/items/12/reviews/3", { headers }),
-  new Request("http://localhost/api/items", { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: '{"id":0,"name":"new","cents":5}' }),
+  new Request("http://localhost/api/items", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: '{"id":0,"name":"new","cents":5}',
+  }),
   new Request("http://localhost/page"),
   new Request("http://localhost/missing"),
 ];

@@ -4,7 +4,11 @@ function report(name, ...values) {
   lines.push(name + ": " + values.map(String).join(" "));
 }
 
-const written = new Map([["a", 1], ["bb", 2], ["ccc", 3]]);
+const written = new Map([
+  ["a", 1],
+  ["bb", 2],
+  ["ccc", 3],
+]);
 function lengthsAndValues(turns) {
   let total = 0;
   for (let turn = 0; turn < turns; turn++) {
@@ -16,7 +20,13 @@ function lengthsAndValues(turns) {
 }
 report("written", lengthsAndValues(40));
 
-const mixed = new Map([["a", 1], [2, "two"], [null, undefined], [true, 1.5], [-0, -0]]);
+const mixed = new Map([
+  ["a", 1],
+  [2, "two"],
+  [null, undefined],
+  [true, 1.5],
+  [-0, -0],
+]);
 function kinds() {
   let text = "";
   for (const key of mixed.keys()) text += typeof key + (Object.is(key, 0) ? "0" : "") + ",";
@@ -28,7 +38,8 @@ report("kinds", kinds());
 function growing(size, at, added) {
   const map = new Map();
   for (let i = 0; i < size; i++) map.set("k" + i, i);
-  let steps = 0, total = 0;
+  let steps = 0,
+    total = 0;
   for (const [key, value] of map) {
     if (steps === at) for (let i = 0; i < added; i++) map.set("new" + i, 1000 + i);
     total += key.length + value;
@@ -36,12 +47,14 @@ function growing(size, at, added) {
   }
   return steps + "/" + total;
 }
-for (const size of [1, 3, 4, 5, 8, 9, 40, 300]) for (const added of [1, 4, 30, 400]) report("growing " + size + " " + added, growing(size, size >> 1, added));
+for (const size of [1, 3, 4, 5, 8, 9, 40, 300])
+  for (const added of [1, 4, 30, 400]) report("growing " + size + " " + added, growing(size, size >> 1, added));
 
 function widened(size, at) {
   const map = new Map();
   for (let i = 0; i < size; i++) map.set("k" + i, "v" + i);
-  let text = "", steps = 0;
+  let text = "",
+    steps = 0;
   for (const key of map.keys()) {
     if (steps++ === at) {
       map.set(0.5, "half");
@@ -57,7 +70,8 @@ for (const size of [2, 4, 7, 12]) report("widened " + size, widened(size, 0), wi
 function emptied(size, at, again) {
   const set = new Set();
   for (let i = 0; i < size; i++) set.add(i % 2 ? "t" + i : i);
-  let steps = 0, text = "";
+  let steps = 0,
+    text = "";
   for (const member of set) {
     text += member + ";";
     if (steps++ === at) {
@@ -68,12 +82,14 @@ function emptied(size, at, again) {
   }
   return text + set.size;
 }
-for (const size of [1, 4, 9, 33]) report("emptied " + size, emptied(size, 0, 0), emptied(size, size >> 1, 3), emptied(size, size - 1, 20));
+for (const size of [1, 4, 9, 33])
+  report("emptied " + size, emptied(size, 0, 0), emptied(size, size >> 1, 3), emptied(size, size - 1, 20));
 
 function deleted(size, keep) {
   const map = new Map();
   for (let i = 0; i < size; i++) map.set(i, i * 2);
-  let total = 0, steps = 0;
+  let total = 0,
+    steps = 0;
   for (const key of map.keys()) {
     for (let i = key + 1; i < size; i++) if (i % keep) map.delete(i);
     total += key;
@@ -95,14 +111,30 @@ function bothAtOnce(map, set) {
   }
   return text + map.size + set.size;
 }
-report("both", bothAtOnce(new Map([["x", 1], ["y", 2], [2, 3]]), new Set([1, 2, "x"])), bothAtOnce(new Map(), new Set([1])), bothAtOnce(new Map([["x", 1]]), new Set()));
+report(
+  "both",
+  bothAtOnce(
+    new Map([
+      ["x", 1],
+      ["y", 2],
+      [2, 3],
+    ]),
+    new Set([1, 2, "x"]),
+  ),
+  bothAtOnce(new Map(), new Set([1])),
+  bothAtOnce(new Map([["x", 1]]), new Set()),
+);
 
 function replaced(turns) {
-  let map = new Map([["a", 1]]), total = 0;
+  let map = new Map([["a", 1]]),
+    total = 0;
   for (let turn = 0; turn < turns; turn++) {
     for (const [key, value] of map) {
       total += value;
-      map = new Map([["a", value + 1], [turn, 2]]);
+      map = new Map([
+        ["a", value + 1],
+        [turn, 2],
+      ]);
       if (key === turn) break;
     }
   }
@@ -131,7 +163,8 @@ report("left", leftEarly(written), leftEarly(mixed));
 const keys = [{}, [], () => 1, Symbol("s"), new Date(0)];
 const weak = new WeakMap();
 function weakValues(turns) {
-  let total = 0, same = 0;
+  let total = 0,
+    same = 0;
   for (let turn = 0; turn < turns; turn++) {
     const key = keys[turn % keys.length];
     if (weak.set(key, turn % 3 ? turn : { turn }) === weak) same++;
@@ -151,8 +184,15 @@ for (const key of [1, "text", null, undefined, Symbol.for("registered")]) {
   }
 }
 
-const state = Symbol("state"), other = Symbol();
-const record = { [state]: 1, a: 2, get [other]() { return this[state] + 1; } };
+const state = Symbol("state"),
+  other = Symbol();
+const record = {
+  [state]: 1,
+  a: 2,
+  get [other]() {
+    return this[state] + 1;
+  },
+};
 function readState(turns) {
   let total = 0;
   for (let turn = 0; turn < turns; turn++) {

@@ -1,2 +1,4 @@
 import "./api.mjs";
-export function area() { return "real"; }
+export function area() {
+  return "real";
+}

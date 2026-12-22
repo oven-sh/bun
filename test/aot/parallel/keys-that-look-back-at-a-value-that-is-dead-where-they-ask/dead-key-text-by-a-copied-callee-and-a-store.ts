@@ -1,9 +1,14 @@
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
 }
-function labelOf(item: Item): any { return typeof item.weight === "number" ? "left" : "right"; }
+function labelOf(item: Item): any {
+  return typeof item.weight === "number" ? "left" : "right";
+}
 function drive(list: Item[], table: Record<string, number>, at: number): number {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -24,5 +29,9 @@ function drive(list: Item[], table: Record<string, number>, at: number): number 
 }
 const items: Item[] = [new Item(false, 2), JSON.parse('{"skip":false,"weight":"3"}'), new Item(false, 5)];
 const table: Record<string, number> = { left: 0, right: 0 };
-for (let round = 0; round < 300; round++) { drive(items, table, 0); drive(items, table, 1); drive(items, table, 2); }
+for (let round = 0; round < 300; round++) {
+  drive(items, table, 0);
+  drive(items, table, 1);
+  drive(items, table, 2);
+}
 console.log(table.left + " " + table.right);

@@ -1,6 +1,14 @@
-let calls = 0, reads = 0;
-function tick() { calls++; }
-const descriptor = { get() { reads++; return 1; } };
+let calls = 0,
+  reads = 0;
+function tick() {
+  calls++;
+}
+const descriptor = {
+  get() {
+    reads++;
+    return 1;
+  },
+};
 const above = Object.create(Array.prototype, { 1: descriptor });
 function run() {
   const list = [1, 2];

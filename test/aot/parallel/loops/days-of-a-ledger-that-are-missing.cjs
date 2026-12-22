@@ -28,7 +28,10 @@ const told = run => {
   }
 };
 for (let round = 0; round < 200; round++) new Ledger(9).due(round % 3);
-console.log(told(() => new Doubled(9).due(1)), told(() => new Ledger(0).due(1)));
+console.log(
+  told(() => new Doubled(9).due(1)),
+  told(() => new Ledger(0).due(1)),
+);
 const changes = {
   hole: ledger => delete ledger[4],
   text: ledger => (ledger[4] = "four"),
@@ -42,7 +45,11 @@ const changes = {
 };
 for (const [name, change] of Object.entries(changes)) {
   const ledger = new Ledger(9);
-  console.log(name, told(() => (change(ledger), ledger.due(1))), told(() => ledger.due(2)));
+  console.log(
+    name,
+    told(() => (change(ledger), ledger.due(1))),
+    told(() => ledger.due(2)),
+  );
 }
 const leaving = new Ledger(9);
 leaving[3] = [1, { valueOf: () => ((leaving[5] = [0, 100, 0]), 3) }, 2];

@@ -6,6 +6,12 @@ test("the jar has run once behind two imports that fail", async () => {
     throw new Error("no jar");
   });
   const said = [];
-  for (let turn = 0; turn < 2; turn++) said.push(await import("./shelf.mjs").then(found => found.all, error => "threw " + error.message));
+  for (let turn = 0; turn < 2; turn++)
+    said.push(
+      await import("./shelf.mjs").then(
+        found => found.all,
+        error => "threw " + error.message,
+      ),
+    );
   console.log("SAID", said.join(" | "), "|", globalThis.jars);
 });

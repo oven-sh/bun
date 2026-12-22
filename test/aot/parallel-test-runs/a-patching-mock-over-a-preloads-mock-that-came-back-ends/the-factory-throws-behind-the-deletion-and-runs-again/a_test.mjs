@@ -8,7 +8,11 @@ test("t", async () => {
     return { word: "own" };
   });
   for (let round = 0; round < 2; round++) {
-    try { said.push(require("./g.cjs").word); } catch (error) { said.push("threw:" + error.message); }
+    try {
+      said.push(require("./g.cjs").word);
+    } catch (error) {
+      said.push("threw:" + error.message);
+    }
   }
   vi.doUnmock("./g.cjs");
   const h = await import("./h.mjs");

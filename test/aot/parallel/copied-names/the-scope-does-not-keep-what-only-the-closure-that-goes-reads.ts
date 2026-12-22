@@ -3,7 +3,9 @@
 import "../../fixtures/jsc-shell-functions.ts";
 declare function gc(): void;
 
-interface Body { bytes: number[] }
+interface Body {
+  bytes: number[];
+}
 
 let watched: WeakRef<Body>[] = [];
 let total = 0;
@@ -80,7 +82,12 @@ async function judge(name: string, scenario: (i: number) => unknown) {
   gc();
   let alive = 0;
   for (const each of watched) if (each.deref() !== undefined) alive++;
-  const verdict = alive * 4 <= watched.length ? "collected" : alive * 4 >= watched.length * 3 ? "kept" : alive + " of " + watched.length;
+  const verdict =
+    alive * 4 <= watched.length
+      ? "collected"
+      : alive * 4 >= watched.length * 3
+        ? "kept"
+        : alive + " of " + watched.length;
   release();
   let sum = 0;
   for (const each of kept) {

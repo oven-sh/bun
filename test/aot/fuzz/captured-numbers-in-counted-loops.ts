@@ -16,14 +16,14 @@ const locals = ["a", "b", "c", "d", "e", "f"];
 const small = [-1, 0, 1, 2, 3, 5, 7, 9];
 const few = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 100, -1, -2, -7];
 const edges = [
-  255, 256, 32767, 32768, -32768, 65535, 65536, -65536, 2147483647, 2147483646, -2147483648, -2147483647, 1073741824, -1073741824,
-  4294967295, 4294967296, 0.5, -0.5,
+  255, 256, 32767, 32768, -32768, 65535, 65536, -65536, 2147483647, 2147483646, -2147483648, -2147483647, 1073741824,
+  -1073741824, 4294967295, 4294967296, 0.5, -0.5,
 ];
 
 // The edges of 32-bit integers and of exact whole numbers come up most often.
 const belowAnEdge = [
-  2147483600, 2147483639, 2147483647, 2147483600, 2147483639, 9007199254740983, 9007199254740991, 9007199254740983, 9007199254740991,
-  -2147483640, -2147483648, 4294967287, 65530, 32760, 250,
+  2147483600, 2147483639, 2147483647, 2147483600, 2147483639, 9007199254740983, 9007199254740991, 9007199254740983,
+  9007199254740991, -2147483640, -2147483648, 4294967287, 65530, 32760, 250,
 ];
 
 type Closure = { name: string; text: string; takes: number; returns: boolean };
@@ -67,7 +67,20 @@ export function generate(random: Random, typed: boolean): string {
       ]);
 
     /** The variable goes up or down by a written number. */
-    const step = (v: string) => random.pick([`${v} += 1`, `${v} += 1`, `${v}++`, `++${v}`, `${v} = 1 + ${v}`, `${v} = ${v} + 1`, `${v} += 3`, `${v} += 7`, `${v} -= 1`, `${v}--`, `${v} += 2`]);
+    const step = (v: string) =>
+      random.pick([
+        `${v} += 1`,
+        `${v} += 1`,
+        `${v}++`,
+        `++${v}`,
+        `${v} = 1 + ${v}`,
+        `${v} = ${v} + 1`,
+        `${v} += 3`,
+        `${v} += 7`,
+        `${v} -= 1`,
+        `${v}--`,
+        `${v} += 2`,
+      ]);
 
     const closures: Closure[] = [];
     const writers: Closure[] = [];
@@ -77,14 +90,44 @@ export function generate(random: Random, typed: boolean): string {
       const v = caught();
       const w = other(v);
       // The first closure always writes, so no function has readers alone.
-      const kind = n === 0 ? random.pick([0, 1, 7]) : random.weighted([[3, 0], [2, 1], [1, 2], [1, 3], [1, 4], [1, 5], [2, 6], [3, 7]]);
+      const kind =
+        n === 0
+          ? random.pick([0, 1, 7])
+          : random.weighted([
+              [3, 0],
+              [2, 1],
+              [1, 2],
+              [1, 3],
+              [1, 4],
+              [1, 5],
+              [2, 6],
+              [3, 7],
+            ]);
       if (kind === 0)
-        writers.push(add({ name: `w${n}`, takes: 1, returns: false, text: `const w${n} = (v${number})${as("void")} => { ${v} = ${sum(v, "v")}; };` }));
+        writers.push(
+          add({
+            name: `w${n}`,
+            takes: 1,
+            returns: false,
+            text: `const w${n} = (v${number})${as("void")} => { ${v} = ${sum(v, "v")}; };`,
+          }),
+        );
       else if (kind === 1)
-        add({ name: `w${n}`, takes: 0, returns: true, text: `const w${n} = ()${number} => { ${v} = ${sum(v, w)}; return ${random.pick([v, w])}; };` });
-      else if (kind === 2) add({ name: `r${n}`, takes: 0, returns: true, text: `const r${n} = ()${number} => ${sum(v, w)};` });
+        add({
+          name: `w${n}`,
+          takes: 0,
+          returns: true,
+          text: `const w${n} = ()${number} => { ${v} = ${sum(v, w)}; return ${random.pick([v, w])}; };`,
+        });
+      else if (kind === 2)
+        add({ name: `r${n}`, takes: 0, returns: true, text: `const r${n} = ()${number} => ${sum(v, w)};` });
       else if (kind === 3)
-        add({ name: `s${n}`, takes: 0, returns: false, text: `const s${n} = ()${as("void")} => { const t = ${v}; ${v} = ${w}; ${w} = t; };` });
+        add({
+          name: `s${n}`,
+          takes: 0,
+          returns: false,
+          text: `const s${n} = ()${as("void")} => { const t = ${v}; ${v} = ${w}; ${w} = t; };`,
+        });
       else if (kind === 4)
         add({
           name: `g${n}`,
@@ -92,7 +135,13 @@ export function generate(random: Random, typed: boolean): string {
           returns: true,
           text: `const m${n} = (step${number}) => ()${number} => (${v} = ${sum(v, "step")});\n  const g${n} = m${n}(${random.pick(small)});`,
         });
-      else if (kind === 7) add({ name: `bump${n}`, takes: 0, returns: false, text: `const bump${n} = ()${as("void")} => { ${step(v)}; };` });
+      else if (kind === 7)
+        add({
+          name: `bump${n}`,
+          takes: 0,
+          returns: false,
+          text: `const bump${n} = ()${as("void")} => { ${step(v)}; };`,
+        });
       else if (kind === 5)
         add({
           name: `h${n}`,
@@ -127,7 +176,8 @@ export function generate(random: Random, typed: boolean): string {
     const later = random.chance(0.4);
     const escapes = writers.length > 0 && random.chance(0.3);
     const handsBack = random.chance(0.25);
-    const bounded = (counters: string[]) => random.pick([`(${variable()} & 7)`, `(${variable()} & 3) + 1`, ...counters.map(each => `${each} + 2`), "4"]);
+    const bounded = (counters: string[]) =>
+      random.pick([`(${variable()} & 7)`, `(${variable()} & 3) + 1`, ...counters.map(each => `${each} + 2`), "4"]);
 
     /** A call of one of the closures, as a statement. */
     const callOf = (closure: Closure, counters: string[]): string => {
@@ -196,14 +246,20 @@ export function generate(random: Random, typed: boolean): string {
       const choices = declared(counters);
       const counter = counters[counters.length - 1];
       choices.push(`{ const skip = ()${as("void")} => { ${counter}++; }; if ((${variable()} & 3) === 0) skip(); }`);
-      choices.push(`${variable()} = [${operand(counters)}, ${operand(counters)}, ${operand(counters)}].reduce((sum, each) => (sum + each + ${caught()}) | 0, 0);`);
+      choices.push(
+        `${variable()} = [${operand(counters)}, ${operand(counters)}, ${operand(counters)}].reduce((sum, each) => (sum + each + ${caught()}) | 0, 0);`,
+      );
       return choices;
     };
 
     /** What needs a counter is drawn inside a loop only. */
     const statements = (counters: string[], length: number) =>
       Array.from({ length }, () =>
-        random.weighted([[4, call], [3, plain], [counters.length ? 2 : 0, (given: string[]) => random.pick(special(given))]] as const)(counters),
+        random.weighted([
+          [4, call],
+          [3, plain],
+          [counters.length ? 2 : 0, (given: string[]) => random.pick(special(given))],
+        ] as const)(counters),
       );
 
     const turns = () => random.pick(["2", "3", "4", "5", "7", "9", "(x & 7)", "(y & 3) + 1"]);
@@ -219,12 +275,18 @@ export function generate(random: Random, typed: boolean): string {
     const inner = nested
       ? [
           `for (let i1 = 0; i1 < ${turns()}; i1++) {`,
-          ...random.shuffled([...inside.map(make => make(["i0", "i1"])), ...statements(["i0", "i1"], random.between(1, 2))]).map(line => "  " + line),
+          ...random
+            .shuffled([...inside.map(make => make(["i0", "i1"])), ...statements(["i0", "i1"], random.between(1, 2))])
+            .map(line => "  " + line),
           "}",
         ]
       : [];
     const body = random
-      .shuffled([...owed.filter(make => !inside.includes(make)).map(make => make(["i0"])), ...statements(["i0"], random.between(1, 3)), inner.join("\n    ")])
+      .shuffled([
+        ...owed.filter(make => !inside.includes(make)).map(make => make(["i0"])),
+        ...statements(["i0"], random.between(1, 3)),
+        inner.join("\n    "),
+      ])
       .filter(line => line !== "");
     const start = () => random.pick(random.chance(0.5) ? belowAnEdge : small);
     const all = random.weighted([
@@ -246,14 +308,22 @@ export function generate(random: Random, typed: boolean): string {
       ...ticks.flatMap(tick => tick.text),
       ...(list ? [`const ways = [${writers[0].name}, ${writers[1].name}];`] : []),
       ...(optional
-        ? [`let maybe${as("(() => void) | null")} = null;`, `if (${random.pick(["x > y", "z & 1", "y", "x === z"])}) maybe = () => { ${peek} = ${sum(peek, other(peek))}; };`]
+        ? [
+            `let maybe${as("(() => void) | null")} = null;`,
+            `if (${random.pick(["x > y", "z & 1", "y", "x === z"])}) maybe = () => { ${peek} = ${sum(peek, other(peek))}; };`,
+          ]
         : []),
       ...(later ? [`const later${as("(() => number)[]")} = [];`] : []),
       ...(escapes ? [`escaped = ${writers[0].name};`] : []),
       `for (let i0 = 0; i0 < ${(steady.length ? random.chance(0.3) : nested || random.chance(0.4)) ? turns() : manyTurns()}; i0++) {`,
       ...body.map(line => "  " + line),
       "}",
-      ...(later ? [`for (const each of later) ${variable()} = ${sum(variable(), "each()")};`, ...(random.chance(0.5) ? [`for (const each of later) ${variable()} ^= each();`] : [])] : []),
+      ...(later
+        ? [
+            `for (const each of later) ${variable()} = ${sum(variable(), "each()")};`,
+            ...(random.chance(0.5) ? [`for (const each of later) ${variable()} ^= each();`] : []),
+          ]
+        : []),
       ...statements([], random.between(0, 2)),
       handsBack
         ? `return { sum: ${all}, poke: (v${number})${as("void")} => { ${peek} = ${sum(peek, "v")}; }, peek: ()${number} => ${sum(peek, other(peek))} };`

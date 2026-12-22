@@ -3,18 +3,23 @@ export type Currency = "EUR" | "USD" | "JPY";
 export type AccountKind = "asset" | "liability" | "income" | "expense" | "equity";
 export interface Leg {
   readonly account: string;
-  readonly amount: Money
+  readonly amount: Money;
 }
 export class Money {
   static readonly #digits: Readonly<Record<Currency, number>> = {
-    EUR: 2, USD: 2, JPY: 0
-};
-  private constructor(readonly units: bigint, readonly currency: Currency) {
-  }
+    EUR: 2,
+    USD: 2,
+    JPY: 0,
+  };
+  private constructor(
+    readonly units: bigint,
+    readonly currency: Currency,
+  ) {}
   static of(text: string | number, currency: Currency): Money {
     const m = /^(-?)(\d+)(?:\.(\d+))?$/.exec(String(text));
     if (!m) throw new SyntaxError("bad amount " + text);
-    const d = Money.#digits[currency], fraction = (m[3] ?? "").padEnd(d, "0");
+    const d = Money.#digits[currency],
+      fraction = (m[3] ?? "").padEnd(d, "0");
     if (fraction.length > d) throw new RangeError(`${text} has too many digits for ${currency}`);
     const units = BigInt(m[2] + fraction);
     return new Money(m[1] ? -units : units, currency);
@@ -48,7 +53,7 @@ export class Money {
       const share = (this.units * BigInt(p)) / BigInt(total);
       left -= share;
       return share;
-  });
+    });
     for (let i = 0; left !== 0n; i = (i + 1) % out.length) {
       out[i] += left > 0n ? 1n : -1n;
       left -= left > 0n ? 1n : -1n;
@@ -85,8 +90,10 @@ export class Money {
   }
 }
 export class LedgerError extends Error {
-  constructor(readonly code: "unbalanced" | "unknown" | "overdrawn" | "closed" | "hold" | "nothing",
-    message: string) {
+  constructor(
+    readonly code: "unbalanced" | "unknown" | "overdrawn" | "closed" | "hold" | "nothing",
+    message: string,
+  ) {
     super(message);
     this.name = "LedgerError";
   }
@@ -96,7 +103,11 @@ export abstract class Account {
   #closed = false;
   readonly holds = new Map<string, Money>();
   entries = 0;
-  constructor(readonly name: string, readonly kind: AccountKind, readonly currency: Currency) {
+  constructor(
+    readonly name: string,
+    readonly kind: AccountKind,
+    readonly currency: Currency,
+  ) {
     this.#balance = Money.zero(currency);
   }
   get balance() {
@@ -114,15 +125,14 @@ export abstract class Account {
     return this.#closed;
   }
   close() {
-    if (!this.#balance.isZero) throw new LedgerError("closed",
-      `${this.name} still has ${this.#balance}`);
+    if (!this.#balance.isZero) throw new LedgerError("closed", `${this.name} still has ${this.#balance}`);
     this.#closed = true;
   }
   abstract mayApply(amount: Money): boolean;
   apply(amount: Money, force = false) {
     if (this.#closed) throw new LedgerError("closed", this.name + " is closed");
-    if (!force && !this.mayApply(amount)) throw new LedgerError("overdrawn",
-      `${this.name} has ${this.available}, needs ${amount.negate()}`);
+    if (!force && !this.mayApply(amount))
+      throw new LedgerError("overdrawn", `${this.name} has ${this.available}, needs ${amount.negate()}`);
     this.#balance = this.#balance.plus(amount);
     this.entries++;
   }
@@ -132,12 +142,15 @@ export abstract class Account {
 }
 export class Plain extends Account {
   mayApply(amount: Money) {
-    return this.kind !== "asset" || !amount.isNegative ||
-      !this.available.plus(amount).isNegative;
+    return this.kind !== "asset" || !amount.isNegative || !this.available.plus(amount).isNegative;
   }
 }
 export class Credit extends Account {
-  constructor(name: string, currency: Currency, readonly limit: Money) {
+  constructor(
+    name: string,
+    currency: Currency,
+    readonly limit: Money,
+  ) {
     super(name, "asset", currency);
   }
   mayApply(amount: Money) {
@@ -146,7 +159,11 @@ export class Credit extends Account {
 }
 export class Savings extends Plain {
   accrued = 0;
-  constructor(name: string, currency: Currency, readonly rate: bigint) {
+  constructor(
+    name: string,
+    currency: Currency,
+    readonly rate: bigint,
+  ) {
     super(name, "asset", currency);
   }
   interest(): Money {
@@ -154,50 +171,55 @@ export class Savings extends Plain {
     return this.balance.times(this.rate, 10000n);
   }
 }
-export type Event = {
-  type: "open";
-  id: number;
-  at: number;
-  name: string;
-  kind: AccountKind | "credit" | "savings";
-  currency: Currency;
-  extra?: string
-} | {
-  type: "post";
-  id: number;
-  at: number;
-  memo: string;
-  legs: {
-    account: string;
-    amount: string
-}[];
-  reverses?: number
-} | {
-  type: "hold";
-  id: number;
-  at: number;
-  key: string;
-  account: string;
-  amount: string
-} | {
-  type: "release";
-  id: number;
-  at: number;
-  key: string;
-  account: string
-} | {
-  type: "close";
-  id: number;
-  at: number;
-  name: string
-};
+export type Event =
+  | {
+      type: "open";
+      id: number;
+      at: number;
+      name: string;
+      kind: AccountKind | "credit" | "savings";
+      currency: Currency;
+      extra?: string;
+    }
+  | {
+      type: "post";
+      id: number;
+      at: number;
+      memo: string;
+      legs: {
+        account: string;
+        amount: string;
+      }[];
+      reverses?: number;
+    }
+  | {
+      type: "hold";
+      id: number;
+      at: number;
+      key: string;
+      account: string;
+      amount: string;
+    }
+  | {
+      type: "release";
+      id: number;
+      at: number;
+      key: string;
+      account: string;
+    }
+  | {
+      type: "close";
+      id: number;
+      at: number;
+      name: string;
+    };
 export interface Entry {
   readonly id: number;
   readonly at: number;
   readonly memo: string;
   readonly legs: readonly Leg[];
   readonly reverses?: number;
-  reversedBy?: number
+  reversedBy?: number;
 }
 export class Ledger {
   readonly accounts = new Map<string, Account>();
@@ -208,8 +230,7 @@ export class Ledger {
   #next = 1;
   clock = 0;
   replaying = false;
-  constructor(readonly name: string) {
-  }
+  constructor(readonly name: string) {}
   #id() {
     return this.#next++;
   }
@@ -218,12 +239,14 @@ export class Ledger {
     if (!a) throw new LedgerError("unknown", "no account " + name);
     return a;
   }
-  open(name: string, kind: AccountKind | "credit" | "savings", currency: Currency,
-    extra = "0"): Account {
+  open(name: string, kind: AccountKind | "credit" | "savings", currency: Currency, extra = "0"): Account {
     if (this.accounts.has(name)) throw new LedgerError("unknown", name + " exists");
-    const a = kind === "credit" ? new Credit(name, currency, Money.of(extra,
-      currency)) : kind === "savings" ? new Savings(name, currency,
-      BigInt(extra)) : new Plain(name, kind, currency);
+    const a =
+      kind === "credit"
+        ? new Credit(name, currency, Money.of(extra, currency))
+        : kind === "savings"
+          ? new Savings(name, currency, BigInt(extra))
+          : new Plain(name, kind, currency);
     this.accounts.set(name, a);
     this.#record({ type: "open", id: this.#id(), at: this.clock, name, kind, currency, extra });
     return a;
@@ -232,26 +255,28 @@ export class Ledger {
     if (!this.replaying) this.events.push(e);
   }
   post(memo: string, ...legs: [account: string, amount: string | Money][]): Entry {
-    return this.#post(memo, legs.map(([name, m]) => {
-      const a = this.account(name);
-      return {
-        account: name, amount: typeof m === "string" ? Money.of(m, a.currency) : m
-    };
-  }));
+    return this.#post(
+      memo,
+      legs.map(([name, m]) => {
+        const a = this.account(name);
+        return {
+          account: name,
+          amount: typeof m === "string" ? Money.of(m, a.currency) : m,
+        };
+      }),
+    );
   }
   #post(memo: string, legs: Leg[], reverses?: number): Entry {
     const sums = new Map<Currency, bigint>();
-    for (const l of legs) sums.set(l.amount.currency,
-      (sums.get(l.amount.currency) ?? 0n) + l.amount.units);
-    for (const [c, n] of sums) if (n !== 0n) throw new LedgerError("unbalanced",
-      `${memo}: ${c} is off by ${n}`);
+    for (const l of legs) sums.set(l.amount.currency, (sums.get(l.amount.currency) ?? 0n) + l.amount.units);
+    for (const [c, n] of sums) if (n !== 0n) throw new LedgerError("unbalanced", `${memo}: ${c} is off by ${n}`);
     const done: Leg[] = [];
     try {
       for (const l of legs) {
         this.account(l.account).apply(l.amount, reverses !== undefined);
         done.push(l);
       }
-  } catch (e) {
+    } catch (e) {
       for (const l of done.reverse()) {
         const a = this.account(l.account);
         a.apply(l.amount.negate(), true);
@@ -260,11 +285,21 @@ export class Ledger {
       throw e;
     }
     const entry: Entry = {
-      id: this.#id(), at: this.clock, memo, legs, reverses
-  };
+      id: this.#id(),
+      at: this.clock,
+      memo,
+      legs,
+      reverses,
+    };
     this.entries.push(entry);
-    this.#record({ type: "post", id: entry.id, at: entry.at, memo,
-      legs: legs.map(l => ({ account: l.account, amount: String(l.amount) })), reverses });
+    this.#record({
+      type: "post",
+      id: entry.id,
+      at: entry.at,
+      memo,
+      legs: legs.map(l => ({ account: l.account, amount: String(l.amount) })),
+      reverses,
+    });
     if (reverses === undefined) {
       this.#undo.push(entry.id);
       this.#redo.length = 0;
@@ -273,8 +308,11 @@ export class Ledger {
   }
   #reverse(id: number, memo: string): Entry {
     const e = this.entries.find(x => x.id === id)!;
-    const back = this.#post(memo, e.legs.map(l => ({ account: l.account,
-      amount: l.amount.negate() })), id);
+    const back = this.#post(
+      memo,
+      e.legs.map(l => ({ account: l.account, amount: l.amount.negate() })),
+      id,
+    );
     e.reversedBy = back.id;
     return back;
   }
@@ -293,15 +331,15 @@ export class Ledger {
     return again;
   }
   hold(key: string, name: string, amount: string) {
-    const a = this.account(name), m = Money.of(amount, a.currency);
-    if (a.available.compare(m) < 0) throw new LedgerError("hold",
-      `cannot hold ${m} of ${a.available}`);
+    const a = this.account(name),
+      m = Money.of(amount, a.currency);
+    if (a.available.compare(m) < 0) throw new LedgerError("hold", `cannot hold ${m} of ${a.available}`);
     a.holds.set(key, m);
-    this.#record({ type: "hold", id: this.#id(), at: this.clock, key, account: name,
-      amount: String(m) });
+    this.#record({ type: "hold", id: this.#id(), at: this.clock, key, account: name, amount: String(m) });
   }
   release(key: string, name: string, pay?: string) {
-    const a = this.account(name), m = a.holds.get(key);
+    const a = this.account(name),
+      m = a.holds.get(key);
     if (!m) throw new LedgerError("hold", "no hold " + key);
     a.holds.delete(key);
     this.#record({ type: "release", id: this.#id(), at: this.clock, key, account: name });
@@ -312,10 +350,11 @@ export class Ledger {
     this.#record({ type: "close", id: this.#id(), at: this.clock, name });
   }
   accrue(from: string) {
-    for (const a of this.accounts.values()) if (a instanceof Savings && !a.balance.isZero) {
-      const i = a.interest();
-      if (!i.isZero) this.post("interest", [from, i.negate()], [a.name, i]);
-    }
+    for (const a of this.accounts.values())
+      if (a instanceof Savings && !a.balance.isZero) {
+        const i = a.interest();
+        if (!i.isZero) this.post("interest", [from, i.negate()], [a.name, i]);
+      }
   }
   static replay(name: string, events: readonly Event[]): Ledger {
     const l = new Ledger(name);
@@ -323,11 +362,15 @@ export class Ledger {
     for (const e of events) {
       l.clock = e.at;
       switch (e.type) {
-        case "open": l.open(e.name, e.kind, e.currency, e.extra);
-        break;
+        case "open":
+          l.open(e.name, e.kind, e.currency, e.extra);
+          break;
         case "post": {
-          const entry = l.#post(e.memo, e.legs.map(x => ({ account: x.account,
-            amount: Money.parse(x.amount) })), e.reverses);
+          const entry = l.#post(
+            e.memo,
+            e.legs.map(x => ({ account: x.account, amount: Money.parse(x.amount) })),
+            e.reverses,
+          );
           if (e.reverses !== undefined) l.entries.find(x => x.id === e.reverses)!.reversedBy = entry.id;
           break;
         }
@@ -337,12 +380,14 @@ export class Ledger {
           l.#id();
           break;
         }
-        case "release": l.account(e.account).holds.delete(e.key);
-        l.#id();
-        break;
-        case "close": l.account(e.name).close();
-        l.#id();
-        break;
+        case "release":
+          l.account(e.account).holds.delete(e.key);
+          l.#id();
+          break;
+        case "close":
+          l.account(e.name).close();
+          l.#id();
+          break;
         default: {
           const never: never = e;
           throw new TypeError(String(never));
@@ -355,18 +400,16 @@ export class Ledger {
   report(from = 0, to = Infinity): Record<string, string> {
     const sums = new Map<string, Money>();
     for (const e of this.entries) {
-      if (e.at < from || e.at >= to || e.reversedBy !== undefined ||
-        e.reverses !== undefined) continue;
-      for (const l of e.legs) sums.set(l.account,
-        (sums.get(l.account) ?? Money.zero(l.amount.currency)).plus(l.amount));
+      if (e.at < from || e.at >= to || e.reversedBy !== undefined || e.reverses !== undefined) continue;
+      for (const l of e.legs)
+        sums.set(l.account, (sums.get(l.account) ?? Money.zero(l.amount.currency)).plus(l.amount));
     }
-    return Object.fromEntries([...sums].sort(([a], [b]) => (a < b ? -1 : 1)).map(([n,
-      m]) => [n, String(m)]));
+    return Object.fromEntries([...sums].sort(([a], [b]) => (a < b ? -1 : 1)).map(([n, m]) => [n, String(m)]));
   }
   trial(): string {
     const sums = new Map<Currency, Money>();
-    for (const a of this.accounts.values()) sums.set(a.currency,
-      (sums.get(a.currency) ?? Money.zero(a.currency)).plus(a.balance));
+    for (const a of this.accounts.values())
+      sums.set(a.currency, (sums.get(a.currency) ?? Money.zero(a.currency)).plus(a.balance));
     return [...sums.values()].join(" ");
   }
 }

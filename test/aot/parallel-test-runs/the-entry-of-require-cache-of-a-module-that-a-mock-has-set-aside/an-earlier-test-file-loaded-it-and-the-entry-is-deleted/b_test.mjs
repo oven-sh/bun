@@ -5,5 +5,7 @@ test("b", () => {
   const under = require("./part.cjs").a;
   vi.doUnmock("./part.cjs");
   const behind = require("./part.cjs");
-  console.log(`SAID b ${gone} ${under} ${behind.a} ${behind === globalThis.heldByEarlierFile} ${globalThis.runsOfPart}`);
+  console.log(
+    `SAID b ${gone} ${under} ${behind.a} ${behind === globalThis.heldByEarlierFile} ${globalThis.runsOfPart}`,
+  );
 });

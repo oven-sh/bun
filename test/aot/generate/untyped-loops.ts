@@ -55,7 +55,10 @@ loops-over-the-elements-of-int32array.js	Int32Array	Uint32Array
 loops-over-the-elements-of-uint32array.js	Uint32Array	Int32Array
 loops-over-the-elements-of-float32array.js	Float32Array	Float64Array
 loops-over-the-elements-of-float64array.js	Float64Array	Float32Array`,
-      (kind, other) => `// Loops that read and store the elements of an object nobody can follow, in a program that constructs views of one kind beside bytes, while the view is shrunk, grown, detached, or given other members.
+      (
+        kind,
+        other,
+      ) => `// Loops that read and store the elements of an object nobody can follow, in a program that constructs views of one kind beside bytes, while the view is shrunk, grown, detached, or given other members.
 const given = JSON.parse('{"chunks":[]}');
 function hide(value) {
   given.chunks[0] = value;
@@ -216,6 +219,7 @@ loops-over-the-elements-of-int32array.json
 loops-over-the-elements-of-uint32array.json
 loops-over-the-elements-of-float32array.json
 loops-over-the-elements-of-float64array.json`,
-      () => `{ "runWithASAN": "views are shrunk, grown and detached inside loops that read and store their elements" }\n`,
+      () =>
+        `{ "runWithASAN": "views are shrunk, grown and detached inside loops that read and store their elements" }\n`,
     ),
   });

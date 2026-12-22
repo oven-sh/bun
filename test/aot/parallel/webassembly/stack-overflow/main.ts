@@ -19,10 +19,22 @@ function outcomeOf(run: () => unknown): string {
 }
 
 for (let round = 0; round < 3; round++) {
-  console.log("forever", outcomeOf(() => e.forever(round)));
-  console.log("ping", outcomeOf(() => e.ping(round)));
-  console.log("wide", outcomeOf(() => e.wide(BigInt(round))));
-  console.log("countDown", outcomeOf(() => e.countDown(5000)));
+  console.log(
+    "forever",
+    outcomeOf(() => e.forever(round)),
+  );
+  console.log(
+    "ping",
+    outcomeOf(() => e.ping(round)),
+  );
+  console.log(
+    "wide",
+    outcomeOf(() => e.wide(BigInt(round))),
+  );
+  console.log(
+    "countDown",
+    outcomeOf(() => e.countDown(5000)),
+  );
 }
 // From a JavaScript stack that is nearly used up.
 function deep(n: number): string {
@@ -32,5 +44,11 @@ function deep(n: number): string {
     return outcomeOf(() => e.countDown(100000));
   }
 }
-console.log("from the bottom of the stack", deep(0).replace(/^returned 100000$/, "RangeError: Maximum call stack size exceeded."));
-console.log("afterwards", outcomeOf(() => e.countDown(5000)));
+console.log(
+  "from the bottom of the stack",
+  deep(0).replace(/^returned 100000$/, "RangeError: Maximum call stack size exceeded."),
+);
+console.log(
+  "afterwards",
+  outcomeOf(() => e.countDown(5000)),
+);

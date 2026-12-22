@@ -59,7 +59,11 @@ function literal() {
 }
 
 module.exports = {
-  Counter: function () { return new Counter(); },
-  Modern: function () { return new Modern(); },
+  Counter: function () {
+    return new Counter();
+  },
+  Modern: function () {
+    return new Modern();
+  },
   literal: literal,
 };

@@ -7,7 +7,7 @@ const server = http.createServer((req, res) => {
   log.push("request mark " + req.readableHighWaterMark, "write " + took);
   res.end();
 });
-server.on("connection", (socket) => {
+server.on("connection", socket => {
   socket._readableState.highWaterMark = 1234;
   socket._writableState.highWaterMark = 1;
 });

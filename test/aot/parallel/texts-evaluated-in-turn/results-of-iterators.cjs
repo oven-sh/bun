@@ -1,9 +1,43 @@
 // for (const x of ..) in evaluated text over generators and over iterators whose results are objects of every kind and change while the loop runs.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-class Result { constructor(value, done) { this.value = value; this.done = done; } }
-class Told { #v; #d; constructor(v, d) { this.#v = v; this.#d = d; } get value() { return this.#v; } get done() { return this.#d; } }
-function* compiled(n) { for (let i = 0; i < n; i++) yield i; }
-const program = { collect: () => globalThis.Bun?.gc?.(true), compiled, literal: (value, done) => ({ value, done }), swapped: (value, done) => ({ done, value }), Result, Told, late: (value, done) => { const o = { done }; o.value = value; return o; }, optional: (value, done) => done ? { done } : { value }, list: n => Array.from({ length: n }, (_, i) => i) };
+class Result {
+  constructor(value, done) {
+    this.value = value;
+    this.done = done;
+  }
+}
+class Told {
+  #v;
+  #d;
+  constructor(v, d) {
+    this.#v = v;
+    this.#d = d;
+  }
+  get value() {
+    return this.#v;
+  }
+  get done() {
+    return this.#d;
+  }
+}
+function* compiled(n) {
+  for (let i = 0; i < n; i++) yield i;
+}
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  compiled,
+  literal: (value, done) => ({ value, done }),
+  swapped: (value, done) => ({ done, value }),
+  Result,
+  Told,
+  late: (value, done) => {
+    const o = { done };
+    o.value = value;
+    return o;
+  },
+  optional: (value, done) => (done ? { done } : { value }),
+  list: n => Array.from({ length: n }, (_, i) => i),
+};
 const text = `
 const lines = [], show = x => typeof x === "symbol" ? "sym" : typeof x === "object" && x ? "{" + Object.keys(x) + "}" : String(x);
 const up = { done: false, value: "up" }, bare = Object.create(null), sym = Symbol("s");

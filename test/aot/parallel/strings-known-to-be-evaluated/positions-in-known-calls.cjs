@@ -1,5 +1,12 @@
 // The places of what goes wrong in a direct eval of a known call count in its string, from 1.
-const show = e => console.log(e.message, String(e.stack).split("\n")[1].replace(/\(?(file:\/\/)?[^ (]*\/([^/ ]*:\d+:\d+)\)?/, "$2").replace(/\.cjs|prog|[a-z-]+(?=:\d)/g, ""));
+const show = e =>
+  console.log(
+    e.message,
+    String(e.stack)
+      .split("\n")[1]
+      .replace(/\(?(file:\/\/)?[^ (]*\/([^/ ]*:\d+:\d+)\)?/, "$2")
+      .replace(/\.cjs|prog|[a-z-]+(?=:\d)/g, ""),
+  );
 function g() {}
 const all = [
   () => eval("nope()"),
@@ -12,4 +19,9 @@ const all = [
   () => eval("g(g, g(\n\n missing))"),
   () => eval("(function () { return nope(); })")(),
 ];
-for (const f of all) try { f(); } catch (e) { show(e); }
+for (const f of all)
+  try {
+    f();
+  } catch (e) {
+    show(e);
+  }

@@ -2,8 +2,17 @@ function read(text: string, base?: string) {
   const url = base === undefined ? new URL(text) : new URL(text, base);
   const query = url.searchParams;
   const lines = [url.href, url.pathname, url.search, String(query.size)];
-  lines.push("a=" + query.get("a"), "has b " + query.has("b"), "all a " + query.getAll("a").join("|"), "none " + query.get("none"));
-  lines.push("keys " + [...query.keys()].join("|"), "values " + [...query.values()].join("|"), "pairs " + [...query.entries()].map(pair => pair.join(">")).join("|"));
+  lines.push(
+    "a=" + query.get("a"),
+    "has b " + query.has("b"),
+    "all a " + query.getAll("a").join("|"),
+    "none " + query.get("none"),
+  );
+  lines.push(
+    "keys " + [...query.keys()].join("|"),
+    "values " + [...query.values()].join("|"),
+    "pairs " + [...query.entries()].map(pair => pair.join(">")).join("|"),
+  );
   const each: string[] = [];
   query.forEach((value, key) => each.push(key + ":" + value));
   lines.push("each " + each.join("|"), "text " + query.toString());

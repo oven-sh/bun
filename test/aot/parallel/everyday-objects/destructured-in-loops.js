@@ -8,7 +8,11 @@ function total(rows, key) {
   }
   return names.join() + " " + sum;
 }
-const rows = [{ name: "a", x: 1, y: 2 }, { name: "b", y: 20 }, { name: "c", x: 3, y: 30, z: 4 }];
+const rows = [
+  { name: "a", x: 1, y: 2 },
+  { name: "b", y: 20 },
+  { name: "c", x: 3, y: 30, z: 4 },
+];
 console.log(total(rows, "x"));
 console.log(total(rows, "y"));
 console.log(total(rows, "none"));

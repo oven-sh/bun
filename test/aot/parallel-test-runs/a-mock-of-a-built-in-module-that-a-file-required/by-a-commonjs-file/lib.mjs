@@ -1,2 +1,2 @@
-import { read } from './c.cjs';
+import { read } from "./c.cjs";
 export { read };

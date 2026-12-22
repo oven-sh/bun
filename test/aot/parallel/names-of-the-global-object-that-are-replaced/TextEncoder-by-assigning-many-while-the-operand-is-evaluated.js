@@ -3,10 +3,16 @@ let reads = 0;
 let kept;
 let pick = 1;
 function mark(holder, name) {
-  holder[name] = function () { return { encode: () => ({ length: "mine" }) }; };
+  holder[name] = function () {
+    return { encode: () => ({ length: "mine" }) };
+  };
 }
 function change() {
-  Object.assign(globalThis, { TextEncoder: function () { return { encode: () => ({ length: "mine" }) }; } });
+  Object.assign(globalThis, {
+    TextEncoder: function () {
+      return { encode: () => ({ length: "mine" }) };
+    },
+  });
 }
 const handlers = {
   asked(value) {

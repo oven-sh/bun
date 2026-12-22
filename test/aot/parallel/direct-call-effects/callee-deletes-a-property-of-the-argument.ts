@@ -1,7 +1,11 @@
 type Point = { x: number; y?: number };
 function makeTools() {
-  function drop(point: Point) { delete point.y; }
-  function read(point: Point) { return point.x; }
+  function drop(point: Point) {
+    delete point.y;
+  }
+  function read(point: Point) {
+    return point.x;
+  }
   function run(point: Point) {
     const before = point.y;
     const x = read(point);

@@ -1,5 +1,15 @@
 const { EventEmitter } = require("node:events");
-const { Duplex, PassThrough, Readable, Transform, Writable, finished, isDisturbed, isReadable, pipeline } = require("node:stream");
+const {
+  Duplex,
+  PassThrough,
+  Readable,
+  Transform,
+  Writable,
+  finished,
+  isDisturbed,
+  isReadable,
+  pipeline,
+} = require("node:stream");
 let said = [];
 const say = (...words) => said.push(words.map(String).join(" "));
 const label = error => (error ? error.code || error.name : "no error");
@@ -81,7 +91,16 @@ process.on("uncaughtException", error => say("uncaught", label(error)));
   for (const kind in classes) {
     for (const use in uses) {
       await round(`${kind} ${use}`, () => uses[use](makers[kind](), kind));
-      for (const name of ["destroyed", "writable", "readable", "closed", "_readableState", "_writableState", "writableEnded", "writableFinished"]) {
+      for (const name of [
+        "destroyed",
+        "writable",
+        "readable",
+        "closed",
+        "_readableState",
+        "_writableState",
+        "writableEnded",
+        "writableFinished",
+      ]) {
         await round(`${kind} ${use}, an accessor ${name} of its own`, () => {
           const stream = makers[kind]();
           let held = stream[name];
@@ -120,7 +139,8 @@ process.on("uncaughtException", error => say("uncaught", label(error)));
           };
           uses[use](makers[kind](Below), kind);
         });
-        const holder = kind === "Readable" ? Readable.prototype : kind === "Writable" ? Writable.prototype : Duplex.prototype;
+        const holder =
+          kind === "Readable" ? Readable.prototype : kind === "Writable" ? Writable.prototype : Duplex.prototype;
         const method = holder[name];
         if (!method) continue;
         await round(`${kind} ${use}, ${name} of the prototype replaced`, () => {
@@ -138,7 +158,8 @@ process.on("uncaughtException", error => say("uncaught", label(error)));
           });
         });
       }
-      for (const how of ["freeze", "seal"]) await round(`${kind} ${use}, ${how}`, () => uses[use](Object[how](makers[kind]()), kind));
+      for (const how of ["freeze", "seal"])
+        await round(`${kind} ${use}, ${how}`, () => uses[use](Object[how](makers[kind]()), kind));
       for (const how of ["ended", "destroyed", "failed"]) {
         await round(`${kind} ${use}, ${how}`, async () => {
           const stream = makers[kind]();

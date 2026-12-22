@@ -4,8 +4,29 @@ import { withoutInstallingPackages } from "../harness/without-installing-package
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { loadFeatures } from "../../../scripts/build/trim/features";
-import { aQuarterOfTheMemory, compareAll, coresOfTheMachine, described, inJail, jailOfThisMachine, Tally, type Program, type Result, type Settings } from "./compare";
-import { aotPrograms, benches, bunTests, documentedExamples, jsTests, listed, nodeTests, repository, test262 } from "./corpora";
+import {
+  aQuarterOfTheMemory,
+  compareAll,
+  coresOfTheMachine,
+  described,
+  inJail,
+  jailOfThisMachine,
+  Tally,
+  type Program,
+  type Result,
+  type Settings,
+} from "./compare";
+import {
+  aotPrograms,
+  benches,
+  bunTests,
+  documentedExamples,
+  jsTests,
+  listed,
+  nodeTests,
+  repository,
+  test262,
+} from "./corpora";
 import { programsOfEveryLocale } from "./locales";
 import { programsThatNameEverything, programsThatReachNames, reflect } from "./reach-names";
 
@@ -86,7 +107,12 @@ const { values, positionals } = parseArgs({
 });
 
 if (values["in-jail"]) {
-  const launch = inJail(jailOfThisMachine(), positionals, { cwd: process.cwd(), env: { PATH: process.env.PATH }, seconds: Number(values["run-seconds"]), core: values.cores?.split(/[-,]/)[0] });
+  const launch = inJail(jailOfThisMachine(), positionals, {
+    cwd: process.cwd(),
+    env: { PATH: process.env.PATH },
+    seconds: Number(values["run-seconds"]),
+    core: values.cores?.split(/[-,]/)[0],
+  });
   console.log(launch.join(" "));
   process.exit(Bun.spawnSync({ cmd: launch, stdin: "ignore", stdout: "inherit", stderr: "inherit" }).exitCode);
 }
@@ -117,13 +143,21 @@ const corpora: Record<string, () => Program[]> = {
 };
 
 let programs: Program[] = listed(positionals);
-if (values.list) programs.push(...listed(readFileSync(values.list, "utf8").split("\n").filter(line => line.trim())));
+if (values.list)
+  programs.push(
+    ...listed(
+      readFileSync(values.list, "utf8")
+        .split("\n")
+        .filter(line => line.trim()),
+    ),
+  );
 for (const corpus of values.corpus) {
   if (!corpora[corpus]) throw new Error(`no corpus is called ${corpus}`);
   programs.push(...corpora[corpus]());
 }
 
-const hashOf = (program: Program, salt = "") => Number(BigInt(Bun.hash(`${salt}${program.corpus} ${program.name}`)) % 1_000_003n);
+const hashOf = (program: Program, salt = "") =>
+  Number(BigInt(Bun.hash(`${salt}${program.corpus} ${program.name}`)) % 1_000_003n);
 if (values.filter) {
   const filter = new RegExp(values.filter);
   programs = programs.filter(program => filter.test(`${program.corpus} ${program.name}`));
@@ -134,7 +168,9 @@ if (values.part) {
 }
 if (values.sample) {
   const sizes = Map.groupBy(programs, program => program.corpus);
-  programs = programs.filter(program => hashOf(program, values.seed) / 1_000_003 < Number(values.sample) / sizes.get(program.corpus)!.length);
+  programs = programs.filter(
+    program => hashOf(program, values.seed) / 1_000_003 < Number(values.sample) / sizes.get(program.corpus)!.length,
+  );
 }
 if (values.shuffle) programs.sort((one, other) => hashOf(one, values.seed) - hashOf(other, values.seed));
 
@@ -142,7 +178,9 @@ const tally = new Tally();
 const report = values.report && resolve(values.report);
 if (report && existsSync(report)) {
   const done = new Set<string>();
-  for (const line of readFileSync(report, "utf8").split("\n").filter(line => line)) {
+  for (const line of readFileSync(report, "utf8")
+    .split("\n")
+    .filter(line => line)) {
     const result: Result = JSON.parse(line);
     done.add(`${result.corpus} ${result.name}`);
     tally.add(result);
@@ -155,7 +193,12 @@ const cores = values.cores?.split(",").flatMap(range => {
   const [first, last = first] = range.split("-").map(Number);
   return Array.from({ length: last - first + 1 }, (_, index) => first + index);
 });
-const scratch = withoutInstallingPackages(join(resolve(values.scratch ?? (existsSync("/dev/shm") ? "/dev/shm" : tmpdir())), `trimmed-against-whole-${process.pid}`));
+const scratch = withoutInstallingPackages(
+  join(
+    resolve(values.scratch ?? (existsSync("/dev/shm") ? "/dev/shm" : tmpdir())),
+    `trimmed-against-whole-${process.pid}`,
+  ),
+);
 const settings: Settings = {
   bun: resolve(values.bun),
   scratch,
@@ -169,14 +212,26 @@ const settings: Settings = {
   jail: jailOfThisMachine(),
   buildSeconds: Number(values["build-seconds"]),
   runSeconds: Number(values["run-seconds"]),
-  env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GOMAXPROCS: "2", WTF_numberOfProcessorCores: "1", ...Object.fromEntries(values.env.map(pair => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)])) },
+  env: {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot,
+    GOMAXPROCS: "2",
+    WTF_numberOfProcessorCores: "1",
+    ...Object.fromEntries(
+      values.env.map(pair => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)]),
+    ),
+  },
   buildFlags: [],
   findsFeature: !values["no-feature-search"],
 };
 
 mkdirSync(scratch, { recursive: true });
-console.log(`the jail: ${settings.jail}: ${inJail(settings.jail, ["<program>"], { cwd: "<folder>", env: { NAME: "value" }, seconds: settings.runSeconds, core: cores && String(cores[0]) }).join(" ")}`);
-console.log(`${programs.length} programs, ${settings.jobs} at a time${values.cores ? ` on the cores ${values.cores}` : ""}, while the load is under ${settings.highestLoad}, in ${scratch}, built by ${settings.bun}`);
+console.log(
+  `the jail: ${settings.jail}: ${inJail(settings.jail, ["<program>"], { cwd: "<folder>", env: { NAME: "value" }, seconds: settings.runSeconds, core: cores && String(cores[0]) }).join(" ")}`,
+);
+console.log(
+  `${programs.length} programs, ${settings.jobs} at a time${values.cores ? ` on the cores ${values.cores}` : ""}, while the load is under ${settings.highestLoad}, in ${scratch}, built by ${settings.bun}`,
+);
 let finished = 0;
 let differing = 0;
 try {

@@ -16,14 +16,20 @@ class Keeper {
   #hidden = null;
   shown = null;
   static ofTheClass = null;
-  hide(registry) { this.#hidden = registry; }
-  show(registry) { this.shown = registry; }
+  hide(registry) {
+    this.#hidden = registry;
+  }
+  show(registry) {
+    this.shown = registry;
+  }
 }
 const keeper = new Keeper();
 const forms = {
   "a name of a function that a closure stores into"(form) {
     let kept = null;
-    function keep(registry) { kept = registry; }
+    function keep(registry) {
+      kept = registry;
+    }
     keep(made(form));
     return keep;
   },

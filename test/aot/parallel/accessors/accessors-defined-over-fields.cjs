@@ -44,11 +44,26 @@ function work(label) {
 }
 const early = create(3);
 work("fields");
-define(Node.prototype, "flags", { get() { return this.hidden + 1; }, set(value) { this.hidden = value; }, configurable: true, enumerable: true });
+define(Node.prototype, "flags", {
+  get() {
+    return this.hidden + 1;
+  },
+  set(value) {
+    this.hidden = value;
+  },
+  configurable: true,
+  enumerable: true,
+});
 work("accessor");
 early.flags = 7;
 said.push(early.flags, Object.keys(early).join(), depth(early));
-define(Node.prototype, "kind", { get() { return 5; }, set(value) {}, configurable: true });
+define(Node.prototype, "kind", {
+  get() {
+    return 5;
+  },
+  set(value) {},
+  configurable: true,
+});
 work("two accessors");
 delete Node.prototype.kind;
 work("one again");
@@ -59,7 +74,12 @@ try {
   said.push(error.constructor.name);
 }
 delete Node.prototype.pos;
-define(Node.prototype, "parent", { get() { return null; }, configurable: true });
+define(Node.prototype, "parent", {
+  get() {
+    return null;
+  },
+  configurable: true,
+});
 try {
   work("getter alone");
 } catch (error) {
@@ -69,7 +89,15 @@ delete Node.prototype.parent;
 delete Node.prototype.flags;
 work("fields again");
 let runs = 0;
-define(Leaf.prototype, "text", { get() { return "got"; }, set(value) { if (++runs === 30) delete Leaf.prototype.text; }, configurable: true });
+define(Leaf.prototype, "text", {
+  get() {
+    return "got";
+  },
+  set(value) {
+    if (++runs === 30) delete Leaf.prototype.text;
+  },
+  configurable: true,
+});
 work("removed while it runs");
 said.push(runs);
 function Old(a, b) {
@@ -86,7 +114,15 @@ const olds = () => {
   return sum + Object.keys(new Old(1, 2)).join();
 };
 said.push(olds());
-define(Old.prototype, "b", { get() { return 3; }, set(value) { this.late = value; }, configurable: true });
+define(Old.prototype, "b", {
+  get() {
+    return 3;
+  },
+  set(value) {
+    this.late = value;
+  },
+  configurable: true,
+});
 said.push(olds(), new Old(1, 4).late);
 Object.freeze(Old.prototype);
 said.push(olds());

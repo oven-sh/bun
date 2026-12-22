@@ -9,13 +9,13 @@ test("each request has the mark of its socket", async () => {
     if (req.url === "/first") req.socket.read(req.socket.readableHighWaterMark + 1);
     res.end("ok");
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  await new Promise((resolve) => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  await new Promise(resolve => {
     const client = net.connect(server.address().port, "127.0.0.1");
     const asks = ["/first", "/second", "/third"];
     const ask = () => client.write(`GET ${asks.shift()} HTTP/1.1\r\nHost: a\r\n\r\n`);
     client.on("connect", ask);
-    client.on("data", (bytes) => {
+    client.on("data", bytes => {
       if (!String(bytes).endsWith("ok")) return;
       if (asks.length) return void ask();
       client.destroy();

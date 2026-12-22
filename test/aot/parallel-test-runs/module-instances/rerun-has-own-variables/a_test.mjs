@@ -15,7 +15,16 @@ globalThis.kept ??= [];
 globalThis.kept.push(made, bump, peek);
 test("each run has its own variables and functions", () => {
   const [firstMade, firstBump, firstPeek] = globalThis.kept;
-  console.log("this run", bump(), shown, who, globalThis.kept.length, firstMade === made, firstBump === bump, firstPeek === peek);
+  console.log(
+    "this run",
+    bump(),
+    shown,
+    who,
+    globalThis.kept.length,
+    firstMade === made,
+    firstBump === bump,
+    firstPeek === peek,
+  );
   console.log("the first run", firstBump(), firstPeek(), "this run", peek());
 });
 test.skip("names the mocked file", () => {

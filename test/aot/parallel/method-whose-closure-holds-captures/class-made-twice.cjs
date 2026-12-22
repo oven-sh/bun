@@ -2,7 +2,10 @@
 function make(k) {
   return class Held {
     #n = 0;
-    set(value) { this.#n = value + k; return this.#n; }
+    set(value) {
+      this.#n = value + k;
+      return this.#n;
+    }
   };
 }
 const classes = [make(10), make(20)];

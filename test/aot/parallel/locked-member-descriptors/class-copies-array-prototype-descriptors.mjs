@@ -6,9 +6,14 @@ class Bag {
   }
 }
 for (const key of Reflect.ownKeys(Array.prototype)) {
-  if (key !== "constructor") Object.defineProperty(Bag.prototype, key, Object.getOwnPropertyDescriptor(Array.prototype, key));
+  if (key !== "constructor")
+    Object.defineProperty(Bag.prototype, key, Object.getOwnPropertyDescriptor(Array.prototype, key));
 }
 const bag = new Bag(3, 1, 2);
 console.log(bag.length, bag.join(), bag.map(x => x * 2).join(), [...bag].join(), bag.indexOf(2), bag.pop(), bag.length);
-Object.defineProperty(Bag.prototype, "join", { value() { return "joined"; } });
+Object.defineProperty(Bag.prototype, "join", {
+  value() {
+    return "joined";
+  },
+});
 console.log(bag.join(), delete Bag.prototype.indexOf, "indexOf" in bag);

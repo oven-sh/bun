@@ -18,7 +18,13 @@ for (const value of [0, 1, -1, 255, 256, 65535, 65536, 2147483647, -2147483648, 
   console.log(value, "|", all(new Uint32Array(new SharedArrayBuffer(16)), 2, value));
 }
 function wide(view: BigInt64Array) {
-  return [Atomics.store(view, 0, 5n), Atomics.add(view, 0, 9223372036854775807n), Atomics.load(view, 0), Atomics.compareExchange(view, 0, -9223372036854775804n, 1n), Atomics.load(view, 0)].join(" ");
+  return [
+    Atomics.store(view, 0, 5n),
+    Atomics.add(view, 0, 9223372036854775807n),
+    Atomics.load(view, 0),
+    Atomics.compareExchange(view, 0, -9223372036854775804n, 1n),
+    Atomics.load(view, 0),
+  ].join(" ");
 }
 console.log(wide(new BigInt64Array(1)));
 for (const at of [4, -1, 1.5]) {

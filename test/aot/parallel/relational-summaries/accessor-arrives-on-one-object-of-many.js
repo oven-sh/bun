@@ -8,7 +8,11 @@ function churn(depth) {
   return read();
 }
 const kept = [];
-const report = () => kept.splice(0).map(k => k.tag + ":" + k.hidden).join("+") || "nobody";
+const report = () =>
+  kept
+    .splice(0)
+    .map(k => k.tag + ":" + k.hidden)
+    .join("+") || "nobody";
 function width(box) {
   return box.right - box.left;
 }
@@ -31,7 +35,8 @@ function spyOn(box, way, name) {
   else if (way === 3) {
     box.__defineGetter__(name, get);
     box.__defineSetter__(name, set);
-  } else if (way === 4) Object.assign(box, Object.defineProperty({}, "tag", { value: box.tag + "!", enumerable: true }));
+  } else if (way === 4)
+    Object.assign(box, Object.defineProperty({}, "tag", { value: box.tag + "!", enumerable: true }));
 }
 const names = ["ri" + "ght", ["l", "e", "f", "t"].join("")];
 function measure(i, way, name) {

@@ -102,20 +102,61 @@ function encode(data: Uint8Array): Uint8Array {
   return out;
 }
 function distances(list: number[], text: string, view: Uint8Array): string {
-  let a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
+  let a = 0,
+    b = 0,
+    c = 0,
+    d = 0,
+    e = 0,
+    f = 0;
   for (let i = 0; i + 1 < list.length; i++) a += list[i + 1] - list[i];
   for (let i = 0; i + 3 <= text.length; i += 2) b += text.charCodeAt(i + 2);
   for (let i = 0; 5 + i < view.length; i += 5) c += view[i + 5] + i;
-  for (let i = 0; i + 1 < list.length; i += 2) { if (list[i] > 3) i++; d += i; }
-  for (let i = 0; i + 2 < list.length; i++) { if (list[i] === 2) list.push(7); e += i; if (list.length > 40) break; }
-  for (let i = 0; view.length > i + 4; i += 4) { if (view[i] === 3) i -= 2; f += i; if (f > 1e6) break; }
+  for (let i = 0; i + 1 < list.length; i += 2) {
+    if (list[i] > 3) i++;
+    d += i;
+  }
+  for (let i = 0; i + 2 < list.length; i++) {
+    if (list[i] === 2) list.push(7);
+    e += i;
+    if (list.length > 40) break;
+  }
+  for (let i = 0; view.length > i + 4; i += 4) {
+    if (view[i] === 3) i -= 2;
+    f += i;
+    if (f > 1e6) break;
+  }
   return [a, b, c, d, e, f].join();
 }
 const data = new Uint8Array(1000).map((_, i) => (i * 31) ^ (i >> 3));
 for (let turn = 0; turn < 3; turn++) {
   console.log(crc(data), crc(data.subarray(1)), crc(new Uint8Array(0)), shifted(5000));
-  console.log(masked(table, 1000), masked(short, 1000), masked(none, 10), masked(floats, 300), masked([1, 2, 3], 300), shortMasked(1000), noneMasked(100));
-  console.log(trackingMasked(600, turn === 1 ? 300 : -1, 100), trackingMasked(600, turn === 2 ? 10 : -1, 512), sharedMasked(400, turn === 1 ? 77 : -1), detachedMasked(700, turn === 2 ? 500 : -1));
-  console.log(store(1000), encode(data).join("").length, crc(encode(data)), crc(encode(data.subarray(0, 2))), crc(encode(data.subarray(3, 7))));
-  console.log(distances([1, 2, 3, 4, 5, 2, 9, 8, 7], "some text with a ÿ end", data), distances([], "", new Uint8Array(0)), distances([5], "ab", new Uint8Array(4)), distances([2, 2], "abc", new Uint8Array(5)), distances([4, 5, 6], "日bcd", new Uint8Array(6).fill(3)));
+  console.log(
+    masked(table, 1000),
+    masked(short, 1000),
+    masked(none, 10),
+    masked(floats, 300),
+    masked([1, 2, 3], 300),
+    shortMasked(1000),
+    noneMasked(100),
+  );
+  console.log(
+    trackingMasked(600, turn === 1 ? 300 : -1, 100),
+    trackingMasked(600, turn === 2 ? 10 : -1, 512),
+    sharedMasked(400, turn === 1 ? 77 : -1),
+    detachedMasked(700, turn === 2 ? 500 : -1),
+  );
+  console.log(
+    store(1000),
+    encode(data).join("").length,
+    crc(encode(data)),
+    crc(encode(data.subarray(0, 2))),
+    crc(encode(data.subarray(3, 7))),
+  );
+  console.log(
+    distances([1, 2, 3, 4, 5, 2, 9, 8, 7], "some text with a ÿ end", data),
+    distances([], "", new Uint8Array(0)),
+    distances([5], "ab", new Uint8Array(4)),
+    distances([2, 2], "abc", new Uint8Array(5)),
+    distances([4, 5, 6], "日bcd", new Uint8Array(6).fill(3)),
+  );
 }

@@ -30,7 +30,21 @@ console.log("data", e.readB(8), e.readA(8));
 e.move(4, 12);
 console.log("move", e.readB(12), new Int32Array(e.b.buffer)[3]);
 console.log("sizes", e.sizes(), e.growB(2), e.sizes(), e.growB(1), e.growA(1), e.growA(1), e.sizes());
-console.log("edges", e.readA(131068), outcomeOf(() => e.readA(131069)), e.readB(196604), outcomeOf(() => e.readB(196605)), outcomeOf(() => e.readB(-1)));
+console.log(
+  "edges",
+  e.readA(131068),
+  outcomeOf(() => e.readA(131069)),
+  e.readB(196604),
+  outcomeOf(() => e.readB(196605)),
+  outcomeOf(() => e.readB(-1)),
+);
 e.fillB(100, 7, 4);
 e.copyAToB(104, 4, 4);
-console.log("bulk", e.readB(100).toString(16), e.readB(104), outcomeOf(() => e.copyAToB(196605, 0, 4)), outcomeOf(() => e.copyAToB(0, 131069, 4)), outcomeOf(() => e.fillB(196608, 0, 1)));
+console.log(
+  "bulk",
+  e.readB(100).toString(16),
+  e.readB(104),
+  outcomeOf(() => e.copyAToB(196605, 0, 4)),
+  outcomeOf(() => e.copyAToB(0, 131069, 4)),
+  outcomeOf(() => e.fillB(196608, 0, 1)),
+);

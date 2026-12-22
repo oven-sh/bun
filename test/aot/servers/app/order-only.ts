@@ -5,7 +5,9 @@
 // ORDER_BODY: another body. It is read from the environment so that no compiler knows the text.
 import { placeOrder } from "./shared";
 
-const text = process.env.ORDER_BODY ?? `{"customer":{"id":4711,"name":"Zoë Müller","email":"zoe@example.com"},"items":[{"sku":"SKU-1000","quantity":1,"unitCents":199},{"sku":"SKU-1037","quantity":3,"unitCents":549},{"sku":"SKU-1074","quantity":5,"unitCents":899},{"sku":"SKU-1111","quantity":2,"unitCents":1249},{"sku":"SKU-1148","quantity":4,"unitCents":1599},{"sku":"SKU-1185","quantity":1,"unitCents":1949},{"sku":"SKU-1222","quantity":3,"unitCents":2299},{"sku":"SKU-1259","quantity":5,"unitCents":2649},{"sku":"SKU-1296","quantity":2,"unitCents":2999},{"sku":"SKU-1333","quantity":4,"unitCents":3349}],"coupon":"TENOFF"}`;
+const text =
+  process.env.ORDER_BODY ??
+  `{"customer":{"id":4711,"name":"Zoë Müller","email":"zoe@example.com"},"items":[{"sku":"SKU-1000","quantity":1,"unitCents":199},{"sku":"SKU-1037","quantity":3,"unitCents":549},{"sku":"SKU-1074","quantity":5,"unitCents":899},{"sku":"SKU-1111","quantity":2,"unitCents":1249},{"sku":"SKU-1148","quantity":4,"unitCents":1599},{"sku":"SKU-1185","quantity":1,"unitCents":1949},{"sku":"SKU-1222","quantity":3,"unitCents":2299},{"sku":"SKU-1259","quantity":5,"unitCents":2649},{"sku":"SKU-1296","quantity":2,"unitCents":2999},{"sku":"SKU-1333","quantity":4,"unitCents":3349}],"coupon":"TENOFF"}`;
 const cases: Record<string, () => number> = {
   none: () => 0,
   order: () => (placeOrder("west", JSON.parse(text)) ? 1 : 0),

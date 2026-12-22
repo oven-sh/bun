@@ -1,16 +1,36 @@
 class Rope {
-  kind() { return 1; }
+  kind() {
+    return 1;
+  }
 }
 class Leaf extends Rope {
-  constructor(text) { super(); this.length = text.length; this.text = text; }
-  charCodeAt(at) { return this.text.charCodeAt(at); }
+  constructor(text) {
+    super();
+    this.length = text.length;
+    this.text = text;
+  }
+  charCodeAt(at) {
+    return this.text.charCodeAt(at);
+  }
 }
 class Branch extends Rope {
-  constructor(left, right) { super(); this.length = left.length + right.length; this.left = left; this.right = right; }
-  charCodeAt(at) { return at < this.left.length ? this.left.charCodeAt(at) : this.right.charCodeAt(at - this.left.length); }
+  constructor(left, right) {
+    super();
+    this.length = left.length + right.length;
+    this.left = left;
+    this.right = right;
+  }
+  charCodeAt(at) {
+    return at < this.left.length ? this.left.charCodeAt(at) : this.right.charCodeAt(at - this.left.length);
+  }
 }
 const [nameOfLength, nameOfReader] = JSON.parse('["length","charCodeAt"]');
-const made = (count, reader) => { const object = {}; object[nameOfLength] = count; object[nameOfReader] = reader; return object; };
+const made = (count, reader) => {
+  const object = {};
+  object[nameOfLength] = count;
+  object[nameOfReader] = reader;
+  return object;
+};
 const bag = {};
 bag.hash = function (source) {
   let sum = 0;
@@ -26,8 +46,19 @@ const all = [...ropes, "plain", new String("boxed"), made(2, at => at + 1), [1],
 for (let turn = 0; turn < 300; turn++)
   for (const [place, value] of all.entries()) {
     let said;
-    try { said = hash(value); } catch (error) { said = error.name; }
+    try {
+      said = hash(value);
+    } catch (error) {
+      said = error.name;
+    }
     if (turn === 0 || turn === 299) console.log(place, said);
   }
-Leaf.prototype.charCodeAt = function () { return 7; };
-console.log(all.slice(0, 5).map(each => hash(each)).join());
+Leaf.prototype.charCodeAt = function () {
+  return 7;
+};
+console.log(
+  all
+    .slice(0, 5)
+    .map(each => hash(each))
+    .join(),
+);

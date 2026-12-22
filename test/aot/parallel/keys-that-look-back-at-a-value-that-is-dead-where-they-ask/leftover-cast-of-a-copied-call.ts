@@ -1,9 +1,13 @@
 class Item {
   mark: any = null;
   weight: number;
-  constructor(weight: number) { this.weight = weight; }
+  constructor(weight: number) {
+    this.weight = weight;
+  }
 }
-function markOf(item: Item): any { return item.mark; }
+function markOf(item: Item): any {
+  return item.mark;
+}
 function drive(list: Item[], table: Record<string, number>, at: number): number {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -20,5 +24,6 @@ function drive(list: Item[], table: Record<string, number>, at: number): number 
 const items: Item[] = [new Item(2), JSON.parse('{"mark":"right","weight":3}'), new Item(5)];
 const table: Record<string, number> = { null: 1, right: 2 };
 let last = "";
-for (let round = 0; round < 300; round++) last = drive(items, table, 0) + " " + drive(items, table, 1) + " " + drive(items, table, 2);
+for (let round = 0; round < 300; round++)
+  last = drive(items, table, 0) + " " + drive(items, table, 1) + " " + drive(items, table, 2);
 console.log(last);

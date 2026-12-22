@@ -21,5 +21,6 @@ function cleaned(fail, value, log) {
   return () => value;
 }
 const log = [];
-const a = tried(false, 1), b = tried(true, 1);
+const a = tried(false, 1),
+  b = tried(true, 1);
 console.log(a(), a(), b(), b(), cleaned(false, 1, log)(), cleaned(true, 2, log)(), log.join());

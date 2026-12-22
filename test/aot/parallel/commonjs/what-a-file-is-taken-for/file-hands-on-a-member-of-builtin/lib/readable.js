@@ -1,1 +1,1 @@
-module.exports = require('stream').Readable;
+module.exports = require("stream").Readable;

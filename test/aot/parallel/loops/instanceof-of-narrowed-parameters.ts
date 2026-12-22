@@ -31,4 +31,11 @@ function nested(value: number | undefined, rows: number[]): number {
   }
   return sum + (value ?? 7);
 }
-console.log(condition("a", true), condition("", false), body({ size: 1 }, true), nested(1, [1, 2]), nested(undefined, [3]), checks);
+console.log(
+  condition("a", true),
+  condition("", false),
+  body({ size: 1 }, true),
+  nested(1, [1, 2]),
+  nested(undefined, [3]),
+  checks,
+);

@@ -2,7 +2,13 @@
 import { jscDescribe } from "bun:jsc";
 const cut = (lines: readonly string[]): string[] => ["中", ...lines].join("\n").split("\n").slice(1);
 const stored = (text: string) => (jscDescribe(text).includes("8Bit:(0)") ? "wide" : "narrow");
-const plain = ["x ! y and some more", "x # y and some more", "x $ y and some more", "x % y and some more", "x & y and some more"];
+const plain = [
+  "x ! y and some more",
+  "x # y and some more",
+  "x $ y and some more",
+  "x % y and some more",
+  "x & y and some more",
+];
 const places = new Map(plain.map((line, place) => [line, place]));
 const known = new Set(plain);
 const [first, second, third, fourth, fifth] = cut(plain);

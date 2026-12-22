@@ -173,7 +173,19 @@ async function* slowInner(k: number): SlowSteps {
   }
 }`;
 
-const inners = ["plainInner(K)", "yieldsInFinally(K)", "throwsInFinally(K)", "returnsInFinally(K)", "catchesAndGoesOn(K)", "byHand(K, 0)", "byHand(K, 1)", "byHand(K, 2)", "byHand(K, 3)", "byHand(K, 4)", "byHand(K, 5)"];
+const inners = [
+  "plainInner(K)",
+  "yieldsInFinally(K)",
+  "throwsInFinally(K)",
+  "returnsInFinally(K)",
+  "catchesAndGoesOn(K)",
+  "byHand(K, 0)",
+  "byHand(K, 1)",
+  "byHand(K, 2)",
+  "byHand(K, 3)",
+  "byHand(K, 4)",
+  "byHand(K, 5)",
+];
 
 class Writer {
   tag = 0;
@@ -183,7 +195,9 @@ class Writer {
   ) {}
   state(): string {
     // Mostly read right here: an array that is passed to another function is a different case for a compiler.
-    return this.random.chance(0.8) ? `mark(${++this.tag}, n, f, o.x, t, list.length, list[0], list[list.length - 1]);` : `mark(${++this.tag}, n, f, o.x, t, list.length, total(list));`;
+    return this.random.chance(0.8)
+      ? `mark(${++this.tag}, n, f, o.x, t, list.length, list[0], list[list.length - 1]);`
+      : `mark(${++this.tag}, n, f, o.x, t, list.length, total(list));`;
   }
   inner(): string {
     return this.random.pick(inners).replace("K", String(this.random.between(1, 9) * 10));
@@ -210,61 +224,106 @@ class Writer {
       [1, () => `o = new Point(n, o.x);\nyield o.y;\n${this.state()}`],
       [1, () => `f = (yield f) ?? f * 2;\n${this.state()}`],
     ];
-    if (this.isAsync) simple.push([3, () => "await null;"], [3, () => `n += await later(${k});\n${this.state()}`], [1, () => `yield later(${k}) as unknown as number;`], [1, () => `n += yield* slowInner(${k * 10});`]);
-    if (inLoop) simple.push([1, () => `if (n % 2 === ${r.between(0, 1)}) break;`], [1, () => `if (n % 3 === ${r.between(0, 2)}) continue;`]);
+    if (this.isAsync)
+      simple.push(
+        [3, () => "await null;"],
+        [3, () => `n += await later(${k});\n${this.state()}`],
+        [1, () => `yield later(${k}) as unknown as number;`],
+        [1, () => `n += yield* slowInner(${k * 10});`],
+      );
+    if (inLoop)
+      simple.push(
+        [1, () => `if (n % 2 === ${r.between(0, 1)}) break;`],
+        [1, () => `if (n % 3 === ${r.between(0, 2)}) continue;`],
+      );
     if (inFinally) simple.push([1, () => `if (n % 2 === ${r.between(0, 1)}) return ${k * 10000};`]);
     if (depth <= 0) return r.weighted(simple)();
     const nested: [number, () => string][] = [
-      [5, () => `try {\n${this.block(depth - 1, inLoop, inFinally)}\n} finally {\nmark(${++this.tag}, "finally");\n${this.block(depth - 1, false, true)}\n}`],
-      [3, () => `try {\n${this.block(depth - 1, inLoop, inFinally)}\n} catch (error) {\nmark(${++this.tag}, "caught", error);\n${this.block(depth - 1, inLoop, inFinally)}\n}`],
-      [3, () => `try {\n${this.block(depth - 1, inLoop, inFinally)}\n} catch (error) {\nmark(${++this.tag}, "caught", error);\n${this.block(depth - 2, inLoop, inFinally)}\n} finally {\nmark(${++this.tag}, "finally");\n${this.block(depth - 2, false, true)}\n}`],
+      [
+        5,
+        () =>
+          `try {\n${this.block(depth - 1, inLoop, inFinally)}\n} finally {\nmark(${++this.tag}, "finally");\n${this.block(depth - 1, false, true)}\n}`,
+      ],
+      [
+        3,
+        () =>
+          `try {\n${this.block(depth - 1, inLoop, inFinally)}\n} catch (error) {\nmark(${++this.tag}, "caught", error);\n${this.block(depth - 1, inLoop, inFinally)}\n}`,
+      ],
+      [
+        3,
+        () =>
+          `try {\n${this.block(depth - 1, inLoop, inFinally)}\n} catch (error) {\nmark(${++this.tag}, "caught", error);\n${this.block(depth - 2, inLoop, inFinally)}\n} finally {\nmark(${++this.tag}, "finally");\n${this.block(depth - 2, false, true)}\n}`,
+      ],
       [3, () => `for (const x of ${this.inner()}) {\nn += x;\n${this.block(depth - 1, true, inFinally)}\n}`],
-      [2, () => `for (let i = 0; i < ${r.between(2, 3)}; i++) {\nn += i;\n${this.block(depth - 1, true, inFinally)}\n}`],
-      [1, () => `{\nconst [a${++this.tag}, b${this.tag}] = ${this.inner()};\nn += a${this.tag} + (b${this.tag} ?? 0);\n${this.block(depth - 1, inLoop, inFinally)}\n}`],
+      [
+        2,
+        () => `for (let i = 0; i < ${r.between(2, 3)}; i++) {\nn += i;\n${this.block(depth - 1, true, inFinally)}\n}`,
+      ],
+      [
+        1,
+        () =>
+          `{\nconst [a${++this.tag}, b${this.tag}] = ${this.inner()};\nn += a${this.tag} + (b${this.tag} ?? 0);\n${this.block(depth - 1, inLoop, inFinally)}\n}`,
+      ],
     ];
-    if (this.isAsync) nested.push([3, () => `for await (const x of slowInner(${k * 10})) {\nn += x;\n${this.block(depth - 1, true, inFinally)}\n}`]);
+    if (this.isAsync)
+      nested.push([
+        3,
+        () => `for await (const x of slowInner(${k * 10})) {\nn += x;\n${this.block(depth - 1, true, inFinally)}\n}`,
+      ]);
     return r.weighted([...simple, ...nested.map(([weight, write]) => [weight * 2, write] as [number, () => string])])();
   }
 }
 
 // `G` creates a new generator.
 const consumers: Record<string, string> = {
-  "break": "for (const x of G) {\n    mark(\"saw\", x);\n    if (++seen > LIMIT) break;\n  }",
-  "return": "(() => {\n    for (const x of G) {\n      mark(\"saw\", x);\n      if (++seen > LIMIT) return;\n    }\n  })();",
-  "throw": "for (const x of G) {\n    mark(\"saw\", x);\n    if (++seen > LIMIT) throw new Failure(-1);\n  }",
-  "continue-outer": "outer: for (let i = 0; i < 2; i++) {\n    for (const x of G) {\n      mark(\"saw\", i, x);\n      if (++seen > LIMIT) continue outer;\n    }\n  }",
-  "to-the-end": "for (const x of G) mark(\"saw\", x);",
+  "break": 'for (const x of G) {\n    mark("saw", x);\n    if (++seen > LIMIT) break;\n  }',
+  "return":
+    '(() => {\n    for (const x of G) {\n      mark("saw", x);\n      if (++seen > LIMIT) return;\n    }\n  })();',
+  "throw": 'for (const x of G) {\n    mark("saw", x);\n    if (++seen > LIMIT) throw new Failure(-1);\n  }',
+  "continue-outer":
+    'outer: for (let i = 0; i < 2; i++) {\n    for (const x of G) {\n      mark("saw", i, x);\n      if (++seen > LIMIT) continue outer;\n    }\n  }',
+  "to-the-end": 'for (const x of G) mark("saw", x);',
   pattern: "const [a, b] = G;\n  mark(a, b);",
   "pattern-with-a-hole": "const [, a, , b] = G;\n  mark(a, b);",
   "pattern-with-a-rest": "const [a, ...rest] = G;\n  mark(a, rest);",
   "empty-pattern": "const [] = G;",
-  "pattern-with-defaults": "const [a = (mark(\"default\"), 1), b = 2] = G;\n  mark(a, b);",
-  "targets-that-throw": "const target = {\n    set a(value: number) {\n      mark(\"stored\", value);\n      if (++seen > LIMIT) throw new Failure(-2);\n    },\n  };\n  [target.a, target.a, target.a] = G;",
+  "pattern-with-defaults": 'const [a = (mark("default"), 1), b = 2] = G;\n  mark(a, b);',
+  "targets-that-throw":
+    'const target = {\n    set a(value: number) {\n      mark("stored", value);\n      if (++seen > LIMIT) throw new Failure(-2);\n    },\n  };\n  [target.a, target.a, target.a] = G;',
   spread: "mark([...G]);",
   "call-with-a-spread": "mark(Math.max(...G));",
-  "array-from": "mark(\n    Array.from(G, x => {\n      if (++seen > LIMIT) throw new Failure(-3);\n      return x;\n    }),\n  );",
+  "array-from":
+    "mark(\n    Array.from(G, x => {\n      if (++seen > LIMIT) throw new Failure(-3);\n      return x;\n    }),\n  );",
   set: "mark(new Set(G).size);",
   map: "mark(new Map(G as any).size);",
   "from-entries": "mark(Object.fromEntries(G as any));",
   take: "mark((G as any).take(LIMIT).toArray());",
   drop: "mark((G as any).drop(LIMIT).next().value);",
-  "map-then-return": "const mapped = (G as any).map((x: number) => x * 2);\n  mark(mapped.next().value);\n  mark(mapped.return().done);",
+  "map-then-return":
+    "const mapped = (G as any).map((x: number) => x * 2);\n  mark(mapped.next().value);\n  mark(mapped.return().done);",
   "flat-map": "mark((G as any).flatMap((x: number) => plainInner(x)).take(LIMIT + 1).toArray());",
   some: "mark((G as any).some((x: number) => ++seen > LIMIT));",
   find: "mark((G as any).find((x: number) => ++seen > LIMIT));",
-  "reduce-that-throws": "mark(\n    (G as any).reduce((sum: number, x: number) => {\n      if (++seen > LIMIT) throw new Failure(-4);\n      return sum + x;\n    }, 0),\n  );",
-  "through-yield-star": "function* outer(): Steps {\n    try {\n      return yield* G;\n    } finally {\n      mark(\"outer closed\");\n    }\n  }\n  for (const x of outer()) {\n    mark(\"saw\", x);\n    if (++seen > LIMIT) break;\n  }",
-  dropped: "let g: Steps | undefined = G;\n  for (let i = 0; i <= LIMIT; i++) mark(g.next().value);\n  g = undefined;\n  Bun.gc(true);",
+  "reduce-that-throws":
+    "mark(\n    (G as any).reduce((sum: number, x: number) => {\n      if (++seen > LIMIT) throw new Failure(-4);\n      return sum + x;\n    }, 0),\n  );",
+  "through-yield-star":
+    'function* outer(): Steps {\n    try {\n      return yield* G;\n    } finally {\n      mark("outer closed");\n    }\n  }\n  for (const x of outer()) {\n    mark("saw", x);\n    if (++seen > LIMIT) break;\n  }',
+  dropped:
+    "let g: Steps | undefined = G;\n  for (let i = 0; i <= LIMIT; i++) mark(g.next().value);\n  g = undefined;\n  Bun.gc(true);",
 };
 const slowConsumers: Record<string, string> = {
-  "break": "for await (const x of G) {\n    mark(\"saw\", x);\n    if (++seen > LIMIT) break;\n  }",
-  "throw": "for await (const x of G) {\n    mark(\"saw\", x);\n    if (++seen > LIMIT) throw new Failure(-1);\n  }",
-  "return": "await (async () => {\n    for await (const x of G) {\n      mark(\"saw\", x);\n      if (++seen > LIMIT) return;\n    }\n  })();",
-  "to-the-end": "for await (const x of G) mark(\"saw\", x);",
-  "break-behind-a-wait": "for await (const x of G) {\n    await later(1);\n    mark(\"saw\", x);\n    if (++seen > LIMIT) break;\n  }",
+  "break": 'for await (const x of G) {\n    mark("saw", x);\n    if (++seen > LIMIT) break;\n  }',
+  "throw": 'for await (const x of G) {\n    mark("saw", x);\n    if (++seen > LIMIT) throw new Failure(-1);\n  }',
+  "return":
+    'await (async () => {\n    for await (const x of G) {\n      mark("saw", x);\n      if (++seen > LIMIT) return;\n    }\n  })();',
+  "to-the-end": 'for await (const x of G) mark("saw", x);',
+  "break-behind-a-wait":
+    'for await (const x of G) {\n    await later(1);\n    mark("saw", x);\n    if (++seen > LIMIT) break;\n  }',
   "from-async": "mark(await (Array as any).fromAsync(G));",
-  "through-yield-star": "async function* outer(): SlowSteps {\n    try {\n      return yield* G;\n    } finally {\n      mark(\"outer closed\");\n    }\n  }\n  for await (const x of outer()) {\n    mark(\"saw\", x);\n    if (++seen > LIMIT) break;\n  }",
-  dropped: "let g: SlowSteps | undefined = G;\n  for (let i = 0; i <= LIMIT; i++) mark((await g.next()).value);\n  g = undefined;\n  Bun.gc(true);\n  await later(1);",
+  "through-yield-star":
+    'async function* outer(): SlowSteps {\n    try {\n      return yield* G;\n    } finally {\n      mark("outer closed");\n    }\n  }\n  for await (const x of outer()) {\n    mark("saw", x);\n    if (++seen > LIMIT) break;\n  }',
+  dropped:
+    "let g: SlowSteps | undefined = G;\n  for (let i = 0; i <= LIMIT; i++) mark((await g.next()).value);\n  g = undefined;\n  Bun.gc(true);\n  await later(1);",
 };
 
 export function generate(random: Random): string {
@@ -299,7 +358,11 @@ return n;
     );
     const start = random.between(0, 9);
     const make = `steps${id}(${start})`;
-    const way = random.weighted([[5, "requests"], [4, "consumer"], [isAsync ? 3 : 0, "all-at-once"]] as const);
+    const way = random.weighted([
+      [5, "requests"],
+      [4, "consumer"],
+      [isAsync ? 3 : 0, "all-at-once"],
+    ] as const);
     let body: string;
     if (way === "consumer") {
       const table = isAsync ? slowConsumers : consumers;
@@ -331,7 +394,9 @@ return n;
             ? `const g = ${make};\n  ${requests.map(request => `await slowStep(${label(request)}, ${request});`).join("\n  ")}`
             : `const g = ${make};\n  current = g;\n  ${requests.map(request => `step(${label(request)}, () => ${request});`).join("\n  ")}\n  current = undefined;`;
     }
-    text.push(`${isAsync ? "async " : ""}function scene${id}(): ${isAsync ? "Promise<void>" : "void"} {\n  ${body}\n  flush("${id}");\n}`);
+    text.push(
+      `${isAsync ? "async " : ""}function scene${id}(): ${isAsync ? "Promise<void>" : "void"} {\n  ${body}\n  flush("${id}");\n}`,
+    );
     calls.push(`${isAsync ? "await " : ""}scene${id}();`);
   }
   text.push(calls.join("\n"));

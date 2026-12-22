@@ -51,7 +51,9 @@ for (let round = 0; round < 3; round++) {
   console.log(down(0));
 }
 // An error that a function throws for want of room for its own frame names whoever called it first, so these are the calls that found none.
-const thrownAtTheCall = stacks.filter(stack => stack.split("\n")[1].trimStart().startsWith(`at ${compares.name} `)).length;
+const thrownAtTheCall = stacks.filter(stack =>
+  stack.split("\n")[1].trimStart().startsWith(`at ${compares.name} `),
+).length;
 // On Windows x64 every one of those calls finds room.
 const mayFindRoom = process.platform === "win32" && process.arch === "x64";
 console.log(thrownAtTheCall > 0 || mayFindRoom, strange.length ? strange[0] : "nothing strange");

@@ -1,5 +1,10 @@
-function* pair(a: number, b: number) { yield a; yield b; }
-function slow(list: number[]): number { return list.length * 1000 + list[0]; }
+function* pair(a: number, b: number) {
+  yield a;
+  yield b;
+}
+function slow(list: number[]): number {
+  return list.length * 1000 + list[0];
+}
 const table: any[] = [
   (first: number, ...rest: number[]): number => {
     let total = 0;

@@ -1,2 +1,4 @@
 let count = 0;
-export function last() { return "last " + ++count; }
+export function last() {
+  return "last " + ++count;
+}

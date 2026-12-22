@@ -11,6 +11,24 @@ function flatten(matrix) {
   }
   return out.join(" ") + " = " + out.length;
 }
-console.log(flatten([[1, 2, 3], [4, 5, 6], [7, 8, 9]]));
-console.log(flatten([[5, 10, 15], [20, 25, 30], [0, -1, 1]]));
-console.log(flatten([[1, 0, 0], [0, 1, 0], [0, 0, 1]]));
+console.log(
+  flatten([
+    [1, 2, 3],
+    [4, 5, 6],
+    [7, 8, 9],
+  ]),
+);
+console.log(
+  flatten([
+    [5, 10, 15],
+    [20, 25, 30],
+    [0, -1, 1],
+  ]),
+);
+console.log(
+  flatten([
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ]),
+);

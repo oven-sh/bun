@@ -4,10 +4,16 @@
 const decoded = text => Buffer.from(text).toString();
 function outcome(error) {
   const message = String(error.message);
-  return message.includes("bun compile differs from bun run here") ? "refused: " + message.split(" was not compiled")[0] : error.name;
+  return message.includes("bun compile differs from bun run here")
+    ? "refused: " + message.split(" was not compiled")[0]
+    : error.name;
 }
 function attempt(text) {
-  try { console.log(text + ": " + (0, eval)(decoded(text))); } catch (error) { console.log(text + ": " + outcome(error)); }
+  try {
+    console.log(text + ": " + (0, eval)(decoded(text)));
+  } catch (error) {
+    console.log(text + ": " + outcome(error));
+  }
 }
 attempt("typeof Bun.sql");
 attempt("Bun.sql.name + Bun.sql.length");

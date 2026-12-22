@@ -1,5 +1,6 @@
 // Each loop makes the first object of its own Object.create() and stores into it: the guards of such objects begin inside the loop.
-const say = (...values) => console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
+const say = (...values) =>
+  console.log(...values.map(value => (typeof value === "string" ? value : JSON.stringify(value))));
 const attempt = body => {
   try {
     return body();
@@ -9,8 +10,13 @@ const attempt = body => {
 };
 
 function belowLiteral(count) {
-  const proto = { m() { return this.tag; } };
-  let sum = 0, last;
+  const proto = {
+    m() {
+      return this.tag;
+    },
+  };
+  let sum = 0,
+    last;
   for (let i = 0; i < count; i++) {
     const o = Object.create(proto);
     o.tag = i;
@@ -23,7 +29,14 @@ function belowLiteral(count) {
 
 function belowSetter(count) {
   const seen = [];
-  const proto = { set tag(value) { seen.push(value); }, get tag() { return "got"; } };
+  const proto = {
+    set tag(value) {
+      seen.push(value);
+    },
+    get tag() {
+      return "got";
+    },
+  };
   let last;
   for (let i = 0; i < count; i++) {
     const o = Object.create(proto);
@@ -48,7 +61,8 @@ function belowReadOnly(count) {
 
 function belowReadOnlyStrict(count) {
   const proto = Object.freeze({ tag: "frozen" });
-  let failures = 0, last;
+  let failures = 0,
+    last;
   for (let i = 0; i < count; i++) {
     const o = Object.create(proto);
     try {
@@ -64,7 +78,15 @@ function belowReadOnlyStrict(count) {
 
 function belowTwo(count) {
   const seen = [];
-  const protos = [{ a: 1 }, { set tag(value) { seen.push(value); } }, { b: 2 }];
+  const protos = [
+    { a: 1 },
+    {
+      set tag(value) {
+        seen.push(value);
+      },
+    },
+    { b: 2 },
+  ];
   let keys = "";
   for (let i = 0; i < count; i++) {
     const o = Object.create(protos[i % 3]);
@@ -80,7 +102,13 @@ function setterComes(count) {
   let own = 0;
   for (let i = 0; i < count; i++) {
     const o = Object.create(proto);
-    if (i === 40) Object.defineProperty(proto, "tag", { set(value) { seen.push(value); }, configurable: true });
+    if (i === 40)
+      Object.defineProperty(proto, "tag", {
+        set(value) {
+          seen.push(value);
+        },
+        configurable: true,
+      });
     if (i === 60) delete proto.tag;
     o.tag = i;
     own += Object.hasOwn(o, "tag");
@@ -96,7 +124,12 @@ function setterComesAbove(count) {
   for (let i = 0; i < count; i++) {
     const o = Object.create(proto);
     o.first = i;
-    if (i === 10) Object.defineProperty(top, "second", { set(value) { seen.push([this === o, value]); } });
+    if (i === 10)
+      Object.defineProperty(top, "second", {
+        set(value) {
+          seen.push([this === o, value]);
+        },
+      });
     o.second = i;
     own += Object.keys(o).length;
   }
@@ -117,7 +150,11 @@ function readOnlyComes(count) {
 
 function linkChanges(count) {
   const seen = [];
-  const other = { set tag(value) { seen.push(value); } };
+  const other = {
+    set tag(value) {
+      seen.push(value);
+    },
+  };
   const proto = { m() {} };
   let own = 0;
   for (let i = 0; i < count; i++) {
@@ -163,15 +200,23 @@ function closedToNamesStrict(count) {
 
 function belowProxy(count) {
   const log = [];
-  const proto = new Proxy({ inner: 1 }, {
-    set(target, name, value, receiver) {
-      log.push(String(name));
-      return Reflect.defineProperty(receiver, name, { value: [value], writable: true, enumerable: true, configurable: true });
+  const proto = new Proxy(
+    { inner: 1 },
+    {
+      set(target, name, value, receiver) {
+        log.push(String(name));
+        return Reflect.defineProperty(receiver, name, {
+          value: [value],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      },
+      get(target, name, receiver) {
+        return typeof name === "string" && name === "absent" ? "trapped" : Reflect.get(target, name, receiver);
+      },
     },
-    get(target, name, receiver) {
-      return typeof name === "string" && name === "absent" ? "trapped" : Reflect.get(target, name, receiver);
-    },
-  });
+  );
   let last;
   for (let i = 0; i < count; i++) {
     const o = Object.create(proto);
@@ -182,7 +227,26 @@ function belowProxy(count) {
 }
 
 function belowOtherKinds(count) {
-  const protos = [null, function f() {}, [1, 2, 3], new Uint8Array(2), new Map(), class A {}, class B { set tag(v) { this._v = v; } }.prototype, Error.prototype, new Date(0), /x/g, Promise.prototype, arguments, globalThis, Symbol.prototype];
+  const protos = [
+    null,
+    function f() {},
+    [1, 2, 3],
+    new Uint8Array(2),
+    new Map(),
+    class A {},
+    class B {
+      set tag(v) {
+        this._v = v;
+      }
+    }.prototype,
+    Error.prototype,
+    new Date(0),
+    /x/g,
+    Promise.prototype,
+    arguments,
+    globalThis,
+    Symbol.prototype,
+  ];
   const found = [];
   for (let i = 0; i < count; i++) {
     const proto = protos[i % protos.length];
@@ -278,7 +342,13 @@ function create(proto, i) {
   return o;
 }
 function throughFunction(count) {
-  const first = { kind: "first" }, second = { kind: "second", set tag(value) { this.seen = value; } };
+  const first = { kind: "first" },
+    second = {
+      kind: "second",
+      set tag(value) {
+        this.seen = value;
+      },
+    };
   let keys = "";
   for (let i = 0; i < count; i++) {
     const o = create(i & 1 ? second : first, i);
@@ -299,7 +369,8 @@ function thrownAway(count) {
 }
 
 function failingPrototype(count) {
-  let failures = 0, made = 0;
+  let failures = 0,
+    made = 0;
   for (let i = 0; i < count; i++) {
     try {
       const o = Object.create(i % 5 === 4 ? i : null);
@@ -312,6 +383,33 @@ function failingPrototype(count) {
   return [failures, made];
 }
 
-for (const body of [belowLiteral, belowSetter, belowReadOnly, belowReadOnlyStrict, belowTwo, setterComes, setterComesAbove, readOnlyComes, linkChanges, closedToNames, closedToNamesStrict, belowProxy, belowOtherKinds, deletedNames, manyNames, specialNames, valuesOfEveryKind, nestedLoops, throughFunction, thrownAway, failingPrototype]) {
-  for (const count of [1, 2, 120]) say(body.name, count, attempt(() => body(count)));
+for (const body of [
+  belowLiteral,
+  belowSetter,
+  belowReadOnly,
+  belowReadOnlyStrict,
+  belowTwo,
+  setterComes,
+  setterComesAbove,
+  readOnlyComes,
+  linkChanges,
+  closedToNames,
+  closedToNamesStrict,
+  belowProxy,
+  belowOtherKinds,
+  deletedNames,
+  manyNames,
+  specialNames,
+  valuesOfEveryKind,
+  nestedLoops,
+  throughFunction,
+  thrownAway,
+  failingPrototype,
+]) {
+  for (const count of [1, 2, 120])
+    say(
+      body.name,
+      count,
+      attempt(() => body(count)),
+    );
 }

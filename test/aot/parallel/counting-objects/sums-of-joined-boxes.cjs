@@ -30,4 +30,5 @@ function count(list) {
   for (const word of list) r[word] = (r[word] ?? 0) + 1;
   return r;
 }
-for (let k = 0; k < 3; k++) console.log(run(add), run(subtract), run(step), run(turned), JSON.stringify(count(words.concat(words, "a"))));
+for (let k = 0; k < 3; k++)
+  console.log(run(add), run(subtract), run(step), run(turned), JSON.stringify(count(words.concat(words, "a"))));

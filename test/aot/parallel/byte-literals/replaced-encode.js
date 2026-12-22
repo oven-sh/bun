@@ -7,7 +7,9 @@ function make() {
 }
 console.log("before |", make());
 try {
-  TextEncoder.prototype.encode = function (input) { return "the replacement got " + input; };
+  TextEncoder.prototype.encode = function (input) {
+    return "the replacement got " + input;
+  };
   console.log("stored");
 } catch (error) {
   console.log("stored throws", error.name);

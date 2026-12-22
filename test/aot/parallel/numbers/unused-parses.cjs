@@ -6,7 +6,12 @@ class Shape {
   }
 }
 const log = [];
-const object = { toString() { log.push("text"); return "7"; } };
+const object = {
+  toString() {
+    log.push("text");
+    return "7";
+  },
+};
 function parsesUnused(shape, value) {
   let sum = 0;
   for (let k = 0; k < 4; k++) {
@@ -17,7 +22,12 @@ function parsesUnused(shape, value) {
   }
   return sum;
 }
-console.log(parsesUnused(new Shape(3), 1.5), parsesUnused(new Shape(), object), parsesUnused(new Shape(null), "0x10"), log.length);
+console.log(
+  parsesUnused(new Shape(3), 1.5),
+  parsesUnused(new Shape(), object),
+  parsesUnused(new Shape(null), "0x10"),
+  log.length,
+);
 try {
   parsesUnused(new Shape(true), Symbol("s"));
 } catch (error) {

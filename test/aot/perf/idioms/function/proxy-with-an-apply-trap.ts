@@ -1,7 +1,9 @@
 // A function wrapped in a Proxy whose apply trap looks at the arguments and passes them on: a guard round a timer, a spy, a logger.
 import { nextTurns } from "../host.ts";
 const longest = 2147483647;
-function schedule(callback: () => void, delay: number, tag: number): number { return delay + tag + (callback === nothing ? 1 : 0); }
+function schedule(callback: () => void, delay: number, tag: number): number {
+  return delay + tag + (callback === nothing ? 1 : 0);
+}
 function nothing(): void {}
 const guarded: typeof schedule = new Proxy(schedule, {
   apply(target, receiver, list: [() => void, number, number]) {

@@ -1,4 +1,7 @@
-function* pick(): Generator<number> { yield 2; yield 4; }
+function* pick(): Generator<number> {
+  yield 2;
+  yield 4;
+}
 function drive(times: number): number {
   let sum = 0;
   let text = "";

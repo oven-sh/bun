@@ -18,7 +18,14 @@ function show(tag, room) {
   } catch (e) {
     read = "throws " + e.constructor.name;
   }
-  console.log(tag, room.kelvin, read, Object.keys(room).join(), Object.hasOwn(room, "celsius"), JSON.stringify(Object.getOwnPropertyDescriptor(room, "celsius")));
+  console.log(
+    tag,
+    room.kelvin,
+    read,
+    Object.keys(room).join(),
+    Object.hasOwn(room, "celsius"),
+    JSON.stringify(Object.getOwnPropertyDescriptor(room, "celsius")),
+  );
 }
 function tryWarm(room, c) {
   try {
@@ -28,9 +35,7 @@ function tryWarm(room, c) {
   }
 }
 const rooms = [new Room(1), new Room(2), new Room(3)];
-for (let i = 0;i < 5; i++)
-  for (const r of rooms)
-    tryWarm(r, i);
+for (let i = 0; i < 5; i++) for (const r of rooms) tryWarm(r, i);
 show("before", rooms[0]);
 const room = rooms[0];
 show("attacked", rooms[0]);

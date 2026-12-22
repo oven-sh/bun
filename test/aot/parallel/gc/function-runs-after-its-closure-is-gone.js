@@ -3,15 +3,27 @@ function names(stack, ...candidates) {
   return candidates.filter(candidate => stack.includes(candidate)).join() || "neither";
 }
 
-function declared() { return new Error("x").stack; }
+function declared() {
+  return new Error("x").stack;
+}
 declared.displayName = "ShownForDeclaration";
 const arrow = () => new Error("x").stack;
 arrow.displayName = "ShownForArrow";
-const expression = function () { return new Error("x").stack; };
+const expression = function () {
+  return new Error("x").stack;
+};
 expression.displayName = "ShownForExpression";
-class Made { constructor() { this.stack = new Error("x").stack; } }
+class Made {
+  constructor() {
+    this.stack = new Error("x").stack;
+  }
+}
 Made.displayName = "ShownForClass";
-const holder = { method() { return new Error("x").stack; } };
+const holder = {
+  method() {
+    return new Error("x").stack;
+  },
+};
 holder.method.displayName = "ShownForMethod";
 
 function fill(depth) {

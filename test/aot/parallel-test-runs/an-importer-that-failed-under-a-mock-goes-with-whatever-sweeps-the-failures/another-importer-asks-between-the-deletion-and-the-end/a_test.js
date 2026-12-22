@@ -1,7 +1,18 @@
 const { test, vi } = require("bun:test");
 const key = require.resolve("./lib.cjs");
-const say = async (at, load) => { let said; try { said = (await load()).seen(); } catch (error) { said = error.name; } console.log("SAID", at, said); };
-const fail = async () => { await 0; throw new RangeError("late"); };
+const say = async (at, load) => {
+  let said;
+  try {
+    said = (await load()).seen();
+  } catch (error) {
+    said = error.name;
+  }
+  console.log("SAID", at, said);
+};
+const fail = async () => {
+  await 0;
+  throw new RangeError("late");
+};
 test("t", async () => {
   vi.doMock("./lib.cjs", fail);
   await say("in front", () => import("./user.mjs"));

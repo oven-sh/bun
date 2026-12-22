@@ -1,6 +1,12 @@
 import { mock, test, vi } from "bun:test";
-const say = () => import("./slow.mjs").then(held => held.get(), error => error.message);
-const begun = new Promise(tell => { globalThis.tellThatBodyHasBegun = tell; });
+const say = () =>
+  import("./slow.mjs").then(
+    held => held.get(),
+    error => error.message,
+  );
+const begun = new Promise(tell => {
+  globalThis.tellThatBodyHasBegun = tell;
+});
 const gate = Promise.withResolvers();
 globalThis.gate = gate.promise;
 test("t", async () => {

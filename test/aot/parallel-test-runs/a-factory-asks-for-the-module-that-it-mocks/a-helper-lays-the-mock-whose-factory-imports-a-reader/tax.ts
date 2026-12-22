@@ -1,3 +1,5 @@
 export const rate = "real rate";
 export const fee = "real fee";
-export function total() { return rate + " and " + fee; }
+export function total() {
+  return rate + " and " + fee;
+}

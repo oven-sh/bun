@@ -1,6 +1,10 @@
 var held;
-function peek() { return typeof held + " " + held.length; }
-function same(x) { return x; }
+function peek() {
+  return typeof held + " " + held.length;
+}
+function same(x) {
+  return x;
+}
 const later = [];
 later.push(peek);
 const kept = { read: peek };

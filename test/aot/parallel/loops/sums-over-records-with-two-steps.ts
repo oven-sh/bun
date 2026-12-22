@@ -141,7 +141,20 @@ function sumOf(word: number, by: number): string {
 }
 
 const none = process.argv.length >> 8;
-const words = [~none, none, 1 | none, 2147483647 - none, -2147483648 + none, 0x55555555 ^ none, -1431655766 - none, 0xf0f0f0f0 + none, 4294967295 - none, 2 ** 40 + 12345 + none, 2 ** 33 + none, -(2 ** 35) - 1 - none];
+const words = [
+  ~none,
+  none,
+  1 | none,
+  2147483647 - none,
+  -2147483648 + none,
+  0x55555555 ^ none,
+  -1431655766 - none,
+  0xf0f0f0f0 + none,
+  4294967295 - none,
+  2 ** 40 + 12345 + none,
+  2 ** 33 + none,
+  -(2 ** 35) - 1 - none,
+];
 for (const word of words) {
   said.push(firstOfForty(word), firstOfFifty(word), roomForAll(word), besideShifts(word), besideMasks(word));
   said.push(backward(word), byThrees(word), sumOf(word, word));

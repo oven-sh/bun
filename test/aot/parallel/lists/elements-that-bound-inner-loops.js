@@ -3,22 +3,50 @@ function make(list) {
   return {
     less: limit => {
       let found = 0;
-      for (let i = 1; i < limit && i < 6; i++) for (const row of list) { let turn = 0; for (;;) { if (turn++ > 3) break; if (turn < row) found++; } }
+      for (let i = 1; i < limit && i < 6; i++)
+        for (const row of list) {
+          let turn = 0;
+          for (;;) {
+            if (turn++ > 3) break;
+            if (turn < row) found++;
+          }
+        }
       return found;
     },
     lessOrEqual: limit => {
       let found = 0;
-      for (let i = 1; i < limit && i < 6; i++) for (const row of list) { let turn = 0; for (;;) { if (turn++ > 3) break; if (row <= turn) found++; } }
+      for (let i = 1; i < limit && i < 6; i++)
+        for (const row of list) {
+          let turn = 0;
+          for (;;) {
+            if (turn++ > 3) break;
+            if (row <= turn) found++;
+          }
+        }
       return found;
     },
     greater: limit => {
       let found = 0;
-      for (let i = 1; i < limit && i < 6; i++) for (const row of list) { let turn = 0; for (;;) { if (turn++ > 3) break; if (row > 7) found++; } }
+      for (let i = 1; i < limit && i < 6; i++)
+        for (const row of list) {
+          let turn = 0;
+          for (;;) {
+            if (turn++ > 3) break;
+            if (row > 7) found++;
+          }
+        }
       return found;
     },
     greaterOrEqual: limit => {
       let found = 0;
-      for (let i = 1; i < limit && i < 6; i++) for (const row of list) { let turn = 0; for (;;) { if (turn++ > 3) break; if (turn >= row) found++; } }
+      for (let i = 1; i < limit && i < 6; i++)
+        for (const row of list) {
+          let turn = 0;
+          for (;;) {
+            if (turn++ > 3) break;
+            if (turn >= row) found++;
+          }
+        }
       return found;
     },
   };
@@ -65,7 +93,9 @@ delete rows[1];
 note("a hole");
 rows.length = 5;
 note("longer");
-rows[1] = Infinity; rows[3] = -Infinity; rows[4] = -0;
+rows[1] = Infinity;
+rows[3] = -Infinity;
+rows[4] = -0;
 note("infinite");
 rows[2] = undefined;
 note("undefined");

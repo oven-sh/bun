@@ -1,1 +1,3 @@
-exports[["th", "en"].join("")] = function (resolve) { resolve(8); };
+exports[["th", "en"].join("")] = function (resolve) {
+  resolve(8);
+};

@@ -3,7 +3,15 @@
 require("./lib.cjs");
 module.exports = function () {
   const [child] = this.children;
-  return [this === module, Array.isArray(this.children), this.children.length, child.exports.a, child.parent === this, typeof this.loaded, typeof this.id].join();
+  return [
+    this === module,
+    Array.isArray(this.children),
+    this.children.length,
+    child.exports.a,
+    child.parent === this,
+    typeof this.loaded,
+    typeof this.id,
+  ].join();
 };
 console.log(module.exports());
 console.log(module.exports?.());

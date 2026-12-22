@@ -3,9 +3,14 @@
 Box = { size: "early" };
 namespace Box {
   export var depth = 1;
-  export function peek() { return depth; }
+  export function peek() {
+    return depth;
+  }
 }
 // @ts-ignore
 Level = { Old: "early" };
-enum Level { Low, High = "high" }
+enum Level {
+  Low,
+  High = "high",
+}
 console.log(JSON.stringify(Box), Box.peek(), JSON.stringify(Level));

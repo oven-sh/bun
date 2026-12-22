@@ -1,9 +1,19 @@
 // a list is searched by the stub for what is found by its bits, and for a text by its characters: the answers are those of the engine
 // Under: --aot-testing=ForceStraightCompilation: the closed ways give the same answers
-globalThis.report = value => { console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value)); };
+globalThis.report = value => {
+  console.log(typeof value === "string" ? JSON.stringify(value) : Object.is(value, -0) ? "-0" : String(value));
+};
 let calls = 0;
-function found(list, x) { const place = list.indexOf(x); calls++; return place; }
-function held(list, x) { const answer = list.includes(x); calls++; return answer; }
+function found(list, x) {
+  const place = list.indexOf(x);
+  calls++;
+  return place;
+}
+function held(list, x) {
+  const answer = list.includes(x);
+  calls++;
+  return answer;
+}
 const other = { indexOf: () => "a record", includes: () => "a record" };
 report(found(other, 1));
 report(held(other, 1));
@@ -53,11 +63,11 @@ report(found(["x", 1, null, key, "y"], 1));
 report(found(["x", , "y"], "y"));
 report(found(["ab" + String(calls - calls), "ab0"], "ab0"));
 const long = [];
-for (let i = 0;i < 40; i++) long[i] = "k" + i;
+for (let i = 0; i < 40; i++) long[i] = "k" + i;
 report(found(long, "k39"));
 report(found(long, "k40"));
 const exactly = [];
-for (let i = 0;i < 32; i++) exactly[i] = "k" + i;
+for (let i = 0; i < 32; i++) exactly[i] = "k" + i;
 report(found(exactly, "k31"));
 report(found(exactly, "k32"));
 report(held(exactly, "k0"));

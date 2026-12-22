@@ -23,4 +23,6 @@ async function run(sum) {
   const account = new Account(sum);
   console.log(await account.both(1, 2), await account.both(-sum, 5), account.sum);
 }
-run(0).then(() => run(100)).then(() => run(-7));
+run(0)
+  .then(() => run(100))
+  .then(() => run(-7));

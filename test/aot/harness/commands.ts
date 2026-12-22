@@ -74,12 +74,7 @@ export async function spawned(
     env = { BUN_JSC_useZombieMode: "1", ...env };
   // A child that hangs is killed here, and the signal fails the test. A test that merely timed out would leave it running.
   const timeout =
-    limit ??
-    (moreBuildFlags.length || isASAN
-      ? limitWithASAN
-      : collectsAtEveryAllocation(env)
-        ? 120_000
-        : limitOfARun);
+    limit ?? (moreBuildFlags.length || isASAN ? limitWithASAN : collectsAtEveryAllocation(env) ? 120_000 : limitOfARun);
   const start = performance.now();
   await using proc = Bun.spawn({
     cmd: throughAtOnce(cmd),

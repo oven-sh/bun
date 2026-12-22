@@ -10,7 +10,21 @@ export class Ledger {
     this.sums.set(name, (this.sums.get(name) ?? 0) + Number(parts[1]));
   }
   says(): string {
-    return this.names.join("+") + " " + this.sums.has("b") + " " + this.seen.has("a") + " " + this.sums.get("a") + " " + this.names.includes("b") + " " + this.names.indexOf("b") + " " + this.seen.size;
+    return (
+      this.names.join("+") +
+      " " +
+      this.sums.has("b") +
+      " " +
+      this.seen.has("a") +
+      " " +
+      this.sums.get("a") +
+      " " +
+      this.names.includes("b") +
+      " " +
+      this.names.indexOf("b") +
+      " " +
+      this.seen.size
+    );
   }
 }
 export function emptied(caches: Set<any>): number {
@@ -28,7 +42,17 @@ export function got(thing: any, key: () => any): unknown {
   return thing.get(key());
 }
 export function cut(text: any): string {
-  return text.trimStart() + "|" + text.trimLeft() + "|" + text.slice(1) + "|" + text.startsWith(" a") + "|" + text.indexOf("b");
+  return (
+    text.trimStart() +
+    "|" +
+    text.trimLeft() +
+    "|" +
+    text.slice(1) +
+    "|" +
+    text.startsWith(" a") +
+    "|" +
+    text.indexOf("b")
+  );
 }
 export function matched(pattern: any, text: string): unknown {
   return pattern.test(text) + " " + (pattern.exec(text) ?? ["none"])[0];

@@ -124,5 +124,6 @@ export function removeOwnFoldersWhenStopped() {
   if (removesOwnFoldersWhenStopped) return;
   removesOwnFoldersWhenStopped = true;
   process.on("exit", removeOwnFolders);
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => process.exit(128 + constants.signals[signal]));
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
+    process.on(signal, () => process.exit(128 + constants.signals[signal]));
 }

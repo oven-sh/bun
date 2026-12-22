@@ -3,6 +3,14 @@
 globalThis.runs = 0;
 globalThis.settled = [];
 for (const round of [1, 2, 3]) {
-  try { console.log("required", round, require("./thrower.cjs")); } catch (error) { console.log("require threw", round, error.message); }
+  try {
+    console.log("required", round, require("./thrower.cjs"));
+  } catch (error) {
+    console.log("require threw", round, error.message);
+  }
 }
-process.on("beforeExit", () => { if (globalThis.settled.length) console.log(globalThis.settled.sort().join("\n") + "\nruns in all: " + globalThis.runs); globalThis.settled = []; });
+process.on("beforeExit", () => {
+  if (globalThis.settled.length)
+    console.log(globalThis.settled.sort().join("\n") + "\nruns in all: " + globalThis.runs);
+  globalThis.settled = [];
+});

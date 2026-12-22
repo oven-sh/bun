@@ -3,7 +3,13 @@ vi.mock("./place.mjs", async () => {
   const own = await import("./place.mjs");
   return { ...own, rate: 9 };
 });
-const say = (name, it) => console.log("SAID", name, it.rate, [it.later(), it.defaulted(), it.resolved(), it.made()].join(" ").replaceAll(import.meta.dir, "HERE"));
+const say = (name, it) =>
+  console.log(
+    "SAID",
+    name,
+    it.rate,
+    [it.later(), it.defaulted(), it.resolved(), it.made()].join(" ").replaceAll(import.meta.dir, "HERE"),
+  );
 test("the original has an import.meta of its own", async () => {
   say("mocked", await import("./place.mjs"));
   const actual = await vi.importActual("./place.mjs");

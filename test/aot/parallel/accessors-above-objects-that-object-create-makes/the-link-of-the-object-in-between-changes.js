@@ -1,17 +1,30 @@
 const reply = {
-  get code() { return this.out.code; },
-  set code(value) { this.out.code = value; },
-  get sent() { return this.out.sent; },
-  get text() { return this.kept; },
+  get code() {
+    return this.out.code;
+  },
+  set code(value) {
+    this.out.code = value;
+  },
+  get sent() {
+    return this.out.sent;
+  },
+  get text() {
+    return this.kept;
+  },
   set text(value) {
     this.kept = value;
-    if (value == null) { this.code = 204; return; }
+    if (value == null) {
+      this.code = 204;
+      return;
+    }
     if (!this.sent) this.code = 200;
     this.size = value.length;
   },
 };
 class Server {
-  constructor() { this.reply = Object.create(reply); }
+  constructor() {
+    this.reply = Object.create(reply);
+  }
   make(out) {
     const made = Object.create(this.reply);
     made.server = this;
@@ -29,7 +42,19 @@ function turn(i) {
 }
 for (let i = 0; i < 120; i++) {
   if (i === 60) {
-    Object.setPrototypeOf(server.reply, { get code() { return 1; }, set code(value) { }, get text() { return "elsewhere"; }, set text(value) { this.size = 9; }, sent: "no accessor" });
+    Object.setPrototypeOf(server.reply, {
+      get code() {
+        return 1;
+      },
+      set code(value) {},
+      get text() {
+        return "elsewhere";
+      },
+      set text(value) {
+        this.size = 9;
+      },
+      sent: "no accessor",
+    });
   }
   const line = turn(i);
   if (i < 2 || (i >= 59 && i < 63) || i === 119) lines.push(i + ": " + line);

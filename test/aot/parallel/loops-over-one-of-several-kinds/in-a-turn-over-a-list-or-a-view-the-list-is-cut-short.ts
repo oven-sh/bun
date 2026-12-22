@@ -1,7 +1,15 @@
 // What was found in front of the loop says nothing of the turns behind the deed.
 const show = (value: any): string => {
   try {
-    return Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : typeof value === "function" ? "function" : String(value);
+    return Object.is(value, -0)
+      ? "-0"
+      : typeof value === "bigint"
+        ? value + "n"
+        : typeof value === "string"
+          ? JSON.stringify(value)
+          : typeof value === "function"
+            ? "function"
+            : String(value);
   } catch (error) {
     return "cannot be shown";
   }
@@ -26,4 +34,8 @@ function sum(xs: Float64Array | number[]): unknown {
   }
   return s;
 }
-for (let round = 0; round < 3; round++) console.log(attempt(() => sum(hidden([1.5, 2, 3, 4]))), attempt(() => sum(hidden(new Float64Array([1.5, 2, 3, 4])))));
+for (let round = 0; round < 3; round++)
+  console.log(
+    attempt(() => sum(hidden([1.5, 2, 3, 4]))),
+    attempt(() => sum(hidden(new Float64Array([1.5, 2, 3, 4])))),
+  );

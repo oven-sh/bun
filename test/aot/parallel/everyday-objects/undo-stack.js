@@ -16,7 +16,10 @@ function edit(text, steps) {
       if (command) (command[0](), done.push(command));
     } else {
       const before = text;
-      run(() => (text = before + step), () => (text = before));
+      run(
+        () => (text = before + step),
+        () => (text = before),
+      );
     }
   }
   return text + " " + done.length + redo.length;

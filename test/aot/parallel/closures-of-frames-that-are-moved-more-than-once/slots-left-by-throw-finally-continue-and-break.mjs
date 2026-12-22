@@ -1,4 +1,6 @@
-function pick(i) { return i & 1 ? 3 : 5; }
+function pick(i) {
+  return i & 1 ? 3 : 5;
+}
 function takes(job, weight) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
@@ -22,7 +24,13 @@ function maker(count) {
   for (let i = 0; i < count; i++) {
     const t = i;
     try {
-      sum = (sum + borrows((x) => { if (x && x % 3 === 0) throw t; return x + t; }, i)) | 0;
+      sum =
+        (sum +
+          borrows(x => {
+            if (x && x % 3 === 0) throw t;
+            return x + t;
+          }, i)) |
+        0;
     } catch (e) {
       sum = (sum + e * 100) | 0;
       continue;

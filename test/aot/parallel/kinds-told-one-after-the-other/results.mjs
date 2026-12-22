@@ -53,7 +53,14 @@ function byName(vs) {
 }
 
 function withGetter(v) {
-  if (v & 1) return { kind: 1, get v() { reads++; return v; } };
+  if (v & 1)
+    return {
+      kind: 1,
+      get v() {
+        reads++;
+        return v;
+      },
+    };
   if (v & 2) return { kind: 2, v };
   return { v, kind: 3 };
 }
@@ -110,6 +117,7 @@ for (let turn = 0; turn < 30; turn++) {
   kept.length = 0;
   for (const vs of [whole, mixed]) {
     const results = [byConditional(vs), byIf(vs), byName(vs), byRepeatedRead(vs), byAnswer(vs), assignedTwice(vs)];
-    if (turn % 29 === 0) console.log(results.join(" | "), reads, kept.length, JSON.stringify(kept.slice(0, 2)), JSON.stringify(last));
+    if (turn % 29 === 0)
+      console.log(results.join(" | "), reads, kept.length, JSON.stringify(kept.slice(0, 2)), JSON.stringify(last));
   }
 }

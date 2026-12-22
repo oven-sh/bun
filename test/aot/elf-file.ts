@@ -1,7 +1,16 @@
 import { readFileSync } from "node:fs";
 
 const programHeaderType = { load: 1, dynamic: 2, stack: 0x6474e551 };
-const dynamicTag = { needed: 1, hash: 4, stringTable: 5, symbolTable: 6, libraryPath: 15, runPath: 29, earlyInitializersSize: 33, packedRelocationsSize: 35 };
+const dynamicTag = {
+  needed: 1,
+  hash: 4,
+  stringTable: 5,
+  symbolTable: 6,
+  libraryPath: 15,
+  runPath: 29,
+  earlyInitializersSize: 33,
+  packedRelocationsSize: 35,
+};
 const mayExecute = 1;
 const endOfPage = (address: number) => Math.ceil(address / 4096) * 4096;
 
@@ -22,13 +31,21 @@ export const [stackMayBeRead, stackMayBeWritten] = [4, 2];
 
 export function readElfFile(path: string): ElfFile {
   const file = readFileSync(path);
-  if (file.readUInt32BE(0) !== 0x7f454c46 || file[4] !== 2 || file[5] !== 1) throw new Error(path + " is not a little-endian ELF64 file");
+  if (file.readUInt32BE(0) !== 0x7f454c46 || file[4] !== 2 || file[5] !== 1)
+    throw new Error(path + " is not a little-endian ELF64 file");
   const word = (offset: number) => Number(file.readBigUInt64LE(offset));
   const headersAt = word(32);
   const headerSize = file.readUInt16LE(54);
   const headers = Array.from({ length: file.readUInt16LE(56) }, (_, index) => {
     const at = headersAt + index * headerSize;
-    return { type: file.readUInt32LE(at), flags: file.readUInt32LE(at + 4), offset: word(at + 8), address: word(at + 16), size: word(at + 32), sizeInMemory: word(at + 40) };
+    return {
+      type: file.readUInt32LE(at),
+      flags: file.readUInt32LE(at + 4),
+      offset: word(at + 8),
+      address: word(at + 16),
+      size: word(at + 32),
+      sizeInMemory: word(at + 40),
+    };
   });
   const loads = headers.filter(header => header.type === programHeaderType.load);
   const offsetOf = (address: number) => {
@@ -40,10 +57,12 @@ export function readElfFile(path: string): ElfFile {
 
   const entries: { tag: number; value: number }[] = [];
   const dynamic = headers.find(header => header.type === programHeaderType.dynamic);
-  for (let at = dynamic?.offset ?? 0; dynamic && at < dynamic.offset + dynamic.size && word(at) !== 0; at += 16) entries.push({ tag: word(at), value: word(at + 8) });
+  for (let at = dynamic?.offset ?? 0; dynamic && at < dynamic.offset + dynamic.size && word(at) !== 0; at += 16)
+    entries.push({ tag: word(at), value: word(at + 8) });
   const valueOf = (tag: number) => entries.find(entry => entry.tag === tag)?.value;
   const strings = valueOf(dynamicTag.stringTable);
-  const namesOf = (tag: number) => entries.filter(entry => entry.tag === tag).map(entry => textAt(offsetOf(strings!) + entry.value));
+  const namesOf = (tag: number) =>
+    entries.filter(entry => entry.tag === tag).map(entry => textAt(offsetOf(strings!) + entry.value));
 
   const importedSymbols = new Set<string>();
   const symbols = valueOf(dynamicTag.symbolTable);
@@ -63,11 +82,17 @@ export function readElfFile(path: string): ElfFile {
     importedSymbols,
     earlyInitializers: (valueOf(dynamicTag.earlyInitializersSize) ?? 0) / 8,
     packedRelocationsSize: valueOf(dynamicTag.packedRelocationsSize) ?? 0,
-    largestPartThatStartsAsZeros: Math.max(...loads.map(load => endOfPage(load.address + load.sizeInMemory) - endOfPage(load.address + load.size))),
+    largestPartThatStartsAsZeros: Math.max(
+      ...loads.map(load => endOfPage(load.address + load.sizeInMemory) - endOfPage(load.address + load.size)),
+    ),
     countInCode: pattern =>
       loads
         .filter(load => load.flags & mayExecute)
-        .reduce((sum, load) => sum + (file.toString("latin1", load.offset, load.offset + load.size).match(pattern)?.length ?? 0), 0),
+        .reduce(
+          (sum, load) =>
+            sum + (file.toString("latin1", load.offset, load.offset + load.size).match(pattern)?.length ?? 0),
+          0,
+        ),
     contains: text => file.includes(text),
   };
 }

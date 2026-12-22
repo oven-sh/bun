@@ -161,7 +161,9 @@ export function generate(random: Random): string {
     if (closedInOpenPart) lines.push(`${crate}.${random.pick(["before", "after"])}${scene} = ${closedInOpenPart};`);
     if (random.chance(0.15)) lines.push(`${crate}.self${scene} = ${crate};`);
     if (random.chance(0.15))
-      lines.push(`(${crate} as any).held${scene} = ${random.pick(["7", '"stranger"', `{ toJSON() { note("stranger"); return 0; } }`, "null"])};`);
+      lines.push(
+        `(${crate} as any).held${scene} = ${random.pick(["7", '"stranger"', `{ toJSON() { note("stranger"); return 0; } }`, "null"])};`,
+      );
 
     const calls = random.between(2, 4);
     for (let call = 1; call <= calls; call++) {

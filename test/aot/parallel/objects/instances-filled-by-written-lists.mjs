@@ -57,7 +57,12 @@ function sum(counters, times) {
   return total;
 }
 const counters = [new Counter(1), new Counter(2), new Counter(4)];
-print(sum(counters, 30), counters[0].method, Object.keys(counters[1]), attempt(() => new Counter(7)));
+print(
+  sum(counters, 30),
+  counters[0].method,
+  Object.keys(counters[1]),
+  attempt(() => new Counter(7)),
+);
 Object.defineProperty(Counter.prototype, "last", { set: value => print("last", value), configurable: true });
 const late = new Counter(9);
 print(late.last, late.count, Object.keys(late));
@@ -86,5 +91,9 @@ class Child extends Parent {
   }
 }
 const family = [new Parent(), new Child()];
-print(family.map(one => Object.keys(one)), family[1].info, family[0].info);
+print(
+  family.map(one => Object.keys(one)),
+  family[1].info,
+  family[0].info,
+);
 console.log(printed.join("\n"));

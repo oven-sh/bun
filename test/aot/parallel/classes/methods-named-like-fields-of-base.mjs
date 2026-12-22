@@ -1,6 +1,11 @@
 // The objects of a class have fields under names that are methods of the classes below it. An instance of a class below has that class's own layout, though it lists fewer fields.
 const notes = [];
-const show = value => (typeof value === "function" ? "function" : Array.isArray(value) ? "[" + value.join() + "]" : typeof value + " " + String(value));
+const show = value =>
+  typeof value === "function"
+    ? "function"
+    : Array.isArray(value)
+      ? "[" + value.join() + "]"
+      : typeof value + " " + String(value);
 const note = value => void notes.push(show(value));
 const key = name => name;
 

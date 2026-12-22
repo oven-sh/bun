@@ -1,4 +1,8 @@
-class Place extends URL { get tag() { return "place"; } }
+class Place extends URL {
+  get tag() {
+    return "place";
+  }
+}
 const box = { v: "first" };
 const list = JSON.parse("[]");
 list[0] = box;

@@ -1,6 +1,12 @@
 // No turn of either loop does anything to the view: another thread lengthens the memory that it follows, and the loop ends when it sees that.
 const show = (value: any): string =>
-  Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : String(value);
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? value + "n"
+      : typeof value === "string"
+        ? JSON.stringify(value)
+        : String(value);
 function wait(view: Int32Array): number {
   let turns = 0;
   while (view[4] === undefined) turns++;

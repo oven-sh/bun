@@ -44,7 +44,8 @@ function moved(list: number[], from: any) {
 }
 function fields(from: any, step: number) {
   let s = 0;
-  for (let i = starts[from] | 0, turns = 0; i < 40 && turns < 30; i = (i + step) | 0, turns++) s = s + (objects[i]?.v ?? -1) + (objects[i & 7].v - objects[(i + 1) & 7].v);
+  for (let i = starts[from] | 0, turns = 0; i < 40 && turns < 30; i = (i + step) | 0, turns++)
+    s = s + (objects[i]?.v ?? -1) + (objects[i & 7].v - objects[(i + 1) & 7].v);
   return s;
 }
 function mixed(from: any) {
@@ -59,7 +60,17 @@ function mixed(from: any) {
 let line: (number | string)[] = [];
 for (let round = 0; round < 4; round++) {
   for (let from = 0; from < starts.length; from++) {
-    line.push(sumLate(doubles, from), sumLate(integers, from), last, nested(doubles, from), nested(integers, from), fields(from, (from & 3) - 1), mixed(from), moved(doubles, from), moved(integers, from));
+    line.push(
+      sumLate(doubles, from),
+      sumLate(integers, from),
+      last,
+      nested(doubles, from),
+      nested(integers, from),
+      fields(from, (from & 3) - 1),
+      mixed(from),
+      moved(doubles, from),
+      moved(integers, from),
+    );
   }
   console.log(line.join(" "));
   line = [];

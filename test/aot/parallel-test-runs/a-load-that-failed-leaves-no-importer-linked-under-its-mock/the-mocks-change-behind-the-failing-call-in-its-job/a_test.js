@@ -1,10 +1,14 @@
 import { test, vi } from "bun:test";
 test("it", async () => {
-  const said = [], made = [];
+  const said = [],
+    made = [];
   vi.doMock("./part.mjs", () => (made.push(5), { a: 5 }));
   const user = await import("./user.mjs");
   said.push(user.look());
-  const failing = import("./fails.mjs").then(() => "loaded", error => error.message);
+  const failing = import("./fails.mjs").then(
+    () => "loaded",
+    error => error.message,
+  );
   vi.doUnmock("./part.mjs");
   vi.doMock("./part.mjs", () => (made.push(6), { a: 6 }));
   said.push(await failing, globalThis.seen);

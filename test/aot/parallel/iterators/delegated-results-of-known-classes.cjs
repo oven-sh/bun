@@ -52,9 +52,53 @@ function drive(generator) {
   }
 }
 for (let turn = 0; turn < 3; turn++) {
-  drive(overNothing([holder, { *method(x, y) { yield [x, y]; } }, { method: nothing }, { method: one }]));
-  drive(overNumber([holder, { *method(x, y) { yield [x, y]; } }, { method: number }, { method: one }]));
-  drive(overList([holder, { *method(x, y) { yield [x, y]; } }, { method: list }, { method: one }]));
-  drive(overText([holder, { *method(x, y) { yield [x, y]; } }, { method: text }, { method: one }]));
+  drive(
+    overNothing([
+      holder,
+      {
+        *method(x, y) {
+          yield [x, y];
+        },
+      },
+      { method: nothing },
+      { method: one },
+    ]),
+  );
+  drive(
+    overNumber([
+      holder,
+      {
+        *method(x, y) {
+          yield [x, y];
+        },
+      },
+      { method: number },
+      { method: one },
+    ]),
+  );
+  drive(
+    overList([
+      holder,
+      {
+        *method(x, y) {
+          yield [x, y];
+        },
+      },
+      { method: list },
+      { method: one },
+    ]),
+  );
+  drive(
+    overText([
+      holder,
+      {
+        *method(x, y) {
+          yield [x, y];
+        },
+      },
+      { method: text },
+      { method: one },
+    ]),
+  );
 }
 console.log(out.join("\n"));

@@ -36,7 +36,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     if (url.pathname === "/json") return sendJson(res, 200, catalog(42));
     if (parts.length === 5 && parts[1] === "users" && parts[3] === "posts") {
       const query = url.searchParams;
-      return sendJson(res, 200, postPage(parts[2]!, parts[4]!, query.get("page"), query.get("limit"), query.get("sort")));
+      return sendJson(
+        res,
+        200,
+        postPage(parts[2]!, parts[4]!, query.get("page"), query.get("limit"), query.get("sort")),
+      );
     }
     if (parts.length === 3 && parts[1] === "async") return sendJson(res, 200, await summarize(Number(parts[2])));
     if (url.pathname === "/stream") {

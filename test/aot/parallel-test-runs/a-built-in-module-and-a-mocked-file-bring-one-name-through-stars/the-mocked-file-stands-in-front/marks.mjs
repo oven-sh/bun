@@ -1,1 +1,2 @@
-export const sep = "file", dash = 2;
+export const sep = "file",
+  dash = 2;

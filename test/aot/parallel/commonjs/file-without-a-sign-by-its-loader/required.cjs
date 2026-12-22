@@ -1,1 +1,6 @@
-console.log("required.cjs", (function () { return typeof this; })());
+console.log(
+  "required.cjs",
+  (function () {
+    return typeof this;
+  })(),
+);

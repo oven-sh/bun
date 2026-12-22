@@ -3,13 +3,22 @@
 const { Readable } = require("node:stream");
 const turns = Number(process.argv[2] ?? 3);
 let lines = [];
-const flagsName = Object.getOwnPropertySymbols(new Readable()._readableState).find(symbol => String(symbol) === "Symbol(kState)");
+const flagsName = Object.getOwnPropertySymbols(new Readable()._readableState).find(
+  symbol => String(symbol) === "Symbol(kState)",
+);
 const flagsOf = state => {
   const descriptor = Object.getOwnPropertyDescriptor(state, flagsName);
   const held = descriptor === undefined ? "absent" : "value" in descriptor ? descriptor.value : "an accessor";
   return typeof held === "object" && held !== null ? "an object" : String(held);
 };
-const shown = value => (value === null ? "null" : Buffer.isBuffer(value) ? "bytes " + value : typeof value === "string" ? JSON.stringify(value) : typeof value);
+const shown = value =>
+  value === null
+    ? "null"
+    : Buffer.isBuffer(value)
+      ? "bytes " + value
+      : typeof value === "string"
+        ? JSON.stringify(value)
+        : typeof value;
 const telling = (state, name, value) => ({
   valueOf() {
     lines.push("  " + name + " is asked for its value; the flags: " + flagsOf(state));
@@ -92,7 +101,8 @@ const deeds = {
     };
   },
   "the first chunk is a hole": state => delete state.buffer[0],
-  "another state of the same class": (state, stream) => (stream._readableState = new Readable({ read() {} })._readableState),
+  "another state of the same class": (state, stream) =>
+    (stream._readableState = new Readable({ read() {} })._readableState),
   "a state below the state": (state, stream) => (stream._readableState = Object.create(state)),
   "the state lies under an accessor": (state, stream) =>
     Object.defineProperty(stream, "_readableState", {
@@ -103,13 +113,23 @@ const deeds = {
       },
     }),
 };
-const fills = { nothing: [], "one chunk": ["page"], "three chunks": ["pa", "ge", "s!"], "one chunk and the end": ["page", null] };
+const fills = {
+  nothing: [],
+  "one chunk": ["page"],
+  "three chunks": ["pa", "ge", "s!"],
+  "one chunk and the end": ["page", null],
+};
 const manners = { bytes: {}, text: { encoding: "utf8" }, objects: { objectMode: true } };
 function once() {
   for (const [deed, lay] of Object.entries(deeds))
     for (const [manner, options] of Object.entries(manners))
       for (const [fill, chunks] of Object.entries(fills)) {
-        const stream = new Readable({ ...options, read() { lines.push("  _read; the flags: " + flagsOf(state)); } });
+        const stream = new Readable({
+          ...options,
+          read() {
+            lines.push("  _read; the flags: " + flagsOf(state));
+          },
+        });
         const state = stream._readableState;
         stream.on("error", () => {});
         for (const chunk of chunks) stream.push(chunk);
@@ -121,7 +141,15 @@ function once() {
           } catch (error) {
             got = "throws " + (error.code ?? error.name);
           }
-          lines.push([deed, manner, fill].join(" | ") + ": read(" + amount.join() + ") gives " + got + "; the flags: " + flagsOf(state));
+          lines.push(
+            [deed, manner, fill].join(" | ") +
+              ": read(" +
+              amount.join() +
+              ") gives " +
+              got +
+              "; the flags: " +
+              flagsOf(state),
+          );
         }
       }
 }

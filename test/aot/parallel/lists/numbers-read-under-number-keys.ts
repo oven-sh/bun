@@ -42,12 +42,36 @@ function known(list: number[], x: number): number {
   return sum;
 }
 
-const numbers = [0, 1, 2, 3, 5, -1, -2, -0, 0.5, 1.5, 11, 12, 20, NaN, Infinity, -Infinity, 2 ** 31, 2 ** 32 - 1, 2 ** 32, 2 ** 53, 1e300];
+const numbers = [
+  0,
+  1,
+  2,
+  3,
+  5,
+  -1,
+  -2,
+  -0,
+  0.5,
+  1.5,
+  11,
+  12,
+  20,
+  NaN,
+  Infinity,
+  -Infinity,
+  2 ** 31,
+  2 ** 32 - 1,
+  2 ** 32,
+  2 ** 53,
+  1e300,
+];
 const said: string[] = [];
 for (const a of numbers) {
   said.push(known(ints, a) + " " + known(doubles, a));
   for (const b of numbers) {
-    said.push(direct(ints, a, b) + " " + direct(doubles, a, b) + " " + wrapped(ints, a, b) + " " + wrapped(doubles, a, b));
+    said.push(
+      direct(ints, a, b) + " " + direct(doubles, a, b) + " " + wrapped(ints, a, b) + " " + wrapped(doubles, a, b),
+    );
     said.push(new Grid(ints, a).around(b, 1) + " " + new Grid(doubles, a).around(b, 0));
   }
 }

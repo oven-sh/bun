@@ -56,7 +56,8 @@ function rowsStay(loom: Loom, n: number): number {
   return sum;
 }
 
-const row = (n: number, first: number, step: number): number[] => Array.from({ length: n }, (_, i) => (first + i * step) % 97);
+const row = (n: number, first: number, step: number): number[] =>
+  Array.from({ length: n }, (_, i) => (first + i * step) % 97);
 
 function make(turnsAt: number): Loom {
   return new Loom([row(24, 1, 5), row(24, 2, 7)], [row(24, 50, 3), row(24, 60, 11)], turnsAt);
@@ -67,7 +68,15 @@ for (const weave of [wholeListByGetter, wholeListBySetter, readersAlone, rowsSta
     let sum = 0;
     for (let z = 0; z < 20; z++) sum = weave(make(turnsAt), 24);
     const loom = make(turnsAt);
-    console.log(weave.name, turnsAt, sum, weave(loom, 24), loom.passes, JSON.stringify(loom.threads), JSON.stringify(loom.spare));
+    console.log(
+      weave.name,
+      turnsAt,
+      sum,
+      weave(loom, 24),
+      loom.passes,
+      JSON.stringify(loom.threads),
+      JSON.stringify(loom.spare),
+    );
   }
 }
 

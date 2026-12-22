@@ -17,24 +17,55 @@ function tell(what, make) {
   K = lib.KINDS;
   function swap(which) {
     switch (which) {
-      case 0: K = { FIRST: 1, SECOND: 2, THIRD: 0 }; break;
-      case 1: K = { other: 1 }; break;
-      case 2: K = 5; break;
-      case 3: K = "FIRST"; break;
-      case 4: K = null; break;
-      case 5: K = undefined; break;
-      case 6: K = { __proto__: { FIRST: 0, SECOND: 1 }, THIRD: 2 }; break;
-      case 7: K = { FIRST: 0, get SECOND() { if (++turns === 2) swap(8); return 1; }, THIRD: 2 }; break;
-      case 8: K = { THIRD: 1, SECOND: 0, FIRST: 2 }; break;
+      case 0:
+        K = { FIRST: 1, SECOND: 2, THIRD: 0 };
+        break;
+      case 1:
+        K = { other: 1 };
+        break;
+      case 2:
+        K = 5;
+        break;
+      case 3:
+        K = "FIRST";
+        break;
+      case 4:
+        K = null;
+        break;
+      case 5:
+        K = undefined;
+        break;
+      case 6:
+        K = { __proto__: { FIRST: 0, SECOND: 1 }, THIRD: 2 };
+        break;
+      case 7:
+        K = {
+          FIRST: 0,
+          get SECOND() {
+            if (++turns === 2) swap(8);
+            return 1;
+          },
+          THIRD: 2,
+        };
+        break;
+      case 8:
+        K = { THIRD: 1, SECOND: 0, FIRST: 2 };
+        break;
     }
   }
   function early(list) {
     var n = 0;
     for (var i = 0; i < list.length; i++) {
       switch (list[i]) {
-        case K.FIRST: n += 1; break;
-        case K.SECOND: n += 10; break;
-        case K.THIRD: n += 100; break;
+        case K.FIRST:
+          n += 1;
+          break;
+        case K.SECOND:
+          n += 10;
+          break;
+        case K.THIRD:
+          n += 100;
+          break;
       }
     }
     return n;
@@ -44,7 +75,15 @@ const lib = module.exports;
 const chosen = JSON.parse('["early","swap"]');
 const rows = [0, 1, 2, 2, 1, 7, undefined, "0"];
 tell("the object", () => lib[chosen[0]](rows));
-const kinds = ["another object", "an object with other names", "a number again", "a text", "null", "undefined", "names from above"];
+const kinds = [
+  "another object",
+  "an object with other names",
+  "a number again",
+  "a text",
+  "null",
+  "undefined",
+  "names from above",
+];
 for (let which = 0; which < kinds.length; which++) {
   lib[chosen[1]](which);
   tell(kinds[which], () => lib[chosen[0]](rows));

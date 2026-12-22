@@ -11,7 +11,12 @@ function fill(parts, count) {
   return list.length + seen;
 }
 let asked = 0;
-const other = { [Symbol.iterator]() { if (++asked === 3) throw new Error("left"); return [][Symbol.iterator](); } };
+const other = {
+  [Symbol.iterator]() {
+    if (++asked === 3) throw new Error("left");
+    return [][Symbol.iterator]();
+  },
+};
 try {
   console.log(fill(other, turns));
 } catch (error) {

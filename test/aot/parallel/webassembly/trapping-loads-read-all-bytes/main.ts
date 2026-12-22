@@ -23,4 +23,9 @@ for (const name of Object.keys(exports)) {
   outcomes.push(outcomeOf(() => exports[name](-1)));
   console.log(name, outcomes.join(" "));
 }
-for (let pointer = 65531; pointer <= 65536; pointer++) console.log(pointer, outcomeOf(() => exports.between_stores(pointer)), exports.stored(0));
+for (let pointer = 65531; pointer <= 65536; pointer++)
+  console.log(
+    pointer,
+    outcomeOf(() => exports.between_stores(pointer)),
+    exports.stored(0),
+  );

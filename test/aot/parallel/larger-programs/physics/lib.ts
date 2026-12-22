@@ -1,18 +1,22 @@
 // Bodies, springs and walls stepped in time, collisions found by a grid, energy and events
 export interface Point {
   x: number;
-  y: number
+  y: number;
 }
 export type Force = (body: Body, time: number) => Point;
 export abstract class Body {
   static #next = 1;
   readonly id = Body.#next++;
   velocity: Point = {
-    x: 0, y: 0
-};
+    x: 0,
+    y: 0,
+  };
   asleep = 0;
-  constructor(public position: Point, readonly mass: number, readonly bounce: number) {
-  }
+  constructor(
+    public position: Point,
+    readonly mass: number,
+    readonly bounce: number,
+  ) {}
   abstract get radius(): number;
   abstract readonly kind: "ball" | "crate";
   get inverse() {
@@ -29,13 +33,23 @@ export abstract class Body {
 }
 export class Ball extends Body {
   readonly kind = "ball";
-  constructor(x: number, y: number, readonly radius: number, mass = radius * radius) {
+  constructor(
+    x: number,
+    y: number,
+    readonly radius: number,
+    mass = radius * radius,
+  ) {
     super({ x, y }, mass, 0.8);
   }
 }
 export class Crate extends Body {
   readonly kind = "crate";
-  constructor(x: number, y: number, readonly half: number, mass = 4 * half * half) {
+  constructor(
+    x: number,
+    y: number,
+    readonly half: number,
+    mass = 4 * half * half,
+  ) {
     super({ x, y }, mass, 0.3);
   }
   get radius() {
@@ -43,12 +57,18 @@ export class Crate extends Body {
   }
 }
 export class Spring {
-  constructor(readonly a: Body, readonly b: Body, readonly rest: number,
-    readonly stiffness: number, readonly damping = 0.1) {
-  }
+  constructor(
+    readonly a: Body,
+    readonly b: Body,
+    readonly rest: number,
+    readonly stiffness: number,
+    readonly damping = 0.1,
+  ) {}
   apply(dt: number): number {
     const dx = this.b.position.x - this.a.position.x,
-      dy = this.b.position.y - this.a.position.y, d = Math.hypot(dx, dy) || 1e-9, nx = dx / d,
+      dy = this.b.position.y - this.a.position.y,
+      d = Math.hypot(dx, dy) || 1e-9,
+      nx = dx / d,
       ny = dy / d;
     const speed = (this.b.velocity.x - this.a.velocity.x) * nx + (this.b.velocity.y - this.a.velocity.y) * ny,
       f = (this.stiffness * (d - this.rest) + this.damping * speed) * dt;
@@ -57,14 +77,14 @@ export class Spring {
     return 0.5 * this.stiffness * (d - this.rest) ** 2;
   }
 }
-export class Grid<T extends {
-  position: Point;
-  radius: number
-}
+export class Grid<
+  T extends {
+    position: Point;
+    radius: number;
+  },
 > {
   readonly #cells = new Map<number, T[]>();
-  constructor(readonly size: number) {
-  }
+  constructor(readonly size: number) {}
   clear() {
     for (const list of this.#cells.values()) list.length = 0;
   }
@@ -72,8 +92,7 @@ export class Grid<T extends {
     return (cx + 512) * 1024 + cy + 512;
   }
   insert(item: T) {
-    const k = this.#key(Math.floor(item.position.x / this.size),
-      Math.floor(item.position.y / this.size));
+    const k = this.#key(Math.floor(item.position.x / this.size), Math.floor(item.position.y / this.size));
     const list = this.#cells.get(k);
     if (list) list.push(item);
     else this.#cells.set(k, [item]);
@@ -81,10 +100,15 @@ export class Grid<T extends {
   *pairs(): Generator<[T, T]> {
     for (const [key, list] of this.#cells) {
       if (!list.length) continue;
-      const cx = Math.floor(key / 1024) - 512, cy = (key % 1024) - 512;
-      for (let i = 0; i < list.length; i++) for (let k = i + 1; k < list.length; k++) yield [list[i],
-        list[k]];
-      for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [1, -1]]) {
+      const cx = Math.floor(key / 1024) - 512,
+        cy = (key % 1024) - 512;
+      for (let i = 0; i < list.length; i++) for (let k = i + 1; k < list.length; k++) yield [list[i], list[k]];
+      for (const [dx, dy] of [
+        [1, 0],
+        [0, 1],
+        [1, 1],
+        [1, -1],
+      ]) {
         const other = this.#cells.get(this.#key(cx + dx, cy + dy));
         if (other) for (const a of list) for (const b of other) yield [a, b];
       }
@@ -96,9 +120,11 @@ export interface Contact {
   b: Body;
   nx: number;
   ny: number;
-  depth: number
+  depth: number;
 }
-export type Listener = (event: { kind: "hit"; a: number; b: number; force: number } | { kind: "sleep"; id: number }) => void;
+export type Listener = (
+  event: { kind: "hit"; a: number; b: number; force: number } | { kind: "sleep"; id: number },
+) => void;
 export class World {
   readonly bodies: Body[] = [];
   readonly springs: Spring[] = [];
@@ -108,8 +134,10 @@ export class World {
   time = 0;
   contacts = 0;
   tested = 0;
-  constructor(readonly width: number, readonly height: number) {
-  }
+  constructor(
+    readonly width: number,
+    readonly height: number,
+  ) {}
   add<B extends Body>(body: B): B {
     this.bodies.push(body);
     return body;
@@ -118,46 +146,75 @@ export class World {
     this.#listeners.push(l);
     return () => {
       this.#listeners.splice(this.#listeners.indexOf(l), 1);
-  };
+    };
   }
   #tell(e: Parameters<Listener>[0]) {
     for (const l of this.#listeners) l(e);
   }
   static contact(a: Body, b: Body): Contact | null {
-    const dx = b.position.x - a.position.x, dy = b.position.y - a.position.y;
+    const dx = b.position.x - a.position.x,
+      dy = b.position.y - a.position.y;
     if (a instanceof Crate && b instanceof Crate) {
-      const ox = a.half + b.half - Math.abs(dx), oy = a.half + b.half - Math.abs(dy);
+      const ox = a.half + b.half - Math.abs(dx),
+        oy = a.half + b.half - Math.abs(dy);
       if (ox <= 0 || oy <= 0) return null;
-      return ox < oy ? {
-        a, b, nx: Math.sign(dx) || 1, ny: 0, depth: ox
-    } : {
-        a, b, nx: 0, ny: Math.sign(dy) || 1, depth: oy
-    };
+      return ox < oy
+        ? {
+            a,
+            b,
+            nx: Math.sign(dx) || 1,
+            ny: 0,
+            depth: ox,
+          }
+        : {
+            a,
+            b,
+            nx: 0,
+            ny: Math.sign(dy) || 1,
+            depth: oy,
+          };
     }
     if (a instanceof Crate) {
-      const px = Math.max(-a.half, Math.min(a.half, dx)), py = Math.max(-a.half,
-        Math.min(a.half, dy)), ex = dx - px, ey = dy - py, d = Math.hypot(ex, ey);
+      const px = Math.max(-a.half, Math.min(a.half, dx)),
+        py = Math.max(-a.half, Math.min(a.half, dy)),
+        ex = dx - px,
+        ey = dy - py,
+        d = Math.hypot(ex, ey);
       if (d >= b.radius || d === 0) return null;
       return {
-        a, b, nx: ex / d, ny: ey / d, depth: b.radius - d
-    };
+        a,
+        b,
+        nx: ex / d,
+        ny: ey / d,
+        depth: b.radius - d,
+      };
     }
     if (b instanceof Crate) {
       const c = World.contact(b, a);
-      return c && {
-        a, b, nx: -c.nx, ny: -c.ny, depth: c.depth
-    };
+      return (
+        c && {
+          a,
+          b,
+          nx: -c.nx,
+          ny: -c.ny,
+          depth: c.depth,
+        }
+      );
     }
-    const d = Math.hypot(dx, dy), r = a.radius + b.radius;
+    const d = Math.hypot(dx, dy),
+      r = a.radius + b.radius;
     if (d >= r || d === 0) return null;
     return {
-      a, b, nx: dx / d, ny: dy / d, depth: r - d
-  };
+      a,
+      b,
+      nx: dx / d,
+      ny: dy / d,
+      depth: r - d,
+    };
   }
   #solve(c: Contact) {
-    const {
-      a, b, nx, ny
-  } = c, total = a.inverse + b.inverse;
+    const { a, b, nx, ny } = c,
+      total = a.inverse + b.inverse;
     if (total === 0) return;
     const speed = (b.velocity.x - a.velocity.x) * nx + (b.velocity.y - a.velocity.y) * ny;
     const fix = (Math.max(0, c.depth - 0.01) / total) * 0.6;
@@ -177,9 +234,7 @@ export class World {
     for (const b of this.bodies) {
       if (b.mass === Infinity) continue;
       for (const f of this.forces) {
-        const {
-          x, y
-      } = f(b, this.time);
+        const { x, y } = f(b, this.time);
         b.velocity.x += x * dt;
         b.velocity.y += y * dt;
       }
@@ -189,11 +244,14 @@ export class World {
     for (const b of this.bodies) {
       b.position.x += b.velocity.x * dt;
       b.position.y += b.velocity.y * dt;
-      for (const [axis, limit] of [["x", this.width], ["y", this.height]] as const) {
+      for (const [axis, limit] of [
+        ["x", this.width],
+        ["y", this.height],
+      ] as const) {
         if (b.position[axis] < b.radius) {
           b.position[axis] = b.radius;
           b.velocity[axis] = Math.abs(b.velocity[axis]) * b.bounce;
-      } else if (b.position[axis] > limit - b.radius) {
+        } else if (b.position[axis] > limit - b.radius) {
           b.position[axis] = limit - b.radius;
           b.velocity[axis] = -Math.abs(b.velocity[axis]) * b.bounce;
         }
@@ -201,7 +259,7 @@ export class World {
       this.#grid.insert(b);
       if (b.energy < 1e-4) {
         if (++b.asleep === 60) this.#tell({ kind: "sleep", id: b.id });
-    } else b.asleep = 0;
+      } else b.asleep = 0;
     }
     const found: Contact[] = [];
     for (const [a, b] of this.#grid.pairs()) {

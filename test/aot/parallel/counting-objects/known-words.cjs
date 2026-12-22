@@ -42,12 +42,19 @@ function named() {
   for (const word of ["a", "b", "a"]) r[word] = (r[word] ?? 0) - 1;
   return r;
 }
-const words = ["a", "b", "a", "c", "b", "a"], others = ["x", "toString", "x"];
+const words = ["a", "b", "a", "c", "b", "a"],
+  others = ["x", "toString", "x"];
 for (let k = 0; k < 3; k++) {
   const r = count(words);
   console.log(r.a, r.b + r.c, r.d, JSON.stringify(r), Object.keys(count(words)).join());
   delete r.a;
   r.z = k;
   for (const key in r) console.log(key, r[key]);
-  console.log(JSON.stringify(tested(others)), JSON.stringify(asked()), JSON.stringify(grouped()), seen(), JSON.stringify(named()));
+  console.log(
+    JSON.stringify(tested(others)),
+    JSON.stringify(asked()),
+    JSON.stringify(grouped()),
+    seen(),
+    JSON.stringify(named()),
+  );
 }

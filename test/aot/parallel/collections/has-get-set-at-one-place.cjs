@@ -41,7 +41,13 @@ function grown(m, list) {
   }
   return m;
 }
-const running = { valueOf() { running.map.delete(running.key); running.map.set("ran", 1); return 5; } };
+const running = {
+  valueOf() {
+    running.map.delete(running.key);
+    running.map.set("ran", 1);
+    return 5;
+  },
+};
 function ran(m, list) {
   running.map = m;
   for (const k of list) {
@@ -63,34 +69,98 @@ function lost(m, list) {
 function stored(m, list) {
   let sum = 0;
   for (const k of list) {
-    if (m.has(k)) { const o = m.get(k); m.set(k, { n: o.n + 1 }); sum += m.get(k).n; }
-    else m.set(k, { n: 1 });
+    if (m.has(k)) {
+      const o = m.get(k);
+      m.set(k, { n: o.n + 1 });
+      sum += m.get(k).n;
+    } else m.set(k, { n: 1 });
   }
   return sum;
 }
 function both(a, b, list) {
   for (const k of list) {
-    if (a.has(k)) { b.set(k, a.get(k)); a.set(k, (b.get(k) ?? 0) + 1); }
-    else a.set(k, 7);
+    if (a.has(k)) {
+      b.set(k, a.get(k));
+      a.set(k, (b.get(k) ?? 0) + 1);
+    } else a.set(k, 7);
   }
   return a.size + b.size;
 }
-const show = m => [...m].map(([k, v]) => (typeof k === "symbol" ? "symbol" : typeof k === "object" && k ? "object" : Object.is(k, -0) ? "-0" : String(k)) + "=" + (Object.is(v, -0) ? "-0" : String(v))).join(" ");
-const object = {}, other = () => 1;
-const lists = [[1, 2, 1, 3, 1, 2], ["a", "b", "a", "c", "b", "a"], [NaN, 0, -0, NaN, 0], [object, other, object, null, undefined, null], [1.5, "1.5", 1.5, 2n, 2n, 1e300, 1e300], Array.from({ length: 60 }, (_, k) => (k * 37) % 23), [2147483647, -2147483648, 2147483647, 4294967296, 4294967296]];
+const show = m =>
+  [...m]
+    .map(
+      ([k, v]) =>
+        (typeof k === "symbol"
+          ? "symbol"
+          : typeof k === "object" && k
+            ? "object"
+            : Object.is(k, -0)
+              ? "-0"
+              : String(k)) +
+        "=" +
+        (Object.is(v, -0) ? "-0" : String(v)),
+    )
+    .join(" ");
+const object = {},
+  other = () => 1;
+const lists = [
+  [1, 2, 1, 3, 1, 2],
+  ["a", "b", "a", "c", "b", "a"],
+  [NaN, 0, -0, NaN, 0],
+  [object, other, object, null, undefined, null],
+  [1.5, "1.5", 1.5, 2n, 2n, 1e300, 1e300],
+  Array.from({ length: 60 }, (_, k) => (k * 37) % 23),
+  [2147483647, -2147483648, 2147483647, 4294967296, 4294967296],
+];
 for (const list of lists) {
-  console.log(show(counted(new Map(), list)), "|", show(counted(new Map([[list[0], "t"], [list[1], 2147483647]]), list)));
-  console.log(show(replaced(new Map([[list[0], 1], [list[2], 0.5]]), list, -0)), "|", show(replaced(counted(new Map(), list), list, object)));
+  console.log(
+    show(counted(new Map(), list)),
+    "|",
+    show(
+      counted(
+        new Map([
+          [list[0], "t"],
+          [list[1], 2147483647],
+        ]),
+        list,
+      ),
+    ),
+  );
+  console.log(
+    show(
+      replaced(
+        new Map([
+          [list[0], 1],
+          [list[2], 0.5],
+        ]),
+        list,
+        -0,
+      ),
+    ),
+    "|",
+    show(replaced(counted(new Map(), list), list, object)),
+  );
   console.log(show(dropped(new Map(), list)), "|", show(cleared(new Map(), list)));
   console.log(grown(new Map(), list).size, show(ran(new Map(), list)), "|", show(lost(new Map(), list)));
   console.log(stored(new Map(), list), both(new Map(), new Map(), list));
 }
 // A subclass, and a map with a method of its own.
-class Noting extends Map { set(k, v) { noted.push(k); return super.set(k, v); } has(k) { return k !== 2 && super.has(k); } }
+class Noting extends Map {
+  set(k, v) {
+    noted.push(k);
+    return super.set(k, v);
+  }
+  has(k) {
+    return k !== 2 && super.has(k);
+  }
+}
 const noted = [];
 console.log(show(counted(new Noting(), [1, 2, 1, 2, 3])), noted.join());
 const own = new Map([[1, 1]]);
-own.set = function (k, v) { noted.push("own" + k + v); return Map.prototype.set.call(this, k, v + 1); };
+own.set = function (k, v) {
+  noted.push("own" + k + v);
+  return Map.prototype.set.call(this, k, v + 1);
+};
 console.log(show(counted(own, [1, 1, 2])), noted.join());
 // An iteration sees the values that are stored while it runs.
 const walked = counted(new Map(), [1, 2, 3]);

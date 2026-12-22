@@ -1,1 +1,3 @@
-import { order } from "./log.js"; order.push("setup"); globalThis.ready = true;
+import { order } from "./log.js";
+order.push("setup");
+globalThis.ready = true;

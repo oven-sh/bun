@@ -104,8 +104,29 @@ const slice2 = (receiver, start, end) => receiver.slice(start, end);
     attempt("Set size on " + name, () => on0(setSize, receiver));
   }
   attempt("Map size without a receiver", () => call0(mapSize));
-  attempt("size of mixed receivers", () => [new Map([[1, 2]]), new Set([1, 2]), { size: "plain" }, new M([[1, 2], [3, 4]]), new Blob(["abc"])].map(size));
-  attempt("other realm Map", () => [size(new other.Map([[1, 2]])), on0(mapSize, new other.Map([[1, 2]])), on0(getterOf(other.Map.prototype, "size"), new Map([[1, 2], [3, 4]]))]);
+  attempt("size of mixed receivers", () =>
+    [
+      new Map([[1, 2]]),
+      new Set([1, 2]),
+      { size: "plain" },
+      new M([
+        [1, 2],
+        [3, 4],
+      ]),
+      new Blob(["abc"]),
+    ].map(size),
+  );
+  attempt("other realm Map", () => [
+    size(new other.Map([[1, 2]])),
+    on0(mapSize, new other.Map([[1, 2]])),
+    on0(
+      getterOf(other.Map.prototype, "size"),
+      new Map([
+        [1, 2],
+        [3, 4],
+      ]),
+    ),
+  ]);
   attempt("other realm Map size on a Set", () => on0(getterOf(other.Map.prototype, "size"), new Set()));
 }
 
@@ -182,8 +203,14 @@ const slice2 = (receiver, start, end) => receiver.slice(start, end);
   ])
     attempt("typed array length on " + name, () => on0(typedArrayLength, receiver));
   attempt("typed array length with an argument", () => on1(typedArrayLength, new Uint8Array(3), 1));
-  attempt("length of mixed receivers", () => [new Uint8Array(2), [1, 2, 3], "four", { length: "plain" }, function (a, b) {}, new Float64Array(6)].map(length));
-  attempt("other realm view", () => [length(new other.Uint8Array(3)), on0(typedArrayLength, new other.Uint8Array(3)), on0(getterOf(Object.getPrototypeOf(other.Uint8Array.prototype), "length"), new Uint8Array(4))]);
+  attempt("length of mixed receivers", () =>
+    [new Uint8Array(2), [1, 2, 3], "four", { length: "plain" }, function (a, b) {}, new Float64Array(6)].map(length),
+  );
+  attempt("other realm view", () => [
+    length(new other.Uint8Array(3)),
+    on0(typedArrayLength, new other.Uint8Array(3)),
+    on0(getterOf(Object.getPrototypeOf(other.Uint8Array.prototype), "length"), new Uint8Array(4)),
+  ]);
 }
 
 {
@@ -246,7 +273,10 @@ const slice2 = (receiver, start, end) => receiver.slice(start, end);
     revoke();
     return call1(getPrototypeOf, proxy);
   });
-  attempt("other realm getPrototypeOf", () => [names.get(call1(other.Object.getPrototypeOf, {})), names.get(call1(other.Object.getPrototypeOf, 1)) ?? "unnamed"]);
+  attempt("other realm getPrototypeOf", () => [
+    names.get(call1(other.Object.getPrototypeOf, {})),
+    names.get(call1(other.Object.getPrototypeOf, 1)) ?? "unnamed",
+  ]);
 }
 
 const texts = [
@@ -320,8 +350,18 @@ repeat("toLowerCase of a substring", i => toLowerCase("abcDEFghi".slice(i % 3, 7
   attempt("trim with an argument", () => on1(stringTrim, " a ", 1));
   attempt("toLowerCase with an argument", () => on1(stringToLowerCase, "AB", "tr"));
   attempt("methods of mixed receivers", () =>
-    [" S ", { trim: () => "own trim", toLowerCase: () => "own toLowerCase", slice: () => "own slice" }, new String(" O ")].map(receiver => [trim(receiver), toLowerCase(receiver), slice1(receiver, 1)]));
-  attempt("other realm methods", () => [on0(other.String.prototype.trim, " A "), on0(other.String.prototype.toLowerCase, " A "), on1(other.String.prototype.slice, " A ", 1), on2(other.String.prototype.slice, " A ", 1, 2)]);
+    [
+      " S ",
+      { trim: () => "own trim", toLowerCase: () => "own toLowerCase", slice: () => "own slice" },
+      new String(" O "),
+    ].map(receiver => [trim(receiver), toLowerCase(receiver), slice1(receiver, 1)]),
+  );
+  attempt("other realm methods", () => [
+    on0(other.String.prototype.trim, " A "),
+    on0(other.String.prototype.toLowerCase, " A "),
+    on1(other.String.prototype.slice, " A ", 1),
+    on2(other.String.prototype.slice, " A ", 1, 2),
+  ]);
   attempt("other realm trim on null", () => {
     try {
       return on0(other.String.prototype.trim, null);
@@ -335,7 +375,8 @@ repeat("toLowerCase of a substring", i => toLowerCase("abcDEFghi".slice(i % 3, 7
   const positions = [0, 1, 2, 5, 6, 7, 100, -1, -2, -5, -6, -7, -100, 2147483647, -2147483648];
   for (const text of ["", "a", "abcdef", "αβγδεζ", "ab\xe9def"]) {
     attempt("slice(start) of " + show(text), () => positions.map(start => slice1(text, start)));
-    for (const start of positions) attempt("slice(" + start + ", end) of " + show(text), () => positions.map(end => slice2(text, start, end)));
+    for (const start of positions)
+      attempt("slice(" + start + ", end) of " + show(text), () => positions.map(end => slice2(text, start, end)));
   }
   repeat("slice of a rope", i => slice2(rope("left" + (i % 3), "right"), 2, -2));
   repeat("slice of a substring", i => slice2("0123456789".slice(2), 1 + (i % 2), -1));
@@ -365,7 +406,11 @@ repeat("toLowerCase of a substring", i => toLowerCase("abcDEFghi".slice(i % 3, 7
   attempt("slice with three arguments", () => String.prototype.slice.call("abcdef", 1, 3, 5));
   attempt("order of conversions", () => {
     const order = [];
-    const result = slice2("abcdef", { valueOf: () => (order.push("start"), 1) }, { valueOf: () => (order.push("end"), 3) });
+    const result = slice2(
+      "abcdef",
+      { valueOf: () => (order.push("start"), 1) },
+      { valueOf: () => (order.push("end"), 3) },
+    );
     return [result, order];
   });
 }
@@ -381,10 +426,10 @@ repeat("toLowerCase of a substring", i => toLowerCase("abcDEFghi".slice(i % 3, 7
     "\b\f\n\r\t",
     "\x00\x01\x1f",
     "/slash/",
-    "0123456789abcde\"",
+    '0123456789abcde"',
     "0123456789abcdef\n",
     "0123456789abcdef0123456789abcde\\",
-    "abc\"",
+    'abc"',
     "abcdefg\n",
     "  ",
     "😀",
@@ -395,10 +440,16 @@ repeat("toLowerCase of a substring", i => toLowerCase("abcDEFghi".slice(i % 3, 7
     "q".repeat(9000) + '"',
     "π".repeat(9000),
   ])
-    attempt("stringify " + (text.length > 40 ? "a text of length " + text.length + " that ends with " + show(text.slice(-1)) : show(text)), () => {
-      const result = call1(stringify, text);
-      return text.length > 40 ? [result.length, result.slice(0, 3), result.slice(-3), JSON.parse(result) === text] : result;
-    });
+    attempt(
+      "stringify " +
+        (text.length > 40 ? "a text of length " + text.length + " that ends with " + show(text.slice(-1)) : show(text)),
+      () => {
+        const result = call1(stringify, text);
+        return text.length > 40
+          ? [result.length, result.slice(0, 3), result.slice(-3), JSON.parse(result) === text]
+          : result;
+      },
+    );
   repeat("stringify a rope", i => call1(stringify, rope("left" + (i % 3), 'ri"ght')));
   repeat("stringify a rope without escapes", i => call1(stringify, rope("left" + (i % 3), "right")));
   repeat("stringify a substring", i => call1(stringify, "0123456789".slice(1 + (i % 2), -1)));
@@ -471,7 +522,18 @@ repeat("toLowerCase of a substring", i => toLowerCase("abcDEFghi".slice(i % 3, 7
       delete BigInt.prototype.toJSON;
     }
   });
-  attempt("other realm stringify", () => [call1(other.JSON.stringify, 'a"'), call1(other.JSON.stringify, 1.5), call1(other.JSON.stringify, null), call1(other.JSON.stringify, undefined)]);
+  attempt("other realm stringify", () => [
+    call1(other.JSON.stringify, 'a"'),
+    call1(other.JSON.stringify, 1.5),
+    call1(other.JSON.stringify, null),
+    call1(other.JSON.stringify, undefined),
+  ]);
   attempt("other realm stringify of a BigInt", () => call1(other.JSON.stringify, 1n));
-  attempt("results are strings", () => [typeof call1(stringify, "a"), typeof call1(stringify, 1), typeof call1(stringify, true), typeof call1(stringify, null), typeof call1(stringify, undefined)]);
+  attempt("results are strings", () => [
+    typeof call1(stringify, "a"),
+    typeof call1(stringify, 1),
+    typeof call1(stringify, true),
+    typeof call1(stringify, null),
+    typeof call1(stringify, undefined),
+  ]);
 }

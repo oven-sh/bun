@@ -2,7 +2,8 @@
 // Sizes: 1000 4000 16000
 // Passes: 12
 // Grows: linear
-const size = Number(process.env.SIZE ?? 500), passes = Number(process.env.PASSES ?? 1);
+const size = Number(process.env.SIZE ?? 500),
+  passes = Number(process.env.PASSES ?? 1);
 const asked = [];
 function ask(object, first, second) {
   asked[0] = first + second;
@@ -24,4 +25,6 @@ for (let pass = 0; pass < passes; ++pass) {
   }
 }
 console.log(found === passes * size * 2, all_names());
-function all_names() { return Object.keys(JSON.parse('{"a":1}')).length; }
+function all_names() {
+  return Object.keys(JSON.parse('{"a":1}')).length;
+}

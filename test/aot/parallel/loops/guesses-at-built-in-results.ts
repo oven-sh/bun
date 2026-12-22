@@ -1,8 +1,15 @@
 // A copied callback that guesses at what JSON.parse has just given: objects of the guessed shape and of others, values that are no objects, texts that do not parse.
 // STATISTIC: SpeculationsCallingOnce >= 1
 // The replacer is handed objects of the shape, so one of them may come back.
-const TEXTS = [0, 1, 2, 3].map(k => JSON.stringify({ id: k, name: "name" + k, tags: ["a", "b"], ok: true }, (key, value) => value));
-const OTHERS = ['{"name":"n","id":7,"tags":[],"ok":false}', '{"id":"8","name":[1,2]}', '{"id":1.5,"name":"x","more":1}', '[1,2,3]'];
+const TEXTS = [0, 1, 2, 3].map(k =>
+  JSON.stringify({ id: k, name: "name" + k, tags: ["a", "b"], ok: true }, (key, value) => value),
+);
+const OTHERS = [
+  '{"name":"n","id":7,"tags":[],"ok":false}',
+  '{"id":"8","name":[1,2]}',
+  '{"id":1.5,"name":"x","more":1}',
+  "[1,2,3]",
+];
 const BROKEN = ['{"id":3,"name":"p"}', "null", "{", ""];
 function inLoop(texts: string[], turn: number, from: string[]): number {
   let sum = 0;

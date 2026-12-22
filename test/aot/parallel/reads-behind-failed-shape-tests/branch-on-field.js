@@ -1,10 +1,26 @@
-class Order { constructor(v) { this.total = v; this.note = 1; } }
-class Refund { constructor(v) { this.amount = v; } }
-class Coupon { constructor(v) { this.code = v; } }
+class Order {
+  constructor(v) {
+    this.total = v;
+    this.note = 1;
+  }
+}
+class Refund {
+  constructor(v) {
+    this.amount = v;
+  }
+}
+class Coupon {
+  constructor(v) {
+    this.code = v;
+  }
+}
 function show(item) {
   let out = "";
   out += item.total;
-  if (typeof item !== "number") { if (item.total > 5) out += "/big"; else out += "/small"; }
+  if (typeof item !== "number") {
+    if (item.total > 5) out += "/big";
+    else out += "/small";
+  }
   return out;
 }
 const edited = new Order(7);

@@ -20,7 +20,26 @@ function run(count, at, lay) {
   return total;
 }
 console.log(run(40, 9, () => {}));
-console.log(run(40, data[1], i => { if (i === 11) Point.prototype.debug = function () { return this.x; }; }));
-console.log(run(40, data[2], i => { if (i === 13) Point.prototype.sum = () => 1000; }));
-console.log(run(40, data[2], i => { if (i === 21) delete Point.prototype.debug; }));
-console.log(run(40, 2, i => { Object.defineProperty(Point.prototype, "debug", { get: () => () => i, configurable: true }); }));
+console.log(
+  run(40, data[1], i => {
+    if (i === 11)
+      Point.prototype.debug = function () {
+        return this.x;
+      };
+  }),
+);
+console.log(
+  run(40, data[2], i => {
+    if (i === 13) Point.prototype.sum = () => 1000;
+  }),
+);
+console.log(
+  run(40, data[2], i => {
+    if (i === 21) delete Point.prototype.debug;
+  }),
+);
+console.log(
+  run(40, 2, i => {
+    Object.defineProperty(Point.prototype, "debug", { get: () => () => i, configurable: true });
+  }),
+);

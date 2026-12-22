@@ -1,1 +1,2 @@
-const { test } = require("bun:test"); test("the first", () => console.log("SAID a"));
+const { test } = require("bun:test");
+test("the first", () => console.log("SAID a"));

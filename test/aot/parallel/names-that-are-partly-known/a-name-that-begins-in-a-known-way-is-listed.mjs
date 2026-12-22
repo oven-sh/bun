@@ -2,7 +2,9 @@
 // Env: WORDS=A B New WhatNobodySpells
 const words = process.env.WORDS.split(" ");
 class Holder {
-  constructor() { this.x = 4; }
+  constructor() {
+    this.x = 4;
+  }
   method() {}
 }
 for (const word of words) Holder.prototype["read" + word] = word.length;

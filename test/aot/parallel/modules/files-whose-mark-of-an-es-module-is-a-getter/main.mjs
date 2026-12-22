@@ -11,7 +11,7 @@ import instance, * as all_instance from "./instance.cjs";
 import throws, * as all_throws from "./throws.cjs";
 import inherited_value, * as all_inherited_value from "./inherited-value.cjs";
 import replaces, * as all_replaces from "./replaces.cjs";
-const shown = value => typeof value === "object" && value ? "{" + Object.keys(value).join() + "}" : String(value);
+const shown = value => (typeof value === "object" && value ? "{" + Object.keys(value).join() + "}" : String(value));
 console.log("while loading", log.join());
 log.length = 0;
 for (const [name, byDefault, all] of [
@@ -26,8 +26,20 @@ for (const [name, byDefault, all] of [
   ["throws", throws, all_throws],
   ["inherited-value", inherited_value, all_inherited_value],
   ["replaces", replaces, all_replaces],
-]) console.log(name, shown(byDefault), Object.keys(all).map(key => key + "=" + shown(all[key])).join(" "), log.splice(0).join());
+])
+  console.log(
+    name,
+    shown(byDefault),
+    Object.keys(all)
+      .map(key => key + "=" + shown(all[key]))
+      .join(" "),
+    log.splice(0).join(),
+  );
 for (const name of ["star-behind-default", "own-getter", "inherited"]) {
-  const again = await { "star-behind-default": () => import("./star-behind-default.cjs"), "own-getter": () => import("./own-getter.cjs"), inherited: () => import("./inherited.cjs") }[name]();
+  const again = await {
+    "star-behind-default": () => import("./star-behind-default.cjs"),
+    "own-getter": () => import("./own-getter.cjs"),
+    inherited: () => import("./inherited.cjs"),
+  }[name]();
   console.log(name, shown(again.default), log.splice(0).join());
 }

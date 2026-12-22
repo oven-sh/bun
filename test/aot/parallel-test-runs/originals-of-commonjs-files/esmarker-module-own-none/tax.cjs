@@ -1,5 +1,5 @@
 console.log("SAID body of tax");
-"use strict";
+("use strict");
 exports.__esModule = true;
 exports.rate = exports.fee = void 0;
 const dep = require("./dep.cjs");

@@ -13,7 +13,16 @@ console.log(String(given));
 note(given);
 const records: any = [{ value: 100 }];
 note(records);
-const made: any = [{ value: 1 }].map((each: any) => new (class { value = each.value; })());
+const made: any = [{ value: 1 }].map(
+  (each: any) =>
+    new (class {
+      value = each.value;
+    })(),
+);
 note(made);
-try { (null as any).gone; } catch (error) { note("threw " + (error as any)?.constructor?.name); }
+try {
+  (null as any).gone;
+} catch (error) {
+  note("threw " + (error as any)?.constructor?.name);
+}
 console.log(String(seen));

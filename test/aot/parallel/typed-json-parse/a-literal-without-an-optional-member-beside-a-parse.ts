@@ -19,8 +19,10 @@ interface Right {
 }
 
 const n = process.argv.length;
-const showConfig = (config: Config) => `${config.port} ${config.host} ${config.tags?.join()} ${Object.keys(config)} ${JSON.stringify(config)}`;
-const showPoint = (point: Point) => `${point.x} ${point.y} ${point.label} ${point.weight} ${Object.keys(point)} ${JSON.stringify(point)}`;
+const showConfig = (config: Config) =>
+  `${config.port} ${config.host} ${config.tags?.join()} ${Object.keys(config)} ${JSON.stringify(config)}`;
+const showPoint = (point: Point) =>
+  `${point.x} ${point.y} ${point.label} ${point.weight} ${Object.keys(point)} ${JSON.stringify(point)}`;
 const showLeft = (value: Left) => `${value.id} ${value.left} ${Object.keys(value)} ${JSON.stringify(value)}`;
 const showRight = (value: Right) => `${value.id} ${value.right} ${Object.keys(value)} ${JSON.stringify(value)}`;
 
@@ -40,7 +42,13 @@ for (let round = 0; round < 3; round++) {
   console.log(showPoint(JSON.parse(`{"label":"l${round}","y":${n},"x":1}`) as Point));
   console.log(showPoint(makePoint()), showPoint(makeLabeled()));
 
-  console.log(showLeft(JSON.parse(`{"id":${round},"left":"l"}`) as Left), showRight(JSON.parse(`{"id":${round},"right":"r"}`) as Right));
-  console.log(showLeft(JSON.parse(`{"id":${round},"right":"r"}`) as Left), showRight(JSON.parse(`{"id":${round},"left":"l"}`) as Right));
+  console.log(
+    showLeft(JSON.parse(`{"id":${round},"left":"l"}`) as Left),
+    showRight(JSON.parse(`{"id":${round},"right":"r"}`) as Right),
+  );
+  console.log(
+    showLeft(JSON.parse(`{"id":${round},"right":"r"}`) as Left),
+    showRight(JSON.parse(`{"id":${round},"left":"l"}`) as Right),
+  );
   console.log(showLeft(makeBare()), showRight(makeBare()));
 }

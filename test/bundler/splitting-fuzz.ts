@@ -51,7 +51,7 @@ function generateGraph(seed: number): Graph {
   const awaits = new Set<number>();
   for (let i = 1; i < n; i++) if (chance(0.08)) awaits.add(i);
   const reachesAwait = new Set<number>(awaits);
-  for (let changed = true; changed; ) {
+  for (let changed = true; changed;) {
     changed = false;
     for (let i = 0; i < n; i++) {
       if (!reachesAwait.has(i) && staticImports[i].some(j => reachesAwait.has(j))) {

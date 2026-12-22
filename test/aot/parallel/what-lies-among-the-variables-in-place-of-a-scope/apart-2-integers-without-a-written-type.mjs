@@ -1,8 +1,13 @@
 class Frame {
-  constructor(wide, high) { this.wide = wide; this.high = high; }
+  constructor(wide, high) {
+    this.wide = wide;
+    this.high = high;
+  }
 }
-function extent(frame) { return +frame.wide - frame.high; }
-const parse = (text) => JSON.parse(text);
+function extent(frame) {
+  return +frame.wide - frame.high;
+}
+const parse = text => JSON.parse(text);
 const kept = [];
 function run(box) {
   let work = 0;

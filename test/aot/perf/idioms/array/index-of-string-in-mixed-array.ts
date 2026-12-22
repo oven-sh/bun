@@ -6,9 +6,9 @@ for (let i = 0; i < 32; i++) list.push(i & 1 ? fresh("name" + i) : i & 2 ? i : {
 const asked: string[] = [];
 for (let i = 0; i < 32; i++) asked.push(fresh("name" + i));
 function bench(n: number): number {
-    let s = 0;
-    for (let i = 0; i < n; i++) s = (s + list.indexOf(asked[i & 31]!)) | 0;
-    return s;
+  let s = 0;
+  for (let i = 0; i < n; i++) s = (s + list.indexOf(asked[i & 31]!)) | 0;
+  return s;
 }
 sink = [bench];
 let check = 0;

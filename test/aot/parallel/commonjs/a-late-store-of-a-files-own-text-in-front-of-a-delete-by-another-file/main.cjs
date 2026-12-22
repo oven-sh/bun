@@ -5,4 +5,8 @@ require("./lib.cjs");
 lib.set({ name: "second" });
 delete child.exports;
 const last = require("./lib.cjs");
-console.log(last === undefined ? "none" : last.name, child.exports === undefined ? "none" : child.exports.name, "exports" in child);
+console.log(
+  last === undefined ? "none" : last.name,
+  child.exports === undefined ? "none" : child.exports.name,
+  "exports" in child,
+);

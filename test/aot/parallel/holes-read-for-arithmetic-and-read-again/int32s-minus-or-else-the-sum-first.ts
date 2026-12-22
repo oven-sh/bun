@@ -1,9 +1,16 @@
-function tell(x: unknown): number { return x === undefined ? 1 : 0; }
+function tell(x: unknown): number {
+  return x === undefined ? 1 : 0;
+}
 function run(list: number[]): string {
-  let t = 1, n = 0, text = "";
+  let t = 1,
+    n = 0,
+    text = "";
   let last: unknown = "none";
   const kept: unknown[] = [];
-  for (let i = 0; i < list.length; i++) { t -= list[i]; last = list[i] ?? -1; }
+  for (let i = 0; i < list.length; i++) {
+    t -= list[i];
+    last = list[i] ?? -1;
+  }
   return [t, n, String(last), text, kept.map(String).join("|")].join(":");
 }
 const holed: number[] = [1, 2, 3, 4, 5, 6];

@@ -31,6 +31,6 @@ function behindContinue(list) {
     if (item % 2) continue;
     made.push(() => doubled++);
   }
-  return made.map((one) => one() + one()).join();
+  return made.map(one => one() + one()).join();
 }
 console.log(behindReturn(1), behindReturn(500), behindThrow(2), behindBreak([4, 5]), behindContinue([1, 2, 3, 4]));

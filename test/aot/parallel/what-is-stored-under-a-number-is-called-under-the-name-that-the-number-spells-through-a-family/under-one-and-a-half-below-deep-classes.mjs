@@ -10,8 +10,7 @@ class Deep extends Base {
     return "deep";
   }
 }
-class Middle extends Deep {
-}
+class Middle extends Deep {}
 class Low extends Middle {
   n() {
     return "low";

@@ -24,7 +24,11 @@ function inside() {
   return total;
 }
 for (const size of [0, 1, 2, 8, 9, 254, 256, 700]) {
-  const inOrder = new Map(), backwards = new Map(), holes = new Map(), halves = new Map(), texts = new Map();
+  const inOrder = new Map(),
+    backwards = new Map(),
+    holes = new Map(),
+    halves = new Map(),
+    texts = new Map();
   const set = new Set();
   for (let i = 0; i < size; i++) {
     inOrder.set(i, i);

@@ -11,7 +11,9 @@ function tries(n) {
     n = 0;
   }
 }
-function work(n) { return tries(n); }
+function work(n) {
+  return tries(n);
+}
 function model(n) {
   const held = { ["v" + far]: 10 };
   for (let i = 0; i < n; i++) held["v" + far] += 1;

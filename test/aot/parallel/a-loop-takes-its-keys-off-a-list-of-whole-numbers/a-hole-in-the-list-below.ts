@@ -16,7 +16,10 @@ class Grid {
 }
 const lines: number[][] = [0, 1, 2].map(row => [0, 1].map(k => row * 2 + k));
 const whole = Grid.prototype.total;
-Grid.prototype.total = function (this: Grid, given) { delete (this.cells as number[])[3]; return whole.call(this, given); };
+Grid.prototype.total = function (this: Grid, given) {
+  delete (this.cells as number[])[3];
+  return whole.call(this, given);
+};
 
 for (let round = 0; round < 3; round++) console.log(new Grid().total(lines));
 export {};

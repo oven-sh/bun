@@ -20,7 +20,15 @@ function show(total, front) {
   Object.defineProperty(object, "a0", { value: 5, enumerable: false, configurable: true, writable: true });
   const printed = Bun.inspect(object).replace(/\s+/g, " ");
   const names = printed.slice(0, printed.indexOf("[Symbol(sign)]")).split(",").length - 1;
-  console.log(total, front, "symbol behind", names, Object.keys(object).length, JSON.stringify(object).length, Reflect.ownKeys(object).findIndex(key => key === sign));
+  console.log(
+    total,
+    front,
+    "symbol behind",
+    names,
+    Object.keys(object).length,
+    JSON.stringify(object).length,
+    Reflect.ownKeys(object).findIndex(key => key === sign),
+  );
 }
 for (let turn = 0; turn < 2; turn++) {
   for (const total of [123, 126, 127, 128, 129, 130, 131, 132, 134]) {

@@ -1,8 +1,17 @@
 // One deed: a function declared inside a maker that runs twice hands its own new object to the function above by `call`.
-function Base(a, b) { this.a = a; this.b = b; }
-Base.prototype.sum = function () { return this.a + this.b; };
+function Base(a, b) {
+  this.a = a;
+  this.b = b;
+}
+Base.prototype.sum = function () {
+  return this.a + this.b;
+};
 function make(extra) {
-  function Heir(a, b) { this.early = extra; Base.call(this, a, b); this.late = extra; }
+  function Heir(a, b) {
+    this.early = extra;
+    Base.call(this, a, b);
+    this.late = extra;
+  }
   Object.setPrototypeOf(Heir.prototype, Base.prototype);
   Object.setPrototypeOf(Heir, Base);
   return Heir;

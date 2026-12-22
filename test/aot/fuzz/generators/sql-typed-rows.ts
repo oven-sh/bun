@@ -57,7 +57,10 @@ const fieldTypes = [
 export const columnKinds = Object.keys(values);
 
 function firstLines() {
-  const source = readFileSync(join(import.meta.dir, "..", "..", "parallel", "external-data", "sql-typed-rows.ts"), "utf8");
+  const source = readFileSync(
+    join(import.meta.dir, "..", "..", "parallel", "external-data", "sql-typed-rows.ts"),
+    "utf8",
+  );
   return [
     source.slice(source.indexOf('import { SQL } from "bun";'), source.indexOf("interface Comment {")),
     `function show(what: string, rows: unknown[]): void {
@@ -69,14 +72,27 @@ function firstLines() {
 
 function finish(lines: string[]) {
   lines.push("await sql.close();\nserver.stop(true);");
-  const compilerOptions = { target: "esnext", module: "preserve", moduleResolution: "bundler", typeRoots: [join(import.meta.dir, "..", "..", "..", "..", "packages")], types: ["bun-types"], noEmit: true };
-  return { file: "main.ts", text: lines.join("\n") + "\n", files: { "tsconfig.json": JSON.stringify({ compilerOptions }) } };
+  const compilerOptions = {
+    target: "esnext",
+    module: "preserve",
+    moduleResolution: "bundler",
+    typeRoots: [join(import.meta.dir, "..", "..", "..", "..", "packages")],
+    types: ["bun-types"],
+    noEmit: true,
+  };
+  return {
+    file: "main.ts",
+    text: lines.join("\n") + "\n",
+    files: { "tsconfig.json": JSON.stringify({ compilerOptions }) },
+  };
 }
 
 export function program(kind: string) {
   const lines = firstLines();
   const rows = values[kind].map((value, index) => `[${index + 1}, ${value}, "z"]`).join(", ");
-  lines.push(`tables.set("${kind}", { columns: [["before", "int4"], ["value", "${kind}"], ["after", "text"]], rows: [${rows}] });`);
+  lines.push(
+    `tables.set("${kind}", { columns: [["before", "int4"], ["value", "${kind}"], ["after", "text"]], rows: [${rows}] });`,
+  );
   let count = 0;
   for (const fieldType of fieldTypes) {
     for (const optional of ["", "?"]) {
@@ -110,13 +126,24 @@ export const wideColumnCounts = [64, 65, 130];
 
 export function wideProgram(columnCount: number) {
   const lines = firstLines();
-  const columns = Array.from({ length: columnCount }, (_, column) => ({ name: `c${column}`, ...wideColumns[column % wideColumns.length]! }));
+  const columns = Array.from({ length: columnCount }, (_, column) => ({
+    name: `c${column}`,
+    ...wideColumns[column % wideColumns.length]!,
+  }));
   const createRows = (lastCell: (row: number) => string) =>
-    Array.from({ length: wideRowCount }, (_, row) => `[${columns.map(({ cell }, column) => (column === columnCount - 1 ? lastCell(row) : cell(row, column))).join(", ")}]`).join(", ");
+    Array.from(
+      { length: wideRowCount },
+      (_, row) =>
+        `[${columns.map(({ cell }, column) => (column === columnCount - 1 ? lastCell(row) : cell(row, column))).join(", ")}]`,
+    ).join(", ");
   const described = columns.map(({ name, kind }) => `["${name}", "${kind}"]`).join(", ");
   const last = columns.at(-1)!;
-  lines.push(`tables.set("matching", { columns: [${described}], rows: [${createRows(row => last.cell(row, columnCount - 1))}] });`);
-  lines.push(`tables.set("mismatching", { columns: [${described}], rows: [${createRows(row => (row % 2 ? "null" : last.cell(row, columnCount - 1)))}] });`);
+  lines.push(
+    `tables.set("matching", { columns: [${described}], rows: [${createRows(row => last.cell(row, columnCount - 1))}] });`,
+  );
+  lines.push(
+    `tables.set("mismatching", { columns: [${described}], rows: [${createRows(row => (row % 2 ? "null" : last.cell(row, columnCount - 1)))}] });`,
+  );
   lines.push(`interface Row {\n${columns.map(({ name, fieldType }) => `  ${name}: ${fieldType};`).join("\n")}\n}`);
   for (const [table, lastRead] of [
     ["matching", ` \${row.${last.name}}`],

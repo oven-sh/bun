@@ -7,7 +7,9 @@ function make(depth) {
 function count(tree) {
   return tree.left === null ? 1 : 1 + count(tree.left) + count(tree.right);
 }
-function work(n) { return count(make(n)); }
+function work(n) {
+  return count(make(n));
+}
 function model(n) {
   const held = { ["all" + far]: 0 };
   for (let i = 0; i <= n; i++) held["all" + far] += 2 ** i;

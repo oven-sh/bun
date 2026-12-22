@@ -16,7 +16,11 @@ Vector.prototype.times = function (scale) {
   return new Vector(this.x * scale, this.y * scale, this.z * scale);
 };
 Vector.prototype.cross = function (other) {
-  return new Vector(this.y * other.z - this.z * other.y, this.z * other.x - this.x * other.z, this.x * other.y - this.y * other.x);
+  return new Vector(
+    this.y * other.z - this.z * other.y,
+    this.z * other.x - this.x * other.z,
+    this.x * other.y - this.y * other.x,
+  );
 };
 function Ball(center, radius) {
   this.center = center;

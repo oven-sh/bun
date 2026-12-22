@@ -39,28 +39,106 @@ const makers = {
   object: n => ({ 0: 1, 1: 2, 2: 3, length: n }),
   text: () => "abcdefghijklmnopqrstuvwxyz0123456789",
   proxy: n => new Proxy(new Uint8Array(n), {}),
-  converted: n => Array.from({ length: n }, (_, i) => (i === 7 ? { valueOf() { log.push("v"); return 3; } } : i)),
-  thrower: n => Array.from({ length: n }, (_, i) => (i === 9 ? { valueOf() { throw new RangeError("at 9"); } } : i)),
+  converted: n =>
+    Array.from({ length: n }, (_, i) =>
+      i === 7
+        ? {
+            valueOf() {
+              log.push("v");
+              return 3;
+            },
+          }
+        : i,
+    ),
+  thrower: n =>
+    Array.from({ length: n }, (_, i) =>
+      i === 9
+        ? {
+            valueOf() {
+              throw new RangeError("at 9");
+            },
+          }
+        : i,
+    ),
   nan: n => Array.from({ length: n }, (_, i) => (i % 3 ? NaN : -0)),
 };
 const table = {
-  painted(a, b, n, pos, back) { for (let x = 0; x < n; x++) b[pos + x] = a[x] | back; return pos; },
-  mirrored(a, b, n, pos, back) { for (let x = 0; x < n; x++) b[pos + n - x] = a[x] * 3 + back; return n; },
-  paired(a, b, n, pos, back) { for (let x = 1; x < n; x++) b[pos + x] = a[x] + a[x - 1] * 2; return 1; },
-  average(a, b, n, pos, back) { let sum = 0; for (let x = 0; x < n; x++) { const v = (a[x] + a[pos + x]) >> 1; b[pos + x] = v; sum += v; } return sum; },
-  fractions(a, b, n, pos, back) { for (let x = 0; x < n; x++) b[pos + x] = a[x] * 0.5 + back; return 0; },
-  updated(a, b, n, pos, back) { for (let x = 0; x < n; x++) b[pos + x] ^= a[x] + back; return 0; },
-  stepped(a, b, n, pos, back) { let at = pos; for (let x = 0; x < n; x++) { b[at++] = a[x]; b[at++] = a[x + 1] + 1; } return at; },
-  ended(a, b, n, pos, back) { for (let x = 0; x < n; x++) { b[pos + x] = a[x] | 0; if (x === 5) break; } return 0; },
-  thrown(a, b, n, pos, back) { for (let x = 0; x < n; x++) { b[pos + x] = a[x] + 1; if (x === 6) throw new RangeError("middle"); } return 0; },
-  resized(a, b, n, pos, back) { for (let x = 0; x < n; x++) { b[pos + x] = a[x] + 1; if (x === 6 && b.buffer && b.buffer.resizable) b.buffer.resize(8); } return 0; },
-  colors(a, b, n, pos, back) { const o = { r: back, g: 2.5, b: -3, a: 300 }; let at = pos * 4; for (let x = 0; x < n; x++) { b[at++] = o.r; b[at++] = o.g; b[at++] = o.b; b[at++] = o.a; } return at; },
+  painted(a, b, n, pos, back) {
+    for (let x = 0; x < n; x++) b[pos + x] = a[x] | back;
+    return pos;
+  },
+  mirrored(a, b, n, pos, back) {
+    for (let x = 0; x < n; x++) b[pos + n - x] = a[x] * 3 + back;
+    return n;
+  },
+  paired(a, b, n, pos, back) {
+    for (let x = 1; x < n; x++) b[pos + x] = a[x] + a[x - 1] * 2;
+    return 1;
+  },
+  average(a, b, n, pos, back) {
+    let sum = 0;
+    for (let x = 0; x < n; x++) {
+      const v = (a[x] + a[pos + x]) >> 1;
+      b[pos + x] = v;
+      sum += v;
+    }
+    return sum;
+  },
+  fractions(a, b, n, pos, back) {
+    for (let x = 0; x < n; x++) b[pos + x] = a[x] * 0.5 + back;
+    return 0;
+  },
+  updated(a, b, n, pos, back) {
+    for (let x = 0; x < n; x++) b[pos + x] ^= a[x] + back;
+    return 0;
+  },
+  stepped(a, b, n, pos, back) {
+    let at = pos;
+    for (let x = 0; x < n; x++) {
+      b[at++] = a[x];
+      b[at++] = a[x + 1] + 1;
+    }
+    return at;
+  },
+  ended(a, b, n, pos, back) {
+    for (let x = 0; x < n; x++) {
+      b[pos + x] = a[x] | 0;
+      if (x === 5) break;
+    }
+    return 0;
+  },
+  thrown(a, b, n, pos, back) {
+    for (let x = 0; x < n; x++) {
+      b[pos + x] = a[x] + 1;
+      if (x === 6) throw new RangeError("middle");
+    }
+    return 0;
+  },
+  resized(a, b, n, pos, back) {
+    for (let x = 0; x < n; x++) {
+      b[pos + x] = a[x] + 1;
+      if (x === 6 && b.buffer && b.buffer.resizable) b.buffer.resize(8);
+    }
+    return 0;
+  },
+  colors(a, b, n, pos, back) {
+    const o = { r: back, g: 2.5, b: -3, a: 300 };
+    let at = pos * 4;
+    for (let x = 0; x < n; x++) {
+      b[at++] = o.r;
+      b[at++] = o.g;
+      b[at++] = o.b;
+      b[at++] = o.a;
+    }
+    return at;
+  },
 };
 function show(h) {
   try {
     if (typeof h === "string") return h;
     let s = (h.constructor && h.constructor.name) + ":" + h.length + ":";
-    for (let i = 0; i < Math.min(h.length >>> 0, 44); i++) s += (i in h ? (same(h[i], -0) ? "-0" : typeof h[i] === "object" ? "o" : String(h[i])) : "_") + ",";
+    for (let i = 0; i < Math.min(h.length >>> 0, 44); i++)
+      s += (i in h ? (same(h[i], -0) ? "-0" : typeof h[i] === "object" ? "o" : String(h[i])) : "_") + ",";
     return s;
   } catch (e) {
     return "E" + e.message;
@@ -82,7 +160,13 @@ for (const name in table) {
   for (const from in makers) {
     for (const to in makers) out.push(run(name, makers[from](30), makers[to](36), 20, 2, 3));
     const one = makers[from](30);
-    out.push(run(name, one, one, 20, 1, 2), run(name, makers.bytes(9), makers[from](30), 28, -2, 1), run(name, makers[from](30), makers.bytes(30), 20, 2.5, 1), run(name, makers[from](30), makers.bytes(30), 12, "1", 1), run(name, makers[from](30), makers.bytes(30), 12, undefined, 2 ** 31));
+    out.push(
+      run(name, one, one, 20, 1, 2),
+      run(name, makers.bytes(9), makers[from](30), 28, -2, 1),
+      run(name, makers[from](30), makers.bytes(30), 20, 2.5, 1),
+      run(name, makers[from](30), makers.bytes(30), 12, "1", 1),
+      run(name, makers[from](30), makers.bytes(30), 12, undefined, 2 ** 31),
+    );
   }
 }
 let hash = 0;

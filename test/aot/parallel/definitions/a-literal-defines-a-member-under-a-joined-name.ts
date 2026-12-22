@@ -54,7 +54,8 @@ function classOf(part: string) {
 }
 
 for (let turn = 0; turn < 3; turn++) {
-  for (const kind of ["json", "form", "text", "json"]) console.log(JSON.stringify(optionsOf(kind, turn === 1)), Object.keys(optionsOf(kind, false)).join());
+  for (const kind of ["json", "form", "text", "json"])
+    console.log(JSON.stringify(optionsOf(kind, turn === 1)), Object.keys(optionsOf(kind, false)).join());
 }
 console.log(JSON.stringify(inOrder(noisy("a"), noisy("b"))), log.join(" | "));
 console.log(JSON.stringify(underNumbers(4)), Object.keys(underNumbers(7)).join());
@@ -62,6 +63,16 @@ const odd = underOddNames("proto");
 console.log(Object.keys(odd).join(), Object.getPrototypeOf(odd) === Object.prototype, JSON.stringify(odd));
 const Holder = classOf("Here") as any;
 const holder = new Holder();
-console.log(Holder.madeHereStatic(), holder.madeHereGetter, holder.madeHereMethod(), holder.madeHereMethod.name, Object.getOwnPropertyNames(Holder.prototype).join());
+console.log(
+  Holder.madeHereStatic(),
+  holder.madeHereGetter,
+  holder.madeHereMethod(),
+  holder.madeHereMethod.name,
+  Object.getOwnPropertyNames(Holder.prototype).join(),
+);
 const frozen = Object.freeze(optionsOf("form", true));
-console.log(Object.getOwnPropertyDescriptor(frozen, "formTypes")!.enumerable, "formTypes" in frozen, "jsonTypes" in frozen);
+console.log(
+  Object.getOwnPropertyDescriptor(frozen, "formTypes")!.enumerable,
+  "formTypes" in frozen,
+  "jsonTypes" in frozen,
+);

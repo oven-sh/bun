@@ -13,7 +13,11 @@ function hexOf(bytes: Uint8Array) {
 }
 function prototypeOf(value: object) {
   const prototype = Object.getPrototypeOf(value);
-  return prototype === Buffer.prototype ? "Buffer.prototype" : prototype === Uint8Array.prototype ? "Uint8Array.prototype" : "another prototype";
+  return prototype === Buffer.prototype
+    ? "Buffer.prototype"
+    : prototype === Uint8Array.prototype
+      ? "Uint8Array.prototype"
+      : "another prototype";
 }
 function describe(bytes: Uint8Array) {
   return [
@@ -36,7 +40,11 @@ function show(label: string, make: () => Uint8Array) {
     const second = make();
     for (let index = 0; index < first.length; index++) first[index] ^= 0xa5;
     const third = make();
-    const areIndependent = first !== second && first.buffer !== second.buffer && describe(second) === described && describe(third) === described;
+    const areIndependent =
+      first !== second &&
+      first.buffer !== second.buffer &&
+      describe(second) === described &&
+      describe(third) === described;
     console.log(label, "|", described, "|", areIndependent ? "independent" : "SHARED");
   } catch (error: any) {
     console.log(label, "| throws", error.name, "|", error.code, "|", error.message);

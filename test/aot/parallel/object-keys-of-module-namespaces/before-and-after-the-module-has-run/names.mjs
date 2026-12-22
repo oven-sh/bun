@@ -41,9 +41,15 @@ export const K37 = "v37";
 export const K38 = "v38";
 export const K39 = "v39";
 export let changes = 1;
-export const z = 1, A = 2, a = 3, $ = 4, _ = 5;
+export const z = 1,
+  A = 2,
+  a = 3,
+  $ = 4,
+  _ = 5;
 export function work() {}
 const hidden = 6;
 export { hidden as "a b", hidden as "10", hidden as "9", hidden as "\u00e9" };
 all("late");
-export const change = value => { changes = value; };
+export const change = value => {
+  changes = value;
+};

@@ -25,7 +25,8 @@ function elfSectionOffset(file: Buffer): number | undefined {
   const names = Number(file.readBigUInt64LE(table + namesIndex * 64 + 0x18));
   for (let index = 0; index < count; index++) {
     const header = table + index * 64;
-    if (textAt(file, names + file.readUInt32LE(header), file.length) === ".bun_features") return Number(file.readBigUInt64LE(header + 0x18));
+    if (textAt(file, names + file.readUInt32LE(header), file.length) === ".bun_features")
+      return Number(file.readBigUInt64LE(header + 0x18));
   }
   return undefined;
 }
@@ -44,7 +45,11 @@ function machOSectionOffset(file: Buffer): number | undefined {
       if (!fits(file, command + 72, sectionCount * 80)) return undefined;
       for (let sectionIndex = 0; sectionIndex < sectionCount; sectionIndex++) {
         const section = command + 72 + sectionIndex * 80;
-        if (textAt(file, section, section + 16) === "__bun_features" && textAt(file, section + 16, section + 32) === "__TEXT") return file.readUInt32LE(section + 48);
+        if (
+          textAt(file, section, section + 16) === "__bun_features" &&
+          textAt(file, section + 16, section + 32) === "__TEXT"
+        )
+          return file.readUInt32LE(section + 48);
       }
     }
     command += commandSize;

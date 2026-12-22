@@ -20,9 +20,16 @@ function guarded(stock) {
   const marks = [];
   try {
     for (const [name, count] of Object.entries(stock)) {
-      try { if (count === 2) throw new RangeError(name); marks.push(name); } finally { marks.push("f" + count); }
+      try {
+        if (count === 2) throw new RangeError(name);
+        marks.push(name);
+      } finally {
+        marks.push("f" + count);
+      }
     }
-  } catch (error) { marks.push(error.name + ":" + error.message); }
+  } catch (error) {
+    marks.push(error.name + ":" + error.message);
+  }
   return marks.join(",");
 }
 function gaps(stock) {
@@ -32,5 +39,10 @@ function gaps(stock) {
 }
 let out = "";
 for (let round = 0; round < 300; round++)
-  out = [firstOver({ apples: 1, pears: -2, plums: 3 }, 1 + (round & 1)), cross({ apples: 1, pears: 2, plums: 3 }), guarded({ apples: 1, pears: 2, plums: 3 }), gaps({ left: undefined, right: round })].join(" | ");
+  out = [
+    firstOver({ apples: 1, pears: -2, plums: 3 }, 1 + (round & 1)),
+    cross({ apples: 1, pears: 2, plums: 3 }),
+    guarded({ apples: 1, pears: 2, plums: 3 }),
+    gaps({ left: undefined, right: round }),
+  ].join(" | ");
 console.log(out);

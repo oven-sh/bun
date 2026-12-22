@@ -10,7 +10,10 @@ const ask = async (word, work) => {
 };
 (async () => {
   await ask("listed", () => fs.readdirSync(folder).sort().join(" "));
-  await ask("exists", () => ["fine.json", "odd.json", "odd.toml"].map(name => fs.existsSync(path.join(folder, name))).join(" "));
-  for (const name of fs.readdirSync(folder).sort()) await ask("require " + name, () => require(path.join(folder, name)).is);
+  await ask("exists", () =>
+    ["fine.json", "odd.json", "odd.toml"].map(name => fs.existsSync(path.join(folder, name))).join(" "),
+  );
+  for (const name of fs.readdirSync(folder).sort())
+    await ask("require " + name, () => require(path.join(folder, name)).is);
   process.exit(0);
 })();

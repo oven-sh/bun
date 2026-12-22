@@ -15,7 +15,11 @@ function atBytes(g: Uint8Array, w: number, x: number, y: number): number {
   return g[(y * w + x) | 0] ?? -1;
 }
 function sums(): string {
-  let a = 0, b = 0, c = 0, d = 0, e = "";
+  let a = 0,
+    b = 0,
+    c = 0,
+    d = 0,
+    e = "";
   for (let y = 0; y < 4; y++) {
     for (let x = 0; x < 5; x++) {
       a += at(list, width, x, y);
@@ -52,7 +56,10 @@ function stores(g: number[], w: number): string {
   return g.slice(0, 12).join() + ":" + g.length;
 }
 class Grid {
-  constructor(readonly data: number[], readonly w: number) {}
+  constructor(
+    readonly data: number[],
+    readonly w: number,
+  ) {}
   get(x: number, y: number): number {
     return this.data[(y * this.w + x) | 0] ?? -9;
   }
@@ -63,9 +70,20 @@ class Grid {
   }
 }
 lines.push(sums(), moved(), moved(), moved(), sums());
-const widths: number[] = JSON.parse("[5, 4, 1, 0, 2.5, -2, 2147483647, 2147483648, 4294967296, 1e300, 1048576, 1048577]");
+const widths: number[] = JSON.parse(
+  "[5, 4, 1, 0, 2.5, -2, 2147483647, 2147483648, 4294967296, 1e300, 1048576, 1048577]",
+);
 for (const w of [...widths, -0, NaN, Infinity, "4" as any, undefined as any, null as any, [3] as any]) {
-  lines.push([String(w), cut(list, w), cutBase(list, w), stores([7, 7, 7, 7], w), new Grid(list, w).sum(), at(list, w, 2, 1)].join(" "));
+  lines.push(
+    [
+      String(w),
+      cut(list, w),
+      cutBase(list, w),
+      stores([7, 7, 7, 7], w),
+      new Grid(list, w).sum(),
+      at(list, w, 2, 1),
+    ].join(" "),
+  );
 }
 console.log(lines.join("\n"));
 export {};

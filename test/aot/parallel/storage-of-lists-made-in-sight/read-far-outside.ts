@@ -16,7 +16,10 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function readFarOutside(i: number) { const t = [10, 20, 30, 40]; return [t[i * 1000000000], t[-i], t[i - 1], t[(i << 30) >>> 0]]; }
+function readFarOutside(i: number) {
+  const t = [10, 20, 30, 40];
+  return [t[i * 1000000000], t[-i], t[i - 1], t[(i << 30) >>> 0]];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("readFarOutside", i, readFarOutside(i));

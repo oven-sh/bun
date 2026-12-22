@@ -44,7 +44,12 @@ for (let i = 0; i < 60; i++) {
   services.push(new Service(i));
 }
 console.log(routers[7].collect(), routers[8].named(), services[9].add(1, 2), await services[10].wait());
-console.log(handBack(routers[17]).collect(), handBack(routers[18]).named(), handBack(services[19]).add(1, 2), await handBack(services[20]).wait());
+console.log(
+  handBack(routers[17]).collect(),
+  handBack(routers[18]).named(),
+  handBack(services[19]).add(1, 2),
+  await handBack(services[20]).wait(),
+);
 rename(routers[11].named, "late");
 rename(services[12].add, "later");
 console.log(routers[11].named(), routers[13].named(), services[12].add(1, 2), services[14].add(1, 2));

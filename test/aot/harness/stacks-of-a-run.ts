@@ -17,7 +17,12 @@ function codeOf(pid: number): Mapping[] {
     .split("\n")
     .map(line => /^([0-9a-f]+)-([0-9a-f]+) ..x. ([0-9a-f]+) \S+ \S+ *(.*)$/.exec(line))
     .filter(found => found !== null)
-    .map(([, from, to, offset, file]) => ({ from: parseInt(from, 16), to: parseInt(to, 16), offset: parseInt(offset, 16), file }));
+    .map(([, from, to, offset, file]) => ({
+      from: parseInt(from, 16),
+      to: parseInt(to, 16),
+      offset: parseInt(offset, 16),
+      file,
+    }));
 }
 
 /** As much as is there: behind the last page of a stack nothing is mapped. */
@@ -25,7 +30,11 @@ function wordsFrom(memory: number, address: number) {
   const bytes = Buffer.alloc(bytesRead);
   let read = 0;
   try {
-    for (let got; read < bytesRead && (got = readSync(memory, bytes, read, Math.min(4096, bytesRead - read), address + read)) > 0; ) read += got;
+    for (
+      let got;
+      read < bytesRead && (got = readSync(memory, bytes, read, Math.min(4096, bytesRead - read), address + read)) > 0;
+    )
+      read += got;
   } catch {}
   return new BigUint64Array(bytes.buffer, bytes.byteOffset, read >> 3);
 }
@@ -36,7 +45,8 @@ function wordsFrom(memory: number, address: number) {
  */
 function returnAddresses(words: BigUint64Array, top: number, isCode: (address: number) => boolean) {
   // On arm64 a library may sign what it stores: the signature lies above the 48 bits of an address.
-  const returnsTo = (at: number) => Number(process.arch === "arm64" ? words[at + 1] & 0xffff_ffff_ffffn : words[at + 1]);
+  const returnsTo = (at: number) =>
+    Number(process.arch === "arm64" ? words[at + 1] & 0xffff_ffff_ffffn : words[at + 1]);
   const isRecord = (at: number) => at >= 0 && at + 1 < words.length && isCode(returnsTo(at));
   const callerOf = (at: number) => {
     const caller = (Number(words[at]) - top) / 8;
@@ -61,15 +71,29 @@ function namesOf(addresses: number[]) {
   const gdb = Bun.which("gdb");
   if (!gdb || !addresses.length) return names;
   const asked = Bun.spawnSync({
-    cmd: [gdb, "--readnever", "-nx", "-batch", ...addresses.flatMap(address => ["-ex", `info symbol 0x${address.toString(16)}`]), bunWithSymbols()],
+    cmd: [
+      gdb,
+      "--readnever",
+      "-nx",
+      "-batch",
+      ...addresses.flatMap(address => ["-ex", `info symbol 0x${address.toString(16)}`]),
+      bunWithSymbols(),
+    ],
     stdin: "ignore",
     stdout: "pipe",
     stderr: "ignore",
     timeout: 60_000,
   });
-  const lines = asked.stdout.toString().split("\n").filter(line => / in section |^No symbol matches /.test(line));
+  const lines = asked.stdout
+    .toString()
+    .split("\n")
+    .filter(line => / in section |^No symbol matches /.test(line));
   if (lines.length === addresses.length)
-    addresses.forEach((address, at) => / in section /.test(lines[at]) && names.set(address, lines[at].replace(/ in section \S+.*$/, "").replace(/^(.{120}).+( \+ \d+)$/, "$1..$2")));
+    addresses.forEach(
+      (address, at) =>
+        / in section /.test(lines[at]) &&
+        names.set(address, lines[at].replace(/ in section \S+.*$/, "").replace(/^(.{120}).+( \+ \d+)$/, "$1..$2")),
+    );
   return names;
 }
 
@@ -88,16 +112,32 @@ export function stacksOf(pid: number) {
       // `running`, or the number of the call, its six arguments, the stack pointer and the program counter.
       const call = read("syscall").split(" ");
       const [top, counter] = call.slice(-2).map(Number);
-      const stack = call.length === 9 ? [counter, ...returnAddresses(wordsFrom(memory!, top), top, address => !!mappingOf(address))] : [];
+      const stack =
+        call.length === 9
+          ? [counter, ...returnAddresses(wordsFrom(memory!, top), top, address => !!mappingOf(address))]
+          : [];
       const says = call.length === 9 ? `system call ${call[0]}(${call.slice(1, 4).join(", ")}, ..)` : call.join(" ");
-      return { head: `${read("comm")} (${thread}), ${stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3)}: ${says}`, stack };
+      return {
+        head: `${read("comm")} (${thread}), ${stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3)}: ${says}`,
+        stack,
+      };
     });
-    const names = namesOf([...new Set(threads.flatMap(({ stack }) => stack).filter(address => mappingOf(address)!.file === bun))]);
+    const names = namesOf([
+      ...new Set(threads.flatMap(({ stack }) => stack).filter(address => mappingOf(address)!.file === bun)),
+    ]);
     const shown = (address: number) => {
       const { from, offset, file } = mappingOf(address)!;
-      return names.get(address) ?? `${file ? basename(file) : "memory that is no file's"} + 0x${(address - from + offset).toString(16)}`;
+      return (
+        names.get(address) ??
+        `${file ? basename(file) : "memory that is no file's"} + 0x${(address - from + offset).toString(16)}`
+      );
     };
-    return ["", `the threads of ${pid} at the time limit:`, ...threads.flatMap(({ head, stack }) => [head, ...stack.map(address => `    ${shown(address)}`)]), ""].join("\n");
+    return [
+      "",
+      `the threads of ${pid} at the time limit:`,
+      ...threads.flatMap(({ head, stack }) => [head, ...stack.map(address => `    ${shown(address)}`)]),
+      "",
+    ].join("\n");
   } catch (error) {
     return `\nthe threads of ${pid} at the time limit were not read: ${error}\n`;
   } finally {

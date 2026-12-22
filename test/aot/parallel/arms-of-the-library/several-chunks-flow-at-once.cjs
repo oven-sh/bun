@@ -6,7 +6,18 @@ const turns = async count => {
 const chunks = {
   texts: ["a", "bc", "", "def"],
   buffers: [Buffer.from("a"), Buffer.from("bc"), Buffer.alloc(0), Buffer.from("def")],
-  objects: [{ length: 3 }, [1, 2], "text", 5, { get length() { said.push("length"); return 2; } }],
+  objects: [
+    { length: 3 },
+    [1, 2],
+    "text",
+    5,
+    {
+      get length() {
+        said.push("length");
+        return 2;
+      },
+    },
+  ],
 };
 const encodings = [undefined, "utf8", "hex"];
 (async () => {
@@ -22,7 +33,8 @@ const encodings = [undefined, "utf8", "hex"];
             return read.call(this, amount);
           };
         }
-        if (how === "accessor") Object.defineProperty(stream, "read", { get: () => (said.push("get read"), Readable.prototype.read) });
+        if (how === "accessor")
+          Object.defineProperty(stream, "read", { get: () => (said.push("get read"), Readable.prototype.read) });
         try {
           for (const chunk of chunks[kind]) stream.push(chunk);
           stream.push(null);
@@ -33,7 +45,8 @@ const encodings = [undefined, "utf8", "hex"];
         stream.on("end", () => said.push("end"));
         if (how === "readable")
           stream.on("readable", () => {
-            for (let chunk; (chunk = stream.read()) !== null; ) said.push(String(chunk) + " of " + stream.readableLength);
+            for (let chunk; (chunk = stream.read()) !== null;)
+              said.push(String(chunk) + " of " + stream.readableLength);
           });
         else
           stream.on("data", chunk => {

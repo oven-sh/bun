@@ -8,10 +8,10 @@ const lists: number[][] = [
 function bench(n: number): number {
   let s = 0;
   for (let i = 0; i < n; i++)
-    s += lists[i & 3]!
-      .map(x => x * 2 + i)
-      .filter(x => (x & 1) === (i & 1))
-      .reduce((sum, x) => sum + x, 0) & 7;
+    s +=
+      lists[i & 3]!.map(x => x * 2 + i)
+        .filter(x => (x & 1) === (i & 1))
+        .reduce((sum, x) => sum + x, 0) & 7;
   return s;
 }
 let check = 0;

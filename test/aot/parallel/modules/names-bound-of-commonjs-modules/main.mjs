@@ -5,10 +5,30 @@ import withoutDefault, { only } from "./marked-without-default.cjs";
 import plainDefault, { one as plainOne, hidden as plainHidden, change as changePlain } from "./plain.cjs";
 import falseDefault, { one as falseOne, __esModule as falseMark } from "./marked-false.cjs";
 import { one as barrelOne, only as barrelOnly } from "./barrel.mjs";
-const list = (names) => Object.keys(names).map((key) => key + "=" + (typeof names[key] === "object" ? "{" + Object.keys(names[key]).join() + "}" : typeof names[key] === "function" ? "function" : names[key])).join(" ");
+const list = names =>
+  Object.keys(names)
+    .map(
+      key =>
+        key +
+        "=" +
+        (typeof names[key] === "object"
+          ? "{" + Object.keys(names[key]).join() + "}"
+          : typeof names[key] === "function"
+            ? "function"
+            : names[key]),
+    )
+    .join(" ");
 console.log(markedDefault, "|", markedOne, "|", two, "|", typeof changeMarked);
 console.log(typeof withoutDefault, Object.keys(withoutDefault).join(), "|", only);
-console.log(typeof plainDefault, Object.keys(plainDefault).join(), plainDefault.default, "|", plainOne, "|", plainHidden);
+console.log(
+  typeof plainDefault,
+  Object.keys(plainDefault).join(),
+  plainDefault.default,
+  "|",
+  plainOne,
+  "|",
+  plainHidden,
+);
 console.log(typeof falseDefault, Object.keys(falseDefault).join(), "|", falseOne, "|", falseMark);
 console.log(barrelOne, "|", barrelOnly);
 const marked = changeMarked();

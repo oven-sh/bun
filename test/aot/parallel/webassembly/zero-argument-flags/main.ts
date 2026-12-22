@@ -15,4 +15,5 @@ const operands = [
   [5, 1, -2147483648, 99],
   [200, 12, 1, 100],
 ];
-for (const [name, call] of Object.entries(callers)) console.log(name, operands.map(values => call(...values)).join(" "));
+for (const [name, call] of Object.entries(callers))
+  console.log(name, operands.map(values => call(...values)).join(" "));

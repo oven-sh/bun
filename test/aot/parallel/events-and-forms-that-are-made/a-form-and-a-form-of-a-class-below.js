@@ -5,10 +5,16 @@ form.set("d", "e");
 form.delete("d");
 const seen = [];
 form.forEach((value, name) => seen.push(`${name}=${value}`));
-console.log(`${form.get("a")} ${form.getAll("a").join()} ${form.has("d")} ${seen.join("&")} ${[...form.keys()].join()}`);
+console.log(
+  `${form.get("a")} ${form.getAll("a").join()} ${form.has("d")} ${seen.join("&")} ${[...form.keys()].join()}`,
+);
 class Named extends FormData {
   constructor(name) {
-    super({ get never() { throw new Error("never read"); } });
+    super({
+      get never() {
+        throw new Error("never read");
+      },
+    });
     this.name = name;
   }
   first(key) {

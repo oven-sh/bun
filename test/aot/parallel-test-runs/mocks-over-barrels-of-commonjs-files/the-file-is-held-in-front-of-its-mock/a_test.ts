@@ -8,5 +8,5 @@ test("a", async () => {
   mock.module("./services", () => ({ name: () => "stub" }));
   console.log("laid", services.name(), consumer.call());
   console.log("held", held.name());
-  console.log("f", (await import("./f.cjs") as any).name());
+  console.log("f", ((await import("./f.cjs")) as any).name());
 });

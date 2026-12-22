@@ -1,5 +1,8 @@
 let litter = [];
-function make(x) { litter = [{ x }, { x }]; return { x, tag: "v" + x }; }
+function make(x) {
+  litter = [{ x }, { x }];
+  return { x, tag: "v" + x };
+}
 async function waits(make, list) {
   let last = make(0);
   try {
@@ -59,10 +62,13 @@ async function waits(make, list) {
 const lines = [];
 for (let round = 0; round < Number(process.argv[2] ?? 1); round++) {
   for (let k = -1; k <= 24; k++) {
-    const list = Array.from({ length: 25 }, (_, i) => i === k ? Promise.reject("at " + i) : Promise.resolve(i));
+    const list = Array.from({ length: 25 }, (_, i) => (i === k ? Promise.reject("at " + i) : Promise.resolve(i)));
     const said = await waits(make, list);
     if (!round) lines.push(said);
-    else if (said !== lines[k + 1]) { console.log("DIFFERS IN ROUND", round, said, lines[k + 1]); process.exit(1); }
+    else if (said !== lines[k + 1]) {
+      console.log("DIFFERS IN ROUND", round, said, lines[k + 1]);
+      process.exit(1);
+    }
   }
 }
 console.log(lines.join(" | "));

@@ -4,7 +4,12 @@ export const lineThatLeavesOut =
   /^\/\/ (Prints what the compiler saves|Prints what goes by the copy that runs|No build under .*?):(?:[ \t]+(.*))?$/gm;
 
 /** Why a line is not read, or undefined. `ways`: the flags, joined by a blank, of the builds that a line may name. */
-export function whyLineThatLeavesOutIsNotRead(what: string, why: string | undefined, isInHead: boolean, ways: string[]) {
+export function whyLineThatLeavesOutIsNotRead(
+  what: string,
+  why: string | undefined,
+  isInHead: boolean,
+  ways: string[],
+) {
   if (!isInHead) return "it stands below the head";
   if (!why?.trim()) return "it says no reason";
   const flags = /^No build under (.*)$/.exec(what)?.[1];

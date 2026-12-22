@@ -1,13 +1,28 @@
 // Two instances of one program give properties to closures of the same functions under the same names: each has its own Structures.
 const lost = [x => x];
-globalThis.pass = value => lost.length > 5 ? null : value;
+globalThis.pass = value => (lost.length > 5 ? null : value);
 const makers = [
-  i => globalThis.pass(function named(a, b) { return i + (a | 0); }),
+  i =>
+    globalThis.pass(function named(a, b) {
+      return i + (a | 0);
+    }),
   i => globalThis.pass(a => i + (a | 0)),
   i => globalThis.pass(async () => i),
-  i => globalThis.pass({ method(a) { return i; } }.method),
+  i =>
+    globalThis.pass(
+      {
+        method(a) {
+          return i;
+        },
+      }.method,
+    ),
 ];
-const hooks = [x => x + 1, function (x) { return x * 2; }];
+const hooks = [
+  x => x + 1,
+  function (x) {
+    return x * 2;
+  },
+];
 hooks[0].priority = 1;
 const keys = ["alpha", "beta", Symbol.for("gamma")];
 function work(rounds) {
@@ -24,7 +39,17 @@ function work(rounds) {
     h.other = 2;
     sum += f.label + g[keys[i % 3]] + h.other + (f(1) instanceof Promise ? 1 : 2);
     for (const hook of hooks) sum += hook(i) + (hook.priority | 0);
-    shapes.add([f, g, h].map(x => Reflect.ownKeys(x).map(String).join() + (Object.getPrototypeOf(x) === Function.prototype || Object.getPrototypeOf(Object.getPrototypeOf(x)) === Function.prototype) + (x.prototype ? x.prototype.constructor === x : "")).join(";"));
+    shapes.add(
+      [f, g, h]
+        .map(
+          x =>
+            Reflect.ownKeys(x).map(String).join() +
+            (Object.getPrototypeOf(x) === Function.prototype ||
+              Object.getPrototypeOf(Object.getPrototypeOf(x)) === Function.prototype) +
+            (x.prototype ? x.prototype.constructor === x : ""),
+        )
+        .join(";"),
+    );
     if (i % 400 === 200) Bun.gc(true);
   }
   return sum + " " + [...shapes].sort().join("|").length + " " + shapes.size;

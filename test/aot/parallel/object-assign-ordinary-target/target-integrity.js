@@ -15,6 +15,13 @@ for (let round = 0; round < 4; round++) {
   run("not extensible", target => Object.preventExtensions(target));
   run("sealed", target => Object.seal(target));
   run("frozen", target => Object.freeze(target));
-  run("frozen with alpha", target => { target.alpha = 0; Object.freeze(target); });
-  run("sealed with both", target => { target.alpha = 0; target.beta = 0; Object.seal(target); });
+  run("frozen with alpha", target => {
+    target.alpha = 0;
+    Object.freeze(target);
+  });
+  run("sealed with both", target => {
+    target.alpha = 0;
+    target.beta = 0;
+    Object.seal(target);
+  });
 }

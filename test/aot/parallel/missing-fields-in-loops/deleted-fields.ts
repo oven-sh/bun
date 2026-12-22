@@ -76,11 +76,19 @@ function withoutValue<T extends object>(o: T): T {
 }
 
 for (let r = 0; r < 4; r++) {
-  console.log(lengths({ value: "abcd", q: r }, true), lengths(withoutValue({ value: "abcd", q: r }), false), typeof sink);
+  console.log(
+    lengths({ value: "abcd", q: r }, true),
+    lengths(withoutValue({ value: "abcd", q: r }), false),
+    typeof sink,
+  );
   console.log(sizes({ value: new Map([[1, 2]]), q: r }), sizes(withoutValue({ value: new Map([[1, 2]]), q: r })));
   console.log(firsts({ value: [4, 5], q: r }, true), firsts(withoutValue({ value: [4, 5], q: r }), false));
   console.log(fields({ value: { v: 3 }, q: r }, true), fields(withoutValue({ value: { v: 3 }, q: r }), false));
-  console.log(optional({ value: { v: 3 }, q: r }), optional({ q: r }), optional(withoutValue({ value: { v: 3 }, q: r })));
+  console.log(
+    optional({ value: { v: 3 }, q: r }),
+    optional({ q: r }),
+    optional(withoutValue({ value: { v: 3 }, q: r })),
+  );
   const counter = new Counter();
   console.log(counter.sum(true));
   delete (counter as any).step;

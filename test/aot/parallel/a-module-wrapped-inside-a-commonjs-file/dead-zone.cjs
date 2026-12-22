@@ -15,7 +15,11 @@ function makeBox() {
   return new Box(3).size + work;
 }
 function ask(read) {
-  try { return String(read()); } catch (error) { return error.name; }
+  try {
+    return String(read());
+  } catch (error) {
+    return error.name;
+  }
 }
 var require_inner = __commonJS((exports, module) => {
   exports.limit = ask(readLimit);
@@ -27,5 +31,9 @@ console.log(require_inner().table);
 console.log(require_inner().box);
 let limit = process.argv.length + 5;
 const table = { alpha: 1 };
-class Box { constructor(size) { this.size = size; } }
+class Box {
+  constructor(size) {
+    this.size = size;
+  }
+}
 console.log(readLimit() > 5, readTable(), makeBox());

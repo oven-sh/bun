@@ -10,7 +10,8 @@ class Reader {
   }
 }
 function numbers(bytes) {
-  const reader = new Reader(), out = [];
+  const reader = new Reader(),
+    out = [];
   for (let round = 0; round < 2; round++) {
     reader.reset(bytes);
     while (reader.offset < bytes.length) out.push(reader.number());

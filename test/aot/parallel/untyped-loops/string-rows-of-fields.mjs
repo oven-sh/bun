@@ -77,6 +77,22 @@ const attempt = run => {
 for (let kind = 0; kind < kinds.length; kind++) {
   const holder = withWords(kinds[kind]());
   const other = withWords(kinds[0]());
-  const read = Object.defineProperty(parse(), "words", { get: () => (heard++, kinds[kind]()), set: value => (heard += 10) });
-  console.log(kind, attempt(() => countLetters(holder)), attempt(() => countLetters(read)), attempt(() => countBesideStores(holder, other)), attempt(() => countBesideStores(withWords(kinds[kind]()), holder)), attempt(() => countBesideStores(holder, holder)), attempt(() => countBesideStores(read, read)), attempt(() => countInBoth(withWords(kinds[kind]()), withWords(kinds[(kind + 1) % 3]()))), attempt(() => countUnderKey(withWords(kinds[kind]()), "words")), attempt(() => countUnderKey(withWords(kinds[kind]()), "count")), holder.count, heard);
+  const read = Object.defineProperty(parse(), "words", {
+    get: () => (heard++, kinds[kind]()),
+    set: value => (heard += 10),
+  });
+  console.log(
+    kind,
+    attempt(() => countLetters(holder)),
+    attempt(() => countLetters(read)),
+    attempt(() => countBesideStores(holder, other)),
+    attempt(() => countBesideStores(withWords(kinds[kind]()), holder)),
+    attempt(() => countBesideStores(holder, holder)),
+    attempt(() => countBesideStores(read, read)),
+    attempt(() => countInBoth(withWords(kinds[kind]()), withWords(kinds[(kind + 1) % 3]()))),
+    attempt(() => countUnderKey(withWords(kinds[kind]()), "words")),
+    attempt(() => countUnderKey(withWords(kinds[kind]()), "count")),
+    holder.count,
+    heard,
+  );
 }

@@ -1,20 +1,29 @@
 import { nextTurns } from "../host.ts";
 const response: any = {
-  get sent(): boolean { return this.res.sent; },
-  has(name: string): boolean { return this.res.names === name; },
+  get sent(): boolean {
+    return this.res.sent;
+  },
+  has(name: string): boolean {
+    return this.res.names === name;
+  },
 };
 class App {
   response: any;
-  constructor() { this.response = Object.create(response); }
+  constructor() {
+    this.response = Object.create(response);
+  }
   create(req: unknown, res: unknown): any {
     const made = Object.create(this.response);
-    made.app = this; made.req = req; made.res = res;
+    made.app = this;
+    made.req = req;
+    made.res = res;
     return made;
   }
 }
 const app = new App();
 const hidden = process.argv.length > 9 ? "x" : "";
-const res = { sent: false, names: "a" }, req = { url: "/" };
+const res = { sent: false, names: "a" },
+  req = { url: "/" };
 let kept: unknown;
 function bench(app: any, n: number): number {
   let s = 0;

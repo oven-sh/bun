@@ -1,17 +1,39 @@
 // Stores under a key that is one of a few known texts, in a loop inside of a loop.
 // Env: KEY=y
 class Vector {
-  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  constructor(x = 0, y = 0, z = 0) {
+    this.x = x;
+    this.y = y;
+    this.z = z;
+  }
 }
 class Watched {
-  constructor() { this.x = 0; this.stored = []; }
-  get y() { return this.stored.length; }
-  set y(value) { this.stored.push(value); }
-  get z() { return -1; }
+  constructor() {
+    this.x = 0;
+    this.stored = [];
+  }
+  get y() {
+    return this.stored.length;
+  }
+  set y(value) {
+    this.stored.push(value);
+  }
+  get z() {
+    return -1;
+  }
 }
-const log = (...values) => console.log(...values.map(value => (Object.is(value, -0) ? "-0" : typeof value === "object" ? JSON.stringify(value) : String(value))));
+const log = (...values) =>
+  console.log(
+    ...values.map(value =>
+      Object.is(value, -0) ? "-0" : typeof value === "object" ? JSON.stringify(value) : String(value),
+    ),
+  );
 const attempt = work => {
-  try { return work(); } catch (error) { return error.constructor.name; }
+  try {
+    return work();
+  } catch (error) {
+    return error.constructor.name;
+  }
 };
 function plane(vector, u, v, w, columns, rows, depth, into) {
   const half = columns / 2;
@@ -49,7 +71,12 @@ function add(total, key, values) {
   for (const list of values) for (let i = 0; i < list.length; i++) total[key] += list[i];
   return total;
 }
-for (const key of ["x", "y", process.env.KEY]) log(add(new Vector(), key, [[1, 2], [], [0.5]]), add(new Vector("a", "b", "c"), key, [[1], [2]]), add(new Vector(undefined, null, NaN), key, [[-0]]));
+for (const key of ["x", "y", process.env.KEY])
+  log(
+    add(new Vector(), key, [[1, 2], [], [0.5]]),
+    add(new Vector("a", "b", "c"), key, [[1], [2]]),
+    add(new Vector(undefined, null, NaN), key, [[-0]]),
+  );
 function change(vector, key, times) {
   for (let i = 0; i < times; i++) {
     for (let j = 0; j < 3; j++) {
@@ -59,4 +86,8 @@ function change(vector, key, times) {
   }
   return vector;
 }
-for (const key of ["x", "z"]) log(attempt(() => change(new Vector(), key, 3)), change(new Vector(), key, 1));
+for (const key of ["x", "z"])
+  log(
+    attempt(() => change(new Vector(), key, 3)),
+    change(new Vector(), key, 1),
+  );

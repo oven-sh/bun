@@ -28,7 +28,9 @@ function round(title: string) {
   const a = new Counter(2);
   const b = new Counter(3);
   const c = new Counter(4);
-  parts.push(`typed: ${add(a)} ${bump(b)} ${b.n} ${orFive(c)} [${Object.keys(a)}] [${Object.keys(b)}] [${Object.keys(c)}]`);
+  parts.push(
+    `typed: ${add(a)} ${bump(b)} ${b.n} ${orFive(c)} [${Object.keys(a)}] [${Object.keys(b)}] [${Object.keys(c)}]`,
+  );
   console.log(title + " -> " + parts.join("; ") + (log.length ? " | " + log.join(", ") : ""));
   log.length = 0;
 }

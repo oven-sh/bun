@@ -3,11 +3,17 @@
 const words = process.env.WORDS.split(" ");
 let given;
 class WithAccessors {
-  set readA(value) { given = value; }
-  get readB() { return 7; }
+  set readA(value) {
+    given = value;
+  }
+  get readB() {
+    return 7;
+  }
 }
 class WithField {
-  constructor(isOwn) { if (isOwn) this.readA = "own"; }
+  constructor(isOwn) {
+    if (isOwn) this.readA = "own";
+  }
 }
 class Frozen {}
 Object.freeze(Frozen.prototype);
@@ -20,4 +26,11 @@ for (const word of words) {
     }
   }
 }
-console.log(given, new WithAccessors().readA, new WithAccessors().readB, new WithField(true).readA, new WithField(false).readA, new Frozen().readA);
+console.log(
+  given,
+  new WithAccessors().readA,
+  new WithAccessors().readB,
+  new WithField(true).readA,
+  new WithField(false).readA,
+  new Frozen().readA,
+);

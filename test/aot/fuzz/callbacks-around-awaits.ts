@@ -44,7 +44,13 @@ const uses = [
   `const result = handed(15);\nkept.list.push(() => result);`,
 ] as const;
 
-const disturbances = [``, `churn(200);`, `Bun.gc(true);`, `descend(150, 1, "d");`, `descend(150, 1, "d");\nchurn(200);\nBun.gc(true);`] as const;
+const disturbances = [
+  ``,
+  `churn(200);`,
+  `Bun.gc(true);`,
+  `descend(150, 1, "d");`,
+  `descend(150, 1, "d");\nchurn(200);\nBun.gc(true);`,
+] as const;
 
 const forms = [
   { parameter: `handed`, first: ``, argument: (made: string) => made },
@@ -55,7 +61,11 @@ const forms = [
   { parameter: `...rest`, first: `const handed = rest[0];`, argument: (made: string) => made },
   { parameter: ``, first: `const handed = arguments[1];`, argument: (made: string) => made },
   { parameter: ``, first: `const handed = fallback;`, argument: (made: string) => made },
-  { parameter: `handed, count = arguments.length`, first: `log.push("count " + count);`, argument: (made: string) => made },
+  {
+    parameter: `handed, count = arguments.length`,
+    first: `log.push("count " + count);`,
+    argument: (made: string) => made,
+  },
 ] as const;
 
 const head = `const kept = { last: undefined, list: [], map: new Map(), holder: { field: undefined }, results: [] };
@@ -97,9 +107,13 @@ function guarded(use: string): string {
 }
 
 function callee(random: Random, index: number, count: number, parameter: string, first: string): string {
-  const some = (chance: number) => (random.chance(chance) ? Array.from({ length: random.between(1, 2) }, () => guarded(random.pick(uses))) : []);
+  const some = (chance: number) =>
+    random.chance(chance) ? Array.from({ length: random.between(1, 2) }, () => guarded(random.pick(uses))) : [];
   const disturb = () => random.pick(disturbances);
-  const passOn = index + 1 < count && random.chance(0.3) ? [`log.push("passed on " + show(await callee${random.between(index + 1, count - 1)}(log, passedOn(handed))));`] : [];
+  const passOn =
+    index + 1 < count && random.chance(0.3)
+      ? [`log.push("passed on " + show(await callee${random.between(index + 1, count - 1)}(log, passedOn(handed))));`]
+      : [];
   const lines = [first, ...some(0.6), `await tick();`, disturb(), ...some(0.4), ...passOn];
   if (random.chance(0.4)) {
     lines.push(`try {`, ...some(0.2), `await fail();`, `} catch {`, disturb(), ...some(0.6), `}`);
@@ -107,7 +121,14 @@ function callee(random: Random, index: number, count: number, parameter: string,
   }
   if (random.chance(0.3)) {
     const isUsedFirst = random.chance(0.5);
-    lines.push(`for (let turn = 0; turn < ${random.between(1, 3)}; turn++) {`, ...(isUsedFirst ? some(0.8) : []), `await tick();`, disturb(), ...(isUsedFirst ? [] : some(0.8)), `}`);
+    lines.push(
+      `for (let turn = 0; turn < ${random.between(1, 3)}; turn++) {`,
+      ...(isUsedFirst ? some(0.8) : []),
+      `await tick();`,
+      disturb(),
+      ...(isUsedFirst ? [] : some(0.8)),
+      `}`,
+    );
   }
   lines.push(random.chance(0.2) ? `return handed;` : `return ${index};`);
   return `async function callee${index}(log, ${parameter}) {\n${lines.filter(line => line !== "").join("\n")}\n}`;
@@ -144,7 +165,11 @@ let counter = pick;
 const made = ${random.pick(makers)};
 ${random.pick([`return ${call};`, `const promise = ${call};\n${random.pick(disturbances)}\nreturn promise;`, ...(isAsyncCaller ? [`return await ${call};`, `const result = await ${call};\ncounter++;\nreturn result;`] : [])])}
 }`);
-    const times = random.weighted([[5, 1], [3, 3], [1, 200]] as const);
+    const times = random.weighted([
+      [5, 1],
+      [3, 3],
+      [1, 200],
+    ] as const);
     runs.push(`for (let time = 0; time < ${times}; time++) {
 const log = [];
 const promise = caller${index}(log, time);

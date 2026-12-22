@@ -4,7 +4,8 @@
 const lengthOf = x => x.length;
 const many = 400;
 function ask(label, make) {
-  let sum = 0, last;
+  let sum = 0,
+    last;
   for (let i = 0; i < many; i++) {
     try {
       last = lengthOf(make(i));
@@ -15,16 +16,27 @@ function ask(label, make) {
   }
   console.log(label, String(last), sum);
 }
-const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array];
-if (typeof Float16Array === "function")
-  kinds.push(Float16Array);
+const kinds = [
+  Int8Array,
+  Uint8Array,
+  Uint8ClampedArray,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+  BigInt64Array,
+  BigUint64Array,
+];
+if (typeof Float16Array === "function") kinds.push(Float16Array);
 for (const kind of kinds) {
   const held = new kind(7);
   ask(kind.name + " held", () => held);
   ask(kind.name + " made", i => new kind(i % 5));
   ask(kind.name + " part", i => held.subarray(i % 7));
 }
-ask("in turns", i => new kinds[i % kinds.length](i % 3 + 1));
+ask("in turns", i => new kinds[i % kinds.length]((i % 3) + 1));
 ask("Buffer", i => Buffer.alloc(i % 9));
 ask("Buffer of a text", i => Buffer.from("abc".repeat(i % 4)));
 ask("large", () => new Uint8Array(70000));
@@ -71,10 +83,15 @@ if (typeof SharedArrayBuffer === "function") {
       return super.length * 2;
     }
   }
-  class Plain extends Uint8Array { }
+  class Plain extends Uint8Array {}
   ask("a class with a getter of its own", i => new Twice(i % 4));
   ask("a class without", i => new Plain(i % 4));
-  Object.defineProperty(Plain.prototype, "length", { get() { return -1; }, configurable: true });
+  Object.defineProperty(Plain.prototype, "length", {
+    get() {
+      return -1;
+    },
+    configurable: true,
+  });
   ask("the class gets one", i => new Plain(i % 4));
   delete Plain.prototype.length;
   ask("and loses it", i => new Plain(i % 4));
@@ -94,8 +111,10 @@ if (typeof SharedArrayBuffer === "function") {
 ask("no typed array below the prototype", () => Object.create(Uint8Array.prototype));
 ask("the prototype itself", () => Uint8Array.prototype);
 {
-  const held = new Uint8Array(5), other = new Float64Array(2), buffer = Buffer.alloc(3);
+  const held = new Uint8Array(5),
+    other = new Float64Array(2),
+    buffer = Buffer.alloc(3);
   const all = i => [held, other, buffer][i % 3];
   ask("three", all);
-  ask("and of new ones", i => new kinds[i % kinds.length](i % 3 + 1));
+  ask("and of new ones", i => new kinds[i % kinds.length]((i % 3) + 1));
 }

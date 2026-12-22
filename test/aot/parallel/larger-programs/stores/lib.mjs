@@ -2,13 +2,14 @@
 export class Recent {
   #map = new Map();
   #head = {
-    key: null, prev: null, next: null
-};
+    key: null,
+    prev: null,
+    next: null,
+  };
   hits = 0;
   misses = 0;
   evicted = [];
-  constructor({ max = 10, size = () => 1, age = Infinity, now = () => 0,
-    onEvict = null } = {}) {
+  constructor({ max = 10, size = () => 1, age = Infinity, now = () => 0, onEvict = null } = {}) {
     Object.assign(this, { max, sizeOf: size, age, now, onEvict });
     this.#head.prev = this.#head.next = this.#head;
     this.total = 0;
@@ -59,10 +60,15 @@ export class Recent {
       n.size = size;
       n.at = this.now();
       this.#unlink(n);
-  } else {
+    } else {
       n = {
-        key, value, size, at: this.now(), prev: null, next: null
-    };
+        key,
+        value,
+        size,
+        at: this.now(),
+        prev: null,
+        next: null,
+      };
       this.#map.set(key, n);
       this.total += size;
     }
@@ -190,7 +196,7 @@ export class Trie {
         const drop = x => {
           this.nodes--;
           for (const y of x.next.values()) drop(y);
-      };
+        };
         drop(m);
         n.next.delete(c);
         return true;
@@ -207,16 +213,19 @@ export class Trie {
     const walk = function* (n, key) {
       if (n.end) yield [key, n.value];
       for (const c of [...n.next.keys()].sort()) yield* walk(n.next.get(c), key + c);
-  };
+    };
     yield* walk(start, prefix);
-} [Symbol.iterator]() {
+  }
+  [Symbol.iterator]() {
     return this.entries();
   }
   count(prefix) {
     return this.#find(prefix)?.count ?? 0;
   }
   longest(text) {
-    let n = this.#root, best = null, key = "";
+    let n = this.#root,
+      best = null,
+      key = "";
     for (const c of text) {
       if (n.end) best = [key, n.value];
       n = n.next.get(c);
@@ -232,12 +241,16 @@ export class Trie {
       if (Math.min(...row) > far) return;
       for (const [c, m] of n.next) {
         const next = [row[0] + 1];
-        for (let i = 1; i < row.length; i++) next.push(Math.min(next[i - 1] + 1, row[i] + 1,
-          row[i - 1] + (word[i - 1] === c ? 0 : 1)));
+        for (let i = 1; i < row.length; i++)
+          next.push(Math.min(next[i - 1] + 1, row[i] + 1, row[i - 1] + (word[i - 1] === c ? 0 : 1)));
         walk(m, key + c, next);
       }
-  };
-    walk(this.#root, "", Array.from({ length: word.length + 1 }, (_, i) => i));
+    };
+    walk(
+      this.#root,
+      "",
+      Array.from({ length: word.length + 1 }, (_, i) => i),
+    );
     return out.sort();
   }
 }
@@ -245,9 +258,11 @@ export class Levels {
   constructor(compare = (a, b) => (a < b ? -1 : a > b ? 1 : 0), seed = 1) {
     this.compare = compare;
     this.head = {
-      key: undefined, value: undefined, next: new Array(12).fill(null),
-        width: new Array(12).fill(1)
-  };
+      key: undefined,
+      value: undefined,
+      next: new Array(12).fill(null),
+      width: new Array(12).fill(1),
+    };
     this.level = 1;
     this.size = 0;
     this.seed = seed;
@@ -259,8 +274,10 @@ export class Levels {
     return h;
   }
   #path(key) {
-    const path = new Array(12).fill(this.head), ranks = new Array(12).fill(0);
-    let n = this.head, rank = 0;
+    const path = new Array(12).fill(this.head),
+      ranks = new Array(12).fill(0);
+    let n = this.head,
+      rank = 0;
     for (let l = this.level - 1; l >= 0; l--) {
       while (n.next[l] && this.compare(n.next[l].key, key) < 0) {
         rank += n.width[l];
@@ -271,19 +288,17 @@ export class Levels {
       ranks[l] = rank;
     }
     return {
-      path, ranks, node: n.next[0]
-  };
+      path,
+      ranks,
+      node: n.next[0],
+    };
   }
   get(key) {
-    const {
-      node
-  } = this.#path(key);
+    const { node } = this.#path(key);
     return node && this.compare(node.key, key) === 0 ? node.value : undefined;
   }
   set(key, value) {
-    const {
-      path, ranks, node
-  } = this.#path(key);
+    const { path, ranks, node } = this.#path(key);
     if (node && this.compare(node.key, key) === 0) {
       node.value = value;
       return false;
@@ -295,8 +310,11 @@ export class Levels {
       this.head.width[this.level] = this.size + 1;
     }
     const fresh = {
-      key, value, next: [], width: []
-  };
+      key,
+      value,
+      next: [],
+      width: [],
+    };
     for (let l = 0; l < this.level; l++) {
       if (l < h) {
         fresh.next[l] = path[l].next[l];
@@ -304,39 +322,39 @@ export class Levels {
         const before = ranks[0] - ranks[l] + 1;
         fresh.width[l] = path[l].width[l] - before + 1;
         path[l].width[l] = before;
-    } else path[l].width[l]++;
+      } else path[l].width[l]++;
     }
     this.size++;
     return true;
   }
   delete(key) {
-    const {
-      path, node
-  } = this.#path(key);
+    const { path, node } = this.#path(key);
     if (!node || this.compare(node.key, key) !== 0) return false;
-    for (let l = 0; l < this.level; l++) if (path[l].next[l] === node) {
-      path[l].width[l] += node.width[l] - 1;
-      path[l].next[l] = node.next[l];
-  } else path[l].width[l]--;
+    for (let l = 0; l < this.level; l++)
+      if (path[l].next[l] === node) {
+        path[l].width[l] += node.width[l] - 1;
+        path[l].next[l] = node.next[l];
+      } else path[l].width[l]--;
     while (this.level > 1 && !this.head.next[this.level - 1]) this.level--;
     this.size--;
     return true;
   }
   at(i) {
     if (i < 0 || i >= this.size) return undefined;
-    let n = this.head, left = i + 1;
-    for (let l = this.level - 1; l >= 0; l--) while (n.next[l] && n.width[l] <= left) {
-      left -= n.width[l];
-      n = n.next[l];
-    }
+    let n = this.head,
+      left = i + 1;
+    for (let l = this.level - 1; l >= 0; l--)
+      while (n.next[l] && n.width[l] <= left) {
+        left -= n.width[l];
+        n = n.next[l];
+      }
     return n.key;
   }
   rank(key) {
     return this.#path(key).ranks[0];
   }
   *range(from, to) {
-    for (let n = this.#path(from).node; n && this.compare(n.key,
-      to) < 0; n = n.next[0]) yield [n.key, n.value];
+    for (let n = this.#path(from).node; n && this.compare(n.key, to) < 0; n = n.next[0]) yield [n.key, n.value];
   }
 }
 export class Maybe {
@@ -346,7 +364,8 @@ export class Maybe {
     this.hashes = hashes;
   }
   *#places(text) {
-    let a = 2166136261, b = 5381;
+    let a = 2166136261,
+      b = 5381;
     for (let i = 0; i < text.length; i++) {
       a = Math.imul(a ^ text.charCodeAt(i), 16777619);
       b = (Math.imul(b, 33) + text.charCodeAt(i)) | 0;
@@ -390,12 +409,19 @@ export class Intervals {
     return this;
   }
   remove(from, to) {
-    this.#list = this.#list.flatMap(([a, b]) => (b <= from || a >= to ? [[a, b]] : [[a, from],
-      [to, b]].filter(([x, y]) => x < y)));
+    this.#list = this.#list.flatMap(([a, b]) =>
+      b <= from || a >= to
+        ? [[a, b]]
+        : [
+            [a, from],
+            [to, b],
+          ].filter(([x, y]) => x < y),
+    );
     return this;
   }
   has(x) {
-    let lo = 0, hi = this.#list.length;
+    let lo = 0,
+      hi = this.#list.length;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       if (this.#list[mid][1] <= x) lo = mid + 1;
@@ -423,9 +449,9 @@ export class Intervals {
 export class Log {
   #entries = [];
   #snapshot = {
-    at: 0, state: {
-    }
-};
+    at: 0,
+    state: {},
+  };
   constructor(apply, every = 50) {
     this.apply = apply;
     this.every = every;
@@ -433,21 +459,24 @@ export class Log {
   }
   append(entry) {
     this.#entries.push(Object.freeze({ ...entry, n: this.#entries.length }));
-    if (this.#entries.length % this.every === 0) this.#snapshot = {
-      at: this.#entries.length, state: this.state()
-  };
+    if (this.#entries.length % this.every === 0)
+      this.#snapshot = {
+        at: this.#entries.length,
+        state: this.state(),
+      };
     return this;
   }
   state(until = this.#entries.length) {
-    let {
-      at, state
-  } = until >= this.#snapshot.at ? this.#snapshot : {
-      at: 0, state: {
-      }
-  };
+    let { at, state } =
+      until >= this.#snapshot.at
+        ? this.#snapshot
+        : {
+            at: 0,
+            state: {},
+          };
     state = {
-      ...state
-  };
+      ...state,
+    };
     for (; at < until; at++) {
       state = this.apply(state, this.#entries[at]);
       this.replayed++;
@@ -461,9 +490,9 @@ export class Log {
     const dropped = this.#entries.length - kept.length;
     this.#entries = kept;
     this.#snapshot = {
-      at: 0, state: {
-      }
-  };
+      at: 0,
+      state: {},
+    };
     return dropped;
   }
   get length() {

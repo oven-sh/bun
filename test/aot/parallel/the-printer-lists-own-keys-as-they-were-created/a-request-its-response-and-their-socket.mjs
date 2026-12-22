@@ -1,7 +1,8 @@
 // What the printer lists of a request, of its response and of their socket, for the first request of a connection and for the next one: the order in which each was laid, symbols among the names.
 import http from "node:http";
 
-const keysShown = text => [...text.matchAll(/^  (\[?[A-Za-z_$][\w$]*(?:\([^)]*\))?\]?):/gm)].map(match => match[1]).join(" ");
+const keysShown = text =>
+  [...text.matchAll(/^  (\[?[A-Za-z_$][\w$]*(?:\([^)]*\))?\]?):/gm)].map(match => match[1]).join(" ");
 const printed = object => keysShown(Bun.inspect(object, { depth: 0 }));
 const server = http.createServer((req, res) => {
   console.log(req.url, "the request:", printed(req));

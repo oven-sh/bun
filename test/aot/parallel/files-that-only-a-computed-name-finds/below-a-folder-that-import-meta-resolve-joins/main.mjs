@@ -6,7 +6,11 @@ const pick = name => (process.argv.length > 9 ? process.argv[9] : name);
 const base = import.meta.resolve("./plugins/");
 async function report(way, load) {
   let said;
-  try { said = (await load()).said; } catch (error) { said = error.code; }
+  try {
+    said = (await load()).said;
+  } catch (error) {
+    said = error.code;
+  }
   console.log(way + ":", said);
 }
 await report("the text goes on", () => import(base + pick("first") + ".mjs"));

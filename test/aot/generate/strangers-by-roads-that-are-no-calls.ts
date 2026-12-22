@@ -88,11 +88,23 @@ const files = () => {
   const written: Record<string, string> = {};
   for (const name in roads) {
     const [main, ...others] = roads[name].split("\nFILE ");
-    for (const other of others) written[`a-stranger-comes-by-${name}/${other.slice(0, other.indexOf(" "))}`] = other.slice(other.indexOf(" ") + 1) + "\n";
+    for (const other of others)
+      written[`a-stranger-comes-by-${name}/${other.slice(0, other.indexOf(" "))}`] =
+        other.slice(other.indexOf(" ") + 1) + "\n";
     const at = main.lastIndexOf("SHOW ");
-    const body = main.slice(0, at), shown = main.slice(at + 5);
-    const imports = body.split("\n").filter(line => line.startsWith("import ")).join("\n");
-    written[`a-stranger-comes-by-${name}/main.ts`] = `// ${name.replaceAll("-", " ")}\n${imports}\n${head}sum(honest);\n${body.split("\n").filter(line => !line.startsWith("import ")).join("\n")}\nasync function look(s: any): Promise<unknown> { return ${shown}; }\nfor (const s of strangers) { try { console.log(String(await look(s))); } catch (error: any) { console.log("throws", error?.constructor?.name); } }\n`;
+    const body = main.slice(0, at),
+      shown = main.slice(at + 5);
+    const imports = body
+      .split("\n")
+      .filter(line => line.startsWith("import "))
+      .join("\n");
+    written[`a-stranger-comes-by-${name}/main.ts`] =
+      `// ${name.replaceAll("-", " ")}\n${imports}\n${head}sum(honest);\n${body
+        .split("\n")
+        .filter(line => !line.startsWith("import "))
+        .join(
+          "\n",
+        )}\nasync function look(s: any): Promise<unknown> { return ${shown}; }\nfor (const s of strangers) { try { console.log(String(await look(s))); } catch (error: any) { console.log("throws", error?.constructor?.name); } }\n`;
   }
   return written;
 };

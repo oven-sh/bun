@@ -22,9 +22,15 @@ function tell(what, make) {
     var n = 0;
     for (var i = 0; i < list.length; i++) {
       switch (list[i]) {
-        case K.FIRST: n += 1; break;
-        case K.SECOND: n += 10; break;
-        case K.THIRD: n += 100; break;
+        case K.FIRST:
+          n += 1;
+          break;
+        case K.SECOND:
+          n += 10;
+          break;
+        case K.THIRD:
+          n += 100;
+          break;
       }
     }
     return n;
@@ -47,7 +53,13 @@ lib.KINDS.SECOND = "0";
 tell("a name holds a text", () => lib[chosen[0]](rows) + " " + lib[chosen[1]]([1]));
 delete lib.KINDS.THIRD;
 tell("a name is taken away", () => lib[chosen[0]](rows));
-Object.defineProperty(lib.KINDS, "FIRST", { get() { said.push("  the getter runs"); return 2; }, configurable: true });
+Object.defineProperty(lib.KINDS, "FIRST", {
+  get() {
+    said.push("  the getter runs");
+    return 2;
+  },
+  configurable: true,
+});
 tell("a name becomes a getter", () => lib[chosen[0]]([2, 0]));
 Object.setPrototypeOf(lib.KINDS, { THIRD: 1 });
 tell("a name comes from above", () => lib[chosen[0]]([1, 1]));

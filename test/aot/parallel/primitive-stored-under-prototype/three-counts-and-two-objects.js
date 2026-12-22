@@ -1,5 +1,9 @@
-function Meter() { this.n = 1; }
-function Gauge() { this.n = 2; }
+function Meter() {
+  this.n = 1;
+}
+function Gauge() {
+  this.n = 2;
+}
 Meter.prototype = null;
 Gauge.prototype = 7;
 function countNulls(p) {

@@ -9,5 +9,6 @@ function found(text: string, turns: number): number {
   for (let i = 0; i < turns; i++) n += table.get(text.slice(0, 2)) ?? 0;
   return n;
 }
-const idle = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
+const idle = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
 console.log(found(idle, Number("0")), found(read, Number("3")));

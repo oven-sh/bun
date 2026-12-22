@@ -5,14 +5,30 @@ test("edge", async () => {
   vi.doMock("./m.mjs", () => ({ word: "mock 1" }));
   const one = await import("./m.mjs");
   let inner;
-  vi.doMock("./o.cjs", () => { vi.doUnmock("./m.mjs"); inner = import("./m.mjs"); return { o: 1 }; });
+  vi.doMock("./o.cjs", () => {
+    vi.doUnmock("./m.mjs");
+    inner = import("./m.mjs");
+    return { o: 1 };
+  });
   const third = import("./m.mjs");
   need("./o.cjs");
   let word;
   let same;
-  try { const got = await third; same = got === one; word = got.word; } catch (error) { word = error.name; }
+  try {
+    const got = await third;
+    same = got === one;
+    word = got.word;
+  } catch (error) {
+    word = error.name;
+  }
   console.log("SAID " + word + " " + same);
-  console.log("SAID inner " + (await Promise.resolve(inner).then(it => (it ? it.word + " " + (it === one) : "none"), error => error.name)));
+  console.log(
+    "SAID inner " +
+      (await Promise.resolve(inner).then(
+        it => (it ? it.word + " " + (it === one) : "none"),
+        error => error.name,
+      )),
+  );
   vi.doUnmock("./o.cjs");
   vi.doUnmock("./m.mjs");
 });

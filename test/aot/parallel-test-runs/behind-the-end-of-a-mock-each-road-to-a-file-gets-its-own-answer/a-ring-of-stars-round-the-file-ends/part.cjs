@@ -1,1 +1,2 @@
-exports.kept = 1; exports.both = "file";
+exports.kept = 1;
+exports.both = "file";

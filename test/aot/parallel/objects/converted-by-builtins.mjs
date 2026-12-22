@@ -161,7 +161,13 @@ for (const Class of [Plain, Counting, Changing, Hinted, Kept, Replaced, Own, Rea
   console.log(Class.name, seen.join(" "));
   console.log(objects.map(o => Object.keys(o).join()).join(" | "), plain.map(o => o.sum()).join());
 }
-console.log(kept.length, kept.slice(0, 5).map(o => o.sum()).join());
+console.log(
+  kept.length,
+  kept
+    .slice(0, 5)
+    .map(o => o.sum())
+    .join(),
+);
 let total = 0;
 for (let turn = 0; turn < 200; turn++)
   for (const o of plain) total += convertNumber(o) + convertString(o).length + (convertDate(o) % 7) + o.sum();

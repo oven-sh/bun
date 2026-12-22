@@ -13,7 +13,15 @@ function compress(s) {
   }
   return result;
 }
-const data = parse({ text: "aaabccddddde", none: "", one: "z", wide: "ééé☃☃😀😀", words: ["a", "a", "b", "", ""], numbers: [1, 1, 2.5, 2.5, 3], mixed: [null, null, "x", true, true, 1] });
+const data = parse({
+  text: "aaabccddddde",
+  none: "",
+  one: "z",
+  wide: "ééé☃☃😀😀",
+  words: ["a", "a", "b", "", ""],
+  numbers: [1, 1, 2.5, 2.5, 3],
+  mixed: [null, null, "x", true, true, 1],
+});
 for (let round = 0; round < 3; round++) {
   for (const name of Object.keys(data)) {
     try {

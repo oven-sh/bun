@@ -1,1 +1,2 @@
-for (var exports of []) {}
+for (var exports of []) {
+}

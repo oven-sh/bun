@@ -1,1 +1,5 @@
-console.log((function () { return this === undefined ? "strict" : "sloppy"; })());
+console.log(
+  (function () {
+    return this === undefined ? "strict" : "sloppy";
+  })(),
+);

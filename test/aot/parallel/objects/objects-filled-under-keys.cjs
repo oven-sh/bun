@@ -70,7 +70,13 @@ for (const [label, change] of Object.entries(changes)) {
   for (const behind of [false, true]) {
     names.length = 2;
     names.push("n" + turn++);
-    console.log(label, behind, several(change, behind), several(change, behind, () => ({ first: 1 })), several(change, behind, () => Object.create({ above: 1 })));
+    console.log(
+      label,
+      behind,
+      several(change, behind),
+      several(change, behind, () => ({ first: 1 })),
+      several(change, behind, () => Object.create({ above: 1 })),
+    );
   }
 }
 
@@ -84,7 +90,12 @@ many[2].more = 2;
 console.log(sum(many, 20), many.map(o => o.more).join());
 
 const order = [];
-for (const list of [["p", "q"], ["q", "p"], ["p", "q"], ["q", "p"]]) {
+for (const list of [
+  ["p", "q"],
+  ["q", "p"],
+  ["p", "q"],
+  ["q", "p"],
+]) {
   const o = {};
   for (const name of list) o[name] = order.length;
   order.push(o);

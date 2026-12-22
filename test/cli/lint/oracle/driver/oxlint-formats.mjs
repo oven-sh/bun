@@ -57,7 +57,15 @@ const warnings = {
   "src/b.js": "export const b = 1;\n",
 };
 const fixable = {
-  ".oxlintrc.json": rc({ "no-var": "warn", "prefer-const": "warn", "no-extra-boolean-cast": "error", eqeqeq: "error", "no-debugger": "error", "no-eval": "error", curly: "warn" }),
+  ".oxlintrc.json": rc({
+    "no-var": "warn",
+    "prefer-const": "warn",
+    "no-extra-boolean-cast": "error",
+    eqeqeq: "error",
+    "no-debugger": "error",
+    "no-eval": "error",
+    curly: "warn",
+  }),
   "a.js": 'var a = 1;\nlet b = 2;\nif (!!a) b == a;\ndebugger;\neval("x");\n',
 };
 const suppressed = count => ({
@@ -120,7 +128,13 @@ function marked(files, say, more = {}) {
 
 // To oxlint `n`, which a plugin in JavaScript can be called, and `node`, which is built in, are two plugins.
 const calledN = more => ({
-  ".oxlintrc.json": JSON.stringify({ ...off, plugins: ["node"], jsPlugins: ["./n.js"], ignorePatterns: ["n.js"], ...more }),
+  ".oxlintrc.json": JSON.stringify({
+    ...off,
+    plugins: ["node"],
+    jsPlugins: ["./n.js"],
+    ignorePatterns: ["n.js"],
+    ...more,
+  }),
   "n.js": `const rule = message => ({ create: context => ({ BinaryExpression(node) { context.report({ node, message }); } }) });
 export default { meta: { name: "eslint-plugin-n" }, rules: { "no-path-concat": rule("of the package"), "only-there": rule("only there") } };
 `,
@@ -148,9 +162,16 @@ const cases = [
   { name: "only warnings, --silent --max-warnings=0", files: warnings, args: ["--silent", "--max-warnings=0"] },
   { name: "one error", files: one({ "no-debugger": "error" }) },
   { name: "one warning", files: one({ "no-debugger": "warn" }) },
-  { name: "no problem", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "export {};\n", "src/b.ts": "export {};\n" } },
+  {
+    name: "no problem",
+    files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "export {};\n", "src/b.ts": "export {};\n" },
+  },
   { name: "no file", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "notes.md": "debugger;\n" } },
-  { name: "no file, --no-error-on-unmatched-pattern", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }) }, args: ["--no-error-on-unmatched-pattern"] },
+  {
+    name: "no file, --no-error-on-unmatched-pattern",
+    files: { ".oxlintrc.json": rc({ "no-debugger": "error" }) },
+    args: ["--no-error-on-unmatched-pattern"],
+  },
   { name: "a path that does not exist", files: basic, args: ["nothing.js"] },
   { name: "a path that does not exist, and one that does", files: basic, args: ["nothing.js", "a.js"] },
   { name: "a file that is named and ignored", files: basic, args: ["a.js", "--ignore-pattern", "a.js"] },
@@ -165,7 +186,12 @@ const cases = [
   { name: "a path with two dots", files: basic, cwd: "src", args: ["../a.js"], loose: true },
   { name: "a repository, from its root", files: repository },
   { name: "a repository, from a subdirectory", files: repository, cwd: "src/deep" },
-  { name: "a repository, a file above the working directory", files: repository, cwd: "src/deep", args: ["{root}/a.js"] },
+  {
+    name: "a repository, a file above the working directory",
+    files: repository,
+    cwd: "src/deep",
+    args: ["{root}/a.js"],
+  },
 
   // ───────────── lines and columns ─────────────
   {
@@ -189,15 +215,33 @@ const cases = [
   {
     name: "U+2028, U+2029, U+0085, a vertical tab and a form feed",
     exact: true,
-    files: marked({ "a.js": "/* \u{2028} */ ⟦x⟧;\n/* \u{2029} */ ⟪y⟫; /* \u{85} \v \f */ ⟦z⟧;\n⟦/* \u{2028}\u{2029} */⟧\n" }),
+    files: marked({
+      "a.js": "/* \u{2028} */ ⟦x⟧;\n/* \u{2029} */ ⟪y⟫; /* \u{85} \v \f */ ⟦z⟧;\n⟦/* \u{2028}\u{2029} */⟧\n",
+    }),
   },
-  { name: "a byte order mark", exact: true, files: marked({ "a.js": "\u{FEFF}⟦debugger;⟧ ⟪x⟫;\n⟦y⟧;\n", "zero.js": "\u{FEFF}⟦⟧x;\n", "only.js": "\u{FEFF}⟪⟫" }) },
-  { name: "a byte order mark, rules of oxlint", files: { ".oxlintrc.json": rc({ "no-debugger": "error", "unicode-bom": "warn" }), "a.js": "\u{FEFF}debugger;\ndebugger;\n" } },
+  {
+    name: "a byte order mark",
+    exact: true,
+    files: marked({ "a.js": "\u{FEFF}⟦debugger;⟧ ⟪x⟫;\n⟦y⟧;\n", "zero.js": "\u{FEFF}⟦⟧x;\n", "only.js": "\u{FEFF}⟪⟫" }),
+  },
+  {
+    name: "a byte order mark, rules of oxlint",
+    files: {
+      ".oxlintrc.json": rc({ "no-debugger": "error", "unicode-bom": "warn" }),
+      "a.js": "\u{FEFF}debugger;\ndebugger;\n",
+    },
+  },
   {
     name: "a byte order mark, what rules say about the file",
     files: {
       ".oxlintrc.json": rc(
-        { "no-debugger": "error", "unicorn/filename-case": "error", "import/unambiguous": "warn", "react/jsx-filename-extension": ["error", { allow: "as-needed" }], "oxc/no-barrel-file": ["warn", { threshold: 0 }] },
+        {
+          "no-debugger": "error",
+          "unicorn/filename-case": "error",
+          "import/unambiguous": "warn",
+          "react/jsx-filename-extension": ["error", { allow: "as-needed" }],
+          "oxc/no-barrel-file": ["warn", { threshold: 0 }],
+        },
         { plugins: ["unicorn", "import", "react", "oxc"] },
       ),
       "Bad_Name.js": "\u{FEFF}debugger;\n",
@@ -218,8 +262,21 @@ const cases = [
     }),
   },
   { name: "CR", exact: true, files: marked({ "a.js": "⟦x⟧;\r  ⟪y⟫;\r\r⟦z⟧;⟪\r⟫w;\n\r⟦v⟧;\r" }) },
-  { name: "several lines", exact: true, files: marked({ "a.js": "⟦function f() {\n  return `\n`;\n}⟧\n⟪/*\n\n*/⟫ ⟦x;\ny⟧;\n", "b.js": "x;⟦\n⟧y;⟪\n\n⟫z;\n" }) },
-  { name: "several lines, rules of oxlint", files: { ".oxlintrc.json": rc({ "no-empty-function": "warn", "no-empty": "error" }), "a.js": "function f() {\n\n}\nif (f) {\n}\n" } },
+  {
+    name: "several lines",
+    exact: true,
+    files: marked({
+      "a.js": "⟦function f() {\n  return `\n`;\n}⟧\n⟪/*\n\n*/⟫ ⟦x;\ny⟧;\n",
+      "b.js": "x;⟦\n⟧y;⟪\n\n⟫z;\n",
+    }),
+  },
+  {
+    name: "several lines, rules of oxlint",
+    files: {
+      ".oxlintrc.json": rc({ "no-empty-function": "warn", "no-empty": "error" }),
+      "a.js": "function f() {\n\n}\nif (f) {\n}\n",
+    },
+  },
   {
     name: "the start and the end of a file",
     exact: true,
@@ -237,24 +294,65 @@ const cases = [
       "a-line-break.js": "⟦⟧\n⟪⟫",
     }),
   },
-  { name: "the start and the end of a file, rules of oxlint", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "debugger", "b.js": "debugger;\nx;\ndebugger" } },
+  {
+    name: "the start and the end of a file, rules of oxlint",
+    files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "debugger", "b.js": "debugger;\nx;\ndebugger" },
+  },
   { name: "the same place twice", exact: true, files: marked({ "a.js": "⟦⟦x⟧⟧; ⟪⟦y⟧⟫;\n" }) },
-  { name: "lines of 1, 2 and 3 digits", exact: true, files: marked({ "a.js": `⟦x⟧;\n${"\n".repeat(8)}          ⟪y⟫;\n${"\n".repeat(89)}⟦z⟧;\n` }) },
-  { name: "a line of 1,300 bytes", exact: true, files: marked({ "a.js": `⟦x⟧; /* ${"-".repeat(1300)} */ ⟪y⟫;\n⟦z⟧;\n`, "b.js": "⟦x⟧;\n" }) },
+  {
+    name: "lines of 1, 2 and 3 digits",
+    exact: true,
+    files: marked({ "a.js": `⟦x⟧;\n${"\n".repeat(8)}          ⟪y⟫;\n${"\n".repeat(89)}⟦z⟧;\n` }),
+  },
+  {
+    name: "a line of 1,300 bytes",
+    exact: true,
+    files: marked({ "a.js": `⟦x⟧; /* ${"-".repeat(1300)} */ ⟪y⟫;\n⟦z⟧;\n`, "b.js": "⟦x⟧;\n" }),
+  },
 
   // ───────────── special characters ─────────────
-  { name: "a message with special characters", exact: true, files: marked({ "a.js": "⟦x⟧; ⟪y⟫;\n" }, "a & b <c> \"d\" 'e' `f` \\ \\n 100% %0A ::, ]]> &amp; é 漢 😀 [Error/x] end") },
-  { name: "a message with line breaks and tabs", exact: true, files: marked({ "a.js": "⟦x⟧;\n" }, "one\ntwo\r\nthree\rfour\tfive  six \u{2028} seven \u{A0} eight") },
+  {
+    name: "a message with special characters",
+    exact: true,
+    files: marked(
+      { "a.js": "⟦x⟧; ⟪y⟫;\n" },
+      "a & b <c> \"d\" 'e' `f` \\ \\n 100% %0A ::, ]]> &amp; é 漢 😀 [Error/x] end",
+    ),
+  },
+  {
+    name: "a message with line breaks and tabs",
+    exact: true,
+    files: marked({ "a.js": "⟦x⟧;\n" }, "one\ntwo\r\nthree\rfour\tfive  six \u{2028} seven \u{A0} eight"),
+  },
   { name: "a message with blanks around it", exact: true, files: marked({ "a.js": "⟦x⟧;\n" }, "  blanks \n") },
   { name: "n and node: both are on", files: calledN({ rules: bothOfN }) },
   { name: "n and node: only what is built in", files: calledN({ rules: { "node/no-path-concat": "warn" } }) },
   { name: "n and node: only the plugin's", files: calledN({ rules: { "n/no-path-concat": "warn" } }) },
   { name: "n and node: node is not among the plugins", files: calledN({ plugins: [], rules: bothOfN }) },
-  { name: "n and node: a category", files: calledN({ categories: { correctness: "off", restriction: "warn" }, rules: { "n/only-there": "error" } }) },
-  { name: "n and node: an override turns off what is built in", files: calledN({ rules: bothOfN, overrides: [{ files: ["*.js"], rules: { "node/no-path-concat": "off" } }] }) },
-  { name: "n and node: an override turns off the plugin's", files: calledN({ rules: bothOfN, overrides: [{ files: ["*.js"], rules: { "n/no-path-concat": "off" } }] }) },
-  { name: "n and node: suppressions", files: { ...calledN({ rules: { "n/no-path-concat": "error", "node/no-path-concat": "error" } }), "oxlint-suppressions.json": JSON.stringify({ "a.js": { "n/no-path-concat": { count: 1 } } }) } },
-  { name: "a message with control characters", exact: true, files: marked({ "a.js": "⟦x⟧;\n" }, "\u{1} \b \f \v \u{1B}[31m \u{7F} \u{85} \u{FEFF} \u{FFFD}") },
+  {
+    name: "n and node: a category",
+    files: calledN({ categories: { correctness: "off", restriction: "warn" }, rules: { "n/only-there": "error" } }),
+  },
+  {
+    name: "n and node: an override turns off what is built in",
+    files: calledN({ rules: bothOfN, overrides: [{ files: ["*.js"], rules: { "node/no-path-concat": "off" } }] }),
+  },
+  {
+    name: "n and node: an override turns off the plugin's",
+    files: calledN({ rules: bothOfN, overrides: [{ files: ["*.js"], rules: { "n/no-path-concat": "off" } }] }),
+  },
+  {
+    name: "n and node: suppressions",
+    files: {
+      ...calledN({ rules: { "n/no-path-concat": "error", "node/no-path-concat": "error" } }),
+      "oxlint-suppressions.json": JSON.stringify({ "a.js": { "n/no-path-concat": { count: 1 } } }),
+    },
+  },
+  {
+    name: "a message with control characters",
+    exact: true,
+    files: marked({ "a.js": "⟦x⟧;\n" }, "\u{1} \b \f \v \u{1B}[31m \u{7F} \u{85} \u{FEFF} \u{FFFD}"),
+  },
   { name: "an empty message", exact: true, files: marked({ "a.js": "⟦x⟧;\n" }, "") },
   {
     name: "paths with special characters",
@@ -282,7 +380,17 @@ const cases = [
   {
     name: "the order of paths",
     exact: true,
-    files: marked({ "b.js": "⟦x⟧;\n", "B.js": "⟦x⟧;\n", "a/z.js": "⟦x⟧;\n", "a.js": "⟦x⟧;\n", "a-b.js": "⟦x⟧;\n", "a_b.js": "⟦x⟧;\n", "é.js": "⟦x⟧;\n", "10.js": "⟦x⟧;\n", "9.js": "⟦x⟧;\n" }),
+    files: marked({
+      "b.js": "⟦x⟧;\n",
+      "B.js": "⟦x⟧;\n",
+      "a/z.js": "⟦x⟧;\n",
+      "a.js": "⟦x⟧;\n",
+      "a-b.js": "⟦x⟧;\n",
+      "a_b.js": "⟦x⟧;\n",
+      "é.js": "⟦x⟧;\n",
+      "10.js": "⟦x⟧;\n",
+      "9.js": "⟦x⟧;\n",
+    }),
   },
 
   // ───────────── what a diagnostic has ─────────────
@@ -297,23 +405,53 @@ const cases = [
       "string.js": 'const é = "😀\n',
     },
   },
-  { name: "a syntax error with two labels", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "let a;\nlet a;\n" } },
-  { name: "several syntax errors in a file", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "let a;\nlet a;\nconst b = 1;\nconst b = 2;\nbreak;\n" } },
-  { name: "a syntax error, --quiet", files: { ".oxlintrc.json": rc({ "no-debugger": "warn" }), "a.js": "debugger;\n", "b.js": "const a = ;\n" }, args: ["--quiet"] },
+  {
+    name: "a syntax error with two labels",
+    files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "let a;\nlet a;\n" },
+  },
+  {
+    name: "several syntax errors in a file",
+    files: {
+      ".oxlintrc.json": rc({ "no-debugger": "error" }),
+      "a.js": "let a;\nlet a;\nconst b = 1;\nconst b = 2;\nbreak;\n",
+    },
+  },
+  {
+    name: "a syntax error, --quiet",
+    files: { ".oxlintrc.json": rc({ "no-debugger": "warn" }), "a.js": "debugger;\n", "b.js": "const a = ;\n" },
+    args: ["--quiet"],
+  },
   {
     name: "help, a note, several labels",
     files: {
       ".oxlintrc.json": rc(
-        { "no-const-assign": "error", "no-dupe-keys": "error", "no-unused-vars": "warn", "import/no-cycle": "error", "import/no-duplicates": "warn", "typescript/no-non-null-assertion": "warn", "promise/param-names": "warn" },
+        {
+          "no-const-assign": "error",
+          "no-dupe-keys": "error",
+          "no-unused-vars": "warn",
+          "import/no-cycle": "error",
+          "import/no-duplicates": "warn",
+          "typescript/no-non-null-assertion": "warn",
+          "promise/param-names": "warn",
+        },
         { plugins: ["import", "typescript", "promise"] },
       ),
-      "a.ts": 'import { b } from "./b";\nimport { c } from "./b";\nconst a = 1;\na = 2;\nexport const o = { k: b, k: c! };\nnew Promise(x => x());\n',
+      "a.ts":
+        'import { b } from "./b";\nimport { c } from "./b";\nconst a = 1;\na = 2;\nexport const o = { k: b, k: c! };\nnew Promise(x => x());\n',
       "b.ts": 'import { o } from "./a";\nexport const b = o,\n  c = 1;\n',
     },
   },
   ...["error", "warn"].map(severity => ({
     name: `no label, ${severity}`,
-    files: { ".oxlintrc.json": rc({ "vitest/consistent-test-filename": severity, "no-debugger": "error" }, { plugins: ["vitest"] }), "src/a.spec.js": "debugger;\n", "b.spec.js": "", "c.js": "debugger;\n" },
+    files: {
+      ".oxlintrc.json": rc(
+        { "vitest/consistent-test-filename": severity, "no-debugger": "error" },
+        { plugins: ["vitest"] },
+      ),
+      "src/a.spec.js": "debugger;\n",
+      "b.spec.js": "",
+      "c.js": "debugger;\n",
+    },
   })),
   {
     name: "rules of plugins",
@@ -339,7 +477,22 @@ const cases = [
           "jest/no-focused-tests": "error",
           "vitest/no-import-node-test": "error",
         },
-        { plugins: ["typescript", "react", "import", "unicorn", "jsx-a11y", "react-perf", "nextjs", "promise", "node", "oxc", "jest", "vitest"] },
+        {
+          plugins: [
+            "typescript",
+            "react",
+            "import",
+            "unicorn",
+            "jsx-a11y",
+            "react-perf",
+            "nextjs",
+            "promise",
+            "node",
+            "oxc",
+            "jest",
+            "vitest",
+          ],
+        },
       ),
       "src/a.tsx":
         'import fs from "fs";\nimport "./a";\nimport { useState } from "react";\nexport let x: any = null;\nnamespace N {}\nexport function List({ items, on }) {\n  if (on) useState(0);\n  return items.map(it => <li style={{ a: 1 }} children={it}><img src="a.png" /></li>);\n}\nnew Promise(a => a());\nif (x > 1 && x < 0) fs.x();\n',
@@ -351,7 +504,14 @@ const cases = [
   {
     name: "a rule that typescript-eslint extends",
     files: {
-      ".oxlintrc.json": rc({ "@typescript-eslint/no-empty-function": "warn", "typescript/no-array-constructor": "error", "no-unused-expressions": "warn" }, { plugins: ["typescript"] }),
+      ".oxlintrc.json": rc(
+        {
+          "@typescript-eslint/no-empty-function": "warn",
+          "typescript/no-array-constructor": "error",
+          "no-unused-expressions": "warn",
+        },
+        { plugins: ["typescript"] },
+      ),
       "a.ts": "export function f() {}\nnew Array(1, 2);\n1;\n",
     },
   },
@@ -361,7 +521,8 @@ const cases = [
     name: "comments that disable",
     files: {
       ".oxlintrc.json": rc({ "no-debugger": "error", "no-var": "warn" }),
-      "a.js": "// eslint-disable-next-line no-debugger\ndebugger;\ndebugger; // oxlint-disable-line\n/* eslint-disable no-var */\nvar a;\n/* eslint-enable no-var */\nvar b;\n",
+      "a.js":
+        "// eslint-disable-next-line no-debugger\ndebugger;\ndebugger; // oxlint-disable-line\n/* eslint-disable no-var */\nvar a;\n/* eslint-enable no-var */\nvar b;\n",
     },
   },
   ...["--report-unused-disable-directives", "--report-unused-disable-directives-severity=error"].map(option => ({
@@ -369,7 +530,8 @@ const cases = [
     args: [option],
     files: {
       ".oxlintrc.json": rc({ "no-debugger": "error", "no-var": "warn" }),
-      "a.js": "// eslint-disable-next-line no-debugger\nx;\ny; // oxlint-disable-line\n/* eslint-disable no-var, no-debugger */\nvar a;\n/* é */ /* eslint-disable-line no-var */\n",
+      "a.js":
+        "// eslint-disable-next-line no-debugger\nx;\ny; // oxlint-disable-line\n/* eslint-disable no-var, no-debugger */\nvar a;\n/* é */ /* eslint-disable-line no-var */\n",
     },
   })),
   { name: "suppressions", files: suppressed(2) },
@@ -382,40 +544,119 @@ const cases = [
   { name: "no rule", files: one({}) },
   { name: "the rules of an empty configuration", files: { ".oxlintrc.json": "{}", "a.js": "debugger;\n" } },
   { name: "a rule that is off", files: one({ "no-debugger": "error", "no-var": "off", eqeqeq: "warn" }) },
-  { name: "a rule under three names", files: one({ "no-unused-vars": "warn", "typescript/no-unused-vars": "warn", "@typescript-eslint/no-unused-vars": "warn", "no-debugger": "error" }) },
-  { name: "a rule of a plugin that is not on", files: one({ "react/jsx-key": "error", "no-debugger": "error" }, { plugins: [] }) },
-  { name: "a rule that needs types", files: one({ "typescript/no-floating-promises": "error", "no-debugger": "error" }) },
-  { name: "rules from flags", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "debugger;\nvar a;\n" }, args: ["-W", "no-var", "-D", "eqeqeq", "-A", "no-debugger"] },
+  {
+    name: "a rule under three names",
+    files: one({
+      "no-unused-vars": "warn",
+      "typescript/no-unused-vars": "warn",
+      "@typescript-eslint/no-unused-vars": "warn",
+      "no-debugger": "error",
+    }),
+  },
+  {
+    name: "a rule of a plugin that is not on",
+    files: one({ "react/jsx-key": "error", "no-debugger": "error" }, { plugins: [] }),
+  },
+  {
+    name: "a rule that needs types",
+    files: one({ "typescript/no-floating-promises": "error", "no-debugger": "error" }),
+  },
+  {
+    name: "rules from flags",
+    files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "debugger;\nvar a;\n" },
+    args: ["-W", "no-var", "-D", "eqeqeq", "-A", "no-debugger"],
+  },
   {
     name: "rules of overrides",
     files: {
-      ".oxlintrc.json": rc({ "no-debugger": "error" }, { overrides: [{ files: ["*.ts"], rules: { "no-var": "warn", "no-debugger": "off" } }, { files: ["*.nothing"], rules: { eqeqeq: "error", "no-empty": "off" } }] }),
+      ".oxlintrc.json": rc(
+        { "no-debugger": "error" },
+        {
+          overrides: [
+            { files: ["*.ts"], rules: { "no-var": "warn", "no-debugger": "off" } },
+            { files: ["*.nothing"], rules: { eqeqeq: "error", "no-empty": "off" } },
+          ],
+        },
+      ),
       "a.js": "debugger;\nvar a;\n",
       "b.ts": "debugger;\nvar b;\n",
     },
   },
-  { name: "a nested configuration", files: { ".oxlintrc.json": rc({ "no-debugger": "error" }), "a.js": "debugger;\nvar a;\n", "src/.oxlintrc.json": rc({ "no-var": "warn" }), "src/b.js": "debugger;\nvar b;\n" } },
-  { name: "rules of a plugin in JavaScript", exact: true, files: marked({ "a.js": "⟦x⟧;\n" }, undefined, { overrides: [{ files: ["*.js"], rules: { "no-debugger": "warn" } }] }) },
+  {
+    name: "a nested configuration",
+    files: {
+      ".oxlintrc.json": rc({ "no-debugger": "error" }),
+      "a.js": "debugger;\nvar a;\n",
+      "src/.oxlintrc.json": rc({ "no-var": "warn" }),
+      "src/b.js": "debugger;\nvar b;\n",
+    },
+  },
+  {
+    name: "rules of a plugin in JavaScript",
+    exact: true,
+    files: marked({ "a.js": "⟦x⟧;\n" }, undefined, {
+      overrides: [{ files: ["*.js"], rules: { "no-debugger": "warn" } }],
+    }),
+  },
 
   // ───────────── the environment ─────────────
   { name: "no --format", files: basic, formats: [null], as: "default" },
-  { name: "no --format, GITHUB_ACTIONS=true", files: basic, formats: [null], as: "github", env: { GITHUB_ACTIONS: "true" } },
+  {
+    name: "no --format, GITHUB_ACTIONS=true",
+    files: basic,
+    formats: [null],
+    as: "github",
+    env: { GITHUB_ACTIONS: "true" },
+  },
   { name: "no --format, GITHUB_ACTIONS=1", files: basic, formats: [null], as: "default", env: { GITHUB_ACTIONS: "1" } },
   { name: "no --format, AI_AGENT", files: basic, formats: [null], as: "agent", env: { AI_AGENT: "something" } },
-  { name: "no --format, AI_AGENT and GITHUB_ACTIONS=true", files: basic, formats: [null], as: "agent", env: { AI_AGENT: "something", GITHUB_ACTIONS: "true" } },
+  {
+    name: "no --format, AI_AGENT and GITHUB_ACTIONS=true",
+    files: basic,
+    formats: [null],
+    as: "agent",
+    env: { AI_AGENT: "something", GITHUB_ACTIONS: "true" },
+  },
   { name: "GITHUB_ACTIONS=true", files: basic, env: { GITHUB_ACTIONS: "true" } },
   { name: "AI_AGENT", files: basic, env: { AI_AGENT: "something" } },
-  { name: "without NO_COLOR", exact: true, files: marked({ "a.js": "⟦x⟧; ⟪y⟫;\n", "b.js": "⟪x⟫;\n" }), env: { NO_COLOR: undefined } },
-  { name: "without NO_COLOR, only warnings", exact: true, files: marked({ "a.js": "⟪y⟫;\n" }), env: { NO_COLOR: undefined } },
+  {
+    name: "without NO_COLOR",
+    exact: true,
+    files: marked({ "a.js": "⟦x⟧; ⟪y⟫;\n", "b.js": "⟪x⟫;\n" }),
+    env: { NO_COLOR: undefined },
+  },
+  {
+    name: "without NO_COLOR, only warnings",
+    exact: true,
+    files: marked({ "a.js": "⟪y⟫;\n" }),
+    env: { NO_COLOR: undefined },
+  },
   { name: "NO_COLOR is empty", exact: true, files: marked({ "a.js": "⟦x⟧;\n" }), env: { NO_COLOR: "" } },
-  { name: "FORCE_COLOR=0, without NO_COLOR", exact: true, files: marked({ "a.js": "⟦x⟧;\n" }), env: { FORCE_COLOR: "0", NO_COLOR: undefined } },
+  {
+    name: "FORCE_COLOR=0, without NO_COLOR",
+    exact: true,
+    files: marked({ "a.js": "⟦x⟧;\n" }),
+    env: { FORCE_COLOR: "0", NO_COLOR: undefined },
+  },
 
   // ───────────── refused ─────────────
   { name: "a format that there is not", files: basic, formats: ["nothing"], loose: true },
   { name: "a configuration that is not JSON", files: { ...basic, ".oxlintrc.json": "{" }, loose: true },
-  { name: "a rule that there is not", files: { ...basic, ".oxlintrc.json": rc({ "no-such-rule": "error" }) }, loose: true },
-  { name: "a plugin that there is not", files: { ...basic, ".oxlintrc.json": rc({ "nothing/rule": "error" }) }, loose: true },
-  { name: "options that a rule refuses", files: { ...basic, ".oxlintrc.json": rc({ eqeqeq: ["error", "sometimes"] }) }, loose: true },
+  {
+    name: "a rule that there is not",
+    files: { ...basic, ".oxlintrc.json": rc({ "no-such-rule": "error" }) },
+    loose: true,
+  },
+  {
+    name: "a plugin that there is not",
+    files: { ...basic, ".oxlintrc.json": rc({ "nothing/rule": "error" }) },
+    loose: true,
+  },
+  {
+    name: "options that a rule refuses",
+    files: { ...basic, ".oxlintrc.json": rc({ eqeqeq: ["error", "sometimes"] }) },
+    loose: true,
+  },
   { name: "the file of -c does not exist", files: basic, args: ["-c", "nothing.json"], loose: true },
   { name: "a flag that there is not", files: basic, args: ["--nothing"], loose: true },
   { name: "a value that --max-warnings refuses", files: basic, args: ["--max-warnings=x"], loose: true },
@@ -435,10 +676,19 @@ function write(root, files) {
 
 async function run(command, root, test, format) {
   write(root, test.files);
-  const args = [...(format === null ? [] : [`--format=${format}`]), ...(test.args ?? []).map(it => it.replace("{root}", root))];
+  const args = [
+    ...(format === null ? [] : [`--format=${format}`]),
+    ...(test.args ?? []).map(it => it.replace("{root}", root)),
+  ];
   // Nothing of the environment of whoever runs this: both choose a format and colors by it.
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, NO_COLOR: "1", ...test.env };
-  const options = { cwd: path.join(root, test.cwd ?? "."), env, encoding: "utf8", maxBuffer: 1 << 28, timeout: 120_000 };
+  const options = {
+    cwd: path.join(root, test.cwd ?? "."),
+    env,
+    encoding: "utf8",
+    maxBuffer: 1 << 28,
+    timeout: 120_000,
+  };
   const { promise, resolve } = Promise.withResolvers();
   const done = (error, stdout, stderr) => resolve({ args, stdout, stderr, status: error ? error.code : 0 });
   execFile(command[0], [...command.slice(1), ...args], options, done).stdin.end();
@@ -471,7 +721,9 @@ function pieces(text, start) {
 function lines(text, start, tail) {
   const end = tail?.exec(text)?.index ?? text.length;
   const [before, ...blocks] = pieces(text.slice(0, end), start);
-  return before + sorted(blocks.map(block => ({ file: start.exec(block)[1] ?? "", text: block }))).join("") + text.slice(end);
+  return (
+    before + sorted(blocks.map(block => ({ file: start.exec(block)[1] ?? "", text: block }))).join("") + text.slice(end)
+  );
 }
 
 /** What `JSON.parse` returns, if `text` is laid out as `to_string_pretty` of serde_json lays it out. */
@@ -487,13 +739,17 @@ const string = String.raw`"(?:[^"\\]|\\.)*"`;
 /** By format: what it has printed without what oxlint does not know of a problem without a place. */
 const withoutTheLost = {
   unix: text => text.replace(/^(.*?:0:0: )[^]*?( \[)\w+((?:\/[^\]\n]*)?\])$/gm, "$1lost$2lost$3"),
-  github: text => text.replace(/^::\w+( file=.*?,line=0,endLine=0,col=0,endColumn=0,title=.*?::.*?:0:0: ).*$/gm, "::lost$1lost"),
+  github: text =>
+    text.replace(/^::\w+( file=.*?,line=0,endLine=0,col=0,endColumn=0,title=.*?::.*?:0:0: ).*$/gm, "::lost$1lost"),
   checkstyle: text => text.replace(/(<error line="0" column="0" severity=")\w+(" message=")[^"]*/g, "$1lost$2lost"),
-  junit: text => text.replace(/(<(error|failure) message=")[^"]*(">line 0, column 0, )[^]*?(<\/\2>)/g, "$1lost$3lost$4"),
+  junit: text =>
+    text.replace(/(<(error|failure) message=")[^"]*(">line 0, column 0, )[^]*?(<\/\2>)/g, "$1lost$3lost$4"),
   gitlab(text) {
     const value = pretty(text);
     if (!Array.isArray(value)) return text;
-    for (const it of value) if (it.location?.lines?.begin === 0) Object.assign(it, { description: "lost", fingerprint: "lost", severity: "lost" });
+    for (const it of value)
+      if (it.location?.lines?.begin === 0)
+        Object.assign(it, { description: "lost", fingerprint: "lost", severity: "lost" });
     return JSON.stringify(value, null, 2);
   },
 };
@@ -506,11 +762,15 @@ const masked = {
   github: text => text.replace(/^(::\w+ .*?title=.*?::(?:.*?:\d+:\d+: )?).*$/gm, "$1<message>"),
   stylish: text => text.replace(/^(  \d+:\d+ *  \w+  ).*(  \S*)$/gm, "$1<message>$2"),
   checkstyle: text => text.replace(/ message="[^"]*"/g, ' message="<message>"'),
-  junit: text => text.replace(/(<(error|failure) message=")[^"]*(">line \d+, column \d+, ).*(<\/\2>)/g, "$1<message>$3<message>$4"),
+  junit: text =>
+    text.replace(/(<(error|failure) message=")[^"]*(">line \d+, column \d+, ).*(<\/\2>)/g, "$1<message>$3<message>$4"),
   // The fingerprint is made of the message.
   gitlab: text => text.replace(new RegExp(`^( +"(description|fingerprint)": )${string}`, "gm"), '$1"<$2>"'),
   sarif: text => text.replace(new RegExp(`("message": \\{\\s*"text": )${string}`, "g"), '$1"<message>"'),
-  json: text => text.replace(new RegExp(`(\\{"message": )${string}`, "g"), '$1"<message>"').replace(new RegExp(`"(?:help|note|label)": ${string},`, "g"), ""),
+  json: text =>
+    text
+      .replace(new RegExp(`(\\{"message": )${string}`, "g"), '$1"<message>"')
+      .replace(new RegExp(`"(?:help|note|label)": ${string},`, "g"), ""),
 };
 
 /**
@@ -520,21 +780,38 @@ const masked = {
 const normal = {
   unix: text => lines(text, /^(.*?):\d+:\d+: /, /\n\d+ problems?\n$/),
   agent: text => lines(text, /^(.*?)(?::\d+:\d+)?: (?:error|warning|advice)(?: \S+)?: /),
-  github: text => lines(text.replace(/^Finished in \S+ on (.*) using \d+ threads\.$/m, "Finished in <time> on $1 using <threads> threads."), /^::\w+ (?:file=(.*?),line=\d+,)?/, /^(?!::)/m),
+  github: text =>
+    lines(
+      text.replace(
+        /^Finished in \S+ on (.*) using \d+ threads\.$/m,
+        "Finished in <time> on $1 using <threads> threads.",
+      ),
+      /^::\w+ (?:file=(.*?),line=\d+,)?/,
+      /^(?!::)/m,
+    ),
   stylish(text) {
-    const end = /\n(?:\x1B\[\d+m)?✖ \d+ problems? \(\d+ errors?, \d+ warnings?\)(?:\x1B\[0m)?\n$/.exec(text)?.index ?? text.length;
+    const end =
+      /\n(?:\x1B\[\d+m)?✖ \d+ problems? \(\d+ errors?, \d+ warnings?\)(?:\x1B\[0m)?\n$/.exec(text)?.index ??
+      text.length;
     const row = /^  (?:\x1B\[2m)?(\d+):\d+ *(?:\x1B\[0m)?  (?:\x1B\[\d+m)?(?:error|warning)(?:\x1B\[0m)?  /;
     // A file is an empty line, the path, and the rows, which are in the order of their lines.
-    const files = text.slice(0, end).split(/(?<=\n)(?=\n)/).map(block => {
-      const [name, ...rows] = pieces(block, row);
-      return { file: name, text: name + sorted(rows.map(it => ({ file: row.exec(it)[1].padStart(9), text: it }))).join("") };
-    });
+    const files = text
+      .slice(0, end)
+      .split(/(?<=\n)(?=\n)/)
+      .map(block => {
+        const [name, ...rows] = pieces(block, row);
+        return {
+          file: name,
+          text: name + sorted(rows.map(it => ({ file: row.exec(it)[1].padStart(9), text: it }))).join(""),
+        };
+      });
     return sorted(files).join("") + text.slice(end);
   },
   checkstyle(text) {
     const error = String.raw`<error line="\d+" column="\d+" severity="\w+" message="[^"]*" source="[^"]*" />`;
     const files = [...text.matchAll(new RegExp(`(<file name="[^]*?">)((?:${error})+)</file>`, "g"))];
-    const whole = inside => `<?xml version="1.0" encoding="utf-8"?><checkstyle version="4.3">${inside.join(" ")}</checkstyle>\n`;
+    const whole = inside =>
+      `<?xml version="1.0" encoding="utf-8"?><checkstyle version="4.3">${inside.join(" ")}</checkstyle>\n`;
     if (whole(files.map(it => it[0])) !== text) return text;
     const errors = it => sorted(it.match(new RegExp(error, "g")).map(one => ({ file: "", text: one }))).join("");
     return whole(sorted(files.map(it => ({ file: it[1], text: `${it[1]}${errors(it[2])}</file>` }))));
@@ -552,7 +829,11 @@ const normal = {
   gitlab(text) {
     const value = pretty(text);
     if (!Array.isArray(value)) return text;
-    return JSON.stringify(sorted(value.map(it => ({ file: it.location?.path ?? "", text: JSON.stringify(it) }))).map(it => JSON.parse(it)), null, 2);
+    return JSON.stringify(
+      sorted(value.map(it => ({ file: it.location?.path ?? "", text: JSON.stringify(it) }))).map(it => JSON.parse(it)),
+      null,
+      2,
+    );
   },
   sarif(text) {
     const value = pretty(text);
@@ -562,18 +843,27 @@ const normal = {
     // An index says when a rule or a file was first met. What it points to says more.
     for (const result of run.results) {
       if ("ruleIndex" in result) result.ruleIndex = `-> ${run.tool.driver.rules[result.ruleIndex]?.id}`;
-      for (const location of result.locations ?? []) if ("index" in place(location)) place(location).index = `-> ${run.artifacts?.[place(location).index]?.location.uri}`;
+      for (const location of result.locations ?? [])
+        if ("index" in place(location))
+          place(location).index = `-> ${run.artifacts?.[place(location).index]?.location.uri}`;
     }
-    const inOrder = (list, file) => sorted(list.map(it => ({ file: file(it), text: JSON.stringify(it) }))).map(it => JSON.parse(it));
+    const inOrder = (list, file) =>
+      sorted(list.map(it => ({ file: file(it), text: JSON.stringify(it) }))).map(it => JSON.parse(it));
     run.tool.driver.rules = inOrder(run.tool.driver.rules, it => it.id);
     if (run.artifacts) run.artifacts = inOrder(run.artifacts, it => it.location.uri);
     run.results = inOrder(run.results, it => (it.locations ? place(it.locations[0]).uri : ""));
     return JSON.stringify(value, null, 2);
   },
   json(text) {
-    const match = /^([^]*?\{ "diagnostics": \[)([^]*)(\],\n {14}"number_of_files": \d+,\n {14}"number_of_rules": (?:\d+|null),\n {14}"threads_count": )\d+(,\n {14}"start_time": )[\d.]+(\n {12}\}\n {12})$/.exec(text);
+    const match =
+      /^([^]*?\{ "diagnostics": \[)([^]*)(\],\n {14}"number_of_files": \d+,\n {14}"number_of_rules": (?:\d+|null),\n {14}"threads_count": )\d+(,\n {14}"start_time": )[\d.]+(\n {12}\}\n {12})$/.exec(
+        text,
+      );
     if (!match) return text;
-    const blocks = (match[2] ? match[2].split(",\n") : []).map(it => ({ file: new RegExp(`"filename": (${string})`).exec(it)?.[1] ?? "", text: it }));
+    const blocks = (match[2] ? match[2].split(",\n") : []).map(it => ({
+      file: new RegExp(`"filename": (${string})`).exec(it)?.[1] ?? "",
+      text: it,
+    }));
     return `${match[1]}${sorted(blocks).join(",\n")}${match[3]}<threads>${match[4]}<time>${match[5]}`;
   },
 };
@@ -583,7 +873,8 @@ function comparable(result, format, test) {
   const name = test.as ?? format;
   const whether = text => (text === "" ? "nothing" : "something");
   const stderr = result.stderr.replace(/^note: .*\n/gm, "");
-  if (test.loose || !normal[name]) return { "exit code": result.status, stdout: whether(result.stdout), stderr: whether(stderr) };
+  if (test.loose || !normal[name])
+    return { "exit code": result.status, stdout: whether(result.stdout), stderr: whether(stderr) };
   const known = withoutTheLost[name]?.(result.stdout) ?? result.stdout;
   const stdout = test.exact || everythingIsExact ? known : masked[name](known);
   return { "exit code": result.status, stdout: normal[name](stdout), stderr };
@@ -616,7 +907,10 @@ if (record) {
       commands.push(`oxlint ${result.args.join(" ")}`);
     }
     const env = Object.entries({ NO_COLOR: "1", ...test.env }).filter(([, value]) => value !== undefined);
-    fs.writeFileSync(path.join(directory, "command.txt"), `${test.name}\ncwd: project/${test.cwd ?? ""}\nenv: ${env.map(([key, value]) => `${key}=${value}`).join(" ")}\n${commands.join("\n")}\n`);
+    fs.writeFileSync(
+      path.join(directory, "command.txt"),
+      `${test.name}\ncwd: project/${test.cwd ?? ""}\nenv: ${env.map(([key, value]) => `${key}=${value}`).join(" ")}\n${commands.join("\n")}\n`,
+    );
     // A run can have written to the project.
     write(path.join(directory, "project"), test.files);
   }
@@ -629,7 +923,7 @@ const jobs = chosen.flatMap(test => formatsOf(test).map(format => ({ test, forma
 let next = 0;
 async function work(_, lane) {
   const root = path.join(path.resolve(flag("scratch")), `oxlint-formats-${lane}`);
-  for (let job; (job = jobs[next++]); ) {
+  for (let job; (job = jobs[next++]);) {
     job.expected = comparable(await run(oxlint, root, job.test, job.format), job.format, job.test);
     job.actual = comparable(await run(bin, root, job.test, job.format), job.format, job.test);
   }

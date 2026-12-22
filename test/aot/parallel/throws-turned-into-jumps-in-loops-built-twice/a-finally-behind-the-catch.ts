@@ -1,13 +1,21 @@
 let calls = 0;
 class Refusal {
   rows: number[];
-  constructor(rows: number[]) { this.rows = rows; }
+  constructor(rows: number[]) {
+    this.rows = rows;
+  }
 }
 function check(list: number[], rounds: number): number {
-  let refused = 0, left = 0;
+  let refused = 0,
+    left = 0;
   for (let round = 0; round < rounds; round++) {
     try {
-      throw new Refusal(list.filter(x => { calls++; return x > 1; }));
+      throw new Refusal(
+        list.filter(x => {
+          calls++;
+          return x > 1;
+        }),
+      );
     } catch {
       refused++;
     } finally {

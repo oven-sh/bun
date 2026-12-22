@@ -1,63 +1,70 @@
 class Part {
-    name: string;
-    constructor(name: string) {
-        this.name = name;
-    }
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
 }
 
 type Mixed = {
-    flag: boolean;
-    count: number;
-    ratio: number;
-    text: string;
-    part: Part;
-    call: () => number;
-    flagOrNothing: boolean | undefined | null;
-    countOrNothing: number | undefined | null;
-    ratioOrNothing: number | undefined | null;
-    textOrNothing: string | undefined | null;
-    partOrNothing: Part | undefined | null;
-    callOrNothing: (() => number) | undefined | null;
+  flag: boolean;
+  count: number;
+  ratio: number;
+  text: string;
+  part: Part;
+  call: () => number;
+  flagOrNothing: boolean | undefined | null;
+  countOrNothing: number | undefined | null;
+  ratioOrNothing: number | undefined | null;
+  textOrNothing: string | undefined | null;
+  partOrNothing: Part | undefined | null;
+  callOrNothing: (() => number) | undefined | null;
 };
 
 function make(seed: number): Mixed {
-    return {
-        flag: (seed & 1) === 1,
-        count: seed,
-        ratio: seed + 0.5,
-        text: "text " + seed,
-        part: new Part("part " + seed),
-        call: () => seed,
-        flagOrNothing: (seed & 2) === 2,
-        countOrNothing: seed + 1,
-        ratioOrNothing: seed + 1.5,
-        textOrNothing: "other text " + seed,
-        partOrNothing: new Part("other part " + seed),
-        callOrNothing: () => seed + 1,
-    };
+  return {
+    flag: (seed & 1) === 1,
+    count: seed,
+    ratio: seed + 0.5,
+    text: "text " + seed,
+    part: new Part("part " + seed),
+    call: () => seed,
+    flagOrNothing: (seed & 2) === 2,
+    countOrNothing: seed + 1,
+    ratioOrNothing: seed + 1.5,
+    textOrNothing: "other text " + seed,
+    partOrNothing: new Part("other part " + seed),
+    callOrNothing: () => seed + 1,
+  };
 }
 
 function describe(value: unknown): string {
-    if (typeof value === "function")
-        return "function " + String(value());
-    if (typeof value === "object" && value !== null)
-        return "object " + String((value as Part).name);
-    return typeof value + " " + String(value);
+  if (typeof value === "function") return "function " + String(value());
+  if (typeof value === "object" && value !== null) return "object " + String((value as Part).name);
+  return typeof value + " " + String(value);
 }
 
 function show(mixed: Mixed): string {
-    return [
-        describe(mixed.flag), describe(mixed.count), describe(mixed.ratio), describe(mixed.text), describe(mixed.part), describe(mixed.call),
-        describe(mixed.flagOrNothing), describe(mixed.countOrNothing), describe(mixed.ratioOrNothing), describe(mixed.textOrNothing), describe(mixed.partOrNothing), describe(mixed.callOrNothing),
-    ].join(" | ");
+  return [
+    describe(mixed.flag),
+    describe(mixed.count),
+    describe(mixed.ratio),
+    describe(mixed.text),
+    describe(mixed.part),
+    describe(mixed.call),
+    describe(mixed.flagOrNothing),
+    describe(mixed.countOrNothing),
+    describe(mixed.ratioOrNothing),
+    describe(mixed.textOrNothing),
+    describe(mixed.partOrNothing),
+    describe(mixed.callOrNothing),
+  ].join(" | ");
 }
 
 function collect(): void {
-    let garbage: Part[] = [];
-    for (let i = 0; i < 2000; i++)
-        garbage.push(new Part("garbage " + i));
-    garbage = [];
-    Bun.gc(true);
+  let garbage: Part[] = [];
+  for (let i = 0; i < 2000; i++) garbage.push(new Part("garbage " + i));
+  garbage = [];
+  Bun.gc(true);
 }
 
 const source = make(3);
@@ -96,15 +103,23 @@ const withNothing: Mixed = { ...source };
 console.log("with nothing", show(withNothing), Object.keys(withNothing).join(","));
 
 const { flag, count, ...rest } = source;
-console.log("rest", String(flag), String(count), Object.keys(rest).join(","), describe(rest.ratio), describe(rest.text), describe(rest.part), describe(rest.call));
+console.log(
+  "rest",
+  String(flag),
+  String(count),
+  Object.keys(rest).join(","),
+  describe(rest.ratio),
+  describe(rest.text),
+  describe(rest.part),
+  describe(rest.call),
+);
 
 const copies: Mixed[] = [];
 for (let i = 0; i < 300; i++) {
-    copies.push({ ...make(i) });
-    if (i % 100 === 99)
-        collect();
+  copies.push({ ...make(i) });
+  if (i % 100 === 99) collect();
 }
 let sum = 0;
 for (const each of copies)
-    sum += (each.flag ? 1 : 0) + each.count + each.ratio + each.text.length + each.part.name.length + each.call();
+  sum += (each.flag ? 1 : 0) + each.count + each.ratio + each.text.length + each.part.name.length + each.call();
 console.log("sum", String(sum), show(copies[200]));

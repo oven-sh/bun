@@ -4,7 +4,9 @@ function make(list) {
   for (var i = 0; i < list.length; i++) {
     for (var k = 0; k < 2; k++) {
       var kept = list[i];
-      calls.push(function (add) { return [i, k, kept, (kept = kept + add)].join("/"); });
+      calls.push(function (add) {
+        return [i, k, kept, (kept = kept + add)].join("/");
+      });
     }
   }
   var out = [];

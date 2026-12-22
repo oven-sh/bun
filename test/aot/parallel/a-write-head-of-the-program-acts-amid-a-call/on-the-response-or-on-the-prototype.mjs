@@ -1,6 +1,7 @@
 // A writeHead() of the program's own, laid on the response or on the prototype alone, writes, ends, flushes or destroys while end() or write() calls it. No accessor is involved, and with the wrapper on the prototype every response is as its class made it. The same deed in front of the call is the control.
 import http from "node:http";
-let row = [], line = "";
+let row = [],
+  line = "";
 const log = [];
 const acts = {
   writes: res => res.write("x"),

@@ -25,7 +25,10 @@ const app = new Elysia()
       return status(400, invalidOrder);
     }
   })
-  .post("/shops/:shop/checked-orders", ({ params, body, status }) => placeCheckedOrder(params.shop, body) ?? status(400, invalidOrder))
+  .post(
+    "/shops/:shop/checked-orders",
+    ({ params, body, status }) => placeCheckedOrder(params.shop, body) ?? status(400, invalidOrder),
+  )
   .get("/async/:id", ({ params }) => summarize(Number(params.id)))
   .get("/stream", async function* ({ set }) {
     set.headers["content-type"] = "text/csv";

@@ -1,7 +1,14 @@
 const told = [];
 let shared = [1, 2, 3];
 function show(value, depth = 0) {
-  return (Array.isArray(value) ? "[" : "{") + Object.keys(value).slice(0, 20).map(key => key + ":" + show(value[key], depth + 1)).join() + "}";
+  return (
+    (Array.isArray(value) ? "[" : "{") +
+    Object.keys(value)
+      .slice(0, 20)
+      .map(key => key + ":" + show(value[key], depth + 1))
+      .join() +
+    "}"
+  );
 }
 function make0(count) {
   let i = 0;
@@ -31,8 +38,7 @@ function make1(count) {
       i++;
       return result;
     },
-    return(value) {
-    },
+    return(value) {},
   };
 }
 function work1(count) {
@@ -58,15 +64,22 @@ function work2(count) {
       try {
         const each3 = make1(count)[Symbol.iterator]?.();
       } catch (error) {
-        note((error)?.name);
+        note(error?.name);
       }
     }
   }
   return total + "|" + turns + "|" + show(last);
 }
-const shown = (value, depth) => typeof value !== "object" || value === null || depth > 3 ? String(value) : Object.keys(value).map(key => key + ":" + shown(value[key], depth + 1)).join();
+const shown = (value, depth) =>
+  typeof value !== "object" || value === null || depth > 3
+    ? String(value)
+    : Object.keys(value)
+        .map(key => key + ":" + shown(value[key], depth + 1))
+        .join();
 function steppedThrough(count) {
-  let total = 0, turns = 0, newest = null;
+  let total = 0,
+    turns = 0,
+    newest = null;
   for (let round = 0; round < count; round++) {
     const steps = stepper(make0(round));
     let ahead = steps.next();
@@ -80,7 +93,9 @@ function steppedThrough(count) {
   return total + "|" + turns + "|" + shown(newest, 0);
 }
 function leftEarly(count) {
-  let total = 0, turns = 0, thrown = "";
+  let total = 0,
+    turns = 0,
+    thrown = "";
   for (let round = 0; round < count; round++) {
     try {
       for (const value of make1(round)) {
@@ -104,12 +119,12 @@ function plain(value) {
 try {
   console.log(show(work1(JSON.parse("1"))));
 } catch (error) {
-  console.log("threw", (error)?.name);
+  console.log("threw", error?.name);
 }
 console.log(steppedThrough(JSON.parse("4")), leftEarly(JSON.parse("5")));
 shared = [1, 2, 3];
 try {
   console.log(show(work2(JSON.parse("5"))));
 } catch (error) {
-  console.log("threw", (error)?.name);
+  console.log("threw", error?.name);
 }

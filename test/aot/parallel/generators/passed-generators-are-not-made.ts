@@ -43,7 +43,14 @@ const source = [1, 2, 3, 5, 8];
 function run(label: string) {
   const answers: any[] = [];
   for (let i = 0; i < 4; i++) {
-    for (const call of [() => unmatchedOf(source, [1, 2, 4 + i], false), () => unmatchedOf(source, [2, 8], true), () => numberUnmatched(source, [1, 2, 3, 4, 6, i], true), () => loggedFirst("n" + i), () => unmatchedOf(source, [1, 2001, 1 + i], false), () => numberUnmatched(source, [1, 2001, 4], i > 1)]) {
+    for (const call of [
+      () => unmatchedOf(source, [1, 2, 4 + i], false),
+      () => unmatchedOf(source, [2, 8], true),
+      () => numberUnmatched(source, [1, 2, 3, 4, 6, i], true),
+      () => loggedFirst("n" + i),
+      () => unmatchedOf(source, [1, 2001, 1 + i], false),
+      () => numberUnmatched(source, [1, 2001, 4], i > 1),
+    ]) {
       try {
         answers.push(call());
       } catch (error: any) {
@@ -57,11 +64,15 @@ function run(label: string) {
 run("plain");
 run("again");
 const own = table.unmatched.prototype;
-own[Symbol.iterator] = function () { return [41, 42][Symbol.iterator](); };
+own[Symbol.iterator] = function () {
+  return [41, 42][Symbol.iterator]();
+};
 run("own iterator");
 delete own[Symbol.iterator];
 run("own iterator taken away");
-own.next = function () { return { done: true, value: undefined }; };
+own.next = function () {
+  return { done: true, value: undefined };
+};
 run("own next");
 delete own.next;
 table.unmatched.prototype = { [Symbol.iterator]: () => [7][Symbol.iterator]() };

@@ -14,6 +14,30 @@ function notBoolean(value: unknown) {
   seen.push(value);
   return "o";
 }
-const values: unknown[] = ["a", "", 1, 1.5, NaN, true, false, null, undefined, {}, [], () => 1, Symbol.for("s"), 10n, new String("boxed"), new Number(3), new Boolean(false)];
+const values: unknown[] = [
+  "a",
+  "",
+  1,
+  1.5,
+  NaN,
+  true,
+  false,
+  null,
+  undefined,
+  {},
+  [],
+  () => 1,
+  Symbol.for("s"),
+  10n,
+  new String("boxed"),
+  new Number(3),
+  new Boolean(false),
+];
 console.log(values.map(other).join(""), values.map(notNumber).join(""), values.map(notBoolean).join(""));
-console.log(seen.map(value => (typeof value === "symbol" ? "symbol" : typeof value === "bigint" ? "bigint" : typeof value + ":" + String(value))).join("|"));
+console.log(
+  seen
+    .map(value =>
+      typeof value === "symbol" ? "symbol" : typeof value === "bigint" ? "bigint" : typeof value + ":" + String(value),
+    )
+    .join("|"),
+);

@@ -1,2 +1,2 @@
-import { mock } from 'bun:test';
-mock.module('./d.mjs', () => ({ get: () => 'P' }));
+import { mock } from "bun:test";
+mock.module("./d.mjs", () => ({ get: () => "P" }));

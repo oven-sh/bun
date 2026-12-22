@@ -22,6 +22,10 @@ try {
   console.log((error as Error).message);
 }
 for await (const tick of ticks(3)) console.log(tick);
-console.log((await Promise.allSettled([double(3), fails()])).map(each => (each.status === "fulfilled" ? each.value : (each.reason as Error).message)));
+console.log(
+  (await Promise.allSettled([double(3), fails()])).map(each =>
+    each.status === "fulfilled" ? each.value : (each.reason as Error).message,
+  ),
+);
 const arrow = async () => (await double(4)) + 1;
 arrow().then(console.log);

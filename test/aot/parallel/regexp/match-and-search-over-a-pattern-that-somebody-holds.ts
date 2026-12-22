@@ -5,14 +5,19 @@
 const word = /[a-z]+/;
 class Rules {
   readonly tag = /<([a-z]+)>/;
-  first(text: string) { return text.match(this.tag); }
-  at(text: string) { return text.search(this.tag); }
+  first(text: string) {
+    return text.match(this.tag);
+  }
+  at(text: string) {
+    return text.search(this.tag);
+  }
 }
 function makeFinder() {
   const comma = /,\s*/;
   return { first: (text: string) => text.match(comma), at: (text: string) => text.search(comma) };
 }
-const rules = new Rules(), finder = makeFinder();
+const rules = new Rules(),
+  finder = makeFinder();
 const kept = [/^\d+$/, /b> /, /Z/];
 const texts = ["12 ab", "345", "<b> x", "a, b", "", "Z9"];
 let hits = 0;
@@ -40,7 +45,11 @@ function show(found: unknown): string {
   return JSON.stringify([[...match], match.index, match.input, match.groups, match.indices]);
 }
 function attempt(deed: () => unknown): string {
-  try { return show(deed()); } catch (error) { return (error as Error).name; }
+  try {
+    return show(deed());
+  } catch (error) {
+    return (error as Error).name;
+  }
 }
 function both(name: string, pattern: RegExp, text: string) {
   const before = pattern.lastIndex;
@@ -91,20 +100,41 @@ for (const [name, make] of patterns.slice(0, 1).concat(patterns.slice(8, 11))) {
 }
 
 const counted = /b/;
-(counted as { lastIndex: unknown }).lastIndex = { valueOf() { said.push("lastIndex is asked for its number"); return 0; } };
-said.push(attempt(() => "abc".match(counted)), attempt(() => "abc".search(counted)), typeof counted.lastIndex);
+(counted as { lastIndex: unknown }).lastIndex = {
+  valueOf() {
+    said.push("lastIndex is asked for its number");
+    return 0;
+  },
+};
+said.push(
+  attempt(() => "abc".match(counted)),
+  attempt(() => "abc".search(counted)),
+  typeof counted.lastIndex,
+);
 
 const ownExec = /b/;
-ownExec.exec = function (text: string) { said.push("its own exec sees " + text); return null; };
-said.push(attempt(() => "abc".match(ownExec)), attempt(() => "abc".search(ownExec)));
+ownExec.exec = function (text: string) {
+  said.push("its own exec sees " + text);
+  return null;
+};
+said.push(
+  attempt(() => "abc".match(ownExec)),
+  attempt(() => "abc".search(ownExec)),
+);
 
 const ownMethods = /b/ as RegExp & Record<symbol, unknown>; // @ts-expect-error
 ownMethods[Symbol.match] = (text: string) => "its own match of " + text; // @ts-expect-error
 ownMethods[Symbol.search] = (text: string) => "its own search of " + text;
-said.push(attempt(() => "abc".match(ownMethods)), attempt(() => "abc".search(ownMethods)));
+said.push(
+  attempt(() => "abc".match(ownMethods)),
+  attempt(() => "abc".search(ownMethods)),
+);
 
 class Loud extends RegExp {
-  exec(text: string) { said.push("a class below RegExp sees " + text); return super.exec(text); }
+  exec(text: string) {
+    said.push("a class below RegExp sees " + text);
+    return super.exec(text);
+  }
 }
 both("a class below RegExp", new Loud("b+"), "abbc");
 
@@ -115,10 +145,24 @@ both("compiled anew", compiledAnew, "abcc");
 compiledAnew.compile("c", "g");
 both("compiled anew, global", compiledAnew, "abcc");
 
-const byValue: ((text: any, pattern: any) => unknown)[] = [(text, pattern) => text.match(pattern), (text, pattern) => text.search(pattern)];
+const byValue: ((text: any, pattern: any) => unknown)[] = [
+  (text, pattern) => text.match(pattern),
+  (text, pattern) => text.search(pattern),
+];
 for (const deed of byValue) {
-  for (const pattern of [word, /\d+/g, "b", undefined, null, 2, { [Symbol.match]: () => "matched by an object", [Symbol.search]: () => "searched by an object" }])
+  for (const pattern of [
+    word,
+    /\d+/g,
+    "b",
+    undefined,
+    null,
+    2,
+    { [Symbol.match]: () => "matched by an object", [Symbol.search]: () => "searched by an object" },
+  ])
     said.push(attempt(() => deed("ab 12 null undefined", pattern)));
-  said.push(attempt(() => deed(1234, /3/)), attempt(() => deed(null, word)));
+  said.push(
+    attempt(() => deed(1234, /3/)),
+    attempt(() => deed(null, word)),
+  );
 }
 console.log(said.join("\n"));

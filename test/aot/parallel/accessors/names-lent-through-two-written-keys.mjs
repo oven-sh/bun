@@ -38,9 +38,11 @@ function names(panel, turns) {
   return size;
 }
 const make = k => new Panel({ level: k, label: "panel" + k, step: 2 + k }, { most: 5, unit: "cm" });
-const first = make(1), second = make(3);
+const first = make(1),
+  second = make(3);
 let total = 0;
-for (let turn = 0; turn < 40; turn++) total += fill(first, 20) + fill(second, 9) + names(first, 12) + names(second, 5) + first.share();
+for (let turn = 0; turn < 40; turn++)
+  total += fill(first, 20) + fill(second, 9) + names(first, 12) + names(second, 5) + first.share();
 console.log(total.toFixed(6), first._limits.most, second._values.level, Object.keys(first).join());
 const below = Object.create(first);
 below.level = 99;
@@ -50,10 +52,18 @@ console.log(fill(below, 3), first.level, names(below, 1), below.share());
 const getter = Object.getOwnPropertyDescriptor(first, "label").get;
 console.log(getter.call(second), getter.call({ _values: { label: "apart" } }));
 for (const odd of [{}, null, 5]) {
-  try { console.log(getter.call(odd)); } catch (error) { console.log(error.constructor.name); }
+  try {
+    console.log(getter.call(odd));
+  } catch (error) {
+    console.log(error.constructor.name);
+  }
 }
 first._values = Object.freeze({ level: 2, label: "frozen", step: 1 });
-try { fill(first, 2); } catch (error) { console.log(error.constructor.name, first.level, names(first, 2)); }
+try {
+  fill(first, 2);
+} catch (error) {
+  console.log(error.constructor.name, first.level, names(first, 2));
+}
 delete second.label;
 second.label = "plain now";
 Object.defineProperty(second, "unit", { get: () => "m" });

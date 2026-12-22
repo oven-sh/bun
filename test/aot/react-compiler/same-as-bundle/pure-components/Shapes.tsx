@@ -94,7 +94,18 @@ export function Closures({ a, list }: Props) {
 
 export function Text({ a, text }: Props) {
   "use memo";
-  return [`${text}`, `${a}${text}`, `<${text}>`, text + a, a + text, text.toUpperCase(), `line\nbreak\t${a}`, typeof a, typeof text, String(a)];
+  return [
+    `${text}`,
+    `${a}${text}`,
+    `<${text}>`,
+    text + a,
+    a + text,
+    text.toUpperCase(),
+    `line\nbreak\t${a}`,
+    typeof a,
+    typeof text,
+    String(a),
+  ];
 }
 
 function Row({ a, children }: { a: number; children?: unknown }) {

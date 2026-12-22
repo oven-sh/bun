@@ -18,9 +18,14 @@ function unionOfGenericClasses(methods: number, functions: number) {
       `  then${index}<U, F>(f: (value: T) => Either<U, F>): Either<U, E | F> { return f(this.held as T); }`,
     ][index % 3];
   const classes = variants.map(
-    variant => `export class ${variant}<T, E> {\n  constructor(readonly held: T | E) {}\n${Array.from({ length: methods }, (_, index) => method(variant, index)).join("\n")}\n}`,
+    variant =>
+      `export class ${variant}<T, E> {\n  constructor(readonly held: T | E) {}\n${Array.from({ length: methods }, (_, index) => method(variant, index)).join("\n")}\n}`,
   );
-  const makers = Array.from({ length: functions }, (_, index) => `export function make${index}(n: number): Either<number, string> { return new ${variants[index % 2]}<number, string>(n + ${index}); }`);
+  const makers = Array.from(
+    { length: functions },
+    (_, index) =>
+      `export function make${index}(n: number): Either<number, string> { return new ${variants[index % 2]}<number, string>(n + ${index}); }`,
+  );
   return `export type Either<T, E> = ${variants.map(variant => `${variant}<T, E>`).join(" | ")};\n${classes.join("\n")}\n${makers.join("\n")}\n`;
 }
 
@@ -41,7 +46,11 @@ function declaredInterfaceOverConditionalTypes(properties: number) {
 }
 
 function genericWrapperUsedFromJavaScript(methods: number) {
-  const puts = Array.from({ length: methods }, (_, index) => `  put${index}<Inner extends T>(next: Inner | Held<Inner>): void { this.value = next instanceof Wrapper ? next.value : next; }\n`);
+  const puts = Array.from(
+    { length: methods },
+    (_, index) =>
+      `  put${index}<Inner extends T>(next: Inner | Held<Inner>): void { this.value = next instanceof Wrapper ? next.value : next; }\n`,
+  );
   return {
     "model.ts": `export type Held<T extends object> = Wrapper<T> | (Wrapper<T> & { readonly tag: T });\nexport class Wrapper<T extends object> {\n  constructor(public value: T) {}\n${puts.join("")}}\nexport function make(): Wrapper<{ id: number }> { return new Wrapper({ id: 1 }); }\n`,
     "use.js": `import { make } from "./model.ts";\nexport function read() { return make().value.id; }\n`,
@@ -87,7 +96,12 @@ export function parse${index}<const Shape extends Tree>(content: unknown) { retu
 function builderInterfacesReturningOneAnother(steps: number) {
   const indexes = Array.from({ length: steps }, (_, index) => index);
   const uses = (result: string, extra: string) =>
-    indexes.map(index => `  use${index}<Out extends Bag, In extends Bag = MergedBag<Start, Added>>(step: (bag: In) => Out): ${result}<MergedStart<Start, Added, In>, MergedBag<Added, Out>${extra}>;\n`).join("");
+    indexes
+      .map(
+        index =>
+          `  use${index}<Out extends Bag, In extends Bag = MergedBag<Start, Added>>(step: (bag: In) => Out): ${result}<MergedStart<Start, Added, In>, MergedBag<Added, Out>${extra}>;\n`,
+      )
+      .join("");
   return `type Bag = { [key: PropertyKey]: any };
 type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type MergedStart<Start extends Bag, Out extends Bag, In extends Bag> = In extends any ? (Exclude<keyof In, keyof Start | keyof Out> extends never ? Start : Start & OmitEach<In, keyof Start | keyof Out>) : never;
@@ -227,7 +241,10 @@ export const shapes: Shape[] = [
     write: count => ({
       "main.ts": `import "./helpers.cjs";\n`,
       // One more than is counted: what the first such function costs, the library behind require() among it, is no cost of an item.
-      "helpers.cjs": Array.from({ length: count + 1 }, (_, index) => `function load${index}(name) { return require(name); }\nexports.load${index} = load${index};\n`).join(""),
+      "helpers.cjs": Array.from(
+        { length: count + 1 },
+        (_, index) => `function load${index}(name) { return require(name); }\nexports.load${index} = load${index};\n`,
+      ).join(""),
     }),
   },
   {
@@ -238,8 +255,13 @@ export const shapes: Shape[] = [
     bytesPerItem: 128 * 1024,
     write: count => {
       const places = Array.from({ length: count + 1 }, (_, index) => index);
-      const rows = places.map(index => `  { name: "n${index}", file: path.join(__dirname, "shelf${index % 4}", "notes.txt") },\n`);
-      const readers = places.map(index => `exports.read${index} = key => {\n  const { name, file } = rows[key];\n  return fs.readFileSync(file, "utf8") + name;\n};\n`);
+      const rows = places.map(
+        index => `  { name: "n${index}", file: path.join(__dirname, "shelf${index % 4}", "notes.txt") },\n`,
+      );
+      const readers = places.map(
+        index =>
+          `exports.read${index} = key => {\n  const { name, file } = rows[key];\n  return fs.readFileSync(file, "utf8") + name;\n};\n`,
+      );
       return {
         "main.ts": `import "./helpers.cjs";\n`,
         "helpers.cjs": `const fs = require("fs"), path = require("path");\nconst rows = [\n${rows.join("")}];\n${readers.join("")}`,

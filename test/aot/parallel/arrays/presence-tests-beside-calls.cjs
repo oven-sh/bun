@@ -12,5 +12,9 @@ function unpack(value, memo) {
   return value;
 }
 console.log(JSON.stringify(unpack(JSON.parse('[1, [2, {"a": [3, null, {"b": [4]}]}], "t"]'), new Map())));
-function count(value) { let n = 0; for (let i = 0; i < value.length; i++) if (i in value) n += Number(value[i]); return n; }
+function count(value) {
+  let n = 0;
+  for (let i = 0; i < value.length; i++) if (i in value) n += Number(value[i]);
+  return n;
+}
 console.log(count([1, , 3, "4"]), count("text".split("")), count({ length: 3, 1: 5 }));

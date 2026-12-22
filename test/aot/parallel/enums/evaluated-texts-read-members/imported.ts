@@ -1,1 +1,3 @@
-export enum Imported { Fifth = 5 }
+export enum Imported {
+  Fifth = 5,
+}

@@ -1,4 +1,6 @@
-function load() { return 19; }
+function load() {
+  return 19;
+}
 const holder = {};
 Object.defineProperty(holder, "part", { get: load.bind(null) });
 let told = "";

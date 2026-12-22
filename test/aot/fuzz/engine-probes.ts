@@ -72,8 +72,10 @@ export const laterProbes: [pattern: string, statement: string][] = [
 export function probeProgram(numbers: number[]): string {
   let text = `function text(v) { if (typeof v === "symbol") return "symbol"; if (typeof v === "bigint") return v + "n"; if (typeof v === "object" && v !== null) { try { return JSON.stringify(v); } catch (e) { return "object"; } } return String(v); }\n`;
   for (const number of numbers) {
-    if (number < probes.length) text += `try { print("${number} " + text(${probes[number][1]})); } catch (e) { print("${number} threw " + e); }\n`;
-    else text += `{ const report = said => print("${number} " + said); try { ${laterProbes[number - probes.length][1]}; } catch (e) { report("threw " + e); } }\n`;
+    if (number < probes.length)
+      text += `try { print("${number} " + text(${probes[number][1]})); } catch (e) { print("${number} threw " + e); }\n`;
+    else
+      text += `{ const report = said => print("${number} " + said); try { ${laterProbes[number - probes.length][1]}; } catch (e) { report("threw " + e); } }\n`;
   }
   return text;
 }

@@ -12,10 +12,17 @@ const thrownBy = holder => {
   }
   return thrown.sort().join(" ") || "nothing throws";
 };
-for (const name of [word(112, 114, 111, 99, 101, 115, 115), word(110, 111, 100, 101, 58, 109, 111, 100, 117, 108, 101), word(98, 117, 110)]) {
+for (const name of [
+  word(112, 114, 111, 99, 101, 115, 115),
+  word(110, 111, 100, 101, 58, 109, 111, 100, 117, 108, 101),
+  word(98, 117, 110),
+]) {
   console.log(thrownBy(require(name)), "|", thrownBy(await import(name)));
 }
-for (const name of [word(112, 114, 111, 99, 101, 115, 115), word(110, 111, 100, 101, 58, 109, 111, 100, 117, 108, 101)]) {
+for (const name of [
+  word(112, 114, 111, 99, 101, 115, 115),
+  word(110, 111, 100, 101, 58, 109, 111, 100, 117, 108, 101),
+]) {
   const found = await import(name);
   let listed = 0;
   for (const key in found) listed++;

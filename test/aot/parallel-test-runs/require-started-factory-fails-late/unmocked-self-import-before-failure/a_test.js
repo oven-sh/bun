@@ -1,8 +1,21 @@
 import { test, vi } from "bun:test";
 test("t", async () => {
-  let fail, calls = 0, said;
-  vi.doMock("./part.js", () => new Promise((resolve, reject) => { calls++; fail = reject; }));
-  try { said = String(require("./part.js").x); } catch (error) { said = error.name; }
+  let fail,
+    calls = 0,
+    said;
+  vi.doMock(
+    "./part.js",
+    () =>
+      new Promise((resolve, reject) => {
+        calls++;
+        fail = reject;
+      }),
+  );
+  try {
+    said = String(require("./part.js").x);
+  } catch (error) {
+    said = error.name;
+  }
   vi.doUnmock("./part.js");
   console.log("SAID", (await import("./part.js")).x);
   fail(new RangeError("late"));

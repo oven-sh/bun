@@ -1,6 +1,15 @@
-function makeFirst() { return function (row) { return row.width; }; }
-function makeSecond() { return function (row) { return row.height; }; }
-const First = makeFirst(), Second = makeSecond();
+function makeFirst() {
+  return function (row) {
+    return row.width;
+  };
+}
+function makeSecond() {
+  return function (row) {
+    return row.height;
+  };
+}
+const First = makeFirst(),
+  Second = makeSecond();
 let sum = 0;
 for (let turn = 0; turn < 200; turn++) sum += First({ width: turn, height: 1 }) + Second({ width: 1, height: turn });
 const said = [];

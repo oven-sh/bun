@@ -21,8 +21,26 @@ function seen(list) {
   for (const k of list) s.add(k);
   return s;
 }
-const show = c => [...c].map(e => (Array.isArray(e) ? e.map(v => (v === Object(v) ? "object" : Object.is(v, -0) ? "-0" : String(v))).join("=") : e === Object(e) ? "object" : String(e))).join(" ");
-const sources = [k => k, k => "k" + k, k => k / 2, k => (k & 1 ? "a" : k), k => [k][0] - 3, k => (k % 3 ? null : undefined), k => ({ k }), k => BigInt(k)];
+const show = c =>
+  [...c]
+    .map(e =>
+      Array.isArray(e)
+        ? e.map(v => (v === Object(v) ? "object" : Object.is(v, -0) ? "-0" : String(v))).join("=")
+        : e === Object(e)
+          ? "object"
+          : String(e),
+    )
+    .join(" ");
+const sources = [
+  k => k,
+  k => "k" + k,
+  k => k / 2,
+  k => (k & 1 ? "a" : k),
+  k => [k][0] - 3,
+  k => (k % 3 ? null : undefined),
+  k => ({ k }),
+  k => BigInt(k),
+];
 let total = 0;
 for (let length = 0; length <= 12; length++) {
   for (const source of sources) {

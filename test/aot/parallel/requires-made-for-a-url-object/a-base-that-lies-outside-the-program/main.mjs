@@ -5,11 +5,18 @@ import "./part.cjs";
 const pick = text => (process.argv.length > 9 ? process.argv[9] : text);
 function report(way, act) {
   let said;
-  try { said = act(); } catch (error) { said = error.code ?? error.name; }
+  try {
+    said = act();
+  } catch (error) {
+    said = error.code ?? error.name;
+  }
   console.log(way + ":", said);
 }
 report("a folder that the build does not know", () => createRequire(pick("/nowhere/at/all/"))(pick("./part.cjs")).said);
-report("a file that the build does not know", () => createRequire(pick("/nowhere/at/all/start.cjs"))("./part.cjs").said);
+report(
+  "a file that the build does not know",
+  () => createRequire(pick("/nowhere/at/all/start.cjs"))("./part.cjs").said,
+);
 report("resolve", () => createRequire(pick("/nowhere/at/all/")).resolve(pick("./part.cjs")));
 report("a written folder", () => createRequire("/nowhere/at/all/")("./part.cjs").said);
 report("the URL of the file, moved there", () => {

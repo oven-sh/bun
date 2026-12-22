@@ -17,7 +17,14 @@ function run(n) {
   } catch (error) {
     failed = error.message;
   }
-  return [new Old(n).n, Old(n).n, new Real().kind, failed, Reflect.construct(Abstract, [], Real).kind, Reflect.construct(Old, [n], Array).n].join();
+  return [
+    new Old(n).n,
+    Old(n).n,
+    new Real().kind,
+    failed,
+    Reflect.construct(Abstract, [], Real).kind,
+    Reflect.construct(Old, [n], Array).n,
+  ].join();
 }
 console.log(run(1));
 console.log(run(40));

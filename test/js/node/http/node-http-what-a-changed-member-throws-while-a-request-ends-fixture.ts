@@ -113,7 +113,7 @@ const server = http.createServer((req, res) => {
     if (reads === "data") req.on("data", chunk => seen.push("data " + chunk.length));
     else {
       req.on("readable", () => {
-        for (let chunk; (chunk = req.read()) !== null; ) seen.push("read " + chunk.length);
+        for (let chunk; (chunk = req.read()) !== null;) seen.push("read " + chunk.length);
       });
     }
     req.on("end", () => {

@@ -2,7 +2,9 @@
 import http from "node:http";
 const log = [];
 const server = http.createServer((req, res) => {
-  const own = res._events, original = process.nextTick, seen = [];
+  const own = res._events,
+    original = process.nextTick,
+    seen = [];
   let reads = 0;
   Object.defineProperty(res, "_events", {
     configurable: true,

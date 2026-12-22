@@ -1,23 +1,105 @@
 // Object.defineProperty(f, "name", ..) on every kind of function, in every state of its name, and what key lists say afterwards.
 const captured = { n: 0 };
 const kinds = {
-  declaration: () => { function declared() { captured.n++; throw new Error("x"); } return declared; },
-  expression: () => function () { captured.n++; throw new Error("x"); },
-  named: () => function inner() { captured.n++; throw new Error("x"); },
-  arrow: () => () => { captured.n++; throw new Error("x"); },
-  free: () => function free() { throw new Error("x"); },
-  method: () => ({ method() { captured.n++; throw new Error("x"); } }).method,
-  getter: () => Object.getOwnPropertyDescriptor({ get got() { captured.n++; throw new Error("x"); } }, "got").get,
-  computed: () => ({ ["com" + "puted"]() { captured.n++; throw new Error("x"); } }).computed,
-  symbol: () => ({ [Symbol("sym")]: function () { captured.n++; throw new Error("x"); } }),
-  bound: () => function target() { captured.n++; throw new Error("x"); }.bind(null),
-  asynchronous: () => async function waits() { captured.n++; throw new Error("x"); },
-  generator: () => function* yields() { captured.n++; throw new Error("x"); },
-  constructor: () => { function Made() { this.n = captured.n++; throw new Error("x"); } Made.prototype.m = 1; return Made; },
-  classPlain: () => class Plain { constructor() { throw new Error("x"); } },
-  classWithStatic: () => class WithStatic { static field = 1; constructor() { throw new Error("x"); } },
-  classNamedByStatic: () => class { static name = "own"; },
-  classNamedByMethod: () => class { static name() {} },
+  declaration: () => {
+    function declared() {
+      captured.n++;
+      throw new Error("x");
+    }
+    return declared;
+  },
+  expression: () =>
+    function () {
+      captured.n++;
+      throw new Error("x");
+    },
+  named: () =>
+    function inner() {
+      captured.n++;
+      throw new Error("x");
+    },
+  arrow: () => () => {
+    captured.n++;
+    throw new Error("x");
+  },
+  free: () =>
+    function free() {
+      throw new Error("x");
+    },
+  method: () =>
+    ({
+      method() {
+        captured.n++;
+        throw new Error("x");
+      },
+    }).method,
+  getter: () =>
+    Object.getOwnPropertyDescriptor(
+      {
+        get got() {
+          captured.n++;
+          throw new Error("x");
+        },
+      },
+      "got",
+    ).get,
+  computed: () =>
+    ({
+      ["com" + "puted"]() {
+        captured.n++;
+        throw new Error("x");
+      },
+    }).computed,
+  symbol: () => ({
+    [Symbol("sym")]: function () {
+      captured.n++;
+      throw new Error("x");
+    },
+  }),
+  bound: () =>
+    function target() {
+      captured.n++;
+      throw new Error("x");
+    }.bind(null),
+  asynchronous: () =>
+    async function waits() {
+      captured.n++;
+      throw new Error("x");
+    },
+  generator: () =>
+    function* yields() {
+      captured.n++;
+      throw new Error("x");
+    },
+  constructor: () => {
+    function Made() {
+      this.n = captured.n++;
+      throw new Error("x");
+    }
+    Made.prototype.m = 1;
+    return Made;
+  },
+  classPlain: () =>
+    class Plain {
+      constructor() {
+        throw new Error("x");
+      }
+    },
+  classWithStatic: () =>
+    class WithStatic {
+      static field = 1;
+      constructor() {
+        throw new Error("x");
+      }
+    },
+  classNamedByStatic: () =>
+    class {
+      static name = "own";
+    },
+  classNamedByMethod: () =>
+    class {
+      static name() {}
+    },
   anonymousClass: () => class {},
 };
 const states = {
@@ -36,7 +118,8 @@ const definitions = {
   restated: f => Object.defineProperty(f, "name", { value: f.name0 ?? "declared" }),
   empty: f => Object.defineProperty(f, "name", { value: "" }),
   built: f => Object.defineProperty(f, "name", { value: "to" + "ld".repeat(captured.n * 0 + 1) }),
-  allStated: f => Object.defineProperty(f, "name", { value: "told", writable: false, enumerable: false, configurable: true }),
+  allStated: f =>
+    Object.defineProperty(f, "name", { value: "told", writable: false, enumerable: false, configurable: true }),
   writable: f => Object.defineProperty(f, "name", { value: "told", writable: true }),
   listed: f => Object.defineProperty(f, "name", { value: "told", enumerable: true }),
   fixed: f => Object.defineProperty(f, "name", { value: "told", configurable: false }),
@@ -59,7 +142,13 @@ for (const [kind, create] of Object.entries(kinds)) {
         line.push(error.constructor.name);
       }
       const d = Object.getOwnPropertyDescriptor(f, "name");
-      line.push(d ? ("value" in d ? JSON.stringify(d.value) + (d.writable ? "W" : "w") : "getter") + (d.enumerable ? "E" : "e") + (d.configurable ? "C" : "c") : "none");
+      line.push(
+        d
+          ? ("value" in d ? JSON.stringify(d.value) + (d.writable ? "W" : "w") : "getter") +
+              (d.enumerable ? "E" : "e") +
+              (d.configurable ? "C" : "c")
+          : "none",
+      );
       line.push(Reflect.ownKeys(f).map(String).join(), String(f.name), Object.keys(f).join());
       try {
         Object.defineProperty(f, "name", { value: "second" });

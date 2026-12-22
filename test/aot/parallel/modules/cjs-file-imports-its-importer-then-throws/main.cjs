@@ -66,7 +66,10 @@ try {
 }
 for (const kind of ["handed", "exported"]) {
   try {
-    say(kind + ": required", Object.keys(kind === "handed" ? require("./handed/module.mjs") : require("./exported/module.mjs")).join());
+    say(
+      kind + ": required",
+      Object.keys(kind === "handed" ? require("./handed/module.mjs") : require("./exported/module.mjs")).join(),
+    );
   } catch (error) {
     say(kind + ": threw", text(error));
   }
@@ -88,8 +91,14 @@ try {
 } catch (error) {
   say("again: the file once more threw", text(error));
 }
-import("./again/file.cjs").then(names => say("again: the file imported", JSON.stringify(Object.keys(names)), names.default), error => say("again: the file rejected", text(error)));
-import("./again/late.mjs").then(() => say("again: late.mjs loaded"), error => say("again: late.mjs rejected", text(error)));
+import("./again/file.cjs").then(
+  names => say("again: the file imported", JSON.stringify(Object.keys(names)), names.default),
+  error => say("again: the file rejected", text(error)),
+);
+import("./again/late.mjs").then(
+  () => say("again: late.mjs loaded"),
+  error => say("again: late.mjs rejected", text(error)),
+);
 /* Output:
 bare: the file runs
 bare: threw the bare file throws

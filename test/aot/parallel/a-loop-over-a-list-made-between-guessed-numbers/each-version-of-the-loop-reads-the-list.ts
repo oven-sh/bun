@@ -3,23 +3,37 @@ const g: any = globalThis;
 g.load = (n: number, out: number[]) => out.push(n);
 g.seen = 0;
 g.done = () => g.seen++;
-interface Row { id: number }
-function small(v: number) { return v < 1; }
+interface Row {
+  id: number;
+}
+function small(v: number) {
+  return v < 1;
+}
 function upToItsLength(row: any) {
-  const h = (row.a - 1) / 4, w = row.a - row.b / 2 + 1, list: number[] = [];
+  const h = (row.a - 1) / 4,
+    w = row.a - row.b / 2 + 1,
+    list: number[] = [];
   g.load(g.saved ?? w, list, h);
   for (let j = 0; j < list.length; j++) if (small(list[j])) g.seen++;
   g.done(row);
 }
 function upToAField(row: any) {
-  const h = (row.a - 1) / 4, w = row.a - row.b / 2 + 1, list: number[] = [];
+  const h = (row.a - 1) / 4,
+    w = row.a - row.b / 2 + 1,
+    list: number[] = [];
   g.load(g.saved ?? w, list, h);
-  for (let j = 0; j < row.n; j++) { if (small(list[j])) g.seen++; g.last = list; }
+  for (let j = 0; j < row.n; j++) {
+    if (small(list[j])) g.seen++;
+    g.last = list;
+  }
   g.done(row);
 }
 function behindABranch(row: any) {
-  const h = (row.a - 1) / 4, w = row.a - row.b / 2 + 1, list: number[] = [0];
-  if (g.saved) g.load(1, list, h); else g.load(w, list, h);
+  const h = (row.a - 1) / 4,
+    w = row.a - row.b / 2 + 1,
+    list: number[] = [0];
+  if (g.saved) g.load(1, list, h);
+  else g.load(w, list, h);
   for (let j = 0; j < list.length; j++) if (small(list[j])) g.seen++;
   g.done(row);
 }

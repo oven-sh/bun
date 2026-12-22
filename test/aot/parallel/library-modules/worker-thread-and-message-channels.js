@@ -1,5 +1,14 @@
 // node:worker_threads: this file starts itself as a Worker, passes workerData, exchanges messages, moves an ArrayBuffer and a MessagePort, and sees the exit code. On one thread: MessageChannel, receiveMessageOnPort and BroadcastChannel.
-import { Worker, isMainThread, parentPort, workerData, threadId, MessageChannel, receiveMessageOnPort, BroadcastChannel } from "node:worker_threads";
+import {
+  Worker,
+  isMainThread,
+  parentPort,
+  workerData,
+  threadId,
+  MessageChannel,
+  receiveMessageOnPort,
+  BroadcastChannel,
+} from "node:worker_threads";
 
 if (isMainThread) {
   const worker = new Worker(new URL(import.meta.url), { workerData: { start: 10 } });
@@ -18,10 +27,15 @@ if (isMainThread) {
   const channel = new MessageChannel();
   channel.port1.postMessage({ queued: 1 });
   channel.port1.postMessage({ queued: 2 });
-  console.log(JSON.stringify(receiveMessageOnPort(channel.port2)), JSON.stringify(receiveMessageOnPort(channel.port2)), receiveMessageOnPort(channel.port2));
+  console.log(
+    JSON.stringify(receiveMessageOnPort(channel.port2)),
+    JSON.stringify(receiveMessageOnPort(channel.port2)),
+    receiveMessageOnPort(channel.port2),
+  );
   channel.port1.close();
 
-  const sender = new BroadcastChannel("news"), receiver = new BroadcastChannel("news");
+  const sender = new BroadcastChannel("news"),
+    receiver = new BroadcastChannel("news");
   const heard = new Promise(resolve => (receiver.onmessage = event => resolve(event.data)));
   sender.postMessage("broadcast");
   console.log(await heard);

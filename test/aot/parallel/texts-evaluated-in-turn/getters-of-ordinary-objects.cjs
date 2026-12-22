@@ -2,7 +2,22 @@
 // parameters, written in the text, compiled, native, bound and proxies, that throw, recurse, collect, and change the object, its prototype or themselves.
 const { edenGC, fullGC } = require("bun:jsc");
 const lines = [];
-globalThis.log = (...values) => void lines.push(values.map(value => (Object.is(value, -0) ? "-0" : typeof value === "bigint" ? `${value}n` : typeof value === "symbol" ? value.toString() : typeof value === "function" ? "function" : JSON.stringify(value) ?? String(value))).join(" "));
+globalThis.log = (...values) =>
+  void lines.push(
+    values
+      .map(value =>
+        Object.is(value, -0)
+          ? "-0"
+          : typeof value === "bigint"
+            ? `${value}n`
+            : typeof value === "symbol"
+              ? value.toString()
+              : typeof value === "function"
+                ? "function"
+                : (JSON.stringify(value) ?? String(value)),
+      )
+      .join(" "),
+  );
 globalThis.collect = () => void fullGC();
 globalThis.collectYoung = () => void edenGC();
 globalThis.compiled = function () {

@@ -1,8 +1,12 @@
 // a list of fractions, a hole in the middle: what is read is asked for its kind
 function run(list: number[], w: any) {
-  let t = 0, u = 1, n = 0;
+  let t = 0,
+    u = 1,
+    n = 0;
   let last: unknown = "none";
-  for (let i = 0; i < list.length; i++) { if (typeof list[i] === "undefined") n++; }
+  for (let i = 0; i < list.length; i++) {
+    if (typeof list[i] === "undefined") n++;
+  }
   return [t, u, n, String(last), String(w)].join(":");
 }
 const list: number[] = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5];

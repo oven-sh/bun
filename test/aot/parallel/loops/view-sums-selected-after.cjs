@@ -1,7 +1,8 @@
 // What a sum over views becomes is selected after the inner loop: below zero, above a limit, by the column, with NaN, infinities and -0 among the elements.
 // STATISTIC: ViewSumNests >= 3
 function layer(weights, biases, input, output) {
-  const inputs = input.length, outputs = output.length;
+  const inputs = input.length,
+    outputs = output.length;
   for (let o = 0; o < outputs; o++) {
     let sum = biases[o];
     for (let i = 0; i < inputs; i++) sum += weights[o * inputs + i] * input[i];
@@ -32,12 +33,14 @@ function next() {
 function fill(view, values) {
   for (let index = 0; index < view.length; index++) {
     const random = next();
-    view[index] = random % 9 ? (random % 2000 - 1000) / 64 : values[(random >> 8) % values.length];
+    view[index] = random % 9 ? ((random % 2000) - 1000) / 64 : values[(random >> 8) % values.length];
   }
   return view;
 }
 function show(y) {
-  let result = 7, nothing = 0, negative = 0;
+  let result = 7,
+    nothing = 0,
+    negative = 0;
   for (let index = 0; index < y.length; index++) {
     const value = y[index];
     if (value !== value) nothing++;
@@ -48,11 +51,22 @@ function show(y) {
 }
 for (const values of [[0.5], [-0, 0], [NaN, 2], [Infinity, -3], [1e308, -1e308]]) {
   const lines = [];
-  for (const [inputs, outputs] of [[16, 16], [9, 40], [8, 5], [33, 12], [7, 9]]) {
-    const weights = fill(new Float32Array(inputs * outputs), values), biases = fill(new Float32Array(outputs), values), input = fill(new Float32Array(inputs), values), output = new Float32Array(outputs);
+  for (const [inputs, outputs] of [
+    [16, 16],
+    [9, 40],
+    [8, 5],
+    [33, 12],
+    [7, 9],
+  ]) {
+    const weights = fill(new Float32Array(inputs * outputs), values),
+      biases = fill(new Float32Array(outputs), values),
+      input = fill(new Float32Array(inputs), values),
+      output = new Float32Array(outputs);
     layer(weights, biases, input, output);
     lines.push(show(output));
-    const x = fill(new Float64Array(inputs * 8), values), h = fill(new Float64Array(outputs), values), y = new Float64Array(inputs * 8);
+    const x = fill(new Float64Array(inputs * 8), values),
+      h = fill(new Float64Array(outputs), values),
+      y = new Float64Array(inputs * 8);
     edges(x, h, y);
     lines.push(show(y));
     limited(x, h, y, inputs * 8, outputs, -40, 60);

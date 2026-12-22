@@ -1,11 +1,19 @@
 function _typeof(o) {
   "@babel/helpers - typeof";
 
-  return _typeof = "function" == typeof Symbol && "symbol" == typeof Symbol.iterator ? function (o) {
-    return typeof o;
-  } : function (o) {
-    return o && "function" == typeof Symbol && o.constructor === Symbol && o !== Symbol.prototype ? "symbol" : typeof o;
-  }, _typeof(o);
+  return (
+    (_typeof =
+      "function" == typeof Symbol && "symbol" == typeof Symbol.iterator
+        ? function (o) {
+            return typeof o;
+          }
+        : function (o) {
+            return o && "function" == typeof Symbol && o.constructor === Symbol && o !== Symbol.prototype
+              ? "symbol"
+              : typeof o;
+          }),
+    _typeof(o)
+  );
 }
 function _toPrimitive(t, r) {
   if ("object" != _typeof(t) || !t) return t;
@@ -24,15 +32,32 @@ function _toPropertyKey(t) {
 function _defineProperties(e, r) {
   for (var t = 0; t < r.length; t++) {
     var o = r[t];
-    o.enumerable = o.enumerable || !1, o.configurable = !0, "value" in o && (o.writable = !0), Object.defineProperty(e, _toPropertyKey(o.key), o);
+    ((o.enumerable = o.enumerable || !1),
+      (o.configurable = !0),
+      "value" in o && (o.writable = !0),
+      Object.defineProperty(e, _toPropertyKey(o.key), o));
   }
 }
 function _createClass(e, r, t) {
-  return r && _defineProperties(e.prototype, r), t && _defineProperties(e, t), Object.defineProperty(e, "prototype", {
-    writable: !1
-  }), e;
+  return (
+    r && _defineProperties(e.prototype, r),
+    t && _defineProperties(e, t),
+    Object.defineProperty(e, "prototype", {
+      writable: !1,
+    }),
+    e
+  );
 }
-export function held() { return _typeof; }
+export function held() {
+  return _typeof;
+}
 export function make() {
-  return _createClass(function Shelf() {}, [{ key: "count", value: function count() { return 3; } }]);
+  return _createClass(function Shelf() {}, [
+    {
+      key: "count",
+      value: function count() {
+        return 3;
+      },
+    },
+  ]);
 }

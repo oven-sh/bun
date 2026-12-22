@@ -2,9 +2,12 @@ import * as heirs from "./heirs.js";
 import { Queue } from "./queue.js";
 import { attempt } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 let sum = 0;
 for (let i = 0; i < 2000; i++) {
@@ -18,7 +21,9 @@ for (const name of Object.keys(heirs)) {
   for (const method of methods) {
     heirs.log.length = 0;
     attempt(name + "." + method, () => new heirs[name]()[method](5));
-    attempt(name + " through the method of the base: " + method, () => Queue.prototype[method].call(new heirs[name](), 5));
+    attempt(name + " through the method of the base: " + method, () =>
+      Queue.prototype[method].call(new heirs[name](), 5),
+    );
     if (heirs.log.length) console.log(name + "." + method + " ran", heirs.log.join(", "));
   }
 }

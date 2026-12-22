@@ -10,7 +10,8 @@ const size = Number(process.env.SIZE ?? 2),
 const out = [];
 for (let copy = 0; copy < copies; copy++) {
   out.push(`type M${copy}_0 = Map<string, ${copy}>;`);
-  for (let level = 1; level <= size; level++) out.push(`type M${copy}_${level} = Map<M${copy}_${level - 1}, M${copy}_${level - 1}>;`);
+  for (let level = 1; level <= size; level++)
+    out.push(`type M${copy}_${level} = Map<M${copy}_${level - 1}, M${copy}_${level - 1}>;`);
   out.push(`function make${copy}(): M${copy}_${size} { return new Map(); }`);
   out.push(`function Box${copy}(this: any) { this.held = make${copy}(); }`);
   out.push(`Box${copy}.prototype.size = function () { return this.held.size; };`);

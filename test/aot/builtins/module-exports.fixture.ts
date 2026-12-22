@@ -2,7 +2,11 @@
 // and a getter on the object of the module may answer something else later: `tmpdir` of node:os puts another function in its own place at its first call.
 // So the question is asked where nothing has used the modules yet.
 import { readFileSync } from "node:fs";
-import { parseModuleExports, type ListedExport, type ListedModule } from "../../../src/codegen/builtins/collect-modules";
+import {
+  parseModuleExports,
+  type ListedExport,
+  type ListedModule,
+} from "../../../src/codegen/builtins/collect-modules";
 
 // Compiled code reads an import of a module of Bun from where the file says the value is, so this asks the loader of the Bun under test.
 function findHolder(name: string, namespace: Record<string, unknown>, moduleObject: unknown): ListedExport["holder"] {

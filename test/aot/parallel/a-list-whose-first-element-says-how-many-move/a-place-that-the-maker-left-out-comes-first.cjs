@@ -14,7 +14,8 @@ function settle(line, most) {
 }
 function show(line) {
   let text = String(line.length) + ":";
-  for (let place = 0; place < line.length; place++) text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
+  for (let place = 0; place < line.length; place++)
+    text += " " + (place in line ? (Object.is(line[place], -0) ? "-0" : String(line[place])) : "hole");
   return text;
 }
 function usual(count, step) {
@@ -28,7 +29,13 @@ function gapped(count, gap) {
   for (let place = 0; place < count; place++) if (place !== gap) line[place] = count - 1 - place;
   return line;
 }
-for (const [count, gap] of [[5, 1], [6, 3], [6, 5], [8, 2], [8, 7]]) {
+for (const [count, gap] of [
+  [5, 1],
+  [6, 3],
+  [6, 5],
+  [8, 2],
+  [8, 7],
+]) {
   const line = gapped(count, gap);
   console.log(count, gap, settle(line, 12), show(line), line[undefined]);
 }

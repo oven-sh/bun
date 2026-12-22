@@ -2,9 +2,13 @@ function run(list, reps) {
   let sum = 0;
   let scale = 1;
   for (let r = 0; r < reps; r++) {
-    list.forEach(v => { sum += v * scale; });
+    list.forEach(v => {
+      sum += v * scale;
+    });
     scale = scale + 1;
-    list.forEach(v => { sum -= scale; });
+    list.forEach(v => {
+      sum -= scale;
+    });
   }
   return sum + " " + scale;
 }

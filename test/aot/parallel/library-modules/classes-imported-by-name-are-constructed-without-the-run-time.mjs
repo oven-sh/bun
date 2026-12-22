@@ -12,7 +12,8 @@ function emitters(turns) {
 }
 function streams(turns) {
   let total = 0;
-  for (let i = 0; i < turns; i++) total += new Readable({ read() {} }).readableLength + new Transform().writableLength + 1;
+  for (let i = 0; i < turns; i++)
+    total += new Readable({ read() {} }).readableLength + new Transform().writableLength + 1;
   return total;
 }
 console.log(emitters(5000), streams(5000));

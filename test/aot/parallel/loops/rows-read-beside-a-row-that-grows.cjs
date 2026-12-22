@@ -29,8 +29,15 @@ rows[3] = rows[0];
 console.log(text(grow(rows, 5)));
 rows[3] = rows[1] = rows[0] = [2, 3, 4];
 console.log(text(grow(rows, 4)));
-console.log(text(blend([], [1, , 3], [4, 5], 3)), text(blend([], ["2", "3", "4"], [1, 1, 1], 2)), text(blend([], [1], [2], 2)));
-console.log(text(blend(new Float32Array(3), new Int8Array([1, 2, 3]), [0.5, 1], 4)), text(blend([9, 9, 9, 9], [1, 2, 3], [4, 5, 6], 2)));
+console.log(
+  text(blend([], [1, , 3], [4, 5], 3)),
+  text(blend([], ["2", "3", "4"], [1, 1, 1], 2)),
+  text(blend([], [1], [2], 2)),
+);
+console.log(
+  text(blend(new Float32Array(3), new Int8Array([1, 2, 3]), [0.5, 1], 4)),
+  text(blend([9, 9, 9, 9], [1, 2, 3], [4, 5, 6], 2)),
+);
 const view = new Float64Array([1, 2, 3, 4]);
 console.log(text(blend(view.subarray(1), view, view, 3)), text(view));
 for (const row of [Object.freeze([1]), undefined]) {

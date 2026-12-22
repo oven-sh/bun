@@ -8,7 +8,10 @@ function scatter(a, y, z) {
     z[i] = s;
   }
 }
-const buffer = new ArrayBuffer(400), a = new Float64Array(buffer), y = new Float64Array(buffer), z = new Float64Array(16);
+const buffer = new ArrayBuffer(400),
+  a = new Float64Array(buffer),
+  y = new Float64Array(buffer),
+  z = new Float64Array(16);
 for (let i = 0; i < 50; i++) a[i] = i + 1;
 scatter(a, y, z);
 console.log(Array.from(y).join(" "));

@@ -15,5 +15,17 @@ class Held {
   "node:stream/web" = 3;
   static "node:readline/promises" = 4;
 }
-const made = { ["node:" + "v8"]: 5, "node:http2"() {}, get "node:dns/promises"() { return 6; }, worker_threads: 7, string_decoder: 8 };
-console.log([...Object.keys(stored), ...Object.keys(new Held()), ...Object.keys(Held), ...Object.getOwnPropertyNames(made)].map(ask).join("\n"));
+const made = {
+  ["node:" + "v8"]: 5,
+  "node:http2"() {},
+  get "node:dns/promises"() {
+    return 6;
+  },
+  worker_threads: 7,
+  string_decoder: 8,
+};
+console.log(
+  [...Object.keys(stored), ...Object.keys(new Held()), ...Object.keys(Held), ...Object.getOwnPropertyNames(made)]
+    .map(ask)
+    .join("\n"),
+);

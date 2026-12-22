@@ -14,7 +14,11 @@ const stream = new ReadableStream({
   },
 });
 console.log(`${(await stream.bytes()).length}`);
-const failing = new ReadableStream({ start(controller) { controller.error(new Error("made up")); } });
+const failing = new ReadableStream({
+  start(controller) {
+    controller.error(new Error("made up"));
+  },
+});
 try {
   await failing.text();
 } catch (error) {

@@ -1,6 +1,20 @@
-class Order { constructor(v) { this.total = v; this.run = () => "ran"; this.note = 1; } }
-class Refund { constructor(v) { this.amount = v; } }
-class Coupon { constructor(v) { this.code = v; } }
+class Order {
+  constructor(v) {
+    this.total = v;
+    this.run = () => "ran";
+    this.note = 1;
+  }
+}
+class Refund {
+  constructor(v) {
+    this.amount = v;
+  }
+}
+class Coupon {
+  constructor(v) {
+    this.code = v;
+  }
+}
 function show(item) {
   let out = "" + typeof item.run;
   if (typeof item !== "number" && item instanceof Order) out += "/" + item.run();

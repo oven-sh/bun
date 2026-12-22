@@ -1,7 +1,8 @@
 // Sums over flat arrays that start from elements of arrays, of the stored one too, and stores that add elements. Holes and NaN among them.
 // STATISTIC: ViewSumNests >= 2
 function layer(weights, biases, input, output) {
-  const inputs = input.length, outputs = output.length;
+  const inputs = input.length,
+    outputs = output.length;
   for (let o = 0; o < outputs; o++) {
     let sum = biases[o];
     for (let i = 0; i < inputs; i++) sum += weights[o * inputs + i] * input[i];
@@ -43,11 +44,12 @@ function next() {
 }
 function make(length) {
   const result = [];
-  for (let index = 0; index < length; index++) result.push((next() % 2000 - 1000) / 64 + 0.125);
+  for (let index = 0; index < length; index++) result.push(((next() % 2000) - 1000) / 64 + 0.125);
   return result;
 }
 function show(array) {
-  let result = array.length + ":", hash = 7;
+  let result = array.length + ":",
+    hash = 7;
   for (let index = 0; index < array.length; index++) {
     const value = array[index];
     if (!(index in array)) result += index + "_";
@@ -58,7 +60,11 @@ function show(array) {
 }
 const lines = [];
 function run(n, change) {
-  const a = make(n * n), x = make(n), b = make(n), y = make(n), output = make(n);
+  const a = make(n * n),
+    x = make(n),
+    b = make(n),
+    y = make(n),
+    output = make(n);
   change(a, x, b, y);
   layer(a, b, x, output);
   lines.push(show(output));
@@ -76,10 +82,28 @@ function run(n, change) {
   lines.push(show(y));
 }
 for (const n of [8, 9, 12, 21, 33]) run(n, () => {});
-run(12, (a, x, b, y) => { b[5] = NaN; y[7] = NaN; });
-run(12, (a, x, b, y) => { delete b[3]; delete y[9]; });
-run(12, (a, x, b, y) => { b.length = 7; y.length = 10; });
-run(12, (a, x, b, y) => { b[2] = -0; y[2] = -0; x[1] = Infinity; });
-run(12, (a, x, b, y) => { for (let i = 0; i < 12; i++) b[i] = i; });
-run(12, (a, x, b, y) => { b[4] = "3"; y[4] = undefined; });
+run(12, (a, x, b, y) => {
+  b[5] = NaN;
+  y[7] = NaN;
+});
+run(12, (a, x, b, y) => {
+  delete b[3];
+  delete y[9];
+});
+run(12, (a, x, b, y) => {
+  b.length = 7;
+  y.length = 10;
+});
+run(12, (a, x, b, y) => {
+  b[2] = -0;
+  y[2] = -0;
+  x[1] = Infinity;
+});
+run(12, (a, x, b, y) => {
+  for (let i = 0; i < 12; i++) b[i] = i;
+});
+run(12, (a, x, b, y) => {
+  b[4] = "3";
+  y[4] = undefined;
+});
 console.log(lines.join("\n"));

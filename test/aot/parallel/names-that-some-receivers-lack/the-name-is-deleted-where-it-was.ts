@@ -1,8 +1,8 @@
 interface Tool {
-    name: string;
-    weight: number;
-    nicknames?: string[];
-    hidden?: boolean;
+  name: string;
+  weight: number;
+  nicknames?: string[];
+  hidden?: boolean;
 }
 
 const hammer = { name: "hammer", weight: 3, nicknames: ["mallet"] };
@@ -13,15 +13,22 @@ const plane = { weight: 4, hidden: false, nicknames: [] as string[], name: "plan
 const tools: Tool[] = [hammer, saw, drill, rasp, plane];
 
 function describe(tool: Tool): string {
-    const nicknames = tool.nicknames;
-    return tool.name + ":" + tool.weight + ":" + (nicknames === undefined ? "none" : nicknames.join("+")) + ":" + String(tool.hidden);
+  const nicknames = tool.nicknames;
+  return (
+    tool.name +
+    ":" +
+    tool.weight +
+    ":" +
+    (nicknames === undefined ? "none" : nicknames.join("+")) +
+    ":" +
+    String(tool.hidden)
+  );
 }
 
 function describeAll(): string {
-    let text = "";
-    for (let index = 0; index < tools.length; index++)
-        text += describe(tools[index]) + " ";
-    return text;
+  let text = "";
+  for (let index = 0; index < tools.length; index++) text += describe(tools[index]) + " ";
+  return text;
 }
 
 console.log(describeAll());
@@ -30,4 +37,10 @@ delete (drill as Tool).hidden;
 console.log(describeAll());
 (hammer as Tool).nicknames = ["back again"];
 console.log(describeAll());
-console.log("nicknames" in hammer, "nicknames" in saw, "hidden" in drill, Object.keys(hammer).join(), Object.keys(drill).join());
+console.log(
+  "nicknames" in hammer,
+  "nicknames" in saw,
+  "hidden" in drill,
+  Object.keys(hammer).join(),
+  Object.keys(drill).join(),
+);

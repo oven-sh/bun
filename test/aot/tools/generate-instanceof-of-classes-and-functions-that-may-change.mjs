@@ -4,7 +4,10 @@ const folder = process.argv[2];
 rmSync(folder, { recursive: true, force: true });
 mkdirSync(folder, { recursive: true });
 let count = 0;
-function write(name, text) { writeFileSync(`${folder}/${name}.mjs`, text); count++; }
+function write(name, text) {
+  writeFileSync(`${folder}/${name}.mjs`, text);
+  count++;
+}
 
 const kinds = {
   "a-class": `class Shelf { constructor(n) { this.n = n; } }\nclass Crate { constructor(n) { this.n = n; } }`,
@@ -51,7 +54,9 @@ for (const [kind, classes] of Object.entries(kinds))
       for (const [place, counts] of Object.entries(places))
         for (const [time, order] of Object.entries(times)) {
           if (deed === "nothing" && time !== "between-the-tests") continue;
-          write(`${kind}--${sight}--${deed}--${place}--${time}`, `const marks = []; function mark(text) { marks.push(text); }
+          write(
+            `${kind}--${sight}--${deed}--${place}--${time}`,
+            `const marks = []; function mark(text) { marks.push(text); }
 ${classes}
 ${hands}
 function pick(what) { return [what][marks.length & 0]; }
@@ -59,7 +64,8 @@ ${counts}
 const things = [7, new Shelf(1), new Crate(2), Object.create(Shelf.prototype), { n: 3 }, null, undefined, "text", Shelf, Object.create(null), new Proxy(new Shelf(4), {}), function () {}${hasRack(kind) ? ", new Rack(5)" : ""}];
 function tell(when) { let told; try { told = count(things); } catch (error) { told = "threw " + error.constructor.name; } console.log(when, told, marks.splice(0).join(" . ")); }
 ${order(does)}
-`);
+`,
+          );
         }
 
 const others = {

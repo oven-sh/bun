@@ -82,7 +82,18 @@ for (const name of ["resume", "readable", "pause"]) {
     ]) {
       uncaught = [];
       const row = await run(name, deed, armsAt, hasBody);
-      console.log(name, ".", label, ".", armsAt, hasBody ? "with a body" : "without a body", ":", row, "| uncaught", [...new Set(uncaught)].join());
+      console.log(
+        name,
+        ".",
+        label,
+        ".",
+        armsAt,
+        hasBody ? "with a body" : "without a body",
+        ":",
+        row,
+        "| uncaught",
+        [...new Set(uncaught)].join(),
+      );
     }
   }
 }

@@ -4,7 +4,7 @@ function grid(height, width, step) {
   const rows = [];
   for (let y = 0; y < height; y++) {
     const row = [];
-    for (let x = 0; x < width; x++) row.push((x * 7 + y * 5) % 11 + step);
+    for (let x = 0; x < width; x++) row.push(((x * 7 + y * 5) % 11) + step);
     rows.push(row);
   }
   return rows;
@@ -69,6 +69,10 @@ function sum(rows, height, width) {
 const numbers = grid(6, 12, 0.5);
 const said = [];
 for (let round = 0; round < rounds; round++) {
-  try { said.push(String(sum(numbers, 6, 12))); } catch (error) { said.push(error.constructor.name); }
+  try {
+    said.push(String(sum(numbers, 6, 12)));
+  } catch (error) {
+    said.push(error.constructor.name);
+  }
 }
 console.log(said.join(" "));

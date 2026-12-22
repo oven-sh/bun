@@ -2,9 +2,13 @@
 // Under: --aot-harden=proof-checks,bounds-checks: the build stopped with UseNotDominated in every mode
 // The same loop with every parameter typed `any`. The build stopped here too.
 function count(list: any, from: any, to: any) {
-  let zeros = 0, i = from;
+  let zeros = 0,
+    i = from;
   while (i < to) {
-    switch (list[i]) { case 0: zeros++; }
+    switch (list[i]) {
+      case 0:
+        zeros++;
+    }
     i += 1;
   }
   return zeros + "/" + i;

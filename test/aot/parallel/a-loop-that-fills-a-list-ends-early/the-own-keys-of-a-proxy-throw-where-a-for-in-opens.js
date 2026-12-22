@@ -11,7 +11,15 @@ function fill(names, count) {
   return list.length + last;
 }
 let asked = 0;
-const other = new Proxy({}, { ownKeys() { if (++asked === 3) throw new Error("left"); return []; } });
+const other = new Proxy(
+  {},
+  {
+    ownKeys() {
+      if (++asked === 3) throw new Error("left");
+      return [];
+    },
+  },
+);
 try {
   console.log(fill(other, turns));
 } catch (error) {

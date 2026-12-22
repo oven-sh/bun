@@ -1,5 +1,5 @@
 const listed: string[] = JSON.parse('["#abc","b#d","","x#y"]');
-const scores: number[] = JSON.parse('[0.5,1.5,2.5,3.5,4.5]');
+const scores: number[] = JSON.parse("[0.5,1.5,2.5,3.5,4.5]");
 function* each(): Generator<string> {
   for (const word of listed) yield word;
 }

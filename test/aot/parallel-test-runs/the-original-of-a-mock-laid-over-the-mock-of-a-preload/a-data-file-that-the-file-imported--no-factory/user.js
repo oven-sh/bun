@@ -1,1 +1,2 @@
-import data from "./data.json"; export const viaUser = () => data.who;
+import data from "./data.json";
+export const viaUser = () => data.who;

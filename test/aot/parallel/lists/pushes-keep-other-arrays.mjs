@@ -89,7 +89,27 @@ for (const a of [
   ],
   [[1], [, 2]],
 ])
-  said.push(JSON.stringify(multiply(a, [[5, 6], [7, 8]])), JSON.stringify(multiply(a, a)));
-for (const a of [[1, 2, 3], [0.5, 2], ["x", null, {}], [, 1]])
-  said.push(itself(a), otherNames(a.slice(), true), otherNames(a.slice(), false), stored(a.slice()), seen(a), shifts(a));
+  said.push(
+    JSON.stringify(
+      multiply(a, [
+        [5, 6],
+        [7, 8],
+      ]),
+    ),
+    JSON.stringify(multiply(a, a)),
+  );
+for (const a of [
+  [1, 2, 3],
+  [0.5, 2],
+  ["x", null, {}],
+  [, 1],
+])
+  said.push(
+    itself(a),
+    otherNames(a.slice(), true),
+    otherNames(a.slice(), false),
+    stored(a.slice()),
+    seen(a),
+    shifts(a),
+  );
 console.log(said.join("\n"));

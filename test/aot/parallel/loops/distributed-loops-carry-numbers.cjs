@@ -18,7 +18,8 @@ function oneComesRound(end) {
   }
 }
 function twoComeRound(last) {
-  let previous = 3, earlier = 9;
+  let previous = 3,
+    earlier = 9;
   for (let i = 0; i < 500; i += 20) {
     const next = (i * 5) & 31;
     numbers[i] = previous * 0.5;

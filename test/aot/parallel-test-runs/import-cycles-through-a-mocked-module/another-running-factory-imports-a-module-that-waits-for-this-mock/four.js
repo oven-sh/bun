@@ -1,1 +1,2 @@
-import { c } from "./five.cjs"; export const four = c;
+import { c } from "./five.cjs";
+export const four = c;

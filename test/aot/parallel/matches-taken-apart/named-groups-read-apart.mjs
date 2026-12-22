@@ -2,16 +2,34 @@
 // STATISTIC: MatchGroupObjectsElided >= 5
 const unseen = x => [x][JSON.parse("0")];
 const log = [];
-const say = (...parts) => log.push(parts.map(p => (typeof p === "string" ? JSON.stringify(p) : Object.is(p, -0) ? "-0" : p && typeof p === "object" ? JSON.stringify(p) : String(p))).join(" "));
+const say = (...parts) =>
+  log.push(
+    parts
+      .map(p =>
+        typeof p === "string"
+          ? JSON.stringify(p)
+          : Object.is(p, -0)
+            ? "-0"
+            : p && typeof p === "object"
+              ? JSON.stringify(p)
+              : String(p),
+      )
+      .join(" "),
+  );
 const lexer = (() => {
-  var Token = /(?<word>[a-z]\w*)|(?<number>\d+(?<fraction>\.\d*)?)|(?<space>\s+)|(?<mark>[^\w\s])/y, Pair = /(?<key>\w+)=(?<value>\w+)?/g;
+  var Token = /(?<word>[a-z]\w*)|(?<number>\d+(?<fraction>\.\d*)?)|(?<space>\s+)|(?<mark>[^\w\s])/y,
+    Pair = /(?<key>\w+)=(?<value>\w+)?/g;
   return function (text, turns) {
     const input = String(text);
-    let last = 0, n = 0;
+    let last = 0,
+      n = 0;
     while (last < input.length) {
       Token.lastIndex = last;
       const m = Token.exec(input);
-      if (m === null) { last++; continue; }
+      if (m === null) {
+        last++;
+        continue;
+      }
       last = Token.lastIndex;
       const g = m.groups;
       if (g.word !== undefined) say("word", g.word, g.number, m[0] === g.word);
@@ -22,12 +40,26 @@ const lexer = (() => {
     }
     let m;
     Pair.lastIndex = 0;
-    while ((m = Pair.exec(input))) { const { key, value } = m.groups; say("pair", key, value, Pair.lastIndex); }
+    while ((m = Pair.exec(input))) {
+      const { key, value } = m.groups;
+      say("pair", key, value, Pair.lastIndex);
+    }
     return n;
   };
 })();
-const once = text => { const m = /(?<year>\d{4})-(?<month>\d\d)(?:-(?<day>\d\d))?/.exec(text); if (!m) return "none"; return m.groups.year + "/" + m.groups.month + "/" + m.groups.day; };
-const asked = text => { let out = ""; for (let i = 0; i < 3; i++) { const day = text.match(/^(?<a>.)(?<b>..)?/)?.groups?.b; out += day; } return out; };
+const once = text => {
+  const m = /(?<year>\d{4})-(?<month>\d\d)(?:-(?<day>\d\d))?/.exec(text);
+  if (!m) return "none";
+  return m.groups.year + "/" + m.groups.month + "/" + m.groups.day;
+};
+const asked = text => {
+  let out = "";
+  for (let i = 0; i < 3; i++) {
+    const day = text.match(/^(?<a>.)(?<b>..)?/)?.groups?.b;
+    out += day;
+  }
+  return out;
+};
 const others = text => {
   const out = [];
   for (let i = 0; i < 2; i++) {
@@ -35,16 +67,28 @@ const others = text => {
     if (!m) continue;
     const g = m.groups;
     switch (i) {
-      case 0: out.push(Object.keys(g).join(), Object.getPrototypeOf(g), "a" in g, g.hasOwnProperty); break;
-      case 1: g.a = "written"; out.push(g.a, m.groups.a, m.groups === g); break;
+      case 0:
+        out.push(Object.keys(g).join(), Object.getPrototypeOf(g), "a" in g, g.hasOwnProperty);
+        break;
+      case 1:
+        g.a = "written";
+        out.push(g.a, m.groups.a, m.groups === g);
+        break;
     }
   }
   const two = /(?<x>a)|(?<x>b)/.exec(text);
   if (two) out.push(two.groups.x, two[1], two[2]);
   const none = /(a)|./.exec(text);
-  try { if (none) out.push(none.groups, none.groups.x); } catch (error) { out.push(error.name); }
+  try {
+    if (none) out.push(none.groups, none.groups.x);
+  } catch (error) {
+    out.push(error.name);
+  }
   const kept = [];
-  for (const piece of text.split("")) { const m = /(?<c>\w)/.exec(piece); if (m) kept.push(m.groups); }
+  for (const piece of text.split("")) {
+    const m = /(?<c>\w)/.exec(piece);
+    if (m) kept.push(m.groups);
+  }
   out.push(kept.map(k => k.c).join(""), kept.length);
   const proto = /(?<__proto__>\w)(?<index>\w)?/.exec(text);
   if (proto) out.push(proto.groups.__proto__, proto.groups.index, proto.index);

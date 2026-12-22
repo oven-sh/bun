@@ -2,7 +2,12 @@
 // Flags: --aot-allow-code-from-disk
 const kit = require("./kit");
 const load = name => require(Buffer.from(__dirname + "/" + name).toString());
-globalThis.names = ["./kit", require.resolve("./kit"), __dirname + "/kit/index.js", __filename.replace("main.cjs", "kit/parts/part.js")];
+globalThis.names = [
+  "./kit",
+  require.resolve("./kit"),
+  __dirname + "/kit/index.js",
+  __filename.replace("main.cjs", "kit/parts/part.js"),
+];
 console.log(load("config.cjs"), kit.name, kit.count);
 let code;
 try {

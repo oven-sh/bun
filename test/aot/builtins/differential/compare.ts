@@ -51,7 +51,10 @@ const maxHeldDepth = 4;
 const maxHeldObjects = 200;
 const toPrimitiveKeys = ["@@toPrimitive", "valueOf", "toString"];
 const iterationKeys = ["@@iterator", "@@asyncIterator", "next", "return", "throw", "done", "value"];
-const membersMaking = { Iterator: [Symbol.iterator, Symbol.asyncIterator], IteratorResult: ["next", "return", "throw"] };
+const membersMaking = {
+  Iterator: [Symbol.iterator, Symbol.asyncIterator],
+  IteratorResult: ["next", "return", "throw"],
+};
 const readingActions: readonly PropertyActionKind[] = ["ReadsByKey", "ReadsGetter", "ReadsSetter"];
 // Native code throws these too, and in the table they do not stand below Error. No feature and no function of the library hangs on them, so nothing is lost where the compiler does not count them.
 const classesThrownBesideErrors = ["DOMException", "BuildMessage", "ResolveMessage"];
@@ -95,7 +98,8 @@ const usesAnObjectMayRefuse: readonly OperandUse[] = [
 ];
 
 const isOutOfMemoryError = (error: unknown): boolean =>
-  error instanceof RangeError && (error.message === "Out of memory" || error.message === "Maximum call stack size exceeded.");
+  error instanceof RangeError &&
+  (error.message === "Out of memory" || error.message === "Maximum call stack size exceeded.");
 
 function acceptsOnlyObjects(type: DumpedType): boolean {
   const present = type.primitives.filter(primitive => !["NotPassed", "Undefined", "Null"].includes(primitive));
@@ -130,7 +134,12 @@ class Comparison {
     if (slot === "PromiseReason" && throws && !origin && types.isNativeError(value)) return true;
     const isSlot = (place: DumpedPlace) => place.place === "ResultSlot" && place.slot === slot;
     if (transfers.some(({ from, to }) => isSlot(to) && this.placeAdmits(from, value))) return true;
-    if (callbacks.some(({ callee, resultTo }) => isSlot(resultTo) && includesSame(resultsOfCalls(this.run, callee), value))) return true;
+    if (
+      callbacks.some(
+        ({ callee, resultTo }) => isSlot(resultTo) && includesSame(resultsOfCalls(this.run, callee), value),
+      )
+    )
+      return true;
     return propertyActions.some(({ action, object, value: target }) => {
       if (!readingActions.includes(action) || !isSlot(target)) return false;
       return !isObject(value) || isContentOf(origin, object);
@@ -163,11 +172,14 @@ class Comparison {
   }
 
   actionsOn(operand: OperandName, kinds: readonly PropertyActionKind[]): DumpedPropertyAction[] {
-    return this.overload.propertyActions.filter(action => kinds.includes(action.action) && covers(action.object, operand));
+    return this.overload.propertyActions.filter(
+      action => kinds.includes(action.action) && covers(action.object, operand),
+    );
   }
 
   actionCoversKey(action: DumpedPropertyAction, key: PropertyKey): boolean {
-    if (action.action === "AssignsFrom" || action.action === "DefinesFrom" || action.action === "TakesDescriptorMap") return true;
+    if (action.action === "AssignsFrom" || action.action === "DefinesFrom" || action.action === "TakesDescriptorMap")
+      return true;
     return keyCovers(action.key, key, operand => operandValuesOf(this.run, operand));
   }
 
@@ -181,13 +193,20 @@ class Comparison {
     const places: DumpedPlace[] = [
       ...transfers.map(({ from }) => from),
       ...handlerCalls.flatMap(({ callee, thisValue, arguments: passed }) => [callee, thisValue, ...passed]),
-      ...callbacks.flatMap(({ newTarget, thisValue, arguments: passed, spreadArguments }) => [newTarget, thisValue, spreadArguments, ...passed]),
+      ...callbacks.flatMap(({ newTarget, thisValue, arguments: passed, spreadArguments }) => [
+        newTarget,
+        thisValue,
+        spreadArguments,
+        ...passed,
+      ]),
     ];
     return places.flatMap(place => (place.place === "Member" && covers(place.operand, operand) ? [place.path] : []));
   }
 
   isOnMemberPath(operand: OperandName, key: PropertyKey, depth: number): boolean {
-    return this.memberPathsOf(operand).some(path => depth < path.length && (path[depth] === null || path[depth] === spellingOf(key)));
+    return this.memberPathsOf(operand).some(
+      path => depth < path.length && (path[depth] === null || path[depth] === spellingOf(key)),
+    );
   }
 
   isNamed(parameter: DumpedParameter, key: PropertyKey): boolean {
@@ -198,15 +217,30 @@ class Comparison {
     return protocols.includes("CallsNamed") && (calledMembers.length === 0 || calledMembers.includes(spelling));
   }
 
-  readsKey(parameter: DumpedParameter, operand: OperandName, key: PropertyKey, isOwnKey: boolean, isKeyOnChain: boolean, depth: number): boolean {
+  readsKey(
+    parameter: DumpedParameter,
+    operand: OperandName,
+    key: PropertyKey,
+    isOwnKey: boolean,
+    isKeyOnChain: boolean,
+    depth: number,
+  ): boolean {
     if (this.isNamed(parameter, key) || this.isOnMemberPath(operand, key, depth)) return true;
     const { protocols } = parameter;
     // A key that native code spells by itself is named by the entry: flow reaches the own values, the links of the chain and the named members.
-    if (protocols.includes("OwnValues") && (isOwnKey || isIndexKey(key) || (isKeyOnChain && protocols.includes("PrototypeChain")))) return true;
+    if (
+      protocols.includes("OwnValues") &&
+      (isOwnKey || isIndexKey(key) || (isKeyOnChain && protocols.includes("PrototypeChain")))
+    )
+      return true;
     // The iterator of the engine's arrays reads these from what it iterates.
     if (protocols.includes("Iterate") && (isIndexKey(key) || key === "length")) return true;
     if (depth > 0 && !this.hasAnyUse(parameter, "AppliesTransitively")) return false;
-    return this.hasActionFor(operand, depth === 0 ? [...readingActions, ...definingActions, "DeletesByKey"] : readingActions, key);
+    return this.hasActionFor(
+      operand,
+      depth === 0 ? [...readingActions, ...definingActions, "DeletesByKey"] : readingActions,
+      key,
+    );
   }
 
   // b.retainedByNativeCode: native code reads, calls, keeps and passes on such an operand, and does not change it. Flow takes what goes into
@@ -220,7 +254,8 @@ class Comparison {
   goesIntoNativeMemory(parameter: DumpedParameter): boolean {
     const operand = JSON.stringify(parameter.operand);
     return this.overload.transfers.some(
-      ({ from, to }) => to.place === "NativeMemory" && from.place === "Operand" && JSON.stringify(from.operand) === operand,
+      ({ from, to }) =>
+        to.place === "NativeMemory" && from.place === "Operand" && JSON.stringify(from.operand) === operand,
     );
   }
 
@@ -233,7 +268,10 @@ class Comparison {
       if (otherParameter === null || otherParameter === parameter) return false;
       if (this.mayRunMethodsOfEngine(otherParameter, other)) return true;
       // What it holds may be a primitive, whose methods are the engine's.
-      return this.hasAnyProtocol(otherParameter, "CallsNamed") && this.hasAnyUse(otherParameter, "AppliesToContents", "AppliesTransitively");
+      return (
+        this.hasAnyProtocol(otherParameter, "CallsNamed") &&
+        this.hasAnyUse(otherParameter, "AppliesToContents", "AppliesTransitively")
+      );
     });
   }
 
@@ -248,7 +286,10 @@ class Comparison {
   readsPrototype(operand: OperandName): boolean {
     const isPrototypeOf = (place: DumpedPlace) => place.place === "Prototype" && covers(place.operand, operand);
     const { transfers, result } = this.overload;
-    return transfers.some(({ from }) => isPrototypeOf(from)) || (result.prototypeSource !== null && covers(result.prototypeSource, operand));
+    return (
+      transfers.some(({ from }) => isPrototypeOf(from)) ||
+      (result.prototypeSource !== null && covers(result.prototypeSource, operand))
+    );
   }
 
   coversTrap(parameter: DumpedParameter, event: LogEvent, depth: number): boolean {
@@ -258,9 +299,15 @@ class Comparison {
       case "get":
         return this.readsKey(parameter, operand, key!, isOwnKey, isKeyOnChain, depth);
       case "has":
-        return this.hasAnyProtocol(parameter, "PrototypeChain") || this.readsKey(parameter, operand, key!, isOwnKey, isKeyOnChain, depth);
+        return (
+          this.hasAnyProtocol(parameter, "PrototypeChain") ||
+          this.readsKey(parameter, operand, key!, isOwnKey, isKeyOnChain, depth)
+        );
       case "getOwnPropertyDescriptor":
-        return this.hasAnyProtocol(parameter, "OwnKeys", "OwnValues") || this.readsKey(parameter, operand, key!, isOwnKey, isKeyOnChain, depth);
+        return (
+          this.hasAnyProtocol(parameter, "OwnKeys", "OwnValues") ||
+          this.readsKey(parameter, operand, key!, isOwnKey, isKeyOnChain, depth)
+        );
       case "ownKeys":
         return this.hasAnyProtocol(parameter, "OwnKeys", "OwnValues");
       case "getPrototypeOf":
@@ -300,7 +347,10 @@ class Comparison {
     if (protocols.includes("ToPrimitive") && toPrimitiveKeys.includes(spelling)) return true;
     if (!protocols.includes("Named")) return false;
     // The conversion of a dictionary converts each member in turn.
-    return parameter.namedMembers.includes(spelling) || (parameter.protocols.includes("ToPrimitive") && toPrimitiveKeys.includes(spelling));
+    return (
+      parameter.namedMembers.includes(spelling) ||
+      (parameter.protocols.includes("ToPrimitive") && toPrimitiveKeys.includes(spelling))
+    );
   }
 
   // A typed array makes a number of what is stored under an index, and an array of what is stored as its length. The effects take a
@@ -309,14 +359,16 @@ class Comparison {
     const name = origin.kind === "Content" && (trap === "apply" || origin.content === "Getter") ? origin.key : key;
     if (name === undefined || !toPrimitiveKeys.includes(spellingOf(name))) return false;
     return this.overload.propertyActions.some(({ action, object, value }) => {
-      if (!storingActions.includes(action) || value.place !== "Operand" || !covers(value.operand, origin.operand)) return false;
+      if (!storingActions.includes(action) || value.place !== "Operand" || !covers(value.operand, origin.operand))
+        return false;
       return operandValuesOf(this.run, object).some(holder => ArrayBuffer.isView(holder) || Array.isArray(holder));
     });
   }
 
   // What a thenable hands to the functions that it is called with is in the hands of whoever made them, by the doing of its own code.
   isSettledByThenable(parameter: DumpedParameter, { origin }: LogEvent): boolean {
-    if (origin.kind !== "Content" || origin.content !== "Value" || types.isPromise(valueOf(this.run, origin.operand))) return false;
+    if (origin.kind !== "Content" || origin.content !== "Value" || types.isPromise(valueOf(this.run, origin.operand)))
+      return false;
     return this.callsMember(parameter, "then", 1);
   }
 
@@ -425,8 +477,10 @@ class Comparison {
 
   checkTimes(column: string, times: DumpedCallback["times"], event: LogEvent, calls: number): void {
     const isAfterReturn = times === "Later" || times === "PerEvent";
-    if (event.isLate && !isAfterReturn) this.report(`${column}.times`, `${times}, and it was called after the call returned`);
-    if (!event.isLate && isAfterReturn) this.report(`${column}.times`, `${times}, and it was called before the call returned`);
+    if (event.isLate && !isAfterReturn)
+      this.report(`${column}.times`, `${times}, and it was called after the call returned`);
+    if (!event.isLate && isAfterReturn)
+      this.report(`${column}.times`, `${times}, and it was called before the call returned`);
     if (calls > 1 && times === "Once") this.report(`${column}.times`, `${times}, and it was called ${calls} times`);
   }
 
@@ -464,7 +518,8 @@ class Comparison {
     const holder = log.originOf(log.holderOf(subject));
     const holderKey = holder?.kind === "Content" ? holder.key : undefined;
     return this.overload.handlerCalls.find(({ callee }) => {
-      if (callee.place !== "Member" || !covers(callee.operand, origin.operand) || origin.key === undefined) return false;
+      if (callee.place !== "Member" || !covers(callee.operand, origin.operand) || origin.key === undefined)
+        return false;
       const [before, last] = [callee.path[callee.path.length - 2], callee.path[callee.path.length - 1]];
       // ["routes", every own value] is not `valueOf` of what is held under "port".
       if (typeof before === "string" && holderKey !== undefined && before !== spellingOf(holderKey)) return false;
@@ -482,7 +537,8 @@ class Comparison {
       return;
     }
     if (content === "Setter") {
-      if (!this.hasActionFor(operand, storingActions, key)) this.report(`${column}.uses`, `a setter ran: ${describeEvent(event)}`);
+      if (!this.hasActionFor(operand, storingActions, key))
+        this.report(`${column}.uses`, `a setter ran: ${describeEvent(event)}`);
       return;
     }
     const handler = this.findHandler(event.subject, origin);
@@ -502,10 +558,13 @@ class Comparison {
     const isWithinReach = depth <= 1 || this.hasAnyUse(parameter, "AppliesTransitively", "AppliesToContents");
     if (protocols.includes("Iterate") && iterationKeys.includes(spelling)) return true;
     const convertsMembers =
-      protocols.includes("Named") && protocols.includes("ToPrimitive") && !parameter.roles.includes("MembersAreOnlyInspected");
+      protocols.includes("Named") &&
+      protocols.includes("ToPrimitive") &&
+      !parameter.roles.includes("MembersAreOnlyInspected");
     if (depth === 2 && convertsMembers && toPrimitiveKeys.includes(spelling)) return true;
     if (!isWithinReach) return false;
-    if (protocols.includes("CallsNamed") && (calledMembers.length === 0 || calledMembers.includes(spelling))) return true;
+    if (protocols.includes("CallsNamed") && (calledMembers.length === 0 || calledMembers.includes(spelling)))
+      return true;
     if (spelling === "constructor") return protocols.includes("Species");
     if (spelling === "prototype") return false;
     return keysOfProtocols(parameter).has(spelling);
@@ -516,22 +575,42 @@ class Comparison {
     const { content, key, depth } = origin;
     if (content === "Thrown") return;
     const { protocols, roles } = parameter;
-    if ((content === "Iterator" || content === "IteratorResult") && this.hasAnyProtocol(parameter, "Iterate", "CallsNamed")) return;
-    if ((content === "Iterator" || content === "IteratorResult") && membersMaking[content].some(maker => this.escapesFromMember(origin.operand, maker, depth))) return;
-    if ((content === "Iterator" || content === "IteratorResult") && event.trap === "has" && event.key === Symbol.iterator && membersMaking[content].some(maker => this.isAskedWhetherIterable(origin.operand, maker, depth))) return;
+    if (
+      (content === "Iterator" || content === "IteratorResult") &&
+      this.hasAnyProtocol(parameter, "Iterate", "CallsNamed")
+    )
+      return;
+    if (
+      (content === "Iterator" || content === "IteratorResult") &&
+      membersMaking[content].some(maker => this.escapesFromMember(origin.operand, maker, depth))
+    )
+      return;
+    if (
+      (content === "Iterator" || content === "IteratorResult") &&
+      event.trap === "has" &&
+      event.key === Symbol.iterator &&
+      membersMaking[content].some(maker => this.isAskedWhetherIterable(origin.operand, maker, depth))
+    )
+      return;
     if (key === "constructor" && protocols.includes("Species")) return;
     const eventKey = event.key === undefined ? undefined : spellingOf(event.key);
     const convertsMembers = protocols.includes("ToPrimitive") && !roles.includes("MembersAreOnlyInspected");
     const isNamedMember = content === "Property" && key !== undefined && depth === 1 && this.isNamed(parameter, key);
     if (isNamedMember && convertsMembers && eventKey !== undefined && toPrimitiveKeys.includes(eventKey)) return;
     if (event.key !== undefined && this.isOnMemberPath(origin.operand, event.key, depth)) return;
-    const reachesContents = this.hasAnyUse(parameter, "AppliesTransitively") || (depth === 1 && this.hasAnyUse(parameter, "AppliesToContents"));
+    const reachesContents =
+      this.hasAnyUse(parameter, "AppliesTransitively") ||
+      (depth === 1 && this.hasAnyUse(parameter, "AppliesToContents"));
     if (reachesContents && this.coversTrap(parameter, event, depth)) return;
     const column = columnOf(this.overload, origin.operand);
     this.report(`${column}.uses`, `the built-in works on what the operand holds: ${describeEvent(event)}`);
   }
 
-  checkTrapOnCallbackResult(parameter: DumpedParameter, event: LogEvent, origin: Extract<Origin, { kind: "CallbackResult" }>): void {
+  checkTrapOnCallbackResult(
+    parameter: DumpedParameter,
+    event: LogEvent,
+    origin: Extract<Origin, { kind: "CallbackResult" }>,
+  ): void {
     const { callee, operand } = origin;
     if (callee.kind === "Operand") {
       const callbacks = this.overload.callbacks.filter(callback => covers(callback.callee, operand));
@@ -544,7 +623,11 @@ class Comparison {
       this.report("callbacks.resultUse", `the built-in works on the result of the callback: ${describeEvent(event)}`);
       return;
     }
-    if (this.hasAnyUse(parameter, "AppliesTransitively") || this.hasAnyProtocol(parameter, "ToJSON", "Iterate", "Species")) return;
+    if (
+      this.hasAnyUse(parameter, "AppliesTransitively") ||
+      this.hasAnyProtocol(parameter, "ToJSON", "Iterate", "Species")
+    )
+      return;
     if (callee.kind === "Content" && this.escapesFromMember(operand, callee.key, callee.depth)) return;
     const column = columnOf(this.overload, operand);
     this.report(`${column}.uses`, `the built-in works on what a member returned: ${describeEvent(event)}`);
@@ -593,7 +676,10 @@ class Comparison {
       this.report("capability", `code of an operand ran: ${describeEvent(event)}`);
     }
     if (event.isLate && !this.hasAnyUse(parameter, "Retains", "RetainsContents")) {
-      this.report(`${columnOf(this.overload, operand)}.uses`, `it is used after the call returned: ${describeEvent(event)}`);
+      this.report(
+        `${columnOf(this.overload, operand)}.uses`,
+        `it is used after the call returned: ${describeEvent(event)}`,
+      );
     }
     const isCall = event.trap === "apply" || event.trap === "construct";
     switch (origin.kind) {
@@ -630,9 +716,13 @@ class Comparison {
     const name = trap === "apply" && origin.kind === "Content" ? origin.key : key;
     if (name !== "then") return false;
     const { transfers, callbacks, result } = this.overload;
-    const isValueSlot = (place: DumpedPlace) => (place.place === "ResultSlot" || place.place === "Slot") && place.slot === "PromiseValue";
-    if (transfers.some(({ to }) => isValueSlot(to)) || callbacks.some(({ resultTo }) => isValueSlot(resultTo))) return true;
-    return result.type.parts.some(part => part.part === "Instance" && part.class === "Promise" && part.contents.length > 0);
+    const isValueSlot = (place: DumpedPlace) =>
+      (place.place === "ResultSlot" || place.place === "Slot") && place.slot === "PromiseValue";
+    if (transfers.some(({ to }) => isValueSlot(to)) || callbacks.some(({ resultTo }) => isValueSlot(resultTo)))
+      return true;
+    return result.type.parts.some(
+      part => part.part === "Instance" && part.class === "Promise" && part.contents.length > 0,
+    );
   }
 
   // What the built-in does with it is judged as what it does with the result of that code.
@@ -652,7 +742,12 @@ class Comparison {
     const { operand } = returnedBy.origin;
     const parameter = parameterOf(this.overload, operand);
     if (parameter && !claimsEveryUse(parameter)) {
-      this.checkTrapOnCallbackResult(parameter, event, { kind: "CallbackResult", operand, callee: returnedBy.origin, call: 0 });
+      this.checkTrapOnCallbackResult(parameter, event, {
+        kind: "CallbackResult",
+        operand,
+        callee: returnedBy.origin,
+        call: 0,
+      });
     }
     return true;
   }
@@ -682,29 +777,44 @@ class Comparison {
   isKeptInResult(origin: Origin, value: unknown): boolean {
     if (origin.kind === "Content" && origin.content === "Thrown") return true;
     // The body of a generator is code, and flow connects what it yields with what a step answers.
-    if (origin.kind === "Content" && origin.content === "Iterated" && types.isGeneratorObject(valueOf(this.run, origin.operand))) return true;
+    if (
+      origin.kind === "Content" &&
+      origin.content === "Iterated" &&
+      types.isGeneratorObject(valueOf(this.run, origin.operand))
+    )
+      return true;
     if (this.isNamedInType(this.overload.result.type, value, 0)) return true;
     // What is reached through an operand that the result holds is reached through the result.
     const holder: Origin = { kind: "Operand", operand: origin.operand };
     if (origin.kind === "Content" && this.isOriginKeptInResult(holder, valueOf(this.run, origin.operand))) return true;
-    return this.originsOf(value).concat(origin).some(other => this.isOriginKeptInResult(other, value));
+    return this.originsOf(value)
+      .concat(origin)
+      .some(other => this.isOriginKeptInResult(other, value));
   }
 
   // A part that names an operand further inside a result type has no transfer: flow connects it as it stands.
   isNamedInType(type: DumpedType, value: unknown, depth: number): boolean {
     return type.parts.some(part => {
-      if (part.part === "Instance") return depth < 4 && part.contents.some(({ type: held }) => this.isNamedInType(held, value, depth + 1));
+      if (part.part === "Instance")
+        return depth < 4 && part.contents.some(({ type: held }) => this.isNamedInType(held, value, depth + 1));
       if (part.part === "Layout") {
         const fields = this.realm.table.layouts.get(part.layout)?.fields ?? [];
         return depth < 4 && fields.some(field => this.isNamedInType(field.type, value, depth + 1));
       }
-      if (part.part === "Builtin" || part.part === "InstanceOfReceiverClass" || part.part === "TypedArrayOfReceiverElementType") return false;
+      if (
+        part.part === "Builtin" ||
+        part.part === "InstanceOfReceiverClass" ||
+        part.part === "TypedArrayOfReceiverElementType"
+      )
+        return false;
       return findMismatch(this.types, { ...type, primitives: [], parts: [part] }, value) === undefined;
     });
   }
 
   isKeptInOperand(holder: OperandName, origin: Origin, value: unknown): boolean {
-    return this.originsOf(value).concat(origin).some(other => this.isOriginKeptInOperand(holder, other, value));
+    return this.originsOf(value)
+      .concat(origin)
+      .some(other => this.isOriginKeptInOperand(holder, other, value));
   }
 
   isOriginKeptInResult(origin: Origin, value: unknown): boolean {
@@ -713,15 +823,24 @@ class Comparison {
       ["Result", "ResultSlot", "ResultField", "NativeMemory", "NativeCell"].includes(place.place);
     if (transfers.some(({ from, to }) => reachesResult(to) && this.isSourceOf(from, origin, value))) return true;
     if (origin.kind === "CallbackResult") {
-      return callbacks.some(
-        ({ callee, resultUse }) => covers(callee, origin.operand) && ["Returned", "Stored", "Flattened", "Escapes"].includes(resultUse),
-      ) || origin.callee.kind !== "Operand";
+      return (
+        callbacks.some(
+          ({ callee, resultUse }) =>
+            covers(callee, origin.operand) && ["Returned", "Stored", "Flattened", "Escapes"].includes(resultUse),
+        ) || origin.callee.kind !== "Operand"
+      );
     }
     return propertyActions.some(
       ({ action, object, value: target }) =>
-        (action === "BecomesPrototype" && origin.kind === "Operand" && covers(object, origin.operand) && target.place === "Result") ||
+        (action === "BecomesPrototype" &&
+          origin.kind === "Operand" &&
+          covers(object, origin.operand) &&
+          target.place === "Result") ||
         (action === "DescribesResult" && origin.kind === "Content" && covers(object, origin.operand)) ||
-        (readingActions.includes(action) && origin.kind === "Content" && covers(object, origin.operand) && reachesResult(target)),
+        (readingActions.includes(action) &&
+          origin.kind === "Content" &&
+          covers(object, origin.operand) &&
+          reachesResult(target)),
     );
   }
 
@@ -737,9 +856,12 @@ class Comparison {
       });
     }
     return propertyActions.some(action => {
-      if (action.action === "ChangesPrototype") return covers(action.object, holder) && this.isSourceOf(action.value, origin, value);
+      if (action.action === "ChangesPrototype")
+        return covers(action.object, holder) && this.isSourceOf(action.value, origin, value);
       if (action.action === "BecomesPrototype") {
-        return origin.kind === "Operand" && covers(action.object, origin.operand) && this.placeNames(action.value, holder);
+        return (
+          origin.kind === "Operand" && covers(action.object, origin.operand) && this.placeNames(action.value, holder)
+        );
       }
       if (!definingActions.includes(action.action) || !covers(action.object, holder)) return false;
       if (action.action === "TakesDescriptor" || action.action === "TakesDescriptorMap") {
@@ -771,7 +893,9 @@ class Comparison {
       for (const key of Reflect.ownKeys(holder)) {
         const descriptor = Reflect.getOwnPropertyDescriptor(holder, key)!;
         // Every Event has the one getter of isTrusted as its own: an accessor that stays as it is and that no operand brought is the class's.
-        const accessors = [descriptor.get, descriptor.set].filter(accessor => descriptor.configurable || log.originOf(accessor));
+        const accessors = [descriptor.get, descriptor.set].filter(
+          accessor => descriptor.configurable || log.originOf(accessor),
+        );
         held.push(descriptor.value, ...accessors);
       }
       for (const value of held) {
@@ -797,12 +921,15 @@ class Comparison {
     if (freshness === "No" || (freshness === "UnlessSpecies" && this.hasRunSpeciesCode())) return;
     const origin = this.originOf(result);
     if (origin) this.report("result.type.freshness", `the result is ${describeOrigin(origin)}`);
-    else if (this.realm.isKnownObject(result)) this.report("result.type.freshness", "the result existed before the call");
-    else if (this.isSameWhenRepeated(result)) this.report("result.type.freshness", "a second call gave the same object");
+    else if (this.realm.isKnownObject(result))
+      this.report("result.type.freshness", "the result existed before the call");
+    else if (this.isSameWhenRepeated(result))
+      this.report("result.type.freshness", "a second call gave the same object");
     const seenBy = this.run.log.events.find(
       event => !event.isLate && (event.thisValue === result || event.passedValues.includes(result)),
     );
-    if (seenBy) this.report("result.type.freshness", `code of an operand received the result: ${describeEvent(seenBy)}`);
+    if (seenBy)
+      this.report("result.type.freshness", `code of an operand received the result: ${describeEvent(seenBy)}`);
   }
 
   checkSubstring(result: unknown): void {
@@ -818,9 +945,11 @@ class Comparison {
     const { overload } = this;
     const mismatch = findMismatch(this.types, overload.result.type, result);
     // A type that is declared only says what native code lays there. What an operand brought along is held by the uses of that operand, below.
-    const cameWithOperand = overload.resultIsDeclaredOnly === true && isObject(result) && this.originOf(result) !== undefined;
+    const cameWithOperand =
+      overload.resultIsDeclaredOnly === true && isObject(result) && this.originOf(result) !== undefined;
     if (mismatch !== undefined && !cameWithOperand) this.report("result.type", `the result is ${mismatch}`);
-    if (types.isPromise(result) && Bun.peek.status(result) === "rejected") this.checkThrownValue("result.type", Bun.peek(result));
+    if (types.isPromise(result) && Bun.peek.status(result) === "rejected")
+      this.checkThrownValue("result.type", Bun.peek(result));
     this.checkSubstring(result);
     this.checkRepeated(result);
     if (!isObject(result)) return;
@@ -858,11 +987,15 @@ class Comparison {
     const { repeated } = this.run;
     if (!repeated || (repeated.kind === "Returned" && Object.is(repeated.value, result))) return;
     const { entry, mode } = this.call;
-    const outcome = repeated.kind === "Threw" ? "threw" : `gave ${this.describeValue(repeated.value)} after ${this.describeValue(result)}`;
+    const outcome =
+      repeated.kind === "Threw"
+        ? "threw"
+        : `gave ${this.describeValue(repeated.value)} after ${this.describeValue(result)}`;
     // What a native binding answers is made by each evaluation and read from no location. The location of an accessor holds the
     // getter: what that answers to another object than its holder is said by the columns of the overload.
     const isAskedOfHolder = entry.holder !== null && this.run.receiver === this.realm.valueOf(entry.holder);
-    const readsLocation = mode === "Get" && entry.kind !== "NativeBinding" && (entry.kind !== "Accessor" || isAskedOfHolder);
+    const readsLocation =
+      mode === "Get" && entry.kind !== "NativeBinding" && (entry.kind !== "Accessor" || isAskedOfHolder);
     if (readsLocation && entry.mutability !== "ChangesOnItsOwn" && this.run.log.events.length === 0) {
       this.report("mutability", `${entry.mutability}, and a second read ${outcome}`);
     }
@@ -891,7 +1024,9 @@ class Comparison {
   hasOperandOutsideAcceptedType(): boolean {
     return this.operandNames().some(operand => {
       const parameter = parameterOf(this.overload, operand);
-      return parameter !== null && findMismatch(this.types, parameter.accepted, valueOf(this.run, operand)) !== undefined;
+      return (
+        parameter !== null && findMismatch(this.types, parameter.accepted, valueOf(this.run, operand)) !== undefined
+      );
     });
   }
 
@@ -923,7 +1058,10 @@ class Comparison {
   checkThrownValue(column: string, value: unknown): void {
     if (!isObject(value) || types.isNativeError(value) || this.originOf(value) !== undefined) return;
     if (this.realm.classesOf(value).some(token => classesThrownBesideErrors.includes(token))) return;
-    this.report(column, `native code throws ${this.describeValue(value)}, which is no error and which no operand brought`);
+    this.report(
+      column,
+      `native code throws ${this.describeValue(value)}, which is no error and which no operand brought`,
+    );
   }
 
   checkThrow(error: unknown): void {
@@ -940,22 +1078,32 @@ class Comparison {
   // A message, or a text that is returned, names a field of an operand or what the field holds: the own keys and values were read.
   checkPrintedFields(): void {
     const { completion, set } = this.run;
-    const said = completion.kind === "Returned" ? completion.value : types.isNativeError(completion.error) ? completion.error.message : "";
+    const said =
+      completion.kind === "Returned"
+        ? completion.value
+        : types.isNativeError(completion.error)
+          ? completion.error.message
+          : "";
     if (typeof said !== "string" || !(said.includes(fieldNobodyReads) || said.includes(valueNobodyReads))) return;
     for (const operand of this.operandNames()) {
       if (!/^object:(instanceWithF|f)ieldNobodyReads$/.test(candidateOf(set, operand)?.name ?? "")) continue;
       const parameter = parameterOf(this.overload, operand);
       // What native code keeps it may read whenever it likes.
-      if (parameter === null || this.hasAnyUse(parameter, "Retains") || this.hasAnyProtocol(parameter, "OwnValues")) continue;
+      if (parameter === null || this.hasAnyUse(parameter, "Retains") || this.hasAnyProtocol(parameter, "OwnValues"))
+        continue;
       const how = completion.kind === "Returned" ? "the text that is returned" : "the message of the error";
-      this.report(`${columnOf(this.overload, operand)}.uses`, `${how} prints a field of ${describeOperand(operand)}: ${said.slice(0, 160)}`);
+      this.report(
+        `${columnOf(this.overload, operand)}.uses`,
+        `${how} prints a field of ${describeOperand(operand)}: ${said.slice(0, 160)}`,
+      );
     }
   }
 
   findRefusedOperand(): OperandName | undefined {
     return this.operandNames().find(operand => {
       const parameter = parameterOf(this.overload, operand);
-      if (parameter === null || parameter.conversion !== "None" || !acceptsOnlyObjects(parameter.accepted)) return false;
+      if (parameter === null || parameter.conversion !== "None" || !acceptsOnlyObjects(parameter.accepted))
+        return false;
       return this.isNeverAccepted(parameter.accepted, valueOf(this.run, operand));
     });
   }
@@ -973,7 +1121,10 @@ class Comparison {
 
   heapsWrittenBy(change: Change): string[] {
     const { object } = change;
-    const description = this.realm.classesOf(object).map(token => this.realm.table.classes.get(token)).find(Boolean);
+    const description = this.realm
+      .classesOf(object)
+      .map(token => this.realm.table.classes.get(token))
+      .find(Boolean);
     const slotHeaps = description?.slots.map(slot => slot.heap) ?? [];
     const stateHeaps = description?.stateHeap ? [description.stateHeap] : [];
     switch (change.kind) {
@@ -989,7 +1140,8 @@ class Comparison {
       case "Store":
       case "DefineAccessor":
       case "Delete":
-        if (hasIndexedElements(object) && (isIndexKey(change.key) || change.key === "length")) return [...slotHeaps, ...stateHeaps];
+        if (hasIndexedElements(object) && (isIndexKey(change.key) || change.key === "length"))
+          return [...slotHeaps, ...stateHeaps];
         if (description?.slots.some(slot => slot.name === change.key)) return slotHeaps;
         return ["NamedProperties", "ObjectFields", "Elements", "ShapeWords"];
       default:
@@ -1040,19 +1192,29 @@ class Comparison {
   }
 
   describeChange(change: Change, subject: string): string {
-    const detail = "key" in change ? describeKey(change.key) : change.kind === "Internal" ? ` ${change.slot} ${change.name ?? ""}` : "";
+    const detail =
+      "key" in change
+        ? describeKey(change.key)
+        : change.kind === "Internal"
+          ? ` ${change.slot} ${change.name ?? ""}`
+          : "";
     return `${change.kind}${detail} on ${subject}`;
   }
 
   // The store that a Set is.
   isStoreOfSet(change: Change): boolean {
     if (this.call.mode !== "Set" || !("key" in change)) return false;
-    return change.object === this.run.log.targetOf(this.run.receiver) && change.key === this.realm.keyOf(this.call.entry);
+    return (
+      change.object === this.run.log.targetOf(this.run.receiver) && change.key === this.realm.keyOf(this.call.entry)
+    );
   }
 
   isBufferOfOperand(object: object): boolean {
     if (!types.isAnyArrayBuffer(object)) return false;
-    return [this.run.receiver, ...this.run.args].some(operand => ArrayBuffer.isView(operand) && this.run.before.get(operand)?.internals.some(({ value }) => value === object));
+    return [this.run.receiver, ...this.run.args].some(
+      operand =>
+        ArrayBuffer.isView(operand) && this.run.before.get(operand)?.internals.some(({ value }) => value === object),
+    );
   }
 
   // One object may be passed as several operands, and a built-in object as any: the change is that of the operand that declares it.
@@ -1072,7 +1234,8 @@ class Comparison {
   isChangedByMethodOfEngine({ object }: Change): boolean {
     const { log } = this.run;
     return log.events.some(
-      ({ trap, subject, thisValue }) => trap === "apply" && log.holderOf(subject) !== undefined && log.targetOf(thisValue) === object,
+      ({ trap, subject, thisValue }) =>
+        trap === "apply" && log.holderOf(subject) !== undefined && log.targetOf(thisValue) === object,
     );
   }
 
@@ -1093,7 +1256,8 @@ class Comparison {
     if (claimsEveryUse(parameter) || this.mayRunMethodsOfEngine(parameter, origin.operand)) return;
     this.checkWrittenHeaps(change, description);
     if (origin.kind === "Content") {
-      if (!this.hasAnyUse(parameter, "AppliesTransitively")) this.report(`${column}.uses`, `what the operand holds was changed: ${description}`);
+      if (!this.hasAnyUse(parameter, "AppliesTransitively"))
+        this.report(`${column}.uses`, `what the operand holds was changed: ${description}`);
       return;
     }
     if (!this.isChangeDeclared(parameter, origin.operand, change)) this.report(`${column}.uses`, description);
@@ -1136,7 +1300,10 @@ class Comparison {
       const value = valueOf(this.run, operand);
       if (typeof value !== "function" || this.run.log.isProxy(value)) return false;
       const parameter = parameterOf(this.overload, operand);
-      return parameter !== null && (parameter.protocols.length > 0 || this.hasAnyUse(parameter, "Calls", "Retains", "PassesToUserCode"));
+      return (
+        parameter !== null &&
+        (parameter.protocols.length > 0 || this.hasAnyUse(parameter, "Calls", "Retains", "PassesToUserCode"))
+      );
     });
   }
 
@@ -1152,7 +1319,10 @@ class Comparison {
       if (refused === undefined) this.checkThrow(run.completion.error);
     } else if (refused !== undefined) {
       const column = `${columnOf(this.overload, refused)}.accepted`;
-      this.report(column, `the call returned with ${this.describeValue(valueOf(run, refused))} as ${describeOperand(refused)}`);
+      this.report(
+        column,
+        `the call returned with ${this.describeValue(valueOf(run, refused))} as ${describeOperand(refused)}`,
+      );
     } else {
       this.checkResult(run.completion.value);
       for (const value of run.yielded) this.checkYielded(value);
@@ -1173,13 +1343,21 @@ export function selectFor(realm: Realm, call: Call, run: Run): DumpedOverload | 
     isPristine: operand => candidateOf(run.set, operand)?.kind === "Pristine",
   });
   if (overload.isUndeclared) return undefined;
-  const isHolderRequired = call.entry.flags.includes("RequiresHolderAsThis") && call.mode === "Call" && !overload.receiver?.accepted.isAnything;
+  const isHolderRequired =
+    call.entry.flags.includes("RequiresHolderAsThis") &&
+    call.mode === "Call" &&
+    !overload.receiver?.accepted.isAnything;
   if (isHolderRequired && run.receiver !== realm.valueOf(call.entry.holder)) return undefined;
   return overload;
 }
 
 // earlierResults: the objects that earlier calls of the same built-in returned, to which this one is added.
-export function compare(realm: Realm, call: Call, run: Run, earlierResults = new WeakSet<object>()): Checked | undefined {
+export function compare(
+  realm: Realm,
+  call: Call,
+  run: Run,
+  earlierResults = new WeakSet<object>(),
+): Checked | undefined {
   const overload = selectFor(realm, call, run);
   if (!overload) return undefined;
   const differences = new Comparison(realm, call, overload, run, earlierResults).compare();

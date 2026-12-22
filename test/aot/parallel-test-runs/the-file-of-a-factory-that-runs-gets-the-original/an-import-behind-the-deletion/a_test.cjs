@@ -3,10 +3,23 @@
 const { test, mock } = require("bun:test");
 const key = require.resolve("./lib.cjs");
 let first;
-const ask = () => { try { return require("./lib.cjs"); } catch (error) { return { a: error.name }; } };
+const ask = () => {
+  try {
+    return require("./lib.cjs");
+  } catch (error) {
+    return { a: error.name };
+  }
+};
 const say = (at, it) => console.log("SAID", at, it.a, it.n, it === first, globalThis.runsOfLib);
 test("t", async () => {
-  first = ask(); say("in front", first);
-  mock.module("./lib.cjs", async () => { await 0; return { a: "mocked", n: -1 }; });
-  delete require.cache[key]; const it = await import("./lib.cjs"); console.log("SAID imported", it.a, it.n, globalThis.runsOfLib); say("required", ask());
+  first = ask();
+  say("in front", first);
+  mock.module("./lib.cjs", async () => {
+    await 0;
+    return { a: "mocked", n: -1 };
+  });
+  delete require.cache[key];
+  const it = await import("./lib.cjs");
+  console.log("SAID imported", it.a, it.n, globalThis.runsOfLib);
+  say("required", ask());
 });

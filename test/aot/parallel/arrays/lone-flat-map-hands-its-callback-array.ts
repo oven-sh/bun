@@ -5,9 +5,12 @@ function kinds(): string {
   return list.flatMap((x, k, all) => [x, k, typeof all, all === list, all.length]).join();
 }
 function lengths(): number[] {
-  return texts.flatMap(function (this: { extra: number }, text, k, all) {
-    return [text.length + this.extra, all[k] === text ? 1 : 0];
-  }, { extra: 10 });
+  return texts.flatMap(
+    function (this: { extra: number }, text, k, all) {
+      return [text.length + this.extra, all[k] === text ? 1 : 0];
+    },
+    { extra: 10 },
+  );
 }
 function counted(...given: number[]): number[] {
   return given.flatMap(function () {
@@ -25,5 +28,6 @@ function doubled(): number[] {
   return list.map(x => x * 2);
 }
 let seen = "";
-for (let turn = 0; turn < 300; turn++) seen = `${kinds()} | ${lengths()} | ${counted(4, 5)} | ${JSON.stringify(grown())} | ${doubled()}`;
+for (let turn = 0; turn < 300; turn++)
+  seen = `${kinds()} | ${lengths()} | ${counted(4, 5)} | ${JSON.stringify(grown())} | ${doubled()}`;
 console.log(seen);

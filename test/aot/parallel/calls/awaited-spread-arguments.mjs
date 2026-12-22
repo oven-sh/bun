@@ -33,7 +33,18 @@ async function* steps(x, p) {
 }
 const arrow = async (x, p) => first(x, ...(await p));
 const pair = () => Promise.resolve([2, 3]);
-console.log(await one(1, pair()), await one(1, new Set([4, 5])), await two(1, pair(), pair()), await nested(1, pair()), await inLoop(1, pair()));
-console.log(await caught(1, Promise.resolve(5)), await caught(1, Promise.reject(new RangeError("no"))), await behind(1, [6, 7], pair()), await arrow(1, "ab"));
+console.log(
+  await one(1, pair()),
+  await one(1, new Set([4, 5])),
+  await two(1, pair(), pair()),
+  await nested(1, pair()),
+  await inLoop(1, pair()),
+);
+console.log(
+  await caught(1, Promise.resolve(5)),
+  await caught(1, Promise.reject(new RangeError("no"))),
+  await behind(1, [6, 7], pair()),
+  await arrow(1, "ab"),
+);
 const generator = steps(1, pair());
 console.log((await generator.next()).value, (await generator.next()).value, (await generator.next([8, 9])).value);

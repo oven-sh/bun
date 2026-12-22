@@ -11,7 +11,8 @@ function items(count: number): Item[] {
 
 function show(list: (Item | null | undefined)[]): string {
   const parts: string[] = [];
-  for (let i = 0; i < list.length; i++) parts.push(i in list ? (list[i] ? list[i]!.key + list[i]!.name : String(list[i])) : "hole");
+  for (let i = 0; i < list.length; i++)
+    parts.push(i in list ? (list[i] ? list[i]!.key + list[i]!.name : String(list[i])) : "hole");
   return `${list.length}[${parts.join(" ")}]`;
 }
 
@@ -88,8 +89,16 @@ for (const count of [0, 1, 2, 17, 60]) {
   console.log(show(new Sorter(items(count)).shuffle(7)));
   if (count) console.log(show(new Sorter([{ key: 500, name: "top" }, ...items(count)]).siftDown()));
 }
-console.log(show(new Sorter(items(4)).pastTheEnd(3)), show(new Sorter(items(4)).pastTheEnd(4)), show(new Sorter(items(4)).pastTheEnd(6)));
-console.log(show(new Sorter(items(4)).fillWith(null, 1)), show(new Sorter(items(4)).fillWith(undefined, 0)), show(new Sorter(items(3)).fillWith({ key: 1, name: "one" }, -2)));
+console.log(
+  show(new Sorter(items(4)).pastTheEnd(3)),
+  show(new Sorter(items(4)).pastTheEnd(4)),
+  show(new Sorter(items(4)).pastTheEnd(6)),
+);
+console.log(
+  show(new Sorter(items(4)).fillWith(null, 1)),
+  show(new Sorter(items(4)).fillWith(undefined, 0)),
+  show(new Sorter(items(3)).fillWith({ key: 1, name: "one" }, -2)),
+);
 
 function attempt(run: () => Item[]): string {
   try {
@@ -99,19 +108,40 @@ function attempt(run: () => Item[]): string {
   }
 }
 const frozen = Object.freeze(items(5)) as Item[];
-console.log(attempt(() => new Sorter(frozen).reverse()), show(frozen));
+console.log(
+  attempt(() => new Sorter(frozen).reverse()),
+  show(frozen),
+);
 const sealed = Object.seal(items(5));
-console.log(attempt(() => new Sorter(sealed).reverse()), attempt(() => new Sorter(sealed).pastTheEnd(6)), show(sealed));
+console.log(
+  attempt(() => new Sorter(sealed).reverse()),
+  attempt(() => new Sorter(sealed).pastTheEnd(6)),
+  show(sealed),
+);
 const holed = items(6);
 delete holed[2];
-console.log(attempt(() => new Sorter(holed).reverse()), attempt(() => new Sorter(holed).insertion()), show(holed));
+console.log(
+  attempt(() => new Sorter(holed).reverse()),
+  attempt(() => new Sorter(holed).insertion()),
+  show(holed),
+);
 const guarded = items(5);
 let stores = 0;
-Object.defineProperty(guarded, 1, { get: () => ({ key: 3, name: "got" }), set: () => void stores++, configurable: true });
-console.log(attempt(() => new Sorter(guarded).reverse()), stores);
+Object.defineProperty(guarded, 1, {
+  get: () => ({ key: 3, name: "got" }),
+  set: () => void stores++,
+  configurable: true,
+});
+console.log(
+  attempt(() => new Sorter(guarded).reverse()),
+  stores,
+);
 const nulls = items(4);
 nulls[2] = null as any;
-console.log(attempt(() => new Sorter(nulls).insertion()), show(nulls));
+console.log(
+  attempt(() => new Sorter(nulls).insertion()),
+  show(nulls),
+);
 
 function between(first: Item[], second: Item[]): string {
   for (let i = 0; i < first.length; i++) {
@@ -130,4 +160,9 @@ for (let round = 0; round < 40; round++) {
   new Sorter(fresh).shuffle(round);
   if (round % 8 === 0) kept = new Sorter(fresh).reverse();
 }
-console.log(kept.length, kept[0].name, kept[299].name, kept.every(item => item.name === `n${items(300).findIndex(other => other.name === item.name)}`));
+console.log(
+  kept.length,
+  kept[0].name,
+  kept[299].name,
+  kept.every(item => item.name === `n${items(300).findIndex(other => other.name === item.name)}`),
+);

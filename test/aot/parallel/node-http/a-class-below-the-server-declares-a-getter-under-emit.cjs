@@ -19,7 +19,9 @@ server.listen(0, "127.0.0.1", () => {
   const ask = () => client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
   client.on("data", () => {
     if (++n < 3) return void setTimeout(ask, 10);
-    console.log("asked " + (asked > 0) + " | " + called.filter(name => name === "request" || name === "connection").join());
+    console.log(
+      "asked " + (asked > 0) + " | " + called.filter(name => name === "request" || name === "connection").join(),
+    );
     client.destroy();
     server.close();
   });

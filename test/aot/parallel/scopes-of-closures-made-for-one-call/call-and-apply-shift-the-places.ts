@@ -1,8 +1,16 @@
 const kept: Array<() => number> = [];
-function take(this: unknown, called: () => number, held: () => number, keep: boolean): number { if (keep) kept.push(held); return called(); }
+function take(this: unknown, called: () => number, held: () => number, keep: boolean): number {
+  if (keep) kept.push(held);
+  return called();
+}
 function maker(start: number, keep: boolean): number {
   let count = start;
-  const one = take.call(() => ++count, () => 1, () => ++count, keep);
+  const one = take.call(
+    () => ++count,
+    () => 1,
+    () => ++count,
+    keep,
+  );
   const two = take.apply(null, [() => 2, () => ++count, keep]);
   return one + two + count;
 }

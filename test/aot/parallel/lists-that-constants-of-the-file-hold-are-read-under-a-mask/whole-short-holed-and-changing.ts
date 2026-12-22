@@ -101,24 +101,51 @@ function textOfShort(n: number): string {
 console.log(sumOfWhole(turns(0)), sumOfWhole(turns(8)), sumOfWhole(turns(1000)));
 console.log(sumOfShort(turns(3)), sumOfShort(turns(4)), sumOfShort(turns(1000)));
 console.log(sumOfHoled(turns(2)), sumOfHoled(turns(3)), sumOfHoled(turns(1000)));
-console.log(productOfHalves(turns(4)), productOfHalves(turns(9)), differenceOfHalves(turns(4)), differenceOfHalves(turns(5)));
+console.log(
+  productOfHalves(turns(4)),
+  productOfHalves(turns(9)),
+  differenceOfHalves(turns(4)),
+  differenceOfHalves(turns(5)),
+);
 console.log(quotientOfShort(turns(3)), quotientOfShort(turns(4)), sumOfPoints(turns(1001)));
 console.log(missingInShort(turns(16)), textOfShort(turns(5)));
-console.log(sumAtOnePlaceOfShort(turns(10), turns(1)), sumAtOnePlaceOfShort(turns(10), turns(5)), sumAtOnePlaceOfShort(turns(0), turns(5)));
+console.log(
+  sumAtOnePlaceOfShort(turns(10), turns(1)),
+  sumAtOnePlaceOfShort(turns(10), turns(5)),
+  sumAtOnePlaceOfShort(turns(0), turns(5)),
+);
 
-console.log(sumOfChanges(turns(4)), sumOfChanges(turns(5)), sumAtOnePlaceOfChanges(turns(3), turns(3)), sumAtOnePlaceOfChanges(turns(3), turns(4)));
+console.log(
+  sumOfChanges(turns(4)),
+  sumOfChanges(turns(5)),
+  sumAtOnePlaceOfChanges(turns(3), turns(3)),
+  sumAtOnePlaceOfChanges(turns(3), turns(4)),
+);
 changes.push(5, 6, 7, 8);
 console.log(sumOfChanges(turns(5)), sumOfChanges(turns(16)), sumAtOnePlaceOfChanges(turns(3), turns(4)));
 changes.length = 2;
 console.log(sumOfChanges(turns(2)), sumOfChanges(turns(3)));
 changes[1] = 0.5;
 changes[7] = 8;
-console.log(sumOfChanges(turns(2)), sumOfChanges(turns(3)), changes.length, sumAtOnePlaceOfChanges(turns(3), turns(1)), sumAtOnePlaceOfChanges(turns(3), turns(5)), sumAtOnePlaceOfChanges(turns(3), turns(7)));
+console.log(
+  sumOfChanges(turns(2)),
+  sumOfChanges(turns(3)),
+  changes.length,
+  sumAtOnePlaceOfChanges(turns(3), turns(1)),
+  sumAtOnePlaceOfChanges(turns(3), turns(5)),
+  sumAtOnePlaceOfChanges(turns(3), turns(7)),
+);
 
 console.log(sumOfPierced(turns(100)), sumOfPiercedHalves(turns(100)));
 delete pierced[5];
 delete piercedHalves[3];
-console.log(sumOfPierced(turns(5)), sumOfPierced(turns(6)), sumOfPierced(turns(100)), sumOfPiercedHalves(turns(3)), sumOfPiercedHalves(turns(100)));
+console.log(
+  sumOfPierced(turns(5)),
+  sumOfPierced(turns(6)),
+  sumOfPierced(turns(100)),
+  sumOfPiercedHalves(turns(3)),
+  sumOfPiercedHalves(turns(100)),
+);
 pierced[5] = 6;
 piercedHalves[3] = 3.5;
 console.log(sumOfPierced(turns(100)), sumOfPiercedHalves(turns(100)));

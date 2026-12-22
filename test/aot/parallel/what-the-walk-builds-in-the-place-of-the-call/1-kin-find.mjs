@@ -9,7 +9,7 @@ function maker(list, turns) {
   let total = 0;
   for (let i = 0; i < turns; i++) {
     const k = i * 2;
-    total = (total + run(list, (x) => x + k)) | 0;
+    total = (total + run(list, x => x + k)) | 0;
   }
   return total;
 }

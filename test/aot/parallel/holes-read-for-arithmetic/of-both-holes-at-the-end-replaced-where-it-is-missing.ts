@@ -1,8 +1,12 @@
 // a list of both, holes at the end: what is read is replaced where it is missing
 function run(list: number[], w: any) {
-  let t = 0, u = 1, n = 0;
+  let t = 0,
+    u = 1,
+    n = 0;
   let last: unknown = "none";
-  for (let i = 0; i < list.length; i++) { t += list[i] ?? 100; }
+  for (let i = 0; i < list.length; i++) {
+    t += list[i] ?? 100;
+  }
   return [t, u, n, String(last), String(w)].join(":");
 }
 const list: number[] = [1, 2.5, 3, 4.5, 5, 6.5];

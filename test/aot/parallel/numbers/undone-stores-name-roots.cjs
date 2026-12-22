@@ -49,9 +49,24 @@ function leaves(a, d, n) {
 }
 for (const odd of [0.25, NaN, undefined, "7", "hole"]) {
   for (let at = 0; at < 6; at++) {
-    const a = [5, 4, 3.5, 2, 1, 0], b = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5], d = [1, 2, 3, 4, 5, 6.5];
+    const a = [5, 4, 3.5, 2, 1, 0],
+      b = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
+      d = [1, 2, 3, 4, 5, 6.5];
     if (odd === "hole") delete d[at];
     else d[at] = odd;
-    console.log(odd, at, show(two(a, d, 6)), text(a), show(one(a, d, 6)), text(a), show(bounded(a, b, d, 6)), text(b), text(d), show(leaves(a, d, 6)), text(a), text(d));
+    console.log(
+      odd,
+      at,
+      show(two(a, d, 6)),
+      text(a),
+      show(one(a, d, 6)),
+      text(a),
+      show(bounded(a, b, d, 6)),
+      text(b),
+      text(d),
+      show(leaves(a, d, 6)),
+      text(a),
+      text(d),
+    );
   }
 }

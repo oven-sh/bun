@@ -9,7 +9,13 @@ exports.change = function () {
     return "size " + list.length;
   };
   exports.version = "two";
-  exports.names = { 0: "a", length: 1, join: function () { return "own join"; } };
+  exports.names = {
+    0: "a",
+    length: 1,
+    join: function () {
+      return "own join";
+    },
+  };
   exports.extra = function () {
     return "extra";
   };

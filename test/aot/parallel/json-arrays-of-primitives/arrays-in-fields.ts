@@ -21,7 +21,7 @@ const arrays: unknown[][] = [
   [],
   ["a"],
   ["a", "b", "c"],
-  ["quote \" and \\ and \n"],
+  ['quote " and \\ and \n'],
   ["é", "ÿ"],
   ["中", "a"],
   ["\ud800"],

@@ -1,1 +1,3 @@
-exports.put = function (holder, key, value) { holder[key] = value; };
+exports.put = function (holder, key, value) {
+  holder[key] = value;
+};

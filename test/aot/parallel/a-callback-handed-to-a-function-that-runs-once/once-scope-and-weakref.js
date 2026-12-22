@@ -12,7 +12,10 @@ const ref = main();
 let turns = 0;
 const ask = () => {
   Bun.gc(true);
-  if (++turns < 5) { setTimeout(ask, 1); return; }
+  if (++turns < 5) {
+    setTimeout(ask, 1);
+    return;
+  }
   console.log(ref.deref() === undefined, process.memoryUsage().arrayBuffers < 10_000_000);
 };
 setTimeout(ask, 1);

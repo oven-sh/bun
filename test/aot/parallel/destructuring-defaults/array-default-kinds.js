@@ -1,6 +1,6 @@
 // Array patterns over an iterator that logs every step, with a default of every kind: literals, functions, locals, `this`, containers and built-in constants, and defaults that run code, which keep their place between the steps.
 const log = [];
-const note = (text) => {
+const note = text => {
   log.push(text);
   return text;
 };
@@ -124,12 +124,25 @@ function conversions(x) {
 }
 
 function classes(x) {
-  const [anonymous = class {}, named = class Inner {}, computed = class { [note("class key")]() {} }] = x;
+  const [
+    anonymous = class {},
+    named = class Inner {},
+    computed = class {
+      [note("class key")]() {}
+    },
+  ] = x;
   return [anonymous, named, computed];
 }
 
 function throwing(x) {
-  const [a, b = note("default b"), c = (() => { throw new RangeError("default c"); })(), d = note("default d")] = x;
+  const [
+    a,
+    b = note("default b"),
+    c = (() => {
+      throw new RangeError("default c");
+    })(),
+    d = note("default d"),
+  ] = x;
   return [a, b, c, d];
 }
 

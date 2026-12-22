@@ -38,6 +38,24 @@ row("untouched", () => [read(), attack.typeAtGlobalPath(["process", "mainModule"
 row("an exported object", () => [attack.storeAtGlobalPath([...path, "state"], "x", 10), read()]);
 row("an export", () => [attack.storeAtGlobalPath(path, "limit", 50), read(), module.exports.limit]);
 row("an exported function", () => [attack.callMethodAtGlobalPath(path, "bump", 3), calls]);
-row("an exported function inside a loop", () => { let sum = 0; for (let round = 0; round < 50; round++) { sum += calls; attack.callMethodAtGlobalPath(path, "bump", 1); sum += calls; } return sum; });
-row("an exported class", () => [attack.storeAtGlobalPath([...path, "Point", "prototype"], "sum", function () { return -1; }), read()]);
-row("the exports object is replaced", () => [attack.storeAtGlobalPath(["process", "mainModule"], "exports", { limit: 7 }), module.exports.limit, exports.limit, read()]);
+row("an exported function inside a loop", () => {
+  let sum = 0;
+  for (let round = 0; round < 50; round++) {
+    sum += calls;
+    attack.callMethodAtGlobalPath(path, "bump", 1);
+    sum += calls;
+  }
+  return sum;
+});
+row("an exported class", () => [
+  attack.storeAtGlobalPath([...path, "Point", "prototype"], "sum", function () {
+    return -1;
+  }),
+  read(),
+]);
+row("the exports object is replaced", () => [
+  attack.storeAtGlobalPath(["process", "mainModule"], "exports", { limit: 7 }),
+  module.exports.limit,
+  exports.limit,
+  read(),
+]);

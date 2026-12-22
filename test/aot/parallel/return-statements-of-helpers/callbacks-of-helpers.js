@@ -26,11 +26,25 @@ const cost = item => item.price * item.count;
 let total = 0;
 for (let k = 0; k < 300; k++) total += weightOf(items, cost);
 console.log(total, weightOf([], cost), weightOf(null, cost));
-console.log(weightOf([{ price: "a", count: 1 }], cost), weightOf([{ price: 1n, count: 2n }], cost), weightOf([{ price: 2, count: undefined }, { price: 1, count: 1 }], cost));
+console.log(
+  weightOf([{ price: "a", count: 1 }], cost),
+  weightOf([{ price: 1n, count: 2n }], cost),
+  weightOf(
+    [
+      { price: 2, count: undefined },
+      { price: 1, count: 1 },
+    ],
+    cost,
+  ),
+);
 try {
   weightOf([items[1], null], cost);
 } catch (error) {
   console.log(error instanceof TypeError);
 }
 const frozen = Object.freeze([items[3], items[4]]);
-console.log(weightOf(frozen, cost), weightOf([items[1], , items[2]].filter(Boolean), cost), weightOf(new (class extends Array {})(items[7], items[8]), cost));
+console.log(
+  weightOf(frozen, cost),
+  weightOf([items[1], , items[2]].filter(Boolean), cost),
+  weightOf(new (class extends Array {})(items[7], items[8]), cost),
+);

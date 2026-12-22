@@ -22,7 +22,10 @@ Object.defineProperty(Candle.prototype, "wax", {
   },
 });
 const early = new Candle();
-print(attempt(() => (early.wax = 3)), early.wax);
+print(
+  attempt(() => (early.wax = 3)),
+  early.wax,
+);
 Object.defineProperty(Candle.prototype, "wax", {
   configurable: true,
   set: function (value) {
@@ -66,8 +69,16 @@ function run(holders, times) {
   return sum;
 }
 const holders = [new Holder(), new Holder(), new Holder()];
-print(run(holders, 50), holders.map(holder => holder.light));
-print(attempt(() => (early.wax = 4)), early.wax, attempt(() => (early.wick = 4)), early.wick);
+print(
+  run(holders, 50),
+  holders.map(holder => holder.light),
+);
+print(
+  attempt(() => (early.wax = 4)),
+  early.wax,
+  attempt(() => (early.wick = 4)),
+  early.wick,
+);
 
 class Point {
   constructor(x) {
@@ -97,16 +108,36 @@ function move(points, times) {
   return sum;
 }
 const points = [new Point(1), new Point(2)];
-print(move(points, 30), points.map(point => point.stores));
+print(
+  move(points, 30),
+  points.map(point => point.stores),
+);
 
 Object.defineProperty(holders[1].candle, "wax", { value: 5, writable: true, configurable: true });
-print(run(holders, 9), holders.map(holder => holder.light), holders[1].candle._wax);
+print(
+  run(holders, 9),
+  holders.map(holder => holder.light),
+  holders[1].candle._wax,
+);
 Object.defineProperty(Point.prototype, "x", { get: undefined });
-print(move(points, 4), points.map(point => point.stores));
+print(
+  move(points, 4),
+  points.map(point => point.stores),
+);
 Object.defineProperty(Point.prototype, "x", { get: () => 2, set: undefined });
-print(attempt(() => move(points, 4)), points[0].x);
+print(
+  attempt(() => move(points, 4)),
+  points[0].x,
+);
 delete Candle.prototype.wax;
-print(run(holders, 9), holders.map(holder => holder.light), Object.keys(holders[0].candle));
+print(
+  run(holders, 9),
+  holders.map(holder => holder.light),
+  Object.keys(holders[0].candle),
+);
 Object.defineProperty(Candle.prototype, "wick", { value: 8, writable: false });
-print(attempt(() => run(holders, 9)), holders[0].candle.wick);
+print(
+  attempt(() => run(holders, 9)),
+  holders[0].candle.wick,
+);
 console.log(printed.join("\n"));

@@ -16,7 +16,11 @@ function withLocalClass() {
   return new TextEncoder().encode("literal");
 }
 function withLocalTypedArray() {
-  const Uint8Array = { fromBase64: (input: string) => "a local Uint8Array got " + input, fromHex: (input: string) => "hex " + input, of: (...numbers: number[]) => numbers.length };
+  const Uint8Array = {
+    fromBase64: (input: string) => "a local Uint8Array got " + input,
+    fromHex: (input: string) => "hex " + input,
+    of: (...numbers: number[]) => numbers.length,
+  };
   return [Uint8Array.fromBase64("aGk="), Uint8Array.fromHex("6869"), Uint8Array.of(1, 2, 3)].join(" | ");
 }
 console.log(withLocalBuffer());

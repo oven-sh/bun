@@ -20,7 +20,13 @@ class Derived extends Base {
 function run(n) {
   log = [];
   const one = new Derived(n);
-  return Object.entries(one).map(([key, value]) => key + value).join() + " " + log.join(" ");
+  return (
+    Object.entries(one)
+      .map(([key, value]) => key + value)
+      .join() +
+    " " +
+    log.join(" ")
+  );
 }
 console.log(run(1));
 console.log(run(30));

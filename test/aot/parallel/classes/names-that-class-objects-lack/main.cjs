@@ -1,6 +1,10 @@
 // `module && module.__esModule ? module : { default: module }`: a class object that nobody marks lacks the name, so the wrapper is made.
 "use strict";
-var __importDefault = (this && this.__importDefault) || function (mod) { return (mod && mod.__esModule) ? mod : { "default": mod }; };
+var __importDefault =
+  (this && this.__importDefault) ||
+  function (mod) {
+    return mod && mod.__esModule ? mod : { "default": mod };
+  };
 const point_1 = __importDefault(require("./point.cjs"));
 const marked_1 = __importDefault(require("./marked.cjs"));
 const late_1 = require("./late.cjs");
@@ -20,8 +24,19 @@ class Below extends Above {}
 out.push(Below.shared, "shared" in Below);
 Above.shared = 6;
 out.push(Below.shared);
-Object.defineProperty(Above, "got", { get() { return this.name; } });
-out.push(Below.got, Below.missing, Below.toString === Function.prototype.toString, typeof Below.call, Below.length, Below.hasOwnProperty("shared"));
+Object.defineProperty(Above, "got", {
+  get() {
+    return this.name;
+  },
+});
+out.push(
+  Below.got,
+  Below.missing,
+  Below.toString === Function.prototype.toString,
+  typeof Below.call,
+  Below.length,
+  Below.hasOwnProperty("shared"),
+);
 class Other {}
 Object.setPrototypeOf(Other, { inherited: 7 });
 out.push(Other.inherited, Other.missing);
@@ -29,11 +44,10 @@ class Elements extends Array {}
 out.push(typeof Elements.from, Elements.missing);
 
 function run(turns) {
-    let sum = new point_1.default(0, 0);
-    const step = new point_1.default(1, 2);
-    for (let turn = 0; turn < turns; turn++)
-        sum = sum.add(step);
-    return sum.x + sum.y;
+  let sum = new point_1.default(0, 0);
+  const step = new point_1.default(1, 2);
+  for (let turn = 0; turn < turns; turn++) sum = sum.add(step);
+  return sum.x + sum.y;
 }
 out.push(run(1000));
 console.log(out.join("\n"));

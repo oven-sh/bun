@@ -40,32 +40,60 @@ const kinds: { type: string; value: (i: number) => string }[] = [
   { type: "number | undefined", value: i => (i % 2 ? `${i}` : "undefined") },
 ];
 
-const holders = ["literal", "fields", "constructor", "levels", "function", "grown", "prototype data", "statics", "methods"] as const;
+const holders = [
+  "literal",
+  "fields",
+  "constructor",
+  "levels",
+  "function",
+  "grown",
+  "prototype data",
+  "statics",
+  "methods",
+] as const;
 
 function oneCase(random: Random, k: number): string {
   const holder = random.pick(holders);
-  const count = random.chance(0.6) ? random.pick([32, 64, 64, 64, 128, 256]) + random.between(-3, 5) : random.between(30, 300);
+  const count = random.chance(0.6)
+    ? random.pick([32, 64, 64, 64, 128, 256]) + random.between(-3, 5)
+    : random.between(30, 300);
   // One type for all, a few types, or every type: narrow members are packed, so offsets depend on the mix.
   const mix = random.pick([1, 2, 3, kinds.length]);
   const mine = Array.from({ length: mix }, () => random.below(kinds.length));
   const members = Array.from({ length: count }, (_, i) => {
     const isSymbol = holder !== "statics" && random.chance(0.06);
-    return { key: isSymbol ? `[y${k}_${i}]` : `f${i}`, read: isSymbol ? `[y${k}_${i}]` : `.f${i}`, text: isSymbol ? `y${k}_${i}` : `"f${i}"`, isSymbol, kind: kinds[mine[random.below(mix)]], i };
+    return {
+      key: isSymbol ? `[y${k}_${i}]` : `f${i}`,
+      read: isSymbol ? `[y${k}_${i}]` : `.f${i}`,
+      text: isSymbol ? `y${k}_${i}` : `"f${i}"`,
+      isSymbol,
+      kind: kinds[mine[random.below(mix)]],
+      i,
+    };
   });
-  const lines: string[] = members.filter(member => member.isSymbol).map(member => `const ${member.text} = Symbol("${member.text}");`);
+  const lines: string[] = members
+    .filter(member => member.isSymbol)
+    .map(member => `const ${member.text} = Symbol("${member.text}");`);
   const value = (member: (typeof members)[number]) => member.kind.value(member.i);
   let typed = `H${k}`;
   let make = `new H${k}()`;
   switch (holder) {
     case "literal":
-      lines.push(`function make${k}() {\n  return { ${members.map(member => `${member.key}: (${value(member)}) as ${member.kind.type}`).join(", ")} };\n}`, `type H${k} = ReturnType<typeof make${k}>;`);
+      lines.push(
+        `function make${k}() {\n  return { ${members.map(member => `${member.key}: (${value(member)}) as ${member.kind.type}`).join(", ")} };\n}`,
+        `type H${k} = ReturnType<typeof make${k}>;`,
+      );
       make = `make${k}()`;
       break;
     case "fields":
-      lines.push(`class H${k} {\n${members.map(member => `  ${member.key}: ${member.kind.type} = ${value(member)};`).join("\n")}\n}`);
+      lines.push(
+        `class H${k} {\n${members.map(member => `  ${member.key}: ${member.kind.type} = ${value(member)};`).join("\n")}\n}`,
+      );
       break;
     case "constructor":
-      lines.push(`class H${k} {\n${members.map(member => `  ${member.key}: ${member.kind.type};`).join("\n")}\n  constructor() {\n${members.map(member => `    this${member.read} = ${value(member)};`).join("\n")}\n  }\n}`);
+      lines.push(
+        `class H${k} {\n${members.map(member => `  ${member.key}: ${member.kind.type};`).join("\n")}\n  constructor() {\n${members.map(member => `    this${member.read} = ${value(member)};`).join("\n")}\n  }\n}`,
+      );
       break;
     case "levels": {
       const cuts = [0, Math.floor(count / 3), Math.floor((2 * count) / 3), count];
@@ -73,27 +101,38 @@ function oneCase(random: Random, k: number): string {
       break;
     }
     case "function":
-      lines.push(`function H${k}(this: any) {\n${members.map(member => `  this${member.read} = ${value(member)};`).join("\n")}\n}`);
+      lines.push(
+        `function H${k}(this: any) {\n${members.map(member => `  this${member.read} = ${value(member)};`).join("\n")}\n}`,
+      );
       typed = "any";
       make = `new (H${k} as any)()`;
       break;
     case "grown":
-      lines.push(`function make${k}(): any {\n  const o: any = {};\n${members.map(member => `  o${member.read} = ${value(member)};`).join("\n")}\n  return o;\n}`);
+      lines.push(
+        `function make${k}(): any {\n  const o: any = {};\n${members.map(member => `  o${member.read} = ${value(member)};`).join("\n")}\n  return o;\n}`,
+      );
       typed = "any";
       make = `make${k}()`;
       break;
     case "prototype data":
-      lines.push(`class H${k} {}`, `Object.assign(H${k}.prototype, { ${members.map(member => `${member.key}: ${value(member)}`).join(", ")} });`);
+      lines.push(
+        `class H${k} {}`,
+        `Object.assign(H${k}.prototype, { ${members.map(member => `${member.key}: ${value(member)}`).join(", ")} });`,
+      );
       typed = "any";
       make = `H${k}.prototype`;
       break;
     case "statics":
-      lines.push(`class H${k} {\n${members.map(member => `  static ${member.key}: ${member.kind.type} = ${value(member)};`).join("\n")}\n}`);
+      lines.push(
+        `class H${k} {\n${members.map(member => `  static ${member.key}: ${member.kind.type} = ${value(member)};`).join("\n")}\n}`,
+      );
       typed = `typeof H${k}`;
       make = `H${k}`;
       break;
     case "methods":
-      lines.push(`class H${k} {\n${members.map(member => (member.i % 2 ? `  get ${member.key}(): ${member.kind.type} {\n    return ${value(member)};\n  }` : `  ${member.key}(): ${member.kind.type} {\n    return ${value(member)};\n  }`)).join("\n")}\n}`);
+      lines.push(
+        `class H${k} {\n${members.map(member => (member.i % 2 ? `  get ${member.key}(): ${member.kind.type} {\n    return ${value(member)};\n  }` : `  ${member.key}(): ${member.kind.type} {\n    return ${value(member)};\n  }`)).join("\n")}\n}`,
+      );
       typed = "any";
       make = `H${k}.prototype`;
   }
@@ -108,7 +147,14 @@ function oneCase(random: Random, k: number): string {
   // and similar boundaries.
   const near = [count - 1, ...[30, 31, 32, 62, 63, 64, 65, 66, 67, 127, 128, 129, 255, 256].filter(i => i < count)];
   const at = () => members[random.chance(0.8) ? random.pick(near) : random.below(count)];
-  const receivers = [`h`, `Object.create(h)`, `Object.create(Object.create(h))`, `{ __proto__: h, own: 1 }`, `new (class Below${k} { own = 1; static { Object.setPrototypeOf(this.prototype, h); } })()`, `Object.freeze(Object.create(h))`];
+  const receivers = [
+    `h`,
+    `Object.create(h)`,
+    `Object.create(Object.create(h))`,
+    `{ __proto__: h, own: 1 }`,
+    `new (class Below${k} { own = 1; static { Object.setPrototypeOf(this.prototype, h); } })()`,
+    `Object.freeze(Object.create(h))`,
+  ];
   const chosen = receivers.filter((_, index) => index === 0 || random.chance(0.5));
   const turns = random.pick([1, 3, 300, 300, count < 100 ? 4000 : 1000]);
   const [a, b, c] = [at(), at(), at()];

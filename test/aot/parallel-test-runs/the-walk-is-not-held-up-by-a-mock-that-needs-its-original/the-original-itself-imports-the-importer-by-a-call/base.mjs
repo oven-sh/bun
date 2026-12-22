@@ -4,4 +4,7 @@ export class Base {
     return "real";
   }
 }
-export const later = import("./rung.mjs").then(found => found.one, error => error.name);
+export const later = import("./rung.mjs").then(
+  found => found.one,
+  error => error.name,
+);

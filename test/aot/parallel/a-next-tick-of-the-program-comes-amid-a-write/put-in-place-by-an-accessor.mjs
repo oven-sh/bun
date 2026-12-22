@@ -2,10 +2,27 @@
 import http from "node:http";
 const original = process.nextTick;
 const turn = () => new Promise(resolve => setImmediate(resolve));
-let name = "", at = 1, seen = [], reads = 0;
+let name = "",
+  at = 1,
+  seen = [],
+  reads = 0;
 function replaceNextTick(req, res) {
   process.nextTick = function (callback, ...all) {
-    seen.push((callback.name || "(anonymous)") + " " + all.map(one => (one === res ? "res" : one === req ? "req" : typeof one === "object" && one !== null ? one.constructor.name : typeof one)).join(","));
+    seen.push(
+      (callback.name || "(anonymous)") +
+        " " +
+        all
+          .map(one =>
+            one === res
+              ? "res"
+              : one === req
+                ? "req"
+                : typeof one === "object" && one !== null
+                  ? one.constructor.name
+                  : typeof one,
+          )
+          .join(","),
+    );
     return original.call(this, callback, ...all);
   };
 }

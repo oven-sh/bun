@@ -10,9 +10,13 @@ function make() {
   return { run, same: () => last === Math.max };
 }
 const made = make();
-let total = 0, missed = 0;
+let total = 0,
+  missed = 0;
 for (let turn = 0; turn < 300; turn++) {
-  try { total += made.run(turn % 50 === 49 ? undefined : Math.max); }
-  catch (error) { missed += error.name === "TypeError" ? 1 : 100; }
+  try {
+    total += made.run(turn % 50 === 49 ? undefined : Math.max);
+  } catch (error) {
+    missed += error.name === "TypeError" ? 1 : 100;
+  }
 }
 console.log(total, missed, made.same());

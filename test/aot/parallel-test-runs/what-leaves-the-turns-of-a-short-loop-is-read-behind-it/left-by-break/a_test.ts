@@ -4,7 +4,10 @@ const unseen = (x: any): any => [x][JSON.parse("0")];
 class Item {
   flags: number = 0;
   kind: number = 0;
-  constructor(flags: number, kind: number) { this.flags = flags; this.kind = kind; }
+  constructor(flags: number, kind: number) {
+    this.flags = flags;
+    this.kind = kind;
+  }
 }
 function firstBad(items: Item[], j: number, limit: number, rounds: number): number {
   let work = 0;
@@ -47,5 +50,10 @@ test("the counter is read behind the loop", () => {
 test("three values are read behind the loop", () => {
   let sum = 0;
   for (let r = 0; r < 300; r++) sum += eachTurnItsOwn(good, r & 1, 1000, two);
-  console.log(sum, eachTurnItsOwn(odd, 0, 1000, two), eachTurnItsOwn(mixed, 0, 1000, two), eachTurnItsOwn(mixed, 1, 1000, two));
+  console.log(
+    sum,
+    eachTurnItsOwn(odd, 0, 1000, two),
+    eachTurnItsOwn(mixed, 0, 1000, two),
+    eachTurnItsOwn(mixed, 1, 1000, two),
+  );
 });

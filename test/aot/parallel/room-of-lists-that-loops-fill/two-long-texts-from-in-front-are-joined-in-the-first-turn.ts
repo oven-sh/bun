@@ -6,5 +6,9 @@ function fill(a: string, b: string) {
 let long = "ab";
 for (let turn = 0; turn < 29; turn++) long = long + long;
 let said = "none";
-try { fill(long, long); } catch (e) { said = (e as Error).name; }
+try {
+  fill(long, long);
+} catch (e) {
+  said = (e as Error).name;
+}
 console.log(said, process.memoryUsage().rss > 800000000);

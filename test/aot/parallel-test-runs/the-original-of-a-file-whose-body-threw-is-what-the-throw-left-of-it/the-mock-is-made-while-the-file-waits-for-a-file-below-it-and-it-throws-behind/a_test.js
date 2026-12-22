@@ -4,8 +4,13 @@ import { test, mock, jest } from "bun:test";
 
 test("v5", async () => {
   let open;
-  globalThis.gate = new Promise(resolve => { open = resolve; });
-  const loading = import("./lib.mjs").then(() => "loaded", error => error.message);
+  globalThis.gate = new Promise(resolve => {
+    open = resolve;
+  });
+  const loading = import("./lib.mjs").then(
+    () => "loaded",
+    error => error.message,
+  );
   await null;
   mock.module("./lib.mjs", () => ({ mocked: 1 }));
   open();

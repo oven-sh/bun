@@ -9,7 +9,19 @@ const eight = ["é", "É", "ß", "ÿ", "µ"];
 // Letters with and without case variants, characters that fold to 7 or 8 bits, and the characters just outside the
 // surrogate ranges.
 const sixteen = ["α", "β", "Α", "σ", "ς", "Σ", "中", "☃", "İ", "ſ", "K", "ẞ", "ﬀ", "퟿", "", "￿", "٣"];
-const pairs = ["\u{1f600}", "\u{1f60d}", "\u{1f64f}", "\u{10000}", "\u{10ffff}", "\u{1c345}", "\u{10400}", "\u{10428}", "\u{1d7d8}", "\u{20000}", "\u{1f1fa}"];
+const pairs = [
+  "\u{1f600}",
+  "\u{1f60d}",
+  "\u{1f64f}",
+  "\u{10000}",
+  "\u{10ffff}",
+  "\u{1c345}",
+  "\u{10400}",
+  "\u{10428}",
+  "\u{1d7d8}",
+  "\u{20000}",
+  "\u{1f1fa}",
+];
 const halves = ["\ud83d", "\ude00", "\ud800", "\udbff", "\udc00", "\udfff"];
 
 type Piece = { text: string; sample: () => string };
@@ -27,12 +39,21 @@ class Fitting {
   }
   anything(): string {
     const r = this.random;
-    return r.pick(r.weighted([[5, pairs], [3, sixteen], [1, halves], [1, eight], [2, seven]] as const));
+    return r.pick(
+      r.weighted([
+        [5, pairs],
+        [3, sixteen],
+        [1, halves],
+        [1, eight],
+        [2, seven],
+      ] as const),
+    );
   }
   written(character: string): string {
     const r = this.random;
     const hex = (unit: number, width: number) => unit.toString(16).padStart(width, "0");
-    const units = () => Array.from({ length: character.length }, (_, at) => "\\u" + hex(character.charCodeAt(at), 4)).join("");
+    const units = () =>
+      Array.from({ length: character.length }, (_, at) => "\\u" + hex(character.charCodeAt(at), 4)).join("");
     const point = character.codePointAt(0)!;
     return r.weighted([
       [6, () => character],
@@ -44,7 +65,15 @@ class Fitting {
   }
   literal(): Piece {
     const r = this.random;
-    const character = r.pick(r.weighted([[8, seven], [1, eight], [3, sixteen], [2, pairs], [1, halves]] as const));
+    const character = r.pick(
+      r.weighted([
+        [8, seven],
+        [1, eight],
+        [3, sixteen],
+        [2, pairs],
+        [1, halves],
+      ] as const),
+    );
     return { text: this.written(character), sample: () => character };
   }
   place(): Piece {
@@ -118,13 +147,29 @@ class Fitting {
       [1, ["{0,2}", 0, 2]],
       [open, ["{2,}", 2, 4]],
     ] as const);
-    return { text: one.text + mark + (r.chance(0.3) ? "?" : ""), sample: () => Array.from({ length: r.between(low, high) }, one.sample).join("") };
+    return {
+      text: one.text + mark + (r.chance(0.3) ? "?" : ""),
+      sample: () => Array.from({ length: r.between(low, high) }, one.sample).join(""),
+    };
   }
   grouped(depth: number): Piece {
     const r = this.random;
-    const arms = Array.from({ length: r.weighted([[5, 1], [3, 2], [1, 3]] as const) }, () => this.sequence(depth - 1, r.between(1, 3)));
+    const arms = Array.from(
+      {
+        length: r.weighted([
+          [5, 1],
+          [3, 2],
+          [1, 3],
+        ] as const),
+      },
+      () => this.sequence(depth - 1, r.between(1, 3)),
+    );
     const text = arms.map(each => each.text).join("|");
-    const kind = r.weighted([[4, "kept"], [3, "not-kept"], [2, "named"]] as const);
+    const kind = r.weighted([
+      [4, "kept"],
+      [3, "not-kept"],
+      [2, "named"],
+    ] as const);
     if (kind === "not-kept") return { text: `(?:${text})`, sample: () => r.pick(arms).sample() };
     // A group's number is the position of its opening bracket, and inner groups already have theirs, so a group that
     // contains groups is not kept.
@@ -160,13 +205,21 @@ class Fitting {
       [1, () => this.repeated(this.literal())],
       [1, () => ({ text: r.pick(["\\b", "\\B"]), sample: () => "" })],
     ];
-    if (this.groups.length) choices.push([2, () => ((at: number) => ({ text: "\\" + at, sample: () => this.groups[at - 1] }))(r.between(1, this.groups.length))]);
-    if (this.names.length) choices.push([1, () => (([name, at]: [string, number]) => ({ text: `\\k<${name}>`, sample: () => this.groups[at - 1] }))(r.pick(this.names))]);
-    if (depth > 0)
-      choices.push(
-        [3, () => this.grouped(depth)],
-        [1, () => this.repeated(this.grouped(depth))],
-      );
+    if (this.groups.length)
+      choices.push([
+        2,
+        () =>
+          ((at: number) => ({ text: "\\" + at, sample: () => this.groups[at - 1] }))(r.between(1, this.groups.length)),
+      ]);
+    if (this.names.length)
+      choices.push([
+        1,
+        () =>
+          (([name, at]: [string, number]) => ({ text: `\\k<${name}>`, sample: () => this.groups[at - 1] }))(
+            r.pick(this.names),
+          ),
+      ]);
+    if (depth > 0) choices.push([3, () => this.grouped(depth)], [1, () => this.repeated(this.grouped(depth))]);
     return r.weighted(choices)();
   }
   sequence(depth: number, length: number): Piece {
@@ -179,7 +232,8 @@ class Fitting {
   aPlaceAmongLiterals(): Piece {
     const r = this.random;
     const parts = Array.from({ length: r.between(2, 6) }, () => this.literal());
-    for (let places = r.between(1, 2); places > 0; places--) parts.splice(r.between(0, parts.length), 0, r.chance(0.8) ? this.place() : this.repeated(this.place()));
+    for (let places = r.between(1, 2); places > 0; places--)
+      parts.splice(r.between(0, parts.length), 0, r.chance(0.8) ? this.place() : this.repeated(this.place()));
     return { text: parts.map(each => each.text).join(""), sample: () => parts.map(each => each.sample()).join("") };
   }
   whole(): Piece {
@@ -191,14 +245,43 @@ class Fitting {
 
 const uses: Record<string, string> = {
   ...usesOfAnyPattern,
-  "from-every-last-index": 'attempt(() => {\n      let all = "";\n      for (let from = 0; from <= Math.min(s.length, 9); from++) {\n        re.lastIndex = from;\n        all += show(re.exec(s)) + re.lastIndex + " ";\n      }\n      return all;\n    })',
-  "sticky-from-every-last-index": 'attempt(() => {\n      const own = new RegExp(re.source, re.flags.includes("y") ? re.flags : re.flags + "y");\n      let all = "";\n      for (let from = Math.max(0, s.length - 9); from <= s.length; from++) {\n        own.lastIndex = from;\n        all += show(own.exec(s)) + own.lastIndex + " ";\n      }\n      return all;\n    })',
-  "last-index-inside-the-first-pair": "attempt(() => {\n      re.lastIndex = s.search(/[\\ud800-\\udbff][\\udc00-\\udfff]/) + 1;\n      return show(re.exec(s)) + re.lastIndex;\n    })",
+  "from-every-last-index":
+    'attempt(() => {\n      let all = "";\n      for (let from = 0; from <= Math.min(s.length, 9); from++) {\n        re.lastIndex = from;\n        all += show(re.exec(s)) + re.lastIndex + " ";\n      }\n      return all;\n    })',
+  "sticky-from-every-last-index":
+    'attempt(() => {\n      const own = new RegExp(re.source, re.flags.includes("y") ? re.flags : re.flags + "y");\n      let all = "";\n      for (let from = Math.max(0, s.length - 9); from <= s.length; from++) {\n        own.lastIndex = from;\n        all += show(own.exec(s)) + own.lastIndex + " ";\n      }\n      return all;\n    })',
+  "last-index-inside-the-first-pair":
+    "attempt(() => {\n      re.lastIndex = s.search(/[\\ud800-\\udbff][\\udc00-\\udfff]/) + 1;\n      return show(re.exec(s)) + re.lastIndex;\n    })",
   "in-16-bits-whatever-it-holds": 'attempt(() => re.exec(("\\u4e2d" + s).slice(1)))',
   "the-other-mode": 'attempt(() => new RegExp(re.source, re.flags.replace(/[uv]/, "")).exec(s))',
 };
 
-const flagSets = ["u", "u", "u", "v", "v", "iu", "iv", "su", "sv", "mu", "gu", "gu", "gv", "yu", "yv", "du", "giu", "gsu", "imsu", "dgimsuy", "dgimsvy", "", "i", "g", "s"];
+const flagSets = [
+  "u",
+  "u",
+  "u",
+  "v",
+  "v",
+  "iu",
+  "iv",
+  "su",
+  "sv",
+  "mu",
+  "gu",
+  "gu",
+  "gv",
+  "yu",
+  "yv",
+  "du",
+  "giu",
+  "gsu",
+  "imsu",
+  "dgimsuy",
+  "dgimsvy",
+  "",
+  "i",
+  "g",
+  "s",
+];
 
 export function generate(random: Random): string {
   const cases: unknown[] = [];
@@ -216,19 +299,40 @@ export function generate(random: Random): string {
     const pattern = fitting.whole();
     const some = (most: number) => Array.from({ length: random.between(0, most) }, () => fitting.anything()).join("");
     const fit = pattern.sample();
-    const kind = random.weighted([[4, "fits"], [4, "between"], [3, "false-starts"], [4, "behind-many"], [4, "damaged"], [2, "two"]] as const);
+    const kind = random.weighted([
+      [4, "fits"],
+      [4, "between"],
+      [3, "false-starts"],
+      [4, "behind-many"],
+      [4, "damaged"],
+      [2, "two"],
+    ] as const);
     kinds.push(kind);
     let unit = "";
     let many = 0;
     let tail = fit;
     if (kind === "between") tail = some(3) + fit + some(3);
-    else if (kind === "false-starts") tail = Array.from({ length: random.between(1, 4) }, () => fit.slice(0, random.between(1, Math.max(1, fit.length - 1)))).join(random.pick(["", "", " ", "\u{1f600}"])) + fit + some(1);
+    else if (kind === "false-starts")
+      tail =
+        Array.from({ length: random.between(1, 4) }, () =>
+          fit.slice(0, random.between(1, Math.max(1, fit.length - 1))),
+        ).join(random.pick(["", "", " ", "\u{1f600}"])) +
+        fit +
+        some(1);
     else if (kind === "two") tail = fit + random.pick(["", " ", "\u{1f600}", "α", "\ud83d"]) + pattern.sample();
     else if (kind === "behind-many") {
       unit = random.pick(["z", "z", "ü", "ω", "ω", "一", "\u{1f4a9}", "zω", fit.slice(0, 1)]);
       // Each unbounded repetition multiplies the time of a failing search by the length.
       const loops = (pattern.text.match(/[*+]|\{\d+,\}/g) ?? []).length;
-      many = loops >= 2 ? random.between(0, loops >= 4 ? 20 : 70) : random.weighted([[6, () => random.between(0, 70)], [1, () => random.between(250, 262)], [1, () => random.between(1018, 1030)], [1, () => random.between(4090, 4102)]] as const)();
+      many =
+        loops >= 2
+          ? random.between(0, loops >= 4 ? 20 : 70)
+          : random.weighted([
+              [6, () => random.between(0, 70)],
+              [1, () => random.between(250, 262)],
+              [1, () => random.between(1018, 1030)],
+              [1, () => random.between(4090, 4102)],
+            ] as const)();
       tail = fit + some(2);
     } else if (kind === "damaged" && fit.length) {
       const at = random.below(fit.length);
@@ -238,7 +342,11 @@ export function generate(random: Random): string {
         [2, () => fit.slice(0, at) + otherCase(fit.slice(at, at + 2)) + fit.slice(at + 2)],
         [2, () => otherCase(fit)],
         [2, () => fit.replace(/([\ud800-\udbff])([\udc00-\udfff])/, "$2$1")],
-        [2, () => fit.replace(/([\ud800-\udbff])([\udc00-\udfff])/, random.pick(["$1", "$2", "$1a$2", "$1$1$2", "$1$2$2"]))],
+        [
+          2,
+          () =>
+            fit.replace(/([\ud800-\udbff])([\udc00-\udfff])/, random.pick(["$1", "$2", "$1a$2", "$1$1$2", "$1$2$2"])),
+        ],
         [1, () => fit.slice(0, at) + fitting.anything() + fit.slice(at + 1)],
       ] as const)();
       if (random.chance(0.4)) tail = some(2) + tail + some(2);

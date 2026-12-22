@@ -4,19 +4,21 @@ const names = ["", "a", "lorem ipsum", "中"];
 function colors(n) {
   let s = 0;
   for (let k = 0; k < n; k++) {
-    const r = k & 255, g = (k * 3) & 255, b = (k >> 3) & 255;
+    const r = k & 255,
+      g = (k * 3) & 255,
+      b = (k >> 3) & 255;
     s += `rgb(${r}, ${g}, ${b})`.length;
   }
   return s;
 }
 function pairs(n) {
   let s = 0;
-  for (let k = 0; k < n; k++) s += `${k & 16383}:${(k * 7) & 65535}`.length * (k % 3 + 1);
+  for (let k = 0; k < n; k++) s += `${k & 16383}:${(k * 7) & 65535}`.length * ((k % 3) + 1);
   return s;
 }
 function named(n) {
   let s = 0;
-  for (let k = 0; k < n; k++) s = s * 3 + `${names[k & 3]}#${k & 1023}`.length & 0xffffff;
+  for (let k = 0; k < n; k++) s = (s * 3 + `${names[k & 3]}#${k & 1023}`.length) & 0xffffff;
   return s;
 }
 function joined(n) {
@@ -35,7 +37,8 @@ function edges() {
   return l.join();
 }
 function kept(n) {
-  let s = 0, last = "";
+  let s = 0,
+    last = "";
   for (let k = 0; k < n; k++) {
     const t = `${k & 63}x${k & 127}`;
     s += t.length;
@@ -43,5 +46,6 @@ function kept(n) {
   }
   return s + last;
 }
-for (const n of [0, 1, 300, 70000]) console.log(colors(n), pairs(n), named(n), joined(n), signed(n % 5000), kept(n % 1000));
+for (const n of [0, 1, 300, 70000])
+  console.log(colors(n), pairs(n), named(n), joined(n), signed(n % 5000), kept(n % 1000));
 console.log(edges());

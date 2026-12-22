@@ -5,7 +5,12 @@ if (typeof fetch !== "function") throw new Error("there is no fetch");
 console.log(fetch.name, fetch.length, Bun.fetch.name, Bun.fetch.length);
 console.log(Object.keys(fetch), Reflect.ownKeys(fetch), Object.keys(Bun.fetch));
 console.log(JSON.stringify(Object.getOwnPropertyDescriptor(fetch, "preconnect")));
-console.log(typeof fetch.preconnect, fetch.preconnect.name, fetch.preconnect.length, fetch.preconnect === Bun.fetch.preconnect);
+console.log(
+  typeof fetch.preconnect,
+  fetch.preconnect.name,
+  fetch.preconnect.length,
+  fetch.preconnect === Bun.fetch.preconnect,
+);
 console.log(Object.getPrototypeOf(fetch) === Function.prototype, "preconnect" in fetch, "other" in fetch);
 console.log(fetch);
 console.log(Bun.fetch);

@@ -6,27 +6,57 @@ const steps: { op: string; by: number }[] = JSON.parse('[{"op":"no","by":1},{"op
 const symbol = Symbol("go");
 
 const record: Record<string, (x: number) => number> = { go: x => x + 1, no: x => x * 2 };
-const literal = { go(x: number) { return x + 1; }, no(x: number) { return x * 2; }, count: 3 };
+const literal = {
+  go(x: number) {
+    return x + 1;
+  },
+  no(x: number) {
+    return x * 2;
+  },
+  count: 3,
+};
 const frozen = Object.freeze({ go: (x: number) => x - 1, no: (x: number) => x * 3 });
-const wide: Record<string, (x: number) => number> = { a: x => x, b: x => x + 2, c: x => x + 3, d: x => x + 4, e: x => x + 5, f: x => x + 6, go: x => x + 7, no: x => -x };
+const wide: Record<string, (x: number) => number> = {
+  a: x => x,
+  b: x => x + 2,
+  c: x => x + 3,
+  d: x => x + 4,
+  e: x => x + 5,
+  f: x => x + 6,
+  go: x => x + 7,
+  no: x => -x,
+};
 const bare = Object.create(null);
 bare.go = (x: number) => x + 11;
 bare.no = (x: number) => x * 11;
 class Statics {
   static step = 4;
-  static go(x: number) { return x + this.step; }
-  static no(x: number) { return x * 2; }
+  static go(x: number) {
+    return x + this.step;
+  }
+  static no(x: number) {
+    return x * 2;
+  }
 }
 class Heirs extends Statics {
-  static override no(x: number) { return x * 5; }
+  static override no(x: number) {
+    return x * 5;
+  }
 }
 class Counter {
   calls = 0;
-  go(x: number) { this.calls++; return x + this.calls; }
-  no(x: number) { return x * 2; }
+  go(x: number) {
+    this.calls++;
+    return x + this.calls;
+  }
+  no(x: number) {
+    return x * 2;
+  }
 }
 class Child extends Counter {
-  override no(x: number) { return x * 7 + this.calls; }
+  override no(x: number) {
+    return x * 7 + this.calls;
+  }
 }
 const counter = new Counter();
 const child = new Child();
@@ -37,7 +67,10 @@ const indexes: number[] = JSON.parse("[0,1,1]");
 const handlers = new Map<string, (x: number) => number>();
 handlers.set("go", x => x + 13);
 handlers.set("no", x => x * 13);
-const entries = new Map<string, (x: number) => number>([["go", x => x - 13], ["no", x => -x]]);
+const entries = new Map<string, (x: number) => number>([
+  ["go", x => x - 13],
+  ["no", x => -x],
+]);
 
 function show(name: string, run: () => unknown): void {
   const said: string[] = [];
@@ -86,12 +119,14 @@ function instanceMethods() {
 }
 function otherHolders() {
   let s = 0;
-  for (let i = 0; i < xs.length; i++) s += bare[names[i % 3]!](xs[i]) + (marked as any)[i & 1 ? symbol : "go"](i) + list[indexes[i % 3]!]!(i);
+  for (let i = 0; i < xs.length; i++)
+    s += bare[names[i % 3]!](xs[i]) + (marked as any)[i & 1 ? symbol : "go"](i) + list[indexes[i % 3]!]!(i);
   return s;
 }
 function maps() {
   let s = 0;
-  for (let i = 0; i < xs.length; i++) s += handlers.get(parsed)!(xs[i]!) + handlers.get(names[i % 3]!)!(i) + entries.get(steps[i % 3]!.op)!(i);
+  for (let i = 0; i < xs.length; i++)
+    s += handlers.get(parsed)!(xs[i]!) + handlers.get(names[i % 3]!)!(i) + entries.get(steps[i % 3]!.op)!(i);
   return s;
 }
 function mapChanged() {
@@ -153,5 +188,7 @@ show("missing", missing);
 show("optional", optional);
 show("copied", copied);
 let total = 0;
-for (let round = 0; round < 4; round++) for (let i = 0; i < xs.length; i++) total = (total + record[parsed]!(xs[i]!) + (Statics as any)[parsed](i) + (counter as any)[names[i % 3]!](i)) | 0;
+for (let round = 0; round < 4; round++)
+  for (let i = 0; i < xs.length; i++)
+    total = (total + record[parsed]!(xs[i]!) + (Statics as any)[parsed](i) + (counter as any)[names[i % 3]!](i)) | 0;
 console.log(total);

@@ -1,22 +1,27 @@
 const kept = [];
 function keeps(job) {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   kept.push(job);
   return work;
 }
 function calls(job) {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return job() + work;
 }
 const takers = [keeps, calls];
 function make(start, wants) {
   let total = start;
-  function add() { total++; }
+  function add() {
+    total++;
+  }
   add();
   if (wants) return () => total;
 }
 function once(take, n) {
-  let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+  let work = 0;
+  for (let i = 0; i < 2; i++) work = (work + i) | 0;
   const got = take(make(n | 0, true));
   return got + work;
 }

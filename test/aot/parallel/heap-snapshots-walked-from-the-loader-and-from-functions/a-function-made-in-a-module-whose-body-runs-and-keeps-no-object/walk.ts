@@ -15,7 +15,12 @@ export function readSnapshot() {
   const out = new Map<number, Edge[]>();
   for (let i = 0; i < snapshot.edges.length; i += 4) {
     const kind = snapshot.edgeTypes[snapshot.edges[i + 2]];
-    const name = kind === "Property" || kind === "Variable" ? snapshot.edgeNames[snapshot.edges[i + 3]] : kind === "Index" ? String(snapshot.edges[i + 3]) : "";
+    const name =
+      kind === "Property" || kind === "Variable"
+        ? snapshot.edgeNames[snapshot.edges[i + 3]]
+        : kind === "Index"
+          ? String(snapshot.edges[i + 3])
+          : "";
     const edge = { from: snapshot.edges[i], to: snapshot.edges[i + 1], kind, name };
     const list = out.get(edge.from);
     if (list) list.push(edge);
@@ -24,7 +29,8 @@ export function readSnapshot() {
   return { classOf, labelOf, out };
 }
 
-const keptByLoader = /^(ModuleLoader|ModuleRegistryEntry|ModuleRecord|JSModuleEnvironment|ModuleNamespaceObject|JSLexicalEnvironment)$/;
+const keptByLoader =
+  /^(ModuleLoader|ModuleRegistryEntry|ModuleRecord|JSModuleEnvironment|ModuleNamespaceObject|JSLexicalEnvironment)$/;
 const scope = /^(JSModuleEnvironment|JSLexicalEnvironment)$/;
 
 // From the module loader that the global object points at, along edges without a name, through what a loader keeps for its modules; and every scope of a call whose parent is among them.
@@ -33,15 +39,24 @@ export function scopesOfLoadedModules({ classOf, out }: ReturnType<typeof readSn
   const queue: number[] = [];
   for (const [node, name] of classOf) {
     if (name !== "GlobalObject") continue;
-    for (const edge of out.get(node) ?? []) if (classOf.get(edge.to) === "ModuleLoader" && !owned.has(edge.to)) (owned.add(edge.to), queue.push(edge.to));
+    for (const edge of out.get(node) ?? [])
+      if (classOf.get(edge.to) === "ModuleLoader" && !owned.has(edge.to)) (owned.add(edge.to), queue.push(edge.to));
   }
   for (let head = 0; head < queue.length; head++)
     for (const edge of out.get(queue[head]) ?? [])
-      if (edge.kind === "Internal" && keptByLoader.test(classOf.get(edge.to) ?? "") && !owned.has(edge.to)) (owned.add(edge.to), queue.push(edge.to));
-  for (let grew = true; grew; ) {
+      if (edge.kind === "Internal" && keptByLoader.test(classOf.get(edge.to) ?? "") && !owned.has(edge.to))
+        (owned.add(edge.to), queue.push(edge.to));
+  for (let grew = true; grew;) {
     grew = false;
     for (const [node, name] of classOf)
-      if (name === "JSLexicalEnvironment" && !owned.has(node) && (out.get(node) ?? []).some(edge => edge.kind === "Internal" && scope.test(classOf.get(edge.to) ?? "") && owned.has(edge.to))) (owned.add(node), (grew = true));
+      if (
+        name === "JSLexicalEnvironment" &&
+        !owned.has(node) &&
+        (out.get(node) ?? []).some(
+          edge => edge.kind === "Internal" && scope.test(classOf.get(edge.to) ?? "") && owned.has(edge.to),
+        )
+      )
+        (owned.add(node), (grew = true));
   }
   return owned;
 }
@@ -53,7 +68,9 @@ export function variablesOfLoadedModules(names: string[]): string {
   return names
     .map(name => {
       const classes = new Set<string>();
-      for (const node of owned) for (const edge of snapshot.out.get(node) ?? []) if (edge.kind === "Variable" && edge.name === name) classes.add(snapshot.classOf.get(edge.to) ?? "?");
+      for (const node of owned)
+        for (const edge of snapshot.out.get(node) ?? [])
+          if (edge.kind === "Variable" && edge.name === name) classes.add(snapshot.classOf.get(edge.to) ?? "?");
       return name + "=" + [...classes].sort().join("+");
     })
     .join(" ");
@@ -64,12 +81,18 @@ export function functionsHeldUnder(mark: string): string[] {
   const snapshot = readSnapshot();
   const owned = scopesOfLoadedModules(snapshot);
   let start = -1;
-  for (const edges of snapshot.out.values()) for (const edge of edges) if (edge.kind === "Property" && edge.name === mark) start = edge.to;
+  for (const edges of snapshot.out.values())
+    for (const edge of edges) if (edge.kind === "Property" && edge.name === mark) start = edge.to;
   const lines: string[] = [];
   for (const edge of snapshot.out.get(start) ?? []) {
     if (edge.kind !== "Property" || !(snapshot.classOf.get(edge.to) ?? "").endsWith("Function")) continue;
     const leads = (snapshot.out.get(edge.to) ?? []).some(next => owned.has(next.to));
-    lines.push(edge.name + ": label " + JSON.stringify(snapshot.labelOf.get(edge.to)) + (leads ? ", leads to a scope of a loaded module" : ", leads to no scope"));
+    lines.push(
+      edge.name +
+        ": label " +
+        JSON.stringify(snapshot.labelOf.get(edge.to)) +
+        (leads ? ", leads to a scope of a loaded module" : ", leads to no scope"),
+    );
   }
   return lines.sort();
 }
@@ -78,15 +101,20 @@ export function functionsHeldUnder(mark: string): string[] {
 export function variablesBehindFunction(mark: string, names: string[]): string {
   const { classOf, out } = readSnapshot();
   let start = -1;
-  for (const edges of out.values()) for (const edge of edges) if (edge.kind === "Property" && edge.name === mark) start = edge.to;
+  for (const edges of out.values())
+    for (const edge of edges) if (edge.kind === "Property" && edge.name === mark) start = edge.to;
   const scopes = new Set<number>();
   const queue = [start];
   for (let head = 0; head < queue.length; head++)
-    for (const edge of out.get(queue[head]) ?? []) if (edge.kind === "Internal" && scope.test(classOf.get(edge.to) ?? "") && !scopes.has(edge.to)) (scopes.add(edge.to), queue.push(edge.to));
+    for (const edge of out.get(queue[head]) ?? [])
+      if (edge.kind === "Internal" && scope.test(classOf.get(edge.to) ?? "") && !scopes.has(edge.to))
+        (scopes.add(edge.to), queue.push(edge.to));
   return names
     .map(name => {
       const classes = new Set<string>();
-      for (const node of scopes) for (const edge of out.get(node) ?? []) if (edge.kind === "Variable" && edge.name === name) classes.add(classOf.get(edge.to) ?? "?");
+      for (const node of scopes)
+        for (const edge of out.get(node) ?? [])
+          if (edge.kind === "Variable" && edge.name === name) classes.add(classOf.get(edge.to) ?? "?");
       return name + "=" + [...classes].sort().join("+");
     })
     .join(" ");

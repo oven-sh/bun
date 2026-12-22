@@ -6,8 +6,16 @@ delete native.on;
 delete native.emit;
 console.log(process.on === EventEmitter.prototype.on, process.listenerCount === EventEmitter.prototype.listenerCount);
 let heard = 0;
-process.on("madeUp", amount => { heard += amount; });
-console.log(process.listenerCount("madeUp"), process.emit("madeUp", 3), heard, typeof process._events, process._eventsCount);
+process.on("madeUp", amount => {
+  heard += amount;
+});
+console.log(
+  process.listenerCount("madeUp"),
+  process.emit("madeUp", 3),
+  heard,
+  typeof process._events,
+  process._eventsCount,
+);
 // DECLARED: docs/compiler/compatibility.mdx, "Built-in objects are read-only": the members of the native prototype are locked in a compiled executable: the lock refuses the delete when it runs.
 /* Output:
 exit code 1

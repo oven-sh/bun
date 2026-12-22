@@ -3,9 +3,17 @@
 // COUNT: operation:operationAOTFillSiteCache = 0
 "use strict";
 const turns = +(process.argv[2] ?? 300);
-class Named extends Error { constructor(message, code) { super(message); this.name = "Named"; this.code = code; } }
+class Named extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = "Named";
+    this.code = code;
+  }
+}
 const fault = new Named("went wrong", 7);
-function read(e) { return e.code + e.name.length; }
+function read(e) {
+  return e.code + e.name.length;
+}
 let sum = 0;
 for (let t = 0; t < turns; t++) sum += read(fault);
 console.log("SAID", "named", sum, fault.name, String(fault));

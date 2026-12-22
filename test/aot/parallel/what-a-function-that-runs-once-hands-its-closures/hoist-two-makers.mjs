@@ -1,4 +1,4 @@
-const lay = (x) => ({ x, y: { z: x + 1 } });
+const lay = x => ({ x, y: { z: x + 1 } });
 function maker(box) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

@@ -11,4 +11,7 @@ function callOwn(holder, word, text) {
   if (Object.hasOwn({ require: 1, eval: 1 }, word)) return holder[word](text);
   return "no such word";
 }
-console.log(call(held, JSON.parse('"eval"'), JSON.parse('"6 * 7"')), callOwn(held, JSON.parse('"eval"'), JSON.parse('"6 * 6"')));
+console.log(
+  call(held, JSON.parse('"eval"'), JSON.parse('"6 * 7"')),
+  callOwn(held, JSON.parse('"eval"'), JSON.parse('"6 * 6"')),
+);

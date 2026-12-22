@@ -1,6 +1,12 @@
 const kept: Array<() => number> = [];
 const seen = new Set<unknown>();
-function note(f: () => number, keep: boolean): number { if (keep) { seen.add(f); kept.push(() => seen.size); } return f(); }
+function note(f: () => number, keep: boolean): number {
+  if (keep) {
+    seen.add(f);
+    kept.push(() => seen.size);
+  }
+  return f();
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
   const answer = note(() => ++held, keep);

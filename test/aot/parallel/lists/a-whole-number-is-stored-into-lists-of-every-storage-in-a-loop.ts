@@ -23,10 +23,23 @@ const made: Record<string, () => unknown[]> = {
   fractions: () => [0.5, 1.5, 2.5].map(x => x * 2 + 0.25),
   mixed: () => [1, "two", 3.5, null, undefined],
   empty: () => [],
-  holes: () => { const l: unknown[] = [1, 2, 3, 4]; delete l[1]; return l; },
-  holesOfTexts: () => { const l: unknown[] = ["a", "b", "c"]; delete l[2]; return l; },
+  holes: () => {
+    const l: unknown[] = [1, 2, 3, 4];
+    delete l[1];
+    return l;
+  },
+  holesOfTexts: () => {
+    const l: unknown[] = ["a", "b", "c"];
+    delete l[2];
+    return l;
+  },
   byLength: () => new Array(4),
-  sparse: () => { const l: unknown[] = []; l[2000] = 1; l.length = 5; return l; },
+  sparse: () => {
+    const l: unknown[] = [];
+    l[2000] = 1;
+    l.length = 5;
+    return l;
+  },
 };
 for (let round = 0; round < 3; round++) {
   for (const name of Object.keys(made)) {
@@ -36,15 +49,23 @@ for (let round = 0; round < 3; round++) {
   }
 }
 for (let round = 0; round < 3; round++) {
-  const a = literalOfInt32s(), b = literalOfTexts(), c = literalOfFractions();
-  fill(a); fill(b); fill(c);
+  const a = literalOfInt32s(),
+    b = literalOfTexts(),
+    c = literalOfFractions();
+  fill(a);
+  fill(b);
+  fill(c);
   show("written", [a, b, c]);
   show("made anew", [literalOfInt32s(), literalOfTexts(), literalOfFractions()]);
 }
 for (const make of [literalOfInt32s, literalOfTexts, made.objects!]) {
   const frozen = Object.freeze(make());
   let said = "stored";
-  try { fill(frozen as unknown[]); } catch (error) { said = (error as Error).constructor.name; }
+  try {
+    fill(frozen as unknown[]);
+  } catch (error) {
+    said = (error as Error).constructor.name;
+  }
   show(said, frozen);
   const sealed = Object.seal(make());
   fill(sealed);
@@ -61,7 +82,15 @@ for (const make of [literalOfInt32s, literalOfTexts, made.objects!]) {
 {
   const seen: unknown[] = [];
   const watched = ["p", "q", "r"].map(x => x) as unknown[];
-  Object.defineProperty(watched, 1, { set(v) { seen.push(v); }, get() { return "got"; }, configurable: true });
+  Object.defineProperty(watched, 1, {
+    set(v) {
+      seen.push(v);
+    },
+    get() {
+      return "got";
+    },
+    configurable: true,
+  });
   fill(watched);
   show("an accessor under an index", [watched, seen]);
 }

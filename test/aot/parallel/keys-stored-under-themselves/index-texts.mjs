@@ -1,4 +1,11 @@
-const show = (name, value) => console.log(name, JSON.stringify(value), Object.keys(value).map(key => key + ":" + typeof value[key]).join());
+const show = (name, value) =>
+  console.log(
+    name,
+    JSON.stringify(value),
+    Object.keys(value)
+      .map(key => key + ":" + typeof value[key])
+      .join(),
+  );
 
 function store(target, key) {
   target[key] = key;

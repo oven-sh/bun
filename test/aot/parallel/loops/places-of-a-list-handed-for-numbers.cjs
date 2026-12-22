@@ -46,14 +46,36 @@ for (let round = 0; round < 30; round++) {
   if (round % 8 === 0) console.log(round, answer);
 }
 console.log(digest([], 12), digest(wordsOf(5, 3), 24), digest(wordsOf(30, 77), 30), digest(wordsOf(12, 5), 0));
-console.log(digest(wordsOf(24, 9).map(word => word + 0.75), 24), digest(wordsOf(24, 9).map(word => word * 4096), 24));
-console.log(digest(Int32Array.from(wordsOf(24, 9)), 24), digest(Uint8Array.from(wordsOf(24, 9)), 24), digest(Float32Array.from(wordsOf(24, 9)), 24));
-console.log(digest(wordsOf(24, 9).map(String), 24), digest("123456789012345678901234", 24), digest([1, , 3, null, undefined, true, "7", {}, [9], NaN, Infinity, -0], 12));
+console.log(
+  digest(
+    wordsOf(24, 9).map(word => word + 0.75),
+    24,
+  ),
+  digest(
+    wordsOf(24, 9).map(word => word * 4096),
+    24,
+  ),
+);
+console.log(
+  digest(Int32Array.from(wordsOf(24, 9)), 24),
+  digest(Uint8Array.from(wordsOf(24, 9)), 24),
+  digest(Float32Array.from(wordsOf(24, 9)), 24),
+);
+console.log(
+  digest(wordsOf(24, 9).map(String), 24),
+  digest("123456789012345678901234", 24),
+  digest([1, , 3, null, undefined, true, "7", {}, [9], NaN, Infinity, -0], 12),
+);
 const gap = wordsOf(24, 9);
 delete gap[13];
 console.log(digest(gap, 24));
 const late = wordsOf(36, 9);
-Object.defineProperty(late, 14, { get() { late.length = 20; return 5; } });
+Object.defineProperty(late, 14, {
+  get() {
+    late.length = 20;
+    return 5;
+  },
+});
 console.log(digest(late, 36), late.length);
 try {
   digest([1n, 2n], 12);

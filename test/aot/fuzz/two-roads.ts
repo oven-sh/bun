@@ -40,14 +40,43 @@ const classes: Class[] = [
   { name: "SyntaxError", made: `new SyntaxError("made")`, cloned: true, thrownBy: `new RegExp("(");` },
   { name: "DOMException", made: `new DOMException("made")`, thrownBy: `atob("*");` },
   { name: "DOMException", made: `new DOMException("made")`, thrownBy: "structuredClone(() => 1);" },
-  { name: "Error", ownFunction: "captureStackTrace", made: `new Error("made")`, cloned: true, method: "toString", heir: "TypeError" },
+  {
+    name: "Error",
+    ownFunction: "captureStackTrace",
+    made: `new Error("made")`,
+    cloned: true,
+    method: "toString",
+    heir: "TypeError",
+  },
   { name: "Map", ownFunction: "groupBy", made: "new Map()", cloned: true, method: "get", species: true },
   { name: "Set", made: "new Set()", cloned: true, method: "has", species: true },
   { name: "WeakMap", made: "new WeakMap()", method: "get" },
   { name: "Date", ownFunction: "now", made: "new Date(0)", cloned: true, method: "getTime" },
-  { name: "RegExp", ownFunction: "escape", made: "/x/", cloned: true, method: "test", species: true, guardedPrototype: true },
-  { name: "Promise", ownFunction: "resolve", made: "Promise.resolve(1)", method: "then", species: true, guardedPrototype: true },
-  { name: "ArrayBuffer", ownFunction: "isView", made: "new ArrayBuffer(8)", cloned: true, method: "slice", species: true },
+  {
+    name: "RegExp",
+    ownFunction: "escape",
+    made: "/x/",
+    cloned: true,
+    method: "test",
+    species: true,
+    guardedPrototype: true,
+  },
+  {
+    name: "Promise",
+    ownFunction: "resolve",
+    made: "Promise.resolve(1)",
+    method: "then",
+    species: true,
+    guardedPrototype: true,
+  },
+  {
+    name: "ArrayBuffer",
+    ownFunction: "isView",
+    made: "new ArrayBuffer(8)",
+    cloned: true,
+    method: "slice",
+    species: true,
+  },
   { name: "Uint8Array", ownFunction: "from", made: "new Uint8Array(2)", cloned: true, heir: "Buffer" },
   { name: "Float64Array", made: "new Float64Array(2)", cloned: true },
   { name: "DataView", made: "new DataView(new ArrayBuffer(8))", cloned: true, method: "getInt8" },
@@ -85,7 +114,12 @@ const classes: Class[] = [
   { name: "Bun.S3Client", made: "Bun.s3", method: "file" },
   { name: "Bun.Transpiler", made: "new Bun.Transpiler()", method: "scan" },
   { name: "Bun.CryptoHasher", made: `new Bun.CryptoHasher("sha1")`, method: "update" },
-  { name: "Intl.NumberFormat", ownFunction: "supportedLocalesOf", made: `new Intl.NumberFormat("en")`, method: "resolvedOptions" },
+  {
+    name: "Intl.NumberFormat",
+    ownFunction: "supportedLocalesOf",
+    made: `new Intl.NumberFormat("en")`,
+    method: "resolvedOptions",
+  },
   { name: "Intl.Collator", made: `new Intl.Collator("en")`, method: "resolvedOptions" },
   { name: "Counter", ownFunction: "of", made: "new Counter()", method: "tick", heir: "Heir", own: true },
   { name: "Counter", ownFunction: "of", made: "new Counter()", method: "tick", heir: "Heir", own: true },
@@ -129,7 +163,13 @@ const handedOut: Record<string, string[]> = {
     `Promise.withResolvers()`,
     `process.memoryUsage()`,
   ],
-  "Promise": [`[(async () => {})()][0]`, `[Promise.resolve().then(() => {})][0]`, `[new Response("").text()][0]`, `[(async function* () {})().next()][0]`, `[import("node:path")][0]`],
+  "Promise": [
+    `[(async () => {})()][0]`,
+    `[Promise.resolve().then(() => {})][0]`,
+    `[new Response("").text()][0]`,
+    `[(async function* () {})().next()][0]`,
+    `[import("node:path")][0]`,
+  ],
   "Function": [
     `(() => {}).bind(null)`,
     `class {}`,
@@ -139,9 +179,19 @@ const handedOut: Record<string, string[]> = {
     `new Proxy(function () {}, {})`,
   ],
   "RegExp": [`/x/`, `RegExp("x")`],
-  "TypeError": [`await (async () => { null.x; })().catch(e => e)`, `(() => { try { [].reduce(() => 0); } catch (e) { return e; } })()`, `(() => { try { Symbol() + ""; } catch (e) { return e; } })()`],
-  "RangeError": [`(() => { try { BigInt(1.5); } catch (e) { return e; } })()`, `(() => { try { (1).toFixed(101); } catch (e) { return e; } })()`],
-  "SyntaxError": [`await new Response("{").json().catch(e => e)`, `(() => { try { BigInt("x"); } catch (e) { return e; } })()`],
+  "TypeError": [
+    `await (async () => { null.x; })().catch(e => e)`,
+    `(() => { try { [].reduce(() => 0); } catch (e) { return e; } })()`,
+    `(() => { try { Symbol() + ""; } catch (e) { return e; } })()`,
+  ],
+  "RangeError": [
+    `(() => { try { BigInt(1.5); } catch (e) { return e; } })()`,
+    `(() => { try { (1).toFixed(101); } catch (e) { return e; } })()`,
+  ],
+  "SyntaxError": [
+    `await new Response("{").json().catch(e => e)`,
+    `(() => { try { BigInt("x"); } catch (e) { return e; } })()`,
+  ],
   "DOMException": [`AbortSignal.abort().reason`, `await crypto.subtle.digest("nope", new Uint8Array(1)).catch(e => e)`],
   "String": [`String(1)`, `(1).toString()`, "`t${1}`", `typeof 1`],
   "Number": [`"a".length`, `+"1"`, `Math.max(1, 2)`],
@@ -150,18 +200,36 @@ const handedOut: Record<string, string[]> = {
   "BigInt": [`BigInt(1)`, `process.hrtime.bigint()`],
   "Map": [`Map.groupBy([1], () => 1)`, `structuredClone(new Map())`],
   "Set": [`new Set([1]).union(new Set())`, `structuredClone(new Set())`],
-  "ArrayBuffer": [`new Uint8Array(2).buffer`, `new ArrayBuffer(8).slice(0)`, `await new Blob(["a"]).arrayBuffer()`, `new TextEncoder().encode("a").buffer`],
-  "Uint8Array": [`new TextEncoder().encode("a")`, `await new Blob(["a"]).bytes()`, `new Uint8Array(2).subarray(0)`, `Uint8Array.from([1])`, `Bun.gzipSync("a")`],
+  "ArrayBuffer": [
+    `new Uint8Array(2).buffer`,
+    `new ArrayBuffer(8).slice(0)`,
+    `await new Blob(["a"]).arrayBuffer()`,
+    `new TextEncoder().encode("a").buffer`,
+  ],
+  "Uint8Array": [
+    `new TextEncoder().encode("a")`,
+    `await new Blob(["a"]).bytes()`,
+    `new Uint8Array(2).subarray(0)`,
+    `Uint8Array.from([1])`,
+    `Bun.gzipSync("a")`,
+  ],
   "Buffer": [`Buffer.alloc(1).subarray(0)`, `Buffer.concat([])`],
   "Blob": [`new Blob(["a"]).slice(0)`, `await new Response("a").blob()`],
   "Headers": [`new Response("").headers`, `new Request("http://a.test/").headers`],
   "URLSearchParams": [`new URL("http://a.test/?a=1").searchParams`],
   "AbortSignal": [`AbortSignal.abort()`, `new Request("http://a.test/").signal`, `AbortSignal.any([])`],
-  "ReadableStream": [`new Response("a").body`, `new Blob(["a"]).stream()`, `new TransformStream().readable`, `new ReadableStream().tee()[0]`],
+  "ReadableStream": [
+    `new Response("a").body`,
+    `new Blob(["a"]).stream()`,
+    `new TransformStream().readable`,
+    `new ReadableStream().tee()[0]`,
+  ],
   "WritableStream": [`new TransformStream().writable`],
   "Response": [`Response.json({})`, `new Response("").clone()`, `Response.error()`],
   "Request": [`new Request("http://a.test/").clone()`],
-  "Event": [`(() => { let got; const all = new AbortController(); all.signal.addEventListener("abort", event => { got = event; }); all.abort(); return got; })()`],
+  "Event": [
+    `(() => { let got; const all = new AbortController(); all.signal.addEventListener("abort", event => { got = event; }); all.abort(); return got; })()`,
+  ],
   "Counter": [`Counter.of()`, `Reflect.construct(Counter, [])`, `Object.create(Counter.prototype)`],
 };
 
@@ -205,7 +273,21 @@ const others = [
   "performance",
   "navigator",
 ];
-const ownOthers = ["registry", "registry.alpha", "registry.alpha", "registry.beta", "helper", "helper", "registry.alpha.inner", "origin", "origin", "origin", "child", "child", "child"];
+const ownOthers = [
+  "registry",
+  "registry.alpha",
+  "registry.alpha",
+  "registry.beta",
+  "helper",
+  "helper",
+  "registry.alpha.inner",
+  "origin",
+  "origin",
+  "origin",
+  "child",
+  "child",
+  "child",
+];
 
 /** One function or object under two names that a program can spell. */
 const twoNames: [string, string][] = [
@@ -234,7 +316,16 @@ const twoNames: [string, string][] = [
   ["globalThis", "self"],
   ["globalThis", "global"],
 ];
-const namesOfObjectPrototype = ["constructor", "constructor", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"];
+const namesOfObjectPrototype = [
+  "constructor",
+  "constructor",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+];
 // TypeScript's library does not declare toGMTString: it is a road and no holder.
 const spelledWithDots = (name: string) => !name.includes("[") && !name.endsWith(".toGMTString");
 
@@ -252,7 +343,10 @@ const holders: Holder[] = [
     ];
   }),
   ...others.map((name): Holder => ({ path: name.split("."), is: "other" })),
-  ...[...new Set(twoNames.flat().filter(spelledWithDots))].map((name): Holder => ({ path: name.split("."), is: "other" })),
+  ...[...new Set(twoNames.flat().filter(spelledWithDots))].map((name): Holder => ({
+    path: name.split("."),
+    is: "other",
+  })),
   ...[...ownOthers, ...ownOthers].map((name): Holder => ({ path: name.split("."), is: "other", own: true })),
 ];
 
@@ -261,7 +355,10 @@ const ownHolders = holders.filter(holder => holder.own);
 const kinds = {
   "list": { values: ["[1, 2]", "[7]", "[]"], type: "number[]" },
   "object": { values: ["{ length: 3 }", "{ length: 3, more: 1 }"], type: "{ length: number; more?: number }" },
-  "function": { values: [`function () { return "mine"; }`, `() => "default"`, `() => "other"`], type: "(() => string)" },
+  "function": {
+    values: [`function () { return "mine"; }`, `() => "default"`, `() => "other"`],
+    type: "(() => string)",
+  },
   "whole": { values: ["0", "41", "-1"], type: "number" },
   "fraction": { values: ["1.5", "-0", "NaN"], type: "number" },
   "text": { values: [`"text"`, `""`], type: "string" },
@@ -420,9 +517,18 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
     },
     { waits: true, of: value => `(await Promise.resolve([${value}]).then(v => v))[0]` },
     { waits: true, of: value => `(await Promise.reject([${value}]).catch(v => v))[0]` },
-    { waits: true, of: value => `(await new Promise${typed ? "<any>" : ""}(done => setTimeout(done, 0, [${value}])))[0]` },
-    { waits: true, of: value => `(await new Promise${typed ? "<any>" : ""}(done => process.nextTick(done, [${value}])))[0]` },
-    { waits: true, of: value => `(await new Promise${typed ? "<any>" : ""}(done => queueMicrotask(() => done([${value}]))))[0]` },
+    {
+      waits: true,
+      of: value => `(await new Promise${typed ? "<any>" : ""}(done => setTimeout(done, 0, [${value}])))[0]`,
+    },
+    {
+      waits: true,
+      of: value => `(await new Promise${typed ? "<any>" : ""}(done => process.nextTick(done, [${value}])))[0]`,
+    },
+    {
+      waits: true,
+      of: value => `(await new Promise${typed ? "<any>" : ""}(done => queueMicrotask(() => done([${value}]))))[0]`,
+    },
   ];
   const hide = random.pick(hides);
   const hidden = (value: string) => any(hide.of(value));
@@ -442,7 +548,8 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
 
   const direct = (holder: Holder) => holder.path.join(".");
   const madeOf = (holder: Holder) => (typed ? holder.made!.replace("new Old()", "new (Old as any)()") : holder.made!);
-  const above = (holder: Holder) => (holder.path.length > 1 ? holder.path.slice(0, -1).join(".") : holder.own ? "root" : "globalThis");
+  const above = (holder: Holder) =>
+    holder.path.length > 1 ? holder.path.slice(0, -1).join(".") : holder.own ? "root" : "globalThis";
   const last = (holder: Holder) => holder.path[holder.path.length - 1];
 
   /** From an instance, or from what has the method, to the holder. */
@@ -476,12 +583,17 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
             : `${toPrototype()}.${holder.method}`;
   };
   /** `new Heir()` is an instance of Counter, and its constructor and prototype are Heir's. */
-  const leadsBack = (holder: Holder) => holder.made !== undefined && holder.is !== "other" && !(holder.name === "Counter" && holder.made === "new Heir()" && holder.is !== "method");
+  const leadsBack = (holder: Holder) =>
+    holder.made !== undefined &&
+    holder.is !== "other" &&
+    !(holder.name === "Counter" && holder.made === "new Heir()" && holder.is !== "method");
 
   /** The lines that reach the holder by the program's road and use it there, or nothing where the road does not lead to this holder. */
   const reach = (holder: Holder, scene: number, use: (at: string) => string[]): string[] | undefined => {
     const bound = (expression: string) =>
-      random.chance(0.4) || expression.includes("await ") ? [`const at${scene}${as("any")} = ${expression};`, ...use(`at${scene}`)] : use(any(expression));
+      random.chance(0.4) || expression.includes("await ")
+        ? [`const at${scene}${as("any")} = ${expression};`, ...use(`at${scene}`)]
+        : use(any(expression));
     switch (road) {
       case "names walked from the top":
         return [
@@ -494,15 +606,29 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
           ? [`const name${scene} = ${atRunTime(last(holder))};`, ...bound(`${any(above(holder))}[name${scene}]`)]
           : bound(`${any(above(holder))}[${atRunTime(last(holder))}]`);
       case "the keys of what holds it": {
-        const keys = random.pick(["Object.keys", "Object.getOwnPropertyNames", "Object.getOwnPropertyNames", "Reflect.ownKeys"]);
+        const keys = random.pick([
+          "Object.keys",
+          "Object.getOwnPropertyNames",
+          "Object.getOwnPropertyNames",
+          "Reflect.ownKeys",
+        ]);
         const name = last(holder);
-        const test = random.pick([`name === ${quoted(name)}`, `String(name).startsWith(${quoted(name)}) && String(name).length === ${name.length}`]);
-        return [`for (const name of ${keys}(${above(holder)})) if (${test}) {`, ...use(`${any(above(holder))}[name]`).map(line => "  " + line), "}"];
+        const test = random.pick([
+          `name === ${quoted(name)}`,
+          `String(name).startsWith(${quoted(name)}) && String(name).length === ${name.length}`,
+        ]);
+        return [
+          `for (const name of ${keys}(${above(holder)})) if (${test}) {`,
+          ...use(`${any(above(holder))}[name]`).map(line => "  " + line),
+          "}",
+        ];
       }
       case "a descriptor's value":
         return bound(`${any(`Object.getOwnPropertyDescriptor(${above(holder)}, ${quoted(last(holder))})`)}.value`);
       case "Reflect.get":
-        return bound(`Reflect.get(${above(holder)}, ${random.chance(0.5) ? quoted(last(holder)) : atRunTime(last(holder))})`);
+        return bound(
+          `Reflect.get(${above(holder)}, ${random.chance(0.5) ? quoted(last(holder)) : atRunTime(last(holder))})`,
+        );
       case "a caught error":
         if (!holder.thrownBy || holder.is === "method" || holder.is === "own function") return undefined;
         return [
@@ -515,7 +641,9 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
       case "a hidden instance":
         return leadsBack(holder) ? bound(fromInstance(holder, hidden(madeOf(holder)))) : undefined;
       case "a clone":
-        return leadsBack(holder) && holder.cloned ? bound(fromInstance(holder, any(`structuredClone({ a: ${madeOf(holder)} }).a`))) : undefined;
+        return leadsBack(holder) && holder.cloned
+          ? bound(fromInstance(holder, any(`structuredClone({ a: ${madeOf(holder)} }).a`)))
+          : undefined;
       case "the holder, hidden":
         return bound(hidden(direct(holder)));
       case "species":
@@ -527,15 +655,26 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         const below = holder.is === "class" ? heir : `${heir}.prototype`;
         return [
           ...(declares ? [`class Mine${scene} extends ${any(holder.name!)} {}`] : []),
-          ...bound(random.pick([`Object.getPrototypeOf(${below})`, `Object.getPrototypeOf(${below})`, `${any(below)}.__proto__`])),
+          ...bound(
+            random.pick([
+              `Object.getPrototypeOf(${below})`,
+              `Object.getPrototypeOf(${below})`,
+              `${any(below)}.__proto__`,
+            ]),
+          ),
         ];
       }
       case "another name out of a module": {
         otherNamesTaken.delete(scene);
         const whole = direct(holder);
         const spelled = twoNames.flatMap(([one, other]) => (one === whole ? [other] : other === whole ? [one] : []));
-        if (spelled.length) return bound(random.pick(spelled).replace("Date.prototype.toGMTString", `${any("Date.prototype")}.toGMTString`));
-        const [found] = otherNames.filter(([name]) => whole === name || whole.startsWith(name + ".")).sort((a, b) => b[0].length - a[0].length);
+        if (spelled.length)
+          return bound(
+            random.pick(spelled).replace("Date.prototype.toGMTString", `${any("Date.prototype")}.toGMTString`),
+          );
+        const [found] = otherNames
+          .filter(([name]) => whole === name || whole.startsWith(name + "."))
+          .sort((a, b) => b[0].length - a[0].length);
         if (!found) return undefined;
         const [name, module, member] = found;
         const other = `other${scene}`;
@@ -543,11 +682,19 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         otherNamesTaken.set(
           scene,
           random.pick([
-            isWhole ? `import ${other} from ${quoted(module)};` : `import { ${member} as ${other} } from ${quoted(module)};`,
-            isWhole ? `import ${other} from ${quoted(module)};` : `import { ${member} as ${other} } from ${quoted(module)};`,
+            isWhole
+              ? `import ${other} from ${quoted(module)};`
+              : `import { ${member} as ${other} } from ${quoted(module)};`,
+            isWhole
+              ? `import ${other} from ${quoted(module)};`
+              : `import { ${member} as ${other} } from ${quoted(module)};`,
             `import * as lib${scene} from ${quoted(module)};\nconst ${other}${as("any")} = ${any(`lib${scene}`)}.${member};`,
             `const ${other}${as("any")} = require(${quoted(module)})${isWhole ? "" : "." + member};`,
-            ...(module === "bun" ? [] : [`const ${other}${as("any")} = ${any("process")}.getBuiltinModule(${quoted(module)})${isWhole ? "" : "." + member};`]),
+            ...(module === "bun"
+              ? []
+              : [
+                  `const ${other}${as("any")} = ${any("process")}.getBuiltinModule(${quoted(module)})${isWhole ? "" : "." + member};`,
+                ]),
             `const ${other}${as("any")} = ${any(`await import(${quoted(module)})`)}.${member};`,
           ]),
         );
@@ -557,14 +704,38 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         const given = handedOut[holder.name ?? ""];
         if (!given || holder.is === "other") return undefined;
         const instance = random.pick(given);
-        return bound(fromInstance(holder, any(`(${typed ? instance.replace(/\((e|event|v|strings|\.\.\.rest)\) =>|\b(e|event|v|strings) =>/g, found => (found.startsWith("(") ? found.replace(")", ": any)") : `(${found.slice(0, -3)}: any) =>`)).replace("let got;", "let got: any;").replace("null.x", "(null as any).x").replace(`Symbol() + ""`, `(Symbol() as any) + ""`).replace("[].reduce(", "([] as any[]).reduce(").replace(`"size").get`, `"size")!.get`) : instance})`)));
+        return bound(
+          fromInstance(
+            holder,
+            any(
+              `(${
+                typed
+                  ? instance
+                      .replace(/\((e|event|v|strings|\.\.\.rest)\) =>|\b(e|event|v|strings) =>/g, found =>
+                        found.startsWith("(") ? found.replace(")", ": any)") : `(${found.slice(0, -3)}: any) =>`,
+                      )
+                      .replace("let got;", "let got: any;")
+                      .replace("null.x", "(null as any).x")
+                      .replace(`Symbol() + ""`, `(Symbol() as any) + ""`)
+                      .replace("[].reduce(", "([] as any[]).reduce(")
+                      .replace(`"size").get`, `"size")!.get`)
+                  : instance
+              })`,
+            ),
+          ),
+        );
       }
       case "the name itself":
         return use(any(direct(holder)));
       case "this of a call": {
         const self = `function (${typed ? "this: any" : ""}) { return this; }`;
         return bound(
-          random.pick([`(${self}).call(${direct(holder)})`, `(${self}).apply(${direct(holder)})`, `(${self}).bind(${direct(holder)})()`, `Reflect.apply(${self}, ${direct(holder)}, [])`]),
+          random.pick([
+            `(${self}).call(${direct(holder)})`,
+            `(${self}).apply(${direct(holder)})`,
+            `(${self}).bind(${direct(holder)})()`,
+            `Reflect.apply(${self}, ${direct(holder)}, [])`,
+          ]),
         );
       }
     }
@@ -572,7 +743,14 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
 
   const statics: Record<string, string[]> = { Counter: [], Heir: [] };
   const methods: Record<string, string[]> = { "Counter.prototype": [], "Heir.prototype": [] };
-  const members: Record<string, string[]> = { "registry": [], "registry.alpha": [], "registry.beta": [], "registry.alpha.inner": [], "origin": [], "child": [] };
+  const members: Record<string, string[]> = {
+    "registry": [],
+    "registry.alpha": [],
+    "registry.beta": [],
+    "registry.alpha.inner": [],
+    "origin": [],
+    "child": [],
+  };
   const body: string[] = [];
   const keys: string[] = [];
   const namesTaken = new Set<string>();
@@ -592,7 +770,8 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
     const ofTheProgram = focus.namesOfObjectPrototype || random.chance(0.3);
     for (let attempt = 0; attempt < 60 && !holder; attempt++) {
       const drawn = random.pick(ofTheProgram && attempt < 20 ? ownHolders : holders);
-      if (reach(drawn, scene, () => []) && !(drawn.is === "prototype" && drawn.guardedPrototype && random.chance(0.7))) holder = drawn;
+      if (reach(drawn, scene, () => []) && !(drawn.is === "prototype" && drawn.guardedPrototype && random.chance(0.7)))
+        holder = drawn;
     }
     if (!holder) {
       otherNamesTaken.delete(scene);
@@ -606,7 +785,12 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
     const secondKind = random.weighted(kindsByWeight);
     const second = random.pick(kinds[secondKind].values);
     // A method that stands in the body of a class is a function laid by name.
-    const firstKind = holder.own && holder.is === "prototype" && random.chance(0.5) ? "function" : random.chance(0.6) ? random.weighted(kindsByWeight) : undefined;
+    const firstKind =
+      holder.own && holder.is === "prototype" && random.chance(0.5)
+        ? "function"
+        : random.chance(0.6)
+          ? random.weighted(kindsByWeight)
+          : undefined;
     const first = firstKind && random.pick(kinds[firstKind].values);
     // A store that such an object refuses has to say so: the forms that only answer false are left out, and so are symbols, which the build refuses.
     const isGuarded = holder.is === "prototype" && holder.guardedPrototype === true;
@@ -619,7 +803,14 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
       [isGuarded ? 0 : 2, "a symbol of its own"],
       [isGuarded || takesNoIndex ? 0 : 3, "an index"],
     ] as const);
-    const name = keyed === "a name" ? quoted(member) : keyed === "a registered symbol" ? `Symbol.for(${quoted(member)})` : keyed === "an index" ? String(scene) : `key${scene}`;
+    const name =
+      keyed === "a name"
+        ? quoted(member)
+        : keyed === "a registered symbol"
+          ? `Symbol.for(${quoted(member)})`
+          : keyed === "an index"
+            ? String(scene)
+            : `key${scene}`;
     if (keyed === "a symbol of its own") keys.push(`const key${scene} = Symbol(${quoted(member)});`);
     const of = (base: string) => (keyed === "a name" ? `${base}.${member}` : `${base}[${name}]`);
     const inLiteral = keyed === "a name" ? member : `[${name}]`;
@@ -629,7 +820,12 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         : keyed === "a registered symbol"
           ? `Symbol.for(${atRunTime(member)})`
           : keyed === "an index"
-            ? random.pick([`JSON.parse("${scene}")`, `"${scene}"`, `Number("${scene}")`, `[${scene}].length * ${scene}`])
+            ? random.pick([
+                `JSON.parse("${scene}")`,
+                `"${scene}"`,
+                `Number("${scene}")`,
+                `[${scene}].length * ${scene}`,
+              ])
             : `[key${scene}][JSON.parse("0")]`;
 
     const write = (at: string): string[] => {
@@ -637,10 +833,23 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         [8, [`${of(at)} = ${second};`]],
         [2, [`${at}[${name}] = ${second};`]],
         [2, [`${at}[${nameAtRunTime()}] = ${second};`]],
-        [2, [`Object.defineProperty(${at}, ${name}, { value: ${second}, writable: true, enumerable: true, configurable: true });`]],
+        [
+          2,
+          [
+            `Object.defineProperty(${at}, ${name}, { value: ${second}, writable: true, enumerable: true, configurable: true });`,
+          ],
+        ],
         [2, [`Object.defineProperty(${at}, ${name}, { get() { return ${second}; }, configurable: true });`]],
-        [1, [`Object.defineProperties(${at}, { ${inLiteral}: { value: ${second}, writable: true, configurable: true } });`]],
-        [isGuarded ? 0 : 1, [`Reflect.defineProperty(${at}, ${name}, { value: ${second}, writable: true, configurable: true });`]],
+        [
+          1,
+          [
+            `Object.defineProperties(${at}, { ${inLiteral}: { value: ${second}, writable: true, configurable: true } });`,
+          ],
+        ],
+        [
+          isGuarded ? 0 : 1,
+          [`Reflect.defineProperty(${at}, ${name}, { value: ${second}, writable: true, configurable: true });`],
+        ],
         [isGuarded ? 0 : 2, [`Reflect.set(${at}, ${name}, ${second});`]],
         [2, [`Object.assign(${at}, { ${inLiteral}: ${second} });`]],
         [1, [`({ k: ${of(at)} } = { k: ${second} });`]],
@@ -653,8 +862,16 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         // The function that writes is as hidden as what it writes to.
         [isGuarded ? 0 : 2, [`${writer("Reflect.set")}(${at}, ${name}, ${second});`]],
         [2, [`${writer("Object.assign")}(${at}, { ${inLiteral}: ${second} });`]],
-        [2, [`${writer("Object.defineProperty")}(${at}, ${name}, { value: ${second}, writable: true, configurable: true });`]],
-        [1, [`${writer("Object.defineProperty")}(${at}, ${name}, { get() { return ${second}; }, configurable: true });`]],
+        [
+          2,
+          [
+            `${writer("Object.defineProperty")}(${at}, ${name}, { value: ${second}, writable: true, configurable: true });`,
+          ],
+        ],
+        [
+          1,
+          [`${writer("Object.defineProperty")}(${at}, ${name}, { get() { return ${second}; }, configurable: true });`],
+        ],
       ];
       if (first !== undefined)
         forms.push(
@@ -672,10 +889,28 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         [6, [`Object.assign(${at}, ${source});`]],
         [2, [`Object.assign(${at}, { ...${source} });`]],
         [3, [`Object.defineProperties(${at}, Object.getOwnPropertyDescriptors(${source}));`]],
-        [keyed === "a name" || keyed === "an index" ? 3 : 0, [`const from${scene}${as("any")} = ${source};`, `for (const key in from${scene}) ${at}[key] = from${scene}[key];`]],
-        [keyed === "a name" || keyed === "an index" ? 2 : 0, [`for (const [key, value] of Object.entries(${source})) ${at}[key] = value;`]],
-        [2, [`const from${scene}${as("any")} = ${source};`, `Reflect.ownKeys(from${scene}).forEach(key => { ${at}[key] = from${scene}[key]; });`]],
-        [isGuarded || keyed !== "a name" ? 0 : 1, [`Object.entries(${source}).forEach(([key, value]) => Reflect.set(${at}, key, value));`]],
+        [
+          keyed === "a name" || keyed === "an index" ? 3 : 0,
+          [
+            `const from${scene}${as("any")} = ${source};`,
+            `for (const key in from${scene}) ${at}[key] = from${scene}[key];`,
+          ],
+        ],
+        [
+          keyed === "a name" || keyed === "an index" ? 2 : 0,
+          [`for (const [key, value] of Object.entries(${source})) ${at}[key] = value;`],
+        ],
+        [
+          2,
+          [
+            `const from${scene}${as("any")} = ${source};`,
+            `Reflect.ownKeys(from${scene}).forEach(key => { ${at}[key] = from${scene}[key]; });`,
+          ],
+        ],
+        [
+          isGuarded || keyed !== "a name" ? 0 : 1,
+          [`Object.entries(${source}).forEach(([key, value]) => Reflect.set(${at}, key, value));`],
+        ],
       ];
       return random.weighted((copies ? byCopy : forms).filter(([weight]) => weight > 0));
     };
@@ -687,11 +922,28 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
     // A member of what the program declares can stand in the declaration, with a type that has room for both values.
     // In the body of a class `constructor` is no name for a field or a method.
     const fitsTheDeclaration = member !== "constructor" || (holder.is === "other" && direct(holder) !== "origin");
-    const declaredIn = holder.own && keyed === "a name" && fitsTheDeclaration && first !== undefined && random.chance(0.6) ? (holder.is === "class" ? statics[direct(holder)] : holder.is === "other" ? members[direct(holder)] : holder.is === "prototype" && firstKind === "function" ? methods[direct(holder)] : undefined) : undefined;
+    const declaredIn =
+      holder.own && keyed === "a name" && fitsTheDeclaration && first !== undefined && random.chance(0.6)
+        ? holder.is === "class"
+          ? statics[direct(holder)]
+          : holder.is === "other"
+            ? members[direct(holder)]
+            : holder.is === "prototype" && firstKind === "function"
+              ? methods[direct(holder)]
+              : undefined
+        : undefined;
     const type = firstKind && [...new Set([kinds[firstKind].type, kinds[secondKind].type, "number"])].join(" | ");
     if (declaredIn)
       declaredIn.push(
-        holder.is === "prototype" ? `${member}() { return "declared"; }` : holder.is === "class" ? `static ${member}${as(type!)} = ${first};` : direct(holder) === "origin" ? `${member}${as(type!)} = ${first};` : direct(holder) === "child" ? `${member}: { value: ${first}, writable: true, enumerable: true, configurable: true },` : `${member}: ${typed ? `(${first}) as ${type}` : first},`,
+        holder.is === "prototype"
+          ? `${member}() { return "declared"; }`
+          : holder.is === "class"
+            ? `static ${member}${as(type!)} = ${first};`
+            : direct(holder) === "origin"
+              ? `${member}${as(type!)} = ${first};`
+              : direct(holder) === "child"
+                ? `${member}: { value: ${first}, writable: true, enumerable: true, configurable: true },`
+                : `${member}: ${typed ? `(${first}) as ${type}` : first},`,
       );
     const named = any(direct(holder));
     const plainlyNamed = declaredIn ? direct(holder) : named;
@@ -710,7 +962,10 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
       [2, `Object.hasOwn(${plainlyNamed}, ${name})`],
       [2, `${of(plainlyNamed)} ?? "absent"`],
       // A function added to a number gives the function's text, which `bun run` prints as its transpiler wrote it: there the sum's kind is read.
-      [believed === "whole" || believed === "fraction" ? 6 : believed === "function" ? 0 : 1, secondKind === "function" ? `typeof (${of(named)} + 1)` : `${of(named)} + 1`],
+      [
+        believed === "whole" || believed === "fraction" ? 6 : believed === "function" ? 0 : 1,
+        secondKind === "function" ? `typeof (${of(named)} + 1)` : `${of(named)} + 1`,
+      ],
       [1, `${named}[${name}]`],
       [1, keyed === "a name" ? `${named}?.${member}` : `${named}?.[${name}]`],
       [1, `Reflect.ownKeys(${plainlyNamed}).includes(${keyed === "an index" ? quoted(name) : name})`],
@@ -734,16 +989,22 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
         [1, [`class ${name} { static get held() { return ${expression}; } }`, `${name}.held`]],
         [1, [`function ${name}(got = ${expression}) { return got; }`, `${name}()`]],
         [1, [`function* ${name}() { yield ${expression}; }`, `${name}().next().value`]],
-        [2, [`function ${name}() { let got; for (let i = 0; i < 3; i++) got = ${expression}; return got; }`, `${name}()`]],
+        [
+          2,
+          [`function ${name}() { let got; for (let i = 0; i < 3; i++) got = ${expression}; return got; }`, `${name}()`],
+        ],
         [1, ["", expression]],
       ]);
       if (declaration) readers.push(declaration);
       asked.push(call);
     }
-    const ask = (label: string) => `console.log("s${scene} ${label}", [${asked.map(call => `told(() => ${call})`).join(", ")}].join(" | "));`;
+    const ask = (label: string) =>
+      `console.log("s${scene} ${label}", [${asked.map(call => `told(() => ${call})`).join(", ")}].join(" | "));`;
 
-    if (change.some(line => line.includes(`make${scene}()`))) readers.push(`function make${scene}()${as("any")} { return { ${inLiteral}: ${second} }; }`);
-    if (change.some(line => line.includes(`put${scene}(`))) readers.push(`function put${scene}(where${as("any")}, what${as("any")}) { ${of("where")} = what; }`);
+    if (change.some(line => line.includes(`make${scene}()`)))
+      readers.push(`function make${scene}()${as("any")} { return { ${inLiteral}: ${second} }; }`);
+    if (change.some(line => line.includes(`put${scene}(`)))
+      readers.push(`function put${scene}(where${as("any")}, what${as("any")}) { ${of("where")} = what; }`);
     const times = random.weighted([
       [6, 1],
       [1, 2],
@@ -752,9 +1013,18 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
     const inFunction = random.chance(0.45);
     const waits = change.some(line => line.includes("await "));
     const wait = waits ? "await " : "";
-    const guarded = (lines: string[]) => ["try {", ...lines.map(line => "  " + line), `} catch (e) { console.log("s${scene} refused", told(() => { throw e; })); }`];
+    const guarded = (lines: string[]) => [
+      "try {",
+      ...lines.map(line => "  " + line),
+      `} catch (e) { console.log("s${scene} refused", told(() => { throw e; })); }`,
+    ];
     const changes = inFunction
-      ? [`${waits ? "async " : ""}function change${scene}() {`, ...change.map(line => "  " + line), "}", ...guarded(Array.from({ length: times }, () => `${wait}change${scene}();`))]
+      ? [
+          `${waits ? "async " : ""}function change${scene}() {`,
+          ...change.map(line => "  " + line),
+          "}",
+          ...guarded(Array.from({ length: times }, () => `${wait}change${scene}();`)),
+        ]
       : guarded(change);
 
     const layFirst = random.chance(0.8);
@@ -784,7 +1054,9 @@ export function generateWith(random: Random, typed: boolean, focus: Focus): stri
     : [];
   return [
     ...(typed && usesMissing ? ["declare const missing: any;"] : []),
-    ...(typed && [...otherNamesTaken.values()].some(line => line.includes("= require(")) ? ["declare const require: any;"] : []),
+    ...(typed && [...otherNamesTaken.values()].some(line => line.includes("= require("))
+      ? ["declare const require: any;"]
+      : []),
     `function show(v${as("any")})${as("string")} {`,
     `  if (typeof v === "function") return "function " + told(() => v.call(null));`,
     `  if (typeof v === "object" && v !== null) return Object.prototype.toString.call(v).slice(8, -1) + " " + JSON.stringify(v);`,

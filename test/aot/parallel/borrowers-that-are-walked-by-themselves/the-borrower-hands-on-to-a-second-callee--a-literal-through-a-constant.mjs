@@ -18,9 +18,14 @@ function maker(start) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   let count = start;
-  function bump() { count++; }
+  function bump() {
+    count++;
+  }
   bump();
-  borrow(start, x => { const box = { read: () => count, add: () => ++count }; last = box; });
+  borrow(start, x => {
+    const box = { read: () => count, add: () => ++count };
+    last = box;
+  });
   bump();
   expected = count;
   return count + work;

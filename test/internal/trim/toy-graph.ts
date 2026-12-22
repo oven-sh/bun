@@ -114,19 +114,21 @@ export type Partitioned = Partition & {
   retained(): string[];
 };
 
-export function partitioned(sections: Record<string, Section>, guards: Guard[], model: FeatureModel = abc): Partitioned {
+export function partitioned(
+  sections: Record<string, Section>,
+  guards: Guard[],
+  model: FeatureModel = abc,
+): Partitioned {
   const { graph, node } = graphOf(sections);
-  const entryPoints = guards.map(
-    ([guard, entry, guardedFeature, more]): EntryPoint => ({
-      guard: node(guard),
-      entry: node(entry),
-      feature: guardedFeature,
-      stub: more?.stub ?? (more?.builtin === undefined ? "Abort" : "Throw"),
-      origin: more?.origin ?? (more?.builtin === undefined ? "NativeCode" : "Builtin"),
-      builtin: more?.builtin,
-      entrySection: more?.entrySection ?? "toy.o\0" + entry,
-    }),
-  );
+  const entryPoints = guards.map(([guard, entry, guardedFeature, more]): EntryPoint => ({
+    guard: node(guard),
+    entry: node(entry),
+    feature: guardedFeature,
+    stub: more?.stub ?? (more?.builtin === undefined ? "Abort" : "Throw"),
+    origin: more?.origin ?? (more?.builtin === undefined ? "NativeCode" : "Builtin"),
+    builtin: more?.builtin,
+    entrySection: more?.entrySection ?? "toy.o\0" + entry,
+  }));
   const result = partition({
     graph,
     entryPoints,

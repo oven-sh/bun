@@ -1,17 +1,36 @@
 // Object.prototype is the one built-in object that a compiled program closes entirely: no key can be stored, and the object is not extensible. Below it stand objects under the usual lock: a member cannot be stored, a new ordinary name can, and the object stays extensible; an index can be stored on a constructor and on a namespace object, and not on a prototype. Last come built-ins that are not locked, a member that real packages replace, and a class of the program: this program stores to them, and every store holds as in plain Bun. language/function-prototype-is-locked, language/regexp-prototype-is-locked and language/string-prototype-keeps-its-members with its neighbors have the other locked objects.
 function store(object, key, value) {
   const had = Object.getOwnPropertyDescriptor(object, key);
-  try { object[key] = value; } catch (e) { return e.name; }
+  try {
+    object[key] = value;
+  } catch (e) {
+    return e.name;
+  }
   const stored = object[key] === value;
-  if (had) Object.defineProperty(object, key, had); else delete object[key];
+  if (had) Object.defineProperty(object, key, had);
+  else delete object[key];
   return stored ? "stored" : "ignored";
 }
 function row(name, object, member) {
-  console.log(name + ": a new name " + store(object, "addedByTheProgram", 1) + ", " + String(member) + " " + store(object, member, () => 1) + ", index 0 " + store(object, 0, 1) + ", extensible " + Object.isExtensible(object));
+  console.log(
+    name +
+      ": a new name " +
+      store(object, "addedByTheProgram", 1) +
+      ", " +
+      String(member) +
+      " " +
+      store(object, member, () => 1) +
+      ", index 0 " +
+      store(object, 0, 1) +
+      ", extensible " +
+      Object.isExtensible(object),
+  );
 }
 function* generator() {}
 async function* asyncGenerator() {}
-class Own { method() {} }
+class Own {
+  method() {}
+}
 const prototypeOf = Object.getPrototypeOf;
 
 console.log("closed entirely");
@@ -37,7 +56,17 @@ row("the prototype of set iterators", prototypeOf(new Set()[Symbol.iterator]()),
 row("the prototype of string iterators", prototypeOf(""[Symbol.iterator]()), "next");
 row("the prototype of regexp string iterators", prototypeOf("".matchAll(/a/g)), "next");
 row("the prototype of iterator helpers", prototypeOf([][Symbol.iterator]().map(value => value)), "next");
-row("the prototype of what Iterator.from wraps", prototypeOf(Iterator.from({ next() { return { done: true }; } })), "next");
+row(
+  "the prototype of what Iterator.from wraps",
+  prototypeOf(
+    Iterator.from({
+      next() {
+        return { done: true };
+      },
+    }),
+  ),
+  "next",
+);
 row("the prototype of async iterators", prototypeOf(prototypeOf(asyncGenerator.prototype)), Symbol.asyncIterator);
 console.log("globalThis.Symbol: " + store(globalThis, "Symbol", function () {}));
 console.log("globalThis.Map: " + store(globalThis, "Map", function () {}));

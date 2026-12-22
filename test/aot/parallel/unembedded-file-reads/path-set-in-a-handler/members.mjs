@@ -1,8 +1,22 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-const one = { valueOf() { throw new Error("no number"); }, toString() { throw new Error("no text"); } };
+const one = {
+  valueOf() {
+    throw new Error("no number");
+  },
+  toString() {
+    throw new Error("no text");
+  },
+};
 const nothing = process.env.NO_SUCH_VARIABLE_OF_THIS_TEST?.split("");
-const given = new Proxy({}, { get() { throw new Error("no member"); } });
+const given = new Proxy(
+  {},
+  {
+    get() {
+      throw new Error("no member");
+    },
+  },
+);
 function asksNothing() {
   return nothing.member;
 }

@@ -4,21 +4,40 @@
 // COUNT: operation:operationAOTGetClassPrototype <= 200
 "use strict";
 let Written;
-function write() { Written = class Written { constructor(n) { this.size = n; } twice() { return this.size * 2; } }; }
-function written(step) { return class InTurns { constructor(n) { this.size = n + step; } twice() { return this.size * 2; } }; }
+function write() {
+  Written = class Written {
+    constructor(n) {
+      this.size = n;
+    }
+    twice() {
+      return this.size * 2;
+    }
+  };
+}
+function written(step) {
+  return class InTurns {
+    constructor(n) {
+      this.size = n + step;
+    }
+    twice() {
+      return this.size * 2;
+    }
+  };
+}
 write();
-const First = written(1), Second = written(2);
+const First = written(1),
+  Second = written(2);
 const kept = new Array(64).fill(null);
 function run() {
-    let sum = 0;
-    for (let round = 0; round < 100000; round++) {
-        const made = new Written(round);
-        const other = round & 1 ? new First(round) : new Second(round);
-        kept[round & 63] = made;
-        kept[(round + 1) & 63] = other;
-        sum += made.twice() + other.twice();
-    }
-    return sum;
+  let sum = 0;
+  for (let round = 0; round < 100000; round++) {
+    const made = new Written(round);
+    const other = round & 1 ? new First(round) : new Second(round);
+    kept[round & 63] = made;
+    kept[(round + 1) & 63] = other;
+    sum += made.twice() + other.twice();
+  }
+  return sum;
 }
 console.log(run());
 if (globalThis.never) write();

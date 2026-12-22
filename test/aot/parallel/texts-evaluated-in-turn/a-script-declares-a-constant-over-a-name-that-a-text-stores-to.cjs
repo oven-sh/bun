@@ -11,7 +11,8 @@ run("const limit = 901;");
 for (let i = 0; i < 5; i++) console.log("put", put(10 + i), read(), limit, run("limit"), globalThis.limit);
 
 globalThis.steps = 1;
-const step = attempt("steps++;"), add = attempt("steps += v;");
+const step = attempt("steps++;"),
+  add = attempt("steps += v;");
 console.log(step(), add(3), steps);
 run("const steps = 3;");
 for (let i = 0; i < 5; i++) console.log("step", step(), add(i), run("steps"), globalThis.steps);
@@ -51,7 +52,10 @@ console.log(destructured(2), pair, second);
 run("const second = 4;");
 for (let i = 0; i < 5; i++) console.log("pair", destructured(30 + i), pair, run("second"), globalThis.second);
 
-const loop = new Function("n", `/*${part}*/ let thrown = 0; for (let i = 0; i < n; i++) { try { turn = i; } catch (e) { thrown++; } if (i === 3) declare(); } return thrown;`);
+const loop = new Function(
+  "n",
+  `/*${part}*/ let thrown = 0; for (let i = 0; i < n; i++) { try { turn = i; } catch (e) { thrown++; } if (i === 3) declare(); } return thrown;`,
+);
 globalThis.turn = 0;
 globalThis.declare = () => run("const turn = 77;");
 console.log("loop", loop(20), run("turn"), globalThis.turn);

@@ -1,9 +1,18 @@
 import { test, vi } from "bun:test";
 const DEP = "./dep.js";
-const tried = async read => { try { return String(await read()); } catch (e) { return "threw " + e.name; } };
+const tried = async read => {
+  try {
+    return String(await read());
+  } catch (e) {
+    return "threw " + e.name;
+  }
+};
 test("t", async () => {
   globalThis.moment = "one";
-  vi.doMock(DEP, async () => { await 0; return { flag: "over1" }; });
+  vi.doMock(DEP, async () => {
+    await 0;
+    return { flag: "over1" };
+  });
   console.log("SAID one", await tried(() => import.meta.require("./user.js").values()));
   globalThis.moment = "two";
   vi.doMock(DEP);

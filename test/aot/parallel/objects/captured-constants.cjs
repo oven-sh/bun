@@ -38,7 +38,14 @@ const log = [];
   return Crate;
 });
 const crate = new log.made(417);
-log.push(crate.names(), crate.tell("箱"), crate.tell("aisle"), crate.tell("shelf"), crate.tell("cellar"), crate["#crate"]);
+log.push(
+  crate.names(),
+  crate.tell("箱"),
+  crate.tell("aisle"),
+  crate.tell("shelf"),
+  crate.tell("cellar"),
+  crate["#crate"],
+);
 
 function hoisted() {
   const early = read();
@@ -60,7 +67,7 @@ function repeated() {
     read.push(() => name);
     var name = "again";
   }
-  return read.map((f) => f());
+  return read.map(f => f());
 }
 function storedLater(value) {
   var name = "first";
@@ -82,13 +89,29 @@ function shadowed() {
     let name = "inner";
     log.push((() => name)());
   }
-  return (name => () => name)(name + "!");
+  return (
+    name => () =>
+      name
+  )(name + "!");
 }
-log.push(...hoisted(), skipped(true)(), skipped(false)(), ...repeated(), storedLater()(), storedLater("second")(), inSwitch(1)(), inSwitch(2)(), shadowed()());
+log.push(
+  ...hoisted(),
+  skipped(true)(),
+  skipped(false)(),
+  ...repeated(),
+  storedLater()(),
+  storedLater("second")(),
+  inSwitch(1)(),
+  inSwitch(2)(),
+  shadowed()(),
+);
 function* steps() {
   var step = 0.25;
   yield () => step * 2;
-  yield (() => () => step)()();
+  yield (
+    () => () =>
+      step
+  )()();
 }
 const [half, quarter] = steps();
 log.push(half(), quarter);

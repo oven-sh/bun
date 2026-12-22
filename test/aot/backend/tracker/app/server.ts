@@ -9,8 +9,26 @@ import {
   apiUpdateIssue,
   apiUser,
 } from "./handlers/api";
-import { createComment, createIssue, editIssuePage, login, loginPage, logout, newIssuePage, saveIssue } from "./handlers/forms";
-import { adminPage, homePage, issueListPage, issuePage, notFoundPage, profilePage, searchPage, stylesheetFile } from "./handlers/pages";
+import {
+  createComment,
+  createIssue,
+  editIssuePage,
+  login,
+  loginPage,
+  logout,
+  newIssuePage,
+  saveIssue,
+} from "./handlers/forms";
+import {
+  adminPage,
+  homePage,
+  issueListPage,
+  issuePage,
+  notFoundPage,
+  profilePage,
+  searchPage,
+  stylesheetFile,
+} from "./handlers/pages";
 import { problem } from "./http";
 
 const server = Bun.serve({

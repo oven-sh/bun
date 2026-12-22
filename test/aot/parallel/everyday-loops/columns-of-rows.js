@@ -10,6 +10,22 @@ function columns(matrix) {
   for (let i = 0; i < 3; i++) out[i][out[i].length] = i;
   return JSON.stringify(out);
 }
-console.log(columns([[1, 2, 3], [4, 5, 6]]));
-console.log(columns([[0.5, "b", null], [1, "c", 2]]));
-console.log(columns([[7, 8, 9], [-7, -8, -9]]), columns([[1], [2]]));
+console.log(
+  columns([
+    [1, 2, 3],
+    [4, 5, 6],
+  ]),
+);
+console.log(
+  columns([
+    [0.5, "b", null],
+    [1, "c", 2],
+  ]),
+);
+console.log(
+  columns([
+    [7, 8, 9],
+    [-7, -8, -9],
+  ]),
+  columns([[1], [2]]),
+);

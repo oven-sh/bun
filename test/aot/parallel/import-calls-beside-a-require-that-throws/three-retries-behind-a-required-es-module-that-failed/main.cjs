@@ -5,10 +5,18 @@
     try {
       return await import("./thrower.cjs");
     } catch (error) {
-      try { return require("./thrower.cjs"); } catch (error) { return error.message + " " + globalThis.runs; }
+      try {
+        return require("./thrower.cjs");
+      } catch (error) {
+        return error.message + " " + globalThis.runs;
+      }
     }
   };
   const first = load();
-  try { require("./thrower.cjs"); } catch (error) { console.log("require threw", error.message, globalThis.runs); }
+  try {
+    require("./thrower.cjs");
+  } catch (error) {
+    console.log("require threw", error.message, globalThis.runs);
+  }
   console.log((await Promise.all([first, load(), load(), load()])).sort().join(", "), "runs", globalThis.runs);
 })();

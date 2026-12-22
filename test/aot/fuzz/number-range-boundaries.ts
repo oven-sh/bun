@@ -154,33 +154,74 @@ const reads: string[] = [
 const walks: Record<string, { text: string; isAsync?: boolean; isGenerator?: boolean }> = {
   "for-less": { text: "for (let x = START; x < END && turns++ < 40; x += BY) {\n    READ\n  }" },
   "for-less-or-equal": { text: "for (let x = START; x <= END && turns++ < 40; x += BY) {\n    READ\n  }" },
-  "for-increment": { text: "let rounds = 0;\n  for (let x = START; x < END && rounds < 40; x++, rounds++) {\n    READ\n  }" },
+  "for-increment": {
+    text: "let rounds = 0;\n  for (let x = START; x < END && rounds < 40; x++, rounds++) {\n    READ\n  }",
+  },
   "for-down": { text: "for (let x = END; x > START && turns++ < 40; x -= BY) {\n    READ\n  }" },
   "for-down-or-equal": { text: "for (let x = END; x >= START && turns++ < 40; x -= BY) {\n    READ\n  }" },
-  "for-decrement": { text: "let rounds = 0;\n  for (let x = END; x > START && rounds < 40; x--, rounds++) {\n    READ\n  }" },
+  "for-decrement": {
+    text: "let rounds = 0;\n  for (let x = END; x > START && rounds < 40; x--, rounds++) {\n    READ\n  }",
+  },
   "while-counted": { text: "let x = START;\n  for (let i = 0; i < COUNT; i++) {\n    READ\n    x += BY;\n  }" },
   "while-counted-down": { text: "let x = END;\n  for (let i = 0; i < COUNT; i++) {\n    READ\n    x -= BY;\n  }" },
   "from-the-counter": { text: "for (let i = 0; i < COUNT; i++) {\n    const x = START + i * BY;\n    READ\n  }" },
   "from-the-counter-down": { text: "for (let i = COUNT; i > 0; i--) {\n    const x = END - i * BY;\n    READ\n  }" },
   "do-while": { text: "let x = START;\n  do {\n    READ\n    x += BY;\n  } while (x < END && turns++ < 40);" },
-  "two-counters": { text: "for (let x = START, y = END; x < y && turns++ < 40; x += BY, y -= BY) {\n    READ\n    out += show(y) + \" \";\n  }" },
-  doubling: { text: "let x = Math.trunc(START / 8) || 1;\n  for (let i = 0; i < 8; i++) {\n    READ\n    x *= 2;\n  }" },
-  "doubling-by-adding": { text: "let x = Math.trunc(START / 8) || 1;\n  for (let i = 0; i < 8; i++) {\n    READ\n    x += x;\n  }" },
-  "summing-the-step": { text: "let x = START;\n  for (const more of [BY, BY, BY * 2, BY, BY * 3, BY, BY, BY * 5, BY]) {\n    READ\n    x += more;\n  }" },
-  "in-a-field": { text: "const cell = new Cell(START, 0);\n  for (let i = 0; i < COUNT; i++) {\n    const x = cell.n;\n    READ\n    cell.n += BY;\n  }" },
-  "in-a-field-by-a-method": { text: "const cell = new Cell(START, 0);\n  for (let i = 0; i < COUNT; i++) {\n    const x = cell.step(BY);\n    READ\n  }" },
-  "in-an-element": { text: "const kept: number[] = [1, START, 3];\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[1];\n    READ\n    kept[1] += BY;\n  }" },
-  "pushed-to-a-list": { text: "const kept: number[] = [];\n  for (let i = 0; i < COUNT; i++) kept.push(START + i * BY);\n  for (const x of kept) {\n    READ\n  }" },
-  "in-a-float64-array": { text: "const kept = new Float64Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }" },
-  "in-an-int32-array": { text: "const kept = new Int32Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }" },
-  "in-a-uint32-array": { text: "const kept = new Uint32Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }" },
-  "in-a-uint8-array": { text: "const kept = new Uint8Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }" },
-  captured: { text: "let x = START;\n  const advance = () => {\n    x += BY;\n  };\n  for (let i = 0; i < COUNT; i++) {\n    READ\n    advance();\n  }" },
-  optional: { text: "let held: number | undefined = COUNT > 100 ? undefined : START;\n  for (let i = 0; i < COUNT; i++) {\n    const x = held ?? 0;\n    READ\n    held = i === COUNT - 2 ? undefined : x + BY;\n  }" },
-  recursion: { text: "const go = (x: number, left: number): void => {\n    if (left === 0) return;\n    READ\n    go(x + BY, left - 1);\n  };\n  go(START, COUNT);" },
-  "reduce": { text: "new Array<number>(COUNT).fill(BY).reduce((x, more) => {\n    READ\n    return x + more;\n  }, START);" },
-  "across-a-wait": { text: "for (let x = START; x < END && turns++ < 40; x += BY) {\n    await null;\n    READ\n  }", isAsync: true },
-  "across-a-yield": { text: "function* values(): Generator<number, void, unknown> {\n    for (let x = START; x < END && turns++ < 40; x += BY) yield x;\n  }\n  for (const x of values()) {\n    READ\n  }" },
+  "two-counters": {
+    text: 'for (let x = START, y = END; x < y && turns++ < 40; x += BY, y -= BY) {\n    READ\n    out += show(y) + " ";\n  }',
+  },
+  doubling: {
+    text: "let x = Math.trunc(START / 8) || 1;\n  for (let i = 0; i < 8; i++) {\n    READ\n    x *= 2;\n  }",
+  },
+  "doubling-by-adding": {
+    text: "let x = Math.trunc(START / 8) || 1;\n  for (let i = 0; i < 8; i++) {\n    READ\n    x += x;\n  }",
+  },
+  "summing-the-step": {
+    text: "let x = START;\n  for (const more of [BY, BY, BY * 2, BY, BY * 3, BY, BY, BY * 5, BY]) {\n    READ\n    x += more;\n  }",
+  },
+  "in-a-field": {
+    text: "const cell = new Cell(START, 0);\n  for (let i = 0; i < COUNT; i++) {\n    const x = cell.n;\n    READ\n    cell.n += BY;\n  }",
+  },
+  "in-a-field-by-a-method": {
+    text: "const cell = new Cell(START, 0);\n  for (let i = 0; i < COUNT; i++) {\n    const x = cell.step(BY);\n    READ\n  }",
+  },
+  "in-an-element": {
+    text: "const kept: number[] = [1, START, 3];\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[1];\n    READ\n    kept[1] += BY;\n  }",
+  },
+  "pushed-to-a-list": {
+    text: "const kept: number[] = [];\n  for (let i = 0; i < COUNT; i++) kept.push(START + i * BY);\n  for (const x of kept) {\n    READ\n  }",
+  },
+  "in-a-float64-array": {
+    text: "const kept = new Float64Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }",
+  },
+  "in-an-int32-array": {
+    text: "const kept = new Int32Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }",
+  },
+  "in-a-uint32-array": {
+    text: "const kept = new Uint32Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }",
+  },
+  "in-a-uint8-array": {
+    text: "const kept = new Uint8Array([START]);\n  for (let i = 0; i < COUNT; i++) {\n    const x = kept[0];\n    READ\n    kept[0] += BY;\n  }",
+  },
+  captured: {
+    text: "let x = START;\n  const advance = () => {\n    x += BY;\n  };\n  for (let i = 0; i < COUNT; i++) {\n    READ\n    advance();\n  }",
+  },
+  optional: {
+    text: "let held: number | undefined = COUNT > 100 ? undefined : START;\n  for (let i = 0; i < COUNT; i++) {\n    const x = held ?? 0;\n    READ\n    held = i === COUNT - 2 ? undefined : x + BY;\n  }",
+  },
+  recursion: {
+    text: "const go = (x: number, left: number): void => {\n    if (left === 0) return;\n    READ\n    go(x + BY, left - 1);\n  };\n  go(START, COUNT);",
+  },
+  "reduce": {
+    text: "new Array<number>(COUNT).fill(BY).reduce((x, more) => {\n    READ\n    return x + more;\n  }, START);",
+  },
+  "across-a-wait": {
+    text: "for (let x = START; x < END && turns++ < 40; x += BY) {\n    await null;\n    READ\n  }",
+    isAsync: true,
+  },
+  "across-a-yield": {
+    text: "function* values(): Generator<number, void, unknown> {\n    for (let x = START; x < END && turns++ < 40; x += BY) yield x;\n  }\n  for (const x of values()) {\n    READ\n  }",
+  },
 };
 
 export function generate(random: Random): string {
@@ -204,7 +245,9 @@ export function generate(random: Random): string {
     const given = random.pick(["literals", "parameters", "opaque"]);
     const literal = (x: number) => (Object.is(x, -0) ? "-0" : x < 0 ? `(${x})` : String(x));
     const names3 = given === "literals" ? [literal(start), literal(end), by] : ["start", "end", "by"];
-    const read = chosen.map(each => `out += show(${each.replaceAll("BORDER", () => literal(value))}) + " ";`).join("\n    ");
+    const read = chosen
+      .map(each => `out += show(${each.replaceAll("BORDER", () => literal(value))}) + " ";`)
+      .join("\n    ");
     names.push([borderName, by, walkName, given, chosen.length].join("-"));
     const body = walk.text
       .replaceAll("READ", () => read)
@@ -219,7 +262,9 @@ export function generate(random: Random): string {
   ${body}
   return out;
 }`);
-    calls.push(`console.log("${id}: " + ${walk.isAsync ? "(await " : "("}walk${id}(${given === "literals" ? "" : [literal(start), literal(end), by].map(wrap).join(", ")})));`);
+    calls.push(
+      `console.log("${id}: " + ${walk.isAsync ? "(await " : "("}walk${id}(${given === "literals" ? "" : [literal(start), literal(end), by].map(wrap).join(", ")})));`,
+    );
   }
   text.push(calls.join("\n"));
   return `// ${names.join(" ")}\n${text.join("\n")}`;

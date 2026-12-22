@@ -1,4 +1,6 @@
-function make() { return 1; }
+function make() {
+  return 1;
+}
 // @ts-ignore
 namespace make.bind {
   export const mark = "set";

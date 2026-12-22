@@ -3,7 +3,10 @@ let expected = 0;
 const kept = [];
 const table = new Map();
 function borrow(value, visit, depth = 2) {
-  if (depth > 0) { const below = borrow(value, visit, depth - 1); return below + 1; }
+  if (depth > 0) {
+    const below = borrow(value, visit, depth - 1);
+    return below + 1;
+  }
   visit(value);
   return 0;
 }
@@ -11,9 +14,13 @@ function maker(start) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   let count = start;
-  function bump() { count++; }
+  function bump() {
+    count++;
+  }
   bump();
-  borrow(start, x => { last = { read: () => count, add: () => ++count }; });
+  borrow(start, x => {
+    last = { read: () => count, add: () => ++count };
+  });
   bump();
   expected = count;
   return count + work;

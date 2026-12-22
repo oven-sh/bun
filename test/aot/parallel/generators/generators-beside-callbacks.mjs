@@ -55,4 +55,5 @@ function probe(options) {
   }
   return observed;
 }
-for (const left of ["a/b", "a/b/c", "xx/xxx/x/y", "q", "a/b/c/d/e/f/g/h"]) for (const limit of [0, 2, 50]) console.log(probe({ left, limit }));
+for (const left of ["a/b", "a/b/c", "xx/xxx/x/y", "q", "a/b/c/d/e/f/g/h"])
+  for (const limit of [0, 2, 50]) console.log(probe({ left, limit }));

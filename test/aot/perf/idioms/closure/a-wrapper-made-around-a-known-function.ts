@@ -24,7 +24,8 @@ const countedAdd = counted(add),
   twice = holding(scale, 2);
 function bench(n: number): number {
   let s = 0;
-  for (let i = 0; i < n; i++) s += (countedAdd(i & 7, 1) + countedScale(i & 3, 2) + addThree(i & 1) + twice(i & 15)) & 255;
+  for (let i = 0; i < n; i++)
+    s += (countedAdd(i & 7, 1) + countedScale(i & 3, 2) + addThree(i & 1) + twice(i & 15)) & 255;
   return s;
 }
 let check = 0;

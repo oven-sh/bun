@@ -10,7 +10,7 @@ const out = ["class Base {}"];
   out.push(`class ${name} extends Base { f(x) { return ((x | 0) * ${[2, 3, 5][at]} + ${at + 1}) | 0; } }`),
 );
 let call = "";
-for (let level = size; level-- > 0; ) call = `list[(i + ${level}) & 3].f(${call})`;
+for (let level = size; level-- > 0;) call = `list[(i + ${level}) & 3].f(${call})`;
 for (let copy = 0; copy < copies; copy++) {
   out.push(
     `function run${copy}(list, turns) {`,

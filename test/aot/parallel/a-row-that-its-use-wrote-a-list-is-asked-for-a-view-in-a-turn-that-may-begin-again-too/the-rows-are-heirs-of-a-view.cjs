@@ -12,9 +12,23 @@ function fill(grid, side, weight) {
   }
   return sum;
 }
-const data = JSON.parse("[" + Array.from({ length: 6 }, (_, i) => "[" + Array.from({ length: 6 }, (_, j) => (i * 6 + j) / 4).join() + "]").join() + "]");
-class Row extends Float64Array { get kind() { return "row"; } }
+const data = JSON.parse(
+  "[" +
+    Array.from(
+      { length: 6 },
+      (_, i) => "[" + Array.from({ length: 6 }, (_, j) => (i * 6 + j) / 4).join() + "]",
+    ).join() +
+    "]",
+);
+class Row extends Float64Array {
+  get kind() {
+    return "row";
+  }
+}
 const make = () => data.map(row => Row.from(row));
 const said = [];
-for (let turn = 0; turn < 5; turn++) { const grid = make(turn); said.push(fill(grid, 6, turn + 0.25) + ":" + Array.from(grid[1] ?? []).join("+")); }
+for (let turn = 0; turn < 5; turn++) {
+  const grid = make(turn);
+  said.push(fill(grid, 6, turn + 0.25) + ":" + Array.from(grid[1] ?? []).join("+"));
+}
 console.log(said.join(" | "));

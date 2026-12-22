@@ -24,7 +24,15 @@ class Admin extends User {
   }
 }
 function run(n) {
-  return [Model.create(n).n, User.create(n).n, Admin.create(n).n, Model.describe(), User.describe(), Admin.describe(), Admin.rows === User.rows].join();
+  return [
+    Model.create(n).n,
+    User.create(n).n,
+    Admin.create(n).n,
+    Model.describe(),
+    User.describe(),
+    Admin.describe(),
+    Admin.rows === User.rows,
+  ].join();
 }
 console.log(run(1));
 console.log(run(20));

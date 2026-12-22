@@ -129,7 +129,24 @@ const ways: Record<string, string> = {
   names: `Object.keys(Object(value)).length`,
 };
 
-const quietWays = ["read", "kind", "has", "hasNot", "own", "ownTheOldWay", "listed", "described", "reflectHas", "reflectGet", "ifThere", "callIfThere", "lengthOfIt", "pattern", "patternWithADefault", "walk"];
+const quietWays = [
+  "read",
+  "kind",
+  "has",
+  "hasNot",
+  "own",
+  "ownTheOldWay",
+  "listed",
+  "described",
+  "reflectHas",
+  "reflectGet",
+  "ifThere",
+  "callIfThere",
+  "lengthOfIt",
+  "pattern",
+  "patternWithADefault",
+  "walk",
+];
 
 function some<T>(random: Random, from: readonly T[], low: number, high: number): T[] {
   return random.shuffled(from).slice(0, random.between(low, high));
@@ -137,10 +154,19 @@ function some<T>(random: Random, from: readonly T[], low: number, high: number):
 
 export function generate(random: Random, typed = false): string {
   const any = typed ? ": any" : "";
-  const chosenKeys = random.chance(0.5) ? some(random, Object.keys(keys), 2, 4) : some(random, ["literal", "memberName", "inPieces", "cutOut", "ofBytes", "ofCodes", "parsed", "asked", "list"], 2, 4);
+  const chosenKeys = random.chance(0.5)
+    ? some(random, Object.keys(keys), 2, 4)
+    : some(
+        random,
+        ["literal", "memberName", "inPieces", "cutOut", "ofBytes", "ofCodes", "parsed", "asked", "list"],
+        2,
+        4,
+      );
   const chosenValues = some(random, Object.keys(values), 2, 6);
   const without = (process.env.AOT_FUZZ_ONE_KEY_WITHOUT ?? "").split(",");
-  const chosenWays = (random.chance(0.6) ? some(random, quietWays, 2, 6) : some(random, Object.keys(ways), 3, 7)).filter(way => !without.includes(way));
+  const chosenWays = (
+    random.chance(0.6) ? some(random, quietWays, 2, 6) : some(random, Object.keys(ways), 3, 7)
+  ).filter(way => !without.includes(way));
   if (random.chance(0.5) && !chosenWays.includes("read")) chosenWays.unshift("read");
   const turns = random.pick([3, 20, 150, 150, 400]);
   const where = random.pick(["apart", "together", "together", "both", "methods"]);
@@ -148,7 +174,8 @@ export function generate(random: Random, typed = false): string {
   const keyAgain = random.pick([1, 3, 1000]);
   const valueAgain = random.pick([1, 5, 1000]);
   const text = (way: string) => ways[way].replaceAll("ANY", any);
-  const block = (way: string) => `  try {\n    said.push(show(${text(way)}));\n  } catch (error) {\n    said.push("throws " + (error${typed ? " as Error" : ""}).constructor.name.slice(0, -5));\n  }`;
+  const block = (way: string) =>
+    `  try {\n    said.push(show(${text(way)}));\n  } catch (error) {\n    said.push("throws " + (error${typed ? " as Error" : ""}).constructor.name.slice(0, -5));\n  }`;
   const parameters = `key${any}, value${any}, turn${typed ? ": number" : ""}`;
   const lines: string[] = [
     `let asked = 0, got = 0;`,
@@ -166,15 +193,21 @@ export function generate(random: Random, typed = false): string {
   const calls: string[] = [];
   if (where === "apart" || where === "both")
     chosenWays.forEach((way, at) => {
-      lines.push(`function way${at}(${parameters}) {\n  const said${typed ? ": string[]" : ""} = [];\n${block(way)}\n  return said[0];\n}`);
+      lines.push(
+        `function way${at}(${parameters}) {\n  const said${typed ? ": string[]" : ""} = [];\n${block(way)}\n  return said[0];\n}`,
+      );
       calls.push(`way${at}(key, value, turn)`);
     });
   if (where === "together" || where === "both") {
-    lines.push(`function everyWay(${parameters}) {\n  const said${typed ? ": string[]" : ""} = [];\n${chosenWays.map(block).join("\n")}\n  return said.join(" ");\n}`);
+    lines.push(
+      `function everyWay(${parameters}) {\n  const said${typed ? ": string[]" : ""} = [];\n${chosenWays.map(block).join("\n")}\n  return said.join(" ");\n}`,
+    );
     calls.push(`everyWay(key, value, turn)`);
   }
   if (where === "methods") {
-    lines.push(`class Asker {\n${chosenWays.map((way, at) => `  way${at}(${parameters}) {\n  const said${typed ? ": string[]" : ""} = [];\n${block(way)}\n  return said[0];\n  }`).join("\n")}\n}\nconst asker = new Asker();`);
+    lines.push(
+      `class Asker {\n${chosenWays.map((way, at) => `  way${at}(${parameters}) {\n  const said${typed ? ": string[]" : ""} = [];\n${block(way)}\n  return said[0];\n  }`).join("\n")}\n}\nconst asker = new Asker();`,
+    );
     chosenWays.forEach((_, at) => calls.push(`asker.way${at}(key, value, turn)`));
   }
   const line = `[${calls.join(", ")}].join(" ")`;
@@ -205,6 +238,10 @@ export function generate(random: Random, typed = false): string {
       `    console.log(k, v, [...counts].map(([line, count]) => line + " x" + count).join(" | "));`,
       `  }`,
     );
-  lines.push(`console.log(asked, got, JSON.stringify(trapped));`, `// keys: ${chosenKeys.join(", ")}; values: ${chosenValues.join(", ")}; ways: ${chosenWays.join(", ")}`, `export {};`);
+  lines.push(
+    `console.log(asked, got, JSON.stringify(trapped));`,
+    `// keys: ${chosenKeys.join(", ")}; values: ${chosenValues.join(", ")}; ways: ${chosenWays.join(", ")}`,
+    `export {};`,
+  );
   return lines.join("\n") + "\n";
 }

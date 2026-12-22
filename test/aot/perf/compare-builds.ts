@@ -15,7 +15,17 @@
 //
 // Needs Linux and user-mode hardware counters (`kernel.perf_event_paranoid` at 2 or below). Instructions are counted in user mode over the whole process, so the
 // numbers are the same on a busy machine. The servers need their packages: npm once for each side, or --modules <an installed node_modules of ../servers/app>.
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "fs";
 import { availableParallelism, tmpdir } from "os";
 import { join, resolve } from "path";
 import { parseArgs } from "util";
@@ -55,7 +65,9 @@ const steadyEnvironment = {
 };
 
 // What a hash table keyed by addresses costs depends on where the system puts the heap. At fixed addresses two starts of a server do the same work.
-const withoutAddressRandomization = Bun.which("setarch") ? ["setarch", process.arch === "arm64" ? "aarch64" : "x86_64", "-R"] : [];
+const withoutAddressRandomization = Bun.which("setarch")
+  ? ["setarch", process.arch === "arm64" ? "aarch64" : "x86_64", "-R"]
+  : [];
 
 async function inParallel<T>(jobs: number, items: T[], work: (item: T) => Promise<void>) {
   const waiting = [...items];
@@ -102,7 +114,12 @@ export function prepareServers(bun: string, folder: string, modules?: string) {
   cpSync(join(import.meta.dir, "..", "servers", "app"), folder, { recursive: true });
   if (modules) symlinkSync(resolve(modules), join(folder, "node_modules"));
   else {
-    const install = Bun.spawnSync({ cmd: [bun, "install", "--ignore-scripts"], cwd: folder, stdout: "pipe", stderr: "pipe" });
+    const install = Bun.spawnSync({
+      cmd: [bun, "install", "--ignore-scripts"],
+      cwd: folder,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     if (install.exitCode !== 0) throw new Error(`bun install failed in ${folder}:\n${install.stderr}`);
   }
 }
@@ -138,7 +155,11 @@ export function flagsMoveCodeOfServer(bun: string, folder: string, server: strin
   const [first, alike, flagged] = [build("1", []), build("2", []), build("3", buildFlags)];
   const [betweenBuildsAlike, withFlags] = [countDifferingBytes(first, alike), countDifferingBytes(first, flagged)];
   for (const executable of [first, alike, flagged]) rmSync(executable, { force: true });
-  return betweenBuildsAlike === undefined || withFlags === undefined || withFlags > betweenBuildsAlike + 8 * buildFlags.length;
+  return (
+    betweenBuildsAlike === undefined ||
+    withFlags === undefined ||
+    withFlags > betweenBuildsAlike + 8 * buildFlags.length
+  );
 }
 
 /**
@@ -152,7 +173,14 @@ export async function measureServer(
   bun: string,
   folder: string,
   server: string,
-  { starts = 3, warmUpRounds = 300, requests = 8000, requestsInBlock = 200, buildFlags = [] as string[], routes = routesOfTheServers } = {},
+  {
+    starts = 3,
+    warmUpRounds = 300,
+    requests = 8000,
+    requestsInBlock = 200,
+    buildFlags = [] as string[],
+    routes = routesOfTheServers,
+  } = {},
 ): Promise<Readings> {
   const environment = { PATH: process.env.PATH, HOME: folder, TMPDIR: folder, ...steadyEnvironment };
   const executable = join(folder, `${server}-server`);
@@ -167,7 +195,12 @@ export async function measureServer(
 
   const least: Readings = new Map();
   for (let start = 0; start < starts; start++)
-    for (const [name, reading] of await measureStart(executable, folder, server, environment, { warmUpRounds, requests, requestsInBlock, routes }))
+    for (const [name, reading] of await measureStart(executable, folder, server, environment, {
+      warmUpRounds,
+      requests,
+      requestsInBlock,
+      routes,
+    }))
       if (reading.instructions < (least.get(name)?.instructions ?? Infinity)) least.set(name, reading);
   rmSync(executable, { force: true });
   return least;
@@ -178,7 +211,12 @@ async function measureStart(
   folder: string,
   server: string,
   environment: Record<string, string | undefined>,
-  { warmUpRounds, requests, requestsInBlock, routes }: { warmUpRounds: number; requests: number; requestsInBlock: number; routes: Route[] },
+  {
+    warmUpRounds,
+    requests,
+    requestsInBlock,
+    routes,
+  }: { warmUpRounds: number; requests: number; requestsInBlock: number; routes: Route[] },
 ): Promise<Readings> {
   // The shell waits for a line, so that the counter is open before the server's first instruction.
   await using child = Bun.spawn({
@@ -244,13 +282,15 @@ export function compare(before: Readings, after: Readings, threshold: number): C
     const ratio = now.instructions / then.instructions;
     if (Math.abs(ratio - 1) * 100 <= threshold || Math.abs(now.instructions - then.instructions) <= 2) continue;
     const yardstickRatio = now.yardstick && then.yardstick ? now.yardstick / then.yardstick : 1;
-    const yardstickShare = now.yardstick && then.yardstick ? (now.yardstick - then.yardstick) / (now.instructions - then.instructions) : 0;
+    const yardstickShare =
+      now.yardstick && then.yardstick ? (now.yardstick - then.yardstick) / (now.instructions - then.instructions) : 0;
     changes.push({
       name,
       before: then.instructions,
       after: now.instructions,
       percent: (ratio - 1) * 100,
-      runtimeMovedToo: (Math.abs(yardstickRatio - 1) > 0.04 && Math.abs(yardstickRatio - ratio) < 0.05) || yardstickShare >= 0.6,
+      runtimeMovedToo:
+        (Math.abs(yardstickRatio - 1) > 0.04 && Math.abs(yardstickRatio - ratio) < 0.05) || yardstickShare >= 0.6,
     });
   }
   return changes.sort((a, b) => b.percent - a.percent);
@@ -260,7 +300,10 @@ export const writeReadings = (path: string, readings: Readings) =>
   writeFileSync(
     path,
     [...readings]
-      .map(([name, { instructions, yardstick }]) => `${name}\t${instructions.toFixed(1)}\t${yardstick?.toFixed(1) ?? ""}\n`)
+      .map(
+        ([name, { instructions, yardstick }]) =>
+          `${name}\t${instructions.toFixed(1)}\t${yardstick?.toFixed(1) ?? ""}\n`,
+      )
       .sort()
       .join(""),
   );
@@ -293,7 +336,9 @@ if (import.meta.main) {
     },
   });
   if (!options.before || !options.after) {
-    console.error("usage: bun test/aot/perf/compare-builds.ts --before <bun or folder> --after <bun or folder>; the top of the file lists the options");
+    console.error(
+      "usage: bun test/aot/perf/compare-builds.ts --before <bun or folder> --after <bun or folder>; the top of the file lists the options",
+    );
     process.exit(2);
   }
   const threshold = Number(options.threshold);
@@ -306,7 +351,12 @@ if (import.meta.main) {
   removeOwnFoldersWhenStopped();
   const work = ownTemporaryFolder(mkdtempSync(join(tmpdir(), "compare-builds-")));
 
-  async function measureAll(side: "before" | "after", only: RegExp, onlyServers: string[], round: string): Promise<Readings> {
+  async function measureAll(
+    side: "before" | "after",
+    only: RegExp,
+    onlyServers: string[],
+    round: string,
+  ): Promise<Readings> {
     const source = resolve(options[side]!);
     if (statSync(source).isDirectory()) {
       const saved = [join(source, "rows.tsv"), join(source, side, "rows.tsv")].find(existsSync);
@@ -318,7 +368,8 @@ if (import.meta.main) {
     for (const size of wantedSizes) {
       console.error(`${side}: benchmarks, ${size}`);
       const folder = join(work, `${side}-${size}-${round}`);
-      for (const [name, reading] of await measureBenchmarks(source, folder, size, { only, jobs, buildFlags })) readings.set(name, reading);
+      for (const [name, reading] of await measureBenchmarks(source, folder, size, { only, jobs, buildFlags }))
+        readings.set(name, reading);
       rmSync(folder, { recursive: true, force: true });
     }
     if (onlyServers.length) {
@@ -327,7 +378,8 @@ if (import.meta.main) {
       prepareServers(source, folder, options.modules);
       await inParallel(jobs, onlyServers, async server => {
         try {
-          for (const [name, reading] of await measureServer(source, folder, server, { buildFlags })) readings.set(name, reading);
+          for (const [name, reading] of await measureServer(source, folder, server, { buildFlags }))
+            readings.set(name, reading);
         } catch (error) {
           console.error(`FAILS server ${server}: ${(error as Error).message}`);
         }
@@ -339,21 +391,32 @@ if (import.meta.main) {
 
   const only = new RegExp(options.only);
   const bothAreExecutables = [options.before, options.after].every(path => !statSync(resolve(path!)).isDirectory());
-  if (bothAreExecutables && resolve(options.before) === resolve(options.after) && options["build-flag"].length && servers.length) {
+  if (
+    bothAreExecutables &&
+    resolve(options.before) === resolve(options.after) &&
+    options["build-flag"].length &&
+    servers.length
+  ) {
     const folder = join(work, "servers-with-and-without-the-flags");
     prepareServers(resolve(options.before), folder, options.modules);
     const withSameCode: string[] = [];
     await inParallel(jobs, [...servers], async server => {
-      if (!flagsMoveCodeOfServer(resolve(options.before!), folder, server, options["build-flag"])) withSameCode.push(server);
+      if (!flagsMoveCodeOfServer(resolve(options.before!), folder, server, options["build-flag"]))
+        withSameCode.push(server);
     });
     rmSync(folder, { recursive: true, force: true });
     for (const server of withSameCode) servers.splice(servers.indexOf(server), 1);
-    console.log(`${withSameCode.length} servers have the same code with and without the flags and are not measured: ${withSameCode.sort().join(", ")}`);
+    console.log(
+      `${withSameCode.length} servers have the same code with and without the flags and are not measured: ${withSameCode.sort().join(", ")}`,
+    );
   }
   const before = await measureAll("before", only, servers, "first");
   const after = await measureAll("after", only, servers, "first");
   if (options.out) {
-    for (const [side, readings] of [["before", before], ["after", after]] as const) {
+    for (const [side, readings] of [
+      ["before", before],
+      ["after", after],
+    ] as const) {
       mkdirSync(join(options.out, side), { recursive: true });
       writeReadings(join(options.out, side, "rows.tsv"), readings);
     }
@@ -364,9 +427,15 @@ if (import.meta.main) {
   let changes = compare(before, after, threshold);
   let unsteady: string[] = [];
   if (changes.length && bothAreExecutables) {
-    const benchmarkNames = new Set(changes.filter(change => !change.name.startsWith("server ")).map(change => change.name.split(" ")[2]));
-    const again = new RegExp(`^(${[...benchmarkNames].map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") || "(?!)"})$`);
-    const serversAgain = [...new Set(changes.filter(change => change.name.startsWith("server ")).map(change => change.name.split(" ")[1]))];
+    const benchmarkNames = new Set(
+      changes.filter(change => !change.name.startsWith("server ")).map(change => change.name.split(" ")[2]),
+    );
+    const again = new RegExp(
+      `^(${[...benchmarkNames].map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") || "(?!)"})$`,
+    );
+    const serversAgain = [
+      ...new Set(changes.filter(change => change.name.startsWith("server ")).map(change => change.name.split(" ")[1])),
+    ];
     console.error(`${changes.length} rows moved: measuring them again`);
     // The other way round, so that what drifts while this runs does not lean to one side.
     const afterAgain = await measureAll("after", again, serversAgain, "again");
@@ -390,7 +459,10 @@ if (import.meta.main) {
   const print = (title: string, rows: Change[]) => {
     console.log(`\n${rows.length} ${title}`);
     for (const { name, before, after, percent } of rows)
-      console.log(`  ${(percent > 0 ? "+" : "") + percent.toFixed(1)}%`.padEnd(10) + `${before.toFixed(1).padStart(12)} > ${after.toFixed(1).padStart(12)}  ${name}`);
+      console.log(
+        `  ${(percent > 0 ? "+" : "") + percent.toFixed(1)}%`.padEnd(10) +
+          `${before.toFixed(1).padStart(12)} > ${after.toFixed(1).padStart(12)}  ${name}`,
+      );
   };
   const slower = changes.filter(change => change.percent > 0 && !change.runtimeMovedToo);
   const compared = [...after.keys()].filter(name => before.has(name)).length;

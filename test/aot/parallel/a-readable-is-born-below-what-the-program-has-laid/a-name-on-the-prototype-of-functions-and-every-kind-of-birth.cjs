@@ -6,7 +6,13 @@ Function.prototype.madeUp = function () {
 const said = [];
 const tell = (name, stream) =>
   said.push(
-    name + ": " + Object.keys(stream).join() + " | " + Object.getOwnPropertySymbols(stream).map(String).join() + " | " + stream.constructor.madeUp(),
+    name +
+      ": " +
+      Object.keys(stream).join() +
+      " | " +
+      Object.getOwnPropertySymbols(stream).map(String).join() +
+      " | " +
+      stream.constructor.madeUp(),
   );
 class Heir extends Readable {}
 function OldHeir() {

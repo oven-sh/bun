@@ -68,7 +68,10 @@ function run(make, name) {
     const server = http.createServer((req, res) => {
       let armed = false;
       try {
-        res.setHeader(name, make(res, () => armed));
+        res.setHeader(
+          name,
+          make(res, () => armed),
+        );
         res.setHeader("X-Later", "later");
       } catch (error) {
         res.setHeader("X-Thrown", error.code ?? error.constructor.name);

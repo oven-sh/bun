@@ -3,9 +3,14 @@ const seen = [];
 const limit = JSON.parse("1");
 const box = {
   toString() {
-    let work = 0; for (let i = 0; i < 2; i++) work = (work + i) | 0;
+    let work = 0;
+    for (let i = 0; i < 2; i++) work = (work + i) | 0;
     let kind;
-    try { kind = typeof late + ":" + (late + work); } catch (e) { kind = e.name; }
+    try {
+      kind = typeof late + ":" + (late + work);
+    } catch (e) {
+      kind = e.name;
+    }
     seen.push(kind);
     return "box";
   },

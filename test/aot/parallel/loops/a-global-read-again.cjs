@@ -27,15 +27,25 @@ function throughTheGlobalObject(values) {
   for (mark = 0; mark < values.length; mark++) {
     const before = mark;
     if (mark === 5) globalThis.mark = 7;
-    if (mark === 9) globalThis['ma' + 'rk'] = 11;
+    if (mark === 9) globalThis["ma" + "rk"] = 11;
     total += mark * 10 + before;
   }
   return total;
 }
 const out = [];
-for (let turn = 0; turn < 40; turn++) out.push(firstAbove(list, turn / 4), sumOfPairs(list), storedBetween(list), throughTheGlobalObject(list));
-out.push(position, at, cursor, mark, firstAbove([], 0), firstAbove('123', 2), sumOfPairs(new Float64Array([1, 2, 3])));
+for (let turn = 0; turn < 40; turn++)
+  out.push(firstAbove(list, turn / 4), sumOfPairs(list), storedBetween(list), throughTheGlobalObject(list));
+out.push(position, at, cursor, mark, firstAbove([], 0), firstAbove("123", 2), sumOfPairs(new Float64Array([1, 2, 3])));
 let asked = 0;
-Object.defineProperty(globalThis, 'position', { get() { asked++; return 2; }, set(v) { asked += 100; }, configurable: true });
+Object.defineProperty(globalThis, "position", {
+  get() {
+    asked++;
+    return 2;
+  },
+  set(v) {
+    asked += 100;
+  },
+  configurable: true,
+});
 out.push(firstAbove([1, 2, 3], 2), asked);
 console.log(out.join());

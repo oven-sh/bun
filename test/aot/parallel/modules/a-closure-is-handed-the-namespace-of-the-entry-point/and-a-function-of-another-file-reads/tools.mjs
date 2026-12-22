@@ -1,1 +1,3 @@
-export function read(target) { return "berth" in target; }
+export function read(target) {
+  return "berth" in target;
+}

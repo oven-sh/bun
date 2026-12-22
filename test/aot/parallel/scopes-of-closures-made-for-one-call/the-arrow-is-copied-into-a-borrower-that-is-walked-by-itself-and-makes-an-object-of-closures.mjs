@@ -10,9 +10,13 @@ function maker(start) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   let count = start;
-  function bump() { count++; }
+  function bump() {
+    count++;
+  }
   bump();
-  once(start, x => { last = { read: () => count }; });
+  once(start, x => {
+    last = { read: () => count };
+  });
   bump();
   return count + work;
 }

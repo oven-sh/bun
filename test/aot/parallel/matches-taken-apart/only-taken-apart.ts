@@ -96,7 +96,19 @@ function ofRope(a: string, b: string): string {
 
 for (const line of lines) {
   told.push(
-    [keyOf(line), comparedWithNull(line), comparedLoosely(line), negated(line), chained(line), both(line), properties(line), measured(line), compared(line), pattern(line), onlyTested(line)].join(" "),
+    [
+      keyOf(line),
+      comparedWithNull(line),
+      comparedLoosely(line),
+      negated(line),
+      chained(line),
+      both(line),
+      properties(line),
+      measured(line),
+      compared(line),
+      pattern(line),
+      onlyTested(line),
+    ].join(" "),
   );
 }
 for (const text of unseen(["12-30", "7-x", "007-011", ""])) told.push(String(numbered(text)));
@@ -106,5 +118,9 @@ for (const text of unseen(["a=c", "b=", "c=c", "a=", "b=c"])) told.push(nested(t
 for (const text of unseen(["a1b", "a1b2", "a", "1"])) told.push(repeated(text));
 const whole: string = unseen("xx color=red yy size=big zz");
 told.push(ofPiece(whole, 3, 12), ofPiece(whole, 16, 24), ofPiece(whole, 0, 2));
-told.push(ofRope(unseen("col"), unseen("or=red")), ofRope(unseen(""), unseen("")), ofRope(unseen("k=中"), unseen("文")));
+told.push(
+  ofRope(unseen("col"), unseen("or=red")),
+  ofRope(unseen(""), unseen("")),
+  ofRope(unseen("k=中"), unseen("文")),
+);
 console.log(told.join("\n"));

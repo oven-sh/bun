@@ -34,4 +34,8 @@ for (let i = 0; i < 400; i++) {
   if (i < 3 || i === 399) lines.push(results.join(" "));
 }
 console.log(lines.join("\n"));
-console.log(sumAfterFirst("a", 1, 2, 3, 4, 5, 6, 7, 8, 9), sumAfterFirst(1, 2, 3, 4, 5, 6, 7, 8, 9, "z"), sumAfterFirst(0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9.25));
+console.log(
+  sumAfterFirst("a", 1, 2, 3, 4, 5, 6, 7, 8, 9),
+  sumAfterFirst(1, 2, 3, 4, 5, 6, 7, 8, 9, "z"),
+  sumAfterFirst(0.5, 1, 2, 3, 4, 5, 6, 7, 8, 9.25),
+);

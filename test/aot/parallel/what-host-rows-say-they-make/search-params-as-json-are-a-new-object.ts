@@ -8,7 +8,19 @@ function handOn<T>(value: T): T {
 const params = new URLSearchParams("a=1&a=2&b=3&c=");
 const first = handOn((params as unknown as { toJSON(): Record<string, string | string[]> }).toJSON());
 const second = handOn((params as unknown as { toJSON(): Record<string, string | string[]> }).toJSON());
-console.log(first === second, Object.getPrototypeOf(first) === Object.prototype, Object.prototype.toString.call(first), Reflect.ownKeys(first).map(String).join());
-console.log(Array.isArray(first.a), typeof first.b, first.c === "", JSON.stringify(first), JSON.stringify({ params }), JSON.stringify(new URLSearchParams()));
+console.log(
+  first === second,
+  Object.getPrototypeOf(first) === Object.prototype,
+  Object.prototype.toString.call(first),
+  Reflect.ownKeys(first).map(String).join(),
+);
+console.log(
+  Array.isArray(first.a),
+  typeof first.b,
+  first.c === "",
+  JSON.stringify(first),
+  JSON.stringify({ params }),
+  JSON.stringify(new URLSearchParams()),
+);
 first.added = "stored by the program";
 console.log(first.added, second.added, Object.keys(first).length, kept.length);

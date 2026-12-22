@@ -1999,7 +1999,7 @@ function drawFiles(seed: string) {
     const kinds = new Set<string>();
     // With --only there may be fewer kinds to choose from than a sparse project takes.
     const allowed = options.only === "" ? 3 : options.only.split(",").filter(kind => !left.includes(kind)).length;
-    for (const most = Math.min(2 + project.below(2), allowed); kinds.size < most; ) {
+    for (const most = Math.min(2 + project.below(2), allowed); kinds.size < most;) {
       const kind = drawAnyTest(project, false).kind;
       if (!left.includes(kind) && (options.only === "" || options.only.split(",").includes(kind))) kinds.add(kind);
     }
@@ -2255,7 +2255,7 @@ if (options.reduce) {
     process.exit(1);
   }
   const sizeOf = () => [...files.values()].reduce((sum, lines) => sum + lines.length, 0);
-  for (let before = Infinity; sizeOf() < before; ) {
+  for (let before = Infinity; sizeOf() < before;) {
     before = sizeOf();
     for (const name of [...files.keys()]) {
       const candidate = new Map(files);
@@ -2264,7 +2264,7 @@ if (options.reduce) {
     }
     for (const name of [...files.keys()])
       for (let size = Math.ceil(files.get(name)!.length / 2); size >= 1; size = size === 1 ? 0 : Math.ceil(size / 2))
-        for (let at = 0; at < files.get(name)!.length; ) {
+        for (let at = 0; at < files.get(name)!.length;) {
           const lines = files.get(name)!;
           const candidate = new Map(files).set(name, [...lines.slice(0, at), ...lines.slice(at + size)]);
           if (holds(candidate)) files = candidate;

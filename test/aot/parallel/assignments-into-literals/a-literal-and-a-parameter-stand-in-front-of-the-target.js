@@ -16,13 +16,21 @@ function mergeWritten(given, depth) {
   Object.assign(own, { width: depth * 10 }, given, own);
   return own.depth + "|" + own.width + "|" + own.color;
 }
-function fresh(depth) { return { depth: depth + 100, color: true }; }
+function fresh(depth) {
+  return { depth: depth + 100, color: true };
+}
 const deeds = [
   x => x,
   () => ({ color: true, depth: 8 }),
   () => JSON.parse('{"color":true,"depth":9}'),
-  x => { x[0] = "zero"; return x; },
-  x => { x.extra = 6; return x; },
+  x => {
+    x[0] = "zero";
+    return x;
+  },
+  x => {
+    x.extra = 6;
+    return x;
+  },
 ];
 let sum = 0;
 for (let i = 0; i < 300; i++) sum += merge(fresh(i), i).length + mergeWritten(fresh(i), i).length;

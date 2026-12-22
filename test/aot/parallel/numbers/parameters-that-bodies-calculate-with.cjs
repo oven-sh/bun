@@ -1,5 +1,16 @@
 // Nobody describes the parameters: the file exports its functions, and its objects escape. Bodies that only calculate with a parameter expect a number; other values run the slow version.
-const show = v => console.log(typeof v === "bigint" ? v + "n" : Object.is(v, -0) ? "-0" : typeof v === "symbol" ? "symbol" : typeof v === "string" ? JSON.stringify(v) : String(v));
+const show = v =>
+  console.log(
+    typeof v === "bigint"
+      ? v + "n"
+      : Object.is(v, -0)
+        ? "-0"
+        : typeof v === "symbol"
+          ? "symbol"
+          : typeof v === "string"
+            ? JSON.stringify(v)
+            : String(v),
+  );
 function newton(x) {
   x = x < 0 ? x * -1 : x;
   let g = x / 2 + 0.1;
@@ -40,7 +51,12 @@ const lib = { newton, steps, remainder, mixed };
 module.exports = { lib, Point, newton, steps, remainder, mixed };
 
 const numbers = JSON.parse("[0.5, 1, -2.25, 3, 7, 0, 1e21, 9007199254740992]").concat([-0, NaN, Infinity, 2147483648]);
-const odd = { valueOf() { show("valueOf"); return 2.5; } };
+const odd = {
+  valueOf() {
+    show("valueOf");
+    return 2.5;
+  },
+};
 const others = ["4", "x", undefined, null, true, 5n, odd, [3], Symbol.iterator];
 function attempt(call) {
   try {
@@ -51,7 +67,8 @@ function attempt(call) {
 }
 for (const pool of [numbers, others, numbers]) {
   for (let i = 0; i < pool.length; i++) {
-    const a = pool[i], b = pool[(i + 1) % pool.length];
+    const a = pool[i],
+      b = pool[(i + 1) % pool.length];
     attempt(() => lib.newton(a));
     attempt(() => lib.steps(a, b));
     attempt(() => remainder(a, b));
@@ -61,5 +78,11 @@ for (const pool of [numbers, others, numbers]) {
   }
 }
 let s = 0;
-for (let i = 0; i < 200; i++) s += lib.newton(numbers[i & 3]) + lib.steps(i, numbers[i % 5]) + remainder(i, 1) + mixed(i * 0.5) + new Point(0.5, i).sum(2);
+for (let i = 0; i < 200; i++)
+  s +=
+    lib.newton(numbers[i & 3]) +
+    lib.steps(i, numbers[i % 5]) +
+    remainder(i, 1) +
+    mixed(i * 0.5) +
+    new Point(0.5, i).sum(2);
 show(Math.round(s * 1e6));

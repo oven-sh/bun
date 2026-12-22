@@ -19,13 +19,24 @@ function hasFlag(flag) {
   return process.argv.includes(flag);
 }
 function change() {
-  process.argv = new Proxy(["a", "b", "--added"], { get: (list, key) => (key === "length" ? 40 : Reflect.get(list, key)) });
+  process.argv = new Proxy(["a", "b", "--added"], {
+    get: (list, key) => (key === "length" ? 40 : Reflect.get(list, key)),
+  });
 }
 const atStart = process.argv.length;
 const seen = [];
 for (let i = 0; i < 6; i++) {
   if (i === 3) change();
   const now = attempt(length);
-  seen.push([now === String(atStart) ? "as at the start" : now, attempt(first), attempt(third), attempt(() => hasFlag("--added")), typeof process.argv, Array.isArray(process.argv)].join(" "));
+  seen.push(
+    [
+      now === String(atStart) ? "as at the start" : now,
+      attempt(first),
+      attempt(third),
+      attempt(() => hasFlag("--added")),
+      typeof process.argv,
+      Array.isArray(process.argv),
+    ].join(" "),
+  );
 }
 console.log(seen.join("\n"));

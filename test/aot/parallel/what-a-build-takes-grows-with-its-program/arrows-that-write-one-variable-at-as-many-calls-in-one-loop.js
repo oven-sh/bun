@@ -11,7 +11,8 @@ const out = [];
 out.push("const pair = [1, 2], halves = [0.5, 1.5];");
 for (let copy = 0; copy < copies; copy++) {
   out.push(`function work${copy}(n: number): number {`, "  let sum = 0;", "  for (let turn = 0; turn < n; turn++) {");
-  for (let call = 0; call < size; call++) out.push(`    ${call & 1 ? "halves" : "pair"}.forEach(x => { sum += x + ${call}; });`);
+  for (let call = 0; call < size; call++)
+    out.push(`    ${call & 1 ? "halves" : "pair"}.forEach(x => { sum += x + ${call}; });`);
   out.push("  }", "  return sum;", "}");
 }
 out.push("let told = 0;");

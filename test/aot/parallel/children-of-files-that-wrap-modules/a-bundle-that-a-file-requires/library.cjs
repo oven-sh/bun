@@ -1,7 +1,11 @@
 "use strict";
 var modules = {
-  1: (module, exports, require_) => { exports.a = require_(2).b + 1; },
-  2: (module, exports) => { exports.b = require("./leaf.cjs").leaf; },
+  1: (module, exports, require_) => {
+    exports.a = require_(2).b + 1;
+  },
+  2: (module, exports) => {
+    exports.b = require("./leaf.cjs").leaf;
+  },
 };
 var cache = {};
 function require_(id) {

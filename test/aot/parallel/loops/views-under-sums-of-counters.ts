@@ -63,7 +63,8 @@ function push(from: number, to: number): string {
   return arena.join() + " " + grown;
 }
 function compare(id: number, other: number, from: number, to: number): number {
-  const a = starts[id]!, b = numbers[other]!;
+  const a = starts[id]!,
+    b = numbers[other]!;
   let same = 0;
   for (let i = from; i < to; i++) if (arena[a + i - from] === arena[b + i - from]) same++;
   return same;
@@ -85,7 +86,13 @@ class Holder {
   }
 }
 for (const id of [0, 1, 2, 3, 4, -1]) {
-  for (const [from, to] of [[0, 4], [1, 5], [3, 15], [2, 2], [5, 2]] as const) {
+  for (const [from, to] of [
+    [0, 4],
+    [1, 5],
+    [3, 15],
+    [2, 2],
+    [5, 2],
+  ] as const) {
     say(`view ${id} ${from} ${to}`, () => sumOffView(id, from, to));
     say(`list ${id} ${from} ${to}`, () => sumOffList(id, from, to));
     say(`compare ${id} ${from} ${to}`, () => compare(id, 3 - id, from, to));

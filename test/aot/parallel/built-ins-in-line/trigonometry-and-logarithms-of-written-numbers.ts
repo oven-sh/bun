@@ -26,7 +26,17 @@ function all(x: number, y: number) {
   show("hypot of three", Math.hypot(x, y, x + y));
   show("hypot of four", Math.hypot(x, y, x + y, x - y));
 }
-const pairs: [number, number][] = [[0, 0], [-0, 0], [0, -0], [1, 2], [-3.5, 0.25], [7, -7], [NaN, 1], [1, Infinity], [-Infinity, -Infinity]];
+const pairs: [number, number][] = [
+  [0, 0],
+  [-0, 0],
+  [0, -0],
+  [1, 2],
+  [-3.5, 0.25],
+  [7, -7],
+  [NaN, 1],
+  [1, Infinity],
+  [-Infinity, -Infinity],
+];
 for (const [x, y] of pairs) {
   console.log("of", Object.is(x, -0) ? "-0" : x, Object.is(y, -0) ? "-0" : y);
   all(x, y);

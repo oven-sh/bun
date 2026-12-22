@@ -6,7 +6,10 @@ function tally(rows, stop) {
         let line = "";
         inner: for (let t = 0; t < 4; t++) {
           line += "x";
-          for (let q = 0; q < 2; q++) { if (t === 2 && q === b) break inner; total += q; }
+          for (let q = 0; q < 2; q++) {
+            if (t === 2 && q === b) break inner;
+            total += q;
+          }
         }
         total += line.length * 10;
       }

@@ -114,5 +114,9 @@ test("the end", async () => {
     Bun.gc(true);
     await new Promise(resolve => setTimeout(resolve, 1));
   }
-  console.log("SAID without a reset", refs.length, refs.filter(ref => ref.deref() !== undefined).length <= 30 ? "few" : "many");
+  console.log(
+    "SAID without a reset",
+    refs.length,
+    refs.filter(ref => ref.deref() !== undefined).length <= 30 ? "few" : "many",
+  );
 }, 60000);

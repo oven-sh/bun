@@ -2,7 +2,11 @@
 // The elements of these are proven though the type of the collection does not say so. A set may hold undefined alone, and a map may get other keys while it is stepped.
 const numbers = new Set([1, 2, 3, 4]);
 const names = new Set(["a", "b", "c"]);
-const table = new Map([[1, "x"], [2, "y"], [3, "z"]]);
+const table = new Map([
+  [1, "x"],
+  [2, "y"],
+  [3, "z"],
+]);
 const holes = new Set([, 5, , 7]);
 const onlyHole = new Set([,]);
 function total(turns) {

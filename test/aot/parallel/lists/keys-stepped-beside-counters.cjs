@@ -1,6 +1,7 @@
 // while (--n >= 0) .. a[i++] .. b[j++]: the greatest keys are compared with the lengths once, before the loop. Where they lie outside, each iteration looks.
 const show = v => (typeof v === "number" ? (Object.is(v, -0) ? "-0" : String(v)) : String(v));
-const list = a => a.length + ":" + Array.from({ length: Math.min(a.length, 12) }, (_, i) => (i in a ? show(a[i]) : "_")).join();
+const list = a =>
+  a.length + ":" + Array.from({ length: Math.min(a.length, 12) }, (_, i) => (i in a ? show(a[i]) : "_")).join();
 function sum(a, i, b, j, n) {
   let s = 0;
   while (--n >= 0) s = (s + (a[i++] & 255)) | 0;

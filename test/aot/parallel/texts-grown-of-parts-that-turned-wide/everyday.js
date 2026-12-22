@@ -1,5 +1,10 @@
 // nearer to everyday code: rows out of a JSON document that holds one non-Latin-1 character somewhere; a report is built by += on a field while a tally is kept by name
-const rows = JSON.parse(JSON.stringify({ title: "Ünïcode ✓", items: Array.from({ length: 30000 }, (_, i) => ({ name: "customer-account-" + (100000 + (i % 5000)), amount: i })) }));
+const rows = JSON.parse(
+  JSON.stringify({
+    title: "Ünïcode ✓",
+    items: Array.from({ length: 30000 }, (_, i) => ({ name: "customer-account-" + (100000 + (i % 5000)), amount: i })),
+  }),
+);
 const tally = {};
 for (const row of rows.items) tally[row.name] = 0;
 const report = { text: "report\n" };

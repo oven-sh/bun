@@ -5,8 +5,7 @@ class A extends Object {
   }
 }
 
-class B extends A {
-}
+class B extends A {}
 try {
   o(B);
 } catch (e) {}

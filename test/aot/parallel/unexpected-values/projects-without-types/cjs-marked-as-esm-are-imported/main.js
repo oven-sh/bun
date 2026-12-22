@@ -2,9 +2,12 @@ import point, { origin } from "./lib/point.cjs";
 import unmarked, { origin as unmarkedOrigin } from "./lib/unmarked.cjs";
 import { attempt } from "./show.js";
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 function sumOf(made) {
   return made.sum();

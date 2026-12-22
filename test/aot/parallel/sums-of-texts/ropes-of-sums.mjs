@@ -1,5 +1,6 @@
 // Sums of strings in every order are made flat by the first read of a character: deep to the left, deep to the right, balanced, with narrow and wide pieces, pieces of other strings, and empty ones.
-let hash = 0, seed = 7;
+let hash = 0,
+  seed = 7;
 const random = limit => ((seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff), (seed >> 8) % limit);
 function say(value) {
   const text = String(value);
@@ -51,7 +52,9 @@ for (const frequency of [0, 40, 5]) {
   wideOneIn = frequency;
   for (const make of makers) {
     for (let n = 1; n < 70; n++) {
-      const s = make(n), t = make(1 + random(9)), longer = s + t + s;
+      const s = make(n),
+        t = make(1 + random(9)),
+        longer = s + t + s;
       say(s.charCodeAt(random(s.length + 1)));
       say(longer.charCodeAt(s.length));
       say(longer.length);

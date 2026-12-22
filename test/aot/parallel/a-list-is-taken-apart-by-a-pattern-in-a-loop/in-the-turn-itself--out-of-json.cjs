@@ -8,7 +8,9 @@ function f(a, b, t) {
   let s = t & 1;
   let last = "";
   for (let k = 0; k < 40; k++) {
-    const [x, y, z] = a, [u, v, w] = b; s = s + (x * u + y * v + z * w);
+    const [x, y, z] = a,
+      [u, v, w] = b;
+    s = s + (x * u + y * v + z * w);
   }
   return s + "|" + last;
 }

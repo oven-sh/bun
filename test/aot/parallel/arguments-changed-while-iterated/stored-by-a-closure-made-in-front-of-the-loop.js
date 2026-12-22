@@ -1,6 +1,8 @@
 function closureInFront() {
   const seen = [];
-  const change = () => { arguments[2] = "Z"; };
+  const change = () => {
+    arguments[2] = "Z";
+  };
   for (const value of arguments) {
     change();
     seen.push(value);

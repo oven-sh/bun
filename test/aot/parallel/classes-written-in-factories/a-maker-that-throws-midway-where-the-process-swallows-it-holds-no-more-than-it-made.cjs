@@ -1,8 +1,11 @@
 // STATISTIC: PermanentClassCapturesPromoted >= 10
 "use strict";
-const refs = [], out = [];
+const refs = [],
+  out = [];
 const trips = JSON.parse("true");
-process.on("uncaughtException", error => { out.push("caught " + error.message); });
+process.on("uncaughtException", error => {
+  out.push("caught " + error.message);
+});
 setTimeout(() => {
   Bun.gc(true);
   setTimeout(() => {
@@ -32,8 +35,22 @@ setTimeout(() => {
   refs.push(new WeakRef(table8));
   var table9 = { rows: new Array(2000).fill(9) };
   refs.push(new WeakRef(table9));
-  var Keeper = function Keeper() { this.rows = table0.rows.length + table1.rows.length + table2.rows.length + table3.rows.length + table4.rows.length + table5.rows.length + table6.rows.length + table7.rows.length + table8.rows.length + table9.rows.length; };
-  Keeper.prototype.first = function () { return table0.rows[0] + this.rows; };
+  var Keeper = function Keeper() {
+    this.rows =
+      table0.rows.length +
+      table1.rows.length +
+      table2.rows.length +
+      table3.rows.length +
+      table4.rows.length +
+      table5.rows.length +
+      table6.rows.length +
+      table7.rows.length +
+      table8.rows.length +
+      table9.rows.length;
+  };
+  Keeper.prototype.first = function () {
+    return table0.rows[0] + this.rows;
+  };
   if (trips) throw new Error("midway");
   exports.Keeper = Keeper;
 })(exports);

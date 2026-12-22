@@ -1,9 +1,11 @@
 // `x.some(f)`, `x.map(f)` ..: the source says that `x` is a list. What comes is a list, a list with a name of its own, a list with another prototype, an instance of a subclass, a typed array, a Map, a Set,
 // an iterator, a plain object with such a method, an arguments object with a borrowed method, a proxy of a list, a string object, a frozen list, a list with holes, and a list whose class has lost nothing.
 function show(value: unknown): string {
-  if (Array.isArray(value)) return (Object.getPrototypeOf(value) === Array.prototype ? "" : "(other prototype)") + JSON.stringify(value);
+  if (Array.isArray(value))
+    return (Object.getPrototypeOf(value) === Array.prototype ? "" : "(other prototype)") + JSON.stringify(value);
   if (value instanceof Int32Array) return "Int32Array " + Array.from(value).join();
-  if (typeof value === "object" && value !== null && typeof (value as any).next === "function") return "iterator " + JSON.stringify(Array.from(value as Iterable<unknown>));
+  if (typeof value === "object" && value !== null && typeof (value as any).next === "function")
+    return "iterator " + JSON.stringify(Array.from(value as Iterable<unknown>));
   return String(value);
 }
 // Something stands behind each call: a call in tail position goes another way.
@@ -109,10 +111,22 @@ const named: any = [1, 2, 3];
 named.some = () => "own some";
 named.map = () => "own map";
 const reparented: any = [1, 2, 3];
-Object.setPrototypeOf(reparented, { __proto__: Array.prototype, filter: () => "filter of the new prototype", at: () => "at of the new prototype" });
+Object.setPrototypeOf(reparented, {
+  __proto__: Array.prototype,
+  filter: () => "filter of the new prototype",
+  at: () => "at of the new prototype",
+});
 const bare: any = [1, 2, 3];
 Object.setPrototypeOf(bare, null);
-const plain: any = { length: 2, 0: 5, 1: 6, some: Array.prototype.some, map: (f: unknown) => "plain map", at: Array.prototype.at, every: Array.prototype.every };
+const plain: any = {
+  length: 2,
+  0: 5,
+  1: 6,
+  some: Array.prototype.some,
+  map: (f: unknown) => "plain map",
+  at: Array.prototype.at,
+  every: Array.prototype.every,
+};
 const borrowed: any = (function (..._: number[]) {
   const a: any = arguments;
   a.some = Array.prototype.some;

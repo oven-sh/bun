@@ -1,7 +1,17 @@
 // one of two is stored: lists of fractions, the parameter is not a number
 const said: string[] = [];
-function work(list: number[], out: number[], from: number): number { for (let i = 0; i < list.length; i++) { const v = list[i]; out[i] = v > 3 ? v : from; } return 0; }
-function make(): number[] { const made: number[] = []; for (let i = 0; i < 12; i++) made.push(i + 0.5); return made; }
+function work(list: number[], out: number[], from: number): number {
+  for (let i = 0; i < list.length; i++) {
+    const v = list[i];
+    out[i] = v > 3 ? v : from;
+  }
+  return 0;
+}
+function make(): number[] {
+  const made: number[] = [];
+  for (let i = 0; i < 12; i++) made.push(i + 0.5);
+  return made;
+}
 function show(name: string, shown: any): string {
   let text = name + " " + shown.length + ":";
   for (let i = 0; i < 18; i++) text += " " + (i in shown ? (Object.is(shown[i], -0) ? "-0" : String(shown[i])) : "-");
@@ -9,7 +19,6 @@ function show(name: string, shown: any): string {
 }
 const list: number[] = make();
 let out: number[] = make();
-
 
 for (let round = 0; round < 2; round++) {
   try {

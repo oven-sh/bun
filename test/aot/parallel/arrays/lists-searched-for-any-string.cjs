@@ -1,9 +1,10 @@
 "use strict";
 
 // Any text is searched for in lists of any length: holes, numbers, atoms and texts that are none, ropes, parts of other texts, single letters, wide texts, names that were keys before.
-const hide = (value) => [value][JSON.parse("0")];
+const hide = value => [value][JSON.parse("0")];
 const letters = "abcdefghijklmnopqrstuvwxyz";
-const source = "key0 key1 key2 key10 key11 longerkey12 anotherlongkey13 sixteenletters16 seventeenletters_ a b ab été key3";
+const source =
+  "key0 key1 key2 key10 key11 longerkey12 anotherlongkey13 sixteenletters16 seventeenletters_ a b ab été key3";
 const parts = source.split(" ");
 const table = {};
 for (let i = 0; i < 80; i++) table["key" + i] = i;
@@ -16,19 +17,19 @@ function rememberNames() {
 }
 
 const makers = {
-  atom: (i) => Object.keys({ ["key" + i]: 1 })[0],
-  flat: (i) => ["k", "e", "y", i].join(""),
-  part: (i) => ("xx" + "key" + i + "yy").slice(2, -2),
-  rope: (i) => hide("key") + hide(String(i)),
-  number: (i) => i,
-  fraction: (i) => i + 0.5,
-  wide: (i) => ("Ākey" + i).slice(1),
-  letter: (i) => letters[i % 26],
-  madeLetter: (i) => ["", letters[i % 26]].join(""),
-  long: (i) => "longerkey" + i + "_".repeat(i % 9),
+  atom: i => Object.keys({ ["key" + i]: 1 })[0],
+  flat: i => ["k", "e", "y", i].join(""),
+  part: i => ("xx" + "key" + i + "yy").slice(2, -2),
+  rope: i => hide("key") + hide(String(i)),
+  number: i => i,
+  fraction: i => i + 0.5,
+  wide: i => ("Ākey" + i).slice(1),
+  letter: i => letters[i % 26],
+  madeLetter: i => ["", letters[i % 26]].join(""),
+  long: i => "longerkey" + i + "_".repeat(i % 9),
   empty: () => "",
   object: () => ({}),
-  nothing: (i) => [undefined, null, NaN, true, 7n][i % 5],
+  nothing: i => [undefined, null, NaN, true, 7n][i % 5],
 };
 const kinds = Object.keys(makers);
 function makeList(length, seed) {
@@ -42,7 +43,16 @@ function makeList(length, seed) {
 const soughts = () => {
   const found = parts.slice();
   for (const kind of kinds) for (const i of [0, 1, 3, 12, 25, 33, 64]) found.push(makers[kind](i));
-  found.push(source.slice(0, 4), source.slice(5, 9), source.slice(0, 1), source.slice(1, 1), hide("key") + hide("1"), letters[4], new String("key1"), Symbol("key1"));
+  found.push(
+    source.slice(0, 4),
+    source.slice(5, 9),
+    source.slice(0, 1),
+    source.slice(1, 1),
+    hide("key") + hide("1"),
+    letters[4],
+    new String("key1"),
+    Symbol("key1"),
+  );
   return found;
 };
 

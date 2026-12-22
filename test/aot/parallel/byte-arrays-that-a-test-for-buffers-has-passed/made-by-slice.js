@@ -1,5 +1,9 @@
 // A fresh Uint8Array passes a test that reads the type of the cell alone, and a Buffer reads it under its own names: what a Uint8Array is, it stays.
-function text(d) { return d.toString(); }
-function run(f, v) { return f(v); }
+function text(d) {
+  return d.toString();
+}
+function run(f, v) {
+  return f(v);
+}
 const bytes = new Uint8Array([72, 105, 33]).slice(0, 2);
 console.log(text(Buffer.from([65, 66])), run(text, bytes));

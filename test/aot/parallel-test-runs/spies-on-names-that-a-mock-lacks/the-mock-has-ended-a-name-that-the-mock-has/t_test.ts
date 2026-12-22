@@ -12,7 +12,10 @@ test("t", async () => {
   vi.doMock("./dep", () => ({ f: () => "m1" }));
   const first: any = await import("./dep");
   vi.doUnmock("./dep");
-  look("spy", () => { vi.spyOn(first, "f").mockReturnValue("spied f"); return "laid"; });
+  look("spy", () => {
+    vi.spyOn(first, "f").mockReturnValue("spied f");
+    return "laid";
+  });
   look("first.g", () => first.g);
   look("first.f", () => first.f);
   look("f", () => f());

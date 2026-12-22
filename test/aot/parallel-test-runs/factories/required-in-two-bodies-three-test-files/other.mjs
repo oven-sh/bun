@@ -1,3 +1,3 @@
-globalThis.ran = (globalThis.ran ?? '') + 'o';
+globalThis.ran = (globalThis.ran ?? "") + "o";
 require("./helper.mjs");
 export const other = "other";

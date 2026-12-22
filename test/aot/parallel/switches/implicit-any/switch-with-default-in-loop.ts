@@ -2,9 +2,19 @@
 // Under: --aot-harden=proof-checks,bounds-checks: the build stopped with UseNotDominated in every mode
 // The same loop with two cases and a default. The build stopped here too.
 function count(list, from, to) {
-  let zeros = 0, i = from;
+  let zeros = 0,
+    i = from;
   while (i < to) {
-    switch (list[i]) { case 0: zeros++; break; case 6: zeros += 10; break; default: zeros += 100; }
+    switch (list[i]) {
+      case 0:
+        zeros++;
+        break;
+      case 6:
+        zeros += 10;
+        break;
+      default:
+        zeros += 100;
+    }
     i += 1;
   }
   return zeros + "/" + i;

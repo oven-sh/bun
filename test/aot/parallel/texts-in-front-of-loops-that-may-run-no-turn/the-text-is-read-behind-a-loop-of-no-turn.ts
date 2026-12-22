@@ -8,5 +8,6 @@ function scan(text: string, turns: number): number {
   for (let turn = 0; turn < turns; turn++) sum += text.charCodeAt(turn);
   return sum * 1000 + text.charCodeAt(1) + text.length;
 }
-const later = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
+const later = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
 console.log(scan(later, Number("0")), scan(read, Number("2")));

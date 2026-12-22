@@ -1,6 +1,11 @@
 var Gauge = (function () {
-  function Gauge(start) { this.level = start; }
-  Gauge.prototype.rise = function (by) { this.level += by; return this.level; };
+  function Gauge(start) {
+    this.level = start;
+  }
+  Gauge.prototype.rise = function (by) {
+    this.level += by;
+    return this.level;
+  };
   return Gauge;
 })();
 const gauge = new Gauge(2);

@@ -1,6 +1,8 @@
 // The third argument of apply is evaluated and dropped: the text grows between the list and the call, and the list holds the text as it was.
 const unseen = (0, eval)("(x) => x");
-const hidden = unseen(function (a, b) { return a + ":" + b; });
+const hidden = unseen(function (a, b) {
+  return a + ":" + b;
+});
 function gather(count) {
   const kept = [];
   let line = "";

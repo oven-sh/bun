@@ -4,8 +4,14 @@ const seen = [];
 function watch(holder) {
   let kept;
   Object.defineProperty(holder, "_readableState", {
-    get() { seen.push("read"); return kept; },
-    set(value) { seen.push("stored"); kept = value; },
+    get() {
+      seen.push("read");
+      return kept;
+    },
+    set(value) {
+      seen.push("stored");
+      kept = value;
+    },
     configurable: true,
   });
 }

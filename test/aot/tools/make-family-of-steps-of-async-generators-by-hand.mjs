@@ -44,15 +44,21 @@ const consumers = {
 
 const kinds = {
   "an-async-function": [`async function outer() { FIRST BODY }`, `outer()`],
-  "an-async-generator": [`async function* wrapped() { FIRST BODY yield "end"; }
-async function outer() { for await (const piece of wrapped()) mark("wrapped gave " + piece); }`, `outer()`],
+  "an-async-generator": [
+    `async function* wrapped() { FIRST BODY yield "end"; }
+async function outer() { for await (const piece of wrapped()) mark("wrapped gave " + piece); }`,
+    `outer()`,
+  ],
 };
 
 const ended = `.then(() => mark("outer done"), error => mark("outer failed " + error.message))`;
 const entries = {
   "resumed-by-the-job-loop": [`await null;`, call => `${call}${ended}; mark("main behind outer");`],
   "called-by-ordinary-code": [``, call => `${call}${ended}; mark("main behind outer");`],
-  "resumed-behind-a-timer": [`await new Promise(resolve => setTimeout(resolve, 1));`, call => `${call}${ended}; mark("main behind outer");`],
+  "resumed-behind-a-timer": [
+    `await new Promise(resolve => setTimeout(resolve, 1));`,
+    call => `${call}${ended}; mark("main behind outer");`,
+  ],
 };
 
 const bystanders = {
@@ -79,11 +85,14 @@ for (const [producer, made] of Object.entries(producers))
     for (const [kind, [shape, call]] of Object.entries(kinds))
       for (const [entry, [first, start]] of Object.entries(entries))
         for (const [bystander, beside] of Object.entries(bystanders))
-          write(`${producer}--${consumer}--${kind}--${entry}--${bystander}`, `${head}${made}
+          write(
+            `${producer}--${consumer}--${kind}--${entry}--${bystander}`,
+            `${head}${made}
 ${shape.replace("FIRST", first).replace("BODY", body)}
 ${beside}
 ${start(call)}
-${tail}`);
+${tail}`,
+          );
 
 const plain = producers["yields-values"];
 const others = {
@@ -189,12 +198,15 @@ const contextConsumers = {
 for (const [producer, made] of Object.entries(contextProducers))
   for (const [consumer, body] of Object.entries(contextConsumers))
     for (const [entry, [first]] of Object.entries(entries))
-      write(`context--${producer}--${consumer}--${entry}`, `import { AsyncLocalStorage } from "node:async_hooks";
+      write(
+        `context--${producer}--${consumer}--${entry}`,
+        `import { AsyncLocalStorage } from "node:async_hooks";
 ${head}const storage = new AsyncLocalStorage();
 ${made}
 async function outer() { ${first} const steps = pieces("a"); try { ${body} } catch (error) { mark("caught " + error.message + " in " + storage.getStore()); } await null; mark("a turn on in " + storage.getStore()); }
 storage.run("main", () => { outer().then(() => mark("done in " + storage.getStore())); mark("main behind outer in " + storage.getStore()); });
-${tail}`);
+${tail}`,
+      );
 
 const endsOfBodies = {
   "returns": `mark(tag + " returns"); return tag + " result";`,
@@ -216,13 +228,16 @@ for (const [end, last] of Object.entries(endsOfBodies))
   for (const [asker, asks] of Object.entries(askersInside))
     for (const [entry, [first]] of Object.entries(entries))
       for (const [bystander, beside] of Object.entries(bystanders))
-        write(`requests-queued-in-the-step--${end}--${asker}--${entry}--${bystander}`, `${head}let self;
+        write(
+          `requests-queued-in-the-step--${end}--${asker}--${entry}--${bystander}`,
+          `${head}let self;
 function askFromOutside() { self.next("o").then(step => mark("asked from outside " + show(step)), error => mark("asked from outside failed " + error.message)); }
 async function* pieces(tag) { yield tag + 0; ${asks} ${last} }
 async function outer() { ${first} self = pieces("a"); for (let turn = 0; turn < 5; turn++) { try { mark("got " + show(await self.next("s" + turn))); } catch (error) { mark("caught " + error.message); } } }
 ${beside}
 outer().then(() => mark("outer done")); mark("main behind outer");
-${tail}`);
+${tail}`,
+        );
 
 const deedsOnResults = {
   "a-member-is-stored": `step.value = "stored";`,
@@ -239,12 +254,15 @@ const deedsOnResults = {
 for (const [deed, does] of Object.entries(deedsOnResults))
   for (const [entry, [first]] of Object.entries(entries))
     for (const place of ["in-a-loop", "outside-a-loop"])
-      write(`the-result--${deed}--${entry}--${place}`, `${head}${plain}
+      write(
+        `the-result--${deed}--${entry}--${place}`,
+        `${head}${plain}
 function change(step) { step.value = "changed by a function"; step.done = undefined; }
 function keyOf(left, right) { return left + right; }
 async function outer() { ${first} const steps = pieces("a"); ${place === "in-a-loop" ? "for (let turn = 0; turn < 3; turn++) {" : "{"} const step = await steps.next(); mark("read " + String(step.value) + " " + String(step.done)); ${does} mark("read again " + String(step.value) + " " + String(step.done)); } }
 outer().then(() => mark("outer done"), error => mark("outer failed " + error.message));
-${tail}`);
+${tail}`,
+      );
 
 const firstContexts = {
   "behind-an-await-of-a-value": `await null; storage.enterWith(tag + " entered"); yield tag + 0; mark(tag + " goes on in " + storage.getStore()); yield tag + 1;`,
@@ -262,14 +280,17 @@ const firstContexts = {
 for (const [place, body] of Object.entries(firstContexts))
   for (const [entry, [first]] of Object.entries(entries))
     for (const [kind, [shape, call]] of Object.entries(kinds))
-      write(`the-first-context--${place}--${kind}--${entry}`, `import { AsyncLocalStorage } from "node:async_hooks";
+      write(
+        `the-first-context--${place}--${kind}--${entry}`,
+        `import { AsyncLocalStorage } from "node:async_hooks";
 ${head}const storage = new AsyncLocalStorage(), others = [];
 function seen() { return String(storage.getStore()) + others.map(one => " " + one.getStore()).join(""); }
 async function* inner(tag) { await null; storage.enterWith(tag + " inner entered"); yield tag + " inner 0"; yield tag + " inner 1"; }
 async function* pieces(tag) { ${body} }
 ${shape.replace("FIRST", first).replace("BODY", `const steps = pieces("a"); for (let turn = 0; turn < 4; turn++) { try { const step = await steps.next(); mark("got " + show(step) + " in " + seen()); if (step.done) break; } catch (error) { mark("caught " + error.message + " in " + seen()); } } await null; mark("a turn on in " + seen());`)}
 ${call}.then(() => mark("done in " + seen())); mark("main behind outer in " + seen());
-${tail}`);
+${tail}`,
+      );
 
 const delegates = {
   "delegates-and-a-request-waits": `self.next("x").then(step => mark("queued " + show(step))); yield* inner(tag);`,
@@ -280,14 +301,24 @@ const delegates = {
 for (const [shape, body] of Object.entries(delegates))
   for (const [entry, [first]] of Object.entries(entries))
     for (const [bystander, beside] of Object.entries(bystanders))
-      write(`a-yield-with-requests--${shape}--${entry}--${bystander}`, `${head}let self;
+      write(
+        `a-yield-with-requests--${shape}--${entry}--${bystander}`,
+        `${head}let self;
 async function* inner(tag) { yield tag + " i0"; Promise.resolve().then(() => mark(tag + " job behind i0")); yield tag + " i1"; Promise.resolve().then(() => mark(tag + " job behind i1")); }
 async function* pieces(tag) { ${body} }
 async function outer() { ${first} const steps = self = pieces("a"); for (let turn = 0; turn < 4; turn++) { const step = await steps.next("s" + turn); mark("got " + show(step)); } }
 ${beside}
 outer().then(() => mark("outer done")); mark("main behind outer");
-${tail}`);
+${tail}`,
+      );
 
 for (const [name, text] of Object.entries(others))
-  write(name, (text.startsWith("import ") ? text.slice(0, text.indexOf("\n") + 1) + head + text.slice(text.indexOf("\n") + 1) : head + text) + "\n" + tail);
+  write(
+    name,
+    (text.startsWith("import ")
+      ? text.slice(0, text.indexOf("\n") + 1) + head + text.slice(text.indexOf("\n") + 1)
+      : head + text) +
+      "\n" +
+      tail,
+  );
 console.log(count + " programs");

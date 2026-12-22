@@ -1,5 +1,9 @@
 import { test, vi } from "bun:test";
-const say = all => Object.keys(all).sort().map(key => key + "=" + all[key]).join();
+const say = all =>
+  Object.keys(all)
+    .sort()
+    .map(key => key + "=" + all[key])
+    .join();
 test("the namespace of the barrel", async () => {
   await import("./clock.mjs");
   vi.doMock("./kit/shapes.mjs", () => ({ round: 100 }));

@@ -1,11 +1,20 @@
 // The field of the prototype is deleted, and a setter is laid one object further up.
 "use strict";
-function Base(a) { this.a = a; }
-Base.prototype.area = function () { return this.a + 1; };
-function Heir(a) { this.a = a; this.b = 2; }
+function Base(a) {
+  this.a = a;
+}
+Base.prototype.area = function () {
+  return this.a + 1;
+};
+function Heir(a) {
+  this.a = a;
+  this.b = 2;
+}
 Heir.prototype = new Base(0);
 Heir.prototype.constructor = Heir;
-Heir.prototype.area = function () { return this.a + this.b; };
+Heir.prototype.area = function () {
+  return this.a + this.b;
+};
 const turns = Number(process.argv[2] ?? 2000);
 const seen = [];
 function make(i) {
@@ -23,5 +32,13 @@ function run(name) {
 }
 run("as written");
 delete Heir.prototype.a;
-Object.defineProperty(Base.prototype, "a", { get() { return 9; }, set(value) { seen.push(value); }, configurable: true });
+Object.defineProperty(Base.prototype, "a", {
+  get() {
+    return 9;
+  },
+  set(value) {
+    seen.push(value);
+  },
+  configurable: true,
+});
 run("a setter two above");

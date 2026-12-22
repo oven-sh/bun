@@ -91,9 +91,23 @@ function declared(text) {
     return typeof o + (o ? 1 : 2);
   })();
 }
-const unscopables = { o: 0, list: 0, box: 0, fn: 0, defaults: 0, [Symbol.unscopables]: { o: true, list: true, box: true, fn: true, defaults: true } };
+const unscopables = {
+  o: 0,
+  list: 0,
+  box: 0,
+  fn: 0,
+  defaults: 0,
+  [Symbol.unscopables]: { o: true, list: true, box: true, fn: true, defaults: true },
+};
 let asked = 0;
-const proxy = () => new Proxy({}, { has: (target, name) => typeof name === "string" && /^(o|list|box|fn|defaults)$/.test(name), get: (target, name) => (name === Symbol.unscopables ? undefined : asked++ % 2 ? 0 : { inner: 0, title: 1 }) });
+const proxy = () =>
+  new Proxy(
+    {},
+    {
+      has: (target, name) => typeof name === "string" && /^(o|list|box|fn|defaults)$/.test(name),
+      get: (target, name) => (name === Symbol.unscopables ? undefined : asked++ % 2 ? 0 : { inner: 0, title: 1 }),
+    },
+  );
 const scopes = [
   () => ({ o: 0, list: 0, box: { inner: 0 }, fn: 0, defaults: 0 }),
   () => ({ o: null, list: null, box: {}, fn: null, defaults: null }),
@@ -101,12 +115,35 @@ const scopes = [
   () => ({}),
   () => ({ o: "text", list: 1, box: { inner: 1 }, fn: class {}, defaults: { title: "given" } }),
   () => Object.create({ o: "", list: "", box: { inner: null }, fn: "", defaults: "" }),
-  () => ({ get o() { return 0; }, get list() { return 0; }, get box() { return { inner: 0 }; }, get fn() { return 0; }, get defaults() { return 0; } }),
+  () => ({
+    get o() {
+      return 0;
+    },
+    get list() {
+      return 0;
+    },
+    get box() {
+      return { inner: 0 };
+    },
+    get fn() {
+      return 0;
+    },
+    get defaults() {
+      return 0;
+    },
+  }),
   () => unscopables,
   proxy,
 ];
 for (const scope of scopes) {
-  const answers = [typed, tested, negated, alternative, branched, field, functions, render, nested, caught].map(f => String(f(scope())));
+  const answers = [typed, tested, negated, alternative, branched, field, functions, render, nested, caught].map(f =>
+    String(f(scope())),
+  );
   console.log(answers.join(" "), [...steps({ ...scope() })].join(), scope === scopes[7] ? "" : changed({ ...scope() }));
 }
-console.log(looped([{ o: 0 }, {}, { o: undefined }, { o: () => 1 }]), declared("var o = 0"), declared("1"), declared("function o() {}"));
+console.log(
+  looped([{ o: 0 }, {}, { o: undefined }, { o: () => 1 }]),
+  declared("var o = 0"),
+  declared("1"),
+  declared("function o() {}"),
+);

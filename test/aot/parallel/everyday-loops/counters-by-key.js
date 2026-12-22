@@ -9,7 +9,13 @@ function tally(list) {
       bare[key] = key in bare ? bare[key] + k : k;
     }
   }
-  return Object.keys(plain).map(key => key + plain[key]).join() + " " + JSON.stringify(bare);
+  return (
+    Object.keys(plain)
+      .map(key => key + plain[key])
+      .join() +
+    " " +
+    JSON.stringify(bare)
+  );
 }
 console.log(tally(["x", "y", "x"]));
 console.log(tally([3, 1, 2, 1]));

@@ -1,3 +1,5 @@
 import { late } from "./head.mjs";
-{ void late; }
+{
+  void late;
+}
 export const told = "loaded";

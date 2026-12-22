@@ -3,7 +3,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 try {
-  console.log("read", JSON.stringify(String(readFileSync(process.env.NO_SUCH_VARIABLE_OF_THIS_TEST || join(import.meta.dirname, "data.txt"), "utf8"))));
+  console.log(
+    "read",
+    JSON.stringify(
+      String(readFileSync(process.env.NO_SUCH_VARIABLE_OF_THIS_TEST || join(import.meta.dirname, "data.txt"), "utf8")),
+    ),
+  );
 } catch (error) {
   console.log("caught", error.code);
 }

@@ -1,11 +1,16 @@
 const kept: Array<() => number> = [];
-function twice(f: () => void): void { f(); f(); }
+function twice(f: () => void): void {
+  f();
+  f();
+}
 function maker(start: number, keep: boolean): number {
   let held = start;
   twice(bump);
   if (keep) kept.push(() => start);
   return held;
-  function bump() { held++; }
+  function bump() {
+    held++;
+  }
 }
 
 const first = maker(10, true);

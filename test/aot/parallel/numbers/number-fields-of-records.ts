@@ -40,7 +40,15 @@ const made: [string, (x: any, y: any) => any][] = [
   ["parsed", (x, y) => Object.assign(JSON.parse('{"x":1.5,"y":2,"name":"p"}'), { x, y })],
   ["copied", (x, y) => ({ ...({ x, y, name: "a" } as Point), name: "b" })],
   ["assigned", (x, y) => Object.assign({ x: 1, y: 2, name: "a" } as Point, { x, y })],
-  ["listed", (x, y) => Object.fromEntries([["x", x], ["y", y], ["name", "f"]])],
+  [
+    "listed",
+    (x, y) =>
+      Object.fromEntries([
+        ["x", x],
+        ["y", y],
+        ["name", "f"],
+      ]),
+  ],
   ["computed", (x, y) => ({ ["x"]: x, ["y"]: y, name: "k" }) as Point],
   ["maybe", (x, y) => (x === undefined ? { y, name: "m" } : { x, y, name: "m" }) as Maybe],
 ];
@@ -61,7 +69,15 @@ const then: [string, (p: any, v: any) => any][] = [
 ];
 const values: any[] = [1.5, -0, NaN, 7, 2 ** 40, "3", "", undefined, null, true, 5n, [2], { valueOf: () => 2.5 }];
 const shown = (v: any): string =>
-  typeof v === "object" && v !== null ? "o" : typeof v === "bigint" ? v + "n" : typeof v === "symbol" ? "s" : Object.is(v, -0) ? "-0" : typeof v + String(v);
+  typeof v === "object" && v !== null
+    ? "o"
+    : typeof v === "bigint"
+      ? v + "n"
+      : typeof v === "symbol"
+        ? "s"
+        : Object.is(v, -0)
+          ? "-0"
+          : typeof v + String(v);
 const all = (p: any): string => {
   const inLoop: string[] = [];
   for (const key in p) inLoop.push(key);

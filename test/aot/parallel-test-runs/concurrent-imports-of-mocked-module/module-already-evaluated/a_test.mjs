@@ -13,5 +13,7 @@ test("a", async () => {
     for (let turn = 0; turn < 3; turn++) await null;
     return { ...own, name: "mock clay" };
   });
-  console.log("SAID " + (await Promise.all([import("./clay.mjs"), import("./clay.mjs")])).map(each => each.name).join(", "));
+  console.log(
+    "SAID " + (await Promise.all([import("./clay.mjs"), import("./clay.mjs")])).map(each => each.name).join(", "),
+  );
 }, 3000);

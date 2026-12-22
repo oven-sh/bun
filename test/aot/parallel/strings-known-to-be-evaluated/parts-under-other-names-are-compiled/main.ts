@@ -5,8 +5,14 @@ import { COUNT, ENABLED, NOTHING, TEXT as first, TEXT as second, TEXT } from "./
 
 console.log(new Function("a", parts.TEXT)(1), new Function("a", parts["OTHER"])(2));
 console.log(new Function("a", first)(1), new Function("b", second)(2), new Function("c", TEXT + "\n")(3));
-console.log(new Function("x", "return x * " + COUNT)(3), new Function("x", `return ${ENABLED} ? x : 2`)(4), new Function("x", "return x + " + NOTHING)(5));
-console.log(new Function("list", `let sum = 0;\nfor (const x of list) sum += x % ${parts.COUNT};\nreturn sum;`)([5, 6, 7, 8, 9]));
+console.log(
+  new Function("x", "return x * " + COUNT)(3),
+  new Function("x", `return ${ENABLED} ? x : 2`)(4),
+  new Function("x", "return x + " + NOTHING)(5),
+);
+console.log(
+  new Function("list", `let sum = 0;\nfor (const x of list) sum += x % ${parts.COUNT};\nreturn sum;`)([5, 6, 7, 8, 9]),
+);
 console.log(new Function("a", `${parts.HEAD.trim()}\n${parts.TEXT.replace("of a", "of the")}`)(1));
 
 function make(limit: number) {

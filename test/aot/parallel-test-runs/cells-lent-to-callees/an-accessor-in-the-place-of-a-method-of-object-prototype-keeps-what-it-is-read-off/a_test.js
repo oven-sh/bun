@@ -15,7 +15,13 @@ function lend(n) {
   return look({ w: n, h: n + 1 }) + work;
 }
 test("what the accessor kept stays as it was", () => {
-  Object.defineProperty(Object.prototype, "toLocaleString", { configurable: true, get() { if (armed) kept = this; return original; } });
+  Object.defineProperty(Object.prototype, "toLocaleString", {
+    configurable: true,
+    get() {
+      if (armed) kept = this;
+      return original;
+    },
+  });
   armed = true;
   const first = lend(JSON.parse("5"));
   armed = false;

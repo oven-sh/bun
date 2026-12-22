@@ -46,10 +46,44 @@ function ofTexts(words) {
   return sum;
 }
 for (let round = 0; round < 30; round++) {
-  const line = [ofNumbers(50 + round), ofTexts(["one", "two", "one", "" + round]), all([round, round / 2, round * 3]), all(["a" + round, "b"])];
+  const line = [
+    ofNumbers(50 + round),
+    ofTexts(["one", "two", "one", "" + round]),
+    all([round, round / 2, round * 3]),
+    all(["a" + round, "b"]),
+  ];
   if (round % 9 === 0) console.log(line.join());
 }
-const kinds = [0, -0, 1, 1.5, NaN, NaN, "1", "", true, false, null, undefined, undefined, () => 1, Math.max, 5n, 5n, Symbol.iterator, Symbol.iterator, {}, [], { size: 3 }, new Map([[1, 2]]), new Set([4]), 2147483648, -2147483649, Infinity, 4294967296];
+const kinds = [
+  0,
+  -0,
+  1,
+  1.5,
+  NaN,
+  NaN,
+  "1",
+  "",
+  true,
+  false,
+  null,
+  undefined,
+  undefined,
+  () => 1,
+  Math.max,
+  5n,
+  5n,
+  Symbol.iterator,
+  Symbol.iterator,
+  {},
+  [],
+  { size: 3 },
+  new Map([[1, 2]]),
+  new Set([4]),
+  2147483648,
+  -2147483649,
+  Infinity,
+  4294967296,
+];
 console.log(all(kinds), pairs(kinds), kinds.map(size).join());
 let value = 1;
 let trail = "";

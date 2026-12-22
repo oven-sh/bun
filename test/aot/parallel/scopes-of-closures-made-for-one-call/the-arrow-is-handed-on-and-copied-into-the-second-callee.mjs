@@ -15,13 +15,20 @@ function maker(start) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   let count = start;
-  function bump() { count++; }
+  function bump() {
+    count++;
+  }
   bump();
-  first(start, x => { last = { read: () => count }; });
+  first(start, x => {
+    last = { read: () => count };
+  });
   bump();
   return count + work;
 }
-for (let turn = 0; turn < 300; turn++) { maker(turn * 10); kept.push(last); }
+for (let turn = 0; turn < 300; turn++) {
+  maker(turn * 10);
+  kept.push(last);
+}
 let wrong = 0;
 for (let i = 0; i < kept.length; i++) if (kept[i].read() !== i * 10 + 2) wrong++;
 console.log(kept.length, wrong, kept[0].read(), kept[299].read());

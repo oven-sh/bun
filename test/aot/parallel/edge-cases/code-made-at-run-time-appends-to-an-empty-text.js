@@ -1,9 +1,35 @@
 // Text that a function made at run time appends to nothing, and nothing appended to text.
 const make = [Function][process.argv.length > 99 ? 1 : 0];
 const add = make("a", "b", "return a + b");
-const write = make("rows", "let json = ''; for (const row of rows) { if (json !== '') json += ','; json += row; } return json + '';");
+const write = make(
+  "rows",
+  "let json = ''; for (const row of rows) { if (json !== '') json += ','; json += row; } return json + '';",
+);
 const rope = text => text + "-" + text.length;
-const values = ["", "a", "abc", rope("rope"), rope("é"), "日本", rope("日本"), 0, 7, -1, 1.5, 100000, true, false, null, undefined, 3n, [], [1, 2], {}, new String(""), new String("s")];
+const values = [
+  "",
+  "a",
+  "abc",
+  rope("rope"),
+  rope("é"),
+  "日本",
+  rope("日本"),
+  0,
+  7,
+  -1,
+  1.5,
+  100000,
+  true,
+  false,
+  null,
+  undefined,
+  3n,
+  [],
+  [1, 2],
+  {},
+  new String(""),
+  new String("s"),
+];
 for (let turn = 0; turn < 3; turn++) {
   for (const a of values) {
     const line = [];

@@ -1,6 +1,9 @@
 const kept: unknown[] = [];
 class Point {
-  constructor(public x = 0, public y = 0) {}
+  constructor(
+    public x = 0,
+    public y = 0,
+  ) {}
 }
 function keep(value: number | undefined = 7) {
   kept.push(value);

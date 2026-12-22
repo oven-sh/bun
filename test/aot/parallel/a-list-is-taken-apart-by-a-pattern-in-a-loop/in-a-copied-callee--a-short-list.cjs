@@ -1,6 +1,10 @@
 "use strict";
 const log = [];
-function dot(a, b) { const [x, y, z] = a, [u, v, w] = b; return x * u + y * v + z * w; }
+function dot(a, b) {
+  const [x, y, z] = a,
+    [u, v, w] = b;
+  return x * u + y * v + z * w;
+}
 const first = [1.5];
 const other = [1.5];
 const second = [0.5, 0.25, 4];

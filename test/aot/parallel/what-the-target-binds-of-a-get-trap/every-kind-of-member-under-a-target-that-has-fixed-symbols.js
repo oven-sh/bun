@@ -6,8 +6,7 @@ function marked(target) {
   return target;
 }
 const makers = {
-  literal: () =>
-    marked({ free: 1, fixed: 2, sealedOff: 3, unread: 4, read: 5, gone: 6 }),
+  literal: () => marked({ free: 1, fixed: 2, sealedOff: 3, unread: 4, read: 5, gone: 6 }),
   bare: () =>
     marked(
       Object.assign(Object.create(null), {
@@ -19,12 +18,7 @@ const makers = {
         gone: 6,
       }),
     ),
-  parsed: () =>
-    marked(
-      JSON.parse(
-        '{"free":1,"fixed":2,"sealedOff":3,"unread":4,"read":5,"gone":6}',
-      ),
-    ),
+  parsed: () => marked(JSON.parse('{"free":1,"fixed":2,"sealedOff":3,"unread":4,"read":5,"gone":6}')),
   instance: () =>
     marked(
       new (class {
@@ -62,7 +56,7 @@ function readAll(proxy) {
     () => proxy[mark] === lie,
   ];
   return reads
-    .map((read) => {
+    .map(read => {
       try {
         return String(read());
       } catch (error) {
@@ -72,9 +66,8 @@ function readAll(proxy) {
     .join(" ");
 }
 for (const [kind, make] of Object.entries(makers)) {
-  for (const prepare of [(target) => target, fix]) {
+  for (const prepare of [target => target, fix]) {
     const proxy = new Proxy(prepare(make()), { get: () => lie });
-    for (let turn = 0; turn < 3; turn++)
-      console.log(kind, prepare === fix ? "fixed" : "as made", readAll(proxy));
+    for (let turn = 0; turn < 3; turn++) console.log(kind, prepare === fix ? "fixed" : "as made", readAll(proxy));
   }
 }

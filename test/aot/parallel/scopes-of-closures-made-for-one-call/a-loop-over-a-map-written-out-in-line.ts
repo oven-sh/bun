@@ -1,8 +1,14 @@
 const kept: Array<() => number> = [];
-const table = new Map<string, number>([["a", 1], ["b", 2], ["c", 3]]);
+const table = new Map<string, number>([
+  ["a", 1],
+  ["b", 2],
+  ["c", 3],
+]);
 function over(members: Map<string, number>, start: number): number {
   let held = start;
-  members.forEach((value, key) => { held += value + key.length; });
+  members.forEach((value, key) => {
+    held += value + key.length;
+  });
   return held;
 }
 function maker(start: number, keep: boolean): number {

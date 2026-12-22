@@ -34,7 +34,13 @@ class Holder {
   }
 }
 const show = (value: unknown): string =>
-  Object.is(value, -0) ? "-0" : typeof value === "bigint" ? String(value) + "n" : typeof value === "object" && value !== null ? "an object" : typeof value + " " + String(value);
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? String(value) + "n"
+      : typeof value === "object" && value !== null
+        ? "an object"
+        : typeof value + " " + String(value);
 const lines: string[] = [];
 const heard: string[] = [];
 function tell(where: string, holder: Holder) {
@@ -72,20 +78,34 @@ type Way = (holder: object, key: PropertyKey, value: unknown) => unknown;
 const ways: Record<string, Way> = {
   "a store by key": (holder, key, value) => ((holder as any)[key] = value),
   "Reflect.set": (holder, key, value) => Reflect.set(holder, key, value),
-  "Object.defineProperty": (holder, key, value) => Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true }),
+  "Object.defineProperty": (holder, key, value) =>
+    Object.defineProperty(holder, key, { value, writable: true, enumerable: true, configurable: true }),
   "Object.assign": (holder, key, value) => Object.assign(holder, { [key]: value }),
   "an accessor of its own": (holder, key, value) =>
-    Object.defineProperty(holder, key, { get: () => value, set: given => void heard.push("set " + show(given)), enumerable: true, configurable: true }),
+    Object.defineProperty(holder, key, {
+      get: () => value,
+      set: given => void heard.push("set " + show(given)),
+      enumerable: true,
+      configurable: true,
+    }),
   "an accessor above it": (holder, key, value) => {
     delete (holder as any)[key];
     const between = Object.create(Object.getPrototypeOf(holder), {
-      [key]: { get: () => value, set: (given: unknown) => void heard.push("set above " + show(given)), configurable: true },
+      [key]: {
+        get: () => value,
+        set: (given: unknown) => void heard.push("set above " + show(given)),
+        configurable: true,
+      },
     });
     Object.setPrototypeOf(holder, between);
   },
   "an accessor above a field that stays": (holder, key, value) => {
     const between = Object.create(Object.getPrototypeOf(holder), {
-      [key]: { get: () => value, set: (given: unknown) => void heard.push("set above " + show(given)), configurable: true },
+      [key]: {
+        get: () => value,
+        set: (given: unknown) => void heard.push("set above " + show(given)),
+        configurable: true,
+      },
     });
     Object.setPrototypeOf(holder, between);
   },

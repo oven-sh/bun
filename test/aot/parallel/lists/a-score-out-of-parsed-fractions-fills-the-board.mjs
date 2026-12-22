@@ -18,5 +18,13 @@ for (const text of texts) {
   const medal = rank(board, scores.pop());
   let sum = 0;
   for (let i = 0; i < board.length; i++) sum = (sum * 3 + board[i]) | 0;
-  console.log(medal, board.join(), board.indexOf(3), board.includes(2), JSON.stringify(board), sum, board.map(each => each + 1).join());
+  console.log(
+    medal,
+    board.join(),
+    board.indexOf(3),
+    board.includes(2),
+    JSON.stringify(board),
+    sum,
+    board.map(each => each + 1).join(),
+  );
 }

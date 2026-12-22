@@ -4,7 +4,9 @@ function same(value: string): string {
 }
 async function byFunction(limit: number): Promise<string> {
   const turns = limit | 0;
-  let text = "", kept = "", at = 0;
+  let text = "",
+    kept = "",
+    at = 0;
   do {
     text += at + ",";
     kept = same(text);
@@ -16,7 +18,9 @@ async function byFunction(limit: number): Promise<string> {
 }
 async function byString(limit: number): Promise<string> {
   const turns = limit | 0;
-  let text = "", kept = "", at = 0;
+  let text = "",
+    kept = "",
+    at = 0;
   do {
     text += at + ",";
     kept = String(text);
@@ -29,7 +33,9 @@ async function byString(limit: number): Promise<string> {
 async function keptInList(limit: number): Promise<string> {
   const turns = limit | 0;
   const all: string[] = [];
-  let text = "", kept = "", at = 0;
+  let text = "",
+    kept = "",
+    at = 0;
   do {
     text += at + ",";
     kept = same(text);
@@ -42,7 +48,9 @@ async function keptInList(limit: number): Promise<string> {
 }
 async function* inAsyncGenerator(limit: number): AsyncGenerator<string, void, void> {
   const turns = limit | 0;
-  let text = "", kept = "", at = 0;
+  let text = "",
+    kept = "",
+    at = 0;
   do {
     text += at + ",";
     kept = same(text);
@@ -55,7 +63,9 @@ async function* inAsyncGenerator(limit: number): AsyncGenerator<string, void, vo
 }
 async function twoLoops(limit: number): Promise<string> {
   const turns = limit | 0;
-  let text = "", kept = "", at = 0;
+  let text = "",
+    kept = "",
+    at = 0;
   do {
     text += at + ",";
     kept = same(text);
@@ -72,7 +82,9 @@ async function twoLoops(limit: number): Promise<string> {
   return kept.length + ":" + text.length;
 }
 function* inGenerator(): Generator<number, string, void> {
-  let text = "", kept = "", at = 0;
+  let text = "",
+    kept = "",
+    at = 0;
   do {
     text += at + ",";
     kept = same(text);

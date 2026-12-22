@@ -39,17 +39,37 @@ function inner(n) {
   }
   return grid;
 }
-const show = a => a.length + ":" + Array.from(a, (e, i) => (i in a ? (Object.is(e, -0) ? "-0" : Array.isArray(e) ? "[" + show(e) + "]" : typeof e + String(e)) : "_")).join();
+const show = a =>
+  a.length +
+  ":" +
+  Array.from(a, (e, i) =>
+    i in a ? (Object.is(e, -0) ? "-0" : Array.isArray(e) ? "[" + show(e) + "]" : typeof e + String(e)) : "_",
+  ).join();
 const out = [];
 for (let round = 0; round < 3; round++) {
   out.push(show(pairs(6)), show(pairs(6, [1.5, -0, NaN, undefined, "x", null, {}])), show(pairs(6, [2 ** 31, -1])));
-  for (const at of [0, 1, 2, 3, 4, 7]) out.push(show(gaps(7, at, [1, 2.5, "s"])), show(gaps(7, at, [1])), show(gaps(7, at, [0.25, NaN])), show(gaps(7, at, [undefined])));
+  for (const at of [0, 1, 2, 3, 4, 7])
+    out.push(
+      show(gaps(7, at, [1, 2.5, "s"])),
+      show(gaps(7, at, [1])),
+      show(gaps(7, at, [0.25, NaN])),
+      show(gaps(7, at, [undefined])),
+    );
   out.push(show(grown(14)), show(filled(9)), show(inner(5)));
   const rows = pairs(4);
   rows[2].push(9);
   rows[3][5] = 1;
   rows[3].length = 3;
   rows[3][4] = 2;
-  out.push(show(rows), rows[3].indexOf(undefined) + "," + rows[3].includes(undefined) + "," + Object.keys(rows[3]).join() + "," + rows[3].reduce((s, v) => s + v));
+  out.push(
+    show(rows),
+    rows[3].indexOf(undefined) +
+      "," +
+      rows[3].includes(undefined) +
+      "," +
+      Object.keys(rows[3]).join() +
+      "," +
+      rows[3].reduce((s, v) => s + v),
+  );
 }
 console.log(out.join("\n"));

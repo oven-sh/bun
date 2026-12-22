@@ -14,7 +14,10 @@ test("one", async () => {
   step = "0 start";
   await ask("import", async () => (await import("./dep.js")).flag);
   await ask("late", async () => (await import("./user-late.js")).values());
-  vi.doMock("./dep.js", async () => { await 0; throw new Error("boom " + ++globalThis.booms); });
+  vi.doMock("./dep.js", async () => {
+    await 0;
+    throw new Error("boom " + ++globalThis.booms);
+  });
   step = "1 mocked";
   await ask("import", async () => (await import("./dep.js")).flag);
   await ask("require", () => import.meta.require("./dep.js").flag);

@@ -19,7 +19,12 @@ class Emitter {
 }
 function run(n) {
   const out = [];
-  const emitter = new Emitter().on("a", x => out.push(x)).once("a", (x, y) => out.push(x + y)).on("b", function () { out.push(Object.keys(this.handlers).join("")); });
+  const emitter = new Emitter()
+    .on("a", x => out.push(x))
+    .once("a", (x, y) => out.push(x + y))
+    .on("b", function () {
+      out.push(Object.keys(this.handlers).join(""));
+    });
   for (let i = 0; i < 2; i++) out.push("=" + emitter.emit("a", n, i + 1));
   return out.join(" ") + " " + emitter.emit("b") + emitter.emit("none") + out.length;
 }

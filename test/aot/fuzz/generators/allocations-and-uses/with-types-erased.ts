@@ -6,5 +6,12 @@ export const alsoWithTypesErased = (programs: Written[], isTyped: boolean | unde
     ? programs
     : programs.flatMap(program => [
         program,
-        { name: program.name + "-types-erased", file: program.file, flags: ["--aot-erase-types"], get text() { return program.text; } },
+        {
+          name: program.name + "-types-erased",
+          file: program.file,
+          flags: ["--aot-erase-types"],
+          get text() {
+            return program.text;
+          },
+        },
       ]);

@@ -53,8 +53,43 @@ function replace(o: Holder, i: number): void {
   o.items = [{ value: i }];
 }`;
 
-const starts = ["0", "0", "0", "1", "-1", "2", "7", "2147483647", "2147483646", "-2147483648", "-2147483647", "1073741824", "65535", "255", "4294967295", "0.5"];
-const steps = ["i++", "i++", "i++", "i--", "i += 2", "i = (i + 1) | 0", "i = (i - 1) | 0", "i <<= 1", "i >>= 1", "i >>>= 1", "i = (i * 3 + 1) | 0", "i = i * 2 + 1", "i += 1073741824", "i = -i", "i = ~i", "i ^= 1", "i += 0.5"];
+const starts = [
+  "0",
+  "0",
+  "0",
+  "1",
+  "-1",
+  "2",
+  "7",
+  "2147483647",
+  "2147483646",
+  "-2147483648",
+  "-2147483647",
+  "1073741824",
+  "65535",
+  "255",
+  "4294967295",
+  "0.5",
+];
+const steps = [
+  "i++",
+  "i++",
+  "i++",
+  "i--",
+  "i += 2",
+  "i = (i + 1) | 0",
+  "i = (i - 1) | 0",
+  "i <<= 1",
+  "i >>= 1",
+  "i >>>= 1",
+  "i = (i * 3 + 1) | 0",
+  "i = i * 2 + 1",
+  "i += 1073741824",
+  "i = -i",
+  "i = ~i",
+  "i ^= 1",
+  "i += 0.5",
+];
 const tests = [
   "(i & 1) === 0",
   "(i & 1) !== 0",
@@ -108,7 +143,22 @@ const tests = [
   "Math.min(i, 3) === i",
   "Math.clz32(i) > 28",
 ];
-const readings = ["o.a", "o.a", "o.inner.value", "o.inner.value", "o.list.length", "o.list[0]", "o.items[0].value", "o.items.length", "captured", "Shared.level", "o.a + o.inner.value", "o.list[o.list.length - 1]", "same.a", "o.list[i & 1]"];
+const readings = [
+  "o.a",
+  "o.a",
+  "o.inner.value",
+  "o.inner.value",
+  "o.list.length",
+  "o.list[0]",
+  "o.items[0].value",
+  "o.items.length",
+  "captured",
+  "Shared.level",
+  "o.a + o.inner.value",
+  "o.list[o.list.length - 1]",
+  "same.a",
+  "o.list[i & 1]",
+];
 const stores = [
   "",
   "",
@@ -141,7 +191,11 @@ const stores = [
 function scene(random: Random, index: number): string {
   const test = random.pick(tests);
   const reading = random.sample(readings, random.between(1, 2));
-  const [inTheOtherArm, behindTheRead, ahead] = [random.pick(stores), random.chance(0.3) ? random.pick(stores) : "", random.chance(0.15) ? random.pick(stores) : ""];
+  const [inTheOtherArm, behindTheRead, ahead] = [
+    random.pick(stores),
+    random.chance(0.3) ? random.pick(stores) : "",
+    random.chance(0.15) ? random.pick(stores) : "",
+  ];
   const start = random.pick(starts);
   const step = random.pick(steps);
   const form = random.weighted([[5, "for"], [1, "while"], [1, "do"], [1, "nested"], [1, "bounded by the counter"]] as const); // prettier-ignore
@@ -157,7 +211,10 @@ function scene(random: Random, index: number): string {
           : form === "nested"
             ? `  for (let outer = 0; outer < 3; outer++)\n  for (let i = ${start}, turns = 0; turns < n; turns++, ${step}) {\n${inside}\n  }`
             : `  const turns = -1;\n  for (let i = 0; i < n; i++) {\n${inside}\n  }`;
-  const callers = random.sample(["fresh()", "fresh()", "otherOrder()", "counting()", "frozen()", "hollow()"], random.between(2, 4));
+  const callers = random.sample(
+    ["fresh()", "fresh()", "otherOrder()", "counting()", "frozen()", "hollow()"],
+    random.between(2, 4),
+  );
   const counts = random.sample([0, 1, 2, 3, 17, 1000], random.between(3, 5)).sort((a, b) => a - b);
   return `function loop${index}(o: Holder, n: number): string {
   const same = o;
@@ -189,5 +246,7 @@ try {
 }
 
 export function generate(random: Random): string {
-  return [prelude, ...Array.from({ length: random.between(2, 5) }, (_, index) => scene(random, index))].join("\n") + "\n";
+  return (
+    [prelude, ...Array.from({ length: random.between(2, 5) }, (_, index) => scene(random, index))].join("\n") + "\n"
+  );
 }

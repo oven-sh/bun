@@ -1,2 +1,1 @@
-module.exports.late4 = function () {
-};
+module.exports.late4 = function () {};

@@ -53,7 +53,11 @@ class Kept extends Point {
 const orders = ["forward", "backward", "partly", "nothing", "forward", "partly", "backward", "backward"];
 
 function describe(object) {
-  return Object.keys(object).join() + ":" + [object.a, object.b, object.c, object.d === object ? "itself" : object.d].join("|");
+  return (
+    Object.keys(object).join() +
+    ":" +
+    [object.a, object.b, object.c, object.d === object ? "itself" : object.d].join("|")
+  );
 }
 
 function fillLate(object, turn) {

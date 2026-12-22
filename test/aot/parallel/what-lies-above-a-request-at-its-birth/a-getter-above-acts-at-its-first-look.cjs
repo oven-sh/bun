@@ -25,7 +25,9 @@ function lay() {
 
 const deeds = {
   "says what the request holds by then"(req) {
-    seen = ["complete", "url", "method", "socket", "_readableState"].map(name => name + " " + Object.hasOwn(req, name)).join(" . ");
+    seen = ["complete", "url", "method", "socket", "_readableState"]
+      .map(name => name + " " + Object.hasOwn(req, name))
+      .join(" . ");
   },
   "stores a url of its own"(req) {
     req.url = "/laid";

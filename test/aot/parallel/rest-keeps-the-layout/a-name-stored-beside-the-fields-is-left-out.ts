@@ -43,7 +43,11 @@ for (let turn = 0; turn < 4; turn++) {
     // The copy takes the name anew, behind all the others, and the entry keeps its own.
     (again as Record<string, unknown>).label_id = "anew";
     out.push(show(again) + " | " + show(labeled)); // @ts-expect-error
-    out.push(show(unlabeled(Object.freeze(label({ ...entry }, "frozen")))) + " " + Object.isFrozen(unlabeled(Object.freeze({ ...entry }))));
+    out.push(
+      show(unlabeled(Object.freeze(label({ ...entry }, "frozen")))) +
+        " " +
+        Object.isFrozen(unlabeled(Object.freeze({ ...entry }))),
+    );
   }
 }
 let sum = 0;

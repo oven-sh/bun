@@ -3,8 +3,21 @@
 // Nobody looks at the twins. Without the preparation at the head of the helper the first request stops by name under a symbol of node:http.
 // COUNTER: FastPathResultsVerified >= 100
 import http from "node:http";
-class Kept { constructor() { this.own = 1; } }
-class Source { constructor(n) { this.first = n; this.second = "s" + n; this[Symbol.for("made-up")] = [n]; } get third() { return 3; } }
+class Kept {
+  constructor() {
+    this.own = 1;
+  }
+}
+class Source {
+  constructor(n) {
+    this.first = n;
+    this.second = "s" + n;
+    this[Symbol.for("made-up")] = [n];
+  }
+  get third() {
+    return 3;
+  }
+}
 const server = http.createServer((req, res) => {
   res.setHeader("X-One", "1");
   Object.defineProperties({}, Object.getOwnPropertyDescriptors(res));
@@ -21,7 +34,14 @@ server.close();
 for (let i = 0; i < 3; i++) {
   const source = new Source(i);
   if (i === 1) source.later = i;
-  if (i === 2) Object.defineProperty(source, "second", { get() { return "got"; }, enumerable: false, configurable: true });
+  if (i === 2)
+    Object.defineProperty(source, "second", {
+      get() {
+        return "got";
+      },
+      enumerable: false,
+      configurable: true,
+    });
   Object.defineProperties({}, Object.getOwnPropertyDescriptors(source));
   Object.defineProperties(new Kept(), Object.getOwnPropertyDescriptors(source));
 }

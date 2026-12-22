@@ -80,7 +80,9 @@ export const sequenceOf = (steps: string, kind: string, place: string, body: Bod
 
 export const all: Sequence[] = Object.entries(sequences).flatMap(([where, list]) => {
   const [kind, place, body] = where.split(" ");
-  return list.split(" ").map(steps => sequenceOf(steps, kind, place, body === "awaits" || body === "throws" ? body : ""));
+  return list
+    .split(" ")
+    .map(steps => sequenceOf(steps, kind, place, body === "awaits" || body === "throws" ? body : ""));
 });
 
 export function filesOf(
@@ -113,7 +115,13 @@ async function look(step) {
 ${atTop ? `  await look("0 start");\n` : ""}${steps
     .map(
       (event, index) =>
-        `  globalThis.moment = "in the call of ${index + 1} ${event}";\n  try { ${events[event].replaceAll("DEP", dep).replaceAll("SINGLE", dep.replaceAll('"', "'")).replaceAll("#", String(index + 1))} } catch (e) { say("${index + 1} ${event}", "the call:", "threw " + String(e.message).slice(0, 40)); }\n  say("${index + 1} ${event}", "held:", "late", held ? await tried(() => held.values()) : "none", "top", ${atTop ? look("values", "top") : `"none"`});\n  await look("${index + 1} ${event}");\n`,
+        `  globalThis.moment = "in the call of ${index + 1} ${event}";\n  try { ${events[event]
+          .replaceAll("DEP", dep)
+          .replaceAll("SINGLE", dep.replaceAll('"', "'"))
+          .replaceAll(
+            "#",
+            String(index + 1),
+          )} } catch (e) { say("${index + 1} ${event}", "the call:", "threw " + String(e.message).slice(0, 40)); }\n  say("${index + 1} ${event}", "held:", "late", held ? await tried(() => held.values()) : "none", "top", ${atTop ? look("values", "top") : `"none"`});\n  await look("${index + 1} ${event}");\n`,
     )
     .join("")}});
 `;

@@ -5,5 +5,13 @@ test("t", async () => {
   console.log("SAID while", one.seen());
   vi.doUnmock("./dep.cjs");
   const two = await import("./two.mjs");
-  console.log("SAID behind", one.seen(), "|", two.seen(), "|", one.held() === two.held(), two.held() === (await import("./dep.cjs")));
+  console.log(
+    "SAID behind",
+    one.seen(),
+    "|",
+    two.seen(),
+    "|",
+    one.held() === two.held(),
+    two.held() === (await import("./dep.cjs")),
+  );
 });

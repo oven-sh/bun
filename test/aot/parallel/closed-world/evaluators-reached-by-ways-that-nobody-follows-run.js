@@ -4,11 +4,18 @@ const unknown = value => new CustomEvent("unknown", { detail: value }).detail;
 const decoded = text => Buffer.from(text).toString();
 function outcome(error) {
   const message = String(error.message);
-  const isRefusal = message.includes("the compiler couldn't tell at build time") || error.code === "ERR_CODE_NOT_COMPILED" || message.includes("bun compile differs from bun run here");
+  const isRefusal =
+    message.includes("the compiler couldn't tell at build time") ||
+    error.code === "ERR_CODE_NOT_COMPILED" ||
+    message.includes("bun compile differs from bun run here");
   return isRefusal ? "refused: " + message.replace(/'.*?'/, "'..'") : error.name;
 }
 function attempt(label, action) {
-  try { console.log(label + ": " + action()); } catch (error) { console.log(label + ": " + outcome(error)); }
+  try {
+    console.log(label + ": " + action());
+  } catch (error) {
+    console.log(label + ": " + outcome(error));
+  }
 }
 const text = decoded("1 + 1");
 const realm = unknown(globalThis);

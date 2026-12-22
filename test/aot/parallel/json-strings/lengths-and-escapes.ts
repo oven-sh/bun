@@ -54,7 +54,15 @@ function check(what: string, actual: string, expected: string) {
   if (++wrong <= 10) {
     let at = 0;
     while (actual[at] === expected[at] && at < actual.length) ++at;
-    console.log("wrong:", what, "at", at, JSON.stringify(actual.slice(at, at + 20)), "for", JSON.stringify(expected.slice(at, at + 20)));
+    console.log(
+      "wrong:",
+      what,
+      "at",
+      at,
+      JSON.stringify(actual.slice(at, at + 20)),
+      "for",
+      JSON.stringify(expected.slice(at, at + 20)),
+    );
   }
 }
 
@@ -66,14 +74,19 @@ function checkObjects(what: string, text: string) {
     const message: Message = { name, text, count: 1 };
     check(what, JSON.stringify(message), `{"name":"${name}","text":${quoted},"count":1}`);
   }
-  check(what + " between others", JSON.stringify({ text, again: text, last: "…" }), `{"text":${quoted},"again":${quoted},"last":"…"}`);
+  check(
+    what + " between others",
+    JSON.stringify({ text, again: text, last: "…" }),
+    `{"text":${quoted},"again":${quoted},"last":"…"}`,
+  );
 }
 
 for (const [bodyName, body] of bodies) {
   for (const [insertedName, character] of inserted) {
     for (const length of lengths) {
       for (const position of [0, length >> 1, length - 1]) {
-        if (position >= 0) checkObjects(`${bodyName} ${insertedName} ${length} ${position}`, textOf(body, length, character, position));
+        if (position >= 0)
+          checkObjects(`${bodyName} ${insertedName} ${length} ${position}`, textOf(body, length, character, position));
       }
     }
   }
@@ -104,14 +117,30 @@ for (const length of [24, 63, 64, 65, 200, 256, 257, 5000]) {
     const make = (): Message => ({ name: "n", text, count: 2 });
     const value: Conversation = { title: text, first: make(), list: [make(), make()], last: text };
     const message = `{"name":"n","text":${quoted},"count":2}`;
-    check("nested", JSON.stringify(value), `{"title":${quoted},"first":${message},"list":[${message},${message}],"last":${quoted}}`);
+    check(
+      "nested",
+      JSON.stringify(value),
+      `{"title":${quoted},"first":${message},"list":[${message},${message}],"last":${quoted}}`,
+    );
     for (const gap of ["\t", "  ", "…"]) {
       const inner = `{\n${gap}${gap}"name": "n",\n${gap}${gap}"text": ${quoted},\n${gap}${gap}"count": 2\n${gap}}`;
       const element = inner.replaceAll("\n" + gap, "\n" + gap + gap);
-      check("gap", JSON.stringify(value, null, gap), `{\n${gap}"title": ${quoted},\n${gap}"first": ${inner},\n${gap}"list": [\n${gap}${gap}${element},\n${gap}${gap}${element}\n${gap}],\n${gap}"last": ${quoted}\n}`);
+      check(
+        "gap",
+        JSON.stringify(value, null, gap),
+        `{\n${gap}"title": ${quoted},\n${gap}"first": ${inner},\n${gap}"list": [\n${gap}${gap}${element},\n${gap}${gap}${element}\n${gap}],\n${gap}"last": ${quoted}\n}`,
+      );
     }
-    check("replacer", JSON.stringify(make(), (key: string, held: unknown) => (key === "name" ? undefined : held)), `{"text":${quoted},"count":2}`);
-    check("toJSON", JSON.stringify({ text, made: { toJSON: () => text }, last: text }), `{"text":${quoted},"made":${quoted},"last":${quoted}}`);
+    check(
+      "replacer",
+      JSON.stringify(make(), (key: string, held: unknown) => (key === "name" ? undefined : held)),
+      `{"text":${quoted},"count":2}`,
+    );
+    check(
+      "toJSON",
+      JSON.stringify({ text, made: { toJSON: () => text }, last: text }),
+      `{"text":${quoted},"made":${quoted},"last":${quoted}}`,
+    );
   }
 }
 console.log("nested", count, wrong);

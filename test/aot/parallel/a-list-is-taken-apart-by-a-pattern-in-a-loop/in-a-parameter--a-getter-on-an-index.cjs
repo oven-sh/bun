@@ -1,8 +1,20 @@
 "use strict";
 const log = [];
-function take([x, y, z]) { return x + "|" + y + "|" + z; }
-const first = Object.defineProperty([1.5, 2.5, 3.5], 1, { get() { log.push("got"); return 5; } });
-const other = Object.defineProperty([1.5, 2.5, 3.5], 1, { get() { log.push("got"); return 5; } });
+function take([x, y, z]) {
+  return x + "|" + y + "|" + z;
+}
+const first = Object.defineProperty([1.5, 2.5, 3.5], 1, {
+  get() {
+    log.push("got");
+    return 5;
+  },
+});
+const other = Object.defineProperty([1.5, 2.5, 3.5], 1, {
+  get() {
+    log.push("got");
+    return 5;
+  },
+});
 const second = [0.5, 0.25, 4];
 function f(a, b, t) {
   let s = t & 1;

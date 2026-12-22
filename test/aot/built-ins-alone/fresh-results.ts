@@ -113,7 +113,7 @@ export class Judge {
 
   /** Whether a name that no object from `token` upwards lists is taken for absent. */
   private isClosed(token: string | null): boolean {
-    for (let current = token; current !== null; ) {
+    for (let current = token; current !== null;) {
       const entry = this.entries.get(current);
       if (entry === undefined || !entry.flags.includes("ListsAllMembers")) return false;
       if (entry.prototypeLink === "Null") return true;
@@ -126,7 +126,7 @@ export class Judge {
   /** What is wrong with `actual` standing for the object of the table `token`, and with the objects above it. */
   private chainProblems(actual: object | null, token: string | null): string[] {
     const problems: string[] = [];
-    for (let current = token; ; ) {
+    for (let current = token; ;) {
       if (current === null) {
         if (actual !== null) problems.push("the chain goes on where the one of the table ends");
         return problems;

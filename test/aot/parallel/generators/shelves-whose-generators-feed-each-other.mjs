@@ -54,7 +54,16 @@ for (let round = 0; round < 20; round++) {
     shelf.forEach(function (value, key, whole) {
       each.push(key + value + (whole === shelf) + (this === shelf));
     });
-    if (round % 6 === 0) console.log(kind.name, sum, [...shelf.keys()].join(), [...shelf.backwards()].join(";"), each.join(), shelf.asked, shelf.size);
+    if (round % 6 === 0)
+      console.log(
+        kind.name,
+        sum,
+        [...shelf.keys()].join(),
+        [...shelf.backwards()].join(";"),
+        each.join(),
+        shelf.asked,
+        shelf.size,
+      );
   }
 }
 const shelf = filled(Shelf, 8, 3);

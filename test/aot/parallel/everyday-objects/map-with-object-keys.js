@@ -13,7 +13,16 @@ function weigh(count) {
   }
   weights.set(new Node(0), 999);
   for (const [node, weight] of weights) if (weight % 20 === 0) weights.delete(node);
-  return nodes.map(node => weights.get(node)).map(String).join() + " " + weights.size + " " + [...weights.keys()].map(node => node.id).join();
+  return (
+    nodes
+      .map(node => weights.get(node))
+      .map(String)
+      .join() +
+    " " +
+    weights.size +
+    " " +
+    [...weights.keys()].map(node => node.id).join()
+  );
 }
 console.log(weigh(3));
 console.log(weigh(6));

@@ -1,1 +1,1 @@
-export const far = 'far';
+export const far = "far";

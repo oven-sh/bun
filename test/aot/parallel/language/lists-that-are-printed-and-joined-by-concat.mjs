@@ -27,7 +27,10 @@ console.log({ grid, twice: twice.name }, new Map([["grid", grid]]));
 console.log(sum(grid), JSON.stringify(grid), structuredClone(grid).length);
 delete Array.prototype.stack;
 
-const types = list => list.length + ":" + list.map(element => (Array.isArray(element) ? "list" + element.length : typeof element + String(element))).join();
+const types = list =>
+  list.length +
+  ":" +
+  list.map(element => (Array.isArray(element) ? "list" + element.length : typeof element + String(element))).join();
 const spreads = { length: 2, 0: "x", 1: "y", [Symbol.isConcatSpreadable]: true };
 const stays = Object.assign([1, 2], { [Symbol.isConcatSpreadable]: false });
 const proxied = new Proxy([5, 6], {});
@@ -36,7 +39,8 @@ console.log(types([].concat(...rows)), types([].concat(rows)), types([].concat.a
 console.log(types(rows.reduce((all, row) => all.concat(row), [])), types(rows[0].concat(5, [6, [7]])));
 rows.push([spreads], [stays]);
 console.log(types([].concat(...rows)));
-for (const value of [spreads, stays, proxied, "text", 5, null, undefined]) console.log(types([].concat(...[value, [0]])));
+for (const value of [spreads, stays, proxied, "text", 5, null, undefined])
+  console.log(types([].concat(...[value, [0]])));
 const joined = [].concat(...[[1], [2]]);
 joined[0] = "own";
 rows[0][0] = 1.5;

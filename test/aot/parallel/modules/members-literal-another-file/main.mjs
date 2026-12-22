@@ -2,7 +2,15 @@
 // that runs later: their members are read.
 // An earlier compiler counted the pass that gave a variable or a field the type of its one constant: NarrowConstantVariablesChanges >= 1. There are no passes now, and nothing counts such fields.
 import { fixed, changedByName, changedByKey, changedByBuiltin, changedLater, make } from "./declarations.mjs";
-console.log(fixed.port + 1, fixed.name + "!", fixed.nested.deep ? "deep" : "shallow", fixed.half, Object.is(fixed.zero, -0), fixed.none, fixed.missing);
+console.log(
+  fixed.port + 1,
+  fixed.name + "!",
+  fixed.nested.deep ? "deep" : "shallow",
+  fixed.half,
+  Object.is(fixed.zero, -0),
+  fixed.none,
+  fixed.missing,
+);
 console.log(changedByName.port, changedByKey.port, changedByBuiltin.port, changedLater.port);
 changedByName.port = 81;
 changedByKey[process.argv.length > 99 ? "name" : "port"] = 82;

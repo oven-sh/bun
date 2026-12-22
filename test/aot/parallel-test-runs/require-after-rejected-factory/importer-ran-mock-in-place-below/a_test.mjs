@@ -1,5 +1,9 @@
 import { test, vi } from "bun:test";
-const short = error => "threw " + String(error.message).replace(/\/\S*\//g, "").slice(0, 30);
+const short = error =>
+  "threw " +
+  String(error.message)
+    .replace(/\/\S*\//g, "")
+    .slice(0, 30);
 const required = () => {
   try {
     return String(import.meta.require("./pump.mjs").read());

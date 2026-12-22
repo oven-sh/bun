@@ -1,2 +1,6 @@
 "use strict";
-exports.__esModule = true; exports.default = function () { return "default"; }; exports.other = 1;
+exports.__esModule = true;
+exports.default = function () {
+  return "default";
+};
+exports.other = 1;

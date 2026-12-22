@@ -25,9 +25,7 @@ type Manifest = {
 
 const packages: Record<string, Manifest[]> = {
   "dedupe-cycle-a": [{ version: "1.0.0", dependencies: { "dedupe-cycle-b": "1.0.0" } }],
-  "dedupe-cycle-b": [
-    { version: "1.0.0", dependencies: { "dedupe-cycle-a": "1.0.0", "dedupe-cycle-peer": "1.0.0" } },
-  ],
+  "dedupe-cycle-b": [{ version: "1.0.0", dependencies: { "dedupe-cycle-a": "1.0.0", "dedupe-cycle-peer": "1.0.0" } }],
   "dedupe-cycle-peer": [{ version: "1.0.0", peerDependencies: { "no-deps": "1.0.0" } }],
   "dedupe-divergent-peers": [
     { version: "1.0.0", dependencies: { "dedupe-cycle-peer": "1.0.0", "dedupe-divergent-strict": "1.0.0" } },

@@ -7,7 +7,8 @@ const size = Number(process.env.SIZE ?? 500),
 type Row = { id: number; name: string; tags: string[]; ok: boolean };
 function once(): string {
   const rows: Row[] = [];
-  for (let i = 0; i < size; i++) rows.push({ id: i, name: "n" + (i & 63), tags: ["a", "b" + (i & 3)], ok: (i & 1) === 0 });
+  for (let i = 0; i < size; i++)
+    rows.push({ id: i, name: "n" + (i & 63), tags: ["a", "b" + (i & 3)], ok: (i & 1) === 0 });
   let out = "";
   for (const row of rows) out += JSON.stringify(row) + "\n";
   const whole = JSON.stringify(rows);

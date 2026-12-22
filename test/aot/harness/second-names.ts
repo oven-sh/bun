@@ -33,12 +33,29 @@ export interface Options {
   observes?: boolean;
 }
 
-const makers = new Set(["slice", "map", "filter", "concat", "flat", "flatMap", "toSorted", "toReversed", "toSpliced", "with", "split"]);
+const makers = new Set([
+  "slice",
+  "map",
+  "filter",
+  "concat",
+  "flat",
+  "flatMap",
+  "toSorted",
+  "toReversed",
+  "toSpliced",
+  "with",
+  "split",
+]);
 const makersOfArray = new Set(["from", "of"]);
 const makersOfObject = new Set(["keys", "values", "entries"]);
 
 function unwrapped(node: ts.Expression): ts.Expression {
-  while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node))
+  while (
+    ts.isParenthesizedExpression(node) ||
+    ts.isAsExpression(node) ||
+    ts.isNonNullExpression(node) ||
+    ts.isSatisfiesExpression(node)
+  )
     node = node.expression;
   return node;
 }
@@ -57,7 +74,8 @@ function makesList(initializer: ts.Expression): boolean {
   return makers.has(callee.name.text);
 }
 
-const noPlainObjects = /^(Array|Map|Set|WeakMap|WeakSet|WeakRef|Promise|Proxy|RegExp|Date|ArrayBuffer|SharedArrayBuffer|DataView|[A-Za-z0-9]*Array|[A-Za-z]*Error)$/;
+const noPlainObjects =
+  /^(Array|Map|Set|WeakMap|WeakSet|WeakRef|Promise|Proxy|RegExp|Date|ArrayBuffer|SharedArrayBuffer|DataView|[A-Za-z0-9]*Array|[A-Za-z]*Error)$/;
 
 function makesObject(initializer: ts.Expression): boolean {
   const made = unwrapped(initializer);
@@ -65,7 +83,9 @@ function makesObject(initializer: ts.Expression): boolean {
   if (ts.isNewExpression(made)) return ts.isIdentifier(made.expression) && !noPlainObjects.test(made.expression.text);
   if (!ts.isCallExpression(made) || !ts.isPropertyAccessExpression(made.expression)) return false;
   const owner = made.expression.expression;
-  return ts.isIdentifier(owner) && owner.text === "Object" && /^(create|assign|fromEntries)$/.test(made.expression.name.text);
+  return (
+    ts.isIdentifier(owner) && owner.text === "Object" && /^(create|assign|fromEntries)$/.test(made.expression.name.text)
+  );
 }
 
 function makesCollection(initializer: ts.Expression): "Map" | "Set" | undefined {
@@ -75,13 +95,18 @@ function makesCollection(initializer: ts.Expression): "Map" | "Set" | undefined 
 }
 
 const isLoop = (node: ts.Node): node is ts.IterationStatement => ts.isIterationStatement(node, false);
-const isBroken = (source: ts.SourceFile) => !!(source as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length;
-const isDirective = (statement: ts.Statement) => ts.isExpressionStatement(statement) && ts.isStringLiteral(statement.expression);
+const isBroken = (source: ts.SourceFile) =>
+  !!(source as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length;
+const isDirective = (statement: ts.Statement) =>
+  ts.isExpressionStatement(statement) && ts.isStringLiteral(statement.expression);
 
 function isWritten(read: ts.ElementAccessExpression | ts.PropertyAccessExpression): boolean {
   const parent = read.parent;
   if (ts.isBinaryExpression(parent) && parent.left === read)
-    return parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+    return (
+      parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    );
   return ts.isDeleteExpression(parent) || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent);
 }
 
@@ -99,7 +124,11 @@ interface List {
 }
 
 /** Nothing where the program has nothing of that kind that a loop reads. `lists`: how many got an act. */
-export function withSecondNames(path: string, text: string, options: Options): { text: string; lists: number } | undefined {
+export function withSecondNames(
+  path: string,
+  text: string,
+  options: Options,
+): { text: string; lists: number } | undefined {
   try {
     return lay(path, text, options);
   } catch (error) {
@@ -140,17 +169,35 @@ function lay(path: string, text: string, options: Options): { text: string; list
           scope: body,
           from: body.pos,
           at: first!.getStart(source),
-          endOfParameters: takesMore && !/,\s*$/.test(text.slice(node.parameters.pos, node.parameters.end)) ? node.parameters.end : undefined,
+          endOfParameters:
+            takesMore && !/,\s*$/.test(text.slice(node.parameters.pos, node.parameters.end))
+              ? node.parameters.end
+              : undefined,
         });
       }
       return void ts.forEachChild(body, child => collect(child, body));
     }
-    if (ts.isVariableStatement(node) && (ts.isBlock(node.parent) || ts.isSourceFile(node.parent) || ts.isCaseOrDefaultClause(node.parent))) {
+    if (
+      ts.isVariableStatement(node) &&
+      (ts.isBlock(node.parent) || ts.isSourceFile(node.parent) || ts.isCaseOrDefaultClause(node.parent))
+    ) {
       for (const declaration of node.declarationList.declarations) {
         if (!ts.isIdentifier(declaration.name) || !declaration.initializer) continue;
-        const made = kind === "list" ? makesList(declaration.initializer) : kind === "object" ? makesObject(declaration.initializer) : makesCollection(declaration.initializer);
+        const made =
+          kind === "list"
+            ? makesList(declaration.initializer)
+            : kind === "object"
+              ? makesObject(declaration.initializer)
+              : makesCollection(declaration.initializer);
         // The second name is known in the block of the declaration and nowhere else.
-        if (made) lists.push({ name: declaration.name.text, scope: node.parent, from: node.end, at: node.end, isSet: made === "Set" });
+        if (made)
+          lists.push({
+            name: declaration.name.text,
+            scope: node.parent,
+            from: node.end,
+            at: node.end,
+            isSet: made === "Set",
+          });
       }
     }
     ts.forEachChild(node, child => collect(child, scope));
@@ -172,15 +219,26 @@ function lay(path: string, text: string, options: Options): { text: string; list
       if (read && ts.isPropertyAccessExpression(read)) return read.name.text;
       if (read && ts.isCallExpression(read)) {
         const key = read.arguments.length ? unwrapped(read.arguments[0]) : undefined;
-        return key && (ts.isIdentifier(key) || ts.isNumericLiteral(key) || ts.isStringLiteral(key)) ? key.getText(source) : "0";
+        return key && (ts.isIdentifier(key) || ts.isNumericLiteral(key) || ts.isStringLiteral(key))
+          ? key.getText(source)
+          : "0";
       }
       if (kind !== "list") return "0";
       const argument = read && ts.isElementAccessExpression(read) ? unwrapped(read.argumentExpression) : undefined;
-      const counters = loop && ts.isForStatement(loop) && loop.initializer && ts.isVariableDeclarationList(loop.initializer) ? loop.initializer.declarations : [];
+      const counters =
+        loop && ts.isForStatement(loop) && loop.initializer && ts.isVariableDeclarationList(loop.initializer)
+          ? loop.initializer.declarations
+          : [];
       const isCounter =
         argument &&
         ts.isIdentifier(argument) &&
-        counters.some(counter => ts.isIdentifier(counter.name) && counter.name.text === argument.text && counter.initializer && ts.isNumericLiteral(counter.initializer));
+        counters.some(
+          counter =>
+            ts.isIdentifier(counter.name) &&
+            counter.name.text === argument.text &&
+            counter.initializer &&
+            ts.isNumericLiteral(counter.initializer),
+        );
       return isCounter ? `(${argument.text} + 1) & 3` : "0";
     };
     const isRead = (node: ts.Node) => {
@@ -193,7 +251,12 @@ function lay(path: string, text: string, options: Options): { text: string; list
           !isWritten(node) &&
           !(ts.isCallExpression(node.parent) && node.parent.expression === node)
         );
-      return ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && isNamed(node.expression.expression) && /^(get|has)$/.test(node.expression.name.text);
+      return (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        isNamed(node.expression.expression) &&
+        /^(get|has)$/.test(node.expression.name.text)
+      );
     };
     const findFirstRead = (node: ts.Node): ts.Node | undefined => {
       if (ts.isFunctionLike(node)) return;
@@ -207,7 +270,8 @@ function lay(path: string, text: string, options: Options): { text: string; list
         const body = node.statement;
         if (!ts.isBlock(body)) {
           const read = findFirstRead(body);
-          if (read || walksList) places.push({ before: body.getStart(source), at: body.end, index: indexOf(read, node) });
+          if (read || walksList)
+            places.push({ before: body.getStart(source), at: body.end, index: indexOf(read, node) });
           return;
         }
         for (const statement of body.statements) {
@@ -219,9 +283,15 @@ function lay(path: string, text: string, options: Options): { text: string; list
       }
       // What is known of an object or a Map is carried from one read to the next without a loop too.
       if (kind !== "list" && (ts.isBlock(node) || ts.isSourceFile(node))) {
-        const statements = node.statements.filter(statement => statement.pos >= list.from && !ts.isFunctionDeclaration(statement));
+        const statements = node.statements.filter(
+          statement => statement.pos >= list.from && !ts.isFunctionDeclaration(statement),
+        );
         const first = statements.findIndex(statement => !isLoop(statement) && findFirstRead(statement));
-        if (first >= 0 && statements.slice(first + 1).some(statement => findFirstRead(statement)) && !places.some(place => place.at === statements[first].end))
+        if (
+          first >= 0 &&
+          statements.slice(first + 1).some(statement => findFirstRead(statement)) &&
+          !places.some(place => place.at === statements[first].end)
+        )
           places.push({ at: statements[first].end, index: indexOf(findFirstRead(statements[first])) });
       }
       ts.forEachChild(node, look);
@@ -244,7 +314,10 @@ function lay(path: string, text: string, options: Options): { text: string; list
         insertions.push({ at: list.at, text: `${semicolon} let ${second}${anyList} = ${chosen}; ` });
         break;
       case "field":
-        insertions.push({ at: list.at, text: `${semicolon} const ${second} = { c: ${spare} }; if (secondNameTaken) ${second}.c = ${asAny(list.name)}; ` });
+        insertions.push({
+          at: list.at,
+          text: `${semicolon} const ${second} = { c: ${spare} }; if (secondNameTaken) ${second}.c = ${asAny(list.name)}; `,
+        });
         named = `${second}.c`;
         break;
       case "variable":
@@ -252,7 +325,10 @@ function lay(path: string, text: string, options: Options): { text: string; list
         named = shared;
         break;
       case "element":
-        insertions.push({ at: list.at, text: `${semicolon} const ${second} = [${spare}]; if (secondNameTaken) ${second}[0] = ${asAny(list.name)}; ` });
+        insertions.push({
+          at: list.at,
+          text: `${semicolon} const ${second} = [${spare}]; if (secondNameTaken) ${second}[0] = ${asAny(list.name)}; `,
+        });
         named = `${second}[0]`;
         break;
       case "closure":
@@ -265,7 +341,8 @@ function lay(path: string, text: string, options: Options): { text: string; list
     }
     for (const place of places) {
       const at = kind === "object" ? `${named}.${place.index}` : `${named}[${place.index}]`;
-      const put = (value: string) => (list.isSet ? `${named}.add(${value});` : `${named}.set(${place.index}, ${value});`);
+      const put = (value: string) =>
+        list.isSet ? `${named}.add(${value});` : `${named}.set(${place.index}, ${value});`;
       const actsOfKind: Record<string, string> = {
         list: {
           fraction: `${at} = 1.5;`,
@@ -299,7 +376,11 @@ function lay(path: string, text: string, options: Options): { text: string; list
         },
       }[kind];
       const act = actsOfKind[options.act];
-      const seen = { list: `(typeof ${asAny(list.name)}[${place.index}]).length`, object: `(typeof ${asAny(list.name)}.${place.index}).length`, collection: `${asAny(list.name)}.size` }[kind];
+      const seen = {
+        list: `(typeof ${asAny(list.name)}[${place.index}]).length`,
+        object: `(typeof ${asAny(list.name)}.${place.index}).length`,
+        collection: `${asAny(list.name)}.size`,
+      }[kind];
       const look = options.observes ? ` secondNameSeen = (secondNameSeen + ${seen}) | 0;` : "";
       if (place.before !== undefined) insertions.push({ at: place.before, text: "{ " });
       insertions.push({ at: place.at, text: `; ${act}${look}${place.before !== undefined ? " }" : ""}` });
@@ -332,7 +413,8 @@ function lay(path: string, text: string, options: Options): { text: string; list
 }
 
 /** Every road with every act. */
-export const variantsOf = (kind: Kind): Options[] => roads.flatMap(road => actsOf[kind].map(act => ({ kind, road, act })));
+export const variantsOf = (kind: Kind): Options[] =>
+  roads.flatMap(road => actsOf[kind].map(act => ({ kind, road, act })));
 export const allVariants = variantsOf("list");
 
 /** `number` of them, from a place that the name decides; the step meets each road and each act in turn. */
@@ -341,7 +423,10 @@ export function variantsFor(name: string, kind: Kind, number: number): Options[]
   let step = 7;
   const haveCommonFactor = (a: number, b: number): boolean => (b ? haveCommonFactor(b, a % b) : a !== 1);
   while (haveCommonFactor(all.length, step)) step += 2;
-  return Array.from({ length: Math.min(number, all.length) }, (_, index) => all[((hashOf(name) % all.length) + index * step) % all.length]);
+  return Array.from(
+    { length: Math.min(number, all.length) },
+    (_, index) => all[((hashOf(name) % all.length) + index * step) % all.length],
+  );
 }
 
 export function hashOf(text: string): number {

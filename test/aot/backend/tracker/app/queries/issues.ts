@@ -51,7 +51,10 @@ function summaryOf(row: IssueSummaryRow, labels: Label[]): IssueSummary {
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     author: { login: row.authorLogin, name: row.authorName },
-    assignee: row.assigneeLogin === null || row.assigneeName === null ? null : { login: row.assigneeLogin, name: row.assigneeName },
+    assignee:
+      row.assigneeLogin === null || row.assigneeName === null
+        ? null
+        : { login: row.assigneeLogin, name: row.assigneeName },
     labels,
   };
 }
@@ -107,7 +110,9 @@ export async function listIssues(projectId: number, filters: IssueFilters): Prom
 export async function countByState(projectId: number, label: string | null): Promise<StateCounts> {
   const [counts] =
     label === null
-      ? await sql<StateCounts[]>`SELECT open_issues AS open, closed_issues AS closed FROM projects WHERE id = ${projectId}`
+      ? await sql<
+          StateCounts[]
+        >`SELECT open_issues AS open, closed_issues AS closed FROM projects WHERE id = ${projectId}`
       : await sql<StateCounts[]>`
           SELECT count(*) FILTER (WHERE i.state = 'open')::int AS open, count(*) FILTER (WHERE i.state = 'closed')::int AS closed
           FROM labels l JOIN issue_labels il ON il.label_id = l.id JOIN issues i ON i.id = il.issue_id
@@ -120,7 +125,10 @@ export async function countByLabel(projectId: number): Promise<LabelCount[]> {
     SELECT id, name, color, open_issues AS "openIssues" FROM labels WHERE project_id = ${projectId} ORDER BY name`;
 }
 
-export async function findIssue(projectSlug: string, number: number): Promise<{ project: Project; issue: Issue } | null> {
+export async function findIssue(
+  projectSlug: string,
+  number: number,
+): Promise<{ project: Project; issue: Issue } | null> {
   const [row] = await sql<IssueRow[]>`
     SELECT i.id, i.number, i.title, i.state, i.priority, i.comment_count AS "commentCount",
            i.created_at AS "createdAt", i.updated_at AS "updatedAt",

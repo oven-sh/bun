@@ -32,8 +32,20 @@ function Other(x) {
   this.y = 0;
 }
 Other.prototype = Point.prototype;
-const others = [new Other(-1), new Other(1), Reflect.construct(Point, [5, 6], Other), Reflect.construct(Other, [7], make)];
-for (const other of others) log.push(other.sum(), other instanceof Other, other instanceof make, Object.getPrototypeOf(other) === proto, Object.keys(other).join());
+const others = [
+  new Other(-1),
+  new Other(1),
+  Reflect.construct(Point, [5, 6], Other),
+  Reflect.construct(Other, [7], make),
+];
+for (const other of others)
+  log.push(
+    other.sum(),
+    other instanceof Other,
+    other instanceof make,
+    Object.getPrototypeOf(other) === proto,
+    Object.keys(other).join(),
+  );
 
 class Below extends Other {
   constructor(x) {

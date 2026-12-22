@@ -22,4 +22,5 @@ function sum(given) {
   }
   return total;
 }
-for (const list of process.argv.length > 5 ? [] : [[1], [], [7.5], [undefined], [NaN], [9], [, 4], [-0]]) console.log(check(list), sum(list));
+for (const list of process.argv.length > 5 ? [] : [[1], [], [7.5], [undefined], [NaN], [9], [, 4], [-0]])
+  console.log(check(list), sum(list));

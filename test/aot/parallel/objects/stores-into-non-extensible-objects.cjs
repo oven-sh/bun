@@ -66,10 +66,14 @@ function change(o, level) {
   o.seats = 2;
   return o.seats;
 }
-class Fields extends (function (o) { return o; }) {
+class Fields extends function (o) {
+  return o;
+} {
   seats = 9;
 }
-class NewField extends (function (o) { return o; }) {
+class NewField extends function (o) {
+  return o;
+} {
   late = 9;
 }
 const levels = { none: o => o, prevent: Object.preventExtensions, seal: Object.seal, freeze: Object.freeze };

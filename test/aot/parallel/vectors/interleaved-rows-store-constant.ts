@@ -1,7 +1,8 @@
 // A row stores a constant and carries a number that only a test reads.
 function clear(values: number[], width: number) {
   for (let row = 0; row < 8; row++) {
-    let at = row * width, carried = 1.5;
+    let at = row * width,
+      carried = 1.5;
     for (let column = 0; column < width; column++) {
       carried = (carried * 0.5 + values[at]) * 0.25 + 0.125;
       if (carried > 20) throw new RangeError("at " + at);

@@ -17,7 +17,10 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function wholeNumbers(i: number) { const t = [10, 20, 30, 40]; return t[i & 3]; }
+function wholeNumbers(i: number) {
+  const t = [10, 20, 30, 40];
+  return t[i & 3];
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("wholeNumbers", i, wholeNumbers(i));

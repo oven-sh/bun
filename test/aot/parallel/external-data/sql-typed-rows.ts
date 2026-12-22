@@ -3,7 +3,20 @@
 // An object literal that such a callback returns is allocated as the type the enclosing call is expected to return.
 import { SQL } from "bun";
 
-const OID = { bool: 16, int8: 20, int4: 23, text: 25, json: 114, float4: 700, float8: 701, varchar: 1043, timestamp: 1114, timestamptz: 1184, uuid: 2950, mood: 70000 } as const;
+const OID = {
+  bool: 16,
+  int8: 20,
+  int4: 23,
+  text: 25,
+  json: 114,
+  float4: 700,
+  float8: 701,
+  varchar: 1043,
+  timestamp: 1114,
+  timestamptz: 1184,
+  uuid: 2950,
+  mood: 70000,
+} as const;
 type Kind = keyof typeof OID;
 type Cell = null | boolean | number | string | bigint;
 interface Table {
@@ -11,7 +24,13 @@ interface Table {
   rows: Cell[][];
 }
 
-const isSentAsBytes = (kind: Kind) => kind === "bool" || kind === "int4" || kind === "float4" || kind === "float8" || kind === "timestamp" || kind === "timestamptz";
+const isSentAsBytes = (kind: Kind) =>
+  kind === "bool" ||
+  kind === "int4" ||
+  kind === "float4" ||
+  kind === "float8" ||
+  kind === "timestamp" ||
+  kind === "timestamptz";
 
 function bytesOf(kind: Kind, cell: Cell, asBytes: boolean): Buffer | null {
   if (cell === null) return null;
@@ -64,7 +83,9 @@ function answer(type: string, body: Buffer, state: { table: Table | null; format
   }
   if (type === "D") {
     const table = tableOfStatement.get(body.toString("utf8", 1, body.indexOf(0, 1)))!;
-    const described = table.columns.map(([name, kind]) => Buffer.concat([text(name), int32(0), int16(0), int32(OID[kind]), int16(-1), int32(-1), int16(0)]));
+    const described = table.columns.map(([name, kind]) =>
+      Buffer.concat([text(name), int32(0), int16(0), int32(OID[kind]), int16(-1), int32(-1), int16(0)]),
+    );
     return Buffer.concat([message("t", int16(0)), message("T", int16(table.columns.length), ...described)]);
   }
   if (type === "B") {
@@ -144,7 +165,16 @@ interface Wide extends Named {
 
 const micro = (iso: string) => BigInt(Date.parse(iso) - 946684800000) * 1000n;
 tables.set("comments", {
-  columns: [["id", "int4"], ["parentId", "int4"], ["body", "text"], ["isHidden", "bool"], ["score", "float8"], ["createdAt", "timestamptz"], ["editedAt", "timestamptz"], ["state", "varchar"]],
+  columns: [
+    ["id", "int4"],
+    ["parentId", "int4"],
+    ["body", "text"],
+    ["isHidden", "bool"],
+    ["score", "float8"],
+    ["createdAt", "timestamptz"],
+    ["editedAt", "timestamptz"],
+    ["state", "varchar"],
+  ],
   rows: [
     [1, null, "first", false, 1.5, micro("2026-05-07T16:30:56.123Z"), null, "open"],
     [2, 1, "", true, -0, micro("1999-12-31T23:59:59.999Z") + 1n, micro("2026-05-08T00:00:00.000Z"), "closed"],
@@ -152,13 +182,49 @@ tables.set("comments", {
     [4, 2, "x".repeat(300), true, 3, 0n, 1n, "closed"],
   ],
 });
-tables.set("turned", { columns: [["id", "int4"], ["name", "text"]], rows: [[1, "a"], [2, "b"]] });
+tables.set("turned", {
+  columns: [
+    ["id", "int4"],
+    ["name", "text"],
+  ],
+  rows: [
+    [1, "a"],
+    [2, "b"],
+  ],
+});
 tables.set("wide", {
-  columns: [["mood", "mood"], ["key", "uuid"], ["id", "int4"], ["ratio", "float4"], ["views", "int8"], ["name", "varchar"], ["at", "timestamp"]],
-  rows: [["happy", "6f1c1f0e-0000-4000-8000-000000000001", 7, 0.25, "9007199254740993", "n", micro("2026-01-02T03:04:05.006Z")]],
+  columns: [
+    ["mood", "mood"],
+    ["key", "uuid"],
+    ["id", "int4"],
+    ["ratio", "float4"],
+    ["views", "int8"],
+    ["name", "varchar"],
+    ["at", "timestamp"],
+  ],
+  rows: [
+    [
+      "happy",
+      "6f1c1f0e-0000-4000-8000-000000000001",
+      7,
+      0.25,
+      "9007199254740993",
+      "n",
+      micro("2026-01-02T03:04:05.006Z"),
+    ],
+  ],
 });
 tables.set("lying", {
-  columns: [["id", "int4"], ["parentId", "int4"], ["body", "text"], ["isHidden", "bool"], ["score", "float8"], ["createdAt", "timestamptz"], ["editedAt", "timestamptz"], ["state", "varchar"]],
+  columns: [
+    ["id", "int4"],
+    ["parentId", "int4"],
+    ["body", "text"],
+    ["isHidden", "bool"],
+    ["score", "float8"],
+    ["createdAt", "timestamptz"],
+    ["editedAt", "timestamptz"],
+    ["state", "varchar"],
+  ],
   rows: [
     [1, null, "fits", false, 1, 0n, null, "open"],
     [null, null, "no id", false, 1, 0n, null, "open"],
@@ -168,16 +234,54 @@ tables.set("lying", {
     [6, null, "fits again", true, 2, 1000n, 2000n, "closed"],
   ],
 });
-tables.set("more", { columns: [["id", "int4"], ["name", "text"], ["extra", "int4"]], rows: [[1, "a", 10]] });
+tables.set("more", {
+  columns: [
+    ["id", "int4"],
+    ["name", "text"],
+    ["extra", "int4"],
+  ],
+  rows: [[1, "a", 10]],
+});
 tables.set("fewer", { columns: [["id", "int4"]], rows: [[1]] });
-tables.set("other", { columns: [["id", "text"], ["name", "int4"]], rows: [["one", 1]] });
-tables.set("twice", { columns: [["id", "int4"], ["name", "text"], ["id", "int4"]], rows: [[1, "a", 2]] });
-tables.set("document", { columns: [["id", "int4"], ["name", "json"]], rows: [[1, '{"a":[1,2]}']] });
-tables.set("nothing", { columns: [["id", "int4"], ["name", "text"]], rows: [] });
+tables.set("other", {
+  columns: [
+    ["id", "text"],
+    ["name", "int4"],
+  ],
+  rows: [["one", 1]],
+});
+tables.set("twice", {
+  columns: [
+    ["id", "int4"],
+    ["name", "text"],
+    ["id", "int4"],
+  ],
+  rows: [[1, "a", 2]],
+});
+tables.set("document", {
+  columns: [
+    ["id", "int4"],
+    ["name", "json"],
+  ],
+  rows: [[1, '{"a":[1,2]}']],
+});
+tables.set("nothing", {
+  columns: [
+    ["id", "int4"],
+    ["name", "text"],
+  ],
+  rows: [],
+});
 
 function show(what: string, rows: unknown[]): void {
   console.log(what);
-  for (const row of rows) console.log(" ", Object.keys(row as object).join(), JSON.stringify(row), Bun.inspect(row, { compact: true } as any).replace(/\s+/g, " "));
+  for (const row of rows)
+    console.log(
+      " ",
+      Object.keys(row as object).join(),
+      JSON.stringify(row),
+      Bun.inspect(row, { compact: true } as any).replace(/\s+/g, " "),
+    );
 }
 
 async function twice<Row>(what: string, query: () => Promise<Row[]>, use?: (rows: Row[]) => unknown): Promise<void> {
@@ -187,18 +291,38 @@ async function twice<Row>(what: string, query: () => Promise<Row[]>, use?: (rows
   if (use) console.log("  ->", use(rows));
 }
 
-await twice("every kind", () => sql<Comment[]>`SELECT comments`, rows =>
-  rows.map(row => `${row.id + 1} ${row.parentId ?? "none"} ${row.body.length} ${!row.isHidden} ${Object.is(row.score, -0)} ${row.createdAt.getTime()} ${row.editedAt?.toISOString()} ${row.state === "open"}`).join(" | "),
+await twice(
+  "every kind",
+  () => sql<Comment[]>`SELECT comments`,
+  rows =>
+    rows
+      .map(
+        row =>
+          `${row.id + 1} ${row.parentId ?? "none"} ${row.body.length} ${!row.isHidden} ${Object.is(row.score, -0)} ${row.createdAt.getTime()} ${row.editedAt?.toISOString()} ${row.state === "open"}`,
+      )
+      .join(" | "),
 );
-await twice("columns in another order than the fields", () => sql<Named[]>`SELECT turned`, rows => rows.map(({ name, id }) => name + id).join());
-await twice("inherited fields, texts of many types", () => sql<Wide[]>`SELECT wide`, rows => rows[0]!.views + rows[0]!.mood + rows[0]!.at.getUTCMilliseconds());
+await twice(
+  "columns in another order than the fields",
+  () => sql<Named[]>`SELECT turned`,
+  rows => rows.map(({ name, id }) => name + id).join(),
+);
+await twice(
+  "inherited fields, texts of many types",
+  () => sql<Wide[]>`SELECT wide`,
+  rows => rows[0]!.views + rows[0]!.mood + rows[0]!.at.getUTCMilliseconds(),
+);
 await twice("rows that are no Comment among rows that are", () => sql<Comment[]>`SELECT lying`);
 await twice("a column more than the type has", () => sql<Named[]>`SELECT more`);
 await twice("a column fewer", () => sql<Named[]>`SELECT fewer`);
 await twice("columns of other types", () => sql<Named[]>`SELECT other`);
 await twice("a name twice", () => sql<Named[]>`SELECT twice`);
 await twice("a type that is parsed", () => sql<Named[]>`SELECT document`);
-await twice("no rows", () => sql<Named[]>`SELECT nothing`, rows => rows.length);
+await twice(
+  "no rows",
+  () => sql<Named[]>`SELECT nothing`,
+  rows => rows.length,
+);
 await twice("as arrays", () => sql<Named[]>`SELECT turned`.values());
 await twice("no type", () => sql`SELECT turned`);
 
@@ -214,13 +338,19 @@ interface Summary {
 
 function describe(summaries: Summary[]): string {
   let text = "";
-  for (const summary of summaries) text += `${summary.id}:${summary.author.login.length}:${summary.isReply}:${summary.at.getTime()} `;
+  for (const summary of summaries)
+    text += `${summary.id}:${summary.author.login.length}:${summary.isReply}:${summary.at.getTime()} `;
   return text;
 }
 
 async function summarize(): Promise<Summary[]> {
   const rows = await sql<Comment[]>`SELECT comments`;
-  return rows.map(row => ({ id: row.id, author: { login: row.body }, isReply: row.parentId !== null, at: row.createdAt }));
+  return rows.map(row => ({
+    id: row.id,
+    author: { login: row.body },
+    isReply: row.parentId !== null,
+    at: row.createdAt,
+  }));
 }
 console.log(describe(await summarize()));
 console.log(describe(await summarize()));
@@ -242,7 +372,12 @@ const [first] = await sql<Named[]>`SELECT turned`;
 const loose: any = first;
 loose.id = 5;
 loose.added = [1];
-console.log(JSON.stringify(first), Object.keys(first!).join(), first instanceof Object, Object.getPrototypeOf(first) === Object.prototype);
+console.log(
+  JSON.stringify(first),
+  Object.keys(first!).join(),
+  first instanceof Object,
+  Object.getPrototypeOf(first) === Object.prototype,
+);
 const result: any = await sql<Named[]>`SELECT turned`;
 console.log(result.count, result.command, Array.isArray(result), result.length, result.constructor.name);
 

@@ -43,16 +43,26 @@ class Reader {
 }
 function start(i) {
   switch (i) {
-    case 1: return 5;
-    case 2: return 0.5;
-    case 3: return -0;
-    case 4: return -4;
-    case 5: return NaN;
-    case 6: return Infinity;
-    case 7: return 2 ** 31 - 3;
-    case 8: return 2 ** 53;
-    case 9: return 1e9 + 0.5;
-    case 10: return 500;
+    case 1:
+      return 5;
+    case 2:
+      return 0.5;
+    case 3:
+      return -0;
+    case 4:
+      return -4;
+    case 5:
+      return NaN;
+    case 6:
+      return Infinity;
+    case 7:
+      return 2 ** 31 - 3;
+    case 8:
+      return 2 ** 53;
+    case 9:
+      return 1e9 + 0.5;
+    case 10:
+      return 500;
   }
   return 0;
 }

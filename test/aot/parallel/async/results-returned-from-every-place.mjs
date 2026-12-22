@@ -1,22 +1,65 @@
 // Each way in which an async function returns: from its first run, after awaits, with and without values held across them, with values that are thenables, promises or neither, inside handlers, and while others wait.
 const lines = [];
-const note = (...values) => lines.push(values.map(value => (typeof value === "object" && value !== null ? JSON.stringify(value) : String(value))).join(" "));
+const note = (...values) =>
+  lines.push(
+    values
+      .map(value => (typeof value === "object" && value !== null ? JSON.stringify(value) : String(value)))
+      .join(" "),
+  );
 const later = value => new Promise(resolve => queueMicrotask(() => resolve(value)));
 
 async function nothing() {}
-async function undefinedAfter(wait) { await wait; }
-async function number(x) { return x + 0.5; }
-async function small(x) { if (x) { await null; return x | 0; } return -1; }
-async function text(x) { const before = `<${x}`; await later(1); return before + ">"; }
-async function object(x) { const held = { x }; if (x > 2) await later(x); held.y = x * 2; return held; }
-async function list(...rest) { await null; return rest.map(x => x * 2); }
-async function withArguments() { await null; return arguments.length; }
-async function defaults(a = nothing(), b = later(7)) { await a; return (await b) + 1; }
-async function nullish(x) { await x; return x > 1 ? null : undefined; }
-async function boolean(x) { return x > 1 ? true : await later(false); }
-async function bigint(x) { await null; return BigInt(x) * 3n; }
+async function undefinedAfter(wait) {
+  await wait;
+}
+async function number(x) {
+  return x + 0.5;
+}
+async function small(x) {
+  if (x) {
+    await null;
+    return x | 0;
+  }
+  return -1;
+}
+async function text(x) {
+  const before = `<${x}`;
+  await later(1);
+  return before + ">";
+}
+async function object(x) {
+  const held = { x };
+  if (x > 2) await later(x);
+  held.y = x * 2;
+  return held;
+}
+async function list(...rest) {
+  await null;
+  return rest.map(x => x * 2);
+}
+async function withArguments() {
+  await null;
+  return arguments.length;
+}
+async function defaults(a = nothing(), b = later(7)) {
+  await a;
+  return (await b) + 1;
+}
+async function nullish(x) {
+  await x;
+  return x > 1 ? null : undefined;
+}
+async function boolean(x) {
+  return x > 1 ? true : await later(false);
+}
+async function bigint(x) {
+  await null;
+  return BigInt(x) * 3n;
+}
 async function held(a, b, c, d, e, f, g) {
-  const first = a + b, second = c + d, third = e + f;
+  const first = a + b,
+    second = c + d,
+    third = e + f;
   await later(first);
   const fourth = first * g;
   if (fourth > 100) return [first, second, third, fourth];
@@ -48,10 +91,32 @@ async function fromLoop(values) {
 async function thenable(kind) {
   if (kind > 3) await null;
   switch (kind & 3) {
-    case 0: return { then(resolve) { resolve("own then"); } };
-    case 1: return { get then() { note("getter", kind); return undefined; }, kind };
-    case 2: return { get then() { throw new Error("then " + kind); } };
-    default: return { get then() { return (resolve, reject) => reject(new Error("rejected " + kind)); } };
+    case 0:
+      return {
+        then(resolve) {
+          resolve("own then");
+        },
+      };
+    case 1:
+      return {
+        get then() {
+          note("getter", kind);
+          return undefined;
+        },
+        kind,
+      };
+    case 2:
+      return {
+        get then() {
+          throw new Error("then " + kind);
+        },
+      };
+    default:
+      return {
+        get then() {
+          return (resolve, reject) => reject(new Error("rejected " + kind));
+        },
+      };
   }
 }
 async function promised(kind) {
@@ -60,16 +125,54 @@ async function promised(kind) {
 }
 class Account {
   #balance = 10;
-  async take(amount) { await null; this.#balance -= amount; return this.#balance; }
-  static async open() { return new Account(); }
-  both = async amount => { const left = await this.take(amount); return [left, this instanceof Account]; };
+  async take(amount) {
+    await null;
+    this.#balance -= amount;
+    return this.#balance;
+  }
+  static async open() {
+    return new Account();
+  }
+  both = async amount => {
+    const left = await this.take(amount);
+    return [left, this instanceof Account];
+  };
 }
-async function waiters(depth) { return depth ? (await waiters(depth - 1)) + 1 : later(0); }
-async function settled(x) { return x; }
-async function adds(n) { let sum = 0; for (let i = 0; i < n; ++i) sum += await settled(i); return sum; }
-async function keepsOld(store, i) { store.last = { i }; await null; return store.last; }
-async function deep(n) { return n ? deep(n - 1) : { then(resolve) { resolve(settled("deep")); } }; }
-async function collects() { await later(1); return { get then() { for (let i = 0; i < 2000; ++i) Array.from({ length: 10 }, () => ({ i })); return undefined; }, done: true }; }
+async function waiters(depth) {
+  return depth ? (await waiters(depth - 1)) + 1 : later(0);
+}
+async function settled(x) {
+  return x;
+}
+async function adds(n) {
+  let sum = 0;
+  for (let i = 0; i < n; ++i) sum += await settled(i);
+  return sum;
+}
+async function keepsOld(store, i) {
+  store.last = { i };
+  await null;
+  return store.last;
+}
+async function deep(n) {
+  return n
+    ? deep(n - 1)
+    : {
+        then(resolve) {
+          resolve(settled("deep"));
+        },
+      };
+}
+async function collects() {
+  await later(1);
+  return {
+    get then() {
+      for (let i = 0; i < 2000; ++i) Array.from({ length: 10 }, () => ({ i }));
+      return undefined;
+    },
+    done: true,
+  };
+}
 
 async function outcome(name, promise) {
   try {
@@ -110,7 +213,14 @@ const store = {};
 for (let i = 0; i < 20000; ++i) await keepsOld(store, i);
 note("store", store.last);
 const order = [];
-await Promise.all([1, 2, 3, 4].map(async i => { order.push("in " + i); await later(i); order.push("out " + i); return i; })).then(all => note("all", all, order));
+await Promise.all(
+  [1, 2, 3, 4].map(async i => {
+    order.push("in " + i);
+    await later(i);
+    order.push("out " + i);
+    return i;
+  }),
+).then(all => note("all", all, order));
 const states = [];
 nothing().then(() => states.push("a"));
 settled(1).then(() => states.push("b"));

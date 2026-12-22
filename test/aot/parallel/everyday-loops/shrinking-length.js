@@ -4,7 +4,8 @@ function trim(lists, keep) {
   for (const list of lists) {
     while (list.length > keep) {
       const last = list[list.length - 1];
-      list.length = last === null || last === undefined ? list.length - 1 : list.length - 2 < keep ? keep : list.length - 2;
+      list.length =
+        last === null || last === undefined ? list.length - 1 : list.length - 2 < keep ? keep : list.length - 2;
       sizes.push(list.length);
     }
     list[list.length] = "end";

@@ -7,11 +7,34 @@
 // Both callbacks hold nothing that types make cheaper: they are written straight as before, and the straight form calls the stop itself.
 // STATISTIC: StraightUnitsCompiled >= 2
 "use strict";
-var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
+var __esm = (fn, res) => () => (fn && (res = fn((fn = 0))), res);
 var Base, Heir;
-var initBase = __esm(() => { Base = class Base { size = 0; constructor(n) { this.size = n; } }; });
-var initHeir = __esm(() => { initBase(); Heir = class Heir extends Base { mark = 1; both() { return this.size + this.mark; } }; });
+var initBase = __esm(() => {
+  Base = class Base {
+    size = 0;
+    constructor(n) {
+      this.size = n;
+    }
+  };
+});
+var initHeir = __esm(() => {
+  initBase();
+  Heir = class Heir extends Base {
+    mark = 1;
+    both() {
+      return this.size + this.mark;
+    }
+  };
+});
 const kept = new Array(64).fill(null);
-function run() { let sum = 0; for (let round = 0; round < 100000; round++) { const made = new Heir(round); kept[round & 63] = made; sum += made.both(); } return sum; }
+function run() {
+  let sum = 0;
+  for (let round = 0; round < 100000; round++) {
+    const made = new Heir(round);
+    kept[round & 63] = made;
+    sum += made.both();
+  }
+  return sum;
+}
 initHeir();
 console.log(run());

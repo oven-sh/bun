@@ -17,4 +17,6 @@ for (const make of [
 }
 console.log(`${said.join(" | ")}`);
 const decoder = new TextDecoderStream("latin1", { fatal: true, ignoreBOM: 1 });
-console.log(`${decoder.encoding} ${decoder.fatal} ${decoder.ignoreBOM} ${decoder.readable instanceof ReadableStream} ${decoder.writable instanceof WritableStream}`);
+console.log(
+  `${decoder.encoding} ${decoder.fatal} ${decoder.ignoreBOM} ${decoder.readable instanceof ReadableStream} ${decoder.writable instanceof WritableStream}`,
+);

@@ -2,11 +2,24 @@
 // native bindings answer, for which the entry of the binding speaks, and the functions under private names of the global object.
 import * as internals from "bun:internal-for-testing";
 import { types } from "node:util";
-import { everyCandidate, operandOrigin, Unavailable, undefinedCandidate, type Candidate } from "../differential/instances";
+import {
+  everyCandidate,
+  operandOrigin,
+  Unavailable,
+  undefinedCandidate,
+  type Candidate,
+} from "../differential/instances";
 import { Log } from "../differential/log";
 import type { Invocation, Realm } from "../differential/members";
 import { reasonNeverCalled } from "../differential/operands";
-import { claimsEveryUse, isObject, type CallMode, type DumpedEntry, type DumpedOverload, type OperandUse } from "../differential/table-description";
+import {
+  claimsEveryUse,
+  isObject,
+  type CallMode,
+  type DumpedEntry,
+  type DumpedOverload,
+  type OperandUse,
+} from "../differential/table-description";
 import type { QuietTarget } from "./check-views";
 
 export type Target = {
@@ -28,24 +41,54 @@ export type Unreachable = { name: string; path: string; mode: CallMode; reason: 
 
 const neverCalledNatives: ReadonlyMap<RegExp, string> = new Map([
   // The differential test calls these with the operands that their entries name. Here they would get everything.
-  [/^process\.(binding|_linkedBinding|chdir|_rawDebug|stdout|stderr)\b/, "it changes the state of the process or takes over a standard stream"],
+  [
+    /^process\.(binding|_linkedBinding|chdir|_rawDebug|stdout|stderr)\b/,
+    "it changes the state of the process or takes over a standard stream",
+  ],
   [/^%NodeCryptoBindingCrypto%\.scrypt/, "whatever it is passed, it computes for a thirtieth of a second"],
   [/^(alert|confirm|prompt)$/, "it waits for input"],
   [/^Atomics\.(waitAsync|pause)$/, "it blocks the thread"],
   [/^(fetch|postMessage)$/, "it starts a thread or opens a connection"],
   [/^%ModuleRequire%/, "it loads whatever its operand names"],
-  [/crash_handler_jsc|^%CrashHandlerJsc|restartProcess|jsFunctionReportUncaughtException|setSyntheticAllocationLimitForTesting/i, "it ends the process or makes it fail"],
-  [/BunDebugger\.cpp|console\.takeHeapSnapshot|jsFunction_(start|stop|collect)\w*(Profiler|Coverage)/, "it opens the inspector, waits for it or profiles the process"],
-  [/spawnThreadsForTesting|Worker\.bind\.ts:|\.WorkerBindTs|^Bun\.WebView|^Bun\.Terminal$/, "it starts a thread, a process or a terminal"],
+  [
+    /crash_handler_jsc|^%CrashHandlerJsc|restartProcess|jsFunctionReportUncaughtException|setSyntheticAllocationLimitForTesting/i,
+    "it ends the process or makes it fail",
+  ],
+  [
+    /BunDebugger\.cpp|console\.takeHeapSnapshot|jsFunction_(start|stop|collect)\w*(Profiler|Coverage)/,
+    "it opens the inspector, waits for it or profiles the process",
+  ],
+  [
+    /spawnThreadsForTesting|Worker\.bind\.ts:|\.WorkerBindTs|^Bun\.WebView|^Bun\.Terminal$/,
+    "it starts a thread, a process or a terminal",
+  ],
   [/ffi\.bind\.ts:cc$|\.FfiBindTsCc$|^%FFI%|napi_body/i, "it compiles or loads machine code"],
-  [/^Bun\.FFI\.(CString|closeCallback|toArrayBuffer|toBuffer)$/, "it takes a number for an address, and reads or frees what is there"],
-  [/upgrade_?command|install_?binding|trim_testing|patch_testing\.?bind\.?ts:?apply|npmManifestTestHelpers|readTarball|loadNpmrc/i, "it works on files that its operands name outside the folder of the test"],
-  [/setSocketFault|clearSocketFaults|jsSetAsyncHooksEnabled|psiTrigger|injectStdioReadError|setMax\w+ForTesting|emitMemoryPressure|seedCacheForTesting|setDefaultCA$/i, "it changes how the rest of the process behaves"],
-  [/^%EventEmitter%\.prototype\.(removeAllListeners|off|removeListener|emit|setMaxListeners)$|^dispatchEvent$/, "with its own receiver it takes away or runs the handlers of the process"],
+  [
+    /^Bun\.FFI\.(CString|closeCallback|toArrayBuffer|toBuffer)$/,
+    "it takes a number for an address, and reads or frees what is there",
+  ],
+  [
+    /upgrade_?command|install_?binding|trim_testing|patch_testing\.?bind\.?ts:?apply|npmManifestTestHelpers|readTarball|loadNpmrc/i,
+    "it works on files that its operands name outside the folder of the test",
+  ],
+  [
+    /setSocketFault|clearSocketFaults|jsSetAsyncHooksEnabled|psiTrigger|injectStdioReadError|setMax\w+ForTesting|emitMemoryPressure|seedCacheForTesting|setDefaultCA$/i,
+    "it changes how the rest of the process behaves",
+  ],
+  [
+    /^%EventEmitter%\.prototype\.(removeAllListeners|off|removeListener|emit|setMaxListeners)$|^dispatchEvent$/,
+    "with its own receiver it takes away or runs the handlers of the process",
+  ],
   [/^Bun\.Image\.(fromClipboard|hasClipboardImage|clipboardChangeCount)$/, "it reads the clipboard"],
   [/^Bun\.plugin\b|setConfigPlugins|setPages|checkFramework/, "it changes how modules are loaded"],
-  [/doConnect|[cC]reateWebSocket$|clusterRawBind|sendHelperPrimary|emitHandleIPCMessage/, "it opens a connection or writes to the channel of a parent process"],
-  [/^%(Quic\w+|PostgresSQL\w+|MySQL\w+|PostgresBinding|MysqlBinding)%|node_quic_binding|postgres\.bind\.ts|mysql\.bind\.ts/, "it needs a server that the test does not have"],
+  [
+    /doConnect|[cC]reateWebSocket$|clusterRawBind|sendHelperPrimary|emitHandleIPCMessage/,
+    "it opens a connection or writes to the channel of a parent process",
+  ],
+  [
+    /^%(Quic\w+|PostgresSQL\w+|MySQL\w+|PostgresBinding|MysqlBinding)%|node_quic_binding|postgres\.bind\.ts|mysql\.bind\.ts/,
+    "it needs a server that the test does not have",
+  ],
   [
     /isLiveCellAtRawAddress|createNoOpForTesting|parseRoutePattern|TestEnvironment\.?[Cc]pp|jsFunction_arrayBufferViewHasBuffer|^%AsyncFromSyncIterator%|^%LinkTimeConstant:|^%NodeCryptoBinding%\.Cipher$|^private global makeErrorWithCode ERR_INVALID_ARG_VALUE$/,
     "only the code of Bun and of the engine calls it, and it takes the kinds of its operands on trust",
@@ -54,7 +97,10 @@ const neverCalledNatives: ReadonlyMap<RegExp, string> = new Map([
     /createNativeFrameForTesting|orderedRemoveProbe|noProxyMatches|createStatsForIno|describeCheckerQueries|createMemfdForTesting|jsFunction_readFreedStringUnderASAN/i,
     "a helper of Bun's own tests that takes the kinds of its operands on trust or reads freed memory on purpose",
   ],
-  [/jsFunction_(aotBuiltin(Entries|Mismatches)|builtinFeatureUses)|collectSyncWithoutSweep/, "a helper of Bun's own tests that takes no operand and a tenth of a second"],
+  [
+    /jsFunction_(aotBuiltin(Entries|Mismatches)|builtinFeatureUses)|collectSyncWithoutSweep/,
+    "a helper of Bun's own tests that takes no operand and a tenth of a second",
+  ],
   [
     /shellLex|shellParse|proxy_testing\.?bind\.?ts:?proxyFor|(operatingSystem|architecture)IsMatch|compareCodeResolution|describeCodeGraph/i,
     "a helper of Bun's own tests that does not come back for some operands",
@@ -87,7 +133,14 @@ function classesOfCandidate(realm: Realm, candidate: Candidate): string[] {
   return classes;
 }
 
-const constructorArguments: (() => unknown[])[] = [() => [], () => [{}], () => ["a"], () => [1], () => [new Uint8Array(8)], () => ["a", {}]];
+const constructorArguments: (() => unknown[])[] = [
+  () => [],
+  () => [{}],
+  () => ["a"],
+  () => [1],
+  () => [new Uint8Array(8)],
+  () => ["a", {}],
+];
 
 function constructedCandidate(name: string, classConstructor: Function): Candidate {
   return {
@@ -121,7 +174,11 @@ function instancesOf(realm: Realm, classToken: string): Candidate[] {
   const made = everyCandidate.filter(candidate => classesOfCandidate(realm, candidate).includes(classToken));
   if (made.length > 0) return made.slice(0, 2);
   const classConstructor = realm.valueOf(realm.table.classes.get(classToken)?.constructor ?? null);
-  if (typeof classConstructor !== "function" || reasonTargetIsSkipped(realm.table.entries.get(realm.table.classes.get(classToken)!.constructor!)!.path)) return [];
+  if (
+    typeof classConstructor !== "function" ||
+    reasonTargetIsSkipped(realm.table.entries.get(realm.table.classes.get(classToken)!.constructor!)!.path)
+  )
+    return [];
   const constructed = constructedCandidate(classToken, classConstructor);
   return isAvailable(constructed) ? [constructed] : [];
 }
@@ -130,10 +187,16 @@ function fixedCandidate(name: string, value: unknown): Candidate {
   return { name, kind: "Pristine", create: () => value };
 }
 
-function receiversOf(realm: Realm, entry: DumpedEntry, mode: CallMode): { receivers: Candidate[]; hasOwnReceiver: boolean } {
-  if (mode === "Construct" || entry.holder === null || entry.holder === "GlobalThis") return { receivers: [undefinedCandidate], hasOwnReceiver: true };
+function receiversOf(
+  realm: Realm,
+  entry: DumpedEntry,
+  mode: CallMode,
+): { receivers: Candidate[]; hasOwnReceiver: boolean } {
+  if (mode === "Construct" || entry.holder === null || entry.holder === "GlobalThis")
+    return { receivers: [undefinedCandidate], hasOwnReceiver: true };
   const holder = realm.table.entries.get(entry.holder);
-  if (holder?.kind !== "Prototype") return { receivers: [fixedCandidate("holder", realm.valueOf(entry.holder))], hasOwnReceiver: true };
+  if (holder?.kind !== "Prototype")
+    return { receivers: [fixedCandidate("holder", realm.valueOf(entry.holder))], hasOwnReceiver: true };
   const classToken = realm.table.dump.classes.find(({ prototype }) => prototype === entry.holder)?.token;
   const receivers = classToken === undefined ? [] : instancesOf(realm, classToken);
   return { receivers, hasOwnReceiver: receivers.length > 0 };
@@ -170,7 +233,9 @@ function isDescribedInGeneral(overload: DumpedOverload): boolean {
   return (
     operands.length > 0 &&
     !operands.some(claimsEveryUse) &&
-    operands.every(({ uses, protocols }) => uses.includes("Retains") && !uses.includes("Calls") && protocols.length === 0)
+    operands.every(
+      ({ uses, protocols }) => uses.includes("Retains") && !uses.includes("Calls") && protocols.length === 0,
+    )
   );
 }
 
@@ -180,12 +245,24 @@ function declaredUsesOf(entry: DumpedEntry, mode: CallMode): OperandUse[] {
 }
 
 function targetOfOverload(realm: Realm, entry: DumpedEntry, mode: CallMode, name: string): Target | Unreachable {
-  const unreachable = (reason: string, isSkipped = false): Unreachable => ({ name, path: entry.path, mode, reason, isSkipped });
+  const unreachable = (reason: string, isSkipped = false): Unreachable => ({
+    name,
+    path: entry.path,
+    mode,
+    reason,
+    isSkipped,
+  });
   const reason = reasonTargetIsSkipped(entry.path);
   if (reason !== undefined) return unreachable(reason, true);
-  if (entry.holder !== null && realm.valueOf(entry.holder) === undefined) return unreachable("this realm does not have its holder");
+  if (entry.holder !== null && realm.valueOf(entry.holder) === undefined)
+    return unreachable("this realm does not have its holder");
   const invocation = realm.invocationOf(entry, mode);
-  if (!invocation) return unreachable(isObject(realm.valueOf(entry.token)) ? "it is an object, and its members are called" : "this realm does not have it");
+  if (!invocation)
+    return unreachable(
+      isObject(realm.valueOf(entry.token))
+        ? "it is an object, and its members are called"
+        : "this realm does not have it",
+    );
   return {
     name,
     path: entry.path,
@@ -214,7 +291,9 @@ function ownFunctions(holder: object): [string, Function][] {
     const descriptor = Reflect.getOwnPropertyDescriptor(holder, key)!;
     const name = String(key);
     return [descriptor.value, descriptor.get, descriptor.set].flatMap((value, index): [string, Function][] =>
-      typeof value === "function" && name !== "constructor" ? [[index === 0 ? name : `${index === 1 ? "get" : "set"} ${name}`, value]] : [],
+      typeof value === "function" && name !== "constructor"
+        ? [[index === 0 ? name : `${index === 1 ? "get" : "set"} ${name}`, value]]
+        : [],
     );
   });
 }
@@ -266,9 +345,21 @@ function collectBindingMembers(
   }
 }
 
-type AddMember = (name: string, callee: Function, receivers: Candidate[], hasOwnReceiver: boolean, mode: CallMode) => void;
+type AddMember = (
+  name: string,
+  callee: Function,
+  receivers: Candidate[],
+  hasOwnReceiver: boolean,
+  mode: CallMode,
+) => void;
 
-function collectClassMembers(realm: Realm, path: string, classConstructor: Function, seen: Set<object>, add: AddMember): void {
+function collectClassMembers(
+  realm: Realm,
+  path: string,
+  classConstructor: Function,
+  seen: Set<object>,
+  add: AddMember,
+): void {
   const prototype = Reflect.getOwnPropertyDescriptor(classConstructor, "prototype")?.value;
   if (!isObject(prototype) || seen.has(prototype) || realm.isKnownObject(prototype)) return;
   seen.add(prototype);
@@ -276,7 +367,8 @@ function collectClassMembers(realm: Realm, path: string, classConstructor: Funct
   const instance = constructedCandidate(path, classConstructor);
   const receivers = reasonTargetIsSkipped(path) === undefined && isAvailable(instance) ? [instance] : [];
   for (const [name, member] of ownFunctions(prototype)) {
-    if (isNative(member) && !realm.isKnownObject(member)) add(`prototype.${name}`, member, receivers, receivers.length > 0, "Call");
+    if (isNative(member) && !realm.isKnownObject(member))
+      add(`prototype.${name}`, member, receivers, receivers.length > 0, "Call");
   }
 }
 
@@ -306,14 +398,20 @@ export function isQuietForViews(overload: DumpedOverload): boolean {
 }
 
 // `toldQuiet`: the entries that are taken for quiet whatever their rows say, for a test of the test.
-export function collectTargetsQuietForViews(realm: Realm, filter: RegExp, toldQuiet: RegExp | undefined): (QuietTarget | Unreachable)[] {
+export function collectTargetsQuietForViews(
+  realm: Realm,
+  filter: RegExp,
+  toldQuiet: RegExp | undefined,
+): (QuietTarget | Unreachable)[] {
   return realm.table.dump.entries.flatMap(entry =>
     filter.test(entry.path)
       ? entry.overloads
           .filter(overload => isQuietForViews(overload) || toldQuiet?.test(entry.path))
           .map(overload => {
             const target = targetOfOverload(realm, entry, overload.mode, overload.token);
-            return "reason" in target ? target : { ...target, overload, overloads: entry.overloads.filter(({ mode }) => mode === overload.mode) };
+            return "reason" in target
+              ? target
+              : { ...target, overload, overloads: entry.overloads.filter(({ mode }) => mode === overload.mode) };
           })
       : [],
   );
@@ -328,7 +426,8 @@ export function collectTargets(realm: Realm, filter: RegExp): (Target | Unreacha
     for (const overload of entry.overloads) {
       // What a native binding answers takes no operand.
       const speaksForFunctionsOfBinding = entry.kind === "NativeBinding" && overload.mode !== "Get";
-      if (isDescribedByNobody(overload) || isDescribedInGeneral(overload) || speaksForFunctionsOfBinding) targets.push(targetOfOverload(realm, entry, overload.mode, overload.token));
+      if (isDescribedByNobody(overload) || isDescribedInGeneral(overload) || speaksForFunctionsOfBinding)
+        targets.push(targetOfOverload(realm, entry, overload.mode, overload.token));
     }
     if (entry.kind !== "NativeBinding" || reasonTargetIsSkipped(entry.path) !== undefined) continue;
     collectBindingMembers(realm, entry, entry.path, realm.valueOf(entry.token), 0, seen, targets);
@@ -355,5 +454,7 @@ export function collectTargets(realm: Realm, filter: RegExp): (Target | Unreacha
       argumentCount: Math.max(callee.length, 1),
     });
   }
-  return targets.sort((left, right) => Number(leavesProcessChanged.test(left.path)) - Number(leavesProcessChanged.test(right.path)));
+  return targets.sort(
+    (left, right) => Number(leavesProcessChanged.test(left.path)) - Number(leavesProcessChanged.test(right.path)),
+  );
 }

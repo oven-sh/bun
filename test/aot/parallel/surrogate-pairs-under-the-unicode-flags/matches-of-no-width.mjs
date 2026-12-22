@@ -1,13 +1,24 @@
 const hex = text => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16)).join(".");
-const show = value => typeof value === "string" ? hex(value) : JSON.stringify(value, (key, part) => typeof part === "string" ? hex(part) : part);
+const show = value =>
+  typeof value === "string"
+    ? hex(value)
+    : JSON.stringify(value, (key, part) => (typeof part === "string" ? hex(part) : part));
 const made = (...points) => String.fromCodePoint(...points.map(point => point + Number(process.argv.length > 9)));
 const say = (name, value) => console.log("SAID", name, show(value));
-const xfz = made(0x58, 0x1f600, 0x5a), ff = made(0x1f600, 0x1f601), xf = made(0x58, 0x1f600);
+const xfz = made(0x58, 0x1f600, 0x5a),
+  ff = made(0x1f600, 0x1f601),
+  xf = made(0x58, 0x1f600);
 say("k1 replace", xfz.replace(/a?\B|q/gu, "|"));
 say("k2 match", xfz.match(/a?\B|q/gu));
-say("k3 replaceAll fn", xfz.replaceAll(/a?\B|q/gu, () => "|"));
+say(
+  "k3 replaceAll fn",
+  xfz.replaceAll(/a?\B|q/gu, () => "|"),
+);
 say("k4 split", xfz.split(/a?\B|q/u));
-say("k5 matchAll", [...xfz.matchAll(/a?\B|q/gu)].map(m => m.index));
+say(
+  "k5 matchAll",
+  [...xfz.matchAll(/a?\B|q/gu)].map(m => m.index),
+);
 say("k6 exec", /a?\B|q/u.exec(xfz)?.index ?? null);
 say("k7 test", /a?\B|q/u.test(xfz));
 say("k8 search", xfz.search(/a?\B|q/u));

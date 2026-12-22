@@ -10,9 +10,13 @@ function walk(list: unknown[]) {
   return text + JSON.stringify(list) + JSON.stringify(other);
 }
 function drop(list: unknown[]) {
-  for (const i in list) { if (i !== "0") delete list[i as any]; }
+  for (const i in list) {
+    if (i !== "0") delete list[i as any];
+  }
   return JSON.stringify(list) + (1 in list) + list.length;
 }
-function deed() { return walk([10, 20, 30]) + " | " + drop([1, 2, 3]); }
+function deed() {
+  return walk([10, 20, 30]) + " | " + drop([1, 2, 3]);
+}
 console.log(deed());
 for (let round = 0; round < 3; round++) console.log(deed());

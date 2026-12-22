@@ -1,1 +1,2 @@
-export const spare = 1, inner = "real";
+export const spare = 1,
+  inner = "real";

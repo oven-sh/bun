@@ -21,4 +21,6 @@ function total(text: string, others: () => unknown[]): string {
 const plain = '[{"crate":"a","weight":1,"price":2},{"crate":"b","weight":3,"price":4}]';
 const none = new Function("return []") as () => unknown[];
 console.log(total(plain, none));
-console.log(total(plain, new Function('return [{ crate: "g", get weight() { return 2; }, price: 5 }];') as () => unknown[]));
+console.log(
+  total(plain, new Function('return [{ crate: "g", get weight() { return 2; }, price: 5 }];') as () => unknown[]),
+);

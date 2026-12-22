@@ -1,6 +1,7 @@
 function row(text: string, above: number[], first: number): number[] {
   const current: number[] = [first];
-  for (let j = 1; j <= text.length; j++) current.push(Math.min(above[j] + 1, current[j - 1] + (text[j - 1] === "x" ? 0 : 1)));
+  for (let j = 1; j <= text.length; j++)
+    current.push(Math.min(above[j] + 1, current[j - 1] + (text[j - 1] === "x" ? 0 : 1)));
   return current;
 }
 function lengths(text: string, above: number[], first: number): [number[], number] {
@@ -48,14 +49,24 @@ function distance(a: string, b: string): number {
   return previous[b.length];
 }
 const texts: string[] = JSON.parse('["", "x", "axbxc", "kitten", "sitting on the bench in the garden", "é中x😀"]');
-const lists: any[][] = JSON.parse('[[], [1, 2, 3, 4, 5, 6, 7, 8], [0.5, 1.5, -2.5], [null, "3", true, 4], [9007199254740993, 2147483648, -2147483649, 1e300]]');
+const lists: any[][] = JSON.parse(
+  '[[], [1, 2, 3, 4, 5, 6, 7, 8], [0.5, 1.5, -2.5], [null, "3", true, 4], [9007199254740993, 2147483648, -2147483649, 1e300]]',
+);
 const holes: number[] = [1, , 3] as number[];
-lists.push(holes, [NaN, -0, Infinity, -Infinity], Array.from({ length: 60 }, (_, i) => i));
+lists.push(
+  holes,
+  [NaN, -0, Infinity, -Infinity],
+  Array.from({ length: 60 }, (_, i) => i),
+);
 for (const text of texts) {
   for (const list of lists) {
     const said: string[] = [];
     for (const first of [0, -0, 1, 2.5, NaN, JSON.parse('"7"'), undefined as any]) {
-      for (const f of [row, lengths, named, twice, aliased] as ((text: string, above: number[], first: number) => unknown)[]) {
+      for (const f of [row, lengths, named, twice, aliased] as ((
+        text: string,
+        above: number[],
+        first: number,
+      ) => unknown)[]) {
         try {
           said.push(JSON.stringify(f(text, list, first)));
         } catch (error) {

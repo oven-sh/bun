@@ -19,10 +19,18 @@ function count(parcels: Parcel[], turns: number) {
   return `${keys} ${values}`;
 }
 
-const asMade: Parcel[] = [{ weight: 1, fragile: 2 }, { weight: 3, insured: 4 }, { weight: 5 }, { weight: 6, fragile: 7, insured: 8 }];
+const asMade: Parcel[] = [
+  { weight: 1, fragile: 2 },
+  { weight: 3, insured: 4 },
+  { weight: 5 },
+  { weight: 6, fragile: 7, insured: 8 },
+];
 console.log("as made", count(asMade, 9));
 
-const otherOrder: Parcel[] = [{ insured: 1, weight: 2 }, { fragile: 3, insured: 4, weight: 5 }];
+const otherOrder: Parcel[] = [
+  { insured: 1, weight: 2 },
+  { fragile: 3, insured: 4, weight: 5 },
+];
 console.log("another order", count(otherOrder, 9));
 
 const grown: Parcel = { weight: 1 };
@@ -56,7 +64,13 @@ Object.defineProperty(hidden, "fragile", { enumerable: false });
 console.log("a field hidden", count([hidden], 3));
 
 const computed: Parcel = { weight: 1, fragile: 2 };
-Object.defineProperty(computed, "fragile", { get() { return 9; }, enumerable: true, configurable: true });
+Object.defineProperty(computed, "fragile", {
+  get() {
+    return 9;
+  },
+  enumerable: true,
+  configurable: true,
+});
 console.log("a getter in place of a field", count([computed], 3));
 
 const holdsUndefined: Parcel = { weight: 1, fragile: undefined };
@@ -68,7 +82,17 @@ console.log("frozen", count([frozen], 3));
 const below: Parcel = Object.create({ weight: 1, fragile: 2 });
 console.log("fields of the object above", count([below], 3));
 
-const watched: Parcel = new Proxy({ weight: 1, fragile: 2 }, { ownKeys() { return ["weight"]; }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true }; } });
+const watched: Parcel = new Proxy(
+  { weight: 1, fragile: 2 },
+  {
+    ownKeys() {
+      return ["weight"];
+    },
+    getOwnPropertyDescriptor() {
+      return { value: 1, enumerable: true, configurable: true };
+    },
+  },
+);
 console.log("a proxy", count([watched], 3));
 
 console.log("a list", count([[7, 8, 9] as unknown as Parcel], 3));
@@ -110,7 +134,8 @@ function asCondition(parcel: Parcel) {
 }
 function lists(turns: number) {
   let said = "";
-  for (let at = 0; at < turns; at++) said += `${grownList(asMade[at & 3])}${handedOn(asMade[at & 3]).join("")}${asCondition(asMade[at & 3])} `;
+  for (let at = 0; at < turns; at++)
+    said += `${grownList(asMade[at & 3])}${handedOn(asMade[at & 3]).join("")}${asCondition(asMade[at & 3])} `;
   return said;
 }
 console.log("lists that something else reads", lists(4));

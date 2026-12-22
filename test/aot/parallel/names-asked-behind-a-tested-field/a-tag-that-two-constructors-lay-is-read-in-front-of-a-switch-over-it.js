@@ -2,22 +2,39 @@
 // So a Branch is expected at the read of `tag`. Everything else that has, lacks, computes or changes a `tag` has to come through the same read with the answer of plain Bun:
 // a Trunk (the other constructor), literals, getters, a Proxy, objects below a Branch, a Branch whose tag became a getter, was deleted, was frozen, got another prototype, primitives, null.
 // The calls come out of text that the build has not seen, so nothing is known of the parameter but its uses; the objects are made in text that it has seen, so both constructors have a layout.
-function Branch(tag, child) { this.tag = tag; this.state = 4; this.child = child; this.sibling = null; }
-function Trunk(tag) { this.tag = tag; this.pending = 6; }
-function branch(tag, child) { return new Branch(tag, child); }
-function trunk(tag) { return new Trunk(tag); }
-function visit(node) {
-    switch (node.tag) {
-    case 1:
-        return node.state + 1;
-    case 2:
-        return node.child === null ? 2 : 10 * visit(node.child);
-    case 3:
-        return node.sibling === null ? 3 : 30;
-    }
-    return 0;
+function Branch(tag, child) {
+  this.tag = tag;
+  this.state = 4;
+  this.child = child;
+  this.sibling = null;
 }
-console.log(new Function("branch", "trunk", "visit", `
+function Trunk(tag) {
+  this.tag = tag;
+  this.pending = 6;
+}
+function branch(tag, child) {
+  return new Branch(tag, child);
+}
+function trunk(tag) {
+  return new Trunk(tag);
+}
+function visit(node) {
+  switch (node.tag) {
+    case 1:
+      return node.state + 1;
+    case 2:
+      return node.child === null ? 2 : 10 * visit(node.child);
+    case 3:
+      return node.sibling === null ? 3 : 30;
+  }
+  return 0;
+}
+console.log(
+  new Function(
+    "branch",
+    "trunk",
+    "visit",
+    `
     const said = [];
     const say = (label, make) => { let answer; try { answer = String(visit(make())); } catch (error) { answer = error.constructor.name; } said.push(label + " " + answer); };
     for (let round = 0; round < 3; round++) {
@@ -49,4 +66,6 @@ console.log(new Function("branch", "trunk", "visit", `
         say("null", () => null);
     }
     return said.join("\\n");
-`)(branch, trunk, visit));
+`,
+  )(branch, trunk, visit),
+);

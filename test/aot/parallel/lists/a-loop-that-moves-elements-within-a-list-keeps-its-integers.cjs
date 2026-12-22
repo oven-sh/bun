@@ -12,7 +12,15 @@ function list(n) {
   for (let i = 0; i < n; i++) a.push((i * 37) & 63);
   return a;
 }
-const holders = [list(16), new Int32Array(list(16)), list(3), new Int32Array(list(5)), [1, , 3, 4], [0.5, 1.5, 2.5], Object.freeze([1, 2, 3])];
+const holders = [
+  list(16),
+  new Int32Array(list(16)),
+  list(3),
+  new Int32Array(list(5)),
+  [1, , 3, 4],
+  [0.5, 1.5, 2.5],
+  Object.freeze([1, 2, 3]),
+];
 for (let t = 0; t < 50; t++) {
   for (const h of holders) {
     try {

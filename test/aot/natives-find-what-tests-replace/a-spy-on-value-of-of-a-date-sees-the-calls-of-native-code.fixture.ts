@@ -1,5 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
-function written(ms: number) { const date = new Date(ms); return date.toJSON(); }
+function written(ms: number) {
+  const date = new Date(ms);
+  return date.toJSON();
+}
 test("a spy sees the calls that native code makes", () => {
   const spy = spyOn(Date.prototype, "valueOf");
   let last: unknown;

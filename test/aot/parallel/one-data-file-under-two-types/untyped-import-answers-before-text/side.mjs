@@ -1,1 +1,2 @@
-import words from "./note.txt"; export const length = words.length;
+import words from "./note.txt";
+export const length = words.length;

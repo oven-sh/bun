@@ -1,8 +1,18 @@
 // `[...kept]`, `f(...kept)` of an `arguments` object that has left its function. Where it is as made, the run time appends its elements out of its own storage. Whatever a program has done to it is heard.
-const say = (label: string, value: unknown) => console.log(label, JSON.stringify(value, (_, each) => (each === undefined ? "undefined" : Object.is(each, -0) ? "-0" : each)));
-function keepAll(..._: unknown[]): any { return arguments; }
+const say = (label: string, value: unknown) =>
+  console.log(
+    label,
+    JSON.stringify(value, (_, each) => (each === undefined ? "undefined" : Object.is(each, -0) ? "-0" : each)),
+  );
+function keepAll(..._: unknown[]): any {
+  return arguments;
+}
 // The list grows in a loop, so nobody knows how long it is: the call is a call, and what it answers is an object of the engine, not one that the compiler follows.
-function keep(...values: unknown[]): any { const grown: unknown[] = []; for (const value of values) grown.push(value); return keepAll(...grown); }
+function keep(...values: unknown[]): any {
+  const grown: unknown[] = [];
+  for (const value of values) grown.push(value);
+  return keepAll(...grown);
+}
 const count = (...values: unknown[]) => values.length + ":" + values.join();
 const spread = (kept: any): unknown[] => [...kept];
 const between = (kept: any): unknown[] => [0, ...kept, 9, ...kept];
@@ -35,7 +45,11 @@ delete textsWithHole[1];
 say("one of three texts is deleted", [spread(textsWithHole), holes(spread(textsWithHole)), count(...textsWithHole)]);
 const objectsWithHole = keep({ a: 1 }, { b: 2 });
 delete objectsWithHole[0];
-say("one of two objects is deleted", [spread(objectsWithHole), holes(spread(objectsWithHole)), 0 in spread(objectsWithHole)]);
+say("one of two objects is deleted", [
+  spread(objectsWithHole),
+  holes(spread(objectsWithHole)),
+  0 in spread(objectsWithHole),
+]);
 const shorter = keep(1, 2, 3);
 shorter.length = 2;
 say("a shorter length", spread(shorter));
@@ -56,21 +70,37 @@ stored[0] = "changed";
 stored[5] = "far";
 say("stores by index", [spread(stored), stored.length]);
 const ownMethod = keep(1, 2);
-ownMethod[Symbol.iterator] = function* () { yield 40; };
+ownMethod[Symbol.iterator] = function* () {
+  yield 40;
+};
 say("a method of its own", [spread(ownMethod), count(...ownMethod)]);
 const noMethod = keep(1, 2);
 noMethod[Symbol.iterator] = undefined;
-try { spread(noMethod); } catch (error) { say("no method", (error as Error).name); }
+try {
+  spread(noMethod);
+} catch (error) {
+  say("no method", (error as Error).name);
+}
 const named = keep(1, 2);
 named.label = "named";
 say("another name of its own", spread(named));
 const getter = keep(1, 2, 3);
-Object.defineProperty(getter, 1, { get() { return "got"; }, configurable: true, enumerable: true });
+Object.defineProperty(getter, 1, {
+  get() {
+    return "got";
+  },
+  configurable: true,
+  enumerable: true,
+});
 say("a getter under an index", spread(getter));
 const frozen = Object.freeze(keep(1, 2));
 say("frozen", spread(frozen));
 const turned = keep(1, 2);
-Object.setPrototypeOf(turned, { [Symbol.iterator]: function* () { yield 50; } });
+Object.setPrototypeOf(turned, {
+  [Symbol.iterator]: function* () {
+    yield 50;
+  },
+});
 say("another prototype", spread(turned));
 const doubles = keep(1.5, 2.5);
 say("fractions alone", spread(doubles));

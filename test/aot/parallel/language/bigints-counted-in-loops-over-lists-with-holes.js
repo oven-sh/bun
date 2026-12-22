@@ -1,6 +1,7 @@
 // A loop that sums the elements of a list and counts in a BigInt counts each turn once, also where an element is missing.
 function count(list) {
-  let sum = 0, turns = 0n;
+  let sum = 0,
+    turns = 0n;
   for (let i = 0; i < list.length; i++) {
     sum += list[i];
     turns++;
@@ -8,7 +9,8 @@ function count(list) {
   return sum + " " + (turns + 0n);
 }
 function countDown(list) {
-  let sum = 0, turns = 1n << 70n;
+  let sum = 0,
+    turns = 1n << 70n;
   for (let i = 0; i < list.length; i++) {
     sum += list[i];
     turns--;
@@ -16,7 +18,9 @@ function countDown(list) {
   return sum + " " + (turns + 0n);
 }
 function countTwice(list) {
-  let sum = 0, turns = 0n, pairs = 5n;
+  let sum = 0,
+    turns = 0n,
+    pairs = 5n;
   for (let i = 0; i < list.length; i++) {
     sum += list[i];
     turns++;

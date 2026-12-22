@@ -4,5 +4,13 @@ function ordered(moorings) {
   return Object.keys(moorings).sort((a, b) => a.localeCompare(b));
 }
 const said = [];
-for (let day = 0; day < 40; day++) said.push(ordered(harbor).join() + (day & 1 ? "" : Object.keys(harbor).map(name => "dock".localeCompare(name)).join()));
+for (let day = 0; day < 40; day++)
+  said.push(
+    ordered(harbor).join() +
+      (day & 1
+        ? ""
+        : Object.keys(harbor)
+            .map(name => "dock".localeCompare(name))
+            .join()),
+  );
 console.log(new Set(said).size, said[0], said[1]);

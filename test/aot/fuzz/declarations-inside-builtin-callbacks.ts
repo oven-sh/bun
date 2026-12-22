@@ -39,26 +39,87 @@ export const declares = [
   `const self = () => self;\n  made.push(() => self() === self && item);`,
 ];
 
-type Walk = { method: string; receiver: string; owner: string; parameters: string; item?: string; answers: string; more?: string };
+type Walk = {
+  method: string;
+  receiver: string;
+  owner: string;
+  parameters: string;
+  item?: string;
+  answers: string;
+  more?: string;
+};
 const list = "[1, 2, 3]";
 const like = "{ length: 3, 0: 1, 1: 2, 2: 3 }";
 const overLists = (receiver: string): Walk[] => [
-  ...["forEach", "forEach", "map", "filter", "flatMap"].map(method => ({ method, receiver, owner: "Array.prototype", parameters: "item", answers: "item" })),
-  ...["some", "find", "findIndex", "findLast"].map(method => ({ method, receiver, owner: "Array.prototype", parameters: "item", answers: "false" })),
+  ...["forEach", "forEach", "map", "filter", "flatMap"].map(method => ({
+    method,
+    receiver,
+    owner: "Array.prototype",
+    parameters: "item",
+    answers: "item",
+  })),
+  ...["some", "find", "findIndex", "findLast"].map(method => ({
+    method,
+    receiver,
+    owner: "Array.prototype",
+    parameters: "item",
+    answers: "false",
+  })),
   { method: "every", receiver, owner: "Array.prototype", parameters: "item", answers: "true" },
   { method: "reduce", receiver, owner: "Array.prototype", parameters: "sum, item", answers: "sum + item", more: ", 0" },
-  { method: "reduceRight", receiver, owner: "Array.prototype", parameters: "sum, item", answers: "sum + item", more: ", 0" },
+  {
+    method: "reduceRight",
+    receiver,
+    owner: "Array.prototype",
+    parameters: "sum, item",
+    answers: "sum + item",
+    more: ", 0",
+  },
 ];
 const walks: Walk[] = [
   ...overLists(list),
   ...overLists(list),
   ...overLists(like),
-  { method: "forEach", receiver: "new Map([[1, 4], [2, 5], [3, 6]])", owner: "Map.prototype", parameters: "item", answers: "item" },
+  {
+    method: "forEach",
+    receiver: "new Map([[1, 4], [2, 5], [3, 6]])",
+    owner: "Map.prototype",
+    parameters: "item",
+    answers: "item",
+  },
   { method: "forEach", receiver: "new Set([7, 8, 9])", owner: "Set.prototype", parameters: "item", answers: "item" },
-  { method: "forEach", receiver: "new Uint8Array([1, 2, 3])", owner: "Uint8Array.prototype", parameters: "item", answers: "item" },
-  { method: "map", receiver: "new Float64Array([1.5, 2.5])", owner: "Float64Array.prototype", parameters: "item", answers: "item" },
-  { method: "replace", receiver: `"a1b2c3"`, owner: "String.prototype", parameters: "found", item: "Number(found)", answers: `"x"`, more: "FIRST/\\d/g, " },
-  { method: "replaceAll", receiver: `"4-5-6"`, owner: "String.prototype", parameters: "found", item: "Number(found)", answers: `"y"`, more: "FIRST/\\d/g, " },
+  {
+    method: "forEach",
+    receiver: "new Uint8Array([1, 2, 3])",
+    owner: "Uint8Array.prototype",
+    parameters: "item",
+    answers: "item",
+  },
+  {
+    method: "map",
+    receiver: "new Float64Array([1.5, 2.5])",
+    owner: "Float64Array.prototype",
+    parameters: "item",
+    answers: "item",
+  },
+  {
+    method: "replace",
+    receiver: `"a1b2c3"`,
+    owner: "String.prototype",
+    parameters: "found",
+    item: "Number(found)",
+    answers: `"x"`,
+    more: "FIRST/\\d/g, ",
+  },
+  {
+    method: "replaceAll",
+    receiver: `"4-5-6"`,
+    owner: "String.prototype",
+    parameters: "found",
+    item: "Number(found)",
+    answers: `"y"`,
+    more: "FIRST/\\d/g, ",
+  },
 ];
 
 function scene(random: Random, index: number): string {
@@ -68,7 +129,16 @@ function scene(random: Random, index: number): string {
   const expression = `function (${walk.parameters}) {\n${body}\n}`;
   const name = `callback${index}`;
   const isDeclared = kind !== "function" && kind !== "arrow";
-  const callback = kind === "function" ? expression : kind === "arrow" ? `(${walk.parameters}) => {\n${body}\n}` : kind === "bound" ? `${name}.bind(null)` : kind === "wrapped" ? `(...all) => ${name}(...all)` : name;
+  const callback =
+    kind === "function"
+      ? expression
+      : kind === "arrow"
+        ? `(${walk.parameters}) => {\n${body}\n}`
+        : kind === "bound"
+          ? `${name}.bind(null)`
+          : kind === "wrapped"
+            ? `(...all) => ${name}(...all)`
+            : name;
   const first = walk.more?.startsWith("FIRST") ? walk.more.slice(5) : "";
   const last = walk.more && !first ? walk.more : "";
   const given = `${first}${callback}${last}`;
@@ -90,19 +160,48 @@ function scene(random: Random, index: number): string {
     `Function.prototype.apply.call(${method}, ${self}, [${given}])`,
     `invoke(${method}, ${self}, ${given})`,
     `invoke.call(null, ${method}, ${self}, ${given})`,
-    ...(walk.receiver === like ? [] : [`${self}.${walk.method}(${given})`, `${self}[${JSON.stringify(walk.method)}](${given})`, `${self}.${walk.method}(...[${given}])`, `${self}.${walk.method}.call(${self}, ${given})`]),
-    ...(walk.receiver === like || walk.more ? [] : [`handOn(${self}, ${JSON.stringify(walk.method)}, ${given})`, `handOn.call(null, ${self}, ${JSON.stringify(walk.method)}, ${given})`, `handOn.apply(null, [${self}, ${JSON.stringify(walk.method)}, ${given}])`, `Reflect.apply(handOn, null, [${self}, ${JSON.stringify(walk.method)}, ${given}])`]),
-    ...(isAList && !walk.more && walk.method === "map" ? [`Array.from(${self}, ${given})`, `Array.from.call(Array, ${self}, ${given})`, `Reflect.apply(Array.from, Array, [${self}, ${given}])`] : []),
+    ...(walk.receiver === like
+      ? []
+      : [
+          `${self}.${walk.method}(${given})`,
+          `${self}[${JSON.stringify(walk.method)}](${given})`,
+          `${self}.${walk.method}(...[${given}])`,
+          `${self}.${walk.method}.call(${self}, ${given})`,
+        ]),
+    ...(walk.receiver === like || walk.more
+      ? []
+      : [
+          `handOn(${self}, ${JSON.stringify(walk.method)}, ${given})`,
+          `handOn.call(null, ${self}, ${JSON.stringify(walk.method)}, ${given})`,
+          `handOn.apply(null, [${self}, ${JSON.stringify(walk.method)}, ${given}])`,
+          `Reflect.apply(handOn, null, [${self}, ${JSON.stringify(walk.method)}, ${given}])`,
+        ]),
+    ...(isAList && !walk.more && walk.method === "map"
+      ? [
+          `Array.from(${self}, ${given})`,
+          `Array.from.call(Array, ${self}, ${given})`,
+          `Reflect.apply(Array.from, Array, [${self}, ${given}])`,
+        ]
+      : []),
   ];
   const road = random.pick(roads);
   const where = random.weighted([[3, "top"], [2, "function"], [1, "loop"]] as const); // prettier-ignore
-  const byHand = kind === "also by hand" ? `${name}(${walk.parameters === "sum, item" ? "0, 40" : walk.item ? `"40"` : "40"});\n` : "";
+  const byHand =
+    kind === "also by hand"
+      ? `${name}(${walk.parameters === "sum, item" ? "0, 40" : walk.item ? `"40"` : "40"});\n`
+      : "";
   const act = `${random.chance(0.5) ? byHand : ""}const subject${index} = ${walk.receiver};\n${road};\n${byHand && random.chance(0.5) ? byHand : ""}tell(${JSON.stringify(`${index} ${walk.method}`)});`;
   return `${isDeclared ? `function ${name}(${walk.parameters}) {\n${body}\n}\n` : ""}${
-    where === "top" ? `{\n${act}\n}` : where === "function" ? `function act${index}() {\n${act}\n}\nact${index}();${random.chance(0.5) ? `\nact${index}();` : ""}` : `for (let turn = 0; turn < 60; turn++) {\n  quiet = turn > 0 && turn < 59;\n${act}\n}`
+    where === "top"
+      ? `{\n${act}\n}`
+      : where === "function"
+        ? `function act${index}() {\n${act}\n}\nact${index}();${random.chance(0.5) ? `\nact${index}();` : ""}`
+        : `for (let turn = 0; turn < 60; turn++) {\n  quiet = turn > 0 && turn < 59;\n${act}\n}`
   }`;
 }
 
 export function generate(random: Random): string {
-  return [prelude, ...Array.from({ length: random.between(2, 6) }, (_, index) => scene(random, index))].join("\n") + "\n";
+  return (
+    [prelude, ...Array.from({ length: random.between(2, 6) }, (_, index) => scene(random, index))].join("\n") + "\n"
+  );
 }

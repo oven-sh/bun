@@ -1,1 +1,2 @@
-import { m } from "./mid.js"; export const seen = m;
+import { m } from "./mid.js";
+export const seen = m;

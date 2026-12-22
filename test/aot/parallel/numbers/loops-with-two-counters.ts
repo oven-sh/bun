@@ -45,6 +45,11 @@ function captured(x: number): string {
   return calls.map(call => call()).join();
 }
 for (let turn = 0; turn < 3; turn++) {
-  for (const x of [1, 0, -2, 0.5, 4, 5, 7]) lines.push([meet(x), cross(x), apart(x), never(x), long(x & 15), unsteady(Math.max(x, 0)), sameWay(x), captured(x)].join(" "));
+  for (const x of [1, 0, -2, 0.5, 4, 5, 7])
+    lines.push(
+      [meet(x), cross(x), apart(x), never(x), long(x & 15), unsteady(Math.max(x, 0)), sameWay(x), captured(x)].join(
+        " ",
+      ),
+    );
 }
 console.log(lines.join("\n"));

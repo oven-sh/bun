@@ -177,18 +177,16 @@ export function constructStdCollision(opts: {
     const state0 = (product & MASK) ^ (product >> 64n);
     const low = Number(state0 & 0xffffffffn);
     const high = Number(state0 >> 32n);
-    if (
-      !(
-        inSet[low & 0xff] &&
-        inSet[(low >>> 8) & 0xff] &&
-        inSet[(low >>> 16) & 0xff] &&
-        inSet[low >>> 24] &&
-        inSet[high & 0xff] &&
-        inSet[(high >>> 8) & 0xff] &&
-        inSet[(high >>> 16) & 0xff] &&
-        inSet[high >>> 24]
-      )
-    ) {
+    if (!(
+      inSet[low & 0xff] &&
+      inSet[(low >>> 8) & 0xff] &&
+      inSet[(low >>> 16) & 0xff] &&
+      inSet[low >>> 24] &&
+      inSet[high & 0xff] &&
+      inSet[(high >>> 8) & 0xff] &&
+      inSet[(high >>> 16) & 0xff] &&
+      inSet[high >>> 24]
+    )) {
       continue;
     }
     const killBytes = u64le(state0);

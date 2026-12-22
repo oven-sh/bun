@@ -4,7 +4,7 @@ const run = globalThis.files;
 vi.doMock("./lib.mjs", () => ({ word: "test", default: { word: "test" } }));
 test("t", async () => {
   const said = [require("./lib.mjs").word];
-  
+
   said.push(require("./lib.mjs").word);
   vi.doUnmock("./lib.mjs");
   said.push(require("./lib.mjs").word);

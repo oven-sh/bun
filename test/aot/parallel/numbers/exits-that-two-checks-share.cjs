@@ -10,7 +10,9 @@ function pour(jars, shelf, from, to, spilled, left) {
   return [from, to, spilled, left, shelf.join()].join(" ");
 }
 function pick(a, b, n) {
-  let best = -1, at = -1, s = 0;
+  let best = -1,
+    at = -1,
+    s = 0;
   for (let i = 0; i < n; i++) {
     const l = a[i] + b[i];
     if (l > best) {
@@ -36,7 +38,14 @@ const make = {
 for (let k = 0; k < 11; k++) {
   for (const x in make) {
     for (const w in make) {
-      console.log(k, x, w, pour(make[x](k), make[w](10 - k), 0, 0, 5, 11), pour(make[x](k), make[w](k), 1, 2, 0, 9), pick(make[x](k), make[w](k), 11));
+      console.log(
+        k,
+        x,
+        w,
+        pour(make[x](k), make[w](10 - k), 0, 0, 5, 11),
+        pour(make[x](k), make[w](k), 1, 2, 0, 9),
+        pick(make[x](k), make[w](k), 11),
+      );
     }
   }
 }

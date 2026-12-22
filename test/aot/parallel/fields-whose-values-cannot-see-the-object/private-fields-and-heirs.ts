@@ -32,8 +32,18 @@ class Heir extends Counter {
   }
 }
 for (let i = 1; i < 4; i++) {
-  const counter = new Counter(i), heir = new Heir(i + 0.5, "e" + i);
-  console.log(counter.add("a"), counter.add("a"), heir.add("a"), heir.add("b"), heir.own(), counter.label, heir.label, heir.extra);
+  const counter = new Counter(i),
+    heir = new Heir(i + 0.5, "e" + i);
+  console.log(
+    counter.add("a"),
+    counter.add("a"),
+    heir.add("a"),
+    heir.add("b"),
+    heir.own(),
+    counter.label,
+    heir.label,
+    heir.extra,
+  );
   console.log(Counter.is(counter), Counter.is(heir), Counter.is({}), JSON.stringify(heir), Object.keys(heir).join());
 }
 class Returning {
@@ -48,7 +58,12 @@ console.log(JSON.stringify([1, 2, 3].map(it => new Returning(it))));
 function Target() {}
 Target.prototype = { tag: "target" };
 const reflected: any = Reflect.construct(Counter as any, [5], Target as any);
-console.log(reflected.tag, Counter.is(reflected), reflected.label, Object.getPrototypeOf(reflected) === Target.prototype);
+console.log(
+  reflected.tag,
+  Counter.is(reflected),
+  reflected.label,
+  Object.getPrototypeOf(reflected) === Target.prototype,
+);
 class Accessors {
   accessor a = new Set([1]);
   b: number;
@@ -68,7 +83,14 @@ class Keys {
   constructor(public value: string) {}
 }
 const keys: any = new Keys("v");
-console.log(Object.keys(keys).join(), keys.p, Object.getOwnPropertyDescriptor(keys, "__proto__")?.value.p, keys["quoted name"], keys[7], Object.getPrototypeOf(keys) === Keys.prototype);
+console.log(
+  Object.keys(keys).join(),
+  keys.p,
+  Object.getOwnPropertyDescriptor(keys, "__proto__")?.value.p,
+  keys["quoted name"],
+  keys[7],
+  Object.getPrototypeOf(keys) === Keys.prototype,
+);
 class Trapped {
   trapped = [5][0];
   other: number;
@@ -76,8 +98,18 @@ class Trapped {
     this.other = other;
   }
 }
-Object.defineProperty(Trapped.prototype, "trapped", { set() { console.log("no setter runs"); }, configurable: true });
-Object.defineProperty(Trapped.prototype, "other", { get() { return "no getter runs"; }, configurable: true });
+Object.defineProperty(Trapped.prototype, "trapped", {
+  set() {
+    console.log("no setter runs");
+  },
+  configurable: true,
+});
+Object.defineProperty(Trapped.prototype, "other", {
+  get() {
+    return "no getter runs";
+  },
+  configurable: true,
+});
 console.log(JSON.stringify(new Trapped(6)));
 class Frozen {
   x = Object.freeze([1]);

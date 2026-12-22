@@ -12,7 +12,13 @@ export function reflect(bun: string): Reflected[] {
   const env = { ...process.env, NO_COLOR: "1", BUN_ENABLE_CRASH_REPORTING: "0", DO_NOT_TRACK: "1" };
   try {
     const executable = join(folder, process.platform === "win32" ? "reflection.exe" : "reflection");
-    const built = Bun.spawnSync({ cmd: [bun, "build", "--compile", "--aot", join(import.meta.dir, "reflection.cjs"), "--outfile", executable], cwd: folder, env, stdout: "pipe", stderr: "pipe" });
+    const built = Bun.spawnSync({
+      cmd: [bun, "build", "--compile", "--aot", join(import.meta.dir, "reflection.cjs"), "--outfile", executable],
+      cwd: folder,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     if (built.exitCode !== 0) throw new Error(`reflection.cjs does not compile: ${built.stderr}`);
     const ran = Bun.spawnSync({ cmd: [executable], cwd: folder, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     if (ran.exitCode !== 0) throw new Error(`reflection.cjs exits with ${ran.exitCode}: ${ran.stderr}`);
@@ -102,7 +108,8 @@ function firstDefined<T>(draw: () => T | undefined): T {
   }
 }
 
-const keyOf = (name: string, context: Context, isComputed: boolean) => firstDefined(() => context.random.pick(isComputed ? computedKeys : constantKeys)(name, context));
+const keyOf = (name: string, context: Context, isComputed: boolean) =>
+  firstDefined(() => context.random.pick(isComputed ? computedKeys : constantKeys)(name, context));
 
 type Road = (parent: string, name: string, context: Context) => string | undefined;
 
@@ -123,13 +130,20 @@ const computedRoads: Road[] = [
   (parent, name, context) => `${parent}?.[${keyOf(name, context, true)}]`,
   (parent, name, context) => `Reflect.get(${parent}, ${keyOf(name, context, true)})`,
   (parent, name, context) => `(({ [${keyOf(name, context, true)}]: value }) => value)(${parent})`,
-  (parent, name, context) => `((parent, key) => { const found = Object.getOwnPropertyDescriptor(parent, key); return ${fromDescriptor}; })(${parent}, ${keyOf(name, context, true)})`,
-  (parent, name, context) => `((parent, key) => { const found = Reflect.getOwnPropertyDescriptor(parent, key); return ${fromDescriptor}; })(${parent}, ${keyOf(name, context, true)})`,
-  (parent, name, context) => `((parent, key) => { const found = Object.getOwnPropertyDescriptors(parent)[key]; return ${fromDescriptor}; })(${parent}, ${keyOf(name, context, true)})`,
-  (parent, name, context) => `((parent, wanted) => { for (const key of Object.getOwnPropertyNames(parent)) if (key === wanted) return parent[key]; })(${parent}, String(${keyOf(name, context, true)}))`,
-  (parent, name, context) => `((parent, wanted) => { for (const key of Reflect.ownKeys(parent)) if (key === wanted) return parent[key]; })(${parent}, String(${keyOf(name, context, true)}))`,
-  (parent, name, context) => `((parent, wanted) => { for (const key in parent) if (key === wanted) return parent[key]; })(${parent}, String(${keyOf(name, context, true)}))`,
-  (parent, name, context) => `((parent, wanted) => { for (const [key, value] of Object.entries(parent)) if (key === wanted) return value; })(${parent}, String(${keyOf(name, context, true)}))`,
+  (parent, name, context) =>
+    `((parent, key) => { const found = Object.getOwnPropertyDescriptor(parent, key); return ${fromDescriptor}; })(${parent}, ${keyOf(name, context, true)})`,
+  (parent, name, context) =>
+    `((parent, key) => { const found = Reflect.getOwnPropertyDescriptor(parent, key); return ${fromDescriptor}; })(${parent}, ${keyOf(name, context, true)})`,
+  (parent, name, context) =>
+    `((parent, key) => { const found = Object.getOwnPropertyDescriptors(parent)[key]; return ${fromDescriptor}; })(${parent}, ${keyOf(name, context, true)})`,
+  (parent, name, context) =>
+    `((parent, wanted) => { for (const key of Object.getOwnPropertyNames(parent)) if (key === wanted) return parent[key]; })(${parent}, String(${keyOf(name, context, true)}))`,
+  (parent, name, context) =>
+    `((parent, wanted) => { for (const key of Reflect.ownKeys(parent)) if (key === wanted) return parent[key]; })(${parent}, String(${keyOf(name, context, true)}))`,
+  (parent, name, context) =>
+    `((parent, wanted) => { for (const key in parent) if (key === wanted) return parent[key]; })(${parent}, String(${keyOf(name, context, true)}))`,
+  (parent, name, context) =>
+    `((parent, wanted) => { for (const [key, value] of Object.entries(parent)) if (key === wanted) return value; })(${parent}, String(${keyOf(name, context, true)}))`,
   (parent, name, context) => `new Proxy(${parent}, {})[${keyOf(name, context, true)}]`,
   (parent, name, context) => `Object.create(${parent})[${keyOf(name, context, true)}]`,
   (parent, name, context) => `({ ...${parent} })[${keyOf(name, context, true)}]`,
@@ -140,21 +154,45 @@ const computedRoads: Road[] = [
   (parent, name, context) => `((parent, key) => parent[key])(${parent}, ${keyOf(name, context, true)})`,
   (parent, name, context) => `(await Promise.resolve(${parent}))[${keyOf(name, context, true)}]`,
   (parent, name, context) => `new Map([[1, ${parent}]]).get(1)[${keyOf(name, context, true)}]`,
-  (parent, name, context) => `(function* (parent) { yield parent; })(${parent}).next().value[${keyOf(name, context, true)}]`,
+  (parent, name, context) =>
+    `(function* (parent) { yield parent; })(${parent}).next().value[${keyOf(name, context, true)}]`,
   (parent, name, context) => `Object(${parent})[${keyOf(name, context, true)}]`,
-  (parent, name, context) => `({ __proto__: ${parent}, read(key) { return super[key]; } }).read(${keyOf(name, context, true)})`,
-  (parent, name, context) => `((parent, wanted) => Object.values(parent)[Object.keys(parent).indexOf(wanted)])(${parent}, String(${keyOf(name, context, true)}))`,
+  (parent, name, context) =>
+    `({ __proto__: ${parent}, read(key) { return super[key]; } }).read(${keyOf(name, context, true)})`,
+  (parent, name, context) =>
+    `((parent, wanted) => Object.values(parent)[Object.keys(parent).indexOf(wanted)])(${parent}, String(${keyOf(name, context, true)}))`,
   (parent, name, context) => `Object.fromEntries(Object.entries(${parent}))[${keyOf(name, context, true)}]`,
-  (parent, name) => (isName(name) ? `((parent) => new Proxy({}, { get(_, key) { return parent[key]; } }))(${parent}).${name}` : undefined),
-  (parent, name) => (isName(name) ? `((parent) => new Proxy({}, { get(_, key) { return Reflect.get(parent, key); } }))(${parent}).${name}` : undefined),
+  (parent, name) =>
+    isName(name)
+      ? `((parent) => new Proxy({}, { get(_, key) { return parent[key]; } }))(${parent}).${name}`
+      : undefined,
+  (parent, name) =>
+    isName(name)
+      ? `((parent) => new Proxy({}, { get(_, key) { return Reflect.get(parent, key); } }))(${parent}).${name}`
+      : undefined,
 ];
 
 const reached = (parent: string, name: string, context: Context, isComputed: boolean) =>
-  firstDefined(() => context.random.pick(isComputed ? computedRoads : context.isPlain ? constantRoads.slice(0, 4) : constantRoads)(parent, name, context));
+  firstDefined(() =>
+    context.random.pick(isComputed ? computedRoads : context.isPlain ? constantRoads.slice(0, 4) : constantRoads)(
+      parent,
+      name,
+      context,
+    ),
+  );
 
 function globalObject(context: Context, isComputed: boolean): string {
-  const plain = context.isPlain ? ["globalThis"] : ["globalThis", "globalThis", "global", "self", "globalThis.globalThis"];
-  const indirect = ["[globalThis][0]", "(() => globalThis)()", `(0, eval)("this")`, `Function("return this")()`, `new Function("return globalThis")()`, `Reflect.get(globalThis, "globalThis")`];
+  const plain = context.isPlain
+    ? ["globalThis"]
+    : ["globalThis", "globalThis", "global", "self", "globalThis.globalThis"];
+  const indirect = [
+    "[globalThis][0]",
+    "(() => globalThis)()",
+    `(0, eval)("this")`,
+    `Function("return this")()`,
+    `new Function("return globalThis")()`,
+    `Reflect.get(globalThis, "globalThis")`,
+  ];
   if (context.isSloppy) indirect.push("(function () { return this; })()");
   return context.random.pick(isComputed ? indirect : plain);
 }
@@ -164,24 +202,61 @@ function moduleObject(name: string, context: Context, isComputed: boolean): stri
   if (!isComputed) {
     const constant = JSON.stringify(name);
     const everywhere = [`(await import(${constant}))`, `process.getBuiltinModule(${constant})`];
-    return random.pick(isModule ? [...everywhere, `import.meta.require(${constant})`] : [...everywhere, `require(${constant})`, `require(${constant})`, `module.require(${constant})`]);
+    return random.pick(
+      isModule
+        ? [...everywhere, `import.meta.require(${constant})`]
+        : [...everywhere, `require(${constant})`, `require(${constant})`, `module.require(${constant})`],
+    );
   }
   const key = `String(${keyOf(name, context, true)})`;
   const everywhere = [`(await import(${key}))`, `process.getBuiltinModule(${key})`];
   return random.pick(
     isModule
-      ? [...everywhere, `import.meta.require(${key})`, `(await import("node:module")).createRequire(import.meta.url)(${key})`]
-      : [...everywhere, `require(${key})`, `module.require(${key})`, `require("node:module").createRequire(__filename)(${key})`, `require("node:module")._load(${key})`, `(0, require)(${key})`],
+      ? [
+          ...everywhere,
+          `import.meta.require(${key})`,
+          `(await import("node:module")).createRequire(import.meta.url)(${key})`,
+        ]
+      : [
+          ...everywhere,
+          `require(${key})`,
+          `module.require(${key})`,
+          `require("node:module").createRequire(__filename)(${key})`,
+          `require("node:module")._load(${key})`,
+          `(0, require)(${key})`,
+        ],
   );
 }
 
-const harmlessArguments = ["", "", "undefined", "0", `""`, `"a"`, "{}", "[]", "null", "1, 2", `"a", "b"`, "function () {}", "new Uint8Array(4)", "{}, {}", `"a", {}`, "true", "-1", "1n", "Symbol.iterator"];
+const harmlessArguments = [
+  "",
+  "",
+  "undefined",
+  "0",
+  `""`,
+  `"a"`,
+  "{}",
+  "[]",
+  "null",
+  "1, 2",
+  `"a", "b"`,
+  "function () {}",
+  "new Uint8Array(4)",
+  "{}, {}",
+  `"a", {}`,
+  "true",
+  "-1",
+  "1n",
+  "Symbol.iterator",
+];
 
 const neverCalled =
   /^(exit|reallyExit|abort|kill|_kill|_debugProcess|_debugEnd|_rawDebug|dlopen|chdir|umask|setuid|seteuid|setgid|setegid|setgroups|initgroups|setPriority|openInEditor|spawn|spawnSync|exec|execSync|execFile|execFileSync|fork|openStdin|prompt|alert|confirm|sleepSync|sleep|wait|waitAsync|pause|waitForDebugger|segfault|crash|panic|raise|\$|chroot|execve|loadEnvFile|setInterval|start|open|close|closeSync|fsyncSync|fdatasyncSync|ftruncateSync|setTimeZone|setRandomSeed|writeHeapSnapshot|generateHeapSnapshot|getHeapSnapshot|takeHeapSnapshot|profile|startSamplingProfiler|startRemoteDebugger|Worker|Terminal|WebView|memoryFootprint)$/;
 const neverCalledIn = /^(node:)?(child_process|cluster|worker_threads)$/;
-const calledWithoutArguments = /^(node:)?(dns|dns\/promises|net|tls|http|https|http2|dgram|undici|ws|child_process|cluster|inspector|inspector\/promises|worker_threads|readline|readline\/promises|wasi)$/;
-const reachesOutside = /^(fetch|WebSocket|EventSource|connect|listen|udpSocket|serve|dns|S3Client|s3|sql|SQL|postgres|redis|RedisClient|WebView|Worker|BroadcastChannel|Terminal|cron)$/;
+const calledWithoutArguments =
+  /^(node:)?(dns|dns\/promises|net|tls|http|https|http2|dgram|undici|ws|child_process|cluster|inspector|inspector\/promises|worker_threads|readline|readline\/promises|wasi)$/;
+const reachesOutside =
+  /^(fetch|WebSocket|EventSource|connect|listen|udpSocket|serve|dns|S3Client|s3|sql|SQL|postgres|redis|RedisClient|WebView|Worker|BroadcastChannel|Terminal|cron)$/;
 
 function probe([root, path, type]: Reflected, context: Context): string {
   const { random, isPlain } = context;
@@ -197,7 +272,8 @@ function probe([root, path, type]: Reflected, context: Context): string {
     rest = path.slice(1);
   } else parent = globalObject(context, computedAt === 0);
   const skipped = path.length - rest.length;
-  for (const [index, name] of rest.slice(0, -1).entries()) parent = reached(parent, name, context, computedAt === index + skipped + 1);
+  for (const [index, name] of rest.slice(0, -1).entries())
+    parent = reached(parent, name, context, computedAt === index + skipped + 1);
   const last = rest[rest.length - 1];
   const isLastComputed = computedAt === path.length;
   const value = (holder: string) => reached(holder, last, context, isLastComputed);
@@ -213,9 +289,14 @@ function probe([root, path, type]: Reflected, context: Context): string {
     () => `Reflect.has(${parent}, ${key()})`,
     () => `Object.getOwnPropertyNames(${parent}).includes(String(${key()}))`,
     () => `Object.keys(${parent}).includes(String(${key()}))`,
-    () => `JSON.stringify(Object.getOwnPropertyDescriptor(${parent}, ${key()}), (_, member) => (typeof member === "function" ? "function" : member))`,
+    () =>
+      `JSON.stringify(Object.getOwnPropertyDescriptor(${parent}, ${key()}), (_, member) => (typeof member === "function" ? "function" : member))`,
   ];
-  if (root === "globalThis" && path.length === 1 && isIdentifier(last) && !isLastComputed) operations.push(() => `typeof ${last}`, () => `told(${last})`);
+  if (root === "globalThis" && path.length === 1 && isIdentifier(last) && !isLastComputed)
+    operations.push(
+      () => `typeof ${last}`,
+      () => `told(${last})`,
+    );
   if (type === "object" || type === "function") {
     operations.push(
       () => `Object.getOwnPropertyNames(${value(parent)}).sort().join()`,
@@ -225,16 +306,23 @@ function probe([root, path, type]: Reflected, context: Context): string {
     );
   }
   if (type === "function" && !neverCalledIn.test(root) && !path.some(name => neverCalled.test(name))) {
-    const given = () => (calledWithoutArguments.test(root) || path.some(name => reachesOutside.test(name)) ? "" : random.pick(harmlessArguments));
+    const given = () =>
+      calledWithoutArguments.test(root) || path.some(name => reachesOutside.test(name))
+        ? ""
+        : random.pick(harmlessArguments);
     const calls = [
       () => `await settled((async (holder) => Reflect.apply(${value("holder")}, holder, [${given()}]))(${parent}))`,
       () => `await settled((0, ${value(parent)})(${given()}))`,
       () => `await settled(((Made) => new Made(${given()}))(${value(parent)}))`,
       () => `await settled(Reflect.construct(${value(parent)}, [${given()}]))`,
-      () => (!isLastComputed && isName(last) ? `await settled(${parent}.${last}(${given()}))` : `await settled(${parent}[${key()}](${given()}))`),
+      () =>
+        !isLastComputed && isName(last)
+          ? `await settled(${parent}.${last}(${given()}))`
+          : `await settled(${parent}[${key()}](${given()}))`,
     ];
     if (path.at(-2) === "prototype") {
-      const onAnInstance = () => `await settled((async (holder) => Reflect.apply(${value("holder")}, holder, [${given()}]))(made(${parent}.constructor)))`;
+      const onAnInstance = () =>
+        `await settled((async (holder) => Reflect.apply(${value("holder")}, holder, [${given()}]))(made(${parent}.constructor)))`;
       calls.push(onAnInstance, onAnInstance, onAnInstance, onAnInstance);
     }
     if (isPlain) return random.pick(calls)();
@@ -271,8 +359,16 @@ async function settled(value) {
 }
 `;
 
-function programOf(name: string, probes: string[], { isModule, isSloppy, args, env }: Context, corpus = "names"): Program {
-  const lines = probes.map((text, index) => `  try { console.log(${index}, ${text}); } catch (error) { console.log(${index}, "throws", toldError(error)); }`);
+function programOf(
+  name: string,
+  probes: string[],
+  { isModule, isSloppy, args, env }: Context,
+  corpus = "names",
+): Program {
+  const lines = probes.map(
+    (text, index) =>
+      `  try { console.log(${index}, ${text}); } catch (error) { console.log(${index}, "throws", toldError(error)); }`,
+  );
   const entry = isModule ? "program.mjs" : "program.cjs";
   const text = `${isModule || isSloppy ? "" : `"use strict";\n`}${helpers}(async () => {\n${lines.join("\n")}\n})().then(() => process.exit(0));\n`;
   const context = { isModule, isSloppy, args, env } as Context;
@@ -283,35 +379,66 @@ function programOf(name: string, probes: string[], { isModule, isSloppy, args, e
     files: () => ({ [entry]: text }),
     args,
     env,
-    smaller: probes.length < 2 ? undefined : () => probes.map((_, left) => programOf(name, probes.toSpliced(left, 1), context, corpus)),
+    smaller:
+      probes.length < 2
+        ? undefined
+        : () => probes.map((_, left) => programOf(name, probes.toSpliced(left, 1), context, corpus)),
   };
 }
 
 export function programsThatReachNames(reflected: Reflected[], seed: string, count: number): Program[] {
-  const declared = new Set(builtinFeatureUses().filter(({ kind }) => kind !== "NativeBinding" && kind !== "InternalModule").map(({ path }) => path));
-  const declaredPrefixLength = (path: string[]) => path.findIndex((_, index) => declared.has(path.slice(0, index + 1).join("."))) + 1;
-  const isDeclared = ([root, path]: Reflected) => (root === "globalThis" ? declaredPrefixLength(path) > 0 : declared.has(root) || declared.has(`node:${root}`));
+  const declared = new Set(
+    builtinFeatureUses()
+      .filter(({ kind }) => kind !== "NativeBinding" && kind !== "InternalModule")
+      .map(({ path }) => path),
+  );
+  const declaredPrefixLength = (path: string[]) =>
+    path.findIndex((_, index) => declared.has(path.slice(0, index + 1).join("."))) + 1;
+  const isDeclared = ([root, path]: Reflected) =>
+    root === "globalThis" ? declaredPrefixLength(path) > 0 : declared.has(root) || declared.has(`node:${root}`);
   const byRoot = [...Map.groupBy(reflected, ([root, path]) => (root === "globalThis" ? path[0] : root)).values()];
-  const byDeclaredBuiltin = [...Map.groupBy(reflected.filter(isDeclared), ([root, path]) => (root === "globalThis" ? path.slice(0, declaredPrefixLength(path)).join(" ") : root)).values()];
+  const byDeclaredBuiltin = [
+    ...Map.groupBy(reflected.filter(isDeclared), ([root, path]) =>
+      root === "globalThis" ? path.slice(0, declaredPrefixLength(path)).join(" ") : root,
+    ).values(),
+  ];
   return Array.from({ length: count }, (_, index) => {
     const random = new Random(`${seed} ${index}`);
     const isModule = random.chance(0.3);
     const context: Context = { random, isModule, isSloppy: !isModule && random.chance(0.5), args: [], env: {} };
-    const probes = Array.from({ length: 1 + random.below(4) }, () => probe(random.pick(random.pick(random.chance(0.6) ? byDeclaredBuiltin : byRoot)), context));
+    const probes = Array.from({ length: 1 + random.below(4) }, () =>
+      probe(random.pick(random.pick(random.chance(0.6) ? byDeclaredBuiltin : byRoot)), context),
+    );
     return programOf(`${seed}-${index}`, probes, context);
   });
 }
 
 export function programsThatNameEverything(reflected: Reflected[]): Program[] {
   const namespaces = ["Bun", "process", "console"];
-  const together = Map.groupBy(reflected, ([root, path]) => (root !== "globalThis" ? root : namespaces.includes(path[0]) ? path.slice(0, 2).join(".") : path[0]));
+  const together = Map.groupBy(reflected, ([root, path]) =>
+    root !== "globalThis" ? root : namespaces.includes(path[0]) ? path.slice(0, 2).join(".") : path[0],
+  );
   const programs: Program[] = [];
   for (const [group, members] of together) {
     for (let first = 0; first < members.length; first += 6) {
       const name = `${group} ${first}`;
       const random = new Random(name);
-      const context: Context = { random, isModule: random.chance(0.3), isSloppy: false, isPlain: true, args: [], env: {} };
-      programs.push(programOf(name, members.slice(first, first + 6).map(one => probe(one, context)), context, "every-name"));
+      const context: Context = {
+        random,
+        isModule: random.chance(0.3),
+        isSloppy: false,
+        isPlain: true,
+        args: [],
+        env: {},
+      };
+      programs.push(
+        programOf(
+          name,
+          members.slice(first, first + 6).map(one => probe(one, context)),
+          context,
+          "every-name",
+        ),
+      );
     }
   }
   return programs;

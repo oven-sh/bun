@@ -1,1 +1,3 @@
-console.log("values"); export const value = 5, used = 6;
+console.log("values");
+export const value = 5,
+  used = 6;

@@ -136,9 +136,7 @@ server.close();
 const unsettled = expected.filter((_, i) => !settled[i]);
 const mismatches = expected.map((e, i) => [e, got[i]] as const).filter(([e, g], i) => settled[i] && e !== g);
 if (unsettled.length > 0 || mismatches.length > 0 || errors.length > 0) {
-  console.error(
-    JSON.stringify({ unsettled: unsettled.length, mismatches, errors, got, total: expected.length }),
-  );
+  console.error(JSON.stringify({ unsettled: unsettled.length, mismatches, errors, got, total: expected.length }));
   process.exit(1);
 }
 console.log(`ok ${expected.length}/${expected.length}`);

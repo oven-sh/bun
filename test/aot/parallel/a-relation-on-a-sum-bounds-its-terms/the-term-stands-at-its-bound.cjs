@@ -5,8 +5,15 @@ function control(a, b, n) {
   const limit = n >>> 0;
   let count = b >>> 0;
   let turns = 0;
-  while (from + count < limit && turns < 8) { count += 1073741824; turns++; }
+  while (from + count < limit && turns < 8) {
+    count += 1073741824;
+    turns++;
+  }
   return count + "/" + turns;
 }
 globalThis.kept = control;
-console.log(control(-2147483648, 1073741822, 4294967295), control(0, 0, 5), control(-2147483648, 1073741821, 4294967295));
+console.log(
+  control(-2147483648, 1073741822, 4294967295),
+  control(0, 0, 5),
+  control(-2147483648, 1073741821, 4294967295),
+);

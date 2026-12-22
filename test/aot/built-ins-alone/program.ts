@@ -8,7 +8,8 @@ export interface Program {
 }
 
 export function asWritten(program: Program): WrittenProgram {
-  if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(program.name)) throw new Error(`${program.name} is not a file name in plain words`);
+  if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(program.name))
+    throw new Error(`${program.name} is not a file name in plain words`);
   const entry = `${program.name}.${program.extension ?? "js"}`;
   return { entry, files: { [entry]: program.text.endsWith("\n") ? program.text : `${program.text}\n` } };
 }

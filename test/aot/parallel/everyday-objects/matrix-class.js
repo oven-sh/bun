@@ -20,7 +20,10 @@ class Matrix {
     return sum;
   }
   minor(skip) {
-    return new Matrix(this.width - 1, this.cells.filter((_, i) => i >= this.width && i % this.width !== skip));
+    return new Matrix(
+      this.width - 1,
+      this.cells.filter((_, i) => i >= this.width && i % this.width !== skip),
+    );
   }
 }
 for (const cells of [[1, 2, 3, 4], [2, 0, 1, 1, 3, 2, 1, 1, 4], [5]]) {

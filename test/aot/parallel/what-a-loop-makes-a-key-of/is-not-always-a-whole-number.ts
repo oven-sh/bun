@@ -25,19 +25,77 @@ function both(width: any, cells: Float64Array): number {
   return sum;
 }
 function tried(run: () => unknown): string {
-  try { return String(run()); } catch (error) { return (error as Error).constructor.name; }
+  try {
+    return String(run());
+  } catch (error) {
+    return (error as Error).constructor.name;
+  }
 }
 const cells = Float64Array.from({ length: 16 }, (_, i) => i + 0.5);
 const list = Array.from(cells);
 let asked = 0;
 const widths: unknown[] = [
-  4, 3, 1, 0, -1, -0, 2.5, 0.25, 2 ** 31, 2 ** 31 - 1, -(2 ** 31), 2 ** 32 + 3, 2 ** 53, 1e300, NaN, Infinity, -Infinity,
-  "3", "2.5", "x", "", null, undefined, true, false, [], [2], {}, { valueOf() { asked++; return 2; } }, { valueOf() { throw new RangeError("no"); } }, 3n, Symbol.iterator,
+  4,
+  3,
+  1,
+  0,
+  -1,
+  -0,
+  2.5,
+  0.25,
+  2 ** 31,
+  2 ** 31 - 1,
+  -(2 ** 31),
+  2 ** 32 + 3,
+  2 ** 53,
+  1e300,
+  NaN,
+  Infinity,
+  -Infinity,
+  "3",
+  "2.5",
+  "x",
+  "",
+  null,
+  undefined,
+  true,
+  false,
+  [],
+  [2],
+  {},
+  {
+    valueOf() {
+      asked++;
+      return 2;
+    },
+  },
+  {
+    valueOf() {
+      throw new RangeError("no");
+    },
+  },
+  3n,
+  Symbol.iterator,
 ];
 for (let turn = 0; turn < 2; turn++) {
   for (const width of widths) {
-    console.log(typeof width, tried(() => flat(width, cells, 1)), tried(() => bare(width, list, 1)), tried(() => last(width, list)), tried(() => stored(width, 8)), tried(() => both(width, cells)), asked);
+    console.log(
+      typeof width,
+      tried(() => flat(width, cells, 1)),
+      tried(() => bare(width, list, 1)),
+      tried(() => last(width, list)),
+      tried(() => stored(width, 8)),
+      tried(() => both(width, cells)),
+      asked,
+    );
   }
 }
-for (let turn = 0; turn < 3; turn++) console.log(flat(4, cells, turn), bare(4, list, turn), last(16 - turn, list), stored(turn + 1, 8), both(turn + 1, cells));
+for (let turn = 0; turn < 3; turn++)
+  console.log(
+    flat(4, cells, turn),
+    bare(4, list, turn),
+    last(16 - turn, list),
+    stored(turn + 1, 8),
+    both(turn + 1, cells),
+  );
 export {};

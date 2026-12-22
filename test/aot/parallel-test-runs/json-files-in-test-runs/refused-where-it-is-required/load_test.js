@@ -1,5 +1,5 @@
 import { test } from "bun:test";
-const show = (value) => typeof value + " " + JSON.stringify(value) + (Object.is(value, -0) ? " (negative)" : "");
+const show = value => typeof value + " " + JSON.stringify(value) + (Object.is(value, -0) ? " (negative)" : "");
 const loads = [
   ["a-bigint", () => require("./a-bigint.json")],
   ["a-block-comment", () => require("./a-block-comment.json")],

@@ -11,7 +11,9 @@ function readBoth(values: any[]) {
   let line = "";
   for (const value of values) {
     if (typeof value === "number" && (value | 0) === value) {
-      const low = value & 31, shifted = value << 2, half = value >> 1;
+      const low = value & 31,
+        shifted = value << 2,
+        half = value >> 1;
       line += `${low}:${shifted}:${half}:${value < 5 ? value : -value}:${value * 0.5}:${table[low]}:${table[value] ?? "-"}:${words[value & 63] + value} `;
       keep(value);
       line += (value ^ low) + (value > 6 ? value : low) + ",";
@@ -24,7 +26,9 @@ function wideProducts(a: number, b: number) {
   for (let i = 0; i < 64; i++) {
     const product = Math.imul(words[i], a) ^ words[(i + b) & 63];
     const low = unsignedWords[i] * 3;
-    sum = (sum + (product >>> 0) + (product < 0 ? product : low) + (product & 63 ? table[product & 63] : 1) + low % 7) % 1000003;
+    sum =
+      (sum + (product >>> 0) + (product < 0 ? product : low) + (product & 63 ? table[product & 63] : 1) + (low % 7)) %
+      1000003;
     if (product === b) keep(product);
   }
   return sum;
@@ -37,4 +41,12 @@ function boxedCounters(limit: any) {
   }
   return t;
 }
-console.log(readBoth(mixed), readBoth(table.slice(0, 5)), wideProducts(3, 7), wideProducts(-5, 63), boxedCounters(50), boxedCounters(mixed[2]), String(kept));
+console.log(
+  readBoth(mixed),
+  readBoth(table.slice(0, 5)),
+  wideProducts(3, 7),
+  wideProducts(-5, 63),
+  boxedCounters(50),
+  boxedCounters(mixed[2]),
+  String(kept),
+);

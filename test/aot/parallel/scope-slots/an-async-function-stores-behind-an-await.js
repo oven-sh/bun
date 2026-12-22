@@ -1,6 +1,12 @@
 // The closure is out, the body waits, and somebody calls.
 let kept;
-function tryCall(f) { try { return f(); } catch (e) { return e.name; } }
+function tryCall(f) {
+  try {
+    return f();
+  } catch (e) {
+    return e.name;
+  }
+}
 async function run() {
   kept = () => late;
   await 0;

@@ -77,7 +77,11 @@ function through(turns: number, at: number): string {
     if (turn === at) {
       Object.setPrototypeOf(one, Bent);
       seen += (one as unknown as typeof Bent).made;
-      Object.defineProperty(Bent, "made", { get: () => 7, set: value => void (seen += "/" + value), configurable: true });
+      Object.defineProperty(Bent, "made", {
+        get: () => 7,
+        set: value => void (seen += "/" + value),
+        configurable: true,
+      });
     }
   }
   return seen + Bent.made;

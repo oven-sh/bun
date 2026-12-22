@@ -19,7 +19,8 @@ function from(start: number[], x: number): string {
 }
 function beside(view: Int32Array, offset: number): number {
   let sum = 0;
-  for (let i = 0; i + offset + 3 < view.length; i++) sum = (sum + view[i + offset]! * 3 - view[i + offset + 1]! + view[i + offset + 3]!) | 0;
+  for (let i = 0; i + offset + 3 < view.length; i++)
+    sum = (sum + view[i + offset]! * 3 - view[i + offset + 1]! + view[i + offset + 3]!) | 0;
   return sum;
 }
 function backwards(view: Uint16Array, start: number): number {

@@ -28,7 +28,10 @@ const readers = {
     return (from[at] * 0x1000000 + ((from[at + 1] << 16) | (from[at + 2] << 8) | from[at + 3])) >>> 0;
   },
   stepped(from, at) {
-    const one = from[at++] & 255, two = from[at++] & 255, three = from[at++] & 255, four = from[at++] & 255;
+    const one = from[at++] & 255,
+      two = from[at++] & 255,
+      three = from[at++] & 255,
+      four = from[at++] & 255;
     return [one, two, three, four, at].join(".");
   },
   first(from) {
@@ -67,20 +70,53 @@ const sources = [
   undefined,
   7,
 ];
-const places = [0, 1, 4, 8, 31, 32, 33, 36, 39, 40, 2147483640, 2147483645, 2147483647, -1, -4, -0, 0.5, NaN, Infinity, "1", "x", undefined, null, 1n, { valueOf: () => 2 }, Symbol.iterator];
+const places = [
+  0,
+  1,
+  4,
+  8,
+  31,
+  32,
+  33,
+  36,
+  39,
+  40,
+  2147483640,
+  2147483645,
+  2147483647,
+  -1,
+  -4,
+  -0,
+  0.5,
+  NaN,
+  Infinity,
+  "1",
+  "x",
+  undefined,
+  null,
+  1n,
+  { valueOf: () => 2 },
+  Symbol.iterator,
+];
 for (const name of ["double", "fixed", "big", "stepped", "first"]) {
   for (const source of sources) {
     for (const place of places) say(() => call(name, source, place));
   }
 }
 say(() => asked.join());
-for (const change of [from => from.fill(255), from => structuredClone(from.buffer, { transfer: [from.buffer] }), () => {}, from => Object.setPrototypeOf(from, null)]) {
+for (const change of [
+  from => from.fill(255),
+  from => structuredClone(from.buffer, { transfer: [from.buffer] }),
+  () => {},
+  from => Object.setPrototypeOf(from, null),
+]) {
   for (const place of [0, 2, 10, 60]) say(() => call("changes", new Uint8Array(shared), place, change));
 }
 for (const change of [() => resizable.resize(6), () => resizable.resize(32)]) {
   for (const place of [0, 4, 12]) say(() => call("changes", new Uint8Array(resizable), place, change));
 }
 let sum = 0;
-for (let i = 0; i < 3000; i++) sum = (sum + call("fixed", shared, 4 + (i % 33)) + call("big", shared, i % 36) + call("first", shared)) % 1000000007;
+for (let i = 0; i < 3000; i++)
+  sum = (sum + call("fixed", shared, 4 + (i % 33)) + call("big", shared, i % 36) + call("first", shared)) % 1000000007;
 say(() => sum);
 console.log(said.length, said.join("\n"));

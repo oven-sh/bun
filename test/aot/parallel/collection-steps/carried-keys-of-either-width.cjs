@@ -3,7 +3,8 @@
 const sets = JSON.parse('[[1,2,3],["a","b","c"],[null,true,false],[1.5,"x",null,7],[]]').map(list => new Set(list));
 const show = x => (typeof x === "string" ? x : String(x));
 function join(set) {
-  let made = "", count = 0;
+  let made = "",
+    count = 0;
   for (const x of set) {
     made += show(x) + ",";
     count++;
@@ -11,7 +12,8 @@ function join(set) {
   return made + count;
 }
 function change(set, step) {
-  let made = "", turn = 0;
+  let made = "",
+    turn = 0;
   for (const x of set) {
     made += show(x) + ";";
     if (turn++ === step) {

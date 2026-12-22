@@ -14,7 +14,11 @@ second.call = function (receiver, value) {
 const receiver = { tag: "receiver" };
 for (let turn = 0; turn < 4; turn++) {
   const chosen = turn % 2 ? first : second;
-  console.log(JSON.stringify(chosen.call(receiver, turn)), JSON.stringify(chosen.apply(receiver, [turn])), JSON.stringify(chosen.bind(receiver)(turn)));
+  console.log(
+    JSON.stringify(chosen.call(receiver, turn)),
+    JSON.stringify(chosen.apply(receiver, [turn])),
+    JSON.stringify(chosen.bind(receiver)(turn)),
+  );
   console.log(typeof chosen.toString(), typeof chosen.describe === "function" ? chosen.describe() : "no describe");
   try {
     console.log(chosen.describe());

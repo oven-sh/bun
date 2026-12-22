@@ -9,17 +9,37 @@ function attempt(f) {
     return error.constructor.name;
   }
 }
-const pair = value => ({ configurable: true, enumerable: true, get: () => value, set(x) { say("outside", x); } });
+const pair = value => ({
+  configurable: true,
+  enumerable: true,
+  get: () => value,
+  set(x) {
+    say("outside", x);
+  },
+});
 class Box {
   constructor(v) {
     this.v = v;
-    Object.defineProperty(this, "size", { configurable: true, enumerable: true, get() { return this.v; }, set(x) { this.v = x * 2; } });
+    Object.defineProperty(this, "size", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return this.v;
+      },
+      set(x) {
+        this.v = x * 2;
+      },
+    });
   }
 }
 class Fixed {
   constructor(v) {
     this.v = v;
-    Object.defineProperty(this, "size", { get() { return this.v; } });
+    Object.defineProperty(this, "size", {
+      get() {
+        return this.v;
+      },
+    });
   }
 }
 class Heir extends Box {
@@ -40,25 +60,53 @@ class Early {
   constructor(kept) {
     this.v = 1;
     kept.push(this);
-    Object.defineProperty(this, "size", { configurable: true, get() { return this.v + 100; } });
+    Object.defineProperty(this, "size", {
+      configurable: true,
+      get() {
+        return this.v + 100;
+      },
+    });
   }
 }
 class Sometimes {
   constructor(v) {
     this.v = v;
-    if (v & 1) Object.defineProperty(this, "size", { configurable: true, get() { return this.v; }, set(x) { this.v = x; } });
+    if (v & 1)
+      Object.defineProperty(this, "size", {
+        configurable: true,
+        get() {
+          return this.v;
+        },
+        set(x) {
+          this.v = x;
+        },
+      });
   }
 }
-const Mixed = Base => class extends Base {
-  constructor(v) {
-    super(v);
-    Object.defineProperty(this, "size", { configurable: true, get() { return "mixed" + this.v; } });
-  }
-};
+const Mixed = Base =>
+  class extends Base {
+    constructor(v) {
+      super(v);
+      Object.defineProperty(this, "size", {
+        configurable: true,
+        get() {
+          return "mixed" + this.v;
+        },
+      });
+    }
+  };
 const MixedBox = Mixed(Box);
 function Called(v) {
   this.v = v;
-  Object.defineProperty(this, "size", { configurable: true, get() { return this.v; }, set(x) { this.v = x + 1; } });
+  Object.defineProperty(this, "size", {
+    configurable: true,
+    get() {
+      return this.v;
+    },
+    set(x) {
+      this.v = x + 1;
+    },
+  });
 }
 function Child(v) {
   Called.call(this, v);
@@ -70,7 +118,9 @@ function sum(list) {
   for (let turn = 0; turn < 3; turn++) {
     for (const one of list) {
       text += attempt(() => one.size) + ",";
-      attempt(() => { one.size = turn; });
+      attempt(() => {
+        one.size = turn;
+      });
       text += attempt(() => one.size) + ";";
     }
   }
@@ -93,25 +143,57 @@ const changes = [
   ["pair", one => Object.defineProperty(one, "size", pair(40))],
   ["value", one => Object.defineProperty(one, "size", { value: "value", writable: true, configurable: true })],
   ["legacy", one => one.__defineGetter__("size", () => 41)],
-  ["delete", one => { delete one.size; }],
-  ["store", one => { delete one.size; one.size = 42; }],
+  [
+    "delete",
+    one => {
+      delete one.size;
+    },
+  ],
+  [
+    "store",
+    one => {
+      delete one.size;
+      one.size = 42;
+    },
+  ],
   ["assign", one => Object.assign(one, { size: 9 })],
-  ["prototype", one => Object.setPrototypeOf(one, { get size() { return 43; } })],
+  [
+    "prototype",
+    one =>
+      Object.setPrototypeOf(one, {
+        get size() {
+          return 43;
+        },
+      }),
+  ],
   ["freeze", one => Object.freeze(one)],
-  ["key", one => { one[["si", "ze"].join("")] = 11; }],
+  [
+    "key",
+    one => {
+      one[["si", "ze"].join("")] = 11;
+    },
+  ],
 ];
 for (const [name, make] of makers) {
   for (const [change, apply] of changes) {
     const list = [make(1), make(2), make(3)];
     say(name, change, attempt(() => apply(list[1])) === "undefined" ? "" : "gave");
     say(sum(list));
-    say(list.map(one => Object.keys(one).join("/")).join(), attempt(() => make(5).size));
+    say(
+      list.map(one => Object.keys(one).join("/")).join(),
+      attempt(() => make(5).size),
+    );
   }
 }
 const kept = [];
 const early = new Early(kept);
-say(early.size, kept[0] === early, attempt(() => kept[0].size));
-const one = new Box(1), two = new Box(2);
+say(
+  early.size,
+  kept[0] === early,
+  attempt(() => kept[0].size),
+);
+const one = new Box(1),
+  two = new Box(2);
 Object.defineProperty(two, "size", pair("only two"));
 let total = 0;
 for (let turn = 0; turn < 20; turn++) {

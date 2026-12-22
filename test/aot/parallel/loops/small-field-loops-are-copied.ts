@@ -62,7 +62,10 @@ function rows(row: any, k: number, x: any): any {
   for (let i = 0; i < k; i++) s += row.both(i & 3, i & 1) + row.indexOf(x);
   return s;
 }
-const typed = new Sets(new Int32Array(64)), plain = new Sets(new Array(16).fill(0)), small = new Sets(new Uint8Array(8)), counted = new Counted(new Int32Array(32));
+const typed = new Sets(new Int32Array(64)),
+  plain = new Sets(new Array(16).fill(0)),
+  small = new Sets(new Uint8Array(8)),
+  counted = new Counted(new Int32Array(32));
 for (const k of [0, 1, 40, 1000]) {
   attempt("typed", () => run(typed, k, 63));
   attempt("plain", () => run(plain, k, 15));
@@ -70,7 +73,9 @@ for (const k of [0, 1, 40, 1000]) {
   attempt("counted", () => run(counted, k, 31) + "/" + counted.steps);
 }
 console.log(show(Array.from(typed.parent)), show(plain.parent), show(Array.from(small.parent)));
-const row = new Row([3, 1, 2, 0]), floats = new Row(new Float64Array([0.5, 1, 2, 3])), texts = new Row(["a", "b", 2, 3]);
+const row = new Row([3, 1, 2, 0]),
+  floats = new Row(new Float64Array([0.5, 1, 2, 3])),
+  texts = new Row(["a", "b", 2, 3]);
 for (const k of [0, 5, 100]) {
   attempt("row", () => rows(row, k, 2));
   attempt("floats", () => rows(floats, k, 0.5));

@@ -1,8 +1,28 @@
 const unseen = (x: any): any => [x][JSON.parse("0")];
-const enum Flags { None = 0, A = 1, B = 2, C = 4 }
-class Cfg { k: Flags; j: Flags; constructor() { this.k = Flags.B; this.j = Flags.A; } }
-class Box { a: Flags; t: Flags; next: Box | undefined;
-  constructor(a: number, next: Box | undefined) { this.a = (a & 7) as Flags; this.t = Flags.A; this.next = next; } }
+const enum Flags {
+  None = 0,
+  A = 1,
+  B = 2,
+  C = 4,
+}
+class Cfg {
+  k: Flags;
+  j: Flags;
+  constructor() {
+    this.k = Flags.B;
+    this.j = Flags.A;
+  }
+}
+class Box {
+  a: Flags;
+  t: Flags;
+  next: Box | undefined;
+  constructor(a: number, next: Box | undefined) {
+    this.a = (a & 7) as Flags;
+    this.t = Flags.A;
+    this.next = next;
+  }
+}
 let head: Box | undefined = undefined;
 let cfg: Cfg = unseen(new Cfg());
 function sweep(v: any): number {

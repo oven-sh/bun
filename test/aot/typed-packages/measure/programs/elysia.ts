@@ -16,17 +16,21 @@ const app = new Elysia()
     set.headers["x-request-id"] = requestId;
   })
   .get("/", () => "hello")
-  .get("/api/items", ({ query, user }) => ({ items: items.slice(0, query.limit), user }), { query: t.Object({ limit: t.Numeric({ default: 10 }) }) })
-  .get(
-    "/api/items/:id",
-    ({ params, status }) => items[params.id] ?? status(404, { error: "not found" }),
-    { params: t.Object({ id: t.Numeric() }) },
-  )
+  .get("/api/items", ({ query, user }) => ({ items: items.slice(0, query.limit), user }), {
+    query: t.Object({ limit: t.Numeric({ default: 10 }) }),
+  })
+  .get("/api/items/:id", ({ params, status }) => items[params.id] ?? status(404, { error: "not found" }), {
+    params: t.Object({ id: t.Numeric() }),
+  })
   .get("/api/shops/:shop/items/:id/reviews/:review", ({ params }) => params)
-  .post("/api/items", ({ body, set }) => {
-    set.status = 201;
-    return { id: items.length, name: body.name, cents: body.cents };
-  }, { body: t.Object({ id: t.Number(), name: t.String(), cents: t.Number() }) })
+  .post(
+    "/api/items",
+    ({ body, set }) => {
+      set.status = 201;
+      return { id: items.length, name: body.name, cents: body.cents };
+    },
+    { body: t.Object({ id: t.Number(), name: t.String(), cents: t.Number() }) },
+  )
   .get("/page", ({ set }) => {
     set.headers["content-type"] = "text/html";
     return `<!doctype html><title>${items.length} items</title><ul>${items.map(item => `<li>${item.name}</li>`).join("")}</ul>`;
@@ -39,7 +43,11 @@ const requests = (): Request[] => [
   new Request("http://localhost/api/items/7", { headers }),
   new Request("http://localhost/api/items/700", { headers }),
   new Request("http://localhost/api/shops/west/items/12/reviews/3", { headers }),
-  new Request("http://localhost/api/items", { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: '{"id":0,"name":"new","cents":5}' }),
+  new Request("http://localhost/api/items", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json" },
+    body: '{"id":0,"name":"new","cents":5}',
+  }),
   new Request("http://localhost/page"),
   new Request("http://localhost/missing"),
 ];

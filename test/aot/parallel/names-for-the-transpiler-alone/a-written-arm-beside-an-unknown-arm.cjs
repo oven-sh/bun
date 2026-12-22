@@ -20,5 +20,8 @@ say("an arm in an arm", () => require(flag === 2 ? maybe : flag === 1 ? "bun:os"
 say("an arm in the first arm", () => require(flag === 1 ? (flag === 1 ? "bun:os" : maybe) : maybe));
 say("the unknown arm runs", () => require(flag === 2 ? "bun:os" : maybe));
 say("the unknown arm makes the same text", () => require(flag === 2 ? "bun:os" : made));
-say("another name for require", () => { const load = require; return load(flag === 1 ? "bun:os" : maybe); });
+say("another name for require", () => {
+  const load = require;
+  return load(flag === 1 ? "bun:os" : maybe);
+});
 say("an arm that any loader reads", () => require(flag === 1 ? "node:os" : maybe));

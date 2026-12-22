@@ -10,7 +10,7 @@ import yml from "./nothing.yml";
 import * as all_yml from "./nothing.yml";
 import txt from "./nothing.txt";
 import * as all_txt from "./nothing.txt";
-const show = (value) => typeof value + " " + JSON.stringify(value);
+const show = value => typeof value + " " + JSON.stringify(value);
 console.log("jsonc", show(jsonc), Object.keys(all_jsonc).join());
 console.log("json5", show(json5), Object.keys(all_json5).join());
 console.log("toml", show(toml), Object.keys(all_toml).join());

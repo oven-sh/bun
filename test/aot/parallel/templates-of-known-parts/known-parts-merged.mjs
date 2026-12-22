@@ -3,17 +3,24 @@
 const unseen = x => [x][JSON.parse("0")];
 const SEPARATOR = "; ";
 const log = [];
-const say = (...parts) => { log.push(parts.map(p => typeof p === "string" ? JSON.stringify(p) : Object.is(p, -0) ? "-0" : String(p)).join(" ")); };
+const say = (...parts) => {
+  log.push(parts.map(p => (typeof p === "string" ? JSON.stringify(p) : Object.is(p, -0) ? "-0" : String(p))).join(" "));
+};
 const tag = (name, content) => `<${name}>${content ? `<b>${content}</b>` : ""}</${name}>`;
 const pair = (key, value) => `${key}=${value}${SEPARATOR}`;
 const wide = (a, b) => `${a}日${b}本${a}`;
 const sum = (a, b) => "[" + a + "" + b + ", " + a + "]";
-function attribute(name, value) { if (!value) return ` ${name}`; return ` ${name}="${value}"`; }
+function attribute(name, value) {
+  if (!value) return ` ${name}`;
+  return ` ${name}="${value}"`;
+}
 const nested = (a, b) => `${`${a}-${a}`}${b}${`${""}${a}`}`;
 const kept = [];
 const table = {};
 function run(turns, given) {
-  let length = 0, text = "", codes = 0;
+  let length = 0,
+    text = "",
+    codes = 0;
   for (let i = 0; i < turns; i++) {
     const element = tag("p", i & 1 ? "x" : "");
     length += element.length + tag("", given).length;
@@ -27,13 +34,43 @@ function run(turns, given) {
   say(length, text, codes);
   return length;
 }
-for (const given of unseen(["v", "", "\xe9", "日", 0, -0, NaN, 1e21, null, undefined, true, [1, 2], { toString() { return "o"; } }])) {
+for (const given of unseen([
+  "v",
+  "",
+  "\xe9",
+  "日",
+  0,
+  -0,
+  NaN,
+  1e21,
+  null,
+  undefined,
+  true,
+  [1, 2],
+  {
+    toString() {
+      return "o";
+    },
+  },
+])) {
   say(run(4, given));
   say(kept.splice(0).join("|"), JSON.stringify(table));
 }
-const joinOf = given => { let n = 0; for (let i = 0; i < 3; i++) n += tag("p", given).length; return n; };
+const joinOf = given => {
+  let n = 0;
+  for (let i = 0; i < 3; i++) n += tag("p", given).length;
+  return n;
+};
 for (const given of unseen([Symbol("s"), Object.create(null)])) {
-  try { say(joinOf(given)); } catch (error) { say(error.name); }
-  try { say(run(2, given)); } catch (error) { say(error.name); }
+  try {
+    say(joinOf(given));
+  } catch (error) {
+    say(error.name);
+  }
+  try {
+    say(run(2, given));
+  } catch (error) {
+    say(error.name);
+  }
 }
 console.log(log.join("\n"));

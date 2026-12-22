@@ -22,7 +22,11 @@ class Box {
 }
 const log: string[] = [];
 function show(value: unknown): string {
-  return Array.isArray(value) ? value.constructor.name + "[" + Array.from(value, show).join() + "]" : typeof value === "object" && value !== null ? JSON.stringify(value) : String(value);
+  return Array.isArray(value)
+    ? value.constructor.name + "[" + Array.from(value, show).join() + "]"
+    : typeof value === "object" && value !== null
+      ? JSON.stringify(value)
+      : String(value);
 }
 const turns: number = JSON.parse("2");
 function attempt(work: () => unknown): void {
@@ -34,18 +38,27 @@ function attempt(work: () => unknown): void {
 }
 function filterMapReduce(): void {
   let total = 0;
-  for (let turn = 0; turn < turns; turn++) for (const row of rows) if (row !== withOwnMap) total += row.filter(n => n % 3 !== 0).map(n => n * 2 + turn).reduce((sum, n) => sum + (n & 1023), 0);
+  for (let turn = 0; turn < turns; turn++)
+    for (const row of rows)
+      if (row !== withOwnMap)
+        total += row
+          .filter(n => n % 3 !== 0)
+          .map(n => n * 2 + turn)
+          .reduce((sum, n) => sum + (n & 1023), 0);
   log.push(show(total));
 }
 function mapFilter(): void {
-  for (let turn = 0; turn < turns; turn++) for (const row of rows) log.push(show(row.map(n => n + turn).filter(n => n % 2 === 0)));
+  for (let turn = 0; turn < turns; turn++)
+    for (const row of rows) log.push(show(row.map(n => n + turn).filter(n => n % 2 === 0)));
 }
 function filterMap(): void {
-  for (let turn = 0; turn < turns; turn++) for (const row of rows) log.push(show(row.filter(n => n > turn).map(n => n * 10)));
+  for (let turn = 0; turn < turns; turn++)
+    for (const row of rows) log.push(show(row.filter(n => n > turn).map(n => n * 10)));
 }
 function mapSome(): void {
   let count = 0;
-  for (let turn = 0; turn < turns; turn++) for (const row of rows) if (row.map(n => n - turn).some(n => n === 2)) count++;
+  for (let turn = 0; turn < turns; turn++)
+    for (const row of rows) if (row.map(n => n - turn).some(n => n === 2)) count++;
   log.push(show(count));
 }
 function byPlace(): void {

@@ -102,7 +102,8 @@ for (let one = reflected; one; one = one.next) lines.push(Object.keys(one).join(
 
 let assigned: Assigned | null = null;
 for (let i = 0; i < 20; i++) assigned = new Assigned(i, assigned, i % 3 ? { third: at(i), first: at(i + 4) } : {});
-for (let one = assigned; one; one = one.next) lines.push(Object.keys(one).join(), `${one.first} ${one.second} ${one.third}`);
+for (let one = assigned; one; one = one.next)
+  lines.push(Object.keys(one).join(), `${one.first} ${one.second} ${one.third}`);
 
 let sometimes: Sometimes | null = null;
 for (let i = 0; i < 20; i++) sometimes = new Sometimes(i, sometimes);
@@ -117,11 +118,24 @@ const doors: ((object: Listed, index: number) => unknown)[] = [
   (object, index) => Reflect.set(object, names[index % 3]!, at(index + 4)),
   (object, index) => Object.assign(object, { third: at(index), first: at(index + 1) }).second,
   (object, index) => Object.keys({ ...object, next: index }).join(),
-  object => { const { first, ...rest } = object; return first + Object.keys(rest).join(); },
+  object => {
+    const { first, ...rest } = object;
+    return first + Object.keys(rest).join();
+  },
   (object, index) => Object.defineProperty(Object.create(object), "first", { value: at(index) }).first + object.first,
-  object => Object.entries(object).map(([key]) => key).join(),
+  object =>
+    Object.entries(object)
+      .map(([key]) => key)
+      .join(),
   object => JSON.stringify({ ...structuredClone({ ...object, next: null }) }),
-  (object, index) => { Object.freeze(object); try { object.second = at(index); } catch (error) { return (error as Error).constructor.name; } },
+  (object, index) => {
+    Object.freeze(object);
+    try {
+      object.second = at(index);
+    } catch (error) {
+      return (error as Error).constructor.name;
+    }
+  },
 ];
 let index = 0;
 for (let one = listed; one; one = one.next) {

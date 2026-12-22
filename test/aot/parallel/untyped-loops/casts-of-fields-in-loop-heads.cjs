@@ -20,14 +20,20 @@ function firstFree(context, raw) {
 function rowsOf(table, limit) {
   let text = "";
   let rows;
-  for (let i = 0; ((rows = table.rows) == null ? void 0 : rows[i]) !== undefined && i < limit; i++) text += rows[i] + ";";
+  for (let i = 0; ((rows = table.rows) == null ? void 0 : rows[i]) !== undefined && i < limit; i++)
+    text += rows[i] + ";";
   return text;
 }
 const unknown = JSON.parse('[{"taken":"b"},{"taken":"a"},{"taken":1}]');
-unknown.push({ names: new Set(["a", "a_1", "b"]), taken: "c" }, { names: new Map([["c", 1]]), taken: "c_1" }, { names: null, taken: "c" });
+unknown.push(
+  { names: new Set(["a", "a_1", "b"]), taken: "c" },
+  { names: new Map([["c", 1]]), taken: "c_1" },
+  { names: null, taken: "c" },
+);
 for (const context of unknown) lines.push(["a", "b", "c", "d"].map(raw => freeName(context, raw)).join());
 lines.push(firstFree({ names: new Set(["x", "x_"]) }, "x"), firstFree({ names: new Map() }, "x"));
-for (const table of [{ rows: ["p", "q"] }, {}, { rows: JSON.parse("[1,2,3]") }, { rows: "text" }, { rows: null }]) lines.push(rowsOf(table, 4));
+for (const table of [{ rows: ["p", "q"] }, {}, { rows: JSON.parse("[1,2,3]") }, { rows: "text" }, { rows: null }])
+  lines.push(rowsOf(table, 4));
 try {
   firstFree({}, "x");
 } catch (error) {

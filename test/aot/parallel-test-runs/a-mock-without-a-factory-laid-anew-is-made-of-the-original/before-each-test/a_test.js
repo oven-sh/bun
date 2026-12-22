@@ -11,6 +11,14 @@ for (const step of [1, 2, 3]) {
     const before = pump();
     valve.open.mockReturnValue("set in " + step);
     seen.push(valve.open);
-    console.log("SAID", step, before, pump(), valve.open.mock.calls.length, held() === valve.open, seen.map(each => each === seen[0]).join());
+    console.log(
+      "SAID",
+      step,
+      before,
+      pump(),
+      valve.open.mock.calls.length,
+      held() === valve.open,
+      seen.map(each => each === seen[0]).join(),
+    );
   });
 }

@@ -59,7 +59,24 @@ function untyped(divisor: any): number {
   return sum;
 }
 
-const divisors = [40, 1, 2, 2147483647, 2147483648, 4294967303, 0, -0, -1, -3, -2147483648, 0.5, 2.5, NaN, Infinity, -Infinity];
+const divisors = [
+  40,
+  1,
+  2,
+  2147483647,
+  2147483648,
+  4294967303,
+  0,
+  -0,
+  -1,
+  -3,
+  -2147483648,
+  0.5,
+  2.5,
+  NaN,
+  Infinity,
+  -Infinity,
+];
 for (const divisor of divisors) {
   console.log(
     Object.is(divisor, -0) ? "-0" : String(divisor),

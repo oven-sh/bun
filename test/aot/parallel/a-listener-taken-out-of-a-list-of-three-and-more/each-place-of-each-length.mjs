@@ -26,7 +26,20 @@ for (const make of [() => new EventEmitter(), () => new Readable({ read() {} })]
       emitter.removeListener("tick", listeners[place]);
       const after = emitter._events.tick;
       emitter.emit("tick");
-      console.log(length, place, namesOf(before), namesOf(after), before === after, Array.isArray(after), after.length, log.join(""), removed.join(","), emitter.listenerCount("tick"), namesOf(emitter.rawListeners("tick")), Object.keys(after).join(""));
+      console.log(
+        length,
+        place,
+        namesOf(before),
+        namesOf(after),
+        before === after,
+        Array.isArray(after),
+        after.length,
+        log.join(""),
+        removed.join(","),
+        emitter.listenerCount("tick"),
+        namesOf(emitter.rawListeners("tick")),
+        Object.keys(after).join(""),
+      );
     }
   }
 }
@@ -35,7 +48,8 @@ for (const make of [() => new EventEmitter(), () => new Readable({ read() {} })]
 {
   const log = [];
   const emitter = new EventEmitter();
-  const twin = named("t", log), other = named("o", log);
+  const twin = named("t", log),
+    other = named("o", log);
   for (const listener of [twin, other, twin, other, twin]) emitter.on("tick", listener);
   for (let i = 0; i < 4; i++) {
     emitter.removeListener("tick", twin);
@@ -47,7 +61,9 @@ for (const make of [() => new EventEmitter(), () => new Readable({ read() {} })]
 {
   const log = [];
   const emitter = new EventEmitter();
-  const a = named("a", log), c = named("c", log), d = named("d", log);
+  const a = named("a", log),
+    c = named("c", log),
+    d = named("d", log);
   const b = () => {
     log.push("b");
     emitter.removeListener("tick", c);

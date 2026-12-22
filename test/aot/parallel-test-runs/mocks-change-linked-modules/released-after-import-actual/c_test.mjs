@@ -1,1 +1,1 @@
-vi.mock('./service.mjs', async () => ({ ...(await vi.importActual('./service.mjs')), start: () => 'mocked' }));
+vi.mock("./service.mjs", async () => ({ ...(await vi.importActual("./service.mjs")), start: () => "mocked" }));

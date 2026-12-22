@@ -1,7 +1,30 @@
 // Keys that are arrays: the name of the string of a short array of small integers is kept.
 const object = {};
 const seen = new Map();
-const keys = [[1, 0], [0, 1], [0, 0], [1, 2, 3], [0, 0, 0, 0], [65534, 1], [65535, 1], [-1, 2], [1, -0], [1], [], [1, 2, 3, 4, 5], [1, , 2], [1.5, 2], ["1", 0], [[1], [0]], [1, undefined], [1, null], [true, 2], [2147483647, 1], [1e21, 2], Object.freeze([3, 4])];
+const keys = [
+  [1, 0],
+  [0, 1],
+  [0, 0],
+  [1, 2, 3],
+  [0, 0, 0, 0],
+  [65534, 1],
+  [65535, 1],
+  [-1, 2],
+  [1, -0],
+  [1],
+  [],
+  [1, 2, 3, 4, 5],
+  [1, , 2],
+  [1.5, 2],
+  ["1", 0],
+  [[1], [0]],
+  [1, undefined],
+  [1, null],
+  [true, 2],
+  [2147483647, 1],
+  [1e21, 2],
+  Object.freeze([3, 4]),
+];
 function set(key, value) {
   object[key] = value;
 }
@@ -29,7 +52,12 @@ for (let i = 0; i < 2000; i++) {
   total += object[[i % 7, i % 11]];
 }
 console.log(total, Object.keys(object).length);
-for (const [x, y] of [[3, 4], [300, 400], [65533, 65534], [4, 3]]) {
+for (const [x, y] of [
+  [3, 4],
+  [300, 400],
+  [65533, 65534],
+  [4, 3],
+]) {
   const name = `${x},${y}`;
   object[name] = "named " + name;
   console.log(get([x, y]), get([y, x]));

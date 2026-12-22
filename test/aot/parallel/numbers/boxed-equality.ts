@@ -12,7 +12,8 @@ function row(a: number[], b: number[]): string {
     if (a[i] !== b[j]) return a[i] - b[j];
     return 0;
   };
-  for (let i = 0; i < 9; i++) for (let j = 0; j < 9; j++) out += (a[i] === b[j] ? 1 : 0) + (compare(i, j) < 0 ? "<" : "");
+  for (let i = 0; i < 9; i++)
+    for (let j = 0; j < 9; j++) out += (a[i] === b[j] ? 1 : 0) + (compare(i, j) < 0 ? "<" : "");
   return out;
 }
 for (const a of lists) for (const b of lists) console.log(row(a, b));

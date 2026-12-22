@@ -2,43 +2,57 @@
 // One test of `to` stands in front of the row, and with it the looks whether the slots of `from` are filled, so that the reads between the stores end nothing.
 // What is read early has to be what the text reads late. So: `to` IS `from` (each store is seen by the reads behind it) . a slot of `from` is empty (deleted; never laid) . a field of `from` became a getter
 // that changes `to` under the row (deletes a field, freezes it, lays a setter, swaps its prototype) . `to` is a literal, a Proxy, frozen, sealed, has setters, fields under attributes, lacks fields, is null . the same in a loop along a chain.
-function Pair(a, b, c) { this.a = a; this.b = b; this.c = c; this.other = null; }
-function pair(a, b, c) { return new Pair(a, b, c); }
+function Pair(a, b, c) {
+  this.a = a;
+  this.b = b;
+  this.c = c;
+  this.other = null;
+}
+function pair(a, b, c) {
+  return new Pair(a, b, c);
+}
 function cross(from) {
+  var to = from.other;
+  to.a = from.b;
+  to.b = from.a;
+  to.c = from.a + from.b;
+  return to;
+}
+function copy(from) {
+  var to = from.other;
+  to.a = from.a;
+  to.b = from.b;
+  to.c = from.c;
+  return to;
+}
+function shift(from) {
+  var to = from.other;
+  to.c = from.b;
+  to.b = from.a;
+  to.a = from.c;
+  to.c = from.c + from.a;
+  return to.a + "|" + to.b + "|" + to.c;
+}
+function along(first, turns) {
+  var sum = 0;
+  for (var from = first; turns > 0; turns--) {
     var to = from.other;
     to.a = from.b;
     to.b = from.a;
-    to.c = from.a + from.b;
-    return to;
+    to.c = from.c + 1;
+    sum += to.a + to.b + to.c;
+    from = to;
+  }
+  return sum;
 }
-function copy(from) {
-    var to = from.other;
-    to.a = from.a;
-    to.b = from.b;
-    to.c = from.c;
-    return to;
-}
-function shift(from) {
-    var to = from.other;
-    to.c = from.b;
-    to.b = from.a;
-    to.a = from.c;
-    to.c = from.c + from.a;
-    return to.a + "|" + to.b + "|" + to.c;
-}
-function along(first, turns) {
-    var sum = 0;
-    for (var from = first; turns > 0; turns--) {
-        var to = from.other;
-        to.a = from.b;
-        to.b = from.a;
-        to.c = from.c + 1;
-        sum += to.a + to.b + to.c;
-        from = to;
-    }
-    return sum;
-}
-console.log(new Function("pair", "cross", "shift", "along", "copy", `
+console.log(
+  new Function(
+    "pair",
+    "cross",
+    "shift",
+    "along",
+    "copy",
+    `
     const said = [];
     const show = value => { try { return JSON.stringify(value, (key, held) => key === "other" ? undefined : held); } catch (error) { return error.constructor.name; } };
     const say = (label, make) => {
@@ -86,4 +100,6 @@ console.log(new Function("pair", "cross", "shift", "along", "copy", `
         said.push("a ring with a literal " + along(broken[0], 8) + " " + broken.map(show).join(" "));
     }
     return said.join("\\n");
-`)(pair, cross, shift, along, copy));
+`,
+  )(pair, cross, shift, along, copy),
+);

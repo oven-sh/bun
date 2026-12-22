@@ -16,7 +16,8 @@ function lay(bag: Bag): void {
 }
 function fill(bag: Bag): number {
   for (let i = 0; i < size; i++) bag["k" + i] = i;
-  for (let i = 0; i < size; i += 2) Object.defineProperty(bag, "k" + i, { value: -i, writable: true, enumerable: true, configurable: true });
+  for (let i = 0; i < size; i += 2)
+    Object.defineProperty(bag, "k" + i, { value: -i, writable: true, enumerable: true, configurable: true });
   for (let i = 1; i < size; i += 4) delete bag["k" + i];
   return Object.keys(bag).length;
 }

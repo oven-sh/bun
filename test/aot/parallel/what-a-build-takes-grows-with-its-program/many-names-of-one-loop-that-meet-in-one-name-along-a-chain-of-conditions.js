@@ -12,7 +12,8 @@ for (let copy = 0; copy < copies; copy++) {
   out.push(`function run${copy}(n, mask) {`, "  let y = 0, sum = 0, r = 0;");
   for (let at = 0; at < size; at++) out.push(`  let x${at} = 0;`);
   out.push("  while (r < n) {", "    r++;");
-  for (let at = 0; at < size; at++) out.push(`    if ((r + ${at}) & mask) y = x${at}; x${at} = (x${at} + ${at & 7}) | 0;`);
+  for (let at = 0; at < size; at++)
+    out.push(`    if ((r + ${at}) & mask) y = x${at}; x${at} = (x${at} + ${at & 7}) | 0;`);
   out.push("    sum = (sum + r) | 0;", "  }", "  return sum + y;", "}");
 }
 out.push("let told = 0;");

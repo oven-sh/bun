@@ -1,1 +1,1 @@
-const s = require('./store.ts');
+const s = require("./store.ts");

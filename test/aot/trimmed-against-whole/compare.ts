@@ -1,4 +1,15 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { constants, cpus, freemem, loadavg, totalmem, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import type { FeatureModel, FeatureName } from "../../../scripts/build/trim/features";
@@ -48,7 +59,8 @@ export interface Result {
   seconds: number;
 }
 
-export type Jail = "a unit of the system's systemd" | "a unit of the user's systemd" | "a process tree of its own" | "none";
+export type Jail =
+  "a unit of the system's systemd" | "a unit of the user's systemd" | "a process tree of its own" | "none";
 
 export interface Settings {
   bun: string;
@@ -72,7 +84,8 @@ export interface Settings {
 const isWindows = process.platform === "win32";
 const outputLimit = 4 << 20;
 
-const featureWithText = (text: string, model: FeatureModel): FeatureName | undefined => model.features.find(feature => feature.text === text)?.name;
+const featureWithText = (text: string, model: FeatureModel): FeatureName | undefined =>
+  model.features.find(feature => feature.text === text)?.name;
 
 function onlyFeatureOf(trimFeature: string, model: FeatureModel): FeatureName | undefined {
   const features = model.trimFeatures.find(each => each.name === trimFeature)?.features ?? [];
@@ -89,7 +102,13 @@ function endGroup(pid: number) {
   } catch {}
 }
 
-async function spawned(cmd: string[], cwd: string, env: Record<string, string | undefined>, seconds: number, stdin?: string): Promise<Ran> {
+async function spawned(
+  cmd: string[],
+  cwd: string,
+  env: Record<string, string | undefined>,
+  seconds: number,
+  stdin?: string,
+): Promise<Ran> {
   const child = Bun.spawn({
     cmd: isWindows ? cmd : ["/bin/sh", "-c", `ulimit -c 0 && exec "$@"`, "--", ...cmd],
     cwd,
@@ -111,14 +130,51 @@ async function spawned(cmd: string[], cwd: string, env: Record<string, string | 
 
 let units = 0;
 
-export function inJail(jail: Jail, cmd: string[], { cwd, env, seconds, core }: { cwd: string; env: Record<string, string | undefined>; seconds: number; core?: string }): string[] {
+export function inJail(
+  jail: Jail,
+  cmd: string[],
+  { cwd, env, seconds, core }: { cwd: string; env: Record<string, string | undefined>; seconds: number; core?: string },
+): string[] {
   const pinned = core === undefined ? [] : ["taskset", "-c", core];
   if (jail === "none") return [...pinned, ...cmd];
-  const ownProcessTree = ["unshare", "--user", "--map-current-user", "--pid", "--fork", "--kill-child=SIGKILL", "--mount-proc"];
-  const limited = [...pinned, "timeout", "--signal=KILL", String(seconds), ...ownProcessTree, "/bin/sh", "-c", `"$@"`, "--", ...cmd];
+  const ownProcessTree = [
+    "unshare",
+    "--user",
+    "--map-current-user",
+    "--pid",
+    "--fork",
+    "--kill-child=SIGKILL",
+    "--mount-proc",
+  ];
+  const limited = [
+    ...pinned,
+    "timeout",
+    "--signal=KILL",
+    String(seconds),
+    ...ownProcessTree,
+    "/bin/sh",
+    "-c",
+    `"$@"`,
+    "--",
+    ...cmd,
+  ];
   if (jail === "a process tree of its own") return limited;
-  const manager = jail === "a unit of the user's systemd" ? ["systemd-run", "--user"] : ["sudo", "-n", "systemd-run", `--uid=${userInfo().username}`];
-  const properties = ["KillMode=control-group", "KillSignal=SIGKILL", "TimeoutStopSec=1", `RuntimeMaxSec=${seconds + 5}`, "MemoryMax=4G", "MemorySwapMax=0", "LimitCORE=0", "LogLevelMax=crit", "PrivateUsers=yes", "PrivateNetwork=yes"];
+  const manager =
+    jail === "a unit of the user's systemd"
+      ? ["systemd-run", "--user"]
+      : ["sudo", "-n", "systemd-run", `--uid=${userInfo().username}`];
+  const properties = [
+    "KillMode=control-group",
+    "KillSignal=SIGKILL",
+    "TimeoutStopSec=1",
+    `RuntimeMaxSec=${seconds + 5}`,
+    "MemoryMax=4G",
+    "MemorySwapMax=0",
+    "LimitCORE=0",
+    "LogLevelMax=crit",
+    "PrivateUsers=yes",
+    "PrivateNetwork=yes",
+  ];
   if (core !== undefined) properties.push(`AllowedCPUs=${core}`);
   const variables = Object.entries(env).flatMap(([name, value]) => (value === undefined ? [] : [`${name}=${value}`]));
   return [
@@ -176,9 +232,19 @@ class Cell {
     readonly bun: string,
     readonly core: string | undefined,
   ) {
-    const env = { PATH: process.env.PATH, BUN_DEBUG_QUIET_LOGS: "1", BUN_ENABLE_CRASH_REPORTING: "0", DO_NOT_TRACK: "1" };
+    const env = {
+      PATH: process.env.PATH,
+      BUN_DEBUG_QUIET_LOGS: "1",
+      BUN_ENABLE_CRASH_REPORTING: "0",
+      DO_NOT_TRACK: "1",
+    };
     this.child = Bun.spawn({
-      cmd: inJail(jail, [bun, import.meta.path, "--cell", ownProcessNamespace()], { cwd: "/", env, seconds: aDay, core }),
+      cmd: inJail(jail, [bun, import.meta.path, "--cell", ownProcessNamespace()], {
+        cwd: "/",
+        env,
+        seconds: aDay,
+        core,
+      }),
       cwd: "/",
       env: jail.startsWith("a unit") ? process.env : env,
       stdin: "pipe",
@@ -262,7 +328,11 @@ function endEverything(jail: Jail) {
   for (const pid of running) endGroup(pid);
   if (!jail.startsWith("a unit")) return;
   const manager = jail === "a unit of the user's systemd" ? ["systemctl", "--user"] : ["sudo", "-n", "systemctl"];
-  Bun.spawnSync({ cmd: [...manager, "stop", `trimmed-against-whole-${process.pid}-*`], stdout: "ignore", stderr: "ignore" });
+  Bun.spawnSync({
+    cmd: [...manager, "stop", `trimmed-against-whole-${process.pid}-*`],
+    stdout: "ignore",
+    stderr: "ignore",
+  });
 }
 
 const signalNames = new Map(Object.entries(constants.signals).map(([name, number]) => [128 + number, name]));
@@ -272,9 +342,14 @@ function withSignalNamed(ran: Ran): Ran {
   return signal ? { ...ran, exitCode: null, signal } : ran;
 }
 
-const isSame = (one: Ran, other: Ran) => one.stdout === other.stdout && one.stderr === other.stderr && one.exitCode === other.exitCode && one.signal === other.signal;
+const isSame = (one: Ran, other: Ran) =>
+  one.stdout === other.stdout &&
+  one.stderr === other.stderr &&
+  one.exitCode === other.exitCode &&
+  one.signal === other.signal;
 
-const cut = (text: string, length = 2000) => (text.length <= length ? text : `${text.slice(0, length)}\n.. ${text.length - length} more characters`);
+const cut = (text: string, length = 2000) =>
+  text.length <= length ? text : `${text.slice(0, length)}\n.. ${text.length - length} more characters`;
 
 const shortened = (ran: Ran): Ran => ({ ...ran, stdout: cut(ran.stdout), stderr: cut(ran.stderr) });
 
@@ -298,7 +373,12 @@ const callsEval = `if (globalThis.neverSetByAnyProgram) (0, eval)("0");\n`;
 
 function removedFeaturesOf(executable: string, model: FeatureModel): FeatureName[] | undefined {
   const removed = readRemovedFeatures(executable);
-  return removed && model.features.filter(feature => removed.includes(feature.index) && feature.enteredFrom === "program").map(feature => feature.name);
+  return (
+    removed &&
+    model.features
+      .filter(feature => removed.includes(feature.index) && feature.enteredFrom === "program")
+      .map(feature => feature.name)
+  );
 }
 
 class Bench {
@@ -347,23 +427,43 @@ class Bench {
       rmSync(join(this.folder, name), { recursive: true, force: true });
       mkdirSync(join(this.folder, name), { recursive: true });
     }
-    if (this.program.workingDirectory) cpSync(this.program.workingDirectory, join(this.folder, "cwd"), { recursive: true });
+    if (this.program.workingDirectory)
+      cpSync(this.program.workingDirectory, join(this.folder, "cwd"), { recursive: true });
   }
 
   flags(how: "whole" | "trimmed" | "blocked", without: readonly string[] = []): string[] {
-    const trims = how === "whole" ? [] : ["--trim", "--explain=trim", ...(without.length > 0 ? ["--trim-without=" + without.join(",")] : [])];
+    const trims =
+      how === "whole"
+        ? []
+        : ["--trim", "--explain=trim", ...(without.length > 0 ? ["--trim-without=" + without.join(",")] : [])];
     const entries = how === "blocked" ? [this.entry, join(this.folder, "calls-eval.js")] : [this.entry];
-    return ["build", "--compile", "--aot", ...trims, ...this.settings.buildFlags, ...(this.program.flags ?? []), ...entries];
+    return [
+      "build",
+      "--compile",
+      "--aot",
+      ...trims,
+      ...this.settings.buildFlags,
+      ...(this.program.flags ?? []),
+      ...entries,
+    ];
   }
 
-  async jailed(command: string[], cwd: string, env: Record<string, string | undefined>, seconds: number, stdin?: string): Promise<Ran> {
+  async jailed(
+    command: string[],
+    cwd: string,
+    env: Record<string, string | undefined>,
+    seconds: number,
+    stdin?: string,
+  ): Promise<Ran> {
     const { jail, bun } = this.settings;
     const started = performance.now();
     const ran =
       jail === "none"
         ? await spawned(inJail(jail, command, { cwd, env, seconds, core: this.core }), cwd, env, seconds, stdin)
         : await inACell(jail, bun, this.core, { cmd: command, cwd, env, seconds, stdin });
-    return performance.now() - started >= seconds * 1000 ? { ...ran, exitCode: null, signal: "SIGKILL" } : withSignalNamed(ran);
+    return performance.now() - started >= seconds * 1000
+      ? { ...ran, exitCode: null, signal: "SIGKILL" }
+      : withSignalNamed(ran);
   }
 
   async build(how: "whole" | "trimmed" | "blocked", saveAs: string, without: string[] = []): Promise<Ran> {
@@ -434,14 +534,17 @@ export async function compare(program: Program, settings: Settings, folder: stri
     seconds: Math.round((performance.now() - started) / 100) / 10,
   });
   if (program.setAside) return result({ verdict: "set aside", why: program.setAside });
-  if (program.mayStartProcesses && !settings.jail.startsWith("a unit")) return result({ verdict: "set aside", why: "may start processes, and there is no cgroup to hold them here" });
+  if (program.mayStartProcesses && !settings.jail.startsWith("a unit"))
+    return result({ verdict: "set aside", why: "may start processes, and there is no cgroup to hold them here" });
   rmSync(folder, { recursive: true, force: true });
   try {
     const bench = new Bench(program, settings, folder, core);
 
     const builtWhole = await bench.build("whole", "whole");
     if (builtWhole.exitCode !== 0) {
-      const error = builtWhole.signal ? `the build ended with ${builtWhole.signal}` : (builtWhole.stderr.split("\n").find(line => line.startsWith("error")) ?? "");
+      const error = builtWhole.signal
+        ? `the build ended with ${builtWhole.signal}`
+        : (builtWhole.stderr.split("\n").find(line => line.startsWith("error")) ?? "");
       return result({ verdict: "set aside", why: "does not compile", detail: cut(error, 200) });
     }
     const wholeBytes = statSync(join(folder, "whole")).size;
@@ -451,32 +554,80 @@ export async function compare(program: Program, settings: Settings, folder: stri
 
     const differs = (why: string, rest: Partial<Result>): Result => {
       const entry = bench.keepSources();
-      const build = (how: "whole" | "trimmed") => [settings.bun, ...bench.flags(how, how === "trimmed" ? settings.wronglyLeftOut : []).map(flag => (flag === bench.entry ? entry : flag)), "--outfile", how].map(quoted).join(" ");
+      const build = (how: "whole" | "trimmed") =>
+        [
+          settings.bun,
+          ...bench
+            .flags(how, how === "trimmed" ? settings.wronglyLeftOut : [])
+            .map(flag => (flag === bench.entry ? entry : flag)),
+          "--outfile",
+          how,
+        ]
+          .map(quoted)
+          .join(" ");
       const run = (how: string) => [`./${how}`, ...(program.args ?? [])].map(quoted).join(" ");
       const text = program.files?.()[program.entry];
-      return result({ verdict: "differs", why, wholeBytes, whole: shortened(whole), text: text && text.length < 4000 ? text : undefined, repro: `${build("whole")} && ${build("trimmed")}; ${run("whole")}; ${run("trimmed")}`, ...rest });
+      return result({
+        verdict: "differs",
+        why,
+        wholeBytes,
+        whole: shortened(whole),
+        text: text && text.length < 4000 ? text : undefined,
+        repro: `${build("whole")} && ${build("trimmed")}; ${run("whole")}; ${run("trimmed")}`,
+        ...rest,
+      });
     };
 
     const builtTrimmed = await bench.build("trimmed", "trimmed", settings.wronglyLeftOut);
     const world = /^aot: trim: (.*)$/m.exec(builtTrimmed.stderr)?.[1] ?? "";
-    if (builtTrimmed.signal === "SIGKILL") return result({ verdict: "set aside", why: "the trimmed build does not end" });
-    if (builtTrimmed.exitCode !== 0) return differs("the trimmed build fails", { world, leftOut: [], trimmed: shortened(builtTrimmed) });
+    if (builtTrimmed.signal === "SIGKILL")
+      return result({ verdict: "set aside", why: "the trimmed build does not end" });
+    if (builtTrimmed.exitCode !== 0)
+      return differs("the trimmed build fails", { world, leftOut: [], trimmed: shortened(builtTrimmed) });
     const removed = removedFeaturesOf(join(folder, "trimmed"), settings.model);
     const leftOut = removed ?? [];
     const trimmedBytes = statSync(join(folder, "trimmed")).size;
 
     const trimmed = await bench.run("trimmed");
-    if (isSame(whole, trimmed)) return result({ verdict: "same", world, exitCode: whole.exitCode, signal: whole.signal, wholeBytes, trimmedBytes, featuresLeftOut: leftOut.length });
+    if (isSame(whole, trimmed))
+      return result({
+        verdict: "same",
+        world,
+        exitCode: whole.exitCode,
+        signal: whole.signal,
+        wholeBytes,
+        trimmedBytes,
+        featuresLeftOut: leftOut.length,
+      });
 
     await bench.build("whole", "whole");
-    if (!isSame(whole, await bench.run("whole")) || !isSame(whole, await bench.run("whole"))) return result({ verdict: "set aside", why: "not the same each time" });
+    if (!isSame(whole, await bench.run("whole")) || !isSame(whole, await bench.run("whole")))
+      return result({ verdict: "set aside", why: "not the same each time" });
     rmSync(join(folder, "whole"));
-    if (isSame(whole, await bench.run("trimmed"))) return result({ verdict: "set aside", why: "trimmed differs only sometimes", detail: firstDifference(whole, trimmed), world });
+    if (isSame(whole, await bench.run("trimmed")))
+      return result({
+        verdict: "set aside",
+        why: "trimmed differs only sometimes",
+        detail: firstDifference(whole, trimmed),
+        world,
+      });
 
-    const sentence = /--trim removed (.*?) from this executable, but the program needs it\.(?:[^\n]*?number: (\d+))?/s.exec(trimmed.stderr);
-    const thrown = /was removed by --trim because your code never uses it by name\.[^\n]* To keep it, add "([\w-]+)" to compile\.trim\.allow[^\n]*\n\s*code: "ERR_FEATURE_REMOVED"/.exec(trimmed.stderr);
-    const named = (sentence && featureWithText(sentence[1], settings.model)) ?? (thrown && onlyFeatureOf(thrown[1], settings.model));
-    const features = named ? [named] : settings.findsFeature && removed ? await bench.smallestSetThatDiffers(leftOut, whole) : undefined;
+    const sentence =
+      /--trim removed (.*?) from this executable, but the program needs it\.(?:[^\n]*?number: (\d+))?/s.exec(
+        trimmed.stderr,
+      );
+    const thrown =
+      /was removed by --trim because your code never uses it by name\.[^\n]* To keep it, add "([\w-]+)" to compile\.trim\.allow[^\n]*\n\s*code: "ERR_FEATURE_REMOVED"/.exec(
+        trimmed.stderr,
+      );
+    const named =
+      (sentence && featureWithText(sentence[1], settings.model)) ??
+      (thrown && onlyFeatureOf(thrown[1], settings.model));
+    const features = named
+      ? [named]
+      : settings.findsFeature && removed
+        ? await bench.smallestSetThatDiffers(leftOut, whole)
+        : undefined;
     return differs(firstDifference(whole, trimmed), {
       world,
       leftOut,
@@ -484,7 +635,13 @@ export async function compare(program: Program, settings: Settings, folder: stri
       trimmed: shortened(trimmed),
       reportNumber: sentence?.[2] ? Number(sentence[2]) : undefined,
       features: features ?? undefined,
-      detail: named ? undefined : features === undefined ? "no feature found" : features.length === 0 ? "not by a feature: it only differs where --trim is not blocked" : undefined,
+      detail: named
+        ? undefined
+        : features === undefined
+          ? "no feature found"
+          : features.length === 0
+            ? "not by a feature: it only differs where --trim is not blocked"
+            : undefined,
     });
   } catch (error) {
     return result({ verdict: "set aside", why: "the runner failed", detail: cut(String(error), 300) });
@@ -495,7 +652,10 @@ export async function compare(program: Program, settings: Settings, folder: stri
 
 export function described(result: Result): string {
   const lines = [`DIFFERS ${result.corpus} ${result.name}: ${result.why}`];
-  const told = (ran: Ran | undefined) => (ran ? `exit ${ran.exitCode ?? ran.signal}, stdout ${ran.stdout.length}, stderr ${ran.stderr.length}: ${JSON.stringify(cut(ran.stderr.trim().split("\n")[0] ?? "", 240))}` : "");
+  const told = (ran: Ran | undefined) =>
+    ran
+      ? `exit ${ran.exitCode ?? ran.signal}, stdout ${ran.stdout.length}, stderr ${ran.stderr.length}: ${JSON.stringify(cut(ran.stderr.trim().split("\n")[0] ?? "", 240))}`
+      : "";
   lines.push(`  whole    ${told(result.whole)}`, `  trimmed  ${told(result.trimmed)}`);
   lines.push(`  trim     ${result.world}`);
   if (result.reportNumber !== undefined) lines.push(`  number   ${result.reportNumber}`);
@@ -507,11 +667,17 @@ export function described(result: Result): string {
 }
 
 async function compareAndShrink(program: Program, settings: Settings, folder: string, core?: string): Promise<Result> {
-  const first = await compare(program, { ...settings, findsFeature: settings.findsFeature && !program.smaller }, folder, core);
+  const first = await compare(
+    program,
+    { ...settings, findsFeature: settings.findsFeature && !program.smaller },
+    folder,
+    core,
+  );
   if (first.verdict !== "differs" || !program.smaller) return first;
-  const stillDiffers = async (candidate: Program) => (await compare(candidate, { ...settings, findsFeature: false }, folder, core)).verdict === "differs";
+  const stillDiffers = async (candidate: Program) =>
+    (await compare(candidate, { ...settings, findsFeature: false }, folder, core)).verdict === "differs";
   let smallest = program;
-  for (let isSmaller = true; isSmaller; ) {
+  for (let isSmaller = true; isSmaller;) {
     isSmaller = false;
     for (const candidate of smallest.smaller?.() ?? []) {
       if (!(await stillDiffers(candidate))) continue;
@@ -525,7 +691,8 @@ async function compareAndShrink(program: Program, settings: Settings, folder: st
 }
 
 function availableMemory(): number {
-  const found = existsSync("/proc/meminfo") && /^MemAvailable:\s+(\d+) kB$/m.exec(readFileSync("/proc/meminfo", "utf8"));
+  const found =
+    existsSync("/proc/meminfo") && /^MemAvailable:\s+(\d+) kB$/m.exec(readFileSync("/proc/meminfo", "utf8"));
   return found ? Number(found[1]) * 1024 : freemem();
 }
 
@@ -542,13 +709,18 @@ function processesOfThisUser(): number {
   return count;
 }
 
-const hasRoom = (settings: Settings) => loadavg()[0] < settings.highestLoad && availableMemory() >= settings.leastMemory;
+const hasRoom = (settings: Settings) =>
+  loadavg()[0] < settings.highestLoad && availableMemory() >= settings.leastMemory;
 
 export const aQuarterOfTheMemory = () => totalmem() / 4;
 
 export const coresOfTheMachine = () => cpus().length;
 
-export async function compareAll(programs: Iterable<Program>, settings: Settings, each: (result: Result) => void): Promise<void> {
+export async function compareAll(
+  programs: Iterable<Program>,
+  settings: Settings,
+  each: (result: Result) => void,
+): Promise<void> {
   const queue = programs[Symbol.iterator]();
   let number = 0;
   let tooMany = 0;
@@ -572,7 +744,10 @@ export async function compareAll(programs: Iterable<Program>, settings: Settings
     clearInterval(watchdog);
     endEverything(settings.jail);
   }
-  if (tooMany) throw new Error(`stopped: this user has ${tooMany} processes, more than ${settings.mostProcesses}; every program that was running has been ended`);
+  if (tooMany)
+    throw new Error(
+      `stopped: this user has ${tooMany} processes, more than ${settings.mostProcesses}; every program that was running has been ended`,
+    );
 }
 
 export class Tally {

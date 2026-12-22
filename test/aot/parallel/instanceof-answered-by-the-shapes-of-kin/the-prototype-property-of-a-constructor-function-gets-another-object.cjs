@@ -1,11 +1,18 @@
 // `F.prototype = other`, out of the build's sight, between the turns: the objects made before are no F any more, those made behind are; and a prototype object is laid below another's.
-function Atom(name) { this.name = name; }
-function Num(value) { this.value = value; }
-function Ref(name) { this.name = name; }
+function Atom(name) {
+  this.name = name;
+}
+function Num(value) {
+  this.value = value;
+}
+function Ref(name) {
+  this.name = name;
+}
 const kinds = JSON.parse("[0,1,2,0,1,2,0,1,2]");
 const terms = kinds.map((kind, i) => (kind === 0 ? new Atom(i) : kind === 1 ? new Num(i) : new Ref(i)));
 const named = text => JSON.parse('"' + text + '"');
-const lay = Object[named("setPrototypeOf")], set = Reflect[named("set")];
+const lay = Object[named("setPrototypeOf")],
+  set = Reflect[named("set")];
 function count() {
   let sum = 0;
   for (let i = 0; i < terms.length; i++) {

@@ -22,11 +22,21 @@ function meddle(list: any[], how: number): void {
   else if (how === 4) list[1] = 0.25;
   else if (how === 5) delete list[2];
 }
-function make(): number[] { return [1, 2, 3, 4]; }
+function make(): number[] {
+  return [1, 2, 3, 4];
+}
 const numbers = [5, 2.5, NaN, -0, 2147483648, -1];
 const values: unknown[] = ["text", 1, 0.5, null, undefined, NaN];
 
-function readThenFilledInLoop(n: number, x: unknown) { const t: any[] = [1, 2, 3, 4]; let out = ""; for (let k = 0; k < n; k++) { out += text(t[k & 3]) + ","; if (k === 2) t.fill(x); } return out; }
+function readThenFilledInLoop(n: number, x: unknown) {
+  const t: any[] = [1, 2, 3, 4];
+  let out = "";
+  for (let k = 0; k < n; k++) {
+    out += text(t[k & 3]) + ",";
+    if (k === 2) t.fill(x);
+  }
+  return out;
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("readThenFilledInLoop", i, readThenFilledInLoop(8, values[i]));

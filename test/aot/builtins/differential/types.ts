@@ -58,7 +58,8 @@ function valuesInState(value: object, state: ObjectState, slot: DumpedSlot): unk
     default:
       return unreachable(slot.contentsSlot);
   }
-  if (slot.name === "reason") return state.internals.filter(internal => internal.slot === "Reason").map(({ value }) => value);
+  if (slot.name === "reason")
+    return state.internals.filter(internal => internal.slot === "Reason").map(({ value }) => value);
   const own = state.descriptors.get(slot.name);
   if (own && Object.hasOwn(own, "value")) return [own.value];
   const named = state.internals.filter(internal => internal.slot === "State" && internal.name === slot.name);
@@ -84,11 +85,19 @@ export function includesSame(values: readonly unknown[], value: unknown): boolea
   return values.some(other => Object.is(other, value) || (other === 0 && value === 0));
 }
 
-export function isContentOf(origin: Origin | undefined, declared: DumpedOperand): origin is Extract<Origin, { kind: "Content" }> {
+export function isContentOf(
+  origin: Origin | undefined,
+  declared: DumpedOperand,
+): origin is Extract<Origin, { kind: "Content" }> {
   return origin?.kind === "Content" && covers(declared, origin.operand);
 }
 
-export function isInSlot({ realm, run }: TypeContext, value: unknown, declared: DumpedOperand, slotToken: string): boolean {
+export function isInSlot(
+  { realm, run }: TypeContext,
+  value: unknown,
+  declared: DumpedOperand,
+  slotToken: string,
+): boolean {
   const slot = realm.table.slots.get(slotToken);
   if (!slot) return false;
   let isReadable = true;
@@ -104,7 +113,12 @@ export function isInSlot({ realm, run }: TypeContext, value: unknown, declared: 
   return !isReadable && origin === undefined;
 }
 
-export function isIteratedFrom(context: TypeContext, value: unknown, declared: DumpedOperand, isSettled: boolean): boolean {
+export function isIteratedFrom(
+  context: TypeContext,
+  value: unknown,
+  declared: DumpedOperand,
+  isSettled: boolean,
+): boolean {
   if (!isObject(value)) return true;
   const { log } = context.run;
   const origin = log.originOf(value);
@@ -137,7 +151,9 @@ function instanceClassOfReceiver(realm: Realm, receiver: unknown): string | unde
   if (typeof receiver !== "function") return realm.classesOf(receiver)[0];
   const description = realm.table.dump.classes.find(({ constructor }) => realm.valueOf(constructor) === receiver);
   if (description) return description.token;
-  const prototype: unknown = types.isProxy(receiver) ? undefined : Reflect.getOwnPropertyDescriptor(receiver, "prototype")?.value;
+  const prototype: unknown = types.isProxy(receiver)
+    ? undefined
+    : Reflect.getOwnPropertyDescriptor(receiver, "prototype")?.value;
   return isObject(prototype) ? realm.classesOf(Object.create(prototype))[0] : undefined;
 }
 
@@ -157,18 +173,23 @@ function findInstanceMismatch(
     Reflect.getOwnPropertyDescriptor(value, "name")?.value === "" &&
     !Object.hasOwn(value, "prototype");
   const canRecognize =
-    !mayBeBoundUnseen && (hasBrand || isObject(realm.valueOf(description?.prototype ?? null)) || classes.includes(part.class));
+    !mayBeBoundUnseen &&
+    (hasBrand || isObject(realm.valueOf(description?.prototype ?? null)) || classes.includes(part.class));
   // Whatever its prototype is, an object that no other class claims is an ordinary object.
-  const isOrdinary = part.class === "Object" && typeof value === "object" && (classes.length === 0 || classes[0] === "Object");
-  if (canRecognize && !isOrdinary && !classes.includes(part.class)) return `${describeClass(realm, value)} is no ${part.class}`;
+  const isOrdinary =
+    part.class === "Object" && typeof value === "object" && (classes.length === 0 || classes[0] === "Object");
+  if (canRecognize && !isOrdinary && !classes.includes(part.class))
+    return `${describeClass(realm, value)} is no ${part.class}`;
   for (const { slot: slotToken, type } of part.contents) {
     const slot = realm.table.slots.get(slotToken);
     // A promise is resolved with a value: it takes on what a thenable settles to.
-    if (slotToken === "PromiseValue" && type.parts.some(inner => inner.part !== "Instance" && inner.part !== "Layout")) continue;
+    if (slotToken === "PromiseValue" && type.parts.some(inner => inner.part !== "Instance" && inner.part !== "Layout"))
+      continue;
     const held = slot && currentValuesInSlot(run, value, slot);
     for (const content of held ?? []) {
       const mismatch = findMismatch(context, type, content);
-      if (mismatch !== undefined && !context.isStoredInResultSlot?.(slotToken, content)) return `in ${slotToken}: ${mismatch}`;
+      if (mismatch !== undefined && !context.isStoredInResultSlot?.(slotToken, content))
+        return `in ${slotToken}: ${mismatch}`;
     }
   }
   return undefined;
@@ -193,7 +214,8 @@ function describeClass(realm: Realm, value: object): string {
 
 function findTupleMismatch(context: TypeContext, value: object, layout: DumpedLayout): string | undefined {
   if (!Array.isArray(value)) return `${layout.token} is an array`;
-  if (value.length !== layout.fields.length) return `${layout.token} has ${layout.fields.length} elements, found ${value.length}`;
+  if (value.length !== layout.fields.length)
+    return `${layout.token} has ${layout.fields.length} elements, found ${value.length}`;
   for (const [index, field] of layout.fields.entries()) {
     const mismatch = findMismatch(context, field.type, value[index]);
     if (mismatch !== undefined) return `in ${layout.token}[${index}]: ${mismatch}`;
@@ -202,7 +224,8 @@ function findTupleMismatch(context: TypeContext, value: object, layout: DumpedLa
 }
 
 function findRecordMismatch(context: TypeContext, value: object, layout: DumpedLayout): string | undefined {
-  if (types.isProxy(value) || typeof value === "function" || Array.isArray(value)) return `${layout.token} is an ordinary object`;
+  if (types.isProxy(value) || typeof value === "function" || Array.isArray(value))
+    return `${layout.token} is an ordinary object`;
   const keys = Reflect.ownKeys(value);
   let matched = 0;
   for (const field of layout.fields) {
@@ -240,8 +263,12 @@ function findPartMismatch(context: TypeContext, part: DumpedTypePart, value: unk
     case "IteratedValues":
       return isIteratedFrom(context, value, part.operand, part.isSettled) ? undefined : "the operand does not yield it";
     case "CallbackResult": {
-      const isLogged = operandValuesOf(run, part.operand).every(callee => typeof callee !== "function" || run.log.isProxy(callee));
-      return !isLogged || includesSame(resultsOfCalls(run, part.operand), value) ? undefined : "the callback did not return it";
+      const isLogged = operandValuesOf(run, part.operand).every(
+        callee => typeof callee !== "function" || run.log.isProxy(callee),
+      );
+      return !isLogged || includesSame(resultsOfCalls(run, part.operand), value)
+        ? undefined
+        : "the callback did not return it";
     }
     case "Prototype":
       return operandValuesOf(run, part.operand).some(operand => prototypeBefore(run, operand) === value)
@@ -260,7 +287,9 @@ function findPartMismatch(context: TypeContext, part: DumpedTypePart, value: unk
     }
     case "TypedArrayOfReceiverElementType": {
       const expected = typedArrayClassOf(realm, run.receiver);
-      return typedArrayClassOf(realm, value) === expected ? undefined : `${describeClass(realm, value)} is no ${expected}`;
+      return typedArrayClassOf(realm, value) === expected
+        ? undefined
+        : `${describeClass(realm, value)} is no ${expected}`;
     }
     case "Layout": {
       const layout = realm.table.layouts.get(part.layout)!;
@@ -294,7 +323,9 @@ export function findPrimitiveMismatch(type: DumpedType, value: unknown): string 
       if (type.integers === null) return undefined;
       const { minimum, maximum } = type.integers;
       const isInRange = Number.isInteger(value) && !Object.is(value, -0) && value >= minimum && value <= maximum;
-      return isInRange ? undefined : `${Object.is(value, -0) ? "-0" : value} is outside the integers ${minimum} to ${maximum}`;
+      return isInRange
+        ? undefined
+        : `${Object.is(value, -0) ? "-0" : value} is outside the integers ${minimum} to ${maximum}`;
     }
     case "object":
       return type.primitives.includes("Null") ? undefined : "null";
@@ -304,8 +335,19 @@ export function findPrimitiveMismatch(type: DumpedType, value: unknown): string 
 }
 
 // Any value, but the objects that native code makes among them, and all that those hold, are of the classes that the type lists. What an operand brought is the program's.
-function findObjectOfUnlistedClass(context: TypeContext, type: DumpedType, value: unknown, depth: number): string | undefined {
-  if (!isObject(value) || depth > maxPlainDataDepth || context.visited.has(value) || context.run.log.originOf(value) !== undefined) return undefined;
+function findObjectOfUnlistedClass(
+  context: TypeContext,
+  type: DumpedType,
+  value: unknown,
+  depth: number,
+): string | undefined {
+  if (
+    !isObject(value) ||
+    depth > maxPlainDataDepth ||
+    context.visited.has(value) ||
+    context.run.log.originOf(value) !== undefined
+  )
+    return undefined;
   const mismatch = findMismatch(context, { ...type, isAnything: false, isMadeOfListedClasses: false }, value);
   if (mismatch !== undefined) return `${mismatch}, which is of none of the classes that the type lists`;
   context.visited.add(value);

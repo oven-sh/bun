@@ -12,5 +12,5 @@ test("a", async () => {
   spy.mockRestore();
   console.log("restored", services.name(), consumer.call());
   console.log("held", held.name());
-  console.log("f", (await import("./f.cjs") as any).name());
+  console.log("f", ((await import("./f.cjs")) as any).name());
 });

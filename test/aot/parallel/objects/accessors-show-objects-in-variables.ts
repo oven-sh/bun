@@ -7,7 +7,12 @@ interface Counted {
 }
 let counted: Counted = { id: 0, count: 1 };
 function readsThroughGetter(id: number): Counted {
-  const other = { name: "other", get count(): number | undefined { return counted.count; } };
+  const other = {
+    name: "other",
+    get count(): number | undefined {
+      return counted.count;
+    },
+  };
   const made: Counted = { id };
   counted = made;
   const count = other.count;
@@ -22,7 +27,15 @@ interface Weighed {
 }
 let weighed: Weighed = { id: 0, weight: 1 };
 function storesThroughSetter(id: number): Weighed {
-  const other = { name: "other", get weight() { return 1; }, set weight(value: number) { seen.push(value + " " + weighed.weight); } };
+  const other = {
+    name: "other",
+    get weight() {
+      return 1;
+    },
+    set weight(value: number) {
+      seen.push(value + " " + weighed.weight);
+    },
+  };
   const made: Weighed = { id };
   weighed = made;
   other.weight = 3;
@@ -36,7 +49,12 @@ interface Measured {
 }
 let measured: Measured = { id: 0, width: 1 };
 function failsInStore(id: number): Measured {
-  const other: any = { name: "other", get width() { return 1; } };
+  const other: any = {
+    name: "other",
+    get width() {
+      return 1;
+    },
+  };
   const made: Measured = { id };
   measured = made;
   other.width = 3;

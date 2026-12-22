@@ -1,1 +1,2 @@
-export const both = "es", kept = "es";
+export const both = "es",
+  kept = "es";

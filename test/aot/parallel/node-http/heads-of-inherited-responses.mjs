@@ -25,7 +25,12 @@ class StormWarning extends Bulletin {
 const Fog = function () {};
 Fog.prototype = Object.create(ServerResponse.prototype, { sight: { value: 40, writable: true, configurable: true } });
 
-const question = (method, minor) => ({ method, httpVersionMajor: 1, httpVersionMinor: minor, headers: { host: "lighthouse" } });
+const question = (method, minor) => ({
+  method,
+  httpVersionMajor: 1,
+  httpVersionMinor: minor,
+  headers: { host: "lighthouse" },
+});
 const families = [
   minute => new Bulletin(question("GET", 1)).say("at " + minute),
   minute => new StormWarning(question(minute % 10 ? "GET" : "HEAD", 1), minute % 12),
@@ -51,7 +56,8 @@ for (let minute = 0; minute < 1440; minute++) {
   tide.letters += bulletin.letters ?? 0;
   tide.lines += bulletin.lines ?? 0;
   tide.force += bulletin.force ?? 0;
-  if (minute % 360 === 359) console.log(minute, JSON.stringify(tide), bulletin.getHeader("wind"), bulletin.statusMessage);
+  if (minute % 360 === 359)
+    console.log(minute, JSON.stringify(tide), bulletin.getHeader("wind"), bulletin.statusMessage);
 }
 
 // One bulletin of each family whose own names are laid over, taken away and laid again, one by one, between the reads of the library.
@@ -61,7 +67,11 @@ for (let family = 0; family < 3; family++) {
   for (const name of Object.getOwnPropertySymbols(bulletin)) {
     const held = bulletin[name];
     let looks = 0;
-    Object.defineProperty(bulletin, name, { get: () => (looks++, held), set: () => void (looks += 100), configurable: true });
+    Object.defineProperty(bulletin, name, {
+      get: () => (looks++, held),
+      set: () => void (looks += 100),
+      configurable: true,
+    });
     try {
       bulletin.setHeader("tide", "low");
       told += bulletin.hasHeader("Tide") && bulletin.getHeader("tide") === "low" ? "h" : "-";

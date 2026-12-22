@@ -1,1 +1,2 @@
-import { who } from "./dep.cjs"; export const viaUser = () => who;
+import { who } from "./dep.cjs";
+export const viaUser = () => who;

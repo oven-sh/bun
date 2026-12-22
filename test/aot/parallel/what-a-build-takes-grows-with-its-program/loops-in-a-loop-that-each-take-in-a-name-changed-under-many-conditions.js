@@ -13,7 +13,8 @@ const out = ['const given = JSON.parse("[3,0]");'];
 for (let copy = 0; copy < copies; copy++) {
   out.push(`function run${copy}(n, mask) {`, "  let y = 0, sum = 0;", "  for (let r = 0; r < n; r++) {");
   for (let at = 0; at < size; at++) out.push(`    if ((r + ${at}) & mask) y = (y + ${at & 7}) | 0;`);
-  for (let at = 0; at < size; at++) out.push("    { let z = y; for (let i = 0; i < n; i++) z = (z + i) | 0; sum = (sum + z) | 0; }");
+  for (let at = 0; at < size; at++)
+    out.push("    { let z = y; for (let i = 0; i < n; i++) z = (z + i) | 0; sum = (sum + z) | 0; }");
   out.push("  }", "  return sum + y;", "}");
 }
 out.push("let told = 0;");

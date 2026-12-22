@@ -1,1 +1,3 @@
-globalThis.begins?.(); await globalThis.gate; export const text = "t";
+globalThis.begins?.();
+await globalThis.gate;
+export const text = "t";

@@ -6,7 +6,12 @@ test("it", async () => {
   vi.doUnmock("./part.mjs");
   said.push(user.look());
   vi.doMock("./part.mjs", () => ({ a: 6 }));
-  said.push(await import("./fails.mjs").then(() => "loaded", error => error.name));
+  said.push(
+    await import("./fails.mjs").then(
+      () => "loaded",
+      error => error.name,
+    ),
+  );
   vi.doUnmock("./part.mjs");
   said.push(user.look());
   for (const a of [7, 8, 9]) {

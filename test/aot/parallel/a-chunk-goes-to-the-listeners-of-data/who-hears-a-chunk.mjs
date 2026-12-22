@@ -121,12 +121,16 @@ say("== an emit of the class");
   stream.destroy();
   await tick();
 }
-await turn("rejections are captured", stream => {
-  stream.on("data", async chunk => {
-    say("  heard", chunk);
-    if (chunk === "b") throw new Error("rejected at b");
-  });
-}, { captureRejections: true });
+await turn(
+  "rejections are captured",
+  stream => {
+    stream.on("data", async chunk => {
+      say("  heard", chunk);
+      if (chunk === "b") throw new Error("rejected at b");
+    });
+  },
+  { captureRejections: true },
+);
 await turn("events that the program has replaced", stream => {
   stream.on("data", chunk => say("  the old one heard", chunk));
   stream._events = { __proto__: null, data: chunk => say("  the new one heard", chunk) };
@@ -147,7 +151,7 @@ await turn("read by hand beside a listener of data that came and went", stream =
   stream.off("data", gone);
   stream.pause();
   stream.on("readable", () => {
-    for (let chunk; (chunk = stream.read()) !== null; ) say("  read", chunk);
+    for (let chunk; (chunk = stream.read()) !== null;) say("  read", chunk);
   });
 });
 

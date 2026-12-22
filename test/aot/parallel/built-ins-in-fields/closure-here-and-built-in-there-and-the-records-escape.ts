@@ -6,7 +6,8 @@ function run(table: Table, times: number): number {
   return sum;
 }
 function main() {
-  const own: Table = { handler: x => x + 3, bias: 1 }, native: Table = { handler: Math.abs, bias: 1 };
+  const own: Table = { handler: x => x + 3, bias: 1 },
+    native: Table = { handler: Math.abs, bias: 1 };
   (globalThis as any).tables = [own, native];
   console.log(run(own, 1000), run(native, 1000));
   (0, eval)("tables[1].handler = x => x * 2; tables[0].bias = 'b'");

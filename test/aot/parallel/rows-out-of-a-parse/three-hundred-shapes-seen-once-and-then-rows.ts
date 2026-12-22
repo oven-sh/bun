@@ -1,6 +1,9 @@
 // Three hundred objects, each of a shape of its own that ends in a name of Row, come in front of the rows. None of them has a plan, and none takes a place that a plan needs.
 // COUNTER: ObjectsParsedIntoRecords >= 240
-interface Row { id: number; name: string }
+interface Row {
+  id: number;
+  name: string;
+}
 let odd = 0;
 for (let i = 0; i < 300; i++) {
   const one: any = JSON.parse('{"k' + i + '":' + i + ',"name":"x"}');

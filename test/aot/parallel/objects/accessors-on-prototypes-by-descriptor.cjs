@@ -79,7 +79,13 @@ const watched = new Proxy(new Jar(1), {
   },
 });
 watched.level = 2;
-tell(watched.level, seen.join(), Reflect.get(Jar.prototype, "level", { _level: -0 }) === 0, Reflect.set(Jar.prototype, "level", 8, bare), bare._level);
+tell(
+  watched.level,
+  seen.join(),
+  Reflect.get(Jar.prototype, "level", { _level: -0 }) === 0,
+  Reflect.set(Jar.prototype, "level", 8, bare),
+  bare._level,
+);
 
 const below = Object.create(jar);
 below.level = 1;

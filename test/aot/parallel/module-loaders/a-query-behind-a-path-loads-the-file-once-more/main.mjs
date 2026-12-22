@@ -12,9 +12,18 @@ import { bump as bumpFirst, read as readFirst } from "./lib/counter.mjs?first";
 import { handedOn } from "./lib/hands-on.mjs";
 import typed, { where as whereTyped } from "./lib/typed.ts?one";
 
-const show = module => [module.order, module.url, module.path, module.file, module.dir, module.main, module.shared].join(" ");
-for (const module of [plain, first, second, withoutExtension, emptyQuery, twoMarks, otherCase]) console.log(show(module));
-console.log(first === firstAgain, first === withoutExtension, first === plain, first === second, emptyQuery === plain, otherCase === first);
+const show = module =>
+  [module.order, module.url, module.path, module.file, module.dir, module.main, module.shared].join(" ");
+for (const module of [plain, first, second, withoutExtension, emptyQuery, twoMarks, otherCase])
+  console.log(show(module));
+console.log(
+  first === firstAgain,
+  first === withoutExtension,
+  first === plain,
+  first === second,
+  emptyQuery === plain,
+  otherCase === first,
+);
 
 bumpFirst();
 bumpFirst();

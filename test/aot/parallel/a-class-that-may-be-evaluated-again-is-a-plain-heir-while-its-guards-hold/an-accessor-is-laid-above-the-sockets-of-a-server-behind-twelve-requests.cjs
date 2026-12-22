@@ -5,8 +5,14 @@ const said = [];
 function watch(holder) {
   let kept;
   Object.defineProperty(holder, "_readableState", {
-    get() { seen.push("read"); return kept; },
-    set(value) { seen.push("stored"); kept = value; },
+    get() {
+      seen.push("read");
+      return kept;
+    },
+    set(value) {
+      seen.push("stored");
+      kept = value;
+    },
     configurable: true,
   });
 }
@@ -23,7 +29,8 @@ const server = http.createServer((request, response) => {
 });
 server.listen(0, async () => {
   const port = server.address().port;
-  for (let turn = 0; turn < 24; turn++) await (await fetch(`http://127.0.0.1:${port}/`, { headers: { connection: "close" } })).text();
+  for (let turn = 0; turn < 24; turn++)
+    await (await fetch(`http://127.0.0.1:${port}/`, { headers: { connection: "close" } })).text();
   console.log(said.join(""));
   server.close();
 });

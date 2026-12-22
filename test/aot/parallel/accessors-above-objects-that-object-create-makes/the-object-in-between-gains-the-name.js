@@ -1,17 +1,30 @@
 const reply = {
-  get code() { return this.out.code; },
-  set code(value) { this.out.code = value; },
-  get sent() { return this.out.sent; },
-  get text() { return this.kept; },
+  get code() {
+    return this.out.code;
+  },
+  set code(value) {
+    this.out.code = value;
+  },
+  get sent() {
+    return this.out.sent;
+  },
+  get text() {
+    return this.kept;
+  },
   set text(value) {
     this.kept = value;
-    if (value == null) { this.code = 204; return; }
+    if (value == null) {
+      this.code = 204;
+      return;
+    }
     if (!this.sent) this.code = 200;
     this.size = value.length;
   },
 };
 class Server {
-  constructor() { this.reply = Object.create(reply); }
+  constructor() {
+    this.reply = Object.create(reply);
+  }
   make(out) {
     const made = Object.create(this.reply);
     made.server = this;

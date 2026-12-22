@@ -65,7 +65,15 @@ function run(stack: Stack, turns: number): string {
   return `${sum} ${stack.depth} ${stack.far} ${stack.items.join()}`;
 }
 for (let round = 0; round < 2; round++) {
-  console.log(climb(new Counter(9007199254740980, 0), 30), fall(new Counter(0, -9007199254740980), 30), both(new Counter(9007199254740981, -9007199254740983), 20));
-  console.log(climb(new Counter(0, 0), 30), fall(new Counter(0, 0), 30), both(new Counter(2147483640, -2147483640), 20));
+  console.log(
+    climb(new Counter(9007199254740980, 0), 30),
+    fall(new Counter(0, -9007199254740980), 30),
+    both(new Counter(9007199254740981, -9007199254740983), 20),
+  );
+  console.log(
+    climb(new Counter(0, 0), 30),
+    fall(new Counter(0, 0), 30),
+    both(new Counter(2147483640, -2147483640), 20),
+  );
   console.log(run(new Stack(), 12));
 }

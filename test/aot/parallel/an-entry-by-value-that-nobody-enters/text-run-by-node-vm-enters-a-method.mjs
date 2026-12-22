@@ -11,4 +11,8 @@ class Box {
 const box = new Box(2);
 console.log(box.twice());
 globalThis.kept = box;
-console.log(vm.runInThisContext("kept.twice()"), vm.runInNewContext("b.twice()", { b: box }), new Function("b", "return b.twice()")(box));
+console.log(
+  vm.runInThisContext("kept.twice()"),
+  vm.runInNewContext("b.twice()", { b: box }),
+  new Function("b", "return b.twice()")(box),
+);

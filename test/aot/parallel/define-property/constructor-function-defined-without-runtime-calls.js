@@ -5,11 +5,18 @@
 // COUNT: operations <= 60
 function describe(made, turn) {
   Object.defineProperty(made, "b", { value: turn, enumerable: true });
-  Object.defineProperty(made, "c", { get() { return 2; }, configurable: true });
+  Object.defineProperty(made, "c", {
+    get() {
+      return 2;
+    },
+    configurable: true,
+  });
   Object.defineProperty(made, "y", { value: turn, writable: true });
   Object.defineProperty(made, "z", { value: 3 });
 }
-function Made(turn) { describe(this, turn); }
+function Made(turn) {
+  describe(this, turn);
+}
 let sum = 0;
 for (let turn = 0; turn < 2000; turn++) {
   const made = new Made(turn);

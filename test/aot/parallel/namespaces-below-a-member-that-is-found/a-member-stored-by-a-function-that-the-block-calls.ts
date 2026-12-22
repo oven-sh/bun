@@ -1,4 +1,7 @@
-function lay(on: any) { on.Inner = { stored: true }; return 1; }
+function lay(on: any) {
+  on.Inner = { stored: true };
+  return 1;
+}
 namespace Outer {
   export const first = lay(Outer);
   export namespace Inner {

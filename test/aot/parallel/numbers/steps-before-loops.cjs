@@ -17,7 +17,8 @@ function twice(a, n) {
 }
 function up(a, n) {
   if (n < -100 || n > 100) return "far";
-  let i = n, s = 0;
+  let i = n,
+    s = 0;
   ++i;
   for (; i < a.length; i++) s += a[i] & 255;
   return s + ":" + show(i);
@@ -31,12 +32,23 @@ class Big {
     this.array = a;
   }
 }
-const lists = [() => [1, 2, 3, 4, 5, 6, 7, 8], () => [0.5, 2, 3.5, 4, 5, 6, 7, 8], () => [1, , 3, 4, , 6, 7, 8], () => new Int32Array(8).fill(9)];
+const lists = [
+  () => [1, 2, 3, 4, 5, 6, 7, 8],
+  () => [0.5, 2, 3.5, 4, 5, 6, 7, 8],
+  () => [1, , 3, 4, , 6, 7, 8],
+  () => new Int32Array(8).fill(9),
+];
 const numbers = [0, 1, 2, 3, 4, 5, 7, 8, -1, -0, 0.5, 3.5, NaN, undefined, -2147483648, -2147483647, -2147483649];
 for (let round = 0; round < 3; round++) {
   for (const list of lists) {
     for (const n of numbers) {
-      console.log(show(n), down(list(), n), twice(list(), n), up(list(), n), store(list(), 0, list(), 1, n > 6 ? 6 : n));
+      console.log(
+        show(n),
+        down(list(), n),
+        twice(list(), n),
+        up(list(), n),
+        store(list(), 0, list(), 1, n > 6 ? 6 : n),
+      );
     }
     const p = new Big(list());
     console.log(down(p.array, p.t), twice(p.array, p.t));

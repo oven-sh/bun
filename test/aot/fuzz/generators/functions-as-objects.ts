@@ -18,27 +18,105 @@ interface Definition {
 const definitions: Definition[] = [
   { name: "declaration", definition: "function f(a, b) { return n + 1; }", reference: "f", use: "f(1, 2)" },
   { name: "arrow", definition: "const f = (a, b) => n + 1;", reference: "f", use: "f(1, 2)" },
-  { name: "named-expression", definition: "const f = function g(a, b) { return n + 1; };", reference: "f", use: "f(1, 2)" },
-  { name: "literal-method", definition: "const o = { f(a, b) { return n + 1; } };", reference: "o.f", use: "o.f(1, 2)" },
+  {
+    name: "named-expression",
+    definition: "const f = function g(a, b) { return n + 1; };",
+    reference: "f",
+    use: "f(1, 2)",
+  },
+  {
+    name: "literal-method",
+    definition: "const o = { f(a, b) { return n + 1; } };",
+    reference: "o.f",
+    use: "o.f(1, 2)",
+  },
   { name: "literal-arrow", definition: "const o = { f: (a, b) => n + 1 };", reference: "o.f", use: "o.f(1, 2)" },
-  { name: "class-method", definition: "class C { f(a, b) { return n + 1; } } const o = new C();", reference: "o.f", use: "o.f(1, 2)" },
-  { name: "static-method", definition: "class C { static f(a, b) { return n + 1; } }", reference: "C.f", use: "C.f(1, 2)" },
-  { name: "field-arrow", definition: "class C { f = (a, b) => n + 1; } const o = new C();", reference: "o.f", use: "o.f(1, 2)" },
-  { name: "returned", definition: "const make = () => (a, b) => n + 1; const f = make();", reference: "f", use: "f(1, 2)" },
-  { name: "made-in-a-loop", definition: "const list = []; for (let i = 0; i < 3; i++) list.push((a, b) => n + i);", reference: "list[1]", use: "list[1](1, 2)" },
-  { name: "made-at-every-call", definition: "function outer() { function f(a, b) { return n + 1; } return f; }", reference: "outer()", use: "outer()(1, 2)" },
+  {
+    name: "class-method",
+    definition: "class C { f(a, b) { return n + 1; } } const o = new C();",
+    reference: "o.f",
+    use: "o.f(1, 2)",
+  },
+  {
+    name: "static-method",
+    definition: "class C { static f(a, b) { return n + 1; } }",
+    reference: "C.f",
+    use: "C.f(1, 2)",
+  },
+  {
+    name: "field-arrow",
+    definition: "class C { f = (a, b) => n + 1; } const o = new C();",
+    reference: "o.f",
+    use: "o.f(1, 2)",
+  },
+  {
+    name: "returned",
+    definition: "const make = () => (a, b) => n + 1; const f = make();",
+    reference: "f",
+    use: "f(1, 2)",
+  },
+  {
+    name: "made-in-a-loop",
+    definition: "const list = []; for (let i = 0; i < 3; i++) list.push((a, b) => n + i);",
+    reference: "list[1]",
+    use: "list[1](1, 2)",
+  },
+  {
+    name: "made-at-every-call",
+    definition: "function outer() { function f(a, b) { return n + 1; } return f; }",
+    reference: "outer()",
+    use: "outer()(1, 2)",
+  },
   { name: "async", definition: "async function f(a, b) { return n + 1; }", reference: "f", use: "await f(1, 2)" },
   { name: "generator", definition: "function* f(a, b) { yield n + 1; }", reference: "f", use: "f(1, 2).next().value" },
-  { name: "class", definition: "class f { constructor(a, b) { this.v = n + 1; } }", reference: "f", use: "new f(1, 2).v" },
-  { name: "accessor", definition: `const o = { get v() { return n + 1; } }; const f = Object.getOwnPropertyDescriptor(o, "v").get;`, reference: "f", use: "o.v" },
-  { name: "factory-literal-arrow", definition: "const make = () => ({ f: (a, b) => n + 1, g: (a, b) => 2 });", reference: "make().f", use: "make().f(1, 2)" },
-  { name: "factory-literal-kept", definition: "const make = () => ({ f: (a, b) => n + 1, g: (a, b) => 2 }); const o = make(), other = make(); other.f(1, 2);", reference: "o.f", use: "o.f(1, 2)" },
-  { name: "factory-literal-without-captures", definition: "const make = () => ({ f: (a, b) => 2, g: (a, b) => 3 }); const o = make(), other = make(); other.f(1, 2);", reference: "o.f", use: "o.f(1, 2) + n" },
-  { name: "arrow-over-its-object", definition: "const o = { v: 1, f: (a, b) => o.v + n };", reference: "o.f", use: "o.f(1, 2)" },
+  {
+    name: "class",
+    definition: "class f { constructor(a, b) { this.v = n + 1; } }",
+    reference: "f",
+    use: "new f(1, 2).v",
+  },
+  {
+    name: "accessor",
+    definition: `const o = { get v() { return n + 1; } }; const f = Object.getOwnPropertyDescriptor(o, "v").get;`,
+    reference: "f",
+    use: "o.v",
+  },
+  {
+    name: "factory-literal-arrow",
+    definition: "const make = () => ({ f: (a, b) => n + 1, g: (a, b) => 2 });",
+    reference: "make().f",
+    use: "make().f(1, 2)",
+  },
+  {
+    name: "factory-literal-kept",
+    definition:
+      "const make = () => ({ f: (a, b) => n + 1, g: (a, b) => 2 }); const o = make(), other = make(); other.f(1, 2);",
+    reference: "o.f",
+    use: "o.f(1, 2)",
+  },
+  {
+    name: "factory-literal-without-captures",
+    definition:
+      "const make = () => ({ f: (a, b) => 2, g: (a, b) => 3 }); const o = make(), other = make(); other.f(1, 2);",
+    reference: "o.f",
+    use: "o.f(1, 2) + n",
+  },
+  {
+    name: "arrow-over-its-object",
+    definition: "const o = { v: 1, f: (a, b) => o.v + n };",
+    reference: "o.f",
+    use: "o.f(1, 2)",
+  },
   { name: "module-declaration", definition: "", reference: "top", use: "top(1, 2)" },
   { name: "module-arrow", definition: "", reference: "topArrow", use: "topArrow(1, 2)" },
   { name: "module-class-static", definition: "", reference: "Top.f", use: "Top.f(1, 2)" },
-  { name: "parameter-kept", definition: "let kept; const run = f => { kept = f; return f(1, 2); }; const first = run((a, b) => n + 1); clobber(40);", reference: "kept", use: "first" },
+  {
+    name: "parameter-kept",
+    definition:
+      "let kept; const run = f => { kept = f; return f(1, 2); }; const first = run((a, b) => n + 1); clobber(40);",
+    reference: "kept",
+    use: "first",
+  },
   { name: "parameter", definition: "const run = f => [f(1, 2), LOOK];" },
 ];
 
@@ -78,7 +156,10 @@ const looks: Look[] = [
   { name: "keys", text: "Object.keys(F).length" },
   { name: "descriptor-of-name", text: `JSON.stringify(Object.getOwnPropertyDescriptor(F, "name"))` },
   { name: "descriptor-of-length", text: `JSON.stringify(Object.getOwnPropertyDescriptor(F, "length"))` },
-  { name: "descriptor-of-prototype", text: `JSON.stringify(Object.getOwnPropertyDescriptor(F, "prototype"), (k, v) => typeof v === "object" && k === "value" ? "object" : v)` },
+  {
+    name: "descriptor-of-prototype",
+    text: `JSON.stringify(Object.getOwnPropertyDescriptor(F, "prototype"), (k, v) => typeof v === "object" && k === "value" ? "object" : v)`,
+  },
   { name: "name-in", text: `"name" in F` },
   { name: "has-own-prototype", text: `Object.hasOwn(F, "prototype")` },
   { name: "has-own-property", text: `F.hasOwnProperty("length")` },
@@ -93,15 +174,27 @@ const looks: Look[] = [
   { name: "add-and-list", text: "(F.extra = 1, Object.keys(F).join())" },
   { name: "add-twice-read-once", text: "(F.extra = 1, F.extra = 2, F.extra)" },
   { name: "rename", text: `(Object.defineProperty(F, "name", { value: "renamed" }), F.name)` },
-  { name: "store-to-name", text: `(() => { try { F.name = "stored"; } catch (e) { return e.name; } return F.name; })()` },
+  {
+    name: "store-to-name",
+    text: `(() => { try { F.name = "stored"; } catch (e) { return e.name; } return F.name; })()`,
+  },
   { name: "delete-name", text: "(delete F.name, F.name)" },
   { name: "delete-length", text: "(delete F.length, F.length)" },
   { name: "delete-prototype", text: "(() => { try { return delete F.prototype; } catch (e) { return e.name; } })()" },
-  { name: "replace-prototype", text: "(() => { try { F.prototype = { tag: 1 }; } catch (e) { return e.name; } return F.prototype?.tag; })()" },
+  {
+    name: "replace-prototype",
+    text: "(() => { try { F.prototype = { tag: 1 }; } catch (e) { return e.name; } return F.prototype?.tag; })()",
+  },
   { name: "freeze", text: "(Object.freeze(F), Object.isFrozen(F))" },
-  { name: "freeze-and-store", text: "(() => { Object.freeze(F); try { F.extra = 1; } catch (e) { return e.name; } return F.extra; })()" },
+  {
+    name: "freeze-and-store",
+    text: "(() => { Object.freeze(F); try { F.extra = 1; } catch (e) { return e.name; } return F.extra; })()",
+  },
   { name: "seal", text: "(Object.seal(F), Object.isSealed(F))" },
-  { name: "no-more-properties", text: "(() => { Object.preventExtensions(F); try { F.extra = 1; } catch (e) { return e.name; } return F.extra; })()" },
+  {
+    name: "no-more-properties",
+    text: "(() => { Object.preventExtensions(F); try { F.extra = 1; } catch (e) { return e.name; } return F.extra; })()",
+  },
   { name: "no-prototype-above", text: "(Object.setPrototypeOf(F, null), typeof F.call)" },
   { name: "another-prototype-above", text: "(Object.setPrototypeOf(F, { tag: 1 }), F.tag)" },
   { name: "assign", text: "Object.assign(F, { a: 1 }).a" },
@@ -142,9 +235,18 @@ const looks: Look[] = [
   { name: "as-value-of", text: "typeof (({ valueOf: F }) + 1)" },
   { name: "as-to-string", text: `typeof (({ toString: F }) + "")` },
   { name: "as-to-json", text: "typeof JSON.stringify({ toJSON: F })" },
-  { name: "as-iterator-method", text: "(() => { try { return [...{ [Symbol.iterator]: F }].length; } catch (e) { return e.name; } })()" },
-  { name: "listener", text: `(() => { const target = new EventTarget(); target.addEventListener("x", F); return target.dispatchEvent(new Event("x")); })()` },
-  { name: "listener-removed", text: `(() => { const target = new EventTarget(); let ran = 0; const g = F; target.addEventListener("x", g); target.removeEventListener("x", F); return target.dispatchEvent(new Event("x")); })()` },
+  {
+    name: "as-iterator-method",
+    text: "(() => { try { return [...{ [Symbol.iterator]: F }].length; } catch (e) { return e.name; } })()",
+  },
+  {
+    name: "listener",
+    text: `(() => { const target = new EventTarget(); target.addEventListener("x", F); return target.dispatchEvent(new Event("x")); })()`,
+  },
+  {
+    name: "listener-removed",
+    text: `(() => { const target = new EventTarget(); let ran = 0; const g = F; target.addEventListener("x", g); target.removeEventListener("x", F); return target.dispatchEvent(new Event("x")); })()`,
+  },
   { name: "next-tick", text: `(process.nextTick(F), await new Promise(done => setImmediate(done)), "waited")` },
   { name: "registry", text: "typeof new FinalizationRegistry(F)" },
   { name: "reviver", text: `typeof JSON.parse("1", F)` },
@@ -197,10 +299,24 @@ const holders: { name: string; definition: string }[] = [
   { name: "literal-method", definition: "const o = { v: 1, f(a, b) { return n + this.v; }, w: 2 };" },
   { name: "arrow-over-its-object", definition: "const o = { v: 1, f: (a, b) => o.v + n, w: 2 };" },
   { name: "arrow-without-captures", definition: "const o = { v: 1, f: (a, b) => 2, w: 2 };" },
-  { name: "factory", definition: "const make = () => { const o = { v: 1, f: (a, b) => o.v + n, w: 2 }; return o; }; const o = make(), other = make();" },
-  { name: "factory-without-captures", definition: "const make = () => ({ v: 1, f: (a, b) => 2, w: 2 }); const o = make(), other = make();" },
-  { name: "field-arrow", definition: "class C { v = 1; f = (a, b) => this.v + n; w = 2; } const o = new C(), other = new C();" },
-  { name: "constructor-store", definition: "class C { constructor() { this.v = 1; this.f = (a, b) => this.v + n; this.w = 2; } } const o = new C(), other = new C();" },
+  {
+    name: "factory",
+    definition:
+      "const make = () => { const o = { v: 1, f: (a, b) => o.v + n, w: 2 }; return o; }; const o = make(), other = make();",
+  },
+  {
+    name: "factory-without-captures",
+    definition: "const make = () => ({ v: 1, f: (a, b) => 2, w: 2 }); const o = make(), other = make();",
+  },
+  {
+    name: "field-arrow",
+    definition: "class C { v = 1; f = (a, b) => this.v + n; w = 2; } const o = new C(), other = new C();",
+  },
+  {
+    name: "constructor-store",
+    definition:
+      "class C { constructor() { this.v = 1; this.f = (a, b) => this.v + n; this.w = 2; } } const o = new C(), other = new C();",
+  },
 ];
 
 const holderLooks: Look[] = [
@@ -209,8 +325,14 @@ const holderLooks: Look[] = [
   { name: "two-copies-same", text: "(() => { const a = { ...o }, b = { ...o }; return a.f === b.f; })()" },
   { name: "copy-then-read-source", text: "(() => { const a = { ...o }; const mine = a.f; return mine === o.f; })()" },
   { name: "copy-called", text: "({ ...o }).f(1, 2)" },
-  { name: "copy-changed-and-called", text: "(() => { const c = { ...o }; c.v = 9; return [c.f(1, 2), o.f(1, 2)]; })()" },
-  { name: "source-changed-and-copy-called", text: "(() => { const c = { ...o }; o.v = 9; return [c.f(1, 2), o.f(1, 2)]; })()" },
+  {
+    name: "copy-changed-and-called",
+    text: "(() => { const c = { ...o }; c.v = 9; return [c.f(1, 2), o.f(1, 2)]; })()",
+  },
+  {
+    name: "source-changed-and-copy-called",
+    text: "(() => { const c = { ...o }; o.v = 9; return [c.f(1, 2), o.f(1, 2)]; })()",
+  },
   { name: "values", text: "Object.values(o).includes(o.f)" },
   { name: "entries", text: "Object.entries(o).some(([k, v]) => v === o.f)" },
   { name: "destructured", text: "(({ f }) => f === o.f)(o)" },
@@ -220,7 +342,10 @@ const holderLooks: Look[] = [
   { name: "inspected", text: "Bun.inspect(o)" },
   { name: "keys", text: "Object.keys(o).join()" },
   { name: "own-names", text: "Reflect.ownKeys(o).join()" },
-  { name: "for-in", text: "(() => { const seen = []; for (const k in o) seen.push(k + typeof o[k]); return seen; })()" },
+  {
+    name: "for-in",
+    text: "(() => { const seen = []; for (const k in o) seen.push(k + typeof o[k]); return seen; })()",
+  },
   { name: "descriptor", text: `Object.getOwnPropertyDescriptor(o, "f").value === o.f` },
   { name: "descriptor-shape", text: `JSON.stringify(Object.getOwnPropertyDescriptor(o, "f"))` },
   { name: "descriptors", text: "Object.getOwnPropertyDescriptors(o).f.value === o.f" },
@@ -236,13 +361,25 @@ const holderLooks: Look[] = [
   { name: "frozen", text: "(Object.freeze(o), [o.f === o.f, Object.isFrozen(o), o.f(1, 2)])" },
   { name: "sealed", text: "(Object.seal(o), [o.f(1, 2), Object.isSealed(o)])" },
   { name: "deleted", text: `(delete o.f, [typeof o.f, "f" in o, Object.keys(o).join()])` },
-  { name: "deleted-and-stored-again", text: "(() => { const saved = o.f; delete o.f; o.f = saved; return [Object.keys(o).join(), o.f(1, 2), o.f === saved]; })()" },
+  {
+    name: "deleted-and-stored-again",
+    text: "(() => { const saved = o.f; delete o.f; o.f = saved; return [Object.keys(o).join(), o.f(1, 2), o.f === saved]; })()",
+  },
   { name: "replaced-by-a-number", text: "(o.f = 1, [o.f, typeof o.f])" },
-  { name: "replaced-by-a-function", text: `(() => { const g = () => "other"; o.f = g; return [o.f(), o.f === g]; })()` },
+  {
+    name: "replaced-by-a-function",
+    text: `(() => { const g = () => "other"; o.f = g; return [o.f(), o.f === g]; })()`,
+  },
   { name: "taken-then-cleared", text: "(() => { const g = o.f; o.f = null; return [g(1, 2), o.f]; })()" },
-  { name: "hidden", text: `(Object.defineProperty(o, "f", { enumerable: false }), [Object.keys(o).join(), o.f(1, 2), JSON.stringify({ ...o })])` },
+  {
+    name: "hidden",
+    text: `(Object.defineProperty(o, "f", { enumerable: false }), [Object.keys(o).join(), o.f(1, 2), JSON.stringify({ ...o })])`,
+  },
   { name: "made-an-accessor", text: `(Object.defineProperty(o, "f", { get() { return 5; } }), o.f)` },
-  { name: "made-read-only", text: `(() => { Object.defineProperty(o, "f", { writable: false }); try { o.f = 1; } catch (e) { return [e.name, typeof o.f]; } return typeof o.f; })()` },
+  {
+    name: "made-read-only",
+    text: `(() => { Object.defineProperty(o, "f", { writable: false }); try { o.f = 1; } catch (e) { return [e.name, typeof o.f]; } return typeof o.f; })()`,
+  },
   { name: "map-of-entries", text: `new Map(Object.entries(o)).get("f") === o.f` },
   { name: "mapped", text: "[o].map(each => each.f)[0] === o.f" },
   { name: "through-native-code", text: `new CustomEvent("x", { detail: o }).detail.f === o.f` },
@@ -254,7 +391,10 @@ const holderLooks: Look[] = [
   { name: "moved-to-another", text: "(() => { const c = { v: 50, f: o.f }; return c.f(1, 2); })()" },
   { name: "property-on-it", text: "(o.f.extra = 1, [o.f.extra, ({ ...o }).f.extra])" },
   { name: "weak-key", text: "(() => { const seen = new WeakSet([o.f]); return seen.has(({ ...o }).f); })()" },
-  { name: "not-the-other-object's", text: `typeof other === "undefined" ? "one object" : [o.f === other.f, (o.f.extra = 1, other.f.extra)]` },
+  {
+    name: "not-the-other-object's",
+    text: `typeof other === "undefined" ? "one object" : [o.f === other.f, (o.f.extra = 1, other.f.extra)]`,
+  },
 ];
 
 const head = `// A function is an object: whoever looks at it as one finds what plain JavaScript shows, also when the rest of the program only ever calls it.
@@ -269,7 +409,10 @@ const clobber = depth => depth ? clobber(depth - 1) + 1 : 0;
 async function t(name, f) { let r; try { r = show(await f()); } catch (e) { r = "threw " + e.name; } console.log(name, r); }
 `;
 
-const caseOf = (name: string, body: string) => ({ name, line: `await t("${name}", async () => { let n = 1; ${body} });` });
+const caseOf = (name: string, body: string) => ({
+  name,
+  line: `await t("${name}", async () => { let n = 1; ${body} });`,
+});
 const at = (text: string, reference: string) => text.replace(/\bF\b/g, () => reference);
 
 export const looksAtFunctions = (): CaseFile[] =>
@@ -277,9 +420,18 @@ export const looksAtFunctions = (): CaseFile[] =>
     name: `one-look-${name}.mjs`,
     head,
     cases: looks.flatMap(look => {
-      if (reference) return caseOf(`${name} ${look.name}`, `${definition} const used = ${use}; return [used, ${at(look.text, reference)}];`);
+      if (reference)
+        return caseOf(
+          `${name} ${look.name}`,
+          `${definition} const used = ${use}; return [used, ${at(look.text, reference)}];`,
+        );
       // The function that takes the parameter is not async.
-      return look.text.includes("await") ? [] : caseOf(`${name} ${look.name}`, `${definition.replace("LOOK", () => at(look.text, "f"))} return run((a, b) => n + 1);`);
+      return look.text.includes("await")
+        ? []
+        : caseOf(
+            `${name} ${look.name}`,
+            `${definition.replace("LOOK", () => at(look.text, "f"))} return run((a, b) => n + 1);`,
+          );
     }),
   }));
 

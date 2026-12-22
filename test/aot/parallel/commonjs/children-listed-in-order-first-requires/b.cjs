@@ -1,1 +1,2 @@
-require("./c.cjs"); require("./a.cjs");
+require("./c.cjs");
+require("./a.cjs");

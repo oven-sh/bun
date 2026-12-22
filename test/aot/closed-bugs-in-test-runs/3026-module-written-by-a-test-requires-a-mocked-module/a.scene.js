@@ -11,5 +11,7 @@ test("a module written at run time requires a mocked module of native code", asy
     writeFileSync(file, 'module.exports = require("bun:jsc").heapSize;');
     const got = require(file);
     console.log("RESULT", typeof got, got === heapSize ? "the mock" : "not the mock");
-  } finally { rmSync(folder, { recursive: true, force: true }); }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });

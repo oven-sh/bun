@@ -19,16 +19,33 @@ const server = http.createServer((req, res) => {
   res.write("a");
   let restore = [];
   if (requests === 2) restore = [counting(res, "_callPendingCallbacks", "own"), counting(res, "getHeader", "own")];
-  if (requests === 3) restore = [counting(prototype, "_callPendingCallbacks", "prototype"), counting(outgoing, "getHeader", "prototype")];
-  if (requests === 4) Object.defineProperty(res, "writableHighWaterMark", { get() { log.push("own writableHighWaterMark"); return 1; }, configurable: true });
+  if (requests === 3)
+    restore = [counting(prototype, "_callPendingCallbacks", "prototype"), counting(outgoing, "getHeader", "prototype")];
+  if (requests === 4)
+    Object.defineProperty(res, "writableHighWaterMark", {
+      get() {
+        log.push("own writableHighWaterMark");
+        return 1;
+      },
+      configurable: true,
+    });
   if (requests === 5) {
     Object.defineProperty(res, "socket", {
-      get() { log.push("own socket"); return req.socket; },
-      set(value) { log.push(`own socket = ${value === null ? "null" : typeof value}`); },
+      get() {
+        log.push("own socket");
+        return req.socket;
+      },
+      set(value) {
+        log.push(`own socket = ${value === null ? "null" : typeof value}`);
+      },
       configurable: true,
     });
   }
-  log.push(res.write("b"), res.write("c", () => log.push(`callback ${requests}`)), res.write("d"));
+  log.push(
+    res.write("b"),
+    res.write("c", () => log.push(`callback ${requests}`)),
+    res.write("d"),
+  );
   for (const undo of restore) undo();
   log.push(res.write("e"));
   res.end();
@@ -38,7 +55,7 @@ server.listen(0, "127.0.0.1", () => {
   const ask = () => client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
   let answers = 0;
   client.on("connect", ask);
-  client.on("data", (bytes) => {
+  client.on("data", bytes => {
     if (!String(bytes).endsWith("0\r\n\r\n")) return;
     if (++answers < 6) return void ask();
     client.destroy();

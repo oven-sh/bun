@@ -1,8 +1,16 @@
 (() => {
   (function () {
-    module.exports = { run: ++globalThis.nestedRuns, find: (function () { return () => module; })() };
+    module.exports = {
+      run: ++globalThis.nestedRuns,
+      find: (function () {
+        return () => module;
+      })(),
+    };
     exports.lost = true;
-    for (const name of ["a", "b"]) (() => { module.exports[name] = name + module.exports.run; })();
+    for (const name of ["a", "b"])
+      (() => {
+        module.exports[name] = name + module.exports.run;
+      })();
   })();
   globalThis.found.push(module.exports, module.exports.find);
   if (globalThis.nestedRuns < 3) throw new Error("run " + globalThis.nestedRuns);

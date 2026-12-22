@@ -30,15 +30,26 @@ function copies(parcels: Parcel[], turns: number) {
 }
 function describe(parcels: Parcel[]) {
   return parcels
-    .map(parcel => `${JSON.stringify(parcel)}${Object.isFrozen(parcel) ? " frozen" : ""}${Object.getOwnPropertySymbols(parcel).length ? " with a symbol" : ""}${Object.getPrototypeOf(parcel) === Object.prototype ? "" : " below another object"}`)
+    .map(
+      parcel =>
+        `${JSON.stringify(parcel)}${Object.isFrozen(parcel) ? " frozen" : ""}${Object.getOwnPropertySymbols(parcel).length ? " with a symbol" : ""}${Object.getPrototypeOf(parcel) === Object.prototype ? "" : " below another object"}`,
+    )
     .join(" ");
 }
 function both(name: string, parcels: Parcel[]) {
   console.log(name, "|", read(parcels, parcels.length + 1), "|", describe(copies(parcels, parcels.length + 1)));
 }
 
-both("as made", [{ weight: 1, fragile: 2 }, { weight: 3, insured: 4 }, { weight: 5 }, { weight: 6, fragile: 7, insured: 8 }]);
-both("another order", [{ insured: 1, weight: 2 }, { fragile: 3, insured: 4, weight: 5 }]);
+both("as made", [
+  { weight: 1, fragile: 2 },
+  { weight: 3, insured: 4 },
+  { weight: 5 },
+  { weight: 6, fragile: 7, insured: 8 },
+]);
+both("another order", [
+  { insured: 1, weight: 2 },
+  { fragile: 3, insured: 4, weight: 5 },
+]);
 
 const grown: Parcel = { weight: 1 };
 grown.insured = 2;
@@ -72,7 +83,13 @@ both("a field hidden", [hidden]);
 
 let asked = 0;
 const computed: Parcel = { weight: 1, fragile: 2 };
-Object.defineProperty(computed, "fragile", { get() { return ++asked; }, enumerable: true, configurable: true });
+Object.defineProperty(computed, "fragile", {
+  get() {
+    return ++asked;
+  },
+  enumerable: true,
+  configurable: true,
+});
 both("a getter in place of a field", [computed]);
 console.log("the getter was asked", asked, "times");
 
@@ -80,12 +97,30 @@ both("a field that holds undefined", [{ weight: 1, fragile: undefined }]);
 both("frozen", [Object.freeze({ weight: 1, insured: 2 })]);
 both("sealed", [Object.seal({ weight: 1, insured: 2 })]);
 both("fields of the object above", [Object.create({ weight: 1, fragile: 2 })]);
-both("a proxy", [new Proxy({ weight: 1, fragile: 2 }, { ownKeys() { return ["weight"]; }, getOwnPropertyDescriptor() { return { value: 9, enumerable: true, configurable: true }; }, get() { return 9; } })]);
+both("a proxy", [
+  new Proxy(
+    { weight: 1, fragile: 2 },
+    {
+      ownKeys() {
+        return ["weight"];
+      },
+      getOwnPropertyDescriptor() {
+        return { value: 9, enumerable: true, configurable: true };
+      },
+      get() {
+        return 9;
+      },
+    },
+  ),
+]);
 both("a list", [[7, 8, 9] as unknown as Parcel]);
 both("a text", ["four" as unknown as Parcel]);
 both("parsed", JSON.parse('[{"weight":1,"fragile":2},{"insured":1,"weight":2,"more":3}]'));
 
-console.log("nothing is spread |", describe(copies([undefined as unknown as Parcel, null as unknown as Parcel, 5 as unknown as Parcel], 3)));
+console.log(
+  "nothing is spread |",
+  describe(copies([undefined as unknown as Parcel, null as unknown as Parcel, 5 as unknown as Parcel], 3)),
+);
 for (const nothing of [undefined, null]) {
   try {
     console.log(read([{ weight: 1 }, nothing as unknown as Parcel], 2));

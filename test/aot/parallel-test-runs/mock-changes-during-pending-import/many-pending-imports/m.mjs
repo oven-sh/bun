@@ -1,1 +1,1 @@
-export const word = 'real';
+export const word = "real";

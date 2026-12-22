@@ -1,14 +1,26 @@
 // Of the three only Wagon ever makes an object: the test over the family passes from the second entry on.
-function Carrier() { this.weight = 1; }
-Carrier.prototype.load = function (n) { return this.weight + n; };
-function Wagon() { Carrier.call(this); this.wheels = 4; }
+function Carrier() {
+  this.weight = 1;
+}
+Carrier.prototype.load = function (n) {
+  return this.weight + n;
+};
+function Wagon() {
+  Carrier.call(this);
+  this.wheels = 4;
+}
 Object.setPrototypeOf(Wagon.prototype, Carrier.prototype);
-function Sledge() { Carrier.call(this); this.runners = 2; }
+function Sledge() {
+  Carrier.call(this);
+  this.runners = 2;
+}
 Object.setPrototypeOf(Sledge.prototype, Carrier.prototype);
-function haul(c, n) { return c.load(n); }
+function haul(c, n) {
+  return c.load(n);
+}
 globalThis.hook = haul;
 globalThis.classes = { Carrier, Wagon, Sledge };
-const change = (text) => (0, eval)(text);
+const change = text => (0, eval)(text);
 let sum = 0;
 const wagon = new Wagon();
 sum += haul(wagon, 0);

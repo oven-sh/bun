@@ -1,1 +1,3 @@
-export function view() { return <b>x</b>; }
+export function view() {
+  return <b>x</b>;
+}

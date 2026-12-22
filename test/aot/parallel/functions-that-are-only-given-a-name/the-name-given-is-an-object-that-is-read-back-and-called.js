@@ -3,6 +3,11 @@ function giveName(named, text) {
 }
 function first() {}
 function second() {}
-giveName(first, { tell() { process.nextTick(() => console.log("ticked")); return "told"; } });
+giveName(first, {
+  tell() {
+    process.nextTick(() => console.log("ticked"));
+    return "told";
+  },
+});
 giveName(second, "two");
 console.log(first.name.tell(), second.name);

@@ -9,5 +9,12 @@ test("the body runs once for the call and once for the next import", async () =>
   const first = await load;
   console.log("the call:", Object.keys(first).join(), "| bodies", globalThis.timesRun);
   const next = await import("./part.mjs");
-  console.log("the next import:", Object.keys(next).join(), "| the same namespace:", next === first, "| bodies", globalThis.timesRun);
+  console.log(
+    "the next import:",
+    Object.keys(next).join(),
+    "| the same namespace:",
+    next === first,
+    "| bodies",
+    globalThis.timesRun,
+  );
 });

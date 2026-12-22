@@ -10,7 +10,8 @@ function layClamped(view: Uint8ClampedArray, start: number, end: number): void {
   for (let i = start; i < end; i++) view[i] = 300;
 }
 const [farBelow, second, sixth, farAbove] = JSON.parse("[-3000, 2, 6, 3000]") as [number, number, number, number];
-const show = (view: ArrayLike<number>) => `${Array.from(view).join()} | ${Object.keys(view).join()} | ${(view as any)[-1]} ${(view as any)[8]}`;
+const show = (view: ArrayLike<number>) =>
+  `${Array.from(view).join()} | ${Object.keys(view).join()} | ${(view as any)[-1]} ${(view as any)[8]}`;
 
 const wholeNumbers = new Int16Array(8);
 layWholeNumbers(wholeNumbers, farBelow, second);
@@ -41,7 +42,18 @@ function layAnything(view: any, at: number, value: unknown): string {
   }
 }
 const asked: string[] = [];
-const converted = { valueOf() { asked.push("converted"); return 1; } };
+const converted = {
+  valueOf() {
+    asked.push("converted");
+    return 1;
+  },
+};
 console.log(layAnything(wholeNumbers, -1, converted), layAnything(wholeNumbers, 8, converted), asked.join());
-console.log(layAnything(wholeNumbers, -1, 1n), layAnything(wholeNumbers, -1, Symbol()), layAnything(new BigInt64Array(2), -1, 1), layAnything(new BigInt64Array(2), 2, 1), layAnything(new BigUint64Array(2), -1, 1n));
+console.log(
+  layAnything(wholeNumbers, -1, 1n),
+  layAnything(wholeNumbers, -1, Symbol()),
+  layAnything(new BigInt64Array(2), -1, 1),
+  layAnything(new BigInt64Array(2), 2, 1),
+  layAnything(new BigUint64Array(2), -1, 1n),
+);
 console.log(show(wholeNumbers));

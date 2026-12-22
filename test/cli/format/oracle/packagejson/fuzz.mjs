@@ -63,7 +63,9 @@ const object = (keys, value = scalar) => new Written(keys.map(key => [key, value
 function text(value, loose = false) {
   const comma = () => (loose && chance(0.3) ? "," : "");
   const string = it =>
-    loose && chance(0.3) && /^[^'"\\\n]*$/.test(it) ? `'${it}'` : JSON.stringify(it).replace(/^"a/, () => pick(['"a', '"\\u0061']));
+    loose && chance(0.3) && /^[^'"\\\n]*$/.test(it)
+      ? `'${it}'`
+      : JSON.stringify(it).replace(/^"a/, () => pick(['"a', '"\\u0061']));
   const key = it => (loose && chance(0.3) && /^[a-z_$]+$/i.test(it) ? it : string(it));
   if (value instanceof Raw) return value.text;
   if (value instanceof Written) {
@@ -101,7 +103,8 @@ const selectors = (names, most) => unique(Array.from({ length: int(most) }, () =
 const exportsOf = depth =>
   object(
     some([".", "./a", "./b/*", "./package.json", "import", "require", "default", "types", "node", "10", "2"], 7),
-    () => (depth < 3 && chance(0.5) ? exportsOf(depth + 1) : chance(0.1) ? ["./a.js", exportsOf(3)] : pick(["./x.js", null])),
+    () =>
+      depth < 3 && chance(0.5) ? exportsOf(depth + 1) : chance(0.1) ? ["./a.js", exportsOf(3)] : pick(["./x.js", null]),
   );
 // prettier-ignore
 const ESLINT = ["rules", "root", "extends", "env", "overrides", "globals", "parserOptions", "settings", "plugins", "parser", "files", "excludedFiles", "ignorePatterns", "processor", "a", "noInlineConfig"];
@@ -180,7 +183,9 @@ const FIELDS = {
   optionalDependencies: versions(6),
   dependenciesMeta: () =>
     object(
-      unique(Array.from({ length: int(8) }, () => pick(["a", "b", "@s/a", "@s/b", "B"]) + pick(["", "@1", "@2", "@npm:x"]))),
+      unique(
+        Array.from({ length: int(8) }, () => pick(["a", "b", "@s/a", "@s/b", "B"]) + pick(["", "@1", "@2", "@npm:x"])),
+      ),
       of(["unplugged", "built", "optional", "a@1", "a"], () => (chance(0.3) ? of(["b@2", "b@1", "a"])() : true)),
     ),
   peerDependenciesMeta: () =>
@@ -241,7 +246,8 @@ function large() {
 function* found(directory) {
   for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
     if (entry.isDirectory() && entry.name !== ".git") yield* found(join(directory, entry.name));
-    else if (entry.isFile() && entry.name === "package.json") yield fs.readFileSync(join(directory, entry.name), "utf8");
+    else if (entry.isFile() && entry.name === "package.json")
+      yield fs.readFileSync(join(directory, entry.name), "utf8");
   }
 }
 

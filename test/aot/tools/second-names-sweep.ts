@@ -30,21 +30,41 @@ const isProgram = (name: string) => /\.(js|mjs|cjs|ts|mts|cts)$/.test(name) && !
 
 const programs = words
   .filter(word => !word.startsWith("--"))
-  .flatMap(path => (statSync(path).isDirectory() ? readdirSync(path).filter(isProgram).map(name => join(path, name)) : [path]))
+  .flatMap(path =>
+    statSync(path).isDirectory()
+      ? readdirSync(path)
+          .filter(isProgram)
+          .map(name => join(path, name))
+      : [path],
+  )
   .map(path => resolve(path))
   .filter(path => !has("fifth") || hashOf(basename(path)) % 5 === 0)
   .sort();
 
-const env = { ...process.env, NO_COLOR: "1", BUN_ENABLE_CRASH_REPORTING: "0", BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" } as Record<string, string>;
+const env = {
+  ...process.env,
+  NO_COLOR: "1",
+  BUN_ENABLE_CRASH_REPORTING: "0",
+  BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+} as Record<string, string>;
 delete env.BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING;
 
 async function run(cmd: string[], cwd: string, seconds = 60) {
-  const child = Bun.spawn(cmd, { cwd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: seconds * 1000, killSignal: "SIGKILL" });
+  const child = Bun.spawn(cmd, {
+    cwd,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+    timeout: seconds * 1000,
+    killSignal: "SIGKILL",
+  });
   const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
   await child.exited;
   return { stdout, stderr, exitCode: child.exitCode, signal: child.signalCode };
 }
-const told = (ran: { stdout: string; exitCode: number | null; signal: string | null }) => `${ran.stdout}\nexit ${ran.exitCode} ${ran.signal ?? ""}`;
+const told = (ran: { stdout: string; exitCode: number | null; signal: string | null }) =>
+  `${ran.stdout}\nexit ${ran.exitCode} ${ran.signal ?? ""}`;
 
 async function judge(name: string, text: string, flags: string[], expected?: string) {
   // An act may put a text into a list of names that the program imports: plain Bun would ask the registry for it.
@@ -53,18 +73,36 @@ async function judge(name: string, text: string, flags: string[], expected?: str
     writeFileSync(join(folder, name), text);
     const ranPlain = await run([plain, "run", name], folder);
     const stock = told(ranPlain);
-    if (expected !== undefined && stock !== expected) return { verdict: "void", detail: "plain Bun prints something else", stock };
+    if (expected !== undefined && stock !== expected)
+      return { verdict: "void", detail: "plain Bun prints something else", stock };
     if (ranPlain.signal === "SIGKILL") return { verdict: "void", detail: "plain Bun runs into the time limit", stock };
-    const build = await run([compiler, ...compileCommand, withThreads(1), buildFlags.ownChecks, ...flags, name, "--outfile", "app"], folder, 240);
+    const build = await run(
+      [compiler, ...compileCommand, withThreads(1), buildFlags.ownChecks, ...flags, name, "--outfile", "app"],
+      folder,
+      240,
+    );
     if (build.signal || (build.exitCode ?? 0) > 128 || /panic|Stopped while compiling/.test(build.stderr))
-      return { verdict: "aborted", detail: /Stopped while compiling[^\n]*/.exec(build.stderr)?.[0] ?? String(build.signal ?? build.exitCode), stock };
+      return {
+        verdict: "aborted",
+        detail: /Stopped while compiling[^\n]*/.exec(build.stderr)?.[0] ?? String(build.signal ?? build.exitCode),
+        stock,
+      };
     if (build.exitCode) {
       const refusal = /internal compiler error[^\n]*/.exec(build.stderr)?.[0];
-      return refusal ? { verdict: "refused", detail: refusal.slice(0, 200), stock } : { verdict: "void", detail: build.stderr.trim().split("\n")[0]?.slice(0, 160) ?? "", stock };
+      return refusal
+        ? { verdict: "refused", detail: refusal.slice(0, 200), stock }
+        : { verdict: "void", detail: build.stderr.trim().split("\n")[0]?.slice(0, 160) ?? "", stock };
     }
     const ours = told(await run([join(folder, "app")], folder));
-    if (ours !== stock && told(await run([plain, "run", name], folder)) !== stock) return { verdict: "void", detail: "plain Bun prints something else when it is asked again", stock };
-    return ours === stock ? { verdict: "same", detail: "", stock } : { verdict: "differs", detail: JSON.stringify(ours.slice(0, 120)) + " for " + JSON.stringify(stock.slice(0, 120)), stock };
+    if (ours !== stock && told(await run([plain, "run", name], folder)) !== stock)
+      return { verdict: "void", detail: "plain Bun prints something else when it is asked again", stock };
+    return ours === stock
+      ? { verdict: "same", detail: "", stock }
+      : {
+          verdict: "differs",
+          detail: JSON.stringify(ours.slice(0, 120)) + " for " + JSON.stringify(stock.slice(0, 120)),
+          stock,
+        };
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }
@@ -84,12 +122,18 @@ async function sweep(path: string) {
     return made ? [{ variant, ...made }] : [];
   });
   if (!laid.length) return count(`programs without a ${kind} that a loop reads`);
-  if (has("taken") && /["']bun:jsc["']/.test(text)) return count("programs left out: they print how the engine keeps a list");
+  if (has("taken") && /["']bun:jsc["']/.test(text))
+    return count("programs left out: they print how the engine keeps a list");
   const asStored = await judge(name, text, flags);
   if (asStored.verdict !== "same") return count(`programs left out: ${asStored.verdict} as stored`);
   count("programs");
   for (const { variant, text: wrapped, lists } of laid) {
-    const { verdict, detail } = await judge(name, wrapped, flags, has("taken") || has("observes") ? undefined : asStored.stock);
+    const { verdict, detail } = await judge(
+      name,
+      wrapped,
+      flags,
+      has("taken") || has("observes") ? undefined : asStored.stock,
+    );
     count(verdict);
     if (verdict !== "same") {
       console.log(`${verdict}\t${path}\t${variant.road}\t${variant.act}\t${lists}\t${detail}`);

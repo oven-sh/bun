@@ -9,7 +9,4 @@ function find(list, wanted) {
   } while (--i >= 0);
   return show(i);
 }
-console.log(
-  find(JSON.parse("[28,56,25]"), 30),
-  find(JSON.parse("[28,56,25]"), 56),
-);
+console.log(find(JSON.parse("[28,56,25]"), 30), find(JSON.parse("[28,56,25]"), 56));

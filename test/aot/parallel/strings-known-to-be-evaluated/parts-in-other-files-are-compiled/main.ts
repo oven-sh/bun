@@ -8,7 +8,6 @@ const TEXT = [HEAD, RENAMED, SECOND + KEPT, TAIL].join("\n");
 const made = new Function("host", TEXT)({ name: "host" });
 console.log(made.limit, made.first(4), made.twice(5), made.last("a"), made.name, made.receiver());
 
-
 const product = new Function("a", "b", `const base = 10;\n${AGAIN}`);
 console.log(product(1, 2), product(3, 4));
 

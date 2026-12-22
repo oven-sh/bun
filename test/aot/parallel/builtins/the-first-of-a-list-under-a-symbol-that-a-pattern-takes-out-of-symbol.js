@@ -3,6 +3,12 @@
 // STATISTIC: ImageFunctionsEmitted <= 10
 const { iterator: stepsKey } = Symbol;
 const Marks = Symbol;
-function firstOf(list) { return list[stepsKey]().next().value; }
-function secondOf(list) { const walk = list[Marks.iterator](); walk.next(); return walk.next().value; }
+function firstOf(list) {
+  return list[stepsKey]().next().value;
+}
+function secondOf(list) {
+  const walk = list[Marks.iterator]();
+  walk.next();
+  return walk.next().value;
+}
 console.log(firstOf([7, 8]), firstOf(new Set([6])), firstOf("xy"), secondOf([7, 8]));

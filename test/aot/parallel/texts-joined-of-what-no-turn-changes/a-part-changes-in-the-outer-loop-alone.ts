@@ -9,4 +9,8 @@ function count(rows: string[], columns: number, wanted: string): number {
   return hits;
 }
 const rows: string[] = JSON.parse('["a","b","c"]');
-console.log(count(rows, Number("4"), JSON.parse('"b:3"')), count(rows, Number("0"), JSON.parse('"b:3"')), count([], Number("4"), JSON.parse('"b:3"')));
+console.log(
+  count(rows, Number("4"), JSON.parse('"b:3"')),
+  count(rows, Number("0"), JSON.parse('"b:3"')),
+  count([], Number("4"), JSON.parse('"b:3"')),
+);

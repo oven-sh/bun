@@ -1,4 +1,17 @@
-import { currentRoot, describe, describeChoice, finish, isCurrent, items, keep, keptChoice, topOf, type Choice, type Item, type Root } from "./state";
+import {
+  currentRoot,
+  describe,
+  describeChoice,
+  finish,
+  isCurrent,
+  items,
+  keep,
+  keptChoice,
+  topOf,
+  type Choice,
+  type Item,
+  type Root,
+} from "./state";
 
 function Badge(props: { root: Root; label: string }) {
   return <b>{props.label + ":" + props.root.id + ":" + topOf(props.root)}</b>;
@@ -22,7 +35,9 @@ export function View(props: { title: string }) {
     <p>
       {props.title}
       <Badge root={root} label={describe(context.root)} />
-      {context.all.map(item => <Row item={item} root={context.root} onPick={onPick} />)}
+      {context.all.map(item => (
+        <Row item={item} root={context.root} onPick={onPick} />
+      ))}
       {picked.join("|")}
     </p>
   );

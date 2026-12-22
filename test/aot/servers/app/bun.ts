@@ -18,13 +18,13 @@ const server = Bun.serve({
   routes: {
     "/text": () => new Response("Hello, World!"),
     "/json": () => Response.json(catalog(42)),
-    "/users/:userId/posts/:postId": (request) => {
+    "/users/:userId/posts/:postId": request => {
       const query = new URL(request.url).searchParams;
       const { userId, postId } = request.params;
       return Response.json(postPage(userId, postId, query.get("page"), query.get("limit"), query.get("sort")));
     },
     "/shops/:shop/orders": {
-      POST: async (request) => {
+      POST: async request => {
         let body: unknown;
         try {
           body = await request.json();
@@ -36,7 +36,7 @@ const server = Bun.serve({
       },
     },
     "/shops/:shop/typed-orders": {
-      POST: async (request) => {
+      POST: async request => {
         try {
           const order = (await request.json()) as OrderBody;
           const receipt = placeTypedOrder(request.params.shop, order);
@@ -47,7 +47,7 @@ const server = Bun.serve({
       },
     },
     "/shops/:shop/checked-orders": {
-      POST: async (request) => {
+      POST: async request => {
         let body: unknown;
         try {
           body = await request.json();
@@ -58,7 +58,7 @@ const server = Bun.serve({
         return receipt ? Response.json(receipt) : Response.json(invalidOrder, { status: 400 });
       },
     },
-    "/async/:id": async (request) => Response.json(await summarize(Number(request.params.id))),
+    "/async/:id": async request => Response.json(await summarize(Number(request.params.id))),
     "/stream": () =>
       new Response(
         new ReadableStream({

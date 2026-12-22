@@ -2,7 +2,10 @@
 function make() {
   class Counter {
     static total = 0;
-    static adds(by) { Counter.total = (Counter.total + by) | 0; return Counter.total; }
+    static adds(by) {
+      Counter.total = (Counter.total + by) | 0;
+      return Counter.total;
+    }
   }
   class Below extends Counter {}
   globalThis.keep = [new Below()];

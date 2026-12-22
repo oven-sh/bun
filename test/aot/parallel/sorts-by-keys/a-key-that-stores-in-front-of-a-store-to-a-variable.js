@@ -1,9 +1,17 @@
 // The comparison calls a function that stores to a field, and a variable of the file is stored behind the sort.
-let total = 0, last = "";
+let total = 0,
+  last = "";
 const box = { n: 0 };
-function keyOf(item) { box.n++; return item.k; }
-const keyOfNumber = value => { box.n++; return value % 7; };
-const items = [], numbers = [];
+function keyOf(item) {
+  box.n++;
+  return item.k;
+}
+const keyOfNumber = value => {
+  box.n++;
+  return value % 7;
+};
+const items = [],
+  numbers = [];
 for (let i = 0; i < 20; i++) {
   items.push({ k: (i * 13) % 17, i });
   numbers.push((i * 11) % 23);

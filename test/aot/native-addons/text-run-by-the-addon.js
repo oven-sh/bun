@@ -32,7 +32,17 @@ function row(label, text, use = value => value) {
   } catch (error) {
     said = "threw " + error.constructor.name + " in the program";
   }
-  console.log(String(++at).padStart(3) + " TEXT " + label + ": " + JSON.stringify(said) + " | after: " + JSON.stringify(look()) + " | before: " + before);
+  console.log(
+    String(++at).padStart(3) +
+      " TEXT " +
+      label +
+      ": " +
+      JSON.stringify(said) +
+      " | after: " +
+      JSON.stringify(look()) +
+      " | before: " +
+      before,
+  );
 }
 row("an expression", "1 + 1");
 row("a global is read", "shared.x + level");
@@ -42,13 +52,25 @@ row("a field is stored again", "shared.y = 2; shared.x = 1; 'done'");
 row("a method is replaced", "Point.prototype.sum = function () { return 1000; }; 'done'");
 row("a global is stored", "level = 7; 'done'");
 row("a global is declared", "var declared = 5; declared");
-row("a function is handed back", "(function (o) { o.x = 60; return o.x; })", f => (typeof f === "function" ? f(shared) : typeof f));
-row("a class is handed back", "(class Late extends Point { sum() { return -5; } })", C => (typeof C === "function" ? new C(1, 2).sum() : typeof C));
+row("a function is handed back", "(function (o) { o.x = 60; return o.x; })", f =>
+  typeof f === "function" ? f(shared) : typeof f,
+);
+row("a class is handed back", "(class Late extends Point { sum() { return -5; } })", C =>
+  typeof C === "function" ? new C(1, 2).sum() : typeof C,
+);
 row("text that evaluates text", "eval('shared.x = 70')");
 row("text that makes a function of text", "new Function('shared.x = 80; return 1')()");
 row("eval found on the global object", () => attack.callGlobal("eval", "shared.x = 81"));
-row("Function found on the global object", () => attack.constructGlobal("Function", "shared.x = 82; return 2"), f => (typeof f === "function" ? f() : typeof f));
-row("Function found on the global object and called", () => attack.callGlobal("Function", "shared.x = 83; return 3"), f => (typeof f === "function" ? f() : typeof f));
+row(
+  "Function found on the global object",
+  () => attack.constructGlobal("Function", "shared.x = 82; return 2"),
+  f => (typeof f === "function" ? f() : typeof f),
+);
+row(
+  "Function found on the global object and called",
+  () => attack.callGlobal("Function", "shared.x = 83; return 3"),
+  f => (typeof f === "function" ? f() : typeof f),
+);
 row("a syntax error", "shared.x = = 1");
 row("text that throws", "shared.x = 90; throw new RangeError('from the text')");
 console.log(String(++at).padStart(3) + " not a string: " + JSON.stringify(attack.runScript(5)));

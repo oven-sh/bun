@@ -73,4 +73,9 @@ for (const text of texts) {
   console.log(word);
 }
 eval("handing(Car.prototype, 'trunk', ['bags']); other.trunk = { bags: 2 }");
-console.log(other.bags, (other.bags = 5), other.trunk.bags, new Function("car", "return typeof car.bags === 'undefined'")(other));
+console.log(
+  other.bags,
+  (other.bags = 5),
+  other.trunk.bags,
+  new Function("car", "return typeof car.bags === 'undefined'")(other),
+);

@@ -1,4 +1,6 @@
-const o = {}; process.on.call(o, "x", () => {}); const above = Object.getPrototypeOf(o._events ?? o);
+const o = {};
+process.on.call(o, "x", () => {});
+const above = Object.getPrototypeOf(o._events ?? o);
 above.removeListener = function (type, target) {
   target["push"](7);
   target[0] = target[-1] + 10;
@@ -33,7 +35,8 @@ function total(list, times) {
   return sum;
 }
 const given = JSON.parse("[1,2,3,2]");
-let lengths = 0, firsts = 0;
+let lengths = 0,
+  firsts = 0;
 for (let place = 0; place < 4; place++) {
   const times = given[place] | 0;
   lengths += grown([times, 2, 3], times);

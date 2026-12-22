@@ -8,7 +8,17 @@ test("a later import fails until the modules are reset", async () => {
   const load = import("./part.mjs");
   vi.doUnmock("./part.mjs");
   console.log("the call:", told(await load.catch(error => error)));
-  console.log("later:", told(await import("./part.mjs").catch(error => error)), "| bodies", String(globalThis.timesRun));
+  console.log(
+    "later:",
+    told(await import("./part.mjs").catch(error => error)),
+    "| bodies",
+    String(globalThis.timesRun),
+  );
   vi.resetModules();
-  console.log("behind the reset:", told(await import("./part.mjs").catch(error => error)), "| bodies", String(globalThis.timesRun));
+  console.log(
+    "behind the reset:",
+    told(await import("./part.mjs").catch(error => error)),
+    "| bodies",
+    String(globalThis.timesRun),
+  );
 });

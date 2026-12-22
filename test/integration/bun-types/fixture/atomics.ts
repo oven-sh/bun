@@ -1,7 +1,7 @@
 // Test Atomics global type definitions with TypeScript
 declare const buffer: SharedArrayBuffer;
 declare const view: Int32Array;
-declare const view16: Int16Array;  
+declare const view16: Int16Array;
 declare const view8: Int8Array;
 declare const viewU32: Uint32Array;
 declare const bigView: BigInt64Array;
@@ -17,9 +17,9 @@ const exchanged: number = Atomics.compareExchange(view, 0, 50, 100);
 const swapped: number = Atomics.exchange(view, 0, 200);
 
 // Test bitwise operations
-const anded: number = Atomics.and(view, 0, 0xFF);
+const anded: number = Atomics.and(view, 0, 0xff);
 const ored: number = Atomics.or(view, 0, 0x10);
-const xored: number = Atomics.xor(view, 0, 0x0F);
+const xored: number = Atomics.xor(view, 0, 0x0f);
 
 // Test utility functions
 const lockFree4: boolean = Atomics.isLockFree(4);

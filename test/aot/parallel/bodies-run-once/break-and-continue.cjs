@@ -2,14 +2,14 @@
 (function () {
   var log = [];
   function classify(value) {
-    var label = 0, sum = 0;
+    var label = 0,
+      sum = 0;
     do {
       if (value < 0) {
         sum = -value;
         break;
       }
-      if (value === 0)
-        continue;
+      if (value === 0) continue;
       do {
         if (value > 10) {
           label = 2;
@@ -26,12 +26,9 @@
     var parts = "";
     outer: do {
       inner: do {
-        if (text === "outer")
-          break outer;
-        if (text === "inner")
-          continue inner;
-        if (text === "skip")
-          continue outer;
+        if (text === "outer") break outer;
+        if (text === "inner") continue inner;
+        if (text === "skip") continue outer;
         parts += "body ";
       } while (false);
       parts += "behind ";
@@ -42,10 +39,11 @@
     var made = [];
     do {
       let held = count;
-      const add = function (more) { return held += more; };
+      const add = function (more) {
+        return (held += more);
+      };
       made.push(add);
-      if (count > 2)
-        break;
+      if (count > 2) break;
       held = held * 10;
       var late = held;
     } while (0);
@@ -56,19 +54,14 @@
     do {
       try {
         steps.push("try");
-        if (kind === 1)
-          break;
-        if (kind === 2)
-          continue;
-        if (kind === 3)
-          throw new Error("thrown");
-        if (kind === 4)
-          return steps.concat("returned").join();
+        if (kind === 1) break;
+        if (kind === 2) continue;
+        if (kind === 3) throw new Error("thrown");
+        if (kind === 4) return steps.concat("returned").join();
         steps.push("end");
       } catch (error) {
         steps.push(error.message);
-        if (kind === 3)
-          continue;
+        if (kind === 3) continue;
       } finally {
         steps.push("finally");
       }
@@ -79,11 +72,9 @@
   function* steps(count) {
     do {
       yield count;
-      if (count > 1)
-        break;
+      if (count > 1) break;
       yield count + 1;
-      if (count > 0)
-        continue;
+      if (count > 0) continue;
       yield count + 2;
     } while (0);
     yield "end";
@@ -92,8 +83,7 @@
     var sum = 0;
     do {
       sum += await value;
-      if (sum > 3)
-        break;
+      if (sum > 3) break;
       sum += await 10;
     } while (0);
     return sum;
@@ -116,11 +106,9 @@
     var sum = 0;
     for (var i = 0; i < list.length; i++) {
       do {
-        if (list[i] & 1)
-          continue;
+        if (list[i] & 1) continue;
         for (var j = 0; j < 3; j++) {
-          if (j === list[i])
-            break;
+          if (j === list[i]) break;
           sum += list[i];
         }
         sum++;
@@ -128,19 +116,21 @@
     }
     return sum;
   }
-  for (var value of [-3, 0, 4, 11, NaN, "5", undefined])
-    log.push(classify(value));
-  for (var text of ["outer", "inner", "skip", "x"])
-    log.push(named(text));
+  for (var value of [-3, 0, 4, 11, NaN, "5", undefined]) log.push(classify(value));
+  for (var text of ["outer", "inner", "skip", "x"]) log.push(named(text));
   log.push(closures(1), closures(5));
-  for (var kind = 0; kind < 5; kind++)
-    log.push(finallyBehind(kind));
-  for (var count = 0; count < 3; count++)
-    log.push([...steps(count)].join());
+  for (var kind = 0; kind < 5; kind++) log.push(finallyBehind(kind));
+  for (var count = 0; count < 3; count++) log.push([...steps(count)].join());
   log.push(switched(1), switched(2), switched(3), loopsInside([1, 2, 4, 7, 0]));
-  log.push(eval("do { 5; if (log.length > 3) break; 7; } while (0)"), eval("do { 5; } while (false)"), eval("1; do { continue; } while (0)"));
-  do log.push("no block"); while (0)
-  do ; while (0)
+  log.push(
+    eval("do { 5; if (log.length > 3) break; 7; } while (0)"),
+    eval("do { 5; } while (false)"),
+    eval("1; do { continue; } while (0)"),
+  );
+  do log.push("no block");
+  while (0);
+  do;
+  while (0);
   Promise.all([awaited(1), awaited(5), awaited(Promise.resolve(2))]).then(function (sums) {
     log.push(sums.join());
     console.log(log.join("\n"));

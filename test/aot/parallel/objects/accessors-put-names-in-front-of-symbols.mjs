@@ -2,27 +2,61 @@ const mark = Symbol("mark");
 const show = value => Bun.inspect(value, { compact: true }).replace(/\s+/g, " ");
 
 function copied() {
-  const parcel = { [mark]: 2, get weight() { return 4; } };
+  const parcel = {
+    [mark]: 2,
+    get weight() {
+      return 4;
+    },
+  };
   return { ...parcel, depth: 1 };
 }
 
 function copiedTwice() {
-  const parcel = { size: 1, [mark]: 2, get weight() { return 3; } };
+  const parcel = {
+    size: 1,
+    [mark]: 2,
+    get weight() {
+      return 3;
+    },
+  };
   return { ...{ ...parcel } };
 }
 
 function copiedInPlace(size) {
-  return { ...{ [mark]: size, get weight() { return 3; }, set weight(value) {} }, depth: size };
+  return {
+    ...{
+      [mark]: size,
+      get weight() {
+        return 3;
+      },
+      set weight(value) {},
+    },
+    depth: size,
+  };
 }
 
 function rest() {
-  const parcel = { [mark]: 2, size() { return 1; }, get weight() { return 3; } };
+  const parcel = {
+    [mark]: 2,
+    size() {
+      return 1;
+    },
+    get weight() {
+      return 3;
+    },
+  };
   const { size, ...others } = parcel;
   return others;
 }
 
 function restWithoutAccessor() {
-  const parcel = { [mark]: 2, size: 1, get weight() { return 3; } };
+  const parcel = {
+    [mark]: 2,
+    size: 1,
+    get weight() {
+      return 3;
+    },
+  };
   const { weight, ...others } = parcel;
   return others;
 }
@@ -38,5 +72,11 @@ const both = make => {
 };
 
 for (let turn = 0; turn < 3; turn++) {
-  for (const make of [copied, copiedTwice, copiedInPlace, rest, restWithoutAccessor, withoutAccessor]) console.log(make.name, both(() => make(turn)).map(show).join(" ; "));
+  for (const make of [copied, copiedTwice, copiedInPlace, rest, restWithoutAccessor, withoutAccessor])
+    console.log(
+      make.name,
+      both(() => make(turn))
+        .map(show)
+        .join(" ; "),
+    );
 }

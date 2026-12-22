@@ -3,11 +3,16 @@ var a = require("./a");
 var b = require("./b");
 var c = require("./c");
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
-attempt("what b saw while a was half filled", function () { return a.whatBSaw; });
+attempt("what b saw while a was half filled", function () {
+  return a.whatBSaw;
+});
 attempt("what b sees now", b.now);
 attempt("what b copied", b.copies);
 for (var i = 0; i < 2000; i++) b.now();
@@ -19,4 +24,6 @@ attempt("what b sees after stores from outside", b.now);
 Object.keys(c.d).forEach(function (name) {
   attempt("d." + name, c.d[name]);
 });
-attempt("typeof c", function () { return typeof c; });
+attempt("typeof c", function () {
+  return typeof c;
+});

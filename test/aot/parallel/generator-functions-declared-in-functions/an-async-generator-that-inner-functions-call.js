@@ -2,9 +2,13 @@
 const n = +process.argv[2] || 3;
 function f() {
   "use strict";
-  async function* pages() { yield n; }
-  const a = () => pages(), b = () => pages();
-  const first = a(), second = b();
+  async function* pages() {
+    yield n;
+  }
+  const a = () => pages(),
+    b = () => pages();
+  const first = a(),
+    second = b();
   Object.getPrototypeOf(first).mark = n;
   return String(Object.getPrototypeOf(first) === Object.getPrototypeOf(second)) + " " + String(second.mark === n);
 }

@@ -10,7 +10,7 @@ require.extensions[".js"] = function (module, filename) {
 };
 if (process.argv.length > 99) require("./subject.js");
 try {
-  console.log(require("./" + JSON.parse(process.env.NO_SUCH_VARIABLE_HERE ?? "\"subject\"") + ".js").value);
+  console.log(require("./" + JSON.parse(process.env.NO_SUCH_VARIABLE_HERE ?? '"subject"') + ".js").value);
 } catch (error) {
   console.log(error.message.split(":")[0].replace(/'.*'/, "'<path>'"));
 }

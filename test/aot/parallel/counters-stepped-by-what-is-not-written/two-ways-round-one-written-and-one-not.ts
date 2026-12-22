@@ -8,7 +8,8 @@ function jump(at: number): number {
 }
 function run(text: string, from: number): string {
   const log: unknown[] = [];
-  let at = from, turns = 0;
+  let at = from,
+    turns = 0;
   while (at < 5000000000) {
     if (++turns > 10) break;
     log.push(at, text.charCodeAt(at));

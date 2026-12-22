@@ -28,4 +28,9 @@ for (let turn = 0; turn < turns; turn++) {
   const made: any = await optionsOf(contexts[turn % 3]);
   sum += (made.limit ?? 10) + (made.jsonTypes?.length ?? 100) + (made.formTypes?.length ?? 1000);
 }
-console.log(sum, JSON.stringify(await optionsOf(contexts[0])), JSON.stringify(await optionsOf(contexts[1])), JSON.stringify(await optionsOf(contexts[2])));
+console.log(
+  sum,
+  JSON.stringify(await optionsOf(contexts[0])),
+  JSON.stringify(await optionsOf(contexts[1])),
+  JSON.stringify(await optionsOf(contexts[2])),
+);

@@ -1,1 +1,1 @@
-export let mode = 'real';
+export let mode = "real";

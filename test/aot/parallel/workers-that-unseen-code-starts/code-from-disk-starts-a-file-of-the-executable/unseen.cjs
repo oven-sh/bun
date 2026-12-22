@@ -5,5 +5,7 @@ module.exports = file => {
   worker.stdout.on("data", chunk => (printed += chunk));
   worker.on("message", message => (said = message));
   worker.on("error", error => (said = "error: " + error.message));
-  return new Promise(resolve => worker.on("exit", () => setImmediate(() => resolve(said + " | " + JSON.stringify(printed)))));
+  return new Promise(resolve =>
+    worker.on("exit", () => setImmediate(() => resolve(said + " | " + JSON.stringify(printed)))),
+  );
 };

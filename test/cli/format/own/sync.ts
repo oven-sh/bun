@@ -28,7 +28,10 @@ for (const [path, bytes] of files) {
     if (printed !== "<UndefinedParserError>") asPrettier.push([options, printed]);
     const directory = mkdtempSync(join(tmpdir(), "oxfmt-"));
     writeFileSync(join(directory, ".oxfmtrc.json"), JSON.stringify(options));
-    const { stdout, exitCode } = Bun.spawnSync([oxfmt, `--stdin-filepath=${basename(name)}`], { cwd: directory, stdin: bytes });
+    const { stdout, exitCode } = Bun.spawnSync([oxfmt, `--stdin-filepath=${basename(name)}`], {
+      cwd: directory,
+      stdin: bytes,
+    });
     // If oxfmt rejects the input, only Prettier's output is recorded.
     if (exitCode === 0) asOxfmt.push([options, stdout.toString()]);
     rmSync(directory, { recursive: true });
@@ -36,5 +39,6 @@ for (const [path, bytes] of files) {
   writeFileSync(join(import.meta.dir, `${name}.prettier.snap`), render(asPrettier));
   // `.todo` means `bun fmt` doesn't print that yet, so it isn't compared.
   const snapshot = join(import.meta.dir, `${name}.snap`);
-  if (asOxfmt.length > 0) writeFileSync(existsSync(`${snapshot}.todo`) ? `${snapshot}.todo` : snapshot, render(asOxfmt));
+  if (asOxfmt.length > 0)
+    writeFileSync(existsSync(`${snapshot}.todo`) ? `${snapshot}.todo` : snapshot, render(asOxfmt));
 }

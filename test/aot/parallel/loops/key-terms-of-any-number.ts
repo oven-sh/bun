@@ -28,8 +28,40 @@ function read(x: number, w: number, h: number): string {
     }
   return seen.join();
 }
-const numbers: number[] = [0, 1, 2, 3, 5, -0, -1, 0.5, 1.5, NaN, Infinity, 2 ** 20, 2 ** 20 + 1, 2 ** 31 - 1, 2 ** 31, 2 ** 32, 4294967295, 2 ** 53, 1e300, -(2 ** 31)];
+const numbers: number[] = [
+  0,
+  1,
+  2,
+  3,
+  5,
+  -0,
+  -1,
+  0.5,
+  1.5,
+  NaN,
+  Infinity,
+  2 ** 20,
+  2 ** 20 + 1,
+  2 ** 31 - 1,
+  2 ** 31,
+  2 ** 32,
+  4294967295,
+  2 ** 53,
+  1e300,
+  -(2 ** 31),
+];
 const lines: string[] = [];
 for (const x of numbers)
-  for (const y of numbers) lines.push([x, y, scaled(doubles, x, y), scaled(ints, x, y), squared(doubles, x, y), squared(ints, x, y), read(x, 1, y)].join(" "));
+  for (const y of numbers)
+    lines.push(
+      [
+        x,
+        y,
+        scaled(doubles, x, y),
+        scaled(ints, x, y),
+        squared(doubles, x, y),
+        squared(ints, x, y),
+        read(x, 1, y),
+      ].join(" "),
+    );
 console.log(lines.join("\n"));

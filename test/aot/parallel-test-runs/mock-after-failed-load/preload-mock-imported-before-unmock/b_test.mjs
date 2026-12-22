@@ -4,7 +4,11 @@ const pour = () => {
   if (++pours === 1) throw new RangeError("the jug slips");
   return { drink: "mock" };
 };
-const serve = () => import("./table.mjs").then(table => table.served, error => error.message);
+const serve = () =>
+  import("./table.mjs").then(
+    table => table.served,
+    error => error.message,
+  );
 test("b", async () => {
   vi.doMock("flour", () => ({ grain: "of this test file" }));
   const pending = import("flour");

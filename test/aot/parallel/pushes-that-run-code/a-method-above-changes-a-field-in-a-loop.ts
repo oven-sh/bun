@@ -3,7 +3,13 @@ const holder = { count: 0 };
 function make(): number[] {
   const list: number[] = [];
   for (let i = 0; i < 4; i++) list.push(i + 1);
-  Object.setPrototypeOf(list, { __proto__: Array.prototype, push(x: number) { holder.count++; return Array.prototype.push.call(this, x); } });
+  Object.setPrototypeOf(list, {
+    __proto__: Array.prototype,
+    push(x: number) {
+      holder.count++;
+      return Array.prototype.push.call(this, x);
+    },
+  });
   return list;
 }
 function put(list: number[], seen: { count: number }): string {

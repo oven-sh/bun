@@ -20,9 +20,54 @@ const flags = Object.assign(new Flags(), { late: 129, text: "131", [name]: 140, 
 const dictionary = {};
 for (let i = 0; i < 100; i++) dictionary["n" + i] = i * 9;
 delete dictionary.n3;
-const list = [1, 200, 2.5, "128", , undefined, { valueOf() { return 190; } }];
-const holders = [flags, dictionary, list, Object.freeze([128, 127]), new Uint8Array([128, 1]), "text", new Proxy({ own: 255 }, {}), Object.create({ own: 160 })];
-const keys = ["own", "inherited", "computed", "late", "text", "missing", name, "n5", "n20", "n" + holders.length, "0", "1", "length", 0, 1, 2, 3, 4, 5, 6, 7, -1, 1.5];
+const list = [
+  1,
+  200,
+  2.5,
+  "128",
+  ,
+  undefined,
+  {
+    valueOf() {
+      return 190;
+    },
+  },
+];
+const holders = [
+  flags,
+  dictionary,
+  list,
+  Object.freeze([128, 127]),
+  new Uint8Array([128, 1]),
+  "text",
+  new Proxy({ own: 255 }, {}),
+  Object.create({ own: 160 }),
+];
+const keys = [
+  "own",
+  "inherited",
+  "computed",
+  "late",
+  "text",
+  "missing",
+  name,
+  "n5",
+  "n20",
+  "n" + holders.length,
+  "0",
+  "1",
+  "length",
+  0,
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  -1,
+  1.5,
+];
 const out = [];
 for (let t = 0; t < 60; t++) {
   for (const holder of holders) {
@@ -36,7 +81,13 @@ for (let t = 0; t < 60; t++) {
     flags.own = 1;
     dictionary.n5 = 254;
     Flags.prototype.inherited = 3;
-    Object.defineProperty(flags, "late", { get() { gets++; return 200; }, configurable: true });
+    Object.defineProperty(flags, "late", {
+      get() {
+        gets++;
+        return 200;
+      },
+      configurable: true,
+    });
     list.length = 1;
   }
 }

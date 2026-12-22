@@ -10,4 +10,11 @@ function write(make: () => unknown): string {
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   return work + " " + String(JSON.stringify(make()));
 }
-console.log(write(() => ({ first: entry("a", false), second: entry("b", true), third: entry("c", false), fourth: entry("d", true) })));
+console.log(
+  write(() => ({
+    first: entry("a", false),
+    second: entry("b", true),
+    third: entry("c", false),
+    fourth: entry("d", true),
+  })),
+);

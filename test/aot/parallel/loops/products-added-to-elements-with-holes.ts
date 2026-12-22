@@ -35,13 +35,30 @@ function product(a: number[][], b: number[][]): string {
 }
 const doubles = () => [0.5, 1.5, 2.5, 3.5, 4.5, 5.5];
 const ints = () => [1, 2, 3, 4, 5, 6];
-const holed = () => { const list = doubles(); delete list[2]; return list; };
-const holedInts = () => { const list = ints(); delete list[4]; return list; };
+const holed = () => {
+  const list = doubles();
+  delete list[2];
+  return list;
+};
+const holedInts = () => {
+  const list = ints();
+  delete list[4];
+  return list;
+};
 for (const make of [doubles, ints, holed, holedInts]) {
   for (const other of [doubles, ints, holed, holedInts]) {
-    console.log(addScaled(make(), other(), 2, 6), takeAway(make(), other(), 0.5, 6), sumOfBoth(make(), other(), 4, 6), sumOfBoth(make(), other(), 4, 2));
+    console.log(
+      addScaled(make(), other(), 2, 6),
+      takeAway(make(), other(), 0.5, 6),
+      sumOfBoth(make(), other(), 4, 6),
+      sumOfBoth(make(), other(), 4, 2),
+    );
   }
-  console.log(addScaled(make(), doubles(), NaN, 3), addScaled(make(), ints(), 2, 8), addTexts(make(), ["1", "x", { valueOf: () => 3 }, null, undefined, true], 2, 6));
+  console.log(
+    addScaled(make(), doubles(), NaN, 3),
+    addScaled(make(), ints(), 2, 8),
+    addTexts(make(), ["1", "x", { valueOf: () => 3 }, null, undefined, true], 2, 6),
+  );
   console.log(join(make(), ["a", "b", "c", "d", "e", "f"], 6), join(make(), doubles(), 6));
   try {
     console.log(addTexts(make(), [1n, 2n, 3n], 2, 3));
@@ -50,6 +67,33 @@ for (const make of [doubles, ints, holed, holedInts]) {
   }
 }
 let asked = 0;
-const watched = [1, 2, { valueOf() { asked++; return 7; } }] as any[];
+const watched = [
+  1,
+  2,
+  {
+    valueOf() {
+      asked++;
+      return 7;
+    },
+  },
+] as any[];
 console.log(addTexts(holed(), watched, 1.5, 3), asked);
-console.log(product([[1, 2], [3, 4]], [[0.5, 1], [1.5, 2]]), product([[1.5, 2], [3, 4]], [holed(), holedInts()]));
+console.log(
+  product(
+    [
+      [1, 2],
+      [3, 4],
+    ],
+    [
+      [0.5, 1],
+      [1.5, 2],
+    ],
+  ),
+  product(
+    [
+      [1.5, 2],
+      [3, 4],
+    ],
+    [holed(), holedInts()],
+  ),
+);

@@ -1,1 +1,5 @@
-export class Other { constructor() { this.add = (v) => v + 1; } }
+export class Other {
+  constructor() {
+    this.add = v => v + 1;
+  }
+}

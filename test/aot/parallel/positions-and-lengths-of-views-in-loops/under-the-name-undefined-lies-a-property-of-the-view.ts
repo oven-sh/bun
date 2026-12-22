@@ -1,6 +1,12 @@
 // `words[table[at]] >>> 1` past the end of `table`: the read goes by the name "undefined". The view has a property of that name.
 const show = (value: any): string =>
-  Object.is(value, -0) ? "-0" : typeof value === "bigint" ? value + "n" : typeof value === "string" ? JSON.stringify(value) : String(value);
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "bigint"
+      ? value + "n"
+      : typeof value === "string"
+        ? JSON.stringify(value)
+        : String(value);
 function sum(words: Int32Array, table: Int32Array, turns: number): number {
   let total = 0;
   for (let at = 0; at < turns; at++) total = (Math.imul(total, 31) + (words[table[at]!]! >>> 1)) | 0;

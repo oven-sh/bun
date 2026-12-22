@@ -33,7 +33,10 @@ export const kinds: Record<string, [string, string]> = {
   sealed: ["L", "Object.seal([1, 2, 3])"],
   notExtensible: ["L", "Object.preventExtensions([1, 2, 3])"],
   fixedLength: ["L", 'Object.defineProperty([1, 2, 3], "length", { writable: false })'],
-  getterAtOne: ["L", "Object.defineProperty([1, 2, 3], 1, { get() { return 9; }, enumerable: true, configurable: true })"],
+  getterAtOne: [
+    "L",
+    "Object.defineProperty([1, 2, 3], 1, { get() { return 9; }, enumerable: true, configurable: true })",
+  ],
   readOnlyAtOne: ["L", "Object.defineProperty([1, 2, 3], 1, { value: 8, writable: false })"],
   named: ["L", "Object.assign([1, 2], { a: 5, size: 7 })"],
   child: ["L", "new List(1, 2, 3)"],
@@ -50,7 +53,7 @@ export const kinds: Record<string, [string, string]> = {
   mapped: ["L", "[1, 2, 3].map(each => each * 1.5)"],
   filtered: ["L", "[1, 2, 3].filter(each => each > 1)"],
   sliced: ["L", "[1, 2, 3].slice(1)"],
-  joined: ["L", "[1].concat([2.5], [\"c\"])"],
+  joined: ["L", '[1].concat([2.5], ["c"])'],
   sorted: ["L", "[3, 1, 2].sort()"],
   namesOfRecord: ["L", "Object.keys({ a: 1, b: 2 })"],
   entriesOfRecord: ["L", "Object.entries({ a: 1, b: 2 })"],
@@ -136,7 +139,7 @@ export const kinds: Record<string, [string, string]> = {
   clearedMap: ["M", 'cleared(new Map([["a", 1]]))'],
   largeMap: ["M", "new Map(Array.from({ length: 40 }, (each, index) => [index, index]))"],
   childOfMap: ["M", 'new Table([["a", 1]])'],
-  grouped: ["M", "Map.groupBy([1, 2, 3], each => (each % 2 ? \"a\" : \"b\"))"],
+  grouped: ["M", 'Map.groupBy([1, 2, 3], each => (each % 2 ? "a" : "b"))'],
   mapOfOddKeys: ["M", 'new Map([[NaN, 1], [-0, 2], [undefined, 3], [null, 4], ["a", 5]])'],
 
   set: ["S", "new Set([1, 2, 3, 4])"],
@@ -203,11 +206,17 @@ export const kinds: Record<string, [string, string]> = {
   asyncGeneratorOfPairs: ["Y", '(async function* () { yield ["a", 1]; yield ["b", 2]; })()'],
   asyncGeneratorOfNothing: ["Y", "(async function* () {})()"],
   asyncGeneratorThatThrows: ["Y", '(async function* () { yield 1; throw new RangeError("from the generator"); })()'],
-  asyncGeneratorThatCleansUp: ["Y", "(async function* () { try { yield 1; yield 2; yield 3; } finally { closed++; } })()"],
+  asyncGeneratorThatCleansUp: [
+    "Y",
+    "(async function* () { try { yield 1; yield 2; yield 3; } finally { closed++; } })()",
+  ],
   asyncGeneratorOfList: ["Y", "(async function* () { yield* [1, 2]; yield* new Set([3]); })()"],
   asyncByHand: ["Y", "asyncCounter(3)"],
   asyncByHandWithReturn: ["Y", "asyncCounter(3, true)"],
-  stream: ["Y", "new ReadableStream({ start(controller) { controller.enqueue(1); controller.enqueue(2); controller.close(); } })"],
+  stream: [
+    "Y",
+    "new ReadableStream({ start(controller) { controller.enqueue(1); controller.enqueue(2); controller.close(); } })",
+  ],
   emptyStream: ["Y", "new ReadableStream({ start(controller) { controller.close(); } })"],
   promises: ["L", "[Promise.resolve(1), 2, Promise.resolve(3)]"],
   setOfPromises: ["S", "new Set([Promise.resolve(1), 2])"],
@@ -235,13 +244,25 @@ export const uses: Record<string, [string, string]> = {
   countByForOf: ["LKTMSIH", "let n = 0; for (const each of v) n++; return n;"],
   sumByForOf: ["LTSI", "let s = 0; for (const each of v) s += each; return s;"],
   leaveForOf: ["LKTMSIH", "let kept; for (const each of v) { kept = each; break; } return [kept, closed, v];"],
-  leaveForOfAtSecond: ["LKTMSIH", "let n = 0; for (const each of v) if (++n === 2) return [each, closed, v]; return n;"],
-  throwInForOf: ["LKTMSIH", 'try { for (const each of v) throw new SyntaxError("mine"); } catch (e) { return [e.name, closed, v]; } return "none";'],
+  leaveForOfAtSecond: [
+    "LKTMSIH",
+    "let n = 0; for (const each of v) if (++n === 2) return [each, closed, v]; return n;",
+  ],
+  throwInForOf: [
+    "LKTMSIH",
+    'try { for (const each of v) throw new SyntaxError("mine"); } catch (e) { return [e.name, closed, v]; } return "none";',
+  ],
   pairsByForOf: ["LMIH", "const r = []; for (const [k, w] of v) r.push(k, w); return r;"],
   keepOne: ["LKTMSIH", "let kept = null; for (const each of v) if (each !== 5) kept = { each }; return kept.each;"],
   keepLast: ["LKTMSIH", "let kept; for (const each of v) kept = [each]; return kept[0];"],
-  twoWalks: ["LKTMSIH", "const r = []; for (const each of v) r.push(each); for (const each of v) r.push(each); return r;"],
-  walkInWalk: ["LKTMSIH", "let n = 0; for (const each of v) { for (const inner of v) n++; if (n > 1000) break; } return n;"],
+  twoWalks: [
+    "LKTMSIH",
+    "const r = []; for (const each of v) r.push(each); for (const each of v) r.push(each); return r;",
+  ],
+  walkInWalk: [
+    "LKTMSIH",
+    "let n = 0; for (const each of v) { for (const inner of v) n++; if (n > 1000) break; } return n;",
+  ],
   spread: ["LKTMSIH", "return [...v];"],
   spreadTwice: ["LKTMSIH", "return [...v, ...v];"],
   spreadBetween: ["LKTMSIH", "return [0, ...v, 9];"],
@@ -276,7 +297,7 @@ export const uses: Record<string, [string, string]> = {
   bufferFrom: ["LKTB", "return Buffer.from(v);"],
   newParams: ["LMIH", "return new URLSearchParams(v);"],
   newHeaders: ["LMIH", "return new Headers(v);"],
-  groupBy: ["LKTSI", 'return Map.groupBy(v, each => typeof each);'],
+  groupBy: ["LKTSI", "return Map.groupBy(v, each => typeof each);"],
   recordGroupBy: ["LKTSI", "return Object.groupBy(v, each => typeof each);"],
   iteratorFrom: ["LKTMSIH", "return Iterator.from(v).take(5).toArray();"],
   helperOfWalk: ["LTMSIH", "return v[Symbol.iterator]().map(each => [each]).take(2).toArray();"],
@@ -287,20 +308,38 @@ export const uses: Record<string, [string, string]> = {
   spreadOfBoth: ["+LKTMSIH", "return [...v, ...w];"],
   concatOfBoth: ["+L", "return v.concat(w);"],
   pushAllOfOther: ["+L", "v.push(...w); return v;"],
-  zipByIndex: ["+LKT", "const r = []; for (let i = 0; i < v.length && i < w.length; i++) r.push(v[i], w[i]); return r;"],
-  zipToLongest: ["+LKT", "const r = []; for (let i = 0; i < v.length || i < w.length; i++) r.push(v[i], w[i]); return r;"],
-  zipByWalk: ["+LKTMSIH", "const other = w[Symbol.iterator](), r = []; for (const each of v) r.push(each, other.next().value); return r;"],
+  zipByIndex: [
+    "+LKT",
+    "const r = []; for (let i = 0; i < v.length && i < w.length; i++) r.push(v[i], w[i]); return r;",
+  ],
+  zipToLongest: [
+    "+LKT",
+    "const r = []; for (let i = 0; i < v.length || i < w.length; i++) r.push(v[i], w[i]); return r;",
+  ],
+  zipByWalk: [
+    "+LKTMSIH",
+    "const other = w[Symbol.iterator](), r = []; for (const each of v) r.push(each, other.next().value); return r;",
+  ],
   copyFromOther: ["+LKT", "for (let i = 0; i < w.length; i++) v[i] = w[i]; return v;"],
   setFromOther: ["+TM", "v.set(w, 1); return v;"],
   walkOfBoth: ["+LKTMSIH", "let n = 0; for (const each of v) for (const inner of w) n++; return n;"],
-  sumOfBoth: ["+LKT", "let s = 0; for (let i = 0; i < v.length; i++) s += v[i]; for (let i = 0; i < w.length; i++) s += w[i]; return s;"],
+  sumOfBoth: [
+    "+LKT",
+    "let s = 0; for (let i = 0; i < v.length; i++) s += v[i]; for (let i = 0; i < w.length; i++) s += w[i]; return s;",
+  ],
   lengthsOfBoth: ["+LKTMSH", "return [v.length ?? v.size, w.length ?? w.size, v.length === w.length];"],
   longerOfBoth: ["+LKT", "const longer = v.length > w.length ? v : w; return [longer[0], longer.length];"],
-  firstThatHasAny: ["+LKTMSH", "const chosen = (v.length ?? v.size) ? v : w; const r = []; for (const each of chosen) r.push(each); return r;"],
+  firstThatHasAny: [
+    "+LKTMSH",
+    "const chosen = (v.length ?? v.size) ? v : w; const r = []; for (const each of chosen) r.push(each); return r;",
+  ],
   swapOfBoth: ["+LKTMSIHVBW", "[v, w] = [w, v]; return [v, w];"],
   swappedThenWalked: ["+LKTMSIH", "[v, w] = [w, v]; const r = []; for (const each of v) r.push(each); return r;"],
   firstsOfBoth: ["+LKTMSIH", "const [[a], [b]] = [v, w]; return [a, b];"],
-  mapOfBoth: ["+LKTMSIH", "const r = new Map(), other = w[Symbol.iterator](); for (const each of v) r.set(each, other.next().value); return r;"],
+  mapOfBoth: [
+    "+LKTMSIH",
+    "const r = new Map(), other = w[Symbol.iterator](); for (const each of v) r.set(each, other.next().value); return r;",
+  ],
   sameValue: ["+LKTMSIHVBW", "return [v === w, v == w, Object.is(v, w)];"],
   keptBoth: ["+LKTMSIHVBW", "const r = { one: v, other: w }; return [r.one === v, r.other === w];"],
   otherInFirst: ["+LMS", "(v.push ?? v.add ?? v.set).call(v, w, w); return v;"],
@@ -310,10 +349,16 @@ export const uses: Record<string, [string, string]> = {
   fillByForAwait: ["*LKTMSIHY", "const r = []; for await (const each of v) r.push(each); return r;"],
   countByForAwait: ["*LKTMSIHY", "let n = 0; for await (const each of v) n++; return n;"],
   leaveForAwait: ["*LKTMSIHY", "let kept; for await (const each of v) { kept = each; break; } return [kept, closed];"],
-  throwInForAwait: ["*LKTMSIHY", 'try { for await (const each of v) throw new SyntaxError("mine"); } catch (e) { return [e.name, closed]; } return "none";'],
+  throwInForAwait: [
+    "*LKTMSIHY",
+    'try { for await (const each of v) throw new SyntaxError("mine"); } catch (e) { return [e.name, closed]; } return "none";',
+  ],
   pairsByForAwait: ["*LMIHY", "const r = []; for await (const [k, w] of v) r.push(k, w); return r;"],
   keepLastByForAwait: ["*LKTMSIHY", "let kept; for await (const each of v) kept = [each]; return kept[0];"],
-  twoWalksByForAwait: ["*LKTMSIHY", "const r = []; for await (const each of v) r.push(each); for await (const each of v) r.push(each); return r;"],
+  twoWalksByForAwait: [
+    "*LKTMSIHY",
+    "const r = []; for await (const each of v) r.push(each); for await (const each of v) r.push(each); return r;",
+  ],
   arrayFromAsync: ["*LKTMSIHY", "return await Array.fromAsync(v);"],
   arrayFromAsyncMapped: ["*LKTMSIHY", "return await Array.fromAsync(v, each => [each]);"],
   awaitEach: ["*LKTMSIH", "const r = []; for (const each of v) r.push(await each); return r;"],
@@ -325,19 +370,31 @@ export const uses: Record<string, [string, string]> = {
   promiseAllSettled: ["*LKTMSIH", "return (await Promise.allSettled(v)).map(each => each.status);"],
   promiseRace: ["*LKTMSIH", "return await Promise.race([Promise.race(v), late()]);"],
   promiseAny: ["*LKTMSIH", "return await Promise.any(v);"],
-  handedOnAsync: ["*LKTMSIHY", "const r = []; for await (const each of (async function* () { yield* v; })()) r.push(each); return r;"],
+  handedOnAsync: [
+    "*LKTMSIHY",
+    "const r = []; for await (const each of (async function* () { yield* v; })()) r.push(each); return r;",
+  ],
   nextOfAsync: ["*Y", "return await v.next?.();"],
   returnOfAsync: ["*Y", "return [await v.return?.(4), await v.next?.(), closed];"],
-  readerOfStream: ["*Y", "const reader = v.getReader(); return [await reader.read(), await reader.read(), await reader.read()];"],
-  typeOfAsync: ["*Y", "return [typeof v, typeof v[Symbol.asyncIterator], typeof v[Symbol.iterator], Object.prototype.toString.call(v)];"],
+  readerOfStream: [
+    "*Y",
+    "const reader = v.getReader(); return [await reader.read(), await reader.read(), await reader.read()];",
+  ],
+  typeOfAsync: [
+    "*Y",
+    "return [typeof v, typeof v[Symbol.asyncIterator], typeof v[Symbol.iterator], Object.prototype.toString.call(v)];",
+  ],
 
   walkOfEntries: ["LTMSH", "const r = []; for (const each of v.entries()) r.push(each); return r;"],
   walkOfKeys: ["LTMSH", "const r = []; for (const each of v.keys()) r.push(each); return r;"],
   walkOfValues: ["LTMSH", "const r = []; for (const each of v.values()) r.push(each); return r;"],
   spreadOfEntries: ["LTMSH", "return [...v.entries()];"],
   spreadOfKeys: ["LTMSH", "return [...v.keys()];"],
-  pairsOfEntries: ["LTMSH", "let s = \"\"; for (const [k, w] of v.entries()) s += k + \"=\" + w + \";\"; return s;"],
-  walkByHand: ["LTMSIH", "const it = v[Symbol.iterator](), r = []; for (let step = it.next(); !step.done; step = it.next()) r.push(step.value); return r;"],
+  pairsOfEntries: ["LTMSH", 'let s = ""; for (const [k, w] of v.entries()) s += k + "=" + w + ";"; return s;'],
+  walkByHand: [
+    "LTMSIH",
+    "const it = v[Symbol.iterator](), r = []; for (let step = it.next(); !step.done; step = it.next()) r.push(step.value); return r;",
+  ],
   next: ["I", "return v.next();"],
   nextTwice: ["I", "v.next(); return v.next().value;"],
   nextToTheEnd: ["I", "let n = 0; while (!v.next().done && n < 50) n++; return [n, v.next()];"],
@@ -347,7 +404,7 @@ export const uses: Record<string, [string, string]> = {
   toArray: ["I", "return v.toArray();"],
   helperMap: ["I", "return v.map(each => [each]).toArray();"],
   helperDrop: ["I", "return v.drop(1).toArray();"],
-  helperReduce: ["I", "return v.reduce((sum, each) => sum + each, \"\");"],
+  helperReduce: ["I", 'return v.reduce((sum, each) => sum + each, "");'],
   helperSome: ["I", "return [v.some(each => each === 2), closed, v];"],
   helperFind: ["I", "return v.find(each => each !== 1);"],
   helperFlatMap: ["I", "return v.flatMap(each => [each, each]).toArray();"],
@@ -373,10 +430,13 @@ export const uses: Record<string, [string, string]> = {
   sum: ["LKT", "let s = 0; for (let i = 0; i < v.length; i++) s += v[i]; return s;"],
   sumDownward: ["LKT", "let s = 0; for (let i = v.length - 1; i >= 0; i--) s += v[i]; return s;"],
   sumWithKeptLength: ["LKT", "let s = 0; for (let i = 0, n = v.length; i < n; i++) s += v[i]; return s;"],
-  sumPastTheEnd: ["LKT", "let s = \"\"; for (let i = 0; i <= v.length + 1; i++) s += v[i] + \",\"; return s;"],
+  sumPastTheEnd: ["LKT", 'let s = ""; for (let i = 0; i <= v.length + 1; i++) s += v[i] + ","; return s;'],
   copyByIndex: ["LKT", "const r = []; for (let i = 0; i < v.length; i++) r.push(v[i]); return r;"],
   copyIntoPlanned: ["LKT", "const r = new Array(v.length); for (let i = 0; i < v.length; i++) r[i] = v[i]; return r;"],
-  copyIntoBytes: ["LKT", "const r = new Uint8Array(v.length); for (let i = 0; i < v.length; i++) r[i] = v[i]; return r;"],
+  copyIntoBytes: [
+    "LKT",
+    "const r = new Uint8Array(v.length); for (let i = 0; i < v.length; i++) r[i] = v[i]; return r;",
+  ],
   store0: ["LKT", "v[0] = 9; return v;"],
   storeFraction: ["LKT", "v[0] = 2.5; return v;"],
   storeText: ["LKT", 'v[1] = "t"; return v;'],
@@ -398,7 +458,7 @@ export const uses: Record<string, [string, string]> = {
   delete0: ["LKT", "const r = delete v[0]; return [r, v];"],
   deleteLast: ["LKT", "delete v[v.length - 1]; return [v.length, v];"],
   has0: ["LKT", "return [0 in v, 1 in v, 5 in v];"],
-  hasOwn1: ["LKT", "return [Object.hasOwn(v, 1), Object.hasOwn(v, \"length\")];"],
+  hasOwn1: ["LKT", 'return [Object.hasOwn(v, 1), Object.hasOwn(v, "length")];'],
   push: ["L", "const r = v.push(1); return [r, v];"],
   pushFraction: ["L", "v.push(1.5); return v;"],
   pushText: ["L", 'v.push("t"); return v;'],
@@ -424,14 +484,26 @@ export const uses: Record<string, [string, string]> = {
   findIndex: ["LT", "return v.findIndex(each => each === undefined);"],
   some: ["LT", "return v.some(each => each === 2);"],
   every: ["LT", "return v.every(each => each !== 2);"],
-  reduce: ["LT", "return v.reduce((sum, each) => sum + each, \"\");"],
+  reduce: ["LT", 'return v.reduce((sum, each) => sum + each, "");'],
   reduceWithoutStart: ["LT", "return v.reduce((sum, each) => sum + each);"],
-  reduceRight: ["LT", "return v.reduceRight((sum, each) => sum + each, \"\");"],
+  reduceRight: ["LT", 'return v.reduceRight((sum, each) => sum + each, "");'],
   forEach: ["LTMSH", "const r = []; v.forEach((each, k) => r.push(k, each)); return r;"],
-  forEachThatGrows: ["LMS", "let n = 0; v.forEach(each => { if (n++ < 3) (v.push ?? v.add ?? v.set).call(v, 100 + n, n); }); return [n, v];"],
-  forOfThatGrows: ["LMS", "let n = 0; for (const each of v) if (n++ < 3) (v.push ?? v.add ?? v.set).call(v, 100 + n, n); return [n, v];"],
-  forOfThatShrinks: ["LMS", "let n = 0; for (const each of v) { n++; if (v.pop) v.pop(); else v.delete(v.keys().next().value); } return [n, v];"],
-  forOfThatClears: ["LMS", "let n = 0; for (const each of v) { n++; if (v.clear) v.clear(); else v.length = 0; } return [n, v];"],
+  forEachThatGrows: [
+    "LMS",
+    "let n = 0; v.forEach(each => { if (n++ < 3) (v.push ?? v.add ?? v.set).call(v, 100 + n, n); }); return [n, v];",
+  ],
+  forOfThatGrows: [
+    "LMS",
+    "let n = 0; for (const each of v) if (n++ < 3) (v.push ?? v.add ?? v.set).call(v, 100 + n, n); return [n, v];",
+  ],
+  forOfThatShrinks: [
+    "LMS",
+    "let n = 0; for (const each of v) { n++; if (v.pop) v.pop(); else v.delete(v.keys().next().value); } return [n, v];",
+  ],
+  forOfThatClears: [
+    "LMS",
+    "let n = 0; for (const each of v) { n++; if (v.clear) v.clear(); else v.length = 0; } return [n, v];",
+  ],
   map: ["LT", "return v.map(each => each);"],
   mapToFractions: ["LT", "return v.map(each => each / 2);"],
   mapToRecords: ["LT", "return v.map(each => ({ each }));"],
@@ -451,7 +523,7 @@ export const uses: Record<string, [string, string]> = {
   concatWithItself: ["L", "return v.concat(v);"],
   join: ["LT", 'return v.join("-");'],
   toText: ["LKTMSVBWIH", "return String(v);"],
-  toLocaleText: ["LT", "return v.toLocaleString(\"en-US\");"],
+  toLocaleText: ["LT", 'return v.toLocaleString("en-US");'],
   template: ["LKTMSH", "return `${v}`;"],
   plusText: ["LKTMSH", 'return v + "";'],
   withOne: ["LT", "return v.with(0, 4);"],
@@ -465,12 +537,15 @@ export const uses: Record<string, [string, string]> = {
   borrowedIncludes: ["LKT", "return Array.prototype.includes.call(v, undefined);"],
   borrowedPush: ["LK", "const r = Array.prototype.push.call(v, 4); return [r, v];"],
   borrowedPop: ["LK", "const r = Array.prototype.pop.call(v); return [r, v];"],
-  borrowedForEach: ["LKT", "const r = []; Array.prototype.forEach.call(v, (each, index) => r.push(index, each)); return r;"],
+  borrowedForEach: [
+    "LKT",
+    "const r = []; Array.prototype.forEach.call(v, (each, index) => r.push(index, each)); return r;",
+  ],
   borrowedReverse: ["LK", "return Array.prototype.reverse.call(v);"],
   borrowedFill: ["LKT", "return Array.prototype.fill.call(v, 3);"],
   borrowedValues: ["LKT", "return [...Array.prototype.values.call(v)];"],
   borrowedTypedLength: ["T", "return lengthOfTyped.call(v);"],
-  borrowedTypedJoin: ["T", "return Uint8Array.prototype.join.call(v, \"+\");"],
+  borrowedTypedJoin: ["T", 'return Uint8Array.prototype.join.call(v, "+");'],
   borrowedSize: ["MS", "return sizeOfMap.call(v);"],
   borrowedHas: ["MS", 'return Map.prototype.has.call(v, "a");'],
   borrowedSetHas: ["MS", "return Set.prototype.has.call(v, 1);"],
@@ -491,7 +566,7 @@ export const uses: Record<string, [string, string]> = {
   getSetCookie: ["H", "return v.getSetCookie?.();"],
   toJSON: ["H", "return v.toJSON?.();"],
   countOfHost: ["H", "return v.count;"],
-  intersection: ["S", "return v.intersection(new Set([1, 2, \"a\"]));"],
+  intersection: ["S", 'return v.intersection(new Set([1, 2, "a"]));'],
   difference: ["S", "return v.difference(new Set([1]));"],
   firstKey: ["MSH", "return v.keys().next().value;"],
   firstEntry: ["LTMSH", "return v.entries().next().value;"],
@@ -518,9 +593,18 @@ export const uses: Record<string, [string, string]> = {
   viewOnto: ["B", "return new DataView(v, 1);"],
   wordsOnto: ["B", "return new Int16Array(v, 2);"],
   resizeUnder: ["TV", "v.buffer.resize(2); return [v.byteLength, v];"],
-  resizeInWalk: ["T", "const r = []; for (const each of v) { r.push(each); if (r.length === 1) v.buffer.resize(2); } return r;"],
-  resizeInLoop: ["T", "let s = 0; for (let i = 0, n = v.length; i < n; i++) { s += v[i] ?? 100; if (i === 0) v.buffer.resize(1); } return s;"],
-  detachInLoop: ["T", "let s = 0; for (let i = 0, n = v.length; i < n; i++) { s += v[i] ?? 100; if (i === 0) v.buffer.transfer(); } return s;"],
+  resizeInWalk: [
+    "T",
+    "const r = []; for (const each of v) { r.push(each); if (r.length === 1) v.buffer.resize(2); } return r;",
+  ],
+  resizeInLoop: [
+    "T",
+    "let s = 0; for (let i = 0, n = v.length; i < n; i++) { s += v[i] ?? 100; if (i === 0) v.buffer.resize(1); } return s;",
+  ],
+  detachInLoop: [
+    "T",
+    "let s = 0; for (let i = 0, n = v.length; i < n; i++) { s += v[i] ?? 100; if (i === 0) v.buffer.transfer(); } return s;",
+  ],
   detachInCallback: ["T", "return v.map((each, index) => { if (index === 0) v.buffer.transfer(); return each; });"],
   atomicsLoad: ["T", "return Atomics.load(v, 0);"],
   atomicsAdd: ["T", "return [Atomics.add(v, 0, 1), v];"],
@@ -546,7 +630,10 @@ export const uses: Record<string, [string, string]> = {
   isView: ["LKTMSVBWIH", "return ArrayBuffer.isView(v);"],
   typeOf: ["LKTMSVBWIH", "return typeof v;"],
   tag: ["LKTMSVBWIH", "return Object.prototype.toString.call(v);"],
-  instanceOfs: ["LKTMSVBWIH", "return [v instanceof Array, v instanceof Map, v instanceof Set, v instanceof Uint8Array, v instanceof DataView, v instanceof Iterator, v instanceof Object];"],
+  instanceOfs: [
+    "LKTMSVBWIH",
+    "return [v instanceof Array, v instanceof Map, v instanceof Set, v instanceof Uint8Array, v instanceof DataView, v instanceof Iterator, v instanceof Object];",
+  ],
   constructorName: ["LKTMSVBWIH", "return v.constructor?.name;"],
   parent: ["LKTMSVBWIH", "return Object.getPrototypeOf(v) === Array.prototype;"],
   canBeWalked: ["LKTMSVBWIH", "return typeof v[Symbol.iterator];"],
@@ -557,9 +644,18 @@ export const uses: Record<string, [string, string]> = {
   toNumber: ["LKTMSH", "return +v;"],
   optionalLength: ["LKTMSVBWIH", "return v?.length;"],
   optionalCall: ["LKTMSVBWIH", 'return v?.get?.("a");'],
-  switchOnKind: ["LKTMSVBWIH", 'if (Array.isArray(v)) return v.length; if (v instanceof Map) return v.size; if (v instanceof Set) return -v.size; if (ArrayBuffer.isView(v)) return v.byteLength; if (typeof v === "string") return v.length; return -1;'],
-  switchThenWalk: ["LKTMSVBWIH", "const r = []; if (Array.isArray(v)) for (let i = 0; i < v.length; i++) r.push(v[i]); else if (v instanceof Map) for (const [k, w] of v) r.push(k, w); else if (v instanceof Set) for (const each of v) r.push(each); else if (ArrayBuffer.isView(v)) r.push(v.byteLength); return r;"],
-  lengthThenWalk: ["LKTMSIH", "const r = new Array(v.length ?? v.size ?? 0); let i = 0; for (const each of v) r[i++] = each; return r;"],
+  switchOnKind: [
+    "LKTMSVBWIH",
+    'if (Array.isArray(v)) return v.length; if (v instanceof Map) return v.size; if (v instanceof Set) return -v.size; if (ArrayBuffer.isView(v)) return v.byteLength; if (typeof v === "string") return v.length; return -1;',
+  ],
+  switchThenWalk: [
+    "LKTMSVBWIH",
+    "const r = []; if (Array.isArray(v)) for (let i = 0; i < v.length; i++) r.push(v[i]); else if (v instanceof Map) for (const [k, w] of v) r.push(k, w); else if (v instanceof Set) for (const each of v) r.push(each); else if (ArrayBuffer.isView(v)) r.push(v.byteLength); return r;",
+  ],
+  lengthThenWalk: [
+    "LKTMSIH",
+    "const r = new Array(v.length ?? v.size ?? 0); let i = 0; for (const each of v) r[i++] = each; return r;",
+  ],
   keptInRecord: ["LKTMSVBWIH", "const r = { kept: v }; return r.kept === v;"],
   keptInList: ["LKTMSVBWIH", "const r = [v, v]; return r[1];"],
   keptInMap: ["LKTMSVBWIH", "const r = new Map([[v, 1]]); return r.get(v);"],
@@ -638,20 +734,37 @@ const typedHead = (
     ["function shifted(a) {", "function shifted<T>(a: T[]): T[] {"],
     ["function filledBytes(a) {", "function filledBytes<T extends Uint8Array>(a: T): T {"],
     ["function resizable(length, most) {", "function resizable(length: number, most: number): ArrayBuffer {"],
-    ["function resized(a, length) { a.buffer.resize(length);", "function resized<T extends ArrayBufferView>(a: T, length: number): T { (a.buffer as ArrayBuffer).resize(length);"],
-    ["function grown(a, length) { filledBytes(a); a.buffer.grow(length);", "function grown<T extends Uint8Array>(a: T, length: number): T { filledBytes(a); (a.buffer as SharedArrayBuffer).grow(length);"],
-    ["function detached(a) { a.buffer.transfer();", "function detached<T extends ArrayBufferView>(a: T): T { (a.buffer as ArrayBuffer).transfer();"],
+    [
+      "function resized(a, length) { a.buffer.resize(length);",
+      "function resized<T extends ArrayBufferView>(a: T, length: number): T { (a.buffer as ArrayBuffer).resize(length);",
+    ],
+    [
+      "function grown(a, length) { filledBytes(a); a.buffer.grow(length);",
+      "function grown<T extends Uint8Array>(a: T, length: number): T { filledBytes(a); (a.buffer as SharedArrayBuffer).grow(length);",
+    ],
+    [
+      "function detached(a) { a.buffer.transfer();",
+      "function detached<T extends ArrayBufferView>(a: T): T { (a.buffer as ArrayBuffer).transfer();",
+    ],
     ["function withoutKey(c, k) {", "function withoutKey<T extends { delete(k: any): boolean }>(c: T, k: any): T {"],
     ["function cleared(c) {", "function cleared<T extends { clear(): void }>(c: T): T {"],
     ["function started(it, steps = 1) {", "function started<T extends { next(): any }>(it: T, steps = 1): T {"],
-    ["function counter(most, hasReturn) { let n = 0; const it = {", "function counter(most: number, hasReturn?: boolean) { let n = 0; const it: { next(): { done: boolean; value: number | undefined }; [Symbol.iterator](): any; return?(): {} } = {"],
-    ["function asyncCounter(most, hasReturn) { let n = 0; const it = {", "function asyncCounter(most: number, hasReturn?: boolean) { let n = 0; const it: { next(): Promise<{ done: boolean; value: number | undefined }>; [Symbol.asyncIterator](): any; return?(): Promise<{}> } = {"],
+    [
+      "function counter(most, hasReturn) { let n = 0; const it = {",
+      "function counter(most: number, hasReturn?: boolean) { let n = 0; const it: { next(): { done: boolean; value: number | undefined }; [Symbol.iterator](): any; return?(): {} } = {",
+    ],
+    [
+      "function asyncCounter(most, hasReturn) { let n = 0; const it = {",
+      "function asyncCounter(most: number, hasReturn?: boolean) { let n = 0; const it: { next(): Promise<{ done: boolean; value: number | undefined }>; [Symbol.asyncIterator](): any; return?(): Promise<{}> } = {",
+    ],
     ["function showList(r, depth) {", "function showList(r: any, depth: number): string {"],
     ["function show(r, depth = 0) {", "function show(r: any, depth = 0): string {"],
     ['"length").get;', '"length")!.get!;'],
     ['"size").get;', '"size")!.get!;'],
   ] as const
-).reduce((text, [untyped, typed]) => text.replace(untyped, typed), head).replaceAll(/^(?!$)/gm, "// @ts-ignore\n");
+)
+  .reduce((text, [untyped, typed]) => text.replace(untyped, typed), head)
+  .replaceAll(/^(?!$)/gm, "// @ts-ignore\n");
 
 // How the value gets from its allocation to its use. `@` is the site number, A and B are the two allocations, USE the
 // body of the use. Text between « and » is only in the TypeScript form.
@@ -665,9 +778,11 @@ console.log("NAME, hot:", last@);
 for (let n = 0; n < 3; n++) console.log("NAME, then:", attempt@(1));
 console.log("NAME, again:", attempt@(0));
 `;
-const attempt = (call: string, argument = "Both@") => `function attempt@(v«: ${argument}») { try { return show(${call}); } catch (e) { return "threw " + e.name; } }\n`;
+const attempt = (call: string, argument = "Both@") =>
+  `function attempt@(v«: ${argument}») { try { return show(${call}); } catch (e) { return "threw " + e.name; } }\n`;
 const [givenAsync, chosenAsync] = [given, chosen].map(text => text.replaceAll("attempt@(", "await attempt@("));
-const attemptAsync = (call: string, argument = "Both@") => `async function attempt@(v«: ${argument}») { try { return show(await ${call}); } catch (e) { return "threw " + e.name; } }\n`;
+const attemptAsync = (call: string, argument = "Both@") =>
+  `async function attempt@(v«: ${argument}») { try { return show(await ${call}); } catch (e) { return "threw " + e.name; } }\n`;
 const givenTwo = `let last@ = ""; for (let n = 0; n < 20; n++) last@ = attempt@(A, A);
 console.log("NAME, hot:", last@);
 console.log("NAME, then:", attempt@(A, B));
@@ -680,80 +795,328 @@ console.log("NAME, hot:", last@);
 for (let n = 1; n < 4; n++) console.log("NAME, then:", attempt@(n));
 console.log("NAME, again:", attempt@(0));
 `;
-const attemptTwo = (call: string) => `function attempt@(v«: Both@», w«: Both@») { try { return show(${call}); } catch (e) { return "threw " + e.name; } }\n`;
-export const roads: Record<string, { text: string; onlyWalks?: boolean; needs?: string; isAsync?: boolean; isOfTwo?: boolean }> = {
+const attemptTwo = (call: string) =>
+  `function attempt@(v«: Both@», w«: Both@») { try { return show(${call}); } catch (e) { return "threw " + e.name; } }\n`;
+export const roads: Record<
+  string,
+  { text: string; onlyWalks?: boolean; needs?: string; isAsync?: boolean; isOfTwo?: boolean }
+> = {
   // The value is an argument of the function that uses it.
   handed: { text: "function use@(v«: Both@») { USE }\n" + attempt("use@(v)") + given },
   // The value is a member of an object passed to the caller of the use.
-  member: { text: "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held); }\n" + attempt("ask@(new Holder@(v))") + given },
+  member: {
+    text:
+      "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held); }\n" +
+      attempt("ask@(new Holder@(v))") +
+      given,
+  },
   // The using function reads it from its argument.
-  ownMember: { text: "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(holder«: Holder@») { const v = holder.held; USE }\n" + attempt("use@(new Holder@(v))") + given },
+  ownMember: {
+    text:
+      "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(holder«: Holder@») { const v = holder.held; USE }\n" +
+      attempt("use@(new Holder@(v))") +
+      given,
+  },
   // The value is allocated on one of two paths of the function that holds it in a variable.
-  held: { text: "function use@(v«: Both@») { USE }\nfunction ask@(which«: number») { let v«: Both@»; if (which === 0) v = A; else v = B; return use@(v); }\n" + attempt("ask@(v)", "number") + chosen },
+  held: {
+    text:
+      "function use@(v«: Both@») { USE }\nfunction ask@(which«: number») { let v«: Both@»; if (which === 0) v = A; else v = B; return use@(v); }\n" +
+      attempt("ask@(v)", "number") +
+      chosen,
+  },
   // The same, and the use is in that function.
-  heldAndUsed: { text: "function ask@(which«: number») { const v = which === 0 ? A : B; USE }\n" + attempt("ask@(v)", "number") + chosen },
+  heldAndUsed: {
+    text:
+      "function ask@(which«: number») { const v = which === 0 ? A : B; USE }\n" + attempt("ask@(v)", "number") + chosen,
+  },
   // One kind is allocated in the using function, the other is passed to it.
-  bornOrGiven: { text: "function ask@(which«: number», given«: Both@») { const v = which === 0 ? A : given; USE }\n" + attempt("ask@(v, B)", "number") + chosen },
-  givenOrBorn: { text: "function ask@(which«: number», given«: Both@») { const v = which === 0 ? given : B; USE }\n" + attempt("ask@(v, A)", "number") + chosen },
+  bornOrGiven: {
+    text:
+      "function ask@(which«: number», given«: Both@») { const v = which === 0 ? A : given; USE }\n" +
+      attempt("ask@(v, B)", "number") +
+      chosen,
+  },
+  givenOrBorn: {
+    text:
+      "function ask@(which«: number», given«: Both@») { const v = which === 0 ? given : B; USE }\n" +
+      attempt("ask@(v, A)", "number") +
+      chosen,
+  },
   // A variable holds nothing, then one kind, then the other, around a loop.
-  heldAroundLoop: { text: "function use@(v«: Both@») { USE }\nfunction ask@(turns«: number») { let v«: Both@ | null» = null; const r«: string[]» = []; for (let i = 0; i < turns; i++) { if (v !== null) r.push(show(use@(v))); v = i % 3 === 0 ? A : i % 3 === 1 ? B : null; } return r; }\n" + attempt("ask@(v + 4)", "number") + chosen },
+  heldAroundLoop: {
+    text:
+      "function use@(v«: Both@») { USE }\nfunction ask@(turns«: number») { let v«: Both@ | null» = null; const r«: string[]» = []; for (let i = 0; i < turns; i++) { if (v !== null) r.push(show(use@(v))); v = i % 3 === 0 ? A : i % 3 === 1 ? B : null; } return r; }\n" +
+      attempt("ask@(v + 4)", "number") +
+      chosen,
+  },
   // The value is a function's return value.
-  answered: { text: "function make@(which«: number»)«: Both@» { return which === 0 ? A : B; }\nfunction use@(v«: Both@») { USE }\nfunction ask@(which«: number») { return use@(make@(which)); }\n" + attempt("ask@(v)", "number") + chosen },
+  answered: {
+    text:
+      "function make@(which«: number»)«: Both@» { return which === 0 ? A : B; }\nfunction use@(v«: Both@») { USE }\nfunction ask@(which«: number») { return use@(make@(which)); }\n" +
+      attempt("ask@(v)", "number") +
+      chosen,
+  },
   // The value is an element of an array passed to the caller of the use.
-  element: { text: "function use@(v«: Both@») { USE }\nfunction ask@(list«: Both@[]») { return use@(list[0]); }\n" + attempt("ask@([v])") + given },
+  element: {
+    text:
+      "function use@(v«: Both@») { USE }\nfunction ask@(list«: Both@[]») { return use@(list[0]); }\n" +
+      attempt("ask@([v])") +
+      given,
+  },
   // The value is in a variable of an enclosing function.
-  enclosed: { text: "function keeper@() { let enclosedValue«: Both@»; return { keep(v«: Both@») { enclosedValue = v; }, ask() { const v = enclosedValue; USE } }; }\nconst theKeeper@ = keeper@();\n" + attempt("(theKeeper@.keep(v), theKeeper@.ask())") + given },
+  enclosed: {
+    text:
+      "function keeper@() { let enclosedValue«: Both@»; return { keep(v«: Both@») { enclosedValue = v; }, ask() { const v = enclosedValue; USE } }; }\nconst theKeeper@ = keeper@();\n" +
+      attempt("(theKeeper@.keep(v), theKeeper@.ask())") +
+      given,
+  },
   // The value comes from a Map of the caller.
-  valueOfMap: { text: "function use@(v«: Both@») { USE }\nfunction ask@(table«: Map<string, Both@>») { return use@(table.get(\"k\")); }\n" + attempt('ask@(new Map([["k", v]]))') + given },
+  valueOfMap: {
+    text:
+      'function use@(v«: Both@») { USE }\nfunction ask@(table«: Map<string, Both@>») { return use@(table.get("k")); }\n' +
+      attempt('ask@(new Map([["k", v]]))') +
+      given,
+  },
   // Both kinds are elements of one array, and one loop uses each.
-  eachOfList: { text: "function use@(v«: Both@») { USE }\nfunction ask@(which«: number») { const r«: string[]» = []; for (const v of which === 0 ? [A, A] : [A, B, A]) r.push(show(use@(v))); return r; }\n" + attempt("ask@(v)", "number") + chosen },
+  eachOfList: {
+    text:
+      "function use@(v«: Both@») { USE }\nfunction ask@(which«: number») { const r«: string[]» = []; for (const v of which === 0 ? [A, A] : [A, B, A]) r.push(show(use@(v))); return r; }\n" +
+      attempt("ask@(v)", "number") +
+      chosen,
+  },
   // One kind is a parameter's default value.
-  defaulted: { text: "function use@(v«: Both@» = A) { USE }\nfunction ask@(which«: number») { return which === 0 ? use@() : use@(B); }\n" + attempt("ask@(v)", "number") + chosen },
+  defaulted: {
+    text:
+      "function use@(v«: Both@» = A) { USE }\nfunction ask@(which«: number») { return which === 0 ? use@() : use@(B); }\n" +
+      attempt("ask@(v)", "number") +
+      chosen,
+  },
   // One kind replaces a nullish value.
-  orElse: { text: "function use@(given«?: Both@») { const v«: Both@» = given ?? A; USE }\nfunction ask@(which«: number») { return use@(which === 0 ? undefined : B); }\n" + attempt("ask@(v)", "number") + chosen },
+  orElse: {
+    text:
+      "function use@(given«?: Both@») { const v«: Both@» = given ?? A; USE }\nfunction ask@(which«: number») { return use@(which === 0 ? undefined : B); }\n" +
+      attempt("ask@(v)", "number") +
+      chosen,
+  },
   // A field starts as one kind and is then overwritten.
-  field: { text: "class Holder@ { held«: Both@» = A; replace(v«: Both@») { this.held = v; return this; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held); }\n" + attempt("ask@(v === 0 ? new Holder@() : new Holder@().replace(B))", "number") + chosen },
+  field: {
+    text:
+      "class Holder@ { held«: Both@» = A; replace(v«: Both@») { this.held = v; return this; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held); }\n" +
+      attempt("ask@(v === 0 ? new Holder@() : new Holder@().replace(B))", "number") +
+      chosen,
+  },
   // A variable of the module holds one kind and then the other.
-  variableOfModule: { text: "let current@«: Both@ | null» = null;\nfunction use@() { const v = current@; USE }\n" + attempt("(current@ = v, use@())") + given },
+  variableOfModule: {
+    text:
+      "let current@«: Both@ | null» = null;\nfunction use@() { const v = current@; USE }\n" +
+      attempt("(current@ = v, use@())") +
+      given,
+  },
   // The value is live in a suspended generator.
-  acrossYield: { text: "function* use@(v«: Both@») { yield 0; USE }\nfunction ask@(v«: Both@») { const steps = use@(v); steps.next(); return steps.next().value; }\n" + attempt("ask@(v)") + given },
+  acrossYield: {
+    text:
+      "function* use@(v«: Both@») { yield 0; USE }\nfunction ask@(v«: Both@») { const steps = use@(v); steps.next(); return steps.next().value; }\n" +
+      attempt("ask@(v)") +
+      given,
+  },
   // The value is live in a suspended async function.
-  acrossAwait: { isAsync: true, text: "async function use@(v«: Both@») { await null; USE }\n" + attemptAsync("use@(v)") + givenAsync },
-  memberAcrossAwait: { isAsync: true, text: "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nasync function use@(v«: Both@») { USE }\nasync function ask@(holder«: Holder@») { await null; return use@(holder.held); }\n" + attemptAsync("ask@(new Holder@(v))") + givenAsync },
-  heldAcrossAwait: { isAsync: true, text: "async function ask@(which«: number») { const v = which === 0 ? A : B; await null; USE }\n" + attemptAsync("ask@(v)", "number") + chosenAsync },
+  acrossAwait: {
+    isAsync: true,
+    text: "async function use@(v«: Both@») { await null; USE }\n" + attemptAsync("use@(v)") + givenAsync,
+  },
+  memberAcrossAwait: {
+    isAsync: true,
+    text:
+      "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nasync function use@(v«: Both@») { USE }\nasync function ask@(holder«: Holder@») { await null; return use@(holder.held); }\n" +
+      attemptAsync("ask@(new Holder@(v))") +
+      givenAsync,
+  },
+  heldAcrossAwait: {
+    isAsync: true,
+    text:
+      "async function ask@(which«: number») { const v = which === 0 ? A : B; await null; USE }\n" +
+      attemptAsync("ask@(v)", "number") +
+      chosenAsync,
+  },
   // Two values at one use, each of either kind.
-  twoHanded: { isOfTwo: true, text: "function use@(v«: Both@», w«: Both@») { USE }\n" + attemptTwo("use@(v, w)") + givenTwo },
-  twoMembers: { isOfTwo: true, text: "class Holder@ { «one: Both@; other: Both@; »constructor(one«: Both@», other«: Both@») { this.one = one; this.other = other; } }\nfunction use@(v«: Both@», w«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.one, holder.other); }\n" + attemptTwo("ask@(new Holder@(v, w))") + givenTwo },
-  twoHeld: { isOfTwo: true, text: "function ask@(which«: number») { let v«: Both@» = which & 1 ? B : A, w«: Both@» = which & 2 ? B : A; USE }\n" + attempt("ask@(v)", "number") + chosenTwo },
+  twoHanded: {
+    isOfTwo: true,
+    text: "function use@(v«: Both@», w«: Both@») { USE }\n" + attemptTwo("use@(v, w)") + givenTwo,
+  },
+  twoMembers: {
+    isOfTwo: true,
+    text:
+      "class Holder@ { «one: Both@; other: Both@; »constructor(one«: Both@», other«: Both@») { this.one = one; this.other = other; } }\nfunction use@(v«: Both@», w«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.one, holder.other); }\n" +
+      attemptTwo("ask@(new Holder@(v, w))") +
+      givenTwo,
+  },
+  twoHeld: {
+    isOfTwo: true,
+    text:
+      "function ask@(which«: number») { let v«: Both@» = which & 1 ? B : A, w«: Both@» = which & 2 ? B : A; USE }\n" +
+      attempt("ask@(v)", "number") +
+      chosenTwo,
+  },
   // The value is passed to a built-in's callback.
-  callback: { text: "function ask@(list«: Both@[]») { return list.map(v => { USE })[0]; }\n" + attempt("ask@([v])") + given },
+  callback: {
+    text: "function ask@(list«: Both@[]») { return list.map(v => { USE })[0]; }\n" + attempt("ask@([v])") + given,
+  },
   // The iterated value is returned by a method of a member.
-  entriesOfMember: { onlyWalks: true, needs: "LTMSH", text: "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held.entries()); }\n" + attempt("ask@(new Holder@(v))") + given },
-  keysOfMember: { onlyWalks: true, needs: "LTMSH", text: "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held.keys()); }\n" + attempt("ask@(new Holder@(v))") + given },
-  valuesOfMember: { onlyWalks: true, needs: "LTMSH", text: "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held.values()); }\n" + attempt("ask@(new Holder@(v))") + given },
-  walkOfMember: { onlyWalks: true, needs: "LTMSHI", text: "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held[Symbol.iterator]()); }\n" + attempt("ask@(new Holder@(v))") + given },
+  entriesOfMember: {
+    onlyWalks: true,
+    needs: "LTMSH",
+    text:
+      "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held.entries()); }\n" +
+      attempt("ask@(new Holder@(v))") +
+      given,
+  },
+  keysOfMember: {
+    onlyWalks: true,
+    needs: "LTMSH",
+    text:
+      "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held.keys()); }\n" +
+      attempt("ask@(new Holder@(v))") +
+      given,
+  },
+  valuesOfMember: {
+    onlyWalks: true,
+    needs: "LTMSH",
+    text:
+      "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held.values()); }\n" +
+      attempt("ask@(new Holder@(v))") +
+      given,
+  },
+  walkOfMember: {
+    onlyWalks: true,
+    needs: "LTMSHI",
+    text:
+      "class Holder@ { «held: Both@; »constructor(held«: Both@») { this.held = held; } }\nfunction use@(v«: Both@») { USE }\nfunction ask@(holder«: Holder@») { return use@(holder.held[Symbol.iterator]()); }\n" +
+      attempt("ask@(new Holder@(v))") +
+      given,
+  },
 };
 
 // The kinds that differ for the compiler or for a fast path in the run time. A manual sweep can choose among all of
 // them.
-const usualFirst = ["integers", "fractions", "records", "holes", "given", "bytes", "doubles", "tracking", "view", "map", "set", "weakMap", "valuesOfList", "entriesOfMap", "generator", "params", "asyncGenerator", "stream"];
+const usualFirst = [
+  "integers",
+  "fractions",
+  "records",
+  "holes",
+  "given",
+  "bytes",
+  "doubles",
+  "tracking",
+  "view",
+  "map",
+  "set",
+  "weakMap",
+  "valuesOfList",
+  "entriesOfMap",
+  "generator",
+  "params",
+  "asyncGenerator",
+  "stream",
+];
 const usualSecond = [
-  "integers", "fractions", "texts", "mixed", "emptyList", "holes", "holesOfFractions", "onlyHoles", "sparse", "stretched", "frozen", "getterAtOne", "child", "ownWalk", "inherits", "noParent", "pushed",
-  "like", "given", "givenStrict", "bytes", "words", "doubles", "bigWords", "buffer", "tracking", "trackingShrunk", "outOfBounds", "detached", "shared", "growing",
-  "view", "trackingView", "viewOutOfBounds", "detachedView", "memory", "resizableMemory", "sharedMemory", "map", "emptyMap", "mapWithGaps", "childOfMap", "set", "emptySet", "weakMap", "weakSet",
-  "valuesOfList", "entriesOfList", "valuesOfBytes", "entriesOfMap", "valuesOfSet", "letters", "generator", "generatorThatCleansUp", "helperMapped", "byHandWithReturn", "walkable",
-  "params", "headers", "formData", "entriesOfParams", "text", "nothing", "missing", "record", "proxyOfList", "integer",
-  "asyncGenerator", "asyncGeneratorThatCleansUp", "asyncByHandWithReturn", "stream", "promises",
+  "integers",
+  "fractions",
+  "texts",
+  "mixed",
+  "emptyList",
+  "holes",
+  "holesOfFractions",
+  "onlyHoles",
+  "sparse",
+  "stretched",
+  "frozen",
+  "getterAtOne",
+  "child",
+  "ownWalk",
+  "inherits",
+  "noParent",
+  "pushed",
+  "like",
+  "given",
+  "givenStrict",
+  "bytes",
+  "words",
+  "doubles",
+  "bigWords",
+  "buffer",
+  "tracking",
+  "trackingShrunk",
+  "outOfBounds",
+  "detached",
+  "shared",
+  "growing",
+  "view",
+  "trackingView",
+  "viewOutOfBounds",
+  "detachedView",
+  "memory",
+  "resizableMemory",
+  "sharedMemory",
+  "map",
+  "emptyMap",
+  "mapWithGaps",
+  "childOfMap",
+  "set",
+  "emptySet",
+  "weakMap",
+  "weakSet",
+  "valuesOfList",
+  "entriesOfList",
+  "valuesOfBytes",
+  "entriesOfMap",
+  "valuesOfSet",
+  "letters",
+  "generator",
+  "generatorThatCleansUp",
+  "helperMapped",
+  "byHandWithReturn",
+  "walkable",
+  "params",
+  "headers",
+  "formData",
+  "entriesOfParams",
+  "text",
+  "nothing",
+  "missing",
+  "record",
+  "proxyOfList",
+  "integer",
+  "asyncGenerator",
+  "asyncGeneratorThatCleansUp",
+  "asyncByHandWithReturn",
+  "stream",
+  "promises",
 ];
 
-type Choice = { sitesOfAProgram?: number; sumsOfASite?: number; first?: string[]; second?: string[]; roads?: string[]; uses?: string[]; oneIn?: number; which?: number; alone?: string[] };
+type Choice = {
+  sitesOfAProgram?: number;
+  sumsOfASite?: number;
+  first?: string[];
+  second?: string[];
+  roads?: string[];
+  uses?: string[];
+  oneIn?: number;
+  which?: number;
+  alone?: string[];
+};
 
 function usesThatFit(r: string, a: string, b: string, among: string[]) {
   const road = roads[r];
-  if (a === b || (road.needs && (!road.needs.includes(kinds[a][0]) || !(road.needs + "X").includes(kinds[b][0])))) return [];
+  if (a === b || (road.needs && (!road.needs.includes(kinds[a][0]) || !(road.needs + "X").includes(kinds[b][0]))))
+    return [];
   // After entries() and the like the value is an iterator whatever the collection is.
   const letter = road.onlyWalks ? "I" : kinds[a][0];
-  return among.filter(u => uses[u][0].includes(letter) && (road.isAsync || !uses[u][0].startsWith("*")) && !!road.isOfTwo === uses[u][0].startsWith("+"));
+  return among.filter(
+    u =>
+      uses[u][0].includes(letter) &&
+      (road.isAsync || !uses[u][0].startsWith("*")) &&
+      !!road.isOfTwo === uses[u][0].startsWith("+"),
+  );
 }
 
 // A function's heat is relative to the program's own code: the hottest fifth is hot. A site that shares its program
@@ -762,12 +1125,23 @@ function usesThatFit(r: string, a: string, b: string, among: string[]) {
 function textOf(r: string, a: string, b: string, sites: string[], sumsOfASite: number, isTyped?: boolean) {
   let text = isTyped ? typedHead : head;
   const sums = "  x = (x * 3 + 1) | 0;\n".repeat(sumsOfASite);
-  if (sums) for (let n = 1; n <= sites.length; n++) text += `function runsOnce${n}(x${isTyped ? ": number" : ""}) {\n${sums}  return x;\n}\nrunsOnce${n}(process.argv.length);\n`;
+  if (sums)
+    for (let n = 1; n <= sites.length; n++)
+      text += `function runsOnce${n}(x${isTyped ? ": number" : ""}) {\n${sums}  return x;\n}\nrunsOnce${n}(process.argv.length);\n`;
   sites.forEach((u, index) => {
     // The declared type is the union of the two kinds. Most uses only make sense for one of them, so TypeScript's
     // errors about that are silenced line by line.
-    const road = isTyped ? ("const first@ = A;\nconst second@ = B;\ntype Both@ = typeof first@ | typeof second@;\n" + roads[r].text).replaceAll(/[«»]/g, "") : roads[r].text.replaceAll(/«[^»]*»/g, "");
-    const site = road.replaceAll("NAME", u).replaceAll(/\bA\b/g, () => kinds[a][1]).replaceAll(/\bB\b/g, () => kinds[b][1]).replaceAll("@", () => String(index + 1)).replaceAll("USE", () => uses[u][1]);
+    const road = isTyped
+      ? (
+          "const first@ = A;\nconst second@ = B;\ntype Both@ = typeof first@ | typeof second@;\n" + roads[r].text
+        ).replaceAll(/[«»]/g, "")
+      : roads[r].text.replaceAll(/«[^»]*»/g, "");
+    const site = road
+      .replaceAll("NAME", u)
+      .replaceAll(/\bA\b/g, () => kinds[a][1])
+      .replaceAll(/\bB\b/g, () => kinds[b][1])
+      .replaceAll("@", () => String(index + 1))
+      .replaceAll("USE", () => uses[u][1]);
     text += isTyped ? site.replaceAll(/^(?!$)/gm, "// @ts-ignore\n") : site;
   });
   return text + (isTyped ? "export {};\n" : "");
@@ -788,27 +1162,52 @@ export const oneIn = 160;
  */
 export function programs(isTyped?: boolean, choice: Choice = {}): Program[] {
   const { sitesOfAProgram = 1000, sumsOfASite = sitesOfAProgram === 1 ? 0 : 200, oneIn = 1, which = 0 } = choice;
-  const differs = Object.keys(choice.alone ? {} : ((known as Record<string, Record<string, string>>)[title(isTyped)] ?? {}));
+  const differs = Object.keys(
+    choice.alone ? {} : ((known as Record<string, Record<string, string>>)[title(isTyped)] ?? {}),
+  );
   const alone = new Set([...differs, ...(choice.alone ?? [])]);
   const made: Program[] = [];
   // A sloppy function's arguments object is mapped to its parameters, and such a function cannot be in a module.
   // Top-level await can be nowhere else.
-  const fileOf = (a: string, b: string, r: string) => (isTyped ? "program.ts" : !roads[r].isAsync && (/^given(?!Strict)/.test(a) || /^given(?!Strict)/.test(b)) ? "program.cjs" : "program.mjs");
-  for (const r of choice.roads ?? Object.keys(roads)) for (const a of choice.first ?? usualFirst) for (const b of choice.second ?? usualSecond) {
-    const fitting = usesThatFit(r, a, b, choice.uses ?? Object.keys(uses)).filter(u => !differs.includes(`${r}-${a}-${b}-${u}`));
-    for (let from = 0, part = 1; from < fitting.length; from += sitesOfAProgram, part++) {
-      const name = `${r}-${a}-${b}` + (sitesOfAProgram === 1 ? "-" + fitting[from] : fitting.length > sitesOfAProgram ? "-" + part : "");
-      if (oneIn !== 1 && Number(BigInt(Bun.hash(name)) % BigInt(oneIn)) !== which) continue;
-      const sites = fitting.slice(from, from + sitesOfAProgram);
-      made.push({ name, file: fileOf(a, b, r), get text() { return textOf(r, a, b, sites, sumsOfASite, isTyped); } });
-    }
-  }
+  const fileOf = (a: string, b: string, r: string) =>
+    isTyped
+      ? "program.ts"
+      : !roads[r].isAsync && (/^given(?!Strict)/.test(a) || /^given(?!Strict)/.test(b))
+        ? "program.cjs"
+        : "program.mjs";
+  for (const r of choice.roads ?? Object.keys(roads))
+    for (const a of choice.first ?? usualFirst)
+      for (const b of choice.second ?? usualSecond) {
+        const fitting = usesThatFit(r, a, b, choice.uses ?? Object.keys(uses)).filter(
+          u => !differs.includes(`${r}-${a}-${b}-${u}`),
+        );
+        for (let from = 0, part = 1; from < fitting.length; from += sitesOfAProgram, part++) {
+          const name =
+            `${r}-${a}-${b}` +
+            (sitesOfAProgram === 1 ? "-" + fitting[from] : fitting.length > sitesOfAProgram ? "-" + part : "");
+          if (oneIn !== 1 && Number(BigInt(Bun.hash(name)) % BigInt(oneIn)) !== which) continue;
+          const sites = fitting.slice(from, from + sitesOfAProgram);
+          made.push({
+            name,
+            file: fileOf(a, b, r),
+            get text() {
+              return textOf(r, a, b, sites, sumsOfASite, isTyped);
+            },
+          });
+        }
+      }
   for (const name of alone) {
     const [r, a, b, u] = name.split("-");
     // Without a use it names the program of a path and a pair, generated above: the bug there did not show in the site
     // alone.
     if (u === undefined) continue;
-    made.push({ name, file: fileOf(a, b, r), get text() { return textOf(r, a, b, [u], 0, isTyped); } });
+    made.push({
+      name,
+      file: fileOf(a, b, r),
+      get text() {
+        return textOf(r, a, b, [u], 0, isTyped);
+      },
+    });
   }
   return made;
 }

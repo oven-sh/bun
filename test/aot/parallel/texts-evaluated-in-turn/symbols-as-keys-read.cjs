@@ -1,14 +1,30 @@
 // Evaluated text reads properties under symbols: own, inherited, absent, accessors, of every kind of object, while objects and the prototypes above them change.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-const shared = Symbol("shared"), hiddenKey = Symbol.for("hidden");
+const shared = Symbol("shared"),
+  hiddenKey = Symbol.for("hidden");
 class Compiled {
   [shared] = 1;
-  get [hiddenKey]() { return "got"; }
+  get [hiddenKey]() {
+    return "got";
+  }
   static [shared] = "static";
-  *[Symbol.iterator]() { yield 1; yield 2; }
+  *[Symbol.iterator]() {
+    yield 1;
+    yield 2;
+  }
 }
-class CompiledHeir extends Compiled { [Symbol.toStringTag] = "Heir"; }
-const program = { collect: () => globalThis.Bun?.gc?.(true), Compiled, CompiledHeir, shared, hiddenKey, literal: { [shared]: "literal", x: 1 }, vm: require("node:vm") };
+class CompiledHeir extends Compiled {
+  [Symbol.toStringTag] = "Heir";
+}
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  Compiled,
+  CompiledHeir,
+  shared,
+  hiddenKey,
+  literal: { [shared]: "literal", x: 1 },
+  vm: require("node:vm"),
+};
 const text = `
 const lines = [];
 const show = v => Object.is(v, -0) ? "-0" : Array.isArray(v) ? "[" + v.map(show).join() + "]" : typeof v === "string" ? JSON.stringify(v) : typeof v === "object" && v ? "{}" : typeof v === "function" ? "f" : typeof v === "symbol" ? "s" : String(v);

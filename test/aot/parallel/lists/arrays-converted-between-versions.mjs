@@ -17,7 +17,11 @@ function run(a, b, n, t) {
 }
 const show = x => (typeof x === "object" && x ? Object.values(x).join("~") : String(x));
 const out = [];
-for (const [n, t] of [[3, 2], [8, 4], [7, 8]]) {
+for (const [n, t] of [
+  [3, 2],
+  [8, 4],
+  [7, 8],
+]) {
   const a = Array.from({ length: 40 }, (_, k) => (k * 7) % 11);
   const b = overlap(a);
   try {

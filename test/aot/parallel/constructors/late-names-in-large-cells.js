@@ -102,11 +102,24 @@ Machine.prototype.turn = function () {
   return this.late2;
 };
 Machine.prototype.describe = function () {
-  return [this.late0, this.late1, this.late3, "late3" in this, Object.hasOwn(this, "late3"), Object.hasOwn(this, "late23"), Object.keys(this).length].join();
+  return [
+    this.late0,
+    this.late1,
+    this.late3,
+    "late3" in this,
+    Object.hasOwn(this, "late3"),
+    Object.hasOwn(this, "late23"),
+    Object.keys(this).length,
+  ].join();
 };
 class Derived extends Machine {
-  constructor() { super(); this.own = "own"; }
-  restart() { return this.start(3); }
+  constructor() {
+    super();
+    this.own = "own";
+  }
+  restart() {
+    return this.start(3);
+  }
 }
 
 const early = new Machine();
@@ -125,13 +138,30 @@ for (let turn = 0; turn < 5; turn++) console.log(parted.turn());
 
 const frozen = Object.freeze(new Machine().start(4));
 for (let turn = 0; turn < 3; turn++) {
-  try { frozen.turn(); } catch (error) { console.log(error.name, frozen.late0, frozen.late1); }
+  try {
+    frozen.turn();
+  } catch (error) {
+    console.log(error.name, frozen.late0, frozen.late1);
+  }
 }
 const sealed = Object.seal(new Machine());
-try { sealed.start(5); } catch (error) { console.log(error.name, sealed.describe()); }
+try {
+  sealed.start(5);
+} catch (error) {
+  console.log(error.name, sealed.describe());
+}
 
 const accessed = new Machine();
-Object.defineProperty(accessed, "late2", { get() { return 70; }, set(value) { this.late4 = value; }, configurable: true, enumerable: true });
+Object.defineProperty(accessed, "late2", {
+  get() {
+    return 70;
+  },
+  set(value) {
+    this.late4 = value;
+  },
+  configurable: true,
+  enumerable: true,
+});
 accessed.start(1);
 for (let turn = 0; turn < 3; turn++) console.log(accessed.turn(), accessed.late4, accessed.describe());
 
@@ -149,7 +179,11 @@ for (const value of odd) {
   machine.late1 = value;
   machine.late2 = "";
   let said;
-  try { said = machine.turn(); } catch (error) { said = error.name; }
+  try {
+    said = machine.turn();
+  } catch (error) {
+    said = error.name;
+  }
   console.log(typeof value, String(said), String(machine.late0), String(machine.late1), Object.is(machine.late1, -0));
 }
 const many = [];

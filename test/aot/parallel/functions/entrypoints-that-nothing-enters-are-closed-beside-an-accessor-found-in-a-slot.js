@@ -21,10 +21,16 @@ function lazy(fill) {
   }
   return array;
 }
-function first(x) { return x * x; }
-function second(x) { return x - x; }
+function first(x) {
+  return x * x;
+}
+function second(x) {
+  return x - x;
+}
 let chosen = process.argv.length > 5 ? first : second;
-function published(x) { return chosen(x); }
+function published(x) {
+  return chosen(x);
+}
 globalThis[process.env.NO_SUCH_NAME ?? "handedOver"] = { published };
 const made = lazy(() => JSON.parse(process.env.NO_SUCH_TEXT ?? '[{ "model": "a" }, { "model": "b" }]'));
 made[1].model = "c";

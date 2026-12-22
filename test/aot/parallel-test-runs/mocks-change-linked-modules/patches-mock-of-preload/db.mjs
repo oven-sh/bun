@@ -1,1 +1,4 @@
-export let queries = 1; export const bump = () => { queries++; };
+export let queries = 1;
+export const bump = () => {
+  queries++;
+};

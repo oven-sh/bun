@@ -2,7 +2,12 @@ const turns = Number(process.argv[2] ?? 3);
 for (let turn = 0; turn < turns; turn++) {
   const heard = [];
   const above = {};
-  Object.defineProperty(above, "1", { configurable: true, set(value) { heard.push(value); } });
+  Object.defineProperty(above, "1", {
+    configurable: true,
+    set(value) {
+      heard.push(value);
+    },
+  });
   const bag = { length: 0 };
   Object.setPrototypeOf(bag, above);
   Array.prototype.push.call(bag, "first");

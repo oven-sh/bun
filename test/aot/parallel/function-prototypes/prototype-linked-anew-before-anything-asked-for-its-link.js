@@ -20,4 +20,10 @@ class Base {
 told(() => {
   Object.setPrototypeOf(Emitter.prototype, Object.create(Base.prototype));
 });
-console.log(told(() => first instanceof Base), told(() => first.greet()), told(() => new Lowest() instanceof Base), told(() => first instanceof Emitter), told(() => nobodyKnows(first)));
+console.log(
+  told(() => first instanceof Base),
+  told(() => first.greet()),
+  told(() => new Lowest() instanceof Base),
+  told(() => first instanceof Emitter),
+  told(() => nobodyKnows(first)),
+);

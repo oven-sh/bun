@@ -1,1 +1,5 @@
-module.exports = { q() { return 'real'; } };
+module.exports = {
+  q() {
+    return "real";
+  },
+};

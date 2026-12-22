@@ -1,1 +1,1 @@
-exports.old = 'old';
+exports.old = "old";

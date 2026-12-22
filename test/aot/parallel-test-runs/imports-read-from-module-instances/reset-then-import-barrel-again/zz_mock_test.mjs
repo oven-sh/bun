@@ -1,2 +1,4 @@
 import { test, vi } from "bun:test";
-test.skip("mocks", () => { vi.doMock("./dep.mjs", () => ({ step: 2 })); });
+test.skip("mocks", () => {
+  vi.doMock("./dep.mjs", () => ({ step: 2 }));
+});

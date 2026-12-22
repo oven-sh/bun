@@ -5,4 +5,6 @@ const above = { madeUp: 1 };
 globalThis.process = Object.create(above);
 const EventEmitter = require("node:events");
 globalThis.process = real;
-test("a", () => { console.log("a", Object.getPrototypeOf(real) instanceof EventEmitter, above instanceof EventEmitter); });
+test("a", () => {
+  console.log("a", Object.getPrototypeOf(real) instanceof EventEmitter, above instanceof EventEmitter);
+});

@@ -1,10 +1,32 @@
 // for (const x of ..) over a Set and over the keys and values of a Map that change while they are walked, in evaluated text.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-class Point { constructor(x, y) { this.x = x; this.y = y; } toString() { return "P" + this.x; } }
+class Point {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+  }
+  toString() {
+    return "P" + this.x;
+  }
+}
 globalThis.kept = new Set(["kept", 1, null]);
 const program = {
-  collect: () => globalThis.Bun?.gc?.(true), Point, drop: (c, k) => c.delete(k), put: (c, k, v) => c instanceof Map ? c.set(k, v) : c.add(k), clear: c => c.clear(),
-  walk: c => { let r = ""; for (const x of c) { r += String(x); if (r.length > 40) break; } return r; }, set: l => new Set(l), map: l => new Map(l), all: c => [...c].length,
+  collect: () => globalThis.Bun?.gc?.(true),
+  Point,
+  drop: (c, k) => c.delete(k),
+  put: (c, k, v) => (c instanceof Map ? c.set(k, v) : c.add(k)),
+  clear: c => c.clear(),
+  walk: c => {
+    let r = "";
+    for (const x of c) {
+      r += String(x);
+      if (r.length > 40) break;
+    }
+    return r;
+  },
+  set: l => new Set(l),
+  map: l => new Map(l),
+  all: c => [...c].length,
 };
 const text = `
 const lines = [], show = x => typeof x === "symbol" ? "sym" : typeof x === "bigint" ? x + "n" : Array.isArray(x) ? "[" + x.map(show) + "]" : Object.is(x, -0) ? "-0" : typeof x === "object" && x ? x.constructor?.name ?? "o" : typeof x === "string" ? JSON.stringify(x) : String(x);

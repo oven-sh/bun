@@ -135,7 +135,18 @@ const lines = [];
     return a;
   };
   for (const f of [falls, reads, branches, labels, caught, own]) {
-    for (const [o, i] of [[new Z(1), 3], [new A(1), 0], [odd(3), undefined], [new A(1), true], [new A(1), "q"], [new A(2), 1.5], [new A(1), null], [new A(2), 2 ** 40], [{ pos: 1, step: x => x }, 4n], [new A(1), 2]]) {
+    for (const [o, i] of [
+      [new Z(1), 3],
+      [new A(1), 0],
+      [odd(3), undefined],
+      [new A(1), true],
+      [new A(1), "q"],
+      [new A(2), 1.5],
+      [new A(1), null],
+      [new A(2), 2 ** 40],
+      [{ pos: 1, step: x => x }, 4n],
+      [new A(1), 2],
+    ]) {
       trace = "";
       count = 0;
       last = null;

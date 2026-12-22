@@ -23,8 +23,10 @@ export function literal(input: string): string {
     else if (unit === 0x0d) written += "\\r";
     else if (unit === 0x09) written += "\\t";
     else if (unit < 0x20 || (unit >= 0x7f && unit <= 0xa0)) written += "\\x" + escaped(unit, 2);
-    else if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) written += input[index] + input[++index];
-    else if ((unit >= 0xd800 && unit <= 0xdfff) || unit === 0x2028 || unit === 0x2029 || unit >= 0xfeff) written += "\\u" + escaped(unit, 4);
+    else if (unit >= 0xd800 && unit <= 0xdbff && next >= 0xdc00 && next <= 0xdfff)
+      written += input[index] + input[++index];
+    else if ((unit >= 0xd800 && unit <= 0xdfff) || unit === 0x2028 || unit === 0x2029 || unit >= 0xfeff)
+      written += "\\u" + escaped(unit, 4);
     else written += input[index];
   }
   return written + '"';
@@ -81,7 +83,9 @@ function show(label${stringType}, make${isTyped ? ": () => Uint8Array" : ""}) {
 type Site = { source: string; isEncoded: boolean };
 
 const stringLiteral = String.raw`"(?:[^"\\]|\\.)*"`;
-const encodedForms = new RegExp(`^(?:Buffer\\.from\\(${stringLiteral}(?:, ${stringLiteral})?\\)|Uint8Array\\.from(?:Base64|Hex)\\(${stringLiteral}\\))$`);
+const encodedForms = new RegExp(
+  `^(?:Buffer\\.from\\(${stringLiteral}(?:, ${stringLiteral})?\\)|Uint8Array\\.from(?:Base64|Hex)\\(${stringLiteral}\\))$`,
+);
 
 /** Whether the compiler encodes the call at build time: it is one of these forms, its arguments are string literals, and it does not throw. */
 function isEncodedAtBuild(call: string): boolean {
@@ -101,7 +105,10 @@ const withStatistic = (encoded: number, source: string) => source.replace("\n", 
 
 const program = (firstLine: string, isTyped: boolean, sites: Site[]) =>
   `// ${firstLine}\n${statistic(sites.filter(site => site.isEncoded).length)}\n${prelude(isTyped)}${sites.map(site => site.source).join("\n")}\n${isTyped ? "export {};\n" : ""}`;
-const site = (label: string, call: string): Site => ({ source: `show(${JSON.stringify(label)}, () => ${call});`, isEncoded: isEncodedAtBuild(call) });
+const site = (label: string, call: string): Site => ({
+  source: `show(${JSON.stringify(label)}, () => ${call});`,
+  isEncoded: isEncodedAtBuild(call),
+});
 const statement = (source: string): Site => ({ source, isEncoded: false });
 
 const strings: Input[] = [
@@ -140,8 +147,22 @@ const strings: Input[] = [
   ["base64 characters", "aGVsbG8=", true],
 ];
 
-const encodings = ["utf8", "utf-8", "latin1", "binary", "ascii", "hex", "base64", "base64url", "ucs2", "ucs-2", "utf16le", "utf-16le"];
-const mixedCase = (name: string) => [...name].map((letter, index) => (index % 2 ? letter : letter.toUpperCase())).join("");
+const encodings = [
+  "utf8",
+  "utf-8",
+  "latin1",
+  "binary",
+  "ascii",
+  "hex",
+  "base64",
+  "base64url",
+  "ucs2",
+  "ucs-2",
+  "utf16le",
+  "utf-16le",
+];
+const mixedCase = (name: string) =>
+  [...name].map((letter, index) => (index % 2 ? letter : letter.toUpperCase())).join("");
 
 const hexStrings: Input[] = [
   ["empty", "", true],
@@ -229,9 +250,14 @@ function bufferFromEveryEncoding(onlyStored: boolean): string {
   const sites: Site[] = [];
   for (const [name, input] of stored(strings, onlyStored)) {
     sites.push(site(`${name}, no encoding`, `Buffer.from(${literal(input)})`));
-    for (const encoding of encodings) sites.push(site(`${name}, ${encoding}`, `Buffer.from(${literal(input)}, "${encoding}")`));
+    for (const encoding of encodings)
+      sites.push(site(`${name}, ${encoding}`, `Buffer.from(${literal(input)}, "${encoding}")`));
   }
-  return program("Buffer.from with a literal string and a literal encoding gives the bytes that plain Bun gives.", true, sites);
+  return program(
+    "Buffer.from with a literal string and a literal encoding gives the bytes that plain Bun gives.",
+    true,
+    sites,
+  );
 }
 
 function encodingNameSpellings(onlyStored: boolean): string {
@@ -245,14 +271,53 @@ function encodingNameSpellings(onlyStored: boolean): string {
     for (const encoding of encodings)
       for (const spelling of [encoding, encoding.toUpperCase(), mixedCase(encoding)])
         sites.push(site(`${name}, ${spelling}`, `Buffer.from(${literal(input)}, "${spelling}")`));
-    for (const unknown of ["nope", "", "utf9", "utf 8", "utf8 ", " utf8", "utf_8", "utf16", "utf-16", "ucs-4", "base-64", "buffer", "BUFFER", "latin-1", "us-ascii", "\u0131tf8", "utf8\0"])
-      sites.push(site(`${name}, unknown ${JSON.stringify(unknown)}`, `Buffer.from(${literal(input)}, ${literal(unknown)})`));
-    for (const other of ["undefined", "null", "1", "0", "true", "false", "NaN", "{}", "[]", '["hex"]', "Symbol.iterator", "1n", "() => 1", "void 0"])
+    for (const unknown of [
+      "nope",
+      "",
+      "utf9",
+      "utf 8",
+      "utf8 ",
+      " utf8",
+      "utf_8",
+      "utf16",
+      "utf-16",
+      "ucs-4",
+      "base-64",
+      "buffer",
+      "BUFFER",
+      "latin-1",
+      "us-ascii",
+      "\u0131tf8",
+      "utf8\0",
+    ])
+      sites.push(
+        site(`${name}, unknown ${JSON.stringify(unknown)}`, `Buffer.from(${literal(input)}, ${literal(unknown)})`),
+      );
+    for (const other of [
+      "undefined",
+      "null",
+      "1",
+      "0",
+      "true",
+      "false",
+      "NaN",
+      "{}",
+      "[]",
+      '["hex"]',
+      "Symbol.iterator",
+      "1n",
+      "() => 1",
+      "void 0",
+    ])
       sites.push(site(`${name}, encoding ${other}`, `Buffer.from(${literal(input)}, ${other})`));
     sites.push(site(`${name}, three arguments`, `Buffer.from(${literal(input)}, "latin1", 2)`));
     sites.push(site(`${name}, a length and no encoding`, `Buffer.from(${literal(input)}, undefined, 2)`));
   }
-  return program("An encoding's name is matched in any letter case, an unknown name throws, and an encoding that is not a string means UTF-8.", false, sites);
+  return program(
+    "An encoding's name is matched in any letter case, an unknown name throws, and an encoding that is not a string means UTF-8.",
+    false,
+    sites,
+  );
 }
 
 function hexStringProgram(onlyStored: boolean): string {
@@ -270,23 +335,55 @@ function base64StringProgram(onlyStored: boolean): string {
     sites.push(site(`${name}, Buffer.from base64`, `Buffer.from(${literal(input)}, "base64")`));
     sites.push(site(`${name}, Buffer.from base64url`, `Buffer.from(${literal(input)}, "base64url")`));
     for (const options of onlyStored ? [base64Options[0], base64Options[2], base64Options[4]] : base64Options)
-      sites.push(site(`${name}, Uint8Array.fromBase64${options}`, `Uint8Array.fromBase64(${literal(input)}${options})`));
+      sites.push(
+        site(`${name}, Uint8Array.fromBase64${options}`, `Uint8Array.fromBase64(${literal(input)}${options})`),
+      );
   }
-  return program("Buffer.from reads base64 leniently, and Uint8Array.fromBase64 reads it as its options say.", true, sites);
+  return program(
+    "Buffer.from reads base64 leniently, and Uint8Array.fromBase64 reads it as its options say.",
+    true,
+    sites,
+  );
 }
 
 function fromBase64Options(): string {
   const sites: Site[] = [];
-  for (const options of ["undefined", "null", "1", '"base64url"', "{}", '{ alphabet: "nope" }', '{ lastChunkHandling: "nope" }', "{ alphabet: undefined }", "{ alphabet: 1 }", '{ get alphabet() { console.log("alphabet is read"); return "base64url"; } }', '{ get lastChunkHandling() { console.log("lastChunkHandling is read"); return "strict"; }, get alphabet() { console.log("alphabet is read"); return "base64"; } }', 'Object.create({ alphabet: "base64url" })'])
-    for (const input of ["-_-_", "+/+/", "AA="]) sites.push(site(`${input}, options ${options}`, `Uint8Array.fromBase64(${literal(input)}, ${options})`));
-  for (const argument of ["undefined", "null", "1", "{}", '["aGk="]', 'new String("aGk=")', '{ toString() { return "aGk="; } }']) {
+  for (const options of [
+    "undefined",
+    "null",
+    "1",
+    '"base64url"',
+    "{}",
+    '{ alphabet: "nope" }',
+    '{ lastChunkHandling: "nope" }',
+    "{ alphabet: undefined }",
+    "{ alphabet: 1 }",
+    '{ get alphabet() { console.log("alphabet is read"); return "base64url"; } }',
+    '{ get lastChunkHandling() { console.log("lastChunkHandling is read"); return "strict"; }, get alphabet() { console.log("alphabet is read"); return "base64"; } }',
+    'Object.create({ alphabet: "base64url" })',
+  ])
+    for (const input of ["-_-_", "+/+/", "AA="])
+      sites.push(site(`${input}, options ${options}`, `Uint8Array.fromBase64(${literal(input)}, ${options})`));
+  for (const argument of [
+    "undefined",
+    "null",
+    "1",
+    "{}",
+    '["aGk="]',
+    'new String("aGk=")',
+    '{ toString() { return "aGk="; } }',
+  ]) {
     sites.push(site(`fromBase64 of ${argument}`, `Uint8Array.fromBase64(${argument})`));
     sites.push(site(`fromHex of ${argument}`, `Uint8Array.fromHex(${argument})`));
   }
   sites.push(site("fromBase64 of nothing", "Uint8Array.fromBase64()"));
   sites.push(site("fromHex of nothing", "Uint8Array.fromHex()"));
   sites.push(site("fromHex with a second argument", 'Uint8Array.fromHex("6869", { alphabet: "base64url" })'));
-  return program("Uint8Array.fromBase64 reads its options in order, refuses the ones it does not know, and takes nothing but a string.", false, sites);
+  return program(
+    "Uint8Array.fromBase64 reads its options in order, refuses the ones it does not know, and takes nothing but a string.",
+    false,
+    sites,
+  );
 }
 
 function textEncoderStrings(onlyStored: boolean): string {
@@ -295,14 +392,39 @@ function textEncoderStrings(onlyStored: boolean): string {
     sites.push(site(`${name}, a new encoder`, `new TextEncoder().encode(${literal(input)})`));
     sites.push(site(`${name}, a shared encoder`, `sharedEncoder.encode(${literal(input)})`));
   }
-  return program("TextEncoder.prototype.encode with a literal string gives the bytes that plain Bun gives.", true, sites);
+  return program(
+    "TextEncoder.prototype.encode with a literal string gives the bytes that plain Bun gives.",
+    true,
+    sites,
+  );
 }
 
 function textEncoderNonStrings(): string {
   const sites: Site[] = [statement("const sharedEncoder = new TextEncoder();")];
-  for (const argument of ["", "undefined", "null", "1", "1.5", "-0", "true", "1n", "{}", "[]", '["a", "b"]', 'new String("boxed")', '{ toString() { return "converted"; } }', "Symbol.iterator", '"two", "arguments"'])
-    for (const encoder of ["new TextEncoder()", "sharedEncoder", 'new TextEncoder("utf-16le")']) sites.push(site(`${encoder} encodes (${argument})`, `${encoder}.encode(${argument})`));
-  return program("TextEncoder.prototype.encode converts a constant that is not a string as plain Bun does.", false, sites);
+  for (const argument of [
+    "",
+    "undefined",
+    "null",
+    "1",
+    "1.5",
+    "-0",
+    "true",
+    "1n",
+    "{}",
+    "[]",
+    '["a", "b"]',
+    'new String("boxed")',
+    '{ toString() { return "converted"; } }',
+    "Symbol.iterator",
+    '"two", "arguments"',
+  ])
+    for (const encoder of ["new TextEncoder()", "sharedEncoder", 'new TextEncoder("utf-16le")'])
+      sites.push(site(`${encoder} encodes (${argument})`, `${encoder}.encode(${argument})`));
+  return program(
+    "TextEncoder.prototype.encode converts a constant that is not a string as plain Bun does.",
+    false,
+    sites,
+  );
 }
 
 function longLiterals(lengths: number[]): string {
@@ -319,7 +441,9 @@ function longLiterals(lengths: number[]): string {
     const wide = literal(cycle("ab\u20ac\u4e2d\xe9", length));
     const astral = literal(cycle("a\u{1f600}\u20ac", length));
     const hex = literal(cycle("0123456789abcdefABCDEF", 2 * length));
-    const base64 = literal(cycle("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", Math.ceil((length * 4) / 3)));
+    const base64 = literal(
+      cycle("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", Math.ceil((length * 4) / 3)),
+    );
     sites.push(site(`${length} ASCII, no encoding`, `Buffer.from(${ascii})`));
     sites.push(site(`${length} ASCII, latin1`, `Buffer.from(${ascii}, "latin1")`));
     sites.push(site(`${length} ASCII, utf16le`, `Buffer.from(${ascii}, "utf16le")`));
@@ -339,7 +463,11 @@ function longLiterals(lengths: number[]): string {
     sites.push(site(`${length} bytes of base64, Buffer.from`, `Buffer.from(${base64}, "base64")`));
     sites.push(site(`${length} bytes of base64, Uint8Array.fromBase64`, `Uint8Array.fromBase64(${base64})`));
   }
-  return program("Long literals give the same bytes and buffers as in plain Bun, below and above the size limit of a typed array with inline storage.", true, sites);
+  return program(
+    "Long literals give the same bytes and buffers as in plain Bun, below and above the size limit of a typed array with inline storage.",
+    true,
+    sites,
+  );
 }
 
 const numberArrays: [name: string, elements: string, isStored?: boolean][] = [
@@ -388,7 +516,11 @@ function constantNumbers(onlyStored: boolean): string {
     sites.push(site(`${length} elements, new Uint8Array`, `new Uint8Array([${elements}])`));
     if (length <= 1001) sites.push(site(`${length} elements, Uint8Array.of`, `Uint8Array.of(${elements})`));
   }
-  return program("Bytes made of constant numbers wrap as in plain Bun, and elements that are not numbers are converted in order.", false, sites);
+  return program(
+    "Bytes made of constant numbers wrap as in plain Bun, and elements that are not numbers are converted in order.",
+    false,
+    sites,
+  );
 }
 
 const indirectConstants = `// A constant reaches the call through a const binding, a folded concatenation, a template, an import, a helper function or a loop.
@@ -527,7 +659,8 @@ class Example {
 console.log("in a class |", hexOf(Example.bytes), hexOf(new Example().field), hexOf(new Example().method()), new Example().field !== new Example().field);
 `;
 
-const lockedStore = "warn: TS100014: this assignment throws if it runs: built-in objects are read-only in a compiled executable";
+const lockedStore =
+  "warn: TS100014: this assignment throws if it runs: built-in objects are read-only in a compiled executable";
 const storeUnderHiddenName =
   "warn: TS100014: the compiler can't read the property name here. This assignment throws if the name is an existing member, or one that compiled code relies on being absent: a compiled executable keeps both as they are on built-in objects";
 
@@ -563,19 +696,31 @@ const replacements: Replacement[] = [
     firstLine: "A program that stores another class into globalThis.TextEncoder constructs that class.",
     encoded: 0,
     expression: 'String(new TextEncoder().encode("hi"))',
-    attempts: [["stored", 'globalThis.TextEncoder = class { encode(input) { return "the replacement got " + input; } };']],
+    attempts: [
+      ["stored", 'globalThis.TextEncoder = class { encode(input) { return "the replacement got " + input; } };'],
+    ],
   },
   {
     name: "locked-global-uint8array.js",
     firstLine: "A compiled executable keeps globalThis.Uint8Array, so the free name goes on naming the built-in.",
     encoded: 2,
-    expression: '[String(Uint8Array.fromBase64("aGk=")), String(Uint8Array.fromHex("6869")), String(Uint8Array.of(1, 2))].join(" | ")',
-    attempts: [["stored", 'globalThis.Uint8Array = { fromBase64: input => "base64 " + input, fromHex: input => "hex " + input, of: (...numbers) => "of " + numbers };']],
-    locked: { buildPrints: [`1 x ${lockedStore}`], output: ["before | 104,105 | 104,105 | 1,2", "stored throws TypeError", "then | 104,105 | 104,105 | 1,2"] },
+    expression:
+      '[String(Uint8Array.fromBase64("aGk=")), String(Uint8Array.fromHex("6869")), String(Uint8Array.of(1, 2))].join(" | ")',
+    attempts: [
+      [
+        "stored",
+        'globalThis.Uint8Array = { fromBase64: input => "base64 " + input, fromHex: input => "hex " + input, of: (...numbers) => "of " + numbers };',
+      ],
+    ],
+    locked: {
+      buildPrints: [`1 x ${lockedStore}`],
+      output: ["before | 104,105 | 104,105 | 1,2", "stored throws TypeError", "then | 104,105 | 104,105 | 1,2"],
+    },
   },
   {
     name: "replaced-encode.js",
-    firstLine: "A program that stores another function into TextEncoder.prototype.encode calls that function from then on.",
+    firstLine:
+      "A program that stores another function into TextEncoder.prototype.encode calls that function from then on.",
     encoded: 0,
     expression: '[String(new TextEncoder().encode("hi")), String(shared.encode("hi"))].join(" | ")',
     setup: "const shared = new TextEncoder();\nconst original = TextEncoder.prototype.encode;",
@@ -590,14 +735,20 @@ const replacements: Replacement[] = [
     encoded: 0,
     expression: '[String(new TextEncoder().encode("hi")), String(shared.encode("hi"))].join(" | ")',
     setup: "const shared = new TextEncoder();",
-    attempts: [["defined", 'Object.defineProperty(TextEncoder.prototype, "encode", { value: input => "the replacement got " + input });']],
+    attempts: [
+      [
+        "defined",
+        'Object.defineProperty(TextEncoder.prototype, "encode", { value: input => "the replacement got " + input });',
+      ],
+    ],
   },
   {
     name: "replaced-encode-hidden-name.js",
-    firstLine: "A program that stores into TextEncoder.prototype under a name that the build cannot read calls what it stored.",
+    firstLine:
+      "A program that stores into TextEncoder.prototype under a name that the build cannot read calls what it stored.",
     encoded: 0,
     expression: '[String(new TextEncoder().encode("hi")), String(shared.encode("hi"))].join(" | ")',
-    setup: 'const shared = new TextEncoder();\nconst name = JSON.parse(\'"encode"\');',
+    setup: "const shared = new TextEncoder();\nconst name = JSON.parse('\"encode\"');",
     attempts: [["stored", 'TextEncoder.prototype[name] = input => "the replacement got " + input;']],
   },
   {
@@ -635,7 +786,12 @@ const replacements: Replacement[] = [
     firstLine: "A program that defines Uint8Array.fromBase64 anew calls what it defined.",
     encoded: 0,
     expression: 'String(Uint8Array.fromBase64("aGk="))',
-    attempts: [["defined", 'Object.defineProperty(Uint8Array, "fromBase64", { value: input => "the replacement got " + input });']],
+    attempts: [
+      [
+        "defined",
+        'Object.defineProperty(Uint8Array, "fromBase64", { value: input => "the replacement got " + input });',
+      ],
+    ],
   },
   {
     name: "replaced-from-base64-hidden-name.js",
@@ -649,14 +805,16 @@ const replacements: Replacement[] = [
     name: "deleted-from-hex.js",
     firstLine: "After a program deletes Uint8Array.fromHex, the call throws.",
     encoded: 0,
-    expression: '(() => { try { return String(Uint8Array.fromHex("6869")); } catch (error) { return "the call throws " + error.name; } })()',
+    expression:
+      '(() => { try { return String(Uint8Array.fromHex("6869")); } catch (error) { return "the call throws " + error.name; } })()',
     attempts: [["deleted", "delete Uint8Array.fromHex;"]],
   },
   {
     name: "method-added-to-prototype.js",
     firstLine: "A method added to Buffer.prototype or Uint8Array.prototype is visible on bytes made from a literal.",
     encoded: 2,
-    expression: '[typeof Buffer.from("hi").added, typeof new TextEncoder().encode("hi").added, typeof Uint8Array.fromHex("6869").added].join(" ")',
+    expression:
+      '[typeof Buffer.from("hi").added, typeof new TextEncoder().encode("hi").added, typeof Uint8Array.fromHex("6869").added].join(" ")',
     attempts: [
       ["on Buffer.prototype", "Buffer.prototype.added = function () {};"],
       ["on Uint8Array.prototype", "Uint8Array.prototype.added = function () {};"],
@@ -664,7 +822,8 @@ const replacements: Replacement[] = [
   },
   {
     name: "locked-buffer-from.js",
-    firstLine: "A compiled executable keeps Buffer.from: a store, a definition and a deletion throw, and the call gives the bytes.",
+    firstLine:
+      "A compiled executable keeps Buffer.from: a store, a definition and a deletion throw, and the call gives the bytes.",
     encoded: 1,
     expression: 'String(Buffer.from("literal", "latin1"))',
     attempts: [
@@ -672,7 +831,18 @@ const replacements: Replacement[] = [
       ["defined", 'Object.defineProperty(Buffer, "from", { value: input => "the replacement got " + input });'],
       ["deleted", "delete Buffer.from;"],
     ],
-    locked: { buildPrints: [`3 x ${lockedStore}`], output: ["before | literal", "stored throws TypeError", "then | literal", "defined throws TypeError", "then | literal", "deleted throws TypeError", "then | literal"] },
+    locked: {
+      buildPrints: [`3 x ${lockedStore}`],
+      output: [
+        "before | literal",
+        "stored throws TypeError",
+        "then | literal",
+        "defined throws TypeError",
+        "then | literal",
+        "deleted throws TypeError",
+        "then | literal",
+      ],
+    },
   },
   {
     name: "locked-buffer-from-hidden-name.js",
@@ -681,33 +851,46 @@ const replacements: Replacement[] = [
     expression: 'String(Buffer.from("literal", "latin1"))',
     setup: "const name = JSON.parse('\"from\"');",
     attempts: [["stored", 'Buffer[name] = (input, encoding) => "the replacement got " + input + " " + encoding;']],
-    locked: { buildPrints: [`1 x ${storeUnderHiddenName}`], output: ["before | literal", "stored throws TypeError", "then | literal"] },
+    locked: {
+      buildPrints: [`1 x ${storeUnderHiddenName}`],
+      output: ["before | literal", "stored throws TypeError", "then | literal"],
+    },
   },
   {
     name: "replaced-from-hex-hidden-object.js",
-    firstLine: "A program that stores into Uint8Array.fromHex through an object that the build cannot read calls what it stored.",
+    firstLine:
+      "A program that stores into Uint8Array.fromHex through an object that the build cannot read calls what it stored.",
     encoded: 1,
     expression: 'String(Uint8Array.fromHex("6869"))',
-    attempts: [["stored", "globalThis[JSON.parse('\"Uint8Array\"')].fromHex = input => \"the replacement got \" + input;"]],
+    attempts: [
+      ["stored", 'globalThis[JSON.parse(\'"Uint8Array"\')].fromHex = input => "the replacement got " + input;'],
+    ],
   },
   {
     name: "replaced-from-base64-hidden-object.js",
-    firstLine: "A program that defines Uint8Array.fromBase64 anew through an object that the build cannot read calls what it defined.",
+    firstLine:
+      "A program that defines Uint8Array.fromBase64 anew through an object that the build cannot read calls what it defined.",
     encoded: 1,
     expression: 'String(Uint8Array.fromBase64("aGk="))',
-    attempts: [["defined", "Object.defineProperty(globalThis[JSON.parse('\"Uint8Array\"')], \"fromBase64\", { value: input => \"the replacement got \" + input });"]],
+    attempts: [
+      [
+        "defined",
+        'Object.defineProperty(globalThis[JSON.parse(\'"Uint8Array"\')], "fromBase64", { value: input => "the replacement got " + input });',
+      ],
+    ],
   },
   {
     name: "locked-buffer-from-hidden-object.js",
     firstLine: "A compiled executable keeps Buffer.from against a store through an object that the build cannot read.",
     encoded: 1,
     expression: 'String(Buffer.from("literal", "latin1"))',
-    attempts: [["stored", "globalThis[JSON.parse('\"Buffer\"')].from = input => \"the replacement got \" + input;"]],
+    attempts: [["stored", 'globalThis[JSON.parse(\'"Buffer"\')].from = input => "the replacement got " + input;']],
     locked: { buildPrints: [], output: ["before | literal", "stored throws TypeError", "then | literal"] },
   },
   {
     name: "locked-from-hex-in-eval.js",
-    firstLine: "A compiled executable keeps Uint8Array.fromHex against a store made by code that is evaluated at run time.",
+    firstLine:
+      "A compiled executable keeps Uint8Array.fromHex against a store made by code that is evaluated at run time.",
     encoded: 2,
     expression: 'String(Uint8Array.fromHex("6869"))',
     attempts: [["stored", "(0, eval)('Uint8Array.fromHex = input => \"the replacement got \" + input');"]],
@@ -723,7 +906,8 @@ const replacements: Replacement[] = [
   },
   {
     name: "locked-own-of-property.js",
-    firstLine: "A compiled executable refuses an own property named of on Uint8Array, because it would hide the inherited one.",
+    firstLine:
+      "A compiled executable refuses an own property named of on Uint8Array, because it would hide the inherited one.",
     encoded: 0,
     expression: "String(Uint8Array.of(1, 2))",
     attempts: [["stored", 'Uint8Array.of = (...numbers) => "the own property got " + numbers;']],
@@ -731,20 +915,41 @@ const replacements: Replacement[] = [
   },
   {
     name: "locked-array-iterator.js",
-    firstLine: "new Uint8Array([..]) and Uint8Array.from([..]) go through the array's iterator, which a compiled executable keeps.",
+    firstLine:
+      "new Uint8Array([..]) and Uint8Array.from([..]) go through the array's iterator, which a compiled executable keeps.",
     encoded: 0,
-    expression: '[String(new Uint8Array([1, 2, 3])), Buffer.from([1, 2, 3]).toString("hex"), String(Uint8Array.from([1, 2, 3])), String(Uint8Array.of(1, 2, 3))].join(" | ")',
+    expression:
+      '[String(new Uint8Array([1, 2, 3])), Buffer.from([1, 2, 3]).toString("hex"), String(Uint8Array.from([1, 2, 3])), String(Uint8Array.of(1, 2, 3))].join(" | ")',
     attempts: [["stored", "Array.prototype[Symbol.iterator] = function* () { yield 9; yield 8; };"]],
-    locked: { buildPrints: [`1 x ${lockedStore}`], output: ["before | 1,2,3 | 010203 | 1,2,3 | 1,2,3", "stored throws TypeError", "then | 1,2,3 | 010203 | 1,2,3 | 1,2,3"] },
+    locked: {
+      buildPrints: [`1 x ${lockedStore}`],
+      output: [
+        "before | 1,2,3 | 010203 | 1,2,3 | 1,2,3",
+        "stored throws TypeError",
+        "then | 1,2,3 | 010203 | 1,2,3 | 1,2,3",
+      ],
+    },
   },
 ];
 
 function replacementProgram({ firstLine, encoded, expression, setup, attempts, locked }: Replacement): string {
-  const lines = [`// ${firstLine}`, statistic(encoded), ...(locked?.buildPrints ?? []).map(line => `// Build prints: ${line}`)];
+  const lines = [
+    `// ${firstLine}`,
+    statistic(encoded),
+    ...(locked?.buildPrints ?? []).map(line => `// Build prints: ${line}`),
+  ];
   if (setup) lines.push(setup);
   lines.push("function make() {", `  return ${expression};`, "}", 'console.log("before |", make());');
   for (const [label, statement] of attempts)
-    lines.push("try {", `  ${statement}`, `  console.log(${JSON.stringify(label)});`, "} catch (error) {", `  console.log(${JSON.stringify(label + " throws")}, error.name);`, "}", 'console.log("then |", make());');
+    lines.push(
+      "try {",
+      `  ${statement}`,
+      `  console.log(${JSON.stringify(label)});`,
+      "} catch (error) {",
+      `  console.log(${JSON.stringify(label + " throws")}, error.name);`,
+      "}",
+      'console.log("then |", make());',
+    );
   if (locked) lines.push("/* Output:", ...locked.output, "*/");
   return lines.join("\n") + "\n";
 }

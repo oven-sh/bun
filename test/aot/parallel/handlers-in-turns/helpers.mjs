@@ -43,18 +43,62 @@ function sum(list, f) {
   for (let i = 0; i < list.length; i++) s = s + f(list[i]);
   return s;
 }
-function sumAdd(list) { let s = 0; for (let i = 0; i < list.length; i++) s = (s + throughAdd(list[i])) | 0; return s; }
-function sumDouble(list) { let s = 0; for (let i = 0; i < list.length; i++) s += throughDouble(list[i]); return s; }
-function sumBits(list) { let s = 0; for (const v of list) s = (s + throughBits(v)) | 0; return s; }
-function sumTwice(list) { let s = 0; for (let i = 0; i < list.length; i++) s += twice(list[i]); return s; }
-function sumTry(list) { let s = 0; for (let i = 0; i < list.length; i++) s += inTry(list[i]); return s; }
-function sumCatch(list) { let s = 0; for (let i = 0; i < list.length; i++) s += inCatch(list[i]); return s; }
-function sumLeast(list) { let s = 0; for (let i = 0; i < list.length; i++) s += throughLeast(list[i]); return s; }
-function sumKeeps(list) { let s = 0; for (let i = 0; i < list.length; i++) s += keeps(list[i]); return s; }
+function sumAdd(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s = (s + throughAdd(list[i])) | 0;
+  return s;
+}
+function sumDouble(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += throughDouble(list[i]);
+  return s;
+}
+function sumBits(list) {
+  let s = 0;
+  for (const v of list) s = (s + throughBits(v)) | 0;
+  return s;
+}
+function sumTwice(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += twice(list[i]);
+  return s;
+}
+function sumTry(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += inTry(list[i]);
+  return s;
+}
+function sumCatch(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += inCatch(list[i]);
+  return s;
+}
+function sumLeast(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += throughLeast(list[i]);
+  return s;
+}
+function sumKeeps(list) {
+  let s = 0;
+  for (let i = 0; i < list.length; i++) s += keeps(list[i]);
+  return s;
+}
 
 for (let turn = 0; turn < 60; turn++) {
   for (const list of [whole, doubles, negative, texts, mixed, holes, []]) {
-    const results = [sumAdd(list), sumDouble(list), sumBits(list), sumTwice(list), sumTry(list), sumCatch(list), sumLeast(list), sumKeeps(list), sum(list, throughAdd), sum(list, inTry)];
-    if (turn % 59 === 0) console.log(results.map(v => (Object.is(v, -0) ? "-0" : String(v))).join(" | "), state, kept.length);
+    const results = [
+      sumAdd(list),
+      sumDouble(list),
+      sumBits(list),
+      sumTwice(list),
+      sumTry(list),
+      sumCatch(list),
+      sumLeast(list),
+      sumKeeps(list),
+      sum(list, throughAdd),
+      sum(list, inTry),
+    ];
+    if (turn % 59 === 0)
+      console.log(results.map(v => (Object.is(v, -0) ? "-0" : String(v))).join(" | "), state, kept.length);
   }
 }

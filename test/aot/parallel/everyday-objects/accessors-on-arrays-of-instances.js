@@ -15,7 +15,9 @@ function run(values) {
   values.forEach((value, i) => (cells[i % 3].value = value));
   for (const cell of cells) cell.value += cell.value;
   [cells[0].value, cells[2].value] = [cells[2].value, cells[0].value];
-  return cells.map(cell => cell.value + "/" + cell.history).join() + " " + cells.reduce((sum, { value }) => sum + value, 0);
+  return (
+    cells.map(cell => cell.value + "/" + cell.history).join() + " " + cells.reduce((sum, { value }) => sum + value, 0)
+  );
 }
 console.log(run([1, 2, 3, 4]));
 console.log(run([10, 10, 10, 10, 10]));

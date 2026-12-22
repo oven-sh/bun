@@ -1,8 +1,34 @@
-class Box { value; constructor(value) { this.value = value; } describe() { return "box " + show(this.value); } }
-class Crate extends Box { describe() { return "crate " + show(this.value); } }
-class Other { value; constructor(value) { this.value = value; } describe() { return "other " + show(this.value); } }
-function grown(box) { box.extra = 1; return box; }
-function shrunk(box) { delete box.value; return box; }
+class Box {
+  value;
+  constructor(value) {
+    this.value = value;
+  }
+  describe() {
+    return "box " + show(this.value);
+  }
+}
+class Crate extends Box {
+  describe() {
+    return "crate " + show(this.value);
+  }
+}
+class Other {
+  value;
+  constructor(value) {
+    this.value = value;
+  }
+  describe() {
+    return "other " + show(this.value);
+  }
+}
+function grown(box) {
+  box.extra = 1;
+  return box;
+}
+function shrunk(box) {
+  delete box.value;
+  return box;
+}
 function show(x) {
   if (typeof x === "number") return Object.is(x, -0) ? "-0" : String(x);
   if (typeof x === "bigint") return x + "n";
@@ -14,4 +40,8 @@ function show(x) {
   return Object.prototype.toString.call(x) + Object.keys(x).join();
 }
 const values = [2147483648, -2147483649, 4294967295, 4294967296, 3000000000, 1700000000000];
-function tell() { "use strict"; return show(this); } console.log(Array.from(values, (x) => tell.call(x)).join(" | "));
+function tell() {
+  "use strict";
+  return show(this);
+}
+console.log(Array.from(values, x => tell.call(x)).join(" | "));

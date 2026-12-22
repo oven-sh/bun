@@ -11,7 +11,9 @@ test("reads", () => {
     for (let i = 0; i < 300; i++) after += whole.twice(i) + twice(i);
     said = after + " " + spy.mock.calls.length;
     spy.mockRestore();
-  } catch (error) { said = "threw " + error.name; }
+  } catch (error) {
+    said = "threw " + error.name;
+  }
   let last = 0;
   for (let i = 0; i < 300; i++) last += whole.twice(i) + twice(i);
   console.log("SAID", sum, said, last);

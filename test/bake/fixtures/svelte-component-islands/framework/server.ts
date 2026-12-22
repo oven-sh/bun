@@ -13,17 +13,18 @@ export function render(req: Request, meta: Bake.RouteMetadata) {
   });
 
   // Add stylesheets and preloaded modules to the head
-  const extraHead = meta.styles.map((style) => `<link rel="stylesheet" href="${style}">`).join("")
-    + meta.modulepreload.map((style) => `<link rel="modulepreload" href="${style}">`).join("");
+  const extraHead =
+    meta.styles.map(style => `<link rel="stylesheet" href="${style}">`).join("") +
+    meta.modulepreload.map(style => `<link rel="modulepreload" href="${style}">`).join("");
   // Script tags
-  const scripts = nextIslandId > 0
-    ? `<script>self.$islands=${uneval(islands)}</script>` +
-      meta.modules.map((module) => `<script type="module" src="${module}"></script>`).join("")
-    : ""; // If no islands, no JavaScript
+  const scripts =
+    nextIslandId > 0
+      ? `<script>self.$islands=${uneval(islands)}</script>` +
+        meta.modules.map(module => `<script type="module" src="${module}"></script>`).join("")
+      : ""; // If no islands, no JavaScript
 
   return new Response(
-    "<!DOCTYPE html><html><head>" + head + extraHead + "</head><body>"
-      + body + "</body>" + scripts + "</html>",
+    "<!DOCTYPE html><html><head>" + head + extraHead + "</head><body>" + body + "</body>" + scripts + "</html>",
     { headers: { "content-type": "text/html" } },
   );
 }
@@ -32,7 +33,7 @@ export function render(req: Request, meta: Bake.RouteMetadata) {
 export function prerender(meta: Bake.RouteMetadata) {
   return {
     files: {
-      '/index.html': render(null!, meta),
+      "/index.html": render(null!, meta),
     },
   };
 }
@@ -49,11 +50,7 @@ export type Island = [islandId: number, exportId: string, props: any];
  * @param clientExportId The export ID from the imported module.
  * @returns A wrapped value for the export.
  */
-export function registerClientReference(
-  component: Function,
-  clientModuleId: string,
-  clientExportId: string,
-) {
+export function registerClientReference(component: Function, clientModuleId: string, clientExportId: string) {
   return function Island(...args: any[]) {
     if (isInsideIsland) {
       return component(...args);

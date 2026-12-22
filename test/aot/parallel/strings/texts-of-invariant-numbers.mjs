@@ -33,7 +33,9 @@ for (const [width, height] of [
   [12, 1],
   [2, 0],
 ])
-  for (const mark of ["#", "", 1.5, -0, NaN, 1e21, 123456789, null, undefined, "中", 2 ** 53]) said.push(box(width, height, mark));
+  for (const mark of ["#", "", 1.5, -0, NaN, 1e21, 123456789, null, undefined, "中", 2 ** 53])
+    said.push(box(width, height, mark));
 for (const count of [0, 1, 4])
-  for (const mark of [0.5, "a", null, -1.25, undefined, Infinity]) said.push(both(count, mark, 2.5), both(count, "b", mark), changed(count, mark));
+  for (const mark of [0.5, "a", null, -1.25, undefined, Infinity])
+    said.push(both(count, mark, 2.5), both(count, "b", mark), changed(count, mark));
 console.log(said.join("\n"));

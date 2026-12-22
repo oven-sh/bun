@@ -1,14 +1,17 @@
 // The transpiler prints these literals, so the engine reads them. The function is never called.
 function never(x) {
   const used = /a**/;
-  for (/(/; ; ) break;
+  for (/(/; ;) break;
   x(/[b-a]/ || used);
   x([/a{2,1}/]);
-  do break; while (/)/);
-  for (;; /(?<n>a)(?<n>b)/) break;
+  do break;
+  while (/)/);
+  for (; ; /(?<n>a)(?<n>b)/) break;
   x(typeof [/\1/u]);
   x((1, /\p{Nope}/u));
-  switch (/(?<1>a)/) { default: }
+  switch (/(?<1>a)/) {
+    default:
+  }
   [.../\k<a>/u];
   ({ [/a{1/u]: 1 });
   x(/\u{110000}/u ?? 1);

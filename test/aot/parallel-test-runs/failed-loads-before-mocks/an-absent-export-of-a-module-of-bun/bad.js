@@ -1,2 +1,2 @@
-import { nothingThere } from 'node:fs';
+import { nothingThere } from "node:fs";
 export const word = nothingThere;

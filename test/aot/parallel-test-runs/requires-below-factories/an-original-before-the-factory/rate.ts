@@ -1,1 +1,2 @@
-console.log("rate runs"); export const rate = "real";
+console.log("rate runs");
+export const rate = "real";

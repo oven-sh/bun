@@ -2,9 +2,12 @@ var made = require("./made");
 var show = require("./show").show;
 var uses = require("./uses");
 
-console.log("this file is strict:", (function () {
-  return this === undefined;
-})());
+console.log(
+  "this file is strict:",
+  (function () {
+    return this === undefined;
+  })(),
+);
 
 var total = 0;
 for (var i = 0; i < 2000; i++) for (var name in uses) total += String(uses[name]("abc")).length;

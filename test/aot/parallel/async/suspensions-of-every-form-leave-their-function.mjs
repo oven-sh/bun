@@ -2,7 +2,11 @@
 const log = [];
 const later = value => new Promise(resolve => queueMicrotask(() => resolve(value)));
 const fails = text => new Promise((_, reject) => queueMicrotask(() => reject(new Error(text))));
-const thenable = value => ({ then(resolve) { queueMicrotask(() => resolve(value)); } });
+const thenable = value => ({
+  then(resolve) {
+    queueMicrotask(() => resolve(value));
+  },
+});
 async function plain(value) {
   log.push("in " + value);
   const first = await later(value);
@@ -10,11 +14,22 @@ async function plain(value) {
   return first + 1;
 }
 async function settled(value) {
-  const a = await value, b = await Promise.resolve(a), c = await null;
+  const a = await value,
+    b = await Promise.resolve(a),
+    c = await null;
   return [a, b, c].join();
 }
 async function live(seed) {
-  let a = seed, b = seed * 1.5, c = "s" + seed, d = { seed }, e = [seed], f = BigInt(seed), g = seed > 3, h = seed | 0, i = -seed, j = seed / 3;
+  let a = seed,
+    b = seed * 1.5,
+    c = "s" + seed,
+    d = { seed },
+    e = [seed],
+    f = BigInt(seed),
+    g = seed > 3,
+    h = seed | 0,
+    i = -seed,
+    j = seed / 3;
   for (let round = 0; round < 3; round++) {
     a += await later(round);
     b *= await 2;
@@ -65,7 +80,8 @@ async function* inner(limit) {
   await null;
 }
 function* walk(limit, f) {
-  const held = { limit }, half = limit / 2;
+  const held = { limit },
+    half = limit / 2;
   for (let index = 0; index < limit; index++) {
     try {
       const sent = yield f ? f(index + half) : index + held.limit;
@@ -87,7 +103,12 @@ async function consume(limit) {
   for await (const value of [later("x"), 1, "y"]) text += value;
   for await (const value of walk(3)) text += value;
   const generator = steps(2);
-  text += JSON.stringify([await generator.next(), await generator.next("s"), await generator.return("r"), await generator.next()]);
+  text += JSON.stringify([
+    await generator.next(),
+    await generator.next("s"),
+    await generator.return("r"),
+    await generator.next(),
+  ]);
   try {
     const thrown = steps(2);
     await thrown.next();
@@ -119,7 +140,8 @@ console.log(await deep(12), await deep(0));
 console.log(await consume(4));
 console.log(await callers.method(3));
 console.log((await Promise.all(starts(6))).join(" "));
-const walked = walk(4, value => value * 2), values = [];
+const walked = walk(4, value => value * 2),
+  values = [];
 for (let result = walked.next(), step = 0; !result.done && step < 12; step++) {
   values.push(result.value);
   result = step === 1 ? walked.throw("t") : walked.next(step % 3 && "n" + step);

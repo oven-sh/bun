@@ -6,27 +6,66 @@ import type { Random } from "./random";
 type Base = { name: string; type?: string; arguments: string; uses: string[] };
 
 const bases: Base[] = [
-  { name: "Map", type: "Map<number, string>", arguments: "", uses: [`o.set(1, "one").size`, `o.get(1)`, `o.has(2)`, `[...o.keys()].length`] },
+  {
+    name: "Map",
+    type: "Map<number, string>",
+    arguments: "",
+    uses: [`o.set(1, "one").size`, `o.get(1)`, `o.has(2)`, `[...o.keys()].length`],
+  },
   { name: "Set", type: "Set<number>", arguments: "", uses: [`o.add(3).size`, `o.has(3)`, `[...o].length`] },
-  { name: "WeakMap", type: "WeakMap<object, number>", arguments: "", uses: [`o.set(anchor, 4).get(anchor)`, `o.has(anchor)`] },
+  {
+    name: "WeakMap",
+    type: "WeakMap<object, number>",
+    arguments: "",
+    uses: [`o.set(anchor, 4).get(anchor)`, `o.has(anchor)`],
+  },
   { name: "WeakSet", type: "WeakSet<object>", arguments: "", uses: [`o.add(anchor).has(anchor)`] },
-  { name: "Array", type: "Array<number>", arguments: "", uses: [`o.push(5)`, `o.length`, `o[0]`, `o.map(each => each + 1).length`, `o.pop()`] },
+  {
+    name: "Array",
+    type: "Array<number>",
+    arguments: "",
+    uses: [`o.push(5)`, `o.length`, `o[0]`, `o.map(each => each + 1).length`, `o.pop()`],
+  },
   { name: "Error", arguments: `"failed"`, uses: [`o.message`, `o.name`, `typeof o.stack`] },
   { name: "TypeError", arguments: `"of a type"`, uses: [`o.message`, `o.name`, `o instanceof Error`] },
   { name: "RangeError", arguments: `"of a range"`, uses: [`o.message`, `String(o)`] },
-  { name: "Promise", type: "Promise<number>", arguments: "resolve => resolve(6)", uses: [`typeof o.then`, `o instanceof Promise`] },
+  {
+    name: "Promise",
+    type: "Promise<number>",
+    arguments: "resolve => resolve(6)",
+    uses: [`typeof o.then`, `o instanceof Promise`],
+  },
   { name: "RegExp", arguments: `"a+", "g"`, uses: [`o.test("caab")`, `o.lastIndex`, `o.source`, `o.flags`] },
   { name: "Date", arguments: "86400000", uses: [`o.getTime()`, `o.getUTCDate()`, `o.setUTCDate(3)`] },
-  { name: "Uint8Array", type: "Uint8Array<ArrayBuffer>", arguments: "new ArrayBuffer(4)", uses: [`o.length`, `(o[1] = 7)`, `o[1]`, `o.byteLength`] },
-  { name: "Float64Array", type: "Float64Array<ArrayBuffer>", arguments: "new ArrayBuffer(0)", uses: [`o.length`, `o.byteLength`] },
+  {
+    name: "Uint8Array",
+    type: "Uint8Array<ArrayBuffer>",
+    arguments: "new ArrayBuffer(4)",
+    uses: [`o.length`, `(o[1] = 7)`, `o[1]`, `o.byteLength`],
+  },
+  {
+    name: "Float64Array",
+    type: "Float64Array<ArrayBuffer>",
+    arguments: "new ArrayBuffer(0)",
+    uses: [`o.length`, `o.byteLength`],
+  },
   { name: "ArrayBuffer", arguments: "8", uses: [`o.byteLength`, `o.slice(2).byteLength`] },
-  { name: "DataView", type: "DataView<ArrayBuffer>", arguments: "new ArrayBuffer(8)", uses: [`o.byteLength`, `(o.setInt8(1, 9), o.getInt8(1))`] },
+  {
+    name: "DataView",
+    type: "DataView<ArrayBuffer>",
+    arguments: "new ArrayBuffer(8)",
+    uses: [`o.byteLength`, `(o.setInt8(1, 9), o.getInt8(1))`],
+  },
   { name: "String", arguments: `"text"`, uses: [`o.length`, `o.charAt(1)`, `o + "!"`] },
   { name: "Number", arguments: "12", uses: [`o.valueOf()`, `o.toFixed(1)`] },
   { name: "Boolean", arguments: "true", uses: [`o.valueOf()`] },
   { name: "EventTarget", arguments: "", uses: [`o.dispatchEvent(new Event("e"))`] },
   { name: "Event", arguments: `"e"`, uses: [`o.type`, `o.bubbles`] },
-  { name: "URL", arguments: `"http://host/path?q=1"`, uses: [`o.pathname`, `o.searchParams.get("q")`, `(o.hash = "h", o.href)`] },
+  {
+    name: "URL",
+    arguments: `"http://host/path?q=1"`,
+    uses: [`o.pathname`, `o.searchParams.get("q")`, `(o.hash = "h", o.href)`],
+  },
   { name: "URLSearchParams", arguments: `"a=1&b=2"`, uses: [`o.get("b")`, `(o.append("c", "3"), o.toString())`] },
   { name: "Headers", arguments: "", uses: [`(o.set("x", "1"), o.get("x"))`, `o.has("y")`] },
   { name: "Blob", arguments: `["abc"]`, uses: [`o.size`, `o.slice(1).size`] },
@@ -83,7 +122,12 @@ function scene(random: Random, index: number): string {
     `${o}.late = { next: null, n: 100 };`,
     `Object.assign(${o}, { tally: 110, label: "assigned" });`,
   ];
-  const drawn = (o: string) => random.sample(steps(o), random.between(1, 3)).map(step => `try { ${step} } catch (error) { console.log("${index} refused", (error as Error).constructor.name); }`);
+  const drawn = (o: string) =>
+    random
+      .sample(steps(o), random.between(1, 3))
+      .map(
+        step => `try { ${step} } catch (error) { console.log("${index} refused", (error as Error).constructor.name); }`,
+      );
   const where = random.pick(["function", "function", "function", "method", "constructor", "callback"]);
   const close = where === "method" ? `  shut(): void {\n    ${drawn("this").join("\n    ")}\n  }\n` : "";
   const declaration = `${between ? `class Between${index} extends ${parent} {\n  depth(): number {\n    return 1;\n  }\n}\n` : ""}class ${name} extends ${between ? `Between${index}` : parent} {
@@ -112,7 +156,13 @@ ${sibling}`;
   const look = () => random.sample(looks, random.between(3, 7)).join("\n  ");
   const many = random.pick([1, 3, 40]);
   const doIt =
-    where === "function" ? `for (const o of all) close${index}(o);` : where === "method" ? `for (const o of all) o.shut();` : where === "callback" ? `all.forEach(o => {\n  ${drawn("o").join("\n  ")}\n});` : "";
+    where === "function"
+      ? `for (const o of all) close${index}(o);`
+      : where === "method"
+        ? `for (const o of all) o.shut();`
+        : where === "callback"
+          ? `all.forEach(o => {\n  ${drawn("o").join("\n  ")}\n});`
+          : "";
   return `${declaration}
 ${where === "function" ? `function close${index}(o: ${name}): void {\n  ${drawn("o").join("\n  ")}\n}\n` : ""}function look${index}(o: ${name}): void {
   ${look()}
@@ -134,5 +184,9 @@ function again${index}(o: ${name}): void {
 }
 
 export function generate(random: Random): string {
-  return [prelude, ...Array.from({ length: random.between(1, 4) }, (_, index) => scene(random, index)), "export {};"].join("\n") + "\n";
+  return (
+    [prelude, ...Array.from({ length: random.between(1, 4) }, (_, index) => scene(random, index)), "export {};"].join(
+      "\n",
+    ) + "\n"
+  );
 }

@@ -1,5 +1,16 @@
 // Plain functions over arrays of rows: sums over rows and columns that are stored into rows and vectors. Results share rows with the operands, rows are of every kind, short, missing, with holes and NaN.
-const show = value => (value === undefined ? "u" : Object.is(value, -0) ? "-0" : typeof value === "number" ? String(value) : Array.isArray(value) ? "[" + Array.from(value, show).join() + ":" + value.length + "]" : value instanceof Float64Array ? "F" + [...value].map(show) : String(value));
+const show = value =>
+  value === undefined
+    ? "u"
+    : Object.is(value, -0)
+      ? "-0"
+      : typeof value === "number"
+        ? String(value)
+        : Array.isArray(value)
+          ? "[" + Array.from(value, show).join() + ":" + value.length + "]"
+          : value instanceof Float64Array
+            ? "F" + [...value].map(show)
+            : String(value);
 const table = {
   product(a, b, c, v, w, m, n, p) {
     for (let i = 0; i < m; i++)
@@ -51,15 +62,33 @@ const changes = [
   x => ((x[x.length >> 1] = new Float64Array(x[x.length >> 1])), x),
   x => ((x[x.length >> 1] = x[x.length >> 1].map(Math.round)), x),
 ];
-const shares = [() => {}, (a, b, c) => (c[0] = a[0]), (a, b, c) => (c[c.length - 1] = b[0]), (a, b, c) => (c[0] = c[c.length - 1]), (a, b, c, v) => (c[0] = v), (a, b) => (b[0] = a[0])];
+const shares = [
+  () => {},
+  (a, b, c) => (c[0] = a[0]),
+  (a, b, c) => (c[c.length - 1] = b[0]),
+  (a, b, c) => (c[0] = c[c.length - 1]),
+  (a, b, c, v) => (c[0] = v),
+  (a, b) => (b[0] = a[0]),
+];
 let hash = 0;
 for (const name of Object.keys(table)) {
-  for (const [m, n, p] of [[1, 1, 1], [2, 2, 3], [4, 3, 8], [3, 5, 9], [5, 16, 17], [9, 4, 20]]) {
+  for (const [m, n, p] of [
+    [1, 1, 1],
+    [2, 2, 3],
+    [4, 3, 8],
+    [3, 5, 9],
+    [5, 16, 17],
+    [9, 4, 20],
+  ]) {
     for (const kind of [real, whole]) {
       for (const change of changes) {
         for (const share of shares) {
           const size = Math.max(m, n, p);
-          const a = change(made(size, size, kind)), b = change(made(size, size, real)), c = change(made(size, size, real)), v = made(1, size, real)[0], w = made(1, size, kind)[0];
+          const a = change(made(size, size, kind)),
+            b = change(made(size, size, real)),
+            c = change(made(size, size, real)),
+            v = made(1, size, real)[0],
+            w = made(1, size, kind)[0];
           share(a, b, c, v);
           let text;
           try {

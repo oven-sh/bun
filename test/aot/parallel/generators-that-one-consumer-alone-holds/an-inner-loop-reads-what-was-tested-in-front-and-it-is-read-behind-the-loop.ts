@@ -1,7 +1,10 @@
 class Item {
   skip: boolean;
   weight: number;
-  constructor(skip: boolean, weight: number) { this.skip = skip; this.weight = weight; }
+  constructor(skip: boolean, weight: number) {
+    this.skip = skip;
+    this.weight = weight;
+  }
 }
 function* upTo(limit: number): Generator<number> {
   for (let i = 0; i < limit; i++) yield i;

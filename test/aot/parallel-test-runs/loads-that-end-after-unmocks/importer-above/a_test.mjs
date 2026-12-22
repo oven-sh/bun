@@ -10,9 +10,18 @@ test("a", async () => {
   vi.doMock("./dep.mjs", async () => {
     await new Promise(() => {});
   });
-  console.log("first", attempt(() => require("./user.mjs")));
+  console.log(
+    "first",
+    attempt(() => require("./user.mjs")),
+  );
   vi.doUnmock("./dep.mjs");
-  console.log("second", attempt(() => require("./app.mjs")));
+  console.log(
+    "second",
+    attempt(() => require("./app.mjs")),
+  );
   vi.doMock("./dep.mjs", () => ({ value: "mock" }));
-  console.log("third", attempt(() => require("./user.mjs")));
+  console.log(
+    "third",
+    attempt(() => require("./user.mjs")),
+  );
 });

@@ -282,14 +282,22 @@ group("Bun.serve for the exports of the entry point", () => {
       "a CommonJS module that requires a module that exports fetch",
       { "main.cjs": `console.log(require("./other.cjs").value);`, ...otherModules },
     ],
-    ["a CommonJS module that exports other names", { "main.cjs": `exports.twice = function (n) { return n * 2; };\nconsole.log(exports.twice(1));` }],
+    [
+      "a CommonJS module that exports other names",
+      { "main.cjs": `exports.twice = function (n) { return n * 2; };\nconsole.log(exports.twice(1));` },
+    ],
     [
       "a CommonJS module that was an ES module and exports other names",
-      { "main.cjs": `Object.defineProperty(exports, "__esModule", { value: true });\nexports.twice = function (n) { return n * 2; };` },
+      {
+        "main.cjs": `Object.defineProperty(exports, "__esModule", { value: true });\nexports.twice = function (n) { return n * 2; };`,
+      },
     ],
     ["a CommonJS module whose fetch is undefined", { "main.cjs": `exports.fetch = undefined;\nexports.app = null;` }],
     // No Response among the routes: a Bun that trims knows that Response keeps the streams and that the streams need Bun.serve.
-    ["a CommonJS module that exports routes alone", { "main.cjs": `exports.port = 0;\nexports.routes = { "/": "pong" };` }],
+    [
+      "a CommonJS module that exports routes alone",
+      { "main.cjs": `exports.port = 0;\nexports.routes = { "/": "pong" };` },
+    ],
     [
       "a CommonJS module whose default has then",
       {
@@ -303,7 +311,10 @@ group("Bun.serve for the exports of the entry point", () => {
         "service.cjs": `exports.default = { port: 0, fetch() { return new Response("pong"); } };\nexports.fetch = exports.default.fetch;`,
       },
     ],
-    ["a default export that has none of the names that are looked for", { "main.ts": `export default { port: 0, routes: {} };` }],
+    [
+      "a default export that has none of the names that are looked for",
+      { "main.ts": `export default { port: 0, routes: {} };` },
+    ],
   ])("is not used with %s", async (_, files) => {
     expect(await judged(files)).toEqual({ serves: false, mayServe: false, first: closed.first, exitCode: 0 });
   });
@@ -380,7 +391,10 @@ group("Bun.serve for the exports of the entry point", () => {
     ["exports a proxy", `module.exports = new Proxy({}, { get: function () { return ${answers}; } });`],
     ["stores under a key made in the run", `exports[["fe", "tch"].join("")] = ${answers};`],
     ["stores in a microtask", `Promise.resolve().then(function () { exports.fetch = ${answers}; });`],
-    ["exports an instance whose class has fetch", `class Service { fetch() { return new Response("ok"); } }\nmodule.exports = new Service();`],
+    [
+      "exports an instance whose class has fetch",
+      `class Service { fetch() { return new Response("ok"); } }\nmodule.exports = new Service();`,
+    ],
     ["exports then", `exports.then = function (resolve) { resolve({ default: { fetch: ${answers} } }); };`],
     ["exports what another module exports", `module.exports = require("./other.cjs");`],
   ])("may be used with a CommonJS entry point that %s", async (_, text) => {
@@ -521,26 +535,45 @@ group("what is done with the exports of the entry point does not depend on how t
     ["stores fetch through this", { "main.cjs": `this.port = 0;\nthis.fetch = ${answers};` }],
     [
       "exports an instance whose class has fetch",
-      { "main.cjs": `class Service { port = 0; fetch() { return new Response("served"); } }\nmodule.exports = new Service();` },
+      {
+        "main.cjs": `class Service { port = 0; fetch() { return new Response("served"); } }\nmodule.exports = new Service();`,
+      },
     ],
     ["exports a function that has fetch", { "main.cjs": `module.exports = Object.assign(function () {}, ${server});` }],
     ["was an ES module with a default export", { "main.cjs": `${wasESModule}\nexports.default = ${server};` }],
     [
       "has a getter named default",
-      { "main.cjs": `${wasESModule}\nObject.defineProperty(exports, "default", { enumerable: true, get() { return ${server}; } });` },
+      {
+        "main.cjs": `${wasESModule}\nObject.defineProperty(exports, "default", { enumerable: true, get() { return ${server}; } });`,
+      },
     ],
-    ["defines fetch", { "main.cjs": `exports.port = 0;\nObject.defineProperty(exports, "fetch", { value: ${answers} });` }],
+    [
+      "defines fetch",
+      { "main.cjs": `exports.port = 0;\nObject.defineProperty(exports, "fetch", { value: ${answers} });` },
+    ],
     ["is assigned a server's configuration", { "main.cjs": `Object.assign(exports, ${server});` }],
     ["inherits fetch", { "main.cjs": `Object.setPrototypeOf(exports, ${server});` }],
     ["exports a Proxy", { "main.cjs": `module.exports = new Proxy(${server}, {});` }],
-    ["stores fetch under a key made as it runs", { "main.cjs": `exports.port = 0;\nexports[["fe", "tch"].join("")] = ${answers};` }],
+    [
+      "stores fetch under a key made as it runs",
+      { "main.cjs": `exports.port = 0;\nexports[["fe", "tch"].join("")] = ${answers};` },
+    ],
     ["stores fetch in a microtask", { "main.cjs": `Promise.resolve().then(() => Object.assign(exports, ${server}));` }],
     ["exports then", { "main.cjs": `exports.then = function (resolve) { resolve({ default: ${server} }); };` }],
-    ["exports what another file exports", { "main.cjs": `module.exports = require("./other.cjs");`, "other.cjs": `module.exports = ${server};` }],
-    ["is stored on by another file", { "main.cjs": `require("./other.cjs");`, "other.cjs": `Object.assign(require("./main.cjs"), ${server});` }],
+    [
+      "exports what another file exports",
+      { "main.cjs": `module.exports = require("./other.cjs");`, "other.cjs": `module.exports = ${server};` },
+    ],
+    [
+      "is stored on by another file",
+      { "main.cjs": `require("./other.cjs");`, "other.cjs": `Object.assign(require("./main.cjs"), ${server});` },
+    ],
     ["stores fetch through the arguments of its wrapper", { "main.cjs": `Object.assign(arguments[0], ${server});` }],
     ["stores fetch through require.main", { "main.cjs": `Object.assign(require.main.exports, ${server});` }],
-    ["stores fetch through process.mainModule", { "main.cjs": `Object.assign(process.mainModule.exports, ${server});` }],
+    [
+      "stores fetch through process.mainModule",
+      { "main.cjs": `Object.assign(process.mainModule.exports, ${server});` },
+    ],
     [
       "starts a worker whose file exports a server's configuration",
       { "main.cjs": `new Worker("./worker.cjs");`, "worker.cjs": `module.exports = ${server};` },

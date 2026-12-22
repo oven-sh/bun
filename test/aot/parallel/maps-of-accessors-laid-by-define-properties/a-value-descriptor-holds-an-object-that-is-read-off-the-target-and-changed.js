@@ -1,6 +1,13 @@
 const seed = Number(process.argv[2] ?? 3);
 const held = { count: seed };
-const map = { box: { value: held, writable: true, enumerable: true, configurable: true }, size: { get() { return held.count; } } };
+const map = {
+  box: { value: held, writable: true, enumerable: true, configurable: true },
+  size: {
+    get() {
+      return held.count;
+    },
+  },
+};
 function Target() {}
 Object.defineProperties(Target.prototype, map);
 const t = new Target();

@@ -1,9 +1,19 @@
 // Made by test/aot/tools/generate-dates-written-as-json.py.
 let calls = 0;
 class Below extends Date {}
-class Speaking extends Date { toISOString(): string { calls++; return "speaking"; } }
-function changed(date: Date, change: (date: Date) => unknown): Date { change(date); return date; }
-function write(date: Date): string | null { return date.toJSON(); }
+class Speaking extends Date {
+  toISOString(): string {
+    calls++;
+    return "speaking";
+  }
+}
+function changed(date: Date, change: (date: Date) => unknown): Date {
+  change(date);
+  return date;
+}
+function write(date: Date): string | null {
+  return date.toJSON();
+}
 function safely(date: Date): string {
   try {
     return String(write(date)) + " " + calls;

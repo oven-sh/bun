@@ -40,6 +40,13 @@ await tellOfEnd("left", fresh(), () => {});
 await tellOfEnd("transferred", fresh(), transfer);
 await tellOfEnd("memory grown", ...grown());
 console.log(said.join("\n"));
-const held = ["left 4 0", "transferred 0 0", "memory grown 0 0", "left 4 ended 0", "transferred 0 ended 0", "memory grown 0 ended 0"];
+const held = [
+  "left 4 0",
+  "transferred 0 0",
+  "memory grown 0 0",
+  "left 4 ended 0",
+  "transferred 0 ended 0",
+  "memory grown 0 ended 0",
+];
 if (said.join() !== held.join()) throw new Error("the lines are held to: " + held.join("; "));
 process.exit(0);

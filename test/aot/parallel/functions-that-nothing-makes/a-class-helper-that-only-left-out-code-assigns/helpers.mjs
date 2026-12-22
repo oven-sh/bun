@@ -8,9 +8,11 @@ function _defineProperties(target, props) {
   }
 }
 var _createClass;
-export function init() { _createClass = function(Constructor, protoProps, staticProps) {
-  if (protoProps) _defineProperties(Constructor.prototype, protoProps);
-  if (staticProps) _defineProperties(Constructor, staticProps);
-  return Constructor;
-}; }
+export function init() {
+  _createClass = function (Constructor, protoProps, staticProps) {
+    if (protoProps) _defineProperties(Constructor.prototype, protoProps);
+    if (staticProps) _defineProperties(Constructor, staticProps);
+    return Constructor;
+  };
+}
 export { _createClass };

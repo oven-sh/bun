@@ -1,8 +1,61 @@
 // Regular expressions that loops match: classes, runs that give characters back, alternatives, groups, anchors, lookaheads. Subjects: flat, substrings, ropes, wide, long. What is printed is what plain Bun prints.
 const unseen = x => [x][JSON.parse("0")];
 const long = "x".repeat(80);
-const subjects = unseen(["", "a", "b", "ab", "abc", "aab", "abab", "ABab", "alpha-12", "beta", "x = 1042;", "https://a.b/c", "http://q", "foo.test.ts", "foo.tsx", "  indent  ", "2026-11-10", "2026-11-1", "-1.5e+3", "12", "#a0b1c2", "a\nb", "\n", "\r\nab", "é", "ÿ", "Ÿ", "µ", "K", "k", "s", "ſ", "_", "ab ab", "a-b", "a/b/c", "a,b;c", "abĀ", long, long + "ab", "ab" + long, ("xyaab12zw").slice(2, 7), "ab" + String(subjects0().length), "true", "truex", "if", "elsif", "else", "end", "q=1&r=2"]);
-function subjects0() { return [1, 2, 3]; }
+const subjects = unseen([
+  "",
+  "a",
+  "b",
+  "ab",
+  "abc",
+  "aab",
+  "abab",
+  "ABab",
+  "alpha-12",
+  "beta",
+  "x = 1042;",
+  "https://a.b/c",
+  "http://q",
+  "foo.test.ts",
+  "foo.tsx",
+  "  indent  ",
+  "2026-11-10",
+  "2026-11-1",
+  "-1.5e+3",
+  "12",
+  "#a0b1c2",
+  "a\nb",
+  "\n",
+  "\r\nab",
+  "é",
+  "ÿ",
+  "Ÿ",
+  "µ",
+  "K",
+  "k",
+  "s",
+  "ſ",
+  "_",
+  "ab ab",
+  "a-b",
+  "a/b/c",
+  "a,b;c",
+  "abĀ",
+  long,
+  long + "ab",
+  "ab" + long,
+  "xyaab12zw".slice(2, 7),
+  "ab" + String(subjects0().length),
+  "true",
+  "truex",
+  "if",
+  "elsif",
+  "else",
+  "end",
+  "q=1&r=2",
+]);
+function subjects0() {
+  return [1, 2, 3];
+}
 function tests(list) {
   const out = [];
   for (let i = 0; i < list.length; i++) {
@@ -53,7 +106,10 @@ function groups(list) {
     const e = /^(a?)(a?)(b?)/.exec(s);
     if (e) t += "three " + e[1] + "," + e[2] + "," + e[3];
     const f = /(a+)(a+)?(b)?/.exec(s);
-    if (f !== null) { const [whole, one, two, three] = f; t += "runs " + whole + one + two + three; }
+    if (f !== null) {
+      const [whole, one, two, three] = f;
+      t += "runs " + whole + one + two + three;
+    }
     const g = /^(.*)\/([^/]*)$/.exec(s);
     if (g) t += "path " + g[1] + ":" + g[2];
     const h = /^(?<key>[^=]+)=(?<value>[^&]*)/.exec(s);

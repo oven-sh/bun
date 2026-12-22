@@ -1,6 +1,8 @@
 // STATISTIC: ArraysGuardedInIterations >= 2
 // Loops over points [x, y] that read and store under constant indexes in several blocks. Some points are not as the others are.
-const points = [], folded = [], turned = [];
+const points = [],
+  folded = [],
+  turned = [];
 for (let i = 0; i < 24; i++) {
   points.push([i * 2.5 - 20.25, i * -1.25 + 8.125]);
   folded.push([i * 0.5 - 4.25, 3.125 - i * 0.25]);
@@ -31,7 +33,9 @@ function fold(k) {
 function turn(c, s) {
   let most = -1e9;
   for (let i = 0; i < 24; i++) {
-    const p = turned[i], x = p[0], y = p[1];
+    const p = turned[i],
+      x = p[0],
+      y = p[1];
     if (x > y) p[0] = x * c - y * s;
     p[1] = x * s + y * c;
     if (p[0] > most) most = p[0];
@@ -40,8 +44,32 @@ function turn(c, s) {
 }
 const show = v => (Object.is(v, -0) ? "-0" : "" + v);
 function say(name) {
-  let t = name + " " + show(clamp(1)) + " " + show(fold(2)) + " " + show(fold(-1.5)) + " " + show(turn(0.75, 0.5)) + " " + show(turn(1, 0));
-  for (let i = 0; i < 24; i++) t += " " + show(points[i][0]) + "," + show(points[i][1]) + "," + show(folded[i][0]) + "," + show(folded[i][1]) + "," + show(turned[i][0]) + "," + show(turned[i][1]);
+  let t =
+    name +
+    " " +
+    show(clamp(1)) +
+    " " +
+    show(fold(2)) +
+    " " +
+    show(fold(-1.5)) +
+    " " +
+    show(turn(0.75, 0.5)) +
+    " " +
+    show(turn(1, 0));
+  for (let i = 0; i < 24; i++)
+    t +=
+      " " +
+      show(points[i][0]) +
+      "," +
+      show(points[i][1]) +
+      "," +
+      show(folded[i][0]) +
+      "," +
+      show(folded[i][1]) +
+      "," +
+      show(turned[i][0]) +
+      "," +
+      show(turned[i][1]);
   console.log(t);
 }
 say("doubles");

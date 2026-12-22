@@ -126,7 +126,16 @@ attempt("changed by a helper", () => changedByAHelper("hello"));
 attempt("the parameter changes arguments", () => parameterChangesArguments("hello"));
 attempt("not aliased when the argument is missing", () => notAliasedWhenMissing());
 attempt("not aliased with a default", () => notAliasedWithADefault("hello"));
-for (const text of ["'hello'", "new String('hello')", "['h']", "{ length: 'own', charAt: 5 }", "5", "null", "undefined", "Symbol('s')"]) {
+for (const text of [
+  "'hello'",
+  "new String('hello')",
+  "['h']",
+  "{ length: 'own', charAt: 5 }",
+  "5",
+  "null",
+  "undefined",
+  "Symbol('s')",
+]) {
   attempt("with (" + text + ")", () => withAText(make(text)));
   attempt("a store inside with (" + text + ")", () => withATextAndALocal(make(text)));
   attempt("an undeclared variable holds " + text, () => undeclared(make(text)));

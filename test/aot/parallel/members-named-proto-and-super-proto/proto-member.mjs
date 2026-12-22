@@ -1,9 +1,21 @@
 class Tagged {
-  __proto__() { return 1; }
-  hello() { return 2; }
+  __proto__() {
+    return 1;
+  }
+  hello() {
+    return 2;
+  }
 }
-class Base { static make() { return 3; } }
-class Below extends Base { static __proto__() { return 4; } }
+class Base {
+  static make() {
+    return 3;
+  }
+}
+class Below extends Base {
+  static __proto__() {
+    return 4;
+  }
+}
 function helloOf(o) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

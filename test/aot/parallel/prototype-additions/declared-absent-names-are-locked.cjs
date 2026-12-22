@@ -33,26 +33,38 @@ const roads = [
   p => `${p}.__defineGetter__("m~inus", function () { return ${evil}; })`,
   p => `Object.setPrototypeOf(${p}, { t~imes: ${evil} })`,
   p => `${p}.__proto__ = { d~ot: ${evil} }`,
-  p => `Reflect.defineProperty(${p}, "c~ross", { value: ${evil} }) || (() => { throw new TypeError("Reflect.defineProperty gave false") })()`,
+  p =>
+    `Reflect.defineProperty(${p}, "c~ross", { value: ${evil} }) || (() => { throw new TypeError("Reflect.defineProperty gave false") })()`,
   p => `Object.defineProperties(${p}, { p~lus: { get() { return ${evil}; } } })`,
   p => `for (const k of ["m~i" + "nus"]) ${p}[k] = ${evil}`,
   p => `"use strict"; new Proxy(${p}, {}).t~imes = ${evil}`,
   p => `Object.create(${p}).constructor.prototype.d~ot = ${evil}`,
   p => `({ a: ${p}.c~ross } = { a: ${evil} })`,
   p => `[${p}.p~lus] = [${evil}]`,
-  p => `Reflect.setPrototypeOf(${p}, { m~inus: ${evil} }) || (() => { throw new TypeError("Reflect.setPrototypeOf gave false") })()`,
+  p =>
+    `Reflect.setPrototypeOf(${p}, { m~inus: ${evil} }) || (() => { throw new TypeError("Reflect.setPrototypeOf gave false") })()`,
   p => `${p}.t~imes ??= ${evil}`,
 ];
 const values = { Array: [1], Number: 5, Boolean: true, String: "s", BigInt: 7n, Symbol: Symbol.iterator };
 const boxes = [];
 for (let i = 0; i < 60; i++) boxes.push(new Box(i % 10 === 9 ? values[holders[(i / 10) | 0]] : new Vector(i)));
 function run() {
-  let sum = 0, thrown = 0;
+  let sum = 0,
+    thrown = 0;
   for (const box of boxes)
     for (let k = 0; k < 5; k++) {
       const other = new Vector(1);
       try {
-        sum += k === 0 ? box.value.plus(other) : k === 1 ? box.value.minus(other) : k === 2 ? box.value.times(other) : k === 3 ? box.value.dot(other) : box.value.cross(other);
+        sum +=
+          k === 0
+            ? box.value.plus(other)
+            : k === 1
+              ? box.value.minus(other)
+              : k === 2
+                ? box.value.times(other)
+                : k === 3
+                  ? box.value.dot(other)
+                  : box.value.cross(other);
       } catch {
         thrown++;
       }
@@ -61,11 +73,16 @@ function run() {
   return sum + " " + thrown;
 }
 log(run());
-let done = 0, refused = 0;
+let done = 0,
+  refused = 0;
 for (const holder of holders)
   for (let i = 0; i < roads.length; i++) {
     try {
-      new Function(roads[i]([holder, "prototype"].join(".")).split("~").join(process.argv.length > 99 ? "x" : ""))();
+      new Function(
+        roads[i]([holder, "prototype"].join("."))
+          .split("~")
+          .join(process.argv.length > 99 ? "x" : ""),
+      )();
       done++;
       log("done", holder, i);
     } catch (e) {

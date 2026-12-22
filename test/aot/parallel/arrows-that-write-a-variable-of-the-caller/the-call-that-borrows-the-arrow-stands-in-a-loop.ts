@@ -45,6 +45,7 @@ function throws(list: unknown[], rounds: number): string {
 }
 const sparse = [1, 2, 3];
 sparse[6] = 7;
-for (const list of [[1, 2, 3, 4], [0.5, 1.5, 2.5], sparse, [], [2 ** 31, 2 ** 53, -0]]) console.log(sums(list, 3), sums(list, 0));
+for (const list of [[1, 2, 3, 4], [0.5, 1.5, 2.5], sparse, [], [2 ** 31, 2 ** 53, -0]])
+  console.log(sums(list, 3), sums(list, 0));
 console.log(grows([1, 2], 3), grows([0.5], 4), grows([], 2));
 console.log(throws([1, "a", null, 2], 3), throws([], 2), throws([{}, , null], 2));

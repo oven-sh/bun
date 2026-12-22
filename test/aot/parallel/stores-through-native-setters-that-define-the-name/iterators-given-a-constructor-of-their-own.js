@@ -12,11 +12,22 @@ console.log(text);
 
 const ofList = [1.5, "two"].values();
 ofList.constructor = 1.5;
-console.log(typeof ofList.constructor, ofList.constructor, Object.keys(ofList).join(), Object.hasOwn(ofList, "constructor"), ofList.next().value);
+console.log(
+  typeof ofList.constructor,
+  ofList.constructor,
+  Object.keys(ofList).join(),
+  Object.hasOwn(ofList, "constructor"),
+  ofList.next().value,
+);
 
 const ofMap = new Map([[1, 2]]).keys();
 ofMap.constructor = 2.5;
-console.log(ofMap.constructor, Object.getOwnPropertyNames(ofMap).join(), JSON.stringify({ ...ofMap }), [...ofMap].join());
+console.log(
+  ofMap.constructor,
+  Object.getOwnPropertyNames(ofMap).join(),
+  JSON.stringify({ ...ofMap }),
+  [...ofMap].join(),
+);
 
 class Steps extends Iterator {
   next() {
@@ -26,7 +37,12 @@ class Steps extends Iterator {
 const steps = new Steps();
 steps[Symbol.toStringTag] = "mine";
 steps.constructor = 7;
-console.log(Object.prototype.toString.call(steps), steps.constructor, Reflect.ownKeys(steps).length, Object.keys(steps).join());
+console.log(
+  Object.prototype.toString.call(steps),
+  steps.constructor,
+  Reflect.ownKeys(steps).length,
+  Object.keys(steps).join(),
+);
 
 const helper = [1, 2].values().map(x => x);
 helper.constructor = 8;

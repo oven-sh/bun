@@ -2,10 +2,29 @@
 // It calls nothing that it counts: what it needs of Reflect is taken in front, and lists grow by a store at their length.
 const { apply, construct, ownKeys, getOwnPropertyDescriptor, defineProperty } = Reflect;
 const holders = {
-  Object, "Object.prototype": Object.prototype, Array, "Array.prototype": Array.prototype, "Function.prototype": Function.prototype, Reflect,
-  String, "String.prototype": String.prototype, "RegExp.prototype": RegExp.prototype, "Map.prototype": Map.prototype, "Set.prototype": Set.prototype,
-  "WeakMap.prototype": WeakMap.prototype, Promise, "Promise.prototype": Promise.prototype, JSON, Number, "Number.prototype": Number.prototype, Math, Symbol,
-  Buffer, "Buffer.prototype": Buffer.prototype, "Uint8Array.prototype": Uint8Array.prototype, "TypedArray.prototype": Object.getPrototypeOf(Uint8Array.prototype),
+  Object,
+  "Object.prototype": Object.prototype,
+  Array,
+  "Array.prototype": Array.prototype,
+  "Function.prototype": Function.prototype,
+  Reflect,
+  String,
+  "String.prototype": String.prototype,
+  "RegExp.prototype": RegExp.prototype,
+  "Map.prototype": Map.prototype,
+  "Set.prototype": Set.prototype,
+  "WeakMap.prototype": WeakMap.prototype,
+  Promise,
+  "Promise.prototype": Promise.prototype,
+  JSON,
+  Number,
+  "Number.prototype": Number.prototype,
+  Math,
+  Symbol,
+  Buffer,
+  "Buffer.prototype": Buffer.prototype,
+  "Uint8Array.prototype": Uint8Array.prototype,
+  "TypedArray.prototype": Object.getPrototypeOf(Uint8Array.prototype),
 };
 
 export const counts = { __proto__: null };
@@ -18,8 +37,13 @@ function countedRead(option) {
   return {
     __proto__: null,
     configurable: true,
-    get() { if (counting) counts[name] = (counts[name] | 0) + 1; return undefined; },
-    set(value) { defineProperty(this, option, { __proto__: null, value, writable: true, enumerable: true, configurable: true }); },
+    get() {
+      if (counting) counts[name] = (counts[name] | 0) + 1;
+      return undefined;
+    },
+    set(value) {
+      defineProperty(this, option, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+    },
   };
 }
 export function lay() {
@@ -78,12 +102,21 @@ export function lay() {
   Object.defineProperty(Object.prototype, "timeout", countedRead("timeout"));
   Object.defineProperty(Object.prototype, "keepAlive", countedRead("keepAlive"));
 }
-export function restore() { counting = false; for (let i = restores.length - 1; i >= 0; i--) restores[i](); restores.length = 0; }
+export function restore() {
+  counting = false;
+  for (let i = restores.length - 1; i >= 0; i--) restores[i]();
+  restores.length = 0;
+}
 export async function during(label, deed) {
   const before = { __proto__: null, ...counts };
   counting = true;
-  try { await deed(); } finally { counting = false; }
+  try {
+    await deed();
+  } finally {
+    counting = false;
+  }
   const said = [];
-  for (const name in counts) if (counts[name] !== (before[name] | 0)) said[said.length] = name + " " + (counts[name] - (before[name] | 0));
+  for (const name in counts)
+    if (counts[name] !== (before[name] | 0)) said[said.length] = name + " " + (counts[name] - (before[name] | 0));
   return [label, said];
 }

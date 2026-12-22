@@ -1,5 +1,5 @@
 function adder(step) {
-    return x => x + step;
+  return x => x + step;
 }
 const table = { adder, size: 3 };
 const key = process.argv[3] ?? "size";

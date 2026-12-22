@@ -60,7 +60,26 @@ function aCallInTheTurnWritesBoth(nextBound: number, nextDivisor: number): numbe
   return sum;
 }
 
-const kinds = [40, 1, 2, 0, -0, -1, -3, 0.5, 2.5, 99.5, NaN, Infinity, -Infinity, 2147483647, 2147483648, 4294967303, -2147483648, 1e300];
+const kinds = [
+  40,
+  1,
+  2,
+  0,
+  -0,
+  -1,
+  -3,
+  0.5,
+  2.5,
+  99.5,
+  NaN,
+  Infinity,
+  -Infinity,
+  2147483647,
+  2147483648,
+  4294967303,
+  -2147483648,
+  1e300,
+];
 for (const kind of kinds) {
   const line: (string | number)[] = [Object.is(kind, -0) ? "-0" : String(kind)];
   bound = kind;

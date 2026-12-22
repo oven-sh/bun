@@ -20,14 +20,36 @@ const makers = {
   itself: x => x,
 };
 class Kept extends Array {
-  static get [Symbol.species]() { return function (length) { return Kept.handedOut; }; }
+  static get [Symbol.species]() {
+    return function (length) {
+      return Kept.handedOut;
+    };
+  }
 }
 function show(list) {
   if (!Array.isArray(list)) return String(list);
   let text = "#" + list.length + " ";
-  for (let i = 0; i < list.length; i++) text += (i in list ? (Object.is(list[i], -0) ? "-0" : typeof list[i] === "object" && list[i] ? JSON.stringify(list[i]) : typeof list[i] === "bigint" ? list[i] + "n" : String(list[i])) : "hole") + ",";
+  for (let i = 0; i < list.length; i++)
+    text +=
+      (i in list
+        ? Object.is(list[i], -0)
+          ? "-0"
+          : typeof list[i] === "object" && list[i]
+            ? JSON.stringify(list[i])
+            : typeof list[i] === "bigint"
+              ? list[i] + "n"
+              : String(list[i])
+        : "hole") + ",";
   const last = list.length ? list[list.length - 1] : undefined;
-  text += " found at " + list.indexOf(last) + " " + list.lastIndexOf(last) + " " + list.includes(last) + " joined " + list.map(String).join("|").length;
+  text +=
+    " found at " +
+    list.indexOf(last) +
+    " " +
+    list.lastIndexOf(last) +
+    " " +
+    list.includes(last) +
+    " joined " +
+    list.map(String).join("|").length;
   let sum = 0;
   for (let i = 0; i < list.length; i++) sum += typeof list[i] === "number" ? list[i] : 1000;
   return text + " sum " + sum;
@@ -48,11 +70,26 @@ for (let turn = 0; turn < turns; turn++) {
     }
   });
 }
-for (const handedOut of [[9, 9], [9, 9, 9, 9, 9, 9, 9, 9], [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], ["x", "x", "x", "x", "x", "x"], Object.freeze([1, 2, 3, 4, 5, 6]), Object.seal([1, 2, 3, 4, 5, 6]), Object.preventExtensions([1, 2]), [, , , , , ,], new Array(6)]) {
+for (const handedOut of [
+  [9, 9],
+  [9, 9, 9, 9, 9, 9, 9, 9],
+  [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+  ["x", "x", "x", "x", "x", "x"],
+  Object.freeze([1, 2, 3, 4, 5, 6]),
+  Object.seal([1, 2, 3, 4, 5, 6]),
+  Object.preventExtensions([1, 2]),
+  [, , , , , ,],
+  new Array(6),
+]) {
   for (const name of ["integers", "integersThenText", "integersThenFraction"]) {
     Kept.handedOut = handedOut;
     let line;
-    try { const made = Kept.from([1, 2, 3, 4, 5, 6]).map(makers[name]); line = show(made) + " the same list: " + (made === handedOut); } catch (error) { line = error.constructor.name + ": " + error.message.split(" (In ")[0]; }
+    try {
+      const made = Kept.from([1, 2, 3, 4, 5, 6]).map(makers[name]);
+      line = show(made) + " the same list: " + (made === handedOut);
+    } catch (error) {
+      line = error.constructor.name + ": " + error.message.split(" (In ")[0];
+    }
     out.push("handed out " + name + " " + line + " | " + show(handedOut));
   }
 }

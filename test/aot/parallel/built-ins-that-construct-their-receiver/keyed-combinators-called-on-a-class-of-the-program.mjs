@@ -29,7 +29,11 @@ function Capability(executor) {
   );
 }
 Capability.resolve = value => ({ then: onFulfilled => onFulfilled(value) });
-const describe = result => (Object.getPrototypeOf(result) === null ? "bare" : "object") + Reflect.ownKeys(result).map(key => " " + String(key) + "=" + (typeof result[key] === "object" ? JSON.stringify(result[key]) : result[key])).join("");
+const describe = result =>
+  (Object.getPrototypeOf(result) === null ? "bare" : "object") +
+  Reflect.ownKeys(result)
+    .map(key => " " + String(key) + "=" + (typeof result[key] === "object" ? JSON.stringify(result[key]) : result[key]))
+    .join("");
 
 for (const name of ["allKeyed", "allSettledKeyed"]) {
   let sum = 0;
@@ -41,15 +45,35 @@ for (const name of ["allKeyed", "allSettledKeyed"]) {
   }
   log(name + " sum " + sum + " " + (made > 0));
   log(name + " counting " + describe(await Counting[name]({ x: 1, y: Counting.resolve(2) })));
-  log(name + " call " + (await Promise[name].call(Derived, { z: Promise.reject(new Error("no")) }).then(describe, error => "rejected " + error.message)));
+  log(
+    name +
+      " call " +
+      (await Promise[name]
+        .call(Derived, { z: Promise.reject(new Error("no")) })
+        .then(describe, error => "rejected " + error.message)),
+  );
   Promise[name].call(Capability, { k: 1, [Symbol.for("s")]: 2 });
   await 0;
   await 0;
   for (const receiver of [undefined, null, 1, {}, () => {}, Object]) {
     try {
-      log(name + " on " + typeof receiver + " gives " + Reflect.apply(Promise[name], receiver, [{ a: 1 }]).constructor.name);
+      log(
+        name +
+          " on " +
+          typeof receiver +
+          " gives " +
+          Reflect.apply(Promise[name], receiver, [{ a: 1 }]).constructor.name,
+      );
     } catch (error) {
-      log(name + " on " + (receiver === null ? "null" : typeof receiver) + " throws " + error.constructor.name + ": " + error.message);
+      log(
+        name +
+          " on " +
+          (receiver === null ? "null" : typeof receiver) +
+          " throws " +
+          error.constructor.name +
+          ": " +
+          error.message,
+      );
     }
   }
   log(name + " bound " + describe(await Promise[name].bind(Promise)({ q: Promise.resolve("v") })));

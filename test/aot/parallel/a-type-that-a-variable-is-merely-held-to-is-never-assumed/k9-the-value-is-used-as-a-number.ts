@@ -8,7 +8,8 @@ function make() {
       latest = rows;
       for (let r = 0; r < rows; r++) {
         ticks++;
-        if (latest === mark) same = r; else same = (same + (latest as number) * 0) | 0;
+        if (latest === mark) same = r;
+        else same = (same + (latest as number) * 0) | 0;
         latest = r < 3 ? r : mark;
       }
       return same;

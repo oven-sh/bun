@@ -42,7 +42,11 @@ for (const array of arrays) {
   for (const step of steps) {
     let line = "";
     for (const i of [0, 1, 2, 3, -1]) {
-      for (const run of [() => make(array(), step).add(i), () => make(array(), step).at(i), () => new Box(array(), step).up(i)]) {
+      for (const run of [
+        () => make(array(), step).add(i),
+        () => make(array(), step).at(i),
+        () => new Box(array(), step).up(i),
+      ]) {
         try {
           line += show(run()) + " ";
         } catch (error) {

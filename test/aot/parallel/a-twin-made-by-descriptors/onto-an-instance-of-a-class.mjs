@@ -1,7 +1,9 @@
 // The same onto an object that a class of the program has made.
 import http from "node:http";
 
-class Kind { first = 1; }
+class Kind {
+  first = 1;
+}
 const server = http.createServer((req, res) => {
   res.setHeader("X-One", "1");
   const twin = Object.defineProperties(new Kind(), Object.getOwnPropertyDescriptors(res));

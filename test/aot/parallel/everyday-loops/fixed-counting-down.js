@@ -5,7 +5,7 @@ function countdown(step) {
     for (let k = i; k >= 0; k -= 2) out.push(k * step);
     out.push(i);
   }
-  for (let i = out.length; i--; ) if (i % 4 === 3) out.push(out[i]);
+  for (let i = out.length; i--;) if (i % 4 === 3) out.push(out[i]);
   return out.join();
 }
 console.log(countdown(1));

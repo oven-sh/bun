@@ -27,8 +27,19 @@ function mark(value: unknown): string {
 }
 function show(name: string, list: unknown[]): void {
   console.log(name, Array.from(list, mark).join(","));
-  console.log(" ", list.includes(0.5), list.includes(NaN), list.indexOf(0), list.lastIndexOf(2.5), list.concat([1, "x"]).length);
-  console.log(" ", Array.from(list.slice().reverse(), mark).join(","), Array.from(list.slice(2, 9).sort(), mark).join(","));
+  console.log(
+    " ",
+    list.includes(0.5),
+    list.includes(NaN),
+    list.indexOf(0),
+    list.lastIndexOf(2.5),
+    list.concat([1, "x"]).length,
+  );
+  console.log(
+    " ",
+    Array.from(list.slice().reverse(), mark).join(","),
+    Array.from(list.slice(2, 9).sort(), mark).join(","),
+  );
   list.push("behind");
   console.log(" ", list.length, mark(list[list.length - 2]), mark(list[list.length - 1]));
 }
@@ -37,11 +48,30 @@ const made: Record<string, () => unknown[]> = {
   fractions: () => Array.from({ length: 11 }, (_, i) => i + 0.25),
   texts: () => Array.from({ length: 11 }, (_, i) => "t" + i),
   mixed: () => [1, "two", 3.5, null, undefined, {}, 7, 8.5, "nine", 10, 11],
-  holesInInt32s: () => { const l: unknown[] = Array.from({ length: 11 }, (_, i) => i); delete l[1]; delete l[9]; return l; },
-  holesInFractions: () => { const l: unknown[] = Array.from({ length: 11 }, (_, i) => i + 0.5); delete l[0]; delete l[10]; return l; },
-  holesInTexts: () => { const l: unknown[] = Array.from({ length: 11 }, (_, i) => "t" + i); delete l[5]; return l; },
+  holesInInt32s: () => {
+    const l: unknown[] = Array.from({ length: 11 }, (_, i) => i);
+    delete l[1];
+    delete l[9];
+    return l;
+  },
+  holesInFractions: () => {
+    const l: unknown[] = Array.from({ length: 11 }, (_, i) => i + 0.5);
+    delete l[0];
+    delete l[10];
+    return l;
+  },
+  holesInTexts: () => {
+    const l: unknown[] = Array.from({ length: 11 }, (_, i) => "t" + i);
+    delete l[5];
+    return l;
+  },
   byLength: () => new Array(11),
-  sparse: () => { const l: unknown[] = []; l[2000] = 1; l.length = 11; return l; },
+  sparse: () => {
+    const l: unknown[] = [];
+    l[2000] = 1;
+    l.length = 11;
+    return l;
+  },
   writtenInt32s: literalOfInt32s,
   writtenFractions: literalOfFractions,
   writtenTexts: literalOfTexts,
@@ -70,6 +100,10 @@ console.log(literalOfInt32s().join(), literalOfFractions().join(), literalOfText
 for (const make of [literalOfInt32s, literalOfFractions, made.texts!]) {
   const frozen = Object.freeze(make());
   let said = "stored";
-  try { half(frozen as unknown[]); } catch (error) { said = (error as Error).constructor.name; }
+  try {
+    half(frozen as unknown[]);
+  } catch (error) {
+    said = (error as Error).constructor.name;
+  }
   console.log(said, frozen.join());
 }

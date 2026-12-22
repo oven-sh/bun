@@ -1,5 +1,7 @@
 "use strict";
-function show(x) { console.log(x); }
+function show(x) {
+  console.log(x);
+}
 show("first");
 const kept = JSON.parse("[]");
 kept.push(new Response("a"));

@@ -1,5 +1,10 @@
-function* inner(): Generator<number> { yield 1; yield 2; }
-function* pick(): Generator<number> { for (const value of inner()) yield value * 2; }
+function* inner(): Generator<number> {
+  yield 1;
+  yield 2;
+}
+function* pick(): Generator<number> {
+  for (const value of inner()) yield value * 2;
+}
 function drive(times: number): number {
   let sum = 0;
   let text = "";

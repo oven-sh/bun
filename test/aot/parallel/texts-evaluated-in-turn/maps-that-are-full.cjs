@@ -1,6 +1,10 @@
 // Maps and Sets that are exactly full: keys that they have are stored again, keys that they lack make them larger, values of another kind widen them, and walks go on beside it.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-const program = { collect: () => globalThis.Bun?.gc?.(true), put: (m, k, v) => m.set(k, v), objects: Array.from({ length: 300 }, (_, i) => ({ i })) };
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  put: (m, k, v) => m.set(k, v),
+  objects: Array.from({ length: 300 }, (_, i) => ({ i })),
+};
 const text = `
 const lines = [], objects = program.objects;
 const kinds = { integers: i => i, negative: i => -i - 1, doubles: i => i + 0.25, objects: i => objects[i], strings: i => "key" + i, ropes: i => "rope " + i + "/" + i, mixed: i => i % 3 ? i % 3 === 1 ? "m" + i : objects[i] : i, special: i => [undefined, null, true, false, NaN, -0][i] ?? i };

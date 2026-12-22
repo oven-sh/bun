@@ -1,6 +1,10 @@
 import { test, vi } from "bun:test";
 let calls = 0;
-const asked = () => import("./wick.mjs").then(names => names.width, error => "threw " + error.message);
+const asked = () =>
+  import("./wick.mjs").then(
+    names => names.width,
+    error => "threw " + error.message,
+  );
 test("an import that calls the factory waits for it", async () => {
   vi.doMock("./wick.mjs", async original => {
     await 0;

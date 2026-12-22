@@ -2,7 +2,11 @@
 // It sends bytes: native code has the library restore them on this side.
 // Were the child this program again, it would have been handed words: it ends at once and starts nothing.
 if (process.argv.length > 2) process.exit(0);
-const command = [process.execPath, "-e", ["process", "send"].join(".") + '?.({ bytes: Buffer.from("from the child") })'];
+const command = [
+  process.execPath,
+  "-e",
+  ["process", "send"].join(".") + '?.({ bytes: Buffer.from("from the child") })',
+];
 const env = { BUN_BE_BUN: "1" };
 const options = new Proxy(
   { stdout: "ignore", env },

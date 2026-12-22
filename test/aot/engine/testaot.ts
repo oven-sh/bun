@@ -178,7 +178,10 @@ export async function expectEveryTestPasses(args: string[], cwd?: string, env?: 
   const notRun = [...lines, ...stderr.split(/\r?\n/)]
     .filter(line => line.startsWith("NOT RUN, not as users build here: "))
     .filter(line => !/^NOT RUN, not as users build here: this testaot has (assertions|the sanitizer): /.test(line))
-    .filter(line => !(asksForCheck && line.startsWith("NOT RUN, not as users build here: the command line asks for a check: ")));
+    .filter(
+      line =>
+        !(asksForCheck && line.startsWith("NOT RUN, not as users build here: the command line asks for a check: ")),
+    );
   expect(notRun).toEqual([]);
   const [, passed, todo] = /^(\d+) passed, \d+ failed, (\d+) todo$/.exec(lines.at(-1)!)!;
   return Number(passed) + Number(todo);

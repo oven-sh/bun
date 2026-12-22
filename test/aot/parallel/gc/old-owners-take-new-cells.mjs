@@ -17,7 +17,13 @@ function fresh(i) {
 }
 
 function holds(value, i) {
-  return value.i === i && value.text === "v" + i && value.next.i === i + 1 && value.next.list[0] === i && value.next.list[1].i === i + 2;
+  return (
+    value.i === i &&
+    value.text === "v" + i &&
+    value.next.i === i + 1 &&
+    value.next.list[0] === i &&
+    value.next.list[1].i === i + 2
+  );
 }
 
 function capture(i) {

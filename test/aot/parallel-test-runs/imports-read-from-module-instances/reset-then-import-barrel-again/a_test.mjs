@@ -6,6 +6,9 @@ test("reads", async () => {
   vi.resetModules();
   const fresh = await import("./barrel.mjs");
   let sum = 0;
-  for (let i = 0; i < 300; i++) { fresh.add(2); sum += fresh.total + whole.total + total; }
+  for (let i = 0; i < 300; i++) {
+    fresh.add(2);
+    sum += fresh.total + whole.total + total;
+  }
   console.log("SAID", sum, fresh === whole, fresh.total, whole.total, total, globalThis.ran);
 });

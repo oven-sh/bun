@@ -3,4 +3,9 @@
 
 import { read, readBeside } from "./m.mjs";
 Object.freeze(Object.prototype);
-try { const o = read(); console.log(String(o), o + 1, o.constructor, Object.keys(o).join(), readBeside().title.text); } catch (e) { console.log(e.name + ": " + e.message); }
+try {
+  const o = read();
+  console.log(String(o), o + 1, o.constructor, Object.keys(o).join(), readBeside().title.text);
+} catch (e) {
+  console.log(e.name + ": " + e.message);
+}

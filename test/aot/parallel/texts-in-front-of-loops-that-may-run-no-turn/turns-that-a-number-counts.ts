@@ -8,5 +8,13 @@ function scan(text: string, turns: number): number {
   for (let turn = 0; turn < turns; turn++) sum += text.charCodeAt(turn);
   return sum;
 }
-const idle = joined(JSON.parse('"ab"'), 10), read = joined(JSON.parse('"cd"'), 10);
-console.log(scan(idle, Number("0")), scan(idle, Number("-3")), scan(idle, Number("x")), scan(read, Number("1")), scan(read, Number("2.5")), scan(read, Number("2048")));
+const idle = joined(JSON.parse('"ab"'), 10),
+  read = joined(JSON.parse('"cd"'), 10);
+console.log(
+  scan(idle, Number("0")),
+  scan(idle, Number("-3")),
+  scan(idle, Number("x")),
+  scan(read, Number("1")),
+  scan(read, Number("2.5")),
+  scan(read, Number("2048")),
+);

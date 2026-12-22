@@ -2,9 +2,28 @@ const encoder = new TextEncoder();
 function bytesOf(text: string) {
   return Array.from(encoder.encode(text)).join(" ");
 }
-const texts = ["", "a", "plain text", "café", "ÿĀ", "€", "😀", "\ud83d", "\ude00x", "a\ud83d", "x".repeat(40) + "é", "\u0000"];
+const texts = [
+  "",
+  "a",
+  "plain text",
+  "café",
+  "ÿĀ",
+  "€",
+  "😀",
+  "\ud83d",
+  "\ude00x",
+  "a\ud83d",
+  "x".repeat(40) + "é",
+  "\u0000",
+];
 for (const text of texts) console.log(text.length, bytesOf(text));
-console.log(bytesOf("left" + String(12) + "right"), encoder.encode().length, encoder.encode(undefined).length, bytesOf(5 as never), bytesOf(null as never));
+console.log(
+  bytesOf("left" + String(12) + "right"),
+  encoder.encode().length,
+  encoder.encode(undefined).length,
+  bytesOf(5 as never),
+  bytesOf(null as never),
+);
 function into(text: string, room: number) {
   const target = new Uint8Array(room);
   const { read, written } = encoder.encodeInto(text, target);

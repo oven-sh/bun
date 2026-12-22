@@ -20,7 +20,13 @@ interface Case {
   milliseconds: number;
 }
 
-const newGroup = (name: string, parent: Group | undefined, isSkipped: boolean): Group => ({ name, parent, entries: [], hooks: { beforeAll: [], afterAll: [], beforeEach: [], afterEach: [] }, isSkipped });
+const newGroup = (name: string, parent: Group | undefined, isSkipped: boolean): Group => ({
+  name,
+  parent,
+  entries: [],
+  hooks: { beforeAll: [], afterAll: [], beforeEach: [], afterEach: [] },
+  isSkipped,
+});
 
 const root = newGroup("", undefined, false);
 let current = root;
@@ -31,14 +37,20 @@ let failures = 0;
 function called(body: Body, milliseconds: number): Promise<unknown> {
   const finished = new Promise((resolve, reject) => {
     if (body.length > 0) body(error => (error ? reject(error) : resolve(undefined)));
-    else Promise.resolve().then(() => body()).then(resolve, reject);
+    else
+      Promise.resolve()
+        .then(() => body())
+        .then(resolve, reject);
   });
   let timer: ReturnType<typeof setTimeout>;
-  const late = new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`timed out after ${milliseconds}ms`)), milliseconds)));
+  const late = new Promise(
+    (_, reject) => (timer = setTimeout(() => reject(new Error(`timed out after ${milliseconds}ms`)), milliseconds)),
+  );
   return Promise.race([finished, late]).finally(() => clearTimeout(timer));
 }
 
-const told = (error: unknown) => (error instanceof Error ? `${error.name}: ${error.message.split("\n")[0]}` : String(error));
+const told = (error: unknown) =>
+  error instanceof Error ? `${error.name}: ${error.message.split("\n")[0]}` : String(error);
 
 async function runHooks(group: Group, hook: Hook, path: string) {
   for (const body of group.hooks[hook]) {
@@ -102,9 +114,18 @@ const formatted = (name: string, row: unknown[]) => {
 
 function makeTest(how: Case["how"]) {
   const define = (name: unknown, body?: Body | number | object, options?: Body | number | { timeout?: number }) => {
-    if (typeof body !== "function" && typeof options === "function") [body, options] = [options, body as number | { timeout?: number }];
-    const milliseconds = typeof options === "number" ? options : ((options as { timeout?: number } | undefined)?.timeout ?? defaultMilliseconds);
-    current.entries.push({ name: typeof name === "function" ? name.name : String(name), body: typeof body === "function" ? (body as Body) : undefined, how, milliseconds });
+    if (typeof body !== "function" && typeof options === "function")
+      [body, options] = [options, body as number | { timeout?: number }];
+    const milliseconds =
+      typeof options === "number"
+        ? options
+        : ((options as { timeout?: number } | undefined)?.timeout ?? defaultMilliseconds);
+    current.entries.push({
+      name: typeof name === "function" ? name.name : String(name),
+      body: typeof body === "function" ? (body as Body) : undefined,
+      how,
+      milliseconds,
+    });
     schedule();
   };
   return define;
@@ -142,7 +163,11 @@ function withModifiers<Define extends (...given: any[]) => void>(make: (how: Cas
 
 function makeDescribe(how: Case["how"]) {
   return (name: unknown, body: () => void) => {
-    const group = newGroup(typeof name === "function" ? name.name : String(name), current, how !== "run" && how !== "failing");
+    const group = newGroup(
+      typeof name === "function" ? name.name : String(name),
+      current,
+      how !== "run" && how !== "failing",
+    );
     current.entries.push(group);
     const outer = current;
     current = group;

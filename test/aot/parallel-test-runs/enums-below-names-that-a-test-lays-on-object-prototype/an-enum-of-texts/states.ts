@@ -1,1 +1,4 @@
-export enum State { Ready = "ready", Done = "done" }
+export enum State {
+  Ready = "ready",
+  Done = "done",
+}

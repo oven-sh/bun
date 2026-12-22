@@ -3,7 +3,12 @@ function track(read) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;
   log.push(typeof read);
-  return { n: 6 + work, [Symbol.dispose]() { log.push("closed " + read()); } };
+  return {
+    n: 6 + work,
+    [Symbol.dispose]() {
+      log.push("closed " + read());
+    },
+  };
 }
 function run() {
   let turns = 0;

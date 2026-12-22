@@ -1,14 +1,24 @@
 // in sight of array variable beside a host record strict and a loop.
-function* numbers(n) { yield n; }
-function stepOf(it) { return it.next(); }
+function* numbers(n) {
+  yield n;
+}
+function stepOf(it) {
+  return it.next();
+}
 let kept = Promise.withResolvers();
 function run(n) {
   const k = [n, 2].values().next();
   kept = k;
   const target = kept;
-  if (target) { target.value = 9; }
+  if (target) {
+    target.value = 9;
+  }
   const other = kept;
   return other === k;
 }
-try { console.log(String(run(1)), String(run(2))); } catch (error) { console.log(error.constructor.name); }
+try {
+  console.log(String(run(1)), String(run(2)));
+} catch (error) {
+  console.log(error.constructor.name);
+}
 for (const x of [1]) console.log(x);

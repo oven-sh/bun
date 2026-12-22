@@ -3,9 +3,14 @@ const shown: string[] = [];
 function show(value: unknown): void {
   shown.push(Object.is(value, -0) ? "-0" : String(value));
 }
-class Tally { turns = 0; last = 0.5; }
+class Tally {
+  turns = 0;
+  last = 0.5;
+}
 function run(from: number, step: number, limit: number): string {
-  const tally = new Tally(), places: number[] = [], marks = new Float64Array(8);
+  const tally = new Tally(),
+    places: number[] = [],
+    marks = new Float64Array(8);
   for (let at = from; at < limit; at += step | 0) {
     if (tally.turns >= 8) break;
     places.push(at);

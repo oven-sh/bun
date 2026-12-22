@@ -5,7 +5,9 @@ function lent(work) {
   for (let i = 1; i < arguments.length; i++) rest.push(arguments[i]);
   return tie.apply(work, rest);
 }
-function freight(crates, sacks, weight) { return crates.length * 2 + sacks.length + weight + (this ? this.tare : 0); }
+function freight(crates, sacks, weight) {
+  return crates.length * 2 + sacks.length + weight + (this ? this.tare : 0);
+}
 const loads = JSON.parse("[4,12,3,8,15,1,9,6]");
 function run(turns) {
   const carried = lent(freight, { tare: 5 }, "oak");
@@ -15,4 +17,10 @@ function run(turns) {
   }
   return sum;
 }
-console.log(run(1000), run(0), lent(freight, { tare: 1 }, "a", "bc")(7), lent(freight).name, lent(freight, null, "x").length);
+console.log(
+  run(1000),
+  run(0),
+  lent(freight, { tare: 1 }, "a", "bc")(7),
+  lent(freight).name,
+  lent(freight, null, "x").length,
+);

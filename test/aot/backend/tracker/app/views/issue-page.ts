@@ -5,7 +5,13 @@ import { escape, labelChip, priorityNames, userLink } from "./layout";
 
 const deepestIndent = 6;
 
-function commentView(project: Project, issue: Issue, comment: CommentNode, depth: number, session: Session | null): string {
+function commentView(
+  project: Project,
+  issue: Issue,
+  comment: CommentNode,
+  depth: number,
+  session: Session | null,
+): string {
   const replies = comment.replies.map(reply => commentView(project, issue, reply, depth + 1, session)).join("\n");
   return `<article class="comment" id="comment-${comment.id}">
 <header>${userLink(comment.author)}${comment.author.login === issue.author.login ? ` <span class="badge">Author</span>` : ""} <a class="permalink" href="#comment-${

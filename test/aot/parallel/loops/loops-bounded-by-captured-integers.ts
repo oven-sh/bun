@@ -12,8 +12,7 @@ function meadow(columns?: any, rows?: any) {
       cells.length = 0;
       let cell = 0;
       for (let row = 0; row <= down; row++) {
-        for (let column = 0; column <= across; column++)
-          cells[cell++] = (seed + row * 3 + column) % 11;
+        for (let column = 0; column <= across; column++) cells[cell++] = (seed + row * 3 + column) % 11;
       }
       return cell;
     },
@@ -21,7 +20,8 @@ function meadow(columns?: any, rows?: any) {
       const stride = across + 1;
       let sum = 0;
       for (let row = 1; row < down; row++) {
-        let above = (row - 1) * stride, here = row * stride;
+        let above = (row - 1) * stride,
+          here = row * stride;
         for (let column = 1; column < across; column++) {
           ++here;
           ++above;
@@ -33,8 +33,7 @@ function meadow(columns?: any, rows?: any) {
     countBelow(limit: any) {
       let count = 0;
       for (let cell = 0; cell < limit; cell += 2) {
-        if (cells[cell] === undefined || ++count > 500)
-          break;
+        if (cells[cell] === undefined || ++count > 500) break;
       }
       return count;
     },
@@ -51,8 +50,7 @@ function plot() {
     plant(seed: number) {
       let bed = 0;
       for (let row = 0; row <= deep!; row++) {
-        for (let place = 0; place <= wide!; place++)
-          beds[bed++] = (seed * 5 + row + place) % 9;
+        for (let place = 0; place <= wide!; place++) beds[bed++] = (seed * 5 + row + place) % 9;
       }
       beds.length = bed;
       return bed;
@@ -60,7 +58,8 @@ function plot() {
     weigh() {
       let weight = 0;
       for (let row = 1; row <= deep!; row++) {
-        let here = row * (wide! + 1), before = here - wide! - 1;
+        let here = row * (wide! + 1),
+          before = here - wide! - 1;
         for (let place = 1; place <= wide!; place++) {
           ++here;
           weight += beds[here] - beds[++before] * 3;
@@ -74,11 +73,24 @@ const plots = [plot(), plot()];
 (globalThis as any).plots = plots;
 const planted: any[] = [plots[0].plant(1), plots[0].weigh()];
 for (let turn = 0; turn < 120; turn++) {
-  (globalThis as any).plots[turn & 1].plan(turn % 13, turn % 6 - 1);
+  (globalThis as any).plots[turn & 1].plan(turn % 13, (turn % 6) - 1);
   planted.push(plots[turn & 1].plant(turn), plots[turn & 1].weigh(), (globalThis as any).plots[1 - (turn & 1)].weigh());
 }
-console.log(planted.map(answer => Object.is(answer, -0) ? "-0" : String(answer)).join(" "));
-const sizes: any[] = [[8, 5], [1, 1], [0, 0], [undefined, 4], [4, undefined], [6.5, 3], ["7", 3], [null, 2], [3, -1], [NaN, 2], [true, true], [5, { valueOf: () => 3 }]];
+console.log(planted.map(answer => (Object.is(answer, -0) ? "-0" : String(answer))).join(" "));
+const sizes: any[] = [
+  [8, 5],
+  [1, 1],
+  [0, 0],
+  [undefined, 4],
+  [4, undefined],
+  [6.5, 3],
+  ["7", 3],
+  [null, 2],
+  [3, -1],
+  [NaN, 2],
+  [true, true],
+  [5, { valueOf: () => 3 }],
+];
 const asked = meadow(3, 3);
 (globalThis as any).meadows = { asked };
 for (const [columns, rows] of sizes) {
@@ -87,7 +99,18 @@ for (const [columns, rows] of sizes) {
   const answers: any[] = [];
   for (let turn = 0; turn < 30; turn++) {
     answers.length = 0;
-    answers.push(own.fill(turn), own.sumInside(), own.countBelow(columns), asked.fill(turn + 1), asked.sumInside(), (globalThis as any).meadows.asked.countBelow(rows));
+    answers.push(
+      own.fill(turn),
+      own.sumInside(),
+      own.countBelow(columns),
+      asked.fill(turn + 1),
+      asked.sumInside(),
+      (globalThis as any).meadows.asked.countBelow(rows),
+    );
   }
-  console.log(String(columns), typeof rows, answers.map(answer => Object.is(answer, -0) ? "-0" : String(answer)).join(" "));
+  console.log(
+    String(columns),
+    typeof rows,
+    answers.map(answer => (Object.is(answer, -0) ? "-0" : String(answer))).join(" "),
+  );
 }

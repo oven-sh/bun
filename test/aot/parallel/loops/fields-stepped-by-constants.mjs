@@ -239,14 +239,89 @@ async function awaits(turns) {
   return a.n;
 }
 
-for (const from of [5000, 0, -1, 1, 0.5, -0, NaN, Infinity, -Infinity, 2147483647, 2147483648, 4294967295, 9007199254740991, 9007199254740992, 1e300, "50", "x", null, undefined, true, 10n, {}])
-  for (const to of [0, 1.5, 2147483640, 9007199254740980, "s", null, 3n]) console.log("transfers", show(from), show(to), attempt(() => transfers(from, to, 300)));
-console.log(attempt(constants), attempt(toItself), attempt(() => maybeItself(true)), attempt(() => maybeItself(false)));
+for (const from of [
+  5000,
+  0,
+  -1,
+  1,
+  0.5,
+  -0,
+  NaN,
+  Infinity,
+  -Infinity,
+  2147483647,
+  2147483648,
+  4294967295,
+  9007199254740991,
+  9007199254740992,
+  1e300,
+  "50",
+  "x",
+  null,
+  undefined,
+  true,
+  10n,
+  {},
+])
+  for (const to of [0, 1.5, 2147483640, 9007199254740980, "s", null, 3n])
+    console.log(
+      "transfers",
+      show(from),
+      show(to),
+      attempt(() => transfers(from, to, 300)),
+    );
+console.log(
+  attempt(constants),
+  attempt(toItself),
+  attempt(() => maybeItself(true)),
+  attempt(() => maybeItself(false)),
+);
 console.log(attempt(pastExact), attempt(pastExactDown), attempt(pastInt32), attempt(half));
-for (const turns of [0, 1, 100]) console.log(attempt(() => negativeZero(turns)), attempt(() => upAndDown(turns)), attempt(() => within(turns)), attempt(() => readAsText(turns)), attempt(() => divided(turns)), attempt(() => seen(turns)), attempt(() => thrown(turns)));
-for (const at of [-1, 0, 50, 99]) console.log(attempt(() => halfAtOneTurn(at)), attempt(() => textAtOneTurn(at)));
-console.log(attempt(() => belowExact()), attempt(() => belowExactByThree()), attempt(() => belowExactDown()), attempt(() => belowInt32()), attempt(() => belowHalf()), attempt(() => belowByHalf()), attempt(() => belowFromNegativeZero()), attempt(() => belowByLargeSteps()));
-for (const run of [belowExact, belowExactByThree, belowExactDown, belowInt32, belowHalf, belowByHalf, belowFromNegativeZero, belowByLargeSteps]) console.log(run.name, attempt(run));
-for (const at of [-1, 0, 50, 99]) console.log(attempt(() => belowThenText(at)), attempt(() => belowThenHalf(at)), attempt(() => belowWithin(at)));
-console.log(attempt(noCounter), attempt(noCounterDown), attempt(() => [...yields(100)]));
+for (const turns of [0, 1, 100])
+  console.log(
+    attempt(() => negativeZero(turns)),
+    attempt(() => upAndDown(turns)),
+    attempt(() => within(turns)),
+    attempt(() => readAsText(turns)),
+    attempt(() => divided(turns)),
+    attempt(() => seen(turns)),
+    attempt(() => thrown(turns)),
+  );
+for (const at of [-1, 0, 50, 99])
+  console.log(
+    attempt(() => halfAtOneTurn(at)),
+    attempt(() => textAtOneTurn(at)),
+  );
+console.log(
+  attempt(() => belowExact()),
+  attempt(() => belowExactByThree()),
+  attempt(() => belowExactDown()),
+  attempt(() => belowInt32()),
+  attempt(() => belowHalf()),
+  attempt(() => belowByHalf()),
+  attempt(() => belowFromNegativeZero()),
+  attempt(() => belowByLargeSteps()),
+);
+for (const run of [
+  belowExact,
+  belowExactByThree,
+  belowExactDown,
+  belowInt32,
+  belowHalf,
+  belowByHalf,
+  belowFromNegativeZero,
+  belowByLargeSteps,
+])
+  console.log(run.name, attempt(run));
+for (const at of [-1, 0, 50, 99])
+  console.log(
+    attempt(() => belowThenText(at)),
+    attempt(() => belowThenHalf(at)),
+    attempt(() => belowWithin(at)),
+  );
+console.log(
+  attempt(noCounter),
+  attempt(noCounterDown),
+  attempt(() => [...yields(100)]),
+);
 console.log(await awaits(100));

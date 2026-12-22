@@ -1,7 +1,12 @@
 import { test, vi } from "bun:test";
 import pull from "./pull.cjs";
 
-const told = it => (it instanceof Error ? (it.message.startsWith("refused") ? it.message : [it.name, it.code, JSON.stringify(it.message.split(" imported from ")[0])].join(" ")) : "came " + Object.keys(it).join());
+const told = it =>
+  it instanceof Error
+    ? it.message.startsWith("refused")
+      ? it.message
+      : [it.name, it.code, JSON.stringify(it.message.split(" imported from ")[0])].join(" ")
+    : "came " + Object.keys(it).join();
 const asked = call => {
   try {
     return told(call());

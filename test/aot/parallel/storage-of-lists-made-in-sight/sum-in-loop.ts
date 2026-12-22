@@ -17,7 +17,12 @@ function show(label: string, i: number, value: unknown): void {
   lines.push(label + " " + i + " " + (Array.isArray(value) ? describe(value) : text(value)));
 }
 
-function sumInLoop(n: number) { const t = [1, 2, 3, 4]; let sum = 0; for (let k = 0; k < n; k++) sum += t[k & 3]; return sum; }
+function sumInLoop(n: number) {
+  const t = [1, 2, 3, 4];
+  let sum = 0;
+  for (let k = 0; k < n; k++) sum += t[k & 3];
+  return sum;
+}
 
 async function main(): Promise<void> {
   for (let i = 0; i < 6; i++) show("sumInLoop", i, sumInLoop(i * 3));

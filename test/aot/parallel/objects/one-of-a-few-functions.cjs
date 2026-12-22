@@ -24,27 +24,48 @@ function Soup(grams) {
   this.grams = grams;
 }
 below(Soup, {
-  price() { return this.pot.lids + this.grams / 4; },
-  pour(into) { into.pot.lids = this.pot.lids; into.grams = this.grams; },
-  again() { const bowl = new Soup(1); this.pour(bowl); return bowl; },
+  price() {
+    return this.pot.lids + this.grams / 4;
+  },
+  pour(into) {
+    into.pot.lids = this.pot.lids;
+    into.grams = this.grams;
+  },
+  again() {
+    const bowl = new Soup(1);
+    this.pour(bowl);
+    return bowl;
+  },
 });
 function Cake(slices) {
   this.slices = slices;
 }
 below(Cake, {
-  price() { return this.slices * 7 - 1; },
-  again() { const cake = new Cake(2); this.pour(cake); return cake; },
-  pour(into) { into.slices = this.slices; },
+  price() {
+    return this.slices * 7 - 1;
+  },
+  again() {
+    const cake = new Cake(2);
+    this.pour(cake);
+    return cake;
+  },
+  pour(into) {
+    into.slices = this.slices;
+  },
 });
 function Water() {}
 below(Water, {});
 
 function pick(i) {
   switch (i % 4) {
-    case 0: return Soup;
-    case 1: return Cake;
-    case 2: return Water;
-    default: return Dish;
+    case 0:
+      return Soup;
+    case 1:
+      return Cake;
+    case 2:
+      return Water;
+    default:
+      return Dish;
   }
 }
 const seen = [];
@@ -99,7 +120,21 @@ Soup.prototype.pour = function (into) {
   Object.setPrototypeOf(into, Dish.prototype);
 };
 tell(run(9));
-const kinds = [Soup, Cake, Water, Dish, class Late extends Dish {}, function () { return { price: () => 5, again() { return this; } }; }];
+const kinds = [
+  Soup,
+  Cake,
+  Water,
+  Dish,
+  class Late extends Dish {},
+  function () {
+    return {
+      price: () => 5,
+      again() {
+        return this;
+      },
+    };
+  },
+];
 total = 0;
 for (let i = 0; i < 30; i++) {
   const Kind = kinds[i % 6];

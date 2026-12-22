@@ -1,1 +1,3 @@
-module.exports = function () { this.listed.push("extra"); };
+module.exports = function () {
+  this.listed.push("extra");
+};

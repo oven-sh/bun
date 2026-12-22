@@ -11,7 +11,16 @@ function storeBack(list, from) {
   }
   return [sum, key];
 }
-for (const list of [[1, 2, 3, 4, 5, 6, 7], [0.5, 1.5, 2.5, 3.5], [1], [1, , 3, 4], ["a", 1, 2, 3], Object.freeze([1, 2, 3, 4]), new Uint8Array(4), Array.from({ length: 20 }, (_, i) => i % 7)]) {
+for (const list of [
+  [1, 2, 3, 4, 5, 6, 7],
+  [0.5, 1.5, 2.5, 3.5],
+  [1],
+  [1, , 3, 4],
+  ["a", 1, 2, 3],
+  Object.freeze([1, 2, 3, 4]),
+  new Uint8Array(4),
+  Array.from({ length: 20 }, (_, i) => i % 7),
+]) {
   for (const from of [2, 0, -1, 3, list.length]) {
     let result;
     try {
@@ -37,6 +46,11 @@ function stepAcross(list, other, from) {
   }
   return [sum, key, back];
 }
-for (const list of [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [0.5, 1.5, 2.5, 3.5], [1, 2, 3, 4, 5, 6, 7, 8]]) {
-  for (const from of [-2, 0, 1]) console.log(stepAcross(list, list, from).join(), list.length, Object.keys(list).length, list.join());
+for (const list of [
+  [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  [0.5, 1.5, 2.5, 3.5],
+  [1, 2, 3, 4, 5, 6, 7, 8],
+]) {
+  for (const from of [-2, 0, 1])
+    console.log(stepAcross(list, list, from).join(), list.length, Object.keys(list).length, list.join());
 }

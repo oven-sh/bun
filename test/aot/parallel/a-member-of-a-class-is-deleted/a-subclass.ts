@@ -23,4 +23,11 @@ delete spare.count;
 const named = new Named();
 let total = 0;
 for (let i = 0; i < 300; i++) total = (total + named.twice(i & 3)) | 0;
-console.log(run(new Counter()), total, spare.count, Object.keys(spare).join(), spare.twice(2), Object.keys(spare).join());
+console.log(
+  run(new Counter()),
+  total,
+  spare.count,
+  Object.keys(spare).join(),
+  spare.twice(2),
+  Object.keys(spare).join(),
+);

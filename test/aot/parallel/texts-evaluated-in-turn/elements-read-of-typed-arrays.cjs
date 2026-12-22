@@ -1,8 +1,16 @@
 // a[i] in text made at run time where a is a typed array: of every kind, with every bit pattern that says something, inside and past the end, with indexes that are none, over buffers that are resized, shared, detached and collected; of heirs
 // of the kinds, of what inherits from one, of objects that are no typed arrays at the same site.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-class Compiled extends Uint8Array { get sum() { return this[0] + this[1]; } }
-const program = { collect: full => globalThis.Bun?.gc?.(full), compiled: new Compiled([7, 8, 9]), read: (a, i) => a[i] };
+class Compiled extends Uint8Array {
+  get sum() {
+    return this[0] + this[1];
+  }
+}
+const program = {
+  collect: full => globalThis.Bun?.gc?.(full),
+  compiled: new Compiled([7, 8, 9]),
+  read: (a, i) => a[i],
+};
 const text = `
 const lines = [], { collect } = program;
 const show = v => Object.is(v, -0) ? "-0" : typeof v === "bigint" ? v + "n" : typeof v === "object" && v ? "o" : v === undefined ? "u" : typeof v === "function" ? "f" : String(v);

@@ -97,30 +97,92 @@ const looks: readonly string[] = [
 
 // The body of a function of `g` that returns a Made. `rest` fills in what most have in common.
 const makers: readonly (readonly [name: string, body: string])[] = [
-  ["literals-in-another-order", `const o = g % 2 ? { a: g, b: g + 1 } : { b: g + 1, a: g };\n  return { ...rest, o, keys: g % 2 ? "a,b" : "b,a" };`],
-  ["literals-with-other-keys-ahead", `const o = { ["p" + (g % 5)]: 0, a: g, b: g + 1 };\n  return { ...rest, o, keys: "p" + (g % 5) + ",a,b" };`],
-  ["literals-with-more-keys-each-time", `const o: any = {};\n  for (let n = 0; n < g % 9; n++) o["q" + n] = n;\n  o.a = g;\n  o.b = g + 1;\n  return { ...rest, o };`],
-  ["classes-evaluated-again", `const made = class {\n    a = g;\n    b = g + 1;\n    m() {\n      return this.a * 2;\n    }\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "a,b" };`],
-  ["classes-with-other-fields-each-time", `const made = class {\n    declare a: number;\n    declare b: number;\n    constructor() {\n      (this as any)["f" + (g % 7)] = 0;\n      this.a = g;\n      this.b = g + 1;\n    }\n    m() {\n      return this.a * 2;\n    }\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "f" + (g % 7) + ",a,b" };`],
-  ["prototypes-made-again", `const o = Object.create({\n    inherited: g,\n    m() {\n      return (this as any).a * 2;\n    },\n  });\n  o.a = g;\n  o.b = g + 1;\n  return { ...rest, o, hasMethod: true, inherited: g, keys: "a,b" };`],
-  ["prototypes-that-gain-a-key", `const above: any = g % 3 ? {} : { inherited: g };\n  const o = Object.create(above);\n  o.b = g + 1;\n  o.a = g;\n  if (g % 3 === 1) above.inherited = g;\n  return { ...rest, o, inherited: g % 3 === 2 ? undefined : g, keys: "b,a" };`],
-  ["constructor-functions-made-again", `const made: any = function (this: any) {\n    this.a = g;\n    this.b = g + 1;\n  };\n  made.prototype.m = function () {\n    return this.a * 2;\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "a,b" };`],
-  ["subclasses-evaluated-again", `const made = class extends Base {\n    b = g + 1;\n    constructor() {\n      super(g);\n    }\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "a,b" };`],
-  ["mixins", `const made = mixed(g % 2 ? Base : Other, g);\n  return { ...rest, o: new made(g), made, hasMethod: true };`],
-  ["an-accessor-or-a-value", `const o = g % 2 ? { get a() { return g; }, b: g + 1 } : { a: g, b: g + 1 };\n  return { ...rest, o, keys: "a,b" };`],
-  ["very-many-keys", `const o: any = {};\n  for (let n = 0; n < 90; n++) o["k" + n] = n;\n  o.a = g;\n  o.b = g + 1;\n  for (let n = 0; n < 90; n += 1 + (g % 3)) delete o["k" + n];\n  return { ...rest, o };`],
-  ["frozen-objects", `const o = Object.freeze(g % 2 ? { a: g, b: g + 1, c: 0 } : { c: 0, a: g, b: g + 1 });\n  return { ...rest, o, isFrozen: true, keys: g % 2 ? "a,b,c" : "c,a,b" };`],
-  ["objects-without-a-prototype", `const o = Object.assign(Object.create(null), g % 2 ? { a: g, b: g + 1 } : { b: g + 1, a: g });\n  return { ...rest, o, keys: g % 2 ? "a,b" : "b,a" };`],
-  ["arrays-with-properties", `const o = Object.assign([g], { a: g, b: g + 1 });\n  return { ...rest, o, keys: "0,a,b" };`],
-  ["functions-with-properties", `const o = Object.assign(() => g, g % 2 ? { a: g, b: g + 1 } : { b: g + 1, a: g });\n  return { ...rest, o, keys: g % 2 ? "a,b" : "b,a" };`],
-  ["prototypes-exchanged-later", `const o = { a: g, b: g + 1 };\n  Object.setPrototypeOf(o, g % 2 ? { inherited: g } : { m() { return g * 2; } });\n  return { ...rest, o, hasMethod: g % 2 === 0, inherited: g % 2 ? g : undefined, keys: "a,b" };`],
-  ["private-names", `const made = class {\n    #p = g;\n    a = g;\n    b = g + 1;\n    static reads(o: any): number {\n      return #p in o ? o.#p : -1;\n    }\n  };\n  return { ...rest, o: new made(), made, keys: "a,b" };`],
+  [
+    "literals-in-another-order",
+    `const o = g % 2 ? { a: g, b: g + 1 } : { b: g + 1, a: g };\n  return { ...rest, o, keys: g % 2 ? "a,b" : "b,a" };`,
+  ],
+  [
+    "literals-with-other-keys-ahead",
+    `const o = { ["p" + (g % 5)]: 0, a: g, b: g + 1 };\n  return { ...rest, o, keys: "p" + (g % 5) + ",a,b" };`,
+  ],
+  [
+    "literals-with-more-keys-each-time",
+    `const o: any = {};\n  for (let n = 0; n < g % 9; n++) o["q" + n] = n;\n  o.a = g;\n  o.b = g + 1;\n  return { ...rest, o };`,
+  ],
+  [
+    "classes-evaluated-again",
+    `const made = class {\n    a = g;\n    b = g + 1;\n    m() {\n      return this.a * 2;\n    }\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "a,b" };`,
+  ],
+  [
+    "classes-with-other-fields-each-time",
+    `const made = class {\n    declare a: number;\n    declare b: number;\n    constructor() {\n      (this as any)["f" + (g % 7)] = 0;\n      this.a = g;\n      this.b = g + 1;\n    }\n    m() {\n      return this.a * 2;\n    }\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "f" + (g % 7) + ",a,b" };`,
+  ],
+  [
+    "prototypes-made-again",
+    `const o = Object.create({\n    inherited: g,\n    m() {\n      return (this as any).a * 2;\n    },\n  });\n  o.a = g;\n  o.b = g + 1;\n  return { ...rest, o, hasMethod: true, inherited: g, keys: "a,b" };`,
+  ],
+  [
+    "prototypes-that-gain-a-key",
+    `const above: any = g % 3 ? {} : { inherited: g };\n  const o = Object.create(above);\n  o.b = g + 1;\n  o.a = g;\n  if (g % 3 === 1) above.inherited = g;\n  return { ...rest, o, inherited: g % 3 === 2 ? undefined : g, keys: "b,a" };`,
+  ],
+  [
+    "constructor-functions-made-again",
+    `const made: any = function (this: any) {\n    this.a = g;\n    this.b = g + 1;\n  };\n  made.prototype.m = function () {\n    return this.a * 2;\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "a,b" };`,
+  ],
+  [
+    "subclasses-evaluated-again",
+    `const made = class extends Base {\n    b = g + 1;\n    constructor() {\n      super(g);\n    }\n  };\n  return { ...rest, o: new made(), made, hasMethod: true, keys: "a,b" };`,
+  ],
+  [
+    "mixins",
+    `const made = mixed(g % 2 ? Base : Other, g);\n  return { ...rest, o: new made(g), made, hasMethod: true };`,
+  ],
+  [
+    "an-accessor-or-a-value",
+    `const o = g % 2 ? { get a() { return g; }, b: g + 1 } : { a: g, b: g + 1 };\n  return { ...rest, o, keys: "a,b" };`,
+  ],
+  [
+    "very-many-keys",
+    `const o: any = {};\n  for (let n = 0; n < 90; n++) o["k" + n] = n;\n  o.a = g;\n  o.b = g + 1;\n  for (let n = 0; n < 90; n += 1 + (g % 3)) delete o["k" + n];\n  return { ...rest, o };`,
+  ],
+  [
+    "frozen-objects",
+    `const o = Object.freeze(g % 2 ? { a: g, b: g + 1, c: 0 } : { c: 0, a: g, b: g + 1 });\n  return { ...rest, o, isFrozen: true, keys: g % 2 ? "a,b,c" : "c,a,b" };`,
+  ],
+  [
+    "objects-without-a-prototype",
+    `const o = Object.assign(Object.create(null), g % 2 ? { a: g, b: g + 1 } : { b: g + 1, a: g });\n  return { ...rest, o, keys: g % 2 ? "a,b" : "b,a" };`,
+  ],
+  [
+    "arrays-with-properties",
+    `const o = Object.assign([g], { a: g, b: g + 1 });\n  return { ...rest, o, keys: "0,a,b" };`,
+  ],
+  [
+    "functions-with-properties",
+    `const o = Object.assign(() => g, g % 2 ? { a: g, b: g + 1 } : { b: g + 1, a: g });\n  return { ...rest, o, keys: g % 2 ? "a,b" : "b,a" };`,
+  ],
+  [
+    "prototypes-exchanged-later",
+    `const o = { a: g, b: g + 1 };\n  Object.setPrototypeOf(o, g % 2 ? { inherited: g } : { m() { return g * 2; } });\n  return { ...rest, o, hasMethod: g % 2 === 0, inherited: g % 2 ? g : undefined, keys: "a,b" };`,
+  ],
+  [
+    "private-names",
+    `const made = class {\n    #p = g;\n    a = g;\n    b = g + 1;\n    static reads(o: any): number {\n      return #p in o ? o.#p : -1;\n    }\n  };\n  return { ...rest, o: new made(), made, keys: "a,b" };`,
+  ],
 ];
 
 export function generate(random: Random): string {
   const pick = <T>(items: readonly T[]) => random.pick(items);
   const chosen = random.sample(makers, random.between(2, 6));
-  const text: string[] = [prelude.replace("LOOKS", random.shuffled(random.sample(looks, random.between(6, looks.length))).map(each => "  " + each).join("\n"))];
+  const text: string[] = [
+    prelude.replace(
+      "LOOKS",
+      random
+        .shuffled(random.sample(looks, random.between(6, looks.length)))
+        .map(each => "  " + each)
+        .join("\n"),
+    ),
+  ];
   text.push(`class Base {
   a: number;
   constructor(a: number) {
@@ -145,7 +207,11 @@ function mixed(above: typeof Base | typeof Other, g: number): any {
     b = g + 1;
   };
 }`);
-  chosen.forEach(([name, body], at) => text.push(`function make${at}(g: number): Made {\n  const rest = { g, kind: "${name}", hasMethod: false, inherited: undefined, made: undefined, isFrozen: false, keys: undefined };\n  ${body}\n}`));
+  chosen.forEach(([name, body], at) =>
+    text.push(
+      `function make${at}(g: number): Made {\n  const rest = { g, kind: "${name}", hasMethod: false, inherited: undefined, made: undefined, isFrozen: false, keys: undefined };\n  ${body}\n}`,
+    ),
+  );
   const churned = pick([0, 0, 200, 2000]);
   text.push(`function otherShapes(g: number): number {
   let sum = 0;

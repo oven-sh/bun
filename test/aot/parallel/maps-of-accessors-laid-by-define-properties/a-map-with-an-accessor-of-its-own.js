@@ -1,6 +1,20 @@
 const seed = Number(process.argv[2] ?? 3);
 let asked = 0;
-const map = { get first() { asked++; return { get() { return "made" + asked; } }; }, second: { get() { return asked + seed; } } };
+const map = {
+  get first() {
+    asked++;
+    return {
+      get() {
+        return "made" + asked;
+      },
+    };
+  },
+  second: {
+    get() {
+      return asked + seed;
+    },
+  },
+};
 function T() {}
 Object.defineProperties(T.prototype, map);
 Object.defineProperties(T.prototype, { third: map.first });

@@ -1,6 +1,17 @@
 // o[symbol] = v in text made at run time where the object lacks it: own symbols, registered ones and those of the language; setters, read-only values and proxies above, prototypes that gain them later; what they mean afterwards.
 const hidden = t => [t, "0"][process.argv.length > 90 ? 1 : 0];
-const program = { collect: () => globalThis.Bun?.gc?.(true), made: () => ({ p: 1, q: "two" }), Made: class { constructor(a) { this.a = a; } set [Symbol.for("held")](v) { this.held = v; } } };
+const program = {
+  collect: () => globalThis.Bun?.gc?.(true),
+  made: () => ({ p: 1, q: "two" }),
+  Made: class {
+    constructor(a) {
+      this.a = a;
+    }
+    set [Symbol.for("held")](v) {
+      this.held = v;
+    }
+  },
+};
 const text = `
 const lines = [], own = []; for (let i = 0; i < 20; i++) own.push(Symbol("s" + i)); const held = Symbol.for("held"), fixed = Symbol("fixed"), seen = Symbol("seen"), late = Symbol("late");
 const known = [Symbol.iterator, Symbol.asyncIterator, Symbol.hasInstance, Symbol.isConcatSpreadable, Symbol.match, Symbol.replace, Symbol.search, Symbol.species, Symbol.split, Symbol.toPrimitive, Symbol.toStringTag, Symbol.unscopables];

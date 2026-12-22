@@ -1,5 +1,5 @@
 // Under: --aot-check=Validate: the operator makes the joined text flat, and the verifier of inherited loads stopped on the word of its cell
-const unseen = (x) => [x][JSON.parse("0")];
+const unseen = x => [x][JSON.parse("0")];
 function probe(head, tail) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

@@ -1,29 +1,29 @@
 const kept: (() => number)[] = [];
 
 function later(f: () => number): number {
-    kept.push(() => f() + 1);
-    return kept.length;
+  kept.push(() => f() + 1);
+  return kept.length;
 }
 
 function maker(k: number): number {
-    let calls = 0;
-    const t = later(() => {
-        calls++;
-        return k * 10 + calls;
-    });
-    return t + calls;
+  let calls = 0;
+  const t = later(() => {
+    calls++;
+    return k * 10 + calls;
+  });
+  return t + calls;
 }
 
 function twice(f: (x: number) => number): number {
-    const t = f(1) + f(2);
-    return t;
+  const t = f(1) + f(2);
+  return t;
 }
 
 function overwriteStack(depth: number, salt: number): number {
-    if (!depth) return salt;
-    const a = twice(x => x + depth + salt);
-    const b = overwriteStack(depth - 1, salt + 1);
-    return (a + b) % 1000003;
+  if (!depth) return salt;
+  const a = twice(x => x + depth + salt);
+  const b = overwriteStack(depth - 1, salt + 1);
+  return (a + b) % 1000003;
 }
 
 const made: number[] = [];
@@ -34,7 +34,7 @@ Bun.gc(true);
 
 let sum = 0;
 for (let round = 0; round < 3; round++) {
-    for (let i = 0; i < kept.length; i++) sum += kept[i]();
+  for (let i = 0; i < kept.length; i++) sum += kept[i]();
 }
 console.log(made[0], made[399], kept.length, sum);
 console.log(kept[0](), kept[0](), kept[1](), kept[399]());

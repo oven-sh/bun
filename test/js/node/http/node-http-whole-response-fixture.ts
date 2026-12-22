@@ -33,7 +33,10 @@ const answers: Record<string, Answer> = {
   "latin1-encoding": { body: "caf\u00e9", encoding: "latin1" },
   large: { body: large },
   "nearly-too-large": { body: "z".repeat(16_100) },
-  "many-headers": { headers: Object.fromEntries(Array.from({ length: 40 }, (_, i) => ["X-Header-" + i, "value " + i])), body: "hello" },
+  "many-headers": {
+    headers: Object.fromEntries(Array.from({ length: 40 }, (_, i) => ["X-Header-" + i, "value " + i])),
+    body: "hello",
+  },
   "large-header": { headers: { "X-Large": "y".repeat(20_000) }, body: "hello" },
   "204": { status: 204 },
   "204-with-body": { status: 204, body: "hello" },
@@ -151,7 +154,15 @@ const server = http.createServer((request, response) => {
 });
 
 function show(bytes: Buffer): string {
-  return JSON.stringify(bytes.toString("latin1").replace(/Date: [A-Z][^\r]*GMT/g, "Date: <now>").replaceAll(large, "<large>").replaceAll("y".repeat(20_000), "<large header>").replaceAll("z".repeat(16_100), "<nearly too large>").replaceAll("m".repeat(200), "<long message>"));
+  return JSON.stringify(
+    bytes
+      .toString("latin1")
+      .replace(/Date: [A-Z][^\r]*GMT/g, "Date: <now>")
+      .replaceAll(large, "<large>")
+      .replaceAll("y".repeat(20_000), "<large header>")
+      .replaceAll("z".repeat(16_100), "<nearly too large>")
+      .replaceAll("m".repeat(200), "<long message>"),
+  );
 }
 
 function ask(port: number, text: string, isDone: (received: Buffer) => boolean): Promise<Buffer> {
@@ -196,17 +207,57 @@ function countOfResponses(received: Buffer): number {
 
 server.listen(0, "127.0.0.1", async () => {
   const { port } = server.address() as net.AddressInfo;
-  const request = (method: string, path: string, version = "1.1", more = "") => `${method} ${path} HTTP/${version}\r\nHost: localhost\r\n${more}\r\n`;
+  const request = (method: string, path: string, version = "1.1", more = "") =>
+    `${method} ${path} HTTP/${version}\r\nHost: localhost\r\n${more}\r\n`;
   for (const path of Object.keys(handlers)) {
     const received = await ask(port, request("GET", path), received => countOfResponses(received) === 1);
     if (path !== "/strict-and-wrong") console.log("GET", path, show(received));
   }
-  console.log("HEAD /text", show(await ask(port, request("HEAD", "/text") + request("GET", "/nothing"), received => received.toString("latin1").split("HTTP/1.1 ").length === 3)));
+  console.log(
+    "HEAD /text",
+    show(
+      await ask(
+        port,
+        request("HEAD", "/text") + request("GET", "/nothing"),
+        received => received.toString("latin1").split("HTTP/1.1 ").length === 3,
+      ),
+    ),
+  );
   console.log("HTTP/1.0 /text", show(await ask(port, request("GET", "/text", "1.0"), () => false)));
-  console.log("HTTP/1.0 keep-alive /text", show(await ask(port, request("GET", "/text", "1.0", "Connection: keep-alive\r\n"), received => countOfResponses(received) === 1)));
-  console.log("close asked /text", show(await ask(port, request("GET", "/text", "1.1", "Connection: close\r\n"), () => false)));
-  console.log("pipelined", show(await ask(port, request("GET", "/text") + request("GET", "/later") + request("GET", "/404"), received => countOfResponses(received) === 3)));
-  console.log("POST /text", show(await ask(port, request("POST", "/text", "1.1", "Content-Length: 3\r\n") + "abc", received => countOfResponses(received) === 1)));
+  console.log(
+    "HTTP/1.0 keep-alive /text",
+    show(
+      await ask(
+        port,
+        request("GET", "/text", "1.0", "Connection: keep-alive\r\n"),
+        received => countOfResponses(received) === 1,
+      ),
+    ),
+  );
+  console.log(
+    "close asked /text",
+    show(await ask(port, request("GET", "/text", "1.1", "Connection: close\r\n"), () => false)),
+  );
+  console.log(
+    "pipelined",
+    show(
+      await ask(
+        port,
+        request("GET", "/text") + request("GET", "/later") + request("GET", "/404"),
+        received => countOfResponses(received) === 3,
+      ),
+    ),
+  );
+  console.log(
+    "POST /text",
+    show(
+      await ask(
+        port,
+        request("POST", "/text", "1.1", "Content-Length: 3\r\n") + "abc",
+        received => countOfResponses(received) === 1,
+      ),
+    ),
+  );
   await new Promise(resolve => setTimeout(resolve, 20));
   console.log(finished.join(", "));
   server.close();

@@ -1,9 +1,21 @@
 // WeakMap.prototype.set in loops under objects, functions, lists, symbols, proxies and what is no key; its answer is the map.
 const out = [];
-const keys = [{}, [], () => 1, Symbol("s"), new Date(0), new Proxy({}, {}), class {}, new Map(), /x/, Object.freeze({ f: 1 })];
+const keys = [
+  {},
+  [],
+  () => 1,
+  Symbol("s"),
+  new Date(0),
+  new Proxy({}, {}),
+  class {},
+  new Map(),
+  /x/,
+  Object.freeze({ f: 1 }),
+];
 const weak = new WeakMap();
 function store(turns) {
-  let total = 0, same = 0;
+  let total = 0,
+    same = 0;
   for (let turn = 0; turn < turns; turn++) {
     const key = keys[turn % keys.length];
     if (weak.set(key, turn % 3 ? turn : { turn }) === weak) same++;
@@ -13,7 +25,7 @@ function store(turns) {
   }
   return total + "/" + same;
 }
-out.push(store(4), store(100), keys.map((key) => weak.has(key)).join());
+out.push(store(4), store(100), keys.map(key => weak.has(key)).join());
 const records = [{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }];
 function count(turns) {
   const counts = new WeakMap();
@@ -43,8 +55,9 @@ class Counted extends WeakMap {
 }
 const counted = new Counted();
 for (let turn = 0; turn < 9; turn++) counted.set(records[turn & 3], turn);
-out.push(counted.sets, records.map((record) => counted.get(record)).join());
-const large = new WeakMap(), many = Array.from({ length: 3000 }, (_, i) => ({ i }));
+out.push(counted.sets, records.map(record => counted.get(record)).join());
+const large = new WeakMap(),
+  many = Array.from({ length: 3000 }, (_, i) => ({ i }));
 let sum = 0;
 for (const key of many) large.set(key, key.i);
 for (const key of many) large.set(key, large.get(key) * 2);

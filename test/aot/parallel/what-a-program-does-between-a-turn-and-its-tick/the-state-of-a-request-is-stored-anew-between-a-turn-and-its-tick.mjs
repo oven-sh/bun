@@ -81,7 +81,15 @@ for (const [label, value] of Object.entries(values)) {
   ]) {
     uncaught = [];
     const row = await run(value, moment, hasBody);
-    console.log(label, moment, hasBody ? "with a body" : "without a body", ":", row, "| uncaught", [...new Set(uncaught)].join());
+    console.log(
+      label,
+      moment,
+      hasBody ? "with a body" : "without a body",
+      ":",
+      row,
+      "| uncaught",
+      [...new Set(uncaught)].join(),
+    );
   }
 }
 process.exit(0);

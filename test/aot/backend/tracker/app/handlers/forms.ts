@@ -35,7 +35,8 @@ function forbidden(session: Session | null, message: string): Response {
 async function signedForm(request: BunRequest): Promise<{ session: Session; form: URLSearchParams } | Response> {
   const [session, form] = await Promise.all([findSession(request), formOf(request)]);
   if (!session) return seeOther("/login");
-  if (field(form, "csrf") !== session.csrfToken) return forbidden(session, "The form has expired. Go back, reload the page and try again.");
+  if (field(form, "csrf") !== session.csrfToken)
+    return forbidden(session, "The form has expired. Go back, reload the page and try again.");
   return { session, form };
 }
 
@@ -78,7 +79,13 @@ export async function newIssuePage(request: BunRequest<"/p/:project/issues/new">
   const [session, project] = await Promise.all([findSession(request), findProject(request.params.project)]);
   if (!project) return notFoundPage(session);
   if (!session) return seeOther("/login");
-  return issueFormPage(project, null, { title: "", body: "", priority: 1, labels: [], assignee: "", state: null }, session, []);
+  return issueFormPage(
+    project,
+    null,
+    { title: "", body: "", priority: 1, labels: [], assignee: "", state: null },
+    session,
+    [],
+  );
 }
 
 export async function createIssue(request: BunRequest<"/p/:project/issues">): Promise<Response> {
@@ -95,13 +102,21 @@ export async function createIssue(request: BunRequest<"/p/:project/issues">): Pr
   const assigneeId = assignee ? await findUserId(assignee) : null;
   if (assignee && assigneeId === null) return issueFormPage(project, null, values, session, ["assignee"], 422);
 
-  const number = await insertIssue(project, session, { title, body, priority, labels, assigneeId }, "The issue was created.");
+  const number = await insertIssue(
+    project,
+    session,
+    { title, body, priority, labels, assigneeId },
+    "The issue was created.",
+  );
   return seeOther(`/p/${project.slug}/issues/${number}`);
 }
 
 export async function editIssuePage(request: BunRequest<"/p/:project/issues/:number/edit">): Promise<Response> {
   const number = positiveInteger(request.params.number);
-  const [session, found] = await Promise.all([findSession(request), number === null ? null : findIssue(request.params.project, number)]);
+  const [session, found] = await Promise.all([
+    findSession(request),
+    number === null ? null : findIssue(request.params.project, number),
+  ]);
   if (!found) return notFoundPage(session);
   if (!session) return seeOther("/login");
   const { project, issue } = found;
@@ -136,11 +151,25 @@ export async function saveIssue(request: BunRequest<"/p/:project/issues/:number"
   const values = issueValues(form, true);
   const checked = checkIssueChange({ ...values, assignee: values.assignee || null });
   if (checked.invalid) return issueFormPage(project, issue.number, values, session, checked.invalid, 422);
-  const { title = issue.title, body = issue.body, priority = issue.priority, labels = [], assignee, state = issue.state } = checked.value;
+  const {
+    title = issue.title,
+    body = issue.body,
+    priority = issue.priority,
+    labels = [],
+    assignee,
+    state = issue.state,
+  } = checked.value;
   const assigneeId = assignee ? await findUserId(assignee) : null;
   if (assignee && assigneeId === null) return issueFormPage(project, issue.number, values, session, ["assignee"], 422);
 
-  await updateIssue(project, issue, session, { title, body, priority, labels, assigneeId }, state, "The issue was saved.");
+  await updateIssue(
+    project,
+    issue,
+    session,
+    { title, body, priority, labels, assigneeId },
+    state,
+    "The issue was saved.",
+  );
   return seeOther(`/p/${project.slug}/issues/${issue.number}`);
 }
 
@@ -157,7 +186,14 @@ export async function createComment(request: BunRequest<"/p/:project/issues/:num
   const checked = checkNewComment({ body: text(form, "body"), parentId: parent === "" ? null : Number(parent) });
   const parentId = checked.value?.parentId ?? null;
   if (checked.invalid || (parentId !== null && !(await commentBelongsTo(parentId, issue.id))))
-    return html(errorPage(session, "The comment was not saved", "A comment must have 1 to 20,000 characters and answer a comment of the same issue."), 422);
+    return html(
+      errorPage(
+        session,
+        "The comment was not saved",
+        "A comment must have 1 to 20,000 characters and answer a comment of the same issue.",
+      ),
+      422,
+    );
 
   const comment = await insertComment(issue, session, checked.value.body, parentId, "Your comment was added.");
   return seeOther(`/p/${project.slug}/issues/${issue.number}#comment-${comment.id}`);
@@ -173,7 +209,10 @@ export async function login(request: BunRequest<"/login">): Promise<Response> {
   const checked = checkCredentials({ login: field(form, "login").trim(), password: field(form, "password") });
   const password = checked.value ? await findPassword(checked.value.login) : null;
   if (!checked.value || !password || !(await passwordMatches(checked.value.password, password.salt, password.hash)))
-    return html(layout({ title: "Sign in", session: null, content: loginView(field(form, "login").trim(), ["login"]) }), 401);
+    return html(
+      layout({ title: "Sign in", session: null, content: loginView(field(form, "login").trim(), ["login"]) }),
+      401,
+    );
   await startSession(request, password.userId);
   return seeOther("/");
 }

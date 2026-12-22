@@ -8,7 +8,10 @@ export default [
     languageOptions: { parser: graphql.parser },
     plugins: { "@graphql-eslint": graphql },
     rules: {
-      "@graphql-eslint/alphabetize": ["error", { fields: ["ObjectTypeDefinition"], selections: ["OperationDefinition"] }],
+      "@graphql-eslint/alphabetize": [
+        "error",
+        { fields: ["ObjectTypeDefinition"], selections: ["OperationDefinition"] },
+      ],
       "@graphql-eslint/description-style": "error",
       "@graphql-eslint/naming-convention": ["error", { FieldDefinition: "camelCase", types: "PascalCase" }],
       "@graphql-eslint/no-anonymous-operations": "error",

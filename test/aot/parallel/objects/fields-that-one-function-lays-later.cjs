@@ -55,9 +55,13 @@ for (let round = 0; round < 25; round++) {
   for (const town of towns) ready(town);
   for (let at = 1; at < 12; at++) road(towns[at], towns[(at * 3 + round) % at]);
   walk(towns[0]);
-  if (round % 8 === 0) console.log(round, towns.map(town => town.far + "/" + town.cost + "/" + town.visits).join(), way(towns[11]));
+  if (round % 8 === 0)
+    console.log(round, towns.map(town => town.far + "/" + town.cost + "/" + town.visits).join(), way(towns[11]));
 }
-const show = town => Object.keys(town).join() + " | " + [town.far, town.cost, town.done, town.by, town.roads, town.visits].map(String).join();
+const show = town =>
+  Object.keys(town).join() +
+  " | " +
+  [town.far, town.cost, town.done, town.by, town.roads, town.visits].map(String).join();
 const bare = new Town("bare", 1, 2);
 console.log(show(bare), way(bare), "far" in bare);
 const partly = new Town("partly", 1, 2);
@@ -88,7 +92,15 @@ try {
 const other = {};
 ready(other);
 console.log(show(other), way(other));
-Object.defineProperty(Town.prototype, "visits", { set(value) { this.told = "set " + value; }, get() { return 40; }, configurable: true });
+Object.defineProperty(Town.prototype, "visits", {
+  set(value) {
+    this.told = "set " + value;
+  },
+  get() {
+    return 40;
+  },
+  configurable: true,
+});
 const late = new Town("late", 3, 3);
 ready(late);
 console.log(show(late), late.told);

@@ -1,10 +1,17 @@
 const target = new EventTarget();
 function run(sources: Array<{ x: number; y: number }>): string {
-  const said: Array<number | string> = []; let heard = 0;
+  const said: Array<number | string> = [];
+  let heard = 0;
   for (let i = 0; i < sources.length; i++) {
     said.push(i);
     let kept: (() => void) | undefined;
-    const made = { tag: i, ...sources[i], stop: (kept = () => { heard++; }) };
+    const made = {
+      tag: i,
+      ...sources[i],
+      stop: (kept = () => {
+        heard++;
+      }),
+    };
     target.addEventListener("made-up", kept!);
     target.removeEventListener("made-up", made.stop);
   }

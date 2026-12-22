@@ -16,5 +16,12 @@ function addRows(table, rows, columns, sums) {
   }
   return sums;
 }
-console.log(addRows(makeTable(), 3, 4, Array.from({ length: 4 }, () => 0)).join(" "));
+console.log(
+  addRows(
+    makeTable(),
+    3,
+    4,
+    Array.from({ length: 4 }, () => 0),
+  ).join(" "),
+);
 console.log(addRows(makeTable(), 2, 4, [0.5, 1.5]).join(" "));

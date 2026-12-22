@@ -1,1 +1,2 @@
-export const helper = 2, only = 3;
+export const helper = 2,
+  only = 3;

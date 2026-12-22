@@ -4,7 +4,9 @@ function report(name, ...values) {
   lines.push(name + ": " + values.map(String).join(" "));
 }
 function sums(map, set, first, last) {
-  let found = 0, total = 0, members = 0;
+  let found = 0,
+    total = 0,
+    members = 0;
   for (let i = first; i < last; i++) {
     if (map.has(i)) found++;
     const value = map.get(i);
@@ -14,21 +16,30 @@ function sums(map, set, first, last) {
   return found + "/" + total + "/" + members;
 }
 function filled(keys, valueOf) {
-  const map = new Map(), set = new Set();
+  const map = new Map(),
+    set = new Set();
   for (const key of keys) {
     map.set(key, valueOf(key));
     set.add(key);
   }
   return [map, set];
 }
-const inOrder = (n) => Array.from({ length: n }, (_, i) => i);
+const inOrder = n => Array.from({ length: n }, (_, i) => i);
 for (const size of [0, 1, 3, 4, 5, 8, 9, 60, 254, 260, 1200]) {
-  for (const [name, keys] of [["order", inOrder(size)], ["backwards", inOrder(size).reverse()], ["from one", inOrder(size).map((i) => i + 1)], ["even", inOrder(size).map((i) => 2 * i)], ["around zero", inOrder(size).map((i) => i - (size >> 1))], ["texts between", inOrder(size).map((i) => (i % 3 ? i : "t" + i))], ["fractions between", inOrder(size).map((i) => (i % 4 ? i : i + 0.5))]]) {
-    const [map, set] = filled(keys, (key) => (typeof key === "number" ? key * 2 + 1 : "text"));
+  for (const [name, keys] of [
+    ["order", inOrder(size)],
+    ["backwards", inOrder(size).reverse()],
+    ["from one", inOrder(size).map(i => i + 1)],
+    ["even", inOrder(size).map(i => 2 * i)],
+    ["around zero", inOrder(size).map(i => i - (size >> 1))],
+    ["texts between", inOrder(size).map(i => (i % 3 ? i : "t" + i))],
+    ["fractions between", inOrder(size).map(i => (i % 4 ? i : i + 0.5))],
+  ]) {
+    const [map, set] = filled(keys, key => (typeof key === "number" ? key * 2 + 1 : "text"));
     report(name + " " + size, sums(map, set, -3, size + 4));
   }
 }
-const [changed, members] = filled(inOrder(40), (i) => "v" + i);
+const [changed, members] = filled(inOrder(40), i => "v" + i);
 let text = "";
 for (let round = 0; round < 6; round++) {
   for (let i = 0; i < 44; i++) {
@@ -36,14 +47,18 @@ for (let round = 0; round < 6; round++) {
     text += value === undefined ? "." : typeof value === "string" ? value.length : value;
     if (members.has(i)) text += "+";
   }
-  if (round === 0) for (let i = 0; i < 40; i += 5) changed.delete(i), members.delete(i);
-  if (round === 1) for (let i = 35; i >= 0; i -= 5) changed.set(i, i & 7), members.add(i);
-  if (round === 2) changed.clear(), members.clear();
-  if (round === 3) for (let i = 0; i < 10; i++) changed.set(i, undefined), members.add(9 - i);
-  if (round === 4) changed.set("text", 1), changed.set(3, 2.5), members.add({});
+  if (round === 0) for (let i = 0; i < 40; i += 5) (changed.delete(i), members.delete(i));
+  if (round === 1) for (let i = 35; i >= 0; i -= 5) (changed.set(i, i & 7), members.add(i));
+  if (round === 2) (changed.clear(), members.clear());
+  if (round === 3) for (let i = 0; i < 10; i++) (changed.set(i, undefined), members.add(9 - i));
+  if (round === 4) (changed.set("text", 1), changed.set(3, 2.5), members.add({}));
 }
 report("changed", text);
-const odd = new Map([[0, "zero"], [1, "one"], [2, "two"]]);
+const odd = new Map([
+  [0, "zero"],
+  [1, "one"],
+  [2, "two"],
+]);
 function oddKeys(keys) {
   const found = [];
   for (const key of keys) {

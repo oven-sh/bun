@@ -2,7 +2,11 @@
 // STATISTIC: ArrayParameterChecksSpanningBranches = 1
 const shared: number[] = JSON.parse("[1,2,3]");
 let calls = 0;
-function touch(): void { calls++; if (calls % 2) shared.pop(); else shared.push(calls, calls); }
+function touch(): void {
+  calls++;
+  if (calls % 2) shared.pop();
+  else shared.push(calls, calls);
+}
 function gather(parts: readonly number[]): string {
   if (parts.length === 0) return "none";
   touch();

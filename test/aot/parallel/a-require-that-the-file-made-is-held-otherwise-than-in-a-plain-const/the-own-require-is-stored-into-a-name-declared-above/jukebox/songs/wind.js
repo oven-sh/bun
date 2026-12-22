@@ -1,1 +1,2 @@
-"use strict"; require("../index.js").lay("wind", "whoo");
+"use strict";
+require("../index.js").lay("wind", "whoo");

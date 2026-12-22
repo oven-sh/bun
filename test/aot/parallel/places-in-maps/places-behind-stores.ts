@@ -54,7 +54,24 @@ const kinds: Record<string, unknown[]> = {
   fractions: JSON.parse("[0.5,-0,0,1e300,0.5,null,0,-0,2.25]").map((x: number | null) => (x === null ? NaN : x)),
   texts: texts(5),
   built: texts(9).map(text => text.slice(1) + text.length),
-  mixed: [1, "1", true, null, undefined, 1n, 10n ** 20n, 10n ** 20n, "", 0, -0, NaN, NaN, "1", Symbol.iterator, Symbol.iterator],
+  mixed: [
+    1,
+    "1",
+    true,
+    null,
+    undefined,
+    1n,
+    10n ** 20n,
+    10n ** 20n,
+    "",
+    0,
+    -0,
+    NaN,
+    NaN,
+    "1",
+    Symbol.iterator,
+    Symbol.iterator,
+  ],
   objects: (() => {
     const a: object = {},
       b: unknown[] = [];
@@ -64,6 +81,14 @@ const kinds: Record<string, unknown[]> = {
 for (let turn = 0; turn < 3; turn++)
   for (const kind in kinds)
     for (const run of [counted, storedOnEitherSide, deletedBetween, otherKeyStored, askedAgain]) {
-      const table = new Map<unknown, number>(turn ? [[1, 100], ["key1", 7], [NaN, 3]] : []);
+      const table = new Map<unknown, number>(
+        turn
+          ? [
+              [1, 100],
+              ["key1", 7],
+              [NaN, 3],
+            ]
+          : [],
+      );
       console.log(kind, run.name, run(table, kinds[kind]!), run(table, kinds[kind]!), [...table.values()].join());
     }

@@ -3,7 +3,8 @@
 const http = require("node:http");
 const net = require("node:net");
 
-const show = value => (typeof value === "function" ? "function" : Array.isArray(value) ? `list of ${value.length}` : String(value));
+const show = value =>
+  typeof value === "function" ? "function" : Array.isArray(value) ? `list of ${value.length}` : String(value);
 
 function hostOf(req) {
   try {
@@ -22,8 +23,10 @@ function lay(req, name, deed, counts) {
   const above = Object.getPrototypeOf(req);
   let descriptor;
   if (deed === "function") descriptor = { value: () => "made up", writable: true, configurable: true };
-  else if (deed === "getter") descriptor = { get: () => other(Reflect.get(above, name, req)), set() {}, configurable: true };
-  else if (deed === "setter") descriptor = { get: () => Reflect.get(above, name, req), set: () => void counts.stored++, configurable: true };
+  else if (deed === "getter")
+    descriptor = { get: () => other(Reflect.get(above, name, req)), set() {}, configurable: true };
+  else if (deed === "setter")
+    descriptor = { get: () => Reflect.get(above, name, req), set: () => void counts.stored++, configurable: true };
   else descriptor = { value: other(above[name]), writable: false, configurable: true };
   Object.setPrototypeOf(req, Object.create(above, { [name]: descriptor }));
 }
@@ -60,11 +63,18 @@ async function row(name, deed, isQuiet, isPost) {
     else res.end("ok");
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const text = isPost ? "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello" : "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+  const text = isPost
+    ? "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello"
+    : "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
   const answers = (await ask(server.address().port, text, 2)) + (await ask(server.address().port, text, 1));
   await new Promise(resolve => server.close(resolve));
-  const flags = kept.map(req => `${show(req.complete)} ${show(req.destroyed)} ${show(req.readableEnded)} ${show(req.rawHeaders)} ${hostOf(req)}`);
-  console.log(`${name} . ${deed} . ${isQuiet ? "quiet" : "heard"} . ${isPost ? "POST" : "GET"} | ${answers} answers . stored ${counts.stored > 0} . ${heard.join()} | ${flags.join(" | ")}`);
+  const flags = kept.map(
+    req =>
+      `${show(req.complete)} ${show(req.destroyed)} ${show(req.readableEnded)} ${show(req.rawHeaders)} ${hostOf(req)}`,
+  );
+  console.log(
+    `${name} . ${deed} . ${isQuiet ? "quiet" : "heard"} . ${isPost ? "POST" : "GET"} | ${answers} answers . stored ${counts.stored > 0} . ${heard.join()} | ${flags.join(" | ")}`,
+  );
 }
 
 (async () => {

@@ -13,11 +13,25 @@ function rotate(view: Uint8Array, first: number, count: number): void {
   view[first + count] = kept;
 }
 const shown = (view: ArrayLike<number>): string => Array.from(view).join();
-for (const [from, to, by] of [[0, 6, 1], [2, 6, 3], [4, 10, 1], [-2, 3, 2], [0, 4, -2], [6, 9, 9]]) {
+for (const [from, to, by] of [
+  [0, 6, 1],
+  [2, 6, 3],
+  [4, 10, 1],
+  [-2, 3, 2],
+  [0, 4, -2],
+  [6, 9, 9],
+]) {
   const view = Int16Array.from({ length: 8 }, (_, at) => at * 5000);
   console.log(from, to, by, carry(view, from, to, by), shown(view));
 }
-for (const [first, count] of [[0, 4], [3, 4], [5, 6], [7, 1], [-1, 3], [8, 2]]) {
+for (const [first, count] of [
+  [0, 4],
+  [3, 4],
+  [5, 6],
+  [7, 1],
+  [-1, 3],
+  [8, 2],
+]) {
   const view = Uint8Array.from({ length: 8 }, (_, at) => at * 40);
   rotate(view, first, count);
   console.log(first, count, shown(view), String((view as any)[-1]));

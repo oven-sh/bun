@@ -9,7 +9,10 @@ let minCwnd = Infinity;
 let shrankWithoutLoss = 0;
 
 // The Initial is on the wire when connect() returns. Blocking here makes the first RTT sample 30 ms.
-const connecting = connect(`127.0.0.1:${process.argv[2]}`, { alpn: "quic-test", verifyPeer: "manual" } as SessionOptions);
+const connecting = connect(`127.0.0.1:${process.argv[2]}`, {
+  alpn: "quic-test",
+  verifyPeer: "manual",
+} as SessionOptions);
 Bun.sleepSync(30);
 const session = await connecting;
 session.closed.catch(() => {});

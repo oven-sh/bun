@@ -161,7 +161,14 @@ function tested(mark, count) {
 const said = [];
 for (const mark of [0, 2.5, -0, NaN, 1e21, "s", "", null, undefined, true])
   for (const count of [0, 1, 5]) {
-    said.push(bare(mark, count), around(mark, count), nestAround(mark, count), box(mark, count), boxInTry(mark, count), boxOfTries(mark, count));
+    said.push(
+      bare(mark, count),
+      around(mark, count),
+      nestAround(mark, count),
+      box(mark, count),
+      boxInTry(mark, count),
+      boxOfTries(mark, count),
+    );
     said.push(inside(mark, count), counted(mark, count), deep(mark, count), tested(mark, count));
     try {
       said.push([...steps(mark, count)].join(), await waits(mark, count));

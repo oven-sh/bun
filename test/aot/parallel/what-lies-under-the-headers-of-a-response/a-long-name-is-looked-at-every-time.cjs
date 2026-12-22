@@ -21,7 +21,13 @@ server.listen(0, "127.0.0.1", async () => {
   for (let turn = 0; turn < 2; turn++) {
     const answer = await fetch(`http://127.0.0.1:${port}/`);
     await answer.text();
-    rows.push("sent " + [...answer.headers.keys()].filter(name => name.startsWith("x-")).map(name => name.length).join());
+    rows.push(
+      "sent " +
+        [...answer.headers.keys()]
+          .filter(name => name.startsWith("x-"))
+          .map(name => name.length)
+          .join(),
+    );
   }
   console.log(rows.join("\n"));
   server.closeAllConnections();

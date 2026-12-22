@@ -25,17 +25,42 @@ class Point {
 
 const make = (a, b) => ({ a, b });
 const long = "a long text that part of it is taken from, so that the part is not a copy";
-const values = [1, -0, 1.5, NaN, -NaN, "text", "", null, undefined, true, 2n, long.slice(7, 40), "rope " + Date.now.name + long.length, [1], { c: 1 }, Symbol.iterator, () => 1, new Date(5), new Map([[1, 2]])];
+const values = [
+  1,
+  -0,
+  1.5,
+  NaN,
+  -NaN,
+  "text",
+  "",
+  null,
+  undefined,
+  true,
+  2n,
+  long.slice(7, 40),
+  "rope " + Date.now.name + long.length,
+  [1],
+  { c: 1 },
+  Symbol.iterator,
+  () => 1,
+  new Date(5),
+  new Map([[1, 2]]),
+];
 
 for (let round = 0; round < 3; round++) {
   for (const value of values) console.log(show(clone(make(1, value))), show(clone(make(value, "b"))));
-  console.log(show(clone({})), show(clone(new Point(1, 2))), Object.getPrototypeOf(clone(new Point(1, 2))) === Object.prototype);
+  console.log(
+    show(clone({})),
+    show(clone(new Point(1, 2))),
+    Object.getPrototypeOf(clone(new Point(1, 2))) === Object.prototype,
+  );
   Bun.gc(true);
 }
 
 const reads = [];
 const changes = {
-  getter: object => Object.defineProperty(object, "a", { get: () => reads.push("a"), enumerable: true, configurable: true }),
+  getter: object =>
+    Object.defineProperty(object, "a", { get: () => reads.push("a"), enumerable: true, configurable: true }),
   hidden: object => Object.defineProperty(object, "a", { enumerable: false }),
   readonly: object => Object.defineProperty(object, "a", { writable: false }),
   frozen: object => Object.freeze(object),
@@ -49,7 +74,12 @@ const changes = {
 };
 for (const [name, change] of Object.entries(changes)) {
   clone(make(1, 2));
-  console.log(name, show(clone(change(make(1, 2)))), show(clone(make(1, 2))), JSON.stringify(Object.getOwnPropertyDescriptor(Object(clone(change(make(1, 2)))), "a")));
+  console.log(
+    name,
+    show(clone(change(make(1, 2)))),
+    show(clone(make(1, 2))),
+    JSON.stringify(Object.getOwnPropertyDescriptor(Object(clone(change(make(1, 2)))), "a")),
+  );
 }
 console.log(reads.join());
 
@@ -61,7 +91,10 @@ delete copy.b;
 console.log(show(source), show(copy), show(structuredClone(source)));
 
 const other = vm.createContext({ structuredClone, make, show });
-console.log(show(vm.runInContext("structuredClone(make(1, 2))", other)), show(structuredClone(vm.runInContext("({ a: 1, b: 2 })", other))));
+console.log(
+  show(vm.runInContext("structuredClone(make(1, 2))", other)),
+  show(structuredClone(vm.runInContext("({ a: 1, b: 2 })", other))),
+);
 
 const prototypes = new Set();
 for (let i = 0; i < 20000; i++) {

@@ -23,7 +23,7 @@ if (!source) {
 if (source === "--extract") {
   const [part, into = mkdtempSync(join(tmpdir(), "typescript-go-"))] = rest;
   const bytes = Buffer.from(Bun.zstdDecompressSync(readFileSync(bundle)));
-  for (let at = 0; at < bytes.length; ) {
+  for (let at = 0; at < bytes.length;) {
     const end = bytes.indexOf(10, at);
     const header = bytes.toString("utf8", at + 4, end);
     const space = header.lastIndexOf(" ");
@@ -97,7 +97,8 @@ for (const path of [...files.keys()].sort()) {
   parts.push(Buffer.from(`=== /${path} ${bytes.length}\n`), bytes, Buffer.from("\n"));
 }
 writeFileSync(bundle, Bun.zstdCompressSync(Buffer.concat(parts), { level: 19 }));
-for (const path of ["tsc/LICENSE", "NOTICE.txt"]) writeFileSync(join(here, basename(path)), readFileSync(join(checkout, path)));
+for (const path of ["tsc/LICENSE", "NOTICE.txt"])
+  writeFileSync(join(here, basename(path)), readFileSync(join(checkout, path)));
 
 const commit = (await $`git rev-parse HEAD`.cwd(checkout).text()).trim();
 writeFileSync(join(here, "version.json"), JSON.stringify({ "microsoft/TypeScript": commit }, null, 2) + "\n");

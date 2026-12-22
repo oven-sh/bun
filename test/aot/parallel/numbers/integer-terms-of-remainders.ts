@@ -32,8 +32,27 @@ function ofText(text: string, level: number): number {
   for (let i = 0; i < text.length; i++) sum = (sum * 31 + text.charCodeAt(i) * level - i) % 9007199254740991;
   return sum;
 }
-const levels = [0, 1, 3, 65535, 65536, 2147483647, 4294967296, 9007199254740991, 1e300, -1, -65535, 0.5, -0.5, -0, NaN, Infinity];
-for (let turn = 0; turn < 3; turn++) for (const level of levels) lines.push(show(weighed(60, level)), show(weighed(0, level)), show(ofText("a text of some length", level)));
+const levels = [
+  0,
+  1,
+  3,
+  65535,
+  65536,
+  2147483647,
+  4294967296,
+  9007199254740991,
+  1e300,
+  -1,
+  -65535,
+  0.5,
+  -0.5,
+  -0,
+  NaN,
+  Infinity,
+];
+for (let turn = 0; turn < 3; turn++)
+  for (const level of levels)
+    lines.push(show(weighed(60, level)), show(weighed(0, level)), show(ofText("a text of some length", level)));
 for (const level of ["4", " 5 ", "0x10", "1e3", "0.25", "-2", "", "x", "70000"]) {
   values.level = level;
   lines.push(show(read(70)), show(weighed(70, +level)));

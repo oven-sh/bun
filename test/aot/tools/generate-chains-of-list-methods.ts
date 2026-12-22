@@ -34,8 +34,10 @@ const chains: Record<string, string> = {
   "slice-map": "list.slice(1).map(G)",
   "filter-flat-map": "list.filter(F).flatMap(P)",
   "filter-map-that-looks-at-its-list": "list.filter(F).map((x, i, all) => x + all.length)",
-  "filter-map-that-counts-its-arguments": "list.filter(F).map(function (x) { return x + arguments.length + arguments[2].length; })",
-  "filter-map-with-this": "list.filter(F).map(function (this: { more: number }, x) { return x + this.more; }, { more: 1 })",
+  "filter-map-that-counts-its-arguments":
+    "list.filter(F).map(function (x) { return x + arguments.length + arguments[2].length; })",
+  "filter-map-with-this":
+    "list.filter(F).map(function (this: { more: number }, x) { return x + this.more; }, { more: 1 })",
   "filter-map-of-what-is-no-function": "list.filter(F).map(hidden.none)",
 };
 
@@ -58,12 +60,18 @@ const single: Record<string, string> = {
 type Place = "written" | "in-a-loop" | "in-sight" | "of-a-row";
 const places: Record<Place, (chain: string) => string> = {
   "written": chain => `function subject(list: number[]) { return ${chain}; }`,
-  "in-a-loop": chain => `function subject(list: number[]) { let answer: any; for (let again = 0; again < 2; again++) answer = ${chain}; return answer; }`,
-  "in-sight": chain => `function subject(from: number[]) { const list = [from[0], from[1], from[2], from[3]]; source = list; return ${chain}; }`,
-  "of-a-row": chain => `function subject(from: number[]) { return ${chain.replace(/^list\b/, "Object.values(from)")}; }`,
+  "in-a-loop": chain =>
+    `function subject(list: number[]) { let answer: any; for (let again = 0; again < 2; again++) answer = ${chain}; return answer; }`,
+  "in-sight": chain =>
+    `function subject(from: number[]) { const list = [from[0], from[1], from[2], from[3]]; source = list; return ${chain}; }`,
+  "of-a-row": chain =>
+    `function subject(from: number[]) { return ${chain.replace(/^list\b/, "Object.values(from)")}; }`,
 };
 // The first callback of the chain keeps the list that its method hands it, so that the deeds find it.
-const keepingItsList = (callback: string) => callback.replace(/^x => \{ /, "(x, _at, all) => { source = all; ").replace(/^\(sum, x\) => \{ /, "(sum, x, _at, all) => { source = all; ");
+const keepingItsList = (callback: string) =>
+  callback
+    .replace(/^x => \{ /, "(x, _at, all) => { source = all; ")
+    .replace(/^\(sum, x\) => \{ /, "(sum, x, _at, all) => { source = all; ");
 
 const callbacks: Record<"quiet" | "loud", Record<string, string>> = {
   quiet: {
@@ -87,14 +95,19 @@ const callbacks: Record<"quiet" | "loud", Record<string, string>> = {
 const deedsOnList: Record<string, string> = {
   "nothing-is-done": "",
   "an-element-is-deleted": "reflect[hidden.remove](list, 1);",
-  "a-hole-lies-over-an-index-below": "reflect[hidden.remove](list, 1); reflect[hidden.below](list, { 1: 7, __proto__: Array.prototype });",
-  "the-list-gets-methods-of-its-own": 'for (const name of ["filter", "map", "slice"]) reflect[hidden.define](list, name, { value() { note("own " + name); return [9, 1]; } });',
-  "the-list-gets-a-constructor-of-its-own": 'reflect[hidden.set](list, "constructor", { [Symbol.species]: function (length: number) { note("species " + length); return new Array(length); } });',
+  "a-hole-lies-over-an-index-below":
+    "reflect[hidden.remove](list, 1); reflect[hidden.below](list, { 1: 7, __proto__: Array.prototype });",
+  "the-list-gets-methods-of-its-own":
+    'for (const name of ["filter", "map", "slice"]) reflect[hidden.define](list, name, { value() { note("own " + name); return [9, 1]; } });',
+  "the-list-gets-a-constructor-of-its-own":
+    'reflect[hidden.set](list, "constructor", { [Symbol.species]: function (length: number) { note("species " + length); return new Array(length); } });',
   "the-list-comes-to-stand-below-a-class": "reflect[hidden.below](list, Below.prototype);",
   "the-list-comes-to-stand-below-nothing": "reflect[hidden.below](list, null);",
-  "an-index-gets-a-getter": 'reflect[hidden.define](list, 1, { get() { note("get"); return 5; }, enumerable: true, configurable: true });',
+  "an-index-gets-a-getter":
+    'reflect[hidden.define](list, 1, { get() { note("get"); return 5; }, enumerable: true, configurable: true });',
   "the-list-is-frozen": "object[hidden.freeze](list);",
-  "two-elements-convert-themselves": 'for (const at of [1, 2]) reflect[hidden.set](list, at, { valueOf() { note("valueOf" + at); return 3; }, toString() { note("toString" + at); return "3"; } });',
+  "two-elements-convert-themselves":
+    'for (const at of [1, 2]) reflect[hidden.set](list, at, { valueOf() { note("valueOf" + at); return 3; }, toString() { note("toString" + at); return "3"; } });',
   "an-element-is-a-text": 'reflect[hidden.set](list, 1, "3");',
   "an-element-is-a-fraction": "reflect[hidden.set](list, 1, 2.5);",
   "an-element-is-not-a-number": "reflect[hidden.set](list, 1, NaN);",
@@ -104,8 +117,10 @@ const deedsOnList: Record<string, string> = {
   "an-element-lies-far-behind-the-end": "reflect[hidden.set](list, 40, 9);",
   "the-list-is-emptied": 'reflect[hidden.set](list, "length", 0);',
   "the-list-gets-a-name": 'reflect[hidden.set](list, "extra", 1);',
-  "a-proxy-stands-in-front": 'list = new Proxy(list, { get(target, key, receiver) { note("get " + String(key)); return Reflect.get(target, key, receiver); }, has(target, key) { note("has " + String(key)); return Reflect.has(target, key); } });',
-  "an-object-with-a-length-comes": "list = { length: 3, 0: 1, 1: 2, 2: 5, filter: Array.prototype.filter, map: Array.prototype.map, slice: Array.prototype.slice } as any;",
+  "a-proxy-stands-in-front":
+    'list = new Proxy(list, { get(target, key, receiver) { note("get " + String(key)); return Reflect.get(target, key, receiver); }, has(target, key) { note("has " + String(key)); return Reflect.has(target, key); } });',
+  "an-object-with-a-length-comes":
+    "list = { length: 3, 0: 1, 1: 2, 2: 5, filter: Array.prototype.filter, map: Array.prototype.map, slice: Array.prototype.slice } as any;",
   "an-object-of-a-class-below-lists-comes": "list = Below.from(list) as any;",
   "null-comes": "list = null as any;",
   "undefined-comes": "list = undefined as any;",
@@ -121,7 +136,10 @@ const deedsOfCallbacks: Record<string, { inFirst?: string; inSecond?: string }> 
   "the-first-deletes-an-element-to-come": { inFirst: "delete source[3];" },
   "the-first-sorts-the-list": { inFirst: "source.sort((a, b) => b - a);" },
   "the-first-stores-a-text": { inFirst: 'source[3] = "6" as any;' },
-  "the-first-lays-a-getter-on-an-index": { inFirst: 'reflect[hidden.define](source, 3, { get() { note("get"); return 6; }, configurable: true, enumerable: true });' },
+  "the-first-lays-a-getter-on-an-index": {
+    inFirst:
+      'reflect[hidden.define](source, 3, { get() { note("get"); return 6; }, configurable: true, enumerable: true });',
+  },
   "the-first-moves-the-list-below-a-class": { inFirst: "reflect[hidden.below](source, Below.prototype);" },
   "the-first-freezes-the-list": { inFirst: "object[hidden.freeze](source);" },
   "the-first-collects": { inFirst: "(globalThis as any).Bun.gc(true);" },
@@ -134,7 +152,15 @@ const deedsOfCallbacks: Record<string, { inFirst?: string; inSecond?: string }> 
   "the-second-collects": { inSecond: "(globalThis as any).Bun.gc(true);" },
 };
 
-function program(chain: string, manner: "quiet" | "loud", deed: string, onList: string, inFirst: string, inSecond: string, place: Place = "written") {
+function program(
+  chain: string,
+  manner: "quiet" | "loud",
+  deed: string,
+  onList: string,
+  inFirst: string,
+  inSecond: string,
+  place: Place = "written",
+) {
   let isFirst = true;
   const subject = (chains[chain] ?? single[chain]).replace(/\b[FGHERP]\b/g, letter => {
     const callback = callbacks[manner][letter];
@@ -189,22 +215,37 @@ run([1, 2, 3, 4]);
 mkdirSync(folder, { recursive: true });
 for (const chain of Object.keys(chains)) {
   for (const [deed, onList] of Object.entries(deedsOnList)) {
-    for (const manner of ["quiet", "loud"] as const) writeFileSync(join(folder, `${chain}.${manner}.${deed}.ts`), program(chain, manner, deed, onList, "", ""));
+    for (const manner of ["quiet", "loud"] as const)
+      writeFileSync(join(folder, `${chain}.${manner}.${deed}.ts`), program(chain, manner, deed, onList, "", ""));
   }
   for (const [deed, { inFirst = "", inSecond = "" }] of Object.entries(deedsOfCallbacks))
     writeFileSync(join(folder, `${chain}.loud.${deed}.ts`), program(chain, "loud", deed, "", inFirst, inSecond));
 }
 for (const chain of Object.keys(chains)) {
   for (const [deed, onList] of Object.entries(deedsOnList)) {
-    for (const manner of ["quiet", "loud"] as const) writeFileSync(join(folder, `${chain}.in-a-loop.${manner}.${deed}.ts`), program(chain, manner, deed, onList, "", "", "in-a-loop"));
+    for (const manner of ["quiet", "loud"] as const)
+      writeFileSync(
+        join(folder, `${chain}.in-a-loop.${manner}.${deed}.ts`),
+        program(chain, manner, deed, onList, "", "", "in-a-loop"),
+      );
   }
   for (const [deed, { inFirst = "", inSecond = "" }] of Object.entries(deedsOfCallbacks))
-    writeFileSync(join(folder, `${chain}.in-a-loop.loud.${deed}.ts`), program(chain, "loud", deed, "", inFirst, inSecond, "in-a-loop"));
+    writeFileSync(
+      join(folder, `${chain}.in-a-loop.loud.${deed}.ts`),
+      program(chain, "loud", deed, "", inFirst, inSecond, "in-a-loop"),
+    );
 }
 for (const place of ["in-sight", "of-a-row"] as const) {
   for (const chain of [...Object.keys(chains), ...(place === "of-a-row" ? Object.keys(single) : [])]) {
-    for (const manner of ["quiet", "loud"] as const) writeFileSync(join(folder, `${chain}.${place}.${manner}.nothing-is-done.ts`), program(chain, manner, "nothing-is-done", "", "", "", place));
+    for (const manner of ["quiet", "loud"] as const)
+      writeFileSync(
+        join(folder, `${chain}.${place}.${manner}.nothing-is-done.ts`),
+        program(chain, manner, "nothing-is-done", "", "", "", place),
+      );
     for (const [deed, { inFirst = "", inSecond = "" }] of Object.entries(deedsOfCallbacks))
-      writeFileSync(join(folder, `${chain}.${place}.loud.${deed}.ts`), program(chain, "loud", deed, "", inFirst, inSecond, place));
+      writeFileSync(
+        join(folder, `${chain}.${place}.loud.${deed}.ts`),
+        program(chain, "loud", deed, "", inFirst, inSecond, place),
+      );
   }
 }

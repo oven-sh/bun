@@ -5,19 +5,69 @@ function run(lay, sources) {
   const seen = [];
   for (let turn = 0; turn < sources.length; turn++) {
     if (turn === 2) lay(out, box);
-    const before = box.value, held = box.list, length = out.length;
+    const before = box.value,
+      held = box.list,
+      length = out.length;
     out.push(turn, ...sources[turn]);
-    seen.push(before + ">" + box.value + " " + (held === box.list) + " " + length + ">" + out.length + " " + held.length + ">" + box.list.length);
+    seen.push(
+      before +
+        ">" +
+        box.value +
+        " " +
+        (held === box.list) +
+        " " +
+        length +
+        ">" +
+        out.length +
+        " " +
+        held.length +
+        ">" +
+        box.list.length,
+    );
   }
   return seen.join(" | ") + " || " + JSON.stringify(out) + " " + Object.keys(out).length;
 }
 const sources = [[1], [2, 3], [4, 5], [6], [7, 8]];
 const between = offset => (out, box) =>
-  Object.setPrototypeOf(out, Object.create(Array.prototype, { [out.length + offset]: { configurable: true, enumerable: true, get() { return "got"; }, set(value) { box.value += 10; box.list = [value, value, value]; } } }));
+  Object.setPrototypeOf(
+    out,
+    Object.create(Array.prototype, {
+      [out.length + offset]: {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return "got";
+        },
+        set(value) {
+          box.value += 10;
+          box.list = [value, value, value];
+        },
+      },
+    }),
+  );
 console.log(run(() => {}, sources));
 for (const offset of [0, 1, 2, 4, 7]) console.log(offset, run(between(offset), sources));
 console.log(run(out => Object.setPrototypeOf(out, Object.create(Array.prototype)), sources));
-try { console.log(run(out => Object.setPrototypeOf(out, Object.create(Array.prototype, { [out.length]: { get() { return "only a getter"; } } })), sources)); } catch (error) { console.log("threw " + error.name); }
+try {
+  console.log(
+    run(
+      out =>
+        Object.setPrototypeOf(
+          out,
+          Object.create(Array.prototype, {
+            [out.length]: {
+              get() {
+                return "only a getter";
+              },
+            },
+          }),
+        ),
+      sources,
+    ),
+  );
+} catch (error) {
+  console.log("threw " + error.name);
+}
 function thenOneMore(lay, sources) {
   const out = [];
   const box = { value: 1, list: [1] };

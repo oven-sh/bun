@@ -12,7 +12,12 @@ function tally(text: string, length: number, map: Map<string, any>): void {
     map.set(key, (map.get(key) || 0) + 1);
   }
 }
-const map = new Map<string, any>([["ab", 10], ["bc", 20], ["zz", 30], ["ca", 40]]);
+const map = new Map<string, any>([
+  ["ab", 10],
+  ["bc", 20],
+  ["zz", 30],
+  ["ca", 40],
+]);
 function read(text: string, map: Map<string, any>): string {
   let out = "";
   for (let i = 0; i + 2 <= text.length; i++) out += String(map.get(text.substring(i, i + 2))) + ",";

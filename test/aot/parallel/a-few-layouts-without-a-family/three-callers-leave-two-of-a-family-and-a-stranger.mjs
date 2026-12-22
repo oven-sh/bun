@@ -1,8 +1,28 @@
-class Base { constructor(n) { this.n = n; } }
-class Apple extends Base { one() { return 1; } }
-class Berry extends Base { two() { return 2; } }
-class Cherry extends Base { three() { return 3; } }
-class Plum extends Base { four() { return 4; } }
+class Base {
+  constructor(n) {
+    this.n = n;
+  }
+}
+class Apple extends Base {
+  one() {
+    return 1;
+  }
+}
+class Berry extends Base {
+  two() {
+    return 2;
+  }
+}
+class Cherry extends Base {
+  three() {
+    return 3;
+  }
+}
+class Plum extends Base {
+  four() {
+    return 4;
+  }
+}
 function take(o) {
   let work = 0;
   for (let i = 0; i < 2; i++) work = (work + i) | 0;

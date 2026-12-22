@@ -56,4 +56,9 @@ console.log(lastSaid(library));
 console.log(construct(library), iterate(library), await wait(library));
 console.log(call(library), library.counted.calls);
 console.log(count({ isWordCharacter: code => code === 32 }), count(library));
-console.log(Object.keys(library).join(" "), typeof library.isWordCharacter, library.isWordCharacter.name, library.isWordCharacter.length);
+console.log(
+  Object.keys(library).join(" "),
+  typeof library.isWordCharacter,
+  library.isWordCharacter.name,
+  library.isWordCharacter.length,
+);

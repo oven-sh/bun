@@ -460,6 +460,12 @@ describe.skipIf(!hasTier)("code that spells nothing unusual still matters:", () 
       function g() { eval("function helper() { return 42 }"); function run() { return helper(); } return run(); }
       console.log(f(), g());`,
   });
+  for (const other of ["other.ts", "macro.ts"])
+    agrees(`a macro beside the entry, with ${other} in the working directory`, {
+      "src/main.ts": `import { place } from "./macro" with { type: "macro" }; console.log(place());`,
+      "src/macro.ts": `export const place = () => "beside the entry";`,
+      [other]: `export const place = () => "in the working directory";`,
+    });
   agrees("objects that look like the attributes of a macro", {
     "main.mjs": `import "./a.mjs"; import "./b.mjs"; console.log({ type: "macro" }, { "type": "macro", });`,
     "a.mjs": `console.log("a1"); await 0; console.log("a2");`,

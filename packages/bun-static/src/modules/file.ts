@@ -162,7 +162,7 @@ async function bundleAlone(path: string, text: string) {
 }
 
 /** The transpiler does not know where the file is, so it could not find the macro. */
-const IMPORTS_MACRO =
+export const IMPORTS_MACRO =
   /\b(with|assert)["']?([\s:]|\/\*([^*]|\*(?!\/))*\*\/|\/\/.*[\r\n])*\{[^{}]*\btype["']?\s*:\s*["']macro["']|\bfrom\s*["']macro:/;
 
 /** As Bun prints `import source`, with its variable and its path, and `import.source()`. */

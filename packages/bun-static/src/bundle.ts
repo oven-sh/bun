@@ -32,6 +32,7 @@ import {
 import {
   assignsFields,
   define,
+  IMPORTS_MACRO,
   isTarget,
   isUnfinished,
   loaderOf,
@@ -728,6 +729,8 @@ async function transpileAlone(entry: string, open: boolean) {
   const transpiler = new Bun.Transpiler(options);
   const text = await Bun.file(entry).text();
   if (text.length > 10 * LARGE_FILE && HIDES_IMPORTS.test(text)) return;
+  // The transpiler looks for a macro from the working directory.
+  if (dirname(entry) !== process.cwd() && text.includes("macro") && IMPORTS_MACRO.test(text)) return;
   const isOdd = /\.c?js$/.test(entry) && text.length < LARGE_FILE && ODD_NAMES.test(text);
   const origins = transpileEntry(entry, isOdd ? respell(text) : text, options);
   const alone = origins.text;

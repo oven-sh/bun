@@ -793,6 +793,7 @@ const textOfNativeFunction = name =>
 function bind(self, ...bound) {
   const target = this;
   if (typeof target !== "function") throwTypeError("|this| is not a function inside Function.prototype.bind");
+  if (needsRealBinding(target)) return engine("bind", target, self, ...bound);
   const f = !canConstruct(target)
     ? bound.length
       ? (...args) =>
@@ -806,6 +807,15 @@ function bind(self, ...bound) {
         return bound.length ? callWith(target, self, ...bound, ...args) : callWith(target, self, ...args);
       };
   return (markBound(f, target, bound.length), f);
+}
+/** The engine finds the realm of a function past its own bound ones, but not past a wrapper. */
+const needsRealBinding = f => false;
+__native(needsRealBinding, f => isExotic(f) && engineLeads && mayPassOtherRealm(f));
+function mayPassOtherRealm(f) {
+  "use shared";
+  "use rare";
+  while (isProxy(f)) f = f.$$target;
+  return $is(f, "host") && $c_host_origin(idOf(f) | 0) !== Origin.MAIN;
 }
 const canConstruct = f => (f.$$boundTarget ? canConstruct(f.$$boundTarget) : !!f.prototype && !f[Symbol.toStringTag]);
 const markBound = (f, target) =>
@@ -827,7 +837,7 @@ __native(markBound, (f, target, count) => {
   );
   $c_dyn_put(f, "name", `bound ${textOnly(target.name)}`, UNLISTED | READ_ONLY);
   f.$$boundTarget = target;
-  const proto = $is(target, "host") && !foreignTargetOf(target) ? Function.prototype : prototypeOf(target);
+  const proto = $is(target, "host") && !__mentions.vm ? Function.prototype : prototypeOf(target);
   if (proto !== Function.prototype) $c_dyn_set_prototype(f, proto);
 });
 

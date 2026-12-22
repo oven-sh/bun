@@ -319,7 +319,6 @@ function bridge(roots, units, open) {
       if (b) Reflect.get(file, "size");
       return file;
     }
-    if (kind === "bound") return newWrapper(binding.blankBeside(a, b), id);
     if (kind === "twin") return memberAt(a, b);
     if (kind === "promise") return unsubscribed[unsubscribed.push(Promise.withResolvers()) - 1].promise;
     if (kind === "timer" && b) (OPERATIONS.startTimer(a, ...JSON.parse(b)), c && (timers.get(a)._idleStart -= c));
@@ -1492,6 +1491,7 @@ function bridge(roots, units, open) {
     ];
     const kept = new Set([...language, ...language.map(C => C.prototype), Iterator.prototype]);
     const { env, getBuiltinModule } = process;
+    const { bind } = Function.prototype;
     let evaluate;
     /** In a chain of frames of node:async_hooks, the "storage" whose value is the static context. */
     const STORAGE = {};
@@ -1545,8 +1545,8 @@ function bridge(roots, units, open) {
         Reflect.set(o, key, value ?? first);
       },
       plain: () => ({}),
-      /** That of objects or functions, in the realm that the object leads to. */
-      prototypeBeside: (o, isFunction) => Object.getPrototypeOf(binding.blankBeside(o, isFunction || undefined)),
+      prototypeBeside: binding.prototypeBeside,
+      bind: (f, ...args) => Reflect.apply(bind, f, args),
       subscribe(module, name, f) {
         const channel = process.getBuiltinModule(module).channel(name);
         // All of them have the same one.

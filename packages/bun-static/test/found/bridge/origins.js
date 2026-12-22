@@ -32,6 +32,24 @@ for (const code of [
 const ofMainRealm = vm.runInThisContext("(function () {}).bind()");
 console.log(Object.getPrototypeOf(Reflect.construct(Base, [], ofMainRealm)) === Object.prototype);
 
+// Bound functions and proxies of either realm may lie in between.
+const layers = [f => bind.call(f), f => new Proxy(f, {}), inside("f => f.bind()"), inside("f => new Proxy(f, {})")];
+const awaiters = [inside, vm.runInThisContext].map(run => run("async then => await { then }"));
+const tests = inside("(x, C) => { try { return x instanceof C; } catch (error) { return error.name; } }");
+const realms = [];
+for (const layer of layers) {
+  const F = inside("(function (f) { f?.(f instanceof Function); })");
+  const C = bind.call(layer(F));
+  console.log("layered", isInside(construct(inside("Array"), C)), tests(new F(), C));
+  realms.push(...awaiters.map(wait => wait(C)));
+}
+realms.push(awaiters[0](bind.call(layers[3](f => f(isInside(f))))));
+Promise.all(realms).then(list => process.on("exit", () => console.log(list.join())));
+for (const f of [() => {}, vm.runInThisContext("() => {}")]) {
+  Object.setPrototypeOf(f, null);
+  console.log([f, inside("f => new Proxy(f, {})")(f)].map(target => Object.getPrototypeOf(bind.call(target)) === null));
+}
+
 const listener = inside(
   "var seen = []; () => ({ then: (f, g) => seen.push(typeof f, g instanceof Function, g.name, g.length) })",
 );

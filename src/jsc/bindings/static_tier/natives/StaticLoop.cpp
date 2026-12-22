@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <deque>
 #include <list>
+#include <map>
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -246,6 +247,7 @@ struct Job : std::vector<Argument> {
     using vector::vector;
     // A call that has to wait for a pipe leaves its progress here, and is made again when the pipe is ready. Meanwhile it has no thread.
     void* suspended = nullptr;
+    int watched = -1;
     std::list<Job>::iterator place;
 };
 static thread_local Job* jobOfThread;
@@ -269,6 +271,9 @@ struct Pool {
     std::condition_variable allAreTaken;
     unsigned threads = 0, idle = 0, paused = 0;
     int signal = -1;
+    // For Bun__StaticLoop__watch: a poller within that of the loop, and the last job that it got for each descriptor.
+    std::atomic<int> watches = -1;
+    std::map<int, Job*> watcherOf;
 };
 static Pool& pool()
 {
@@ -442,10 +447,48 @@ extern "C" void Bun__StaticLoop__resume(Job* job)
     findThread(locker);
 }
 
+// If no thread can be started to wait for the descriptor of a suspended job, the loop does. Returns an errno.
+extern "C" int Bun__StaticLoop__watch(Job* job, int fd, bool writes)
+{
+    std::unique_lock locker(pool().lock);
+    if (pool().watches < 0) {
+        int watches = aboveStdio(epoll_create1(EPOLL_CLOEXEC));
+        if (watches < 0)
+            return errno;
+        // The loop takes it for the signal.
+        epoll_event event { EPOLLIN, { .u64 = ownMark | takesStaleInput | static_cast<uint32_t>(pool().signal) } };
+        if (int error = epoll_ctl(poller(), EPOLL_CTL_ADD, watches, &event) ? errno : 0)
+            return close(watches), error;
+        pool().watches = watches;
+    }
+    epoll_event event { (writes ? EPOLLOUT : EPOLLIN) | EPOLLONESHOT, { .ptr = job } };
+    if (epoll_ctl(pool().watches, EPOLL_CTL_ADD, fd, &event))
+        return errno;
+    pool().watcherOf[job->watched = fd] = job;
+    return 0;
+}
+
+static void resumeWatched()
+{
+    epoll_event event;
+    // One at a time, since a job that runs on this thread may take the input or the room of the next.
+    for (int left = 64; left && epoll_wait(pool().watches, &event, 1, 0) == 1; left--) {
+        auto* job = static_cast<Job*>(event.data.ptr);
+        std::unique_lock locker(pool().lock);
+        // The program may have closed the descriptor, and its number may be that of another job by now.
+        if (auto last = pool().watcherOf.find(job->watched); last != pool().watcherOf.end() && last->second == job)
+            epoll_ctl(pool().watches, EPOLL_CTL_DEL, job->watched, nullptr), pool().watcherOf.erase(last);
+        locker.unlock();
+        Bun__StaticLoop__resume(job);
+    }
+}
+
 static void setJobSignal() { eventfd_write(pool().signal, 1); }
 // Only a result that finds no other sets the signal, so whoever clears it has to take them all, or set it again.
 static Value takeJob(bool clearsSignal)
 {
+    if (clearsSignal && pool().watches >= 0)
+        resumeWatched();
     if (eventfd_t count; clearsSignal)
         eventfd_read(pool().signal, &count);
     std::unique_lock locker(pool().lock);

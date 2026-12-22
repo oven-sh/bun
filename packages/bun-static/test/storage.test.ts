@@ -172,6 +172,40 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       { UV_THREADPOOL_SIZE: "8" },
     ));
 
+  // The limit does not hold for root.
+  const testOfLimit = test.skipIf(!Bun.which("prlimit") || process.getuid?.() === 0);
+  testOfLimit.each([0, 1])(
+    "reads and writes wait when no thread can be started, and the pool has %d",
+    async threads => {
+      using directory = tempDir("bun-static-storage", {
+        "main.mjs": `import fs from "node:fs";
+      const names = Array.from({ length: 100 }, (_, n) => "fifo" + n);
+      Bun.spawnSync(["mkfifo", ...names]);
+      const fds = names.map(name => fs.openSync(name, "r+"));
+      if (${threads}) await fs.promises.readdir(".", { recursive: true });
+      console.log(Bun.spawnSync(["prlimit", "--nproc=1", "--pid=" + process.pid]).exitCode);
+      const reads = fds.map(fd => Bun.file(fd).slice(0, 2).text());
+      for (const piece of "ab") {
+        await fs.promises.readdir(".", { recursive: true });
+        await Bun.sleep(1);
+        fs.writeSync(fds.at(-1), piece);
+      }
+      console.log(await reads.pop());
+      for (const fd of fds) fs.writeSync(fd, "cd");
+      console.log(...new Set(await Promise.all(reads)));
+      const pairs = names.slice(0, 4).flatMap((name, n) => {
+        const writer = Bun.file(fs.openSync(name, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+        const write = () => Bun.write(writer, Buffer.alloc(1e6));
+        return [Bun.file(fds[n]).slice(0, 2e6).bytes().then(bytes => bytes.length), write(), write()];
+      });
+      console.log(...new Set(await Promise.all(pairs)));`,
+      });
+      await build(`${directory}/main.mjs`, `${directory}/main`);
+      const stdout = "0\nab\ncd\n2000000 1000000\n";
+      expect(await run(["timeout", "30", `${directory}/main`])).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+    },
+  );
+
   test("several writes wait for one descriptor", () =>
     expectOutput(
       `import fs from "node:fs";

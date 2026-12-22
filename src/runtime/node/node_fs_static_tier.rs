@@ -26,6 +26,7 @@ use crate::webcore::encoding::to_bun_string;
 unsafe extern "C" {
     safe fn Bun__StaticLoop__suspended() -> *mut *mut c_void;
     fn Bun__StaticLoop__resume(job: *mut c_void);
+    fn Bun__StaticLoop__watch(job: *mut c_void, fd: i32, writes: bool) -> i32;
 }
 
 #[repr(C)]
@@ -247,18 +248,22 @@ unsafe extern "C" fn Bun__StaticFiles__park(suspended: *mut Suspended, job: *mut
             return true;
         }
         Err(error) if error.syscall != sys::Tag::pthread_create => it.outcome = Err(error),
-        Err(_) => match it.progress {
-            Progress::Read(_) => wait_here(it.wait.fd(), libc::POLLIN),
-            Progress::Written(_) => wait_here(it.wait.fd(), libc::POLLOUT),
-        },
+        Err(_) => {
+            let writes = matches!(it.progress, Progress::Written(_));
+            // SAFETY: the job is suspended, and this thread is done with it unless there is an error.
+            match unsafe { Bun__StaticLoop__watch(job, it.wait.fd().native(), writes) } {
+                0 => return true,
+                errno => it.outcome = Err(sys::Error::from_code_int(errno, sys::Tag::epoll_ctl)),
+            }
+        }
     }
     false
 }
 
-fn wait_here(fd: Fd, events: i16) {
+fn wait_for_room(fd: Fd) {
     let mut asked = libc::pollfd {
         fd: fd.native(),
-        events,
+        events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: there is one of them.
@@ -412,7 +417,7 @@ fn write_rest(
                 Suspended::put(wait, Progress::Written(count));
                 return Ok(());
             }
-            wait_here(fd, libc::POLLOUT);
+            wait_for_room(fd);
         }
         if count >= bytes.len() {
             break;

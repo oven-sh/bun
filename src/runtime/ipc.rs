@@ -480,10 +480,11 @@ mod json {
 
     #[cold]
     fn parse_failure(line: &[u8]) -> IPCDecodeError {
-        if strings::element_length_utf8_into_utf16(line) > BunString::max_length() {
+        const MAX_QUOTED_BYTES: usize = 100;
+        if BunString::utf16_transcode_too_long(line) {
             return IPCDecodeError::TooLong;
         }
-        let start = strings::truncate_to_char_boundary(line, 100);
+        let start = strings::truncate_to_char_boundary(line, MAX_QUOTED_BYTES);
         let ellipsis = if start.len() < line.len() { "..." } else { "" };
         let start = EscapeControlChars(quote(start));
         IPCDecodeError::InvalidJson(format!("{start}{ellipsis}"))
@@ -990,7 +991,7 @@ impl SendQueueOwner {
 
     fn report_invalid_json(self, start: &str) -> JsResult<()> {
         match self {
-            // Unlike in Node.js, a child can't end its parent.
+            // Unlike in Node.js, this does not end the parent.
             SendQueueOwner::Subprocess(p) => {
                 // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
                 let pid = unsafe { p.as_ref() }.pid();
@@ -999,6 +1000,11 @@ impl SendQueueOwner {
                     pid,
                     start
                 );
+                Ok(())
+            }
+            // A restart of --watch can fall in the middle of a line, and an uncaught error stops the timers until the next save.
+            SendQueueOwner::Instance if VirtualMachine::get().is_watcher_enabled() => {
+                bun_core::warn!("Closed the IPC channel: {} is not valid JSON", start);
                 Ok(())
             }
             SendQueueOwner::Instance => {

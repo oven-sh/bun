@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 
 test("child_process ipc", async () => {
   const output = await $`${bunExe()} ${import.meta.dir}/fixtures/ipc_fixture.js`.text();
@@ -18,12 +18,12 @@ test("child_process ipc", async () => {
 describe.concurrent.each([
   ["fork()", `const isChild = !!process.send, fork = () => require("child_process").fork(__filename);`],
   ["cluster", `const isChild = require("cluster").isWorker, fork = () => require("cluster").fork().process;`],
-])("%s: a message that does not parse", (_, setup) => {
+])("%s: a message that does not parse", (kind, setup) => {
   // The second message is a blank line.
   const send = to => `${to}.send(1); ${to}.send({ toJSON() {} }); ${to}.send(2);`;
   const error = `SyntaxError: IPC message "" is not valid JSON`;
 
-  async function run(inChild, inParent) {
+  async function run(inChild, inParent, beforeFork = "") {
     using dir = tempDir("ipc-does-not-parse", {
       "main.js": `
         ${setup}
@@ -31,6 +31,7 @@ describe.concurrent.each([
           process.on("message", message => console.log("child got", message));
           ${inChild}
         } else {
+          ${beforeFork}
           const child = fork();
           child.on("message", message => console.log("parent got", message));
           child.on("exit", code => console.log("child exit", code));
@@ -72,6 +73,16 @@ describe.concurrent.each([
     );
     expect(stdout).toEqual(["child got 1", "child exit 0"]);
     expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
+  // A worker exits on 'disconnect'. On Windows the process that has the channel only starts the one that runs the file.
+  const testWatched = test.skipIf(kind === "cluster" || isWindows).each(["--watch", "--hot"]);
+  testWatched("is a warning in a child under %s, whose timers go on", async flag => {
+    const inChild = `process.on("disconnect", () => setTimeout(() => process.reallyExit(5)));`;
+    const { stdout, stderr, exitCode } = await run(inChild, send("child"), `process.execArgv.push("${flag}");`);
+    expect(stdout).toEqual(["child got 1", "child exit 5"]);
+    expect(stderr).toBe(`warn: Closed the IPC channel: "" is not valid JSON\n`);
     expect(exitCode).toBe(0);
   });
 

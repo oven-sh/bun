@@ -457,7 +457,7 @@ describe("ipc mode advanced", () => {
     ["02ffffffff", "IPC message is too long.\n"],
   ])("a child says why it closes the channel on %s, and goes on", async (hex, reason) => {
     const source = `process.on("message", () => {}); process.on("disconnect", () => console.log("disconnect"));`;
-    const child = nodeSpawn(bunExe(), ["-e", source], {
+    using child = nodeSpawn(bunExe(), ["-e", source], {
       env: { ...bunEnv, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "advanced" },
       stdio: ["ignore", "pipe", "pipe", "pipe"],
     });

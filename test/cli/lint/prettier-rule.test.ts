@@ -567,7 +567,9 @@ describe.concurrent("prettier/prettier", () => {
       });
 
       test("behind a byte order mark", async () => {
-        expect((await fixed("\uFEFF" + b + off + c + m + use, format)).replace("\uFEFF", "")).toBe(b + off + c + m + use);
+        expect((await fixed("\uFEFF" + b + off + c + m + use, format)).replace("\uFEFF", "")).toBe(
+          b + off + c + m + use,
+        );
       });
 
       test("in an oxlint config", async () => {

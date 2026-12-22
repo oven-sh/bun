@@ -1,20 +1,27 @@
 // clang-format off
 // A result that the engine has just made and does not keep crosses as a copy. What is not plain data in it stays a handle.
+// So does what has strings for which there is no room now, since a read of those can collect or throw.
 
 // As in protocol.js.
 enum class Gift { List, Record, Fulfilled, Promise, Buffer, Bytes, ArrayBuffer };
 constexpr u64 GIFT_TAG = 31, MAX_GIFT_DEPTH = 16, MAX_GIFT_BYTES = 64 << 20, MAX_GIFT_ITEMS = 4 << 20;
 
+INLINE B fits_now(u64 bytes) { return LIKELY(!bytes) || (bytes < HEAP_END && has_room(bytes)); }
 static B is_plain_record(JSObject* o) {
   auto* structure = o->structure();
   B is_plain = o->type() == JSC::FinalObjectType && o->getPrototypeDirect() == BRIDGE.realm->objectPrototype() && structure->canPerformFastPropertyEnumeration();
-  if (is_plain) structure->forEachProperty(BRIDGE.realm->vm(), [&](auto& entry) { return is_plain = !entry.attributes() && !entry.key()->isSymbol() && o->getDirect(entry.offset()); });
-  return is_plain;
+  u64 room = 0;
+  if (is_plain) structure->forEachProperty(BRIDGE.realm->vm(), [&](auto& entry) {
+    JSValue x = entry.attributes() || entry.key()->isSymbol() ? JSValue() : o->getDirect(entry.offset());
+    return is_plain = x && (room += room_to_cross(x), true);
+  });
+  return is_plain && fits_now(room);
 }
 static B is_plain_list(JSObject* o) {
   if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure())) return false;
-  for (u32 n = uncheckedDowncast<JSC::JSArray>(o)->length(); n--;) if (!o->canGetIndexQuickly(n)) return false;
-  return true;
+  u64 room = 0;
+  for (u32 n = uncheckedDowncast<JSC::JSArray>(o)->length(); n--; room += room_to_cross(o->getIndexQuickly(n))) if (!o->canGetIndexQuickly(n)) return false;
+  return fits_now(room);
 }
 static void put_gift(JSValue x, u64 depth) {
   JSObject* o = x.getObject();
@@ -31,7 +38,7 @@ static void put_gift(JSValue x, u64 depth) {
     for (u32 n = 0; n < length; n++) put_gift(o->getIndexQuickly(n), depth);
   } else if (depth == 1 && o->structure() == BRIDGE.realm->promiseStructure()) {
     auto* promise = uncheckedDowncast<JSC::JSPromise>(o);
-    promise->status() == JSC::JSPromise::Status::Fulfilled ? (start(Gift::Fulfilled), put_gift(promise->result(), depth)) : (start(Gift::Promise), put_value(x));
+    promise->status() == JSC::JSPromise::Status::Fulfilled && fits_now(room_to_cross(promise->result())) ? (start(Gift::Fulfilled), put_gift(promise->result(), depth)) : (start(Gift::Promise), put_value(x));
   } else if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o); (o->type() == JSC::Uint8ArrayType || (buffer && !buffer->isShared())) && bytes_behind(o) <= MAX_GIFT_BYTES) {
     start(buffer ? Gift::ArrayBuffer : o->getPrototypeDirect() == BRIDGE.realm->typedArrayPrototype(JSC::TypeUint8) ? Gift::Bytes : Gift::Buffer);
     put(bytes_behind(o));

@@ -573,6 +573,7 @@ function bridge(roots, units, open) {
     const next = weight() + EARLY_ALLOWANCE / 4;
     return mayBeEarly && next < reliefLimit ? next : reliefLimit;
   }
+  const isTooLong = x => typeof x === "string" && x.length >= 2 ** 19 && binding.isTooLong(x);
   const refuseLength = follower => request(Op.SETTLED, follower, false, new RangeError("Out of memory"));
   const unsubscribed = [];
   function follow() {
@@ -1536,13 +1537,11 @@ function bridge(roots, units, open) {
     watch: (promise, follower = promise, isGift) =>
       void promise.then(
         value =>
-          typeof value === "string" && value.length >= 2 ** 29
+          isTooLong(value)
             ? refuseLength(follower)
             : request(Op.SETTLED, follower, true, isGift ? binding.give(value) : value),
         reason =>
-          typeof reason === "string" && reason.length >= 2 ** 29
-            ? refuseLength(follower)
-            : request(Op.SETTLED, follower, false, withStack(reason)),
+          isTooLong(reason) ? refuseLength(follower) : request(Op.SETTLED, follower, false, withStack(reason)),
       ),
     iteratesElements: o => o[Symbol.iterator] === Uint8Array.prototype.values,
     iteratorOf: (o, method = o[Symbol.iterator]) =>

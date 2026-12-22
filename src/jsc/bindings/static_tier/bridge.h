@@ -109,6 +109,8 @@ struct Bridge {
   WTF::Vector<JSC::Strong<JSObject>> recently_sent;
   // See `host_stops_loop`.
   u64 late_turns { 0 };
+  // See `program_has_room`.
+  u64 wanted_room { 0 };
   u64 round { 1 }, depth { 0 }, weight { 0 }, limit { 0 }, page_limit { 2 * state.used_pages + SPARE_PAGES };
   Lock lock;
   // The strings and buffers whose bytes the engine uses.
@@ -668,11 +670,16 @@ INLINE JSValue engine_primitive(V x) {
 }
 static JSValue follow_plan(JSObject* leaves);
 static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name);
+// The program's own string, if that is where a long one has come from.
+INLINE P original_of_long(StringImpl* text) {
+  if (P s = R_P(BRIDGE.atoms.get(text))) return s;
+  for (auto& entry : BRIDGE.long_strings) if (text == entry.text.impl() && entry.string) return entry.string;
+  return nullptr;
+}
 static void put_text(const String& text) {
   // Keys are atoms on both sides.
   B is_key = text.length() - 1 < 64 && text.impl()->isAtom();
-  P s = is_key || text.length() >= 1024 ? R_P(BRIDGE.atoms.get(text.impl())) : nullptr;
-  if (text.length() >= 1024) for (auto& entry : BRIDGE.long_strings) if (!s && text.impl() == entry.text.impl()) s = entry.string;
+  P s = is_key ? R_P(BRIDGE.atoms.get(text.impl())) : text.length() >= 1024 ? original_of_long(text.impl()) : nullptr;
   if (!s && (s = str_of(text), is_key))
     if (P atom = interned(s); atom != s) constant(s = atom);
   BRIDGE.incoming.append(Bridge::Item { 0, s });
@@ -717,8 +724,30 @@ static void prepare_object(JSObject* o) {
   scope.clearExceptionExceptTermination();
   if (has_mark && has_mark.isFalse() && as_compiled(o)) unmarked_for(form_of_host(o)) = form_of_host(o);
 }
-// The engine's strings may be four times as long.
-INLINE B is_too_long(JSValue x) { return x.isCell() && (x.isString() ? JSC::asString(x)->length() : x.isSymbol() ? JSC::asSymbol(x)->uid().length() + 1 : 0) >= MAX_LENGTH; }
+RARE u64 room_for_long(JSValue x, u64 length) {
+  // The engine's strings may be four times as long.
+  if (length >= MAX_LENGTH) return HEAP_END;
+  if (x.isSymbol()) return 0;
+  auto* text = JSC::asString(x)->tryGetValueImpl();
+  return text && original_of_long(text) ? 0 : PAGE + 16 + (length << !JSC::asString(x)->is8Bit());
+}
+// In bytes of the program's heap, or 0 if that is too little to ask for.
+INLINE u64 room_to_cross(JSValue x) {
+  u64 length = !x.isCell() ? 0 : x.isString() ? JSC::asString(x)->length() : x.isSymbol() ? JSC::asSymbol(x)->uid().length() + 1 : 0;
+  return LIKELY(length < (STRESSING ? 16 : 1 << 19)) ? 0 : room_for_long(x, length);
+}
+// Nothing collects on the engine's stack, so `host_switch` does it. This comes before the message is started.
+RARE B program_has_room(u64 bytes) {
+  if (bytes >= HEAP_END) return false;
+  if (!STRESSING && !lacks_pages_for(bytes + ROOM_FOR_ERROR)) return true;
+  void* waiting = engineStack;
+  BRIDGE.wanted_room = bytes, switchStack(&engineStack, nullptr, [] { return programStack; });
+  return engineStack = waiting, has_room(bytes);
+}
+INLINE B is_too_long(JSValue x) {
+  u64 bytes = room_to_cross(x);
+  return UNLIKELY(bytes) && !program_has_room(bytes);
+}
 static void put_gift(JSValue, u64 depth);
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
@@ -827,9 +856,9 @@ static void* serve(void) {
   if (exception && is_question && !exception->value().isString()) die("unsupported: a question that the engine could not take");
   if (exception) result = exception->value();
   B throws = exception;
+  if (UNLIKELY(BRIDGE.lent > lent || BRIDGE.loans.size() > loans)) reclaim(lent, loans);
   if (UNLIKELY(is_too_long(result)))
     throws = true, result = is_question ? JSValue(JSC::jsString(BRIDGE.realm->vm(), String("RangeError  Out of memory"_s))) : JSC::createOutOfMemoryError(BRIDGE.realm);
-  if (UNLIKELY(BRIDGE.lent > lent || BRIDGE.loans.size() > loans)) reclaim(lent, loans);
   if (JSObject* o = result.getObject(); o && !hands_back(o) && UNLIKELY(o->isErrorInstance()) && (exception || word != Word::Get) && !static_id(o).isNumber()) note_crossing(o, true);
   if (UNLIKELY(result.isSymbol())) prepare_symbol(JSC::asSymbol(result));
   if (JSObject* o = result.getObject(); o && o != BRIDGE.gift) prepare_object(o);
@@ -915,6 +944,7 @@ BINDING(resume) {
   return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(Natives::Guest::isIdle())), await_reply([] { return programStack; });
 }
 BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
+BINDING(isTooLong) { return JSC::jsBoolean(is_too_long(ARGUMENT(0))); }
 BINDING(isJobOfPause) { return JSC::jsBoolean(is_job_of_pause()); }
 INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto value_at) {
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
@@ -923,16 +953,18 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   if (BRIDGE.is_answering) return JSC::throwTypeError(realm, scope, "Statically compiled code cannot be called here"_s), JSValue();
   // No request of the program ends behind what a job of the engine does to a copy. That may still be reading its operands.
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size()) && !BRIDGE.depth && !BRIDGE.start && (op < NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) reclaim(0, 0);
+  u64 room = 0;
   for (u64 n = 0; n < count; n++) {
     JSValue x = value_at(n);
     if (n && x.isObject()) hands_back(JSC::asObject(x));
     if (JSObject* o = x.getObject(); o && o != BRIDGE.gift) prepare_object(o);
     if (!x.isCell() || x.isObject()) continue;
-    // An error would give a script the main realm.
-    if (UNLIKELY(is_too_long(x))) return BRIDGE.has_realms ? JSC::throwException(realm, scope, JSC::jsString(realm->vm(), String("Out of memory"_s))) : JSC::throwOutOfMemoryError(realm, scope), JSValue();
-    if (UNLIKELY(x.isSymbol())) prepare_symbol(JSC::asSymbol(x));
+    room += room_to_cross(x);
+    if (UNLIKELY(x.isSymbol()) && room < HEAP_END) prepare_symbol(JSC::asSymbol(x));
   }
   RETURN_IF_EXCEPTION(scope, {});
+  // An error would give a script the main realm.
+  if (UNLIKELY(room) && !program_has_room(room)) return BRIDGE.has_realms ? JSC::throwException(realm, scope, JSC::jsString(realm->vm(), String("Out of memory"_s))) : JSC::throwOutOfMemoryError(realm, scope), JSValue();
   start_message();
   JSValue id = count && value_at(0).isObject() ? static_id(JSC::asObject(value_at(0))) : JSC::jsUndefined();
   B is_shown = id.isNumber() && id.asNumber() < 0;
@@ -1208,7 +1240,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
-  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
+  X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
   X(originOf) X(callThen) X(blankBeside)
 #undef X
@@ -1228,6 +1260,10 @@ static void host_bytes(P bytes) { host_text(bytes); }
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++;
   switchStack(&programStack, engineStack, serve);
+  while (UNLIKELY(BRIDGE.wanted_room)) {
+    if (STRESSING) provoke();
+    has_room(std::exchange(BRIDGE.wanted_room, 0)), switchStack(&programStack, nullptr, [] { return engineStack; });
+  }
   if (UNLIKELY(careful_switches)) careful_switches--, scrub_stack();
   if (LIKELY(!BRIDGE.has_released_bytes.load(std::memory_order_relaxed))) return;
   Locker locker(BRIDGE.lock);
@@ -1333,7 +1369,7 @@ static B host_is_promise(u64 id) { return BRIDGE.hosts[id] && BRIDGE.hosts[id]->
 
 // Or a hole.
 static V host_primitive(JSValue x) {
-  if (auto* text = x.isString() ? JSC::asString(x)->tryGetValueImpl() : nullptr) return text->length() < MAX_LENGTH ? P_V(str_of(text)) : HOLE;
+  if (auto* text = x.isString() ? JSC::asString(x)->tryGetValueImpl() : nullptr) return str_fits(text->length(), !text->is8Bit()) ? P_V(str_of(text)) : HOLE;
   return x.isNumber() ? f64_V(purify(x.asNumber())) : x.isBoolean() ? 2 + x.isTrue() : x.isUndefinedOrNull() ? x.isNull() : HOLE;
 }
 // A primitive or a method that has been read before needs no request. Or a hole.

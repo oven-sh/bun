@@ -62,6 +62,14 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
       expect(await run(cwd, ["./main", name], { BUN_STATIC_KEEP_CLIENTS: "1" }), name).toBe("done\n");
   });
 
+  for (const without of ["inference", "closed,parts"])
+    test.skipIf(isASAN)("makes room for a string of the engine or throws, without " + without, async () => {
+      using cwd = tempDir("bun-static-moving", {});
+      await build(cwd, "crossing.mjs", "--without", without);
+      for (const name of (await run(cwd, ["./main"])).trim().split("\n"))
+        expect(await run(cwd, ["./main", name]), name).toBe("done\n");
+    });
+
   test.skipIf(isASAN)("keeps little more than what is alive", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "sizes.mjs", "--sealed");

@@ -134,6 +134,7 @@ pub struct Tokens {
 
 pub fn parse(text: &[u8], options: Options) -> Result<Tokens, ParserError> {
     let mut builder = TokenBuilder::new(text, 0, options);
+    builder.starts_document();
     root::render_with_renderer(text, options, Renderer { ptr: &mut builder })?;
     builder.finish()
 }
@@ -234,6 +235,8 @@ struct PendingDefinition {
 
 pub(crate) struct TokenBuilder<'a> {
     text: &'a [u8],
+    /// `Parser::first_line_beg`
+    first_line_beg: OFF,
     /// `Parser::code_indent_offset`
     code_indent: u32,
     ops: Vec<Op>,
@@ -269,6 +272,7 @@ impl<'a> TokenBuilder<'a> {
         };
         TokenBuilder {
             text,
+            first_line_beg: 0,
             code_indent: options.to_flags().code_indent_offset(),
             ops: Vec::new(),
             pool: OutputBuffer {
@@ -357,9 +361,14 @@ impl<'a> TokenBuilder<'a> {
         }
     }
 
+    /// `text` is not what is left of a document whose start has been released.
+    pub(crate) fn starts_document(&mut self) {
+        self.first_line_beg = (self.text.len() - helpers::skip_utf8_bom(self.text).len()) as OFF;
+    }
+
     fn line_start(&self, off: OFF) -> OFF {
         let before = &self.text[..off as usize];
-        strings::last_index_of_any(before, b"\r\n").map_or(0, |it| it as OFF + 1)
+        strings::last_index_of_any(before, b"\r\n").map_or(self.first_line_beg, |it| it as OFF + 1)
     }
 
     fn line_end(&self, off: OFF) -> OFF {

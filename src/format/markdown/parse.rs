@@ -508,7 +508,6 @@ struct Builder<'t> {
     /// The definitions that aren't in the tree yet, by start offset.
     definitions: Vec<(u32, NodeId)>,
     next_definition: usize,
-    are_definitions_sorted: bool,
     segments: Vec<Segment>,
     unended: Option<Unended>,
     /// The containers that have ended since the last leaf block, each with the start of the line that ended it.
@@ -772,10 +771,6 @@ impl Builder<'_> {
 
     /// Adds the definitions that start before `offset` to the open container.
     fn add_definitions_before(&mut self, offset: u32) {
-        // The ones in front of a setext heading were reported first, out of order.
-        if !std::mem::replace(&mut self.are_definitions_sorted, true) {
-            crate::sort::sort_by_key(&mut self.definitions[..], |it| it.0);
-        }
         while let Some(&(start, node)) = self.definitions.get(self.next_definition)
             && start < offset
         {
@@ -2261,7 +2256,6 @@ pub(crate) fn parse_lines(
         lines: Vec::new(),
         definitions: Vec::new(),
         next_definition: 0,
-        are_definitions_sorted: false,
         segments: Vec::new(),
         unended: None,
         ended: Vec::new(),

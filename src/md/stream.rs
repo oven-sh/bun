@@ -315,6 +315,9 @@ impl<'a> Pass<'a> {
 
     pub fn render_to_tokens(self) -> Result<Tokens, ParserError> {
         let mut builder = TokenBuilder::new(self.text, self.state.open.beg, self.state.options);
+        if self.state.ref_def_budget.released_len == 0 {
+            builder.starts_document();
+        }
         self.render(&mut builder)?;
         builder.finish()
     }

@@ -80,6 +80,19 @@ test("a byte order mark is in the raw of the first token", () => {
   expect(tokens("﻿# a")).toMatchObject([{ type: "heading", raw: "﻿# a", text: "a" }]);
 });
 
+test.each(["-\ta\n\n    b", "1.\ta\n\n    b", ">\ta\n>\tb", "-\t\tc", "\tc"])(
+  "a byte order mark does not move the tab stops of %j",
+  text => {
+    const withoutMark = (it: unknown) => JSON.parse(JSON.stringify(it).replaceAll("\uFEFF", ""));
+    expect(withoutMark(tokens("\uFEFF" + text))).toEqual(tokens(text));
+
+    for (const document of ["\uFEFF" + text, `a\n\n\uFEFF${text}`]) {
+      const stream = Bun.markdown.tokensStream();
+      expect([...[...document].flatMap(it => stream.write(it)), ...stream.end()]).toEqual(tokens(document));
+    }
+  },
+);
+
 test("bytes that are not UTF-8", () => {
   expect(tokens(Buffer.from([0xff, 0x20, 0x2a, 0x61, 0x2a]))).toMatchObject([
     { raw: "� *a*", tokens: [{ text: "� " }, { type: "em", raw: "*a*", text: "a" }] },

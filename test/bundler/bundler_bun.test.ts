@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect } from "bun:test";
+import { rmSync } from "node:fs";
 import { isWindows } from "harness";
 import { itBundled } from "./expectBundled";
 
@@ -155,6 +156,33 @@ describe("bundler", () => {
     run: {
       exitCode: 1,
       validate({ stderr }) {
+        expect(stderr).toInclude("\nnote: missing sourcemaps for ");
+        expect(stderr).toInclude("\nnote: consider bundling with '--sourcemap' to get unminified traces\n");
+      },
+    },
+  });
+  itBundled("bun/TargetBunLinkedSourcemapMissingMap", {
+    target: "bun",
+    sourceMap: "linked",
+    outdir: "/out",
+    files: {
+      "/entry.ts": /* js */ `
+        if           (true) code();
+        function code() {
+                  throw new
+            Error("Hello World");
+        }
+      `,
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out/entry.js").toContain("//# sourceMappingURL=entry.js.map");
+      rmSync(api.join("/out/entry.js.map"));
+    },
+    run: {
+      file: "/out/entry.js",
+      exitCode: 1,
+      validate({ stderr }) {
+        expect(stderr).not.toInclude("Could not decode sourcemap");
         expect(stderr).toInclude("\nnote: missing sourcemaps for ");
         expect(stderr).toInclude("\nnote: consider bundling with '--sourcemap' to get unminified traces\n");
       },

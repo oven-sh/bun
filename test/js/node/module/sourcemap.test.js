@@ -247,6 +247,52 @@ test("error.stack of // @bun code with a truncated VLQ in sourceMappingURL warns
   expect(exitCode).toBe(1);
 });
 
+test("a sourceMappingURL that is not a data: URL is not reported as an inline map that failed to decode", async () => {
+  const run = async url => {
+    using dir = tempDir("sourcemap-not-inline", {
+      "entry.js": `// @bun\nthrow new Error("boom");\n//# sourceMappingURL=${url}\n`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", "entry.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return {
+      stdout,
+      decodeWarning: stderr.includes("Could not decode sourcemap"),
+      missingNote:
+        stderr.includes("note: missing sourcemaps for ") &&
+        stderr.includes("note: consider bundling with '--sourcemap' to get unminified traces"),
+      unmappedTrace: stderr.includes("error: boom") && stderr.includes("entry.js:2:"),
+      exitCode,
+    };
+  };
+
+  // 'g' is a truncated VLQ, so this map never decodes.
+  const corrupt = Buffer.from(
+    JSON.stringify({ version: 3, sources: ["a.ts"], sourcesContent: ["x"], names: [], mappings: "g" }),
+  ).toString("base64");
+
+  const [relative, absoluteUrl, upperCaseData] = await Promise.all([
+    // What `--sourcemap=linked` writes. The .map file does not exist.
+    run("entry.js.map"),
+    // What `--sourcemap=linked --public-path=...` writes.
+    run("https://cdn.example.com/entry.js.map"),
+    // The scheme of a URL is case-insensitive, so this is an inline map.
+    run(`DATA:application/json;base64,${corrupt}`),
+  ]);
+
+  const missing = { stdout: "", decodeWarning: false, missingNote: true, unmappedTrace: true, exitCode: 1 };
+  expect({ relative, absoluteUrl, upperCaseData }).toEqual({
+    relative: missing,
+    absoluteUrl: missing,
+    upperCaseData: { stdout: "", decodeWarning: true, missingNote: false, unmappedTrace: true, exitCode: 1 },
+  });
+});
+
 test("SourceMap sorts many mappings whose generated columns run backwards", async () => {
   const count = 80_000;
   // In a child process, which a timeout can end.

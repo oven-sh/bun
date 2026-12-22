@@ -321,6 +321,31 @@ console.log(old === require, old.main.require("os").EOL);`,
     "--without",
     "linker",
   ],
+  ...Object.fromEntries(
+    [[], ["--without", "parts"], ["--asset-naming", "[name].[ext]"]].map(flags => [
+      ["imported pages are served", ...flags].join(" "),
+      [
+        {
+          "server/main.mjs": `import home from "../home/index.html"; import icon from "../home/icon.svg";
+          const { default: other } = await import("./other/index.html");
+          const server = Bun.serve({ port: 0, routes: { "/": home, "/a/b": other }, development: false });
+          const get = async path => (await fetch(new URL(path, server.url))).text();
+          for (const page of [await get("/"), await get("/a/b")])
+            for (const [, path] of page.matchAll(/(?:src|href)="(.+?)"/g))
+              console.log((await get(path)).match(/"production"|NODE_ENV|bunfs|color|<svg|job.js/g));
+          console.log(await Bun.file(icon).text()); server.stop(true);`,
+          "home/index.html": `<link rel="stylesheet" href="./style.css"><img src="./icon.svg"><script type="module" src="./client.ts"></script>`,
+          "home/client.ts": `import icon from "./icon.svg"; console.log(process.env.NODE_ENV, icon, new Worker("./job.js"));`,
+          "home/job.js": `console.log("${SECRET}");`,
+          "home/style.css": `a { color: red }`,
+          "home/icon.svg": `<svg/>`,
+          "server/other/index.html": `<img src="./only.svg"><script type="module" src="../../home/client.ts"></script>`,
+          "server/other/only.svg": `<svg></svg>`,
+        },
+        ...flags,
+      ],
+    ]),
+  ),
   "workers by names that have to be resolved": [
     {
       "main.ts": `

@@ -183,6 +183,16 @@ describe.skipIf(!hasTier)("found in modules and scopes", () => {
     'new vm.Script("var declared = 3").runInThisContext(); console.log(globalThis.declared);',
   ])
     agrees(`a script shares the global variables: ${code}`, { "main.mjs": `import vm from "node:vm"; ${code}` });
+  agrees(
+    "a script without exports runs once if it is required and then imported",
+    {
+      "main.cjs": 'require("./setup.cjs"); import("./setup.cjs").then(() => console.log("imported"));',
+      "setup.cjs": 'console.log("runs");',
+      "package.json": "{}",
+    },
+    "--without",
+    "bundler",
+  );
   let finalizers = "if (n === 99) throw 0;";
   for (let depth = 0; depth < 30; depth++)
     finalizers = `for (const k of [1, 2]) { try { if (n === ${depth}) return [n]; if (n % 2) break; } finally { steps++; ${finalizers} } break; }`;

@@ -1,6 +1,7 @@
 // Decides which functions run in the engine, and what its half of the bridge has to know.
 import { isBuiltin } from "node:module";
 import { types } from "node:util";
+import { IMPORTS_OPERATORS, LOADS_OPERATORS } from "./bundle";
 import type { Bridge } from "./engines";
 import { keyOf, type Arm, type Class, type Instance } from "./infer";
 import { admits, keysOf, type Keys } from "./keys";
@@ -11,6 +12,7 @@ import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } f
 import { BrokenRule } from "./signatures";
 import { isHidden, type Key, type Snapshot } from "./snapshot";
 import { base, type Instr } from "./ssa";
+import type { ProgramText } from "./text";
 import { constantOf, instanceOf, isNever, NUMBER, STR } from "./types";
 import { unusualUse } from "./unusual";
 
@@ -779,6 +781,11 @@ export function engineSource(plan: Plan): string | undefined {
     paths.map(path => [path, markOfPath(path)]),
   );
 }
+/** Those of streams. Arrays have most of their names too, so these only count beside a module that brings the operators. */
+const mayUseOperators = (program: ProgramText) =>
+  program.has(/[."](toArray|drop|take)\b/) ||
+  (program.has(/\.(map|filter|flatMap|forEach|reduce|every|some|find)\b/) &&
+    (program.has(LOADS_OPERATORS) || program.has(IMPORTS_OPERATORS)));
 /** "names" are the globals and modules that the paths of built-ins start from. */
 export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: Builtins) {
   const units = [...snapshot.units.values()].map(unit => unit.text);
@@ -796,7 +803,12 @@ export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: 
   if (snapshot.parts?.hasSystem && program.has(/\("(node:)?ws"\)/)) required.unshift("ws");
   const givers = !snapshot.realm.__mentions.gifts ? undefined : snapshot.parts?.hasSystem ? [] : giversOfBun(program);
   const open = snapshot.open ? openSource(snapshot, builtins) : undefined;
-  return JSON.stringify({ roots: [...names], required, hasPlugins, units, givers, open } satisfies Bridge);
+  // The system library has streams of its own, but for those of a worker.
+  const getsStreams =
+    !snapshot.parts?.hasSystem || (program.has("worker_threads") && program.has(/\bstd(out|err): ?(true|!0)/));
+  const usesOperators = getsStreams && mayUseOperators(program);
+  const roots = [...names];
+  return JSON.stringify({ roots, required, hasPlugins, usesOperators, units, givers, open } satisfies Bridge);
 }
 
 /** An index of an array may come as text, from a match for one. The name of a method is mostly spelled. */

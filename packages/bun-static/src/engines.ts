@@ -17,6 +17,8 @@ export interface Bridge {
   /** AOT only keeps the modules that it sees by name. */
   required: string[];
   hasPlugins: boolean;
+  /** Those of streams, such as `toArray`. */
+  usesOperators: boolean;
   /** The text of the functions that could not be static. */
   units: string[];
   /** The members of Bun that do, if the program takes gifts at all. */
@@ -44,9 +46,9 @@ const OPERATIONS = {
 const spelled = (name: string) => name.replace(/^node:(?=(ws|undici)$)/, "");
 const rootAt = (name: string) => (name.includes(":") ? `require(${JSON.stringify(spelled(name))})` : name);
 
-function callOfBridge(givers: string, roots: string, units: string[], open: string) {
+function callOfBridge(givers: string, usesOperators: string, roots: string, units: string[], open: string) {
   const runtime = ["protocol.js", "engine.js"].map(f => readFileSync(ownFile("../runtime", f), "utf8"));
-  return `const __givers = ${givers};
+  return `const __givers = ${givers}, __usesOperators = ${usesOperators};
 const __later = f => f();
 const __module = name => process.getBuiltinModule(name);
 const __running = (() => {
@@ -59,7 +61,7 @@ export {};
 }
 
 /** The program for AOT that is only good for this one. */
-export function sourceOfBridge({ roots, required, hasPlugins, units, givers, open }: Bridge) {
+export function sourceOfBridge({ roots, required, hasPlugins, usesOperators, units, givers, open }: Bridge) {
   const entries = [
     ...roots.map(name => `[${JSON.stringify(name)}, () => ${rootAt(name)}]`),
     ...(hasPlugins ? [`["", () => Bun.plugin]`] : []),
@@ -71,6 +73,7 @@ export function sourceOfBridge({ roots, required, hasPlugins, units, givers, ope
   ];
   return callOfBridge(
     givers ? `[${givers}]` : "false",
+    `${usesOperators}`,
     `new Map([${entries}])`,
     units,
     open
@@ -113,9 +116,9 @@ const PAGES = Array.from(
  * It begins with lists of words, each behind its size, since JSON would make the engine start slower.
  * Where the built-ins of each mark begin comes next, and then those. Both stay in the file until they are needed.
  */
-function settingsOf({ roots, givers, open }: Bridge) {
+function settingsOf({ roots, givers, usesOperators, open }: Bridge) {
   const { named = [], keys = [], movers = [], operations = [] } = open ?? {};
-  const flags = [givers, open, open?.loadsCode, open?.postsMessages].map(flag => (flag ? "1" : "0"));
+  const flags = [givers, usesOperators, open, open?.loadsCode, open?.postsMessages].map(flag => (flag ? "1" : "0"));
   const marks = named.map(([mark]) => mark);
   const lists = [flags, roots, givers ?? [], marks, keys, movers, operations];
   if (!lists.flat().every(word => /^[ -~]{1,126}$/.test(`${word}`))) return;
@@ -138,6 +141,7 @@ function generalSource(roots: string[], modules: string[], operations: object) {
   );
   const bridge = callOfBridge(
     '__hasGivers === "1" && __giverPaths.map(path => path.split(".").reduce((o, key) => o[key], { Bun }))',
+    '__hasOperators === "1"',
     "{ has: name => __roots.includes(name), get: name => (__rootName = name, __root) }",
     [],
     '__isOpen === "1" ? __open() : undefined',
@@ -164,7 +168,7 @@ function __list() {
   return words;
 }
 const [__flags, __roots, __giverPaths, __marks, __keys, __movers, __operations] = [${"__list(),".repeat(7)}];
-const [__hasGivers, __isOpen, __loadsCode, __postsMessages] = __flags;
+const [__hasGivers, __hasOperators, __isOpen, __loadsCode, __postsMessages] = __flags;
 function __numberAt(at) {
   let number = 0;
   for (let n = 0; n < ${DIGITS}; n++) number = 10 * number + (__codeAt(at + n) & 15);

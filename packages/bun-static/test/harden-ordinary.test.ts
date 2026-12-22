@@ -401,3 +401,29 @@ for (const flags of [[], ["--without", "closed"]])
     flags,
     "RangeError\n".repeat(6) + "true\n",
   );
+
+for (const without of ["parts", "closed,parts"])
+  for (const [what, source] of Object.entries({
+    socket: `import net from "node:net";
+      import http from "node:http";
+      if (zero) http.get("");
+      const server = net.createServer(socket => socket.end("a")).listen(0, "127.0.0.1", async () => {
+        await net.connect(server.address().port, "127.0.0.1").map(x => x + "b").forEach(x => console.log(x));
+        server.close();
+      });`,
+    "secure socket": `import { TLSSocket } from "tls";
+      import "stream";
+      console.log(typeof new TLSSocket().filter, "reduce" in new TLSSocket());`,
+    cipher: `import { createCipheriv } from "node:crypto";
+      process.stdout.write("This loads them too.");
+      console.log(await createCipheriv("aes-128-ctr", Buffer.alloc(16), Buffer.alloc(16)).end("a").toArray());`,
+  }))
+    check(`a ${what} has the operators of streams, without ${without}`, source, ["--without", without]);
+
+check(
+  "the output of a worker has the operators of streams",
+  `import { Worker } from "node:worker_threads";
+  import "node:stream";
+  console.log(String(await new Worker("console.log(1)", { eval: true, stdout: true }).stdout.toArray()));`,
+  ["--without", "inference"],
+);

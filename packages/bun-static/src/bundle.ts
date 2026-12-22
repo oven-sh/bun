@@ -59,6 +59,10 @@ export const EMBEDDED = "/$bunfs/root/";
 export const LOADS_STREAMS =
   /(module|require)\("(node:)?(crypto|fs|http[2s]?|net|stream(\/promises)?|tls|zlib)"\)|__compiled_node_stream/;
 export const IMPORTS_STREAMS = "/* It imports streams. */";
+/** Loading one of these gives all streams their operators. */
+export const LOADS_OPERATORS =
+  /(module|require|import)\("(node:)?(http[2s]?|stream(\/promises)?|zlib)"\)|__compiled_node_stream/;
+export const IMPORTS_OPERATORS = "/* It imports operators. */";
 export const workerName = (n: number) => `static-worker-${n}.mjs`;
 
 export interface Bundle {
@@ -986,7 +990,9 @@ export async function flatten(
   const written = Object.entries(files.metafile?.inputs ?? {})
     .flatMap(([name, input]) => (/\.m?jsx?$/.test(name) ? input.imports : []))
     .flatMap(({ path, kind }) => (kind === "import-statement" ? `module("${path}")` : []));
-  const mark = !isCommonJS && LOADS_STREAMS.test(imports.concat(written).join("")) ? `\n${IMPORTS_STREAMS}\n` : "";
+  let mark = !isCommonJS && LOADS_STREAMS.test(imports.concat(written).join("")) ? `\n${IMPORTS_STREAMS}\n` : "";
+  const named = written.concat(links.map(s => `module("${s.source?.value}")`));
+  if (LOADS_OPERATORS.test(named.join(""))) mark += `\n${IMPORTS_OPERATORS}\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
   return { source: withDefaultMode(flat, files.origins), ...files };
 }

@@ -228,6 +228,8 @@ function bridge(roots, units, open) {
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
     if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(getBuiltinModule("tls").TLSSocket);
+    // Their streams get the operators from node:stream, which the program's import of that has not loaded here.
+    if (__usesOperators && /^(node:)?(crypto|net|tls|worker_threads)$/.test(name)) streams();
     if (open?.postsMessages) findSerializers(name.replace("node:", ""), module);
     if (__givers) findGivers(name.replace("node:", ""), module);
     if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);

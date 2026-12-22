@@ -1,3 +1,4 @@
+import EventEmitter from "node:events";
 import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
@@ -58,6 +59,21 @@ const CASES = {
       },
     };
     log(await new Response(init.body).text(), await new Request("http://a.test/", init).text());
+  },
+  oddEmitters() {
+    const { getMaxListeners, once, prependOnceListener, off } = EventEmitter.prototype;
+    for (const call of [
+      () => getMaxListeners.call(undefined),
+      () => once.call(undefined, "a", 1),
+      () => prependOnceListener.call(undefined, "a", 1),
+      () => off.call({ _events: null }, "a", log),
+      () => new EventEmitter({ captureRejections: true }).emit.name,
+    ])
+      try {
+        log(call());
+      } catch (error) {
+        log(error.code ?? error.message.split(" (")[0]);
+      }
   },
   zeroInRemovedPart() {
     try {

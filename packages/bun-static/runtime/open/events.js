@@ -12,7 +12,7 @@ function applyOptions(emitter, options) {
   emitter[CAPTURE] = true;
   emitter.emit = emitCapturing;
 }
-function emitCapturing(type, ...args) {
+const emitCapturing = function emit(type, ...args) {
   if (type === "error") return EventEmitter.prototype.emit.call(this, type, ...args);
   const listeners = listOfListeners(this._events?.[type]);
   const report = error => {
@@ -24,7 +24,7 @@ function emitCapturing(type, ...args) {
     if (instanceOf(result, Promise)) result.then(undefined, error => process.nextTick(report, error));
   }
   return listeners.length > 0;
-}
+};
 function monitorError(emitter, events, ...args) {
   for (const f of listOfListeners(events?.[EventEmitter.errorMonitor])) f.call(emitter, ...args);
 }

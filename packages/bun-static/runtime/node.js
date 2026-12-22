@@ -735,7 +735,7 @@ Object.assign(EventEmitter.prototype, {
   },
   constructor: EventEmitter,
   getMaxListeners() {
-    return this._maxListeners ?? defaultLimit();
+    return this?._maxListeners ?? defaultLimit();
   },
   emit(type, ...args) {
     const events = this._events;
@@ -754,15 +754,17 @@ Object.assign(EventEmitter.prototype, {
     return insertListener(this, type, listenerOnly(listener), true);
   },
   once(type, listener) {
-    return (this.on(type, onlyOnce(this, type, listenerOnly(listener))), this);
+    const wrapper = onlyOnce(this, type, listenerOnly(listener));
+    return (this.on(type, wrapper), this);
   },
   prependOnceListener(type, listener) {
-    return (this.prependListener(type, onlyOnce(this, type, listenerOnly(listener))), this);
+    const wrapper = onlyOnce(this, type, listenerOnly(listener));
+    return (this.prependListener(type, wrapper), this);
   },
   removeListener(type, listener) {
     listenerOnly(listener);
     const events = this._events;
-    const found = events?.[type];
+    const found = events === undefined ? undefined : events[type];
     if (found === undefined) return this;
     if (typeof found === "function") {
       if (found !== listener && found.listener !== listener) return this;

@@ -3,7 +3,9 @@
 function parseEnv(content) {
   if (typeof content !== "string") return $leaveToEngine("node:util.parseEnv", content);
   const [found, entries] = [$sys.variablesIn(content), []];
+  $prelude.needRoomToCopy(found.length / 2);
   for (let n = 0; n < found.length; n += 2) entries.push([found[n], found[n + 1]]);
+  $prelude.needRoomToCopy(entries.length);
   return Object.fromEntries(entries);
 }
 $provide("node:util.parseEnv", parseEnv);

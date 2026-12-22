@@ -326,6 +326,9 @@ template<TableKind kind> OUTLINE V copy_table(V o, V source) {
     if (ELEMENT(old, n) != HOLE) append_entry(t, ELEMENT(old, n), width ? +ELEMENT(old, n + 1) : 0, width);
   return keep(source), o;
 }
+// Whether the table of a set would have to double for the key, and cannot. It may collect.
+RARE B cannot_double_for(V t, V key) { return !search_table(t, normal_key(key), 0) && (2ul * LEN(t) > MAX_LENGTH / 8 || !has_room(32ul * LEN(t) + (1 << 20))); }
+INLINE B is_stuck(V t, V key) { return LEN(t) == EXTRA(t) >> 2 && LEN(t) >> 16 && cannot_double_for(t, key); }
 template<TableKind kind, Home home = IN_HEAP> OUTLINE V filled_table(SIX) {
   R proto = (&parts.map_prototype)[kind];
   NEED(kind == SET_TABLE ? is_sealed || look(proto, parts.add_key) == parts.set_add : kind == MAP_TABLE && (is_sealed || look(proto, parts.set_key) == parts.map_set));
@@ -343,7 +346,10 @@ template<TableKind kind, Home home = IN_HEAP> OUTLINE V filled_table(SIX) {
   if (is_copy) return copy_table<kind>(o, a);
   for (u32 n = 0; n < LEN(items); n++)
     if (V item = element_or_undefined(items, n); width) put_entry(o, kind, element_or_undefined(item, 0), element_or_undefined(item, 1));
-    else put_entry(o, kind, item, 0);
+    else if (UNLIKELY(n >> 16) && is_stuck(FIELD(o, 0), item)) {
+      too_long();
+      PROPAGATE;
+    } else put_entry(o, kind, item, 0);
   return keep(items), o;
 }
 template<TableKind kind> static V new_table(SIX) {

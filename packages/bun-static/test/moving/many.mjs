@@ -13,10 +13,14 @@ const list = (item, count) => `[${Buffer.alloc((item.length + 1) * count, item +
 function contentOf(name) {
   if (name === "parse") return list("[]", 8e6);
   if (name === "text") return `"${Buffer.alloc(5e6, "a")}"`;
+  if (/matches|escape/.test(name)) return list("0", 12e6);
   if (name.startsWith("fitting")) return list("0", 1e6);
   return list("0", name === "print" ? 67e6 : /entries|spread|assign|sources/.test(name) ? 2.2e6 : 4.1e6);
 }
 function apply(name, text) {
+  if (name === "matches") return [...text.matchAll(/0/g)];
+  if (name === "from-matches") return Array.from(text.matchAll(/0/g));
+  if (name === "escape") return RegExp.escape("字" + text);
   const value = name === "sources" ? JSON.parse(text, () => "a") : JSON.parse(text);
   if (name === "keys") return Object.keys(value);
   if (name === "names") return Object.getOwnPropertyNames(value);
@@ -42,5 +46,5 @@ if (name) {
   console.log(apply(name, "[0]")[0] !== undefined && ballast.every(x => !x[0]) ? "done" : "wrong");
 } else
   console.log(
-    "parse,sources,keys,names,entries,spread,text,assign,sort,print,fitting-values,fitting-assign,fitting-stringify",
+    "parse,sources,keys,names,entries,spread,text,assign,sort,print,matches,from-matches,escape,fitting-values,fitting-assign,fitting-stringify",
   );

@@ -4,7 +4,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import { StringDecoder } from "node:string_decoder";
-import { promisify } from "node:util";
+import { parseEnv, promisify } from "node:util";
 import vm from "node:vm";
 import zlib from "node:zlib";
 
@@ -19,6 +19,8 @@ function leave(megabytes) {
   } catch {}
   ballast.fill(null, -megabytes / 16);
 }
+const leaveExactly = megabytes => (Bun.gc(true), leave(megabytes), Bun.gc(true));
+const assignments = (length, separator) => Array.from({ length }, (_, n) => `_${n}=a`).join(separator);
 const textOf = (n, length) => (n + (n % 2 ? "é\n" : "字\n")).padEnd(16, ".").repeat(length / 16);
 function refuses(...actions) {
   for (const action of actions) {
@@ -165,6 +167,33 @@ const cases = {
     refuses(() => structuredClone(lists));
     ballast.fill(null);
     assert.equal(structuredClone(lists).length, 2 * MB);
+  },
+  "a set without room"() {
+    const [distinct, same] = [Array.from({ length: 6 * MB }, (_, n) => n), Array(6 * MB).fill(1)];
+    leaveExactly(32);
+    refuses(() => new Set(distinct));
+    assert.equal(new Set(same).size, 1);
+    ballast.fill(null);
+    assert.equal(new Set(distinct).size, 6 * MB);
+  },
+  "a cookie with many attributes"() {
+    const text = `a=b${Buffer.alloc(3 * MB, ";")}Secure`;
+    leaveExactly(112);
+    assert(Bun.Cookie.parse(text).secure);
+  },
+  "cookies without room"() {
+    const cookies = new Bun.CookieMap(assignments(2 * MB, ";"));
+    leaveExactly(64);
+    refuses(() => cookies.toJSON());
+    ballast.fill(null);
+    assert.equal(cookies.toJSON()._7, "a");
+  },
+  "variables without room"() {
+    const text = assignments(1.2e6, "\n");
+    leaveExactly(96);
+    refuses(() => parseEnv(text));
+    ballast.fill(null);
+    assert.equal(parseEnv(text)._7, "a");
   },
   "long lengths of arrays"() {
     leave(128);

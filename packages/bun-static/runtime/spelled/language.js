@@ -35,7 +35,9 @@ implement(RegExp, {
     "use shared";
     if (typeof text !== "string") return throwTypeError("RegExp.escape requires a string");
     let out = "";
+    let count = 0;
     for (const c of text) {
+      if (!(++count & 65535)) needRoomToGrow(4 * out.length);
       const code = c.codePointAt(0) | 0;
       if (digitValue(code) < 36 && out) out += c;
       else if ("^$\\.*+?()[]{}|/".includes(c)) out += `\\${c}`;

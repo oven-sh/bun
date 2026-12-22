@@ -59,7 +59,16 @@ function spreadInto(out, source) {
   const numbers = $is(source, "host") && numbersInView(source);
   if (numbers) return append(out, numbers);
   if ($is(source, "indexed")) $reserve(out, out.length + source.length);
-  for (const item of source) $push(out, item);
+  for (const item of source) {
+    if (
+      (out.length & 16383) === 16383 &&
+      $is(source, "object") &&
+      !$is(source, "host") &&
+      $hasOwn(source, "$$searched")
+    )
+      needRoomForNext(out.length);
+    $push(out, item);
+  }
   return out;
 }
 class IndexSteps extends Steps {

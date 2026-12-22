@@ -629,7 +629,11 @@ function append(out, source) {
   if ($is(source, "indexed") && !$isSparse(out)) $reserve(out, out.length + source.length);
   if (!__open && $is(source, "array") && source.length > 8 && $c_array_append(out, source, 0, source.length))
     return out;
-  for (const item of source) $push(out, item);
+  for (const item of source) {
+    // A match takes far more than its text.
+    if (!__open && !$is(source, "host") && source instanceof MatchSteps) needRoomForNext(out.length);
+    $push(out, item);
+  }
   return out;
 }
 function appendHole(out) {
@@ -1021,6 +1025,7 @@ function arrayFrom(source, f) {
       for (const steps = stepsFrom($call(method, source)); steps.$$step();) {
         const item = steps.$$current();
         try {
+          if ((out.length & 16383) === 16383 && steps instanceof MatchSteps) needRoomForNext(out.length);
           $push(out, f === undefined ? item : f(item, out.length));
         } catch (error) {
           throw (steps.$$abandon(), error);

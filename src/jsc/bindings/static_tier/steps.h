@@ -452,6 +452,8 @@ ONLY_COUNTED(abandon, V steps, V error, V done) {
 OUTLINE B append_characters(V list, V s) {
   return texts_iterate_plainly() && add_characters(list, s, true);
 }
+// A match takes far more than its text.
+INLINE B lacks_room_for_match(V list, V steps) { return (LEN(list) % 4096 == 0 || LEN(list) == EXTRA(list) >> 2) && has_shape(steps, shapes.matches) && !has_room_for_piece(list); }
 COUNTED(append, V list, V source) {
   CursorRoom room;
   V steps = is_plain_list(source) || SHORT_TAG(list) == ARGUMENTS_TAG ? source : plain_steps(source, room.bytes);
@@ -460,7 +462,8 @@ COUNTED(append, V list, V source) {
   if (!steps) return is_text(source) && append_characters(list, source) ? list : helper(APPEND, list, source);
   if (has_shape(steps, shapes.cursor)) return drain_cursor(list, steps), list;
   if (SHORT_TAG(steps) != ARRAY_TAG) {
-    for (V value; (value = next_counted(steps, 0)) != HOLE && !*throwing;) part_push(list, value);
+    for (V value; (value = next_counted(steps, 0)) != HOLE && !*throwing; part_push(list, value))
+      if (UNLIKELY(LEN(list) >> 16) && lacks_room_for_match(list, steps)) return too_long();
     return list;
   }
   array_reserve(V_P(list), LEN(list) + LEN(source), 8);

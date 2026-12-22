@@ -142,11 +142,12 @@ function parse(text) {
   if (/^[ \t]|[ \t]$|[\0\n\r\u0100-\uffff]/.test(text))
     throw new TypeError("cookie string is not a valid HTTP header value");
   if (text.length < 2) throw new TypeError("Invalid cookie string: empty");
-  const [[name, value], ...attributes] = text.split(";").map(pairOf);
+  const parts = text.split(";");
+  const [name, value] = pairOf(parts[0]);
   if (value === undefined) throw new TypeError("Invalid cookie string: no '=' found");
   if (!name) throw new TypeError("Invalid cookie string: name cannot be empty");
   const state = new State(name, value);
-  for (const attribute of attributes) state.readAttribute(attribute);
+  for (let n = 1; n < parts.length; n++) state.readAttribute(pairOf(parts[n]));
   state.hasParsedValue = true;
   return state.check();
 }
@@ -398,7 +399,10 @@ class CookieMap {
   }
   toJSON() {
     const [step, first] = [this.#walk(), new Map()];
-    for (let entry; (entry = step());) if (!first.has(entry.name)) first.set(entry.name, entry.value);
+    for (let entry; (entry = step());)
+      if (!first.has(entry.name) && !(first.set(entry.name, entry.value).size & 16383))
+        $prelude.needRoomToCopy(first.size);
+    $prelude.needRoomToCopy(first.size);
     return Object.fromEntries(first);
   }
   get size() {

@@ -1143,6 +1143,7 @@ const SYSTEM = {
   shedLoad: () => $c_shed_load(),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
+  needRoomToCopy: count => needRoomToCopy(numberOnly(count)),
   /** As "soon", but before the immediates that are waiting. */
   post: f => ((hasPosted = true), SYSTEM.soon(f)),
   noteMail: isThere => void (hasMail = !!isThere),

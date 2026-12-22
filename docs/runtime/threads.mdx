@@ -518,7 +518,7 @@ When a thread rejects a promise that another thread created, the report of an un
 
 ### Callbacks of a thread that has ended
 
-A thread stays alive while the promise that `fn` returned is pending. It doesn't stay for any other promise, such as a `then()` that `fn` didn't return, or an `async` function that it called without `await`. If the thread has ended when such a promise settles, the callback runs on the thread that settles it, once that thread isn't blocked. There it sees that thread's `ThreadLocal` values, and gets a `ConcurrentAccessError` from the ended thread's streams and sockets. To avoid that, `await` the work in `fn`.
+A thread stays alive while the promise that `fn` returned is pending. It doesn't stay for any other promise, such as a `then()` that `fn` didn't return, or an `async` function that it called without `await`. If the thread has ended when such a promise settles, the callback runs on the thread that settles it, once that thread isn't blocked. There it sees that thread's `ThreadLocal` values, and gets a `ConcurrentAccessError` from the ended thread's streams and sockets. So does an `import()` whose `importModuleDynamically` resolves to a `vm.Module` of the ended thread. To avoid that, `await` the work in `fn`.
 
 ```ts
 new Thread(() => void ready.then(work)); // work() can run on the thread that resolves `ready`

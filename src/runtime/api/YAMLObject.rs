@@ -1028,7 +1028,8 @@ pub(crate) fn parse<'a>(cx: &mut JsScope<'a>, input: JsBytes<'a>) -> JsResult<JS
         // SAFETY: parsing runs no JavaScript. Nor does making the values: what would is left in `pending`. What throws
         // returns without reading `input` again.
         let global = unsafe { cx.heap.global() };
-        let result = parse_to_values(global, input.get(&cx.heap), roots, &mut pending)?;
+        let input = super::text_format_bytes(global, &cx.heap, input)?;
+        let result = parse_to_values(global, &input, roots, &mut pending)?;
         let global = cx.global();
         for PendingProperty {
             mapping,

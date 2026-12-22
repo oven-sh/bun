@@ -26,8 +26,13 @@ impl<'a> Tail<'a> {
     pub(crate) fn read(source: &'a AnySource<'_>, buffer: &'a mut Vec<u8>) -> Result<Self, Error> {
         // Each record that is found has what could be its locator in front of it.
         let start = (source.size()).saturating_sub((Locator::LEN + TAIL_LEN) as u64);
-        let bytes = read_at(source, start, (source.size() - start) as usize, buffer)?;
-        Ok(Self { start, bytes })
+        // Copied from memory too: it is searched more than once, and a caller's buffer can change.
+        buffer.clear();
+        source.read_into(start, (source.size() - start) as usize, buffer)?;
+        Ok(Self {
+            start,
+            bytes: buffer,
+        })
     }
 
     /// From `offset` of the input on.

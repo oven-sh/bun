@@ -381,6 +381,13 @@ const cases = {
       server.close();
     }
   },
+  async "text stays readable after a stream without end"() {
+    const text = Buffer.alloc(32 * MB, "ab").toString("latin1");
+    leave(512);
+    const stream = new ReadableStream({ pull: controller => controller.enqueue(new Uint8Array(MB)) });
+    await assert.rejects(new Response(stream).bytes(), RangeError);
+    assert(/^abab/.test(text));
+  },
   "garbage after a cell that takes most of the room"() {
     ballast.push(new Uint8Array(64 * MB));
     for (const size of [64 * MB, 8 * MB, MB + 1])

@@ -31,6 +31,8 @@ function chunksOf(source, how, areOwned) {
       const isFull = isListFull(chunks.length - 1, how === "text" ? 8 : 16);
       if (isFull || (isOpen && chunks.length > 8 && $prelude.isHeapNearlyFull())) {
         chunks.length = 0;
+        // What needs their room next may be unable to collect, like the read of a string that they have evicted.
+        $prelude.collectFully();
         const error = new RangeError("Out of memory");
         throw (quietly(source.cancel(error)), error);
       }

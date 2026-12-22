@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c8b20d2e3f4ba00b50eb11fbacdb825cb932da2126697fdd373fb8ddb17be9db.
+// Written against that file with the SHA-256 c40edabbde04f8ca0f7ccc19b9ffed0397d366eb5e3517662a1daba8027b6ee4.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1878,7 +1878,11 @@ function onHoldingWriteDone(self: $Node.Socket, readFrame, callback: (err?: Erro
 // A close over unread input is a reset, so the peer gets this long to read what the kernel still holds.
 const LINGER_MS = 5000;
 function destroyAfterLinger(this: $Node.Socket) {
-  setTimeout(destroyNT, LINGER_MS, this).unref();
+  setTimeout(destroyIfStillDropping, LINGER_MS, this, this._handle).unref();
+}
+function destroyIfStillDropping(self: $Node.Socket, handle: $Node.Socket["_handle"]) {
+  // connect() can have given the socket another connection since.
+  if (self._handle === handle && self[kHeldReads] === null) self.destroy();
 }
 
 const MAX_DROPPED_BYTES = 1024 * 1024;

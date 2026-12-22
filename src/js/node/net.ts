@@ -1489,7 +1489,11 @@ function onHoldingWriteDone(self, readFrame, callback, err) {
 // A close over unread input is a reset, so the peer gets this long to read what the kernel still holds.
 const LINGER_MS = 5000;
 function destroyAfterLinger() {
-  setTimeout(destroyNT, LINGER_MS, this).unref();
+  setTimeout(destroyIfStillDropping, LINGER_MS, this, this._handle).unref();
+}
+function destroyIfStillDropping(self, handle) {
+  // connect() can have given the socket another connection since.
+  if (self._handle === handle && self[kHeldReads] === null) self.destroy();
 }
 
 const MAX_DROPPED_BYTES = 1024 * 1024;

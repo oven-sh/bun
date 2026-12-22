@@ -2388,6 +2388,14 @@ describe.concurrent("long values", () => {
     expect(await (await fetch(client.presign(key))).text()).toBe("value");
   });
 
+  it("a bucket in the host name has 63 bytes at most", () => {
+    const presign = (bucket: string) =>
+      new S3Client({ ...DEFAULT_CREDENTIALS, bucket, endpoint: "", virtualHostedStyle: true }).presign("key");
+
+    expect(new URL(presign(fill(63, "b"))).hostname).toStartWith(fill(63, "b") + ".s3.");
+    expect(() => presign(fill(64, "b"))).toThrow(expect.objectContaining({ code: "ERR_S3_INVALID_PATH" }));
+  });
+
   it("the contentDisposition and the type of a presigned URL", async () => {
     await using server = serve({ buckets: ["bucket"] });
     const client = new S3Client(server.clientOptions("bucket"));

@@ -416,6 +416,9 @@ impl S3Credentials {
                     if strings::contains_char(bucket, b'/') {
                         return Err(SignError::InvalidEndpoint);
                     }
+                    if bucket.len() > 63 {
+                        return Err(SignError::InvalidPath);
+                    }
                     // default to https://<BUCKET_NAME>.s3.<REGION>.amazonaws.com/
                     let v = alloc_print!(
                         "{}.s3.{}.amazonaws.com",

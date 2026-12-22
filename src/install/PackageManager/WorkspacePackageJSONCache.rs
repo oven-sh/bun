@@ -52,6 +52,7 @@ impl MapEntry {
             js_printer::PrintJsonOptions {
                 indent: self.indentation,
                 mangled_props: None,
+                trailing_text: json::text_after_package_json(&self.source),
                 ..Default::default()
             },
         )?;

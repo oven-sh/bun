@@ -1583,3 +1583,67 @@ describe.concurrent("bun pm pkg", () => {
     });
   });
 });
+
+describe.concurrent("a package.json with text after its root object", () => {
+  const root = `{ "name": "App", "version": "1.0.0", "dependencies": { "old": "file:./old" } }`;
+  const rest = `,\n  "scripts": { "build": "mine" }\n}`;
+  const project = (contents: string) =>
+    tempDir("text-after-root", {
+      "package.json": contents,
+      "old/package.json": pretty({ name: "old", version: "1.0.0", scripts: { postinstall: "echo ran > ran.txt" } }),
+      "new/package.json": pretty({ name: "new", version: "1.0.0" }),
+    });
+
+  async function run(command: string, cwd: string) {
+    await using proc = spawn({
+      cmd: [bunExe(), ...command.split(" ")],
+      cwd,
+      env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(cwd, ".cache") },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  async function expectEdit(command: string, cwd: string, change: object, ending: string) {
+    const { stderr, exitCode } = await run(command, cwd);
+    expect(stderr.match(/^warn: package\.json.*/gm)).toEqual(
+      ending.trim() ? [`warn: package.json ends at this "}", so the text after it is ignored`] : null,
+    );
+    const contents = await readRaw(cwd);
+    expect(contents).toEndWith("}" + ending);
+    expect(JSON.parse(contents.slice(0, -ending.length))).toEqual({ ...JSON.parse(root), ...change });
+    expect(exitCode).toBe(0);
+  }
+
+  it.each([
+    ["add ./new", { dependencies: { new: "./new", old: "file:./old" } }],
+    ["remove old", { dependencies: undefined }],
+    ["pm pkg set a=b", { a: "b" }],
+    ["pm pkg delete version", { version: undefined }],
+    ["pm pkg fix", { name: "app" }],
+    ["pm version patch --no-git-tag-version", { version: "1.0.1" }],
+    ["pm trust old", { trustedDependencies: ["old"] }],
+  ])("bun %s keeps it", async (command, change) => {
+    using dir = project(root + rest + "\n");
+    expect(await run("install", String(dir))).toMatchObject({ exitCode: 0 });
+    await expectEdit(command, String(dir), change, rest + "\n");
+  });
+
+  it.each(["", "\r\n", "\n\n"])("keeps the ending %j", async newline => {
+    using dir = project(root + rest + newline);
+    await expectEdit("remove old", String(dir), { dependencies: undefined }, rest + newline);
+  });
+
+  it.each([" /* a */\n// b\n\n", "\n}\n", "],;\n"])("does not count %j as text", async ending => {
+    using dir = project(root + ending);
+    await expectEdit("pm pkg set a=b", String(dir), { a: "b" }, "\n");
+  });
+
+  it.each(["add --no-save ./new", "update"])("bun %s leaves the file alone", async command => {
+    using dir = project(root + rest);
+    expect(await run(command, String(dir))).toMatchObject({ exitCode: 0 });
+    expect(await readRaw(String(dir))).toBe(root + rest);
+  });
+});

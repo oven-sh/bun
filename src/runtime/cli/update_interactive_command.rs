@@ -22,6 +22,7 @@ use bun_install::package_manager_real::command_line_arguments::UpdateGroups;
 use bun_install::package_manager_real::package_json_editor::{
     catalog_object_of, updated_version_literal,
 };
+use bun_install::package_manager_real::package_json_write_back;
 use bun_install::update_scope::selects;
 use bun_install::{
     CommandLineArguments, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
@@ -214,6 +215,10 @@ impl UpdateInteractiveCommand {
             return Err(err.into());
         }
 
+        package_json_write_back::warn_about_text_after_root(
+            package_json_path.as_bytes(),
+            &package_json.source.contents,
+        );
         if let Err(err) = bun_sys::File::write_file(
             bun_sys::Fd::cwd(),
             package_json_path,

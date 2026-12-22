@@ -583,6 +583,20 @@ fn sync_lockfile(
     Ok(Synced { links })
 }
 
+pub fn warn_about_text_after_root(path: &[u8], contents: &[u8]) {
+    let source = bun_ast::Source::init_path_string(path, contents);
+    if let Some(brace) = crate::bun_json::early_end_of_package_json(&source) {
+        let log = bun_ast::Log::init();
+        log.add_warning(
+            Some(&source),
+            brace,
+            b"package.json ends at this \"}\", so the text after it is ignored",
+        );
+        let _ = log.print(Output::error_writer());
+        bun_core::note!("remove the extra brace, and merge fields that then appear twice");
+    }
+}
+
 fn unchanged_on_disk(manager: &mut PackageManager, target: &WorkspaceTarget) -> bool {
     let printed: &[u8] = &fetch_entry(manager, target).source.contents;
     let mut file = WorkspacePackageJSONCache::default();

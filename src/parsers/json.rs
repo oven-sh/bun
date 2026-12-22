@@ -501,6 +501,29 @@ pub fn expect_end_after_package_json(
     parse_to_rows(source, log, OPTS, true).map(drop)
 }
 
+/// The `}` that ends the root object, unless only comments or only stray punctuation follow it.
+pub fn early_end_of_package_json(source: &bun_ast::Source) -> Option<bun_ast::Loc> {
+    let log = bun_ast::Log::init();
+    expect_end_after_package_json(source, &log).err()?;
+    let parsed = parse_to_rows(source, &log, PACKAGE_JSON_OPTS, false).ok()?;
+    let js_ast::expr::Data::EObjectJSON(root) = &parsed.root.data else {
+        return None;
+    };
+    source.contents[root.close_brace_loc.start as usize..]
+        .iter()
+        .any(|&byte| byte > b' ' && !matches!(byte, b'}' | b']' | b',' | b';'))
+        .then_some(root.close_brace_loc)
+}
+
+/// What follows a `}` too many, without the file's last newline.
+pub fn text_after_package_json<'s>(source: &'s bun_ast::Source) -> &'s [u8] {
+    let Some(brace) = early_end_of_package_json(source) else {
+        return b"";
+    };
+    let text = &source.contents[brace.start as usize + 1..];
+    text.strip_suffix(b"\n").unwrap_or(text)
+}
+
 #[derive(Default)]
 pub struct JsonResult {
     pub root: Expr,

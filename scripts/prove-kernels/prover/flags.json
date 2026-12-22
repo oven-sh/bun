@@ -1,0 +1,35 @@
+{
+  "clang": {
+    "x64": "-march=nehalem",
+    "arm64": "-march=armv8-a+crc",
+    "all": [
+      "-std=gnu++23",
+      "-O3",
+      "-DNDEBUG",
+      "-fno-exceptions",
+      "-fno-rtti",
+      "-fno-omit-frame-pointer",
+      "-fno-pic",
+      "-fconstexpr-steps=6000000",
+      "-DHWY_DISABLED_TARGETS=HWY_ALL_SVE-HWY_SVE2_128"
+    ]
+  },
+  "rustc": {
+    "x64": "-Ctarget-cpu=nehalem",
+    "arm64": "-Ctarget-feature=+crc",
+    "all": ["-Cforce-frame-pointers=yes", "-Crelocation-model=static", "-Zlocation-detail=none"]
+  },
+  "files": {
+    "highway_brotli.cpp": [],
+    "highway_brotli_quick.cpp": ["-fwrapv-pointer", "-fwrapv"],
+    "highway_checksums.cpp": [],
+    "highway_deflate.cpp": ["-fwrapv-pointer"],
+    "highway_inflate.cpp": [],
+    "highway_inflate.cpp.optimized": ["-fwrapv-pointer"],
+    "highway_zlib.cpp": [],
+    "highway_zlib.cpp.optimized": [],
+    "highway_zstd.cpp": [],
+    "highway_zstd_ladder.cpp": ["-fwrapv-pointer", "-fwrapv"],
+    "highway_zstd_stages.cpp": []
+  }
+}

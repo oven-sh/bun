@@ -21,6 +21,8 @@
 #include <JavaScriptCore/JSTypedArrays.h>
 #include <JavaScriptCore/TypedArrayType.h>
 #include <cmath>
+#include <wtf/StackPointer.h>
+#include <wtf/StdLibExtras.h>
 
 namespace Bun {
 namespace WebStreams {
@@ -136,7 +138,7 @@ JSC::JSString* streamingUTF8Decode(JSGlobalObject* globalObject, std::span<const
         return nullptr;
     }
     // Bun's simdutf-backed Buffer.toString('utf8') path: SIMD ASCII check,
-    // external UTF-16 for non-ASCII, replacement chars for invalid sequences.
+    // external Latin-1 or UTF-16 for non-ASCII, replacement chars for invalid sequences.
     JSValue decoded = JSValue::decode(Bun__encoding__toStringUTF8(toDecode.data(), toDecode.size(), globalObject));
     RETURN_IF_EXCEPTION(scope, nullptr);
     return asString(decoded);
@@ -171,6 +173,17 @@ void queueStreamsMicrotask(JSGlobalObject* globalObject, JSFunction* handler, JS
     globalObject->vm().queueMicrotask(WTF::move(task));
 }
 
+bool streamLinkMustDefer(JSC::VM& vm)
+{
+    // Leave room for the source's pull() or cancel() at the end of a chain. A JS call throws RangeError at the soft limit.
+#if ASAN_ENABLED
+    static constexpr size_t headroom = 384 * KB;
+#else
+    static constexpr size_t headroom = 128 * KB;
+#endif
+    return reinterpret_cast<uintptr_t>(currentStackPointer()) < reinterpret_cast<uintptr_t>(vm.softStackLimit()) + headroom;
+}
+
 bool canTransferArrayBuffer(JSC::ArrayBuffer& buffer)
 {
     return !buffer.isDetached() && buffer.isDetachable();
@@ -184,21 +197,25 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(!buffer.isDetached());
-    if (!buffer.isDetachable()) [[unlikely]] {
+    const bool isDetachable = buffer.isDetachable();
+    if (!isDetachable && (buffer.isShared() || buffer.isWasmMemory())) [[unlikely]] {
         throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
         return nullptr;
     }
-    if (buffer.isResizableNonShared()) [[unlikely]] {
+    if (!isDetachable || buffer.isResizableNonShared()) [[unlikely]] {
         // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
-        // fixed-length block, then detach the original.
+        // fixed-length block, then detach the original. One that is pinned, for example while
+        // fs.write() reads it, stays attached, as in ArrayBuffer::transferTo().
         RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
         if (!copy) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return nullptr;
         }
-        JSC::ArrayBufferContents droppedContents;
-        bool detached = buffer.transferTo(vm, droppedContents);
-        ASSERT_UNUSED(detached, detached);
+        if (isDetachable) {
+            JSC::ArrayBufferContents droppedContents;
+            bool detached = buffer.transferTo(vm, droppedContents);
+            ASSERT_UNUSED(detached, detached);
+        }
         return copy;
     }
     JSC::ArrayBufferContents contents;
@@ -367,24 +384,8 @@ QueuingStrategyDict convertQueuingStrategyDict(JSGlobalObject* globalObject, JSV
 // For values that are provably not thenables (undefined, internal arrays/objects we
 // created): fulfill directly instead of running the observable resolve machinery.
 StreamAsyncContextScope::StreamAsyncContextScope(JSGlobalObject* globalObject, JSReadableStream* stream)
-    : m_vm(globalObject->vm())
+    : AsyncContextScope(globalObject, stream->m_asyncContext.get())
 {
-    JSValue snapshot = stream->m_asyncContext.get();
-    if (!snapshot || snapshot.isUndefinedOrNull())
-        return;
-    auto* asyncContextData = globalObject->m_asyncContextData.get();
-    JSValue current = asyncContextData->getInternalField(0);
-    m_asyncContextData = asyncContextData;
-    m_previous = current;
-    if (snapshot == current)
-        return;
-    asyncContextData->putInternalField(m_vm, 0, snapshot);
-}
-
-StreamAsyncContextScope::~StreamAsyncContextScope()
-{
-    if (m_asyncContextData)
-        m_asyncContextData->putInternalField(m_vm, 0, m_previous);
 }
 
 // obj.name(args...) with obj as |this|; the EMPTY value if `name` is not callable.
@@ -419,40 +420,8 @@ JSPromise* invokeCallbackReturningPromiseFast(JSGlobalObject* globalObject, JSOb
         ASSERT(callData.type != JSC::CallData::Type::None);
         JSValue result = JSC::call(globalObject, callback, callData, thisValue, args);
         RETURN_IF_EXCEPTION(scope, nullptr);
-        if (!result.isObject()) [[likely]]
-            return nullptr;
-        // A vanilla JSPromise with an unpatched .then needs no wrapper: callers use
-        // performPromiseThenWithContext (internal reactions), so skipping promiseResolvedWith's
-        // thenable adoption is unobservable. Subclasses / patched .then fall through.
-        if (auto* resultPromise = dynamicDowncast<JSC::JSPromise>(result); resultPromise && resultPromise->isThenFastAndNonObservable())
-            return resultPromise;
-        RELEASE_AND_RETURN(scope, promiseResolvedWith(globalObject, result));
+        RELEASE_AND_RETURN(scope, promiseResolvedWithFast(globalObject, result));
     });
-}
-
-bool errorCodeIs(VM& vm, JSValue error, ASCIILiteral code)
-{
-    // Own or inherited *data* property only (Bun's coded errors keep `code` on a per-code
-    // prototype); structures' stored prototypes are followed, so no getter or proxy trap runs.
-    JSValue codeValue;
-    for (JSObject* object = error ? error.getObject() : nullptr; object && !codeValue; object = object->getPrototypeDirect().getObject())
-        codeValue = object->getDirect(vm, WebCore::builtinNames(vm).codePublicName());
-    auto* codeString = codeValue ? dynamicDowncast<JSString>(codeValue) : nullptr;
-    if (!codeString)
-        return false;
-    auto value = codeString->tryGetValue();
-    return WTF::equal(value.data, StringView(code));
-}
-
-// Shared [bound-convention] wrapper: target(contextCell, ...callArgs).
-JSC::JSBoundFunction* createStreamsBoundHandler(JSGlobalObject* globalObject, JSFunction* target, JSCell* context)
-{
-    auto& vm = getVM(globalObject);
-    MarkedArgumentBuffer boundArgs;
-    boundArgs.append(context);
-    ASSERT(!boundArgs.hasOverflowed());
-    return JSBoundFunction::create(vm, globalObject, target, jsUndefined(), ArgList(boundArgs), 1, nullptr,
-        makeSource("streamsBoundHandler"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
 }
 
 JSPromise* promiseFulfilledWith(JSGlobalObject* globalObject, JSValue value)
@@ -469,6 +438,16 @@ JSPromise* promiseResolvedWith(JSGlobalObject* globalObject, JSValue value)
     auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
     promise->resolve(globalObject, vm, value);
     return promise;
+}
+
+JSPromise* promiseResolvedWithFast(JSGlobalObject* globalObject, JSValue value)
+{
+    if (!value.isObject()) [[likely]]
+        return nullptr;
+    // A vanilla JSPromise with an unpatched .then takes internal reactions as it is; a subclass or a patched .then is adopted.
+    if (auto* promise = dynamicDowncast<JSC::JSPromise>(value); promise && promise->isThenFastAndNonObservable())
+        return promise;
+    return promiseResolvedWith(globalObject, value);
 }
 
 JSPromise* promiseRejectedWith(JSGlobalObject* globalObject, JSValue reason)
@@ -490,6 +469,19 @@ void rejectPromise(JSGlobalObject* globalObject, JSPromise* promise, JSValue rea
 void markPromiseAsHandled(VM&, JSPromise* promise)
 {
     promise->markAsHandled();
+}
+
+void rejectPromiseAsHandled(JSGlobalObject* globalObject, JSPromise* promise, JSValue reason)
+{
+    promise->rejectAsHandled(getVM(globalObject), reason);
+}
+
+JSPromise* promiseRejectedWithAsHandled(JSGlobalObject* globalObject, JSValue reason)
+{
+    auto& vm = getVM(globalObject);
+    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
+    promise->rejectAsHandled(vm, reason);
+    return promise;
 }
 
 // The stream-level closed promise. The Pending guard makes every settle site unconditionally

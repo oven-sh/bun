@@ -9,16 +9,13 @@ describe("css", () => {
         }
       `,
     },
+    cssTarget: "chrome80",
     outdir: "/out",
     entryPoints: ["/index.css"],
     onAfterBundle(api) {
       api.expectFile("/out/index.css").toMatchInlineSnapshot(`
         "/* index.css */
         .foo:-webkit-any(input:checked) {
-          color: red;
-        }
-
-        .foo:-moz-any(input:checked) {
           color: red;
         }
 

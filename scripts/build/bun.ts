@@ -5,47 +5,41 @@
  *   - emit codegen → generated .cpp/.h/.rs
  *   - emit the Rust crate graph → libbun_runtime.a
  *   - resolve all deps → lib paths + include dirs
- *   - build PCH from root-pch.h (implicit deps: WebKit libs + all codegen)
+ *   - build PCH from root-pch.h (after the deps and all codegen)
  *   - compile all C/C++ with the PCH
  *   - link everything → bun-debug (or bun-profile, bun-asan, etc.)
  *   - smoke test: run `<exe> --revision` to catch load-time failures
- *
- * ## Build modes
- *
- * `cfg.mode` controls what we actually produce:
- *   - "full": everything (default, local dev)
- *   - "archive-link": the same build, with the C/C++ objects archived into libbun-<exe>.a and linked from that
- *     archive; the archive and the dependency libraries are uploaded as artifacts (CI)
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, relative, resolve, sep } from "node:path";
 import type { Sources } from "../glob-sources.ts";
-import { binaryExpectations, exportList, shimExpectations } from "./binary-expectations.ts";
+import { binaryExpectations, exportList, shimExpectations, strippedExpectations } from "./binary-expectations.ts";
 import { emitCodegen, type CodegenOutputs } from "./codegen.ts";
-import { ar, cc, cxx, link, pch } from "./compile.ts";
+import { cc, cxx, link, pch, type PrecompiledHeader } from "./compile.ts";
 import { bunExeName, shouldStrip, type Config } from "./config.ts";
 import { generateDepVersionsHeader } from "./depVersionsHeader.ts";
 import { allDeps } from "./deps/index.ts";
 import { lolhtml } from "./deps/lolhtml.ts";
 import { rustArgon2 } from "./deps/rust-argon2.ts";
+import { jscPrograms, webkitEngineSources } from "./deps/webkit.ts";
 import { assert } from "./error.ts";
 import {
   bunIncludes,
   computeFlags,
+  computeTargetLinkFlags,
   exportListPath,
   extraFlagsFor,
   linkDepends,
   linkerMapOutputs,
-  versionScriptPath,
+  usesIcuOfLinuxSystem,
+  versionScriptPaths,
 } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
-import type { Ninja } from "./ninja.ts";
-import { emitRust, windowsShimPath } from "./rust.ts";
+import type { Graph } from "./graph.ts";
+import { emitRust, windowsShimPath, type RustOutputs } from "./rust.ts";
 import { quote, slash } from "./shell.ts";
 import { emitShims, machoPostlinkCommand, machoPostlinkImplicitInputs } from "./shims.ts";
 import { resolveDep, type Dependency, type DepName, type ResolvedDep } from "./source.ts";
-import { streamPath } from "./stream.ts";
 import { generateUnifiedSources } from "./unified.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -82,7 +76,7 @@ function systemLibs(cfg: Config): string[] {
     // Linux local WebKit: link system ICU (prebuilt bundles its own).
     // Assumes system ICU is in default lib paths — true on most distros.
     // Android: no system ICU; the local WebKit build must bundle it.
-    if (cfg.webkit === "local" && cfg.abi !== "android") {
+    if (usesIcuOfLinuxSystem(cfg)) {
       libs.push("-licudata", "-licui18n", "-licuuc");
     }
   }
@@ -114,6 +108,13 @@ function systemLibs(cfg: Config): string[] {
       "userenv.lib",
       "dbghelp.lib",
       "crypt32.lib",
+      "advapi32.lib",
+      "iphlpapi.lib",
+      "ole32.lib",
+      "oleaut32.lib",
+      "shell32.lib",
+      "synchronization.lib", // WaitOnAddress, for the locks of Rust's std
+      "user32.lib",
       "wsock32.lib", // ws2_32 + wsock32 — wsock32 has TransmitFile (sendfile equiv)
       "ws2_32.lib",
       "delayimp.lib", // required for /delayload: in release
@@ -138,18 +139,14 @@ export interface BunOutput {
   exe: string;
   /** Stripped `bun`. Plain release. */
   strippedExe?: string | undefined;
-  /** .dSYM bundle (darwin plain release). Added to default targets so ninja builds it. */
+  /** .dSYM bundle (darwin plain release). Added to the default targets. */
   dsym?: string | undefined;
   /** All resolved deps (full libs list). */
   deps: ResolvedDep[];
   /** All codegen outputs. */
   codegen: CodegenOutputs;
-  /** The Rust crates' rlibs, as the link takes them. Empty until the Rust plan exists (rust.ts emitRust). */
-  rustObjects: string[];
   /** All compiled .o files. */
   objects: string[];
-  /** Stamps of the buildkite artifact-upload edges; archive-link adds them to the default targets. */
-  uploadStamps?: string[];
 }
 
 /**
@@ -158,23 +155,18 @@ export interface BunOutput {
  * Call after `registerAllRules(n, cfg)`. `sources` is the globbed file
  * snapshot from `globAllSources()` — passed in so globbing happens once.
  */
-export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
+export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   const exeName = bunExeName(cfg);
 
-  n.comment("════════════════════════════════════════════════════════════════");
-  n.comment(`  Building ${exeName}`);
-  n.comment("════════════════════════════════════════════════════════════════");
-  n.blank();
-
   // ─── Step 1: codegen + rust ───
-  // Emitted before the deps: ninja breaks scheduling ties by emission order, and the Rust crate chain is the critical path (see the compile pool in compile.ts).
-  const codegen = emitCodegen(n, cfg, sources);
+  // Emitted before the deps: scheduling ties go by emission order, and the Rust crate chain is the critical path (see the compile pool in compile.ts).
+  const codegen = emitCodegen(n, cfg, sources, webkitEngineSources(cfg));
   const depsByName = new Map<DepName, ResolvedDep>();
 
   // Each Rust crate produces an rlib the link takes beside the C/C++
   // objects. Rust `include!`s codegen
-  // `.rs` outputs (written as side effects of the generate-classes /
-  // bundle-modules / generate-jssink edges), so the codegen output set
+  // `.rs` outputs (written as side effects of the bindgen /
+  // bundle-modules edges), so the codegen output set
   // is forwarded to order the workspace crates after it (order-only; the
   // crates' dep-info then tracks exactly the files they read).
   // lol-html is a direct path dep of `bun_runtime`/`bun_bundler`
@@ -188,7 +180,7 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   const rustArgon2Dep = resolveDep(n, cfg, rustArgon2, depsByName);
   assert(rustArgon2Dep !== null, "rust-argon2 resolveDep returned null — should never be skipped");
   depsByName.set(rustArgon2.name, rustArgon2Dep);
-  const rustObjects = emitRust(n, cfg, {
+  const rust = emitRust(n, cfg, {
     codegenOrderOnly: codegen.rustInputs,
     rustSources: sources.rust,
     vendorStamps: [...lolhtmlDep.outputs, ...rustArgon2Dep.outputs],
@@ -196,8 +188,6 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   });
 
   // ─── Step 2: resolve all deps ───
-  n.comment("─── Dependencies ───");
-  n.blank();
   const deps: ResolvedDep[] = [];
   for (const dep of allDeps) {
     const resolved = depsByName.get(dep.name) ?? resolveDep(n, cfg, dep, depsByName);
@@ -207,20 +197,14 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
     }
   }
 
-  // Collect all dep lib paths, include dirs, output stamps, and directly-
-  // compiled source files (deps like picohttpparser that provide .c files
-  // instead of a .a — we compile those alongside bun's own sources).
+  // Collect all dep lib paths, include dirs and output stamps.
   const depLibs: string[] = [];
   const depObjects: string[] = [];
   const depIncludes: string[] = [];
   const depDefines: string[] = [];
-  // Outputs of deps that provide headers — used as implicit inputs on PCH/cc/
-  // no-PCH cxx so a dep rebuild invalidates compiles that #include its headers
-  // (the .a is the signal — see comment at the PCH step). Deps with no provided
-  // includes (tinycc, lolhtml) are skipped: nothing to invalidate, and a tinycc
-  // no-op rebuild (ar has no restat) would otherwise cascade to a full PCH+cxx
-  // rebuild. Link still gets every dep via depLibs/depObjects.
-  const depHeaderSignal: string[] = [];
+  // What has to have run before a dep's headers can be included: its fetch,
+  // and the steps that generate some (local WebKit's DerivedSources).
+  const depHeaders: string[] = [];
   // forbidUndefined stamps (source.ts): validations of whatever the dep
   // objects go into next, the archive or the link — a dep that regrows a
   // forbidden reference fails that build without delaying the link.
@@ -231,17 +215,15 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
     depChecks.push(...d.checks);
     depIncludes.push(...d.includes);
     depDefines.push(...d.defines);
-    // d.outputs is the "headers are ready" signal: for nested-cmake/
-    // prebuilt that's the .a/stamp (headers are undeclared side-effects),
-    // for direct deps it's the generated-header set + source stamp.
-    if (d.includes.length > 0) depHeaderSignal.push(...d.outputs);
+    if (d.includes.length > 0) depHeaders.push(...d.outputs);
+    depHeaders.push(...d.generatedHeaders);
   }
 
   // ─── Step 3: configure-time generated header + assemble flags ───
-  // bun_dependency_versions.h — written at configure time, not a ninja rule.
+  // bun_dependency_versions.h — written at configure time, not by an edge.
   // BunProcess.cpp includes it for process.versions. writeIfNotChanged
   // semantics so bumping an unrelated dep doesn't recompile everything.
-  generateDepVersionsHeader(cfg);
+  generateDepVersionsHeader(n, cfg);
 
   const flags = computeFlags(cfg);
 
@@ -255,44 +237,28 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   const cxxFlagsFull = [...flags.cxxflags, ...includeFlags, ...defineFlags];
   const cFlagsFull = [...flags.cflags, ...includeFlags, ...defineFlags];
 
-  // The codegen outputs compiles wait for, behind one phony so each compile
-  // edge names one order-only input instead of repeating the list (the ninja
-  // idiom: order-only inputs never dirty an edge; depfiles track the reads).
-  const codegenReady = resolve(cfg.buildDir, "obj", ".codegen-ready");
-  n.phony(codegenReady, codegen.cppAll);
+  // What compiles wait for, behind one phony so each compile edge names one
+  // input instead of repeating the list. Order-only: the depfiles say which
+  // headers a compile read. cppAll (not all): what the C++ side reads.
+  const headersReady = resolve(cfg.buildDir, "obj", ".headers-ready");
+  n.phony(headersReady, [...codegen.cppAll, ...depHeaders]);
 
   // ─── Step 4: PCH ───
-  n.comment("─── PCH ───");
-  n.blank();
-  // Dep outputs are IMPLICIT inputs (not order-only). The crucial case is
-  // local WebKit: headers live in buildDir and get REGENERATED by dep_build
-  // mid-run. At startup, ninja sees old headers via PCH's depfile → thinks
-  // PCH is fresh. dep_build then regenerates them. cxx fails with "file
-  // modified since PCH was built". As implicit inputs, restat sees the .a
-  // changed → PCH rebuilds → one-build convergence. See the pch() docstring.
-  //
-  // Codegen stays order-only: those outputs only change if inputs change,
-  // and inputs don't change mid-build. cppAll (not all): what the C++ side
-  // reads. Scripts that emit undeclared .h also emit a .cpp/.h in cppAll, so
-  // they still run. cxx transitively waits: cxx → PCH → deps+cppAll.
   const pchOut = pch(n, cfg, "src/jsc/bindings/root-pch.h", {
     flags: cxxFlagsFull,
-    implicitInputs: depHeaderSignal,
-    orderOnlyInputs: [codegenReady],
+    orderOnlyInputs: [headersReady],
   });
 
   // ─── Step 5: compile C/C++ ───
-  n.comment("─── C/C++ compilation ───");
-  n.blank();
 
   // Source lists: from the pre-globbed snapshot + platform extras.
   // Unified sources: bundle the globbed .cpp into N-per-TU wrappers (see
   // unified.ts for N). Generated at configure time; depfiles track the underlying
   // .cpp files so editing one rebuilds its bundle. Codegen .cpp are kept
-  // separate — those are already large single TUs (ZigGeneratedClasses.cpp
-  // is 3.3 MB) and bundling them would serialize work. Always called so
-  // stale bundles are pruned even with --unifiedSources=false.
-  const split = generateUnifiedSources(cfg, sources.cxx);
+  // separate — those are already large single TUs and bundling them would
+  // serialize work. Always called so stale bundles are pruned even with
+  // --unifiedSources=false.
+  const split = generateUnifiedSources(n, cfg, sources.cxx);
   const cxxSources = [...split.unified, ...split.standalone];
   const cSources = [...sources.c];
 
@@ -302,6 +268,11 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   // force-include would lock those in before the source can speak.
   const noPchSources = new Set<string>();
 
+  // bsd.cpp defines __APPLE_USE_RFC_3542 before <netinet/in.h>. None of these use WTF.
+  for (const src of cxxSources) {
+    if (dirname(src) === resolve(cfg.cwd, "packages/bun-usockets/src")) noPchSources.add(src);
+  }
+
   // highway_json.cpp is compiled -O2 even in debug profiles (see its
   // fileOverrides entry in flags.ts); a TU at a different -O level than the
   // PCH cannot use the PCH ("__OPTIMIZE__ ... was disabled in precompiled
@@ -309,49 +280,33 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   if (cfg.debug) {
     noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_json.cpp"));
     noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_xml.cpp"));
+    noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_png.cpp"));
+    noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_byte_set.cpp"));
+    noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_jpeg.cpp"));
+    noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_webp_decoder.cpp"));
+    noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_webp_encoder.cpp"));
+    noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_checksums.cpp"));
+    noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zlib.cpp"));
   }
-
-  // Windows-only cpp sources (rescle — PE resource editor for --compile).
-  if (cfg.windows) {
-    // rescle.h does `#define UNICODE` before including ATL; with PCH the
-    // headers are already past in MBCS mode and ATL's TCHAR mismatches.
-    const rescle = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle.cpp");
-    const rescleBinding = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle-binding.cpp");
-    cxxSources.push(rescle, rescleBinding);
-    noPchSources.add(rescle);
-    noPchSources.add(rescleBinding);
-  }
-
-  // Deps with provides.sources compiled in the loop below so each dep's
-  // phony can point at its own .o files.
+  // Nor can one with other CPU features, which this one has in some release builds.
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_brotli.cpp"));
+  // Nor one without LTO.
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_inflate.cpp"));
+  // Nor one with SafeStack, which these have in hardened builds.
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_brotli_quick.cpp"));
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd.cpp"));
+  // <windows.h> defines `near`, `far` and `small`.
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_deflate.cpp"));
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_ladder.cpp"));
+  noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_stages.cpp"));
 
   // Codegen .cpp files — compiled like regular sources.
   cxxSources.push(...codegen.cppSources);
-  cxxSources.push(...codegen.bindgenV2Cpp);
-
-  // All deps must be ready (headers extracted, libs built) before compile.
-  //
-  // depHeaderSignal are IMPLICIT inputs, not order-only. A locally-built dep's
-  // sub-build (e.g. WebKit) rewrites forwarding headers as an undeclared side
-  // effect of the edge whose declared outputs are only lib*.a. Depfiles record
-  // those headers, but ninja stats them BEFORE the sub-build runs — so with
-  // order-only, any compile that #includes a dep header lags one build behind
-  // a dep rebuild (observed: uv-posix-*.c → wtf/Compiler.h).
-  // Implicit deps on the libs make "dep rebuilt" itself the invalidation
-  // signal. Cost is negligible: if the libs changed you're relinking anyway.
-  //
-  // codegen.cppAll stays order-only: those headers ARE declared ninja outputs
-  // with restat, so depfile tracking is exact and doesn't lag.
-  //
-  // PCH also has implicit deps on depHeaderSignal (see above). When PCH is enabled,
-  // cxx inherits the dep transitively via its implicit dep on the PCH, so we
-  // don't add it again.
-  const codegenOrderOnly = [codegenReady];
 
   // Compile all .cpp with PCH.
   // Emit compile_commands.json entries for the ORIGINAL bundled .cpp files
   // too — clangd looks up flags by the file you opened, and a bundled source
-  // has no ninja edge of its own. Same flags as the bundle (no PCH listed —
+  // has no edge of its own. Same flags as the bundle (no PCH listed —
   // clangd parses standalone, and the PCH path is build-internal).
   for (const src of split.bundled) {
     n.addCompileCommand({
@@ -362,6 +317,7 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   }
 
   const cxxObjects: string[] = [];
+  const builtinTableObjects: string[] = [];
   for (const src of cxxSources) {
     const relSrc = relative(cfg.cwd, src);
     const extraFlags = extraFlagsFor(cfg, relSrc);
@@ -369,30 +325,22 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
       flags: [...cxxFlagsFull, ...extraFlags],
     };
     if (!noPchSources.has(src)) {
-      // PCH has implicit deps on depHeaderSignal. cxx has implicit dep on PCH.
-      // Transitively: cxx waits for deps. No need to repeat them here.
+      // Waits for the headers through the PCH.
       opts.pch = pchOut.pch;
       opts.pchHeader = pchOut.wrapperHeader;
     } else {
-      // Per-file PCH opt-out — this cxx needs the dep signal directly.
-      opts.implicitInputs = depHeaderSignal;
-      opts.orderOnlyInputs = codegenOrderOnly;
+      opts.orderOnlyInputs = [headersReady];
     }
-    cxxObjects.push(cxx(n, cfg, src, opts));
+    const object = cxx(n, cfg, src, opts);
+    cxxObjects.push(object);
+    if (codegen.builtinTableSources.includes(src)) builtinTableObjects.push(object);
   }
+  const aotNativeTestObjects = sources.aotNativeTests.map(src =>
+    cxx(n, cfg, src, { flags: cxxFlagsFull, pch: pchOut.pch, pchHeader: pchOut.wrapperHeader }),
+  );
 
-  // Compile all .c files. No PCH — dep signal applied directly.
-  const cObjects: string[] = [];
-  const compileC = (src: string): string => {
-    const obj = cc(n, cfg, src, {
-      flags: cFlagsFull,
-      implicitInputs: depHeaderSignal,
-      orderOnlyInputs: codegenOrderOnly,
-    });
-    cObjects.push(obj);
-    return obj;
-  };
-  for (const src of cSources) compileC(src);
+  // Compile all .c files. No PCH.
+  const cObjects = cSources.map(src => cc(n, cfg, src, { flags: cFlagsFull, orderOnlyInputs: [headersReady] }));
 
   // InternalModuleRegistryConstants.S — `.incbin`s the bundled JS module sources
   // so InternalModuleRegistry.cpp sees a tiny {offset, length} table instead of
@@ -406,45 +354,21 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
       implicitInputs: [codegen.internalModulesBin],
     }),
   );
-
-  // Deps that contribute source files for bun to compile directly (via
-  // provides.sources) instead of building a lib. Compile them here with
-  // bun's full flag set and give each a phony so `--target <name>` builds
-  // its .o files. libs.length === 0 guard: deps with a build step already
-  // got a phony in resolveDep — don't emit a duplicate.
-  for (const d of deps) {
-    if (d.sources.length === 0 || d.libs.length > 0) continue;
-    n.phony(d.name, d.sources.map(compileC));
+  if (codegen.builtinSourcesArchive !== undefined) {
+    cObjects.push(
+      cc(n, cfg, resolve(cfg.cwd, "src", "builtin_sources", "archive.S"), {
+        flags: cFlagsFull,
+        implicitInputs: [codegen.builtinSourcesArchive],
+      }),
+    );
   }
 
   // Dep objects (when !cfg.archiveDeps) are linked alongside bun's own
-  // objects — same response file, same archive in archive-link mode. With
-  // cfg.archiveDeps they live in depLibs as .a files instead.
+  // objects, in the same response file. With cfg.archiveDeps they live in
+  // depLibs as .a files instead.
   const allObjects = [...cxxObjects, ...cObjects, ...depObjects];
 
-  // ─── Step 6: archive-link → archive ───
-  // CI archives all .o into libbun-<exe>.a (the exe name so asan/debug
-  // variants are distinguishable), links from it, and uploads it.
-  let archive: string | undefined;
-  const uploadStamps: string[] = [];
-  if (cfg.mode === "archive-link") {
-    n.comment(`─── Archive (${cfg.mode}) ───`);
-    n.blank();
-    archive = ar(n, cfg, `${cfg.libPrefix}${exeName}${cfg.libSuffix}`, allObjects, depChecks);
-    // Dep libs upload as soon as they're built (minutes before the archive),
-    // overlapping the compile; own pool so it doesn't take a compile slot.
-    // Each upload edge depends only on its input, so the archive's starts the
-    // moment the archive exists and overlaps the link.
-    if (cfg.buildkite) {
-      registerBkUploadRules(n, cfg);
-      if (depLibs.length > 0) uploadStamps.push(emitBkUpload(n, cfg, ".dep-libs-uploaded", depLibs));
-      uploadStamps.push(emitBkUpload(n, cfg, ".archive-uploaded", [archive], { gzip: !cfg.windows }));
-    }
-  }
-
   // ─── Step 6: link ───
-  n.comment("─── Link ───");
-  n.blank();
 
   // Windows resources (.rc → .res): icon, VersionInfo. A link input of its
   // own, never archived: .res is small and the .rc depends on cfg.version.
@@ -456,75 +380,131 @@ export function emitBun(n: Ninja, cfg: Config, sources: Sources): BunOutput {
   // undefined refs, the rlibs satisfy them (and `main`, via crt1.o) and in
   // turn reference JSC/WTF, depLibs satisfies those. Every `#[no_mangle]`
   // export the C++ side touches is reached from those roots.
-  const shims = emitShims(n, cfg);
-  const linkObjects = [...(archive !== undefined ? [archive] : allObjects), ...rustObjects, ...windowsRes];
-  const ldflags = [...flags.ldflags, ...systemLibs(cfg), ...shims.ldflags];
+  const shimInputs = emitShims(n, cfg);
+  const depLink = lazyDepObjects(cfg, depObjects);
+  const linkObjects = [...cxxObjects, ...cObjects, ...depLink.eager, ...rust.rlibs, ...windowsRes];
+  const ldflags = [...flags.ldflags, ...systemLibs(cfg)];
   const exe = link(n, cfg, exeName, linkObjects, {
     libs: depLibs,
+    lazyObjects: depLink.lazy,
     flags: ldflags,
-    implicitInputs: [...linkImplicitInputs(cfg), ...shims.implicitInputs],
+    implicitInputs: [...linkImplicitInputs(n, cfg), ...shimInputs],
     // Declare the maps the release link writes as side-products (`perf`
     // symbolication on linux; the order file tracer's symbol table on windows).
     linkerMapOutputs: linkerMapOutputs(cfg),
+    trimmable: true,
     // Static scans: the deps' forbidden-symbol checks on the objects going
     // in, the smoke test on the executable coming out.
     validations: [...depChecks, ...postLinkChecks(cfg, exeName)],
   });
 
+  emitJscPrograms(n, cfg, depsByName, rust, headersReady, builtinTableObjects, aotNativeTestObjects);
+
   // ─── Step 7: post-link (strip, dsymutil, smoke test) ───
-  const { strippedExe, dsym } = emitPostLink(n, cfg, exe, exeName, flags.stripflags, [...linkObjects, ...depLibs]);
+  const { strippedExe, dsym } = emitPostLink(n, cfg, exe, exeName, flags.stripflags, [
+    ...linkObjects,
+    ...depLink.lazy,
+    ...depLibs,
+  ]);
 
-  return { exe, strippedExe, dsym, deps, codegen, rustObjects, objects: allObjects, uploadStamps };
+  return { exe, strippedExe, dsym, deps, codegen, objects: allObjects };
 }
 
-function registerBkUploadRules(n: Ninja, cfg: Config): void {
-  n.pool("bk_upload", 1);
-  // Paths are buildDir-relative, which is what names the artifact; `;` is the agent's path delimiter.
-  const win = cfg.host.os === "windows";
-  n.rule("bk_upload", {
-    command: win
-      ? `cmd /c buildkite-agent artifact upload "$paths" && type nul > $out`
-      : `buildkite-agent artifact upload '$paths' && touch $out`,
-    description: "buildkite upload $out",
-    pool: "bk_upload",
-  });
-  if (!win) {
-    n.rule("bk_upload_gz", {
-      command: `gzip -1 -k -f $in && buildkite-agent artifact upload '$paths' && touch $out`,
-      description: "gzip + buildkite upload $out",
-      pool: "bk_upload",
+/**
+ * WebKit's own executables beside bun (deps/webkit.ts jscPrograms says which,
+ * and how JSC compiles them): their sources, or with the prebuilt WebKit their
+ * objects out of the tarball, linked with the WebKit and allocator bun links and
+ * with bun's table of built-ins, which JavaScriptCore leaves to whoever links
+ * it; `testaot` also with the native tests that ask that table
+ * (test/aot/native). On request (`--target=jsc`). `engine-test-programs` is
+ * what test/aot runs, `jsc` and `testaot`: a default target in CI, which packs
+ * them beside bun. With a tarball that has only the linked programs it is the
+ * fetch.
+ */
+function emitJscPrograms(
+  n: Graph,
+  cfg: Config,
+  deps: ReadonlyMap<DepName, ResolvedDep>,
+  rust: RustOutputs,
+  headersReady: string,
+  builtinTableObjects: readonly string[],
+  aotNativeTestObjects: readonly string[],
+): void {
+  const testPrograms: string[] = [];
+  for (const program of jscPrograms(cfg)) {
+    for (const [path, content] of Object.entries(program.files)) n.file(path, content);
+    const orderOnlyInputs = [headersReady];
+    const prefixes: Array<{ prefix: PrecompiledHeader; files: RegExp | undefined }> = [];
+    for (const { header, files } of program.pch ?? []) {
+      const base = prefixes[0]?.prefix;
+      const prefix = pch(n, cfg, header, {
+        flags: program.cxxflags,
+        orderOnlyInputs,
+        ...(base !== undefined && { base }),
+      });
+      prefixes.unshift({ prefix, files });
+    }
+    const objects = program.sources.map(src => {
+      const prefix = prefixes.find(({ files }) => files === undefined || files.test(slash(src)))?.prefix;
+      return cxx(n, cfg, src, {
+        flags: program.cxxflags,
+        orderOnlyInputs,
+        ...(prefix !== undefined && { pch: prefix.pch, pchHeader: prefix.wrapperHeader, pchBases: prefix.bases }),
+      });
     });
+    const webkit = deps.get("WebKit")!;
+    const depLink = lazyDepObjects(cfg, webkit.objects);
+    if (program.name === "testaot") objects.push(...aotNativeTestObjects);
+    // This brings compiler_builtins too: what -moutline-atomics calls is in no library of MSVC's.
+    const rustCrates = ["bun_global_allocator", ...(program.rustCrates ?? [])];
+    const exe = link(n, cfg, program.name, [...objects, ...builtinTableObjects, ...depLink.eager], {
+      lazyObjects: depLink.lazy,
+      libs: [...(program.libs ?? []), ...rust.rlibsFor(rustCrates), ...webkit.libs],
+      flags: [...computeTargetLinkFlags(cfg), ...program.ldflags, ...systemLibs(cfg)],
+      nice: 19,
+    });
+    // The file is `<name>[.exe]` at the build root, so `--target=<name>` already
+    // names it on unix; Windows gets the suffix-less alias.
+    if (cfg.windows) n.phony(program.name, [exe]);
+    if (program.name === "jsc" || program.name === "testaot") testPrograms.push(exe);
   }
+  n.phony("engine-test-programs", testPrograms.length > 0 ? testPrograms : deps.get("WebKit")!.outputs);
 }
 
-function emitBkUpload(n: Ninja, cfg: Config, stamp: string, files: string[], { gzip = false } = {}): string {
-  const useGz = gzip && cfg.host.os !== "windows";
-  const rel = files.map(p => relative(cfg.buildDir, p));
-  const out = resolve(cfg.buildDir, stamp);
-  n.build({
-    outputs: [out],
-    rule: useGz ? "bk_upload_gz" : "bk_upload",
-    inputs: files,
-    vars: { paths: (useGz ? rel.map(p => `${p}.gz`) : rel).join(";") },
-  });
-  return out;
+/**
+ * Split the link's dependency objects into the ones passed eagerly and the ones
+ * the linker may leave out (LinkOpts.lazyObjects): a dependency is a library,
+ * and only the translation units something references belong in bun.
+ *
+ * On COFF the lazy ones are the assembler-produced objects: their sections are
+ * not COMDATs, so /OPT:REF cannot drop them and one nothing calls (BoringSSL's
+ * AES-GCM-SIV, unused on Windows by design) would ship whole. Compiled objects
+ * stay eager there; /OPT:REF drops their unreferenced COMDATs.
+ *
+ * Elsewhere every dependency object is lazy. `--gc-sections` / `-dead_strip`
+ * would remove the unreferenced code anyway, but only after LTO has seen it:
+ * a call from a file nothing uses (spake25519.cc calling
+ * x25519_ge_frombytes_vartime) counts as a second caller and stops the helper
+ * being inlined into the one that ships.
+ */
+export function lazyDepObjects(cfg: Config, depObjects: string[]): { eager: string[]; lazy: string[] } {
+  if (!cfg.windows) return { eager: [], lazy: depObjects };
+  const isAssemblerOutput = (obj: string) => /\.(asm|S)\.obj$/i.test(obj);
+  return { eager: depObjects.filter(o => !isAssemblerOutput(o)), lazy: depObjects.filter(isAssemblerOutput) };
 }
 
 /**
  * Post-link steps: strip, dsymutil, the `bun` phony, and the `--revision`
  * smoke test.
  *
- * Centralized because the smoke_test and dsymutil edges must be ordered
- * after strip — their rule commands wrap through `cfg.jsRuntime`
+ * The scans must be ordered after strip: they run with `cfg.jsRuntime`
  * (process.execPath), which can BE the strip output when `bun` on PATH
  * resolves into the build directory (build/release/bun). Without the
- * ordering, ninja runs strip and the wrapper exec concurrently (both
- * depend only on `exe`) and the wrapper fails with "Permission denied" on
- * the half-written file. Open-coding this in each mode already caused one
- * call site to be missed (#30539), so the invariant lives here.
+ * ordering they become ready when strip does, and fail with "Permission
+ * denied" on the half-written file (#30539).
  */
 export function emitPostLink(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   exe: string,
   exeName: string,
@@ -542,12 +522,12 @@ export function emitPostLink(
     // bundle. dsymutil reads DWARF from bun-profile, writes
     // bun-profile.dSYM. The input exe is never stripped in-place (strip
     // writes a new file via -o), so the read is safe.
-    if (cfg.darwin) dsym = emitDsymutil(n, cfg, exe, exeName, strippedExe);
+    if (cfg.darwin) dsym = emitDsymutil(n, cfg, exe, exeName);
   }
 
   // `bun` phony — only when strip didn't produce a literal file named
-  // `bun` (which would collide with the phony). When strip runs, `ninja
-  // bun` builds the stripped file; no phony needed.
+  // `bun` (which would collide with the phony). When strip runs,
+  // `--target=bun` builds the stripped file; no phony needed.
   if (strippedExe === undefined) n.phony("bun", [exe]);
 
   // Run `<exe> --revision`. If it exits non-zero or crashes, something
@@ -563,8 +543,9 @@ export function emitPostLink(
   // edge (they run whenever the executable is relinked, see postLinkChecks)
   // and, for running them by name, the `check` phony.
   n.phony("check", [
-    ...emitSmokeTest(n, cfg, exe, exeName, strippedExe),
+    ...emitSmokeTest(n, cfg, exe, exeName),
     ...emitBinaryVerify(n, cfg, exe, exeName, strippedExe),
+    ...emitStrippedVerify(n, cfg, strippedExe),
     ...emitDuplicateSymbolCheck(n, cfg, exeName, linkInputs, strippedExe),
   ]);
 
@@ -581,12 +562,16 @@ function binaryVerifyStamp(cfg: Config, exeName: string): string | undefined {
   return binaryVerifyTools(cfg) !== undefined ? resolve(cfg.buildDir, `${exeName}.binary-verified`) : undefined;
 }
 
+/** Stamp of the same scans of the stripped `bun`, where `strippedExpectations()` has something to say. */
+function strippedVerifyStamp(cfg: Config): string | undefined {
+  return binaryVerifyTools(cfg) !== undefined && strippedExpectations(cfg) !== undefined
+    ? resolve(cfg.buildDir, "bun.binary-verified")
+    : undefined;
+}
+
 /** Stamp of the duplicate-definition scan of the link inputs (its report is `<exe>.duplicate-symbols.txt`). */
 function duplicateSymbolsStamp(cfg: Config, exeName: string): string | undefined {
-  // COFF objects need llvm-objdump to tell COMDAT from strong (verify-binary.ts coffDefinitions).
-  return cfg.nm !== undefined && !(cfg.windows && cfg.objdump === undefined)
-    ? resolve(cfg.buildDir, `${exeName}.duplicate-symbols-checked`)
-    : undefined;
+  return cfg.nm !== undefined ? resolve(cfg.buildDir, `${exeName}.duplicate-symbols-checked`) : undefined;
 }
 
 function binaryVerifyTools(cfg: Config): { nm: string; readobj: string; objdump: string; cxxfilt: string } | undefined {
@@ -598,7 +583,7 @@ function binaryVerifyTools(cfg: Config): { nm: string; readobj: string; objdump:
 
 /**
  * The checks emitPostLink attaches to an executable, as the stamp paths the
- * link edge names as its ninja validations — so `ninja bun` (or anything
+ * link edge names as its validations — so `--target=bun` (or anything
  * that relinks it) runs them, without making them inputs of anything.
  */
 export function postLinkChecks(cfg: Config, exeName: string): string[] {
@@ -608,6 +593,7 @@ export function postLinkChecks(cfg: Config, exeName: string): string[] {
 }
 
 const verifyBinaryPath = resolve(import.meta.dirname, "verify-binary.ts");
+const closeElfGapsPath = resolve(import.meta.dirname, "close-elf-gaps.ts");
 
 /**
  * verify-binary.ts' static scans of the linked executable — exported
@@ -628,7 +614,7 @@ export function binaryChecksWarnOnly(cfg: Config): boolean {
 }
 
 function emitBinaryVerify(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   exe: string,
   exeName: string,
@@ -638,11 +624,13 @@ function emitBinaryVerify(
   const tools = binaryVerifyTools(cfg);
   if (stamp === undefined || tools === undefined) return [];
   const spec = resolve(cfg.buildDir, `${exeName}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name: exeName, exe, tools, expect: binaryExpectations(cfg) }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name: exeName, exe, tools, expect: binaryExpectations(cfg) }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("binary_verify", {
-    command: `${cfg.jsRuntime} ${q(streamPath)} check --label=${exeName} --stamp=$out ${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
+    command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
     description: `check ${exeName} exports, dynamic deps, initializers, hardening`,
+    stamp: true,
+    stream: { name: "check", label: exeName },
   });
   n.build({
     outputs: [stamp],
@@ -655,9 +643,42 @@ function emitBinaryVerify(
       resolve(import.meta.dirname, "binary-expectations.ts"),
       ...linkDepends(cfg),
     ],
-    // Same reason as emitSmokeTest: never run while strip is mid-write when
-    // the wrapper runtime is <buildDir>/bun itself.
+    // See emitPostLink.
     ...(strippedExe !== undefined ? { orderOnlyInputs: [strippedExe] } : {}),
+    vars: { spec: q(spec) },
+  });
+  return [stamp];
+}
+
+/**
+ * The same scan for the stripped `bun`, against `strippedExpectations()`: what the strip step writes is what ships, and
+ * a strip can write other program headers than it read. A validation of the strip edge.
+ */
+function emitStrippedVerify(n: Graph, cfg: Config, strippedExe: string | undefined): string[] {
+  const stamp = strippedVerifyStamp(cfg);
+  const tools = binaryVerifyTools(cfg);
+  const expect = strippedExpectations(cfg);
+  if (strippedExe === undefined || stamp === undefined || tools === undefined || expect === undefined) return [];
+  const name = "bun";
+  const spec = resolve(cfg.buildDir, `${name}.verify.json`);
+  n.file(spec, JSON.stringify({ name, exe: strippedExe, tools, expect }, null, 2) + "\n");
+  const q = (p: string) => quote(p, cfg.windows);
+  n.rule("stripped_verify", {
+    command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
+    description: `check ${name} exports, dynamic deps, hardening`,
+    stamp: true,
+    stream: { name: "check", label: name },
+  });
+  n.build({
+    outputs: [stamp],
+    rule: "stripped_verify",
+    inputs: [strippedExe],
+    implicitInputs: [
+      spec,
+      verifyBinaryPath,
+      resolve(import.meta.dirname, "binary-expectations.ts"),
+      ...linkDepends(cfg),
+    ],
     vars: { spec: q(spec) },
   });
   return [stamp];
@@ -667,18 +688,20 @@ function emitBinaryVerify(
  * The same scan for the Windows `.bin/` shim, against `shimExpectations()`. Returns the stamp, which the shim's
  * rustc edge names as a validation: whenever the shim is relinked, it is checked.
  */
-function emitShimVerify(n: Ninja, cfg: Config): string[] {
+function emitShimVerify(n: Graph, cfg: Config): string[] {
   const tools = binaryVerifyTools(cfg);
   if (!cfg.windows || tools === undefined) return [];
   const name = "bun-shim-impl";
   const exe = windowsShimPath(cfg);
   const stamp = resolve(cfg.buildDir, `${name}.binary-verified`);
   const spec = resolve(cfg.buildDir, `${name}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name, exe, tools, expect: shimExpectations() }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name, exe, tools, expect: shimExpectations() }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("shim_verify", {
-    command: `${cfg.jsRuntime} ${q(streamPath)} check --label=${name} --stamp=$out ${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
+    command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
     description: `check ${name} imports, size, hardening`,
+    stamp: true,
+    stream: { name: "check", label: name },
   });
   n.build({
     outputs: [stamp],
@@ -697,7 +720,7 @@ function emitShimVerify(n: Ninja, cfg: Config): string[] {
  * the report also lists weak definitions whose sizes differ (informational).
  */
 function emitDuplicateSymbolCheck(
-  n: Ninja,
+  n: Graph,
   cfg: Config,
   exeName: string,
   linkInputs: string[],
@@ -707,33 +730,23 @@ function emitDuplicateSymbolCheck(
   if (stamp === undefined) return [];
   const report = resolve(cfg.buildDir, `${exeName}.duplicate-symbols.txt`);
   const q = (p: string) => quote(p, cfg.windows);
-  // While rustc's LLVM is ahead of clang's, libbun_runtime carries bitcode clang's llvm-nm/objdump can't
-  // read — whole bitcode objects under cross-language LTO, and even without it the `__LLVM,__bitcode`
-  // section rustc embeds in compiler_builtins on Mach-O. Use the tools rustup ships for rustc's LLVM
-  // (component llvm-tools, `<sysroot>/lib/rustlib/<host>/bin`); they read clang's older output too. If
-  // they are missing the scan reports every unreadable input and fails, with a hint.
-  const rustBin =
-    cfg.rustLlvmNewer && cfg.rustSysroot !== undefined && cfg.rustHostTriple !== undefined
-      ? join(cfg.rustSysroot, "lib", "rustlib", cfg.rustHostTriple, "bin")
-      : undefined;
-  const rustTool = (name: string, fallback: string): string => {
-    const p = rustBin !== undefined ? join(rustBin, name + cfg.host.exeSuffix) : undefined;
-    return p !== undefined && existsSync(p) ? p : fallback;
-  };
-  const nm = rustTool("llvm-nm", cfg.nm!);
-  const objdump = cfg.windows ? rustTool("llvm-objdump", cfg.objdump!) : undefined;
+  const nm = cfg.nm!;
   // The report is always written; $out is the stamp, written only on success.
   n.rule("duplicate_symbols", {
-    command: `${cfg.jsRuntime} ${q(streamPath)} check --label=${exeName} --elapsed --stamp=$out ${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} duplicates ${q(nm)} $out.rsp ${q(report)}${objdump !== undefined ? ` ${q(objdump)}` : ""}`,
+    command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} duplicates ${q(nm)} $out.rsp ${q(report)}${cfg.windows ? ` ${cfg.arch}` : ""}`,
     description: `check ${exeName} link inputs for duplicate definitions`,
-    rspfile: "$out.rsp",
-    rspfile_content: "$in_newline",
+    stamp: true,
+    stream: { name: "check", label: exeName, elapsed: true },
+    responseFile: true,
   });
   n.build({
     outputs: [stamp],
     rule: "duplicate_symbols",
     inputs: linkInputs,
-    implicitInputs: [verifyBinaryPath],
+    implicitInputs: [
+      verifyBinaryPath,
+      ...["archive.ts", "binary-reader.ts", "coff-objects.ts"].map(file => resolve(import.meta.dirname, "trim", file)),
+    ],
     ...(strippedExe !== undefined ? { orderOnlyInputs: [strippedExe] } : {}),
   });
   return [stamp];
@@ -744,14 +757,10 @@ function emitDuplicateSymbolCheck(
  * errors, the build failed — typically means a link-time issue that the
  * linker didn't catch (missing symbol only referenced at init, ICU ABI
  * mismatch, etc.).
- *
- * `strippedExe` is the strip output (release builds only), added as an
- * order-only input so this rule never runs while strip is mid-write; see
- * emitPostLink for why.
  */
-function emitSmokeTest(n: Ninja, cfg: Config, exe: string, exeName: string, strippedExe: string | undefined): string[] {
+function emitSmokeTest(n: Graph, cfg: Config, exe: string, exeName: string): string[] {
   // Skip when the binary can't run on this host (different os/arch/abi) —
-  // `ninja check` then just depends on the exe.
+  // `--target=check` then just depends on the exe.
   const stamp = smokeTestStamp(cfg, exeName);
   if (stamp === undefined) return [exe];
 
@@ -763,26 +772,23 @@ function emitSmokeTest(n: Ninja, cfg: Config, exe: string, exeName: string, stri
   let testCmd: string;
   if (cfg.linux && cfg.asan) {
     const arch = cfg.x64 ? "x86_64" : "aarch64";
-    // sh -c with parens: without grouping the `||` fallback would swallow a
-    // failure of the first form.
-    testCmd = `sh -c '( setarch ${arch} -R ${q(exe)} --revision || ${q(exe)} --revision )'`;
+    testCmd = `setarch ${arch} -R ${q(exe)} --revision || ${q(exe)} --revision`;
   } else {
     testCmd = `${q(exe)} --revision`;
   }
 
-  // stream.ts prefix mode: the revision prints as `[check] <version>`, the
-  // same label/colour as the other post-link checks; --stamp writes $out
-  // when the command exits 0.
   n.rule("smoke_test", {
-    command: `${cfg.jsRuntime} ${q(streamPath)} check --label=${exeName} --elapsed --stamp=$out --env=BUN_DEBUG_QUIET_LOGS=1 ${testCmd}`,
+    command: testCmd,
     description: `check ${exeName} --revision`,
+    env: { BUN_DEBUG_QUIET_LOGS: "1" },
+    stamp: true,
+    stream: { name: "check", label: exeName, elapsed: true },
   });
 
   n.build({
     outputs: [stamp],
     rule: "smoke_test",
     inputs: [exe],
-    ...(strippedExe !== undefined ? { orderOnlyInputs: [strippedExe] } : {}),
   });
   return [stamp];
 }
@@ -794,7 +800,7 @@ function emitSmokeTest(n: Ninja, cfg: Config, exe: string, exeName: string, stri
  * Input (bun-profile) is NOT modified — strip writes a new file via `-o`.
  * The profile binary keeps its symbols for profiling/debugging release crashes.
  */
-function emitStrip(n: Ninja, cfg: Config, inputExe: string, stripflags: string[]): string {
+function emitStrip(n: Graph, cfg: Config, inputExe: string, stripflags: string[]): string {
   const out = resolve(cfg.buildDir, "bun" + cfg.exeSuffix);
 
   // Windows: strip equivalent is handled at link time (/OPT:REF etc), no
@@ -812,16 +818,18 @@ function emitStrip(n: Ninja, cfg: Config, inputExe: string, stripflags: string[]
     // embedded — so the stripped `bun` needs its own postlink pass.
     // (machoPostlinkCommand is "" everywhere else.)
     n.rule("strip", {
-      command: `${quote(cfg.strip, false)} $stripflags $in -o $out${machoPostlinkCommand(cfg)}`,
+      command: `${quote(cfg.strip, false)} $stripflags $in -o $out${machoPostlinkCommand(cfg)}${cfg.hardened ? ` && ${cfg.jsRuntime} ${quote(closeElfGapsPath, false)} $out` : ""}`,
       description: "strip $out",
     });
   }
 
-  const postlinkInputs = machoPostlinkImplicitInputs(cfg);
+  const postlinkInputs = [...machoPostlinkImplicitInputs(cfg), ...(cfg.hardened ? [closeElfGapsPath] : [])];
+  const verified = strippedVerifyStamp(cfg);
   const node = {
     outputs: [out],
     inputs: [inputExe],
     ...(postlinkInputs.length > 0 ? { implicitInputs: postlinkInputs } : {}),
+    ...(verified !== undefined ? { validations: [verified] } : {}),
   };
   if (cfg.windows) n.build({ ...node, rule: "copy_exe" });
   else n.build({ ...node, rule: "strip", vars: { stripflags: stripflags.join(" ") } });
@@ -836,11 +844,8 @@ function emitStrip(n: Ninja, cfg: Config, inputExe: string, stripflags: string[]
  * Runs dsymutil on bun-profile (which has full DWARF). The .dSYM lets you
  * symbolicate crash logs from the stripped `bun` — lldb/Instruments find
  * it automatically by UUID.
- *
- * `strippedExe` is order-only for the same reason as emitSmokeTest: the
- * `cfg.jsRuntime` wrapper may be the strip output itself.
  */
-function emitDsymutil(n: Ninja, cfg: Config, inputExe: string, exeName: string, strippedExe: string): string {
+function emitDsymutil(n: Graph, cfg: Config, inputExe: string, exeName: string): string {
   assert(cfg.darwin, "dsymutil is darwin-only");
   assert(cfg.dsymutil !== undefined, "dsymutil not found in toolchain");
 
@@ -856,14 +861,10 @@ function emitDsymutil(n: Ninja, cfg: Config, inputExe: string, exeName: string, 
   //   CMake uses CMAKE_BUILD_PARALLEL_LEVEL; we use the host's core-count
   //   command via a subshell (sysctl on a darwin host, nproc when
   //   cross-compiling from linux).
-  // stream.ts --console for pool:console consistency (no-op on darwin).
-  const q = (p: string) => quote(p, false); // darwin/linux host → posix
   const ncpu = cfg.host.os === "linux" ? "nproc" : "sysctl -n hw.ncpu";
-  const wrap = `${cfg.jsRuntime} ${q(streamPath)} dsym --console`;
   n.rule("dsymutil", {
-    command: `${wrap} sh -c '${cfg.dsymutil} $in --flat --keep-function-for-static --object-prefix-map .=${cfg.cwd} -o $out -j $$(${ncpu})'`,
+    command: `${cfg.dsymutil} $in --flat --keep-function-for-static --object-prefix-map .=${cfg.cwd} -o $out -j $$(${ncpu})`,
     description: "dsymutil $out",
-    // Not restat — dsymutil always writes.
     pool: "console", // Can take a while, show progress
   });
 
@@ -871,7 +872,6 @@ function emitDsymutil(n: Ninja, cfg: Config, inputExe: string, exeName: string, 
     outputs: [out],
     rule: "dsymutil",
     inputs: [inputExe],
-    orderOnlyInputs: [strippedExe],
   });
 
   return out;
@@ -892,16 +892,14 @@ function emitDsymutil(n: Ninja, cfg: Config, inputExe: string, exeName: string, 
  *     RT_MANIFEST resource. Embedding it here instead of via the linker's
  *     /MANIFEST:EMBED keeps the link independent of the linker's manifest
  *     tooling: lld-link only handles /MANIFEST:EMBED itself when built with
- *     libxml2 and otherwise shells out to mt.exe — rustc's bundled lld-link
- *     (used for the cross-language-LTO links) has neither, and mt.exe does
- *     not exist on non-Windows hosts. The resource route produces the same
- *     RT_MANIFEST id-1 resource with any linker.
+ *     libxml2 and otherwise shells out to mt.exe, which does not exist on
+ *     non-Windows hosts. The resource route produces the same RT_MANIFEST
+ *     id-1 resource with any linker.
  *
- * This resource section is what rescle's ResourceUpdater modifies when
- * `bun build --compile --windows-title ...` runs. Without it, the copied
- * bun.exe has no VersionInfo to update and rescle silently does nothing.
+ * This resource section is what src/sys/windows/rescle.rs modifies when
+ * `bun build --compile --windows-title ...` runs.
  */
-function emitWindowsResources(n: Ninja, cfg: Config): string {
+function emitWindowsResources(n: Graph, cfg: Config): string {
   assert(cfg.windows, "emitWindowsResources is windows-only");
   assert(cfg.rc !== undefined, "llvm-rc not found in toolchain");
 
@@ -926,32 +924,12 @@ function emitWindowsResources(n: Ninja, cfg: Config): string {
     .replace(/@BUN_ICO_PATH@/g, slash(ico))
     .replace(/@BUN_MANIFEST_PATH@/g, slash(manifest));
   const rcFile = resolve(cfg.buildDir, "windows-app-info.rc");
-  writeIfChanged(rcFile, rcOut);
+  n.file(rcFile, rcOut);
 
-  // ─── Compile .rc → .res (ninja time) ───
-  // llvm-rc: /FO sets output. `#include "windows.h"` in the .rc resolves
-  // via the INCLUDE env var set by the VS dev shell (vs-shell.ps1) on a
-  // Windows host; when cross-compiling there is no dev shell, so the SDK
-  // and MSVC include dirs from the winsysroot are passed explicitly.
-  const hostWin = cfg.host.os === "windows";
-  const rcFlags: string[] = [];
-  if (cfg.winsysroot !== undefined) {
-    const includeDirs = windowsSysrootIncludeDirs(cfg.winsysroot);
-    // The include dirs are baked into the rc edge at configure time, so the
-    // sysroot must already be populated (configure.ts fetches it in CI
-    // before emitBun). An empty set would only surface later as a cryptic
-    // llvm-rc "windows.h not found" — fail here with the real cause instead.
-    assert(
-      includeDirs.length > 0,
-      `Windows sysroot at ${cfg.winsysroot} has no MSVC/SDK include dirs — is it a complete xwin splat?`,
-    );
-    for (const dir of includeDirs) {
-      rcFlags.push("/I", quote(dir, hostWin));
-    }
-  }
+  // ─── Compile .rc → .res (build time) ───
   const resFile = resolve(cfg.buildDir, "windows-app-info.res");
   n.rule("rc", {
-    command: `${quote(cfg.rc, hostWin)} $rcflags /FO $out $in`,
+    command: `${quote(cfg.rc, cfg.host.os === "windows")} /FO $out $in`,
     description: "rc $out",
   });
   n.build({
@@ -962,51 +940,20 @@ function emitWindowsResources(n: Ninja, cfg: Config): string {
     // they change. The template is NOT tracked here: it's substituted at
     // configure time, so template edits need a reconfigure (happens rarely).
     implicitInputs: [ico, manifest],
-    vars: { rcflags: rcFlags.join(" ") },
   });
 
   return resFile;
 }
 
 /**
- * Include dirs inside an xwin-style Windows sysroot, for tools that don't
- * understand `/winsysroot` themselves (llvm-rc). Layout:
- *   <root>/VC/Tools/MSVC/<ver>/include
- *   <root>/Windows Kits/10/Include/<sdkver>/{ucrt,shared,um}
- * The SDK "Include" dir is title-case in a real VS/SDK copy and lowercase
- * in an xwin winsysroot-style splat — accept either.
- */
-function windowsSysrootIncludeDirs(winsysroot: string): string[] {
-  const dirs: string[] = [];
-  const msvcRoot = resolve(winsysroot, "VC", "Tools", "MSVC");
-  if (existsSync(msvcRoot)) {
-    for (const ver of readdirSync(msvcRoot)) {
-      const d = resolve(msvcRoot, ver, "include");
-      if (existsSync(d)) dirs.push(d);
-    }
-  }
-  const sdkRoot = resolve(winsysroot, "Windows Kits", "10");
-  const sdkInclude = ["Include", "include"].map(name => resolve(sdkRoot, name)).find(existsSync);
-  if (sdkInclude !== undefined) {
-    for (const ver of readdirSync(sdkInclude)) {
-      for (const sub of ["ucrt", "shared", "um"]) {
-        const d = resolve(sdkInclude, ver, sub);
-        if (existsSync(d)) dirs.push(d);
-      }
-    }
-  }
-  return dirs;
-}
-
-/**
- * Files the linker reads via ldflags that ninja should track for relinking
+ * Files the linker reads via ldflags, whose change relinks
  * (symbol lists, linker script). CMake's LINK_DEPENDS equivalent.
  * (The Windows manifest is no longer a link input — it's embedded by the
  * resource compiler; see emitWindowsResources.)
  */
-function linkImplicitInputs(cfg: Config): string[] {
-  // The ELF export list is the version script's `global:` block, written here so the link can take it as a file.
-  if (cfg.linux || cfg.freebsd) writeIfChanged(exportListPath(cfg), exportList(versionScriptPath(cfg)));
+function linkImplicitInputs(n: Graph, cfg: Config): string[] {
+  // The ELF export list is the version scripts' `global:` blocks, written here so the link can take it as a file.
+  if (cfg.linux || cfg.freebsd) n.file(exportListPath(cfg), exportList(versionScriptPaths(cfg)));
   return linkDepends(cfg);
 }
 
@@ -1019,15 +966,14 @@ function linkImplicitInputs(cfg: Config): string[] {
  * time instead of cryptic build failures later.
  */
 export function validateBunConfig(cfg: Config): void {
-  // build.ninja encodes both absolute -I/-D paths derived from cfg.cwd and
+  // Commands name both absolute -I/-D paths derived from cfg.cwd and
   // buildDir-relative source paths (../../src/...). If buildDir is reached
   // through a symlink that escapes this checkout — e.g. a sibling worktree
-  // symlinking its build/ at ours to "share" artifacts — a configure from
-  // that worktree overwrites our build.ninja with its own absolute paths
-  // while the relative ones still resolve against whichever cwd ninja is
-  // launched from. The result is the same header included via two distinct
+  // symlinking its build/ at ours to "share" artifacts — that worktree's
+  // absolute paths lead into its own checkout and the relative ones into
+  // ours. The result is the same header included via two distinct
   // realpaths, defeating #pragma once and producing redefinition errors (or
-  // PCH macro mismatches) the next time the rightful owner builds. Refuse
+  // PCH macro mismatches). Refuse
   // up front so the misconfigured worktree fails loudly instead of poisoning
   // a neighbour. An explicit --build-dir pointing outside the repo is still
   // permitted; only a symlink masquerading as a path under cwd is rejected.
@@ -1041,7 +987,7 @@ export function validateBunConfig(cfg: Config): void {
     assert(
       !(claimsInside && escapes),
       `buildDir '${cfg.buildDir}' resolves to '${realBuild}', outside the source tree '${realCwd}'.\n` +
-        `A symlinked build/ shared between worktrees corrupts build.ninja for both. ` +
+        `A symlinked build/ shared between worktrees mixes two checkouts in one build. ` +
         `Remove the symlink and let this worktree own its build directory ` +
         `(ccache already shares object files across checkouts).`,
     );
@@ -1053,41 +999,9 @@ export function validateBunConfig(cfg: Config): void {
     assert(
       !lstatSync(buildParent).isSymbolicLink(),
       `'${buildParent}' is a symlink (→ ${realpathSync(buildParent)}). ` +
-        `Sharing build/ between worktrees corrupts build.ninja for both — ` +
+        `Sharing build/ between worktrees mixes two checkouts in one build — ` +
         `remove the symlink; ccache already shares compiled objects.`,
     );
-  }
-
-  // Cross-language LTO needs an lld at least as new as the LLVM that emitted
-  // the rust bitcode. `resolveConfig()` swaps `cfg.ld` to `cfg.rustLld` when
-  // rustc's LLVM is newer than clang's; if `rustLld` couldn't be discovered
-  // (rustc/rustup missing, pinned toolchain not installed, agent provisioned
-  // without it), the build would proceed with the stale lld and fail at link
-  // time with an opaque `error: ... .rcgu.o: Invalid record`. Fail at
-  // configure time instead with a hint that points at the real problem.
-  // (A skewed native macOS host never gets here: Apple's ld has no lld to
-  // swap, so config.ts turns cross-language LTO off there instead.)
-  if (
-    cfg.crossLangLto &&
-    cfg.rustToolchain !== undefined &&
-    cfg.rustLlvmVersion !== undefined &&
-    cfg.clangVersion !== undefined
-  ) {
-    const rustMajor = Number.parseInt(cfg.rustLlvmVersion.split(".")[0] ?? "", 10);
-    const clangMajor = Number.parseInt(cfg.clangVersion.split(".")[0] ?? "", 10);
-    if (Number.isFinite(rustMajor) && Number.isFinite(clangMajor) && rustMajor > clangMajor) {
-      // `cfg.ld` must be one of rustc's bundled lld flavors. On ELF targets
-      // it's `cfg.rustLld` exactly; on darwin/windows cross targets it's the
-      // ld64.lld / lld-link sibling from the same gcc-ld/ directory.
-      assert(
-        cfg.rustLld !== undefined && (cfg.ld === cfg.rustLld || dirname(cfg.ld) === dirname(cfg.rustLld)),
-        `Cross-language LTO is on and rustc's LLVM (${cfg.rustLlvmVersion}) is newer than clang's ` +
-          `(${cfg.clangVersion}), but rustc's bundled lld wasn't found — the link would fail with ` +
-          `"Invalid record" reading libbun_runtime.a's bitcode. Install the pinned toolchain on this ` +
-          `host (\`rustup toolchain install ${cfg.rustToolchain}\`), upgrade clang/lld to LLVM ` +
-          `${rustMajor}+, or disable LTO with \`--lto=off\`.`,
-      );
-    }
   }
 
   // --local-deps names must match a dep — a typo would otherwise silently
@@ -1104,12 +1018,11 @@ export function validateBunConfig(cfg: Config): void {
       `--local-deps: ${name} is disabled for ${cfg.os}-${cfg.arch}${cfg.abi ? `-${cfg.abi}` : ""} in this configuration, so the checkout at ${path} would never be built`,
       { hint: `Drop ${name} from --local-deps, or build a target/config where its \`enabled\` predicate holds` },
     );
-    // A dep the graph fetches but never reads (no build step, no sources, no
-    // includes — lolhtml, which cargo consumes through the workspace
-    // Cargo.toml's `path = "vendor/lolhtml"`) can't be redirected from here.
-    const provides = dep.provides(cfg);
+    // A dep the graph fetches but never reads (no build step, no includes —
+    // lolhtml, which cargo consumes through the workspace Cargo.toml's
+    // `path = "vendor/lolhtml"`) can't be redirected from here.
     assert(
-      dep.build(cfg).kind !== "none" || (provides.sources ?? []).length > 0 || provides.includes.length > 0,
+      dep.provides(cfg).includes.length > 0 || dep.build(cfg).kind !== "none",
       `--local-deps: ${name} is only fetched by the build graph, never compiled or included by it, so redirecting it to ${path} would change nothing`,
       {
         hint: `Point ${name}'s real consumer at the checkout instead (for a cargo path dependency: the workspace Cargo.toml)`,

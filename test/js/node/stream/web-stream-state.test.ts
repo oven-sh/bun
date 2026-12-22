@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
+// @ts-expect-error isDisturbed is missing
 import { isDisturbed, isErrored, isReadable, Readable } from "node:stream";
 import { finished } from "node:stream/promises";
 
@@ -183,7 +184,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
           await released;
           yield encode("last");
         })();
-        return new Response(body as unknown as BodyInit).body!;
+        return new Response(body as unknown as Bun.BodyInit).body!;
       }),
     "the stream of a node:stream Readable body": () =>
       held(released => {
@@ -193,7 +194,7 @@ describe.concurrent("a stream that a native consumer takes", () => {
           body.push("last");
           body.push(null);
         });
-        return new Response(body as unknown as BodyInit).body!;
+        return new Response(body as unknown as Bun.BodyInit).body!;
       }),
     // The pump attaches the sink to a native byte transform and lets it write there directly.
     "the readable of a TextEncoderStream": () =>
@@ -375,6 +376,27 @@ describe.concurrent("a stream that a native consumer takes", () => {
     const error = await Bun.write(join(dir, "out"), stream).catch(error => error);
     expect(error.code).toBe("ENOENT");
     expect(state(stream)).toEqual(errored);
+    expect(await finished(stream).catch(error => error)).toBe(error);
+  });
+
+  // An S3 upload reads the stream through a reader. The reader is not acquired when the open fails, so the stream is not locked.
+  test("errors a Bun.file() stream whose file does not open when an S3 upload reads it", async () => {
+    using dir = tempDir("web-stream-state", {});
+    // Never reached: the upload fails before its first request. It keeps a regression away from the real S3 host.
+    await using endpoint = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+    const s3 = new Bun.S3Client({
+      accessKeyId: "test",
+      secretAccessKey: "test",
+      bucket: "bucket",
+      endpoint: endpoint.url.href,
+    });
+    const stream = Bun.file(join(dir, "missing")).stream();
+    const error = await s3
+      .file("key.txt")
+      .write(stream)
+      .catch(error => error);
+    expect(error.code).toBe("ENOENT");
+    expect(state(stream)).toEqual({ ...errored, locked: false });
     expect(await finished(stream).catch(error => error)).toBe(error);
   });
 });

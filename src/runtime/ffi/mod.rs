@@ -1,7 +1,7 @@
 //! `Bun.FFI` / `bun:ffi`.
 //!
 //! `ABIType` (CType) enum and formatters live in `abi_type`; the `FFI`/
-//! `Function`/`Step`/`Compiled` structs, dlopen data path, JSC host-fn entry
+//! `Function` structs, dlopen data path, JSC host-fn entry
 //! points, and the full TinyCC compile bodies (`CompileC`,
 //! `Function::compile`, `cc`/`linkSymbols`/`callback`) live in `ffi_body`
 //! on top of `bun_tcc_sys::State`.
@@ -10,15 +10,6 @@
 
 #[path = "ffi_body.rs"]
 mod ffi_body;
-
-/// `js2native` codegen resolves `$rust(ffi.rs, Bun__FFI__cc)` to
-/// `crate::ffi::ffi::bun__ffi__cc`; the module name maps the `.rs` basename.
-/// `FFI::bun_ffi_cc` lives in `ffi_body` — re-export it under
-/// the codegen-expected path so the dispatch table links without forcing the
-/// generator to special-case `ffi/ffi.rs`.
-pub(crate) mod ffi {
-    pub(crate) use super::ffi_body::bun__ffi__cc;
-}
 
 #[path = "FFIObject.rs"]
 pub(crate) mod ffi_object_draft;
@@ -97,18 +88,13 @@ mod dom_call_slowpath {
 /// On Windows, this uses `GetLastError()` and formats the error code.
 /// Returns an owned byte string (heap-copied since `dlerror()`'s storage is
 /// not stable across calls).
-///
-/// Note: never fails — `Vec` write! is infallible and the POSIX path is
-/// unconditional.
 pub(crate) fn get_dl_error() -> Box<[u8]> {
     #[cfg(windows)]
     {
-        use std::io::Write as _;
         let err = bun_sys::windows::GetLastError();
-        let err_int = err as u32;
-        let mut v = Vec::new();
-        write!(&mut v, "error code {}", err_int).ok();
-        v.into_boxed_slice()
+        format!("error code {}", err as u32)
+            .into_bytes()
+            .into_boxed_slice()
     }
     #[cfg(not(windows))]
     {
@@ -124,12 +110,6 @@ pub(crate) fn get_dl_error() -> Box<[u8]> {
         Box::<[u8]>::from(msg)
     }
 }
-
-// ═════════════════════════════════════════════════════════════════════════════
-// FFI — `.classes.ts` payload (the C++ JSCell wrapper stays generated; this is
-// `m_ctx`). The codegen `FFIPrototype__*` thunks resolve to `crate::ffi::FFI`,
-// so this MUST be the same type that `to_js()` boxes into the wrapper.
-// ═════════════════════════════════════════════════════════════════════════════
 
 pub(crate) use ffi_body::FFI;
 

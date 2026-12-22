@@ -1,11 +1,18 @@
 import * as vercelFetch from "@vercel/fetch";
 import * as iso from "isomorphic-fetch";
-import fetch2, { fetch, Headers, Request, Response } from "node-fetch";
+import fetch2, { AbortError, fetch, FetchError, Headers, Request, Response } from "node-fetch";
+import assert from "node:assert";
+import { constants, createPrivateKey } from "node:crypto";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import http from "node:http";
+import https from "node:https";
+import path from "node:path";
+import tls from "node:tls";
 import * as stream from "stream";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { deadPort } from "../../bun/http/proxy-stress-helpers";
 
 const originalResponse = globalThis.Response;
 const originalRequest = globalThis.Request;
@@ -320,7 +327,6 @@ test("node-fetch Response accepts an old-style Stream body", async () => {
   expect(await text).toBe("hello world");
 });
 
-// Not expect(promise).rejects: it blocks on a promise that stays pending, so the test cannot time out (#14950).
 test.each([true, false])(
   "node-fetch Response rejects the body read when an old-style Stream body fails (own error listener: %p)",
   async ownListener => {
@@ -406,6 +412,114 @@ test.each([true, false])(
   },
 );
 
+// Like form-data: an old-style Stream that sends its data once, when it's piped.
+function streamThatSendsWhenPiped(...chunks) {
+  const source = new stream.Stream();
+  source.pipe = function (destination, options) {
+    stream.Stream.prototype.pipe.call(this, destination, options);
+    for (const chunk of chunks) this.emit("data", Buffer.from(chunk));
+    this.emit("end");
+    return destination;
+  };
+  return source;
+}
+
+test("node-fetch Request reads an old-style Stream body", async () => {
+  const request = new Request("http://example.test/", {
+    method: "POST",
+    body: streamThatSendsWhenPiped("hello ", "world"),
+  });
+  expect(await request.text()).toBe("hello world");
+});
+
+test("node-fetch fetch() uploads the old-style Stream body of a Request", async () => {
+  using server = serveRequestBody();
+  const request = new Request(server.url, { method: "POST", body: streamThatSendsWhenPiped("hello ", "world") });
+  expect(await (await fetch2(request)).text()).toBe("hello world");
+});
+
+test("node-fetch Request rejects the body read when its old-style Stream body fails", async () => {
+  const legacy = new stream.Stream();
+  const error = new Error("integrity check failed");
+  legacy.pipe = function (destination, options) {
+    stream.Stream.prototype.pipe.call(this, destination, options);
+    this.emit("error", error);
+    return destination;
+  };
+  const request = new Request("http://example.test/", { method: "POST", body: legacy });
+  expect(await request.text().catch(e => e)).toBe(error);
+});
+
+test("node-fetch Request leaves an old-style Stream body unread until the body is used", async () => {
+  using server = serveRequestBody();
+  const init = { method: "POST", body: streamThatSendsWhenPiped("hello ", "world") };
+  expect(new Request(server.url, init).method).toBe("POST");
+  expect(await (await fetch2(server.url, init)).text()).toBe("hello world");
+});
+
+describe("node-fetch keeps the members of an init whose body or tls it replaces", () => {
+  const members = { method: "PUT", headers: { "x-from": "init" } };
+  const shapes = [
+    ["inherited", extra => Object.assign(Object.create(members), extra)],
+    [
+      "non-enumerable",
+      extra => {
+        const init = { ...extra };
+        for (const name in members) Object.defineProperty(init, name, { value: members[name], enumerable: false });
+        return init;
+      },
+    ],
+    [
+      "getters of private fields",
+      extra =>
+        Object.assign(
+          new (class {
+            #members = members;
+            get method() {
+              return this.#members.method;
+            }
+            get headers() {
+              return this.#members.headers;
+            }
+          })(),
+          extra,
+        ),
+    ],
+  ];
+  const echo = () =>
+    Bun.serve({
+      port: 0,
+      fetch: async req => Response.json([req.method, req.headers.get("x-from"), await req.text()]),
+    });
+
+  test.each(shapes)("%s: fetch() with an old-style Stream body", async (_, shape) => {
+    using server = echo();
+    const init = shape({ body: streamThatSendsWhenPiped("hello") });
+    expect(await (await fetch2(server.url, init)).json()).toEqual(["PUT", "init", "hello"]);
+  });
+
+  test.each(shapes)("%s: Request with an old-style Stream body", async (_, shape) => {
+    const request = new Request("http://example.test/", shape({ body: streamThatSendsWhenPiped("hello") }));
+    expect([request.method, request.headers.get("x-from"), await request.text()]).toEqual(["PUT", "init", "hello"]);
+  });
+
+  test.each(shapes)("%s: fetch() with an agent that has TLS options", async (_, shape) => {
+    using server = echo();
+    const agent = new https.Agent({ rejectUnauthorized: false });
+    const init = shape({ agent, body: "hello" });
+    expect(await (await fetch2(server.url, init)).json()).toEqual(["PUT", "init", "hello"]);
+    agent.destroy();
+  });
+
+  test("a Request with an agent that has TLS options", async () => {
+    using server = echo();
+    const agent = new https.Agent({ rejectUnauthorized: false });
+    const init = Object.assign(new Request(server.url, { ...members, body: "hello" }), { agent });
+    expect(await (await fetch2(server.url, init)).json()).toEqual(["PUT", "init", "hello"]);
+    agent.destroy();
+  });
+});
+
 test("node-fetch fetch() rejects for a Writable request body", async () => {
   using server = serveRequestBody();
   const response = fetch2(server.url, { method: "POST", body: discard() });
@@ -415,6 +529,184 @@ test("node-fetch fetch() rejects for a Writable request body", async () => {
 test("node-fetch json() resolves null for a body that is the JSON text null", async () => {
   using server = Bun.serve({ port: 0, fetch: () => new Response("null") });
   expect(await (await fetch2(server.url)).json()).toBeNull();
+});
+
+test('node-fetch Response.type is "default" for an HTTP error status', async () => {
+  expect(new Response("x", { status: 404 }).type).toBe("default");
+  expect(new Response("x", { status: 500 }).type).toBe("default");
+  expect(new Response("x").type).toBe("default");
+
+  using server = Bun.serve({ port: 0, fetch: () => new Response("missing", { status: 404 }) });
+  const response = await fetch2(server.url);
+  expect(response.status).toBe(404);
+  expect(response.type).toBe("default");
+});
+
+test("node-fetch Response.json(), Response.redirect() and Response.error() return a node-fetch Response", async () => {
+  const json = Response.json({ a: 1 }, { status: 201 });
+  expect(json).toBeInstanceOf(Response);
+  expect(json.status).toBe(201);
+  expect((await json.buffer()).toString()).toBe('{"a":1}');
+  expect(Response.json({ a: 1 }).body).toBeInstanceOf(stream.Readable);
+
+  const redirect = Response.redirect("http://example.test/next", 301);
+  expect(redirect).toBeInstanceOf(Response);
+  expect(redirect.status).toBe(301);
+  expect(redirect.type).toBe("default");
+  expect(redirect.headers.raw()).toEqual({ location: ["http://example.test/next"] });
+  expect(Response.redirect("http://example.test/next").status).toBe(302);
+
+  const error = Response.error();
+  expect(error).toBeInstanceOf(Response);
+  expect(error.status).toBe(0);
+  expect(error.type).toBe("error");
+});
+
+test("node-fetch fetch() rejects with AbortError when the signal aborts", async () => {
+  const gate = Promise.withResolvers();
+  using server = Bun.serve({ port: 0, fetch: () => gate.promise.then(() => new Response("late")) });
+  const controller = new AbortController();
+  const pending = fetch2(server.url, { signal: controller.signal });
+  controller.abort();
+  const error = await pending.catch(e => e);
+  gate.resolve();
+  expect(error).toBeInstanceOf(AbortError);
+  expect({ name: error.name, type: error.type, message: error.message }).toEqual({
+    name: "AbortError",
+    type: "aborted",
+    message: "The operation was aborted.",
+  });
+
+  const alreadyAborted = await fetch2(server.url, { signal: AbortSignal.abort() }).catch(e => e);
+  expect(alreadyAborted).toBeInstanceOf(AbortError);
+});
+
+test("node-fetch fetch() rejects with the signal's reason when it isn't the default AbortError", async () => {
+  using server = Bun.serve({ port: 0, fetch: () => new Response("unreached") });
+  const reason = new Error("custom reason");
+  expect(await fetch2(server.url, { signal: AbortSignal.abort(reason) }).catch(e => e)).toBe(reason);
+
+  const timeout = new DOMException("The operation timed out.", "TimeoutError");
+  expect(await fetch2(server.url, { signal: AbortSignal.abort(timeout) }).catch(e => e)).toBe(timeout);
+});
+
+test("node-fetch fetch() rejects with a system FetchError when the connection is refused", async () => {
+  using dead = await deadPort();
+  const url = `http://127.0.0.1:${dead.port}/`;
+  const error = await fetch2(url).catch(e => e);
+  expect(error).toBeInstanceOf(FetchError);
+  expect({
+    name: error.name,
+    type: error.type,
+    code: error.code,
+    errno: error.errno,
+    erroredSysCall: error.erroredSysCall,
+    message: error.message,
+  }).toEqual({
+    name: "FetchError",
+    type: "system",
+    code: "ECONNREFUSED",
+    errno: "ECONNREFUSED",
+    erroredSysCall: "connect",
+    message: `request to ${url} failed, reason: ECONNREFUSED: Unable to connect. Is the computer able to access the url?`,
+  });
+});
+
+test("node-fetch fetch() rejects with a no-redirect, max-redirect or invalid-redirect FetchError", async () => {
+  using server = Bun.serve({
+    port: 0,
+    fetch: req =>
+      req.url.endsWith("/invalid")
+        ? new Response(null, { status: 302, headers: { location: "http://[::1" } })
+        : Response.redirect(req.url, 302),
+  });
+  const url = server.url.href;
+  const invalidRedirect = await fetch2(url + "invalid").catch(e => e);
+  expect(invalidRedirect).toBeInstanceOf(FetchError);
+  expect({ type: invalidRedirect.type, code: invalidRedirect.code }).toEqual({
+    type: "invalid-redirect",
+    code: undefined,
+  });
+
+  const noRedirect = await fetch2(url, { redirect: "error" }).catch(e => e);
+  expect(noRedirect).toBeInstanceOf(FetchError);
+  expect({ type: noRedirect.type, code: noRedirect.code, message: noRedirect.message }).toEqual({
+    type: "no-redirect",
+    code: undefined,
+    message: `uri requested responds with a redirect, redirect mode is set to error: ${url}`,
+  });
+
+  const maxRedirect = await fetch2(url).catch(e => e);
+  expect(maxRedirect).toBeInstanceOf(FetchError);
+  expect({ type: maxRedirect.type, message: maxRedirect.message }).toEqual({
+    type: "max-redirect",
+    message: `maximum redirect reached at: ${url}`,
+  });
+});
+
+test("node-fetch fetch() still rejects with a TypeError for a bad argument", async () => {
+  using server = Bun.serve({ port: 0, fetch: () => new Response("unreached") });
+  const invalidUrl = await fetch2("/relative").catch(e => e);
+  expect(invalidUrl).toBeInstanceOf(TypeError);
+  expect(invalidUrl.code).toBe("ERR_INVALID_URL");
+
+  const badHeader = await fetch2(server.url, { headers: { "a b": "c" } }).catch(e => e);
+  expect(badHeader).toBeInstanceOf(TypeError);
+});
+
+test("node-fetch fetch() rejects with the error of a request body stream that fails", async () => {
+  using server = Bun.serve({ port: 0, fetch: async req => new Response(await req.text()) });
+  const error = Object.assign(new Error("ENOENT: no such file or directory, open '/missing'"), {
+    errno: -2,
+    code: "ENOENT",
+    syscall: "open",
+    path: "/missing",
+  });
+  const body = new stream.Readable({
+    read() {
+      this.destroy(error);
+    },
+  });
+  expect(await fetch2(server.url, { method: "POST", body }).catch(e => e)).toBe(error);
+});
+
+test("node-fetch FetchError and AbortError have node-fetch's name, type, code and errno", () => {
+  const error = new FetchError("request to http://example.test/ failed", "system", {
+    code: "ECONNRESET",
+    syscall: "read",
+  });
+  expect(error).toBeInstanceOf(Error);
+  expect(error.name).toBe("FetchError");
+  expect(String(error)).toBe("FetchError: request to http://example.test/ failed");
+  expect(Object.prototype.toString.call(error)).toBe("[object FetchError]");
+  expect(error.type).toBe("system");
+  expect(error.code).toBe("ECONNRESET");
+  expect(error.errno).toBe("ECONNRESET");
+  expect(error.erroredSysCall).toBe("read");
+
+  const withoutSystemError = new FetchError("invalid json", "invalid-json");
+  expect(withoutSystemError.name).toBe("FetchError");
+  expect(Object.keys(withoutSystemError)).toEqual(["type"]);
+
+  const aborted = new AbortError("The operation was aborted.");
+  expect(aborted).toBeInstanceOf(Error);
+  expect(aborted).toBeInstanceOf(DOMException);
+  expect(aborted.name).toBe("AbortError");
+  expect(aborted.type).toBe("aborted");
+});
+
+test("node-fetch FetchError's name can be assigned", () => {
+  class RetryError extends FetchError {
+    constructor() {
+      super("gave up", "system");
+      this.name = "GaveUp";
+    }
+  }
+  expect(String(new RetryError())).toBe("GaveUp: gave up");
+
+  const error = new FetchError("failed", "system");
+  error.name = "Renamed";
+  expect([error.name, new FetchError("failed", "system").name]).toEqual(["Renamed", "FetchError"]);
 });
 
 test("node-fetch request body streams properly", async () => {
@@ -483,4 +775,296 @@ test("node-fetch request body streams properly", async () => {
   const allData = Buffer.concat(receivedChunks).toString();
   expect(allData).toBe("first chunksecond chunkthird chunk");
   expect(requestBodyComplete).toBe(true);
+});
+
+// @kubernetes/client-node passes an https.Agent (with ca/cert/key) to node-fetch: https://github.com/oven-sh/bun/issues/19754
+// The verdicts are those of Node.js v26.3.0 with node-fetch 2.6.13 and 3.3.2, but where a comment says what Node does.
+describe("node-fetch applies the TLS options of the agent", () => {
+  const read = name => readFileSync(path.join(import.meta.dirname, "..", "test", "fixtures", "keys", name));
+  // ca1 signs agent1, ca2 signs agent3. No certificate has a SAN, so clients verify CN under `servername`.
+  const ca = read("ca1-cert.pem");
+  const key = read("agent1-key.pem");
+  const cert = read("agent1-cert.pem");
+  const servername = "agent1";
+
+  async function serve(options = { key, cert }) {
+    const server = https.createServer(options, (req, res) => {
+      res.writeHead(200, { connection: "close" });
+      res.end(`authorized=${req.socket.authorized}`);
+    });
+    server.on("tlsClientError", () => {});
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return {
+      port: server.address().port,
+      async [Symbol.asyncDispose]() {
+        server.close();
+        await once(server, "close");
+      },
+    };
+  }
+
+  /** Answers each request with the protocol version and the cipher of its connection. */
+  async function serveNegotiated(options) {
+    const server = tls.createServer({ key, cert, ...options }, socket => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        const body = `${socket.getProtocol()} ${socket.getCipher().name}`;
+        socket.end(`HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${body.length}\r\n\r\n${body}`);
+      });
+    });
+    server.on("tlsClientError", () => {});
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return {
+      port: server.address().port,
+      async [Symbol.asyncDispose]() {
+        server.close();
+        await once(server, "close");
+      },
+    };
+  }
+
+  /** The response body, or the code of the rejection. */
+  async function outcome(port, options, init) {
+    const agent = typeof options === "function" || options instanceof https.Agent ? options : new https.Agent(options);
+    try {
+      return await (await fetch2(`https://127.0.0.1:${port}/`, { agent, ...init })).text();
+    } catch (err) {
+      return String(err.code);
+    } finally {
+      if (typeof agent !== "function") agent.destroy();
+    }
+  }
+
+  test("ca and servername", async () => {
+    await using server = await serve();
+    assert.strictEqual(await outcome(server.port, { ca, servername }), "authorized=false");
+    assert.strictEqual(await outcome(server.port, { ca, servername, dhparam: "auto" }), "authorized=false");
+    assert.strictEqual(await outcome(server.port, { ca }), "ERR_TLS_CERT_ALTNAME_INVALID");
+    assert.strictEqual(await outcome(server.port, { servername }), "UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+  });
+
+  test("the client identity, in every form", async () => {
+    await using server = await serve({ key, cert, ca, requestCert: true, rejectUnauthorized: false });
+    const trust = { ca, servername };
+    const encryptedKey = createPrivateKey(key).export({
+      type: "pkcs8",
+      format: "pem",
+      cipher: "aes-256-cbc",
+      passphrase: "sample",
+    });
+    assert.deepStrictEqual(
+      {
+        none: await outcome(server.port, trust),
+        pem: await outcome(server.port, { ...trust, cert, key }),
+        pemObject: await outcome(server.port, { ...trust, cert, key: [{ pem: key }] }),
+        encrypted: await outcome(server.port, {
+          ...trust,
+          cert,
+          key: encryptedKey,
+          passphrase: "sample",
+        }),
+        pfx: await outcome(server.port, { ...trust, pfx: read("agent1.pfx"), passphrase: "sample" }),
+        pfxObject: await outcome(server.port, { ...trust, pfx: [{ buf: read("agent1.pfx"), passphrase: "sample" }] }),
+      },
+      {
+        none: "authorized=false",
+        pem: "authorized=true",
+        pemObject: "authorized=true",
+        encrypted: "authorized=true",
+        pfx: "authorized=true",
+        pfxObject: "authorized=true",
+      },
+    );
+  });
+
+  test("rejectUnauthorized disables verification only when it is false", async () => {
+    await using server = await serve();
+    assert.strictEqual(await outcome(server.port, { rejectUnauthorized: false }), "authorized=false");
+    for (const rejectUnauthorized of [0, null, "false", undefined, true]) {
+      assert.strictEqual(await outcome(server.port, { rejectUnauthorized }), "UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+    }
+    // Node reads both through the prototype chain.
+    const off = new https.Agent({ rejectUnauthorized: false });
+    assert.strictEqual(await outcome(server.port, Object.create(off)), "UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+    await assert.rejects(fetch2(`https://127.0.0.1:${server.port}/`, Object.create({ agent: off })), {
+      code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    });
+    const tls = { rejectUnauthorized: true };
+    assert.strictEqual(
+      await outcome(server.port, { rejectUnauthorized: false }, { tls }),
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    );
+  });
+
+  test("crl", async () => {
+    await using server = await serve({ key: read("agent3-key.pem"), cert: read("agent3-cert.pem") });
+    const trust = { ca: read("ca2-cert.pem"), servername: "agent3" };
+    // ca2-crl.pem revokes agent4 only.
+    assert.strictEqual(await outcome(server.port, { ...trust, crl: read("ca2-crl.pem") }), "authorized=false");
+    assert.strictEqual(await outcome(server.port, { ...trust, crl: read("ca2-crl-agent3.pem") }), "CERT_REVOKED");
+  });
+
+  test("checkServerIdentity", async () => {
+    await using server = await serve();
+    const seen = [];
+    function accept(hostname, peer) {
+      seen.push(hostname, peer.subject.CN);
+      return undefined;
+    }
+    function refuse() {
+      return Object.assign(new Error("not the pinned certificate"), { code: "ERR_TEST_PIN" });
+    }
+    assert.strictEqual(await outcome(server.port, { ca, checkServerIdentity: accept }), "authorized=false");
+    assert.deepStrictEqual(seen, ["127.0.0.1", "agent1"]);
+    assert.strictEqual(await outcome(server.port, { ca, servername, checkServerIdentity: refuse }), "ERR_TEST_PIN");
+  });
+
+  test("minVersion and maxVersion", async () => {
+    await using server = await serve({ key, cert, minVersion: "TLSv1.3" });
+    const trust = { ca, servername };
+    assert.strictEqual(await outcome(server.port, { ...trust, minVersion: "TLSv1.2" }), "authorized=false");
+    // Node reports the alert as EPROTO.
+    assert.match(await outcome(server.port, { ...trust, maxVersion: "TLSv1.2" }), /EPROTO|PROTOCOL_VERSION/);
+    assert.strictEqual(
+      await outcome(server.port, { ...trust, minVersion: "TLSv9" }),
+      "ERR_TLS_INVALID_PROTOCOL_VERSION",
+    );
+  });
+
+  test("allowPartialTrustChain", async () => {
+    // ca1 signs ca3, ca3 signs agent6. The server sends agent6 and ca3.
+    await using server = await serve({ key: read("agent6-key.pem"), cert: read("agent6-cert.pem") });
+    const trust = { ca: read("ca3-cert.pem"), checkServerIdentity: () => undefined };
+    assert.strictEqual(await outcome(server.port, { ...trust, allowPartialTrustChain: true }), "authorized=false");
+    assert.strictEqual(await outcome(server.port, trust), "UNABLE_TO_GET_ISSUER_CERT");
+    // Node takes any truthy value.
+    assert.strictEqual(
+      await outcome(server.port, { ...trust, allowPartialTrustChain: 1 }),
+      "UNABLE_TO_GET_ISSUER_CERT",
+    );
+  });
+
+  test("ciphers, sigalgs, ecdhCurve and secureOptions", async () => {
+    const trust = { ca, servername };
+    const refused = /EPROTO|HANDSHAKE_FAILURE|PROTOCOL_VERSION|NO_PROTOCOLS_AVAILABLE/;
+    await using aes256 = await serve({ key, cert, maxVersion: "TLSv1.2", ciphers: "ECDHE-RSA-AES256-GCM-SHA384" });
+    await using sha512 = await serve({ key, cert, sigalgs: "rsa_pss_rsae_sha512" });
+    await using p384 = await serve({ key, cert, ecdhCurve: "P-384" });
+    await using tls13 = await serve({ key, cert, minVersion: "TLSv1.3" });
+    for (const [port, accepted, rejected] of [
+      [aes256.port, { ciphers: "ECDHE-RSA-AES256-GCM-SHA384" }, { ciphers: "ECDHE-RSA-AES128-GCM-SHA256" }],
+      [sha512.port, { sigalgs: "rsa_pss_rsae_sha512" }, { sigalgs: "rsa_pss_rsae_sha256" }],
+      [p384.port, { ecdhCurve: "P-384" }, { ecdhCurve: "X25519" }],
+      [tls13.port, { secureOptions: constants.SSL_OP_NO_TLSv1_2 }, { secureOptions: constants.SSL_OP_NO_TLSv1_3 }],
+    ]) {
+      assert.strictEqual(await outcome(port, { ...trust, ...accepted }), "authorized=false");
+      assert.match(await outcome(port, { ...trust, ...rejected }), refused, JSON.stringify(rejected));
+    }
+  });
+
+  test("ciphers that name TLS 1.3 suites", async () => {
+    await using server = await serveNegotiated();
+    await using tls12 = await serveNegotiated({ maxVersion: "TLSv1.2" });
+    const trust = { ca, servername };
+    const aes256 = "ECDHE-RSA-AES256-GCM-SHA384";
+    const refused = /EPROTO|PROTOCOL_VERSION|NO_CIPHERS_AVAILABLE|NO_PROTOCOLS_AVAILABLE/;
+    // BoringSSL has no list of TLS 1.3 suites to restrict, so only Node negotiates the one that is named.
+    assert.match(await outcome(server.port, { ...trust, ciphers: "TLS_AES_256_GCM_SHA384" }), /^TLSv1\.3 /);
+    assert.match(await outcome(tls12.port, { ...trust, ciphers: "TLS_AES_256_GCM_SHA384" }), refused);
+    assert.match(
+      await outcome(server.port, { ...trust, ciphers: "TLS_AES_256_GCM_SHA384", maxVersion: "TLSv1.2" }),
+      refused,
+    );
+    assert.match(await outcome(server.port, { ...trust, ciphers: `TLS_AES_256_GCM_SHA384:${aes256}` }), /^TLSv1\.3 /);
+    assert.strictEqual(
+      await outcome(tls12.port, { ...trust, ciphers: `TLS_AES_256_GCM_SHA384:${aes256}` }),
+      `TLSv1.2 ${aes256}`,
+    );
+    assert.match(await outcome(server.port, { ...trust, ciphers: aes256 }), /^TLSv1\.3 /);
+    assert.strictEqual(await outcome(tls12.port, { ...trust, ciphers: aes256 }), `TLSv1.2 ${aes256}`);
+  });
+
+  test("ciphers with an OpenSSL security level", async () => {
+    await using server = await serveNegotiated();
+    await using tls12 = await serveNegotiated({ maxVersion: "TLSv1.2" });
+    const trust = { ca, servername };
+    const aes256 = "ECDHE-RSA-AES256-GCM-SHA384";
+    assert.match(await outcome(server.port, { ...trust, ciphers: "DEFAULT@SECLEVEL=0" }), /^TLSv1\.3 /);
+    assert.match(await outcome(server.port, { ...trust, ciphers: "DEFAULT:@SECLEVEL=1" }), /^TLSv1\.3 /);
+    assert.strictEqual(await outcome(tls12.port, { ...trust, ciphers: `${aes256}:@SECLEVEL=0` }), `TLSv1.2 ${aes256}`);
+  });
+
+  test("secureProtocol", async () => {
+    await using server = await serveNegotiated();
+    const trust = { ca, servername };
+    assert.match(await outcome(server.port, { ...trust, secureProtocol: "TLSv1_2_method" }), /^TLSv1\.2 /);
+    assert.match(await outcome(server.port, { ...trust, secureProtocol: "TLS_method" }), /^TLSv1\.3 /);
+    // There is no such method.
+    assert.strictEqual(
+      await outcome(server.port, { ...trust, secureProtocol: "TLSv1_3_method" }),
+      "ERR_TLS_INVALID_PROTOCOL_METHOD",
+    );
+    assert.strictEqual(
+      await outcome(server.port, { ...trust, secureProtocol: "TLSv1_2_method", minVersion: "TLSv1.3" }),
+      "ERR_TLS_PROTOCOL_VERSION_CONFLICT",
+    );
+  });
+
+  test("an agent that is a function of the request URL", async () => {
+    await using server = await serve();
+    const agent = new https.Agent({ ca, servername });
+    // node-fetch v2 passes a legacy url.parse() object and v3 a WHATWG URL. Both have these fields.
+    let calledWith;
+    try {
+      assert.strictEqual(await outcome(server.port, url => ((calledWith = url), agent)), "authorized=false");
+      assert.deepStrictEqual(
+        { protocol: calledWith?.protocol, hostname: calledWith?.hostname, port: String(calledWith?.port) },
+        { protocol: "https:", hostname: "127.0.0.1", port: String(server.port) },
+      );
+    } finally {
+      agent.destroy();
+    }
+  });
+});
+
+test.each([true, false, 1, "gzip"])(
+  "node-fetch does not compress the request's body because of { compress: %p }",
+  async compress => {
+    using server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        return Response.json({ encoding: req.headers.get("content-encoding"), body: await req.text() });
+      },
+    });
+    const body = JSON.stringify({ chat_id: 7, text: "hello" });
+    for (const impl of [fetch, fetch2]) {
+      const response = await impl(server.url.href, { method: "POST", body, compress });
+      expect(await response.json()).toEqual({ encoding: null, body });
+    }
+  },
+);
+
+test.each([
+  [undefined, true],
+  [true, true],
+  [false, false],
+  [0, false],
+])("node-fetch with { compress: %p } decompresses the response: %p", async (compress, decompresses) => {
+  const text = "hello ".repeat(100);
+  const zipped = Bun.gzipSync(text);
+  let acceptEncoding;
+  using server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      acceptEncoding = req.headers.get("accept-encoding");
+      return new Response(zipped, { headers: { "content-encoding": "gzip" } });
+    },
+  });
+  for (const impl of [fetch, fetch2]) {
+    const response = await impl(server.url.href, { compress });
+    const body = Buffer.from(await response.arrayBuffer());
+    expect(body.equals(decompresses ? Buffer.from(text) : zipped)).toBe(true);
+    expect(acceptEncoding !== null).toBe(decompresses);
+    expect(response.headers.get("content-encoding")).toBe("gzip");
+  }
 });

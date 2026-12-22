@@ -1,23 +1,17 @@
 #![warn(unused_must_use)]
 
+use core::ffi::c_int;
 #[cfg(target_os = "macos")]
-use core::ffi::c_short;
-#[cfg(unix)]
-use core::ffi::{c_char, c_int};
-#[cfg(unix)]
+use core::ffi::{c_char, c_short};
 use core::ptr;
-#[cfg(unix)]
 use std::ffi::{CStr, CString};
 
-#[cfg(unix)]
-use bun_sys as sys;
-#[cfg(unix)]
-use bun_sys::Fd;
+use bun_core::CStrList;
+use bun_sys::{self as sys, Fd};
 
 // `bun_sys::c` only re-exports a thin slice of libc
 // (no `posix_spawn*`/`waitpid`/`wait4`). Use the `libc` crate directly here;
 // `bun_sys::c` can re-export these later and this `use` swaps back.
-#[cfg(unix)]
 use libc as system;
 
 // ── Darwin spawn extensions missing from the `libc` crate ────────────────
@@ -45,46 +39,26 @@ mod darwin_spawn_np {
 // MOVE_DOWN stub from `bun_errno`). Shim the remainder locally so this file
 // is self-contained; delete in favour of `bun_sys::posix::*` once that module
 // widens.
-use self::posix_compat::pid_t;
-#[cfg(unix)]
-use self::posix_compat::{Errno, errno};
+use self::posix_compat::{Errno, errno, to_posix_path};
 #[cfg(target_os = "macos")]
 use self::posix_compat::{errno_from_posix_spawn, mode_t};
-#[cfg(unix)]
-use self::posix_compat::{fd_t, to_posix_path};
+use libc::pid_t;
 
 #[allow(non_camel_case_types)]
 mod posix_compat {
-    #[cfg(unix)]
     use crate::Error;
-    #[cfg(unix)]
     use core::ffi::c_int;
-    #[cfg(unix)]
     use std::ffi::CString;
 
-    /// Native fd backing int.
-    // posix_spawn file actions use libc `int` fds on the C side
-    // (`posix_spawn_bun.cpp`). On POSIX `FdNative == c_int`; on Windows
-    // `FdNative` is HANDLE, but this code path is unreachable there — keep
-    // the C-ABI type so the struct compiles unchanged.
-    #[cfg(unix)]
-    pub(super) type fd_t = core::ffi::c_int;
-    /// Native process id type.
-    #[cfg(unix)]
-    pub(super) type pid_t = libc::pid_t;
-    #[cfg(not(unix))]
-    pub(super) type pid_t = i32;
     #[cfg(target_os = "macos")]
     pub(super) use bun_sys::posix::mode_t;
 
     /// Errno enum with **unprefixed** variant names. The real
     /// `bun_errno::posix::E` aliases `SystemErrno` (E-prefixed); local newtype
     /// keeps the body's `Errno::SUCCESS`/`NOMEM`/... matches intact.
-    #[cfg(unix)]
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     #[repr(transparent)]
     pub(super) struct Errno(pub c_int);
-    #[cfg(unix)]
     impl Errno {
         pub(super) const SUCCESS: Errno = Errno(0);
         #[cfg(target_os = "macos")]
@@ -95,7 +69,6 @@ mod posix_compat {
     /// else `.SUCCESS`. For syscalls using the conventional return style
     /// (`wait4`, etc.) — NOT for `posix_spawn*`, which returns the errno
     /// directly; use [`errno_from_posix_spawn`] there.
-    #[cfg(unix)]
     #[inline]
     pub(super) fn errno(rc: c_int) -> Errno {
         if rc == -1 {
@@ -113,7 +86,6 @@ mod posix_compat {
     }
 
     /// Copy a path into a NUL-terminated buffer.
-    #[cfg(unix)]
     pub(super) fn to_posix_path(path: &[u8]) -> Result<CString, Error> {
         CString::new(path).map_err(|_| crate::Error::Unexpected)
     }
@@ -124,7 +96,6 @@ mod posix_compat {
 // `bun_runtime::api::bun_spawn` and is not declared here.
 
 pub mod bun_spawn {
-    #[cfg(unix)]
     use super::*;
     use crate::Error;
 
@@ -134,17 +105,7 @@ pub mod bun_spawn {
     // lives in `Actions.paths` below.
     pub use bun_core::spawn_ffi::{Action, FileActionType};
 
-    // `Fd::native()` returns `*mut c_void` on Windows, which can't fill the
-    // `c_int` action slot. posix_spawn never runs on Windows (libuv handles
-    // spawn there), so trap instead of inventing a HANDLE→int cast.
-    #[cfg(unix)]
-    #[inline(always)]
-    fn fd_int(fd: Fd) -> fd_t {
-        fd.native()
-    }
-
     #[derive(Default)]
-    #[cfg(unix)]
     pub struct Actions {
         pub(crate) chdir_buf: Option<CString>,
         pub(crate) actions: Vec<Action>,
@@ -155,10 +116,9 @@ pub mod bun_spawn {
         pub(crate) paths: Vec<CString>,
     }
 
-    #[cfg(unix)]
     impl Actions {
-        pub(crate) fn init() -> Result<Actions, Error> {
-            Ok(Actions::default())
+        pub(crate) fn init() -> Actions {
+            Actions::default()
         }
 
         // deinit: freed chdir_buf, each action.path, and the actions list — all owned
@@ -168,53 +128,44 @@ pub mod bun_spawn {
             &mut self,
             fd: Fd,
             path: &[u8],
-            flags: u32,
+            flags: c_int,
             mode: i32,
         ) -> Result<(), Error> {
             let posix_path = to_posix_path(path)?;
-            self.open_z(fd, &posix_path, flags, mode)
+            self.open_z(fd, &posix_path, flags, mode);
+            Ok(())
         }
 
-        pub(crate) fn open_z(
-            &mut self,
-            fd: Fd,
-            path: &CStr,
-            flags: u32,
-            mode: i32,
-        ) -> Result<(), Error> {
-            self.paths.push(path.to_owned());
+        pub(crate) fn open_z(&mut self, fd: Fd, path: &CStr, flags: c_int, mode: i32) {
             // SAFETY: CString's heap buffer is stable across Vec<CString> reallocs;
             // pointer outlives this Action because both are owned by `self`.
-            let path_ptr = self.paths.last().unwrap().as_ptr();
+            let path_ptr = self.paths.push_mut(path.to_owned()).as_ptr();
             self.actions.push(Action {
                 kind: FileActionType::Open,
                 path: path_ptr,
-                flags: i32::try_from(flags).expect("int cast"),
+                flags,
                 mode,
-                fds: [fd_int(fd), 0],
+                fds: [fd.native(), 0],
             });
-            Ok(())
         }
 
-        pub(crate) fn close(&mut self, fd: Fd) -> Result<(), Error> {
+        pub(crate) fn close(&mut self, fd: Fd) {
             self.actions.push(Action {
                 kind: FileActionType::Close,
-                fds: [fd_int(fd), 0],
+                fds: [fd.native(), 0],
                 ..Default::default()
             });
-            Ok(())
         }
 
-        pub(crate) fn dup2(&mut self, fd: Fd, newfd: Fd) -> Result<(), Error> {
+        pub(crate) fn dup2(&mut self, fd: Fd, newfd: Fd) {
             self.actions.push(Action {
                 kind: FileActionType::Dup2,
-                fds: [fd_int(fd), fd_int(newfd)],
+                fds: [fd.native(), newfd.native()],
                 ..Default::default()
             });
-            Ok(())
         }
 
-        pub(crate) fn inherit(&mut self, fd: Fd) -> Result<(), Error> {
+        pub(crate) fn inherit(&mut self, fd: Fd) {
             self.dup2(fd, fd)
         }
 
@@ -227,7 +178,6 @@ pub mod bun_spawn {
     }
 
     #[derive(Clone, Copy)]
-    #[allow(dead_code)]
     pub(crate) struct Attr {
         pub detached: bool,
         pub new_process_group: bool,
@@ -260,13 +210,11 @@ pub mod bun_spawn {
     }
 
     impl Attr {
-        #[allow(dead_code)]
-        pub(crate) fn init() -> Result<Attr, Error> {
-            Ok(Attr::default())
+        pub(crate) fn init() -> Attr {
+            Attr::default()
         }
 
-        #[allow(dead_code)]
-        pub(crate) fn set(&mut self, flags: u16) -> Result<(), Error> {
+        pub(crate) fn set(&mut self, flags: u16) {
             self.flags = flags;
             // FreeBSD's <spawn.h> has no POSIX_SPAWN_SETSID; bun-spawn.cpp
             // calls setsid() in the child for `detached`, which the spawn
@@ -284,25 +232,19 @@ pub mod bun_spawn {
             {
                 self.detached = (flags & super::darwin_spawn_np::POSIX_SPAWN_SETSID as u16) != 0;
             }
-            Ok(())
         }
 
-        #[allow(dead_code)]
-        pub(crate) fn reset_signals(&mut self) -> Result<(), Error> {
+        pub(crate) fn reset_signals(&mut self) {
             self.reset_signals = true;
-            Ok(())
         }
     }
 }
 
 pub mod posix_spawn {
-    #[cfg(unix)]
     use super::bun_spawn;
     use super::*;
 
-    #[cfg(unix)]
     const SYSCALL_POSIX_SPAWN: sys::Tag = sys::Tag::posix_spawn;
-    #[cfg(unix)]
     const SYSCALL_WAITPID: sys::Tag = sys::Tag::waitpid;
 
     #[derive(Copy, Clone)]
@@ -332,8 +274,7 @@ pub mod posix_spawn {
     // On Linux/FreeBSD the runtime path goes through `bun_spawn` (vfork-based
     // `posix_spawn_bun`), so these are only **used** on macOS-non-PTY. Gate
     // them on `target_os = "macos"` to avoid the Darwin-only `_np` extensions
-    // (`addinherit_np`) breaking the Linux build; the `not(unix)` Windows path
-    // never reaches them either.
+    // (`addinherit_np`) breaking the Linux build.
     #[cfg(target_os = "macos")]
     pub struct PosixSpawnAttr {
         pub(crate) attr: system::posix_spawnattr_t,
@@ -407,15 +348,14 @@ pub mod posix_spawn {
             })
         }
 
-        fn open_z(&mut self, fd: Fd, path: &CStr, flags: u32, mode: mode_t) -> sys::Result<()> {
-            let flags_c: c_int = flags as c_int;
+        fn open_z(&mut self, fd: Fd, path: &CStr, flags: c_int, mode: mode_t) -> sys::Result<()> {
             // SAFETY: self.actions is live; path is NUL-terminated
             spawn_errno(errno_from_posix_spawn(unsafe {
                 system::posix_spawn_file_actions_addopen(
                     &raw mut self.actions,
                     fd.native(),
                     path.as_ptr(),
-                    flags_c,
+                    flags,
                     mode,
                 )
             }))
@@ -466,57 +406,46 @@ pub mod posix_spawn {
         }
     }
 
-    // Use BunSpawn types on POSIX (both Linux and macOS) for PTY support via posix_spawn_bun.
-    // Windows uses different spawn mechanisms.
-    #[cfg(unix)]
+    // BunSpawn types on both Linux and macOS, for PTY support via posix_spawn_bun.
     pub(crate) type Actions = bun_spawn::Actions;
-    #[cfg(unix)]
     pub(crate) type Attr = bun_spawn::Attr;
-    // No not(unix) Actions/Attr aliases: Windows goes through
-    // `process.rs::spawn_process_windows` (libuv) and never reaches these.
 
     // The #[repr(C)] request mirrors + extern decl live in `bun_core::spawn_ffi`
     // (single source of truth for bun-spawn.cpp's `bun_spawn_request_t`). The
     // `sys::Result`-wrapping spawn helper stays here because `bun_core` cannot
     // depend on `bun_sys`.
-    #[cfg(unix)]
     pub(super) use bun_core::spawn_ffi::{ActionsList, BunSpawnRequest, posix_spawn_bun};
 
-    #[cfg(unix)]
     fn spawn_bun(
         path: &CStr,
-        req_: BunSpawnRequest,
-        argv: *const *const c_char,
-        envp: *const *const c_char,
+        req: &BunSpawnRequest,
+        argv: CStrList<'_>,
+        envp: Option<CStrList<'_>>,
     ) -> sys::Result<pid_t> {
-        let mut req = req_;
-        let mut pid: c_int = 0;
+        let mut pid: pid_t = 0;
+        let envp = envp.map_or_else(bun_core::c_environ, CStrList::as_ptr);
 
-        // SAFETY: path is NUL-terminated; argv/envp are NULL-terminated arrays of C strings
-        let rc =
-            unsafe { posix_spawn_bun(&raw mut pid, path.as_ptr(), &raw const req, argv, envp) };
-        let _ = &mut req; // keep req alive across the call
+        let rc = sys::close_on_fork::with_pending_fork(|fork| {
+            let (path, argv) = (path.as_ptr(), argv.as_ptr());
+            // SAFETY: path is NUL-terminated; argv/envp are NULL-terminated arrays of C strings
+            unsafe { posix_spawn_bun(&raw mut pid, path, req, fork.cast(), argv, envp) }
+        });
+        let arg0 = || {
+            argv.first()
+                .map_or(&b""[..], |arg0| arg0.to_cstr().to_bytes())
+        };
 
         if cfg!(debug_assertions) {
-            // SAFETY: argv has at least one element (the NULL terminator)
-            let arg0 = unsafe {
-                let p = *argv;
-                if p.is_null() {
-                    &b""[..]
-                } else {
-                    bun_core::ffi::cstr(p).to_bytes()
-                }
-            };
             sys::syslog!(
                 "posix_spawn_bun({}) = {} ({})",
-                bstr::BStr::new(arg0),
+                bstr::BStr::new(arg0()),
                 rc,
                 pid
             );
         }
 
         if rc == 0 {
-            return sys::Result::Ok(pid_t::try_from(pid).expect("int cast"));
+            return sys::Result::Ok(pid);
         }
 
         // Negative: the child could not be placed in `cgroup_fd`. The caller
@@ -525,20 +454,11 @@ pub mod posix_spawn {
             return sys::Result::Err(sys::Error::from_code_int((-rc) as _, sys::Tag::clone3));
         }
 
-        // SAFETY: argv has at least one element (the NULL terminator)
-        let arg0 = unsafe {
-            let p = *argv;
-            if p.is_null() {
-                &b""[..]
-            } else {
-                bun_core::ffi::cstr(p).to_bytes()
-            }
-        };
         sys::Result::Err(sys::Error {
             // posix_spawn* returns the errno value directly.
             errno: rc as sys::ErrorInt,
             syscall: SYSCALL_POSIX_SPAWN,
-            path: arg0.into(),
+            path: arg0().into(),
             ..Default::default()
         })
     }
@@ -594,7 +514,7 @@ pub mod posix_spawn {
                         posix_actions.open_z(
                             Fd::from_native(action.fds[0]),
                             p,
-                            u32::try_from(action.flags).expect("int cast"),
+                            action.flags,
                             mode_t::try_from(action.mode).unwrap(),
                         )?;
                     }
@@ -610,13 +530,12 @@ pub mod posix_spawn {
         Ok((posix_actions, posix_attr))
     }
 
-    #[cfg(unix)]
     pub(crate) fn spawn_z(
         path: &CStr,
         actions: Option<&Actions>,
         attr: Option<&Attr>,
-        argv: *const *const c_char,
-        envp: *const *const c_char,
+        argv: CStrList<'_>,
+        envp: Option<CStrList<'_>>,
     ) -> sys::Result<pid_t> {
         let pty_slave_fd = attr.map_or(-1, |a| a.pty_slave_fd);
         let detached = attr.is_some_and(|a| a.detached);
@@ -631,46 +550,8 @@ pub mod posix_spawn {
         //   (libuv makes the same fork() fallback for UV_PROCESS_SETUID/SETGID).
         //   For other spawns on macOS, we use system posix_spawn which is safer
         //   (Apple's posix_spawn uses a kernel fast-path that avoids fork() entirely).
-        let use_bun_spawn = cfg!(any(target_os = "linux", target_os = "android"))
-            || cfg!(target_os = "freebsd")
-            || (cfg!(target_os = "macos") && (pty_slave_fd >= 0 || uid.is_some() || gid.is_some()));
-
-        #[cfg(unix)]
-        if use_bun_spawn {
-            return spawn_bun(
-                path,
-                BunSpawnRequest {
-                    actions: match actions {
-                        Some(act) => ActionsList {
-                            ptr: act.actions.as_ptr(),
-                            len: act.actions.len(),
-                        },
-                        None => ActionsList {
-                            ptr: ptr::null(),
-                            len: 0,
-                        },
-                    },
-                    chdir_buf: actions
-                        .and_then(|a| a.chdir_buf.as_deref())
-                        .map_or(ptr::null(), |c| c.as_ptr()),
-                    detached,
-                    new_process_group: attr.is_some_and(|a| a.new_process_group),
-                    pty_slave_fd,
-                    linux_pdeathsig: attr.map_or(0, |a| a.linux_pdeathsig),
-                    uid: uid.unwrap_or(0),
-                    gid: gid.unwrap_or(0),
-                    set_uid: uid.is_some(),
-                    set_gid: gid.is_some(),
-                    cgroup_fd: attr.map_or(-1, |a| a.cgroup_fd),
-                },
-                argv,
-                envp,
-            );
-        }
-
-        // macOS without PTY: use system posix_spawn
         #[cfg(target_os = "macos")]
-        {
+        if pty_slave_fd < 0 && uid.is_none() && gid.is_none() {
             let (posix_actions, posix_attr) = match convert_spawn_objects(actions, attr) {
                 Ok(converted) => converted,
                 Err(e) => return sys::Result::Err(e.with_path(path.to_bytes())),
@@ -678,6 +559,7 @@ pub mod posix_spawn {
             // Drop handles posix_actions.deinit() / posix_attr.deinit()
 
             let mut pid: pid_t = 0;
+            let envp = envp.map_or_else(bun_core::c_environ, CStrList::as_ptr);
             // SAFETY: all pointers valid; argv/envp NULL-terminated. Darwin's
             // `libc` crate types argv/envp as `*const *mut c_char` (matching
             // the C header's non-const `char *const argv[]`); the strings are
@@ -688,7 +570,7 @@ pub mod posix_spawn {
                     path.as_ptr(),
                     &raw const posix_actions.actions,
                     &raw const posix_attr.attr,
-                    argv.cast::<*mut c_char>(),
+                    argv.as_ptr().cast::<*mut c_char>(),
                     envp.cast::<*mut c_char>(),
                 )
             };
@@ -713,84 +595,66 @@ pub mod posix_spawn {
             });
         }
 
-        // Linux/FreeBSD: `use_bun_spawn` is statically true above, so the
-        // early return always fires; rustc can't prove that from the runtime
-        // bool. macOS falls through to the system-posix_spawn block above.
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            unreachable!("posix_spawn_bun handles all unix-non-darwin spawns");
-        }
-
-        // Windows path (uses different mechanism)
-        // Gated not(unix) because `actions`/`attr` here are PosixSpawnActions/PosixSpawnAttr
-        // fields; on unix the Actions/Attr aliases resolve to bun_spawn::* which lack `.attr`.
-        #[cfg(not(unix))]
-        {
-            let mut pid: pid_t = 0;
-            // SAFETY: all pointers valid; argv/envp NULL-terminated
-            let rc = unsafe {
-                system::posix_spawn(
-                    &mut pid,
-                    path.as_ptr(),
-                    actions.map_or(ptr::null(), |a| &a.actions),
-                    attr.map_or(ptr::null(), |a| &a.attr),
-                    argv,
-                    envp,
-                )
-            };
-            if cfg!(debug_assertions) {
-                sys::syslog!(
-                    "posix_spawn({}) = {} ({})",
-                    bstr::BStr::new(path.to_bytes()),
-                    rc,
-                    pid
-                );
-            }
-
-            // Unlike most syscalls, posix_spawn returns 0 on success and an errno on failure.
-            // That is why bun.sys.getErrno() is not used here, since that checks for -1.
-            if rc == 0 {
-                return sys::Result::Ok(pid);
-            }
-
-            sys::Result::Err(sys::Error {
-                errno: rc as sys::ErrorInt,
-                syscall: SYSCALL_POSIX_SPAWN,
-                path: path.to_bytes().into(),
-                ..Default::default()
-            })
-        }
+        spawn_bun(
+            path,
+            &BunSpawnRequest {
+                actions: match actions {
+                    Some(act) => ActionsList {
+                        ptr: act.actions.as_ptr(),
+                        len: act.actions.len(),
+                    },
+                    None => ActionsList {
+                        ptr: ptr::null(),
+                        len: 0,
+                    },
+                },
+                chdir_buf: actions
+                    .and_then(|a| a.chdir_buf.as_deref())
+                    .map_or(ptr::null(), |c| c.as_ptr()),
+                detached,
+                new_process_group: attr.is_some_and(|a| a.new_process_group),
+                pty_slave_fd,
+                linux_pdeathsig: attr.map_or(0, |a| a.linux_pdeathsig),
+                uid: uid.unwrap_or(0),
+                gid: gid.unwrap_or(0),
+                set_uid: uid.is_some(),
+                set_gid: gid.is_some(),
+                cgroup_fd: attr.map_or(-1, |a| a.cgroup_fd),
+            },
+            argv,
+            envp,
+        )
     }
 
+    /// The highest `ru_maxrss` of the children reaped since this was last set to zero. The kernel counts in it what a child has
+    /// waited for itself. `bun test --aot` asks for each test file.
+    pub static LARGEST_REAPED_CHILD: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+
     /// Same as waitpid, but also returns resource usage information.
-    #[cfg(unix)]
     pub fn wait4(
         pid: pid_t,
-        flags: u32,
-        usage: Option<&mut process::Rusage>,
+        flags: c_int,
+        mut usage: Option<&mut process::Rusage>,
     ) -> sys::Result<WaitPidResult> {
         type PidStatus = c_int;
         let mut status: PidStatus = 0;
-        // Convert the `Option<&mut Rusage>` once to a raw pointer (which is
-        // Copy) so the retry loop can pass it on every iteration.
-        let usage_ptr: *mut system::rusage = match usage {
-            Some(u) => std::ptr::from_mut::<process::Rusage>(u).cast(),
-            None => ptr::null_mut(),
-        };
         loop {
+            let usage_ptr = usage.as_deref_mut().map_or(ptr::null_mut(), ptr::from_mut);
             // SAFETY: status is a valid out-pointer; usage_ptr is either null or a valid *mut Rusage
-            let rc = unsafe {
-                system::wait4(
-                    pid,
-                    &raw mut status,
-                    c_int::try_from(flags).expect("int cast"),
-                    usage_ptr,
-                )
-            };
+            let rc = unsafe { system::wait4(pid, &raw mut status, flags, usage_ptr) };
             match errno(rc) {
                 Errno::SUCCESS => {
+                    if rc > 0
+                        && let Some(usage) = usage
+                    {
+                        LARGEST_REAPED_CHILD.fetch_max(
+                            u64::try_from(usage.ru_maxrss).unwrap_or(0),
+                            core::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     return sys::Result::Ok(WaitPidResult {
-                        pid: pid_t::try_from(rc).expect("int cast"),
+                        pid: rc,
                         status: status as u32,
                     });
                 }
@@ -801,12 +665,6 @@ pub mod posix_spawn {
             }
         }
     }
-
-    // Higher-tier re-exports (`Process`/`Status`/`spawn_process`/`sync`/
-    // `Windows*`) live in `bun_spawn::posix_spawn::bun_spawn`, which augments
-    // this module — they need event-loop types this `-sys` crate cannot name.
-    pub use crate::spawn_process::{PosixSpawnResult, Rusage};
 }
 
-#[cfg(unix)]
 use crate::spawn_process as process;

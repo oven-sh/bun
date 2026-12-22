@@ -7,11 +7,34 @@ import {
   readableStreamToText,
 } from "bun";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import { mkfifo } from "mkfifo";
-import { closeSync, createReadStream, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+  closeSync,
+  createReadStream,
+  write as fsWrite,
+  openSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import { join } from "node:path";
-import { Duplex, PassThrough, Readable, Writable, finished, pipeline } from "node:stream";
+import { Duplex, PassThrough, Readable, Writable, finished, isErrored, pipeline } from "node:stream";
 import {
   consumers as directConsumers,
   expected as directExpected,
@@ -313,6 +336,121 @@ describe("ReadableStream.prototype.tee", () => {
         console.log(e.stack);
         throw e;
       }
+    });
+  });
+});
+
+// Repeating tee() on a branch or textStream() on a text stream builds a chain of streams that call each other natively.
+describe("a deep chain of natively linked streams doesn't overflow the stack", () => {
+  // Gives every link a tick to start, do its initial pull, and queue a read on its parent.
+  const settle = `await new Promise(resolve => setImmediate(resolve));`;
+
+  // Each returns code that adds one link to the chain. `tee` also runs `side` on `b`, its second branch.
+  const tee = side => `const [a, b] = stream.tee(); ${side} stream = a;`;
+  const textStream = () => `stream = new Response(stream).textStream();`;
+  const kinds = {
+    "tee()": { type: undefined, link: tee },
+    "tee() of a byte stream": { type: "bytes", link: tee },
+    "Response.textStream()": { type: undefined, link: textStream },
+  };
+
+  // Deep enough to overflow the native stack. About 29,000 links fill a release build's 8 MB main thread stack,
+  // and about 3,000 fill a debug build's. macOS and Windows have 18 MB.
+  const depth = (isDebug ? 4_000 : isASAN ? 30_000 : 50_000) * (isMacOS || isWindows ? 2 : 1);
+
+  // Reads from the end of the chain and, for a tee, from four second branches along the way.
+  const settleAllScript = ({ type, link }, act) => `
+    let controller;
+    let stream = new ReadableStream({ type: ${JSON.stringify(type)}, start(c) { controller = c; } });
+    const ends = [];
+    for (let i = 0; i < ${depth}; i++) { ${link(`if (i % ${depth / 4} === 0) ends.push(b);`)} }
+    ends.push(stream);
+    const reads = ends.map(end => end.getReader().read().then(result => result, error => error.message));
+    ${settle}
+    controller.${act};
+    console.log(JSON.stringify(await Promise.all(reads)));
+  `;
+
+  // A tee cancels its source only after both branches are canceled, so cancel every second branch too.
+  // Each tee wraps the reason from the link below it: [[["a", "b"], "b"], "b"] and so on.
+  const cancelScript = ({ type, link }) => `
+    let reason;
+    let stream = new ReadableStream({ type: ${JSON.stringify(type)}, cancel(r) { reason = r; } });
+    for (let i = 0; i < ${depth}; i++) { ${link(`b.cancel("b");`)} }
+    ${settle}
+    await stream.cancel("a");
+    let nesting = 0;
+    for (; Array.isArray(reason); reason = reason[0]) nesting++;
+    console.log(JSON.stringify({ nesting, innermost: reason }));
+  `;
+
+  // The source closes in its first pull.
+  const readScript = ({ type, link }, readerOptions, view) => `
+    let pulls = 0;
+    let stream = new ReadableStream(
+      { type: ${JSON.stringify(type)}, pull(c) { pulls++; c.close(); c.byobRequest?.respond(0); } },
+      { highWaterMark: 0 },
+    );
+    for (let i = 0; i < ${depth}; i++) { ${link("")} }
+    ${settle}
+    const { done } = await stream.getReader(${readerOptions}).read(${view});
+    console.log(JSON.stringify({ pulls, done }));
+  `;
+
+  const cases = [];
+  for (const [name, kind] of Object.entries(kinds)) {
+    const ends = kind.link === tee ? 5 : 1;
+    cases.push(
+      [
+        `${name} ${depth} deep when the source closes`,
+        settleAllScript(kind, `close()`),
+        Array(ends).fill({ done: true }),
+      ],
+      [
+        `${name} ${depth} deep when the end is canceled`,
+        cancelScript(kind),
+        { nesting: kind.link === tee ? depth : 0, innermost: "a" },
+      ],
+    );
+  }
+  // A tee forwards an error through reader.closed, one microtask per link, so it doesn't recurse.
+  cases.push([
+    `Response.textStream() ${depth} deep when the source errors`,
+    settleAllScript(kinds["Response.textStream()"], `error(new Error("boom"))`),
+    ["boom"],
+  ]);
+  const pulled = { pulls: 1, done: true };
+  cases.push(
+    [
+      `tee() of a byte stream ${depth} deep when the end is read`,
+      readScript(kinds["tee() of a byte stream"], "", ""),
+      pulled,
+    ],
+    [
+      `tee() of a byte stream ${depth} deep when the end is read into a view`,
+      readScript(kinds["tee() of a byte stream"], `{ mode: "byob" }`, "new Uint8Array(4)"),
+      pulled,
+    ],
+    [
+      `Response.textStream() ${depth} deep when the end is read`,
+      readScript(kinds["Response.textStream()"], "", ""),
+      pulled,
+    ],
+  );
+
+  test.concurrent.each(cases)("%s", async (_name, script, expected) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+      stdout: JSON.stringify(expected) + "\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
     });
   });
 });
@@ -678,10 +816,14 @@ describe("multi-chunk consumers produce exactly the concatenated bytes", () => {
       text: "aéb",
     },
     "single string with a BOM": { chunks: () => ["\uFEFFabc"], text: "abc" },
-    "a BOM split across string chunks": { chunks: () => ["\uFEFF", "\uFEFFabc"], text: "abc" },
+    "two BOMs in string chunks": { chunks: () => ["\uFEFF", "\uFEFFabc"], text: "\uFEFFabc" },
+    "two BOMs in one string": { chunks: () => ["\uFEFF\uFEFFabc"], text: "\uFEFFabc" },
     "a BOM string chunk before bytes": { chunks: () => ["\uFEFF", new TextEncoder().encode("abc")], text: "abc" },
     "lone surrogate in a string chunk": { chunks: () => ["a\uD800b"], text: "a\uD800b" },
-    "a BOM string chunk after bytes": { chunks: () => [new TextEncoder().encode("ab"), "\uFEFFcd"], text: "abcd" },
+    "a BOM string chunk after bytes": {
+      chunks: () => [new TextEncoder().encode("ab"), "\uFEFFcd"],
+      text: "ab\uFEFFcd",
+    },
     "a surrogate pair split across string chunks after bytes": {
       chunks: () => [new TextEncoder().encode("x"), "\uD83D", "\uDE00"],
       text: "x\u{1F600}",
@@ -694,6 +836,23 @@ describe("multi-chunk consumers produce exactly the concatenated bytes", () => {
       expect(await new Response(source(chunks())).text()).toBe(text);
     });
   }
+
+  it.each([
+    ["a BOM string after bytes", () => [new TextEncoder().encode("ab"), "\uFEFFcd"], "ab\uFEFFcd"],
+    ["a BOM string, bytes, a BOM string", () => ["\uFEFFa", new Uint8Array([98]), "\uFEFFc"], "ab\uFEFFc"],
+    ["two BOM strings", () => ["\uFEFF", "\uFEFFa"], "\uFEFFa"],
+  ])("text of a direct stream: %s", async (_name, chunks, text) => {
+    const direct = () =>
+      new ReadableStream({
+        type: "direct",
+        pull(c) {
+          for (const chunk of chunks()) c.write(chunk);
+          c.end();
+        },
+      });
+    expect(await Bun.readableStreamToText(direct())).toBe(text);
+    expect(await new Response(direct()).text()).toBe(text);
+  });
 
   it("a direct stream's buffered write reaches a waiting reader at the end of the tick", async () => {
     // No explicit flush() and pull never returns: only the controller's end-of-tick
@@ -1888,23 +2047,52 @@ describe("multi-chunk consumers produce exactly the concatenated bytes", () => {
     expect(written).toEqual(["z"]);
   });
 
-  it("text: an invalid chunk rejects rather than throwing", async () => {
-    const p = Bun.readableStreamToText(source([42]));
-    expect(p).toBeInstanceOf(Promise);
-    await expect(p).rejects.toThrow(expect.objectContaining({ name: "TypeError" }));
-    await expect(new Response(source([42])).text()).rejects.toThrow(expect.objectContaining({ name: "TypeError" }));
+  it.each([
+    ["Text", "text"],
+    ["Bytes", "bytes"],
+    ["ArrayBuffer", "arrayBuffer"],
+  ])("%s: an invalid chunk rejects rather than throwing", async (kind, method) => {
+    for (const chunks of [[42], ["a", 42]]) {
+      for (const p of [
+        Bun[`readableStreamTo${kind}`](source(chunks)),
+        new Response(source(chunks))[method](),
+        new Request("http://example.com", { method: "POST", body: source(chunks) })[method](),
+      ]) {
+        expect(p).toBeInstanceOf(Promise);
+        await expect(p).rejects.toThrow(expect.objectContaining({ name: "TypeError" }));
+      }
+    }
   });
 
-  it("a detached chunk throws", () => {
+  const unresolvedRopes = () => {
+    const part = Buffer.alloc(40, "p").toString();
+    return [1, 2, 3].map(i => part + i + (i === 2 ? "\u20AC" : "\u00E9") + part);
+  };
+  it.each([
+    ["Latin-1 chunks", () => ["caf\u00E9", "", " au lait"], "caf\u00E9 au lait"],
+    ["a 16-bit chunk after Latin-1 chunks", () => ["abc", "d\u00E9", "\u20AC"], "abcd\u00E9\u20AC"],
+    ["a Latin-1 chunk after a 16-bit chunk", () => ["\u4F60\u597D", "abc"], "\u4F60\u597Dabc"],
+    ["only empty chunks", () => ["", ""], ""],
+    ["rope chunks", unresolvedRopes, unresolvedRopes().join("")],
+    ["two BOMs before the text", () => ["\uFEFF", "\uFEFFabc"], "\uFEFFabc"],
+    ["three BOMs before the text", () => ["\uFEFF\uFEFF", "\uFEFFabc"], "\uFEFF\uFEFFabc"],
+  ])("text: joins string chunks in order (%s)", async (_name, chunks, text) => {
+    expect(await Bun.readableStreamToText(source(chunks()))).toBe(text);
+    expect(await new Response(source(chunks())).text()).toBe(text);
+  });
+
+  it("a detached chunk rejects", async () => {
     const chunk = new Uint8Array([1, 2, 3]);
     structuredClone(chunk.buffer, { transfer: [chunk.buffer] });
-    // The chunk array is available synchronously, so the failure is synchronous too.
-    expect(() => Bun.readableStreamToBytes(source([new Uint8Array([9]), chunk]))).toThrow(
-      expect.objectContaining({
-        code: "ERR_INVALID_STATE",
-        message: "Invalid state: Cannot validate on a detached buffer",
-      }),
-    );
+    const error = expect.objectContaining({
+      code: "ERR_INVALID_STATE",
+      message: "Invalid state: Cannot validate on a detached buffer",
+    });
+    const chunks = [new Uint8Array([9]), chunk];
+    expect(await Bun.readableStreamToBytes(source(chunks)).catch(e => e)).toEqual(error);
+    expect(await Bun.readableStreamToArrayBuffer(source(chunks)).catch(e => e)).toEqual(error);
+    expect(await new Response(source(chunks)).bytes().catch(e => e)).toEqual(error);
+    expect(await new Response(source(chunks)).arrayBuffer().catch(e => e)).toEqual(error);
   });
 });
 
@@ -2110,6 +2298,309 @@ it("ReadableStream for File errors", async () => {
     expect(e.code).toBe("ENOENT");
     expect(e.syscall).toBe("open");
   }
+});
+
+describe("ReadableStream for a File that fails to open", () => {
+  // The file opens when the stream is first consumed. A failure there is recorded on the stream,
+  // so a later consumer gets the same error instead of a read that never settles.
+  const missing = join(import.meta.dir, "fetch.js.txt.notfound");
+  const enoent = expect.objectContaining({ code: "ENOENT", syscall: "open" });
+  // label => [makeStream, expected error]
+  const sources = {
+    "Bun.file(missing).stream()": [() => file(missing).stream(), enoent],
+    "Bun.file(missing).slice().stream()": [() => file(missing).slice(0, 10).stream(), enoent],
+    "new Response(Bun.file(missing)).body": [() => new Response(file(missing)).body, enoent],
+    "new Request({ body: Bun.file(missing) }).body": [
+      () => new Request("http://example.com/", { method: "POST", body: file(missing) }).body,
+      enoent,
+    ],
+    "file removed after .stream()": [
+      () => {
+        using dir = tempDir("file-stream-open-fail", { "gone.txt": "gone before the first read" });
+        return file(join(String(dir), "gone.txt")).stream();
+      },
+      enoent,
+    ],
+    // open() succeeds, the fstat() after it reports a directory. POSIX only: that check in open_file_blob is #[cfg(unix)].
+    ...(isWindows
+      ? {}
+      : {
+          directory: [
+            () => file(import.meta.dir).stream(),
+            expect.objectContaining({ code: "EISDIR", syscall: "fstat" }),
+          ],
+        }),
+  };
+  // These throw the open error at the call. A Bun.serve handler reaches error() through that throw.
+  // values() returned up to 1.3.14, and its next() rejected. The others have thrown on every release.
+  const throwingConsumers = {
+    "getReader()": stream => stream.getReader(),
+    "tee()": stream => stream.tee(),
+    "pipeThrough()": stream => stream.pipeThrough(new TransformStream()),
+    "values()": stream => stream.values(),
+    "new ReadableStreamDefaultReader()": stream => new ReadableStreamDefaultReader(stream),
+    "new Response(stream).textStream()": stream => new Response(stream).textStream(),
+  };
+  // Bun.readableStreamToText(), ToJSON(), stream.text() and stream.json() rejected up to 1.3.14 and threw at the call from 1.4.0.
+  const promiseConsumers = {
+    "stream.text()": stream => stream.text(),
+    "stream.json()": stream => stream.json(),
+    "stream.bytes()": stream => stream.bytes(),
+    "stream.blob()": stream => stream.blob(),
+    "Bun.readableStreamToText()": stream => readableStreamToText(stream),
+    "Bun.readableStreamToJSON()": stream => Bun.readableStreamToJSON(stream),
+    "Bun.readableStreamToBlob()": stream => Bun.readableStreamToBlob(stream),
+    "Bun.readableStreamToBytes()": stream => readableStreamToBytes(stream),
+    "Bun.readableStreamToArrayBuffer()": stream => readableStreamToArrayBuffer(stream),
+    "Bun.readableStreamToArray()": stream => readableStreamToArray(stream),
+    "Bun.readableStreamToFormData()": stream => Bun.readableStreamToFormData(stream),
+    "stream.pipeTo()": stream => stream.pipeTo(new WritableStream()),
+  };
+
+  describe.each(Object.entries(sources))("%s", (_label, [makeStream, expected]) => {
+    it.each(Object.entries(throwingConsumers))("%s throws and leaves the stream errored", async (_name, consume) => {
+      const stream = makeStream();
+      let thrown;
+      try {
+        consume(stream);
+      } catch (e) {
+        thrown = e;
+      }
+      // Checked before any read: without the fix the stream stays readable and the reads below never settle.
+      expect({ thrown, errored: isErrored(stream), locked: stream.locked }).toEqual({
+        thrown: expected,
+        errored: true,
+        locked: false,
+      });
+
+      const reader = stream.getReader();
+      const read = await reader.read().catch(e => e);
+      const closed = await reader.closed.catch(e => e);
+      reader.releaseLock();
+      const { promise: fromWeb, resolve } = Promise.withResolvers();
+      Readable.fromWeb(stream).on("error", resolve).on("end", resolve).on("close", resolve).resume();
+      expect({
+        read: read === thrown,
+        closed: closed === thrown,
+        // Not the Streams standard: the consumer already got the error as a throw, so cancel() fulfills, as on every release.
+        cancel: await stream.cancel().then(
+          value => (value === undefined ? "fulfilled" : value),
+          error => error,
+        ),
+        finished: (await new Promise(done => finished(stream, done))) === thrown,
+        "Readable.fromWeb": (await fromWeb) === thrown,
+        "tee()":
+          (await stream
+            .tee()[1]
+            .getReader()
+            .read()
+            .catch(e => e)) === thrown,
+      }).toEqual({
+        read: true,
+        closed: true,
+        cancel: "fulfilled",
+        finished: true,
+        "Readable.fromWeb": true,
+        "tee()": true,
+      });
+    });
+
+    it("promise-returning consumers reject instead of throwing", async () => {
+      const outcomes = {};
+      for (const [name, consume] of Object.entries(promiseConsumers)) {
+        let promise;
+        try {
+          promise = consume(makeStream());
+        } catch (e) {
+          outcomes[name] = `threw at the call: ${e.code ?? e.message}`;
+          continue;
+        }
+        outcomes[name] = await promise.then(
+          () => "resolved",
+          error => error,
+        );
+      }
+      expect(outcomes).toEqual(Object.fromEntries(Object.keys(promiseConsumers).map(name => [name, expected])));
+    });
+
+    it("pipeTo() aborts its destination unless preventAbort, and leaves the stream errored", async () => {
+      async function pipe(options) {
+        const stream = makeStream();
+        const written = [];
+        const aborts = [];
+        const destination = new WritableStream({
+          write(chunk) {
+            written.push(chunk);
+          },
+          abort(reason) {
+            aborts.push(reason);
+          },
+        });
+        const error = await stream.pipeTo(destination, options).catch(e => e);
+        // Only a destination that was not aborted takes a later write.
+        const later = await destination
+          .getWriter()
+          .write("footer")
+          .then(
+            () => "written",
+            e => (e === error ? "rejects with the open error" : e),
+          );
+        // Read only from an errored stream: a stream that the failed open left readable never settles this read.
+        const read = isErrored(stream)
+          ? await stream
+              .getReader()
+              .read()
+              .catch(e => e)
+          : "not errored";
+        return { error, aborted: aborts.length === 1 && aborts[0] === error, later, written, read: read === error };
+      }
+      expect({ default: await pipe(), preventAbort: await pipe({ preventAbort: true }) }).toEqual({
+        default: { error: expected, aborted: true, later: "rejects with the open error", written: [], read: true },
+        preventAbort: { error: expected, aborted: false, later: "written", written: ["footer"], read: true },
+      });
+    });
+
+    it("pipeTo() waits for the destination's abort(), and errors the readable side of a TransformStream", async () => {
+      // The Streams standard: the pipe settles after abort(), with the reason of an abort() that fails.
+      const rollback = new Error("rollback failed");
+      const aborts = [];
+      const failed = await makeStream()
+        .pipeTo(
+          new WritableStream({
+            abort(reason) {
+              aborts.push(reason);
+              throw rollback;
+            },
+          }),
+        )
+        .catch(e => e);
+      // A consumer of the readable side learns of the failure. Without the abort it waits for a chunk that never comes.
+      const { readable, writable } = new TransformStream();
+      const error = await makeStream()
+        .pipeTo(writable)
+        .catch(e => e);
+      const read = isErrored(readable)
+        ? await readable
+            .getReader()
+            .read()
+            .catch(e => e)
+        : "not errored";
+      expect({ failed: failed === rollback, aborts, error, read: read === error }).toEqual({
+        failed: true,
+        aborts: [expected],
+        error: expected,
+        read: true,
+      });
+    });
+
+    it("pipeTo() with an aborted signal rejects with its reason and leaves the stream errored", async () => {
+      async function pipe(options) {
+        const stream = makeStream();
+        const reason = new Error("aborted before the pipe");
+        const aborts = [];
+        const destination = new WritableStream({
+          abort(r) {
+            aborts.push(r);
+          },
+        });
+        const error = await stream.pipeTo(destination, { ...options, signal: AbortSignal.abort(reason) }).catch(e => e);
+        // Read only from an errored stream: a stream that the failed open left readable never settles this read.
+        const read = isErrored(stream)
+          ? await stream
+              .getReader()
+              .read()
+              .catch(e => e)
+          : "not errored";
+        return { reason: error === reason, aborts: aborts.map(r => r === reason), read };
+      }
+      expect({ default: await pipe(), preventAbort: await pipe({ preventAbort: true }) }).toEqual({
+        default: { reason: true, aborts: [true], read: expected },
+        preventAbort: { reason: true, aborts: [], read: expected },
+      });
+    });
+  });
+
+  // clone() and the Request copy tee a body whose file is not a regular file, and tee() starts the stream.
+  // POSIX only, as the directory source above.
+  it.skipIf(isWindows)("a clone of a Response or a Request over a directory stream throws and errors it", () => {
+    const request = stream => new Request("http://example.com/", { method: "POST", body: stream });
+    const copies = {
+      "Response.clone()": stream => new Response(stream).clone(),
+      "Request.clone()": stream => request(stream).clone(),
+      "new Request(request)": stream => new Request(request(stream)),
+    };
+    const outcomes = {};
+    for (const [name, copy] of Object.entries(copies)) {
+      const stream = file(import.meta.dir).stream();
+      let thrown;
+      try {
+        copy(stream);
+      } catch (e) {
+        thrown = e;
+      }
+      outcomes[name] = { thrown, errored: isErrored(stream), locked: stream.locked };
+    }
+    const eisdir = expect.objectContaining({ code: "EISDIR", syscall: "fstat" });
+    expect(outcomes).toEqual(
+      Object.fromEntries(Object.keys(copies).map(name => [name, { thrown: eisdir, errored: true, locked: false }])),
+    );
+  });
+
+  // The first consumer already got the error as a throw, so the cancel() in its cleanup fulfills.
+  // A stream that failed in another way still rejects: cancel() fulfills only after a failed start.
+  it("cancel() fulfills after the failed start, and only then", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const { addAbortSignal } = require("node:stream");
+          const unhandled = [];
+          process.on("unhandledRejection", error => unhandled.push(error.code ?? error.message));
+          const missing = () => Bun.file(${JSON.stringify(missing)}).stream();
+
+          const stream = missing();
+          try {
+            stream.getReader();
+          } catch {
+            stream.cancel();
+          }
+          const chained = missing();
+          try {
+            chained.tee();
+          } catch {
+            chained.cancel().then(() => {});
+          }
+          const text = missing();
+          await text.text().catch(() => {});
+          text.cancel();
+
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error("own source"));
+            },
+          }).cancel();
+          // Errored before its first use: the file never opens, so this is not a failed start.
+          const aborted = missing();
+          addAbortSignal(AbortSignal.abort(), aborted);
+          aborted.getReader().releaseLock();
+          aborted.cancel();
+
+          await new Promise(resolve => setImmediate(resolve));
+          console.log(JSON.stringify(unhandled));
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify(["own source", "ABORT_ERR"]),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });
 
 it("ReadableStream for empty blob closes immediately", async () => {
@@ -2499,6 +2990,125 @@ it("Blob.stream() -> new Response(stream).text()", async () => {
   expect(text).toBe("abdefgh");
 });
 
+// A reader pulls the bytes of a blob into a buffer no larger than what the blob has left. What it
+// reads is what it read out of a larger one.
+describe("a stream over bytes in memory", () => {
+  const MB = 1024 * 1024;
+  // The first chunk holds at most this much.
+  const FIRST_CHUNK = 16384;
+  // A period of 37 bytes, which no chunk size here is a multiple of, so that a chunk at the wrong offset shows.
+  const bytesOf = size => Buffer.alloc(size, "0123456789abcdefghijklmnopqrstuvwxyz_");
+  const sources = {
+    "Response.body": bytes => new Response(bytes).body,
+    "Request.body": bytes => new Request("http://localhost/", { method: "POST", body: bytes }).body,
+    "Blob.stream()": bytes => new Blob([bytes]).stream(),
+    "Blob.slice().stream()": bytes => new Blob(["abc", bytes, "def"]).slice(3, 3 + bytes.length).stream(),
+  };
+  const sizes = [1, 100, FIRST_CHUNK - 1, FIRST_CHUNK, FIRST_CHUNK + 1, 3 * FIRST_CHUNK, 300_000];
+  const cases = Object.keys(sources).flatMap(source => sizes.map(size => [source, size]));
+
+  async function chunksOf(stream) {
+    const reader = stream.getReader();
+    const chunks = [];
+    for (let result = await reader.read(); !result.done; result = await reader.read()) chunks.push(result.value);
+    await reader.closed;
+    return chunks;
+  }
+
+  test.each(cases)("%s of %d bytes is its first 16384 bytes, then the rest", async (source, size) => {
+    const bytes = bytesOf(size);
+    const chunks = await chunksOf(sources[source](bytes));
+    expect({
+      sizes: chunks.map(chunk => chunk.byteLength),
+      content: Buffer.concat(chunks).equals(bytes),
+    }).toEqual({
+      sizes: size <= FIRST_CHUNK ? [size] : [FIRST_CHUNK, size - FIRST_CHUNK],
+      content: true,
+    });
+  });
+
+  // The buffer starts at 256 KiB, or at the chunk size asked for when that is more, doubles once when a pull
+  // fills it, and holds 2 MiB at most.
+  test.each([
+    [300_000, 1000, [16384, 262144, 21472]],
+    [300_000, MB, [16384, 283616]],
+    [16384 + 262144, 1000, [16384, 262144]],
+    [16384 + 262144 + 1, 1000, [16384, 262144, 1]],
+    [3 * MB, undefined, [16384, 2097152, 1032192]],
+    [3 * MB, 1000, [16384, 262144, 524288, 524288, 524288, 524288, 524288, 245760]],
+    [3 * MB, MB, [16384, 1048576, 2080768]],
+    [5 * MB + 7, 4 * MB, [16384, 2097152, 2097152, 1032199]],
+  ])("a Blob of %d bytes .stream(%p) reads as the chunks it always did", async (size, chunkSize, expected) => {
+    const bytes = bytesOf(size);
+    const chunks = await chunksOf(new Blob([bytes]).stream(chunkSize));
+    expect({
+      sizes: chunks.map(chunk => chunk.byteLength),
+      // A chunk is a buffer of its own, not a view of a larger one.
+      whole: chunks.every(chunk => chunk.byteOffset === 0 && chunk.buffer.byteLength === chunk.byteLength),
+      content: Buffer.concat(chunks).equals(bytes),
+    }).toEqual({ sizes: expected, whole: true, content: true });
+  });
+
+  test.each(cases)("%s of %d bytes gives the same bytes to every consumer", async (source, size) => {
+    const bytes = bytesOf(size);
+    const stream = () => sources[source](bytes);
+    const iterated = [];
+    for await (const chunk of stream()) iterated.push(chunk);
+    const [left, right] = stream().tee();
+    const piped = [];
+    await stream().pipeTo(new WritableStream({ write: chunk => void piped.push(chunk) }));
+    const cancelled = stream().getReader();
+    await cancelled.read();
+    await cancelled.cancel();
+    expect({
+      iterated: Buffer.concat(iterated).equals(bytes),
+      response: Buffer.from(await new Response(stream()).arrayBuffer()).equals(bytes),
+      tee: [
+        Buffer.from(await new Response(left).bytes()).equals(bytes),
+        Buffer.from(await new Response(right).bytes()).equals(bytes),
+      ],
+      piped: Buffer.concat(piped).equals(bytes),
+      afterCancel: await cancelled.read(),
+    }).toEqual({
+      iterated: true,
+      response: true,
+      tee: [true, true],
+      piped: true,
+      afterCancel: { done: true, value: undefined },
+    });
+  });
+
+  // The string, its copy in the Response, and no 256 KiB buffer on top. An ASAN build does not allocate through mimalloc.
+  test.skipIf(isASAN).concurrent.each([100, 100_000])(
+    "reading a body of %d bytes asks the allocator for little more than the body",
+    async size => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const { heapStats } = require("bun:jsc");
+           const body = Buffer.alloc(${size}, "a").toString();
+           async function read() {
+             const reader = new Response(body).body.getReader();
+             for (let result = await reader.read(); !result.done; result = await reader.read());
+           }
+           await read();
+           const before = heapStats().mimalloc.malloc_requested;
+           for (let i = 0; i < 50; i++) await read();
+           console.log(Math.round((heapStats().mimalloc.malloc_requested - before) / 50));`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toBe("");
+      expect(Number(stdout)).toBeLessThan(2 * size + 64 * 1024);
+      expect(exitCode).toBe(0);
+    },
+  );
+});
+
 it("Bun.file().stream() of a small file does not double-close the controller", async () => {
   // When the first pull returns data + EOF synchronously, both the native onClose
   // callback and the pull-result handler enqueue callClose for the same controller.
@@ -2555,10 +3165,9 @@ it("Bun.file().stream() read text from large file", async () => {
   }
 });
 
-// A POSIX file is read synchronously inside the stream's pull, so a failing
-// read(2) arrives with no pending read to reject. Windows reads files through
-// libuv, where the error always lands on a pending read.
-describe.skipIf(isWindows)("Bun.file().stream() surfaces read() errors", () => {
+// A file is read synchronously inside the stream's pull, so a failing
+// read(2) arrives with no pending read to reject.
+describe("Bun.file().stream() surfaces read() errors", () => {
   // read(2) on /proc/self/mem fails with EIO: nothing is mapped at address 0.
   const eioPath = "/proc/self/mem";
   const itEIO = isLinux ? it : it.skip;
@@ -2616,7 +3225,7 @@ describe.skipIf(isWindows)("Bun.file().stream() surfaces read() errors", () => {
   // read when its poll fires. A read error must release that poll, or the
   // process never exits. The slave hangup fails the master read with EIO on
   // Linux and ends it on macOS.
-  it("a read error on a pollable fd releases the poll so the process can exit", async () => {
+  it.skipIf(isWindows)("a read error on a pollable fd releases the poll so the process can exit", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -2663,6 +3272,38 @@ describe.skipIf(isWindows)("Bun.file().stream() surfaces read() errors", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+// Each read returns at most 256 KiB, so the first read doesn't drain everything the closed peer sent.
+it.skipIf(!isLinux)(
+  "Bun.write(file, stream) writes every byte when the peer hung up with more than one read's worth buffered",
+  async () => {
+    const { dlopen, ptr } = require("bun:ffi");
+    const libc = dlopen(libcPathForDlopen(), {
+      socketpair: { args: ["i32", "i32", "i32", "ptr"], returns: "i32" },
+      setsockopt: { args: ["i32", "i32", "i32", "ptr", "u32"], returns: "i32" },
+      send: { args: ["i32", "ptr", "usize", "i32"], returns: "i64" },
+    }).symbols;
+    const [AF_UNIX, SOCK_STREAM, SOL_SOCKET, SO_SNDBUF, MSG_DONTWAIT] = [1, 1, 1, 7, 0x40];
+    const fds = new Int32Array(2);
+    expect(libc.socketpair(AF_UNIX, SOCK_STREAM, 0, ptr(fds))).toBe(0);
+    const [source, peer] = fds;
+    using dir = tempDir("native-sink-hung-up", {});
+    const out = join(String(dir), "out.bin");
+    const body = Buffer.alloc(270_000, "0123456789abcdefghijklmnopqrstuvwxyz");
+    try {
+      libc.setsockopt(peer, SOL_SOCKET, SO_SNDBUF, ptr(new Int32Array([212_992])), 4);
+      expect(Number(libc.send(peer, ptr(body), body.length, MSG_DONTWAIT))).toBe(body.length);
+    } finally {
+      closeSync(peer);
+    }
+    try {
+      expect(await Bun.write(out, Bun.file(source).stream())).toBe(body.length);
+    } finally {
+      closeSync(source);
+    }
+    expect(readFileSync(out).equals(body)).toBe(true);
+  },
+);
 
 it("fs.createReadStream(filename) should be able to break inside async loop", async () => {
   for (let i = 0; i < 10; i++) {
@@ -3514,6 +4155,90 @@ describe("script-sized stream containers throw when they cannot grow", () => {
     });
   });
 });
+// The child runs with a 64 KiB synthetic allocation limit, so text can't be longer than 64 KiB.
+describe("a direct stream's text sink rejects a write that would make the text too long", () => {
+  const LIMIT_BYTES = 64 * 1024;
+  const CHUNK = LIMIT_BYTES / 4;
+  const runInSubprocess = async source => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const describeError = e => e.name + ": " + e.message;
+        const chunk = letter => Buffer.alloc(${CHUNK}, letter).toString();
+        const settle = promise => promise.then(text => ({ length: text.length }), e => ({ rejected: describeError(e) }));
+        ${source}`,
+      ],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(LIMIT_BYTES) },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: JSON.parse(stdout || "null"), stderr, exitCode };
+  };
+
+  test.concurrent("pull() can catch the error, and the text written so far is kept", async () => {
+    const result = await runInSubprocess(`
+      let refused;
+      const stream = new ReadableStream({
+        type: "direct",
+        pull(controller) {
+          for (const letter of "abc") controller.write(chunk(letter));
+          try {
+            controller.write(chunk("z") + chunk("z"));
+          } catch (e) {
+            refused = describeError(e);
+          }
+          controller.end();
+        },
+      });
+      console.log(JSON.stringify({ ...(await settle(stream.text())), refused }));
+    `);
+    expect(result).toEqual({
+      stdout: { length: 3 * CHUNK, refused: "RangeError: Out of memory" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent("an error that pull() doesn't catch rejects the consumer", async () => {
+    const result = await runInSubprocess(`
+      const stream = new ReadableStream({
+        type: "direct",
+        pull(controller) {
+          for (const letter of "abc") controller.write(chunk(letter));
+          controller.write(chunk("z") + chunk("z"));
+        },
+      });
+      console.log(JSON.stringify(await settle(stream.text())));
+    `);
+    expect(result).toEqual({ stdout: { rejected: "RangeError: Out of memory" }, stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent("a stream that errors with its sink over the limit rejects with its own error", async () => {
+    const result = await runInSubprocess(`
+      const bytes = new Uint8Array(${CHUNK}).fill(97);
+      let closedWith = "close() not called";
+      const stream = new ReadableStream({
+        type: "direct",
+        pull(controller) {
+          for (let i = 0; i < 6; i++) controller.write(bytes);
+          controller.error(new Error("boom"));
+        },
+        close(reason) {
+          closedWith = describeError(reason);
+        },
+      });
+      console.log(JSON.stringify({ ...(await settle(Bun.readableStreamToText(stream))), closedWith }));
+    `);
+    expect(result).toEqual({
+      stdout: { rejected: "Error: boom", closedWith: "Error: boom" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
 
 // A source pull() that runs inside the pipe's in-place drain and synchronously errors the
 // destination and aborts the pipe's signal must not touch the released writer afterwards.
@@ -4069,6 +4794,23 @@ describe("iterator result consumers", () => {
     }).toEqual({ async: [1, 2, 3], sync: ["s1", "s2"] });
   });
 
+  test("ReadableStream.from over a sync generator, pipe aborted during the first read", async () => {
+    let finished = false;
+    function* gen() {
+      try {
+        yield 1;
+        yield 2;
+      } finally {
+        finished = true;
+      }
+    }
+    const controller = new AbortController();
+    const piped = ReadableStream.from(gen()).pipeTo(new WritableStream(), { signal: controller.signal });
+    controller.abort();
+    expect(await piped.catch(e => e.name)).toBe("AbortError");
+    expect(finished).toBe(true);
+  });
+
   test("ReadableStream.from over an async iterator whose results have accessors", async () => {
     const reads = [];
     let i = 0;
@@ -4348,7 +5090,7 @@ describe("direct stream edge cases", () => {
         });
         const reader = rs.getReader();
         const reads = [];
-        for (let r; !(r = await reader.read()).done; ) reads.push(txt(r.value));
+        for (let r; !(r = await reader.read()).done;) reads.push(txt(r.value));
         expect({ reads, after, pulls: t.pulls, cancels: t.cancels.length }).toEqual({
           reads: ["a"],
           after: { write: 0, flush: undefined, end: undefined, "close(error)": undefined, error: undefined },
@@ -4654,6 +5396,7 @@ describe("direct stream edge cases", () => {
         "thrown after close(error)",
       ],
     ])("close(error) from %s: the caller's try/catch is the only report", async (_, pull, message) => {
+      using dir = tempDir("direct-close-error-report", {});
       await using proc = Bun.spawn({
         cmd: [
           bunExe(),
@@ -4666,6 +5409,7 @@ describe("direct stream edge cases", () => {
             "new Response(s).arrayBuffer()": s => new Response(s).arrayBuffer(),
             "Bun.readableStreamToBytes": s => Bun.readableStreamToBytes(s),
             "Bun.readableStreamToArrayBuffer": s => Bun.readableStreamToArrayBuffer(s),
+            "Bun.write(file, new Response(s))": s => Bun.write(${JSON.stringify(join(String(dir), "out.txt"))}, new Response(s)),
           };
           const out = {};
           for (const [name, consume] of Object.entries(consumers)) {
@@ -4689,9 +5433,45 @@ describe("direct stream edge cases", () => {
         "new Response(s).arrayBuffer()": "caught: " + message,
         "Bun.readableStreamToBytes": "caught: " + message,
         "Bun.readableStreamToArrayBuffer": "caught: " + message,
+        "Bun.write(file, new Response(s))": "caught: " + message,
       });
       expect(exitCode).toBe(0);
     });
+
+    // Bun.write() rejects with the throw, so a caller that ignores the rejection gets that one report.
+    test.concurrent(
+      "Bun.write: close(error) from a sync pull() that then throws is reported once when the caller ignores the rejection",
+      async () => {
+        using dir = tempDir("direct-close-error-ignored", {});
+        await using proc = Bun.spawn({
+          cmd: [
+            bunExe(),
+            "-e",
+            `
+          const unhandled = [];
+          process.on("unhandledRejection", e => unhandled.push(e?.message));
+          process.on("exit", () => console.log(JSON.stringify(unhandled)));
+          const s = new ReadableStream({
+            type: "direct",
+            pull(c) {
+              c.write("partial");
+              c.close(new Error("source failed"));
+              throw new Error("thrown after close(error)");
+            },
+          });
+          Bun.write(${JSON.stringify(join(String(dir), "out.txt"))}, new Response(s));
+          `,
+          ],
+          env: bunEnv,
+          stderr: "inherit",
+        });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        expect({ unhandled: JSON.parse(stdout), exitCode }).toEqual({
+          unhandled: ["thrown after close(error)"],
+          exitCode: 0,
+        });
+      },
+    );
 
     // close(error) rejects the promise the caller holds, so the caller decides whether the rejection is handled.
     test.concurrent(
@@ -5115,5 +5895,205 @@ describe("direct stream edge cases", () => {
       readable.destroy(new Error("node source failed"));
       expect(await text).toEqual({ err: "node source failed" });
     });
+  });
+});
+
+// node:vm's `timeout` stops a run with a termination request, and the process keeps running. Each loop spins
+// on one operation under a timeout, so some rounds terminate in the middle of it.
+describe.concurrent("a node:vm timeout inside a streams operation", () => {
+  test.each([
+    [
+      "getWriter() on an erroring stream",
+      `for (;;) {
+        let controller;
+        const stream = new WritableStream({ start(c) { controller = c; } });
+        controller.error(new Error("boom"));
+        stream.getWriter();
+      }`,
+    ],
+    ["a writer's releaseLock()", `for (;;) new WritableStream({}).getWriter().releaseLock();`],
+  ])("doesn't crash during %s", async (_name, loop) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const vm = require("node:vm");
+        globalThis.spin = () => { ${loop} };
+        let timeouts = 0;
+        for (let i = 0; i < 100; i++) {
+          try {
+            vm.runInThisContext("spin()", { timeout: 2 });
+          } catch (e) {
+            if (e?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw e;
+            timeouts++;
+          }
+          await new Promise(resolve => setImmediate(resolve));
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        console.log("timeouts", timeouts);
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "timeouts 100\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe("a byte stream gets a chunk that fs.write() is reading", () => {
+  const content = size => Uint8Array.from({ length: size }, (_, i) => i * 7 + (i >> 8));
+
+  function write(fd, chunk, position) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    fsWrite(fd, chunk, 0, chunk.byteLength, position, error => (error ? reject(error) : resolve()));
+    return promise;
+  }
+
+  // Saves each chunk of `source` and passes it on at the same time.
+  async function saveAndPassOn(source, path) {
+    let controller;
+    const stream = new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+    const passedOn = new Response(stream).bytes();
+    const fd = openSync(path, "w");
+    const writes = [];
+    let position = 0;
+    try {
+      for await (const chunk of source) {
+        const { byteLength } = chunk;
+        writes.push(write(fd, chunk, position));
+        controller.enqueue(chunk);
+        position += byteLength;
+      }
+      controller.close();
+    } catch (error) {
+      controller.error(error);
+      await passedOn.catch(() => {});
+      throw error;
+    } finally {
+      await Promise.all(writes);
+      closeSync(fd);
+    }
+    return { passedOn: Bun.hash(await passedOn), saved: Bun.hash(readFileSync(path)) };
+  }
+
+  async function overSocket(bytes, path) {
+    await using server = net.createServer(socket => socket.end(bytes)).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return await saveAndPassOn(net.connect(server.address().port, "127.0.0.1"), path);
+  }
+
+  async function asRequestBody(bytes, path) {
+    const result = Promise.withResolvers();
+    await using server = http.createServer(async (request, response) => {
+      await saveAndPassOn(request, path).then(result.resolve, result.reject);
+      response.end();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const response = await fetch(`http://127.0.0.1:${server.address().port}`, { method: "POST", body: bytes });
+    await response.arrayBuffer();
+    return await result.promise;
+  }
+
+  async function asBodyForServe(bytes, path) {
+    const result = Promise.withResolvers();
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        await saveAndPassOn(request.body, path).then(result.resolve, result.reject);
+        return new Response();
+      },
+    });
+    await (await fetch(server.url, { method: "POST", body: bytes })).arrayBuffer();
+    return await result.promise;
+  }
+
+  const sources = {
+    "new Uint8Array()": (bytes, path) => saveAndPassOn([new Uint8Array(bytes)], path),
+    "Buffer.alloc()": (bytes, path) => saveAndPassOn([Buffer.alloc(bytes.length, bytes)], path),
+    "Bun.file().stream()": (bytes, path, input) => saveAndPassOn(file(input).stream(), path),
+    "fs.createReadStream()": (bytes, path, input) => saveAndPassOn(createReadStream(input), path),
+    "a node:net socket": overSocket,
+    "a request of node:http": asRequestBody,
+    "a request of Bun.serve()": asBodyForServe,
+  };
+  for (const [name, run] of Object.entries(sources)) {
+    test.each([3000, 1024 * 1024])(`${name}, %d bytes`, async size => {
+      const bytes = content(size);
+      using dir = tempDir("byte-stream-chunk", {});
+      const input = join(String(dir), "input");
+      writeFileSync(input, bytes);
+      const hash = Bun.hash(bytes);
+      expect(await run(bytes, join(String(dir), "saved"), input)).toEqual({ passedOn: hash, saved: hash });
+    });
+  }
+
+  async function duringWrite(run) {
+    using dir = tempDir("byte-stream-pinned", {});
+    const path = join(String(dir), "saved");
+    const fd = openSync(path, "w");
+    const writes = [];
+    try {
+      await run(chunk => void writes.push(write(fd, chunk, 0)));
+    } finally {
+      await Promise.all(writes);
+      closeSync(fd);
+    }
+    return new Uint8Array(readFileSync(path));
+  }
+
+  test("the stream has bytes of its own", async () => {
+    const chunk = content(3000);
+    const saved = await duringWrite(async startWrite => {
+      let controller;
+      const stream = new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+      startWrite(chunk);
+      controller.enqueue(chunk);
+      const { value } = await stream.getReader().read();
+      expect(value).toEqual(content(3000));
+      expect(value.buffer).not.toBe(chunk.buffer);
+    });
+    expect(saved).toEqual(content(3000));
+    expect(chunk).toEqual(content(3000));
+  });
+
+  test("read(view) and respondWithNewView() take such a view", async () => {
+    const view = content(3000);
+    const saved = await duringWrite(async startWrite => {
+      const stream = new ReadableStream({
+        type: "bytes",
+        pull(controller) {
+          const answer = new Uint8Array(3000).fill(5);
+          startWrite(answer);
+          controller.byobRequest.respondWithNewView(answer);
+        },
+      });
+      const { value } = await stream.getReader({ mode: "byob" }).read(view);
+      expect(value).toEqual(new Uint8Array(3000).fill(5));
+    });
+    expect(saved).toEqual(new Uint8Array(3000).fill(5));
+
+    expect(
+      await duringWrite(async startWrite => {
+        const other = content(3000);
+        startWrite(other);
+        const stream = new ReadableStream({ type: "bytes", start: c => c.enqueue(new Uint8Array(10).fill(9)) });
+        const { value } = await stream.getReader({ mode: "byob" }).read(other);
+        expect(value).toEqual(new Uint8Array(10).fill(9));
+      }),
+    ).toEqual(content(3000));
+  });
+
+  test("a chunk that can't be transferred is still refused", () => {
+    let controller;
+    new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    expect(() => controller.enqueue(new Uint8Array(memory.buffer))).toThrow(TypeError);
+    expect(memory.buffer.byteLength).toBe(65536);
+    expect(() => controller.enqueue(new Uint8Array(new SharedArrayBuffer(8)))).toThrow(TypeError);
+    expect(() => controller.enqueue(new Uint8Array(0))).toThrow(TypeError);
   });
 });

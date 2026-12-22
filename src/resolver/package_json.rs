@@ -1,17 +1,23 @@
+use core::cell::{OnceCell, UnsafeCell};
+use std::borrow::Cow;
+
 use bun_ast as js_ast;
 use bun_collections::{ArrayHashMap, StringArrayHashMap};
-use bun_core::Output;
+use bun_core::StackCheck;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
-use bun_paths::{self as resolve_path, MAX_PATH_BYTES, PathBuffer, SEP_STR};
+use bun_paths::portable::{from_portable_rooted, from_portable_specifier};
+use bun_paths::{MAX_PATH_BYTES, NODE_MODULES_NEEDLE, Path, PathBuffer, from_portable};
 use bun_semver as Semver;
 use bun_semver::String as SemverString;
+use bun_sys::converted_spelling;
 
 use bun_options_types::bundle_enums::ModuleType;
 use bun_sys::Fd;
 
 use crate as resolver;
 use crate::fs;
+use crate::result::{HasDebugLogs, Indented};
 use bun_parsers::json_parser;
 
 // ── bun_install types (MOVE_DOWN: bun_install_types) ──────────────────────
@@ -19,11 +25,12 @@ use bun_parsers::json_parser;
 // auto-install path is dormant until `bun_install` writes `r.package_manager`;
 // all install-tier value types are the canonical `bun_install_types` shapes.
 
+use ::bun_install_types::resolver_hooks::Behavior as DependencyBehavior;
+use ::bun_install_types::resolver_hooks::OptionalPackageID;
+pub use ::bun_install_types::resolver_hooks::PackageID;
 pub use ::bun_install_types::resolver_hooks::{
-    Architecture, Dependency, DependencyGroup, DependencyVersion, DependencyVersionTag,
-    OperatingSystem,
+    Dependency, DependencyGroup, DependencyVersion, DependencyVersionTag,
 };
-pub use ::bun_install_types::resolver_hooks::{INVALID_PACKAGE_ID, PackageID};
 // Deliberately a bare alias rather than `bun_collections::StringMap` (which
 // wraps the same `StringArrayHashMap<Box<[u8]>>` with a `dupe_keys` flag the
 // resolver never needs); callers here use the map API directly.
@@ -50,25 +57,40 @@ type MainFieldMap = StringMap;
 pub struct DependencyMap {
     pub map: DependencyHashMap,
     // Borrows the package.json source contents; lifetime-erased to 'static,
-    // kept alive by `PackageJSON::source_contents`.
-    pub source_buf: &'static [u8],
+    // kept alive by `PackageJSON::source_contents`. Owned if a name or version has a JSON escape.
+    pub source_buf: std::borrow::Cow<'static, [u8]>,
+}
+
+/// Returns `text` as a slice of `buf`. With `copied`, `buf` holds each string in visiting order.
+fn slice_in_source_buf<'a>(
+    buf: &'a [u8],
+    copied: bool,
+    cursor: &mut usize,
+    text: &'a [u8],
+) -> &'a [u8] {
+    if !copied {
+        return text;
+    }
+    let start = *cursor;
+    *cursor += text.len();
+    &buf[start..*cursor]
 }
 
 // Inherent impls cannot carry associated type aliases (stable), so use a free alias.
 type DependencyHashMap =
     ArrayHashMap<SemverString, Dependency /* , SemverString::ArrayHashContext */>;
 
+#[derive(Default)]
 pub struct PackageJSON {
     pub name: Box<[u8]>,
-    pub source: bun_ast::Source,
+    pub source: bun_ast::Source<'static>,
     /// Owns the file bytes that `source.contents` (and the
     /// `&'static [u8]` map values below) borrow. Replaces the prior
     /// `mem::forget` leak — forbidden per docs/PORTING.md §Forbidden patterns.
     /// The `PackageJSON` itself is the owner so the bytes free if it ever drops.
-    /// (`bun_ast::Source::contents` is `&'static [u8]`, so this separate owner
-    /// field is what keeps that borrow — and the map values above — alive.)
+    /// (This owner field keeps that erased borrow, and the map values above, alive.)
     pub(crate) source_contents: Box<[u8]>,
-    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape>>,
+    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape<'static>>>,
     pub(crate) main_fields: MainFieldMap,
     pub module_type: ModuleType,
     pub version: Box<[u8]>,
@@ -77,11 +99,12 @@ pub struct PackageJSON {
     // Values borrow the source buffer (lifetime-erased; owned by `source_contents`).
     pub config: Option<Box<StringArrayHashMap<&'static [u8]>>>,
 
-    pub(crate) arch: Architecture,
-    pub(crate) os: OperatingSystem,
-
-    pub(crate) package_manager_package_id: PackageID,
+    pub(crate) package_manager_package_id: OptionalPackageID,
     pub dependencies: DependencyMap,
+    /// Used instead of `dependencies` for a package in node_modules, so that auto-install only
+    /// parses the row it looks up. Each range is where a group's rows are in `json_tape`.
+    pub(crate) installed_dependency_rows:
+        [core::ops::Range<u32>; INSTALLED_DEPENDENCY_GROUPS.len()],
 
     pub(crate) side_effects: SideEffects,
 
@@ -116,35 +139,6 @@ pub struct PackageJSON {
     pub(crate) imports: Option<ExportsMap>,
 }
 
-// hand-rolled `Default` because `#[derive(Default)]` would zero
-// `package_manager_package_id` (a valid lockfile id — typically the root
-// package). The field defaults to `Install.invalid_package_id` (= `u32::MAX`);
-// `node_fallbacks.rs` relies on `..Default::default()` matching that. Likewise
-// `arch`/`os` default to `*::all()`.
-impl Default for PackageJSON {
-    fn default() -> Self {
-        PackageJSON {
-            name: Box::default(),
-            source: bun_ast::Source::default(),
-            source_contents: Box::default(),
-            json_tape: None,
-            main_fields: MainFieldMap::default(),
-            module_type: ModuleType::default(),
-            version: Box::default(),
-            scripts: None,
-            config: None,
-            arch: Architecture::all(),
-            os: OperatingSystem::all(),
-            package_manager_package_id: INVALID_PACKAGE_ID,
-            dependencies: DependencyMap::default(),
-            side_effects: SideEffects::default(),
-            browser_map: BrowserMap::default(),
-            exports: None,
-            imports: None,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum IncludeScripts {
     IgnoreScripts,
@@ -158,135 +152,145 @@ pub enum IncludeDependencies {
     None,
 }
 
-const NODE_MODULES_PATH: &str = const_format::concatcp!(SEP_STR, "node_modules", SEP_STR);
-
-impl ::bun_install_types::resolver_hooks::PackageJsonView for PackageJSON {
-    fn name(&self) -> &[u8] {
-        &self.name
-    }
-    fn version(&self) -> &[u8] {
-        &self.version
-    }
-    fn dependency_source_buf(&self) -> &[u8] {
-        self.dependencies.source_buf
-    }
-    fn arch(&self) -> Architecture {
-        self.arch
-    }
-    fn os(&self) -> OperatingSystem {
-        self.os
-    }
-    fn dependency_iter(&self) -> Box<dyn Iterator<Item = (&[u8], &Dependency)> + '_> {
-        let buf = self.dependencies.source_buf;
-        Box::new(
-            self.dependencies
-                .map
-                .iter()
-                .map(move |(k, v)| (k.slice(buf), v)),
-        )
-    }
-}
+/// If a name is in several groups, the last group wins, as it does in `bun install`.
+const INSTALLED_DEPENDENCY_GROUPS: [DependencyGroup; 2] =
+    [DependencyGroup::Dependencies, DependencyGroup::Optional];
 
 impl PackageJSON {
-    /// Normalize path separators to forward slashes for glob matching
-    /// This is needed because glob patterns use forward slashes but Windows uses backslashes
-    fn normalize_path_for_glob(path: &[u8]) -> Result<Vec<u8>, bun_alloc::AllocError> {
-        let mut normalized = path.to_vec();
-        bun_paths::slashes_to_posix_in_place(&mut normalized[..]);
-        Ok(normalized)
+    /// Returns true if auto-install can look up the version of an imported package in this
+    /// package.json.
+    pub(crate) fn lists_dependencies(&self) -> bool {
+        self.dependencies.map.count() > 0
+            || self.package_manager_package_id.is_some()
+            || self
+                .installed_dependency_rows
+                .iter()
+                .any(|rows| !rows.is_empty())
+    }
+
+    /// The versions that a package in node_modules declares for `name`, highest precedence first.
+    pub(crate) fn installed_dependency_versions<'a>(
+        &'a self,
+        name: &'a [u8],
+    ) -> impl Iterator<Item = (&'a [u8], DependencyBehavior)> {
+        let groups = INSTALLED_DEPENDENCY_GROUPS
+            .iter()
+            .zip(&self.installed_dependency_rows);
+        groups.rev().flat_map(move |(group, rows)| {
+            let tape = self.json_tape.as_deref().filter(|_| !rows.is_empty());
+            let rows = tape.map_or(&[][..], |tape| tape.properties(rows.clone()));
+            rows.iter()
+                .rev()
+                .filter(move |row| row.key.slice() == name)
+                .filter_map(move |row| Some((row.value.as_str()?, group.behavior())))
+        })
     }
 }
 
 #[derive(Default)]
 pub enum SideEffects {
-    /// either `package.json` is missing "sideEffects", it is true, or some
-    /// other unsupported value. Treat all files as side effects
+    /// "sideEffects" is missing or has an unsupported value.
     #[default]
     Unspecified,
-    /// "sideEffects": false
+    True,
+    /// `false` or `[]`
     False,
-    /// "sideEffects": ["file.js", "other.js"]
-    Map(SideEffectsMap),
-    /// "sideEffects": ["side_effects/*.js"]
-    Glob(GlobList),
-    /// "sideEffects": ["file.js", "side_effects/*.js"] - mixed patterns
-    Mixed(MixedPatterns),
+    /// "sideEffects": ["./file.js", "side_effects/*.js"]. Relative to the package, with `/` for `\`, which a glob reads as an escape.
+    Listed {
+        exact: bun_collections::HashMap<StringHashMapUnownedKey, ()>,
+        /// Of files in any folder.
+        names: Box<bun_collections::HashMap<StringHashMapUnownedKey, ()>>,
+        globs: Vec<glob::Prepared<Box<[u8]>>>,
+    },
 }
 
-type SideEffectsMap = bun_collections::HashMap<StringHashMapUnownedKey, ()>;
-
-type GlobList = Vec<Box<[u8]>>;
-
-pub struct MixedPatterns {
-    pub(crate) exact: SideEffectsMap,
-    pub(crate) globs: GlobList,
+/// For text where `\` is no name on any platform, even behind a leading `/`: "sideEffects", globs and URLs.
+fn with_slashes(text: &[u8]) -> Cow<'_, [u8]> {
+    strings::replace_char(text, b'\\', b'/')
 }
 
 impl SideEffects {
-    pub(crate) fn has_side_effects(&self, path: &[u8]) -> bool {
-        match self {
-            SideEffects::Unspecified => true,
-            SideEffects::False => false,
-            SideEffects::Map(map) => map.contains_key(&StringHashMapUnownedKey::init(path)),
-            SideEffects::Glob(glob_list) => {
-                // Normalize path for cross-platform glob matching
-                let Ok(normalized_path) = PackageJSON::normalize_path_for_glob(path) else {
-                    return true;
-                };
+    fn parse(json: &js_ast::Expr, dir: &[u8]) -> SideEffects {
+        let js_ast::ExprData::EArrayJSON(array) = &json.data else {
+            return match json.as_bool() {
+                Some(true) => SideEffects::True,
+                Some(false) => SideEffects::False,
+                None => SideEffects::Unspecified,
+            };
+        };
 
-                for pattern in glob_list.iter() {
-                    if glob::r#match(pattern, &normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
+        let mut exact = bun_collections::HashMap::default();
+        let mut names = bun_collections::HashMap::default();
+        let mut globs = Vec::new();
+        for item in array.get().items().iter().filter_map(|item| item.as_str()) {
+            // https://github.com/webpack/webpack/blob/ed175cd22f89eb9fecd0a70572a3fd0be028e77c/lib/optimize/SideEffectsFlagPlugin.js
+            let item = with_slashes(item);
+            let start: &[u8] = match strings::contains_char(&item, b'/') {
+                true => b".",
+                false => b"**",
+            };
+            let mut pattern = Path::join(&[start, &item]);
+            if bun_paths::climbs_out(pattern.as_bytes()) {
+                pattern = Path::relative(dir, &Path::join(&[dir, &pattern]));
             }
-            SideEffects::Mixed(mixed) => {
-                // First check exact matches
-                if mixed
-                    .exact
-                    .contains_key(&StringHashMapUnownedKey::init(path))
-                {
-                    return true;
-                }
-                // Then check glob patterns with normalized path
-                let Ok(normalized_path) = PackageJSON::normalize_path_for_glob(path) else {
-                    return true;
-                };
+            let pattern: &[u8] = &pattern.into_portable();
+            // "../**" leads back into the package.
+            let pattern = core::iter::successors(Some(pattern), |it| it.strip_prefix(b"../"))
+                .find(|it| *it == b"**" || it.starts_with(b"**/"))
+                .unwrap_or(pattern);
 
-                for pattern in mixed.globs.iter() {
-                    if glob::r#match(pattern, &normalized_path).matches() {
-                        return true;
-                    }
-                }
-                false
+            // "./[id].js" is a glob and the name of a file.
+            let (set, key) = match pattern.strip_prefix(b"**/") {
+                Some(name) if !strings::contains_char(name, b'/') => (&mut names, name),
+                _ => (&mut exact, pattern),
+            };
+            let _ = set.insert(StringHashMapUnownedKey::init(key), ());
+            if strings::index_of_any(key, b"*?[{").is_some() || glob::has_extglob_prefix(key) {
+                globs.push(glob::Prepared::new(pattern.into()));
             }
+        }
+        match exact.is_empty() && names.is_empty() {
+            true => SideEffects::False,
+            false => SideEffects::Listed {
+                exact,
+                names: Box::new(names),
+                globs,
+            },
         }
     }
 }
 
-// ── Local extension shims so `parse` can call shapes that live in higher-tier
-//    crates (full FileSystem). Bodies forward to bun_paths. ────────────────
-//
-// the former `JsonCachePackageJsonExt` shim trait is removed —
-// `JsonCacheVTable` now has a real `parse_package_json` slot and `JsonCache`
-// exposes the inherent forwarder (tsconfig_json.rs).
-// `bun_bundler::cache::JSON_CACHE_VTABLE` wires it to `bun_parsers::json`.
-
-/// Thin extension trait that delegates to `bun_paths::resolve_path`.
-trait FileSystemPackageJsonExt {
-    fn join(&self, parts: &[&[u8]]) -> &'static [u8];
-}
-impl FileSystemPackageJsonExt for crate::fs::FileSystem {
-    fn join(&self, parts: &[&[u8]]) -> &'static [u8] {
-        resolve_path::resolve_path::join::<resolve_path::resolve_path::platform::Auto>(parts)
-    }
-}
-
 impl PackageJSON {
+    /// What "sideEffects" says of the file at `path`. `None` if there is neither that nor a name:
+    /// the `{"type": "module"}` in a "dist" folder leaves it to its package.
+    pub(crate) fn side_effects_of(&self, path: &[u8]) -> Option<js_ast::SideEffects> {
+        Some(match &self.side_effects {
+            SideEffects::Unspecified if self.name.is_empty() => return None,
+            SideEffects::Unspecified | SideEffects::True => js_ast::SideEffects::HasSideEffects,
+            SideEffects::False => js_ast::SideEffects::NoSideEffectsPackageJson,
+            SideEffects::Listed {
+                exact,
+                names,
+                globs,
+            } => {
+                let dir = bun_paths::dirname_or_root(self.source.path.text);
+                let relative = Path::relative(dir, path);
+                let relative = with_slashes(&relative);
+                if exact.contains_key(&StringHashMapUnownedKey::init(&relative))
+                    || names.contains_key(&StringHashMapUnownedKey::init(bun_paths::basename(path)))
+                    || globs.iter().any(|glob| glob.r#match(&relative).matches())
+                {
+                    js_ast::SideEffects::HasSideEffects
+                } else {
+                    js_ast::SideEffects::NoSideEffectsPackageJsonArray
+                }
+            }
+        })
+    }
+
     pub fn parse_macros_json(
         macros: js_ast::Expr,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json_source: &bun_ast::Source,
     ) -> MacroMap {
         let mut macro_map = MacroMap::default();
@@ -361,75 +365,99 @@ impl PackageJSON {
         macro_map
     }
 
+    /// The text decides the fields that are not compared. The others also depend on who has parsed it.
+    pub(crate) fn is_same_as(&self, other: &Self) -> bool {
+        let same_map =
+            |a: &StringMap, b: &StringMap| a.keys() == b.keys() && a.values() == b.values();
+        let is_cut_off = |map: &Option<ExportsMap>| map.as_ref().is_some_and(|it| it.is_cut_off);
+        let Self {
+            name: _,
+            source,
+            source_contents,
+            json_tape: _,
+            main_fields,
+            module_type: _,
+            version: _,
+            scripts,
+            config,
+            package_manager_package_id,
+            dependencies,
+            installed_dependency_rows,
+            side_effects: _,
+            browser_map,
+            exports,
+            imports,
+        } = self;
+        source.path.text == other.source.path.text
+            && *source_contents == other.source_contents
+            && same_map(main_fields, &other.main_fields)
+            && scripts.is_some() == other.scripts.is_some()
+            && config.is_some() == other.config.is_some()
+            && *package_manager_package_id == other.package_manager_package_id
+            && dependencies.map.count() == other.dependencies.map.count()
+            && *installed_dependency_rows == other.installed_dependency_rows
+            && same_map(browser_map, &other.browser_map)
+            && is_cut_off(exports) == is_cut_off(&other.exports)
+            && is_cut_off(imports) == is_cut_off(&other.imports)
+    }
+
+    /// `known_path` saves a copy if it is the path of the file.
+    #[inline(never)]
     pub fn parse<const INCLUDE_DEPENDENCIES: IncludeDependencies>(
         r: &mut resolver::Resolver<'_>,
         input_path: &[u8],
         dirname_fd: Fd,
         package_id: Option<PackageID>,
         include_scripts_: IncludeScripts,
+        known_path: Option<&'static [u8]>,
     ) -> Option<PackageJSON> {
+        bun_removable_features::removable_definition!(
+            PackageFiles,
+            Self::parse::<INCLUDE_DEPENDENCIES>
+        );
         let include_scripts = include_scripts_ == IncludeScripts::IncludeScripts;
 
-        // SAFETY: PORT (Stacked Borrows) — `r.fs()`/`r.log()` return RAW `*mut`
-        // (see `Resolver::fs()` note in lib.rs). `fs` and `log` are DISTINCT
-        // singletons so the two `&mut` projections below do not alias each other,
-        // and no other `&mut *r.fs` / `&mut *r.log` retag occurs while they are
-        // live in this function. Caller upholds the single-thread `Resolver`
-        // aliasing contract.
-        let r_fs: &mut fs::FileSystem = unsafe { &mut *r.fs() };
-        // SAFETY: see above — `r.log()` points to a distinct singleton from `r.fs()`.
-        let r_log: &mut bun_ast::Log = unsafe { &mut *r.log() };
+        let r_fs = fs::FileSystem::get();
+        let r_log = r.log;
 
-        // TODO: remove this extra copy
-        let parts: [&[u8]; 2] = [input_path, b"package.json"];
-        let package_json_path_ = r_fs.abs(&parts);
-        let package_json_path = r_fs
-            .dirname_store
-            .append_slice(package_json_path_)
-            .expect("unreachable");
+        let package_json_path_ =
+            Path::resolve(&[r_fs.top_level_dir(), input_path, b"package.json"]);
+        if package_json_path_.len() > MAX_PATH_BYTES {
+            r_log.add_error_fmt(
+                None,
+                bun_ast::Loc::EMPTY,
+                format_args!(
+                    "Cannot read file \"{}\": ENAMETOOLONG",
+                    bstr::BStr::new(input_path)
+                ),
+            );
+            return None;
+        }
+        let package_json_path = package_json_path_.as_bytes();
 
         // DirInfo cache is reused globally
         // So we cannot free these
         // (allocator dropped — global mimalloc)
 
-        let mut entry = match r.caches.fs.read_file_with_allocator(
-            r_fs,
-            package_json_path,
-            dirname_fd,
-            false,
-            None,
-            None,
-        ) {
-            Ok(e) => e,
-            Err(err) => {
-                if err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR) {
-                    r_log.add_error_fmt(
-                        None,
-                        bun_ast::Loc::EMPTY,
-                        format_args!(
-                            "Cannot read file \"{}\": {}",
-                            bstr::BStr::new(input_path),
-                            bstr::BStr::new(err.name())
-                        ),
-                    );
-                }
+        let entry_contents: Box<[u8]> =
+            match crate::cache::Fs::read_file_and_close(package_json_path, dirname_fd) {
+                Ok(contents) => contents.into_boxed_slice(),
+                Err(err) => {
+                    if err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR) {
+                        r_log.add_error_fmt(
+                            None,
+                            bun_ast::Loc::EMPTY,
+                            format_args!(
+                                "Cannot read file \"{}\": {}",
+                                bstr::BStr::new(input_path),
+                                bstr::BStr::new(err.name())
+                            ),
+                        );
+                    }
 
-                return None;
-            }
-        };
-        // Reshaped for borrowck — `mem::take` the contents (leaving
-        // `Contents::Empty` behind) so `entry` stays whole for the close-guard.
-        // Immediately convert to owned `Box<[u8]>`: `use_shared_buffer = false`
-        // above guarantees `Contents::Owned`/`Empty`, so the match is exhaustive
-        // in practice (the catch-all copy is unreachable but defensive).
-        let entry_contents: Box<[u8]> = match core::mem::take(&mut entry.contents) {
-            crate::cache::Contents::Owned(v) => v.into_boxed_slice(),
-            crate::cache::Contents::Empty => Box::default(),
-            other => Box::from(other.as_slice()),
-        };
-        let _close_guard = scopeguard::guard(entry, |mut e| {
-            let _ = e.close_fd();
-        });
+                    return None;
+                }
+            };
 
         if let Some(debug) = r.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(
@@ -438,11 +466,7 @@ impl PackageJSON {
             ));
         }
 
-        // `bun_ast::Source.path` is the lightweight `bun_paths::fs::Path<'static>` (no
-        // `pretty`/`is_node_module`); `key_path` is only used for `text`, so init the
-        // source directly from the interned path.
-        //
-        // `bun_ast::Source::contents` is `&'static [u8]`, so `json_source`
+        // `PackageJSON.source` is a `Source<'static>`, so `json_source`
         // re-borrows `entry_contents` (lifetime-erased) instead of owning it.
         //
         // SAFETY: `entry_contents: Box<[u8]>` is the unique owner of these bytes.
@@ -454,21 +478,10 @@ impl PackageJSON {
         // across the move.
         let contents_static: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&entry_contents) };
         let json_source = bun_ast::Source::init_path_string(package_json_path, contents_static);
+        // It tells sources apart by their addresses, which the next one can have.
+        scopeguard::defer! { r_log.line_column_tracker.set(None) }
 
-        let parsed_json = match r.caches.json.parse_package_json(r_log, &json_source) {
-            Ok(Some(v)) => v,
-            Ok(None) => return None,
-            Err(err) => {
-                if cfg!(debug_assertions) {
-                    Output::print_error(format_args!(
-                        "{}: JSON parse error: {}",
-                        bstr::BStr::new(package_json_path),
-                        bstr::BStr::new(err.name())
-                    ));
-                }
-                return None;
-            }
-        };
+        let parsed_json = r.caches.json.parse_package_json(r_log, &json_source)?;
         let json: js_ast::Expr = parsed_json.root;
 
         if !json.is_object() {
@@ -492,16 +505,14 @@ impl PackageJSON {
             main_fields: MainFieldMap::default(),
             scripts: None,
             config: None,
-            arch: Architecture::all(),
-            os: OperatingSystem::all(),
-            package_manager_package_id: INVALID_PACKAGE_ID,
+            package_manager_package_id: OptionalPackageID::NONE,
             dependencies: DependencyMap::default(),
+            installed_dependency_rows: Default::default(),
             side_effects: SideEffects::Unspecified,
             exports: None,
             imports: None,
         };
-        // shadow as `&Source`; the owned value is reconstructed at the bottom
-        // (Source isn't `Clone`).
+        // shadow as `&Source`; the owned value is reconstructed at the bottom.
         let json_source = &json_source;
 
         // Note: we tried rewriting this to be fewer loops over all the properties (asProperty loops over each)
@@ -568,8 +579,7 @@ impl PackageJSON {
                     if !str.is_empty() {
                         package_json
                             .main_fields
-                            .put(main, Box::from(str))
-                            .expect("unreachable");
+                            .put(main, converted_spelling(str, from_portable_rooted).into());
                     }
                 }
             }
@@ -596,44 +606,25 @@ impl PackageJSON {
                     // The value is an object
 
                     // Remap all files in the browser field
-                    let mut key_spill: Vec<u8> = Vec::new();
                     for prop in obj.get().properties() {
-                        // Normalize the path so we can compare against it without getting
-                        // confused by "./". There is no distinction between package paths and
-                        // relative paths for these values because some tools (i.e. Browserify)
-                        // don't make such a distinction.
-                        //
-                        // This leads to weird things like a mapping for "./foo" matching an
-                        // import of "foo", but that's actually not a bug. Or arguably it's a
-                        // bug in Browserify but we have to replicate this bug because packages
-                        // do this in the wild.
-                        let key: &[u8] = resolve_path::resolve_path::normalize_string_spill::<
-                            true,
-                            resolve_path::platform::Auto,
-                        >(&mut key_spill, prop.key.slice());
+                        let key = &crate::browser_map::normalize_key(prop.key.slice());
 
                         match &prop.value {
                             js_ast::E::JsonValue::String(str) => {
                                 // If this is a string, it's a replacement package
-                                package_json
-                                    .browser_map
-                                    .put(key, Box::from(str.slice()))
-                                    .expect("unreachable");
+                                package_json.browser_map.put(
+                                    key,
+                                    converted_spelling(str.slice(), from_portable_specifier).into(),
+                                );
                             }
                             js_ast::E::JsonValue::Boolean(boolean) => {
                                 if !*boolean {
-                                    package_json
-                                        .browser_map
-                                        .put(key, Box::default())
-                                        .expect("unreachable");
+                                    package_json.browser_map.put(key, Box::default());
                                 }
                             }
                             _ => {
                                 // Only print this warning if its not inside node_modules, since node_modules/ is not actionable.
-                                if !strings::contains(
-                                    json_source.path.text,
-                                    NODE_MODULES_PATH.as_bytes(),
-                                ) {
+                                if !strings::contains(json_source.path.text, NODE_MODULES_NEEDLE) {
                                     let value_loc = json_parser::property_value_loc(
                                         &json_source.contents,
                                         prop.key_loc,
@@ -664,110 +655,9 @@ impl PackageJSON {
             }
         }
 
-        if let Some(side_effects_field) = json.get(b"sideEffects") {
-            if let Some(boolean) = side_effects_field.as_bool() {
-                if !boolean {
-                    package_json.side_effects = SideEffects::False;
-                }
-            } else if let js_ast::ExprData::EArrayJSON(e_array) = &side_effects_field.data {
-                // Handle arrays, including empty arrays
-                let items = e_array.get().items();
-                let mut map = SideEffectsMap::default();
-                let mut glob_list = GlobList::default();
-                let mut has_globs = false;
-                let mut has_exact = false;
-
-                // First pass: check if we have glob patterns and exact patterns
-                for item in items {
-                    if let Some(name) = item.as_str() {
-                        if strings::contains_char(name, b'*')
-                            || strings::contains_char(name, b'?')
-                            || strings::contains_char(name, b'[')
-                            || strings::contains_char(name, b'{')
-                        {
-                            has_globs = true;
-                        } else {
-                            has_exact = true;
-                        }
-                    }
-                }
-
-                // If the array is empty, treat it as false (no side effects)
-                if !has_globs && !has_exact {
-                    package_json.side_effects = SideEffects::False;
-                } else if has_globs && has_exact {
-                    // Mixed patterns - use both exact and glob matching
-                    map.reserve(items.len());
-                    glob_list.reserve(items.len());
-
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            // Skip CSS files as they're not relevant for tree-shaking
-                            if bun_paths::extension(name) == b".css" {
-                                continue;
-                            }
-
-                            // Store the pattern relative to the package directory
-                            let joined: [&[u8]; 2] =
-                                [json_source.path.name().dir_with_trailing_slash(), name];
-
-                            let pattern = r_fs.join(&joined);
-
-                            if strings::contains_char(name, b'*')
-                                || strings::contains_char(name, b'?')
-                                || strings::contains_char(name, b'[')
-                                || strings::contains_char(name, b'{')
-                            {
-                                // Normalize pattern to use forward slashes for cross-platform compatibility
-                                let normalized_pattern = Self::normalize_path_for_glob(pattern)
-                                    .unwrap_or_else(|_| pattern.to_vec());
-                                glob_list.push(normalized_pattern.into_boxed_slice());
-                            } else {
-                                let _ = map.insert(StringHashMapUnownedKey::init(pattern), ());
-                            }
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Mixed(MixedPatterns {
-                        exact: map,
-                        globs: glob_list,
-                    });
-                } else if has_globs {
-                    // Only glob patterns
-                    glob_list.reserve(items.len());
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            // Skip CSS files as they're not relevant for tree-shaking
-                            if bun_paths::extension(name) == b".css" {
-                                continue;
-                            }
-
-                            // Store the pattern relative to the package directory
-                            let joined: [&[u8]; 2] =
-                                [json_source.path.name().dir_with_trailing_slash(), name];
-
-                            let pattern = r_fs.join(&joined);
-                            // Normalize pattern to use forward slashes for cross-platform compatibility
-                            let normalized_pattern = Self::normalize_path_for_glob(pattern)
-                                .unwrap_or_else(|_| pattern.to_vec());
-                            glob_list.push(normalized_pattern.into_boxed_slice());
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Glob(glob_list);
-                } else {
-                    // Only exact matches
-                    map.reserve(items.len());
-                    for item in items {
-                        if let Some(name) = item.as_str() {
-                            let joined: [&[u8]; 2] =
-                                [json_source.path.name().dir_with_trailing_slash(), name];
-
-                            let _ =
-                                map.insert(StringHashMapUnownedKey::init(r_fs.join(&joined)), ());
-                        }
-                    }
-                    package_json.side_effects = SideEffects::Map(map);
-                }
-            }
+        if let Some(side_effects) = json.get(b"sideEffects") {
+            let dir = bun_paths::dirname_or_root(json_source.path.text);
+            package_json.side_effects = SideEffects::parse(&side_effects, dir);
         }
 
         if INCLUDE_DEPENDENCIES == IncludeDependencies::Main
@@ -775,7 +665,7 @@ impl PackageJSON {
         {
             'update_dependencies: {
                 if let Some(pkg) = package_id {
-                    package_json.package_manager_package_id = pkg;
+                    package_json.package_manager_package_id = pkg.into();
                     break 'update_dependencies;
                 }
 
@@ -795,14 +685,16 @@ impl PackageJSON {
                                 &package_json.version,
                                 DependencyVersionTag::Npm,
                                 &sliced,
-                                Some(&mut *r_log),
+                                Some(r_log),
                             ) {
                                 if dependency_version.is_exact_npm() {
-                                    if let Some(resolved) =
-                                        pm.lockfile_resolve(&package_json.name, &dependency_version)
-                                    {
-                                        package_json.package_manager_package_id = resolved;
-                                        if resolved > 0 {
+                                    if let Some(resolved) = pm.lockfile_resolve(
+                                        &package_json.name,
+                                        &dependency_version,
+                                        &package_json.version,
+                                    ) {
+                                        package_json.package_manager_package_id = resolved.into();
+                                        if resolved > PackageID::ROOT {
                                             break 'update_dependencies;
                                         }
                                     }
@@ -811,48 +703,42 @@ impl PackageJSON {
                         }
                     }
                 }
-                if let Some(os_field) = json.get(b"cpu") {
-                    if let Some(array_const) = os_field.as_array() {
-                        let mut array = array_const;
-                        let mut arch = Architecture::none().negatable();
-                        while let Some(item) = array.next() {
-                            if let Some(str) = item.as_utf8_string_literal() {
-                                arch.apply(str);
+                // If a name is in several groups, the last group wins, as it does in `bun install`.
+                let dependency_groups: &[DependencyGroup] =
+                    if INCLUDE_DEPENDENCIES == IncludeDependencies::Main {
+                        &[
+                            DependencyGroup::Dependencies,
+                            DependencyGroup::Dev,
+                            DependencyGroup::Optional,
+                        ]
+                    } else if !strings::contains(package_json_path, NODE_MODULES_NEEDLE) {
+                        // One of the project's own package.json files. A package.json in the cache
+                        // has a `package_id`, which is handled above.
+                        &[
+                            DependencyGroup::Peer,
+                            DependencyGroup::Dependencies,
+                            DependencyGroup::Dev,
+                            DependencyGroup::Optional,
+                        ]
+                    } else {
+                        // This runs for every package loaded from node_modules, so it only records
+                        // where the rows are and parses nothing.
+                        for (group, rows) in INSTALLED_DEPENDENCY_GROUPS
+                            .iter()
+                            .zip(&mut package_json.installed_dependency_rows)
+                        {
+                            if let Some(group_json) = json.get(group.prop())
+                                && let js_ast::ExprData::EObjectJSON(group_obj) = &group_json.data
+                            {
+                                *rows = group_obj.get().rows();
                             }
                         }
-
-                        package_json.arch = arch.combine();
-                    }
-                }
-
-                if let Some(os_field) = json.get(b"os") {
-                    let tmp = os_field.as_array();
-                    if let Some(mut array) = tmp {
-                        let mut os = OperatingSystem::none().negatable();
-                        while let Some(item) = array.next() {
-                            if let Some(str) = item.as_utf8_string_literal() {
-                                os.apply(str);
-                            }
-                        }
-
-                        package_json.os = os.combine();
-                    }
-                }
-
-                let dev_deps = INCLUDE_DEPENDENCIES == IncludeDependencies::Main;
-                let dependency_groups: &[DependencyGroup] = if dev_deps {
-                    &[
-                        DependencyGroup::DEPENDENCIES,
-                        DependencyGroup::DEV,
-                        DependencyGroup::OPTIONAL,
-                    ]
-                } else {
-                    &[DependencyGroup::DEPENDENCIES, DependencyGroup::OPTIONAL]
-                };
+                        break 'update_dependencies;
+                    };
 
                 let mut total_dependency_count: usize = 0;
                 for group in dependency_groups {
-                    if let Some(group_json) = json.get(group.prop) {
+                    if let Some(group_json) = json.get(group.prop()) {
                         total_dependency_count += group_json.property_count();
                     }
                 }
@@ -861,65 +747,84 @@ impl PackageJSON {
                     package_json.dependencies.map = DependencyHashMap::default();
                     // source_buf borrows json_source.contents (lifetime-erased;
                     // owned by `package_json.source_contents` on the success path).
-                    package_json.dependencies.source_buf = contents_static;
+                    package_json.dependencies.source_buf = contents_static.into();
+                    // A JSON escape is decoded outside the file's text, where offsets can't point.
+                    let for_each_string = |visit: &mut dyn FnMut(&[u8])| {
+                        for group in dependency_groups {
+                            let Some(group_json) = json.get(group.prop()) else {
+                                continue;
+                            };
+                            if let js_ast::ExprData::EObjectJSON(group_obj) = &group_json.data {
+                                for prop in group_obj.get().properties() {
+                                    visit(prop.key.slice());
+                                    if let Some(version) = prop.value.as_str() {
+                                        visit(version);
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let mut copied = false;
+                    for_each_string(&mut |text| {
+                        copied |= !bun_alloc::is_slice_in_buffer(text, contents_static);
+                    });
+                    if copied {
+                        let mut owned = Vec::new();
+                        for_each_string(&mut |text| owned.extend_from_slice(text));
+                        package_json.dependencies.source_buf = owned.into();
+                    }
+                    let source_buf: &[u8] = &package_json.dependencies.source_buf;
+                    let mut cursor = 0usize;
                     // ArrayHashMap has no `*_context` variant yet — the
                     // generic `put_assume_capacity` path is sufficient because keys are
                     // `SemverString` (offset+len into `source_buf`, hashed by content).
                     package_json
                         .dependencies
                         .map
-                        .ensure_total_capacity(total_dependency_count)
-                        .expect("unreachable");
+                        .ensure_total_capacity(total_dependency_count);
 
                     for group in dependency_groups {
-                        if let Some(group_json) = json.get(group.prop) {
+                        if let Some(group_json) = json.get(group.prop()) {
                             if let js_ast::ExprData::EObjectJSON(group_obj) = &group_json.data {
                                 for prop in group_obj.get().properties() {
-                                    let name_str = prop.key.slice();
-                                    if !bun_alloc::is_slice_in_buffer(
-                                        name_str,
-                                        package_json.dependencies.source_buf,
-                                    ) {
-                                        continue;
-                                    }
+                                    let name_str = slice_in_source_buf(
+                                        source_buf,
+                                        copied,
+                                        &mut cursor,
+                                        prop.key.slice(),
+                                    );
                                     let name_hash =
                                         Semver::semver_string::Builder::string_hash(name_str);
-                                    let name = SemverString::init(
-                                        package_json.dependencies.source_buf,
-                                        name_str,
-                                    );
+                                    let name = SemverString::init(source_buf, name_str);
                                     let Some(version_str) = prop.value.as_str() else {
                                         continue;
                                     };
+                                    let version_str = slice_in_source_buf(
+                                        source_buf,
+                                        copied,
+                                        &mut cursor,
+                                        version_str,
+                                    );
                                     let sliced_str =
-                                        Semver::SlicedString::init(version_str, version_str);
+                                        Semver::SlicedString::init(source_buf, version_str);
 
-                                    // The parser body lives in install-tier so route through
-                                    // the AutoInstaller vtable when one is wired. When it
-                                    // isn't, still record the dependency name (with an
-                                    // uninitialized-tag version) — `bun run --filter` reads
-                                    // only the map keys to compute workspace ordering.
-                                    let dependency_version = match r.auto_installer() {
-                                        Some(pm) => pm.parse_dependency(
-                                            name,
-                                            Some(name_hash),
-                                            version_str,
-                                            &sliced_str,
-                                            Some(&mut *r_log),
-                                        ),
-                                        None => Some(DependencyVersion::default()),
-                                    };
-                                    if let Some(dependency_version) = dependency_version {
+                                    if let Some(dependency_version) = r.parse_dependency(
+                                        name,
+                                        name_hash,
+                                        version_str,
+                                        &sliced_str,
+                                        Some(r_log),
+                                        !strings::contains(package_json_path, NODE_MODULES_NEEDLE),
+                                    ) {
                                         let dependency = Dependency {
                                             name,
                                             version: dependency_version,
                                             name_hash,
-                                            behavior: group.behavior,
+                                            behavior: group.behavior(),
                                         };
-                                        let buf = package_json.dependencies.source_buf;
                                         let ctx = Semver::semver_string::ArrayHashContext {
-                                            arg_buf: buf,
-                                            existing_buf: buf,
+                                            arg_buf: source_buf,
+                                            existing_buf: source_buf,
                                         };
                                         package_json.dependencies.map.put_assume_capacity_context(
                                             dependency.name,
@@ -948,7 +853,7 @@ impl PackageJSON {
                     };
                     let obj = obj.get();
                     let mut map = StringArrayHashMap::<&'static [u8]>::default();
-                    map.ensure_total_capacity(obj.properties().len()).ok()?;
+                    map.ensure_total_capacity(obj.properties().len());
                     for p in obj.properties() {
                         let key = p.key.slice();
                         let Some(value) = p.value.as_str() else {
@@ -983,15 +888,11 @@ impl PackageJSON {
         }
         let _ = (include_scripts, package_id);
 
-        // Reshaped for borrowck — assign source last (see struct init above).
-        // `bun_ast::Source` isn't `Clone`; reconstruct from its (all-Copy/Clone) fields.
-        package_json.source = bun_ast::Source {
-            path: json_source.path,
-            contents: std::borrow::Cow::Borrowed(contents_static),
-            contents_is_recycled: json_source.contents_is_recycled,
-            identifier_name: json_source.identifier_name.clone(),
-            index: json_source.index,
+        let path = match known_path.filter(|known| *known == package_json_path) {
+            Some(known) => known,
+            None => bun_core::handle_oom(r_fs.dirname_store.append_slice(package_json_path)),
         };
+        package_json.source = bun_ast::Source::init_path_string(path, contents_static);
         // See SAFETY note on `contents_static` above — move ownership of the
         // backing buffer into the returned struct (replaces the prior
         // `mem::forget`, forbidden per docs/PORTING.md §Forbidden patterns).
@@ -1003,15 +904,69 @@ impl PackageJSON {
 
 pub struct ExportsMap {
     pub(crate) root: Entry,
+    /// The stack did not have room for all of it.
+    is_cut_off: bool,
 }
 
 impl ExportsMap {
+    pub(crate) fn names_condition(&self, condition: &[u8]) -> bool {
+        self.root.names_condition(condition)
+    }
+
+    /// The keys that name one subpath each, without their dot: `/feature` for `"./feature"`. Neither `"."` nor a pattern.
+    pub fn written_subpaths(&self) -> Vec<&[u8]> {
+        let EntryData::Map(map) = &self.root.data else {
+            return Vec::new();
+        };
+        let keys = map.list.iter().map(|entry| &entry.key[..]);
+        keys.filter(|key| {
+            key.starts_with(b"./")
+                && key.len() > 2
+                && !bun_core::strings::contains_char(key, b'*')
+                && !key.ends_with(b"/")
+        })
+        .map(|key| &key[1..])
+        .collect()
+    }
+
+    /// The subpaths, without their dot, that a key with a `*` may give the file at `path_in_package` (`/lib/a.js`): for each text that the key can lead to, whatever its conditions, what the `*` has to stand for.
+    pub fn subpaths_by_pattern(&self, path_in_package: &[u8]) -> Vec<Vec<u8>> {
+        let EntryData::Map(map) = &self.root.data else {
+            return Vec::new();
+        };
+        let mut subpaths = Vec::new();
+        for entry in map.list.iter() {
+            let Some((key_start, key_end)) = split_at_star(&entry.key) else {
+                continue;
+            };
+            let Some(key_start) = key_start.strip_prefix(b".") else {
+                continue;
+            };
+            entry.value.for_each_text(&mut |target| {
+                let matched = split_at_star(target).and_then(|(start, end)| {
+                    path_in_package
+                        .strip_prefix(start.strip_prefix(b".")?)?
+                        .strip_suffix(end)
+                });
+                if let Some(matched) = matched.filter(|matched| !matched.is_empty()) {
+                    subpaths.push([key_start, matched, key_end].concat());
+                }
+            });
+        }
+        subpaths
+    }
+
     pub(crate) fn parse(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json: js_ast::Expr,
     ) -> Option<ExportsMap> {
-        let mut visitor = Visitor { source, log };
+        let mut visitor = Visitor {
+            source,
+            log,
+            stack_check: StackCheck::init(),
+            is_cut_off: false,
+        };
 
         let root = visitor.visit(json);
 
@@ -1019,13 +974,18 @@ impl ExportsMap {
             return None;
         }
 
-        Some(ExportsMap { root })
+        Some(ExportsMap {
+            root,
+            is_cut_off: visitor.is_cut_off,
+        })
     }
 }
 
 pub(crate) struct Visitor<'a> {
-    pub(crate) source: &'a bun_ast::Source,
-    pub(crate) log: &'a mut bun_ast::Log,
+    pub(crate) source: &'a bun_ast::Source<'a>,
+    pub(crate) log: &'a bun_ast::Log,
+    stack_check: StackCheck,
+    is_cut_off: bool,
 }
 
 impl<'a> Visitor<'a> {
@@ -1036,7 +996,7 @@ impl<'a> Visitor<'a> {
                 data: EntryData::Null,
             },
             js_ast::ExprData::EString(str) => {
-                debug_assert!(!str.is_utf16);
+                debug_assert!(!str.is_utf16());
                 Entry {
                     data: EntryData::String(Box::from(str.data.slice())),
                 }
@@ -1052,6 +1012,10 @@ impl<'a> Visitor<'a> {
         value: &js_ast::E::JsonValue,
         vloc: json_parser::ValueLocation<'_>,
     ) -> Entry {
+        if !self.stack_check.is_safe_to_recurse() {
+            let loc = vloc.resolve(&self.source.contents);
+            return self.too_deep(bun_ast::Range { loc, len: 1 });
+        }
         match value {
             js_ast::E::JsonValue::Null => Entry {
                 data: EntryData::Null,
@@ -1194,11 +1158,35 @@ impl<'a> Visitor<'a> {
             data: EntryData::Invalid,
         }
     }
+
+    #[cold]
+    fn too_deep(&mut self, first_token: bun_ast::Range) -> Entry {
+        self.is_cut_off = true;
+        self.log.add_range_warning(
+            Some(self.source),
+            first_token,
+            b"This value is nested too deeply",
+        );
+        Entry {
+            data: EntryData::Invalid,
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct Entry {
     pub(crate) data: EntryData,
+}
+
+impl Entry {
+    fn names_condition(&self, condition: &[u8]) -> bool {
+        match &self.data {
+            EntryData::Invalid | EntryData::Null | EntryData::String(_) => false,
+            EntryData::Array(items) => items.iter().any(|item| item.names_condition(condition)),
+            EntryData::Map(map) => (map.list.iter())
+                .any(|entry| &*entry.key == condition || entry.value.names_condition(condition)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1226,7 +1214,24 @@ pub struct MapEntry {
     pub(crate) value: Entry,
 }
 
+pub(crate) fn split_at_star(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let star = bun_core::strings::index_of_char_usize(text, b'*')?;
+    Some((&text[..star], &text[star + 1..]))
+}
+
 impl Entry {
+    fn for_each_text(&self, each: &mut dyn FnMut(&[u8])) {
+        match &self.data {
+            EntryData::Invalid | EntryData::Null => {}
+            EntryData::String(text) => each(text),
+            EntryData::Array(entries) => entries.iter().for_each(|entry| entry.for_each_text(each)),
+            EntryData::Map(map) => map
+                .list
+                .iter()
+                .for_each(|entry| entry.value.for_each_text(each)),
+        }
+    }
+
     pub(crate) fn keys_start_with_dot(&self) -> bool {
         matches!(&self.data, EntryData::Map(m) if !m.list.is_empty() && strings::starts_with_char(&m.list[0].key, b'.'))
     }
@@ -1252,6 +1257,14 @@ pub type ConditionsMap = StringArrayHashMap<()>;
 pub(crate) struct ESModule<'a> {
     pub(crate) debug_logs: Option<&'a mut resolver::DebugLogs>,
     pub(crate) conditions: &'a ConditionsMap,
+    /// `resolve_target` uses bigger stack frames than the JSON parser, so it can overflow on a target that parsed.
+    pub(crate) stack_check: StackCheck,
+}
+
+impl HasDebugLogs for ESModule<'_> {
+    fn debug_logs(&mut self) -> Option<&mut resolver::DebugLogs> {
+        self.debug_logs.as_deref_mut()
+    }
 }
 
 #[derive(Clone)]
@@ -1324,35 +1337,7 @@ pub struct Package<'a> {
     pub(crate) subpath: &'a [u8],
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct PackageExternal {
-    pub name: Semver::String,
-}
-
 impl<'a> Package<'a> {
-    pub(crate) fn count(self, builder: &mut Semver::semver_string::Builder) {
-        builder.count(self.name);
-    }
-
-    pub(crate) fn clone(self, builder: &mut Semver::semver_string::Builder) -> PackageExternal {
-        PackageExternal {
-            name: builder.append_without_pool::<Semver::String>(self.name, 0),
-        }
-    }
-
-    /// Allocate a fresh string buffer and clone `name`/`version`/`subpath`
-    /// into it as offset-encoded `Semver::String`s. Mirrors the inline
-    /// `count` → `allocate` → `clone` Builder dance the resolver does at the
-    /// auto-install pending sites, exposed as the `esm.copy` helper.
-    pub(crate) fn copy(self) -> crate::CrateResult<(PackageExternal, Vec<u8>)> {
-        let mut builder = Semver::semver_string::Builder::default();
-        self.count(&mut builder);
-        builder.allocate()?;
-        let cloned = self.clone(&mut builder);
-        let string_buf = builder.ptr.take().map(|b| b.into_vec()).unwrap_or_default();
-        Ok((cloned, string_buf))
-    }
-
     pub(crate) fn with_auto_version(self) -> Package<'a> {
         if self.version.is_empty() {
             return Package {
@@ -1364,7 +1349,7 @@ impl<'a> Package<'a> {
 
         self
     }
-    pub(crate) fn parse_name(specifier: &[u8]) -> Option<&[u8]> {
+    pub fn parse_name(specifier: &[u8]) -> Option<&[u8]> {
         let mut slash = strings::index_of_char_neg(specifier, b'/');
         if !strings::starts_with_char(specifier, b'@') {
             slash = if slash == -1 {
@@ -1399,8 +1384,8 @@ impl<'a> Package<'a> {
             //    this is the version
 
             let remainder = &specifier_after_name[0..slash as usize];
-            if !remainder.is_empty() && remainder[0] == b'@' {
-                return Some(&remainder[1..]);
+            if let [b'@', rest @ ..] = remainder {
+                return Some(rest);
             }
 
             return Some(remainder);
@@ -1429,7 +1414,7 @@ impl<'a> Package<'a> {
         // the specifier. Searching the entire specifier misparses wildcard subpaths
         // whose matched substring contains `@` (e.g. `test-pkg/@scope/sub/index.js`
         // or `ember-source/@ember/renderer/...`) as if the package had a version.
-        let offset: usize = if package.name.is_empty() || package.name[0] != b'@' {
+        let offset: usize = if package.name.first() != Some(&b'@') {
             0
         } else {
             1
@@ -1440,8 +1425,8 @@ impl<'a> Package<'a> {
                 package.version = Self::parse_version(&specifier[offset..][at..]).unwrap_or(b"");
                 if package.version.is_empty() {
                     package.version = &specifier[offset..][at..];
-                    if !package.version.is_empty() && package.version[0] == b'@' {
-                        package.version = &package.version[1..];
+                    if let [b'@', rest @ ..] = package.version {
+                        package.version = rest;
                     }
                 }
                 package.name = &specifier[0..at + offset];
@@ -1486,20 +1471,6 @@ const INVALID_PERCENT_CHARS: [&[u8]; 4] = [b"%2f", b"%2F", b"%5c", b"%5C"];
 struct ModuleBufs {
     resolved_path_buf_percent: PathBuffer,
     resolve_target_buf: PathBuffer,
-    resolve_target_buf2: PathBuffer,
-}
-
-/// Same shape as `resolver::BufsSlot`: the `Drop` reclaims the box when a worker thread exits.
-struct ModuleBufsSlot(core::cell::Cell<*mut ModuleBufs>);
-impl Drop for ModuleBufsSlot {
-    fn drop(&mut self) {
-        let p = self.0.get();
-        if !p.is_null() {
-            // SAFETY: produced by `into_raw` in `module_bufs`; this thread is exiting, so no
-            // resolution frame still points into the buffers.
-            unsafe { bun_core::heap::destroy(p) };
-        }
-    }
 }
 
 thread_local! {
@@ -1510,24 +1481,29 @@ thread_local! {
     // RefCell + escaped `&mut PathBuffer` would create aliased `&mut` at the inner call → UB.
     // Use raw-pointer access; only form `&mut PathBuffer` inside the non-recursive `String` arms
     // where the buffers are actually written (no overlap with a live outer `&mut`).
-    static MODULE_BUFS: ModuleBufsSlot =
-        const { ModuleBufsSlot(core::cell::Cell::new(core::ptr::null_mut())) };
+    static MODULE_BUFS: OnceCell<Box<UnsafeCell<ModuleBufs>>> = const { OnceCell::new() };
 }
 
 #[inline]
 fn module_bufs() -> *mut ModuleBufs {
     MODULE_BUFS.with(|slot| {
-        let mut p = slot.0.get();
-        if p.is_null() {
-            p = bun_core::heap::into_raw(Box::new(ModuleBufs {
+        slot.get_or_init(|| {
+            Box::new(UnsafeCell::new(ModuleBufs {
                 resolved_path_buf_percent: PathBuffer::ZEROED,
                 resolve_target_buf: PathBuffer::ZEROED,
-                resolve_target_buf2: PathBuffer::ZEROED,
-            }));
-            slot.0.set(p);
-        }
-        p
+            }))
+        })
+        .get()
     })
+}
+
+/// The field of `package.json` whose map is being resolved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubpathField {
+    /// `"exports"`
+    Exports,
+    /// `"imports"`
+    Imports,
 }
 
 impl<'a> ESModule<'a> {
@@ -1542,6 +1518,13 @@ impl<'a> ESModule<'a> {
     }
 
     pub(crate) fn resolve_imports(&mut self, specifier: &[u8], imports: &Entry) -> Resolution {
+        if specifier == b"#" {
+            return Resolution {
+                status: Status::InvalidModuleSpecifier,
+                ..Default::default()
+            };
+        }
+
         if !matches!(imports.data, EntryData::Map(_)) {
             return Resolution {
                 status: Status::InvalidPackageConfiguration,
@@ -1549,7 +1532,7 @@ impl<'a> ESModule<'a> {
             };
         }
 
-        let result = self.resolve_imports_exports(specifier, imports, true, b"/");
+        let result = self.resolve_imports_exports(specifier, imports, SubpathField::Imports, b"/");
 
         match result.status {
             Status::Undefined | Status::Null => Resolution {
@@ -1651,14 +1634,20 @@ impl<'a> ESModule<'a> {
 
             if let Some(main_export) = main_export {
                 if !matches!(main_export.data, EntryData::Null) {
-                    let result = self.resolve_target::<false>(package_url, main_export, b"", false);
+                    let result = self.resolve_target::<false>(
+                        package_url,
+                        main_export,
+                        b"",
+                        SubpathField::Exports,
+                    );
                     if result.status != Status::Null && result.status != Status::Undefined {
                         return result;
                     }
                 }
             }
         } else if matches!(exports.data, EntryData::Map(_)) && exports.keys_start_with_dot() {
-            let result = self.resolve_imports_exports(subpath, exports, false, package_url);
+            let result =
+                self.resolve_imports_exports(subpath, exports, SubpathField::Exports, package_url);
             if result.status != Status::Null && result.status != Status::Undefined {
                 return result;
             }
@@ -1688,7 +1677,7 @@ impl<'a> ESModule<'a> {
         &mut self,
         match_key: &[u8],
         match_obj: &Entry,
-        is_imports: bool,
+        field: SubpathField,
         package_url: &[u8],
     ) -> Resolution {
         if let Some(logs) = self.debug_logs.as_deref_mut() {
@@ -1705,7 +1694,7 @@ impl<'a> ESModule<'a> {
                     log.add_note_fmt(format_args!("Found \"{}\"", bstr::BStr::new(match_key)));
                 }
 
-                return self.resolve_target::<false>(package_url, target, b"", is_imports);
+                return self.resolve_target::<false>(package_url, target, b"", field);
             }
         }
 
@@ -1745,7 +1734,7 @@ impl<'a> ESModule<'a> {
                                 package_url,
                                 target,
                                 subpath,
-                                is_imports,
+                                field,
                             );
                         }
                     }
@@ -1763,7 +1752,7 @@ impl<'a> ESModule<'a> {
                             ));
                         }
                         let mut result =
-                            self.resolve_target::<false>(package_url, target, subpath, is_imports);
+                            self.resolve_target::<false>(package_url, target, subpath, field);
                         if result.status == Status::Exact
                             || result.status == Status::ExactEndsWithStar
                         {
@@ -1801,8 +1790,17 @@ impl<'a> ESModule<'a> {
         package_url: &[u8],
         target: &Entry,
         subpath: &[u8],
-        internal: bool,
+        field: SubpathField,
     ) -> Resolution {
+        if !self.stack_check.is_safe_to_recurse() {
+            if let Some(logs) = self.debug_logs.as_deref_mut() {
+                logs.add_note(b"The package target is nested too deeply".to_vec());
+            }
+            return Resolution {
+                status: Status::InvalidPackageConfiguration,
+                ..Default::default()
+            };
+        }
         match &target.data {
             EntryData::String(str) => {
                 let mb = module_bufs();
@@ -1811,9 +1809,6 @@ impl<'a> ESModule<'a> {
                 // the duration of this arm. Map/Array arms below DO recurse and must not
                 // hold these — that's why acquisition is here, not at fn entry.
                 let resolve_target_buf: &mut PathBuffer = unsafe { &mut (*mb).resolve_target_buf };
-                // SAFETY: see above — disjoint field of the same threadlocal struct.
-                let resolve_target_buf2: &mut PathBuffer =
-                    unsafe { &mut (*mb).resolve_target_buf2 };
                 let str: &[u8] = str;
                 if let Some(log) = self.debug_logs.as_deref_mut() {
                     log.add_note_fmt(format_args!(
@@ -1821,28 +1816,17 @@ impl<'a> ESModule<'a> {
                         bstr::BStr::new(subpath),
                         bstr::BStr::new(str)
                     ));
-                    log.increase_indent();
                 }
-                // A scopeguard cannot hold the &mut across the recursive
-                // `&mut self` calls below; every return path in this arm invokes
-                // `dedent!()` manually instead (audited: every return in this arm dedents).
-                macro_rules! dedent {
-                    () => {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
-                            log.decrease_indent();
-                        }
-                    };
-                }
+                let mut this = Indented::new(self);
                 macro_rules! invalid_specifier_if_too_long {
                     ($len:expr) => {
                         if $len > MAX_PATH_BYTES {
-                            if let Some(log) = self.debug_logs.as_deref_mut() {
+                            if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
                                     "The path \"{}\" is invalid because it is too long",
                                     bstr::BStr::new(subpath)
                                 ));
                             }
-                            dedent!();
                             return Resolution {
                                 path: Box::<[u8]>::from(subpath),
                                 status: Status::InvalidModuleSpecifier,
@@ -1852,13 +1836,12 @@ impl<'a> ESModule<'a> {
                 }
 
                 if package_url.len() + str.len() + subpath.len() + 8 > MAX_PATH_BYTES {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because the resolved path would be too long",
                             bstr::BStr::new(str)
                         ));
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidPackageTarget,
@@ -1869,13 +1852,12 @@ impl<'a> ESModule<'a> {
                 // does not end with "/", throw an Invalid Module Specifier error.
                 if !PATTERN {
                     if !subpath.is_empty() && !strings::ends_with_char(str, b'/') {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
+                        if let Some(log) = this.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The target \"{}\" is invalid because it doesn't end with a \"/\"",
                                 bstr::BStr::new(str)
                             ));
                         }
-                        dedent!();
 
                         return Resolution {
                             path: Box::<[u8]>::from(str),
@@ -1892,14 +1874,13 @@ impl<'a> ESModule<'a> {
                 // segments into the target and escape the package directory.
                 if !subpath.is_empty() {
                     if let Some(invalid) = find_invalid_subpath_segment(subpath) {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
+                        if let Some(log) = this.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The path \"{}\" is invalid because it contains an invalid segment \"{}\"",
                                 bstr::BStr::new(subpath),
                                 bstr::BStr::new(invalid)
                             ));
                         }
-                        dedent!();
                         return Resolution {
                             path: Box::<[u8]>::from(subpath),
                             status: Status::InvalidModuleSpecifier,
@@ -1909,14 +1890,14 @@ impl<'a> ESModule<'a> {
 
                 // If target does not start with "./", then...
                 if !strings::starts_with(str, b"./") {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because it doesn't start with a \"./\"",
                             bstr::BStr::new(str)
                         ));
                     }
 
-                    if internal
+                    if field == SubpathField::Imports
                         && !strings::has_prefix(str, b"../")
                         && !strings::has_prefix(str, b"/")
                     {
@@ -1924,17 +1905,16 @@ impl<'a> ESModule<'a> {
                             // Return the URL resolution of resolvedTarget with every instance of "*" replaced with subpath.
                             let len = replacement_size(str, b"*", subpath);
                             invalid_specifier_if_too_long!(len);
-                            let _ = replace(str, b"*", subpath, &mut resolve_target_buf2.0);
-                            let result = &resolve_target_buf2.0[0..len];
-                            if let Some(log) = self.debug_logs.as_deref_mut() {
+                            let _ = replace(str, b"*", subpath, &mut resolve_target_buf.0);
+                            let result = &resolve_target_buf.0[0..len];
+                            if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
-                                    "Subsituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
+                                    "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                                     bstr::BStr::new(subpath),
                                     bstr::BStr::new(str),
                                     bstr::BStr::new(result)
                                 ));
                             }
-                            dedent!();
                             return Resolution {
                                 path: Box::<[u8]>::from(result),
                                 status: Status::PackageResolve,
@@ -1944,16 +1924,14 @@ impl<'a> ESModule<'a> {
                             // `imports` target is itself a package specifier
                             // (e.g. `@myproject/resolver`) that we hand back to
                             // package-resolve. Per the Node.js packages spec these
-                            // are URL-like specifiers and must keep forward slashes;
-                            // `Auto` normalizes them to `\` on Windows and the
-                            // scoped-name match fails, falling through to `main`.
-                            let parts2 = [str, subpath];
-                            let result = resolve_path::resolve_path::join_string_buf::<
-                                resolve_path::platform::Posix,
-                            >(
-                                &mut resolve_target_buf2.0, &parts2
+                            // are URL-like specifiers and must keep forward slashes.
+                            let mut joined = bun_paths::path_buffer_pool::get();
+                            let result = bun_node_path::join_posix_t(
+                                &[str, subpath],
+                                &mut resolve_target_buf.0,
+                                &mut joined.0,
                             );
-                            if let Some(log) = self.debug_logs.as_deref_mut() {
+                            if let Some(log) = this.debug_logs.as_deref_mut() {
                                 log.add_note_fmt(format_args!(
                                     "Resolved \".{}\" to \".{}\"",
                                     bstr::BStr::new(str),
@@ -1961,14 +1939,12 @@ impl<'a> ESModule<'a> {
                                 ));
                             }
                             let path = Box::<[u8]>::from(result);
-                            dedent!();
                             return Resolution {
                                 path,
                                 status: Status::PackageResolve,
                             };
                         }
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidPackageTarget,
@@ -1978,14 +1954,13 @@ impl<'a> ESModule<'a> {
                 // If target split on "/" or "\" contains any ".", ".." or "node_modules"
                 // segments after the first segment, throw an Invalid Package Target error.
                 if let Some(invalid) = find_invalid_segment(str) {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because it contains an invalid segment \"{}\"",
                             bstr::BStr::new(str),
                             bstr::BStr::new(invalid)
                         ));
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidPackageTarget,
@@ -1993,22 +1968,20 @@ impl<'a> ESModule<'a> {
                 }
 
                 // Let resolvedTarget be the URL resolution of the concatenation of packageURL and target.
-                let parts = [package_url, str];
-                let resolved_target = resolve_path::resolve_path::join_string_buf::<
-                    resolve_path::platform::Auto,
-                >(&mut resolve_target_buf.0, &parts);
+                let str: &[u8] = &from_portable(str);
+                let subpath: &[u8] = &with_slashes(subpath);
+                let resolved_target: &[u8] = &Path::join(&[package_url, str]);
 
                 // If target split on "/" or "\" contains any ".", ".." or "node_modules"
                 // segments after the first segment, throw an Invalid Package Target error.
                 if let Some(invalid) = find_invalid_segment(resolved_target) {
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The target \"{}\" is invalid because it contains an invalid segment \"{}\"",
                             bstr::BStr::new(str),
                             bstr::BStr::new(invalid)
                         ));
                     }
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(str),
                         status: Status::InvalidModuleSpecifier,
@@ -2019,9 +1992,9 @@ impl<'a> ESModule<'a> {
                     // Return the URL resolution of resolvedTarget with every instance of "*" replaced with subpath.
                     let len = replacement_size(resolved_target, b"*", subpath);
                     invalid_specifier_if_too_long!(len);
-                    let _ = replace(resolved_target, b"*", subpath, &mut resolve_target_buf2.0);
-                    let result = &resolve_target_buf2.0[0..len];
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    let _ = replace(resolved_target, b"*", subpath, &mut resolve_target_buf.0);
+                    let result = &resolve_target_buf.0[0..len];
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                             bstr::BStr::new(subpath),
@@ -2031,14 +2004,13 @@ impl<'a> ESModule<'a> {
                     }
 
                     if let Some(invalid) = find_invalid_segment(result) {
-                        if let Some(log) = self.debug_logs.as_deref_mut() {
+                        if let Some(log) = this.debug_logs.as_deref_mut() {
                             log.add_note_fmt(format_args!(
                                 "The path \"{}\" is invalid because it contains an invalid segment \"{}\"",
                                 bstr::BStr::new(result),
                                 bstr::BStr::new(invalid)
                             ));
                         }
-                        dedent!();
                         return Resolution {
                             path: Box::<[u8]>::from(result),
                             status: Status::InvalidModuleSpecifier,
@@ -2046,17 +2018,13 @@ impl<'a> ESModule<'a> {
                     }
 
                     // Wildcard expansion: tag for `probe_target_extensions` (oven-sh/bun#29679, #10001).
-                    dedent!();
                     return Resolution {
                         path: Box::<[u8]>::from(result),
                         status: Status::ExactEndsWithStar,
                     };
                 } else {
-                    let parts2 = [package_url, str, subpath];
-                    let result = resolve_path::resolve_path::join_string_buf::<
-                        resolve_path::platform::Auto,
-                    >(&mut resolve_target_buf2.0, &parts2);
-                    if let Some(log) = self.debug_logs.as_deref_mut() {
+                    let result: &[u8] = &Path::join(&[resolved_target, subpath]);
+                    if let Some(log) = this.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "Substituted \"{}\" for \"*\" in \".{}\" to get \".{}\" ",
                             bstr::BStr::new(subpath),
@@ -2065,7 +2033,6 @@ impl<'a> ESModule<'a> {
                         ));
                     }
                     let path = Box::<[u8]>::from(result);
-                    dedent!();
                     return Resolution {
                         path,
                         status: Status::Exact,
@@ -2087,7 +2054,7 @@ impl<'a> ESModule<'a> {
                             package_url,
                             &entry.value,
                             subpath,
-                            internal,
+                            field,
                         );
                         if result.status.is_undefined() {
                             continue;
@@ -2132,16 +2099,13 @@ impl<'a> ESModule<'a> {
 
                 for target_value in array.iter() {
                     // Let resolved be the result, continuing the loop on any Invalid Package Target error.
-                    let result = self.resolve_target::<PATTERN>(
-                        package_url,
-                        target_value,
-                        subpath,
-                        internal,
-                    );
+                    let result =
+                        self.resolve_target::<PATTERN>(package_url, target_value, subpath, field);
                     if result.status == Status::InvalidPackageTarget
                         || result.status == Status::Null
                     {
                         last_exception = result.status;
+                        continue;
                     }
 
                     if result.status.is_undefined() {
@@ -2268,4 +2232,54 @@ fn is_invalid_segment(segment: &[u8]) -> bool {
     }
     let d = &decoded[..len];
     d == b"." || d == b".." || d == b"node_modules"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_same_as_tells_apart_what_the_text_does_not_decide() {
+        fn cut_off() -> Option<ExportsMap> {
+            let mut visitor = Visitor {
+                source: &bun_ast::Source::init_path_string(b"package.json", br#"{"a":null}"#),
+                log: &bun_ast::Log::init(),
+                stack_check: StackCheck::init().with_at_most(0),
+                is_cut_off: false,
+            };
+            let location = json_parser::ValueLocation::Property(bun_ast::Loc { start: 1 });
+            Some(ExportsMap {
+                root: visitor.visit_value(&js_ast::E::JsonValue::Null, location),
+                is_cut_off: visitor.is_cut_off,
+            })
+        }
+        let changes: [fn(&mut PackageJSON); 11] = [
+            |it| it.source = bun_ast::Source::init_path_string(b"/package.json", b""),
+            |it| it.source_contents = Box::from(*b"{}"),
+            |it| it.main_fields.put(b"main", Box::default()),
+            |it| it.browser_map.put(b"a", Box::default()),
+            |it| it.scripts = Some(Box::default()),
+            |it| it.config = Some(Box::default()),
+            |it| it.package_manager_package_id = PackageID::ROOT.into(),
+            |it| {
+                let (name, dependency) = (SemverString::default(), Dependency::default());
+                (it.dependencies.map).put_assume_capacity_context(
+                    name,
+                    dependency,
+                    |_| 0,
+                    |_, _, _| true,
+                )
+            },
+            |it| it.installed_dependency_rows[0] = 0..1,
+            |it| it.exports = cut_off(),
+            |it| it.imports = cut_off(),
+        ];
+        for change in changes {
+            let (mut a, mut b) = (PackageJSON::default(), PackageJSON::default());
+            change(&mut a);
+            assert!(!a.is_same_as(&b) && !b.is_same_as(&a));
+            change(&mut b);
+            assert!(a.is_same_as(&b));
+        }
+    }
 }

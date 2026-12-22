@@ -3,7 +3,7 @@ import type { FileSink } from "bun";
 const { Readable, Writable, finished } = require("node:stream");
 const fs = require("node:fs");
 const { read, write, fsync, writev } = fs;
-const { FileHandle, kRef, kUnref, kFd } = (fs.promises as any).$data as {
+const { FileHandle, kRef, kUnref, kFd } = (require("node:fs/promises") as any).$data as {
   FileHandle: { new (): FileHandle };
   readonly kRef: unique symbol;
   readonly kUnref: unique symbol;
@@ -18,7 +18,17 @@ type FSStream = Omit<import("node:fs").ReadStream & import("node:fs").WriteStrea
   path: string | null | undefined;
   _write: import("node:fs").WriteStream["_write"] | null;
   _writev: import("node:fs").WriteStream["_writev"] | null;
-  _writableState?: { ending: boolean; destroyed: boolean };
+  _writableState?: {
+    ending: boolean;
+    destroyed: boolean;
+    errored: Error | null;
+    length: number;
+    needDrain: boolean;
+    autoDestroy: boolean;
+    decodeStrings: boolean;
+    onwrite: (err?: Error | null) => void;
+  };
+  _isStdio?: boolean;
   flags: string;
   mode: number;
   start: number;
@@ -37,6 +47,9 @@ type FSStream = Omit<import("node:fs").ReadStream & import("node:fs").WriteStrea
 type FD = number;
 
 const { validateInteger, validateInt32, validateFunction } = require("internal/validators");
+
+const isWindows = process.platform === "win32";
+const windowsHandleToFd = $bindgen("node_fs_binding.bind.ts", "windowsHandleToFd");
 
 const kIsPerformingIO = Symbol("kIsPerformingIO");
 const kIoDone = Symbol("kIoDone");
@@ -91,8 +104,11 @@ function streamFileHandleClose(this: FileHandle, fd: FD, cb: (err?: any) => void
 }
 
 function getValidatedPath(p: any) {
-  if (p instanceof URL) return Bun.fileURLToPath(p as URL);
-  if (typeof p !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
+  if (typeof p !== "string") {
+    const path = require("internal/url").toPathIfFileURL(p);
+    if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
+    return path;
+  }
   return require("node:path").resolve(p);
 }
 
@@ -130,6 +146,24 @@ function getStreamOptions(options, defaultOptions = {}) {
   return options;
 }
 
+// https://github.com/nodejs/node/blob/98dbf6070e8439e530f1678b11962a0f3719e1f6/lib/internal/fs/streams.js#L169
+function validateWindowsHandle(windowsHandle: unknown, fd, customFs): asserts windowsHandle is bigint {
+  if (fd != null) {
+    throw $ERR_INCOMPATIBLE_OPTION_PAIR('Option "windowsHandle" cannot be used in combination with option "fd"');
+  }
+  if (!isWindows) {
+    throw $ERR_FEATURE_UNAVAILABLE_ON_PLATFORM(
+      "The feature windowsHandle is unavailable on the current platform, which is being used to run Node.js",
+    );
+  }
+  if (customFs) {
+    throw $ERR_METHOD_NOT_IMPLEMENTED("windowsHandle with fs");
+  }
+  if (typeof windowsHandle !== "bigint") {
+    throw $ERR_INVALID_ARG_TYPE("options.windowsHandle", "bigint", windowsHandle);
+  }
+}
+
 function ReadStream(this: FSStream, path, options): void {
   if (!(this instanceof ReadStream)) {
     return new ReadStream(path, options);
@@ -140,9 +174,12 @@ function ReadStream(this: FSStream, path, options): void {
   // Only buffers are supported.
   options.decodeStrings = true;
 
-  let { fd, autoClose, fs: customFs, start, end = Infinity } = options;
+  let { fd, autoClose, fs: customFs, start, end = Infinity, windowsHandle } = options;
 
-  if (fd == null) {
+  if (windowsHandle != null) {
+    validateWindowsHandle(windowsHandle, fd, customFs);
+    this[kFs] = fs;
+  } else if (fd == null) {
     this[kFs] = customFs || fs;
     this.fd = null;
     this.path = getValidatedPath(path);
@@ -204,6 +241,12 @@ function ReadStream(this: FSStream, path, options): void {
       throw $ERR_OUT_OF_RANGE("start", `<= "end" (here: ${end})`, start);
     }
   }
+
+  // Node wraps the HANDLE before validating start and end, and leaks the CRT fd
+  // when that validation throws. Wrapping after it leaves the caller owning the
+  // HANDLE on those errors. The base constructor below still validates options
+  // such as highWaterMark and signal, and a throw there leaks the fd, as in Node.
+  if (windowsHandle != null) this.fd = windowsHandleToFd(windowsHandle);
 
   Readable.$call(this, options);
   return this as unknown as void;
@@ -353,7 +396,7 @@ function close(stream, err, cb) {
     return;
   }
 
-  if (!stream.fd) {
+  if (stream.fd == null) {
     cb(err);
   } else if (stream.flush) {
     stream[kFs].fsync(stream.fd, flushErr => {
@@ -383,8 +426,11 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
   // Only buffers are supported.
   options.decodeStrings = true;
 
-  let { fd, autoClose, fs: customFs, start, flush } = options;
-  if (fd == null) {
+  let { fd, autoClose, fs: customFs, start, flush, windowsHandle } = options;
+  if (windowsHandle != null) {
+    validateWindowsHandle(windowsHandle, fd, customFs);
+    this[kFs] = fs;
+  } else if (fd == null) {
     this[kFs] = customFs || fs;
     this.fd = null;
     // Internal $fastPath callers (writableFromFileSink) discard .path; do not
@@ -476,6 +522,7 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
     this._write = underscoreWriteFast;
     this._writev = undefined;
     this.write = writeFast as any;
+    this._final = finalFast;
     if (fd != null) {
       // Already-open fd (stdio): skip the async _construct round-trip so the
       // stream is born constructed, like node's stdio streams (net.Socket /
@@ -483,6 +530,12 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
       this._construct = undefined;
     }
   }
+
+  // Node wraps the HANDLE before validating start and end, and leaks the CRT fd
+  // when that validation throws. Wrapping after it leaves the caller owning the
+  // HANDLE on those errors. The base constructor below still validates options
+  // such as highWaterMark and signal, and a throw there leaks the fd, as in Node.
+  if (windowsHandle != null) this.fd = windowsHandleToFd(windowsHandle);
 
   Writable.$call(this, options);
 
@@ -558,23 +611,46 @@ function writevAll(chunks, size, pos, cb, retries = 0) {
   });
 }
 
+// Like Writable's afterWrite: no 'drain' once the stream is ending or destroyed.
+function emitDrain(stream: FSStream) {
+  const state = stream._writableState;
+  if (state === undefined || !(state.ending || state.destroyed)) {
+    // Writable can have taken over meanwhile. It emits 'drain' once it holds nothing.
+    if (stream[kWriteMonkeyPatchDefense] && state!.length > 0) state!.needDrain = true;
+    else stream.emit("drain");
+  }
+}
+
+function toBuffer(chunk, encoding) {
+  return typeof chunk === "string" ? Buffer.from(chunk, !encoding || encoding === "buffer" ? "utf8" : encoding) : chunk;
+}
+
+// Only cb tells how the write went: Writable emits 'drain' and 'error' from it, and holds the next chunk until it runs.
+function writeToSink(stream: FSStream, fileSink: FileSink, data, cb) {
+  if (typeof cb !== "function") cb = err => err && stream.destroy(err);
+  if (stream.destroyed) return cb($ERR_STREAM_DESTROYED("write"));
+
+  let maybePromise;
+  try {
+    maybePromise = fileSink.write(data);
+  } catch (err) {
+    return cb(err);
+  }
+
+  if (!$isPromise(maybePromise)) return cb(null);
+  if ($peekPromiseStatus(maybePromise) === 2 /* rejected */) {
+    // write() returns false only if it hears of the failure before it returns.
+    $pokePromiseAsHandled(maybePromise);
+    return cb($peekPromiseSettledValue(maybePromise));
+  }
+  maybePromise.then(() => cb(null), cb);
+}
+
 function _write(data, encoding, cb) {
   const fileSink = this[kWriteStreamFastPath];
 
   if (fileSink && fileSink !== true) {
-    const maybePromise = fileSink.write(data);
-    if ($isPromise(maybePromise)) {
-      maybePromise
-        .then(() => {
-          this.emit("drain"); // Emit drain event
-          cb(null);
-        })
-        .catch(cb);
-      return false; // Indicate backpressure
-    } else {
-      cb(null);
-      return true; // No backpressure
-    }
+    writeToSink(this, fileSink, toBuffer(data, encoding), cb);
   } else {
     this[kIsPerformingIO] = true;
     writeAll.$call(this, data, data.length, this.pos, er => {
@@ -600,6 +676,10 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
     this._write = _write;
     return this._write(data, encoding, cb);
   }
+  // Another stream's _write() can forward to this one, and its chunks wait for cb too.
+  if (fileSink !== true && (this[kWriteMonkeyPatchDefense] || (cb && cb !== this._writableState?.onwrite))) {
+    return _write.$call(this, data, encoding, cb);
+  }
   try {
     if (fileSink === true) {
       fileSink = this[kWriteStreamFastPath] = Bun.file(this.path!).writer();
@@ -612,7 +692,7 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
       maybePromise.then(
         () => {
           if (cb) cb(null);
-          this.emit("drain");
+          emitDrain(this);
         },
         err => {
           if (cb) cb(err);
@@ -631,6 +711,25 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
   }
 }
 
+function finalFast(this: FSStream, cb: (err?: any) => void) {
+  const fileSink = this[kWriteStreamFastPath];
+  if (!fileSink || fileSink === true) {
+    cb(null);
+    return;
+  }
+  try {
+    const maybePromise = fileSink.flush();
+    if ($isPromise(maybePromise)) {
+      maybePromise.then(() => cb(null), cb);
+      return;
+    }
+  } catch (err) {
+    cb(err);
+    return;
+  }
+  cb(null);
+}
+
 // This function implementation is not correct.
 const writablePrototypeWrite = Writable.prototype.write;
 const kWriteMonkeyPatchDefense = Symbol("!");
@@ -644,6 +743,11 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
     return writablePrototypeWrite.$call(this, data, encoding, cb);
   }
 
+  const fileSink = this[kWriteStreamFastPath];
+  if (fileSink && fileSink !== true && this._write !== underscoreWriteFast && handWritesToWritable(this, state)) {
+    return writablePrototypeWrite.$call(this, data, encoding, cb);
+  }
+
   if (typeof encoding === "function") {
     cb = encoding;
     encoding = undefined;
@@ -652,7 +756,6 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
     cb = streamNoop;
   }
 
-  const fileSink = this[kWriteStreamFastPath];
   if (fileSink && fileSink !== true) {
     const maybePromise = fileSink.write(data);
     if ($isPromise(maybePromise)) {
@@ -660,7 +763,7 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
       // mistaken for a write failure.
       maybePromise.then(
         () => {
-          this.emit("drain"); // Emit drain event
+          emitDrain(this);
           cb(null);
         },
         err => {
@@ -686,32 +789,33 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
   }
 }
 
+// One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
+function handWritesToWritable(stream: FSStream, state: FSStream["_writableState"]) {
+  // TODO: process.stdout, process.stderr and the stdin of a child process, which has no fd.
+  if (state === undefined || stream._isStdio || stream.fd === null) return false;
+  stream[kWriteMonkeyPatchDefense] = true;
+  state.decodeStrings = false;
+  // An errored Writable that is not destroyed holds every later chunk forever.
+  state.autoDestroy = true;
+  const errored = state.errored;
+  if (errored) stream.destroy(errored);
+  return true;
+}
+
 writeStreamPrototype._writev = function (data, cb) {
   const len = data.length;
   const chunks = new Array(len);
   let size = 0;
 
   for (let i = 0; i < len; i++) {
-    const chunk = data[i].chunk;
+    const chunk = toBuffer(data[i].chunk, data[i].encoding);
     chunks[i] = chunk;
     size += chunk.length;
   }
 
   const fileSink = this[kWriteStreamFastPath];
   if (fileSink && fileSink !== true) {
-    const maybePromise = fileSink.write(Buffer.concat(chunks));
-    if ($isPromise(maybePromise)) {
-      maybePromise
-        .then(() => {
-          this.emit("drain");
-          cb(null);
-        })
-        .catch(cb);
-      return false;
-    } else {
-      cb(null);
-      return true;
-    }
+    writeToSink(this, fileSink, Buffer.concat(chunks), cb);
   } else {
     this[kIsPerformingIO] = true;
     writevAll.$call(this, chunks, size, this.pos, er => {

@@ -13,10 +13,6 @@ use crate::{
 };
 
 /// A value for the [transform](https://www.w3.org/TR/2019/CR-css-transforms-1-20190214/#propdef-transform) property.
-// Was `BumpVec<'bump, Transform>` in an earlier port iteration; uses `Vec` so
-// the `Property` enum (properties_generated.rs) stays lifetime-free.
-// Re-threading `'bump` through `Property<'a>` crate-wide is deferred work
-// (see /tmp/todo-fix/complex/mk04-repair.md; also TransformHandler below).
 #[derive(Clone, PartialEq, Default)]
 pub struct TransformList {
     pub(crate) v: Vec<Transform>,
@@ -34,7 +30,7 @@ impl TransformList {
 }
 
 impl TransformList {
-    pub(crate) fn parse(input: &mut Parser<'_>) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
@@ -143,8 +139,8 @@ pub enum Transform {
 }
 
 impl Transform {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Transform> {
-        let function = input.expect_function_cloned()?;
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Transform> {
+        let function = input.expect_function()?;
 
         input.parse_nested_block(|i| -> Result<Transform> {
             let location = i.current_source_location();
@@ -349,21 +345,12 @@ impl Transform {
                 z.to_css(dest)?;
                 dest.write_char(b')')?;
             }
+            // A 3D function stays one, also where it has no depth: browsers render it on a layer of its own.
+            // https://github.com/evanw/esbuild/issues/2057
             Transform::Translate3d { x, y, z } => {
-                if dest.minify && !x.is_zero() && y.is_zero() && z.is_zero() {
-                    dest.write_str("translate(")?;
-                    x.to_css(dest)?;
-                } else if dest.minify && x.is_zero() && !y.is_zero() && z.is_zero() {
-                    dest.write_str("translateY(")?;
-                    y.to_css(dest)?;
-                } else if dest.minify && x.is_zero() && y.is_zero() && !z.is_zero() {
+                if dest.minify && x.is_zero() && y.is_zero() {
                     dest.write_str("translateZ(")?;
                     z.to_css(dest)?;
-                } else if dest.minify && z.is_zero() {
-                    dest.write_str("translate(")?;
-                    x.to_css(dest)?;
-                    dest.delim(b',', false)?;
-                    y.to_css(dest)?;
                 } else {
                     dest.write_str("translate3d(")?;
                     x.to_css(dest)?;
@@ -416,23 +403,9 @@ impl Transform {
                 let x: f32 = sx.into_f32();
                 let y: f32 = sy.into_f32();
                 let z: f32 = sz.into_f32();
-                if dest.minify && z == 1.0 && x == y {
-                    dest.write_str("scale(")?;
-                    CSSNumberFns::to_css(x, dest)?;
-                } else if dest.minify && x != 1.0 && y == 1.0 && z == 1.0 {
-                    dest.write_str("scaleX(")?;
-                    CSSNumberFns::to_css(x, dest)?;
-                } else if dest.minify && x == 1.0 && y != 1.0 && z == 1.0 {
-                    dest.write_str("scaleY(")?;
-                    CSSNumberFns::to_css(y, dest)?;
-                } else if dest.minify && x == 1.0 && y == 1.0 && z != 1.0 {
+                if dest.minify && x == 1.0 && y == 1.0 {
                     dest.write_str("scaleZ(")?;
                     CSSNumberFns::to_css(z, dest)?;
-                } else if dest.minify && z == 1.0 {
-                    dest.write_str("scale(")?;
-                    CSSNumberFns::to_css(x, dest)?;
-                    dest.delim(b',', false)?;
-                    CSSNumberFns::to_css(y, dest)?;
                 } else {
                     dest.write_str("scale3d(")?;
                     CSSNumberFns::to_css(x, dest)?;
@@ -469,9 +442,6 @@ impl Transform {
                     angle.to_css_with_unitless_zero(dest)?;
                 } else if dest.minify && *x == 0.0 && *y == 1.0 && *z == 0.0 {
                     dest.write_str("rotateY(")?;
-                    angle.to_css_with_unitless_zero(dest)?;
-                } else if dest.minify && *x == 0.0 && *y == 0.0 && *z == 1.0 {
-                    dest.write_str("rotate(")?;
                     angle.to_css_with_unitless_zero(dest)?;
                 } else {
                     dest.write_str("rotate3d(")?;
@@ -679,7 +649,7 @@ pub enum Translate {
 }
 
 impl Translate {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
@@ -724,21 +694,6 @@ impl Translate {
 // Split out of the parse/to_css `impl Translate` above — these don't depend
 // on Parser/Printer surface and are needed by `TransformHandler`.
 impl Translate {
-    fn to_transform(&self, _bump: &Bump) -> Transform {
-        match self {
-            Translate::None => Transform::Translate3d {
-                x: LengthPercentage::zero(),
-                y: LengthPercentage::zero(),
-                z: Length::zero(),
-            },
-            Translate::Xyz { x, y, z } => Transform::Translate3d {
-                x: x.clone(),
-                y: y.clone(),
-                z: *z,
-            },
-        }
-    }
-
     pub(crate) fn deep_clone(&self, _bump: &Bump) -> Self {
         // `LengthPercentage` is `Clone`-via-derive; a plain clone suffices.
         self.clone()
@@ -747,29 +702,30 @@ impl Translate {
 
 /// A value for the [rotate](https://drafts.csswg.org/css-transforms-2/#propdef-rotate) property.
 #[derive(Copy, Clone, PartialEq)]
-pub struct Rotate {
-    /// Rotation around the x axis.
-    pub(crate) x: f32,
-    /// Rotation around the y axis.
-    pub(crate) y: f32,
-    /// Rotation around the z axis.
-    pub(crate) z: f32,
-    /// The angle of rotation.
-    pub(crate) angle: Angle,
+pub enum Rotate {
+    /// The "none" keyword. Unlike `0deg`, it creates no stacking context or containing block.
+    None,
+
+    /// A rotation around an axis.
+    Xyz {
+        /// The x component of the axis.
+        x: f32,
+        /// The y component of the axis.
+        y: f32,
+        /// The z component of the axis.
+        z: f32,
+        /// The angle of rotation.
+        angle: Angle,
+    },
 }
 
 impl Rotate {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
         {
-            return Ok(Rotate {
-                x: 0.0,
-                y: 0.0,
-                z: 1.0,
-                angle: Angle::Deg(0.0),
-            });
+            return Ok(Rotate::None);
         }
 
         let angle = input.try_parse(Angle::parse);
@@ -782,7 +738,7 @@ impl Rotate {
 
         let xyz = match input.try_parse(|i| -> Result<Xyz> {
             let location = i.current_source_location();
-            let ident = i.expect_ident_cloned()?;
+            let ident = i.expect_ident()?;
             crate::match_ignore_ascii_case! { ident, {
                 b"x" => Ok(Xyz { x: 1.0, y: 0.0, z: 0.0 }),
                 b"y" => Ok(Xyz { x: 0.0, y: 1.0, z: 0.0 }),
@@ -810,7 +766,7 @@ impl Rotate {
             Err(_) => Angle::parse(input)?,
         };
 
-        Ok(Rotate {
+        Ok(Rotate::Xyz {
             x: xyz.x,
             y: xyz.y,
             z: xyz.z,
@@ -819,41 +775,30 @@ impl Rotate {
     }
 
     pub(crate) fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        if self.x == 0.0 && self.y == 0.0 && self.z == 1.0 && self.angle.is_zero() {
-            dest.write_str("none")?;
-            return Ok(());
-        }
+        let Rotate::Xyz { x, y, z, angle } = *self else {
+            return dest.write_str("none");
+        };
 
-        if self.x == 1.0 && self.y == 0.0 && self.z == 0.0 {
+        if x == 1.0 && y == 0.0 && z == 0.0 {
             dest.write_str("x ")?;
-        } else if self.x == 0.0 && self.y == 1.0 && self.z == 0.0 {
+        } else if x == 0.0 && y == 1.0 && z == 0.0 {
             dest.write_str("y ")?;
-        } else if !(self.x == 0.0 && self.y == 0.0 && self.z == 1.0) {
-            CSSNumberFns::to_css(self.x, dest)?;
+        } else if !(x == 0.0 && y == 0.0 && z == 1.0) {
+            CSSNumberFns::to_css(x, dest)?;
             dest.write_char(b' ')?;
-            CSSNumberFns::to_css(self.y, dest)?;
+            CSSNumberFns::to_css(y, dest)?;
             dest.write_char(b' ')?;
-            CSSNumberFns::to_css(self.z, dest)?;
+            CSSNumberFns::to_css(z, dest)?;
             dest.write_char(b' ')?;
         }
 
-        self.angle.to_css(dest)
+        angle.to_css(dest)
     }
 }
 
 // Split out of the parse/to_css `impl Rotate` above — needed by
 // `TransformHandler`.
 impl Rotate {
-    /// Converts the rotation to a transform function.
-    fn to_transform(&self, _bump: &Bump) -> Transform {
-        Transform::Rotate3d {
-            x: self.x,
-            y: self.y,
-            z: self.z,
-            angle: self.angle,
-        }
-    }
-
     pub(crate) fn deep_clone(&self, _bump: &Bump) -> Self {
         *self
     }
@@ -877,7 +822,7 @@ pub enum Scale {
 }
 
 impl Scale {
-    pub(crate) fn parse(input: &mut Parser) -> Result<Self> {
+    pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         if input
             .try_parse(|i| i.expect_ident_matching(b"none"))
             .is_ok()
@@ -928,21 +873,6 @@ impl Scale {
 // Split out of the parse/to_css `impl Scale` above — needed by
 // `TransformHandler`.
 impl Scale {
-    fn to_transform(&self, _bump: &Bump) -> Transform {
-        match self {
-            Scale::None => Transform::Scale3d {
-                x: NumberOrPercentage::Number(1.0),
-                y: NumberOrPercentage::Number(1.0),
-                z: NumberOrPercentage::Number(1.0),
-            },
-            Scale::Xyz { x, y, z } => Transform::Scale3d {
-                x: x.clone(),
-                y: y.clone(),
-                z: z.clone(),
-            },
-        }
-    }
-
     pub(crate) fn deep_clone(&self, _bump: &Bump) -> Self {
         self.clone()
     }
@@ -957,38 +887,30 @@ crate::css_eql_partialeq!(
     Scale
 );
 
-// Was `TransformHandler<'bump>` holding `TransformList<'bump>` in an earlier
-// port iteration; the `Property` enum is lifetime-free (see TransformList
-// above), so the handler is too. Re-threading `'bump` crate-wide is deferred
-// work (see /tmp/todo-fix/complex/mk04-repair.md).
 #[derive(Default)]
 pub struct TransformHandler {
     pub(crate) transform: Option<(TransformList, VendorPrefix)>,
     pub(crate) translate: Option<Translate>,
     pub(crate) rotate: Option<Rotate>,
     pub(crate) scale: Option<Scale>,
-    pub(crate) has_any: bool,
 }
 
 // `context.arena` does not exist on PropertyHandlerContext; the arena is
 // recovered via `dest.bump()` (DeclarationList = bumpalo::Vec).
 impl TransformHandler {
-    pub(crate) fn handle_property(
+    pub(crate) fn handle_property<'bump>(
         &mut self,
-        property: &Property,
-        dest: &mut DeclarationList,
+        property: &Property<'bump>,
+        dest: &mut DeclarationList<'bump>,
         context: &mut PropertyHandlerContext,
     ) -> bool {
         let bump = dest.bump();
         // Rust cannot index struct fields by string at runtime; use a macro to paste the ident.
         macro_rules! individual_property {
             ($field:ident, $val:expr) => {{
-                if let Some(transform) = &mut self.transform {
-                    transform.0.v.push($val.to_transform(bump));
-                } else {
-                    self.$field = Some($val.deep_clone(bump));
-                    self.has_any = true;
-                }
+                // Individual transforms cascade independently of `transform`. Keep them
+                // separate so declaration order cannot change their composition or resets.
+                self.$field = Some($val.deep_clone(bump));
             }};
         }
 
@@ -1015,12 +937,7 @@ impl TransformHandler {
                     *transform = (transform_val.deep_clone(bump), transform.1 | vp);
                 } else {
                     self.transform = Some((transform_val.deep_clone(bump), vp));
-                    self.has_any = true;
                 }
-
-                self.translate = None;
-                self.rotate = None;
-                self.scale = None;
             }
             Property::Translate(val) => individual_property!(translate, val),
             Property::Rotate(val) => individual_property!(rotate, val),
@@ -1064,31 +981,20 @@ impl TransformHandler {
     }
 
     fn flush(&mut self, dest: &mut DeclarationList, context: &mut PropertyHandlerContext) {
-        if !self.has_any {
-            return;
-        }
-
-        self.has_any = false;
-
-        let transform = self.transform.take();
-        let translate = self.translate.take();
-        let rotate = self.rotate.take();
-        let scale = self.scale.take();
-
-        if let Some(t) = transform {
+        if let Some(t) = self.transform.take() {
             let prefix = context.targets.prefixes(t.1, prefixes::Feature::Transform);
             dest.push(Property::Transform((t.0, prefix)));
         }
 
-        if let Some(t) = translate {
+        if let Some(t) = self.translate.take() {
             dest.push(Property::Translate(t));
         }
 
-        if let Some(r) = rotate {
+        if let Some(r) = self.rotate.take() {
             dest.push(Property::Rotate(r));
         }
 
-        if let Some(s) = scale {
+        if let Some(s) = self.scale.take() {
             dest.push(Property::Scale(s));
         }
     }

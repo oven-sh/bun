@@ -188,6 +188,10 @@ tsd.expectAssignable<NullSubprocess>(Bun.spawn([], { stdio: [null, null, null] }
 
 tsd.expectAssignable<SyncSubprocess<Bun.SpawnOptions.Readable, Bun.SpawnOptions.Readable>>(Bun.spawnSync([], {}));
 
+// `null` when a signal ended the process.
+tsd.expectType(Bun.spawnSync(["sleep", "10"], { timeout: 1 }).exitCode).is<number | null>();
+tsd.expectType(Bun.spawnSync({ cmd: ["sleep", "10"], timeout: 1 }).exitCode).is<number | null>();
+
 // Lazy option types (async only)
 {
   // valid: lazy usable with async spawn
@@ -225,4 +229,11 @@ tsd.expectAssignable<SyncSubprocess<Bun.SpawnOptions.Readable, Bun.SpawnOptions.
   // @ts-expect-error lazy applies to async spawn
   Bun.spawnSync({ cmd: ["echo", "hello"], stdout: "pipe", stderr: "pipe", lazy: true,
   });
+}
+
+{
+  const usage = Bun.spawn(["echo"]).resourceUsage()!;
+  tsd.expectType(usage.cpuTime.user).is<bigint>();
+  tsd.expectType(usage.cpuTime.system).is<bigint>();
+  tsd.expectType(usage.cpuTime.total).is<bigint>();
 }

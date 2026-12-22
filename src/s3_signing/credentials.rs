@@ -1,11 +1,12 @@
 use core::mem::size_of;
-use std::io::Write as _;
 
 use bstr::BStr;
 
+use bun_core::bytes_at;
 use bun_core::strings;
+use bun_http_types::ETag::{Header, Headers};
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::Method;
-use bun_picohttp::Header as PicoHeader;
 use bun_ptr::{RefCount, RefPtr};
 
 use super::acl::ACL;
@@ -17,24 +18,12 @@ use bun_core::fmt::buf_print;
 
 /// Format into a fresh `Vec<u8>` and return it.
 macro_rules! alloc_print {
-    ($($arg:tt)*) => {{
-        let mut v: Vec<u8> = Vec::new();
-        write!(&mut v, $($arg)*).expect("write to Vec<u8> never fails");
-        v
-    }};
+    ($($arg:tt)*) => {
+        format!($($arg)*).into_bytes()
+    };
 }
 
 use bun_core::fmt::hex_lower as HexLower;
-
-#[inline]
-fn pico_header_empty() -> PicoHeader {
-    PicoHeader::ZERO
-}
-
-#[inline]
-fn pico_header_new(name: &[u8], value: &[u8]) -> PicoHeader {
-    PicoHeader::new(name, value)
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // MultiPartUploadOptions
@@ -69,7 +58,7 @@ impl MultiPartUploadOptions {
     pub const MIN_SINGLE_UPLOAD_SIZE: usize = 5 * Self::ONE_MIB;
     pub const DEFAULT_PART_SIZE: usize = Self::MIN_SINGLE_UPLOAD_SIZE;
     /// dont make sense more than this because we use fetch; anything greater will be 64
-    pub const MAX_QUEUE_SIZE: u8 = 64;
+    pub(crate) const MAX_QUEUE_SIZE: u8 = 64;
 }
 
 impl Default for MultiPartUploadOptions {
@@ -128,7 +117,7 @@ impl AWSSignatureCache {
             inner.cache.clear();
         }
         inner.date = numeric_day;
-        bun_core::handle_oom(inner.cache.put(key, value));
+        inner.cache.put(key, value);
     }
 }
 
@@ -150,15 +139,6 @@ fn aws_cache_set(day: u64, key: &[u8], digest: [u8; DIGESTED_HMAC_256_LEN]) {
     AWS_SIGNATURE_CACHE.set(day, key, digest)
 }
 
-/// BoringSSL `ENGINE*` for `EVP_Digest`. BoringSSL's `EVP_Digest` ignores the
-/// `impl` argument entirely (it's an OpenSSL-compat shim — see
-/// `vendor/boringssl/include/openssl/digest.h`: "BoringSSL does not support
-/// engines"), so passing null is fine.
-#[inline]
-fn boring_engine() -> *mut bun_sha_hmac::sha::ffi::ENGINE {
-    core::ptr::null_mut()
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // S3Credentials
 // ──────────────────────────────────────────────────────────────────────────
@@ -174,9 +154,11 @@ pub struct S3Credentials {
     pub session_token: Box<[u8]>,
     pub(crate) storage_class: Option<StorageClass>,
     /// Important for MinIO support.
-    pub insecure_http: bool,
+    pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
+    /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
+    endpoint_has_no_host: bool,
 }
 
 // `S3Credentials` owns its bytes via
@@ -194,8 +176,9 @@ impl Clone for S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: self.storage_class,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         }
     }
 }
@@ -211,8 +194,9 @@ impl Default for S3Credentials {
             bucket: Box::default(),
             session_token: Box::default(),
             storage_class: None,
-            insecure_http: false,
+            scheme: HttpScheme::Https,
             virtual_hosted_style: false,
+            endpoint_has_no_host: false,
         }
     }
 }
@@ -222,7 +206,6 @@ impl S3Credentials {
     /// higher-tier callers (e.g. `bun_runtime`) can build the refcounted
     /// signing credentials from the lower-tier `bun_dotenv::S3Credentials`
     /// POD mirror without naming the private `ref_count` field.
-    #[allow(clippy::too_many_arguments)]
     pub fn new_value(
         access_key_id: Box<[u8]>,
         secret_access_key: Box<[u8]>,
@@ -230,7 +213,8 @@ impl S3Credentials {
         endpoint: Box<[u8]>,
         bucket: Box<[u8]>,
         session_token: Box<[u8]>,
-        insecure_http: bool,
+        scheme: HttpScheme,
+        endpoint_has_no_host: bool,
     ) -> Self {
         Self {
             ref_count: RefCount::init(),
@@ -241,9 +225,15 @@ impl S3Credentials {
             bucket,
             session_token,
             storage_class: None,
-            insecure_http,
+            scheme,
             virtual_hosted_style: false,
+            endpoint_has_no_host,
         }
+    }
+
+    /// The environment gave an endpoint without a host and no `endpoint` option replaced it, so nothing can be signed.
+    pub fn endpoint_is_refused(&self) -> bool {
+        self.endpoint.is_empty() && self.endpoint_has_no_host
     }
 
     pub fn estimated_size(&self) -> usize {
@@ -265,8 +255,9 @@ impl S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: None,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         })
     }
 
@@ -274,6 +265,15 @@ impl S3Credentials {
         &self,
         sign_options: &SignOptions<'_>,
         sign_query_option: Option<SignQueryOptions>,
+    ) -> Result<SignResult, SignError> {
+        self.sign(sign_options, sign_query_option, ALLOW_EMPTY_PATH)
+    }
+
+    fn sign(
+        &self,
+        sign_options: &SignOptions<'_>,
+        sign_query_option: Option<SignQueryOptions>,
+        allow_empty_path: bool,
     ) -> Result<SignResult, SignError> {
         let method = sign_options.method;
         let request_path = sign_options.path;
@@ -333,8 +333,8 @@ impl S3Credentials {
         };
         let mut full_path = request_path;
         // handle \\ on bucket name
-        if strings::starts_with(full_path, b"/") || strings::starts_with(full_path, b"\\") {
-            full_path = &full_path[1..];
+        if let [b'/' | b'\\', rest @ ..] = full_path {
+            full_path = rest;
         }
 
         let mut path: &[u8] = full_path;
@@ -355,11 +355,12 @@ impl S3Credentials {
             }
         }
 
-        let path = normalize_name(path);
+        // A trailing `/` is part of the key: `dir/` is a folder marker. Other outer separators are not.
+        let path = strings::trim_right(strings::trim_left(path, b"/\\"), b"\\");
         let bucket = normalize_name(bucket);
 
         // if we allow path.len == 0 it will list the bucket for now we disallow
-        if !ALLOW_EMPTY_PATH && path.is_empty() {
+        if !allow_empty_path && path.is_empty() {
             return Err(SignError::InvalidPath);
         }
 
@@ -372,7 +373,7 @@ impl S3Credentials {
         let path = encode_uri_component::<false>(path, &mut path_buffer)
             .map_err(|_| SignError::InvalidPath)?;
         // Default to https. Only use http if they explicit pass "http://" as the endpoint.
-        let protocol: &str = if self.insecure_http { "http" } else { "https" };
+        let protocol = self.scheme.as_str();
 
         // detect service name and host from region or endpoint
         let mut endpoint_owned: Option<Vec<u8>> = None;
@@ -390,6 +391,9 @@ impl S3Credentials {
                 // only the host part is needed here
                 break 'brk_host Box::<[u8]>::from(host);
             } else {
+                if self.endpoint_is_refused() {
+                    return Err(SignError::EndpointHasNoHost);
+                }
                 if !is_valid_host_component(region) {
                     return Err(SignError::InvalidEndpoint);
                 }
@@ -405,20 +409,15 @@ impl S3Credentials {
                         return Err(SignError::InvalidEndpoint);
                     }
                     // default to https://<BUCKET_NAME>.s3.<REGION>.amazonaws.com/
-                    let mut v = Vec::new();
-                    write!(
-                        &mut v,
+                    let v = alloc_print!(
                         "{}.s3.{}.amazonaws.com",
                         BStr::new(bucket),
                         BStr::new(region)
-                    )
-                    .unwrap();
+                    );
                     endpoint_owned = Some(v.clone());
                     break 'brk_host v.into_boxed_slice();
                 }
-                let mut v = Vec::new();
-                write!(&mut v, "s3.{}.amazonaws.com", BStr::new(region))
-                    .expect("infallible: in-memory write");
+                let v = alloc_print!("s3.{}.amazonaws.com", BStr::new(region));
                 endpoint_owned = Some(v.clone());
                 break 'brk_host v.into_boxed_slice();
             }
@@ -474,7 +473,7 @@ impl S3Credentials {
         let aws_content_hash: &[u8] = content_hash.unwrap_or(b"UNSIGNED-PAYLOAD");
         let mut tmp_buffer = [0u8; 4096];
 
-        let authorization: Box<[u8]> = 'brk: {
+        let mut authorization: Box<[u8]> = 'brk: {
             // we hash the hash so we need 2 buffers
             let mut hmac_sig_service = [0u8; bun_sha_hmac::hmac::EVP_MAX_MD_SIZE];
             let mut hmac_sig_service2 = [0u8; bun_sha_hmac::hmac::EVP_MAX_MD_SIZE];
@@ -530,10 +529,7 @@ impl S3Credentials {
                 )
                 .ok_or(SignError::FailedToGenerateSignature)?;
 
-                let digest: [u8; DIGESTED_HMAC_256_LEN] = hmac_sig_service2
-                    [0..DIGESTED_HMAC_256_LEN]
-                    .try_into()
-                    .expect("infallible: size matches");
+                let digest: [u8; DIGESTED_HMAC_256_LEN] = bytes_at(&hmac_sig_service2, 0);
                 aws_cache_set(date_result.numeric_day, &cache_key, digest);
                 break 'brk_sign digest;
             };
@@ -645,10 +641,7 @@ impl S3Credentials {
                     .map_err(|_| SignError::NoSpaceLeft)?;
                 };
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
-                // was `bun_jsc::VirtualMachine::get().rare_data().boring_engine()`;
-                // BoringSSL ignores the ENGINE arg, so pass null (see `boring_engine()` doc).
-                // SAFETY: `boring_engine()` returns null (default engine).
-                unsafe { bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest, boring_engine()) };
+                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
 
                 let sign_value = buf_print(
                     &mut tmp_buffer,
@@ -736,7 +729,7 @@ impl S3Credentials {
             } else {
                 let canonical = CanonicalRequest::format(
                     &mut tmp_buffer,
-                    header_key,
+                    request_payer,
                     method_name.as_bytes(),
                     normalized_path,
                     search_params.map(|p| &p[1..]).unwrap_or(b""),
@@ -753,10 +746,7 @@ impl S3Credentials {
                 )
                 .map_err(|_| SignError::NoSpaceLeft)?;
                 let mut sha_digest = [0u8; bun_sha_hmac::SHA256::DIGEST];
-                // was `bun_jsc::VirtualMachine::get().rare_data().boring_engine()`;
-                // BoringSSL ignores the ENGINE arg, so pass null (see `boring_engine()` doc).
-                // SAFETY: `boring_engine()` returns null (default engine).
-                unsafe { bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest, boring_engine()) };
+                bun_sha_hmac::SHA256::hash(canonical, &mut sha_digest);
 
                 let sign_value = buf_print(
                     &mut tmp_buffer,
@@ -794,26 +784,23 @@ impl S3Credentials {
         // `authorization` (Box<[u8]>) drops on `?`.
 
         if sign_query {
-            // SignResult implements Drop, so struct-update `..default()`
-            // is forbidden; mutate a default in place instead.
-            let mut r = SignResult::default();
-            r.acl = sign_options.acl;
-            r.url = authorization;
-            r.storage_class = sign_options.storage_class;
-            return Ok(r);
+            return Ok(SignResult {
+                url: authorization,
+                headers: Headers::default(),
+            });
         }
 
-        if contains_newline_or_cr(aws_content_hash)
-            || search_params.is_some_and(contains_newline_or_cr)
-            || acl.is_some_and(contains_newline_or_cr)
-            || storage_class.is_some_and(contains_newline_or_cr)
-            || content_md5.as_deref().is_some_and(contains_newline_or_cr)
-            || content_disposition.is_some_and(contains_newline_or_cr)
-            || content_encoding.is_some_and(contains_newline_or_cr)
-            || session_token.is_some_and(contains_newline_or_cr)
-            || contains_newline_or_cr(region)
-            || contains_newline_or_cr(&self.access_key_id)
-            || contains_newline_or_cr(&host)
+        if contains_newline_or_nul(aws_content_hash)
+            || search_params.is_some_and(contains_newline_or_nul)
+            || acl.is_some_and(contains_newline_or_nul)
+            || storage_class.is_some_and(contains_newline_or_nul)
+            || content_md5.as_deref().is_some_and(contains_newline_or_nul)
+            || content_disposition.is_some_and(contains_newline_or_nul)
+            || content_encoding.is_some_and(contains_newline_or_nul)
+            || session_token.is_some_and(contains_newline_or_nul)
+            || contains_newline_or_nul(region)
+            || contains_newline_or_nul(&self.access_key_id)
+            || contains_newline_or_nul(&host)
         {
             return Err(SignError::InvalidHeaderValue);
         }
@@ -827,75 +814,25 @@ impl S3Credentials {
         )
         .into_boxed_slice();
 
-        // SignResult implements Drop, so struct-update `..default()` is forbidden.
-        let mut result = SignResult::default();
-        result.amz_date = amz_date;
-        result.host = host;
-        result.authorization = authorization;
-        result.acl = sign_options.acl;
-        result.storage_class = sign_options.storage_class;
-        result.request_payer = request_payer;
-        result.url = url;
-        result._headers_len = 4;
-        // Self-referential: _headers borrows from owned Box<[u8]> fields on SignResult.
-        // bun_picohttp::Header stores raw `*const u8, len` (verified), so the heap pointers stay
-        // valid across SignResult moves. SAFETY relies on the Box<[u8]> fields not being mutated
-        // after the corresponding header is written.
-        result._headers[0] = pico_header_new(b"x-amz-content-sha256", aws_content_hash);
-        result._headers[1] = pico_header_new(b"x-amz-date", &result.amz_date);
-        result._headers[2] = pico_header_new(b"Host", &result.host);
-        result._headers[3] = pico_header_new(b"Authorization", &result.authorization);
+        let headers = [
+            Some(Header::new(b"x-amz-content-sha256", aws_content_hash)),
+            Some(Header::new(b"x-amz-date", &amz_date)),
+            Some(Header::new(b"Host", &host)),
+            Some(Header::new(b"Authorization", &authorization)),
+            acl.map(|value| Header::new(b"x-amz-acl", value)),
+            session_token.map(|value| Header::new(b"x-amz-security-token", value)),
+            storage_class.map(|value| Header::new(b"x-amz-storage-class", value)),
+            content_disposition.map(|value| Header::new(b"content-disposition", value)),
+            content_encoding.map(|value| Header::new(b"content-encoding", value)),
+            content_md5
+                .as_deref()
+                .map(|value| Header::new(b"content-md5", value)),
+            request_payer.then_some(Header::new(b"x-amz-request-payer", b"requester")),
+        ];
+        let headers = Headers::copy_of(headers.iter().copied().flatten());
+        bun_core::secure_zero(&mut authorization);
 
-        if let Some(acl_value) = acl {
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-acl", acl_value);
-            result._headers_len += 1;
-        }
-
-        if let Some(token) = session_token {
-            let session_token_value = Box::<[u8]>::from(token);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-security-token", &session_token_value);
-            result.session_token = session_token_value;
-            result._headers_len += 1;
-        }
-        if let Some(storage_class_value) = storage_class {
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-storage-class", storage_class_value);
-            result._headers_len += 1;
-        }
-
-        if let Some(cd) = content_disposition {
-            let content_disposition_value = Box::<[u8]>::from(cd);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"content-disposition", &content_disposition_value);
-            result.content_disposition = content_disposition_value;
-            result._headers_len += 1;
-        }
-
-        if let Some(ce) = content_encoding {
-            let content_encoding_value = Box::<[u8]>::from(ce);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"content-encoding", &content_encoding_value);
-            result.content_encoding = content_encoding_value;
-            result._headers_len += 1;
-        }
-
-        if let Some(c_md5) = content_md5.as_deref() {
-            let content_md5_value = Box::<[u8]>::from(c_md5);
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"content-md5", &content_md5_value);
-            result.content_md5 = content_md5_value;
-            result._headers_len += 1;
-        }
-
-        if request_payer {
-            result._headers[result._headers_len as usize] =
-                pico_header_new(b"x-amz-request-payer", b"requester");
-            result._headers_len += 1;
-        }
-
-        Ok(result)
+        Ok(SignResult { url, headers })
     }
 }
 
@@ -938,24 +875,24 @@ fn get_amz_date() -> DateResult {
 
 // Gregorian Y/M/D from Unix-epoch seconds, using Howard Hinnant's
 // `civil_from_days` algorithm (public domain).
-fn epoch_to_utc_components(secs: u64) -> (u32, u32, u32, u32, u32, u32, u64) {
+fn epoch_to_utc_components(secs: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
     // returns (year, month(1-based), day(1-based), hours, minutes, seconds, seconds_into_day)
     let day_seconds = secs % 86_400;
-    let hours = u32::try_from(day_seconds / 3600).expect("int cast");
-    let minutes = u32::try_from((day_seconds % 3600) / 60).expect("int cast");
-    let seconds = u32::try_from(day_seconds % 60).expect("int cast");
+    let hours = day_seconds / 3600;
+    let minutes = (day_seconds % 3600) / 60;
+    let seconds = day_seconds % 60;
 
     // civil_from_days (days since 1970-01-01, non-negative for u64 secs)
-    let z: i64 = i64::try_from(secs / 86_400).expect("int cast") + 719_468; // shift to 0000-03-01 era origin
-    let era: i64 = z.div_euclid(146_097);
-    let doe: u64 = u64::try_from(z - era * 146_097).expect("int cast"); // [0, 146096]
+    let z: u64 = secs / 86_400 + 719_468; // shift to 0000-03-01 era origin
+    let era: u64 = z / 146_097;
+    let doe: u64 = z - era * 146_097; // [0, 146096]
     let yoe: u64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y: i64 = i64::try_from(yoe).expect("int cast") + era * 400;
+    let y: u64 = yoe + era * 400;
     let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp: u64 = (5 * doy + 2) / 153; // [0, 11]
-    let day: u32 = u32::try_from(doy - (153 * mp + 2) / 5 + 1).expect("int cast"); // [1, 31]
-    let month: u32 = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).expect("int cast"); // [1, 12]
-    let year: u32 = u32::try_from(y + i64::from(month <= 2)).expect("int cast");
+    let day: u64 = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month: u64 = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year: u64 = y + u64::from(month <= 2);
 
     (year, month, day, hours, minutes, seconds, day_seconds)
 }
@@ -967,84 +904,28 @@ const DIGESTED_HMAC_256_LEN: usize = 32;
 // ──────────────────────────────────────────────────────────────────────────
 
 pub struct SignResult {
-    pub(crate) amz_date: Box<[u8]>,
-    pub(crate) host: Box<[u8]>,
-    pub(crate) authorization: Box<[u8]>,
     pub url: Box<[u8]>,
-
-    pub(crate) content_disposition: Box<[u8]>,
-    pub(crate) content_encoding: Box<[u8]>,
-    pub(crate) content_md5: Box<[u8]>,
-    pub(crate) session_token: Box<[u8]>,
-    pub(crate) acl: Option<ACL>,
-    pub(crate) storage_class: Option<StorageClass>,
-    pub(crate) request_payer: bool,
-    // Self-referential: entries borrow from the Box<[u8]> fields above. PicoHeader
-    // must be a raw (ptr,len) pair; see note in sign_request.
-    pub(crate) _headers: [PicoHeader; Self::MAX_HEADERS],
-    pub(crate) _headers_len: u8,
+    headers: Headers,
 }
 
 impl SignResult {
-    pub const MAX_HEADERS: usize = 11;
-
-    pub fn headers(&self) -> &[PicoHeader] {
-        &self._headers[0..self._headers_len as usize]
-    }
-
-    pub fn mix_with_header<'b>(
-        &self,
-        headers_buffer: &'b mut [PicoHeader],
-        header: PicoHeader,
-    ) -> &'b [PicoHeader] {
-        // copy the headers to buffer
-        let len = self._headers_len as usize;
-        for (i, existing_header) in self._headers[0..len].iter().enumerate() {
-            headers_buffer[i] = *existing_header;
-        }
-        headers_buffer[len] = header;
-        &headers_buffer[0..len + 1]
-    }
-}
-
-impl Default for SignResult {
-    fn default() -> Self {
-        Self {
-            amz_date: Box::default(),
-            host: Box::default(),
-            authorization: Box::default(),
-            url: Box::default(),
-            content_disposition: Box::default(),
-            content_encoding: Box::default(),
-            content_md5: Box::default(),
-            session_token: Box::default(),
-            acl: None,
-            storage_class: None,
-            request_payer: false,
-            _headers: [pico_header_empty(); Self::MAX_HEADERS],
-            _headers_len: 0,
-        }
+    /// The signed headers, then `range` or else `content_type`.
+    pub fn headers(&self, range: Option<&[u8]>, content_type: Option<&[u8]>) -> Headers {
+        let unsigned = match (range, content_type) {
+            (Some(range), _) => Some(Header::new(b"range", range)),
+            (None, Some(value @ [_, ..])) => Some(Header::new(b"Content-Type", value)),
+            _ => None,
+        };
+        Headers::copy_of(self.headers.iter().chain(unsigned))
     }
 }
 
 impl Drop for SignResult {
     fn drop(&mut self) {
         // Zero-before-free for secrets.
-        zero_sensitive(&mut self.amz_date);
-        zero_sensitive(&mut self.session_token);
-        zero_sensitive(&mut self.content_disposition);
-        zero_sensitive(&mut self.content_encoding);
-        zero_sensitive(&mut self.host);
-        zero_sensitive(&mut self.authorization);
-        zero_sensitive(&mut self.url);
-        // content_md5 is not sensitive; Box drop handles it.
+        bun_core::secure_zero(&mut self.url);
+        bun_core::secure_zero(&mut self.headers.buf);
     }
-}
-
-#[inline]
-fn zero_sensitive(b: &mut Box<[u8]>) {
-    // SAFETY: `b` is exclusively borrowed; `len` bytes are valid for writes.
-    unsafe { bun_core::secure_zero(b.as_mut_ptr(), b.len()) };
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1204,6 +1085,8 @@ pub enum SignError {
     InvalidPath,
     #[error("InvalidEndpoint")]
     InvalidEndpoint,
+    #[error("EndpointHasNoHost")]
+    EndpointHasNoHost,
     #[error("InvalidSessionToken")]
     InvalidSessionToken,
     #[error("InvalidHeaderValue")]
@@ -1249,8 +1132,6 @@ pub struct S3CredentialsWithOptions {
     pub request_payer: bool,
     /// indicates if the credentials have changed
     pub changed_credentials: bool,
-    /// indicates if the virtual hosted style is used
-    pub virtual_hosted_style: bool,
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1306,8 +1187,7 @@ impl SignedHeaders {
         if key.storage_class {
             push!(b";x-amz-storage-class");
         }
-        // SAFETY: n <= 256 by construction.
-        unsafe { core::slice::from_raw_parts(buf.as_ptr(), n) }
+        &buf[..n]
     }
 }
 
@@ -1321,7 +1201,7 @@ impl CanonicalRequest {
     // Builds the canonical request at runtime with conditional writes; profile if hot.
     fn format<'b>(
         buf: &'b mut [u8],
-        key: SignedHeadersKey,
+        request_payer: bool,
         method: &[u8],
         path: &[u8],
         query: &[u8],
@@ -1347,44 +1227,32 @@ impl CanonicalRequest {
             BStr::new(path),
             BStr::new(query)
         );
-        if key.content_disposition {
-            w!(
-                "content-disposition:{}\n",
-                BStr::new(content_disposition.unwrap())
-            );
+        if let Some(value) = content_disposition {
+            w!("content-disposition:{}\n", BStr::new(value));
         }
-        if key.content_encoding {
-            w!(
-                "content-encoding:{}\n",
-                BStr::new(content_encoding.unwrap())
-            );
+        if let Some(value) = content_encoding {
+            w!("content-encoding:{}\n", BStr::new(value));
         }
-        if key.content_md5 {
-            w!("content-md5:{}\n", BStr::new(content_md5.unwrap()));
+        if let Some(value) = content_md5 {
+            w!("content-md5:{}\n", BStr::new(value));
         }
         w!("host:{}\n", BStr::new(host));
-        if key.acl {
-            w!("x-amz-acl:{}\n", BStr::new(acl.unwrap()));
+        if let Some(value) = acl {
+            w!("x-amz-acl:{}\n", BStr::new(value));
         }
         w!(
             "x-amz-content-sha256:{}\nx-amz-date:{}\n",
             BStr::new(hash),
             BStr::new(date)
         );
-        if key.request_payer {
+        if request_payer {
             w!("x-amz-request-payer:requester\n");
         }
-        if key.session_token {
-            w!(
-                "x-amz-security-token:{}\n",
-                BStr::new(session_token.unwrap())
-            );
+        if let Some(value) = session_token {
+            w!("x-amz-security-token:{}\n", BStr::new(value));
         }
-        if key.storage_class {
-            w!(
-                "x-amz-storage-class:{}\n",
-                BStr::new(storage_class.unwrap())
-            );
+        if let Some(value) = storage_class {
+            w!("x-amz-storage-class:{}\n", BStr::new(value));
         }
         // signed_headers, hash
         w!("\n{}\n{}", BStr::new(signed_headers), BStr::new(hash));
@@ -1398,10 +1266,9 @@ impl CanonicalRequest {
 // Helpers
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Returns true if the given slice contains any CR (\r) or LF (\n) characters,
-/// which would allow HTTP header injection if used in a header value.
-fn contains_newline_or_cr(value: &[u8]) -> bool {
-    strings::index_of_any(value, b"\r\n").is_some()
+/// Returns true if the given slice contains CR, LF or NUL, which a header value cannot hold.
+fn contains_newline_or_nul(value: &[u8]) -> bool {
+    strings::index_of_any(value, b"\r\n\0").is_some()
 }
 
 fn is_valid_host_component(value: &[u8]) -> bool {

@@ -1,23 +1,24 @@
 import { createTest } from "node-harness";
 import { once } from "node:events";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 const { expect } = createTest(import.meta.path);
 
 let server_headers;
 await using server = http.createServer((req, res) => {
   server_headers = req.headers;
   res.setHeader("x-number", 10);
-  res.appendHeader("x-number-2", 20);
+  res.appendHeader("x-number-2", 20 as any);
   res.end();
 });
 
-await once(server.listen(0, "localhost"), "listening");
+await once(server.listen(0, "127.0.0.1"), "listening");
 const { promise, resolve } = Promise.withResolvers();
 
 {
-  const response = http.request(`http://localhost:${server.address().port}`, resolve);
+  const response = http.request(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, resolve);
   response.setHeader("x-number", 30);
-  response.appendHeader("x-number-2", 40);
+  response.appendHeader("x-number-2", 40 as any);
   response.end();
 }
 const response = (await promise) as Record<string, string>;

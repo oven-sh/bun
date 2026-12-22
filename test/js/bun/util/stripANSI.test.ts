@@ -1,17 +1,29 @@
-import { heapStats } from "bun:jsc";
+import { generateHeapSnapshotForDebugging } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe } from "harness";
+import { totalmem } from "node:os";
 import stripAnsi from "strip-ansi";
+
+/** How many cells `strings` are. `===` and `toBe` compare strings by value. */
+function cellsOf(...strings: string[]) {
+  const name = crypto.randomUUID();
+  // The snapshot has one edge for each pair of cells.
+  const holders = strings.map(string => ({ [name]: string }));
+  const { edges, edgeNames, edgeTypes } = generateHeapSnapshotForDebugging() as any;
+  const cells: number[] = [];
+  for (let i = 0; i < edges.length; i += 4)
+    if (edgeTypes[edges[i + 2]] === "Property" && edgeNames[edges[i + 3]] === name) cells.push(edges[i + 1]);
+  expect(cells).toHaveLength(holders.length);
+  return new Set(cells).size;
+}
 
 describe("Bun.stripANSI", () => {
   test("returns same string object when no ANSI sequences present", () => {
-    var input = "hello world";
-    const stripANSI = Bun.stripANSI;
-    const numStrings = heapStats().objectTypeCounts.string;
-    const result = stripANSI(input);
-    // Make sure the string wasn't modified
-    expect(result).toBe(input);
-    // Verify it's the same object, not a copy
-    expect(heapStats().objectTypeCounts.string).toBe(numStrings);
+    const input = "hello world";
+    const result = Bun.stripANSI(input);
+    expect(result).toBe("hello world");
+    const copy = Buffer.from(input).toString();
+    expect(cellsOf(input, result, copy)).toBe(2);
   });
 
   test("returns new string when ANSI sequences are removed", () => {
@@ -484,7 +496,7 @@ describe("Bun.stripANSI", () => {
   });
 
   test("multiple sequences in long string", () => {
-    const parts = [];
+    const parts: string[] = [];
     for (let i = 0; i < 1000; i++) {
       parts.push(`\x1b[${30 + (i % 8)}mword${i}\x1b[39m`);
     }
@@ -512,19 +524,12 @@ describe("Bun.stripANSI", () => {
 
   describe("large-input escape scan", () => {
     // The regressing benchmark case: a 16 KB string with no escapes must scan
-    // clean and return the *same* object (zero copy). toBe compares strings by
-    // value, so the heap-count delta is what actually proves no new string was
-    // allocated. Warm up once so the measured call has a settled baseline.
+    // clean and return the *same* object (zero copy).
     test("large no-ANSI string returns the same object", () => {
       const input = Buffer.alloc(16 * 1024, "a").toString();
-      Bun.stripANSI(input);
-      heapStats();
-
-      const before = heapStats().objectTypeCounts.string;
       const result = Bun.stripANSI(input);
-      const after = heapStats().objectTypeCounts.string;
       expect(result).toBe(input);
-      expect(after).toBe(before); // no copy made
+      expect(cellsOf(input, result)).toBe(1);
     });
 
     // A standalone C1 ST (0x9C) stops the escape scan but introduces
@@ -540,17 +545,9 @@ describe("Bun.stripANSI", () => {
       ["mid-string, past the dispatch threshold", bigA + "\x9c" + bigB],
     ] as const) {
       test(`standalone C1 ST is not stripped (${label}): returns the same object`, () => {
-        Bun.stripANSI(input);
-        Bun.gc(true);
-
-        const before = heapStats().objectTypeCounts.string;
         const result = Bun.stripANSI(input);
-        const after = heapStats().objectTypeCounts.string;
         expect(result).toBe(input);
-        // A copy would hold `after` above `before` (the copy is rooted by
-        // `result`). The reverse — GC collecting something between the two
-        // heapStats() calls — is fine, so the check is one-sided.
-        expect(after).toBeLessThanOrEqual(before);
+        expect(cellsOf(input, result)).toBe(1);
       });
     }
 
@@ -603,4 +600,83 @@ describe("Bun.stripANSI", () => {
       expect(Bun.stripANSI(input)).toBe(input);
     });
   });
+
+  // stripANSI writes into a buffer that has the length of the input. A 64 KiB synthetic allocation limit: a buffer
+  // of more than 65,536 characters cannot be allocated.
+  describe("an output buffer that cannot be allocated", () => {
+    const outOfMemory = "RangeError: Out of memory";
+
+    test("throws a RangeError", async () => {
+      // The child reports each result's length, or the error. It builds the inputs with repeat(), which does not
+      // depend on the limit the child runs under.
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const red = "\\x1b[31m";
+          const cases = {
+            atLimit: red + "a".repeat(65531),
+            pastLimit: red + "a".repeat(65532),
+            wideAtLimit: red + "あ".repeat(65531),
+            widePastLimit: red + "あ".repeat(65532),
+            // With no escape sequence the input comes back as it is, and no buffer exists.
+            nothingToStrip: "a".repeat(70000),
+          };
+          const results = {};
+          for (const [name, input] of Object.entries(cases)) {
+            try {
+              results[name] = Bun.stripANSI(input).length;
+            } catch (e) {
+              results[name] = e.name + ": " + e.message;
+            }
+          }
+          console.log(JSON.stringify(results));`,
+        ],
+        env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(64 * 1024) },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
+        stdout: {
+          atLimit: 65531,
+          pastLimit: outOfMemory,
+          wideAtLimit: 65531,
+          widePastLimit: outOfMemory,
+          nothingToStrip: 70000,
+        },
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
+
+  // The length is what is under test, so the child holds a flat 16-bit string of 2 GiB. A Vector<char16_t> holds
+  // 2^30 - 1 code units, and stripANSI aborted the process when its buffer was one. Every code unit here is inside
+  // an "ESC ( x" sequence, so the output is empty and the child never writes to the buffer: it needs no second
+  // 2 GiB. The child takes about 6 seconds in a debug ASAN build, so this one test carries its own ceiling.
+  test.skipIf(Math.min(totalmem(), process.constrainedMemory() || Infinity) < 8 * 1024 ** 3)(
+    "strips a 16-bit string of more than 2^30 code units",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const input = "\\x1b(あ".repeat(357913942);
+          console.log(JSON.stringify({ input: input.length, output: Bun.stripANSI(input).length }));`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: JSON.parse(stdout || "null"), stderr, exitCode, signalCode: proc.signalCode }).toEqual({
+        stdout: { input: 1073741826, output: 0 },
+        stderr: "",
+        exitCode: 0,
+        signalCode: null,
+      });
+    },
+    30_000,
+  );
 });

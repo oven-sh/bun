@@ -75,22 +75,31 @@ impl ErrorCategory {
     }
 }
 
-/// Suggestion operations for auto-fixes
-#[derive(Debug, Clone)]
-pub enum CompilerSuggestionOperation {
-    InsertBefore,
-    InsertAfter,
-    Remove,
-    Replace,
+/// What a suggestion does to its range. Upstream has an operation, a description and an optional text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompilerSuggestionKind {
+    /// Replaces the range with this list.
+    UpdateDependencies(String),
+    /// Removes the range.
+    RemoveSuppression,
+}
+
+impl CompilerSuggestionKind {
+    pub fn description(&self) -> &'static str {
+        match self {
+            CompilerSuggestionKind::UpdateDependencies(_) => "Update dependencies",
+            CompilerSuggestionKind::RemoveSuppression => {
+                "Remove the ESLint suppression and address the React error"
+            }
+        }
+    }
 }
 
 /// A compiler suggestion for fixing an error
 #[derive(Debug, Clone)]
 pub struct CompilerSuggestion {
-    pub op: CompilerSuggestionOperation,
     pub range: (usize, usize),
-    pub description: String,
-    pub text: Option<String>, // None for Remove operations
+    pub kind: CompilerSuggestionKind,
 }
 
 /// Source location (matches Babel's SourceLocation format)
@@ -102,12 +111,21 @@ pub struct SourceLocation {
     pub end: Position,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Position {
-    pub line: u32,
-    pub column: u32,
     /// Byte offset in the source file. Preserved for logger event serialization.
     pub index: Option<u32>,
+}
+
+/// With the line and the column of upstream's, which are not known here.
+impl std::fmt::Debug for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Position")
+            .field("line", &0)
+            .field("column", &0)
+            .field("index", &self.index)
+            .finish()
+    }
 }
 
 /// Sentinel value for generated/synthetic source locations
@@ -420,6 +438,16 @@ pub fn cold_diagnostic(
 #[inline(never)]
 pub fn cold_todo(reason: &'static str, loc: Option<SourceLocation>) -> CompilerError {
     cold_diagnostic(ErrorCategory::Todo, reason, None, loc)
+}
+
+/// Upstream's `CompilerError.invariant(holds, { reason })`. A panic would end the process.
+#[inline]
+pub fn invariant(holds: bool, reason: &'static str) -> Result<(), CompilerDiagnostic> {
+    if holds {
+        Ok(())
+    } else {
+        Err(cold_invariant(reason, None, None).into())
+    }
 }
 
 #[cold]

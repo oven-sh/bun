@@ -1,4 +1,4 @@
-/// <reference path="../../src/bake/bake.d.ts" />
+/// <reference path="../../src/runtime/bake/bake.d.ts" />
 /* Dev server tests can be run with `bun test` or in interactive mode with `bun run test.ts "name filter"`
  *
  * Env vars:
@@ -614,18 +614,9 @@ export class Dev extends EventEmitter {
     if (!hasAlreadyExited) {
       this.devProcess.send({ type: "graceful-exit" });
     }
-    // Leak sanitizer takes forever to exit the process
-    const timeout = isASAN ? 30 * 1000 : 2000;
-    await Promise.race([
-      this.devProcess.exited,
-      new Promise(resolve => setTimeout(resolve, interactive ? interactive_timeout : timeout)),
-    ]);
+    await this.devProcess.exited;
     if (this.output.panicked) {
-      await this.devProcess.exited;
       throw new Error("DevServer panicked");
-    }
-    if (this.devProcess.exitCode === null) {
-      throw new Error("Timed out while waiting for dev server process to close");
     }
     if (this.devProcess.exitCode !== 0) {
       const code =
@@ -1731,7 +1722,6 @@ async function writeAll(root: string, files: FileObject) {
     fs.mkdirSync(path.dirname(filename), { recursive: true });
     const formattedContents =
       typeof contents === "string" ? dedent(contents).replaceAll("{{root}}", root.replaceAll("\\", "\\\\")) : contents;
-    // @ts-expect-error the type of Bun.write is too strict
     promises.push(Bun.write(filename, formattedContents));
   }
   await Promise.all(promises);
@@ -2043,6 +2033,7 @@ function testImpl<T extends DevServerTest>(
         routes['/_dev_server_test_set'] = async (req, server) => (extractedServer = server, new Response(""));
         
         export default {
+          development: ${NODE_ENV === "development"},
           ...appConfig,
           port: ${interactive ? 3000 : 0},
         };

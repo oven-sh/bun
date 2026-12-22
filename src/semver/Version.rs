@@ -15,36 +15,32 @@ pub type Version = VersionType<u64>;
 // from its integer parameter. Only u32 and u64 are instantiated.
 // ──────────────────────────────────────────────────────────────────────────
 
-pub trait VersionInt: Copy + Default + Eq + Ord + fmt::Display + 'static {
+pub trait VersionInt: Copy + Default + Eq + Ord + fmt::Display + TryFrom<u64> + 'static {
     const ZERO: Self;
     const MAX: Self;
     /// Explicit zeroed
     /// padding so lockfile byte-serialization is deterministic.
     type TagPadding: Copy + Default + 'static;
-    fn parse_ascii(s: &[u8]) -> Option<Self>;
 }
 
 impl VersionInt for u64 {
     const ZERO: Self = 0;
     const MAX: Self = u64::MAX;
     type TagPadding = [u8; 0];
-    #[inline]
-    fn parse_ascii(s: &[u8]) -> Option<Self> {
-        // None for empty, any non-[0-9] byte, or overflow. Callers rely on
-        // the non-digit None case for pre-release identifier ordering
-        // (semver identifiers are `[0-9A-Za-z-]+`, so `_` never appears).
-        bun_core::parse_unsigned::<u64>(s, 10).ok()
-    }
 }
 
 impl VersionInt for u32 {
     const ZERO: Self = 0;
     const MAX: Self = u32::MAX;
     type TagPadding = [u8; 4];
-    #[inline]
-    fn parse_ascii(s: &[u8]) -> Option<Self> {
-        bun_core::parse_unsigned::<u32>(s, 10).ok()
-    }
+}
+
+/// None for empty, any non-[0-9] byte, or overflow. Callers rely on
+/// the non-digit None case for pre-release identifier ordering
+/// (semver identifiers are `[0-9A-Za-z-]+`, so `_` never appears).
+#[inline]
+fn parse_u64(s: &[u8]) -> Option<u64> {
+    bun_core::parse_unsigned::<u64>(s, 10).ok()
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -53,14 +49,14 @@ impl VersionInt for u32 {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct VersionType<T: VersionInt> {
+pub struct VersionType<T: VersionInt, TagPadding = <T as VersionInt>::TagPadding> {
     pub major: T,
     pub minor: T,
     pub patch: T,
     // Explicit zeroed bytes so the alignment gap before `tag` is deterministic
     // for lockfile serialization.
     #[doc(hidden)]
-    pub _tag_padding: T::TagPadding,
+    pub _tag_padding: TagPadding,
     pub tag: Tag,
 }
 
@@ -73,6 +69,9 @@ const _: () = {
     assert!(core::mem::offset_of!(VersionType<u64>, tag) == 24);
     assert!(core::mem::offset_of!(VersionType<u32>, tag) == 16);
 };
+
+// `TagPadding` is a type parameter because `impl_pod!` rejects a field whose type is an associated type.
+bun_core::impl_pod!(Tag, VersionType<u32>, VersionType<u64>);
 
 impl<T: VersionInt> Default for VersionType<T> {
     fn default() -> Self {
@@ -101,17 +100,77 @@ impl VersionType<u32> {
     }
 }
 
-impl<T: VersionInt> VersionType<T> {
-    pub fn order_fn(ctx: &[u8], lhs: Self, rhs: Self) -> Ordering {
-        lhs.order(rhs, ctx, ctx)
+impl VersionType<u64> {
+    /// node-semver's `semver.coerce(text)`: returns the first thing in `text` that looks like a
+    /// version, up to its third number. Returns `None` where node-semver returns `null`: nothing
+    /// looks like a version, or one of the numbers has a leading zero or is above
+    /// `Number.MAX_SAFE_INTEGER`.
+    pub fn coerce(text: &[u8]) -> Option<Self> {
+        /// `MAX_SAFE_COMPONENT_LENGTH`
+        const LONGEST: usize = 16;
+        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+        fn digits(text: &[u8]) -> usize {
+            text.iter().take_while(|it| it.is_ascii_digit()).count()
+        }
+        /// Matches `(?:\.(\d{1,16}))?` followed by a non-digit. Returns the digits and the text
+        /// after them.
+        fn part(text: &[u8]) -> Option<(&[u8], &[u8])> {
+            let text = text.strip_prefix(b".")?;
+            let length = digits(text);
+            (1..=LONGEST)
+                .contains(&length)
+                .then(|| text.split_at(length))
+        }
+        fn number(digits: &[u8]) -> Option<u64> {
+            if matches!(digits, [b'0', _, ..]) {
+                return None;
+            }
+            parse_u64(digits).filter(|it| *it <= MAX_SAFE_INTEGER)
+        }
+        let mut rest = text;
+        loop {
+            // A number starts where the previous character isn't a digit. A number that's too long
+            // is skipped.
+            let start = rest.iter().take_while(|it| !it.is_ascii_digit()).count();
+            let (_, from) = rest.split_at(start);
+            let (major, after) = from.split_at(digits(from));
+            if major.is_empty() {
+                return None;
+            }
+            if major.len() > LONGEST {
+                rest = after;
+                continue;
+            }
+            let minor = part(after);
+            let patch = minor.and_then(|it| part(it.1));
+            return Some(Self {
+                major: number(major)?,
+                minor: minor.map_or(Some(0), |it| number(it.0))?,
+                patch: patch.map_or(Some(0), |it| number(it.0))?,
+                ..Default::default()
+            });
+        }
     }
+}
 
+impl<T: VersionInt> VersionType<T> {
     pub(crate) fn is_zero(self) -> bool {
         self.patch == T::ZERO && self.minor == T::ZERO && self.major == T::ZERO
     }
 
     pub fn parse_utf8(slice: &[u8]) -> ParseResult<T> {
         Self::parse(SlicedString { buf: slice, slice })
+    }
+
+    /// Parses one complete version and nothing else, apart from surrounding whitespace. Rejects
+    /// ranges, wildcards, missing parts and trailing bytes.
+    pub fn parse_exact(sliced_string: SlicedString) -> Option<Self> {
+        let trimmed = strings::trim(sliced_string.slice, &strings::WHITESPACE_CHARS);
+        let parsed = Self::parse(sliced_string.sub(trimmed));
+        (parsed.is_valid()
+            && parsed.wildcard == Wildcard::None
+            && parsed.len as usize == trimmed.len())
+        .then(|| parsed.version.min())
     }
 
     /// Copies the tag strings into `buf` at `*offset` (advancing it); the
@@ -183,18 +242,6 @@ impl<T: VersionInt> VersionType<T> {
             Some(ChangedVersion::Build)
         } else {
             None
-        }
-    }
-
-    pub fn count<B>(&self, buf: &[u8], builder: &mut B)
-    where
-        B: crate::StringBuilder,
-    {
-        if self.tag.has_pre() && !self.tag.pre.is_inline() {
-            builder.count(self.tag.pre.slice(buf));
-        }
-        if self.tag.has_build() && !self.tag.build.is_inline() {
-            builder.count(self.tag.build.slice(buf));
         }
     }
 
@@ -468,7 +515,7 @@ impl<T: VersionInt> VersionType<T> {
         let mut last_char_i: usize = 0;
 
         if input.is_empty() {
-            result.valid = false;
+            result.validity = Validity::Invalid;
             return result;
         }
         let mut is_done = false;
@@ -496,7 +543,7 @@ impl<T: VersionInt> VersionType<T> {
         }
 
         if i == input.len() {
-            result.valid = false;
+            result.validity = Validity::Invalid;
             result.wildcard = Wildcard::Major;
             result.len = u32::try_from(i).expect("int cast");
             return result;
@@ -528,23 +575,23 @@ impl<T: VersionInt> VersionType<T> {
 
                     last_char_i = i;
 
-                    match part_i {
-                        0 => {
-                            result.version.major =
-                                Self::parse_version_number(&input[part_start_i..last_char_i]);
-                            part_i = 1;
+                    if part_i < 3 {
+                        let number = Self::parse_version_number(&input[part_start_i..last_char_i]);
+                        if number.is_none() {
+                            if result.wildcard == Wildcard::None {
+                                result.validity = Validity::Overflow;
+                                is_done = true;
+                                break;
+                            }
+                            // A range ignores a number after a wildcard, so keep reading the token.
+                            result.validity = Validity::Invalid;
                         }
-                        1 => {
-                            result.version.minor =
-                                Self::parse_version_number(&input[part_start_i..last_char_i]);
-                            part_i = 2;
+                        match part_i {
+                            0 => result.version.major = number,
+                            1 => result.version.minor = number,
+                            _ => result.version.patch = number,
                         }
-                        2 => {
-                            result.version.patch =
-                                Self::parse_version_number(&input[part_start_i..last_char_i]);
-                            part_i = 3;
-                        }
-                        _ => {}
+                        part_i += 1;
                     }
 
                     if i < input.len()
@@ -558,14 +605,16 @@ impl<T: VersionInt> VersionType<T> {
                     }
                 }
                 b'.' => {
-                    result.valid = false;
+                    result.validity = Validity::Invalid;
                     is_done = true;
                     break;
                 }
-                b'-' | b'+' => {
-                    // Just a plain tag with no version is invalid.
-                    if part_i < 2 && result.wildcard == Wildcard::None {
-                        result.valid = false;
+                c @ (b'-' | b'+') => {
+                    // A tag must follow a version number. A `-` needs two numbers before it, so
+                    // that `1-2` is left to the range parser, which reads it as `1 - 2`.
+                    let fewest_parts = if c == b'+' { 1 } else { 2 };
+                    if part_i < fewest_parts && result.wildcard == Wildcard::None {
+                        result.validity = Validity::Invalid;
                         is_done = true;
                         break;
                     }
@@ -577,6 +626,10 @@ impl<T: VersionInt> VersionType<T> {
                     break;
                 }
                 b'x' | b'*' | b'X' => {
+                    // `2x` and `1.2x` are not `2.x` and `1.2.x`.
+                    if i > 0 && input[i - 1].is_ascii_digit() {
+                        result.validity = Validity::Invalid;
+                    }
                     i += 1;
 
                     while i < input.len() && matches!(input[i], b'x' | b'*' | b'X') {
@@ -622,7 +675,7 @@ impl<T: VersionInt> VersionType<T> {
                     }
 
                     last_char_i = 0;
-                    result.valid = false;
+                    result.validity = Validity::Invalid;
                     is_done = true;
                     break;
                 }
@@ -635,6 +688,10 @@ impl<T: VersionInt> VersionType<T> {
         if result.wildcard == Wildcard::None {
             match part_i {
                 0 => {
+                    // Nothing was read, so a valid `Wildcard::Major` is always a written `x`, `X` or `*`.
+                    if result.validity != Validity::Overflow {
+                        result.validity = Validity::Invalid;
+                    }
                     result.wildcard = Wildcard::Major;
                 }
                 1 => {
@@ -652,11 +709,15 @@ impl<T: VersionInt> VersionType<T> {
         result
     }
 
+    /// `None` when the number is above `T::MAX`.
     fn parse_version_number(input: &[u8]) -> Option<T> {
         // Callers slice `input` from the first digit to the first non-digit,
         // so every byte is already `b'0'..=b'9'` and the slice is non-empty.
         debug_assert!(!input.is_empty() && input.iter().all(u8::is_ascii_digit));
-        Some(T::parse_ascii(input).unwrap_or(T::ZERO))
+        let number = input.iter().try_fold(0u64, |number, digit| {
+            number.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+        })?;
+        T::try_from(number).ok()
     }
 }
 
@@ -799,7 +860,7 @@ impl<'a, T: VersionInt> fmt::Display for DiffFormatter<'a, T> {
 
                 let mut first = true;
                 for (i, &c) in pre.iter().enumerate() {
-                    if !set_color && i < other_pre.len() && c != other_pre[i] {
+                    if !set_color && other_pre.get(i) != Some(&c) {
                         set_color = true;
                         writer.write_str(bun_core::pretty_fmt!("<r><b><red>", true))?;
                     }
@@ -826,7 +887,7 @@ impl<'a, T: VersionInt> fmt::Display for DiffFormatter<'a, T> {
 
                 let mut first = true;
                 for (i, &c) in build.iter().enumerate() {
-                    if !set_color && i < other_build.len() && c != other_build[i] {
+                    if !set_color && other_build.get(i) != Some(&c) {
                         set_color = true;
                         writer.write_str(bun_core::pretty_fmt!("<r><b><red>", true))?;
                     }
@@ -838,14 +899,9 @@ impl<'a, T: VersionInt> fmt::Display for DiffFormatter<'a, T> {
                 }
             } else {
                 if !set_color {
-                    write!(
-                        writer,
-                        concat!(bun_core::pretty_fmt!("<r><b><red>", true), "+{}"),
-                        self.version.tag.build.fmt(self.buf),
-                    )?;
-                } else {
-                    write!(writer, "+{}", self.version.tag.build.fmt(self.other_buf))?;
+                    writer.write_str(bun_core::pretty_fmt!("<r><b><red>", true))?;
                 }
+                write!(writer, "+{}", self.version.tag.build.fmt(self.buf))?;
             }
         }
 
@@ -934,6 +990,21 @@ pub struct Tag {
 // TODO: support multiple tags
 
 impl Tag {
+    /// `-0`, the lowest prerelease. For example, node-semver's `^1.2.3` is `>=1.2.3 <2.0.0-0`.
+    pub(crate) const ZERO_PRE: Tag = Tag {
+        pre: ExternalString {
+            value: SemverString {
+                bytes: [b'0', 0, 0, 0, 0, 0, 0, 0],
+            },
+            // Wyhash11::hash(0, b"0"), what `SlicedString::external` computes.
+            hash: 0xb8f8_325b_21a8_a1e5,
+        },
+        build: ExternalString {
+            value: SemverString::EMPTY,
+            hash: 0,
+        },
+    };
+
     pub(crate) fn order_pre(self, rhs: Tag, lhs_buf: &[u8], rhs_buf: &[u8]) -> Ordering {
         let lhs_str = self.pre.slice(lhs_buf);
         let rhs_str = rhs.pre.slice(rhs_buf);
@@ -948,51 +1019,26 @@ impl Tag {
         let mut rhs_itr = strings::split(rhs_str, b".");
 
         loop {
-            let lhs_part = lhs_itr.next();
-            let rhs_part = rhs_itr.next();
+            let (lhs_part, rhs_part) = match (lhs_itr.next(), rhs_itr.next()) {
+                (Some(lhs_part), Some(rhs_part)) => (lhs_part, rhs_part),
+                (None, None) => return Ordering::Equal,
+                (Some(_), None) => return Ordering::Greater,
+                (None, Some(_)) => return Ordering::Less,
+            };
 
-            if lhs_part.is_none() && rhs_part.is_none() {
-                return Ordering::Equal;
-            }
-
-            // if right is null, left is greater than.
-            if rhs_part.is_none() {
-                return Ordering::Greater;
-            }
-
-            // if left is null, left is less than.
-            if lhs_part.is_none() {
-                return Ordering::Less;
-            }
-
-            let lhs_part = lhs_part.unwrap();
-            let rhs_part = rhs_part.unwrap();
-
-            let lhs_uint: Option<u64> = u64::parse_ascii(lhs_part);
-            let rhs_uint: Option<u64> = u64::parse_ascii(rhs_part);
+            let lhs_uint: Option<u64> = parse_u64(lhs_part);
+            let rhs_uint: Option<u64> = parse_u64(rhs_part);
 
             // a part that doesn't parse as an integer is greater than a part that does
             // https://github.com/npm/node-semver/blob/816c7b2cbfcb1986958a290f941eddfd0441139e/internal/identifiers.js#L12
-            if lhs_uint.is_some() && rhs_uint.is_none() {
-                return Ordering::Less;
-            }
-            if lhs_uint.is_none() && rhs_uint.is_some() {
-                return Ordering::Greater;
-            }
-
-            if lhs_uint.is_none() && rhs_uint.is_none() {
-                match strings::order(lhs_part, rhs_part) {
-                    Ordering::Equal => {
-                        // continue to the next part
-                        continue;
-                    }
-                    not_equal => return not_equal,
-                }
-            }
-
-            match lhs_uint.unwrap().cmp(&rhs_uint.unwrap()) {
-                Ordering::Equal => continue,
-                not_equal => return not_equal,
+            let order = match (lhs_uint, rhs_uint) {
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => strings::order(lhs_part, rhs_part),
+                (Some(lhs_uint), Some(rhs_uint)) => lhs_uint.cmp(&rhs_uint),
+            };
+            if order != Ordering::Equal {
+                return order;
             }
         }
     }
@@ -1119,8 +1165,9 @@ impl Tag {
                         start = i + 1;
                     }
                 }
+                // Inside a prerelease or build metadata, `-` is an identifier character.
                 b'-' => {
-                    if state != State::Pre {
+                    if state == State::None {
                         state = State::Pre;
                         start = i + 1;
                     }
@@ -1140,10 +1187,6 @@ impl Tag {
                         }
                         State::Build => {
                             result.tag.build = sliced_string.sub(&input[start..i]).external();
-                            debug_assert!(!strings::contains_char(
-                                result.tag.build.slice(sliced_string.buf),
-                                b'-'
-                            ));
                             state = State::None;
                         }
                     }
@@ -1187,19 +1230,36 @@ pub struct TagResult {
 // ParseResult
 // ──────────────────────────────────────────────────────────────────────────
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Validity {
+    Valid,
+    Invalid,
+    /// A number before any wildcard is above `T::MAX`. Only the range parser tells it from `Invalid`.
+    Overflow,
+}
+
 #[derive(Copy, Clone)]
 pub struct ParseResult<T: VersionInt> {
     pub wildcard: Wildcard,
-    pub valid: bool,
+    pub(crate) validity: Validity,
     pub version: Partial<T>,
+    /// Where parsing stopped. It's shorter than the input if trailing bytes aren't part of the
+    /// version.
     pub(crate) len: u32,
+}
+
+impl<T: VersionInt> ParseResult<T> {
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.validity == Validity::Valid
+    }
 }
 
 impl<T: VersionInt> Default for ParseResult<T> {
     fn default() -> Self {
         Self {
             wildcard: Wildcard::None,
-            valid: true,
+            validity: Validity::Valid,
             version: Partial::default(),
             len: 0,
         }
@@ -1208,13 +1268,21 @@ impl<T: VersionInt> Default for ParseResult<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::Version;
+    use super::{Tag, Version};
     use crate::sliced_string::SlicedString;
 
     fn parse(s: &[u8]) -> Version {
         let r = Version::parse(SlicedString::init(s, s));
-        assert!(r.valid);
+        assert!(r.is_valid());
         r.version.min()
+    }
+
+    #[test]
+    fn zero_pre_is_a_parsed_dash_zero() {
+        let parsed = parse(b"1.0.0-0").tag;
+        assert_eq!(Tag::ZERO_PRE.pre.hash, parsed.pre.hash);
+        assert_eq!(Tag::ZERO_PRE.pre.value, parsed.pre.value);
+        assert!(!Tag::ZERO_PRE.has_build());
     }
 
     #[test]
@@ -1237,5 +1305,44 @@ mod tests {
         assert_eq!(a2.tag.build.slice(&buf), b"build.aaaaaaaa");
         assert_eq!(b2.tag.pre.slice(&buf), b"canary.20240315");
         assert_eq!(b2.tag.build.slice(&buf), b"build.bbbbbbbb");
+    }
+
+    /// The expected values are what node-semver 6.3.1 and 7.8.5 return.
+    #[test]
+    fn coerce() {
+        let cases: &[(&[u8], Option<[u64; 3]>)] = &[
+            (b"0", Some([0, 0, 0])),
+            (b"v1", Some([1, 0, 0])),
+            (b"x 16.3 y", Some([16, 3, 0])),
+            (b"16.3.0-alpha", Some([16, 3, 0])),
+            (b"1.2.3.4", Some([1, 2, 3])),
+            (b"1.2.3\n4", Some([1, 2, 3])),
+            (b"a1b2", Some([1, 0, 0])),
+            (b"1.", Some([1, 0, 0])),
+            (b"1..2", Some([1, 0, 0])),
+            (b".1", Some([1, 0, 0])),
+            (b"1.2.33333333333333333", Some([1, 2, 0])),
+            (b"1.22222222222222222.3", Some([1, 0, 0])),
+            (b"12345678901234567.1", Some([1, 0, 0])),
+            (b"99999999999999999.2.3 4.5", Some([2, 3, 0])),
+            (
+                b"1.2.3456789012345678.9",
+                Some([1, 2, 3_456_789_012_345_678]),
+            ),
+            (b"9007199254740991", Some([9_007_199_254_740_991, 0, 0])),
+            (b"9007199254740992", None),
+            (b"1.9007199254740992", None),
+            (b"01.2.3", None),
+            (b"1.02.3", None),
+            (b"1.2.03", None),
+            (b"00", None),
+            (b"", None),
+            (b"abc", None),
+            (b"12345678901234567", None),
+        ];
+        for (text, want) in cases {
+            let have = Version::coerce(text).map(|it| [it.major, it.minor, it.patch]);
+            assert_eq!(have, *want, "{}", bstr::BStr::new(text));
+        }
     }
 }

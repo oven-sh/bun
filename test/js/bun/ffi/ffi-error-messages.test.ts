@@ -1,6 +1,6 @@
 import { CString, dlopen, linkSymbols, ptr, toArrayBuffer, toBuffer } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { isMusl } from "harness";
+import { bunEnv, bunExe, isMusl } from "harness";
 
 // Not `toThrow()`: it also accepts an Error that the function returns, which is
 // what `toBuffer()` and `toArrayBuffer()` did with their TypeError before they
@@ -13,6 +13,11 @@ function thrownBy(fn: () => unknown): any {
   }
   return undefined;
 }
+
+test("ptr() without an argument returns the error that ptr(undefined) returns", () => {
+  expect((ptr as any)()).toEqual((ptr as any)(undefined));
+  expect((ptr as any)()).toMatchObject({ code: "ERR_INVALID_ARG_TYPE" });
+});
 
 describe.each([
   ["toBuffer", toBuffer],
@@ -103,6 +108,33 @@ describe("FFI error messages", () => {
     }
   });
 
+  // When opening the name directly fails, dlopen falls back to the name joined to the working directory.
+  test.concurrent.each([
+    ["absolute", 5000],
+    ["relative", 4090],
+    ["relative", 100_000],
+  ] as const)("dlopen with a %s %d-byte library path reports an error", async (kind, length) => {
+    const prefix = kind === "relative" ? "" : process.platform === "win32" ? "C:\\" : "/";
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `import { dlopen } from "bun:ffi";
+        const name = ${JSON.stringify(prefix)} + Buffer.alloc(${length}, "a").toString() + ".so";
+        try {
+          dlopen(name, { f: { args: [], returns: "void" } });
+        } catch (e) {
+          console.log(e.code, e.message.slice(0, 22));
+        }`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "ERR_DLOPEN_FAILED Failed to open library\n", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
   test("dlopen shows which symbol is missing when symbol not found", () => {
     // Use appropriate system library for the platform
     const libName =
@@ -148,11 +180,11 @@ describe("FFI error messages", () => {
 
   test("linkSymbols with non-object property values throws TypeError", () => {
     expect(() => {
-      linkSymbols({ foo: 42 });
+      linkSymbols({ foo: 42 as any });
     }).toThrow("Expected an object");
 
     expect(() => {
-      linkSymbols({ a: "hello", b: 123, c: true });
+      linkSymbols({ a: "hello", b: 123, c: true } as any);
     }).toThrow("Expected an object");
   });
 

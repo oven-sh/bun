@@ -11,7 +11,7 @@ use bun_collections::{ArrayHashMap, StringArrayHashMap, StringHashMap};
 use crate::runtime;
 use crate::{
     CharFreq, ExportsKind, Expr, InlinedEnumValue, LocRef, NamedExport, NamedImport, Part, Range,
-    Ref, Scope, SlotCounts, StoreStr, Target,
+    Ref, Scope, SlotCounts, Stmt, StoreSlice, StoreStr, Target,
 };
 
 use crate::part::List as PartList;
@@ -39,6 +39,10 @@ pub struct Ast<'a> {
     /// `force_cjs_to_esm` for a file with no ES module syntax: its exports were
     /// lifted from `exports.foo = ...`, so its `module.exports` is the namespace.
     pub commonjs_lifted_to_esm: bool,
+    /// An ES module whose code may store names on `exports`, its namespace object, at run time.
+    pub stores_on_own_namespace: bool,
+    /// An ES module that reads more from `exports` than the names in `commonjs_named_exports`.
+    pub reads_any_own_export: bool,
     pub exports_kind: ExportsKind,
 
     // This is a list of ES6 features. They are ranges instead of booleans so
@@ -50,10 +54,14 @@ pub struct Ast<'a> {
     /// they can be manipulated efficiently without a full AST traversal
     pub import_records: ImportRecordList<'a>,
 
-    // `hashbang`/`directive` are slices into source text. `StoreStr` records
-    // them under the same lifetime-erased contract as `StoreRef`.
+    // `hashbang` is a slice into source text. `StoreStr` records it under the
+    // same lifetime-erased contract as `StoreRef`.
     pub hashbang: StoreStr,
-    pub directive: Option<StoreStr>,
+    pub trivia: &'a crate::trivia::Trivia<'a>,
+    /// The module's directive prologue: its `S::Directive` statements in source order, taken
+    /// off `parts`. What prints them prints them ahead of the statements it generates. The
+    /// linker prints them for the entry point of a chunk and for a wrapped file, no others.
+    pub directives: StoreSlice<Stmt>,
     /// `export default X` where `X` is an import binding in this file. When
     /// `X` resolves to a module namespace the linker binds importers of
     /// `default` through `X` (a namespace never changes identity, so the
@@ -62,7 +70,7 @@ pub struct Ast<'a> {
     pub parts: PartList<'a>,
     // This list may be mutated later, so we should store the capacity
     pub symbols: SymbolList<'a>,
-    pub module_scope: Scope,
+    pub module_scope: Scope<'a>,
     pub char_freq: Option<bun_alloc::AstBox<CharFreq>>,
     pub scope_uses: ScopeUseList,
     pub exports_ref: Ref,
@@ -93,15 +101,19 @@ pub struct Ast<'a> {
 
     /// Only populated when bundling
     pub target: Target,
-    // const_values: ConstValuesMap,
+    /// The exported constants that other files inline.
+    pub const_values: ConstValuesMap,
     pub ts_enums: TsEnumsMap,
 
     /// Not to be confused with `commonjs_named_exports`
     /// This is a list of named exports that may exist in a CommonJS module
     /// We use this with `commonjs_at_runtime` to re-export CommonJS
     pub has_commonjs_export_names: bool,
-    pub has_import_meta: bool,
     pub import_meta_ref: Ref,
+    /// Output depends on more than the source text (macros, `import.meta.glob`), so don't cache it.
+    pub depends_on_more_than_source: bool,
+    /// See `Symbol::is_deferred_require`.
+    pub has_deferred_requires: bool,
 }
 
 // `parts`/`symbols`/`import_records` are now `ArenaVec`s and need an allocator,
@@ -119,12 +131,15 @@ impl<'a> Ast<'a> {
             commonjs_module_exports_assigned_deoptimized: false,
             force_cjs_to_esm: false,
             commonjs_lifted_to_esm: false,
+            stores_on_own_namespace: false,
+            reads_any_own_export: false,
             exports_kind: ExportsKind::None,
             export_keyword: Range::NONE,
             top_level_await_keyword: Range::NONE,
             import_records: ImportRecordList::new_in(arena),
             hashbang: StoreStr::EMPTY,
-            directive: None,
+            trivia: &crate::trivia::Trivia::EMPTY,
+            directives: StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
             parts: PartList::new_in(arena),
             symbols: SymbolList::new_in(arena),
@@ -143,10 +158,12 @@ impl<'a> Ast<'a> {
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: None,
             target: Target::Browser,
+            const_values: Default::default(),
             ts_enums: Default::default(),
             has_commonjs_export_names: false,
-            has_import_meta: false,
             import_meta_ref: Ref::NONE,
+            depends_on_more_than_source: false,
+            has_deferred_requires: false,
         }
     }
 }
@@ -196,6 +213,7 @@ pub struct ScopeUseSpan {
     pub first: u32,
     pub last: u32,
 }
+bun_sort::number_key! { ScopeUseSpan: (u32, u32, u32), |it| (it.symbol, it.first, it.last); }
 
 impl ScopeUseSpan {
     pub const fn whole_file(symbol: u32) -> ScopeUseSpan {
@@ -262,6 +280,7 @@ pub type TsEnumsMap =
 /// `import X ...; X.name` where `X` resolved to a module namespace while
 /// linking: `X` -> `name` -> the generated import symbol bound to that export.
 /// The printer emits that symbol in place of the property access.
+/// The key of a `dotted_type` is here, with `Ref::NONE`, if it names no value.
 pub type ImportMemberBindings =
     ArrayHashMap<Ref, StringHashMap<Ref, AstAlloc>, AutoContext, AstAlloc>;
 

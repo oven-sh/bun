@@ -1,6 +1,7 @@
+import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunExe, expectRssDeltaBelow } from "harness";
-import { MIMEParams, MIMEType } from "util";
+import { inspect, MIMEParams, MIMEType } from "util";
 
 describe("MIME API", () => {
   const WHITESPACES = "\t\n\f\r ";
@@ -437,6 +438,46 @@ test("ERR_INVALID_MIME_SYNTAX message matches Node.js", () => {
   });
 });
 
+test.each([
+  ["MIMEType", MIMEType],
+  ["MIMEParams", MIMEParams],
+])("calling %s without new throws as in Node.js", (name, constructor: any) => {
+  expect(() => constructor("text/plain")).toThrow(
+    new TypeError(`Class constructor ${name} cannot be invoked without 'new'`),
+  );
+});
+
+test("MIMEParams takes what script has put in the map behind its iterators", () => {
+  const type = new MIMEType("a/b;x=y");
+  const original = Map.prototype[Symbol.iterator];
+  let map!: Map<unknown, unknown>;
+  Map.prototype[Symbol.iterator] = function () {
+    map = this;
+    return original.call(this);
+  };
+  try {
+    inspect(type.params.entries());
+  } finally {
+    Map.prototype[Symbol.iterator] = original;
+  }
+  map
+    .set("number", 2)
+    .set("wide", "\u20ac\u010d\u010a")
+    .set(1, { toString: () => 'a"b' });
+  expect([type.params.has("number"), type.params.get("number")]).toEqual([true, 2] as any);
+  expect(String(type)).toBe('a/b;x=y;number=2;wide="\u20ac\u010d\u010a";1="a\\"b"');
+});
+
+test("MIMEType returns a type and a subtype of any length", () => {
+  const mime = new MIMEType("a/b");
+  for (const length of [1, 2, 300]) {
+    mime.type = Buffer.alloc(length, "c").toString();
+    mime.subtype = Buffer.alloc(length, "D").toString();
+    const expected = [Buffer.alloc(length, "c").toString(), Buffer.alloc(length, "d").toString()];
+    expect([mime.type, mime.subtype, mime.type, mime.subtype]).toEqual([...expected, ...expected]);
+  }
+});
+
 test("MIMEType releases its type and subtype strings when garbage-collected", async () => {
   // 128 KiB type + 128 KiB subtype, so each instance owns 256 KiB of lowercased copies.
   // The count stays low because a debug ASAN build validates these at ~45 ns per byte.
@@ -456,4 +497,21 @@ test("MIMEType releases its type and subtype strings when garbage-collected", as
 
   // Unfixed: ~42 MiB (160 x 256 KiB). Fixed: 1 to 4 MiB of allocator slack.
   await expectRssDeltaBelow(["--smol", "-e", code], { release: 20, debug: 25 });
+});
+
+test("MIMEType and MIMEParams throw when the serialized string is too long", () => {
+  const half = Buffer.alloc(512 * 1024, "a").toString();
+  const mime = new MIMEType("text/plain");
+  // Serializing escapes each quote with a backslash, which doubles the length.
+  mime.params.set("a", Buffer.alloc(512 * 1024, '"').toString());
+  const long = new MIMEType(half + "/" + half);
+  const originalLimit = setSyntheticAllocationLimitForTesting(1024 * 1024);
+  try {
+    expect(() => String(mime.params).length).toThrow("Out of memory");
+    expect(() => String(mime).length).toThrow("Out of memory");
+    expect(() => String(long).length).toThrow("Out of memory");
+    expect(() => long.essence.length).toThrow("Out of memory");
+  } finally {
+    setSyntheticAllocationLimitForTesting(originalLimit);
+  }
 });

@@ -6,7 +6,16 @@ use crate::RenderOptions;
 use crate::helpers;
 use crate::output::{OutputBuffer, try_extend, try_push};
 use crate::types;
-use crate::types::{BlockType, JsResult, Renderer, RendererImpl, SpanDetail, SpanType, TextType};
+use crate::types::{
+    AutolinkKind, BlockType, JsResult, Renderer, RendererImpl, SpanDetail, SpanType, TextType,
+};
+use bun_collections::ByteSet;
+
+/// The bytes of a URL that are written as they are.
+static URL_SAFE: ByteSet = ByteSet::of(b"-._~:/?#@!$()*+,;=%")
+    .with_range(b'A', b'Z')
+    .with_range(b'a', b'z')
+    .with_range(b'0', b'9');
 
 pub(crate) struct HtmlRenderer<'src> {
     pub out: OutputBuffer,
@@ -100,7 +109,7 @@ impl<'src> HtmlRenderer<'src> {
             }
             BlockType::H => {
                 self.ensure_newline();
-                if self.heading_tracker.enabled {
+                if self.heading_tracker.is_enabled() {
                     self.heading_tracker.enter_heading();
                 } else {
                     let level = data;
@@ -258,27 +267,22 @@ impl<'src> HtmlRenderer<'src> {
             SpanType::LatexmathDisplay => self.write(b"<x-equation type=\"display\">"),
             SpanType::A => {
                 self.write(b"<a href=\"");
-                if detail.permissive_autolink {
+                if let Some(kind) = detail.autolink {
+                    self.write(kind.href_prefix());
+                }
+                match detail.autolink {
                     // Permissive autolinks use HTML-escaping for href
-                    if detail.autolink_email {
-                        self.write(b"mailto:");
-                    }
-                    if detail.autolink_www {
-                        self.write(b"http://");
-                    }
-                    self.write_html_escaped(detail.href);
-                } else if detail.autolink {
+                    Some(
+                        AutolinkKind::PermissiveUrl
+                        | AutolinkKind::PermissiveEmail
+                        | AutolinkKind::PermissiveWww,
+                    ) => self.write_html_escaped(detail.href),
                     // Standard autolinks: percent-encode only, no entity/escape processing
-                    if detail.autolink_email {
-                        self.write(b"mailto:");
+                    Some(AutolinkKind::Uri | AutolinkKind::Email) => {
+                        self.write_url_escaped(detail.href)
                     }
-                    self.write_url_escaped(detail.href);
-                } else {
                     // Regular links: full entity/escape processing
-                    if detail.autolink_email {
-                        self.write(b"mailto:");
-                    }
-                    self.write_url_with_escapes(detail.href);
+                    None => self.write_url_with_escapes(detail.href),
                 }
                 self.write(b"\"");
                 if !detail.title.is_empty() {
@@ -396,7 +400,7 @@ impl<'src> HtmlRenderer<'src> {
     // ========================================
 
     fn write(&mut self, data: &[u8]) {
-        if self.heading_tracker.in_heading {
+        if self.heading_tracker.in_heading() {
             try_extend(&mut self.out.oom, &mut self.heading_buf, data);
         } else {
             self.out.write(data);
@@ -404,7 +408,7 @@ impl<'src> HtmlRenderer<'src> {
     }
 
     fn write_byte(&mut self, b: u8) {
-        if self.heading_tracker.in_heading {
+        if self.heading_tracker.in_heading() {
             try_push(&mut self.out.oom, &mut self.heading_buf, b);
         } else {
             self.out.write_byte(b);
@@ -433,14 +437,14 @@ impl<'src> HtmlRenderer<'src> {
     }
 
     fn ensure_newline(&mut self) {
-        if self.heading_tracker.in_heading {
+        if self.heading_tracker.in_heading() {
             let items = self.heading_buf.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 try_push(&mut self.out.oom, &mut self.heading_buf, b'\n');
             }
         } else {
             let items = self.out.list.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 self.out.write_byte(b'\n');
             }
         }
@@ -466,36 +470,30 @@ impl<'src> HtmlRenderer<'src> {
     }
 
     fn write_url_escaped(&mut self, txt: &[u8]) {
-        for &byte in txt {
-            self.write_url_byte(byte);
+        let mut i: usize = 0;
+        while i < txt.len() {
+            i += self.write_url_safe_run(&txt[i..]);
+            if let Some(&byte) = txt.get(i) {
+                self.write_url_byte(byte);
+                i += 1;
+            }
         }
+    }
+
+    /// Writes the bytes at the start of `txt` that are written as they are.
+    /// Returns how many there are.
+    fn write_url_safe_run(&mut self, txt: &[u8]) -> usize {
+        let len = txt.iter().take_while(|&&byte| URL_SAFE.has(byte)).count();
+        if len > 0 {
+            self.write(&txt[..len]);
+        }
+        len
     }
 
     fn write_url_byte(&mut self, byte: u8) {
         match byte {
             b'&' | b'\'' => self.write(strings::html_escape_entity(byte).unwrap()),
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'.'
-            | b'_'
-            | b'~'
-            | b':'
-            | b'/'
-            | b'?'
-            | b'#'
-            | b'@'
-            | b'!'
-            | b'$'
-            | b'('
-            | b')'
-            | b'*'
-            | b'+'
-            | b','
-            | b';'
-            | b'='
-            | b'%' => self.write_byte(byte),
+            _ if URL_SAFE.has(byte) => self.write_byte(byte),
             _ => {
                 let [hi, lo] = bun_core::fmt::hex_byte_upper(byte);
                 self.write(&[b'%', hi, lo]);
@@ -507,6 +505,10 @@ impl<'src> HtmlRenderer<'src> {
     fn write_url_with_escapes(&mut self, txt: &[u8]) {
         let mut i: usize = 0;
         while i < txt.len() {
+            i += self.write_url_safe_run(&txt[i..]);
+            if i == txt.len() {
+                break;
+            }
             if txt[i] == b'\\' && i + 1 < txt.len() && helpers::is_ascii_punctuation(txt[i + 1]) {
                 self.write_url_byte(txt[i + 1]);
                 i += 2;
@@ -629,10 +631,10 @@ impl RendererImpl for HtmlRenderer<'_> {
 /// Disallowed tags have their leading `<` replaced with `&lt;`.
 fn is_disallowed_tag(content: &[u8]) -> bool {
     // Must start with '<', optionally followed by '/'
-    if content.len() < 2 || content[0] != b'<' {
+    let [b'<', second, ..] = *content else {
         return false;
-    }
-    let after_lt: usize = if content[1] == b'/' { 2 } else { 1 };
+    };
+    let after_lt: usize = if second == b'/' { 2 } else { 1 };
     if after_lt >= content.len() {
         return false;
     }

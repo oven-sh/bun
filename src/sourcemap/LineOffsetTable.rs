@@ -21,9 +21,8 @@ use smallvec::SmallVec;
 /// Generic over `A` so the bundler can put both the SoA slab and every
 /// `columns_for_non_ascii` payload into the per-worker AST heap (`AstAlloc`)
 /// and bulk-free them on `mi_heap_destroy` instead of walking
-/// `LinkerGraph.files` in `deinit_without_freeing_arena`. Non-bundler callers
-/// (`CodeCoverage`, the runtime printer's lazy table) keep the `Global`
-/// default and free normally.
+/// `LinkerGraph.files` in `BundleV2::drop`. The runtime printer's
+/// lazy table keeps the `Global` default and frees normally.
 pub struct LineOffsetTable<A: Allocator = Global> {
     pub columns_for_non_ascii: Box<[i32], A>,
     /// Byte offset of the first non-ASCII byte on this line, or `i32::MAX as u32`
@@ -61,32 +60,7 @@ impl<A: Allocator + 'static> LineOffsetTableColumns for List<A> {
 }
 
 impl LineOffsetTable {
-    #[inline]
-    pub(crate) fn find_line(byte_offsets_to_start_of_line: &[u32], loc: Loc) -> i32 {
-        debug_assert!(loc.start > -1); // checked by caller
-        let mut original_line: usize = 0;
-        let loc_start = usize::try_from(loc.start).expect("int cast");
-
-        {
-            let mut count = byte_offsets_to_start_of_line.len();
-            let mut i: usize = 0;
-            while count > 0 {
-                let step = count / 2;
-                i = original_line + step;
-                if (byte_offsets_to_start_of_line[i] as usize) <= loc_start {
-                    original_line = i + 1;
-                    count = count - step - 1;
-                } else {
-                    count = step;
-                }
-            }
-            let _ = i;
-        }
-
-        i32::try_from(original_line).expect("int cast") - 1
-    }
-
-    /// `find_line` with an O(1) fast path for the printer's monotone access
+    /// The line of `loc`, with an O(1) fast path for the printer's monotone access
     /// pattern. `add_source_mapping` is called once per printed AST node in
     /// (mostly) source order, so the result is almost always `hint`, `hint+1`,
     /// or `hint+2`. Perf on next-lint showed `find_line` at 0.85% self-time
@@ -115,38 +89,7 @@ impl LineOffsetTable {
                 return hint as i32 + 2;
             }
         }
-        Self::find_line(offsets, loc)
-    }
-
-    pub fn find_index(byte_offsets_to_start_of_line: &[u32], loc: Loc) -> Option<usize> {
-        debug_assert!(loc.start > -1); // checked by caller
-        let mut original_line: usize = 0;
-        let loc_start = usize::try_from(loc.start).expect("int cast");
-
-        let mut count = byte_offsets_to_start_of_line.len();
-        while count > 0 {
-            let step = count / 2;
-            let i = original_line + step;
-            let byte_offset = byte_offsets_to_start_of_line[i] as usize;
-            if byte_offset == loc_start {
-                return Some(i);
-            }
-            if i + 1 < byte_offsets_to_start_of_line.len() {
-                let next_byte_offset = byte_offsets_to_start_of_line[i + 1] as usize;
-                if byte_offset < loc_start && loc_start < next_byte_offset {
-                    return Some(i);
-                }
-            }
-
-            if byte_offset < loc_start {
-                original_line = i + 1;
-                count = count - step - 1;
-            } else {
-                count = step;
-            }
-        }
-
-        None
+        crate::partition_point_near(offsets, h, |&offset| offset <= loc_start) as i32 - 1
     }
 
     /// `Global`-allocator convenience wrapper around [`generate_in`].
@@ -154,8 +97,7 @@ impl LineOffsetTable {
         Self::generate_in::<Global>(contents, approximate_line_count)
     }
 
-    // Callers pass mixed allocators (printer/bundler arenas vs VM default
-    // allocator in code coverage): the bundler routes `A = AstAlloc` so the
+    // Callers pass mixed allocators: the bundler routes `A = AstAlloc` so the
     // table bulk-frees with the per-worker AST heap, everyone else uses
     // [`generate`] (`A = Global`).
     pub fn generate_in<A: Allocator + Copy + Default + 'static>(
@@ -227,6 +169,16 @@ impl LineOffsetTable {
                 let need = (line_bytes_so_far - column_byte_offset + 1) as usize;
                 columns_for_non_ascii.extend(core::iter::repeat_n(column, need));
                 column_byte_offset = line_bytes_so_far + 1;
+                if let [14..=127, 32..=127, ..] = remaining {
+                    let run =
+                        strings::index_of_newline_or_non_ascii_check_start::<false>(remaining, 1)
+                            .unwrap_or(remaining.len() as u32);
+                    columns_for_non_ascii.extend(column + 1..column + run as i32);
+                    column += run as i32;
+                    column_byte_offset = line_bytes_so_far + run;
+                    remaining = &remaining[run as usize..];
+                    continue;
+                }
             } else {
                 match c {
                     // (@max('\r', '\n') + 1)...127  ==  14..=127

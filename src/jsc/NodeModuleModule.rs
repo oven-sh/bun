@@ -4,6 +4,7 @@ use crate::{
 };
 use bun_ast::Loader;
 use bun_bundler::options::DEFAULT_LOADERS;
+use bun_collections::MapEntry;
 use bun_core::{String as BunString, strings};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
@@ -37,12 +38,8 @@ impl ApiLoader {
 extern "C" fn NodeModuleModule__findPath(
     global: &JSGlobalObject,
     request_bun_str: &BunString,
-    paths_maybe: *mut JSArray,
+    paths_maybe: Option<&JSArray>,
 ) -> JSValue {
-    // `JSArray` is an `opaque_ffi!` ZST handle; `opaque_ref` is the centralised
-    // non-null-ZST deref proof. Nullable per the C++ caller contract.
-    let paths_maybe: Option<&JSArray> =
-        (!paths_maybe.is_null()).then(|| JSArray::opaque_ref(paths_maybe));
     jsc::host_fn::to_js_host_call(global, || find_path(global, request_bun_str, paths_maybe))
 }
 
@@ -100,7 +97,9 @@ fn find_path_inner(
     .ok())
 }
 
-pub fn stat(path: &[u8]) -> i32 {
+pub(crate) fn stat(path: &[u8]) -> i32 {
+    // Node passes the path to `uv_fs_stat` as a C string, which ends at the first NUL.
+    let path = bun_core::slice_to_nul(path);
     // PERF: `exists_at_type`
     // takes a `&ZStr`, so we copy into a NUL-terminated heap buffer here.
     let zpath = bun_core::ZBox::from_bytes(path);
@@ -116,83 +115,68 @@ pub enum CustomLoader {
     Custom(Strong),
 }
 
-impl Default for CustomLoader {
-    /// Placeholder for `StringArrayHashMap::get_or_put` — overwritten
-    /// immediately when `!found_existing`.
-    fn default() -> Self {
-        CustomLoader::Loader(Loader::default())
-    }
-}
-
 fn on_require_extension_modify(
     global: &JSGlobalObject,
     str: &[u8],
     loader: ApiLoader,
     value: JSValue,
-) -> Result<(), bun_alloc::AllocError> {
-    // global; we are on the JS thread so a `&mut` view is sound for this scope.
-    let vm = global.bun_vm().as_mut();
+) {
+    let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
-    let gop = vm.commonjs_custom_extensions.get_or_put(str)?;
-    if !gop.found_existing {
-        // `gop.key_ptr` already owns a duped `Box<[u8]>` (StringArrayHashMap
-        // boxes the key on insert).
-        if is_built_in {
-            vm.has_mutated_built_in_extensions += 1;
-        }
+    vm.commonjs_custom_extensions
+        .with_mut(|extensions| match extensions.entry_ref(str) {
+            MapEntry::Vacant(entry) => {
+                if is_built_in {
+                    vm.has_mutated_built_in_extensions.update(|n| n + 1);
+                }
 
-        *gop.value_ptr = if loader != ApiLoader::NONE {
-            CustomLoader::Loader(Loader::from_api(loader.to_schema()))
-        } else {
-            CustomLoader::Custom(Strong::create(value, global))
-        };
-    } else if loader != ApiLoader::NONE {
-        // Replacing with a built-in loader: drop any held Strong via assignment.
-        *gop.value_ptr = CustomLoader::Loader(Loader::from_api(loader.to_schema()));
-    } else {
-        match gop.value_ptr {
-            CustomLoader::Loader(_) => {
-                *gop.value_ptr = CustomLoader::Custom(Strong::create(value, global));
+                entry.insert(if loader != ApiLoader::NONE {
+                    CustomLoader::Loader(Loader::from_api(loader.to_schema()))
+                } else {
+                    CustomLoader::Custom(Strong::create(value, global))
+                });
             }
-            CustomLoader::Custom(strong) => strong.set(global, value),
-        }
-    }
+            MapEntry::Occupied(mut entry) if loader != ApiLoader::NONE => {
+                // Replacing with a built-in loader: drop any held Strong via assignment.
+                *entry.get_mut() = CustomLoader::Loader(Loader::from_api(loader.to_schema()));
+            }
+            MapEntry::Occupied(mut entry) => match entry.get_mut() {
+                CustomLoader::Loader(_) => {
+                    *entry.get_mut() = CustomLoader::Custom(Strong::create(value, global));
+                }
+                CustomLoader::Custom(strong) => strong.set(global, value),
+            },
+        });
 
-    // PERF: the resolver's
-    // `extra_cjs_extensions` is owned `Box<[Box<[u8]>]>`, so we clone the keys.
-    vm.transpiler.resolver.opts.extra_cjs_extensions = vm
-        .commonjs_custom_extensions
-        .keys()
-        .to_vec()
-        .into_boxed_slice();
-    Ok(())
+    tell_resolver_the_extensions(vm);
 }
 
-fn on_require_extension_modify_non_function(
-    global: &JSGlobalObject,
-    str: &[u8],
-) -> Result<(), bun_alloc::AllocError> {
-    // SAFETY: see `on_require_extension_modify`.
-    let vm = global.bun_vm().as_mut();
+fn on_require_extension_modify_non_function(global: &JSGlobalObject, str: &[u8]) {
+    let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
-    if let Some(prev) = vm.commonjs_custom_extensions.fetch_swap_remove(str) {
+    if let Some(prev) = (vm.commonjs_custom_extensions).with_mut(|it| it.fetch_swap_remove(str)) {
         // `prev.key: Box<[u8]>` — freed on drop.
         if is_built_in {
-            vm.has_mutated_built_in_extensions -= 1;
+            vm.has_mutated_built_in_extensions.update(|n| n - 1);
         }
         // `prev.value` drops here, releasing any held `Strong`.
         drop(prev);
     }
 
-    // PERF: see `on_require_extension_modify`.
-    vm.transpiler.resolver.opts.extra_cjs_extensions = vm
-        .commonjs_custom_extensions
-        .keys()
-        .to_vec()
-        .into_boxed_slice();
-    Ok(())
+    tell_resolver_the_extensions(vm);
+}
+
+pub(crate) fn forget_require_extensions(vm: &VirtualMachine) {
+    drop(vm.commonjs_custom_extensions.take());
+    vm.has_mutated_built_in_extensions.set(0);
+    tell_resolver_the_extensions(vm);
+}
+
+fn tell_resolver_the_extensions(vm: &VirtualMachine) {
+    let extensions = vm.commonjs_custom_extensions.get().keys().into();
+    (vm.transpiler).configure(move |t| t.resolver.opts.extra_cjs_extensions = extensions);
 }
 
 pub fn find_longest_registered_extension<'a>(
@@ -207,7 +191,7 @@ pub fn find_longest_registered_extension<'a>(
             continue;
         }
         let ext = &basename[i..];
-        if let Some(value) = vm.commonjs_custom_extensions.get(ext) {
+        if let Some(value) = vm.commonjs_custom_extensions.get().get(ext) {
             return Some(value);
         }
     }
@@ -222,9 +206,7 @@ extern "C" fn NodeModuleModule__onRequireExtensionModify(
     value: JSValue,
 ) {
     let str_slice = str.to_utf8();
-    if on_require_extension_modify(global, str_slice.slice(), loader, value).is_err() {
-        bun_core::out_of_memory();
-    }
+    on_require_extension_modify(global, str_slice.slice(), loader, value);
 }
 
 #[unsafe(no_mangle)]
@@ -233,7 +215,5 @@ extern "C" fn NodeModuleModule__onRequireExtensionModifyNonFunction(
     str: &BunString,
 ) {
     let str_slice = str.to_utf8();
-    if on_require_extension_modify_non_function(global, str_slice.slice()).is_err() {
-        bun_core::out_of_memory();
-    }
+    on_require_extension_modify_non_function(global, str_slice.slice());
 }

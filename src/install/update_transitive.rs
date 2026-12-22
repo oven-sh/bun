@@ -3,10 +3,11 @@ use std::io::Write as _;
 
 use bstr::BStr;
 use bun_collections::bit_set::Range as BitRange;
-use bun_collections::{DynamicBitSet, index_sort};
+use bun_collections::{DynamicBitSet, IdSet, IdVec, MapEntry, index_sort};
 use bun_core::{Output, UnwrapOrOom as _, pretty, prettyln, strings};
 use bun_semver as Semver;
 
+use crate::Position;
 use crate::audit_fix;
 use crate::dedupe;
 use crate::dependency::{self, Behavior};
@@ -14,20 +15,21 @@ use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, PackageIndexEntry};
 use crate::npm::PackageManifest;
 use crate::package_manager::Options::LogLevel;
-use crate::package_manager::ROOT_PACKAGE_JSON_PATH;
 use crate::package_manager_real::populate_manifest_cache::{self, Packages};
-use crate::package_manager_real::{PackageUpdateInfo, enqueue_dependency_with_main};
+use crate::package_manager_real::{
+    PackageUpdateInfo, WorkspacePackageJSONCache, enqueue_dependency_with_main,
+};
 use crate::update_scope::UpdateScope;
 use crate::{
-    DependencyID, DependencyVersionTag, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
-    PackageNameHash, ResolutionTag, invalid_package_id,
+    DependencyID, DependencyVersionTag, GetJsonOptions, GetJsonResult, OptionalPackageID,
+    PackageID, PackageManager, PackageNameHash, Resolution, ResolutionKind, ResolutionTag,
 };
 
 /// Root/workspace dependency rows as loaded from bun.lock, taken before the differ re-enqueues them.
 #[derive(Default)]
 pub struct DirectDependencies {
     owners: Vec<(PackageID, u32, u32)>,
-    rows: Vec<(PackageNameHash, Behavior, PackageID)>,
+    rows: Vec<(PackageNameHash, Behavior, OptionalPackageID)>,
 }
 
 impl DirectDependencies {
@@ -39,7 +41,7 @@ impl DirectDependencies {
         let resolutions = lockfile.buffers.resolutions.as_slice();
 
         let mut out = DirectDependencies::default();
-        for owner in 0..pkg_res.len() {
+        for owner in pkg_res.ids() {
             if !matches!(
                 pkg_res[owner].tag,
                 ResolutionTag::Root | ResolutionTag::Workspace
@@ -54,25 +56,27 @@ impl DirectDependencies {
                     .zip(res_slices[owner].get(resolutions))
                     .map(|(dep, &resolved)| (dep.name_hash, dep.behavior, resolved)),
             );
-            out.owners.push((
-                owner as PackageID,
-                start as u32,
-                (out.rows.len() - start) as u32,
-            ));
+            out.owners
+                .push((owner, start as u32, (out.rows.len() - start) as u32));
         }
         out
     }
 
-    /// Edges still resolving to the previous package of a direct dependency that moved follow it when their range allows.
-    pub fn redirect_dependents(&self, lockfile: &mut Lockfile) {
-        if self.owners.is_empty() || lockfile.loaded_package_count == 0 {
+    /// Edges on the previous package of a moved direct dependency follow it if their range allows.
+    pub fn redirect_dependents(&self, lockfile: &mut Lockfile, direct_only: bool) {
+        if self.owners.is_empty() || lockfile.loaded_package_count.get() == 0 {
             return;
         }
-        redirect(lockfile, self.moved_pairs(lockfile));
+        redirect(lockfile, self.moved_pairs(lockfile), direct_only);
+    }
+
+    /// Returns the packages that direct dependencies have moved to since the snapshot.
+    pub(crate) fn moved_to(&self, lockfile: &Lockfile) -> Vec<PackageID> {
+        let pairs = self.moved_pairs(lockfile);
+        pairs.into_iter().map(|(_, new)| new).collect()
     }
 
     fn moved_pairs(&self, lockfile: &Lockfile) -> Vec<(PackageID, PackageID)> {
-        let packages_len = lockfile.packages.len();
         let pkg_res = lockfile.packages.items_resolution();
         let name_hashes = lockfile.packages.items_name_hash();
         let dep_slices = lockfile.packages.items_dependencies();
@@ -82,8 +86,7 @@ impl DirectDependencies {
 
         let mut pairs: Vec<(PackageID, PackageID)> = Vec::new();
         for &(owner, start, len) in &self.owners {
-            let owner = owner as usize;
-            if owner >= packages_len {
+            if !pkg_res.has(owner) {
                 continue;
             }
             let rows = &self.rows[start as usize..(start + len) as usize];
@@ -93,7 +96,7 @@ impl DirectDependencies {
                 .iter()
                 .zip(res_slices[owner].get(resolutions));
             for (i, (dep, &new)) in current.enumerate() {
-                let same = |row: &(PackageNameHash, Behavior, PackageID)| {
+                let same = |row: &(PackageNameHash, Behavior, OptionalPackageID)| {
                     row.0 == dep.name_hash && row.1 == dep.behavior
                 };
                 let index = if claimed.is_none() && rows.get(i).is_some_and(same) {
@@ -123,11 +126,27 @@ impl DirectDependencies {
                     k
                 };
                 let old = rows[index].2;
-                if old == new
-                    || (old as usize) >= packages_len
-                    || (new as usize) >= packages_len
-                    || pkg_res[new as usize].tag != ResolutionTag::Npm
-                    || name_hashes[old as usize] != name_hashes[new as usize]
+                if old == new {
+                    continue;
+                }
+                let (Some(old), Some(new)) = (old.within(pkg_res), new.within(pkg_res)) else {
+                    continue;
+                };
+                if pkg_res[new].tag != ResolutionTag::Npm
+                    || name_hashes[old] != name_hashes[new]
+                    // A peer shares the version of a regular dependency of its owner or of the root.
+                    // If that dependency still resolves to `old`, or already resolves to `new`, only
+                    // the peer was rebound and nothing was updated.
+                    || (dep.behavior.is_peer()
+                        && [owner, PackageID::ROOT].into_iter().any(|holder| {
+                            (dep_slices[holder].get(deps).iter())
+                                .zip(res_slices[holder].get(resolutions))
+                                .any(|(other, &kept)| {
+                                    other.name_hash == dep.name_hash
+                                        && !other.behavior.is_peer()
+                                        && (kept == old || kept == new)
+                                })
+                        }))
                 {
                     continue;
                 }
@@ -139,44 +158,33 @@ impl DirectDependencies {
 }
 
 /// One row per `(old, new)` npm pair, with the `(vX available)` hint of the `+` rows.
-fn rows_between(manager: &mut PackageManager, pairs: Vec<(PackageID, PackageID)>) -> Vec<Row> {
+fn rows_between(manager: &PackageManager, pairs: Vec<(PackageID, PackageID)>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(pairs.len());
     for (old, new) in pairs {
-        let (name, from, to) = {
-            let lockfile: &Lockfile = &manager.lockfile;
-            let buf = lockfile.buffers.string_bytes.as_slice();
-            let pkg_res = lockfile.packages.items_resolution();
-            if pkg_res[old as usize].tag != ResolutionTag::Npm {
-                continue;
-            }
-            (
-                Box::<[u8]>::from(lockfile.packages.items_name()[old as usize].slice(buf)),
-                text(pkg_res[old as usize].npm().version.fmt(buf)),
-                text(pkg_res[new as usize].npm().version.fmt(buf)),
-            )
+        let lockfile: &Lockfile = &manager.lockfile;
+        let buf = lockfile.buffers.string_bytes.as_slice();
+        let pkg_res = lockfile.packages.items_resolution();
+        let ResolutionKind::Npm(old_npm) = pkg_res[old].kind() else {
+            continue;
         };
-        let later = later_in_cache(manager, new);
         rows.push(Row {
-            name,
-            from,
-            to,
-            later,
+            name: lockfile.packages.items_name()[old].slice(buf).into(),
+            from: text(old_npm.version.fmt(buf)),
+            to: text(pkg_res[new].npm().version.fmt(buf)),
+            later: later_in_cache(manager, new),
         });
     }
     rows
 }
 
-fn later_in_cache(manager: &mut PackageManager, pkg_id: PackageID) -> Box<[u8]> {
-    let (name, name_hash, resolution) = {
-        let lockfile: &Lockfile = &manager.lockfile;
-        let buf = lockfile.buffers.string_bytes.as_slice();
-        (
-            Box::<[u8]>::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
-            lockfile.packages.items_name_hash()[pkg_id as usize],
-            lockfile.packages.items_resolution()[pkg_id as usize],
-        )
-    };
-    match manager.format_later_version_in_cache(&name, name_hash, &resolution) {
+fn later_in_cache(manager: &PackageManager, pkg_id: PackageID) -> Box<[u8]> {
+    let lockfile: &Lockfile = &manager.lockfile;
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    match manager.format_later_version_in_cache(
+        lockfile.packages.items_name()[pkg_id].slice(buf),
+        lockfile.packages.items_name_hash()[pkg_id],
+        &lockfile.packages.items_resolution()[pkg_id],
+    ) {
         Some(later) => text(later),
         None => Box::default(),
     }
@@ -187,60 +195,63 @@ fn named_pairs(
     lockfile: &Lockfile,
     moved: &[(DependencyID, PackageID)],
 ) -> Vec<(PackageID, PackageID)> {
-    let packages_len = lockfile.packages.len();
     let pkg_res = lockfile.packages.items_resolution();
     let name_hashes = lockfile.packages.items_name_hash();
     let resolutions = lockfile.buffers.resolutions.as_slice();
     moved
         .iter()
-        .map(|&(dep_id, from)| (from, resolutions[dep_id as usize]))
+        .filter_map(|&(dep_id, from)| Some((from, resolutions[dep_id].within(pkg_res)?)))
         .filter(|&(from, to)| {
             from != to
-                && (from as usize) < packages_len
-                && (to as usize) < packages_len
-                && pkg_res[to as usize].tag == ResolutionTag::Npm
-                && name_hashes[from as usize] == name_hashes[to as usize]
+                && pkg_res.has(from)
+                && pkg_res[to].tag == ResolutionTag::Npm
+                && name_hashes[from] == name_hashes[to]
         })
         .collect()
 }
 
 /// Every edge still resolving to an `old` package whose range accepts its `new` npm package is re-pointed at it.
-fn redirect(lockfile: &mut Lockfile, pairs: Vec<(PackageID, PackageID)>) {
+fn redirect(lockfile: &mut Lockfile, pairs: Vec<(PackageID, PackageID)>, direct_only: bool) {
     if pairs.is_empty() {
         return;
     }
-    let mut new_of: Vec<PackageID> = vec![invalid_package_id; lockfile.packages.len()];
+    let transitive_rows = direct_only.then(|| {
+        let mut rows = IdSet::init_empty(lockfile.buffers.dependencies.len()).unwrap_or_oom();
+        for owner in PackageID::range(0..lockfile.packages.len()) {
+            set_rows_of(&mut rows, lockfile, owner);
+        }
+        rows
+    });
+    let mut new_of: IdVec<PackageID, OptionalPackageID> =
+        IdVec::from_elem(OptionalPackageID::NONE, lockfile.packages.len());
     for (old, new) in pairs {
-        let slot = &mut new_of[old as usize];
-        if *slot == invalid_package_id {
-            *slot = new;
+        let slot = &mut new_of[old];
+        if slot.is_none() {
+            *slot = new.into();
         }
     }
 
-    let moved: Vec<(usize, PackageID)> = {
+    let moved: Vec<(DependencyID, PackageID)> = {
         let lockfile: &Lockfile = lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         let pkg_res = lockfile.packages.items_resolution();
         let deps = lockfile.buffers.dependencies.as_slice();
         let mut moved = Vec::new();
-        for (j, &target) in lockfile.buffers.resolutions.iter().enumerate() {
-            let Some(&new) = new_of.get(target as usize) else {
+        for (j, &target) in lockfile.buffers.resolutions.iter_enumerated() {
+            let Some(new) = new_of.get(target).and_then(|new| new.get()) else {
                 continue;
             };
-            if new == invalid_package_id {
-                continue;
-            }
             let dep = &deps[j];
-            if dep.behavior.is_bundled() {
+            if dep.behavior.is_bundled() || transitive_rows.as_ref().is_some_and(|r| r.is_set(j)) {
                 continue;
             }
-            let Some(range) = dedupe::effective_npm_range(lockfile, j as DependencyID, dep) else {
+            let Some(range) = dedupe::effective_npm_range(lockfile, j, dep) else {
                 continue;
             };
             if range
-                .npm()
+                .npm
                 .version
-                .satisfies(pkg_res[new as usize].npm().version, buf, buf)
+                .satisfies(pkg_res[new].npm().version, buf, buf)
             {
                 moved.push((j, new));
             }
@@ -248,7 +259,7 @@ fn redirect(lockfile: &mut Lockfile, pairs: Vec<(PackageID, PackageID)>) {
         moved
     };
     for (j, new) in moved {
-        lockfile.buffers.resolutions[j] = new;
+        lockfile.buffers.resolutions[j] = new.into();
     }
 }
 
@@ -263,8 +274,6 @@ struct Pin {
 #[derive(Default)]
 pub struct TransitiveUpdate {
     pins: Vec<Pin>,
-    /// Kept for `print_plan` when no install summary will print the rows (`--dry-run`, `--lockfile-only`).
-    report: Option<Report>,
 }
 
 impl TransitiveUpdate {
@@ -277,8 +286,8 @@ impl TransitiveUpdate {
             let lockfile = &*manager.lockfile;
             let scope = UpdateScope::of(&*manager);
             let owners = (!scope.is_whole_workspace()).then(|| scope.reachable(lockfile));
-            let mut edges = DynamicBitSet::init_empty(lockfile.buffers.dependencies.len())?;
-            for owner in 0..lockfile.packages.len() {
+            let mut edges = IdSet::init_empty(lockfile.buffers.dependencies.len())?;
+            for owner in PackageID::range(0..lockfile.packages.len()) {
                 if owners.is_none_or(|reachable| reachable.is_set_allow_out_of_bound(owner, false))
                 {
                     set_rows_of(&mut edges, lockfile, owner);
@@ -286,51 +295,32 @@ impl TransitiveUpdate {
             }
             edges
         };
-        let (pins, report) = plan_edges(manager, &edges, direct)?;
-        register_moved(manager, &report.moved)?;
-        let printed_here = manager.options.dry_run || manager.options.lockfile_only;
-        Ok(TransitiveUpdate {
-            pins,
-            report: printed_here.then_some(report),
-        })
+        let (pins, moved) = plan_edges(manager, &edges, direct)?;
+        register_moved(manager, &moved);
+        Ok(TransitiveUpdate { pins })
     }
 
     /// Runs after the differ's own enqueues (including its override/catalog invalidation loops) so the pins win; edges the differ moved off their package are left to it.
-    pub fn enqueue(&self, manager: &mut PackageManager) -> crate::Result<()> {
-        self.enqueue_inner(manager, None)
-    }
-
-    /// Like `enqueue`, also returning the rows it pinned so later invalidation passes leave them alone.
-    pub fn enqueue_tracked(&self, manager: &mut PackageManager) -> crate::Result<DynamicBitSet> {
-        let mut pinned = DynamicBitSet::init_empty(manager.lockfile.buffers.resolutions.len())?;
-        self.enqueue_inner(manager, Some(&mut pinned))?;
-        Ok(pinned)
-    }
-
-    fn enqueue_inner(
-        &self,
-        manager: &mut PackageManager,
-        mut pinned: Option<&mut DynamicBitSet>,
-    ) -> crate::Result<()> {
+    /// Returns the rows it pinned so later invalidation passes leave them alone.
+    pub fn enqueue(&self, manager: &mut PackageManager) -> crate::Result<IdSet<DependencyID>> {
         if self.pins.is_empty() {
-            return Ok(());
+            return Ok(IdSet::default());
         }
+        let mut pinned = IdSet::init_empty(manager.lockfile.buffers.resolutions.len())?;
         let _ = manager.get_cache_directory();
         let _ = manager.get_temporary_directory();
         for pin in &self.pins {
-            if manager.lockfile.buffers.resolutions[pin.dep_id as usize] != pin.from {
+            if manager.lockfile.buffers.resolutions[pin.dep_id] != pin.from {
                 continue;
             }
             match pin.to {
-                Some(to) => audit_fix::enqueue_pinned(manager, pin.dep_id, to)?,
+                Some(to) => audit_fix::enqueue_pinned(manager, pin.dep_id, pin.from, to)?,
                 None => reresolve(manager, pin.dep_id)?,
             }
-            if let Some(pinned) = pinned.as_deref_mut() {
-                pinned.set(pin.dep_id as usize);
-            }
+            pinned.set(pin.dep_id);
             manager.summary.update += 1;
         }
-        Ok(())
+        Ok(pinned)
     }
 
     /// `--dry-run` / `--lockfile-only` have no install summary: once everything is resolved this prints the update rows (transitive plan, moved direct dependencies, `named` moves) and, for a dry run, the count line.
@@ -348,13 +338,13 @@ impl TransitiveUpdate {
             return;
         }
         let dry_run = options.dry_run;
-        let mut rows = self
-            .report
-            .as_ref()
-            .map_or_else(Vec::new, |report| report.rows.clone());
+        // Read back from the resolutions so rows the collapse re-pointed print where they landed.
+        let pinned: Vec<(DependencyID, PackageID)> =
+            self.pins.iter().map(|pin| (pin.dep_id, pin.from)).collect();
         let mut pairs = direct.moved_pairs(&manager.lockfile);
         pairs.extend(named_pairs(&manager.lockfile, named));
-        rows.extend(rows_between(manager, pairs));
+        pairs.extend(named_pairs(&manager.lockfile, &pinned));
+        let mut rows = rows_between(manager, pairs);
         sort_dedup_rows(&mut rows);
         let kept = kept_patched_rows(manager);
         if !dry_run && rows.is_empty() && kept.is_empty() {
@@ -395,7 +385,7 @@ impl TransitiveUpdate {
     pub fn redirect_dependents(&self, lockfile: &mut Lockfile) {
         let moved: Vec<(DependencyID, PackageID)> =
             self.pins.iter().map(|pin| (pin.dep_id, pin.from)).collect();
-        redirect_moved_edges(lockfile, &moved);
+        redirect_moved_edges(lockfile, &moved, false);
     }
 }
 
@@ -409,17 +399,17 @@ pub(crate) fn refresh_children_of(
     }
     let edges = {
         let lockfile = &*manager.lockfile;
-        let mut edges = DynamicBitSet::init_empty(lockfile.buffers.dependencies.len())?;
+        let mut edges = IdSet::init_empty(lockfile.buffers.dependencies.len())?;
         for &owner in package_ids {
-            if (owner as usize) < lockfile.packages.len() {
-                set_rows_of(&mut edges, lockfile, owner as usize);
+            if owner.index() < lockfile.packages.len() {
+                set_rows_of(&mut edges, lockfile, owner);
             }
         }
         edges
     };
-    let (pins, report) = plan_edges(manager, &edges, &DirectDependencies::default())?;
-    register_moved(manager, &report.moved)?;
-    let update = TransitiveUpdate { pins, report: None };
+    let (pins, moved) = plan_edges(manager, &edges, &DirectDependencies::default())?;
+    register_moved(manager, &moved);
+    let update = TransitiveUpdate { pins };
     update.enqueue(manager)?;
     Ok(update
         .pins
@@ -428,12 +418,12 @@ pub(crate) fn refresh_children_of(
         .collect())
 }
 
-/// Only the synchronous resolve sees the cleared peer bit (the manifest callback re-reads the buffer row), so callers fetch the manifest first.
+/// Resolves the row again as if it were not a peer. The row in the lockfile keeps its peer bit.
 fn reresolve(manager: &mut PackageManager, dep_id: DependencyID) -> crate::Result<()> {
-    let mut dep = manager.lockfile.buffers.dependencies[dep_id as usize].clone();
+    let mut dep = manager.lockfile.buffers.dependencies[dep_id].clone();
     dep.behavior = dep.behavior.with(Behavior::PEER, false);
-    manager.lockfile.buffers.resolutions[dep_id as usize] = invalid_package_id;
-    enqueue_dependency_with_main(manager, dep_id, &dep, invalid_package_id, false)
+    manager.lockfile.buffers.resolutions[dep_id] = OptionalPackageID::NONE;
+    enqueue_dependency_with_main(manager, dep_id, &dep, None, false)
 }
 
 /// `bun update <name>`: the `plannable_peer_rows` naming a requested package, re-resolved after their manifests are fetched; each is appended to `moved` for `redirect_moved_edges`, and every package in `moved` is registered so the summary prints its update row.
@@ -445,49 +435,70 @@ pub(crate) fn enqueue_peer_rows(
     if !rows.is_empty() {
         let mut targets: Vec<PackageID> = rows
             .iter()
-            .map(|&row| manager.lockfile.buffers.resolutions[row as usize])
+            .filter_map(|&row| manager.lockfile.buffers.resolutions[row].get())
             .collect();
-        index_sort::sort_indices_unstable(&mut targets, &mut |a, b| a.cmp(&b));
+        index_sort::sort_ids_unstable(&mut targets, |a, b| a.cmp(&b));
         targets.dedup();
         populate_manifest_cache::populate_manifest_cache(manager, Packages::Exact(&targets))?;
         print_log(manager)?;
         for &row in rows {
-            moved.push((row, manager.lockfile.buffers.resolutions[row as usize]));
+            if let Some(from) = manager.lockfile.buffers.resolutions[row].get() {
+                moved.push((row, from));
+            }
             reresolve(manager, row)?;
         }
     }
     let mut from: Vec<PackageID> = moved.iter().map(|&(_, from)| from).collect();
-    index_sort::sort_indices_unstable(&mut from, &mut |a, b| a.cmp(&b));
+    index_sort::sort_ids_unstable(&mut from, |a, b| a.cmp(&b));
     from.dedup();
-    register_moved(manager, &from)
+    register_moved(manager, &from);
+    Ok(())
 }
 
-/// Pending log lines go to stderr; `--silent` drops everything but errors.
+/// Pending log lines go to stderr; `--silent` drops everything but errors. An error among them fails the install here, because the reset below hides it from `install_with_manager`.
 fn print_log(manager: &PackageManager) -> crate::Result<()> {
-    let log = manager.log_mut();
-    if manager.options.log_level != LogLevel::Silent || log.has_errors() {
-        log.print(core::ptr::from_mut(Output::error_writer()))?;
+    let log = manager.log;
+    let failed = log.has_errors();
+    if manager.options.log_level != LogLevel::Silent || failed {
+        log.print(Output::error_writer())?;
     }
     log.reset();
+    if failed {
+        return Err(crate::Error::InstallFailed);
+    }
     Ok(())
 }
 
 /// `moved` pairs an invalidated edge with the package it used to resolve to; every other edge still on that package follows it to the edge's new npm resolution when its range allows.
-pub(crate) fn redirect_moved_edges(lockfile: &mut Lockfile, moved: &[(DependencyID, PackageID)]) {
+pub(crate) fn redirect_moved_edges(
+    lockfile: &mut Lockfile,
+    moved: &[(DependencyID, PackageID)],
+    direct_only: bool,
+) {
     let pairs: Vec<(PackageID, PackageID)> = {
         let pkg_res = lockfile.packages.items_resolution();
         let resolutions = lockfile.buffers.resolutions.as_slice();
         moved
             .iter()
-            .map(|&(dep_id, from)| (from, resolutions[dep_id as usize]))
-            .filter(|&(from, to)| {
-                to != from
-                    && (to as usize) < pkg_res.len()
-                    && pkg_res[to as usize].tag == ResolutionTag::Npm
-            })
+            .filter_map(|&(dep_id, from)| Some((from, resolutions[dep_id].within(pkg_res)?)))
+            .filter(|&(from, to)| to != from && pkg_res[to].tag == ResolutionTag::Npm)
             .collect()
     };
-    redirect(lockfile, pairs);
+    redirect(lockfile, pairs, direct_only);
+}
+
+/// The package of `cleaned` with the name and the resolution of the package `old_id` of `before_clean`. `None` if the clean dropped it.
+pub(crate) fn package_after_clean(
+    before_clean: &Lockfile,
+    cleaned: &Lockfile,
+    old_id: PackageID,
+) -> Option<PackageID> {
+    let old_res = before_clean.packages.items_resolution().get(old_id)?;
+    let old_buf = before_clean.buffers.string_bytes.as_slice();
+    let new_res = cleaned.packages.items_resolution();
+    let new_buf = cleaned.buffers.string_bytes.as_slice();
+    let named = cleaned.packages_named(before_clean.packages.items_name_hash()[old_id]);
+    (named.iter().copied()).find(|&id| new_res[id].eql(old_res, new_buf, old_buf))
 }
 
 /// Packages of `cleaned` that the `moved` edges of `before_clean` resolved to, for seeding the security scan.
@@ -496,36 +507,12 @@ pub(crate) fn moved_targets_after_clean(
     cleaned: &Lockfile,
     moved: &[(DependencyID, PackageID)],
 ) -> Vec<PackageID> {
-    if moved.is_empty() {
-        return Vec::new();
-    }
     let old_resolutions = before_clean.buffers.resolutions.as_slice();
-    let old_name_hashes = before_clean.packages.items_name_hash();
-    let old_res = before_clean.packages.items_resolution();
-    let old_buf = before_clean.buffers.string_bytes.as_slice();
-    let new_res = cleaned.packages.items_resolution();
-    let new_buf = cleaned.buffers.string_bytes.as_slice();
-
-    let mut targets: Vec<PackageID> = Vec::new();
-    for &(dep_id, _) in moved {
-        let Some(&old_id) = old_resolutions.get(dep_id as usize) else {
-            continue;
-        };
-        if (old_id as usize) >= old_res.len() {
-            continue;
-        }
-        let Some(entry) = cleaned.package_index.get(&old_name_hashes[old_id as usize]) else {
-            continue;
-        };
-        if let Some(&id) = entry
-            .as_slice()
-            .iter()
-            .find(|&&c| new_res[c as usize].eql(&old_res[old_id as usize], new_buf, old_buf))
-        {
-            targets.push(id);
-        }
-    }
-    targets
+    let old_pkg_res = before_clean.packages.items_resolution();
+    (moved.iter())
+        .filter_map(|&(dep_id, _)| old_resolutions.get(dep_id)?.within(old_pkg_res))
+        .filter_map(|old_id| package_after_clean(before_clean, cleaned, old_id))
+        .collect()
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -537,20 +524,10 @@ struct Row {
     later: Box<[u8]>,
 }
 
-#[derive(Default)]
-struct Report {
-    rows: Vec<Row>,
-    /// Pre-clean ids of the instances at least one row moves away from.
-    moved: Vec<PackageID>,
-}
-
 /// Registers each npm package of `moved` (pre-clean ids) like a `bun update <name>` request so the install summary prints its update row; a name with several moving instances keeps its lowest original.
-pub(crate) fn register_moved(
-    manager: &mut PackageManager,
-    moved: &[PackageID],
-) -> crate::Result<()> {
+pub(crate) fn register_moved(manager: &mut PackageManager, moved: &[PackageID]) {
     if moved.is_empty() {
-        return Ok(());
+        return;
     }
     let lockfile: &Lockfile = &manager.lockfile;
     let updating = &mut manager.updating_packages;
@@ -558,13 +535,13 @@ pub(crate) fn register_moved(
     let names = lockfile.packages.items_name();
     let res = lockfile.packages.items_resolution();
     for &pkg_id in moved {
-        if (pkg_id as usize) >= res.len() || res[pkg_id as usize].tag != ResolutionTag::Npm {
+        let Some(ResolutionKind::Npm(npm)) = res.get(pkg_id).map(Resolution::kind) else {
             continue;
-        }
-        let current = res[pkg_id as usize].npm().version;
-        let entry = updating.get_or_put(names[pkg_id as usize].slice(buf))?;
-        if entry.found_existing {
-            let info = &*entry.value_ptr;
+        };
+        let current = npm.version;
+        let entry = updating.entry_ref(names[pkg_id].slice(buf));
+        if let MapEntry::Occupied(existing) = &entry {
+            let info = existing.get();
             let keep = !info.original_version_literal.is_empty()
                 || info.original_version.is_some_and(|original| {
                     original.order(current, &info.original_version_string_buf, buf)
@@ -574,17 +551,10 @@ pub(crate) fn register_moved(
                 continue;
             }
         }
-        let mut tag_buf =
-            vec![0u8; current.tag.pre.len() + current.tag.build.len()].into_boxed_slice();
-        let original = current.clone_into(buf, &mut tag_buf, &mut 0);
-        *entry.value_ptr = PackageUpdateInfo {
-            original_version_literal: Box::default(),
-            written_back: false,
-            original_version_string_buf: tag_buf,
-            original_version: Some(original),
-        };
+        entry
+            .insert(PackageUpdateInfo::default())
+            .set_original_version(current, buf);
     }
-    Ok(())
 }
 
 fn text(value: impl core::fmt::Display) -> Box<[u8]> {
@@ -594,7 +564,7 @@ fn text(value: impl core::fmt::Display) -> Box<[u8]> {
 }
 
 fn sort_dedup_rows(rows: &mut Vec<Row>) {
-    index_sort::sort_vec_unstable_by(rows, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(rows, |a, b| a.cmp(b));
     rows.dedup_by(|a, b| a.name == b.name && a.from == b.from && a.to == b.to);
 }
 
@@ -632,9 +602,9 @@ pub fn pretty_update_row(name: &[u8], from: &[u8], to: &[u8], downgrade: bool) {
     pretty!(
         "<b>{}<r> <d>{} {}<r> <b><cyan>{}<r>",
         BStr::new(name),
-        BStr::new(from),
+        bun_core::fmt::escape_control_chars(from),
         glyphs.arrow,
-        BStr::new(to)
+        bun_core::fmt::escape_control_chars(to)
     );
 }
 
@@ -651,7 +621,7 @@ fn print_rows(rows: &[Row]) {
 /// `name@version` of every drained `manager.kept_patched` id (pre-clean) whose rows would allow something newer, with that version.
 fn kept_patched_rows(manager: &mut PackageManager) -> Vec<Row> {
     let mut kept = core::mem::take(&mut manager.kept_patched);
-    index_sort::sort_indices_unstable(&mut kept, &mut |a, b| a.cmp(&b));
+    index_sort::sort_ids_unstable(&mut kept, |a, b| a.cmp(&b));
     kept.dedup();
     let mut rows = Vec::new();
     for id in kept {
@@ -661,9 +631,9 @@ fn kept_patched_rows(manager: &mut PackageManager) -> Vec<Row> {
         let lockfile: &Lockfile = &manager.lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         rows.push(Row {
-            name: Box::from(lockfile.packages.items_name()[id as usize].slice(buf)),
+            name: Box::from(lockfile.packages.items_name()[id].slice(buf)),
             from: text(
-                lockfile.packages.items_resolution()[id as usize]
+                lockfile.packages.items_resolution()[id]
                     .npm()
                     .version
                     .fmt(buf),
@@ -697,7 +667,7 @@ fn print_kept_rows(rows: &[Row]) {
     }
 }
 
-/// Once after resolution, before the lockfile is cleaned: the patched packages a move was held back for, rendered for the install summary (`tree_printer` flushes `kept_patched_text` after the update rows); `print_plan` prints them itself when it runs first.
+/// Once after resolution, before the lockfile is cleaned: the patched packages a move was held back for, rendered for the install summary (`tree_printer` prints `kept_patched_text` after the update rows); `print_plan` prints them itself when it runs first.
 pub(crate) fn print_kept_patched(manager: &mut PackageManager) {
     if manager.kept_patched.is_empty() {
         return;
@@ -710,40 +680,151 @@ pub(crate) fn print_kept_patched(manager: &mut PackageManager) {
     manager.kept_patched_text = render_kept_rows(&rows);
 }
 
-/// After `bun update` cleaned the lockfile: one warning per root `patchedDependencies` key whose `name@version` no longer names an installed npm package.
+/// `bun update`, once everything is resolved: a dependency whose source could not be read kept the package of bun.lock (`Scratch::refreshing`), which the warning about the failed read does not say. Each such package gets the line that `warn_unchecked` prints for a package whose manifest could not be fetched. A command that has failed by now saves nothing, and gets no such line.
+pub(crate) fn warn_unchecked_sources(manager: &PackageManager) {
+    if manager.subcommand != crate::Subcommand::Update
+        || manager.log.has_errors()
+        || manager.update_requests.iter().any(|request| request.failed)
+    {
+        return;
+    }
+    let lockfile = &*manager.lockfile;
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let mut kept: Vec<(&[u8], Box<[u8]>)> = (lockfile.kept_without_refresh().iter())
+        .map(|&id| {
+            let resolution = &lockfile.packages.items_resolution()[id];
+            (
+                lockfile.packages.items_name()[id].slice(buf),
+                text(resolution.fmt(buf, bun_core::fmt::PathSep::Posix)),
+            )
+        })
+        .collect();
+    index_sort::sort_slice_unstable_by(&mut kept, |a, b| a.cmp(b));
+    let log = manager.log;
+    for (name, resolution) in kept {
+        log.add_warning_fmt(
+            None,
+            bun_ast::Loc::EMPTY,
+            format_args!(
+                "{}@{} was not checked for updates",
+                bun_core::fmt::for_terminal(BStr::new(name)),
+                bun_core::fmt::for_terminal(BStr::new(&resolution)),
+            ),
+        );
+    }
+}
+
+/// Returns the source of the root package.json and its `patchedDependencies` object.
+fn root_patched_dependencies<'a>(
+    cache: &'a mut WorkspacePackageJSONCache,
+    log: &bun_ast::Log,
+    root_package_json_path: &[u8],
+    root_dir: &[u8],
+) -> Option<(&'a bun_ast::Source<'a>, bun_ast::Expr)> {
+    // Auto-install does not call `init`, so the path is empty. It uses the package.json next to the
+    // lockfile that it loaded.
+    let path = if root_package_json_path.is_empty() {
+        bun_paths::Path::resolve(&[root_dir, b"package.json"])
+    } else {
+        bun_paths::Path::from(root_package_json_path)
+    };
+    let opts = GetJsonOptions {
+        init_reset_store: false,
+        ..Default::default()
+    };
+    let GetJsonResult::Entry(entry) = cache.get_with_path(log, &path, opts) else {
+        return None;
+    };
+    let patched = entry.root.get_object(b"patchedDependencies")?;
+    Some((&entry.source, patched))
+}
+
+/// The `patchedDependencies` keys, read from the root package.json because the lockfile only stores
+/// their hashes.
+pub(crate) fn patched_dependency_keys(manager: &mut PackageManager) -> Vec<Box<[u8]>> {
+    let log = manager.log;
+    let path = manager.root_package_json_path.as_bytes();
+    let root_dir = manager.root_dir.dir;
+    let Some((_, patched)) = root_patched_dependencies(
+        &mut manager.workspace_package_json_cache,
+        log,
+        path,
+        root_dir,
+    ) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<Box<[u8]>> = Vec::with_capacity(patched.property_count());
+    patched.for_each_property(|key, _, _| keys.push(Box::from(key)));
+    keys
+}
+
+/// A `patchedDependencies` key without a version matches no package, so its patch is never applied.
+#[cold]
+fn warn_patch_key_without_version(
+    log: &bun_ast::Log,
+    source: &bun_ast::Source,
+    key_loc: bun_ast::Loc,
+    name: &[u8],
+    lockfile: &Lockfile,
+) {
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let installed: &[PackageID] = lockfile
+        .package_index
+        .get(&Semver::string::Builder::string_hash(name))
+        .map_or(&[], PackageIndexEntry::as_slice);
+    let mut keys: Vec<u8> = Vec::new();
+    for &id in installed {
+        let resolution = &lockfile.packages.items_resolution()[id];
+        let separator = if keys.is_empty() { "" } else { ", " };
+        let _ = write!(
+            keys,
+            "{separator}{}@{}",
+            BStr::new(name),
+            resolution.fmt(buf, bun_core::fmt::PathSep::Posix)
+        );
+    }
+    if keys.is_empty() {
+        let _ = write!(keys, "{}@<version>", BStr::new(name));
+    }
+    log.add_range_warning_fmt(
+        Some(source),
+        source.range_of_string(key_loc),
+        format_args!(
+            "patchedDependencies keys need a version: {}",
+            bun_core::fmt::for_terminal(BStr::new(&keys))
+        ),
+    );
+}
+
+/// Runs after the lockfile is cleaned. Prints one warning per `patchedDependencies` key that
+/// doesn't match an installed package.
 pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
     if manager.lockfile.patched_dependencies.count() == 0
         || manager.options.log_level == LogLevel::Silent
     {
         return;
     }
-    let keys: Vec<Box<[u8]>> = {
-        let log = manager.log_mut();
-        // SAFETY: written once inside `PackageManager::init` on this thread; only read afterwards.
-        let path: &[u8] = unsafe { ROOT_PACKAGE_JSON_PATH.read() }.as_bytes();
-        let opts = GetJsonOptions {
-            init_reset_store: false,
-            ..Default::default()
-        };
-        let GetJsonResult::Entry(entry) = manager
-            .workspace_package_json_cache
-            .get_with_path(log, path, opts)
-        else {
-            return;
-        };
-        let Some(patched) = entry.root.get_object(b"patchedDependencies") else {
-            return;
-        };
-        let mut keys: Vec<Box<[u8]>> = Vec::with_capacity(patched.property_count());
-        patched.for_each_property(|key, _, _| keys.push(Box::from(key)));
-        keys
+    let log = manager.log;
+    let path = manager.root_package_json_path.as_bytes();
+    let root_dir = manager.root_dir.dir;
+    let Some((source, patched)) = root_patched_dependencies(
+        &mut manager.workspace_package_json_cache,
+        log,
+        path,
+        root_dir,
+    ) else {
+        return;
     };
+    let mut keys: Vec<(Box<[u8]>, bun_ast::Loc)> = Vec::with_capacity(patched.property_count());
+    patched.for_each_property(|key, loc, _| keys.push((Box::from(key), loc)));
 
     let lockfile: &Lockfile = &manager.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
     let pkg_res = lockfile.packages.items_resolution();
-    for key in keys {
-        let Some(at) = strings::last_index_of_char(&key, b'@').filter(|&at| at > 0) else {
+    for (key, key_loc) in keys {
+        // Split at the first `@` after the scope's. A URL in place of the version can contain more.
+        let Some(at) = strings::index_of_char_pos(&key, b'@', 1) else {
+            warn_patch_key_without_version(log, source, key_loc, &key, lockfile);
             continue;
         };
         let Some(patch) = lockfile
@@ -757,16 +838,17 @@ pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
             .package_index
             .get(&Semver::string::Builder::string_hash(name))
             .map_or(&[], PackageIndexEntry::as_slice);
+        // `file:` folders, `link:` dependencies and workspaces are never patched.
         if installed
             .iter()
-            .any(|&id| pkg_res[id as usize].tag != ResolutionTag::Npm)
+            .any(|&id| !pkg_res[id].can_enqueue_install_task())
         {
             continue;
         }
         let mut now: Vec<u8> = Vec::new();
         let mut still_applies = false;
         for &id in installed {
-            let current = text(pkg_res[id as usize].npm().version.fmt(buf));
+            let current = text(pkg_res[id].fmt(buf, bun_core::fmt::PathSep::Posix));
             if &*current == version {
                 still_applies = true;
                 break;
@@ -782,15 +864,15 @@ pub(crate) fn warn_orphaned_patches(manager: &mut PackageManager) {
         if now.is_empty() {
             bun_core::warn!(
                 "{} no longer applies ({} is no longer installed)",
-                BStr::new(patch.path.slice(buf)),
-                BStr::new(name)
+                bun_core::fmt::escape_control_chars(patch.path.slice(buf)),
+                bun_core::fmt::EscapeControlChars(BStr::new(name))
             );
         } else {
             bun_core::warn!(
                 "{} no longer applies ({} is now {})",
-                BStr::new(patch.path.slice(buf)),
-                BStr::new(name),
-                BStr::new(&now)
+                bun_core::fmt::escape_control_chars(patch.path.slice(buf)),
+                bun_core::fmt::EscapeControlChars(BStr::new(name)),
+                bun_core::fmt::for_terminal(BStr::new(&now))
             );
         }
     }
@@ -804,19 +886,17 @@ fn newest_allowed(manager: &mut PackageManager, pkg_id: PackageID) -> Option<Box
     let excludes = manager.options.minimum_release_age_excludes;
     let lockfile: &Lockfile = &manager.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let pkg = pkg_id as usize;
     let res = lockfile.packages.items_resolution();
-    if pkg >= res.len() || res[pkg].tag != ResolutionTag::Npm {
+    let ResolutionKind::Npm(npm) = res.get(pkg_id)?.kind() else {
         return None;
-    }
-    let current = res[pkg].npm().version;
-    let name = lockfile.packages.items_name()[pkg].slice(buf);
-    let manifest: &PackageManifest = manager.manifests.by_name_hash_allow_expired(
+    };
+    let current = npm.version;
+    let name = lockfile.packages.items_name()[pkg_id].slice(buf);
+    let (manifest, _) = manager.manifests.by_name_hash_allow_expired(
         cache_ctx,
         manager.options.scope_for_package_name(name),
         name,
-        lockfile.packages.items_name_hash()[pkg],
-        Some(&mut false),
+        lockfile.packages.items_name_hash()[pkg_id],
         min_age.is_some(),
     )?;
     let manifest_buf: &[u8] = &manifest.string_buf;
@@ -824,18 +904,23 @@ fn newest_allowed(manager: &mut PackageManager, pkg_id: PackageID) -> Option<Box
     let rows = lockfile
         .buffers
         .dependencies
-        .iter()
-        .zip(lockfile.buffers.resolutions.iter())
-        .enumerate();
-    for (dep_id, (dep, &target)) in rows {
+        .iter_enumerated()
+        .zip(lockfile.buffers.resolutions.iter());
+    for ((dep_id, dep), &target) in rows {
         if target != pkg_id || dep.behavior.is_bundled() {
             continue;
         }
-        let Some(range) = dedupe::effective_npm_range(lockfile, dep_id as DependencyID, dep) else {
+        let Some(range) = dedupe::effective_npm_range(lockfile, dep_id, dep) else {
             continue;
         };
         let Some(found) = manifest
-            .find_best_version_with_filter(&range.npm().version, buf, min_age, excludes)
+            .find_for_range(
+                range.literal.slice(buf),
+                &range.npm.version,
+                buf,
+                min_age,
+                excludes,
+            )
             .unwrap()
         else {
             continue;
@@ -860,47 +945,47 @@ fn warn_unchecked(
     if unchecked.is_empty() {
         return;
     }
-    let log = manager.log_mut();
+    let log = manager.log;
     let silent = manager.options.log_level == LogLevel::Silent;
-    let mut used = DynamicBitSet::init_empty(log.msgs.len()).unwrap_or_oom();
-    for (name, version) in unchecked {
-        let reason = log
-            .msgs
-            .iter()
-            .enumerate()
-            .skip(msgs_before)
-            .find(|(_, msg)| msg.kind == bun_ast::Kind::Warn && mentions(&msg.data.text, name));
-        if let Some((i, _)) = reason {
-            used.set(i);
+    log.msgs.with_taken(|msgs| {
+        let mut used = DynamicBitSet::init_empty(msgs.len()).unwrap_or_oom();
+        for (name, version) in unchecked {
+            let reason =
+                msgs.iter().enumerate().skip(msgs_before).find(|(_, msg)| {
+                    msg.kind == bun_ast::Kind::Warn && mentions(&msg.data.text, name)
+                });
+            if let Some((i, _)) = reason {
+                used.set(i);
+            }
+            if silent {
+                continue;
+            }
+            match reason {
+                Some((_, msg)) => bun_core::warn!(
+                    "{}@{} was not checked for updates: {}",
+                    BStr::new(name),
+                    BStr::new(version),
+                    BStr::new(&msg.data.text)
+                ),
+                None => bun_core::warn!(
+                    "{}@{} was not checked for updates",
+                    BStr::new(name),
+                    BStr::new(version)
+                ),
+            }
         }
-        if silent {
-            continue;
+        let consumed = used.count();
+        if consumed == 0 {
+            return;
         }
-        match reason {
-            Some((_, msg)) => bun_core::warn!(
-                "{}@{} was not checked for updates: {}",
-                BStr::new(name),
-                BStr::new(version),
-                BStr::new(&msg.data.text)
-            ),
-            None => bun_core::warn!(
-                "{}@{} was not checked for updates",
-                BStr::new(name),
-                BStr::new(version)
-            ),
-        }
-    }
-    let consumed = used.count();
-    if consumed == 0 {
-        return;
-    }
-    let mut i = 0usize;
-    log.msgs.retain(|_| {
-        let keep = !used.is_set(i);
-        i += 1;
-        keep
+        let mut i = 0usize;
+        msgs.retain(|_| {
+            let keep = !used.is_set(i);
+            i += 1;
+            keep
+        });
+        log.warnings.update(|n| n.saturating_sub(consumed as u32));
     });
-    log.warnings = log.warnings.saturating_sub(consumed as u32);
 }
 
 /// The fetch failures name the package as a URL segment (`/` + name, `/` encoded as `%2f`) or after `manifest `, followed by a space, an escape, or the end.
@@ -943,7 +1028,7 @@ struct Instance {
 }
 
 /// Workspace-owned rows belong to the differ; rows it orphaned by re-parsing a workspace belong to nobody.
-fn set_rows_of(edges: &mut DynamicBitSet, lockfile: &Lockfile, owner: usize) {
+fn set_rows_of(edges: &mut IdSet<DependencyID>, lockfile: &Lockfile, owner: PackageID) {
     let slice = lockfile.packages.items_dependencies()[owner];
     if slice.len == 0
         || matches!(
@@ -953,102 +1038,100 @@ fn set_rows_of(edges: &mut DynamicBitSet, lockfile: &Lockfile, owner: usize) {
     {
         return;
     }
-    edges.set_range_value(
-        BitRange {
-            start: slice.begin() as usize,
-            end: slice.end() as usize,
-        },
-        true,
-    );
+    edges.set_range_value(slice.at(0)..slice.at(slice.len as usize), true);
 }
 
 /// Peer rows of non-workspace packages whose target nothing depends on outright: the peer is the package's only reason to exist, so an update re-resolves it instead of following a provider.
 pub(crate) fn plannable_peer_rows(
     lockfile: &Lockfile,
     direct: &DirectDependencies,
-) -> DynamicBitSet {
-    let packages_len = lockfile.packages.len();
+) -> IdSet<DependencyID> {
     let pkg_res = lockfile.packages.items_resolution();
     let dep_slices = lockfile.packages.items_dependencies();
     let res_slices = lockfile.packages.items_resolutions();
     let deps = lockfile.buffers.dependencies.as_slice();
     let resolutions = lockfile.buffers.resolutions.as_slice();
 
-    let mut providers = DynamicBitSet::init_empty(packages_len).unwrap_or_oom();
+    let mut providers = IdSet::<PackageID>::init_empty(pkg_res.len()).unwrap_or_oom();
     for &(_, behavior, resolved) in &direct.rows {
-        if !behavior.is_peer() && (resolved as usize) < packages_len {
-            providers.set(resolved as usize);
+        if !behavior.is_peer()
+            && let Some(resolved) = resolved.within(pkg_res)
+        {
+            providers.set(resolved);
         }
     }
-    for owner in 0..packages_len {
+    for owner in pkg_res.ids() {
         let owned = dep_slices[owner]
             .get(deps)
             .iter()
             .zip(res_slices[owner].get(resolutions));
         for (dep, &resolved) in owned {
-            if !dep.behavior.is_peer() && (resolved as usize) < packages_len {
-                providers.set(resolved as usize);
+            if !dep.behavior.is_peer()
+                && let Some(resolved) = resolved.within(pkg_res)
+            {
+                providers.set(resolved);
             }
         }
     }
 
-    let mut rows = DynamicBitSet::init_empty(deps.len()).unwrap_or_oom();
-    for owner in 0..packages_len {
+    let mut rows = IdSet::init_empty(deps.len()).unwrap_or_oom();
+    for owner in pkg_res.ids() {
         if matches!(
             pkg_res[owner].tag,
             ResolutionTag::Root | ResolutionTag::Workspace
         ) {
             continue;
         }
-        let first = dep_slices[owner].begin() as usize;
-        let owned = dep_slices[owner]
+        let slice = dep_slices[owner];
+        let owned = slice
             .get(deps)
             .iter()
             .zip(res_slices[owner].get(resolutions));
         for (i, (dep, &resolved)) in owned.enumerate() {
             if dep.behavior.is_peer()
                 && !dep.behavior.is_optional_peer()
-                && (resolved as usize) < packages_len
-                && !providers.is_set(resolved as usize)
+                && let Some(resolved) = resolved.within(pkg_res)
+                && !providers.is_set(resolved)
             {
-                rows.set(first + i);
+                rows.set(slice.at(i));
             }
         }
     }
     rows
 }
 
-/// `edges` selects the rows to plan; each moves to the newest release its (post-override/catalog) range allows, or follows its dist-tag.
+/// Also returns the pre-clean ids of the instances at least one row moves away from.
 fn plan_edges(
     manager: &mut PackageManager,
-    edges: &DynamicBitSet,
+    edges: &IdSet<DependencyID>,
     direct: &DirectDependencies,
-) -> crate::Result<(Vec<Pin>, Report)> {
+) -> crate::Result<(Vec<Pin>, Vec<PackageID>)> {
     let mut instances: Vec<Instance> = Vec::new();
     let mut kept: Vec<PackageID> = Vec::new();
     {
         let lockfile = &*manager.lockfile;
         let res = lockfile.packages.items_resolution();
         let has_patches = lockfile.patched_dependencies.count() > 0;
-        const SKIP: u32 = u32::MAX - 1;
-        let mut instance_of: Vec<u32> = vec![u32::MAX; res.len()];
+        let mut instance_of: IdVec<PackageID, Option<Position>> = IdVec::from_elem(None, res.len());
 
         let no_overrides = lockfile.overrides.is_empty();
         let buf = lockfile.buffers.string_bytes.as_slice();
         let pkg_names = lockfile.packages.items_name();
         let deps = lockfile.buffers.dependencies.as_slice();
         let resolutions = lockfile.buffers.resolutions.as_slice();
-        let mut plannable_peers: Option<DynamicBitSet> = None;
-        let mut set_edges = edges.iterator::<true, true>();
-        while let Some(dep_id) = set_edges.next() {
+        let mut plannable_peers: Option<IdSet<DependencyID>> = None;
+        for dep_id in edges.iter() {
             let Some(&target) = resolutions.get(dep_id) else {
                 break;
             };
-            let Some(&slot) = instance_of.get(target as usize) else {
+            let Some(target) = target.within(res) else {
+                continue;
+            };
+            let ResolutionKind::Npm(npm) = res[target].kind() else {
                 continue;
             };
             let dep = &deps[dep_id];
-            if slot == SKIP || dep.behavior.is_bundled() {
+            if dep.behavior.is_bundled() {
                 continue;
             }
             if dep.behavior.is_peer()
@@ -1058,14 +1141,7 @@ fn plan_edges(
             {
                 continue;
             }
-            let instance = if slot != u32::MAX {
-                slot
-            } else {
-                let pkg_id = target as usize;
-                if res[pkg_id].tag != ResolutionTag::Npm {
-                    instance_of[pkg_id] = SKIP;
-                    continue;
-                }
+            let instance = *instance_of[target].get_or_insert_with(|| {
                 let held = has_patches
                     && lockfile.patched_dependencies.contains(
                         &Semver::string::Builder::string_hash(&dedupe::label(lockfile, target)),
@@ -1073,21 +1149,19 @@ fn plan_edges(
                 if held {
                     kept.push(target);
                 }
-                instance_of[pkg_id] = instances.len() as u32;
                 instances.push(Instance {
                     pkg_id: target,
-                    current: res[pkg_id].npm().version,
+                    current: npm.version,
                     wants: Vec::new(),
                     held,
                 });
-                instance_of[pkg_id]
-            };
-            let dep_id = dep_id as DependencyID;
-            let inst = &mut instances[instance as usize];
+                Position::new(instances.len() - 1)
+            });
+            let inst = &mut instances[instance.index()];
             let literal = (no_overrides
-                && match dep.version.tag {
-                    DependencyVersionTag::Npm => !dep.version.npm().is_alias,
-                    DependencyVersionTag::DistTag => true,
+                && match &dep.version.value {
+                    dependency::Value::Npm(npm) => !npm.is_alias,
+                    dependency::Value::DistTag(_) => true,
                     _ => false,
                 })
             .then_some(dep.version.literal);
@@ -1102,12 +1176,12 @@ fn plan_edges(
             let Some(version) = dedupe::effective_version(lockfile, dep_id, dep) else {
                 continue;
             };
-            let names = match version.tag {
-                DependencyVersionTag::Npm => version.npm().name,
-                DependencyVersionTag::DistTag => version.dist_tag().name,
+            let names = match &version.value {
+                dependency::Value::Npm(npm) => npm.name,
+                dependency::Value::DistTag(dist_tag) => dist_tag.name,
                 _ => continue,
             };
-            if !names.eql(pkg_names[inst.pkg_id as usize], buf, buf) {
+            if !names.eql(pkg_names[inst.pkg_id], buf, buf) {
                 continue;
             }
             inst.wants.push(Want {
@@ -1122,11 +1196,11 @@ fn plan_edges(
     }
     instances.retain(|inst| !inst.wants.is_empty());
     if instances.is_empty() {
-        return Ok((Vec::new(), Report::default()));
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let ids: Vec<PackageID> = instances.iter().map(|inst| inst.pkg_id).collect();
-    let msgs_before = manager.log_mut().msgs.len();
+    let msgs_before = manager.log.msgs.len();
     populate_manifest_cache::populate_manifest_cache(manager, Packages::Exact(&ids))?;
 
     let cache_ctx = manager.manifest_disk_cache_ctx();
@@ -1136,7 +1210,7 @@ fn plan_edges(
     let pkg_names = manager.lockfile.packages.items_name();
 
     let mut pins: Vec<Pin> = Vec::new();
-    let mut report = Report::default();
+    let mut moved: Vec<PackageID> = Vec::new();
     let mut unchecked: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::new();
     // Non-inline prerelease strings of planned versions live in the manifest buffer; copied into the lockfile's below.
     let mut pre_strings: Vec<(core::ops::Range<usize>, u64, Box<[u8]>)> = Vec::new();
@@ -1144,16 +1218,13 @@ fn plan_edges(
         if inst.held {
             continue;
         }
-        let name = pkg_names[inst.pkg_id as usize].slice(buf);
-        let mut expired = false;
+        let name = pkg_names[inst.pkg_id].slice(buf);
         let scope = manager.options.scope_for_package_name(name);
-        let Some(manifest) = manager.manifests.by_name_allow_expired(
-            cache_ctx,
-            scope,
-            name,
-            Some(&mut expired),
-            min_age.is_some(),
-        ) else {
+        let Some((manifest, _)) =
+            manager
+                .manifests
+                .by_name_allow_expired(cache_ctx, scope, name, min_age.is_some())
+        else {
             let entry = (Box::from(name), text(inst.current.fmt(buf)));
             if !unchecked.contains(&entry) {
                 unchecked.push(entry);
@@ -1162,12 +1233,11 @@ fn plan_edges(
         };
         let manifest: &PackageManifest = manifest;
         let manifest_buf: &[u8] = &manifest.string_buf;
-        let rows_before = report.rows.len();
+        let pins_before = pins.len();
         for want in &inst.wants {
-            let (v, to, later) = if want.version.tag == DependencyVersionTag::Npm {
-                let range = &want.version.npm().version;
+            let to = if want.version.tag() == DependencyVersionTag::Npm {
                 let Some(found) = manifest
-                    .find_best_version_with_filter(range, buf, min_age, excludes)
+                    .find_for_dependency(&want.version, buf, min_age, excludes)
                     .unwrap()
                 else {
                     continue;
@@ -1184,11 +1254,10 @@ fn plan_edges(
                         Box::from(v.tag.pre.slice(manifest_buf)),
                     ));
                 }
-                (v, Some(v), later_than(manifest, v, min_age, excludes))
+                Some(v)
             } else {
-                let tag = want.version.dist_tag().tag.slice(buf);
                 let Some(found) = manifest
-                    .find_by_dist_tag_with_filter(tag, min_age, excludes)
+                    .find_for_dependency(&want.version, buf, min_age, excludes)
                     .unwrap()
                 else {
                     continue;
@@ -1196,25 +1265,19 @@ fn plan_edges(
                 if found.version.order(inst.current, manifest_buf, buf) == Ordering::Equal {
                     continue;
                 }
-                (found.version, None, Box::default())
+                None
             };
             pins.extend(want.dep_ids.iter().map(|&dep_id| Pin {
                 dep_id,
                 from: inst.pkg_id,
                 to,
             }));
-            report.rows.push(Row {
-                name: Box::from(name),
-                from: text(inst.current.fmt(buf)),
-                to: text(v.fmt(manifest_buf)),
-                later,
-            });
         }
-        if report.rows.len() != rows_before {
-            report.moved.push(inst.pkg_id);
+        if pins.len() != pins_before {
+            moved.push(inst.pkg_id);
         }
     }
-    index_sort::sort_vec_unstable_by(&mut unchecked, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut unchecked, |a, b| a.cmp(b));
     warn_unchecked(manager, msgs_before, &unchecked);
     print_log(manager)?;
 
@@ -1222,7 +1285,7 @@ fn plan_edges(
         let pre = manager
             .lockfile
             .string_buf()
-            .append_external_with_hash(&pre, hash)?;
+            .append_external_with_hash(&pre, hash);
         for pin in &mut pins[range] {
             if let Some(to) = pin.to.as_mut() {
                 to.tag.pre = pre;
@@ -1230,25 +1293,5 @@ fn plan_edges(
         }
     }
 
-    sort_dedup_rows(&mut report.rows);
-    Ok((pins, report))
-}
-
-/// The `latest` dist-tag when it is newer than the release `v` an in-range move stops at, like the `+` rows' `(vX available)`.
-fn later_than(
-    manifest: &PackageManifest,
-    v: Semver::Version,
-    min_age: Option<f64>,
-    excludes: Option<&[&[u8]]>,
-) -> Box<[u8]> {
-    if v.tag.has_pre() {
-        return Box::default();
-    }
-    let manifest_buf: &[u8] = &manifest.string_buf;
-    let latest = manifest
-        .find_by_dist_tag_with_filter(b"latest", min_age, excludes)
-        .unwrap()
-        .map(|found| found.version)
-        .filter(|latest| latest.order(v, manifest_buf, manifest_buf) == Ordering::Greater);
-    latest.map_or_else(Box::default, |latest| text(latest.fmt(manifest_buf)))
+    Ok((pins, moved))
 }

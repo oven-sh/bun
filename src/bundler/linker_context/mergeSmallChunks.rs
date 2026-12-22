@@ -2,9 +2,10 @@ use crate::mal_prelude::*;
 use bun_alloc::Arena;
 use bun_ast::{ImportKind, ImportRecordFlags};
 use bun_collections::{ArrayHashMap, AutoBitSet, MapEntry};
+use bun_sort::{NumberKey, SortByNumber};
 
 use crate::linker_context_mod::debug;
-use crate::options::Target;
+use crate::options::{Loader, Target};
 use crate::{EntryPoint, Index, LinkerContext, WrapKind};
 
 bun_core::define_scoped_log!(debug_merge, MergeChunks, hidden);
@@ -14,7 +15,7 @@ bun_core::define_scoped_log!(debug_merge, MergeChunks, hidden);
 /// that do nothing at the top level but must survive for other reasons:
 /// `export * from` / `export {} from` (the re-exports are tracked separately),
 /// the linker's empty entry-point part, and a text loader's `export default "…"`.
-fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
+pub(crate) fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
     use bun_ast::StmtData;
     part.can_be_removed_if_unused
         || part.stmts.slice().iter().all(|stmt| match &stmt.data {
@@ -29,7 +30,7 @@ fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
         })
 }
 
-impl LinkerContext<'_> {
+impl LinkerContext<'_, '_> {
     /// None of the file's live parts run anything at the top level:
     /// declarations only, `"sideEffects": false`, or a lazily initialized
     /// `__esm` / `__commonJS` wrapper. An entry point never qualifies (its
@@ -70,7 +71,12 @@ impl LinkerContext<'_> {
             record.flags.contains(ImportRecordFlags::IS_UNUSED)
                 || match record.kind {
                     ImportKind::Stmt => {
-                        if record.source_index.is_valid() {
+                        // Outside of a wrapper, a disabled module counts as an external one.
+                        if record.source_index.is_valid()
+                            && (wrapped
+                                || self.get_source(record.source_index.get()).path.namespace
+                                    != crate::resolve_import::DISABLED_NAMESPACE)
+                        {
                             wrapped
                                 || flags[record.source_index.get() as usize].wrap == WrapKind::None
                                 || match inits.as_deref_mut() {
@@ -228,12 +234,12 @@ impl Group {
     }
 }
 
-fn merge_sorted<T: Ord + Copy>(into: &mut Vec<T>, from: &[T]) {
+fn merge_sorted<T: NumberKey + PartialEq>(into: &mut Vec<T>, from: &[T]) {
     if from.is_empty() {
         return;
     }
     into.extend_from_slice(from);
-    into.sort_unstable();
+    into.sort_numbers();
     into.dedup();
 }
 
@@ -764,7 +770,7 @@ pub(crate) fn merge_small_chunks(
     {
         return Ok(());
     }
-    let css_asts = this.graph.ast.items_css();
+    let css_asts = &this.parse_graph().css_asts;
     let ast_targets = this.graph.ast.items_target();
     let import_records = this.graph.ast.items_import_records();
     let parts = this.graph.ast.items_parts();
@@ -785,6 +791,7 @@ pub(crate) fn merge_small_chunks(
     let is_live_js = |source_index: u32| {
         this.graph.files_live.is_set(source_index as usize)
             && css_asts[source_index as usize].is_none()
+            && !this.is_copied_css_stub(source_index)
     };
 
     // Which entries statically contain a live `import()` of each dynamic entry.
@@ -993,9 +1000,15 @@ pub(crate) fn merge_small_chunks(
     // "exports-only"`). Chunks loaded together with it still fold into each
     // other. `--compile` leaves the chunks of user entry points alone too.
     let export_aliases = this.graph.meta.items_sorted_and_filtered_export_aliases();
+    let loaders = this.parse_graph().input_files.items_loader();
+    // The host can load such a file as `entry.js?v=1`; an `import "./entry.js"` in a chunk would then run it a second time.
+    let host_names_url = |source_index: usize| {
+        !this.options.entry_naming_has_hash && loaders[source_index] != Loader::Html
+    };
     let pin_entry_chunk = |entry_id: usize| {
         let source_index = entry_source_indices[entry_id] as usize;
-        (this.options.compile_mode.is_executable() && !is_dynamic_entry(entry_id))
+        (!is_dynamic_entry(entry_id)
+            && (this.options.compile_mode.is_executable() || host_names_url(source_index)))
             || flags[source_index].wrap == WrapKind::Cjs
             || flags[source_index].needs_synthetic_default_export
             || !export_aliases[source_index].is_empty()
@@ -1037,7 +1050,7 @@ pub(crate) fn merge_small_chunks(
                 },
             );
         }
-        inits.sort_unstable();
+        inits.sort_numbers();
         inits.dedup();
         let entry = groups.entry(temp.alloc_slice_copy(bits.bytes(entry_points_len)));
         let group_index = match &entry {
@@ -1055,8 +1068,8 @@ pub(crate) fn merge_small_chunks(
                         e.insert((class, vec![group_index]));
                     }
                 }
-                let pinned = bits.count() == 1
-                    && pin_entry_chunk(bits.find_first_set().expect("one bit set"));
+                let pinned =
+                    bits.count() == 1 && bits.find_first_set().is_some_and(pin_entry_chunk);
                 entry.insert(Group::new(target, bits, pinned, source_index)?)
             }
         };
@@ -1080,10 +1093,12 @@ pub(crate) fn merge_small_chunks(
     for class_index in 0..classes.count() {
         let key = classes.keys()[class_index];
         let class = &classes.values()[class_index].0;
-        if class.count() != 1 || groups.contains(&key) {
+        let (1, Some(entry_id)) = (class.count(), class.find_first_set()) else {
+            continue;
+        };
+        if groups.contains(&key) {
             continue;
         }
-        let entry_id = class.find_first_set().expect("one bit set");
         let source_index = entry_source_indices[entry_id];
         if !is_live_js(source_index) {
             continue;
@@ -1096,7 +1111,7 @@ pub(crate) fn merge_small_chunks(
         )?;
         group.pure = false;
         classes.values_mut()[class_index].1.push(groups.count());
-        groups.put(key, group)?;
+        groups.put(key, group);
     }
 
     for (group, loads) in entries_loaded_mid_evaluation(
@@ -1149,7 +1164,7 @@ pub(crate) fn merge_small_chunks(
         }
     }
     for (group_index, group) in groups.values_mut().iter_mut().enumerate() {
-        group.deps.sort_unstable();
+        group.deps.sort_numbers();
         group.deps.dedup();
         group.deps.retain(|&d| d != usize::MAX && d != group_index);
     }
@@ -1285,7 +1300,7 @@ pub(crate) fn merge_small_chunks(
         }
     }
     for group in groups.iter_mut() {
-        group.importers.sort_unstable();
+        group.importers.sort_numbers();
         group.importers.dedup();
     }
     let mut load_size: Vec<u64> = vec![0; entry_points_len];
@@ -1345,7 +1360,7 @@ pub(crate) fn merge_small_chunks(
                 ));
             }
         }
-        by_preference.sort_unstable();
+        by_preference.sort_by_number(|it| (it.0, it.1, it.2 as u32));
         for &(_, _, group_index) in &by_preference {
             for_each_bit(groups[group_index].loaded.words(), |entry_id| {
                 groups_by_entry[entry_id].push(group_index)

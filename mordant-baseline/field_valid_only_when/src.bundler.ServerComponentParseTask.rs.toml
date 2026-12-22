@@ -1,0 +1,2 @@
+[bun_bundler]
+"field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1

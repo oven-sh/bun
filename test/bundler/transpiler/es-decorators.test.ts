@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, tempDir } from "harness";
 
 // ES standard decorators are used for .js files (always) and for .ts files
 // when experimentalDecorators is NOT set in tsconfig.
@@ -42,6 +42,31 @@ async function runIn(cwd: string, args: string[]) {
   return { stdout, stderr, exitCode };
 }
 
+// The helpers can't be imported with a statement there.
+test.concurrent.each([
+  ["standard", "{}"],
+  ["legacy", `{ "compilerOptions": { "experimentalDecorators": true } }`],
+])("%s decorators in a CommonJS module", async (_, tsconfig) => {
+  using dir = tempDir("decorators-commonjs", {
+    "tsconfig.json": tsconfig,
+    "marked.cts": `
+      // A legacy method decorator gets (prototype, key, descriptor). The others get the class or the method first.
+      function mark(value: any, _?: unknown, descriptor?: PropertyDescriptor) {
+        (descriptor ? descriptor.value : value).marked = true;
+      }
+      @mark class Marked {
+        @mark method() {}
+      }
+      module.exports = [(Marked as any).marked, (Marked.prototype.method as any).marked, typeof require];
+    `,
+    "entry.cjs": `console.log(JSON.stringify(require("./marked.cts")));`,
+  });
+  const { stdout, stderr, exitCode } = await runIn(String(dir), ["entry.cjs"]);
+  expect(filterStderr(stderr)).toBe("");
+  expect(JSON.parse(stdout)).toEqual([true, true, "function"]);
+  expect(exitCode).toBe(0);
+});
+
 describe("ES Decorators", () => {
   describe("class decorators", () => {
     test("basic class decorator", async () => {
@@ -73,6 +98,33 @@ describe("ES Decorators", () => {
       `);
       expect(stderr).toBe("");
       expect(stdout).toBe("class\nMyClass\nfunction\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test("an anonymous class is named after what it is assigned to", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const dec = (cls, ctx) => console.log(ctx.name);
+        let a, b;
+        a ??= @dec class {};
+        [b = @dec class {}] = [];
+        ((c = @dec class {}) => {})();
+        globalThis.object = { "\\u00e9": @dec class {} };
+        new (class { #e = @dec class {} })();
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("a\nb\nc\n\u00e9\n#e\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test("an anonymous default export is not named after its file", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        import Self from "./test.js";
+        const test_default = 1;
+        export default @((cls, ctx) => console.log(ctx.name)) class { id = test_default }
+        console.log(Self.name, Bun.inspect(new Self()).includes("test_default"), new Self().id);
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("default\ndefault false 1\n");
       expect(exitCode).toBe(0);
     });
 
@@ -341,6 +393,7 @@ describe("ES Decorators", () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         const order = [];
         function track(name) {
+          order.push(name);
           return function(value, ctx) {
             order.push(name + ":" + ctx.kind + ":" + ctx.name);
             return value;
@@ -356,11 +409,11 @@ describe("ES Decorators", () => {
         console.log(order.join("\\n"));
       `);
       expect(stderr).toBe("");
-      expect(stdout).toContain("method:method:foo");
-      expect(stdout).toContain("field:field:x");
-      expect(stdout).toContain("getter:getter:y");
-      expect(stdout).toContain("setter:setter:y");
-      expect(stdout).toContain("cls:class:Foo");
+      // They are applied in another order: methods and accessors, then fields, then the class.
+      expect(stdout.trim().split("\n")).toEqual([
+        ...["cls", "method", "field", "getter", "setter"],
+        ...["method:method:foo", "getter:getter:y", "setter:setter:y", "field:field:x", "cls:class:Foo"],
+      ]);
       expect(exitCode).toBe(0);
     });
   });
@@ -971,6 +1024,58 @@ describe("ES Decorators", () => {
     });
   });
 
+  // A name that is converted to UTF-8 on the way has U+FFFD for each lone surrogate.
+  test.concurrent.each([
+    ["bun run", "test.js", undefined],
+    ["bun build", "test.js", ["--target=bun"]],
+    ["bun build --no-bundle", "test.js", ["--no-bundle"]],
+    ["bun build --minify", "test.ts", ["--target=bun", "--minify"]],
+  ])("the inferred name of an anonymous class keeps its lone surrogates: %s %s", async (_, file, buildArgs) => {
+    using dir = tempDir("es-dec-surrogates", {
+      [file]: `
+        const context = [];
+        const dec = (value, ctx) => { if (ctx.kind === "class") context.push(ctx.name); };
+        class A {
+          static "\\udc00" = class { @dec m() {} };
+          "x\\ud800y" = class { @dec m() {} };
+          static "\\u{20BB7}\\udc01" = @dec class {};
+        }
+        const object = { "\\ud801": @dec class {} };
+        console.log(JSON.stringify({
+          context,
+          staticField: A["\\udc00"].name,
+          field: new A()["x\\ud800y"].name,
+          decorated: A["\\u{20BB7}\\udc01"].name,
+          property: object["\\ud801"].name,
+        }));
+      `,
+    });
+    let entry = file;
+    if (buildArgs) {
+      entry = "out.js";
+      const build = await runIn(String(dir), ["build", file, ...buildArgs, "--outfile=" + entry]);
+      expect(filterStderr(build.stderr)).toBe("");
+      expect(build.exitCode).toBe(0);
+    }
+    const { stdout, stderr, exitCode } = await runIn(String(dir), [entry]);
+    expect(filterStderr(stderr)).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      context: ["\u{20BB7}\udc01", "\ud801"],
+      staticField: "\udc00",
+      field: "x\ud800y",
+      decorated: "\u{20BB7}\udc01",
+      property: "\ud801",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  // The name is printed as a string, not as the template of its key.
+  test("a template literal as the key of a decorated class", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js", target: "bun" });
+    const output = transpiler.transformSync("const o = { [`a-b`]: @dec class {} }; use(o);");
+    expect(output).toContain('0, "a-b", _dec');
+  });
+
   describe("anonymous class expressions with reserved-word inferred names", () => {
     test("decorated anonymous class as value of a reserved-word object key", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
@@ -990,6 +1095,70 @@ describe("ES Decorators", () => {
       expect(output).not.toContain("class default");
       // the lowered output must still be valid syntax
       expect(() => new Bun.Transpiler({ loader: "js" }).transformSync(output)).not.toThrow();
+    });
+  });
+
+  // After the visit pass, a second walk rewrites every access to a decorated `#private` member.
+  describe("long chains in a class with a decorated #private member", () => {
+    const ok = { stdout: "ok\n", stderr: "", exitCode: 0, signalCode: null };
+
+    async function inChild(script: string) {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", script],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr: filterStderr(stderr), exitCode, signalCode: proc.signalCode };
+    }
+
+    test.concurrent("lowers a long chain of additions", async () => {
+      const result = await inChild(`
+        const n = ${isDebug ? 5000 : 100000};
+        const source = "class A { @d #p = 1; m() { return " + "this.#p+".repeat(n) + "1 } }";
+        const output = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
+        if (output.split("this.#p + ").length - 1 !== n) throw new Error("dropped a read of #p");
+        console.log("ok");
+      `);
+      expect(result).toEqual(ok);
+    });
+
+    test.concurrent("throws a stack overflow error for a long chain of calls in a field initializer", async () => {
+      const result = await inChild(`
+        const source = "class A { @d #p() {} x = a" + Buffer.alloc(200000, "()").toString() + "; }";
+        let message = "no error";
+        try {
+          new Bun.Transpiler({ loader: "ts" }).transformSync(source);
+        } catch (e) {
+          message = e.message;
+        }
+        if (message !== "Maximum call stack size exceeded") throw new Error(message);
+        console.log("ok");
+      `);
+      expect(result).toEqual(ok);
+    });
+
+    test.concurrent("rewrites each operand of a chain once, in source order", async () => {
+      const links = Array.from({ length: 200 }, (_, i) => `this.id(${i + 1}).#q(${i + 1})`);
+      const chain = `${links[0]} + (${links[1]} + ${links[2]}) + ${links.slice(3).join(" + ")}`;
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        function dec(value) { return value; }
+        const order = [];
+        class C {
+          @dec #q(n) { order.push("q" + n); return n; }
+          @dec #y = 1;
+          id(n) { order.push("id" + n); return this; }
+          sum() { return (this.#y = 10) + ${chain} + this.#y; }
+          has(o) { return #y in o && #q in o && o.#y; }
+        }
+        const c = new C();
+        console.log(JSON.stringify([c.sum(), order.join(), c.has(c), C.prototype.has.call(c, {})]));
+      `);
+      const order = Array.from({ length: 200 }, (_, i) => `id${i + 1},q${i + 1}`).join();
+      expect(stderr).toBe("");
+      expect(stdout).toBe(JSON.stringify([10 + (200 * 201) / 2 + 10, order, 10, false]) + "\n");
+      expect(exitCode).toBe(0);
     });
   });
 
@@ -1297,6 +1466,132 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
+    test.concurrent.each([
+      ["bun run", []],
+      ["bun build --no-bundle", ["--no-bundle"]],
+      ["bun build", []],
+    ])("%s: an accessor's initializer does not read the constructor's variables", async (command, flags) => {
+      using dir = tempDir("es-dec-shadowed", {
+        "test.js": `
+        function dec(_, _c) {}
+        function outer() {}
+        globalThis.unbound = "global";
+        class Base {}
+        class Parameter {
+          constructor(outer, unbound) { this.own = [outer, unbound]; }
+          @dec accessor x = [outer, unbound];
+        }
+        class Closure {
+          constructor({ outer, unbound = () => outer }) { this.own = [{ outer }.outer, unbound()]; }
+          @dec accessor x = (() => [outer, unbound])();
+        }
+        class Body extends Base {
+          constructor(value) {
+            if (value) super();
+            else super();
+            { var outer = value; }
+            let unbound = value;
+            this.own = [outer, unbound];
+          }
+          @dec accessor x = [outer, unbound];
+        }
+        class Nested {
+          constructor(outer, unbound) {
+            this.own = new (class {
+              constructor(outer, unbound) { this.own = [outer, unbound]; }
+              @dec accessor x = [outer, unbound];
+            })("inner", "inner").x;
+          }
+          @dec accessor x = [outer, unbound];
+        }
+        for (const object of [
+          new Parameter("own", "own"),
+          new Closure({ outer: "own" }),
+          new Body("own"),
+          new Nested("own", "own"),
+        ]) {
+          console.log(object.x[0] === outer, object.x[1], ...object.own);
+        }
+      `,
+      });
+      let entry = "test.js";
+      if (command !== "bun run") {
+        entry = "out.js";
+        const build = await runIn(String(dir), ["build", "test.js", "--target=bun", "--outfile=out.js", ...flags]);
+        expect(filterStderr(build.stderr)).toBe("");
+        expect(build.exitCode).toBe(0);
+      }
+      const { stdout, stderr: rawStderr, exitCode } = await runIn(String(dir), [entry]);
+      const stderr = filterStderr(rawStderr);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true global own own\n".repeat(4));
+      expect(exitCode).toBe(0);
+    });
+
+    test("Bun.Transpiler moves an initializer out of reach of the constructor's variables", () => {
+      const transpiler = new Bun.Transpiler({ loader: "js" });
+      const method = (parameter: string) =>
+        transpiler.transformSync(`
+          export class A { constructor(${parameter}, b) { use(b); } @dec accessor x = a; }
+        `);
+      expect(method("a")).toMatch(
+        /constructor\(a, b\) \{\s*(_init_fn\$\d+)\.call\(this\);\s*use\(b\);\s*\}[^]*"@init"\(\) \{[^}]*, a\)\);/,
+      );
+      expect(method("other")).not.toContain("init_fn");
+    });
+
+    test.concurrent("a constructor with a variable that an initializer needs stays as written", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        function dec(_, _c) {}
+        let a = "outer", b = a, c = a, e = a;
+        class Base { m() { return "base"; } }
+        class Names {
+          constructor() {
+            function a() {}
+            class b {}
+            const c = () => {};
+            let e = class {};
+            this.own = [a, b, c, e].map(it => it.name);
+          }
+          @dec accessor x = [a, b, c, e];
+        }
+        class Eval {
+          constructor(a, b = eval("a")) { var a; this.own = [b, eval("a")]; }
+          @dec accessor x = [a, (() => a)()];
+        }
+        class Derived extends Base {
+          #init = "private";
+          constructor(a) { super(); this.own = [a, this.#init]; }
+          m() { return "derived"; }
+          @dec accessor x = [super.m(), this.m(), a];
+        }
+        for (const object of [new Names(), new Eval("own"), new Derived("own")]) {
+          console.log(JSON.stringify([object.x, object.own]));
+        }
+      `);
+      expect(stderr).toBe("");
+      expect(
+        stdout
+          .trim()
+          .split("\n")
+          .map(line => JSON.parse(line)),
+      ).toEqual([
+        [
+          ["outer", "outer", "outer", "outer"],
+          ["a", "b", "c", "e"],
+        ],
+        [
+          ["outer", "outer"],
+          ["own", "own"],
+        ],
+        [
+          ["base", "derived", "outer"],
+          ["own", "private"],
+        ],
+      ]);
+      expect(exitCode).toBe(0);
+    });
+
     test.concurrent("an accessor whose key is not an identifier gets a valid storage name", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         function dec(_, _c) {}
@@ -1306,6 +1601,90 @@ describe("ES Decorators", () => {
       `);
       expect(stderr).toBe("");
       expect(stdout).toBe("1 2 3\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  describe("a computed key is converted to a property key once", () => {
+    // Each conversion gives another key, so a second one names another property.
+    const prelude = `
+      let count = 0, name;
+      const key = { toString: () => "k" + count++ };
+      const dec = (_, context) => { name = context.name; };
+      const keys = target => Reflect.ownKeys(target).filter(it => /^k\\d/.test(String(it)));
+      const report = (...values) => console.log(JSON.stringify([count, name, ...values]));
+    `;
+
+    test.concurrent.each([
+      ["static field", "class A { @dec static [key] = () => 0 } report(keys(A), A.k0?.name);", [1, "k0", ["k0"], "k0"]],
+      [
+        "instance field",
+        "class A { @dec [key] = () => 0 } new A(); const a = new A(); report(keys(a), a.k0?.name);",
+        [1, "k0", ["k0"], "k0"],
+      ],
+      ["method", "class A { @dec static [key]() { return 1 } } report(keys(A), A.k0());", [1, "k0", ["k0"], 1]],
+      ["getter", "class A { @dec static get [key]() { return 1 } } report(keys(A), A.k0);", [1, "k0", ["k0"], 1]],
+      ["accessor", "class A { @dec static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);", [1, "k0", ["k0"], 2]],
+      [
+        "accessor in a class without decorators",
+        "class A { static accessor [key] = () => 0 } name = A.k0.name; A.k0 = 1; report(keys(A), A.k0);",
+        [1, "k0", ["k0"], 1],
+      ],
+      [
+        "undecorated accessor next to a decorated field",
+        "class A { @dec x = 1; static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);",
+        [1, "x", ["k0"], 2],
+      ],
+      [
+        "method in front of a decorated private field",
+        "let before; class A { static [key]() {} @(before = count, dec) #x } report(keys(A), before);",
+        [1, "#x", ["k0"], 1],
+      ],
+      [
+        "undecorated field next to a decorated one",
+        "class A { @dec x = 1; [key] = () => 0 } new A(); const a = new A(); report(keys(a), a.k0?.name);",
+        [1, "x", ["k0"], "k0"],
+      ],
+      [
+        "key that is converted to a symbol",
+        `const symbol = Symbol("s"); const key2 = { [Symbol.toPrimitive]: () => (count++, symbol) };
+         class A { @dec static [key2] = () => 0 } report(name === symbol, A[symbol]?.name);`,
+        [1, null, true, "[s]"],
+      ],
+      [
+        "class named Reflect",
+        "{ class Reflect { @dec static ['a' + count] = 1; static accessor ['b' + count] = 2 } report(Reflect.a0, Reflect.b0); }",
+        [0, "a0", 1, 2],
+      ],
+      ["number", "class A { @dec static [count + 1] = () => 0 } report(A[1]?.name);", [0, "1", "1"]],
+    ])("%s", async (_, code, expected) => {
+      const { stdout, stderr, exitCode } = await runDecorator(prelude + code);
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout)).toEqual(expected);
+      expect(exitCode).toBe(0);
+    });
+
+    test("an accessor in a class without decorators needs no helper", () => {
+      const out = new Bun.Transpiler({ loader: "ts" }).transformSync("class A { accessor [Symbol.iterator] = 1 }");
+      expect(out).toContain("Symbol.iterator");
+      expect(out).not.toContain("bun:wrap");
+    });
+
+    test.concurrent("the getter and the setter of an accessor with a legacy decorator share a key", async () => {
+      using dir = tempDir("legacy-accessor-computed-key", {
+        "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+        "main.ts": `
+          let count = 0;
+          const key: any = { toString: () => "k" + count++ };
+          const dec: any = () => {};
+          class A { @dec static accessor [key] = 1 }
+          (A as any).k0++;
+          console.log((A as any).k0);
+        `,
+      });
+      const { stdout, stderr, exitCode } = await runIn(String(dir), ["main.ts"]);
+      expect(filterStderr(stderr)).toBe("");
+      expect(stdout).toBe("2\n");
       expect(exitCode).toBe(0);
     });
   });
@@ -1404,9 +1783,9 @@ describe("ES Decorators", () => {
           static sg() { return "C" }
           #m() { return super.greet() }
           static #s() { return super.sg() }
-          call() { return [this.x, this.#m(), C.#s()] }
+          call() { return [this.x, this.#m(), C.s] }
           @dec static y = super.sg();
-          static { C.blk = super.sg(); }
+          static { C.blk = super.sg(); C.s = this.#s(); }
         }
         console.log(new C().call(), C.y, C.blk, Object.getPrototypeOf(C) !== B);
       `);
@@ -1430,6 +1809,141 @@ describe("ES Decorators", () => {
       expect(stderr).toBe("");
       expect(stdout).toBe("undefined 1 none\n");
       expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("the class body names the class a class decorator returns", async () => {
+      // The spec initializes the inner class binding with the decorated class,
+      // after the class decorators run and before the static fields and
+      // static blocks. Babel and tsc do the same.
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const replace = (cls) => class extends cls {};
+        let thunk;
+        const capture = (fn) => { thunk = fn; return () => {}; };
+        @replace class Model {
+          static self = () => Model;
+          @capture(() => Model) field = 1;
+          static { Model.blk = Model; }
+          m() { return Model; }
+          inst = () => Model;
+        }
+        const m = new Model();
+        console.log(thunk() === Model, Model.self() === Model, Model.blk === Model, m.m() === Model, m.inst() === Model);
+        const A = @replace class Foo { static self = () => Foo; m() { return Foo; } static { Foo.blk = Foo; } };
+        console.log(A.self() === A, new A().m() === A, A.blk === A);
+        const keep = (cls) => {};
+        @keep class Same { static self = () => Same; }
+        console.log(Same.self() === Same, Same.self().name);
+        // A static #private member stays on the class as written, so the
+        // replacement does not carry its brand: the spec throws here too.
+        @replace class P { static #s() { return "s"; } static viaName() { return P.#s(); } static viaThis() { return this.#s(); } static { P.early = this.#s(); } }
+        let viaName;
+        try { viaName = P.viaName(); } catch (e) { viaName = e.constructor.name; }
+        console.log(P.early, viaName, Object.getPrototypeOf(P).viaThis());
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true true true true true\ntrue true true\ntrue Same\ns TypeError s\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("a write to the name of a class with a class decorator throws as it does natively", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const replace = (cls) => class extends cls {};
+        const out = [];
+        @replace class C {
+          static self = () => C;
+          static { try { C = 1; } catch (e) { out.push(e.constructor.name); } }
+          static set(v) { C = v; }
+          static inc() { C++; }
+          static destructure() { [C] = [1]; }
+        }
+        for (const f of ["set", "inc", "destructure"]) { try { C[f](2); out.push("no throw"); } catch (e) { out.push(e.constructor.name); } }
+        const E = @replace class Foo { static set(v) { Foo = v; } };
+        try { E.set(1); out.push("no throw"); } catch (e) { out.push(e.constructor.name); }
+        console.log(out.join(","), C.self() === C);
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("TypeError,TypeError,TypeError,TypeError,TypeError true\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("a read of the class name before its class decorators run is undefined", async () => {
+      // Natively this read throws a ReferenceError: the inner binding is not
+      // initialized yet. The binding the lowering declares in front of the
+      // class is initialized, so the read gives undefined, as in tsc's output.
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const replace = (cls) => class extends cls {};
+        const seen = [];
+        const capture = (v) => { seen.push(v); return () => {}; };
+        @replace class C {
+          @capture(C) field = 1;
+          static [(seen.push(C), "key")] = 2;
+        }
+        console.log(seen.map((v) => typeof v).join(","), C.key);
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("undefined,undefined 2\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("a decorated class in a loop binds its name once per evaluation", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        const replace = (cls) => class extends cls {};
+        const seen = [];
+        for (let i = 0; i < 2; i++) {
+          @replace class C { static self = () => C; }
+          seen.push(C);
+        }
+        const made = [];
+        function make() { return @replace class E { static self = () => E; }; }
+        made.push(make(), make());
+        console.log(seen[0] !== seen[1], seen[0].self() === seen[0], seen[1].self() === seen[1]);
+        console.log(made[0] !== made[1], made[0].self() === made[0], made[1].self() === made[1]);
+        // Neither position has a statement list of its own to declare the binding in.
+        for (const dec of [replace, () => {}]) {
+          function param(K = @dec class P { static self = () => P; }) { return K; }
+          class Outer { field = @dec class F { static self = () => F; }; }
+          const classes = [param(), param(), new Outer().field, new Outer().field];
+          console.log(new Set(classes).size, ...classes.map(c => c.self() === c));
+        }
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true true true\ntrue true true\n4 true true true true\n4 true true true true\n");
+      expect(exitCode).toBe(0);
+    });
+
+    test.concurrent("an exported decorated class body names the class a class decorator returns", async () => {
+      using dir = tempDir("es-dec-export-inner", {
+        "named.js": `
+          const replace = (cls) => class extends cls {};
+          export @replace class Named { static self = () => Named; m() { return Named; } }
+        `,
+        "def.js": `
+          const replace = (cls) => class extends cls {};
+          export default @replace class Def { static self = () => Def; m() { return Def; } }
+        `,
+        "model.js": `export default class Model {}`,
+        "entry.js": `
+          import { Named } from "./named.js";
+          import Def from "./def.js";
+          import Base from "./model.js";
+          const replace = (cls) => class extends cls {};
+          // The bundle prints the import as "Model" too: the class keeps its own name.
+          const Expr = @replace class Model extends Base { static self = () => Model; static base = Base.name; };
+          console.log(Named.self() === Named, new Named().m() === Named);
+          console.log(Def.self() === Def, new Def().m() === Def);
+          console.log(Expr.self() === Expr, Expr.base, Object.getPrototypeOf(Object.getPrototypeOf(Expr)) === Base);
+        `,
+      });
+      const run = await runIn(String(dir), ["entry.js"]);
+      expect(filterStderr(run.stderr)).toBe("");
+      expect(run.stdout).toBe("true true\ntrue true\ntrue Model true\n");
+      expect(run.exitCode).toBe(0);
+      const build = await runIn(String(dir), ["build", "--target=browser", "entry.js", "--outfile=out.js"]);
+      expect({ stderr: filterStderr(build.stderr), exitCode: build.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      const bundled = await runIn(String(dir), ["out.js"]);
+      expect(filterStderr(bundled.stderr)).toBe("");
+      expect(bundled.stdout).toBe("true true\ntrue true\ntrue Model true\n");
+      expect(bundled.exitCode).toBe(0);
     });
 
     test.concurrent("the inner name of a named class expression resolves in private methods", async () => {
@@ -1982,6 +2496,89 @@ const installExpected = {
 };
 
 const extraSections = `
+// A decorated #private member can be used wherever an undecorated one can.
+{
+  const keep = () => {};
+  class C {
+    @keep #field = 1;
+    @keep accessor #accessor = 1;
+    @keep static #shared = 1;
+    #value = 1;
+    @keep get #pair() { return this.#value; }
+    @keep set #pair(value) { this.#value = value; }
+    run() {
+      const values = [];
+      ${["this.#field", "this.#accessor", "C.#shared", "this.#pair"]
+        .map(
+          x => `
+      values.push([${x}++, ++${x}, ${x} += 2, ${x} &&= null, ${x} ??= 6, ${x} ||= 0, ([${x}] = [7], ${x}), ({ a: ${x} = 8 } = {}, ${x})]);
+      for (${x} of [9]) values.at(-1).push(${x});`,
+        )
+        .join("")}
+      return values;
+    }
+  }
+  out.decoratedPrivateTargets = new C().run();
+}
+{
+  const wrap = fn => function () { return [fn.name, fn.call(this)]; };
+  class Base { get id() { return "instance " + this.own; } static id = "static"; }
+  class C extends Base {
+    own = 1;
+    @wrap #method() { return super.id; }
+    @wrap static get #getter() { return super.id; }
+    run(none) { return [this.#method\`\`, none?.#method().length, this.#method?.(), C.#getter]; }
+  }
+  out.decoratedPrivateCalls = [...new C().run(), Object.getOwnPropertyNames(C.prototype), Object.getOwnPropertyNames(C).sort()];
+}
+// Initializers wait for a super() that is not a statement of the constructor.
+{
+  const double = (_, { kind }) => (kind === "field" ? value => value * 2 : { init: value => value * 2 });
+  class Base {}
+  class A extends Base { accessor a = 1; constructor() { try { super(); } finally {} } }
+  class B extends Base { @double a = 1; constructor(x) { if (x) super(); else super(); } }
+  class C extends Base { @double accessor a = 2; constructor() { const { a } = super(); this.b = a; } }
+  out.nestedSuperCall = [new A().a, new B(true).a, new B(false).a, new C().b];
+}
+// Each class of a loop has its own storage and its own initializers.
+{
+  const classes = [], early = [];
+  for (const id of ["a", "b"]) {
+    class C { accessor plain = id; @(() => ({ init: () => id })) accessor decorated; }
+    classes.push(C);
+    early.push(new C());
+  }
+  out.classesInLoop = [...early, ...classes.map(C => new C())].map(it => it.plain + it.decorated);
+}
+// An accessor or a decorated field names its function.
+{
+  const keep = () => {};
+  class C {
+    accessor a = function () {};
+    static accessor b = class {};
+    accessor [String("c")] = () => {};
+    @keep accessor d = () => {};
+    @keep e = () => {};
+    @keep #f = () => {};
+    names() { return [this.a, C.b, this.c, this.d, this.e, this.#f].map(fn => fn.name); }
+  }
+  out.inferredFunctionNames = new C().names();
+}
+// The storage of an accessor collides with no #private name.
+{
+  class Outer {
+    static #b = "outer";
+    static Inner = class {
+      #a = "own";
+      accessor a = 1;
+      static accessor a = 2;
+      accessor b = 3;
+      accessor ["constructor"] = 4;
+      values() { return [this.#a, this.a, Outer.Inner.a, this.b, Outer.#b, this.constructor]; }
+    };
+  }
+  out.accessorStorageNames = new Outer.Inner().values();
+}
 // \`this\` in a static initializer, decorated or not, is the class.
 {
   class S {
@@ -2421,6 +3018,19 @@ const extraSections = `
 `;
 
 const extraExpected = {
+  decoratedPrivateTargets: Array(4).fill([1, 3, 5, null, 6, 6, 7, 8, 9]),
+  decoratedPrivateCalls: [
+    ["#method", "instance 1"],
+    null,
+    ["#method", "instance 1"],
+    ["get #getter", "static"],
+    ["constructor", "run"],
+    ["length", "name", "prototype"],
+  ],
+  nestedSuperCall: [1, 2, 2, 4],
+  classesInLoop: ["aa", "bb", "aa", "bb"],
+  inferredFunctionNames: ["a", "b", "c", "d", "e", "#f"],
+  accessorStorageNames: ["own", 1, 2, 3, "outer", 4],
   staticThis: [true, true, true],
   twoClasses: ["m:A1", "n:B1"],
   collision: ["user", "user_x", "user_dec", 1],

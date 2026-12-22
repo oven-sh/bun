@@ -1,7 +1,17 @@
 import { udpSocket } from "bun";
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, disableAggressiveGCScope, expectRssDeltaBelow, isWindows, randomPort, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  compileFixture,
+  disableAggressiveGCScope,
+  expectRssDeltaBelow,
+  isIPv6,
+  isLinux,
+  isWindows,
+  tempDir,
+} from "harness";
 import { closeSync, openSync } from "node:fs";
 import path from "node:path";
 import { dataCases, dataTypes } from "./testdata";
@@ -121,6 +131,76 @@ describe("udpSocket()", () => {
     expect(exitCode).toBe(0);
   });
 
+  // An IPv6 address with a prefix length, or with a shortened IPv4 part, is
+  // not an address. ares_inet_pton read "::1/64" as the first 64 bits of ::1,
+  // so the datagram went to "::", which is this host. inet_aton stops at
+  // whitespace or a NUL, so the datagram went to the address before it. On
+  // Windows ares_inet_pton read IPv4 too: "127.1" as 127.1.0.0, and a trailing
+  // "/bits". The Windows resolver reads a dotted quad only.
+  test.each(
+    [
+      ["::1/64", "::1"],
+      ["::1/0", "::1"],
+      ["2001:db8::1/0", "::1"],
+      ["::ffff:127.1", "::1"],
+      ["127.0.0.1 rebound.example", "127.0.0.1"],
+      ["127.0.0.1\n", "127.0.0.1"],
+      ["127.0.0.1\0rebound.example", "127.0.0.1"],
+      ["127.0.0.1/32", "127.0.0.1"],
+      ["127.0.0.1/8", "127.0.0.1"],
+      ...(isWindows
+        ? [
+            ["127.1", "127.0.0.1"],
+            ["0x7f000001", "127.0.0.1"],
+            ["127.000.000.001", "127.0.0.1"],
+          ]
+        : []),
+    ].filter(([, loopback]) => loopback !== "::1" || isIPv6()),
+  )("send() does not take %j for an address", async (address, loopback) => {
+    const received: string[] = [];
+    const { promise: control, resolve: onControl } = Promise.withResolvers<void>();
+    const server = await udpSocket({
+      hostname: loopback,
+      socket: {
+        data(_socket, data) {
+          received.push(data.toString());
+          if (received.includes("control")) onControl();
+        },
+      },
+    });
+    const client = await udpSocket({ hostname: loopback });
+    try {
+      expect(() => client.send("send", server.port, address)).toThrow("Invalid address");
+      expect(() => client.sendMany(["sendMany", server.port, address])).toThrow("Invalid address");
+      // The loopback keeps the order, so nothing else is on its way.
+      client.send("control", server.port, loopback);
+      await control;
+      expect(received).toEqual(["control"]);
+    } finally {
+      client.close();
+      server.close();
+    }
+  });
+
+  test.skipIf(isWindows).each(["127.1", "0x7f000001", "2130706433"])(
+    "send() takes %j for 127.0.0.1, as getaddrinfo() does",
+    async address => {
+      const { promise: received, resolve: onData } = Promise.withResolvers<string>();
+      const server = await udpSocket({
+        hostname: "127.0.0.1",
+        socket: { data: (_socket, data) => onData(data.toString()) },
+      });
+      const client = await udpSocket({ hostname: "127.0.0.1" });
+      try {
+        client.send(address, server.port, address);
+        expect(await received).toBe(address);
+      } finally {
+        client.close();
+        server.close();
+      }
+    },
+  );
+
   test("connect with invalid hostname rejects", async () => {
     expect(async () =>
       udpSocket({
@@ -167,6 +247,65 @@ describe("udpSocket()", () => {
     });
   });
 
+  // A failed lookup of the bind hostname is not an errno of bind(2).
+  // getaddrinfo() rejects the literal without a lookup. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("bind to an IPv6 literal whose zone names no interface fails with EINVAL", async () => {
+    const hostname = "fe80::1%nosuchif0";
+    let error: any;
+    try {
+      (await udpSocket({ hostname, port: 0 })).close();
+    } catch (e) {
+      error = e;
+    }
+    const { name, code, syscall, address, message } = error ?? {};
+    expect({ name, code, syscall, address, message }).toEqual({
+      name: "Error",
+      code: "EINVAL",
+      syscall: "bind",
+      address: hostname,
+      message: `bind EINVAL ${hostname}`,
+    });
+  });
+
+  // At the limit the lookup of a name fails, with the cause in errno. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("bind to a name whose lookup fails at the descriptor limit fails with EMFILE", async () => {
+    using dir = tempDir("udp-bind-emfile", {
+      "bind.js": /* js */ `
+        const fs = require("fs");
+        // Loads what the call below needs while descriptors are free.
+        (await Bun.udpSocket({ hostname: "127.0.0.1", port: 0 })).close();
+        const held = [];
+        try {
+          for (;;) held.push(fs.openSync(process.execPath, "r"));
+        } catch (e) {
+          if (e.code !== "EMFILE") throw e;
+        }
+        let out;
+        try {
+          (await Bun.udpSocket({ hostname: "localhost", port: 0 })).close();
+          out = "bound";
+        } catch ({ code, syscall, address, message }) {
+          out = { code, syscall, address, message };
+        }
+        for (const fd of held) fs.closeSync(fd);
+        console.log(JSON.stringify(out));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: ["/bin/sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "bind.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: { code: "EMFILE", syscall: "bind", address: "localhost", message: "bind EMFILE localhost" },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   // Out-of-range connect.port used to be silently rewritten to 0, so send()
   // returned true while every datagram was dropped. The bind path already
   // rejected the same values; connect must too. Values beyond the i32 range
@@ -185,6 +324,19 @@ describe("udpSocket()", () => {
   // port 81, and non-integers were silently truncated.
   test.each([4294967377, -4294967215, 2 ** 53, 80.5, NaN, Infinity])("bind with out-of-range port %p rejects", port => {
     expect(() => udpSocket({ port })).toThrow('Expected "port" to be an integer between 0 and 65535');
+  });
+
+  test.each([
+    ["nodebuffer", "buffer"],
+    ["uint16array", "uint16array"],
+    ["Float32Array", "float32array"],
+  ] as const)("binaryType %p reads back as %p", async (binaryType, reported) => {
+    const socket = await udpSocket({ binaryType: binaryType as any, socket: {} });
+    try {
+      expect(socket.binaryType).toBe(reported);
+    } finally {
+      socket.close();
+    }
   });
 
   test("send/sendMany reject out-of-range ports", async () => {
@@ -207,6 +359,24 @@ describe("udpSocket()", () => {
         client.close();
       }
     } finally {
+      server.close();
+    }
+  });
+
+  test("send() on a connected socket accepts undefined for port and address", async () => {
+    const { promise, resolve } = Promise.withResolvers<string>();
+    const server = await udpSocket({ hostname: "127.0.0.1", socket: { data: (_, data) => resolve(data.toString()) } });
+    const client = await udpSocket({ hostname: "127.0.0.1", connect: { hostname: "127.0.0.1", port: server.port } });
+    try {
+      // @ts-expect-error
+      expect(client.send("hello", undefined, undefined)).toBe(true);
+      expect(await promise).toBe("hello");
+      // @ts-expect-error
+      expect(client.send("hello", undefined, undefined, "ignored")).toBe(true);
+      // @ts-expect-error
+      expect(() => client.send("hello", server.port)).toThrow("Cannot specify destination on connected socket");
+    } finally {
+      client.close();
       server.close();
     }
   });
@@ -298,18 +468,13 @@ describe("udpSocket()", () => {
   });
 
   test("can create a socket with given port", async () => {
-    for (let i = 0; i < 30; i++) {
-      const port = randomPort();
-      try {
-        const socket = await udpSocket({ port });
-        expect(socket.port).toBe(port);
-        expect(socket.address).toMatchObject({ port: socket.port });
-        socket.close();
-        break;
-      } catch (e) {
-        continue;
-      }
-    }
+    const probe = await udpSocket({});
+    const { port } = probe;
+    probe.close();
+    const socket = await udpSocket({ port });
+    expect(socket.port).toBe(port);
+    expect(socket.address).toMatchObject({ port });
+    socket.close();
   });
 
   test("can create a socket with a random port", async () => {
@@ -366,8 +531,9 @@ describe("udpSocket()", () => {
     expect(res).toBeLessThanOrEqual(count);
   };
 
-  for (const { binaryType, type } of dataTypes) {
-    for (let { label, data, bytes } of dataCases) {
+  type Data = (typeof dataCases)[number]["data"];
+  for (const { binaryType, type } of dataTypes as { binaryType?: Bun.BinaryType; type: Function }[]) {
+    for (let { label, data, bytes } of dataCases as { label: string; data: Data; bytes: Buffer | ArrayBuffer }[]) {
       if (type === ArrayBuffer) {
         bytes = new Uint8Array(bytes).buffer;
       }
@@ -573,6 +739,8 @@ describe("udpSocket()", () => {
         // kernel recv queue before the event loop polls, so recvmmsg yields a
         // multi-packet batch and on_data iterates more than once.
         client.sendMany(payload);
+        const deadline = performance.now() + 3000;
+        while (trace.length === 0 && performance.now() < deadline) await new Promise(r => setImmediate(r));
         // Let the event loop drain any additional recvmmsg rounds.
         for (let i = 0; i < 8; i++) await new Promise(r => setImmediate(r));
         client.close();
@@ -593,6 +761,43 @@ describe("udpSocket()", () => {
     expect(stdout.trim()).toBe('["data:false"]');
     expect(exitCode).toBe(0);
   });
+
+  // In its own process, so a failure can't hold up the test's own timeout.
+  test("setImmediate() runs between batches of datagrams", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const first = Promise.withResolvers();
+        let stopped = false;
+        // Every datagram is answered with one to the same socket, so a read never finds it empty.
+        const socket = await Bun.udpSocket({
+          hostname: "127.0.0.1",
+          socket: {
+            data(socket) {
+              first.resolve();
+              if (!stopped) socket.send("x", socket.port, "127.0.0.1");
+            },
+          },
+        });
+        for (let i = 0; i < 64; i++) socket.send("x", socket.port, "127.0.0.1");
+        await first.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        stopped = true;
+        socket.close();
+        console.log("setImmediate ran");
+      `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+      timeout: 10_000,
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe("setImmediate ran");
+    expect(exitCode).toBe(0);
+  }, 20_000);
 
   // sendMany() iterates the input array and may run user JS (array index
   // getters, port `valueOf()`, address `toString()`). That user JS can
@@ -739,4 +944,44 @@ test("udpSocket({ hostname }) does not leak the hostname", async () => {
 
   // Unfixed: ~100 MiB. Fixed: allocator slack only.
   await expectRssDeltaBelow(["--smol", "-e", code], { release: 40, debug: 55 });
+});
+
+test.skipIf(!isLinux || !Bun.which("cc"))("udpSocket() closes a socket that refuses IPV6_V6ONLY", async () => {
+  using dir = tempDir("udp-v6only", {
+    "shim.c": /* c */ `
+      #define _GNU_SOURCE
+      #include <sys/socket.h>
+      #include <sys/syscall.h>
+      #include <unistd.h>
+
+      // The kernel refuses the option on an IPv4 socket, whether or not the machine has IPv6.
+      int socket(int domain, int type, int protocol) {
+        return syscall(SYS_socket, domain == AF_INET6 ? AF_INET : domain, type, protocol);
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      /* js */ `
+        const open = () => require("fs").readdirSync("/proc/self/fd").length;
+        const before = open();
+        const codes = new Set();
+        for (let i = 0; i < 10; i++) {
+          try { await Bun.udpSocket({ hostname: "::1" }); } catch (error) { codes.add(error.code); }
+        }
+        console.log(JSON.stringify({ codes: [...codes], leaked: open() - before }));
+      `,
+    ],
+    env: { ...bunEnv, LD_PRELOAD: compileFixture(path.join(String(dir), "shim.c")) },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({ codes: ["ENOPROTOOPT"], leaked: 0 }),
+    stderr: "",
+    exitCode: 0,
+  });
 });

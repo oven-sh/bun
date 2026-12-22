@@ -2,7 +2,8 @@
 // Expected values verified against json5@2.2.3 reference implementation.
 import { JSON5 } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, integersThatNeedRounding, tempDir } from "harness";
+import { join } from "node:path";
 
 describe("escape sequences", () => {
   test("\\v vertical tab", () => {
@@ -302,6 +303,37 @@ describe("numbers - additional", () => {
     // 0xFFFFFFFFFFFFFFFF = u64 max
     expect(JSON5.parse("0xFFFFFFFFFFFFFFFF")).toEqual(18446744073709551615);
   });
+
+  // A JSON5 hex number is an ECMAScript HexIntegerLiteral: a Number of any magnitude, rounded to the
+  // nearest double. json5 returns `Number("0x...")` for it.
+  test("hex number of 2^64 or more", () => {
+    const zeros = (count: number) => Buffer.alloc(count, "0").toString();
+    expect(JSON5.parse("0x10000000000000000")).toBe(2 ** 64);
+    expect(JSON5.parse("0x1ffffffffffffffff")).toBe(2 ** 65);
+    expect(JSON5.parse("0xFFFFFFFFFFFFFFFFFF")).toBe(4.722366482869645e21);
+    expect(JSON5.parse("+0x1" + zeros(30))).toBe(2 ** 120);
+    expect(JSON5.parse("-0X1" + zeros(30))).toBe(-(2 ** 120));
+    // 2^1020 is finite and 2^1024 is not
+    expect(JSON5.parse(`{a: [0x1${zeros(255)}, 0x1${zeros(256)}], b: -0x1${zeros(256)}}`)).toEqual({
+      a: [2 ** 1020, Infinity],
+      b: -Infinity,
+    });
+  });
+
+  test("hex numbers round to the nearest double", () => {
+    // JSON5 has no `0o`, no `0b` and no digit separator.
+    const cases = integersThatNeedRounding().filter(([text]) => /^0x[0-9a-f]+$/i.test(text));
+    expect(cases.some(([, exact]) => exact >= 2n ** 64n)).toBe(true);
+    for (const [text, exact] of cases.slice()) {
+      if (exact !== 0n) cases.push(["-" + text, -exact], ["+" + text, exact]);
+    }
+    const wrong: object[] = [];
+    for (const [text, exact] of cases) {
+      const value = JSON5.parse(text);
+      if (!Object.is(value, Number(exact))) wrong.push({ text, value, nearest: Number(exact) });
+    }
+    expect(wrong).toEqual([]);
+  });
 });
 
 describe("objects - additional", () => {
@@ -520,6 +552,13 @@ describe("error messages", () => {
     expect(() => JSON5.parse("{a: hello}")).toThrow("Unexpected token");
   });
 
+  test("a NUL character doesn't end the input", () => {
+    const nul = String.fromCharCode(0);
+    expect(() => JSON5.parse(`1${nul}`)).toThrow("Unexpected character");
+    expect(() => JSON5.parse(`[1${nul}, @`)).toThrow("Unexpected character");
+    expect(JSON5.parse(`"a${nul}b"`)).toBe(`a${nul}b`);
+  });
+
   // -- Unterminated multi-line comment --
   test("unterminated multi-line comment", () => {
     expect(() => JSON5.parse("/* unterminated")).toThrow("Unterminated multi-line comment");
@@ -624,6 +663,11 @@ describe("error messages", () => {
     expect(() => JSON5.parse("{@key: 1}")).toThrow("Unexpected character");
   });
 
+  test("escape in a key that isn't an identifier character", () => {
+    expect(() => JSON5.parse("{a\\u002d: 1}")).toThrow("Invalid identifier start character");
+    expect(JSON5.parse("{a\\u0062: 1}")).toEqual({ ab: 1 });
+  });
+
   // -- Expected 'u' after '\\' in identifier --
   test("non-u escape in identifier key", () => {
     expect(() => JSON5.parse("{\\x0041: 1}")).toThrow("Invalid unicode escape");
@@ -706,11 +750,6 @@ describe("error messages", () => {
     expect(() => JSON5.parse("0X")).toThrow("Invalid hex number");
     expect(() => JSON5.parse("0xGG")).toThrow("Invalid hex number");
   });
-
-  // -- Hex number too large --
-  test("hex number too large", () => {
-    expect(() => JSON5.parse("0xFFFFFFFFFFFFFFFFFF")).toThrow("Invalid hex number");
-  });
 });
 
 describe("stringify", () => {
@@ -768,6 +807,72 @@ describe("stringify", () => {
     expect(JSON5.stringify({ "": 1 })).toEqual("{'':1}");
   });
 
+  // Since https://github.com/oven-sh/bun/pull/50747 the JavaScript lexer accepts characters in an identifier that
+  // JSON5.parse does not accept in a key without quotes.
+  test("quotes keys that only the JavaScript lexer reads as identifiers, and no others", () => {
+    expect(JSON5.stringify({ "ジョン・スミス": 1 })).toEqual("{'ジョン・スミス':1}");
+    expect(JSON5.parse(JSON5.stringify({ "ジョン・スミス": 1 })!)).toEqual({ "ジョン・スミス": 1 });
+    expect(JSON5.stringify([{ "ジョン・スミス": { "a･": 1 } }], null, 2)).toEqual(
+      "[\n  {\n    'ジョン・スミス': {\n      'a･': 1,\n    },\n  },\n]",
+    );
+
+    expect(JSON5.stringify({ café: 3, 日本語: 4, ジョン: 5 })).toEqual("{café:3,日本語:4,ジョン:5}");
+    // After the first character: a digit, `$`, `_`, a combining mark, ZWNJ, ZWJ and an Arabic-Indic digit. As the
+    // first character: a letter number.
+    expect(
+      JSON5.stringify({ a1: 1, $a: 2, _a: 3, a$_: 4, "a\u0301": 5, "a\u200c\u200d": 6, "a\u0661": 7, "\u2160a": 8 }),
+    ).toEqual("{a1:1,$a:2,_a:3,a$_:4,a\u0301:5,a\u200c\u200d:6,a\u0661:7,\u2160a:8}");
+  });
+
+  // The BMP characters that only the JavaScript lexer accepts in an identifier.
+  const lexerOnly =
+    "0558 058B-058C 05C8-05C9 088F 0897 0B53-0B54 0C5C 0CDC 1ACF-1AF0 1C89-1C8A 208F 209D-209F 30FB A7CB-A7CF A7D2 A7D4 A7DA-A7DD A7E2 A7F1 AB6C-AB6D FF65"
+      .split(" ")
+      .flatMap(range => {
+        const [first, last = first] = range.split("-").map(hex => parseInt(hex, 16));
+        return Array.from({ length: last - first + 1 }, (_, i) => String.fromCharCode(first + i));
+      });
+
+  test("quotes every BMP character that only the JavaScript lexer accepts in an identifier", () => {
+    expect(lexerOnly).toHaveLength(68);
+
+    // Each one as the first and as a later character of a key.
+    const keys = lexerOnly.flatMap(character => [character + "a", "a" + character]);
+    const object = Object.fromEntries(keys.map(key => [key, 1]));
+    const text = JSON5.stringify(object)!;
+    expect(text).toEqual("{" + keys.map(key => `'${key}':1`).join(",") + "}");
+    expect(JSON5.stringify(object, null, 2)).toEqual("{\n" + keys.map(key => `  '${key}': 1,\n`).join("") + "}");
+    expect(Object.keys(JSON5.parse(text) as object)).toEqual(keys);
+  });
+
+  test("a key reads back, and has quotes only if JSON5.parse needs them", () => {
+    // Every code unit to U+00FF, and each `lexerOnly` character with the code unit before it and the one after it.
+    const units = new Set(Array.from({ length: 0x100 }, (_, unit) => unit));
+    for (const character of lexerOnly) {
+      for (const offset of [-1, 0, 1]) units.add(character.charCodeAt(0) + offset);
+    }
+
+    const reads = (text: string, key: string) => {
+      try {
+        return Bun.deepEquals(JSON5.parse(text), { [key]: 1 }, true);
+      } catch {
+        return false;
+      }
+    };
+    const notReadBack: string[] = [];
+    const needlessQuotes: string[] = [];
+    for (const unit of units) {
+      const character = String.fromCharCode(unit);
+      for (const key of [character + "a", "a" + character]) {
+        const text = JSON5.stringify({ [key]: 1 })!;
+        const unquoted = `{${key}:1}`;
+        if (!reads(text, key)) notReadBack.push(text);
+        else if (text !== unquoted && reads(unquoted, key)) needlessQuotes.push(text);
+      }
+    }
+    expect({ notReadBack, needlessQuotes }).toEqual({ notReadBack: [], needlessQuotes: [] });
+  });
+
   test("stringifies arrays", () => {
     expect(JSON5.stringify([1, "two", true])).toEqual("[1,'two',true]");
   });
@@ -782,12 +887,14 @@ describe("stringify", () => {
   });
 
   test("replacer function throws", () => {
+    // @ts-expect-error
     expect(() => JSON5.stringify({ a: 1 }, (key: string, value: any) => value)).toThrow(
       "JSON5.stringify does not support the replacer argument",
     );
   });
 
   test("replacer array throws", () => {
+    // @ts-expect-error
     expect(() => JSON5.stringify({ a: 1, b: 2 }, ["a"])).toThrow(
       "JSON5.stringify does not support the replacer argument",
     );
@@ -1091,12 +1198,12 @@ describe("reserved words as keys", () => {
   });
 
   test("NaN and Infinity as values still work", () => {
-    expect(Number.isNaN(JSON5.parse("{a: NaN}").a)).toBe(true);
-    expect(JSON5.parse("{a: Infinity}").a).toBe(Infinity);
-    expect(JSON5.parse("{a: -Infinity}").a).toBe(-Infinity);
-    expect(Number.isNaN(JSON5.parse("{a: +NaN}").a)).toBe(true);
-    expect(Number.isNaN(JSON5.parse("{a: -NaN}").a)).toBe(true);
-    expect(JSON5.parse("{a: +Infinity}").a).toBe(Infinity);
+    expect(Number.isNaN((JSON5.parse("{a: NaN}") as any).a)).toBe(true);
+    expect((JSON5.parse("{a: Infinity}") as any).a).toBe(Infinity);
+    expect((JSON5.parse("{a: -Infinity}") as any).a).toBe(-Infinity);
+    expect(Number.isNaN((JSON5.parse("{a: +NaN}") as any).a)).toBe(true);
+    expect(Number.isNaN((JSON5.parse("{a: -NaN}") as any).a)).toBe(true);
+    expect((JSON5.parse("{a: +Infinity}") as any).a).toBe(Infinity);
   });
 
   test("keyword-like identifiers as values should error", () => {
@@ -1352,6 +1459,18 @@ describe("input types", () => {
     expect(parsed).toEqual(expected);
   });
 
+  test("an asset of Bun.build() parses as its bytes, and one written to outdir is refused", async () => {
+    using dir = tempDir("json5-build-output", {
+      "entry.js": `import doc from "./doc.json5" with { type: "file" };\nconsole.log(doc);`,
+      "doc.json5": "{a: 1, b: [1, 2,],}",
+    });
+    const entrypoints = [join(String(dir), "entry.js")];
+    const assetOf = (build: Bun.BuildOutput) => build.outputs.find(output => output.kind === "asset")!;
+    expect(JSON5.parse(assetOf(await Bun.build({ entrypoints })) as any)).toEqual({ a: 1, b: [1, 2] });
+    const written = assetOf(await Bun.build({ entrypoints, outdir: join(String(dir), "out") }));
+    expect(() => JSON5.parse(written as any)).toThrow("File blob cannot be used here");
+  });
+
   test("throws on no arguments", () => {
     expect(() => (JSON5.parse as any)()).toThrow();
   });
@@ -1392,7 +1511,7 @@ describe("round-trip: parse → stringify → parse", () => {
   function psp(input: string) {
     const first = JSON5.parse(input);
     const stringified = JSON5.stringify(first);
-    const second = JSON5.parse(stringified);
+    const second = JSON5.parse(stringified!);
     expect(deepEqual(first, second)).toBe(true);
   }
 
@@ -1489,7 +1608,7 @@ describe("round-trip: stringify → parse → stringify", () => {
   // Stringify a JS value, parse the result, stringify again — strings must match
   function sps(value: any) {
     const first = JSON5.stringify(value);
-    const parsed = JSON5.parse(first);
+    const parsed = JSON5.parse(first!);
     const second = JSON5.stringify(parsed);
     expect(second).toBe(first);
   }
@@ -1497,7 +1616,7 @@ describe("round-trip: stringify → parse → stringify", () => {
   // With a space argument for pretty printing
   function spsPretty(value: any, space: number | string = 2) {
     const first = JSON5.stringify(value, null, space);
-    const parsed = JSON5.parse(first);
+    const parsed = JSON5.parse(first!);
     const second = JSON5.stringify(parsed, null, space);
     expect(second).toBe(first);
   }
@@ -1601,7 +1720,7 @@ describe("round-trip: stringify → parse → stringify", () => {
     test("undefined in object is omitted", () => {
       const obj = { a: 1, b: undefined, c: 3 };
       const s1 = JSON5.stringify(obj);
-      const parsed = JSON5.parse(s1);
+      const parsed = JSON5.parse(s1!);
       const s2 = JSON5.stringify(parsed);
       expect(s2).toBe(s1);
       expect(parsed).toEqual({ a: 1, c: 3 });
@@ -1610,7 +1729,7 @@ describe("round-trip: stringify → parse → stringify", () => {
     test("undefined in array becomes null", () => {
       const arr = [1, undefined, 3];
       const s1 = JSON5.stringify(arr);
-      const parsed = JSON5.parse(s1);
+      const parsed = JSON5.parse(s1!);
       const s2 = JSON5.stringify(parsed);
       expect(s2).toBe(s1);
       expect(parsed).toEqual([1, null, 3]);

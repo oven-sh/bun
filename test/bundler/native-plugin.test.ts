@@ -1,8 +1,10 @@
 import { BunFile, Loader } from "bun";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isMusl, makeTree, tempDirWithFiles } from "harness";
+import { readdirSync, readlinkSync } from "fs";
+import { bunEnv, bunExe, isASAN, isLinux, isMusl, makeTree, tempDir, tempDirWithFiles } from "harness";
 import path from "path";
 import bundlerPluginHeader from "../../packages/bun-native-bundler-plugin-api/bundler_plugin.h" with { type: "file" };
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 import source from "./native_plugin.cc" with { type: "file" };
 import notAPlugin from "./not_native_plugin.cc" with { type: "file" };
 
@@ -68,7 +70,7 @@ values;`,
 
     process.chdir(tempdir);
 
-    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env(bunEnv).cwd(tempdir);
+    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env({ ...bunEnv, ...npmAtOneMoment() }).cwd(tempdir);
   });
 
   beforeEach(() => {
@@ -82,7 +84,7 @@ values;`,
   });
 
   it("works in a basic case", async () => {
-    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env(bunEnv).cwd(tempdir);
+    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env({ ...bunEnv, ...npmAtOneMoment() }).cwd(tempdir);
 
     const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
     const external = napiModule.createExternal();
@@ -122,29 +124,26 @@ values;`,
     expect(compilationCtxFreedCount).toBe(2);
   });
 
+  /** Writes an entry point that imports 100 JSON files. With stuff.ts, it has "foo" 9 times in 2 files. */
+  function entryWithManyImports() {
+    const names = Array.from({ length: 100 }, (_, i) => `json${i}`);
+    const dir = tempDirWithFiles("native-plugins-many", {
+      "index.ts": /* ts */ `import "./stuff.ts";
+const many_foo = ["foo","foo","foo","foo","foo","foo","foo"];
+${names.map(name => `import ${name} from "./${name}.json"; console.log(JSON.stringify(${name}));`).join("\n")}`,
+      "stuff.ts": `export default { foo: "bar", baz: "baz" }`,
+      ...Object.fromEntries(names.map(name => [`${name}.json`, "{}"])),
+    });
+    return path.join(dir, "index.ts");
+  }
+
   it("doesn't explode when there are a lot of concurrent files", async () => {
-    // Generate 100 json files
-    const files: [filepath: string, var_name: string][] = await Promise.all(
-      Array.from({ length: 100 }, async (_, i) => {
-        await Bun.write(path.join(tempdir, "json_files", `lmao${i}.json`), `{}`);
-        return [`import json${i} from "./json_files/lmao${i}.json"`, `json${i}`];
-      }),
-    );
-
-    // Append the imports to index.ts
-    const prelude = /* ts */ `import values from "./stuff.ts"
-  const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
-      `;
-    await Bun.$`echo ${prelude} > index.ts`;
-    await Bun.$`echo ${files.map(([fp]) => fp).join("\n")} >> index.ts`;
-    await Bun.$`echo ${files.map(([, varname]) => `console.log(JSON.stringify(${varname}))`).join("\n")} >> index.ts`;
-
     const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
     const external = napiModule.createExternal();
 
     const result = await Bun.build({
       outdir,
-      entrypoints: [path.join(tempdir, "index.ts")],
+      entrypoints: [entryWithManyImports()],
       plugins: [
         {
           name: "xXx123_foo_counter_321xXx",
@@ -172,9 +171,7 @@ values;`,
       .trim()
       .split("\n")
       .map(s => JSON.parse(s));
-    for (const json of outputJsons) {
-      expect(json).toStrictEqual({ fooCount: 9 });
-    }
+    expect(outputJsons).toStrictEqual(Array(100).fill({ fooCount: 9 }));
 
     const compilationCtxFreedCount = await napiModule.getCompilationCtxFreedCount(external);
     expect(compilationCtxFreedCount).toBe(2);
@@ -185,29 +182,12 @@ values;`,
   // threads
   it("doesn't explode when there are a lot of concurrent files AND the filter regex is used on the JS thread", async () => {
     const filter = /\.ts/;
-    // Generate 100 json files
-    const files: [filepath: string, var_name: string][] = await Promise.all(
-      Array.from({ length: 100 }, async (_, i) => {
-        await Bun.write(path.join(tempdir, "json_files", `lmao${i}.json`), `{}`);
-        return [`import json${i} from "./json_files/lmao${i}.json"`, `json${i}`];
-      }),
-    );
-
-    // Append the imports to index.ts
-    const prelude = /* ts */ `import values from "./stuff.ts"
-const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
-    `;
-    await Bun.$`echo ${prelude} > index.ts`;
-    await Bun.$`echo ${files.map(([fp]) => fp).join("\n")} >> index.ts`;
-    await Bun.$`echo ${files.map(([, varname]) => `console.log(JSON.stringify(${varname}))`).join("\n")} >> index.ts`;
-    await Bun.$`echo '(() => values)();' >> index.ts`;
-
     const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
     const external = napiModule.createExternal();
 
     const resultPromise = Bun.build({
       outdir,
-      entrypoints: [path.join(tempdir, "index.ts")],
+      entrypoints: [entryWithManyImports()],
       plugins: [
         {
           name: "xXx123_foo_counter_321xXx",
@@ -244,9 +224,7 @@ const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
       .trim()
       .split("\n")
       .map(s => JSON.parse(s));
-    for (const json of outputJsons) {
-      expect(json).toStrictEqual({ fooCount: 9 });
-    }
+    expect(outputJsons).toStrictEqual(Array(100).fill({ fooCount: 9 }));
 
     const compilationCtxFreedCount = await napiModule.getCompilationCtxFreedCount(external);
     expect(compilationCtxFreedCount).toBe(2);
@@ -254,25 +232,9 @@ const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
 
   it("doesn't explode when passing invalid external", async () => {
     const filter = /\.ts/;
-    // Generate 100 json files
-    const files: [filepath: string, var_name: string][] = await Promise.all(
-      Array.from({ length: 100 }, async (_, i) => {
-        await Bun.write(path.join(tempdir, "json_files", `lmao${i}.json`), `{}`);
-        return [`import json${i} from "./json_files/lmao${i}.json"`, `json${i}`];
-      }),
-    );
-
-    // Append the imports to index.ts
-    const prelude = /* ts */ `import values from "./stuff.ts"
-const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
-    `;
-    await Bun.$`echo ${prelude} > index.ts`;
-    await Bun.$`echo ${files.map(([fp]) => fp).join("\n")} >> index.ts`;
-    await Bun.$`echo ${files.map(([, varname]) => `console.log(JSON.stringify(${varname}))`).join("\n")} >> index.ts`;
-
     const result = await Bun.build({
       outdir,
-      entrypoints: [path.join(tempdir, "index.ts")],
+      entrypoints: [entryWithManyImports()],
       plugins: [
         {
           name: "xXx123_foo_counter_321xXx",
@@ -303,9 +265,7 @@ const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
       .trim()
       .split("\n")
       .map(s => JSON.parse(s));
-    for (const json of outputJsons) {
-      expect(json).toStrictEqual({ fooCount: 0 });
-    }
+    expect(outputJsons).toStrictEqual(Array(100).fill({ fooCount: 0 }));
   });
 
   it("works when logging an error", async () => {
@@ -516,6 +476,58 @@ const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
     expect.unreachable("Should have caught an error");
   });
 
+  it("frees the context of a plugin that leaves the source as it is", async () => {
+    await Bun.write(path.join(tempdir, "untouched.ts"), `export const ok = 1;\n`);
+    const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
+    const external = napiModule.createExternal();
+
+    const result = await Bun.build({
+      entrypoints: [path.join(tempdir, "untouched.ts")],
+      plugins: [
+        {
+          name: "xXx123_foo_counter_321xXx",
+          setup(build) {
+            build.onBeforeParse(
+              { filter: /untouched\.ts$/ },
+              { napiModule, symbol: "plugin_impl_context_without_source", external },
+            );
+          },
+        },
+      ],
+    });
+
+    expect(await result.outputs[0].text()).toEndWith("untouched.ts\nvar ok = 1;\nexport {\n  ok\n};\n");
+    expect(napiModule.getCompilationCtxFreedCount(external)).toBe(1);
+  });
+
+  it.skipIf(!isLinux)("closes a file that a plugin reads and leaves as it is", async () => {
+    await Bun.write(path.join(tempdir, "read-and-left.ts"), `export const ok = 1;\n`);
+    const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
+    const external = napiModule.createExternal();
+
+    const result = await Bun.build({
+      entrypoints: [path.join(tempdir, "read-and-left.ts")],
+      plugins: [
+        {
+          name: "xXx123_foo_counter_321xXx",
+          setup(build) {
+            build.onBeforeParse({ filter: /read-and-left\.ts$/ }, { napiModule, symbol: "plugin_impl", external });
+          },
+        },
+      ],
+    });
+
+    expect(await result.outputs[0].text()).toEndWith("read-and-left.ts\nvar ok = 1;\nexport {\n  ok\n};\n");
+    const open = readdirSync("/proc/self/fd").flatMap(fd => {
+      try {
+        return readlinkSync(`/proc/self/fd/${fd}`);
+      } catch {
+        return [];
+      }
+    });
+    expect(open.filter(target => target.endsWith("read-and-left.ts"))).toEqual([]);
+  });
+
   it("should fail gracefully when passing something that is NOT a bunler plugin", async () => {
     const not_plugins = [require(path.join(tempdir, "build/Release/not_a_plugin.node")), 420, "hi", {}];
 
@@ -534,7 +546,7 @@ const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
           ],
         });
         expect.unreachable();
-      } catch (e) {
+      } catch (e: any) {
         expect(e.toString()).toContain(
           "onBeforeParse `napiModule` must be a Napi module which exports the `BUN_PLUGIN_NAME` symbol.",
         );
@@ -559,7 +571,7 @@ const many_foo = ["foo","foo","foo","foo","foo","foo","foo"]
         ],
       });
       expect.unreachable();
-    } catch (e) {
+    } catch (e: any) {
       expect(e.toString()).toContain(
         'TypeError [ERR_INVALID_ARG_TYPE]: Could not find the symbol "OOGA_BOOGA_420" in the given napi module.',
       );
@@ -757,27 +769,27 @@ console.log(JSON.stringify(json))
     },
     {
       name: "index.js",
-      contents: /* ts */ `console.log('HELLO FRIENDS')`,
+      contents: /* ts */ `export default 'HELLO FRIENDS'`,
       loader: "js",
     },
     {
       name: "index.ts",
-      contents: /* ts */ `console.log('HELLO FRIENDS')`,
+      contents: /* ts */ `export default 'HELLO FRIENDS'`,
       loader: "ts",
     },
     {
       name: "lmao.jsx",
-      contents: /* ts */ `console.log('HELLO FRIENDS')`,
+      contents: /* ts */ `export default 'HELLO FRIENDS'`,
       loader: "jsx",
     },
     {
       name: "lmao.tsx",
-      contents: /* ts */ `console.log('HELLO FRIENDS')`,
+      contents: /* ts */ `export default 'HELLO FRIENDS'`,
       loader: "tsx",
     },
     {
       name: "lmao.toml",
-      contents: /* toml */ `foo = "bar"`,
+      contents: /* toml */ `greeting = "HELLO FRIENDS"`,
       loader: "toml",
     },
     {
@@ -789,30 +801,39 @@ console.log(JSON.stringify(json))
 
   for (const { name, contents, loader } of additional_files) {
     it(`works with ${loader} loader`, async () => {
-      await Bun.$`echo ${contents} > ${name}`;
-      const source = /* ts */ `import foo from "./${name}";
-      console.log(foo);`;
-      await Bun.$`echo ${source} > index.ts`;
-
-      const result = await Bun.build({
-        outdir,
-        entrypoints: [path.join(tempdir, "index.ts")],
-        plugins: [
-          {
-            name: "test",
-            setup(build) {
-              const ext = name.split(".").pop()!;
-              const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
-
-              // Construct regexp to match the file extension
-              const filter = new RegExp(`\\.${ext}$`);
-              build.onBeforeParse({ filter }, { napiModule, symbol: "plugin_impl" });
-            },
-          },
-        ],
+      using dir = tempDir("native-plugins-loader", {
+        "entry.mjs": `import value from "./${name}"; console.log(value);`,
       });
+      await Bun.write(path.join(String(dir), name), contents);
 
-      expect(result.success).toBeTrue();
+      const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
+      const external = napiModule.createExternal();
+      const filter = new RegExp(`\\${path.extname(name)}$`);
+      const bundle = () =>
+        Bun.build({
+          entrypoints: [path.join(String(dir), "entry.mjs")],
+          throw: false,
+          plugins: [
+            {
+              name: "test",
+              setup(build) {
+                build.onBeforeParse({ filter }, { napiModule, symbol: "plugin_impl", external });
+              },
+            },
+          ],
+        });
+
+      const { logs, outputs } = await bundle();
+      expect(logs).toEqual([]);
+      if (typeof contents === "string") {
+        expect(await outputs[0].text()).toContain("HELLO FRIENDS");
+      } else {
+        expect(await outputs[1].arrayBuffer()).toEqual(await contents.arrayBuffer());
+      }
+
+      // The plugin leaves these files as they are, so only an error shows that it is called.
+      napiModule.setThrowsErrors(external, true);
+      expect((await bundle()).logs.map(log => log.message)).toContain("Throwing an error");
     });
   }
 });

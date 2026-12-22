@@ -1,0 +1,1 @@
+# What the cases of mock-rules.test.ts print otherwise than under `bun test`.

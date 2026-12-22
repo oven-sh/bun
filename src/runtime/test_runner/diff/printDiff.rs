@@ -4,9 +4,9 @@ use std::fmt::Write;
 
 use bstr::BStr;
 
-use super::text_diff::{self as diff, Hunk};
 use bun_core::output::ansi as colors;
 use bun_core::strings::{self, str_utf8};
+use bun_text_diff::{self as diff, Hunk};
 
 pub(crate) struct DiffConfig {
     pub(crate) min_bytes_before_chunking: usize,
@@ -343,13 +343,7 @@ impl<'c, W: Write> Printer<'c, W> {
             .any(|s| matches!(s, Segment::Skipped { .. }));
         let mut was_skipped = has_skipped;
         for (i, seg) in segments.iter().enumerate() {
-            if let Segment::Skipped { lines } = *seg {
-                was_skipped = true;
-                removed_line_number += lines;
-                inserted_line_number += lines;
-                continue;
-            }
-            if was_skipped {
+            if was_skipped && !matches!(seg, Segment::Skipped { .. }) {
                 was_skipped = false;
                 let (mut original, mut changed) = (0, 0);
                 for seg in &segments[i..] {
@@ -401,7 +395,11 @@ impl<'c, W: Write> Printer<'c, W> {
                     removed_diff_lines += removed_lines;
                     inserted_diff_lines += inserted_lines;
                 }
-                Segment::Skipped { .. } => unreachable!(),
+                Segment::Skipped { lines } => {
+                    was_skipped = true;
+                    removed_line_number += lines;
+                    inserted_line_number += lines;
+                }
             }
         }
         self.end_row();
@@ -446,6 +444,7 @@ impl<'c, W: Write> Printer<'c, W> {
     }
 
     /// `text` as whole rows: prefix, content, newline for each line.
+    #[optimize(size)]
     fn rows(&mut self, text: &[u8], style: Style) {
         self.prefix(style);
         self.segment(text, style);
@@ -454,6 +453,7 @@ impl<'c, W: Write> Printer<'c, W> {
 
     /// `text` continuing the current row; embedded newlines start new rows
     /// with `style`'s prefix.
+    #[optimize(size)]
     fn segment(&mut self, text: &[u8], style: Style) {
         self.color(style.text_color);
         let mut start = 0;
@@ -504,6 +504,7 @@ impl<'c, W: Write> Printer<'c, W> {
         self.b(&line[tail..]);
     }
 
+    #[optimize(size)]
     fn modified_without_highlight(
         &mut self,
         removed: &[u8],
@@ -522,6 +523,7 @@ impl<'c, W: Write> Printer<'c, W> {
         }
     }
 
+    #[optimize(size)]
     fn modified(&mut self, removed: &[u8], inserted: &[u8], single_line: bool) {
         let (rs, is) = match single_line {
             true => (styles::SINGLE_LINE_REMOVED, styles::SINGLE_LINE_INSERTED),

@@ -26,6 +26,7 @@ import type { Dependency } from "../source.ts";
 // `git rebase --onto <new-tag> <LOLHTML_UPSTREAM_BASE> bun` in the fork.
 const LOLHTML_UPSTREAM_BASE = "77127cd2b8545998756e8d64e36ee2313c4bb312"; // v2.7.2
 const LOLHTML_COMMIT = "a4a3d0ce7125b0334e7b481e6e2019232c66f2c0";
+const LOLHTML_SHA256 = "210a19cc4a62b1d5f3a56fc8ce1ebc419e0046d6314e3d0b1ef293ce5146a8c0";
 void LOLHTML_UPSTREAM_BASE;
 
 export const lolhtml: Dependency = {
@@ -36,6 +37,7 @@ export const lolhtml: Dependency = {
     kind: "github-archive",
     repo: "oven-sh/lol-html",
     commit: LOLHTML_COMMIT,
+    sha256: LOLHTML_SHA256,
   }),
 
   // No separate build — compiled as part of the workspace cargo build via

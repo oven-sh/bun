@@ -5,10 +5,8 @@
 // went out, the connection stayed open, and the frames were never seen. If the
 // read ended inside a frame, the next read started in the middle of it and the
 // server closed the connection. The `ws` package on Node parses these bytes
-// (it unshifts the 'upgrade' event's head into the socket). So does Bun.serve
-// when server.upgrade() runs before the request's dispatch returns: in the
-// handler itself, or after an await that needs no new turn of the event loop.
-import type { Server } from "bun";
+// (it unshifts the 'upgrade' event's head into the socket). So does Bun.serve.
+import type { Server, ServerWebSocket } from "bun";
 import { serve } from "bun";
 import { describe, expect, it } from "bun:test";
 import { tls as tlsCert } from "harness";
@@ -37,7 +35,10 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
 
   // Echoes every message, so the frames a client gets back show what the
   // server saw and in which order.
-  function echoServer(events: string[], options: { tls?: boolean; fetch?: (req: Request, srv: Server) => any } = {}) {
+  function echoServer(
+    events: string[],
+    options: { tls?: boolean; fetch?: (req: Request, srv: Server<undefined>) => any } = {},
+  ) {
     return serve({
       port: 0,
       hostname: "127.0.0.1",
@@ -141,7 +142,7 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
   it.each([false, true])("are delivered in order, and a ping gets its pong (tls: %p)", async useTls => {
     const events: string[] = [];
     using server = echoServer(events, { tls: useTls });
-    using client = await rawClient(server.port, useTls);
+    using client = await rawClient(server.port!, useTls);
 
     // One write, so the request and the frames reach the server in one read.
     client.socket.write(Buffer.concat([Buffer.from(upgradeRequest), text("early"), ping("p")]));
@@ -165,7 +166,7 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
           return new Response("no", { status: 400 });
         },
       });
-      using client = await rawClient(server.port);
+      using client = await rawClient(server.port!);
 
       client.socket.write(Buffer.concat([Buffer.from(upgradeRequest), text("early"), ping("p")]));
       expect(await client.status()).toBe("HTTP/1.1 101 Switching Protocols");
@@ -181,7 +182,7 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
   it("a frame that the read cuts short is completed by the next read", async () => {
     const events: string[] = [];
     using server = echoServer(events);
-    using client = await rawClient(server.port);
+    using client = await rawClient(server.port!);
 
     const frame = text("split");
     client.socket.write(Buffer.concat([Buffer.from(upgradeRequest), frame.subarray(0, 4)]));
@@ -197,7 +198,7 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
   it("are delivered when the request head spans two reads", async () => {
     const events: string[] = [];
     using server = echoServer(events);
-    using client = await rawClient(server.port);
+    using client = await rawClient(server.port!);
 
     // The response to the first request shows that the server has read, and
     // kept, the first part of the upgrade request.
@@ -216,7 +217,7 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
   it("are delivered when a request head that spans two reads is as large as a head can be", async () => {
     const events: string[] = [];
     using server = echoServer(events);
-    using client = await rawClient(server.port);
+    using client = await rawClient(server.port!);
 
     const padding = maxHeaderSize - upgradeRequest.length - "X-Pad: \r\n".length;
     const request = `${upgradeRequest.slice(0, -2)}X-Pad: ${Buffer.alloc(padding, "a")}\r\n\r\n`;
@@ -237,7 +238,7 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
   it("are delivered when the read starts with the rest of another request's body", async () => {
     const events: string[] = [];
     using server = echoServer(events);
-    using client = await rawClient(server.port);
+    using client = await rawClient(server.port!);
 
     client.socket.write("POST /plain HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n\r\n01234");
     expect(await client.status("plain".length)).toBe("HTTP/1.1 200 OK");
@@ -249,15 +250,15 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
     expect(events).toEqual(["open", "message:early", "ping:p", "message:later"]);
   });
 
-  // server.upgrade() does not read a body that the upgrade request declares.
-  // The body is not frames either: it is dropped, and the WebSocket works.
+  // server.upgrade() does not read a body that the upgrade request declares. The rest of the read
+  // that holds the request is dropped, so a body in it is not frames either, and the WebSocket works.
   it.each([
     ["Content-Length", 'Content-Length: 17\r\n\r\n{"hello":"world"}'],
     ["chunked", 'Transfer-Encoding: chunked\r\n\r\n11\r\n{"hello":"world"}\r\n0\r\n\r\n'],
   ])("a %s body in the same read as the upgrade request is not parsed as frames", async (_, framedBody) => {
     const events: string[] = [];
     using server = echoServer(events);
-    using client = await rawClient(server.port);
+    using client = await rawClient(server.port!);
 
     client.socket.write(upgradeRequest.slice(0, -2) + framedBody);
     expect(await client.status()).toBe("HTTP/1.1 101 Switching Protocols");
@@ -270,7 +271,7 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
   it("a body is not parsed as frames when the request head spans two reads", async () => {
     const events: string[] = [];
     using server = echoServer(events);
-    using client = await rawClient(server.port);
+    using client = await rawClient(server.port!);
 
     client.socket.write("GET /plain HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n" + upgradeRequest.slice(0, 40));
     expect(await client.status("plain".length)).toBe("HTTP/1.1 200 OK");
@@ -282,27 +283,109 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
     expect(events).toEqual(["open", "message:later"]);
   });
 
-  // A server.upgrade() in a later turn of the event loop runs when the read is
-  // over. By then the HTTP parser has read the frame as the start of the next
-  // request and rejected it: the client gets a 400 and a closed connection.
-  // (Bytes that can still begin a request line wait in the parser's buffer
-  // instead, and the upgrade frees that buffer.)
-  it("fail the connection when server.upgrade() runs in a later turn of the event loop", async () => {
-    const events: string[] = [];
-    const upgradeResult = Promise.withResolvers<boolean>();
-    using server = echoServer(events, {
-      async fetch(req, srv) {
-        await new Promise(resolve => setImmediate(resolve));
-        upgradeResult.resolve(srv.upgrade(req));
-      },
-    });
-    using client = await rawClient(server.port);
+  // The server parks what follows a request while that request's response is pending.
+  // A server.upgrade() in a later turn of the event loop gives the parked bytes to the WebSocket.
+  it.each(["the same read as the request", "a later read, before the upgrade"])(
+    "are delivered when server.upgrade() runs in a later turn of the event loop (frames in %s)",
+    async arrival => {
+      const events: string[] = [];
+      const waiting = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      using server = echoServer(events, {
+        async fetch(req, srv) {
+          if (new URL(req.url).pathname === "/plain") return new Response("plain");
+          waiting.resolve();
+          await release.promise;
+          if (srv.upgrade(req)) return;
+          return new Response("no", { status: 400 });
+        },
+      });
+      using client = await rawClient(server.port!);
 
-    client.socket.write(Buffer.concat([Buffer.from(upgradeRequest), text("early")]));
-    expect(await client.status()).toBe("HTTP/1.1 400 Bad Request");
-    await client.closed;
-    expect(await upgradeResult.promise).toBe(false);
-    expect(events).toEqual([]);
+      const early = Buffer.concat([text("early"), ping("p")]);
+      if (arrival === "the same read as the request") {
+        client.socket.write(Buffer.concat([Buffer.from(upgradeRequest), early]));
+        await waiting.promise;
+      } else {
+        client.socket.write(upgradeRequest);
+        await waiting.promise;
+        client.socket.write(early);
+      }
+      // The server has read the frames by the time it answers a request sent after them.
+      expect(await (await fetch(new URL("/plain", server.url))).text()).toBe("plain");
+      expect(events).toEqual([]);
+
+      release.resolve();
+      expect(await client.status()).toBe("HTTP/1.1 101 Switching Protocols");
+      client.socket.write(text("later"));
+
+      expect(await client.framesUntil("text:echo:later")).toEqual(["text:echo:early", "pong:p", "text:echo:later"]);
+      expect(events).toEqual(["open", "message:early", "ping:p", "message:later"]);
+    },
+  );
+
+  describe.each([false, true])("with a server.upgrade() in a later turn of the event loop (tls: %p)", useTls => {
+    type AfterAwait = (ws: ServerWebSocket<undefined>, events: string[], roundTrip: () => Promise<unknown>) => unknown;
+    async function upgradeLate(afterAwait: AfterAwait, behindFrames: "nothing" | "FIN") {
+      const events: string[] = [];
+      const settled = Promise.withResolvers<void>();
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: useTls ? tlsCert : undefined,
+        async fetch(req, srv) {
+          if (new URL(req.url).pathname === "/plain") return new Response();
+          await new Promise(setImmediate);
+          events.push(`upgrade() returned ${srv.upgrade(req)}`);
+        },
+        websocket: {
+          async open(ws) {
+            events.push("open");
+            await null;
+            events.push("open continued");
+            afterAwait(ws, events, () => fetch(new URL("/plain", server.url), { tls: { ca: tlsCert.cert } }));
+          },
+          message(ws, message) {
+            events.push(`message:${message}`);
+            if (behindFrames === "nothing") settled.resolve();
+          },
+          close(ws, code) {
+            events.push(`close:${code}`);
+            settled.resolve();
+          },
+        },
+      });
+      using client = await rawClient(server.port!, useTls);
+      client.socket.write(Buffer.concat([Buffer.from(upgradeRequest), text("early")]));
+      if (behindFrames === "FIN") client.socket.once("data", () => client.socket.end());
+      await settled.promise;
+      return [...events];
+    }
+    const opened = ["open", "upgrade() returned true", "open continued"];
+
+    it("wait until it has returned and open()'s microtasks have run", async () => {
+      expect(await upgradeLate(() => {}, "nothing")).toEqual([...opened, "message:early"]);
+    });
+
+    it.each([
+      ["nothing", ["resume()", "message:early"]],
+      ["FIN", ["resume()", "message:early", "close:1006"]],
+    ] as const)("wait for resume() when open() pauses, with %s behind them", async (behindFrames, expected) => {
+      const pauseForAWhile: AfterAwait = async (ws, events, roundTrip) => {
+        ws.pause();
+        await roundTrip();
+        events.push("resume()");
+        ws.resume();
+      };
+      expect(await upgradeLate(pauseForAWhile, behindFrames)).toEqual([...opened, ...expected]);
+    });
+
+    it.each([
+      ["close()", (ws: ServerWebSocket<undefined>) => ws.close(1008), "close:1008"],
+      ["terminate()", (ws: ServerWebSocket<undefined>) => ws.terminate(), "close:1006"],
+    ])("are dropped when open() calls %s after an await", async (_, refuse, closed) => {
+      expect(await upgradeLate(refuse, "nothing")).toEqual([...opened, closed]);
+    });
   });
 
   // server.upgrade() for one connection can run in a microtask of another
@@ -326,8 +409,8 @@ describe.concurrent("frames in the same read as the upgrade request", () => {
         return new Response("no", { status: 400 });
       },
     });
-    using upgrading = await rawClient(server.port);
-    using other = await rawClient(server.port);
+    using upgrading = await rawClient(server.port!);
+    using other = await rawClient(server.port!);
 
     upgrading.socket.write(upgradeRequest);
     await waiting.promise;

@@ -255,6 +255,24 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
       console.log(lost, ${isASAN} || process.memoryUsage.rss() - before < 1e8);`;
     expect(await outputOf(source)).toBe("0 true");
   }, 600_000);
+
+  const REUSE = `async function reuse() {
+    for (let round = 0; round < 4; round++) {
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+      for (let n = 0; n < 200; n++) ptr(make(1e5, 7));
+    }
+  }`;
+
+  test("a module keeps the buffers that it does not read again", async () => {
+    const source = `${REUSE}
+      export const bytes = make(1e5), owner = { bytes: make(1e5) };
+      export let last = make(1);
+      last = make(1e5);
+      const addresses = [...[bytes, owner.bytes].map(x => ptr(x)), ptr(last)];
+      reuse().then(() => console.log(addresses.map(address => read.u8(address, 63)).join()));`;
+    expect(await outputOf(source)).toBe("1,1,1");
+  }, 600_000);
 });
 
 test.concurrent.skipIf(!hasTier)(

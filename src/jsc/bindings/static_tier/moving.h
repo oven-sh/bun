@@ -314,6 +314,8 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
     // Nothing writes or reads the end of a block of weak handles, which has what was there before.
     if (the_bridge && BRIDGE.realm && size == JSC::WeakBlock::blockSize && at >= size - size % sizeof(JSC::WeakImpl) && &((JSC::WeakBlock*)block)->heap() == &BRIDGE.realm->vm().heap) return true;
     if (is_hash_or_text(block, at, size)) return true;
+    // Half of a time, in seconds or milliseconds. It would get a new chance at each move.
+    if (f64 time = at + 8 > size ? 0 : UNTYPED(f64, block + at); time > 1e-3 && time < 1e13) return true;
     // A packed pointer has six bytes, at any offset.
     u8 is_resident;
     for (u64 start = at - std::min<u64>(at, 4); start <= at + 2 && start + 6 <= size; start++) {
@@ -329,6 +331,8 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
       R word = UNTYPED(R, from + at);
       // The engine has flags in the top bytes of its pointers.
       if (!is_stale(word) || word == except || (at % 8 && !(u16)word) || is_foreign(from, at, size)) continue;
+      // The name of a shape is a hash.
+      if (!strcmp(where, "permanent") && size == SHAPE_BLOCK && at % sizeof(Shape) == offsetof(Shape, name)) continue;
       u64 place = kind ? at : (u64)from + at;
       if (auto was = (*is_listed)[mix(kind << 40 | place << 8 | *where) % (1 << 20)]; !was) was = true, fprintf(file, "%s %lu %#lx = %#x\n", where, kind, place, word);
     }
@@ -336,7 +340,6 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
   // These only matter within a call.
   std::ranges::fill(state.pair, state.call = 0), state.arguments = 0;
   SetForScope no_noise(stress.random, 0);
-  SetForScope no_time(text_moved_at, MonotonicTime()), no_deadline(shelf.paid_at, MonotonicTime());
   search("image", 0, (P)IMAGE, program.data_size), search("state", 0, (P)STATE, offsetof(State, cold_key)), search("variable", 0, __data_start, _end - __data_start);
   for (u64 n = FIRST_PAGE; n * PAGE < HEAP + program.heap_size; n++)
     if (page_state[n] == USED && !state.pages[n].size && state.pages[state.pages[n].head].used == FOREVER) search("build", 0, PAGE_START(n), PAGE);

@@ -46,6 +46,8 @@ typedef struct Property { Key key; u32 flags; } Property;
 // If it `ascends`, it is unique, and its keys are integers in ascending order.
 static_assert(1 << 30 <= HEAP);
 typedef struct Shape { u32 flags, count, capacity : 27, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 7, has_plain_tag : 1, credit; u16 declared; u32 name; } Shape;
+// The size of a permanent cell that is full of them.
+constexpr u64 SHAPE_BLOCK = 2048;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
 // Whether all that follows an index among the keys is greater indices.
 enum { ASCENDING = 1, NOT_ASCENDING };
@@ -453,7 +455,7 @@ static Shape* place_for(Shape* s) {
   // Neighbors do not collide in a column.
   static Shape *next, *end;
   // A tour reads all words of a card, so what an earlier cell has left there would stay alive.
-  if (next == end) next = (Shape*)memset(alloc(2048), 0, 2048), end = next + 2048 / sizeof(Shape), make_permanent((P)next);
+  if (next == end) next = (Shape*)memset(alloc(SHAPE_BLOCK), 0, SHAPE_BLOCK), end = next + SHAPE_BLOCK / sizeof(Shape), make_permanent((P)next);
   return next++;
 }
 static u32 shapes_made;

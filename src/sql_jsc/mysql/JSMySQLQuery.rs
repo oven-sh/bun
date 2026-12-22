@@ -2,8 +2,8 @@ use core::cell::Cell;
 
 use crate::generated_bindgen::js_my_sql_query::js_MySQLQuery as js;
 use crate::jsc::{
-    JSArrayIterator, JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer,
-    VirtualMachine, VirtualMachineSqlExt as _, bun_string_jsc, js_error_to_mysql,
+    JSArrayIterator, JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer, SqlCallback,
+    VirtualMachine, bun_string_jsc, js_error_to_mysql, realm_callback,
 };
 use crate::shared::cached_structure::Undescribed;
 use crate::shared::query_ctor_args;
@@ -22,19 +22,20 @@ use super::js_my_sql_connection::JSMySQLConnection as MySQLConnection;
 use super::my_sql_statement::{MySQLStatement, describe};
 use super::my_sql_value::Value;
 use crate::mysql::protocol::any_mysql_error_jsc::mysql_error_to_js;
+use crate::mysql::protocol::result_set::Protocol;
 
 bun_core::define_scoped_log!(debug, MySQLQuery, visible);
 
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
 #[derive(bun_ptr::CellRefCounted)]
 pub struct JSMySQLQuery {
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     ref_count: Cell<u32>,
     global_object: BackRef<JSGlobalObject>,
     query: bun_core::String,
     state: JsCell<State>,
     pub(crate) bigint: bool,
-    pub(crate) simple: bool,
+    pub(crate) protocol: Protocol,
     pub(crate) result_mode: Cell<SQLQueryResultMode>,
     undescribed: JsCell<Undescribed<Vec<ColumnDefinition41>>>,
 }
@@ -118,13 +119,16 @@ impl JSMySQLQuery {
         query_ctor_args::validate(global_this, &query, values, simple)?;
 
         let this = RefPtr::new(Self {
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             ref_count: Cell::new(1),
             global_object: BackRef::new(global_this),
             query,
             state: JsCell::new(State::New),
             bigint,
-            simple,
+            protocol: match simple {
+                true => Protocol::Text,
+                false => Protocol::Binary,
+            },
             result_mode: Cell::new(SQLQueryResultMode::Objects),
             undescribed: JsCell::new(Undescribed::default()),
         });
@@ -167,7 +171,7 @@ impl JSMySQLQuery {
         self.state.set(State::Queued);
         js::target_set_cached(this_value.to_js(), global_object, query);
         // Until it ends: the wrapper holds the target, the parameters and the rows.
-        self.this_value.with_mut(|v| v.upgrade(global_object));
+        self.this_value.upgrade(global_object);
         connection.enqueue_request(self.clone());
         Ok(())
     }
@@ -231,7 +235,7 @@ impl JSMySQLQuery {
         else {
             return Ok(JSValue::NULL);
         };
-        if !self.simple {
+        if self.protocol == Protocol::Binary {
             return statement.description(self.global_object(), &self.query, has_columns);
         }
         Ok(self
@@ -270,24 +274,23 @@ impl JSMySQLQuery {
             return;
         }
 
-        let Some(this_value) = self.this_value.get().try_get() else {
+        let Some(this_value) = self.this_value.try_get() else {
             return;
         };
         this_value.ensure_still_alive();
         let Some(target_value) = js::target_get_cached(this_value) else {
             return;
         };
-        let vm = VirtualMachine::get();
-        let Some(function) = vm.sql_state().mysql_context.get().on_query_resolve_fn.get() else {
+        let Ok(function) = realm_callback(self.global_object(), SqlCallback::MySQLResolveQuery)
+        else {
             return;
         };
-        debug_assert!(function.is_callable(), "onQueryResolveFn is not callable");
 
         let pending_value = self.get_pending_value().unwrap_or(JSValue::UNDEFINED);
         pending_value.ensure_still_alive();
         self.set_pending_value(JSValue::UNDEFINED);
 
-        vm.event_loop().run_callback(
+        VirtualMachine::get().event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
             self.global_object(),
@@ -307,9 +310,7 @@ impl JSMySQLQuery {
     pub(crate) fn mark_as_failed(&self) {
         // Attention: we cannot touch JS here
         // If you need to touch JS, you wanna to use reject or reject_with_js_value instead
-        if self.this_value.get().is_not_empty() {
-            self.this_value.with_mut(|v| v.downgrade());
-        }
+        self.this_value.downgrade();
         self.state.set(State::Done);
     }
 
@@ -342,7 +343,7 @@ impl JSMySQLQuery {
         }
         let _downgrade = DowngradeOnDrop(self);
 
-        let Some(this_value) = self.this_value.get().try_get() else {
+        let Some(this_value) = self.this_value.try_get() else {
             return;
         };
         let Some(target_value) = js::target_get_cached(this_value) else {
@@ -359,12 +360,11 @@ impl JSMySQLQuery {
         }
         debug_assert!(!js_error.is_empty(), "js_error is zero");
         js_error.ensure_still_alive();
-        let vm = VirtualMachine::get();
-        let Some(function) = vm.sql_state().mysql_context.get().on_query_reject_fn.get() else {
+        let Ok(function) = realm_callback(self.global_object(), SqlCallback::MySQLRejectQuery)
+        else {
             return;
         };
-        debug_assert!(function.is_callable(), "onQueryRejectFn is not callable");
-        vm.event_loop().run_callback(
+        VirtualMachine::get().event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
             self.global_object(),
@@ -390,7 +390,7 @@ impl JSMySQLQuery {
             self.set_running(statement, false);
             return Ok(());
         }
-        if self.simple {
+        if self.protocol == Protocol::Text {
             let query = self.query.to_utf8();
             connection.write(|out| mysql_request::execute_query(query.slice(), out));
             self.set_running(
@@ -399,7 +399,7 @@ impl JSMySQLQuery {
             );
             return Ok(());
         }
-        let this_value = self.this_value.get().try_get();
+        let this_value = self.this_value.try_get();
         let binding_value = this_value
             .and_then(js::binding_get_cached)
             .unwrap_or(JSValue::UNDEFINED);
@@ -524,13 +524,13 @@ impl JSMySQLQuery {
 
     #[inline]
     pub(crate) fn set_pending_value(&self, result: JSValue) {
-        if let Some(value) = self.this_value.get().try_get() {
+        if let Some(value) = self.this_value.try_get() {
             js::pending_value_set_cached(value, self.global_object(), result);
         }
     }
     #[inline]
     pub(crate) fn get_pending_value(&self) -> Option<JSValue> {
-        if let Some(value) = self.this_value.get().try_get() {
+        if let Some(value) = self.this_value.try_get() {
             return js::pending_value_get_cached(value);
         }
         None
@@ -546,8 +546,6 @@ struct DowngradeOnDrop<'a>(&'a JSMySQLQuery);
 
 impl Drop for DowngradeOnDrop<'_> {
     fn drop(&mut self) {
-        if self.0.this_value.get().is_not_empty() {
-            self.0.this_value.with_mut(|v| v.downgrade());
-        }
+        self.0.this_value.downgrade();
     }
 }

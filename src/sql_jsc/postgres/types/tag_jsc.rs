@@ -16,8 +16,8 @@ pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Tag> 
         return Ok(Tag::int4);
     }
 
-    if value.is_number() {
-        return Ok(from_double(value.as_double()));
+    if let Some(double) = value.get_double() {
+        return Ok(from_double(double));
     }
 
     if value.is_boolean() {
@@ -56,7 +56,7 @@ pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Tag> 
         }
 
         // It's something internal
-        if !tag.is_indexable() && bun_jsc::DOMURL::cast(&value).is_none() {
+        if !tag.is_indexable() && !value.is::<bun_jsc::webcore::DOMURL>() {
             return Err(global.throw_value(global.ERR_INVALID_ARG_TYPE(format_args!(
                 "Unknown object is not a valid PostgreSQL type"
             ))));

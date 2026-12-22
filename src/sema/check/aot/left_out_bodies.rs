@@ -65,6 +65,12 @@ impl<'p> Checker<'p, '_> {
         self.left_out.bodies = bodies.filter(|bodies| !bodies.is_empty());
     }
 
+    /// Leaves out what `other` does.
+    pub(in crate::check) fn copy_left_out_from(&mut self, other: &Self) {
+        self.left_out.bodies = other.left_out.bodies;
+        self.left_out.files_of_loader = other.left_out.files_of_loader;
+    }
+
     pub fn set_files_left_to_loader(&mut self, files: &'p [FileId]) {
         self.left_out.files_of_loader = files;
     }

@@ -9,25 +9,25 @@ use crate::bun_fs::FileSystem;
 use crate::bun_json::{Expr, ExprData};
 use crate::repository_real::RepositoryExt as _;
 use crate::resolution::{append_without_url_credentials, append_without_url_userinfo};
-use bun_collections::ArrayHashMap;
+use bun_collections::{ArrayHashMap, IdSet};
 use bun_core::fmt::{escape_control_chars, escape_control_chars_multiline};
 use bun_core::strings;
 use bun_core::{self, Output, ZStr, zstr};
 use bun_event_loop::EventLoopHandle;
-use bun_install::resolution::Tag as ResolutionTag;
-use bun_install::{
-    DependencyID, PackageID, PackageManager, invalid_dependency_id, invalid_package_id,
-};
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
+use bun_install::{DependencyID, PackageID, PackageManager};
+#[cfg(unix)]
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
-#[cfg(not(windows))]
 use bun_spawn::SpawnResultExt as _;
 use bun_spawn::subprocess::{PipeState, StaticPipeWriter, StdioResult};
 use bun_spawn::{
     self as spawn, Exited, ProcessExit, ProcessExitKind, ProcessHandle, Rusage, SpawnOptions,
     Status, Stdio,
 };
-use bun_sys::{self, Fd, File};
+#[cfg(unix)]
+use bun_sys::Fd;
+use bun_sys::{self, File};
 
 use crate::hoisted_install as HoistedInstall;
 use crate::isolated_install as IsolatedInstall;
@@ -84,10 +84,6 @@ fn do_partial_install_of_security_scanner(
 ) -> Result<(), Error> {
     if !manager.options.do_.contains(Do::INSTALL_PACKAGES) {
         return Ok(());
-    }
-
-    if security_scanner_pkg_id == invalid_package_id {
-        return Err(crate::Error::InvalidPackageID);
     }
 
     let packages_to_install: Option<&[PackageID]> = Some(&[security_scanner_pkg_id]);
@@ -149,18 +145,18 @@ impl<'a> ScannerFinder<'a> {
     fn find_in_root_dependencies(&self) -> Option<PackageID> {
         let pkgs = &self.manager.lockfile.packages;
         let string_buf = self.manager.lockfile.buffers.string_bytes.as_slice();
-        let root_deps = pkgs.items_dependencies()[0];
+        let root_deps = pkgs.items_dependencies()[PackageID::ROOT];
 
-        for dep_id in root_deps.begin()..root_deps.end() {
-            let dep_pkg_id = self.manager.lockfile.buffers.resolutions[dep_id as usize];
+        for dep_id in root_deps.ids() {
+            let Some(dep_pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+                continue;
+            };
 
-            if dep_pkg_id == invalid_package_id
-                || pkgs.items_resolution()[dep_pkg_id as usize].tag != ResolutionTag::Npm
-            {
+            if pkgs.items_resolution()[dep_pkg_id].tag != ResolutionTag::Npm {
                 continue;
             }
 
-            let dep_name = self.manager.lockfile.buffers.dependencies[dep_id as usize].name;
+            let dep_name = self.manager.lockfile.buffers.dependencies[dep_id].name;
             if dep_name.slice(string_buf) == self.scanner_name {
                 return Some(dep_pkg_id);
             }
@@ -175,7 +171,7 @@ impl<'a> ScannerFinder<'a> {
         let pkg_res = pkgs.items_resolution();
         let string_buf = self.manager.lockfile.buffers.string_bytes.as_slice();
 
-        for pkg_idx in 0..pkgs.len() {
+        for pkg_idx in pkg_res.ids() {
             if pkg_res[pkg_idx].tag != ResolutionTag::Workspace {
                 continue;
             }
@@ -207,7 +203,7 @@ pub(crate) fn perform_security_scan_after_resolution(
     }
 
     let has_node_modules = {
-        let _entries_lock = FileSystem::get().fs.entries_mutex.lock_guard();
+        let _entries_lock = FileSystem::get().fs.entries.lock();
         manager.root_dir.has_comptime_query(b"node_modules")
     };
     // A command that names the packages it adds or updates scans only those packages and `seeds`.
@@ -248,7 +244,7 @@ fn scan_installing_scanner_if_needed(
         scan_all,
         seeds,
         original_cwd,
-        false,
+        Attempt::First,
     )? {
         ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
         ScanAttemptResult::NeedsInstall(pkg_id) => {
@@ -263,7 +259,7 @@ fn scan_installing_scanner_if_needed(
                 scan_all,
                 seeds,
                 original_cwd,
-                true,
+                Attempt::AfterInstall,
             )? {
                 ScanAttemptResult::Success(scan_results) => Ok(Some(scan_results)),
                 ScanAttemptResult::NeedsInstall(_) => Err(crate::Error::SecurityScannerRetryFailed),
@@ -295,13 +291,13 @@ pub fn print_security_advisories(manager: &PackageManager, results: &SecuritySca
         }
 
         if let Some(pkg_path) = &advisory.pkg_path {
-            if pkg_path.len() > 1 {
+            if let Some((_, ancestors @ [_, ..])) = pkg_path.split_last() {
                 bun_core::pretty!("    <d>via ");
-                for (idx, ancestor_id) in pkg_path[0..pkg_path.len() - 1].iter().enumerate() {
+                for (idx, ancestor_id) in ancestors.iter().enumerate() {
                     if idx > 0 {
                         bun_core::pretty!(" › ");
                     }
-                    let ancestor_name = pkg_names[*ancestor_id as usize].slice(string_buf);
+                    let ancestor_name = pkg_names[*ancestor_id].slice(string_buf);
                     bun_core::pretty!("{}", escape_control_chars(ancestor_name));
                 }
                 bun_core::pretty!(" › <red>{}<r>\n", package);
@@ -435,48 +431,45 @@ impl<'a> PackageCollector<'a> {
     }
 
     /// Queues the package `dep_id` resolves to, unless it was queued before.
-    fn enqueue(
-        &mut self,
-        pkg_path: &[PackageID],
-        dep_path: &[DependencyID],
-        dep_id: DependencyID,
-    ) -> Result<(), Error> {
-        let pkg_id = self.manager.lockfile.buffers.resolutions[dep_id as usize];
-        if pkg_id == invalid_package_id || self.dedupe.get_or_put(pkg_id)?.found_existing {
-            return Ok(());
+    fn enqueue(&mut self, pkg_path: &[PackageID], dep_path: &[DependencyID], dep_id: DependencyID) {
+        let Some(pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+            return;
+        };
+        if self.dedupe.insert(pkg_id, ()).is_some() {
+            return;
         }
         self.queue.push_back(QueueItem {
             pkg_id,
             pkg_path: [pkg_path, &[pkg_id]].concat(),
             dep_path: [dep_path, &[dep_id]].concat(),
         });
-        Ok(())
     }
 
     /// The dependencies of the root package, then those of the workspace packages.
-    fn collect_all_packages(&mut self) -> Result<(), Error> {
+    fn collect_all_packages(&mut self) {
         let pkgs = &self.manager.lockfile.packages;
-        for (pkg_id, deps) in pkgs.items_dependencies().iter().enumerate() {
-            if pkg_id != 0 && pkgs.items_resolution()[pkg_id].tag != ResolutionTag::Workspace {
+        for (pkg_id, deps) in pkgs.items_dependencies().iter_enumerated() {
+            if pkg_id != PackageID::ROOT
+                && pkgs.items_resolution()[pkg_id].tag != ResolutionTag::Workspace
+            {
                 continue;
             }
-            for dep_id in deps.begin()..deps.end() {
-                self.enqueue(&[pkg_id as PackageID], &[], dep_id)?;
+            for dep_id in deps.ids() {
+                self.enqueue(&[pkg_id], &[], dep_id);
             }
         }
-        Ok(())
     }
 
-    fn collect_update_packages(&mut self) -> Result<(), Error> {
+    fn collect_update_packages(&mut self) {
         let manager = self.manager;
         let pkgs = &manager.lockfile.packages;
         let resolutions = manager.lockfile.buffers.resolutions.as_slice();
 
         for req in manager.update_requests.iter() {
-            if req.package_id as usize >= pkgs.len() {
+            let Some(package_id) = req.package_id().filter(|id| id.index() < pkgs.len()) else {
                 continue;
-            }
-            let importers = (0..pkgs.len()).filter(|&pkg_id| {
+            };
+            let importers = pkgs.items_resolution().ids().filter(|&pkg_id| {
                 matches!(
                     pkgs.items_resolution()[pkg_id].tag,
                     ResolutionTag::Root | ResolutionTag::Workspace
@@ -484,15 +477,12 @@ impl<'a> PackageCollector<'a> {
             });
             for pkg_id in importers {
                 let deps = pkgs.items_dependencies()[pkg_id];
-                if let Some(dep_id) = (deps.begin()..deps.end())
-                    .find(|&dep_id| resolutions[dep_id as usize] == req.package_id)
-                {
-                    self.enqueue(&[pkg_id as PackageID], &[], dep_id)?;
+                if let Some(dep_id) = deps.ids().find(|&dep_id| resolutions[dep_id] == package_id) {
+                    self.enqueue(&[pkg_id], &[], dep_id);
                     break;
                 }
             }
         }
-        Ok(())
     }
 
     fn collect_seeded_packages(&mut self, seeds: &[PackageID]) -> Result<(), Error> {
@@ -503,44 +493,44 @@ impl<'a> PackageCollector<'a> {
         let pkgs = &self.manager.lockfile.packages;
         let resolutions = self.manager.lockfile.buffers.resolutions.as_slice();
 
-        let mut wanted = bun_collections::DynamicBitSet::init_empty(pkgs.len())?;
+        let mut wanted = IdSet::<PackageID>::init_empty(pkgs.len())?;
         for &seed in seeds {
-            if (seed as usize) < pkgs.len() {
-                wanted.set(seed as usize);
+            if seed.index() < pkgs.len() {
+                wanted.set(seed);
             }
         }
 
-        for (parent, deps) in pkgs.items_dependencies().iter().enumerate() {
-            for dep_id in deps.begin()..deps.end() {
-                let target = resolutions[dep_id as usize];
-                if target != invalid_package_id && wanted.is_set(target as usize) {
-                    self.enqueue(&[parent as PackageID], &[], dep_id)?;
+        for (parent, deps) in pkgs.items_dependencies().iter_enumerated() {
+            for dep_id in deps.ids() {
+                if let Some(target) = resolutions[dep_id].get()
+                    && wanted.is_set(target)
+                {
+                    self.enqueue(&[parent], &[], dep_id);
                 }
             }
         }
         Ok(())
     }
 
-    fn process_queue(&mut self) -> Result<(), Error> {
+    fn process_queue(&mut self) {
         let pkgs = &self.manager.lockfile.packages;
 
         while let Some(item) = self.queue.pop_front() {
-            let pkg_deps = pkgs.items_dependencies()[item.pkg_id as usize];
-            for dep_id in pkg_deps.begin()..pkg_deps.end() {
-                self.enqueue(&item.pkg_path, &item.dep_path, dep_id)?;
+            let pkg_deps = pkgs.items_dependencies()[item.pkg_id];
+            for dep_id in pkg_deps.ids() {
+                self.enqueue(&item.pkg_path, &item.dep_path, dep_id);
             }
 
-            if is_scannable_resolution(pkgs.items_resolution()[item.pkg_id as usize].tag) {
+            if is_scannable_resolution(pkgs.items_resolution()[item.pkg_id].tag) {
                 self.package_paths.put(
                     item.pkg_id,
                     PackagePath {
                         pkg_path: item.pkg_path.into_boxed_slice(),
                         dep_path: item.dep_path.into_boxed_slice(),
                     },
-                )?;
+                );
             }
         }
-        Ok(())
     }
 }
 
@@ -564,14 +554,8 @@ fn build_package_json(
     let mut requested_range: Vec<u8> = Vec::new();
     let mut first = true;
     for (&pkg_id, paths) in package_paths.keys().iter().zip(package_paths.values()) {
-        let dep_id = paths
-            .dep_path
-            .last()
-            .copied()
-            .unwrap_or(invalid_dependency_id);
-
-        let pkg_name = pkg_names[pkg_id as usize];
-        let pkg_res = &pkg_resolutions[pkg_id as usize];
+        let pkg_name = pkg_names[pkg_id];
+        let pkg_res = &pkg_resolutions[pkg_id];
 
         if !first {
             json_buf.extend_from_slice(b",\n");
@@ -581,21 +565,19 @@ fn build_package_json(
         version.clear();
         tarball.clear();
         requested_range.clear();
-        match pkg_res.tag {
-            ResolutionTag::Npm => {
-                let npm = pkg_res.npm();
+        match pkg_res.kind() {
+            ResolutionKind::Npm(npm) => {
                 write!(&mut version, "{}", npm.version.fmt(string_buf))?;
                 append_without_url_userinfo(&mut tarball, npm.url.slice(string_buf));
             }
-            tag => {
-                if tag == ResolutionTag::Folder {
+            kind => {
+                if pkg_res.tag == ResolutionTag::Folder {
                     resolved.extend_from_slice(b"file:");
                 }
                 write!(&mut resolved, "{}", pkg_res.fmt_url(string_buf))?;
                 append_without_url_credentials(&mut version, &resolved);
-                match tag {
-                    ResolutionTag::Github => {
-                        let repository = pkg_res.github();
+                match kind {
+                    ResolutionKind::Github(repository) => {
                         let commit = if repository.resolved.is_empty() {
                             repository.committish.slice(string_buf)
                         } else {
@@ -608,7 +590,7 @@ fn build_package_json(
                             ),
                         );
                     }
-                    ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                    ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                         tarball.extend_from_slice(&version);
                     }
                     _ => {}
@@ -616,16 +598,15 @@ fn build_package_json(
             }
         }
 
-        if dep_id == invalid_dependency_id {
-            requested_range.extend_from_slice(&version);
-        } else {
-            append_without_url_credentials(
+        match paths.dep_path.last() {
+            None => requested_range.extend_from_slice(&version),
+            Some(&dep_id) => append_without_url_credentials(
                 &mut requested_range,
-                manager.lockfile.buffers.dependencies[dep_id as usize]
+                manager.lockfile.buffers.dependencies[dep_id]
                     .version
                     .literal
                     .slice(string_buf),
-            );
+            ),
         }
 
         write!(
@@ -654,13 +635,20 @@ fn replace_first(source: &[u8], placeholder: &[u8], with: &[u8]) -> Vec<u8> {
     [&source[..index], with, &source[index + placeholder.len()..]].concat()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    First,
+    /// The scanner was missing and has been installed since.
+    AfterInstall,
+}
+
 fn attempt_security_scan(
     manager: &mut PackageManager,
     security_scanner: &[u8],
     scan_all: bool,
     seeds: &[PackageID],
     original_cwd: &[u8],
-    is_retry: bool,
+    attempt: Attempt,
 ) -> Result<ScanAttemptResult, Error> {
     if manager.options.log_level == crate::package_manager::Options::LogLevel::Verbose {
         bun_core::pretty_errorln!(
@@ -694,13 +682,13 @@ fn attempt_security_scan(
     let mut collector = PackageCollector::init(manager);
 
     if scan_all {
-        collector.collect_all_packages()?;
+        collector.collect_all_packages();
     } else {
-        collector.collect_update_packages()?;
+        collector.collect_update_packages();
         collector.collect_seeded_packages(seeds)?;
     }
 
-    collector.process_queue()?;
+    collector.process_queue();
 
     // Releases the collector's `&PackageManager` before `SecurityScanSubprocess` takes `&mut`.
     let PackageCollector { package_paths, .. } = collector;
@@ -751,7 +739,7 @@ fn attempt_security_scan(
         packages_scanned,
         security_scanner,
         security_scanner_pkg_id,
-        is_retry,
+        attempt,
     )
 }
 
@@ -773,7 +761,9 @@ pub struct SecurityScanSubprocess<'a> {
 
 bun_spawn::link_impl_ProcessExit! {
     SecurityScan for SecurityScanSubprocess<'static> => |this| {
-        on_process_exit(status, rusage) => (*this).on_process_exit(status, rusage),
+        on_process_exit(status, rusage) => bun_removable_features::removable_body_behind_value!(Install, {
+            (*this).on_process_exit(status, rusage)
+        }),
     }
 }
 
@@ -795,12 +785,6 @@ impl<'a> SecurityScanSubprocess<'a> {
         // command-line length limits (>1MB), and we can't use stdin because scanners
         // may need stdin for their own setup (e.g. interactive prompts).
 
-        // fd 3 output pipe: bun.sys.pipe() + .pipe (inherit_fd) on both platforms.
-        let ipc_pipe = match bun_sys::pipe() {
-            Err(_) => return Err(crate::Error::IPCPipeFailed),
-            Ok(fds) => fds.map(File::from_fd),
-        };
-
         let exec_path = bun_core::self_exe_path()?;
 
         // Like a lifecycle script, it gets the environment that the install resolved, with no
@@ -813,17 +797,17 @@ impl<'a> SecurityScanSubprocess<'a> {
         let env = self.manager.env_mut();
         // Set in the process environment after the loader copied it.
         if bun_io::parent_death_watchdog::is_enabled() {
-            env.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1")?;
+            env.map.put(b"BUN_FEATURE_FLAG_NO_ORPHANS", b"1");
         }
         let envp = env.map.to_envp();
 
         #[cfg(windows)]
         {
-            self.spawn_windows(&argv, envp.as_list(), ipc_pipe)?;
+            self.spawn_windows(&argv, envp.as_list())?;
         }
         #[cfg(not(windows))]
         {
-            self.spawn_posix(&argv, envp.as_list(), ipc_pipe)?;
+            self.spawn_posix(&argv, envp.as_list())?;
         }
 
         Ok(())
@@ -834,12 +818,10 @@ impl<'a> SecurityScanSubprocess<'a> {
     /// parent by spawn's to_close_at_end list. The parent's
     /// end comes back via spawned.extra_pipes.
     #[cfg(unix)]
-    fn spawn_posix(
-        &mut self,
-        argv: &[&ZStr],
-        envp: bun_core::CStrList<'_>,
-        [ipc_read, ipc_write]: [File; 2],
-    ) -> Result<(), Error> {
+    fn spawn_posix(&mut self, argv: &[&ZStr], envp: bun_core::CStrList<'_>) -> Result<(), Error> {
+        let [ipc_read, ipc_write] = bun_sys::pipe()
+            .map_err(|_| crate::Error::IPCPipeFailed)?
+            .map(File::from_fd);
         let extra_fds: Box<[Stdio]> = Box::new([
             Stdio::Pipe(ipc_write.fd()), // fd 3: child inherits write end
             Stdio::Buffer,               // fd 4: socketpair, parent's end in extra_pipes
@@ -864,40 +846,23 @@ impl<'a> SecurityScanSubprocess<'a> {
             .update_flags(|f| f.insert(ReaderFlags::NONBLOCKING));
 
         let json_pipe = spawned.extra_pipes.swap_remove(1).into_owned();
-        self.finish_spawn(&mut spawned, ipc_read, json_pipe)
+        self.finish_spawn(spawned, ipc_read, json_pipe)
     }
 
-    /// Windows fd 4: .buffer stdio for extra_fds sets UV_OVERLAPPED_PIPE on the
-    /// child's handle, which breaks sync reads in the child.
-    /// Instead, create the pipe ourselves with asymmetric flags so only the
-    /// parent's write end is overlapped. Child inherits the non-overlapped read
-    /// end via .pipe (inherit_fd); parent wraps the overlapped write end in a
-    /// uv.Pipe for IOCP-based async writes.
+    /// The child does synchronous I/O on both fds, and `Stdio::Buffer` in `extra_fds` would give it overlapped ends.
     #[cfg(windows)]
-    fn spawn_windows(
-        &mut self,
-        argv: &[&ZStr],
-        envp: bun_core::CStrList<'_>,
-        [ipc_read, ipc_write]: [File; 2],
-    ) -> Result<(), Error> {
-        use bun_sys::ReturnCodeExt as _;
-        use bun_sys::windows::libuv as uv;
+    fn spawn_windows(&mut self, argv: &[&ZStr], envp: bun_core::CStrList<'_>) -> Result<(), Error> {
+        use bun_sys::windows::{PipeDirection, PipeMode, create_pipe_pair};
 
-        let mut json_fds: [uv::uv_file; 2] = [0; 2];
-        // SAFETY: FFI — `json_fds` is a 2-element out-array; flags are valid.
-        let pipe_rc = unsafe { uv::uv_pipe(&mut json_fds, 0, uv::UV_NONBLOCK_PIPE as i32) };
-        if let Some(e) = pipe_rc.errno() {
-            return Err(bun_errno::from_errno(e as i32).into());
-        }
-        let [child_read, parent_write] = json_fds.map(|fd| File::from_fd(Fd::from_uv(fd)));
-
-        let pipe =
-            bun_io::Source::open_pipe(self.event_loop_handle.uv_loop(), parent_write.into())?;
-
-        let extra_fds: Box<[Stdio]> = Box::new([
-            Stdio::Pipe(ipc_write.fd()),  // fd 3: child inherits write end
-            Stdio::Pipe(child_read.fd()), // fd 4: child inherits non-overlapped read end
-        ]);
+        let create_pipe = |direction| {
+            let pair = create_pipe_pair(PipeMode::Overlapped, PipeMode::Synchronous, direction)
+                .map_err(|_| crate::Error::IPCPipeFailed)?;
+            Ok::<_, Error>((File::from(pair.ours), File::from(pair.theirs)))
+        };
+        let (ipc_read, ipc_write) = create_pipe(PipeDirection::Inbound)?;
+        let (json_write, json_read) = create_pipe(PipeDirection::Outbound)?;
+        let extra_fds: Box<[Stdio]> =
+            Box::new([Stdio::Pipe(ipc_write.fd()), Stdio::Pipe(json_read.fd())]);
 
         let spawn_options = SpawnOptions {
             stdout: Stdio::Inherit,
@@ -905,29 +870,22 @@ impl<'a> SecurityScanSubprocess<'a> {
             stdin: Stdio::Inherit,
             cwd: Box::from(FileSystem::get().top_level_dir()),
             extra_fds,
-            windows: spawn::WindowsOptions {
-                loop_: self.event_loop_handle,
-                ..Default::default()
-            },
             ..Default::default()
         };
 
-        let mut spawned = spawn::spawn_process_z(&spawn_options, argv, Some(envp))?
+        let spawned = spawn::spawn_process_z(&spawn_options, argv, Some(envp))?
             .map_err(|e| e.to_zig_err())?;
 
-        drop((ipc_write, child_read));
+        drop((ipc_write, json_read));
 
-        self.ipc_reader
-            .update_flags(|f| f.insert(ReaderFlags::NONBLOCKING));
-
-        self.finish_spawn(&mut spawned, ipc_read, StdioResult::Buffer(pipe))
+        self.finish_spawn(spawned, ipc_read, Some(json_write))
     }
 
     /// Common post-spawn setup: start the fd 3 reader, attach the process,
     /// start the fd 4 JSON writer, and begin watching for exit.
     fn finish_spawn(
         &mut self,
-        spawned: &mut spawn::SpawnResult,
+        spawned: spawn::SpawnResult,
         ipc_read: File,
         json_stdio: StdioResult,
     ) -> Result<(), Error> {
@@ -938,14 +896,11 @@ impl<'a> SecurityScanSubprocess<'a> {
         let event_loop = self.event_loop_handle;
         let result = self
             .ipc_reader
-            .start(event_loop.as_event_loop_ctx(), ipc_read.into(), true)
+            .start_exclusive_pipe(event_loop.as_event_loop_ctx(), ipc_read)
             .map_err(|e| e.to_zig_err())?;
         self.on_read_result(result);
 
-        // `to_process_handle` consumes `SpawnResult` by value on POSIX (and
-        // `&mut self` on Windows); take ownership of the result and let the
-        // moved-from `*spawned` drop empty (`extra_pipes` already read).
-        let process = std::mem::take(spawned).to_process_handle(event_loop);
+        let process = spawned.to_process_handle(event_loop);
 
         let owner = Owner::new(
             PollTag::SecurityScanWriter,
@@ -1066,6 +1021,13 @@ impl<'a> SecurityScanSubprocess<'a> {
                 // the reader was never started (or already torn down), so
                 // it will not report — decrement here or the wait for `is_done` hangs.
             }
+            #[cfg(windows)]
+            while let Some(event) = self.ipc_reader.try_read() {
+                self.on_io(event);
+                if self.has_received_ipc {
+                    return;
+                }
+            }
             self.ipc_reader.deinit();
             self.remaining_fds -= 1;
         }
@@ -1078,7 +1040,7 @@ impl<'a> SecurityScanSubprocess<'a> {
         packages_scanned: usize,
         security_scanner: &[u8],
         security_scanner_pkg_id: Option<PackageID>,
-        is_retry: bool,
+        attempt: Attempt,
     ) -> Result<ScanAttemptResult, Error> {
         let Some(status) = self.exit_status.clone() else {
             Output::err_generic(
@@ -1115,9 +1077,9 @@ impl<'a> SecurityScanSubprocess<'a> {
         let json_source =
             bun_ast::Source::init_path_string("ipc-message.json", self.ipc_data.as_slice());
 
-        let mut temp_log = bun_ast::Log::init();
+        let temp_log = bun_ast::Log::init();
 
-        let parsed = match crate::bun_json::ParsedJson::parse_json(&json_source, &mut temp_log) {
+        let parsed = match crate::bun_json::ParsedJson::parse_json(&json_source, &temp_log) {
             Ok(e) => e,
             Err(e) => {
                 Output::err_generic("Security scanner sent invalid JSON: {}", (e.name(),));
@@ -1158,30 +1120,38 @@ impl<'a> SecurityScanSubprocess<'a> {
             let (what, err) = match code_str {
                 b"MODULE_NOT_FOUND" => {
                     // Only the first attempt installs it, and only a dependency of the root.
-                    if let (false, Some(pkg_id)) = (is_retry, security_scanner_pkg_id) {
+                    if let (Attempt::First, Some(pkg_id)) = (attempt, security_scanner_pkg_id) {
                         return Ok(ScanAttemptResult::NeedsInstall(pkg_id));
                     }
                     let name = BStr::new(security_scanner);
                     if !bun_paths::is_package_path(security_scanner) {
                         Output::err_generic(
-                            "Security scanner '{}' is configured in bunfig.toml but the file could not be found.\n  <d>Please check that the file exists and the path is correct.<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' is configured in bunfig.toml but the file could not be found.\n  <d>Please check that the file exists and the path is correct.<r>"
+                            ),
                             (name,),
                         );
-                    } else if is_retry {
+                    } else if attempt == Attempt::AfterInstall {
                         Output::err_generic(
-                            "Security scanner '{}' could not be found after installation attempt.\n  <d>If this is a local file, please check that the file exists and the path is correct.<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' could not be found after installation attempt.\n  <d>If this is a local file, please check that the file exists and the path is correct.<r>"
+                            ),
                             (name,),
                         );
                     } else {
                         Output::err_generic(
-                            "Security scanner '{}' is configured in bunfig.toml but is not installed.\n  <d>To install it, run: bun add --dev {}<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Security scanner '{}' is configured in bunfig.toml but is not installed.\n  <d>To install it, run: bun add --dev {}<r>"
+                            ),
                             (name, name),
                         );
                     }
-                    return Err(if is_retry {
-                        crate::Error::SecurityScannerNotFound
-                    } else {
-                        crate::Error::SecurityScannerNotInDependencies
+                    return Err(match attempt {
+                        Attempt::AfterInstall => crate::Error::SecurityScannerNotFound,
+                        Attempt::First => crate::Error::SecurityScannerNotInDependencies,
                     });
                 }
                 b"INVALID_VERSION" => ("error", crate::Error::InvalidScannerVersion),
@@ -1402,7 +1372,7 @@ fn parse_security_advisories_from_expr(
 
         for (j, pkg_name) in pkg_names.iter().enumerate() {
             if pkg_name.slice(string_buf) == &*name_str {
-                let pkg_id: PackageID = PackageID::try_from(j).expect("int cast");
+                let pkg_id = PackageID::new(u32::try_from(j).expect("int cast"));
                 if let Some(paths) = package_paths.get(&pkg_id) {
                     // Duplicate the path so it outlives the package_paths HashMap
                     pkg_path = Some(Box::from(&*paths.pkg_path));

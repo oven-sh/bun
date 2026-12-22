@@ -558,6 +558,25 @@ describe("Bun.serve() directory routes", () => {
     expect(exitCode).toBe(0);
   });
 
+  it("serves dotfiles and files inside dot-directories", async () => {
+    using dir = tempDir("serve-dir-dotfiles", {
+      "public/.env": "KEY=value",
+      "public/.git/config": "[core]",
+    });
+
+    server = serve({
+      port: 0,
+      routes: { "/static/*": { dir: join(String(dir), "public") } },
+      fetch: () => new Response("fallback", { status: 404 }),
+    });
+
+    const env = await fetch(`${server.url}static/.env`);
+    expect({ status: env.status, body: await env.text() }).toEqual({ status: 200, body: "KEY=value" });
+
+    const config = await fetch(`${server.url}static/.git/config`);
+    expect({ status: config.status, body: await config.text() }).toEqual({ status: 200, body: "[core]" });
+  });
+
   it("percent-decodes file names", async () => {
     using dir = tempDir("serve-dir-pct", {
       "public/hello world.txt": "hi",
@@ -651,6 +670,12 @@ describe("Bun.serve() directory routes", () => {
         routes: { "/static/*": { dir: join(String(dir), "does-not-exist") } },
       }),
     ).toThrow(expect.objectContaining({ code: "ENOENT" }));
+  });
+
+  it("does not take an empty dir for the working directory", () => {
+    expect(() => {
+      server = serve({ port: 0, routes: { "/static/*": { dir: "" } } });
+    }).toThrow(expect.objectContaining({ code: "ENOENT" }));
   });
 
   it("serves correctly with more unique paths than stat-cache slots", async () => {

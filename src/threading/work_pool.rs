@@ -98,22 +98,15 @@ macro_rules! intrusive_work_task {
 /// rather than at every `WorkPool::schedule(addr_of_mut!((*p).task))` site.
 #[macro_export]
 macro_rules! owned_task {
-    ([$($gen:tt)*] $ty:ty, $field:ident) => {
-        $crate::intrusive_work_task!([$($gen)*] $ty, $field);
-        // SAFETY: see macro doc — the type is moved to a worker thread by design.
-        unsafe impl<$($gen)*> ::core::marker::Send for $ty {}
-        impl<$($gen)*> $crate::work_pool::OwnedTask for $ty {
-            #[inline]
-            fn run(self: ::std::boxed::Box<Self>) { <$ty>::run_owned(self) }
-        }
-    };
     ($ty:ty, $field:ident) => {
         $crate::intrusive_work_task!($ty, $field);
         // SAFETY: see macro doc — the type is moved to a worker thread by design.
         unsafe impl ::core::marker::Send for $ty {}
         impl $crate::work_pool::OwnedTask for $ty {
             #[inline]
-            fn run(self: ::std::boxed::Box<Self>) { <$ty>::run_owned(self) }
+            fn run(self: ::std::boxed::Box<Self>) {
+                <$ty>::run_owned(self)
+            }
         }
     };
 }
@@ -166,7 +159,11 @@ impl WorkPool {
         Self::schedule_owned(Box::new(task));
     }
 
-    pub fn go<C: Send + 'static>(context: C, function: fn(C)) -> Result<(), bun_alloc::AllocError> {
+    pub fn go<C: Send + 'static>(context: C, function: fn(C)) {
+        Self::go_in(Self::get(), context, function);
+    }
+
+    pub fn go_in<C: Send + 'static>(pool: &'static ThreadPool, context: C, function: fn(C)) {
         // PERF: `function` is stored as a runtime field rather than
         // monomorphized into the callback — profile if it shows up on a hot path.
         #[repr(C)]
@@ -183,13 +180,10 @@ impl WorkPool {
             }
         }
 
-        // `schedule_new` calls `get()` between the two stores to `task.callback`, so both would stay.
-        let batch = Batch::from_owned(Box::new(TaskType {
+        pool.schedule(Batch::from_owned(Box::new(TaskType {
             task: Task::default(),
             context,
             function,
-        }));
-        Self::get().schedule(batch);
-        Ok(())
+        })));
     }
 }

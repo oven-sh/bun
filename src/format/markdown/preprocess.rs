@@ -4,6 +4,7 @@
 //! other things that file records on nodes are computed on demand here.
 
 use super::ast::{Kind, NodeId, Str, Tree};
+use super::parse::Syntax;
 use super::strings::is_in;
 use super::unicode_tables::{CJK, HANGUL, PUNCTUATION, VARIATION_SELECTORS};
 use crate::text::{first_char, last_char};
@@ -188,8 +189,8 @@ fn blockquote_marker_len(line: &[u8]) -> Option<usize> {
     let rest = &line[leading_whitespace..];
     let reference = |rest: &[u8]| -> Option<usize> {
         let number = rest.strip_prefix(b"&#")?;
-        let (digits, wanted, prefix): (&[u8], &[u8], usize) = match number.first()? {
-            b'x' | b'X' => (&number[1..], b"3e", 3),
+        let (digits, wanted, prefix): (&[u8], &[u8], usize) = match number.split_first()? {
+            (b'x' | b'X', hex) => (hex, b"3e", 3),
             _ => (number, b"62", 2),
         };
         let zeros = digits.iter().take_while(|&&byte| byte == b'0').count();
@@ -227,8 +228,8 @@ fn count_newline_references(line: &[u8]) -> usize {
         let rest = &line[start + 1..];
         let is_newline = rest.starts_with(b"NewLine;")
             || rest.strip_prefix(b"#").is_some_and(|number| {
-                let (digits, wanted): (&[u8], &[u8]) = match number.first() {
-                    Some(b'x' | b'X') => (&number[1..], b"a;"),
+                let (digits, wanted): (&[u8], &[u8]) = match number {
+                    [b'x' | b'X', hex @ ..] => (hex, b"a;"),
                     _ => (number, b"10;"),
                 };
                 let zeros = digits.iter().take_while(|&&byte| byte == b'0').count();
@@ -333,8 +334,7 @@ pub(crate) struct Preprocessor<'x> {
     pub(crate) original: &'x [u8],
     /// Lines are wrapped: `proseWrap: "always"`.
     pub(crate) wraps_lines: bool,
-    pub(crate) is_mdx: bool,
-    pub(crate) is_for_oxfmt: bool,
+    pub(crate) syntax: Syntax,
     pub(crate) tree: &'x mut Tree,
     pub(crate) tab_width: usize,
     pub(crate) stack_check: bun_core::StackCheck,
@@ -352,9 +352,15 @@ struct Ancestry {
     is_in_emphasis: bool,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Visit {
+    Enter,
+    Exit,
+}
+
 impl Preprocessor<'_> {
     pub(crate) fn run(&mut self, root: NodeId) {
-        if !self.is_mdx {
+        if self.syntax != Syntax::Mdx {
             self.mark_risky_paragraphs(root);
         }
         let ancestry = Ancestry {
@@ -375,12 +381,12 @@ impl Preprocessor<'_> {
         // In source order. The paragraphs around the current node are on `open`, each with a flag for whether `[[` has
         // been seen in it.
         let mut open: Vec<(NodeId, bool)> = Vec::new();
-        let mut stack = vec![(root, false)];
-        while let Some((id, is_exit)) = stack.pop() {
+        let mut stack = vec![(root, Visit::Enter)];
+        while let Some((id, visit)) = stack.pop() {
             let Some(&node) = self.tree.get(id) else {
                 continue;
             };
-            if is_exit {
+            if visit == Visit::Exit {
                 open.pop();
                 continue;
             }
@@ -404,12 +410,12 @@ impl Preprocessor<'_> {
                 }
                 Kind::Paragraph => {
                     open.push((id, false));
-                    stack.push((id, true));
+                    stack.push((id, Visit::Exit));
                 }
                 _ => {}
             }
             let first = stack.len();
-            stack.extend(self.tree.children(id).map(|child| (child, false)));
+            stack.extend(self.tree.children(id).map(|child| (child, Visit::Enter)));
             stack[first..].reverse();
         }
     }
@@ -426,7 +432,8 @@ impl Preprocessor<'_> {
             Kind::Text => return self.split_into_sentence(id, ancestry),
             Kind::List if node.first_child != super::ast::NONE => {
                 let is_aligned = ancestry.is_in_aligned_lists
-                    && (self.is_mdx || !is_indented_code(self.original, self.tree, node.next))
+                    && (self.syntax == Syntax::Mdx
+                        || !is_indented_code(self.original, self.tree, node.next))
                     && self.is_aligned(id);
                 ancestry.is_in_aligned_lists = is_aligned;
                 // Prettier's `getNthListSiblingIndex`
@@ -449,7 +456,7 @@ impl Preprocessor<'_> {
             Kind::Emphasis | Kind::Strong => ancestry.is_in_emphasis = true,
             // Prettier's `htmlToJsx`
             Kind::Html
-                if self.is_mdx
+                if self.syntax == Syntax::Mdx
                     && !self
                         .tree
                         .kind(node.parent)
@@ -460,15 +467,18 @@ impl Preprocessor<'_> {
                     node.kind = Kind::Jsx;
                 }
             }
-            // Prettier's `transformIndentedCodeblockAndMarkItsParentList`: `hasIndentedCodeblock` is `checked` here.
-            Kind::Code if self.is_mdx && is_indented_code(self.original, self.tree, id) => {
+            // Prettier's `transformIndentedCodeblockAndMarkItsParentList`
+            Kind::Code
+                if self.syntax == Syntax::Mdx && is_indented_code(self.original, self.tree, id) =>
+            {
                 let mut parent = node.parent;
                 while let Some(ancestor) = self.tree.get_mut(parent) {
                     if ancestor.kind == Kind::List {
-                        if ancestor.checked != 0 {
+                        if ancestor.is_aligned {
+                            // So are the lists around it.
                             break;
                         }
-                        ancestor.checked = 1;
+                        ancestor.is_aligned = true;
                     }
                     parent = ancestor.parent;
                 }
@@ -496,7 +506,7 @@ impl Preprocessor<'_> {
             .get(first)
             .map_or(super::ast::NONE, |item| item.next);
         // oxfmt: extra spaces after the marker of an item that starts with indented code would become part of the code.
-        if self.is_for_oxfmt {
+        if self.syntax == Syntax::WithDirectives {
             let mut item = first;
             while let Some(node) = self.tree.get(item) {
                 if is_indented_code(self.original, self.tree, node.first_child) {
@@ -516,8 +526,8 @@ impl Preprocessor<'_> {
             // line break.
             let start = match child.start.checked_sub(1) {
                 Some(before)
-                    if item.checked != 0
-                        && !self.is_for_oxfmt
+                    if item.checkbox.is_some()
+                        && self.syntax != Syntax::WithDirectives
                         && self.original.get(before as usize) == Some(&b'\n') =>
                 {
                     return Some((before - self.tree.line_start(before)) as usize + 1);
@@ -569,7 +579,7 @@ impl Preprocessor<'_> {
         // remark-parse 8 returns the decoded characters, and Prettier's `restoreUnescapedCharacter` restores their
         // source form, except for `*` and `_`, which are escaped again when they're printed.
         let mut unescaped = Vec::new();
-        if self.is_mdx
+        if self.syntax == Syntax::Mdx
             && (bun_core::strings::contains(text, b"\\*")
                 || bun_core::strings::contains(text, b"\\_"))
         {
@@ -616,7 +626,7 @@ impl Preprocessor<'_> {
         // Without wrapping, words only matter if they aren't plain ASCII, or if they may need escapes.
         if !self.wraps_lines
             && text.is_ascii()
-            && !((ancestry.is_in_emphasis || self.is_mdx)
+            && !((ancestry.is_in_emphasis || self.syntax == Syntax::Mdx)
                 && bun_core::strings::index_of_any(text, b"*_").is_some())
         {
             if let Some(node) = self.tree.get_mut(id) {

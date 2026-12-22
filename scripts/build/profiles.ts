@@ -144,15 +144,15 @@ export const profiles = {
   },
 
   /**
-   * Release + assertions + logs. RelWithDebInfo → cargo `release` profile
-   * with `debug-assertions = true` (runtime safety checks), matching the
-   * old cmake build:assert script.
+   * Release + assertions. `assertions: true` sets `debug-assertions = true`
+   * in the cargo `release` profile and `ASSERT_ENABLED=1` in C++ (runtime
+   * safety checks). RelWithDebInfo comes from the old cmake build:assert
+   * script. With the prebuilt WebKit it builds exactly as Release does.
    */
   "release-assertions": {
     buildType: "RelWithDebInfo",
     webkit: "prebuilt",
     assertions: true,
-    logs: true,
   },
 
   /**
@@ -181,7 +181,7 @@ export const profiles = {
 /**
  * Look up a profile by name.
  */
-/** Profiles that were removed, with what replaces them — a build dir configured under one says so on its next regen. */
+/** Profiles that were removed, with what replaces them. */
 const retiredProfiles: Record<string, string> = {
   btg: "--profile=release (LTO is on by default now)",
   "ci-release": "--profile=release --ci=on --buildkite=on (LTO is on by default now)",
@@ -189,9 +189,7 @@ const retiredProfiles: Record<string, string> = {
 
 export function getProfile(name: string): PartialConfig {
   if (name in retiredProfiles) {
-    throw new BuildError(`Profile "${name}" no longer exists; use ${retiredProfiles[name]}`, {
-      hint: "Re-run the build script with the new flags for this build dir (that rewrites its configure.json), or remove the build dir",
-    });
+    throw new BuildError(`Profile "${name}" no longer exists; use ${retiredProfiles[name]}`);
   }
   if (name in profiles) {
     // The const assertion means values are readonly; spread into mutable PartialConfig.

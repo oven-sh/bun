@@ -1,23 +1,33 @@
 // `#[thread_local]` for the per-node-allocation hot-path TLS
-// (`DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::{INSTANCE,
-// MEMORY_ALLOCATOR, DISABLE_RESET}`, `store_ast_alloc_heap::ARENA`): bare
+// (`NODE_ARENA`, `DATA_STORE_OVERRIDE`, `Expr/Stmt::data::Store::INSTANCE`): bare
 // `__thread` slot, vs the `thread_local!`
-// macro's `LocalKey` wrapper. All are `Cell<*mut _>` / `Cell<bool>` (no
-// destructor, const init).
+// macro's `LocalKey` wrapper. No destructor, const init.
 #![feature(thread_local)]
+#![feature(hint_prefetch)]
 //! A [`Source`] borrows for `'a`. A diagnostic owns its bytes, so a [`Log`] may outlive the `Source`.
 
+use core::cell::Cell;
 use core::fmt;
 use std::borrow::Cow;
 
 // `bun_alloc::AllocError` removed — the `add_*` / `clone` family is now
 // infallible (`Vec::push` / `io::Write` on `Vec<u8>` cannot fail in Rust).
 use bun_core::Output;
+use bun_ptr::{CellExt as _, VecCellExt as _};
 
 // Discriminants are wire-stable for serialization.
 #[repr(u8)]
 #[derive(
-    Clone, Copy, PartialEq, Eq, Hash, Debug, Default, enum_map::Enum, strum::IntoStaticStr,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Debug,
+    Default,
+    enum_map::Enum,
+    strum::IntoStaticStr,
+    strum::FromRepr,
 )]
 pub enum ImportKind {
     /// An entry point provided to `bun run` or `bun`
@@ -163,7 +173,7 @@ pub enum RefTag {
 /// User bits are *not* part of the ref's identity: `eq`/`hash`/`eql`/`as_u64`
 /// all mask them off, so `id.ref_` (which may carry flags) compares/hashes
 /// identically to the symbol-table key it indexes. `pack()` always writes 0
-/// into the user-bit lane, so for every `Ref` constructed via `new`/`init`
+/// into the user-bit lane, so for every `Ref` constructed via `new`
 /// the masking is a no-op and hashing is bit-identical to the pre-shrink
 /// layout — preserving output sha-identity.
 ///
@@ -190,7 +200,7 @@ impl Ref {
     /// (would require >268M symbols or a >268MB source-contents-slice offset).
     const INNER_BITS: u64 = (1u64 << 28) - 1;
     /// Bits 28..31 — opaque per-node flags (E::Identifier side-effect hints,
-    /// E::ImportIdentifier `was_originally_identifier`, E::CommonJSExportIdentifier
+    /// E::CommonJSExportIdentifier
     /// `base`). Never set by `pack()`; only via `set_user_bit`. Masked out of
     /// identity (`eq`/`hash`/`as_u64`).
     const USER_BITS_MASK: u64 = 0b111 << 28;
@@ -205,9 +215,6 @@ impl Ref {
         self.0
     }
 
-    /// General constructor exposing all three packed fields. Prefer `init` for
-    /// the common source-contents/allocated-name case; this exists for callers
-    /// that need to set `tag` explicitly (e.g. `RefTag::Symbol`).
     #[inline]
     pub const fn new(inner_index: RefInt, source_index: RefInt, tag: RefTag) -> Ref {
         Self::pack(inner_index, tag, source_index)
@@ -267,17 +274,8 @@ impl Ref {
         i == Self::INNER_MASK as u32 // maxInt(u31)
     }
 
-    pub fn init(inner_index: u32, source_index: u32, is_source_contents_slice: bool) -> Ref {
-        let tag = if is_source_contents_slice {
-            RefTag::SourceContentsSlice
-        } else {
-            RefTag::AllocatedName
-        };
-        Self::pack(inner_index, tag, source_index)
-    }
-
     /// Identity bits (user/flag lane masked off). For all refs constructed via
-    /// `new`/`init`/`pack` this equals the raw `self.0` (user bits are 0 there),
+    /// `new`/`pack` this equals the raw `self.0` (user bits are 0 there),
     /// so wyhash output is unchanged vs the pre-shrink layout.
     #[inline]
     pub(crate) const fn as_u64(self) -> u64 {
@@ -311,20 +309,12 @@ impl Ref {
     }
     /// Identity bits only (user/flag lane zeroed). Use when handing a
     /// flag-carrying `E::Identifier.ref_` to a context that stores its own
-    /// flags in the same lane (e.g. `E::ImportIdentifier::new`), so stale
+    /// flags in the same lane (e.g. `E::CommonJSExportIdentifier`), so stale
     /// `can_be_removed_if_unused`/`call_can_be_unwrapped_if_unused` bits don't
     /// leak across node kinds.
     #[inline]
     pub(crate) const fn without_user_bits(self) -> Ref {
         Ref(self.0 & !Self::USER_BITS_MASK)
-    }
-    /// Replace the identity bits with those of `self` while keeping `src`'s
-    /// user-bit lane. Used by `handle_identifier`'s `id_clone.ref_ = result.ref`
-    /// assignment — the flags ride in `ref_` and would otherwise be silently
-    /// zeroed by a whole-word write.
-    #[inline]
-    pub const fn with_user_bits_from(self, src: Ref) -> Ref {
-        Ref((self.0 & !Self::USER_BITS_MASK) | (src.0 & Self::USER_BITS_MASK))
     }
     #[inline]
     pub const fn eql(self, other: Ref) -> bool {
@@ -373,6 +363,16 @@ impl fmt::Display for Ref {
             self.source_index(),
             <&'static str>::from(self.tag()),
         )
+    }
+}
+
+/// Nodes of one size lie in source order, so a pass soon reads what comes after `node`.
+/// A large file is out of the cache by then, and has too many such runs for the hardware to follow.
+#[inline(always)]
+pub fn prefetch_after<T>(node: *const T) {
+    use core::hint::{Locality, prefetch_read};
+    for line in 0..size_of::<T>().div_ceil(64) {
+        prefetch_read(node.wrapping_byte_add(512 + 64 * line), Locality::L1);
     }
 }
 
@@ -466,6 +466,29 @@ impl Kind {
             Kind::Verbose => b"verbose",
         }
     }
+
+    pub fn label(self) -> Label {
+        use bun_core::output::ansi::{BLUE, BOLD, DIM, RED, YELLOW};
+        let (color, text_color) = match self {
+            Kind::Err => (RED, BOLD),
+            Kind::Warn => (YELLOW, BOLD),
+            Kind::Note => (BLUE, BLUE),
+            Kind::Debug | Kind::Verbose => (DIM, const_format::concatcp!(DIM, BOLD)),
+        };
+        Label {
+            word: self.string(),
+            color,
+            text_color,
+        }
+    }
+}
+
+/// The word in front of the text of a message, and the colors of the two.
+#[derive(Copy, Clone)]
+pub struct Label {
+    pub word: &'static [u8],
+    pub color: &'static str,
+    pub text_color: &'static str,
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -517,6 +540,10 @@ impl Loc {
 // Location
 // ───────────────────────────────────────────────────────────────────────────
 
+/// How many bytes of a long line are shown on each side of a location.
+const EXCERPT_BEFORE: usize = 40;
+const EXCERPT_AFTER: usize = 80;
+
 /// Owns its bytes: a diagnostic outlives the [`Source`] it describes.
 #[derive(Clone)]
 pub struct Location {
@@ -559,7 +586,17 @@ impl Location {
     /// Writes `at file:line:column` on its own line, under a message of `kind`. Writes nothing if there's no file.
     pub fn write_place<const ENABLE_ANSI_COLORS: bool>(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
+        kind: Kind,
+    ) -> fmt::Result {
+        self.write_place_to(to, ENABLE_ANSI_COLORS, kind)
+    }
+
+    /// Not generic: every kind of writer would have a copy of its own.
+    fn write_place_to(
+        &self,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
         kind: Kind,
     ) -> fmt::Result {
         if self.file.is_empty() {
@@ -569,32 +606,22 @@ impl Location {
         write_n_bytes(to, b' ', (kind.string().len() + ": ".len()) - "at ".len())?;
         bun_core::write_pretty!(
             to,
-            ENABLE_ANSI_COLORS,
+            enable_ansi_colors,
             "<d>at <r><cyan>{}<r>",
             bun_core::fmt::EscapeControlChars(bstr::BStr::new(&self.file))
         )?;
         if self.line > 0 && self.column > -1 {
             bun_core::write_pretty!(
                 to,
-                ENABLE_ANSI_COLORS,
+                enable_ansi_colors,
                 "<d>:<r><yellow>{}<r><d>:<r><yellow>{}<r>",
                 self.line,
                 self.column,
             )?;
         } else if self.line > -1 {
-            bun_core::write_pretty!(to, ENABLE_ANSI_COLORS, "<d>:<r><yellow>{}<r>", self.line)?;
+            bun_core::write_pretty!(to, enable_ansi_colors, "<d>:<r><yellow>{}<r>", self.line)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.file.len();
-        cost += self.namespace.len();
-        if let Some(text) = &self.line_text {
-            cost += text.len();
-        }
-        cost
     }
 
     pub fn init_or_null(_source: Option<&Source>, r: Range) -> Option<Location> {
@@ -642,9 +669,9 @@ impl Location {
             let offset_in_line = clamp_error_offset(&source.contents, r.loc)
                 .saturating_sub(data.line_start)
                 .min(full_line.len());
-            if full_line.len() > 80 + offset_in_line {
-                let mut lo = offset_in_line.saturating_sub(40);
-                let mut hi = (offset_in_line + 80).min(full_line.len());
+            if full_line.len() > EXCERPT_AFTER + offset_in_line {
+                let mut lo = offset_in_line.saturating_sub(EXCERPT_BEFORE);
+                let mut hi = (offset_in_line + EXCERPT_AFTER).min(full_line.len());
                 while lo > 0 && !bun_core::strings::is_utf8_char_boundary(full_line[lo]) {
                     lo -= 1;
                 }
@@ -661,8 +688,8 @@ impl Location {
                 namespace,
                 line: usize2loc(data.line_count).start,
                 column: usize2loc(data.column_count).start,
-                length: if r.len > -1 {
-                    u32::try_from(r.len).expect("int cast") as usize
+                length: if let Ok(len) = u32::try_from(r.len) {
+                    len as usize
                 } else {
                     1
                 },
@@ -694,31 +721,55 @@ impl Default for Data {
 }
 
 impl Data {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.text.len();
-        if let Some(loc) = &self.location {
-            cost += loc.memory_cost();
-        }
-        cost
+    fn write_format_to(
+        &self,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
+        kind: Kind,
+        redact_sensitive_information: bool,
+    ) -> fmt::Result {
+        self.write_labeled_to(
+            to,
+            enable_ansi_colors,
+            kind,
+            kind.label(),
+            redact_sensitive_information,
+        )
     }
 
-    pub(crate) fn write_format<const ENABLE_ANSI_COLORS: bool>(
+    /// Laid out like a message of `kind`, under another label.
+    pub fn write_labeled<const ENABLE_ANSI_COLORS: bool>(
         &self,
-        to: &mut impl fmt::Write,
+        to: &mut dyn fmt::Write,
         kind: Kind,
+        label: Label,
+        redact_sensitive_information: bool,
+    ) -> fmt::Result {
+        self.write_labeled_to(
+            to,
+            ENABLE_ANSI_COLORS,
+            kind,
+            label,
+            redact_sensitive_information,
+        )
+    }
+
+    /// Not generic: every kind of writer would have a copy of its own.
+    fn write_labeled_to(
+        &self,
+        to: &mut dyn fmt::Write,
+        enable_ansi_colors: bool,
+        kind: Kind,
+        label: Label,
         redact_sensitive_information: bool,
     ) -> fmt::Result {
         if self.text.is_empty() {
             return Ok(());
         }
 
-        // Local wrapper around `bun_core::pretty_fmt!` so the const-generic
-        // `ENABLE_ANSI_COLORS` selects the right compile-time template at each call
-        // site (the macro pattern-matches a literal `true`/`false` token).
         macro_rules! pretty_write {
             ($fmt:literal $(, $arg:expr)* $(,)?) => {
-                if ENABLE_ANSI_COLORS {
+                if enable_ansi_colors {
                     write!(to, bun_core::pretty_fmt!($fmt, true) $(, $arg)*)
                 } else {
                     write!(to, bun_core::pretty_fmt!($fmt, false) $(, $arg)*)
@@ -726,21 +777,7 @@ impl Data {
             };
         }
 
-        // `pub const &'static str` — accepted by `const_format::concatcp!` below.
-        use bun_core::output::ansi::{BLUE, BOLD as B, DIM as D, RED, YELLOW};
-
-        let message_color: &'static str = match kind {
-            Kind::Err | Kind::Warn => B,
-            Kind::Note => BLUE,
-            _ => const_format::concatcp!(D, B),
-        };
-
-        let color_name: &'static str = match kind {
-            Kind::Err => RED,
-            Kind::Warn => YELLOW,
-            Kind::Note => BLUE,
-            _ => D,
-        };
+        let (message_color, color_name) = (label.text_color, label.color);
 
         if let Some(location) = &self.location {
             if let Some(line_text_) = location.line_text.as_deref() {
@@ -751,10 +788,13 @@ impl Data {
                     bun_core::strings::split(line_text, b"\n").collect();
                 let line_text = lines_before.pop().unwrap_or_default();
                 if location.column > 0 && !line_text.is_empty() {
-                    let mut line_offset_for_second_line: usize = width_before(
-                        line_text,
-                        usize::try_from(location.column - 1).expect("int cast"),
-                    );
+                    let mut column = usize::try_from(location.column - 1).expect("int cast");
+                    // The column is that of the whole line, which can be megabytes long
+                    if (EXCERPT_BEFORE + EXCERPT_AFTER..column).contains(&line_text_.len()) {
+                        column = bun_core::strings::wtf8_len_utf16(&line_text_[..EXCERPT_BEFORE])
+                            as usize;
+                    }
+                    let mut line_offset_for_second_line = width_before(line_text, column);
                     let gutter = bun_core::fmt::digit_count(location.line);
                     for (line, text) in
                         (location.line - lines_before.len() as i32..).zip(lines_before)
@@ -766,7 +806,7 @@ impl Data {
                             bun_core::fmt::fmt_javascript(
                                 &printable(text),
                                 bun_core::fmt::HighlighterOptions {
-                                    enable_colors: ENABLE_ANSI_COLORS,
+                                    enable_colors: enable_ansi_colors,
                                     redact_sensitive_information,
                                     ..Default::default()
                                 },
@@ -793,7 +833,7 @@ impl Data {
                         bun_core::fmt::fmt_javascript(
                             &printable(line_text),
                             bun_core::fmt::HighlighterOptions {
-                                enable_colors: ENABLE_ANSI_COLORS,
+                                enable_colors: enable_ansi_colors,
                                 redact_sensitive_information,
                                 ..Default::default()
                             },
@@ -801,11 +841,11 @@ impl Data {
                     )?;
 
                     write_n_bytes(to, b' ', line_offset_for_second_line)?;
-                    if ENABLE_ANSI_COLORS && !message_color.is_empty() {
+                    if enable_ansi_colors {
                         to.write_str(message_color)?;
                         to.write_str(color_name)?;
                         // always bold the ^
-                        to.write_str(B)?;
+                        to.write_str(bun_core::output::ansi::BOLD)?;
 
                         to.write_char('^')?;
 
@@ -817,22 +857,22 @@ impl Data {
             }
         }
 
-        if ENABLE_ANSI_COLORS {
+        if enable_ansi_colors {
             to.write_str(color_name)?;
         }
 
-        write!(to, "{}", bstr::BStr::new(kind.string()))?;
+        write!(to, "{}", bstr::BStr::new(label.word))?;
 
         pretty_write!("<r><d>: <r>")?;
 
-        if ENABLE_ANSI_COLORS {
+        if enable_ansi_colors {
             to.write_str(message_color)?;
         }
 
         pretty_write!("{}<r>", bstr::BStr::new(&*self.text))?;
 
         if let Some(location) = &self.location {
-            location.write_place::<ENABLE_ANSI_COLORS>(to, kind)?;
+            location.write_place_to(to, enable_ansi_colors, kind)?;
         }
 
         Ok(())
@@ -869,11 +909,9 @@ fn width_before(line: &[u8], units: usize) -> usize {
     strings::visible::width::exclude_ansi_colors::utf8(&before) + tabs + past_the_end
 }
 
-fn write_n_bytes(to: &mut impl fmt::Write, b: u8, n: usize) -> fmt::Result {
-    for _ in 0..n {
-        to.write_char(b as char)?;
-    }
-    Ok(())
+fn write_n_bytes(to: &mut dyn fmt::Write, b: u8, n: usize) -> fmt::Result {
+    // `to` can be unbuffered
+    to.write_str(&char::from(b).encode_utf8(&mut [0; 4]).repeat(n))
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -943,23 +981,22 @@ impl Default for Msg {
 }
 
 impl Msg {
-    pub(crate) fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        cost += self.data.memory_cost();
-        for note in self.notes.iter() {
-            cost += note.memory_cost();
-        }
-        cost
-    }
-
     // `to_js`/`from_js` live as extension-trait methods in `bun_logger_jsc`.
 
     pub fn write_format<const ENABLE_ANSI_COLORS: bool>(
         &self,
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
-        self.data.write_format::<ENABLE_ANSI_COLORS>(
+        // `to` can be stderr without a buffer.
+        let mut text = String::new();
+        self.write_format_to(&mut text, ENABLE_ANSI_COLORS)?;
+        to.write_str(&text)
+    }
+
+    fn write_format_to(&self, to: &mut dyn fmt::Write, enable_ansi_colors: bool) -> fmt::Result {
+        self.data.write_format_to(
             to,
+            enable_ansi_colors,
             self.kind,
             self.redact_sensitive_information,
         )?;
@@ -970,8 +1007,9 @@ impl Msg {
 
         for note in self.notes.iter() {
             to.write_str("\n")?;
-            note.write_format::<ENABLE_ANSI_COLORS>(
+            note.write_format_to(
                 to,
+                enable_ansi_colors,
                 Kind::Note,
                 self.redact_sensitive_information,
             )?;
@@ -1133,33 +1171,95 @@ impl Range {
 // ───────────────────────────────────────────────────────────────────────────
 
 pub struct Log {
-    pub warnings: u32,
-    pub errors: u32,
-    pub msgs: Vec<Msg>,
-    pub level: Level,
+    pub warnings: Cell<u32>,
+    pub errors: Cell<u32>,
+    pub msgs: Msgs,
+    pub level: Cell<Level>,
 
     /// Incremental line/column scanner for the messages this log creates, so
     /// a flood of diagnostics against one source doesn't rescan it from byte
     /// 0 for every message; see [`LineColumnTracker`]. Boxed and allocated
     /// lazily by the first located diagnostic: most logs never report
     /// anything, and `Log` is embedded by value in types that are sensitive
-    /// to its size (e.g. `TaskError` in the isolated installer).
-    pub line_column_tracker: Option<Box<LineColumnTracker>>,
+    /// to its size.
+    pub line_column_tracker: Cell<Option<Box<LineColumnTracker>>>,
+}
+
+/// The messages of a [`Log`].
+pub struct Msgs(Cell<Vec<Msg>>);
+
+impl Msgs {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Moves the messages out while `f` runs. Messages added re-entrantly are appended afterwards.
+    pub fn with_taken<R>(&self, f: impl FnOnce(&mut Vec<Msg>) -> R) -> R {
+        let mut msgs = self.take();
+        let result = f(&mut msgs);
+        msgs.append(&mut self.take());
+        self.0.set(msgs);
+        result
+    }
+
+    pub fn get_mut(&mut self) -> &mut Vec<Msg> {
+        self.0.get_mut()
+    }
+
+    pub fn take(&self) -> Vec<Msg> {
+        self.0.take()
+    }
+
+    pub fn push(&self, msg: Msg) {
+        self.0.with_taken(|msgs| msgs.push(msg));
+    }
+
+    fn append(&self, mut msgs: Vec<Msg>) {
+        if self.is_empty() {
+            self.0.set(msgs);
+        } else {
+            self.0.with_taken(|to| to.append(&mut msgs));
+        }
+    }
+
+    pub fn truncate(&self, len: usize) {
+        if len < self.len() {
+            self.0.with_taken(|msgs| msgs.truncate(len));
+        }
+    }
+
+    pub fn clear(&self) {
+        self.truncate(0);
+    }
+}
+
+/// RAII guard that restores the contents of a [`Log`] on drop.
+#[must_use]
+pub struct LogScope<'a> {
+    log: &'a Log,
+    saved: Log,
+}
+
+impl LogScope<'_> {
+    /// Restores the saved contents and returns the current ones.
+    pub fn end(self) -> Log {
+        self.log.replace(Log::default())
+    }
+}
+
+impl Drop for LogScope<'_> {
+    fn drop(&mut self) {
+        self.log.replace(core::mem::take(&mut self.saved));
+    }
 }
 
 impl Default for Log {
     fn default() -> Self {
-        Log {
-            warnings: 0,
-            errors: 0,
-            msgs: Vec::new(),
-            level: if cfg!(debug_assertions) {
-                Level::Info
-            } else {
-                Level::Warn
-            },
-            line_column_tracker: None,
-        }
+        Log::empty()
     }
 }
 
@@ -1204,21 +1304,33 @@ bun_core::comptime_string_map! {
 pub static DEFAULT_LOG_LEVEL: bun_core::AtomicCell<Level> = bun_core::AtomicCell::new(Level::Warn);
 
 impl Log {
+    const fn empty() -> Log {
+        Log {
+            warnings: Cell::new(0),
+            errors: Cell::new(0),
+            msgs: Msgs(Cell::new(Vec::new())),
+            level: Cell::new(if cfg!(debug_assertions) {
+                Level::Info
+            } else {
+                Level::Warn
+            }),
+            line_column_tracker: Cell::new(None),
+        }
+    }
+
     /// [`range_data`], but with the line/column computed through this log's
     /// [`LineColumnTracker`] so successive diagnostics against the same
     /// source resume the previous scan instead of restarting from byte 0.
-    fn tracked_range_data(
-        &mut self,
+    pub fn tracked_range_data(
+        &self,
         source: Option<&Source>,
         r: Range,
         text: impl IntoText,
     ) -> Data {
         let location = if source.is_some() {
-            Location::init_or_null_tracked(
-                source,
-                r,
-                self.line_column_tracker.get_or_insert_default(),
-            )
+            self.line_column_tracker.with_taken(|tracker| {
+                Location::init_or_null_tracked(source, r, tracker.get_or_insert_default())
+            })
         } else {
             Location::init_or_null(source, r)
         };
@@ -1228,38 +1340,28 @@ impl Log {
         }
     }
 
-    pub fn memory_cost(&self) -> usize {
-        let mut cost: usize = 0;
-        for msg in &self.msgs {
-            cost += msg.memory_cost();
-        }
-        cost
-    }
-
     #[inline]
     pub fn has_errors(&self) -> bool {
-        self.errors > 0
+        self.errors.get() > 0
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&self) {
         self.msgs.clear();
-        self.warnings = 0;
-        self.errors = 0;
+        self.warnings.set(0);
+        self.errors.set(0);
         // Drop the per-source scan cache with the messages it was built for;
         // its identity check is pointer-based, so don't let it outlive the
         // logical reuse boundary.
-        self.line_column_tracker = None;
+        self.line_column_tracker.set(None);
     }
 
     pub fn has_any(&self) -> bool {
-        (self.warnings + self.errors) > 0
+        (self.warnings.get() + self.errors.get()) > 0
     }
 
     pub fn init() -> Log {
-        let level = DEFAULT_LOG_LEVEL.load();
         Log {
-            msgs: Vec::new(),
-            level,
+            level: Cell::new(DEFAULT_LOG_LEVEL.load()),
             ..Default::default()
         }
     }
@@ -1271,8 +1373,8 @@ impl Log {
     }
 
     #[inline]
-    pub fn add_debug_fmt(&mut self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
-        if !Kind::Debug.should_print(self.level) {
+    pub fn add_debug_fmt(&self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
+        if !Kind::Debug.should_print(self.level.get()) {
             return;
         }
         let text = alloc_print(args);
@@ -1292,22 +1394,72 @@ impl Log {
     // `to_js`/`to_js_aggregate_error`/`to_js_array` live in `bun_logger_jsc`.
 
     /// Moves the messages and the counts of `self` to the end of `other`.
-    pub fn append_to(&mut self, other: &mut Log) {
-        other.msgs.append(&mut self.msgs);
-        other.warnings += core::mem::take(&mut self.warnings);
-        other.errors += core::mem::take(&mut self.errors);
+    pub fn append_to(&self, other: &Log) {
+        if !self.msgs.is_empty() {
+            other.msgs.append(self.msgs.take());
+        }
+        let (warnings, errors) = (self.warnings.take(), self.errors.take());
+        other.warnings.update(|n| n + warnings);
+        other.errors.update(|n| n + errors);
         // See `reset` — the scan cache goes with the messages.
-        self.line_column_tracker = None;
+        self.line_column_tracker.set(None);
+    }
+
+    /// Borrows `self` for `'static`: it stays in this stack frame, which never returns.
+    pub fn with_static(self, f: impl FnOnce(&'static Log) -> !) -> ! {
+        struct AbortOnUnwind;
+        impl Drop for AbortOnUnwind {
+            fn drop(&mut self) {
+                std::process::abort()
+            }
+        }
+        let _guard = AbortOnUnwind;
+        // SAFETY: `f` diverges, and unwinding aborts before `self` is dropped. `Log` is not `Sync`,
+        // so the reference cannot be sent to a thread that outlives this stack.
+        f(unsafe { bun_ptr::detach_lifetime_ref(&self) })
+    }
+
+    /// Replaces the contents of `self`, level included, until the guard is dropped.
+    pub fn set_for_scope(&self, log: Log) -> LogScope<'_> {
+        LogScope {
+            log: self,
+            saved: self.replace(log),
+        }
+    }
+
+    /// Moves the contents of `other` into `self` while `f` runs, then moves them back.
+    pub fn redirect_to<R>(&self, other: &Log, f: impl FnOnce() -> R) -> R {
+        if core::ptr::eq(self, other) {
+            return f();
+        }
+        let scope = self.set_for_scope(other.replace(Log {
+            level: other.level.clone(),
+            ..Default::default()
+        }));
+        let result = f();
+        other.replace(scope.end()).append_to(other);
+        result
+    }
+
+    /// Like [`Cell::replace`].
+    pub fn replace(&self, log: Log) -> Log {
+        let tracker = log.line_column_tracker.into_inner();
+        Log {
+            warnings: self.warnings.replace(log.warnings.get()).into(),
+            errors: self.errors.replace(log.errors.get()).into(),
+            msgs: Msgs(self.msgs.0.replace(log.msgs.0.into_inner()).into()),
+            level: self.level.replace(log.level.get()).into(),
+            line_column_tracker: self.line_column_tracker.replace(tracker).into(),
+        }
     }
 
     // TODO: remove `deinit` because it does not de-initialize the log; it clears it
-    pub fn clear_and_free(&mut self) {
-        self.msgs.clear();
-        self.msgs.shrink_to_fit();
+    pub fn clear_and_free(&self) {
+        self.msgs.take();
         // self.warnings = 0;
         // self.errors = 0;
         // See `reset` — the scan cache goes with the messages.
-        self.line_column_tracker = None;
+        self.line_column_tracker.set(None);
     }
 }
 
@@ -1323,7 +1475,7 @@ impl Log {
     #[cold]
     #[inline(never)]
     fn add_formatted_msg(
-        &mut self,
+        &self,
         kind: Kind,
         source: Option<&Source>,
         r: Range,
@@ -1332,8 +1484,8 @@ impl Log {
         redact_sensitive_information: bool,
     ) {
         match kind {
-            Kind::Err => self.errors += 1,
-            Kind::Warn => self.warnings += 1,
+            Kind::Err => self.errors.update(|n| n + 1),
+            Kind::Warn => self.warnings.update(|n| n + 1),
             _ => {}
         }
         let data = self.tracked_range_data(source, r, text);
@@ -1348,7 +1500,7 @@ impl Log {
 
     #[cold]
     pub fn add_resolve_error(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
@@ -1356,12 +1508,34 @@ impl Log {
         import_kind: ImportKind,
         err: crate::Error,
     ) {
+        self.add_resolve_error_with_notes(
+            source,
+            r,
+            args,
+            specifier_arg,
+            import_kind,
+            err,
+            Box::default(),
+        )
+    }
+
+    #[cold]
+    pub fn add_resolve_error_with_notes(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        args: fmt::Arguments<'_>,
+        specifier_arg: &[u8],
+        import_kind: ImportKind,
+        err: crate::Error,
+        notes: Box<[Data]>,
+    ) {
         let text = alloc_print(args);
         // TODO: fix this. this is stupid, the specifier should be returned by
         // `alloc_print`. `fmt::Arguments` is opaque, so callers must pass
         // `specifier_arg` explicitly.
         let specifier = BabyString::r#in(&text, specifier_arg);
-        self.errors += 1;
+        self.errors.update(|n| n + 1);
 
         let data = self.tracked_range_data(source, r, text);
 
@@ -1373,6 +1547,7 @@ impl Log {
                 import_kind,
                 err,
             }),
+            notes,
             ..Default::default()
         };
 
@@ -1381,7 +1556,7 @@ impl Log {
 
     #[cold]
     pub fn add_resolve_error_with_text_dupe(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
@@ -1399,8 +1574,8 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_range_error(&mut self, source: Option<&Source>, r: Range, text: &'static [u8]) {
-        self.errors += 1;
+    pub fn add_range_error(&self, source: Option<&Source>, r: Range, text: &'static [u8]) {
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(source, r, text);
         self.add_msg(Msg {
             kind: Kind::Err,
@@ -1410,19 +1585,14 @@ impl Log {
     }
 
     #[inline]
-    pub fn add_range_error_fmt(
-        &mut self,
-        source: Option<&Source>,
-        r: Range,
-        args: fmt::Arguments<'_>,
-    ) {
+    pub fn add_range_error_fmt(&self, source: Option<&Source>, r: Range, args: fmt::Arguments<'_>) {
         let text = alloc_print(args);
         self.add_formatted_msg(Kind::Err, source, r, text, Box::default(), false)
     }
 
     #[inline]
     pub fn add_range_error_fmt_with_notes(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         notes: Box<[Data]>,
@@ -1434,7 +1604,7 @@ impl Log {
 
     #[inline]
     pub fn add_error_fmt<'a>(
-        &mut self,
+        &self,
         source: impl Into<Option<&'a Source<'a>>>,
         l: Loc,
         args: fmt::Arguments<'_>,
@@ -1455,7 +1625,7 @@ impl Log {
 
     // TODO(dylan-conway): rename and replace `addErrorFmt`
     #[inline]
-    pub fn add_error_fmt_opts(&mut self, args: fmt::Arguments<'_>, opts: AddErrorOptions<'_>) {
+    pub fn add_error_fmt_opts(&self, args: fmt::Arguments<'_>, opts: AddErrorOptions<'_>) {
         let text = alloc_print(args);
         self.add_formatted_msg(
             Kind::Err,
@@ -1471,7 +1641,7 @@ impl Log {
     }
 
     /// Use a bun.sys.Error's message in addition to some extra context.
-    pub fn add_sys_error(&mut self, e: &bun_sys::Error, args: fmt::Arguments<'_>) {
+    pub fn add_sys_error(&self, e: &bun_sys::Error, args: fmt::Arguments<'_>) {
         let Some((tag_name, sys_errno)) = e.get_error_code_tag_name() else {
             return self.add_error_fmt(None, Loc::EMPTY, args);
         };
@@ -1480,12 +1650,8 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_zig_error_with_note(
-        &mut self,
-        err_name: &'static str,
-        note_args: fmt::Arguments<'_>,
-    ) {
-        self.errors += 1;
+    pub fn add_zig_error_with_note(&self, err_name: &'static str, note_args: fmt::Arguments<'_>) {
+        self.errors.update(|n| n + 1);
 
         let notes: Box<[Data]> = Box::new([range_data(None, Range::NONE, alloc_print(note_args))]);
 
@@ -1499,11 +1665,11 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_range_warning(&mut self, source: Option<&Source>, r: Range, text: &'static [u8]) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_range_warning(&self, source: Option<&Source>, r: Range, text: &'static [u8]) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
         let data = self.tracked_range_data(source, r, text);
         self.add_msg(Msg {
             kind: Kind::Warn,
@@ -1513,8 +1679,8 @@ impl Log {
     }
 
     #[inline]
-    pub fn add_warning_fmt(&mut self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_warning_fmt(&self, source: Option<&Source>, l: Loc, args: fmt::Arguments<'_>) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
         let text = alloc_print(args);
@@ -1533,62 +1699,42 @@ impl Log {
 
     /// A warning at `loc` that never prints the source line, which may hold a secret the redactor cannot recognise.
     #[cold]
-    pub fn add_warning_fmt_no_excerpt(
-        &mut self,
-        source: &Source,
-        loc: Loc,
-        args: fmt::Arguments<'_>,
-    ) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_warning_fmt_no_excerpt(&self, source: &Source, loc: Loc, args: fmt::Arguments<'_>) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
         let range = Range { loc, len: 1 };
         let text = alloc_print(args);
         self.add_formatted_msg(Kind::Warn, Some(source), range, text, Box::default(), false);
-        if let Some(location) = self.msgs.last_mut().and_then(|m| m.data.location.as_mut()) {
-            location.line_text = None;
-        }
+        self.msgs.with_taken(|msgs| {
+            if let Some(location) = msgs.last_mut().and_then(|m| m.data.location.as_mut()) {
+                location.line_text = None;
+            }
+        });
     }
 
     #[cold]
-    pub fn add_warning_fmt_line_col(
-        &mut self,
-        filepath: &[u8],
-        line: u32,
-        col: u32,
-        args: fmt::Arguments<'_>,
-    ) {
-        self.add_warning_fmt_line_col_with_notes(filepath, line, col, args, Box::default())
-    }
-
-    #[cold]
-    pub fn add_warning_fmt_line_col_with_notes(
-        &mut self,
-        filepath: &[u8],
-        line: u32,
-        col: u32,
+    pub fn add_fmt_at(
+        &self,
+        kind: Kind,
+        location: Location,
         args: fmt::Arguments<'_>,
         notes: Box<[Data]>,
     ) {
-        if !Kind::Warn.should_print(self.level) {
-            return;
+        match kind {
+            Kind::Err => self.errors.update(|n| n + 1),
+            _ if !kind.should_print(self.level.get()) => return,
+            Kind::Warn => self.warnings.update(|n| n + 1),
+            _ => {}
         }
-        self.warnings += 1;
-
-        // TODO: do this properly
 
         let data = Data {
             text: alloc_print(args),
-            location: Some(Location {
-                file: Box::from(filepath),
-                line: i32::try_from(line).expect("int cast"),
-                column: i32::try_from(col).expect("int cast"),
-                ..Default::default()
-            }),
+            location: Some(location),
         };
 
         self.add_msg(Msg {
-            kind: Kind::Warn,
+            kind,
             data,
             notes,
             ..Default::default()
@@ -1597,12 +1743,12 @@ impl Log {
 
     #[inline]
     pub fn add_range_warning_fmt(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
     ) {
-        if !Kind::Warn.should_print(self.level) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
         let text = alloc_print(args);
@@ -1611,17 +1757,17 @@ impl Log {
 
     #[cold]
     pub fn add_range_warning_fmt_with_note(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
         note_args: fmt::Arguments<'_>,
         note_range: Range,
     ) {
-        if !Kind::Warn.should_print(self.level) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
 
         let notes: Box<[Data]> =
             Box::new([self.tracked_range_data(source, note_range, alloc_print(note_args))]);
@@ -1637,7 +1783,7 @@ impl Log {
 
     #[inline]
     pub fn add_range_warning_fmt_with_notes(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         notes: Box<[Data]>,
@@ -1649,17 +1795,17 @@ impl Log {
 
     #[cold]
     pub fn add_range_error_fmt_with_note(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         args: fmt::Arguments<'_>,
         note_args: fmt::Arguments<'_>,
         note_range: Range,
     ) {
-        if !Kind::Err.should_print(self.level) {
+        if !Kind::Err.should_print(self.level.get()) {
             return;
         }
-        self.errors += 1;
+        self.errors.update(|n| n + 1);
 
         let notes: Box<[Data]> =
             Box::new([self.tracked_range_data(source, note_range, alloc_print(note_args))]);
@@ -1674,11 +1820,11 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_warning(&mut self, source: Option<&Source>, l: Loc, text: &'static [u8]) {
-        if !Kind::Warn.should_print(self.level) {
+    pub fn add_warning(&self, source: Option<&Source>, l: Loc, text: &'static [u8]) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
         let data = self.tracked_range_data(
             source,
             Range {
@@ -1696,16 +1842,16 @@ impl Log {
 
     #[cold]
     pub fn add_warning_with_note(
-        &mut self,
+        &self,
         source: Option<&Source>,
         l: Loc,
         warn: &'static [u8],
         note_args: fmt::Arguments<'_>,
     ) {
-        if !Kind::Warn.should_print(self.level) {
+        if !Kind::Warn.should_print(self.level.get()) {
             return;
         }
-        self.warnings += 1;
+        self.warnings.update(|n| n + 1);
 
         let notes: Box<[Data]> = Box::new([self.tracked_range_data(
             source,
@@ -1726,8 +1872,8 @@ impl Log {
     }
 
     #[cold]
-    pub fn add_range_debug(&mut self, source: Option<&Source>, r: Range, text: &'static [u8]) {
-        if !Kind::Debug.should_print(self.level) {
+    pub fn add_range_debug(&self, source: Option<&Source>, r: Range, text: &'static [u8]) {
+        if !Kind::Debug.should_print(self.level.get()) {
             return;
         }
         let data = self.tracked_range_data(source, r, text);
@@ -1740,7 +1886,7 @@ impl Log {
 
     #[inline]
     pub fn add_range_error_with_notes(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         text: impl IntoText,
@@ -1751,13 +1897,13 @@ impl Log {
 
     #[cold]
     fn add_range_error_with_notes_text(
-        &mut self,
+        &self,
         source: Option<&Source>,
         r: Range,
         text: Cow<'static, [u8]>,
         notes: Box<[Data]>,
     ) {
-        self.errors += 1;
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(source, r, text);
         self.add_msg(Msg {
             kind: Kind::Err,
@@ -1767,20 +1913,27 @@ impl Log {
         })
     }
 
-    pub fn add_msg(&mut self, msg: Msg) {
+    pub fn add_msg(&self, msg: Msg) {
         self.msgs.push(msg);
+    }
+
+    pub fn add_and_count(&self, msg: Msg) {
+        self.errors.update(|n| n + u32::from(msg.kind == Kind::Err));
+        self.warnings
+            .update(|n| n + u32::from(msg.kind == Kind::Warn));
+        self.add_msg(msg);
     }
 
     /// Generic only over the text conversion; the body is shared so each
     /// `&[u8; N]` literal length does not get its own copy.
     #[inline]
-    pub fn add_error(&mut self, source: Option<&Source>, loc: Loc, text: impl IntoText) {
+    pub fn add_error(&self, source: Option<&Source>, loc: Loc, text: impl IntoText) {
         self.add_error_text(source, loc, text.into_text());
     }
 
     #[cold]
-    fn add_error_text(&mut self, _source: Option<&Source>, loc: Loc, text: Cow<'static, [u8]>) {
-        self.errors += 1;
+    fn add_error_text(&self, _source: Option<&Source>, loc: Loc, text: Cow<'static, [u8]>) {
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(
             _source,
             Range {
@@ -1798,8 +1951,8 @@ impl Log {
 
     // TODO(dylan-conway): rename and replace `addError`
     #[cold]
-    pub fn add_error_opts(&mut self, text: &'static [u8], opts: AddErrorOptions<'_>) {
-        self.errors += 1;
+    pub fn add_error_opts(&self, text: &'static [u8], opts: AddErrorOptions<'_>) {
+        self.errors.update(|n| n + 1);
         let data = self.tracked_range_data(
             opts.source,
             Range {
@@ -1817,7 +1970,7 @@ impl Log {
     }
 
     pub fn add_symbol_already_declared_error(
-        &mut self,
+        &self,
         source: &Source,
         name: &[u8],
         new_loc: Loc,
@@ -1842,27 +1995,30 @@ impl Log {
     }
 
     pub fn print(&self, mut to: impl fmt::Write) -> fmt::Result {
-        if Output::ENABLE_ANSI_COLORS_STDERR.load(core::sync::atomic::Ordering::Relaxed) {
-            self.print_with_enable_ansi_colors::<true>(&mut to)
-        } else {
-            self.print_with_enable_ansi_colors::<false>(&mut to)
-        }
+        self.msgs.with_taken(|msgs| {
+            if Output::ENABLE_ANSI_COLORS_STDERR.load(core::sync::atomic::Ordering::Relaxed) {
+                self.print_with_enable_ansi_colors::<true>(msgs, &mut to)
+            } else {
+                self.print_with_enable_ansi_colors::<false>(msgs, &mut to)
+            }
+        })
     }
 
     pub(crate) fn print_with_enable_ansi_colors<const ENABLE_ANSI_COLORS: bool>(
         &self,
+        msgs: &[Msg],
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
         let mut needs_newline = false;
-        if self.warnings > 0 && self.errors > 0 {
+        if self.warnings.get() > 0 && self.errors.get() > 0 {
             // Print warnings at the top
             // errors at the bottom
             // This is so if you're reading from a terminal
             // and there are a bunch of warnings
             // You can more easily see where the errors are
-            for msg in &self.msgs {
+            for msg in msgs {
                 if msg.kind != Kind::Err {
-                    if msg.kind.should_print(self.level) {
+                    if msg.kind.should_print(self.level.get()) {
                         if needs_newline {
                             to.write_str("\n\n")?;
                         }
@@ -1872,9 +2028,9 @@ impl Log {
                 }
             }
 
-            for msg in &self.msgs {
+            for msg in msgs {
                 if msg.kind == Kind::Err {
-                    if msg.kind.should_print(self.level) {
+                    if msg.kind.should_print(self.level.get()) {
                         if needs_newline {
                             to.write_str("\n\n")?;
                         }
@@ -1884,8 +2040,8 @@ impl Log {
                 }
             }
         } else {
-            for msg in &self.msgs {
-                if msg.kind.should_print(self.level) {
+            for msg in msgs {
+                if msg.kind.should_print(self.level.get()) {
                     if needs_newline {
                         to.write_str("\n\n")?;
                     }
@@ -2024,9 +2180,7 @@ pub struct Source<'a> {
     /// `Owned` when the `Source` read the file itself ([`source_from_file`]).
     pub contents: Cow<'a, [u8]>,
 
-    /// Lazily-generated human-readable identifier name that is non-unique
-    /// Avoid accessing this directly most of the  time
-    ///
+    /// What generated symbols are named after, see [`Source::fmt_identifier`]. If empty, `path` is used.
     pub identifier_name: Cow<'a, [u8]>,
 
     pub index: Index,
@@ -2268,7 +2422,7 @@ impl<'a> Source<'a> {
     pub const MAX_PARSEABLE_LEN: usize = i32::MAX as usize;
 
     /// Parsers call this before reading a source, whichever way it reached them.
-    pub fn check_parseable_len(&self, log: &mut Log, what: &str) -> Result<(), SourceTooLarge> {
+    pub fn check_parseable_len(&self, log: &Log, what: &str) -> Result<(), SourceTooLarge> {
         if self.contents.len() <= Self::MAX_PARSEABLE_LEN {
             return Ok(());
         }
@@ -2282,7 +2436,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn fmt_identifier(&self) -> bun_core::fmt::FormatValidIdentifier<'_> {
-        self.path.name().fmt_identifier()
+        if self.identifier_name.is_empty() {
+            self.path.name().fmt_identifier()
+        } else {
+            bun_core::fmt::fmt_identifier(&self.identifier_name)
+        }
     }
 
     pub fn range_of_identifier(&self, loc: Loc) -> Range {
@@ -2291,15 +2449,11 @@ impl<'a> Source<'a> {
     }
 
     pub fn is_web_assembly(&self) -> bool {
-        if self.contents.len() < 4 {
+        let Some(&magic) = self.contents.first_chunk::<4>() else {
             return false;
-        }
+        };
 
-        let bytes = u32::from_ne_bytes(
-            self.contents[0..4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let bytes = u32::from_ne_bytes(magic);
         bytes == 0x6d73_6100 // "\0asm"
     }
 
@@ -2377,11 +2531,9 @@ impl<'a> Source<'a> {
 
         let text = &self.contents[loc.i()..];
 
-        if text.is_empty() {
+        let Some(&quote) = text.first() else {
             return Range::NONE;
-        }
-
-        let quote = text[0];
+        };
 
         if quote == b'"' || quote == b'\'' {
             let mut i: usize = 1;
@@ -2545,11 +2697,14 @@ pub mod expr;
 pub mod fold_string_addition;
 pub mod g;
 pub mod known_global;
+pub mod known_value;
 pub mod new_store;
+pub mod number_literal;
 pub mod op;
 pub mod s;
 pub mod scope;
 pub mod server_component_boundary;
+pub mod simplify;
 pub mod stmt;
 pub mod symbol;
 pub mod ts;
@@ -2565,12 +2720,16 @@ pub mod ast_result;
 pub mod import_record;
 pub mod loader;
 pub mod target;
+pub mod trivia;
 
 pub use ast_result::{
     Ast, CommonJSNamedExport, CommonJSNamedExports, ConstValuesMap, NamedExports, NamedImports,
     TopLevelSymbolToParts, TsEnumsMap,
 };
-pub use import_record::{Flags as ImportRecordFlags, ImportRecord, Tag as ImportRecordTag};
+pub use import_record::{
+    Flags as ImportRecordFlags, ImportAttribute, ImportAttributes, ImportPhase, ImportRecord,
+    Tag as ImportRecordTag,
+};
 pub use loader::{Loader, LoaderHashTable, SideEffects};
 pub use target::Target;
 
@@ -2612,7 +2771,8 @@ pub mod flags {
 
     #[derive(EnumSetType, Debug)]
     pub enum JSXElement {
-        IsKeyAfterSpread,
+        IsInDerivedClassCtor,
+        IsTagMultiLine,
     }
     pub type JSXElementBitset = EnumSet<JSXElement>;
 
@@ -2622,6 +2782,7 @@ pub mod flags {
         IsMethod,
         IsStatic,
         WasShorthand,
+        PreferQuotedKey,
         IsSpread,
         /// The value is a function that returns the value. See `defer_requires.rs` in the parser.
         IsDeferredRequire,
@@ -2635,6 +2796,8 @@ pub mod flags {
         IsGenerator,
         HasRestArg,
         HasIfScope,
+        /// V8 compiles a function expression in parentheses at once: https://v8.dev/blog/preparser
+        IsParenthesized,
 
         IsForwardDeclaration,
 
@@ -2647,9 +2810,21 @@ pub mod flags {
         /// A `// eslint-disable… react-hooks/…` comment was scanned at or before
         /// this function's body close. The React Compiler skips such functions.
         HasReactHooksSuppression,
+
+        /// `@__NO_SIDE_EFFECTS__`
+        HasNoSideEffectsComment,
     }
     pub type FunctionSet = EnumSet<Function>;
     pub const FUNCTION_NONE: FunctionSet = EnumSet::empty();
+
+    /// Each means the same as in `Function`.
+    #[derive(EnumSetType, Debug)]
+    pub enum Arrow {
+        IsParenthesized,
+        HasReactHooksSuppression,
+        HasNoSideEffectsComment,
+    }
+    pub type ArrowSet = EnumSet<Arrow>;
 }
 
 /// Detected indentation of a [`Source`] (tab vs N-space). The JSON/TOML lexers
@@ -2914,7 +3089,7 @@ impl Drop for StoreResetGuard {
 /// no-op once the slab (or an `ASTMemoryAllocator` override) is installed,
 /// so no `Once` guard is needed (and a process-global `Once` would be wrong
 /// anyway: the backing `INSTANCE` is `#[thread_local]`).
-#[inline]
+#[inline(never)]
 pub fn initialize_store() {
     expr::data::Store::create();
     stmt::data::Store::create();
@@ -2928,34 +3103,6 @@ pub fn initialize_store() {
 pub fn initialize_store_or_reset() {
     expr::data::Store::begin();
     stmt::data::Store::begin();
-}
-
-/// RAII guard that pins the thread-local `disable_reset` flag on both AST
-/// `Store`s for its scope.
-#[must_use = "disable_reset is restored on drop; bind to a named local"]
-pub struct DisableStoreReset {
-    prev_expr: bool,
-    prev_stmt: bool,
-}
-impl DisableStoreReset {
-    #[inline]
-    pub fn new() -> Self {
-        let prev_expr = expr::data::Store::disable_reset();
-        let prev_stmt = stmt::data::Store::disable_reset();
-        expr::data::Store::set_disable_reset(true);
-        stmt::data::Store::set_disable_reset(true);
-        Self {
-            prev_expr,
-            prev_stmt,
-        }
-    }
-}
-impl Drop for DisableStoreReset {
-    #[inline]
-    fn drop(&mut self) {
-        expr::data::Store::set_disable_reset(self.prev_expr);
-        stmt::data::Store::set_disable_reset(self.prev_stmt);
-    }
 }
 
 #[cfg(test)]
@@ -3031,6 +3178,7 @@ mod location_tests {
 
         let lines: Vec<i32> = log
             .msgs
+            .get_mut()
             .iter()
             .map(|msg| &msg.data)
             .chain([&note])
@@ -3042,6 +3190,56 @@ mod location_tests {
             })
             .collect();
         assert_eq!(lines, [1, -1, -1]);
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    fn add(log: &Log, text: &'static [u8]) {
+        log.add_error(None, Loc::EMPTY, text);
+    }
+
+    fn contents(log: &Log) -> (u32, Vec<u8>) {
+        let text = |msgs: &mut Vec<Msg>| msgs.iter().map(|msg| msg.data.text[0]).collect();
+        (log.errors.get(), log.msgs.with_taken(text))
+    }
+
+    #[test]
+    fn scopes_nest() {
+        let (log, other) = (Log::default(), Log::default());
+        let level = log.level.get();
+        other.level.set(Level::Verbose);
+        add(&log, b"a");
+        add(&other, b"b");
+
+        let scope = log.set_for_scope(Log::default());
+        add(&log, b"c");
+        log.redirect_to(&other, || {
+            assert_eq!(contents(&log), (1, b"b".to_vec()));
+            assert_eq!(log.level.get(), Level::Verbose);
+            add(&other, b"g");
+            add(&log, b"d");
+            let _discarded = log.set_for_scope(Log::default());
+            add(&log, b"e");
+        });
+        log.redirect_to(&log, || add(&log, b"f"));
+
+        assert_eq!(contents(&scope.end()), (2, b"cf".to_vec()));
+        assert_eq!(contents(&other), (3, b"bdg".to_vec()));
+        assert_eq!(other.level.get(), Level::Verbose);
+        assert_eq!(contents(&log), (1, b"a".to_vec()));
+        assert_eq!(log.level.get(), level);
+    }
+
+    #[test]
+    fn reentrant_add_is_kept() {
+        let log = Log::default();
+        add(&log, b"a");
+        log.msgs.with_taken(|_| add(&log, b"b"));
+        log.append_to(&log);
+        assert_eq!(contents(&log), (2, b"ab".to_vec()));
     }
 }
 

@@ -7,6 +7,7 @@ use bun_sema::resolve::CodeImportKind;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::to_native;
 
+use crate::builtins::Platforms;
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, InternalError};
 use crate::load::loaders::{
@@ -14,10 +15,11 @@ use crate::load::loaders::{
     to_host_loader,
 };
 use crate::load::plugin_modules::ENTRY_TEXT_NAMESPACE;
-use crate::load::sources::{ModulePaths, PluginModuleName, SourceKind};
-use crate::module_keys::path_of_form;
+use crate::load::sources::{ModulePaths, PluginModuleName, SourceKind, parsed_source};
+use crate::module_keys::path_of_form_with_prefixes;
 use crate::options::PathOptions;
 use crate::statistics::Stage;
+use crate::test_run_loads::add_paths_read_under_queries;
 
 pub(super) fn file_ids(file_count: usize) -> impl Iterator<Item = FileId> {
     (0..file_count).map(|index| FileId(index as u32))
@@ -33,6 +35,7 @@ pub(super) struct FileMaps<'s> {
     paths_with_multiple_forms: FxHashSet<&'s [u8]>,
     entry_point_indexes: FxHashMap<FileId, usize>,
     entry_point_paths: FxHashSet<Vec<u8>>,
+    paths_with_queries: FxHashSet<Vec<u8>>,
 }
 
 impl<'s> FileMaps<'s> {
@@ -50,6 +53,14 @@ impl<'s> FileMaps<'s> {
                 let loader = files.compiled(file).map_or(BY_NAME, |it| it.loader);
                 maps.add_linkable_file(path, file, loader);
             }
+            let Some(source) = parsed_source(files, file) else {
+                continue;
+            };
+            let paths = &mut maps.paths_with_queries;
+            if let Some(it) = &source.file_with_query {
+                paths.insert([&*it.file, &*it.query].concat());
+            }
+            add_paths_read_under_queries(files, file, &source.of_run.loads, paths);
         }
         for (index, &file) in files.entry_points().iter().enumerate() {
             maps.entry_point_indexes.entry(file).or_insert(index);
@@ -80,9 +91,12 @@ impl<'s> FileMaps<'s> {
             && self.entry_point_paths.contains(public_path)
     }
 
-    fn needs_suffix(&self, file: FileId, canonical_path: &[u8], public_path: &[u8]) -> bool {
+    pub(super) fn is_second_form(&self, file: FileId, canonical_path: &[u8]) -> bool {
         self.primary_file(canonical_path) != Some(file)
-            || self.shadows_entry_point(file, public_path)
+    }
+
+    fn needs_suffix(&self, file: FileId, canonical_path: &[u8], public_path: &[u8]) -> bool {
+        self.is_second_form(file, canonical_path) || self.shadows_entry_point(file, public_path)
     }
 }
 
@@ -161,10 +175,20 @@ pub(super) fn compute_public_path(context: &PathContext<'_>, input: &PathInput<'
     };
     let needs_suffix = maps.needs_suffix(input.file, input.canonical_path, &path)
         || is_data_that_only_an_attribute_asks_for(context, input);
-    match input.is_linkable && needs_suffix {
-        true => path_of_form(&path, requested_loader(input.host_loader, input.file_name)).into(),
-        false => path.into(),
+    if !input.is_linkable || !needs_suffix {
+        return path.into();
     }
+    let loader = requested_loader(input.host_loader, input.file_name);
+    let file_path = [input.file_name, input.query].concat();
+    let collides_with_query = |prefix_count| {
+        let form = path_of_form_with_prefixes(&file_path, loader, prefix_count);
+        maps.paths_with_queries.contains(&form)
+    };
+    let mut prefix_count = 0;
+    while collides_with_query(prefix_count) {
+        prefix_count += 1;
+    }
+    path_of_form_with_prefixes(&path, loader, prefix_count).into()
 }
 
 pub(super) fn compute_name_of_third_party_file(
@@ -199,7 +223,7 @@ fn compute_path_of_runtime_module(manifest: &Manifest, id: u32) -> Option<Box<[u
     })
 }
 
-fn requested_loader(host_loader: HostLoader, file_name: &[u8]) -> Loader {
+pub(crate) fn requested_loader(host_loader: HostLoader, file_name: &[u8]) -> Loader {
     match host_loader_kind(host_loader) {
         Some(HostLoaderKind::Loader(loader)) => loader,
         Some(HostLoaderKind::ByName) | None => loader_by_name(file_name),
@@ -299,9 +323,31 @@ pub(crate) fn spell_folder_above_root(
     [start, &b"_.._/".repeat(folders)[..]].concat()
 }
 
-pub(crate) fn with_separators_of_host(native_path: &[u8], is_windows: bool) -> Vec<u8> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum PathStyle {
+    Posix,
+    Windows,
+}
+
+impl PathStyle {
+    pub(crate) fn of(platform: Platforms) -> PathStyle {
+        match platform.contains(Platforms::WINDOWS) {
+            true => PathStyle::Windows,
+            false => PathStyle::Posix,
+        }
+    }
+
+    pub(crate) fn of_module_prefix(paths: &PathOptions) -> PathStyle {
+        match paths.module_prefix.starts_with(b"B:/") {
+            true => PathStyle::Windows,
+            false => PathStyle::Posix,
+        }
+    }
+}
+
+pub(crate) fn with_separators_of_host(native_path: &[u8], style: PathStyle) -> Vec<u8> {
     let mut path = native_path.to_vec();
-    if is_windows {
+    if style == PathStyle::Windows {
         bun_core::strings::replace_char_in_place(&mut path, b'/', b'\\');
     }
     path
@@ -368,7 +414,7 @@ pub(super) fn compute_module_path(
         &mut path,
         &relative_path[relative_path.len().min(3 * level)..],
     );
-    with_separators_of_host(&path, paths.module_prefix.starts_with(b"B:/"))
+    with_separators_of_host(&path, PathStyle::of_module_prefix(paths))
 }
 
 fn append_sanitized_path(output: &mut Vec<u8>, relative_path: &[u8]) {
@@ -445,6 +491,7 @@ mod tests {
     use super::*;
     use crate::builtins::RuntimeModule;
     use crate::load::loaders::to_host_loader_of_attribute;
+    use crate::module_keys::{loader_name, path_of_form};
     use crate::options::default_loaders;
 
     fn as_text() -> HostLoader {
@@ -527,8 +574,14 @@ mod tests {
 
     #[test]
     fn a_path_gets_the_separators_of_the_host() {
-        assert_eq!(with_separators_of_host(b"C:/a/b.ts", true), b"C:\\a\\b.ts");
-        assert_eq!(with_separators_of_host(b"/a/b.ts", false), b"/a/b.ts");
+        assert_eq!(
+            with_separators_of_host(b"C:/a/b.ts", PathStyle::Windows),
+            b"C:\\a\\b.ts"
+        );
+        assert_eq!(
+            with_separators_of_host(b"/a/b.ts", PathStyle::Posix),
+            b"/a/b.ts"
+        );
     }
 
     fn module_paths<'a>(public_path: &'a [u8], display_path: &'a [u8]) -> ModulePaths<'a> {
@@ -889,6 +942,33 @@ mod tests {
             let bare_path = [&b"/$bunfs/root"[..], &file_name[b"/project".len()..]].concat();
             assert_eq!(path(1, forms[0]), path_of_form(&bare_path, default_loader));
             assert_eq!(path(2, forms[1]), path_of_form(&bare_path, Loader::Text));
+        }
+    }
+
+    #[test]
+    fn form_stands_beside_query_of_the_same_word() {
+        for loader in [
+            Loader::Ts,
+            Loader::Text,
+            Loader::Json,
+            Loader::Toml,
+            Loader::File,
+        ] {
+            let file_name = b"/project/a.mjs";
+            let mut maps = FileMaps::default();
+            let word = loader_name(loader).as_bytes();
+            let query = [b"?", word].concat();
+            maps.paths_with_queries
+                .insert([&file_name[..], &query].concat());
+            maps.add_linkable_file(file_name, FileId(1), BY_NAME);
+            let host_loader = to_host_loader_of_attribute(loader);
+            maps.add_linkable_file(file_name, FileId(2), host_loader);
+            let form = PathInput {
+                kind: SourceKind::Data,
+                ..program_file(2, file_name, host_loader)
+            };
+            let expected = [b"/$bunfs/root/a.mjs?type=", word].concat();
+            assert_eq!(public_path(&maps, form), expected);
         }
     }
 

@@ -29,24 +29,24 @@ impl Resolution {
         dep_version_buf: &[u8],
         resolution_buf: &[u8],
     ) -> bool {
-        if self.tag == Tag::Npm
+        if let Kind::Npm(resolved) = self.kind()
             && let dependency::Value::Npm(npm) = &dep_version.value
         {
             return npm
                 .version
-                .satisfies(self.npm().version, dep_version_buf, resolution_buf);
+                .satisfies(resolved.version, dep_version_buf, resolution_buf);
         }
 
-        if self.tag == Tag::Git
+        if let Kind::Git(resolved) = self.kind()
             && let dependency::Value::Git(git) = &dep_version.value
         {
-            return self.git().eql(git, resolution_buf, dep_version_buf);
+            return resolved.eql(git, resolution_buf, dep_version_buf);
         }
 
-        if self.tag == Tag::Github
+        if let Kind::Github(resolved) = self.kind()
             && let dependency::Value::Github(github) = &dep_version.value
         {
-            return self.github().eql(github, resolution_buf, dep_version_buf);
+            return resolved.eql(github, resolution_buf, dep_version_buf);
         }
 
         false
@@ -107,6 +107,24 @@ pub enum TaggedValue<SemverInt: VersionInt> {
     SingleFileModule(String),
 }
 
+/// What [`ResolutionType::kind`] returns: the tag, and the payload that it selects.
+#[derive(Clone, Copy)]
+pub enum Kind<'a, SemverInt: VersionInt> {
+    Uninitialized,
+    Root,
+    Npm(&'a VersionedURLType<SemverInt>),
+    Folder(&'a String),
+    LocalTarball(&'a String),
+    Github(&'a Repository),
+    Git(&'a Repository),
+    Symlink(&'a String),
+    Workspace(&'a String),
+    RemoteTarball(&'a String),
+    SingleFileModule(&'a String),
+    /// A byte that is no [`Tag`] constant.
+    Unknown,
+}
+
 impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
     /// Construct from a tagged value, e.g. `Resolution::init(TaggedValue::Npm(...))`.
     #[inline]
@@ -136,28 +154,40 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
     // wrong variant is well-defined garbage — the macro debug-asserts the tag.
     bun_core::extern_union_accessors! {
         tag: tag as Tag, value: value;
-        Npm              => npm: VersionedURLType<SemverInt>, mut npm_mut;
-        Folder           => folder: String;
-        LocalTarball     => local_tarball: String;
-        RemoteTarball    => remote_tarball: String;
-        Workspace        => workspace: String;
+        Npm              => pub npm: VersionedURLType<SemverInt>, mut npm_mut;
+        Folder           => pub folder: String;
+        LocalTarball     => pub local_tarball: String;
+        RemoteTarball    => pub remote_tarball: String;
+        Workspace        => pub workspace: String;
         Symlink          => symlink: String;
         SingleFileModule => single_file_module: String;
-        Git              => git: Repository, mut git_mut;
-        Github           => github: Repository, mut github_mut;
-    }
-    /// `git` or `github` payload — they share the [`Repository`] shape.
-    #[inline]
-    pub(crate) fn repository(&self) -> &Repository {
-        debug_assert!(self.tag == Tag::Git || self.tag == Tag::Github);
-        // SAFETY: `git` and `github` occupy the same union slot type
-        // (`Repository`); tag asserted to be one of the two.
-        unsafe { &(*core::ptr::from_ref(&self.value)).git }
+        Git              => pub git: Repository, pub mut git_mut;
+        Github           => github: Repository, pub mut github_mut;
     }
 
-    /// `local_tarball` is as package.json spells it.
-    fn local_tarball_path<'a>(&'a self, buf: &'a [u8]) -> Cow<'a, [u8]> {
-        bun_paths::portable::from_portable_rooted(self.local_tarball().slice(buf))
+    /// With a plain `#[inline]` LLVM leaves a call and a jump table where one tag is tested.
+    #[inline(always)]
+    pub fn kind(&self) -> Kind<'_, SemverInt> {
+        match self.tag {
+            Tag::Uninitialized => Kind::Uninitialized,
+            Tag::Root => Kind::Root,
+            Tag::Npm => Kind::Npm(self.npm()),
+            Tag::Folder => Kind::Folder(self.folder()),
+            Tag::LocalTarball => Kind::LocalTarball(self.local_tarball()),
+            Tag::Github => Kind::Github(self.github()),
+            Tag::Git => Kind::Git(self.git()),
+            Tag::Symlink => Kind::Symlink(self.symlink()),
+            Tag::Workspace => Kind::Workspace(self.workspace()),
+            Tag::RemoteTarball => Kind::RemoteTarball(self.remote_tarball()),
+            Tag::SingleFileModule => Kind::SingleFileModule(self.single_file_module()),
+            _ => Kind::Unknown,
+        }
+    }
+
+    /// The `npm` payload to write to, if that is the tag.
+    #[inline]
+    pub(crate) fn try_npm_mut(&mut self) -> Option<&mut VersionedURLType<SemverInt>> {
+        (self.tag == Tag::Npm).then(|| self.npm_mut())
     }
 
     pub(crate) fn can_enqueue_install_task(&self) -> bool {
@@ -173,19 +203,19 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
         }
 
         if let Some(link) = strings::without_prefix_if_possible_comptime(res_str, b"link:") {
-            let link = string_buf.append(link)?;
+            let link = string_buf.append(link);
             return Ok(Self::init(TaggedValue::Symlink(link)));
         }
 
         if let Some(workspace) =
             strings::without_prefix_if_possible_comptime(res_str, b"workspace:")
         {
-            let workspace = string_buf.append(workspace)?;
+            let workspace = string_buf.append(workspace);
             return Ok(Self::init(TaggedValue::Workspace(workspace)));
         }
 
         if let Some(folder) = strings::without_prefix_if_possible_comptime(res_str, b"file:") {
-            let folder = string_buf.append(folder)?;
+            let folder = string_buf.append(folder);
             return Ok(Self::init(TaggedValue::Folder(folder)));
         }
 
@@ -199,21 +229,21 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
             dependency::VersionTag::Tarball => {
                 if dependency::is_remote_tarball(res_str) {
                     return Ok(Self::init(TaggedValue::RemoteTarball(
-                        string_buf.append(res_str)?,
+                        string_buf.append(res_str),
                     )));
                 }
 
                 Ok(Self::init(TaggedValue::LocalTarball(
-                    string_buf.append(res_str)?,
+                    string_buf.append(res_str),
                 )))
             }
             dependency::VersionTag::Npm => {
-                let version_literal = string_buf.append(res_str)?;
+                let version_literal = string_buf.append(res_str);
                 let parsed = semver::VersionType::<SemverInt>::parse(
                     version_literal.sliced(string_buf.bytes.as_slice()),
                 );
 
-                if !parsed.valid {
+                if !parsed.is_valid() {
                     return Err(FromTextLockfileError::UnexpectedResolution);
                 }
 
@@ -285,11 +315,11 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
             if !is_safe_resolved_tag(committish) {
                 return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
             }
-            let committish = string_buf.append(committish)?;
+            let committish = string_buf.append(committish);
 
             return Ok(Resolution::init(TaggedValue::Github(Repository {
-                owner: string_buf.append(user)?,
-                repo: string_buf.append(repo)?,
+                owner: string_buf.append(user),
+                repo: string_buf.append(repo),
                 committish,
                 // `resolved` names the cache folder. As in the package-lock.json migration, it is
                 // the full commit hash.
@@ -301,11 +331,11 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
         if let Some(path) = strings::without_prefix_if_possible_comptime(res_str, b"file:") {
             if res_str.ends_with(b".tgz") {
                 return Ok(Resolution::init(TaggedValue::LocalTarball(
-                    string_buf.append(path)?,
+                    string_buf.append(path),
                 )));
             }
             return Ok(Resolution::init(TaggedValue::Folder(
-                string_buf.append(&bun_paths::from_portable(path))?,
+                string_buf.append(&bun_paths::from_portable(path)),
             )));
         }
 
@@ -319,21 +349,21 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
             dependency::VersionTag::Tarball => {
                 if dependency::is_remote_tarball(res_str) {
                     return Ok(Resolution::init(TaggedValue::RemoteTarball(
-                        string_buf.append(res_str)?,
+                        string_buf.append(res_str),
                     )));
                 }
                 Ok(Resolution::init(TaggedValue::LocalTarball(
-                    string_buf.append(res_str)?,
+                    string_buf.append(res_str),
                 )))
             }
             dependency::VersionTag::Npm => {
-                let version_literal = string_buf.append(res_str)?;
+                let version_literal = string_buf.append(res_str);
                 // This fn returns `Resolution` (= `ResolutionType<u64>`),
                 // not `Self`, so parse at `u64` regardless of the impl's SemverInt.
                 let parsed =
                     semver::Version::parse(version_literal.sliced(string_buf.bytes.as_slice()));
 
-                if !parsed.valid {
+                if !parsed.is_valid() {
                     return Err(FromPnpmLockfileError::InvalidPnpmLockfile);
                 }
 
@@ -389,55 +419,37 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
         }
     }
 
-    pub(crate) fn count<B>(&self, buf: &[u8], builder: &mut B)
-    where
-        B: StringBuilderLike,
-    {
-        match self.tag {
-            Tag::Npm => self.npm().count(buf, builder),
-            Tag::LocalTarball => builder.count(self.local_tarball().slice(buf)),
-            Tag::Folder => builder.count(self.folder().slice(buf)),
-            Tag::RemoteTarball => builder.count(self.remote_tarball().slice(buf)),
-            Tag::Workspace => builder.count(self.workspace().slice(buf)),
-            Tag::Symlink => builder.count(self.symlink().slice(buf)),
-            Tag::SingleFileModule => builder.count(self.single_file_module().slice(buf)),
-            Tag::Git => self.git().count(buf, builder),
-            Tag::Github => self.github().count(buf, builder),
-            _ => {}
-        }
-    }
-
     /// Named `clone_into` (not `clone`) to avoid shadowing `Clone::clone` now
     /// that `ResolutionType: Clone + Copy`.
     pub(crate) fn clone_into<B>(&self, buf: &[u8], builder: &mut B) -> Self
     where
         B: StringBuilderLike,
     {
-        let value = match self.tag {
-            Tag::Npm => value_init(TaggedValue::Npm(self.npm().clone(buf, builder))),
-            Tag::LocalTarball => value_init(TaggedValue::LocalTarball(
-                builder.append::<String>(self.local_tarball().slice(buf)),
+        let value = match self.kind() {
+            Kind::Npm(npm) => value_init(TaggedValue::Npm(npm.clone(buf, builder))),
+            Kind::LocalTarball(tarball) => value_init(TaggedValue::LocalTarball(
+                builder.append::<String>(tarball.slice(buf)),
             )),
-            Tag::Folder => value_init(TaggedValue::Folder(
-                builder.append::<String>(self.folder().slice(buf)),
+            Kind::Folder(folder) => value_init(TaggedValue::Folder(
+                builder.append::<String>(folder.slice(buf)),
             )),
-            Tag::RemoteTarball => value_init(TaggedValue::RemoteTarball(
-                builder.append::<String>(self.remote_tarball().slice(buf)),
+            Kind::RemoteTarball(tarball) => value_init(TaggedValue::RemoteTarball(
+                builder.append::<String>(tarball.slice(buf)),
             )),
-            Tag::Workspace => value_init(TaggedValue::Workspace(
-                builder.append::<String>(self.workspace().slice(buf)),
+            Kind::Workspace(workspace) => value_init(TaggedValue::Workspace(
+                builder.append::<String>(workspace.slice(buf)),
             )),
-            Tag::Symlink => value_init(TaggedValue::Symlink(
-                builder.append::<String>(self.symlink().slice(buf)),
+            Kind::Symlink(symlink) => value_init(TaggedValue::Symlink(
+                builder.append::<String>(symlink.slice(buf)),
             )),
-            Tag::SingleFileModule => value_init(TaggedValue::SingleFileModule(
-                builder.append::<String>(self.single_file_module().slice(buf)),
+            Kind::SingleFileModule(module) => value_init(TaggedValue::SingleFileModule(
+                builder.append::<String>(module.slice(buf)),
             )),
-            Tag::Git => value_init(TaggedValue::Git(self.git().clone(buf, builder))),
-            Tag::Github => value_init(TaggedValue::Github(self.github().clone(buf, builder))),
-            Tag::Root => value_init(TaggedValue::Root),
-            Tag::Uninitialized => value_init(TaggedValue::Uninitialized),
-            _ => panic!("Internal error: unexpected resolution tag: {}", self.tag.0),
+            Kind::Git(git) => value_init(TaggedValue::Git(git.clone(buf, builder))),
+            Kind::Github(github) => value_init(TaggedValue::Github(github.clone(buf, builder))),
+            Kind::Root => value_init(TaggedValue::Root),
+            Kind::Uninitialized => value_init(TaggedValue::Uninitialized),
+            Kind::Unknown => panic!("Internal error: unexpected resolution tag: {}", self.tag.0),
         };
         Self {
             tag: self.tag,
@@ -447,21 +459,19 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
     }
 
     pub(crate) fn copy(&self) -> Self {
-        match self.tag {
-            Tag::Npm => Self::init(TaggedValue::Npm(*self.npm())),
-            Tag::LocalTarball => Self::init(TaggedValue::LocalTarball(*self.local_tarball())),
-            Tag::Folder => Self::init(TaggedValue::Folder(*self.folder())),
-            Tag::RemoteTarball => Self::init(TaggedValue::RemoteTarball(*self.remote_tarball())),
-            Tag::Workspace => Self::init(TaggedValue::Workspace(*self.workspace())),
-            Tag::Symlink => Self::init(TaggedValue::Symlink(*self.symlink())),
-            Tag::SingleFileModule => {
-                Self::init(TaggedValue::SingleFileModule(*self.single_file_module()))
-            }
-            Tag::Git => Self::init(TaggedValue::Git(*self.git())),
-            Tag::Github => Self::init(TaggedValue::Github(*self.github())),
-            Tag::Root => Self::init(TaggedValue::Root),
-            Tag::Uninitialized => Self::init(TaggedValue::Uninitialized),
-            _ => panic!("Internal error: unexpected resolution tag: {}", self.tag.0),
+        match self.kind() {
+            Kind::Npm(npm) => Self::init(TaggedValue::Npm(*npm)),
+            Kind::LocalTarball(tarball) => Self::init(TaggedValue::LocalTarball(*tarball)),
+            Kind::Folder(folder) => Self::init(TaggedValue::Folder(*folder)),
+            Kind::RemoteTarball(tarball) => Self::init(TaggedValue::RemoteTarball(*tarball)),
+            Kind::Workspace(workspace) => Self::init(TaggedValue::Workspace(*workspace)),
+            Kind::Symlink(symlink) => Self::init(TaggedValue::Symlink(*symlink)),
+            Kind::SingleFileModule(module) => Self::init(TaggedValue::SingleFileModule(*module)),
+            Kind::Git(git) => Self::init(TaggedValue::Git(*git)),
+            Kind::Github(github) => Self::init(TaggedValue::Github(*github)),
+            Kind::Root => Self::init(TaggedValue::Root),
+            Kind::Uninitialized => Self::init(TaggedValue::Uninitialized),
+            Kind::Unknown => panic!("Internal error: unexpected resolution tag: {}", self.tag.0),
         }
     }
 
@@ -541,7 +551,7 @@ impl<SemverInt: VersionInt> ResolutionType<SemverInt> {
     }
 }
 
-// Local alias for the `bun_semver::StringBuilder` trait (`count` + `append<T>`),
+// Local alias for the `bun_semver::StringBuilder` trait (`append<T>`),
 // kept so dependents that named `resolution::StringBuilderLike` still resolve.
 pub use bun_semver::StringBuilder as StringBuilderLike;
 
@@ -555,36 +565,26 @@ impl<'a, SemverInt: VersionInt> fmt::Display for StorePathFormatter<'a, SemverIn
     fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
         let string_buf = self.string_buf;
         let res = self.res;
-        match res.tag {
-            Tag::Root => writer.write_str("root"),
-            Tag::Npm => write!(writer, "{}", res.npm().version.fmt(string_buf)),
-            Tag::LocalTarball => {
-                write!(writer, "{}", res.local_tarball().fmt_store_path(string_buf))
+        match res.kind() {
+            Kind::Root => writer.write_str("root"),
+            Kind::Npm(npm) => write!(writer, "{}", npm.version.fmt(string_buf)),
+            Kind::LocalTarball(tarball) => {
+                write!(writer, "{}", tarball.fmt_store_path(string_buf))
             }
-            Tag::RemoteTarball => {
-                write!(
-                    writer,
-                    "{}",
-                    fmt_store_url(res.remote_tarball().slice(string_buf))
-                )
+            Kind::RemoteTarball(tarball) => {
+                write!(writer, "{}", fmt_store_url(tarball.slice(string_buf)))
             }
-            Tag::Folder => write!(writer, "{}", res.folder().fmt_store_path(string_buf)),
-            Tag::Git => write!(writer, "{}", res.git().fmt_store_path("git+", string_buf)),
-            Tag::Github => {
-                write!(
-                    writer,
-                    "{}",
-                    res.github().fmt_store_path("github+", string_buf)
-                )
+            Kind::Folder(folder) => write!(writer, "{}", folder.fmt_store_path(string_buf)),
+            Kind::Git(git) => write!(writer, "{}", git.fmt_store_path("git+", string_buf)),
+            Kind::Github(github) => {
+                write!(writer, "{}", github.fmt_store_path("github+", string_buf))
             }
-            Tag::Workspace => write!(writer, "{}", res.workspace().fmt_store_path(string_buf)),
-            Tag::Symlink => write!(writer, "{}", res.symlink().fmt_store_path(string_buf)),
-            Tag::SingleFileModule => {
-                write!(
-                    writer,
-                    "{}",
-                    res.single_file_module().fmt_store_path(string_buf)
-                )
+            Kind::Workspace(workspace) => {
+                write!(writer, "{}", workspace.fmt_store_path(string_buf))
+            }
+            Kind::Symlink(symlink) => write!(writer, "{}", symlink.fmt_store_path(string_buf)),
+            Kind::SingleFileModule(module) => {
+                write!(writer, "{}", module.fmt_store_path(string_buf))
             }
             _ => Ok(()),
         }
@@ -665,6 +665,11 @@ impl fmt::Display for StoreURLFormatter<'_> {
     }
 }
 
+/// `tarball` is as package.json spells it.
+fn local_tarball_path<'a>(tarball: &'a String, buf: &'a [u8]) -> Cow<'a, [u8]> {
+    bun_paths::portable::from_portable_rooted(tarball.slice(buf))
+}
+
 pub struct URLFormatter<'a, SemverInt: VersionInt> {
     resolution: &'a ResolutionType<SemverInt>,
 
@@ -684,38 +689,38 @@ impl<'a, SemverInt: VersionInt> URLFormatter<'a, SemverInt> {
     {
         let buf = self.buf;
         let res = self.resolution;
-        match res.tag {
-            Tag::Npm => writer.write_all(res.npm().url.slice(buf)),
-            Tag::LocalTarball => write!(
+        match res.kind() {
+            Kind::Npm(npm) => writer.write_all(npm.url.slice(buf)),
+            Kind::LocalTarball(tarball) => write!(
                 writer,
                 "{}",
                 fmt_path(
-                    &res.local_tarball_path(buf),
+                    &local_tarball_path(tarball, buf),
                     PathFormatOptions {
                         path_sep: PathSep::Posix,
                         ..Default::default()
                     },
                 )
             ),
-            Tag::Folder => writer.write_all(res.folder().slice(buf)),
-            Tag::RemoteTarball => writer.write_all(res.remote_tarball().slice(buf)),
+            Kind::Folder(folder) => writer.write_all(folder.slice(buf)),
+            Kind::RemoteTarball(tarball) => writer.write_all(tarball.slice(buf)),
             // `Repository::format_as` still goes through `fmt::Write`
             // (and uses `BStr` internally); git/github URLs are ASCII in
             // practice so byte-exactness is preserved. A follow-up shard owns
             // `repository.rs` if that ever needs a byte-level path too.
-            Tag::Git => write!(writer, "{}", res.git().fmt("git+", buf)),
-            Tag::Github => write!(writer, "{}", res.github().fmt("github:", buf)),
-            Tag::Workspace => {
+            Kind::Git(git) => write!(writer, "{}", git.fmt("git+", buf)),
+            Kind::Github(github) => write!(writer, "{}", github.fmt("github:", buf)),
+            Kind::Workspace(workspace) => {
                 writer.write_all(b"workspace:")?;
-                writer.write_all(res.workspace().slice(buf))
+                writer.write_all(workspace.slice(buf))
             }
-            Tag::Symlink => {
+            Kind::Symlink(symlink) => {
                 writer.write_all(b"link:")?;
-                writer.write_all(res.symlink().slice(buf))
+                writer.write_all(symlink.slice(buf))
             }
-            Tag::SingleFileModule => {
+            Kind::SingleFileModule(module) => {
                 writer.write_all(b"module:")?;
-                writer.write_all(res.single_file_module().slice(buf))
+                writer.write_all(module.slice(buf))
             }
             _ => Ok(()),
         }
@@ -730,35 +735,29 @@ impl<'a, SemverInt: VersionInt> fmt::Display for URLFormatter<'a, SemverInt> {
     fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
         let buf = self.buf;
         let res = self.resolution;
-        match res.tag {
-            Tag::Npm => write!(writer, "{}", BStr::new(res.npm().url.slice(buf))),
-            Tag::LocalTarball => fmt_path(
-                &res.local_tarball_path(buf),
+        match res.kind() {
+            Kind::Npm(npm) => write!(writer, "{}", BStr::new(npm.url.slice(buf))),
+            Kind::LocalTarball(tarball) => fmt_path(
+                &local_tarball_path(tarball, buf),
                 PathFormatOptions {
                     path_sep: PathSep::Posix,
                     ..Default::default()
                 },
             )
             .fmt(writer),
-            Tag::Folder => write!(writer, "{}", BStr::new(res.folder().slice(buf))),
-            Tag::RemoteTarball => {
-                write!(writer, "{}", BStr::new(res.remote_tarball().slice(buf)))
+            Kind::Folder(folder) => write!(writer, "{}", BStr::new(folder.slice(buf))),
+            Kind::RemoteTarball(tarball) => {
+                write!(writer, "{}", BStr::new(tarball.slice(buf)))
             }
-            Tag::Git => res.git().format_as("git+", buf, writer),
-            Tag::Github => res.github().format_as("github:", buf, writer),
-            Tag::Workspace => {
-                write!(
-                    writer,
-                    "workspace:{}",
-                    BStr::new(res.workspace().slice(buf))
-                )
+            Kind::Git(git) => git.format_as("git+", buf, writer),
+            Kind::Github(github) => github.format_as("github:", buf, writer),
+            Kind::Workspace(workspace) => {
+                write!(writer, "workspace:{}", BStr::new(workspace.slice(buf)))
             }
-            Tag::Symlink => write!(writer, "link:{}", BStr::new(res.symlink().slice(buf))),
-            Tag::SingleFileModule => write!(
-                writer,
-                "module:{}",
-                BStr::new(res.single_file_module().slice(buf))
-            ),
+            Kind::Symlink(symlink) => write!(writer, "link:{}", BStr::new(symlink.slice(buf))),
+            Kind::SingleFileModule(module) => {
+                write!(writer, "module:{}", BStr::new(module.slice(buf)))
+            }
             _ => Ok(()),
         }
     }
@@ -771,10 +770,10 @@ pub struct Formatter<'a, SemverInt: VersionInt> {
 }
 
 impl<'a, SemverInt: VersionInt> Formatter<'a, SemverInt> {
-    fn local_tarball(&self) -> Cow<'a, [u8]> {
+    fn local_tarball(&self, tarball: &'a String) -> Cow<'a, [u8]> {
         match self.path_sep {
-            PathSep::Any => self.resolution.local_tarball().slice(self.buf).into(),
-            PathSep::Auto | PathSep::Posix => self.resolution.local_tarball_path(self.buf),
+            PathSep::Any => tarball.slice(self.buf).into(),
+            PathSep::Auto | PathSep::Posix => local_tarball_path(tarball, self.buf),
         }
     }
 
@@ -787,40 +786,40 @@ impl<'a, SemverInt: VersionInt> Formatter<'a, SemverInt> {
     {
         let buf = self.buf;
         let res = self.resolution;
-        match res.tag {
-            Tag::Npm => write!(writer, "{}", res.npm().version.fmt(buf)),
-            Tag::LocalTarball => write!(
+        match res.kind() {
+            Kind::Npm(npm) => write!(writer, "{}", npm.version.fmt(buf)),
+            Kind::LocalTarball(tarball) => write!(
                 writer,
                 "{}",
                 fmt_path(
-                    &self.local_tarball(),
+                    &self.local_tarball(tarball),
                     PathFormatOptions {
                         path_sep: self.path_sep,
                         ..Default::default()
                     },
                 )
             ),
-            Tag::Folder => write!(
+            Kind::Folder(folder) => write!(
                 writer,
                 "{}",
                 fmt_path(
-                    res.folder().slice(buf),
+                    folder.slice(buf),
                     PathFormatOptions {
                         path_sep: self.path_sep,
                         ..Default::default()
                     },
                 )
             ),
-            Tag::RemoteTarball => writer.write_all(res.remote_tarball().slice(buf)),
-            Tag::Git => write!(writer, "{}", res.git().fmt("git+", buf)),
-            Tag::Github => write!(writer, "{}", res.github().fmt("github:", buf)),
-            Tag::Workspace => {
+            Kind::RemoteTarball(tarball) => writer.write_all(tarball.slice(buf)),
+            Kind::Git(git) => write!(writer, "{}", git.fmt("git+", buf)),
+            Kind::Github(github) => write!(writer, "{}", github.fmt("github:", buf)),
+            Kind::Workspace(workspace) => {
                 writer.write_all(b"workspace:")?;
                 write!(
                     writer,
                     "{}",
                     fmt_path(
-                        res.workspace().slice(buf),
+                        workspace.slice(buf),
                         PathFormatOptions {
                             path_sep: self.path_sep,
                             ..Default::default()
@@ -828,13 +827,13 @@ impl<'a, SemverInt: VersionInt> Formatter<'a, SemverInt> {
                     )
                 )
             }
-            Tag::Symlink => {
+            Kind::Symlink(symlink) => {
                 writer.write_all(b"link:")?;
                 write!(
                     writer,
                     "{}",
                     fmt_path(
-                        res.symlink().slice(buf),
+                        symlink.slice(buf),
                         PathFormatOptions {
                             path_sep: self.path_sep,
                             ..Default::default()
@@ -842,9 +841,9 @@ impl<'a, SemverInt: VersionInt> Formatter<'a, SemverInt> {
                     )
                 )
             }
-            Tag::SingleFileModule => {
+            Kind::SingleFileModule(module) => {
                 writer.write_all(b"module:")?;
-                writer.write_all(res.single_file_module().slice(buf))
+                writer.write_all(module.slice(buf))
             }
             _ => Ok(()),
         }
@@ -857,56 +856,54 @@ impl<'a, SemverInt: VersionInt> fmt::Display for Formatter<'a, SemverInt> {
     fn fmt(&self, writer: &mut fmt::Formatter<'_>) -> fmt::Result {
         let buf = self.buf;
         let res = self.resolution;
-        match res.tag {
-            Tag::Npm => res.npm().version.fmt(buf).fmt(writer),
-            Tag::LocalTarball => fmt_path(
-                &self.local_tarball(),
+        match res.kind() {
+            Kind::Npm(npm) => npm.version.fmt(buf).fmt(writer),
+            Kind::LocalTarball(tarball) => fmt_path(
+                &self.local_tarball(tarball),
                 PathFormatOptions {
                     path_sep: self.path_sep,
                     ..Default::default()
                 },
             )
             .fmt(writer),
-            Tag::Folder => fmt_path(
-                res.folder().slice(buf),
+            Kind::Folder(folder) => fmt_path(
+                folder.slice(buf),
                 PathFormatOptions {
                     path_sep: self.path_sep,
                     ..Default::default()
                 },
             )
             .fmt(writer),
-            Tag::RemoteTarball => {
-                write!(writer, "{}", BStr::new(res.remote_tarball().slice(buf)))
+            Kind::RemoteTarball(tarball) => {
+                write!(writer, "{}", BStr::new(tarball.slice(buf)))
             }
-            Tag::Git => res.git().format_as("git+", buf, writer),
-            Tag::Github => res.github().format_as("github:", buf, writer),
-            Tag::Workspace => write!(
+            Kind::Git(git) => git.format_as("git+", buf, writer),
+            Kind::Github(github) => github.format_as("github:", buf, writer),
+            Kind::Workspace(workspace) => write!(
                 writer,
                 "workspace:{}",
                 fmt_path(
-                    res.workspace().slice(buf),
+                    workspace.slice(buf),
                     PathFormatOptions {
                         path_sep: self.path_sep,
                         ..Default::default()
                     },
                 )
             ),
-            Tag::Symlink => write!(
+            Kind::Symlink(symlink) => write!(
                 writer,
                 "link:{}",
                 fmt_path(
-                    res.symlink().slice(buf),
+                    symlink.slice(buf),
                     PathFormatOptions {
                         path_sep: self.path_sep,
                         ..Default::default()
                     },
                 )
             ),
-            Tag::SingleFileModule => write!(
-                writer,
-                "module:{}",
-                BStr::new(res.single_file_module().slice(buf))
-            ),
+            Kind::SingleFileModule(module) => {
+                write!(writer, "module:{}", BStr::new(module.slice(buf)))
+            }
             _ => Ok(()),
         }
     }
@@ -922,43 +919,26 @@ impl<'a, SemverInt: VersionInt> fmt::Display for DebugFormatter<'a, SemverInt> {
         writer.write_str("Resolution{ .")?;
         writer.write_str(self.resolution.tag.name().unwrap_or("invalid"))?;
         writer.write_str(" = ")?;
-        match self.resolution.tag {
-            Tag::Npm => self.resolution.npm().version.fmt(self.buf).fmt(writer)?,
-            Tag::LocalTarball => write!(
-                writer,
-                "{}",
-                BStr::new(self.resolution.local_tarball().slice(self.buf))
-            )?,
-            Tag::Folder => write!(
-                writer,
-                "{}",
-                BStr::new(self.resolution.folder().slice(self.buf))
-            )?,
-            Tag::RemoteTarball => write!(
-                writer,
-                "{}",
-                BStr::new(self.resolution.remote_tarball().slice(self.buf))
-            )?,
-            Tag::Git => self.resolution.git().format_as("git+", self.buf, writer)?,
-            Tag::Github => self
-                .resolution
-                .github()
-                .format_as("github:", self.buf, writer)?,
-            Tag::Workspace => write!(
-                writer,
-                "workspace:{}",
-                BStr::new(self.resolution.workspace().slice(self.buf))
-            )?,
-            Tag::Symlink => write!(
-                writer,
-                "link:{}",
-                BStr::new(self.resolution.symlink().slice(self.buf))
-            )?,
-            Tag::SingleFileModule => write!(
-                writer,
-                "module:{}",
-                BStr::new(self.resolution.single_file_module().slice(self.buf))
-            )?,
+        match self.resolution.kind() {
+            Kind::Npm(npm) => npm.version.fmt(self.buf).fmt(writer)?,
+            Kind::LocalTarball(tarball) => {
+                write!(writer, "{}", BStr::new(tarball.slice(self.buf)))?
+            }
+            Kind::Folder(folder) => write!(writer, "{}", BStr::new(folder.slice(self.buf)))?,
+            Kind::RemoteTarball(tarball) => {
+                write!(writer, "{}", BStr::new(tarball.slice(self.buf)))?
+            }
+            Kind::Git(git) => git.format_as("git+", self.buf, writer)?,
+            Kind::Github(github) => github.format_as("github:", self.buf, writer)?,
+            Kind::Workspace(workspace) => {
+                write!(writer, "workspace:{}", BStr::new(workspace.slice(self.buf)))?
+            }
+            Kind::Symlink(symlink) => {
+                write!(writer, "link:{}", BStr::new(symlink.slice(self.buf)))?
+            }
+            Kind::SingleFileModule(module) => {
+                write!(writer, "module:{}", BStr::new(module.slice(self.buf)))?
+            }
             _ => writer.write_str("{}")?,
         }
         writer.write_str(" }")

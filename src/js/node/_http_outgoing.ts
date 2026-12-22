@@ -6,7 +6,16 @@ const { validateString } = require("internal/validators");
 const { isUint8Array } = require("node:util/types");
 const { deprecate } = require("internal/util/deprecate");
 const { getDefaultHighWaterMark } = require("internal/streams/state");
-const { kOutHeaders, kNeedDrain, utcDate } = require("internal/http");
+const {
+  kOutHeaders,
+  kNeedDrain,
+  kError,
+  kFailHeldWrites,
+  kFinishesWithoutLastWrite,
+  utcDate,
+  RE_CONN_CLOSE,
+  replaceInvalidHeaderChars,
+} = require("internal/http");
 const {
   validateHeaderName,
   validateHeaderValue,
@@ -14,7 +23,6 @@ const {
   chunkExpression: RE_TE_CHUNKED,
   isLenient,
 } = require("node:_http_common");
-const { FakeSocket } = require("internal/http/FakeSocket");
 const EE = require("node:events");
 
 const ObjectDefineProperty = Object.defineProperty;
@@ -23,6 +31,11 @@ const ObjectValues = Object.values;
 const ObjectHasOwn = Object.hasOwn;
 const ArrayIsArray = Array.isArray;
 const MathFloor = Math.floor;
+const BufferFrom = Buffer.from as (text: string) => Buffer;
+const BufferPrototypeToString = Buffer.prototype.toString;
+const RegExpPrototypeExec = RegExp.prototype.exec;
+const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
 
 // kOutHeaders is keyed by the lowercased header name, so every setHeader /
 // getHeader / hasHeader / removeHeader lowercases its argument. For the
@@ -117,13 +130,12 @@ const kChunkedLength = Symbol("kChunkedLength");
 const kUniqueHeaders = Symbol("kUniqueHeaders");
 const kBytesWritten = Symbol("kBytesWritten");
 const kErrored = Symbol("errored");
+const kEndCallbacks = Symbol("kEndCallbacks");
 const kHighWaterMark = Symbol("kHighWaterMark");
 const kRejectNonStandardBodyWrites = Symbol("kRejectNonStandardBodyWrites");
 const kLenientValidation = Symbol("kLenientValidation");
 
 const nop = () => {};
-
-const RE_CONN_CLOSE = /(?:^|\W)close(?:$|\W)/i;
 
 // isCookieField performs a case-insensitive comparison of a provided string
 // against the word "cookie." As of V8 6.6 this is faster than handrolling or
@@ -134,6 +146,37 @@ function isCookieField(s) {
 
 function isContentDispositionField(s) {
   return s.length === 19 && s.toLowerCase() === "content-disposition";
+}
+
+const RE_BEYOND_LATIN1 = /[\u0100-\uffff]/;
+const RE_UTF8 = /^utf-?8$/i;
+// On the entry of outputData that starts with a head that may be beyond Latin-1.
+const kStartsWithHead = Symbol("kStartsWithHead");
+
+function matches(pattern: RegExp, text: unknown): boolean {
+  return typeof text === "string" && RegExpPrototypeExec.$call(pattern, text) !== null;
+}
+
+// storeHeader() only sees the bytes, so a character that is not one is checked here.
+function latin1BytesOf(key: string, value: string, validate: boolean, lenient: boolean): Buffer {
+  if (matches(RE_BEYOND_LATIN1, value)) {
+    if (validate) throw $ERR_INVALID_CHAR("header content", key);
+    value = replaceInvalidHeaderChars(value, lenient, false);
+  }
+  return Buffer.from(value, "latin1");
+}
+
+// processHeader() decodes a Content-Disposition as UTF-8. A line of the head that Latin-1 cannot hold is always sent as UTF-8.
+function encodeHeadIn(data: string, encoding: unknown, socket: any): string {
+  encoding ||= socket?._writableState?.defaultEncoding;
+  if (!encoding || matches(RE_UTF8, encoding)) return data;
+  let head = "";
+  let start = 0;
+  for (let end: number; (end = StringPrototypeIndexOf.$call(data, "\r\n", start)) > start; start = end + 2) {
+    const line = StringPrototypeSlice.$call(data, start, end + 2);
+    head += matches(RE_BEYOND_LATIN1, line) ? BufferPrototypeToString.$call(BufferFrom(line), "latin1") : line;
+  }
+  return head + StringPrototypeSlice.$call(data, start);
 }
 
 function OutgoingMessage(options) {
@@ -249,7 +292,8 @@ ObjectDefineProperty(OutgoingMessage.prototype, "closed", {
 ObjectDefineProperty(OutgoingMessage.prototype, "writableFinished", {
   __proto__: null,
   get() {
-    return this.finished && this.outputSize === 0 && (!this[kSocket] || this[kSocket].writableLength === 0);
+    // The socket stand-ins of serverless adapters have no writableLength.
+    return this.finished && this.outputSize === 0 && (!this[kSocket] || !this[kSocket].writableLength);
   },
 });
 
@@ -334,33 +378,68 @@ OutgoingMessage.prototype.cork = function cork() {
 
 OutgoingMessage.prototype.uncork = function uncork() {
   this[kCorked]--;
-  if (this[kSocket]) {
-    this[kSocket].uncork();
-  }
-
-  if (this[kCorked] || this[kChunkedBuffer].length === 0) {
-    return;
-  }
-
-  const len = this[kChunkedLength];
-  const buf = this[kChunkedBuffer];
-
-  $assert(this.chunkedEncoding);
-
-  let callbacks;
-  this._send(len.toString(16), "latin1", null);
-  this._send(crlf_buf, null, null);
-  for (let n = 0; n < buf.length; n += 3) {
-    this._send(buf[n + 0], buf[n + 1], null);
-    if (buf[n + 2]) {
-      callbacks ??= [];
-      callbacks.push(buf[n + 2]);
+  const socket = this[kSocket];
+  try {
+    if (this[kCorked] || this[kChunkedBuffer].length === 0) {
+      return;
     }
-  }
-  this._send(crlf_buf, null, callbacks?.length ? runChunkCallbacks.bind(undefined, callbacks) : null);
 
-  this[kChunkedBuffer].length = 0;
-  this[kChunkedLength] = 0;
+    const len = this[kChunkedLength];
+    const buf = this[kChunkedBuffer];
+    if (this.destroyed || socket?.destroyed) {
+      failCorkedChunks(this, this[kErrored] || socket?._writableState?.errored || $ERR_STREAM_DESTROYED("write"));
+      return;
+    }
+
+    $assert(this.chunkedEncoding);
+
+    // Node emits 'drain' at the end of uncork(), where a listener that is added after uncork() returns misses it.
+    if (this[kNeedDrain]) process.nextTick(emitDrainIfFlushedNT, this);
+
+    let callbacks;
+    this._send(len.toString(16), "latin1", null);
+    this._send(crlf_buf, null, null);
+    for (let n = 0; n < buf.length; n += 3) {
+      this._send(buf[n + 0], buf[n + 1], null);
+      if (buf[n + 2]) {
+        callbacks ??= [];
+        callbacks.push(buf[n + 2]);
+      }
+    }
+    this._send(crlf_buf, null, callbacks?.length ? runChunkCallbacks.bind(undefined, callbacks) : null);
+
+    this[kChunkedBuffer].length = 0;
+    this[kChunkedLength] = 0;
+  } finally {
+    socket?.uncork();
+  }
+};
+
+function failCorkedChunks(msg, err) {
+  const buf = msg[kChunkedBuffer];
+  for (let n = 2; n < buf.length; n += 3) {
+    if (buf[n] !== nop) process.nextTick(buf[n], err);
+  }
+  buf.length = 0;
+  msg[kChunkedLength] = 0;
+}
+
+// Fails the callbacks of what the message holds and can't send any more. Node drops them.
+OutgoingMessage.prototype[kFailHeldWrites] = function (err?) {
+  const held = this.outputData;
+  if (held.length === 0 && this[kChunkedBuffer].length === 0) return false;
+  err ??= $ERR_STREAM_DESTROYED("write");
+  // None of this reached the socket, so a last write among it doesn't complete the message.
+  this[kFinishesWithoutLastWrite] = false;
+  failCorkedChunks(this, err);
+  this.outputData = [];
+  this._onPendingData(-this.outputSize);
+  this.outputSize = 0;
+  for (let i = 0; i < held.length; i++) {
+    const callback = held[i].callback;
+    if (typeof callback === "function") process.nextTick(callback, err);
+  }
+  return true;
 };
 
 function runChunkCallbacks(callbacks, err) {
@@ -422,12 +501,22 @@ OutgoingMessage.prototype._send = function _send(data, encoding, callback, byteL
     // See: /test/parallel/test-http-outgoing-message-inheritance.js
     if (typeof data === "string" && (encoding === "utf8" || encoding === "latin1" || !encoding)) {
       data = header + data;
+      if (matches(RE_BEYOND_LATIN1, header)) {
+        this._headerSent = true;
+        data = encodeHeadIn(data, encoding, this[kSocket]);
+        const queued = this.outputData.length;
+        const ret = this._writeRaw(data, encoding, callback, byteLength);
+        const entry = this.outputData[queued];
+        if (entry?.data === data) entry[kStartsWithHead] = true;
+        return ret;
+      }
     } else {
       this.outputData.unshift({
         data: header,
         encoding: "latin1",
         callback: null,
       });
+      if (matches(RE_BEYOND_LATIN1, header)) this.outputData[0][kStartsWithHead] = true;
       this.outputSize += header.length;
       this._onPendingData(header.length);
     }
@@ -439,18 +528,20 @@ OutgoingMessage.prototype._send = function _send(data, encoding, callback, byteL
 OutgoingMessage.prototype._writeRaw = _writeRaw;
 function _writeRaw(this: any, data, encoding, callback, _size?) {
   const conn = this[kSocket];
-  if (conn?.destroyed) {
-    // The socket was destroyed. If we're still trying to write to it,
-    // then we haven't gotten the 'close' event yet.
-    return false;
-  }
-
   if (typeof encoding === "function") {
     callback = encoding;
     encoding = null;
   }
 
-  if (conn && conn._httpMessage === this && conn.writable) {
+  if (conn?.destroyed) {
+    // The socket was destroyed. If we're still trying to write to it,
+    // then we haven't gotten the 'close' event yet.
+    if (typeof callback === "function") process.nextTick(callback, conn.errored ?? $ERR_STREAM_DESTROYED("write"));
+    return false;
+  }
+
+  // A socket whose last write failed takes this one too, and fails its callback before it closes.
+  if (conn && conn._httpMessage === this && (conn.writable || conn.errored)) {
     // There might be pending data in the this.output buffer.
     if (this.outputData.length) {
       this._flushOutput(conn);
@@ -466,7 +557,7 @@ function _writeRaw(this: any, data, encoding, callback, _size?) {
 }
 
 OutgoingMessage.prototype._storeHeader = _storeHeader;
-function _storeHeader(this: any, firstLine, headers) {
+function _storeHeader(this: any, firstLine, headers, trailerHeaderChecked = false) {
   // firstLine in the case of request is: 'GET /index.html HTTP/1.1\r\n'
   // in the case of response it is: 'HTTP/1.1 200 OK\r\n'
   const state = {
@@ -590,7 +681,7 @@ function _storeHeader(this: any, firstLine, headers) {
   // message will be terminated by the first empty line after the
   // header fields, regardless of the header fields present in the
   // message, and thus cannot contain a message body or 'trailers'.
-  if (this.chunkedEncoding !== true && state.trailer) {
+  if (this.chunkedEncoding !== true && state.trailer && !trailerHeaderChecked) {
     throw $ERR_HTTP_TRAILER_INVALID();
   }
 
@@ -604,19 +695,24 @@ function _storeHeader(this: any, firstLine, headers) {
 
 function processHeader(self, state, key, value, validate, lenient) {
   if (validate) validateHeaderName(key);
+  // An array or another object can have changed since setHeader() checked it.
+  const canChange = $isObject(value);
 
   // If key is content-disposition and there is content-length
   // encode the value in latin1
   // https://www.rfc-editor.org/rfc/rfc6266#section-4.3
   // Refs: https://github.com/nodejs/node/pull/46528
   if (isContentDispositionField(key) && self._contentLength) {
+    // A proxy agent renders a queued head again and puts it in the first entry.
+    const queuedHead = self.outputData?.[0];
+    if (queuedHead) queuedHead[kStartsWithHead] = true;
     // The value could be an array here
     if (ArrayIsArray(value)) {
       for (let i = 0; i < value.length; i++) {
-        value[i] = Buffer.from(value[i], "latin1");
+        value[i] = latin1BytesOf(key, value[i], validate, lenient);
       }
     } else {
-      value = Buffer.from(value, "latin1");
+      value = latin1BytesOf(key, value, validate, lenient);
     }
   }
 
@@ -628,12 +724,12 @@ function processHeader(self, state, key, value, validate, lenient) {
     ) {
       // Retain for(;;) loop for performance reasons
       // Refs: https://github.com/nodejs/node/pull/30958
-      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient);
+      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient, canChange);
       return;
     }
     value = value.join("; ");
   }
-  storeHeader(self, state, key, value, validate, lenient);
+  storeHeader(self, state, key, value, validate, lenient, canChange);
 }
 
 // Same as node's three-argument validateHeaderValue in _http_outgoing.js: the lenient flag
@@ -648,10 +744,15 @@ function validateHeaderValueLenient(name, value, lenient) {
   }
 }
 
-function storeHeader(self, state, key, value, validate, lenient) {
+function storeHeader(self, state, key, value, validate, lenient, canChange) {
   if (validate) validateHeaderValueLenient(key, value, lenient);
-  state.header += key + ": " + value + "\r\n";
-  matchHeader(self, state, key, value);
+  let text = "" + value;
+  if (canChange && checkInvalidHeaderChar(text, lenient)) {
+    text = replaceInvalidHeaderChars(text, lenient, isContentDispositionField(key) && !!self._contentLength);
+  }
+  state.header += key + ": " + text + "\r\n";
+  // Node always passes `value`, but an object can convert to another text the second time.
+  matchHeader(self, state, key, canChange ? text : value);
 }
 
 function matchHeader(self, state, field, value) {
@@ -755,12 +856,12 @@ OutgoingMessage.prototype.appendHeader = function appendHeader(name, value) {
     throw $ERR_HTTP_HEADERS_SENT("append");
   }
   const field = validatedLowercaseHeaderName(name);
-  validateHeaderValueLenient(name, value, this._isLenientHeaderValidation());
 
   const headers = this[kOutHeaders];
   if (headers === null || !headers[field]) {
     return this.setHeader(name, value);
   }
+  validateHeaderValueLenient(name, value, this._isLenientHeaderValidation());
 
   // Prepare the field for appending, if required
   if (!ArrayIsArray(headers[field][1])) {
@@ -954,7 +1055,8 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
 
   let len;
 
-  if (msg.strictContentLength) {
+  const countsBytes = msg.strictContentLength;
+  if (countsBytes) {
     len ??= typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
 
     const contentLength = msg._contentLength;
@@ -964,8 +1066,6 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
     ) {
       throw $ERR_HTTP_CONTENT_LENGTH_MISMATCH(len + msg[kBytesWritten], contentLength);
     }
-
-    msg[kBytesWritten] += len;
   }
 
   if (!msg._header) {
@@ -975,6 +1075,7 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
     }
     msg._implicitHeader();
   }
+  if (countsBytes) msg[kBytesWritten] += len;
 
   if (!msg._hasBody) {
     if (msg[kRejectNonStandardBodyWrites]) {
@@ -987,6 +1088,12 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
     }
   }
 
+  // _writeRaw() drops a write to a destroyed socket along with its callback.
+  if (callback !== nop && msg[kSocket]?.destroyed) {
+    process.nextTick(callback, msg[kSocket]._writableState?.errored || $ERR_STREAM_DESTROYED("write"));
+    callback = nop;
+  }
+
   let msgSocket;
   if (!fromEnd && (msgSocket = msg.socket) && !msgSocket.writableCorked) {
     msgSocket.cork();
@@ -996,7 +1103,8 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
   let ret;
   if (msg.chunkedEncoding && chunk.length !== 0) {
     len ??= typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
-    if (msg[kCorked] && msg._headerSent) {
+    // After an uncork() too many the count is below zero, which in Node holds every later chunk back until end().
+    if (msg[kCorked] > 0 && msg._headerSent) {
       msg[kChunkedBuffer].push(chunk, encoding, callback);
       msg[kChunkedLength] += len;
       ret = msg[kChunkedLength] < msg[kHighWaterMark];
@@ -1041,27 +1149,53 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
     const valueLength = isArrayValue ? value.length : 0;
     if (isArrayValue && valueLength > 1 && (!this[kUniqueHeaders] || !this[kUniqueHeaders].has(field.toLowerCase()))) {
       for (let j = 0, l = valueLength; j < l; j++) {
-        if (checkInvalidHeaderChar(value[j], lenient)) {
+        const text = "" + value[j];
+        if (checkInvalidHeaderChar(text, lenient)) {
           throw $ERR_INVALID_CHAR("trailer content", field);
         }
-        this._trailer += field + ": " + value[j] + "\r\n";
+        this._trailer += field + ": " + text + "\r\n";
       }
     } else {
       if (isArrayValue) {
         value = value.join("; ");
       }
 
-      if (checkInvalidHeaderChar(value, lenient)) {
+      const text = "" + value;
+      if (checkInvalidHeaderChar(text, lenient)) {
         throw $ERR_INVALID_CHAR("trailer content", field);
       }
-      this._trailer += field + ": " + value + "\r\n";
+      this._trailer += field + ": " + text + "\r\n";
     }
   }
 };
 
-function onFinish(outmsg) {
-  if (outmsg?.socket?._hadError) return;
-  outmsg.emit("finish");
+function undoEnd(msg, corked, lengthBefore) {
+  if (!msg._header && msg._contentLength !== lengthBefore) msg._contentLength = lengthBefore;
+  corked?.uncork();
+}
+
+function queueEndCallback(msg, callback) {
+  msg.once("finish", callback);
+  (msg[kEndCallbacks] ??= []).push(callback);
+}
+
+// When the last write of a response fails there's no 'finish', and end() callbacks get the error like a Writable's.
+// A request does what it does in Node 26.3: it emits 'finish' unless its socket has reported an error or it was destroyed
+// with one, and end() callbacks never get one. HTTP clients like got end a request from a stream's final(callback),
+// where an error would end that stream, and they couldn't try again.
+function onFinish(outmsg, err?) {
+  const callbacks = outmsg[kEndCallbacks];
+  if (callbacks) outmsg[kEndCallbacks] = undefined;
+  const finishes = outmsg[kFinishesWithoutLastWrite];
+  const isRequest = finishes === undefined;
+  // The socket reports the error later than it fails the write, over TLS.
+  const isComplete = !err || (isRequest && !outmsg[kError]);
+  if ((finishes && outmsg[kSocket] && !outmsg._closed) || (isComplete && !outmsg.socket?._hadError)) {
+    return void outmsg.emit("finish");
+  }
+  if (!callbacks || isRequest) return;
+  err ??= outmsg[kErrored] ?? outmsg[kSocket]?.errored ?? $ERR_STREAM_DESTROYED("end");
+  for (let i = 0; i < callbacks.length; i++) callbacks[i](err);
 }
 
 OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
@@ -1074,6 +1208,7 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
     encoding = null;
   }
 
+  let corked;
   if (chunk) {
     if (this.finished) {
       onError(this, $ERR_STREAM_WRITE_AFTER_END(), typeof callback !== "function" ? nop : callback);
@@ -1081,14 +1216,20 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
     }
 
     if (this[kSocket]) {
-      this[kSocket].cork();
+      (corked = this[kSocket]).cork();
     }
 
-    write_(this, chunk, encoding, null, true);
+    const lengthBefore = this._contentLength;
+    try {
+      write_(this, chunk, encoding, null, true);
+    } catch (error) {
+      undoEnd(this, corked, lengthBefore);
+      throw error;
+    }
   } else if (this.finished) {
     if (typeof callback === "function") {
       if (!this.writableFinished) {
-        this.on("finish", callback);
+        queueEndCallback(this, callback);
       } else {
         callback($ERR_STREAM_ALREADY_FINISHED("end"));
       }
@@ -1096,26 +1237,43 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
     return this;
   } else if (!this._header) {
     if (this[kSocket]) {
-      this[kSocket].cork();
+      (corked = this[kSocket]).cork();
     }
 
+    const lengthBefore = this._contentLength;
     this._contentLength = 0;
-    this._implicitHeader();
+    try {
+      this._implicitHeader();
+    } catch (error) {
+      undoEnd(this, corked, lengthBefore);
+      throw error;
+    }
   }
 
-  if (typeof callback === "function") this.once("finish", callback);
+  if (typeof callback === "function") queueEndCallback(this, callback);
 
   let contentLength;
   if (strictContentLength(this) && this[kBytesWritten] !== (contentLength = this._contentLength)) {
+    // A short body can still be completed. One that is too long stays behind the cork.
+    if (this[kBytesWritten] < contentLength) corked?.uncork();
     throw $ERR_HTTP_CONTENT_LENGTH_MISMATCH(this[kBytesWritten], contentLength);
   }
 
+  // Flush buffered chunks before terminating the message.
+  if (this[kChunkedBuffer].length !== 0) {
+    this[kSocket]?.cork();
+    this[kCorked] = 1;
+    this.uncork();
+  }
+
   const finish = onFinish.bind(undefined, this);
+  // As in Node, a last write to a connection that was gone before end() doesn't complete the message or call the callback.
+  const lastWrite = this[kSocket]?.destroyed ? nop : finish;
 
   if (this._hasBody && this.chunkedEncoding) {
-    this._send("0\r\n" + this._trailer + "\r\n", "latin1", finish);
+    this._send("0\r\n" + this._trailer + "\r\n", "latin1", lastWrite);
   } else if (!this._headerSent || this.writableLength || chunk) {
-    this._send("", "latin1", finish);
+    this._send("", "latin1", lastWrite);
   } else {
     process.nextTick(finish);
   }
@@ -1169,18 +1327,23 @@ OutgoingMessage.prototype._flush = function _flush() {
   const socket = this[kSocket];
 
   if (socket?.writable) {
+    if (this[kNeedDrain]) process.nextTick(emitDrainIfFlushedNT, this);
     // There might be remaining data in this.output; write it out
     this._flushOutput(socket);
 
     if (this.finished) {
       // This is a queue to the server or client to bring in the next this.
       this._finish();
-    } else if (this[kNeedDrain] && this.writableLength === 0) {
-      this[kNeedDrain] = false;
-      this.emit("drain");
     }
   }
 };
+
+// Queued ahead of a flush: as in Node, 'drain' comes a tick later than the flush and before the callbacks of the writes it sent.
+function emitDrainIfFlushedNT(msg) {
+  if (!msg[kNeedDrain] || msg.writableLength !== 0) return;
+  msg[kNeedDrain] = false;
+  if (!msg.destroyed && !msg.finished) msg.emit("drain");
+}
 
 OutgoingMessage.prototype._flushOutput = function _flushOutput(socket) {
   const outputLength = this.outputData.length;
@@ -1192,7 +1355,8 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(socket) {
   // Retain for(;;) loop for performance reasons
   // Refs: https://github.com/nodejs/node/pull/30958
   for (let i = 0; i < outputLength; i++) {
-    const { data, encoding, callback } = outputData[i];
+    let { data, encoding, callback } = outputData[i];
+    if (typeof data === "string" && outputData[i][kStartsWithHead]) data = encodeHeadIn(data, encoding, socket);
     // Avoid any potential ref to Buffer in new generation from old generation
     outputData[i].data = null;
     ret = socket.write(data, encoding, callback);
@@ -1238,14 +1402,20 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headers", {
       if (val == null) {
         this[kOutHeaders] = null;
       } else if (typeof val === "object") {
-        const headers = (this[kOutHeaders] = { __proto__: null });
+        const headers = { __proto__: null };
         const keys = ObjectKeys(val);
         // Retain for(;;) loop for performance reasons
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
           const name = keys[i];
-          headers[lowercaseHeaderName(name)] = [name, val[name]];
+          const field = validatedLowercaseHeaderName(name);
+          const value = val[name];
+          if (value === undefined || checkInvalidHeaderChar(value)) {
+            validateHeaderValueLenient(name, value, this._isLenientHeaderValidation());
+          }
+          headers[field] = [name, value];
         }
+        this[kOutHeaders] = headers;
       }
     },
     "OutgoingMessage.prototype._headers is deprecated",
@@ -1308,12 +1478,17 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headerNames", {
         const headers = this[kOutHeaders];
         if (!headers) return;
         const keys = ObjectKeys(val);
+        const renames: { header: (typeof headers)[string]; name: string }[] = [];
         // Retain for(;;) loop for performance reasons
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
           const header = headers[keys[i]];
-          if (header) header[0] = val[keys[i]];
+          if (!header) continue;
+          const name = String(val[keys[i]] ?? "");
+          validateHeaderName(name);
+          $arrayPush(renames, { header, name });
         }
+        for (let i = 0; i < renames.length; ++i) renames[i].header[0] = renames[i].name;
       }
     },
     "OutgoingMessage.prototype._headerNames is deprecated",
@@ -1332,5 +1507,4 @@ export default {
   validateHeaderName,
   validateHeaderValue,
   OutgoingMessage,
-  FakeSocket,
 };

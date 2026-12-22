@@ -26,10 +26,39 @@ use crate::ir::{BlockId, DeclaredType, ValueId};
 
 pub(in crate::lower) use self::assignment::AssignmentTarget;
 pub(in crate::lower) use self::chain::{ShortCircuit, is_link_in_brackets};
+pub(in crate::lower) use self::logical::is_written_as_boolean;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateStep {
+    Decrement,
+    Increment,
+}
+
+/// The value that `++` or `--` yields.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateValue {
+    New,
+    Old,
+}
+
+/// The operand of `++` or `--`, and the value one step from it.
+pub(in crate::lower) struct Stepped {
+    pub(in crate::lower) old: ValueId,
+    pub(in crate::lower) updated: ValueId,
+}
+
+impl UpdateValue {
+    pub(in crate::lower) fn pick(self, old: ValueId, new: ValueId) -> ValueId {
+        match self {
+            UpdateValue::Old => old,
+            UpdateValue::New => new,
+        }
+    }
+}
 
 #[derive(Copy, Clone)]
 pub(in crate::lower) struct TailCast<'t> {
-    pub(in crate::lower) positions: &'t [DeclaredType],
+    pub(in crate::lower) position: DeclaredType,
     pub(in crate::lower) outer: Option<&'t TailCast<'t>>,
     pub(in crate::lower) breaks_no_int32_promise: bool,
 }
@@ -409,12 +438,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.emit_constant(Constant::String(text))
             }
             ExprKind::BigInt(digits) => self.emit_constant(Constant::BigInt(digits)),
-            ExprKind::Regex { .. } => array::lower_regexp_literal(self, expression),
+            ExprKind::Regex { pattern, flags } => {
+                array::lower_regexp_literal(self, expression, pattern, flags)
+            }
             ExprKind::Template { .. } => {
                 self.lower_unless_constant(expression, template::lower_template_literal)
             }
-            ExprKind::TaggedTemplate(_) => {
-                template::lower_tagged_template(self, expression, evaluation.tail)
+            ExprKind::TaggedTemplate(tagged) => {
+                template::lower_tagged_template(self, expression, tagged, evaluation.tail)
             }
             ExprKind::Object(_) if self.file.is_literal_of_bodies(expression) => {
                 let layout = self.file.untyped_layout(&[]);
@@ -429,7 +460,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     {
                         self.lower_decided_data(expression)
                     }
-                    None => object::lower_object_literal(self, expression),
+                    None => object::lower_object_literal(self, expression, properties),
                 }
             }
             ExprKind::Array(_) | ExprKind::Object(_)
@@ -439,8 +470,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             {
                 self.lower_decided_data(expression)
             }
-            ExprKind::Array(_) => array::lower_array_literal(self, expression),
-            ExprKind::Object(_) => object::lower_object_literal(self, expression),
+            ExprKind::Array(elements) => array::lower_array_literal(self, expression, elements),
+            ExprKind::Object(properties) => {
+                object::lower_object_literal(self, expression, properties)
+            }
             ExprKind::Fn(function) => self.lower_function_expression(function, evaluation.name),
             ExprKind::Class(class) => self.lower_class_expression(class, evaluation.name),
             ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::Call(_)
@@ -474,42 +507,40 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 Chain::Start | Chain::Continue => self.lower_call(expression, evaluation),
             },
             ExprKind::New(_) => self.lower_new(expression, evaluation.tail),
-            ExprKind::Unary { op, .. } => match op {
+            ExprKind::Unary { op, operand } => match op {
                 UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => {
-                    assignment::lower_update(self, expression, ResultUsage::Value)
+                    assignment::lower_update(self, expression, op, operand, ResultUsage::Value)
                 }
                 _ => self.lower_unless_constant(expression, operator::lower_unary),
             },
-            ExprKind::Binary { op, .. } => match op {
+            ExprKind::Binary { op, left, right } => match op {
                 BinOp::And | BinOp::Or | BinOp::Nullish => {
-                    match self.find_operand_named_in_place_of(expression, evaluation) {
-                        Some(operand) => self.lower_expression_in(operand, evaluation),
-                        None => self.lower_logical(expression, ResultUsage::Value, evaluation.tail),
-                    }
+                    self.lower_logical(expression, ResultUsage::Value, evaluation.tail)
                 }
                 BinOp::Comma => {
                     if let Some(copied) = self.file.hir.copied_factory_of(expression) {
                         return self.lower_call_of_copied_factory(copied);
                     }
-                    let last = logical::lower_comma_prefix(self, expression, ResultUsage::Value);
-                    self.lower_expression_in(last, Evaluation::at_tail(evaluation.tail))
+                    logical::lower_comma_prefix(self, left, ResultUsage::Value);
+                    self.lower_expression_in(right, Evaluation::at_tail(evaluation.tail))
                 }
                 _ => self.lower_unless_constant(expression, operator::lower_binary),
             },
-            ExprKind::Assign { .. } => {
-                assignment::lower_assignment(self, expression, ResultUsage::Value)
+            ExprKind::Assign { op, target, value } => {
+                let usage = ResultUsage::Value;
+                assignment::lower_assignment(self, expression, op, target, value, usage)
             }
             ExprKind::Cond { .. } => {
-                match self.find_operand_named_in_place_of(expression, evaluation) {
-                    Some(operand) => self.lower_expression_in(operand, evaluation),
-                    None => self.lower_conditional(expression, ResultUsage::Value, evaluation.tail),
-                }
+                self.lower_conditional(expression, ResultUsage::Value, evaluation.tail)
             }
             ExprKind::Spread(operand) => self.lower_expression(operand),
-            ExprKind::Await(_) => async_function::lower_await(self, expression),
-            ExprKind::Yield { .. } => generator::lower_yield(self, expression),
+            ExprKind::Await(operand) => async_function::lower_await(self, expression, operand),
+            ExprKind::Yield { value, star: true } => self.lower_yield_star(expression, value),
+            ExprKind::Yield { value, star: false } => {
+                generator::lower_yield(self, expression, value)
+            }
             ExprKind::Jsx(_) => self.lower_jsx(expression, evaluation.tail),
-            ExprKind::ImportCall { .. } => module::lower_import_call(self, expression),
+            ExprKind::ImportCall { args, .. } => module::lower_import_call(self, expression, args),
             ExprKind::ImportMeta => self.lower_import_meta(),
             ExprKind::As { expr: operand, ty } => {
                 self.lower_assertion(expression, operand, ty, evaluation)
@@ -525,34 +556,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.lower_expression_in(operand, operand_evaluation)
             }
         }
-    }
-
-    fn find_operand_named_in_place_of(
-        &self,
-        operator: ExprId,
-        evaluation: Evaluation<'_>,
-    ) -> Option<ExprId> {
-        evaluation.name?;
-        let hir = self.file.hir;
-        if self.file.counts_executions() || self.file.stands_as_written(hir[operator].pos) {
-            return None;
-        }
-        let decisions = self.file.decisions();
-        let mut operand = decisions.find_operand_alone_in_bun_run(hir, operator)?;
-        // A chain of operators nests on the left, as deep as it is long.
-        while matches!(
-            hir[operand].kind,
-            ExprKind::Binary {
-                op: BinOp::And | BinOp::Or | BinOp::Nullish,
-                ..
-            }
-        ) && !self.file.is_statically_resolved(operand)
-            && self.file.builtins.module_object_mentions().is_empty()
-            && let Some(inner) = decisions.find_operand_alone_in_bun_run(hir, operand)
-        {
-            operand = inner;
-        }
-        Some(operand)
     }
 
     fn lower_unless_constant(
@@ -622,13 +625,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         ty: TypeNodeId,
         evaluation: Evaluation<'_>,
     ) -> ValueId {
-        let position;
         let cast;
         let tail = match evaluation.tail {
             Tail::Yes { casts } if self.file.is_checked() => {
-                position = self.file.assertion_position(ty);
                 cast = TailCast {
-                    positions: std::slice::from_ref(&position),
+                    position: self.file.assertion_position(ty),
                     outer: casts,
                     breaks_no_int32_promise: false,
                 };
@@ -653,8 +654,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return self.lower_simplified_expression(expression);
         }
         match self.file.hir[expression].kind {
-            ExprKind::Assign { .. } => {
-                assignment::lower_assignment(self, expression, ResultUsage::Effect);
+            ExprKind::Assign { op, target, value } => {
+                let usage = ResultUsage::Effect;
+                assignment::lower_assignment(self, expression, op, target, value, usage);
             }
             ExprKind::Cond { .. } => {
                 self.lower_conditional(expression, usage, Tail::No);
@@ -664,8 +666,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     self.lower_logical(expression, usage, Tail::No);
                 }
                 BinOp::Comma => {
-                    let last = logical::lower_comma_prefix(self, expression, usage);
-                    self.lower_for_effect(last, usage);
+                    logical::lower_comma_prefix(self, left, usage);
+                    self.lower_for_effect(right, usage);
                 }
                 BinOp::EqEqEq | BinOp::NotEqEq if usage == ResultUsage::Effect => {
                     self.lower_expression_for_effect(left);
@@ -677,7 +679,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             },
             ExprKind::Unary { op, operand } => match op {
                 UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => {
-                    assignment::lower_update(self, expression, ResultUsage::Effect);
+                    assignment::lower_update(self, expression, op, operand, ResultUsage::Effect);
                 }
                 UnOp::Void if usage == ResultUsage::Effect => {
                     self.lower_expression_for_effect(operand);
@@ -965,7 +967,7 @@ pub(in crate::lower) fn find_constant_outside_dead_zone(
             };
             let decisions = file.decisions();
             let constant = decisions.constant_read(inner);
-            let constant = constant.or_else(|| decisions.constant_of_let(inner))?;
+            let constant = constant.or_else(|| decisions.constant_outside_dead_zone(inner))?;
             file.passes_every_assertion(expression, constant)
                 .then_some(constant)
         }

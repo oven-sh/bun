@@ -9,7 +9,7 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::{FileAnalysis, FileInputs, analyze_file};
 use bun_sema::fold::{Constant, FoldInputs, FoldOptions, FoldedValue};
 use bun_sema::hir::{BinOp, ExportSpecId, ExprId, ExprKind, File, FileKind, Flags, PatKind};
-use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxMode, TextsOfFile};
+use bun_sema::import_sites::{FoundPath, ImportSiteKind, ImportSpecifier, JsxMode, TextsOfFile};
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::resolve::{
     FinishedFile, JsxSettings, TransformRequest, TranspileSettings, TreeChange, parent_directory,
@@ -17,12 +17,12 @@ use bun_sema::resolve::{
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::from_argument;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::{FoundInTexts, LeftOpenByText};
 use crate::builtins::{
-    BuiltinId, BuiltinNames, ImportTargets, ResolveInput, ResolvedBuiltins, RuntimeModule,
-    SourceDialect, resolve_file, table,
+    BuiltinId, BuiltinNames, ImportTargets, LanguageMembers, ResolveInput, ResolvedBuiltins,
+    RuntimeModule, SourceDialect, resolve_file, table,
 };
 use crate::load::host_platform;
 use crate::load::runtime_modules::find_module_named;
@@ -93,32 +93,42 @@ fn trim_end_of_code(code: &[u8]) -> &[u8] {
     code
 }
 
-#[derive(Default)]
-struct PlaceInCode {
-    string: Option<usize>,
-    comment: Option<u8>,
+#[derive(Copy, Clone)]
+enum PlaceInCode {
+    Code,
+    String { open: usize },
+    LineComment,
+    BlockComment,
 }
 
 impl PlaceInCode {
     fn pass(&mut self, text: &[u8], mut at: usize) {
         while at < text.len() {
             let byte = text[at];
-            match (self.comment, self.string) {
-                (Some(b'/'), _) if byte == b'\n' => self.comment = None,
-                (Some(b'*'), _) if text[at..].starts_with(b"*/") => {
-                    self.comment = None;
+            match *self {
+                PlaceInCode::LineComment if byte == b'\n' => *self = PlaceInCode::Code,
+                PlaceInCode::BlockComment if text[at..].starts_with(b"*/") => {
+                    *self = PlaceInCode::Code;
                     at += 1;
                 }
-                (Some(_), _) => {}
-                (None, Some(_)) if byte == b'\\' => at += 1,
-                (None, Some(quote)) if byte == text[quote] || byte == b'\n' => self.string = None,
-                (None, Some(_)) => {}
-                (None, None) if matches!(byte, b'"' | b'\'' | b'`') => self.string = Some(at),
-                (None, None) if text[at..].starts_with(b"//") || text[at..].starts_with(b"/*") => {
-                    self.comment = Some(text[at + 1]);
+                PlaceInCode::LineComment | PlaceInCode::BlockComment => {}
+                PlaceInCode::String { .. } if byte == b'\\' => at += 1,
+                PlaceInCode::String { open } if byte == text[open] || byte == b'\n' => {
+                    *self = PlaceInCode::Code;
+                }
+                PlaceInCode::String { .. } => {}
+                PlaceInCode::Code if matches!(byte, b'"' | b'\'' | b'`') => {
+                    *self = PlaceInCode::String { open: at };
+                }
+                PlaceInCode::Code if text[at..].starts_with(b"//") => {
+                    *self = PlaceInCode::LineComment;
                     at += 1;
                 }
-                (None, None) => {}
+                PlaceInCode::Code if text[at..].starts_with(b"/*") => {
+                    *self = PlaceInCode::BlockComment;
+                    at += 1;
+                }
+                PlaceInCode::Code => {}
             }
             at += 1;
         }
@@ -149,7 +159,7 @@ enum StringsWithHoles {
 
 fn join_texts(texts: &[&[u8]], filler: &[u8], strings_with_holes: StringsWithHoles) -> Vec<u8> {
     let mut text: Vec<u8> = Vec::new();
-    let mut place = PlaceInCode::default();
+    let mut place = PlaceInCode::Code;
     let mut string_without_end: Option<usize> = None;
     let (mut index, mut start) = (0, 0);
     while index < texts.len() {
@@ -163,10 +173,12 @@ fn join_texts(texts: &[&[u8]], filler: &[u8], strings_with_holes: StringsWithHol
         let module = || [b"\"", MODULE_THAT_NOBODY_KNOWS, b"\""].concat();
         if strings_with_holes == StringsWithHoles::AreUnknown {
             place.pass(&text, passed);
-            if let Some(open) = place.string.filter(|_| place.string != string_without_end) {
+            if let PlaceInCode::String { open } = place
+                && Some(open) != string_without_end
+            {
                 if let Some((parts_passed, end)) = find_end_of_string(&texts[index..], text[open]) {
                     text.truncate(open);
-                    place.string = None;
+                    place = PlaceInCode::Code;
                     match names_module(&text) || trim_end_of_code(&text).ends_with(b"import") {
                         true => text.extend(module()),
                         false => text.extend_from_slice(VALUE_THAT_NOBODY_KNOWS),
@@ -174,7 +186,7 @@ fn join_texts(texts: &[&[u8]], filler: &[u8], strings_with_holes: StringsWithHol
                     (index, start) = (index + parts_passed, end + 1);
                     continue;
                 }
-                string_without_end = place.string;
+                string_without_end = Some(open);
             }
         }
         match names_module(part) {
@@ -528,7 +540,8 @@ impl<'t> Look<'t> {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
+            accepts_legacy_octal: true,
             ignores_pure_comments: false,
         };
         let text: &'t [u8] = arena.alloc_slice_copy(text);
@@ -571,7 +584,7 @@ impl<'t> Look<'t> {
             },
             import_meta_main: None,
         };
-        let file_of_run = FileOfTestRun::default();
+        let file_of_run = FileOfTestRun::TextReadAsCode;
         if import_used_names(arena, atoms, &mut request, file_of_run) == TreeChange::Changed {
             (bound, analysis) = analyze_file(&mut hir, bind_options, &fold, file, atoms, arena);
         }
@@ -604,8 +617,7 @@ impl<'t> Look<'t> {
             dialect: SourceDialect::Program,
             replaced: &[],
             runs_tests: true,
-            holds_language: true,
-            is_text_asked: false,
+            language_members: LanguageMembers::Held,
         });
         let tree = Tree {
             hir: &hir,
@@ -787,10 +799,11 @@ impl<'a, 's> TextReader<'a, 's> {
             _ => None,
         };
         let value = hir.skip_type_assertions(quoted.unwrap_or(part));
-        let (text, starts_at_own_directory) = self.texts_of_file.find_path(value)?;
-        let text = match starts_at_own_directory {
-            true => from_argument(self.tree.folder?, self.tree.text_of(text)),
-            false => self.tree.text_of(text).to_vec(),
+        let text = match self.texts_of_file.find_path(value)? {
+            FoundPath::FromOwnDirectory(text) => {
+                from_argument(self.tree.folder?, self.tree.text_of(text))
+            }
+            FoundPath::Written(text) => self.tree.text_of(text).to_vec(),
         };
         Some(match quoted {
             Some(_) => quote(&text),

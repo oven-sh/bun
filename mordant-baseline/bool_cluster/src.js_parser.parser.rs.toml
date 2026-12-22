@@ -1,0 +1,2 @@
+[bun_js_parser]
+"bool_cluster:src/js_parser/parser.rs" = 2

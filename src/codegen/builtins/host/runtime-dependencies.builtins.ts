@@ -308,7 +308,23 @@ const functionsOfDefaultLoaders = functionsIn("builtins/CommonJS", "requireESMFr
 
 const streamedModuleFunctions = functionsIn("builtins/WasmStreaming", "consumeStream");
 
+const moduleLoaderFunctions = functionsIn(
+  "builtins/CommonJS",
+  "internalRequire",
+  "loadEsmIntoCjs",
+  "overridableRequire",
+  "require",
+  "requireESM",
+);
+
+// A module of the library that they have mocked is required of the loader.
+const mocksOfModules = [
+  "bun:test.mock.module",
+  ...["jest", "vi"].flatMap(api => [`bun:test.${api}.mock`, `bun:test.${api}.doMock`]),
+];
+
 const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFunctionSpec[]>> = {
+  ...Object.fromEntries(mocksOfModules.map(path => [path, moduleLoaderFunctions])),
   "%ModuleObject%.children": moduleChildrenFunctions,
   "%ModuleObject%.parent": moduleChildrenFunctions,
   "%ModuleRequire%.cache": requireCacheFunctions,
@@ -336,6 +352,7 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
     "prelude/array-sort",
     "toSorted",
     "toSortedByDifference",
+    "toSortedByKeys",
     "toSortedByReversedDifference",
   ).map(called => ({ ...called, when: b.whenCallRunsOtherCode })),
   "Buffer.from": functionsIn("builtins/JSBufferConstructor", "from"),
@@ -366,8 +383,8 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
   // They read process.stderr and process.stdout, and hold what they find.
   "console._stderr": outputStreams,
   "console._stdout": outputStreams,
-  // Worker.cpp jsFunctionSetNodeWorkerStdioPorts(), which the binding holds: from that call on the three properties are made of the ports.
-  "native:Cpp:Worker.cpp:createNodeWorkerThreadsBinding": [streamOfWorker(0), streamOfWorker(1), streamOfWorker(2)],
+  // setStdioPorts(), which the binding holds: from that call on the three properties are made of the ports.
+  "native:Bindgen:Worker.bind.ts:binding": [streamOfWorker(0), streamOfWorker(1), streamOfWorker(2)],
   "node:fs/promises": functionsIn("builtins/Fifo", "createFIFO"),
   "node:module.wrapper": [
     b.functionUsed(
@@ -407,14 +424,14 @@ const environmentObjects = ["%ImportMeta%.env", "Bun.env", "process.env", "proce
   when: b.whenObjectNobodyKnowsIsWritten,
 }));
 
-const workerConstructors = ["Worker", "native:Cpp:Worker.cpp:createNodeWorkerConstructor"];
+const workerConstructors = ["Worker", "native:Bindgen:Worker.bind.ts:nodeWorkerConstructor"];
 // Naming the class starts no worker. The binding is read where a worker is made.
 const startedWorkers: readonly b.CallingEntrySpec[] = [
   { path: "Worker", when: b.whenCallRunsOtherCode },
-  "native:Cpp:Worker.cpp:createNodeWorkerConstructor",
+  "native:Bindgen:Worker.bind.ts:nodeWorkerConstructor",
 ];
 
-const messagePortSources = ["MessageChannel", "MessagePort", "native:Cpp:Worker.cpp:createNodeWorkerThreadsBinding"];
+const messagePortSources = ["MessageChannel", "MessagePort", "native:Bindgen:Worker.bind.ts:binding"];
 
 const directStreamReaders: readonly b.CallingEntrySpec[] = [
   "ReadableStream",
@@ -433,7 +450,8 @@ const eventTargetSources = [
   "Performance",
   "WebSocket",
   "addEventListener",
-  "native:Cpp:JSWebSocket.cpp:createWebSocketBindingForWs",
+  "native:Bindgen:WebSocket.bind.ts:createWebSocket",
+  "native:Bindgen:WebSocket.bind.ts:createWebSocketOverStream",
   "onerror",
   "onmessage",
   "EventTarget.prototype.addEventListener",
@@ -451,6 +469,7 @@ const promises = [warningsOfRejections];
 // A test run may run a file from source. Compiled code never calls these functions: the interpreter does. No text can name these entries: the build names them for test runs.
 // The second function calls functions of others, which only code that the build did not see keeps.
 const interpretedFiles = "%InterpretedFiles%";
+const moduleLoaderOfTestRuns = "%ModuleLoaderOfTestRuns%";
 const functionsOfInterpreter = [
   b.functionIn("IteratorHelpers", "performIteration"),
   b.functionIn("DisposableStackPrototype", "getDisposeMethod"),
@@ -628,7 +647,6 @@ const nativeCalls = [
       { file: "src/jsc/VirtualMachine.rs" },
       { file: inBindings("BunProcess.cpp"), times: 6 },
       { file: inBindings("BunProcess.h"), times: 2 },
-      { file: inBindings("webcore/MessagePort.cpp") },
     ],
     callers: [
       { file: "src/jsc/VirtualMachine.rs", caller: "unhandled_rejection_owned", times: 4, onBehalfOf: promises },
@@ -659,17 +677,22 @@ const nativeCalls = [
         onBehalfOf: nodeCryptoBinding,
       },
       {
-        file: inBindings("webcore/JSEventTarget.cpp"),
-        caller: "jsEventTargetPrototypeFunction_addEventListenerBody",
+        file: "src/jsc/webcore/EventTarget.rs",
+        caller: "warn_of_missing_listener",
         onBehalfOf: ["EventTarget.prototype.addEventListener", "addEventListener"],
       },
       {
-        file: inBindings("webcore/MessagePort.cpp"),
-        caller: "MessagePort::postMessage",
+        file: "src/jsc/webcore/MessagePort.rs",
+        caller: "close_with_warning",
         onBehalfOf: messagePortSources,
       },
       { file: "src/runtime/ipc.rs", caller: "on_ack_nack", onBehalfOf: channelUsers },
       { file: "src/runtime/timer/Timer.rs", caller: "warn_invalid_countdown", onBehalfOf: timersWithOtherDelays },
+      {
+        file: "src/runtime/valkey_jsc/js_valkey.rs",
+        caller: "dispatch",
+        onBehalfOf: ["Bun.RedisClient.prototype.subscribe"],
+      },
     ],
   }),
   b.nativeCalls({
@@ -692,8 +715,8 @@ const nativeCalls = [
     calls: tickFunctions,
     otherMentions: [
       { file: "src/jsc/JSValue.rs", times: 3 },
-      { file: inBindings("BunProcess.cpp"), times: 15 },
-      { file: inBindings("BunProcess.h"), times: 5 },
+      { file: inBindings("BunProcess.cpp"), times: 13 },
+      { file: inBindings("BunProcess.h"), times: 4 },
       { file: inBindings("webcore/streams/JSDirectStreamController.cpp") },
       { file: "src/runtime/node/node_crypto_binding.rs", times: 4 },
     ],
@@ -712,14 +735,14 @@ const nativeCalls = [
         calls: nextTickMaker,
       },
       {
-        file: inBindings("webcore/JSEventListener.cpp"),
-        caller: "jsFunctionEmitUncaughtExceptionNextTick",
+        file: "src/jsc/webcore/EventTarget.rs",
+        caller: "report_rejection_on_next_tick",
         onBehalfOf: eventTargetSources,
         calls: queuedByNativeCode(reportsExceptionCell, b.nativeMemory),
       },
       {
-        file: inBindings("webcore/JSWorker.cpp"),
-        caller: "JSWorkerDOMConstructor::construct",
+        file: inBindings("BunProcess.cpp"),
+        caller: "Bun__Process__emitWorkerEvent",
         onBehalfOf: workerConstructors,
         calls: queuedByNativeCode(emitsProcessEventCell, b.string, b.nativeMemory),
       },
@@ -729,9 +752,8 @@ const nativeCalls = [
         onBehalfOf: directStreamReaders,
         calls: queuedByNativeCode(flushesDirectStreamCell, b.undefined, b.nativeMemory),
       },
-      { file: "src/runtime/ipc.rs", caller: "abort_unsent", onBehalfOf: channelUsers },
+      { file: "src/runtime/ipc.rs", caller: "call_back", onBehalfOf: channelUsers },
       { file: "src/runtime/ipc.rs", caller: "call_next_tick", times: 2, onBehalfOf: channelUsers },
-      { file: "src/runtime/ipc.rs", caller: "complete", onBehalfOf: channelUsers },
       { file: "src/runtime/ipc.rs", caller: "on_ack_nack", onBehalfOf: channelUsers },
       {
         file: "src/runtime/ipc_host.rs",
@@ -739,6 +761,7 @@ const nativeCalls = [
         times: 2,
         onBehalfOf: [...channelUsers, "%Subprocess%.prototype.send"],
       },
+      { file: "src/runtime/ipc_host.rs", caller: "handle_ipc_close", onBehalfOf: channelUsers },
       {
         file: "src/runtime/node/node_crypto_binding.rs",
         caller: "random_int",
@@ -762,7 +785,7 @@ const nativeCalls = [
     ],
     calls: environmentObjectMade(),
     otherMentions: [
-      { file: inBindings("JSEnvironmentVariableMap.cpp") },
+      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 2 },
       { file: inBindings("JSEnvironmentVariableMap.h") },
       { file: inBindings("JSPropertyIterator.cpp") },
       { file: inBindings("ZigGlobalObject.cpp"), times: 4 },
@@ -796,10 +819,10 @@ const nativeCalls = [
         onBehalfOf: startedWorkers,
         calls: environmentObjectMade(listedWithValues),
       },
-      // It copies the object that the thread has. It makes none.
+      // The constructor copies the object that the thread has. It makes none.
       {
-        file: inBindings("webcore/JSWorker.cpp"),
-        caller: "JSWorkerDOMConstructor::construct",
+        file: inBindings("JSEnvironmentVariableMap.cpp"),
+        caller: "Bun__ProcessEnv__ifCreated",
         onBehalfOf: startedWorkers,
         calls: environmentObjectMade(listedWithValues),
       },
@@ -815,12 +838,8 @@ const callsOfInspect = b.nativeCalls({
   calls: [],
   otherMentions: [
     { file: inBindings("UtilInspect.cpp") },
-    { file: inBindings("ZigGlobalObject.cpp"), times: 2 },
+    { file: inBindings("ZigGlobalObject.cpp"), times: 3 },
     { file: inBindings("ZigGlobalObject.h") },
-    { file: inBindings("bindings.cpp") },
-    { file: inBindings("webcore/JSBroadcastChannel.cpp") },
-    { file: inBindings("webcore/JSPerformanceEntry.cpp") },
-    { file: inBindings("webcore/JSURLSearchParams.cpp") },
     { file: inBindings("webcore/streams/WebStreamsInspectCustom.cpp") },
   ],
   callers: [],
@@ -836,6 +855,13 @@ export default b.declarations(
   b.namespace(warningsOfRejections, {}, { listsAllMembers: true }),
   b.namespace(interpretedFiles, {}, { callsFunctions: functionsOfInterpreter }),
   b.namespace(interpretedAsyncFiles, {}, { callsFunctions: asyncFunctionsOfInterpreter }),
+  b.namespace(
+    moduleLoaderOfTestRuns,
+    {},
+    {
+      callsFunctions: [...moduleLoaderFunctions, ...functionsIn("builtins/CommonJS", "requireResolve")],
+    },
+  ),
   ...nativeCalls,
   callsOfInspect,
   Object.entries(loadedModulesByPath).flatMap(([path, loads]) => b.extend(path, { loads })),
@@ -946,7 +972,7 @@ export default b.declarations(
     throws: true,
     implementation: b.hostCall,
   }),
-  // Process::ensureOnWarning makes an array of them.
+  // disabled_warnings() in node_process.rs makes an array of them.
   b.hostObject(disabledWarningsCell, {
     prototype: "Array.prototype",
     fields: { length: b.int(0, 2 ** 32 - 1) },
@@ -964,7 +990,7 @@ export default b.declarations(
     },
   }),
   // It reports what the promise of a listener was rejected with, as an exception that nobody has caught.
-  b.hostFunction(reportsExceptionCell, "JSEventListener.cpp", "jsFunctionEmitUncaughtException", {
+  b.hostFunction(reportsExceptionCell, "GeneratedEventTarget.cpp", "Bun__EventTarget__reportRejection", {
     args: { exception: b.any.optional },
     returns: b.undefined,
     capability: "js",
@@ -1074,14 +1100,7 @@ export default b.declarations(
     namesOfMethodsCallingLoads: [customInspect],
     // The object behind `require.cache` prints a copy of itself.
     functionsLayingSuchMethods: functionsIn("builtins/CompiledCommonJS", "createRequireCacheOverCompiledProgram"),
-    moduleLoaderFunctions: functionsIn(
-      "builtins/CommonJS",
-      "internalRequire",
-      "loadEsmIntoCjs",
-      "overridableRequire",
-      "require",
-      "requireESM",
-    ),
+    moduleLoaderFunctions,
   }),
   b.excluded("builtins/Bake", "renderRoutesForProdStatic"),
   b.excluded("builtins/CommonJS", "createRequireCache"),

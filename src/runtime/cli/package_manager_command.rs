@@ -1,6 +1,6 @@
 use core::cmp::Ordering;
 
-use bun_collections::DynamicBitSet;
+use bun_collections::IdSet;
 use bun_core::fmt::PathSep;
 use bun_core::strings;
 use bun_core::{Global, Output, env_var, fmt as bun_fmt};
@@ -11,7 +11,7 @@ use bun_install::package_manager_real::{
     node_can_import_from, package_json_write_back, package_manager_options::LogLevel,
     setup_global_dir,
 };
-use bun_install::{DependencyID, PackageID, PackageManager, ResolutionTag, migration};
+use bun_install::{DependencyID, PackageID, PackageManager, ResolutionKind, migration};
 use bun_paths::Path;
 use bun_resolver::fs as Fs;
 use bun_sys::{self, Dir, Fd, File};
@@ -66,27 +66,27 @@ impl InstalledFilter {
         dep_id: DependencyID,
         or_in_store: bool,
     ) -> bool {
-        let package_id = lockfile.buffers.resolutions.as_slice()[dep_id as usize] as usize;
-        if package_id >= lockfile.packages.len() {
+        let names = lockfile.packages.items_name();
+        let Some(package_id) = lockfile.buffers.resolutions[dep_id].within(names) else {
             return false;
-        }
-        let name = lockfile.packages.items_name()[package_id];
+        };
+        let name = names[package_id];
         let resolution = &lockfile.packages.items_resolution()[package_id];
         let buf = lockfile.buffers.string_bytes.as_slice();
         // Local sources live outside of node_modules.
-        match resolution.tag {
-            ResolutionTag::Root | ResolutionTag::Symlink => return true,
+        match resolution.kind() {
+            ResolutionKind::Root | ResolutionKind::Symlink(_) => return true,
             // A pruned checkout (`turbo prune`, a Docker layer) is missing some of the lockfile's
             // workspaces.
-            ResolutionTag::Workspace => {
+            ResolutionKind::Workspace(workspace) => {
                 // Resolve `..`: Windows treats one that is left in an absolute path as a literal name.
-                let workspace = resolution.workspace().slice(buf);
+                let workspace = workspace.slice(buf);
                 return bun_sys::exists_z(&Path::resolve(&[self.top_level_dir, workspace]));
             }
             _ => {}
         }
 
-        let alias = lockfile.buffers.dependencies.as_slice()[dep_id as usize]
+        let alias = lockfile.buffers.dependencies.as_slice()[dep_id]
             .name
             .slice(buf);
         bun_sys::exists_z(&Path::from_parts(&[self.top_level_dir, dir, alias]))
@@ -101,10 +101,10 @@ impl InstalledFilter {
 fn cmp_dependency_names(lockfile: &Lockfile, lhs: DependencyID, rhs: DependencyID) -> Ordering {
     let buf = lockfile.buffers.string_bytes.as_slice();
     let dependencies = lockfile.buffers.dependencies.as_slice();
-    dependencies[lhs as usize]
+    dependencies[lhs]
         .name
         .slice(buf)
-        .cmp(dependencies[rhs as usize].name.slice(buf))
+        .cmp(dependencies[rhs].name.slice(buf))
 }
 
 fn cwd_or_exit(buf: &mut bun_paths::PathBuffer) -> &[u8] {
@@ -153,7 +153,7 @@ impl PackageManagerCommand {
     }
 
     #[cold]
-    pub(crate) fn print_hash(log: &mut bun_ast::Log, file: &File) -> crate::Result<()> {
+    pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) {
         let bytes = match file.read_to_end() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -169,13 +169,16 @@ impl PackageManagerCommand {
         Output::flush();
         {
             let _unbuffered = Output::disable_buffering_scope();
-            Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()))?;
+            Output::writer().print(format_args!("{}", lockfile.fmt_meta_hash()));
         }
         Global::exit(0);
     }
 
     fn crash_getting_cache_directory(err: bun_sys::Error) -> ! {
-        bun_core::pretty_errorln!("{} getting cache directory", crate::Error::from(err).name(),);
+        bun_core::pretty_errorln!(
+            "<r><red>error<r><d>:<r> could not get the cache directory: {}",
+            crate::Error::from(err).name(),
+        );
         Global::crash();
     }
 
@@ -220,9 +223,9 @@ impl PackageManagerCommand {
 
         if strings::eql_comptime(subcommand, b"pm") {
             subcommand = b"";
-            if args_ptr.len() > 1 {
-                *args_ptr = &args_ptr[1..];
-                return args_ptr[0];
+            if let Some(rest @ &[first, ..]) = args_ptr.get(1..) {
+                *args_ptr = rest;
+                return first;
             }
         }
 
@@ -293,10 +296,10 @@ impl PackageManagerCommand {
         }
 
         if strings::eql_comptime(subcommand, b"scan") {
-            ScanCommand::exec_with_manager(pm, &cwd)?;
+            ScanCommand::exec_with_manager(pm, &cwd);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pack") {
-            PackCommand::exec_with_manager(ctx, pm, &cwd)?;
+            PackCommand::exec_with_manager(ctx, pm, &cwd);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"whoami") {
             let username = match Npm::whoami(pm) {
@@ -306,7 +309,10 @@ impl PackageManagerCommand {
                         Npm::WhoamiError::OutOfMemory => bun_core::out_of_memory(),
                         Npm::WhoamiError::NeedAuth => {
                             Output::err_generic(
-                                "missing authentication (run <cyan>`bunx npm login`<r>)",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "missing authentication (run <cyan>`bunx npm login`<r>)"
+                                ),
                                 (),
                             );
                         }
@@ -353,7 +359,9 @@ impl PackageManagerCommand {
                         }
                     });
                 if !in_path {
-                    bun_core::pretty_errorln!("\n<r><yellow>warn<r>: not in $PATH\n");
+                    bun_core::pretty_errorln!(
+                        "\n<r><yellow>warn<r>: this folder is not in $PATH\n"
+                    );
                 }
             }
 
@@ -368,12 +376,12 @@ impl PackageManagerCommand {
             if !strings::eql_comptime(subcommand, b"hash-print") {
                 let _ = pm
                     .lockfile
-                    .has_meta_hash_changed(print_string, pm.lockfile.packages.len())?;
+                    .has_meta_hash_changed(print_string, pm.lockfile.packages.len());
             }
             if !print_string {
                 Output::flush();
                 let _unbuffered = Output::disable_buffering_scope();
-                Output::writer().print(format_args!("{}", pm.lockfile.fmt_meta_hash()))?;
+                Output::writer().print(format_args!("{}", pm.lockfile.fmt_meta_hash()));
             }
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"cache") {
@@ -407,7 +415,7 @@ impl PackageManagerCommand {
                 // `~/.bunfig.toml` is honored because a project can't write to it. `~/.npmrc`
                 // isn't, because its `cache` setting is npm's cache, which Bun shouldn't delete.
                 let mut process_env = bun_dotenv::Loader::init();
-                process_env.load_process()?;
+                process_env.load_process();
                 let user_cache_dir = match cli.cache_dir {
                     Some(_) => None,
                     None => (bun_bunfig::arguments::load_user_install_section().ok())
@@ -597,10 +605,10 @@ impl PackageManagerCommand {
                 Ok(p) => &p[..],
                 Err(err) => Self::crash_getting_cache_directory(err),
             };
-            let _ = Output::writer().write_all(outpath);
+            Output::writer().write_all(outpath);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"default-trusted") {
-            DefaultTrustedCommand::exec()?;
+            DefaultTrustedCommand::exec();
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"untrusted") {
             UntrustedCommand::exec(pm)?;
@@ -648,10 +656,9 @@ impl PackageManagerCommand {
             let mut is_installed =
                 |dir: &[u8], dep_id: DependencyID, or_in_store: bool| match on_disk.as_mut() {
                     Some(on_disk) => on_disk.is_installed(lockfile, dir, dep_id, or_in_store),
-                    None => {
-                        (lockfile.buffers.resolutions[dep_id as usize] as usize)
-                            < lockfile.packages.len()
-                    }
+                    None => lockfile.buffers.resolutions[dep_id]
+                        .within(lockfile.packages.items_name())
+                        .is_some(),
                 };
 
             let resolutions = lockfile.buffers.resolutions.as_slice();
@@ -665,11 +672,11 @@ impl PackageManagerCommand {
                     optional: features.optional_dependencies,
                     peer: features.peer_dependencies,
                     optional_peer: features.peer_dependencies,
-                    ..reachable::Options::all(0)
+                    ..reachable::Options::all(PackageID::ROOT)
                 },
             );
             let selected = |dep_id: DependencyID| {
-                let name = lockfile.buffers.dependencies[dep_id as usize]
+                let name = lockfile.buffers.dependencies[dep_id]
                     .name
                     .slice(lockfile.buffers.string_bytes.as_slice());
                 (!trusted_only || is_trusted(pm, dep_id))
@@ -683,11 +690,11 @@ impl PackageManagerCommand {
             let mut installed_count: usize = 0;
 
             let mut directories: Vec<NodeModulesFolder> = Vec::new();
-            while let Some(node_modules) = iterator.next(None) {
+            while let Some(node_modules) = iterator.next() {
                 let dir = node_modules.relative_path.as_bytes();
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
-                    wanted.is_set_allow_out_of_bound(resolutions[dep_id as usize] as usize, false)
+                    wanted.is_set_allow_out_of_bound(resolutions[dep_id], false)
                         && is_installed(dir, dep_id, true)
                 });
                 installed_count += dependencies.len();
@@ -738,29 +745,28 @@ impl PackageManagerCommand {
                     bstr::BStr::new(cwd_or_exit(&mut cwd_buf)),
                     installed_count,
                 ));
-                let root_deps = lockfile.packages.items_dependencies()[0];
-                let mut sorted_dependencies: Vec<DependencyID> =
-                    (root_deps.begin()..root_deps.end()).collect();
+                let root_deps = lockfile.packages.items_dependencies()[PackageID::ROOT];
+                let mut sorted_dependencies: Vec<DependencyID> = root_deps.ids().collect();
                 sorted_dependencies.retain(|&dep_id| {
-                    lockfile.buffers.dependencies[dep_id as usize]
+                    lockfile.buffers.dependencies[dep_id]
                         .behavior
                         .is_enabled(features)
                 });
                 // The root lists a workspace it also declares once per declaration.
-                index_sort::sort_indices(&mut sorted_dependencies, &mut |a, b| {
+                index_sort::sort_ids(&mut sorted_dependencies, |a, b| {
                     cmp_dependency_names(lockfile, a, b)
                 });
                 // If the root uses a workspace member's name for a different package, both the
                 // member and that package are listed.
                 let resolutions = lockfile.buffers.resolutions.as_slice();
                 let is_member_row = |dep_id: DependencyID| {
-                    lockfile.buffers.dependencies[dep_id as usize]
+                    lockfile.buffers.dependencies[dep_id]
                         .behavior
                         .is_workspace()
                 };
                 sorted_dependencies.dedup_by(|a, b| {
                     cmp_dependency_names(lockfile, *a, *b) == Ordering::Equal
-                        && (resolutions[*a as usize] == resolutions[*b as usize]
+                        && (resolutions[*a] == resolutions[*b]
                             || !(is_member_row(*a) || is_member_row(*b)))
                 });
 
@@ -794,18 +800,13 @@ impl PackageManagerCommand {
                 }
             }
             let log_level = pm.options.log_level;
-            let pm_raw: *mut PackageManager = pm;
-            // SAFETY: same split as `PackageManager::load_lockfile_from_cwd`, with the same FIXME.
-            let load_lockfile = unsafe {
-                let lockfile: *mut Lockfile = &raw mut *(*pm_raw).lockfile;
-                let log: *mut bun_ast::Log = (*pm_raw).log;
-                migration::detect_and_load_other_lockfile(
-                    &mut *lockfile,
-                    Fd::cwd(),
-                    &mut *pm_raw,
-                    &mut *log,
-                )
-            };
+            let load_lockfile = migration::detect_and_load_other_lockfile(
+                pm,
+                Fd::cwd(),
+                bun_core::top_level_dir(),
+                pm.log,
+                migration::ManifestSource::Registry,
+            );
             if matches!(load_lockfile, LoadResult::NotFound) {
                 bun_core::pretty_errorln!("<r><red>error<r>: could not find any other lockfile");
                 Global::exit(1);
@@ -836,7 +837,7 @@ impl PackageManagerCommand {
             PmDiffCommand::exec(pm, positionals, &cli.diff_args, diff_flags, &cwd)?;
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"licenses") {
-            PmLicensesCommand::exec(pm, positionals, &cwd, licenses_flags)?;
+            PmLicensesCommand::exec(pm, positionals, &cwd, licenses_flags);
             Global::exit(0);
         } else if strings::eql_comptime(subcommand, b"pkg") {
             PmPkgCommand::exec(&&mut *ctx, pm, positionals, &cwd)?;
@@ -850,7 +851,7 @@ impl PackageManagerCommand {
 
         if !subcommand.is_empty() {
             bun_core::pretty_errorln!(
-                "\n<red>error<r>: \"{}\" unknown command\n",
+                "\n<red>error<r>: unknown command \"{}\"\n",
                 bstr::BStr::new(subcommand),
             );
             Output::flush();
@@ -899,7 +900,7 @@ fn print_node_modules_folder_structure(
             }
         }
         let directory_version =
-            bun_fmt::for_terminal(resolutions[id as usize].fmt(string_bytes, PathSep::Auto));
+            bun_fmt::for_terminal(resolutions[id].fmt(string_bytes, PathSep::Auto));
         if let Some(j) = strings::index_of(path, b"node_modules") {
             path = &path[0..j - 1];
         }
@@ -912,13 +913,13 @@ fn print_node_modules_folder_structure(
     }
 
     let mut sorted_dependencies: Vec<DependencyID> = directory.dependencies.to_vec();
-    index_sort::sort_indices_unstable(&mut sorted_dependencies, &mut |a, b| {
+    index_sort::sort_ids_unstable(&mut sorted_dependencies, |a, b| {
         cmp_dependency_names(lockfile, a, b)
     });
 
     let sorted_len = sorted_dependencies.len();
     for (index, &dependency_id) in sorted_dependencies.iter().enumerate() {
-        let package_name = lockfile.buffers.dependencies[dependency_id as usize]
+        let package_name = lockfile.buffers.dependencies[dependency_id]
             .name
             .slice(string_bytes);
         // `@scope/name` keeps its `/` in the path of a tree.
@@ -931,7 +932,9 @@ fn print_node_modules_folder_structure(
             more_packages[depth] = false;
         }
 
-        let package_id = lockfile.buffers.resolutions[dependency_id as usize];
+        let Some(package_id) = lockfile.buffers.resolutions[dependency_id].get() else {
+            continue;
+        };
 
         let mut dir_index: usize = 0;
         let mut found_node_modules = false;
@@ -984,9 +987,7 @@ fn print_node_modules_folder_structure(
         bun_core::prettyln!(
             "{}<d>@{}<r>",
             bun_fmt::escape_control_chars(package_name),
-            bun_fmt::for_terminal(
-                resolutions[package_id as usize].fmt(string_bytes, PathSep::Auto)
-            ),
+            bun_fmt::for_terminal(resolutions[package_id].fmt(string_bytes, PathSep::Auto)),
         );
     }
 }
@@ -1002,11 +1003,13 @@ fn print_selected_dependencies_flat(
     let path = cwd_or_exit(&mut cwd_buf);
     Output::println(format_args!("{} node_modules", bstr::BStr::new(path)));
 
-    let mut seen = bun_core::handle_oom(DynamicBitSet::init_empty(lockfile.packages.len()));
+    let mut seen = bun_core::handle_oom(IdSet::init_empty(lockfile.packages.len()));
     let mut listed: Vec<DependencyID> = Vec::new();
     for folder in core::iter::once(first_directory).chain(directories) {
         for &dep_id in folder.dependencies.iter() {
-            let package_id = lockfile.buffers.resolutions[dep_id as usize] as usize;
+            let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+                continue;
+            };
             if !seen.is_set(package_id) && selected(dep_id) {
                 seen.set(package_id);
                 listed.push(dep_id);
@@ -1014,9 +1017,7 @@ fn print_selected_dependencies_flat(
         }
     }
 
-    index_sort::sort_indices_unstable(&mut listed, &mut |a, b| {
-        cmp_dependency_names(lockfile, a, b)
-    });
+    index_sort::sort_ids_unstable(&mut listed, |a, b| cmp_dependency_names(lockfile, a, b));
     print_flat_list(lockfile, &listed);
     !listed.is_empty()
 }
@@ -1025,12 +1026,12 @@ fn print_selected_dependencies_flat(
 fn is_trusted(pm: &PackageManager, dep_id: DependencyID) -> bool {
     let lockfile: &Lockfile = &pm.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let package_id = lockfile.buffers.resolutions[dep_id as usize] as usize;
+    let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+        return false;
+    };
     lockfile.has_trusted_dependency(
         &pm.options,
-        lockfile.buffers.dependencies[dep_id as usize]
-            .name
-            .slice(buf),
+        lockfile.buffers.dependencies[dep_id].name.slice(buf),
         lockfile.packages.items_name()[package_id].slice(buf),
         &lockfile.packages.items_resolution()[package_id],
     )
@@ -1039,8 +1040,10 @@ fn is_trusted(pm: &PackageManager, dep_id: DependencyID) -> bool {
 fn print_flat_list(lockfile: &Lockfile, dependency_ids: &[DependencyID]) {
     let string_bytes = lockfile.buffers.string_bytes.as_slice();
     for (index, &dep_id) in dependency_ids.iter().enumerate() {
-        let package_id = lockfile.buffers.resolutions[dep_id as usize] as usize;
-        let name = lockfile.buffers.dependencies[dep_id as usize]
+        let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+            continue;
+        };
+        let name = lockfile.buffers.dependencies[dep_id]
             .name
             .slice(string_bytes);
         let name = bun_fmt::escape_control_chars(name);

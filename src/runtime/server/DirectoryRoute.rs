@@ -9,13 +9,14 @@ use bun_io::FileType;
 use bun_ptr::RefPtr;
 use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd, File};
-use bun_uws::{AnyRequest, AnyResponse};
+use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
-use crate::server::file_route::{status_for_preconditions, write_any_status, write_content_range};
+use crate::server::file_route::{status_for_preconditions, write_alt_svc, write_content_range};
 use crate::server::jsc::{JSGlobalObject, JsResult};
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
+    write_status,
 };
 
 bun_output::declare_scope!(DirectoryRoute, hidden);
@@ -106,47 +107,44 @@ impl DirectoryRoute {
         self.on(req, resp, method);
     }
 
-    fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
+    fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
-        if let Some(server) = route.server.get() {
-            resp.timeout(server.config().idle_timeout);
-        }
 
         let mut path_buf = bun_paths::path_buffer_pool::get();
         let Some((rel_len, had_trailing_slash)) =
             resolve_subpath(req.url(), &route.url_prefix, &mut path_buf.0[..])
         else {
             bun_output::scoped_log!(DirectoryRoute, "reject {}", bstr::BStr::new(req.url()));
-            write_miss(&mut req, resp);
+            write_miss(&req, resp);
             return;
         };
         let rel: &[u8] = &path_buf.0[..rel_len];
 
-        let (file, stat, is_index) = match route.open_subpath(rel, had_trailing_slash) {
-            Some(Subpath::File(f, s, idx)) => (f, s, idx),
+        let (file, stat, ext) = match route.open_subpath(rel, had_trailing_slash) {
+            Some(Subpath::File(f, s)) => (f, s, extension_for_mime(rel)),
+            Some(Subpath::DirectoryIndex(f, s)) => (f, s, &b"html"[..]),
             Some(Subpath::RedirectSlash) => {
                 let mut loc = bun_paths::path_buffer_pool::get();
                 let n = build_slash_redirect(req.url(), &mut loc.0[..]);
                 if n == 0 {
-                    write_miss(&mut req, resp);
+                    write_miss(&req, resp);
                     return;
                 }
                 req.set_yield(false);
-                write_any_status(resp, 301);
-                resp.write_mark();
+                write_status(resp, 301);
                 resp.write_header(b"location", &loc.0[..n]);
                 resp.end(b"", resp.should_close_connection());
                 return;
             }
             None => {
                 bun_output::scoped_log!(DirectoryRoute, "miss  {}", bstr::BStr::new(rel));
-                write_miss(&mut req, resp);
+                write_miss(&req, resp);
                 return;
             }
         };
 
-        let size: u64 = u64::try_from(stat.st_size.max(0)).expect("int cast");
+        let size = u64::try_from(stat.st_size).unwrap_or(0);
 
         let (last_modified_ms, lm_buf, lm_len) = route.stat_cache_lookup(rel, &stat);
         let last_modified = (lm_len > 0).then(|| &lm_buf[..lm_len]);
@@ -162,17 +160,11 @@ impl DirectoryRoute {
         };
 
         let status_code =
-            status_for_preconditions(&req, method, 200, Some(etag), last_modified_ms, range);
+            status_for_preconditions(&req, method, 200, Some(etag), || last_modified_ms, range);
 
         req.set_yield(false);
-        write_any_status(resp, status_code);
-        resp.write_mark();
+        write_status(resp, status_code);
 
-        let ext: &[u8] = if is_index {
-            b"html"
-        } else {
-            extension_for_mime(rel)
-        };
         resp.write_header(
             b"content-type",
             &bun_http_types::MimeType::by_extension(ext).value,
@@ -181,13 +173,7 @@ impl DirectoryRoute {
             resp.write_header(b"last-modified", lm);
         }
         resp.write_header(b"etag", etag);
-        if !matches!(resp, AnyResponse::H3(_)) {
-            if let Some(srv) = route.server.get() {
-                if let Some(alt) = srv.h3_alt_svc() {
-                    resp.write_header(b"alt-svc", alt);
-                }
-            }
-        }
+        write_alt_svc(route.server.get(), resp);
 
         if HTTPStatusText::is_null_body(status_code) {
             resp.end_without_body(resp.should_close_connection());
@@ -199,8 +185,9 @@ impl DirectoryRoute {
         }
 
         let (body_offset, body_len): (u64, u64) = match range {
-            RangeRequest::Result::Satisfiable { .. } => {
-                write_content_range(resp, range, size).unwrap()
+            RangeRequest::Result::Satisfiable { start, end } => {
+                write_content_range(resp, range, size);
+                (start, end - start + 1)
             }
             RangeRequest::Result::Unsatisfiable => {
                 write_content_range(resp, range, size);
@@ -213,10 +200,7 @@ impl DirectoryRoute {
             }
         };
 
-        if !resp.state().has_written_content_length_header() {
-            resp.write_header_int(b"content-length", body_len);
-            resp.mark_wrote_content_length_header();
-        }
+        resp.write_header_int(b"content-length", body_len);
 
         if method == Method::HEAD {
             resp.end_without_body(resp.should_close_connection());
@@ -233,13 +217,12 @@ impl DirectoryRoute {
         let server = route.server.get().unwrap();
         FileResponseStream::start(FileResponseStreamOptions {
             fd: file.into(),
-            resp,
+            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
+            resp: unsafe { StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type: FileType::File,
-            pollable: false,
             offset: body_offset,
             length: Some(body_len),
-            idle_timeout: server.config().idle_timeout,
             owner: StreamOwner::DirectoryRoute(route),
         });
     }
@@ -257,7 +240,7 @@ impl DirectoryRoute {
         if rel.is_empty() {
             let (f, s) = open_and_stat(b"index.html")?;
             return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::File(f, s, true));
+                .then_some(Subpath::DirectoryIndex(f, s));
         }
         let (file, stat) = open_and_stat(rel)?;
         let mode = stat.st_mode as bun_sys::Mode;
@@ -268,24 +251,18 @@ impl DirectoryRoute {
             }
             let (f, s) = open_and_stat(&bun_paths::Path::from_parts(&[rel, b"index.html"]))?;
             return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::File(f, s, true));
+                .then_some(Subpath::DirectoryIndex(f, s));
         }
         // Trailing slash on a regular file is a miss (nginx, npm `send`):
         // `/file/` would route past an exact `/file` handler in uWS.
-        (bun_sys::S::ISREG(mode) && !had_trailing_slash).then_some(Subpath::File(file, stat, false))
+        (bun_sys::S::ISREG(mode) && !had_trailing_slash).then_some(Subpath::File(file, stat))
     }
 
     /// Symlinks resolve as with `openat2(RESOLVE_IN_ROOT)`, whether or not the kernel has it. Windows follows them anywhere.
     fn open_beneath(&self, rel: &[u8]) -> Option<File> {
         let zrel: &bun_core::ZStr = &bun_paths::Path::from(rel);
-        // NONBLOCK so opening a FIFO without a writer cannot block the event
-        // loop on POSIX. Not on Windows: there `openat` maps it to omitting
-        // FILE_SYNCHRONOUS_IO_NONALERT, which breaks the synchronous reads
-        // FileResponseStream issues.
-        #[cfg(not(windows))]
+        // NONBLOCK so opening a FIFO without a writer cannot block the event loop.
         let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
-        #[cfg(windows)]
-        let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC;
         #[cfg(not(windows))]
         let fd = {
             use bun_sys::beneath::{Symlinks, openat};
@@ -293,9 +270,7 @@ impl DirectoryRoute {
         };
         #[cfg(windows)]
         let fd = bun_sys::openat(self.root.fd(), zrel, flags, 0).ok()?;
-        // Windows `openat` returns a HANDLE; `FileResponseStream` needs a
-        // libuv fd. `make_lib_uv_owned` is a no-op on POSIX.
-        File::from_fd(fd).make_lib_uv_owned().ok()
+        Some(File::from_fd(fd))
     }
 
     fn stat_cache_lookup(&self, rel: &[u8], stat: &bun_sys::Stat) -> (u64, [u8; 32], usize) {
@@ -343,14 +318,14 @@ impl Served for RefPtr<DirectoryRoute> {
 // `Stat` is ~144 bytes; boxing it would add a heap alloc on the hot path.
 #[allow(clippy::large_enum_variant)]
 enum Subpath {
-    File(File, bun_sys::Stat, bool),
+    File(File, bun_sys::Stat),
+    DirectoryIndex(File, bun_sys::Stat),
     RedirectSlash,
 }
 
-fn write_miss(req: &mut AnyRequest, resp: AnyResponse) {
+fn write_miss(req: &AnyRequest, resp: AnyResponse) {
     req.set_yield(false);
-    write_any_status(resp, 404);
-    resp.write_mark();
+    write_status(resp, 404);
     resp.end(b"", resp.should_close_connection());
 }
 
@@ -380,7 +355,7 @@ fn path_and_query(url: &[u8]) -> (&[u8], &[u8]) {
         Some(i) => (&url[..i as usize], &url[i as usize..]),
         None => (url, &b""[..]),
     };
-    let path = if !path.is_empty() && path[0] != b'/' {
+    let path = if path.first().is_some_and(|&first| first != b'/') {
         let skip = if strings::has_prefix_case_insensitive(path, b"http://") {
             7
         } else if strings::has_prefix_case_insensitive(path, b"https://") {
@@ -435,8 +410,8 @@ fn is_url_path_literal(b: u8) -> bool {
 /// Writes into `out`; returns `(len, had_trailing_slash)`.
 fn resolve_subpath(url: &[u8], url_prefix: &[u8], out: &mut [u8]) -> Option<(usize, bool)> {
     let (path, _query) = path_and_query(url);
-    let after_prefix = if strings::starts_with(path, url_prefix) {
-        &path[url_prefix.len()..]
+    let after_prefix = if let Some(rest) = path.strip_prefix(url_prefix) {
+        rest
     } else if path.len() + 1 == url_prefix.len() && path == &url_prefix[..url_prefix.len() - 1] {
         b""
     } else {

@@ -1,7 +1,7 @@
 use std::io::Write as _;
 
 use bun_core::Global;
-use bun_core::{ZStr, strings};
+use bun_core::{LosslessFrom, ZStr, strings};
 use bun_dotenv as dot_env;
 use bun_paths::{self, MAX_PATH_BYTES, Path};
 use bun_resolver::fs as Fs;
@@ -67,7 +67,7 @@ impl Editor {
         NAME_MAP.get(name).copied()
     }
 
-    pub(crate) fn detect(env: &mut dot_env::Loader) -> Option<Editor> {
+    pub(crate) fn detect(env: &dot_env::Loader) -> Option<Editor> {
         const VARS: [&[u8]; 2] = [b"EDITOR", b"VISUAL"];
         for name in VARS {
             if let Some(value) = env.get(name) {
@@ -80,7 +80,7 @@ impl Editor {
         None
     }
 
-    fn by_path_for_editor(env: &mut dot_env::Loader, editor: Editor, cwd: &[u8]) -> Option<Path> {
+    fn by_path_for_editor(env: &dot_env::Loader, editor: Editor, cwd: &[u8]) -> Option<Path> {
         let path_env = env.get(b"PATH")?;
         let bin_name = BIN_NAME[editor].filter(|name| !name.is_empty())?;
         which(path_env, cwd, bin_name)
@@ -97,12 +97,12 @@ impl Editor {
     }
 
     /// Looks in `PATH` first, then in the usual install locations.
-    fn find(env: &mut dot_env::Loader, editor: Editor, cwd: &[u8]) -> Option<Path> {
+    fn find(env: &dot_env::Loader, editor: Editor, cwd: &[u8]) -> Option<Path> {
         Self::by_path_for_editor(env, editor, cwd)
             .or_else(|| Self::by_fallback_path_for_editor(editor).map(Path::from))
     }
 
-    fn by_fallback(env: &mut dot_env::Loader, cwd: &[u8]) -> Option<(Editor, Path)> {
+    fn by_fallback(env: &dot_env::Loader, cwd: &[u8]) -> Option<(Editor, Path)> {
         for &editor in &DEFAULT_PREFERENCE_LIST {
             if let Some(path) = Self::find(env, editor, cwd) {
                 return Some((editor, path));
@@ -146,7 +146,7 @@ impl Editor {
 
         push_arg!(binary);
 
-        if self == Editor::Vscode && line.is_some() && !line.unwrap().is_empty() {
+        if self == Editor::Vscode && line.is_some_and(|line| !line.is_empty()) {
             push_arg!(b"--goto");
         }
 
@@ -174,7 +174,7 @@ impl Editor {
                         }
                     }
                 }
-                let pos = usize::try_from(cursor.position()).expect("int cast");
+                let pos = usize::lossless_from(cursor.position());
                 if pos > 0 {
                     push_arg!(file_path_buf[0..pos]);
                 }
@@ -183,7 +183,7 @@ impl Editor {
                 cursor
                     .write_all(file)
                     .map_err(|_| crate::Error::WriteFailed)?;
-                let file_path_len = usize::try_from(cursor.position()).expect("int cast");
+                let file_path_len = usize::lossless_from(cursor.position());
 
                 let mut end_pos = file_path_len;
                 if let Some(line_) = line {
@@ -200,7 +200,7 @@ impl Editor {
                             }
                         }
 
-                        end_pos = usize::try_from(cursor.position()).expect("int cast");
+                        end_pos = usize::lossless_from(cursor.position());
                     }
                 }
 
@@ -217,7 +217,7 @@ impl Editor {
                     cursor
                         .write_all(file)
                         .map_err(|_| crate::Error::WriteFailed)?;
-                    let pos = usize::try_from(cursor.position()).expect("int cast");
+                    let pos = usize::lossless_from(cursor.position());
                     push_arg!(file_path_buf[0..pos]);
                 }
             }
@@ -316,14 +316,6 @@ fn bin_path(editor: Editor) -> Option<&'static [&'static ZStr]> {
 fn auto_close(argv: Vec<Box<[u8]>>) {
     Global::set_thread_name(bun_core::zstr!("Open Editor"));
 
-    // FIXME(windows-leak): the sync::spawn path
-    // requires a `WindowsOptions.loop_`; `MiniEventLoop::init_global` heap-allocates a
-    // MiniEventLoop + uv_loop_t into a thread-local that is NEVER torn down. Because this
-    // runs on a fresh detached std::thread per `Editor::open()` call, every editor-open on
-    // Windows leaks one MiniEventLoop + uv_loop_t (+ DotEnv Loader/Map if env was null).
-    // Proper fix needs either (a) a MiniEventLoop teardown helper (none exists today), or
-    // (b) plumbing the caller's existing EventLoopHandle through to this thread
-    // (signature change to Editor::open + callers). Both are out-of-scope for this file.
     let _ = sync::spawn(&sync::Options {
         argv,
         envp: None,
@@ -331,12 +323,7 @@ fn auto_close(argv: Vec<Box<[u8]>>) {
         stdout: sync::SyncStdio::Inherit,
         stdin: sync::SyncStdio::Inherit,
         #[cfg(windows)]
-        windows: crate::api::bun::process::WindowsOptions {
-            loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-                None,
-            )),
-            ..Default::default()
-        },
+        inherits_all_handles: false,
         ..Default::default()
     });
 }
@@ -357,13 +344,13 @@ impl EditorContext {
         self.editor.filter(|e| *e != Editor::None)
     }
 
-    pub(crate) fn auto_detect_editor(&mut self, env: &mut dot_env::Loader) {
+    pub(crate) fn auto_detect_editor(&mut self, env: &dot_env::Loader) {
         if self.editor.is_none() {
             self.detect_editor(env);
         }
     }
 
-    pub(crate) fn detect_editor(&mut self, env: &mut dot_env::Loader) {
+    pub(crate) fn detect_editor(&mut self, env: &dot_env::Loader) {
         // first: choose from user preference
         // /usr/bin/vim
         if bun_paths::is_absolute(&self.name) {

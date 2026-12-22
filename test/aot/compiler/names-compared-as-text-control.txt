@@ -129,8 +129,6 @@ allows src/aot/lower/commonjs/path_comparisons.rs a member of a path that is a p
         b"dirname"
             | b"join"
     )
-allows src/aot/lower/call/assignment_to_new_object.rs a callee that is compared with Object.assign
-    ExprKind::Dot { name, .. } => self.file.queries.atom_bytes(name) == b"__assign",
 allows src/aot/compile/bind_stage.rs a path of a WebAssembly file
     let named = named.filter(|it| files.atoms.bytes(it.1).ends_with(b".wasm"));
 allows src/aot/load/import_functions.rs the callee of a call that makes code from a string
@@ -250,6 +248,10 @@ allows src/sema/import_sites/call_sites.rs a query behind a specifier
     if strings::contains_char(inputs.atoms.bytes(name), b'?'));
 allows src/bundler/aot/defines.rs a dotted path of --define
     matches!(path.root, DefineRoot::Global(name) if contains_char(atoms.bytes(name), b'.'))
+allows src/aot/load/defined_paths.rs a key of --define that is a keyword
+    && name != known::this
+allows src/sema/fold/define_trie.rs a member behind a path of --drop
+    let is_dropped = (state.is_dropped && name != known::bind) || ends_dropped_path;
 allows src/sema/import_sites/call_sites.rs a constructor that cannot be followed
     return by_binding.unwrap_or(name == known::Worker);
 allows src/aot/test_runs/files_of_run.rs a name that may be a loader
@@ -289,6 +291,20 @@ finds src/aot/load/hoisted_mocks.rs matches!
     return matches!(name, known::require);
 allows src/aot/modules/referents.rs the exports of the module's own parameter
     return key == MemberKey::Name(known::exports) && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Module);
+allows src/aot/modules/commonjs_exports.rs the exports of the object of another module
+    key == MemberKey::Name(known::exports) && !is_own_module(object)
+finds src/aot/modules/commonjs_exports.rs ==
+    return name == known::eval;
+allows src/sema/import_sites/named_paths.rs an export of node:child_process
+    const FUNCTIONS: [&[u8]; 2] = [b"execFile", b"spawn"];
+    return find_members_below_module(module).is_some_and(|names| names.iter().any(|it| FUNCTIONS.contains(&atoms.bytes(*it))));
+finds src/sema/import_sites/named_paths.rs ==
+    return name == known::bind;
+allows src/aot/modules/wrapped.rs the call of a function literal
+    let callee = match hir.member_key(user) {
+        Some((object, MemberKey::Name(known::call))) if object == written => user,
+        _ => written,
+    };
 allows src/aot/modules/wrapped/bootstrap.rs the exports of the record that webpack's runtime makes
     return name == known::exports && self.names(object, symbol);
 allows src/aot/modules/wrapped/browserify.rs the call of a body in the object of browserify's runtime
@@ -318,6 +334,51 @@ allows src/aot/lower/function/text_replaced_by_bundling.rs the identifier eval w
     return is_callee && name == known::eval;
 allows src/aot/lower/known_call.rs a key of the descriptor of a helper
     return Some(name) == atoms.lookup(b"key");
+allows src/aot/modules/quiet_files.rs a key of the descriptor that Object.defineProperty is handed
+    PropKey::Name(name) if self.input.files.atoms.bytes(name) == b"value"
+finds src/aot/modules/quiet_files.rs ==
+    PropKey::Name(name) if self.input.files.atoms.bytes(name) == b"get"
+allows src/aot/modules/quiet_files.rs the exports of the module's own parameter
+    name == known::exports && self.is_variable(object, CommonJsVariable::Module)
+allows src/aot/load/contents/held_requires.rs the require of the module's own parameter or of import.meta
+    let Some((object, MemberKey::Name(known::require))) = hir.member_key(expression) else {
+        return false;
+    };
+allows src/aot/load/contents/held_requires.rs a member of a function in hand
+    match kind {
+        ExprKind::Dot { obj, name, .. } if obj == value && name == known::bind => {}
+    }
+allows src/aot/load/contents/held_requires.rs the function that a call hands its arguments on to
+    match hir.member_key(callee) {
+        Some((function, MemberKey::Name(known::call))) => {
+            (function, 1)
+        }
+    }
+allows src/aot/load/contents/held_requires.rs a name that a pattern takes out of node:module
+    specifiers.any(|it| it.imported == known::createRequire)
+        || properties.any(|it| matches!(it.key, PropKey::Name(known::createRequire)))
+allows src/aot/load/contents/scan.rs places that may hold a require
+    match kind {
+        ExprKind::Ident(known::require | known::module)
+        | ExprKind::Dot {
+            name: known::require,
+            ..
+        } => self.mentions_of_require.push(expression),
+        ExprKind::Index { .. } => match self.request.hir.member_key(expression) {
+            Some((_, MemberKey::Name(known::require))) => {
+                self.mentions_of_require.push(expression);
+            }
+            Some((_, MemberKey::Name(known::createRequire))) => {
+                self.reads_create_require = true;
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+finds src/aot/load/contents/held_requires.rs ==
+    ExprKind::Dot { name, .. } if name == known::bind => {}
+allows src/sema/import_sites/made_requires.rs members that define accessors
+    if name == known::__defineGetter__ || name == known::__defineSetter__);
 allows src/aot/lower/call/written_operands.rs a parent that is written as a prototype
     return self.file.queries.atom_bytes(name) == b"prototype";
 allows src/aot/modules/imports.rs a specifier that is no relative path
@@ -348,6 +409,8 @@ allows src/sema/check/aot/inferred_from_use.rs a key that no layout lists
     }
 allows src/aot/lower/condition.rs an answer of typeof
     return name == known::function;
+allows src/aot/lower/scope/eval.rs the text of an eval
+    return name == known::arguments;
 allows src/aot/lower/member.rs a member of a function that plain Bun answers while it runs
     return name != known::arguments && name != known::caller;
 allows src/sema/import_sites/touched_exports.rs a member that leads from one module to the others

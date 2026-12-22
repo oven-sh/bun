@@ -39,7 +39,9 @@ impl Checker<'_, '_> {
                 && !bound.is_unchecked(e.idx())
                 && !self.is_name_with_object_assignment_initializer(file, e)
             {
-                let result = self.files().sym(file, local);
+                let result = self
+                    .value_of_other_declaration(file, e)
+                    .unwrap_or_else(|| self.files().sym(file, local));
                 self.check_resolved_block_scoped_variable(file, result, hir.node(e));
             }
         }
@@ -96,7 +98,7 @@ impl Checker<'_, '_> {
         if symbol.flags.intersects(special_flags) {
             return 0;
         }
-        let mut statement = match declaration {
+        let statement = match declaration {
             Decl::Var(mut name) => loop {
                 match bound.pat_parent[name.idx()] {
                     PatParent::Prop(outer, _) | PatParent::Elem(outer, _) => name = outer,
@@ -114,6 +116,11 @@ impl Checker<'_, '_> {
         if statement.is_none() {
             return 0;
         }
+        self.end_of_statement_or_its_loop(file, statement) + 1
+    }
+
+    fn end_of_statement_or_its_loop(&self, file: FileId, mut statement: StmtId) -> u32 {
+        let (hir, bound) = (self.hir(file), self.bound(file));
         // A `for` statement's head is inside that statement.
         if let Parent::Stmt(outer_statement) = bound.parent_of_stmt(statement)
             && matches!(
@@ -123,7 +130,7 @@ impl Checker<'_, '_> {
         {
             statement = outer_statement;
         }
-        hir[statement].loc.end + 1
+        hir[statement].loc.end
     }
 
     /// The declaration `checkResolvedBlockScopedVariable` checks for `result`. Returns `NONE` if it doesn't check one,
@@ -213,6 +220,13 @@ impl Checker<'_, '_> {
         usage: Node,
     ) -> bool {
         let hir = self.hir(file);
+        // Answered from the binder's tables, so that a file doesn't allocate `File::parents` for an ordinary constant.
+        if let NodeData::VarDecl(d) = hir.data(declaration)
+            && let Some(statement) = self.bound(file).var_stmt[d.idx()].some()
+            && hir.start(usage) >= self.end_of_statement_or_its_loop(file, statement)
+        {
+            return true;
+        }
         let emits_standard_class_fields = self.module_options(file).reports_standard_class_fields;
         let has_legacy_decorators = self.module_options(file).experimental_decorators;
         let container = hir.get_enclosing_block_scope_container(declaration);

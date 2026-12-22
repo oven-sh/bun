@@ -1201,7 +1201,7 @@ describe.concurrent("directories named by config files", () => {
       const { stderr, exitCode } = await run(String(dir), ["add", "no-deps"], noDirs);
       // The HTTP thread prints this and exits; the main thread may get "Resolving dependencies" out first.
       // What follows the ~ is appended as written.
-      expect(stderr).toContain(`HTTPThread: could not find CA file: '${join(String(dir), "home")}/missing.pem'\n`);
+      expect(stderr).toContain(`error: could not find the CA file '${join(String(dir), "home")}/missing.pem'\n`);
       expect(exitCode).toBe(1);
     });
 
@@ -1308,7 +1308,7 @@ describe.concurrent("directories named by config files", () => {
     ])("cafile: %s", async (_, config, args, base) => {
       using dir = tempDir("config-relative-cafile", { ...workspace, ...config });
       const { stderr, exitCode } = await run(String(dir), ["add", "no-deps", ...args], noDirs, cwd);
-      expect(stderr).toContain(`HTTPThread: could not find CA file: '${join(String(dir), base, "ca", "x.pem")}'\n`);
+      expect(stderr).toContain(`error: could not find the CA file '${join(String(dir), base, "ca", "x.pem")}'\n`);
       expect(exitCode).toBe(1);
     });
 
@@ -1334,7 +1334,7 @@ describe.concurrent("directories named by config files", () => {
         });
         const { stderr, exitCode } = await run(String(dir), ["add", "no-deps", "--config=co\\nf/x.toml"], noDirs, cwd);
         expect(stderr).toContain(
-          `HTTPThread: could not find CA file: '${join(String(dir), cwd, "co\\nf", "ca", "x.pem")}'\n`,
+          `error: could not find the CA file '${join(String(dir), cwd, "co\\nf", "ca", "x.pem")}'\n`,
         );
         expect(exitCode).toBe(1);
       },
@@ -1344,7 +1344,7 @@ describe.concurrent("directories named by config files", () => {
       using dir = tempDir("config-typed-backslash-cafile", workspace);
       const args = ["add", "no-deps", `--registry=${unreachable}`, "--cafile=ca\\x.pem"];
       const { stderr, exitCode } = await run(String(dir), args, noDirs, cwd);
-      expect(stderr).toContain(`HTTPThread: could not find CA file: '${join(String(dir), cwd, "ca", "x.pem")}'\n`);
+      expect(stderr).toContain(`error: could not find the CA file '${join(String(dir), cwd, "ca", "x.pem")}'\n`);
       expect(exitCode).toBe(1);
     });
   });

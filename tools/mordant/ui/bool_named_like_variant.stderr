@@ -1,0 +1,56 @@
+warning: `is_diesel` is a `bool` for what `Fuel` calls `Diesel`, and leaves `Petrol` without a name
+  --> $DIR/bool_named_like_variant.rs:20:5
+   |
+LL |     is_diesel: bool,
+   |     ^^^^^^^^^
+   |
+note: the enum
+  --> $DIR/bool_named_like_variant.rs:6:6
+   |
+LL | enum Fuel {
+   |      ^^^^
+   = help: carry a `Fuel`
+   = note: `#[warn(bool_named_like_variant)]` on by default
+
+warning: `is_diesel` is a `bool` for what `Fuel` calls `Diesel`, and leaves `Petrol` without a name
+  --> $DIR/bool_named_like_variant.rs:23:9
+   |
+LL | fn pump(is_diesel: bool) -> Pump {
+   |         ^^^^^^^^^
+   |
+note: the enum
+  --> $DIR/bool_named_like_variant.rs:6:6
+   |
+LL | enum Fuel {
+   |      ^^^^
+   = help: carry a `Fuel`
+
+warning: `is_petrol_fuel` is a `bool` for what `Fuel` calls `Petrol`, and leaves `Diesel` without a name
+  --> $DIR/bool_named_like_variant.rs:28:10
+   |
+LL | fn label(is_petrol_fuel: bool) -> bool {
+   |          ^^^^^^^^^^^^^^
+   |
+note: the enum
+  --> $DIR/bool_named_like_variant.rs:6:6
+   |
+LL | enum Fuel {
+   |      ^^^^
+   = help: carry a `Fuel`
+
+warning: `is_left` stands for one of two things, `left` and `right`, and a `bool` names neither
+  --> $DIR/bool_named_like_variant.rs:72:9
+   |
+LL | fn side(is_left: bool, _: Move) -> &'static str {
+   |         ^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_named_like_variant.rs:73:8
+   |
+LL |     if is_left { "left" } else { "right" }
+   |        ^^^^^^^
+   = help: give it an enum with a variant for each
+   = note: `#[warn(bool_picks_one_of_two)]` on by default
+
+warning: 4 warnings emitted
+

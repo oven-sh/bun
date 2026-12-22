@@ -12,6 +12,7 @@
 //! are checked again, with their new text instead of what's on disk, until nothing changes. Files that import them
 //! aren't linted again.
 
+use crate::fs::LinkKind;
 use crate::lint::Context;
 use crate::results::{Counts, FileResult};
 use crate::run::Environment;
@@ -19,6 +20,7 @@ use bun_core::strings;
 use bun_lint::ast::File;
 use bun_lint::context::Severity;
 use bun_lint::glob::Picomatch;
+use bun_lint::language::{LanguageOptions, Tool};
 use bun_lint::linter::config::strings_of;
 use bun_lint::linter::globals::{InferredGlobal, InferredGlobals, ProgramGlobals};
 use bun_lint::linter::{
@@ -27,10 +29,12 @@ use bun_lint::linter::{
 };
 use bun_sema::json::Json;
 use bun_sema::program::{FileId, Files};
-use bun_sema::resolve::{inside, is_same_path, to_file_name_lower_case};
+use bun_sema::resolve::{CaseSensitivity, inside, is_same_path, to_file_name_lower_case};
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{AlreadyRead, Provided, as_read, from_native, is_bundled, to_native};
-use bun_sema_driver::{Category, Diagnostic, Libs, RejectedProgram, WithoutInclude};
+use bun_sema_driver::{
+    Category, Diagnostic, IncompleteBecause, Libs, RejectedProgram, WithoutInclude,
+};
 use bun_threading::Guarded;
 use std::sync::{Arc, OnceLock};
 
@@ -57,7 +61,7 @@ fn check_and_lint(
 ) -> Vec<Option<Linted>> {
     // tsgolint picks each file's project itself. oxlint doesn't pass it `--tsconfig`.
     let (like_oxlint, others): (Vec<usize>, Vec<usize>) =
-        (0..indices.len()).partition(|&at| files[indices[at]].config.language.is_oxlint);
+        (0..indices.len()).partition(|&at| files[indices[at]].config.language.is_oxlint());
     if like_oxlint.is_empty() {
         return check_and_lint_in(
             context,
@@ -155,11 +159,11 @@ struct ByPath {
 
 impl ByPath {
     /// `name` is a program's name for a file.
-    fn get(&self, name: &[u8], is_case_sensitive: bool) -> Option<usize> {
+    fn get(&self, name: &[u8], case_sensitivity: CaseSensitivity) -> Option<usize> {
         if let Some(&at) = self.exact.get(name) {
             return Some(at);
         }
-        if is_case_sensitive {
+        if case_sensitivity == CaseSensitivity::Sensitive {
             return None;
         }
         let folded = self.folded.get_or_init(|| {
@@ -184,8 +188,8 @@ struct Listed<'t> {
 }
 
 impl bun_sema_driver::ListedProjects for Listed<'_> {
-    fn of(&self, path: &[u8], is_case_sensitive: bool) -> &[Vec<u8>] {
-        let at = self.by_path.get(path, is_case_sensitive);
+    fn of(&self, path: &[u8], case_sensitivity: CaseSensitivity) -> &[Vec<u8>] {
+        let at = self.by_path.get(path, case_sensitivity);
         at.map_or(&[], |at| &self.lists[self.list_indices[at]])
     }
 }
@@ -289,14 +293,16 @@ fn files_matching(mut root: &[u8], pattern: &[u8], ignored: &[&[u8]]) -> Vec<Vec
                 true => entry.name,
                 false => [&directory[..], b"/", &entry.name].concat(),
             };
-            if entry.is_directory {
+            if entry.kind == LinkKind::Directory {
                 let inside = [&relative[..], b"/"].concat();
                 if pattern.may_match_inside(&relative) && !is_ignored(&inside) {
                     pending.push(relative);
                 }
             } else if pattern.matches(&relative) && !is_ignored(&relative) {
                 let path = crate::paths::resolve(root, &relative);
-                if !entry.is_link || crate::fs::is_file(&crate::paths::to_native(path.clone())) {
+                if entry.kind != LinkKind::Link
+                    || crate::fs::is_file(&crate::paths::to_native(path.clone()))
+                {
                     found.push(path);
                 }
             }
@@ -304,6 +310,13 @@ fn files_matching(mut root: &[u8], pattern: &[u8], ignored: &[&[u8]]) -> Vec<Vec
     }
     bun_lint::utils::sort::sort(&mut found);
     found
+}
+
+/// [`LanguageOptions::with_libs_of_program`] of a config, for the program of a config file.
+struct LanguageInProgram<'c> {
+    config: &'c ResolvedConfig,
+    project: Vec<u8>,
+    language: Option<Arc<LanguageOptions>>,
 }
 
 /// The globals of a program that's loaded anyway.
@@ -389,11 +402,12 @@ fn check_and_lint_in(
     // Keyed by config file.
     let program_globals: Guarded<Vec<(Vec<u8>, Arc<LoadedProgramGlobals>)>> =
         Guarded::new(Vec::new());
+    let languages: Guarded<Vec<LanguageInProgram>> = Guarded::new(Vec::new());
     let mut program_kinds = Guarded::new(vec![ProgramKind::InAProject; indices.len()]);
     let after_file = |checker: &mut bun_sema::check::Checker<'_, '_>, file: FileId| {
         let program = checker.p.files;
         let name = program.module(file).file_name();
-        let Some(at) = by_path.get(name, program.is_case_sensitive) else {
+        let Some(at) = by_path.get(name, program.case_sensitivity) else {
             return;
         };
         let (path, config) = (files[indices[at]].path, files[indices[at]].config);
@@ -401,7 +415,7 @@ fn check_and_lint_in(
         let is_in_a_project = match project {
             Project::This(_) => false,
             Project::Including(rest)
-                if is_same_path(project_of_file, rest, program.is_case_sensitive) =>
+                if is_same_path(project_of_file, rest, program.case_sensitivity) =>
             {
                 program_kinds.lock()[at] = ProgramKind::InNoProject;
                 false
@@ -428,12 +442,30 @@ fn check_and_lint_in(
                 checks_javascript: it.checks_javascript,
             })
         }));
+        let language = (!infers).then(|| {
+            let mut known = languages.lock();
+            let is_this = |it: &&LanguageInProgram| {
+                std::ptr::eq(it.config, &raw const **config) && it.project == *project_of_file
+            };
+            if let Some(found) = known.iter().find(is_this) {
+                return found.language.as_ref().map(Arc::clone);
+            }
+            let made = config.language.with_libs_of_program(&program.options.libs);
+            let made = made.map(Arc::new);
+            known.push(LanguageInProgram {
+                config,
+                project: project_of_file.clone(),
+                language: made.as_ref().map(Arc::clone),
+            });
+            made
+        });
+        let language = language.flatten();
         let started = context.timing.now();
         let linted = bun_lint::types::with_file_and_modules(
             checker,
             file,
             Some(path),
-            &config.language,
+            language.as_deref().unwrap_or(&config.language),
             Some(&read_library),
             Some(context.modules),
             Some(context.formatter),
@@ -451,7 +483,7 @@ fn check_and_lint_in(
                 if file.is_too_large_for_flow_analysis() {
                     result.messages.insert(0, too_large_for_flow_analysis());
                 }
-                if config.language.is_oxlint {
+                if config.language.is_oxlint() {
                     crate::lint::unused_directives_as_oxlint(&mut result, false);
                 }
                 context.promote_suggestions(&mut result);
@@ -467,6 +499,7 @@ fn check_and_lint_in(
             },
         );
         context.timing.add(&context.timing.rules, started);
+        context.timing.count(&context.timing.with_types);
         // A checker task can run more than once. The last run wins.
         match linted {
             Some(linted) => results.lock()[at] = Some(linted),
@@ -504,7 +537,6 @@ fn check_and_lint_in(
         progress: None,
         order: 1,
         plan_options: bun_sema_driver::PlanOptions {
-            after_file_only_for_checked_files: true,
             // Like an editor, which is how typescript-eslint's `projectService` works.
             checks_only_requested_paths: true,
             reads_sources_of_references: true,
@@ -517,6 +549,7 @@ fn check_and_lint_in(
             rejects_broken_configurations: matches!(project, Project::Including(_)),
             // typescript-eslint uses the project's own compiler. tsgolint bundles its own library files.
             prefers_project_typescript_libs: matches!(project, Project::Nearest),
+            parses_as_before_typescript_7_1: true,
             ..Default::default()
         },
         // A syntax error in one file doesn't stop the others from being linted.
@@ -529,23 +562,17 @@ fn check_and_lint_in(
         keeps_byte_order_marks: true,
         ..Default::default()
     };
-    let (
-        is_case_sensitive,
-        unreadable,
-        diagnostics,
-        incomplete,
-        rejected_projects,
-        without_include,
-    ) = bun_sema_driver::check_provided_then(&request, provided, |report| {
-        (
-            report.is_case_sensitive,
-            report.unreadable,
-            report.diagnostics,
-            report.incomplete,
-            report.rejected_programs,
-            report.without_include,
-        )
-    });
+    let (case_sensitivity, unreadable, diagnostics, incomplete, rejected_projects, without_include) =
+        bun_sema_driver::check_provided_then(&request, provided, |report| {
+            (
+                report.case_sensitivity,
+                report.unreadable,
+                report.diagnostics,
+                report.incomplete,
+                report.rejected_programs,
+                report.without_include,
+            )
+        });
     // The later passes of `--fix` lint some of the same files again.
     if is_first_pass {
         let mut noted = context.without_include.lock();
@@ -560,7 +587,7 @@ fn check_and_lint_in(
                 None => noted.push(WithoutInclude {
                     config_path,
                     // Spelled the way the caller passed it.
-                    example: match by_path.get(&program.example, is_case_sensitive) {
+                    example: match by_path.get(&program.example, case_sensitivity) {
                         Some(at) => files[indices[at]].path.to_vec(),
                         None => to_native(&program.example).to_vec(),
                     },
@@ -574,17 +601,17 @@ fn check_and_lint_in(
     let mut program_kinds = std::mem::take(program_kinds.get_mut());
     for rejected in &rejected_projects {
         for path in &rejected.files {
-            if let Some(at) = by_path.get(path, is_case_sensitive) {
+            if let Some(at) = by_path.get(path, case_sensitivity) {
                 program_kinds[at] = ProgramKind::ProjectRejected;
             }
         }
         note_invalid_tsconfig(context, rejected);
     }
     for it in incomplete {
-        if let Some(at) = by_path.get(&it.path, is_case_sensitive) {
-            let why = match it.is_nested_too_deeply {
-                true => NotTypeCheckedBecause::NestedTooDeeply,
-                false => NotTypeCheckedBecause::OutOfStack,
+        if let Some(at) = by_path.get(&it.path, case_sensitivity) {
+            let why = match it.because {
+                IncompleteBecause::NestedTooDeeply { .. } => NotTypeCheckedBecause::NestedTooDeeply,
+                IncompleteBecause::OutOfStack { .. } => NotTypeCheckedBecause::OutOfStack,
             };
             note_not_type_checked(context, files[indices[at]].path, why);
         }
@@ -592,7 +619,7 @@ fn check_and_lint_in(
     let mut results = std::mem::take(results.get_mut());
     // Each of these was checked and linted as an empty file. Linting it without types reports why it can't be read.
     for path in &unreadable {
-        let at = by_path.get(path, is_case_sensitive);
+        let at = by_path.get(path, case_sensitivity);
         if let Some(result) = at.and_then(|at| results.get_mut(at)) {
             *result = None;
         }
@@ -602,7 +629,7 @@ fn check_and_lint_in(
             .iter()
             .filter(|it| it.category == Category::Error)
         {
-            let at = by_path.get(&diagnostic.path, is_case_sensitive);
+            let at = by_path.get(&diagnostic.path, case_sensitivity);
             if let Some((result, _)) = at.and_then(|at| results.get_mut(at)?.as_mut()) {
                 result.messages.push(type_error(diagnostic));
             }
@@ -650,18 +677,22 @@ fn note_invalid_tsconfig(context: &Context, rejected: &RejectedProgram) {
         }
         // The `stylish`, `unix` and `json` formats don't show help text, so outside oxlint mode the message includes
         // it.
-        let is_oxlint = context.oxlint_config.is_some();
+        let tool = if context.oxlint_config.is_some() {
+            Tool::Oxlint
+        } else {
+            Tool::Eslint
+        };
         let message = LintMessage {
             rule_id: Some(RuleId::Unknown(b"typescript/tsconfig-error"[..].into())),
             severity: Severity::Error,
-            message: match is_oxlint {
-                true => b"Invalid tsconfig".to_vec(),
-                false => [&b"Invalid tsconfig: "[..], text].concat(),
+            message: match tool {
+                Tool::Oxlint => b"Invalid tsconfig"[..].into(),
+                Tool::Eslint => [&b"Invalid tsconfig: "[..], text].concat().into(),
             },
             line: diagnostic.line,
             column: diagnostic.column,
             end: has_location.then_some((diagnostic.end_line, diagnostic.end_column)),
-            details: is_oxlint.then(|| {
+            details: (tool == Tool::Oxlint).then(|| {
                 Box::new(Details {
                     help: help.into(),
                     ..Details::default()
@@ -720,7 +751,7 @@ fn type_error(diagnostic: &Diagnostic) -> LintMessage {
                 .into_bytes()
                 .into(),
         )),
-        message: text[..end].to_vec(),
+        message: text[..end].to_vec().into(),
         line: diagnostic.line,
         column: column(diagnostic.line, diagnostic.column),
         end: Some((
@@ -841,7 +872,7 @@ pub(crate) fn report_not_type_checked(context: &Context, results: &mut [FileResu
     let mut by_path: FxHashMap<&[u8], Vec<LintMessage>> = FxHashMap::default();
     for it in &noted {
         by_path.entry(&it.path).or_default().push(LintMessage {
-            message: it.why.error().to_vec(),
+            message: it.why.error().to_vec().into(),
             line: 1,
             column: 1,
             ..LintMessage::default()
@@ -864,8 +895,8 @@ pub(crate) fn report_not_type_checked(context: &Context, results: &mut [FileResu
 fn too_large_for_flow_analysis() -> LintMessage {
     LintMessage {
         severity: Severity::Warn,
-        message: b"This file is too large for control flow analysis. Reports from rules that need type information may be wrong or incomplete."
-            .to_vec(),
+        message: b"This file is too large for control flow analysis. Reports from rules that need type information may be wrong or incomplete."[..]
+            .into(),
         line: 1,
         column: 1,
         ..LintMessage::default()
@@ -877,16 +908,28 @@ fn too_large_for_flow_analysis() -> LintMessage {
 struct Fixing {
     /// `None` means the text on disk.
     current: Option<Vec<u8>>,
-    previous: Option<Vec<u8>>,
     passes: usize,
-    is_fixed: bool,
-    /// Number of fixes applied to get `current`.
-    fixes: usize,
+    /// Set if fixes produced `current`.
+    history: Option<FixHistory>,
     /// No more fixes are applied. Only the messages for `current` are still needed.
     is_done: bool,
-    /// The rules whose fixes the last pass applied, then `is_fixed` and `fixes` as they were before that pass.
-    last_pass: Option<(Vec<RuleId>, bool, usize)>,
-    /// [`LintResult::tolerated_errors`] of `previous`.
+}
+
+struct FixHistory {
+    /// Number of fixes applied, over all passes.
+    fixes: usize,
+    /// `None` after a later pass was reverted.
+    last_pass: Option<FixPass>,
+}
+
+/// What it takes to revert a pass.
+struct FixPass {
+    /// The rules whose fixes it applied.
+    rules: Vec<RuleId>,
+    text_before: Vec<u8>,
+    /// [`FixHistory::fixes`] of `text_before`.
+    fixes_before: Option<usize>,
+    /// [`LintResult::tolerated_errors`] of `text_before`.
     tolerated_before: usize,
 }
 
@@ -940,41 +983,47 @@ pub(crate) fn lint(
             let (mut result, text) = match (linted, &state.current) {
                 (Some(linted), _) => linted,
                 // It was in a program before it was fixed.
-                (None, Some(current)) => (
-                    context.verify_pass(file.path, current, file.config, state.previous.is_some()),
-                    Some(current.clone()),
-                ),
+                (None, Some(current)) => {
+                    let was_just_fixed =
+                        (state.history.as_ref()).is_some_and(|it| it.last_pass.is_some());
+                    (
+                        context.verify_pass(file.path, current, file.config, was_just_fixed),
+                        Some(current.clone()),
+                    )
+                }
                 (None, None) => continue,
             };
             // Revert the last pass's fixes.
-            if breaks_syntax(&result, state.tolerated_before)
-                && let (Some(before), Some((rules, was_fixed, fixes))) =
-                    (state.previous.take(), state.last_pass.take())
+            if let Some(FixHistory { last_pass, .. }) = &mut state.history
+                && let Some(pass) =
+                    last_pass.take_if(|it| breaks_syntax(&result, it.tolerated_before))
             {
-                context.note_broken_fixes(file.path, rules);
+                context.note_broken_fixes(file.path, pass.rules);
                 *state = Fixing {
-                    current: Some(before),
-                    is_fixed: was_fixed,
-                    fixes,
+                    current: Some(pass.text_before),
+                    history: pass.fixes_before.map(|fixes| FixHistory {
+                        fixes,
+                        last_pass: None,
+                    }),
                     is_done: true,
                     ..Fixing::default()
                 };
                 next.push(index);
                 continue;
             }
-            let mut finish = |result: LintResult, text: Option<Vec<u8>>, fixed: (bool, usize)| {
-                let (is_fixed, fixes) = fixed;
+            let fixes_before = state.history.as_ref().map(|it| it.fixes);
+            let mut finish = |result: LintResult, text: Option<Vec<u8>>, fixes: Option<usize>| {
                 // Without a text there's nothing to write.
-                let is_fixed = is_fixed && text.is_some();
+                let fixes = fixes.filter(|_| text.is_some());
                 let mut result = context.result(
                     crate::paths::to_native(file.path.to_vec()),
                     result,
                     text.unwrap_or_default(),
-                    is_fixed,
+                    fixes.is_some(),
                     file.config,
                 );
                 result.had_types = true;
-                result.fixes = if is_fixed { fixes } else { 0 };
+                result.fixes = fixes.unwrap_or(0);
                 done[index] = Some(result);
             };
             let has_fixes = context.fixes_file(file.path)
@@ -982,11 +1031,11 @@ pub(crate) fn lint(
                 && result.messages.iter().any(|it| it.fix.is_some());
             let (true, Some(text)) = (has_fixes, &text) else {
                 let text = state.current.take().or(text);
-                finish(result, text, (state.is_fixed, state.fixes));
+                finish(result, text, fixes_before);
                 continue;
             };
             state.passes += 1;
-            if file.config.language.is_oxlint {
+            if file.config.language.is_oxlint() {
                 crate::lint::order_fixes_as_oxlint(&mut result.messages);
             }
             let was_rejected = result.messages.iter().any(|it| it.is_fatal);
@@ -994,17 +1043,17 @@ pub(crate) fn lint(
                 context.should_fix(message)
             });
             result.messages = fixed.remaining;
-            if file.config.language.is_oxlint {
+            if file.config.language.is_oxlint() {
                 // They're sorted by location now, so put them back in reported order.
                 bun_lint::utils::sort::sort_by_key(&mut result.messages, |it| it.reported);
             }
             if !fixed.is_fixed {
                 let text = state.current.take().or(Some(fixed.output));
-                finish(result, text, (state.is_fixed, state.fixes));
+                finish(result, text, fixes_before);
                 continue;
             }
             // oxlint only runs one fix pass.
-            if file.config.language.is_oxlint {
+            if file.config.language.is_oxlint() {
                 // If oxc already rejected the file, tsgolint's fixes are kept anyway.
                 if !was_rejected
                     && !context.parses(file.path, &fixed.output, file.config)
@@ -1019,18 +1068,24 @@ pub(crate) fn lint(
                     next.push(index);
                     continue;
                 }
-                finish(result, Some(text.clone()), (true, fixed.count));
+                finish(result, Some(text.clone()), Some(fixed.count));
                 if let Some(done) = &mut done[index] {
                     done.fixed_text = Some(fixed.output);
                 }
                 continue;
             }
-            state.last_pass = Some((fixed.applied, state.is_fixed, state.fixes));
-            state.is_fixed = true;
-            state.fixes += fixed.count;
-            let two_passes_ago = state.previous.replace(text.clone());
-            state.tolerated_before = result.tolerated_errors;
-            let is_circular = state.passes > 1 && two_passes_ago.as_ref() == Some(&fixed.output);
+            let before = state.history.replace(FixHistory {
+                fixes: fixes_before.unwrap_or(0) + fixed.count,
+                last_pass: Some(FixPass {
+                    rules: fixed.applied,
+                    text_before: text.clone(),
+                    fixes_before,
+                    tolerated_before: result.tolerated_errors,
+                }),
+            });
+            let earlier_pass = before.and_then(|it| it.last_pass);
+            let is_circular =
+                state.passes > 1 && earlier_pass.is_some_and(|it| it.text_before == fixed.output);
             if is_circular {
                 on_circular_fixes(file.path);
             }

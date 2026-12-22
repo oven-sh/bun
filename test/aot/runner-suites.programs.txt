@@ -31,6 +31,9 @@ test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import p
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > combined suffixes follow a fixed precedence, and look-alike queries are ignored
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > in the query of import.meta.glob
 test/js/bun/import-attributes/import-attributes.test.ts: suffixes of an import path > other kinds of files
+# A typed re-export of code is a module of its own in a compiled program.
+test/js/bun/import-attributes/import-attributes.test.ts: run > a re-export of code with its type does not run it again
+test/js/bun/import-attributes/import-attributes.test.ts: test --isolate > a re-export of code with its type does not run it again
 test/js/bun/resolve/import-query.test.ts: dynamic import of a .node addon ignores a query string suffix
 test/js/bun/resolve/import-query.test.ts: require of a .node addon with a query string reaches process.dlopen
 test/js/bun/resolve/import-query.test.ts: static import of a .node addon ignores a query string suffix
@@ -41,13 +44,6 @@ test/js/bun/resolve/resolve.test.ts: TypeScript extension rewrite matrix > `dep/
 test/js/bun/resolve/resolve.test.ts: TypeScript extension rewrite matrix > `dep/m` inside node_modules resolves to null
 test/js/bun/resolve/resolve.test.ts: TypeScript extension rewrite matrix > an exact target with no extension is not probed
 test/js/bun/resolve/resolve.test.ts: can resolve with source directories that do not exist
-test/js/bun/resolve/resolve.test.ts: file url in await import resolves
-test/js/bun/resolve/resolve.test.ts: file url in import resolves
-test/js/bun/resolve/resolve.test.ts: file url in require resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters in await import resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters in import statement resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters not encoded in await import resolves
-test/js/bun/resolve/resolve.test.ts: file url with special characters not encoded in import statement resolves
 test/js/bun/resolve/resolve.test.ts: import() of a file written after its directory was read, by an absolute path with forward slashes
 test/js/bun/resolve/resolve.test.ts: require() of a file written after its directory was read, by an absolute path with forward slashes
 test/js/bun/resolve/resolve.test.ts: tsconfig paths skip `.d.ts` substitutions > a `.d.ts`-only alias with no real module still reports the original specifier
@@ -194,7 +190,6 @@ test/js/node/v8/capture-stack-trace.test.js: CallFrame.p.getFunction does not ex
 test/js/node/v8/capture-stack-trace.test.js: CallFrame.p.getFunction hides internal callees from sloppy code
 test/js/node/v8/capture-stack-trace.test.js: a stack that a collection materializes reads the same in a Worker
 test/js/bun/test/stack.test.ts: err.line and err.column are set
-test/js/bun/resolve/resolve.test.ts: file url with special characters in require resolves
 # "(unnamed)" is a beforeAll() that runs a fixture in TypeScript with a type error: the tests behind it don't run.
 test/js/bun/resolve/import-meta-glob.test.ts: bun run > import.meta.glob > (unnamed)
 test/js/bun/resolve/import-meta-glob.test.ts: errors > (unnamed)
@@ -301,61 +296,62 @@ test/bundler/bun-build-compile.test.ts: ELF section > compiled binary preserves 
 test/bundler/bundler_bun.test.ts: bundler > bun/TargetBunNoSourcemapMessage
 test/bundler/bundler_bun.test.ts: bundler > bun/TargetBunSourcemapInline
 test/bundler/bundler_bun.test.ts: bundler > bun/UnknownBunSpecifierDoesNotLoadThePackageNamedLikeItsSuffix-esm
-test/bundler/bundler_compile.test.ts: bundler > ESM bytecode cache is used at runtime
 test/bundler/bundler_compile.test.ts: bundler > compile/BannerNonAsciiUTF8
-test/bundler/bundler_compile.test.ts: bundler > compile/Bun.embeddedFiles
-test/bundler/bundler_compile.test.ts: bundler > compile/Bun.isStandaloneExecutable
-test/bundler/bundler_compile.test.ts: bundler > compile/CanRequireLocalPackages
-test/bundler/bundler_compile.test.ts: bundler > compile/DynamicImport
-test/bundler/bundler_compile.test.ts: bundler > compile/DynamicImportEmbeddedEntryPoint
-test/bundler/bundler_compile.test.ts: bundler > compile/DynamicRequire
 test/bundler/bundler_compile.test.ts: bundler > compile/ESMBytecode+ExternalImportInCommonJSWrapper
 test/bundler/bundler_compile.test.ts: bundler > compile/ESMBytecode+ExternalImportInCommonJSWrapper+minify
 test/bundler/bundler_compile.test.ts: bundler > compile/ESMBytecode+ReExportExternalFromEntryPoint
 test/bundler/bundler_compile.test.ts: bundler > compile/ESMBytecode+ReExportExternalFromEntryPoint+minify
-test/bundler/bundler_compile.test.ts: bundler > compile/EmbeddedFileNamesPerThread
-test/bundler/bundler_compile.test.ts: bundler > compile/EmbeddedResolveMisses
-test/bundler/bundler_compile.test.ts: bundler > compile/EmbeddedResolvePrecedence
 test/bundler/bundler_compile.test.ts: bundler > compile/FooterNonAsciiUTF8
 test/bundler/bundler_compile.test.ts: bundler > compile/HelloWorldBytecode
 test/bundler/bundler_compile.test.ts: bundler > compile/HelloWorldWithProcessVersionsBun
 test/bundler/bundler_compile.test.ts: bundler > compile/HelloWorldWithProcessVersionsBunAPI
 test/bundler/bundler_compile.test.ts: bundler > compile/ImportDeferBytecode+cjs
 test/bundler/bundler_compile.test.ts: bundler > compile/ImportDeferBytecode+esm
-test/bundler/bundler_compile.test.ts: bundler > compile/ImportMetaMain
-test/bundler/bundler_compile.test.ts: bundler > compile/NoAutoInstall
 test/bundler/bundler_compile.test.ts: bundler > compile/NonAsciiChunkReadsBackAsUTF8
-test/bundler/bundler_compile.test.ts: bundler > compile/ReactSSR+bytecode+cjs+minify
-test/bundler/bundler_compile.test.ts: bundler > compile/ReactSSR+bytecode+esm
-test/bundler/bundler_compile.test.ts: bundler > compile/ReactSSR+bytecode+esm+minify
-test/bundler/bundler_compile.test.ts: bundler > compile/ReactSSR+cjs
-test/bundler/bundler_compile.test.ts: bundler > compile/ReactSSR+cjs+minify
-test/bundler/bundler_compile.test.ts: bundler > compile/ReactSSR+esm
-test/bundler/bundler_compile.test.ts: bundler > compile/ReactSSR+esm+minify
-test/bundler/bundler_compile.test.ts: bundler > compile/ResolveEmbeddedFileOutfile
 test/bundler/bundler_compile.test.ts: bundler > compile/RuntimeRequireEmbeddedCJS+bytecode
-test/bundler/bundler_compile.test.ts: bundler > compile/SourceMap
-test/bundler/bundler_compile.test.ts: bundler > compile/SourceMapBigFile
-test/bundler/bundler_compile.test.ts: bundler > compile/TextImport
-test/bundler/bundler_compile.test.ts: bundler > compile/TextImportBytecode
-test/bundler/bundler_compile.test.ts: bundler > compile/TextImportBytecodeESM
-test/bundler/bundler_compile.test.ts: bundler > compile/TextImportClientChunkStaysInline
-test/bundler/bundler_compile.test.ts: bundler > compile/VariousBunAPIs
-test/bundler/bundler_compile.test.ts: bundler > compile/WorkerRelativePathTSExtensionBytecode
-test/bundler/bundler_compile.test.ts: bundler > compile/pathToFileURLWorks
-test/bundler/bundler_compile.test.ts: bundler > compile/sqlite-file
-test/bundler/bundler_compile.test.ts: compile --compile-executable-path rejects a Mach-O template whose __BUN segment offsets exceed the file bounds
-test/bundler/bundler_compile.test.ts: compile --compile-executable-path rejects a Mach-O template whose __LINKEDIT offsets would pass 4 GiB once the bundle is embedded
-test/bundler/bundler_compile.test.ts: compile --compile-executable-path rejects a template shorter than the executable-format header
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBothTsconfigAndPackageJson
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigDefault
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigEnabled
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigEnabledCLI
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigEnabledWithExecArgv
+test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadDotenvDefault
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadPackageJsonExportsCLI
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadPackageJsonExportsEnabled
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadTsconfigPathsCLI
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadTsconfigPathsEnabled
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/Bun.embeddedFiles
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/Bun.isStandaloneExecutable
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/DynamicImportEmbeddedEntryPoint
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/EmbeddedFileNamesPerThread
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/EmbeddedResolveMisses
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/EmbeddedResolvePrecedence
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ReactSSR+bytecode+cjs+minify
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ReactSSR+bytecode+esm
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ReactSSR+bytecode+esm+minify
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ReactSSR+cjs
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ReactSSR+cjs+minify
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ReactSSR+esm
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ReactSSR+esm+minify
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/ResolveEmbeddedFileOutfile
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/VariousBunAPIs
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/WorkerRelativePathTSExtensionBytecode
+test/bundler/bundler_compile_embedded.test.ts: bundler > compile/pathToFileURLWorks
+test/bundler/bundler_compile_imports.test.ts: bundler > ESM bytecode cache is used at runtime
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/CanRequireLocalPackages
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/DynamicImport
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/DynamicRequire
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/ImportMetaMain
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/NoAutoInstall
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/SourceMap
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/SourceMapBigFile
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/TextImport
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/TextImportBytecode
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/TextImportBytecodeESM
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/TextImportClientChunkStaysInline
+test/bundler/bundler_compile_imports.test.ts: bundler > compile/sqlite-file
+test/bundler/bundler_compile_imports.test.ts: compile --compile-executable-path rejects a Mach-O template whose __BUN segment offsets exceed the file bounds
+test/bundler/bundler_compile_imports.test.ts: compile --compile-executable-path rejects a Mach-O template whose __LINKEDIT offsets would pass 4 GiB once the bundle is embedded
+test/bundler/bundler_compile_imports.test.ts: compile --compile-executable-path rejects a template shorter than the executable-format header
 test/bundler/bundler_compile_prelinked.test.ts: bundler > compile/prelinked/BannerFooter/ImportMeta
 test/bundler/bundler_compile_prelinked.test.ts: bundler > compile/prelinked/BannerFooter/TopLevelAwait
 test/bundler/bundler_compile_prelinked.test.ts: bundler > compile/prelinked/DefaultAndNamed
@@ -447,7 +443,12 @@ test/js/bun/resolve/resolve.test.ts: in a directory named a\b > runs from anothe
 test/js/bun/resolve/resolve.test.ts: a backslash is part of a name: createRequire()
 test/js/bun/resolve/resolve.test.ts: in a directory named a\ > resolves after process.chdir() into it and back
 test/js/bun/resolve/resolve.test.ts: in a directory named a\b > resolves after process.chdir() into it and back
+# These load code that only resolves once the program has installed a package or rewritten its "exports", so it was not compiled with the program.
+test/js/bun/resolve/resolve.test.ts: NODE_PATH test > should find a package that is installed after a failed lookup
+test/js/bun/resolve/resolve.test.ts: a self-reference has the "exports" of a package.json that was read again
 # These start a Worker from a file that the program writes.
 test/js/bun/resolve/resolve.test.ts: finds a worker in a directory that is created later and written with a separator at the end
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with /./
 test/js/bun/resolve/resolve.test.ts: finds a worker that is created later and written with //
+# These import files that the program writes while it runs.
+test/js/bun/resolve/resolve.test.ts: workers import the files that each of them has just written to the same folder

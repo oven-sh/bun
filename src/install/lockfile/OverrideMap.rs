@@ -3,14 +3,17 @@ use core::cmp::Ordering;
 
 use crate::DependencyID;
 use crate::Error;
-use crate::package_manager::workspace_package_json_cache::{GetJSONOptions, GetResult};
-use crate::{PackageID, invalid_package_id};
-use bun_collections::{ArrayHashMap, index_sort};
+use crate::package_manager::workspace_package_json_cache::{
+    GetJSONOptions, GetResult, WorkspacePackageJSONCache,
+};
+use crate::package_manager_real::NpmAliasMap;
+use crate::{OptionalPackageID, PackageID};
+use bun_collections::{ArrayHashMap, IdVec, index_sort};
+use bun_install::PackageNameHash;
 use bun_install::dependency::{
     self, Behavior, Dependency, DependencyExt as _, NpmAliasRegistry, Tag as VersionTag,
     VersionExt as _,
 };
-use bun_install::{PackageManager, PackageNameHash};
 use bun_output::{declare_scope, scoped_log};
 use bun_semver::String as SemverString;
 use bun_semver::Version as SemverVersion;
@@ -22,7 +25,7 @@ use super::override_selector::{
 use super::package::PackageColumns as _;
 use super::package::workspace_map::{WorkspaceMap, package_json_dir};
 use super::package::{DependencyGroup, value_loc_of};
-use super::{CatalogMap, Lockfile, StringBuilder, package::Package};
+use super::{CatalogMap, Lockfile, StringBuilder};
 use crate::bun_json::Expr;
 
 declare_scope!(OverrideMap, visible);
@@ -126,8 +129,8 @@ fn cmp_range_text(l: &ScopedOverride, r: &ScopedOverride, buf: &[u8]) -> Orderin
 /// package's dependencies can move.
 #[derive(Default)]
 struct OwnerIndex {
-    by_dep: Vec<PackageID>,
-    packages_indexed: usize,
+    by_dep: IdVec<DependencyID, OptionalPackageID>,
+    packages_indexed: PackageID,
 }
 
 impl OwnerIndex {
@@ -135,9 +138,9 @@ impl OwnerIndex {
         let end = (rows.end() as usize).min(dependencies_len);
         let begin = (rows.begin() as usize).min(end);
         if end > self.by_dep.len() {
-            self.by_dep.resize(end, invalid_package_id);
+            self.by_dep.resize(end, OptionalPackageID::NONE);
         }
-        self.by_dep[begin..end].fill(owner);
+        self.by_dep.raw_mut()[begin..end].fill(owner.into());
     }
 }
 
@@ -205,10 +208,10 @@ fn is_comment_key(key: &[u8]) -> bool {
 
 struct ParseContext<'a, 'b> {
     field: Field,
-    pm: &'a mut PackageManager,
-    lockfile_dependencies: &'a [Dependency],
-    root_package: &'a Package,
-    log: &'a mut bun_ast::Log,
+    json_cache: &'a mut WorkspacePackageJSONCache,
+    aliases: &'a mut NpmAliasMap,
+    root_dependencies: &'a [Dependency],
+    log: &'a bun_ast::Log,
     source: &'a bun_ast::Source<'a>,
     workspace_names: &'a WorkspaceMap,
     builder: &'a mut StringBuilder<'b>,
@@ -232,7 +235,7 @@ impl OverrideMap {
         dependency_id: DependencyID,
         name_hash: PackageNameHash,
     ) -> Option<OverrideRule<'_>> {
-        let declared = &lockfile.buffers.dependencies[dependency_id as usize].version;
+        let declared = &lockfile.buffers.dependencies[dependency_id].version;
         self.lookup_declared(lockfile, dependency_id, name_hash, declared)
     }
 
@@ -244,7 +247,7 @@ impl OverrideMap {
         dependency_id: DependencyID,
         name_hash: PackageNameHash,
     ) -> Option<OverrideRule<'_>> {
-        let declared = &lockfile.buffers.dependencies[dependency_id as usize].version;
+        let declared = &lockfile.buffers.dependencies[dependency_id].version;
         self.lookup_selecting(
             lockfile,
             dependency_id,
@@ -370,43 +373,36 @@ impl OverrideMap {
         lockfile: &Lockfile,
         dependency_id: DependencyID,
     ) -> Option<(PackageNameHash, Option<SemverVersion>)> {
-        let owner_id = self.owner_package_id(lockfile, dependency_id);
-        if owner_id == invalid_package_id {
-            return None;
-        }
+        let owner_id = self.owner_package_id(lockfile, dependency_id)?;
         Some((
-            lockfile.packages.items_name_hash()[owner_id as usize],
+            lockfile.packages.items_name_hash()[owner_id],
             lockfile.package_version(owner_id),
         ))
     }
 
-    fn owner_package_id(&self, lockfile: &Lockfile, dependency_id: DependencyID) -> PackageID {
+    fn owner_package_id(
+        &self,
+        lockfile: &Lockfile,
+        dependency_id: DependencyID,
+    ) -> Option<PackageID> {
         let dep_slices = lockfile.packages.items_dependencies();
         let dependencies_len = lockfile.buffers.dependencies.len();
         let mut index = self.owner_index.borrow_mut();
         let index = &mut *index;
-        if index.packages_indexed < dep_slices.len() {
-            for (pkg_id, slice) in dep_slices.iter().enumerate().skip(index.packages_indexed) {
-                index.record(pkg_id as PackageID, *slice, dependencies_len);
+        if dep_slices.has(index.packages_indexed) {
+            for (pkg_id, slice) in dep_slices.iter_enumerated_from(index.packages_indexed) {
+                index.record(pkg_id, *slice, dependencies_len);
             }
-            index.packages_indexed = dep_slices.len();
+            index.packages_indexed = dep_slices.next_id();
         }
-        let owner = index
-            .by_dep
-            .get(dependency_id as usize)
-            .copied()
-            .unwrap_or(invalid_package_id);
-        if owner != invalid_package_id && dep_slices[owner as usize].contains(dependency_id) {
-            return owner;
+        if let Some(owner) = (index.by_dep.get(dependency_id)).and_then(|owner| owner.get())
+            && dep_slices[owner].contains(dependency_id)
+        {
+            return Some(owner);
         }
-        let Some(owner) = dep_slices
-            .iter()
-            .position(|slice| slice.contains(dependency_id))
-        else {
-            return invalid_package_id;
-        };
-        index.record(owner as PackageID, dep_slices[owner], dependencies_len);
-        owner as PackageID
+        let owner = dep_slices.find_id(|slice| slice.contains(dependency_id))?;
+        index.record(owner, dep_slices[owner], dependencies_len);
+        Some(owner)
     }
 
     /// Plain rules only: a scoped rule does not make every edge of this name root-authored (trust checks in PackageManagerEnqueue.rs / PackageInstaller.rs).
@@ -468,7 +464,7 @@ impl OverrideMap {
         &self,
         catalogs: &CatalogMap,
         buf: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         source: &bun_ast::Source,
         root: &Expr,
         has_workspaces: bool,
@@ -552,7 +548,7 @@ impl OverrideMap {
         self.map.sort(|_, deps: &[Dependency], l, r| {
             deps[l].name.order(deps[r].name, string_bytes, string_bytes) == Ordering::Less
         });
-        index_sort::sort_vec_by(&mut self.scoped, |l, r| {
+        index_sort::sort_slice_by(&mut self.scoped, |l, r| {
             l.parent
                 .is_some()
                 .cmp(&r.parent.is_some())
@@ -576,39 +572,24 @@ impl OverrideMap {
         });
     }
 
-    pub(crate) fn count(&self, string_bytes: &[u8], builder: &mut StringBuilder) {
-        for dep in self.map.values() {
-            dep.count(string_bytes, builder);
-        }
-        for rule in &self.scoped {
-            if let Some(parent) = &rule.parent {
-                parent.count(string_bytes, builder);
-            }
-            if rule.has_target_range() {
-                builder.count(rule.target_range.literal.slice(string_bytes));
-            }
-            rule.dep.count(string_bytes, builder);
-        }
-    }
-
-    pub(crate) fn clone<PM: NpmAliasRegistry>(
+    pub(crate) fn clone(
         &self,
-        pm: &mut PM,
+        aliases: &mut NpmAliasMap,
         old_string_bytes: &[u8],
         new_builder: &mut StringBuilder,
     ) -> Result<OverrideMap, Error> {
         let mut new = OverrideMap::default();
-        new.map.ensure_total_capacity(self.map.count())?;
+        new.map.ensure_total_capacity(self.map.count());
 
         for (k, v) in self.map.keys().iter().zip(self.map.values()) {
             new.map
-                .put_assume_capacity(*k, v.clone_in(pm, old_string_bytes, new_builder)?);
+                .put_assume_capacity(*k, v.clone_in(aliases, old_string_bytes, new_builder)?);
         }
 
         if !self.scoped.is_empty() {
             new.scoped = Vec::with_capacity(self.scoped.len());
             new.scoped_names
-                .ensure_total_capacity(self.scoped_names.count())?;
+                .ensure_total_capacity(self.scoped_names.count());
             for rule in &self.scoped {
                 let parent = match &rule.parent {
                     None => None,
@@ -640,7 +621,7 @@ impl OverrideMap {
 
     /// Replaces the rule with the same (parent, parent range, target, target range); `buf` is the buffer `rule` was appended into.
     pub(crate) fn push_scoped(&mut self, rule: ScopedOverride, buf: &[u8]) {
-        if self.scoped_names.contains(&rule.dep.name_hash) {
+        if self.scoped_names.insert(rule.dep.name_hash, ()).is_some() {
             if let Some(existing) = self.scoped.iter_mut().find(|existing| {
                 existing.dep.name_hash == rule.dep.name_hash
                     && match (&existing.parent, &rule.parent) {
@@ -659,43 +640,47 @@ impl OverrideMap {
                 *existing = rule;
                 return;
             }
-        } else {
-            self.scoped_names.insert(rule.dep.name_hash, ());
         }
         self.scoped.push(rule);
     }
 
-    /// Row constructor for bun.lock / pnpm-lock.yaml; `Ok(false)` when `value`, the parent range or the target range does not parse.
+    /// Row constructor for bun.lock / pnpm-lock.yaml; `false` when `value`, the parent range or the target range does not parse.
+    #[must_use]
     pub(crate) fn put_lockfile_rule(
         &mut self,
         parent: Option<PackageSelector<'_>>,
         target: PackageSelector<'_>,
         value: &[u8],
         buf: &mut bun_semver::string::Buf<'_>,
-        log: &mut bun_ast::Log,
-    ) -> Result<bool, Error> {
+        log: &bun_ast::Log,
+    ) -> bool {
         let name_hash = SemverBuilder::string_hash(target.name);
-        let name = buf.append_with_hash(target.name, name_hash)?;
-        let Some(target_range) = lockfile_range(name, name_hash, target.range, true, buf, log)?
-        else {
-            return Ok(false);
+        let name = buf.append_with_hash(target.name, name_hash);
+        let Some(target_range) = lockfile_range(
+            name,
+            name_hash,
+            target.range,
+            SelectorRole::Target,
+            buf,
+            log,
+        ) else {
+            return false;
         };
 
         let parent = match parent {
             None => None,
             Some(selector) => {
                 let parent_name_hash = SemverBuilder::string_hash(selector.name);
-                let parent_name = buf.append_with_hash(selector.name, parent_name_hash)?;
+                let parent_name = buf.append_with_hash(selector.name, parent_name_hash);
                 let Some(version) = lockfile_range(
                     parent_name,
                     parent_name_hash,
                     selector.range,
-                    false,
+                    SelectorRole::Parent,
                     buf,
                     log,
-                )?
-                else {
-                    return Ok(false);
+                ) else {
+                    return false;
                 };
                 Some(Dependency {
                     name: parent_name,
@@ -707,11 +692,11 @@ impl OverrideMap {
         };
 
         let is_flat = parent.is_none() && target_range.tag() == VersionTag::Uninitialized;
-        let value = buf.append(value)?;
+        let value = buf.append(value);
         let sliced = value.sliced(buf.bytes.as_slice());
         let Some(version) = dependency::parse(name, name_hash, sliced.slice, &sliced, log, None)
         else {
-            return Ok(false);
+            return false;
         };
         let dep = Dependency {
             name,
@@ -721,7 +706,7 @@ impl OverrideMap {
         };
 
         if is_flat {
-            self.map.put(name_hash, dep)?;
+            self.map.put(name_hash, dep);
         } else {
             self.push_scoped(
                 ScopedOverride {
@@ -732,77 +717,17 @@ impl OverrideMap {
                 buf.bytes.as_slice(),
             );
         }
-        Ok(true)
+        true
     }
 
     // the rest of this struct is expression parsing code:
 
-    pub(crate) fn parse_count(
-        &mut self,
-        pm: &mut PackageManager,
-        log: &mut bun_ast::Log,
-        json_source: &bun_ast::Source,
-        workspace_names: &WorkspaceMap,
-        expr: Expr,
-        builder: &mut StringBuilder,
-    ) {
-        if let Some((field, property)) = Field::of(&expr) {
-            property.expr.for_each_property(|key, _key_loc, value| {
-                if is_comment_key(key) {
-                    return;
-                }
-                builder.count(key);
-                if let Some(value) = value.as_utf8_string_literal() {
-                    if let Ok(Selector { parent, target }) = parse_selector(key) {
-                        builder.count(target.name);
-                        builder.count(target.range);
-                        if let Some(parent) = parent {
-                            builder.count(parent.name);
-                            builder.count(parent.range);
-                        }
-                    }
-                    builder.count(value);
-                    count_ref_value(pm, log, json_source, workspace_names, &expr, value, builder);
-                    return;
-                }
-                if field != Field::Overrides || !value.is_object() {
-                    return;
-                }
-                if let Ok(parent) = parse_package_segment(key) {
-                    builder.count(parent.name);
-                    builder.count(parent.range);
-                }
-                value.for_each_property(|child_key, _child_key_loc, child_value| {
-                    if is_comment_key(child_key) {
-                        return;
-                    }
-                    if let Ok(selector) = parse_selector(child_key) {
-                        builder.count(selector.target.name);
-                        builder.count(selector.target.range);
-                    }
-                    if let Some(child_value) = child_value.as_utf8_string_literal() {
-                        builder.count(child_value);
-                        count_ref_value(
-                            pm,
-                            log,
-                            json_source,
-                            workspace_names,
-                            &expr,
-                            child_value,
-                            builder,
-                        );
-                    }
-                });
-            });
-        }
-    }
-
     pub(crate) fn parse_append(
         &mut self,
-        pm: &mut PackageManager,
-        lockfile_dependencies: &[Dependency],
-        root_package: &Package,
-        log: &mut bun_ast::Log,
+        json_cache: &mut WorkspacePackageJSONCache,
+        aliases: &mut NpmAliasMap,
+        root_dependencies: &[Dependency],
+        log: &bun_ast::Log,
         json_source: &bun_ast::Source,
         workspace_names: &WorkspaceMap,
         expr: Expr,
@@ -814,9 +739,9 @@ impl OverrideMap {
         };
         let mut ctx = ParseContext {
             field,
-            pm,
-            lockfile_dependencies,
-            root_package,
+            json_cache,
+            aliases,
+            root_dependencies,
             log,
             source: json_source,
             workspace_names,
@@ -845,7 +770,7 @@ impl OverrideMap {
             return Err(not_an_object(ctx, expr.loc));
         }
 
-        self.map.ensure_unused_capacity(expr.property_count())?;
+        self.map.ensure_unused_capacity(expr.property_count());
 
         expr.try_for_each_property(|k, key_loc, value_expr| {
             if k.is_empty() {
@@ -863,7 +788,8 @@ impl OverrideMap {
             let value_loc =
                 crate::bun_json::value_loc_of_property(&ctx.source.contents, key_loc, &value_expr);
             if let Some(value) = value_expr.as_utf8_string_literal() {
-                return self.parse_string_rule(ctx, k, key_loc, value, value_loc);
+                self.parse_string_rule(ctx, k, key_loc, value, value_loc);
+                return Ok(());
             }
             if !value_expr.is_object() {
                 ctx.log.add_warning_fmt(
@@ -914,7 +840,7 @@ impl OverrideMap {
                 };
 
                 if child_key == b"." {
-                    return self.put_rule(
+                    self.put_rule(
                         ctx,
                         None,
                         &parent_selector,
@@ -922,6 +848,7 @@ impl OverrideMap {
                         child_value,
                         child_value_loc,
                     );
+                    return Ok(());
                 }
 
                 let target = match parse_selector(child_key) {
@@ -947,7 +874,8 @@ impl OverrideMap {
                     child_key_loc,
                     child_value,
                     child_value_loc,
-                )
+                );
+                Ok(())
             })
         })
     }
@@ -962,7 +890,7 @@ impl OverrideMap {
         if !expr.is_object() {
             return Err(not_an_object(ctx, expr.loc));
         }
-        self.map.ensure_unused_capacity(expr.property_count())?;
+        self.map.ensure_unused_capacity(expr.property_count());
         expr.try_for_each_property(|k, key_loc, value_expr| {
             if k.is_empty() {
                 ctx.log.add_warning_fmt(
@@ -988,7 +916,8 @@ impl OverrideMap {
                 );
                 return Ok(());
             };
-            self.parse_string_rule(ctx, k, key_loc, value, value_loc)
+            self.parse_string_rule(ctx, k, key_loc, value, value_loc);
+            Ok(())
         })
     }
 
@@ -999,19 +928,19 @@ impl OverrideMap {
         key_loc: bun_ast::Loc,
         value: &[u8],
         value_loc: bun_ast::Loc,
-    ) -> Result<(), Error> {
+    ) {
         let Selector { parent, target } = match parse_selector(key) {
             Ok(selector) => selector,
             Err(err) => {
                 warn_selector_error(ctx, key, key_loc, err);
-                return Ok(());
+                return;
             }
         };
         let parent = match parent {
             None => None,
             Some(selector) => match parse_parent(ctx, key_loc, &selector) {
                 Some(parent) => Some(parent),
-                None => return Ok(()),
+                None => return,
             },
         };
         self.put_rule(ctx, parent.as_ref(), &target, key_loc, value, value_loc)
@@ -1025,7 +954,7 @@ impl OverrideMap {
         key_loc: bun_ast::Loc,
         value: &[u8],
         value_loc: bun_ast::Loc,
-    ) -> Result<(), Error> {
+    ) {
         if value.starts_with(b"patch:") {
             // TODO(dylan-conway): apply .patch files to packages
             ctx.log.add_warning_fmt(
@@ -1036,20 +965,25 @@ impl OverrideMap {
                     ctx.field.json_name()
                 ),
             );
-            return Ok(());
+            return;
         }
 
         let name_hash = SemverBuilder::string_hash(target.name);
         let is_flat = parent.is_none() && target.range.is_empty();
         let Some(dep) =
-            parse_override_value(ctx, value_loc, target.name, name_hash, value, is_flat)?
+            parse_override_value(ctx, value_loc, target.name, name_hash, value, is_flat)
         else {
-            return Ok(());
+            return;
         };
-        let Some(target_range) =
-            parse_range(ctx, key_loc, dep.name, dep.name_hash, target.range, true)
-        else {
-            return Ok(());
+        let Some(target_range) = parse_range(
+            ctx,
+            key_loc,
+            dep.name,
+            dep.name_hash,
+            target.range,
+            SelectorRole::Target,
+        ) else {
+            return;
         };
         if is_flat {
             self.map.put_assume_capacity(dep.name_hash, dep);
@@ -1063,7 +997,6 @@ impl OverrideMap {
                 ctx.builder.string_bytes.as_slice(),
             );
         }
-        Ok(())
     }
 }
 
@@ -1075,11 +1008,19 @@ fn rule_loc(root: &Expr, name: &[u8]) -> bun_ast::Loc {
     })
 }
 
-/// A parent is selected by its installed version. A target is selected by how it is declared.
-fn is_selector_range(version: &dependency::Version, is_target: bool) -> bool {
+/// The two halves of `parent>target`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorRole {
+    /// Selected by its installed version.
+    Parent,
+    /// Selected by how it is declared.
+    Target,
+}
+
+fn is_selector_range(version: &dependency::Version, role: SelectorRole) -> bool {
     match &version.value {
-        dependency::Value::Npm(npm) => is_target || !npm.is_alias,
-        dependency::Value::Catalog(_) => is_target,
+        dependency::Value::Npm(npm) => role == SelectorRole::Target || !npm.is_alias,
+        dependency::Value::Catalog(_) => role == SelectorRole::Target,
         _ => false,
     }
 }
@@ -1088,28 +1029,19 @@ fn lockfile_range(
     name: SemverString,
     name_hash: PackageNameHash,
     range: &[u8],
-    is_target: bool,
+    role: SelectorRole,
     buf: &mut bun_semver::string::Buf<'_>,
-    log: &mut bun_ast::Log,
-) -> Result<Option<dependency::Version>, Error> {
+    log: &bun_ast::Log,
+) -> Option<dependency::Version> {
     if range.is_empty() {
-        return Ok(Some(dependency::Version::default()));
+        return Some(dependency::Version::default());
     }
-    let range = buf.append(range)?;
+    let range = buf.append(range);
     let sliced = range.sliced(buf.bytes.as_slice());
-    Ok(
-        match dependency::parse(
-            name,
-            name_hash,
-            sliced.slice,
-            &sliced,
-            log,
-            None::<&mut PackageManager>,
-        ) {
-            Some(version) if is_selector_range(&version, is_target) => Some(version),
-            _ => None,
-        },
-    )
+    match dependency::parse(name, name_hash, sliced.slice, &sliced, log, None) {
+        Some(version) if is_selector_range(&version, role) => Some(version),
+        _ => None,
+    }
 }
 
 /// Re-parses like `Dependency::clone_in` so a prerelease comparator does not keep pointing into the old buffer.
@@ -1194,7 +1126,14 @@ fn parse_parent(
 ) -> Option<Dependency> {
     let name_hash = SemverBuilder::string_hash(selector.name);
     let name = ctx.builder.append::<SemverString>(selector.name);
-    let version = parse_range(ctx, key_loc, name, name_hash, selector.range, false)?;
+    let version = parse_range(
+        ctx,
+        key_loc,
+        name,
+        name_hash,
+        selector.range,
+        SelectorRole::Parent,
+    )?;
     Some(Dependency {
         name,
         name_hash,
@@ -1209,22 +1148,15 @@ fn parse_range(
     name: SemverString,
     name_hash: PackageNameHash,
     range: &[u8],
-    is_target: bool,
+    role: SelectorRole,
 ) -> Option<dependency::Version> {
     if range.is_empty() {
         return Some(dependency::Version::default());
     }
     let appended = ctx.builder.append::<SemverString>(range);
     let sliced = appended.sliced(ctx.builder.string_bytes.as_slice());
-    match dependency::parse(
-        name,
-        name_hash,
-        sliced.slice,
-        &sliced,
-        &mut *ctx.log,
-        None::<&mut PackageManager>,
-    ) {
-        Some(version) if is_selector_range(&version, is_target) => Some(version),
+    match dependency::parse(name, name_hash, sliced.slice, &sliced, ctx.log, None) {
+        Some(version) if is_selector_range(&version, role) => Some(version),
         _ => {
             ctx.log.add_warning_fmt(
                 Some(ctx.source),
@@ -1250,7 +1182,7 @@ fn parse_override_value(
     name_hash: PackageNameHash,
     value: &[u8],
     register_aliases: bool,
-) -> Result<Option<Dependency>, Error> {
+) -> Option<Dependency> {
     let field = ctx.field.label();
     if value.is_empty() {
         ctx.log.add_warning_fmt(
@@ -1258,7 +1190,7 @@ fn parse_override_value(
             loc,
             format_args!("Missing {} value", field),
         );
-        return Ok(None);
+        return None;
     }
     if value == b"-" {
         ctx.log.add_warning_fmt(
@@ -1269,22 +1201,19 @@ fn parse_override_value(
                 bun_core::fmt::escape_control_chars(key)
             ),
         );
-        return Ok(None);
+        return None;
     }
 
     let name = ctx.builder.append::<SemverString>(key);
 
     // https://docs.npmjs.com/cli/v9/configuring-npm/package-json#overrides
-    let literal: SemverString = if value[0] == b'$' {
-        let ref_name = &value[1..];
+    let literal: SemverString = if let [b'$', ref_name @ ..] = value {
         let ref_name_str = SemverString::init(ref_name, ref_name);
         // The spec the root declares for `ref_name`, as written: a range `Package::parse` linked
         // to a workspace is still that range here (and in bun.lock), and the root's `workspaces`
         // entries are not declarations.
         let root_ref = ctx
-            .root_package
-            .dependencies
-            .get(ctx.lockfile_dependencies)
+            .root_dependencies
             .iter()
             .find(|dep| {
                 !dep.behavior.is_workspace()
@@ -1297,7 +1226,7 @@ fn parse_override_value(
         match root_ref {
             Some(root_ref) => root_ref,
             None => match workspace_ref_literal(
-                ctx.pm,
+                ctx.json_cache,
                 ctx.log,
                 ctx.source,
                 ctx.workspace_names,
@@ -1314,7 +1243,7 @@ fn parse_override_value(
                             bun_core::fmt::escape_control_chars(ref_name),
                         ),
                     );
-                    return Ok(None);
+                    return None;
                 }
                 Err(Ambiguous) => {
                     ctx.log.add_warning_fmt(
@@ -1326,7 +1255,7 @@ fn parse_override_value(
                             bun_core::fmt::escape_control_chars(ref_name),
                         ),
                     );
-                    return Ok(None);
+                    return None;
                 }
             },
         }
@@ -1335,17 +1264,13 @@ fn parse_override_value(
     };
 
     let sliced = literal.sliced(ctx.builder.string_bytes.as_slice());
-    let alias_registry: Option<&mut PackageManager> = if register_aliases {
-        Some(&mut *ctx.pm)
-    } else {
-        None
-    };
+    let alias_registry = register_aliases.then_some(&mut *ctx.aliases);
     let Some(version) = Dependency::parse(
         name,
         name_hash,
         sliced.slice,
         &sliced,
-        &mut *ctx.log,
+        ctx.log,
         alias_registry,
     ) else {
         ctx.log.add_warning_fmt(
@@ -1357,52 +1282,29 @@ fn parse_override_value(
                 bun_core::fmt::escape_control_chars(value)
             ),
         );
-        return Ok(None);
+        return None;
     };
 
-    Ok(Some(Dependency {
+    Some(Dependency {
         name,
         name_hash,
         version,
         behavior: Behavior::default(),
-    }))
+    })
 }
 
 /// First string-valued entry for `name` across the four dependency sections of a package.json object.
 fn declared_dependency(root: &Expr, name: &[u8]) -> Option<Expr> {
     DependencyGroup::FOUR.iter().find_map(|group| {
-        root.get(group.prop)
+        root.get(group.prop())
             .and_then(|deps| deps.get(name))
             .filter(|value| value.as_utf8_string_literal().is_some())
     })
 }
 
-fn count_ref_value(
-    pm: &mut PackageManager,
-    log: &mut bun_ast::Log,
-    source: &bun_ast::Source,
-    workspace_names: &WorkspaceMap,
-    root_json: &Expr,
-    value: &[u8],
-    builder: &mut StringBuilder,
-) {
-    let Some(ref_name) = value.strip_prefix(b"$") else {
-        return;
-    };
-    if let Some(declared) = declared_dependency(root_json, ref_name) {
-        if let Some(literal) = declared.as_utf8_string_literal() {
-            builder.count(literal);
-        }
-        return;
-    }
-    if let Ok(Some(literal)) = workspace_ref_literal(pm, log, source, workspace_names, ref_name) {
-        builder.count(&literal);
-    }
-}
-
 fn workspace_ref_literal(
-    pm: &mut PackageManager,
-    log: &mut bun_ast::Log,
+    json_cache: &mut WorkspacePackageJSONCache,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     workspace_names: &WorkspaceMap,
     ref_name: &[u8],
@@ -1413,7 +1315,7 @@ fn workspace_ref_literal(
     let root_dir: &[u8] = package_json_dir(source);
     let mut found: Option<Vec<u8>> = None;
     for relative_dir in workspace_names.keys() {
-        let GetResult::Entry(entry) = pm.workspace_package_json_cache.get_with_path(
+        let GetResult::Entry(entry) = json_cache.get_with_path(
             log,
             &bun_paths::Path::resolve(&[root_dir, relative_dir, b"package.json"]),
             GetJSONOptions {

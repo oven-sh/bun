@@ -20,7 +20,8 @@ mod value_parser;
 use self::doc::Doc;
 use self::memo::Memo;
 use self::sink::Sink;
-use crate::options::{EmbeddedLanguageFormatting, QuoteStyle, TrailingCommas};
+use crate::front_matter::Language;
+use crate::options::{EmbeddedLanguageFormatting, HtmlPlace, TrailingCommas};
 use crate::pragma::BeforeParsing;
 use crate::range::Offsets;
 use crate::stack::Stack;
@@ -176,9 +177,8 @@ fn with_semicolons_after_each(text: &[u8]) -> Cow<'_, [u8]> {
                 }
                 end + 1
             }
-            b'/' if rest.starts_with(b"/*") => {
-                at +=
-                    bun_core::strings::index_of(&rest[2..], b"*/").map_or(rest.len(), |it| it + 4);
+            b'/' if let [b'/', b'*', comment @ ..] = rest => {
+                at += bun_core::strings::index_of(comment, b"*/").map_or(rest.len(), |it| it + 4);
                 continue;
             }
             b'/' if rest.starts_with(b"//") && last != b':' => {
@@ -282,9 +282,7 @@ fn parse_and_print<'o>(
         let last_line_start =
             bun_core::strings::last_index_of_char(front_matter, b'\n').map_or(0, |at| at + 1);
         let language = bun_core::strings::trim_js_whitespace(&front_matter[3..first_line_end]);
-        let is_toml =
-            language == b"toml" || (language.is_empty() && front_matter.starts_with(b"+++"));
-        let is_yaml = language == b"yaml" || (language.is_empty() && !is_toml);
+        let kind = Language::of(language, front_matter);
         let value = crate::front_matter::trim_end_to_last_line(
             bun_core::strings::trim_js_whitespace_start(
                 front_matter
@@ -301,8 +299,8 @@ fn parse_and_print<'o>(
             {
                 None
             }
-            b"" if is_yaml || is_toml => Some(Doc::EMPTY),
-            _ if is_yaml => crate::yaml::document(value, options)
+            b"" if kind.is_some() => Some(Doc::EMPTY),
+            _ if kind == Some(Language::Yaml) => crate::yaml::document(value, options)
                 .and_then(doc::text_to_doc)
                 .ok(),
             _ => None,
@@ -338,15 +336,15 @@ fn parse_and_print<'o>(
             is_original_text: matches!(blanked, Cow::Borrowed(_)),
             extra: &tree.extra,
             syntax: parser,
-            is_oxfmt: options.flavor.is_oxfmt(),
+            flavor: options.flavor,
             rejection: Default::default(),
             stack: Stack::for_tree(),
             convertible_sets: Default::default(),
         },
-        single_quote: matches!(options.quote_style, QuoteStyle::Single),
+        quote_style: options.quote_style,
         trailing_comma: !matches!(options.trailing_commas, TrailingCommas::None),
-        is_oxfmt: options.flavor.is_oxfmt(),
-        is_html_style_attribute: options.in_html.is_style_attribute,
+        flavor: options.flavor,
+        is_html_style_attribute: options.in_html.place == HtmlPlace::StyleAttribute,
         tailwind: options.tailwind.clone(),
         value_stack: Vec::new(),
         comment_after_comma: 0,

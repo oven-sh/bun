@@ -2,6 +2,15 @@ use bun_core::{ZStr, strings};
 use bun_paths::Path;
 use bun_sys::{self, Errno, Fd, FdDirExt, FdExt};
 
+/// Which path the link stores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkForm {
+    /// `target`
+    Relative,
+    /// Windows only: `fallback_junction_target`. `LinkedNodeModules::resolve` explains why.
+    Absolute,
+}
+
 pub(crate) struct Symlinker<'a> {
     pub(crate) dest: &'a ZStr,
     pub(crate) target: &'a ZStr,
@@ -13,9 +22,7 @@ pub(crate) struct Symlinker<'a> {
     /// True if `dest` is inside a symlinked `node_modules` (see `LinkedNodeModules`). A file or
     /// directory that is already at `dest` is then kept, and linking fails.
     pub(crate) is_behind_link: bool,
-    /// Windows only: the link points to the absolute `fallback_junction_target` instead of the
-    /// relative `target`. `LinkedNodeModules::resolve` explains why.
-    pub(crate) is_absolute: bool,
+    pub(crate) form: LinkForm,
     #[cfg(windows)]
     pub(crate) fallback_junction_target: &'a ZStr,
 }
@@ -43,7 +50,7 @@ impl Symlinker<'_> {
         #[cfg(windows)]
         {
             let fallback = self.fallback_junction_target;
-            if self.is_absolute {
+            if self.form == LinkForm::Absolute {
                 return bun_sys::symlink_or_junction(self.dest, fallback, None);
             }
             return bun_sys::symlink_or_junction(self.dest, self.target, Some(fallback));
@@ -137,14 +144,14 @@ impl Symlinker<'_> {
                 };
                 let mut current_link: &[u8] = &current_link_buf[..current_link_len];
 
-                // libuv adds a trailing slash to junctions.
+                // A junction's target has a trailing slash.
                 current_link = bun_paths::without_trailing_sep(current_link);
 
                 let is_current = |target: &[u8]| {
                     strings::eql_long(current_link, bun_paths::without_trailing_sep(target))
                 };
 
-                if !self.is_absolute && is_current(self.target) {
+                if self.form == LinkForm::Relative && is_current(self.target) {
                     return Ok(false);
                 }
 

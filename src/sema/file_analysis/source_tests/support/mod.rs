@@ -15,12 +15,12 @@ pub(crate) use bun_sema::hir_from_data::{
 };
 pub(crate) use bun_sema::import_sites::{
     AutomaticJsx, ImportSite, ImportSiteKind, ImportSpecifier, JsxCallee, JsxImport, JsxImportSet,
-    JsxMode, NamedPath, ResolvedForm, ResolvedFrom, find_key_attribute, is_ignored_key, jsx_callee,
-    jsx_children, macro_callee,
+    JsxMode, KeyAttribute, NamedPath, ResolvedForm, ResolvedFrom, find_key_attribute,
+    is_ignored_key, jsx_callee, jsx_children, macro_callee,
 };
 pub(crate) use bun_sema::module_format::{CommonJsEvidence, DeclaredModuleType, ModuleFormat};
 pub(crate) use bun_sema::session::{Arena, Session};
-pub(crate) use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+pub(crate) use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use bun_sema_standalone::{for_each_parallel, native};
 use bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE;
@@ -322,7 +322,11 @@ impl<'s> Workspace<'s> {
             script_kind: None,
             experimental_decorators: source.experimental_decorators,
             every_file_is_a_module: false,
-            reads_jsdoc: source.reads_jsdoc,
+            jsdoc: match source.reads_jsdoc {
+                true => JsDocComments::Read,
+                false => JsDocComments::Ignored,
+            },
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let mut hir = parse_for_compile(self.arena, &options, source.text, &self.atoms);
@@ -396,6 +400,7 @@ impl<'s> Workspace<'s> {
             is_read_left_out_where_unused: None,
             max_string_bytes: fold.max_string_bytes,
             max_pattern_bytes: fold.max_string_bytes,
+            ..FoldOptions::default()
         };
         FoldInputs::new(options, self.arena)
     }
@@ -513,6 +518,9 @@ impl<'s> Workspace<'s> {
 
     fn define_value(&self, value: Defined<'_>) -> DefineValue<'s> {
         match value {
+            Defined::GlobalPath(names @ ["this" | "import.meta"]) => {
+                DefineValue::Syntax(self.intern_all(names))
+            }
             Defined::GlobalPath(names) => DefineValue::GlobalPath(self.intern_all(names)),
             Defined::RuntimeValue(kind) => DefineValue::RuntimeValue(kind),
             Defined::Value(data) => match data {

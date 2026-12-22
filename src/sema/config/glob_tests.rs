@@ -1,4 +1,5 @@
 use super::{GlobPattern, PathParts, Segment, Usage, parse_segments};
+use crate::resolve::CaseSensitivity;
 
 fn each_path(parts: &[&'static [u8]], longest: usize) -> Vec<Vec<&'static [u8]>> {
     let mut paths: Vec<Vec<&'static [u8]>> = vec![Vec::new()];
@@ -56,11 +57,18 @@ fn directory_pattern_matches_paths() {
         b"b",
     ];
     let folders: [&[u8]; 5] = [b"src", b"a", b"node_modules", b".hidden", b"b"];
-    let (deepest, name_step) = if cfg!(miri) { (1, 4) } else { (4, 1) };
-    for spec in specs {
-        for usage in [Usage::Files, Usage::Directories, Usage::Exclude] {
+    let (deepest, name_step, spec_step) = if cfg!(miri) { (1, 4, 6) } else { (4, 1, 1) };
+    for spec in specs.into_iter().step_by(spec_step) {
+        for usage in [
+            Usage::Files,
+            Usage::Directories,
+            Usage::Exclude,
+            Usage::ContentMapperInclude,
+        ] {
             let prefix_only = usage == Usage::Directories;
-            let Some(pattern) = GlobPattern::compile(spec, b"/base", usage, true) else {
+            let Some(pattern) =
+                GlobPattern::compile(spec, b"/base", usage, CaseSensitivity::Sensitive)
+            else {
                 continue;
             };
             for below in each_path(&folders, deepest) {
@@ -133,12 +141,11 @@ fn segments_match_sequentially() {
     let (longest_spec, longest_name) = if cfg!(miri) { (2, 1) } else { (4, 3) };
     let specs = each_text(&["*", "?", "a", "b", "\u{e9}", "K"], longest_spec);
     let names = each_text(&["a", "b", "\u{e9}", "k"], longest_name);
-    for case_sensitive in [true, false] {
+    for case_sensitivity in [CaseSensitivity::Sensitive, CaseSensitivity::Insensitive] {
         let pattern = GlobPattern {
             components: Vec::new(),
-            is_exclude: true,
-            case_sensitive,
-            exclude_min_js: false,
+            usage: Usage::Exclude,
+            case_sensitivity,
         };
         for spec in &specs {
             let segments = parse_segments(spec.as_bytes());
@@ -146,7 +153,7 @@ fn segments_match_sequentially() {
                 assert_eq!(
                     pattern.match_segments(&segments, name.as_bytes()),
                     matches_sequentially(&pattern, &segments, name),
-                    "{spec} {name} {case_sensitive}",
+                    "{spec} {name} {case_sensitivity:?}",
                 );
             }
         }

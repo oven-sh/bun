@@ -22,6 +22,7 @@
 
 use super::decl::Predicate;
 use super::*;
+use crate::bind::FnOwner;
 use crate::table::{Id, Packed};
 
 /// A `Packed` type, or 0 if the return type isn't cached.
@@ -30,20 +31,19 @@ const RETURN_TYPE: usize = 0;
 /// `SignatureLinks::type_predicates`.
 const TYPE_PREDICATE: usize = 1;
 
-type Row = [u32; 2];
+const CELLS: usize = 2;
 
-/// Number of published signatures per page.
-const PAGE: usize = 64;
+type Row = [u32; CELLS];
 
 /// See the module docs.
 #[derive(Default)]
 pub(super) struct SignatureLinks {
     /// Rows of task-local signatures, indexed by `local_number`.
     own: Vec<Row>,
-    /// Indexed by a published signature's number divided by `PAGE`. Each entry is 1 + the page's index in `published`,
-    /// or 0 if nothing on that page is cached.
-    pages: Vec<u32>,
-    published: Vec<[Row; PAGE]>,
+    /// The directory of `published`.
+    directory: Vec<u32>,
+    /// Rows of published signatures, one after the other.
+    published: crate::local::Pages,
     type_predicates: Vec<Predicate>,
 }
 
@@ -52,12 +52,12 @@ impl SignatureLinks {
     pub(super) fn clear(&mut self) {
         let SignatureLinks {
             own,
-            pages,
+            directory,
             published,
             type_predicates,
         } = self;
         own.clear();
-        pages.clear();
+        directory.clear();
         published.clear();
         type_predicates.clear();
     }
@@ -66,34 +66,19 @@ impl SignatureLinks {
     fn cell(&self, sig: SigId, at: usize) -> u32 {
         match sig.local_number() {
             Some(index) => self.own.get(index as usize).map_or(0, |row| row[at]),
-            None => match self.pages.get(sig.0 as usize / PAGE) {
-                Some(&page) if page != 0 => {
-                    self.published[page as usize - 1][sig.0 as usize % PAGE][at]
-                }
-                _ => 0,
-            },
+            None => self
+                .published
+                .get(&self.directory, sig.0 as usize * CELLS + at),
         }
     }
 
     fn cell_mut(&mut self, sig: SigId, at: usize) -> &mut u32 {
-        let Some(index) = sig.local_number() else {
-            let page = sig.0 as usize / PAGE;
-            if page >= self.pages.len() {
-                cold_path();
-                self.pages.resize(page + 1, 0);
-            }
-            if self.pages[page] == 0 {
-                cold_path();
-                self.published.push([[0; 2]; PAGE]);
-                self.pages[page] = self.published.len() as u32;
-            }
-            return &mut self.published[self.pages[page] as usize - 1][sig.0 as usize % PAGE][at];
-        };
-        if index as usize >= self.own.len() {
-            cold_path();
-            self.own.resize(index as usize + 1, [0; 2]);
+        match sig.local_number() {
+            Some(index) => &mut crate::local::cell_mut(&mut self.own, index)[at],
+            None => self
+                .published
+                .cell(&mut self.directory, sig.0 as usize * CELLS + at),
         }
-        &mut self.own[index as usize][at]
     }
 
     fn cache_return_type(&mut self, sig: SigId, ty: TypeId, _: Stored) {
@@ -133,6 +118,70 @@ enum ReturnTypeSource {
 }
 
 impl<'p, 's> Checker<'p, 's> {
+    #[inline]
+    pub(super) fn sig_facts(&self, sig: SigId) -> SigFacts {
+        match self.types().sig_facts(sig) {
+            facts if facts.is_empty() => self.compute_sig_facts(sig),
+            facts => facts,
+        }
+    }
+
+    #[inline(never)]
+    fn compute_sig_facts(&self, sig: SigId) -> SigFacts {
+        let mut facts = SigFacts::COMPUTED;
+        if let SigData::Construct { class, .. } = *self.types().sig(sig) {
+            let list = self.files().only_type_param_list(class);
+            facts.set(
+                SigFacts::NO_TYPE_PARAMETERS,
+                list.is_some_and(|it| it.1.is_empty()),
+            );
+            facts |= SigFacts::NO_THIS_PARAMETER;
+        }
+        if let SigData::Decl { file, func, mapper } = *self.types().sig(sig) {
+            let trees = self.trees_of_any_file(file);
+            let declaration = &trees.hir[func];
+            // A function expression can take both from its contextual signature.
+            if !matches!(trees.bound.fns[func.idx()].owner, FnOwner::Expr(owner) if trees.bound.is_context_sensitive(owner))
+            {
+                let own = declaration.type_params;
+                let is_generic = !own.is_empty() && !self.has_type_arguments_for(mapper, file, own);
+                facts.set(SigFacts::NO_TYPE_PARAMETERS, !is_generic);
+                // An accessor takes that of the other accessor.
+                let may_have_this = declaration.this_param.is_some()
+                    || matches!(declaration.kind, FnKind::Getter | FnKind::Setter);
+                facts.set(SigFacts::NO_THIS_PARAMETER, !may_have_this);
+            }
+            // Without a return type, a predicate can be inferred.
+            let may_have_predicate = declaration.ret.is_none()
+                || matches!(
+                    trees.hir[declaration.ret].kind,
+                    TypeNodeKind::Predicate { .. }
+                );
+            facts.set(SigFacts::NO_TYPE_PREDICATE, !may_have_predicate);
+        }
+        self.types().set_sig_facts(sig, facts);
+        facts
+    }
+
+    /// True if `mapper` maps each of `type_params` to something else than a clone of it, so that
+    /// `sig_type_params_of_declaration` would find none.
+    fn has_type_arguments_for(
+        &self,
+        mapper: MapperId,
+        file: FileId,
+        type_params: Span<TypeParamId>,
+    ) -> bool {
+        let is_type_argument = |&&(from, to): &&(TypeId, TypeId)| {
+            matches!(*self.data(from), TypeData::TypeParam(of, own, MapperId::IDENTITY)
+                if of == file
+                    && own.0.wrapping_sub(type_params.start) < type_params.len() as u32
+                    && !(self.is_kind(to, tf::TYPE_PARAMETER)
+                        && matches!(*self.data(to), TypeData::TypeParam(f, tp, _) if (f, tp) == (of, own))))
+        };
+        let pairs = self.types().mapping(mapper);
+        pairs.iter().filter(is_type_argument).count() == type_params.len()
+    }
+
     /// Returns `signature.resolvedReturnType` if it's cached and safe to read now.
     #[inline]
     pub(super) fn cached_return_type(&mut self, sig: SigId) -> Option<TypeId> {
@@ -228,7 +277,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// check must not create anything, so it can't recompute which mappers `instantiate_result_of_sig` used. It
     /// requires that no mapper is active instead.
     fn is_type_predicate_settled(&self, file: FileId, func: FnId) -> bool {
-        let hir = self.hir(file);
+        let hir = &self.trees_of_any_file(file).hir;
         let annotation = hir[func].ret;
         let is_declared_type_settled = if annotation.is_none() {
             self.is_inferred_predicate_settled(file, func)
@@ -246,16 +295,16 @@ impl<'p, 's> Checker<'p, 's> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PAGE, SignatureLinks};
+    use super::{CELLS, SignatureLinks};
     use crate::atom::known;
     use crate::check::decl::Predicate;
     use crate::check::task::Stored;
-    use crate::local::LOCAL;
+    use crate::local::{LOCAL, PAGE};
     use crate::types::{SigId, TypeId};
 
     #[test]
     fn each_signature_has_its_own_row() {
-        let page = PAGE as u32;
+        let page = (PAGE / CELLS) as u32;
         let sigs = [0, page - 1, page, 5 * page, LOCAL, LOCAL | 1, LOCAL | 1000].map(SigId);
         let mut links = SignatureLinks::default();
         let predicate = |at: usize| Predicate {

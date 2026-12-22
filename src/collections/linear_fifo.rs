@@ -5,6 +5,7 @@ use core::mem::{self, MaybeUninit};
 use core::ptr;
 
 use bun_alloc::AllocError;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
 /// Backing-storage abstraction; `DYNAMIC` is true for the `.Dynamic` variant.
 // Trait + assoc-consts encode the structurally different layouts per
@@ -29,8 +30,7 @@ pub trait LinearFifoBuffer<T> {
 
 /// Reinterpret `&[MaybeUninit<T>]` as `&[T]`. `MaybeUninit<T>` has identical
 /// layout to `T`; exposing uninitialized bytes as `T` is sound only when any
-/// bit pattern is a valid `T`. Only the methods for `T: Copy` do that — see the
-/// `StaticBuffer` note below for the pending MaybeUninit accessor rework.
+/// bit pattern is a valid `T`. `peek_item` and `peek_item_mut` pass uninitialized slots.
 #[inline(always)]
 fn assume_init_slice<T>(s: &[MaybeUninit<T>]) -> &[T] {
     // SAFETY: see fn doc.
@@ -74,14 +74,6 @@ fn poison<T>(slice: &mut [MaybeUninit<T>], n: usize) {
 // ── .Static ───────────────────────────────────────────────────────────────────
 
 /// `buffer_type == .Static` — inline `[T; N]` storage.
-// INVARIANT: storage is MaybeUninit and exposed as &[T] via pointer cast
-// (`assume_init_slice`). The public API
-// (`writable_slice` hands out `&mut [T]` over not-yet-written slots) bakes in
-// the same exposure for every buffer kind. Sound only for `T` whose
-// any-bit-pattern is valid.
-// The fix is reworking the accessors to operate on `&[MaybeUninit<T>]` and
-// only assume-init the logically-written subranges; `writable_slice`-family
-// callers in other crates see the signature change, so that lives in #31835.
 pub struct StaticBuffer<T, const N: usize>([MaybeUninit<T>; N]);
 
 impl<T, const N: usize> LinearFifoBuffer<T> for StaticBuffer<T, N> {
@@ -396,7 +388,7 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
 
     /// Returns the first section of writable buffer.
     /// Note that this may be of length 0.
-    pub(crate) fn writable_slice(&mut self, offset: usize) -> &mut [T] {
+    fn writable_slice(&mut self, offset: usize) -> &mut [MaybeUninit<T>] {
         let buf_len = self.buf_len();
         if offset > buf_len {
             return &mut [];
@@ -404,7 +396,7 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         let head = self.head;
         let count = self.count;
         let writable = buf_len - count;
-        let buf = assume_init_slice_mut(self.buf.as_mut_slice());
+        let buf = self.buf.as_mut_slice();
         let tail = head + offset + count;
         if tail < buf_len {
             &mut buf[tail..]
@@ -414,9 +406,12 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         }
     }
 
-    /// Returns a writable buffer of at least `size` items, allocating memory as needed.
-    /// Use `fifo.update` once you've written data to it.
-    pub fn writable_with_size(&mut self, size: usize) -> Result<&mut [T], AllocError> {
+    /// Appends what `fill` writes to its cursor: room for `size` contiguous items, allocated as needed.
+    pub fn append_with(
+        &mut self,
+        size: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, T>),
+    ) -> Result<(), AllocError> {
         self.ensure_unused_capacity(size)?;
 
         // try to avoid realigning buffer
@@ -425,15 +420,10 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         if self.writable_slice(0).len() < size {
             self.realign();
         }
-        let slice = self.writable_slice(0);
-        debug_assert!(slice.len() >= size);
-        Ok(&mut slice[..size])
-    }
-
-    /// Update the tail location of the buffer (usually follows use of writable/writableWithSize)
-    pub fn update(&mut self, count: usize) {
-        debug_assert!(self.count + count <= self.buf_len());
-        self.count += count;
+        let mut buf = BorrowedBuf::from(&mut self.writable_slice(0)[..size]);
+        fill(buf.unfilled());
+        self.count += buf.len();
+        Ok(())
     }
 
     /// Appends the data in `src` to the fifo.
@@ -444,15 +434,15 @@ impl<T: Copy, B: LinearFifoBuffer<T>> LinearFifo<T, B> {
         let mut src_left = src;
         while !src_left.is_empty() {
             // reshaped for borrowck — scoped block drops the
-            // `writable` borrow before `self.update`.
+            // `writable` borrow before `self.count` changes.
             let n = {
                 let writable = self.writable_slice(0);
                 debug_assert!(!writable.is_empty());
                 let n = writable.len().min(src_left.len());
-                writable[..n].copy_from_slice(&src_left[..n]);
+                writable[..n].write_copy_of_slice(&src_left[..n]);
                 n
             };
-            self.update(n);
+            self.count += n;
             src_left = &src_left[n..];
         }
     }
@@ -710,12 +700,11 @@ mod tests {
         }
 
         {
-            let buf = fifo.writable_with_size(12).unwrap();
-            assert_eq!(12usize, buf.len());
-            for i in 0..10 {
-                buf[i] = i as u8 + b'a';
-            }
-            fifo.update(10);
+            fifo.append_with(12, |mut to| {
+                assert_eq!(12usize, to.capacity());
+                to.append(b"abcdefghij");
+            })
+            .unwrap();
             assert_eq!(b"abcdefghij", fifo.readable_slice(0));
         }
 

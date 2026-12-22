@@ -49,7 +49,7 @@ impl Rule for NoUselessCall {
                 ast_utils::equal_tokens(cx.file(), obj, this_arg)
             }
             // Other than for a member call, oxlint only knows what `this` is when the callee is an identifier.
-            _ if cx.language().is_oxlint && applied.tag() != ExprTag::Ident => false,
+            _ if cx.language().is_oxlint() && applied.tag() != ExprTag::Ident => false,
             _ => ast_utils::is_null_or_undefined(this_arg),
         };
         if is_valid_this_arg {

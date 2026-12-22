@@ -13,3 +13,5 @@ workspace = true
 # XxHash32 / XxHash64 / XxHash3 are implemented in C++/Highway (runtime-dispatched
 # SIMD for XXH3); the FFI + safe wrappers live in bun_highway.
 bun_highway.workspace = true
+bun_pod.workspace = true
+rustc-hash = "2"

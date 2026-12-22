@@ -5,9 +5,9 @@ use super::bindings::{
     AnswerMember, CopiedExports, Holder, ImportBinding, ModuleExport, ModuleRequest,
     SyntheticExportId, list_in_order_of_stars,
 };
-use super::commonjs_exports::AliasTarget;
+use super::commonjs_exports::FixedTarget;
 use super::failures::ModuleFailureId;
-use super::graph::{ModuleGraph, find};
+use super::graph::ModuleGraph;
 use super::imports::{MockedModules, NamedMember};
 use super::interop::ModuleKind;
 use super::order::{OrderParts, SiteKey};
@@ -17,7 +17,7 @@ use super::test_run_evictions::{NamedByCopies, is_marked};
 use super::wrapped::InnerModuleKind;
 use crate::builtins::RuntimeModule;
 use crate::ir::generated::ModuleRequestKind;
-use crate::ir::parallel::{InParallel, for_each_mut, map_each};
+use crate::ir::parallel::{InParallel, collect_from_each, for_each_mut, map_each};
 use crate::load::contents::load_names::{
     PathAlone, find_module_looked_up_in_cache, find_why_resolver_takes_name_for_path,
 };
@@ -27,12 +27,12 @@ use bun_ast::Loader;
 use bun_sema::atom::Atom;
 use bun_sema::bind::SymbolId;
 use bun_sema::components::strongly_connected_components;
-use bun_sema::hir::{ExprId, FnId, ImportEqualsId, StmtId};
+use bun_sema::hir::{ExprId, FnId, ImportEqualsId, PatId, StmtId};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
-use bun_sema::util::{FxHashMap, FxHashSet};
-use bun_sort_by_number::SortByNumber;
+use bun_sema::util::{FxHashMap, FxHashSet, find_by_key};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -79,13 +79,20 @@ pub enum View {
     Exports(ModuleRef),
 }
 
+/// What the build knows of `__esModule`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum KnownMarker {
+    Present,
+    Absent,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Member {
     Variable(SyntheticExportId),
     Copy(SyntheticExportId),
     Binding(Sym),
     Undefined,
-    Marker(bool),
+    Marker(KnownMarker),
     OnObject,
 }
 
@@ -106,7 +113,172 @@ struct LinkedFiles {
     by_importer: Vec<Vec<FileId>>,
     es_modules_by_importer: Vec<Vec<FileId>>,
     is_target: Vec<bool>,
-    is_on_ring: Vec<bool>,
+    ways: Vec<WayOfFile>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TargetsBelow {
+    Nothing,
+    One(FileId),
+    Many,
+}
+
+impl TargetsBelow {
+    fn and(self, other: TargetsBelow) -> TargetsBelow {
+        match (self, other) {
+            (TargetsBelow::Nothing, it) | (it, TargetsBelow::Nothing) => it,
+            (a, b) if a == b => a,
+            _ => TargetsBelow::Many,
+        }
+    }
+}
+
+/// What lies behind a file, so that no root's walk has to pass a chain of files one by one.
+#[derive(Copy, Clone)]
+struct WayOfFile {
+    targets_below: TargetsBelow,
+    /// How many files lie on the shortest way to the one target below, if that is known.
+    files_to_target: Option<u32>,
+    leads_to_ring: bool,
+    imports_file_twice: bool,
+    is_imported: bool,
+    /// By how many imports of files that are imported themselves.
+    imports_by_imported: u32,
+    /// The one ES module that the file imports, if the file is on no ring. The file leads to the targets that it imports itself and to those
+    /// that the ES module leads to, in the order in which that one leads to them.
+    next: Option<FileId>,
+    /// How many of the file's imports stand before that one.
+    imports_before_next: usize,
+    /// The first file behind that chain which leads to other targets, or to the same ones in another order.
+    first_stop: FileId,
+    /// The first file behind it that imports more than one ES module, and how many files lie in front of that.
+    branch: (FileId, u32),
+    /// The last file behind it that only the file in front of it imports, and how many files lie in front of that.
+    end_of_run: (FileId, u32),
+}
+
+fn find_ways(
+    by_importer: &[Vec<FileId>],
+    es_modules_by_importer: &[Vec<FileId>],
+    is_target: &[bool],
+    ring_of: &[u32],
+    rings_in_order_of_imports: &[Vec<usize>],
+) -> Vec<WayOfFile> {
+    let way_of_unconnected = |file: u32| WayOfFile {
+        targets_below: TargetsBelow::Nothing,
+        files_to_target: None,
+        leads_to_ring: false,
+        imports_file_twice: false,
+        is_imported: false,
+        imports_by_imported: 0,
+        next: None,
+        imports_before_next: 0,
+        first_stop: FileId(file),
+        branch: (FileId(file), 0),
+        end_of_run: (FileId(file), 0),
+    };
+    let mut ways: Vec<WayOfFile> = (0..by_importer.len() as u32)
+        .map(way_of_unconnected)
+        .collect();
+    for imported in es_modules_by_importer.iter().flatten() {
+        ways[imported.idx()].is_imported = true;
+    }
+    for (importer, imported) in by_importer.iter().enumerate() {
+        if ways[importer].is_imported {
+            for &file in imported {
+                ways[file.idx()].imports_by_imported += 1;
+            }
+        }
+    }
+    let targets_of = move |file: FileId| {
+        let imported = by_importer[file.idx()].iter().copied();
+        imported.filter(move |it| is_target[it.idx()])
+    };
+    for ring in rings_in_order_of_imports {
+        let is_ring = ring.len() > 1;
+        let imported = move || {
+            let imported = ring.iter().flat_map(move |&file| &by_importer[file]);
+            imported.copied()
+        };
+        let below = imported().fold(TargetsBelow::Nothing, |below, imported| {
+            below.and(match is_target[imported.idx()] {
+                true => TargetsBelow::One(imported),
+                false => ways[imported.idx()].targets_below,
+            })
+        });
+        let leads_to_ring = is_ring || imported().any(|it| ways[it.idx()].leads_to_ring);
+        for &file in ring {
+            let mut distinct = by_importer[file].clone();
+            distinct.sort_numbers();
+            distinct.dedup();
+            let way = &mut ways[file];
+            way.targets_below = below;
+            way.leads_to_ring = leads_to_ring;
+            way.imports_file_twice = distinct.len() != by_importer[file].len();
+        }
+        let file = ring[0];
+        let imports_itself = es_modules_by_importer[file].contains(&FileId(file as u32));
+        if is_ring || imports_itself || by_importer[file].is_empty() {
+            continue;
+        }
+        if matches!(below, TargetsBelow::One(_)) {
+            let files_behind = |imported: FileId| match is_target[imported.idx()] {
+                true => Some(0),
+                false => ways[imported.idx()].files_to_target,
+            };
+            let behind: Option<Vec<u32>> = imported().map(files_behind).collect();
+            ways[file].files_to_target = behind.and_then(|it| Some(it.into_iter().min()? + 1));
+        }
+        let &[next] = &es_modules_by_importer[file][..] else {
+            continue;
+        };
+        let way_of_next = ways[next.idx()];
+        if by_importer[file].len() == 1 {
+            ways[file].branch = (way_of_next.branch.0, way_of_next.branch.1 + 1);
+            let is_next_on_ring = rings_in_order_of_imports[ring_of[next.idx()] as usize].len() > 1;
+            if way_of_next.imports_by_imported == 1 && !is_next_on_ring {
+                let (end, files) = way_of_next.end_of_run;
+                ways[file].end_of_run = (end, files + 1);
+            }
+        }
+        if !ways[file].imports_file_twice {
+            ways[file].next = Some(next);
+            let place_of_next = by_importer[file].iter().position(|&it| it == next);
+            let before_next = place_of_next.unwrap_or(0);
+            ways[file].imports_before_next = before_next;
+            let stop = way_of_next.first_stop;
+            let way_of_stop = &ways[stop.idx()];
+            let mut own = targets_of(FileId(file as u32)).peekable();
+            let leads_to_the_same = own.peek().is_none()
+                || (way_of_stop.next.is_some()
+                    && way_of_stop.imports_before_next == before_next
+                    && own.eq(targets_of(stop)));
+            if leads_to_the_same {
+                ways[file].first_stop = stop;
+            }
+        }
+    }
+    ways
+}
+
+struct Prefix {
+    root: FileId,
+    is_read_by_require: bool,
+    chain: Chain,
+}
+
+#[derive(Default)]
+struct Chain {
+    targets: Vec<FileId>,
+    /// The file whose walk finds the next targets.
+    walked_from: Option<FileId>,
+    targets_behind_walk: Vec<FileId>,
+}
+
+impl Prefix {
+    fn walk(&self) -> Option<(FileId, bool)> {
+        Some((self.chain.walked_from?, self.is_read_by_require))
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -126,6 +298,7 @@ enum LoadJob {
     MakeRecord,
     StoreRecord,
     LoadRequests,
+    WakeIn(u32),
 }
 
 #[derive(Copy, Clone)]
@@ -133,6 +306,9 @@ struct StepsOfFile {
     root_of_state: u32,
     state: LoadState,
     last_walk: u32,
+    root_that_loads_it_once: u32,
+    root_of_runs: u32,
+    runs_of_root: u32,
 }
 
 #[derive(Default)]
@@ -141,6 +317,8 @@ struct LoadSteps {
     walk: u32,
     of_files: Vec<StepsOfFile>,
     jobs: Vec<(LoadJob, FileId)>,
+    next_job: usize,
+    jobs_awake: usize,
     to_walk: Vec<FileId>,
     walked: Vec<FileId>,
 }
@@ -152,9 +330,78 @@ impl LoadSteps {
             root_of_state: 0,
             state: LoadState::Unrequested,
             last_walk: 0,
+            root_that_loads_it_once: 0,
+            root_of_runs: 0,
+            runs_of_root: 0,
         };
         self.of_files.resize(file_count, untouched);
         self.jobs.clear();
+        self.next_job = 0;
+        self.jobs_awake = 0;
+    }
+
+    fn push(&mut self, job: LoadJob, file: FileId) {
+        if !matches!(job, LoadJob::WakeIn(_)) {
+            self.jobs_awake += 1;
+        }
+        self.jobs.push((job, file));
+    }
+
+    /// The next job, or the next file that wakes.
+    fn take_job(&mut self) -> Option<(LoadJob, FileId)> {
+        if self.jobs_awake == 0 {
+            self.sleep_until_one_wakes();
+        }
+        loop {
+            let &(job, file) = self.jobs.get(self.next_job)?;
+            self.next_job += 1;
+            match job {
+                LoadJob::WakeIn(0) => return Some((job, file)),
+                LoadJob::WakeIn(rounds) => self.jobs.push((LoadJob::WakeIn(rounds - 1), file)),
+                _ => {
+                    self.jobs_awake -= 1;
+                    return Some((job, file));
+                }
+            }
+        }
+    }
+
+    fn sleep_until_one_wakes(&mut self) {
+        let mut rounds = u32::MAX;
+        for (job, _) in &self.jobs[self.next_job..] {
+            if let LoadJob::WakeIn(left) = job {
+                rounds = rounds.min(*left);
+            }
+        }
+        for (job, _) in &mut self.jobs[self.next_job..] {
+            if let LoadJob::WakeIn(left) = job {
+                *left -= rounds;
+            }
+        }
+    }
+
+    fn loads_once(&self, file: FileId) -> bool {
+        self.of_files[file.idx()].root_that_loads_it_once == self.root_number
+    }
+
+    fn set_loads_once(&mut self, file: FileId) {
+        self.of_files[file.idx()].root_that_loads_it_once = self.root_number;
+    }
+
+    fn count_run_of_root(&mut self, end: FileId) {
+        let of_file = &mut self.of_files[end.idx()];
+        if core::mem::replace(&mut of_file.root_of_runs, self.root_number) != self.root_number {
+            of_file.runs_of_root = 0;
+        }
+        of_file.runs_of_root += 1;
+    }
+
+    fn runs_of_root(&self, end: FileId) -> u32 {
+        let of_file = &self.of_files[end.idx()];
+        match of_file.root_of_runs == self.root_number {
+            true => of_file.runs_of_root,
+            false => 0,
+        }
     }
 
     fn state(&self, file: FileId) -> LoadState {
@@ -180,8 +427,146 @@ impl LoadSteps {
 }
 
 impl LinkedFiles {
-    fn leads_to_target(&self, es_module: FileId) -> bool {
-        !self.by_importer[es_module.idx()].is_empty()
+    fn follow_chain(&self, root: FileId, is_read_by_require: bool) -> Chain {
+        let mut chain = Chain::default();
+        let mut file = self.ways[root.idx()].first_stop;
+        loop {
+            let way = &self.ways[file.idx()];
+            match way.targets_below {
+                TargetsBelow::Nothing => break,
+                TargetsBelow::One(target) => {
+                    chain.targets.push(target);
+                    break;
+                }
+                TargetsBelow::Many => {}
+            }
+            let Some(next) = way.next else {
+                chain.walked_from = Some(file);
+                break;
+            };
+            let imported = &self.by_importer[file.idx()];
+            // A require() makes what a module imports level by level.
+            let (before, behind) = imported.split_at(match is_read_by_require {
+                true => imported.len(),
+                false => way.imports_before_next,
+            });
+            let is_target = |it: &FileId| self.is_target[it.idx()];
+            chain
+                .targets
+                .extend(before.iter().copied().filter(is_target));
+            let behind = behind.iter().rev().copied();
+            chain.targets_behind_walk.extend(behind.filter(is_target));
+            file = self.ways[next.idx()].first_stop;
+        }
+        chain.targets_behind_walk.reverse();
+        let mut listed = FxHashSet::default();
+        chain.targets.retain(|&target| listed.insert(target));
+        chain
+    }
+
+    fn list_targets_below(
+        &self,
+        start: FileId,
+        is_read_by_require: bool,
+        steps: &mut LoadSteps,
+    ) -> Vec<FileId> {
+        if !is_read_by_require {
+            return self.list_targets_in_order_of_imports(start, steps);
+        }
+        if self.ways[start.idx()].leads_to_ring {
+            return self.list_targets_by_level(start, steps);
+        }
+        let target_count = self.count_targets_below(start, steps);
+        self.list_targets_as_require_makes_them(start, target_count, steps)
+    }
+
+    fn count_targets_below(&self, start: FileId, steps: &mut LoadSteps) -> usize {
+        steps.begin(self.by_importer.len());
+        let mut count = 0;
+        let mut importers = vec![start];
+        while let Some(importer) = importers.pop() {
+            for &imported in &self.by_importer[importer.idx()] {
+                let way = &self.ways[imported.idx()];
+                if self.is_target[imported.idx()] {
+                    count += usize::from(steps.take_if_unseen(imported));
+                } else if let TargetsBelow::One(target) = way.targets_below {
+                    count += usize::from(steps.take_if_unseen(target));
+                } else if steps.take_if_unseen(way.branch.0) {
+                    importers.push(way.branch.0);
+                }
+            }
+        }
+        count
+    }
+
+    fn list_targets_in_order_of_imports(
+        &self,
+        start: FileId,
+        steps: &mut LoadSteps,
+    ) -> Vec<FileId> {
+        steps.begin(self.by_importer.len());
+        let mut found = Vec::new();
+        steps.take_if_unseen(start);
+        let mut importers = vec![self.by_importer[start.idx()].iter()];
+        while let Some(imports) = importers.last_mut() {
+            let Some(&file) = imports.next() else {
+                importers.pop();
+                continue;
+            };
+            if !steps.take_if_unseen(file) {
+                continue;
+            }
+            if self.is_target[file.idx()] {
+                found.push(file);
+                continue;
+            }
+            let way = &self.ways[file.idx()];
+            let behind = match way.targets_below {
+                TargetsBelow::One(target) => target,
+                _ => way.branch.0,
+            };
+            if behind != file && !steps.take_if_unseen(behind) {
+                continue;
+            }
+            if self.is_target[behind.idx()] {
+                found.push(behind);
+                continue;
+            }
+            importers.push(self.by_importer[behind.idx()].iter());
+        }
+        found
+    }
+
+    fn list_targets_by_level(&self, start: FileId, steps: &mut LoadSteps) -> Vec<FileId> {
+        steps.begin(self.by_importer.len());
+        let mut found = Vec::new();
+        steps.take_if_unseen(start);
+        steps.push(LoadJob::LoadRequests, start);
+        while let Some((job, file)) = steps.take_job() {
+            let reached = match job {
+                LoadJob::WakeIn(_) => core::slice::from_ref(&file),
+                _ => &self.by_importer[file.idx()][..],
+            };
+            for &file in reached {
+                if !steps.take_if_unseen(file) {
+                    continue;
+                }
+                if self.is_target[file.idx()] {
+                    found.push(file);
+                    continue;
+                }
+                let way = &self.ways[file.idx()];
+                let (behind, files) = match (way.targets_below, way.files_to_target) {
+                    (TargetsBelow::One(target), Some(files)) => (target, files),
+                    _ => way.branch,
+                };
+                match files {
+                    0 => steps.push(LoadJob::LoadRequests, file),
+                    _ => steps.push(LoadJob::WakeIn(files - 1), behind),
+                }
+            }
+        }
+        found
     }
 
     fn list_targets_as_require_makes_them(
@@ -192,33 +577,41 @@ impl LinkedFiles {
     ) -> Vec<FileId> {
         steps.begin(self.by_importer.len());
         let mut made = Vec::new();
-        steps.jobs.push((LoadJob::LoadRequests, root));
+        steps.push(LoadJob::LoadRequests, root);
         steps.set_state(root, LoadState::Recorded);
-        let mut next = 0;
-        while let Some(&(job, file)) = steps.jobs.get(next)
-            && made.len() < target_count
+        if !self.ways[root.idx()].imports_file_twice {
+            steps.set_loads_once(root);
+        }
+        for imported in &self.es_modules_by_importer[root.idx()] {
+            steps.count_run_of_root(self.ways[imported.idx()].end_of_run.0);
+        }
+        while made.len() < target_count
+            && let Some((job, file)) = steps.take_job()
         {
-            next += 1;
             match (job, steps.state(file)) {
+                (LoadJob::WakeIn(_), _) => {
+                    steps.set_state(file, LoadState::Recorded);
+                    self.walk_stored_modules(root, file, steps, &mut made);
+                }
                 (LoadJob::SettleFetch, LoadState::Requested) => {
                     steps.set_state(file, LoadState::Fetched);
-                    steps.jobs.push((LoadJob::MakeRecord, file));
+                    steps.push(LoadJob::MakeRecord, file);
                 }
                 (LoadJob::MakeRecord, LoadState::Fetched) => {
                     steps.set_state(file, LoadState::Made);
                     if self.is_target[file.idx()] {
                         made.push(file);
                     }
-                    steps.jobs.push((LoadJob::StoreRecord, file));
+                    steps.push(LoadJob::StoreRecord, file);
                 }
                 (LoadJob::StoreRecord, LoadState::Made) => {
                     steps.set_state(file, LoadState::Recorded);
                     if !self.is_target[file.idx()] {
-                        steps.jobs.push((LoadJob::LoadRequests, file));
+                        steps.push(LoadJob::LoadRequests, file);
                     }
                 }
                 (LoadJob::LoadRequests, LoadState::Recorded | LoadState::Quiet) => {
-                    self.walk_stored_modules(file, steps, &mut made);
+                    self.walk_stored_modules(root, file, steps, &mut made);
                 }
                 _ => {}
             }
@@ -226,7 +619,36 @@ impl LinkedFiles {
         made
     }
 
-    fn walk_stored_modules(&self, start: FileId, steps: &mut LoadSteps, made: &mut Vec<FileId>) {
+    /// Requests `file`, which `importer` is the first to request.
+    fn request(&self, root: FileId, importer: FileId, file: FileId, steps: &mut LoadSteps) {
+        const JOBS_OF_LOAD: u32 = 4;
+        let way = &self.ways[file.idx()];
+        let importer_is_counted = u32::from(self.ways[importer.idx()].is_imported);
+        // Nothing but the request of `importer` gets to such a file, so none of the files of its run is hurried on.
+        if !self.is_target[file.idx()]
+            && steps.loads_once(importer)
+            && way.imports_by_imported == importer_is_counted
+        {
+            let (end, files) = way.end_of_run;
+            let is_run_free = steps.runs_of_root(end) <= u32::from(importer == root);
+            if files > 0 && is_run_free {
+                steps.set_loads_once(end);
+                steps.push(LoadJob::WakeIn(JOBS_OF_LOAD * (files + 1) - 1), end);
+                return;
+            }
+            steps.set_loads_once(file);
+        }
+        steps.set_state(file, LoadState::Requested);
+        steps.push(LoadJob::SettleFetch, file);
+    }
+
+    fn walk_stored_modules(
+        &self,
+        root: FileId,
+        start: FileId,
+        steps: &mut LoadSteps,
+        made: &mut Vec<FileId>,
+    ) {
         steps.walk += 1;
         let walk = steps.walk;
         let mut is_all_recorded = true;
@@ -251,19 +673,18 @@ impl LinkedFiles {
                 let state = steps.state(target);
                 match state {
                     LoadState::Unrequested => {
-                        steps.set_state(target, LoadState::Requested);
-                        steps.jobs.push((LoadJob::SettleFetch, target));
+                        self.request(root, importer, target, steps);
                         is_quiet = false;
                     }
                     LoadState::Requested => {
                         steps.set_state(target, LoadState::Fetched);
-                        steps.jobs.push((LoadJob::MakeRecord, target));
+                        steps.push(LoadJob::MakeRecord, target);
                         is_quiet = false;
                     }
                     LoadState::Fetched | LoadState::Made => {
                         steps.set_state(target, LoadState::Recorded);
                         if !self.is_target[target.idx()] {
-                            steps.jobs.push((LoadJob::LoadRequests, target));
+                            steps.push(LoadJob::LoadRequests, target);
                             steps.to_walk.push(target);
                         } else if state == LoadState::Fetched {
                             made.push(target);
@@ -323,6 +744,13 @@ fn find_files_that_lead_to(
     leads_there
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PlanStage {
+    Open,
+    HoldersSettled,
+    Finished,
+}
+
 pub(super) struct Plan {
     order: OrderParts,
     inner_callbacks: Vec<FnId>,
@@ -349,9 +777,8 @@ pub(super) struct Plan {
     files_with_late_stars: Vec<FileId>,
     mocked_runtime_modules: Vec<RuntimeModule>,
     may_mock_every_module: bool,
-    originals_beside_mocks_may_run: bool,
     /// The files that a mock names and that lie on no cycle of loads, where originals of mocks may run.
-    runs_as_original: Vec<bool>,
+    runs_as_original: Option<Vec<bool>>,
     exposed_runtime_modules: Vec<RuntimeModule>,
     exposes_all_runtime_modules: bool,
     runs_tests: bool,
@@ -370,6 +797,7 @@ pub(super) struct Plan {
     may_be_reevaluated: Vec<bool>,
     has_es_module_that_runs_again: Vec<bool>,
     replaced_variables: Vec<Sym>,
+    functions_given_namespaces: Option<Vec<Sym>>,
     makers_of_imported_requires: Vec<FileId>,
     erased_statements: Vec<(FileId, StmtId)>,
     pub named_members: FxHashMap<(ModuleRef, Atom), NamedMember<ImportBinding>>,
@@ -378,14 +806,13 @@ pub(super) struct Plan {
     final_requests: Vec<ModuleRequest>,
     final_ranges: FxHashMap<ModuleRef, Range<u32>>,
     final_checks: FxHashMap<FileId, Vec<(SyntheticExportId, ModuleFailureId)>>,
-    pub is_finished: bool,
-    pub(super) are_holders_settled: bool,
+    pub(super) stage: PlanStage,
     pub(super) test_run: crate::test_runs::TestRunPlan,
 }
 
 impl Plan {
     pub(super) fn new(order: OrderParts, mut erased_statements: Vec<(FileId, StmtId)>) -> Plan {
-        erased_statements.sort_unstable();
+        erased_statements.sort_numbers();
         let inner_modules = order.numbers.inner_modules().iter();
         Plan {
             inner_callbacks: inner_modules.map(|inner| inner.1).collect(),
@@ -411,8 +838,7 @@ impl Plan {
             files_with_late_stars: Vec::new(),
             mocked_runtime_modules: Vec::new(),
             may_mock_every_module: false,
-            originals_beside_mocks_may_run: false,
-            runs_as_original: Vec::new(),
+            runs_as_original: None,
             exposed_runtime_modules: Vec::new(),
             exposes_all_runtime_modules: false,
             runs_tests: false,
@@ -420,7 +846,7 @@ impl Plan {
             is_imported_with_other_extension: vec![false; order.numbers.len()],
             is_imported_as_directory: vec![false; order.numbers.len()],
             may_evict_every_module: false,
-            named_by_copies: NamedByCopies::default(),
+            named_by_copies: NamedByCopies::Files(Vec::new()),
             reaches_entries_of_cache: None,
             library_modules_stored_in_cache: Vec::new(),
             asks_loader_functions: false,
@@ -431,6 +857,7 @@ impl Plan {
             may_be_reevaluated: vec![false; order.numbers.len()],
             has_es_module_that_runs_again: vec![false; order.numbers.len()],
             replaced_variables: Vec::new(),
+            functions_given_namespaces: None,
             makers_of_imported_requires: Vec::new(),
             order,
             erased_statements,
@@ -440,15 +867,13 @@ impl Plan {
             final_requests: Vec::new(),
             final_ranges: FxHashMap::default(),
             final_checks: FxHashMap::default(),
-            is_finished: false,
-            are_holders_settled: false,
+            stage: PlanStage::Open,
             test_run: crate::test_runs::TestRunPlan::default(),
         }
     }
 
     pub(super) fn reopen(&mut self) {
-        self.is_finished = false;
-        self.are_holders_settled = false;
+        self.stage = PlanStage::Open;
     }
 
     fn has(&self, set: &[bool], module: ModuleRef) -> bool {
@@ -557,8 +982,7 @@ impl Plan {
     }
 
     pub(super) fn set_originals_beside_mocks_may_run(&mut self, runs_as_original: Vec<bool>) {
-        self.originals_beside_mocks_may_run = true;
-        self.runs_as_original = runs_as_original;
+        self.runs_as_original = Some(runs_as_original);
     }
 
     pub(super) fn set_files_with_late_stars(&mut self, files: Vec<FileId>) {
@@ -574,13 +998,13 @@ impl Plan {
     }
 
     pub(super) fn set_replaced_variables(&mut self, mut variables: Vec<Sym>) {
-        variables.sort_unstable();
+        variables.sort_numbers();
         variables.dedup();
         self.replaced_variables = variables;
     }
 
     pub(super) fn set_makers_of_imported_requires(&mut self, mut makers: Vec<FileId>) {
-        makers.sort_unstable();
+        makers.sort_numbers();
         makers.dedup();
         self.makers_of_imported_requires = makers;
     }
@@ -714,7 +1138,7 @@ impl ModuleGraph {
     }
 
     pub fn is_site_read_as_value(&self, file: FileId, call: ExprId) -> bool {
-        let Some(is_unread_in_every_shape) = find(&self.row(file).unread_sites, call) else {
+        let Some(is_unread_in_every_shape) = find_by_key(&self.row(file).unread_sites, call) else {
             return true;
         };
         if is_unread_in_every_shape {
@@ -757,8 +1181,23 @@ impl ModuleGraph {
 
     /// The holder in `const { name } = holder`, where each name is read from the module.
     pub fn module_of_destructured_holder(&self, file: FileId, holder: ExprId) -> Option<ModuleRef> {
-        let (symbol, module) = find(&self.row(file).destructured_holders, holder)?;
+        let (symbol, module) = find_by_key(&self.row(file).destructured_holders, holder)?;
         self.holder(file, symbol).is_some().then_some(module)
+    }
+
+    /// Sorted. `names.name` with `const names = await import("./module")`, where the name is a variable of the module.
+    pub fn members_of_import_calls(&self, file: FileId) -> &[ExprId] {
+        &self.row(file).members_of_import_calls
+    }
+
+    /// A file that an `import()` of `file` loads, and the file that declares a variable which is read off the result.
+    pub fn owners_behind_import_calls(&self, file: FileId) -> &[(FileId, FileId)] {
+        (self.find_row(file)).map_or(&[], |row| &row.owners_behind_import_calls)
+    }
+
+    /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
+    pub fn module_of_pattern(&self, file: FileId, pattern: PatId) -> Option<ModuleRef> {
+        find_by_key(&self.row(file).patterns_of_import_calls, pattern)
     }
 
     pub fn destructured_holders(
@@ -825,7 +1264,7 @@ impl ModuleGraph {
     }
 
     pub fn answer_member(&self, file: FileId, access: ExprId) -> Option<AnswerMember> {
-        let member = find(&self.row(file).answer_members, access)?;
+        let member = find_by_key(&self.row(file).answer_members, access)?;
         let is_read_on_answer = self.holder_of_answer(file, member.holder).is_some()
             || (member.name.is_some() && self.holder_of_copy(file, member.holder).is_some());
         is_read_on_answer.then_some(member)
@@ -833,21 +1272,21 @@ impl ModuleGraph {
 
     pub fn member(&self, file: FileId, access: ExprId) -> Option<Member> {
         let row = self.row(file);
-        if let Some((module, member)) = find(&row.fixed_members, access) {
+        if let Some((module, member)) = find_by_key(&row.fixed_members, access) {
             if matches!(member, Member::Binding(_)) && !self.runs_body_once(module) {
                 return None;
             }
             return Some(self.finish_fixed_member(module, member));
         }
-        let Some(binding) = find(&row.members, access) else {
+        let Some(binding) = find_by_key(&row.members, access) else {
             let member = self.commonjs().own_member(file, access);
             return match self.stores_what_variable_holds(file, access, member) {
                 true => Some(Member::Undefined),
                 false => member,
             };
         };
-        let accessed = find(&row.accessed, access)?;
-        self.finish_member(accessed.module, binding, accessed.is_imported)
+        let accessed = find_by_key(&row.accessed, access)?;
+        self.finish_member(accessed.module, binding, accessed.request_kind)
     }
 
     pub fn member_behind_getters(
@@ -855,9 +1294,9 @@ impl ModuleGraph {
         file: FileId,
         access: ExprId,
     ) -> Option<MemberBehindGetters> {
-        let accessed = find(&self.row(file).accessed, access)?;
+        let accessed = find_by_key(&self.row(file).accessed, access)?;
         let (mut module, mut name) = (accessed.module, accessed.name);
-        if accessed.is_imported
+        if accessed.request_kind == ModuleRequestKind::Import
             || self.shape(module) != Shape::Value
             || !self.runs_body_once(ModuleRef::File(file))
         {
@@ -875,17 +1314,18 @@ impl ModuleGraph {
                 return None;
             }
             let getter = self.commonjs().read_getter(module, name)?;
-            let (source, name_there) = match getter.target {
-                AliasTarget::Binding(symbol) => {
+            let (source, name_there, id) = match getter.target {
+                FixedTarget::Binding(symbol) => {
                     let member = Member::Binding(symbol);
                     return Some(MemberBehindGetters { holders, member });
                 }
-                AliasTarget::Member { module, name } => (module, name),
+                FixedTarget::Member {
+                    module,
+                    name,
+                    holder,
+                } => (module, name, holder),
             };
-            holders.push(Sym {
-                file,
-                id: getter.holder?,
-            });
+            holders.push(Sym { file, id });
             match self.member(file, getter.returned)? {
                 Member::OnObject => (module, name) = (source, name_there),
                 Member::Copy(_) => return None,
@@ -897,11 +1337,25 @@ impl ModuleGraph {
 
     /// `limit` of `__export(lib, { limit: () => limit }); lib.limit`: the variables of the file that members name.
     pub fn bindings_read_as_members(&self, file: FileId) -> impl Iterator<Item = SymbolId> + '_ {
-        let members = self.row(file).fixed_members.iter();
-        members.filter_map(move |&(_, (_, member))| match member {
+        let row = self.row(file);
+        let members = row.fixed_members.iter();
+        let members = members.filter_map(move |&(_, (_, member))| match member {
             Member::Binding(symbol) if symbol.file == file => Some(symbol.id),
             _ => None,
-        })
+        });
+        let spread = row.namespaces_spread.iter().flat_map(|it| &it.1);
+        members.chain(spread.map(|it| it.1))
+    }
+
+    /// The `{ ...lib }` of `__export(lib, { limit: () => limit })`: the names and the variables behind their getters.
+    pub fn names_of_namespace_spread(
+        &self,
+        file: FileId,
+        spread: ExprId,
+    ) -> Option<&[(Atom, SymbolId)]> {
+        let spreads = &self.row(file).namespaces_spread;
+        let place = spreads.binary_search_by_key(&spread, |it| it.0).ok()?;
+        (self.runs_body_once(ModuleRef::File(file))).then_some(&spreads[place].1[..])
     }
 
     fn stores_what_variable_holds(
@@ -933,7 +1387,9 @@ impl ModuleGraph {
     pub fn member_named(&self, module: ModuleRef, name: Atom) -> Option<Member> {
         match self.plan.named_members.get(&(module, name)) {
             Some(&NamedMember::Fixed(member)) => Some(self.finish_fixed_member(module, member)),
-            Some(&NamedMember::Binding(binding)) => self.finish_member(module, binding, false),
+            Some(&NamedMember::Binding(binding)) => {
+                self.finish_member(module, binding, ModuleRequestKind::Require)
+            }
             None => {
                 let variable = self.variable_of(module, name)?;
                 Some(self.commonjs().required_member(module, variable))
@@ -968,7 +1424,7 @@ impl ModuleGraph {
         &self,
         accessed: ModuleRef,
         binding: ImportBinding,
-        is_imported: bool,
+        request_kind: ModuleRequestKind,
     ) -> Option<Member> {
         let is_es_module = match self.shape(accessed) {
             Shape::EsModule => true,
@@ -983,9 +1439,9 @@ impl ModuleGraph {
                 }
             }
             ImportBinding::Synthetic(_) if is_es_module => None,
-            ImportBinding::Synthetic(variable) => Some(match is_imported {
-                true => self.commonjs().imported_member(variable),
-                false => self.commonjs().required_member(accessed, variable),
+            ImportBinding::Synthetic(variable) => Some(match request_kind {
+                ModuleRequestKind::Import => self.commonjs().imported_member(variable),
+                ModuleRequestKind::Require => self.commonjs().required_member(accessed, variable),
             }),
             _ => None,
         }
@@ -1068,6 +1524,10 @@ impl ModuleGraph {
                 || is_marked(&self.plan.test_run.may_be_evicted, module))
     }
 
+    pub fn is_test_file(&self, file: FileId) -> bool {
+        is_marked(&self.plan.test_run.is_test_file, ModuleRef::File(file))
+    }
+
     pub fn is_reloadable(&self, file: FileId) -> bool {
         is_marked(&self.plan.test_run.is_reloadable, ModuleRef::File(file))
     }
@@ -1115,6 +1575,10 @@ impl ModuleGraph {
         ) && self
             .plan
             .has(&self.plan.may_be_reevaluated, ModuleRef::File(file))
+    }
+
+    pub fn has_template_objects_of_each_run(&self, file: FileId) -> bool {
+        self.kind(file) == ModuleKind::CommonJs && self.may_be_reevaluated(file)
     }
 
     pub fn is_instantiated_ahead(&self, file: FileId) -> bool {
@@ -1233,10 +1697,24 @@ impl ModuleGraph {
             ModuleRef::Facade(_) | ModuleRef::Check(_) => true,
             ModuleRef::Inner { file, callback } => {
                 let inner = self.wrapped().of_callback(file, callback);
-                inner.is_some_and(|inner| inner.caches_evaluation_error)
+                inner.is_some_and(|inner| {
+                    inner.caches_evaluation_error || self.is_never_required_behind_throw(module)
+                })
             }
             ModuleRef::Runtime(_) | ModuleRef::External { .. } => false,
         }
+    }
+
+    /// Every call that evaluates the wrapped module stands in the top-level code of a body, where nothing catches what the module throws.
+    fn is_never_required_behind_throw(&self, module: ModuleRef) -> bool {
+        let ModuleRef::Inner { file, .. } = module else {
+            return false;
+        };
+        !self.runs_tests()
+            && !self.may_be_reevaluated(file)
+            && !self
+                .plan
+                .has(&self.plan.order.is_required_at_any_time, module)
     }
 
     pub fn find_commonjs_main(&self, entry_points: &[EntryPoint]) -> Option<FileId> {
@@ -1262,15 +1740,17 @@ impl ModuleGraph {
     }
 
     pub fn originals_beside_mocks_may_run(&self) -> bool {
-        self.plan.originals_beside_mocks_may_run
+        self.plan.runs_as_original.is_some()
     }
 
     /// Whether the compiled code of a CommonJS file may run a second time, as the original of its mock.
     pub fn may_run_as_original(&self, file: FileId) -> bool {
+        let Some(runs_as_original) = &self.plan.runs_as_original else {
+            return false;
+        };
         let module = ModuleRef::File(file);
-        self.plan.originals_beside_mocks_may_run
-            && self.kind(file) == ModuleKind::CommonJs
-            && self.plan.runs_as_original.get(file.idx()) == Some(&true)
+        self.kind(file) == ModuleKind::CommonJs
+            && runs_as_original.get(file.idx()) == Some(&true)
             && matches!(self.shape(module), Shape::Value | Shape::AsToday)
     }
 
@@ -1290,15 +1770,15 @@ impl ModuleGraph {
         self.plan.has(&self.plan.is_marker_stored, module)
     }
 
-    pub fn marker(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker(&self, module: ModuleRef) -> Option<KnownMarker> {
         match self.shape(module) {
-            Shape::EsModule => (!self.is_marker_stored(module)).then_some(true),
+            Shape::EsModule => (!self.is_marker_stored(module)).then_some(KnownMarker::Present),
             Shape::Names | Shape::Value => self.commonjs().marker(module),
             Shape::AsToday => None,
         }
     }
 
-    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<KnownMarker> {
         match self.shape(module) {
             Shape::Names | Shape::Value => self.commonjs().marker_for_imports(module),
             Shape::EsModule | Shape::AsToday => self.marker(module),
@@ -1419,6 +1899,16 @@ impl ModuleGraph {
         self.plan.computed_names_ask_loader_functions
     }
 
+    /// The functions, sorted, that get the object of their module where they are called off it. No others do.
+    pub fn set_functions_given_namespaces(&mut self, functions: Vec<Sym>) {
+        self.plan.functions_given_namespaces = Some(functions);
+    }
+
+    pub fn is_given_namespace(&self, function: Sym) -> bool {
+        let given = self.plan.functions_given_namespaces.as_ref();
+        given.is_none_or(|given| given.binary_search(&function).is_ok())
+    }
+
     pub fn set_computed_names_ask_loader_functions(&mut self) {
         self.plan.computed_names_ask_loader_functions = true;
     }
@@ -1460,7 +1950,7 @@ impl ModuleGraph {
     }
 
     pub fn finish_plan(&mut self, in_parallel: InParallel<'_>) {
-        if self.plan.is_finished {
+        if self.plan.stage == PlanStage::Finished {
             return;
         }
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1482,7 +1972,7 @@ impl ModuleGraph {
             || self.plan.exposes_global_object.contains(&true)
             || self.plan.may_mock_every_module
             || self.plan.may_be_mocked.contains(&true);
-        self.plan.is_finished = true;
+        self.plan.stage = PlanStage::Finished;
     }
 
     pub(super) fn settle_holders(&mut self) {
@@ -1497,7 +1987,7 @@ impl ModuleGraph {
         for (holder, needs_object) in holders.zip(needs_object) {
             holder.is_needed_as_value |= needs_object;
         }
-        self.plan.are_holders_settled = true;
+        self.plan.stage = self.plan.stage.max(PlanStage::HoldersSettled);
     }
 
     fn settle_checks(
@@ -1570,7 +2060,7 @@ impl ModuleGraph {
 
     pub fn find_check_of_copy_that_nothing_stores(&self) -> Option<(FileId, ModuleRef)> {
         let mut roots: Vec<FileId> = self.plan.final_checks.keys().copied().collect();
-        roots.sort_unstable();
+        roots.sort_numbers();
         roots.retain(|&root| !self.is_loaded_by_loader(ModuleRef::File(root)));
         roots.into_iter().find_map(|root| {
             let requests = self.requests_of(ModuleRef::File(root)).iter();
@@ -1589,53 +2079,11 @@ impl ModuleGraph {
         })
     }
 
-    fn collect_prefix(
-        &self,
-        root: FileId,
-        linked: &LinkedFiles,
-        steps: &mut LoadSteps,
-    ) -> Vec<ModuleRef> {
-        if !linked.leads_to_target(root) {
-            return Vec::new();
-        }
-        let mut prefix = Vec::new();
-        let order = &self.plan.order;
-        let is_read_by_require = order.required_prefix_roots.binary_search(&root).is_ok();
-        let runs_in_its_turn =
-            |file: FileId| !is_read_by_require && order.is_imported_as_es_module[file.idx()];
-        steps.begin(linked.by_importer.len());
-        steps.take_if_unseen(root);
-        let mut meets_ring = linked.is_on_ring[root.idx()];
-        let mut importers = vec![root];
-        let mut next = 0;
-        while let Some(&file) = importers.get(next) {
-            next += 1;
-            for &target in &linked.by_importer[file.idx()] {
-                if !steps.take_if_unseen(target) {
-                    continue;
-                }
-                if !linked.is_target[target.idx()] {
-                    meets_ring |= linked.is_on_ring[target.idx()];
-                    importers.push(target);
-                } else if !runs_in_its_turn(target) {
-                    prefix.push(target);
-                }
-            }
-        }
-        if prefix.len() > 1 && is_read_by_require && !meets_ring {
-            prefix = linked.list_targets_as_require_makes_them(root, prefix.len(), steps);
-        }
-        let facades = prefix.into_iter().map(ModuleRef::File);
-        facades
-            .map(|file| self.facade(file).unwrap_or(file))
-            .collect()
-    }
-
     fn find_linked_file(&self, request: &ModuleRequest) -> Option<FileId> {
         let ModuleRef::File(target) = request.target else {
             return None;
         };
-        let is_followed = request.kind == ModuleRequestKind::Import
+        let is_followed = request.kind() == ModuleRequestKind::Import
             && (self.is_code_of_program(request.target)
                 || self.plan.order.makes_values_at_load[target.idx()])
             && (!self.is_left_out(request.target) || self.is_placeholder(target));
@@ -1681,12 +2129,18 @@ impl ModuleGraph {
         let numbers = |imported: &Vec<FileId>| imported.iter().map(|file| file.0).collect();
         let edges: Vec<Vec<u32>> = es_modules_by_importer.iter().map(numbers).collect();
         let (ring_of, rings) = strongly_connected_components(&edges);
-        let sizes = ring_of.iter().map(|&ring| rings[ring as usize].len());
+        let ways = find_ways(
+            &successors,
+            &es_modules_by_importer,
+            &is_target,
+            &ring_of,
+            &rings,
+        );
         LinkedFiles {
-            is_on_ring: sizes.map(|size| size > 1).collect(),
             es_modules_by_importer,
             by_importer: successors,
             is_target,
+            ways,
         }
     }
 
@@ -1753,20 +2207,75 @@ impl ModuleGraph {
         in_parallel: InParallel<'_>,
     ) -> Vec<(FileId, Vec<ModuleRef>)> {
         let roots = self.record_files().iter().copied();
-        let mut prefixes: Vec<(FileId, Vec<ModuleRef>)> = roots
+        let roots: Vec<FileId> = roots
             .filter(|&file| self.is_es_module_of_program(file) && self.is_prefix_root(file))
-            .map(|root| (root, Vec::new()))
             .collect();
-        let mut parts: Vec<&mut [(FileId, Vec<ModuleRef>)]> = prefixes.chunks_mut(16).collect();
-        for_each_mut(&mut parts, in_parallel, &|part| {
+        let is_left_to_loader = |root: FileId| self.is_loaded_by_loader(ModuleRef::File(root));
+        self.collect_prefixes_of(&roots, linked_files, &is_left_to_loader, in_parallel)
+    }
+
+    fn collect_prefixes_of(
+        &self,
+        roots: &[FileId],
+        linked: &LinkedFiles,
+        is_without_prefix: &(dyn Fn(FileId) -> bool + Sync),
+        in_parallel: InParallel<'_>,
+    ) -> Vec<(FileId, Vec<ModuleRef>)> {
+        const MOST_PARTS: usize = 64;
+        let order = &self.plan.order;
+        let follow = |root: FileId, prefixes: &mut Vec<Prefix>| {
+            let is_read_by_require = order.required_prefix_roots.binary_search(&root).is_ok();
+            let chain = match is_without_prefix(root) {
+                true => Chain::default(),
+                false => linked.follow_chain(root, is_read_by_require),
+            };
+            prefixes.push(Prefix {
+                root,
+                is_read_by_require,
+                chain,
+            });
+        };
+        let mut prefixes: Vec<Prefix> = collect_from_each(roots, in_parallel, &follow);
+        let mut walks: Vec<(FileId, bool)> = prefixes.iter().filter_map(Prefix::walk).collect();
+        walks.sort_numbers();
+        walks.dedup();
+        let parts: Vec<&[(FileId, bool)]> = walks
+            .chunks(walks.len().div_ceil(MOST_PARTS).max(16))
+            .collect();
+        let found: Vec<Vec<Vec<FileId>>> = map_each(parts, in_parallel, &|part| {
             let mut steps = LoadSteps::default();
-            for (root, prefix) in part.iter_mut() {
-                if !self.is_loaded_by_loader(ModuleRef::File(*root)) {
-                    *prefix = self.collect_prefix(*root, linked_files, &mut steps);
-                }
-            }
+            let list = |&(start, is_read_by_require): &(FileId, bool)| {
+                linked.list_targets_below(start, is_read_by_require, &mut steps)
+            };
+            part.iter().map(list).collect()
         });
-        prefixes
+        let found: Vec<Vec<FileId>> = found.into_iter().flatten().collect();
+        for_each_mut(&mut prefixes, in_parallel, &|prefix| {
+            let walk = prefix.walk();
+            let at = walk.and_then(|walk| walks.binary_search(&walk).ok());
+            let chain = &mut prefix.chain;
+            let walked = at.map_or(&[][..], |at| &found[at]);
+            let behind = core::mem::take(&mut chain.targets_behind_walk);
+            if walked.is_empty() && behind.is_empty() {
+                return;
+            }
+            let mut listed: FxHashSet<FileId> = chain.targets.iter().copied().collect();
+            let others = walked.iter().copied().chain(behind);
+            chain
+                .targets
+                .extend(others.filter(|&target| listed.insert(target)));
+        });
+        let to_facades = |prefix: Prefix| {
+            let runs_in_its_turn = |file: FileId| {
+                !prefix.is_read_by_require && order.is_imported_as_es_module[file.idx()]
+            };
+            let targets = prefix.chain.targets.into_iter();
+            let targets = targets.filter(|&target| !runs_in_its_turn(target));
+            let facades = targets.map(ModuleRef::File);
+            let facades = facades.map(|file| self.facade(file).unwrap_or(file));
+            (prefix.root, facades.collect())
+        };
+        prefixes.into_iter().map(to_facades).collect()
     }
 
     fn settle_requests(
@@ -1780,14 +2289,8 @@ impl ModuleGraph {
         let is_es_module = |file: FileId| self.is_es_module_of_program(file);
         let is_prefix_root = |file: FileId| self.is_prefix_root(file);
         let mut prefixes = prefixes.into_iter();
-        let mut data_prefixes: Vec<(FileId, Vec<ModuleRef>)> = self
-            .find_entries_of_cycles(data_files)
-            .into_iter()
-            .map(|entry| (entry, Vec::new()))
-            .collect();
-        for_each_mut(&mut data_prefixes, in_parallel, &|(entry, prefix)| {
-            *prefix = self.collect_prefix(*entry, data_files, &mut LoadSteps::default());
-        });
+        let entries = self.find_entries_of_cycles(data_files);
+        let data_prefixes = self.collect_prefixes_of(&entries, data_files, &|_| false, in_parallel);
         let mut data_prefixes = data_prefixes.into_iter().peekable();
         for &file in self.record_files() {
             let module = ModuleRef::File(file);
@@ -1808,12 +2311,12 @@ impl ModuleGraph {
             }
             let written = self.requests(file);
             let has_facade = |request: &ModuleRequest| {
-                request.kind == ModuleRequestKind::Import && self.facade(request.target).is_some()
+                request.kind() == ModuleRequestKind::Import && self.facade(request.target).is_some()
             };
             if requests.len() == start && !written.iter().any(has_facade) {
                 continue;
             }
-            requests.extend(written.iter().map(|&written| match written.kind {
+            requests.extend(written.iter().map(|&written| match written.kind() {
                 ModuleRequestKind::Import => ModuleRequest {
                     target: self.facade(written.target).unwrap_or(written.target),
                     ..written

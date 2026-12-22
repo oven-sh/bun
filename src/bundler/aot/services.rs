@@ -2,19 +2,24 @@ use super::assets::EmbeddedFiles;
 use super::plugins::PluginRequests;
 use super::{assets, components, data_loaders, defines, native_plugins, page_bundles};
 use crate::options_impl::BundleOptions;
+use crate::resolve_import::split_file_url;
 use crate::{BundleV2, OutputFile, Transpiler, Worker};
 use bun_alloc::Arena;
 use bun_aot::load::source_provider::{
     ComponentFile, DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName,
     PathsOfProgram, RefusedText, Resolution, ResolveRequest, SourceFile,
 };
+use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
-use bun_core::ZBox;
+use bun_core::scoped::SetForScope;
+use bun_core::{ZBox, strings};
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
-use bun_resolver::compiled_program::{RefusedData, encode_refused_data};
+use bun_resolver::compiled_program::{
+    LoadKind, RefusedData, encode_refused_data, is_shared_library_name,
+};
 use bun_resolver::options::{ExternalModules, Packages};
 use bun_resolver::package_json::Status;
 use bun_resolver::package_names::{
@@ -27,8 +32,10 @@ use bun_sema::hir_from_data::DataModule;
 use bun_sema::resolve::{AOT_CONDITION, CodeFailure, CodeImportKind, FileSearch, FoundCode, Host};
 use bun_sema::util::FxHashSet;
 use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to_native};
+use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use core::ptr::NonNull;
+use std::sync::OnceLock;
 
 pub(crate) struct BuildContext {
     bundle: NonNull<BundleV2<'static>>,
@@ -38,8 +45,7 @@ pub(crate) struct BuildContext {
 // SAFETY: immutable after its phase. `build` finishes setting up the carrier before `compile`
 // starts, and the fields read through this pointer do not change until `compile` returns.
 // `plugins.rs` alone makes a `&mut BundleV2` from it, under its lock.
-unsafe impl Send for BuildContext {}
-// SAFETY: as for `Send`.
+// Only `work_beside_engine` accesses the transpiler's log.
 unsafe impl Sync for BuildContext {}
 
 impl BuildContext {
@@ -75,6 +81,7 @@ pub struct FileFinder(Resolver<'static>);
 
 // SAFETY: one thread at a time holds it. What it points to belongs to the transpiler it was made from, which is not
 // written while it lives, or to every resolver of the process, which share it under their own locks.
+// Only `find` and `is_named_by_tsconfig` use the resolver, after replacing `log`, which borrows the transpiler's log.
 unsafe impl Send for FileFinder {}
 
 impl FileFinder {
@@ -89,7 +96,7 @@ impl FileFinder {
         options.packages = Packages::Bundle;
         options.external = ExternalModules::default();
         options.preserve_symlinks = transpiler.resolver.opts.preserve_symlinks;
-        // `bun build` adds "development" by itself. A compiled program runs the files that `bun run` runs.
+        // `bun build --development` adds "development" by itself. A compiled program runs the files that `bun run` runs.
         let mut asked_for = transpiler.options.custom_conditions.iter();
         if !asked_for.any(|condition| **condition == *b"development") {
             options.conditions.import.swap_remove(b"development");
@@ -107,30 +114,38 @@ impl FileFinder {
         with_ast_scope(|_| self.find_in_ast_scope(search))
     }
 
+    pub fn is_named_by_tsconfig(&mut self, search: &FileSearch<'_>) -> bool {
+        with_ast_scope(|_| {
+            let unread_log = Log::init();
+            // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
+            let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
+            let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
+            let directory = bun_paths::to_native(to_native(search.directory));
+            resolver.is_named_by_tsconfig(&directory, search.specifier, import_kind(search.kind))
+        })
+    }
+
     // The resolver reads `package.json` and `tsconfig.json` into the thread's store of trees.
     fn find_in_ast_scope(&mut self, search: &FileSearch<'_>) -> FoundCode {
-        let resolver = &mut self.0;
-        let kind = match search.kind {
-            CodeImportKind::EntryPoint => bun_ast::ImportKind::EntryPointBuild,
-            CodeImportKind::Import => bun_ast::ImportKind::Stmt,
-            CodeImportKind::Require => bun_ast::ImportKind::Require,
-        };
-        let mut unread_log = Log::init();
-        // SAFETY: the resolver and `unread_log` outlive the guard.
-        let _log_scope =
-            unsafe { Resolver::scoped_log(&raw mut *resolver, NonNull::from(&mut unread_log)) };
+        let unread_log = Log::init();
+        // SAFETY: the guard restores the previous `log` field before `unread_log` is dropped.
+        let log = unsafe { bun_ptr::detach_lifetime_ref(&unread_log) };
+        let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
+        let kind = import_kind(search.kind);
         resolver.prefer_module_field = search.prefers_module_field;
+        resolver.care_about_path_attributes = true;
         resolver.esm_failure = None;
         let mut directory =
             bun_paths::Path::from(&bun_paths::to_native(to_native(search.directory)));
         directory.push_trailing_sep();
+        let of_url = split_file_url(search.specifier);
         let result = resolver.resolve_and_auto_install(
             &directory,
-            search.specifier,
+            (of_url.as_ref()).map_or(search.specifier, |(path, _)| &path[..]),
             kind,
             GlobalCache::disable,
         );
-        let failure = resolver.esm_failure.take();
+        let failure = resolver.esm_failure.take().map(|it| it.status());
         let result = match result {
             ResultUnion::Success(result) => result,
             ResultUnion::Failure(_) | ResultUnion::NotFound => {
@@ -153,6 +168,14 @@ impl FileFinder {
                 ),
             },
         }
+    }
+}
+
+fn import_kind(kind: CodeImportKind) -> bun_ast::ImportKind {
+    match kind {
+        CodeImportKind::EntryPoint => bun_ast::ImportKind::EntryPointBuild,
+        CodeImportKind::Import => bun_ast::ImportKind::Stmt,
+        CodeImportKind::Require => bun_ast::ImportKind::Require,
     }
 }
 
@@ -184,7 +207,7 @@ pub(crate) fn with_test_context<R>(
 ) -> R {
     static OUTPUT: std::sync::Once = std::sync::Once::new();
     OUTPUT.call_once(bun_core::output::stdio::init);
-    let mut log = Log::init();
+    let log = Log::init();
     let event_loop = bun_event_loop::AnyEventLoop::default();
     let arena = Arena::new();
     let transform_options = crate::options::TransformOptions {
@@ -193,18 +216,10 @@ pub(crate) fn with_test_context<R>(
         ..Default::default()
     };
     let transpiler = arena.alloc(
-        Transpiler::init(&arena, &raw mut log, transform_options, None)
-            .expect("default options are valid"),
+        Transpiler::init(&arena, &log, transform_options, None).expect("default options are valid"),
     );
     configure(&mut transpiler.options);
-    let mut bundle = BundleV2::init(
-        transpiler,
-        None,
-        &arena,
-        Some(NonNull::from(&event_loop)),
-        None,
-        &arena,
-    );
+    let mut bundle = BundleV2::init(transpiler, None, &arena, &event_loop, None, &arena);
     let context = BuildContext {
         bundle: NonNull::from(&mut *bundle).cast(),
         module_prefix: Box::from(&b"/$bunfs/root/"[..]),
@@ -227,6 +242,7 @@ pub(crate) struct BundlerServices {
     assets: Box<[Vec<u8>]>,
     /// An asset below this folder is embedded under its path from the root, where the code beside it looks for it. Any other is embedded under its name alone.
     assets_root: Vec<u8>,
+    project_directory: OnceLock<Option<Vec<u8>>>,
     names_wanted: NamesWanted,
     names_of_packages: Guarded<NamesOfPackages>,
 }
@@ -271,6 +287,20 @@ const LOCK_FILES: [&[u8]; 6] = [
     b"yarn.lock",
 ];
 
+/// The project around `directory`: the nearest folder with a lock file, which lies at the root of a workspace, or else with a `package.json`.
+fn find_project_directory(directory: &[u8]) -> Option<Vec<u8>> {
+    let directory = bun_paths::without_trailing_sep(directory);
+    let find_folder_with = |names: &[&[u8]]| {
+        let holds = |folder: &[u8], name: &&[u8]| {
+            let file = in_folder(folder, name);
+            bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file).is_ok()
+        };
+        bun_paths::ancestors(directory).find(|folder| names.iter().any(|it| holds(folder, it)))
+    };
+    let found = find_folder_with(&LOCK_FILES).or_else(|| find_folder_with(&[&b"package.json"[..]]));
+    found.map(<[u8]>::to_vec)
+}
+
 /// `path` is below a folder that is directly below `node_modules`, or below a scope there, and holds a `package.json`. Hidden files, files in hidden folders and lock files don't count.
 fn is_installed_package_file(path: &[u8]) -> bool {
     let segments: Vec<&[u8]> = path.split(|&byte| bun_paths::is_sep(byte)).collect();
@@ -305,7 +335,7 @@ fn list_files_below(folder: &[u8]) -> Vec<Vec<u8>> {
             pending.extend(folders.into_iter().filter(|it| !is_store(it)));
         }
     }
-    below.sort_unstable();
+    below.shared_sort();
     below
 }
 
@@ -318,7 +348,7 @@ fn list_folder(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut path = Path::from(folder);
     while let Some(entry) = entries.next().ok()? {
-        let list = match entry.kind {
+        let list = match entry.kind() {
             bun_sys::EntryKind::File => &mut files,
             bun_sys::EntryKind::Directory => &mut folders,
             _ => continue,
@@ -326,13 +356,6 @@ fn list_folder(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
         list.push(path.push_scoped(entry.name.slice_u8()).to_vec());
     }
     Some((files, folders))
-}
-
-/// `path` lies below the folder of `manifest` with no `node_modules` above it. Files in hidden folders need `--asset`, as in a package.
-fn is_application_file_under(manifest: &[u8], path: &[u8]) -> bool {
-    let folder = bun_paths::dirname(manifest).unwrap_or_default();
-    let mut below = path[folder.len()..].split(|&byte| bun_paths::is_sep(byte));
-    find_node_modules_parent(path).is_none() && !below.any(|it| it.first() == Some(&b'.'))
 }
 
 /// A program or a library of machine code. A process is started from it, or it is loaded.
@@ -355,6 +378,36 @@ fn is_native_program(path: &[u8]) -> bool {
     let read = file.read_all(&mut start).unwrap_or(0);
     let start = &start[..read];
     start == ELF || start.starts_with(b"MZ") || MACH_O.contains(&start)
+}
+
+/// Machine code for the processor and the operating system that the build runs on.
+fn is_machine_code_of_host(path: &[u8]) -> bool {
+    if !is_regular_file(path) {
+        return false;
+    }
+    let Ok(file) = bun_sys::File::openat(bun_sys::Fd::cwd(), path, bun_sys::O::RDONLY, 0) else {
+        return false;
+    };
+    let mut start = [0; 20];
+    if file.read_all(&mut start).unwrap_or(0) < start.len() {
+        return false;
+    }
+    if cfg!(target_os = "macos") {
+        let processor: [u8; 4] = match cfg!(target_arch = "aarch64") {
+            true => [0x0c, 0, 0, 1],
+            false => [0x07, 0, 0, 1],
+        };
+        let is_universal = start.starts_with(b"\xca\xfe\xba\xbe");
+        is_universal || start.starts_with(b"\xcf\xfa\xed\xfe") && start[4..8] == processor
+    } else if cfg!(windows) {
+        start.starts_with(b"MZ")
+    } else {
+        let processor: [u8; 2] = match cfg!(target_arch = "aarch64") {
+            true => [0xb7, 0],
+            false => [0x3e, 0],
+        };
+        start.starts_with(b"\x7fELF") && start[18..20] == processor
+    }
 }
 
 fn is_readable(path: &[u8]) -> bool {
@@ -464,6 +517,7 @@ impl BundlerServices {
             files_for_file_system: Guarded::new(FilesForFileSystem::default()),
             assets: Box::default(),
             assets_root: Vec::new(),
+            project_directory: OnceLock::new(),
             names_wanted,
             names_of_packages: Guarded::new(NamesOfPackages::default()),
         }
@@ -492,8 +546,7 @@ impl BundlerServices {
     }
 
     /// `SourceProvider::embed_file_implicitly()` for a file of a kind that may be embedded.
-    fn embed_eligible_file(&self, module_path: &[u8], source_path: &[u8], is_query: bool) -> bool {
-        let reads_unknown_paths = self.files_for_file_system.lock().reads_unknown_paths;
+    fn embed_eligible_file(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let written_path = source_path;
         let module_path = &*bun_paths::to_native(module_path);
         let source_path = &*bun_paths::to_native(source_path);
@@ -515,96 +568,11 @@ impl BundlerServices {
         let highest = count_lexical_levels_above(root, module_path).max(1);
         let is_embedded = count_lexical_levels_above(root, source_path) <= highest
             && is_regular_file(source_path)
-            && match is_query {
-                // What finds it there may read it. A program of machine code is started, which needs the disk.
-                true if reads_unknown_paths => {
-                    is_readable(source_path) && !is_native_program(source_path)
-                }
-                is_query => is_query || is_readable(source_path),
-            };
+            && is_readable(source_path);
         if is_embedded {
-            let has_no_bytes = is_query && !reads_unknown_paths;
-            (self.files_for_file_system.lock()).embed(source_path, has_no_bytes);
+            (self.files_for_file_system.lock()).embed(source_path);
         }
         is_embedded
-    }
-
-    /// `SourceProvider::fill_package_json_gaps()` for the modules in `folder`. A folder in `closed` is done, and so are those above it. A `package.json` between compiled code and one that is embedded may be the application's own.
-    fn fill_gaps_above(
-        &self,
-        folder: &[u8],
-        closed: &mut FxHashSet<Vec<u8>>,
-        added: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    ) {
-        let is_above = |path: &[u8]| {
-            let above = bun_paths::dirname(path).filter(|_| is_package_json(path));
-            above.is_some_and(|above| is_at_or_below(folder, above))
-        };
-        let files = self.files_for_file_system.lock();
-        let embedded = files.embedded_manifests.iter().filter(|it| is_above(it));
-        let mut embedded: Vec<Box<[u8]>> = embedded.cloned().collect();
-        drop(files);
-        embedded.sort_unstable_by_key(|it| it.len());
-        let Some(farthest) = embedded.first() else {
-            return;
-        };
-        let mut current = Some(folder);
-        while let Some(here) = current {
-            let path = in_folder(here, b"package.json");
-            if path.len() <= farthest.len() || !closed.insert(here.to_vec()) {
-                return;
-            }
-            current = bun_paths::dirname(here).filter(|above| above.len() < here.len());
-            let is_present = embedded.iter().any(|it| **it == **path)
-                || self.assets.iter().any(|asset| is_at_or_below(&path, asset));
-            let kind = bun_sys::exists_at_type(bun_sys::Fd::cwd(), &path);
-            if is_present || kind.is_err() {
-                continue;
-            }
-            let is_eligible =
-                is_installed_package_file(&path) || is_application_file_under(farthest, &path);
-            if !is_eligible || !self.embed_eligible_file(folder, &path, false) {
-                let mut files = self.files_for_file_system.lock();
-                files.take_out(|it| it.len() < path.len() && embedded.contains(it));
-                return;
-            }
-            let found = embedded.iter().rfind(|it| it.len() < path.len());
-            added.extend(found.map(|found| (path.to_vec(), found.to_vec())));
-        }
-    }
-
-    /// A search may start in any folder of a package, as in `find(path.join(__dirname, "esm"))`. So each `package.json` below one of a package that is embedded is embedded too, whether or not code lies beside it. Another package in a `node_modules` below has its own.
-    fn fill_gaps_in_packages(&self, added: &mut Vec<(Vec<u8>, Vec<u8>)>) {
-        let files = self.files_for_file_system.lock();
-        let of_packages = files
-            .embedded_manifests
-            .iter()
-            .filter(|it| is_installed_package_file(it));
-        let mut embedded: Vec<Box<[u8]>> = of_packages.cloned().collect();
-        drop(files);
-        // The farthest first, so that a folder is listed once.
-        embedded.sort_unstable_by_key(|it| it.len());
-        let mut listed: Vec<&[u8]> = Vec::new();
-        for manifest in &embedded {
-            let Some(folder) = bun_paths::dirname(manifest) else {
-                continue;
-            };
-            // The walk below a folder stops at a `node_modules`, so a package in there is walked for itself.
-            let is_listed = |above: &&[u8]| {
-                find_package_root(above) == find_package_root(folder)
-                    && is_at_or_below(folder, above)
-            };
-            if listed.iter().any(is_listed) {
-                continue;
-            }
-            listed.push(folder);
-            for path in list_files_below(folder) {
-                let is_new = is_package_json(&path) && !embedded.iter().any(|it| **it == *path);
-                if is_new && self.embed_eligible_file(manifest, &path, false) {
-                    added.push((path, manifest.to_vec()));
-                }
-            }
-        }
     }
 
     fn is_found_by_pattern(&self, source_path: &[u8]) -> bool {
@@ -623,6 +591,36 @@ impl BundlerServices {
         is_at_or_below(source_path, &self.assets_root) || is_beside_code()
     }
 
+    /// Whether a path built from `import.meta` in `module_path` can't lead to `source_path`: it goes up at most one folder above the root.
+    fn is_out_of_reach(&self, module_path: &[u8], source_path: &[u8]) -> bool {
+        let root = bun_paths::without_trailing_sep(&self.names_wanted.root_directory);
+        // Almost every file is below the root.
+        !self.names_wanted.runs_in_place
+            && !is_at_or_below(source_path, root)
+            && count_lexical_levels_above(root, source_path) >= 2
+            && count_levels_above(root, module_path) == 0
+    }
+
+    /// Whether `source_path` lies in the project around the working directory, which can reach above the root.
+    fn is_in_project(&self, source_path: &[u8]) -> bool {
+        let project = self.project_directory.get_or_init(|| {
+            let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
+            find_project_directory(working_directory)
+        });
+        (project.as_ref()).is_some_and(|project| is_at_or_below(source_path, project))
+    }
+
+    /// What else the project reads may be private or meant to change, and needs `--asset`. WebAssembly is code.
+    fn is_web_assembly_of_project(&self, module_path: &[u8], source_path: &[u8]) -> bool {
+        let module = &*bun_paths::to_native(module_path);
+        let source = &*bun_paths::to_native(source_path);
+        source.ends_with(b".wasm")
+            && !bun_paths::basename(source).starts_with(b".")
+            && find_node_modules_parent(source).is_none()
+            && self.is_near_code(module, source)
+            && self.read_web_assembly(source_path).is_some()
+    }
+
     fn is_embeddable_as_asset(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let module_path = &*bun_paths::to_native(module_path);
         let source_path = &*bun_paths::to_native(source_path);
@@ -630,7 +628,7 @@ impl BundlerServices {
         let is_around = |asset: &&Vec<u8>| is_at_or_below(source_path, asset);
         let mut around = self.assets.iter().filter(is_around).peekable();
         let is_left_out = match around.peek() {
-            None => self.is_near_code(module_path, source_path),
+            None => self.is_near_code(module_path, source_path) || self.is_in_project(source_path),
             Some(_) => around.all(|asset| is_reached_through_symlink(asset, source_path)),
         };
         is_left_out && matches!(kind(), Ok(bun_sys::ExistsAtType::File))
@@ -639,22 +637,26 @@ impl BundlerServices {
     pub(crate) fn take_files_for_file_system(&self) -> FilesForFileSystem {
         let mut files = core::mem::take(&mut *self.files_for_file_system.lock());
         let (found, seen) = (&mut files.data_found_by_patterns, &mut files.code_seen);
-        let (embedded, asked_about) = (&mut files.implicitly_embedded, &mut files.asked_about);
-        for paths in [found, seen, &mut *embedded, &mut *asked_about] {
-            paths.sort_unstable();
+        for paths in [found, seen, &mut files.implicitly_embedded] {
+            paths.shared_sort();
             paths.dedup();
         }
-        asked_about.retain(|path| embedded.binary_search(path).is_err());
         let key = |kept: &(Box<[u8]>, Msg)| {
             let place = kept.1.data.location.as_ref();
             let place = place.map(|it| (it.file.clone(), it.line, it.column));
             (place, kept.1.data.text.clone())
         };
-        files.warnings_if_not_embedded.sort_by_cached_key(key);
+        files
+            .warnings_if_not_embedded
+            .shared_sort_by_cached_key(key);
         files
             .warnings_if_not_embedded
             .dedup_by_key(|kept| key(kept));
         files
+    }
+
+    pub(crate) fn take_inputs_of_pages(&self) -> Vec<ModuleInput> {
+        self.embedded.take_inputs_of_pages()
     }
 
     pub(crate) fn shut_down(self) -> Vec<OutputFile> {
@@ -674,40 +676,36 @@ pub struct FilesForFileSystem {
     pub code_seen: Vec<Box<[u8]>>,
     /// `SourceProvider::embed_file_implicitly`.
     pub implicitly_embedded: Vec<Box<[u8]>>,
-    /// Those that the program only asks about. None is in `implicitly_embedded`.
-    pub asked_about: Vec<Box<[u8]>>,
-    /// What both lists hold, and each `package.json` of the first.
+    /// What that list holds, and each `package.json` of it.
     embedded_index: FxHashSet<Box<[u8]>>,
-    asked_about_index: FxHashSet<Box<[u8]>>,
     embedded_manifests: Vec<Box<[u8]>>,
-    /// `SourceProvider::note_reads_of_unknown_paths`.
-    reads_unknown_paths: bool,
-    /// A data file's path and the warning if `node:fs` can't find it. Sorted, without duplicates.
+    /// The path of a data file or of a folder, and the warning if `node:fs` can't find it. Sorted, without duplicates.
     pub warnings_if_not_embedded: Vec<(Box<[u8]>, Msg)>,
 }
 
 impl FilesForFileSystem {
-    fn is_embedded(&self, path: &[u8], is_query: bool) -> bool {
-        self.embedded_index.contains(path) || is_query && self.asked_about_index.contains(path)
-    }
-
-    fn embed(&mut self, path: &[u8], is_query: bool) {
-        let (paths, index) = match is_query {
-            true => (&mut self.asked_about, &mut self.asked_about_index),
-            false => (&mut self.implicitly_embedded, &mut self.embedded_index),
-        };
-        if index.insert(path.into()) {
-            paths.push(path.into());
-            if !is_query && is_package_json(path) {
+    fn embed(&mut self, path: &[u8]) {
+        if self.embedded_index.insert(path.into()) {
+            self.implicitly_embedded.push(path.into());
+            if is_package_json(path) {
                 self.embedded_manifests.push(path.into());
             }
         }
     }
+}
 
-    fn take_out(&mut self, is_out: impl Fn(&Box<[u8]>) -> bool) {
-        self.implicitly_embedded.retain(|it| !is_out(it));
-        self.embedded_index.retain(|it| !is_out(it));
-        self.embedded_manifests.retain(|it| !is_out(it));
+impl BundlerServices {
+    fn with_file_finder<R>(&self, ask: impl FnOnce(&mut FileFinder) -> R) -> R {
+        let idle = self.file_finders.lock().pop();
+        let create = || {
+            let conditions = [AOT_CONDITION.to_vec()];
+            // SAFETY: `build` keeps the carrier and its transpiler as they are until `shut_down` has returned.
+            unsafe { FileFinder::new(self.context.bundle().transpiler(), &conditions) }
+        };
+        let mut finder = idle.unwrap_or_else(create);
+        let answer = ask(&mut finder);
+        self.file_finders.lock().push(finder);
+        answer
     }
 }
 
@@ -731,6 +729,7 @@ impl SourceProvider for BundlerServices {
             .map(|it| pair(&it.source_path, &it.public_path))
             .collect();
         // SAFETY: the front end has ended, so no thread resolves or loads; `build`, which owns the carrier, waits in `bun_aot::compile`.
+        // The compiler has its own log, so no other thread uses `resolver.log`.
         let resolver = unsafe {
             &mut (*self.context.bundle_pointer().as_ptr())
                 .transpiler
@@ -752,6 +751,10 @@ impl SourceProvider for BundlerServices {
             if wanted.loads_code_from_disk && !files.is_empty() {
                 let root = pair(&wanted.root_directory, &self.context.module_prefix);
                 names.further = resolver.find_further_package_names(&files, root);
+            }
+            if !wanted.runs_in_place {
+                let folders = resolver.find_main_files_of_folders(&files);
+                names.further.extend(folders);
             }
         });
         *self.names_of_packages.lock() = names;
@@ -783,20 +786,26 @@ impl SourceProvider for BundlerServices {
         }
     }
 
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        match &self.plugins {
+            Some(plugins) => plugins.resolve_all(requests),
+            None => WithoutServices.resolve_all(requests),
+        }
+    }
+
     fn has_resolve_plugins(&self) -> bool {
         self.plugins.is_some()
     }
 
+    fn is_named_by_tsconfig(&self, search: &FileSearch<'_>) -> bool {
+        self.with_file_finder(|finder| finder.is_named_by_tsconfig(search))
+    }
+
     fn find_file(&self, _host: &dyn Host, search: &FileSearch<'_>) -> FoundCode {
-        let idle = self.file_finders.lock().pop();
-        let create = || {
-            let conditions = [AOT_CONDITION.to_vec()];
-            // SAFETY: `build` keeps the carrier and its transpiler as they are until `shut_down` has returned.
-            unsafe { FileFinder::new(self.context.bundle().transpiler(), &conditions) }
-        };
-        let mut finder = idle.unwrap_or_else(create);
-        let found = finder.find(search);
-        self.file_finders.lock().push(finder);
+        let found = self.with_file_finder(|finder| finder.find(search));
         if let FoundCode::NotFound(failure) = found
             && failure.is_refusal_of_package_json()
             && search.kind != CodeImportKind::EntryPoint
@@ -806,7 +815,11 @@ impl SourceProvider for BundlerServices {
             self.refused_names.lock().push(RefusedName {
                 directory,
                 specifier: search.specifier.to_vec(),
-                is_require: search.kind == CodeImportKind::Require,
+                load_kind: if search.kind == CodeImportKind::Require {
+                    LoadKind::Require
+                } else {
+                    LoadKind::Import
+                },
             });
         }
         found
@@ -1010,76 +1023,37 @@ impl SourceProvider for BundlerServices {
             && self.is_embeddable_as_asset(module_path, source_path)
     }
 
+    fn holds_undecided_files(&self, folder: &[u8]) -> bool {
+        let files = self.files_for_file_system.lock();
+        let mut found = files.data_found_by_patterns.iter();
+        found.any(|path| path.len() > folder.len() && is_at_or_below(path, folder))
+    }
+
     fn is_asset_unreachable(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let module_path = &*bun_paths::to_native(module_path);
         let source_path = &*bun_paths::to_native(source_path);
-        let root = bun_paths::without_trailing_sep(&self.names_wanted.root_directory);
-        // Almost every file is below the root.
-        if self.names_wanted.runs_in_place || is_at_or_below(source_path, root) {
-            return false;
-        }
         let kind = || bun_sys::exists_at_type(bun_sys::Fd::cwd(), &ZBox::from_bytes(source_path));
         let mut assets = self.assets.iter();
-        assets.any(|asset| is_at_or_below(source_path, asset))
-            && count_lexical_levels_above(root, source_path) >= 2
-            && count_levels_above(root, module_path) == 0
+        self.is_out_of_reach(module_path, source_path)
+            && assets.any(|asset| is_at_or_below(source_path, asset))
             && kind().is_ok()
     }
 
-    fn is_searched_for(&self, source_path: &[u8]) -> bool {
-        is_package_json(source_path)
+    fn find_root_that_reaches(&self, module_path: &[u8], source_path: &[u8]) -> Option<Vec<u8>> {
+        let module_path = &*bun_paths::to_native(module_path);
+        let source_path = &*bun_paths::to_native(source_path);
+        if !self.is_out_of_reach(module_path, source_path) {
+            return None;
+        }
+        let root = bun_paths::without_trailing_sep(&self.names_wanted.root_directory);
+        let folders = [Some(root), bun_paths::dirname(source_path)];
+        bun_paths::common_ancestor(folders.into_iter().flatten()).map(<[u8]>::to_vec)
     }
 
-    fn is_embedded_implicitly(&self, source_path: &[u8], is_query: bool) -> bool {
+    fn is_embedded_implicitly(&self, source_path: &[u8]) -> bool {
         let source_path = &*bun_paths::to_native(source_path);
         let files = self.files_for_file_system.lock();
-        files.is_embedded(source_path, is_query)
-    }
-
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        let files = self.files_for_file_system.lock();
-        let embedded = files.implicitly_embedded.iter().chain(&files.asked_about);
-        let mut paths: Vec<Vec<u8>> = embedded.map(|it| it.to_vec()).collect();
-        paths.sort_unstable();
-        paths.dedup();
-        paths
-    }
-
-    fn fill_package_json_gaps(&self, module_paths: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let has_any = !(self.files_for_file_system.lock().embedded_manifests).is_empty();
-        let (mut added, mut closed) = (Vec::new(), FxHashSet::default());
-        let mut asked: FxHashSet<Vec<u8>> = FxHashSet::default();
-        for path in module_paths.iter().filter(|_| has_any) {
-            let path = bun_paths::to_native(path);
-            // Whatever is added has an embedded `package.json` above it, so a folder that had none above it still has none.
-            if let Some(folder) = bun_paths::dirname(&path).filter(|it| !asked.contains(*it)) {
-                asked.insert(folder.to_vec());
-                if !closed.contains(folder) {
-                    self.fill_gaps_above(folder, &mut closed, &mut added);
-                }
-            }
-        }
-        self.fill_gaps_in_packages(&mut added);
-        added
-    }
-
-    fn embed_package_json_files(&self, module_path: &[u8]) -> Vec<Vec<u8>> {
-        let mut added = Vec::new();
-        let mut folder =
-            bun_paths::dirname(module_path).filter(|_| is_installed_package_file(module_path));
-        while let Some(current) = folder.filter(|it| bun_paths::basename(it) != b"node_modules") {
-            let path = in_folder(current, b"package.json");
-            let is_new = !self.is_embedded_implicitly(&path, false);
-            if is_new && self.embed_file_implicitly(b"", module_path, &path, false) {
-                added.push(path.to_vec());
-            }
-            folder = bun_paths::dirname(current).filter(|above| above.len() < current.len());
-        }
-        added
-    }
-
-    fn note_reads_of_unknown_paths(&self) {
-        self.files_for_file_system.lock().reads_unknown_paths = true;
+        files.embedded_index.contains(source_path)
     }
 
     fn embed_file_implicitly(
@@ -1087,12 +1061,13 @@ impl SourceProvider for BundlerServices {
         entry_path: &[u8],
         module_path: &[u8],
         source_path: &[u8],
-        is_query: bool,
     ) -> bool {
         let entry = &*bun_paths::to_native(entry_path);
         let source = &*bun_paths::to_native(source_path);
-        (is_installed_package_file(source) || is_nearest_package_json(entry, source))
-            && self.embed_eligible_file(module_path, source_path, is_query)
+        (is_installed_package_file(source)
+            || is_nearest_package_json(entry, source)
+            || self.is_web_assembly_of_project(module_path, source_path))
+            && self.embed_eligible_file(module_path, source_path)
     }
 
     fn read_web_assembly(&self, source_path: &[u8]) -> Option<Vec<u8>> {
@@ -1106,9 +1081,11 @@ impl SourceProvider for BundlerServices {
 
     fn embed_named_file(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let source = &*bun_paths::to_native(source_path);
-        is_installed_package_file(source)
-            && !is_native_program(source)
-            && self.embed_eligible_file(module_path, source_path, false)
+        let is_of_package = is_installed_package_file(source)
+            && !is_package_json(source)
+            && !is_native_program(source);
+        (is_of_package || self.is_web_assembly_of_project(module_path, source_path))
+            && self.embed_eligible_file(module_path, source_path)
     }
 
     fn list_files_to_embed(&self, folder: &[u8], reaches_below: bool) -> Vec<Vec<u8>> {
@@ -1123,11 +1100,47 @@ impl SourceProvider for BundlerServices {
         }
     }
 
+    fn list_addons_of_package(&self, folder: &[u8]) -> Vec<Vec<u8>> {
+        if self.names_wanted.runs_in_place {
+            return Vec::new();
+        }
+        let mut addons = list_files_below(&bun_paths::to_native(folder));
+        addons.retain(|path| {
+            path.ends_with(b".node")
+                && is_installed_package_file(path)
+                && is_machine_code_of_host(path)
+        });
+        // The tool that builds an addon leaves a copy of it in a folder of its own.
+        addons.shared_sort_by_key(Vec::len);
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        addons.retain(|path| {
+            let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), path) else {
+                return false;
+            };
+            let is_copy =
+                seen.contains(&contents) && strings::index_of(path, b"obj.target").is_some();
+            seen.push(contents);
+            !is_copy
+        });
+        addons
+    }
+
+    fn list_libraries_beside_addon(&self, addon: &[u8]) -> Vec<Vec<u8>> {
+        let addon = &*bun_paths::to_native(addon);
+        let folder = bun_paths::dirname(addon).filter(|_| is_installed_package_file(addon));
+        let mut libraries = folder
+            .and_then(list_folder)
+            .map_or_else(Vec::new, |it| it.0);
+        libraries.retain(|path| is_shared_library_name(path) && is_machine_code_of_host(path));
+        libraries
+    }
+
     fn list_excluded_folder(&self, folder: &[u8]) -> Option<Vec<Vec<u8>>> {
         let folder = &*bun_paths::to_native(folder);
         let folder = bun_paths::without_trailing_sep(folder);
         let is_around = |asset: &Vec<u8>| is_at_or_below(folder, asset);
-        if self.assets.iter().any(is_around) || !is_at_or_below(folder, &self.assets_root) {
+        let is_mountable = is_at_or_below(folder, &self.assets_root) || self.is_in_project(folder);
+        if self.assets.iter().any(is_around) || !is_mountable {
             return None;
         }
         list_folder(folder).map(|(files, _)| files)
@@ -1160,7 +1173,26 @@ impl SourceProvider for BundlerServices {
         atoms: &Interner<'s>,
         log: &mut Log,
     ) -> Result<DataModule<'s>, DataFailure> {
-        data_loaders::parse_data(&self.context, &self.embedded, file, arena, atoms, log)
+        self.parse_data_noting_files(file, arena, atoms, log, &|_, _| {})
+    }
+
+    fn parse_data_noting_files<'s>(
+        &self,
+        file: &SourceFile<'_>,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        log: &mut Log,
+        note_file_read: &dyn Fn(&[u8], usize),
+    ) -> Result<DataModule<'s>, DataFailure> {
+        data_loaders::parse_data(
+            &self.context,
+            &self.embedded,
+            file,
+            arena,
+            atoms,
+            log,
+            note_file_read,
+        )
     }
 
     fn bundle_pages(&self, pages: &[&[u8]], log: &mut Log) -> Result<Vec<Vec<u8>>, Failed> {

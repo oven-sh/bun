@@ -10,11 +10,9 @@ use crate::load::loaders::loader_name;
 use bstr::BStr;
 use bun_ast::runtime::ReactCompilerMode;
 use bun_ast::{ASTMemoryAllocator, ImportKind, Loader, Loc, Log, Msg, Source};
-use bun_js_parser::{
-    Define, ExpandedImportMetaGlob, ImportMetaGlobHost, Parser, ParserOptions,
-    record_import_meta_globs,
-};
+use bun_js_parser::{Define, ExpandedImportMetaGlob, ImportMetaGlobMode, Parser, ParserOptions};
 use bun_options_types::jsx;
+use bun_options_types::tsconfig::TSConfig;
 use bun_react_compiler::{Observer, observe};
 use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
@@ -40,6 +38,9 @@ impl From<Failed> for DataFailure {
     }
 }
 
+/// Of the modules that are files on disk.
+pub const FILE_NAMESPACE: &[u8] = b"file";
+
 #[derive(Copy, Clone)]
 pub struct ModuleName<'a> {
     pub namespace: &'a [u8],
@@ -49,7 +50,12 @@ pub struct ModuleName<'a> {
 pub struct ResolveRequest<'a> {
     pub specifier: &'a [u8],
     pub importer: ModuleName<'a>,
+    /// Whether an onLoad plugin gave the contents of the importer.
+    pub is_importer_from_plugin: bool,
+    /// The `resolveDir` that an onLoad plugin gave the importer.
+    pub resolve_dir: Option<&'a [u8]>,
     pub kind: ImportKind,
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
 
 pub enum Resolution {
@@ -62,13 +68,22 @@ pub struct LoadRequest<'a> {
     pub module: ModuleName<'a>,
     pub default_loader: Loader,
     pub read_file: &'a dyn Fn() -> Option<Cow<'static, [u8]>>,
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SourceOrigin {
+    File,
+    Plugin,
 }
 
 pub enum Loaded {
     Source {
         contents: Cow<'static, [u8]>,
         loader: Loader,
-        is_from_plugin: bool,
+        origin: SourceOrigin,
+        /// Where its imports resolve from, if an onLoad plugin named a directory.
+        resolve_dir: Option<Box<[u8]>>,
     },
     Deferred,
     NotFound,
@@ -80,7 +95,8 @@ impl Loaded {
             Some(contents) => Loaded::Source {
                 contents,
                 loader: default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
+                resolve_dir: None,
             },
             None => Loaded::NotFound,
         }
@@ -94,6 +110,7 @@ pub struct DeferredLoad {
 }
 
 pub struct SourceFile<'a> {
+    pub namespace: &'a [u8],
     pub path: &'a [u8],
     pub contents: &'a [u8],
     pub loader: Loader,
@@ -101,6 +118,8 @@ pub struct SourceFile<'a> {
 
 pub struct ComponentFile<'a> {
     pub module: ModuleName<'a>,
+    /// For `import.meta.glob`.
+    pub resolve_dir: Option<&'a [u8]>,
     pub contents: &'a [u8],
     pub loader: Loader,
     pub mode: ReactCompilerMode,
@@ -144,8 +163,24 @@ pub trait SourceProvider: Sync {
 
     fn resolve(&self, request: &ResolveRequest<'_>, log: &mut Log) -> Result<Resolution, Failed>;
 
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        let resolutions = requests.iter().map(|request| {
+            let mut log = Log::init();
+            (self.resolve(request, &mut log), log)
+        });
+        resolutions.collect()
+    }
+
     fn find_file(&self, host: &dyn Host, search: &FileSearch<'_>) -> FoundCode {
         find_file_plainly(host, search)
+    }
+
+    /// The "paths" of the nearest `tsconfig.json` lead from the name to a file.
+    fn is_named_by_tsconfig(&self, _search: &FileSearch<'_>) -> bool {
+        false
     }
 
     fn has_resolve_plugins(&self) -> bool {
@@ -228,6 +263,16 @@ pub trait SourceProvider: Sync {
         false
     }
 
+    /// Whether `keep_bytes_of_data_file` was called for a file below `folder`. As with `is_embedding_undecided`, whether `node:fs` finds the folder is known only later.
+    fn holds_undecided_files(&self, _folder: &[u8]) -> bool {
+        false
+    }
+
+    /// The root directory with which a path built from `import.meta` in `module_path` leads to `source_path`, if it doesn't with the one of this build.
+    fn find_root_that_reaches(&self, _module_path: &[u8], _source_path: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Whether `--asset` embeds the file or folder `source_path` and that path, as written, climbs two or more folders above the root directory while `module_path` lies at or below it. The folder of such a module is `/$bunfs/root` or lies below it, and that has one folder above it.
     fn is_asset_unreachable(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false
@@ -238,23 +283,9 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Returns true if code that finds `source_path` by a search reads it, as a `package.json`. A question about such a file counts as a read.
-    fn is_searched_for(&self, _source_path: &[u8]) -> bool {
+    /// Returns true if `embed_file_implicitly()` has embedded `source_path`.
+    fn is_embedded_implicitly(&self, _source_path: &[u8]) -> bool {
         false
-    }
-
-    /// Returns true if `embed_file_implicitly()` has embedded `source_path`. A read needs its bytes.
-    fn is_embedded_implicitly(&self, _source_path: &[u8], _is_query: bool) -> bool {
-        false
-    }
-
-    fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
-        Vec::new()
-    }
-
-    /// Embeds each `package.json` between `module_path` and the root of its package in `node_modules`, and returns those not embedded before.
-    fn embed_package_json_files(&self, _module_path: &[u8]) -> Vec<Vec<u8>> {
-        Vec::new()
     }
 
     /// The folder of the installed package that `module_path` is a file of.
@@ -267,22 +298,12 @@ pub trait SourceProvider: Sync {
         false
     }
 
-    /// A search that climbs from a module finds the nearest `package.json`, so one that is embedded implicitly needs every nearer one embedded too.
-    /// Embeds those. Where one can't be embedded, the ones above it are no longer embedded. Returns each added path with the one that a search would have found.
-    fn fill_package_json_gaps(&self, _module_paths: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        Vec::new()
-    }
-
-    /// The program reads a file whose path isn't known at build time. It may be any that it has found there.
-    fn note_reads_of_unknown_paths(&self) {}
-
-    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules` and the `package.json` nearest above `entry_path` qualify. Everything else of the application needs `--asset`. `is_query`: the call asks about the file and doesn't read its contents. A file that no call reads is embedded without its bytes, unless the program reads a path that isn't known.
+    /// Embeds `source_path`, which `module_path` reads through a path known at build time, and returns true. Only a file inside `node_modules`, the `package.json` nearest above `entry_path` and WebAssembly qualify. Everything else of the application needs `--asset`.
     fn embed_file_implicitly(
         &self,
         _entry_path: &[u8],
         _module_path: &[u8],
         _source_path: &[u8],
-        _is_query: bool,
     ) -> bool {
         false
     }
@@ -292,7 +313,7 @@ pub trait SourceProvider: Sync {
         None
     }
 
-    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package and may be read as a file.
+    /// Embeds `source_path`, which `module_path` names, if it lies in an installed package or is WebAssembly, and may be read as a file. A `package.json` is embedded only if the build sees the read.
     fn embed_named_file(&self, _module_path: &[u8], _source_path: &[u8]) -> bool {
         false
     }
@@ -302,12 +323,22 @@ pub trait SourceProvider: Sync {
         Vec::new()
     }
 
+    /// The native addons of the installed package in `folder` that this machine can load.
+    fn list_addons_of_package(&self, _folder: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
+    /// The shared libraries in the folder of `addon`, a file of an installed package, that this machine can load.
+    fn list_libraries_beside_addon(&self, _addon: &[u8]) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// The files in `folder` itself, if no `--asset` names it or a parent folder and one could.
     fn list_excluded_folder(&self, _folder: &[u8]) -> Option<Vec<Vec<u8>>> {
         None
     }
 
-    /// Emits `warning` later if `node:fs` won't find `source_path` in the executable.
+    /// Emits `warning` later if `node:fs` won't find `source_path` in the executable: a file, or a folder with all that it holds on the disk of the build.
     fn warn_if_not_embedded(&self, _source_path: &[u8], _warning: Msg) {}
 
     fn parse_data<'s>(
@@ -317,6 +348,18 @@ pub trait SourceProvider: Sync {
         atoms: &Interner<'s>,
         log: &mut Log,
     ) -> Result<DataModule<'s>, DataFailure>;
+
+    /// `note_file_read` gets the path and the size of each other file that the value of `file` depends on.
+    fn parse_data_noting_files<'s>(
+        &self,
+        file: &SourceFile<'_>,
+        arena: &'s Arena,
+        atoms: &Interner<'s>,
+        log: &mut Log,
+        _note_file_read: &dyn Fn(&[u8], usize),
+    ) -> Result<DataModule<'s>, DataFailure> {
+        self.parse_data(file, arena, atoms, log)
+    }
 
     fn bundle_pages(&self, pages: &[&[u8]], log: &mut Log) -> Result<Vec<Vec<u8>>, Failed> {
         match pages.is_empty() {
@@ -364,12 +407,23 @@ pub fn apply_jsx_settings(pragma: &mut jsx::Pragma, settings: &JsxSettings) {
     pragma.set_import_source();
 }
 
+pub fn ts_config_of(settings: &TranspileSettings) -> TSConfig {
+    TSConfig {
+        emit_decorator_metadata: Some(settings.emits_decorator_metadata),
+        experimental_decorators: Some(settings.experimental_decorators),
+        use_define_for_class_fields: settings.use_define_for_class_fields,
+        ..Default::default()
+    }
+}
+
 pub fn compile_components_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
     observer: &mut dyn Observer,
 ) -> bool {
-    observe(observer, || parse_without_bundler(file, define, None))
+    observe(observer, || {
+        parse_without_bundler(file, define, ImportMetaGlobMode::LeaveAsWritten)
+    })
 }
 
 pub fn expand_globs_without_bundler(
@@ -377,54 +431,62 @@ pub fn expand_globs_without_bundler(
     define: Option<&Define>,
 ) -> Vec<ExpandedImportMetaGlob> {
     let mut expanded = Vec::new();
-    record_import_meta_globs(&mut expanded, || {
-        parse_without_bundler(file, define, Some(ImportMetaGlobHost::WITHOUT_ALIASES))
-    });
+    parse_without_bundler(
+        file,
+        define,
+        ImportMetaGlobMode::ExpandAndRecord(&mut expanded),
+    );
     expanded
+}
+
+pub fn create_parser_options(
+    loader: Loader,
+    settings: &TranspileSettings,
+) -> ParserOptions<'static, 'static> {
+    let mut pragma = jsx::Pragma::default();
+    apply_jsx_settings(&mut pragma, &settings.jsx);
+    let mut options = ParserOptions::init(pragma, loader);
+    options.warn_about_unbundled_modules = false;
+    options.tree_shaking = true;
+    options.apply_ts_config(ts_config_of(settings));
+    let features = &mut options.features;
+    features.allow_runtime = true;
+    features.trim_unused_imports = loader.is_typescript();
+    features.no_macros = true;
+    features.top_level_await = true;
+    options
 }
 
 fn parse_without_bundler(
     file: &ComponentFile<'_>,
     define: Option<&Define>,
-    glob_host: Option<ImportMetaGlobHost>,
+    import_meta_glob: ImportMetaGlobMode<'_>,
 ) -> bool {
     let arena = Arena::new();
     let mut store = ASTMemoryAllocator::borrowing(&arena);
     let _scope = store.enter();
     let source = Source::init_path_string(file.module.path, file.contents);
-    let mut pragma = jsx::Pragma::default();
-    apply_jsx_settings(&mut pragma, &file.settings.jsx);
-    let mut options = ParserOptions::init(pragma, file.loader);
+    let mut options = create_parser_options(file.loader, file.settings);
     options.bundle = true;
-    options.warn_about_unbundled_modules = false;
-    options.tree_shaking = true;
     options.is_entry_point = file.is_entry_point;
     options.import_meta_main_value = (!file.is_entry_point).then_some(false);
-    options.use_define_for_class_fields = file.settings.use_define_for_class_fields != Some(false);
-    options.import_meta_glob = glob_host;
-    let has_legacy_decorators =
-        file.settings.experimental_decorators || file.settings.emits_decorator_metadata;
+    options.import_meta_glob = import_meta_glob;
+    options.resolve_dir = file.resolve_dir;
     let features = &mut options.features;
     features.react_compiler = file.mode;
-    features.emit_decorator_metadata = file.settings.emits_decorator_metadata;
-    features.standard_decorators = !file.loader.is_typescript() || !has_legacy_decorators;
-    features.allow_runtime = true;
     features.auto_import_jsx = true;
-    features.trim_unused_imports = file.loader.is_typescript();
-    features.no_macros = true;
-    features.top_level_await = true;
     features.dead_code_elimination = true;
     let default_define;
     let define = match define {
         Some(define) => define,
         None => {
-            default_define = Define::with_pure_globals(false, true);
+            default_define = Define::with_pure_globals(/* omit_unused_global_calls */ true);
             &*default_define
         }
     };
-    let mut log = Log::init();
+    let log = Log::init();
     let parsed =
-        Parser::init(options, &mut log, &source, define, &arena).and_then(|parser| parser.parse());
+        Parser::init(options, &log, &source, define, &arena).and_then(|parser| parser.parse());
     parsed.is_ok() && !log.has_errors()
 }
 

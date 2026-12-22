@@ -4,7 +4,9 @@ use super::call_sites::{
 };
 use super::parameters::{find_parameter_key_path, find_values_passed_for_pattern};
 use super::touched_exports::is_only_tested;
-use super::wrapper_variables::names_redeclared_require;
+use super::wrapper_variables::{
+    names_redeclared_module, names_redeclared_require, redeclares_module,
+};
 use crate::atom::{Atom, known};
 use crate::bind::{
     Binding, BindingInitializer, BindingKind, BindingStability, Bound, CodeUnit, CommonJsVariable,
@@ -14,7 +16,8 @@ use crate::bind::{
 use crate::fold::{Decisions, outermost_cast};
 use crate::hir::{
     BinOp, Branches, Call, Chain, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind, IdList,
-    ImportedRequire, MemberKey, NodeData, OtherValues, PatKind, PropKey, PropKind, StmtKind, UnOp,
+    ImportedRequire, MemberKey, NodeData, OtherValues, PatKind, PropKey, PropKind, RequireOrigin,
+    StmtKind, UnOp,
 };
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
 use smallvec::SmallVec;
@@ -175,7 +178,7 @@ impl<'a, 'h, 'b, 'd> Text<'a, 'h, 'b, 'd> {
         let hir = self.hir;
         let (argument, face) = match expr_kind(hir, e)? {
             ExprKind::Await(promise) => match expr_kind(hir, hir.skip_type_assertions(promise))? {
-                ExprKind::ImportCall { args } => (hir.ids(args).next(), ModuleFace::Namespace),
+                ExprKind::ImportCall { args, .. } => (hir.ids(args).next(), ModuleFace::Namespace),
                 _ => return None,
             },
             ExprKind::Call(_) => {
@@ -282,14 +285,18 @@ impl<'a, 'h, 'b, 'd> Text<'a, 'h, 'b, 'd> {
 }
 
 pub fn may_be_modified(hir: &File<'_>, bound: &Bound<'_>, variable: CommonJsVariable) -> bool {
+    is_declared_or_assigned(bound, variable)
+        || bound.file_uses_arguments() && has_mapped_arguments(hir, CodeUnit::File)
+        || !bound.runtime.eval_scopes().is_empty()
+}
+
+/// Leaves out what a direct eval and the `arguments` of the file may do.
+pub(super) fn is_declared_or_assigned(bound: &Bound<'_>, variable: CommonJsVariable) -> bool {
     let mut redeclared = bound.runtime.redeclared_commonjs_variables().iter();
     let is_redeclared = redeclared.any(|it| it.1 == variable);
     let variable = Binding::CommonJs(variable);
     let mut stores = bound.runtime.unbound_name_stores().iter();
-    is_redeclared
-        || stores.any(|&(target, _)| bound.binding(target) == variable)
-        || !bound.runtime.eval_scopes().is_empty()
-        || bound.file_uses_arguments() && has_mapped_arguments(hir, CodeUnit::File)
+    is_redeclared || stores.any(|&(target, _)| bound.binding(target) == variable)
 }
 
 fn is_exported(bound: &Bound<'_>, holder: SymbolId) -> bool {
@@ -346,7 +353,16 @@ fn is_only_called_or_read(
             let member = outermost_cast(user);
             let is_deleted = matches!(bound.parent_of_expr(member), Parent::Expr(above)
                 if matches!(expr_kind(hir, above), Some(ExprKind::Unary { op: UnOp::Delete, .. })));
-            !is_deleted && bound.get_assignment_target(hir, member).is_none()
+            let may_define_accessor = match hir.member_key(user) {
+                Some((_, MemberKey::Name(name))) => {
+                    name == known::__defineGetter__ || name == known::__defineSetter__
+                }
+                _ => matches!(bound.parent_of_expr(member), Parent::Expr(above)
+                    if matches!(expr_kind(hir, above), Some(ExprKind::Call(call)) if hir[call].callee == member)),
+            };
+            !is_deleted
+                && !may_define_accessor
+                && bound.get_assignment_target(hir, member).is_none()
         }
         _ => false,
     }
@@ -386,6 +402,12 @@ fn names_own_file_behind(
         .any(|e| is_written_as_own_file(text, e, conversions_left, left))
 }
 
+fn is_import_meta_path(hir: &File<'_>, e: ExprId) -> bool {
+    matches!(hir.member_key(e), Some((object, MemberKey::Name(name)))
+        if (name == known::url || name == known::meta_filename || name == known::path)
+            && matches!(expr_kind(hir, hir.skip_type_assertions(object)), Some(ExprKind::ImportMeta)))
+}
+
 fn is_written_as_own_file(
     text: Text<'_, '_, '_, '_>,
     e: ExprId,
@@ -396,10 +418,7 @@ fn is_written_as_own_file(
     if is_free_common_js(hir, bound, e, CommonJsVariable::Filename) {
         return !may_be_modified(hir, bound, CommonJsVariable::Filename);
     }
-    let is_import_meta_member = matches!(hir.member_key(e), Some((object, MemberKey::Name(name)))
-        if (name == known::url || name == known::meta_filename || name == known::path)
-            && matches!(expr_kind(hir, hir.skip_type_assertions(object)), Some(ExprKind::ImportMeta)));
-    if is_import_meta_member {
+    if is_import_meta_path(hir, e) {
         return !bound.import_meta_may_be_modified();
     }
     let Some(conversions_left) = conversions_left.checked_sub(1) else {
@@ -776,14 +795,28 @@ fn find_value_written_under(hir: &File<'_>, object: ExprId, key: Atom) -> Option
 fn find_require_made_for_choice(
     text: Text<'_, '_, '_, '_>,
     call: ExprId,
-    holder: Option<SymbolId>,
     left: StepsLeft,
 ) -> Option<OwnRequire> {
-    let holder = holder.filter(|_| left.passes_choices)?;
-    let arguments = find_arguments_of_create_require(text, call, left)?;
-    let base = text.hir.ids(arguments).next()?;
-    may_name_own_file(text, base, LONGEST_CHAIN_OF_BINDINGS, left)
-        .then_some(OwnRequire::MadeForChoice(holder))
+    may_use_own_file(text, call, left, true).then_some(OwnRequire::MadeForChoice)
+}
+
+/// `asks_run`: where something may modify `import.meta`, the run asks whether the base is the own file.
+fn may_use_own_file(
+    text: Text<'_, '_, '_, '_>,
+    call: ExprId,
+    left: StepsLeft,
+    asks_run: bool,
+) -> bool {
+    let Text { hir, bound, .. } = text;
+    let is_held = find_name_that_takes(hir, bound, call).is_some();
+    let base = find_arguments_of_create_require(text, call, left)
+        .and_then(|arguments| hir.ids(arguments).next());
+    left.passes_choices
+        && (is_held || asks_run)
+        && base.is_some_and(|base| {
+            let steps = LONGEST_CHAIN_OF_BINDINGS;
+            may_name_own_file(text, base, steps, left, (is_held, asks_run))
+        })
 }
 
 fn may_name_own_file(
@@ -791,13 +824,16 @@ fn may_name_own_file(
     e: ExprId,
     steps_left: usize,
     left: StepsLeft,
+    (converts, asks_run): (bool, bool),
 ) -> bool {
     let Text { hir, bound, .. } = text;
     let Some(steps_left) = steps_left.checked_sub(1) else {
         return false;
     };
     settled_chain(hir, bound, e).any(|e| {
-        if is_written_as_own_file(text, e, LONGEST_CHAIN_OF_BINDINGS, left) {
+        if (asks_run && is_import_meta_path(hir, e))
+            || is_written_as_own_file(text, e, LONGEST_CHAIN_OF_BINDINGS, left)
+        {
             return true;
         }
         let only_argument = |call: Call| (call.args.len() == 1).then(|| hir.id_at(call.args, 0));
@@ -807,7 +843,13 @@ fn may_name_own_file(
                 [Some(yes), Some(no)]
             }
             Some(ExprKind::Binary {
-                op: BinOp::Or | BinOp::Nullish | BinOp::And | BinOp::Comma | BinOp::Add,
+                op: BinOp::Or | BinOp::Nullish | BinOp::And | BinOp::Comma,
+                left: first,
+                right: second,
+            }) => [Some(first), Some(second)],
+            _ if !converts => [None, None],
+            Some(ExprKind::Binary {
+                op: BinOp::Add,
                 left: first,
                 right: second,
             }) => [Some(first), Some(second)],
@@ -824,7 +866,7 @@ fn may_name_own_file(
             _ => [None, None],
         };
         let mut parts = parts.into_iter().flatten();
-        parts.any(|part| may_name_own_file(text, part, steps_left, left))
+        parts.any(|part| may_name_own_file(text, part, steps_left, left, (converts, asks_run)))
     })
 }
 
@@ -893,39 +935,17 @@ fn is_written_out_of_texts(text: Text<'_, '_, '_, '_>, e: ExprId, parts_left: us
     }
 }
 
-pub fn find_holder_of_require_made_for_choice(
-    hir: &File<'_>,
-    bound: &Bound<'_>,
-    call: ExprId,
-) -> Option<(SymbolId, usize)> {
-    let mut initializer = call;
-    while let Parent::Expr(parent) = bound.parent_of_expr(initializer)
-        && hir.type_assertion_operand(parent).is_some()
-    {
-        initializer = parent;
-    }
-    let Parent::VarInit(declaration) = bound.parent_of_expr(initializer) else {
-        return None;
-    };
-    let pattern = hir[declaration].pat;
-    if !matches!(hir[pattern].kind, PatKind::Ident(_)) {
-        return None;
-    }
-    let holder = bound.declared_symbol(Decl::Var(pattern));
-    if bound.binding_stability(holder) != BindingStability::Stable {
-        return None;
-    }
+pub fn find_chosen_require_base(hir: &File<'_>, bound: &Bound<'_>, call: ExprId) -> Option<usize> {
     let text = Text::of(hir, bound, None);
     let given = find_arguments_of_create_require(text, call, StepsLeft::ALL)?;
     if find_made_require(text, call, StepsLeft::ALL).is_some() {
         return None;
     }
-    find_require_made_for_choice(text, call, Some(holder), StepsLeft::ALL)?;
+    find_require_made_for_choice(text, call, StepsLeft::ALL)?;
     let ExprKind::Call(written) = expr_kind(hir, call)? else {
         return None;
     };
-
-    Some((holder, (given.start - hir[written].args.start) as usize))
+    Some((given.start - hir[written].args.start) as usize)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -933,7 +953,7 @@ pub enum OwnRequire {
     OfFile,
     Made,
     MadeForPath(ExprId),
-    MadeForChoice(SymbolId),
+    MadeForChoice,
     OfOtherFile(Atom),
     MadeInOtherFile(Atom),
 }
@@ -1258,7 +1278,8 @@ fn is_followed_to_every_call(text: Text<'_, '_, '_, '_>, made: ExprId) -> bool {
     if goes_out_of_sight(hir, bound, made) {
         return false;
     }
-    let is_base_read = find_made_require(text, made, StepsLeft::ALL).is_some();
+    let is_base_read = find_made_require(text, made, StepsLeft::ALL).is_some()
+        || may_use_own_file(text, made, StepsLeft::ALL, false);
     let Some(holder) = find_name_that_takes(hir, bound, made) else {
         let written = outermost_cast(hir, bound, made);
         return is_base_read
@@ -1267,9 +1288,7 @@ fn is_followed_to_every_call(text: Text<'_, '_, '_, '_>, made: ExprId) -> bool {
                 if matches!(hir[statement].kind, StmtKind::Expr(_)));
     };
     if bound.is_stable_binding(holder) {
-        let is_made_for_choice =
-            || find_require_made_for_choice(text, made, Some(holder), StepsLeft::ALL).is_some();
-        return (is_base_read || is_made_for_choice())
+        return is_base_read
             && (is_exported(bound, holder) || !has_escaping_use(hir, bound, holder));
     }
     if IS_ASKING_WHOLE_FILE.replace(true) {
@@ -1352,8 +1371,7 @@ fn find_require_in_all_stores(
         && !bound.is_visible_to_eval(holder)
         && !bound.is_appended_symbol(holder)
         && !bound.runtime.is_stored_by_function_of_block(holder)
-        && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == holder)
-        && !is_exported(bound, holder);
+        && !(bound.runtime.redeclared_commonjs_variables().iter()).any(|it| it.0 == holder);
     if !is_stored_as_written {
         return None;
     }
@@ -1397,8 +1415,10 @@ fn find_require_in_all_stores(
             _ => return None,
         }
     }
-    held.flatten()
-        .filter(|_| !is_used_otherwise_than_called(hir, bound, holder))
+    // `is_exported` goes through every export of the file, so it comes last.
+    held.flatten().filter(|_| {
+        !is_used_otherwise_than_called(hir, bound, holder) && !is_exported(bound, holder)
+    })
 }
 
 fn return_value_of_function(hir: &File<'_>, call: Call, function: FnId) -> Option<ExprId> {
@@ -1642,7 +1662,6 @@ fn follow_each_side_once(
         })
     };
     let mut e = hir.skip_type_assertions(e);
-    let mut holder = None;
     let mut holders = [None; LONGEST_CHAIN_OF_BINDINGS];
     let are_only_called = |holders: &[Option<SymbolId>]| {
         let mut holders = holders.iter().flatten();
@@ -1748,25 +1767,28 @@ fn follow_each_side_once(
                     && is_made_or_nothing
                     && found.contains(&Some(OwnRequire::Made))
                     && !lets_made_requires_out_of_sight(text);
-                return is_made.then_some(OwnRequire::Made);
+                if is_made {
+                    return Some(OwnRequire::Made);
+                }
+                let mut found = found.into_iter().flatten();
+                return found.find(|&it| it == OwnRequire::MadeForChoice);
             }
         }
-        if let Some((object, MemberKey::Name(known::require))) = hir.member_key(e)
-            && is_free_common_js(
-                hir,
-                bound,
-                hir.skip_type_assertions(object),
-                CommonJsVariable::Module,
-            )
-            && !may_be_modified(hir, bound, CommonJsVariable::Module)
-        {
-            return Some(OwnRequire::OfFile);
+        if let Some((object, MemberKey::Name(known::require))) = hir.member_key(e) {
+            let object = hir.skip_type_assertions(object);
+            let is_own_module = is_free_common_js(hir, bound, object, CommonJsVariable::Module)
+                && !may_be_modified(hir, bound, CommonJsVariable::Module);
+            if is_own_module
+                || !left.is_proofs_alone() && names_redeclared_module(hir, bound, object)
+            {
+                return Some(OwnRequire::OfFile);
+            }
         }
         let Some(source) = settled_initializer(hir, bound, e) else {
             if let Some(made) = find_made_require(text, e, left) {
                 return Some(made);
             }
-            if let Some(made) = find_require_made_for_choice(text, e, holder, left) {
+            if let Some(made) = find_require_made_for_choice(text, e, left) {
                 return Some(made);
             }
             let fewer = StepsLeft { bindings, ..left };
@@ -1776,15 +1798,14 @@ fn follow_each_side_once(
                 return Some(made);
             }
             if let Some(imported) = find_imported_require(hir, bound, e, left) {
-                return Some(match imported.is_made {
-                    true => OwnRequire::MadeInOtherFile(imported.path),
-                    false => OwnRequire::OfOtherFile(imported.path),
+                return Some(match imported.origin {
+                    RequireOrigin::Made => OwnRequire::MadeInOtherFile(imported.path),
+                    RequireOrigin::OfFile => OwnRequire::OfOtherFile(imported.path),
                 });
             }
             return is_parameter_with_require_of_file(e).then_some(OwnRequire::OfFile);
         };
-        holder = settled_symbol(hir, bound, e);
-        holders[bindings.min(LONGEST_CHAIN_OF_BINDINGS - 1)] = holder;
+        holders[bindings.min(LONGEST_CHAIN_OF_BINDINGS - 1)] = settled_symbol(hir, bound, e);
         e = source;
     }
     None
@@ -1846,11 +1867,11 @@ fn find_imported_require(
 pub struct ExportedRequire {
     pub export: Atom,
     pub path: Option<Atom>,
-    pub is_made: bool,
+    pub origin: RequireOrigin,
     pub other_values: OtherValues,
 }
 
-type WrittenRequire = (Option<Atom>, bool);
+type WrittenRequire = (Option<Atom>, RequireOrigin);
 
 fn find_require_written_as(
     hir: &File<'_>,
@@ -1860,13 +1881,13 @@ fn find_require_written_as(
     left: StepsLeft,
 ) -> Option<WrittenRequire> {
     match follow_to_own_require(Text::of(hir, bound, Some(decisions)), e, left)? {
-        OwnRequire::OfFile => {
-            (!may_be_modified(hir, bound, CommonJsVariable::Require)).then_some((None, false))
-        }
-        OwnRequire::Made => Some((None, true)),
-        OwnRequire::MadeForPath(_) | OwnRequire::MadeForChoice(_) => None,
-        OwnRequire::OfOtherFile(path) => Some((Some(path), false)),
-        OwnRequire::MadeInOtherFile(path) => Some((Some(path), true)),
+        OwnRequire::OfFile => (!may_be_modified(hir, bound, CommonJsVariable::Require)
+            && !redeclares_module(bound))
+        .then_some((None, RequireOrigin::OfFile)),
+        OwnRequire::Made => Some((None, RequireOrigin::Made)),
+        OwnRequire::MadeForPath(_) | OwnRequire::MadeForChoice => None,
+        OwnRequire::OfOtherFile(path) => Some((Some(path), RequireOrigin::OfFile)),
+        OwnRequire::MadeInOtherFile(path) => Some((Some(path), RequireOrigin::Made)),
     }
 }
 
@@ -1884,7 +1905,7 @@ fn find_require_held_by(
         }
         (BindingStability::Linked, BindingInitializer::Import) => {
             let imported = find_require_imported_as(hir, bound, symbol, left)?;
-            Some((Some(imported.path), imported.is_made))
+            Some((Some(imported.path), imported.origin))
         }
         _ => None,
     }
@@ -1905,7 +1926,7 @@ pub fn find_exported_requires(
             }
             if statement.has_module_specifier {
                 let imported = find_imported_require_named(hir, statement.spec, item.local, left)?;
-                return Some((Some(imported.path), imported.is_made));
+                return Some((Some(imported.path), imported.origin));
             }
             match bound.exported_binding(specifier) {
                 Binding::Symbol(local) => find_require_held_by(hir, bound, decisions, local, left),
@@ -1932,7 +1953,7 @@ pub fn find_exported_requires(
             let mut declarations = bound.symbol(symbol).decls.iter();
             declarations.find_map(|&declaration| find_written(declaration, left))
         };
-        let (path, is_made) = find(StepsLeft::ALL)?;
+        let (path, origin) = find(StepsLeft::ALL)?;
         let other_values = if find(StepsLeft::ALL.proofs_alone()).is_some() {
             OtherValues::None
         } else if find(StepsLeft::ALL.without_choices()).is_some() {
@@ -1943,7 +1964,7 @@ pub fn find_exported_requires(
         Some(ExportedRequire {
             export,
             path,
-            is_made,
+            origin,
             other_values,
         })
     });
@@ -1975,7 +1996,7 @@ pub fn find_exported_requires(
                 found.push(ExportedRequire {
                     export: imported.export,
                     path: Some(imported.path),
-                    is_made: imported.is_made,
+                    origin: imported.origin,
                     other_values: imported.other_values,
                 });
             }
@@ -2002,16 +2023,21 @@ pub(super) fn follow_settled_bindings(hir: &File<'_>, bound: &Bound<'_>, e: Expr
 }
 
 pub fn holds_import_meta_require(hir: &File<'_>, bound: &Bound<'_>, e: ExprId) -> bool {
-    if !bound.may_name_own_require()
-        || !matches!(
-            expr_kind(hir, hir.skip_type_assertions(e)),
-            Some(ExprKind::Ident(_))
-        )
-    {
+    if !bound.may_name_own_require() || is_import_meta_require(hir, e) {
         return false;
     }
-    let mut held = settled_chain(hir, bound, e).skip(1);
-    held.any(|e| is_import_meta_require(hir, e))
+    let is_import_meta = |e: ExprId| {
+        let held = follow_settled_bindings(hir, bound, e);
+        matches!(expr_kind(hir, held), Some(ExprKind::ImportMeta))
+    };
+    settled_chain(hir, bound, e).any(|e| {
+        if let Some((object, MemberKey::Name(known::require))) = hir.member_key(e) {
+            return is_import_meta(object);
+        }
+        let held = settled_symbol(hir, bound, e).map(|it| bound.binding_initializer(hir, it));
+        matches!(held, Some(BindingInitializer::PatternProperty { source, path })
+            if path[..] == [known::require] && is_import_meta(source))
+    })
 }
 
 pub fn is_made_require(hir: &File<'_>, bound: &Bound<'_>, e: ExprId) -> bool {

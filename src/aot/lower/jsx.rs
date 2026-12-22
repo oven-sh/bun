@@ -21,6 +21,6 @@ pub(in crate::lower) fn find_key_argument(
         JsxCallee::Factory | JsxCallee::Import(JsxImport::CreateElement) => None,
         JsxCallee::Import(
             JsxImport::Jsx | JsxImport::Jsxs | JsxImport::JsxDev | JsxImport::Fragment,
-        ) => find_key_attribute(hir, jsx).key,
+        ) => find_key_attribute(hir, jsx).key(),
     }
 }

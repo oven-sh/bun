@@ -1,10 +1,12 @@
 pub(crate) mod asked_by_test_runner;
 pub(crate) mod builtin_uses;
+mod bun_run_parser;
 pub(crate) mod bundled_commonjs;
 pub(crate) mod compiler_declarations;
 pub(crate) mod contents;
 mod copied_factories;
 pub(crate) mod data_modules;
+mod defined_paths;
 pub(crate) mod disk_delegation;
 pub(crate) mod externals;
 pub(crate) mod fold_inputs;
@@ -15,6 +17,8 @@ pub(crate) mod hoisted_mocks;
 pub(crate) mod host;
 pub(crate) mod import_functions;
 pub(crate) mod import_meta_glob;
+mod import_phases;
+pub(crate) mod installed_packages;
 pub(crate) mod known_evaluations;
 pub(crate) mod loader_aliases;
 pub(crate) mod loaders;
@@ -34,8 +38,10 @@ pub(crate) mod runtime_types;
 #[cfg(test)]
 pub mod source_provider;
 pub mod sources;
+mod stores_to_exports;
 pub(crate) mod test_runner_names;
 mod text_for_json_parse;
+pub(crate) mod top_level_constants;
 
 #[cfg(not(test))]
 pub use bun_aot_interface::load::source_provider;

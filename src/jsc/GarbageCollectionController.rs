@@ -5,7 +5,6 @@ use core::ffi::c_int;
 
 use bun_core::{Timespec, TimespecMockMode, env_var};
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, State as TimerState, Tag as TimerTag};
-use bun_uws as uws;
 
 use crate::virtual_machine::VirtualMachine;
 
@@ -24,11 +23,6 @@ pub struct GarbageCollectionController {
     idle_gc_at_ms: Cell<[u32; 3]>,
     idle_quiet_ms: Cell<u32>,
 }
-
-bun_event_loop::impl_timer_owner!(
-    GarbageCollectionController;
-    from_gc_repeating_timer_ptr => gc_repeating_timer,
-);
 
 impl Default for GarbageCollectionController {
     fn default() -> Self {
@@ -65,10 +59,7 @@ impl GarbageCollectionController {
         }
     }
 
-    pub(crate) fn init(&self, vm: &VirtualMachine) {
-        let actual = uws::Loop::get();
-        actual.internal_loop_data.jsc_vm.set(vm.jsc_vm.get().cast());
-
+    pub(crate) fn init(&self) {
         self.gc_timer_interval.set(
             env_var::BUN_GC_TIMER_INTERVAL::get()
                 .filter(|&v| v > 0)
@@ -177,11 +168,8 @@ impl GarbageCollectionController {
         let grew = vm.jsc_vm().block_bytes_allocated() > prev_heap_size + idle_growth_slack;
         let (full, idle_gc_due_in) = self.idle_tick(vm, grew, interval);
         self.perform_gc(full);
-        // Growth is activity; a shrinking heap is a collection (possibly the one requested above) doing its job. Where the
-        // event loop cannot let an idle collection finish while parked (Windows: Bun__JSC_onBeforeWait), it proceeds at
-        // this timer's ticks instead, fast ones for the next 30.
-        let needs_ticks_to_finish = full && cfg!(windows);
-        if !grew && !needs_ticks_to_finish {
+        // Growth is activity; a shrinking heap is a collection (possibly the one requested above) doing its job.
+        if !grew {
             let ticks = self
                 .heap_size_didnt_change_for_repeating_timer_ticks_count
                 .get()

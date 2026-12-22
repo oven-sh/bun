@@ -1,6 +1,6 @@
 import { $ } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isPosix, isWindows, substDrive, tempDir } from "harness";
+import { bunEnv, bunExe, isMacOS, isPosix, isWindows, substDrive, tempDir } from "harness";
 import * as fs from "node:fs";
 import { join } from "node:path";
 import { createTestBuilder } from "./test_builder";
@@ -57,7 +57,9 @@ describe("IOWriter file output redirection", () => {
       await $`${Bun.which("mkfifo")!} ${out} ${release}`;
       const reader = fs.openSync(out, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
       try {
-        const shell = $`sh -c ${'echo hi; exec >&-; read line < "$0"'} ${release} > ${out}`.then(r => r.exitCode);
+        // The sh of macOS executes bash, and its own descriptors can stay open after bash has started.
+        const sh = isMacOS ? "bash" : "sh";
+        const shell = $`${sh} -c ${'echo hi; exec >&-; read line < "$0"'} ${release} > ${out}`.then(r => r.exitCode);
         // Opens once the command has the other end, which is after it closed its stdout.
         const writer = await fs.promises.open(release, "w");
         const read = () => {
@@ -252,18 +254,21 @@ describe("IOWriter file output redirection", () => {
     // command caused the same file descriptor to be closed twice, resulting
     // in an EBADF error. The issue was that two separate IOWriter instances
     // were created for the same fd when both stdout and stderr were redirected.
-    TestBuilder.command`pwd &> pwd_output.txt`.exitCode(0).runAsTest("builtin pwd with &> redirect");
+    TestBuilder.command`pwd &> pwd_output.txt`.ensureTempDir().exitCode(0).runAsTest("builtin pwd with &> redirect");
 
     TestBuilder.command`echo "hello" &> echo_output.txt`
       .exitCode(0)
       .fileEquals("echo_output.txt", "hello\n")
       .runAsTest("builtin echo with &> redirect");
 
-    TestBuilder.command`pwd &>> append_output.txt`.exitCode(0).runAsTest("builtin pwd with &>> append redirect");
+    TestBuilder.command`pwd &>> append_output.txt`
+      .ensureTempDir()
+      .exitCode(0)
+      .runAsTest("builtin pwd with &>> append redirect");
   });
 });
 
-// On Windows the uv_fs_write completion callback re-enters JS (resolving the
+// On Windows the write completion callback re-enters JS (resolving the
 // command's promise), which drops the redirect IOWriter's last reference; the
 // rest of that callback must not touch it. https://github.com/oven-sh/bun/issues/33108
 test.concurrent("write completion survives dropping the redirect writer's last reference", async () => {

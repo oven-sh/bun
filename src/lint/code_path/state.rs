@@ -4,6 +4,7 @@
 use super::{CodePathData, Edges, Event, Segment, SegmentData, SegmentIds, Store};
 use crate::ast::{File, Node, StmtKind};
 use bun_sema::atom::Atom;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 /// The context for one step of the analysis.
@@ -72,7 +73,7 @@ impl Store {
     /// Call it once the graphs of the segments from `first` on are finished.
     pub(super) fn finish(&self, first: usize) {
         for segment in self.segments.borrow_mut().iter_mut().skip(first) {
-            segment.looped_prev.sort_unstable();
+            segment.looped_prev.sort_numbers();
         }
     }
 
@@ -472,17 +473,24 @@ struct BreakContext {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(super) enum ChoiceKind {
+pub(super) enum Logical {
     And,
     Or,
     Nullish,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum ChoiceKind {
+    Logical {
+        operator: Logical,
+        is_forking_as_result: bool,
+    },
     Test,
     Loop,
 }
 
 struct ChoiceContext {
     kind: ChoiceKind,
-    is_forking_as_result: bool,
     when_true: ForkContext,
     when_false: ForkContext,
     when_nullish: ForkContext,
@@ -524,7 +532,6 @@ struct LoopContext {
 
 #[derive(Default)]
 struct SwitchContext {
-    has_case: bool,
     default_segments: SegmentIds,
     default_body_segments: SegmentIds,
     found_empty_default: bool,
@@ -556,7 +563,8 @@ pub(super) struct State {
     pub(super) current_segments: SegmentIds,
     forks: Vec<ForkContext>,
     choices: Vec<ChoiceContext>,
-    switches: Vec<SwitchContext>,
+    /// `None` for a `switch` without a `case`.
+    switches: Vec<Option<SwitchContext>>,
     tries: Vec<TryContext>,
     loops: Vec<LoopContext>,
     breaks: Vec<BreakContext>,
@@ -649,10 +657,9 @@ impl State {
 
     // ── `&&`, `||`, `??`, `?:`, `if` ──
 
-    pub(super) fn push_choice_context(&mut self, kind: ChoiceKind, is_forking_as_result: bool) {
+    pub(super) fn push_choice_context(&mut self, kind: ChoiceKind) {
         self.choices.push(ChoiceContext {
             kind,
-            is_forking_as_result,
             when_true: self.new_empty(),
             when_false: self.new_empty(),
             when_nullish: self.new_empty(),
@@ -669,13 +676,16 @@ impl State {
             return;
         };
         match popped.kind {
-            ChoiceKind::And | ChoiceKind::Or | ChoiceKind::Nullish => {
+            ChoiceKind::Logical {
+                is_forking_as_result,
+                ..
+            } => {
                 if !popped.is_processed {
                     popped.when_true.add(store, fork.head());
                     popped.when_false.add(store, fork.head());
                     popped.when_nullish.add(store, fork.head());
                 }
-                if popped.is_forking_as_result {
+                if is_forking_as_result {
                     if let Some(parent) = self.choices.last_mut() {
                         parent.when_true.take_all(popped.when_true);
                         parent.when_false.take_all(popped.when_false);
@@ -703,28 +713,29 @@ impl State {
         let (Some(choice), Some(fork)) = (self.choices.last_mut(), self.forks.last_mut()) else {
             return;
         };
+        let ChoiceKind::Logical { operator, .. } = choice.kind else {
+            return;
+        };
         if choice.is_processed {
-            let prev = match choice.kind {
-                ChoiceKind::And => &mut choice.when_true,
-                ChoiceKind::Or => &mut choice.when_false,
-                ChoiceKind::Nullish => &mut choice.when_nullish,
-                ChoiceKind::Test | ChoiceKind::Loop => return,
+            let prev = match operator {
+                Logical::And => &mut choice.when_true,
+                Logical::Or => &mut choice.when_false,
+                Logical::Nullish => &mut choice.when_nullish,
             };
             fork.replace_head(store, &prev.make_next(store, 0, -1));
             prev.clear();
             choice.is_processed = false;
         } else {
-            match choice.kind {
-                ChoiceKind::And => {
+            match operator {
+                Logical::And => {
                     choice.when_false.add(store, fork.head());
                     choice.when_nullish.add(store, fork.head());
                 }
-                ChoiceKind::Or => choice.when_true.add(store, fork.head()),
-                ChoiceKind::Nullish => {
+                Logical::Or => choice.when_true.add(store, fork.head()),
+                Logical::Nullish => {
                     choice.when_true.add(store, fork.head());
                     choice.when_false.add(store, fork.head());
                 }
-                ChoiceKind::Test | ChoiceKind::Loop => return,
             }
             let next = fork.make_next(store, -1, -1);
             fork.replace_head(store, &next);
@@ -769,7 +780,10 @@ impl State {
     pub(super) fn make_optional_node(&mut self) {
         if let Some(count) = self.chains.last_mut() {
             *count += 1;
-            self.push_choice_context(ChoiceKind::Nullish, false);
+            self.push_choice_context(ChoiceKind::Logical {
+                operator: Logical::Nullish,
+                is_forking_as_result: false,
+            });
         }
     }
 
@@ -782,10 +796,7 @@ impl State {
     // ── `switch` ──
 
     pub(super) fn push_switch_context(&mut self, has_case: bool, label: Option<Atom>) {
-        self.switches.push(SwitchContext {
-            has_case,
-            ..SwitchContext::default()
-        });
+        self.switches.push(has_case.then(SwitchContext::default));
         self.push_break_context(true, label);
     }
 
@@ -800,13 +811,13 @@ impl State {
         let Some(fork) = self.forks.last_mut() else {
             return;
         };
-        if context.fork_count == 0 {
+        let Some(context) = context.filter(|it| it.fork_count > 0) else {
             if !broken.is_empty() {
                 broken.add(store, &fork.make_next(store, -1, -1));
                 fork.replace_head(store, &broken.make_next(store, 0, -1));
             }
             return;
-        }
+        };
         let last_segments = SegmentIds::from_slice(fork.head());
         self.fork_bypass_path(store);
         let last_case_segments = SegmentIds::from_slice(self.head_segments());
@@ -840,12 +851,10 @@ impl State {
         is_empty: bool,
         is_default: bool,
     ) {
-        let (Some(context), Some(parent)) = (self.switches.last_mut(), self.forks.last()) else {
+        let (Some(Some(context)), Some(parent)) = (self.switches.last_mut(), self.forks.last())
+        else {
             return;
         };
-        if !context.has_case {
-            return;
-        }
         let mut fork = ForkContext::new_empty(parent);
         fork.add(store, &parent.make_next(store, 0, -1));
         if is_default {
@@ -1038,7 +1047,7 @@ impl State {
         let continue_fork_context = self.new_empty();
         self.push_break_context(true, label);
         if matches!(kind, LoopKind::While | LoopKind::DoWhile | LoopKind::For) {
-            self.push_choice_context(ChoiceKind::Loop, false);
+            self.push_choice_context(ChoiceKind::Loop);
         }
         self.loops.push(LoopContext {
             kind,

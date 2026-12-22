@@ -2,7 +2,18 @@ import { FileSystemRouter } from "bun";
 import { heapStats } from "bun:jsc";
 import { expect, it } from "bun:test";
 import fs, { mkdirSync, rmSync } from "fs";
-import { bunEnv, bunExe, bunRun, isASAN, isMacOS, isWindows, normalizeBunSnapshot, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  isASAN,
+  isMacOS,
+  isWindows,
+  normalizeBunSnapshot,
+  tempDir,
+  tmpdirSync,
+  withoutAsanQuarantine,
+} from "harness";
 import path, { dirname } from "path";
 
 function createTree(basedir: string, paths: string[]) {
@@ -489,6 +500,84 @@ it("reload() works with new dirs/files", () => {
   expect(router.match("/test/test2")!.name).toBe("/test/test2");
 });
 
+it("reload() follows a link to the folder that it leads to now", () => {
+  using dir = tempDir("fsr-reload-link", { "one/post.tsx": "", "two/post.tsx": "", "pages/index.tsx": "" });
+  const blog = path.join(String(dir), "pages/blog");
+  fs.symlinkSync(path.join(String(dir), "one"), blog, "junction");
+  const router = new FileSystemRouter({ dir: dirname(blog), style: "nextjs" });
+  const folderOfPost = () => path.basename(dirname(router.match("/blog/post")!.filePath));
+  expect(folderOfPost()).toBe("one");
+
+  rmSync(blog, { recursive: true });
+  fs.symlinkSync(path.join(String(dir), "two"), blog, "junction");
+  router.reload();
+  expect(folderOfPost()).toBe("two");
+});
+
+it("reload() has the real path of a file that require() has found through a link", async () => {
+  using dir = tempDir("fsr-reload-after-require", {
+    "shared/x.js": "",
+    "pages/index.js": "",
+    "main.cjs": `
+      require.resolve("./pages/sub/x.js");
+      const router = new Bun.FileSystemRouter({ dir: __dirname + "/pages", style: "nextjs" });
+      console.log(router.reload().match("/sub/x").filePath.split("/").slice(-2).join("/"));
+    `,
+  });
+  fs.symlinkSync(path.join(String(dir), "shared"), path.join(String(dir), "pages/sub"), "junction");
+  expect(await bunRun(`${dir}/main.cjs`)).toSpawn("shared/x.js");
+});
+
+// Links to files take a privilege on Windows.
+it.skipIf(isWindows)("reload() follows a file that became a link", () => {
+  using dir = tempDir("fsr-reload-file-to-link", { "other/b.tsx": "", "pages/a.tsx": "" });
+  const router = new FileSystemRouter({ dir: `${dir}/pages`, style: "nextjs" });
+  expect(path.basename(router.match("/a")!.filePath)).toBe("a.tsx");
+
+  rmSync(`${dir}/pages/a.tsx`);
+  fs.symlinkSync("../other/b.tsx", `${dir}/pages/a.tsx`);
+  router.reload();
+  expect(path.basename(router.match("/a")!.filePath)).toBe("b.tsx");
+});
+
+it("reload() works after a failed require() in the directory", async () => {
+  using dir = tempDir("fsr-reload-after-miss", {
+    "pages/index.tsx": "",
+    "pages/a/b.tsx": "",
+    "main.cjs": `
+      try { require("./pages/missing"); } catch {}
+      const router = new Bun.FileSystemRouter({ dir: __dirname + "/pages", style: "nextjs" });
+      console.log(Object.keys(router.routes).sort().join());
+      console.log(Object.keys(router.reload().routes).sort().join());
+    `,
+  });
+  expect(await bunRun(`${dir}/main.cjs`)).toSpawn("/,/a/b\n/,/a/b");
+});
+
+// Links to files take a privilege on Windows.
+it.skipIf(isWindows)("reload() stores neither the names in a folder nor the targets of its links again", async () => {
+  const long = Buffer.alloc(200, "a").toString();
+  using dir = tempDir("fsr-reload-memory", {
+    [`${long}/${long}/${long}.txt`]: "",
+    "pages/index.tsx": "",
+    "main.cjs": `
+      const router = new Bun.FileSystemRouter({ dir: __dirname + "/pages", style: "nextjs" });
+      const rssAfter = times => {
+        for (let i = 0; i < times; i++) router.reload();
+        Bun.gc(true);
+        return process.memoryUsage.rss();
+      };
+      const before = rssAfter(10);
+      console.log((rssAfter(60) - before) / 1024 / 1024);
+    `,
+  });
+  for (let i = 0; i < 300; i++) fs.symlinkSync(`../${long}/${long}/${long}.txt`, `${dir}/pages/${i}.txt`);
+  const result = await bunRun(`${dir}/main.cjs`, withoutAsanQuarantine(bunEnv));
+  expect(result).toMatchObject({ stdout: expect.stringMatching(/^-?\d/), stderr: "", exitCode: 0 });
+  // The targets alone are 12 MB.
+  expect(Number(result.stdout)).toBeLessThan(isASAN ? 5 : 4);
+});
+
 it("the constructor and reload() don't create allocator heaps", () => {
   const { dir } = make(["index.tsx", "posts/[id].tsx"]);
   const heapsCreatedBy = (fn: () => void) => {
@@ -813,7 +902,7 @@ it("throws a clean error for invalid route filenames (no use-after-free)", async
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
-  expect(stdout.trim()).toBe("caught:Route is missing a closing bracket]");
+  expect(stdout.trim()).toBe('caught:Route is missing a closing bracket "]"');
   expect(exitCode).toBe(0);
 });
 

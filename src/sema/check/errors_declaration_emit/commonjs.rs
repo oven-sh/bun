@@ -2,16 +2,17 @@
 
 use super::*;
 use crate::bind::{JsDeclarationKind, assignment_declaration_kind, define_property_call};
+use crate::verify::is_identifier_text;
 
 bun_core::comptime_string_set! {
     /// `textToKeyword`
     static KEYWORDS = {
         b"abstract", b"accessor", b"any", b"as", b"asserts", b"assert", b"bigint", b"boolean", b"break", b"case", b"catch", b"class",
         b"continue", b"const", b"constructor", b"debugger", b"declare", b"default", b"defer", b"delete", b"do", b"else", b"enum",
-        b"export", b"extends", b"false", b"finally", b"for", b"from", b"function", b"get", b"if", b"immediate", b"implements",
+        b"export", b"extends", b"false", b"finally", b"for", b"from", b"function", b"get", b"if", b"implements",
         b"import", b"in", b"infer", b"instanceof", b"interface", b"intrinsic", b"is", b"keyof", b"let", b"module", b"namespace",
         b"never", b"new", b"null", b"number", b"object", b"package", b"private", b"protected", b"public", b"override", b"out",
-        b"readonly", b"require", b"global", b"return", b"satisfies", b"set", b"static", b"string", b"super", b"switch", b"symbol",
+        b"readonly", b"require", b"global", b"return", b"satisfies", b"set", b"source", b"static", b"string", b"super", b"switch", b"symbol",
         b"this", b"throw", b"true", b"try", b"type", b"typeof", b"undefined", b"unique", b"unknown", b"using", b"var", b"void",
         b"while", b"with", b"yield", b"async", b"await", b"of",
     };
@@ -21,16 +22,29 @@ bun_core::comptime_string_set! {
 struct ExportName {
     /// `name.Text()`
     text: Vec<u8>,
-    is_identifier: bool,
+    form: NameForm,
+}
+
+enum NameForm {
+    Identifier,
+    /// The text of a string literal of the file, which the printer copies.
+    Written(Vec<u8>),
+    /// A string literal that the transformer makes from a number or a template: the printer escapes its characters
+    /// that aren't ASCII.
+    Synthesized,
 }
 
 impl ExportName {
+    fn is_identifier(&self) -> bool {
+        matches!(self.form, NameForm::Identifier)
+    }
+
     /// The name as the printer emits it.
     fn printed_name(&self) -> Vec<u8> {
-        if self.is_identifier {
-            self.text.clone()
-        } else {
-            super::super::print::quoted(&self.text, b'"', false)
+        match &self.form {
+            NameForm::Identifier => self.text.clone(),
+            NameForm::Written(written) => written.clone(),
+            NameForm::Synthesized => super::super::print::quoted(&self.text, b'"', true),
         }
     }
 
@@ -47,7 +61,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     pub(super) fn transform_commonjs_exports(&mut self) {
         let file = self.file();
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        if !hir.is_js || !self.c.files().module(file).is_commonjs() {
+        if !hir.is_js() || !self.c.files().module(file).is_commonjs() {
             return;
         }
         let by_kind = self.c.exprs_by_kind(file);
@@ -87,7 +101,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     ExprKind::Assign { target, .. } => match hir.checked_kind(target) {
                         ExprKind::Dot { name, .. } => ExportName {
                             text: self.name(name).to_vec(),
-                            is_identifier: true,
+                            form: NameForm::Identifier,
                         },
                         ExprKind::Index { index, .. } => {
                             self.name_expression_preferring_identifier(index)
@@ -126,14 +140,21 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             Some(key) => self.name(key).to_vec(),
             None => Vec::new(),
         };
-        let is_numeric = matches!(self.c.hir(file)[e].kind, ExprKind::Number(_));
+        let hir = self.c.hir(file);
+        let is_numeric = matches!(hir[e].kind, ExprKind::Number(_));
         let is_identifier = !is_numeric
             && bun_core::lexer::is_identifier(&text)
             && (!KEYWORDS.contains(&text) || text == b"default");
-        ExportName {
-            text,
-            is_identifier,
-        }
+        let written = match hir.kind(hir.node(e)) {
+            Kind::StringLiteral => Some(self.c.get_text_of_node(file, hir.node(e)).to_vec()),
+            _ => None,
+        };
+        let form = match written.filter(|written| !written.is_empty()) {
+            _ if is_identifier => NameForm::Identifier,
+            Some(written) => NameForm::Written(written),
+            None => NameForm::Synthesized,
+        };
+        ExportName { text, form }
     }
 
     /// `node.Symbol()` of `exports.name = e` or `Object.defineProperty(exports, "name", d)`.
@@ -176,7 +197,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         {
             // `transformBinaryExpressionToExportDeclaration`
             self.check_entity_name_visibility(source, hir[value].pos, Meaning::Value);
-            let specifier = if name.is_identifier && self.name(source) == &name.text[..] {
+            let specifier = if name.is_identifier() && self.name(source) == &name.text[..] {
                 name.text.clone()
             } else {
                 [self.name(source), b" as ", &name.printed_name()[..]].concat()
@@ -194,7 +215,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             return Some(self.transform_commonjs_class_export(class, name, comments));
         }
         let node = hir.node(input);
-        if name.is_identifier && name.text != b"default" {
+        if name.is_identifier() && name.text != b"default" {
             // `GetReferencedValueDeclaration(name)`: the name resolves to this assignment or to nothing.
             let scope = self.c.enclosing_scope_of_expr(file, input);
             let atom = symbol.map(|symbol| files.symbol(symbol).name);
@@ -213,7 +234,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             }
         }
         // `const _default: Type; export default _default;`, `const _exported: Type; export { _exported as "name" };`
-        let is_default = name.is_identifier && name.text == b"default";
+        let is_default = name.is_identifier() && name.text == b"default";
         let new_id = self.unique_name(if is_default {
             b"_default"
         } else {
@@ -250,13 +271,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let own_name = self.c.hir(file)[c].name;
         let exported = vec![Flags::EXPORT, Flags::AMBIENT];
         if own_name.is_none() {
-            let class_name = match name.is_identifier {
+            let class_name = match name.is_identifier() {
                 true => name.text.clone(),
                 false => self.unique_name(b"_class"),
             };
             let mut class = self.transform_class_expression(c, &class_name, exported);
             class.comments = comments;
-            if name.is_identifier {
+            if name.is_identifier() {
                 return vec![class];
             }
             return vec![class, name.export_of(&class_name)];
@@ -264,12 +285,18 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let class_name = self.name(own_name).to_vec();
         self.tracker.watched_class_symbol = Some(self.c.class_sym(file, c));
         self.tracker.class_symbol_tracked = false;
-        let names_differ = !name.is_identifier || class_name != name.text;
+        let names_differ = !name.is_identifier() || class_name != name.text;
         // In the namespace the class is one level deeper, and whether it refers to itself is only known once it's
         // emitted.
         let mut class = None;
         if !names_differ {
+            // TypeScript emits the class once: the second emit starts from what the node builder had printed before
+            // the first.
+            let printed_before = self.c.emit_resolver_links.serialized_types.clone();
             class = Some(self.transform_class_expression(c, &class_name, exported));
+            if self.tracker.class_symbol_tracked {
+                self.c.emit_resolver_links.serialized_types = printed_before;
+            }
         }
         let needs_isolation = names_differ || self.tracker.class_symbol_tracked;
         if needs_isolation {
@@ -289,7 +316,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let namespace_declaration =
             self.namespace_declaration(vec![Flags::AMBIENT], &namespace, &[class]);
         let alias_base = [b"_", &name.text[..]].concat();
-        let alias = match name.is_identifier && bun_core::lexer::is_identifier(&alias_base) {
+        let alias = match name.is_identifier() && bun_core::lexer::is_identifier(&alias_base) {
             true => self.unique_name(&alias_base),
             false => self.unique_name(b"_exported"),
         };
@@ -330,10 +357,19 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         d: VarDeclId,
     ) -> Option<Statement> {
         let hir = self.c.hir(self.file());
-        let (argument, _) = crate::bind::require_call_argument(hir, hir[d].init)?;
+        let (argument, module_name) = crate::bind::require_call_argument(hir, hir[d].init)?;
         // `rewriteModuleSpecifier`
         self.result_has_external_module_indicator = true;
         let specifier = self.c.get_text_of_node(self.file(), hir.node(argument));
+        let files = self.c.files();
+        let importing_file = files.module(self.file()).file_name();
+        let rewritten = (files.options)
+            .rewritten_module_specifier(Some(importing_file), self.name(module_name));
+        let rewritten = rewritten.map(|it| {
+            let quote = specifier.first().copied().filter(|&it| it == b'\'');
+            super::super::print::quoted(&it, quote.unwrap_or(b'"'), false)
+        });
+        let specifier = rewritten.as_deref().unwrap_or(specifier);
         match hir[hir[d].pat].kind {
             // `const x = require("something")` -> `import x = require("something")`
             PatKind::Ident(name) => {
@@ -349,18 +385,29 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             }
             // `const {x, y: z} = require("something")` -> `import {x, y as z} from "something"`
             PatKind::Object(props) => {
+                let imports_all_bindings = can_transform_cjs_require_to_import(hir, d);
                 let mut specifiers: Vec<Vec<u8>> = Vec::new();
                 for p in props.iter() {
-                    let PatKind::Ident(name) = hir[hir[p].value].kind else {
+                    let value = &hir[hir[p].value];
+                    let PatKind::Ident(name) = value.kind else {
                         continue;
                     };
-                    specifiers.push(if hir[hir[p].value].pos == hir[p].pos {
-                        self.name(name).to_vec()
+                    // `transform_variable_statement` declares it as a variable.
+                    if !imports_all_bindings && !is_cjs_require_importable_binding(hir, p) {
+                        continue;
+                    }
+                    let range = (value.pos, value.end);
+                    let local = self.with_comments_of_reused(range, self.name(name));
+                    let property_name = hir.property_name(hir.node(p));
+                    specifiers.push(if property_name.is_none() {
+                        local
                     } else {
-                        let property =
-                            self.text_of(ReusedNode::PropertyName(hir.property_name(hir.node(p))));
-                        [&property[..], b" as ", self.name(name)].concat()
+                        let property = self.import_specifier_property_name(p, property_name);
+                        [&property[..], b" as ", &local[..]].concat()
                     });
+                }
+                if !imports_all_bindings && specifiers.is_empty() {
+                    return None;
                 }
                 let list = match specifiers.is_empty() {
                     true => b"{}".to_vec(),
@@ -373,20 +420,52 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         }
     }
 
+    /// `text` with the comments of a node of the file that a new node contains. The node starts at `start` and ends at
+    /// `end`.
+    fn with_comments_of_reused(&self, (start, end): (u32, u32), text: &[u8]) -> Vec<u8> {
+        let pos = self.c.end_of_token_before(self.file(), start);
+        self.with_comments((Some(pos), end), text)
+    }
+
+    /// The property name of the import specifier that `transformCjsRequireVariableDeclaration` makes from the binding
+    /// element `p`, whose `PropertyName()` is `name`.
+    fn import_specifier_property_name(&mut self, p: PatPropId, name: hir::Node) -> Vec<u8> {
+        let file = self.file();
+        let hir = self.c.hir(file);
+        if matches!(hir.kind(name), Kind::Identifier | Kind::StringLiteral) {
+            let text = self.text_of(ReusedNode::PropertyName(name));
+            let range = (hir.start(name), self.c.end_of_node(file, name));
+            return self.with_comments_of_reused(range, &text);
+        }
+        // A number or a literal in brackets isn't a valid import name: it becomes an identifier or a string.
+        let PatProp { key, key_pos, .. } = hir[p];
+        let text = (self.c).get_property_name_for_property_name_node(file, key, key_pos);
+        let mut text = text.map_or_else(Vec::new, |text| self.name(text).to_vec());
+        if matches!(key, PropKey::Computed(e) if is_signed_numeric_literal(hir, e)) {
+            // The property key is the string form of the number, so `[-0]` names the property "0".
+            text = crate::atom::number_to_string(super::super::relate::number_from_string(&text));
+        }
+        if is_identifier_text(&text) {
+            text
+        } else {
+            super::super::print::quoted(&text, b'"', true)
+        }
+    }
+
     /// `collectThisPropertyAssignments`, `visitThisPropertyAssignments`: a property declaration for each name that's
     /// only assigned to.
     pub(super) fn collect_this_property_assignments(&mut self, c: ClassId) -> Vec<Vec<u8>> {
         let file = self.file();
         let (hir, bound, files) = (self.c.hir(file), self.c.bound(file), self.c.files());
-        if !hir.is_js {
+        if !hir.is_js() {
             return Vec::new();
         }
         // `thisPropertyAssignmentKey`: the name, `isStatic`. `getThisPropertyAssignmentKey`: a name that's dynamic, or
         // whose text `TryGetTextOfPropertyName` can't get (`[+1]`), gets a unique key, which no assignment matches.
-        let mut seen: Vec<(Atom, bool)> = Vec::new();
+        let mut seen: Vec<(Atom, ClassSide)> = Vec::new();
         for m in hir[c].members.iter() {
             if let Some(name) = hir[m].key.name() {
-                seen.push((name, hir[m].flags.contains(Flags::STATIC)));
+                seen.push((name, ClassSide::of(hir[m].flags)));
             }
         }
         let class = hir.node(c);
@@ -400,12 +479,11 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             hir[c].extends.is_some() && !matches!(hir[hir[c].extends].kind, ExprKind::Null);
         let mut collected = Vec::new();
         for e in assignments {
-            let container = hir.get_this_container(hir.node(e), false, false);
+            let container = hir.get_this_container(hir.node(e));
             if hir.parent(container) != class {
                 continue;
             }
-            let is_static = hir.is_static(container)
-                || hir.kind(container) == Kind::ClassStaticBlockDeclaration;
+            let side = hir.class_side(container);
             let ExprKind::Assign { target, .. } = hir[e].kind else {
                 continue;
             };
@@ -423,10 +501,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             let (Some(name), true) = (name, symbol.is_some()) else {
                 continue;
             };
-            if seen.contains(&(name, is_static)) {
+            if seen.contains(&(name, side)) {
                 continue;
             }
-            seen.push((name, is_static));
+            seen.push((name, side));
             let symbol = files.sym(file, symbol);
             if has_base {
                 self.tracker.report_inference_fallback(self.c, file, class);
@@ -452,11 +530,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 Parent::Stmt(s) => self.leading_comments(hir[s].loc.pos),
                 _ => Vec::new(),
             };
-            let modifier: &[u8] = if is_static { b"static " } else { b"" };
+            // `ensureModifierFlags`
+            let mut flags = hir.jsdoc_modifiers_of(e) - (Flags::PUBLIC | Flags::OVERRIDE);
+            flags.set(Flags::STATIC, side == ClassSide::Static);
             collected.push(
                 [
                     &comments[..],
-                    modifier,
+                    &modifiers_from_flags(flags)[..],
                     &name_text[..],
                     &ensured.text()[..],
                     b";",
@@ -535,4 +615,19 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let symbol = files.export(files.file_symbol(file), name)?;
         Some(self.c.type_of_symbol(symbol))
     }
+}
+
+/// `canTransformCjsRequireToImport`
+pub(super) fn can_transform_cjs_require_to_import(hir: &hir::File, d: VarDeclId) -> bool {
+    match hir[hir[d].pat].kind {
+        PatKind::Object(props) => (props.iter()).all(|p| is_cjs_require_importable_binding(hir, p)),
+        _ => true,
+    }
+}
+
+/// `isCjsRequireImportableBinding`
+pub(super) fn is_cjs_require_importable_binding(hir: &hir::File, p: PatPropId) -> bool {
+    matches!(hir[hir[p].value].kind, PatKind::Ident(_))
+        && !hir[p].is_rest
+        && !matches!(hir[p].key, PropKey::Computed(name) if is_dynamic_name(hir, name))
 }

@@ -13,55 +13,18 @@ use std::time::Instant;
 use crate::strings;
 #[cfg(windows)]
 use crate::windows_sys as windows;
-
-// `HANDLE` is an opaque kernel handle (kernel32 validates and returns 0/FALSE
-// on a non-console handle); every out-param is `&mut T` to a `#[repr(C)]` POD,
-// ABI-identical to the Win32 `LP*` pointer (thin non-null). The reference type
-// encodes the only pointer-validity precondition, so `safe fn` discharges the
-// link-time proof. (`bun_windows_sys::kernel32` declares these with `*mut`;
-// redeclared locally so the legacy-conhost cursor path below is plain calls.)
 #[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    safe fn GetConsoleMode(
-        hConsoleHandle: windows::HANDLE,
-        lpMode: &mut windows::DWORD,
-    ) -> windows::BOOL;
-    safe fn GetConsoleScreenBufferInfo(
-        hConsoleOutput: windows::HANDLE,
-        lpConsoleScreenBufferInfo: &mut windows::CONSOLE_SCREEN_BUFFER_INFO,
-    ) -> windows::BOOL;
-    safe fn FillConsoleOutputAttribute(
-        hConsoleOutput: windows::HANDLE,
-        wAttribute: windows::WORD,
-        nLength: windows::DWORD,
-        dwWriteCoord: windows::COORD,
-        lpNumberOfAttrsWritten: &mut windows::DWORD,
-    ) -> windows::BOOL;
-    safe fn FillConsoleOutputCharacterW(
-        hConsoleOutput: windows::HANDLE,
-        cCharacter: windows::WCHAR,
-        nLength: windows::DWORD,
-        dwWriteCoord: windows::COORD,
-        lpNumberOfCharsWritten: &mut windows::DWORD,
-    ) -> windows::BOOL;
-    safe fn SetConsoleCursorPosition(
-        hConsoleOutput: windows::HANDLE,
-        dwCursorPosition: windows::COORD,
-    ) -> windows::BOOL;
-}
+use windows::kernel32::{
+    FillConsoleOutputAttribute, FillConsoleOutputCharacterW, GetConsoleMode,
+    GetConsoleScreenBufferInfo, SetConsoleCursorPosition,
+};
 
-// Progress's terminal handle is the canonical `output::File` (vtable-backed
-// stderr/File from `OutputSinkVTable`). The duplicate `ProgressTerminalVTable`
-// from B-0 round 1 is removed; tty/ansi/winsize route through the new
-// `OutputSinkVTable` slots so `bun_core` stays T0 (no `bun_sys` dep).
 pub use crate::output::File;
-use crate::output::output_sink;
 
 impl File {
     /// Whether ANSI escape codes are supported — on unix this is `isatty()`;
     /// on Windows it requires `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (set by
-    /// `Output.Source.init`). We route through the sink so the platform check
+    /// `Output.Source.init`). We route through `__bun_sys_isatty` so the platform check
     /// lives in `bun_sys`.
     #[inline]
     pub(crate) fn supports_ansi_escape_codes(self) -> bool {
@@ -81,13 +44,13 @@ impl File {
         }
         #[cfg(not(windows))]
         {
-            output_sink().is_terminal(self.fd())
+            crate::__bun_sys_isatty(self.fd())
         }
     }
     #[inline]
     #[cfg(windows)]
     pub(crate) fn is_tty(self) -> bool {
-        output_sink().is_terminal(self.fd())
+        crate::__bun_sys_isatty(self.fd())
     }
     /// Windows console HANDLE for the legacy `SetConsoleCursorPosition` path.
     #[cfg(windows)]
@@ -97,7 +60,7 @@ impl File {
     }
     #[inline]
     pub fn winsize(self) -> Option<crate::Winsize> {
-        output_sink().tty_winsize(self.fd())
+        crate::__bun_sys_tty_winsize(self.fd())
     }
 }
 
@@ -120,13 +83,7 @@ pub struct Progress {
     /// The child that is shown after the root.
     recently_updated_child: Cell<Option<NodeId>>,
 
-    /// Keeps track of how much time has passed since the beginning.
-    /// Used to compare with `INITIAL_DELAY_NS` and `refresh_rate_ns`.
-    timer: Option<Instant>,
-
-    /// When the previous refresh was written to the terminal.
-    /// Used to compare with `refresh_rate_ns`.
-    prev_refresh_timestamp: Cell<u64>,
+    timer: Option<Timer>,
 
     /// How many nanoseconds between writing updates to the terminal.
     pub refresh_rate_ns: u64,
@@ -138,6 +95,16 @@ pub struct Progress {
     columns_written: Cell<usize>,
 }
 
+struct Timer {
+    /// Keeps track of how much time has passed since the beginning.
+    /// Used to compare with `INITIAL_DELAY_NS` and `refresh_rate_ns`.
+    start: Instant,
+
+    /// When the previous refresh was written to the terminal.
+    /// Used to compare with `refresh_rate_ns`.
+    prev_refresh_timestamp: Cell<u64>,
+}
+
 impl Default for Progress {
     fn default() -> Self {
         Self {
@@ -146,7 +113,6 @@ impl Default for Progress {
             nodes: Default::default(),
             recently_updated_child: Cell::new(None),
             timer: None,
-            prev_refresh_timestamp: Cell::new(0),
             refresh_rate_ns: 50 * NS_PER_MS,
             done: Cell::new(true),
             columns_written: Cell::new(0),
@@ -246,8 +212,10 @@ impl Progress {
         self.root().start(name, estimated_total_items);
         self.recently_updated_child.set(None);
         self.columns_written.set(0);
-        self.prev_refresh_timestamp.set(0);
-        self.timer = Some(Instant::now());
+        self.timer = Some(Timer {
+            start: Instant::now(),
+            prev_refresh_timestamp: Cell::new(0),
+        });
         self.done.set(false);
     }
 
@@ -300,19 +268,19 @@ impl Progress {
 
     /// Updates the terminal if enough time has passed since last update.
     pub fn maybe_refresh(&self) {
-        let Some(timer) = self.timer else {
+        let Some(timer) = &self.timer else {
             return;
         };
-        let now = u64::try_from(timer.elapsed().as_nanos()).expect("int cast");
+        let now = u64::try_from(timer.start.elapsed().as_nanos()).expect("int cast");
         if now < INITIAL_DELAY_NS {
             return;
         }
         // TODO I have observed this to happen sometimes. I think we need to follow Rust's
         // lead and guarantee monotonically increasing times in the std lib itself.
-        if now < self.prev_refresh_timestamp.get() {
+        if now < timer.prev_refresh_timestamp.get() {
             return;
         }
-        if now - self.prev_refresh_timestamp.get() < self.refresh_rate_ns {
+        if now - timer.prev_refresh_timestamp.get() < self.refresh_rate_ns {
             return;
         }
         self.refresh();
@@ -405,7 +373,7 @@ impl Progress {
         *end_ptr = end;
     }
 
-    /// Updates the terminal and resets `self.prev_refresh_timestamp`.
+    /// Updates the terminal and resets `prev_refresh_timestamp`.
     pub fn refresh(&self) {
         let Some(file) = self.terminal.get() else {
             return;
@@ -486,26 +454,20 @@ impl Progress {
             }
         }
 
-        if file.write(&buf[0..end]).is_err() {
-            // stop trying to write to this file
-            self.terminal.set(None);
-        }
-        if let Some(timer) = self.timer {
-            self.prev_refresh_timestamp
-                .set(u64::try_from(timer.elapsed().as_nanos()).expect("int cast"));
+        file.write(&buf[0..end]);
+        if let Some(timer) = &self.timer {
+            (timer.prev_refresh_timestamp)
+                .set(u64::try_from(timer.start.elapsed().as_nanos()).expect("int cast"));
         }
     }
 
     pub fn log(&self, args: fmt::Arguments<'_>) {
         let Some(file) = self.terminal.get() else {
-            let _ = File::stderr().write_fmt(args);
+            File::stderr().write_fmt(args);
             return;
         };
         self.refresh();
-        if file.write_fmt(args).is_err() {
-            self.terminal.set(None);
-            return;
-        }
+        file.write_fmt(args);
         self.columns_written.set(0);
     }
 

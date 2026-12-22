@@ -1,8 +1,18 @@
 import { $ } from "bun";
 import { describe, expect, it } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, linkSync } from "fs";
-import { bunEnv as bunEnv_, bunExe, forEachLine, isWindows, substDrive, tempDir, tempDirWithFiles } from "harness";
-import { basename, join } from "path";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, readdirSync, statSync } from "fs";
+import {
+  bunEnv as bunEnv_,
+  bunExe,
+  canHideFdPaths,
+  dirWithoutFdPaths,
+  forEachLine,
+  isWindows,
+  substDrive,
+  tempDir,
+  tempDirWithFiles,
+} from "harness";
+import { basename, dirname, join } from "path";
 
 const bunEnv: typeof bunEnv_ = {
   ...bunEnv_,
@@ -697,6 +707,7 @@ describe.concurrent("bun run", () => {
     ["pnpx", "x"],
   ];
   describe("should handle run case", () => {
+    const yarn = "node_modules/.bin/yarn" + (isWindows ? ".cmd" : "");
     for (const ccase of cases) {
       it(ccase[0], async () => {
         using dir = tempDir("test", {
@@ -706,7 +717,9 @@ describe.concurrent("bun run", () => {
               "target_script%": "   echo target_script    ",
             },
           }),
+          [yarn]: isWindows ? "" : `#!/bin/sh\necho yarn "$@"`,
         });
+        chmodSync(join(String(dir), yarn), 0o755);
         {
           await using proc = Bun.spawn({
             cmd: [bunExe(), "root_script"],
@@ -729,6 +742,10 @@ describe.concurrent("bun run", () => {
             expect(exitCode).toBe(1);
           } else {
             expect(stderr).toStartWith(`$    ${ccase[0]} target_script%    \n`);
+            // The shell does not pass a "%" to a batch file.
+            if (isWindows) expect(stderr).toContain("to a batch file: target_script%");
+            else expect(stdout).toBe(`${ccase[0]} target_script%\n`);
+            expect(exitCode).toBe(isWindows ? 1 : 0);
           }
         }
       });
@@ -1131,7 +1148,7 @@ describe.concurrent("bun run", () => {
 
       if (stderr.includes("myscript.ts") && stderr.includes("EACCES")) {
         // for some reason on musl, the run_here folder is in $PATH
-        // 'error: Failed to run "myscript.ts" due to:\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
+        // 'error: Failed to run "myscript.ts":\nEACCES: run_here/myscript.ts: Permission denied (posix_spawn())'
       } else {
         expect(stderr).toBe('error: Module not found "myscript.ts"\n');
       }
@@ -1236,7 +1253,7 @@ describe.concurrent("bun run", () => {
   // BUN-3MAQ: guards the user-visible contract that a >32,767-u16 environment
   // block reaches a .bunx child intact. CreateProcessW with
   // CREATE_UNICODE_ENVIRONMENT has no documented block-size limit. This does
-  // not assert which spawn path (fast .bunx shim vs. libuv fallback) was
+  // not assert which spawn path (fast .bunx shim vs. ordinary spawn) was
   // taken, since both are correct; it fails only if the child loses env data
   // or the process crashes. POSIX hits E2BIG first, so Windows-only.
   it.if(isWindows)(
@@ -1560,6 +1577,115 @@ describe.concurrent("bun run", () => {
     expect(blocked.stderr).toContain("warn: failed to create node alias in ");
     expect(blocked.stderr).toContain("command not found: node");
     expect(blocked).toMatchObject({ stdout: "", exitCode: 1 });
+  });
+
+  // The folder of bun.exe has the access list that a new drive of a Windows Server gives it. Then the directory
+  // of `node.exe` is under %TEMP%, and bun.exe is copied into it because no hard link gets there.
+  it.if(isWindows && canHideFdPaths())(
+    "scripts find node when bun.exe is on another volume than %TEMP%, on a Windows Server",
+    async () => {
+      using volume = dirWithoutFdPaths();
+      using dir = tempDir("bun-run-node-copy", {
+        "package.json": JSON.stringify({
+          name: "copy",
+          scripts: { v: `node -e "console.log(process.execPath)"` },
+        }),
+        "temp/.keep": "",
+      });
+      const bin = join(volume.dir, "bin");
+      mkdirSync(bin);
+      const rights = ["*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-545:(CI)(AD)"];
+      const icacls = Bun.spawnSync({ cmd: ["icacls", bin, "/inheritance:r", "/grant:r", ...rights], env: bunEnv });
+      expect(icacls.exitCode).toBe(0);
+      const bun = join(bin, "bun.exe");
+      copyFileSync(bunExe(), bun);
+
+      const env = Object.fromEntries(
+        Object.entries(bunEnv).filter(
+          ([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH", "TMPDIR", "TEMP", "TMP"].includes(k.toUpperCase()),
+        ),
+      );
+      env.PATH = (process.env.PATH ?? "")
+        .split(";")
+        .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
+        .join(";");
+      const run = async (temp: string, ...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bun, ...args, "run", "v"],
+          cwd: String(dir),
+          env: { ...env, TEMP: temp, TMP: temp },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      };
+      const found = {
+        stdout: expect.stringMatching(/[\\/]bun-node[^\\/]*[\\/]node\.exe$/i),
+        stderr: '$ node -e "console.log(process.execPath)"\n',
+        exitCode: 0,
+      };
+
+      const temp = join(String(dir), "temp");
+      const first = await run(temp);
+      expect(first).toEqual(found);
+      const folder = dirname(first.stdout);
+      expect(dirname(folder).toLowerCase()).toBe(temp.toLowerCase());
+      const files = () =>
+        readdirSync(folder)
+          .sort()
+          .map(name => [name, statSync(join(folder, name), { bigint: true }).ino]);
+      const made = files();
+      expect(made.map(([name]) => name)).toEqual(["bun.exe", "node.exe"]);
+      // The two are one file, and the next run uses it again.
+      expect(made[0][1]).toBe(made[1][1]);
+      expect(await run(temp, "--bun")).toEqual(found);
+      expect(files()).toEqual(made);
+
+      // This drive is missing. The user's own folder for temporary files takes its place, not the folder of bun.exe.
+      expect(await run(`${String(dir)[0].toUpperCase() === "Q" ? "R" : "Q"}:\\Temp`)).toEqual(found);
+      expect(readdirSync(bin)).toEqual(["bun.exe"]);
+    },
+    60_000, // diskpart creates, formats and mounts a volume
+  );
+
+  // So it is for an account that isn't an administrator's if bun.exe is in Program Files. Windows refuses a hard link to such a file.
+  it.if(isWindows)("scripts find node if bun.exe can't be written to", async () => {
+    using dir = tempDir("bun-run-node-read-only", {
+      "package.json": JSON.stringify({
+        name: "read-only",
+        scripts: { v: `node -e "console.log(process.execPath)"` },
+      }),
+      "bin/.keep": "",
+      "temp/.keep": "",
+    });
+    const bun = join(String(dir), "bin", "bun.exe");
+    copyFileSync(bunExe(), bun);
+    const deny = Bun.spawnSync({ cmd: ["icacls", bun, "/deny", "*S-1-1-0:(WA)"], env: bunEnv });
+    expect(deny.exitCode).toBe(0);
+    expect(() => linkSync(bun, join(String(dir), "bin", "link.exe"))).toThrow();
+    const temp = join(String(dir), "temp");
+    const env = Object.fromEntries(
+      Object.entries(bunEnv).filter(
+        ([k]) => !["PATH", "NODE", "NPM_NODE_EXECPATH", "TMPDIR", "TEMP", "TMP"].includes(k.toUpperCase()),
+      ),
+    );
+    env.TEMP = env.TMP = temp;
+    env.PATH = (process.env.PATH ?? "")
+      .split(";")
+      .filter(p => p && !existsSync(join(p, "node.exe")) && !existsSync(join(p, "node.cmd")))
+      .join(";");
+    const files = new Set<string>();
+    for (let start = 0; start < 2; start++) {
+      await using proc = Bun.spawn({ cmd: [bun, "run", "v"], cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: '$ node -e "console.log(process.execPath)"\n', exitCode: 0 });
+      const node = stdout.trim();
+      expect(dirname(dirname(node)).toLowerCase()).toBe(temp.toLowerCase());
+      files.add(`${node} ${statSync(node, { bigint: true }).ino}`);
+    }
+    // One copy is enough for both.
+    expect(files.size).toBe(1);
   });
 
   // Windows runs a .cmd or .bat file through cmd.exe, which reads the arguments a second time: it

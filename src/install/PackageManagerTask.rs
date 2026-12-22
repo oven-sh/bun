@@ -14,7 +14,8 @@ use crate::npm;
 use crate::package_manager::INBOX;
 use crate::package_manager::directories::TemporaryDirectory;
 use crate::{
-    DependencyID, ExtractData, ExtractTarball, NetworkTask, PackageManager, PatchTask, Resolution,
+    DependencyID, ExtractData, ExtractTarball, Lockfile, NetworkTask, PackageID, PackageManager,
+    PatchTask, Resolution,
 };
 
 pub struct Task {
@@ -54,12 +55,19 @@ impl Id {
         self.0
     }
 
-    pub(crate) fn for_npm_package(package_name: &[u8], package_version: semver::Version) -> Id {
+    pub(crate) fn for_npm_package(package_name: &[u8], version: semver::Version) -> Id {
         let mut hasher = Wyhash11::init(0);
         hasher.update(b"npm-package:");
         hasher.update(package_name);
         hasher.update(b"@");
-        hasher.update(bun_core::bytes_of(&package_version));
+        // Not the bytes of `version`: the offset of a long tag moves when the lockfile is cleaned.
+        hasher.update(bun_core::bytes_of(&[
+            version.major,
+            version.minor,
+            version.patch,
+            version.tag.pre.hash,
+            version.tag.build.hash,
+        ]));
         Id(hasher.final_())
     }
 
@@ -136,20 +144,6 @@ impl Task {
         }
     }
 
-    pub(crate) fn request_git_clone(&self) -> &GitCloneRequest {
-        match &self.job {
-            Job::GitClone { request, .. } => request,
-            _ => unreachable!("not a clone task"),
-        }
-    }
-
-    pub(crate) fn request_git_commit(&self) -> &GitCommitRequest {
-        match &self.job {
-            Job::GitCommit { request, .. } => request,
-            _ => unreachable!("not a commit task"),
-        }
-    }
-
     pub(crate) fn request_git_checkout(&self) -> &GitCheckoutRequest {
         match &self.job {
             Job::GitCheckout { request, .. } => request,
@@ -207,7 +201,7 @@ impl Task {
 
                     let crate::network_task::Callback::PackageManifest {
                         loaded_manifest,
-                        is_extended_manifest,
+                        format,
                         registry,
                         ..
                     } = &mut network.callback
@@ -219,11 +213,11 @@ impl Task {
                         *registry,
                         metadata,
                         body.slice(),
-                        &mut this.log,
+                        &this.log,
                         name.slice(),
                         loaded_manifest.take(),
                         *temp_dir,
-                        *is_extended_manifest,
+                        *format,
                     ) {
                         Ok(v) => v,
                         Err(err) => {
@@ -268,7 +262,7 @@ impl Task {
                     // tarball body drops on every exit of this arm.
                     let mut buffer = core::mem::take(&mut network.response_buffer);
 
-                    let result = match tarball.run(&mut this.log, buffer.slice()) {
+                    let result = match tarball.run(&this.log, buffer.slice()) {
                         Ok(v) => v,
                         Err(err) => {
                             this.err = Some(err);
@@ -302,7 +296,7 @@ impl Task {
                     // other dependencies.
 
                     let result =
-                        match read_and_extract(tarball, path.slice(), *normalize, &mut this.log) {
+                        match read_and_extract(tarball, path.slice(), *normalize, &this.log) {
                             Ok(v) => v,
                             Err(err) => {
                                 this.err = Some(err);
@@ -321,7 +315,7 @@ impl Task {
         if let (Status::Success, Job::GitCheckout { request, .. }) = (this.status, &mut this.job) {
             if let Some(mut pt) = request.apply_patch_task.take() {
                 // `defer pt.deinit()` → Box<PatchTask> drops at end of this block
-                bun_core::handle_oom(pt.apply());
+                pt.apply();
                 // `defer pt.callback.apply.logger.deinit()` → `Log` drops with `pt`.
                 let _ = (pt.callback.apply_mut().logger).print(Output::error_writer());
             }
@@ -337,7 +331,7 @@ fn read_and_extract(
     tarball: &ExtractTarball,
     tarball_path: &[u8],
     normalize: bool,
-    log: &mut Log,
+    log: &Log,
 ) -> crate::Result<ExtractData> {
     let bytes = if normalize {
         // Resolves
@@ -381,7 +375,6 @@ pub(crate) enum Job {
     },
     GitClone {
         request: GitCloneRequest,
-        repo: Fd,
     },
     /// `git log`: resolve a committish of a cloned repository to a commit SHA.
     GitCommit {
@@ -417,9 +410,39 @@ pub(crate) struct GitCommitRequest {
     pub(crate) committish: StringOrTinyString,
 }
 
+/// What a fetch is for.
+#[derive(Clone, Copy)]
+pub enum Subject {
+    /// A URL, a file or a repository. What arrives becomes the package of the dependency.
+    Dependency(DependencyID),
+    /// A package that the lockfile has. `reached_by` may resolve to another package, or to none.
+    Package {
+        id: PackageID,
+        reached_by: DependencyID,
+    },
+}
+
+impl Subject {
+    pub(crate) fn dependency(self) -> DependencyID {
+        match self {
+            Subject::Dependency(id) | Subject::Package { reached_by: id, .. } => id,
+        }
+    }
+
+    pub(crate) fn package(self, lockfile: &Lockfile) -> Option<PackageID> {
+        match self {
+            Subject::Dependency(id) => lockfile.buffers.resolutions[id].get(),
+            Subject::Package { id, .. } => Some(id),
+        }
+    }
+
+    pub(crate) fn stays_unpinned(self, manager: &PackageManager) -> bool {
+        matches!(self, Subject::Package { .. }) && !manager.pins_tarballs()
+    }
+}
+
 pub(crate) struct GitCheckoutRequest {
-    pub(crate) repo_dir: Fd,
-    pub(crate) dependency_id: DependencyID,
+    pub(crate) subject: Subject,
     pub(crate) name: StringOrTinyString,
     pub(crate) url: StringOrTinyString,
     pub(crate) resolved: StringOrTinyString,

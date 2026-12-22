@@ -19,9 +19,6 @@ pub struct FontPaletteValuesRule<'bump> {
 
 impl FontPaletteValuesRule<'_> {
     pub(crate) fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         dest.write_str("@font-palette-values ")?;
         super::dashed_ident_to_css(&self.name, dest)?;
         dest.whitespace()?;
@@ -46,7 +43,7 @@ impl<'bump> FontPaletteValuesRule<'bump> {
         name: DashedIdent<'bump>,
         input: &mut css::Parser<'_, 'bump>,
         loc: Location,
-    ) -> css::Result<'bump, FontPaletteValuesRule<'bump>> {
+    ) -> FontPaletteValuesRule<'bump> {
         let mut decl_parser = FontPaletteValuesDeclarationParser {};
         let mut parser = css::css_parser::RuleBodyParser::new(input, &mut decl_parser);
         let mut properties: ArrayList<FontPaletteValuesProperty> = ArrayList::new();
@@ -56,11 +53,11 @@ impl<'bump> FontPaletteValuesRule<'bump> {
             }
         }
 
-        Ok(FontPaletteValuesRule {
+        FontPaletteValuesRule {
             name,
             properties,
             loc,
-        })
+        }
     }
 }
 

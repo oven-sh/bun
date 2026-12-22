@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::Error;
 use bun_collections::{StringArrayHashMap, VecExt};
 use bun_core::strings;
-use bun_core::{self as bun, Global, Output, UnwrapOrOom, ZStr};
+use bun_core::{self as bun, Global, Output, ZStr};
 use bun_event_loop::EventLoopHandle;
 use bun_event_loop::MiniEventLoop::MiniEventLoop;
 use bun_install::lifecycle_script_runner::ScriptArgv;
@@ -21,10 +21,9 @@ use crate::run_command::{ConfigureEnvOptions, RunCommand};
 
 // `bun.spawn` (Process/Status/SpawnOptions/Rusage/spawnProcess) —
 // lives under crate::api::bun::process.
-#[cfg(unix)]
 use crate::api::bun::process::SpawnResultExt as _;
 use crate::api::bun::process::{
-    self as spawn, SpawnOptions, SpawnProcessResult, Status, event_loop_handle_to_ctx,
+    self as spawn, SpawnOptions, SpawnResult, Status, event_loop_handle_to_ctx,
 };
 use bun_collections::index_sort;
 use bun_dotenv::Loader as DotEnvLoader;
@@ -62,23 +61,22 @@ struct Shared {
 }
 
 impl Shared {
-    fn write_prefix(&self, config: &ScriptConfig, writer: &OutputWriter) -> Result<(), Error> {
+    fn write_prefix(&self, config: &ScriptConfig, writer: &OutputWriter) {
         if self.use_colors {
-            writer.write_all(COLORS[config.group % COLORS.len()])?;
+            writer.write_all(COLORS[config.group % COLORS.len()]);
         }
 
-        writer.write_all(&config.label)?;
+        writer.write_all(&config.label);
         let padding = self.max_label_len.saturating_sub(config.label.len());
         for _ in 0..padding {
-            writer.write_all(b" ")?;
+            writer.write_all(b" ");
         }
 
         if self.use_colors {
-            writer.write_all(RESET)?;
+            writer.write_all(RESET);
         }
 
-        writer.write_all(b" | ")?;
-        Ok(())
+        writer.write_all(b" | ");
     }
 }
 
@@ -86,45 +84,42 @@ impl Shared {
 struct ScriptOutput<'a> {
     shared: &'a Shared,
     config: &'a ScriptConfig,
-    is_stderr: bool,
+    destination: Destination,
     line_buffer: Vec<u8>,
 }
 
 impl ScriptOutput<'_> {
     /// Child stdout -> parent stdout, child stderr -> parent stderr
     fn writer(&self) -> &'static OutputWriter {
-        if self.is_stderr {
-            Output::error_writer()
-        } else {
-            Output::writer()
+        match self.destination {
+            Destination::Stderr => Output::error_writer(),
+            Destination::Stdout => Output::writer(),
         }
     }
 
-    fn read_chunk(&mut self, chunk: &[u8]) -> Result<(), Error> {
+    fn read_chunk(&mut self, chunk: &[u8]) {
         self.line_buffer.extend_from_slice(chunk);
         let writer = self.writer();
 
         // Process complete lines
         while let Some(newline_pos) = strings::index_of_char_usize(&self.line_buffer, b'\n') {
-            self.shared.write_prefix(self.config, writer)?;
-            writer.write_all(&self.line_buffer[0..newline_pos + 1])?;
+            self.shared.write_prefix(self.config, writer);
+            writer.write_all(&self.line_buffer[0..newline_pos + 1]);
             // Remove processed line from buffer
             self.line_buffer.drain_front(newline_pos + 1);
         }
-        Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), Error> {
+    fn flush(&mut self) {
         if let Some(&last) = self.line_buffer.last() {
             let writer = self.writer();
-            self.shared.write_prefix(self.config, writer)?;
-            writer.write_all(&self.line_buffer)?;
+            self.shared.write_prefix(self.config, writer);
+            writer.write_all(&self.line_buffer);
             if last != b'\n' {
-                let _ = writer.write_all(b"\n");
+                writer.write_all(b"\n");
             }
             self.line_buffer.clear();
         }
-        Ok(())
     }
 }
 
@@ -134,13 +129,13 @@ pub(crate) struct PipeReader<'a> {
 }
 
 impl<'a> PipeReader<'a> {
-    fn new(shared: &'a Shared, config: &'a ScriptConfig, is_stderr: bool) -> Self {
+    fn new(shared: &'a Shared, config: &'a ScriptConfig, destination: Destination) -> Self {
         Self {
             reader: BufferedReader::init(),
             output: ScriptOutput {
                 shared,
                 config,
-                is_stderr,
+                destination,
                 line_buffer: Vec::new(),
             },
         }
@@ -150,14 +145,17 @@ impl<'a> PipeReader<'a> {
         let event_loop = self.output.shared.event_loop.as_event_loop_ctx();
         // Ignored: `on_process_exit` ends the script.
         let _ = self.reader.read_chunks(event_loop, event, |chunk, _| {
-            let _ = self.output.read_chunk(&chunk);
+            self.output.read_chunk(&chunk);
             true
         });
     }
 
     /// After the exit: a leftover child may hold the pipe open, so its EOF may never come.
     fn drain_and_close(&mut self) {
-        // Windows has no synchronous drain.
+        #[cfg(windows)]
+        if let Some(event) = self.reader.try_read() {
+            self.read(Some(event));
+        }
         #[cfg(unix)]
         if !self.reader.is_done() && self.reader.get_fd() != bun_sys::Fd::INVALID {
             self.read(None);
@@ -174,6 +172,8 @@ struct ProcessSlot {
     start_time: Instant,
     /// Set together with `status` when the exit arrives.
     end_time: Option<Instant>,
+    /// Counted out of `remaining_scripts`.
+    finished: bool,
 }
 
 pub(crate) struct ProcessHandle<'a> {
@@ -185,9 +185,6 @@ pub(crate) struct ProcessHandle<'a> {
 
     process: Option<ProcessSlot>,
     options: SpawnOptions<'static>,
-
-    /// Counted out of `remaining_scripts`.
-    finished: bool,
 }
 
 impl<'a> ProcessHandle<'a> {
@@ -200,11 +197,11 @@ impl<'a> ProcessHandle<'a> {
 
         let start_time = Instant::now();
         let envp;
-        let mut spawned: SpawnProcessResult = {
+        let mut spawned: SpawnResult = {
             let original_path: Box<[u8]> = env.map.get(b"PATH").map(Box::from).unwrap_or_default();
-            let _ = env.map.put(b"PATH", &self.config.path);
+            env.map.put(b"PATH", &self.config.path);
             let mut env = scopeguard::guard(env, move |env| {
-                let _ = env.map.put(b"PATH", &original_path);
+                env.map.put(b"PATH", &original_path);
             });
             envp = crate::cli::script_or_command::with_package_script(
                 &mut env,
@@ -224,21 +221,6 @@ impl<'a> ProcessHandle<'a> {
             unsafe { pipe.reader.set_owner(owner) };
         }
 
-        #[cfg(windows)]
-        {
-            if let spawn::WindowsStdioResult::Buffer(pipe) = stdout_pipe {
-                self.stdout_reader
-                    .reader
-                    .set_source(bun_io::Source::Pipe(pipe));
-            }
-            if let spawn::WindowsStdioResult::Buffer(pipe) = stderr_pipe {
-                self.stderr_reader
-                    .reader
-                    .set_source(bun_io::Source::Pipe(pipe));
-            }
-        }
-
-        #[cfg(unix)]
         for (pipe, file) in [
             (&self.stdout_reader, stdout_pipe),
             (&self.stderr_reader, stderr_pipe),
@@ -246,19 +228,8 @@ impl<'a> ProcessHandle<'a> {
             if let Some(file) = file {
                 let _ = bun_sys::set_nonblocking(file.fd());
                 let event_loop = self.shared.event_loop.as_event_loop_ctx();
-                let _ = pipe.reader.start(event_loop, file.into(), true)?;
+                let _ = pipe.reader.start_exclusive_pipe(event_loop, file)?;
             }
-        }
-        #[cfg(not(unix))]
-        {
-            self.stdout_reader
-                .reader
-                .start_with_current_pipe()
-                .map_err(Error::from)?;
-            self.stderr_reader
-                .reader
-                .start_with_current_pipe()
-                .map_err(Error::from)?;
         }
 
         self.process = Some(ProcessSlot {
@@ -266,6 +237,7 @@ impl<'a> ProcessHandle<'a> {
             status: Status::Running,
             start_time,
             end_time: None,
+            finished: false,
         });
         let self_ptr = std::ptr::from_mut::<Self>(self);
         let process = &self.process.as_ref().unwrap().process;
@@ -286,7 +258,7 @@ impl<'a> ProcessHandle<'a> {
 
 bun_spawn::link_impl_ProcessExit! {
     MultiRunHandle for ProcessHandle<'static> => |this| {
-        on_process_exit(status, _rusage) => {
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(Tools, {
             let (shared, slot) = ((*this).shared, (*this).process.as_mut().unwrap());
             if !status.is_ok() {
                 shared.has_failure.set(true);
@@ -294,11 +266,11 @@ bun_spawn::link_impl_ProcessExit! {
             shared.has_exits.set(true);
             slot.status = status;
             slot.end_time = Some(Instant::now());
-        },
+        }),
     }
 }
 
-use bun_core::output::ansi;
+use bun_core::output::{Destination, ansi};
 const COLORS: [&[u8]; 6] = [
     ansi::CYAN.as_bytes(),
     ansi::YELLOW.as_bytes(),
@@ -330,8 +302,12 @@ impl<'a> State<'a> {
         self.remaining_scripts += 1;
         // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
         let env = unsafe { &mut *self.env };
-        if self.handles[index].start(self.shell_bin, env).is_err() {
-            bun_core::pretty_errorln!("<r><red>error<r>: Failed to start process");
+        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Failed to start <b>{}<r>: {}",
+                bstr::BStr::new(&self.handles[index].config.label),
+                bstr::BStr::new(err.name()),
+            );
             Global::exit(1);
         }
     }
@@ -340,7 +316,7 @@ impl<'a> State<'a> {
         // A script that is started here can have exited by the time it is watched.
         while self.shared.has_exits.take() {
             for index in 0..self.handles.len() {
-                let _ = self.maybe_finish(index);
+                self.maybe_finish(index);
             }
             if self.must_abort() {
                 self.abort();
@@ -352,13 +328,15 @@ impl<'a> State<'a> {
         self.shared.has_failure.get() && !self.no_exit_on_error
     }
 
-    fn maybe_finish(&mut self, index: usize) -> Result<(), Error> {
+    fn maybe_finish(&mut self, index: usize) {
         let handle = &mut self.handles[index];
-        let exited = matches!(&handle.process, Some(p) if !matches!(p.status, Status::Running));
-        if handle.finished || !exited {
-            return Ok(());
+        let Some(slot) = &mut handle.process else {
+            return;
+        };
+        if slot.finished || matches!(slot.status, Status::Running) {
+            return;
         }
-        handle.finished = true;
+        slot.finished = true;
         self.remaining_scripts -= 1;
 
         // Aborted runs finish on exit alone; their pending output is dropped.
@@ -368,38 +346,37 @@ impl<'a> State<'a> {
         }
 
         // Flush remaining buffers (stdout first, then stderr)
-        handle.stdout_reader.output.flush()?;
-        handle.stderr_reader.output.flush()?;
+        handle.stdout_reader.output.flush();
+        handle.stderr_reader.output.flush();
 
         // Print exit status to stderr (status messages always go to stderr)
         let writer = Output::error_writer();
-        self.shared.write_prefix(handle.config, writer)?;
+        self.shared.write_prefix(handle.config, writer);
 
-        let slot = handle.process.as_ref().unwrap();
         match &slot.status {
             Status::Exited(exited) => {
                 if exited.code != 0 {
-                    writeln!(writer, "Exited with code {}", exited.code)?;
+                    writeln!(writer, "Exited with code {}", exited.code);
                 } else {
                     if let Some(end) = slot.end_time {
                         let duration = end.duration_since(slot.start_time);
                         let ms = duration.as_nanos() as f64 / 1_000_000.0;
                         if ms > 1000.0 {
-                            writeln!(writer, "Done in {:.2}s", ms / 1000.0)?;
+                            writeln!(writer, "Done in {:.2}s", ms / 1000.0);
                         } else {
-                            writeln!(writer, "Done in {:.0}ms", ms)?;
+                            writeln!(writer, "Done in {:.0}ms", ms);
                         }
                     } else {
-                        writer.write_all(b"Done\n")?;
+                        writer.write_all(b"Done\n");
                     }
                 }
             }
             Status::Signaled(signal) => {
                 let name = bun_sys::SignalCode(*signal).name().unwrap_or("unknown");
-                writeln!(writer, "Signaled: {}", name)?;
+                writeln!(writer, "Signaled: {}", name);
             }
             _ => {
-                writer.write_all(b"Error\n")?;
+                writer.write_all(b"Error\n");
             }
         }
 
@@ -407,7 +384,6 @@ impl<'a> State<'a> {
         if !self.aborted && !self.must_abort() {
             self.start_next(index, failed);
         }
-        Ok(())
     }
 
     /// Starts the script that waits for the one at `index`.
@@ -568,7 +544,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
     cwd: &[u8],
     path: &[u8],
     label_prefix: Option<&[u8]>,
-) -> Result<(), Error> {
+) {
     let group = configs.last().map_or(0, |last| last.group + 1);
 
     let label: Box<[u8]> = if let Some(prefix) = label_prefix {
@@ -608,7 +584,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
 
         if let Some(pc) = pre_content {
             let mut cmd_buf: Vec<u8> = Vec::with_capacity(pc.len() + 1);
-            RunCommand::replace_package_manager_run(&mut cmd_buf, pc)?;
+            RunCommand::replace_package_manager_run(&mut cmd_buf, pc);
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label: label.clone(),
@@ -623,7 +599,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
         // Main script
         {
             let mut cmd_buf: Vec<u8> = Vec::with_capacity(content.len() + 1);
-            RunCommand::replace_package_manager_run(&mut cmd_buf, content)?;
+            RunCommand::replace_package_manager_run(&mut cmd_buf, content);
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label: label.clone(),
@@ -637,7 +613,7 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
 
         if let Some(pc) = post_content {
             let mut cmd_buf: Vec<u8> = Vec::with_capacity(pc.len() + 1);
-            RunCommand::replace_package_manager_run(&mut cmd_buf, pc)?;
+            RunCommand::replace_package_manager_run(&mut cmd_buf, pc);
             cmd_buf.push(0);
             configs.push(ScriptConfig {
                 label,
@@ -651,10 +627,9 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
     } else {
         // Not a package.json script - run as a raw command
         // If it looks like a file path, prefix with bun executable
-        let is_file = !raw_name.is_empty()
-            && (raw_name[0] == b'.'
-                || bun_paths::is_sep(raw_name[0])
-                || has_runnable_extension(raw_name));
+        let is_file = raw_name.first().is_some_and(|&first| {
+            first == b'.' || bun_paths::is_sep(first) || has_runnable_extension(raw_name)
+        });
         let command_z: Box<[u8]> = if is_file {
             let bun_path: &[u8] = bun::self_exe_path().map(|z| z.as_bytes()).unwrap_or(b"bun");
             // Quote the bun path so that backslashes on Windows are not
@@ -682,8 +657,6 @@ fn add_script_configs<V: core::ops::Deref<Target = [u8]>>(
             group,
         });
     }
-
-    Ok(())
 }
 
 // Returns either an error or diverges:
@@ -703,8 +676,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     let mut script_names: Vec<Box<[u8]>> = Vec::new();
 
     let mut positionals: &[Box<[u8]>] = &ctx.positionals;
-    if !positionals.is_empty() && (&*positionals[0] == b"run" || &*positionals[0] == b"r") {
-        positionals = &positionals[1..];
+    if let [first, rest @ ..] = positionals
+        && matches!(&**first, b"run" | b"r")
+    {
+        positionals = rest;
     }
     for pos in positionals {
         if !pos.is_empty() {
@@ -725,7 +700,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     }
 
     // Set up the transpiler/environment
-    let _ = bun_resolver::fs::FileSystem::init(None)?;
+    bun_resolver::fs::FileSystem::init(None)?;
     let mut this_transpiler_slot = None;
     let (this_transpiler, _) = RunCommand::configure_env_for_run(
         ctx,
@@ -738,14 +713,9 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     )?;
     let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-    // SAFETY: transpiler.env is a process-lifetime *mut Loader set in init.
-    let env_ptr: *mut DotEnvLoader = this_transpiler.env;
-    let event_loop = bun_event_loop::MiniEventLoop::init_global(
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; no other borrow of it is live yet.
-        Some(unsafe { &mut *env_ptr }),
-    );
+    let event_loop = bun_event_loop::MiniEventLoop::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
-    // (which escape libuv's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
+    // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
     bun_io::ParentDeathWatchdog::ensure_kill_on_close_job();
     // --no-orphans: register the macOS kqueue parent watch on this MiniEventLoop
     // (the VirtualMachine.init path is never reached for --parallel). Linux is
@@ -754,9 +724,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         EventLoopHandle::init_mini(event_loop),
     ));
     let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
-        // SAFETY: env_ptr is the process-lifetime DotEnv loader; the &mut borrow passed to
-        // init_global above has been released, so this read does not alias a live &mut.
-        let path_env = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
+        let path_env = this_transpiler.env().get(b"PATH").unwrap_or(b"");
         Some(RunCommand::find_shell(path_env, cwd).ok_or(crate::Error::MissingShell)?)
     } else {
         None
@@ -786,9 +754,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
             };
             let mut owned_scripts = OwnedScriptsMap::with_capacity(pkg_scripts.count());
             for (key, value) in pkg_scripts.iter() {
-                owned_scripts
-                    .put(&key[..], Box::<[u8]>::from(&value[..]))
-                    .unwrap_or_oom();
+                owned_scripts.put(&key[..], Box::<[u8]>::from(&value[..]));
             }
 
             let run_in_bun = ctx.debug.run_in_bun;
@@ -838,7 +804,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                             &pkg.dirpath,
                             &pkg.path,
                             Some(&pkg.name),
-                        )?;
+                        );
                     }
                 } else {
                     if pkg.scripts.get(raw_name).is_some() {
@@ -849,7 +815,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                             &pkg.dirpath,
                             &pkg.path,
                             Some(&pkg.name),
-                        )?;
+                        );
                     } else if ctx.workspaces && !ctx.if_present {
                         bun_core::pretty_errorln!(
                             "<r><red>error<r>: Missing \"{}\" script in package \"{}\"",
@@ -879,7 +845,10 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         let root_dir_info = match this_transpiler.resolver.read_dir_info(cwd) {
             Ok(Some(info)) => info,
             Ok(None) | Err(_) => {
-                bun_core::pretty_errorln!("<r><red>error<r>: Failed to read directory");
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: Failed to read the directory {}",
+                    bun_core::fmt::quote(cwd)
+                );
                 Global::exit(1);
             }
         };
@@ -918,7 +887,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                             cwd,
                             &path_env,
                             None,
-                        )?;
+                        );
                     }
                 } else {
                     bun_core::pretty_errorln!(
@@ -928,7 +897,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                     Global::exit(1);
                 }
             } else {
-                add_script_configs(&mut configs, raw_name, scripts_map, cwd, &path_env, None)?;
+                add_script_configs(&mut configs, raw_name, scripts_map, cwd, &path_env, None);
             }
         }
     }
@@ -960,21 +929,17 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         handles.push(ProcessHandle {
             shared: &shared,
             config,
-            stdout_reader: PipeReader::new(&shared, config, false),
-            stderr_reader: PipeReader::new(&shared, config, true),
+            stdout_reader: PipeReader::new(&shared, config, Destination::Stdout),
+            stderr_reader: PipeReader::new(&shared, config, Destination::Stderr),
             process: None,
-            finished: false,
             options: SpawnOptions {
                 stdin: spawn::Stdio::Ignore,
                 stdout: spawn::Stdio::Buffer,
                 stderr: spawn::Stdio::Buffer,
                 cwd: config.cwd.clone(),
-                #[cfg(windows)]
-                windows: spawn::WindowsOptions {
-                    loop_: EventLoopHandle::init_mini(event_loop),
-                    ..Default::default()
-                },
                 stream: true,
+                #[cfg(windows)]
+                inherited_handles: bun_sys::windows::process::InheritedHandles::All,
                 ..Default::default()
             },
         });
@@ -987,7 +952,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         aborted: false,
         no_exit_on_error: ctx.no_exit_on_error,
         sequential: ctx.sequential,
-        env: env_ptr,
+        env: this_transpiler.env,
     };
 
     state.start(0);

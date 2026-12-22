@@ -10,6 +10,7 @@ import {
   isMusl,
   isWindows,
   normalizeBunSnapshot,
+  reservePids,
   runCommandMaxRSS,
   tempDir,
   withoutAsanQuarantine,
@@ -38,7 +39,7 @@ import { basename, dirname, join, parse, posix, sep, win32 } from "node:path";
 import { endChildren, spawn } from "../children";
 import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
-import { directoryOf, filesOf, cases as fixCases, flagSets } from "./oracle/plugins/oxlint/fixes";
+import { directoryOf, filesOf, cases as fixCases, flagSets, withoutHeldBack } from "./oracle/plugins/oxlint/fixes";
 import whatOxlintFixes from "./oracle/plugins/oxlint/fixes.expected.json";
 import whatOxlintMarks from "./oracle/plugins/oxlint/labels.json";
 import { filesOf as filesOfMessages, helpsOf, entries as messages, messagesOf } from "./oracle/plugins/oxlint/messages";
@@ -109,6 +110,34 @@ async function lint(files: Record<string, string>, args: string[], options: Opti
     exitCode,
     files: Object.fromEntries((options.reads ?? []).map(name => [name, read(name)])),
   };
+}
+
+/**
+ * Like `lint`, for a run that prints megabytes: into a file. At a pipe it would wait, against its limit, for this
+ * process, which the other tests of the group keep busy.
+ */
+async function lintIntoFile(files: Record<string, string>, args: string[]) {
+  using dir = tempDir("bun-lint", files);
+  using reports = tempDir("bun-lint-report", {});
+  const report = Bun.file(join(String(reports), "report"));
+  await using proc = spawn({
+    cmd: [...command, ...args],
+    env,
+    cwd: String(dir),
+    stdin: "ignore",
+    stdout: report,
+    stderr: "pipe",
+  });
+  const started = performance.now();
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  if (exitCode !== 0 && exitCode !== 1) {
+    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    // Without a byte it was still linting, and with all of them it did not come to its end.
+    console.error(
+      `bun lint ${args.join(" ")}: exit code ${exitCode} after ${seconds} s, ${statSync(report.name!).size} bytes written\n${stderr}`,
+    );
+  }
+  return { raw: await report.text(), exitCode };
 }
 
 /** Like `lint`, but runs in an existing directory and doesn't normalize the output. */
@@ -254,6 +283,27 @@ describe.concurrent("bun lint", () => {
           "c/a.js:4:11 process no-redeclare",
         ].sort(),
       );
+    });
+
+    test("globals behind a `/// <reference`, with a tab or in capitals", async () => {
+      const { stdout } = await lint(
+        {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { lib: ["es2022"], types: [], checkJs: true, noEmit: true },
+            include: ["src"],
+          }),
+          "lib/space.d.ts": "declare var space: number;\n",
+          "lib/tab.d.ts": "declare var tab: number;\n",
+          "lib/capitals.d.ts": "declare var capitals: number;\n",
+          "src/declares.d.ts": "declare var declared: number;\n",
+          "src/space.ts": `/// <reference path="../lib/space.d.ts" />\nexport {};\n`,
+          "src/tab.ts": `/// <reference\tpath="../lib/tab.d.ts" />\nexport {};\n`,
+          "src/capitals.ts": `/// <Reference path="../lib/capitals.d.ts" />\nexport {};\n`,
+          "src/uses.js": "export const all = [declared, space, tab, capitals, nothing];\n",
+        },
+        ["-f", "unix", "--infer-globals", "src/uses.js"],
+      );
+      expect(reports(stdout)).toEqual(["src/uses.js:1:53 nothing no-undef"]);
     });
 
     // TypeScript defines these three in JavaScript files without a declaration.
@@ -424,6 +474,46 @@ describe.concurrent("bun lint", () => {
     ]);
     expect(lines(oxlint.stdout).map(line => /no-debugger/.test(line))).toEqual(names.map(() => true));
     expect(lines(eslint.stdout).map(line => /Parsing error: /.test(line))).toEqual(names.map(() => true));
+  });
+
+  test("the syntax that's new in TypeScript 7.1 is linted in a TypeScript file with every kind of config", async () => {
+    const code = [
+      'declare module "*.css" with { type: "css" } {}',
+      'declare module "*.txt" with { type: "text" };',
+      'declare module "*.bin" with {};',
+      'import source wasm from "./a.wasm";\nexport type Wasm = typeof wasm;',
+      'export const loading = import.source("./b.wasm");',
+      "export class Counter {\n  #count = 1;\n  pair(other: Counter): [typeof this.#count, typeof other.#count] {\n    return [this.#count, other.#count];\n  }\n}",
+    ];
+    // A declaration file has no statements.
+    const extensions = (text: string) => [
+      "ts",
+      "tsx",
+      "mts",
+      "cts",
+      ...(/^(declare|import) /.test(text) ? ["d.ts"] : []),
+    ];
+    const names = code.flatMap((text, index) => extensions(text).map(extension => `${index}.${extension}`)).sort();
+    // The last line is there to be reported, which shows that the file was parsed.
+    const files = Object.fromEntries(
+      names.map(name => [name, `${code[parseInt(name)]}\nexport declare const z: 1;\n`]),
+    );
+    const rules = { "id-length": "error" };
+    const parser = `{ meta: { name: "typescript-eslint/parser" } }`;
+    const configs: Record<string, string>[] = [
+      { "bunfig.toml": '[lint.rules]\n"id-length" = "error"\n' },
+      { ".oxlintrc.json": JSON.stringify({ rules }) },
+      {
+        "eslint.config.js": `export default [{ files: ["**/*.{ts,tsx,mts,cts}"], languageOptions: { parser: ${parser} }, rules: ${JSON.stringify(rules)} }];\n`,
+      },
+      { ".eslintrc.json": JSON.stringify({ root: true, parser: "@typescript-eslint/parser", rules }) },
+    ];
+    const results = await Promise.all(configs.map(config => lint({ ...config, ...files }, ["-f", "unix", ...names])));
+    for (const { stdout } of results) {
+      const lines = stdout.split("\n").filter(line => /^\S*\d\.[a-z.]+:\d/.test(line));
+      const found = lines.map(line => [basename(line.split(":")[0]), /id-length/.test(line)]);
+      expect(found.sort()).toEqual(names.map(name => [name, true]));
+    }
   });
 
   // Each row is what oxlint 1.87 prints, in the same order. tsc, typescript-estree, espree and Babel reject an escape
@@ -2529,7 +2619,7 @@ describe.concurrent("bun lint", () => {
          * other error.
          */
         const count = async (files: Record<string, string>) => {
-          const { raw } = await lint({ ".oxlintrc.json": config, ...files }, ["-f", "json"]);
+          const { raw } = await lintIntoFile({ ".oxlintrc.json": config, ...files }, ["-f", "json"]);
           const errors = (JSON.parse(raw).diagnostics as OxlintDiagnostic[]).filter(it => it.severity === "error");
           return (name: string) => {
             const fileErrors = errors.filter(it => it.filename === name);
@@ -3715,6 +3805,21 @@ describe.concurrent("bun lint", () => {
         isDebug || isASAN ? 120_000 : 30_000,
       );
 
+      // oxlint 1.87 sorts them with --fix, but `Object.keys()` has the order of the source.
+      test("only --fix-dangerously sorts the keys that sort-keys reports", async () => {
+        const rules = { "sort-keys": "error" };
+        const oxlintrc = JSON.stringify({ plugins: [], categories: { correctness: "off" }, rules });
+        const code = "console.log(Object.keys({ b: 1, a: 2 }));\n";
+        const files = { ".oxlintrc.json": oxlintrc, "a.js": code };
+        for (const flags of [["--fix"], ["--fix", "--fix-suggestions"]]) {
+          const result = await lint(files, [...flags, "a.js"], { reads: ["a.js"] });
+          expect(result.files["a.js"]).toBe(code);
+          expect(result.stdout).toContain("sort-keys");
+        }
+        const result = await lint(files, ["--fix-dangerously", "a.js"], { reads: ["a.js"] });
+        expect(result.files["a.js"]).toBe("console.log(Object.keys({ a: 2, b: 1 }));\n");
+      });
+
       // oxlint 1.87 removes it with --fix, but then the function no longer yields to its caller.
       test("only --fix-dangerously removes an await that unicorn/no-unnecessary-await reports", async () => {
         const code = "async function worker() {\n  await null;\n  const retries = await 3;\n  return retries;\n}\n";
@@ -4620,6 +4725,225 @@ maybe(() => { return f; });
         expect(lines).toEqual([4, 5, 6, 7]);
       });
 
+      // TypeScript 7.1 rejects it. typescript-eslint's parser and oxlint accept it.
+      test("`a ** b as T ** c` is linted the same with and without types", async () => {
+        const texts = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+          "bunfig.toml": `[lint.rules]\n"typescript/no-unnecessary-type-assertion" = "error"\n"no-var" = "error"\n`,
+          "a.ts": "declare let a: number, b: number;\nexport var x = a ** b as number ** 2;\n",
+        };
+        const rules = async (flags: string[]) => {
+          const { raw } = await lint(texts, [...flags, "-f", "json", "a.ts"]);
+          return (JSON.parse(raw)[0].messages as any[]).map(it => `${it.ruleId} ${it.line}:${it.column}`);
+        };
+        expect(await rules(["--no-type-aware"])).toEqual(["no-var 2:8"]);
+        expect(await rules(["--type-aware"])).toEqual([
+          "no-var 2:8",
+          "@typescript-eslint/no-unnecessary-type-assertion 2:16",
+        ]);
+      });
+
+      const assertionConfigs: [string, Record<string, string>][] = [
+        [
+          "a bunfig.toml",
+          { "bunfig.toml": `[lint.rules]\n"no-var" = "error"\n"typescript/no-unnecessary-type-assertion" = "error"\n` },
+        ],
+        [
+          "an .oxlintrc.json",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              categories: { correctness: "off" },
+              rules: { "no-var": "error", "typescript/no-unnecessary-type-assertion": "error" },
+            }),
+          },
+        ],
+      ];
+
+      // TypeScript 7 rejects it, as oxlint does. typescript-eslint's parser reads `(a + b as T) * c`.
+      test.each(assertionConfigs)("`a + b as T * c` is linted with %s", async (_, config) => {
+        const texts = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+          ...config,
+          "a.ts": "declare let a: number, b: number;\nexport var x = a + b as number * 2;\n",
+        };
+        for (const [flag, expected] of [
+          ["--no-type-aware", ["2:8 no-var"]],
+          ["--type-aware", ["2:8 no-var", "2:16 no-unnecessary-type-assertion"]],
+        ] as const) {
+          const { stdout, exitCode } = await lint(texts, [flag, "-f", "unix", "a.ts"]);
+          const reports = stdout.matchAll(/a\.ts:(\d+:\d+): .*\b(no-var|no-unnecessary-type-assertion)\b/g);
+          expect(Array.from(reports, it => `${it[1]} ${it[2]}`)).toEqual([...expected]);
+          expect(exitCode).toBe(1);
+        }
+      });
+
+      // typescript-eslint's fix leaves out the parentheses.
+      test.each(assertionConfigs)(
+        "a fix that removes an assertion keeps what it grouped, with %s",
+        async (_, config) => {
+          const rows = [
+            ["a + b as number * 2", "(a + b) * 2"],
+            ["c || a + b as number * 2", "c || (a + b) * 2"],
+            ["a ** b as number ** 2", "(a ** b) ** 2"],
+            ["-a as number ** 2", "(-a) ** 2"],
+            ["a++ as number ** 2", "a++ ** 2"],
+            ["a - b as number - c", "a - b - c"],
+            ["a * b as number + c", "a * b + c"],
+            ["c + (a as number) * b", "c + (a) * b"],
+            ["(a + b) as number * c", "(a + b) * c"],
+            ["(a + b as number) * c", "(a + b) * c"],
+            ["<number>any as number ** 2", "(<number>any) ** 2"],
+            // With an .oxlintrc.json, the fixes are applied once, and one of the two is left.
+            ["a + b as number as number * c", ".oxlintrc.json" in config ? "(a + b as number) * c" : "(a + b) * c"],
+            [
+              "a + b as number /* d */ as number * c",
+              `${".oxlintrc.json" in config ? "(a + b as number)" : "(a + b)"} /* d */ * c`,
+            ],
+            ["a + b as unknown as number * c", "(a + b) * c"],
+            ["(a + b) as unknown as number * c", "(a + b) * c"],
+            ["-a as unknown as number ** 2", "(-a) ** 2"],
+            ["(a) as unknown as number * c", "a * c"],
+            ["c * <number>(a + b as unknown)", "c * (a + b)"],
+            ["-<number>(a + b as unknown)", "-(a + b)"],
+            ["-<number>(-a as unknown)", "-(-a)"],
+            ["<number>(a + b as unknown) * c", "(a + b) * c"],
+            ["(a + b) as unknown as number", "a + b"],
+            ["f((a + b) as unknown as number)", "f(a + b)"],
+            ["f((a, b) as unknown as number)", "f((a, b))"],
+            ["-<number>-a", "-(-a)"],
+            ["+<number>++o.p", "+(++o.p)"],
+            ["+<number>(++o.p as unknown)", "+(++o.p)"],
+            ["a+<number>(++o.p as unknown)", "a+(++o.p)"],
+            ["-<number>+a", "-+a"],
+            ["typeof<number>a", "typeof(a)"],
+            ["c % <number>(any as number ** b as unknown)", "c % (any as number ** b)"],
+            ["c + <number>(any as number ** b as unknown) * a", "c + (any as number ** b) * a"],
+            ["c || <number>(any as number ** b as unknown)", "c || any as number ** b"],
+            ["(a + b as number) as unknown as number /* d */ as number * c", "(a + b) /* d */ * c"],
+            ["<number><unknown>(a ^ any as number) | c", "(a ^ any as number) | c"],
+            ["n! as number * c", "n! * c"],
+          ];
+          const file = (expressions: string[]) =>
+            [
+              "let a = 1, b = 2, c = 3, any: any = 4;",
+              "declare const n: number | undefined;",
+              "const f = (x: number) => x, o = { p: 1 };",
+              ...expressions.map((it, at) => `export const x${at} = ${it};`),
+              "",
+            ].join("\n");
+          const statements = (first: string, second: string) =>
+            `const a = 1, b = 2, c = 3\nconst d = c\n${first}\n${second}\n`;
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            ...config,
+            "a.ts": file(rows.map(it => it[0])),
+            // Without a `;`, the new parentheses would call `c`.
+            "b.ts": statements("a + b as number * d", "a + b as unknown as number * d"),
+          };
+          const names = ["a.ts", "b.ts"];
+          const result = await lint(texts, ["--type-aware", "--fix", ...names], { reads: names });
+          expect(result.files["a.ts"]).toBe(file(rows.map(it => it[1])));
+          expect(result.files["b.ts"]).toBe(statements(";(a + b) * d", ";(a + b) * d"));
+          expect(result.exitCode).toBe(".oxlintrc.json" in config ? 1 : 0);
+        },
+      );
+
+      // typescript-eslint's and oxlint's fixes don't.
+      test.each(assertionConfigs)(
+        "a fix that removes a type keeps what follows it apart, with %s",
+        async (_, config) => {
+          const rows = [
+            ["const x1 = a as string\n(o).p = 2", "const x1 = a;\n(o).p = 2"],
+            ["const x2 = l as number[] // d\n[0].toFixed()", "const x2 = l; // d\n[0].toFixed()"],
+            ["const x3 = a as string /* d */\n`${b}`.trim()", "const x3 = a; /* d */\n`${b}`.trim()"],
+            ["const x4 = a as unknown as string\n(o).p = 2", "const x4 = a;\n(o).p = 2"],
+            ["const x5 = () => a as string\n(o).p = 2", "const x5 = () => a;\n(o).p = 2"],
+            ["if (b) a as string\n(o).p = 2", "if (b) a;\n(o).p = 2"],
+            ["class A {\n  p = a as string\n  [a] = 1\n}", "class A {\n  p = a;\n  [a] = 1\n}"],
+            ["const x6 = a as string\n;(o).p = 2", "const x6 = a\n;(o).p = 2"],
+            ["const x7 = `${a as string}`", "const x7 = `${a}`"],
+            // Both fixes are applied at once.
+            ["const x8 = a as string\nb + c as number * 2", "const x8 = a\n;(b + c) * 2"],
+            // `g<string> + a` is `(g < string) > +a`.
+            ["const x9 = g<string> as G + a", "const x9 = (g<string>) + a"],
+            ["const y1 = (g<string>) as unknown as G + a", "const y1 = (g<string>) + a"],
+            ["const y2 = a + g<string> as string - c", "const y2 = (a + g<string>) - c"],
+            ["const y3 = g<string> as G * c", "const y3 = g<string> * c"],
+            ["const y4 = g<string> as G==g", "const y4 = (g<string>)==g"],
+            ["const y5 = a as (string)\nb + c as number * 2", "const y5 = a\n;(b + c) * 2"],
+            // One of the two fixes adds the `;`.
+            ["const y6 = a as string\n[a].length + c as number * 2", "const y6 = a;\n([a].length + c) * 2"],
+          ];
+          const file = (at: 0 | 1) =>
+            [
+              "declare const a: string, g: <T>(x: T) => T",
+              "type G = (x: string) => string",
+              "const b = 1, c = 2, o = { p: 1 }, l = [0]",
+              ...rows.map(it => it[at]),
+              "export {}\n",
+            ].join("\n");
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            ...config,
+            "a.ts": file(0),
+          };
+          // `--fix` doesn't remove `as G`, because `g<string>` has another type.
+          const result = await lint(texts, ["--type-aware", "--fix-dangerously", "a.ts"], { reads: ["a.ts"] });
+          expect(result.files["a.ts"]).toBe(file(1));
+        },
+      );
+
+      test.each([
+        {
+          rule: "typescript/non-nullable-type-assertion-style",
+          flag: "--fix-suggestions",
+          before: "const x = n as string",
+          after: "const x = n!;",
+        },
+        {
+          rule: "typescript/non-nullable-type-assertion-style",
+          flag: "--fix-suggestions",
+          before: 'const x = n as string==="";',
+          after: 'const x = n! ==="";',
+        },
+        {
+          rule: "jest/prefer-jest-mocked",
+          flag: "--fix",
+          before: "const x = f as jest.Mock",
+          after: "const x = jest.mocked(f);",
+        },
+        {
+          rule: "typescript/consistent-type-assertions",
+          options: { assertionStyle: "as", objectLiteralTypeAssertions: "never" },
+          flag: "--fix-suggestions",
+          before: "const x = { p: 1 } as { p: number }",
+          after: "const x: { p: number } = { p: 1 };",
+        },
+      ])("`$after` in place of `$before` keeps the next line apart", async ({ rule, options, flag, before, after }) => {
+        const file = (line: string) =>
+          `declare const n: string | undefined, f: () => void\n${line}\n[0].toString()\nexport {}\n`;
+        const severity = options ? ["error", options] : "error";
+        const configs = {
+          "bunfig.toml": `[lint.rules]\n"${rule}" = ${options ? `["error", { assertionStyle = "as", objectLiteralTypeAssertions = "never" }]` : '"error"'}\n`,
+          ".oxlintrc.json": JSON.stringify({
+            plugins: ["typescript", "jest"],
+            categories: { correctness: "off" },
+            rules: { [rule]: severity },
+          }),
+        };
+        for (const [name, config] of Object.entries(configs)) {
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            [name]: config,
+            "a.ts": file(before),
+          };
+          const flags = name === "bunfig.toml" ? ["--fix", flag] : [flag];
+          const result = await lint(texts, ["--type-aware", ...flags, "a.ts"], { reads: ["a.ts"] });
+          expect({ name, text: result.files["a.ts"] }).toEqual({ name, text: file(after) });
+        }
+      });
+
       // Recorded from oxlint 1.87.0 with tsgolint.
       test("a type-aware rule reports with the severity of the ESLint rule of the same name, if that one is on", async () => {
         const texts = {
@@ -5354,6 +5678,114 @@ maybe(() => { return f; });
         isDebug || isASAN ? 120_000 : 30_000,
       );
 
+      // From tsgolint 7.0.2003. It walks the comments too, where TypeScript parses the type of some tags.
+      test("no-unnecessary-type-parameters counts a type parameter in the type of a JSDoc tag", async () => {
+        const counted = [
+          "@returns {T}",
+          "@return {T}",
+          "@param {T} a",
+          "@arg {T} a",
+          "@argument {T} a",
+          "@type {T}",
+          "@this {T}",
+          "@throws {T}",
+          "@exception {T}",
+          "@satisfies {T}",
+          "@typedef {T} X",
+          "@template {T} U",
+          "@implements {T}",
+          "@augments {T}",
+          "@extends {T}",
+          "@returns {T[]}",
+          "@returns {Array<T>}",
+          "@returns {Map<string, T>}",
+          "@returns {{ a: T }}",
+          "@returns {(x: T) => void}",
+          "@returns {?T}",
+          "@returns {T=}",
+          "@param {...T} a",
+          "@returns {T | string}",
+          "@returns {keyof T}",
+          "@returns { T }",
+          "@returns {A extends B ? T : never}",
+          "@returns {A extends B ? never : T}",
+          "@returns {{ a?: T }}",
+          "@returns {T?}",
+        ];
+        const ignored = [
+          "@enum {T}",
+          "@property {T} a",
+          "@template T",
+          "@see {T}",
+          "{@link T}",
+          "@unknown {T}",
+          "@yields {T}",
+          "@deprecated {T}",
+          "@returns {T.x}",
+          "@returns {x.T}",
+          "@returns {typeof T}",
+          "@returns {{ T: string }}",
+          "@returns {{ T?: string }}",
+          "@returns {{ T(): void }}",
+          "@returns {(T: string) => void}",
+          "@returns {'T'}",
+          "@returns {TT}",
+          "@returns {string} T",
+          "@returns T",
+          "text {T}",
+        ];
+        const members = (tags: string[]) => tags.map(tag => `  /** ${tag} */ m<T = string>(a?: string): T;`);
+        const places = [
+          `export interface A {`,
+          `  /** @returns {T} */ /** second */ a<T = string>(): T;`,
+          `  /** first */ /** @returns {T} */ b<T = string>(): T;`,
+          `  /** @returns {T} */ <T = string>(): T;`,
+          `}`,
+          `/** @returns {T} */ export function c<T = string>(): T { return undefined as T; }`,
+          `/** @returns {T} */ export default function <T = string>(): T { return undefined as T; }`,
+          `export const d = /** @returns {T} */ function <T = string>(): T { return undefined as T; };`,
+          `export const e = /** @returns {T} */ <T = string>(): T => undefined as T;`,
+          `export const f = {\n/** @returns {T} */ m<T = string>(): T { return undefined as T; } };`,
+          `export class G {\n/** @returns {T} */ static m<T = string>(): T { return undefined as T; } }`,
+          // These comments belong to something else.
+          `export const f2 = { /** @returns {T} */ m<T = string>(): T { return undefined as T; } };`,
+          `export class G2 { /** @returns {T} */ static m<T = string>(): T { return undefined as T; } }`,
+          `/* @returns {T} */ export function h<T = string>(): T { return undefined as T; }`,
+          `/** @returns {T} */ export const i = function <T = string>(): T { return undefined as T; };`,
+          `/** @returns {T} */ export type J = <T = string>() => T;`,
+          `export type K = /** @returns {T} */ <T = string>() => T;`,
+          `export const l = { /** @returns {T} */ p: <T = string>(): T => undefined as T };`,
+          `export class M { /** @returns {T} */ p = <T = string>(): T => undefined as T; }`,
+          // The only use that's not in the body, so that's where the report is.
+          `/** @type {T} */ export class N<T = string> { a?: T; }`,
+        ];
+        const { raw } = await lint(
+          {
+            ".oxlintrc.json": rc({ rules: { "typescript/no-unnecessary-type-parameters": "error" } }),
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, target: "esnext", module: "esnext" } }),
+            "counted.ts": `export interface A {\n${members(counted).join("\n")}\n}\n`,
+            "ignored.ts": `export interface A {\n${members(ignored).join("\n")}\n}\n`,
+            "places.ts": places.join("\n") + "\n",
+          },
+          ["-f", "unix", "--type-aware"],
+        );
+        const at = (file: string) =>
+          [...raw.matchAll(/^(\w+\.ts):(\d+):(\d+): /gm)].filter(it => it[1] === file).map(it => `${it[2]}:${it[3]}`);
+        expect(at("counted.ts")).toEqual([]);
+        expect(at("ignored.ts").map(it => Number(it.split(":")[0]))).toEqual(ignored.map((_, index) => index + 2));
+        expect(at("places.ts")).toEqual([
+          "14:58",
+          "15:63",
+          "16:53",
+          "17:63",
+          "18:55",
+          "19:55",
+          "20:59",
+          "21:58",
+          "22:12",
+        ]);
+      });
+
       // parentheses.json has code in parentheses that aren't needed, for the type-aware rules that used to treat it
       // differently from the same code without them. parentheses.expected.json is what `bun lint` reports for it.
       test("type-aware rules see through redundant parentheses", async () => {
@@ -5398,6 +5830,12 @@ maybe(() => { return f; });
             if (!byId.has(id)) byId.set(id, new Set());
             byId.get(id)!.add(raw ?? unescaped(plain));
           }
+        }
+        // An empty line after a message means that its text ends in a line break.
+        const ofOxlint = readFileSync(join(root, "oxlint_messages.txt"), "utf8");
+        for (const [, id, text, empty] of ofOxlint.matchAll(/^([\w-]+) (.*)\n(\n?)/gm)) {
+          if (!byId.has(id)) byId.set(id, new Set());
+          byId.get(id)!.add(text + empty);
         }
         const key = (rule: string, id: string, text: string) => {
           const low = (hash: number | bigint) => Number(BigInt.asUintN(32, BigInt(hash)));
@@ -6187,7 +6625,9 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
+                flags === "fix"
+                  ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
+                  : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
               ]),
             ),
           );
@@ -6478,7 +6918,7 @@ maybe(() => { return f; });
         files[`arrays-${depth}.js`] = `/* eslint no-restricted-syntax: [error, ${arrays}] */\n`;
         files[`objects-${depth}.js`] = `/* eslint "no-restricted-syntax": ["error", ${objects}] */\n`;
       }
-      const { raw, exitCode } = await lint(files, ["-f", "json"]);
+      const { raw, exitCode } = await lintIntoFile(files, ["-f", "json"]);
       expect(exitCode).toBe(1);
       const results: { errorCount: number }[] = JSON.parse(raw);
       expect(results.map(it => it.errorCount)).toEqual(Array(Object.keys(files).length - 1).fill(1));
@@ -6495,7 +6935,7 @@ maybe(() => { return f; });
       files[`objects-${depth}.js`] = `let ${"{a:".repeat(depth)}b${"}".repeat(depth)} = x;\n`;
       files[`rest-${depth}.js`] = `let ${"[...".repeat(depth)}a${"]".repeat(depth)} = x;\n`;
     }
-    const { raw, exitCode } = await lint(files, ["-f", "json"]);
+    const { raw, exitCode } = await lintIntoFile(files, ["-f", "json"]);
     expect(exitCode).toBe(1);
     const results: { messages: { ruleId: string | null }[] }[] = JSON.parse(raw);
     const rules = results.map(it => it.messages.map(it => it.ruleId ?? "refused").join());
@@ -6687,7 +7127,7 @@ maybe(() => { return f; });
     ];
     test.each([
       ["9.39.5", nine],
-      // With an eslint.config.mjs, ESLint 8 is closer to 9 than to 10.
+      // ESLint 8.57.1 reports the same.
       ["8.57.1", nine],
       ["10.12.0", ten],
       [undefined, ten],
@@ -6698,6 +7138,484 @@ maybe(() => { return f; });
         it => `${it.ruleId} ${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message}`,
       );
       expect(reports).toEqual(expected);
+    });
+
+    // From ESLint 8.57.1, 9.39.5 and 10.12.0. ESLint 8 doesn't have no-useless-assignment.
+    test.each([
+      [
+        "8.57.1",
+        [
+          "no-eval 1:1-1:5 eval can be harmful.",
+          "id-length 2:11-2:18 Identifier name #'abcdef' is too long (> 3).",
+          "no-magic-numbers 2:21-2:22 No magic number: 1.",
+          "no-magic-numbers 3:31-3:32 No magic number: 2.",
+          "no-magic-numbers 4:13-4:14 No magic number: 1.",
+          "no-magic-numbers 4:16-4:18 No magic number: -1.",
+          "no-implicit-coercion 4:20-4:23 use `Number(1n)` instead.",
+          "no-magic-numbers 4:21-4:23 No magic number: 1n.",
+          "no-magic-numbers 5:21-5:22 No magic number: 3.",
+          "no-loop-func 5:33-5:44 Function declared in a loop contains unsafe references to variable(s) 'i', 'i'.",
+          "object-shorthand 6:13-6:41 Expected property shorthand.",
+          "object-shorthand 6:43-6:73 Expected property shorthand.",
+          "object-shorthand 6:75-6:87 Expected property shorthand.",
+          "no-misleading-character-class 7:12-7:18 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:20-7:32 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:34-7:52 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-implicit-coercion 8:11-8:14 use `Boolean(x)` instead.",
+          "no-implicit-coercion 8:17-8:19 use `Number(y)` instead.",
+        ],
+      ],
+      [
+        "9.39.5",
+        [
+          "no-eval 1:1-1:5 eval can be harmful.",
+          "id-length 2:11-2:18 Identifier name #'abcdef' is too long (> 3).",
+          "no-magic-numbers 2:21-2:22 No magic number: 1.",
+          "no-useless-assignment 3:20-3:21 This assigned value is not used in subsequent statements.",
+          "no-magic-numbers 3:31-3:32 No magic number: 2.",
+          "no-magic-numbers 4:12-4:14 No magic number: +1.",
+          "no-magic-numbers 4:16-4:18 No magic number: -1.",
+          "no-implicit-coercion 4:20-4:23 Unexpected implicit coercion encountered. Use `Number(1n)` instead.",
+          "no-magic-numbers 4:20-4:23 No magic number: +1n.",
+          "no-magic-numbers 5:21-5:22 No magic number: 3.",
+          "no-loop-func 5:33-5:44 Function declared in a loop contains unsafe references to variable(s) 'i'.",
+          "object-shorthand 6:75-6:87 Expected property shorthand.",
+          "no-misleading-character-class 7:14-7:16 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:23-7:25 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:28-7:30 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:47-7:49 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-implicit-coercion 8:11-8:14 Unexpected implicit coercion encountered. Use `Boolean(x)` instead.",
+          "no-implicit-coercion 8:17-8:19 Unexpected implicit coercion encountered. Use `Number(y)` instead.",
+        ],
+      ],
+      [
+        "10.12.0",
+        [
+          "no-eval 1:1-1:5 `eval` can be harmful.",
+          "id-length 2:11-2:18 Identifier name '#abcdef' is too long (> 3).",
+          "no-magic-numbers 2:21-2:22 No magic number: 1.",
+          "no-useless-assignment 3:20-3:21 The value assigned to 'v' is not used in subsequent statements.",
+          "no-magic-numbers 3:31-3:32 No magic number: 2.",
+          "no-magic-numbers 4:12-4:14 No magic number: +1.",
+          "no-magic-numbers 4:16-4:18 No magic number: -1.",
+          "no-implicit-coercion 4:20-4:23 Unexpected implicit coercion encountered. Use `Number(1n)` instead.",
+          "no-magic-numbers 4:20-4:23 No magic number: +1n.",
+          "no-magic-numbers 5:21-5:22 No magic number: 3.",
+          "no-loop-func 5:33-5:44 Function declared in a loop contains unsafe references to variable(s) 'i'.",
+          "object-shorthand 6:75-6:87 Expected property shorthand.",
+          "no-misleading-character-class 7:14-7:16 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:23-7:25 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:28-7:30 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-misleading-character-class 7:47-7:49 Unexpected surrogate pair in character class. Use 'u' flag.",
+          "no-implicit-coercion 8:11-8:14 Unexpected implicit coercion encountered. Use `Boolean(x)` instead.",
+          "no-implicit-coercion 8:17-8:19 Unexpected implicit coercion encountered. Use `Number(y)` instead.",
+        ],
+      ],
+    ])("messages and locations that have changed, with eslint %s", async (version, expected) => {
+      const later = version === "8.57.1" ? "" : `"no-useless-assignment": "error", `;
+      const { raw } = await lint(
+        {
+          "eslint.config.mjs": `export default [{ rules: { ${later}"no-eval": "error", "id-length": ["error", { min: 0, max: 3 }], "no-magic-numbers": "error", "no-loop-func": "error", "object-shorthand": "error", "no-misleading-character-class": "error", "no-implicit-coercion": "error" } }];`,
+          "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+          "a.js": `eval("1");
+class A { #abcdef = 1; m() { return this.#abcdef; } }
+function f() { let v = 1; v = 2; return v; }
+const n = [+1, -1, +1n];
+for (var i = 0; i < 3; i++) { g(() => i + i); }
+const o = { x: /** @type {number} */ (x), "y": /** @type {number} */ (y), z: /* c */ z };
+const r = [/[\u{1F44D}]/, /a[\u{1F44D}]b[\u{1F44D}]/, new RegExp("[\u{1F44D}]")];
+const c = !!x + +y;
+console.log(A, f, n, o, r, c);
+`,
+        },
+        ["-f", "json", "a.js"],
+      );
+      const reports = (JSON.parse(raw)[0].messages as any[]).map(
+        it => `${it.ruleId} ${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message}`,
+      );
+      // Two rules report \`+1n\`, at the same place.
+      expect(reports.sort()).toEqual(expected.sort());
+    });
+
+    // From ESLint 8.57.1 and 9.39.5.
+    test.each([
+      [
+        "8.57.1",
+        [
+          "a.js 3:10 no-inner-declarations, 5:8 no-constant-condition, 6:25 no-implicit-coercion, 6:29 no-implicit-coercion",
+          "b.js 3:10 no-inner-declarations, 5:8 no-constant-condition, 6:25 no-implicit-coercion, 8:12 no-unused-vars",
+          "c.js 1:21 no-unused-vars, 2:11 no-useless-computed-key, 3:10 no-inner-declarations, 6:25 no-implicit-coercion, 6:29 no-implicit-coercion, 7:22 no-unused-vars",
+        ],
+      ],
+      [
+        "9.39.5",
+        [
+          "a.js 1:21 no-unused-vars, 2:11 no-useless-computed-key, 6:12 no-implicit-coercion, 6:18 no-implicit-coercion, 6:25 no-implicit-coercion, 6:29 no-implicit-coercion, 7:22 no-unused-vars",
+          "b.js 1:21 no-unused-vars, 2:11 no-useless-computed-key, 6:12 no-implicit-coercion, 6:18 no-implicit-coercion, 6:25 no-implicit-coercion, 7:22 no-unused-vars, 8:12 no-unused-vars",
+          "c.js 1:21 no-unused-vars, 2:11 no-useless-computed-key, 6:12 no-implicit-coercion, 6:18 no-implicit-coercion, 6:25 no-implicit-coercion, 6:29 no-implicit-coercion, 7:22 no-unused-vars",
+        ],
+      ],
+    ])("the default options with an eslint.config.mjs and eslint %s", async (version, expected) => {
+      const source = `try { f(); } catch (e) {}
+class A { ["x"]() {} }
+if (a) { function g() {} g(); }
+function f(globalThis) { return [globalThis, A]; }
+while (true) { f(); }
+const n = [- -a, a - 0, +a, !!a];
+try { f(n); } catch (unused) {}
+function h(x, y) { return y; }
+h();
+`;
+      const { raw } = await lint(
+        {
+          "eslint.config.mjs": `export default [
+  { languageOptions: { globals: { a: "readonly" } }, rules: { "no-unused-vars": "error", "no-useless-computed-key": "error", "no-inner-declarations": "error", "no-shadow-restricted-names": "error", "no-constant-condition": "error", "no-implicit-coercion": "error" } },
+  { files: ["b.js"], rules: { "no-unused-vars": ["error", { args: "all" }], "no-implicit-coercion": ["error", { boolean: false }], "no-inner-declarations": ["error", "both"] } },
+  { files: ["c.js"], rules: { "no-unused-vars": ["error", { caughtErrors: "all" }], "no-useless-computed-key": ["error", { enforceForClassMembers: true }], "no-constant-condition": ["error", { checkLoops: false }] } },
+];`,
+          "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+          "a.js": source,
+          "b.js": source,
+          "c.js": source,
+        },
+        ["-f", "json", "a.js", "b.js", "c.js"],
+      );
+      const found = (JSON.parse(raw) as any[]).map(
+        it =>
+          `${basename(it.filePath)} ${it.messages.map((it: any) => `${it.line}:${it.column} ${it.ruleId}`).join(", ")}`,
+      );
+      expect(found).toEqual(expected);
+    });
+
+    // ESLint 8.57.1 reports nothing in any of these, and 9.39.5 the `e`.
+    describe("ESLint 8's default options apply however a rule is turned on", () => {
+      const project = (version: string, rules: string) => ({
+        "eslint.config.mjs": `export default [{ rules: ${rules} }];`,
+        "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+        "a.js": "try { f(); } catch (e) {}\nfunction f() {}\n",
+      });
+      const on = `{ "no-unused-vars": "error" }`;
+      const routes: [string, (version: string) => Record<string, string>, string[]][] = [
+        ["the config file", version => project(version, on), []],
+        ["--rule", version => project(version, "{}"), ["--rule", "no-unused-vars: error"]],
+        [
+          "--rule with options",
+          version => project(version, "{}"),
+          ["--rule", `no-unused-vars: [error, { args: all }]`],
+        ],
+        [
+          "a comment",
+          version => ({
+            ...project(version, "{}"),
+            "a.js": `/* eslint no-unused-vars: "error" */ ${project(version, "{}")["a.js"]}`,
+          }),
+          [],
+        ],
+        [
+          "a comment with options",
+          version => ({
+            ...project(version, "{}"),
+            "a.js": `/* eslint no-unused-vars: ["error", { "args": "all" }] */ ${project(version, "{}")["a.js"]}`,
+          }),
+          [],
+        ],
+        [
+          "bunfig.toml",
+          version => ({ ...project(version, "{}"), "bunfig.toml": `[lint.rules]\n"no-unused-vars" = "error"\n` }),
+          [],
+        ],
+      ];
+      test("--print-config shows what the config says, and nothing else", async () => {
+        const printed = async (rules: object) =>
+          JSON.parse((await lint(project("8.57.1", JSON.stringify(rules)), ["--print-config", "a.js"])).raw).rules;
+        expect(await printed({ "no-var": "error" })).toEqual({ "no-var": [2] });
+        expect(await printed({ "no-unused-vars": "off" })).toEqual({ "no-unused-vars": [0] });
+        expect(await printed({ "no-implicit-coercion": ["error", { boolean: false }] })).toEqual({
+          "no-implicit-coercion": [2, { boolean: false }],
+        });
+      });
+
+      test.each(routes)("%s", async (_, files, flags) => {
+        const reports = async (version: string) =>
+          (JSON.parse((await lint(files(version), ["-f", "json", ...flags, "a.js"])).raw)[0].messages as any[]).map(
+            it => it.message,
+          );
+        expect(await reports("8.57.1")).toEqual([]);
+        expect(await reports("9.39.5")).toEqual(["'e' is defined but never used."]);
+      });
+    });
+
+    // From ESLint 8.57.1 with @typescript-eslint/parser 7.18.0, and 9.39.5 and 10.12.0 with 8.71.1. `Promise` and `Symbol`
+    // are only types in the parser's libraries.
+    test.each([
+      ["8.57.1", ".eslintrc.json", ["globalThis", "document", "Foo"]],
+      ["8.57.1", "eslint.config.mjs", ["globalThis", "document", "Foo"]],
+      ["9.39.5", "eslint.config.mjs", ["globalThis", "document", "Foo"]],
+      ["10.12.0", "eslint.config.mjs", ["Promise", "Symbol", "globalThis", "document", "Foo"]],
+    ])(
+      "before ESLint 10, a value resolves to a type of TypeScript's libraries: eslint %s, %s",
+      async (version, config, names) => {
+        const configs: Record<string, string> = {
+          ".eslintrc.json": JSON.stringify({
+            root: true,
+            parser: "@typescript-eslint/parser",
+            rules: { "no-undef": "error" },
+          }),
+          "eslint.config.mjs": `export default [{
+            files: ["**/*.ts"],
+            languageOptions: { ecmaVersion: 5, sourceType: "script" },
+            rules: { "no-undef": "error" },
+          }];`,
+        };
+        const { raw } = await lint(
+          {
+            [config]: configs[config],
+            "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+            "a.ts":
+              "var a = [Promise.resolve(1), Symbol(), new Map(), globalThis, document];\ntype B = Promise<Foo>;\n",
+          },
+          ["-f", "json", "a.ts"],
+        );
+        const messages = JSON.parse(raw)[0].messages as { message: string }[];
+        expect(messages.map(it => it.message)).toEqual(names.map(name => `'${name}' is not defined.`));
+      },
+    );
+
+    // From ESLint 8.57.1 and 9.39.5.
+    test.each([
+      ["8.57.1", ["String(x)", "Number(x)", "Number(x)", "Boolean(x)", "String(x)", "s = String(s)"], []],
+      ["9.39.5", ["Boolean(x)"], ["String(x)", "Number(x)", "Number(x)", "String(x)", "s = String(s)"]],
+    ])("what no-implicit-coercion suggests was a fix in ESLint 8: eslint %s", async (version, fixes, suggestions) => {
+      const { raw } = await lint(
+        {
+          "eslint.config.mjs": `export default [{
+            rules: { "no-implicit-coercion": ["error", { disallowTemplateShorthand: true }] },
+          }];`,
+          "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+          "a.js": 'export const f = x => ["" + x, +x, x * 1, !!x, `${x}`];\nlet s = "a";\ns += "";\nexport { s };\n',
+        },
+        ["-f", "json", "a.js"],
+      );
+      const messages = JSON.parse(raw)[0].messages as any[];
+      expect(messages.flatMap(it => (it.fix ? [it.fix.text] : []))).toEqual(fixes);
+      expect(messages.flatMap(it => (it.suggestions ?? []).map((it: any) => it.fix.text))).toEqual(suggestions);
+    });
+
+    // From typescript-eslint 8.71.1 under ESLint 9.39.5 and 10.12.0, and 7.18.0 under ESLint 8.57.1.
+    test.each([
+      ["8.57.1", ["1:5 Variable 'a' should be initialized on declaration."]],
+      ["9.39.5", ["1:5 Variable 'a' should be initialized on declaration."]],
+      ["10.12.0", []],
+    ])("@typescript-eslint/init-declarations without options, with eslint %s", async (version, expected) => {
+      const { raw } = await lint(
+        {
+          "eslint.config.mjs": `export default [{
+            files: ["**/*.ts"],
+            plugins: { "@typescript-eslint": { meta: { name: "@typescript-eslint/eslint-plugin" } } },
+            languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } } },
+            rules: { "@typescript-eslint/init-declarations": "error" },
+          }];`,
+          "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+          "a.ts": "let a: number;\nlet b = 1;\nexport { a, b };\n",
+        },
+        ["-f", "json", "a.ts"],
+      );
+      const reports = (JSON.parse(raw)[0].messages as any[]).map(it => `${it.line}:${it.column} ${it.message}`);
+      expect(reports).toEqual(expected);
+    });
+
+    // From ESLint 8.57.1 too. In version 9 the location changed with 9.38.
+    test.each([
+      ["8.57.1", ["1:1-3:2 4", "5:9-5:37 2", "6:3-6:43 3", "7:11-7:23 2", "9:11-9:68 2", "10:14-10:45 3"]],
+      ["9.39.5", ["1:1-1:11 11", "5:3-5:9 4", "6:3-6:9 3", "7:11-7:23 3", "9:13-9:15 4", "10:13-10:14 3"]],
+    ])("complexity with an eslint.config.mjs and eslint %s", async (version, expected) => {
+      const { raw } = await lint(
+        {
+          "eslint.config.mjs": `export default [{ rules: { complexity: ["error", 0] } }];`,
+          "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+          "a.js": `function a(x, y = 1, { z = 2 } = {}, [w = 3] = []) {
+  return x?.y?.z ?? (x ? y : z) ?? w;
+}
+class B {
+  method(x) { return x?.a || x?.b; }
+  static { if (a) a(); else if (B) a(1); }
+  field = a ? 1 : a?.b;
+}
+const c = x => { ({ x = 1 } = x); [x = 2] = x; x ||= 1; return x; };
+const d = { e(x) { return x && x.y && x.z; } };
+console.log(a, B, c, d);
+`,
+        },
+        ["-f", "json", "a.js"],
+      );
+      const found = (JSON.parse(raw)[0].messages as any[]).map(
+        it => `${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${/complexity of (\d+)/.exec(it.message)?.[1]}`,
+      );
+      expect(found).toEqual(expected);
+    });
+
+    // From ESLint 8.57.1 too.
+    describe("before ESLint 10, no-shadow allows the name of a function expression anywhere in the variable's declaration", () => {
+      const source = `const A = wrap(function A() {});
+const B = function B() {};
+const { C } = wrap(function C() {});
+const D = wrap(class D {});
+const E = wrap(() => function E() {});
+function f(G = wrap(function G() {})) {}
+let H; H = wrap(function H() {});
+const I = [function I() {}];
+console.log(A, B, C, D, E, f, H, I);
+`;
+      const flat = { "eslint.config.mjs": `export default [{ rules: { "no-shadow": "error" } }];` };
+      const legacy = {
+        ".eslintrc.json": JSON.stringify({
+          root: true,
+          parserOptions: { ecmaVersion: 2022, sourceType: "module" },
+          rules: { "no-shadow": "error" },
+        }),
+      };
+      test.each([
+        ["8.57.1", legacy, "EGH"],
+        ["9.39.5", flat, "EGH"],
+        ["10.12.0", flat, "ACDEGHI"],
+      ])("eslint %s", async (version, config, expected) => {
+        const installed = { "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }) };
+        const { raw } = await lint({ "a.js": source, ...config, ...installed }, ["-f", "json", "a.js"]);
+        const names = (JSON.parse(raw)[0].messages as any[]).map(
+          it => /^'(\w)' is already declared/.exec(it.message)?.[1],
+        );
+        expect(names.join("")).toBe(expected);
+      });
+    });
+
+    // ESLint 9 reads an `.eslintrc.*` too, with ESLINT_USE_FLAT_CONFIG=false. Its own rules and their defaults apply then.
+    describe("with an .eslintrc, the rules are those of the installed ESLint", () => {
+      const files = {
+        ".eslintrc.json": JSON.stringify({
+          root: true,
+          parserOptions: { ecmaVersion: 2022 },
+          rules: {
+            complexity: ["error", 1],
+            "no-magic-numbers": "error",
+            "no-misleading-character-class": "error",
+            "object-shorthand": "error",
+            "no-unused-vars": "error",
+            "no-constant-condition": "error",
+            "no-unused-private-class-members": "error",
+          },
+        }),
+        "a.js": `foo(+1);
+foo(/[👍]/);
+foo({ val: /** @type {number} */ (val) });
+function f(a) { return a?.b ?? a.c; }
+try { f(); } catch (e) {}
+while (true) { f(); }
+foo(class { #x = 1; });
+`,
+      };
+      // Each with the number of its suggestions.
+      const eslint8 = [
+        "no-magic-numbers 1:6-1:7 No magic number: 1. (0)",
+        "no-misleading-character-class 2:5-2:11 Unexpected surrogate pair in character class. Use 'u' flag. (1)",
+        "object-shorthand 3:7-3:39 Expected property shorthand. (0)",
+        "complexity 4:1-4:38 Function 'f' has a complexity of 2. Maximum allowed is 1. (0)",
+        "no-constant-condition 6:8-6:12 Unexpected constant condition. (0)",
+        "no-unused-private-class-members 7:13-7:15 '#x' is defined but never used. (0)",
+        "no-magic-numbers 7:18-7:19 No magic number: 1. (0)",
+      ];
+      const eslint9 = [
+        "no-magic-numbers 1:5-1:7 No magic number: +1. (0)",
+        "no-misleading-character-class 2:7-2:9 Unexpected surrogate pair in character class. Use 'u' flag. (1)",
+        "complexity 4:1-4:11 Function 'f' has a complexity of 3. Maximum allowed is 1. (0)",
+        "no-unused-vars 5:21-5:22 'e' is defined but never used. (0)",
+        "no-unused-private-class-members 7:13-7:15 '#x' is defined but never used. (0)",
+        "no-magic-numbers 7:18-7:19 No magic number: 1. (0)",
+      ];
+      test.each([
+        ["8.57.1", eslint8],
+        ["9.39.5", eslint9],
+        // ESLint 10 doesn't read the file.
+        ["10.12.0", eslint8],
+        ["none", eslint8],
+      ])("eslint %s", async (version, expected) => {
+        const installed = version !== "none" && {
+          "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+        };
+        const { raw } = await lint({ ...files, ...installed }, ["-f", "json", "a.js"]);
+        const reports = (JSON.parse(raw)[0].messages as any[]).map(
+          it =>
+            `${it.ruleId} ${it.line}:${it.column}-${it.endLine}:${it.endColumn} ${it.message} (${it.suggestions?.length ?? 0})`,
+        );
+        expect(reports).toEqual(expected);
+      });
+
+      describe("what `eslint:recommended` has, which rules exist and which options they take", () => {
+        const code = `foo(class { #x = 1; });
+if (foo) { function g() {} g(); }
+let a = 1;
+a = 2;
+foo(a);
+`;
+        const invalid = (rule: string, value: string) =>
+          `Configuration for rule "${rule}" is invalid:\n\tValue ${value} should `;
+        test.each([
+          ["8.57.1", { extends: "eslint:recommended" }, ["no-inner-declarations 2:12"]],
+          ["9.39.5", { extends: "eslint:recommended" }, ["no-unused-private-class-members 1:13"]],
+          ["8.57.1", { rules: { "no-useless-assignment": "error" } }, ["no-useless-assignment 1:1"]],
+          ["9.39.5", { rules: { "no-useless-assignment": "error" } }, ["no-useless-assignment 3:5"]],
+          ["9.39.5", { rules: { "valid-jsdoc": "error" } }, ["valid-jsdoc 1:1"]],
+          [
+            "8.57.1",
+            { rules: { "no-unused-vars": ["error", { reportUsedIgnorePattern: true }] } },
+            invalid("no-unused-vars", `{"reportUsedIgnorePattern":true}`),
+          ],
+          ["9.39.5", { rules: { "no-unused-vars": ["error", { reportUsedIgnorePattern: true }] } }, []],
+          // ESLint 10 added this one.
+          [
+            "9.39.5",
+            { rules: { "max-nested-callbacks": ["error", { max: 1, checkConstructorCallCallbacks: true }] } },
+            invalid("max-nested-callbacks", `{"max":1,"checkConstructorCallCallbacks":true}`),
+          ],
+        ])("eslint %s, %j", async (version, config, expected) => {
+          const { raw, stderr, exitCode } = await lint(
+            {
+              ".eslintrc.json": JSON.stringify({
+                root: true,
+                parserOptions: { ecmaVersion: 2022 },
+                globals: { foo: "readonly" },
+                ...config,
+              }),
+              "a.js": code,
+              "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version }),
+            },
+            ["-f", "json", "a.js"],
+            { mayFail: typeof expected === "string" },
+          );
+          if (typeof expected === "string") {
+            expect(stderr).toContain(expected);
+            expect(exitCode).toBe(2);
+            return;
+          }
+          const reports = (JSON.parse(raw)[0].messages as any[]).map(it => `${it.ruleId} ${it.line}:${it.column}`);
+          expect(reports).toEqual(expected);
+        });
+      });
+
+      test("with an eslint.config.js too, a rule that only suggests since ESLint 10 doesn't with ESLint 9", async () => {
+        const { raw } = await lint(
+          {
+            "eslint.config.mjs": `export default [{ rules: { "no-unused-private-class-members": "error", "no-compare-neg-zero": "error" } }];`,
+            "a.js": "foo(class { #x = 1; }, a === -0);\n",
+            "node_modules/eslint/package.json": JSON.stringify({ name: "eslint", version: "9.39.5" }),
+          },
+          ["-f", "json", "a.js"],
+        );
+        const messages = JSON.parse(raw)[0].messages as any[];
+        expect(messages.map(it => [it.ruleId, it.suggestions])).toEqual([
+          ["no-unused-private-class-members", undefined],
+          ["no-compare-neg-zero", undefined],
+        ]);
+      });
     });
 
     // Since ESLint 10, `eslint-scope` treats a JSX element's name as a reference. Before that, a plugin's rule has to
@@ -7061,6 +7979,30 @@ export default { meta: { name: "q" }, rules: { shadow, scopes } };\n`,
           "switch.cjs:1:1 scopes global[] function[outer] switch[helper] function[] function[] block[inner] function[] block[] catch[inner] block[]",
         ],
       });
+    });
+
+    // This is what oxlint 1.87.0 reports.
+    test("JSX isn't a use of a `React` that's otherwise only used as a type, so a value may shadow it", async () => {
+      const source = (use: string) => `import * as React from "react";
+export type Props = React.ComponentProps<"button">;
+export const element = <div />;
+${use}export async function load() {
+  const React = await import("react");
+  return React.version;
+}
+`;
+      const { stdout, exitCode } = await lint(
+        {
+          ".oxlintrc.json": `{ "categories": { "correctness": "off" }, "rules": { "no-shadow": "error" } }`,
+          "type.tsx": source(""),
+          "value.tsx": source("export const version = React.version;\n"),
+        },
+        ["-f", "unix"],
+      );
+      expect(stdout.split("\n").filter(it => it.includes("no-shadow"))).toEqual([
+        "value.tsx:6:9: 'React' is already declared in the upper scope. [Error/eslint(no-shadow)]",
+      ]);
+      expect(exitCode).toBe(1);
     });
 
     // The mark is set on the variable that the plugin sees, not on oxlint's.
@@ -9321,7 +10263,7 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         return stderr.split("\n").filter(it => it.startsWith("note: "));
       };
       expect(await notes("5.8.3")).toEqual([
-        "note: typescript 5.8.3 is installed, but bun lint checks types like TypeScript 7",
+        "note: typescript 5.8.3 is installed, but bun lint checks types like TypeScript 7.1",
       ]);
       expect(await notes("7.0.2")).toEqual([]);
       expect(await notes("5.8.3", {}, "--quiet")).toEqual([]);
@@ -9333,17 +10275,110 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       expect(await notes("5.8.3", { "eslint.config.js": untyped, "a.ts": "debugger;\n" })).toEqual([]);
     });
 
+    // Same as ESLint 10.12.0 with @typescript-eslint/parser 8.72.0 and TypeScript 5.9.3.
+    test("without parserOptions.lib, the names that TypeScript's libraries define are those of the file's tsconfig.json", async () => {
+      const tsconfig = (options: object) =>
+        JSON.stringify({ compilerOptions: { strict: true, module: "esnext", types: [], ...options } });
+      const text = `export type A = [DOMRect, ClientRect, NotThere];\nexport const b = document;\n`;
+      const { stdout, exitCode } = await lint(
+        {
+          "eslint.config.js": `${files["eslint.config.js"].replace(`rules: { `, `rules: { "no-undef": "error", `).slice(0, -2)},
+            { files: ["explicit/*.ts"], languageOptions: { parserOptions: { lib: ["es2020"] } } },
+          ];`,
+          "dom/tsconfig.json": tsconfig({ lib: ["dom", "esnext"] }),
+          "dom/a.ts": text,
+          "target/tsconfig.json": tsconfig({ target: "es2022" }),
+          "target/a.ts": text,
+          "only/tsconfig.json": tsconfig({ lib: ["es2020"] }),
+          "only/a.ts": text,
+          "explicit/tsconfig.json": tsconfig({ lib: ["dom", "esnext"] }),
+          "explicit/a.ts": text,
+        },
+        ["-f", "unix"],
+      );
+      const undefinedIn = (directory: string) =>
+        [...stdout.matchAll(/(\w+)\/a\.ts:\d+:\d+: '(\w+)' is not defined/g)]
+          .filter(it => it[1] === directory)
+          .map(it => it[2]);
+      expect(undefinedIn("dom")).toEqual(["NotThere", "document"]);
+      expect(undefinedIn("target")).toEqual(["NotThere", "document"]);
+      expect(undefinedIn("only")).toEqual(["DOMRect", "ClientRect", "NotThere", "document"]);
+      expect(undefinedIn("explicit")).toEqual(["DOMRect", "ClientRect", "NotThere", "document"]);
+      expect(exitCode).toBe(1);
+    });
+
+    // The same with TypeScript 5.9.3 and 6.0.3, whose default targets differ: each implies `dom`. Neither knows es2026.
+    test.each(["5.9.3", "6.0.3", undefined])(
+      "the libraries of a tsconfig.json without a target, or with one that typescript-eslint doesn't know (typescript: %s)",
+      async version => {
+        const tsconfig = (options: object) =>
+          JSON.stringify({ compilerOptions: { strict: true, module: "esnext", types: [], ...options } });
+        const text = `export type A = [DOMRect, ClientRect, NotThere];\nexport const b = [document, new Promise(() => {}), new Map()];\n`;
+        const { stdout, exitCode } = await lint(
+          {
+            "eslint.config.js": files["eslint.config.js"].replace(`rules: { `, `rules: { "no-undef": "error", `),
+            ...(version && { "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version }) }),
+            "none/tsconfig.json": tsconfig({}),
+            "none/a.ts": text,
+            "target/tsconfig.json": tsconfig({ target: "es2026" }),
+            "target/a.ts": text,
+            "lib/tsconfig.json": tsconfig({ lib: ["es2026"] }),
+            "lib/a.ts": text,
+          },
+          ["-f", "unix"],
+        );
+        const undefinedIn = (directory: string) =>
+          [...stdout.matchAll(/(\w+)\/a\.ts:\d+:\d+: '(\w+)' is not defined/g)]
+            .filter(it => it[1] === directory)
+            .map(it => it[2]);
+        expect(undefinedIn("none")).toEqual(["NotThere", "document"]);
+        expect(undefinedIn("target")).toEqual(["NotThere", "document"]);
+        expect(undefinedIn("lib")).toEqual(["DOMRect", "ClientRect", "NotThere", "document"]);
+        expect(exitCode).toBe(1);
+      },
+    );
+
+    // Same as ESLint 10.12.0 with typescript-eslint 8.71.1.
+    test("a rule that only a comment turns on gets types too", async () => {
+      const { stdout, exitCode } = await lint(
+        {
+          ...files,
+          "eslint.config.js": files["eslint.config.js"].replace(/rules: \{.*\}/, `rules: { "no-debugger": "error" }`),
+          "a.ts": `/* eslint @typescript-eslint/no-floating-promises: "error" */\n${files["a.ts"]}`,
+        },
+        ["-f", "unix", "a.ts", "b.ts"],
+      );
+      expect(stdout).toContain("a.ts:3:1: Promises must be awaited");
+      expect(exitCode).toBe(1);
+    });
+
+    test("without a config file, a script and a module get the same libraries", async () => {
+      const { stdout, exitCode } = await lint(
+        {
+          "bunfig.toml": `[lint.rules]\n"no-undef" = "error"\n"@typescript-eslint/no-floating-promises" = "error"\n`,
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, lib: ["dom", "esnext"], types: [] } }),
+          "script.ts": "let x: ClientRect | NotThere | undefined;\nconsole.log(x);\n",
+          "module.ts": "export let x: ClientRect | NotThere | undefined;\n",
+        },
+        ["-f", "unix"],
+      );
+      const found = [...stdout.matchAll(/(\w+\.ts):\d+:\d+: '(\w+)' is not defined/g)].map(it => `${it[1]} ${it[2]}`);
+      expect(found.sort()).toEqual(["module.ts NotThere", "script.ts NotThere"]);
+      expect(exitCode).toBe(1);
+    });
+
+    const names = ["Boolean", "CallableFunction", "Function", "IArguments", "NewableFunction", "Number", "Object"];
+    const library = (marker: string) =>
+      [
+        "interface Array<T> { length: number; [n: number]: T }",
+        ...[...names, "RegExp", "String"].map(it => `interface ${it} {}`),
+        `declare const marker: ${marker};`,
+        "",
+      ].join("\n");
+
     // `Element.textContent` is `string | null` up to TypeScript 5.8 and `string` after that. Removing a `!` that's
     // unnecessary with the built-in library would be an error for the project's own compiler.
     test("uses the lib files of the typescript installed in the project", async () => {
-      const names = ["Boolean", "CallableFunction", "Function", "IArguments", "NewableFunction", "Number", "Object"];
-      const library = (marker: string) =>
-        [
-          "interface Array<T> { length: number; [n: number]: T }",
-          ...[...names, "RegExp", "String"].map(it => `interface ${it} {}`),
-          `declare const marker: ${marker};`,
-          "",
-        ].join("\n");
       const config = (lib: string) =>
         JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: [lib], types: [] } });
       const { stdout, exitCode } = await lint(
@@ -9368,6 +10403,38 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           .filter(it => it.includes("[Error/"))
           .map(it => it.split(": ")[0]),
       ).toEqual(["<dir>/b/b.ts:1:18"]);
+      expect(exitCode).toBe(1);
+    });
+
+    // TypeScript 7.1 made es2026 the default `target` and moved lib.esnext.array.d.ts to lib.es2026.array.d.ts.
+    test.each([
+      ["5.9.3", "lib.d.ts", "lib.esnext.array.d.ts"],
+      ["6.0.3", "lib.es2025.full.d.ts", "lib.esnext.array.d.ts"],
+      ["7.0.2", "lib.es2025.full.d.ts", "lib.esnext.array.d.ts"],
+      ["7.1.0", "lib.es2026.full.d.ts", "lib.es2026.array.d.ts"],
+    ])("uses the lib files of the installed typescript %s without `lib`", async (version, byDefault, array) => {
+      const config = (options: object) =>
+        JSON.stringify({ compilerOptions: { strict: true, noEmit: true, types: [], ...options } });
+      const { stdout, exitCode } = await lint(
+        {
+          "eslint.config.js": files["eslint.config.js"],
+          "node_modules/typescript/package.json": JSON.stringify({ name: "typescript", version }),
+          [`node_modules/typescript/lib/${byDefault}`]: library("string"),
+          "node_modules/typescript/lib/lib.esnext.full.d.ts": `/// <reference lib="esnext.array" />\n${library("string")}`,
+          [`node_modules/typescript/lib/${array}`]: "declare const moved: string;\n",
+          "a/tsconfig.json": config({}),
+          "a/a.ts": "export const a = marker!;\n",
+          "b/tsconfig.json": config({ target: "esnext", module: "esnext" }),
+          "b/b.ts": "export const b = moved!;\n",
+        },
+        ["-f", "unix"],
+      );
+      expect(
+        stdout
+          .split("\n")
+          .filter(it => it.includes("[Error/"))
+          .map(it => it.split(": ")[0]),
+      ).toEqual(["<dir>/a/a.ts:1:18", "<dir>/b/b.ts:1:18"]);
       expect(exitCode).toBe(1);
     });
 
@@ -10389,14 +11456,26 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       expect(aware.exitCode).toBe(0);
     });
 
-    test.concurrent("--type-check fails a file in which the type checker ran out of stack", async () => {
+    test.concurrent("--type-check has the stack for calls nested 4,000 deep", async () => {
       const nested = Buffer.alloc(8_000, "f(").toString() + "1" + Buffer.alloc(4_000, ")").toString();
-      const project = { ...unchecked, "a.ts": `declare function f<T>(x: T): T;\nexport const a = ${nested};\n` };
+      const project = {
+        ...unchecked,
+        "a.ts": `declare function f<T>(x: T): T;\nexport const a = ${nested};\nexport const wrong: string = 1;\n`,
+      };
       const { raw, exitCode } = await lint(project, ["--type-aware", "--type-check", "-f", "unix", "a.ts"]);
-      // Where the frames are larger, the parser is the first to run out.
-      expect(raw).toMatch(
-        /a\.ts:1:1: (The type checker ran out of stack|The code is nested too deeply for the type checker|Parsing error: The code is nested too deeply)/,
-      );
+      // Where the frames are larger, the parser or the type checker runs out of stack.
+      if (!isDebug && !isASAN) expect(raw).not.toMatch(/ran out of stack|nested too deeply/);
+      expect(raw).toMatch(/a\.ts:(3:14: Type 'number' is not assignable|1:1: .*(ran out of stack|nested too deeply))/);
+      expect(exitCode).toBe(1);
+    });
+
+    // It takes all the stack that there is, a quarter of a gigabyte, so nothing runs beside it.
+    test.serial("--type-check fails a file in which the type checker ran out of stack", async () => {
+      const nested = Buffer.alloc(2_000_000, "[]").toString();
+      const project = { ...unchecked, "a.ts": `export type A = number${nested};\nexport const wrong: string = 1;\n` };
+      const { raw, exitCode } = await lint(project, ["--type-aware", "--type-check", "-f", "unix", "a.ts"]);
+      expect(raw).toContain("a.ts:1:1: The type checker ran out of stack. Type errors in this file may be missing.");
+      expect(raw).toContain("a.ts:2:14: Type 'number' is not assignable to type 'string'.");
       expect(exitCode).toBe(1);
     });
 
@@ -10757,6 +11836,175 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       expect(reported.map(it => it.message)).toEqual(
         comments.flatMap(([, reason], i) => (reason === undefined ? [] : [`\`f${i}\` is deprecated. ${reason}`])),
       );
+    });
+
+    // What typescript-eslint 8.76.0 reports. `row?.path !== null` is true for a null `row`, where the `&&` chain is
+    // false, so the chain can't end there: the operand after it would read `row.path` of null. The same goes for
+    // `=== null` at the end of an `||` chain. The part of a chain before such a test is still reported.
+    describe("prefer-optional-chain only reports a chain that the optional chain can end like", () => {
+      const text = `type Row = { path: string | null; deep: { c: string | null } | null };
+type Photo = { purgedAt: Date | null; variant: { id: number | null } | undefined };
+declare const row: Row | null;
+declare const other: Row | null;
+declare const photo: Photo | undefined;
+declare const flag: boolean;
+declare function check(path: string): boolean;
+export const a1 = row !== null && row.path !== null && check(row.path);
+export const a2 = row !== null && row.path !== null && flag;
+export const a3 = row !== null && row.path !== null;
+export const a4 = row !== null && row.deep !== null && row.deep.c !== null && flag;
+export const a5 = row !== null && row.path !== null && row.path;
+export const a6 = row === null || row.path === null || check(row.path);
+export const a7 = photo === undefined || photo.purgedAt === null;
+export const a8 = !photo || photo.purgedAt === null;
+export const a9 = row && typeof row.path === "undefined";
+export const b1 = row && row.path;
+export const b2 = row !== null && row.path !== null && row.path.length;
+export const b3 = row != null && row.path != null && check(row.path);
+export const b4 = row !== null && row.path !== null && other !== null && other.path;
+export const b5 = row && row.deep && row.deep.c !== null && flag;
+export const b6 = photo === undefined || photo.variant === undefined || photo.variant.id === null;
+export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
+`;
+      type Message = {
+        line: number;
+        column: number;
+        endColumn: number;
+        fix?: { text: string };
+        suggestions?: { fix: { text: string } }[];
+      };
+      const reports = (raw: string) =>
+        (JSON.parse(raw) as { messages: Message[] }[])
+          .flatMap(file => file.messages)
+          .map(it => [
+            it.line,
+            it.column,
+            it.endColumn,
+            it.fix ? { fix: it.fix.text } : { suggest: it.suggestions?.map(suggestion => suggestion.fix.text) },
+          ]);
+      const eslintConfig = files["eslint.config.js"].replace(
+        /rules: \{.*\}/,
+        `rules: { "@typescript-eslint/prefer-optional-chain": "error" }`,
+      );
+      const bunfig = `[lint]\ntypeAware = true\n\n[lint.rules]\n"@typescript-eslint/prefer-optional-chain" = "error"\n`;
+
+      test.each([
+        ["an ESLint config", { "eslint.config.js": eslintConfig }],
+        ["only a bunfig.toml", { "bunfig.toml": bunfig }],
+      ])("with %s", async (_, config) => {
+        const { raw, exitCode } = await lint({ "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": text }, [
+          "-f",
+          "json",
+        ]);
+        expect(reports(raw)).toEqual([
+          [17, 19, 34, { suggest: ["row?.path"] }],
+          [18, 19, 71, { suggest: ["row?.path?.length"] }],
+          [19, 19, 50, { fix: "row?.path != null" }],
+          [20, 56, 84, { suggest: ["other?.path"] }],
+          [21, 19, 34, { suggest: ["row?.deep"] }],
+          [22, 19, 69, { fix: "photo?.variant === undefined" }],
+          [23, 19, 74, { suggest: ['row?.deep?.c === "x"'] }],
+        ]);
+        expect(exitCode).toBe(1);
+      });
+
+      // `row?.size === area(row)` calls `area` with a null `row`, and the `&&` chain doesn't.
+      test("without a config, --fix-suggestions leaves a comparison with a call or a member as it is", async () => {
+        const declarations = `type Row = { size: number };\ndeclare const row: Row | null, other: Row;\ndeclare function area(row: Row): number;\n`;
+        const chains = [
+          "row !== null && row.size === 1",
+          "row !== null && row.size === area(row)",
+          "row && row.size === other.size",
+          "row !== null && row.size === area`${other}`",
+        ];
+        const code = (expressions: string[]) =>
+          declarations + expressions.map((it, index) => `export const v${index} = ${it};\n`).join("");
+        const run = (config: Record<string, string>, flag: string) =>
+          lint({ "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(chains) }, [flag], {
+            reads: ["a.ts"],
+          });
+        const [suggestions, dangerously, eslint] = await Promise.all([
+          run({ "bunfig.toml": bunfig }, "--fix-suggestions"),
+          run({ "bunfig.toml": bunfig }, "--fix-dangerously"),
+          run({ "eslint.config.js": eslintConfig }, "--fix-suggestions"),
+        ]);
+        const all = code([
+          "row?.size === 1",
+          "row?.size === area(row)",
+          "row?.size === other.size",
+          "row?.size === area`${other}`",
+        ]);
+        expect(suggestions.files["a.ts"]).toBe(code(["row?.size === 1", ...chains.slice(1)]));
+        expect(dangerously.files["a.ts"]).toBe(all);
+        expect(eslint.files["a.ts"]).toBe(all);
+      });
+
+      // The chain ends inside parentheses that are closed after it, or a comparison has a parenthesized side.
+      test.each([
+        ["an ESLint config", { "eslint.config.js": eslintConfig }, "row?.size === area(row)"],
+        [
+          "an oxlint config",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              rules: { "typescript/prefer-optional-chain": "error" },
+            }),
+          },
+          // oxlint doesn't report it.
+          "row !== null && row.size === area(row)",
+        ],
+      ])("with %s, a fix keeps parentheses and what is next to the chain", async (_, config, call) => {
+        const declarations = `type Row = { size: number };\ndeclare const row: Row | null;\ndeclare const flag: boolean, n: number;\ndeclare function area(row: Row): number;\n`;
+        const chains = [
+          ["row !== null && (row.size === 1 && flag)", "row?.size === 1 && flag"],
+          ["flag && (row !== null && row.size === 1 && n)", "flag && row?.size === 1 && n"],
+          ["(flag && (row !== null && (row.size === 1 && n))) && area", "(flag && row?.size === 1 && n) && area"],
+          ["(flag && row !== null && row.size === 1) && n", "(flag && row?.size === 1) && n"],
+          ["(flag && row !== null) && row.size === 1", "(flag && row?.size === 1)"],
+          ["row !== null && row.size === (flag ? 1 : 2)", "row?.size === (flag ? 1 : 2)"],
+          ["row !== null && (n || 1) === row.size", "(n || 1) === row?.size"],
+          ["row !== null && row.size === (n + 1)", "row?.size === n + 1"],
+          ["row !== null && row.size === area(row)", call],
+        ];
+        const code = (column: number) =>
+          declarations + chains.map((it, index) => `export const v${index} = ${it[column]};\n`).join("");
+        const result = await lint(
+          { "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(0) },
+          ["--type-aware", "--fix", "--fix-suggestions"],
+          { reads: ["a.ts"] },
+        );
+        expect(result.files["a.ts"]).toBe(code(1));
+      });
+
+      test("with an oxlint config, a rewrite that changes the result or runs more code takes --fix-dangerously", async () => {
+        const declarations = `type Row = { size: number; total: number; path: string | null };\ndeclare const row: Row | null;\ndeclare function check(path: string): boolean;\n`;
+        const chains = [
+          ["row !== null && row.size === 1", "row?.size === 1"],
+          ["row !== null && row.size === row.total - 1", "row?.size === row.total - 1"],
+          ["row && row.size === -row.total", "row?.size === -row.total"],
+          ["row === null || row.path === null || check(row.path)", "row?.path === null || check(row.path)"],
+          ["row !== null && row.path !== null && row.path !== null", "row?.path !== null"],
+        ];
+        const code = (dangerous: boolean) =>
+          declarations +
+          chains.map((it, index) => `export const v${index} = ${it[index === 0 || dangerous ? 1 : 0]};\n`).join("");
+        const run = (flags: string[]) =>
+          lint(
+            {
+              "tsconfig.json": files["tsconfig.json"],
+              ".oxlintrc.json": JSON.stringify({
+                plugins: ["typescript"],
+                rules: { "typescript/prefer-optional-chain": "error" },
+              }),
+              "a.ts": declarations + chains.map((it, index) => `export const v${index} = ${it[0]};\n`).join(""),
+            },
+            ["--type-aware", ...flags],
+            { reads: ["a.ts"] },
+          );
+        const [safe, dangerously] = await Promise.all([run(["--fix"]), run(["--fix-dangerously"])]);
+        expect(safe.files["a.ts"]).toBe(code(false));
+        expect(dangerously.files["a.ts"]).toBe(code(true));
+      });
     });
 
     // TypeScript 7 treats `/** @type {T} */ (e)` in JavaScript as `(e as T)`.
@@ -13040,6 +14288,7 @@ foo(b)
         const pid = Number(readFileSync(file, "utf8"));
         try {
           expect(isRunning(pid)).toBe(true);
+          reservePids(pid);
           proc.kill("SIGKILL");
           await proc.exited;
           expect(await until(() => !isRunning(pid))).toBe(true);
@@ -13212,13 +14461,11 @@ describe.concurrent("nativePluginRules", () => {
       timeout,
     );
 
-    test(
-      "a disable comment applies to whichever rule runs",
-      async () => {
+    test.each([[[]], [["--no-native-plugin-rules"]]])(
+      "a disable comment applies to whichever rule runs %j",
+      async args => {
         const disabled = { "a.js": `/* eslint-disable react/jsx-key */\n${files["a.js"]}` };
-        const expected = { "no-debugger": "built in" };
-        expect(await whichRan({ ...files, ...disabled })).toEqual(expected);
-        expect(await whichRan({ ...files, ...disabled }, ["--no-native-plugin-rules"])).toEqual(expected);
+        expect(await whichRan({ ...files, ...disabled }, args)).toEqual({ "no-debugger": "built in" });
       },
       timeout,
     );
@@ -13531,7 +14778,7 @@ describe.concurrent("nativePluginRules", () => {
       };
       const result = await lint({ ...files, ...bunfig("false") }, ["a.js"], { mayFail: true });
       expect(result.stderr).toContain(
-        "1 rule did not run because rules that run in JavaScript cannot use type information: @typescript-eslint/no-floating-promises\n  Use --native-plugin-rules=@typescript-eslint to run the built-in versions.",
+        "1 rule did not run because there is no type information for the files: @typescript-eslint/no-floating-promises\n  Use --native-plugin-rules=@typescript-eslint to run the built-in versions.",
       );
       expect(result.exitCode).toBe(2);
     },

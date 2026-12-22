@@ -14,7 +14,7 @@ pub trait FdJsc: Sized {
     fn from_js(value: JSValue) -> Option<Self>;
     fn from_js_validated(value: JSValue, global: &JSGlobalObject) -> JsResult<Option<Self>>;
     fn to_js(self, global: &JSGlobalObject) -> JSValue;
-    fn to_js_without_making_lib_uv_owned(self) -> JSValue;
+    fn to_js_without_making_crt_owned(self) -> JSValue;
 }
 
 impl FdJsc for Fd {
@@ -23,26 +23,19 @@ impl FdJsc for Fd {
         if !value.is_any_int() {
             return None;
         }
-        let fd64 = value.to_int64();
-        if fd64 < 0 || fd64 > i64::from(i32::MAX) {
+        let Ok(fd @ 0..) = i32::try_from(value.to_int64()) else {
             return None;
-        }
-        let fd: i32 = i32::try_from(fd64).expect("int cast");
-        // On Windows, JS-visible fds are libuv/CRT fds (see `to_js`). libuv fd
-        // 0/1/2 already map to stdio, so there is no need to substitute the
-        // cached `.system` HANDLE here — doing so forces every `sys_uv` call to
-        // round-trip through `Fd::uv()`'s stdio-handle comparison, which panics
-        // if the process std handle was swapped after startup.
-        Some(Fd::from_uv(fd))
+        };
+        // On Windows, JS-visible fds are CRT descriptors (see `to_js`); 0/1/2 already map to stdio.
+        Some(Fd::from_crt(fd))
     }
 
     // If a non-number is given, returns null.
     // If the given number is not an fd (negative), an error is thrown and error.JSException is returned.
     fn from_js_validated(value: JSValue, global: &JSGlobalObject) -> JsResult<Option<Fd>> {
-        if !value.is_number() {
+        let Some(float) = value.get_number() else {
             return Ok(None);
-        }
-        let float = value.as_number();
+        };
         if float % 1.0 != 0.0 {
             return Err(global.throw_range_error(
                 float,
@@ -66,11 +59,10 @@ impl FdJsc for Fd {
                 },
             ));
         }
-        let int: i64 = float as i64;
-        let fd: c_int = c_int::try_from(int).expect("int cast");
+        let fd = float as c_int;
         // See `from_js` above for why stdio fds are not remapped to the cached
         // `.system` HANDLE on Windows.
-        Ok(Some(Fd::from_uv(fd)))
+        Ok(Some(Fd::from_crt(fd)))
     }
 
     /// After calling, the input file descriptor is no longer valid and must not be used.
@@ -79,9 +71,9 @@ impl FdJsc for Fd {
         if !self.is_valid() {
             return JSValue::js_number_from_int32(-1);
         }
-        let uv_owned_fd = match bun_sys::File::from_fd(self).make_lib_uv_owned() {
-            Ok(file) => file.into_raw(),
-            Err(_) => {
+        let crt_fd = match bun_sys::File::from_fd(self).make_crt_owned() {
+            Some(file) => file.into_raw(),
+            None => {
                 let err_instance = (bun_jsc::SystemError {
                     message: bun_core::String::static_("EMFILE, too many open files"),
                     code: bun_core::String::static_("EMFILE"),
@@ -92,15 +84,15 @@ impl FdJsc for Fd {
                 return JSValue::ZERO;
             }
         };
-        JSValue::js_number_from_int32(uv_owned_fd.uv())
+        JSValue::js_number_from_int32(crt_fd.crt())
     }
 
-    /// Convert an FD to a JavaScript number without transferring ownership to libuv.
-    /// Unlike to_js(), this does not call make_lib_uv_owned() on Windows, so the caller
+    /// Convert an FD to a JavaScript number without transferring ownership to the CRT.
+    /// Unlike to_js(), this does not call make_crt_owned() on Windows, so the caller
     /// retains ownership and must close the FD themselves.
     /// Returns -1 for invalid file descriptors.
-    /// On Windows: returns Uint64 for system handles, Int32 for uv file descriptors.
-    fn to_js_without_making_lib_uv_owned(self) -> JSValue {
+    /// On Windows: returns Uint64 for system handles, Int32 for CRT descriptors.
+    fn to_js_without_making_crt_owned(self) -> JSValue {
         if !self.is_valid() {
             return JSValue::js_number_from_int32(-1);
         }
@@ -108,7 +100,7 @@ impl FdJsc for Fd {
         {
             return match self.kind() {
                 FdKind::System => JSValue::js_number_from_uint64(self.native() as u64),
-                FdKind::Uv => JSValue::js_number_from_int32(self.uv()),
+                FdKind::Crt => JSValue::js_number_from_int32(self.crt()),
             };
         }
         #[cfg(not(windows))]

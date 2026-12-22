@@ -1,8 +1,8 @@
 use super::call_sites::{expr_kind, is_free_common_js, is_free_name, is_process};
 use super::changed_files::{find_list_iterated_by_read, find_name_resolved_at_run_time};
 use super::made_requires::{
-    find_imported_export, find_mentions_of, follow_settled_bindings, may_be_modified,
-    names_own_file, settled_symbol,
+    find_imported_export, find_mentions_of, follow_settled_bindings, is_declared_or_assigned,
+    may_be_modified, names_own_file, settled_symbol,
 };
 use super::parameters::{
     ExportedNames, find_name_of, find_only_name_of, find_parameter_key_path, find_parameter_place,
@@ -21,19 +21,20 @@ use crate::bind::{
     UNREACHABLE,
 };
 use crate::fold::{
-    Constant, FoldedValue, MembersBehindNames, Passes, PathBelowFolder, PathEnd, apply_binary,
-    apply_template, find_export_of_module_with, outermost_cast, trim_lead_surrogate_at_end,
-    trim_to_last_segment, trim_trail_surrogate_at_start,
+    Constant, FoldedValue, MembersBehindNames, Passes, PathBelowFolder, PathEnd, PathFunction,
+    apply_binary, apply_template, find_export_of_module_with, outermost_cast,
+    trim_lead_surrogate_at_end, trim_to_last_segment, trim_trail_surrogate_at_start,
 };
 use crate::hir::{
-    BinOp, Branches, Call, Chain, ClassId, ExprId, ExprKind, File, Flags, FnBody, FnId, IdList,
-    MemberId, MemberKey, MemberKind, NodeData, PatElemId, PatId, PatKind, PropId, PropKey,
+    BinOp, Branches, Call, Chain, ClassId, ClassSide, ExprId, ExprKind, File, Flags, FnBody, FnId,
+    IdList, MemberId, MemberKey, MemberKind, NodeData, PatElemId, PatId, PatKind, PropId, PropKey,
     PropKind, StmtId, StmtKind, TextOfOtherFile, UnOp, is_proto_setter,
 };
 use crate::hir::{CallId, FnKind};
 use crate::util::{FxBuild, FxHashMap, FxHashSet, SharedSort};
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_core::strings;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;
@@ -49,6 +50,10 @@ const MOST_TEXTS_MADE: u32 = 4096;
 const MOST_VALUES_JOINED: usize = 256;
 /// The same of a variable. Every mention of it makes a path of each.
 const MOST_VALUES_ASSIGNED: usize = 16;
+const MOST_VALUES_KEPT_FOR_READ: usize = 64;
+/// Where something may hold more objects, they are followed as one that has what any of them has: every mention of it
+/// would look into each.
+const MOST_SEPARATE_OBJECTS: usize = 16;
 const MOST_STORES_FOLLOWED: u32 = 1 << 16;
 /// How many expressions of one file are followed for what other code passes or makes.
 const MOST_PASSED_IN_FILE: u32 = 1 << 16;
@@ -71,12 +76,20 @@ fn max_revisited_expressions(hir: &File<'_>, run_outs: u32) -> u32 {
 
 const PATH_MODULES: [&[u8]; 4] = [b"path", b"node:path", b"path/posix", b"node:path/posix"];
 
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+enum TextOrigin {
+    Written,
+    /// A path that starts at the directory of the file.
+    OwnDirectory,
+    /// The `file:` URL of such a path.
+    OwnDirectoryUrl,
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Text {
     start: Vec<u8>,
     end: Option<Vec<u8>>,
-    starts_at_own_directory: bool,
-    is_file_url: bool,
+    origin: TextOrigin,
 }
 
 impl Text {
@@ -84,8 +97,7 @@ impl Text {
         Text {
             start: text.to_vec(),
             end: None,
-            starts_at_own_directory: false,
-            is_file_url: false,
+            origin: TextOrigin::Written,
         }
     }
 
@@ -93,9 +105,12 @@ impl Text {
         Text {
             start: Vec::new(),
             end: Some(Vec::new()),
-            starts_at_own_directory: false,
-            is_file_url: false,
+            origin: TextOrigin::Written,
         }
+    }
+
+    fn starts_at_own_directory(&self) -> bool {
+        self.origin != TextOrigin::Written
     }
 
     fn push(&mut self, next: &Text) {
@@ -103,16 +118,13 @@ impl Text {
             self.clone_from(next);
             return;
         }
-        if self.end.is_none()
-            && self.start == b"file://"
-            && next.starts_at_own_directory
-            && !next.is_file_url
+        if self.end.is_none() && self.start == b"file://" && next.origin == TextOrigin::OwnDirectory
         {
             self.clone_from(next);
-            self.is_file_url = true;
+            self.origin = TextOrigin::OwnDirectoryUrl;
             return;
         }
-        let next = match next.starts_at_own_directory {
+        let next = match next.starts_at_own_directory() {
             true => &Text::unknown(),
             false => next,
         };
@@ -154,12 +166,19 @@ enum Held {
     },
     Data {
         specifier: Atom,
-        path: Vec<u8>,
-        is_namespace: bool,
+        place: DataPlace,
     },
     Other,
     Itself(Place),
     BelowItself(Place),
+}
+
+/// What a `Held::Data` is of its file.
+#[derive(Clone, PartialEq, Hash, Debug)]
+enum DataPlace {
+    Namespace,
+    /// The keys that lead to it, separated by NUL.
+    Path(Vec<u8>),
 }
 
 impl Held {
@@ -193,11 +212,7 @@ impl Hash for Held {
             Held::Function(function) => function.hash(state),
             Held::FunctionOfOs(name) => name.hash(state),
             Held::PlainPattern { letters, is_at_end } => (letters, is_at_end).hash(state),
-            Held::Data {
-                specifier,
-                path,
-                is_namespace,
-            } => (specifier, path, is_namespace).hash(state),
+            Held::Data { specifier, place } => (specifier, place).hash(state),
             Held::Itself(place) | Held::BelowItself(place) => place.hash(state),
             Held::Process | Held::ImportMeta | Held::Os | Held::Other => {}
         }
@@ -205,6 +220,29 @@ impl Hash for Held {
 }
 
 type Values = Vec<Held>;
+
+/// The object that a field is read from.
+#[derive(Copy, Clone)]
+enum FieldOwner {
+    This,
+    /// A class of this file, as its family.
+    Class(ClassId),
+    /// The variable and the family of an instance.
+    Instance(SymbolId, ClassId),
+    AnyObject,
+}
+
+/// The name by which an object's function is called.
+enum MemberFunction {
+    Method(Atom),
+    Setter(Atom),
+}
+
+/// How the folder that a relative URL is below is known.
+enum UrlBase {
+    Written,
+    Resolved,
+}
 
 /// What an `if` tests.
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
@@ -331,6 +369,13 @@ fn with_undefined(values: Values) -> Values {
     with(values, Held::Primitive(Constant::Undefined))
 }
 
+fn read_absent(key: &[u8]) -> Held {
+    match is_in_object_prototype(key) {
+        true => Held::Other,
+        false => Held::Primitive(Constant::Undefined),
+    }
+}
+
 fn keep_last_of_each_key(written: &mut Vec<(Vec<u8>, ExprId)>) {
     let mut later = FxHashSet::default();
     let entries = written.iter().rev();
@@ -351,7 +396,10 @@ pub(super) struct WrittenNames(
     OnceCell<MembersByName>,
     /// The second field's, where wrappers of modules are passed.
     MembersBehindNames,
+    OnceCell<YieldsByGenerator>,
 );
+
+type YieldsByGenerator = FxHashMap<FnId, Vec<(ExprId, bool)>>;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 enum MemberName {
@@ -629,6 +677,25 @@ fn grouped_by_name(mut written: Vec<(Atom, ExprId)>) -> Vec<(Atom, ExprId)> {
 }
 
 impl WrittenNames {
+    fn yields_of(&self, hir: &File<'_>, bound: &Bound<'_>, generator: FnId) -> &[(ExprId, bool)] {
+        let by_generator = self.9.get_or_init(|| {
+            let mut by_generator = YieldsByGenerator::default();
+            for (written, e) in hir.exprs.iter().zip((0..).map(ExprId)) {
+                if let ExprKind::Yield { value, star } = written.kind
+                    && value.is_some()
+                    && let Some(function) = find_function_of_expression(bound, e)
+                {
+                    by_generator
+                        .entry(function)
+                        .or_default()
+                        .push((value, star));
+                }
+            }
+            by_generator
+        });
+        by_generator.get(&generator).map_or(&[], Vec::as_slice)
+    }
+
     /// The same names, with nothing found out about them.
     pub(super) fn of_same_file(&self) -> WrittenNames {
         WrittenNames {
@@ -703,6 +770,8 @@ enum FollowedKey {
     Expr(ExprId),
     Symbol(SymbolId),
     Property(ExprId, Atom),
+    /// All that the object literal holds.
+    AnyProperty(ExprId),
     /// The name of a method, and the place of its argument. `None` for a setter.
     Passed(Atom, Option<u32>),
 }
@@ -712,6 +781,7 @@ struct Followed {
     values: Option<Values>,
     open_parameter: Option<OpenParameter>,
     reads_data_file: bool,
+    meets_stand_in: bool,
 }
 
 /// The shallowest variable and function in progress that an evaluation has met.
@@ -751,6 +821,7 @@ struct FollowerMode {
     follows_key: bool,
     keeps_known_alternatives: bool,
     skips_reassigned_bindings: bool,
+    follows_bindings_assigned_once: bool,
     trusts_import_meta: bool,
     follows_fields: bool,
     reads_other_files: bool,
@@ -768,19 +839,48 @@ struct Findings {
     asked_who_takes: FxHashMap<(ExprId, u32), bool>,
     objects_asked_whether_their_functions_see_them:
         FxHashMap<ExprId, Option<Rc<FxHashSet<Vec<u8>>>>>,
-    stored_under_keys: FxHashMap<ExprId, Vec<(Vec<u8>, ExprId)>>,
+    stored_under_keys: FxHashMap<ExprId, StoredUnderKeys>,
     stores_known: FxHashSet<(ExprId, ExprId)>,
-    members_of_objects: FxHashMap<ExprId, MembersOfObject>,
+    /// The object literals that are followed as another one.
+    joined_into: FxHashMap<ExprId, ExprId>,
+    /// The literals that were joined into each of those.
+    joined_from: FxHashMap<ExprId, Vec<ExprId>>,
+    stores_split: FxHashMap<SymbolId, Rc<StoresOfVariable>>,
+    /// By the object literal, and whether what is passed is followed.
+    written_by_key: FxHashMap<(ExprId, bool), Option<Rc<WrittenByKey>>>,
     /// The expressions that were left where following this used them all up.
     ran_out_from: FxHashMap<(u32, FollowedKey), u32>,
     calls_of_resolvers: RefCell<FxHashMap<Vec<u8>, CallsUnderName>>,
     passed_spent: u32,
+    /// The parameters that the findings were made from. They don't hold for a caller that is the stand-in for one of them.
+    met_parameters: FxHashSet<SymbolId>,
 }
 
-#[derive(Clone)]
-struct MembersOfObject {
-    by_key: Option<Rc<FxHashMap<Vec<u8>, Vec<ExprId>>>>,
-    stores: usize,
+/// What an object literal writes, as far as its syntax and constants tell.
+#[derive(Default)]
+struct WrittenByKey {
+    /// The place among the properties and the value of the last one under each key.
+    by_key: FxHashMap<Vec<u8>, (usize, ExprId)>,
+    /// The place, the key and the value of those whose key isn't a constant.
+    computed: Vec<(usize, ExprId, ExprId)>,
+}
+
+#[derive(Default)]
+struct StoredUnderKeys {
+    in_order: Vec<(Vec<u8>, ExprId)>,
+    by_key: FxHashMap<Vec<u8>, Vec<ExprId>>,
+}
+
+/// The stores into a variable.
+struct StoresOfVariable {
+    /// The object literals that are only reachable through the variable.
+    objects: Vec<Held>,
+    /// The other object literals.
+    objects_passed_elsewhere: Vec<ExprId>,
+    /// The indices of the other stores.
+    others: Vec<usize>,
+    /// The declarations behind the first one are `var name;`.
+    has_empty_redeclarations: bool,
 }
 
 #[derive(Default)]
@@ -806,11 +906,14 @@ struct Follower<'i, 'a, 's> {
     takes_all_as_written: bool,
     keeps_known_alternatives: bool,
     skips_reassigned_bindings: bool,
+    follows_bindings_assigned_once: bool,
     trusts_import_meta: bool,
     follows_fields: bool,
     /// The argument is a list, and what is asked for is what it holds.
     needs_elements: bool,
     has_read_data_file: Cell<bool>,
+    /// The last read was of many objects, each of whose properties is kept.
+    has_read_kept_objects: Cell<bool>,
     findings_of_file: Option<&'i FindingsOfFile>,
     findings: Findings,
     followed: FxHashMap<(u32, FollowedKey), Followed>,
@@ -818,6 +921,7 @@ struct Follower<'i, 'a, 's> {
     unchecked: Vec<SymbolId>,
     not_kept_since: Vec<SymbolId>,
     stored_since: Vec<(ExprId, ExprId)>,
+    joined_since: Vec<ExprId>,
     met_in_progress: MetInProgress,
     visited: FxHashSet<FollowedKey>,
     revisits_left: u32,
@@ -834,7 +938,7 @@ struct Follower<'i, 'a, 's> {
     passed_left: u32,
     is_following_passed: bool,
     failed_while_passed: FxHashSet<(u32, FollowedKey)>,
-    found_while_passed: FxHashMap<ExprId, Option<Values>>,
+    found_while_passed: FxHashMap<ExprId, (Option<Values>, bool)>,
     followed_while_in_progress: FxHashMap<(u32, FollowedKey), (Followed, u128)>,
     functions_in_progress: Vec<FnId>,
     /// Each was reached from the previous one by evaluating only expressions of that call.
@@ -845,9 +949,13 @@ struct Follower<'i, 'a, 's> {
     follows_key: bool,
     folder: Folder,
     open_parameters: Vec<OpenParameter>,
-    stand_in: Option<SymbolId>,
-    stand_in_property: Option<Atom>,
+    stand_in: Option<StandIn>,
+    has_met_stand_in: Cell<bool>,
+    /// The findings hold for this stand-in only.
+    findings_need_stand_in: bool,
     asked_who_takes: FxHashMap<(ExprId, u32), bool>,
+    /// What `values_of_objects_passed_elsewhere` found, for as long as the answers in `asked_who_takes` stand.
+    objects_passed_elsewhere: FxHashMap<SymbolId, Values>,
     asked_while_open: Vec<(ExprId, u32)>,
     shallowest_being_asked: FxHashMap<ExprId, u32>,
     functions_whose_answers_are_asked: Vec<(FnId, u32)>,
@@ -861,6 +969,12 @@ struct CallsUnderName {
 
 const STAND_IN: &[u8] = b"\0";
 
+#[derive(Copy, Clone)]
+struct StandIn {
+    parameter: SymbolId,
+    property: Option<Atom>,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Folder {
     OfFile,
@@ -868,14 +982,21 @@ pub(super) enum Folder {
     OfCaller,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum FoundForm {
+    Written,
+    FromOwnDirectory,
+    Resolved(ResolvedForm),
+}
+
 pub(super) struct Found {
     pub(super) alternatives: Vec<ImportSpecifier>,
-    pub(super) start_at_own_directory: bool,
-    pub(super) resolved_form: Option<ResolvedForm>,
+    pub(super) form: FoundForm,
     pub(super) is_from_data_file: bool,
 }
 
 impl<'i, 'a, 's> Follower<'i, 'a, 's> {
+    #[inline(never)]
     fn new(
         inputs: &'i ScanInputs<'a, 's>,
         written_names: &'i WrittenNames,
@@ -893,10 +1014,12 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             takes_all_as_written: false,
             keeps_known_alternatives: false,
             skips_reassigned_bindings: false,
+            follows_bindings_assigned_once: false,
             trusts_import_meta: false,
             follows_fields: false,
             needs_elements: false,
             has_read_data_file: Cell::new(false),
+            has_read_kept_objects: Cell::new(false),
             findings_of_file: None,
             findings: Findings::default(),
             followed: FxHashMap::default(),
@@ -904,6 +1027,7 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             unchecked: Vec::new(),
             not_kept_since: Vec::new(),
             stored_since: Vec::new(),
+            joined_since: Vec::new(),
             met_in_progress: MetInProgress::NONE,
             visited: FxHashSet::default(),
             revisits_left: max_revisited_expressions(inputs.hir, written_names.5.get()),
@@ -928,8 +1052,10 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             folder,
             open_parameters: Vec::new(),
             stand_in: None,
-            stand_in_property: None,
+            has_met_stand_in: Cell::new(false),
+            findings_need_stand_in: false,
             asked_who_takes: FxHashMap::default(),
+            objects_passed_elsewhere: FxHashMap::default(),
             asked_while_open: Vec::new(),
             shallowest_being_asked: FxHashMap::default(),
             functions_whose_answers_are_asked: Vec::new(),
@@ -957,7 +1083,7 @@ pub(super) fn find_texts_of_key(
     let mut texts: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(values.len());
     for value in values {
         let mut text = match value {
-            Held::Text(text) if text.is_file_url => return None,
+            Held::Text(text) if text.origin == TextOrigin::OwnDirectoryUrl => return None,
             Held::Text(text) | Held::Resolved(text, _) | Held::Url(text) => text,
             Held::Primitive(_) => continue,
             _ => return None,
@@ -1155,13 +1281,20 @@ pub(super) fn find_known_load_names(
     data_file_queries: &AskedOfDataFiles,
     argument: ExprId,
     findings_of_file: &FindingsOfFile,
-) -> Option<Found> {
-    let folder = Folder::OfFile;
-    let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
-    follower.keeps_known_alternatives = true;
-    follower.skips_reassigned_bindings = true;
-    follower.findings_of_file = Some(findings_of_file);
-    find_alternatives_with(&mut follower, argument)
+) -> Vec<Found> {
+    let find_names = |follows_bindings_assigned_once| {
+        let folder = Folder::OfFile;
+        let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
+        follower.keeps_known_alternatives = true;
+        follower.skips_reassigned_bindings = true;
+        follower.follows_bindings_assigned_once = follows_bindings_assigned_once;
+        follower.findings_of_file = Some(findings_of_file);
+        find_alternatives_apart(&mut follower, argument)
+    };
+    // What such a binding holds may make the rest unknown: `path.join(folder ?? __dirname, "a.js")`.
+    let mut found = find_names(true);
+    found.extend(find_names(false));
+    found
 }
 
 /// `mention` names a parameter. What `argument` is where that, or its `property`, holds the `import.meta.url` of the file that calls: the own directory is that file's.
@@ -1172,16 +1305,41 @@ pub(super) fn find_caller_relative_alternatives(
     argument: ExprId,
     mention: ExprId,
     property: Option<Atom>,
+    findings_of_file: &FindingsOfFile,
 ) -> Option<Found> {
     let Binding::Symbol(parameter) = inputs.bound.binding(mention) else {
         return None;
     };
+    let folder = Folder::OfFile;
+    let of_any_caller = Follower::new(inputs, written_names, data_file_queries, false, folder);
     let folder = Folder::OfCaller;
     let mut follower = Follower::new(inputs, written_names, data_file_queries, false, folder);
-    follower.stand_in = Some(parameter);
-    follower.stand_in_property = property;
+    follower.stand_in = Some(StandIn {
+        parameter,
+        property,
+    });
     follower.keeps_known_alternatives = true;
-    find_alternatives_with(&mut follower, argument)
+    let mode = follower.mode();
+    let mut findings = findings_of_file.0.borrow_mut();
+    let kept_as_written = match findings.get(&of_any_caller.mode()) {
+        Some(of_any_caller) if !findings.contains_key(&mode) => {
+            of_any_caller.kept_as_written.clone()
+        }
+        _ => FxHashSet::default(),
+    };
+    let of_callers = findings.entry(mode).or_default();
+    of_callers.kept_as_written.extend(kept_as_written);
+    of_callers.passed_spent = 0;
+    match of_callers.met_parameters.contains(&parameter) {
+        true => (follower.findings.kept_as_written).clone_from(&of_callers.kept_as_written),
+        false => follower.findings_of_file = Some(findings_of_file),
+    }
+    drop(findings);
+    let found = find_alternatives_with(&mut follower, argument);
+    if follower.findings_need_stand_in && follower.findings_of_file.is_some() {
+        findings_of_file.0.borrow_mut().remove(&mode);
+    }
+    found
 }
 
 /// Methods of a list that hand each element to their callback.
@@ -1261,13 +1419,17 @@ pub(super) fn find_path_around_parameter(
         return None;
     };
     let mut follower = Follower::new(inputs, written_names, &asked, false, Folder::OfFile);
-    follower.stand_in = Some(parameter);
+    follower.stand_in = Some(StandIn {
+        parameter,
+        property: None,
+    });
     let found = find_alternatives_with(&mut follower, path)?;
-    let (&[ImportSpecifier::Constant(text)], None, false) = (
-        &found.alternatives[..],
-        found.resolved_form,
-        found.is_from_data_file,
-    ) else {
+    let (
+        &[ImportSpecifier::Constant(text)],
+        FoundForm::Written | FoundForm::FromOwnDirectory,
+        false,
+    ) = (&found.alternatives[..], found.form, found.is_from_data_file)
+    else {
         return None;
     };
     let text = inputs.atoms.bytes(text);
@@ -1280,7 +1442,7 @@ pub(super) fn find_path_around_parameter(
         mention,
         start: start.to_vec(),
         end: end.to_vec(),
-        starts_at_own_directory: found.start_at_own_directory,
+        starts_at_own_directory: found.form == FoundForm::FromOwnDirectory,
     })
 }
 
@@ -1308,7 +1470,7 @@ fn find_alternatives_among(
     let mut forms: Vec<Option<ResolvedForm>> = Vec::with_capacity(values.len());
     for value in values {
         let (text, form) = match value {
-            Held::Text(text) if text.is_file_url => {
+            Held::Text(text) if text.origin == TextOrigin::OwnDirectoryUrl => {
                 let is_plain = |part: &[u8]| !part.iter().any(|byte| b"%?#".contains(byte));
                 if !is_plain(&text.start) || !text.end.as_deref().is_none_or(is_plain) {
                     return None;
@@ -1328,23 +1490,29 @@ fn find_alternatives_among(
     if forms.iter().any(|&form| form != resolved_form) {
         return None;
     }
-    let start_at_own_directory = match resolved_form {
-        Some(_) => false,
-        None => texts.first()?.starts_at_own_directory,
+    let form = match resolved_form {
+        Some(form) => FoundForm::Resolved(form),
+        None if texts.first()?.starts_at_own_directory() => FoundForm::FromOwnDirectory,
+        None => FoundForm::Written,
     };
-    if inputs.decisions.is_path_from_own_directory(argument) && !start_at_own_directory {
+    if inputs.decisions.is_path_from_own_directory(argument) && form != FoundForm::FromOwnDirectory
+    {
         return None;
     }
     let mut alternatives: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(texts.len());
     for mut text in texts {
         let is_below_folder =
             text.start.starts_with(b"./") || text.end.is_none() && text.start == b".";
-        if resolved_form.is_none() && text.starts_at_own_directory != start_at_own_directory
-            || text.starts_at_own_directory && !is_below_folder
-        {
+        let starts_unlike_first = match form {
+            FoundForm::Written => text.starts_at_own_directory(),
+            FoundForm::FromOwnDirectory => !text.starts_at_own_directory(),
+            FoundForm::Resolved(_) => false,
+        };
+        if starts_unlike_first || text.starts_at_own_directory() && !is_below_folder {
             return None;
         }
-        let is_asked_of_resolver = resolved_form.is_some() && !inputs.hir.runs_beside_loader;
+        let is_asked_of_resolver =
+            matches!(form, FoundForm::Resolved(_)) && !inputs.hir.runs_beside_loader;
         if is_asked_of_resolver && text.start.starts_with(b"./../") {
             text.start.drain(..2);
         }
@@ -1372,8 +1540,7 @@ fn find_alternatives_among(
     });
     Some(Found {
         alternatives: alternatives.collect(),
-        start_at_own_directory,
-        resolved_form,
+        form,
         is_from_data_file: follower.has_read_data_file.get(),
     })
 }
@@ -1385,6 +1552,7 @@ impl Follower<'_, '_, '_> {
             follows_key: self.follows_key,
             keeps_known_alternatives: self.keeps_known_alternatives,
             skips_reassigned_bindings: self.skips_reassigned_bindings,
+            follows_bindings_assigned_once: self.follows_bindings_assigned_once,
             trusts_import_meta: self.trusts_import_meta,
             follows_fields: self.follows_fields,
             reads_other_files: self.other_file_queries.is_some(),
@@ -1415,6 +1583,7 @@ impl Follower<'_, '_, '_> {
 
     fn values_once_settled(&mut self, argument: ExprId) -> Option<Values> {
         loop {
+            let joined_before = self.joined_since.len();
             self.passed_left = EXPRESSIONS_FOLLOWED_IN_ANY_FILE;
             self.failed_while_passed.clear();
             self.found_while_passed.clear();
@@ -1422,15 +1591,23 @@ impl Follower<'_, '_, '_> {
                 true => self.values_of_elements(argument),
                 false => self.values_of(argument),
             };
+            if self.joined_since.len() != joined_before && !self.was_ever_exhausted.get() {
+                self.forget_assumptions();
+                self.unchecked.clear();
+                continue;
+            }
             let known_before = (self.not_kept_since.len(), self.stored_since.len());
             while let Some(symbol) = self.unchecked.pop() {
+                self.has_met_stand_in.set(false);
                 if !self.is_kept_as_written(symbol)
                     && self.findings.not_kept_as_written.insert(symbol)
                 {
                     self.not_kept_since.push(symbol);
                 }
+                self.note_finding();
             }
-            let is_settled = (self.not_kept_since.len(), self.stored_since.len()) == known_before;
+            let is_settled = (self.not_kept_since.len(), self.stored_since.len()) == known_before
+                && self.joined_since.len() == joined_before;
             if self.was_ever_exhausted.get() {
                 self.forget_unsettled();
                 // What was taken to be kept as written needs no proof there.
@@ -1452,6 +1629,7 @@ impl Follower<'_, '_, '_> {
         self.followed.clear();
         self.kept_as_written.clear();
         self.asked_who_takes.clear();
+        self.objects_passed_elsewhere.clear();
         self.findings
             .objects_asked_whether_their_functions_see_them
             .clear();
@@ -1459,11 +1637,13 @@ impl Follower<'_, '_, '_> {
 
     fn settle(&mut self) {
         let findings = &mut self.findings;
-        findings.followed.extend(self.followed.drain());
+        let followed = self.followed.drain();
+        (findings.followed).extend(followed.filter(|it| !it.1.meets_stand_in));
         (findings.kept_as_written).extend(self.kept_as_written.drain());
         (findings.asked_who_takes).extend(self.asked_who_takes.drain());
         self.not_kept_since.clear();
         self.stored_since.clear();
+        self.joined_since.clear();
     }
 
     fn forget_unsettled(&mut self) {
@@ -1473,11 +1653,23 @@ impl Follower<'_, '_, '_> {
         }
         for (literal, value) in self.stored_since.drain(..).rev() {
             self.findings.stores_known.remove(&(literal, value));
-            if let Some(stored) = self.findings.stored_under_keys.get_mut(&literal) {
-                stored.pop();
+            if let Some(stored) = self.findings.stored_under_keys.get_mut(&literal)
+                && let Some((key, _)) = stored.in_order.pop()
+                && let Some(values) = stored.by_key.get_mut(&key)
+            {
+                values.pop();
             }
-            self.findings.members_of_objects.remove(&literal);
         }
+        // They stay joined, with the properties that each is written with.
+        for literal in std::mem::take(&mut self.joined_since) {
+            if let Some(&into) = self.findings.joined_into.get(&literal) {
+                let written = self.find_plain_properties(literal).unwrap_or_default();
+                for (key, value) in written {
+                    self.add_store(into, &key, value);
+                }
+            }
+        }
+        self.stored_since.clear();
     }
 
     fn text_of(&self, constant: Constant) -> Option<Text> {
@@ -1514,8 +1706,10 @@ impl Follower<'_, '_, '_> {
                 Some(Text {
                     start,
                     end: None,
-                    starts_at_own_directory: true,
-                    is_file_url: *form != ResolvedForm::Path,
+                    origin: match form {
+                        ResolvedForm::Path => TextOrigin::OwnDirectory,
+                        ResolvedForm::Url | ResolvedForm::UrlObject => TextOrigin::OwnDirectoryUrl,
+                    },
                 })
             }
             _ => {
@@ -1575,8 +1769,10 @@ impl Follower<'_, '_, '_> {
         let known = answers[at.ok()?];
         self.data_file_queries.0.borrow_mut().push(asked);
         Some(Held::Text(Text {
-            starts_at_own_directory: true,
-            is_file_url: form == ResolvedForm::Url,
+            origin: match form {
+                ResolvedForm::Url => TextOrigin::OwnDirectoryUrl,
+                ResolvedForm::Path | ResolvedForm::UrlObject => TextOrigin::OwnDirectory,
+            },
             ..Text::whole(atoms.bytes(known.text))
         }))
     }
@@ -1589,6 +1785,10 @@ impl Follower<'_, '_, '_> {
 
     fn is_dead(&self, e: ExprId) -> bool {
         self.inputs.decisions.is_dead_expr(e)
+    }
+
+    fn note_finding(&mut self) {
+        self.findings_need_stand_in |= self.has_met_stand_in.get();
     }
 
     fn note_run_out(&self) {
@@ -1657,13 +1857,16 @@ impl Follower<'_, '_, '_> {
     /// What has no values without what is passed. Each expression is tried once.
     fn values_passed_to(&mut self, e: ExprId) -> Option<Values> {
         if let Some(found) = self.found_while_passed.get(&e) {
-            return found.clone();
+            self.has_met_stand_in
+                .set(self.has_met_stand_in.get() || found.1);
+            return found.0.clone();
         }
         let values = self.follow_passed(&mut |follower| follower.values_of_written(e));
         let is_itself = |value: &Held| matches!(value, Held::Itself(_) | Held::BelowItself(_));
         let is_apart = values.as_ref().is_none_or(|it| !it.iter().any(is_itself));
         if is_apart && self.calls_in_progress.is_empty() {
-            self.found_while_passed.insert(e, values.clone());
+            let found = (values.clone(), self.has_met_stand_in.get());
+            self.found_while_passed.insert(e, found);
         }
         values
     }
@@ -1718,6 +1921,7 @@ impl Follower<'_, '_, '_> {
 
     fn follow_once(&mut self, key: (u32, FollowedKey), mention: ExprId) -> Option<Values> {
         if self.is_following_passed && self.failed_while_passed.contains(&key) {
+            self.has_met_stand_in.set(self.stand_in.is_some());
             return None;
         }
         // What has no values may have some of what is passed.
@@ -1728,6 +1932,9 @@ impl Follower<'_, '_, '_> {
             if followed.reads_data_file {
                 self.has_read_data_file.set(true);
             }
+            if followed.meets_stand_in {
+                self.has_met_stand_in.set(true);
+            }
             return followed.values.clone();
         }
         if self.count_open_questions() == 0
@@ -1737,6 +1944,9 @@ impl Follower<'_, '_, '_> {
             self.open_parameters.extend(followed.open_parameter);
             if followed.reads_data_file {
                 self.has_read_data_file.set(true);
+            }
+            if followed.meets_stand_in {
+                self.has_met_stand_in.set(true);
             }
             self.met_in_progress.places |= met;
             return followed.values.clone();
@@ -1765,14 +1975,18 @@ impl Follower<'_, '_, '_> {
         let met_before = std::mem::replace(&mut self.met_in_progress, MetInProgress::NONE);
         let had_run_out = self.has_run_out.replace(false);
         let did_read_data_file = self.has_read_data_file.replace(false);
+        let had_met_stand_in = self.has_met_stand_in.replace(false);
+        let did_read_kept_objects = self.has_read_kept_objects.replace(false);
         let values = match key.1 {
             FollowedKey::Expr(written) => self.values_of_written(written),
             FollowedKey::Symbol(symbol) => self.values_of_symbol(mention, symbol),
             FollowedKey::Property(literal, key) => self.values_of_property(literal, key),
+            FollowedKey::AnyProperty(literal) => self.values_of_any_property(literal),
             FollowedKey::Passed(member, place) => self.values_passed_under_member(member, place),
         };
         let values =
             values.filter(|it| !self.is_following_passed || it.len() <= MOST_VALUES_JOINED);
+        let values = values.map(|it| self.join_objects(it));
         let met = self.met_in_progress;
         let met_around = match variables < MetInProgress::DEEPEST {
             true => met.places & ((1 << variables) - 1),
@@ -1783,11 +1997,21 @@ impl Follower<'_, '_, '_> {
         let is_asking = !self.needs_no_contents_proof()
             && (!self.asked_while_open.is_empty()
                 || !self.functions_whose_answers_are_asked.is_empty());
-        if met.function >= functions && !self.has_run_out.get() && !is_asking {
+        // What is made of properties that are kept is made of them again instead of being kept for each expression that reads it.
+        let is_read_again = self.has_read_kept_objects.replace(did_read_kept_objects)
+            && self.reads_member(key.1)
+            && values
+                .as_ref()
+                .is_some_and(|it| it.len() > MOST_VALUES_KEPT_FOR_READ);
+        if is_read_again {
+            self.visited.remove(&key.1);
+        }
+        if met.function >= functions && !self.has_run_out.get() && !is_asking && !is_read_again {
             let followed = Followed {
                 values: values.clone(),
                 open_parameter: self.open_parameters.get(opened).copied(),
                 reads_data_file: self.has_read_data_file.get(),
+                meets_stand_in: self.has_met_stand_in.get(),
             };
             match depends_only_on_itself {
                 true => {
@@ -1796,7 +2020,11 @@ impl Follower<'_, '_, '_> {
                 false => self.keep_while_in_progress(key, followed, met_around),
             }
         }
-        if depends_only_on_itself && self.expressions_left.get() == 0 && !self.is_following_passed {
+        if depends_only_on_itself
+            && self.expressions_left.get() == 0
+            && !self.is_following_passed
+            && !self.has_met_stand_in.get()
+        {
             let left = self.findings.ran_out_from.entry(key).or_default();
             *left = left_before.max(*left);
         }
@@ -1810,7 +2038,14 @@ impl Follower<'_, '_, '_> {
         self.has_run_out.set(had_run_out || self.has_run_out.get());
         self.has_read_data_file
             .set(did_read_data_file || self.has_read_data_file.get());
+        self.has_met_stand_in
+            .set(had_met_stand_in || self.has_met_stand_in.get());
         values
+    }
+
+    fn reads_member(&self, key: FollowedKey) -> bool {
+        matches!(key, FollowedKey::Expr(e)
+            if matches!(expr_kind(self.inputs.hir, e), Some(ExprKind::Dot { .. } | ExprKind::Index { .. })))
     }
 
     /// What `e` holds wherever it stands.
@@ -1829,7 +2064,7 @@ impl Follower<'_, '_, '_> {
         }
         if self.names_own_directory(e) {
             return Some(Held::Text(Text {
-                starts_at_own_directory: true,
+                origin: TextOrigin::OwnDirectory,
                 ..Text::whole(b".")
             }));
         }
@@ -1953,7 +2188,10 @@ impl Follower<'_, '_, '_> {
             ExprKind::New(call) => self.values_of_new_url(hir[call]),
             ExprKind::TaggedTemplate(call) => self.values_of_raw_template(call),
             ExprKind::Array(items) => self.values_of_list(items),
-            ExprKind::Object(_) => Some(vec![Held::Object(e)]),
+            ExprKind::Object(_) => {
+                let joined = self.findings.joined_into.get(&e);
+                Some(vec![Held::Object(joined.copied().unwrap_or(e))])
+            }
             ExprKind::Fn(function) => Some(vec![Held::Function(function)]),
             ExprKind::ImportMeta if self.trusts_import_meta && self.folder == Folder::OfFile => {
                 Some(vec![Held::ImportMeta])
@@ -2029,15 +2267,21 @@ impl Follower<'_, '_, '_> {
             Folder::OfCaller => return false,
         }
         if is_free_common_js(hir, bound, e, CommonJsVariable::Dirname) {
-            return !may_be_modified(hir, bound, CommonJsVariable::Dirname);
+            return !self.may_be_modified(CommonJsVariable::Dirname);
         }
         if let Some(ExprKind::Call(call)) = expr_kind(hir, e) {
             let call = hir[call];
-            return call.args.len() == 1
-                && self.find_export_of(call.callee, &[b"path", b"node:path"])
-                    == Some(known::meta_dirname)
-                && (names_own_file(hir, bound, hir.id_at(call.args, 0))
-                    || self.names_own_module_by(hir.id_at(call.args, 0), known::meta_filename));
+            if call.args.len() != 1
+                || self.find_export_of(call.callee, &[b"path", b"node:path"])
+                    != Some(known::meta_dirname)
+            {
+                return false;
+            }
+            let file = hir.id_at(call.args, 0);
+            return names_own_file(hir, bound, file)
+                || self.names_own_module_by(file, known::meta_filename)
+                || is_free_common_js(hir, bound, file, CommonJsVariable::Filename)
+                    && !self.may_be_modified(CommonJsVariable::Filename);
         }
         if self.names_own_module_by(e, known::path) {
             return true;
@@ -2068,18 +2312,26 @@ impl Follower<'_, '_, '_> {
             && matches!(expr_kind(hir, hir.skip_type_assertions(e)), Some(ExprKind::Dot { obj, name, chain: Chain::No, .. })
                 if name == property
                     && is_free_common_js(hir, bound, hir.skip_type_assertions(obj), CommonJsVariable::Module))
-            && !may_be_modified(hir, bound, CommonJsVariable::Module)
+            && !self.may_be_modified(CommonJsVariable::Module)
+    }
+
+    fn may_be_modified(&self, variable: CommonJsVariable) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        match self.follows_bindings_assigned_once {
+            true => is_declared_or_assigned(bound, variable),
+            false => may_be_modified(hir, bound, variable),
+        }
     }
 
     fn find_own_file(&self, e: ExprId) -> Option<Text> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
-        let is_file_url = if is_free_common_js(hir, bound, e, CommonJsVariable::Filename) {
-            if may_be_modified(hir, bound, CommonJsVariable::Filename) {
+        let origin = if is_free_common_js(hir, bound, e, CommonJsVariable::Filename) {
+            if self.may_be_modified(CommonJsVariable::Filename) {
                 return None;
             }
-            false
+            TextOrigin::OwnDirectory
         } else if self.names_own_module_by(e, known::meta_filename) {
-            false
+            TextOrigin::OwnDirectory
         } else {
             let Some(ExprKind::Dot {
                 obj,
@@ -2099,11 +2351,13 @@ impl Follower<'_, '_, '_> {
             if !is_of_import_meta || !is_own_file || self.import_meta_may_be_modified() {
                 return None;
             }
-            name == known::url
+            match name {
+                known::url => TextOrigin::OwnDirectoryUrl,
+                _ => TextOrigin::OwnDirectory,
+            }
         };
         Some(Text {
-            starts_at_own_directory: true,
-            is_file_url,
+            origin,
             ..Text::whole(&self.spell_own_file()?)
         })
     }
@@ -2433,7 +2687,7 @@ impl Follower<'_, '_, '_> {
                     _ => None,
                 })
                 .collect();
-            mentions.sort_unstable();
+            mentions.sort_numbers();
             mentions
         });
         let first = mentions.partition_point(|it| it.0 < symbol);
@@ -2450,18 +2704,24 @@ impl Follower<'_, '_, '_> {
         let Binding::Symbol(symbol) = bound.binding(name) else {
             return None;
         };
-        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some()
-            || bound.is_visible_to_eval(symbol)
-        {
+        // What a direct eval stores is unknown. A load of something else fails as it does without the file.
+        let is_unknown = bound.is_visible_to_eval(symbol) && !self.follows_bindings_assigned_once;
+        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some() || is_unknown {
             return None;
         }
-        if self.stand_in == Some(symbol) {
+        if let Some(stand_in) = self.stand_in
+            && stand_in.parameter == symbol
+        {
+            self.has_met_stand_in.set(true);
             let text = match self.folder {
                 Folder::OfFile | Folder::WorkingDirectory => Text::whole(STAND_IN),
-                Folder::OfCaller if self.stand_in_property.is_some() => return None,
+                Folder::OfCaller if stand_in.property.is_some() => return None,
                 Folder::OfCaller => caller_url_placeholder(),
             };
             return Some(vec![Held::Text(text)]);
+        }
+        if self.stand_in.is_some() && bound.binding_kind(symbol) == BindingKind::Parameter {
+            self.findings.met_parameters.insert(symbol);
         }
         let mut in_progress = self.places_in_progress.iter();
         if let Some(place) = in_progress.position(|it| it.place == Place::Variable(symbol)) {
@@ -2602,16 +2862,12 @@ impl Follower<'_, '_, '_> {
                     Some(vec![Held::FunctionOfOs(export)])
                 }
                 Some((specifier, export)) => {
-                    let namespace = (specifier, &[][..], true);
+                    let place = DataPlace::Namespace;
                     Some(vec![match export {
                         Some(export) => {
-                            self.read_data_file(namespace, self.inputs.atoms.bytes(export))
+                            self.read_data_file(specifier, &place, self.inputs.atoms.bytes(export))
                         }
-                        None => Held::Data {
-                            specifier,
-                            path: Vec::new(),
-                            is_namespace: true,
-                        },
+                        None => Held::Data { specifier, place },
                     }])
                 }
                 _ => None,
@@ -2836,32 +3092,33 @@ impl Follower<'_, '_, '_> {
         all.all
     }
 
-    /// The name by which an object's `function` is called, and whether it is a setter.
-    fn find_member_name_of(&self, function: FnId) -> Option<(Atom, bool)> {
+    fn find_member_name_of(&self, function: FnId) -> Option<MemberFunction> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         match bound.fns[function.idx()].owner {
             FnOwner::Member(member) => match (hir[member].kind, hir[member].key) {
-                (MemberKind::Method, PropKey::Name(name)) => Some((name, false)),
-                (MemberKind::Setter, PropKey::Name(name)) => Some((name, true)),
+                (MemberKind::Method, PropKey::Name(name)) => Some(MemberFunction::Method(name)),
+                (MemberKind::Setter, PropKey::Name(name)) => Some(MemberFunction::Setter(name)),
                 _ => None,
             },
             FnOwner::Expr(written) => match bound.parent_of_expr(self.outermost_cast(written)) {
                 Parent::Prop(id) => match (hir[id].kind, hir.runtime_property_key(id)) {
-                    (PropKind::Init | PropKind::Method, PropKey::Name(name)) => Some((name, false)),
-                    (PropKind::Setter, PropKey::Name(name)) => Some((name, true)),
+                    (PropKind::Init | PropKind::Method, PropKey::Name(name)) => {
+                        Some(MemberFunction::Method(name))
+                    }
+                    (PropKind::Setter, PropKey::Name(name)) => Some(MemberFunction::Setter(name)),
                     _ => None,
                 },
                 Parent::Expr(assignment) => match hir[assignment].kind {
                     ExprKind::Assign {
                         op: None, target, ..
                     } => match hir.member_key(hir.skip_type_assertions(target))? {
-                        (_, MemberKey::Name(name)) => Some((name, false)),
+                        (_, MemberKey::Name(name)) => Some(MemberFunction::Method(name)),
                         _ => None,
                     },
                     _ => None,
                 },
                 Parent::MemberInit(member) => match hir[member].key {
-                    PropKey::Name(name) => Some((name, false)),
+                    PropKey::Name(name) => Some(MemberFunction::Method(name)),
                     _ => None,
                 },
                 _ => None,
@@ -2876,10 +3133,9 @@ impl Follower<'_, '_, '_> {
             return None;
         }
         let (function, place, path) = self.find_followed_parameter(name)?;
-        let (member, is_setter) = self.find_member_name_of(function)?;
-        let place = match is_setter {
-            true => None,
-            false => Some(u32::try_from(place).ok()?),
+        let (member, place) = match self.find_member_name_of(function)? {
+            MemberFunction::Setter(member) => (member, None),
+            MemberFunction::Method(member) => (member, Some(u32::try_from(place).ok()?)),
         };
         let calls = std::mem::take(&mut self.calls_in_progress);
         let passed = self.follow_once((0, FollowedKey::Passed(member, place)), name);
@@ -3078,12 +3334,25 @@ impl Follower<'_, '_, '_> {
         })
     }
 
+    fn is_assigned_once(&self, symbol: SymbolId) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let &[Decl::Var(pattern)] = bound.symbol(symbol).decls else {
+            return false;
+        };
+        let is_initialized = bound.pat_parent[pattern.idx()].initializer(hir).is_some();
+        bound.stores_to(symbol).len() + usize::from(is_initialized) == 1
+    }
+
     fn values_of_variable(&mut self, symbol: SymbolId) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_followed = match bound.binding_stability(symbol) {
             BindingStability::Stable => true,
             BindingStability::Stored | BindingStability::NotInitializedOnce => {
                 !self.skips_reassigned_bindings
+                    || self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
+            }
+            BindingStability::VisibleToEval => {
+                self.follows_bindings_assigned_once && self.is_assigned_once(symbol)
             }
             _ => false,
         };
@@ -3120,19 +3389,46 @@ impl Follower<'_, '_, '_> {
                 Distinct::from(declared.or_else(|| skips_unknown.then(Values::new))?)
             }
         };
-        for declaration in declared_again {
-            let &Decl::Var(pattern) = declaration else {
-                return None;
-            };
-            for value in self.values_of_declaration(symbol, pattern)? {
-                add(&mut values, value);
+        let split = match overwriting {
+            None => Some(self.split_stores(symbol, declared_again)),
+            Some(_) => None,
+        };
+        if split.as_ref().is_some_and(|it| it.has_empty_redeclarations) {
+            add(&mut values, Held::Primitive(Constant::Undefined));
+        } else {
+            for declaration in declared_again {
+                let &Decl::Var(pattern) = declaration else {
+                    return None;
+                };
+                for value in self.values_of_declaration(symbol, pattern)? {
+                    add(&mut values, value);
+                }
             }
         }
         if bound.binding_kind(symbol) == BindingKind::Var && overwriting.is_none() {
             add(&mut values, Held::Primitive(Constant::Undefined));
         }
+        // A load sees what its path is made of, not what was there before.
+        if self.follows_bindings_assigned_once && self.is_assigned_once(symbol) {
+            let held = values.all.into_iter();
+            let held = held.filter(|it| *it != Held::Primitive(Constant::Undefined));
+            values = Distinct::from(held.collect::<Values>());
+        }
         let mut appended: Vec<(ExprId, ExprId)> = Vec::new();
-        for store in bound.stores_to(symbol) {
+        let all_stores = bound.stores_to(symbol);
+        let followed = match &split {
+            Some(split) => {
+                for object in &split.objects {
+                    add(&mut values, object.clone());
+                }
+                for object in self.values_of_objects_passed_elsewhere(symbol, split)? {
+                    add(&mut values, object);
+                }
+                split.others.clone()
+            }
+            None => (0..all_stores.len()).collect(),
+        };
+        for store in followed.into_iter().map(|it| &all_stores[it]) {
             if self.is_dead(store.target) {
                 continue;
             }
@@ -3188,6 +3484,116 @@ impl Follower<'_, '_, '_> {
         let values = self.add_entries_set(symbol, values.all);
         let values = self.add_pushed_values(symbol, pattern, values)?;
         self.add_values_added_to_set(symbol, values)
+    }
+
+    fn split_stores(&mut self, symbol: SymbolId, declared_again: &[Decl]) -> Rc<StoresOfVariable> {
+        if let Some(split) = self.findings.stores_split.get(&symbol) {
+            return Rc::clone(split);
+        }
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let is_empty = |declaration: &Decl| match *declaration {
+            Decl::Var(pattern) => match bound.pat_parent[pattern.idx()] {
+                PatParent::Var(declaration) => {
+                    let list = bound.parent_of_stmt(bound.var_stmt[declaration.idx()]);
+                    hir[declaration].init.is_none()
+                        && matches!(list, Parent::File | Parent::FnBody(_))
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let mut objects: Distinct<Held> = Distinct::new();
+        let mut objects_passed_elsewhere = Vec::new();
+        let mut others = Vec::new();
+        for (index, store) in bound.stores_to(symbol).iter().enumerate() {
+            let is_plain = matches!(
+                store.kind,
+                StoreKind::Assign
+                    | StoreKind::CompoundAssign(BinOp::Or | BinOp::And | BinOp::Nullish)
+            );
+            let stored = match bound.parent_of_expr(self.outermost_cast(store.target)) {
+                Parent::Expr(assignment) if is_plain => match expr_kind(hir, assignment) {
+                    Some(ExprKind::Assign { value, .. }) => Some(hir.skip_type_assertions(value)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match stored.filter(|&it| matches!(expr_kind(hir, it), Some(ExprKind::Object(_)))) {
+                Some(literal)
+                    if !self.is_dead(store.target)
+                        && !self.is_only_reachable_through(literal, symbol) =>
+                {
+                    objects_passed_elsewhere.push(literal);
+                }
+                Some(literal) if !self.is_dead(store.target) => {
+                    let joined = self.findings.joined_into.get(&literal);
+                    add(
+                        &mut objects,
+                        Held::Object(joined.copied().unwrap_or(literal)),
+                    );
+                }
+                _ => others.push(index),
+            }
+        }
+        let split = Rc::new(StoresOfVariable {
+            objects: objects.all,
+            objects_passed_elsewhere,
+            others,
+            has_empty_redeclarations: !declared_again.is_empty()
+                && declared_again.iter().all(is_empty),
+        });
+        self.findings.stores_split.insert(symbol, Rc::clone(&split));
+        split
+    }
+
+    /// Such as the `{}` in `symbol || (symbol = {})`: whoever gets it has read `symbol`.
+    fn is_only_reachable_through(&self, literal: ExprId, symbol: SymbolId) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let is_symbol =
+            |name: ExprId| bound.binding(hir.skip_type_assertions(name)) == Binding::Symbol(symbol);
+        let Parent::Expr(assignment) = bound.parent_of_expr(self.outermost_cast(literal)) else {
+            return false;
+        };
+        let ExprKind::Assign { op, target, .. } = hir[assignment].kind else {
+            return false;
+        };
+        if !is_symbol(target) {
+            return false;
+        }
+        if matches!(op, Some(BinOp::Or | BinOp::And | BinOp::Nullish)) {
+            return true;
+        }
+        let assigned = self.outermost_cast(assignment);
+        match bound.parent_of_expr(assigned) {
+            Parent::Stmt(statement) => matches!(hir[statement].kind, StmtKind::Expr(_)),
+            Parent::Expr(test) => {
+                matches!(hir[test].kind, ExprKind::Binary { op: BinOp::Or | BinOp::Nullish, left, right }
+                    if right == assigned && is_symbol(left))
+            }
+            _ => false,
+        }
+    }
+
+    fn values_of_objects_passed_elsewhere(
+        &mut self,
+        symbol: SymbolId,
+        stores: &StoresOfVariable,
+    ) -> Option<Values> {
+        let is_known = !self.takes_all_as_written && !self.is_following_passed;
+        if is_known && let Some(values) = self.objects_passed_elsewhere.get(&symbol) {
+            return Some(values.clone());
+        }
+        let mut values = Distinct::new();
+        for &literal in &stores.objects_passed_elsewhere {
+            for value in self.values_of_alternative(literal)? {
+                add(&mut values, value);
+            }
+        }
+        if is_known && !self.has_run_out.get() {
+            self.objects_passed_elsewhere
+                .insert(symbol, values.all.clone());
+        }
+        Some(values.all)
     }
 
     /// What the variable `symbol` holds, if its assignments are made of what it held or its declaration is unknown.
@@ -3288,11 +3694,12 @@ impl Follower<'_, '_, '_> {
         else {
             return None;
         };
-        if let (Some(parameter), &[name]) = (self.stand_in, &path[..])
-            && self.stand_in_property == Some(name)
-            && bound.binding(source) == Binding::Symbol(parameter)
+        if let (Some(stand_in), &[name]) = (self.stand_in, &path[..])
+            && stand_in.property == Some(name)
+            && bound.binding(source) == Binding::Symbol(stand_in.parameter)
             && bound.stores_to(symbol).is_empty()
         {
+            self.has_met_stand_in.set(true);
             return Some(vec![Held::Text(caller_url_placeholder())]);
         }
         let opened = self.open_parameters.len();
@@ -3716,7 +4123,9 @@ impl Follower<'_, '_, '_> {
         if !self.is_initialized_with_list(symbol) {
             return Some(values);
         }
-        let mut values = Distinct::from(values);
+        let mut lists = Distinct::from(values);
+        let mut elements: Option<Distinct<Held>> = None;
+        let mut paid = 0;
         for mention in self.mentions_of(symbol) {
             let Some((pushing, call)) = self.find_push(mention) else {
                 continue;
@@ -3727,16 +4136,41 @@ impl Follower<'_, '_, '_> {
             let Held::List(pushed) = self.values_of_list(call.args)?.pop()? else {
                 return None;
             };
-            self.pay_for(values.len())?;
-            for index in 0..values.len() {
-                let Held::List(places) = &values[index] else {
+            let left = self.texts_left.get();
+            let count = u32::try_from(lists.len()).unwrap_or(u32::MAX);
+            if elements.is_none() && count > left {
+                self.texts_left.set(left + paid);
+                let mut held = Distinct::new();
+                for list in &lists.all {
+                    let Held::List(places) = list else {
+                        return None;
+                    };
+                    places
+                        .iter()
+                        .flatten()
+                        .for_each(|it| add(&mut held, it.clone()));
+                }
+                elements = Some(held);
+            }
+            if let Some(elements) = &mut elements {
+                let pushed = pushed.into_iter().flatten();
+                pushed.for_each(|it| add(elements, it));
+                continue;
+            }
+            self.pay_for(lists.len())?;
+            paid += count;
+            for index in 0..lists.len() {
+                let Held::List(places) = &lists[index] else {
                     return None;
                 };
                 let longer = places.iter().chain(&pushed).cloned().collect();
-                add(&mut values, Held::List(longer));
+                add(&mut lists, Held::List(longer));
             }
         }
-        Some(values.all)
+        Some(match elements {
+            Some(elements) => vec![Held::ListOf(elements.all)],
+            None => lists.all,
+        })
     }
 
     fn is_exported(&self, symbol: SymbolId) -> bool {
@@ -3833,9 +4267,8 @@ impl Follower<'_, '_, '_> {
             let Held::Object(literal) = *held else {
                 return None;
             };
-            let under_keys = self.find_members(literal).by_key?;
             for key in &keys {
-                if !under_keys.contains_key(&key[..]) {
+                if !self.has_value_under_key(literal, key)? {
                     return None;
                 }
                 let key = self.inputs.atoms.intern(key);
@@ -4000,6 +4433,9 @@ impl Follower<'_, '_, '_> {
             None => self.shallowest_being_asked.remove(&e),
         };
         if !is_asked {
+            if !self.needs_no_contents_proof() {
+                self.objects_passed_elsewhere.clear();
+            }
             for leaned in self.asked_while_open.drain(begun..) {
                 if self.asked_who_takes.get(&leaned) == Some(&true) {
                     self.asked_who_takes.remove(&leaned);
@@ -4009,6 +4445,7 @@ impl Follower<'_, '_, '_> {
             self.asked_while_open.clear();
         }
         self.asked_who_takes.insert((e, layers), is_asked);
+        self.note_finding();
         is_asked
     }
 
@@ -4581,8 +5018,7 @@ impl Follower<'_, '_, '_> {
             return false;
         };
         let name = atoms.bytes(name);
-        let mut parts = name.rsplit(|&it| it == b'/' || it == b'\\');
-        let last = parts.next().unwrap_or(name);
+        let last = strings::after_last_char(strings::after_last_char(name, b'/'), b'\\');
         let stem = file.own_name.rsplitn(2, |&it| it == b'.').last();
         let stem = stem.unwrap_or(file.own_name);
         !file.own_name.is_empty()
@@ -4794,11 +5230,101 @@ impl Follower<'_, '_, '_> {
         })
     }
 
+    fn join_objects(&mut self, values: Values) -> Values {
+        if values.len() <= MOST_SEPARATE_OBJECTS {
+            return values;
+        }
+        let joined_into = &self.findings.joined_into;
+        let mut objects: Distinct<ExprId> = Distinct::new();
+        for held in &values {
+            if let Held::Object(literal) = held {
+                objects.add(joined_into.get(literal).copied().unwrap_or(*literal));
+            }
+        }
+        if objects.len() > MOST_SEPARATE_OBJECTS {
+            let joined_from = &self.findings.joined_from;
+            let mut into = (objects.iter().copied()).find(|it| joined_from.contains_key(it));
+            for &literal in objects.iter() {
+                if into == Some(literal) {
+                    continue;
+                }
+                let Some(written) = self.find_plain_properties(literal) else {
+                    continue;
+                };
+                match into {
+                    None => into = Some(literal),
+                    Some(into) => self.join_object(literal, into, written),
+                }
+            }
+        }
+        let joined_into = &self.findings.joined_into;
+        let mut all = Distinct::new();
+        for held in values {
+            let held = match held {
+                Held::Object(literal) => {
+                    Held::Object(joined_into.get(&literal).copied().unwrap_or(literal))
+                }
+                held => held,
+            };
+            add(&mut all, held);
+        }
+        all.all
+    }
+
+    fn join_object(&mut self, literal: ExprId, into: ExprId, written: Vec<(Vec<u8>, ExprId)>) {
+        let stored = self.findings.stored_under_keys.get(&literal);
+        let stored = stored.map_or_else(Vec::new, |it| it.in_order.clone());
+        for (key, value) in written.into_iter().chain(stored) {
+            self.add_store(into, &key, value);
+        }
+        let findings = &mut self.findings;
+        let mut joined = findings.joined_from.remove(&literal).unwrap_or_default();
+        joined.push(literal);
+        for &it in &joined {
+            findings.joined_into.insert(it, into);
+        }
+        self.findings_need_stand_in |= self.has_met_stand_in.get();
+        self.joined_since.extend(&joined);
+        (findings.joined_from.entry(into).or_default()).extend(joined);
+        // They may lean on what the two held apart.
+        findings.followed.clear();
+        findings.stores_split.clear();
+        self.objects_passed_elsewhere.clear();
+    }
+
+    fn is_joined_into(&self, literal: ExprId) -> bool {
+        self.findings.joined_from.contains_key(&literal)
+    }
+
+    /// `None` if another object can't have them too.
+    fn find_plain_properties(&self, literal: ExprId) -> Option<Vec<(Vec<u8>, ExprId)>> {
+        let &ScanInputs { hir, atoms, .. } = self.inputs;
+        let Some(ExprKind::Object(properties)) = expr_kind(hir, literal) else {
+            return None;
+        };
+        let properties = properties.iter().map(|id| {
+            let property = &hir[id];
+            let is_plain = matches!(
+                property.kind,
+                PropKind::Init | PropKind::Shorthand | PropKind::Method
+            );
+            let PropKey::Name(name) = hir.runtime_property_key(id) else {
+                return None;
+            };
+            let key = atoms.bytes(name);
+            let is_own = !is_proto_setter(property) && !matches!(key, b"toString" | b"valueOf");
+            (is_plain && is_own).then(|| (key.to_vec(), property.value))
+        });
+        properties.collect()
+    }
+
     fn add_store(&mut self, literal: ExprId, key: &[u8], value: ExprId) {
         if self.findings.stores_known.insert((literal, value)) {
             self.stored_since.push((literal, value));
+            self.note_finding();
             let stored = self.findings.stored_under_keys.entry(literal).or_default();
-            stored.push((key.to_vec(), value));
+            stored.in_order.push((key.to_vec(), value));
+            (stored.by_key.entry(key.to_vec()).or_default()).push(value);
         }
     }
 
@@ -4883,21 +5409,21 @@ impl Follower<'_, '_, '_> {
                         written.contains(key) || !may_change_or_hand_on_its_object(key)
                     });
                 }
-                let Some(written) = self.properties_of(literal) else {
-                    return false;
-                };
-                read.iter().all(|key| {
-                    let mut under_key = written.iter().filter(|it| it.0 == *key).peekable();
-                    match under_key.peek() {
-                        Some(_) => under_key.all(|it| {
-                            self.values_of(it.1).is_some_and(|named| {
+                self.lists_what_it_writes(literal)
+                    && read.iter().all(|key| {
+                        let Some(under_key) = self.values_under_key(literal, key) else {
+                            return false;
+                        };
+                        if under_key.is_empty() {
+                            return !may_change_or_hand_on_its_object(key);
+                        }
+                        under_key.into_iter().all(|value| {
+                            self.values_of(value).is_some_and(|named| {
                                 let mut named = named.iter();
                                 named.all(|it| self.cannot_change_what_it_is_called_on(it))
                             })
-                        }),
-                        None => !may_change_or_hand_on_its_object(key),
-                    }
-                })
+                        })
+                    })
             }
             Held::List(places) => {
                 let is_blind = |key: &Vec<u8>| {
@@ -4951,6 +5477,9 @@ impl Follower<'_, '_, '_> {
         &mut self,
         literal: ExprId,
     ) -> Option<Rc<FxHashSet<Vec<u8>>>> {
+        if self.is_joined_into(literal) {
+            return None;
+        }
         if let Some(known) = self
             .findings
             .objects_asked_whether_their_functions_see_them
@@ -4974,6 +5503,7 @@ impl Follower<'_, '_, '_> {
         self.findings
             .objects_asked_whether_their_functions_see_them
             .insert(literal, keys.clone());
+        self.note_finding();
         keys
     }
 
@@ -5011,11 +5541,11 @@ impl Follower<'_, '_, '_> {
             atoms,
             ..
         } = self.inputs;
-        let (class, is_static) = match expr_kind(hir, hir.skip_type_assertions(object))? {
-            ExprKind::Class(class) => (class, true),
+        let (class, side) = match expr_kind(hir, hir.skip_type_assertions(object))? {
+            ExprKind::Class(class) => (class, ClassSide::Static),
             ExprKind::New(call) if hir[call].args.is_empty() => {
                 match expr_kind(hir, hir.skip_type_assertions(hir[call].callee))? {
-                    ExprKind::Class(class) => (class, false),
+                    ExprKind::Class(class) => (class, ClassSide::Instance),
                     _ => return None,
                 }
             }
@@ -5034,8 +5564,7 @@ impl Follower<'_, '_, '_> {
             let PropKey::Name(name) = member.key else {
                 return None;
             };
-            let is_asked_for =
-                atoms.bytes(name) == &key[..] && member.flags.contains(Flags::STATIC) == is_static;
+            let is_asked_for = atoms.bytes(name) == &key[..] && ClassSide::of(member.flags) == side;
             let constant = match member.kind {
                 MemberKind::Method if !is_asked_for => continue,
                 MemberKind::Property if member.init.is_none() => Constant::Undefined,
@@ -5131,10 +5660,11 @@ impl Follower<'_, '_, '_> {
 
     fn values_of_member(&mut self, member: ExprId, chain: Chain) -> Option<Values> {
         let (object, key) = self.inputs.hir.member_key(member)?;
-        if let (Some(parameter), MemberKey::Name(name)) = (self.stand_in, key)
-            && self.stand_in_property == Some(name)
-            && self.inputs.bound.binding(object) == Binding::Symbol(parameter)
+        if let (Some(stand_in), MemberKey::Name(name)) = (self.stand_in, key)
+            && stand_in.property == Some(name)
+            && self.inputs.bound.binding(object) == Binding::Symbol(stand_in.parameter)
         {
+            self.has_met_stand_in.set(true);
             return Some(vec![Held::Text(caller_url_placeholder())]);
         }
         if let Some(values) = self.values_of_field_of_class_written_here(object, key) {
@@ -5234,26 +5764,28 @@ impl Follower<'_, '_, '_> {
         };
         let members = self.written_names.members(hir, bound);
         let object = hir.skip_type_assertions(object);
-        let is_this = matches!(expr_kind(hir, object)?, ExprKind::This);
-        let class_named = match (expr_kind(hir, object), bound.binding(object)) {
-            (Some(ExprKind::Ident(_)), Binding::Symbol(it)) => match bound.symbol(it).decls {
-                [Decl::Class(class)] => Some(members.families_of_classes[class.idx()]),
-                _ => None,
+        let mut owner = match (expr_kind(hir, object)?, bound.binding(object)) {
+            (ExprKind::This, _) => FieldOwner::This,
+            (ExprKind::Ident(_), Binding::Symbol(it)) => match bound.symbol(it).decls {
+                [Decl::Class(class)] => FieldOwner::Class(members.families_of_classes[class.idx()]),
+                _ => FieldOwner::AnyObject,
             },
-            _ => None,
+            _ => FieldOwner::AnyObject,
         };
-        let is_of_class_here = is_this || class_named.is_some();
-        let mut instance = None;
-        if !is_of_class_here && private.is_none() && self.keeps_known_alternatives {
-            instance = (self.find_instance_family(object))
-                .filter(|it| members.by_name.contains_key(&(name, Some(it.1))));
+        if matches!(owner, FieldOwner::AnyObject)
+            && private.is_none()
+            && self.keeps_known_alternatives
+            && let Some((variable, family)) = self.find_instance_family(object)
+            && members.by_name.contains_key(&(name, Some(family)))
+        {
+            owner = FieldOwner::Instance(variable, family);
         }
-        let family = match (is_this, instance) {
-            (true, _) => members.find_family_at(hir[member].pos),
-            (false, Some((_, family))) => Some(family),
-            (false, None) => class_named,
+        let (family, has_family_alone) = match owner {
+            FieldOwner::This => (members.find_family_at(hir[member].pos), private.is_none()),
+            FieldOwner::Class(family) => (Some(family), private.is_none()),
+            FieldOwner::Instance(_, family) => (Some(family), true),
+            FieldOwner::AnyObject => (None, false),
         };
-        let has_family_alone = is_of_class_here && private.is_none() || instance.is_some();
         let families = match (has_family_alone, family) {
             (true, Some(_)) => &[family, None][..],
             (true, None) => &[None][..],
@@ -5267,9 +5799,9 @@ impl Follower<'_, '_, '_> {
             return None;
         }
         let around = |it: &&MembersUnderName| it.in_literals.around(hir[member].pos).next();
-        let around = match is_this {
-            true => written.iter().find_map(around),
-            false => None,
+        let around = match owner {
+            FieldOwner::This => written.iter().find_map(around),
+            FieldOwner::Class(_) | FieldOwner::Instance(..) | FieldOwner::AnyObject => None,
         };
         let place = Place::Field(name, family, around);
         let mut in_progress = self.places_in_progress.iter();
@@ -5278,8 +5810,7 @@ impl Follower<'_, '_, '_> {
             return Some(vec![Held::Itself(place)]);
         }
         self.enter_place(place, Values::new());
-        let is_of_class_here = is_of_class_here || private.is_some();
-        let values = self.values_of_members(member, is_this, &written, is_of_class_here, instance);
+        let values = self.values_of_members(member, owner, &written);
         self.leave_place();
         let mut values = values?;
         if let Some(closed) = close_over_itself(place, values.clone()) {
@@ -5327,17 +5858,16 @@ impl Follower<'_, '_, '_> {
         })
     }
 
-    /// `is_of_class_here` is false for a member of any object.
     fn values_of_members(
         &mut self,
         member: ExprId,
-        is_this: bool,
+        owner: FieldOwner,
         written: &[&MembersUnderName],
-        is_of_class_here: bool,
-        instance: Option<(SymbolId, ClassId)>,
     ) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let private = bound.private_name_of_reference(member);
+        let is_of_class_here =
+            matches!(owner, FieldOwner::This | FieldOwner::Class(_)) || private.is_some();
         let mut values = Distinct::new();
         let mut is_only_written_here = is_of_class_here;
         let is_kept =
@@ -5360,7 +5890,7 @@ impl Follower<'_, '_, '_> {
                     returned.into_iter().for_each(|it| add(&mut values, it));
                 }
                 MemberKind::Method if self.is_following_passed => {
-                    let is_only_one = written.len() == 1 && written[0].of_classes.len() == 1;
+                    let is_only_one = matches!(written, [only] if only.of_classes.len() == 1);
                     if is_of_class_here || is_only_one {
                         add(&mut values, Held::Function(declared.func));
                     }
@@ -5377,7 +5907,8 @@ impl Follower<'_, '_, '_> {
         }
         for &store in written.iter().flat_map(|it| &it.stores) {
             if self.is_dead(store)
-                || instance.is_some_and(|it| self.stores_to_another_object(store, it))
+                || matches!(owner, FieldOwner::Instance(variable, family)
+                    if self.stores_to_another_object(store, (variable, family)))
             {
                 continue;
             }
@@ -5398,7 +5929,7 @@ impl Follower<'_, '_, '_> {
             let stored = self.values_of_alternative(value)?;
             stored.into_iter().for_each(|it| add(&mut values, it));
         }
-        if is_this && self.keeps_known_alternatives {
+        if matches!(owner, FieldOwner::This) && self.keeps_known_alternatives {
             let place = hir[member].pos;
             for value in written.iter().flat_map(|it| it.in_literals.around(place)) {
                 let is_method = matches!(bound.parent_of_expr(value), Parent::Prop(id)
@@ -5623,20 +6154,38 @@ impl Follower<'_, '_, '_> {
         keys: Option<&[Vec<u8>]>,
         chain: Chain,
     ) -> Option<Values> {
+        let is_object = |it: &Held| matches!(it, Held::Object(_));
+        if objects.len() > MOST_VALUES_KEPT_FOR_READ
+            || keys.is_none() && objects.iter().any(is_object)
+        {
+            self.has_read_kept_objects.set(true);
+        }
         let mut values = Distinct::new();
         let mut beside_spreads = Vec::new();
         let looks_beside_spreads = self.follows_fields && self.keeps_known_alternatives;
+        let mut adds_what_is_absent = true;
         for object in objects {
             let read = match object {
                 Held::Object(literal)
-                    if looks_beside_spreads
-                        && keys.is_some()
-                        && self.find_members(*literal).by_key.is_none() =>
+                    if keys.is_some_and(|keys| self.writes_none_of(*literal, keys)) =>
                 {
-                    beside_spreads.push(*literal);
-                    continue;
+                    if !std::mem::take(&mut adds_what_is_absent) {
+                        continue;
+                    }
+                    let absent = keys.unwrap_or_default().iter();
+                    absent.map(|key| read_absent(key)).collect()
                 }
-                Held::Object(literal) => self.read_property(*literal, keys)?,
+                Held::Object(literal) => match self.read_property(*literal, keys) {
+                    Some(read) => read,
+                    None if looks_beside_spreads
+                        && keys.is_some()
+                        && !self.lists_what_it_writes(*literal) =>
+                    {
+                        beside_spreads.push(*literal);
+                        continue;
+                    }
+                    None => return None,
+                },
                 Held::List(places) => read_place(places, keys)?,
                 Held::ListOf(held) => {
                     let read = read_place(std::slice::from_ref(held), None)?;
@@ -5660,17 +6209,15 @@ impl Follower<'_, '_, '_> {
                     [key] => self.read_import_meta_path(self.inputs.atoms.intern(key))?,
                     _ => return None,
                 },
-                Held::Data {
-                    specifier,
-                    path,
-                    is_namespace,
-                } => match keys? {
-                    [key] => vec![self.read_data_file((*specifier, path, *is_namespace), key)],
+                Held::Data { specifier, place } => match keys? {
+                    [key] => vec![self.read_data_file(*specifier, place, key)],
                     _ => return None,
                 },
                 Held::Url(name) => match keys? {
                     [key] if key == b"href" => vec![Held::Text(href_of(name))],
-                    [key] if key == b"pathname" => vec![Held::Text(name.clone())],
+                    [key] if key == b"pathname" && !has_escapes_in_url(name) => {
+                        vec![Held::Text(name.clone())]
+                    }
                     _ => return None,
                 },
                 Held::Resolved(name, ResolvedForm::UrlObject) => match keys? {
@@ -5709,21 +6256,14 @@ impl Follower<'_, '_, '_> {
         Some(values.all)
     }
 
-    fn read_data_file(
-        &self,
-        (specifier, path, is_namespace): (Atom, &[u8], bool),
-        key: &[u8],
-    ) -> Held {
-        if is_namespace && key == b"default" {
-            return Held::Data {
-                specifier,
-                path: path.to_vec(),
-                is_namespace: false,
-            };
-        }
-        let path = match path {
-            [] => key.to_vec(),
-            _ => [path, b"\0", key].concat(),
+    fn read_data_file(&self, specifier: Atom, place: &DataPlace, key: &[u8]) -> Held {
+        let path = match place {
+            DataPlace::Namespace if key == b"default" => {
+                let place = DataPlace::Path(Vec::new());
+                return Held::Data { specifier, place };
+            }
+            DataPlace::Path(path) if !path.is_empty() => [path, &b"\0"[..], key].concat(),
+            DataPlace::Namespace | DataPlace::Path(_) => key.to_vec(),
         };
         let &ScanInputs { hir, atoms, .. } = self.inputs;
         let name = atoms.intern(&path);
@@ -5739,7 +6279,10 @@ impl Follower<'_, '_, '_> {
                 && (self.folder == Folder::OfFile || !known.starts_at_own_directory)
             {
                 return Held::Text(Text {
-                    starts_at_own_directory: known.starts_at_own_directory,
+                    origin: match known.starts_at_own_directory {
+                        true => TextOrigin::OwnDirectory,
+                        false => TextOrigin::Written,
+                    },
                     ..Text::whole(atoms.bytes(known.text))
                 });
             }
@@ -5756,8 +6299,7 @@ impl Follower<'_, '_, '_> {
             }
             None => Held::Data {
                 specifier,
-                path,
-                is_namespace: false,
+                place: DataPlace::Path(path),
             },
         }
     }
@@ -5765,20 +6307,14 @@ impl Follower<'_, '_, '_> {
     fn read_import_meta_path(&self, key: Atom) -> Option<Values> {
         let text = match key {
             known::meta_dir | known::meta_dirname => Text::whole(b"."),
-            known::url | known::meta_filename | known::path => {
-                let path = Text::whole(&self.spell_own_file()?);
-                let is_file_url = key == known::url;
-                Text {
-                    is_file_url,
-                    ..path
-                }
-            }
+            known::url | known::meta_filename | known::path => Text::whole(&self.spell_own_file()?),
             _ => return None,
         };
-        Some(vec![Held::Text(Text {
-            starts_at_own_directory: true,
-            ..text
-        })])
+        let origin = match key {
+            known::url => TextOrigin::OwnDirectoryUrl,
+            _ => TextOrigin::OwnDirectory,
+        };
+        Some(vec![Held::Text(Text { origin, ..text })])
     }
 
     fn read_member_of_process(&self, keys: &[Vec<u8>]) -> Option<Values> {
@@ -5825,58 +6361,135 @@ impl Follower<'_, '_, '_> {
         }
         keep_last_of_each_key(&mut written);
         if let Some(stored) = self.findings.stored_under_keys.get(&literal) {
-            written.extend(stored.iter().cloned());
+            written.extend(stored.in_order.iter().cloned());
         }
         Some(written)
     }
 
-    fn find_members(&mut self, literal: ExprId) -> MembersOfObject {
+    /// What `properties_of` has under `key`, or `None` if that lists nothing. Only keys that aren't constants are followed again.
+    fn values_under_key(&mut self, literal: ExprId, key: &[u8]) -> Option<Vec<ExprId>> {
+        let written = self.find_value_written(literal, key)?;
+        let stored = self.find_values_stored(literal, key);
+        Some(written.into_iter().chain(stored.iter().copied()).collect())
+    }
+
+    /// Whether `values_under_key` has any, which may be very many: every read of the property asks.
+    fn has_value_under_key(&mut self, literal: ExprId, key: &[u8]) -> Option<bool> {
+        let written = self.find_value_written(literal, key)?;
+        Some(written.is_some() || !self.find_values_stored(literal, key).is_empty())
+    }
+
+    fn find_values_stored(&self, literal: ExprId, key: &[u8]) -> &[ExprId] {
         let stored = self.findings.stored_under_keys.get(&literal);
-        let stores = stored.map_or(0, Vec::len);
-        let known = self.findings.members_of_objects.get(&literal);
-        if let Some(known) = known.filter(|it| it.stores == stores) {
+        let stored = stored.and_then(|it| it.by_key.get(key));
+        stored.map_or(&[], |it| &it[..])
+    }
+
+    fn find_value_written(&mut self, literal: ExprId, key: &[u8]) -> Option<Option<ExprId>> {
+        let written = self.list_written(literal)?;
+        let mut last = written.by_key.get(key).copied();
+        for &(place, computed, value) in &written.computed {
+            let keys = self.keys_of(MemberKey::Computed(computed))??;
+            let [found] = &keys[..] else {
+                return None;
+            };
+            if matches!(&found[..], b"toString" | b"valueOf") {
+                return None;
+            }
+            if &found[..] == key && last.is_none_or(|it| it.0 < place) {
+                last = Some((place, value));
+            }
+        }
+        Some(last.map(|it| it.1))
+    }
+
+    fn lists_what_it_writes(&mut self, literal: ExprId) -> bool {
+        self.list_written(literal).is_some_and(|written| {
+            written.computed.is_empty() || self.find_value_written(literal, b"").is_some()
+        })
+    }
+
+    fn list_written(&mut self, literal: ExprId) -> Option<Rc<WrittenByKey>> {
+        let known_as = (literal, self.is_following_passed);
+        if let Some(known) = self.findings.written_by_key.get(&known_as) {
             return known.clone();
         }
-        let by_key = self.properties_of(literal).map(|written| {
-            let mut by_key: FxHashMap<Vec<u8>, Vec<ExprId>> = FxHashMap::default();
-            for (key, value) in written {
-                by_key.entry(key).or_default().push(value);
-            }
-            Rc::new(by_key)
-        });
-        let members = MembersOfObject { by_key, stores };
-        let hir = self.inputs.hir;
-        let varies = match expr_kind(hir, literal) {
-            Some(ExprKind::Object(properties)) => properties.iter().any(|id| {
-                matches!(hir.runtime_property_key(id), PropKey::Computed(_))
-                    || matches!(hir[id].kind, PropKind::Getter | PropKind::Setter)
-            }),
-            _ => false,
+        let written = self.list_written_uncached(literal).map(Rc::new);
+        (self.findings.written_by_key).insert(known_as, written.clone());
+        written
+    }
+
+    fn list_written_uncached(&self, literal: ExprId) -> Option<WrittenByKey> {
+        let &ScanInputs {
+            hir,
+            atoms,
+            decisions,
+            ..
+        } = self.inputs;
+        let Some(ExprKind::Object(properties)) = expr_kind(hir, literal) else {
+            return None;
         };
-        if !varies {
-            (self.findings.members_of_objects).insert(literal, members.clone());
+        let mut written = WrittenByKey::default();
+        for (place, id) in properties.iter().enumerate() {
+            let property = &hir[id];
+            let is_value = match property.kind {
+                PropKind::Init | PropKind::Shorthand | PropKind::Method => true,
+                PropKind::Getter => self.is_following_passed,
+                PropKind::Setter if self.is_following_passed => continue,
+                PropKind::Setter | PropKind::Spread => false,
+            };
+            if !is_value || is_proto_setter(property) {
+                return None;
+            }
+            let key = match hir.runtime_property_key(id) {
+                PropKey::Name(name) => atoms.bytes(name),
+                PropKey::Computed(key) => match decisions.constant(hir, key) {
+                    FoldedValue::Constant(Constant::String(text)) => atoms.bytes(text),
+                    _ => {
+                        written.computed.push((place, key, property.value));
+                        continue;
+                    }
+                },
+                PropKey::None | PropKey::Private(_) => return None,
+            };
+            if matches!(key, b"toString" | b"valueOf") {
+                return None;
+            }
+            (written.by_key).insert(key.to_vec(), (place, property.value));
         }
-        members
+        Some(written)
+    }
+
+    fn writes_none_of(&mut self, literal: ExprId, keys: &[Vec<u8>]) -> bool {
+        !self.findings.stored_under_keys.contains_key(&literal)
+            && self.list_written(literal).is_some_and(|written| {
+                written.computed.is_empty()
+                    && !keys.iter().any(|key| written.by_key.contains_key(key))
+            })
     }
 
     fn read_property(&mut self, literal: ExprId, keys: Option<&[Vec<u8>]>) -> Option<Values> {
         let Some(keys) = keys else {
-            let written = self.properties_of(literal)?;
-            let values = self.values_of_any(written.iter().map(|it| it.1))?;
-            return Some(with_undefined(values));
+            let key = (self.call_context(), FollowedKey::AnyProperty(literal));
+            return self.follow_once(key, literal);
         };
-        let under_keys = self.find_members(literal).by_key?;
+        let written = self.list_written(literal)?;
+        if keys.is_empty() && !written.computed.is_empty() {
+            self.find_value_written(literal, b"")?;
+        }
+        let may_have_others =
+            !written.computed.is_empty() || self.findings.stored_under_keys.contains_key(&literal);
         let mut values = Distinct::new();
         for key in keys {
-            match under_keys.contains_key(&key[..]) {
+            let may_be_there = may_have_others || written.by_key.contains_key(key);
+            match may_be_there && self.has_value_under_key(literal, key)? {
                 true => {
                     let key = self.inputs.atoms.intern(key);
                     for value in self.values_of_property_once(literal, key)? {
                         add(&mut values, value);
                     }
                 }
-                false if is_member_of_every_object(key) => add(&mut values, Held::Other),
-                false => add(&mut values, Held::Primitive(Constant::Undefined)),
+                false => add(&mut values, read_absent(key)),
             }
         }
         Some(values.all)
@@ -5897,9 +6510,19 @@ impl Follower<'_, '_, '_> {
         self.follow_once(key, literal)
     }
 
+    fn values_of_any_property(&mut self, literal: ExprId) -> Option<Values> {
+        let written = self.properties_of(literal)?;
+        let values = self.values_of_any(written.iter().map(|it| it.1))?;
+        Some(with_undefined(values))
+    }
+
     fn values_of_property(&mut self, literal: ExprId, key: Atom) -> Option<Values> {
-        let under_keys = self.find_members(literal).by_key?;
-        let held = under_keys.get(self.inputs.atoms.bytes(key))?;
+        let atoms = self.inputs.atoms;
+        let under_key = self.values_under_key(literal, atoms.bytes(key))?;
+        let held = &under_key[..];
+        if held.is_empty() {
+            return None;
+        }
         let place = Place::Property(literal, key);
         let index = self.places_in_progress.len();
         let (mut apart, mut all) = (Distinct::new(), Distinct::new());
@@ -6017,6 +6640,9 @@ impl Follower<'_, '_, '_> {
     /// The stores by their place in the text, if each runs at most once and in that order for each time the literal is made.
     /// What a file does itself it does once, also to an object that a function makes.
     fn order_stores(&self, literal: ExprId, held: &[ExprId]) -> Option<Vec<ExprId>> {
+        if self.is_joined_into(literal) {
+            return None;
+        }
         let hir = self.inputs.hir;
         let around = hir[literal].pos..hir[literal].end;
         let holder = self.find_holder_without_loop(literal);
@@ -6510,8 +7136,7 @@ impl Follower<'_, '_, '_> {
                 false if self.is_os_module(module) => Held::Os,
                 false => Held::Data {
                     specifier: module,
-                    path: Vec::new(),
-                    is_namespace: false,
+                    place: DataPlace::Path(Vec::new()),
                 },
             }]);
         }
@@ -6542,18 +7167,18 @@ impl Follower<'_, '_, '_> {
         {
             return Some(values);
         }
-        if let Some((is_join, passed)) = self.find_bound_path_function(callee) {
+        if let Some((function, passed)) = self.find_bound_path_function(callee) {
             let passed = hir.ids(passed).skip(1).chain(hir.ids(call.args));
             let parts = passed.map(PartOfPath::Written).collect();
-            return self.join_parts_below_folder(parts, is_join);
+            return self.join_parts_below_folder(parts, function);
         }
         if let Some(function) = self.find_path_joining_function(callee) {
             let takes_one_path = function != known::join && function != known::resolve;
             if takes_one_path && call.args.len() != 1 {
                 return None;
             }
-            let is_join = function != known::resolve;
-            let below_folder = self.values_of_path_below_folder(call.args, is_join);
+            let function = PathFunction::of(function);
+            let below_folder = self.values_of_path_below_folder(call.args, function);
             return match below_folder {
                 None if self.follows_key => self.values_of_path_below_some_folder(call.args),
                 below_folder => below_folder,
@@ -6600,8 +7225,8 @@ impl Follower<'_, '_, '_> {
         Some(values.all)
     }
 
-    /// `path.join.bind(path, a)`: whether it joins, and what is bound.
-    fn find_bound_path_function(&self, callee: ExprId) -> Option<(bool, IdList<ExprId>)> {
+    /// `path.join.bind(path, a)`: the function, and what is bound.
+    fn find_bound_path_function(&self, callee: ExprId) -> Option<(PathFunction, IdList<ExprId>)> {
         let &ScanInputs {
             hir, bound, atoms, ..
         } = self.inputs;
@@ -6622,7 +7247,7 @@ impl Follower<'_, '_, '_> {
         let function = self.find_path_joining_function(hir.skip_type_assertions(function))?;
         let is_spread = |it: ExprId| matches!(expr_kind(hir, it), Some(ExprKind::Spread(_)));
         (!hir.ids(hir[call].args).any(is_spread))
-            .then(|| (function != known::resolve, hir[call].args))
+            .then(|| (PathFunction::of(function), hir[call].args))
     }
 
     /// `path.dirname(a)`, and `path.format({ dir: a, base: b })`.
@@ -6669,7 +7294,9 @@ impl Follower<'_, '_, '_> {
                 let mut names = Vec::new();
                 for held in self.values_of(base)? {
                     match held {
-                        Held::Text(text) if text.end.is_none() && !text.starts_at_own_directory => {
+                        Held::Text(text)
+                            if text.end.is_none() && !text.starts_at_own_directory() =>
+                        {
                             names.push(text.start);
                         }
                         _ => return None,
@@ -6700,7 +7327,7 @@ impl Follower<'_, '_, '_> {
                 return None;
             }
             let parts = vec![PartOfPath::Written(folder), PartOfPath::Held(names)];
-            return self.join_parts_below_folder(parts, true);
+            return self.join_parts_below_folder(parts, PathFunction::Join);
         }
         let (buffer, MemberKey::Name(method)) = hir.member_key(callee)? else {
             return None;
@@ -6717,7 +7344,7 @@ impl Follower<'_, '_, '_> {
             return None;
         }
         let mut texts = self.values_of(hir.id_at(args, 0))?;
-        texts.retain(|it| matches!(it, Held::Text(text) if text.starts_at_own_directory));
+        texts.retain(|it| matches!(it, Held::Text(text) if text.starts_at_own_directory()));
         (!texts.is_empty()).then_some(texts)
     }
 
@@ -6794,7 +7421,7 @@ impl Follower<'_, '_, '_> {
         let mut values = Distinct::new();
         for held in folders {
             let from_own_folder = match &held {
-                Held::Text(text) if text.starts_at_own_directory && !text.is_file_url => Some(text),
+                Held::Text(text) if text.origin == TextOrigin::OwnDirectory => Some(text),
                 // The file that is found lies in the folder that is asked for.
                 Held::Resolved(text, _) if text.start.starts_with(b"./") => Some(text),
                 _ => None,
@@ -6808,15 +7435,16 @@ impl Follower<'_, '_, '_> {
             let start = text.start.strip_prefix(b".").unwrap_or(&text.start);
             for name in names {
                 let mut path = PathBelowFolder::default();
-                path.push(start.strip_prefix(b"/").unwrap_or(start), true)?;
-                path.push(name, true)?;
+                let function = PathFunction::Join;
+                path.push(start.strip_prefix(b"/").unwrap_or(start), function)?;
+                path.push(name, function)?;
                 let written = path.write(PathEnd {
-                    is_join: true,
+                    function,
                     is_followed: false,
                 });
                 let start = [b".", &written[..]].concat();
                 let below = Text {
-                    starts_at_own_directory: true,
+                    origin: TextOrigin::OwnDirectory,
                     ..Text::whole(&start)
                 };
                 add(&mut values, Held::Text(below));
@@ -6843,7 +7471,7 @@ impl Follower<'_, '_, '_> {
             || self.find_own_file(argument).is_some();
         (names_own_file && self.folder == Folder::OfFile).then(|| {
             vec![Held::Text(Text {
-                starts_at_own_directory: true,
+                origin: TextOrigin::OwnDirectory,
                 ..Text::whole(b".")
             })]
         })
@@ -6931,7 +7559,7 @@ impl Follower<'_, '_, '_> {
 
     fn find_export_of_path(&self, e: ExprId) -> Option<Atom> {
         let &ScanInputs { hir, atoms, .. } = self.inputs;
-        let known = Some(match self.keeps_known_alternatives {
+        let known = Some(match self.passes_wrappers() {
             true => &self.written_names.8,
             false => &self.written_names.1,
         });
@@ -6972,7 +7600,12 @@ impl Follower<'_, '_, '_> {
         names: &[&[u8]],
         known: Option<&MembersBehindNames>,
     ) -> Option<Atom> {
-        self.find_export_passing(callee, names, known, self.keeps_known_alternatives)
+        self.find_export_passing(callee, names, known, self.passes_wrappers())
+    }
+
+    /// What a wrapper makes of a module is taken on trust: `wildcard(require("path")).join`.
+    fn passes_wrappers(&self) -> bool {
+        self.keeps_known_alternatives || self.trusts_import_meta
     }
 
     fn find_export_passing(
@@ -6999,6 +7632,7 @@ impl Follower<'_, '_, '_> {
         let passes = Passes {
             awaited_imports: false,
             wrappers,
+            variables_assigned_once: wrappers && self.follows_bindings_assigned_once,
         };
         find_export_of_module_with(
             hir,
@@ -7047,19 +7681,20 @@ impl Follower<'_, '_, '_> {
             return urls.collect();
         };
         let folders = match self.names_own_url(base) {
-            true => vec![(b"./".to_vec(), !hir.runs_beside_loader)],
+            true if hir.runs_beside_loader => vec![(b"./".to_vec(), UrlBase::Resolved)],
+            true => vec![(b"./".to_vec(), UrlBase::Written)],
             false => self.folders_of_urls(base)?,
         };
         self.pay_for_pairs(folders.len(), written.len())?;
         let urls = folders
             .iter()
             .flat_map(|folder| written.iter().map(move |value| (folder, value)));
-        let urls = urls.map(|((folder, is_written), value)| match value {
+        let urls = urls.map(|((folder, base), value)| match value {
             Held::Text(text) => {
                 let name = name_from_url_of_folder(folder, text)?;
-                Some(match is_written {
-                    true => Held::Url(from_own_directory(name)),
-                    false => as_object(&name),
+                Some(match base {
+                    UrlBase::Written => Held::Url(from_own_directory(name)),
+                    UrlBase::Resolved => as_object(&name),
                 })
             }
             Held::Url(_) => Some(value.clone()),
@@ -7071,23 +7706,27 @@ impl Follower<'_, '_, '_> {
         urls.collect()
     }
 
-    fn folders_of_urls(&mut self, base: ExprId) -> Option<Vec<(Vec<u8>, bool)>> {
+    fn folders_of_urls(&mut self, base: ExprId) -> Option<Vec<(Vec<u8>, UrlBase)>> {
         let runs_beside_loader = self.inputs.hir.runs_beside_loader;
         // A relative URL without a base throws.
         let is_missing =
             |value: &Held| matches!(value, Held::Primitive(Constant::Undefined | Constant::Null));
         let bases = self.values_of(base)?.into_iter();
         let folders = bases.filter(|base| !is_missing(base)).map(|value| {
-            let (name, is_written) = match value {
-                Held::Resolved(name, ResolvedForm::Url | ResolvedForm::UrlObject) => (name, false),
-                Held::Url(name) => (name, true),
-                Held::Text(text) if !runs_beside_loader => (path_in_own_url(&text)?, true),
+            let (name, base) = match value {
+                Held::Resolved(name, ResolvedForm::Url | ResolvedForm::UrlObject) => {
+                    (name, UrlBase::Resolved)
+                }
+                Held::Url(name) => (name, UrlBase::Written),
+                Held::Text(text) if !runs_beside_loader => {
+                    (path_in_own_url(&text)?, UrlBase::Written)
+                }
                 _ => return None,
             };
             let end = strings::last_index_of_char(&name.start, b'/')?;
             name.end
                 .is_none()
-                .then(|| (name.start[..=end].to_vec(), is_written))
+                .then(|| (name.start[..=end].to_vec(), base))
         });
         match self.keeps_known_alternatives {
             true => Some(folders.flatten().collect()),
@@ -7170,7 +7809,7 @@ impl Follower<'_, '_, '_> {
                 add(&mut values, Held::Text(text));
                 continue;
             }
-            if text.starts_at_own_directory {
+            if text.starts_at_own_directory() {
                 add(
                     &mut values,
                     Held::Text(call_method_of_path_below_own_directory(
@@ -7261,7 +7900,7 @@ impl Follower<'_, '_, '_> {
             },
             (true, b"pathToFileURL") => |value| match value {
                 Held::Resolved(name, Path) => Some(Held::Resolved(name, UrlObject)),
-                Held::Text(name) if name.starts_at_own_directory && !name.is_file_url => {
+                Held::Text(name) if name.origin == TextOrigin::OwnDirectory => {
                     Some(Held::Url(name))
                 }
                 _ => None,
@@ -7329,21 +7968,25 @@ impl Follower<'_, '_, '_> {
     fn values_of_path_below_folder(
         &mut self,
         args: IdList<ExprId>,
-        is_join: bool,
+        function: PathFunction,
     ) -> Option<Values> {
         let mut paths = self.parts_of_path(args);
         if paths.len() == 1 {
-            return self.join_parts_below_folder(paths.pop()?, is_join);
+            return self.join_parts_below_folder(paths.pop()?, function);
         }
         let mut values = Distinct::new();
         for parts in paths {
-            let below = self.join_parts_below_folder(parts, is_join);
+            let below = self.join_parts_below_folder(parts, function);
             (below.unwrap_or_default().into_iter()).for_each(|it| add(&mut values, it));
         }
         (!values.is_empty()).then_some(values.all)
     }
 
-    fn join_parts_below_folder(&mut self, parts: Vec<PartOfPath>, is_join: bool) -> Option<Values> {
+    fn join_parts_below_folder(
+        &mut self,
+        parts: Vec<PartOfPath>,
+        function: PathFunction,
+    ) -> Option<Values> {
         let mut arguments = parts.into_iter();
         let mut folders = match arguments.next()? {
             PartOfPath::Written(folder) => self.values_of(folder)?,
@@ -7358,7 +8001,7 @@ impl Follower<'_, '_, '_> {
             _ => true,
         });
         let own_directory = Text {
-            starts_at_own_directory: true,
+            origin: TextOrigin::OwnDirectory,
             ..Text::whole(b".")
         };
         let mut paths: Vec<Vec<Text>> = Vec::with_capacity(folders.len());
@@ -7371,7 +8014,7 @@ impl Follower<'_, '_, '_> {
                 }
                 return None;
             };
-            if !folder.starts_at_own_directory || folder.is_file_url {
+            if folder.origin != TextOrigin::OwnDirectory {
                 if skips_unknown_folders {
                     continue;
                 }
@@ -7383,8 +8026,7 @@ impl Follower<'_, '_, '_> {
                     start => start.strip_prefix(b"./")?.to_vec(),
                 },
                 end: folder.end.clone(),
-                starts_at_own_directory: false,
-                is_file_url: false,
+                origin: TextOrigin::Written,
             }]);
         }
         let has_folder = !paths.is_empty();
@@ -7429,21 +8071,25 @@ impl Follower<'_, '_, '_> {
             let (whole, rest) = texts.split_at(whole);
             let mut path = PathBelowFolder::default();
             for (index, text) in whole.iter().enumerate() {
-                if text.starts_at_own_directory {
+                if text.starts_at_own_directory() {
                     return None;
                 }
-                path.push(&text.start, is_join || index == 0)?;
+                let pushed_by = match index {
+                    0 => PathFunction::Join,
+                    _ => function,
+                };
+                path.push(&text.start, pushed_by)?;
             }
             if self.inputs.hir.runs_beside_loader && !rest.is_empty() && path.leaves_folder() {
                 return None;
             }
             let mut joined = own_directory.clone();
             joined.start.extend(path.write(PathEnd {
-                is_join,
+                function,
                 is_followed: !rest.is_empty(),
             }));
             for (index, text) in rest.iter().enumerate() {
-                if text.starts_at_own_directory || index > 0 && may_step_back(text) {
+                if text.starts_at_own_directory() || index > 0 && may_step_back(text) {
                     return None;
                 }
                 if index > 0 {
@@ -7473,8 +8119,7 @@ impl Follower<'_, '_, '_> {
                 Held::Text(Text {
                     start: Vec::new(),
                     end: Some(end),
-                    starts_at_own_directory: false,
-                    is_file_url: false,
+                    origin: TextOrigin::Written,
                 }),
             );
         }
@@ -7521,17 +8166,10 @@ impl Follower<'_, '_, '_> {
     }
 
     fn values_yielded_by(&mut self, generator: FnId) -> Option<Values> {
-        let hir = self.inputs.hir;
-        let yields: Vec<(ExprId, bool)> = (hir.exprs.iter().zip((0..).map(ExprId)))
-            .filter_map(|(written, e)| match written.kind {
-                ExprKind::Yield { value, star } if value.is_some() => Some((e, value, star)),
-                _ => None,
-            })
-            .filter(|it| self.find_function_of_expression(it.0) == Some(generator))
-            .map(|it| (it.1, it.2))
-            .collect();
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let written_names = self.written_names;
         let mut elements = Distinct::new();
-        for (value, is_star) in yields {
+        for &(value, is_star) in written_names.yields_of(hir, bound, generator) {
             let held = match is_star {
                 true => self.values_of_elements(value),
                 false => self.values_of_alternative(value),
@@ -7544,19 +8182,7 @@ impl Follower<'_, '_, '_> {
     }
 
     fn find_function_of_expression(&self, e: ExprId) -> Option<FnId> {
-        let bound = self.inputs.bound;
-        let mut parent = bound.parent_of_expr(e);
-        loop {
-            parent = match parent {
-                Parent::Expr(above) => bound.parent_of_expr(above),
-                Parent::Stmt(statement) => bound.parent_of_stmt(statement),
-                Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
-                Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
-                Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
-                Parent::FnBody(function) => return Some(function),
-                _ => return None,
-            };
-        }
+        find_function_of_expression(self.inputs.bound, e)
     }
 
     /// Without `arguments` the function may be a closure that an earlier call made.
@@ -7626,6 +8252,21 @@ impl Follower<'_, '_, '_> {
     }
 }
 
+fn find_function_of_expression(bound: &Bound<'_>, e: ExprId) -> Option<FnId> {
+    let mut parent = bound.parent_of_expr(e);
+    loop {
+        parent = match parent {
+            Parent::Expr(above) => bound.parent_of_expr(above),
+            Parent::Stmt(statement) => bound.parent_of_stmt(statement),
+            Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+            Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
+            Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+            Parent::FnBody(function) => return Some(function),
+            _ => return None,
+        };
+    }
+}
+
 fn texts_of_answers(values: &Values) -> Option<Values> {
     let texts = values.iter().map(|value| match value {
         Held::Resolved(name, ResolvedForm::UrlObject) => {
@@ -7639,11 +8280,11 @@ fn texts_of_answers(values: &Values) -> Option<Values> {
 }
 
 fn folder_of_path(path: &Text) -> Option<Text> {
-    let is_whole_path = path.starts_at_own_directory && !path.is_file_url && path.end.is_none();
+    let is_whole_path = path.origin == TextOrigin::OwnDirectory && path.end.is_none();
     let slash = strings::last_index_of_char(&path.start, b'/')?;
     let is_name = !matches!(&path.start[slash + 1..], b"" | b"." | b"..");
     (is_whole_path && is_name).then(|| Text {
-        starts_at_own_directory: true,
+        origin: TextOrigin::OwnDirectory,
         ..Text::whole(&path.start[..slash])
     })
 }
@@ -7666,14 +8307,14 @@ fn caller_url_placeholder() -> Text {
 
 fn href_of(path: &Text) -> Text {
     Text {
-        is_file_url: true,
+        origin: TextOrigin::OwnDirectoryUrl,
         ..path.clone()
     }
 }
 
 fn path_in_own_url(url: &Text) -> Option<Text> {
-    (url.is_file_url && url.starts_at_own_directory).then(|| Text {
-        is_file_url: false,
+    (url.origin == TextOrigin::OwnDirectoryUrl).then(|| Text {
+        origin: TextOrigin::OwnDirectory,
         ..url.clone()
     })
 }
@@ -7682,7 +8323,7 @@ fn from_own_directory(mut name: Text) -> Text {
     if name.start.starts_with(b"../") {
         name.start.splice(0..0, *b"./");
     }
-    name.starts_at_own_directory = true;
+    name.origin = TextOrigin::OwnDirectory;
     name
 }
 
@@ -7713,7 +8354,7 @@ fn may_step_back(text: &Text) -> bool {
 }
 
 fn whole_ascii(text: &Text) -> Option<&[u8]> {
-    let is_whole = text.end.is_none() && !text.starts_at_own_directory;
+    let is_whole = text.end.is_none() && !text.starts_at_own_directory();
     (is_whole && text.start.is_ascii()).then_some(&text.start[..])
 }
 
@@ -7873,21 +8514,56 @@ fn is_changed_by_trim(text: &Text) -> bool {
     !is_kept(text.start.first()) || !(is_kept(last) || text.end.as_ref().is_some_and(Vec::is_empty))
 }
 
+/// Whether the URL parser escapes the byte where it stands in a path.
+pub fn is_escaped_in_url(byte: u8) -> bool {
+    !byte.is_ascii_graphic() || strings::contains_char(b"\"<>^`{}", byte)
+}
+
+fn has_escapes_in_url(path: &Text) -> bool {
+    let mut known = path.start.iter().chain(path.end.iter().flatten());
+    known.any(|&byte| is_escaped_in_url(byte))
+}
+
+/// What a piece of a relative URL is in the path of the file, unless it may be syntax of the URL.
+fn decode_piece_of_url(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut path = Vec::with_capacity(rest.len());
+    while let [byte, following @ ..] = rest {
+        let (byte, following) = match (*byte, following) {
+            (b'%', [high, low, following @ ..]) => {
+                // A load compares URLs as texts, so only an escape that the URL parser writes too is followed.
+                let digit = |digit: u8| strings::index_of_char_usize(b"0123456789ABCDEF", digit);
+                let decoded = (digit(*high)? * 16 + digit(*low)?) as u8;
+                if !is_escaped_in_url(decoded) {
+                    return None;
+                }
+                (decoded, following)
+            }
+            as_written => as_written,
+        };
+        if matches!(byte, b'%' | b'?' | b'#' | b'\\' | b':' | b'|') || byte.is_ascii_control() {
+            return None;
+        }
+        path.push(byte);
+        rest = following;
+    }
+    strings::is_valid_utf8(&path).then_some(path)
+}
+
 fn name_from_url_of_folder(folder: &[u8], text: &Text) -> Option<Text> {
-    let is_kept = |byte: &u8| {
-        byte.is_ascii_alphanumeric()
-            || matches!(byte, b'.' | b'/' | b'-' | b'_' | b'~' | b'@' | b'+')
-    };
-    let mut bytes = text.start.iter().chain(text.end.iter().flatten());
-    if text.starts_at_own_directory || text.start.starts_with(b"/") || !bytes.all(is_kept) {
+    let is_trimmed =
+        text.start.starts_with(b" ") || text.end.as_ref().unwrap_or(&text.start).ends_with(b" ");
+    if text.starts_at_own_directory() || text.start.starts_with(b"/") || is_trimmed {
         return None;
     }
     if text.start.is_empty() && folder == b"./" {
         return None;
     }
     let mut name = text.clone();
-    let last = name.start.rsplit(|&byte| byte == b'/').next();
-    if name.end.is_none() && matches!(last, Some(b"." | b"..")) {
+    for piece in std::iter::once(&mut name.start).chain(&mut name.end) {
+        *piece = decode_piece_of_url(piece)?;
+    }
+    let last = strings::after_last_char(&name.start, b'/');
+    if name.end.is_none() && matches!(last, b"." | b"..") {
         name.start.push(b'/');
     }
     if folder == b"./" && name.start.starts_with(b"../") {
@@ -7946,24 +8622,6 @@ pub(super) fn may_change_or_hand_on_its_object(key: &[u8]) -> bool {
             | b"__lookupSetter__"
             | b"__proto__"
             | b"constructor"
-            | b"toLocaleString"
-            | b"toString"
-            | b"valueOf"
-    )
-}
-
-fn is_member_of_every_object(key: &[u8]) -> bool {
-    matches!(
-        key,
-        b"__defineGetter__"
-            | b"__defineSetter__"
-            | b"__lookupGetter__"
-            | b"__lookupSetter__"
-            | b"__proto__"
-            | b"constructor"
-            | b"hasOwnProperty"
-            | b"isPrototypeOf"
-            | b"propertyIsEnumerable"
             | b"toLocaleString"
             | b"toString"
             | b"valueOf"

@@ -11,7 +11,7 @@ import { run } from "./harness/run";
 import { test } from "./measures";
 import { python, scriptEnvironment } from "./shell/tools";
 
-test.skipIf(!!without("the scripts of the shell"))(
+test.skipIf(!!without("AOT shell scripts"))(
   "the counts hold in the shell",
   async () => {
     const { stdout, stderr, exitCode } = await run(

@@ -156,7 +156,6 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - In a `cluster` worker, classes such as `http.IncomingMessage` are the engine's, so a change to them does not reach a client. The module lists the members of the primary's, but `"worker" in cluster` is true there too.
   A response that emits `close` before its end closes the connection if it still has the socket or has a head, its request is incomplete, or another one waits.
   What a method of `cluster.Worker` stores when it is called on the prototype itself is not seen.
-  A server behind a `Proxy` with a `get` trap cannot be sent to a child. If a socket and its `server` are both behind one, that breaks a `handleUpgrade` of the engine's `ws` in a `request` listener.
   Once the engine runs, a client in the same process may see a connection close before the server's listeners do.
   `NODE_UNIQUE_ID` stays in `process.env` until the worker loads `node:cluster` itself, and for good unless it is in parts. The primary does not call a replaced `net.Server.prototype.listen`.
 - As with `bun compile`, nothing is published on the `console.*` and `module.*` channels of `node:diagnostics_channel`. `url.parse` gives no warning of its deprecation.

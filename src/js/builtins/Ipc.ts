@@ -22,7 +22,9 @@ interface IpcSendOptions {
 // `handle` and `options` are the caller's second and third argument as they came. `options` can be the callback.
 export function serialize(message: unknown, handle: unknown, options: unknown, hasStaticTier: boolean) {
   // packages/bun-static has a node:net of its own, whose handles are no native objects.
-  const serializeStatic = hasStaticTier && (handle as object)[Symbol.for("::bunStaticSend::")];
+  // A trap of a Proxy around one of its servers does not find the member.
+  const key = hasStaticTier && Symbol.for("::bunStaticSend::");
+  const serializeStatic = key && ((handle as object)[key] ?? $getPrototypeOf(handle)?.[key]);
   if (serializeStatic) {
     const sent = serializeStatic.$call(handle, (options as IpcSendOptions | undefined)?.keepOpen);
     if (sent === undefined) throw $ERR_INVALID_HANDLE_TYPE();

@@ -1,11 +1,13 @@
 // The engine's ws on a static server.
 const { key, leaf: cert } = require("../../system/peers/network.json");
 
+const behindProxy = o => new Proxy(o, { get: (target, key) => target[key] });
 const CASES = {
-  serverBehindProxy() {
+  serverBehindProxy(wrap = socket => socket) {
     const { WebSocket, WebSocketServer } = require((process.env.WS ??= atob("d3M=")));
     const server = require("node:http").createServer(request => {
-      request.socket.server = new Proxy(server, { get: (target, key) => target[key] });
+      request.socket.server = behindProxy(server);
+      request.socket = wrap(request.socket);
       new WebSocketServer({ noServer: true }).handleUpgrade(request, request.socket, Buffer.alloc(0), socket =>
         socket.on("message", data => socket.send(data)),
       );
@@ -18,6 +20,7 @@ const CASES = {
       client.on("close", code => (console.log(code), server.close()));
     });
   },
+  socketBehindProxy: () => CASES.serverBehindProxy(behindProxy),
   throwingCallback() {
     const { WebSocket, WebSocketServer } = require((process.env.WS ??= atob("d3M=")));
     const server = require("node:https").createServer({ key, cert });

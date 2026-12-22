@@ -3461,8 +3461,9 @@ function nativeResponse(req: ServerRequest, socket: ServerSocket): unknown {
   const server = socket.server;
   const leaveHttp = server?.[(kLeaveHttp ??= require("internal/http").kLeaveHttp)];
   if (leaveHttp === undefined) {
-    // A trap of a Proxy around a static server does not find the member, but its sockets have it too.
-    if (server) (server[kStaticLeaveHttp] ?? socket[kStaticLeaveHttp])?.$call(server, socket, req);
+    // A trap of a Proxy around a static server or socket does not find the member, which both inherit.
+    if (server)
+      (server[kStaticLeaveHttp] ?? Object.getPrototypeOf(socket)?.[kStaticLeaveHttp])?.$call(server, socket, req);
     return undefined;
   }
   if (req[(kHeaderSource ??= require("internal/http").kHeaderSource)] !== undefined && req.socket !== socket)

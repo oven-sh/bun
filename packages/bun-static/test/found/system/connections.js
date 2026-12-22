@@ -383,7 +383,7 @@ const CASES = {
     tls.connect({ ...lax, port, ALPNProtocols: ["a"] }).on("error", nothing);
     log((await promise).code);
   },
-  async sentServers() {
+  async sentServers(wrap = server => server) {
     if (isChild()) return void process.on("message", (_, server) => (process.send(!!server), server?.close()));
     const child = spawn(...again("sentServers"), { stdio: ["ignore", "inherit", "inherit", "ipc"] });
     for (const module of [net, tls, http, https])
@@ -391,13 +391,14 @@ const CASES = {
         const server = module.createServer(identity);
         if (listens) await listen(server);
         try {
-          (child.send("server", server), log((await once(child, "message"))[0]));
+          (child.send("server", wrap(server)), log((await once(child, "message"))[0]));
         } catch (error) {
           log(error.code);
         }
       }
     child.disconnect();
   },
+  sentServersBehindProxies: () => CASES.sentServers(server => new Proxy(server, { get: (target, key) => target[key] })),
   membersOfServers() {
     for (const { Server } of [net, http, https]) log(Reflect.ownKeys(Server.prototype).map(String));
     log(Reflect.ownKeys(http.Server.prototype).filter(key => !Object.hasOwn(https.Server.prototype, key)).length);

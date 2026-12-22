@@ -162,10 +162,17 @@ function keepPairs(query, test) {
   $truncate(pairs, count);
   query.$$isChanged = true;
 }
+function needRoomForPairs(count) {
+  "use shared";
+  "use rare";
+  isHeapNearlyFull() ? throwTooLong() : needRoom($min(16 * count, 2 ** 32 - 1));
+}
 function parseQuery(query, text) {
   "use shared";
   $truncate(pairsOf(query), 0);
+  let count = 0;
   for (const part of text.slice(+text.startsWith("?")).split("&")) {
+    if (part && !(++count & 16383)) needRoomForPairs(count);
     const at = part.includes("=") ? part.indexOf("=") : part.length;
     if (part) addPair(query, decodeForm(part.slice(0, at)), decodeForm(part.slice(at + 1)));
   }

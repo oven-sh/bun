@@ -280,6 +280,16 @@ const cases = {
     ballast.fill(null);
     assert.equal((await fs.promises.readFile("large")).length, bytes.length);
   },
+  "queries without room"() {
+    const text = Buffer.alloc(8 * MB, "a&").toString();
+    leave(160);
+    refuses(
+      () => new URLSearchParams(text),
+      () => new URL("http://a/?" + text).searchParams,
+    );
+    ballast.fill(null);
+    assert.equal(new URLSearchParams(text).size, 4 * MB);
+  },
   async "forms without room"() {
     const field = '--z\r\nContent-Disposition: form-data; name="a"\r\n\r\n' + "a".repeat(MB / 2) + "\r\n";
     const formOf = (body, type) => new Response(body, { headers: { "content-type": type } }).formData();

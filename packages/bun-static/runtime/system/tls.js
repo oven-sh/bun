@@ -155,7 +155,9 @@ $provide("Listener.bind.ts:addServerName", addServerName);
 $provide("Listener.bind.ts:setSecureContext", ({ tls }, context) => {
   if (tls) (idOf(context), (tls.secureContext = context));
 });
-$provide("socket_body.bind.ts:usePsk", (handle, hint) => handle.usePresharedKey?.(hint) ?? true);
+$provide("socket_body.bind.ts:usePsk", (handle, hint) =>
+  handle instanceof SecureHandle ? (handle.usePresharedKey(hint) ?? true) : true,
+);
 
 const { Handle, bytesOf } = require("./handles");
 /** The questions of StaticTLSServers.h, and the answers to the first that are not contexts. */

@@ -195,7 +195,9 @@ class StreamChannel {
   }
   close() {
     try {
-      this.stream.destroySoon && !this.stream.destroyed ? this.stream.destroySoon() : this.end();
+      this.stream.destroySoon && channels().has(this.stream, "destroySoon") && !this.stream.destroyed
+        ? this.stream.destroySoon()
+        : this.end();
     } catch (error) {
       $prelude.report(error);
     }
@@ -241,7 +243,10 @@ $provide("socket_body.bind.ts:getBytesRead", handle => handle.bytesRead ?? 0);
 $provide("socket_body.bind.ts:hasPendingRead", handle => $sys.socketHasInput(handle?.fd ?? -1));
 $provide("socket_body.bind.ts:checkServerIdentityInHandshake", (handle, checks) => (handle.checksName = checks));
 const nothing = () => {};
-$provide("socket_body.bind.ts:releaseHeldFlight", handle => (handle.above ?? handle).onDestroy?.());
+$provide("socket_body.bind.ts:releaseHeldFlight", handle => {
+  const top = handle instanceof Handle && (handle.above ?? handle);
+  if (top && channels().has(top, "onDestroy")) top.onDestroy();
+});
 $provide("socket_body.bind.ts:firstFlightBeforeFin", nothing);
 $provide("node_http_binding.bind.ts:httpConnectionOf", handle =>
   handle?.channel?.isHttp ? handle.channel : undefined,

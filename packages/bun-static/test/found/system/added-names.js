@@ -11,7 +11,8 @@ import { WebSocket as Client, WebSocketServer } from "ws";
 import { root as ca, key, leaf, middle } from "../../system/peers/network.json";
 
 const NAMES = `0 1 length make get set value ref newListener removeListener secure keylog response
-  ERR_STREAM_WRITE_AFTER_END`.split(/\s+/);
+  ERR_STREAM_WRITE_AFTER_END stopWaiting onRecords onLoss onEarlyEnd onEstablished onDestroy finishEvent destroySoon retry
+  takeOver end write uncork`.split(/\s+/);
 
 const [host, identity] = ["127.0.0.1", { key, cert: leaf + middle }];
 const portOf = server => new Promise(resolve => server.listen(0, host, () => resolve(server.address().port)));
@@ -57,6 +58,19 @@ const USES = {
     const socket = new Client(`ws://${host}:${await portOf(server)}`);
     return new Promise(resolve => socket.on("message", resolve));
   },
+  async secureWs() {
+    const server = https.createServer(identity);
+    new WebSocketServer({ server }).on("connection", socket => {
+      for (let n = 0; n < 3; n++) socket.send(Buffer.alloc(1 << 22));
+      socket.send("text");
+    });
+    const socket = new Client(`wss://${host}:${await portOf(server)}`, { ca });
+    return new Promise(resolve => socket.on("message", (data, isBinary) => isBinary || resolve(data)));
+  },
+  async secureFetch() {
+    const server = tls.createServer(identity, x => x.once("data", () => x.end("HTTP/1.0 200 OK\r\n\r\ntext")));
+    return (await fetch(`https://${host}:${await portOf(server)}`, { tls: { ca } })).text();
+  },
   async serve() {
     const { url } = Bun.serve({ hostname: host, port: 0, fetch: request => new Response(request.body) });
     return (await fetch(url, { method: "PUT", body: "text" })).text();
@@ -92,7 +106,8 @@ const USES = {
 
 async function main(name) {
   // A server of TLS listens for that event itself.
-  if (name === "newListener") (delete USES.https, delete USES.untrusted, delete USES.tlsOverStream);
+  if (name === "newListener")
+    for (const title of ["https", "untrusted", "tlsOverStream", "secureWs", "secureFetch"]) delete USES[title];
   Object.prototype[name] = 1;
   for (const [title, use] of Object.entries(USES)) console.log(`${title} ${await use()}`);
   process.exit();

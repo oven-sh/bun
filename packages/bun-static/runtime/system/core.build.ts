@@ -21,6 +21,13 @@ export const patches: Area["patches"] = {
     [/(function isInsideNodeModules\(.*\) \{)[^]*?\n\}/, "$1 return true; }"],
     [/\$putByIdDirectPrivate\(kInternalSendOptions.*/, ""],
   ],
+  // This may load after the program has added such a name to all objects.
+  "internal/streams/duplex": [
+    [
+      "Duplex.prototype[method] ||=",
+      "if (!Duplex.prototype[method] || Duplex.prototype[method] === {}[method]) Duplex.prototype[method] =",
+    ],
+  ],
   "internal/streams/writable": [["Number(kDestroyed !== 0)", "1"]],
   "internal/url": [[/\$bindgen\(/g, `require("support")["$$bindgen"](`]],
   "internal/util/deprecate": [[/const codesWarned = .*/, "const codesWarned = $$codesWarned();"]],

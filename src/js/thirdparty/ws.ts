@@ -3460,7 +3460,11 @@ function wrapsNativeConnection(connection: ServerSocket | undefined, socket: Ser
 function nativeResponse(req: ServerRequest, socket: ServerSocket): unknown {
   const server = socket.server;
   const leaveHttp = server?.[(kLeaveHttp ??= require("internal/http").kLeaveHttp)];
-  if (leaveHttp === undefined) return void server?.[kStaticLeaveHttp]?.(socket, req);
+  if (leaveHttp === undefined) {
+    // A trap of a Proxy around a static server does not find the member, but its sockets have it too.
+    if (server) (server[kStaticLeaveHttp] ?? socket[kStaticLeaveHttp])?.$call(server, socket, req);
+    return undefined;
+  }
   if (req[(kHeaderSource ??= require("internal/http").kHeaderSource)] !== undefined && req.socket !== socket)
     return undefined;
   // handleUpgrade() can be called from a 'request' listener, or before the body of the request has ended.

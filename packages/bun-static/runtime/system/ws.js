@@ -131,7 +131,7 @@ class Served extends Peer {
     if (this.corkedSize) this.flush();
   }
   flush() {
-    if (this.#channel.unsent) this.#channel.retry?.();
+    if (this.#channel.unsent && require("./channels").has(this.#channel, "retry")) this.#channel.retry();
     const rest = this.frames.outputFor(this.#channel);
     this.corkedSize = 0;
     if (rest && this.#channel.write(rest) < 0) this.#lost += rest.length;

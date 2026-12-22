@@ -13,6 +13,10 @@ const [EBADF, EAGAIN, EPIPE, EPROTO, ENOTSOCK, ECONNRESET] = [-9, -11, -32, -71,
 const pendingError = fd => -Math.max($sys.socketOption(fd, 1, 4, -1), 0);
 const isSocket = fd => $sys.socketOption(fd, 1, 3, -1) > 0;
 
+const PLAIN = {};
+/** For an optional method. One that the program has added to all objects does not count. */
+const has = (o, key) => o[key] !== undefined && o[key] !== PLAIN[key];
+
 /** After a write that returned false: the program may change its buffer before the rest is sent. */
 function copyLast(channel, bytes) {
   const { queue } = channel;
@@ -50,7 +54,7 @@ function advance(channel, count) {
 function dropQueue(channel, size) {
   for (const part of channel.queue) discard(part);
   [channel.queue, channel.offset] = [[], 0];
-  if (size) channel.owner.onLoss?.(size);
+  if (size && has(channel.owner, "onLoss")) channel.owner.onLoss(size);
 }
 /** Saves a call of the kernel for each of many small writes. */
 function joinFirst(queue) {
@@ -343,7 +347,7 @@ class SecureChannel {
   onData(input, isEvent) {
     // Nothing would ever take what follows the end.
     if (!this.hasReadGoodbye && !this.hasFailed) $sys.tlsFeed(this.id, input);
-    if (input) this.owner.onRecords?.(input.length);
+    if (input && has(this.owner, "onRecords")) this.owner.onRecords(input.length);
     // A stream below may answer inside a write, and that must not overtake what has been read.
     if (!this.hasBegun || this.feeds++) return;
     try {
@@ -357,7 +361,8 @@ class SecureChannel {
   #read() {
     const [isFirst, context] = [!this.isEstablished, $sys.context()];
     if (isFirst && (this.#shakeHands(), !this.isEstablished)) return;
-    if (isFirst && (this.owner.onEstablished?.(), this.isClosed)) return;
+    if (isFirst && has(this.owner, "onEstablished")) this.owner.onEstablished();
+    if (isFirst && this.isClosed) return;
     const [bytes, end, renegotiation] = $sys.tlsRead(this.id);
     this.hasFailed = end !== undefined && end !== true;
     this.hasReadGoodbye ||= end === true;
@@ -365,7 +370,8 @@ class SecureChannel {
     const sendsLater = isFirst && this.waiting && end === undefined && this.below.isReady;
     // A connection of node:http stops reading while there is any output, even if that is not its own.
     if (!sendsLater && !this.#send() && this.owner.isHttp) this.owesDrain = true;
-    if (renegotiation && !this.isClosed) this.owner.onRenegotiated?.(errorOf(renegotiation));
+    if (renegotiation && !this.isClosed && has(this.owner, "onRenegotiated"))
+      this.owner.onRenegotiated(errorOf(renegotiation));
     this.#report();
     // What comes with the end of a renegotiation is delivered before the writes that have waited for that.
     const retriesLater = !isFirst && this.waiting;
@@ -375,14 +381,14 @@ class SecureChannel {
     if (bytes.length && !this.isClosed) ($sys.setContext(context), this.owner.onData(bytes));
     if (retriesLater) this.onDrain(0);
     if (end === undefined) return;
-    if (bytes.length) this.owner.finishEvent?.();
+    if (bytes.length && has(this.owner, "finishEvent")) this.owner.finishEvent();
     $sys.setContext(context);
     // Whoever awaits the handshake still finds the connection.
     if (end === true) isFirst ? queueMicrotask(() => process.nextTick(() => this.#onGoodbye())) : this.#onGoodbye();
     else if (!this.isClosed) (this.owner.onFailure(codedError("EPROTO", end)), this.onClose(0));
   }
   #onGoodbye() {
-    this.below.stopWaiting?.();
+    if (has(this.below, "stopWaiting")) this.below.stopWaiting();
     this.staysHalfOpen ? this.onEnd() : this.onClose(0);
   }
   onDrain(errno) {
@@ -397,12 +403,12 @@ class SecureChannel {
   }
   onEnd() {
     if (this.feeds > 1) return queueMicrotask(() => this.onEnd());
-    if (!this.isEstablished && !this.isClosed) this.owner.onEarlyEnd?.();
+    if (!this.isEstablished && !this.isClosed && has(this.owner, "onEarlyEnd")) this.owner.onEarlyEnd();
     if (!this.isEstablished || (this.wantsEnd && !this.unsent)) this.onClose(0);
     else if (!this.hasEnded && !this.isClosed) ((this.hasEnded = true), this.owner.onEnd());
   }
   onLoss(size) {
-    this.owner.onLoss?.(size);
+    if (has(this.owner, "onLoss")) this.owner.onLoss(size);
   }
   // These two come from the TLS below this, to a proxy.
   onEvent() {}
@@ -460,4 +466,4 @@ class SecureChannel {
   }
 }
 
-module.exports = { copyLast, Channel, SecureChannel, codedError };
+module.exports = { has, copyLast, Channel, SecureChannel, codedError };

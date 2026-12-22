@@ -8,7 +8,7 @@
 // "tls" has Bun's options, or for most of them a "context" from contextFor. Only "rejectUnauthorized: false" turns verification off.
 // Verified connections with the same context and "sessionKey" resume each other's sessions, as in session_cache.rs.
 
-const { Channel, SecureChannel, codedError } = require("./channels");
+const { has, Channel, SecureChannel, codedError } = require("./channels");
 const { inThread } = require("./loop");
 
 const [AI_ADDRCONFIG, EAI_AGAIN] = [32, -3];
@@ -175,7 +175,7 @@ class Connection {
     this.handlers.data(bytes);
   }
   onDrain(errno) {
-    if (!errno) this.handlers.drain?.();
+    if (!errno && has(this.handlers, "drain")) this.handlers.drain();
   }
   onLoss(size) {
     this.#lost += size;

@@ -201,7 +201,11 @@ class Handshake {
   }
   open() {
     const { host, port, proxy } = this.#plan;
-    if (!this.#isWithProxy) return (this.connection.write(requestOf(this.#plan, this.#key)), this.#owner.takeOver?.());
+    if (!this.#isWithProxy) {
+      this.connection.write(requestOf(this.#plan, this.#key));
+      if (require("./channels").has(this.#owner, "takeOver")) this.#owner.takeOver();
+      return;
+    }
     const lines =
       missingLines(proxy.fields, { "Proxy-Authorization": authorizationOf(proxy.url) }) + linesOf(proxy.fields);
     this.connection.write(connectRequest(`${host}:${port}`, proxy.fields, lines));
@@ -238,7 +242,8 @@ class Handshake {
     [this.#isWithProxy, this.#skipped] = [false, 0];
     if (!tls) return (this.open(), rest);
     this.connection.startTLS({ ...tls, servername: tls.servername || host });
-    if (rest.length) this.connection.channel.onData?.(rest);
+    if (rest.length && require("./channels").has(this.connection.channel, "onData"))
+      this.connection.channel.onData(rest);
   }
   #finish(head, rest) {
     const owner = this.#owner;

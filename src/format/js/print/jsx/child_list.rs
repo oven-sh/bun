@@ -370,6 +370,22 @@ impl<'a, N: ChildNode> Children<'a, N> {
     fn push_space_before_edge_whitespace(&mut self) -> bool {
         self.meta.has_edge_whitespace = true;
         let is_empty = |part: &Part| part.is_empty_content();
+        let is_line = |part: &Part| {
+            matches!(
+                part,
+                Part::Separator(Separator::SoftLine | Separator::HardLine)
+            )
+        };
+        // An empty line before it is one line break, and one after the opening tag is none, as they are once
+        // `without_redundant_separators` has run: the next time, that is what the source has.
+        while let [rest @ .., before, line, last] = &self.parts[..]
+            && is_empty(before)
+            && is_line(line)
+            && is_empty(last)
+            && rest.last().is_none_or(is_line)
+        {
+            self.parts.truncate(self.parts.len() - 2);
+        }
         match &mut self.parts[..] {
             // It's the first child: the tag, the space and the word stay on one line.
             [only] if is_empty(only) => self.meta.start = TagEdge::Glued,

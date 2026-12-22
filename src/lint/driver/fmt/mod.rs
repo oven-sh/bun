@@ -1184,8 +1184,14 @@ pub fn is_same_program_for_tests(path: &[u8], before: &[u8], after: &[u8]) -> bo
         };
         with_tree(&how, after, |tree, atoms, _| {
             let (has_errors, tree) = match &tree {
-                Summary::InPlace(hir) => (hir.has_errors, Program::new(&**hir, after, atoms)),
-                Summary::InArena(hir) => (hir.has_errors, Program::new(&**hir, after, atoms)),
+                Summary::InPlace(hir) => (
+                    hir.has_errors || hir.has_parse_diagnostics,
+                    Program::new(&**hir, after, atoms),
+                ),
+                Summary::InArena(hir) => (
+                    hir.has_errors || hir.has_parse_diagnostics,
+                    Program::new(&**hir, after, atoms),
+                ),
             };
             !has_errors
                 && bun_format::verify::compare(

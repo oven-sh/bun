@@ -3108,15 +3108,24 @@ describe.concurrent("bun fmt", () => {
         "c.tsx": `x = <p>{" "}\u3000text</p>;\n`,
         "d.tsx": `x = <p>word{" "}\u3000{b}</p>;\n`,
         "e.tsx": `x = <p><br />\n{" "}\u3000text</p>;\n`,
+        // An empty line before the `{" "}` is no more than a line break.
+        "f.tsx": `x = <p>\n\n  {" "}\u3000text\n</p>;\n`,
+        "g.tsx": `x = <p>\n  {a}\n\n  {" "}\u3000text\n</p>;\n`,
+        "h.tsx": `x = <p>\n  <br />\n\n\n  {" "}\u3000text\n</p>;\n`,
       };
       const result = await formatChecked(spaces, [], { reads: Object.keys(spaces) });
-      expect(result.files).toEqual({
+      const printed = {
         "a.tsx": "x = <p>a\u3000 b</p>;\n",
         "b.tsx": broken(["{a} \u3000{b}"]),
         "c.tsx": "x = <p> \u3000text</p>;\n",
         "d.tsx": "x = <p>word \u3000{b}</p>;\n",
         "e.tsx": broken(["<br /> \u3000text"]),
-      });
+        "f.tsx": "x = <p> \u3000text</p>;\n",
+        "g.tsx": "x = <p>{a} \u3000text</p>;\n",
+        "h.tsx": broken(["<br /> \u3000text"]),
+      };
+      expect(result.files).toEqual(printed);
+      expect(await different(printed, [])).toEqual([]);
     });
 
     // The closing tag follows the last child, and a child before it is printed as it is written, on several lines.

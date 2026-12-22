@@ -276,9 +276,9 @@ struct Pool {
     std::list<Job> deferred;
     unsigned computations = 0;
     std::list<Job> finished;
-    // Of the files that the loop has yet to copy. And when it has last copied one, or had none.
+    // Of the files that the loop has yet to copy. And since when it could have copied the next.
     size_t bytesAhead = 0;
-    MonotonicTime copiedAt;
+    MonotonicTime waitsSince;
     bool isFarAhead() const { return bytesAhead > 8 << 20; }
     // For the paused threads, which count as idle.
     std::condition_variable hasCaughtUp;
@@ -336,15 +336,20 @@ static size_t sizeOfFile(const Job& job, const Value& result)
     return size >= 16 << 10 && isFileJob(job) ? size : 0;
 }
 // Threads read faster than the loop copies, so a file for each client would pile up.
-// But a loop that is busy with something else takes them all in one turn, or may be waiting for a later job.
+// But a loop that is busy with something else takes them all in one turn, or may be waiting for a later job. It only gets one short pause.
 static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t size)
 {
-    std::chrono::microseconds patience(std::min<size_t>(1000 + size / 800, 20000));
-    for (bool goesOn = true; goesOn && pool().isFarAhead() && MonotonicTime::now() < pool().copiedAt + 1_us * patience.count();) {
+    Seconds patience = std::min(1_ms + 1_us * size / 800, 20_ms), left = patience;
+    auto rest = [&] { return pool().waitsSince + patience - MonotonicTime::now(); };
+    // This thread may have had the loop's core until now.
+    if (rest() > 0_s)
+        pool().waitsSince = MonotonicTime::now();
+    while (left > 0_s && pool().isFarAhead()) {
+        auto end = std::chrono::system_clock::now() + std::chrono::microseconds(left.microsecondsAs<int64_t>());
         pool().idle++, pool().paused++;
-        bool isLate = pool().hasCaughtUp.wait_until(locker, std::chrono::system_clock::now() + patience) == std::cv_status::timeout;
+        bool isLate = pool().hasCaughtUp.wait_until(locker, end) == std::cv_status::timeout;
         pool().idle--, pool().paused--, pool().isWaking = false;
-        goesOn = isLate && !pool().waiting.empty() && isFileJob(pool().waiting.front());
+        left = isLate && !pool().waiting.empty() && isFileJob(pool().waiting.front()) ? rest() : 0_s;
     }
 }
 
@@ -376,7 +381,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     }
     pool().finished.splice(pool().finished.end(), pool().running, place);
     if (size && !pool().bytesAhead)
-        pool().copiedAt = MonotonicTime::now();
+        pool().waitsSince = MonotonicTime::now();
     pool().bytesAhead += size;
     if (pool().finished.size() == 1) {
         // The loop would wake only to wait for the lock. Its next job needs no new thread, since this one is about to look.
@@ -515,7 +520,7 @@ static size_t keptBytes;
 static void noteCopy(const Finished& job)
 {
     std::unique_lock locker(pool().lock);
-    pool().bytesAhead -= job.sizeOfFile, pool().copiedAt = MonotonicTime::now();
+    pool().bytesAhead -= job.sizeOfFile, pool().waitsSince = MonotonicTime::now();
     unlockAndWake(locker);
 }
 // Only a result that finds no other sets the signal, so whoever clears it has to take them all, or set it again.

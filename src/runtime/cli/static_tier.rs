@@ -59,6 +59,14 @@ extern "C" fn Bun__StaticTier__denyWriteExecute() {
     bun_jsc::compiled_program::deny_write_execute_memory();
 }
 
+/// For a program that crashes before `main`. Nothing has found out yet whether stderr has colors.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__startCrashHandler() {
+    bun_core::output::ENABLE_ANSI_COLORS_STDERR.store(false, Relaxed);
+    bun_crash_handler::init();
+}
+
 fn is_wanted(is_process_ready: bool) -> bool {
     Bun__StaticTier__isEmbedded(is_process_ready)
         && !bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false)
@@ -66,7 +74,7 @@ fn is_wanted(is_process_ready: bool) -> bool {
 
 fn run(is_process_ready: bool) {
     if is_wanted(is_process_ready) {
-        // SAFETY: `main` begins with `run_embedded`, which stores its arguments.
+        // SAFETY: `main` has called `run_embedded`, which stores its arguments.
         unsafe { Bun__StaticTier__runEmbedded(ARGC.load(Relaxed), ARGV.load(Relaxed), false) };
     }
 }

@@ -134,6 +134,8 @@ extern "C" size_t highway_memrmem16(const uint16_t*, size_t, const uint16_t*, si
 extern "C" void Bun__ensureICUDefaultLocale();
 extern "C" const char* Bun__errnoName(int);
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
+extern "C" void Bun__StaticTier__startCrashHandler();
+extern "C" bool CrashHandler__getAction(struct sigaction*);
 
 namespace Bun {
 namespace StaticSolver {
@@ -173,12 +175,13 @@ namespace Bun::StaticTier {
 
 static void *engineStack, *programStack;
 static int argumentCount;
+static bool isBeforeMain;
 static char** arguments;
 static const u8* notes;
 extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
 [[gnu::used]] static struct {
-    char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=";
+    char beBun[16] = "BUN_BE_BUN", self[16] = "/proc/self/exe", statistics[24] = "BUN_STATIC_STATS", command[16] = "--static-tier", fork[12] = "--bun-fork=", noOrphans[28] = "BUN_FEATURE_FLAG_NO_ORPHANS";
 } names;
 static thread_local bool awaitsEngine;
 // Only the thread that has the bridge has this.
@@ -305,6 +308,26 @@ static int reserveAddresses()
     return isReserved ? 0 : (munmap(base, size), EADDRINUSE);
 }
 
+// Bun's crash handler is on other pages, so it is only set up for a crash.
+RARE void reportCrash(int number, siginfo_t* info, void* context)
+{
+    Bun__StaticTier__startCrashHandler();
+    if (struct sigaction action; CrashHandler__getAction(&action))
+        action.sa_sigaction(number, info, context);
+    raise(number);
+}
+// `main` replaces the stack and the actions. The signals are CRASH_HANDLER_SIGNALS of Global.rs.
+static ALWAYS_INLINE void expectCrashes()
+{
+    stack_t stack {};
+    stack.ss_sp = ((LargeTables*)LARGE_TABLES)->signal_stack, stack.ss_size = sizeof(LargeTables::signal_stack);
+    sigaltstack(&stack, nullptr);
+    struct sigaction action {};
+    action.sa_sigaction = reportCrash, action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND;
+    for (int number : { SIGSEGV, SIGILL, SIGBUS, SIGFPE, SIGABRT, SIGTRAP })
+        sigaction(number, &action, nullptr);
+}
+
 // Returns why it cannot be mapped, or null.
 static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
 {
@@ -354,6 +377,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     arguments = argv;
     signal(SIGPIPE, SIG_IGN);
     signal(SIGXFSZ, SIG_IGN);
+    if (isBeforeMain)
+        expectCrashes();
     if (header.has_system)
         Natives::Processes::start();
 #if ASSERT_ENABLED
@@ -616,15 +641,18 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
     work_ahead(WITH_ENGINE);
 }
 
-// Setting up the allocator touches a megabyte, and most programs never use it. `main` knows what BUN_BE_BUN means.
+// Setting up the allocator touches a megabyte, and most programs never use it. `main` knows what the two variables mean.
 extern "C" void Bun__StaticTier__runBeforeInitializers(int argc, char** argv)
 {
     if (embedded.plansReads)
         plan_reads_of_bun(names.self, embedded.offset, embedded.plansReads == 2 || embedded.rehearsal % 2, !!embedded.rehearsal);
     if (embedded.rehearsal)
         load_rehearsal(names.self, embedded.rehearsal);
-    if (Bun__StaticTier__isEmbedded(false) && !getenv(names.beBun))
+    if (Bun__StaticTier__isEmbedded(false) && !getenv(names.beBun) && !getenv(names.noOrphans)) {
+        isBeforeMain = true;
         Bun__StaticTier__runEmbedded(argc, argv, false);
+        isBeforeMain = false;
+    }
 }
 
 extern "C" void Bun__StaticTier__runCommand(int argc, char** argv, void (*initializeEngine)())

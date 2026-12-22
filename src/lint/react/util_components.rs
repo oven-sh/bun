@@ -270,8 +270,8 @@ pub(crate) struct Components<'a> {
     walk: Walk,
     /// See [`Components::closest_candidate`].
     candidates: IdMap<Scope<'a>, Option<Scope<'a>>>,
-    /// The same for a climb that ends at the scope that binds `this`.
-    candidates_of_this: IdMap<Scope<'a>, Option<Scope<'a>>>,
+    /// The same for a climb that ends at the scope that binds `this`. Only a file without a config has one.
+    candidates_of_this: Option<Box<IdMap<Scope<'a>, Option<Scope<'a>>>>>,
     /// Cache of [`Components::get_pragma_component_wrapper`] for a function, where the result
     /// doesn't depend on how far the walk is. Many nodes inside a function wrapped in many calls
     /// look it up.
@@ -323,7 +323,7 @@ impl<'a> Components<'a> {
             stages: Vec::new(),
             walk: Walk::NotStarted,
             candidates: IdMap::new(),
-            candidates_of_this: IdMap::new(),
+            candidates_of_this: None,
             wrappers: IdMap::new(),
             wrapped: IdMap::new(),
             may_have_explicit: OnceCell::new(),
@@ -888,11 +888,11 @@ impl<'a> Components<'a> {
                 break None;
             };
             let known = if OF_THIS {
-                &self.candidates_of_this
+                self.candidates_of_this.as_deref()
             } else {
-                &self.candidates
+                Some(&self.candidates)
             };
-            if let Some(&known) = known.get(it) {
+            if let Some(&known) = known.and_then(|known| known.get(it)) {
                 break known;
             }
             passed.push(it);
@@ -906,7 +906,7 @@ impl<'a> Components<'a> {
             current = it.parent();
         };
         let known = if OF_THIS {
-            &mut self.candidates_of_this
+            &mut **self.candidates_of_this.get_or_insert_default()
         } else {
             &mut self.candidates
         };

@@ -7,7 +7,7 @@ import type { Contents } from "../computed";
 import { nearest, virtualPath } from "../loader";
 import { awaitsIn, type Node } from "../scope";
 import type { Undeclared } from "../sloppy";
-import { compilerOptionsFor, File, loaderFor, NeedsBundler, PARSERS, typeIn, type Request } from "./file";
+import { compilerOptionsFor, File, isBlankData, loaderFor, NeedsBundler, PARSERS, typeIn, type Request } from "./file";
 
 export interface Host {
   entry: string;
@@ -103,7 +103,7 @@ export class Graph {
       if (!Object.hasOwn(PARSERS, loader)) throw new NeedsBundler();
       try {
         const data = Bun.file(path);
-        if (!data.size && /^(json5|yaml|xml)$/.test(loader)) return Object.assign(file, { value: {} });
+        if (await isBlankData(data, loader)) return Object.assign(file, { value: {} });
         // XML says itself how it is encoded.
         return Object.assign(file, { value: PARSERS[loader](await (loader === "xml" ? data.bytes() : data.text())) });
       } catch (error: any) {

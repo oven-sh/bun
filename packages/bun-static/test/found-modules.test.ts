@@ -50,6 +50,23 @@ const [OPEN, PARTS] = [
 const ATTEMPT = "function attempt(f) { try { console.log(f()); } catch (error) { console.log(error.name); } }";
 
 describe.skipIf(!hasTier)("found by the corpus of AOT", () => {
+  agrees("data files with only a line break", {
+    "main.cjs": 'console.log(require("./a.yaml"), require("./b.json5"), require("./c.yaml"));',
+    "a.yaml": "\n",
+    "b.json5": " \r\n",
+    "c.yaml": "#\n",
+  });
+  agrees(
+    "blank data that is asked for as text or as a file",
+    {
+      "main.js":
+        'import a from "./a.yaml" with { type: "text" }; import b from "./b.xml" with { type: "file" }; console.log([a], typeof b);',
+      "a.yaml": "\n",
+      "b.xml": "",
+    },
+    "--without",
+    "linker",
+  );
   const HIDDEN = `async function load() {
       console.log((await eval('import("modern")')).default, (await (0, eval)(\`import('./a.mjs')\`)).default)
       await new Function("return import(\\"./b.mjs\\");")().then(b => console.log(b.default))

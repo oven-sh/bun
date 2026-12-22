@@ -128,7 +128,11 @@ var protocolPattern = /^([a-z0-9.+-]+:)/i,
     "wss:": true,
   };
 
-const { isInsideNodeModules } = require("internal/shared");
+const isInsideNodeModules: (frameLimit: number) => boolean = $newCppFunction(
+  "FormatStackTraceForJS.cpp",
+  "jsFunctionIsInsideNodeModules",
+  1,
+);
 
 let urlParseWarned = false;
 

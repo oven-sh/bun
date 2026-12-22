@@ -4,7 +4,7 @@ use bun_alloc::Arena;
 use bun_ast::{E, ExprData, Log, StoreRef};
 use bun_js_parser::defines::parse_non_json_define_expr;
 pub use bun_js_parser::defines::{Define, DefineData, DefineExpr, DefineFlags};
-pub(crate) use bun_js_parser::defines::{are_parts_equal, parse_global_name};
+pub(crate) use bun_js_parser::defines::{Parts, are_parts_equal, parse_global_name};
 use bun_options_types::compile_target::CompileTarget;
 use bun_parsers::json_parser;
 

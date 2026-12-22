@@ -22,6 +22,9 @@ The files in `../conformance` run them all and compare byte for byte. CI limits 
 | `<test>.trace.json` | what `traceResolution` logs                                                                |
 | `<test>.contentmapper` | the files that content mappers produce, and the errors in them                          |
 
+The first file parses `lib.*.d.ts` for each test, as `bun check` does. The others parse them once for 64 tests. On CI's
+Debian lanes, or with `EXPECTED_PLATFORM_DISTRO=debian`, every file goes the first way.
+
 TypeScript also has `.js.map` and `.sourcemap.txt` baselines. They aren't in the bundle.
 
 One test is skipped. `deprecatedReferenceInEnumComputedNameNoFlake` expects TS6385, "'oldValue' is deprecated". That's a

@@ -75,6 +75,13 @@ const CASES = {
         log(error.code ?? error.message.split(" (")[0]);
       }
   },
+  attributesOfProcess() {
+    for (const key of ["env", "argv", "pid", "execPath"]) {
+      const value = process[key];
+      Object.defineProperty(process, key, { writable: key !== "env" });
+      log(key, process[key] === value);
+    }
+  },
   zeroInRemovedPart() {
     try {
       log(typeof fs.realpathSync("a\0/.."));

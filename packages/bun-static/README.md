@@ -624,7 +624,7 @@ In a program that is open or in parts:
 - `AsyncLocalStorage.prototype.run` calls `enterWith`, and `disable` also reaches a continuation from before a nested `run`. As in Node.js, a listener of `unhandledRejection` also sees the store where `then`, `finally`, `Promise.all` or its like has only passed a rejection on.
 - A dropped statement or connection of SQLite keeps its lock for longer the larger the heap is. Once the engine has started, that may last until the program has something to do.
 - `isDeepStrictEqual` takes a date or an error whose prototype is `Object.prototype` for a plain object.
-- **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in, nor always built-ins that only call each other. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
+- **With `node:vm`,** a timeout stops the program's code, but not a single long call of a built-in, nor always built-ins that only call each other. An open program has to spell the name of the option for that. To a script's built-ins, a static `Map`, `Set` or iterator is a proxy. A promise takes more jobs to cross. The guard of contexts adds about 30% to a script's first reads of an instance, and 70% to an accessor of an object without a prototype.
   A string above the limit throws as it crosses.
   **`node:vm` is not a security boundary, and the bridge has had no human review as one.** Do not run untrusted code in it.
 - **Differs silently:** the generators of inner functions that are only called share a prototype.

@@ -240,7 +240,7 @@ export const SMALL_SOURCE = 1.5e6;
 export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 /** Only a small program with dynamic objects and without the system library has these. A large one spells too much. */
 export const SMALL_SPELLINGS = {
-  timeLimits: /^(?=[^]*"(node:)?vm")[^]*\b(timeout|breakOnSigint)( ?[:,}])/,
+  timeLimits: /^(?=[^]*"(node:)?vm")[^]*\b(timeout|breakOnSigint)\b/,
   entersContext: /\.enterWith\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };

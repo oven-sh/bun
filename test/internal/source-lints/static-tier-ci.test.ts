@@ -9,6 +9,7 @@ const staticTierFiles = new RegExp(/^const staticTierFiles =\s+\/(.*)\/;$/m.exec
 test.each([
   ["packages/bun-static/cli.ts", true],
   ["src/aot/compile/inputs.rs", true],
+  ["src/codegen/generate-static-tier-sources.ts", true],
   ["src/jsc/bindings/BunStaticSolver.cpp", true],
   ["src/jsc/bindings/static_tier/layout.h", true],
   ["src/runtime/dns_jsc/static_dns.rs", true],

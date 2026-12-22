@@ -878,7 +878,7 @@ function getWindowsCargoTestStep(platform: Platform): CommandStep {
 }
 
 const staticTierFiles =
-  /^packages\/bun-static\/(?!.*\.md$)|static_tier|BunStatic|^src\/(runtime\/.*\/static_|trim\/packed_texts\.rs|aot\/compile\/inputs\.rs)/;
+  /^packages\/bun-static\/(?!.*\.md$)|static_tier|static-tier-sources|BunStatic|^src\/(runtime\/.*\/static_|trim\/packed_texts\.rs|aot\/compile\/inputs\.rs)/;
 
 /**
  * The tests of packages/bun-static. A pull request that changes the tier, or has [static tests] in its commit's subject,

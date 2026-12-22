@@ -2167,6 +2167,17 @@ describe("bundler", () => {
     outfile: "/out.mjs",
     run: { stdout: "function\n2 3 4" },
   });
+  itBundled("dce/NestedVarWithNameOfOverwrittenLabeledFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        a: function unused() {} function unused() {} { var unused = 1 }
+        b: function read() { return 1 } function read() { return 2 } { console.log(read()); var read = 3 }
+        console.log(read);
+      `,
+    },
+    outfile: "/out.mjs",
+    run: ["/entry.js", "/out.mjs"].map(file => ({ file, runtime: "node", stdout: "2\n3" })),
+  });
   const varsWithNamesOfFunctions = /* js */ `
     console.log(typeof top, twice(), afterLabel(), beforeLabel());
     function top() {} var top = 1;

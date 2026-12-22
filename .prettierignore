@@ -49,7 +49,7 @@ src/js/internal/repl/acorn-walk.ts
 test/aot/answers
 
 # tests that we copied from other projects or that a tool wrote
-*.any.js
+test/**/*.any.js
 test/bundler/transpiler/esbuild-decorator-tests.ts
 test/fixtures/copy
 test/integration/vite-build/the-test-app
@@ -65,7 +65,12 @@ test/js/third_party/wpt-streams/streams
 # the output of tsc, Babel, bundlers and minifiers, as they print it
 test/aot/parallel-test-runs/files-under-the-mark-of-a-build
 test/aot/parallel/a-getter-onto-the-default-of-a-required-file/*/barrel.cjs
+test/aot/parallel/a-getter-onto-the-default-of-a-required-file/*/outer.cjs
+test/aot/parallel/a-star-over-a-file-whose-names-are-known/*/add.cjs
+test/aot/parallel/a-star-over-a-file-whose-names-are-known/*/lib.cjs
 test/aot/parallel/a-star-that-babel-writes-in-line/*/barrel.cjs
+test/aot/parallel/a-star-that-babel-writes-in-line/*/leaf.cjs
+test/aot/parallel/a-star-that-babel-writes-in-line/*/outer.cjs
 test/aot/parallel/babels-loops
 test/aot/parallel/bases-called-at-the-head/what-tsc-writes-for-three-classes-and-the-base-changes-in-turn-five.js
 test/aot/parallel/calls/minified-names-around-calls-of-copied-factories.mjs

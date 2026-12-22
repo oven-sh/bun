@@ -155,7 +155,7 @@ To create a repetitive string, use `Buffer.alloc(count, fill).toString()` instea
 
 ### Formatting
 
-CI runs `bun fmt` on the JavaScript and TypeScript files in `test/`, fixtures too, and pushes the result to your branch.
+CI runs `bun fmt` on the JavaScript and TypeScript files in `test/`, fixtures too, and pushes the result to your branch. Run it from the root of the repository: it only reads the `.prettierignore` of the current folder.
 
 - If a test depends on how one statement is written, put `// prettier-ignore` above it.
 - If it depends on the text of a whole file, or the file doesn't parse, add the file to `.prettierignore` in the root of the repository.

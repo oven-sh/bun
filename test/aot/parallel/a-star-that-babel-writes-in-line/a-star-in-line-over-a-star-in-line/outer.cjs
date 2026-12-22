@@ -8,6 +8,6 @@ Object.keys(_barrel).forEach(function (key) {
     enumerable: true,
     get: function () {
       return _barrel[key];
-    },
+    }
   });
 });

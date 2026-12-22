@@ -88,7 +88,7 @@ two
 
 A program brings every package that it loads, in a `node_modules` beside or above it. A package that is meant to be missing has a name under `@made-up/`.
 
-CI formats programs with `bun fmt`. `// prettier-ignore` keeps one statement as it is written, and a line in the root `.prettierignore` keeps a whole file.
+CI formats programs with `bun fmt`. `// prettier-ignore` keeps one statement as it is written, and a line in the root `.prettierignore` keeps a whole file. Generators write unformatted text, so run `bun fmt` from the root after one.
 
 ### A test file
 

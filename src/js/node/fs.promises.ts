@@ -59,6 +59,7 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     options = { encoding: options };
   }
   const queue = $createFIFO() as InstanceType<typeof import("internal/fifo").default<Event>>;
+  let lastQueued: Event | undefined;
   const ignoreMatcher = require("internal/fs/watch").createIgnoreMatcher(options?.ignore);
   const signal = options?.signal;
   validateAbortSignal(signal, "options.signal");
@@ -93,7 +94,17 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
       return;
     }
-    queue.push({ __proto__: null, eventType, filename });
+    // The reader has yet to see the "change" that waits.
+    if (
+      eventType === "change" &&
+      lastQueued?.eventType === eventType &&
+      lastQueued.filename === filename &&
+      queue.isNotEmpty()
+    ) {
+      return;
+    }
+    lastQueued = { __proto__: null, eventType, filename };
+    queue.push(lastQueued);
     if (nextEventResolve) {
       const resolve = nextEventResolve;
       nextEventResolve = null;

@@ -372,6 +372,88 @@ describe("fs.watch", () => {
     });
   }, 10000);
 
+  test.concurrent.each(["a directory", "a file", "a recursive watch", "fs.promises.watch"])(
+    "reports a change that comes right after the last event: %s",
+    async kind => {
+      using dir = tempDir("fs-watch-right-after", { "sub": { "log.txt": "" } });
+      const file = path.join(String(dir), "sub", "log.txt");
+      const append = () => fs.appendFileSync(file, "x");
+      const interval = repeat(append);
+
+      // Each event is answered with the next change.
+      const changes = 10;
+      let answered = 0;
+      function answer() {
+        clearInterval(interval);
+        if (answered === changes) return true;
+        answered++;
+        append();
+        return false;
+      }
+      try {
+        if (kind === "fs.promises.watch") {
+          for await (const _ of fs.promises.watch(path.dirname(file))) if (answer()) break;
+        } else {
+          const watched = { "a directory": path.dirname(file), "a file": file, "a recursive watch": String(dir) }[
+            kind
+          ]!;
+          const { promise, resolve } = Promise.withResolvers<void>();
+          const watcher = fs.watch(watched, { recursive: kind === "a recursive watch" }, () => {
+            if (answer()) resolve();
+          });
+          try {
+            await promise;
+          } finally {
+            watcher.close();
+          }
+        }
+      } finally {
+        clearInterval(interval);
+      }
+      expect(answered).toBe(changes);
+    },
+  );
+
+  // In one turn, with the events that inotify has for it. FSEvents joins some of them.
+  describe.skipIf(!isLinux)("gives an event for each thing that happens", () => {
+    async function eventsOf(files: object, recursive: boolean, act: (p: (name: string) => string) => void) {
+      using dir = tempDir("fs-watch-each", files);
+      const p = (name: string) => path.join(String(dir), name);
+      const events: string[] = [];
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const watcher = fs.watch(p(""), { recursive }, (event, filename) => {
+        if (filename === "end") resolve();
+        else events.push(`${event} ${filename}`);
+      });
+      try {
+        act(p);
+        fs.mkdirSync(p("end"));
+        await promise;
+      } finally {
+        watcher.close();
+      }
+      return events;
+    }
+
+    test.concurrent.each([false, true])("a file that is deleted and made again, recursive: %p", async recursive => {
+      const events = await eventsOf({ "a": "1" }, recursive, p => {
+        fs.unlinkSync(p("a"));
+        fs.writeFileSync(p("a"), "2");
+      });
+      expect(events).toEqual(["rename a", "rename a", "change a"]);
+    });
+
+    test.concurrent("a subdirectory", async () => {
+      const events = await eventsOf({ "a": { "f": "" }, "b": {}, "c": {} }, true, p => {
+        fs.chmodSync(p("a"), 0o700);
+        fs.renameSync(p("b"), p("d"));
+        fs.rmdirSync(p("c"));
+        fs.mkdirSync(p("c"));
+      });
+      expect(events).toEqual(["change a", "rename b", "rename d", "rename c", "rename c"]);
+    });
+  });
+
   test.skipIf(isWindows)("a backslash is part of the file name", async () => {
     using dir = tempDir("watch-backslash", { "a\\b": "real", "a/b": "decoy" });
     const real = path.join(String(dir), "a\\b");

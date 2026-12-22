@@ -193,7 +193,6 @@ impl PathWatcher {
         self.enqueue_pathless_event(Event::Error { err, close: true });
     }
 
-    /// One task per event, so that microtasks run between events.
     fn enqueue_event(&self, event: Event, kind: WatchItemKind) {
         FSWatcher::on_path_update(self.owner, event, kind);
         FSWatcher::on_update_end(self.owner);

@@ -25,7 +25,6 @@
 //! the watcher's root. `detach()` removes a handler; the last one out tears down
 //! the OS watch.
 
-use core::cell::Cell;
 use core::ffi::c_void;
 use core::ops::{Index, IndexMut};
 use std::sync::OnceLock;
@@ -49,7 +48,6 @@ use bun_threading::{Guarded, Mutex};
 use bun_watcher::WatchItemKind;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_watcher::inotify_watcher::EventIterator as InotifyEventIterator;
-use bun_wyhash::hash;
 
 use bun_jsc::VirtualMachineRef as VirtualMachine;
 
@@ -174,9 +172,8 @@ pub(crate) struct PathWatcher {
     #[cfg(target_os = "macos")]
     pub(super) is_fifo: bool,
 
-    /// JS `FSWatcher` contexts sharing this OS watch. Each gets its own ChangeEvent
-    /// for per-handler duplicate suppression.
-    handlers: ArrayHashMap<*mut c_void, ChangeEvent>,
+    /// JS `FSWatcher` contexts sharing this OS watch.
+    handlers: ArrayHashMap<*mut c_void, ()>,
 
     /// The inotify wds or kqueue fds: one for a file or directory, many for a recursive watch.
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
@@ -184,73 +181,25 @@ pub(crate) struct PathWatcher {
 }
 
 // SAFETY: a handler is an `FSWatcher`, which detaches under the manager's lock before it is freed.
-// While it is attached, that lock serializes the writes to its `pending_events`.
 unsafe impl Send for PathWatcher {}
 
 /// What a handler holds until it detaches.
 pub(crate) struct Handle(WatcherId);
 
-/// Per-handler duplicate suppression.
-///
-/// Suppresses only exact duplicates: same path hash *and* same event type
-/// within a 1ms window. Distinct files changed in the same millisecond must
-/// each emit — node delivers both (see test/js/node/test/parallel
-/// fs-watch tests that write two files back-to-back).
-///
-/// Fields are `Cell` so `should_emit` takes `&self` — the emit paths then only
-/// ever need shared access to a `PathWatcher`.
-#[derive(Default)]
-pub(crate) struct ChangeEvent {
-    hash: Cell<u64>,
-    event_type: Cell<WatchEventKind>,
-    timestamp: Cell<i64>,
-}
-
-impl ChangeEvent {
-    fn should_emit(&self, hash: u64, timestamp: i64, event_type: WatchEventKind) -> bool {
-        let time_diff = timestamp - self.timestamp.get();
-        if self.timestamp.get() == 0
-            || time_diff > 1
-            || self.event_type.get() != event_type
-            || self.hash.get() != hash
-        {
-            self.timestamp.set(timestamp);
-            self.event_type.set(event_type);
-            self.hash.set(hash);
-            return true;
-        }
-        false
-    }
-}
-
 impl PathWatcher {
-    /// `rel_path` is borrowed — each event gets its own copy.
-    /// `&self`: per-handler state is `Cell`-based, so the emit paths never
-    /// need an exclusive `PathWatcher` borrow.
+    /// A handler for which a "change" of the same path still waits gets no second one.
     pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], kind: WatchItemKind) {
-        let timestamp = bun_core::time::milli_timestamp();
-        let h = hash(rel_path);
-        for (&ctx, ev) in self.handlers.iter() {
-            if ev.should_emit(h, timestamp, event_type) {
-                FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
-            }
-        }
-    }
-
-    /// Like [`emit`](Self::emit), but without per-handler duplicate suppression.
-    /// The `IN_IGNORED` retiring a deleted inode's wd lands in the same
-    /// millisecond as its `IN_DELETE_SELF`, with the same path and type, so
-    /// `should_emit` would fold the two into one; node (libuv) delivers both.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], kind: WatchItemKind) {
         for &ctx in self.handlers.keys() {
+            if event_type == WatchEventKind::Change && FSWatcher::has_waiting_change(ctx, rel_path)
+            {
+                continue;
+            }
             FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
         }
     }
 
     /// The shared inotify queue overflowed and events were lost; every handler
-    /// gets `('change', null)`. No duplicate suppression — a loss signal must
-    /// always be delivered.
+    /// gets `('change', null)`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_overflow(&self) {
         for &ctx in self.handlers.keys() {
@@ -383,14 +332,14 @@ pub(crate) fn watch(
 
     if let Some(existing) = existing {
         let handlers = &mut manager.watchers[existing].handlers;
-        handlers.put(ctx, ChangeEvent::default());
+        handlers.put(ctx, ());
         return Ok(Handle(existing));
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     let _ = kind;
     let mut handlers = ArrayHashMap::default();
-    handlers.put(ctx, ChangeEvent::default());
+    handlers.put(ctx, ());
     let id = manager.watchers.insert(PathWatcher {
         path: resolved.to_zbox(),
         recursive,
@@ -861,7 +810,7 @@ impl Linux {
                             if o.subpath.as_bytes().is_empty()
                                 && (w.kind == WatchItemKind::File || !w.recursive)
                             {
-                                w.emit_unsuppressed(
+                                w.emit(
                                     WatchEventKind::Rename,
                                     path::basename(w.path.as_bytes()),
                                     w.kind,
@@ -915,6 +864,11 @@ impl Linux {
                         let o = &owners[oi];
                         (o.watcher, o.subpath.as_bytes())
                     };
+                    if name.is_empty() && !owner_subpath.is_empty() {
+                        // About a subdirectory itself: its parent's wd reports that by name.
+                        oi += 1;
+                        continue;
+                    }
                     let watcher = &mut watchers[id];
                     let watcher_path = watcher.path.as_bytes();
 
@@ -932,8 +886,6 @@ impl Linux {
                         } else {
                             name
                         }
-                    } else if name.is_empty() {
-                        owner_subpath
                     } else {
                         rel_path.set(owner_subpath);
                         rel_path.push(name);
@@ -973,8 +925,7 @@ impl Linux {
                         // for every discovered entry, like node's recursive watcher
                         // does when it scans a newly added folder
                         // (lib/internal/fs/recursive_watch.js). An entry created after
-                        // the watch attached may emit twice; per-handler ChangeEvent
-                        // coalescing absorbs back-to-back duplicates.
+                        // the watch attached may emit twice.
                         walk_subtree::<false>(
                             child_abs,
                             &rel_owned,

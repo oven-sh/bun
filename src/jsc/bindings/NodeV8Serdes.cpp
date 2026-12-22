@@ -18,6 +18,7 @@
 #include "ObjectBindings.h"
 #include "StructuredCloneBinding.h"
 #include "ZigGlobalObject.h"
+#include "helpers.h"
 #include "napi.h"
 
 #if ENABLE(AOT)
@@ -1137,7 +1138,7 @@ String JSV8Deserializer::readText(Tag tag)
     if (bytes->size() > String::MaxLength)
         return {};
     if (tag == Tag::Utf8String)
-        return String::fromUTF8ReplacingInvalidSequences(byteCast<Latin1Character>(*bytes));
+        return Zig::convertUTF8ToString(*bytes);
     std::span<Latin1Character> characters;
     String string = StringImpl::tryCreateUninitialized(bytes->size(), characters);
     if (!string.isNull())

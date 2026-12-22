@@ -54,7 +54,6 @@ const seenCodeEntries = [
   ...nativeCodeOfLoaders,
   "%NodeVMBinding%.createContext",
   "%NodeVMBinding%.isContext",
-  "%NodeVMBinding%.isModuleNamespaceObject",
   "%PrivateGlobals%.createFIFO",
   "Bun.Transpiler",
   "Worker",

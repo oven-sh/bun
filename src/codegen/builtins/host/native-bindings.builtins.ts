@@ -147,7 +147,6 @@ export default b.declarations(
     createContext: undeclaredFunction,
     isContext: answering(b.bool),
     compileFunction: undeclaredFunction,
-    isModuleNamespaceObject: answering(b.bool),
     kLinked: b.property(b.f64),
     kEvaluated: b.property(b.f64),
     kErrored: b.property(b.f64),

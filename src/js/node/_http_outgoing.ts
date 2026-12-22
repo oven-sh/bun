@@ -17,6 +17,7 @@ const {
   kWritableFinished,
   utcDate,
   RE_CONN_CLOSE,
+  replaceInvalidHeaderChars,
 } = require("internal/http");
 const {
   validateHeaderName,
@@ -33,6 +34,11 @@ const ObjectValues = Object.values;
 const ObjectHasOwn = Object.hasOwn;
 const ArrayIsArray = Array.isArray;
 const MathFloor = Math.floor;
+const BufferFrom = Buffer.from as (text: string) => Buffer;
+const BufferPrototypeToString = Buffer.prototype.toString;
+const RegExpPrototypeExec = RegExp.prototype.exec;
+const StringPrototypeIndexOf = String.prototype.indexOf;
+const StringPrototypeSlice = String.prototype.slice;
 
 // kOutHeaders is keyed by the lowercased header name, so every setHeader /
 // getHeader / hasHeader / removeHeader lowercases its argument. For the
@@ -142,6 +148,37 @@ function isCookieField(s) {
 
 function isContentDispositionField(s) {
   return s.length === 19 && s.toLowerCase() === "content-disposition";
+}
+
+const RE_BEYOND_LATIN1 = /[\u0100-\uffff]/;
+const RE_UTF8 = /^utf-?8$/i;
+// On the entry of outputData that starts with a head that may be beyond Latin-1.
+const kStartsWithHead = Symbol("kStartsWithHead");
+
+function matches(pattern: RegExp, text: unknown): boolean {
+  return typeof text === "string" && RegExpPrototypeExec.$call(pattern, text) !== null;
+}
+
+// storeHeader() only sees the bytes, so a character that is not one is checked here.
+function latin1BytesOf(key: string, value: string, validate: boolean, lenient: boolean): Buffer {
+  if (matches(RE_BEYOND_LATIN1, value)) {
+    if (validate) throw $ERR_INVALID_CHAR("header content", key);
+    value = replaceInvalidHeaderChars(value, lenient, false);
+  }
+  return Buffer.from(value, "latin1");
+}
+
+// processHeader() decodes a Content-Disposition as UTF-8. A line of the head that Latin-1 cannot hold is always sent as UTF-8.
+function encodeHeadIn(data: string, encoding: unknown, socket: any): string {
+  encoding ||= socket?._writableState?.defaultEncoding;
+  if (!encoding || matches(RE_UTF8, encoding)) return data;
+  let head = "";
+  let start = 0;
+  for (let end: number; (end = StringPrototypeIndexOf.$call(data, "\r\n", start)) > start; start = end + 2) {
+    const line = StringPrototypeSlice.$call(data, start, end + 2);
+    head += matches(RE_BEYOND_LATIN1, line) ? BufferPrototypeToString.$call(BufferFrom(line), "latin1") : line;
+  }
+  return head + StringPrototypeSlice.$call(data, start);
 }
 
 function OutgoingMessage(options) {
@@ -471,12 +508,22 @@ OutgoingMessage.prototype._send = function _send(data, encoding, callback, byteL
     // See: /test/parallel/test-http-outgoing-message-inheritance.js
     if (typeof data === "string" && (encoding === "utf8" || encoding === "latin1" || !encoding)) {
       data = header + data;
+      if (matches(RE_BEYOND_LATIN1, header)) {
+        this._headerSent = true;
+        data = encodeHeadIn(data, encoding, this[kSocket]);
+        const queued = this.outputData.length;
+        const ret = this._writeRaw(data, encoding, callback, byteLength);
+        const entry = this.outputData[queued];
+        if (entry?.data === data) entry[kStartsWithHead] = true;
+        return ret;
+      }
     } else {
       this.outputData.unshift({
         data: header,
         encoding: "latin1",
         callback: null,
       });
+      if (matches(RE_BEYOND_LATIN1, header)) this.outputData[0][kStartsWithHead] = true;
       this.outputSize += header.length;
       this._onPendingData(header.length);
     }
@@ -655,19 +702,24 @@ function _storeHeader(this: any, firstLine, headers, trailerHeaderChecked = fals
 
 function processHeader(self, state, key, value, validate, lenient) {
   if (validate) validateHeaderName(key);
+  // An array or another object can have changed since setHeader() checked it.
+  const canChange = $isObject(value);
 
   // If key is content-disposition and there is content-length
   // encode the value in latin1
   // https://www.rfc-editor.org/rfc/rfc6266#section-4.3
   // Refs: https://github.com/nodejs/node/pull/46528
   if (isContentDispositionField(key) && self._contentLength) {
+    // A proxy agent renders a queued head again and puts it in the first entry.
+    const queuedHead = self.outputData?.[0];
+    if (queuedHead) queuedHead[kStartsWithHead] = true;
     // The value could be an array here
     if (ArrayIsArray(value)) {
       for (let i = 0; i < value.length; i++) {
-        value[i] = Buffer.from(value[i], "latin1");
+        value[i] = latin1BytesOf(key, value[i], validate, lenient);
       }
     } else {
-      value = Buffer.from(value, "latin1");
+      value = latin1BytesOf(key, value, validate, lenient);
     }
   }
 
@@ -679,12 +731,12 @@ function processHeader(self, state, key, value, validate, lenient) {
     ) {
       // Retain for(;;) loop for performance reasons
       // Refs: https://github.com/nodejs/node/pull/30958
-      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient);
+      for (let i = 0; i < valueLength; i++) storeHeader(self, state, key, value[i], validate, lenient, canChange);
       return;
     }
     value = value.join("; ");
   }
-  storeHeader(self, state, key, value, validate, lenient);
+  storeHeader(self, state, key, value, validate, lenient, canChange);
 }
 
 function isValidHeaderName(name) {
@@ -715,10 +767,15 @@ function validateHeaderValueLenient(name, value, lenient) {
   }
 }
 
-function storeHeader(self, state, key, value, validate, lenient) {
+function storeHeader(self, state, key, value, validate, lenient, canChange) {
   if (validate) validateHeaderValueLenient(key, value, lenient);
-  state.header += key + ": " + value + "\r\n";
-  matchHeader(self, state, key, value);
+  let text = "" + value;
+  if (canChange && checkInvalidHeaderChar(text, lenient)) {
+    text = replaceInvalidHeaderChars(text, lenient, isContentDispositionField(key) && !!self._contentLength);
+  }
+  state.header += key + ": " + text + "\r\n";
+  // Node always passes `value`, but an object can convert to another text the second time.
+  matchHeader(self, state, key, canChange ? text : value);
 }
 
 function matchHeader(self, state, field, value) {
@@ -1021,7 +1078,8 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
 
   let len;
 
-  if (msg.strictContentLength) {
+  const countsBytes = msg.strictContentLength;
+  if (countsBytes) {
     len ??= typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
 
     const contentLength = msg._contentLength;
@@ -1031,8 +1089,6 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
     ) {
       throw $ERR_HTTP_CONTENT_LENGTH_MISMATCH(len + msg[kBytesWritten], contentLength);
     }
-
-    msg[kBytesWritten] += len;
   }
 
   if (!msg._header) {
@@ -1042,6 +1098,7 @@ function write_(msg, chunk, encoding, callback, fromEnd) {
     }
     msg._implicitHeader();
   }
+  if (countsBytes) msg[kBytesWritten] += len;
 
   if (!msg._hasBody) {
     if (msg[kRejectNonStandardBodyWrites]) {
@@ -1138,23 +1195,30 @@ OutgoingMessage.prototype.addTrailers = function addTrailers(headers) {
     const valueLength = isArrayValue ? value.length : 0;
     if (isArrayValue && valueLength > 1 && (!this[kUniqueHeaders] || !this[kUniqueHeaders].has(field.toLowerCase()))) {
       for (let j = 0, l = valueLength; j < l; j++) {
-        if (checkInvalidHeaderChar(value[j], lenient)) {
+        const text = "" + value[j];
+        if (checkInvalidHeaderChar(text, lenient)) {
           throw $ERR_INVALID_CHAR("trailer content", field);
         }
-        this._trailer += field + ": " + value[j] + "\r\n";
+        this._trailer += field + ": " + text + "\r\n";
       }
     } else {
       if (isArrayValue) {
         value = value.join("; ");
       }
 
-      if (checkInvalidHeaderChar(value, lenient)) {
+      const text = "" + value;
+      if (checkInvalidHeaderChar(text, lenient)) {
         throw $ERR_INVALID_CHAR("trailer content", field);
       }
-      this._trailer += field + ": " + value + "\r\n";
+      this._trailer += field + ": " + text + "\r\n";
     }
   }
 };
+
+function undoEnd(msg, corked, lengthBefore) {
+  if (!msg._header && msg._contentLength !== lengthBefore) msg._contentLength = lengthBefore;
+  corked?.uncork();
+}
 
 function queueEndCallback(msg, callback) {
   if (msg[kWritableFinished]) {
@@ -1202,7 +1266,7 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
   }
 
   let finish;
-
+  let corked;
   if (chunk) {
     if (this.finished) {
       onError(this, $ERR_STREAM_WRITE_AFTER_END(), typeof callback !== "function" ? nop : callback);
@@ -1210,33 +1274,47 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
     }
 
     if (this[kSocket]) {
-      this[kSocket].cork();
+      (corked = this[kSocket]).cork();
     }
 
-    if (maybePrepareFinalChunk(this, chunk, encoding)) {
-      // The write can finish the message synchronously.
-      if (typeof callback === "function") queueEndCallback(this, callback);
-      callback = undefined;
-      finish = onFinish.bind(undefined, this);
-    }
+    const lengthBefore = this._contentLength;
+    try {
+      if (maybePrepareFinalChunk(this, chunk, encoding)) {
+        // The write can finish the message synchronously.
+        if (typeof callback === "function") queueEndCallback(this, callback);
+        finish = onFinish.bind(undefined, this);
+      }
 
-    write_(this, chunk, encoding, finish, true);
+      write_(this, chunk, encoding, finish, true);
+    } catch (error) {
+      if (finish !== undefined && typeof callback === "function") this[kEndCallbacks]?.pop();
+      undoEnd(this, corked, lengthBefore);
+      throw error;
+    }
   } else if (this.finished) {
     if (typeof callback === "function") queueEndCallback(this, callback);
     return this;
   } else if (!this._header) {
     if (this[kSocket]) {
-      this[kSocket].cork();
+      (corked = this[kSocket]).cork();
     }
 
+    const lengthBefore = this._contentLength;
     this._contentLength = 0;
-    this._implicitHeader();
+    try {
+      this._implicitHeader();
+    } catch (error) {
+      undoEnd(this, corked, lengthBefore);
+      throw error;
+    }
   }
 
-  if (typeof callback === "function") queueEndCallback(this, callback);
+  if (finish === undefined && typeof callback === "function") queueEndCallback(this, callback);
 
   let contentLength;
   if (strictContentLength(this) && this[kBytesWritten] !== (contentLength = this._contentLength)) {
+    // A short body can still be completed. One that is too long stays behind the cork.
+    if (this[kBytesWritten] < contentLength) corked?.uncork();
     throw $ERR_HTTP_CONTENT_LENGTH_MISMATCH(this[kBytesWritten], contentLength);
   }
 
@@ -1344,7 +1422,8 @@ OutgoingMessage.prototype._flushOutput = function _flushOutput(socket) {
   // Retain for(;;) loop for performance reasons
   // Refs: https://github.com/nodejs/node/pull/30958
   for (let i = 0; i < outputLength; i++) {
-    const { data, encoding, callback } = outputData[i];
+    let { data, encoding, callback } = outputData[i];
+    if (typeof data === "string" && outputData[i][kStartsWithHead]) data = encodeHeadIn(data, encoding, socket);
     // Avoid any potential ref to Buffer in new generation from old generation
     outputData[i].data = null;
     ret = socket.write(data, encoding, callback);
@@ -1390,14 +1469,20 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headers", {
       if (val == null) {
         this[kOutHeaders] = null;
       } else if (typeof val === "object") {
-        const headers = (this[kOutHeaders] = { __proto__: null });
+        const headers = { __proto__: null };
         const keys = ObjectKeys(val);
         // Retain for(;;) loop for performance reasons
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
           const name = keys[i];
-          headers[lowercaseHeaderName(name)] = [name, val[name]];
+          const field = validatedLowercaseHeaderName(name);
+          const value = val[name];
+          if (value === undefined || checkInvalidHeaderChar(value)) {
+            validateHeaderValueLenient(name, value, this._isLenientHeaderValidation());
+          }
+          headers[field] = [name, value];
         }
+        this[kOutHeaders] = headers;
       }
     },
     "OutgoingMessage.prototype._headers is deprecated",
@@ -1460,12 +1545,17 @@ ObjectDefineProperty(OutgoingMessage.prototype, "_headerNames", {
         const headers = this[kOutHeaders];
         if (!headers) return;
         const keys = ObjectKeys(val);
+        const renames: { header: (typeof headers)[string]; name: string }[] = [];
         // Retain for(;;) loop for performance reasons
         // Refs: https://github.com/nodejs/node/pull/30958
         for (let i = 0; i < keys.length; ++i) {
           const header = headers[keys[i]];
-          if (header) header[0] = val[keys[i]];
+          if (!header) continue;
+          const name = String(val[keys[i]] ?? "");
+          validateHeaderName(name);
+          $arrayPush(renames, { header, name });
         }
+        for (let i = 0; i < renames.length; ++i) renames[i].header[0] = renames[i].name;
       }
     },
     "OutgoingMessage.prototype._headerNames is deprecated",

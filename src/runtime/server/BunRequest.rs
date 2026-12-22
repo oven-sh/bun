@@ -51,6 +51,7 @@ impl Request {
         js::create(heap, self)
     }
 
+    /// `self` is a request that the server just made: its body has no stream, and its signal has no JS object.
     pub(super) fn wrap_for_route<'a>(
         self: RefPtr<Self>,
         global: &'a JSGlobalObject,
@@ -60,7 +61,11 @@ impl Request {
         let object = self.into_bun_request(heap);
         js::set_params(object, heap, params);
         let request = js::guard(object);
-        Self::hand_over_to_wrapper(&request, global);
+        debug_assert!(
+            (request.abort_signal()).is_none_or(|signal| signal.js_object(global).is_none())
+        );
+        // A stream that is made later is handed over to this object.
+        request.set_js_ref_weak();
         request
     }
 

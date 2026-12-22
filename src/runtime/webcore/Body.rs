@@ -1346,14 +1346,14 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
     /// into the GC-traced `js.gc.stream` slot to break the cycle (the JS
     /// wrapper owns the stream; native side must not hold it strongly).
     fn check_body_stream_ref(&self, global_object: &JSGlobalObject) {
-        if let Some(js_value) = self.js_ref() {
-            if let Value::Locked(locked) = self.get_body_value() {
-                if let Some(stream) = locked.readable.get() {
-                    stream.value().ensure_still_alive();
-                    Self::stream_set_cached(js_value, global_object, stream.value());
-                    locked.readable.downgrade(global_object);
-                }
-            }
+        // Few bodies have a stream, and it takes longer to ask whether the object is alive.
+        if let Value::Locked(locked) = self.get_body_value()
+            && let Some(stream) = locked.readable.get()
+            && let Some(js_value) = self.js_ref()
+        {
+            stream.value().ensure_still_alive();
+            Self::stream_set_cached(js_value, global_object, stream.value());
+            locked.readable.downgrade(global_object);
         }
     }
 

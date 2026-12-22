@@ -1270,6 +1270,7 @@ it("request.clone() copies a param whose name is an array index", async () => {
 
 describe("a route's request that the store of its own body leads back to", () => {
   const storage = new AsyncLocalStorage();
+  const count = () => heapStats().objectTypeCounts.BunRequest ?? 0;
 
   it.each<[string, (req: Request) => Response | Promise<Response>]>([
     ["the response has the body", req => new Response(req.body)],
@@ -1282,7 +1283,6 @@ describe("a route's request that the store of its own body leads back to", () =>
       },
     ],
   ])("doesn't stay: %s", async (_, handler) => {
-    const count = () => heapStats().objectTypeCounts.BunRequest ?? 0;
     using server = Bun.serve({
       port: 0,
       routes: { "/:id": req => storage.run({ req }, () => handler(req)) },
@@ -1295,6 +1295,55 @@ describe("a route's request that the store of its own body leads back to", () =>
         return response.text();
       });
       expect(await Promise.all(answers)).toEqual(Array(20).fill("hello"));
+    }
+    Bun.gc(true);
+    await Bun.sleep(0);
+    Bun.gc(true);
+    expect(count() - before).toBeLessThan(requests / 2);
+  });
+
+  it.each([
+    ["all", "hello"],
+    ["the first part", "he"],
+  ])("doesn't stay: the handler reads %s of a body that is still coming", async (part, text) => {
+    const sendRest = new Map<string, () => void>();
+    using server = Bun.serve({
+      port: 0,
+      routes: {
+        "/:id": req =>
+          storage.run({ req }, async () => {
+            const reader = req.body!.getReader();
+            const chunks: Uint8Array[] = [];
+            for (let read; !(read = await reader.read()).done;) {
+              chunks.push(read.value);
+              if (part !== "all") break;
+              sendRest.get(req.params.id)!();
+            }
+            return new Response(Buffer.concat(chunks));
+          }),
+      },
+    });
+    const requests = 1000;
+    const before = count();
+    for (let sent = 0; sent < requests; sent += 50) {
+      const answers = Array.from({ length: 50 }, async (_, index) => {
+        const id = String(sent + index);
+        const { promise, resolve } = Promise.withResolvers<void>();
+        sendRest.set(id, resolve);
+        const body = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(Buffer.from("he"));
+            await promise;
+            controller.enqueue(Buffer.from("llo"));
+            controller.close();
+          },
+        });
+        const response = await fetch(`${server.url}${id}`, { method: "POST", body });
+        const answer = await response.text();
+        resolve();
+        return answer;
+      });
+      expect(await Promise.all(answers)).toEqual(Array(50).fill(text));
     }
     Bun.gc(true);
     await Bun.sleep(0);

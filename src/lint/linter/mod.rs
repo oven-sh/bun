@@ -430,7 +430,8 @@ impl<S: RuleSet> Linter<S> {
     /// [`ResolvedConfig::prepared`]
     fn prepare(&self, config: &ResolvedConfig) -> Prepared {
         let mut on = RuleBits::EMPTY;
-        let (mut order, mut typed, mut options_error) = (Vec::new(), Vec::new(), None);
+        let (mut order, mut typed) = (Vec::new(), Vec::new());
+        let (mut options_error, mut options_error_without_types) = (None, None);
         for (at, rule) in config.rules.iter().enumerate() {
             let Some(instance) = self.instance(rule) else {
                 continue;
@@ -450,11 +451,12 @@ impl<S: RuleSet> Linter<S> {
                 severity,
             };
             order.push((in_oxlint.number, slot, Arc::clone(instance)));
+            let error = self.options_error(rule, config.language.tool());
+            options_error = options_error.or(error);
             if rule.entry.meta.needs_types() {
                 typed.push(rule.entry.meta);
-            }
-            if options_error.is_none() {
-                options_error = (self.options_error(rule, config.language.tool())).map(Arc::from);
+            } else {
+                options_error_without_types = options_error_without_types.or(error);
             }
         }
         order.sort_by_number(|it| it.0);
@@ -471,7 +473,8 @@ impl<S: RuleSet> Linter<S> {
             listeners: Listeners::new::<S>(&numbers),
             order: order.into_iter().map(|it| it.1).collect(),
             rules: Arc::new(rules),
-            options_error,
+            options_error: options_error.map(Arc::from),
+            options_error_without_types: options_error_without_types.map(Arc::from),
             typed: typed.into(),
             needs_modules: config.rules.iter().any(|it| it.entry.meta.needs_modules),
         }
@@ -748,10 +751,13 @@ impl<S: RuleSet> Linter<S> {
             });
         }
         // ESLint creates the rules that run, and one of them throws.
+        let has_types = file.types.is_some();
         let mut options_errors = (running.iter().filter(|it| it.severity != Severity::Off))
+            .filter(|it| has_types || !it.entry.meta.needs_types())
             .filter_map(|it| it.options_error.as_deref());
         let options_error = match is_plain {
-            true => prepared.options_error.as_deref(),
+            true if has_types => prepared.options_error.as_deref(),
+            true => prepared.options_error_without_types.as_deref(),
             false => options_errors.next(),
         };
         if let Some(options_error) = options_error {

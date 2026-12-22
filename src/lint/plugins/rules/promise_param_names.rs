@@ -27,10 +27,6 @@ impl Rule for ParamNames {
         ParamNames { resolve_pattern: pattern("resolvePattern"), reject_pattern: pattern("rejectPattern") }
     }
 
-    fn validate(options: &Options) -> Result<(), Vec<u8>> {
-        options.validate_patterns(options.object(0), &["resolvePattern", "rejectPattern"], "")
-    }
-
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         file.mentions("Promise").then_some(())
     }

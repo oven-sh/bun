@@ -108,7 +108,7 @@ impl Exceptions {
             pattern: options
                 .str(pattern)
                 .filter(|it| !it.is_empty())
-                .and_then(|it| Regex::from_option(it.as_bytes(), "u").ok()),
+                .and_then(|it| Regex::new(it, "u").ok()),
         }
     }
 

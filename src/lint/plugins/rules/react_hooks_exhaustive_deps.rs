@@ -498,7 +498,7 @@ impl Rule for ExhaustiveDeps {
     fn new(options: &Options) -> Self {
         let options = options.object(0);
         ExhaustiveDeps {
-            additional_hooks: options.str("additionalHooks").filter(|it| !it.is_empty()).and_then(|it| Regex::from_option(it.as_bytes(), "").ok()),
+            additional_hooks: options.str("additionalHooks").filter(|it| !it.is_empty()).and_then(|it| Regex::new(it, "").ok()),
             enable_dangerous_autofix_this_may_cause_infinite_loops: options
                 .bool_or("enableDangerousAutofixThisMayCauseInfiniteLoops", false),
             experimental_auto_dependencies_hooks: (options.strings("experimental_autoDependenciesHooks").iter())

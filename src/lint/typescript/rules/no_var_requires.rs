@@ -62,7 +62,7 @@ impl Rule for NoVarRequires {
     fn new(options: &Options) -> Self {
         NoVarRequires {
             allow: (options.object(0).strings("allow").into_iter())
-                .filter_map(|pattern| Regex::from_option(pattern.as_bytes(), "u").ok())
+                .filter_map(|pattern| Regex::new(pattern, "u").ok())
                 .collect(),
         }
     }

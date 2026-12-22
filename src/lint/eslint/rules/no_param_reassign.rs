@@ -137,7 +137,7 @@ impl Rule for NoParamReassign {
             ignored_property_assignments_for_regex: object
                 .strings("ignorePropertyModificationsForRegex")
                 .into_iter()
-                .map(|pattern| Regex::from_option(pattern.as_bytes(), "u"))
+                .map(|pattern| Regex::new(pattern, "u"))
                 .collect(),
         }
     }

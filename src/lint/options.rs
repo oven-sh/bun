@@ -1,6 +1,6 @@
 //! A rule's options: the array elements after the severity in `"rule": ["error", ..]`.
 
-use crate::regex::Regex;
+use crate::regex;
 pub use bun_sema::json::Json;
 
 /// What [`Options::validate_pattern`] makes of an invalid pattern.
@@ -36,21 +36,23 @@ impl<'o> Options<'o> {
         }
     }
 
-    /// For [`Rule::validate`](crate::rule::Rule::validate): what `new RegExp(pattern, flags)` throws in `create`.
+    /// For [`Rule::validate`](crate::rule::Rule::validate): what `new RegExp(pattern, flags)` throws in `create`. It
+    /// compiles nothing, since it runs for each config.
     pub fn validate_pattern(&self, pattern: &[u8], flags: &str) -> Result<(), Vec<u8>> {
-        let Err(error) = Regex::from_option(pattern, flags) else {
-            return Ok(());
-        };
-        let after = format!("/{flags}: {}", error.reason());
-        let message = [b"Invalid regular expression: /", pattern, after.as_bytes()].concat();
-        match self.invalid_pattern {
-            InvalidPattern::IsError => Err(message),
+        let before = match self.invalid_pattern {
+            InvalidPattern::IsError => [&b""[..]; 3],
             InvalidPattern::IsThrownBy(rule) => {
-                let loading: &[u8] = b"SyntaxError: Error while loading rule '";
-                Err([loading, rule, b"': ", &message].concat())
+                [b"SyntaxError: Error while loading rule '", rule, b"': "]
             }
-            InvalidPattern::IsIgnored => Ok(()),
-        }
+            InvalidPattern::IsIgnored => return Ok(()),
+        };
+        let mode = regex::Mode::from_flags(flags.as_bytes());
+        let syntax = regex::Options::of_engines();
+        regex::validate_pattern(pattern, mode, syntax, &mut regex::Ignore).map_err(|error| {
+            let after = format!("/{flags}: {}", error.reason());
+            let message: &[u8] = b"Invalid regular expression: /";
+            [&before.concat(), message, pattern, after.as_bytes()].concat()
+        })
     }
 
     /// The same for the string, or each string in the array, at each of `keys` in `object`.
@@ -196,8 +198,8 @@ impl<'o> Object<'o> {
         Object::of(self.get(key))
     }
 
-    /// [`Regex::from_option`] for the string at `key`. `None` if it's missing or invalid.
-    pub fn regex(&self, key: &str, flags: &str) -> Option<Regex> {
-        Regex::from_option(self.str(key)?.as_bytes(), flags).ok()
+    /// `new RegExp(value, flags)` for the string at `key`. `None` if it's missing or invalid.
+    pub fn regex(&self, key: &str, flags: &str) -> Option<crate::regex::Regex> {
+        crate::regex::Regex::new(self.str(key)?, flags).ok()
     }
 }

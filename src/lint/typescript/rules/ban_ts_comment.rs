@@ -30,7 +30,7 @@ impl DirectiveConfig {
             Some(Json::String(_)) => DirectiveConfig::AllowedWithDescription(None),
             Some(option) => match Object::of(Some(option)).str("descriptionFormat") {
                 None | Some("") => DirectiveConfig::Allowed,
-                Some(format) => DirectiveConfig::AllowedWithDescription(Regex::from_option(format.as_bytes(), "").ok().map(Box::new)),
+                Some(format) => DirectiveConfig::AllowedWithDescription(Regex::new(format, "").ok().map(Box::new)),
             },
         }
     }

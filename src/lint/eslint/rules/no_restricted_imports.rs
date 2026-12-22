@@ -133,7 +133,7 @@ struct NamePattern {
 
 impl NamePattern {
     fn new(source: &str) -> Result<NamePattern, SyntaxError> {
-        let regex = Regex::from_option(source.as_bytes(), "u")?;
+        let regex = Regex::new(source, "u")?;
         let mut text = vec![b'/'];
         let (mut is_escaped, mut is_in_class) = (false, false);
         for c in source.chars() {
@@ -693,7 +693,7 @@ impl Restrictions {
             let is_case_sensitive = object.bool_or("caseSensitive", false);
             let matcher = match object.str("regex") {
                 Some(regex) => {
-                    let with = |flags| Regex::from_option(regex.as_bytes(), flags).ok().map(Box::new);
+                    let with = |flags| Regex::new(regex, flags).ok().map(Box::new);
                     let oxlint_regex = if is_case_sensitive { None } else { with("u") };
                     with(if is_case_sensitive { "u" } else { "iu" }).map(|it| Matcher::Regex(it, oxlint_regex))
                 }

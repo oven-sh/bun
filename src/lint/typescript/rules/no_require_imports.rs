@@ -63,7 +63,7 @@ impl Rule for NoRequireImports {
         let object = options.object(0);
         NoRequireImports {
             allow: (object.strings("allow").into_iter())
-                .filter_map(|pattern| Regex::from_option(pattern.as_bytes(), "u").ok())
+                .filter_map(|pattern| Regex::new(pattern, "u").ok())
                 .collect(),
             allow_as_import: object.bool_or("allowAsImport", false),
         }

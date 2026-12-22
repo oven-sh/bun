@@ -240,7 +240,7 @@ impl Rule for Camelcase {
         let object = options.object(0);
         Camelcase {
             allow: (object.strings("allow").into_iter())
-                .map(|entry| (entry.as_bytes().into(), Regex::from_option(entry.as_bytes(), "u")))
+                .map(|entry| (entry.as_bytes().into(), Regex::new(entry, "u")))
                 .collect(),
             ignores_destructuring: object.bool_or("ignoreDestructuring", false),
             ignores_globals: object.bool_or("ignoreGlobals", false),

@@ -429,7 +429,7 @@ impl Rule for ObjectShorthand {
                 _ => None,
             },
             ignores_constructors: params.bool_or("ignoreConstructors", false),
-            methods_ignore_pattern: pattern.and_then(|it| Regex::from_option(it.as_bytes(), "u").ok()),
+            methods_ignore_pattern: pattern.and_then(|it| Regex::new(it, "u").ok()),
             avoids_quotes: params.bool_or("avoidQuotes", false),
             avoids_explicit_return_arrows: params.bool_or("avoidExplicitReturnArrows", false),
         }

@@ -46,7 +46,7 @@ impl Rule for HandleCallbackErr {
         let argument = options.str(0).filter(|it| !it.is_empty()).unwrap_or("err");
         HandleCallbackErr {
             error_argument: match argument.starts_with('^') {
-                true => ErrorArgument::Pattern(Box::new(Regex::from_option(argument.as_bytes(), "u"))),
+                true => ErrorArgument::Pattern(Box::new(Regex::new(argument, "u"))),
                 false => ErrorArgument::Name(argument.into()),
             },
         }

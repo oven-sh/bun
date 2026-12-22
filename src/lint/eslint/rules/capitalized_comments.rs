@@ -35,17 +35,14 @@ fn options_for<'o>(raw: Object<'o>, which: &str) -> Object<'o> {
 /// `ignorePattern`, for the start of a comment.
 fn ignore_pattern(options: Object) -> Option<String> {
     let pattern = options.str("ignorePattern").filter(|pattern| !pattern.is_empty())?;
-    Some(match pattern.strip_prefix("(?i)") {
-        Some(rest) => format!("(?i)^\\s*(?:{rest})"),
-        None => format!("^\\s*(?:{pattern})"),
-    })
+    Some(format!("^\\s*(?:{pattern})"))
 }
 
 impl CommentOptions {
     fn new(raw: Object, which: &str) -> CommentOptions {
         let options = options_for(raw, which);
         CommentOptions {
-            ignore_pattern: ignore_pattern(options).and_then(|it| Regex::from_option(it.as_bytes(), "u").ok()),
+            ignore_pattern: ignore_pattern(options).and_then(|it| Regex::new(&it, "u").ok()),
             ignore_inline_comments: options.bool_or("ignoreInlineComments", false),
             ignore_consecutive_comments: options.bool_or("ignoreConsecutiveComments", false),
         }

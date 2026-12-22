@@ -260,7 +260,7 @@ impl<'a, R: Rule> Cx<'a, R> {
     /// config are for another engine, so there nothing is thrown.
     #[cold]
     pub fn throw_for_pattern(&self, at: impl Spanned, error: &crate::regex::SyntaxError) {
-        if !self.language().is_oxlint() {
+        if !self.language().is_oxlint() && !error.is_unsupported {
             self.throw(at, ErrorName::SyntaxError, &*error.message);
         }
     }

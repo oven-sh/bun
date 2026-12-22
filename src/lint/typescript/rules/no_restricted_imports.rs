@@ -55,7 +55,7 @@ impl Rule for NoRestrictedImports {
                 rule.allowed_type_import_matchers.push(matcher);
             }
             if let Some(regex) = pattern.str("regex").filter(|it| !it.is_empty())
-                && let Ok(regex) = Regex::from_option(regex.as_bytes(), if is_case_sensitive { "u" } else { "iu" })
+                && let Ok(regex) = Regex::new(regex, if is_case_sensitive { "u" } else { "iu" })
             {
                 rule.allowed_type_import_regexes.push(regex);
             }

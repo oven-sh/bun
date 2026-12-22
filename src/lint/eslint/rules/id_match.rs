@@ -583,7 +583,7 @@ impl Rule for IdMatch {
         let object = options.object(1);
         IdMatch {
             pattern: pattern.to_owned(),
-            regex: Regex::from_option(pattern.as_bytes(), "u").ok(),
+            regex: Regex::new(pattern, "u").ok(),
             checks_class_fields: object.bool_or("classFields", false),
             ignores_destructuring: object.bool_or("ignoreDestructuring", false),
             only_declarations: object.bool_or("onlyDeclarations", false),

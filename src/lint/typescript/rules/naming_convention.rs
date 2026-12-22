@@ -356,7 +356,7 @@ impl NormalizedMatchRegex {
         };
         Some(NormalizedMatchRegex {
             is_match,
-            regex: Regex::from_option(pattern, "u").ok()?,
+            regex: Regex::from_bytes(pattern, b"u").ok()?,
         })
     }
 }

@@ -76,7 +76,7 @@ impl Rule for NoCycle {
             commonjs: options.bool_or("commonjs", false),
             amd: options.bool_or("amd", false),
             esmodule: options.bool_or("esmodule", true),
-            ignore: options.strings("ignore").iter().filter_map(|it| Regex::from_option(it.as_bytes(), "").ok()).collect(),
+            ignore: options.strings("ignore").iter().filter_map(|it| Regex::new(it, "").ok()).collect(),
         }
     }
 

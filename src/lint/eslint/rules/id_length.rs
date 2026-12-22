@@ -588,7 +588,7 @@ impl Rule for IdLength {
                 .collect(),
             exception_patterns: patterns
                 .iter()
-                .filter_map(|it| Regex::from_option(it.as_bytes(), "u").ok())
+                .filter_map(|it| Regex::new(it, "u").ok())
                 .collect(),
             check_generic: options.bool_or("checkGeneric", true),
             sufficient_prefix_len: match max == f64::INFINITY {

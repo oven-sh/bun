@@ -20,14 +20,13 @@ pub struct Options {
     pub strict: bool,
     /// 5, or 2015 to 2025.
     pub ecma_version: u32,
+    /// V8 and JavaScriptCore know `\p{WSpace}` and not `\p{Script=Hrkt}`. With regexpp it's the other way round.
+    follows_engines: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options {
-            strict: false,
-            ecma_version: 2025,
-        }
+        Options::ecma_version(2025)
     }
 }
 
@@ -36,6 +35,15 @@ impl Options {
         Options {
             strict: false,
             ecma_version,
+            follows_engines: false,
+        }
+    }
+
+    /// What `new RegExp()` accepts.
+    pub(crate) fn of_engines() -> Self {
+        Options {
+            follows_engines: true,
+            ..Options::default()
         }
     }
 }
@@ -70,6 +78,8 @@ pub struct SyntaxError {
     pub index: u32,
     /// `None` if `oxc_regular_expression` accepts what's rejected here.
     pub oxc: Option<Oxc>,
+    /// The syntax is right, so V8 may accept the pattern.
+    pub(crate) is_unsupported: bool,
     reason: u32,
 }
 
@@ -221,10 +231,8 @@ impl SyntaxError {
         self.message.get(self.reason as usize..).unwrap_or_default()
     }
 
-    pub(super) fn unsupported(pattern: &[u8], flags: Flags, reason: &str) -> SyntaxError {
-        let mut message = String::from("Invalid regular expression: /");
-        wtf8::push_lossy(&mut message, pattern);
-        message.push_str(&format!("/{flags}: "));
+    pub(super) fn unsupported(reason: &str) -> SyntaxError {
+        let mut message = String::from("Invalid regular expression: ");
         let start = message.len() as u32;
         message.push_str(reason);
         SyntaxError {
@@ -232,6 +240,7 @@ impl SyntaxError {
             offset: 0,
             index: 0,
             oxc: None,
+            is_unsupported: true,
             reason: start,
         }
     }
@@ -651,11 +660,7 @@ impl<'s, 'h> Validator<'s, 'h> {
         match (result, self.error) {
             (Ok(()), _) => Ok(()),
             (Err(Raised), Some(error)) => Err(error),
-            (Err(Raised), None) => Err(SyntaxError::unsupported(
-                self.source,
-                Flags::default(),
-                "Unknown error",
-            )),
+            (Err(Raised), None) => Err(SyntaxError::unsupported("Unknown error")),
         }
     }
 
@@ -985,6 +990,7 @@ impl<'s, 'h> Validator<'s, 'h> {
             offset: index as u32,
             index: (wtf8::utf16_index(self.source, index) + past) as u32,
             oxc: None,
+            is_unsupported: false,
             reason: start,
         });
         Raised
@@ -2458,7 +2464,10 @@ impl<'s, 'h> Validator<'s, 'h> {
             let value_start = self.index;
             if self.eat_while(is_unicode_property_value_character) {
                 let value = self.source.get(value_start..self.index).unwrap_or_default();
-                if unicode::is_valid_unicode_property(version, key, value) {
+                if unicode::is_valid_unicode_property(version, key, value)
+                    && !(self.options.follows_engines
+                        && matches!(value, b"Hrkt" | b"Katakana_Or_Hiragana"))
+                {
                     return Ok(Some(UnicodeProperty::OfCharacters {
                         key,
                         value: Some(value),
@@ -2483,7 +2492,9 @@ impl<'s, 'h> Validator<'s, 'h> {
                     negate,
                 }));
             }
-            if unicode::is_valid_lone_unicode_property(version, name_or_value) {
+            if unicode::is_valid_lone_unicode_property(version, name_or_value)
+                || self.options.follows_engines && name_or_value == b"WSpace"
+            {
                 return Ok(Some(UnicodeProperty::OfCharacters {
                     key: name_or_value,
                     value: None,

@@ -168,7 +168,7 @@ impl Rule for NoRestrictedExports {
                 .collect(),
             restricted_name_pattern: match options.str("restrictedNamedExportsPattern") {
                 None | Some("") => None,
-                Some(pattern) => Some(Regex::from_option(pattern.as_bytes(), "u")),
+                Some(pattern) => Some(Regex::new(pattern, "u")),
             },
             direct: restricts("direct"),
             named: restricts("named"),

@@ -1130,7 +1130,7 @@ describe("bundler files option", () => {
 
     // The import that lands first creates the module. An onLoad callback with no result reports that the
     // module exists, and the importer that has to come second waits for that report.
-    function createdBy(first: "spelled" | "found", module: string): BunPlugin {
+    function createdBy(first: string, module: string, importers = ["spelled", "found"]): BunPlugin {
       const created = Promise.withResolvers<void>();
       return {
         name: "creation order",
@@ -1139,7 +1139,7 @@ describe("bundler files option", () => {
             created.resolve();
             return undefined;
           });
-          for (const importer of ["spelled", "found"] as const) {
+          for (const importer of importers) {
             build.onLoad({ filter: new RegExp(`[\\\\/]${importer}\\.js$`) }, async () => {
               if (importer !== first) await created.promise;
               return undefined;
@@ -1349,6 +1349,7 @@ describe("bundler files option", () => {
     });
 
     // With `preserveSymlinks` the resolver gives a link its own path, so the key of a link is the path of a file.
+    // A symlink to a file needs a privilege on Windows.
     test.skipIf(isWindows)("a key that is a link to a file builds like the link when links are preserved", async () => {
       using dir = tempDir("files-key-link-to-file", {
         ...app,
@@ -1460,6 +1461,38 @@ describe("bundler files option", () => {
       const config = { entrypoints: [join(root, "entry.js")], plugins: [names] };
       expect(jsxImportSource(await build(config))).toEqual(optionsOfBuild);
       expect(jsxImportSource(await build({ ...config, files: { [key]: view } }))).toEqual(optionsOfBuild);
+    });
+
+    // Without the key, the file has the options of the build if the import that onResolve answers lands first,
+    // and the settings of its directory if the other import does. The key follows the file in both orders.
+    test("a key that onResolve names and an import spells builds like the file on disk in either order", async () => {
+      using dir = tempDir("files-key-named-and-spelled", {
+        ...app,
+        "app/package.json": JSON.stringify({ name: "app" }),
+        "app/view.jsx": view,
+        "named.js": `import "the:view";`,
+        "spelled.js": `import "./app/view.jsx";`,
+        "both.js": `import "./named.js"; import "./spelled.js";`,
+      });
+      const root = String(dir);
+      const key = join(root, "app/view.jsx");
+      const names: BunPlugin = {
+        name: "names the key",
+        setup(build) {
+          build.onResolve({ filter: /^the:view$/ }, () => ({ path: key }));
+        },
+      };
+      for (const first of ["named", "spelled"]) {
+        const plugins = () => [names, createdBy(first, "view.jsx", ["named", "spelled"])];
+        const fromDisk = await build({ entrypoints: [join(root, "both.js")], plugins: plugins() });
+        expect(fromDisk.logs).toEqual([]);
+        const withKey = await build({
+          entrypoints: [join(root, "both.js")],
+          files: { [key]: view },
+          plugins: plugins(),
+        });
+        expect(withKey).toEqual(fromDisk);
+      }
     });
 
     test("build.resolve() gives the side effects of the package for either spelling of the key", async () => {

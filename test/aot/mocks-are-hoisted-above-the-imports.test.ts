@@ -29,6 +29,8 @@ const differs = {
     "an import of the module below the call calls the factory, and the linked importer gets that mock",
     "jest.mock()",
     "the end of the mock restores the module for the importer that was linked to it",
+    "the factory is called a second time, and the importer reads the original while it loads: a factory that rejects",
+    "the factory is called a second time, and the importer reads the original while it loads: a factory that throws",
     "the global jest",
     "the global vi",
     "top-level code that never ends does not hold the tests of a file that does not wait for it",
@@ -64,7 +66,7 @@ const sections = {
   "modes": 7,
   "a top-level variable in a factory of jest.mock": 18,
   "a top-level variable in a factory of vi.mock": 18,
-  [inAnImportedFile]: 1,
+  [inAnImportedFile]: 2,
   "errors": 3,
   "source locations": 4,
 };
@@ -97,6 +99,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(123 + 39 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(123 + 42 - passing - differing.length);
   },
 );

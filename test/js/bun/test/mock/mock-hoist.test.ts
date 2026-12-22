@@ -994,10 +994,10 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
       test("print", () => console.log(JSON.stringify([read(), ...globalThis.events])));
     `,
   };
-  const factory = `() => { events.push("factory"); return override({ label: "real" }); }`;
+  const factory = `() => override({ label: "real" })`;
   const importActual = `vi.importActual<typeof import("./dependency")>("./dependency")`;
-  // The factory is called at the mock call and again after the top-level code of its file. The module runs once.
-  const mocked = [["real-mock", "load dependency", "factory", "factory"]];
+  // The importer gets the mock, and the module runs once.
+  const mocked = [["real-mock", "load dependency"]];
 
   test.each([
     [
@@ -1020,19 +1020,19 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
     ["the global jest", `import { override } from "./helper"; jest.mock("./dependency", ${factory});`],
     [
       "an async factory after vi.importActual()",
-      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", async () => { events.push("factory"); const actual = await ${importActual}; return override(actual); });`,
+      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", async () => { const actual = await ${importActual}; return override(actual); });`,
     ],
     [
       "an awaited vi.mock() with an async factory after vi.importActual()",
-      `import { vi } from "vitest"; import { override } from "./helper"; await vi.mock("./dependency", async () => { events.push("factory"); const actual = await ${importActual}; return override(actual); });`,
+      `import { vi } from "vitest"; import { override } from "./helper"; await vi.mock("./dependency", async () => { const actual = await ${importActual}; return override(actual); });`,
     ],
     [
       "an async factory before vi.importActual()",
-      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", async () => { events.push("factory"); return override(await ${importActual}); });`,
+      `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", async () => override(await ${importActual}));`,
     ],
     [
       "a factory before jest.requireActual()",
-      `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", () => { events.push("factory"); return override(jest.requireActual("./dependency")); });`,
+      `import { jest } from "bun:test"; import { override } from "./helper"; jest.mock("./dependency", () => override(jest.requireActual("./dependency")));`,
     ],
     [
       "an async factory before its first await",
@@ -1040,10 +1040,55 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
     ],
     [
       "a later const",
-      `import { vi } from "vitest"; vi.mock("./dependency", () => { events.push("factory"); return override({ label: "real" }); }); const override = (dep: { label: string }) => ({ label: dep.label + "-mock" });`,
+      `import { vi } from "vitest"; vi.mock("./dependency", () => override({ label: "real" })); const override = (dep: { label: string }) => ({ label: dep.label + "-mock" });`,
     ],
   ])("%s", async (_, setup) => {
     expect(await events({ ...linked, "setup.ts": setup })).toEqual(mocked);
+  });
+
+  // Vitest calls the factory once, at the next import, and the importer reads the mock from its first line.
+  test.each([
+    ["a factory that throws", `() => { events.push("factory"); return override({ label: "real" }); }`],
+    [
+      "a factory that rejects",
+      `async () => { events.push("factory"); const actual = await ${importActual}; return override(actual); }`,
+    ],
+  ])(
+    "the factory is called a second time, and the importer reads the original while it loads: %s",
+    async (_, counted) => {
+      expect(
+        await events({
+          ...linked,
+          "setup.ts": `import { vi } from "vitest"; import { override } from "./helper"; vi.mock("./dependency", ${counted});`,
+          "subject.ts": `
+            import "./setup";
+            import { label } from "./dependency";
+            events.push("subject: " + label);
+            export const read = () => label;
+          `,
+        }),
+      ).toEqual([["real-mock", "load dependency", "factory", "subject: real", "factory"]]);
+    },
+  );
+
+  test("a factory that reads nothing below the call is called once, and the importer reads the mock while it loads", async () => {
+    expect(
+      await events({
+        ...linked,
+        "setup.ts": `
+          import { vi } from "vitest";
+          import { override } from "./helper";
+          vi.mock("./dependency", () => { events.push("factory"); return { label: "real-mock" }; });
+          export const unused = override;
+        `,
+        "subject.ts": `
+          import "./setup";
+          import { label } from "./dependency";
+          events.push("subject: " + label);
+          export const read = () => label;
+        `,
+      }),
+    ).toEqual([["real-mock", "load dependency", "factory", "subject: real-mock"]]);
   });
 
   test.each(isolationFlags)("the files of the issue: %j", async flags => {
@@ -1116,7 +1161,7 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
         "other-setup.ts": `
           import { vi } from "vitest";
           import { override } from "./helper";
-          vi.mock("./other", () => { events.push("other factory"); return { other: override({ label: "other" }).label }; });
+          vi.mock("./other", () => ({ other: override({ label: "other" }).label }));
         `,
         "subject.ts": `
           import "./setup";
@@ -1126,17 +1171,7 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
           export const read = () => [label, other];
         `,
       }),
-    ).toEqual([
-      [
-        ["real-mock", "other-mock"],
-        "load dependency",
-        "factory",
-        "load other",
-        "other factory",
-        "factory",
-        "other factory",
-      ],
-    ]);
+    ).toEqual([[["real-mock", "other-mock"], "load dependency", "load other"]]);
   });
 
   test("a test file without a mock call imports the file and the module", async () => {
@@ -1191,7 +1226,7 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
           export const read = () => [seenByUses, label];
         `,
       }),
-    ).toEqual([[["real-mock", "real-mock"], "load dependency", "factory", "factory"]]);
+    ).toEqual([[["real-mock", "real-mock"], "load dependency"]]);
   });
 
   test("the end of the mock restores the module for the importer that was linked to it", async () => {

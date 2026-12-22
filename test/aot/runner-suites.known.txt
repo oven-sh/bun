@@ -109,6 +109,8 @@ test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test import
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > an import of the module below the call calls the factory, and the linked importer gets that mock
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > jest.mock()
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the end of the mock restores the module for the importer that was linked to it
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the factory is called a second time, and the importer reads the original while it loads: a factory that rejects
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the factory is called a second time, and the importer reads the original while it loads: a factory that throws
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the files of the issue: ["--isolate"]
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the files of the issue: ["--isolate=modules"]
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > the files of the issue: []

@@ -325,7 +325,8 @@ function cloneOf(x, copies, depth) {
   if (typeof x === "function" || !isOrdinaryData(x) || depth > 39990) return copies;
   const plain = clonePlainly(x, copies, depth);
   if (plain) return plain;
-  if ($hasOwn(x, "$$makeReal")) return copies;
+  // With an anchor, it may have been marked as uncloneable.
+  if ($hasOwn(x, "$$makeReal") || $hasOwn(x, "$$anchor")) return copies;
   let base = $prototypeOf(x);
   while (base && base !== Object.prototype && isOrdinaryData(base) && !$hasOwn(base, Symbol.toStringTag))
     base = $prototypeOf(base);

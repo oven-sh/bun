@@ -633,10 +633,12 @@ function sharedArguments(list) {
   return list;
 }
 const isPolluted = () => $c_dyn_inherits_keys(Array.prototype);
+/** Whether a store is to an object that only inherits from process.env. */
+const isHeir = receiver => receiver !== environment && !isProxy(receiver);
 const ENVIRONMENT_HANDLER = {
   __proto__: null,
   set(variables, name, value, receiver = environment) {
-    if (receiver !== environment && !isProxy(receiver)) return Reflect.set(variables, name, value, receiver);
+    if (isHeir(receiver)) return Reflect.set(variables, name, value, receiver);
     return (tellEngine("environment", `${name}`, (variables[name] = `${value}`)), true);
   },
   defineProperty: (variables, name, d) =>
@@ -657,7 +659,13 @@ function shareEnvironment() {
   // Code in parts remembers where the variables were.
   $c_forget_everything();
   ours.$$target = theirs;
-  ours.$$handler = { set: (variables, name, value) => ((variables[name] = value), true) };
+  ours.$$handler = {
+    __proto__: null,
+    set: (variables, name, value, receiver = environment) =>
+      isHeir(receiver)
+        ? Reflect.set($create(Object.prototype), name, value, receiver)
+        : ((variables[name] = value), true),
+  };
 }
 addMembers("node:worker_threads", {
   get SHARE_ENV() {

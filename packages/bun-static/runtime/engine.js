@@ -207,12 +207,16 @@ function bridge(roots, units, open) {
       configurable: true,
     });
   }
+  let markAsUncloneable;
+  /** What static code has marked so. The serializer only sees their copies. */
+  const uncloneables = new WeakSet();
   function loaded(name, module) {
     if (name.includes(":")) loadedRoots.add(name);
     if (open && /^(node:)?vm$/.test(name))
       for (const key of ["runInThisContext", "compileFunction", "createScript", "Script", "SourceTextModule"])
         addEvaluator(module[key]);
-    if (open && /^(node:)?worker_threads$/.test(name)) addWeakUser(module.markAsUntransferable);
+    if (open && /^(node:)?worker_threads$/.test(name))
+      for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addWeakUser(f);
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
     if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(process.getBuiltinModule("tls").TLSSocket);
@@ -996,6 +1000,7 @@ function bridge(roots, units, open) {
         : PLAIN_KINDS.get(Object(o) === o && !isProxy(o) && Object.getPrototypeOf(o));
       if (!(kind in BLANKS)) return kind in REMAKES ? likenessOf(o) : (adapted.get(o) ?? o);
       const { copy } = seen.getOrInsert(o, { copy: BLANKS[kind](o), kind });
+      if (uncloneables.has(o)) markAsUncloneable(copy);
       return isWrapper(o) ? standFor(o, copy) : copy;
     }
     const copies = values.map(copyOf);
@@ -1007,7 +1012,8 @@ function bridge(roots, units, open) {
   }
   const PLAIN_KINDS = new Map([Object, Array].map(C => [C.prototype, C.name]));
   const util = () => require("node:util");
-  const INSPECTORS = new Set([console.table, Bun.deepMatch]);
+  const INSPECTORS = new WeakSet();
+  const tableOf = Bun.inspect.table;
   /** These only look at the class of an object. */
   const TESTS = new Set([Object.prototype.toString, ...Object.values(types)]);
   /** These may be told to move a buffer. */
@@ -1024,7 +1030,7 @@ function bridge(roots, units, open) {
     return jsonResponse(text === false ? value : { toJSON() {} }, options);
   }
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
-  [...INSPECTORS, ...TESTS, ...MOVERS].forEach(addInspector);
+  [console.table, tableOf, Bun.deepMatch, ...TESTS, ...MOVERS].forEach(addInspector);
   /** Nothing else has the results of these. See static_tier/gifts.h. */
   const GIVERS = new Set();
   function addGivers(o, ...keys) {
@@ -1143,6 +1149,10 @@ function bridge(roots, units, open) {
     f = adapted.get(f) ?? f;
     if (EVALUATORS.has(f)) lendGlobals(...args);
     if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
+    if (f === markAsUncloneable && Object(args[0]) === args[0]) {
+      uncloneables.add(args[0]);
+      if (isWrapper(args[0])) f(shellOf(args[0]).copy);
+    }
     if (DESERIALIZERS.has(f)) return binding.noteDeserialized(Reflect.apply(f, self, args), args[0]);
     if (f === fetch) args = args.map(withBody);
     if (f === jsonResponse && typeof args[0] === "object" && isWrapper(args[0])) return respondWithJSON(...args);
@@ -1156,10 +1166,26 @@ function bridge(roots, units, open) {
   function callWithCopies(f, self, ...args) {
     f = adapted.get(f) ?? f;
     if (TESTS.has(f)) return f.call(likenessOf(self), isWrapper(args[0]) ? shellOf(args[0]).copy : args[0]);
+    // The copy of an iterator would be empty.
+    if (f === tableOf && !(args[0] instanceof Map)) return Reflect.apply(f, self, args);
     if (!MOVERS.has(f)) return Reflect.apply(f, self, INSPECTORS.has(f) ? unwrapped(args) : args);
     const buffer = f.name === "read" && ArrayBuffer.isView(args[0]) && args[0].buffer;
+    if (f === structuredClone || f.name === "postMessage") listTransfer(args, f !== structuredClone);
     const options = buffer ? [buffer] : (f !== structuredClone || !Array.isArray(args[1])) && args[1];
     return followTransfer(options, f, self, args);
+  }
+  const isOtherIterable = x => Object(x) === x && !Array.isArray(x) && typeof x[Symbol.iterator] === "function";
+  /** A transfer list may be any iterable, and "followTransfer" has to go through it again. */
+  function listTransfer(args, mayBeList) {
+    const options = args[1];
+    if (Object(options) !== options || Array.isArray(options)) return;
+    const list = mayBeList && isOtherIterable(options) ? options : ownValue(options, "transfer");
+    if (!isOtherIterable(list)) return;
+    const iterator = list[Symbol.iterator]();
+    const rest = { [Symbol.iterator]: () => iterator };
+    // Bun has its own error for a broken one.
+    const transfer = typeof iterator?.next === "function" ? [...rest] : rest;
+    args[1] = list === options ? transfer : { transfer };
   }
   /** Whoever gets the bytes of a static buffer keeps them where they are. */
   function followTransfer(options, f, self, args) {
@@ -1299,6 +1325,18 @@ function bridge(roots, units, open) {
     // That of node:worker_threads has its text, and the program may have replaced the export.
     return typeof F.prototype?.getHeapSnapshot === "function" || isOfHost(Object.getPrototypeOf(F), name);
   }
+  function newConsole(F, args, target) {
+    if (isWrapper(args[0]) && ownValue(args[0], "inspectOptions") instanceof Map)
+      args = [{ ...args[0], inspectOptions: new Map(args[0].inspectOptions) }];
+    const made = Reflect.construct(F, args, target);
+    return (addInspector(made.table), made);
+  }
+  /** For a class that needs more than `Reflect.construct`. */
+  function makerOf(F) {
+    const { name } = F;
+    if ((name === "Worker" || name === "Console") && isOfHost(F, name))
+      return name === "Worker" ? newWorker : newConsole;
+  }
   let climbs = 0;
   /** The engine lets its code close a cycle through a wrapper, as through any proxy. A walk would never end. */
   function checkChain(o) {
@@ -1326,6 +1364,7 @@ function bridge(roots, units, open) {
     return [fileOfWorker(args[0]), ...args.slice(1)];
   }
   function newWorker(F, args, target) {
+    args = forWorker(args);
     if (open) (MOVERS.add(F.prototype.postMessage), addInspector(F.prototype.postMessage));
     return followTransfer(args[1], Reflect.construct, undefined, [F, args, target]);
   }
@@ -1387,15 +1426,10 @@ function bridge(roots, units, open) {
     /** Whether it is referenced, unless the engine's code has cleared it. */
     askTimer: id => (timers.get(id)?._destroyed ? undefined : timers.get(id)?.hasRef()),
     new(F, ...args) {
-      let { name } = F;
-      if ((name === "Worker" || name === "Console") && !isOfHost(F, name)) name = "";
-      if (name === "Worker") return newWorker(F, forWorker(args), F);
-      if (name === "Console" && isWrapper(args[0]) && ownValue(args[0], "inspectOptions") instanceof Map)
-        args = [{ ...args[0], inspectOptions: new Map(args[0].inspectOptions) }];
+      const make = makerOf(F);
+      if (make) return make(F, args, F);
       if (EVALUATORS.has(F)) lendGlobals(...args);
-      const made = new F(...(F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args));
-      if (name === "Console") addInspector(made.table);
-      return made;
+      return new F(...(F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args));
     },
     /** As "construct". It follows a plan for the copy of `data`. */
     startWorker(target, F, file, options, data, ...leaves) {
@@ -1528,12 +1562,7 @@ function bridge(roots, units, open) {
     }
     Object.assign(OPERATIONS, open.operations, {
       construct(target, F, ...args) {
-        const made =
-          target === F
-            ? OPERATIONS.new(F, ...args)
-            : F.name === "Worker" && isOfHost(F, "Worker")
-              ? newWorker(F, forWorker(args), target)
-              : Reflect.construct(F, args, target);
+        const made = target === F ? OPERATIONS.new(F, ...args) : (makerOf(F) ?? Reflect.construct)(F, args, target);
         // Static code takes it for a pointer. A new "CString" of "bun:ffi" is a string.
         return typeof made === "string" ? made : Object(made);
       },

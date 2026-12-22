@@ -35,6 +35,26 @@ async function served(response, head = "GET / HTTP/1.1") {
 }
 
 const CASES = {
+  listenersOfEngine() {
+    const [heard, key] = [[], Symbol()];
+    const listen = (0, eval)("/* bun:jsc */ name => process.on(name, list => list.push('engine'))");
+    for (const name of ["log", "error", key]) listen(name);
+    process.once("log", list => list.push("static"));
+    log(
+      ["log", "log", "error", key, "other"].map(name => process.emit(name, heard)),
+      heard,
+    );
+    listen("late");
+    log(process.emit("late", heard), heard);
+    log(process.removeAllListeners("late").emit("late", heard), process.removeAllListeners().emit("log", heard));
+    listen("1");
+    log(process.emit(1, heard), heard);
+  },
+  newBigIntStats() {
+    const BigIntStats = fs.statSync(".", { bigint: true }).constructor;
+    const stats = new BigIntStats(1n, 0o100644n, 0n, 0n, 0n, 0n, 0n, 0n, 5n, 0n, 2000000n, 0n, 0n, 0n);
+    console.log(stats.isFile(), stats.size, stats.atimeNs, stats.atimeMs);
+  },
   async piecesToURL() {
     fs.writeFileSync("a", "old");
     await fs.promises.writeFile(pathToFileURL("a"), ["n", "ew"]);

@@ -47,7 +47,12 @@ const statsOf = r => new Stats(+r[0], r[2], r[3], r[4], r[5], +r[6], r[8], +r[1]
 
 const wholeMsAt = (r, n) => BigInt(r[n] * 1e3 + (r[n] < 0 ? Math.ceil : Math.floor)(r[n + 1] / 1e6));
 const nsAt = (r, n) => BigInt(r[n]) * 1000000000n + BigInt(r[n + 1]);
-function BigIntStats() {}
+function BigIntStats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...times) {
+  if (dev === undefined) return;
+  const ms = times.map(ns => Number(ns) / 1e6);
+  Object.assign(this, new Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, ...ms));
+  [this.atimeNs, this.mtimeNs, this.ctimeNs, this.birthtimeNs] = times;
+}
 withMembers(BigIntStats);
 function exactStatsOf(r) {
   const s = new BigIntStats();

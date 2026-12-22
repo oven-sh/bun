@@ -64,6 +64,8 @@ const isOpaque = x =>
 const RECORDS = ["Dirent", "Stats", "BigIntStats", "StatFs", "BigIntStatFs"];
 /** Whether a class of the library has made it, in place of one whose objects are more than their properties. */
 function isOfNativeClass(x) {
+  const C = $prelude.ownValue(x, "constructor");
+  if (typeof C === "function" && $prelude.ownValue(C, "prototype") === x) return false;
   for (let o = x; (o = $prelude.prototypeOf(o)) && $prelude.kindToPrint(o) === "Object";) {
     // Any object can be given that prototype, and "isOfInterface" can tell.
     if (require("./interfaces").testedPrototypes.includes(o)) return false;

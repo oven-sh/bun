@@ -27,6 +27,10 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     ["slow-peers.js", ["--without", "inference"]],
     ["added-names.js", ["--without", "inference"]],
     ["descriptors.js", ["--without", "inference"]],
+    ["workers.js", ["--without", "inference"]],
+    ["workers.js", ["--without", "parts"]],
+    ["collections.js", ["--without", "inference"]],
+    ["collections.js", ["--without", "parts"]],
   ])("%s %j", async (file, flags) => {
     using directory = tempDir("bun-static-found", {});
     const [source, output] = [join(import.meta.dir, "found/system", file), `${directory}/main`];
@@ -39,6 +43,67 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
       expect({ name, ...(await run(output, name)) }).toEqual({ name, ...expected });
     }
   });
+
+  async function printed(text: string, flags: string[], ...variables: string[]) {
+    using directory = tempDir("bun-static-found", { "main.js": text });
+    const [source, output] = [`${directory}/main.js`, `${directory}/main`];
+    const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--check", ...flags);
+    expect(built).toMatchObject({ exitCode: 0 });
+    return await run("env", ...variables, output);
+  }
+
+  test("an import waits for its first use in a program that may sync it", async () => {
+    const text = `import { syncBuiltinESMExports } from "node:module";
+      import fs, { existsSync, statSync } from "node:fs";
+      import { Script } from "node:vm";
+      import { SHARE_ENV } from "node:worker_threads";
+      import { jscDescribe } from "bun:jsc";
+      fs.existsSync = () => "synced";
+      syncBuiltinESMExports();
+      fs.existsSync = fs.statSync = () => "too late";
+      console.log(existsSync("/"), statSync("/").isDirectory(), process.argv[2] && [Script, SHARE_ENV, jscDescribe]);`;
+    const result = await printed(text, [], "BUN_STATIC_STATS=1");
+    expect(result).toEqual({
+      stdout: "synced true undefined\n",
+      stderr: expect.not.stringContaining("engine"),
+      exitCode: 0,
+    });
+  });
+
+  test("large buffers count as external memory", async () => {
+    const text = `import { getHeapStatistics } from "node:v8";
+      const report = () => console.log(Math.round(process.memoryUsage().arrayBuffers / 1e7), getHeapStatistics().external_memory > 5e7);
+      console.log(getHeapStatistics().external_memory > 0);
+      report();
+      const kept = [Buffer.alloc(3e7), new Float64Array(25e5), new ArrayBuffer(1e7), Array(2e6).fill(0.5), "x".repeat(2e7)];
+      report();
+      console.log(kept.length);`;
+    const stdout = "true\n0 false\n6 true\n5\n";
+    expect(await printed(text, ["--without", "inference"])).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.each(["inference", "parts"])(
+    "a search of bytes that are being cleared finds no other place, without %s",
+    async without => {
+      const text = `import fs from "node:fs";
+      const [fd, whole, places] = [fs.openSync("/dev/zero", "r"), new Uint8Array(1 << 20), new Set()];
+      for (const bytes of [whole.subarray(-4096), Buffer.from(whole.buffer).subarray(-4096)])
+        for (let round = 0; round < 2000; round++) {
+          bytes[570] = 1;
+          const read = new Promise(resolve => fs.read(fd, whole, 0, whole.length, 0, resolve));
+          for (let n = 0, at; n < 1e5 && (at = bytes.indexOf(1)) >= 0; n++) if (at !== 570) places.add(at);
+          await read;
+        }
+      console.log([...places]);`;
+      // Its memchr for SSE2 reads twice.
+      const result = await printed(
+        text,
+        ["--without", without],
+        "GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-AVX2_Usable,-BMI2",
+      );
+      expect(result).toEqual({ stdout: "[]\n", stderr: "", exitCode: 0 });
+    },
+  );
 
   test("files need no engine when Object.prototype has something that is no option", async () => {
     using directory = tempDir("bun-static-found", {

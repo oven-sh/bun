@@ -56,6 +56,9 @@ const listeners = name => listOf(name).map(entry => entry.listener);
 let listenerLimit = 10;
 function removeAllListeners(...names) {
   for (const name of names.length ? [names[0]] : [...events.keys()]) replaceList(name, []);
+  if (!forwarders) return process;
+  $leaveToEngine("process.removeAllListeners", ...names);
+  if (!names.length || names[0] === "newListener") heard = undefined;
   return process;
 }
 function setMaxListeners(n) {
@@ -79,7 +82,8 @@ function asMethod(name, f, length = f.length) {
 // A stack trace only shows a name that is written out.
 const { emit: emitAsMethod } = {
   emit(name, ...args) {
-    return this === process ? emit(name, ...args) : onOther("emit", this, [name, ...args]);
+    if (this !== process) return onOther("emit", this, [name, ...args]);
+    return forwarders && isHeardInEngine(name) ? $leaveToEngine("process.emit", name, ...args) : emit(name, ...args);
   },
 };
 $provide("process.on", asMethod("on", adder("on", false, false)));
@@ -111,6 +115,20 @@ function forward(name) {
     else emit(name, ...args);
   };
   (forwarders.set(name, forwarder), $leaveToEngine("process.on", name, forwarder));
+}
+const KEPT_EVENTS = ["exit", "newListener", "uncaughtException", "uncaughtExceptionMonitor"];
+const hasOtherListener = name => $leaveToEngine("process.listenerCount", name) > +forwarders.has(name);
+/** The events that it is worth asking the engine about. */
+let heard;
+/** Whether the engine's own code listens too, to an event that a forwarder would pass on as it is. */
+function isHeardInEngine(given) {
+  const name = typeof given === "number" ? `${given}` : given;
+  if (KEPT_EVENTS.includes(name)) return false;
+  if (!heard) {
+    heard = new Set([...$leaveToEngine("process.eventNames")].filter(hasOtherListener));
+    $leaveToEngine("process.on", "newListener", (added, f) => void (f === forwarders.get(added) || heard.add(added)));
+  }
+  return heard.has(name) && hasOtherListener(name);
 }
 hooks.handOver = () => {
   if (forwarders) return;

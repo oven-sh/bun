@@ -63,7 +63,7 @@ We update this page regularly. It reflects the latest version of Bun's compatibi
 
 ### [`node:os`](https://nodejs.org/api/os.html)
 
-🟢 Fully implemented. `userInfo()` reads `username`, `shell` and `homedir` from the environment (`USER`, `SHELL`, `HOME`) rather than the passwd database. `machine()` returns `"arm64"` instead of `"aarch64"` on Linux arm64.
+🟢 Fully implemented. For a user without a passwd entry, `userInfo()` reads `USER`, `SHELL` and `HOME` instead of throwing. On Windows it reads `USERNAME` and `USERPROFILE`. `machine()` returns `"arm64"` instead of `"aarch64"` on Linux arm64.
 
 ### [`node:path`](https://nodejs.org/api/path.html)
 

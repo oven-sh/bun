@@ -3016,7 +3016,14 @@ fn write_file_with_empty_source_to_destination(
             if let bun_sys::Result::Err(ref mut err) = result {
                 // truncate might return EPERM when the parent directory doesn't exist
                 // #6336
-                if matches!(err.get_errno(), bun_sys::E::EPERM | bun_sys::E::ENOENT) {
+                if matches!(
+                    err.get_errno(),
+                    bun_sys::E::EPERM
+                        | bun_sys::E::ENOENT
+                        // Some file systems only truncate in open().
+                        | bun_sys::E::ENOSYS
+                        | bun_sys::E::ENOTSUP
+                ) {
                     if options.mkdirp_if_not_exists != Some(false)
                         && let Some(dirpath) = bun_paths::dirname(path.slice())
                         && let Err(e) = mkdirp(dirpath)
@@ -3028,7 +3035,7 @@ fn write_file_with_empty_source_to_destination(
                             options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
                         match bun_sys::File::open(
                             path.slice_z(&mut buf),
-                            bun_sys::O::CREAT | bun_sys::O::TRUNC,
+                            bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
                             mode,
                         ) {
                             Err(e) => *err = e,
@@ -3907,6 +3914,7 @@ fn write_bytes_to_file_fast(
                 is_full = true;
                 break;
             }
+            Err(err) if written == 0 => return rejected(err),
             Err(err) => {
                 write_err = Some(err);
                 break;

@@ -323,13 +323,14 @@ const IS_UV_FS_COPYFILE_DISABLED =
   });
 
   // A clone on macOS and a copy on Windows are read-only as well.
-  it("writes only the part of a read-only file that was asked for", async () => {
-    using dir = tempDir("bun-write-read-only-source", { "source.txt": "0123456789" });
+  it.each(["new.txt", "link.txt"])("writes only the part of a read-only file that was asked for to %s", async name => {
+    using dir = tempDir("bun-write-read-only-source", { "source.txt": "0123456789", "target.txt": "old" });
     fs.chmodSync(join(String(dir), "source.txt"), 0o444);
+    fs.symlinkSync("target.txt", join(String(dir), "link.txt"), "file");
     const part = Bun.file(join(String(dir), "source.txt")).slice(0, 4);
 
-    expect(await Bun.write(join(String(dir), "part.txt"), part)).toBe(4);
-    expect(await Bun.file(join(String(dir), "part.txt")).text()).toBe("0123");
+    expect(await Bun.write(join(String(dir), name), part)).toBe(4);
+    expect(await Bun.file(join(String(dir), name)).text()).toBe("0123");
   });
 
   describe("a part of a file", () => {

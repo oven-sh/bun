@@ -104,6 +104,7 @@ const EACCES = 13;
 const EINVAL = 22;
 const ENOSPC = 28;
 const ENOSYS = 38;
+const ENOTSUP = 95;
 // Driver-internal code that leaks to userspace; above EHWPOISON (133), the
 // last errno bun's SystemErrno table declares.
 const ENOTSUPP = 524;
@@ -250,6 +251,19 @@ describe.skipIf(!isLinux)("replacing a file when ftruncate fails", () => {
     if (out == null) return;
     expect(out.stderr.includes("failed to write package.json")).toBe(exitCode === 1);
     expect(out.exitCode).toBe(exitCode);
+  });
+});
+
+describe.skipIf(!isLinux)("replacing a file with nothing when truncate is missing", () => {
+  const helperBin = tryBuildHelper("__NR_truncate");
+
+  test.concurrent.skipIf(!helperBin).each([ENOSYS, ENOTSUP])("Bun.write empties it (errno %d)", async errno => {
+    using dir = tempDir("replace-truncate-missing", { "old.txt": "old" });
+    const script = `await Bun.write("old.txt", new Blob([]))`;
+    const out = await runBunUnderSeccomp(helperBin!, errno, ["-e", script], { cwd: String(dir) });
+    if (out == null) return;
+    expect(out).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "old.txt"), "utf8")).toBe("");
   });
 });
 

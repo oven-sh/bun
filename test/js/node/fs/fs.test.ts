@@ -910,11 +910,11 @@ it.skipIf(isWindows).each([
 describe.skipIf(!isLinux)("writeFileSync when the write fails partway", () => {
   const fixture = join(import.meta.dir, "fs-writeFile-write-error-fixture.js");
 
-  async function runUnderFileSizeLimit(path: string, flag: string) {
+  async function runUnderFileSizeLimit(path: string, flag: string, blocks = 1) {
     writeFileSync(path, Buffer.alloc(2000, "B"));
     writeFileSync(path + ".source", Buffer.alloc(1000, "A"));
     await using proc = Bun.spawn({
-      cmd: ["/bin/sh", "-c", `ulimit -f 1; exec "$0" "$1" "$2" "$3"`, bunExe(), fixture, path, flag],
+      cmd: ["/bin/sh", "-c", `ulimit -f ${blocks}; exec "$0" "$1" "$2" "$3"`, bunExe(), fixture, path, flag],
       env: { ...bunEnv, BUN_CONFIG_DISABLE_COPY_FILE_RANGE: "1" },
       stderr: "pipe",
     });
@@ -935,6 +935,16 @@ describe.skipIf(!isLinux)("writeFileSync when the write fails partway", () => {
       });
     },
   );
+
+  it("Bun.write keeps the file if not one byte was written", async () => {
+    const path = join(tmpdirSync(), "write-error-at-once.bin");
+    expect(await runUnderFileSizeLimit(path, "Bun.write", 0)).toEqual({
+      code: "EFBIG",
+      size: 2000,
+      written: 0,
+      stale: 2000,
+    });
+  });
 
   // 512 new bytes over the head, the other 1488 untouched, and no resize.
   it("with flag 'r+' the rest of the file survives", async () => {

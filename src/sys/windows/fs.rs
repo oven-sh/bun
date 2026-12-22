@@ -914,8 +914,9 @@ pub fn is_delete_pending(file: HANDLE) -> Option<bool> {
 
 /// Unlike `fstat`, this works on a handle that may only write.
 pub fn is_longer_than(fd: Fd, len: u64) -> bool {
-    nt::query_file_info::<w::FILE_STANDARD_INFORMATION>(fd.native())
-        .is_ok_and(|info| info.EndOfFile as u64 > len && info.Directory == 0 && is_disk_file(fd))
+    nt::query_file_info::<w::FILE_STANDARD_INFORMATION>(fd.native()).map_or(true, |info| {
+        info.EndOfFile as u64 > len && info.Directory == 0
+    }) && is_disk_file(fd)
 }
 
 pub fn unlink(path: &ZStr) -> Maybe<()> {

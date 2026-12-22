@@ -190,9 +190,11 @@ impl CopyFile {
         let mut size = sys::stat(to).map_err(with_path)?.st_size;
         if size > self.max_length && self.max_length != MAX_SIZE {
             size = self.max_length;
-            // The copy of a read-only file is read-only.
+            // The copy of a read-only file is read-only. `chmod` would change a symlink to it.
             if is_copy {
-                sys::chmod(to, 0o666).map_err(with_path)?;
+                sys::File::open(to, O::RDONLY, 0)
+                    .and_then(|file| sys::fchmod(file.fd(), 0o666))
+                    .map_err(with_path)?;
             }
             sys::File::open(to, O::WRONLY, 0)
                 .and_then(|file| sys::ftruncate(file.fd(), size as i64))

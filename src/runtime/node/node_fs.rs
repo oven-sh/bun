@@ -5154,14 +5154,14 @@ impl NodeFS {
                     let _ = sys::unlink(dest);
                     return err;
                 }
-                return finish_clone(&dest_file, dest, &stat_);
+                return finish_clone(&dest_file, dest, src_fd, &stat_);
             }
 
             // If we know it's a regular file and ioctl_ficlone is available, attempt to use it.
             if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
-                    return finish_clone(&dest_file, dest, &stat_);
+                    return finish_clone(&dest_file, dest, src_fd, &stat_);
                 }
                 // If this fails for any reason, we say it's disabled
                 // We don't want to add the system call overhead of running this function on a lot of files that don't support it
@@ -7679,7 +7679,7 @@ impl NodeFS {
             if sys::S::ISREG(stat_.st_mode as u32) && sys::copy_file::can_use_ioctl_ficlone() {
                 let rc = sys::linux::ioctl_ficlone(dest_fd, src_fd);
                 if rc == 0 {
-                    return finish_clone(&dest_file, dest, &stat_);
+                    return finish_clone(&dest_file, dest, src_fd, &stat_);
                 }
                 sys::copy_file::disable_ioctl_ficlone();
             }
@@ -8407,9 +8407,13 @@ fn finish_copy(
 
 /// FICLONE leaves what a longer destination has behind the end of the source.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn finish_clone(file: &sys::File, dest: &ZStr, source: &sys::Stat) -> Maybe<()> {
+fn finish_clone(file: &sys::File, dest: &ZStr, src_fd: FD, source: &sys::Stat) -> Maybe<()> {
     if sys::is_longer_than(file.fd(), source.st_size as u64) {
-        return finish_copy(Ok(()), file, dest, source, source.st_size as u64);
+        // Or the source has grown since.
+        let len = sys::fstat(src_fd)?.st_size as u64;
+        if sys::is_longer_than(file.fd(), len) {
+            return finish_copy(Ok(()), file, dest, source, len);
+        }
     }
     let _ = sys::fchmod(file.fd(), source.st_mode as Mode);
     Ok(())

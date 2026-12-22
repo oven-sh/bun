@@ -1583,6 +1583,25 @@ describe("bundler files option", () => {
       });
     });
 
+    test("an external answer of onResolve that names a key keeps the path as the callback wrote it", async () => {
+      using dir = tempDir("files-key-named-external", {
+        "app/once.js": `console.log("once");`,
+        "entry.js": `import "the:once";`,
+      });
+      const root = String(dir);
+      const key = join(root, "app/once.js");
+      const written = key.replaceAll("\\", "/");
+      const names: BunPlugin = {
+        name: "names the key",
+        setup(build) {
+          build.onResolve({ filter: /^the:once$/ }, () => ({ path: written, external: true }));
+        },
+      };
+      const config = { entrypoints: [join(root, "entry.js")], plugins: [names] };
+      const { logs, outputs } = await build({ ...config, files: { [key]: `console.log("once");` } });
+      expect({ logs, text: outputs[0].text }).toEqual({ logs: [], text: expect.stringContaining(`"${written}"`) });
+    });
+
     test("build.resolve() gives the side effects of the package for either spelling of the key", async () => {
       using dir = tempDir("files-key-build-resolve", { ...app, "app/view.jsx": view });
       const root = String(dir);

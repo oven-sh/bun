@@ -5037,7 +5037,7 @@ pub mod bv2_impl {
                     let is_file =
                         result.namespace.is_empty() || result.namespace.as_ref() == b"file";
                     let key_on_disk = match this.file_map {
-                        Some(files) if is_file => files.resolved_spelling(
+                        Some(files) if is_file && !result.external => files.resolved_spelling(
                             &result.path,
                             this.transpiler.options.preserve_symlinks,
                         ),

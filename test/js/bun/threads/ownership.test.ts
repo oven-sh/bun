@@ -77,6 +77,34 @@ function testCases(command: () => string[]) {
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
 
+test.concurrent("fetch() sees another thread's abort no earlier and no later than signal.aborted does", async () => {
+  const code = `
+    // Looking up signal.aborted can wait for the lock that abort() holds, which would hide the race.
+    const { get } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted");
+    using server = Bun.serve({ port: 0, fetch: () => new Response() });
+    const { href } = server.url, outcomes = new Set();
+    for (let i = 0; i < 10; i++) {
+      const controller = new AbortController(), { signal } = controller, state = { calls: 0 };
+      const thread = new Thread(() => {
+        using _ = { [Symbol.dispose]: () => Atomics.store(state, "calls", 20) };
+        const request = new Request(href, { signal });
+        function isRejected() {
+          const response = fetch(request);
+          response.catch(() => {});
+          return Bun.peek(response) === "reason";
+        }
+        while (Atomics.add(state, "calls", 1) < 20) if (isRejected() && !get.call(signal)) return "early";
+        while (!signal.aborted);
+        return isRejected() ? "ok" : "late";
+      });
+      while (Atomics.load(state, "calls") < 3);
+      controller.abort("reason");
+      outcomes.add(await thread.asyncJoin());
+    }
+    console.log(...outcomes);`;
+  expect(await run([bunExe(), "--useJSThreads", "-e", code])).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent("a Thread ends though the ShadowRealm of its download is collected", async () => {
   const code = `
     const start = controller => controller.enqueue("a");

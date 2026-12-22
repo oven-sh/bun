@@ -209,7 +209,10 @@ pub(super) fn reason_for_consumer<'a>(
 }
 
 fn reason_of_any_thread(signal: JSValue) -> Option<JSValue> {
-    js::reason_get_cached(signal).filter(|it| !it.is_undefined())
+    let reason = js::reason_get_cached(signal).filter(|it| !it.is_undefined())?;
+    // Waits for `publish`, which stores the reason before it sets `is_published`.
+    let _locker = Locker::shared_cell(signal);
+    Some(reason)
 }
 
 /// If it has been published before, the reason from then.

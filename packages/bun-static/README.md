@@ -749,4 +749,6 @@ Known bugs:
 - In a cycle of modules, a class or a default export that Bun moves to the top of its file may still be in its dead zone. A read of a member of an enum may miss a store through an alias.
 - In a closed program, an `arguments` object that outlives its call does not follow its parameters. In any program, a script of `node:vm` has its own `process.versions`.
 - `Duplex` misses earlier changes to `Writable.prototype`. `Bun.embeddedFiles` also lists the data that the build has found. In parts, a method named `stack` hides that of an error, and the reason of an aborted signal has no `line`.
+- Named imports of a built-in module are mostly read at the start, as in a bundle, even in a file that is loaded later. They only see a change if the linker is used, and one of the program's own files spells it on the result of `require` before anything imports that module.
+- A hook of `require.extensions` may not be called for a file of the disk. In sloppy code too, a store to the `lastIndex` of a frozen pattern throws. A call of `import.defer` does not build.
 - Needless refusals: copying into `process.env`.

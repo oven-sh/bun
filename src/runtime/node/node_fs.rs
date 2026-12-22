@@ -7002,9 +7002,9 @@ impl NodeFS {
             (Ok(()), Some(E::ENOTDIR)) | (Err(_), _) => {}
             // The same below a file of the executable that the disk does not have. Only `rmSync`
             // with `recursive` and `force` returns there: see `rm_failed`. On Windows no path
-            // lies below a file, so every form returns.
-            (Ok(()), Some(_)) if lies_below_embedded_file(path) => {
-                if cfg!(not(windows)) && (flavor != Flavor::Sync || !args.recursive) {
+            // lies below a file, and `a.txt\` names `a.txt`.
+            (Ok(()), Some(_)) if cfg!(not(windows)) && lies_below_embedded_file(path) => {
+                if flavor != Flavor::Sync || !args.recursive {
                     // `error_for_caller` reports it as ENOTDIR.
                     return Err(sys::Error::from_code(E::ENOENT, sys::Tag::lstat).with_path(path));
                 }

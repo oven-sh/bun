@@ -216,16 +216,28 @@ static bool startThread(void* (*run)(void*))
     return hasStarted;
 }
 
+// Its id, the number of a function, and the arguments.
+struct Job : std::vector<Argument> {
+    using vector::vector;
+    // A call that has to wait for a pipe leaves its progress here, and is made again when the pipe is ready. Meanwhile it has no thread.
+    void* suspended = nullptr;
+    std::list<Job>::iterator place;
+};
+static thread_local Job* jobOfThread;
+extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThread->suspended : nullptr; }
+// Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
+extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
+
 struct Pool {
     static constexpr unsigned maxThreads = 16;
     bool isWaking = false;
     std::mutex lock;
     // The last one gets the next job, so that few threads hold memory.
     std::vector<std::condition_variable*> sleepers;
-    // Each has its id, the number of a function, and the arguments.
-    std::list<std::vector<Argument>> waiting, running;
+    // Those that are suspended count as running.
+    std::list<Job> waiting, running;
     // Those that wait for their turn to compute, and how many have it.
-    std::list<std::vector<Argument>> deferred;
+    std::list<Job> deferred;
     unsigned computations = 0;
     std::deque<List> finished;
     unsigned threads = 0, idle = 0;
@@ -274,7 +286,14 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     unlockAndWake(locker);
     // The number of the function is for "refuses_result".
     List result { job[0].number, Value(), job[1].number };
-    result[1] = call(job[1].as<unsigned>(), Arguments(job).subspan(2));
+    job.place = place;
+    do {
+        jobOfThread = &job;
+        result[1] = call(job[1].as<unsigned>(), Arguments(job).subspan(2));
+        jobOfThread = nullptr;
+        if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
+            return locker.lock();
+    } while (job.suspended);
     locker.lock();
     if (isComputation(job)) {
         // This thread goes on with the next.
@@ -335,6 +354,16 @@ bool someJobMayHave(Bytes bytes)
     return false;
 }
 
+// For a job that has just been added.
+static void findThread(std::unique_lock<std::mutex>& locker)
+{
+    if (pool().waiting.size() > pool().idle && pool().threads < Pool::maxThreads + pool().computations)
+        pool().threads += startThread(runJobs);
+    if (!pool().threads)
+        runNextJob(locker);
+    unlockAndWake(locker);
+}
+
 // The caller keeps the strings and the bytes alive.
 static Value startJob(Arguments job)
 {
@@ -348,12 +377,15 @@ static Value startJob(Arguments job)
         pool().computations++;
     }
     pool().waiting.emplace_back(job.begin(), job.end());
-    if (pool().waiting.size() > pool().idle && pool().threads < Pool::maxThreads + pool().computations)
-        pool().threads += startThread(runJobs);
-    if (!pool().threads)
-        runNextJob(locker);
-    unlockAndWake(locker);
+    findThread(locker);
     return {};
+}
+
+extern "C" void Bun__StaticLoop__resume(Job* job)
+{
+    std::unique_lock locker(pool().lock);
+    pool().waiting.splice(pool().waiting.end(), pool().running, job->place);
+    findThread(locker);
 }
 
 static Value takeJob()
@@ -430,9 +462,11 @@ void awaitOutbox(int fd)
 }
 
 // What a pipe, a terminal or a socket has. That is empty at its end, and an errno on a failure.
-static Value readSome(int fd, bool isShared, bool isSocket)
+static Value readSome(int fd, bool isShared, bool isSocket, double limit)
 {
     auto chunk = roomForInput();
+    if (limit >= 1 && limit < chunk.size())
+        chunk = chunk.first(limit);
     // Another process may have taken what was announced.
     iovec whole { chunk.data(), chunk.size() };
     int64_t count = isShared ? checked([&] { return syscall(SYS_preadv2, fd, &whole, 1, -1l, -1l, RWF_NOWAIT); }) : -ENOTSUP;

@@ -75,6 +75,26 @@ for (const [name, write] of Object.entries(WRITES)) {
   Bun.gc(true);
 }
 
+// Neither of these starts over when it is read again.
+Bun.spawnSync(["mkfifo", "fifo"]);
+fs.writeFileSync("file", whole);
+const SOURCES = [() => (Bun.spawn(["sh", "-c", "cat file > fifo"]), "fifo"), () => fs.openSync("file")];
+for (const read of [fs.readFileSync, promisify(fs.readFile), file => Bun.file(file).bytes()])
+  for (const source of SOURCES) (console.log(whole.equals(await read(source()))), Bun.gc(true));
+
+const descriptors = () =>
+  fs
+    .readdirSync("/proc/self/fd")
+    .filter(fd => fs.statSync("/proc/self/fd/" + fd, { throwIfNoEntry: false })?.size === SIZE).length;
+const [before, controller] = [descriptors(), new AbortController()];
+const aborted = fs.promises.readFile(SOURCES[0](), { signal: controller.signal });
+setTimeout(() => controller.abort(), 10);
+console.log(await aborted.catch(error => error.name), descriptors() - before);
+Bun.spawnSync(["mkfifo", "temporary"]);
+Bun.spawn(["sh", "-c", "exec > temporary; rm temporary; cat file"]);
+console.log(whole.equals(await Bun.file("temporary").bytes()));
+Bun.gc(true);
+
 console.log(zlib.zstdDecompressSync(zlib.zstdCompressSync(whole)).equals(whole));
 console.log(zlib.gunzipSync(await promisify(zlib.gzip)(whole, { level: 1 })).equals(whole));
 console.log(+Bun.spawnSync(["wc", "-c"], { stdin: whole }).stdout, zlib.crc32(text));

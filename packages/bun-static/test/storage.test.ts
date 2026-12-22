@@ -31,6 +31,14 @@ async function build(source: string, output: string, ...flags: string[]) {
   });
 }
 
+async function expectOutput(text: string, stdout: string, variables = {}) {
+  using directory = tempDir("bun-static-storage", { "main.mjs": text });
+  const output = `${directory}/main`;
+  await build(`${output}.mjs`, output);
+  for (const cmd of [[bunExe(), `${output}.mjs`], [output]])
+    expect(await run(cmd, variables)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+}
+
 describe.concurrent.skipIf(!hasTier)("storage", () => {
   test.each(readdirSync(PROGRAMS).filter(name => /(?<!^common|^huge)\.js$/.test(name)))("%s", async name => {
     using directory = tempDir("bun-static-storage", {});
@@ -97,6 +105,157 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       expect(stderr.length).toBeWithin(1, 200);
       expect(exitCode).toBe(0);
     }
+  });
+
+  test.each([
+    ["a collection is asked for", 50, "Bun.gc(true)"],
+    ["there are thousands", 16000, "Bun.isStandaloneExecutable || Bun.gc(true)"],
+  ])("lost FileHandles are closed once %s", (_, count, collect) =>
+    expectOutput(
+      `import fs from "node:fs";
+      let errors = 0;
+      process.on("uncaughtException", error => (errors += error.code === "ERR_INVALID_STATE"));
+      for (let n = 0; n < ${count}; n++) await fs.promises.open(".");
+      for (let n = 0; n < 500 && !errors; n++, await Bun.sleep(10)) ${collect};
+      console.log(errors > 0);`,
+      "true\n",
+    ),
+  );
+
+  test("a collection does not revive the loop for a FileHandle that was closed", () =>
+    expectOutput(
+      `import { open } from "node:fs/promises";
+      await (await open(".")).close();
+      let count = 0;
+      process.on("beforeExit", () => count++ < 3 && Bun.gc(true));
+      process.on("exit", () => console.log(count));`,
+      "1\n",
+    ));
+
+  test("reads that wait hold no thread, even if their descriptor is closed", () =>
+    expectOutput(
+      `import fs from "node:fs";
+      Bun.spawnSync(["mkfifo", "fifo"]);
+      for (let n = 0; n < 200; n++) {
+        const fd = fs.openSync("fifo", fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+        Bun.file(fd).text().catch(() => {});
+        await fs.promises.readdir(".", { recursive: true });
+        await Bun.sleep(1);
+        if (n < 50) fs.closeSync(fd);
+      }
+      console.log(fs.readdirSync("/proc/self/task").length < 100);
+      process.exit();`,
+      "true\n",
+      { UV_THREADPOOL_SIZE: "8" },
+    ));
+
+  test("several writes wait for one descriptor", () =>
+    expectOutput(
+      `import fs from "node:fs";
+      Bun.spawnSync(["mkfifo", "fifo"]);
+      const [reader, writer] = [0, fs.constants.O_WRONLY].map(flags => fs.openSync("fifo", flags | fs.constants.O_NONBLOCK));
+      const writes = [1, 2, 3].map(() => Bun.write(Bun.file(writer), Buffer.alloc(1e6)));
+      await Bun.sleep(20);
+      let size = 0;
+      const counts = Promise.all(writes).finally(() => fs.closeSync(writer));
+      for await (const chunk of Bun.file(reader).stream()) size += chunk.length;
+      console.log(size, ...(await counts));`,
+      "3000000 1000000 1000000 1000000\n",
+    ));
+
+  test("a FileHandle is transferred to a Worker", () =>
+    expectOutput(
+      `import { once } from "node:events";
+      import { open } from "node:fs/promises";
+      import { Worker } from "node:worker_threads";
+      await Bun.write("file", "text");
+      const code = "const t = require('worker_threads'), { handle } = t.workerData; handle.readFile('utf8').then(x => (handle.close(), t.parentPort.postMessage(x)))";
+      for (const Class of [Worker, class extends Worker {}]) {
+        const handle = await open("file");
+        const start = other => new Class(code, { eval: true, workerData: { handle, other }, transferList: [handle] });
+        await Promise.try(start, Symbol()).catch(error => console.log(error.name, handle.fd > 0));
+        const busy = handle.stat();
+        await Promise.try(start).catch(error => console.log(error.name, handle.fd > 0));
+        await busy;
+        console.log(...(await once(start(), "message")), handle.fd);
+      }`,
+      "DataCloneError true\nDataCloneError true\ntext -1\n".repeat(2),
+    ));
+
+  test("a Bun.ModuleGraph cancels its read of a FIFO", () =>
+    expectOutput(
+      `import { openSync } from "node:fs";
+      Bun.spawnSync(["mkfifo", "fifo"]);
+      const graph = new Bun.ModuleGraph();
+      graph.run(() => void Bun.file(openSync("fifo", "r+")).text());
+      await Bun.sleep(1);
+      graph.dispose();`,
+      "",
+    ));
+
+  test("a write copies no more of the engine's bytes than it writes", () =>
+    expectOutput(
+      `import fs from "node:fs";
+      const view = new Function("/* bun:jsc */ return new Uint16Array(new ArrayBuffer(2 ** 28), 2)")();
+      view.set([0x6261, 0x6463, 0x6665]);
+      const before = process.resourceUsage().maxRSS;
+      fs.writeSync(1, view, 1, 2);
+      await new Promise(resolve => fs.write(1, view, 3, 3, null, resolve));
+      for (const [from, count] of [[-1, 1], [1, -1], [view.byteLength, 1]])
+        await Promise.try(fs.writeSync, 1, view, from, count).catch(error => console.log("", error.code));
+      console.log(process.resourceUsage().maxRSS - before < 2 ** 16);`,
+      "bcdef" + " ERR_OUT_OF_RANGE\n".repeat(3) + "true\n",
+    ));
+
+  test("a Map makes no empty zip archive", () =>
+    expectOutput(
+      `const map = new Map([["a", "b"]]);
+      for (const data of [map, new Proxy(map, {}), new Set("a"), {}, new Proxy({}, {}), new (class {})(), { __proto__: null }])
+        console.log(await Promise.try(() => !!new Bun.Archive(data, { format: "zip" })).catch(error => error.name));`,
+      "TypeError\n".repeat(3) + "true\n".repeat(4),
+    ));
+
+  test.skipIf(!Bun.which("prlimit"))("a write to a FileSink that fails part way only loses its own bytes", () =>
+    expectOutput(
+      `const limit = size => Bun.spawnSync(["prlimit", "--pid=" + process.pid, "--fsize=" + size + ":"]);
+      const sink = Bun.file("file").writer();
+      limit(4);
+      sink.write("0123456789");
+      const failed = sink.write("x".repeat(40000));
+      limit("unlimited");
+      sink.end();
+      console.log(await failed.catch(error => error.code), await Bun.file("file").text());`,
+      "EFBIG 0123456789\n",
+    ),
+  );
+
+  test.skipIf(isASAN || !Bun.which("cc"))("errors that Node.js has no name for", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "fail.c": "#include <errno.h>\nint fsync(int fd) { return errno = fd, -1; }",
+    });
+    const LD_PRELOAD = `${directory}/fail.so`;
+    expect(await run(["cc", "-shared", "-fPIC", `${directory}/fail.c`, "-o", LD_PRELOAD])).toMatchObject({
+      exitCode: 0,
+    });
+    await expectOutput(
+      `import { fsyncSync } from "node:fs";
+      for (const errno of [117, 524]) await Promise.try(fsyncSync, errno).catch(error => console.log(error.code));`,
+      "EUCLEAN\nEUNKNOWN\n",
+      { LD_PRELOAD },
+    );
+  });
+
+  test.each([
+    ["collation-identical", `["b", "a"].sort(new Intl.Collator("en").compare).join()`, "b,a\n"],
+    ["zone-aliases", "new Date(1.72e12).getTimezoneOffset()", "-270\n"],
+  ])("ICU_DATA has %s", async (name, value, stdout) => {
+    const all = readFileSync(join(import.meta.dir, "../../../test/js/web/intl/intl-golden/data-files.json.gz"));
+    const files = Object.entries<string>(JSON.parse(Buffer.from(Bun.gunzipSync(all)).toString())[name]);
+    using data = tempDir(
+      "bun-static-storage",
+      Object.fromEntries(files.map(([path, text]) => [path, Buffer.from(text, "base64")])),
+    );
+    await expectOutput(`console.log(${value});`, stdout, { ICU_DATA: `${data}`, TZ: "Europe/Paris" });
   });
 
   test.skipIf(totalmem() < 12 * 2 ** 30)("huge.js", async () => {

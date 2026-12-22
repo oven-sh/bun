@@ -201,13 +201,16 @@ static UCalendar* open_local_calendar(void) {
   String primary = U_SUCCESS(error) ? JSC::toPrimaryIanaTimeZoneIdentifier(zone.span()) : emptyString();
   return ucal_open(StringView(primary).upconvertedCharacters(), primary.length(), "", UCAL_DEFAULT, &error);
 }
+// ICU may be given other data, with which a shortcut need not agree.
+static i8 sign_of_usual_data;
+static B has_usual_data(void) { return (sign_of_usual_data = sign_of_usual_data ?: getenv("ICU_DATA") ? -1 : 1) > 0; }
 // In English. The low bits of `options` are the sensitivity: variant, base, accent or case. The next is `numeric`.
 static i64 str_collate(P a, P b, u64 options) {
   static UCollator* collators[8];
   flatten(a), flatten(b);
   B is_narrow = !(IS_WIDE(a) | IS_WIDE(b));
   u64 same = 0;
-  if (is_narrow && !options) {
+  if (is_narrow && !options && (LIKELY(sign_of_usual_data > 0) || has_usual_data())) {
     const Latin1Character *x = (Latin1Character*)DATA(a), *y = (Latin1Character*)DATA(b);
     u64 common = i64_min(LEN(a), LEN(b));
     while (same + 8 <= common && UNTYPED(u64, DATA(a) + same) == UNTYPED(u64, DATA(b) + same)) same += 8;
@@ -221,6 +224,7 @@ static i64 str_collate(P a, P b, u64 options) {
   auto*& collator = collators[options & 7];
   if (UNLIKELY(!collator) && (prepare_locales(), collator = ucol_open("en-US", &error))) {
     ucol_setAttribute(collator, UCOL_STRENGTH, std::array { UCOL_TERTIARY, UCOL_PRIMARY, UCOL_SECONDARY, UCOL_PRIMARY }[options & 3], &error);
+    ucol_setAttribute(collator, UCOL_CASE_FIRST, UCOL_OFF, &error);
     ucol_setAttribute(collator, UCOL_CASE_LEVEL, (options & 3) == 3 ? UCOL_ON : UCOL_OFF, &error);
     ucol_setAttribute(collator, UCOL_NUMERIC_COLLATION, options & 4 ? UCOL_ON : UCOL_OFF, &error);
     ucol_setAttribute(collator, UCOL_NORMALIZATION_MODE, UCOL_ON, &error);

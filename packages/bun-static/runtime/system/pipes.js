@@ -15,6 +15,8 @@ class Source {
   #watch;
   #guard;
   #isHeld = true;
+  /** The most that a read takes. */
+  limit;
   constructor(fd, isShared) {
     this.fd = fd;
     this.isShared = isShared;
@@ -31,7 +33,7 @@ class Source {
   #read(errno) {
     const callback = this.#callback;
     if (!callback) return void this.#watch.want(0);
-    const result = errno ?? $sys.readSome(this.fd, this.isShared);
+    const result = errno ?? $sys.readSome(this.fd, this.isShared, false, this.limit);
     if (result === EAGAIN) return this.pull(callback);
     // The next pull mostly comes before the next event.
     this.#callback = void this.#watch.hold(false);

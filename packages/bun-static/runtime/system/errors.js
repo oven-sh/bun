@@ -11,12 +11,13 @@ function entryOf(errno) {
   }
   return known.get(errno);
 }
-const errnoName = errno => entryOf(errno)?.[0] ?? $data.otherErrors[-errno] ?? `Unknown system error ${errno}`;
+const knownName = errno => entryOf(errno)?.[0] ?? $data.otherErrors[-errno];
+const errnoName = errno => knownName(errno) ?? `Unknown system error ${errno}`;
 const errnoText = errno => entryOf(errno)?.[1] ?? "unknown error";
 
 /** As node:fs throws one. */
 function systemError(errno, syscall, path, dest, fd) {
-  const code = errnoName(errno);
+  const code = knownName(errno) ?? ($sys.fileCall("errnoName", "", "", -errno)[0] || "EUNKNOWN");
   const names = path ? (dest ? ` '${path}' -> '${dest}'` : ` '${path}'`) : "";
   const error = new Error(`${code}: ${errnoText(errno)}, ${syscall}${names}`);
   error.code = code;

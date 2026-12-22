@@ -5,6 +5,7 @@ use core::ffi::c_void;
 
 use bun_core::String as BunString;
 use bun_core::vec::{BorrowedBuf, append_with};
+use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
 use bun_sys::{self as sys, E, Fd, FileKind, Maybe, Mode, TimeLike};
 
 use super::fs::{
@@ -19,7 +20,12 @@ use super::types::{
 };
 use crate::api::glob;
 use crate::generated_bindgen::glob::GlobScanOptions;
-use crate::webcore::blob::{self, copy_file::CopyFile};
+use crate::webcore::blob::{self, copy_file::CopyFile, read_file::ReadFile};
+
+unsafe extern "C" {
+    safe fn Bun__StaticLoop__suspended() -> *mut *mut c_void;
+    fn Bun__StaticLoop__resume(job: *mut c_void);
+}
 
 #[repr(C)]
 struct Request {
@@ -79,6 +85,30 @@ impl Reply {
             }
             bytes => self.bytes(bytes.slice()),
         }
+    }
+    /// For `errorOfBlob` in `bunfile.js`.
+    fn error(&self, error: &bun_jsc::SystemError) {
+        self.number(error.errno.into());
+        self.number(error.fd.into());
+        for text in [&error.message, &error.code, &error.path, &error.syscall] {
+            self.text(text);
+        }
+    }
+    /// What has been read. Static code has no room for the largest buffers, so the engine reads those again.
+    /// Unless they are from a regular file, it gets them from a copy, whose descriptor comes next.
+    fn contents(&self, file: &PathOrFileDescriptor, x: StringOrBytes) -> Maybe<()> {
+        // As in StaticFiles.cpp.
+        const MAX_LENGTH: usize = 1 << 29;
+        let copy = match &x {
+            StringOrBytes::Bytes(_) if x.slice().len() >= MAX_LENGTH => unread(file, x.slice())
+                .map_err(|_| sys::Error::from_code(E::ENOMEM, sys::Tag::read))?,
+            _ => None,
+        };
+        self.either(x);
+        if let Some(copy) = copy {
+            self.adopt_descriptor(copy.into_raw());
+        }
+        Ok(())
     }
     fn stats(&self, stats: &Stats) {
         let s = match stats {
@@ -142,28 +172,130 @@ fn path_of(bytes: &[u8]) -> Maybe<PathLike<'_>> {
     Ok(PathLike::borrowed(bytes))
 }
 
-fn wait_for_room(fd: Fd) -> Maybe<()> {
-    let mut event = libc::epoll_event {
-        events: libc::EPOLLOUT as u32,
-        u64: 0,
-    };
-    // SAFETY: there is one event, and the new descriptor is ours.
-    unsafe {
-        let epoll = libc::epoll_create1(libc::EPOLL_CLOEXEC);
-        if epoll < 0 {
-            return Err(sys::Error::new(E::EMFILE, sys::Tag::epoll_ctl));
-        }
-        if libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, fd.native(), &raw mut event) == 0 {
-            libc::epoll_wait(epoll, &raw mut event, 1, -1);
-        }
-        libc::close(epoll);
+/// A job that waits for a pipe, a socket or a terminal. See `Job` in `StaticLoop.cpp`.
+struct Suspended {
+    parking: Parking<Parked>,
+    wait: FdWait,
+    progress: Progress,
+    outcome: Maybe<()>,
+}
+enum Progress {
+    Read(ReadFile),
+    Written(usize),
+}
+impl Suspended {
+    /// The call has to return now, and its reply is dropped.
+    fn put(wait: FdWait, progress: Progress) {
+        let suspended = Box::new(Self {
+            parking: Parking::default(),
+            wait,
+            progress,
+            outcome: Ok(()),
+        });
+        // SAFETY: only this thread uses the job that it runs.
+        let slot = unsafe { Bun__StaticLoop__suspended().as_mut() };
+        *slot.expect("only a job is suspended") = Box::into_raw(suspended).cast();
     }
-    Ok(())
+    /// If this call is made again after a wait.
+    fn take() -> Option<Box<Self>> {
+        // SAFETY: as in `put`, which has made the box. The poller is done with it.
+        unsafe {
+            let suspended = core::mem::take(Bun__StaticLoop__suspended().as_mut()?);
+            (!suspended.is_null()).then(|| Box::from_raw(suspended.cast()))
+        }
+    }
+}
+
+struct Parked {
+    suspended: *mut Suspended,
+    job: *mut c_void,
+}
+// SAFETY: nothing else uses either until `wake`. Neither holds any state of a VM: the job is the
+// static loop's, and a `ReadFile` in it is from `without_engine`, with a store of its own.
+unsafe impl Send for Parked {}
+// SAFETY: there is one for each `Suspended`, which is on the heap until after `wake`.
+unsafe impl Waiter for Parked {
+    const HAS_OUTPUT: bool = false;
+    fn parking(&self) -> &Parking<Self> {
+        // SAFETY: see above.
+        unsafe { &(*self.suspended).parking }
+    }
+    fn wait(&mut self) -> &mut FdWait {
+        // SAFETY: see above.
+        unsafe { &mut (*self.suspended).wait }
+    }
+    fn wake(self, outcome: Maybe<()>) {
+        // SAFETY: see above.
+        unsafe {
+            (*self.suspended).outcome = outcome;
+            Bun__StaticLoop__resume(self.job);
+        }
+    }
+}
+
+/// # Safety
+/// `suspended` is from `Suspended::put` in a call for this job, which has returned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__StaticFiles__park(suspended: *mut Suspended, job: *mut c_void) -> bool {
+    static POLLER: LazyPoller<Parked> = LazyPoller::new();
+    // SAFETY: it is this thread's until it is parked.
+    let it = unsafe { &mut *suspended };
+    match POLLER.admit(&it.parking, &it.wait) {
+        Ok(poller) => {
+            poller.park(Parked { suspended, job });
+            return true;
+        }
+        Err(error) if error.syscall != sys::Tag::pthread_create => it.outcome = Err(error),
+        Err(_) => match it.progress {
+            Progress::Read(_) => wait_here(it.wait.fd(), libc::POLLIN),
+            Progress::Written(_) => wait_here(it.wait.fd(), libc::POLLOUT),
+        },
+    }
+    false
+}
+
+fn wait_here(fd: Fd, events: i16) {
+    let mut asked = libc::pollfd {
+        fd: fd.native(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: there is one of them.
+    while sys::get_errno(unsafe { libc::poll(&raw mut asked, 1, -1) }) == E::EINTR {}
+}
+
+/// For this, the commonest read of a pipe, plain reads give what `read_blob` does with less time and memory.
+fn is_all_of_input(fd: Fd, [offset, limit, limit_of_pipe, _]: [f64; 4]) -> bool {
+    fd.native() == 0
+        && !(offset > 0.0 || limit >= 0.0 || limit_of_pipe >= 0.0)
+        && sys::get_fcntl_flags(fd).is_ok_and(|flags| flags as i32 & sys::O::NONBLOCK == 0)
+        && sys::fstat(fd).is_ok_and(|it| sys::S::ISFIFO(it.st_mode) || sys::S::ISSOCK(it.st_mode))
 }
 
 fn size_of_regular(stat: Maybe<sys::Stat>) -> Option<u64> {
     let stat = stat.ok()?;
     sys::S::ISREG(stat.st_mode).then_some(stat.st_size as u64)
+}
+
+/// Lets the bytes be read once more, from the file itself or else from the result.
+#[cold]
+fn unread(file: &PathOrFileDescriptor, bytes: &[u8]) -> Maybe<Option<sys::File>> {
+    match *file {
+        PathOrFileDescriptor::Path(ref path)
+            if size_of_regular(sys::stat(&bun_paths::Path::from(path.slice())))
+                .is_some_and(|size| size >= bytes.len() as u64) =>
+        {
+            Ok(None)
+        }
+        PathOrFileDescriptor::Fd(fd) if size_of_regular(sys::fstat(fd)).is_some() => {
+            sys::lseek(fd, -(bytes.len() as i64), libc::SEEK_CUR).map(|_| None)
+        }
+        _ => {
+            let copy = sys::memfd_create(c"contents".into(), sys::MemfdFlags::NonExecutable)?;
+            let copy = sys::File::from_fd(copy);
+            copy.pwrite_all(bytes, 0).map(|()| Some(copy))
+        }
+    }
 }
 
 /// As `ReadFile::read_slice`: other slices of the descriptor may be read at the same time. A negative limit is none.
@@ -189,8 +321,8 @@ fn read_slice(fd: Fd, size: u64, offset: u64, limit: f64, reply: &Reply) -> Mayb
         room = 1;
     }
     let _ = sys::set_file_offset(fd, offset + bytes.len() as u64);
-    reply.either(StringOrBytes::Bytes(OwnedBytes::Heap(bytes.into())));
-    Ok(())
+    let bytes = StringOrBytes::Bytes(OwnedBytes::Heap(bytes.into()));
+    reply.contents(&PathOrFileDescriptor::Fd(fd), bytes)
 }
 
 /// `write_bytes_to_file_fast` if it must not wait, and otherwise `WriteFile`. Replies with how much has been written.
@@ -201,6 +333,23 @@ fn write_blob(
     [waits, mut mkdirp, is_known_pipe]: [bool; 3],
     reply: &Reply,
 ) -> Maybe<()> {
+    if waits
+        && let Some(it) = Suspended::take()
+        && let Progress::Written(count) = it.progress
+    {
+        let wait = match it.outcome {
+            // Another write waits for the same descriptor.
+            Err(error) if error.get_errno() == E::EEXIST => {
+                let own = sys::File::from_fd(sys::dup_at_least(it.wait.fd(), 3)?);
+                FdWait::new(Interest::Writable, JobFd::opened(own))
+            }
+            // The next write finds out what is wrong with a socket.
+            Err(error) if error.errno == 0 => it.wait,
+            Err(error) => return Err(error),
+            Ok(()) => it.wait,
+        };
+        return write_rest(wait, bytes, count, is_known_pipe, reply);
+    }
     let (fd, opened) = match file {
         PathOrFileDescriptor::Fd(fd) => (*fd, None),
         PathOrFileDescriptor::Path(path) => {
@@ -216,8 +365,15 @@ fn write_blob(
             (opened.fd(), Some(opened))
         }
     };
-    if is_known_pipe {
-        wait_for_room(fd)?;
+    if waits {
+        let fd = opened.map_or(JobFd::Borrowed(fd), JobFd::opened);
+        return write_rest(
+            FdWait::new(Interest::Writable, fd),
+            bytes,
+            0,
+            is_known_pipe,
+            reply,
+        );
     }
     let mut count = 0;
     while count < bytes.len() {
@@ -225,24 +381,59 @@ fn write_blob(
             Ok(0) => break,
             Ok(more) => count += more,
             Err(error) if error.get_errno() != E::EAGAIN => return Err(error),
-            Err(_) if !waits => {
+            Err(_) => {
                 reply.integer(count as u64);
                 if let Some(opened) = opened {
                     reply.adopt_descriptor(opened.into_raw());
                 }
                 return Ok(());
             }
-            Err(_) => wait_for_room(fd)?,
         }
     }
-    if is_known_pipe {
-        wait_for_room(fd)?;
-    }
-    if opened.is_some() && !waits {
+    if opened.is_some() {
         let _ = sys::ftruncate(fd, count as i64);
     }
     reply.integer(count as u64);
     Ok(())
+}
+
+fn write_rest(
+    wait: FdWait,
+    bytes: &[u8],
+    mut count: usize,
+    is_known_pipe: bool,
+    reply: &Reply,
+) -> Maybe<()> {
+    let (fd, mut may_be_full) = (wait.fd(), is_known_pipe);
+    loop {
+        if may_be_full && bun_core::is_writable(fd) == bun_core::Pollable::NotReady {
+            if !Bun__StaticLoop__suspended().is_null() {
+                Suspended::put(wait, Progress::Written(count));
+                return Ok(());
+            }
+            wait_here(fd, libc::POLLOUT);
+        }
+        if count >= bytes.len() {
+            break;
+        }
+        match sys::write(fd, &bytes[count..]) {
+            Ok(0) => break,
+            Ok(more) => (count, may_be_full) = (count + more, is_known_pipe),
+            Err(error) if error.get_errno() != E::EAGAIN => return Err(error),
+            Err(_) => may_be_full = true,
+        }
+    }
+    reply.integer(count as u64);
+    Ok(())
+}
+
+fn owned(file: &PathOrFileDescriptor) -> PathOrFileDescriptor<'static> {
+    match file {
+        PathOrFileDescriptor::Fd(fd) => PathOrFileDescriptor::Fd(*fd),
+        PathOrFileDescriptor::Path(path) => {
+            PathOrFileDescriptor::Path(PathLike::owned(path.slice().to_vec()))
+        }
+    }
 }
 
 /// Replies with the count, or with the fields of the error. The source is a path or else a descriptor.
@@ -256,14 +447,10 @@ fn copy_blob(
     const HAS_MODE: u32 = 0o1000;
     const CREATES_PATH: u32 = 0o2000;
     const KNOWN_KIND: u32 = 0o170000;
-    let named = |path: &[u8]| PathOrFileDescriptor::Path(PathLike::owned(path.to_vec()));
     let files = [
-        match to {
-            PathOrFileDescriptor::Fd(fd) => PathOrFileDescriptor::Fd(*fd),
-            PathOrFileDescriptor::Path(path) => named(path.slice()),
-        },
+        owned(to),
         if fd < 0.0 {
-            named(from)
+            PathOrFileDescriptor::Path(PathLike::owned(from.to_vec()))
         } else {
             PathOrFileDescriptor::Fd(Fd::from_native(fd as i32))
         },
@@ -278,14 +465,54 @@ fn copy_blob(
         flags & KNOWN_KIND,
     ) {
         Ok(count) => reply.integer(count),
-        Err(error) => {
-            reply.number(error.errno.into());
-            reply.number(error.fd.into());
-            for text in [&error.message, &error.code, &error.path, &error.syscall] {
-                reply.text(text);
-            }
-        }
+        Err(error) => reply.error(&error),
     }
+}
+
+fn is_pipe_or_device(path: &[u8]) -> bool {
+    sys::stat(&bun_paths::Path::from(path))
+        .is_ok_and(|it| !sys::S::ISREG(it.st_mode) && !sys::S::ISDIR(it.st_mode))
+}
+
+/// Replies with the bytes, or with the fields of the error. A negative limit is none.
+fn read_blob(
+    file: &PathOrFileDescriptor,
+    [offset, limit, limit_of_pipe, known_mode]: [f64; 4],
+    reply: &Reply,
+) -> Maybe<()> {
+    let part = [offset, limit, limit_of_pipe].map(|it| it as i64 as u64);
+    let mut read = ReadFile::without_engine(owned(file), part, known_mode as Mode);
+    let step = read
+        .begin()
+        .map(|(fd, bytes)| (FdWait::new(Interest::Readable, fd), bytes));
+    end_step(file, read, step, reply)
+}
+
+fn read_rest(file: &PathOrFileDescriptor, it: Suspended, reply: &Reply) -> Maybe<()> {
+    let Progress::Read(mut read) = it.progress else {
+        unreachable!()
+    };
+    let bytes = it
+        .outcome
+        .map_err(Into::into)
+        .and_then(|()| read.go_on(it.wait.fd()));
+    end_step(file, read, bytes.map(|bytes| (it.wait, bytes)), reply)
+}
+
+fn end_step(
+    file: &PathOrFileDescriptor,
+    read: ReadFile,
+    step: Result<(FdWait, Option<Box<[u8]>>), Box<bun_jsc::SystemError>>,
+    reply: &Reply,
+) -> Maybe<()> {
+    match step {
+        Ok((_, Some(bytes))) => {
+            reply.contents(file, StringOrBytes::Bytes(OwnedBytes::Heap(bytes)))?
+        }
+        Ok((wait, None)) => Suspended::put(wait, Progress::Read(read)),
+        Err(error) => reply.error(&error),
+    }
+    Ok(())
 }
 
 /// Replies with the paths and 1, or with nothing for the engine. The first `size` bytes of `texts` are the pattern, and the rest is the current directory.
@@ -350,6 +577,7 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
             let flags = args::CpFlags { recursive: a != 0.0, error_on_exist: b != 0.0, force: c != 0.0 };
             fs.cp(&args::Cp { src: path, dest: path_of(other)?, flags }, SYNC)?;
         }
+        b"errnoName" => reply.text(&sys::Error { errno: a as u16, ..Default::default() }.to_system_error().code),
         b"exists" => reply.integer(fs.exists(&args::Exists { path: Some(path) }, SYNC)?.into()),
         b"fchmod" => fs.fchmod(&args::FChmod { fd, mode }, SYNC)?,
         b"fchown" => fs.fchown(&args::Fchown { fd, uid, gid }, SYNC)?,
@@ -366,21 +594,23 @@ fn run(request: &mut Request, reply: &Reply) -> Maybe<()> {
         b"mkdir" => if let StringOrUndefined::String(first) = fs.mkdir(&args::Mkdir { path, recursive: a != 0.0, mode, always_return_none: false }, SYNC)? {
             reply.text(&first);
         },
-        b"mkdtemp" => reply.either(fs.mkdtemp(&args::MkdirTemp { prefix: path, encoding: encoding() }, SYNC)?),
+        b"mkdtemp" => reply.either(fs.mkdtemp(&args::MkdirTemp { prefix: path, encoding: encoding() }, if a == 1.0 { Flavor::Async } else { SYNC })?),
         b"open" => reply.adopt_descriptor(fs.open(&args::Open { path, path_with_drive: None, flags, mode }, SYNC)?.into_raw()),
         b"readdir" => reply.entries(fs.readdir(&args::Readdir { path, encoding: encoding(), recursive: a != 0.0, with_file_types: b != 0.0 }, SYNC)?),
         b"readFile" => {
             let args = args::ReadFile { path: file(path), encoding: encoding(), flag: flags, limit_size_for_javascript: true, ..Default::default() };
-            reply.either(fs.read_file(&args, SYNC)?);
+            reply.contents(&args.path, fs.read_file(&args, SYNC)?)?;
         }
+        b"awaitPart" if let Some(it) = Suspended::take() => read_rest(&file(path), *it, reply)?,
+        b"awaitPart" if (has_fd && !is_all_of_input(fd, request.numbers)) || (!has_fd && is_pipe_or_device(path.slice())) => read_blob(&file(path), request.numbers, reply)?,
         b"readPart" if a > 0.0 && has_fd && let Some(size) = size_of_regular(sys::fstat(fd)) => read_slice(fd, size, a as u64, b, reply)?,
         // No file system can seek behind its largest file.
-        b"readPart" if a > i32::MAX.into() && !has_fd && let name = bun_paths::Path::from(path.slice())
+        b"readPart" | b"awaitPart" if a > i32::MAX.into() && !has_fd && let name = bun_paths::Path::from(path.slice())
             && let Some(size) = size_of_regular(sys::stat(&name))
             && let Ok(opened) = sys::File::open(&name, sys::O::RDONLY | sys::O::CLOEXEC, 0) => read_slice(opened.fd(), size, a as u64, b, reply)?,
-        b"readPart" => {
+        b"readPart" | b"awaitPart" => {
             let args = args::ReadFile { path: file(path), encoding: Encoding::Buffer, offset: a as u64, max_size: (b >= 0.0).then_some(b as u64), ..Default::default() };
-            reply.either(fs.read_file(&args, SYNC)?);
+            reply.contents(&args.path, fs.read_file(&args, SYNC)?)?;
         }
         b"readlink" => reply.either(fs.readlink(&args::Readlink { path, encoding: encoding() }, SYNC)?),
         b"realpath" => reply.either(fs.realpath_non_native(&args::Realpath { path, encoding: encoding() }, SYNC)?),

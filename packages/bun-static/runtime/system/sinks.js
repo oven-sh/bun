@@ -96,6 +96,7 @@ class Writer {
       if ((errno ||= this.#send(kept)) === EAGAIN) queue.push(kept);
       // A write that fails only loses its own bytes.
       else if (errno && bytes && !this.#sent) this.#keep(kept.subarray(0, size));
+      else if (errno && bytes && !queue.length && this.#offset < size) this.#keep(kept.subarray(this.#offset, size));
       if (more) bytes = undefined;
     }
     if (bytes && (errno ||= this.#send(bytes))) (queue.push(isOurs ? bytes : Buffer.from(bytes)), joinSmall(queue));

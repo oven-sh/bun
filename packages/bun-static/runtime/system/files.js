@@ -56,6 +56,9 @@ const dataOf = (x, encoding) =>
       ? !$isHugeText(x, encoding) && Buffer.from(x, encoding === "buffer" ? "utf8" : encoding)
       : $readableBytes(x),
   );
+function partOfHostView({ buffer, byteOffset, byteLength }, from, count) {
+  return new Uint8Array(buffer, byteOffset + integer(from, 0), integer(count, 0, byteLength - from));
+}
 /** The bytes themselves, and never a copy. */
 const targetOf = x => (!$prelude.isHost(x) && ArrayBuffer.isView(x) ? $readableBytes(x) : unusual());
 const viewsOf = (list, convert) =>
@@ -98,6 +101,15 @@ const toNull = () => null;
 const isOne = r => r[0] === 1;
 const foundStats = r => (r.length ? statsOf(r) : undefined);
 const foundExactStats = r => (r.length ? exactStatsOf(r) : undefined);
+/** Undefined if the engine has to read the file again, since only it has room. What a pipe had comes as the descriptor of a copy then. */
+const contentsOf = r => (r.length > 1 ? readCopy(r[1]) : r[0]);
+function readCopy(fd) {
+  try {
+    return realBinding().readFileSync(fd);
+  } finally {
+    $sys.closeDescriptor(fd);
+  }
+}
 function stat(file, options) {
   const { throwIfNoEntry, bigint } = optionsOf(options);
   return newCall(
@@ -180,12 +192,9 @@ const OPERATIONS = {
   },
   readFile(file, options) {
     const { flag, signal } = optionsOf(options);
-    // Only the engine has room for the largest.
     const convert = r =>
-      r[0] ??
-      (typeof file === "number" || encodingOf(options, "buffer") !== "buffer"
-        ? fail(ENOMEM, ["read"])
-        : realBinding().readFileSync(file, options));
+      contentsOf(r) ??
+      (encodingOf(options, "buffer") !== "buffer" ? fail(ENOMEM, ["read"]) : realBinding().readFileSync(file, options));
     return withSignal(newCall(WHOLE, convert, fileOf(file), encodingOf(options, "buffer"), flagsOf(flag ?? 0)), signal);
   },
   readlink: findName,
@@ -235,6 +244,16 @@ const OPERATIONS = {
   utimes: (path, a, m) => utimes(pathOf(path), a, m),
   write(fd, data, from, count, position) {
     const isText = typeof data === "string";
+    // The engine's bytes are copied, and may be a whole memory of WebAssembly.
+    if (
+      $prelude.isHost(data) &&
+      typeof from === "number" &&
+      typeof count === "number" &&
+      count &&
+      ArrayBuffer.isView(data) &&
+      data.byteLength > count + 4096
+    )
+      [data, from] = [partOfHostView(data, from, count), 0];
     const bytes = dataOf(data, isText && typeof count === "string" ? encodingOf(count, "utf8") : "utf8");
     // Bun ignores what comes behind an argument that is left out.
     if (isText || from == null || typeof from === "function")
@@ -257,12 +276,14 @@ const OPERATIONS = {
 const [ENOMEM, ENAMETOOLONG] = [-12, -36];
 function errorOf(errno, [syscall, path, dest], call, key) {
   if (key === "readv" || key === "writev") syscall = call.c < 0 ? key : `p${key}`;
+  // The path may only be too long with the directory in front.
+  if (key === "realpath" && errno === ENAMETOOLONG && Buffer.byteLength(call.shown ?? path) < 4096) syscall = "lstat";
   const showsFd =
     syscall === "close" || syscall === "fdatasync" || ((key === "read" || key === "write") && call.c >= 0);
   const fd = showsFd && typeof call?.file === "number" ? call.file : undefined;
   const error = require("./errors").systemError(errno, syscall, call?.shown ?? path, dest, fd);
   // No call was made.
-  if (errno === ENAMETOOLONG && Buffer.byteLength(path) >= 4096)
+  if (errno === ENAMETOOLONG && syscall === "open" && Buffer.byteLength(path) >= 4096)
     (delete error.syscall, (error.message = error.message.slice(0, 4096)));
   return error;
 }
@@ -297,13 +318,20 @@ function request(name, call, callback) {
     if (changes && !--changes.count) changing.delete(file);
     callback(typeof reply === "number" ? [name, "", "", reply] : reply);
   }
-  require("./loop").inThread(finish, $sys.fileJob, name, file, other, a, b, c, d);
+  // Only a thread can find a pipe in the place of a Blob's file.
+  require("./loop").inThread(finish, $sys.fileJob, name === "readPart" ? "awaitPart" : name, file, other, a, b, c, d);
 }
 function start(name, call, resolve, reject, key) {
+  // Its error then has the name that was tried.
+  if (key === "mkdtemp") call.a = true;
   request(name, call, reply => {
     if (call.views) releaseViews(call);
     const errno = reply.pop();
-    if (call.signal?.aborted) return reject(abortError(call.signal));
+    if (call.signal?.aborted) {
+      // See contentsOf.
+      if (!errno && name === "readFile" && reply.length > 1) $sys.closeDescriptor(reply[1]);
+      return reject(abortError(call.signal));
+    }
     if (errno) return reject(errorOf(errno, reply, call, key));
     let value;
     try {
@@ -450,11 +478,20 @@ $provide("internal/fs/binding", binding);
 
 // What the patches of files.build.ts use
 
+/** With about so many, the engine would have collected too. */
+const MAX_LOST_HANDLES = 8192;
 /** For a FileHandle that was never closed. The engine's collector takes a while to notice one, and programs get by because of that. */
 class HandleRegistry {
   #tokens = new WeakMap();
   constructor(onLost) {
-    this.releaser = held => () => setTimeout(onLost, 30e3, held).unref();
+    const timers = new Map();
+    const report = held => (clearTimeout(timers.get(held)), timers.delete(held), onLost(held));
+    const reportAll = () => timers.forEach((_, held) => report(held));
+    this.releaser = held => () => {
+      timers.set(held, setTimeout(report, 30e3, held).unref());
+      if (timers.size === MAX_LOST_HANDLES) $prelude.soon(reportAll);
+    };
+    $prelude.hooks.afterDemandedCollection = () => timers.size && $prelude.soon(reportAll);
   }
   register(handle, held) {
     this.#tokens.set(handle, $prelude.whenUnused(this.releaser(held)));
@@ -478,6 +515,7 @@ module.exports = {
   WAITING,
   newCall,
   moving,
+  contentsOf,
   binding,
   request,
   start,

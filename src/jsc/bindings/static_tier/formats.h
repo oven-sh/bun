@@ -4,11 +4,6 @@
 INLINE B is_word(V v, std::string_view word) { return is_text(v) && LEN(v) == word.size() && !IS_WIDE(v) && same_bytes(DATA(v), word.data(), word.size()); }
 // As "localeFor" of intl.js.
 INLINE B is_american(V locales) { return !locales || is_word(locales, "en-US") || is_word(locales, "en"); }
-// ICU may be given other data, which need not agree.
-PROCESS_VARIABLES
-static i8 sign_of_usual_data;
-KEPT_VARIABLES
-static B has_usual_data(void) { return (sign_of_usual_data = sign_of_usual_data ?: getenv("ICU_DATA") ? -1 : 1) > 0; }
 
 // Dates
 

@@ -10,6 +10,7 @@
  * - someJobHas(test, most) says whether an argument of a job on a thread passes the test, or there are more jobs than that.
  * - isQuiet() says whether warnings are turned off.
  * - loosen() comes before a collection that the program asks for, or that a rest begins with, and afterCollection() after it.
+ * - afterDemandedCollection() only comes after the former.
  * - deferred() comes once a turn that has called askForDeferred() has no jobs left, as Bun's deferred tasks do.
  * - tick(f, args) comes before a tick is queued.
  * - handOver() and shareChannels() come when the engine takes the lead.

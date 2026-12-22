@@ -27,6 +27,10 @@ export const patches: Area["patches"] = {
   "node:fs/promises": [
     ["$createFIFO()", "[]"],
     [/new FinalizationRegistry/g, `new (require("./files").HandleRegistry)`],
+    [
+      "[kTransferList]() {",
+      `[Symbol.for("::bunStaticTransfer::")](name, data) { return this[private_symbols[name]](data); } $&`,
+    ],
     ["Bun.file(fd).writer()", `require("./files").appenderTo(fd)`],
     [/\$data: private_symbols\s*\};/, `};\nObject.defineProperty(exports, "$$data", { value: private_symbols });`],
   ],

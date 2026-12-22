@@ -985,11 +985,11 @@ function bridge(roots, units, open) {
     if (!isOwn && isWrapper(above)) return optionOf(above, key, receiver);
     return isOwn || key in above ? Reflect.get(o, key, receiver) : INHERITED;
   }
-  /** Deep copies, for built-ins that ask for no likeness. `ready` may have an object and its copy. */
+  /** Deep copies, for built-ins that ask for no likeness. `ready` may map objects to their copies. */
   function unwrapped(values, ready) {
     const seen = new Map();
     function copyOf(o) {
-      if (ready && o === ready[0]) return ready[1];
+      if (ready?.has(o)) return ready.get(o);
       if (seen.has(o)) return seen.get(o).copy;
       const kind = isWrapper(o)
         ? request(Op.KIND, o)
@@ -1310,7 +1310,16 @@ function bridge(roots, units, open) {
   }
   let nextWorkerData;
   function forWorker(given) {
-    const args = unwrapped(given, nextWorkerData);
+    const [ready, transfer] = [new Map(), Symbol.for("::bunStaticTransfer::")];
+    const list = Object(given[1]) === given[1] && ownValue(given[1], "transferList");
+    // node:worker_threads transfers a FileHandle through symbols of its own.
+    for (const o of Array.isArray(list) ? list : []) {
+      const get = (_, key) =>
+        typeof key === "symbol" ? data => unwrapped([o[transfer](key.description, data)])[0] : o[key];
+      if (isWrapper(o) && transfer in o) ready.set(o, new Proxy({}, { get }));
+    }
+    if (nextWorkerData && !ready.size) ready.set(...nextWorkerData);
+    const args = unwrapped(given, ready);
     if (!__workers.size || !args.length) return args;
     const preload = Object(args[1]) === args[1] && ownValue(args[1], "preload");
     if (preload) args[1] = { ...args[1], preload: [preload].flat().map(fileOfWorker) };

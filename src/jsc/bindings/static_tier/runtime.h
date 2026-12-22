@@ -397,6 +397,8 @@ static f64 sys_zone_offset(f64 time) {
       if (!probe) return false;
       free(probe);
     }
+    // Its tables may have been replaced.
+    if (strcmp(tzname[0], "UTC") && (getenv("ICU_DATA") || getenv("ICU_TIMEZONE_FILES_DIR"))) return false;
     // The engine goes by the link's name, and a container may have another zone mounted over its UTC file.
     if (!zone) return readlink("/etc/localtime", path, sizeof path - 1) > 0 ? !strstr(path, "UTC") || !strcmp(tzname[0], "UTC") : errno == ENOENT;
     snprintf(path, sizeof path, "/usr/share/zoneinfo/%s", zone);

@@ -54,7 +54,14 @@ class Watcher {
   #lastTime;
   constructor(listener, encoding, signal) {
     [this.listener, this.encoding, this.signal] = [listener, encoding, signal];
-    this.abort = () => (this.listener?.("error", signal.reason, true), this.close());
+    this.abort = () => {
+      try {
+        this.listener?.("error", signal.reason, true);
+      } catch (error) {
+        $prelude.report(error);
+      }
+      this.close();
+    };
   }
   /** Returns an errno. */
   start(path, isRecursive) {
@@ -73,17 +80,17 @@ class Watcher {
     return (this.#ids.add(id), 0);
   }
   #addTree(top, isNew) {
-    const places = [top];
     let failure;
-    for (const place of places) {
+    const add = place => {
       const [path, errno] = [bytesOf(below(this.root, place)), place && this.#add(place)];
       if (errno && errno !== ENOENT && errno !== ENOTDIR) failure ??= watchError(errno, `${path}`);
       const entries = $sys.fileCall("readdir", path, "latin1", false, true);
       for (let n = entries.pop() ? Infinity : 0; n < entries.length; n += 3) {
         if (isNew) this.#emit("rename", below(place, entries[n]));
-        if (entries[n + 1] === 2) places.push(below(place, entries[n]));
+        if (entries[n + 1] === 2) add(below(place, entries[n]));
       }
-    }
+    };
+    add(top);
     if (failure) this.send("error", failure);
   }
   notice(id, mask, place, name) {

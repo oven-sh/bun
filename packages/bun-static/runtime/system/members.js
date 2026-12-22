@@ -10,6 +10,7 @@ $provide("Bun.main", import.meta.path);
 function collectBoth() {
   $prelude.collect();
   if ($prelude.engineLeads()) $prelude.engine("collect");
+  $prelude.hooks.afterDemandedCollection?.();
 }
 /** For a function of the engine that returns the size of its own heap. */
 const sizeOfBoth = (key, ...args) => (onceEngineLeads(key, ...args) ?? 0) + $prelude.heapSize();

@@ -1,11 +1,22 @@
 // Bun.file, and how a Blob of a file is measured and read, as src/runtime/webcore/Blob.rs and FileReader.rs.
 // Spelled: \bBun\b|["']bun["']|openAsBlob
 
-const { OPERATIONS, binding, start, parsed, fileOf } = require("./files");
+const { OPERATIONS, binding, contentsOf, start, parsed, fileOf } = require("./files");
 const { newType, typeOfScript, isString, Part } = require("./contents");
 const { UNKNOWN, blobOf, partOf, realBlobOf } = require("./blobs");
 const [CHUNK, WITHOUT_WAITING] = [2 ** 18, 0o4400];
 const [FIFO, DIRECTORY, REGULAR] = [1, 4, 8];
+
+/** Of a reply of node_fs_static_tier.rs. */
+function errorOfBlob([errno, fd, message, code, shown, syscall], path) {
+  const facts = [
+    code && { code },
+    (shown || path) && { path: shown || path },
+    fd >= 0 && { fd },
+    syscall && { syscall },
+  ];
+  return Object.assign(new Error(message), ...facts, { errno });
+}
 
 /** A file, and what has been seen of it. A Blob shares it with its slices and copies. */
 class Store {
@@ -140,12 +151,16 @@ class Range {
   }
   /** A promise of what the function makes of the bytes, which are its own. */
   read(convert) {
+    if ($isInModuleGraph()) return this.makeReal().bytes().then(convert);
     const { target, from, limit, isSlice } = this.describe();
-    const fd = typeof target === "number" && $sys.fileRefusesToWait(target) ? $sys.fileDuplicate(target) : -1;
-    if (fd >= 0) return allOf(piecesOfPipe(fd, from, limit)).then(convert);
     const call = { ...OPERATIONS.readFile(target), a: isSlice ? from : undefined, b: limit < Infinity ? limit : -1 };
-    // Only the engine has room for the largest.
-    call.convert = ([bytes]) => (bytes ? convert(bytes) : this.makeReal().bytes().then(convert));
+    // As part_of_pipe.
+    [call.c, call.d] = [this.store.kind === REGULAR || this.isOwnSlice ? this.size : call.b, this.store.mode];
+    call.convert = reply => {
+      if (typeof reply[0] === "number") throw errorOfBlob(reply);
+      const bytes = contentsOf(reply);
+      return bytes ? convert(bytes) : this.makeReal().bytes().then(convert);
+    };
     const { promise, resolve, reject } = Promise.withResolvers();
     this.store.forgetTime();
     start("readPart", call, resolve, error => {
@@ -160,7 +175,7 @@ class Range {
     if (!this.isSlice || this.store.isEmbedded) return binding.readFileSync(target).subarray(from, from + limit);
     const call = OPERATIONS.readFile(target);
     const reply = $sys.fileCall("readPart", target, call.other, from, limit < Infinity ? limit : -1);
-    return reply.pop() || !reply[0] ? binding.readFileSync(target).subarray(from, from + limit) : reply[0];
+    return (!reply.pop() && contentsOf(reply)) || binding.readFileSync(target).subarray(from, from + limit);
   }
   /** A file of the executable is in memory. */
   load(part) {
@@ -211,6 +226,7 @@ function piecesOfPipe(fd, skipped, limit) {
   function pull(callback) {
     if (!limit) pipe.close();
     if (!callback) return pipe.pull();
+    pipe.limit = skipped + limit;
     pipe.pull((bytes, error) => {
       if (!bytes) return callback(bytes, error);
       const kept = bytes.subarray(skipped, skipped + limit);
@@ -219,14 +235,6 @@ function piecesOfPipe(fd, skipped, limit) {
     });
   }
   return { pull, close: () => pipe.close(), waits: true };
-}
-function allOf({ pull, close }) {
-  const [chunks, { promise, resolve, reject }] = [[], Promise.withResolvers()];
-  pull(function take(bytes, error) {
-    if (bytes) return (chunks.push(bytes), $prelude.soon(pull, take));
-    (close(), error ? reject(error) : resolve(chunks));
-  });
-  return promise.then(require("./interfaces").joinBytes);
 }
 /** The feed of a stream. */
 class FileFeed {
@@ -335,4 +343,4 @@ $provide("Bun.file", function file(path, options) {
   return blobOf(part);
 });
 
-module.exports = { Store, localFile, partOfFile, pathOfWhole };
+module.exports = { Store, errorOfBlob, localFile, partOfFile, pathOfWhole };

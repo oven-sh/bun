@@ -251,13 +251,6 @@ static Value fileTry(Arguments given)
     return reply;
 }
 
-// Whether a read fails instead of waiting for more.
-static bool fileRefusesToWait(int fd)
-{
-    struct statx s;
-    int flags = fcntl(fd, F_GETFL);
-    return flags > 0 && flags & O_NONBLOCK && !syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_TYPE, &s) && (S_ISFIFO(s.stx_mode) || S_ISSOCK(s.stx_mode) || isatty(fd));
-}
 static int fileDuplicate(int fd)
 {
     return checked([&] { return fcntl(fd, F_DUPFD_CLOEXEC, 3); });
@@ -280,7 +273,7 @@ static void notifierRemove(int fd, int watch) { inotify_rm_watch(fd, watch); }
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileRefusesToWait), STATIC_NATIVE(fileDuplicate), STATIC_NATIVE(fileSkip),
+    static constexpr Native natives[] = { STATIC_NATIVE(fileJob), STATIC_NATIVE(fileCall), STATIC_NATIVE(fileTry), STATIC_NATIVE(fileIsAtHand), STATIC_NATIVE(fileIsDone), STATIC_NATIVE(fileDuplicate), STATIC_NATIVE(fileSkip),
         STATIC_NATIVE(notifierOpen), STATIC_NATIVE(notifierAdd), STATIC_NATIVE(notifierRemove) };
     return natives;
 }

@@ -12,10 +12,10 @@ function parseLines(input, start, end) {
   const isText = typeof input === "string";
   const view = isText || input instanceof DataView || !ArrayBuffer.isView(input) ? undefined : $typedArrayOf(input);
   if (!isText && (!view || view.buffer.detached)) return;
-  const size = isText ? input.length : view.byteLength;
+  const size = isText ? input.length : $prelude.sizeOfView(view);
   const to = typeof end === "number" && end >= 0 ? Math.floor(Math.min(end, size)) || 0 : size;
   // No search goes past the end.
-  const source = !isText ? Buffer.from(view.buffer, view.byteOffset, to) : to < size ? input.slice(0, to) : input;
+  const source = !isText ? Buffer.from(...$prelude.placeOfBytes(view), to) : to < size ? input.slice(0, to) : input;
   let at = typeof start === "number" && start > 0 ? Math.floor(Math.min(start, to)) : 0;
   if (!isText && !at && source[0] === 0xef) return;
   const result = { values: [], read: at, done: true, error: null };

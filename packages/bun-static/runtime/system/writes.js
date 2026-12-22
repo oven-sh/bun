@@ -2,7 +2,7 @@
 
 const { WAITING, binding, moving, newCall, start } = require("./files");
 const { IN_ENGINE, bytesIn, callInEngine } = require("./interfaces");
-const { Store, localFile } = require("./bunfile");
+const { Store, errorOfBlob, localFile } = require("./bunfile");
 const { Blob, partOf, forgetSize } = require("./blobs");
 
 const [EPERM, ENOENT, O_WRONLY, O_TRUNC, O_NONBLOCK] = [-1, -2, 1, 0o1000, 0o4000];
@@ -74,17 +74,12 @@ function copyFile(to, range) {
   const count = Math.min(limit, to.range?.describe().limit ?? Infinity);
   function convert(reply) {
     if (reply.length === 1) return reply[0];
-    const [errno, fd, message, code, shown, syscall] = reply;
+    const [errno, , , , shown] = reply;
     // The executable has a file in its place.
     if (errno === ENOENT && shown === path && range.store.status())
       return range.read(bytes => writeLater(to, bytes.subarray(0, count)));
-    const facts = [
-      code && { code },
-      (shown || path) && { path: shown || path },
-      fd >= 0 && { fd },
-      syscall && { syscall },
-    ];
-    throw Object.assign(new Error(message || "Failed to copy file"), ...facts, { errno });
+    reply[2] ||= "Failed to copy file";
+    throw errorOfBlob(reply, path);
   }
   return promised("copyBlob", newCall(WAITING, convert, to.file, path, descriptor, from, count, flags));
 }

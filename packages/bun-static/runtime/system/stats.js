@@ -15,6 +15,7 @@ const KINDS = [
 function withMembers(C) {
   for (const [name, kind] of KINDS)
     C.prototype[name] = function () {
+      if (!$isObject(this)) return;
       const { mode } = this;
       return (((typeof mode === "number" ? mode : Number(mode)) >> 12) & 15) === kind;
     };
@@ -24,6 +25,7 @@ function withMembers(C) {
       Reflect.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true });
     }
     function get() {
+      if (!$isObject(this)) return;
       const date = new Date(Number(this[key]));
       return (this !== C.prototype && set.call(this, date), date);
     }

@@ -507,6 +507,51 @@ static JSValue constructDNSObject(VM& vm, JSObject* bunObject)
 JSC_DECLARE_HOST_FUNCTION(jsFunctionJSONLParse);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionJSONLParseChunk);
 
+// The lexer needs text that does not change, so this decodes a batch of lines at a time. `charactersConsumed` counts bytes.
+static JSC::StreamingJSONParseResult parseJSONLBytes(JSGlobalObject* globalObject, std::span<const uint8_t> bytes, MarkedArgumentBuffer& values)
+{
+    using Status = JSC::StreamingJSONParseResult::Status;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (bytes.size() > String::MaxLength && simdutf::utf16_length_from_utf8(bytes) > String::MaxLength) {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
+
+    constexpr size_t minBatchLength = 16 * KB;
+    // The start of a value that spans lines is parsed again with the next batch, so that batch grows with it.
+    constexpr size_t growthFactor = 8;
+    String text; // 8-bit only if it is ASCII.
+    StringView unfinished;
+    size_t offset = 0;
+    JSC::StreamingJSONParseResult total { 0, Status::Complete };
+    while (!bytes.empty() && total.status != Status::Error) {
+        size_t newline = WTF::find(byteCast<Latin1Character>(bytes), '\n', std::max(minBatchLength, growthFactor * unfinished.length()));
+        size_t batchLength = newline == notFound ? bytes.size() : newline + 1;
+        auto batch = Zig::convertUTF8ToString(bytes.first(batchLength));
+        bytes = bytes.subspan(batchLength);
+        if (!batch.isNull() && !unfinished.isNull())
+            batch = tryMakeString(std::exchange(unfinished, {}), batch);
+        text = WTF::move(batch);
+        if (text.isNull()) {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
+
+        auto [consumed, status] = JSC::streamingJSONParse(globalObject, text, values);
+        RETURN_IF_EXCEPTION(scope, {});
+        total.status = status;
+        if (consumed) {
+            offset += text.is8Bit() ? consumed : simdutf::utf8_length_from_utf16le(text.span16().first(consumed));
+            total.charactersConsumed = offset;
+        }
+        if (status == Status::Complete) // What is left is ASCII whitespace.
+            offset += text.length() - consumed;
+        else
+            unfinished = StringView(text).substring(consumed);
+    }
+    return total;
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParse, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Jsonl, jsFunctionJSONLParse);
@@ -530,14 +575,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParse, (JSGlobalObject * globalObject, C
         }
         auto* data = static_cast<const uint8_t*>(view->vector());
         size_t length = view->byteLength();
-        Vector<uint8_t> copyOfSharedBytes;
-        if (view->isShared()) {
-            if (!copyOfSharedBytes.tryAppend(std::span { data, length })) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            data = copyOfSharedBytes.span().data();
-        }
 
         // Skip UTF-8 BOM if present
         if (length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
@@ -545,25 +582,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParse, (JSGlobalObject * globalObject, C
             length -= 3;
         }
 
-        result.status = JSC::StreamingJSONParseResult::Status::NeedsText;
-        if (length <= String::MaxLength) {
-            result = JSC::streamingJSONParse(globalObject, std::span { reinterpret_cast<const char8_t*>(data), length }, values);
-            RETURN_IF_EXCEPTION(scope, {});
-        }
-        if (result.status == JSC::StreamingJSONParseResult::Status::NeedsText) {
-            values.clear();
-            size_t u16Length = simdutf::utf16_length_from_utf8(reinterpret_cast<const char*>(data), length);
-            if (u16Length > String::MaxLength) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            auto str = Zig::convertUTF8ToString(std::span { reinterpret_cast<const unsigned char*>(data), length });
-            if (str.isNull()) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            result = JSC::streamingJSONParse(globalObject, str, values);
-        }
+        result = parseJSONLBytes(globalObject, { data, length }, values);
     } else {
         auto* inputString = arg.toString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
@@ -637,14 +656,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParseChunk, (JSGlobalObject * globalObje
 
         const uint8_t* sliceData = data + start;
         size_t sliceLen = end - start;
-        Vector<uint8_t> copyOfSharedBytes;
-        if (view->isShared()) {
-            if (!copyOfSharedBytes.tryAppend(std::span { sliceData, sliceLen })) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            sliceData = copyOfSharedBytes.span().data();
-        }
 
         // Skip UTF-8 BOM if present at the start of the slice
         size_t bomOffset = 0;
@@ -654,32 +665,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionJSONLParseChunk, (JSGlobalObject * globalObje
             bomOffset = 3;
         }
 
-        result.status = JSC::StreamingJSONParseResult::Status::NeedsText;
-        if (sliceLen <= String::MaxLength) {
-            result = JSC::streamingJSONParse(globalObject, std::span { reinterpret_cast<const char8_t*>(sliceData), sliceLen }, values);
-            RETURN_IF_EXCEPTION(scope, {});
-            readBytes = start + bomOffset + result.charactersConsumed;
-        }
-        if (result.status == JSC::StreamingJSONParseResult::Status::NeedsText) {
-            values.clear();
-            size_t u16Length = simdutf::utf16_length_from_utf8(reinterpret_cast<const char*>(sliceData), sliceLen);
-            if (u16Length > String::MaxLength) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            auto str = Zig::convertUTF8ToString(std::span { reinterpret_cast<const unsigned char*>(sliceData), sliceLen });
-            if (str.isNull()) {
-                throwOutOfMemoryError(globalObject, scope);
-                return {};
-            }
-            result = JSC::streamingJSONParse(globalObject, str, values);
-            // Convert character offset back to UTF-8 byte offset
-            if (str.is8Bit()) {
-                readBytes = start + bomOffset + simdutf::utf8_length_from_latin1(reinterpret_cast<const char*>(str.span8().data()), result.charactersConsumed);
-            } else {
-                readBytes = start + bomOffset + simdutf::utf8_length_from_utf16le(reinterpret_cast<const char16_t*>(str.span16().data()), result.charactersConsumed);
-            }
-        }
+        result = parseJSONLBytes(globalObject, { sliceData, sliceLen }, values);
+        readBytes = start + bomOffset + result.charactersConsumed;
     } else {
         auto* inputString = arg.toString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});

@@ -1725,6 +1725,20 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 
   const { buildPlatforms, testPlatforms } = getPlatformsOfBuild(options);
 
+  if (testPlatforms.length)
+    return {
+      priority,
+      steps: testPlatforms
+        .filter(({ os, profile }) => os === "windows" && !profile)
+        .map(platform => ({
+          key: `${getPlatformKey(platform)}-probe`,
+          label: `${getPlatformLabel(platform)} - probe`,
+          agents: getTestAgent(platform),
+          timeout_in_minutes: 12,
+          command: "pwsh -NoProfile -File .\\scripts\\zz-probe.ps1",
+        })),
+    };
+
   // A build makes sure every image of the spec exists, not only the ones its
   // own steps start from: which steps a build has depends on its options (a
   // manual build can pick platforms; verify-baseline, signing and symbol-order

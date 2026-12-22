@@ -356,7 +356,7 @@ static JSValue real_wasm_memory(JSC::JSGlobalObject*, u64 address);
 }
 using namespace WebAssembly::Exported;
 #define HAS_WASM UNLIKELY(WebAssembly::world)
-extern "C" size_t Bun__StaticWeb__contentSize(JSC::EncodedJSValue);
+extern "C" size_t Bun__StaticWeb__contentSize(JSC::EncodedJSValue, size_t last = SIZE_MAX);
 static u64 bytes_behind(JSObject* o) {
   // A memory of WebAssembly has a new buffer each time that it grows, and a collection would free none of it.
   auto is_large_memory = [](JSC::ArrayBuffer* buffer) { return buffer->isWasmMemory() && buffer->byteLength() > MAX_BYTES; };
@@ -1308,10 +1308,10 @@ static i64 host_collected(void) {
   }
   return 0;
 }
-// A form may have got files since it arrived.
+// A form may have got files since it arrived. A loop over a long one causes many sweeps, so only its end counts.
 static void measure_again(JSObject* o, u64 id) {
   if (o->type() <= JSC::LastJSCObjectType) return;
-  u32 size = std::clamp<u64>(Bun__StaticWeb__contentSize(JSValue::encode(o)), BRIDGE.sizes[id], UINT32_MAX);
+  u32 size = std::clamp<u64>(Bun__StaticWeb__contentSize(JSValue::encode(o), 4096), BRIDGE.sizes[id], UINT32_MAX);
   BRIDGE.weight -= host_weight(id);
   BRIDGE.held_bytes += size - std::exchange(BRIDGE.sizes[id], size);
   BRIDGE.weight += host_weight(id);

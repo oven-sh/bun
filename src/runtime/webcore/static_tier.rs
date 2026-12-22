@@ -404,9 +404,9 @@ impl Amendments<'_> {
     }
 }
 
-/// How many bytes in memory a Blob has, or the files of a form. Zero for anything else.
+/// How many bytes in memory a Blob has, or the files among the `last` entries of a form. Zero for anything else.
 #[unsafe(no_mangle)]
-extern "C" fn Bun__StaticWeb__contentSize(value: JSValue) -> usize {
+extern "C" fn Bun__StaticWeb__contentSize(value: JSValue, last: usize) -> usize {
     use super::dom_form_data::Value;
     use crate::generated_bindgen::{blob::js_Blob, form_data::js_FormData};
     if let Some(blob) = js_Blob::from_js(&value) {
@@ -414,7 +414,8 @@ extern "C" fn Bun__StaticWeb__contentSize(value: JSValue) -> usize {
     }
     js_FormData::from_js(&value).map_or(0, |form| {
         let entries = form.entry_list();
-        let sizes = entries.iter().map(|(_, value)| match value {
+        let latest = entries.iter().rev().take(last);
+        let sizes = latest.map(|(_, value)| match value {
             Value::File(file) => file.blob.shared_view().len(),
             Value::String(_) => 0,
         });

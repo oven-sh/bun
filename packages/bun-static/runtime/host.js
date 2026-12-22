@@ -361,7 +361,7 @@ function sweepTables() {
   for (let id; (id = $c_host_collected());) (exposedIds.delete(exposed.get(id)), exposed.delete(id));
   if (handleCount < sweepAt) return;
   $c_host_tidy();
-  $c_settle();
+  const delay = __inParts || $c_dyn_used_pages() < 128 ? ($c_settle(), 0) : settleLargeHeap();
   forgetContexts();
   for (let id = 0; id < handles.length; id++) {
     const handle = $at(handles, id);
@@ -370,7 +370,17 @@ function sweepTables() {
     if ($c_host_release(id, +(!isKept && $c_has_one_owner($at(handles, id)))))
       ($put(handles, id, undefined), handleCount--);
   }
-  sweepAt = 2 * handleCount + leastSweep() + (handles.length >> 3);
+  sweepAt = 2 * handleCount + leastSweep() + delay + (handles.length >> 3);
+}
+let lastSettling = 0;
+/** Even a young collection reads all of a dictionary that has changed. Returns how many handles pay for the time, unless that was an exception. */
+function settleLargeHeap() {
+  "use reserve";
+  "use shared";
+  const [before, start] = [lastSettling, $c_sys_clock(1)];
+  $c_settle();
+  lastSettling = $min(500 * ($c_sys_clock(1) - start), $c_dyn_used_pages()) | 0;
+  return $min(before, lastSettling);
 }
 
 // Requests to the engine

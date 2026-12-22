@@ -85,6 +85,12 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
         expect(await run(cwd, ["./main", name]), name).toEndWith("done\n");
     });
 
+  test.skipIf(isASAN)("looks for dead handles less often if that takes long", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "handles.mjs", "--without", "parts");
+    expect(await run(cwd, ["./main"])).toBe("done\n");
+  });
+
   test.skipIf(isASAN)("keeps little more than what is alive", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "sizes.mjs", "--sealed");

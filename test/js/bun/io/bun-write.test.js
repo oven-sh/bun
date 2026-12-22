@@ -1540,6 +1540,23 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       creates({ createPath: true });
     });
 
+    it.skipIf(isWindows).each([
+      ["a string", file => Bun.write(file, "contents")],
+      ["a Blob", file => Bun.write(file, new Blob(["contents"]))],
+      ["a large buffer", file => Bun.write(file, Buffer.alloc(512 * 1024))],
+      ["a file", file => Bun.write(file, Bun.file(import.meta.path))],
+      ["an archive", file => Bun.write(file, new Bun.Archive({ entry: "contents" }))],
+      ["an archive of a file", file => Bun.write(file, new Bun.Archive({ entry: Bun.file(import.meta.path) }))],
+    ])("%s: rejects with the error of mkdir if the directory cannot be created", async (_, write) => {
+      using dir = tempDir("write-mkdir-fails", {});
+      const parent = join(String(dir), "missing", Buffer.alloc(300, "a").toString());
+      expect(await write(join(parent, "file")).catch(error => error)).toMatchObject({
+        code: "ENAMETOOLONG",
+        syscall: "mkdir",
+        path: parent,
+      });
+    });
+
     describe("with { createPath: false }", () => {
       it("does not create the directory", async () => {
         using tmpbase = tempDir("enoent-no-create-dir", {});

@@ -97,6 +97,7 @@ int main(int argc, char **argv) {
 const TRAP = 0;
 // Linux errno values (identical on x86_64 and aarch64).
 const EPERM = 1;
+const EIO = 5;
 const EACCES = 13;
 const EINVAL = 22;
 const ENOSYS = 38;
@@ -161,6 +162,51 @@ async function runBunUnderSeccomp(
 function runUnderSeccomp(bin: string, errno: number, snippet: string, args: string[] = []) {
   return runBunUnderSeccomp(bin, errno, ["-e", snippet, ...args]);
 }
+
+describe.skipIf(!isLinux)("{ flush: true } when fsync fails", () => {
+  const helperBin = tryBuildHelper("__NR_fsync");
+  const snippet = `
+    const fs = require("node:fs");
+    const { promisify } = require("node:util");
+    const handle = await fs.promises.open("file.txt", "a");
+    const writers = { "handle.appendFile": (data, options) => handle.appendFile(data, options) };
+    for (const [kind, file] of [["path", "file.txt"], ["fd", handle.fd]]) {
+      for (const name of ["writeFile", "appendFile"]) {
+        writers[name + "Sync " + kind] = (data, options) => fs[name + "Sync"](file, data, options);
+        writers[name + " " + kind] = (data, options) => promisify(fs[name])(file, data, options);
+        writers["promises." + name + " " + kind] = (data, options) => fs.promises[name](file, data, options);
+      }
+      writers["iterable " + kind] = (data, options) => fs.promises.writeFile(file, [data], options);
+    }
+    const results = {};
+    for (const [name, write] of Object.entries(writers)) {
+      await write("data", { flush: false });
+      try {
+        await write("data", { flush: true });
+        (results.ok ??= []).push(name);
+      } catch (error) {
+        (results[error.code + " " + error.syscall] ??= []).push(name);
+      }
+    }
+    await handle.close();
+    console.log(JSON.stringify(results));
+  `;
+
+  test.concurrent.skipIf(!helperBin).each([
+    ["is reported", EIO, "EIO fsync"],
+    ["is passed over for a file that cannot be synced", EINVAL, "ok"],
+  ])("%s", async (_, errno, result) => {
+    using dir = tempDir("flush-fsync-fails", {});
+    const out = await runBunUnderSeccomp(helperBin!, errno, ["-e", snippet], { cwd: String(dir) });
+    if (out == null) {
+      console.warn("SKIP fsync seccomp: seccomp not permitted in this environment");
+      return;
+    }
+    expect(out.stderr).toBe("");
+    expect(JSON.parse(out.stdout)).toEqual({ [result]: expect.objectContaining({ length: 15 }) });
+    expect(out.exitCode).toBe(0);
+  });
+});
 
 // Reproduces the seccomp class of failures documented in libuv's
 // deps/uv/src/unix/fs.c: statx under a seccomp filter that does not

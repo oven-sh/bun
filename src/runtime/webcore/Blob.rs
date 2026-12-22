@@ -2935,13 +2935,17 @@ pub(crate) fn creating_parents<T>(
     path: &[u8],
     create: impl Fn() -> bun_sys::Result<T>,
 ) -> bun_sys::Result<T> {
+    use bun_sys::E;
     match create() {
-        Err(err)
-            if *mkdirp && err.get_errno() == bun_sys::E::ENOENT && mkdirp_parent(path).is_ok() =>
-        {
-            *mkdirp = false;
-            create()
-        }
+        Err(err) if *mkdirp && err.get_errno() == E::ENOENT => match mkdirp_parent(path) {
+            Ok(()) => {
+                *mkdirp = false;
+                create()
+            }
+            // EEXIST: a parent is a symlink that leads nowhere.
+            Err(cause) if matches!(cause.get_errno(), E::ENOENT | E::EEXIST) => Err(err),
+            Err(cause) => Err(cause),
+        },
         result => result,
     }
 }

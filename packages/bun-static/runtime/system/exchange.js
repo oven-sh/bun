@@ -286,6 +286,11 @@ class Download {
   cancel(reason) {
     this.#exchange.fail(reason, true);
   }
+  /** A reader would first get what has arrived. */
+  showFailure() {
+    const { failure, plan } = this.#exchange;
+    if (failure || plan.signal?.aborted) this.cancel(failure ? failure.error : plan.signal.reason);
+  }
   get sizeHint() {
     const { received, left, isChunked } = this.#exchange;
     return received + (isChunked || left === Infinity ? 0 : left);

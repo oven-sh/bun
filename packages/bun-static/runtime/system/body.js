@@ -261,6 +261,7 @@ class Body {
   }
 
   clone() {
+    this.#source?.feed?.showFailure?.();
     if (this.kind === STREAM && !this.#source?.feed?.readsOnce?.()) this.lift();
     const kind = this.#kind;
     if (kind === NULL) return this;

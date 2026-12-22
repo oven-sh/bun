@@ -795,6 +795,13 @@ const mayUseOperators = (program: ProgramText) =>
   program.has(/[."](toArray|drop|take)\b/) ||
   (program.has(/\.(map|filter|flatMap|forEach|reduce|every|some|find)\b/) &&
     (program.has(LOADS_OPERATORS) || program.has(IMPORTS_OPERATORS)));
+/** Those of a child. One with a pipe for its stdin, which is the default, brings the operators itself. */
+const mayOperateOnPipes = (program: ProgramText) =>
+  program.has(/\b(spawn|fork)\b/) &&
+  program.has(/\bstdio\b/) &&
+  program.has(
+    /\.stdio\b|[."](toArray|drop|take)\b|\bstd(out|err)\d*\??\.(map|filter|flatMap|forEach|reduce|every|some|find)\b/,
+  );
 /** "names" are the globals and modules that the paths of built-ins start from. */
 export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: Builtins) {
   const units = [...snapshot.units.values()].map(unit => unit.text);
@@ -815,7 +822,7 @@ export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: 
   // The system library has streams of its own, but for those of a worker.
   const getsStreams =
     !snapshot.parts?.hasSystem || (program.has("worker_threads") && program.has(/\bstd(out|err): ?(true|!0)/));
-  const usesOperators = getsStreams && mayUseOperators(program);
+  const usesOperators = !getsStreams || !mayUseOperators(program) ? 0 : mayOperateOnPipes(program) ? 2 : 1;
   const roots = [...names];
   return JSON.stringify({ roots, required, hasPlugins, usesOperators, units, givers, open } satisfies Bridge);
 }

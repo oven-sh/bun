@@ -414,6 +414,13 @@ for (const without of ["parts", "closed,parts"])
     "secure socket": `import { TLSSocket } from "tls";
       import "stream";
       console.log(typeof new TLSSocket().filter, "reduce" in new TLSSocket());`,
+    "child's further pipe": `import { spawn } from "node:child_process";
+      import "node:stream";
+      const child = spawn("sh", ["-c", "echo a >&3"], { stdio: ["ignore", "ignore", "ignore", "pipe"] });
+      console.log(String(await child.stdio[3].toArray()));`,
+    "child's only pipe": `import { spawn } from "child_process";
+      import "stream";
+      console.log(String(await spawn("echo", ["a"], { stdio: ["ignore", "pipe", "ignore"] }).stdout.toArray()));`,
     cipher: `import { createCipheriv } from "node:crypto";
       process.stdout.write("This loads them too.");
       console.log(await createCipheriv("aes-128-ctr", Buffer.alloc(16), Buffer.alloc(16)).end("a").toArray());`,

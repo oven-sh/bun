@@ -17,8 +17,8 @@ export interface Bridge {
   /** AOT only keeps the modules that it sees by name. */
   required: string[];
   hasPlugins: boolean;
-  /** Those of streams, such as `toArray`. */
-  usesOperators: boolean;
+  /** Those of streams, such as `toArray`. It is 2 if the pipes of a child may need them too. */
+  usesOperators: 0 | 1 | 2;
   /** The text of the functions that could not be static. */
   units: string[];
   /** The members of Bun that do, if the program takes gifts at all. */
@@ -118,7 +118,9 @@ const PAGES = Array.from(
  */
 function settingsOf({ roots, givers, usesOperators, open }: Bridge) {
   const { named = [], keys = [], movers = [], operations = [] } = open ?? {};
-  const flags = [givers, usesOperators, open, open?.loadsCode, open?.postsMessages].map(flag => (flag ? "1" : "0"));
+  const flags = [givers, usesOperators, open, open?.loadsCode, open?.postsMessages].map(flag =>
+    flag === 2 ? "2" : flag ? "1" : "0",
+  );
   const marks = named.map(([mark]) => mark);
   const lists = [flags, roots, givers ?? [], marks, keys, movers, operations];
   if (!lists.flat().every(word => /^[ -~]{1,126}$/.test(`${word}`))) return;
@@ -141,7 +143,7 @@ function generalSource(roots: string[], modules: string[], operations: object) {
   );
   const bridge = callOfBridge(
     '__hasGivers === "1" && __giverPaths.map(path => path.split(".").reduce((o, key) => o[key], { Bun }))',
-    '__hasOperators === "1"',
+    '__hasOperators === "2" ? 2 : __hasOperators === "1"',
     "{ has: name => __roots.includes(name), get: name => (__rootName = name, __root) }",
     [],
     '__isOpen === "1" ? __open() : undefined',

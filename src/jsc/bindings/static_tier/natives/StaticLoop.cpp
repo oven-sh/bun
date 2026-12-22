@@ -242,6 +242,11 @@ static bool startThread(void* (*run)(void*))
     return hasStarted;
 }
 
+struct Finished {
+    List result;
+    // If a server has read one that is not small.
+    size_t sizeOfFile = 0;
+};
 // Its id, the number of a function, and the arguments.
 struct Job : std::vector<Argument> {
     using vector::vector;
@@ -250,19 +255,16 @@ struct Job : std::vector<Argument> {
     int watched = -1;
     std::list<Job>::iterator place;
     bool isOfServer = false;
+    Finished finished;
 };
 static thread_local Job* jobOfThread;
 extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThread->suspended : nullptr; }
 // Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
 extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
 
-struct Finished {
-    List result;
-    // If a server has read one that is not small.
-    size_t sizeOfFile;
-};
-
 struct Pool {
+    // It spins briefly. A loop that sleeps for the lock loses the time of many small jobs.
+    Pool() { *lock.native_handle() = PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP; }
     static constexpr unsigned maxThreads = 16;
     bool isWaking = false;
     std::mutex lock;
@@ -273,7 +275,7 @@ struct Pool {
     // Those that wait for their turn to compute, and how many have it.
     std::list<Job> deferred;
     unsigned computations = 0;
-    std::deque<Finished> finished;
+    std::list<Job> finished;
     // Of the files that the loop has yet to copy. And when it has last copied one, or had none.
     size_t bytesAhead = 0;
     MonotonicTime copiedAt;
@@ -363,6 +365,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
             return locker.lock();
     } while (job.suspended);
     size_t size = sizeOfFile(job, result[1]);
+    job.finished = { std::move(result), size };
     locker.lock();
     if (isComputation(job)) {
         // This thread goes on with the next.
@@ -371,8 +374,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         else
             pool().computations--;
     }
-    pool().running.erase(place);
-    pool().finished.push_back({ std::move(result), size });
+    pool().finished.splice(pool().finished.end(), pool().running, place);
     if (size && !pool().bytesAhead)
         pool().copiedAt = MonotonicTime::now();
     pool().bytesAhead += size;
@@ -446,17 +448,19 @@ static void findThread(std::unique_lock<std::mutex>& locker)
 static Value startJob(Arguments job)
 {
     RELEASE_ASSERT(job.size() >= 2);
+    std::list<Job> added;
+    added.emplace_back(job.begin(), job.end()).isOfServer = isServing();
     std::unique_lock locker(pool().lock);
     if (isComputation(job)) {
         if (pool().computations >= Bun__StaticTier__threadCount()) {
-            pool().deferred.emplace_back(job.begin(), job.end());
+            pool().deferred.splice(pool().deferred.end(), added);
             return {};
         }
         pool().computations++;
     }
     // Or a lookup or a hash would wait for the pause of each file ahead of it.
     auto place = pool().paused && !isFileJob(job) ? std::ranges::find_if(pool().waiting, [](auto& other) { return isFileJob(other); }) : pool().waiting.end();
-    pool().waiting.emplace(place, job.begin(), job.end())->isOfServer = isServing();
+    pool().waiting.splice(place, added);
     findThread(locker);
     return {};
 }
@@ -521,11 +525,15 @@ static Value takeJob(bool clearsSignal)
         resumeWatched();
     if (eventfd_t count; clearsSignal)
         eventfd_read(pool().signal, &count);
-    std::unique_lock locker(pool().lock);
-    if (pool().finished.empty())
-        return unlockAndWake(locker), Value();
-    Finished job = std::move(pool().finished.front());
-    pool().finished.pop_front(), locker.unlock();
+    static NeverDestroyed<std::list<Job>> taken;
+    if (taken->empty()) {
+        std::unique_lock locker(pool().lock);
+        if (pool().finished.empty())
+            return unlockAndWake(locker), Value();
+        taken->swap(pool().finished);
+    }
+    Finished job = std::move(taken->front().finished);
+    taken->pop_front();
     if (!job.sizeOfFile)
         return std::move(job.result);
     if (keptBytes + job.sizeOfFile > maxKeptBytes)

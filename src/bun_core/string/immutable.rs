@@ -10,7 +10,7 @@ use crate::BoundedArray;
 use crate::vec::{BorrowedBuf, BorrowedCursor};
 use bun_alloc::AllocError;
 use bun_highway as highway;
-use bun_simdutf_sys::simdutf::{self, WithUtf8Len, WithUtf16Len};
+use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
 pub use self::unicode::{
     CodepointIterator, Cursor, NewCodePointIterator, UnsignedCodepointIterator,
@@ -2216,16 +2216,7 @@ pub fn try_write_wtf8_as_utf16(input: &[u8], mut out: BorrowedCursor<'_, u16>) -
     if input.is_empty() {
         return true;
     }
-    let bounded = WithUtf16Len::utf8_worst_case(input, out.capacity())
-        .unwrap_or_else(|| WithUtf16Len::utf8(input));
-    if bounded.utf16_len() > out.capacity() {
-        return false;
-    }
-    if simdutf::convert::utf8::to::utf16::with_errors::le(bounded, out.reborrow()).is_successful() {
-        return true;
-    }
-    // A stray continuation byte adds nothing to `utf16_len` but becomes one U+FFFD.
-    let mut rest = input;
+    let mut rest = simdutf::convert::utf8::to::utf16le(input, out.reborrow());
     while let [byte, after @ ..] = rest {
         if byte.is_ascii() && out.capacity() >= 1 {
             out.append(&[u16::from(*byte)]);
@@ -2346,8 +2337,7 @@ fn non_ascii_to_utf16_alloc(
     fail_if_invalid: bool,
     sentinel: bool,
 ) -> Result<Vec<u16>, ToUTF16Error> {
-    let input = WithUtf16Len::utf8(bytes);
-    let out_length = input.utf16_len();
+    let out_length = simdutf::length::utf16::from::utf8(bytes);
     let cap = out_length + if sentinel { 1 } else { 0 };
     // Hot path: allocate uninitialised and let simdutf write directly into the
     // spare capacity — avoids the redundant zero-fill of `vec![0u16; cap]`,
@@ -2357,10 +2347,10 @@ fn non_ascii_to_utf16_alloc(
     let mut out: Vec<u16> = Vec::new();
     out.try_reserve_exact(cap.max(1))
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
-    let res = crate::vec::append_with(&mut out, usize::MAX, |out| {
-        simdutf::convert::utf8::to::utf16::with_errors::le(input, out)
+    let mut remaining = crate::vec::append_with(&mut out, usize::MAX, |out| {
+        simdutf::convert::utf8::to::utf16le(bytes, out)
     });
-    if res.is_successful() {
+    if remaining.is_empty() {
         if sentinel {
             out.push(0);
         }
@@ -2369,11 +2359,9 @@ fn non_ascii_to_utf16_alloc(
     if fail_if_invalid {
         return Err(ToUTF16Error::InvalidByteSequence);
     }
-    // Slow path: WTF-8 decode with replacement. `out` is still len 0 (we never
-    // committed the failed fast-path write); reuse its capacity.
-    out.try_reserve(bytes.len() + if sentinel { 1 } else { 0 })
+    // Slow path: WTF-8 decode with replacement, which emits at most one unit per byte.
+    out.try_reserve(remaining.len() + if sentinel { 1 } else { 0 })
         .map_err(|_| ToUTF16Error::OutOfMemory)?;
-    let mut remaining = bytes;
     while let Some(i) = first_non_ascii(remaining) {
         let i = i as usize;
         // Copy ASCII prefix as-is (one u16 per byte).

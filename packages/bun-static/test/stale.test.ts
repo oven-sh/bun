@@ -223,6 +223,40 @@ test.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=closed,part
   600_000,
 );
 
+describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"])("ptr() without %s", without => {
+  async function outputOf(source: string) {
+    using cwd = tempDir("bun-static-stale", {
+      "main.mjs": `import { ptr, read } from "bun:ffi";
+        const make = (size, byte = 1) => new Uint8Array(size + process.argv.length).fill(byte);
+        ${source}`,
+    });
+    await runIn(`${cwd}`, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+    return (await runIn(`${cwd}`, "./main"))[0];
+  }
+
+  test("keeps the latest small buffers of a loop", async () => {
+    const source = `const same = [make(1000), make(4e6), make(4e6)];
+      function pack(makeOne, byte) {
+        const addresses = [];
+        for (let n = 0; n < 1000; n++) addresses.push(ptr(makeOne(100, byte)));
+        return addresses;
+      }
+      let lost = 0;
+      for (const makeOne of [make, (size, byte) => Bun.allocUnsafe(size).fill(byte)])
+        for (let round = 0; round < 20; round++) {
+          const addresses = pack(makeOne, 1);
+          for (let n = 0; n < 3000; n++) for (const bytes of same) ptr(bytes);
+          Bun.gc(true);
+          pack(makeOne, 2);
+          for (const address of addresses) lost += read.u8(address, 63) !== 1;
+        }
+      const before = process.memoryUsage.rss();
+      for (let n = 0; n < 1e4; n++) ptr(make(5e4));
+      console.log(lost, ${isASAN} || process.memoryUsage.rss() - before < 1e8);`;
+    expect(await outputOf(source)).toBe("0 true");
+  }, 600_000);
+});
+
 test.concurrent.skipIf(!hasTier)(
   "the name of bun:ffi alone keeps no object on the heap",
   async () => {

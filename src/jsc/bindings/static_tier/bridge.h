@@ -119,6 +119,10 @@ struct Bridge {
   // See keep_addressed. The innermost frame is last.
   struct Addressed { u64 frame, returns_to, site; JSC::Strong<JSObject> buffer; };
   WTF::Vector<Addressed> addressed, addressed_by_modules;
+  // See keep_recent_bytes. The keys are the addresses of the bytes.
+  struct Storage { RefPtr<JSC::ArrayBuffer> buffer; JSC::Strong<JSObject> view; };
+  HashMap<void*, Storage> recent_bytes, earlier_bytes;
+  u64 recent_size { 0 };
 };
 static Bridge* the_bridge;
 RARE void make_bridge(void) { the_bridge = new Bridge; }
@@ -416,7 +420,22 @@ OUTLINE UNSANITIZED void drop_addressed(u64 innermost) {
   auto& all = BRIDGE.addressed;
   while (all.size() && (all.last().frame < innermost || return_address((u64*)all.last().frame) != all.last().returns_to)) all.removeLast();
 }
+// Programs also collect addresses in a loop or a callback, and count on Bun being slow to reuse small buffers. Here that is quick.
+// So the latest megabyte of those stays until the turn ends. Their wrappers can still die young.
+static void keep_recent_bytes(JSObject* o) {
+  auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o);
+  auto* whole = dynamicDowncast<JSC::JSArrayBuffer>(o);
+  if (!view && !whole) return;
+  JSC::ArrayBuffer* buffer = whole ? whole->impl() : view->hasArrayBuffer() ? view->possiblySharedBuffer() : nullptr;
+  auto bytes = buffer ? buffer->span() : view->span();
+  if (bytes.empty() || bytes.size() > 64 << 10) return;
+  if (BRIDGE.recent_size > 1 << 20) BRIDGE.earlier_bytes = std::exchange(BRIDGE.recent_bytes, {}), BRIDGE.recent_size = 0;
+  auto storage = buffer ? Bridge::Storage { buffer, {} } : Bridge::Storage { nullptr, { o->vm(), o } };
+  if (BRIDGE.recent_bytes.set((void*)bytes.data(), WTF::move(storage)).isNewEntry) BRIDGE.recent_size += 128 + bytes.size();
+}
+OUTLINE void drop_recent_bytes(void) { BRIDGE.recent_bytes.clear(), BRIDGE.earlier_bytes.clear(), BRIDGE.recent_size = 0; }
 OUTLINE void keep_addressed(JSObject* buffer) {
+  keep_recent_bytes(buffer);
   u64 frame = 0, site = 0;
   B is_module = false;
   each_return(32, [&](u32 pc, u64 fp) {
@@ -806,6 +825,7 @@ static JSValue await_reply(void* (*start)()) {
   if (!--BRIDGE.depth && realm->microtaskQueue().isEmpty()) {
     if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round();
     BRIDGE.addressed_by_modules.shrink(0);
+    if (UNLIKELY(BRIDGE.recent_size)) drop_recent_bytes();
     // If the engine knew of those bytes, it would collect during the call that takes them, and keep all of its arguments for long.
     if (UNLIKELY(BRIDGE.shared_text_bytes > 4 << 20)) {
       BRIDGE.shared_text_bytes = 0;

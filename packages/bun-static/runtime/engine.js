@@ -4,8 +4,9 @@
 function bridge(roots, units, open) {
   const binding = process.binding("static_tier");
   const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect, weight } = binding;
-  // The program may put something in their place that leads back here.
-  const { Date, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
+  // The program may delete these, or put something in their place that leads back here.
+  const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
+  const { fetch, performance, structuredClone } = globalThis;
   const { getBuiltinModule } = process;
   /** What a date or a URL was when it was last sent. */
   const times = new WeakMap();
@@ -1036,11 +1037,11 @@ function bridge(roots, units, open) {
   /** The functions that bridge.h has to leave to `call`. */
   const SPECIAL = new WeakSet([fetch, performance.now, Object.freeze, Function.prototype.call, ...methods.keys()]);
   /** Text crosses much faster than instances. */
-  const [NativeResponse, jsonResponse] = [Response, Response.json];
+  const jsonResponse = Response.json;
   SPECIAL.add(jsonResponse);
   function respondWithJSON(value, options) {
     const text = request(Op.JSON, value);
-    if (text) return new NativeResponse(text, jsonResponse(null, options));
+    if (text) return new Response(text, jsonResponse(null, options));
     // False means that the program has not looked at the value. Otherwise its toJSON has run already.
     return jsonResponse(text === false ? value : { toJSON() {} }, options);
   }
@@ -1160,6 +1161,7 @@ function bridge(roots, units, open) {
     const body = isWrapper(options) && Object.getOwnPropertyDescriptor(options, "body")?.value;
     return typeof body === "function" ? { ...options, body: asBody(body) } : options;
   }
+  const withBodies = (F, args) => (F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args);
   function call(f, self, ...args) {
     f = adapted.get(f) ?? f;
     if (EVALUATORS.has(f)) lendGlobals(...args);
@@ -1472,7 +1474,7 @@ function bridge(roots, units, open) {
       const make = makerOf(F);
       if (make) return make(F, args, F);
       if (EVALUATORS.has(F)) lendGlobals(...args);
-      return new F(...(F === Response ? args.map(asBody) : F === Request ? args.map(withBody) : args));
+      return new F(...withBodies(F, args));
     },
     /** As "construct". It follows a plan for the copy of `data`. */
     startWorker(target, F, file, options, data, ...leaves) {
@@ -1605,7 +1607,8 @@ function bridge(roots, units, open) {
     }
     Object.assign(OPERATIONS, open.operations, {
       construct(target, F, ...args) {
-        const made = target === F ? OPERATIONS.new(F, ...args) : (makerOf(F) ?? Reflect.construct)(F, args, target);
+        const made =
+          target === F ? OPERATIONS.new(F, ...args) : (makerOf(F) ?? Reflect.construct)(F, withBodies(F, args), target);
         // Static code takes it for a pointer. A new "CString" of "bun:ffi" is a string.
         return typeof made === "string" ? made : Object(made);
       },

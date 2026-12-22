@@ -1296,6 +1296,32 @@ describe.concurrent("a factory in a file that a test imports reads what that fil
     ).toEqual([[["real-mock", "other-mock"], "load dependency", "load other"]]);
   });
 
+  test("a file with mocks of two modules, of which the first imports the second", async () => {
+    expect(
+      await events({
+        ...linked,
+        "dependency.ts": `
+          import { other } from "./other";
+          (globalThis.events ??= []).push("load dependency");
+          export const label = "real";
+          export const viaDependency = () => other;
+        `,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { override } from "./helper";
+          jest.mock("./dependency", ${factory});
+          jest.mock("./other", () => ({ other: override({ label: "other" }).label }));
+        `,
+        "subject.ts": `
+          import "./setup";
+          import { label } from "./dependency";
+          import { other } from "./other";
+          export const read = () => [label, other];
+        `,
+      }),
+    ).toEqual([[["real-mock", "other-mock"], "load other", "load dependency"]]);
+  });
+
   test("a test file without a mock call imports the file and the module", async () => {
     expect(
       await events({

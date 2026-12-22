@@ -100,6 +100,7 @@ test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test import
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory that ends its own mock in the second call leaves the module as it is
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a factory that vi.fn() made
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a file that exports from the module
+test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a file with mocks of two modules, of which the first imports the second
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a later const
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the file imports below the call is loaded with the mock
 test/js/bun/test/mock/mock-hoist.test.ts: a factory in a file that a test imports reads what that file declares below the call > a module that the test file imports is linked to both: bun:test

@@ -7166,9 +7166,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     using Status = JSC::CyclicModuleRecord::Status;
     auto* linked = loaded.esmNamespace ? dynamicDowncast<JSC::CyclicModuleRecord>(loaded.esmNamespace->moduleRecord()) : nullptr;
     JSC::JSPromise* pendingBody = nullptr;
-    bool hadYetToRun = false;
     if (linked && linked->status() == Status::Linked && !linked->hasLiveExports() && !anyUnevaluatedImport(linked, [](JSC::CyclicModuleRecord* imported) { return imported->status() == Status::Evaluating; })) {
-        hadYetToRun = true;
         JSC::JSPromise* evaluating = linked->evaluate(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         evaluating->markAsHandled();
@@ -7559,10 +7557,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         }
 #endif
         if (scope.exception() && mock->readUninitializedVariable && !loaded.compiledModule && scope.tryClearException()) [[unlikely]] {
-            // No import is left to wait for if an importer that has yet to run is linked to the module. The factory is called again for that namespace.
-            // An earlier call like this one has evicted the importers, so the registry does not have them: the module had yet to run, which only they can ask for.
+            // Nothing imports a module again that this test file has loaded, or that an importer which has yet to run is linked to.
+            // The factory is called again for that namespace. An earlier call like this one may have evicted such importers from the registry.
             // What a preload has mocked stays as it is: the preload's importers hold that namespace too.
-            if (loaded.esmNamespace && !(previous && previous->isFromPreload) && (hadYetToRun || hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))) {
+            if (loaded.esmNamespace && !(previous && previous->isFromPreload) && (loadedByTestFile == globalObject->onLoadPlugins.testFile || hasUnevaluatedImporter(globalObject, loaded.esmNamespace->moduleRecord(), callerPath(vm, callframe)))) {
                 // The eviction below may take the caller out of the registry.
                 if (auto* file = registeredRecord(globalObject, callerPath(vm, callframe)))
                     callHoistedFactoryAgainAfterTopLevelCode(globalObject, mock, file, loaded.esmNamespace, pendingBody);

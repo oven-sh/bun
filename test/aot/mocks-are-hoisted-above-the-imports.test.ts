@@ -20,6 +20,7 @@ const differs = {
     "a factory that ends its own mock in the second call leaves the module as it is",
     "a factory that vi.fn() made",
     "a file that exports from the module",
+    "a file with mocks of two modules, of which the first imports the second",
     "a later const",
     "a module that the file imports below the call is loaded with the mock",
     "a module that the test file imports is linked to both: bun:test",
@@ -105,6 +106,6 @@ test.each(Object.entries(sections))(
     expect(named("fail")).toEqual(differing.sort());
     expect(named("pass")).toHaveLength(passing);
     // A section that is not listed here would run in no case.
-    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(127 + 46 - passing - differing.length);
+    expect(Number(/^ *(\d+) filtered out$/m.exec(stderr)?.[1])).toBe(127 + 47 - passing - differing.length);
   },
 );

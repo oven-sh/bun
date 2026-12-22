@@ -64,6 +64,7 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
 
 const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
+const withFile = callback => number => callback($sys.takeFile(number));
 /** Returns whether any had finished. */
 function takeJobs() {
   const [before, sheddings] = [jobs.size, $prelude.shedLoad()];
@@ -71,7 +72,8 @@ function takeJobs() {
     // The signal may come after its job has been taken.
     for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
       const { callback, context } = jobs.get(done[0]);
-      ($sys.setContext(context), $prelude.soon(callback, done[1]), jobs.delete(done[0]), $prelude.hold(-1));
+      const task = done.length > 2 ? callback : withFile(callback);
+      ($sys.setContext(context), $prelude.soon(task, done[1]), jobs.delete(done[0]), $prelude.hold(-1));
       if ($prelude.shedLoad() === sheddings) continue;
       // The other results stay outside the heap until the program has dealt with these.
       ((jobWatch.turns = Infinity), $sys.setJobSignal());

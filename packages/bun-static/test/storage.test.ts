@@ -435,21 +435,42 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     },
   );
 
-  testOfThreads("a server's threads pause for a busy loop, and then go on", async () => {
+  testOfMemory("a server's threads go on while its loop is busy", () =>
+    expectOutput(
+      `import fs from "node:fs";
+      ${IN_TMPFS}
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      fs.writeFileSync("file", Buffer.alloc(2 ** 19));
+      let took = Infinity;
+      for (let round = 0; round < 30 && took > 200; round++) {
+        const start = performance.now();
+        const reads = Array.from({ length: 200 }, () => fs.promises.readFile("file"));
+        fs.promises.writeFile("last" + round, "");
+        while (!fs.existsSync("last" + round));
+        took = performance.now() - start;
+        if ((await Promise.all(reads)).some(x => x.length !== 2 ** 19)) console.log("short");
+      }
+      console.log(took <= 200);`,
+      "true\n",
+    ),
+  );
+
+  testOfMemory("a server's heap gets one file at a time", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";
         ${IN_TMPFS}
+        const field = (file, name) => parseInt(fs.readFileSync("/proc/self/" + file, "utf8").split(name + ":")[1]);
         using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
-        fs.writeFileSync("file", Buffer.alloc(2 ** 19));
-        const start = performance.now();
-        const reads = Array.from({ length: 200 }, () => fs.promises.readFile("file"));
-        fs.promises.writeFile("last", "");
-        while (!fs.existsSync("last"));
-        console.log(performance.now() - start > 200, (await Promise.all(reads)).filter(x => x.length === 2 ** 19).length);`,
+        fs.writeFileSync("file", Buffer.alloc(3e5));
+        const before = field("status", "VmHWM");
+        const reads = Array.from({ length: 200 }, () => new Promise(done => fs.readFile("file", () => done())));
+        while (field("io", "rchar") < 6e7) Bun.sleepSync(5);
+        await Promise.all(reads);
+        console.log((field("status", "VmHWM") - before) / 6e4);`,
     });
     const output = `${directory}/main`;
     await build(`${output}.mjs`, output);
-    expect(await run([output])).toMatchObject({ stdout: "true 200\n", stderr: "", exitCode: 0 });
+    expect(parseFloat((await run([output])).stdout)).toBeLessThan(1.6);
   });
 
   testOfThreads("other jobs pass the files that paused threads have yet to read", async () => {
@@ -462,8 +483,12 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         let passed = 0;
         for (let round = 0; round < 30 && passed < 50; round++) {
           let left = 200;
-          const reads = Array.from({ length: left }, () => new Promise(done => fs.readFile("file", () => done(left--))));
-          Bun.sleepSync(10 + round);
+          function use() {
+            for (const end = performance.now() + 0.5; performance.now() < end; );
+            left--;
+          }
+          const reads = Array.from({ length: left }, () => new Promise(done => fs.readFile("file", () => done(use()))));
+          await reads[10 + round];
           passed = await new Promise(done => pbkdf2("a", "b", 1, 8, "sha1", () => done(left)));
           await Promise.all(reads);
         }

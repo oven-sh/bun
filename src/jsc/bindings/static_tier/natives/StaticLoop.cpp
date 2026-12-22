@@ -249,15 +249,22 @@ struct Job : std::vector<Argument> {
     void* suspended = nullptr;
     int watched = -1;
     std::list<Job>::iterator place;
+    bool isOfServer = false;
 };
 static thread_local Job* jobOfThread;
 extern "C" void** Bun__StaticLoop__suspended() { return jobOfThread ? &jobOfThread->suspended : nullptr; }
 // Either Bun__StaticLoop__resume follows, perhaps before this returns, or the result is false and the wait is over.
 extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
 
+struct Finished {
+    List result;
+    // If a server has read one that is not small.
+    size_t sizeOfFile;
+};
+
 struct Pool {
     static constexpr unsigned maxThreads = 16;
-    bool isWaking = false, isOfServer = false;
+    bool isWaking = false;
     std::mutex lock;
     // The last one gets the next job, so that few threads hold memory.
     std::vector<std::condition_variable*> sleepers;
@@ -266,9 +273,13 @@ struct Pool {
     // Those that wait for their turn to compute, and how many have it.
     std::list<Job> deferred;
     unsigned computations = 0;
-    std::deque<List> finished;
+    std::deque<Finished> finished;
+    // Of the files that the loop has yet to copy. And when it has last copied one, or had none.
+    size_t bytesAhead = 0;
+    MonotonicTime copiedAt;
+    bool isFarAhead() const { return bytesAhead > 8 << 20; }
     // For the paused threads, which count as idle.
-    std::condition_variable allAreTaken;
+    std::condition_variable hasCaughtUp;
     unsigned threads = 0, idle = 0, paused = 0;
     int signal = -1;
     // For Bun__StaticLoop__watch: a poller within that of the loop, and the last job that it got for each descriptor.
@@ -303,8 +314,8 @@ static bool isComputation(Arguments job)
 // To wake a thread takes longer than many a job. So one wakes at a time, and wakes the next if there is still work.
 static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 {
-    if (pool().paused && !pool().isWaking && !pool().waiting.empty() && pool().finished.empty())
-        return pool().isWaking = true, locker.unlock(), pool().allAreTaken.notify_one();
+    if (pool().paused && !pool().isWaking && !pool().waiting.empty() && !pool().isFarAhead())
+        return pool().isWaking = true, locker.unlock(), pool().hasCaughtUp.notify_one();
     if (pool().isWaking || pool().waiting.empty() || pool().sleepers.empty())
         return locker.unlock();
     auto* sleeper = pool().sleepers.back();
@@ -313,14 +324,26 @@ static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 }
 
 static bool isFileJob(Arguments job) { return nameOf(job[1].as<unsigned>()) == "fileJob"; }
-// With smaller ones, the pauses cost a third more CPU time.
-static bool isLargeFile(Arguments job, const Value& result)
+static size_t sizeOfFile(const Job& job, const Value& result)
 {
     auto* reply = std::get_if<List>(&result.held);
-    if (!reply || reply->empty())
-        return false;
+    if (!job.isOfServer || !reply || reply->empty())
+        return 0;
     auto* text = std::get_if<String>(&reply->front().held);
-    return (text ? text->length() : reply->front().bytes().value_or(Bytes()).size()) >= 384 << 10 && isFileJob(job);
+    size_t size = text ? text->length() : reply->front().bytes().value_or(Bytes()).size();
+    return size >= 16 << 10 && isFileJob(job) ? size : 0;
+}
+// Threads read faster than the loop copies, so a file for each client would pile up.
+// But a loop that is busy with something else takes them all in one turn, or may be waiting for a later job.
+static void pauseWhileLoopCopies(std::unique_lock<std::mutex>& locker, size_t size)
+{
+    std::chrono::microseconds patience(std::min<size_t>(1000 + size / 800, 20000));
+    for (bool goesOn = true; goesOn && pool().isFarAhead() && MonotonicTime::now() < pool().copiedAt + 1_us * patience.count();) {
+        pool().idle++, pool().paused++;
+        bool isLate = pool().hasCaughtUp.wait_until(locker, std::chrono::system_clock::now() + patience) == std::cv_status::timeout;
+        pool().idle--, pool().paused--, pool().isWaking = false;
+        goesOn = isLate && !pool().waiting.empty() && isFileJob(pool().waiting.front());
+    }
 }
 
 static void runNextJob(std::unique_lock<std::mutex>& locker)
@@ -339,7 +362,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
             return locker.lock();
     } while (job.suspended);
-    bool isLarge = isLargeFile(job, result[1]);
+    size_t size = sizeOfFile(job, result[1]);
     locker.lock();
     if (isComputation(job)) {
         // This thread goes on with the next.
@@ -349,20 +372,19 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
             pool().computations--;
     }
     pool().running.erase(place);
-    pool().finished.push_back(std::move(result));
-    if (pool().finished.size() > 1) {
-        // Threads read faster than the loop copies, so a file for each client would pile up. Not for long, since the loop may be waiting for a later job.
-        if (isLarge && pool().isOfServer && pool().threads) {
-            pool().idle++, pool().paused++;
-            pool().allAreTaken.wait_until(locker, std::chrono::system_clock::now() + std::chrono::milliseconds(20));
-            pool().idle--, pool().paused--, pool().isWaking = false;
-        }
-        return;
+    pool().finished.push_back({ std::move(result), size });
+    if (size && !pool().bytesAhead)
+        pool().copiedAt = MonotonicTime::now();
+    pool().bytesAhead += size;
+    if (pool().finished.size() == 1) {
+        // The loop would wake only to wait for the lock. Its next job needs no new thread, since this one is about to look.
+        pool().idle++, locker.unlock();
+        eventfd_write(pool().signal, 1);
+        locker.lock(), pool().idle--;
     }
-    // The loop would wake only to wait for the lock. Its next job needs no new thread, since this one is about to look.
-    pool().idle++, locker.unlock();
-    eventfd_write(pool().signal, 1);
-    locker.lock(), pool().idle--;
+    // With smaller ones, the pauses cost a third more CPU time.
+    if (size >= 384 << 10 && pool().threads)
+        pauseWhileLoopCopies(locker, size);
 }
 
 static void* runJobs(void*)
@@ -432,10 +454,9 @@ static Value startJob(Arguments job)
         }
         pool().computations++;
     }
-    pool().isOfServer = isServing();
     // Or a lookup or a hash would wait for the pause of each file ahead of it.
     auto place = pool().paused && !isFileJob(job) ? std::ranges::find_if(pool().waiting, [](auto& other) { return isFileJob(other); }) : pool().waiting.end();
-    pool().waiting.emplace(place, job.begin(), job.end());
+    pool().waiting.emplace(place, job.begin(), job.end())->isOfServer = isServing();
     findThread(locker);
     return {};
 }
@@ -484,6 +505,15 @@ static void resumeWatched()
 }
 
 static void setJobSignal() { eventfd_write(pool().signal, 1); }
+// A file stays here until its callback is due, so the heap needs room for only one. Far less than "shed_load" keeps free, since that does not see them.
+constexpr size_t maxKeptBytes = 64 << 20;
+static size_t keptBytes;
+static void noteCopy(const Finished& job)
+{
+    std::unique_lock locker(pool().lock);
+    pool().bytesAhead -= job.sizeOfFile, pool().copiedAt = MonotonicTime::now();
+    unlockAndWake(locker);
+}
 // Only a result that finds no other sets the signal, so whoever clears it has to take them all, or set it again.
 static Value takeJob(bool clearsSignal)
 {
@@ -494,9 +524,24 @@ static Value takeJob(bool clearsSignal)
     std::unique_lock locker(pool().lock);
     if (pool().finished.empty())
         return unlockAndWake(locker), Value();
-    List result = std::move(pool().finished.front());
-    pool().finished.pop_front();
-    return result;
+    Finished job = std::move(pool().finished.front());
+    pool().finished.pop_front(), locker.unlock();
+    if (!job.sizeOfFile)
+        return std::move(job.result);
+    if (keptBytes + job.sizeOfFile > maxKeptBytes)
+        return noteCopy(job), std::move(job.result);
+    keptBytes += job.sizeOfFile;
+    // Only its id, and a number for takeFile.
+    return List { job.result[0], Handles<Finished>::add(std::make_unique<Finished>(std::move(job))) };
+}
+static Value takeFile(uint64_t number)
+{
+    auto* kept = Handles<Finished>::get(number);
+    RELEASE_ASSERT(kept);
+    Finished job = std::move(*kept);
+    Handles<Finished>::remove(number);
+    keptBytes -= job.sizeOfFile;
+    return noteCopy(job), std::move(job.result[1]);
 }
 
 // Sending is half the work of a small request. A program that makes many at once leaves it to a thread, as in Bun.
@@ -605,7 +650,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(countAcceptors), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(takeFile) };
     return natives;
 }
 

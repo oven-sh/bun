@@ -1,7 +1,10 @@
-// Reads the options of this process's UDP sockets through libc. It does not work on Windows.
+// Reads the options of this process's UDP sockets through libc.
 import { dlopen, FFIType, ptr } from "bun:ffi";
-import { isLinux, libcPathForDlopen } from "harness";
+import { isFreeBSD, isLinux, isWindows, libcPathForDlopen } from "harness";
 import { readdirSync } from "node:fs";
+
+/** `udpSocketFd` needs a /dev/fd that lists every descriptor. FreeBSD's lists 0, 1 and 2 unless fdescfs is mounted. */
+export const noDevFd = isWindows || isFreeBSD;
 
 export const [SOL_SOCKET, SO_TYPE, SO_SNDBUF, SO_RCVBUF, IP_TTL, IPV6_V6ONLY] = isLinux
   ? [1, 3, 7, 8, 2, 26]

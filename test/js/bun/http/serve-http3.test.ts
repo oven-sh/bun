@@ -3,7 +3,7 @@ import { socketFaultInjection } from "bun:internal-for-testing";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, X509Certificate } from "crypto";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, compileFixture, isASAN, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isMacOS, tempDir, tls } from "harness";
 import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
@@ -15,6 +15,7 @@ import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
 import {
   getsockopt,
   HTTP3_RECV_BUFFER,
+  noDevFd,
   receiveBufferSizes,
   SO_RCVBUF,
   SOL_SOCKET,
@@ -553,7 +554,7 @@ describe.concurrent("Bun.serve HTTP/3", () => {
   });
 
   // One socket holds the packets of every connection while a handler runs.
-  test.skipIf(isWindows).each([undefined, "127.0.0.1"])(
+  test.skipIf(noDevFd).each([undefined, "127.0.0.1"])(
     "the UDP socket has a receive buffer of 1 MiB when the OS allows it (hostname: %p)",
     hostname => {
       using server = Bun.serve({ port: 0, hostname, tls, http3: true, fetch: () => new Response() });
@@ -593,9 +594,12 @@ describe.concurrent("Bun.serve HTTP/3", () => {
           console.log(JSON.stringify({ kept: rcvbuf === receiveBufferSizes().initial }));
         `,
       });
+      const shim = join(String(dir), "shim.so");
+      // Not `compileFixture()`, which blocks the servers of the other tests.
+      await Bun.$`cc -shared -fPIC -o ${shim} ${join(String(dir), "shim.c")}`.env(bunEnv).quiet();
       await using proc = Bun.spawn({
         cmd: [bunExe(), join(String(dir), "serve.ts")],
-        env: { ...bunEnv, LD_PRELOAD: compileFixture(join(String(dir), "shim.c")) },
+        env: { ...bunEnv, LD_PRELOAD: shim },
         stdout: "pipe",
         stderr: "pipe",
       });

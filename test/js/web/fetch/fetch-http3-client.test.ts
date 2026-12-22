@@ -13,6 +13,7 @@ import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
 import {
   getsockopt,
   HTTP3_RECV_BUFFER,
+  noDevFd,
   receiveBufferSizes,
   SO_RCVBUF,
   SOL_SOCKET,
@@ -231,7 +232,7 @@ describe("fetch protocol: http3", () => {
   });
 
   // One socket receives the packets of every connection. A burst that arrives before the HTTP thread reads again waits in its buffer.
-  test.skipIf(isWindows)("the client's socket has a receive buffer of 1 MiB when the OS allows it", async () => {
+  test.skipIf(noDevFd)("the client's socket has a receive buffer of 1 MiB when the OS allows it", async () => {
     const port = Number(await (await fetch(`${base}/client-port`, h3)).text());
     const rcvbuf = getsockopt(udpSocketFd({ port }), SOL_SOCKET, SO_RCVBUF);
     expect(rcvbuf).toBe(receiveBufferSizes(HTTP3_RECV_BUFFER).raised);

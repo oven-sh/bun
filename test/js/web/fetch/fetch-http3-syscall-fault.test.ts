@@ -14,11 +14,13 @@
  */
 import { socketFaultInjection as fault, type SocketFaultRule } from "bun:internal-for-testing";
 import { afterEach, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isFreeBSD, isLinux, isWindows, tempDir, tls } from "harness";
 import { constants } from "node:os";
 import { join } from "node:path";
 
 const skip = !fault.available() || isWindows;
+// The test reads /dev/fd, which lists only 0, 1 and 2 on FreeBSD unless fdescfs is mounted.
+const skipFdScan = skip || isFreeBSD;
 
 // clear() throws on a build without fault injection, and one test below runs on every build.
 if (fault.available()) afterEach(() => fault.clear());
@@ -117,7 +119,7 @@ const h3 = (port: number, init: RequestInit = {}, path = "/") =>
   } as RequestInit);
 
 // fetch() binds "0.0.0.0" when it cannot have a socket on "::".
-test.skipIf(skip)("the client's IPv4 socket has a receive buffer of 1 MiB when the OS allows it", async () => {
+test.skipIf(skipFdScan)("the client's IPv4 socket has a receive buffer of 1 MiB when the OS allows it", async () => {
   const options = join(import.meta.dir, "../../node/quic/udp-socket-options");
   await using proc = Bun.spawn({
     cmd: [

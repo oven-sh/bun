@@ -7,7 +7,6 @@ import {
   expectRssDeltaBelow,
   isASAN,
   isLinux,
-  isWindows,
   normalizeBunSnapshot,
   tempDir,
 } from "harness";
@@ -26,6 +25,7 @@ import {
   IPPROTO_IP,
   IPPROTO_IPV6,
   IPV6_V6ONLY,
+  noDevFd,
   receiveBufferSizes,
   SO_RCVBUF,
   SO_SNDBUF,
@@ -1335,7 +1335,7 @@ describe.concurrent("the event loop", () => {
   });
 });
 
-describe.skipIf(isWindows)("endpoint UDP socket options", () => {
+describe.skipIf(noDevFd)("endpoint UDP socket options", () => {
   const listenOptions = { sni: { "*": { keys: [key], certs: [cert] } }, alpn: ["quic-test"] };
   test("an endpoint without udpReceiveBufferSize keeps the receive buffer of the OS", async () => {
     await using server = await listen(() => {}, listenOptions);

@@ -1358,7 +1358,7 @@ ${cppHostFunction(
   isStaticFunction(fn)
     ? ""
     : receiver === "value"
-      ? `    auto thisObject = JSC::JSValue::encode(${type.asHandWritten && declared !== type.call ? "Bun::Bindgen::strictThisOrGlobalThis(globalObject, callFrame->thisValue())" : "callFrame->thisValue().toThis(globalObject, JSC::ECMAMode::strict())"});
+      ? `    auto thisObject = JSC::JSValue::encode(callFrame->thisValue().toThis(globalObject, JSC::ECMAMode::strict()));
 `
       : declared === type.callInstance
         ? `    auto* thisObject = uncheckedDowncast<${type.cpp}>(callFrame->jsCallee());
@@ -1795,7 +1795,7 @@ static JSC_DECLARE_HOST_FUNCTION(construct${name});
 JSC_DEFINE_HOST_FUNCTION(construct${name}, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
 ${cppPrologue}
-${cppThrowIfArgumentsMissing(construction)}    JSC::Structure* structure = Bun::Bindgen::${type.asHandWritten ? `structureForNewTargetAsWebIDL<${type.cpp}>(globalObject, callFrame)` : `structureForNewTarget(globalObject, callFrame, ${type.classIndex})`};
+${cppThrowIfArgumentsMissing(construction)}    JSC::Structure* structure = Bun::Bindgen::structureForNewTarget(globalObject, callFrame, ${type.classIndex});
 ${indent(cppReturnIfFailed("!!structure", "{}"), 4)}
 ${
   type.refCounted && !type.passStructure
@@ -1835,7 +1835,7 @@ void Bun::Bindgen::Generated::setup${name}ClassStructure(JSC::LazyClassStructure
 {
     JSC::VM& vm = init.vm;
     JSC::JSGlobalObject* globalObject = init.global;${recordStatements()}
-    JSC::JSObject* prototype = Bun::Bindgen::${type.asHandWritten ? "createNonFinalClassPrototype" : "createClassPrototype"}(vm, globalObject, ${type.base ? `Bun::Bindgen::prototypeForClass<${type.base.cpp}>(globalObject)` : `globalObject->${type.forBind || type.callInstance ? "functionPrototype" : type.prototypeBase === "Error" ? "errorPrototype" : "objectPrototype"}()`}, ${type.cpp}::info(), ${span(`JS${name}PrototypeTableValues`, prototypeRows)});
+    JSC::JSObject* prototype = Bun::Bindgen::createClassPrototype(vm, globalObject, ${type.base ? `Bun::Bindgen::prototypeForClass<${type.base.cpp}>(globalObject)` : `globalObject->${type.forBind || type.callInstance ? "functionPrototype" : type.prototypeBase === "Error" ? "errorPrototype" : "objectPrototype"}()`}, ${type.cpp}::info(), ${span(`JS${name}PrototypeTableValues`, prototypeRows)});
 ${finishPrototype}
     init.setPrototype(prototype);
     init.setStructure(${type.cpp}::createStructure(vm, globalObject, prototype));

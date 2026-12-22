@@ -749,7 +749,6 @@ is collected, make the class [`refCounted`](#refcounted).
 | `className`      | what `Symbol.toStringTag` and the messages of errors call the class, if not what it is exported as                             |
 | `jsType`         | the [`JSC::JSType` of the instances](#jstype)                                                                                  |
 | `webIDL`         | the class is [what WebCore's bindings make of an interface](#webidl)                                                           |
-| `asHandWritten`  | the class is [what it was in hand-written C++](#ashandwritten)                                                                 |
 | `configurable`   | `true` makes the native properties configurable                                                                                |
 | `enumerable`     | `false` makes the native properties non-enumerable                                                                             |
 | `writable`       | `false` makes the native functions read-only. It is not the `writable` of a cached getter                                      |
@@ -951,16 +950,6 @@ neither does. These keys only go with it:
 | -------------------- | -------------------------------------------------------------------------------------------------- |
 | `errorCodeIfCalled`  | the `code` of the error that calling the constructor throws, in place of `ERR_ILLEGAL_CONSTRUCTOR` |
 | `immutablePrototype` | the prototype of the prototype cannot be changed                                                   |
-
-### `asHandWritten`
-
-For a class that was written by hand in C++, like `StringDecoder`. With `asHandWritten: true` JavaScript finds what that
-class had:
-
-- The prototype is not a plain object, so `structuredClone` refuses it.
-- A revoked `Proxy` as `new.target` throws as it does for a [`webIDL`](#webidl) class.
-- A function of `proto` with `invalidThis: "accept"` gets `globalThis`, not `undefined`, when it is a property of the
-  global object and is called as `f()`.
 
 ### `jsType`
 

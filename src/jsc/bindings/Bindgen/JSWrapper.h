@@ -52,17 +52,6 @@ inline T* boundThisAs(JSC::JSValue value)
     return function ? dynamicDowncast<T>(function->boundThis()) : nullptr;
 }
 
-// For `f()` the engine passes the scope that holds `f`. A global object becomes its `globalThis`, any other `undefined`.
-inline JSC::JSValue strictThisOrGlobalThis(JSC::JSGlobalObject* globalObject, JSC::JSValue value)
-{
-    JSC::JSValue strictThis = value.toThis(globalObject, JSC::ECMAMode::strict());
-    if (strictThis.isUndefined()) [[unlikely]] {
-        if (auto* scope = dynamicDowncast<JSC::JSGlobalObject>(value))
-            return scope->globalThis();
-    }
-    return strictThis;
-}
-
 JSC::GCClient::IsoSubspace* createSubspaceForClass(JSC::VM&, unsigned classIndex, size_t cellSize);
 
 inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classIndex, size_t cellSize)
@@ -113,8 +102,6 @@ JSC_DECLARE_HOST_FUNCTION(illegalConstructor);
 
 // A plain object with the properties of the table, that inherits from `prototypeBase`.
 JSC::JSObject* createClassPrototype(JSC::VM&, JSC::JSGlobalObject*, JSC::JSObject* prototypeBase, const JSC::ClassInfo*, std::span<const JSC::HashTableValue>);
-// The same for an `asHandWritten` class: it is no plain object.
-JSC::JSObject* createNonFinalClassPrototype(JSC::VM&, JSC::JSGlobalObject*, JSC::JSObject* prototypeBase, const JSC::ClassInfo*, std::span<const JSC::HashTableValue>);
 
 JSC::Structure* structureForClass(JSC::JSGlobalObject*, unsigned classIndex);
 JSC::JSObject* prototypeForClass(JSC::JSGlobalObject*, unsigned classIndex);

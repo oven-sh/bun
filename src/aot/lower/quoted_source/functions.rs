@@ -770,11 +770,6 @@ impl Printer<'_, '_, '_, '_, '_> {
         let hir = self.file.hir;
         let written = hir[statement];
         if let Some(text) = self.find_replaced_text(written.start, written.loc.end) {
-            // A dropped label is a block, without what is replaced in its body: `LEVEL` in `DEV: f(LEVEL)`.
-            if let StmtKind::Labeled { body, .. } = written.kind {
-                self.skip_replaced_texts(hir[body].start, hir[body].loc.end);
-                return self.print(text);
-            }
             // A statement that the bundler leaves out.
             if text != b";" {
                 self.gaps += 1;

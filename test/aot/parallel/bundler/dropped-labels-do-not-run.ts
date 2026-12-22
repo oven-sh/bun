@@ -29,15 +29,4 @@ kept: for (const i of [1, 2]) {
   console.log(i);
 }
 console.log(leaves(), goesOn(1), stores(undefined), new Fields().field);
-function shown(value: unknown) {
-  DEV: return "dropped";
-  DEV: {
-    var first = "dropped";
-  }
-  DEV: if (value) {
-    var second = "dropped";
-  }
-  return [first, second];
-}
-console.log(new Function(`return ${shown}`)()(true));
 export {};

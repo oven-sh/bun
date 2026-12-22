@@ -1,7 +1,7 @@
 // What the code that the build does not run may store to. prebuilt.h finds those objects, and the declarations that have used them.
 //
 // A path is a root and some keys, as in "cfg.db". "*" is any key, ")" is the result of a call, and a number is an offset. A root is a top-level
-// variable, the literal that ends at a position ("{12"), or a link behind "@": that of another variable, or that of all closures of a function.
+// variable, the literal that ends at a position ("{12"), the result of any method of a name (":f"), or a link behind "@": that of another variable, or that of all closures of a function.
 //
 // An effect is a path and what happens to the object there. It is stored to (nothing follows), becomes a parameter of any function or method of
 // a name (">f(0", ">f(this"), becomes the value of a root ("=g"), is called ("("), or is given to a call that is a statement ("?").
@@ -53,6 +53,7 @@ const isTopLevel = (v?: Var) => !!v && !v.fn.parent && v.scope === v.fn.scope;
 const isStore = (effect: string) => !/[>=?(]/.test(effect);
 /** For a parameter or a captured variable. */
 const isFarFetched = (effect: string) => /[=)]/.test(effect);
+const isReturned = (effect: string) => /^[^)]*=:/.test(effect);
 
 function isTarget(n: Node) {
   const p = n.parent;
@@ -242,6 +243,10 @@ export function storesOf(
     if (p.callee === fn.node || p.callee?.property?.name === "then") return follow(p, fn.parent, path, out);
     const call = p.parent?.parent;
     if (/^__export/.test(call?.callee?.name)) out(path + "=" + call.arguments[0].name + "." + keyOf(p));
+    else if (!without.includes("caution")) {
+      const key = keyOf(placeOf(fn) ?? {});
+      if (key !== "*" && !BUILT_IN.has(key)) out(path + "=:" + key);
+    }
   }
   /** A long chain is not walked from each of its operands. */
   function followUp(n: Node, fn: Fn, path: string, out: Out) {
@@ -329,13 +334,17 @@ export function storesOf(
   for (const fn of withThis)
     if (!/^[A-Z]/.test(fn.name))
       for (const effect of effectsOnThis(fn)) add(ANYONE, `@i${idOf(fn)}.${RECEIVERS}${effect}`);
+  // Such a path has no root, since it starts at the receiver.
+  for (const fn of withThis)
+    for (const effect of effectsOn(implicitVar(fn, "this")!))
+      if (effect[0] === "." && isReturned(effect)) note(undefined, effect);
   // The closures that the build has made.
   for (const v of captured)
     for (const { node, fn } of v.refs) {
       if (fn === v.fn || !node.parent) continue;
       const inCell = v.record ? "." + (VARIABLES + 8 * v.position!) : needsCell(v) ? "." + VARIABLES : "";
       const out = (effect: string) => {
-        if (isFarFetched(effect)) return;
+        if (isFarFetched(effect) && !(watched.has(v) && isReturned(effect))) return;
         if (watched.has(v)) return note(ownerOf(node, fn), "@" + watched.get(v)!.replaceAll(" ", ",") + effect);
         for (let f = fn, at; (at = captures.get(f)?.indexOf(v.record ?? v)!) >= 0; f = f.parent!)
           add(ANYONE, "@i" + idOf(f) + "." + (CAPTURES + 8 * at) + effect);
@@ -399,6 +408,18 @@ export function resolveStores(texts: string[], embeds: boolean) {
     allowance -= sources.length;
     return sources.map(source => source + target.slice(start.length));
   }
+  let allowanceOfResults = 16 * MAX_DERIVED;
+  /** The same for a path through the result of a method, which is only known by its name. */
+  function deriveFromResult(path: string[]) {
+    const at = path.indexOf(")");
+    if (at < 2 || "." + path.at(-1) === LOOSE || allowanceOfResults < 0) return [];
+    const sources = effects.get("=:" + path[at - 1])?.split(" ", MAX_EFFECTS) ?? [];
+    allowanceOfResults -= sources.length;
+    const receiver = path.slice(0, at - 1).join(".");
+    return sources.map(
+      source => [source[0] === "." ? receiver + source : source, ...path.slice(at + 1)].join(".") + DOUBTFUL,
+    );
+  }
   const ofStatements: number[] = [];
   for (const [owner, all] of stores) {
     if (typeof owner === "string") continue;
@@ -428,6 +449,7 @@ export function resolveStores(texts: string[], embeds: boolean) {
     else {
       const path = keysOf(target);
       lead(number, derive(path[0], target).concat(path[1] ? derive(path[0] + "." + path[1], target) : []));
+      lead(number, deriveFromResult(path));
       if (target[0] !== "{" && !path.includes(")")) addPath(number, target);
     }
   for (const to of needed) for (const from of before.get(to) ?? []) (needed.add(from), edges.push(from, to));

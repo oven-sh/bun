@@ -63,3 +63,10 @@ const o = new Uint8Array(32); | crypto.getRandomValues(o) | o.some(Boolean)
 import { randomFillSync } from "node:crypto"; const o = new Uint8Array(32); | randomFillSync(o) | o.some(Boolean)
 const o = new Uint8Array(1); | Buffer.from(P).copy(o) | o[0]
 import { EventEmitter } from "node:events"; const o = new EventEmitter(); | o.on(P, () => {}) | o.eventNames().length
+class o { static own = new o(); static getInstance() { return o.own; } } | o.getInstance().v = P | o.getInstance().v
+class o { static #own = new o(); static shared() { return this.#own; } } | const c = o.shared(); c.v = P | o.shared().v
+class C { static current() { return o; } } const o = new C(); | C.current().v = P | o.v
+class C { #map = new Map(); settings() { return this.#map; } } const o = new C(); | o.settings().set("v", P) | o.settings().get("v")
+class B { all = { db: {} }; options() { return this.all; } } class C extends B {} const o = new C(); | o.options().db.v = P | o.all.db.v
+function C() { this.list = []; } C.prototype.items = function () { return this.list; }; const o = new C(); | o.items().push(P) | o.list.length
+class C {} const o = new C(), api = { config: () => o }; | Object.assign(api.config(), { v: P }) | o.v

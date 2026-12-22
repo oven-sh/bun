@@ -1,4 +1,4 @@
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::io::Write as _;
 
 use bun_core::{LosslessFrom, ZBox};
@@ -593,6 +593,29 @@ fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<J
     Ok(None)
 }
 
+const PORT_ENV: [&[u8]; 3] = [b"BUN_PORT", b"PORT", b"NODE_PORT"];
+
+/// None of the variables holds a port.
+fn warn_about_port_env(env: &bun_dotenv::Loader) {
+    static HAS_RUN: AtomicBool = AtomicBool::new(false);
+    if HAS_RUN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    for name in PORT_ENV {
+        // Kubernetes sets `NODE_PORT=tcp://10.0.0.1:80` for a service named `node`.
+        if let Some(value) = env.get(name)
+            && !value.is_empty()
+            && !([&b"tcp://"[..], b"udp://", b"sctp://"].iter()).any(|it| value.starts_with(it))
+        {
+            bun_core::warn!(
+                "{}={} is ignored because it is not an integer from 0 to 65535",
+                bstr::BStr::new(name),
+                bun_fmt::quote(value),
+            );
+        }
+    }
+}
+
 /// `protocol://hostname[:port]/pathname`, without the protocol's default port.
 fn format_base_uri(scheme: HttpScheme, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
     let (protocol, default_port) = (scheme.as_str(), scheme.default_port());
@@ -717,23 +740,9 @@ impl ServerConfig {
         let mut unix: Option<ZBox> = None;
 
         // Set tcp port from env / options
-        let mut port: u16 = 'brk: {
-            const PORT_ENV: [&[u8]; 3] = [b"BUN_PORT", b"PORT", b"NODE_PORT"];
-
-            for port_env in PORT_ENV {
-                if let Some(port) = env.get(port_env) {
-                    if let Ok(_port) = bun_core::strings::parse_int::<u16>(port, 10) {
-                        break 'brk _port;
-                    }
-                }
-            }
-
-            if let Some(port) = vm.transpiler.transform_options().port {
-                break 'brk port;
-            }
-
-            3000
-        };
+        let mut port: Option<u16> = (PORT_ENV.iter())
+            .find_map(|name| strings::parse_int(env.get(name)?, 10).ok())
+            .or_else(|| vm.transpiler.transform_options().port);
 
         if let Some(origin) = &vm.transpiler.transform_options().origin {
             args.base_uri = Box::<[u8]>::from(origin.as_ref());
@@ -1087,7 +1096,7 @@ impl ServerConfig {
                     },
                 ));
             }
-            port = number as u16;
+            port = Some(number as u16);
         }
 
         if let Some(base_uri) = arg.get_truthy(global, "baseURI")? {
@@ -1313,6 +1322,11 @@ impl ServerConfig {
                 "Cannot disable http1 without enabling http2 or http3"
             )));
         }
+        let is_reload = opts.previous_development.is_some();
+        if port.is_none() && unix.is_none() && !is_reload && !vm.transpiler.cli_args().silent {
+            warn_about_port_env(env);
+        }
+        let port = port.unwrap_or(3000);
         args.address = match unix {
             Some(path) => Address::Unix(path),
             None => Address::Tcp { port, hostname },

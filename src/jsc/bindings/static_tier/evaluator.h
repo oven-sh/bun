@@ -82,7 +82,7 @@ INLINE V direct_entry(SIX) {
   u32 count = state.call;
   return entry(f, self, count, count > 4 ? state.arguments : held, state.call >> 32);
 }
-INLINE V throw_value(V error) { return UNTYPED(V, R_P(REALM->thrown)) = error, THROWING = true, 0; }
+INLINE V throw_value(V error) { return STORED(R_P(REALM->thrown)) = error, THROWING = true, 0; }
 // A generator passes whether to go on, to return or to throw, and a value. It does so even after the end.
 static V frame_entry(V frame, V, u64 count, const V* args, V) {
   P saved = V_P(CAPTURE(frame, FRAME_SAVED));

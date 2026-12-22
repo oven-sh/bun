@@ -1967,13 +1967,9 @@ function testImpl<T extends DevServerTest>(
   }:${basename}-${count}: ${description}`;
 
   const isStressTest = stressTestSelect === "ALL" || (stressTestSelect && name.includes(stressTestSelect));
-  // An install fills a cache that the next case reads. The other two give the watcher 50 ms to see what was written.
+  // An install fills a cache that the next case reads.
   const runsBesideOthers =
-    concurrentFiles.has(basename) &&
-    !isStressTest &&
-    options.framework !== "react" &&
-    !options.fixture &&
-    !/expectNoWebSocketActivity|batchChanges/.test(String(options.test));
+    concurrentFiles.has(basename) && !isStressTest && options.framework !== "react" && !options.fixture;
   const timeout = isStressTest
     ? 11 * 60 * 1000
     : (options.timeoutMultiplier ?? 1) * (isWindows ? 45_000 : 30_000) * WAIT_MULTIPLIER;

@@ -8218,34 +8218,35 @@ pub fn write_all_to_stdio(fd: Fd, bytes: &[u8]) -> Maybe<()> {
     write_all_to_stdio_or_give_up(fd, bytes, || false)
 }
 
-/// Once `is_in_a_hurry`, it does not wait for the reader of a stream that does not block.
+/// Once `is_in_a_hurry`, it gives up on the reader of a stream that does not block if a short wait brings nothing.
 #[cfg_attr(windows, allow(unused_variables))]
 pub fn write_all_to_stdio_or_give_up(
     fd: Fd,
     mut bytes: &[u8],
     is_in_a_hurry: fn() -> bool,
 ) -> Maybe<()> {
+    #[cfg(unix)]
+    let mut waited_with = 0;
     while !bytes.is_empty() {
         match write(fd, bytes) {
             Ok(0) => return Err(Error::from_code(E::EIO, Tag::write)),
             Ok(n) => bytes = &bytes[n..],
             #[cfg(unix)]
             Err(e) if e.get_errno() == E::EAGAIN => {
+                if core::mem::replace(&mut waited_with, bytes.len()) == bytes.len() {
+                    if is_in_a_hurry() {
+                        return Err(e);
+                    }
+                    // macOS answers at once for /dev/tty, and for a FIFO with too little room.
+                    std::thread::sleep(core::time::Duration::from_millis(1));
+                }
                 // fd 1/2 are O_NONBLOCK once process.stdout/stderr exist (as in Node); wait instead of dropping output.
                 let mut pfd = [posix::PollFd {
                     fd: fd.native(),
                     events: posix::POLL_OUT,
                     revents: 0,
                 }];
-                posix::poll(&mut pfd, if is_in_a_hurry() { 0 } else { 100 })?;
-                if pfd[0].revents & (libc::POLLOUT | libc::POLLHUP) != 0 {
-                    continue;
-                }
-                if is_in_a_hurry() {
-                    return Err(e);
-                }
-                // macOS can't watch /dev/tty, and answers at once.
-                std::thread::sleep(core::time::Duration::from_millis(1));
+                posix::poll(&mut pfd, 100)?;
             }
             Err(e) => return Err(e),
         }

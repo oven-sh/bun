@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isPosix, tempDir } from "harness";
-import { existsSync, readFileSync, rmSync } from "node:fs";
 import { mkfifo } from "mkfifo";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { InspectorSession, connect } from "../inspect/junit-reporter";
 import { SocketFramer } from "../inspect/socket-framer";

@@ -1137,7 +1137,11 @@ BINDING(native) { return JS2Native::nativeBindingNamed(realm, ARGUMENT(0).getStr
 extern "C" JSC::EncodedJSValue Bun__StaticWeb__describeResponse(JSC::JSGlobalObject*, JSC::EncodedJSValue);
 BINDING(describeResponse) { return JSValue::decode(Bun__StaticWeb__describeResponse(realm, JSValue::encode(ARGUMENT(0)))); }
 extern "C" JSC::EncodedJSValue Bun__StaticWeb__amend(JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::EncodedJSValue list);
-BINDING(amend) { return JSValue::decode(Bun__StaticWeb__amend(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1)))); }
+extern "C" void ReadableStream__markAsStaticBody(JSC::EncodedJSValue possibleReadableStream);
+BINDING(amend) {
+  ReadableStream__markAsStaticBody(JSValue::encode(ARGUMENT(0)));
+  return JSValue::decode(Bun__StaticWeb__amend(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1))));
+}
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }

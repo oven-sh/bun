@@ -207,6 +207,12 @@ extern "C" void ReadableStream__setBodyFacts(JSC::EncodedJSValue possibleReadabl
         stream->m_bodyFacts = facts;
 }
 
+extern "C" void ReadableStream__markAsStaticBody(JSC::EncodedJSValue possibleReadableStream)
+{
+    if (auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream)))
+        stream->m_isStaticBody = true;
+}
+
 // Closed with nothing ever read or attached: the queue was empty at close, so no byte can come out.
 extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*)
 {

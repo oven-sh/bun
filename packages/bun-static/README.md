@@ -191,7 +191,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - A getter or a `toJSON` may run twice if a call goes to the engine after all.
 - As in Node.js, a rejection is reported in its own turn, nothing runs after an error that nothing handles, and a paused socket does not notice a reset.
 - What has arrived of a body can be read after its connection has failed, if the stream has had a reader by then.
-- Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the engine has made the clone.
+- Cancelling one clone of a body that is still arriving does not wait for the other clone, unless the body is one of the engine's own.
 - [test/fuzzers/system/known.ts](test/fuzzers/system/known.ts) has smaller differences.
 
 ### Starting from the build's memory

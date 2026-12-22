@@ -1187,6 +1187,9 @@ JSPromise* defaultTeeCancelAlgorithm(JSGlobalObject* globalObject, JSStreamTeeSt
         RETURN_IF_EXCEPTION(scope, nullptr);
         resolvePromise(globalObject, teeState->cancelPromise(), cancelResult);
         RETURN_IF_EXCEPTION(scope, nullptr);
+    } else if (teeState->branch1()->m_isStaticBody) {
+        // It is teed even if it has arrived in full, when the clones of any other body would not wait for each other.
+        RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
     }
     return teeState->cancelPromise();
 }
@@ -1551,6 +1554,7 @@ std::pair<JSReadableStream*, JSReadableStream*> readableStreamTee(JSGlobalObject
     uint8_t facts = stream->m_bodyFacts & (isBodyClone ? 0xff : ~0x2);
     branches.first->m_bodyFacts = facts;
     branches.second->m_bodyFacts = facts;
+    branches.first->m_isStaticBody = branches.second->m_isStaticBody = isBodyClone && stream->m_isStaticBody;
     return branches;
 }
 

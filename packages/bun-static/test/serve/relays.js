@@ -1,5 +1,6 @@
 // Responses of fetch that have had no reader when they arrive in full, or fail.
 import { createServer } from "node:net";
+import { runInThisContext } from "node:vm";
 import { brotliCompressSync, deflateSync, gzipSync, zstdCompressSync } from "node:zlib";
 import { ask, checkpoint, pattern, serve, show, until } from "./common.js";
 
@@ -55,9 +56,11 @@ handle = () => get(["Transfer-Encoding: chunked"], "0\r\n\r\n");
 await ask(server, "GET /");
 
 checkpoint();
+// After this, it is the engine that makes the clones.
+const seen = response => (process.env.ENGINE_AT && runInThisContext("it => it.status")(response), response);
 // Bun has all of this by now, so that its clones do not wait for each other.
 for (const n of [0, 1]) {
-  const response = await getCoded("gzip", gzipSync(pattern(3e5)));
+  const response = seen(await getCoded("gzip", gzipSync(pattern(3e5))));
   const both = [response, response.clone()];
   await both[n].body.cancel();
   show(pattern(3e5).equals(await both[1 - n].bytes()));
@@ -68,11 +71,20 @@ for (const end of [
   it => (peer.end(), it.text()),
   it => Promise.all([it.body.cancel(), new Promise(resolve => peer.ref().on("close", () => resolve("closed")))]),
 ]) {
-  const response = await get(["Content-Length: 8"], "some");
+  const response = seen(await get(["Content-Length: 8"], "some"));
   const clones = [response.clone(), response.clone()];
   const cancelled = Promise.all([response.body.cancel(), clones[0].body.cancel()]);
   if (Bun.isStandaloneExecutable) await cancelled;
   show(await end(clones[1]).catch(error => error.code), await cancelled);
+}
+{
+  // The branches of tee() do wait, even those of a clone.
+  const response = seen(await get(["Content-Length: 8"], "some"));
+  const [first, second] = response.clone().body.tee();
+  const cancelled = first.cancel();
+  await new Promise(setImmediate);
+  show(Bun.peek.status(cancelled));
+  await Promise.all([cancelled, second.cancel(), response.body.cancel()]);
 }
 
 const SHAPES = [

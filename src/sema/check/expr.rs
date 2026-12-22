@@ -364,7 +364,8 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial) else {
             return;
         };
-        if !self.hir(file).is_js() || !self.is_in_cached_expression(file, e) {
+        if !self.hir(file).is_js() || self.is_unwinding() || !self.is_in_cached_expression(file, e)
+        {
             return;
         }
         let outermost = self.frames.first().map_or(serial, |frame| frame.serial);
@@ -381,6 +382,7 @@ impl<'p, 's> Checker<'p, 's> {
         let hir = self.hir(file);
         if let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial)
             && hir.is_js()
+            && !self.is_unwinding()
             && matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand)
             && hir[p].value.is_some()
             && self.is_in_cached_expression(file, hir[p].value)
@@ -924,10 +926,107 @@ impl<'p, 's> Checker<'p, 's> {
             ExprKind::String(s) | ExprKind::JsxText(s) => self.string_literal(s, true),
             _ => return None,
         };
+        self.note_checked_without_query();
+        Some(ty)
+    }
+
+    /// Leaves the same state as `enter` and `leave` would.
+    #[inline(always)]
+    pub(super) fn note_checked_without_query(&mut self) {
         self.found_cycle = false;
         self.last_enter = EnterOutcome::Entered;
         self.left_a_cycle = false;
-        Some(ty)
+    }
+
+    /// FOR SPEED: most strings and numbers are passed or assigned where any string or number will do, and their literal
+    /// types need not be created. Returns `string` or `number` if `e` is one that `pass_over_literal` can check.
+    #[inline]
+    pub(super) fn base_type_of_literal_expression(
+        &self,
+        file: FileId,
+        kind: ExprKind,
+    ) -> Option<TypeId> {
+        let base = match kind {
+            ExprKind::String(_) => TypeId::STRING,
+            ExprKind::Number(_) => TypeId::NUMBER,
+            _ => return None,
+        };
+        (self.task.file == Some(file)
+            && !self.is_type_checked
+            && !self.files().is_compile_build()
+            && self.hir(file).with_bodies.is_empty())
+        .then_some(base)
+    }
+
+    /// `checkExpression` for a literal that has a `base_type_of_literal_expression`, without its result.
+    #[inline]
+    pub(super) fn pass_over_literal(&mut self, e: ExprId) {
+        self.reset_instantiation_count();
+        self.note_checked_without_query();
+        if !self.is_rechecking() {
+            self.mark_passed_over(e);
+        }
+    }
+
+    /// `e` is in the visited file. See `literals_passed_over`.
+    #[inline]
+    pub(super) fn mark_passed_over(&mut self, e: ExprId) {
+        let word = e.idx() / 64;
+        if word >= self.literals_passed_over.len() {
+            self.literals_passed_over.resize(word + 1, 0);
+        }
+        self.literals_passed_over[word] |= 1 << (e.0 % 64);
+    }
+
+    #[inline]
+    pub(super) fn is_passed_over(&self, file: FileId, e: ExprId) -> bool {
+        let word = self.literals_passed_over.get(e.idx() / 64);
+        word.is_some_and(|word| word >> (e.0 % 64) & 1 != 0) && self.task.file == Some(file)
+    }
+
+    /// `getWidenedLiteralLikeTypeForContextualType(checkExpression(e), contextual)`. `base` is `e`'s
+    /// `base_type_of_literal_expression`.
+    fn widened_type_of_literal_expression(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        base: TypeId,
+        contextual: Option<TypeId>,
+    ) -> TypeId {
+        let may_keep_literal = tf::INSTANTIABLE | tf::STRING_LITERAL | tf::NUMBER_LITERAL;
+        if !contextual.is_some_and(|it| self.maybe_type_of_kind(it, may_keep_literal)) {
+            return base;
+        }
+        let ty = self.regular_type_of_literal_expression(file, e);
+        match contextual {
+            Some(contextual) if self.is_literal_context(ty, contextual) => ty,
+            _ => base,
+        }
+    }
+
+    /// `checkExpressionForMutableLocation` for the element `e` of an array literal that isn't in a const context. Returns
+    /// `None` if `e` has no `base_type_of_literal_expression`. FOR STACK: it isn't inlined.
+    #[inline(never)]
+    fn type_of_literal_element(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        let base = self.base_type_of_literal_expression(file, self.hir(file)[e].kind)?;
+        self.pass_over_literal(e);
+        let no_flags = ContextFlags::empty();
+        let expected = self.contextual_type(file, e, no_flags);
+        if expected.is_some_and(|c| self.is_const_type_variable(c, 0)) {
+            return Some(self.regular_type_of_literal_expression(file, e));
+        }
+        let expected = expected.map(|c| self.instantiate_contextual_type(c, file, e, no_flags));
+        Some(self.widened_type_of_literal_expression(file, e, base, expected))
+    }
+
+    /// `getRegularTypeOfLiteralType(checkExpression(e))` for a string or a number.
+    fn regular_type_of_literal_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
+        let hir = self.hir(file);
+        match hir[e].kind {
+            ExprKind::Number(n) => self.number_literal(hir.numbers[n as usize], false),
+            ExprKind::String(s) => self.string_literal(s, false),
+            _ => TypeId::UNRESOLVED,
+        }
     }
 
     /// `reportNonexistentProperty` returns immediately for a property access whose error is already
@@ -2948,8 +3047,8 @@ impl<'p, 's> Checker<'p, 's> {
             // error, and the alias is the only symbol available.
             let in_exports = (SymFlags::VALUE | SymFlags::EXPORT_VALUE) - SymFlags::ENUM_MEMBER;
             if !files.flags(sym).intersects(SymFlags::VALUE)
-                && let Ok(i) = bound.alias_idents.binary_search_by_key(&e, |alias| alias.0)
                 && !files.means(sym, in_exports)
+                && let Ok(i) = bound.alias_idents.binary_search_by_key(&e, |alias| alias.0)
             {
                 // `SymbolFlagsModuleMember`: the exports of a module or a namespace are searched
                 // without the aliases of enum members. A compiled program finds them.
@@ -3444,7 +3543,58 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `checkThisExpression`
+    #[inline(never)]
     pub(super) fn check_this_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
+        // FOR SPEED: nearly every `this` is that of a class instance.
+        if let Some(function) = self.function_directly_around(file, e)
+            && let Some(this) = self.instance_this_type_in(file, function)
+        {
+            if self.hir(file)[function].kind == FnKind::Constructor {
+                self.check_this_before_super(file, e, function, 17009);
+            }
+            return self.flow_type_of_reference(file, e, this);
+        }
+        self.check_this_expression_anywhere(file, e)
+    }
+
+    /// Returns the `this` type of a class if `function` is its constructor, or one of its instance methods, or an arrow
+    /// function in their statements, and no `this` parameter is declared.
+    pub(super) fn instance_this_type_in(
+        &mut self,
+        file: FileId,
+        mut function: FnId,
+    ) -> Option<TypeId> {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        while hir[function].kind == FnKind::Arrow
+            && let FnOwner::Expr(arrow) = bound.fns[function.idx()].owner
+        {
+            function = self.function_directly_around(file, arrow)?;
+        }
+        let FnOwner::Member(member) = bound.fns[function.idx()].owner else {
+            return None;
+        };
+        let MemberOwner::Class(class) = bound.member_owner[member.idx()] else {
+            return None;
+        };
+        if !matches!(hir[function].kind, FnKind::Method | FnKind::Constructor)
+            || hir[function].this_param.is_some()
+            || hir[member].flags.contains(Flags::STATIC)
+            || hir.is_js()
+        {
+            return None;
+        }
+        if let Some((of, last, this)) = self.last_this_type
+            && (of, last) == (file, class)
+        {
+            return Some(this);
+        }
+        let this = self.this_param(self.class_sym(file, class));
+        self.last_this_type = Some((file, class, this));
+        Some(this)
+    }
+
+    #[inline(never)]
+    fn check_this_expression_anywhere(&mut self, file: FileId, e: ExprId) -> TypeId {
         let hir = self.hir(file);
         let this = hir.node(e);
         let node = |c: &Self| c.span_of_expr(file, e);
@@ -3581,11 +3731,6 @@ impl<'p, 's> Checker<'p, 's> {
         container: Node,
     ) -> Option<TypeId> {
         let hir = self.hir(file);
-        if let Some((of, member, known)) = self.last_this_type
-            && (of, member) == (file, container)
-        {
-            return Some(known);
-        }
         if hir.kind(container).is_function_like() {
             let func = hir.function_of(container);
             let f = &hir[func];
@@ -3626,17 +3771,7 @@ impl<'p, 's> Checker<'p, 's> {
             if hir.is_static(container) {
                 return Some(self.type_of_symbol(sym));
             }
-            let this = self.intern(TypeData::ThisParam(sym));
-            // Nothing above depends on where `node` is in such a member.
-            if !hir.is_js()
-                && matches!(
-                    hir.kind(container),
-                    Kind::MethodDeclaration | Kind::Constructor
-                )
-            {
-                self.last_this_type = Some((file, container, this));
-            }
-            return Some(this);
+            return Some(self.this_param(sym));
         }
         if container != Node::FILE {
             return None;
@@ -4526,7 +4661,7 @@ impl<'p, 's> Checker<'p, 's> {
         if is_static || is_call_expression {
             constructor
         } else {
-            let this = self.intern(TypeData::ThisParam(sym));
+            let this = self.this_param(sym);
             self.type_with_this_argument(base, this)
         }
     }
@@ -4576,6 +4711,14 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 ExprKind::Missing => {
                     types.push(self.undefined_widening());
+                    flags.push(ElemFlags::REQUIRED);
+                }
+                ExprKind::String(_) | ExprKind::Number(_)
+                    if !is_const
+                        && !has_hole
+                        && let Some(ty) = self.type_of_literal_element(file, item) =>
+                {
+                    types.push(ty);
                     flags.push(ElemFlags::REQUIRED);
                 }
                 _ => {
@@ -5408,6 +5551,7 @@ impl<'p, 's> Checker<'p, 's> {
         if is_check_final && !is_interrupted {
             (self.p.context_checked).insert(&self.task, (file, func), assigned, Stored::new());
             self.context_checked_here.insert((file, func));
+            self.note_function_checked(file, func);
             if let Some(this) = assigned_this {
                 let name = (file, self.hir(file)[f.this_param].pat);
                 (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
@@ -5495,6 +5639,13 @@ impl<'p, 's> Checker<'p, 's> {
                     || !self
                         .get_inference_context(file, e)
                         .is_some_and(|level| self.inference_contexts[level].context.is_some()))
+    }
+
+    /// True if the first check of `func` hasn't begun, as far as the task sees.
+    pub(super) fn lacks_context_check(&mut self, file: FileId, func: FnId) -> bool {
+        !self.context_checking.contains(file, func)
+            && (self.p.context_checked.get(&self.task, &(file, func))).is_none()
+            && self.context_checked_under_taint(file, func).is_none()
     }
 
     /// `links.resolvedType == nil` for parameter `index` of the context-sensitive function `func`,
@@ -6518,6 +6669,7 @@ impl<'p, 's> Checker<'p, 's> {
                     cold_path();
                     return ty;
                 }
+                self.note_member_checked(file, p);
                 (self.p.literal_prop_types).rewrite(&self.task, (file, p), ty, stored)
             }
             Err(_)
@@ -6663,6 +6815,18 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let hir = self.hir(file);
         let prop = &hir[p];
+        if expr.is_some()
+            && let Some(base) = self.base_type_of_literal_expression(file, hir[expr].kind)
+            && hir.jsdoc_types.is_empty()
+            && !self.is_top_level_query()
+        {
+            self.pass_over_literal(expr);
+            if jsx_expression_around(hir, expr).is_none() && self.is_const_context(file, expr) {
+                return self.regular_type_of_literal_expression(file, expr);
+            }
+            let expected = self.instantiated_contextual_type(file, prop.value);
+            return self.widened_type_of_literal_expression(file, expr, base, expected);
+        }
         let ty = self.type_of_expr(file, expr);
         // `checkExpressionForMutableLocation`, which `checkObjectLiteralMethod` doesn't call. `checkJsxAttribute`
         // passes the initializer, and a `JsxExpression` is neither a valid argument of a const assertion nor an
@@ -7188,13 +7352,18 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getJsxNamespaceAt`. A `JSX` alias that doesn't resolve counts as absent, so this falls back
     /// to the global one.
     pub(super) fn jsx_namespace_at(&mut self, file: FileId, location: Node) -> Option<Sym> {
+        if let Some((of, namespace)) = self.implicit_jsx_namespace
+            && of == file
+        {
+            return namespace;
+        }
         let (files, hir) = (self.files(), self.hir(file));
         // `getJsxNamespaceContainerForImplicitImport`: the module that creates elements, if it
         // resolves.
-        let member = match files
+        let runtime = files
             .jsx_runtime(file)
-            .and_then(|spec| files.module_of_specifier(file, spec))
-        {
+            .and_then(|spec| files.module_of_specifier(file, spec));
+        let member = match runtime {
             Some(module) => files.module_export(module, known::JSX),
             None => {
                 let factory = if hir.kind(location) == Kind::JsxOpeningFragment {
@@ -7218,15 +7387,16 @@ impl<'p, 's> Checker<'p, 's> {
                     .and_then(|container| files.namespace_member(container, known::JSX))
             }
         };
-        if let Some(member) = member
-            && files.means(member, SymFlags::NAMESPACE)
-            && let Some(found) = files.resolve_alias_if_needed(member)
-        {
-            return Some(found);
+        let namespace = member
+            .filter(|&member| files.means(member, SymFlags::NAMESPACE))
+            .and_then(|member| files.resolve_alias_if_needed(member))
+            .or_else(|| {
+                files.resolve_alias_if_needed(files.global(known::JSX, SymFlags::NAMESPACE)?)
+            });
+        if runtime.is_some() {
+            self.implicit_jsx_namespace = Some((file, namespace));
         }
-        files
-            .global(known::JSX, SymFlags::NAMESPACE)
-            .and_then(|global| files.resolve_alias_if_needed(global))
+        namespace
     }
 
     /// `getJsxElementTypeAt`. Without a `JSX.Element` it's the error type, which is compatible with

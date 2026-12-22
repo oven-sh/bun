@@ -83,8 +83,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             spec: known::own_declaration,
             mode: ResolutionMode::None,
             path,
-            number: NOT_NUMBERED,
-            should_add_file: true,
+            file_to_add: Some(NOT_NUMBERED),
             increases_depth: false,
             package_id: None,
             is_importable: true,
@@ -250,7 +249,7 @@ pub(super) fn predicted_type_files<'r>(
     let references = loaded.references.iter();
     let references = references.map(|&(path, is_lib, _, _)| (path, is_lib));
     let imports = loaded.imports.iter().filter(|it| {
-        it.should_add_file
+        it.file_to_add.is_some()
             && it.unsupported_extension.is_none()
             && !(strings::contains(it.path, b"/node_modules/") && is_javascript_file(host, it.path))
     });

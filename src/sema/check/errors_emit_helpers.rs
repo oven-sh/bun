@@ -144,13 +144,16 @@ impl Checker<'_, '_> {
     fn emit_helpers_has_every_helper(&mut self, file: FileId) -> bool {
         let files = self.files();
         let mode = files.module(file).default_mode;
-        match files.module_of_specifier_as(file, known::tslib, mode) {
-            Some(helpers_module) => (0..u32::BITS).all(|bit| {
+        let Some(helpers_module) = files.module_of_specifier_as(file, known::tslib, mode) else {
+            return false;
+        };
+        let has_every_helper = self.module_with_every_helper == Some(helpers_module)
+            || (0..u32::BITS).all(|bit| {
                 self.emit_helpers_errors_of(helpers_module, 1 << bit)
                     .is_empty()
-            }),
-            None => false,
-        }
+            });
+        self.module_with_every_helper = has_every_helper.then_some(helpers_module);
+        has_every_helper
     }
 
     /// `checkExternalEmitHelpers` for each of `requests` of `file`, in that order. Assumes nothing has been requested

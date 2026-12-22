@@ -885,6 +885,8 @@ impl Checker<'_, '_> {
             let is_in_time =
                 |visited| files.rank_of_file(visited) <= files.rank_of_file(symbol.file);
             if !self.task.file.is_some_and(is_in_time) {
+                // A check that's in time has to get here itself.
+                self.note_error_in(file);
                 return false;
             }
             self.note_effect_on_errors_of(symbol.file);

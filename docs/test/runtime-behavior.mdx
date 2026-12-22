@@ -174,7 +174,7 @@ test("test 1", () => {
 Promise.reject(new Error("Unhandled rejection"));
 ```
 
-If a file throws at the top level, or a top-level `await` rejects, the file fails to load and none of its tests run.
+If a file throws at the top level, or a top-level `await` rejects, the file fails to load and none of its tests run. They don't run either if the async factory of a top-level module mock rejects, because they would use the real module. To run them anyway, handle the promise that `mock.module()` returns.
 
 ### Unsettled Top-Level Await
 

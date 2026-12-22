@@ -42,6 +42,8 @@ pub(crate) struct FileResponseStream {
     sendfile: Cell<Sendfile>,
 
     state: Cell<State>,
+    /// Bytes in front of a slice of a pipe, which cannot seek.
+    bytes_to_skip: Cell<usize>,
     /// For the uWS callbacks and the reader, until `finish()`.
     self_ref: Cell<Option<RefPtr<Self>>>,
 }
@@ -127,6 +129,8 @@ pub(crate) struct StartOptions {
     /// Maximum bytes to send; `None` reads to EOF. For regular files this
     /// should be `stat.size - offset` (after Range/slice clamping).
     pub length: Option<u64>,
+    /// Of a pipe, which has no `length`: how much is sent from `offset` on. `None` reads to EOF.
+    pub length_of_pipe: Option<u64>,
     pub owner: StreamOwner,
 }
 
@@ -182,6 +186,7 @@ impl FileResponseStream {
             reader: BufferedReader::init(),
             sendfile: Cell::new(Sendfile::default()),
             state: Cell::new(State::default()),
+            bytes_to_skip: Cell::new(0),
             self_ref: Cell::new(None),
         });
         owned.self_ref.set(Some(owned.clone()));
@@ -227,9 +232,15 @@ impl FileResponseStream {
             return;
         }
 
+        if opts.file_type != FileType::File {
+            this_ref.bytes_to_skip.set(opts.offset as usize);
+            let limit = (opts.length_of_pipe).map(|length| length.saturating_add(opts.offset));
+            this_ref.start_reader(opts.file_type, None, limit);
+            return;
+        }
+
         // The caller's fd can be at any position, so read its file at `offset` even when that's 0.
-        let positional =
-            opts.offset > 0 || (!this_ref.fd.0.is_owned() && opts.file_type == FileType::File);
+        let positional = opts.offset > 0 || !this_ref.fd.0.is_owned();
         this_ref.start_reader(
             opts.file_type,
             positional.then_some(opts.offset),
@@ -317,6 +328,13 @@ impl FileResponseStream {
     fn on_read_chunk(&self, chunk: &[u8], state: ReadState) -> bool {
         if self.state.get().contains(State::RESPONSE_DONE) {
             return false;
+        }
+
+        let skipped = self.bytes_to_skip.get().min(chunk.len());
+        self.bytes_to_skip.update(|count| count - skipped);
+        let chunk = &chunk[skipped..];
+        if chunk.is_empty() && skipped > 0 && state != ReadState::Eof {
+            return true;
         }
 
         let resp = self.resp.get();
@@ -427,6 +445,12 @@ impl FileResponseStream {
                     self.mode.set(Mode::Reader);
                     self.start_reader(FileType::File, Some(sf.offset), Some(sf.remain));
                     return true;
+                }
+                // The client left. Closing the socket runs `on_aborted`.
+                sys::E::EPIPE | sys::E::ECONNRESET | sys::E::ETIMEDOUT => {
+                    self.resp.get().force_close();
+                    self.fail();
+                    return false;
                 }
                 _ => {
                     self.fail();

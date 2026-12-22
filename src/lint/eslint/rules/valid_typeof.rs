@@ -98,11 +98,11 @@ impl Rule for ValidTypeof {
             ExprKind::Ident(name) if name.is("undefined") && ast_utils::is_global_reference(sibling) => {
                 let message = if self.require_string_literals { NOT_STRING } else { INVALID_VALUE };
                 let report = cx.report(sibling, message).hint("typeof returns the string \"undefined\".");
-                // ESLint's suggestion is a fix in oxlint.
+                // A fix in oxlint 1.87, but the comparison is always false without it.
                 if cx.language().is_oxlint() {
                     report
                         .help("Use `\"undefined\"` instead of `undefined`.")
-                        .fix(|fixer| fixer.replace(sibling, "\"undefined\""));
+                        .suggest_fix(|fixer| fixer.replace(sibling, "\"undefined\""));
                     return;
                 }
                 report.suggest_with(SUGGEST_STRING, &[("type", "undefined".as_bytes())], |fixer| {

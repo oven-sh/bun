@@ -57,6 +57,7 @@ const getTLSDefaultCA = $bindgen("node_tls_binding.bind.ts", "getDefaultCA");
 const setTLSDefaultCA = $bindgen("node_tls_binding.bind.ts", "setDefaultCA");
 const getDefaultCACertificateTypes = $bindgen("node_tls_binding.bind.ts", "getDefaultCACertificateTypes");
 const selectServerName = $newCppFunction("NodeTLS.cpp", "selectServerName", 2);
+const x509CertificateFromDER = $newCppFunction("NodeTLS.cpp", "x509CertificateFromDER", 1);
 let _VALID_CIPHERS_SET: Set<string> | undefined;
 function getValidCiphersSet() {
   if (!_VALID_CIPHERS_SET) {
@@ -917,13 +918,12 @@ TLSSocket.prototype.getPeerX509Certificate = function getPeerX509Certificate() {
   if (!cert || !cert.raw) {
     return this._handle?.getPeerX509Certificate?.();
   }
-  const { X509Certificate } = require("node:crypto");
   const seen = new Map();
   const toX509 = chainCert => {
     if (!chainCert || !chainCert.raw) return undefined;
     const cached = seen.get(chainCert);
     if (cached) return cached;
-    const x509 = new X509Certificate(chainCert.raw);
+    const x509 = x509CertificateFromDER(chainCert.raw);
     seen.set(chainCert, x509);
     const issuerCertificate = chainCert.issuerCertificate;
     if (issuerCertificate && issuerCertificate !== chainCert) {

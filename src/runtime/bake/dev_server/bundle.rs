@@ -376,7 +376,7 @@ impl DevServer {
         self.current_bundle = Some(CurrentBundle {
             _bv2: bv2,
             _heap: heap,
-            _ast_alloc_state: ast_alloc_state,
+            ast_alloc_state,
             timer,
             start_data,
             had_reload_event,

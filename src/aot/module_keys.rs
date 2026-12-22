@@ -96,7 +96,7 @@ fn find_form_in_build<'a>(
 }
 
 fn loader_by_name_in_build(loaders_given_to_build: &[u8], path: &[u8]) -> Loader {
-    Loader::from_file_extension(PathName::init(path).filename, |ending| {
+    let loader_of_ending = |ending: &[u8]| {
         let mut fields = bun_core::strings::split(loaders_given_to_build, b"\0");
         while let (Some(given), Some(type_attribute)) = (fields.next(), fields.next()) {
             if given == ending {
@@ -104,7 +104,12 @@ fn loader_by_name_in_build(loaders_given_to_build: &[u8], path: &[u8]) -> Loader
             }
         }
         None
-    })
+    };
+    Loader::from_file_extension(
+        PathName::init(path).filename,
+        || loaders_given_to_build.len(),
+        loader_of_ending,
+    )
     .unwrap_or_else(|| loader_by_name(path))
 }
 
@@ -144,10 +149,18 @@ fn compare_bytes(first: &[u8], second: &[u8]) -> Ordering {
 }
 
 pub fn loader_named_by_path<E: AsRef<[u8]>>(table: &[(E, Loader)], path: &[u8]) -> Option<Loader> {
-    let found = Loader::from_file_extension(PathName::init(path).filename, |extension| {
+    let loader_of_extension = |extension: &[u8]| {
         let place = table.binary_search_by(|(other, _)| compare_bytes(other.as_ref(), extension));
         place.ok().map(|index| table[index].1)
-    })
+    };
+    let found = Loader::from_file_extension(
+        PathName::init(path).filename,
+        || {
+            let lengths = table.iter().map(|(extension, _)| extension.as_ref().len());
+            lengths.max().unwrap_or(0)
+        },
+        loader_of_extension,
+    )
     .or_else(|| Loader::from_string(extension_of(path)));
     let may_be_jsonc = matches!(found, None | Some(Loader::Json));
     match may_be_jsonc && is_jsonc_file_name(PathName::init(path).filename) {

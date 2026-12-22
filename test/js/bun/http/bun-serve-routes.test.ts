@@ -1,6 +1,8 @@
 import type { BunRequest, ServeOptions, Server } from "bun";
+import { heapStats } from "bun:jsc";
 import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
 import { bunEnv, bunExe, tempDir, tls } from "harness";
+import { AsyncLocalStorage } from "node:async_hooks";
 import net from "node:net";
 import { join } from "node:path";
 
@@ -1264,6 +1266,111 @@ it("request.clone() copies a param whose name is an array index", async () => {
   });
   const res = await fetch(`${server.url}users/42`);
   expect(await res.json()).toEqual({ keys: ["0", "id"], byIndex: "zero" });
+});
+
+describe("a route's request that the store of its own body leads back to", () => {
+  const storage = new AsyncLocalStorage();
+  const count = () => heapStats().objectTypeCounts.BunRequest ?? 0;
+
+  it.each<[string, (req: Request) => Response | Promise<Response>]>([
+    ["the response has the body", req => new Response(req.body)],
+    [
+      "nothing reads the body, which is complete",
+      async req => {
+        await Bun.sleep(2);
+        void req.body;
+        return new Response("hello");
+      },
+    ],
+  ])("doesn't stay: %s", async (_, handler) => {
+    using server = Bun.serve({
+      port: 0,
+      routes: { "/:id": req => storage.run({ req }, () => handler(req)) },
+    });
+    const requests = 200;
+    const before = count();
+    for (let sent = 0; sent < requests; sent += 20) {
+      const answers = Array.from({ length: 20 }, async () => {
+        const response = await fetch(`${server.url}a`, { method: "POST", body: "hello" });
+        return response.text();
+      });
+      expect(await Promise.all(answers)).toEqual(Array(20).fill("hello"));
+    }
+    Bun.gc(true);
+    await Bun.sleep(0);
+    Bun.gc(true);
+    expect(count() - before).toBeLessThan(requests / 2);
+  });
+
+  it.each([
+    ["all", "hello"],
+    ["the first part", "he"],
+  ])("doesn't stay: the handler reads %s of a body that is still coming", async (part, text) => {
+    const sendRest = new Map<string, () => void>();
+    using server = Bun.serve({
+      port: 0,
+      routes: {
+        "/:id": req =>
+          storage.run({ req }, async () => {
+            const reader = req.body!.getReader();
+            const chunks: Uint8Array[] = [];
+            for (let read; !(read = await reader.read()).done;) {
+              chunks.push(read.value);
+              if (part !== "all") break;
+              sendRest.get(req.params.id)!();
+            }
+            return new Response(Buffer.concat(chunks));
+          }),
+      },
+    });
+    const requests = 1000;
+    const before = count();
+    for (let sent = 0; sent < requests; sent += 50) {
+      const answers = Array.from({ length: 50 }, async (_, index) => {
+        const id = String(sent + index);
+        const { promise, resolve } = Promise.withResolvers<void>();
+        sendRest.set(id, resolve);
+        const body = new ReadableStream({
+          async start(controller) {
+            controller.enqueue(Buffer.from("he"));
+            await promise;
+            controller.enqueue(Buffer.from("llo"));
+            controller.close();
+          },
+        });
+        const response = await fetch(`${server.url}${id}`, { method: "POST", body });
+        const answer = await response.text();
+        resolve();
+        return answer;
+      });
+      expect(await Promise.all(answers)).toEqual(Array(50).fill(text));
+    }
+    Bun.gc(true);
+    await Bun.sleep(0);
+    Bun.gc(true);
+    expect(count() - before).toBeLessThan(requests / 2);
+  });
+
+  it("gives its whole body to a handler that keeps only the stream", async () => {
+    const body = Buffer.alloc(1_000_000, "0123456789").toString();
+    using server = Bun.serve({
+      port: 0,
+      routes: {
+        "/:id": async req => {
+          const reader = req.body!.getReader();
+          (req as unknown) = undefined;
+          const chunks: Uint8Array[] = [];
+          for (let read; !(read = await reader.read()).done;) {
+            chunks.push(read.value);
+            Bun.gc(true);
+          }
+          return new Response(Buffer.concat(chunks));
+        },
+      },
+    });
+    const response = await fetch(`${server.url}a`, { method: "POST", body });
+    expect((await response.text()) === body).toBe(true);
+  });
 });
 
 describe.concurrent('a "/*" route for some methods falls back to the any-method routes, then to fetch', () => {

@@ -7,6 +7,7 @@ use super::compare::natural_sort_case_sensitive;
 use super::generator::{AttributesKeyword, Piece, PieceKind, Printer, Prologue};
 use super::layout::is_unchanged;
 use super::sort::stable_sort_by;
+use super::{extend_with_semicolons, semicolons_without_imports};
 use bun_lint::regex::Regex;
 use bun_lint::span::Span;
 use bun_lint::utils::node::is_builtin_module;
@@ -705,6 +706,7 @@ pub(super) fn preprocess(
         .collect();
     out.extend_from_slice(printer.code());
     let header_end = out.len();
+    let semicolons = semicolons_without_imports(model.file);
     let mut comments = model.comments.iter().enumerate().peekable();
     let mut keep = |out: &mut Vec<u8>, at: u32, to: u32| {
         let mut retained = &text[at as usize..to as usize];
@@ -724,7 +726,7 @@ pub(super) fn preprocess(
                 });
             }
         }
-        out.extend_from_slice(retained);
+        extend_with_semicolons(out, text, at..at + retained.len() as u32, &semicolons);
     };
     let mut at = from;
     for span in removed {
@@ -747,7 +749,7 @@ pub(super) fn preprocess(
     {
         return None;
     }
-    out.extend_from_slice(&text[rest_start as usize..]);
+    extend_with_semicolons(&mut out, text, rest_start..text.len() as u32, &semicolons);
     let trimmed = header_end + bun_core::strings::trim_js_whitespace_end(&out[header_end..]).len();
     out.truncate(trimmed);
     Some(out)

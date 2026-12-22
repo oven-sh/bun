@@ -240,7 +240,7 @@ impl RepositoryExt for Repository {
 
     fn try_ssh(url: &[u8]) -> Option<Vec<u8>> {
         // Do not cast explicit http(s) URLs to SSH
-        if url.starts_with(b"http") {
+        if Dependency::is_http_url(url) {
             return None;
         }
 
@@ -263,7 +263,7 @@ impl RepositoryExt for Repository {
     }
 
     fn try_https(url: &[u8]) -> Option<Vec<u8>> {
-        if url.starts_with(b"http") {
+        if Dependency::is_http_url(url) {
             return Some(url.to_vec());
         }
 
@@ -278,6 +278,20 @@ impl RepositoryExt for Repository {
             hosted_git_info::HostProvider::from_domain(&hosted[..host_end]).is_some()
         });
         Some([b"https://".as_slice(), hosted.unwrap_or(rest)].concat())
+    }
+}
+
+/// Is `url`, the `repo` of a `Repository`, on this machine?
+pub(crate) fn is_local_repository(url: &[u8]) -> bool {
+    strings::has_prefix_case_insensitive(url, b"file:")
+}
+
+/// Splits `git+<url>#<committish>`. The committish is empty if there is none.
+pub(crate) fn split_git_specifier(specifier: &[u8]) -> (&[u8], &[u8]) {
+    let specifier = specifier.strip_prefix(b"git+").unwrap_or(specifier);
+    match strings::last_index_of_char(specifier, b'#') {
+        Some(hash) => (&specifier[..hash], &specifier[hash + 1..]),
+        None => (specifier, b""),
     }
 }
 

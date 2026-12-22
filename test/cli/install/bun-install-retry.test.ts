@@ -6,6 +6,7 @@ import { access, writeFile } from "fs/promises";
 import {
   bunExe,
   bunEnv as env,
+  gitInsteadOf,
   readdirSorted,
   tempDir,
   tls,
@@ -16,7 +17,6 @@ import {
 } from "harness";
 import { connect, createServer, type AddressInfo } from "net";
 import { dirname, join } from "path";
-import { pathToFileURL } from "url";
 import { constants, gzipSync } from "zlib";
 import {
   dummyAfterAll,
@@ -1844,6 +1844,8 @@ describe.concurrent("a locked optional dependency whose source cannot be read ag
     let spec: string;
     let other: string;
     let source: string | undefined;
+    const repositoryUrl = "https://git.example.com/repo.git";
+    let insteadOf = {};
     switch (kind) {
       case "tarball URL":
         spec = `${origin}/t/url-dep-1.0.0.tgz`;
@@ -1861,7 +1863,8 @@ describe.concurrent("a locked optional dependency whose source cannot be read ag
         await git(source, "add", ".");
         // The machine's config can ask for signed commits.
         await git(source, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "first");
-        spec = `git+${pathToFileURL(source)}`;
+        spec = `git+${repositoryUrl}`;
+        insteadOf = gitInsteadOf({ [repositoryUrl]: source });
         other = `${spec}#other`;
         break;
       case "file: tarball":
@@ -1901,6 +1904,7 @@ describe.concurrent("a locked optional dependency whose source cannot be read ag
         env: {
           ...env,
           ...gitEnv,
+          ...insteadOf,
           BUN_INSTALL_CACHE_DIR: undefined,
           BUN_CONFIG_HTTP_RETRY_COUNT: "0",
           GITHUB_API_URL: origin,
@@ -2447,7 +2451,7 @@ describe.concurrent("a locked optional dependency whose source cannot be read ag
   it("git: a ref that the repository no longer has does not keep the package", async () => {
     using p = await project("git");
     await git(p.path("repo"), "branch", "next");
-    await p.declare(`git+${pathToFileURL(p.path("repo"))}#next`);
+    await p.declare(`${p.spec}#next`);
     await p.install();
     await git(p.path("repo"), "branch", "-D", "next");
     expect(await p.run("update")).toMatchObject({

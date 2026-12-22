@@ -1551,13 +1551,19 @@ String requesterForRequire(JSCommonJSModule* target, const String& written)
     return requirer && (compiledModuleOf(requirer) || requirer->isCreatedByImageCode) ? AOT::compiledCodeRequester() : written;
 }
 
+bool requiresFilesFromDisk(JSValue requirer)
+{
+    if (!keepsFilesFromCodeFromDisk())
+        return false;
+    auto* module = dynamicDowncast<JSCommonJSModule>(requirer);
+    return module && !compiledModuleOf(module) && !module->isCreatedByImageCode;
+}
+
 std::optional<bool> willResolveName(JSGlobalObject* globalObject, JSValue requirer)
 {
     if (!keepsFilesFromCodeFromDisk())
         return std::nullopt;
-    auto* module = dynamicDowncast<JSCommonJSModule>(requirer);
-    bool isCodeFromDisk = module && !compiledModuleOf(module) && !module->isCreatedByImageCode;
-    return Bun__AOT__setResolvesForCodeFromDisk(globalObject, isCodeFromDisk);
+    return Bun__AOT__setResolvesForCodeFromDisk(globalObject, requiresFilesFromDisk(requirer));
 }
 
 void didResolveName(JSGlobalObject* globalObject, bool previous)
@@ -1601,11 +1607,6 @@ void didCreateRequireOfCompiledModule(JSObject* require)
         module->isCreatedByImageCode = true;
 }
 
-static bool isRequireFunctionOf(Zig::GlobalObject* globalObject, JSCommonJSModule* module, JSValue function)
-{
-    return boundModuleOf(function) == module && uncheckedDowncast<JSBoundFunction>(function)->targetFunction() == globalObject->requireFunctionUnbound();
-}
-
 static JSCell* ensureResolveFunction(JSGlobalObject* realm, JSObject* requirer, JSCell* cachedOrNull)
 {
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(realm);
@@ -1617,12 +1618,12 @@ static JSCell* ensureResolveFunction(JSGlobalObject* realm, JSObject* requirer, 
     return JSBoundFunction::create(vm, globalObject, unbound, requirer, ArgList(), 1, Bun::commonStrings(vm).resolveString(), makeSource("resolve"_s, SourceOrigin(), SourceTaintedOrigin::Untainted));
 }
 
-// As in an uncompiled run, evaluating a module replaces what the program stored in `module.require`.
+// A compiled file doesn't call what a loader of the program stored in its `module.require`, so it is replaced.
 static JSObject* attachRequireFunction(VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* module, JSString* path)
 {
     const Identifier& requireName = WebCore::clientData(vm)->builtinNames().requirePublicName();
     JSValue ownRequire = module->getDirect(vm, requireName);
-    if (ownRequire && isRequireFunctionOf(globalObject, module, ownRequire))
+    if (ownRequire && module->isOwnRequireFunction(globalObject, ownRequire))
         return asObject(ownRequire);
     auto scope = DECLARE_THROW_SCOPE(vm);
     String pathText = path->value(globalObject);
@@ -2568,7 +2569,7 @@ bool isFileInExecutable(const String& path)
 
 JSValue errorIfHostObjectOutsideImageIsRefused(JSGlobalObject* globalObject, ErrorCode code, const String& path)
 {
-    if (!hasCompiledModules() || !AOT::rejectsUncompiledHostObjects(globalObject))
+    if (!hasCompiledModules() || (isBunTest && runsCompiledModules()) || !AOT::rejectsUncompiledHostObjects(globalObject))
         return {};
     return createNotInExecutableError(globalObject, code, path, NotInExecutable::HostObject);
 }
@@ -2779,20 +2780,6 @@ extern "C" void Bun__AOT__forEachCountedFile(JSC::VM* vm, void* context, void (*
         CString bytes = makeUTF8CString(description);
         each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, { counts.data(), counts.size() });
     });
-}
-
-// For `bun test --aot` over several programs, on the thread of the VM.
-extern "C" void Bun__AOT__forEachFirstLoad(JSC::VM* vm, void* context, void (*each)(void* context, BunAOTBytes path, bool wasSynchronous))
-{
-    JSC::AOT::forEachFirstLoad(*vm, [&](const String& path, bool wasSynchronous) {
-        CString bytes = makeUTF8CString(path);
-        each(context, BunAOTBytes { byteCast<uint8_t>(bytes.span().data()), bytes.length() }, wasSynchronous);
-    });
-}
-
-extern "C" void Bun__AOT__noteFirstLoadInEarlierProcess(JSC::JSGlobalObject* globalObject, BunAOTBytes path, bool wasSynchronous)
-{
-    JSC::AOT::recordFirstLoadFromEarlierProcess(globalObject->vm(), String::fromUTF8(std::span<const uint8_t> { path.ptr, path.len }), wasSynchronous);
 }
 
 extern "C" JSC::EncodedJSValue Bun__AOT__errorIfCodeOutsideImageIsRefused(JSC::JSGlobalObject* globalObject, Bun::ErrorCode code, const BunString* path)

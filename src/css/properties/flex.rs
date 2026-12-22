@@ -613,6 +613,12 @@ impl FlexHandler {
                 if context.targets.browsers.is_some() {
                     self.preferred_size = None;
                 }
+                if self.basis.as_ref().is_some_and(|basis| basis.0 != val.0)
+                    && let Some(browsers) = &context.targets.browsers
+                    && !val.0.is_compatible(browsers)
+                {
+                    self.flush(dest, context);
+                }
                 property_helper!(basis, &val.0, &val.1);
             }
             Property::FlexPreferredSize(val) => property_helper!(preferred_size, &val.0, &val.1),
@@ -622,6 +628,16 @@ impl FlexHandler {
                     self.flex_positive = None;
                     self.flex_negative = None;
                     self.preferred_size = None;
+                }
+                if (self.grow.is_some() || self.shrink.is_some() || self.basis.is_some())
+                    && self
+                        .basis
+                        .as_ref()
+                        .is_none_or(|basis| basis.0 != val.0.basis)
+                    && let Some(browsers) = &context.targets.browsers
+                    && !val.0.basis.is_compatible(browsers)
+                {
+                    self.flush(dest, context);
                 }
                 maybe_flush!(grow, &val.0.grow, &val.1);
                 maybe_flush!(shrink, &val.0.shrink, &val.1);

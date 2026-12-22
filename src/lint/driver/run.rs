@@ -1849,6 +1849,9 @@ impl Run<'_> {
             github_annotations: environment.is_github_action && tool == Tool::Eslint,
             found: counts,
             fixed,
+            only_fixes: (options.fix || options.fix_dry_run)
+                && !options.fix_suggestions
+                && !options.fix_dangerously,
             saved_suppressions: suppressed.saved,
             run: format::oxlint::Run {
                 files,

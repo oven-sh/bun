@@ -614,6 +614,17 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_isMemoryPressureWatcherInstalled, (JSC::JSGl
     return JSValue::encode(jsBoolean(Bun__MemoryPressure__isInstalled(defaultGlobalObject(globalObject))));
 }
 
+JSC_DEFINE_HOST_FUNCTION(jsFunction_objectOfThisVM, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    // A thread runs one VM, and the two end together, so nothing frees this.
+    static thread_local JSC::Strong<JSC::JSObject>* object;
+    if (!object) {
+        auto& vm = globalObject->vm();
+        object = new JSC::Strong<JSC::JSObject>(vm, JSC::constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure()));
+    }
+    return JSValue::encode(object->get());
+}
+
 #if !OS(WINDOWS)
 static void* spawnThreadsForTestingEntry(void* arg)
 {

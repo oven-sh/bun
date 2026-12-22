@@ -257,6 +257,270 @@ fn function_that_may_read_this_makes_the_object_a_value() {
     assert_eq!(describe(&files), ["main.cjs: value []", "a.cjs: value []"]);
 }
 
+fn keeps_the_other_export_of(called: &str) -> bool {
+    let main = "import * as ns from './a.mjs'; console.log(ns.f(1));";
+    let library = format!("{called}\nclass Unused {{}}\nexport {{ Unused }};");
+    let lines = describe(&[("main.mjs", main), ("a.mjs", &library)]);
+    assert!(lines[1].starts_with("a.mjs: ES ["), "{lines:?}");
+    !lines[1].contains("class Unused {}")
+}
+
+#[test]
+fn function_called_off_a_namespace_that_cannot_see_it_keeps_no_other_export() {
+    for called in [
+        "export function f() { return 1; }",
+        "function g() { return 1; } export const f = g;",
+        "const g = () => 1; export { g as f };",
+        "export const f = typeof missing === 'string' ? () => 1 : function () { return 2; };",
+        "const same = it => it; export const f = same(() => 1);",
+        "const same = (a, it) => it; const g = () => 1; export const f = same(0, g);",
+        "const wrap = g => function () { return g(); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g(...arguments); }; export const f = wrap(wrap(() => 1));",
+        "const wrap = g => { if (!g) return null; return () => g(); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(() => 1);",
+        "const wrap = (g, h) => function (...all) { return g.apply(this, all); }; export const f = wrap(n => n);",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(function () { return 1; });",
+        "const wrap = g => function () { return (() => g.call(this))(); }; export const f = wrap(() => 1);",
+        "function memoize(make, resolve) { if (typeof make !== 'function' || resolve != null && typeof resolve !== 'function') throw 1; const it = function () { const key = resolve ? resolve.apply(this, arguments) : arguments[0]; if (it.cache.has(key)) return it.cache.get(key); const made = make.apply(this, arguments); it.cache.set(key, made); return made; }; it.cache = new Map(); return it; } export const f = memoize(n => n);",
+        "export const f = Object.assign(() => 1, { n: 1 });",
+        "export let f; f = () => 1;",
+        "export let f = () => 1; globalThis.start = () => { f = () => 2; };",
+        "const make = () => ({ g: () => 1, f: () => 2 }); export const { f } = make();",
+        "function make() { const g = () => 1; return { f: g, n: 1 }; } const { f } = make(); export { f };",
+    ] {
+        assert!(!keeps_the_other_export_of(called), "{called}");
+    }
+}
+
+#[test]
+fn function_called_off_a_namespace_that_may_see_it_keeps_every_export() {
+    let wrap = "const wrap = (g, h) => function () { return g.call(this, h); };";
+    for called in [
+        "export function f() { return this; }",
+        "function g() { return this; } export const f = g;",
+        "export const f = typeof missing === 'string' ? () => 1 : function () { return this; };",
+        "export const f = (() => function () { return [this]; })();",
+        "const same = it => it; export const f = same(function () { return this; });",
+        "export const f = globalThis.f;",
+        "export let f = () => 1; globalThis.change = g => { f = g; };",
+        "export let f = () => 1; f = function () { return this; };",
+        "export let f = () => 1; [f] = [globalThis.f];",
+        "const make = () => ({ f() { return this; } }); export const { f } = make();",
+        "const make = () => ({ f: () => 1, ...globalThis.g }); export const { f } = make();",
+        "const make = () => ({ get f() { return globalThis.f; } }); export const { f } = make();",
+        "const make = () => ({}); export const { toString: f } = make();",
+        "export const f = Object.assign(function () { return this; }, { n: 1 });",
+        "const wrap = g => function () { return g(this); }; export const f = wrap(() => 1);",
+        "const wrap = g => { g = globalThis.g; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = (g = globalThis.g) => function () { return g.call(this); }; export const f = wrap();",
+        "const wrap = (...g) => function () { return g[0].call(this); }; export const f = wrap(() => 1);",
+        "const wrap = (a, g) => function () { return g.call(this); }; export const f = wrap(...[0, globalThis.g]);",
+        "const wrap = g => { for (const key of ['call']) g[key] = globalThis.g; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { globalThis.change(g); return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { globalThis.changed = { g }; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { const h = g || 1; globalThis.change(h); return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => { if (g == globalThis.text) return 1; return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = function (g) { globalThis.change(arguments); return function () { return g.call(this); }; }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(this, globalThis.change(g)); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { globalThis.seen = this; return g.call(this); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(0, this); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.bind(this)(); }; export const f = wrap(() => 1);",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(function g() { g.call = globalThis.g; });",
+        "const wrap = g => function () { return g.call(this); }; export const f = wrap(function () { return this; });",
+    ] {
+        assert!(keeps_the_other_export_of(called), "{called}");
+    }
+    for (beside, called) in [
+        (
+            "const g = () => 1; for (const key of ['call']) g[key] = globalThis.g;",
+            "wrap(g)",
+        ),
+        ("", "wrap(function () { return this; })"),
+        ("", "wrap(globalThis.g)"),
+        ("const g = () => 1; g.call = globalThis.g;", "wrap(g)"),
+        (
+            "const g = () => 1; Object.assign(g, { call: globalThis.g });",
+            "wrap(g)",
+        ),
+        (
+            "const g = () => 1; globalThis.copy(g, { call: globalThis.g });",
+            "wrap(g)",
+        ),
+        (
+            "const g = () => 1; const own = { call: globalThis.g }; globalThis.copy(g, own);",
+            "wrap(g)",
+        ),
+        (
+            "const g = () => 1; globalThis.define(g, 'call', globalThis.g);",
+            "wrap(g)",
+        ),
+        ("", "wrap({ call: globalThis.g })"),
+        (
+            "const g = () => 1; globalThis.load(module => { module.exports = g; module.exports.call = globalThis.g; });",
+            "wrap(g)",
+        ),
+        ("class G { static call() {} }", "wrap(G)"),
+        (
+            "const g = () => 1; g.init = function () { this.call = globalThis.g; }; g.init();",
+            "wrap(g)",
+        ),
+        (
+            "const make = () => { const g = {}; g.call = globalThis.g; return g; };",
+            "wrap(make())",
+        ),
+    ] {
+        let called = format!("{wrap} {beside} export const f = {called};");
+        assert!(keeps_the_other_export_of(&called), "{called}");
+    }
+}
+
+/// What is left out of `a.mjs`, which the function `load` of `load.mjs` loads, beside `b.mjs`.
+fn describe_module_given_out(load: &str, files: &[(&str, &str)]) -> String {
+    let library = "export function used() { return 1; }\nclass Unused {}\nexport { Unused };";
+    let all = [
+        files,
+        &[("load.mjs", load), ("a.mjs", library), ("b.mjs", library)],
+    ]
+    .concat();
+    let lines = describe(&all);
+    let found = lines.iter().find(|line| line.starts_with("a.mjs: "));
+    found.expect("a.mjs is a file of the program").clone()
+}
+
+#[test]
+fn module_that_a_function_gives_to_other_files_keeps_the_names_that_they_read() {
+    let load = "export const load = () => import('./a.mjs');";
+    let required = "export const load = () => require('./a.mjs');";
+    let all = "export const load = () => Promise.all([import('./b.mjs'), import('./a.mjs')]);";
+    let kept = "let started; const all = () => Promise.all([import('./b.mjs'), import('./a.mjs')]);\n\
+        export function load() { return (started ??= all()); }";
+    let mut kept_whole = Vec::new();
+    for (load, main) in [
+        (load, "const a = await load(); console.log(a.used());"),
+        (load, "load().then(({ used }) => console.log(used()));"),
+        (load, "await load();"),
+        (required, "console.log(load().used());"),
+        (required, "const { used } = load(); console.log(used());"),
+        (
+            all,
+            "const [b, a] = await load(); console.log(a.used(), b.used());",
+        ),
+        (all, "await load();"),
+        (
+            kept,
+            "const started = load(); const [, { used }] = await started; console.log(used());",
+        ),
+    ] {
+        let main = format!("import {{ load }} from './load.mjs'; {main}");
+        let described = describe_module_given_out(load, &[("main.mjs", &main)]);
+        if described != "a.mjs: ES [class Unused {}]" {
+            kept_whole.push(format!("{load} {main}"));
+        }
+    }
+    let barrel = "export { load } from './load.mjs';";
+    let off_namespace = "import * as ns from './load.mjs'; console.log((await ns.load()).used());";
+    let under_another_name =
+        "import { load as again } from './barrel.mjs'; console.log((await again()).used());";
+    let both = "import * as ns from './load.mjs'; import './c.mjs'; console.log((await ns.load()).used());";
+    for files in [
+        vec![("main.mjs", off_namespace)],
+        vec![("main.mjs", under_another_name), ("barrel.mjs", barrel)],
+        vec![
+            ("main.mjs", both),
+            ("c.mjs", under_another_name),
+            ("barrel.mjs", barrel),
+        ],
+    ] {
+        if describe_module_given_out(load, &files) != "a.mjs: ES [class Unused {}]" {
+            kept_whole.push(format!("{files:?}"));
+        }
+    }
+    assert_eq!(kept_whole, Vec::<String>::new());
+}
+
+#[test]
+fn module_that_a_function_gives_to_other_files_stays_whole_where_the_object_goes_out_of_sight() {
+    let load = "export const load = () => import('./a.mjs');";
+    let import = "import { load } from './load.mjs'; console.log((await load()).used());";
+    let mut left_out = Vec::new();
+    for (load, main) in [
+        (load, "globalThis.object = await load();"),
+        (load, "console.log(Object.keys(await load()));"),
+        (
+            load,
+            "const a = await load(); console.log(a[process.argv[2]]);",
+        ),
+        (
+            load,
+            "const { used, ...rest } = await load(); console.log(used(), rest);",
+        ),
+        (load, "globalThis.load = load;"),
+        (load, "console.log([load].map(it => it()));"),
+        (load, "const again = load; console.log(await again());"),
+        (load, "console.log(await import('./load.mjs'));"),
+        (load, "import * as ns from './load.mjs'; console.log(ns);"),
+        (
+            load,
+            "import * as ns from './load.mjs'; globalThis.object = ns.load();",
+        ),
+        (
+            load,
+            "import * as ns from './load.mjs'; globalThis.load = ns.load;",
+        ),
+        (
+            load,
+            "const { load: again } = await import('./load.mjs'); console.log(await again());",
+        ),
+        (
+            load,
+            "import('./load.mjs').then(({ load: again }) => again()).then(console.log);",
+        ),
+        (load, "console.log(await require('./load.mjs').load());"),
+        (
+            load,
+            "const { load: again } = require('./load.mjs'); console.log(await again());",
+        ),
+        (load, "console.log(await eval('load()'));"),
+        (
+            "export const load = () => import('./a.mjs'); globalThis.load = load;",
+            "",
+        ),
+        (
+            "export let load = () => import('./a.mjs'); globalThis.change = it => { load = it; };",
+            "",
+        ),
+        (
+            "export function* load() { yield import('./a.mjs'); }",
+            "console.log(load().next());",
+        ),
+        (
+            "const load = () => import('./a.mjs'); export default { load };",
+            "",
+        ),
+    ] {
+        let main = match load.contains("export default") {
+            true => {
+                "import it from './load.mjs'; console.log((await it.load()).used());".to_owned()
+            }
+            false => format!("{import} {main}"),
+        };
+        let described = describe_module_given_out(load, &[("main.mjs", &main)]);
+        if described != "a.mjs: ES []" {
+            left_out.push(format!("{described} {load} {main}"));
+        }
+    }
+    assert_eq!(left_out, Vec::<String>::new());
+    let main = format!("{import} import './c.mjs';");
+    for other in [
+        "import { load } from './load.mjs'; globalThis.object = load();",
+        "import { load } from './load.mjs'; export const again = () => load(); globalThis.again = again;",
+    ] {
+        let files = [("main.mjs", main.as_str()), ("c.mjs", other)];
+        let described = describe_module_given_out(load, &files);
+        assert_eq!(described, "a.mjs: ES []", "{other}");
+    }
+}
+
 #[test]
 fn file_that_only_a_function_requires_that_nothing_calls_is_left_out() {
     let files = [

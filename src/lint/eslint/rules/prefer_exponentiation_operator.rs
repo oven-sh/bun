@@ -3,6 +3,7 @@ use bun_lint_oxlint::ast_util::{
     PRECEDENCE_EXPONENTIATION, as_member_expression, get_precedence_without_parentheses, parent_node,
 };
 use bun_lint::utils::eslint_utils::{ReferenceTracker, TraceMap};
+use bun_lint::utils::ts_utils::is_start_of_arrow_function_body_needing_parentheses;
 
 /// Disallow the use of `Math.pow` in favor of the `**` operator.
 pub struct PreferExponentiationOperator;
@@ -147,6 +148,9 @@ fn fix<'a>(fixer: Fixer<'a>, node: Expr<'a>, call: Call<'a>) -> Option<Fix> {
                 && first.is("async")
                 && file.token_after(first).is_some_and(|second| second.is_keyword("function"));
     }
+    // The body of `() => Math.pow({}, a)` would be a block. ESLint's fix doesn't handle that.
+    should_parenthesize_all |= !should_parenthesize_base
+        && is_start_of_arrow_function_body_needing_parentheses(node, &first_token_of_base);
 
     let (mut prefix, mut suffix) = ("", "");
     if !should_parenthesize_all {

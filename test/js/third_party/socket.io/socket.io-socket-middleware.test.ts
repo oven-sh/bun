@@ -1,17 +1,15 @@
-// TODO: uncomment when Blob bug in isBinary is fixed
-
 import { describe, expect, it } from "bun:test";
 import { Server } from "socket.io";
 
 import { createClient, fail, success } from "./support/util.ts";
 
 describe("socket middleware", () => {
-  it.skip("should call functions", done => {
+  it("should call functions", done => {
     const io = new Server(0);
     const clientSocket = createClient(io, "/", { multiplex: false });
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), clientSocket);
-    }, 200);
+    }, 4_000);
 
     clientSocket.emit("join", "woot");
 
@@ -54,12 +52,12 @@ describe("socket middleware", () => {
     });
   });
 
-  it.skip("should pass errors", done => {
+  it("should pass errors", done => {
     const io = new Server(0);
     const clientSocket = createClient(io, "/", { multiplex: false });
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), clientSocket);
-    }, 200);
+    }, 4_000);
 
     clientSocket.emit("join", "woot");
 

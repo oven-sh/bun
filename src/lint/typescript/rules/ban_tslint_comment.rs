@@ -1,4 +1,5 @@
 use bun_core::strings;
+use bun_lint::fix::Removal;
 use bun_lint::prelude::*;
 
 /// Disallow `// tslint:<rule-flag>` comments.
@@ -39,9 +40,27 @@ fn to_text(comment: Token) -> Vec<u8> {
     text
 }
 
+/// The comment, with the spaces around it if it ends the line.
+fn span_after_code(text: &[u8], comment: Token) -> Span {
+    let removal = Removal::of(text, comment.span());
+    match removal.line_break {
+        Some(_) => removal.with_spaces,
+        None => comment.span(),
+    }
+}
+
+/// True if there's code before `comment` on its line. Upstream's fix also removes the line break after it, which joins
+/// the two lines: `return // tslint:disable-line` would return what's on the next one.
+fn is_after_code<'a>(file: &'a File<'a>, comment: Token<'a>) -> bool {
+    file.token_before(comment).is_some_and(|it| {
+        !strings::contains_char(file.slice(it.span().between(comment.span())), b'\n')
+    })
+}
+
 impl Rule for BanTslintComment {
     const META: Meta = Meta::typescript("ban-tslint-comment", Kind::Suggestion)
         .fixable(Fixable::Code)
+        .changes_comments()
         .presets(Presets::STYLISTIC);
     const ON: On = On::new().finish();
     type State<'a> = ();
@@ -66,25 +85,43 @@ impl Rule for BanTslintComment {
             // and its fix removes the same range.
             if cx.language().is_oxlint() {
                 let has_line_break = cx.text().get(comment.end() as usize) == Some(&b'\n');
-                let full_comment = Span::new(comment.start(), comment.end() + u32::from(has_line_break));
+                let full_comment =
+                    Span::new(comment.start(), comment.end() + u32::from(has_line_break));
+                let removed = if is_after_code(cx.file(), comment) {
+                    span_after_code(cx.text(), comment)
+                } else {
+                    full_comment
+                };
                 cx.report(full_comment, COMMENT_DETECTED)
                     .data("text", strings::trim_js_whitespace(comment.comment_value()))
-                    .fix(|fixer| fixer.remove(full_comment));
+                    .fix(|fixer| fixer.remove(removed));
                 continue;
             }
-            cx.report(comment, COMMENT_DETECTED).data("text", to_text(comment)).fix(|fixer| {
-                let file = fixer.file();
-                let (start, end) = (file.position(comment.start()), file.position(comment.end()));
-                let range_start = file.offset(Position {
-                    line: start.line,
-                    column: start.column.saturating_sub(1),
+            cx.report(comment, COMMENT_DETECTED)
+                .data("text", to_text(comment))
+                .fix(|fixer| {
+                    let file = fixer.file();
+                    if is_after_code(file, comment) && (comment.end() as usize) < file.text().len()
+                    {
+                        return fixer.remove(span_after_code(file.text(), comment));
+                    }
+                    let (start, end) =
+                        (file.position(comment.start()), file.position(comment.end()));
+                    let range_start = file.offset(Position {
+                        line: start.line,
+                        column: start.column.saturating_sub(1),
+                    });
+                    // Also remove the character after the comment. The range ends one past the comment even at the end of
+                    // the text. Upstream removes that character even if it's code.
+                    let range_end = file.offset(end);
+                    let after = match file.token_after(comment) {
+                        Some(next) if next.start() == comment.end() => 0,
+                        _ => strings::wtf8_codepoint_at(file.text(), range_end as usize)
+                            .1
+                            .max(1),
+                    };
+                    fixer.remove(Span::new(range_start, range_end + after as u32))
                 });
-                // Also remove the character after the comment. The range ends one past the comment even at the end of
-                // the text.
-                let range_end = file.offset(end);
-                let after = strings::wtf8_codepoint_at(file.text(), range_end as usize).1.max(1);
-                fixer.remove(Span::new(range_start, range_end + after as u32))
-            });
         }
     }
 }

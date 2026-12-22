@@ -1045,6 +1045,33 @@ int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd) {
     return bsd_would_block() ? LIBUS_QUEUED_INPUT_NONE : LIBUS_QUEUED_INPUT_ERROR;
 }
 
+#ifdef _WIN32
+/* SIO_TCP_INFO and TCP_INFO_v0. mstcpip.h has them only for a build whose NTDDI_VERSION is at least Windows 10 1703. */
+#define LIBUS_SIO_TCP_INFO _WSAIORW(IOC_VENDOR, 39)
+struct us_windows_tcp_info {
+    int state;
+    ULONG mss;
+    ULONG64 connection_time_ms;
+    BOOLEAN timestamps_enabled;
+    ULONG rtt_us;
+    ULONG min_rtt_us;
+    ULONG bytes_in_flight;
+    ULONG congestion_window;
+    ULONG send_window;
+    ULONG receive_window;
+    ULONG receive_buffer;
+    ULONG64 bytes_out;
+    ULONG64 bytes_in;
+    ULONG bytes_reordered;
+    ULONG bytes_retransmitted;
+    ULONG fast_retransmits;
+    ULONG duplicate_acks_in;
+    ULONG timeout_episodes;
+    UCHAR syn_retransmits;
+};
+static_assert(sizeof(struct us_windows_tcp_info) == 88, "TCP_INFO_v0 has 88 bytes");
+#endif
+
 int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
     int bytes = 0;
 #if defined(__linux__)
@@ -1054,9 +1081,30 @@ int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd) {
     getsockopt(fd, SOL_SOCKET, SO_NWRITE, &bytes, &length);
 #elif defined(__FreeBSD__)
     ioctl(fd, FIONWRITE, &bytes);
+#elif defined(_WIN32)
+    /* Windows doesn't say how much it has queued. Nothing is in flight while the peer's window is closed, and that is when the rest waits. */
+    DWORD version = 0;
+    DWORD length = 0;
+    struct us_windows_tcp_info info;
+    if (WSAIoctl(fd, LIBUS_SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &length, NULL, NULL) == 0) {
+        bytes = info.bytes_in_flight > 0 || info.send_window < info.mss;
+    }
 #endif
     return bytes > 0;
 }
+
+#ifdef _WIN32
+int bsd_has_delivered(LIBUS_SOCKET_DESCRIPTOR fd, uint64_t sent) {
+    DWORD version = 0;
+    DWORD length = 0;
+    struct us_windows_tcp_info info;
+    if (WSAIoctl(fd, LIBUS_SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &length, NULL, NULL) != 0) {
+        return 0;
+    }
+    /* What waits behind a closed window is not in flight, and has not been sent out either. */
+    return info.bytes_out >= sent + info.bytes_in_flight + info.bytes_retransmitted;
+}
+#endif
 
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd) {
 #if defined(__linux__)
@@ -1938,6 +1986,40 @@ int bsd_bind_udp_fd(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr *addr, int
     return 0;
 }
 
+#ifdef __APPLE__
+static int bsd_bind_error(LIBUS_SOCKET_DESCRIPTOR fd, const struct sockaddr_in6 *addr) {
+    return bind(fd, (const struct sockaddr *) addr, sizeof(*addr)) == 0 ? 0 : errno;
+}
+
+/* macOS picks a port for a dual-stack socket without a look at IPv4 sockets, and one that has the port already
+ * gets what is sent there over IPv4. The port that it picks for an IPv4 socket is free for both.
+ * Returns 0 or the error. */
+static int bsd_bind_dual_stack_to_free_port(LIBUS_SOCKET_DESCRIPTOR fd, struct sockaddr_in6 *addr) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        us_fd_t holder{bsd_create_socket(AF_INET, SOCK_DGRAM, 0, NULL)};
+        struct sockaddr_in picked = {};
+        picked.sin_len = sizeof(picked);
+        picked.sin_family = AF_INET;
+        socklen_t length = sizeof(picked);
+        if (!holder || bind(holder.get(), (struct sockaddr *) &picked, length) != 0
+            || getsockname(holder.get(), (struct sockaddr *) &picked, &length) != 0) {
+            break;
+        }
+        addr->sin6_port = picked.sin_port;
+        /* The holder keeps the port from other processes meanwhile. If it is in the way itself, it goes first. */
+        if (bsd_bind_error(fd, addr) == 0) {
+            return 0;
+        }
+        holder = {};
+        if (bsd_bind_error(fd, addr) == 0) {
+            return 0;
+        }
+    }
+    addr->sin6_port = 0;
+    return bsd_bind_error(fd, addr);
+}
+#endif
+
 us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *error, int *dns_error) {
     bsd_winsock_ensure();
     bsd_addrinfo_ptr result;
@@ -1985,6 +2067,17 @@ us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *erro
 #endif
 
     bsd_apply_udp_recv_options(listenFd.get(), listenAddr->ai_family, options);
+
+#ifdef __APPLE__
+    if (port == 0 && listenAddr->ai_family == AF_INET6 && !(options & LIBUS_SOCKET_IPV6_ONLY)
+        && IN6_IS_ADDR_UNSPECIFIED(&((struct sockaddr_in6 *) listenAddr->ai_addr)->sin6_addr)) {
+        if (int bind_error = bsd_bind_dual_stack_to_free_port(listenFd.get(), (struct sockaddr_in6 *) listenAddr->ai_addr)) {
+            *error = bind_error;
+            return {};
+        }
+        return listenFd;
+    }
+#endif
 
     /* We bind here as well */
     if (bind(listenFd.get(), listenAddr->ai_addr, (socklen_t) listenAddr->ai_addrlen)) {

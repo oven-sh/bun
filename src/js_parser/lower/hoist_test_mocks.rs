@@ -7,6 +7,7 @@ use bun_ast::runtime::TestRunRole;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Ref, S, Stmt};
 use bun_collections::VecExt;
+use bun_core::strings;
 
 use crate::p::P;
 use crate::parser::{Jest, RefMap};
@@ -29,6 +30,19 @@ impl MockApi {
 
 pub(crate) use bun_ast::import_record::is_test_module;
 
+fn is_ascii_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
+}
+
+fn ascii_tail(text: &[u8]) -> &[u8] {
+    let length = text
+        .iter()
+        .rev()
+        .take_while(|&&it| is_ascii_name_byte(it))
+        .count();
+    &text[text.len() - length..]
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum MockHoistOrder {
     BeforeHoisted,
@@ -37,7 +51,7 @@ pub(crate) enum MockHoistOrder {
     InPlace,
 }
 
-impl<'a, const TS: bool> P<'a, '_, TS> {
+impl<'a> P<'a, '_> {
     /// Picks the transpiler cache key, so `bun test` and `bun run` have to compute the same answer.
     pub(crate) fn uses_test_api(&self) -> bool {
         self.has_hoisted_mock_stmt
@@ -221,6 +235,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             return None;
         }
         self.did_apply_test_feature = true;
+        self.collect_numbered_names();
 
         let mut exported = RefMap::default();
         for stmt in stmts {
@@ -275,28 +290,64 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             return MockHoistOrder::InPlace;
         }
 
-        if import.star_name_loc.is_empty() && bindings().next().is_some() {
-            self.temp_ref_count += 1;
-            let namespace = &mut self.symbols[import.namespace_ref.inner_index() as usize];
-            namespace.original_name = bun_alloc::arena_format!(
-                in self.arena,
-                "{}${}",
-                bstr::BStr::new(namespace.original_name),
-                self.temp_ref_count
-            )
-            .into_bump_str()
-            .as_bytes();
+        let mut namespace_ref = import.namespace_ref;
+        if bindings().next().is_some() {
+            let name = self.symbols[namespace_ref.inner_index() as usize].original_name;
+            let name = self.generated_namespace_name(name);
+            if import.star_name_loc.is_empty() {
+                self.symbols[namespace_ref.inner_index() as usize].original_name = name;
+            } else {
+                // `ns` of `import a, * as ns` can mean something else where `a` is read.
+                namespace_ref = self.new_symbol(js_ast::symbol::Kind::Other, name);
+                VecExt::append(&mut self.module_scope_mut().generated, namespace_ref);
+            }
         }
         for (ref_, alias) in bindings() {
             self.symbols[ref_.inner_index() as usize].namespace_alias =
                 Some(bun_alloc::ast_box(G::NamespaceAlias {
-                    namespace_ref: import.namespace_ref,
+                    namespace_ref,
                     alias,
                     import_record_index: import.import_record_index,
                     was_originally_property_access: false,
                 }));
         }
         MockHoistOrder::LoweredImport
+    }
+
+    /// `name` with `$` and a number, which no name in the file is.
+    fn generated_namespace_name(&mut self, name: &[u8]) -> &'a [u8] {
+        loop {
+            self.temp_ref_count += 1;
+            let generated = bun_alloc::arena_format!(
+                in self.arena,
+                "{}${}",
+                bstr::BStr::new(name),
+                self.temp_ref_count
+            )
+            .into_bump_str()
+            .as_bytes();
+            if !self.numbered_names.contains_key(&ascii_tail(generated)) {
+                return generated;
+            }
+        }
+    }
+
+    /// Finds what could be a name that ends with `$` and a number, in comments and strings too.
+    fn collect_numbered_names(&mut self) {
+        let source = self.source;
+        let contents = source.contents();
+        let mut at = 0;
+        while let Some(dollar) = strings::index_of_char_usize(&contents[at..], b'$') {
+            let digits = at + dollar + 1;
+            at = digits
+                + contents[digits..]
+                    .iter()
+                    .take_while(|it| it.is_ascii_digit())
+                    .count();
+            if at > digits && contents.get(at).is_none_or(|&it| !is_ascii_name_byte(it)) {
+                self.numbered_names.insert(ascii_tail(&contents[..at]), ());
+            }
+        }
     }
 
     /// `ImportKind::Dynamic` on an `S::Import`'s record tells `ImportScanner` to lower it.
@@ -355,19 +406,37 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 loc,
             );
         }
-        let binding = self.b(
-            B::Identifier {
-                r#ref: import.namespace_ref,
-            },
-            loc,
-        );
+        let read_by_default = import.default_name.and_then(|name| {
+            let symbol = &self.symbols[name.ref_.inner_index() as usize];
+            symbol.namespace_alias.as_ref().map(|it| it.namespace_ref)
+        });
+        let first_ref = read_by_default.unwrap_or(import.namespace_ref);
+        let binding = self.b(B::Identifier { r#ref: first_ref }, loc);
+        let mut decls = G::DeclList::init_one(G::Decl {
+            binding,
+            value: Some(value),
+        });
+        if !import.star_name_loc.is_empty() && !first_ref.eql(import.namespace_ref) {
+            let binding = self.b(
+                B::Identifier {
+                    r#ref: import.namespace_ref,
+                },
+                import.star_name_loc,
+            );
+            let value = self.new_expr(E::Identifier::init(first_ref), import.star_name_loc);
+            self.record_usage(first_ref);
+            VecExt::append(
+                &mut decls,
+                G::Decl {
+                    binding,
+                    value: Some(value),
+                },
+            );
+        }
         self.s(
             S::Local {
                 kind: S::Kind::KConst,
-                decls: G::DeclList::init_one(G::Decl {
-                    binding,
-                    value: Some(value),
-                }),
+                decls,
                 ..Default::default()
             },
             loc,

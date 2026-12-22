@@ -2,7 +2,7 @@ use super::binding_kinds::{declaration_binding_kind, record_binding_kind, variab
 use super::bits::insert_bit;
 use super::declaration_kinds::{
     Declaration, DeclarationKind, declaration_kind, declaration_symbol, is_block_level,
-    needs_unique_parameters, pattern_scope,
+    is_labeled_function, needs_unique_parameters, pattern_scope,
 };
 use super::declarations::{Declarations, append_symbol, is_var_scope};
 use super::namespace_exports::is_block_binding;
@@ -405,7 +405,9 @@ impl Declarations<'_, '_> {
             | (_, Kind::Enum | Kind::Namespace | Kind::ImportEquals) => Conflict::Always,
             (Kind::Parameter, Kind::Parameter) => self.parameter_conflict(scope),
             (Kind::TopLevelFunction, Kind::Var) | (Kind::Var, Kind::TopLevelFunction)
-                if matches!(self.bound.scopes[scope.idx()].kind, ScopeKind::File) =>
+                if matches!(self.bound.scopes[scope.idx()].kind, ScopeKind::File)
+                    && !is_labeled_function(self.hir, self.bound, earlier.decl)
+                    && !is_labeled_function(self.hir, self.bound, later.decl) =>
             {
                 Conflict::OnlyInModule
             }

@@ -586,6 +586,36 @@ pub(crate) fn warn_of_ignored_options(words: &[&[u8]]) {
     }
 }
 
+/// Whether the word behind `name` is its value.
+pub(crate) fn takes_next_word(name: &[u8]) -> bool {
+    let has_name = |names: &clap::Names| match name {
+        [b'-', b'-', long @ ..] => names.matches_long(long),
+        [b'-', short] => names.short == Some(*short),
+        _ => false,
+    };
+    (AUTO_TABLE.params().iter()).any(|param| {
+        has_name(&param.names)
+            && matches!(param.takes_value, clap::Values::One | clap::Values::Many)
+    })
+}
+
+/// `flag`, in the `execArgv` of a Worker, names a file to load first. Warns if this executable can't load it.
+#[cold]
+#[inline(never)]
+pub(crate) fn can_preload(flag: &[u8]) -> bool {
+    let Some(obstacle) = obstacle_in_this_executable(RuntimeRequirement::RuntimeCode) else {
+        return true;
+    };
+    let option = UnusableOption {
+        origin: OptionOrigin::Flag(flag.into()),
+        obstacle,
+    };
+    let mut message = Vec::new();
+    option.write_warning(&mut message);
+    bun_core::warn!("{}", BStr::new(&message));
+    false
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn reject_unusable_bunfig_settings(ctx: &mut ContextData, named_file: Option<&[u8]>) {

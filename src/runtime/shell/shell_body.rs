@@ -27,9 +27,9 @@ pub(crate) use super::subproc; // declared once in `shell/mod.rs`
 // (still-draft) JSC bridge below. This file keeps the JSC-coupled half
 // (ShellErr, GlobalJS/Mini, shell_cmd_from_js, ShellSrcBuilder, TestingAPIs).
 pub(crate) use bun_shell_parser::parse::{
-    IfClauseTok, LEX_JS_OBJREF_PREFIX, LEX_JS_REF_TERMINATOR, LEX_JS_STRING_PREFIX, LexerAscii,
-    LexerUnicode, ParseError, Parser, Token, ast, is_if_clause_keyword_bunstr, needs_escape_bunstr,
-    needs_escape_utf8_ascii_latin1,
+    IfClauseTok, LEX_JS_INPUT_PREFIX, LEX_JS_OBJREF_PREFIX, LEX_JS_REF_TERMINATOR,
+    LEX_JS_STRING_PREFIX, LexerAscii, LexerUnicode, ParseError, Parser, Token, ast,
+    is_if_clause_keyword_bunstr, needs_escape_bunstr, needs_escape_utf8_ascii_latin1,
 };
 
 // ───────────────────────────── ShellErr ─────────────────────────────
@@ -340,6 +340,22 @@ pub(crate) fn handle_template_value(
                                     bun_core::fmt::quote(path)
                                 ))
                                 .throw());
+                        }
+
+                        let is_slice =
+                            blob.is_file_slice.get() || blob.is_slice_of_found_file.get();
+                        if is_slice && simdutf::validate::utf8(path) {
+                            let idx = out_jsobjs.size();
+                            out_jsobjs.append(template_value);
+                            let prefix = bstr::BStr::new(LEX_JS_INPUT_PREFIX);
+                            write!(
+                                builder.outbuf,
+                                "{prefix}{idx}{}",
+                                LEX_JS_REF_TERMINATOR as char
+                            )
+                            .expect("a Vec takes all that is written");
+                            builder.append_js_str_ref(BunString::clone_utf8(path));
+                            return Ok(());
                         }
 
                         if !builder.append_utf8::<true>(path) {

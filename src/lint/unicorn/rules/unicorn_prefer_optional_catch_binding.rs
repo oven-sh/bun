@@ -1,3 +1,4 @@
+use bun_lint::fix::Removal;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use smallvec::{SmallVec, smallvec};
@@ -57,8 +58,12 @@ impl Rule for PreferOptionalCatchBinding {
         }
         cx.report(pat, PREFER_OPTIONAL_CATCH_BINDING).fix(|fixer| {
             // From the `(`, which is the first non-whitespace character after the `catch`, to the block.
-            let after_catch = stmt.catch_clause_span()?.start + 5;
-            let before_param = fixer.file().slice(Span::before(after_catch, pat.span()));
+            let (file, after_catch) = (fixer.file(), stmt.catch_clause_span()?.start + 5);
+            if file.comments_in(Span::before(after_catch, body.span())).next().is_some() {
+                let parentheses = file.token_before(param)?.span().to(file.token_after(param)?.span());
+                return Some(fixer.remove(Removal::of(file.text(), parentheses).without_leftovers()));
+            }
+            let before_param = file.slice(Span::before(after_catch, pat.span()));
             let white_space = before_param.iter().position(|it| !it.is_ascii_whitespace()).unwrap_or(0);
             Some(fixer.remove(Span::before(after_catch + white_space as u32, body.span())))
         });

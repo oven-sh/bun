@@ -14,6 +14,8 @@ pub(crate) enum Step {
     Done,
     /// Call again when the descriptor is ready.
     Wait,
+    /// Call again when this one is ready, which the op keeps open.
+    WaitFor(Interest, Fd),
     /// Call again now, unless the job was cancelled.
     Again,
 }
@@ -26,6 +28,8 @@ pub(crate) trait FdOp: Send + Sized + 'static {
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>>;
     /// Pool thread. `ready`: the wait has just ended.
     fn step(&mut self, fd: Fd, ready: bool) -> Result<Step, Box<SystemError>>;
+    /// Pool thread, after the last step. The kernel has none of the op's descriptors from a wait any more, so it can close them.
+    fn close(&mut self) {}
     /// JS thread.
     fn then(self, result: Result<(), Box<SystemError>>, js: Self::Js) -> JsResult<()>;
 }
@@ -88,7 +92,7 @@ impl<Op: FdOp> FdJob<Op> {
         Job::<Self>::schedule(cx, Self { op, result: Ok(()) }, js);
     }
 
-    fn advance(mut job: Running<Self>, wait: FdWait, mut step: Result<Step, Box<SystemError>>) {
+    fn advance(mut job: Running<Self>, mut wait: FdWait, mut step: Result<Step, Box<SystemError>>) {
         let result = loop {
             step = match step {
                 Ok(Step::Done) => break Ok(()),
@@ -96,6 +100,10 @@ impl<Op: FdOp> FdJob<Op> {
                     Ok(poller) => return poller.park(Parked(job.suspend((wait, Ok(()))))),
                     Err(err) => break Err(err.into()),
                 },
+                Ok(Step::WaitFor(interest, fd)) => {
+                    wait.change(interest, fd);
+                    Ok(Step::Wait)
+                }
                 Ok(Step::Again) => match job.shared().check_cancelled(&wait) {
                     Ok(()) => job.off().op.step(wait.fd(), false),
                     Err(err) => break Err(err.into()),
@@ -104,6 +112,7 @@ impl<Op: FdOp> FdJob<Op> {
             };
         };
         drop(wait);
+        job.off().op.close();
         Self::finish(job, result);
     }
 

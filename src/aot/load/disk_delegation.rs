@@ -66,7 +66,7 @@ macro_rules! delegate_host_services_to_disk {
                 work: &(dyn Fn(usize) + Sync),
                 meanwhile: &mut dyn FnMut(),
             );
-            fn run_regions_inline(&self, work: &mut dyn FnMut());
+            fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut());
             fn is_single_threaded(&self) -> bool;
             fn helpers_now(&self) -> Option<usize>;
             fn with_helpers(&self, helpers: usize, count: usize, work: &(dyn Fn(usize) + Sync));

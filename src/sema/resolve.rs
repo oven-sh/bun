@@ -97,6 +97,16 @@ pub enum CaseSensitivity {
     Sensitive,
 }
 
+/// When a thread that shares work with others returns, if the work isn't done before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkUntil {
+    Done,
+    /// It has taken one step.
+    NextStep,
+    /// It would have to wait for another thread.
+    NothingToDo,
+}
+
 /// The file system and the parser. The bundler has its own implementation of both.
 pub trait Host: Sync {
     /// Returns the file's contents. As in `bun_ast::Source`, a host that already holds them (the
@@ -246,8 +256,9 @@ pub trait Host: Sync {
         self.parallel(count, work);
         meanwhile();
     }
-    /// Runs `work`.
-    fn run_regions_inline(&self, work: &mut dyn FnMut()) {
+    /// Runs `work`. The regions that it starts with `parallel` run on the calling thread, joined by threads that have
+    /// nothing to do. They never wait for a busy thread, so `work` may be what `parallel_while` runs meanwhile.
+    fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut()) {
         work();
     }
     /// True if `parallel` would currently run only on the calling thread, however many threads are requested.
@@ -271,6 +282,16 @@ pub trait Host: Sync {
         for index in 0..count {
             work(index);
         }
+    }
+    /// If other programs of the request run at the same time: calls `work` on the calling thread and on the other threads that
+    /// this program has, until it returns false. The threads of finished programs join while `needed`, the number of threads
+    /// that have something to do, is higher than the number at work. Otherwise it returns false and calls neither.
+    fn work_with_spare_threads(
+        &self,
+        _needed: &(dyn Fn() -> usize + Sync),
+        _work: &(dyn Fn(WorkUntil) -> bool + Sync),
+    ) -> bool {
+        false
     }
     /// Called once a program is loaded. Only the check of a large program calls `parse` again, so whatever the threads
     /// retain for the next file can be freed. Called outside `parallel`.

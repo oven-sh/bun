@@ -2314,10 +2314,16 @@ impl<'p, 's> Checker<'p, 's> {
             return Some(TypeId::ERROR);
         }
         let param = self.type_param(file, mapped.param);
+        let template = self.type_from_node(file, mapped.ty);
         let mut pairs = self.types().mapping(mapper).to_vec();
+        // `combineTypeMappers`: `index` is also substituted in what the type parameters in `template` are mapped to.
+        for pair in &mut pairs {
+            if self.is_access_too_deep(pair.0, pair.1) && self.mentions(template, pair.0) {
+                pair.1 = self.instantiation_too_deep();
+            }
+        }
         pairs.push((param, index));
         let with_key = self.types().mapper(pairs);
-        let template = self.type_from_node(file, mapped.ty);
         let template = self.instantiate(template, with_key);
         // Unless it declares `?` itself, the optionality comes from its modifiers type, with or
         // without `-?`.
@@ -3354,8 +3360,10 @@ impl<'p, 's> Checker<'p, 's> {
                     std::mem::replace(&mut self.resolution_start, self.stack.len());
                 let suspended = self.suspended_variances.len();
                 self.suspended_variances.extend_from_slice(&in_progress);
+                let open = self.open_variances_of_restart.len();
                 self.variances_of(first);
                 self.suspended_variances.truncate(suspended);
+                self.keep_variances_of_restart(first, open);
                 self.resolution_start = resolution_start;
                 self.variances_in_progress = in_progress;
             }
@@ -3522,6 +3530,8 @@ impl<'p, 's> Checker<'p, 's> {
                 is_open = true;
                 if self.cuts() != cuts {
                     self.variances_cut_short.insert(sym, (outermost, variances));
+                } else if !self.suspended_variances.is_empty() {
+                    self.open_variances_of_restart.push((sym, variances));
                 }
                 variances
             }
@@ -3607,6 +3617,21 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.task.was_discarded() {
             self.task.discard_until_recheck();
             self.undecided_variances = vec![sym];
+        }
+    }
+
+    /// The restart of `first` has ended. "Keep those results": also those that depend on `first`, which read as empty
+    /// while it was measured. `open`: the length of `open_variances_of_restart` when the restart began.
+    fn keep_variances_of_restart(&mut self, first: Sym, open: usize) {
+        self.variance_restarts_ended += 1;
+        let measured = self.open_variances_of_restart.split_off(open);
+        if self.p.variances.get(&self.task, &first).is_none() {
+            return;
+        }
+        for (sym, variances) in measured {
+            if self.p.variances.get(&self.task, &sym).is_none() {
+                self.take_shared_variances(sym, variances);
+            }
         }
     }
 

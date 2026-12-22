@@ -14,7 +14,8 @@ use bun_md::types::{
     ExtensionSpan, Extensions, JsResult, LeafStart, OFF, Reference, Renderer, RendererImpl,
     SpanDetail, SpanStart, SpanType, TextType, VerbatimLine,
 };
-use std::cell::Cell;
+use rustc_hash::FxHashMap;
+use std::cell::{Cell, RefCell};
 
 /// A part of a line that belongs to a leaf block.
 #[derive(Copy, Clone, Debug)]
@@ -152,20 +153,383 @@ fn liquid_end(start: &LeafStart<'_>, memo: &Cell<LeafMemo>) -> Option<OFF> {
     Some(end as OFF)
 }
 
+/// What the searches for the ends of MDX blocks have found out, so that none of them reads the same text again.
+#[derive(Default)]
+struct MdxMemo {
+    /// The places that searches without a result have got to, each with where the bracket around it is closed. `None` if it
+    /// isn't. Then any other search that gets there has no result either.
+    closed_at: FxHashMap<Place, Option<usize>>,
+    comment_end: NextPlace,
+    empty_line: NextPlace,
+    /// For `"`, `'` and `/`: there's none that isn't escaped between the first offset and the second.
+    no_quote: [(usize, usize); 3],
+}
+
+/// A place in code or JSX. Whether the bracket around it is closed, or the block ends if there's none, only depends on this and
+/// on the text after it.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+struct Place {
+    at: usize,
+    /// What closes the bracket, or one of `OUTSIDE_JSX` and `OUTSIDE_CODE`.
+    closing: u8,
+    previous: Previous,
+}
+
+const OUTSIDE_JSX: u8 = b'<';
+const OUTSIDE_CODE: u8 = b';';
+
+/// What the last byte that isn't white space means for the next one.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum Previous {
+    /// A quote starts a string, in JSX too, and a `/` a regular expression.
+    Equals,
+    /// A `//` doesn't start a comment: `http://`. A `/` starts a regular expression.
+    Colon,
+    /// A `/` starts a regular expression.
+    Operator,
+    Other,
+}
+
+impl Previous {
+    fn of(byte: u8) -> Previous {
+        match byte {
+            b'=' => Previous::Equals,
+            b':' => Previous::Colon,
+            b'(' | b',' | b'[' | b'!' | b'&' | b'|' | b'?' | b'{' | b'}' | b';' => {
+                Previous::Operator
+            }
+            _ => Previous::Other,
+        }
+    }
+}
+
+/// The first place of something at or after `from`. `None` if there's none up to the end of the text.
+#[derive(Copy, Clone, Default)]
+struct NextPlace(Option<(usize, Option<usize>)>);
+
+impl NextPlace {
+    /// `find` is only called if the last place it has found isn't the next one after `from`.
+    fn after(&mut self, from: usize, find: impl FnOnce() -> Option<usize>) -> Option<usize> {
+        if let Some((known_from, place)) = self.0
+            && from >= known_from
+            && place.is_none_or(|place| from <= place)
+        {
+            return place;
+        }
+        let place = find();
+        self.0 = Some((from, place));
+        place
+    }
+}
+
+impl MdxMemo {
+    /// The offset of the first `*/` at or after `from`.
+    fn comment_end(&mut self, text: &[u8], from: usize) -> Option<usize> {
+        self.comment_end.after(from, || {
+            let rest = text.get(from..).unwrap_or_default();
+            bun_core::strings::index_of(rest, b"*/").map(|len| from + len)
+        })
+    }
+
+    /// The next `quote` on the line after the one at `start`, if there is one that isn't escaped.
+    fn quote_end(&mut self, text: &[u8], start: usize, quote: u8) -> Option<usize> {
+        let no_quote = &mut self.no_quote[match quote {
+            b'"' => 0,
+            b'\'' => 1,
+            _ => 2,
+        }];
+        if (no_quote.0..no_quote.1).contains(&start) {
+            return None;
+        }
+        let mut at = start + 1;
+        loop {
+            match text.get(at) {
+                None | Some(b'\n') => {
+                    *no_quote = (start, at);
+                    return None;
+                }
+                Some(b'\\') => at += 2,
+                Some(&byte) if byte == quote => return Some(at),
+                Some(_) => at += 1,
+            }
+        }
+    }
+
+    /// The offset of the first line break at or after `from` that's followed by an empty line.
+    fn empty_line(&mut self, text: &[u8], from: usize) -> Option<usize> {
+        self.empty_line.after(from, || {
+            let mut at = from;
+            while let Some(line_end) = bun_core::strings::index_of_char_pos(text, b'\n', at) {
+                if is_before_empty_line(text, line_end) {
+                    return Some(line_end);
+                }
+                at = line_end + 1;
+            }
+            None
+        })
+    }
+}
+
+/// The end of a block in MDX that Prettier ends too early, because it has an empty line inside: `import`, `export`, JSX, or
+/// a comment in braces.
+fn mdx_block_end(start: &LeafStart<'_>, memo: &RefCell<MdxMemo>) -> Option<OFF> {
+    let memo = &mut memo.borrow_mut();
+    match start.text[start.off as usize] {
+        b'<' => jsx_end(start, memo),
+        b'{' => comment_block_end(start, memo),
+        _ => es_syntax_end(start, memo),
+    }
+}
+
+/// JSX at the start of a line that isn't in a container, if it has an empty line in brackets. Any other JSX is HTML.
+fn jsx_end(start: &LeafStart<'_>, memo: &mut MdxMemo) -> Option<OFF> {
+    let off = start.off as usize;
+    let name = &start.text[off + 1..];
+    if start.is_in_container
+        || start.interrupts_paragraph
+        || !name
+            .first()
+            .is_some_and(|it| it.is_ascii_alphabetic() || matches!(it, b'>' | b'_' | b'$'))
+    {
+        return None;
+    }
+    // An empty line doesn't end these.
+    let len = name
+        .iter()
+        .take_while(|it| it.is_ascii_alphanumeric())
+        .count();
+    let is_raw = [&b"script"[..], b"style", b"pre", b"textarea"]
+        .iter()
+        .any(|it| name[..len].eq_ignore_ascii_case(it));
+    if is_raw {
+        return None;
+    }
+    let first_empty_line = memo.empty_line(start.text, off)?;
+    let end = end_outside_brackets(start.text, off, true, memo)?;
+    (end > first_empty_line).then_some(end as OFF)
+}
+
+/// `{/* .. */}` on several lines, and nothing else on the last one.
+fn comment_block_end(start: &LeafStart<'_>, memo: &mut MdxMemo) -> Option<OFF> {
+    if start.is_in_container || start.interrupts_paragraph {
+        return None;
+    }
+    let text = start.text;
+    let skip = |from: usize| {
+        let spaces = text[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_whitespace());
+        from + spaces.count()
+    };
+    let open = skip(start.off as usize + 1);
+    if !text[open..].starts_with(b"/*") {
+        return None;
+    }
+    let close = memo.comment_end(text, open + 2)?;
+    let brace = skip(close + 2);
+    let is_alone = text.get(brace) == Some(&b'}')
+        && text[brace + 1..line_end_in(text, brace)]
+            .iter()
+            .all(|&byte| is_space(byte));
+    let has_several_lines = close > line_end_in(text, open + 2);
+    (is_alone && has_several_lines).then_some(brace as OFF + 1)
+}
+
+/// True if the line break at `at` is followed by an empty line.
+fn is_before_empty_line(text: &[u8], at: usize) -> bool {
+    text[at] == b'\n' && text[at + 1..].iter().find(|&&byte| !is_space(byte)) == Some(&b'\n')
+}
+
+/// Where the `import`, `export` or JSX at `start` ends: at the first empty line that isn't in brackets, in a
+/// template literal or in a comment, or at the end of the text. `None` if one of them isn't closed.
+///
+/// It doesn't parse. Where it takes a character for something else, the brackets don't match in most cases, and the block
+/// ends at the first empty line, as in Prettier.
+fn end_outside_brackets(
+    text: &[u8],
+    start: usize,
+    is_jsx: bool,
+    memo: &mut MdxMemo,
+) -> Option<usize> {
+    let mut brackets = Brackets {
+        closing: vec![match is_jsx {
+            true => OUTSIDE_JSX,
+            false => OUTSIDE_CODE,
+        }],
+        places: Vec::new(),
+        closed: Vec::new(),
+    };
+    let end = end_after_brackets(text, start, &mut brackets, memo);
+    if end.is_none() {
+        let open = brackets.places.iter().map(|it| (it.1, None));
+        memo.closed_at.extend(open.chain(brackets.closed));
+    }
+    end
+}
+
+/// Where a search is.
+struct Brackets {
+    /// What closes each of the brackets around it, after what's outside of them.
+    closing: Vec<u8>,
+    /// The places in these that it has got to, each with the length of `closing` there.
+    places: Vec<(usize, Place)>,
+    /// The places in closed brackets, as in `MdxMemo::closed_at`.
+    closed: Vec<(Place, Option<usize>)>,
+}
+
+/// These return where the search goes on: after `at`, or where the bracket around it is closed, if that's known. They return
+/// `None` if it has no result.
+impl Brackets {
+    fn last(&self) -> u8 {
+        self.closing.last().copied().unwrap_or(OUTSIDE_CODE)
+    }
+
+    fn enter(&mut self, at: usize, previous: Previous, memo: &MdxMemo) -> Option<usize> {
+        let closing = self.last();
+        let place = Place {
+            at,
+            closing,
+            previous,
+        };
+        self.places.push((self.closing.len(), place));
+        memo.closed_at.get(&place).copied().unwrap_or(Some(at + 1))
+    }
+
+    /// Call at a bracket. `closing` closes it.
+    fn open(&mut self, at: usize, closing: u8, memo: &MdxMemo) -> Option<usize> {
+        self.closing.push(closing);
+        self.enter(at, Previous::Operator, memo)
+    }
+
+    /// Call at what closes a bracket, which must be the last one.
+    fn close(&mut self, at: usize, closing: u8, memo: &MdxMemo) -> Option<usize> {
+        if self.last() != closing {
+            return None;
+        }
+        self.closing.pop();
+        while let Some((_, place)) = self.places.pop_if(|it| it.0 > self.closing.len()) {
+            self.closed.push((place, Some(at)));
+        }
+        self.enter(at, Previous::of(closing), memo)
+    }
+}
+
+/// `end_outside_brackets`.
+fn end_after_brackets(
+    text: &[u8],
+    start: usize,
+    brackets: &mut Brackets,
+    memo: &mut MdxMemo,
+) -> Option<usize> {
+    let mut at = start;
+    let mut previous = Previous::Operator;
+    while let Some(&byte) = text.get(at) {
+        let after = text.get(at + 1).copied();
+        let around = brackets.last();
+        // In JSX, what isn't in braces is text.
+        let is_code = around != OUTSIDE_JSX;
+        match byte {
+            b'\n' => {
+                let is_end = match around {
+                    OUTSIDE_JSX => is_before_empty_line(text, at),
+                    OUTSIDE_CODE => after == Some(b'\n'),
+                    _ if after == Some(b'\n') && starts_es_syntax(&text[at + 2..]) => return None,
+                    _ => false,
+                };
+                if is_end {
+                    return Some(at);
+                }
+                let previous = match around {
+                    b'`' => Previous::Other,
+                    _ => previous,
+                };
+                at = brackets.enter(at, previous, memo)?;
+                continue;
+            }
+            b'`' if around == b'`' => {
+                previous = Previous::of(byte);
+                at = brackets.close(at, byte, memo)?;
+                continue;
+            }
+            b'$' if around == b'`' && after == Some(b'{') => {
+                previous = Previous::Operator;
+                at = brackets.open(at + 1, b'}', memo)?;
+                continue;
+            }
+            b'\\' if around == b'`' && after == Some(b'\n') => {
+                at = brackets.enter(at + 1, Previous::Other, memo)?;
+                continue;
+            }
+            _ if around == b'`' => {
+                at += if byte == b'\\' { 2 } else { 1 };
+                continue;
+            }
+            b'{' | b'(' | b'[' | b'`' if is_code || byte == b'{' => {
+                previous = Previous::of(byte);
+                let closing = match byte {
+                    b'{' => b'}',
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => byte,
+                };
+                at = brackets.open(at, closing, memo)?;
+                continue;
+            }
+            b'}' | b')' | b']' if is_code => {
+                previous = Previous::of(byte);
+                at = brackets.close(at, byte, memo)?;
+                continue;
+            }
+            b'"' | b'\'' if is_code || previous == Previous::Equals => {
+                at = memo.quote_end(text, at, byte).unwrap_or(at);
+            }
+            b'/' if is_code && after == Some(b'/') && previous != Previous::Colon => {
+                at = line_end_in(text, at);
+                continue;
+            }
+            b'/' if is_code && after == Some(b'*') => {
+                previous = Previous::Other;
+                let end = memo.comment_end(text, at + 2)? + 1;
+                at = brackets.enter(end, previous, memo)?;
+                continue;
+            }
+            // A regular expression.
+            b'/' if is_code && previous != Previous::Other => {
+                at = memo.quote_end(text, at, byte).unwrap_or(at);
+            }
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            previous = Previous::of(byte);
+        }
+        at += 1;
+    }
+    (brackets.closing.len() == 1).then_some(text.len())
+}
+
+fn starts_es_syntax(text: &[u8]) -> bool {
+    (text.starts_with(b"import") || text.starts_with(b"export"))
+        && text.get(6).is_some_and(u8::is_ascii_whitespace)
+}
+
 /// Prettier's `tokenizeEsSyntax`: `import` or `export` at the start of a line that isn't in a container, up to the next
 /// empty line.
-fn es_syntax_end(start: &LeafStart<'_>) -> Option<OFF> {
+fn es_syntax_end(start: &LeafStart<'_>, memo: &mut MdxMemo) -> Option<OFF> {
     if start.is_in_container || start.indent > 0 || start.interrupts_paragraph {
         return None;
     }
     let rest = &start.text[start.off as usize..];
-    if !(rest.starts_with(b"import") || rest.starts_with(b"export"))
-        || !rest.get(6).is_some_and(u8::is_ascii_whitespace)
-    {
+    if !starts_es_syntax(rest) {
         return None;
     }
-    let len = bun_core::strings::index_of(rest, b"\n\n").unwrap_or(rest.len());
-    Some(start.off + len as OFF)
+    let end = end_outside_brackets(start.text, start.off as usize, false, memo);
+    Some(end.map_or_else(
+        || {
+            let len = bun_core::strings::index_of(rest, b"\n\n").unwrap_or(rest.len());
+            start.off + len as OFF
+        },
+        |end| end as OFF,
+    ))
 }
 
 // ───────────────────────────── non-CommonMark spans ─────────────────────────────
@@ -199,7 +563,8 @@ struct SpanMemo {
     no_bracket: (usize, usize),
 }
 
-/// Prettier's `tokenizeEsComment`: `{/* .. */}` on one line. Returns the range of its content, and its end.
+/// Prettier's `tokenizeEsComment`: `{/* .. */}`. Returns the range of its content, and its end. Prettier only knows it on one
+/// line. On several, it escapes the `*`, and that's no comment any more.
 fn es_comment(bytes: &[u8], start: usize) -> Option<((usize, usize), usize)> {
     let skip = |from: usize| {
         from + bytes[from..]
@@ -213,26 +578,31 @@ fn es_comment(bytes: &[u8], start: usize) -> Option<((usize, usize), usize)> {
     }
     let value_start = open + 2;
     let line_end = line_end_in(bytes, value_start);
-    // The last `*/` on the line that's followed by `}`.
-    let mut limit = line_end;
-    loop {
-        let close =
-            value_start + bun_core::strings::last_index_of(&bytes[value_start..limit], b"*/")?;
+    let comment = |close: usize| {
         let brace = skip(close + 2);
-        if bytes.get(brace) == Some(&b'}') {
+        (bytes.get(brace) == Some(&b'}')).then(|| {
             let value = &bytes[value_start..close];
             let leading = value.len() - bun_core::strings::trim_js_whitespace_start(value).len();
             let len = bun_core::strings::trim_js_whitespace_end(
                 bun_core::strings::trim_js_whitespace_start(value),
             )
             .len();
-            return Some((
-                (value_start + leading, value_start + leading + len),
-                brace + 1,
-            ));
+            let start = value_start + leading;
+            ((start, start + len), brace + 1)
+        })
+    };
+    // The last `*/` on the line that's followed by `}`.
+    let mut limit = line_end;
+    while let Some(len) = bun_core::strings::last_index_of(&bytes[value_start..limit], b"*/") {
+        let close = value_start + len;
+        let found = comment(close);
+        if found.is_some() {
+            return found;
         }
         limit = close + 1;
     }
+    let len = bun_core::strings::index_of(&bytes[line_end..], b"*/")?;
+    comment(line_end + len)
 }
 
 /// The email address that starts at `beg`.
@@ -1116,22 +1486,31 @@ impl Builder<'_> {
         }
     }
 
-    /// A block that `liquid_end` or `es_syntax_end` found.
+    /// A block that `liquid_end` or `mdx_block_end` found.
     fn extension(&mut self, line: &VerbatimLine) {
         let source = self
             .text
             .get(line.beg as usize..line.end as usize)
             .unwrap_or_default();
+        // Prettier ends the block at the empty line, and leaves code alone that it can't parse then. So the whole block stays
+        // as it is.
+        let is_mdx = self.syntax == Syntax::Mdx;
+        let is_left_alone = is_mdx
+            && (bun_core::strings::contains(source, b"\n\n")
+                || matches!(source.first(), Some(b'<' | b'{')));
         let (kind, len) = match source.first() {
-            Some(b'i') => (Kind::Import, source.len()),
-            Some(b'e') => (Kind::Export, source.len()),
+            Some(b'i') if !is_left_alone => (Kind::Import, source.len()),
+            Some(b'e') if !is_left_alone => (Kind::Export, source.len()),
             _ => (
-                Kind::LiquidNode,
+                match is_mdx {
+                    true => Kind::Jsx,
+                    false => Kind::LiquidNode,
+                },
                 source.len()
                     - source
                         .iter()
                         .rev()
-                        .take_while(|&&byte| is_space(byte))
+                        .take_while(|&&byte| is_space(byte) || byte == b'\n')
                         .count(),
             ),
         };
@@ -1139,6 +1518,7 @@ impl Builder<'_> {
         let node = self.add_leaf(kind, line.beg, end);
         if let Some(node) = self.tree.get_mut(node) {
             node.value = Str::source(line.beg, end);
+            node.number = u32::from(is_left_alone);
         }
     }
 
@@ -2213,8 +2593,9 @@ pub(crate) fn parse_lines(
         (options.micromark, options.micromark_to_the_letter) = (false, false);
     }
     let leaf_memo = Cell::new(LeafMemo::default());
+    let mdx_memo = RefCell::new(MdxMemo::default());
     let leaf = |start: &LeafStart<'_>| match is_mdx {
-        true => es_syntax_end(start),
+        true => mdx_block_end(start, &mdx_memo),
         false => liquid_end(start, &leaf_memo),
     };
     let memo = Cell::new(SpanMemo::default());
@@ -2223,7 +2604,7 @@ pub(crate) fn parse_lines(
     let extensions = Extensions {
         leaf_bytes: match syntax {
             Syntax::Plain | Syntax::CommonMark { .. } => b"",
-            Syntax::Mdx => b"ie",
+            Syntax::Mdx => b"ie<{",
             Syntax::Markdown
             | Syntax::WithDirectives
             | Syntax::TwoLines

@@ -1001,6 +1001,16 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test("a border for browsers without light-dark() stays in front of one with it", async () => {
+    const css = `a {
+  border: 1px solid red;
+  border: 1px solid light-dark(red, #00f);
+}
+`;
+    const { outputs } = await Bun.build({ entrypoints: ["/a.css"], files: { "/a.css": css } });
+    expect(await outputs[0].text()).toEndWith(css);
+  });
+
   test.each([
     [1, "Expected cssTarget to be a string or an array of strings"],
     [null, "Expected cssTarget to be a string or an array of strings"],
@@ -3381,16 +3391,29 @@ describe.concurrent("Bun.build with a path longer than the path buffer", () => {
     ).toEqual({ stdout: "false [ true ]\n", stderr: "", exitCode: 0 });
   });
 
-  // A build with assertions stops at the NUL.
-  test.skipIf(isWindows || isDebug || isASAN)("an outdir that is too long is refused behind a NUL too", async () => {
-    using dir = tempDir("bun-build-api-outdir-nul", { "entry.js": "" });
-    const outdir = join(String(dir), "x/y") + "\0" + Buffer.alloc(MAX_PATH_BYTES, "/a").toString();
-
-    const { success } = await Bun.build({ entrypoints: [join(String(dir), "entry.js")], outdir, throw: false });
-
-    expect(success).toBe(false);
-    expect(readdirSync(String(dir))).toEqual(["entry.js"]);
-  });
+  test.each([false, true])(
+    "fails the build once for an asset that a page shares with the server, with splitting: %p",
+    async splitting => {
+      expect(
+        await run(`
+          const build = await Bun.build({
+            entrypoints: ["/server.js"],
+            files: {
+              "/server.js": 'import page from "./page.html"; import icon from "./icon.png"; console.log(page, icon);',
+              "/page.html": '<img src="./icon.png">',
+              "/icon.png": "icon",
+            },
+            target: "bun",
+            splitting: ${splitting},
+            naming: { asset: long + "/[name]-[hash].[ext]" },
+            outdir: "out",
+            throw: false,
+          });
+          console.log(build.success, build.logs.map(log => /^Output path for .*icon.png" is too long/.test(log.message)));
+        `),
+      ).toEqual({ stdout: "false [ true ]\n", stderr: "", exitCode: 0 });
+    },
+  );
 
   test("fails the build when compile.outfile is too long", async () => {
     const { stdout, stderr, exitCode } = await run(`
@@ -3404,6 +3427,32 @@ describe.concurrent("Bun.build with a path longer than the path buffer", () => {
     `);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
   });
+});
+
+test.each([
+  ["outdir", path => ({ outdir: path })],
+  ["root", path => ({ root: path })],
+  ["tsconfig", path => ({ tsconfig: path })],
+  ["naming", path => ({ naming: path })],
+  ["naming.entry", path => ({ naming: { entry: path } })],
+  ["naming.chunk", path => ({ naming: { chunk: path } })],
+  ["naming.asset", path => ({ naming: { asset: path } })],
+  ["metafile", path => ({ metafile: path })],
+  ["metafile.json", path => ({ metafile: { json: path } })],
+  ["metafile.markdown", path => ({ metafile: { markdown: path } })],
+  ["compile.outfile", path => ({ compile: { outfile: path } })],
+  ["compile.executablePath", path => ({ compile: { executablePath: path } })],
+  ["compile.windows.icon", path => ({ compile: { windows: { icon: path } } })],
+  ["compile.assets", path => ({ compile: { assets: [path] } })],
+  ["compile.bytecodeOrder", path => ({ compile: { bytecodeOrder: path } })],
+] as [string, (path: string) => Partial<Bun.BuildConfig>][])("%s with a NUL is refused", async (option, build) => {
+  using dir = tempDir("bun-build-api-nul", { "entry.js": "" });
+  const path = join(String(dir), "entry.js");
+
+  expect(async () => Bun.build({ entrypoints: [path], throw: false, ...build(path + "\0.js") })).toThrow(
+    `${option} must be a string without null bytes`,
+  );
+  expect(readdirSync(String(dir))).toEqual(["entry.js"]);
 });
 
 test("the hash in a chunk's name follows everything that the chunk reaches, through a chain and round a cycle", async () => {
@@ -4058,3 +4107,14 @@ test.concurrent(
     expect(exitCode).toBe(0);
   },
 );
+
+test("the level of a warning in the logs of Bun.build is the one that its type lists", async () => {
+  using dir = tempDir("build-log-level", {
+    "index.js": `import * as other from "./other.js"; console.log(other.missing);`,
+    "other.js": `export const present = 1;`,
+  });
+  const { logs } = await Bun.build({ entrypoints: [join(String(dir), "index.js")] });
+  expect(logs.map(({ level, message }) => [level, message])).toEqual([
+    ["warn", expect.stringContaining(`Import "missing" will always be undefined`)],
+  ]);
+});

@@ -874,7 +874,7 @@ fn arrow_of(arena: &Arena, args: &[js_ast::Ref], body: Stmt) -> Expr {
     )
 }
 
-fn arrow(arena: &Arena, args: &[js_ast::Ref], value: Expr) -> Expr {
+pub(crate) fn arrow(arena: &Arena, args: &[js_ast::Ref], value: Expr) -> Expr {
     arrow_of(
         arena,
         args,
@@ -943,7 +943,7 @@ fn then_export(arena: &Arena, import: Expr, parameter: js_ast::Ref, name: &[u8])
     )
 }
 
-impl<'a, const TS: bool> P<'a, '_, TS> {
+impl<'a> P<'a, '_> {
     pub(crate) fn depends_on_more_than_source(&self) -> bool {
         self.macro_call_count != 0
             || matches!(

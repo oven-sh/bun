@@ -15,10 +15,12 @@ use rustc_hash::FxBuildHasher;
 use tests::{epoll_ctl, epoll_del};
 
 use crate::Waker;
+#[cfg(target_os = "macos")]
+use crate::fifo_watch::{FifoWatch, is_fifo, is_fifo_readable};
 
 bun_core::define_scoped_log!(log, FdWait, hidden);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interest {
     Readable,
     Writable,
@@ -69,6 +71,9 @@ pub struct FdWait {
     interest: Interest,
     /// From an earlier wait. Dropped before `fd`.
     entry: Option<Entry>,
+    /// What the kernel is asked about in place of a named pipe.
+    #[cfg(target_os = "macos")]
+    fifo_watch: Option<FifoWatch>,
     fd: JobFd,
 }
 
@@ -79,6 +84,8 @@ impl FdWait {
         Self {
             interest,
             entry,
+            #[cfg(target_os = "macos")]
+            fifo_watch: None,
             fd,
         }
     }
@@ -86,6 +93,13 @@ impl FdWait {
     #[inline]
     pub fn fd(&self) -> Fd {
         self.fd.get()
+    }
+
+    /// For a job that has more than one descriptor. It owns `fd` itself.
+    pub fn change(&mut self, interest: Interest, fd: Fd) {
+        if (self.interest, self.fd()) != (interest, fd) {
+            *self = Self::new(interest, JobFd::Borrowed(fd));
+        }
     }
 }
 
@@ -447,6 +461,17 @@ fn new_epoll() -> sys::Result<sys::File> {
     }
 }
 
+/// When the other side of a terminal closes, read() fails with EIO on Linux: on one side from then on, on the other one for a moment,
+/// before it returns 0. A process in the background gets EIO too, from a terminal that is still there.
+#[cfg(not(windows))]
+pub fn is_end_of_terminal(fd: Fd, err: &sys::Error) -> bool {
+    if err.get_errno() != E::EIO || bun_core::is_readable(fd) != bun_core::Pollable::Hup {
+        return false;
+    }
+    // ENOTTY: another device, such as one that was unplugged. EIO: a terminal that has no settings any more.
+    (sys::posix::tcgetattr(fd.native())).map_or_else(|err| err.get_errno() == E::EIO, |_| true)
+}
+
 /// `false` for what is always ready, such as /dev/urandom or a disk: epoll refuses it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn can_be_polled(fd: Fd) -> bool {
@@ -564,8 +589,17 @@ impl Kernel {
     }
 
     fn add(&mut self, wait: &mut FdWait, key: Key) -> sys::Result<()> {
+        #[cfg(target_os = "macos")]
+        if matches!(wait.interest, Interest::Readable) {
+            if wait.fifo_watch.is_none() && is_fifo(wait.fd()) {
+                wait.fifo_watch = Some(FifoWatch::new(wait.fd())?);
+            }
+            if let Some(watch) = &wait.fifo_watch {
+                watch.arm();
+            }
+        }
         let flags = libc::EV_ADD | libc::EV_ONESHOT;
-        (self.changes).push(change(wait.fd(), wait.interest, flags, key));
+        (self.changes).push(change(watched_fd(wait), wait.interest, flags, key));
         wait.entry = Some(Entry);
         Ok(())
     }
@@ -573,10 +607,34 @@ impl Kernel {
     /// By descriptor: after a report, this can be the entry of another job.
     fn remove(&mut self, wait: &mut FdWait) {
         if let Some(Entry) = wait.entry.take() {
-            let (fd, flags) = (wait.fd(), libc::EV_DELETE);
+            let (fd, flags) = (watched_fd(wait), libc::EV_DELETE);
             (self.changes).push(change(fd, wait.interest, flags, Key::NO_JOB));
         }
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+fn watched_fd(wait: &FdWait) -> Fd {
+    #[cfg(target_os = "macos")]
+    if let Some(watch) = &wait.fifo_watch {
+        return watch.fd();
+    }
+    wait.fd()
+}
+
+/// Whether read() has something to report. On macOS, poll(2) doesn't know the end of a named pipe, see `fifo_watch`.
+pub fn is_readable(fd: Fd) -> bool {
+    bun_core::is_readable(fd) != bun_core::Pollable::NotReady || is_ready_fifo(fd)
+}
+
+#[cfg(target_os = "macos")]
+fn is_ready_fifo(fd: Fd) -> bool {
+    is_fifo(fd) && is_fifo_readable(fd)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_ready_fifo(_: Fd) -> bool {
+    false
 }
 
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]

@@ -966,6 +966,7 @@ pub(super) fn finalize_bundle(
                         source_map_hash.update(&keys[part.get() as usize]);
                         if let Some(map) = values[part.get() as usize].source_map.get() {
                             source_map_hash.update(map.vlq());
+                            source_map_hash.update(map.quoted_contents());
                         }
                     }
                     // Set the bottom bit.

@@ -472,6 +472,8 @@ pub struct Meta {
     pub never_fixes: bool,
     /// [`Meta::hints`]
     pub has_hints: bool,
+    /// [`Meta::changes_comments`]
+    pub changes_comments: bool,
     /// [`Meta::languages`]
     pub languages: &'static [&'static str],
     /// [`Meta::on_in_any_language`]
@@ -498,6 +500,7 @@ impl Meta {
             hands_back: false,
             never_fixes: false,
             has_hints: false,
+            changes_comments: false,
             languages: &[],
             is_on_in_any_language: false,
             reports: When::Entering,
@@ -584,6 +587,13 @@ impl Meta {
 
     pub const fn hands_back(mut self) -> Meta {
         self.hands_back = true;
+        self
+    }
+
+    /// The rule is about comments, so its fixes may replace or remove them. A fix of any other rule that would drop a
+    /// comment becomes a suggestion. See [`Report::fix`](crate::context::Report::fix).
+    pub const fn changes_comments(mut self) -> Meta {
+        self.changes_comments = true;
         self
     }
 

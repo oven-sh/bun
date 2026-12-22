@@ -1874,15 +1874,21 @@ pub(crate) extern "C" fn Bun__LoadLibraryBunString(str_: &bun_core::String) -> *
 
 pub use bun_windows_sys::externs::windows_enable_stdio_inheritance;
 
-/// `\??\C:\folder\name`: what `name` is in the folder that is open as `folder`.
+/// What `name` is in the folder that is open as `folder`. A volume can have no drive letter, and then only its device has a name.
 fn full_nt_path(folder: HANDLE, name: &[u16]) -> Option<bun_paths::OSPath> {
+    [win32::VOLUME_NAME_DOS, win32::VOLUME_NAME_NT]
+        .into_iter()
+        .find_map(|volume_name| full_nt_path_as(volume_name, folder, name))
+}
+
+/// `\??\C:\folder\name` for `VOLUME_NAME_DOS`, and `\Device\HarddiskVolume1\folder\name` for `VOLUME_NAME_NT`.
+fn full_nt_path_as(volume_name: DWORD, folder: HANDLE, name: &[u16]) -> Option<bun_paths::OSPath> {
     let mut buf = bun_paths::w_path_buffer_pool::get();
-    let len = GetFinalPathNameByHandleW(folder, &mut buf[..], win32::VOLUME_NAME_DOS).ok()?;
+    let len = GetFinalPathNameByHandleW(folder, &mut buf[..], volume_name).ok()?;
     let folder = &mut buf[..len];
-    if !folder.starts_with(&LONG_PATH_PREFIX) {
-        return None;
+    if folder.starts_with(&LONG_PATH_PREFIX) {
+        folder[1] = b'?' as u16;
     }
-    folder[1] = b'?' as u16;
     Some(bun_paths::OSPath::from_parts(&[&folder[..], name]))
 }
 
@@ -1952,7 +1958,8 @@ pub fn move_opened_file_at(
     };
     let mut rc = rename_as(win32::FileInformationClass::FileRenameInformationEx, flags);
     // exFAT and FAT32 only implement the legacy class, where `Flags` is `BOOLEAN ReplaceIfExists`.
-    if rc == win32::ntstatus::INVALID_PARAMETER {
+    // ReFS has the status that the new class is not supported.
+    if rc == win32::ntstatus::INVALID_PARAMETER || translate_nt_status_to_errno(rc) == E::ENOTSUP {
         rc = rename_as(
             win32::FileInformationClass::FileRenameInformation,
             ULONG::from(replace_if_exists),
@@ -2165,7 +2172,7 @@ bun_core::declare_scope!(windowsUserUniqueId, visible);
 mod tests {
     use super::{
         DeleteFileBun, DeleteFileOptions, E, EnvironmentStrings, Win32Error, Win32ErrorExt as _,
-        check_len, full_nt_path, move_opened_file_at, system_volume_device, win32,
+        check_len, full_nt_path, full_nt_path_as, move_opened_file_at, system_volume_device, win32,
     };
     use crate::normalize_path_windows_tests::TempTree;
     use crate::{Error, Fd, Tag};
@@ -2215,23 +2222,31 @@ mod tests {
         for folder in [short, long] {
             std::fs::create_dir_all(&folder).unwrap();
             let opened = open(&folder, win32::FILE_READ_ATTRIBUTES);
-            let path = full_nt_path(opened.as_raw_handle(), &name).unwrap();
-            assert!(bun_paths::is_absolute(&path[..]));
+            let opened = opened.as_raw_handle();
+            let by_drive = full_nt_path_as(win32::VOLUME_NAME_DOS, opened, &name).unwrap();
+            let by_device = full_nt_path_as(win32::VOLUME_NAME_NT, opened, &name).unwrap();
+            assert!(by_drive.starts_with(bun_core::w!("\\??\\")));
+            assert!(by_device.starts_with(bun_core::w!("\\Device\\")));
+            assert_eq!(full_nt_path(opened, &name).unwrap()[..], by_drive[..]);
 
-            let rename = |content: &str, replace_if_exists| {
-                let from = folder.join("from");
-                std::fs::write(&from, content).unwrap();
-                let file = open(&from, win32::DELETE | win32::SYNCHRONIZE);
-                let file = Fd::from_system(file.as_raw_handle());
-                move_opened_file_at(file, Fd::INVALID, &path[..], replace_if_exists)
-            };
-            let read = || std::fs::read_to_string(folder.join("to")).unwrap();
-            rename("first", false).unwrap();
-            assert_eq!(read(), "first");
-            assert_eq!(rename("second", false).unwrap_err().get_errno(), E::EEXIST);
-            assert_eq!(read(), "first");
-            rename("third", true).unwrap();
-            assert_eq!(read(), "third");
+            for path in [by_drive, by_device] {
+                let rename = |content: &str, replace_if_exists| {
+                    let from = folder.join("from");
+                    std::fs::write(&from, content).unwrap();
+                    let file = open(&from, win32::DELETE | win32::SYNCHRONIZE);
+                    let file = Fd::from_system(file.as_raw_handle());
+                    move_opened_file_at(file, Fd::INVALID, &path[..], replace_if_exists)
+                };
+                let to = folder.join("to");
+                let read = || std::fs::read_to_string(&to).unwrap();
+                rename("first", false).unwrap();
+                assert_eq!(read(), "first");
+                assert_eq!(rename("second", false).unwrap_err().get_errno(), E::EEXIST);
+                assert_eq!(read(), "first");
+                rename("third", true).unwrap();
+                assert_eq!(read(), "third");
+                std::fs::remove_file(&to).unwrap();
+            }
         }
     }
 

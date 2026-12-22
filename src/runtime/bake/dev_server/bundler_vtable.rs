@@ -1,6 +1,7 @@
 //! The `DevServerHandle` vtable the bundler calls back through.
 
 use super::*;
+use bun_alloc::ast_alloc;
 
 // ══════════════════════════════════════════════════════════════════════════
 // CYCLEBREAK §Dispatch — DevServerVTable impl (high tier provides static)
@@ -50,8 +51,14 @@ bun_bundler::link_impl_DevServerHandle! {
             let current_bundle = (*this).current_bundle.as_mut().expect("infallible: bundle active");
             let start_data = core::mem::take(&mut current_bundle.start_data);
             let handle = bun_bundler::dispatch::DevServerHandle::of(this);
+            let outer_ast_alloc_state = ast_alloc::swap_state(current_bundle.ast_alloc_state.take());
             let mut had_sent_hmr_event = false;
-            let finalized = (*bv2).finish_from_bake_dev_server(&handle, start_data, &mut had_sent_hmr_event)?;
+            let finalized = (*bv2).finish_from_bake_dev_server(&handle, start_data, &mut had_sent_hmr_event);
+            let ast_alloc_state = ast_alloc::swap_state(outer_ast_alloc_state);
+            if let Some(current_bundle) = &mut (*this).current_bundle {
+                current_bundle.ast_alloc_state = ast_alloc_state;
+            }
+            let finalized = finalized?;
             super::finalize::finalize_bundle_cleanup(&mut *this, had_sent_hmr_event);
             finalized
         },

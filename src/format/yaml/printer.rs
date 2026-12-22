@@ -477,7 +477,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         document.next.map(|next| self.node(next)),
                     ) {
                         keeps_line_breaks = false;
-                        if should_print_hardline
+                        // Prettier doesn't print it in any document if the last one ends with such a scalar, or behind a
+                        // comment. Then the marker isn't a marker anymore.
+                        let ends_with_line_break = !should_print_hardline
+                            && self.is_last_document
+                            && !self.has_end_comments(document);
+                        if !ends_with_line_break
                             && !(self.flavor == Flavor::Oxfmt && self.is_empty(document))
                         {
                             self.out.hard_line();
@@ -568,11 +573,11 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     {
                         1 + usize::from(is_previous_line_empty(self.text, start))
                     } else if is_block {
-                        // A block scalar that keeps its line breaks already ends with one.
-                        if last.chomping == Chomping::Keep {
-                            0
-                        } else {
-                            2
+                        match last.chomping {
+                            // In the last document, a block scalar that keeps its line breaks already ends with one.
+                            // Prettier assumes that in every document, and the comment becomes a part of the scalar.
+                            Chomping::Keep => usize::from(!self.is_last_document),
+                            _ => 2,
                         }
                     } else {
                         let keeps_empty_line = self.node(last_child).kind == Kind::Mapping
@@ -667,6 +672,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     && part.end_comments.is_empty()
                     && part.trailing_comment.is_none()
             })
+    }
+
+    /// True if there are comments after its content.
+    fn has_end_comments(&self, document: &Node<'a>) -> bool {
+        let body = document.children.last().map(|id| self.node(id));
+        body.is_some_and(|body| !body.end_comments.is_empty())
     }
 
     /// `shouldPrintDocumentEndMarker`

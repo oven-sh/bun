@@ -842,7 +842,7 @@ impl Value {
                 let stream = {
                     let blob = self.use_();
                     blob.resolve_size_for_stream();
-                    if blob.needs_to_read_file() || blob.is_s3() {
+                    if blob.is_on_disk() || blob.is_s3() {
                         let blob_size = blob.size.get();
                         let bytes = ReadableStream::from_blob_copy_ref(cx, &blob, blob_size)?;
                         ReadableStream::text_decode_from(cx.global(), bytes)?
@@ -940,6 +940,7 @@ impl Value {
         }
 
         if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
+            webcore::blob::refuse_s3_in_form_data(global_this, &form_data)?;
             return match Blob::from_dom_form_data(global_this, &form_data) {
                 Ok(blob) => Ok(Value::Blob(blob)),
                 Err(err) => Err(err.throw(global_this)),
@@ -1345,14 +1346,14 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
     /// into the GC-traced `js.gc.stream` slot to break the cycle (the JS
     /// wrapper owns the stream; native side must not hold it strongly).
     fn check_body_stream_ref(&self, global_object: &JSGlobalObject) {
-        if let Some(js_value) = self.js_ref() {
-            if let Value::Locked(locked) = self.get_body_value() {
-                if let Some(stream) = locked.readable.get() {
-                    stream.value().ensure_still_alive();
-                    Self::stream_set_cached(js_value, global_object, stream.value());
-                    locked.readable.downgrade(global_object);
-                }
-            }
+        // Few bodies have a stream, and it takes longer to ask whether the object is alive.
+        if let Value::Locked(locked) = self.get_body_value()
+            && let Some(stream) = locked.readable.get()
+            && let Some(js_value) = self.js_ref()
+        {
+            stream.value().ensure_still_alive();
+            Self::stream_set_cached(js_value, global_object, stream.value());
+            locked.readable.downgrade(global_object);
         }
     }
 

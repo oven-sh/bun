@@ -628,9 +628,11 @@ pub(super) fn summarize_requests<'s>(
     let has_no_side_effects = code.analyzed.side_effects == DeclaredSideEffects::None
         || (lists_files_with_side_effects && resolver.is_free_of_side_effects(key.path));
     let may_be_barrel = has_no_side_effects
+        && !context.inputs.code.loads_whole_barrels
         && analysis.module_format == ModuleFormat::Esm
         && key.loader == HostLoader::default()
-        && !context.is_entry_point(key);
+        && !context.is_entry_point(key)
+        && !resolver.is_in_package_named(key.path, &context.inputs.code.packages_shared_with_disk);
     let mut summary = Summary {
         hir,
         bound,

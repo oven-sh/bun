@@ -314,8 +314,9 @@ fn output_for_chunk<'c>(
     if chunk.entry_point.is_entry_point() {
         let source_index = chunk.entry_point.source_index();
         let aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
-        output.exports = aliases[source_index as usize]
-            .iter()
+        let runtime_aliases = c.graph.meta.items_runtime_export_aliases();
+        output.exports = (aliases[source_index as usize].iter())
+            .chain(runtime_aliases[source_index as usize].iter())
             .map(|alias| &**alias)
             .collect();
         output.entry_point = input_path(c, source_index);

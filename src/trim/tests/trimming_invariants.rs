@@ -611,6 +611,8 @@ fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
     let program_features = Feature::all_entered_from(EnteredFrom::Program);
     let outside_language = [Feature::WebAssembly, Feature::Inspector, Feature::Profilers];
     let only_when_named = bun_trim::features_retained_by_name();
+    let mut whole_runtime = program_features;
+    whole_runtime.insert(Feature::PackageFiles);
     match cause {
         LoadsModuleByName => FeatureSet::from_features(&[Feature::DataFileLoaders]),
         LoadsCodeByName => {
@@ -636,11 +638,11 @@ fn features_opened_by(cause: UnseenCodeCause) -> FeatureSet {
             })
             .collect(),
         ReportMissing => {
-            let mut features = program_features;
+            let mut features = whole_runtime;
             features.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
             features
         }
-        _ => program_features,
+        _ => whole_runtime,
     }
 }
 
@@ -708,6 +710,16 @@ fn check_plan(
     }
     let removed = &request.remove_internal[..];
     let mut retained = close_over_followed_edges(table, seed, removed);
+    let runs_unseen_code = (used.causes.iter()).any(|unseen| unseen.cause.lets_unseen_code_run())
+        || used.can_start_worker_from_unseen_code();
+    let is_allowed = |feature| (request.allow.iter()).any(|name| name.features().contains(feature));
+    if bun_trim::READS_PACKAGE_FILES.into_iter().any(|feature| {
+        retained.contains(feature)
+            && !removed.contains(&feature)
+            && (runs_unseen_code || is_allowed(feature))
+    }) {
+        retained.insert(Feature::PackageFiles);
+    }
     if retained.contains(Feature::AotCompiler) && !removed.contains(&Feature::AotCompiler) {
         retained.union_with(&Feature::all_entered_from(EnteredFrom::CompiledCode));
         retained = close_over_followed_edges(table, retained, removed);

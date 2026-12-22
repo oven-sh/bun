@@ -4,7 +4,7 @@ use bun_lint::semantic::DeclarationKinds;
 use bun_lint::utils::oxlint::has_module_syntax;
 use bun_lint::utils::ts_scope::{
     Walks, get_rhs_node, has_rest_sibling, is_defined_in_array_pattern, is_read_for_itself,
-    is_referenced_in_array_pattern,
+    is_referenced_in_array_pattern, keeps_value_out_of_rest,
 };
 use bun_lint::utils::{estree_span, get_node_by_range_index};
 
@@ -872,6 +872,7 @@ fn handle_fixes<'a>(
         file: fixer.file(),
     };
     match def {
+        Declaration::Var(pat) | Declaration::Param(pat) if keeps_value_out_of_rest(pat) => None,
         Declaration::Var(pat) | Declaration::Param(pat) => fixes.fix_binding(pat),
         Declaration::Fn(func) if func.has_body() => {
             fixes.remove_declaration(estree_span(Node::Func(func)))

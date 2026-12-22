@@ -403,6 +403,8 @@ pub struct VirtualMachine {
     pub commonjs_custom_extensions:
         JsCell<bun_collections::StringArrayHashMap<crate::node_module_module::CustomLoader>>,
     pub has_mutated_built_in_extensions: Cell<u32>,
+    /// `Resolver::commonjs_global_folders`
+    pub(crate) commonjs_global_folders: JsCell<Box<[Box<[u8]>]>>,
 
     pub initial_script_execution_context_identifier: i32,
 
@@ -816,6 +818,11 @@ impl ExitHandler {
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
         vm.exit_handler.exit_code.set(code);
+    }
+
+    #[unsafe(no_mangle)]
+    pub(crate) extern "C" fn Bun__getUnhandledErrorCount(vm: &VirtualMachine) -> usize {
+        vm.unhandled_error_counter.get()
     }
 
     pub(crate) fn dispatch_on_exit(vm: &VirtualMachine) {
@@ -1788,7 +1795,8 @@ impl VirtualMachine {
             return true;
         }
 
-        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
+        // The errors of a worker are its own and its parent's, not the runner's.
+        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) && self.is_main_thread() {
             // What a listener throws comes back here, and is the runner's.
             if self.is_running_vitest_entry.get() && !self.is_handling_uncaught_exception.get() {
                 let _handling = self.is_handling_uncaught_exception.raise_for_scope();
@@ -2435,8 +2443,10 @@ pub struct WorkerExecArgvFlags {
     pub allow_addons: bool,
     /// `!--no-ffi-cc`
     pub allow_ffi_cc: bool,
-    /// A process-wide flag, which cannot be passed to a Worker
-    /// (`ERR_WORKER_INVALID_EXEC_ARGV`): `--disallow-code-generation-from-strings`.
+    /// The files of `--require` and `-r`, then those of `--import`.
+    pub preloads: Vec<Box<[u8]>>,
+    /// What is wrong (`ERR_WORKER_INVALID_EXEC_ARGV`): a process-wide flag, which cannot be passed to a Worker
+    /// (`--disallow-code-generation-from-strings`), or a flag without its file.
     pub invalid: Option<bun_core::ZBox>,
 }
 
@@ -2913,6 +2923,7 @@ impl VirtualMachine {
             deferred_task_called_js: Cell::new(false),
             commonjs_custom_extensions: JsCell::default(),
             has_mutated_built_in_extensions: Cell::new(0),
+            commonjs_global_folders: JsCell::default(),
             initial_script_execution_context_identifier: context_id,
             root_context: crate::ScriptExecutionContext::root(),
             dead_context: crate::ScriptExecutionContext::dead(),
@@ -3925,7 +3936,7 @@ impl VirtualMachine {
             return;
         }
 
-        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
+        if isBunTest.load(core::sync::atomic::Ordering::Relaxed) && self.is_main_thread() {
             if self.is_running_vitest_entry.get()
                 && Bun__handleUnhandledRejection(global_object, reason, promise) > 0
             {
@@ -4512,6 +4523,7 @@ impl VirtualMachine {
             && !self.finds_entry_points_by_path
             && self.has_mutated_built_in_extensions.get() == 0
             && self.commonjs_custom_extensions.get().len() == 0
+            && self.commonjs_global_folders.get().is_empty()
             && bun_paths::is_absolute(source_to_use);
         let shared =
             is_shared.then(|| SharedResolution::new(source_to_use, normalized_specifier, system));
@@ -4523,7 +4535,8 @@ impl VirtualMachine {
         // A `loop`
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
-        let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
+        let mut retry_on_not_found =
+            bun_paths::is_absolute(source_to_use) || bun_paths::is_absolute(normalized_specifier);
         // An executable often asks for packages that nobody installs: optional ones, in a `try`.
         // A name with `#` is looked up in package.json, whose folder stays the same when it is edited.
         let busts_only_changed_folders =
@@ -4994,6 +5007,14 @@ impl VirtualMachine {
                     location: None,
                 });
             }
+            if resolver.needs_package_json(folder, specifier) {
+                notes.push(bun_ast::Data {
+                    text: std::borrow::Cow::Borrowed(
+                        b"this executable doesn't read package.json files, which say where the files of a package are. To let it, build it with --compile-autoload-package-json, or with compile: { autoloadPackageJson: true } in Bun.build().",
+                    ),
+                    location: None,
+                });
+            }
             msg.notes = notes.into_boxed_slice();
             return Ok(Err(crate::ResolveMessage::create(global, &msg, source)));
         }
@@ -5381,6 +5402,7 @@ impl VirtualMachine {
         self.set_main(None);
         self.main_resolved_path.set(bun_core::String::EMPTY);
         self.unhandled_error_counter.set(0);
+        drop(self.commonjs_global_folders.take());
 
         if shares_global {
             self.undo_process_env_side_effects();

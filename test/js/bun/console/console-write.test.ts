@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe } from "harness";
 
 test("console.write rejects a non-object this", async () => {
   await using proc = Bun.spawn({
@@ -161,14 +161,12 @@ try {
 
 // With several arguments the caller gets that string and not the Promises: the script prints
 // "resolved", then dies on an unhandled EPIPE rejection.
-test.todoIf(!isWindows).skipIf(isWindows)(
-  "an awaited console.write of several arguments rejects with EPIPE when the reader has hung up",
-  async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `
+test.todo("an awaited console.write of several arguments rejects with EPIPE when the reader has hung up", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
 try {
   await console.write(Buffer.alloc(8 * 1024 * 1024, "x").toString(), "tail");
   console.error("resolved");
@@ -176,23 +174,22 @@ try {
   console.error("caught " + e.code);
 }
 `,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-      lazy: true,
-    });
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+    lazy: true,
+  });
 
-    const reader = proc.stdout.getReader();
-    await reader.read();
-    await reader.cancel();
+  const reader = proc.stdout.getReader();
+  await reader.read();
+  await reader.cancel();
 
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    const codes = process.platform === "darwin" ? ["EPIPE", "ENOTCONN"] : ["EPIPE"];
-    expect(stderr).toBeOneOf(codes.map(code => `caught ${code}\n`));
-    expect(exitCode).toBe(0);
-  },
-);
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const codes = process.platform === "darwin" ? ["EPIPE", "ENOTCONN"] : ["EPIPE"];
+  expect(stderr).toBeOneOf(codes.map(code => `caught ${code}\n`));
+  expect(exitCode).toBe(0);
+});
 
 test("console.write returns the byte count of its arguments", async () => {
   await using proc = Bun.spawn({

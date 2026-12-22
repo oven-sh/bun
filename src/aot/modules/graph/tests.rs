@@ -123,6 +123,7 @@ fn unfinished_graph(file_count: usize, rows: Vec<FileRow>) -> ModuleGraph {
         other_modules: Vec::new(),
         external_kinds: Vec::new(),
         runs_code_out_of_sight: false,
+        may_run_unseen_code: OnceLock::new(),
         synthetic_exports: Vec::new(),
         errors: Vec::new(),
         failures: Vec::new(),

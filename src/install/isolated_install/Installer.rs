@@ -100,10 +100,20 @@ pub struct Installer<'a> {
 /// The intrusive lists of blocked entries. An entry is on at most one.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Waiters {
-    /// The first entry that waits for this one.
+    /// The first entry that waits for this one to be done.
     first: store::entry::OptionalId,
+    /// The first entry that waits for the files of this one.
+    first_for_files: store::entry::OptionalId,
     /// The next entry that waits for what this one waits for.
     next: store::entry::OptionalId,
+}
+
+#[derive(Clone, Copy)]
+enum BlockedOn {
+    Done(StoreEntryId),
+    /// Entries in a cycle can't wait for each other to be done, but the bins of a dependency are only linked if their files
+    /// are there.
+    Files(StoreEntryId),
 }
 
 /// A task on the pool reads `self` and the store through `Task::installer`.
@@ -524,6 +534,10 @@ impl<'a> Installer<'a> {
         // fix: check if the task is unblocked after the task returns blocked, and only set/unset
         // blocked from the main thread.
 
+        // Its files are there by now.
+        let first = core::mem::take(&mut self.waiters[entry_id].first_for_files);
+        self.resume_waiters(first);
+
         if self.is_member(entry_id)
             && let Some(held) = self.held_members.as_mut()
         {
@@ -602,32 +616,41 @@ impl<'a> Installer<'a> {
     }
 
     /// Main thread only.
-    fn push_waiter(&mut self, dep: StoreEntryId, waiter: StoreEntryId) {
-        self.waiters[waiter].next = core::mem::replace(&mut self.waiters[dep].first, waiter.into());
+    fn push_waiter(&mut self, blocked_on: BlockedOn, waiter: StoreEntryId) {
+        let first = match blocked_on {
+            BlockedOn::Done(dep) => &mut self.waiters[dep].first,
+            BlockedOn::Files(dep) => &mut self.waiters[dep].first_for_files,
+        };
+        self.waiters[waiter].next = core::mem::replace(first, waiter.into());
     }
 
-    /// Returns the first unfinished non-cyclic dependency; runs on main and task threads, so `parent_dedupe` must not be shared.
+    /// Returns the first dependency that is in the way; runs on main and task threads, so `parent_dedupe` must not be shared.
     fn is_task_blocked(
         &self,
         entry_id: StoreEntryId,
         parent_dedupe: &mut ArrayHashMap<StoreEntryId, ()>,
-    ) -> Option<StoreEntryId> {
+    ) -> Option<BlockedOn> {
         let entries = &self.store.entries;
+        let pkg_bins = self.lockfile().packages.items_bin();
         let entry_deps = entries.items_dependencies();
         let entry_steps = entries.items_step();
 
         let deps = &entry_deps[entry_id];
         for dep in deps.slice() {
-            if entry_steps[dep.entry_id].load(Ordering::Acquire) != Step::Done as u32 {
+            let step = entry_steps[dep.entry_id].load(Ordering::Acquire);
+            if step != Step::Done as u32 {
                 // See `release_members`.
                 if self.is_member(dep.entry_id) && !self.is_member(entry_id) {
                     continue;
                 }
                 parent_dedupe.clear_retaining_capacity();
-                if self.store.is_cycle(entry_id, dep.entry_id, parent_dedupe) {
-                    continue;
+                if !self.store.is_cycle(entry_id, dep.entry_id, parent_dedupe) {
+                    return Some(BlockedOn::Done(dep.entry_id));
                 }
-                return Some(dep.entry_id);
+                let has_bin = pkg_bins[self.store.pkg_id(dep.entry_id)].tag != bin::Tag::None;
+                if has_bin && step == Step::LinkPackage as u32 {
+                    return Some(BlockedOn::Files(dep.entry_id));
+                }
             }
         }
         None
@@ -852,9 +875,23 @@ impl<'a> Installer<'a> {
             assert!(entry_steps[completed].load(Ordering::Relaxed) == Step::Done as u32);
         }
 
+        let Waiters {
+            first,
+            first_for_files,
+            ..
+        } = self.waiters[completed];
+        self.waiters[completed].first = Default::default();
+        self.waiters[completed].first_for_files = Default::default();
+        self.resume_waiters(first_for_files);
+        self.resume_waiters(first);
+    }
+
+    /// Main thread only: `first` and those after it in its list, which is no longer an entry's.
+    fn resume_waiters(&mut self, first: store::entry::OptionalId) {
+        let entry_steps = self.store.entries.items_step();
         let mut parent_dedupe: ArrayHashMap<StoreEntryId, ()> = ArrayHashMap::default();
 
-        let mut waiter = core::mem::take(&mut self.waiters[completed].first);
+        let mut waiter = first;
         while let Some(entry_id) = waiter.get() {
             waiter = core::mem::take(&mut self.waiters[entry_id].next);
             if Environment::CI_ASSERT {
@@ -1116,7 +1153,7 @@ impl Task {
 
                 Step::CheckIfBlocked => {
                     // preinstall scripts need to run before binaries can be linked. Block here if any dependencies
-                    // of this entry are not finished. Do not count cycles towards blocking.
+                    // of this entry are not finished. Entries in a cycle only wait for files.
 
                     // The main thread holds back a workspace that may have scripts. See
                     // `release_members`.
@@ -1636,18 +1673,17 @@ impl<'a> Installer<'a> {
                 }
             }
 
+            let dest = if uses_global_store || link_in_place {
+                self.real_store_path(entry_id, Which::Staging)
+            } else {
+                self.local_staging_path(entry_id, staging)
+            };
             let mut backend =
                 InstallMethod::from_u8(self.supported_backend.load(Ordering::Relaxed));
             let linked: sys::Result<()> = 'backend: loop {
-                // Rebuilt per iteration; this only re-runs once on an EXDEV/OPNOTSUPP retry.
-                let dest = if uses_global_store || link_in_place {
-                    self.real_store_path(entry_id, Which::Staging)
-                } else {
-                    self.local_staging_path(entry_id, staging)
-                };
-                let dest_subpath = match dest {
-                    Ok(dest) => OSPath::from(&dest),
-                    Err(err) => break 'backend Err(err),
+                let dest_subpath = match &dest {
+                    Ok(dest) => OSPath::from(dest),
+                    Err(err) => break 'backend Err(err.clone()),
                 };
                 match backend {
                     InstallMethod::Clonefile => {
@@ -1774,7 +1810,7 @@ impl<'a> Installer<'a> {
 
             if uses_global_store
                 || link_in_place
-                || self.commit_local_store_package(entry_id, staging)
+                || dest.is_ok_and(|staging| self.commit_local_store_package(entry_id, staging))
             {
                 return Ok(made_entry);
             }
@@ -2456,15 +2492,11 @@ impl<'a> Installer<'a> {
 
     /// Moves the package to its final path, which is what the next install checks before skipping
     /// it. Returns false if the caller should link in place instead.
-    fn commit_local_store_package(&self, entry_id: StoreEntryId, mode: Staging) -> bool {
-        let (Ok(staging), Ok(final_)) = (
-            self.local_staging_path(entry_id, mode),
-            self.store_path(entry_id),
-        ) else {
+    fn commit_local_store_package(&self, entry_id: StoreEntryId, staging: Path) -> bool {
+        let staging = sys::DeleteTreeOnDrop::new(Fd::cwd(), staging);
+        let Ok(final_) = self.store_path(entry_id) else {
             return false;
         };
-
-        let staging = sys::DeleteTreeOnDrop::new(Fd::cwd(), staging);
         if rename_staging_into_place(Fd::cwd(), &staging, &final_).is_ok() {
             staging.keep();
             return true;

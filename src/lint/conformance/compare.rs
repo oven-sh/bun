@@ -279,11 +279,18 @@ pub(crate) fn oxlint_problem(
     }
     let steps: [(&[u8], &[SuggestionKind]); 3] = [
         (b"output", &[]),
-        (b"outputWithSuggestions", &[SuggestionKind::Suggestion]),
+        (
+            b"outputWithSuggestions",
+            &[
+                SuggestionKind::Suggestion,
+                SuggestionKind::FixWithoutComment,
+            ],
+        ),
         (
             b"outputDangerously",
             &[
                 SuggestionKind::Suggestion,
+                SuggestionKind::FixWithoutComment,
                 SuggestionKind::DangerousFix,
                 SuggestionKind::DangerousSuggestion,
             ],

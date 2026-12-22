@@ -81,6 +81,6 @@ test("a fixture that cannot be compiled costs the test that imports it and no ot
   expect(plain.exitCode).toBe(0);
   // BuildMessage is the class of Bun's transpiler. What only the checker or the compiler finds in a file is a SyntaxError.
   const compiled = (line: string) =>
-    /^SEEN (?:dup-export|too-deep)\.js /.test(line) ? line.replace("BuildMessage", "SyntaxError") : line;
+    /^SEEN too-deep\.js /.test(line) ? line.replace("BuildMessage", "SyntaxError") : line;
   expect(one).toEqual({ ...plain, seen: plain.seen.map(compiled) });
 }, 240_000);

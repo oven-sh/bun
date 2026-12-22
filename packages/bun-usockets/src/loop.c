@@ -1087,6 +1087,9 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         if (length > LIBUS_SCRATCH_KEPT_LENGTH) {
                             us_internal_loop_scratch_did_grow(loop);
                         }
+#ifdef _WIN32
+                        s->sent_since_input = 0;
+#endif
                         if (UNLIKELY(s->lingering) && (s->lingered_bytes += length) >= LIBUS_LINGER_MAX_BYTES) {
                             us_socket_pause(s);
                         }

@@ -11,7 +11,7 @@ use bun_url::form_urlencoded;
 use crate::generated_bindgen::blob::BlobOrBuildArtifact;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
-use crate::webcore::blob::BlobContentType;
+use crate::webcore::blob::{self, BlobContentType};
 use crate::webcore::dom_form_data::{DOMFormData, Value};
 
 declare_scope!(FormData, visible);
@@ -109,7 +109,16 @@ pub(crate) fn from_blob(
     input: BlobOrBuildArtifact<'_>,
     boundary: Option<&[u8]>,
 ) -> JsResult<JSValue> {
-    parse(heap, input.blob().shared_view(), boundary)
+    let blob = input.blob();
+    if !blob.is_parts() {
+        return parse(heap, blob.shared_view(), boundary);
+    }
+    let bytes = blob::parts::read_blocking(blob).map_err(|err| {
+        // SAFETY: to make an error runs no JavaScript.
+        let global = unsafe { heap.global() };
+        global.throw_value(blob::parts::error_to_js(err, global))
+    })?;
+    parse(heap, &bytes, boundary)
 }
 
 fn essence(mime_type: &[u8]) -> &[u8] {
@@ -191,6 +200,7 @@ fn to_js_from_url_encoded_data(global: &JSGlobalObject, input: &[u8]) -> JsResul
     let form = DOMFormData::default();
     form_urlencoded::parse(query, |name, value| form.push((name, Value::String(value))))
         .map_err(|_| global.throw_out_of_memory())?;
+    form.did_parse(input.len());
     Ok(form.to_js(global))
 }
 
@@ -260,6 +270,7 @@ pub(crate) fn to_js_from_multipart_data(
         }
     }
 
+    form.did_parse(input.len());
     Ok(form.to_js(global))
 }
 

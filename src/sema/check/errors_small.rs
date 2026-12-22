@@ -342,7 +342,6 @@ impl<'p> Checker<'p, '_> {
             (self.type_only_node, self.check_in_flow_loop) = outside;
             ty
         };
-        let start = self.start_inside_parentheses(file, location);
         // An enum member has a constant value.
         if let (TypeData::EnumLit { value, .. }, ExprKind::Dot { obj, .. }) =
             (self.data(ty), hir.checked_kind(location))
@@ -356,6 +355,7 @@ impl<'p> Checker<'p, '_> {
                     number != 0.0 && !number.is_nan()
                 }
             };
+            let start = self.start_inside_parentheses(file, location);
             let end = self.end_inside_parentheses(file, location);
             self.error_at(
                 (file, start, end),
@@ -393,7 +393,11 @@ impl<'p> Checker<'p, '_> {
             && (self.is_symbol_used_in_binary_expression_chain(file, chain, &tested_symbol)
                 || body.is_some() && self.is_symbol_used_below(file, body, &tested_symbol, target));
         if !is_used {
-            let at = (file, start, self.end_inside_parentheses(file, location));
+            let at = (
+                file,
+                self.error_start_inside_parentheses(file, location),
+                self.error_end_inside_parentheses(file, location),
+            );
             if is_promise {
                 // `getTypeNameForErrorDisplay`: two types that print identically are both printed with qualified names.
                 let name = self.type_names_for_error_display(ty, ty).0;

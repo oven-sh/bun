@@ -69,7 +69,7 @@ impl<'a> Reassignments<'a> {
     }
 }
 
-impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+impl P<'_, '_> {
     #[inline]
     pub(crate) fn note_assignment_to(&mut self, target: &Expr) {
         match target.data {
@@ -166,37 +166,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         }
     }
 
-    /// `yes` or `no`, if `test` is "require", "!require" or "typeof require === 'function'", where `require` is a function.
+    /// `yes` or `no`, if `test` checks for `require`, where it is a function.
     fn choose_by_require(&self, test: Expr, yes: Expr, no: Expr) -> Option<Expr> {
-        let is_type = |it| {
-            bun_ast::simplify::operand_of(it, OpCode::UnTypeof)
-                .is_some_and(|it| self.is_named_require(it))
-        };
-        match test.data {
-            ExprData::EUnary(e) if e.op == OpCode::UnNot => {
-                self.is_named_require(e.value).then_some(no)
-            }
-            ExprData::EBinary(e) => {
-                let name = if is_type(e.left) {
-                    e.right
-                } else if is_type(e.right) {
-                    e.left
-                } else {
-                    return None;
-                };
-                let is_function = name.data.e_string()?.eql_comptime(b"function");
-                match e.op {
-                    OpCode::BinLooseEq | OpCode::BinStrictEq => {
-                        Some(if is_function { yes } else { no })
-                    }
-                    OpCode::BinLooseNe | OpCode::BinStrictNe => {
-                        Some(if is_function { no } else { yes })
-                    }
-                    _ => None,
-                }
-            }
-            _ => self.is_named_require(test).then_some(yes),
-        }
+        self.choose_by_check((b"require", b"function"), test, yes, no)
     }
 
     fn is_named_require(&self, expr: Expr) -> bool {

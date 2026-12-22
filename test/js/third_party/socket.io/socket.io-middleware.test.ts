@@ -3,9 +3,8 @@ import { Server, Socket } from "socket.io";
 
 import { createClient, createPartialDone, fail, success } from "./support/util.ts";
 
-// Hanging tests are disabled because they cause the test suite to hang
-describe.skip("middleware", () => {
-  it.skip("should call functions", done => {
+describe("middleware", () => {
+  it("should call functions", done => {
     const io = new Server(0);
     let timeout: Timer;
 
@@ -34,7 +33,7 @@ describe.skip("middleware", () => {
     const socket = createClient(io);
     timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 200);
+    }, 4_000);
     socket.on("connect", () => {
       try {
         clearTimeout(timeout);
@@ -62,7 +61,7 @@ describe.skip("middleware", () => {
     socket = createClient(io);
     timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 200);
+    }, 4_000);
     socket.on("connect", () => {
       done(new Error("nope"));
     });
@@ -91,7 +90,7 @@ describe.skip("middleware", () => {
     const socket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 200);
+    }, 4_000);
 
     socket.on("connect", () => {
       clearTimeout(timeout);
@@ -124,7 +123,7 @@ describe.skip("middleware", () => {
     const clientSocket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), clientSocket);
-    }, 200);
+    }, 4_000);
 
     io.on("connection", socket => {
       try {
@@ -184,7 +183,7 @@ describe.skip("middleware", () => {
     socket = createClient(io);
     timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 200);
+    }, 4_000);
 
     io.on("connection", socket => {
       clearTimeout(timeout);
@@ -216,7 +215,7 @@ describe.skip("middleware", () => {
     const chat = createClient(io, "/chat");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), chat);
-    }, 1000);
+    }, 4_000);
 
     chat.on("connect", () => {
       clearTimeout(timeout);
@@ -239,7 +238,7 @@ describe.skip("middleware", () => {
     const socket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 200);
+    }, 4_000);
 
     socket.on("connect", () => {
       clearTimeout(timeout);
@@ -253,7 +252,7 @@ describe.skip("middleware", () => {
     const socket2 = createClient(io, "/chat");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket1, socket2);
-    }, 200);
+    }, 4_000);
 
     const partialDone = createPartialDone(2, () => {
       clearTimeout(timeout);
@@ -273,7 +272,7 @@ describe.skip("middleware", () => {
     const clientSocket = createClient(io, "/");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), clientSocket);
-    }, 200);
+    }, 4_000);
     io.use((socket, next) => {
       try {
         expect(socket.connected).toBe(false);

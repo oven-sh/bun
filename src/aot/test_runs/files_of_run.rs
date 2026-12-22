@@ -1,6 +1,8 @@
 use bun_sort::SortByNumber;
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 use std::mem::{replace, take};
+use std::ops::Range;
 
 use bun_ast::import_record::is_test_module;
 use bun_core::strings;
@@ -15,9 +17,9 @@ use bun_sema::import_sites::{
     ImportSiteKind, ImportSpecifier, find_sites_by_name, find_statement_sites,
 };
 use bun_sema::program::{FileId, Files};
-use bun_sema::resolve::{ancestors, basename, inside, parent_directory};
+use bun_sema::resolve::{ancestors, inside, parent_directory};
 use bun_sema::session::{Arena, Session};
-use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sema::util::{FxHashMap, FxHashSet, FxHasher, SharedSort};
 use bun_sema_driver::host::{from_argument, from_native, to_native};
 use bun_sema_parser::{
     CompileParseOptions, JsDocComments, parse_for_compile, parse_for_compile_in,
@@ -275,6 +277,16 @@ fn is_relative(text: &[u8]) -> bool {
     text.starts_with(b"./") || text.starts_with(b"../") || text == b"." || text == b".."
 }
 
+/// The path that the relative path `text` leads to from `folder`. One that ends in a slash or a dot leads to the index file of
+/// a folder, and never to a file beside it that has the folder's name.
+fn path_from(folder: &[u8], text: &[u8]) -> Vec<u8> {
+    let path = from_argument(folder, text);
+    match strings::after_last_char(text, b'/') {
+        b"" | b"." | b".." => inside(&path, b"index"),
+        _ => path,
+    }
+}
+
 /// An import site of the file may have a specifier that stands in no statement and no string of the file, or may stand in
 /// a statement that never runs. Only folding and the scan of the calls find such a site.
 fn has_sites_that_need_folding(hir: &File<'_>, atoms: &Interner<'_>) -> bool {
@@ -513,7 +525,7 @@ fn read_what_file_writes_by(
         let specifier = atoms.bytes(specifier);
         written.takes_from_test_runner |= is_test_module(specifier);
         if is_relative(specifier) {
-            let path = from_argument(folder, specifier);
+            let path = path_from(folder, specifier);
             written.paths.push((path, !exports_again));
         }
     }
@@ -522,7 +534,7 @@ fn read_what_file_writes_by(
         if let ExprKind::String(text) = node.kind
             && is_relative(atoms.bytes(text))
         {
-            let path = from_argument(folder, atoms.bytes(text));
+            let path = path_from(folder, atoms.bytes(text));
             if !sited.contains(&path) {
                 written.paths.push((path, true));
             }
@@ -531,89 +543,162 @@ fn read_what_file_writes_by(
     written
 }
 
-fn find_last_word(file: &[u8]) -> &[u8] {
-    match without_extension(basename(file)) {
-        b"index" => basename(parent_directory(file)),
-        word => word,
-    }
+fn hash_of_path(path: &[u8]) -> u64 {
+    let mut hasher = FxHasher::default();
+    path.hash(&mut hasher);
+    hasher.finish()
 }
 
-struct LastWords<'a> {
-    numbers: FxHashMap<&'a [u8], u32>,
-    longest: usize,
-}
-
-fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> WordsWritten {
-    const LONGEST_EXTENSION: usize = 4;
-    let mut written: Vec<u32> = Vec::new();
-    let mut levels_of_index_files: Vec<u32> = Vec::new();
-    let mut climbed: Option<u32> = None;
-    for part in strings::split_any(text, b"/\"'`") {
-        if let Some(levels) = climbed
-            && without_extension(part) == b"index"
-        {
-            levels_of_index_files.push(levels);
+/// What the escape behind a backslash stands for, and how long it is. `None` for the end of a line, which stands for nothing.
+fn read_escape(text: &[u8]) -> Option<(Option<char>, usize)> {
+    let number = |digits: Range<usize>, radix: u32| {
+        let digits = std::str::from_utf8(text.get(digits)?).ok()?;
+        u32::from_str_radix(digits, radix).ok()
+    };
+    let (code, length) = match text {
+        [b'\r', b'\n', ..] => return Some((None, 2)),
+        [b'\n' | b'\r', ..] => return Some((None, 1)),
+        [b'x', ..] => (number(1..3, 16)?, 3),
+        [b'u', b'{', ..] => {
+            let end = strings::index_of_char_usize(text, b'}')?;
+            (number(2..end, 16)?, end + 1)
         }
-        climbed = match part {
-            b"." => Some(climbed.unwrap_or(0)),
-            b".." => Some(climbed.unwrap_or(0) + 1),
-            b"" => climbed,
-            _ => None,
-        };
-        if let Some(levels) = climbed {
-            let end = part.as_ptr() as usize - text.as_ptr() as usize + part.len();
-            if text.get(end).is_some_and(|&behind| behind != b'/') {
-                levels_of_index_files.push(levels);
+        [b'u', ..] => match (number(1..5, 16)?, text.get(5..7)) {
+            (high @ 0xd800..0xdc00, Some(b"\\u")) => {
+                let low = number(7..11, 16)?.checked_sub(0xdc00)?;
+                (0x1_0000 + ((high - 0xd800) << 10) + low, 11)
             }
+            (code, _) => (code, 5),
+        },
+        [first @ b'0'..=b'7', rest @ ..] => {
+            let most = if *first < b'4' { 2 } else { 1 };
+            let more = rest.iter().take(most);
+            let length = 1 + more.take_while(|it| matches!(it, b'0'..=b'7')).count();
+            (number(0..length, 8)?, length)
         }
-        if part.len() > words.longest + LONGEST_EXTENSION {
+        [b'b' | b'f' | b'n' | b'r' | b't' | b'v', ..] => (u32::from(b' '), 1),
+        [first, ..] if first.is_ascii() => (u32::from(*first), 1),
+        _ => return Some((None, 0)),
+    };
+    Some((Some(char::from_u32(code)?), length))
+}
+
+/// The string that begins at the start of `text` and ends in front of `quote`, without its escapes.
+fn read_string(text: &[u8], quote: u8) -> Option<Vec<u8>> {
+    let mut read = Vec::new();
+    let mut at = 0;
+    loop {
+        let byte = *text.get(at)?;
+        at += 1;
+        if byte == quote {
+            return Some(read);
+        }
+        if byte != b'\\' {
+            read.push(byte);
             continue;
         }
-        let shorter = without_extension(part);
-        let shorter = (shorter.len() < part.len()).then_some(shorter);
-        for spelled in [Some(part), shorter].into_iter().flatten() {
-            if let Some(&number) = words.numbers.get(spelled) {
-                written.push(number);
+        let (spelled, length) = read_escape(&text[at..])?;
+        if let Some(spelled) = spelled {
+            read.extend_from_slice(spelled.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        at += length;
+    }
+}
+
+/// The hashes of the relative paths between quotes in `text`.
+fn find_relative_paths_written(folder: &[u8], text: &[u8]) -> Vec<u64> {
+    let mut paths = Vec::new();
+    let mut from = 0;
+    while let Some(found) = strings::index_of_any(&text[from..], b"\"'`") {
+        let at = from + found;
+        from = at + 1;
+        let rest = &text[from..];
+        let may_begin_with_dot = match rest {
+            [b'.', ..] => true,
+            [b'\\', escape @ ..] => {
+                matches!(read_escape(escape), Some((Some('.') | None, _)))
             }
+            _ => false,
+        };
+        if may_begin_with_dot
+            && let Some(written) = read_string(rest, text[at])
+            && is_relative(&written)
+        {
+            paths.push(hash_of_path(&path_from(folder, &written)));
         }
     }
-    written.sort_numbers();
-    written.dedup();
-    WordsWritten {
-        numbers: written,
-        levels_of_index_files,
-        size_of_text: text.len(),
-    }
+    paths.sort_numbers();
+    paths.dedup();
+    paths
 }
 
 #[derive(Default)]
-struct WordsWritten {
-    numbers: Vec<u32>,
-    levels_of_index_files: Vec<u32>,
+struct PathsWritten {
+    /// `find_relative_paths_written`.
+    paths: Vec<u64>,
     size_of_text: usize,
 }
 
-type ImportersBySpelling = FxHashMap<Vec<u8>, Vec<(usize, bool)>>;
+/// What parsing the files outside the run has shown. A file is the index of it.
+struct ParsedCode {
+    count: usize,
+    is_parsed: Vec<bool>,
+    takes_from_test_runner: Vec<bool>,
+    importers_by_spelling: FxHashMap<Vec<u8>, Vec<(usize, bool)>>,
+}
 
-fn note_paths_written(importers: &mut ImportersBySpelling, file: usize, written: Written) {
-    for (path, takes_for_itself) in written.paths {
-        let importers = importers.entry(path).or_default();
-        importers.push((file, takes_for_itself));
+impl ParsedCode {
+    fn of(files: usize) -> ParsedCode {
+        ParsedCode {
+            count: 0,
+            is_parsed: vec![false; files],
+            takes_from_test_runner: vec![false; files],
+            importers_by_spelling: FxHashMap::default(),
+        }
+    }
+
+    fn add(
+        &mut self,
+        files: Vec<u32>,
+        parse: &(dyn Fn(u32) -> Option<Written> + Sync),
+        in_parallel: InParallel<'_>,
+    ) {
+        self.count += files.len();
+        let written = map_each(files.clone(), in_parallel, parse);
+        for (file, written) in files.into_iter().map(|it| it as usize).zip(written) {
+            self.is_parsed[file] = true;
+            let written = written.unwrap_or_default();
+            self.takes_from_test_runner[file] = written.takes_from_test_runner;
+            for (path, takes_for_itself) in written.paths {
+                let importers = self.importers_by_spelling.entry(path).or_default();
+                importers.push((file, takes_for_itself));
+            }
+        }
     }
 }
 
 const BYTES_PARSED_IN_THE_FIRST_ROUND: usize = 16 << 20;
 
-fn find_importers_below_roots(places: &[PlaceOfImporter]) -> Vec<Option<usize>> {
+/// For each place, the importer that takes it: the first by path of those that are taken themselves. What only exports a file
+/// again hands it to its own importer.
+fn name_importers(graph: &Importers, paths: &[Vec<u8>]) -> Vec<Option<usize>> {
+    let places = &graph.places;
+    let mut by_path: Vec<(&[u8], usize)> = (0..places.len())
+        .filter(|&it| graph.is_active(it))
+        .map(|it| (paths[it].as_slice(), it))
+        .collect();
+    by_path.shared_sort_unstable();
     let mut taken_by: Vec<Option<usize>> = vec![None; places.len()];
-    let mut pending: Vec<usize> = (0..places.len()).filter(|&it| places[it].is_root).collect();
-    while let Some(importer) = pending.pop() {
+    for (_, importer) in by_path {
         let place = &places[importer];
-        for &(imported, takes_for_itself) in &place.imports {
-            if (takes_for_itself || place.is_imported) && taken_by[imported].is_none() {
-                let through = taken_by[importer].filter(|_| !takes_for_itself);
-                taken_by[imported] = Some(through.unwrap_or(importer));
-                pending.push(imported);
+        let imports = place.imports.iter();
+        let takes = imports.filter(|it| it.1 || place.is_root && place.is_imported);
+        let mut pending: Vec<usize> = takes.map(|it| it.0).collect();
+        while let Some(imported) = pending.pop() {
+            if taken_by[imported].is_none() {
+                taken_by[imported] = Some(importer);
+                let handed_on = places[imported].imports.iter().filter(|it| !it.1);
+                pending.extend(handed_on.map(|it| it.0));
             }
         }
     }
@@ -741,57 +826,62 @@ impl Importers {
     }
 }
 
+/// While one thread parses the longest of `files`, the others parse what imports the files: the search asks for that next.
+fn add_files_that_come_next(
+    files: &mut Vec<u32>,
+    thread_count: usize,
+    size_of: &dyn Fn(u32) -> usize,
+    find_importers: &dyn Fn(u32) -> Vec<u32>,
+) {
+    let longest = files.iter().map(|&it| size_of(it)).max().unwrap_or(0);
+    let mut left =
+        (longest * thread_count).saturating_sub(files.iter().map(|&it| size_of(it)).sum());
+    let mut is_listed: FxHashSet<u32> = files.iter().copied().collect();
+    let mut looked_at = 0;
+    while left > 0
+        && let Some(&file) = files.get(looked_at)
+    {
+        looked_at += 1;
+        for importer in find_importers(file) {
+            if left > 0 && is_listed.insert(importer) {
+                left = left.saturating_sub(size_of(importer).max(1));
+                files.push(importer);
+            }
+        }
+    }
+}
+
 fn find_importers_outside_run_in_rounds(
     disk: &CodeOnDisk<'_>,
     asked_first: &[Vec<u8>],
-    may_be_asked: &[Vec<u8>],
     choose_next: &mut dyn FnMut(&[Vec<u8>], Vec<Option<Vec<u8>>>) -> Vec<Vec<u8>>,
 ) {
     let unread = list_code_that_run_does_not_reach(disk);
     let in_memory_files = disk.in_memory_files;
-    let mut words = LastWords {
-        numbers: FxHashMap::default(),
-        longest: 0,
+    let read_paths = |path: &Vec<u8>| -> PathsWritten {
+        let text = read_file(in_memory_files, path).unwrap_or_default();
+        PathsWritten {
+            paths: find_relative_paths_written(parent_directory(path), &text),
+            size_of_text: text.len(),
+        }
     };
-    let files = asked_first.iter().chain(&unread).chain(may_be_asked);
-    for file in files {
-        let (number, word) = (words.numbers.len() as u32, find_last_word(file));
-        words.numbers.entry(word).or_insert(number);
-        words.longest = words.longest.max(word.len());
-    }
-    let numbers = &words.numbers;
-    let read_words = |path: &Vec<u8>| -> WordsWritten {
-        let text = read_file(in_memory_files, path);
-        text.map_or_else(WordsWritten::default, |text| {
-            find_last_words_written(&text, &words)
-        })
-    };
-    let words_of_files = map_each(unread.iter().collect(), disk.in_parallel, &read_words);
-    let mut writers: Vec<Vec<u32>> = vec![Vec::new(); numbers.len()];
-    let mut writers_of_index_files: FxHashMap<Vec<u8>, Vec<u32>> = FxHashMap::default();
-    let mut is_parsed = vec![false; unread.len()];
+    let paths_of_files = map_each(unread.iter().collect(), disk.in_parallel, &read_paths);
+    let mut writers_of_paths: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
     let mut size_of_text = vec![0; unread.len()];
-    let mut takes_from_test_runner = vec![false; unread.len()];
-    let mut importers_by_spelling: ImportersBySpelling = FxHashMap::default();
-    for (file, written) in words_of_files.into_iter().enumerate() {
-        size_of_text[file] = written.size_of_text;
-        for word in written.numbers {
-            writers[word as usize].push(file as u32);
-        }
-        for levels in written.levels_of_index_files {
-            let mut folders = ancestors(parent_directory(&unread[file]));
-            if let Some(folder) = folders.nth(levels as usize) {
-                let writers = writers_of_index_files.entry(inside(folder, b"index"));
-                writers.or_default().push(file as u32);
-            }
+    for (file, written) in (0..).zip(paths_of_files) {
+        size_of_text[file as usize] = written.size_of_text;
+        for path in written.paths {
+            writers_of_paths.entry(path).or_default().push(file);
         }
     }
-    let mut counts = CodeOutsideRun {
-        files: unread.len(),
-        ..CodeOutsideRun::default()
-    };
     let sessions_of_atoms: Vec<Session> = (0..disk.thread_count).map(|_| Session::new()).collect();
     let atoms = InternerPerThread::new_in(&sessions_of_atoms);
+    let parse = |file: u32| -> Option<Written> {
+        let path = &unread[file as usize];
+        let text = read_file(in_memory_files, path)?;
+        Some(read_what_file_writes(path, &text, atoms.own()))
+    };
+    let mut parsed = ParsedCode::of(unread.len());
     let mut is_importer = vec![false; unread.len()];
     let mut asked_count = 0;
     let mut bytes_per_round = BYTES_PARSED_IN_THE_FIRST_ROUND;
@@ -814,17 +904,14 @@ fn find_importers_outside_run_in_rounds(
                 break;
             }
             let mut round = take(&mut graph.unexplored);
-            let size_of = |file: &u32| match is_parsed[*file as usize] {
+            let size_of = |file: &u32| match parsed.is_parsed[*file as usize] {
                 true => 0,
                 false => size_of_text[*file as usize],
             };
             let count_bytes = |place: usize| -> usize {
-                let file = &sought[place];
-                let number = numbers.get(find_last_word(file));
-                let of_word = number.map_or(&[][..], |&number| &writers[number as usize]);
-                let of_folder = writers_of_index_files.get(without_extension(file));
-                let of_folder = of_folder.map_or(&[][..], Vec::as_slice);
-                of_word.iter().chain(of_folder).map(size_of).sum()
+                let spellings = list_spellings(&sought[place]).into_iter();
+                let writers = spellings.filter_map(|it| writers_of_paths.get(&hash_of_path(&it)));
+                writers.flatten().map(size_of).sum()
             };
             let mut by_size: Vec<(usize, usize)> = round
                 .iter()
@@ -847,35 +934,35 @@ fn find_importers_outside_run_in_rounds(
             let mut to_parse: Vec<u32> = Vec::new();
             for &place in &round {
                 graph.places[place].is_explored = true;
-                let file = &sought[place];
-                if let Some(&number) = numbers.get(find_last_word(file)) {
-                    to_parse.append(&mut writers[number as usize]);
-                }
-                if let Some(mut writers) = writers_of_index_files.remove(without_extension(file)) {
-                    to_parse.append(&mut writers);
+                for spelling in list_spellings(&sought[place]) {
+                    let writers = writers_of_paths.remove(&hash_of_path(&spelling));
+                    to_parse.extend(writers.into_iter().flatten());
                 }
             }
             to_parse.sort_numbers();
-            to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
-            counts.parsed += to_parse.len();
+            to_parse.dedup();
+            to_parse.retain(|&file| !parsed.is_parsed[file as usize]);
             let bytes_to_parse = to_parse.iter().map(|&file| size_of_text[file as usize]);
             work_since_last_look += round.len() + bytes_to_parse.sum::<usize>();
-            let parse = |file: u32| -> Option<Written> {
-                let path = &unread[file as usize];
-                let text = read_file(in_memory_files, path)?;
-                Some(read_what_file_writes(path, &text, atoms.own()))
-            };
-            let parsed = map_each(to_parse.clone(), disk.in_parallel, &parse);
-            for (file, written) in to_parse.into_iter().zip(parsed) {
-                if let Some(written) = written {
-                    takes_from_test_runner[file as usize] = written.takes_from_test_runner;
-                    note_paths_written(&mut importers_by_spelling, file as usize, written);
-                }
-            }
+            add_files_that_come_next(
+                &mut to_parse,
+                disk.thread_count,
+                &|file| size_of_text[file as usize],
+                &|file| {
+                    let spellings = list_spellings(&unread[file as usize]).into_iter();
+                    let writers =
+                        spellings.filter_map(|it| writers_of_paths.get(&hash_of_path(&it)));
+                    let writers = writers.flatten().copied();
+                    writers
+                        .filter(|&it| !parsed.is_parsed[it as usize])
+                        .collect()
+                },
+            );
+            parsed.add(to_parse, &parse, disk.in_parallel);
             let mut found: Vec<(usize, usize, bool)> = Vec::new();
             for &place in &round {
                 for spelling in list_spellings(&sought[place]) {
-                    let importers = importers_by_spelling.get(&spelling);
+                    let importers = parsed.importers_by_spelling.get(&spelling);
                     let importers = importers.map_or(&[][..], Vec::as_slice).iter();
                     found.extend(importers.map(|&(importer, takes)| (importer, place, takes)));
                 }
@@ -888,7 +975,7 @@ fn find_importers_outside_run_in_rounds(
                     continue;
                 }
                 graph.note_imported(imported);
-                if takes_from_test_runner[importer] {
+                if parsed.takes_from_test_runner[importer] {
                     continue;
                 }
                 let place = *place_in_sought.entry(importer).or_insert_with(|| {
@@ -912,14 +999,19 @@ fn find_importers_outside_run_in_rounds(
         for &importer in place_in_sought.keys() {
             is_importer[importer] = true;
         }
-        let taken_by = find_importers_below_roots(&graph.places);
+        let taken_by = name_importers(&graph, &sought);
         let importers = taken_by[..asked.len()].iter();
         let importers = importers.map(|importer| importer.map(|place| sought[place].clone()));
         let next = choose_next(&asked, importers.collect());
         asked = next;
     }
-    counts.import_what_is_sought = is_importer.iter().filter(|it| **it).count();
-    counts.take_from_test_runner = takes_from_test_runner.iter().filter(|it| **it).count();
+    let count = |of: &[bool]| of.iter().filter(|it| **it).count();
+    let counts = CodeOutsideRun {
+        files: unread.len(),
+        parsed: parsed.count,
+        import_what_is_sought: count(&is_importer),
+        take_from_test_runner: count(&parsed.takes_from_test_runner),
+    };
     say_code_outside_run(asked_count, &counts);
     drop(atoms);
     drop_each(sessions_of_atoms, disk.in_parallel);
@@ -1249,7 +1341,7 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> WhoseFiles {
                 files_beyond_first_groups,
             ))
         };
-        find_importers_outside_run_in_rounds(&disk, &first, &asked, &mut choose_next);
+        find_importers_outside_run_in_rounds(&disk, &first, &mut choose_next);
         for file in loaders {
             let importer = importers_on_disk.remove(&file);
             importers.extend(importer.map(|importer| (name_of(file).to_vec(), importer)));
@@ -1332,16 +1424,16 @@ pub(crate) fn find_whose_files(input: &RunInput<'_, '_>) -> WhoseFiles {
 #[cfg(test)]
 mod tests {
     use super::{
-        CodeOnDisk, FindSites, LastWords, SitesOfFile, find_importers_outside_run_in_rounds,
-        find_last_words_written, find_sites_by_analysis, find_sites_of_file, list_spellings,
-        read_what_file_writes, read_what_file_writes_by, without_extension,
+        CodeOnDisk, FindSites, SitesOfFile, find_importers_outside_run_in_rounds,
+        find_relative_paths_written, find_sites_by_analysis, find_sites_of_file, hash_of_path,
+        list_spellings, read_what_file_writes, read_what_file_writes_by, without_extension,
     };
     use crate::ir::parallel::run_serially;
     use bun_sema::atom::{Atom, Interner};
     use bun_sema::fold::{FoldInputs, FoldOptions};
     use bun_sema::hir::File;
     use bun_sema::session::{Arena, Session};
-    use bun_sema::util::{FxHashMap, FxHashSet};
+    use bun_sema::util::FxHashSet;
 
     #[test]
     fn importers_outside_the_run_do_not_hang_on_the_sizes_of_the_files() {
@@ -1353,8 +1445,16 @@ mod tests {
             ),
             ("/made-up/other/word-alone.ts", "export const name = \"fixtures\";\n".to_string()),
             (
+                "/made-up/support/utils/split.ts",
+                "export const parts = (text: string) => text.split(\".\");\n".to_string(),
+            ),
+            (
                 "/made-up/tools/uses-taken.ts",
                 "import { taken } from \"../support/taken\";\nexport const used = taken(1);\n".to_string(),
+            ),
+            (
+                "/made-up/zz/also-uses-taken.ts",
+                "import { taken } from \"../support/taken\";\nexport const also = taken(2);\n".to_string(),
             ),
             ("/made-up/zz/hands-on.ts", "export * from \"../support/shapes\";\n".to_string()),
             (
@@ -1384,7 +1484,7 @@ mod tests {
             .map(|name| format!("/made-up/support/{name}.ts").into_bytes())
             .collect();
         let mut at_once = Vec::new();
-        find_importers_outside_run_in_rounds(&disk, &asked, &[], &mut |_, importers| {
+        find_importers_outside_run_in_rounds(&disk, &asked, &mut |_, importers| {
             at_once = importers;
             Vec::new()
         });
@@ -1407,7 +1507,7 @@ mod tests {
             in_rounds.extend(found.into_iter().map(|it| it.is_some()));
             asked.get(in_rounds.len()).cloned().into_iter().collect()
         };
-        find_importers_outside_run_in_rounds(&disk, &asked[..1], &asked, &mut choose_next);
+        find_importers_outside_run_in_rounds(&disk, &asked[..1], &mut choose_next);
         let is_found: Vec<bool> = at_once.iter().map(Option::is_some).collect();
         assert_eq!(in_rounds, is_found);
     }
@@ -1446,7 +1546,7 @@ mod tests {
             is_found.extend(found.iter().map(Option::is_some));
             Vec::new()
         };
-        find_importers_outside_run_in_rounds(&disk, &asked, &[], &mut note);
+        find_importers_outside_run_in_rounds(&disk, &asked, &mut note);
         assert_eq!(is_found, [true, true]);
     }
 
@@ -1650,6 +1750,9 @@ mod tests {
                 });
                 assert_eq!(short, full, "{text} {}", path.escape_ascii());
                 assert_eq!(sites_alone, full, "{text} {}", path.escape_ascii());
+                let found = find_relative_paths_written(b"/made-up/other", text.as_bytes());
+                let is_found = |path: &[u8]| found.binary_search(&hash_of_path(path)).is_ok();
+                assert!(full.1.iter().all(|it| is_found(&it.0)), "{text}");
             }
         }
     }
@@ -1691,51 +1794,43 @@ mod tests {
     }
 
     #[test]
-    fn a_text_writes_the_last_words_of_the_paths_in_it() {
-        let mut numbers: FxHashMap<&[u8], u32> = FxHashMap::default();
-        for (number, word) in (0..).zip([&b"one"[..], b"two", b"three"]) {
-            numbers.insert(word, number);
-        }
-        let text = b"import \"./deep/one.js\"; require('../two'); `three.txt`; 'threethree.js'";
-        let mut words = LastWords {
-            numbers,
-            longest: 5,
-        };
-        let find = |words: &LastWords<'_>| find_last_words_written(text, words).numbers;
-        assert_eq!(find(&words), [0, 1]);
-        words.numbers.insert(b"threethree", 3);
-        assert_eq!(find(&words), [0, 1]);
-        words.longest = 10;
-        assert_eq!(find(&words), [0, 1, 3]);
-    }
-
-    #[test]
-    fn a_text_says_how_far_above_it_the_index_files_lie_that_it_names_without_their_folder() {
-        let words = LastWords {
-            numbers: FxHashMap::default(),
-            longest: 0,
-        };
-        for (text, levels) in [
-            (&b"import \"./index\";"[..], &[0][..]),
-            (b"require('../index.js')", &[1]),
-            (b"import(`../../index.mjs`)", &[2]),
-            (b"import \"./index\"; import \"../index.ts\";", &[0, 1]),
-            (b"import \"..\";", &[1]),
-            (b"require('.')", &[0]),
-            (b"import(`../`)", &[1]),
-            (b"import \"./\";", &[0]),
-            (b"import \"../..\";", &[2]),
-            (b"import \"../lib\"; import \"./lib/\"; [...list]", &[]),
-            (b"import \"../lib/index\";", &[]),
-            (b"import \"index\"; list.index; \"./indexes\"", &[]),
+    fn the_paths_between_quotes_are_those_that_the_parser_finds() {
+        let hash = |path: &[u8]| hash_of_path(path);
+        let text = b"import a from './a.js'; import(\"../b\"); const c = `./c/index`; f('.', \"..\"); // './d'
+import e from 'e'; const it = \"isn't './f'\";";
+        let mut expected = [
+            &b"/p/q/a.js"[..],
+            b"/p/b",
+            b"/p/q/c/index",
+            b"/p/q/index",
+            b"/p/index",
+            b"/p/q/d",
+            b"/p/q/f",
+        ]
+        .map(hash);
+        expected.sort_unstable();
+        assert_eq!(find_relative_paths_written(b"/p/q", text), expected);
+        for (text, path) in [
+            (
+                r#"f("./it\'s", '.\n', "\t./c", "\u{1f600}", "\q./d", './e)"#,
+                "/p/q/it's",
+            ),
+            (r#"f("../a/")"#, "/p/a/index"),
+            (r#"f("\x2e/a")"#, "/p/q/a"),
+            (r#"f('\u002E/a')"#, "/p/q/a"),
+            (r#"f(`\u{2e}/a`)"#, "/p/q/a"),
+            (r#"f("\56/a")"#, "/p/q/a"),
+            (r#"f("\./a")"#, "/p/q/a"),
+            (r#"f(".\x2e/a")"#, "/p/a"),
+            (r#"f("..\u{002F}a")"#, "/p/a"),
+            (r#"f(".\/a")"#, "/p/q/a"),
+            (r#"f("./\u0061")"#, "/p/q/a"),
+            (r#"f("./\ud83d\ude00")"#, "/p/q/\u{1f600}"),
+            ("f('./a\\\nb')", "/p/q/ab"),
+            ("f('\\\r\n./a')", "/p/q/a"),
         ] {
-            let written = find_last_words_written(text, &words);
-            assert_eq!(
-                written.levels_of_index_files,
-                levels,
-                "{}",
-                text.escape_ascii()
-            );
+            let found = find_relative_paths_written(b"/p/q", text.as_bytes());
+            assert_eq!(found, [hash(path.as_bytes())], "{text}");
         }
     }
 

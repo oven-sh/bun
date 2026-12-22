@@ -31,6 +31,9 @@ pub struct Ast<'a> {
     // it's not a candidate for "flat bundling" and must be wrapped in its own
     // closure.
     pub uses_exports_ref: bool,
+    /// The file uses `exports` or `module.exports`, also where `uses_exports_ref` leaves out an `exports.name`, but only
+    /// where no "catch" can ask whether a store there throws: in no "try", and in no function, which others may call.
+    pub may_store_on_exports: bool,
     pub uses_module_ref: bool,
     pub uses_require_ref: bool,
     pub commonjs_module_exports_assigned_deoptimized: bool,
@@ -39,10 +42,8 @@ pub struct Ast<'a> {
     /// `force_cjs_to_esm` for a file with no ES module syntax: its exports were
     /// lifted from `exports.foo = ...`, so its `module.exports` is the namespace.
     pub commonjs_lifted_to_esm: bool,
-    /// An ES module whose code may store names on `exports`, its namespace object, at run time.
-    pub stores_on_own_namespace: bool,
-    /// An ES module that reads more from `exports` than the names in `commonjs_named_exports`.
-    pub reads_any_own_export: bool,
+    /// The file uses `module.exports` as an object, not only `module.exports.name`, so it can have names that nothing lists.
+    pub uses_module_exports_itself: bool,
     pub exports_kind: ExportsKind,
 
     // This is a list of ES6 features. They are ranges instead of booleans so
@@ -126,13 +127,13 @@ impl<'a> Ast<'a> {
             runtime_imports: Default::default(),
             nested_scope_slot_counts: SlotCounts::default(),
             uses_exports_ref: false,
+            may_store_on_exports: false,
             uses_module_ref: false,
             uses_require_ref: false,
             commonjs_module_exports_assigned_deoptimized: false,
             force_cjs_to_esm: false,
             commonjs_lifted_to_esm: false,
-            stores_on_own_namespace: false,
-            reads_any_own_export: false,
+            uses_module_exports_itself: false,
             exports_kind: ExportsKind::None,
             export_keyword: Range::NONE,
             top_level_await_keyword: Range::NONE,

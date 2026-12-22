@@ -6,6 +6,7 @@
 //! `from`. An empty line or a line of comments separates groups, and each group is sorted separately.
 
 use super::compare::lowercase;
+use super::semicolons_without;
 use super::sort::stable_sort_by;
 use crate::text::CommentKind;
 use bun_core::strings;
@@ -353,6 +354,10 @@ struct Organizer<'a, 'o> {
     declared_modules: OnceCell<FxHashSet<&'a [u8]>>,
     /// Replacements: a span of the text and its new content.
     changes: Vec<(Span, Vec<u8>)>,
+    /// What TypeScript replaces with the same declarations.
+    unchanged: Vec<Span>,
+    /// The start offsets of the declarations that go away.
+    removed: FxHashSet<u32>,
 }
 
 impl<'a> Organizer<'a, '_> {
@@ -1050,6 +1055,26 @@ impl<'a> Organizer<'a, '_> {
         out.extend_from_slice(self.file.slice(Span::new(source.start, end)));
     }
 
+    /// `"m" /* comment */;`
+    fn write_comments_before_semicolon(&self, statement: Stmt<'a>, out: &mut Vec<u8>) {
+        let Some(source) = statement.module_specifier_span() else {
+            return;
+        };
+        let start = statement
+            .import_attributes()
+            .map_or(source.end, |it| it.braces_span().end);
+        let first = self.comments.partition_point(|it| it.0.start < start);
+        for (span, kind) in
+            (self.comments[first..].iter()).take_while(|it| it.0.end <= statement.span().end)
+        {
+            out.push(b' ');
+            out.extend_from_slice(self.file.slice(*span));
+            if *kind == CommentKind::Line {
+                out.extend_from_slice(self.end_of_line);
+            }
+        }
+    }
+
     fn import_code(&self, import: &NewImport<'a>) -> Vec<u8> {
         if self.prints_same_as_source(import) {
             return self.source_text_of(&import.base);
@@ -1164,6 +1189,7 @@ impl<'a> Organizer<'a, '_> {
             out.extend_from_slice(b" from ");
         }
         self.write_source(import.base.statement, &mut out);
+        self.write_comments_before_semicolon(import.base.statement, &mut out);
         out.push(b';');
         out
     }
@@ -1176,6 +1202,7 @@ impl<'a> Organizer<'a, '_> {
         };
         if new.is_empty() {
             for declaration in old {
+                self.removed.insert(declaration.span().start);
                 self.changes.push((
                     Span::new(
                         declaration.span().start,
@@ -1186,6 +1213,7 @@ impl<'a> Organizer<'a, '_> {
             }
             return;
         }
+        self.removed.extend(rest.iter().map(|it| it.span().start));
         let mut text = Vec::new();
         for (index, (base, code)) in new.iter().enumerate() {
             if index > 0 {
@@ -1194,23 +1222,39 @@ impl<'a> Organizer<'a, '_> {
             self.with_comments(base, base.span() != first.span(), code, &mut text);
         }
         text.extend_from_slice(self.end_of_line);
-        self.changes.push((
-            Span::new(first.span().start, self.adjusted_end(first.span().end)),
-            text,
-        ));
-        let mut has_trailing_comment = self
-            .end_of_multiline_trailing_comment(first.span().end)
-            .is_some();
-        for declaration in rest {
-            let start = self.adjusted_start(declaration, has_trailing_comment);
-            self.changes.push((
-                Span::new(start, self.adjusted_end(declaration.span().end)),
-                Vec::new(),
-            ));
-            has_trailing_comment = self
-                .end_of_multiline_trailing_comment(declaration.span().end)
-                .is_some();
-        }
+        let texts = std::iter::once(text).chain(std::iter::repeat_with(Vec::new));
+        let changes: Vec<(Span, Vec<u8>)> = self.replaced_spans(old).zip(texts).collect();
+        self.changes.extend(changes);
+    }
+
+    /// The text that goes away when `declarations` are replaced, with the new ones where the first one is.
+    fn replaced_spans(&self, declarations: &[Declaration<'a>]) -> impl Iterator<Item = Span> {
+        let mut previous: Option<&Declaration<'a>> = None;
+        declarations.iter().map(move |declaration| {
+            let start = match previous.replace(declaration) {
+                None => declaration.span().start,
+                Some(previous) => {
+                    let multiline = self.end_of_multiline_trailing_comment(previous.span().end);
+                    self.adjusted_start(declaration, multiline.is_some())
+                }
+            };
+            Span::new(start, self.adjusted_end(declaration.span().end))
+        })
+    }
+
+    /// TypeScript's `Debug.assert(.., "Changes overlap")`. When it fails, the plugin leaves the file as it is.
+    fn has_overlapping_changes(&self) -> bool {
+        let mut spans: Vec<Span> = (self.changes.iter().map(|it| it.0))
+            .chain(self.unchanged.iter().copied())
+            .collect();
+        crate::sort::sort_by_key(&mut spans[..], |span| span.start);
+        (spans.iter().zip(spans.iter().skip(1))).any(|(a, b)| a.end > b.start)
+    }
+
+    /// Records that `declarations` stay the same.
+    fn keep(&mut self, declarations: &[Declaration<'a>]) {
+        let spans: Vec<Span> = self.replaced_spans(declarations).collect();
+        self.unchanged.extend(spans);
     }
 
     /// True if reprinting `declarations` in the same order changes nothing: there's no other statement between them, no
@@ -1291,6 +1335,8 @@ impl<'a> Organizer<'a, '_> {
                 .map(|it| (it.base, self.import_code(it)))
                 .collect();
             self.replace(old, &new);
+        } else {
+            self.keep(old);
         }
     }
 
@@ -1327,6 +1373,7 @@ impl<'a> Organizer<'a, '_> {
         if export.has_from() {
             out.extend_from_slice(b" from ");
             self.write_source(base.statement, &mut out);
+            self.write_comments_before_semicolon(base.statement, &mut out);
         }
         out.push(b';');
         out
@@ -1414,8 +1461,9 @@ impl<'a> Organizer<'a, '_> {
                 .iter()
                 .zip(old)
                 .all(|(new, old)| new.0.span() == old.span());
-        if !is_same {
-            self.replace(old, &new);
+        match is_same {
+            true => self.keep(old),
+            false => self.replace(old, &new),
         }
     }
 
@@ -1511,6 +1559,8 @@ pub(super) fn preprocess<'a>(
         type_order: TypeOrder::Last,
         jsx_names: Vec::new(),
         changes: Vec::new(),
+        unchanged: Vec::new(),
+        removed: FxHashSet::default(),
     };
     let start = file
         .comments()
@@ -1599,10 +1649,12 @@ pub(super) fn preprocess<'a>(
         organizer.organize_exports(&exports);
     }
 
-    if organizer.changes.is_empty() {
+    if organizer.changes.is_empty() || organizer.has_overlapping_changes() {
         return None;
     }
-    let mut changes = organizer.changes;
+    let (mut changes, removed) = (organizer.changes, organizer.removed);
+    let semicolons = semicolons_without(file, |it| removed.contains(&it.span().start));
+    changes.extend(semicolons.map(|at| (Span::new(at, at), b";".to_vec())));
     crate::sort::sort_by_key(&mut changes[..], |change| change.0.start);
     let mut out = Vec::with_capacity(text.len());
     let mut at = 0;

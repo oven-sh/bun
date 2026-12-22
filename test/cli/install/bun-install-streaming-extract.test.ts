@@ -1787,14 +1787,25 @@ describe.concurrent("gzip trailer", () => {
   const withName = (gz: Buffer, name: string) =>
     Buffer.concat([gz.subarray(0, 3), Buffer.from([8]), gz.subarray(4, 10), Buffer.from(`${name}\0`), gz.subarray(10)]);
   const twice: [string, Buffer][] = [
-    ["", gzipSync(good)],
-    [" and a name there", gzipSync(withName(good, "stream-pkg.tar"))],
+    ["", gzipSync(good, { level: 0 })],
+    [" and a name there", gzipSync(withName(good, "stream-pkg.tar"), { level: 0 })],
   ];
   test.each(twice.flatMap(([what, tgz]) => ([...paths, "buffered"] as const).map(path => [what, path, tgz] as const)))(
     "a tarball with a second gzip layer%s fails the install (%s)",
     async (_, path, tgz) => {
-      const [result] = await installStreamPkg(path, tgz);
-      expect(result).toMatchObject({ error: expect.any(String), installed: false, cached: 0, exitCode: 1 });
+      expect(await installStreamPkg(path, tgz)).toEqual([
+        {
+          error:
+            path === "streaming"
+              ? expect.stringMatching(/^error: Fail extracting tarball for "stream-pkg": Unrecognized archive format/)
+              : "error: Fail extracting tarball from stream-pkg",
+          streamed: false,
+          installed: false,
+          cached: 0,
+          tmp: [".keep"],
+          exitCode: 1,
+        },
+      ]);
     },
   );
 
@@ -2001,6 +2012,11 @@ describe.concurrent("entries that npm skips or names differently", () => {
       tarball(...pax("mtime", "1"), ...entry(index, second, "1", target)),
       {},
     ],
+    [
+      "a hard link with a body of zeros",
+      tarball(...entry("package/link", Buffer.alloc(1024, 0), "1", target), ...other),
+      { "other.js": "second" },
+    ],
     ["a type that npm does not know", tarball(...entry(index, second, "Z")), {}],
     ["a sparse file of the old format", tarball(...entry(index, second, "S")), {}],
     ["a contiguous file", tarball(...entry(index, second, "7")), { "lib/index.js": "second" }],
@@ -2077,17 +2093,7 @@ describe.concurrent("entries that npm skips or names differently", () => {
     expect(result).toMatchObject({ error, installed: false, cached: 0, exitCode: 1 });
   });
 
-  // Two cases that do not follow npm, which loses files of archives that real tar writers make.
-  // Old writers repeat the size of the file in the header of a hard link. npm takes what follows for its body.
-  test.each(paths)("the entries after a hard link whose header has a size are extracted (%s)", async path => {
-    const tgz = tarball(tarHeader("package/link", 5000, "1", undefined, target), ...other);
-    expect((await installStreamPkg(path, tgz, { files: true }))[0]).toMatchObject({
-      files: { "package.json": packageJson, "lib/index.js": "first", "other.js": "second" },
-      exitCode: 0,
-    });
-  });
-
-  // npm writes the file that such a link points to under the link's name.
+  // Does not follow npm, which writes the file that such a link points to under the link's name.
   test.each(paths)(
     "the file that a link points to keeps its name if the link's name and target are only in the pax header (%s)",
     async path => {

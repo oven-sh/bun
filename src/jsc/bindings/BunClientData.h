@@ -20,7 +20,7 @@ namespace Bun {
 // A TerminationException that has unwound past the outermost script frame (!vm.isEntered()) is the VM's stop arriving
 // at native code that keeps running: take it off the VM, reset JSC's request flag as an entry-scope exit would, forbid
 // execution (WebCore's forbidExecution() at the same point). Beneath script it stays pending for JSC to unwind. True if
-// taken. bindings.cpp.
+// taken. Where `testEnvironmentCloseLimit` requested it, only the turn of the event loop ends. bindings.cpp.
 bool takeTerminationOutsideScript(JSC::VM&, JSC::TopExceptionScope&);
 }
 extern "C" bool Bun__VM__takeTerminationOutsideScript(JSC::JSGlobalObject*);
@@ -72,6 +72,7 @@ class DOMWrapperWorld;
 #include <wtf/RefPtr.h>
 #include <wtf/UniqueRef.h>
 #include <JavaScriptCore/IsoHeapCellType.h>
+#include <JavaScriptCore/TerminationDeadline.h>
 #include <JavaScriptCore/WeakInlines.h>
 #include <wtf/StdLibExtras.h>
 #include <wtf/WeakHashSet.h>
@@ -260,6 +261,9 @@ public:
 
     // `bun test --isolate` loads DOM packages into this global, which outlives the test files. gcProtect'ed for the VM's life.
     JSC::JSGlobalObject* testEnvironmentRealm { nullptr };
+    // While `bun test` waits for a window to close. TestEnvironment.cpp.
+    RefPtr<JSC::TerminationDeadline> testEnvironmentCloseLimit;
+    bool didTestEnvironmentCloseLimitEndTurn { false };
 
     // Idle full collections GarbageCollectionController requested that have not finished (see
     // Bun__JSC_onBeforeWait). Counted up on the JS thread, down at the end of each one's end phase, on either thread.
@@ -316,7 +320,24 @@ public:
         uint64_t keyListID { 0 };
         JSC::Structure* structure { nullptr };
     };
-    CloneStructure& cloneStructureFor(uint64_t keyListID) { return m_cloneStructures[(keyListID * 0x9E3779B97F4A7C15) >> 58]; }
+    JSC::Structure* cloneStructureFor(uint64_t keyListID)
+    {
+        for (const CloneStructure& known : cloneStructureSetFor(keyListID)) {
+            if (known.keyListID == keyListID)
+                return known.structure;
+        }
+        return nullptr;
+    }
+    void setCloneStructureFor(uint64_t keyListID, JSC::Structure* structure)
+    {
+        CloneStructureSet& set = cloneStructureSetFor(keyListID);
+        size_t replaced = 0;
+        while (replaced < set.size() - 1 && set[replaced].keyListID != keyListID)
+            ++replaced;
+        // The newest comes first. The oldest leaves.
+        std::move_backward(set.begin(), set.begin() + replaced, set.begin() + replaced + 1);
+        set[0] = { keyListID, structure };
+    }
 
     // The structures of the last objects that were made for `req.headers`, and the names that they were made for.
     struct RequestHeadersStructures {
@@ -341,7 +362,10 @@ public:
 private:
     bool isWebCoreJSClientData() const final { return true; }
 
-    std::array<CloneStructure, 64> m_cloneStructures {};
+    // The objects of one value often have several shapes. With one place for each hash, two of them could replace each other at every copy.
+    using CloneStructureSet = std::array<CloneStructure, 4>;
+    CloneStructureSet& cloneStructureSetFor(uint64_t keyListID) { return m_cloneStructures[(keyListID * 0x9E3779B97F4A7C15) >> 60]; }
+    std::array<CloneStructureSet, 16> m_cloneStructures {};
     RequestHeadersStructures m_requestHeadersStructures;
     std::unique_ptr<JSC::DecoderStringTable> m_decoderStringTable;
     RefPtr<JSC::PrelinkedModuleGraph> m_prelinkedModuleGraph;

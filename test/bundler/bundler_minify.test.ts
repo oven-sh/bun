@@ -5,6 +5,7 @@ import {
   isASAN,
   isDebug,
   normalizeBunSnapshot,
+  processorUse,
   runCommandMaxRSS,
   tempDir,
   withoutAsanQuarantine,
@@ -3220,6 +3221,73 @@ describe("bundler", () => {
     run: { stdout: "1\n1\n1\noff=false\ntrue\nÉa" },
   });
 
+  // https://github.com/oven-sh/bun/issues/49675
+  itMinified("minify/ConstantPathOfMissingPackageIsLeftToRunTime", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { load } from "./esm.mjs";
+        import { loads } from "./commonjs.cjs";
+        for (const it of [load, ...loads]) {
+          try { await it(); } catch (error) { console.log(error.code); }
+        }
+        console.log((await loads[0](true)).default);
+      `,
+      "/esm.mjs": /* js */ `
+        const PACKAGE = "optional-package";
+        export const load = () => import(/* webpackIgnore: true */ PACKAGE);
+      `,
+      "/commonjs.cjs": /* js */ `
+        const PACKAGE = "optional-package";
+        const FILE = "./there.cjs";
+        const NAME = "optional";
+        exports.loads = [
+          there => import(there ? FILE : PACKAGE),
+          () => require(PACKAGE),
+          () => require.resolve(PACKAGE),
+          () => import(\`\${NAME}-package\`),
+          () => import("is-" + NAME),
+          () => require(\`\${NAME}-package\`),
+          () => require.resolve(\`\${NAME}-package\`),
+        ];
+      `,
+      "/there.cjs": `module.exports = "there";`,
+    },
+    runtimeFiles: {
+      "/node_modules/other/index.js": ``,
+    },
+    target: "bun",
+    run: {
+      stdout: [
+        "ERR_MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND",
+        "ERR_MODULE_NOT_FOUND\nERR_MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthere",
+      ].join("\n"),
+    },
+  });
+  itMinified("minify/ConstantDataURLIsLeftToRunTime", {
+    files: {
+      "/entry.mjs": /* js */ `
+        const css = "data:text/css;base64,cHt0b3A6MDt9";
+        const supported = await import(css, { with: { type: "css" } }).then(() => true, () => false);
+        console.log(typeof supported);
+      `,
+    },
+    target: "bun",
+    onAfterBundle: api => api.expectFile("/out.js").toContain("data:text/css"),
+    run: { stdout: "boolean" },
+  });
+  for (const [name, path] of [
+    ["", `"missing-package"`],
+    ["BesideConstant", `a ? PACKAGE : "missing-package"`],
+  ])
+    itBundled(`minify/WrittenPathOfMissingPackage${name}IsAnError`, {
+      files: {
+        "/entry.mjs": `const PACKAGE = "optional-package"; export const load = a => import(${path});`,
+      },
+      target: "bun",
+      minifySyntax: true,
+      bundleErrors: { "/entry.mjs": [`Could not resolve: "missing-package". Maybe you need to "bun install"?`] },
+    });
+
   itMinified("minify/HiddenImportPathIsNotBundled", {
     files: {
       "/entry.js": /* js */ `
@@ -3825,7 +3893,7 @@ test("runtime transpiler does not collapse single-return arrow bodies", async ()
 
 describe.concurrent("generated code", () => {
   const repeat = (count: number, text: string) => Buffer.alloc(count * text.length, text).toString();
-  async function timeOfBuild(code: string, ...flags: string[]) {
+  async function useOfBuild(code: string, ...flags: string[]) {
     using dir = tempDir("generated-code", { "entry.ts": code });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "build", "--minify", ...flags, "entry.ts"],
@@ -3833,9 +3901,9 @@ describe.concurrent("generated code", () => {
       cwd: String(dir),
       stdout: "ignore",
     });
+    const use = processorUse(proc);
     expect(await proc.exited).toBe(0);
-    // Windows counts in ticks of 15.6 ms.
-    return Number(proc.resourceUsage()!.cpuTime.total) + 15_600;
+    return use();
   }
 
   async function maxRSSOfBuild(code: string) {
@@ -3866,13 +3934,13 @@ describe.concurrent("generated code", () => {
 
   test("a nested condition is not searched for a constant at each level", async () => {
     const code = repeat(5, `if (${repeat(300, "a && !(")}b${repeat(300, ")")}) f();`);
-    const [plain, restructured] = await Promise.all([timeOfBuild(code), timeOfBuild(code, "--minify-restructure")]);
+    const [plain, restructured] = await Promise.all([useOfBuild(code), useOfBuild(code, "--minify-restructure")]);
     expect(restructured / plain).toBeLessThan(8);
   });
 
   test("many calls that can end a script take linear time", async () => {
     const calls = repeat(isDebug ? 10_000 : 100_000, "{ f() }");
-    const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));
+    const [last, other] = await Promise.all([calls, calls + "f()"].map(it => useOfBuild(it, "--minify-restructure")));
     expect(last / other).toBeLessThan(3);
   });
 });

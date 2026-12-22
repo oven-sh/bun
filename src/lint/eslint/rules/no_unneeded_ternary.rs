@@ -1,4 +1,7 @@
 use bun_lint::prelude::*;
+use bun_lint::utils::ts_utils::{
+    is_start_of_arrow_function_body_needing_parentheses, is_start_of_expression_statement_needing_parentheses,
+};
 use bun_lint_oxlint::ast_util::get_inner_expression;
 
 /// Disallow ternary operators when simpler alternatives exist.
@@ -121,6 +124,25 @@ fn is_primary_expression(e: Expr) -> bool {
         }
 }
 
+/// Replaces the conditional expression `e` with `text`, which is made from its test. Once the test's parentheses are gone,
+/// the text can start with a name right after a keyword, or look like a block or a declaration. ESLint's fix doesn't
+/// handle either.
+fn replace_conditional<'a>(fixer: Fixer<'a>, e: Expr<'a>, test: Expr<'a>, text: Vec<u8>) -> Fix {
+    let needs_parentheses = fixer.file().first_token(test).is_some_and(|first| {
+        text.starts_with(first.text())
+            && (is_start_of_expression_statement_needing_parentheses(e, &first)
+                || is_start_of_arrow_function_body_needing_parentheses(e, &first))
+    });
+    let text = match needs_parentheses {
+        true => [&b"("[..], &text, b")"].concat(),
+        false => text,
+    };
+    match ast_utils::joins_token_before(e, &text) {
+        true => fixer.replace(e, [&b" "[..], &text].concat()),
+        false => fixer.replace(e, text),
+    }
+}
+
 impl Rule for NoUnneededTernary {
     const META: Meta = Meta::eslint("no-unneeded-ternary", Kind::Suggestion).fixable(Fixable::Code);
     const ON: On = On::new().exprs(&[ExprTag::Cond]);
@@ -152,7 +174,7 @@ impl Rule for NoUnneededTernary {
                     return (test.tag() == ExprTag::Ident).then(|| fixer.replace(e, yes.text()));
                 }
                 if alternate {
-                    return Some(fixer.replace(e, invert_expression(test)));
+                    return Some(replace_conditional(fixer, e, test, invert_expression(test)));
                 }
                 Some(match is_boolean_expression(test) {
                     true => fixer.replace(e, ast_utils::get_parenthesised_text(test)),

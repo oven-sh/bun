@@ -737,8 +737,12 @@ impl Checker<'_, '_> {
             // the owning file recomputes it during its own check and reports the diagnostic there.
             if self.task.file != Some(diagnostic.file) {
                 self.mark_tainted_from(self.frames.len().saturating_sub(1));
+                if let Some(frame) = self.frames.last_mut() {
+                    frame.has_lost_error_of_other_file = true;
+                }
             } else {
                 self.note_encounter_of_error(&diagnostic);
+                self.discard_task_unless_first();
                 self.starts_of_discarded_errors.push(diagnostic.start);
                 if let Some(from) = self.expressions_checked_again() {
                     self.mark_tainted_from(from);

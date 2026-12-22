@@ -18,6 +18,7 @@ const {
   isWebStream,
   isReadableStream,
   isReadableFinished,
+  streamsKeptForReader,
 } = require("internal/streams/utils");
 
 const SymbolAsyncIterator = Symbol.asyncIterator;
@@ -28,11 +29,16 @@ let PassThrough;
 let Readable;
 let addAbortListener;
 
+function isKeptForReader(stream, error) {
+  return error?.code === "ERR_STREAM_PREMATURE_CLOSE" && streamsKeptForReader.has(stream);
+}
+
 function destroyer(stream, reading, writing) {
   let finished = false;
-  stream.on("close", () => {
+  const onclose = () => {
     finished = true;
-  });
+  };
+  stream.on("close", onclose);
 
   const cleanup = eos(stream, { readable: reading, writable: writing }, err => {
     finished = !err;
@@ -42,6 +48,10 @@ function destroyer(stream, reading, writing) {
     destroy: err => {
       if (finished) return;
       finished = true;
+      if (isKeptForReader(stream, err)) {
+        stream.removeListener("close", onclose);
+        return;
+      }
       destroyImpl.destroyer(stream, err || $ERR_STREAM_DESTROYED("pipe"));
     },
     cleanup,
@@ -215,6 +225,7 @@ function pipelineImpl(streams, callback, opts?) {
       return;
     }
 
+    if (isKeptForReader(streams[streams.length - 1], error)) lastStreamCleanup.forEach(fn => fn());
     while (destroys.length) {
       destroys.shift()?.(error);
     }
@@ -397,12 +408,13 @@ function pipelineImpl(streams, callback, opts?) {
 
 function pipe(src, dst, finish, finishOnlyHandleError, { end }) {
   let ended = false;
-  dst.on("close", () => {
+  const onclose = () => {
     if (!ended) {
       // Finish if the destination closes before the source has completed.
       finishOnlyHandleError($ERR_STREAM_PREMATURE_CLOSE());
     }
-  });
+  };
+  dst.on("close", onclose);
 
   src.pipe(dst, { end: false }); // If end is true we already will have a listener to end dst.
 
@@ -442,7 +454,11 @@ function pipe(src, dst, finish, finishOnlyHandleError, { end }) {
       finish(err);
     }
   });
-  return eos(dst, { readable: false, writable: true }, finish);
+  const cleanup = eos(dst, { readable: false, writable: true }, finish);
+  return () => {
+    cleanup();
+    if (streamsKeptForReader.has(dst)) dst.removeListener("close", onclose);
+  };
 }
 
 export default { pipelineImpl, pipeline };

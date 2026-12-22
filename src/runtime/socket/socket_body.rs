@@ -1126,7 +1126,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
         let global = handlers.global_object;
         if self.buffered_data_for_node_net.get().completion() == Completion::Owed {
-            if !self.holds_unsent_tls_records() {
+            if !self.holds_unsent_output() {
                 self.buffered_data_for_node_net.with_mut(|b| b.take());
                 handlers.call_write_complete(self.get_this_value(&global), 0);
             }
@@ -1211,7 +1211,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if SSL
             && self.waits_to_send_tail()
             && self.buffered_data_for_node_net.get().len() == 0
-            && !self.holds_unsent_tls_records()
+            && !self.holds_unsent_output()
         {
             self.update_flags(|f| f.remove(Flags::QUEUED_TAIL));
         }
@@ -1532,7 +1532,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return self.close_behind_output();
         }
 
-        self.socket.detach();
+        self.detach_with_byte_counts();
         self.detach_h2();
 
         // The kernel is still full of the tail, which a reset for unread input would drop.
@@ -2734,7 +2734,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
             WriteResult::Success { wrote, total } => (wrote, total),
         };
-        if wrote.max(0).unsigned_abs() == total && !self.holds_unsent_tls_records() {
+        if wrote.max(0).unsigned_abs() == total && !self.holds_unsent_output() {
             return Ok(JSValue::TRUE);
         }
         if self.socket.get().is_detached() {
@@ -2749,10 +2749,12 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     /// The write stays pending until the writable event that follows. The raw twin of an `upgradeTLS` pair gets none.
-    fn holds_unsent_tls_records(&self) -> bool {
-        let uws_buffers = matches!(self.socket.get().socket, uws::InternalSocket::UwsHttp(_));
-        (uws_buffers || (SSL && !self.flags.get().contains(Flags::BYPASS_TLS)))
-            && self.socket.get().ssl_spill_pending()
+    fn holds_unsent_output(&self) -> bool {
+        use uws::InternalSocket::{Transport, UwsHttp};
+        let socket = self.socket.get();
+        (matches!(socket.socket, UwsHttp(_) | Transport(_))
+            || (SSL && !self.flags.get().contains(Flags::BYPASS_TLS)))
+            && socket.ssl_spill_pending()
     }
 
     /// `$write` while earlier bytes are still queued.
@@ -2869,7 +2871,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             Err(_) => return WriteResult::Fail,
         };
         // `buffer` Drop frees.
-        if matches!(&buffer, BlobOrStringOrBuffer::Blob(b) if b.needs_to_read_file()) {
+        if matches!(&buffer, BlobOrStringOrBuffer::Blob(b) if b.is_on_disk()) {
             let _ = global.throw(format_args!(
                 "File blob not supported yet in this function."
             ));
@@ -3141,12 +3143,20 @@ impl<const SSL: bool> NewSocket<SSL> {
         // SO_LINGER{1,0} → RST and drops data still in the kernel send buffer,
         // which `destroy()` after `write()` must not do. The SSL layer may still
         // defer behind its ciphertext write spill (`ssl_close_after_spill`).
-        let code = self.settle_queue_for_close(uws::CloseCode::FastShutdown);
+        let mut code = self.settle_queue_for_close(uws::CloseCode::FastShutdown);
         if self.closes_behind_output(code) {
             return self.close_behind_output();
         }
+        // `write()` said that a pipe has taken all of it. node:net waits for the write instead.
+        if code == uws::CloseCode::FastShutdown
+            && matches!(socket.socket, uws::InternalSocket::Transport(_))
+            && !self.flags.get().contains(Flags::BELONGS_TO_NODE_NET)
+            && self.holds_unsent_output()
+        {
+            code = uws::CloseCode::Normal;
+        }
         socket.close(code);
-        self.socket.detach();
+        self.detach_with_byte_counts();
         self.keep_if_still_closing(socket);
         self.poll_ref.unref(bun_io::js_vm_ctx());
     }
@@ -3189,7 +3199,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
             WriteResult::Success { wrote, total } => {
                 if usize::try_from(wrote) == Ok(total) {
-                    if total > 0 && self.holds_unsent_tls_records() {
+                    if total > 0 && self.holds_unsent_output() {
                         self.update_flags(|f| f.insert(Flags::QUEUED_TAIL));
                     }
                     let _ = self.internal_flush();
@@ -3925,6 +3935,20 @@ pub(crate) fn has_pending_read(socket: SocketHandle<'_>) -> bool {
         SocketHandle::Tls(this) => this.socket.get().queued_input() != uws::QueuedInput::None,
         SocketHandle::Ignored(_) => false,
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn has_undelivered_output(socket: SocketHandle<'_>) -> bool {
+    match socket {
+        SocketHandle::Tcp(this) => this.socket.get().has_undelivered_output(),
+        SocketHandle::Tls(this) => this.socket.get().has_undelivered_output(),
+        SocketHandle::Ignored(_) => false,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn has_undelivered_output(_: SocketHandle<'_>) -> bool {
+    false
 }
 
 pub(crate) fn create_socket_pair(cx: &mut JsScope<'_>) -> JsResult<[c_int; 2]> {

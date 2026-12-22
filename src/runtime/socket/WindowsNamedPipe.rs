@@ -30,7 +30,7 @@ use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport,
+    self as uws, CloseCode, SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport,
     us_bun_verify_error_t,
 };
 
@@ -79,7 +79,7 @@ pub(crate) struct WindowsNamedPipe {
 // `close` re-enters `on_close`, which may queue the free of `this`.
 bun_jsc::impl_abort_handle_owner!(WindowsNamedPipe, abort_handle, |this, _cause| {
     // SAFETY: trait contract: `this` is live.
-    unsafe { &*this }.close()
+    unsafe { &*this }.close(CloseCode::Failure)
 });
 
 /// What a new pipe is opened over.
@@ -229,6 +229,9 @@ impl WindowsNamedPipe {
 
     fn on_read(&self, data: &[u8]) {
         bun_output::scoped_log!(WindowsNamedPipe, "onRead ({})", data.len());
+        if self.is_waiting_for_writes() {
+            return;
+        }
         self.reset_timeout();
         match self.wrapper_ref() {
             Some(w) => w.receive_data(&mut &*self, data),
@@ -273,6 +276,10 @@ impl ssl_wrapper::Handler for &WindowsNamedPipe {
     }
 
     fn on_close(&mut self) {
+        // The peer's close_notify ends what it sends. It can still read what was written before ours.
+        if self.writer.has_pending_data() && self.is_waiting_for_writes() {
+            return self.writer.end(*self);
+        }
         WriteHandler::on_close(*self)
     }
 
@@ -297,18 +304,18 @@ impl ssl_wrapper::Handler for &WindowsNamedPipe {
 
 impl WindowsNamedPipe {
     fn call_write_or_end(&self, data: Option<&[u8]>, msg_more: bool) {
-        if let Some(bytes) = data {
-            if !bytes.is_empty() {
-                // ref because we have pending data
-                self.writer.update_ref(true);
-                if self.flags.get().disconnected() {
-                    // enqueue to be sent after connecting
-                    self.writer.enqueue(bytes);
-                } else {
-                    // write will enqueue the data if it cannot be sent
-                    let _ = self.writer.write(self, bytes);
-                }
+        if let Some(bytes) = data.filter(|bytes| !bytes.is_empty()) {
+            if self.flags.get().disconnected() {
+                // enqueue to be sent after connecting
+                self.writer.enqueue(bytes);
+            } else if self.writer.has_pending_data() || self.writer.is_done() {
+                // write will enqueue the data if it cannot be sent
+                let _ = self.writer.write(self, bytes);
+            } else {
+                let _ = self.writer.try_write(self, &[bytes]);
             }
+            // ref while we have pending data
+            self.writer.update_ref(self.writer.has_pending_data());
         }
 
         if !msg_more {
@@ -492,11 +499,36 @@ impl WindowsNamedPipe {
         }
     }
 
+    /// The close_notify of both sides is through, and the pipe closes once everything is written. No error is reported until then.
+    fn is_waiting_for_writes(&self) -> bool {
+        self.wrapper_ref()
+            .is_some_and(|wrapper| wrapper.is_closed())
+            && !self.flags.get().is_closed()
+    }
+
     fn close_pipe(&self) {
         if let Some(w) = self.wrapper_ref() {
             let _ = w.shutdown(&mut &*self, false);
         }
+        if self.writer.submit_queued_early().is_err() {
+            return self.close_after_failed_write();
+        }
         self.writer.end(self);
+    }
+
+    fn submit_queued_early(&self) {
+        if let Err(err) = self.writer.submit_queued_early() {
+            let _keep_alive = self.keep_alive();
+            self.on_error(err);
+            self.close_after_failed_write();
+        }
+    }
+
+    /// For a write that failed as it was submitted early. No event follows for it.
+    fn close_after_failed_write(&self) {
+        let _keep_alive = self.keep_alive();
+        self.writer.close(self);
+        self.set_has_inflight_write(false);
     }
 
     /// `writer.end()` would close the read side too and drop the peer's reply.
@@ -557,10 +589,8 @@ impl WindowsNamedPipe {
 
 impl Transport for WindowsNamedPipe {
     fn is_closed(&self) -> bool {
-        if let Some(wrapper) = self.wrapper_ref() {
-            return wrapper.is_closed();
-        }
-        self.flags.get().disconnected()
+        let flags = self.flags.get();
+        flags.is_closed() || (flags.disconnected() && self.wrapper_ref().is_none())
     }
 
     fn is_established(&self) -> bool {
@@ -569,7 +599,7 @@ impl Transport for WindowsNamedPipe {
 
     fn is_shutdown(&self) -> bool {
         if let Some(wrapper) = self.wrapper_ref() {
-            return wrapper.is_shutdown();
+            return wrapper.is_write_shutdown();
         }
 
         let flags = self.flags.get();
@@ -591,6 +621,10 @@ impl Transport for WindowsNamedPipe {
         i32::try_from(encoded_data.len()).expect("int cast")
     }
 
+    fn unwritten_len(&self) -> u32 {
+        u32::try_from(self.writer.buffered_len()).unwrap_or(u32::MAX)
+    }
+
     /// A failed write reports its error, and TLS dispatches reads, before it returns.
     fn write_runs_js(&self) -> bool {
         true
@@ -599,20 +633,30 @@ impl Transport for WindowsNamedPipe {
     fn shutdown(&self) {
         if let Some(w) = self.wrapper_ref() {
             let _ = w.shutdown(&mut &*self, false);
-            return;
+            return self.submit_queued_early();
         }
         let flags = self.flags.get();
         if flags.contains(Flags::SHUTDOWN_REQUESTED) || flags.is_closed() {
             return;
         }
         self.update_flags(|f| f.insert(Flags::SHUTDOWN_REQUESTED));
+        self.submit_queued_early();
         self.send_shutdown_if_drained();
     }
 
     /// Cancels a pending connect, which `on_connect` reports as `ECANCELED`, or else closes the pipe.
-    fn close(&self) {
+    fn close(&self, code: CloseCode) {
         let Some(pending_connect) = self.pending_connect.take() else {
-            return self.close_pipe();
+            if code == CloseCode::Normal {
+                return self.close_pipe();
+            }
+            // What is not written yet is dropped, and a close_notify behind it would say that the stream is whole.
+            if !self.writer.has_pending_data()
+                && let Some(w) = self.wrapper_ref()
+            {
+                let _ = w.shutdown(&mut &*self, false);
+            }
+            return self.writer.close(self);
         };
         let _keep_alive = self.keep_alive();
         drop(pending_connect);
@@ -700,6 +744,8 @@ impl WriteHandler for WindowsNamedPipe {
                 self.send_shutdown_if_drained();
             }
             WriteStatus::EndOfFile => {
+                // The owner of a socket that only the peer has ended still waits for this.
+                self.dispatch_writable();
                 // we send FIN so we close after this
                 self.writer.close(self);
             }
@@ -709,12 +755,12 @@ impl WriteHandler for WindowsNamedPipe {
     fn on_error(&self, err: bun_sys::Error) {
         bun_output::scoped_log!(WindowsNamedPipe, "onError");
         let _keep_alive = self.keep_alive();
-        if self.is_open.get() {
+        if !self.is_open.get() {
+            self.fail_connect(SystemErrno::from_raw(err.errno));
+        } else if !self.is_waiting_for_writes() {
             match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
                 fold(owner.handle_error(err.to_js(&self.global_this)));
             });
-        } else {
-            self.fail_connect(SystemErrno::from_raw(err.errno));
         }
         self.close_pipe();
     }
@@ -722,6 +768,7 @@ impl WriteHandler for WindowsNamedPipe {
     fn on_close(&self) {
         bun_output::scoped_log!(WindowsNamedPipe, "onClose");
         self.reader.deinit();
+        let _pending_connect = self.pending_connect.take();
         if !self.flags.get().is_closed() {
             self.update_flags(|f| f.set(Flags::IS_CLOSED, true)); // only call onClose once
             match_socket!(self, |s| if let Some(owner) = s.owner().take() {

@@ -2072,6 +2072,9 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     });
 
     // Bodies take turns, so the short one ends first though it was asked for last.
+    // Only the JavaScript thread sees which ended first: both have arrived by then, so the server has no part in it, and a
+    // long body held back there would end last without the turns too. On a busy machine both can end before that thread
+    // runs again. Their order says nothing then, and the case asks for both once more.
     test.each([
       [
         "res.bytes()",
@@ -2080,8 +2083,8 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       ],
       [
         "s3file.bytes()",
-        `import { once } from "node:events";
-         import { createServer } from "node:net";
+        `const { once } = require("node:events");
+         const { createServer } = require("node:net");
          const res = await get("whole");
          const wire = await (await get("damagedFarOut", { decompress: false })).bytes();
          const { promise: short, resolve } = Promise.withResolvers();
@@ -2099,8 +2102,17 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       await using origin = await http1("content-length", "end");
       const { result, exitCode } = await run(
         origin,
-        `${both}
-         report({ first: await Promise.race([short.then(bytes => bytes.length), long.catch(e => e.code)]) });
+        `const settled = [];
+         while (settled.length !== 1) {
+           ${both}
+           settled.length = 0;
+           await Promise.race([
+             short.then(bytes => settled.push(bytes.length)),
+             long.catch(e => settled.push(e.code)),
+           ]);
+           await new Promise(setImmediate);
+         }
+         report({ first: settled[0] });
          process.exit(0);`,
       );
       expect({ result, exitCode }).toEqual({ result: { first: SIZE }, exitCode: 0 });
@@ -3329,27 +3341,31 @@ describe.serial("fetch() receive backpressure — an unread body hands its conne
 
   // Not close-delimited: such a body ends with its connection, so there is nothing to reuse.
   for (const framing of ["content-length", "chunked"] as Framing[]) {
-    test(`a short ${framing} body, Response still held: it is received, and its connection is reused`, async () => {
-      const N = 4;
-      // Each body's tail is held back until its Response exists, so every body is still underway
-      // when fetch() resolves, as it is over a real network.
-      await using origin = await rawOrigin(framing, 2 * CHUNK, true);
-      const responses: Response[] = [];
-      for (let i = 0; i < N; i++) responses.push(await fetch(origin.url));
-      // Every body is underway, so no connection was free for the next request.
-      expect(origin.connections()).toBe(N);
+    // Serial: a process keeps 64 idle connections, and the ones of the other tests would push these out.
+    test.serial(
+      `a short ${framing} body, Response still held: it is received, and its connection is reused`,
+      async () => {
+        const N = 4;
+        // Each body's tail is held back until its Response exists, so every body is still underway
+        // when fetch() resolves, as it is over a real network.
+        await using origin = await rawOrigin(framing, 2 * CHUNK, true);
+        const responses: Response[] = [];
+        for (let i = 0; i < N; i++) responses.push(await fetch(origin.url));
+        // Every body is underway, so no connection was free for the next request.
+        expect(origin.connections()).toBe(N);
 
-      origin.finishHeld();
-      // The held bodies complete on their own and give their connections back. One request after
-      // another from here needs at most one more connection (the first can leave before the tails
-      // were taken); before, every one of them did, since each held body pinned its connection.
-      for (let i = 0; i < N; i++) {
-        const body = await (await fetch(origin.url)).bytes();
-        expect({ length: body.byteLength, allA: isAllA(body) }).toEqual({ length: 2 * CHUNK, allA: true });
-      }
-      expect(origin.connections() - N).toBeLessThanOrEqual(1);
-      expect({ closed: origin.closed(), held: responses.length }).toEqual({ closed: 0, held: N });
-    });
+        origin.finishHeld();
+        // The held bodies complete on their own and give their connections back. One request after
+        // another from here needs at most one more connection (the first can leave before the tails
+        // were taken); before, every one of them did, since each held body pinned its connection.
+        for (let i = 0; i < N; i++) {
+          const body = await (await fetch(origin.url)).bytes();
+          expect({ length: body.byteLength, allA: isAllA(body) }).toEqual({ length: 2 * CHUNK, allA: true });
+        }
+        expect(origin.connections() - N).toBeLessThanOrEqual(1);
+        expect({ closed: origin.closed(), held: responses.length }).toEqual({ closed: 0, held: N });
+      },
+    );
   }
 });
 

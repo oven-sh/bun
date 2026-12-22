@@ -1,13 +1,17 @@
 //! `< ${response}` when the body is a stream: it is piped into the command's stdin as it arrives.
 
+use bstr::BStr;
 use bun_jsc::js_promise::Status;
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSValue, JsError, JsResult, Strong, SysErrorJsc as _};
 use bun_ptr::RefPtr;
 use bun_sys::File;
 
 use crate::shell::interpreter::ShellInterpreter;
+use crate::webcore::blob::store::Data;
+use crate::webcore::file_reader::Lazy;
 use crate::webcore::file_sink::FileSink;
-use crate::webcore::{ReadableStream, body};
+use crate::webcore::node_types::PathOrFileDescriptor;
+use crate::webcore::{Blob, ReadableStream, body};
 
 pub(crate) struct StdinPipe {
     sink: RefPtr<FileSink>,
@@ -15,9 +19,70 @@ pub(crate) struct StdinPipe {
     done: Strong,
 }
 
+/// What an input object gives a command.
+pub(crate) enum Opened {
+    /// The second is the command's end.
+    Piped(StdinPipe, File),
+    /// Its bytes are at hand.
+    AtHand,
+    /// The message that `< path` gives for its file.
+    Unreadable(String),
+}
+
+/// `blob` after `<`, of the file that its relative path names in `cwd`. `Err` is the message if it isn't a part of that one.
+pub(crate) fn blob_in_cwd(blob: &Blob, cwd: &[u8]) -> Result<Blob, String> {
+    let Some(in_cwd) = crate::webcore::blob::file_in_cwd(blob, cwd) else {
+        return Ok(blob.dupe());
+    };
+    if blob.is_slice_of_found_file.get()
+        && !bun_sys::getcwd_alloc().is_ok_and(|program| program.as_bytes() == cwd)
+        && crate::webcore::blob::is_of_another_file(blob, &in_cwd)
+    {
+        return Err(format!(
+            "bun: {}: this slice is of the file in the program's working directory, which is not the shell's. Use an absolute path",
+            BStr::new(blob.store_path().unwrap_or_default())
+        ));
+    }
+    Ok(in_cwd)
+}
+
 impl StdinPipe {
-    /// Also returns the command's end. `None` if `body` has its bytes at hand. A file counts unless `streams_files`.
+    /// A file counts as at hand unless `streams_files`.
     pub(crate) fn open(
+        interp: &ShellInterpreter,
+        global: &JSGlobalObject,
+        body: &mut body::Value,
+        streams_files: bool,
+    ) -> JsResult<Opened> {
+        let store = match body {
+            body::Value::Blob(blob) if streams_files => blob.store().cloned(),
+            _ => None,
+        };
+        let thrown = match Self::open_stream(interp, global, body, streams_files) {
+            Ok(Some((pipe, stdin))) => return Ok(Opened::Piped(pipe, stdin)),
+            Ok(None) => return Ok(Opened::AtHand),
+            Err(thrown) => thrown,
+        };
+        let Some(Data::File(file)) = store.as_ref().map(|store| &store.data) else {
+            return Err(thrown);
+        };
+        let (PathOrFileDescriptor::Path(path), Err(err)) =
+            (&file.pathlike, Lazy::open_file_blob(file))
+        else {
+            return Err(thrown);
+        };
+        if !matches!(thrown, JsError::Thrown) || !global.clear_exception_except_termination() {
+            return Err(thrown);
+        }
+        let message = err.to_shell_system_error().message;
+        Ok(Opened::Unreadable(format!(
+            "bun: {}: {}",
+            BStr::new(message.byte_slice()),
+            BStr::new(path.as_written())
+        )))
+    }
+
+    fn open_stream(
         interp: &ShellInterpreter,
         global: &JSGlobalObject,
         body: &mut body::Value,
@@ -27,10 +92,12 @@ impl StdinPipe {
         let context = (interp.context.get()).and_then(|id| vm.graph_context(id));
         let cx = global.js_thread(context.unwrap_or_else(|| vm.root_context()));
         let mut stream = body.stream_unless_at_hand(&cx)?;
-        if streams_files
-            && let body::Value::Blob(blob) = body
-            && (blob.needs_to_read_file() || blob.is_s3())
+        if let body::Value::Blob(blob) = body
+            && (blob.is_parts() || streams_files && (blob.needs_to_read_file() || blob.is_s3()))
         {
+            if blob.needs_to_read_file() {
+                crate::webcore::blob::read_to_its_end(blob);
+            }
             stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
         }
         let Some(mut stream) = stream else {

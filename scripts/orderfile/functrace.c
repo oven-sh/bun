@@ -80,7 +80,7 @@ typedef uint32_t insn_t;
 #define BREAKPOINT ((insn_t)0xd4200000) // BRK #0
 #endif
 
-#define MAX_REGIONS 8
+#define MAX_REGIONS 64
 #define STARTS_HEADER_WORDS 3 // u64 magic, version, count
 #define TRACE_HEADER_WORDS 5  // u64 magic, version, slide, starts, count
 #define STARTS_MAGIC UINT64_C(0x4e55425354525453) // "STRTSBUN" little-endian

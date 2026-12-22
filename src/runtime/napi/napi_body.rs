@@ -1611,7 +1611,7 @@ extern "C" fn napi_get_typedarray_info(
 
     // Keep the pointer valid for the view's lifetime, as in Node: the
     // arraybuffer out-param below would otherwise invalidate it.
-    if maybe_data.is_some() && !typedarray.materialize_array_buffer_view_buffer() {
+    if maybe_data.is_some() && !typedarray.move_array_buffer_view_out_of_gc_heap() {
         return env.generic_failure();
     }
 
@@ -2266,7 +2266,7 @@ extern "C" fn napi_get_buffer_info(
     ungated!(env, env_);
     let value = value_.get();
     // Keep the pointer valid for the buffer's lifetime, as in Node.
-    if data.is_some() && !value.materialize_array_buffer_view_buffer() {
+    if data.is_some() && !value.move_array_buffer_view_out_of_gc_heap() {
         return env.generic_failure();
     }
     let Some(array_buf) = value.as_array_buffer(env.to_js()) else {

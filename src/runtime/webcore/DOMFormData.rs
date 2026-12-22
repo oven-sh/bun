@@ -7,6 +7,7 @@ use bun_alloc::{AllocError, BabyVec};
 use bun_collections::smallvec::SmallVec;
 use bun_core::{String, WTFString, WTFStringImplExt as _};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, WeakObject};
+use bun_jsc::webcore::ReportedSize;
 use bun_jsc::webcore::webidl::{self, IterationKind, StringType};
 use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{JSArray, JSObject, JSString, JsResult, PreparedString};
@@ -25,6 +26,8 @@ pub(crate) struct File {
     pub(crate) name: WTFString,
     /// The entry is the same object for as long as JavaScript has it.
     object: Cell<Option<WeakObject>>,
+    /// The object that `to_js` made reports the bytes, so the form does not.
+    is_counted_by_object: Cell<bool>,
 }
 
 const _: () = assert!(size_of::<File>() == 32);
@@ -40,14 +43,28 @@ impl File {
             blob,
             name,
             object: Cell::new(object),
+            is_counted_by_object: Cell::new(false),
         })
     }
 
-    fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+    /// Those that the form reports.
+    fn size_of_bytes(&self) -> usize {
+        match self.blob.store() {
+            Some(store) if !self.is_counted_by_object.get() => store.memory_per_holder(),
+            _ => 0,
+        }
+    }
+
+    fn to_js<'a>(&self, heap: &JsHeap<'a>, form: &DOMFormData) -> JsLocal<'a> {
         if let Some(object) = self.object.read(|it| it.as_ref()?.get(heap)) {
             return object.as_value();
         }
+        let size = self.size_of_bytes();
         let blob = self.blob.dupe();
+        if blob.estimated_size() > 0 {
+            self.is_counted_by_object.set(true);
+            form.size.set(form.size.get().saturating_sub(size));
+        }
         blob.interface.set(BlobInterface::File);
         if self.name.length() > 0 {
             // `self.blob` has the old name too, so this does not release it.
@@ -101,10 +118,10 @@ impl Value {
         Ok(Self::File(File::new(blob, name, object)))
     }
 
-    fn into_js<'a>(self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+    fn into_js<'a>(self, heap: &JsHeap<'a>, form: &DOMFormData) -> JsLocal<'a> {
         match self {
             Self::String(string) => heap.adopt_string(string).as_value(),
-            Self::File(file) => file.to_js(heap),
+            Self::File(file) => file.to_js(heap, form),
         }
     }
 
@@ -117,10 +134,10 @@ impl Value {
 }
 
 impl<'a> PreparedValue<'a> {
-    fn finish(self, heap: &JsHeap<'a>) -> JsLocal<'a> {
+    fn finish(self, heap: &JsHeap<'a>, form: &DOMFormData) -> JsLocal<'a> {
         match self {
             Self::String(string) => string.finish(heap).as_value(),
-            Self::File(file) => file.to_js(heap),
+            Self::File(file) => file.to_js(heap, form),
         }
     }
 }
@@ -131,6 +148,21 @@ pub(crate) type Entry = (WTFString, Value);
 #[derive(Default)]
 pub(crate) struct DOMFormData {
     entries: RefCell<BabyVec<Entry>>,
+    size: ReportedSize,
+    /// How often entries were removed since all of them were counted.
+    removals: Cell<u32>,
+}
+
+fn size_of_entry((name, value): &Entry) -> usize {
+    let size_of_value = match value {
+        Value::String(string) => string.cost_during_gc(),
+        Value::File(file) => size_of::<File>() + size_of::<RefCountedBlob>() + file.size_of_bytes(),
+    };
+    size_of::<Entry>() + name.cost_during_gc() + size_of_value
+}
+
+fn size_of_entries(entries: &[Entry]) -> usize {
+    entries.iter().map(size_of_entry).sum()
 }
 
 impl DOMFormData {
@@ -138,10 +170,47 @@ impl DOMFormData {
         Ref::map(self.entries.borrow(), BabyVec::as_slice)
     }
 
+    /// Without counting it: `did_parse` or `push_and_report` does.
     #[inline]
     pub(crate) fn push(&self, entry: Entry) -> core::result::Result<(), AllocError> {
         let result = webidl::try_push(&mut self.entries.borrow_mut(), entry);
         result.map_err(|_| AllocError)
+    }
+
+    /// The entries were copied out of `input_length` bytes, and JavaScript does not have the form yet.
+    pub(crate) fn did_parse(&self, input_length: usize) {
+        (self.size).set(input_length + size_of_val(&self.entries.borrow()[..]));
+    }
+
+    #[inline]
+    fn push_and_report<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        entry: Entry,
+    ) -> core::result::Result<(), AllocError> {
+        let size = size_of_entry(&entry);
+        self.push(entry)?;
+        self.size.grow(heap, this, size);
+        Ok(())
+    }
+
+    /// The size once `removed` are gone, and `added` is one of `entries`. A string or the bytes of a file can have more or
+    /// fewer holders than when they were counted, so now and then all `entries` are counted again.
+    fn size_after_removal<'e>(
+        &self,
+        entries: &[Entry],
+        removed: impl Iterator<Item = &'e Entry>,
+        added: Option<&Entry>,
+    ) -> usize {
+        let removals = self.removals.get() + 1;
+        if removals as usize >= entries.len() {
+            self.removals.set(0);
+            return size_of_entries(entries);
+        }
+        self.removals.set(removals);
+        let size = self.size.get() + added.map_or(0, size_of_entry);
+        size.saturating_sub(removed.map(size_of_entry).sum())
     }
 
     fn entry_at<R>(&self, index: usize, f: impl FnOnce(&Entry) -> R) -> Option<R> {
@@ -151,7 +220,12 @@ impl DOMFormData {
     fn name_and_value_at<'a>(&self, heap: &JsHeap<'a>, index: usize) -> Option<[JsLocal<'a>; 2]> {
         let prepare = |it: &Entry| (heap.prepare_string_with_cache(&it.0), it.1.prepare(heap));
         let (name, value) = self.entry_at(index, prepare)?;
-        Some([name.finish(heap).as_value(), value.finish(heap)])
+        Some([name.finish(heap).as_value(), value.finish(heap, self)])
+    }
+
+    #[inline]
+    pub(crate) fn estimated_size(&self) -> usize {
+        self.size.get()
     }
 
     pub(crate) fn memory_cost(&self) -> usize {
@@ -174,17 +248,19 @@ impl DOMFormData {
 
     pub(crate) fn append<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
         cx: &mut JsScope<'a>,
         name: WTFString,
         value: JsLocal<'a>,
         filename: Option<JsLocal<'a>>,
     ) -> Result<'a, ()> {
         let value = Value::convert(cx, value, filename)?;
-        Ok(self.push((name, value))?)
+        Ok(self.push_and_report(this, &cx.heap, (name, value))?)
     }
 
     pub(crate) fn set<'a>(
         &self,
+        this: JsWrapper<'a, Self>,
         cx: &mut JsScope<'a>,
         name: WTFString,
         value: JsLocal<'a>,
@@ -195,19 +271,27 @@ impl DOMFormData {
         let first = (entries.iter()).position(|it| it.0.eq_code_units(&name));
         let Some(first) = first else {
             drop(entries);
-            return Ok(self.push((name, value))?);
+            return Ok(self.push_and_report(this, &cx.heap, (name, value))?);
         };
         let old = core::mem::replace(&mut entries[first], (name, value));
         let is_removed = |it: &Entry| it.0.eq_code_units(&old.0);
         let removed = webidl::remove_all(&mut entries, first + 1, is_removed);
+        let all_removed = core::iter::once(&old).chain(&removed.0).chain(&removed.1);
+        let size = self.size_after_removal(&entries, all_removed, Some(&entries[first]));
         drop(entries);
+        self.size.change(&cx.heap, this, size);
         Ok(cx.heap.release((old, removed))?)
     }
 
     pub(crate) fn delete<'a>(&self, heap: &JsHeap<'a>, name: Text<'a>) -> JsResult<()> {
         let name = name.resolve(heap)?;
         let is_removed = |it: &Entry| it.0.eq_code_units(&name);
-        let removed = webidl::remove_all(&mut self.entries.borrow_mut(), 0, is_removed);
+        let mut entries = self.entries.borrow_mut();
+        let removed = webidl::remove_all(&mut entries, 0, is_removed);
+        let all_removed = removed.0.iter().chain(&removed.1);
+        let size = self.size_after_removal(&entries, all_removed, None);
+        self.size.set(size);
+        drop(entries);
         heap.release(removed)
     }
 
@@ -218,7 +302,7 @@ impl DOMFormData {
                 .find(|it| it.0.eq_code_units(&name))
                 .map(|it| it.1.prepare(heap))
         };
-        Ok(value.map_or(JsLocal::NULL, |it| it.finish(heap)))
+        Ok(value.map_or(JsLocal::NULL, |it| it.finish(heap, self)))
     }
 
     pub(crate) fn get_all<'a>(
@@ -232,7 +316,7 @@ impl DOMFormData {
                 .filter(|it| it.0.eq_code_units(&name))
                 .map(|it| it.1.clone()),
         );
-        heap.create_array(values.drain(..), |heap, it| Ok(it.into_js(heap)))
+        heap.create_array(values.drain(..), |heap, it| Ok(it.into_js(heap, self)))
     }
 
     pub(crate) fn has<'a>(&self, heap: &JsHeap<'a>, name: Text<'a>) -> JsResult<bool> {
@@ -281,7 +365,9 @@ impl DOMFormData {
         if self.get_length() == 0 {
             return Ok(heap.create_empty_object());
         }
-        webidl::group_by_name(heap, "FormData", self.entry_list(), |it| it.into_js(heap))
+        webidl::group_by_name(heap, "FormData", self.entry_list(), |it| {
+            it.into_js(heap, self)
+        })
     }
 
     pub(crate) fn get_length(&self) -> u32 {
@@ -321,7 +407,7 @@ impl FormDataIterator {
                 .entry_at(index, |it| heap.prepare_string_with_cache(&it.0)))
             .map(|it| it.finish(heap).as_value()),
             IterationKind::Values => {
-                (form.entry_at(index, |it| it.1.prepare(heap))).map(|it| it.finish(heap))
+                (form.entry_at(index, |it| it.1.prepare(heap))).map(|it| it.finish(heap, &form))
             }
             IterationKind::Entries => (form.name_and_value_at(heap, index))
                 .map(|pair| this.realm(heap).create_pair(pair))

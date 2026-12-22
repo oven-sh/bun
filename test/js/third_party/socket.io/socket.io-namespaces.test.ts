@@ -3,8 +3,7 @@ import { Namespace, Server, Socket } from "socket.io";
 import type { SocketId } from "socket.io-adapter";
 import { createClient, createPartialDone, fail, success } from "./support/util.ts";
 
-// Hanging tests are disabled because they cause the test suite to hang
-describe.skip("namespaces", () => {
+describe("namespaces", () => {
   it("should be accessible through .sockets", done => {
     const io = new Server();
     expect(io.sockets).toBeInstanceOf(Namespace);
@@ -47,7 +46,7 @@ describe.skip("namespaces", () => {
     const socket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
 
     socket.on("connect", () => {
       clearTimeout(timeout);
@@ -60,7 +59,7 @@ describe.skip("namespaces", () => {
     const socket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
     io.on("connection", s => {
       clearTimeout(timeout);
       expect(s).toBeInstanceOf(Socket);
@@ -73,7 +72,7 @@ describe.skip("namespaces", () => {
     const socket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
     io.on("connect", s => {
       clearTimeout(timeout);
       expect(s).toBeInstanceOf(Socket);
@@ -89,7 +88,7 @@ describe.skip("namespaces", () => {
     const news = createClient(io, "/news");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), chat, news);
-    }, 300);
+    }, 4_000);
 
     let total = 2;
     function _success() {
@@ -112,7 +111,7 @@ describe.skip("namespaces", () => {
 
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), c1, c2);
-    }, 300);
+    }, 4_000);
 
     let total = 2;
     function _success() {
@@ -133,7 +132,7 @@ describe.skip("namespaces", () => {
     const c1 = createClient(io, "");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), c1);
-    }, 300);
+    }, 4_000);
     io.of("/").on("connection", () => {
       clearTimeout(timeout);
       success(done, io, c1);
@@ -146,7 +145,7 @@ describe.skip("namespaces", () => {
     const news = createClient(io, "/news");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), chat, news);
-    }, 300);
+    }, 4_000);
 
     let total = 2;
     function _success() {
@@ -173,14 +172,14 @@ describe.skip("namespaces", () => {
     });
   });
 
-  it.skip("should work with `of` second param", done => {
+  it("should work with `of` second param", done => {
     const io = new Server(0);
     const chat = createClient(io, "/chat");
     const news = createClient(io, "/news");
 
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), chat, news);
-    }, 300);
+    }, 4_000);
 
     let total = 2;
     function _success() {
@@ -207,7 +206,7 @@ describe.skip("namespaces", () => {
     });
   });
 
-  it.skip("should disconnect upon transport disconnection", done => {
+  it("should disconnect upon transport disconnection", done => {
     const io = new Server(0);
     const chat = createClient(io, "/chat");
     const news = createClient(io, "/news");
@@ -216,7 +215,7 @@ describe.skip("namespaces", () => {
     let totald = 2;
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), chat, news);
-    }, 300);
+    }, 4_000);
 
     function _success() {
       clearTimeout(timeout);
@@ -243,12 +242,12 @@ describe.skip("namespaces", () => {
     });
   });
 
-  it.skip("should fire a `disconnecting` event just before leaving all rooms", done => {
+  it("should fire a `disconnecting` event just before leaving all rooms", done => {
     const io = new Server(0);
     const socket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
 
     io.on("connection", s => {
       s.join("a");
@@ -284,12 +283,12 @@ describe.skip("namespaces", () => {
     });
   });
 
-  it.skip("should return error connecting to non-existent namespace", done => {
+  it("should return error connecting to non-existent namespace", done => {
     const io = new Server(0);
     const socket = createClient(io, "/doesnotexist");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
 
     socket.on("connect_error", err => {
       clearTimeout(timeout);
@@ -302,13 +301,13 @@ describe.skip("namespaces", () => {
     });
   });
 
-  it.skip("should not reuse same-namespace connections", done => {
+  it("should not reuse same-namespace connections", done => {
     const io = new Server(0);
     const clientSocket1 = createClient(io);
     const clientSocket2 = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), clientSocket1, clientSocket2);
-    }, 300);
+    }, 4_000);
 
     let connections = 0;
     io.on("connection", () => {
@@ -320,7 +319,7 @@ describe.skip("namespaces", () => {
     });
   });
 
-  it.skip("should find all clients in a namespace", done => {
+  it("should find all clients in a namespace", done => {
     const io = new Server(0);
     const chatSids: string[] = [];
     let otherSid: SocketId | null = null;
@@ -331,7 +330,7 @@ describe.skip("namespaces", () => {
 
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), c1, c2, c3);
-    }, 300);
+    }, 4_000);
 
     let total = 3;
     io.of("/chat").on("connection", socket => {
@@ -356,7 +355,7 @@ describe.skip("namespaces", () => {
     }
   });
 
-  it.skip("should find all clients in a namespace room", done => {
+  it("should find all clients in a namespace room", done => {
     const io = new Server(0);
     let chatFooSid: SocketId | null = null;
     let chatBarSid: SocketId | null = null;
@@ -367,7 +366,7 @@ describe.skip("namespaces", () => {
     const c3 = createClient(io, "/other", { forceNew: true });
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), c1, c2, c3);
-    }, 300);
+    }, 4_000);
 
     let chatIndex = 0;
     let total = 3;
@@ -402,7 +401,7 @@ describe.skip("namespaces", () => {
     }
   });
 
-  it.skip("should find all clients across namespace rooms", done => {
+  it("should find all clients across namespace rooms", done => {
     const io = new Server(0);
     let chatFooSid: SocketId | null = null;
     let chatBarSid: SocketId | null = null;
@@ -413,7 +412,7 @@ describe.skip("namespaces", () => {
     const c3 = createClient(io, "/other", { forceNew: true });
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), c1, c2, c3);
-    }, 300);
+    }, 4_000);
 
     let chatIndex = 0;
     let total = 3;
@@ -505,7 +504,7 @@ describe.skip("namespaces", () => {
     const socket = createClient(io, "/chat");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
 
     io.of("/chat").on("connection", s => {
       s.conn.once("packetCreate", packet => {
@@ -526,7 +525,7 @@ describe.skip("namespaces", () => {
     const socket = createClient(io, "/chat");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
 
     io.of("/chat").on("connection", s => {
       s.conn.once("packetCreate", packet => {
@@ -556,7 +555,7 @@ describe.skip("namespaces", () => {
     const socket = createClient(io);
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket);
-    }, 300);
+    }, 4_000);
 
     // @ts-ignore
     socket.io.engine.write = () => {}; // prevent the client from sending a CONNECT packet
@@ -574,7 +573,7 @@ describe.skip("namespaces", () => {
     const socket2 = createClient(io, "/");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket1, socket2);
-    }, 300);
+    }, 4_000);
 
     socket2.on("a", () => {
       clearTimeout(timeout);
@@ -599,7 +598,7 @@ describe.skip("namespaces", () => {
     const socket2 = createClient(io, "/nsp");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket1, socket2);
-    }, 300);
+    }, 4_000);
 
     socket2.on("a", () => {
       clearTimeout(timeout);
@@ -624,7 +623,7 @@ describe.skip("namespaces", () => {
     const socket2 = createClient(io, "/nsp");
     const timeout = setTimeout(() => {
       fail(done, io, new Error("timeout"), socket1, socket2);
-    }, 300);
+    }, 4_000);
 
     socket1.on("a", () => {
       clearTimeout(timeout);
@@ -679,12 +678,12 @@ describe.skip("namespaces", () => {
   });
 
   describe("dynamic namespaces", () => {
-    it.skip("should allow connections to dynamic namespaces with a regex", done => {
+    it("should allow connections to dynamic namespaces with a regex", done => {
       const io = new Server(0);
       const socket = createClient(io, "/dynamic-101");
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), socket);
-      }, 300);
+      }, 4_000);
 
       const partialDone = createPartialDone(4, () => {
         clearTimeout(timeout);
@@ -725,12 +724,12 @@ describe.skip("namespaces", () => {
       });
     });
 
-    it.skip("should allow connections to dynamic namespaces with a function", done => {
+    it("should allow connections to dynamic namespaces with a function", done => {
       const io = new Server(0);
       const socket = createClient(io, "/dynamic-101");
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), socket);
-      }, 300);
+      }, 4_000);
 
       io.of((name, query, next) => next(null, "/dynamic-101" === name));
       socket.on("connect", () => {
@@ -744,7 +743,7 @@ describe.skip("namespaces", () => {
       const socket = createClient(io, "/abc");
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), socket);
-      }, 300);
+      }, 4_000);
 
       io.of(/^\/dynamic-\d+$/);
       io.of((name, query, next) => next(null, "/dynamic-101" === name));
@@ -766,7 +765,7 @@ describe.skip("namespaces", () => {
       const socket = createClient(io, "/dynamic-101");
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), socket);
-      }, 300);
+      }, 4_000);
       io.on("new_namespace", namespace => {
         clearTimeout(timeout);
         try {
@@ -819,7 +818,7 @@ describe.skip("namespaces", () => {
       let two = createClient(io, "/dynamic-101");
       timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), one, two);
-      }, 300);
+      }, 4_000);
       one.on("message", handler);
       two.on("message", handler);
     });
@@ -829,7 +828,7 @@ describe.skip("namespaces", () => {
       const c1 = createClient(io, "/dynamic-101");
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), c1);
-      }, 300);
+      }, 4_000);
 
       c1.on("connect", () => {
         c1.disconnect();
@@ -849,12 +848,12 @@ describe.skip("namespaces", () => {
       io.of(/^\/dynamic-\d+$/);
     });
 
-    it.skip("should allow a client to connect to a cleaned up namespace", done => {
+    it("should allow a client to connect to a cleaned up namespace", done => {
       const io = new Server(0, { cleanupEmptyChildNamespaces: true });
       const c1 = createClient(io, "/dynamic-101");
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), c1);
-      }, 300);
+      }, 4_000);
       c1.on("connect", () => {
         c1.disconnect();
 
@@ -889,7 +888,7 @@ describe.skip("namespaces", () => {
       const c1 = createClient(io, "/dynamic-101");
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"), c1);
-      }, 300);
+      }, 4_000);
       c1.on("connect", () => {
         c1.disconnect();
 

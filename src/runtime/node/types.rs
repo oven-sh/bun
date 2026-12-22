@@ -110,7 +110,7 @@ impl BlobOrStringOrBuffer {
         let Some(blob) = value.as_class_ref::<Blob>() else {
             return Ok(None);
         };
-        if blob.needs_to_read_file() {
+        if blob.is_on_disk() {
             return Err(
                 global.throw_invalid_arguments(format_args!("File blob cannot be used here"))
             );
@@ -969,7 +969,7 @@ fn may_mean_another_path() -> bool {
         || bun_core::working_directory_in_executable().is_some()
 }
 
-/// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and a file of the executable that the program has written is on the disk.
+/// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and what the program has written is on the disk.
 pub(crate) fn find_path_meant(
     path: &[u8],
     relative_paths: RelativePaths,
@@ -978,7 +978,10 @@ pub(crate) fn find_path_meant(
         RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path),
         RelativePaths::StayAsWritten => None,
     };
-    let on_disk = bun_standalone_graph::find_written_file(joined.as_deref().unwrap_or(path));
+    let on_disk = match &joined {
+        Some(joined) => bun_standalone_graph::find_file_from_working_directory(joined),
+        None => bun_standalone_graph::find_written_file(path),
+    };
     let joined = on_disk.map(<[u8]>::into_vec).or(joined)?;
     Some(PathLike::Joined(Box::new(bun_jsc::node_path::JoinedPath {
         joined,

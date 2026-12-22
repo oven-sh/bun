@@ -11,7 +11,7 @@ export function createClient(
 ): ClientSocket {
   // @ts-ignore
   const port = io.httpServer.address().port;
-  return ioc(`http://localhost:${port}${nsp}`, opts);
+  return ioc(`http://127.0.0.1:${port}${nsp}`, opts);
 }
 
 export function success(done: Function, io: Server, ...clients: ClientSocket[]) {

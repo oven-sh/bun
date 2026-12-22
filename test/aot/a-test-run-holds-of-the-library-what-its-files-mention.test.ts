@@ -29,6 +29,31 @@ test("a file that registers tests and compares values", async () => {
   expect(await functionsInTheImage(small)).toBeLessThan(100);
 }, 120_000);
 
+const readsAndListens = (imports: string, body: string) => `import { expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { readFile } from "node:fs/promises";
+${imports}
+test("reads and listens", async () => {
+  new EventEmitter().on("event", () => {});
+  expect(await readFile("package.json", "utf8")).toContain("module");
+  ${body}
+});
+`;
+
+test.each([
+  ["node:fs/promises", readsAndListens("", "")],
+  [
+    "node:fs and node:fs/promises",
+    readsAndListens(`import { existsSync } from "node:fs";`, `expect(existsSync("package.json")).toBe(true);`),
+  ],
+])(
+  "a file that reads with %s and listens to an emitter holds no streams",
+  async (_, testFile) => {
+    expect(await functionsInTheImage(testFile)).toBeLessThan(1200);
+  },
+  120_000,
+);
+
 test("a file that evaluates text holds what the text may find", async () => {
   const evaluates = small + `test("evaluates", () => { expect((0, eval)("1 + 1")).toBe(2); });\n`;
   expect(await functionsInTheImage(evaluates)).toBeGreaterThan(400);

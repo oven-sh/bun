@@ -58,6 +58,8 @@ bun compile --obfuscate ./repo.ts
 
 `--obfuscate` does everything `--sourcemap=external` does, and sets the `name` of every function and class to `""`. Check code that reads names: a table keyed by `constructor.name` puts every class under one key. `__dirname` and `__filename` are paths [inside the executable](/compiler/compatibility#paths), not on the machine that built it. Property names and strings stay in the executable, because your program needs them at runtime. Private names, like `#count`, don't, so a decorator of a private member gets a short `context.name`.
 
+Some packages read the names of classes too. TypeORM names a table after its class when `@Entity()` doesn't give a name, so its queries ask for a table called `""`. sass stops with an error, and so do recent versions of webpack. If your program uses one of them, build it with `--sourcemap=external` instead, and add `--keep-names` if you also use `--minify`. The names then stay in the executable, and the paths and line numbers are still in the map alone. `--keep-names` has no effect on `--obfuscate`.
+
 ### List the strings in the executable
 
 To check whether a word ended up in your executable, list its strings. Searching the raw bytes is unreliable, because Bun overlaps and compresses strings in the file, and turns some of them into machine code.
@@ -128,6 +130,8 @@ math.test.ts:
 
 `--isolate`, `--parallel`, `--rerun-each`, `--coverage` and snapshots work as in `bun test`. `--isolate=modules` runs like `--isolate`. `--watch`, `--hot` and `--inspect` exit with an error.
 
+`fn.toString()` returns the function as you wrote it, without types. Without `--aot`, it returns Bun's own printing of it, so hashes and snapshots of a function's text differ.
+
 `--shard=i/n` groups test files that import the same code, so it can split them differently from `bun test`. Every machine needs the same checkout, and the same `--timings` file if you pass one.
 
 ### What differs from an executable
@@ -146,6 +150,9 @@ A test run relaxes a few rules so that tests can work.
 | `process.versions`, `process.release`, `process.isBun`     | Tests can change them                                        | Read-only                                                                                |
 | Errors                                                     | Print a source excerpt                                       | [No source excerpt](#stack-traces)                                                       |
 | Unused code                                                | Compiled and counted with `--coverage`                       | Removed                                                                                  |
+| Files of a package with `"sideEffects": false`             | Run when they're imported, as in `bun test`                  | Left out if nothing uses their exports                                                   |
+
+A test run can load more files than the executable has. It can then compile some functions into slower code, so measure speed with the executable.
 
 Some build errors, like a macro call (`TS100053`), stop the whole run before the first test.
 

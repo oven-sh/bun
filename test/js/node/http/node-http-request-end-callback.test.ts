@@ -4,7 +4,7 @@ import { once } from "node:events";
 import http, { type ClientRequest, type RequestOptions } from "node:http";
 import https from "node:https";
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
-import { Writable } from "node:stream";
+import { pipeline, Readable, Writable } from "node:stream";
 import tls from "node:tls";
 
 /** Ends its request from final(), as the streams of HTTP clients like got do. */
@@ -176,6 +176,42 @@ it("the callback of end() gets no error when the server has reset the connection
     request.end("body", (error?: Error) => error && errors.push(error));
     await closed;
     expect(errors).toEqual([]);
+  } finally {
+    server.close();
+  }
+});
+
+it.each([
+  ["its last write fails", ["late"], ["finish", "error", "pipeline"]],
+  ["an earlier write has failed", ["late", "later"], ["error", "pipeline"]],
+])("events of an upload from pipeline() over a connection that was reset, when %s", async (_, chunks, expected) => {
+  const { promise: accepted, resolve: onAccepted } = Promise.withResolvers<Socket>();
+  const server = createServer(onAccepted);
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  try {
+    const request = http.request({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, method: "POST" });
+    request.flushHeaders();
+    const [socket] = await Promise.all([accepted, once(request, "socket").then(([it]) => once(it, "connect"))]);
+    socket.on("error", () => {});
+    const events: string[] = [];
+    const errors: unknown[] = [];
+    request.on("finish", () => events.push("finish"));
+    request.on("error", error => {
+      events.push("error");
+      errors.push(error);
+    });
+    const closed = failed(request);
+    socket.resetAndDestroy();
+    Bun.sleepSync(20);
+    pipeline(Readable.from(chunks), request, error => {
+      events.push("pipeline");
+      errors.push(error);
+    });
+    await closed;
+    expect(events).toEqual(expected);
+    // BSD kernels report a send() after a received reset as EPIPE, the others as ECONNRESET.
+    expect(errors[0]).toMatchObject({ syscall: "write", code: expect.stringMatching(/^(ECONNRESET|EPIPE)$/) });
+    expect(errors[1]).toBe(errors[0]);
   } finally {
     server.close();
   }

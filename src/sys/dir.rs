@@ -8,6 +8,129 @@ use super::*;
 use bun_core::ZBox;
 use bun_paths::Path;
 
+/// How often and how long to wait for other programs that create files in a directory while it is deleted.
+/// `maxRetries` and `retryDelay` of `fs.rm()`.
+#[derive(Clone, Copy)]
+pub struct DeleteRetries {
+    pub max: u32,
+    /// In milliseconds, and longer by as much with each retry.
+    pub delay: u32,
+}
+
+/// 2.1 seconds in total.
+const DELETE_TREE_RETRIES: DeleteRetries = DeleteRetries { max: 20, delay: 10 };
+
+/// The attempts to empty one directory.
+#[derive(Default)]
+pub struct DeleteAttempts {
+    pub deleted: usize,
+    deleted_before: Option<usize>,
+    retries: u32,
+}
+
+impl DeleteAttempts {
+    /// For a directory that is not empty after its entries were deleted: other programs can create files in it, and a file system can
+    /// keep listing an entry that it does not find. It is worth another attempt as long as each one finds less to delete.
+    /// Returns false when there is none left.
+    pub fn start_next(&mut self, retries: DeleteRetries) -> bool {
+        let deleted = core::mem::take(&mut self.deleted);
+        if self.deleted_before.is_none_or(|before| deleted < before) {
+            self.deleted_before = Some(deleted);
+            return true;
+        }
+        if self.retries == retries.max {
+            return false;
+        }
+        self.retries += 1;
+        self.deleted_before = None;
+        let delay = u64::from(self.retries) * u64::from(retries.delay);
+        std::thread::sleep(core::time::Duration::from_millis(delay));
+        true
+    }
+}
+
+/// Gives out the entries of a directory that is emptied while it is listed.
+pub struct ReadAhead {
+    ends_at_directory: bool,
+    has_more: bool,
+    /// How often the iterator was asked for more than it had.
+    buffers: u32,
+    /// The entries after `DIRECT_BUFFERS`, read before any of them is deleted: a listing has no end while files are created faster than
+    /// deleted. For each one whether it is a directory, the length of its name with the NUL, and the name.
+    entries: Vec<u8>,
+    position: usize,
+}
+
+impl ReadAhead {
+    /// 128 KB of a listing, about 4,000 files. Most directories end before that, and none of their names is kept.
+    const DIRECT_BUFFERS: u32 = 16;
+
+    /// `ends_at_directory` is for a caller that lists everything again after the first directory.
+    pub const fn new(ends_at_directory: bool) -> Self {
+        Self {
+            ends_at_directory,
+            has_more: true,
+            buffers: 0,
+            entries: Vec::new(),
+            position: 0,
+        }
+    }
+
+    /// The next name, and whether it is listed as a directory.
+    #[inline]
+    pub fn next<'a>(
+        &'a mut self,
+        iterator: &'a mut dir_iterator::WrappedIterator,
+    ) -> Maybe<Option<(&'a ZStr, bool)>> {
+        if self.position == self.entries.len() && self.has_more {
+            let needs_more = !iterator.has_buffered();
+            if !needs_more || self.buffers < Self::DIRECT_BUFFERS {
+                self.buffers += u32::from(needs_more);
+                let entry = Self::next_of(iterator)?;
+                return Ok(entry.map(|(name, kind)| (name, kind == EntryKind::Directory)));
+            }
+            self.read(iterator)?;
+        }
+        let entries = &self.entries[self.position..];
+        let Some((&[is_directory, low, high], name)) = entries.split_first_chunk() else {
+            return Ok(None);
+        };
+        let length = usize::from(u16::from_le_bytes([low, high]));
+        self.position += 3 + length;
+        let name = ZStr::from_slice_with_nul(&name[..length]);
+        Ok(Some((name, is_directory != 0)))
+    }
+
+    fn read(&mut self, iterator: &mut dir_iterator::WrappedIterator) -> Maybe<()> {
+        self.entries.clear();
+        self.position = 0;
+        self.has_more = false;
+        while let Some((name, kind)) = Self::next_of(iterator)? {
+            let name = name.as_bytes_with_nul();
+            let is_directory = kind == EntryKind::Directory;
+            let [low, high] = (name.len() as u16).to_le_bytes();
+            let header = [u8::from(is_directory), low, high];
+            self.entries.extend_from_slice(&header);
+            self.entries.extend_from_slice(name);
+            if is_directory && self.ends_at_directory {
+                self.has_more = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn next_of(iterator: &mut dir_iterator::WrappedIterator) -> Maybe<Option<(&ZStr, EntryKind)>> {
+        match iterator.next() {
+            Ok(Some(entry)) => Ok(Some((entry.name.as_zstr(), entry.kind()))),
+            Ok(None) => Ok(None),
+            Err(err) if err.get_errno() == E::ENOENT => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 #[repr(transparent)]
 pub struct Dir {
     pub fd: Fd,
@@ -120,7 +243,7 @@ impl Dir {
         result
     }
     /// Recursive `rm -rf`
-    /// (stack-based depth-first walk).
+    /// (stack-based depth-first walk). Fails with `ENOTEMPTY` if other programs don't stop creating files in a directory.
     pub fn delete_tree(&self, sub_path: &[u8]) -> Maybe<()> {
         // `delete_tree_open_initial_subpath` — try unlinking as a file first; if
         // that yields IsDir/EPERM, open it as an iterable directory.
@@ -133,26 +256,41 @@ impl Dir {
         struct StackItem {
             name: ZBox,
             parent_dir: Fd,
-            iter: dir_iterator::OwnedIterator,
+            iter: dir_iterator::WrappedIterator,
+            read_ahead: ReadAhead,
+            dir: Dir,
+            attempts: DeleteAttempts,
+        }
+        impl StackItem {
+            fn new(name: ZBox, parent_dir: Fd, dir: Dir, attempts: DeleteAttempts) -> Self {
+                Self {
+                    name,
+                    parent_dir,
+                    iter: dir_iterator::iterate(dir.fd),
+                    read_ahead: ReadAhead::new(false),
+                    dir,
+                    attempts,
+                }
+            }
         }
         let mut stack = Vec::<StackItem>::with_capacity(16);
-        stack.push(StackItem {
-            name: sub_path,
-            parent_dir: self.fd,
-            iter: dir_iterator::iterate_owned(initial),
-        });
+        stack.push(StackItem::new(
+            sub_path,
+            self.fd,
+            initial,
+            DeleteAttempts::default(),
+        ));
 
         'process_stack: while let Some(top) = stack.last_mut() {
-            let dir = top.iter.dir();
-            while let Some(entry) = top.iter.next()? {
-                let mut treat_as_dir = matches!(entry.kind(), EntryKind::Directory);
+            let dir = top.dir.fd;
+            while let Some((entry_name, mut treat_as_dir)) = top.read_ahead.next(&mut top.iter)? {
                 // Set on EPERM, returned on ENOTDIR: the entry is a file that cannot be deleted.
                 let mut unlink_err: Option<Error> = None;
                 'handle_entry: loop {
                     if treat_as_dir {
                         let new_dir = match openat(
                             dir,
-                            entry.name.as_zstr(),
+                            entry_name,
                             O::DIRECTORY | O::RDONLY | O::CLOEXEC | O::NOFOLLOW,
                             0,
                         ) {
@@ -170,17 +308,21 @@ impl Dir {
                                 _ => return Err(e),
                             },
                         };
-                        let name = entry.name.as_zstr().to_zbox();
+                        let name = entry_name.to_zbox();
                         // The `Vec` grows as needed, so no fixed-depth limit.
-                        stack.push(StackItem {
+                        stack.push(StackItem::new(
                             name,
-                            parent_dir: dir,
-                            iter: dir_iterator::iterate_owned(new_dir),
-                        });
+                            dir,
+                            new_dir,
+                            DeleteAttempts::default(),
+                        ));
                         continue 'process_stack;
                     } else {
-                        match unlinkat(dir, entry.name.as_zstr()) {
-                            Ok(()) => break 'handle_entry,
+                        match unlinkat(dir, entry_name) {
+                            Ok(()) => {
+                                top.attempts.deleted += 1;
+                                break 'handle_entry;
+                            }
                             Err(e) => match e.get_errno() {
                                 E::ENOENT => break 'handle_entry,
                                 // EISDIR (Linux) / EPERM (POSIX rmdir-required)
@@ -204,21 +346,27 @@ impl Dir {
             // directory itself. On Windows we must close before removing.
             let parent_dir = top.parent_dir;
             let name = core::mem::take(&mut top.name);
+            let mut attempts = core::mem::take(&mut top.attempts);
             stack.truncate(stack.len() - 1);
 
             let mut need_to_retry = false;
             match rmdirat(parent_dir, &name) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(parent) = stack.last_mut() {
+                        parent.attempts.deleted += 1;
+                    }
+                }
                 Err(e) => match e.get_errno() {
                     E::ENOENT => {}
-                    E::ENOTEMPTY => need_to_retry = true,
+                    E::ENOTEMPTY if attempts.start_next(DELETE_TREE_RETRIES) => {
+                        need_to_retry = true;
+                    }
                     _ => return Err(e),
                 },
             }
 
             if need_to_retry {
-                // Since we closed the handle that the previous iterator used, we
-                // need to re-open the dir and re-create the iterator.
+                // Since we closed the handle, we need to re-open the dir and list it again.
                 let new_dir = match openat(
                     parent_dir,
                     &name,
@@ -241,11 +389,7 @@ impl Dir {
                         _ => return Err(e),
                     },
                 };
-                stack.push(StackItem {
-                    name,
-                    parent_dir,
-                    iter: dir_iterator::iterate_owned(new_dir),
-                });
+                stack.push(StackItem::new(name, parent_dir, new_dir, attempts));
                 continue 'process_stack;
             }
         }

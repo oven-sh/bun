@@ -324,6 +324,7 @@ export class Bench {
     // was started beside it answered. Why is not known. Until it is, a run has a minute, and the log names every run that took over ten seconds.
     const started = performance.now();
     let timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    let isOverdue = false;
     let looked: Promise<void> | undefined;
     const look = setTimeout(() => {
       if (process.platform === "darwin" && !it.signal && this.#looks++ < 3)
@@ -373,13 +374,21 @@ export class Bench {
             );
           }
           child.kill(it.signal ?? "SIGTERM");
-          // It has answered, so it has started. A server that the signal has stopped answers nothing more: it is ended ten seconds from here.
+          // It has answered, so it has started.
           clearTimeout(timer);
-          // Whoever reads a SIGKILL in the place of the signal's own end is told who sent it.
-          timer = setTimeout(() => {
-            answers.push("ended by this test ten seconds behind the signal");
-            child.kill("SIGKILL");
-          }, 10_000);
+          if (it.signal === "SIGTSTP") {
+            // It stops the server, which then answers nothing more.
+            timer = setTimeout(() => {
+              answers.push("ended by this test ten seconds behind the signal");
+              child.kill("SIGKILL");
+            }, 10_000);
+          } else {
+            // Where a core goes to a program, the server only ends once that program is done. On a busy machine that takes longer than ten seconds.
+            timer = setTimeout(() => {
+              isOverdue = true;
+              child.kill("SIGKILL");
+            }, 60_000);
+          }
           if (it.signal && (await Promise.race([child.exited, Bun.sleep(3000).then(() => "runs on")])) === "runs on") {
             const answer = await fetch(base + "/text").then(
               async answer => `${answer.status} ${await answer.text()}`,
@@ -401,6 +410,8 @@ export class Bench {
         stdout = await child.stdout.text();
       }
       const exitCode = await child.exited;
+      if (isOverdue)
+        throw new Error(`${program}, ${how}: ${it.name}: has not ended 60 seconds after ${it.signal ?? "SIGTERM"}`);
       for (let waited = 0; reports && waited < 3000 && !this.#reports.has(number); waited += 50) await Bun.sleep(50);
       if (reports)
         answers.push(

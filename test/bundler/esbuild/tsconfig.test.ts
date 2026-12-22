@@ -1575,6 +1575,31 @@ describe("bundler", () => {
       await expectOutput(files, ["mapped", "mapped"]);
     });
 
+    const [source, output] = ["./src/index.ts", "./dist/index.js"];
+    test.each([
+      [{ exports: source }, "mapped"],
+      [{ exports: { "./main": source, "./other": output } }, "mapped"],
+      [{ exports: { ".": { bun: source, default: output } } }, "mapped"],
+      [{ main: source }, "mapped"],
+      [{ exports: output }, "dist"],
+      [{ exports: { ".": output, "./source": source, "./src/*": "./src/*" } }, "dist"],
+      [{ exports: { ".": { types: source, default: output } } }, "dist"],
+      [{ main: output, types: source }, "dist"],
+    ])("each file of a package with %j gets one copy", async (entryPoints, copy) => {
+      const importers = ["js.js", "lib/deep/js.js", "dist/js.js", "src/js.js", "src/deep/ts.ts", "ts.ts"];
+      const files: Parameters<typeof expectOutput>[0] = {
+        "entry.js": importers.map(file => `require("./node_modules/pkg/${file}");`).join("\n"),
+        "node_modules/pkg/package.json": { name: "pkg", imports: { "#*": "./dist/*.js" }, ...entryPoints },
+        "node_modules/pkg/tsconfig.json": { compilerOptions: { paths: { "#*": ["./src/*"] } } },
+        "node_modules/pkg/dist/index.js": "",
+        "node_modules/pkg/dist/util.js": `module.exports = "dist";`,
+        "node_modules/pkg/src/index.ts": "",
+        "node_modules/pkg/src/util.ts": `export = "mapped";`,
+      };
+      for (const file of importers) files[`node_modules/pkg/${file}`] = `console.log(require("#util"));`;
+      await expectOutput(files, Array(importers.length).fill(copy), ["--conditions=bun"]);
+    });
+
     test("a package's paths for itself and for a sibling", async () => {
       const files = {
         "entry.js": `require("pkg/dist/sub");`,

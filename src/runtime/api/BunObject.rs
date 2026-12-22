@@ -1017,8 +1017,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
     // all trigger a GC in that window, so gcProtect each handler for its
     // duration. `Protected`'s `Drop` unprotects on every exit path (including
     // a thrown `listen()` and the hot-reload early return).
-    let _handler_pins: [bun_jsc::js_value::Protected; 10] =
-        crate::server::protect_handler_shadows(&config);
+    let _handler_pins = core::mem::take(&mut config.handler_pins);
 
     let vm = global_object.bun_vm();
 
@@ -1290,17 +1289,8 @@ fn get_s3_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JsResult
 
 #[inline(never)] // --trim cuts S3 at this call.
 fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
-    // NOTE (layering): `RareData::s3_default_client` body lives in
-    // `bun_jsc::rare_data::_accessor_body` and names `bun_runtime::s3` types.
-    // That can't compile in `bun_jsc`, so port the body here where the S3
-    // types are in scope and store the cached value through the public
-    // `RareData.s3_default_client: Strong` field.
     use crate::webcore::s3_client::S3Client;
     let vm = global_this.bun_vm();
-    let rare = vm.rare_data();
-    if let Some(v) = rare.s3_default_client.get() {
-        return Ok(v);
-    }
     // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
     // T2 POD mirror; lift it into the refcounted `bun_s3_signing::S3Credentials`
     // here at the high-tier call site (dotenv ≤T2 may not name s3_signing T5).
@@ -1327,10 +1317,8 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
         storage_class: aws_options.storage_class,
         request_payer: aws_options.request_payer,
     };
-    let js_client = <S3Client as bun_jsc::JsClass>::to_js(client, global_this);
-    js_client.ensure_still_alive();
-    rare.s3_default_client.set(global_this, js_client);
-    Ok(js_client)
+    // The `Bun` object of the realm keeps it. Calls on the client of a realm that has ended never settle.
+    Ok(<S3Client as bun_jsc::JsClass>::to_js(client, global_this))
 }
 
 fn get_valkey_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JSValue {

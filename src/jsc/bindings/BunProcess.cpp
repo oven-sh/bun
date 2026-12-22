@@ -202,6 +202,7 @@ JSC_DECLARE_HOST_FUNCTION(Process_functionCwd);
 
 extern "C" uint8_t Bun__getExitCode(void*);
 extern "C" void Bun__setExitCode(void*, uint8_t);
+extern "C" size_t Bun__getUnhandledErrorCount(void*);
 extern "C" void Bun__closeChildIPC(JSGlobalObject*);
 
 extern "C" bool Bun__GlobalObject__connectedIPC(JSGlobalObject*);
@@ -377,6 +378,8 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
     if (process->m_isExiting)
         return;
     process->m_isExiting = true;
+    process->m_exitCodeBeforeListeners = exitCode;
+    process->m_errorsBeforeListeners = Bun__getUnhandledErrorCount(bunVM(globalObject));
     auto& emitter = process->wrapped();
     auto& vm = JSC::getVM(globalObject);
 
@@ -552,15 +555,9 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     UTF8CString utf8;
 
     // Support embedded .node files
-    // See src/standalone_graph/StandaloneModuleGraph.rs for what this "$bunfs" thing is
-#if OS(WINDOWS)
-#define StandaloneModuleGraph__base_path "B:/~BUN/"_s
-#else
-#define StandaloneModuleGraph__base_path "/$bunfs/"_s
-#endif
     [[maybe_unused]] bool fromEmbedded = false;
     [[maybe_unused]] WTF::String embeddedName;
-    if (filename.startsWith(StandaloneModuleGraph__base_path) || Bun::hasCompiledModules()) {
+    {
         BunString bunStr = Bun::toString(filename);
         auto resolved = Bun::OwnedString::adopt(Bun__resolveEmbeddedNodeFile(&bunStr));
         embeddedName = filename;
@@ -941,11 +938,13 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionExit, (JSC::JSGlobalObject * globalObje
     auto* zigGlobal = defaultGlobalObject(globalObject);
     auto process = zigGlobal->processObject();
 
-    auto code = callFrame->argument(0);
+    // Without an argument, it exits with process.exitCode. process.exit(undefined) sets that to undefined first, like Node.js.
+    if (callFrame->argumentCount()) {
+        setProcessExitCodeInner(globalObject, process, callFrame->uncheckedArgument(0));
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
 
-    setProcessExitCodeInner(globalObject, process, code);
-    RETURN_IF_EXCEPTION(throwScope, {});
-
+    process->m_hasCalledExit = true;
     Process__dispatchOnExit(zigGlobal, Bun__getExitCode(bunVM(zigGlobal)));
     RETURN_IF_EXCEPTION(throwScope, {});
 
@@ -1606,6 +1605,8 @@ static int watchModeStickySignal = 0;
 
 __attribute__((noinline)) static void forwardSignal(int signalNumber, siginfo_t* info, void* context)
 {
+    if (Bun::runActionBelowListener(signalNumber, info, context))
+        return;
     Bun::reportOwnCrash(signalNumber, info, context);
     // We want a function that's equivalent to Bun__onPosixSignal but whose address is different.
     // This is so that we can be sure not to uninstall signal handlers that we didn't install here.
@@ -1629,6 +1630,7 @@ static void installForwardSignalHandler(int signalNumber)
     sigemptyset(&action.sa_mask);
     sigaddset(&action.sa_mask, signalNumber);
     action.sa_flags = SA_RESTART | SA_SIGINFO | (Bun::mayReportOwnCrash(signalNumber) ? SA_ONSTACK : 0);
+    action.sa_flags |= Bun::keepActionBelowListener(signalNumber, forwardSignal);
     Bun::setSignalAction(signalNumber, &action, nullptr);
 }
 
@@ -1639,7 +1641,8 @@ static void uninstallForwardSignalHandler(int signalNumber)
         return;
 #endif
     struct sigaction current;
-    if (Bun::setSignalAction(signalNumber, nullptr, &current) == 0 && current.sa_sigaction == forwardSignal)
+    if (Bun::setSignalAction(signalNumber, nullptr, &current) == 0 && current.sa_sigaction == forwardSignal
+        && !Bun::setActionBehindLastListener(signalNumber))
         Bun::setDefaultSignalAction(signalNumber);
 }
 
@@ -2034,23 +2037,14 @@ static JSValue constructLoadEnvFile(VM& vm, JSObject* processObject)
     return JSC::JSFunction::create(vm, globalObject, processObjectInternalsLoadEnvFileCodeGenerator(vm), globalObject);
 }
 
-// Lazy PropertyCallback builders that enter JS. reifyAllStaticProperties wraps these in
-// DeferTerminationForAWhile; a non-termination throw is cleared+reported so the worker's
-// reifyAllStaticProperties (node:worker_threads preload) doesn't leave a pending exception.
-// A builder that was not compiled into the executable has not run: whoever reads the property gets the error.
+// A PropertyCallback builder that throws returns an empty value and leaves the exception pending: whoever reads the property
+// gets the error, nothing is stored, and the next read calls the builder again.
 static JSValue callLazyProcessBuilder(VM& vm, JSC::JSGlobalObject* globalObject, JSC::BuiltinCode (*generator)(VM&), const JSC::ArgList& args)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* function = JSC::JSFunction::create(vm, globalObject, generator(vm), globalObject);
     auto result = JSC::profiledCall(globalObject, ProfilingReason::API, function, JSC::getCallData(function), globalObject->globalThis(), args);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        if (JSC::AOT::isFunctionDisallowed(function))
-            return {};
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, jsUndefined());
-        return jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     return result;
 }
 
@@ -2615,7 +2609,15 @@ bool setProcessExitCodeInner(JSC::JSGlobalObject* lexicalGlobalObject, Process* 
 {
     auto throwScope = DECLARE_THROW_SCOPE(process->vm());
 
-    if (!code.isUndefinedOrNull()) {
+    if (code.isUndefinedOrNull()) {
+        process->m_isExitCodeObservable = false;
+        void* bunVM = process->globalObject()->bunVM();
+        if (!process->m_isExiting)
+            Bun__setExitCode(bunVM, 0);
+        // After an error in an 'exit' listener, its code stays.
+        else if (Bun__getUnhandledErrorCount(bunVM) == process->m_errorsBeforeListeners)
+            Bun__setExitCode(bunVM, process->m_hasCalledExit ? 0 : process->m_exitCodeBeforeListeners);
+    } else {
         if (code.isString()) {
             auto codeString = code.getString(lexicalGlobalObject);
             RETURN_IF_EXCEPTION(throwScope, false);
@@ -3142,18 +3144,11 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     //      v8_use_snapshot: 1
     //    }
     // }
-    // Lazy property builder: exceptions must not propagate into
-    // reifyStaticProperty, which performs no exception check.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSObject* config = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
     JSC::JSObject* variables = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
     JSC::JSArray* shareableBuiltins = JSC::constructEmptyArray(globalObject, nullptr);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, JSC::jsUndefined());
-        return JSC::jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     putDirectNamed(vm, variables, "v8_enable_i18n_support"_s, JSC::jsNumber(1));
     putDirectNamed(vm, variables, "enable_lto"_s, JSC::jsBoolean(false));
     // Node 26's common.gypi evaluates enable_thin_lto/lto_jobs conditions; gyp
@@ -3287,14 +3282,7 @@ static JSValue constructNodeWorkerStdioStream(JSC::JSGlobalObject* globalObject,
     args.append(JSC::jsNumber(fd));
     args.append(ports);
     auto result = JSC::profiledCall(globalObject, ProfilingReason::API, getStream, JSC::getCallData(getStream), globalObject->globalThis(), args);
-    if (auto* exception = scope.exception()) {
-        if (JSC::AOT::isFunctionDisallowed(getStream))
-            return {};
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, jsUndefined());
-        return jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     return result;
 }
 
@@ -4068,13 +4056,8 @@ static JSValue constructStdioWriteStream(JSC::JSGlobalObject* globalObject, JSC:
     JSC::JSFunction* getStdioWriteStream = JSC::JSFunction::create(vm, globalObject, processObjectInternalsGetStdioWriteStreamCodeGenerator(vm), globalObject);
     if (vm.hasCompiledCode() && JSC::AOT::isUnreachableLibraryFunction(getStdioWriteStream)) {
         JSValue stream = constructLightStdioWriteStream(globalObject, processObject, fd);
-        auto* exception = scope.exception();
-        if (!exception)
-            return stream;
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, jsUndefined());
-        return jsUndefined();
+        RETURN_IF_EXCEPTION(scope, {});
+        return stream;
     }
     JSC::MarkedArgumentBuffer args;
     args.append(processObject);
@@ -4086,14 +4069,7 @@ static JSValue constructStdioWriteStream(JSC::JSGlobalObject* globalObject, JSC:
     JSC::CallData callData = JSC::getCallData(getStdioWriteStream);
 
     auto result = JSC::profiledCall(globalObject, ProfilingReason::API, getStdioWriteStream, callData, globalObject->globalThis(), args);
-    if (auto* exception = scope.exception()) {
-        if (JSC::AOT::isFunctionDisallowed(getStdioWriteStream))
-            return {};
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, jsUndefined());
-        return jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
 
     ASSERT_WITH_MESSAGE(JSC::isJSArray(result), "Expected an array from getStdioWriteStream");
     JSC::JSArray* resultObject = uncheckedDowncast<JSC::JSArray>(result);
@@ -4117,12 +4093,12 @@ static JSValue constructStdioWriteStream(JSC::JSGlobalObject* globalObject, JSC:
 #endif
     if (forceSync) {
         JSValue sink = resultObject->getIndex(globalObject, 1);
-        RETURN_IF_EXCEPTION(scope, jsUndefined());
+        RETURN_IF_EXCEPTION(scope, {});
         Bun__ForceFileSinkToBeSynchronousForProcessObjectStdio(globalObject, JSValue::encode(sink));
     }
 
     JSValue stream = resultObject->getIndex(globalObject, 0);
-    RETURN_IF_EXCEPTION(scope, jsUndefined());
+    RETURN_IF_EXCEPTION(scope, {});
     return stream;
 }
 
@@ -4229,14 +4205,7 @@ static JSValue constructStdin(VM& vm, JSObject* processObject)
     JSC::CallData callData = JSC::getCallData(getStdinStream);
 
     auto result = JSC::profiledCall(globalObject, ProfilingReason::API, getStdinStream, callData, globalObject, args);
-    if (auto* exception = scope.exception()) {
-        if (JSC::AOT::isFunctionDisallowed(getStdinStream))
-            return {};
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, jsUndefined());
-        return jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     return result;
 }
 
@@ -5543,16 +5512,9 @@ JSC_DEFINE_HOST_FUNCTION(Process_stubFunctionReturningArray, (JSGlobalObject * g
 
 static JSValue Process_stubEmptyArray(VM& vm, JSObject* processObject)
 {
-    // Lazy property builder: exceptions must not propagate into
-    // reifyStaticProperty, which performs no exception check.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSArray* array = JSC::constructEmptyArray(processObject->globalObject(), nullptr);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(processObject->globalObject(), exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     return array;
 }
 
@@ -5713,38 +5675,21 @@ extern "C" void Bun__Process__queueNextTick2(GlobalObject* globalObject, Encoded
 // return require.cache.get(Bun.main)
 static JSValue constructMainModuleProperty(VM& vm, JSObject* processObject)
 {
-    // Lazy property builder: exceptions must not propagate into
-    // reifyStaticProperty, which performs no exception check.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* globalObject = defaultGlobalObject(processObject->globalObject());
     // No file of an ahead-of-time executable is in the require map.
     if (Bun::hasCompiledModules()) {
         JSValue mainModule = Bun::mainModuleOfExecutable(globalObject);
-        if (auto* exception = scope.exception()) [[unlikely]] {
-            (void)scope.tryClearException();
-            Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-            RETURN_IF_EXCEPTION(scope, {});
-            return JSC::jsUndefined();
-        }
+        RETURN_IF_EXCEPTION(scope, {});
         return mainModule;
     }
     auto* bun = globalObject->bunObject();
     auto& builtinNames = Bun::builtinNames(vm);
     JSValue mainValue = bun->get(globalObject, builtinNames.mainPublicName());
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     auto* requireMap = globalObject->requireMap();
     JSValue mainModule = requireMap->get(globalObject, mainValue);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     return mainModule;
 }
 
@@ -5811,18 +5756,9 @@ JSValue Process::constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObjec
     args.append(nextTickQueueObject);
     args.append(JSC::JSFunction::create(vm, globalObject, 1, String(), jsFunctionDrainMicrotaskQueue, ImplementationVisibility::Private));
 
-    // Lazy property builder: exceptions must not propagate into
-    // reifyStaticProperty, which performs no exception check.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSValue nextTickFunction = JSC::profiledCall(globalObject, ProfilingReason::API, initializer, JSC::getCallData(initializer), globalObject->globalThis(), args);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        if (JSC::AOT::isFunctionDisallowed(initializer))
-            return {};
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    RETURN_IF_EXCEPTION(scope, {});
     if (nextTickFunction && nextTickFunction.isObject()) {
         this->m_nextTickFunction.set(vm, this, nextTickFunction.getObject());
     }

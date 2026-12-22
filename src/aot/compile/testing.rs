@@ -307,6 +307,19 @@ pub(crate) fn with_loaded_test_run<R>(
     with_loaded_project(&project, then)
 }
 
+pub(crate) fn with_loaded_test_run_in<R>(
+    directory: &[u8],
+    files: &[(&str, &str)],
+    settings: &TranspileSettings,
+    aot: AotOptions,
+    then: impl for<'b, 's> FnOnce(&mut Build<'_>, &LoadedBuild<'b, 's>) -> R,
+) -> R {
+    let mut project = TestProject::new(files, settings).with_aot_options(aot);
+    project.runs_tests = true;
+    project.move_to(directory);
+    with_loaded_project(&project, then)
+}
+
 pub(crate) fn with_loaded_test_run_of_vitest<R>(
     files: &[(&str, &str)],
     settings: &TranspileSettings,
@@ -713,6 +726,15 @@ impl TestProject {
             keeps_library_code_without_names: false,
             builds_executable: false,
         }
+    }
+
+    fn move_to(&mut self, directory: &[u8]) {
+        for (path, _) in &mut self.in_memory_files {
+            let name = path.strip_prefix(PROJECT_DIRECTORY);
+            *path = [directory, name.expect("a file of the project")].concat();
+        }
+        self.directory = directory.to_vec();
+        self.paths.root_directory = directory.to_vec();
     }
 
     fn with_aot_options(self, aot: AotOptions) -> TestProject {

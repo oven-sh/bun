@@ -51,14 +51,22 @@ impl Request {
         js::create(heap, self)
     }
 
+    /// `self` is a request that the server just made: its body has no stream, and its signal has no JS object.
     pub(super) fn wrap_for_route<'a>(
         self: RefPtr<Self>,
-        heap: &JsHeap<'a>,
+        global: &'a JSGlobalObject,
         params: JsLocal<'a, JSObject>,
     ) -> WrapperGuard<'a, Self> {
+        let heap = JsHeap::from_global(global);
         let object = self.into_bun_request(heap);
         js::set_params(object, heap, params);
-        js::guard(object)
+        let request = js::guard(object);
+        debug_assert!(
+            (request.abort_signal()).is_none_or(|signal| signal.js_object(global).is_none())
+        );
+        // A stream that is made later is handed over to this object.
+        request.set_js_ref_weak();
+        request
     }
 
     /// A page gets its parameters as a prop.
@@ -66,8 +74,7 @@ impl Request {
         self: RefPtr<Self>,
         global: &JSGlobalObject,
     ) -> WrapperGuard<'_, Self> {
-        let heap = JsHeap::from_global(global);
-        self.wrap_for_route(heap, create_empty_params(heap))
+        self.wrap_for_route(global, create_empty_params(JsHeap::from_global(global)))
     }
 
     pub(crate) fn get_params<'a>(
@@ -109,9 +116,7 @@ impl Request {
     ) -> Result<'a, JsLocal<'a>> {
         self.throw_if_body_unusable(cx.global())?;
         let clone = RefPtr::new(self.clone(&cx.js_thread())?).into_bun_request(&cx.heap);
-        let request = js::guard(clone);
-        request.set_js_ref_weak();
-        request.check_body_stream_ref(cx.global());
+        Self::hand_over_to_wrapper(&js::guard(clone), cx.global());
         self.sync_cloned_body_stream_caches(this.to_js(), clone.to_js(), cx.global());
 
         if let Some(params) = js::params(this, &cx.heap) {

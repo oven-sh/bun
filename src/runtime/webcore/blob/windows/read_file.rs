@@ -2,7 +2,7 @@ use core::convert::Infallible;
 
 use bun_core::vec::append_with;
 use bun_jsc::job::{CancelTokens, OwnedJob, Running};
-use bun_jsc::{JSTimeType, Job, JsResult, JsThread};
+use bun_jsc::{Job, JsResult, JsThread};
 use bun_ptr::RefPtr;
 use bun_sys::windows::named_pipe;
 use bun_sys::{self as sys, Stat};
@@ -24,8 +24,6 @@ pub(crate) struct ReadFile {
     offset: SizeType,
     max_length: SizeType,
     result: Result<Vec<u8>, Failure>,
-    /// Copied to the store in `then`.
-    last_modified: Option<JSTimeType>,
 }
 
 enum Failure {
@@ -60,9 +58,6 @@ impl OwnedJob for ReadFile {
     }
 
     fn then(this: Self, completion: Self::Js, _: &JsThread<'_>) -> JsResult<()> {
-        if let Some(last_modified) = this.last_modified {
-            this.store.data.as_file().set_last_modified(last_modified);
-        }
         let result = match this.result {
             Ok(bytes) => Ok(bytes.into()),
             Err(Failure::Directory) => Err(directory_error(pathlike(&this.store))),
@@ -90,7 +85,6 @@ impl ReadFile {
             offset,
             max_length,
             result: Ok(Vec::new()),
-            last_modified: None,
         };
         read.target.mark_busy();
         Job::<Self>::schedule(cx, read, PendingReadFileCompletion::new(completion));
@@ -99,7 +93,8 @@ impl ReadFile {
     fn open(&mut self) -> Result<(JobFile, Stat), Failure> {
         let file = JobFile::open_source(&self.target).map_err(Failure::System)?;
         let stat = (file.stat()).map_err(|err| Failure::System(strip_error_context(&err)))?;
-        self.last_modified = Some(stat_to_js_mtime(&stat));
+        let source = self.store.data.as_file();
+        source.refresh_last_modified(stat_to_js_mtime(&stat));
         if sys::S::ISDIR(stat.st_mode as _) {
             return Err(Failure::Directory);
         }
@@ -107,7 +102,13 @@ impl ReadFile {
     }
 
     fn read_regular_file(&self, file: &JobFile, size: u64) -> sys::Result<Vec<u8>> {
-        let len = size.saturating_sub(self.offset).min(self.max_length) as usize;
+        let is_stdin = file.is_borrowed() && file.fd().stdio_tag() == Some(bun_core::Stdio::StdIn);
+        let offset = match self.offset {
+            // Where the program that had this stdin before has stopped.
+            0 if is_stdin => file.get_pos().unwrap_or(0),
+            offset => offset,
+        };
+        let len = size.saturating_sub(offset).min(self.max_length) as usize;
         if file.is_borrowed() && self.offset > 0 {
             // Leaves the caller's file position at the start of the slice.
             let _ = file.seek_to(self.offset);
@@ -121,13 +122,17 @@ impl ReadFile {
         }
         append_with(&mut bytes, len, |spare| {
             if file.is_borrowed() {
-                return file.pread_all_buf(spare, self.offset);
+                return file.pread_all_buf(spare, offset);
             }
             if self.offset > 0 {
                 file.seek_to(self.offset)?;
             }
             file.read_all_buf(spare)
         })?;
+        if is_stdin {
+            // The next reader goes on from here. An overlapped handle has no position.
+            let _ = file.seek_to(offset + bytes.len() as u64);
+        }
         Ok(bytes)
     }
 }
@@ -144,6 +149,9 @@ fn read_stream(
     /// The kernel probes every page of the buffer before each read.
     const MAX_READ_LEN: usize = 1024 * 1024;
 
+    if max_length == 0 || !io.skip(file.fd(), offset)? {
+        return Ok(Vec::new());
+    }
     let max_read_len = MAX_READ_LEN.min(named_pipe::max_transfer_len(file.fd().native()));
     let mut bytes = Vec::with_capacity(max_length.min(INITIAL_CAPACITY));
     while bytes.len() < max_length {

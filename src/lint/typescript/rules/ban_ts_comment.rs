@@ -155,13 +155,14 @@ impl BanTsComment {
             };
             match option {
                 DirectiveConfig::Allowed => {}
-                // In oxlint it's a fix. It rewrites the comment's content and replaces every `@ts-ignore` in it.
+                // In oxlint 1.87 it's a fix. It rewrites the comment's content and replaces every `@ts-ignore` in it.
                 DirectiveConfig::Banned if directive == "ignore" && cx.language().is_oxlint() => {
-                    cx.report(report_span, TS_IGNORE_INSTEAD_OF_EXPECT_ERROR).fix(|fixer| {
-                        let value = comment.comment_value();
-                        let parts: Vec<&[u8]> = strings::split(value, TS_IGNORE).collect();
-                        fixer.replace(report_span, parts.join(&b"@ts-expect-error"[..]))
-                    });
+                    cx.report(report_span, TS_IGNORE_INSTEAD_OF_EXPECT_ERROR)
+                        .suggest_fix(|fixer| {
+                            let value = comment.comment_value();
+                            let parts: Vec<&[u8]> = strings::split(value, TS_IGNORE).collect();
+                            fixer.replace(report_span, parts.join(&b"@ts-expect-error"[..]))
+                        });
                 }
                 DirectiveConfig::Banned if directive == "ignore" => {
                     cx.report(report_span, TS_IGNORE_INSTEAD_OF_EXPECT_ERROR).suggest_behavior_change(REPLACE_TS_IGNORE_WITH_TS_EXPECT_ERROR, &[],

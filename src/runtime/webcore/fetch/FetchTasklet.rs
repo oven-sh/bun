@@ -334,6 +334,7 @@ impl HTTPRequestBody {
             )));
         }
         if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
+            crate::webcore::blob::refuse_s3_in_form_data(cx.global(), &form_data)?;
             return match Blob::from_dom_form_data(cx.global(), &form_data) {
                 Ok(blob) => Ok(HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob))),
                 Err(err) => Err(cx
@@ -356,6 +357,16 @@ impl HTTPRequestBody {
         match self {
             HTTPRequestBody::AnyBlob(blob) => blob.is_s3(),
             _ => false,
+        }
+    }
+
+    /// The size of a `Blob` with files in it, which is sent as a stream.
+    pub(crate) fn size_of_parts(&self) -> Option<u64> {
+        match self {
+            HTTPRequestBody::AnyBlob(AnyBlob::Blob(blob)) if blob.is_parts() => {
+                Some(blob.size.get())
+            }
+            _ => None,
         }
     }
 

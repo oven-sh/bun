@@ -4219,50 +4219,87 @@ describe.concurrent("bundler", () => {
     });
   }
   for (const format of ["esm", "iife", "cjs"] as const) {
-    itBundled(`default/RenamedFunctionInCaseBesideItsNewName-${format}`, {
-      files: {
-        "/entry.js": /* js */ `
-          import { pick as other } from "./other.js";
-          const functions = [
-            function () { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
-            function () { switch (1) { default: function pick() {} class pick2 {} return [typeof pick2, other()]; } },
-            function () {
-              switch (1) { default: function pick() {} }
-              switch (1) { default: function pick() {} const pick2 = 1; return [pick2, other()]; }
-            },
-            function (pick) { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
-            function () { let pick; switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
-            function () { { let pick2 = 1; switch (1) { default: function pick() {} return [pick2, other()]; } } },
-          ];
-          console.log(functions.map(f => f().join()).join(" "));
-        `,
-        "/other.js": `export function pick() { return "other"; }`,
-      },
-      format,
-      run: { stdout: "1,other function,other 1,other 1,other 1,other 1,other" },
-    });
-    itBundled(`default/RenamedGeneratorInCaseBesideFunction-${format}`, {
-      files: {
-        "/entry.js": /* js */ `
-          import "./global.js";
-          (function f22(f2) {
-            return {
-              run() {
-                switch (1) {
-                  default:
-                    function f22() {}
-                    function* f2() {}
-                    console.log(f2.constructor.name);
-                }
+    for (const minifyIdentifiers of [false, true]) {
+      const suffix = minifyIdentifiers ? "-minified" : "";
+      itBundled(`default/RenamedFunctionInCaseBesideItsNewName-${format}${suffix}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import { pick as other } from "./other.js";
+            const functions = [
+              function () { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+              function () { switch (1) { default: function pick() {} class pick2 {} return [typeof pick2, other()]; } },
+              function () {
+                switch (1) { default: function pick() {} }
+                switch (1) { default: function pick() {} const pick2 = 1; return [pick2, other()]; }
               },
-            };
-          })().run();
-        `,
-        "/global.js": `console.log(typeof f2);`,
-      },
-      format,
-      run: { stdout: "undefined\nGeneratorFunction" },
-    });
+              function (pick) { switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+              function () { let pick; switch (1) { default: function pick() {} let pick2 = 1; return [pick2, other()]; } },
+              function () { { let pick2 = 1; switch (1) { default: function pick() {} return [pick2, other()]; } } },
+            ];
+            console.log(functions.map(f => f().join()).join(" "));
+          `,
+          "/other.js": `export function pick() { return "other"; }`,
+        },
+        format,
+        minifyIdentifiers,
+        run: { stdout: "1,other function,other 1,other 1,other 1,other 1,other" },
+      });
+      itBundled(`default/RenamedGeneratorInCaseBesideFunction-${format}${suffix}`, {
+        files: {
+          "/entry.js": /* js */ `
+            import "./global.js";
+            (function f22(f2) {
+              return {
+                run() {
+                  switch (1) {
+                    default:
+                      function f22() {}
+                      function* f2() {}
+                      console.log(f2.constructor.name);
+                  }
+                },
+              };
+            })().run();
+          `,
+          "/global.js": `console.log(typeof f2);`,
+        },
+        format,
+        minifyIdentifiers,
+        run: { stdout: "undefined\nGeneratorFunction" },
+      });
+    }
+    for (const minifySyntax of [false, true]) {
+      // The getter assigns the variable, so the second property is one of another object.
+      itBundled(`default/AssignedFunctionInCase-${format}${minifySyntax ? "-minified" : ""}`, {
+        files: {
+          "/entry.js": /* js */ `
+            function parameter(f) {
+              switch (1) {
+                default:
+                  function f() {}
+                  f = { get x() { f = { y: 2 }; return 1; }, y: 3 };
+                  const a = f.x, b = f.y;
+                  return [a, b].join();
+              }
+            }
+            function twoSwitches() {
+              switch (1) { default: function f() {} }
+              switch (1) {
+                default:
+                  function f() {}
+                  f = { get x() { f = { y: 2 }; return 1; }, y: 3 };
+                  const a = f.x, b = f.y;
+                  return [a, b].join();
+              }
+            }
+            console.log(parameter(), twoSwitches());
+          `,
+        },
+        format,
+        minifySyntax,
+        run: { stdout: "1,2 1,2" },
+      });
+    }
   }
   itBundled("default/MinifyArguments", {
     files: {
@@ -5180,7 +5217,8 @@ describe.concurrent("bundler", () => {
           [a = 0, b.c = 0, b['c'] = 0],
           [d = 0, e.f = 0, e['f'] = 0],
           [g = 0, h.i = 0, h['i'] = 0],
-        )
+        );
+        export {};
       `,
     },
     entryPoints: ["/read.js", "/write.js"],
@@ -6088,96 +6126,186 @@ describe.concurrent("bundler", () => {
     },
     run: { stdout: "1 2 3 4,5" },
   });
-  // https://github.com/oven-sh/bun/issues/51171
   for (const format of ["esm", "cjs", "iife"] as const) {
-    itBundled(`default/CommonJSExportBehindConditionInESM_${format}`, {
+    itBundled(`default/TypeScriptStoresItsOwnExportOnExports_${format}`, {
       files: {
-        "/entry.js": /* js */ `
-          import * as ns from 'only-read-as-member'
-          import * as whole from 'whole'
-          import main, { late, es } from 'named'
-          import { late as throughStar } from './star.js'
-          console.log(typeof ns.Wallet, ns.other, ns.missing)
-          console.log(Object.keys(whole).sort().join(), whole.late)
-          console.log(main, late, es, throughStar)
-        `,
-        "/star.js": `export * from 'named'`,
-        "/node_modules/only-read-as-member/index.js": /* js */ `
-          import { isBrowser } from './env.js'
-          export { other } from './env.js'
-          if (!isBrowser) {
-            exports.Wallet = require('./wallet.js').default
-          }
-        `,
-        "/node_modules/only-read-as-member/env.js": `export const isBrowser = false, other = 1`,
-        "/node_modules/only-read-as-member/wallet.js": `export default class Wallet {}`,
-        "/node_modules/whole/index.js": `export const es = 1; if (es) exports.late = es + 1`,
-        "/node_modules/named/index.js": /* js */ `
-          export default 'main'
-          export const es = 'es'
-          export const unused = 'own'
-          if (es) exports.late = exports.unused + ' late'
+        "/entry.js": `import { a } from './stores.ts'; console.log(a)`,
+        "/stores.ts": /* ts */ `
+          export function f() { return 1 }
+          export const a = 2
+          if (typeof exports !== "undefined") exports.f = f
         `,
       },
       format,
-      run: { stdout: "function 1 undefined\nes,late 2\nmain own late es own late" },
+      // In sloppy code a store that fails is no error.
+      banner: '"use strict";',
+      run: { stdout: "2" },
     });
   }
+  itBundled("default/TypeReExportedByTwoFilesFromOneThatStoresOnExports", {
+    files: {
+      "/entry.ts": /* ts */ `
+        export { Type, value } from './both'
+        import * as namespace from './both'
+        console.log(Object.keys(namespace).join(), namespace.value)
+      `,
+      "/both.ts": `export * from './one'; export * from './two'`,
+      "/one.ts": `export { Type } from './stores'; export const value = 1`,
+      "/two.ts": `export { Type } from './stores'`,
+      "/stores.ts": /* ts */ `
+        export interface Type { value: number }
+        export const other = 2
+        if (typeof exports === "object") exports.stored = 3
+      `,
+    },
+    run: { stdout: "value 1" },
+  });
+  itBundled("default/CatchTellsThatExportsIsNotDefinedInESM", {
+    files: {
+      "/entry.js": /* js */ `
+        import { kind as direct } from './direct.js'
+        import { kind as called } from './called.js'
+        console.log(direct, called)
+      `,
+      "/direct.js": /* js */ `
+        export let kind
+        try { exports.a = 1; kind = "CommonJS" } catch { kind = "ES module" }
+      `,
+      "/called.js": /* js */ `
+        export let kind
+        function store() { exports.a = 1 }
+        try { store(); kind = "CommonJS" } catch { kind = "ES module" }
+      `,
+    },
+    format: "esm",
+    run: { stdout: "ES module ES module" },
+  });
   for (const format of ["esm", "cjs", "iife"] as const) {
-    itBundled(`default/CommonJSExportReadInESMKeepsMissingImportError_${format}`, {
+    for (const [name, load] of Object.entries({
+      Name: `import { a, f } from './stores.ts'; console.log(a, f())`,
+      StoredNameAlone: `import { f } from './stores.ts'; console.log(2, f())`,
+      Namespace: `import * as stores from './stores.ts'; console.log(stores.a, stores.f(), Object.keys(stores).sort().join())`,
+      Require: `const stores = require('./stores.ts'); console.log(stores.a, stores.f(), Object.keys(stores).sort().join())`,
+      ImportCall: `import('./stores.ts').then(stores => console.log(stores.a, stores.f(), Object.keys(stores).sort().join()))`,
+    })) {
+      itBundled(`default/TypeScriptStoresOnItsExportsLoadedBy${name}_${format}`, {
+        files: {
+          "/entry.js": load,
+          "/stores.ts": /* ts */ `
+            export function f() { return 1 }
+            export const a = 2
+            if (typeof exports !== "undefined") exports.f = f
+          `,
+        },
+        format,
+        // In sloppy code a store that fails is no error.
+        banner: '"use strict";',
+        run: { stdout: name === "Name" || name === "StoredNameAlone" ? "2 1" : "2 1 a,f" },
+      });
+    }
+    itBundled(`default/TypeScriptEntryPointStoresOnItsExports_${format}`, {
       files: {
-        "/entry.js": `import { missing } from 'reads'; console.log(missing)`,
-        "/node_modules/reads/index.js": `export const es = 1; if (es) console.log(exports.es)`,
+        "/entry.ts": /* ts */ `
+          import { later } from './second.ts'
+          export function f() { return 1 }
+          export const a = 2
+          if (typeof exports !== "undefined") exports.f = f
+          console.log(later())
+        `,
+        "/second.ts": `import { a, f } from './entry.ts'; export const later = () => a + " " + f()`,
       },
       format,
-      bundleErrors: {
-        "/entry.js": ['No matching export in "node_modules/reads/index.js" for import "missing"'],
-      },
+      banner: '"use strict";',
+      run: { stdout: "2 1" },
     });
-    itBundled(`default/CommonJSExportReadInESM_${format}`, {
-      files: {
-        "/entry.js": `import { es } from 'reads'; import 'imports-only'; console.log(es)`,
-        "/node_modules/reads/index.js": `export const es = 1, other = 2; if (es) console.log(exports.other)`,
-        "/node_modules/imports-only/index.js": `import { es } from 'reads'; if (es) exports.late = 3; console.log(exports.late)`,
-      },
-      format,
-      run: { stdout: "2\n3\n1" },
-    });
-    itBundled(`default/CommonJSExportStoredInOtherWaysInESM_${format}`, {
+    for (const [name, store] of Object.entries({
+      Name: `{ exports.a = a }`,
+      ModuleExportsName: `if (typeof module.exports === "object") { module.exports.a = a }`,
+      ModuleExports: `if (typeof module.exports === "object") Object.assign(module.exports, { a })`,
+      ModuleExportsVariable: `{ const object = module.exports; object.a = a }`,
+    })) {
+      // TODO: with "cjs" the bundle names a variable for `module` that nothing declares.
+      if (format === "cjs" && name !== "Name") continue;
+      itBundled(`default/TypeScriptStoresOnItsExportsBy${name}_${format}`, {
+        files: {
+          "/entry.js": `import * as stores from './stores.ts'; for (const key of ["a", "b"]) console.log(stores[key])`,
+          "/stores.ts": `export const a = 1; export const b = 2; ${store}`,
+        },
+        format,
+        banner: '"use strict";',
+        run: { stdout: "1\n2" },
+      });
+    }
+    itBundled(`default/CatchTellsThatTheNamespaceIsReadOnly_${format}`, {
       files: {
         "/entry.js": /* js */ `
-          import { a } from './update.js'
-          import { b } from './pattern.js'
-          import { c } from './loop.js'
-          import { d } from './define.js'
-          import { e } from './assign.js'
-          console.log(a, b, c, d, e)
+          import * as alone from './alone.ts'
+          import * as called from './called.ts'
+          import * as checked from './checked.ts'
+          import * as elsewhere from './elsewhere.ts'
+          let kind = ""
+          try { elsewhere.store(); kind = "stored" } catch { kind = "caught" }
+          for (const key of ["kind", "a"]) console.log(alone[key], called[key], checked[key])
+          console.log(kind)
         `,
-        "/update.js": `export const es = 1; exports.a++`,
-        "/pattern.js": `export const es = 1; [exports.b] = [2]`,
-        "/loop.js": `export const es = 1; for (exports.c of [3]);`,
-        "/define.js": `export const es = 1; Object.defineProperty(exports, 'd', { value: 4 })`,
-        "/assign.js": `export const es = 1; if (exports.es) Object.assign(exports, { e: 5 })`,
+        "/alone.ts": `export const a = 1; export let kind = ""; try { Object.assign(exports, { a }); kind = "stored" } catch { kind = "caught" }`,
+        "/called.ts": /* ts */ `
+          export const a = 1
+          export let kind = ""
+          const store = () => { Object.assign(exports, { a }) }
+          try { store(); kind = "stored" } catch { kind = "caught" }
+        `,
+        "/elsewhere.ts": `export const a = 1; export function store() { Object.assign(exports, { a }) }`,
+        "/checked.ts": /* ts */ `
+          export const a = 1
+          export let kind = ""
+          const isCommonJS = () => typeof exports === "object"
+          if (isCommonJS()) { Object.assign(exports, { a }); kind = "stored" }
+          try { JSON.parse("{") } catch {}
+        `,
       },
       format,
-      run: { stdout: "NaN 2 3 4 5" },
+      banner: '"use strict";',
+      run: { stdout: "caught caught stored\n1 1 1\ncaught" },
     });
-    itBundled(`default/CommonJSExportsObjectInESMHasEveryExport_${format}`, {
+    itBundled(`default/StoreOnExportsLeavesTheExportAsItIs_${format}`, {
       files: {
         "/entry.js": /* js */ `
-          const { es } = require('./keys.js')
-          const { es: es2 } = require('./computed.js')
-          const { es: es3 } = require('./call.js')
-          console.log(es, es2, es3)
+          import { a, b } from './stores.ts'
+          const stores = require('./stores.ts')
+          console.log(a, b, stores.a, stores.b)
         `,
-        "/keys.js": `export const es = 1, other = 2; console.log(exports.es, Object.keys(exports).join())`,
-        "/computed.js": `export const es = 1, other = 2; for (const key of ['other']) console.log(exports.es, exports[key])`,
-        "/call.js": `export const es = 1, other = 2; export function read() { return this.other } console.log(exports.read())`,
+        "/stores.ts": /* ts */ `
+          export const a = "declared"
+          export let b = "first"
+          if (typeof exports !== "undefined") { exports.a = "stored"; Object.assign(exports, { b }) }
+          b = "last"
+        `,
       },
       format,
-      run: { stdout: "1 es,other\n1 2\n2\n1 1 1" },
+      banner: '"use strict";',
+      run: { stdout: "declared last declared last" },
     });
   }
+  itBundled("default/TypeScriptStoresOnItsExportsWithSplitting", {
+    files: {
+      "/entry.ts": /* ts */ `
+        export function f() { return 1 }
+        if (typeof exports !== "undefined") exports.f = f
+        import('./second.ts').then(second => console.log(second.later()))
+      `,
+      "/second.ts": /* ts */ `
+        import { f } from './entry.ts'
+        export const a = 2
+        if (typeof exports !== "undefined") exports.a = a
+        export const later = () => a + " " + f()
+      `,
+    },
+    splitting: true,
+    outdir: "/out",
+    format: "esm",
+    run: { file: "/out/entry.js", stdout: "2 1" },
+  });
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

@@ -556,6 +556,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.declared_private_names.truncate(declared);
     }
 
+    /// In JavaScript, `constructor` with an escape in it is the same name. The lexer returns an identifier for it.
+    #[cold]
+    #[inline(never)]
+    fn token_of_escaped_name(&self) -> T {
+        match self.options.compiles && self.lx.atom == known::constructor {
+            true => T::Constructor,
+            false => T::Identifier,
+        }
+    }
+
     /// `parseClassElement`: pushes the member on the member stack, where the class's members start at `base`.
     fn class_element(&mut self, base: usize) {
         let start = self.start();
@@ -648,15 +658,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         {
             self.error_at_token(1260, &[]);
         }
-        // In JavaScript, `constructor` with an escape in it is the same name. The lexer returns an identifier for it.
         let name_token = match name_token {
-            T::Identifier
-                if self.options.compiles
-                    && self.lx.has_escape
-                    && self.lx.atom == known::constructor =>
-            {
-                T::Constructor
-            }
+            T::Identifier if self.lx.has_escape => self.token_of_escaped_name(),
             _ => name_token,
         };
         let has_name = kind != MemberKind::Property

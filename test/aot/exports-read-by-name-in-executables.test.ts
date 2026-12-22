@@ -18,6 +18,8 @@ const used = {
 }`,
   wrapped: (form: string) => `const wrap = (made: Function): any => (process.argv.length > 99 ? null : made);
 export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
+  wrappedByUnknown: (form: string) => `const wrap: any = process.argv.length > 99 ? null : (made: Function) => made;
+export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
   wrappedReadingThis: (form: string) => `const wrap = (made: Function): any => (process.argv.length > 99 ? null : made);
 export const ${form}UsedQ1 = wrap(function (this: object) {
   return "${form}UsedTextQ2" + Object.keys(this).length;
@@ -106,6 +108,16 @@ const boundByName: Record<string, Form> = {
   awaitedIfTrue: { statements: `const names = true ? await import(MODULE) : null; show(names!.USED());` },
   memberOfAwaited: { statements: `show((await import(MODULE)).USED());` },
   calledAsMethod: { statements: `const names = await import(MODULE); show(names["USED"].call(null));` },
+  // `wrap` gives back null or an arrow function, which doesn't see the object that it is called off.
+  madeByCall: {
+    top: `import * as madeByCallNames from MODULE;`,
+    files: { "madeByCall.ts": moduleNamed("madeByCall", "wrapped") },
+    statements: `show(madeByCallNames.USED());`,
+  },
+  madeByCallAndAwaited: {
+    files: { "madeByCallAndAwaited.ts": moduleNamed("madeByCallAndAwaited", "wrapped") },
+    statements: `const names = await import(MODULE); show(names.USED());`,
+  },
 };
 
 const readByName: Record<string, Form> = {
@@ -340,13 +352,13 @@ const outOfSight: Record<string, Form> = {
     statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED());`,
   },
   // Nobody knows what the function that `wrap` gives back does with its `this`.
-  madeByCall: {
-    top: `import * as madeByCallNames from MODULE;`,
-    files: { "madeByCall.ts": moduleNamed("madeByCall", "wrapped") },
-    statements: `show(madeByCallNames.USED());`,
+  madeByUnknownCall: {
+    top: `import * as madeByUnknownCallNames from MODULE;`,
+    files: { "madeByUnknownCall.ts": moduleNamed("madeByUnknownCall", "wrappedByUnknown") },
+    statements: `show(madeByUnknownCallNames.USED());`,
   },
-  madeByCallAndAwaited: {
-    files: { "madeByCallAndAwaited.ts": moduleNamed("madeByCallAndAwaited", "wrapped") },
+  madeByUnknownCallAndAwaited: {
+    files: { "madeByUnknownCallAndAwaited.ts": moduleNamed("madeByUnknownCallAndAwaited", "wrappedByUnknown") },
     statements: `const names = await import(MODULE); show(names.USED());`,
   },
   starReadsThisInWrapper: {

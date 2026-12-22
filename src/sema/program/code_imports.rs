@@ -165,6 +165,20 @@ pub(super) fn resolve_code_imports<'s, 'r>(
             }
             _ => resolution,
         };
+        let resolution = match (site.kind, resolution, site.specifier) {
+            // As a name that isn't installed: nothing in the program can load the file.
+            (
+                ImportSiteKind::RequireResolve(_),
+                SiteResolution::Constant(CodeResolution::File(file)),
+                ImportSpecifier::Constant(name),
+            ) if context.host.is_for_other_libc(file.path) => {
+                SiteResolution::Constant(CodeResolution::External {
+                    specifier: context.resolver.keep(atoms.bytes(name)),
+                    kind: ExternalKind::UncompiledCode,
+                })
+            }
+            _ => resolution,
+        };
         let arms = match site.specifier {
             ImportSpecifier::Unknown => find_written_arms(hir, bound, decisions, site),
             _ => SmallVec::new(),
@@ -644,7 +658,7 @@ fn resolve_file_loaded_another_way<'r>(
     let path = match resolve_specifier(context, key, specifier, kind) {
         CodeResolution::External {
             specifier: path,
-            kind: ExternalKind::HostValue,
+            kind: ExternalKind::UncompiledCode,
         } if context.host.leaves_to_run_time(path) => path,
         _ => return resolution,
     };

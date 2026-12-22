@@ -935,6 +935,33 @@ describe("css tests", () => {
       ".foo{border:1px solid}",
     );
 
+    // A browser that doesn't know the second value uses the first.
+    for (const property of [
+      "border",
+      "border-top",
+      "border-left",
+      "border-inline",
+      "border-inline-start",
+      "border-block",
+      "border-block-end",
+    ]) {
+      for (const value of ["1px solid oklch(60% .2 20)", "1lh solid red"]) {
+        const css = `.foo { ${property}: 1px solid red; ${property}: ${value}; }`;
+        prefix_test(css, css, { chrome: 90 << 16 });
+        prefix_test(css, `.foo { ${property}: ${value}; }`, { chrome: 120 << 16 });
+      }
+    }
+    prefix_test(
+      ".foo { border: 1px solid red; border-top: 2px solid oklch(60% .2 20); border-bottom: 2px solid oklch(60% .2 20); }",
+      ".foo { border: 1px solid red; border-top: 2px solid oklch(60% .2 20); border-bottom: 2px solid oklch(60% .2 20); }",
+      { chrome: 90 << 16 },
+    );
+    prefix_test(
+      ".foo { border: 1px solid oklch(60% .2 20); border: 1px solid red; }",
+      ".foo { border: 1px solid red; }",
+      { chrome: 90 << 16 },
+    );
+
     prefix_test(
       `
       .foo {
@@ -11077,4 +11104,31 @@ describe("which prefixed names are known", () => {
     "a{-webkit-border-top-left-radius:1px;-webkit-border-top-left-radius:-1px}",
     "a{-webkit-border-top-left-radius:1px;-webkit-border-top-left-radius:-1px}",
   );
+});
+
+describe("a declaration that is the fallback for one with a newer value", () => {
+  for (const property of [
+    "gap",
+    "row-gap",
+    "column-gap",
+    "flex",
+    "flex-basis",
+    "translate",
+    "border-start-start-radius",
+    "border-end-end-radius",
+  ]) {
+    const css = `.foo { ${property}: 10px; ${property}: 1lh; }`;
+    prefix_test(css, css, { chrome: 90 << 16 });
+    prefix_test(css, `.foo { ${property}: 1lh; }`, { chrome: 120 << 16 });
+  }
+  for (const css of [
+    ".foo { gap: 10px; row-gap: 1lh; }",
+    ".foo { row-gap: 10px; gap: 10px 1lh; }",
+    ".foo { flex: 10px; flex-basis: 1lh; }",
+    ".foo { translate: 10px 20px; translate: 10px 1lh; }",
+  ]) {
+    prefix_test(css, css, { chrome: 90 << 16 });
+  }
+  prefix_test(".foo { gap: 1lh; gap: 1lh; }", ".foo { gap: 1lh; }", { chrome: 90 << 16 });
+  prefix_test(".foo { gap: 1lh; gap: 10px; }", ".foo { gap: 10px; }", { chrome: 90 << 16 });
 });

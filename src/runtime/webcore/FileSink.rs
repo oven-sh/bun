@@ -1,12 +1,14 @@
 use core::cell::Cell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, Ordering};
+use std::rc::Rc;
 
+use bun_core::EncodedSlice;
 use bun_io::{
     self, IoEvent, Owner, PollTag, StreamingWriter, WriteHandler, WriteResult, WriteStatus,
 };
-use bun_jsc::JsCell;
-use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::{JSObject, JSString, JsCell};
 use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sys::{self as sys, Fd};
 
@@ -16,7 +18,7 @@ use crate::generated_bindgen::file_sink::{
     Bun__FileSink__onRejectStream, Bun__FileSink__onResolveStream,
 };
 use crate::webcore::jsc::{EventLoopHandle, JSGlobalObject, JSValue, JsError, JsResult};
-use crate::webcore::readable_stream::{self, ReadableStream};
+use crate::webcore::readable_stream::{self, ReadableStream, SourceFiles};
 use crate::webcore::sink::{AnyControlledSink, ReadableSinkController};
 use crate::webcore::{self, AutoFlusher, PathOrFileDescriptor, streams};
 
@@ -57,8 +59,12 @@ pub(crate) struct FileSink {
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
-    /// A write found the other end closed, before anything else failed.
-    reader_closed: Cell<bool>,
+    /// It is the stdin of a subprocess that has not exited, whose `onExit` gets `source_error`, and no write has failed.
+    keeps_source_error: Cell<bool>,
+    /// Why the source failed.
+    source_error: bun_jsc::strong::Optional,
+    /// The error of the write that found the other end closed, before anything else failed.
+    reader_closed: Cell<Option<sys::E>>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
     flush_error: Cell<Option<streams::StreamError>>,
     /// Bytes accepted since `pipe_stream` (`written` counts buffered bytes again when flushed).
@@ -75,6 +81,41 @@ pub(crate) struct FileSink {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// It is a test file's: closed once the file's realm is retired, unless something is still unwritten.
     closes_with_test_file: Cell<bool>,
+    held: Cell<Option<Held>>,
+}
+
+/// Why a file keeps its old content for now.
+#[derive(Clone)]
+pub(crate) struct Hold {
+    /// As in `Origin`.
+    pub(crate) failures: Vec<Rc<Cell<bool>>>,
+    /// Set if the old content is read for the source.
+    pub(crate) files: Option<SourceFiles>,
+}
+
+/// What the source has given meanwhile.
+struct Held {
+    file: Fd,
+    bytes: Vec<u8>,
+    hold: Hold,
+}
+
+impl Held {
+    /// With more than this the file is replaced, although the source can still fail.
+    const MAX_LENGTH: usize = 1024 * 1024;
+
+    fn is_over(&mut self) -> bool {
+        if self.hold.failures.iter().any(|failure| failure.get()) {
+            // The error comes behind the chunks.
+            return false;
+        }
+        let files = &mut self.hold.files;
+        if files.as_ref().is_some_and(|files| !files.is_through()) {
+            return false;
+        }
+        *files = None;
+        self.hold.failures.is_empty() || self.bytes.len() > Self::MAX_LENGTH
+    }
 }
 
 // `bun.ptr.RefCount(FileSink, "ref_count", deinit, .{})` — intrusive single-thread
@@ -108,13 +149,18 @@ fn is_pollable(mode: sys::Mode) -> bool {
     }
 }
 
+/// What happens to the content that a file has when it's opened.
+pub(crate) enum OldContent {
+    Keep,
+    Replace,
+    ReplaceLater(Hold),
+}
+
 pub struct Options {
     pub(crate) input_path: PathOrFileDescriptor,
     pub(crate) mode: bun_sys::Mode,
-    /// `Bun.write(path, stream)`: replace the file's contents.
-    pub(crate) truncate: bool,
-    /// `Bun.write(path, stream)`: create missing parent directories.
-    pub(crate) mkdirp: bool,
+    /// `Bun.write(path, stream)` replaces it.
+    pub(crate) old_content: OldContent,
 }
 
 impl Default for Options {
@@ -122,8 +168,7 @@ impl Default for Options {
         Self {
             input_path: PathOrFileDescriptor::Fd(Fd::INVALID),
             mode: 0o664,
-            truncate: false,
-            mkdirp: false,
+            old_content: OldContent::Keep,
         }
     }
 }
@@ -132,11 +177,14 @@ impl Options {
     pub(crate) fn flags(&self) -> i32 {
         let flags =
             bun_sys::O::NONBLOCK | bun_sys::O::CLOEXEC | bun_sys::O::CREAT | bun_sys::O::WRONLY;
-        if self.truncate {
-            flags | bun_sys::O::TRUNC
-        } else {
-            flags
+        match self.old_content {
+            OldContent::Replace => flags | bun_sys::O::TRUNC,
+            OldContent::Keep | OldContent::ReplaceLater(_) => flags,
         }
+    }
+
+    pub(crate) fn replaces_content(&self) -> bool {
+        !matches!(self.old_content, OldContent::Keep)
     }
 }
 
@@ -322,6 +370,8 @@ impl WriteHandler for FileSink {
 
     fn on_close(&self) {
         bun_core::scoped_log!(FileSink, "onClose()");
+        // Its descriptor is closed, and the number can be another file's from now on.
+        self.held.set(None);
         let _entered = self.completion_scope();
 
         self.abort_handle.leave();
@@ -487,6 +537,28 @@ impl FileSink {
         self.stream_js_error.set(true);
     }
 
+    pub(crate) fn keep_source_error(&self) {
+        self.keeps_source_error.set(true);
+    }
+
+    /// Nothing is kept after that. Undefined if the source has not failed.
+    pub(crate) fn take_source_error(&self) -> JSValue {
+        self.keeps_source_error.set(false);
+        self.source_error.take().get().unwrap_or(JSValue::UNDEFINED)
+    }
+
+    fn on_source_error(&self, global: &JSGlobalObject, error: JSValue) {
+        if !self.keeps_source_error.replace(false) {
+            return;
+        }
+        let error = if error.is_undefined() {
+            global.create_error_instance(format_args!("The stream failed without an error"))
+        } else {
+            error
+        };
+        self.source_error.set(global, error);
+    }
+
     pub(crate) fn ref_guard(&self) -> RefPtr<FileSink> {
         // SAFETY: the writer's owner is the allocation that holds `self`.
         unsafe { RefPtr::init_ref(self.writer.owner().ptr().cast()) }
@@ -568,25 +640,13 @@ impl FileSink {
         {
             return sys::Result::Err(error);
         }
-        let mut result = open();
-        if options.mkdirp {
-            if let (sys::Result::Err(err), bun_io::PathOrFileDescriptor::Path(path)) =
-                (&result, &io_path)
-            {
-                if err.get_errno() == sys::E::ENOENT {
-                    result = match webcore::blob::mkdirp_parent(path) {
-                        Ok(()) => open(),
-                        Err(err) => Err(err),
-                    };
-                }
-            }
-        }
-
-        let opened = result?;
+        let opened = open()?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
-            let is_whole = options.flags() & sys::O::TRUNC != 0;
-            crate::node::fs::note_opened_for_write(path.slice(), is_whole);
+            crate::node::fs::note_opened_for_write(path.slice(), options.replaces_content());
+        }
+        if let OldContent::ReplaceLater(hold) = &options.old_content {
+            self.hold_content_of(opened.file.fd(), hold.clone());
         }
         match options.input_path {
             PathOrFileDescriptor::Path(_) => self.close_with_graph(context),
@@ -774,6 +834,10 @@ impl FileSink {
             return sys::Result::Ok(JSValue::UNDEFINED);
         }
 
+        if self.held.is_some() {
+            return sys::Result::Ok(JSValue::js_number(0.0));
+        }
+
         let had_buffered_data = self.writer.has_pending_data();
         let rc = self.writer.flush(self);
         // `on_write` keeps the event loop alive while bytes sit in the buffer
@@ -792,8 +856,9 @@ impl FileSink {
                 written as u64 // @truncate
             }
             WriteResult::Err(err) => {
+                self.keeps_source_error.set(false);
+                self.note_write_error(&err);
                 if self.counting_stream_bytes() && self.flush_error.is_none() {
-                    self.note_write_error(&err);
                     self.flush_error
                         .set(Some(streams::StreamError::Error(err.clone())));
                 }
@@ -852,9 +917,61 @@ impl FileSink {
         this
     }
 
+    pub(crate) fn hold_content_of(&self, file: Fd, hold: Hold) {
+        let mut bytes = Vec::new();
+        if let Some(size) = hold.files.as_ref().and_then(SourceFiles::size) {
+            // About as much will be held. A buffer that grows is copied, and both copies need memory.
+            _ = bytes.try_reserve_exact(size as usize);
+        }
+        self.held.set(Some(Held { file, bytes, hold }));
+    }
+
+    fn hold(&self, mut held: Held, append: impl FnOnce(&mut Vec<u8>)) -> streams::Writable<'_> {
+        let length_before = held.bytes.len();
+        append(&mut held.bytes);
+        let added = held.bytes.len() - length_before;
+        let is_over = held.is_over();
+        self.held.set(Some(held));
+        let rc = match is_over {
+            true => self.replace_content(),
+            false => WriteResult::Wrote(added),
+        };
+        match &rc {
+            WriteResult::Err(err) => self.record_write_error(err),
+            _ => (self.stream_bytes).set(self.stream_bytes.get().map(|n| n + added as u64)),
+        }
+        self.to_result(rc, added as u64)
+    }
+
+    /// At the end of the source.
+    fn flush_all(&self) -> WriteResult {
+        match self.replace_content() {
+            WriteResult::Err(err) => WriteResult::Err(err),
+            _ => self.writer.flush(self),
+        }
+    }
+
+    /// Writes what was held in place of the old content of the file, which stays if the source has failed.
+    fn replace_content(&self) -> WriteResult {
+        let Some(Held { file, bytes, .. }) = self.held.take() else {
+            return WriteResult::Wrote(0);
+        };
+        if self.has_stream_error() {
+            return WriteResult::Wrote(0);
+        }
+        match sys::ftruncate(file, 0) {
+            Err(err) => WriteResult::Err(err),
+            Ok(()) if bytes.is_empty() => WriteResult::Wrote(0),
+            Ok(()) => self.writer.write(self, &bytes),
+        }
+    }
+
     pub(crate) fn write(&self, data: &streams::Result<'_>) -> streams::Writable<'_> {
         if self.done.get() {
             return streams::Writable::Done;
+        }
+        if let Some(held) = self.held.take() {
+            return self.hold(held, |bytes| bytes.extend_from_slice(data.slice()));
         }
         let buffered_before = self.writer.buffered_len();
         let rc = self.writer.write(self, data.slice());
@@ -880,20 +997,38 @@ impl FileSink {
     }
 
     fn record_write_error(&self, err: &sys::Error) {
+        self.keeps_source_error.set(false);
         self.note_write_error(err);
         self.record_stream_error(streams::StreamError::Error(err.clone()));
     }
 
     fn note_write_error(&self, err: &sys::Error) {
-        if !self.has_stream_error() && matches!(err.get_errno(), sys::E::EPIPE | sys::E::ECONNRESET)
-        {
-            self.reader_closed.set(true);
+        let errno = err.get_errno();
+        if !self.has_stream_error() && matches!(errno, sys::E::EPIPE | sys::E::ECONNRESET) {
+            self.reader_closed.set(Some(errno));
         }
     }
 
     /// Why `pipe_stream`'s promise rejected: nothing reads this sink any more.
     pub(crate) fn reader_closed(&self) -> bool {
-        self.reader_closed.get()
+        self.reader_closed.get().is_some()
+    }
+
+    /// Whether the pump failed with the write that found the child gone. That is no error of the program, unless it is `Bun.write(dest, stream)`.
+    fn is_write_to_ended_child(&self, global: &JSGlobalObject, error: JSValue) -> bool {
+        let Some(errno) = self.reader_closed.get() else {
+            return false;
+        };
+        if self.counting_stream_bytes() || !error.is_error() {
+            return false;
+        }
+        let write_error = sys::Error::from_code(errno, sys::Tag::write);
+        let heap = JsHeap::from_global(global);
+        let name = heap.create_atom_string(EncodedSlice::latin1(b"code"));
+        (JsLocal::new(heap, error).downcast::<JSObject>())
+            .and_then(|error| error.get_direct(heap, name))
+            .and_then(|code| code.downcast::<JSString>())
+            .is_some_and(|code| code.eq_ascii(heap, write_error.name()))
     }
 
     fn record_stream_error(&self, err: streams::StreamError) {
@@ -914,6 +1049,17 @@ impl FileSink {
         if self.done.get() {
             return streams::Writable::Done;
         }
+        if let Some(held) = self.held.take() {
+            return self.hold(held, |bytes| {
+                let length = bytes.len();
+                let list = core::mem::take(bytes);
+                *bytes = bun_core::strings::allocate_latin1_into_utf8_with_list(
+                    list,
+                    length,
+                    data.slice(),
+                );
+            });
+        }
         let buffered_before = self.writer.buffered_len();
         let rc = self.writer.write_latin1(self, data.slice());
         if self.counting_stream_bytes() {
@@ -929,6 +1075,11 @@ impl FileSink {
     pub(crate) fn write_utf16(&self, text: &[u16]) -> streams::Writable<'_> {
         if self.done.get() {
             return streams::Writable::Done;
+        }
+        if let Some(held) = self.held.take() {
+            return self.hold(held, |bytes| {
+                bun_core::strings::convert_utf16_to_utf8_append(bytes, text);
+            });
         }
         let buffered_before = self.writer.buffered_len();
         let rc = self.writer.write_utf16(self, text);
@@ -955,6 +1106,12 @@ impl FileSink {
             _ => None,
         };
         if let Some(err) = err {
+            self.held.set(None);
+            if self.keeps_source_error.get()
+                && let Some(global) = self.js_global()
+            {
+                self.on_source_error(global, err.to_js(global));
+            }
             self.record_stream_error(err);
         }
         if !errored || !is_byte_stream {
@@ -988,7 +1145,7 @@ impl FileSink {
         // the outcome is delivered via `run_pending` and the call returns `Ok`.
         let has_pending = self.pending.is_pending();
 
-        match self.writer.flush(self) {
+        match self.flush_all() {
             WriteResult::Done(written) | WriteResult::Wrote(written) => {
                 self.written.set(self.written.get() + written as usize); // @truncate
                 if has_pending {
@@ -1040,7 +1197,7 @@ impl FileSink {
             return sys::Result::Ok(JSValue::js_number(self.written.get() as f64));
         }
 
-        let flush_result = self.writer.flush(self);
+        let flush_result = self.flush_all();
 
         // `writer.end()` only re-enters `on_close`, which never touches
         // `self.pending`; every arm that tears the writer down here with a
@@ -1159,7 +1316,8 @@ impl crate::webcore::sink::ControlledSink for FileSink {
         AnyControlledSink::FileSink(this)
     }
     /// The JS pump's source failed, or `controller.close(error)`: a piped stream rejects with `reason`.
-    fn close_with_error(&self, _: &JSGlobalObject, reason: JSValue) -> sys::Result<()> {
+    fn close_with_error(&self, global: &JSGlobalObject, reason: JSValue) -> sys::Result<()> {
+        self.on_source_error(global, reason);
         self.record_js_stream_error(reason);
         // Not a ByteStream source: `end_from_stream` would flush and end the same way.
         let _ = self.end(None);
@@ -1215,6 +1373,9 @@ impl FileSink {
                 streams::Writable::Temporary(amt as u64)
             }
             WriteResult::Err(err) => {
+                // The source gets this error, and can fail with it.
+                self.keeps_source_error.set(false);
+                self.note_write_error(&err);
                 // A backpressured `write()` left its promise outstanding. `Writable::Err` becomes a
                 // second, already rejected promise, and the caller of `write()` is awaiting the first:
                 // the failure would be reported twice, once as an unhandled rejection. As in `end()`,
@@ -1280,13 +1441,16 @@ impl FileSink {
             pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),
             stream_js_error: Cell::new(false),
-            reader_closed: Cell::new(false),
+            keeps_source_error: Cell::new(false),
+            source_error: bun_jsc::strong::Optional::empty(),
+            reader_closed: Cell::new(None),
             flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),
             js_sink_ref: bun_jsc::strong::Optional::empty(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FileSink>(),
             closes_with_test_file: Cell::new(false),
+            held: Cell::new(None),
         }
     }
 }
@@ -1347,6 +1511,7 @@ impl FileSink {
 
     /// Does not ref or unref.
     fn handle_reject_stream(&self, global_this: &JSGlobalObject, err: JSValue) -> JsResult<()> {
+        self.on_source_error(global_this, err);
         self.record_js_stream_error(err);
         let aborted = match self.pipe.take_stream() {
             Some(stream) => stream.abort(global_this),
@@ -1510,6 +1675,10 @@ impl FileSink {
 
         // What the stream's code threw, which need not be an Error.
         if let Some(err) = promise_result.to_error() {
+            if self.is_write_to_ended_child(global_this, err) {
+                crate::dispatch::fold(self.handle_reject_stream(global_this, err));
+                return Ok(JSValue::UNDEFINED);
+            }
             self.release_pipe();
             return Err(global_this.throw_value(err));
         }
@@ -1546,6 +1715,9 @@ impl FileSink {
             bun_jsc::js_promise::Status::Rejected => {
                 // These don't ref().
                 let result = promise.result(global_this.vm());
+                if self.is_write_to_ended_child(global_this, result) {
+                    promise.set_handled(global_this.vm());
+                }
                 crate::dispatch::fold(self.handle_reject_stream(global_this, result));
             }
         }

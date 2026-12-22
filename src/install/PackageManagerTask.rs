@@ -1,6 +1,8 @@
 //! Schedule long-running callbacks for a task
 //! Slow stuff is broken into tasks, each can run independently without locks
 
+use std::sync::OnceLock;
+
 use bun_ast::{Loc, Log};
 use bun_core::Output;
 use bun_core::StringOrTinyString;
@@ -55,8 +57,14 @@ impl Id {
         self.0
     }
 
+    /// For an ID that is only used in this process. Every process has its own key.
+    fn unsaved_hasher() -> Wyhash11 {
+        static KEY: OnceLock<u64> = OnceLock::new();
+        Wyhash11::init(*KEY.get_or_init(bun_core::fast_random))
+    }
+
     pub(crate) fn for_npm_package(package_name: &[u8], version: semver::Version) -> Id {
-        let mut hasher = Wyhash11::init(0);
+        let mut hasher = Self::unsaved_hasher();
         hasher.update(b"npm-package:");
         hasher.update(package_name);
         hasher.update(b"@");
@@ -72,21 +80,20 @@ impl Id {
     }
 
     pub(crate) fn for_manifest(name: &[u8]) -> Id {
-        let mut hasher = Wyhash11::init(0);
+        let mut hasher = Self::unsaved_hasher();
         hasher.update(b"manifest:");
         hasher.update(name);
         Id(hasher.final_())
     }
 
     pub(crate) fn for_tarball(url: &[u8]) -> Id {
-        let mut hasher = Wyhash11::init(0);
+        let mut hasher = Self::unsaved_hasher();
         hasher.update(b"tarball:");
         hasher.update(url);
         Id(hasher.final_())
     }
 
-    // These cannot change:
-    // We persist them to the filesystem.
+    /// This cannot change: it names the repository's folder in the cache.
     pub(crate) fn for_git_clone(url: &[u8]) -> Id {
         let mut hasher = Wyhash11::init(0);
         hasher.update(url);
@@ -95,16 +102,15 @@ impl Id {
     }
 
     pub(crate) fn for_git_checkout(url: &[u8], resolved: &[u8]) -> Id {
-        let mut hasher = Wyhash11::init(0);
+        let mut hasher = Self::unsaved_hasher();
         hasher.update(url);
         hasher.update(b"@");
         hasher.update(resolved);
         Id((5u64 << 61) | (hasher.final_() & ((1u64 << 61) - 1)))
     }
 
-    /// Not persisted: only keys the in-memory `git_commits` cache and `task_queue`.
     pub(crate) fn for_git_commit(url: &[u8], committish: &[u8]) -> Id {
-        let mut hasher = Wyhash11::init(0);
+        let mut hasher = Self::unsaved_hasher();
         hasher.update(url);
         hasher.update(b"#");
         hasher.update(committish);

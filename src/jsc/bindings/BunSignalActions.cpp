@@ -333,7 +333,113 @@ SignalHandler setSignalHandler(int signalNumber, SignalHandler handler)
     return setHandlerBehindCompiledCode(signalNumber, *signal, handler, SA_RESTART);
 }
 
+// A handler on any thread may read an action while a listener is added, so none is ever freed. A new one is only made when something
+// else has set the signal's action since.
+static constinit std::atomic<const struct sigaction*> actionsBelowListeners[5];
+// The actions from before the first listener. A library that set one later may call the handler it found, which is the listener's.
+static constinit std::atomic<const struct sigaction*> firstActions[5];
+static constinit thread_local bool isActionBelowRunning = false;
+
+static std::atomic<const struct sigaction*>* findActionBelowListener(int signalNumber)
+{
+    switch (signalNumber) {
+    case SIGSEGV:
+        return &actionsBelowListeners[0];
+    case SIGBUS:
+        return &actionsBelowListeners[1];
+    case SIGILL:
+        return &actionsBelowListeners[2];
+    case SIGTRAP:
+        return &actionsBelowListeners[3];
+    case SIGFPE:
+        return &actionsBelowListeners[4];
+    default:
+        return nullptr;
+    }
+}
+
+static void leaveFaultsToActionBelow(int signalNumber, siginfo_t* info, void* context)
+{
+    if (runActionBelowListener(signalNumber, info, context))
+        return;
+    // The kernel drops a signal whose action is the default one if it is sent to the first process of a PID namespace.
+    if (getpid() != 1)
+        Bun__raiseDefaultAction(signalNumber);
+}
+
+int keepActionBelowListener(int signalNumber, SignalHandlerWithInfo handlerOfListener)
+{
+    auto* below = findActionBelowListener(signalNumber);
+    if (!below) [[likely]]
+        return 0;
+    const struct sigaction* kept = below->load(std::memory_order_acquire);
+    struct sigaction current;
+    if (!setSignalAction(signalNumber, nullptr, &current)
+        && current.sa_sigaction != handlerOfListener && current.sa_sigaction != leaveFaultsToActionBelow
+        && (!kept || kept->sa_sigaction != current.sa_sigaction || kept->sa_flags != current.sa_flags)) {
+        kept = new struct sigaction(current);
+        const struct sigaction* none = nullptr;
+        firstActions[below - actionsBelowListeners].compare_exchange_strong(none, kept, std::memory_order_release);
+        below->store(kept, std::memory_order_release);
+    }
+    return kept ? kept->sa_flags & SA_ONSTACK : 0;
+}
+
+bool runActionBelowListener(int signalNumber, siginfo_t* info, void* context)
+{
+    auto* below = findActionBelowListener(signalNumber);
+    if (!below || !isRaisedByInstruction(*info)) [[likely]]
+        return false;
+    bool isNested = isActionBelowRunning;
+    const struct sigaction* action = (isNested ? firstActions[below - actionsBelowListeners] : *below).load(std::memory_order_acquire);
+    if (!action || action->sa_handler == SIG_DFL || action->sa_handler == SIG_IGN) {
+        // A fault cannot be ignored. The instruction runs again under the default action, but for a trap, which may be behind it already.
+        if (signalNumber == SIGTRAP)
+            Bun__raiseDefaultAction(signalNumber);
+        setSignalHandler(signalNumber, SIG_DFL);
+        return true;
+    }
+    // The handler runs under the mask the kernel would have given it. The return from this signal restores the old one.
+    pthread_sigmask(SIG_BLOCK, &action->sa_mask, nullptr);
+    isActionBelowRunning = true;
+    if (action->sa_flags & SA_SIGINFO)
+        action->sa_sigaction(signalNumber, info, context);
+    else
+        action->sa_handler(signalNumber);
+    isActionBelowRunning = isNested;
+    return true;
+}
+
+bool setActionBehindLastListener(int signalNumber)
+{
+    if (signalNumber != SIGSEGV && signalNumber != SIGBUS)
+        return false;
+    const struct sigaction* below = findActionBelowListener(signalNumber)->load(std::memory_order_acquire);
+    if (!below || below->sa_handler == SIG_DFL || below->sa_handler == SIG_IGN)
+        return false;
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = leaveFaultsToActionBelow;
+    action.sa_flags = SA_RESTART | SA_SIGINFO | (below->sa_flags & SA_ONSTACK);
+    return !setSignalAction(signalNumber, &action, nullptr);
+}
+
 #else // !HANDLES_ACCESS_FAULTS_BY_SIGNAL
+
+int keepActionBelowListener(int, void (*)(int, siginfo_t*, void*))
+{
+    return 0;
+}
+
+bool runActionBelowListener(int, siginfo_t*, void*)
+{
+    return false;
+}
+
+bool setActionBehindLastListener(int)
+{
+    return false;
+}
 
 int setSignalAction(int signalNumber, const struct sigaction* action, struct sigaction* previousAction)
 {

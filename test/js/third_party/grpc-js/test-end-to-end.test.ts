@@ -56,7 +56,7 @@ describe("Client should successfully communicate with server", () => {
     server?.forceShutdown();
     server = null;
   });
-  it.skip("With file watcher credentials", done => {
+  it("With file watcher credentials", done => {
     const [caPath, keyPath, certPath] = ["ca.pem", "server1.key", "server1.pem"].map(file =>
       path.join(__dirname, "fixtures", file),
     );
@@ -80,9 +80,9 @@ describe("Client should successfully communicate with server", () => {
     );
     server = new Server();
     server.addService(EchoService.service, echoServiceImplementation);
-    server.bindAsync("localhost:0", serverCreds, (error, port) => {
+    server.bindAsync("127.0.0.1:0", serverCreds, (error, port) => {
       assert.ifError(error);
-      client = new EchoService(`localhost:${port}`, clientCreds, {
+      client = new EchoService(`127.0.0.1:${port}`, clientCreds, {
         "grpc.ssl_target_name_override": "foo.test.google.fr",
         "grpc.default_authority": "foo.test.google.fr",
       });

@@ -16,6 +16,8 @@ A name that's declared and never read is dead code. It often points at a mistake
 
 "Used" means read, so a variable that's only assigned to is reported. Exported names aren't. Unlike ESLint's `no-unused-vars`, this rule also checks types, interfaces, and enums, and it knows that `options: Options` uses `Options`.
 
+No fix removes a name beside `...rest` in a destructuring pattern, because the name keeps its value out of `rest`.
+
 To keep a name that you don't use, start it with `_`.
 
 This rule is on by default in TypeScript files.

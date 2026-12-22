@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 use super::call::{Arguments, Callee};
 use super::captures::Capture;
 use super::expression::{Stepped, Tail, UpdateStep, UpdateValue};
-use super::function::EntryArguments;
+use super::function::{EntryArguments, declare_source_function};
 use super::member::PropertyName;
 use super::scope::{BindingForm, BindingRef, Storage};
 use super::{FileLowering, FunctionLowering, module};
@@ -1345,8 +1345,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             PrivateFieldAccess::GetMethod { member } => lowered.arguments[member],
             PrivateFieldAccess::GetReceiver => access.object,
             PrivateFieldAccess::ApplyDescriptor { function, value } => {
-                let home = callee.file;
-                let function = reference_function(self.file, home, function);
+                let function = declare_source_function(self.file, function, None);
                 let mut parameters: SmallVec<[ValueId; 3]> =
                     SmallVec::from_slice(&[access.object, self.emit_state_get(access)]);
                 let value = value.map(|value| lowered.arguments[value]);

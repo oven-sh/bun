@@ -2,6 +2,7 @@ use bun_lint_oxlint::ast_util::{get_member_expr, is_reference_to_global_variable
 use crate::oxlint::promise::PROMISE_STATIC_METHODS;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::ast_utils::is_on_one_line;
 
 /// Disallows calling new on static `Promise` methods.
 pub struct NoNewStatics;
@@ -35,7 +36,12 @@ impl Rule for NoNewStatics {
             let (start, end) = (e.span().start, ident.span().start);
             cx.report(Span::new(start, end.saturating_sub(1)), STATIC_PROMISE)
                 .data("static_name", prop_name)
-                .fix(|fixer| fixer.remove(Span::new(start, end)));
+                .fix(|fixer| {
+                    // Removes the `new` up to the first comment. After a `return`, a line break would end the statement.
+                    let comment = fixer.file().comments_in(Span::new(start, end)).next();
+                    let comment = comment.filter(|_| is_on_one_line(fixer.file(), Span::new(start, end)));
+                    fixer.remove(Span::new(start, comment.map_or(end, |it| it.span().start)))
+                });
         }
     }
 }

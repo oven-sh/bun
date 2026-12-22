@@ -221,6 +221,9 @@ pub struct Blob {
     pub is_file_slice: Cell<bool>,
     /// Whether it's a slice only because it was a stream of the file, which ended at the size that somebody had asked for.
     pub ends_like_stream: Cell<bool>,
+    /// Whether a slice of a relative path starts or ends where the file that this process found ends. In another folder the path can be of
+    /// a file with another end. After a structured clone nobody knows, so it's assumed.
+    pub is_slice_of_found_file: Cell<bool>,
     pub last_modified: Cell<f64>,
     /// Only used by `<input type="file">` / `File` (issue #10178).
     /// Dead or thread-shareable if another thread clones or drops the `Blob`.
@@ -235,6 +238,7 @@ impl Default for Blob {
             offset: Cell::new(0),
             is_file_slice: Cell::new(false),
             ends_like_stream: Cell::new(false),
+            is_slice_of_found_file: Cell::new(false),
             asked_size: Cell::new(MAX_SIZE),
             store: JsCell::new(None),
             content_type: JsCell::new(BlobContentType::default()),
@@ -378,6 +382,7 @@ impl Blob {
             offset: Cell::new(self.offset.get()),
             is_file_slice: Cell::new(self.is_file_slice.get()),
             ends_like_stream: Cell::new(self.ends_like_stream.get()),
+            is_slice_of_found_file: Cell::new(self.is_slice_of_found_file.get()),
             asked_size: Cell::new(self.asked_size.get()),
             store: JsCell::new(self.store.get().clone()),
             content_type: JsCell::new(self.content_type.get().clone()),
@@ -419,7 +424,7 @@ impl Blob {
         match &self.store()?.data {
             store::Data::File(file) => Some(&file.mime_type.value),
             store::Data::S3(s3) => Some(&s3.mime_type.value),
-            store::Data::Bytes(_) => None,
+            store::Data::Bytes(_) | store::Data::Parts(_) => None,
         }
     }
 
@@ -427,6 +432,18 @@ impl Blob {
     #[inline]
     pub fn is_s3(&self) -> bool {
         matches!(self.store.get().as_deref(), Some(s) if matches!(s.data, store::Data::S3(_)))
+    }
+
+    /// `new Blob([Bun.file(path), "more"])`: see [`store::Parts`].
+    #[inline]
+    pub fn is_parts(&self) -> bool {
+        matches!(self.store.get().as_deref(), Some(s) if matches!(s.data, store::Data::Parts(_)))
+    }
+
+    /// Whether some or all of the bytes are in files.
+    #[inline]
+    pub fn is_on_disk(&self) -> bool {
+        self.needs_to_read_file() || self.is_parts()
     }
 
     /// `Blob.needsToReadFile()` — backed by a filesystem `Store::File` (a
@@ -463,6 +480,7 @@ impl Blob {
             },
             // Use `s3.path()` (URL-normalized), NOT `s3.pathlike.slice()`.
             store::Data::S3(s3) => Some(s3.path()),
+            store::Data::Parts(_) => None,
         }
     }
 }
@@ -545,6 +563,7 @@ pub mod store {
         Bytes(Bytes),
         File(File),
         S3(S3),
+        Parts(Parts),
     }
 
     /// Discriminant-only tag for `Data`.
@@ -553,11 +572,13 @@ pub mod store {
         Bytes,
         File,
         S3,
+        Parts,
     }
 
     impl Data {
         bun_core::enum_unwrap!(pub Data, File  => fn as_file  / as_file_mut  -> File);
         bun_core::enum_unwrap!(pub Data, S3    => fn as_s3    / as_s3_mut    -> S3);
+        bun_core::enum_unwrap!(pub Data, Parts => fn as_parts / as_parts_mut -> Parts);
     }
 
     #[repr(u8)]
@@ -567,6 +588,7 @@ pub mod store {
         Empty = 2,
         /// Nobody can read it: the credentials are not in the record.
         S3 = 3,
+        Parts = 4,
     }
 
     impl SerializeTag {
@@ -577,6 +599,7 @@ pub mod store {
                 1 => Some(Self::Bytes),
                 2 => Some(Self::Empty),
                 3 => Some(Self::S3),
+                4 => Some(Self::Parts),
                 _ => None,
             }
         }
@@ -756,6 +779,13 @@ pub mod store {
             self.last_modified.store(time, Relaxed);
         }
 
+        /// The file is being read. If nobody has asked for the time yet, it's still looked up when somebody does.
+        pub fn refresh_last_modified(&self, time: crate::JSTimeType) {
+            let _ = self.last_modified.try_update(Relaxed, Relaxed, |old| {
+                (old != crate::INIT_TIMESTAMP).then_some(time)
+            });
+        }
+
         pub fn mode_seen_by_clone(&self) -> Option<Mode> {
             Some(self.mode_seen_by_clone.load(Relaxed)).filter(|&mode| mode != Mode::MAX)
         }
@@ -832,6 +862,45 @@ pub mod store {
     // all released by `PathLike::drop` / `Option<Arc<_>>::drop`.
 
     // ────────────────────────────────────────────────────────────────────
+    // Parts
+    // ────────────────────────────────────────────────────────────────────
+
+    /// What a `Blob` with files in it is made of, in order. The files stay on disk until somebody reads the `Blob`.
+    pub struct Parts {
+        pub parts: Box<[Part]>,
+        pub size: SizeType,
+    }
+
+    #[derive(Clone)]
+    pub struct Part {
+        /// `Bytes`, or a regular `File`.
+        pub store: RefPtr<Store>,
+        pub offset: SizeType,
+        pub size: SizeType,
+        /// Of the file when it became a part.
+        pub version: Option<FileVersion>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct FileVersion {
+        pub size: SizeType,
+        /// Seconds and nanoseconds.
+        pub modified: (i64, i64),
+    }
+
+    impl Parts {
+        pub fn memory_cost(&self) -> usize {
+            let parts = self.parts.iter().map(|part| part.store.memory_cost());
+            size_of_val(&*self.parts) + parts.sum::<usize>()
+        }
+
+        fn memory_per_holder(&self) -> usize {
+            let parts = (self.parts.iter()).map(|part| part.store.memory_per_holder());
+            size_of_val(&*self.parts) + parts.sum::<usize>()
+        }
+    }
+
+    // ────────────────────────────────────────────────────────────────────
     // Store impl
     // ────────────────────────────────────────────────────────────────────
 
@@ -869,6 +938,7 @@ pub mod store {
                     }
                 }
                 Data::S3(s3) => Some(s3.pathlike.slice()),
+                Data::Parts(_) => None,
             }
         }
 
@@ -879,10 +949,22 @@ pub mod store {
                         Data::Bytes(bytes) => bytes.len() as usize,
                         Data::File(_) => 0,
                         Data::S3(s3) => s3.estimated_size(),
+                        Data::Parts(parts) => parts.memory_cost(),
                     }
             } else {
                 0
             }
+        }
+
+        /// The bytes in memory, divided among those who hold them now. For an owner that goes on to hold them when the others
+        /// are gone.
+        pub fn memory_per_holder(&self) -> usize {
+            let size = match &self.data {
+                Data::Bytes(bytes) => bytes.len() as usize,
+                Data::File(_) | Data::S3(_) => 0,
+                Data::Parts(parts) => parts.memory_per_holder(),
+            };
+            size / self.ref_count.get().max(1) as usize
         }
 
         #[inline]
@@ -890,6 +972,7 @@ pub mod store {
             match &self.data {
                 Data::Bytes(b) => b.len(),
                 Data::File(_) | Data::S3(_) => MAX_SIZE,
+                Data::Parts(parts) => parts.size,
             }
         }
 

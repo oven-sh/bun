@@ -112,6 +112,14 @@ export default b.declarations(
       reads: externalState,
       implementation: b.generic,
     },
+    pathOfTerminal: {
+      ...operandCodeOnly,
+      args: { fd: b.any.optional },
+      returns: b.any,
+      uses: { fd: converted },
+      reads: externalState,
+      implementation: b.generic,
+    },
     rawModeStateSize: b.property(b.f64),
   }),
   // The function is called ttySetMode, so only its native code tells that it is this one.

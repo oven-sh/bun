@@ -98,7 +98,7 @@ static JSC::JSPromise* performDefaultControllerCancelAlgorithm(JSC::VM& vm, JSC:
     case SourceKind::FromIterable:
         RELEASE_AND_RETURN(scope, fromIterableCancelAlgorithm(globalObject, controller, reason));
     case SourceKind::Native:
-        RELEASE_AND_RETURN(scope, nativeSourceCancel(globalObject, controller, reason));
+        RELEASE_AND_RETURN(scope, nativeSourceCancel(globalObject, controller->m_algorithms.algorithmContext.get(), reason));
     case SourceKind::TextDecode:
         RELEASE_AND_RETURN(scope, textDecodeCancelAlgorithm(globalObject, controller, reason));
     case SourceKind::ByteTeeBranch:

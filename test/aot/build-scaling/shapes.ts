@@ -7228,7 +7228,7 @@ export {};
   {
     name: "one loop adds an element of a list handed in to each field of a written object",
     counted: "statements",
-    size: 250,
+    size: 100,
     entry: "main.cjs",
     write: size => ({
       "main.cjs":

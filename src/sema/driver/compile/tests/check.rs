@@ -1,8 +1,8 @@
 use super::support::{
     BringsBunTypes, BuildSummary, CheckedBuild, DEPENDENCY_MANIFEST, FAILING_DEPENDENCY,
     IMPORTS_DEPENDENCY, LacksBunTypes, PROJECT, TYPE_ERROR, TestProgram, check, check_only, codes,
-    project_disk, with_defines, with_host, with_look_for_type_errors, with_program,
-    with_runtime_project,
+    programs_of_bun_check, project_disk, with_defines, with_host, with_look_for_type_errors,
+    with_program, with_runtime_project,
 };
 use crate::compile::BunTypes;
 use crate::{
@@ -462,6 +462,29 @@ fn progress_counts_each_file_once() {
             count(&progress.bytes_to_check)
         );
     });
+}
+
+#[test]
+fn project_that_stops_at_its_options_does_not_build_its_references() {
+    let check_with = |options: &str| {
+        let config = format!(
+            r#"{{ "compilerOptions": {{ "noLib": true, "skipLibCheck": true, "outDir": "out"{options} }}, "files": ["a.ts", "globals.d.ts"], "references": [{{ "path": "./lib" }}] }}"#
+        );
+        programs_of_bun_check(&[
+            ("tsconfig.json", &config),
+            (
+                "a.ts",
+                "import { x } from \"./lib/x\";\nexport const y: string = x;\n",
+            ),
+            (
+                "lib/tsconfig.json",
+                r#"{ "compilerOptions": { "composite": true, "noLib": true, "skipLibCheck": true, "outDir": "out" }, "files": ["x.ts", "../globals.d.ts"] }"#,
+            ),
+            ("lib/x.ts", "export const x = 1;\n"),
+        ])
+    };
+    assert_eq!(check_with(""), (2, vec![2322]));
+    assert_eq!(check_with(r#", "paths": { "a": [] }"#), (1, vec![5066]));
 }
 
 #[test]

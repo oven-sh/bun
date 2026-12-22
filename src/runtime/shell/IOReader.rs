@@ -2,11 +2,15 @@
 //!
 //! *NOTE* This type is reference counted via `Rc`; see the `Drop` impl note.
 
+#[cfg(not(windows))]
+use core::cell::OnceCell;
 use core::cell::{Cell, RefCell};
 
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
 use bun_sys::{self as sys, Fd};
 
+#[cfg(not(windows))]
+use crate::shell::interpreter::is_pollable;
 use crate::shell::interpreter::{
     EventLoopHandle, Interpreter, NodeId, ShellInterpreter, ShellInterpreterPtr,
 };
@@ -51,6 +55,9 @@ pub(crate) struct IOReader {
     /// The reader is paused until a listener calls `resume()` (see `nobody_ready`).
     paused: Cell<bool>,
     evtloop: EventLoopHandle,
+    /// Not for a regular file, for one: epoll refuses it.
+    #[cfg(not(windows))]
+    is_pollable: OnceCell<bool>,
     #[cfg(windows)]
     is_reading: Cell<bool>,
     /// True after EOF. The Windows reader closes its source at EOF.
@@ -78,6 +85,8 @@ impl IOReader {
             readers: RefCell::default(),
             paused: Cell::new(false),
             evtloop,
+            #[cfg(not(windows))]
+            is_pollable: OnceCell::new(),
             #[cfg(windows)]
             is_reading: Cell::new(false),
             #[cfg(windows)]
@@ -152,12 +161,52 @@ impl IOReader {
             return Yield::OnIoReaderDone(std::rc::Rc::clone(self), None);
         }
         self.paused.set(false);
+        #[cfg(not(windows))]
+        if !*(self.is_pollable).get_or_init(|| is_pollable(self.fd())) {
+            return Yield::ReadFile(std::rc::Rc::clone(self));
+        }
         match self.start_impl() {
             Ok(()) => Yield::suspended(),
             Err(e) => {
                 self.set_reading(false);
                 Yield::OnIoReaderDone(std::rc::Rc::clone(self), Some(e))
             }
+        }
+    }
+
+    /// Reads without a poll until EOF, or until the listeners have to write what they got.
+    #[cfg(not(windows))]
+    pub(crate) fn read_file(&self, interp: &ShellInterpreter) -> Yield {
+        let ev = self.io_evtloop();
+        // The last read may have ended or failed.
+        self.reader.reset();
+        let file = sys::MaybeOwnedFile::Borrowed(self.fd());
+        if let Err(err) = self.reader.start(ev, file, false) {
+            return self.finish_listeners(interp, Some(&err));
+        }
+        let mut next = Yield::suspended();
+        let result = self.reader.read_chunks(ev, None, |chunk, state| {
+            let only_reader = match self.readers.borrow().as_slice() {
+                [reader] => Some(*reader),
+                _ => None,
+            };
+            let Some(reader) = only_reader else {
+                return self.on_read_chunk(interp, &chunk, state);
+            };
+            // Returned and not run here, so that the chunks of many commands don't nest `Yield::run` calls.
+            next =
+                interp.with_mut(|interp| dispatch_read_chunk(reader, &chunk, &mut false, interp));
+            self.reads_on(interp, state)
+        });
+        let done = match &result {
+            ReadResult::Pending => return next,
+            ReadResult::Done => self.finish_listeners(interp, None),
+            ReadResult::Err(err) => self.finish_listeners(interp, Some(err)),
+        };
+        // A listener that still writes goes on when it has written.
+        match next {
+            Yield::Suspended | Yield::Done => done,
+            next => next,
         }
     }
 
@@ -265,7 +314,11 @@ impl IOReader {
                 i += 1;
             }
         }
+        self.reads_on(interp, has_more)
+    }
 
+    /// Whether to read on after a chunk.
+    fn reads_on(&self, interp: &ShellInterpreter, has_more: bun_io::ReadState) -> bool {
         let should_continue = has_more != bun_io::ReadState::Eof;
         if should_continue && self.nobody_ready(interp) {
             self.paused.set(true);

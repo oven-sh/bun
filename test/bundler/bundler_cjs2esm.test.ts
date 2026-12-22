@@ -602,7 +602,7 @@ describe("bundler", () => {
     cjs2esm: true,
     minifySyntax: true,
     run: {
-      stdout: "side effect\nrendered render,version object",
+      stdout: "side effect\nrendered default,render,version object",
     },
   });
   // `module.exports = ns` re-exports the whole namespace, so `default` of an
@@ -1082,6 +1082,93 @@ describe("bundler", () => {
       console.log(JSON.stringify(ns));
     `,
   };
+  // https://github.com/oven-sh/bun/issues/46926
+  // The default export is the real `module.exports`, so the file stays in its wrapper.
+  const react = {
+    "/node_modules/react/index.js": /* js */ `
+      "use strict";
+      if (process.env.NODE_ENV === "production") {
+        module.exports = require("./cjs/react.production.js");
+      } else {
+        module.exports = require("./cjs/react.development.js");
+      }
+    `,
+    "/node_modules/react/cjs/react.production.js": /* js */ `
+      "use strict";
+      exports.version = "19";
+      exports.useState = "state";
+      exports["x-y"] = "dash";
+    `,
+    "/node_modules/react/cjs/react.development.js": `exports.development = true;`,
+    "/node_modules/react-dom/index.js": `exports.dom = require("react").version;`,
+  };
+  for (const splitting of [false, true]) {
+    for (const minified of [false, true]) {
+      itBundled(
+        `cjs2esm/ExportStarBesideDefaultKeepsNames${splitting ? "-splitting" : ""}${minified ? "-minified" : ""}`,
+        {
+          files: {
+            "/entry.js": `export * from "react"; export { default } from "react";`,
+            "/other.js": `export * from "react-dom"; export { default } from "react-dom";`,
+            ...react,
+          },
+          entryPoints: ["/entry.js", "/other.js"],
+          outdir: "/out",
+          define: { "process.env.NODE_ENV": '"production"' },
+          format: "esm",
+          splitting,
+          minifySyntax: true,
+          minifyIdentifiers: minified,
+          minifyWhitespace: minified,
+          runtimeFiles: {
+            "/test.js": /* js */ `
+              import * as react from "./out/entry.js";
+              import { useState } from "./out/entry.js";
+              import * as dom from "./out/other.js";
+              console.log(useState, JSON.stringify([react, dom]));
+            `,
+          },
+          run: {
+            file: "/test.js",
+            stdout:
+              'state [{"default":{"version":"19","useState":"state","x-y":"dash"},"useState":"state","version":"19","x-y":"dash"},{"default":{"dom":"19"},"dom":"19"}]',
+          },
+        },
+      );
+    }
+  }
+  itBundled("cjs2esm/ExportStarOfWrappedFileYieldsToOtherExports", {
+    files: {
+      "/entry.js": /* js */ `
+        import lib from "./lib.cjs";
+        export * from "./lib.cjs";
+        export * from "./barrel.js";
+        export const own = "entry";
+        export const export_x = "user";
+        export const isFrozen = Object.isFrozen(Object.freeze(lib));
+      `,
+      "/lib.cjs": /* js */ `
+        exports.own = "lib";
+        exports.x = "lib";
+      `,
+      "/barrel.js": `export * from "./deep.cjs"; export { default } from "./deep.cjs";`,
+      "/deep.cjs": /* js */ `
+        exports.__esModule = true;
+        exports.y = "deep";
+      `,
+    },
+    format: "esm",
+    runtimeFiles: {
+      "/test.js": /* js */ `
+        import * as ns from "./out.js";
+        console.log(Object.keys(ns).join(), ns.own, ns.x, ns.export_x, ns.y, ns.isFrozen);
+      `,
+    },
+    run: {
+      file: "/test.js",
+      stdout: "export_x,isFrozen,own,x,y entry lib user deep true",
+    },
+  });
   itBundled("cjs2esm/ReExportCJSCopyKeepsUserBinding", {
     files: {
       "/entry.js": /* js */ `
@@ -1393,11 +1480,11 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "true true true 1",
+      stdout: "true false false 1",
     },
   });
-  // The default import of that module is the namespace too, so the module
-  // stays lifted for a `.js` importer
+  // The default import of that module is `module.exports`, as in Node.js, so
+  // the module stays lifted for a `.js` importer
   itBundled("cjs2esm/DefaultImportWithEsModuleNoDefaultFromCjsImporter", {
     files: {
       "/entry.js": /* js */ `
@@ -1408,7 +1495,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "true true 1",
+      stdout: "false true 1",
     },
   });
   itBundled("cjs2esm/DotDefaultWithEsModuleNoDefaultFromEsmImporter", {
@@ -1422,7 +1509,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "true true true 1",
+      stdout: "true false false 1",
     },
   });
   // A re-export hands `module.exports` to importers step 1 of the linker does
@@ -1863,6 +1950,16 @@ describe("bundler", () => {
         orTwice: `var module = module || globalThis.x || {}; exports.a = module.require("./b.cjs")`,
         ifBlock: `if (typeof module === "undefined") { var module = {} } exports.a = module.require("./b.cjs")`,
         ifElse: `if (module) {} else { var module = {} } exports.a = module.require("./b.cjs")`,
+        checkedByOrder: `var module = typeof module < "u" ? module : {}; exports.a = module.require("./b.cjs")`,
+        checkedByOrderAnd: `var module = "u" > typeof module && module || {}; exports.a = module.require("./b.cjs")`,
+        checkedByOrderIf: `if (typeof module > "u") var module = {}; exports.a = module.require("./b.cjs")`,
+        checkedByVoid: `var module = void 0 !== module ? module : {}; exports.a = module.require("./b.cjs")`,
+        checkedByUndefined: `var module = module === undefined ? {} : module; exports.a = module.require("./b.cjs")`,
+        checkedTwice: `var module = !!module && module || {}; exports.a = module.require("./b.cjs")`,
+        checkedByNot: `if (!(typeof module < "u")) var module = {}; exports.a = module.require("./b.cjs")`,
+        checkedByNull: `if (null == module) var module = {}; exports.a = module.require("./b.cjs")`,
+        requireCheckedByOrder: `var require = typeof require < "u" ? require : () => "own"; exports.a = require("./b.cjs")`,
+        requireCheckedByVoid: `var require = void 0 !== require && require || (() => "own"); exports.a = require("./b.cjs")`,
         beforeVar: `exports.a = module.require("./b.cjs"); var module = {}`,
         afterLegalComment: `/*! b */ exports.a = module.require("./b.cjs"); var module = {}`,
         beforeSecondVar: `var x, module = module || {}; exports.a = module.require("./b.cjs"); var module = {}`,
@@ -1872,14 +1969,30 @@ describe("bundler", () => {
         ownInElse: `if (!module) {} else { var module = { require: () => "b" } } exports.a = module.require("./missing")`,
         ownInLoop: `for (var module of [{ require: () => "b" }]) exports.a = module.require("./missing")`,
         ownInPattern: `var { module } = { module: { require: () => "b" } }; exports.a = module.require("./missing")`,
+        ownByOrder: `var module = typeof module > "u" ? module : { require: () => "b" }; exports.a = module.require("./missing")`,
+        ownByVoid: `var module = void 0 === module ? module : { require: () => "b" }; exports.a = module.require("./missing")`,
         ownInAnd: `var module = typeof module === "undefined" && module || { require: () => "b" }; exports.a = module.require("./missing")`,
         ownRequire: `var module = typeof module === "object" && module || {}; module.require = () => "b"; exports.a = module.require("./missing")`,
         ownRequireLater: `var module = typeof module === "object" && module || {}; function f() { return module.require("./missing") } module.require = () => "b"; exports.a = f()`,
         ownRequireInPattern: `if (module) {} else { var module = {} } function f() { return module.require("./missing") } [module["require"]] = [() => "b"]; exports.a = f()`,
+        ownRequireOfOr: `var module = module || {}; module.require = () => "b"; exports.a = module.require("./missing")`,
+        ownRequireByAssign: `var module = module || {}; Object.assign(module, { require: () => "b" }); exports.a = module.require("./missing")`,
+        ownRequireByAlias: `var module = typeof module === "object" && module || {}; const own = module; own.require = () => "b"; exports.a = module.require("./missing")`,
+        ownRequireByFunction: `if (module) {} else { var module = {} } ((it) => { it.require = function () { return this === module && "b" } })(module); exports.a = module.require("./missing")`,
+        ownRequireBeforeVar: `Object.defineProperty(module, "require", { value: () => "b" }); exports.a = module.require("./missing"); var module = {}`,
+        ownRequireOfPath: `var module = module || {}; Object.assign(module, { require(path) { return this === module && path } }); exports.a = module.require(globalThis.x ?? "b")`,
+        ownRequireOfChoice: `var module = module || {}; Object.assign(module, { require: path => path }); exports.a = module.require(globalThis.x ? "./missing" : "b")`,
+        ownRequireOfConstant: `const q = "require"; var module = { [q]: () => "b" }; exports.a = module[q]("./missing")`,
+        ownRequireByConstant: `const q = "require"; var module = module || {}; Object.assign(module, { [q]: () => "b" }); exports.a = module[q]("./missing")`,
+        // These pass `module` on, but nothing sets its `require`.
+        passedOn: `var module = module || {}; (it => it.exports)(module); exports.a = module.require("./b.cjs")`,
+        isMain: `var module = typeof module === "object" && module || {}; globalThis.x = require.main === module; delete globalThis.x; exports.a = module.require("./b.cjs")`,
         ownInField: `class A { x = module.require("./missing") } var module = { require: () => "b" }; exports.a = new A().x`,
         // These did not fail the build before either.
         missing: `var module = module || {}; exports.a = globalThis.x ? module.require("./missing") : "b"`,
         missingInAnd: `var module = typeof module === "object" && module || {}; exports.a = globalThis.x ? module.require("./missing") : "b"`,
+        missingBesideFunction: `{ function module() {} } exports.a = globalThis.x ? module.require("./missing") : "b"`,
+        besideFunction: `{ function module() {} } exports.a = module.require("./b.cjs")`,
         ownId: `var module = typeof module === "object" && module || {}; module.id = "b"; exports.a = module.id`,
       };
       itBundled(`cjs2esm/RequireOfVarModule-${format}${minify ? "-minify" : ""}`, {
@@ -1900,6 +2013,55 @@ describe("bundler", () => {
             .join("\n"),
         },
       });
+      // In a CommonJS bundle, the `module` of the entry point is that of the runtime, which has a `require`. The bundle isn't
+      // beside the files, so that `require` doesn't find them.
+      for (const [name, code, stdout] of [
+        ["Bundled", `var module = module || {}`, "b"],
+        ["BundledAnd", `var module = typeof module === "object" && module || { require: () => "own" }`, "b"],
+        ["BundledIf", `if (typeof module === "undefined") { var module = { require: () => "own" } }`, "b"],
+        ["SetLater", `var module = module || {}; const later = () => { module.require = () => "own" }`, "b"],
+        ["Set", `var module = module || {}; module.require = () => "own"`, "own"],
+        ["SetByAssign", `var module = module || {}; Object.assign(module, { require: () => "own" })`, "own"],
+        ["SetBesideFunction", `{ function module() {} } module.require = () => "own"`, "own"],
+        ["SetByAlias", `var module = module || {}; const it = module; it.require = () => "own"`, "own"],
+        // With these, neither `require` nor whether `module` has a `require` of its own tells whose it is.
+        ...(format === "cjs"
+          ? [
+              ["RequireSet", `var module = module || {}; require = () => "other"`, "b"],
+              ["RequireSetInPattern", `var module = module || {}; ({ require } = { require: () => "x" })`, "b"],
+              ["RequireSetInFunction", `var module = module || {}; (() => { require = () => "other" })()`, "b"],
+              ["RequireSetByLoop", `var module = module || {}; for (require of [() => "other"]);`, "b"],
+              ["RequireSetAfterDirective", `"use strict"; var module = module || {}; require = () => "other"`, "b"],
+              ["BothSet", `var module = module || {}; require = module.require = () => "own"`, "own"],
+              ["SetToRequire", `var module = module || {}; require = () => "own"; module.require = require`, "own"],
+              ["SetToItself", `var module = module || {}; module.require = module.require || (() => "own")`, "b"],
+              ["SetToItselfByOr", `var module = module || {}; module.require ||= () => "own"`, "b"],
+              ["SetIfMissing", `var module = module || {}; if (!module.require) module.require = () => "own"`, "b"],
+              [
+                "RequireSetBeforeBuiltIn",
+                `var module = module || {}; require = () => "other"; module.require("path").join; module.require("node:os").EOL.length`,
+                "b",
+              ],
+              ["RequireSetBesideName", `var module_require = 1, module = module || {}; require = () => "other"`, "b"],
+            ]
+          : []),
+      ]) {
+        for (const runtime of format === "cjs" ? (["bun", "node"] as const) : (["bun"] as const)) {
+          const suffix = `${format}${runtime === "node" ? "-node" : ""}${minify ? "-minify" : ""}`;
+          itBundled(`cjs2esm/RequireOfVarModuleInEntryPoint${name}-${suffix}`, {
+            files: {
+              "/src/entry.cjs": `${code}; console.log(module.require("./b.cjs"), typeof module.require(globalThis.x ?? "node:path").join)`,
+              "/src/b.cjs": `module.exports = "b"`,
+            },
+            format,
+            target: runtime,
+            minifySyntax: minify,
+            minifyIdentifiers: minify,
+            minifyWhitespace: minify,
+            run: { runtime, stdout: `${stdout} ${stdout === "b" ? "function" : "undefined"}` },
+          });
+        }
+      }
     }
   }
   // This was too deep for a function that calls itself for each operator. Running it would need too much memory.
@@ -2036,7 +2198,7 @@ describe("bundler", () => {
     splitting: true,
     run: [
       { file: "/out/a.js", stdout: "a a id" },
-      { file: "/out/b.js", stdout: "b 2 true 4" },
+      { file: "/out/b.js", stdout: "b 2 true 5" },
     ],
   });
   // The chunk a split `import()` of a lifted CommonJS module loads exports the
@@ -2048,7 +2210,7 @@ describe("bundler", () => {
     exports.createElement = function (t) { return "<" + t + ">"; };
     exports.version = "19.x";
   `;
-  itBundled("cjs2esm/SplitDynamicImportDefaultIsNamespaceOfLiftedCommonJS", {
+  itBundled("cjs2esm/SplitDynamicImportDefaultIsModuleExportsOfLiftedCommonJS", {
     files: {
       "/entry.mjs": /* js */ `
         import lib from "./lib.cjs";
@@ -2068,7 +2230,7 @@ describe("bundler", () => {
       expect(splitChunk(api, "lib")).not.toContain("get createElement()");
     },
     // `m.default.expando` reads what `lib.expando = 1` wrote: one object
-    run: { file: "/out/entry.js", stdout: "true 1 patched patched createElement,version,expando" },
+    run: { file: "/out/entry.js", stdout: "false 1 patched patched createElement,version,expando" },
   });
   itBundled("cjs2esm/SplitDynamicImportOnlyOfLiftedCommonJS", {
     files: {
@@ -2448,7 +2610,7 @@ describe("bundler", () => {
     },
   });
   // A lone `import * as ns` of a lifted CommonJS module: `ns.default` is
-  // `module.exports`, which is the namespace itself.
+  // `module.exports`, which has no `default` itself.
   itBundled("cjs2esm/ImportStarOfLiftedCommonJSHasDefault", {
     files: {
       "/entry.mjs": /* js */ `
@@ -2461,7 +2623,7 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "object 7 true n",
+      stdout: "object 7 false default,n",
     },
   });
   // Code that gets the namespace as a value finds the `default` that the file exports.
@@ -2531,6 +2693,128 @@ describe("bundler", () => {
       run: {
         file: "/out/entry.js",
         stdout: "handler false",
+      },
+    });
+    itBundled("cjs2esm/ImportStarAsValueHasDefault" + suffix, {
+      files: {
+        ...readsDefaultOfValue,
+        "/c.cjs": /* js */ `
+          exports.n = 7;
+        `,
+      },
+      ...options,
+      run: {
+        stdout: "true true true true true 7 default,n",
+      },
+    });
+    itBundled("cjs2esm/ImportStarIsOneObjectInEveryFile" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import * as ns from "./c.cjs";
+          import lib, { set } from "./c.cjs";
+          import { again, both } from "./reexport.mjs";
+          const same = (a, b) => a === b;
+          set(8);
+          console.log(same(ns, again), same(ns, both.again), same(ns, lib), "default" in lib, ns["n".trim()]);
+        `,
+        "/reexport.mjs": /* js */ `
+          import * as again from "./c.cjs";
+          export * as both from "./reexport.mjs";
+          export { again };
+        `,
+        "/c.cjs": /* js */ `
+          exports.n = 7;
+          exports.set = value => {
+            exports.n = value;
+          };
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      run: {
+        stdout: "true true false false 8",
+      },
+    });
+    // Node.js ignores these writes. A bundle has always let them reach the module.
+    itBundled("cjs2esm/ImportStarAsValueWritesToTheModule" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import lib, * as ns from "./c.cjs";
+          import { again } from "./reexport.mjs";
+          import passedOn from "./default.mjs";
+          const values = object => [object.n, again.n, lib["n".trim()], ns["n".trim()], passedOn.n].join();
+          const set = (object, value) => object.set(value);
+          const assign = object => Object.assign(object, { n: 6 });
+          const results = [values(ns)];
+          again.set(2);
+          results.push(values(ns));
+          ns.set(3);
+          results.push(values(ns));
+          set(ns, 4);
+          results.push(values(ns));
+          passedOn.set(5);
+          results.push(values(ns));
+          assign(ns);
+          results.push(values(ns));
+          again.add("x");
+          results.push(ns["extra".trim()], passedOn.isThis(ns), ns.isThis(ns), lib.isThis(ns));
+          console.log(results.join(" "));
+        `,
+        "/reexport.mjs": /* js */ `
+          export * as again from "./c.cjs";
+        `,
+        "/default.mjs": /* js */ `
+          import * as ns from "./c.cjs";
+          export default ns;
+        `,
+        "/c.cjs": /* js */ `
+          exports.n = 1;
+          exports.set = function (value) {
+            this.n = value;
+          };
+          exports.add = function (value) {
+            this.extra = value;
+          };
+          exports.isThis = function (value) {
+            return this === value;
+          };
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      run: {
+        stdout: "1,1,1,1,1 2,2,2,2,2 3,3,3,3,3 4,4,4,4,4 5,5,5,5,5 6,6,6,6,6 x true true false",
+      },
+    });
+    itBundled("cjs2esm/ImportStarAsValueHasNamesThatTheModuleAdds" + suffix, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import * as a from "./a.cjs";
+          import * as b from "./b.cjs";
+          import * as c from "./c.cjs";
+          const names = object => Object.keys(object).filter(name => name !== "default").sort().join();
+          console.log(names(a), names(b), names(c), a["added".trim()], b["added".trim()], c["added".trim()]);
+        `,
+        "/a.cjs": /* js */ `
+          Object.defineProperty(module.exports, "added", { enumerable: true, get: () => "a" });
+          module.exports.n = 1;
+        `,
+        "/b.cjs": /* js */ `
+          module.exports.n = 1;
+          for (const name of ["added"]) module.exports[name] = "b";
+        `,
+        "/c.cjs": /* js */ `
+          exports.n = 1;
+          exports.add = function (value) {
+            this.added = value;
+          };
+          exports.add("c");
+        `,
+      },
+      ...options,
+      cjs2esm: false,
+      run: {
+        stdout: "added,n added,n add,added,n a b c",
       },
     });
     itBundled("cjs2esm/ImportStarAsValueKeepsExportsDefault" + suffix, {

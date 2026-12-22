@@ -3,9 +3,9 @@ mod only_imported;
 
 use self::imported_constants::{NamesLookedUp, fold_files_that_import_constants_again};
 use self::only_imported::{
-    LoadedBy, add_both_module_forms, find_file_of_kind_that_loader_decides, find_files_of_program,
-    forget_files_that_another_loader_reads, leave_out_guesses_that_decide_formats,
-    let_all_guesses_go, program_rules_out_guesses,
+    KnownLoads, LoadedBy, add_both_module_forms, find_file_of_kind_that_loader_decides,
+    find_files_of_program, forget_files_that_another_loader_reads,
+    leave_out_guesses_that_decide_formats, let_all_guesses_go, program_rules_out_guesses,
 };
 use super::code_barrels::{
     BarrelRequests, NOT_LOADED, erase_imports_not_followed, erase_waiting_sites,
@@ -203,6 +203,7 @@ struct WalkState<'s, 'r> {
     importers_of_requires: ImportersOfRequires,
     has_exported_file_changers: bool,
     names_looked_up: NamesLookedUp<'r>,
+    known_loads: Option<KnownLoads>,
     unfinished: Vec<u32>,
     askers_of_data_files: Vec<u32>,
     askers_of_other_files: Vec<u32>,
@@ -1057,7 +1058,7 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
             if needs_another {
                 start_another();
             }
-            if !loader.load(LoadSteps::ReadAndProcess, true) {
+            if !loader.load(LoadSteps::ReadAndProcess, WorkUntil::NextStep) {
                 return;
             }
             state = self.state.lock();

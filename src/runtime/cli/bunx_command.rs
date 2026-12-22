@@ -17,7 +17,7 @@ use bun_install::dependency::{self, VersionTag};
 use bun_install::postinstall_optimizer;
 use bun_install::update_request::UpdateRequest;
 use bun_parsers::json;
-use bun_paths::{self, DELIMITER, Path, from_portable, without_trailing_sep};
+use bun_paths::{self, DELIMITER, EnvPath, Path, from_portable, without_trailing_sep};
 use bun_resolver::fs::RealFS;
 use bun_sys::{self, Fd, FdDirExt as _, O};
 use bun_wyhash::hash;
@@ -753,6 +753,10 @@ impl BunxCommand {
     fn prepend_to_path(env: &mut bun_dotenv::Loader, bunx_cache_dir: &[u8], path: &[u8]) {
         let mut bin_dir = Path::from(bunx_cache_dir);
         bin_dir.push(b"node_modules/.bin");
+        if !EnvPath::can_hold(&bin_dir) {
+            env.map.put(b"PATH", path);
+            return;
+        }
         let mut new_path = bin_dir.to_vec();
         if !path.is_empty() {
             new_path.push(DELIMITER);

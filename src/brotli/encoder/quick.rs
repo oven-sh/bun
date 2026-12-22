@@ -88,7 +88,13 @@ fn settings(params: &Params, dictionary_size: usize, size: usize, next: &[u8]) -
     } else {
         gram
     };
-    let max_bits = max_bits + (history >> 23).bit_width() / 2;
+    let growth = (history >> 23).bit_width() / 2;
+    let growth = match quality {
+        5 | 6 if dictionary_size > 0 => growth,
+        2..=6 => growth.max((history >> 19).bit_width().min(19 - max_bits)),
+        _ => growth,
+    };
+    let max_bits = max_bits + growth;
     let bits = (history - 1).bit_width().clamp(8, max_bits);
     let distances = match params.distance {
         given if given.postfix_bits + given.direct_codes != 0 || quality < 2 => [given; 3],

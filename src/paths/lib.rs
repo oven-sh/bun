@@ -649,6 +649,54 @@ pub mod fs {
         }
     }
 
+    /// Whether the path leads into a package in `node_modules` or in the install cache, or into a folder that an install
+    /// works in. Disks that fold case find all of them in any case.
+    pub fn is_dependency_folder(dir: &[u8]) -> bool {
+        let share = strings::tokenize_any(crate::volume(dir), b"/\\");
+        let mut components = share.chain(crate::components(dir)).peekable();
+        while let Some(component) = components.next() {
+            if strings::contains(component, b"@@@")
+                || component
+                    .get(..3)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(b"@G@"))
+                || is_git_clone(component)
+                || is_tmpname(component)
+                || (component.eq_ignore_ascii_case(b"node_modules") && components.peek().is_some())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `<16 digits>.git`, which the install cache calls its clones.
+    fn is_git_clone(name: &[u8]) -> bool {
+        let (digits, extension) = split_hex(name);
+        digits.len() == 16 && extension.eq_ignore_ascii_case(b".git")
+    }
+
+    /// Whether [`FileSystem::tmpname`] gives such names. Older versions of Bun wrote both numbers without leading zeros,
+    /// and their folders can still be in the install cache. One random number in 65,536 has fewer than 13 digits.
+    pub(crate) fn is_tmpname(name: &[u8]) -> bool {
+        let Some(name) = name.strip_prefix(b".") else {
+            return false;
+        };
+        let (random, rest) = split_hex(name);
+        let Some(rest) = rest.strip_prefix(b"-") else {
+            return false;
+        };
+        let (count, extension) = split_hex(rest);
+        matches!(random.len(), 13..=16)
+            && matches!(count.len(), 1..=8)
+            && matches!(extension, [b'.', _, ..])
+    }
+
+    /// The hexadecimal digits at the start, and what comes after them.
+    fn split_hex(text: &[u8]) -> (&[u8], &[u8]) {
+        let is_other = |it: &u8| !it.is_ascii_hexdigit();
+        text.split_at(text.iter().position(is_other).unwrap_or(text.len()))
+    }
+
     impl<'a> Path<'a> {
         pub(crate) const EMPTY: Path<'static> = Path {
             pretty: b"",
@@ -789,21 +837,9 @@ pub mod fs {
             strings::contains(self.name().dir, crate::NODE_MODULES_NEEDLE)
         }
 
-        /// Checks for a package in `node_modules` (in any case) or in the install cache.
+        /// Whether the file is in a [dependency's folder](is_dependency_folder).
         pub fn is_dependency(&self) -> bool {
-            let dir = self.name().dir;
-            let share = strings::tokenize_any(crate::volume(dir), b"/\\");
-            let mut components = share.chain(crate::components(dir)).peekable();
-            while let Some(component) = components.next() {
-                if strings::contains(component, b"@@@")
-                    || component.starts_with(b"@G@")
-                    || (component.eq_ignore_ascii_case(b"node_modules")
-                        && components.peek().is_some())
-                {
-                    return true;
-                }
-            }
-            false
+            is_dependency_folder(self.name().dir)
         }
 
         /// Key used to identify this path in the incremental graph: the real

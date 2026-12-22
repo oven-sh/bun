@@ -57,39 +57,85 @@ describe("bundler", () => {
     });
   }
 
-  // https://github.com/oven-sh/bun/issues/51171
   for (const aot of [true, false]) {
-    itBundled(`compile/${aot ? "aot" : "jit"}/ESModuleStoresOnExports`, {
+    const compile = aot ? { aot: true } : true;
+    const name = aot ? "aot" : "jit";
+    itBundled(`compile/${name}/ExportStarBesideStoreBehindCheckInFunction`, {
       target: "bun",
-      compile: aot ? { aot: true } : true,
+      compile,
       files: {
-        "/entry.ts": /* js */ `
-          import * as pkg from "pkg";
-          import { Wallet, count, add } from "pkg";
-          const later = await import("pkg");
-          console.log(typeof pkg.Wallet, pkg.Wallet === Wallet, later.Wallet === Wallet, new Wallet().name, pkg.other);
-          add();
-          console.log(count, pkg.count, later.count, Object.keys(pkg).sort().join());
+        "/entry.mjs": /* js */ `
+          import { foo } from "./both.mjs";
+          import * as namespace from "./both.mjs";
+          console.log(foo(), namespace.foo === foo, Object.keys(namespace).join());
         `,
-        "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "./cjs/index.js", "module": "./esm/index.js" }`,
-        "/node_modules/pkg/cjs/index.js": `throw new Error("the build takes the ES module");`,
-        "/node_modules/pkg/esm/index.js": /* js */ `
-          import { isBrowser } from "./common.js";
-          export { other } from "./common.js";
-          if (!isBrowser) {
-            exports.Wallet = require("./wallet.js").default;
-            module.exports["count"] = 1;
-          }
-          export function add() { exports.count++; }
-          if (typeof exports === "object") exports.never = 1;
-        `,
-        "/node_modules/pkg/esm/common.js": `export const isBrowser = false; export const other = "other";`,
-        "/node_modules/pkg/esm/wallet.js": `
-          import { other } from "./index.js";
-          export default class NodeWallet { name = "wallet of " + other; }
+        "/foo.mjs": `export function foo() { return "foo"; }`,
+        "/both.mjs": /* js */ `
+          import { foo } from "./foo.mjs";
+          export * from "./foo.mjs";
+          function isCommonJS() { return typeof exports === "object"; }
+          if (isCommonJS()) exports.foo = foo;
         `,
       },
-      run: { stdout: "function true true wallet of other other\n2 2 2 Wallet,add,count,other" },
+      run: { stdout: "foo true foo" },
+    });
+    itBundled(`compile/${name}/TwoExportStarsWhereOneFileOnlyStoresTheName`, {
+      target: "bun",
+      compile,
+      files: {
+        "/entry.mjs": /* js */ `
+          import { foo } from "./store-first.mjs";
+          import * as first from "./store-first.mjs";
+          import * as last from "./store-last.mjs";
+          console.log(foo, first.foo, last.foo);
+        `,
+        "/store-first.mjs": `export * from "./store.mjs"; export * from "./foo.mjs";`,
+        "/store-last.mjs": `export * from "./foo.mjs"; export * from "./store.mjs";`,
+        "/store.mjs": `export const other = 1; export function store() { exports.foo = 0; }`,
+        "/foo.mjs": `export const foo = 2;`,
+      },
+      run: { stdout: "2 2 2" },
+    });
+    itBundled(`compile/${name}/TypeScriptStoresOnItsExports`, {
+      target: "bun",
+      compile,
+      files: {
+        "/entry.ts": /* ts */ `
+          import { f } from "./stores";
+          import * as stores from "./stores";
+          export const own = "own";
+          if (typeof exports !== "undefined") exports.own = own;
+          const later = await import("./stores");
+          console.log(f(), Object.keys(stores).join(), later.f === f, own);
+        `,
+        "/stores.ts": /* ts */ `
+          export const a = 2;
+          export function f() { return "f"; }
+          if (typeof exports !== "undefined") exports.f = f;
+        `,
+      },
+      run: { stdout: "f a,f true own" },
+    });
+    itBundled(`compile/${name}/CatchTellsThatExportsIsNotDefined`, {
+      target: "bun",
+      compile,
+      files: {
+        "/entry.mjs": /* js */ `
+          import { kind as direct } from "./direct.mjs";
+          import { kind as called } from "./called.mjs";
+          console.log(direct, called);
+        `,
+        "/direct.mjs": /* js */ `
+          export let kind;
+          try { exports.a = 1; kind = "CommonJS"; } catch { kind = "ES module"; }
+        `,
+        "/called.mjs": /* js */ `
+          export let kind;
+          function store() { exports.a = 1; }
+          try { store(); kind = "CommonJS"; } catch { kind = "ES module"; }
+        `,
+      },
+      run: { stdout: "ES module ES module" },
     });
   }
 

@@ -64,7 +64,7 @@ pub use standalone_module_graph::{LINKED_BYTECODE_REGION_COUNT, StandaloneModule
 /// `bun_resolver::fs` namespace; re-exports from `fs_full` plus the
 /// in-tree types (`FileSystem`, `RealFS`, `Entry`, ...).
 pub mod fs {
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use bun_core::ZStr;
 
@@ -177,33 +177,14 @@ pub mod fs {
     #[cfg(not(windows))]
     static MAX_FD: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
-    static TMPNAME_ID_NUMBER: AtomicU32 = AtomicU32::new(0);
-
     impl FileSystem {
-        /// Generates a unique NUL-terminated temp filename into `buf` from
-        /// `extname`, `hash`, a per-process counter, and the current time.
+        /// [`bun_paths::fs::FileSystem::tmpname`] with the errors of this crate.
         pub fn tmpname<'b>(
             extname: &[u8],
             buf: &'b mut [u8],
             hash: u64,
         ) -> crate::CrateResult<&'b ZStr> {
-            // bun_core has no `time` module yet; use std directly.
-            let nanos: u128 = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let hex_value: u64 = hash ^ (nanos as u64);
-
-            bun_core::fmt::buf_print_z(
-                buf,
-                format_args!(
-                    ".{:x}-{:X}.{}",
-                    hex_value,
-                    TMPNAME_ID_NUMBER.fetch_add(1, Ordering::Relaxed),
-                    bstr::BStr::new(extname),
-                ),
-            )
-            .map_err(|_| crate::Error::Sys(bun_errno::SystemErrno::ENOSPC))
+            bun_paths::fs::FileSystem::tmpname(extname, buf, hash).map_err(crate::Error::Sys)
         }
 
         /// The process-lifetime singleton.
@@ -552,8 +533,7 @@ pub mod fs {
             let ext = name.ext;
 
             let result =
-                Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
-                    .or_else(|| Loader::from_string(ext));
+                Loader::from_file_name(name.filename, loaders).or_else(|| Loader::from_string(ext));
             if result.is_none() || result == Some(Loader::Json) {
                 let str = name.filename;
                 if str == b"package.json" || str == b"bun.lock" {
@@ -1785,6 +1765,7 @@ pub use ::bun_paths::{is_package_path, is_package_path_not_absolute};
 mod browser_map;
 pub mod compiled_program;
 pub mod esm_failure;
+pub mod external_packages;
 pub mod options;
 pub mod package_names;
 pub mod resolver;

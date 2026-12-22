@@ -740,6 +740,117 @@ test("Bun.write() onto the page's own file rejects when the handler promise is c
   for (const name of names) expect((await Bun.file(`${dir}/${name}`).text()) === page).toBe(true);
 });
 
+// Only the native reader of the output is left when the handler promise is collected. It still hears of the failure.
+test.each(["Bun.write()", "Bun.serve()", "fetch()", "Bun.spawn()", "a clone", "a tee() branch"])(
+  "%s ends when the handler promise is collected",
+  async consumer => {
+    using dir = tempDir("hr-abandon-native", {});
+    const failing = () =>
+      new HTMLRewriter()
+        .onDocument({
+          async end() {
+            await new Promise(() => {});
+          },
+        })
+        .transform(new Response("<p>a</p>"));
+    const file = `${dir}/out.html`;
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        if (request.method === "GET") return failing();
+        return new Response(await request.text());
+      },
+    });
+    const start: Record<string, () => Promise<unknown>> = {
+      "Bun.write()": () => Bun.write(file, failing()),
+      "Bun.serve()": async () => (await fetch(server.url)).text(),
+      "fetch()": () => fetch(server.url, { method: "POST", body: failing().body }),
+      "Bun.spawn()": () =>
+        Bun.spawn({
+          cmd: [bunExe(), "-e", "await Bun.stdin.text()"],
+          env: bunEnv,
+          stdin: failing(),
+          stdout: "ignore",
+          stderr: "ignore",
+        }).exited,
+      "a clone": () => Bun.write(file, failing().clone()),
+      "a tee() branch": () => Bun.write(file, new Response(failing().body!.tee()[0])),
+    };
+    let result: string | undefined;
+    start[consumer]().then(
+      value => (result = `ended: ${value}`),
+      error => (result = `failed: ${error.message}`),
+    );
+    for (let i = 0; i < 400 && result === undefined; i++) {
+      Bun.gc(true);
+      await Bun.sleep(5);
+    }
+    if (consumer === "Bun.spawn()") expect(result).toBe("ended: 0");
+    else if (consumer === "Bun.serve()") expect(result).toStartWith("failed: ");
+    else expect(result).toContain("will never settle");
+  },
+);
+
+describe.concurrent("a handler still waits when its realm is collected", () => {
+  const page = `const page = Buffer.alloc(8192, "<p>one line</p>\\n").toString();`;
+  const collect = `for (let i = 0; i < 4; i++) { Bun.gc(true); await Bun.sleep(5); }`;
+  async function expectToPass(dir: string, args: string[]) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      cwd: dir,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  }
+
+  test.each([
+    ["an unread Response", "rewriter.transform(new Response(page));"],
+    ["a page written to a new file", `Bun.write("new.html", rewriter.transform(new Response(page))).catch(() => {});`],
+    [
+      "a page written onto its own file",
+      `fs.writeFileSync("page.html", page);
+       Bun.write("page.html", rewriter.transform(new Response(Bun.file("page.html")))).catch(() => {});`,
+    ],
+  ])("a file of bun test --isolate that has ended: %s", async (_, start) => {
+    using dir = tempDir("hr-realm-isolate", {
+      "a.test.ts": `
+        import { test } from "bun:test";
+        import fs from "node:fs";
+        test("starts", async () => {
+          ${page}
+          const at = Promise.withResolvers<void>();
+          const rewriter = new HTMLRewriter().onDocument({ async end() { at.resolve(); await new Promise(() => {}); } });
+          ${start}
+          await at.promise;
+        });
+      `,
+      "b.test.ts": `import { test } from "bun:test"; test("collects", async () => { ${collect} });`,
+    });
+    await expectToPass(String(dir), ["test", "--isolate", "./a.test.ts", "./b.test.ts"]);
+  });
+
+  test.each(["onDocument({ end: wait })", `on("p", { element: wait })`])("a ShadowRealm: %s", async handler => {
+    const inside = `(isWaiting => {
+      ${page}
+      const wait = async () => { isWaiting(); await new Promise(() => {}); };
+      new HTMLRewriter().${handler}.transform(new Response(page));
+    })`;
+    using dir = tempDir("hr-realm-shadow", {
+      "main.mjs": `
+        const start = ${JSON.stringify(inside)};
+        for (let i = 0; i < 8; i++) {
+          await new Promise(resolve => new ShadowRealm().evaluate(start)(() => resolve()));
+        }
+        ${collect}
+      `,
+    });
+    await expectToPass(String(dir), ["main.mjs"]);
+  });
+});
+
 // The abandon path with a realized output stream. Holding the reader keeps
 // the Transform cell reachable (reader -> stream -> NewSource `owner` slot),
 // so collecting the cell cannot be what detects the dead handler promise:

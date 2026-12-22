@@ -382,6 +382,8 @@ pub struct Program<'s> {
     serial_variances: Guarded<FxHashMap<Sym, &'s [u8]>>,
     /// The symbols whose variances were measured in a cycle of several symbols, each with a hash of its name.
     variances_of_cycles: Guarded<FxHashMap<Sym, u64>>,
+    /// The rank of the first file whose task has visited the initializer. See `is_initializer_visited`.
+    ranks_of_bodiless_initializers: Guarded<FxHashMap<(FileId, ExprId), u32>>,
     /// See `Checker::measures_again`.
     variances_of_discarded_visits: Guarded<FxHashMap<Sym, FileId>>,
     /// See `commit`.
@@ -992,6 +994,7 @@ impl<'s> Program<'s> {
             session,
             serial_variances: Guarded::default(),
             variances_of_cycles: Guarded::default(),
+            ranks_of_bodiless_initializers: Guarded::default(),
             variances_of_discarded_visits: Guarded::default(),
             commits: commit::Commits::new_in(session.arena())
                 .for_files(files.ranks(), session.arena()),
@@ -1144,6 +1147,7 @@ impl<'s> Program<'s> {
         *self.serial_variances.get_mut() = FxHashMap::default();
         *self.instantiated_below_import_type_arguments.get_mut() = Default::default();
         *self.variances_of_cycles.get_mut() = Default::default();
+        *self.ranks_of_bodiless_initializers.get_mut() = FxHashMap::default();
         *self.variances_of_discarded_visits.get_mut() = FxHashMap::default();
         *self.properties_referenced_before.get_mut() = Default::default();
         *self.imports_referenced_before.get_mut() = Default::default();
@@ -1416,6 +1420,7 @@ impl<'s> Program<'s> {
             refused_instantiations: Vec::new(),
             leaves_depth_limit_unreported: false,
             answers_lowering: false,
+            first_instantiation_count: 0,
             reads_types_alone: false,
             recursive_conditionals: Default::default(),
             refused_instantiations_tried: Default::default(),
@@ -1449,6 +1454,8 @@ impl<'s> Program<'s> {
             variances_in_progress: Vec::new(),
             variances_marked_empty: Vec::new(),
             suspended_variances: Vec::new(),
+            open_variances_of_restart: Vec::new(),
+            variance_restarts_ended: 0,
             unfinished_measurements: Vec::new(),
             last_measurement_cycle: MeasurementCycle::default(),
             has_uncommitted_measurement_cycle: false,
@@ -1678,6 +1685,7 @@ impl<'s> Program<'s> {
             import_types_with_arguments: Vec::new(),
             names_resolved_on_demand: Vec::new(),
             unvisited_type_nodes: Vec::new(),
+            unvisited_initializers: Vec::new(),
             checked_with_contextual_type: Vec::new(),
             contextual_signatures_at_check: Vec::new(),
             call_resolution_errors: None,
@@ -1707,6 +1715,7 @@ impl<'s> Program<'s> {
             resolved_meanwhile: Vec::new(),
             calls_with_own_instantiation: Vec::new(),
             last_call_outcome: call::CallOutcome::Chosen,
+            is_callee_any: false,
             call_resolution_stack: Vec::new(),
             recursive_call_resolutions: 0,
             resolved_meanwhile_of_class: [0; 256],
@@ -2584,6 +2593,9 @@ struct QueryFrame {
     keeps_reported: bool,
     /// Something was reported while it was the innermost one.
     has_reported: bool,
+    /// An error in another file than the visited one was discarded while it was the innermost one. The check of that file reports
+    /// it, so it has to get there again.
+    has_lost_error_of_other_file: bool,
     /// It's `left_frame`, and something that was reported under it hadn't been discarded when it was left.
     is_left_with_errors: bool,
     /// `getNarrowableTypeForReference` reached `isConstraintPosition` under it, so whether the
@@ -2616,6 +2628,7 @@ impl QueryFrame {
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
+            has_lost_error_of_other_file: false,
             is_left_with_errors: false,
             may_substitute_constraints: false,
             is_quick_type: false,
@@ -3565,6 +3578,8 @@ pub struct Checker<'p, 's> {
     leaves_depth_limit_unreported: bool,
     /// `with_queries` is in progress.
     answers_lowering: bool,
+    /// What `instantiation_count` begins with at each statement. See `leave_fewer_instantiations`.
+    first_instantiation_count: u32,
     /// Nobody holds what is found against tsgo's list, TS2563 least of all: a walk of the flow need not go as deep as tsgo's. So while `with_queries` is in
     /// progress, and where a build checks a file whole.
     reads_types_alone: bool,
@@ -3598,6 +3613,9 @@ pub struct Checker<'p, 's> {
     variances_marked_empty: Vec<Sym>,
     /// Measurements suspended by a restart. Their marker types still count as marker types.
     suspended_variances: Vec<Sym>,
+    /// What the restarts in progress have measured with a symbol that read as empty.
+    open_variances_of_restart: Vec<(Sym, &'s [u8])>,
+    variance_restarts_ended: u64,
     unfinished_measurements: Vec<UnfinishedMeasurement>,
     last_measurement_cycle: MeasurementCycle,
     has_uncommitted_measurement_cycle: bool,
@@ -3745,6 +3763,8 @@ pub struct Checker<'p, 's> {
     /// The type nodes in the type arguments of import types in the file being checked whose members or signature are only
     /// resolved if something needs them.
     unvisited_type_nodes: Vec<TypeNodeId>,
+    /// Those that are initializers of parameters of functions without a body.
+    unvisited_initializers: Vec<ExprId>,
     /// The initializers in the parameters of functions without a body that `getTypeFromBindingElement`
     /// has checked. `checkExpressionWithContextualType` doesn't store a type, and with a type parameter in scope nothing
     /// else does either.
@@ -3991,6 +4011,9 @@ pub struct Checker<'p, 's> {
     calls_with_own_instantiation: Vec<(FileId, ExprId)>,
     /// How the last `resolve_call` got the signature it returned.
     last_call_outcome: call::CallOutcome,
+    /// True if `resolve_call_or_new` has just resolved a call whose callee is `any`. A callee of the type `Function` can
+    /// be called without a signature as well, but it's checked like any other.
+    is_callee_any: bool,
     /// `callResolutionStack`. The flag is for a decorator, which is another node than its expression.
     call_resolution_stack: Vec<(FileId, ExprId, bool)>,
     /// How many entries of `call_resolution_stack` have the same call below them (`recursiveResolution`).
@@ -4592,6 +4615,7 @@ impl<'p, 's> Checker<'p, 's> {
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
+            has_lost_error_of_other_file: false,
             is_left_with_errors: false,
             may_substitute_constraints: false,
             is_quick_type: false,
@@ -7313,6 +7337,10 @@ impl<'p, 's> Checker<'p, 's> {
             self.mark_tainted_from(0);
             return TypeId::ERROR;
         }
+        // With 5,000,000, tsgo might not get to the limit here. An earlier statement has the error.
+        if self.first_instantiation_count != 0 && self.instantiation_count >= 5_000_000 {
+            return TypeId::ERROR;
+        }
         let names = self.circular_type_names();
         let (code, names) = match &names[..] {
             [] => {
@@ -7398,8 +7426,30 @@ impl<'p, 's> Checker<'p, 's> {
     /// `c.instantiationCount = 0`. A discarded task stays at the limit (see `instantiation_too_deep`).
     #[inline]
     pub(super) fn reset_instantiation_count(&mut self) {
+        if self.instantiation_count >= 5_000_000 && !self.task.was_discarded() {
+            self.leave_fewer_instantiations();
+        }
+        self.restart_instantiation_count();
+    }
+
+    /// The same for a caller that puts the count back, so the statement around it isn't over.
+    #[inline]
+    pub(super) fn restart_instantiation_count(&mut self) {
         if !self.task.was_discarded() {
-            self.instantiation_count = 0;
+            self.instantiation_count = self.first_instantiation_count;
+        }
+    }
+
+    /// Call after a statement that has used up its instantiations. tsgo computes 5,000,000 again for each call whose type
+    /// doesn't end, only to get the error type. In a build, the statements of the file that follow get half as many, down to
+    /// `FEWEST`. So all of them together cost about as much as two statements.
+    #[cold]
+    #[inline(never)]
+    fn leave_fewer_instantiations(&mut self) {
+        const FEWEST: u32 = 50_000;
+        if self.files().is_compile_build() {
+            let left = 5_000_000 - self.first_instantiation_count;
+            self.first_instantiation_count = 5_000_000 - (left / 2).max(FEWEST);
         }
     }
 
@@ -8214,12 +8264,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Returns permission to store the result of the query that `leave` has just returned `Err` for, because it depends on
     /// resolutions in progress. It's for a result that tsgo assigns anyway. `None` if a limit, a rejected query, a barrier or a
-    /// loop has changed the result.
+    /// loop has changed the result, or if the check of another file has to compute it again to report an error.
     #[cold]
     #[inline(never)]
     fn stored_in_cycle(&self) -> Option<Stored> {
         let frame = self.left_frame.as_ref()?;
-        match frame.incomplete_flow {
+        match frame.incomplete_flow || frame.has_lost_error_of_other_file {
             true => None,
             false => self.stored_in_cycle_since(frame.serial),
         }

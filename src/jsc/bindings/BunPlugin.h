@@ -130,6 +130,8 @@ public:
             unsigned rank { 0 };
         };
         Vector<WaitingModuleMock> waitingModuleMocks = {};
+        // What mock.module() and the like returned for the async factories that the running test file started over loaded modules.
+        Vector<JSC::Strong<JSC::JSPromise>> modulePatches = {};
         struct ModuleMockWithTurn {
             JSC::Strong<JSC::JSObject> mock;
             String load;
@@ -153,6 +155,14 @@ public:
         WTF::HashMap<String, JSC::Strong<JSC::JSObject>> loadRootFetches = {};
         // Preload mocks that the running test file replaced or removed. Restored when the file ends.
         Vector<JSC::Strong<JSC::JSObject>> displacedPreloadModuleMocks = {};
+        // See Bun::saveBuiltinExport().
+        struct SavedBuiltinExport {
+            JSC::Strong<JSC::JSCell> record;
+            JSC::Identifier name;
+            // Empty while nothing has read the export: see Bun::builtinExportIfRead().
+            JSC::Strong<JSC::Unknown> value;
+        };
+        Vector<SavedBuiltinExport> savedBuiltinExports = {};
         // Modules a preload loaded that the running test file evicted. Restored when the file ends.
         WTF::HashMap<String, JSC::Strong<JSC::JSCell>> evictedPreloadModules = {};
         WTF::HashMap<String, JSC::Strong<JSC::JSCell>> evictedPreloadCommonJSModules = {};
@@ -190,6 +200,7 @@ public:
 
         struct Matches {
             JSC::JSString* path { nullptr };
+            JSC::JSString* pathNamespace { nullptr };
             JSC::MarkedArgumentBuffer callbacks;
             size_t next { 0 };
             // Null if the load has an import attribute: the loader keeps such modules under another key.
@@ -254,6 +265,8 @@ public:
         JSC::JSObject* findRequiredModule(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
 
         JSC::JSValue run(JSC::JSGlobalObject* globalObject, const String& key, Matches& matches);
+        // What a callback gets as `namespace`.
+        static JSC::JSString* namespaceOf(JSC::VM& vm, const String& key);
         // Calls callbacks while `answer` is null or undefined. Returns an object, a pending or rejected promise, or empty if all declined.
         static JSC::JSValue ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSC::JSValue answer);
 
@@ -273,6 +286,7 @@ public:
             displacedPreloadModuleMocks.clear();
             runningModuleMocks.clear();
             waitingModuleMocks.clear();
+            modulePatches.clear();
             moduleMocksWithTurn.clear();
             modulesGivenTimeToRequestImports.clear();
             loadRoots.clear();
@@ -302,9 +316,14 @@ public:
 #endif
         }
 
+        // When a test file ends that has its own global object or module graph. Every Strong handle here would keep that alive.
         void clear()
         {
             clearKeepingBodyMocks();
+            // Bun.plugin.clearAll() keeps these: spies stay installed, and the preloads don't run again.
+            savedBuiltinExports.clear();
+            evictedPreloadModules.clear();
+            evictedPreloadCommonJSModules.clear();
 #if ENABLE(AOT)
             bodyMocks.clear();
             bodyMocksByFile.clear();
@@ -456,6 +475,9 @@ class JSModuleNamespaceObject;
 class JSSourceCode;
 }
 
+// Whether the body of a module that is running, or waits at a top-level await, has called it, or has called what calls it.
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsCalledByRunningModule);
+
 namespace Bun {
 JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock, Zig::BunPlugin::OnLoad::Matches& onLoad);
 JSC::JSValue findModuleMock(Zig::GlobalObject*, const BunString* specifier);
@@ -467,6 +489,8 @@ bool isModuleMockInUse(Zig::GlobalObject*, JSC::JSObject* moduleMock);
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock);
 // Whether `defaultValue`, from the factory's object, is the `default` of the module itself, which the factory has loaded.
 bool hasDefaultOfOriginal(Zig::GlobalObject*, JSC::JSObject* moduleMock, JSC::JSValue defaultValue);
+// `{ ...require("node:zlib"), name: mock }` lacks `Z_SYNC_FLUSH`, which isn't enumerable. Gives such names to the factory's object, not enumerable either.
+void addHiddenNamesOfDefault(Zig::GlobalObject*, JSC::JSObject* factoryResult, JSC::JSValue defaultValue);
 // The factory is an async function that is running, or that nothing has called. require() can't wait for it, and calling it
 // from there would make the test file the file of a running factory, whose own import of the module gets the original.
 bool hasModuleMockUnsettledAsyncFactory(JSC::JSObject* moduleMock);
@@ -499,6 +523,8 @@ JSC::JSObject* objectHoldingExportOfModuleMock(JSC::JSGlobalObject*, JSC::JSModu
 // The same for the namespace object of a compiled module. Null for any other object.
 JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject*, JSC::JSObject* moduleNamespace, const JSC::Identifier& name);
 #endif
+// Call this before a spy or a mock takes the place of an export, which may be one that the module passes on from a built-in module.
+void saveBuiltinExport(Zig::GlobalObject*, JSC::JSModuleNamespaceObject*, const JSC::Identifier& name);
 // Flushes modulesToEvictOnceLoaded after a synchronous load. Does nothing inside an outer synchronous load.
 void evictModulesThatHaveLoaded(Zig::GlobalObject*);
 void evictModuleThatNothingFetches(Zig::GlobalObject*, const JSC::Identifier& key);

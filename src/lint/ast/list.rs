@@ -130,19 +130,34 @@ impl<'a, T: Handle<'a>> List<'a, T> {
     }
 }
 
-/// For a list whose elements are in source order and don't overlap. Each lookup is O(log n).
+/// For a list whose elements, except for the synthetic ones, are in source order and don't overlap. Each lookup is
+/// O(log n).
 impl<'a, T: Handle<'a> + Spanned> List<'a, T> {
     /// The number of elements that start at or before `offset`, including the synthetic ones that iteration skips.
     fn count_until(self, offset: u32) -> u32 {
         let (mut from, mut to) = (0, self.len);
         while from < to {
             let middle = from + (to - from) / 2;
-            match self.at(middle).span().start <= offset {
+            let mut it = self.at(middle);
+            if self.file.has_synthetic_nodes() {
+                it = self.holder_of_synthetic(middle).unwrap_or(it);
+            }
+            match it.span().start <= offset {
                 true => from = middle + 1,
                 false => to = middle,
             }
         }
         from
+    }
+
+    /// A synthetic element comes right before the one that has its comment, but the comment can be anywhere in that one:
+    /// `const a = 1, /** @typedef {string} T */ b = 2`. Returns the element with the comment of the one at `i`, or the one
+    /// at `i` itself if it isn't synthetic. `None` for a comment at the end, which no element has.
+    #[inline(never)]
+    fn holder_of_synthetic(self, i: u32) -> Option<T> {
+        (i..self.len)
+            .map(|i| self.at(i))
+            .find(|it| !it.is_synthetic())
     }
 
     /// The whole list, or if it's long and `offset` is given, only the last element that starts at or before `offset`.

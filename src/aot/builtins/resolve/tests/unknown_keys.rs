@@ -733,7 +733,7 @@ fn tested_evaluator_evaluates_nothing() {
 fn function_constructor_may_evaluate_source() {
     let may_evaluate = |source: &str| {
         with_case(PROGRAM, source, |case| {
-            case.resolved.may_call_unnamed_evaluator(case.hir)
+            case.resolved.may_call_unnamed_evaluator()
         })
     };
     for source in [

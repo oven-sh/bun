@@ -61,6 +61,21 @@ test("custom require extension overwrite default loader with other default loade
     require.extensions[".js"] = original;
   }
 });
+test("the loader of .js strips the types of a TypeScript file, assigned or called for it", () => {
+  const code = `const value: number = (1 as number)!;\nmodule.exports = { value };\n`;
+  using dir = tempDir("extensions-js-for-ts", { "assigned.ts": code, "called.cts": code });
+  const { ".js": js, ".ts": ts, ".cts": cts } = require.extensions;
+  try {
+    require.extensions[".ts"] = js!;
+    require.extensions[".cts"] = (module, filename) => js!(module, filename);
+    for (const name of ["assigned.ts", "called.cts"]) {
+      expect(require(path.join(String(dir), name))).toEqual({ value: 1 });
+    }
+  } finally {
+    require.extensions[".ts"] = ts;
+    require.extensions[".cts"] = cts;
+  }
+});
 test("test that assigning properties weirdly wont do anything bad", () => {
   const original = require.extensions[".js"];
   try {
@@ -371,6 +386,114 @@ test.concurrent.each([".js", ".json", ".ts", ".mjs", ".mts", ".cts"])(
       exitCode: 0,
       signalCode: null,
     });
+  },
+);
+
+test.concurrent("a handler that the same statement installs again and again", async () => {
+  using dir = tempDir("extensions-installed-again", {
+    "a.js": "",
+    "b.js": "",
+    "c.js": "",
+    "main.cjs": `
+      const log = [];
+      const original = require.extensions[".js"];
+      const handler = name => (module, filename) => {
+        log.push(name + " " + require("path").basename(filename));
+        original(module, filename);
+      };
+      const setHandler = loader => {
+        require.extensions[".js"] = loader;
+      };
+      for (const [name, file] of [["first", "./a.js"], ["second", "./b.js"]]) {
+        setHandler(handler(name));
+        require(file);
+        setHandler(original);
+      }
+      require("./c.js");
+      console.log(log.join());
+    `,
+  });
+  expect(await bunRun(path.join(String(dir), "main.cjs"))).toEqual({
+    stdout: "first a.js,second b.js",
+    stderr: "",
+    exitCode: 0,
+    signalCode: null,
+  });
+});
+
+test.concurrent(
+  "require() and module.require() call what was stored in module.require before the file runs",
+  async () => {
+    using dir = tempDir("extensions-stored-require", {
+      "value.js": `module.exports = "real";`,
+      "reads.js": `
+      exports.plain = require("./value.js");
+      exports.viaModule = module.require("./value.js");
+      exports.later = () => require("./value.js");
+      exports.properties = [typeof require.resolve, typeof require.cache, typeof require.extensions, typeof require.main].join();
+          `,
+      "main.cjs": `
+      const Module = require("module");
+      const file = require.resolve("./reads.js");
+      const original = require.extensions[".js"];
+      function load(change) {
+        require.extensions[".js"] = (module, filename) => {
+          change(module);
+          original(module, filename);
+        };
+        delete require.cache[file];
+        try {
+          return require("./reads.js");
+        } catch (error) {
+          return error.name;
+        } finally {
+          require.extensions[".js"] = original;
+        }
+      }
+      const show = (name, { plain, viaModule, later, properties }) =>
+        console.log(name, plain, viaModule, later(), properties);
+
+      show("untouched", load(() => {}));
+      show("stub", load(module => (module.require = name => "stub of " + name)));
+      show("wrapper", load(module => {
+        const replaced = module.require;
+        module.require = function (name) {
+          return replaced.apply(this, arguments) + " through a wrapper with " + arguments.length + " argument, " + (this === module);
+        };
+      }));
+      show("getter", load(module => Object.defineProperty(module, "require", { get: () => name => "got for " + name })));
+      show("read-only", load(module => Object.defineProperty(module, "require", { value: name => "fixed for " + name })));
+      show("require of another file", load(module => (module.require = Module.createRequire(__filename))));
+      let held;
+      const replaced = load(module => {
+        held = module;
+        module.require = () => "before";
+      });
+      held.require = () => "after";
+      show("replaced", replaced);
+      console.log("undefined", load(module => (module.require = undefined)));
+
+      const made = new Module("/made.js", module);
+      made.require = name => "stub of " + name;
+      made._compile("module.exports = [require('fs'), module.require('path')]", "/made.js");
+      console.log("_compile", made.exports.join());
+    `,
+    });
+    const { stdout, ...rest } = await bunRun(path.join(String(dir), "main.cjs"));
+    const own = "function,object,object,object";
+    const wrapped = "real through a wrapper with 1 argument, true";
+    expect(stdout.split("\n")).toEqual([
+      `untouched real real real ${own}`,
+      `stub stub of ./value.js stub of ./value.js stub of ./value.js ${own}`,
+      `wrapper ${wrapped} ${wrapped} ${wrapped} ${own}`,
+      `getter got for ./value.js got for ./value.js got for ./value.js ${own}`,
+      `read-only fixed for ./value.js fixed for ./value.js fixed for ./value.js ${own}`,
+      `require of another file real real real ${own}`,
+      `replaced before before after ${own}`,
+      "undefined TypeError",
+      "_compile stub of fs,stub of path",
+    ]);
+    expect(rest).toEqual({ stderr: "", exitCode: 0, signalCode: null });
   },
 );
 

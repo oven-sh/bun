@@ -1369,6 +1369,8 @@ mod spawn_process_body {
                 result => result.map(Some).map_err(map_win32_error),
             }
         };
+        // Those of `Stdio::Path`, with the index of the descriptor.
+        let mut files: Vec<(usize, bun_sys::File)> = Vec::new();
         let mut descriptors = Vec::with_capacity(fd_count);
         let mut pipes = Vec::with_capacity(fd_count);
         let mut has_inherited_fd = false;
@@ -1446,23 +1448,43 @@ mod spawn_process_body {
                     has_inherited_fd = true;
                     duplicate_fd(*fd)?
                 }
+                (Stdio::Path(_), _)
+                    if index == 2
+                        && options.shares_output_file()
+                        && let Some((1, file)) = files.last() =>
+                {
+                    duplicate_fd(file.fd())?
+                }
                 (Stdio::Path(path), _) => {
                     has_inherited_fd = true;
-                    let access = match index {
+                    let flags = match index {
                         0 => O::RDONLY,
-                        1 | 2 => O::WRONLY,
-                        _ => O::RDWR,
+                        1 | 2 => O::WRONLY | O::CREAT,
+                        _ => O::RDWR | O::CREAT,
                     };
                     let path = bun_core::ZBox::from_bytes(path);
-                    duplicate_fd(bun_sys::File::open(&path, access | O::CREAT, 0o644)?.fd())?
+                    let blame = |err: bun_sys::Error| err.with_path(path.as_bytes());
+                    let file = bun_sys::File::open(&path, flags, 0o644).map_err(blame)?;
+                    if index == 0
+                        && let Ok(stat) = file.stat()
+                        && bun_sys::S::ISDIR(stat.st_mode as _)
+                    {
+                        let err = bun_sys::Error::from_code(bun_sys::E::EISDIR, bun_sys::Tag::read);
+                        return Err(blame(err));
+                    }
+                    let descriptor = duplicate_fd(file.fd())?;
+                    files.push((index, file));
+                    descriptor
                 }
             };
             descriptors.push(descriptor);
             pipes.push(pipe);
         }
 
+        let files_to_empty = options.files_to_empty(files);
         let options = windows_process::Options {
             descriptors: &descriptors,
+            files_to_empty: &files_to_empty,
             inherited_handles: options.inherited_handles,
             console: match options.pseudoconsole {
                 Some(console) => Console::Pseudo(console),

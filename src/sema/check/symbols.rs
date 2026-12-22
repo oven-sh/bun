@@ -3472,12 +3472,22 @@ impl<'p, 's> Checker<'p, 's> {
         e: ExprId,
         check_mode: Option<CheckMode>,
     ) -> TypeId {
+        self.declaration_initializer(file, e, check_mode).0
+    }
+
+    /// `type_of_declaration_initializer_ex`. Also returns whether `e` itself was checked, which its quick type doesn't need.
+    fn declaration_initializer(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        check_mode: Option<CheckMode>,
+    ) -> (TypeId, bool) {
         // For an assertion no expression is checked at all, so `c.currentNode` doesn't change.
         if e.is_some()
             && matches!(self.hir(file)[e].kind, ExprKind::As { .. })
             && let Some(quick) = self.quick_type_of_expr(file, e)
         {
-            return quick;
+            return (quick, false);
         }
         if e.is_some()
             && matches!(
@@ -3520,7 +3530,7 @@ impl<'p, 's> Checker<'p, 's> {
                 .position(|it| it.quick_type_frame == at)
                 .map(|it| self.initializers_checked_inside.swap_remove(it));
             if let Some(quick) = quick {
-                return quick;
+                return (quick, false);
             }
             if let Some(checked_inside) = checked_inside
                 && self.enter(Query::Expr(file, e))
@@ -3550,11 +3560,11 @@ impl<'p, 's> Checker<'p, 's> {
                         self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);
                     }
                 }
-                return ty;
+                return (ty, true);
             }
         }
         let Some(check_mode) = check_mode else {
-            return self.type_of_expr(file, e);
+            return (self.type_of_expr(file, e), true);
         };
         // When nothing is being rechecked, no mode is carried, so `is_checked_type_only` tracks it
         // down from this node.
@@ -3569,7 +3579,7 @@ impl<'p, 's> Checker<'p, 's> {
             // No loop is being analyzed, so only the check outside is put back.
             self.check_expression_in_flow_loop(file, e, before);
             self.type_only_node = outside;
-            return ty;
+            return (ty, true);
         }
         let ty = check(self);
         // The second visit has the mode of the first, also if a recheck has led here.
@@ -3581,7 +3591,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.flow_loop_checks.pop();
         self.mode_of_recheck = mode_outside;
         self.type_only_node = outside;
-        ty
+        (ty, true)
     }
 
     /// `getQuickTypeOfExpression` checks the callee of `e`. The argument is from before the quick type.
@@ -4053,7 +4063,7 @@ impl<'p, 's> Checker<'p, 's> {
             // `CheckModeRestBindingElement`: for `...rest` the initializer is checked again,
             // without the pattern causing a type parameter to be abandoned.
             PatParent::Var(d) if is_rest && hir[d].ty.is_none() && hir[d].init.is_some() => {
-                let ty = self.check_declaration_initializer_for_rest(file, hir[d].init);
+                let (ty, _) = self.check_declaration_initializer_for_rest(file, hir[d].init);
                 self.widen_type_inferred_from_initializer(file, parent, ty)
             }
             // A declaration whose name is a pattern has no symbol, and `getQuickTypeOfExpression` doesn't store the type
@@ -5204,10 +5214,13 @@ impl<'p, 's> Checker<'p, 's> {
         check_mode: CheckMode,
     ) -> TypeId {
         let param = &self.hir(file)[p];
-        let ty = match check_mode.contains(CheckMode::REST_BINDING_ELEMENT) {
+        let (ty, is_visited) = match check_mode.contains(CheckMode::REST_BINDING_ELEMENT) {
             true => self.check_declaration_initializer_for_rest(file, param.default),
-            false => self.type_of_declaration_initializer(file, param.default),
+            false => self.declaration_initializer(file, param.default, None),
         };
+        if is_visited {
+            self.note_initializer_visited(file, p);
+        }
         let ty = self.padded_for_pattern(file, param.pat, ty);
         let widened = self.get_widened_literal_type_for_initializer(file, param.pat, ty);
         if let Some(any) = self.implicit_any_of_empty_literal(file, widened) {

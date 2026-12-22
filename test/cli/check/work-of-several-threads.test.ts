@@ -34,11 +34,13 @@ async function check(files: Record<string, string>, threads: number) {
 }
 
 // A call has the type of a union of all that the function returns, each member compared with the others.
-const returns = Array.from(
-  { length: 400 },
-  (_, i) => `  if (n === ${i}) return { name: "n${i}", size: n, next: { p${i}: ${i} } };`,
-);
-const costly = `export function costly(n: number) {\n${returns.join("\n")}\n  return null;\n}\n`;
+const returning = (name: string, count: number) => {
+  const returns = Array.from(
+    { length: count },
+    (_, i) => `  if (n === ${i}) return { name: "n${i}", size: n, next: { ${name}${i}: ${i} } };`,
+  );
+  return `export function ${name}(n: number) {\n${returns.join("\n")}\n  return null;\n}\n`;
+};
 const callers = Object.fromEntries(
   Array.from({ length: 16 }, (_, i) => [
     `caller${i + 10}.ts`,
@@ -48,26 +50,31 @@ const callers = Object.fromEntries(
 
 // Without it, 16 threads took 30 times the processor time of one. With it they take twice as much.
 test.each([
-  ["", {}],
-  [", beside an unchecked file", { "unchecked.ts": "// @ts-nocheck\nexport {};\n" }],
-])("16 threads work out the type of a function that 16 files call about as often as one%s", async (_, others) => {
-  const files = { "costly.ts": costly, ...callers, ...others };
-  const one = await check(files, 1);
-  expect({ errors: one.errors, exitCode: one.exitCode }).toEqual({
-    errors: Object.keys(callers).map(file =>
-      expect.stringContaining(
-        `${file}(2,14): error TS2322: Type 'string | undefined' is not assignable to type 'number`,
+  ["", returning("costly", 400), {}],
+  // The check of the file itself gets to the function after one of the callers, whose last statement is the call.
+  [", first in one of them", `${returning("before", 200)}${returning("costly", 600)}`, {}],
+  [", beside an unchecked file", returning("costly", 400), { "unchecked.ts": "// @ts-nocheck\nexport {};\n" }],
+])(
+  "16 threads work out the type of a function that 16 files call about as often as one%s",
+  async (_, costly, others) => {
+    const files = { "costly.ts": costly, ...callers, ...others };
+    const one = await check(files, 1);
+    expect({ errors: one.errors, exitCode: one.exitCode }).toEqual({
+      errors: Object.keys(callers).map(file =>
+        expect.stringContaining(
+          `${file}(2,14): error TS2322: Type 'string | undefined' is not assignable to type 'number`,
+        ),
       ),
-    ),
-    exitCode: 1,
-  });
-  const several = () => check(files, 16);
-  let many = await several();
-  // A run on the slow cores of a processor that has two kinds takes more of it.
-  for (let run = 1; run < 4 && many.milliseconds / one.milliseconds >= 5; run++) many = await several();
-  expect(many.errors).toEqual(one.errors);
-  expect(many.milliseconds / one.milliseconds).toBeLessThan(5);
-});
+      exitCode: 1,
+    });
+    const several = () => check(files, 16);
+    let many = await several();
+    // A run on the slow cores of a processor that has two kinds takes more of it.
+    for (let run = 1; run < 4 && many.milliseconds / one.milliseconds >= 5; run++) many = await several();
+    expect(many.errors).toEqual(one.errors);
+    expect(many.milliseconds / one.milliseconds).toBeLessThan(5);
+  },
+);
 
 test.concurrent.each([
   ["string[] | Own[]", "map(it => it)"],

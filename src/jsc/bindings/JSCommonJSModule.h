@@ -162,6 +162,7 @@ public:
         JSC::JSString* key,
         JSValue exportsObject, bool hasEvaluated, JSValue parent);
 
+    bool isOwnRequireFunction(Zig::GlobalObject*, JSC::JSValue) const;
     static JSObject* createBoundRequireFunction(VM& vm, JSGlobalObject* lexicalGlobalObject, const WTF::String& pathString, JSModuleGraph* = nullptr, JSCommonJSModule* requestingModule = nullptr);
     JSModuleGraph* moduleGraph() const { return m_moduleGraph.get(); }
     void setModuleGraph(JSC::VM&, JSModuleGraph*);
@@ -260,6 +261,7 @@ inline bool hasCommonJSExtension(WTF::StringView path)
 // run the file before: then the import has nothing to run again.
 bool hasRunAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
 bool isRunningAsCommonJS(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key);
+bool isRunningCommonJSFile(Zig::GlobalObject*, JSC::JSModuleLoader*);
 
 class RequireResolveFunctionPrototype final : public JSC::JSNonFinalObject {
 public:

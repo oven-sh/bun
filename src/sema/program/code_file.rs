@@ -10,7 +10,9 @@ use crate::file_analysis::{
 use crate::fold::{Constant, Decisions, FoldInputs, StoredByMocks};
 use crate::hir_from_data::HostValue;
 use crate::import_sites::{AutomaticJsx, JsxMode, find_exported_requires};
-use crate::module_format::{DeclaredModuleType, ModuleFormat, find_format_by_syntax};
+use crate::module_format::{
+    DeclaredModuleType, EsmSyntax, ModuleFormat, file_esm_syntax, find_format_by_syntax,
+};
 use crate::resolve::{
     CodeImportForm, CodeImportKind, CodeParseRequest, CodeRequest, CodeResolution,
     EarlyTransformRequest, HostPayload, HostResolution, JsDocComments, JsxRuntime, JsxSettings,
@@ -117,6 +119,8 @@ pub(super) fn load_code_file<'s, 'r>(
         tree.hir.text = std::mem::take(&mut tree.text);
     }
     let (bound, analyzed) = analyze(context, arena, key, settings, stored_by_mocks, &mut tree);
+    tree.hir.keeps_module_require =
+        keeps_module_require(&tree.hir, analyzed.analysis.module_format);
     if !tree.request.options.keeps_comments {
         let words = crate::import_sites::MockWordsInText::of(&tree.hir.text);
         let is_read_later = |comment: &[u8]| words.may_be_spelled_in(comment);
@@ -285,6 +289,8 @@ pub(super) fn analyze_code_file_again<'s, 'r>(
         arena,
     )?;
     code.analyzed.analysis = analysis;
+    parse.hir.keeps_module_require =
+        keeps_module_require(&parse.hir, code.analyzed.analysis.module_format);
     match has_same_import_sites {
         true => code.forget_implied(),
         false => {
@@ -362,6 +368,13 @@ fn accept_tree<'s, 'r>(
         payload,
         request,
     }
+}
+
+/// The `module` of a CommonJS file has a `require`, which a test may have replaced.
+fn keeps_module_require(hir: &hir::File<'_>, format: ModuleFormat) -> bool {
+    hir.runs_beside_loader
+        && format == ModuleFormat::CommonJs
+        && file_esm_syntax(hir) == EsmSyntax::None
 }
 
 fn declared_module_type_of(
@@ -491,7 +504,6 @@ fn analyze<'s, 'r>(
 #[derive(Default)]
 struct ChangesMade {
     has_settled_evals: bool,
-    has_exported_names: bool,
     copies: CopiesMade,
 }
 
@@ -526,22 +538,6 @@ impl<'s> ChangesOfHost<'_, '_, 's, '_> {
         }
         hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), self.arena);
         true
-    }
-
-    fn export_stored_names(
-        &mut self,
-        hir: &mut hir::File<'s>,
-        bound: &Bound<'s>,
-        decisions: &Decisions<'s>,
-    ) -> bool {
-        if self.made.has_exported_names || find_format_by_syntax(hir) != Some(ModuleFormat::Esm) {
-            return false;
-        }
-        let CodeLoadContext { host, atoms, .. } = self.context;
-        let change =
-            host.export_stored_names(self.arena, atoms, hir, bound, decisions, self.payload);
-        self.made.has_exported_names = change != TreeChange::ChangedAndUnfinished;
-        change != TreeChange::Unchanged
     }
 
     fn declare_constants(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
@@ -581,7 +577,7 @@ impl<'s> TreeChanges<'s> for ChangesOfHost<'_, '_, 's, '_> {
         bound: &Bound<'s>,
         decisions: &Decisions<'s>,
     ) -> bool {
-        if self.settle_evals(hir, bound) || self.export_stored_names(hir, bound, decisions) {
+        if self.settle_evals(hir, bound) {
             return true;
         }
         let has_declared = self.declare_constants(hir, bound);

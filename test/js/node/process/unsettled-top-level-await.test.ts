@@ -635,6 +635,33 @@ describe.concurrent("an unsettled top-level await in other kinds of entry", () =
   });
 });
 
+describe.concurrent("an unsettled top-level await in a Worker", () => {
+  const worker = `import { Worker } from "node:worker_threads";
+const worker = new Worker(new URL("./worker.mjs", import.meta.url));
+worker.on("error", error => console.log("error", error.message));
+worker.on("exit", code => console.log("exit", code));
+`;
+  const listener = (settle: string) => `let resolve, reject;
+process.once("beforeExit", () => { ${settle} });
+await new Promise((...settlers) => { [resolve, reject] = settlers; });
+setInterval(() => {}, 1e6).unref();
+`;
+  test.each([
+    ["nothing settles", dead, "exit 13\n"],
+    ["a 'beforeExit' listener rejects", listener(`reject(new Error("late"));`), "error late\nexit 1\n"],
+    [
+      "a 'beforeExit' listener rejects later, beside a timer",
+      listener(`setInterval(() => {}, 1e6); setTimeout(reject, 1, new Error("late"));`),
+      "error late\nexit 1\n",
+    ],
+    ["a 'beforeExit' listener settles", listener("resolve();"), "exit 0\n"],
+    ["a 'beforeExit' listener settles later", listener("setTimeout(resolve, 1);"), "exit 0\n"],
+  ])("that %s", async (_, source, stdout) => {
+    const result = await run({ "main.mjs": worker, "worker.mjs": source }, ["main.mjs"]);
+    expect({ stdout: result.stdout, exitCode: result.exitCode }).toEqual({ stdout, exitCode: 0 });
+  });
+});
+
 test("an unsettled top-level await under --hot sleeps until a file changes, and the file runs then", async () => {
   // The second one waits in another loop, because the load before it has ended.
   const sources = [

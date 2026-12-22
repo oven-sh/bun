@@ -1,50 +1,43 @@
 import { expect, test } from "bun:test";
-import { existsSync, promises } from "fs";
-import { bunEnv, bunExe } from "harness";
+import { existsSync } from "fs";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
 
-// This test is failing because of stdout/stderr being empty by the time the main thread exits
-// it's a legit bug in Bun.
-test.skip("webpack works", async () => {
-  await promises.rm(join(import.meta.dir, "dist"), { recursive: true, force: true });
-
-  const { exited } = Bun.spawn({
-    cmd: [bunExe(), "--bun", "webpack", "--mode=production", "--entry", "./test.js", "-o", "./dist/test1"],
+test("webpack works", async () => {
+  using dir = tempDir("webpack", {});
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--bun", "webpack", "--mode=production", "--entry", "./test.js", "-o", String(dir)],
     cwd: import.meta.dir,
     env: bunEnv,
-    stdio: ["inherit", "inherit", "inherit"],
+    stdout: "pipe",
+    stderr: "pipe",
   });
 
-  const exitCode = await exited;
-  await Bun.sleep(1000);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  expect(existsSync(join(import.meta.dir, "dist", "test1/main.js"))).toBe(true);
+  expect(stderr).toBe("");
+  expect(stdout).toContain("compiled successfully");
+  expect(existsSync(join(String(dir), "main.js"))).toBe(true);
   expect(exitCode).toBe(0);
-  await promises.rm(join(import.meta.dir, "dist"), { recursive: true, force: true });
 });
 
-// This test is failing because of stdout/stderr being empty by the time the main thread exits
-// it's a legit bug in Bun.
-test.skip("webpack --watch works", async () => {
-  await promises.rm(join(import.meta.dir, "dist"), { recursive: true, force: true });
-
-  const { exited, pid } = Bun.spawn({
-    cmd: [bunExe(), "--bun", "webpack", "--mode=development", "--entry", "./test.js", "-o", "./dist/test2", "--watch"],
+test("webpack --watch works", async () => {
+  using dir = tempDir("webpack-watch", {});
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--bun", "webpack", "--mode=development", "--entry", "./test.js", "-o", String(dir), "--watch"],
     cwd: import.meta.dir,
     env: bunEnv,
-    stdio: ["inherit", "inherit", "inherit"],
+    stdout: "pipe",
+    stderr: "inherit",
   });
 
-  var { promise, resolve, reject } = Promise.withResolvers();
-  Promise.race([exited.finally(() => {}), new Promise(resolve => setTimeout(resolve, 3000).unref())]).then(() => {
-    resolve(undefined);
-    try {
-      process.kill(pid, 1);
-    } catch (e) {}
-  }, reject);
-  await promise;
-  await exited;
+  let stdout = "";
+  for await (const chunk of proc.stdout.pipeThrough(new TextDecoderStream())) {
+    stdout += chunk;
+    if (stdout.includes("compiled")) break;
+  }
 
-  expect(existsSync(join(import.meta.dir, "dist", "test2/main.js"))).toBe(true);
-  await promises.rm(join(import.meta.dir, "dist"), { recursive: true, force: true });
-}, 8000);
+  expect(stdout).toContain("compiled successfully");
+  expect(existsSync(join(String(dir), "main.js"))).toBe(true);
+  expect(proc.exitCode).toBeNull();
+});

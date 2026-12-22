@@ -88,18 +88,23 @@ impl<'a> Owner<'a> {
     }
 
     /// Returns where a type annotation goes.
-    fn end_of_name(self, file: &File<'a>) -> u32 {
+    fn end_of_name(self, file: &'a File<'a>) -> u32 {
         match self {
             Owner::Var(decl) => decl.pat().span().end,
             Owner::Param(param) => param.pat().span().end,
-            Owner::Member(member) => match member.key() {
-                Some(key) => match key.kind() {
-                    // The token after the expression, as upstream.
-                    KeyKind::Computed(e) => skip_trivia(file.text(), e.span().end) + 1,
+            Owner::Member(member) => {
+                let Some(key) = member.key() else {
+                    return member.span().start;
+                };
+                let end = match key.kind() {
+                    // The `]`.
+                    KeyKind::Computed(e) => skip_trivia(file.text(), e.outer_span().end) + 1,
                     _ => key.span(file).end,
-                },
-                None => member.span().start,
-            },
+                };
+                // Upstream writes the type in front of the `?`.
+                let modifier = file.token_after(Span::empty(end)).filter(|it| it.is("?") || it.is("!"));
+                modifier.map_or(end, |it| it.end())
+            }
         }
     }
 }
@@ -191,14 +196,18 @@ impl Rule for ConsistentGenericConstructors {
             for comment in file.comments_in(annotation) {
                 if !type_args.contains(comment.span()) {
                     text.extend_from_slice(comment.text());
+                    if comment.text().starts_with(b"//") {
+                        text.push(b'\n');
+                    }
                 }
             }
             text.extend_from_slice(file.slice(type_args));
-            let after_callee = skip_trivia(file.text(), callee.span().end);
+            let end_of_callee = callee.outer_span().end;
+            let after_callee = skip_trivia(file.text(), end_of_callee);
             if file.text().get(after_callee as usize) != Some(&b'(') {
                 text.extend_from_slice(b"()");
             }
-            [fixer.remove(annotation), fixer.insert_after(callee, text)]
+            [fixer.remove(annotation), fixer.insert_after(Span::empty(end_of_callee), text)]
         });
     }
 }

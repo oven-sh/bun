@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 
 // Reading a sliced non-regular file blob (like stdin from a pipe) with a size
 // close to Blob.max_size used to overflow when computing the initial read
 // buffer capacity.
-test("Bun.stdin.slice(1).text() does not crash when stdin is a pipe", async () => {
+test("Bun.stdin.slice(1).text() skips the first byte of a pipe", async () => {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", `process.stdout.write(await Bun.stdin.slice(1).text());`],
     env: bunEnv,
@@ -18,8 +18,61 @@ test("Bun.stdin.slice(1).text() does not crash when stdin is a pipe", async () =
 
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
-  expect(stdout).toBe("hello world");
+  expect(stdout).toBe("ello world");
   expect(exitCode).toBe(0);
+});
+
+describe("a slice of a pipe is the part that was asked for, and leaves what is behind it", () => {
+  async function run(script: string, input: string) {
+    using dir = tempDir("stdin-slice", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      cwd: String(dir),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    proc.stdin.write(input);
+    await proc.stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  const input = Buffer.alloc(300_000, "0123456789abc").toString();
+  const slices = [[3], [3, 7], [0, 5], [100_000], [100_000, 299_000], [400_000], [400_000, 500_000], [5, 5]];
+  const readers = {
+    "text()": "await slice.text()",
+    "bytes()": "Buffer.from(await slice.bytes()).toString()",
+    "stream()": "await new Response(slice.stream()).text()",
+    "Bun.write()": `(await Bun.write("target", slice), await Bun.file("target").text())`,
+  };
+  for (const [name, read] of Object.entries(readers)) {
+    test.concurrent.each(slices.map(slice => [name, slice] as const))("%s of %j", async (_, slice) => {
+      const script = `
+        const slice = Bun.stdin.slice(${slice});
+        const part = ${read};
+        console.log(JSON.stringify([part, (await Bun.stdin.text()).length]));
+      `;
+      const [part, rest] = await run(script, input);
+      const expected = input.slice(...slice);
+      const [start, end = Infinity] = slice;
+      // Nothing is read for an empty slice.
+      const behind = start === end ? input.length : Math.max(0, input.length - end);
+      expect({ length: part.length, rest }).toEqual({ length: expected.length, rest: behind });
+      expect(part === expected).toBe(true);
+    });
+  }
+
+  test.concurrent.each([0, 3, 100_000])("json() behind %d bytes", async start => {
+    const json = `{"a":[1,2]}`;
+    const script = `
+      const value = await Bun.stdin.slice(${start}, ${start + json.length}).json();
+      console.log(JSON.stringify([value, await Bun.stdin.text()]));
+    `;
+    expect(await run(script, Buffer.alloc(start, "x") + json + "behind")).toEqual([{ a: [1, 2] }, "behind"]);
+  });
 });
 
 test("Bun.stdin.slice(0, N).text() caps reads at N bytes", async () => {

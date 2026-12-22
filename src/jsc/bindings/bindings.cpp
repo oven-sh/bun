@@ -602,6 +602,12 @@ AsymmetricMatcherResult matchAsymmetricMatcher(JSGlobalObject* globalObject, JSV
     return result;
 }
 
+extern "C" bool Expect__matchBuiltInMatcher(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue matcher, JSC::EncodedJSValue received)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    RELEASE_AND_RETURN(scope, matchAsymmetricMatcher(globalObject, JSValue::decode(matcher), JSValue::decode(received), scope) == AsymmetricMatcherResult::PASS);
+}
+
 template<typename PromiseType, bool isInternal>
 static void handlePromise(PromiseType* promise, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue ctx, Zig::FFIFunction resolverFunction, Zig::FFIFunction rejecterFunction)
 {
@@ -6461,14 +6467,16 @@ CPP_DECL JSC::EncodedJSValue Bun__JSValue__getArrayBufferViewBuffer(JSC::Encoded
     return JSValue::encode(JSValue());
 }
 
-CPP_DECL bool Bun__JSValue__materializeArrayBufferViewBuffer(JSC::EncodedJSValue encoded)
+// Only a FastTypedArray has its bytes in the GC heap, where asking for its ArrayBuffer later would leave them behind.
+// False: out of memory.
+CPP_DECL bool Bun__JSValue__moveArrayBufferViewOutOfGCHeap(JSC::EncodedJSValue encoded)
 {
     JSC::JSValue value = JSValue::decode(encoded);
     if (!value || !value.isCell())
         return true;
     if (auto* view = dynamicDowncast<JSArrayBufferView>(value.asCell()))
-        return view->possiblySharedBuffer() != nullptr;
-    // Not a view: nothing to materialize; the caller's type checks decide.
+        return view->mode() != JSC::FastTypedArray || view->possiblySharedBuffer() != nullptr;
+    // Not a view: nothing to move; the caller's type checks decide.
     return true;
 }
 
@@ -6605,14 +6613,21 @@ bool Bun::takeTerminationOutsideScript(JSC::VM& vm, JSC::TopExceptionScope& scop
     auto* exception = scope.exception();
     if (!exception || !vm.isTerminationException(exception))
         return false;
+    auto* clientData = WebCore::clientData(vm);
     // Every termination that unwinds past the outermost script frame is the VM's stop (node:vm withdraws its own
-    // beneath script), and the stop closed the gate before firing the trap.
-    ASSERT(!WebCore::clientData(vm)->scriptAllowed());
+    // beneath script), and the stop closed the gate before firing the trap. Or it's the limit's, which leaves the gate open.
+    bool isCloseLimit = clientData->testEnvironmentCloseLimit && clientData->scriptAllowed();
+    ASSERT(isCloseLimit || !clientData->scriptAllowed());
     scope.clearException();
     // Thrown by a trap check out here, no VM entry exit will reset this for JSC (VM::executeEntryScopeServicesOnExit).
     if (vm.hasTerminationRequest() && !vm.traps().needHandling(JSC::VMTraps::NeedTermination))
         vm.clearHasTerminationRequest();
-    vm.setExecutionForbidden();
+    if (isCloseLimit) {
+        // Whatever else runs before the wait is over is stopped at once.
+        clientData->didTestEnvironmentCloseLimitEndTurn = true;
+        clientData->testEnvironmentCloseLimit = vm.addTerminationDeadline(MonotonicTime::now());
+    } else
+        vm.setExecutionForbidden();
     return true;
 }
 

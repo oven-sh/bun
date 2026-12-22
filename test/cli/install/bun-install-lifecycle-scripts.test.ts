@@ -21,6 +21,7 @@ import {
   assertManifestsPopulated,
   bunEnv as baseEnv,
   bunExe,
+  gitInsteadOf,
   githubTarball,
   isLinux,
   isWindows,
@@ -32,7 +33,6 @@ import {
 import { constants as osConstants, type as osType, tmpdir } from "os";
 import { delimiter, join, parse, sep } from "path";
 import { TestRegistry } from "registry";
-import { pathToFileURL } from "url";
 
 var verdaccio = new TestRegistry();
 
@@ -2504,6 +2504,31 @@ describe("the trusted set", () => {
     },
   );
 
+  // `a:b`, or `a;b` on Windows.
+  test.concurrent.each(["hoisted", "isolated"] as const)(
+    "a folder whose name holds the separator of PATH isn't added to it for a dependency's script (%s)",
+    async linker => {
+      const folder = `a${delimiter}b`;
+      const printPath = `${bunExe()} -e 'await Bun.write("path.txt", String(process.env.PATH))'`;
+      using ctx = await project(linker, {
+        [`${folder}/package.json`]: {
+          name: "foo",
+          dependencies: { native: "file:./native" },
+          trustedDependencies: ["native"],
+        },
+        [`${folder}/native/package.json`]: { name: "native", version: "1.0.0", scripts: { postinstall: printPath } },
+      });
+      const cwd = join(ctx.packageDir, folder);
+      const { err, exitCode } = await bun(ctx, ["install", "--linker", linker], {}, cwd);
+
+      expect(err).not.toContain("error:");
+      const path = await textOf(cwd, "node_modules", "native", "path.txt");
+      expect(path).not.toContain(folder);
+      expect(path!.split(delimiter)).toContain(join(ctx.packageDir, "node_modules", ".bin"));
+      expect(exitCode).toBe(0);
+    },
+  );
+
   // A working directory keeps the case it was typed in, and `bun run` writes PATH from it.
   test.concurrent.skipIf(!isWindows)(
     "the project's node_modules/.bin comes last for a dependency's script, no matter how the working directory is spelled",
@@ -2880,6 +2905,7 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("bun add --trust (%s)
 });
 
 describe.concurrent.each(["hoisted", "isolated"] as const)("a git dependency of another package (%s)", linker => {
+  const addonUrl = "https://git.example.com/addon.git";
   /** A repository with the package `addon`, whose postinstall script adds a line to $SCRIPT_RUNS. */
   function addonRepo(fields: object = {}) {
     const repo = tempDir("lifecycle-git-addon", {
@@ -2904,9 +2930,10 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("a git dependency of 
   test("bun add --trust host also runs and records its dependencies", async () => {
     using repo = addonRepo({ dependencies: { leaf: "1.0.0" } });
     using ctx = await setupScriptPackages(linker, {
-      host: { dependencies: { addon: `git+${pathToFileURL(String(repo)).href}` } },
+      host: { dependencies: { addon: `git+${addonUrl}` } },
       leaf: { scripts: { postinstall: `echo leaf >> "$SCRIPT_RUNS"` } },
     });
+    Object.assign(ctx.env, gitInsteadOf({ [addonUrl]: String(repo) }));
     ctx.env.SCRIPT_RUNS = join(ctx.packageDir, "runs.txt");
     await writeFile(ctx.packageJson, JSON.stringify({ name: "foo" }));
 
@@ -2925,8 +2952,9 @@ describe.concurrent.each(["hoisted", "isolated"] as const)("a git dependency of 
   ])("is not run by bun %s %s %s", async (...args) => {
     using repo = addonRepo();
     using ctx = await setupScriptPackages(linker, {
-      host: { dependencies: { addon: `git+${pathToFileURL(String(repo)).href}` } },
+      host: { dependencies: { addon: `git+${addonUrl}` } },
     });
+    Object.assign(ctx.env, gitInsteadOf({ [addonUrl]: String(repo) }));
     ctx.env.SCRIPT_RUNS = join(ctx.packageDir, "runs.txt");
     const added = args[0] === "add";
     await writeFile(ctx.packageJson, JSON.stringify({ name: "foo", dependencies: added ? {} : { host: "1.0.0" } }));

@@ -33,23 +33,28 @@ impl ErrorResponse {
     }
 
     pub fn kind(&self) -> ErrorKind {
+        /// in_failed_sql_transaction, deadlock_detected, insufficient_privilege, undefined_table, lock_not_available
+        const TRANSIENT: [&[u8]; 5] = [b"25P02", b"40P01", b"42501", b"42P01", b"55P03"];
         if self.has_code(b"57014") {
             ErrorKind::Canceled
-        } else if self.invalidates_prepared_statement() {
+        } else if self.has_code(b"26000") {
+            ErrorKind::LostStatement
+        } else if self.reports_changed_columns() {
             ErrorKind::StaleStatement
+        } else if TRANSIENT.iter().any(|code| self.has_code(code)) {
+            ErrorKind::Transient
         } else {
             ErrorKind::Other
         }
     }
 
-    /// 26000: the server lost the statement. 0A000 from this routine: its result columns changed.
-    fn invalidates_prepared_statement(&self) -> bool {
-        self.has_code(b"26000")
-            || (self.has_code(b"0A000")
-                && self.messages.iter().any(|field| {
-                    matches!(field, FieldMessage::Routine(routine)
-                        if routine.eq_ascii(b"RevalidateCachedQuery"))
-                }))
+    /// 0A000 is the code of every feature that is not supported.
+    fn reports_changed_columns(&self) -> bool {
+        self.has_code(b"0A000")
+            && self.messages.iter().any(|field| {
+                matches!(field, FieldMessage::Routine(routine)
+                    if routine.eq_ascii(b"RevalidateCachedQuery"))
+            })
     }
 }
 

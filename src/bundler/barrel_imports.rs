@@ -115,8 +115,10 @@ fn apply_barrel_optimization_impl<'a>(
     } else {
         false
     };
+    // An import that came after the start of the parse can have found side effects.
+    let found = this.graph.input_files.items_side_effects()[source_index as usize];
     let is_side_effects_false =
-        result.side_effects == bun_ast::SideEffects::NoSideEffectsPackageJson;
+        result.side_effects.merged_with(found) == bun_ast::SideEffects::NoSideEffectsPackageJson;
     if !is_explicit && !is_side_effects_false {
         return Ok(());
     }
@@ -281,6 +283,11 @@ fn apply_barrel_optimization_impl<'a>(
                 .saturating_sub(needed_records.count()),
             needed_records.count(),
         );
+
+        if !is_explicit {
+            this.graph.input_files.items_flags_mut()[source_index as usize] |=
+                InputFileFlags::HAS_DEFERRED_REEXPORTS;
+        }
 
         // Merge with existing entry (keep already-requested names) or create new
         let _ = RequestedExports::entry(&mut this.requested_exports, source_index);
@@ -673,10 +680,6 @@ pub(crate) fn schedule_barrel_deferred_imports(
         });
     }
 
-    if queue.is_empty() {
-        return Ok(0);
-    }
-
     // Items [0, initial_queue_len) are from this file's imports and were
     // already recorded in requested_exports during seeding (phase 1).
     // Skip dedup for them so un-deferral proceeds correctly.
@@ -686,7 +689,16 @@ pub(crate) fn schedule_barrel_deferred_imports(
 
     let mut newly_scheduled: i32 = 0;
     let mut qi: usize = 0;
-    while qi < queue.len() {
+    loop {
+        let barrels = this.barrels_with_side_effects.drain(..);
+        queue.extend(barrels.map(|barrel_source_index| BarrelWorkItem {
+            barrel_source_index,
+            export: RequestedExport::All,
+        }));
+        if qi >= queue.len() {
+            break;
+        }
+
         // Copy item fields out before pushing to `queue` later (borrowck).
         let item_barrel_idx = queue[qi].barrel_source_index;
         let item_export = queue[qi].export;
@@ -760,10 +772,16 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 let irs = &this.graph.ast.items_import_records()[barrel_idx as usize];
                 let named_exports = &this.graph.ast.items_named_exports()[barrel_idx as usize];
                 let named_imports = &this.graph.ast.items_named_imports()[barrel_idx as usize];
-                for entry in named_exports.values() {
+                let path = this.graph.input_files.items_source()[barrel_idx as usize]
+                    .path
+                    .text;
+                for (alias, entry) in named_exports.iter() {
                     let Some(imp) = named_imports.get(&entry.ref_) else {
                         continue;
                     };
+                    if let Some(dev) = &dev_handle {
+                        persist_barrel_export(dev, path, alias);
+                    }
                     if imp.import_record_index as usize >= irs.len() {
                         continue;
                     }
@@ -853,6 +871,11 @@ pub(crate) fn schedule_barrel_deferred_imports(
             continue;
         };
 
+        if let Some(dev) = &dev_handle {
+            let source = &this.graph.input_files.items_source()[barrel_idx as usize];
+            persist_barrel_export(dev, source.path.text, alias);
+        }
+
         let barrel_ir = &mut this.graph.ast.items_import_records_mut()[barrel_idx as usize];
         let record_idx = resolution.import_record_index as usize;
         let mut un_deferred: Vec<u32> = Vec::new();
@@ -937,10 +960,9 @@ pub(crate) fn schedule_barrel_deferred_imports(
     Ok(newly_scheduled)
 }
 
-/// Persist an export name for a barrel file on the DevServer. Called during
-/// seeding so that exports requested in previous builds are not lost when the
-/// barrel is re-parsed in an incremental build where the requesting file is
-/// not stale.
+/// Persist an export name for a barrel file on the DevServer, so that exports
+/// requested in previous builds are not lost when the barrel is re-parsed in an
+/// incremental build where the requesting file is not stale.
 fn persist_barrel_export(dev: &crate::dispatch::DevServerHandle, barrel_path: &[u8], alias: &[u8]) {
     dev.register_barrel_export(barrel_path, alias)
 }

@@ -7,6 +7,7 @@ use crate::tokens::{Token, TokenKind};
 use crate::utils::ast_utils::is_on_one_line;
 use crate::utils::directives::match_directives_pattern;
 use bun_core::strings;
+use std::ops::Range;
 
 /// Replaces `span` with `text`.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -21,6 +22,8 @@ pub enum SuggestionKind {
     /// It may change what the program does. `--fix-suggestions` applies it.
     #[default]
     Suggestion,
+    /// A fix that isn't applied by `--fix`, because it would delete a comment. Otherwise like `Suggestion`.
+    FixWithoutComment,
     /// It may break the program. `--fix-dangerously` applies it.
     DangerousFix,
     /// Only both flags together apply it.
@@ -287,6 +290,27 @@ fn is_attached_to_next_code(comment: &Token) -> bool {
     comment.text().starts_with(b"/**") || is_next_line_directive(comment)
 }
 
+/// Returns where `comment` is in `text` at or after `from`, whatever the indentation of its lines.
+fn find_comment(text: &[u8], comment: &[u8], from: usize) -> Option<Range<usize>> {
+    let mut lines = strings::split(comment, b"\n").map(<[u8]>::trim_ascii_end);
+    let first = lines.next()?;
+    let mut from = from;
+    loop {
+        let start = from + strings::index_of(text.get(from..)?, first)?;
+        let mut end = start + first.len();
+        let has_all_lines = lines.clone().all(|line| {
+            let (line, rest) = (line.trim_ascii_start(), text.get(end..).unwrap_or_default());
+            let after_space = rest.trim_ascii_start();
+            end += rest.len() - after_space.len() + line.len();
+            after_space.starts_with(line)
+        });
+        if has_all_lines {
+            return Some(start..end);
+        }
+        from = start + first.len();
+    }
+}
+
 /// Creates [`Fix`]es, like ESLint's `fixer`. Each method takes a node, a token, a comment or a [`Span`].
 #[derive(Copy, Clone)]
 pub struct Fixer<'a> {
@@ -311,11 +335,37 @@ impl<'a> Fixer<'a> {
         (count <= MAX_STRING_LENGTH).then(|| vec![byte; count as usize])
     }
 
-    /// True if every comment in the span that `fix` replaces also appears in the new text. Rules don't offer a fix that
-    /// drops a comment.
+    /// True if every comment in the span that `fix` replaces also appears in the new text, as often as before. The
+    /// order and the indentation of a comment's lines don't matter. A JSDoc cast that's there twice, as in
+    /// `/** @type {A} */ (a) && /** @type {A} */ (a).b`, can be written once. [`Report::fix`](crate::context::Report::fix) doesn't
+    /// apply a fix that drops a comment.
     pub fn keeps_comments(self, fix: &Fix) -> bool {
-        let mut comments = self.file.comments_in(fix.span);
-        comments.all(|it| strings::contains(&fix.text, it.text()))
+        // Where the comments found so far start in the new text, and where the last one ends.
+        let (mut found, mut at) = (Vec::new(), 0);
+        self.file.comments_in(fix.span).all(|comment| {
+            let mut from = at;
+            let place = loop {
+                match find_comment(&fix.text, comment.text(), from) {
+                    Some(place) if found.contains(&place.start) => from = place.end,
+                    // It may have moved before the previous one.
+                    None if at > 0 => (from, at) = (0, 0),
+                    place => break place,
+                }
+            };
+            let Some(place) = place else {
+                let text = comment.text();
+                let is_cast = text.starts_with(b"/**") && strings::contains(text, b"@type");
+                // The first one can be right before what's replaced.
+                let is_there = || {
+                    let mut before = self.file.comments_before(Span::empty(fix.span.start));
+                    find_comment(&fix.text, text, 0).is_some() || before.any(|it| it.text() == text)
+                };
+                return is_cast && is_there();
+            };
+            at = place.end;
+            found.push(place.start);
+            true
+        })
     }
 
     /// Returns the end of the trailing comments on the same line as `at`, which is the end of a statement. Returns `at`

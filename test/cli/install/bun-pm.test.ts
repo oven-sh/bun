@@ -15,7 +15,7 @@ import {
   tmpdirSync,
   unprivilegedSpawnOptions,
 } from "harness";
-import { cpSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join, sep } from "path";
 import { TestRegistry } from "registry";
 import {
@@ -1884,6 +1884,30 @@ describe.concurrent("bun pm cache rm", () => {
     expect(await readdirSorted(sibling)).toEqual(["keep.txt"]);
   });
 
+  test.if(isWindows)("the node.exe that other versions of Bun made are deleted", async () => {
+    using side = tempDir("pm-cache-rm-node", {
+      ...sideFiles,
+      "tmp/bun-node-0123abcde/node.exe": "",
+      "tmp/bun-node-0123abcde/4567.tmp": "",
+      "tmp/bun-node-0123abcdf/node.exe": "",
+      "tmp/bun-node-0123abcdf/notes.txt": "",
+      "tmp/bun-node-mine/node.exe": "",
+    });
+    using root = tempDir("pm-cache-rm-node-project", projectFiles);
+    const proj = join(String(root), "proj");
+    const tmp = join(String(side), "tmp");
+
+    const dryRun = await pmCache(["rm", "--dry-run"], proj, cacheEnv(String(side)));
+    expect(dryRun.stdout).toContain(`dry run: would delete ${join(tmp, "bun-node-0123abcde")}\n`);
+    const all = [".keep", "bun-node-0123abcde", "bun-node-0123abcdf", "bun-node-mine"];
+    expect(await readdirSorted(tmp)).toEqual(all);
+    expect(await pmCache(["rm"], proj, cacheEnv(String(side)))).toEqual(cleared);
+    // What isn't Bun's stays.
+    expect(await readdirSorted(tmp)).toEqual([".keep", "bun-node-0123abcdf", "bun-node-mine"]);
+    expect(await readdirSorted(join(tmp, "bun-node-0123abcdf"))).toEqual(["notes.txt"]);
+    expect(await readdirSorted(join(tmp, "bun-node-mine"))).toEqual(["node.exe"]);
+  });
+
   test("a cache directory that is a symlink is emptied, and the link still works", async () => {
     using side = tempDir("pm-cache-rm-root-symlink", {
       ...sideFiles,
@@ -1923,6 +1947,76 @@ describe.concurrent("bun pm cache rm", () => {
 
     expect({ stdout, stderr, exitCode }).toEqual(cleared);
     expect(await readdirSorted(join(parent, "cache"))).toEqual([]);
+  });
+
+  test.each(["", "a/".repeat(20)])("ends while other processes create files in bar@0.0.2@@@1/%s", async nested => {
+    using dir = tempDir("pm-cache-rm-written-to", {
+      ...sideFiles,
+      ...projectFiles,
+      [`cache/bar@0.0.2@@@1/${nested}first`]: "",
+      "writer.js": `
+        const fs = require("node:fs");
+        const folder = "cache/bar@0.0.2@@@1/";
+        while (fs.existsSync(folder)) {
+          try {
+            for (let i = 0; i < 250; i++) fs.closeSync(fs.openSync(folder + "${nested}" + process.pid + "-" + i, "w"));
+          } catch {}
+        }
+      `,
+    });
+    const cache = join(String(dir), "cache");
+    const folder = join(cache, "bar@0.0.2@@@1", nested);
+    const options = {
+      env: cacheEnv(String(dir), { BUN_INSTALL_CACHE_DIR: cache }),
+      stdout: "pipe",
+      stderr: "pipe",
+    } as const;
+    const writers = Array.from({ length: 4 }, () =>
+      Bun.spawn({ ...options, cmd: [bunExe(), "writer.js"], cwd: String(dir) }),
+    );
+    try {
+      while (new Set(readdirSync(folder).map(name => name.split("-")[0])).size < 1 + writers.length) await Bun.sleep(1);
+      await using proc = Bun.spawn({
+        ...options,
+        cmd: [bunExe(), "pm", "cache", "rm"],
+        cwd: join(String(dir), "proj"),
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      if (exitCode === 0) {
+        expect(stdout).toContain("Cleared 'bun install' cache");
+      } else {
+        expect(stderr).toContain("Could not delete");
+        expect(exitCode).toBe(1);
+      }
+    } finally {
+      for (const writer of writers) writer.kill();
+      await Promise.all(writers.map(writer => writer.exited));
+    }
+  });
+
+  test("removes 5,000 files, and directories among them", async () => {
+    using dir = tempDir("pm-cache-rm-large", {
+      ...sideFiles,
+      ...projectFiles,
+      "cache/bar@0.0.2@@@1/first": "",
+    });
+    const cache = join(String(dir), "cache");
+    const folder = join(cache, "bar@0.0.2@@@1");
+    for (let i = 0; i < 5000; i++) {
+      if (i % 500 === 0) mkdirSync(join(folder, `directory-${i}`));
+      writeFileSync(join(folder, i % 500 === 0 ? `directory-${i}/file` : `file-${i}`), "");
+    }
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "pm", "cache", "rm"],
+      cwd: join(String(dir), "proj"),
+      env: cacheEnv(String(dir), { BUN_INSTALL_CACHE_DIR: cache }),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout, stderr, exitCode }).toEqual(cleared);
+    expect(existsSync(folder)).toBe(false);
   });
 
   test.each([

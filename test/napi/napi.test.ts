@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "bun";
 import { beforeAll, describe, expect, it } from "bun:test";
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from "fs";
 import {
   bunEnv,
   bunExe,
@@ -208,6 +208,35 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
         }
       });
     });
+  });
+
+  it("process.dlopen() finds an embedded addon by more spellings of its path", async () => {
+    using dir = tempDir("napi-embedded-spellings", {
+      "main.mjs": String.raw`
+        import { join } from "node:path";
+        import file from "./addon.node" with { type: "file" };
+        const spellings = { asGiven: file, joined: join(file) };
+        if (process.platform === "win32") {
+          spellings.lowercaseDrive = file[0].toLowerCase() + file.slice(1);
+          spellings.verbatim = "\\\\?\\" + join(file);
+        }
+        const module = { exports: {} };
+        process.dlopen(module, spellings[process.argv[2]]);
+        console.log(Object.keys(module.exports).length > 0);
+      `,
+    });
+    copyFileSync(join(__dirname, "napi-app/build/Debug/napitests.node"), join(String(dir), "addon.node"));
+    const program = join(String(dir), isWindows ? "program.exe" : "program");
+    const run = async (...cmd: string[]) => {
+      await using proc = spawn({ cmd, cwd: String(dir), env: bunEnv, stdout: "pipe", stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    };
+    expect(await run(bunExe(), "build", "--compile", "main.mjs", "--outfile", program)).toMatchObject({ exitCode: 0 });
+    for (const spelling of ["asGiven", "joined", ...(isWindows ? ["lowercaseDrive", "verbatim"] : [])]) {
+      const ran = await run(program, spelling);
+      expect({ spelling, ...ran }).toEqual({ spelling, stdout: "true\n", stderr: "", exitCode: 0 });
+    }
   });
 
   describe("issue_7685", () => {
@@ -1627,9 +1656,9 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
 
     it("napi_get_buffer_info pointer stays valid after the backing ArrayBuffer is materialized", async () => {
       await Promise.all(
-        ["Buffer.alloc(32)", "new Uint8Array(32)"].map(async expr => {
+        ["Buffer.alloc(32)", "new Uint8Array(32)", "Buffer.alloc(5000)", "new Uint8Array(100000)"].map(async expr => {
           const output = await checkSameOutput("test_buffer_info_pointer_stability", `[${expr}]`);
-          expect(output).toBe("length=32 first=43 last=43");
+          expect(output).toBe(`length=${/\d+(?=\))/.exec(expr)![0]} first=43 last=43`);
         }),
       );
     });

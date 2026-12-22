@@ -386,9 +386,8 @@ extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGloba
     uint64_t keyListID = AOT::PropertyWalk::tryReadOwnValues(source, values, count);
     if (!keyListID)
         return {};
-    const auto& cached = WebCore::clientData(vm)->cloneStructureFor(keyListID);
-    Structure* structure = cached.structure;
-    if (!structure || cached.keyListID != keyListID || structure->realm() != globalObject || slotCount(structure) != count)
+    Structure* structure = WebCore::clientData(vm)->cloneStructureFor(keyListID);
+    if (!structure || structure->realm() != globalObject || slotCount(structure) != count)
         return {};
     if (onlyIfFlat && !std::ranges::all_of(std::span { values }.first(count), [](EncodedJSValue value) { return canStayInClone(JSValue::decode(value)); }))
         return {};
@@ -408,7 +407,7 @@ extern "C" void JSC__CompiledObject__rememberStructureOfCopy(JSObject* source, J
     if (!checkStructureForClone(structure) || structure->hasAnyKindOfGetterSetterProperties() || structure->isDictionary() || slotCount(structure) > structure->inlineCapacity())
         return;
     if (uint64_t keyListID = AOT::PropertyWalk::ownKeyListID(source))
-        WebCore::clientData(globalObject->vm())->cloneStructureFor(keyListID) = { keyListID, structure };
+        WebCore::clientData(globalObject->vm())->setCloneStructureFor(keyListID, structure);
 #endif
 }
 

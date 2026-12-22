@@ -214,11 +214,9 @@ impl UpdateInteractiveCommand {
             return Err(err.into());
         }
 
-        if let Err(err) = bun_sys::File::write_file(
-            bun_sys::Fd::cwd(),
-            package_json_path,
-            &package_json.source.contents,
-        ) {
+        if let Err(err) =
+            bun_sys::File::replace_text(package_json_path, &package_json.source.contents)
+        {
             Output::err_generic(
                 "Failed to write package.json at {s}: {s}",
                 (
@@ -622,6 +620,10 @@ impl UpdateInteractiveCommand {
             let json_buf = declared.string_bytes();
             let dep = declared.dependency(row);
             if !selects(groups, dep.behavior) {
+                continue;
+            }
+            // The versions of the other package say nothing about the declared range.
+            if declared.installs_another_package(row, &manager.lockfile) {
                 continue;
             }
             let resolution = manager.lockfile.packages.items_resolution()[package_id];

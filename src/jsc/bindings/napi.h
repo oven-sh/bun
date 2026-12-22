@@ -480,10 +480,14 @@ public:
             return false;
         }
 
-        auto scope = DECLARE_THROW_SCOPE(m_vm);
-        JSC::throwException(globalObject(), scope, m_pendingException.get());
+        // The caller learns from the result that an exception is pending, so nothing is left unchecked.
+        auto topScope = DECLARE_TOP_EXCEPTION_SCOPE(m_vm);
+        {
+            auto scope = DECLARE_THROW_SCOPE(m_vm);
+            JSC::throwException(globalObject(), scope, m_pendingException.get());
+        }
         m_pendingException.clear();
-        return true;
+        return !!topScope.exception();
     }
 
     void clearPendingException()

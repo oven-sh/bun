@@ -21,6 +21,7 @@ use crate::{E, File};
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn NeedCurrentDirectoryForExePathW(ExeName: *const u16) -> BOOL;
+    safe fn ResumeThread(hThread: HANDLE) -> DWORD;
 }
 
 #[link(name = "ntdll")]
@@ -160,6 +161,8 @@ pub struct Invocation {
 pub struct Options<'a> {
     /// At least three, at most `crt_descriptors::MAX_COUNT`. Ignored with `Console::Pseudo`.
     pub descriptors: &'a [Option<Descriptor>],
+    /// Emptied before the child runs, unless it cannot be created.
+    pub files_to_empty: &'a [File],
     pub inherited_handles: InheritedHandles,
     pub console: Console<'a>,
     pub hide_window: bool,
@@ -304,6 +307,7 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
     const CREATE_NEW_PROCESS_GROUP: DWORD = 0x200;
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x400;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+    const CREATE_SUSPENDED: DWORD = 0x4;
     const STARTF_USESHOWWINDOW: DWORD = 0x1;
     const SW_HIDE: u16 = 0;
     const SW_SHOWDEFAULT: u16 = 10;
@@ -317,6 +321,10 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
     }
     if options.is_detached {
         flags |= DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    }
+    let is_suspended = !options.files_to_empty.is_empty();
+    if is_suspended {
+        flags |= CREATE_SUSPENDED;
     }
     let mut startup_info = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
@@ -389,21 +397,31 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
                 (&raw mut startup_info).cast(),
                 &raw mut process_info,
             ))?;
-            drop(OwnedHandle::from_raw_handle(process_info.hThread));
-            Ok(Child {
+            let child = Child {
                 handle: OwnedHandle::from_raw_handle(process_info.hProcess),
                 pid: process_info.dwProcessId,
-            })
+            };
+            Ok((child, OwnedHandle::from_raw_handle(process_info.hThread)))
         }
     };
     let global_job = (!options.is_detached).then(global_job).flatten();
-    let child = create_process().map_err(Win32Error::to_node_errno)?;
+    let (child, thread) = create_process().map_err(Win32Error::to_node_errno)?;
     if let Console::Pseudo(_) = options.console {
         super::private_folder::duplicate_handles_for_child(child.handle.as_raw_handle());
     }
     // Not at creation: a packaged app has to join the job that the processes of its package share first.
     for job in [global_job, options.job].into_iter().flatten() {
         let _ = super::AssignProcessToJobObject(&job, child.handle.as_raw_handle());
+    }
+    if is_suspended {
+        for file in options.files_to_empty {
+            let _ = crate::ftruncate(file.fd(), 0);
+        }
+        if ResumeThread(thread.as_raw_handle()) == DWORD::MAX {
+            let error = Win32Error::get();
+            let _ = kill(child.handle.as_raw_handle(), SignalCode::SIGKILL as c_int);
+            return Err(error.to_node_errno());
+        }
     }
     Ok(child)
 }

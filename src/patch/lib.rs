@@ -1351,12 +1351,15 @@ pub fn spawn_git_diff(
     git: &ZStr,
 ) -> bun_spawn::Result<bun_sys::Result<bun_spawn::sync::Result>> {
     let argv: Vec<Box<[u8]>> = {
-        const ARGS: [&[u8]; 11] = [
+        const ARGS: [&[u8]; 13] = [
             b"-c",
             b"core.safecrlf=false",
             // By default git prints non-ASCII paths as "caf\303\251", which the parser cannot read.
             b"-c",
             b"core.quotepath=false",
+            // Without it, git on Windows cannot open a path of more than 260 characters.
+            b"-c",
+            b"core.longpaths=true",
             b"diff",
             b"--src-prefix=a/",
             b"--dst-prefix=b/",

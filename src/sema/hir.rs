@@ -3204,6 +3204,8 @@ pub struct FileIn<S: Storage> {
     /// A script for its project that a build runs as a module. Set by the loader.
     pub script_for_project: Option<ScriptContent>,
     pub runs_beside_loader: bool,
+    /// `module.require()` calls what the program may have put there, and isn't another spelling of `require()`. Set by the loader.
+    pub keeps_module_require: bool,
     pub unknown_imports_of_texts: S::Few<ImportedName>,
     /// The imports that bind the `require` of another file. Set by the loader.
     pub imported_requires: S::Few<ImportedRequire>,
@@ -3629,6 +3631,41 @@ impl<S: Storage> FileIn<S> {
             flags |= modifier.kind.flag();
         }
         flags
+    }
+    /// `isAnExternalModuleIndicatorNode`
+    pub fn is_external_module_indicator(&self, id: StmtId) -> bool {
+        let Some(statement) = self.stmts.item(id.idx()) else {
+            return false;
+        };
+        let flags = match statement.kind {
+            StmtKind::Var(_) => self.modifiers_to_flags(self.stmt_modifiers(id)),
+            StmtKind::Fn(x) => self[x].flags,
+            StmtKind::Class(x) => self[x].flags,
+            StmtKind::Interface(x) => self[x].flags,
+            StmtKind::TypeAlias(x) => self[x].flags,
+            StmtKind::Enum(x) => self[x].flags,
+            StmtKind::Module(x) => self[x].flags,
+            // `import a = b.c` aliases an existing entity. It doesn't make the file a module.
+            StmtKind::ImportEquals(x)
+                if !matches!(self[x].target, ImportEqualsTarget::Require(_)) =>
+            {
+                self[x].flags
+            }
+            StmtKind::ImportEquals(_)
+            | StmtKind::Import(_)
+            | StmtKind::ExportNamed(_)
+            | StmtKind::ExportStar { .. }
+            | StmtKind::ExportDefault(_)
+            | StmtKind::ExportAssign(_) => return true,
+            _ => Flags::empty(),
+        };
+        flags.contains(Flags::EXPORT)
+    }
+    /// Has a top-level `import` or `export`. The loader also sets `has_module_syntax` for a file without one, if the options
+    /// or a JSX tag make it a module.
+    pub fn has_import_or_export(&self) -> bool {
+        self.has_module_syntax
+            && (self.ids(self.body)).any(|statement| self.is_external_module_indicator(statement))
     }
     /// Returns the position of the first `flag` in `list`.
     pub fn find_modifier(&self, list: Span<ModifierId>, flag: Flags) -> Option<u32> {
@@ -4141,6 +4178,7 @@ macro_rules! file_in_storage {
             is_forced_module: $this.is_forced_module,
             script_for_project: $this.script_for_project,
             runs_beside_loader: $this.runs_beside_loader,
+            keeps_module_require: $this.keeps_module_require,
             unknown_imports_of_texts: $few!($this.unknown_imports_of_texts),
             imported_requires: $few!($this.imported_requires),
             places_of_imported_requires: $few!($this.places_of_imported_requires),
@@ -4298,6 +4336,7 @@ impl FileBuilder {
             is_forced_module,
             script_for_project,
             runs_beside_loader,
+            keeps_module_require,
             unknown_imports_of_texts,
             imported_requires,
             places_of_imported_requires,
@@ -4410,6 +4449,7 @@ impl FileBuilder {
         *is_forced_module = Default::default();
         *script_for_project = Default::default();
         *runs_beside_loader = Default::default();
+        *keeps_module_require = Default::default();
         unknown_imports_of_texts.clear();
         imported_requires.clear();
         places_of_imported_requires.clear();

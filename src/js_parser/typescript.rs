@@ -1,12 +1,27 @@
 use crate::js_lexer::T;
 use crate::p::P;
 
+/// What only TypeScript enters, for `--trim`. The features are those that parse files. The text of a function, which
+/// `Interpreter` parses, is JavaScript.
+macro_rules! typescript_only {
+    ($function:path) => {
+        typescript_only!(
+            $function;
+            RuntimeTranspiler Bundler Test AotCompiler TestCommand BuildCommand Install Create Repl LintModuleLoading
+        )
+    };
+    ($function:path; $($feature:ident)*) => {
+        $(bun_removable_features::removable_definition!($feature, $function);)*
+    };
+}
+pub(crate) use typescript_only;
+
 // The `Metadata::*` methods that need `p.load_name_from_ref` take a closure to
 // avoid the impl-on-foreign-type problem.
 
 // This function is taken from the official TypeScript compiler source code:
 // https://github.com/microsoft/TypeScript/blob/master/src/compiler/parser.ts
-impl<'a, const TS: bool> P<'a, '_, TS> {
+impl<'a> P<'a, '_> {
     pub(crate) fn can_follow_type_arguments_in_expression(&mut self) -> bool {
         let p = self;
         match p.lexer.token {
@@ -40,8 +55,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     }
 } // end impl P (can_follow_type_arguments_in_expression)
 
-impl<'a, const TS: bool> P<'a, '_, TS> {
+impl<'a> P<'a, '_> {
     pub(crate) fn is_ts_arrow_fn_jsx(&mut self) -> crate::CrateResult<bool> {
+        typescript_only!(Self::is_ts_arrow_fn_jsx);
         let p = self;
         let old_lexer = p.lexer.snapshot();
 
@@ -134,6 +150,38 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             T::TImport => p.look_ahead_next_token_is_open_paren_or_less_than_or_dot(),
             _ => p.ts_is_identifier(),
         }
+    }
+
+    /// True if the `as` or `satisfies` at the current token is the name in a declaration: `type as = 1`. The token before it
+    /// starts the statement, at `identifier_at_start_of_stmt`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_name_of_declaration(&mut self) -> bool {
+        use crate::lexer::TypescriptStmtKeyword as Keyword;
+        let p = self;
+        let start = p.identifier_at_start_of_stmt.start as usize;
+        let rest = p.lexer.contents.get(start..).unwrap_or_default();
+        let end = rest.iter().position(|it| !it.is_ascii_lowercase());
+        let Some(keyword) = end.and_then(|end| Keyword::from_bytes(&rest[..end])) else {
+            return false;
+        };
+        let old_lexer = p.lexer.snapshot();
+        let old_log_disabled = p.lexer.is_log_disabled;
+        p.lexer.is_log_disabled = true;
+        let is_declaration = p.lexer.next().is_ok()
+            && match keyword {
+                Keyword::TsStmtType => matches!(p.lexer.token, T::TEquals | T::TLessThan),
+                Keyword::TsStmtInterface => {
+                    matches!(p.lexer.token, T::TOpenBrace | T::TLessThan | T::TExtends)
+                }
+                Keyword::TsStmtNamespace | Keyword::TsStmtModule => {
+                    matches!(p.lexer.token, T::TOpenBrace | T::TDot)
+                }
+                _ => false,
+            };
+        p.lexer.restore(&old_lexer);
+        p.lexer.is_log_disabled = old_log_disabled;
+        is_declaration
     }
 
     fn look_ahead_next_token_is_open_paren_or_less_than_or_dot(&mut self) -> bool {

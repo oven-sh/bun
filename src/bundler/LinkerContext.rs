@@ -56,7 +56,9 @@ bun_core::define_scoped_log!(debug_tree_shake, crate::linker_context_mod::TreeSh
 
 // Re-exports from sibling modules in `linker_context/`.
 // Module declarations live in `lib.rs::linker_context`.
-pub(crate) use crate::linker_context::scan_imports_and_exports::scan_imports_and_exports;
+pub(crate) use crate::linker_context::scan_imports_and_exports::{
+    commonjs_files_of_stars, scan_imports_and_exports,
+};
 
 pub(crate) use crate::linker_context::compute_chunks::compute_chunks;
 pub use crate::linker_context::metafile_builder as MetafileBuilder;
@@ -968,7 +970,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // An output that is not written anywhere has `sources` relative to the working directory.
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
-            chunk_abs_dir.set(dir);
+            chunk_abs_dir = crate::options::source_map_dir(dir);
             // An inline map ends up in the page.
             let pages = (is_in_html && !has_map_file).then_some(chunks);
             let page = pages.into_iter().flatten().find(|it| {
@@ -2142,12 +2144,20 @@ impl<'a> LinkerContext<'_, 'a> {
             *chunks_with_hash.entry(own).or_default() += 1;
         }
         for (chunk, own) in chunks.iter().zip(&mut own) {
-            if self.framework.is_none()
-                && matches!(chunk.content, crate::chunk::Content::Css(_))
-                && chunks_with_hash.get(own) > Some(&1)
-            {
+            if self.framework.is_some() || chunks_with_hash.get(own) <= Some(&1) {
+                continue;
+            }
+            if matches!(chunk.content, crate::chunk::Content::Css(_)) {
                 let entry_point = self.get_source(chunk.entry_point.source_index());
                 *own = bun_wyhash::hash_with_seed(*own, entry_point.path.pretty);
+            }
+            // The server and a page each have a chunk of a file that both of them load lazily.
+            if !matches!(chunk.content, crate::chunk::Content::Html)
+                && chunk
+                    .flags
+                    .contains(crate::chunk::Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD)
+            {
+                *own = bun_wyhash::hash_with_seed(*own, b"browser");
             }
         }
 
@@ -2873,11 +2883,63 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     /// Unlike in esbuild, not every file runs again after it threw: `--aot` makes faster code of a wrapper that runs once.
     pub(crate) fn cjs_runtime_ref_for(&self, source_index: usize) -> Ref {
-        if self.graph.meta.items_flags()[source_index].is_required_in_try {
+        let flags = self.graph.meta.items_flags()[source_index];
+        if flags.is_required_in_try {
             self.runtime_function(b"__commonJSRetry")
+        } else if flags.is_in_star_of_cycle {
+            self.runtime_function(b"__commonJSInStar")
         } else {
             self.cjs_runtime_ref
         }
+    }
+
+    /// "require_foo(exports_bar);" for each CommonJS file below an `export *` of a file with `gets_names_early`.
+    pub(crate) fn calls_for_early_names(&self, source_index: u32) -> Vec<Stmt> {
+        let (ast, loc) = (&self.graph.ast, Loc::EMPTY);
+        let files = commonjs_files_of_stars(
+            source_index as usize,
+            self.graph.meta.items_flags(),
+            ast.items_import_records(),
+            ast.items_export_star_import_records(),
+        );
+        let call = |file: u32| {
+            let exports = ast.items_exports_ref()[source_index as usize];
+            let call = E::Call {
+                target: Expr::init_identifier(ast.items_wrapper_ref()[file as usize], loc),
+                args: bun_ast::ExprNodeList::from_slice(&[Expr::init_identifier(exports, loc)]),
+                ..Default::default()
+            };
+            let call = S::SExpr {
+                value: Expr::init(call, loc),
+                ..Default::default()
+            };
+            Stmt::alloc(call, loc)
+        };
+        files.into_iter().map(call).collect()
+    }
+
+    /// In a bundle that is an ES module, a direct `eval` finds no `require`. The symbol of the one that the wrapper of this CommonJS
+    /// file has to declare for it.
+    pub(crate) fn require_for_direct_eval(&self, source_index: crate::IndexInt) -> Option<Ref> {
+        let targets = self.graph.ast.items_target();
+        let scope = &self.graph.ast.items_module_scope()[source_index as usize];
+        if self.options.output_format != Format::Esm
+            || !scope.contains_direct_eval
+            || targets[source_index as usize] == Target::Browser
+        {
+            return None;
+        }
+        // The file can have a `require` of its own.
+        let require = scope.members.get(b"require")?.ref_;
+        if self.graph.symbols.get_const(require)?.kind != bun_ast::symbol::Kind::Unbound {
+            return None;
+        }
+        // The runtime's `__require` for Node.js imports "node:module", also in the chunk of a page, which couldn't load then.
+        let has_page = || {
+            (self.graph.entry_points.items_source_index().iter())
+                .any(|&it| targets[it as usize] == Target::Browser)
+        };
+        (self.options.target != Target::Node || !has_page()).then_some(require)
     }
 
     /// Creates the synthetic wrapper part (CommonJS or ESM) for a wrapped
@@ -2957,6 +3019,16 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         1,
                         crate::Index::RUNTIME,
                     );
+                    if self.require_for_direct_eval(source_index).is_some() {
+                        let runtime_require = self.runtime_function(b"__require");
+                        self.graph.generate_symbol_import_and_use(
+                            source_index,
+                            part_index,
+                            runtime_require,
+                            1,
+                            crate::Index::RUNTIME,
+                        );
+                    }
                 }
             }
 
@@ -3087,8 +3159,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
     }
 
-    pub(crate) fn export_runtime_function(&self) -> &'static [u8] {
-        if self.options.deprecated_namespace_object_setters {
+    /// Makes the namespace object of `file`. `exports` is that object in an ES module, so the file may store there what
+    /// it exports anyway. As for every module before 1.5, that changes nothing and does not throw.
+    pub(crate) fn export_runtime_function(&self, file: AstFlags) -> &'static [u8] {
+        if self.options.deprecated_namespace_object_setters
+            || file.contains(AstFlags::MAY_STORE_ON_EXPORTS)
+        {
             b"__exportSetters"
         } else {
             b"__export"
@@ -3114,6 +3190,16 @@ struct TypeAccess {
     key: Box<[u8]>,
 }
 
+/// Whether `ns` is from a `require()` that became an import: it is `module.exports` then.
+pub(crate) fn is_from_require(parts: &[Part], ns: Ref) -> bool {
+    parts.iter().any(|part| {
+        part.tag == bun_ast::PartTag::ImportToConvertFromRequire
+            && part.stmts.slice().iter().any(|stmt| {
+                matches!(&stmt.data, bun_ast::StmtData::SImport(import) if import.namespace_ref == ns)
+            })
+    })
+}
+
 /// What following an import to its export needs.
 struct ImportMatcher<'m, 'a> {
     bundle: &'m BundleV2<'a>,
@@ -3121,6 +3207,7 @@ struct ImportMatcher<'m, 'a> {
     meta_flags: &'m [crate::js_meta::Flags],
     resolved_exports: &'m [crate::ResolvedExports],
     resolved_export_star: &'m [crate::ExportData],
+    lifted_import_star: &'m [Ref],
     top_level_symbol_to_parts_overlay: &'m [crate::linker_graph::TopLevelSymbolToParts],
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
@@ -3141,7 +3228,13 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 
     fn is_esm_namespace_ref(&self, source_index: crate::IndexInt, ref_: Ref) -> bool {
-        is_esm_namespace_ref(self.ast, self.meta_flags, source_index, ref_)
+        is_esm_namespace_ref(
+            self.ast,
+            self.meta_flags,
+            self.lifted_import_star,
+            source_index,
+            ref_,
+        )
     }
 
     /// Follows one step of an import chain: resolves what `tracker`'s import
@@ -3278,6 +3371,22 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         // Match this import star with an export star from the imported file
         if alias_is_star {
             let matching_export = &self.resolved_export_star[other_id as usize];
+            let import_star = self.lifted_import_star[other_id as usize];
+            if import_star.is_valid()
+                && !is_from_require(
+                    self.ast.items_parts()[id as usize].as_slice(),
+                    tracker.import_ref,
+                )
+            {
+                return ImportTrackerIterator {
+                    value: ImportTracker {
+                        import_ref: import_star,
+                        ..matching_export.data
+                    },
+                    status: ImportTrackerStatus::Found,
+                    ..Default::default()
+                };
+            }
             if matching_export.data.import_ref.is_valid() {
                 // Check to see if this is a re-export of another import
                 return ImportTrackerIterator {
@@ -4080,14 +4189,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             &self.ast.items_named_exports()[target_source as usize],
                         )
                     {
-                        // `default` of a lifted CommonJS module is the namespace itself.
+                        // `default` of a lifted CommonJS module is `module.exports`.
                         let name = bun_ast::StoreStr::new(b"default");
                         member_resolutions
                             .entry((target_source, name))
                             .or_insert_with(|| {
                                 Some(ImportMemberResolution {
                                     source_index: target_source,
-                                    r#ref: target.import_ref,
+                                    r#ref: self.ast.items_exports_ref()[target_source as usize],
                                     re_exports: Vec::new(),
                                 })
                             });
@@ -4162,12 +4271,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 fn is_esm_namespace_ref(
     ast: &MultiArrayList<JSAst<'_>>,
     meta_flags: &[crate::js_meta::Flags],
+    lifted_import_star: &[Ref],
     source_index: crate::IndexInt,
     ref_: Ref,
 ) -> bool {
     let id = source_index as usize;
     id < ast.len()
-        && ref_ == ast.items_exports_ref()[id]
+        && ref_.is_valid()
+        && (ref_ == ast.items_exports_ref()[id] || ref_ == lifted_import_star[id])
         && matches!(
             ast.items_exports_kind()[id],
             ExportsKind::Esm
@@ -4284,6 +4395,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             return is_esm_namespace_ref(
                 &self.graph.ast,
                 self.graph.meta.items_flags(),
+                self.graph.meta.items_lifted_import_star(),
                 target.source_index.get(),
                 target.import_ref,
             );
@@ -4319,6 +4431,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             meta_flags: meta.flags,
             resolved_exports: meta.resolved_exports,
             resolved_export_star: meta.resolved_export_star,
+            lifted_import_star: meta.lifted_import_star,
             top_level_symbol_to_parts_overlay: meta.top_level_symbol_to_parts_overlay,
             entry_point_kinds: self.graph.files.items_entry_point_kind(),
             code_splitting: self.graph.code_splitting,

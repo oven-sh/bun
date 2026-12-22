@@ -74,3 +74,9 @@ mod thread;
 pub use capi::*;
 pub use global::Global;
 pub use options::Opt;
+
+/// Random bits from the system, for `N` up to 32. It never waits for them.
+pub fn random_words<const N: usize>() -> [u64; N] {
+    const { assert!(N <= 32) };
+    os::random_words()
+}

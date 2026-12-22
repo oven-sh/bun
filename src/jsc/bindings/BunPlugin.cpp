@@ -1010,6 +1010,10 @@ static void overrideModuleExport(JSC::JSGlobalObject* globalObject, JSC::JSModul
         variable.environment->variableAt(variable.offset).set(vm, variable.environment, value);
         return;
     }
+    if (variable.record && variable.record->inherits<JSC::SyntheticModuleRecord>()) {
+        Bun::saveBuiltinExport(defaultGlobalObject(globalObject), moduleNamespace, name);
+        RETURN_IF_EXCEPTION(scope, );
+    }
     scope.release();
     moduleNamespace->overrideExportValue(globalObject, name, value);
 }
@@ -3343,9 +3347,40 @@ bool JSModuleMock::defineOwnProperty(JSObject* object, JSC::JSGlobalObject* glob
     return exports && exports->methodTable()->defineOwnProperty(exports, globalObject, propertyName, descriptor, shouldThrow);
 }
 
+// Not if `result` is frozen, or has hidden names already that `defaultObject` lacks: those are from another module that had this object as its mock.
+static bool canTakeHiddenNamesOf(Zig::GlobalObject* globalObject, JSObject* result, JSObject* defaultObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    if (result->type() == JSC::ProxyObjectType)
+        return false;
+    bool isExtensible = result->isExtensible(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!isExtensible)
+        return false;
+    JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    result->methodTable()->getOwnPropertyNames(result, globalObject, names, DontEnumPropertiesMode::Include);
+    RETURN_IF_EXCEPTION(scope, false);
+    for (auto& name : names) {
+        if (name == vm.propertyNames->__esModule)
+            continue;
+        JSC::PropertyDescriptor descriptor;
+        bool isOwn = result->getOwnPropertyDescriptor(globalObject, name, descriptor);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isOwn || descriptor.enumerable())
+            continue;
+        bool isInDefault = defaultObject->hasProperty(globalObject, name);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isInDefault)
+            return false;
+    }
+    return true;
+}
+
 // Whether `defaultValue`, from the factory's object, is the `default` of the module itself, as in `{ ...require("./module"), name: mock }`. Loads nothing:
 // a factory that has the original's `default` has loaded it. False if `module.exports` is a function, as its callers need a function and the object isn't one,
-// and if the object lacks something that `default` has, as in `{ __esModule: true, default: fs, existsSync: mock }`.
+// and if the object lacks something that `default` has, as in `{ __esModule: true, default: fs, existsSync: mock }`. What a spread leaves out because
+// it isn't enumerable doesn't count: see addHiddenNamesOfDefault().
 __attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSValue defaultValue)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -3372,10 +3407,23 @@ __attribute__((minsize)) static bool hasDefaultOfOriginal(Zig::GlobalObject* glo
         JSC::PropertyNameArrayBuilder namesOfDefault(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
         defaultObject->getPropertyNames(globalObject, namesOfDefault, DontEnumPropertiesMode::Include);
         RETURN_IF_EXCEPTION(scope, false);
+        bool lacksHiddenNames = false;
         for (auto& name : namesOfDefault) {
             bool isInResult = name == vm.propertyNames->__esModule || result->hasProperty(globalObject, name);
             RETURN_IF_EXCEPTION(scope, false);
-            if (!isInResult)
+            if (isInResult)
+                continue;
+            JSC::PropertyDescriptor descriptor;
+            bool isOwn = defaultObject->getOwnPropertyDescriptor(globalObject, name, descriptor);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!isOwn || descriptor.enumerable())
+                return false;
+            lacksHiddenNames = true;
+        }
+        if (lacksHiddenNames) {
+            bool takesHiddenNames = canTakeHiddenNamesOf(globalObject, result, defaultObject);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!takesHiddenNames)
                 return false;
         }
     }
@@ -7729,6 +7777,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     JSObject* returned = nullptr;
     if (pendingFactory && isCurrent) {
         JSC::JSPromise* patched = patchWhenFactorySettles(globalObject, mock, pendingFactory);
+        plugins.modulePatches.append(JSC::Strong<JSC::JSPromise> { vm, patched });
         returned = patched;
 #if ENABLE(AOT)
         if (fileWithRequiredMock)
@@ -8435,6 +8484,15 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasPendingModulePatches(Zig::Glo
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__forgetPendingModulePatches(Zig::GlobalObject* globalObject)
 {
     forEachPendingModulePatch(globalObject, [](JSModuleMock* mock) { mock->hasPendingPatch = false; });
+    globalObject->onLoadPlugins.modulePatches.clear();
+}
+
+// Whether a factory was rejected, and the program didn't handle the promise that mock.module() returned. Reporting a rejection marks its promise as handled.
+extern "C" [[ZIG_EXPORT(nothrow)]] bool JSMock__hasUnhandledPatchFailure(Zig::GlobalObject* globalObject)
+{
+    return globalObject->onLoadPlugins.modulePatches.containsIf([&](auto& patch) {
+        return patch->status() == JSC::JSPromise::Status::Rejected && (!patch->isHandled() || globalObject->wasReportedAsUnhandled(patch.get()));
+    });
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] void JSMock__clearPendingVitestPatches(Zig::GlobalObject* globalObject)
@@ -8896,6 +8954,8 @@ extern "C" __attribute__((minsize)) void JSMock__replaceModuleOfTestFile(Zig::Gl
                 continue;
             // Another test file may have loaded this test file before its own turn.
             bool runsAgain = JSC::AOT::didEndMocksOfTestFile(globalObject, *module);
+            // The end of a mock has let go of it already, if it required the mocked file.
+            runsAgain |= JSC::AOT::evaluatedBy(globalObject, *module) == JSC::AOT::LoadedBy::Nobody;
             if (JSC::AOT::releaseModuleAndImporters(globalObject, *module, std::nullopt) || runsAgain)
                 retainedModules.remove(key);
             if (!retainedModules.contains(key))
@@ -9350,6 +9410,7 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
 
     // `key` can borrow the caller's bytes, and `args.path` outlives this call, so give it a copy.
     matches.path = jsString(vm, path.isolatedCopy());
+    matches.pathNamespace = namespaceOf(vm, key);
 
     // An entry of a module that an import has asked for and that has not run.
     const auto isAwaitingEvaluation = [&](const String& moduleKey) {
@@ -9406,6 +9467,13 @@ JSValue BunPlugin::OnLoad::run(JSC::JSGlobalObject* globalObject, const String& 
     return answer;
 }
 
+JSString* BunPlugin::OnLoad::namespaceOf(JSC::VM& vm, const String& key)
+{
+    BunString keyString = Bun::toString(key);
+    int32_t length = Bun__onLoadNamespaceLength(&keyString);
+    return jsString(vm, length > 0 ? key.left(length).isolatedCopy() : String("file"_s));
+}
+
 JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& matches, JSValue answer)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -9416,8 +9484,9 @@ JSValue BunPlugin::OnLoad::ask(JSC::JSGlobalObject* globalObject, Matches& match
             return {};
         JSObject* callback = matches.callbacks.at(matches.next++).getObject();
 
-        JSObject* paramsObject = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 1);
+        JSObject* paramsObject = JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), 2);
         paramsObject->putDirect(vm, WebCore::builtinNames(vm).pathPublicName(), matches.path);
+        paramsObject->putDirect(vm, Identifier::fromString(vm, "namespace"_s), matches.pathNamespace);
         JSC::MarkedArgumentBuffer arguments;
         arguments.append(paramsObject);
 
@@ -10146,6 +10215,31 @@ bool hasDefaultOfOriginal(Zig::GlobalObject* globalObject, JSC::JSObject* module
     return mock && Zig::hasDefaultOfOriginal(globalObject, mock, defaultValue);
 }
 
+void addHiddenNamesOfDefault(Zig::GlobalObject* globalObject, JSC::JSObject* factoryResult, JSC::JSValue defaultValue)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSObject* defaultObject = defaultValue.getObject();
+    if (!defaultObject || defaultObject->isCallable())
+        return;
+    JSC::PropertyNameArrayBuilder names(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    defaultObject->methodTable()->getOwnPropertyNames(defaultObject, globalObject, names, DontEnumPropertiesMode::Include);
+    RETURN_IF_EXCEPTION(scope, );
+    for (auto& name : names) {
+        bool isInResult = name == vm.propertyNames->__esModule || factoryResult->hasProperty(globalObject, name);
+        RETURN_IF_EXCEPTION(scope, );
+        if (isInResult)
+            continue;
+        JSC::PropertyDescriptor descriptor;
+        bool isOwn = defaultObject->getOwnPropertyDescriptor(globalObject, name, descriptor);
+        RETURN_IF_EXCEPTION(scope, );
+        if (!isOwn)
+            continue;
+        factoryResult->methodTable()->defineOwnProperty(factoryResult, globalObject, name, descriptor, false);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+}
+
 static bool hasUncalledAsyncFactory(Zig::JSModuleMock* mock)
 {
     if (!mock || mock->state != Zig::JSModuleMock::State::NotCalled)
@@ -10571,6 +10665,43 @@ JSC::JSObject* compiledMockExportHolder(JSC::JSGlobalObject* globalObject, JSC::
 #endif
 
 } // namespace Bun
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsCalledByRunningModule, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame*))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto* loader = Bun::testFileModuleLoader(globalObject);
+    if (Bun::isRunningCommonJSFile(globalObject, loader))
+        return JSC::JSValue::encode(JSC::jsBoolean(true));
+
+    HashSet<String> callers;
+    {
+        Vector<JSC::StackFrame> frames;
+        vm.interpreter.getStackTrace(globalObject, frames);
+        for (auto& frame : frames) {
+            if (String file = frame.sourceURL(vm); !file.isEmpty())
+                callers.add(WTF::move(file));
+        }
+    }
+    // The key of a file that was imported under a query has the query, and nothing on the stack has it.
+    for (auto& [mapKey, entry] : loader->moduleMap()) {
+        auto* module = dynamicDowncast<JSC::CyclicModuleRecord>(entry->record());
+        if (!module || (module->status() != JSC::CyclicModuleRecord::Status::Evaluating && module->status() != JSC::CyclicModuleRecord::Status::EvaluatingAsync))
+            continue;
+        String key(mapKey.first);
+        if (callers.contains(key.left(key.find('?'))))
+            return JSC::JSValue::encode(JSC::jsBoolean(true));
+    }
+#if ENABLE(AOT)
+    if (vm.hasCompiledCode()) {
+        for (auto& caller : callers) {
+            if (auto module = Bun::compiledModuleForPath(caller); module && JSC::AOT::isBeingEvaluated(globalObject, *module))
+                return JSC::JSValue::encode(JSC::jsBoolean(true));
+        }
+    }
+#endif
+    return JSC::JSValue::encode(JSC::jsBoolean(false));
+}
 
 BUN_DEFINE_HOST_FUNCTION(jsFunctionBunPluginClear, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {

@@ -42,3 +42,14 @@ const mySecurityScanner: Bun.Security.Scanner = {
 };
 
 expectType(mySecurityScanner).toBeDefined();
+
+expectType<Bun.BunLockFile["lockfileVersion"]>().is<0 | 1 | 2 | 3>();
+
+const lockfileWithNestedOverrides: Bun.BunLockFile = {
+  lockfileVersion: 3,
+  configVersion: 1,
+  workspaces: { "": { name: "app", dependencies: { micromatch: "^4.0.5" } } },
+  overrides: { semver: "7.5.2", micromatch: { picomatch: "^2.3.2" } },
+  packages: {},
+};
+expectType(lockfileWithNestedOverrides.overrides).is<Record<string, string | Record<string, string>> | undefined>();

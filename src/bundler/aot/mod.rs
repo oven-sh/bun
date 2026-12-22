@@ -120,11 +120,11 @@ pub struct AotBuildFailure {
     pub statistics: Statistics,
 }
 
-/// The bunfig.toml file whose `define` is in effect, and the `.env` files that the value of a variable which the build replaces is made of. By
+/// `bunfig_files`, and the `.env` files that the value of a variable which the build replaces is made of. By
 /// their paths from the working directory, with their sizes.
 fn list_settings_files(
     transpiler: &Transpiler<'_>,
-    file_with_defines: Option<&[u8]>,
+    bunfig_files: &[Box<[u8]>],
 ) -> Vec<(Vec<u8>, u64)> {
     let (env, options) = (transpiler.env(), &transpiler.options);
     let files = options.define.inlined_variables.iter();
@@ -132,18 +132,23 @@ fn list_settings_files(
     let mut files: Vec<&[u8]> = files.map(|file| &**file).collect();
     files.shared_sort();
     files.dedup();
-    files.extend(file_with_defines);
+    files.extend(bunfig_files.iter().map(|file| &**file));
     let working_directory = crate::bun_fs::FileSystem::get().top_level_dir();
     let working_directory = bun_paths::without_trailing_sep(working_directory);
     let files = files.iter().filter_map(|file| {
         let path = bun_paths::Path::resolve(&[working_directory, file]).to_vec();
         let real_path = (!options.preserve_symlinks).then(|| real_file_path(&path));
         let path = real_path.flatten().unwrap_or(path);
-        let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(&path)).ok()?;
-        let name = bun_paths::Path::relative(working_directory, &path).into_portable();
-        Some((name.to_vec(), stat.st_size as u64))
+        describe_file(working_directory, &path)
     });
     files.collect()
+}
+
+/// Its path from the working directory, and its size.
+fn describe_file(working_directory: &[u8], path: &[u8]) -> Option<(Vec<u8>, u64)> {
+    let stat = bun_sys::stat(&bun_core::ZBox::from_bytes(path)).ok()?;
+    let name = bun_paths::Path::relative(working_directory, path).into_portable();
+    Some((name.to_vec(), stat.st_size as u64))
 }
 
 pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailure> {
@@ -166,7 +171,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     } = request;
     let log = transpiler.log();
     let settings_files = match transpiler.options.metafile {
-        true => list_settings_files(transpiler, aot.file_with_defines.as_deref()),
+        true => list_settings_files(transpiler, &aot.bunfig_files),
         false => Vec::new(),
     };
 
@@ -187,13 +192,19 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         working_directory: crate::bun_fs::FileSystem::get().top_level_dir(),
         node_path: transpiler.env().get(b"NODE_PATH"),
     };
-    let Some(options) = options_from_bundler(&input, log) else {
+    let Some(mut options) = options_from_bundler(&input, log) else {
         return Err(AotBuildFailure {
             stage: None,
             is_internal_error: false,
             statistics: Statistics::default(),
         });
     };
+    // In place, a package that is left on disk imports the compiled files of the others.
+    if aot.runs_in_place && !aot.runs_tests && !transpiler.options.external.node_modules.is_empty()
+    {
+        let names = transpiler.resolver.find_dependencies_of_external_packages();
+        options.code.packages_shared_with_disk = names;
+    }
     transpiler.options.root_dir = Box::from(&options.paths.root_directory[..]);
     transpiler
         .resolver
@@ -337,6 +348,9 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             if let Some(modules) = &mut build.modules {
                 metafile::add_inputs_of_pages(modules, inputs_of_pages);
                 modules.add_files(settings_files);
+                let embedded = files_for_file_system.implicitly_embedded.iter();
+                let embedded = embedded.filter_map(|it| describe_file(working_directory, it));
+                modules.add_files(embedded.collect());
             }
             build.is_source_replaced = is_source_replaced;
             build.package_names = package_names;

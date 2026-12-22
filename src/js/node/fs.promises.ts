@@ -59,6 +59,7 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     options = { encoding: options };
   }
   const queue = $createFIFO() as InstanceType<typeof import("internal/fifo").default<Event>>;
+  let lastQueued: Event | undefined;
   const ignoreMatcher = require("internal/fs/watch").createIgnoreMatcher(options?.ignore);
   const signal = options?.signal;
   validateAbortSignal(signal, "options.signal");
@@ -93,7 +94,17 @@ function watch(filename: string | Buffer | URL, options: $Node.WatchOptions & { 
     if (eventType !== "close" && eventType !== "error" && filename != null && ignoreMatcher?.(filename)) {
       return;
     }
-    queue.push({ __proto__: null, eventType, filename });
+    // The reader has yet to see the "change" that waits.
+    if (
+      eventType === "change" &&
+      lastQueued?.eventType === eventType &&
+      lastQueued.filename === filename &&
+      queue.isNotEmpty()
+    ) {
+      return;
+    }
+    lastQueued = { __proto__: null, eventType, filename };
+    queue.push(lastQueued);
     if (nextEventResolve) {
       const resolve = nextEventResolve;
       nextEventResolve = null;
@@ -279,6 +290,8 @@ declare global {
   }
 }
 
+let FileHandleClass: $Node.FileHandleConstructor | undefined;
+
 const private_symbols: {
   kRef: typeof kRef;
   kUnref: typeof kUnref;
@@ -286,7 +299,7 @@ const private_symbols: {
   kTransfer: typeof kTransfer;
   kTransferList: typeof kTransferList;
   kDeserialize: typeof kDeserialize;
-  FileHandle: $Node.FileHandleConstructor;
+  readonly FileHandle: $Node.FileHandleConstructor;
 } = {
   kRef,
   kUnref,
@@ -294,7 +307,9 @@ const private_symbols: {
   kTransfer,
   kTransferList,
   kDeserialize,
-  FileHandle: null!,
+  get FileHandle() {
+    return FileHandleClass ?? makeFileHandleClass();
+  },
 };
 
 const _readFile = fs.readFile.bind(fs);
@@ -386,7 +401,7 @@ const exports = {
     // Buffer/URL toString cannot leak the fd, and the registry never retains
     // the caller's object.
     const pathForDiag = typeof path === "string" ? path : path == null ? undefined : String(path);
-    return new private_symbols.FileHandle(await fs.open(path, flags, mode), flags, pathForDiag);
+    return new (FileHandleClass ?? makeFileHandleClass())(await fs.open(path, flags, mode), flags, pathForDiag);
   },
   read: asyncWrap(fs.read, "read"),
   write: asyncWrap(fs.write, "write"),
@@ -477,32 +492,32 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
   return wrapped;
 }
 
-{
-  const {
-    writeFile,
-    readFile,
-    fchmod,
-    fchown,
-    fdatasync,
-    fsync,
-    read,
-    readv,
-    fstat,
-    ftruncate,
-    futimes,
-    write,
-    writev,
-    close,
-  } = exports;
-  let isArrayBufferView: ((value: unknown) => value is ArrayBufferView) | undefined;
+const {
+  writeFile,
+  readFile,
+  fchmod,
+  fchown,
+  fdatasync,
+  fsync,
+  read,
+  readv,
+  fstat,
+  ftruncate,
+  futimes,
+  write,
+  writev,
+  close,
+} = exports;
+let isArrayBufferView: ((value: unknown) => value is ArrayBufferView) | undefined;
 
+function makeFileHandleClass(): $Node.FileHandleConstructor {
   // Partially taken from https://github.com/nodejs/node/blob/c25878d370/lib/internal/fs/promises.js#L148
   // These functions await the result so that errors propagate correctly with
   // async stack traces and so that the ref counting is correct.
   class FileHandle extends EventEmitter {
     constructor(fd: number, flag?: string | number, path?: string) {
       super();
-      this[kFd] = fd ? fd : -1;
+      this[kFd] = fd ?? -1;
       this[kRefs] = 1;
       this[kClosePromise] = null;
       this[kFlag] = flag;
@@ -1639,10 +1654,11 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
     }
   }
-  private_symbols.FileHandle = FileHandle;
+  FileHandleClass = FileHandle;
   const fileHandles = require("internal/fs/file_handles");
   fileHandles.internals = private_symbols;
   fileHandles.whenLoaded?.(private_symbols);
+  return FileHandle;
 }
 
 function throwEBADFIfNecessary(fn: string, fd) {

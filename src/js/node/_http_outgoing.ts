@@ -1189,7 +1189,10 @@ OutgoingMessage.prototype.end = function end(chunk, encoding, callback) {
 
   const finish = onFinish.bind(undefined, this);
   // As in Node, a last write to a connection that was gone before end() doesn't complete the message or call the callback.
-  const lastWrite = this[kSocket]?.destroyed ? nop : finish;
+  // Nor does that of a request whose socket has failed a write. For a response it fails the callback.
+  const socket = this[kSocket];
+  const isGone = socket?.destroyed || (socket?.errored && this[kFinishesWithoutLastWrite] === undefined);
+  const lastWrite = isGone ? nop : finish;
 
   if (this._hasBody && this.chunkedEncoding) {
     this._send("0\r\n" + this._trailer + "\r\n", "latin1", lastWrite);

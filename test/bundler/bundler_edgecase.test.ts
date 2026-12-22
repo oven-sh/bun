@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, processorUse, tempDir } from "harness";
 import { readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
@@ -198,8 +198,8 @@ describe("bundler", () => {
       run: { stdout: "1 199 198\n200" },
     });
   }
-  // The output is the same either way, so only the time shows it. The yardstick has each line in a function of its own.
-  // Serial, so that both builds of a case get the same share of the cores.
+  // The output is the same either way, so only the time shows it. Serial, so that both builds of a case get the same share
+  // of the cores.
   type Lines = (line: string) => string;
   const loop = "for (var a = 0; a < 1; a++) f(a);";
   test.serial.each<{ name: string; files: (lines: Lines) => Record<string, string>; flags?: string[]; type?: string }>([
@@ -256,21 +256,19 @@ describe("bundler", () => {
       flags: ["other.js", "--splitting", "--format=esm", "--entry-naming=[name].mjs", "--chunk-naming=[hash].mjs"],
     },
   ])("edgecase/VarDeclaredManyTimes/Time/$name", async ({ files, flags, type = "number" }) => {
-    const count = isDebug ? 2_500 : isASAN ? 5_000 : 10_000;
-    const between = (open: string, close: string) => {
-      const all = files(line => Buffer.alloc(count * (open + line + close).length, open + line + close).toString());
+    const count = isDebug ? 2_000 : 5_000;
+    const repeated = (times: number) => {
+      const all = files(line => Buffer.alloc(times * (line.length + 1), line + "\n").toString());
       const [entry] = Object.keys(all);
       return { ...all, [entry]: all[entry] + `console.log(calls, typeof a);` };
     };
-    using dir = tempDir("var-declared-many-times", {
-      topLevel: between("", "\n"),
-      inFunctions: between("(function () {", "})();\n"),
-    });
+    using dir = tempDir("var-declared-many-times", { "n": repeated(count), "4n": repeated(4 * count) });
     const run = async (cwd: string, ...cmd: string[]) => {
       await using proc = Bun.spawn({ cmd, cwd: join(String(dir), cwd), env: bunEnv, stderr: "pipe" });
+      const use = processorUse(proc);
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      return { stdout, cpuTime: Number(proc.resourceUsage()!.cpuTime.total) };
+      return { stdout, use: use() };
     };
     const build = [
       bunExe(),
@@ -280,11 +278,11 @@ describe("bundler", () => {
       "--banner=globalThis.calls ??= 0; globalThis.f = () => ++calls;",
       ...(flags ?? ["--format=cjs", "--entry-naming=[name].cjs"]),
     ];
-    const [topLevel, inFunctions] = await Promise.all([run("topLevel", ...build), run("inFunctions", ...build)]);
-    const { stdout } = await run("topLevel", bunExe(), flags ? "out/entry.mjs" : "out/entry.cjs");
+    const [small, large] = await Promise.all([run("n", ...build), run("4n", ...build)]);
+    const { stdout } = await run("n", bunExe(), flags ? "out/entry.mjs" : "out/entry.cjs");
     expect(stdout).toBe(`${count} ${type}\n`);
-    const clockTicks = 50_000;
-    expect(topLevel.cpuTime).toBeLessThan(inFunctions.cpuTime * 2 + clockTicks);
+    // 2 to 4 where it grows with the number of declarations, and 13 to 25 where it grows with the square.
+    expect(large.use / small.use).toBeLessThan(8);
   });
   for (const format of ["esm", "cjs", "iife"] as const) {
     itBundled(`edgecase/FunctionInSwitch/${format}`, {
@@ -2745,6 +2743,45 @@ describe("bundler", () => {
       outfile: "/out.cjs",
       run: { stdout: "1\n2" },
     });
+    for (const format of ["esm", "cjs"] as const) {
+      for (const [name, file, type] of [
+        ["Mjs", "/lib/index.mjs", "commonjs"],
+        ["Mts", "/lib/index.mts", "commonjs"],
+        ["TypeModule", "/lib/index.js", "module"],
+      ]) {
+        itBundled(`edgecase/BlockLevelFunctions/ModuleByNameAlone${name}/${format}`, {
+          files: {
+            [file]: /* js */ `
+              function f() { return "outer" }
+              { function f() { return "inner" } }
+              function inFunction() {
+                function g() { return "outer" }
+                if (Date) { function g() { return "inner" } }
+                return g();
+              }
+              if (Date) { function onlyInBlock() {} }
+              switch (+!Date) { case 0: function inCase() {} }
+              console.log(f(), inFunction(), typeof onlyInBlock, typeof inCase);
+            `,
+            "/lib/package.json": JSON.stringify({ name: "lib", type }),
+          },
+          entryPoints: [file],
+          format,
+          outfile: format === "esm" ? "/out.mjs" : "/out.cjs",
+          run: { stdout: "outer outer undefined undefined" },
+        });
+      }
+    }
+    itBundled("edgecase/BlockLevelFunctions/CommonJSUnderTheNameOfAModule", {
+      files: {
+        "/entry.mjs": /* js */ `
+          if (Date) { function f() { return 1 } }
+          module.exports = f;
+          console.log(f());
+        `,
+      },
+      run: { stdout: "1" },
+    });
   });
   itBundled("edgecase/EsmWrapperClassHoisting", {
     files: {
@@ -4909,7 +4946,7 @@ describe("bundler", () => {
     },
     target: "browser",
     onAfterBundle(api) {
-      api.expectFile("/out.js").not.toContain("Cannot require module");
+      api.expectFile("/out.js").not.toContain("MODULE_NOT_FOUND");
     },
     run: { stdout: "ok" },
   });
@@ -4931,7 +4968,7 @@ describe("bundler", () => {
     },
     target: "browser",
     onAfterBundle(api) {
-      api.expectFile("/out.js").not.toContain("Cannot require module");
+      api.expectFile("/out.js").not.toContain("MODULE_NOT_FOUND");
     },
     run: { stdout: "try:false" },
   });
@@ -5237,6 +5274,63 @@ describe("bundler", () => {
     },
     run: { stdout: "m user" },
   });
+
+  // "word" is there as soon as word.cjs has been imported, also if the module with the `export *` has not run. In Node.js, the
+  // require() of other.cjs doesn't count, and w.js runs before word.cjs.
+  const stdouts: Record<string, string> = { OnlyRequired: "a undefined word", BesideTopLevelAwait: "w undefined word" };
+  for (const [name, files] of Object.entries({
+    Unwrapped: {
+      "/entry.js": `import "./word.cjs"; import { a, word } from "./all.js"; console.log(a, word);`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    Wrapped: {
+      "/entry.js": `await import("./word.cjs"); const { a, word } = await import("./all.js"); console.log(a, word);`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    RunsDuringTheLoad: {
+      "/entry.js": `import { a, word } from "./all.js"; console.log(a, word);`,
+      "/a.js": `import "./word.cjs"; import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    ThroughTwoModules: {
+      "/entry.js": `import "./word.cjs"; import { a, word } from "./top.js"; console.log(a, word);`,
+      "/top.js": `export * from "./all.js";`,
+      "/a.js": `import { word } from "./top.js"; export const a = "a " + word;`,
+    },
+    OnlyRequired: {
+      "/entry.js": `import "./other.cjs"; import { a, word } from "./all.js"; console.log(a, word);`,
+      "/other.cjs": `exports.other = require("./word.cjs").word;`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+    BesideTopLevelAwait: {
+      "/entry.js": `import { a } from "./a.js"; console.log(a); await import("./all.js");`,
+      "/all.js": `export * from "./w.js"; export * from "./word.cjs"; export * from "./a.js";`,
+      "/a.js": `import { w } from "./all.js"; import { word } from "./names.js"; export const a = w + " " + word;`,
+      "/names.js": `export * from "./word.cjs"; export { w } from "./w.js";`,
+      "/w.js": `import { word } from "./all.js"; export const w = "w " + word; await 0;`,
+    },
+    RequiredThenImported: {
+      "/entry.js": `import "./other.cjs"; import "./word.cjs"; import { a, word } from "./all.js"; console.log(a, word);`,
+      "/other.cjs": `exports.other = require("./word.cjs").word;`,
+      "/a.js": `import { word } from "./all.js"; export const a = "a " + word;`,
+    },
+  })) {
+    // With --splitting, an import() of word.cjs itself does not bring the name yet.
+    for (const splitting of name === "Wrapped" ? [false] : [false, true]) {
+      itBundled(`edgecase/ExportStarOfCommonJSInImportCycle${name}${splitting ? "Splitting" : ""}`, {
+        files: {
+          "/all.js": `export * from "./a.js"; export * from "./word.cjs";`,
+          ...files,
+          "/word.cjs": `const word = "word"; module.exports = { word };`,
+        },
+        entryPoints: ["/entry.js"],
+        splitting,
+        format: "esm",
+        target: "bun",
+        outdir: "/out",
+        run: { file: "/out/entry.js", stdout: stdouts[name] ?? "a word word" },
+      });
+    }
+  }
 
   for (const splitting of [false, true]) {
     itBundled(`edgecase/ImportCycleKeepsEvaluationOrder${splitting ? "Splitting" : ""}`, {

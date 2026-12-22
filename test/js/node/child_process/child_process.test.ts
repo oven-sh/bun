@@ -89,6 +89,102 @@ describe("ChildProcess.spawn()", () => {
     expect(result).toBe(true);
   });
 
+  it.each(["stdin", "stdout", "stderr", "stdio", "connected"])("%s can be stored before spawn()", name => {
+    const child = new ChildProcess();
+    const value = {};
+    Object.assign(child, { [name]: value });
+    expect(child[name]).toBe(value);
+    expect(Object.keys(child)).toContain(name);
+    expect(new ChildProcess()[name]).toBe(name === "connected" ? false : undefined);
+  });
+
+  it("spawn() replaces the streams that were stored before", async () => {
+    const child = new ChildProcess();
+    const stored = { stdin: {}, stdout: {}, stderr: {}, stdio: {} };
+    Object.assign(child, stored);
+    const closed = once(child, "close");
+    child.spawn({
+      file: bunExe(),
+      args: [bunExe(), "-e", "process.stdin.pipe(process.stdout); console.error(2)"],
+      envPairs: Object.entries(bunEnv).map(([name, value]) => `${name}=${value}`),
+    });
+    const { stdin, stdout, stderr, stdio } = child;
+    for (const name in stored) expect(child[name]).not.toBe(stored[name]);
+    expect(stdio[0] === stdin && stdio[1] === stdout && stdio[2] === stderr).toBe(true);
+    stdin.end("1");
+    expect(Buffer.concat(await stdout.toArray()).toString()).toBe("1");
+    expect(Buffer.concat(await stderr.toArray()).toString()).toBe("2\n");
+    await closed;
+  });
+
+  it("spawn() replaces the fields of a subclass with the names of the streams", async () => {
+    class Child extends ChildProcess {
+      stdin = null;
+      stdout: any;
+      stderr: any;
+      stdio: any;
+    }
+    const child = new Child();
+    const closed = once(child, "close");
+    child.spawn({
+      file: bunExe(),
+      args: [bunExe(), "-e", "console.log(1)"],
+      envPairs: Object.entries(bunEnv).map(([name, value]) => `${name}=${value}`),
+    });
+    const { stdin, stdout, stderr, stdio } = child;
+    expect(stdio[0] === stdin && stdio[1] === stdout && stdio[2] === stderr).toBe(true);
+    stderr.resume();
+    expect(Buffer.concat(await stdout.toArray()).toString()).toBe("1\n");
+    await closed;
+  });
+
+  it("spawn() replaces the streams that were stored before, also if the file doesn't exist", async () => {
+    const child = new ChildProcess();
+    const stored = { stdin: {}, stdout: {}, stderr: {}, stdio: {} };
+    Object.assign(child, stored);
+    const failed = once(child, "error");
+    child.spawn({ file: "a-file-that-does-not-exist", args: ["a-file-that-does-not-exist"] });
+    for (const name in stored) expect(child[name]).not.toBe(stored[name]);
+    expect((await failed)[0]).toMatchObject({ code: "ENOENT" });
+  });
+
+  it.each(["stdin", "stdout", "stderr", "stdio", "connected"])("%s on the prototype stays an accessor", name => {
+    const { prototype } = ChildProcess;
+    const before = Object.getOwnPropertyDescriptor(prototype, name);
+    prototype[name] = {};
+    expect(Object.getOwnPropertyDescriptor(prototype, name)).toEqual(before);
+  });
+
+  it("spawn() replaces a stored `connected` only if there is a channel", async () => {
+    const start = (stdio: StdioOptions) => {
+      const child = new ChildProcess();
+      child.connected = "stored";
+      child.spawn({
+        file: bunExe(),
+        args: [bunExe(), "-e", "process.on('message', () => process.disconnect())"],
+        envPairs: Object.entries(bunEnv).map(([name, value]) => `${name}=${value}`),
+        stdio,
+      });
+      return child;
+    };
+    const withChannel = start(["ignore", "ignore", "inherit", "ipc"]);
+    const withoutChannel = start(["ignore", "ignore", "inherit"]);
+    const closed = [once(withChannel, "close"), once(withoutChannel, "close")];
+    expect([withChannel.connected, withoutChannel.connected]).toEqual([true, "stored"]);
+    expect(withChannel.send("message")).toBe(true);
+    await Promise.all(closed);
+    expect([withChannel.connected, withoutChannel.connected]).toEqual([false, "stored"]);
+  });
+
+  it("stdout can be replaced after spawn()", async () => {
+    const child = spawn(bunExe(), ["-e", "console.log(1)"], { env: bunEnv, stdio: ["ignore", "pipe", "inherit"] });
+    const { stdout } = child;
+    const other = {} as typeof stdout;
+    child.stdout = other;
+    expect(child.stdout).toBe(other);
+    expect(await stdout.toArray()).toEqual([Buffer.from("1\n")]);
+  });
+
   // `errors` collects every "error" the child emits, including ones emitted by
   // kill() after the awaited lifecycle events, and is asserted empty.
   it("kill() on a running process returns true and sets .killed", async () => {

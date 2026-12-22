@@ -171,6 +171,14 @@ public:
     // teardown sweep unconditionally via deleteTrackedSessions().
     void sweepOrphanedSessions();
 
+    // The shape of what run() returns: { changes, lastInsertRowid }.
+    JSC::Structure* runResultStructure(JSC::JSGlobalObject* globalObject)
+    {
+        if (JSC::Structure* structure = m_runResultStructure.get()) [[likely]]
+            return structure;
+        return createRunResultStructure(globalObject);
+    }
+
     // setAuthorizer(cb) callback and the lazily-created limits wrapper.
     // Kept as GC-traced fields on the DatabaseSync cell rather than a
     // C-side Strong<> so a db → authorizer-closure → db cycle is
@@ -178,6 +186,9 @@ public:
     // wrapper object for the same reason).
     JSC::WriteBarrier<JSC::JSObject> m_authorizer;
     JSC::WriteBarrier<JSNodeSqliteLimits> m_limits;
+    // See runResultStructure().
+    JSC::WriteBarrier<JSC::Structure> m_runResultStructure;
+    JSC::Structure* createRunResultStructure(JSC::JSGlobalObject*);
 
     SqliteCallbackRoots m_callbacks;
 

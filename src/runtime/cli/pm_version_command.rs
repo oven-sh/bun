@@ -334,8 +334,7 @@ impl PmVersionCommand {
             Global::exit(1);
         }
 
-        if let Err(err) = bun_sys::File::write_file(
-            Fd::cwd(),
+        if let Err(err) = bun_sys::File::replace_text(
             package_json_path,
             package_json_writer.ctx.written_without_trailing_zero(),
         ) {

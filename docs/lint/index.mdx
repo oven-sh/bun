@@ -64,6 +64,8 @@ bun lint --fix
 
 `--fix` is for changes that keep what your program does and keep your comments. Where a rule's fix is known to alter behavior or drop a comment, the problem is still reported, but only `--fix-suggestions` or `--fix-dangerously` applies the fix, even if ESLint or oxlint apply it with `--fix`. Each rule's page says which flag it needs.
 
+`--fix-dangerously` can leave you with code that doesn't work, so run your tests after it. In a TypeScript project, the fixes of `no-explicit-any`, `no-wrapper-object-types`, and `no-empty-object-type` are the ones that most often stop the code from compiling: they put `unknown` or `object` where the code needs the wider type.
+
 ## Default rules
 
 With no config, `bun lint` turns on the rules that catch real bugs:

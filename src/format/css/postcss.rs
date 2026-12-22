@@ -132,9 +132,6 @@ struct Token {
     kind: TokenKind,
     /// `token[1]`
     range: Range,
-    /// `token[2]`, the start offset. It differs from `range.start` once `postcss-less` has restarted its tokenizer on
-    /// the rest of the text.
-    start: u32,
     /// `token[3]`, roughly the offset of its last character.
     last: Option<u32>,
     /// `token[4] === "inline"`
@@ -154,7 +151,7 @@ impl Token {
     fn last_position(self) -> Option<u32> {
         match self.kind {
             TokenKind::Space => None,
-            _ => Some(self.last.unwrap_or(self.start)),
+            _ => Some(self.last.unwrap_or(self.range.start)),
         }
     }
 }
@@ -165,8 +162,6 @@ struct Tokenizer<'a> {
     /// Why the tokenizer or the parser rejected the text.
     rejection: Rejection,
     pos: usize,
-    /// Subtracted from an offset to get the offset that `postcss` reports.
-    shift: usize,
     /// Words that no `(` has consumed yet.
     buffer: Vec<Range>,
     /// Tokens pushed back with `back`. `None` is a pushed-back `undefined`.
@@ -294,19 +289,18 @@ impl<'a> Tokenizer<'a> {
     #[inline]
     fn token(&mut self, kind: TokenKind, pos: usize, next: usize, inline: bool) -> Token {
         self.pos = next + 1;
-        let start = (pos - self.shift) as u32;
+        let start = pos as u32;
         let last = match kind {
             TokenKind::Space | TokenKind::Control(_) => None,
             // `postcss-scss` reports this for a comma.
             TokenKind::Word if self.syntax == Syntax::Scss && self.css[pos] == b',' => {
                 Some(start + 1)
             }
-            _ => Some((next - self.shift) as u32),
+            _ => Some(next as u32),
         };
         Token {
             kind,
-            range: Range::new(pos as u32, (next + 1).min(self.css.len()) as u32),
-            start,
+            range: Range::new(start, (next + 1).min(self.css.len()) as u32),
             last,
             inline,
         }
@@ -726,7 +720,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Comment => self.comment(token),
                 TokenKind::AtWord => self.atrule(token)?,
                 TokenKind::Control(b'{') => {
-                    let id = self.new_node(Kind::Rule, token.start);
+                    let id = self.new_node(Kind::Rule, token.range.start);
                     self.open(id);
                 }
                 _ => {
@@ -769,7 +763,7 @@ impl<'a> Parser<'a> {
         }
         let current = self.current;
         let node = self.node(current);
-        node.end = Some(token.start + 1);
+        node.end = Some(token.range.start + 1);
         self.current = node.parent;
         Ok(())
     }
@@ -783,7 +777,7 @@ impl<'a> Parser<'a> {
         }
         let node = &mut self.nodes[prev as usize];
         if node.kind == Kind::Rule && self.rule_with_own_semicolon != Some(prev) {
-            node.end = Some(token.start + (self.spaces.end - self.spaces.start));
+            node.end = Some(token.range.start + (self.spaces.end - self.spaces.start));
             self.rule_with_own_semicolon = Some(prev);
             self.spaces = Range::default();
         }
@@ -801,7 +795,7 @@ impl<'a> Parser<'a> {
     }
 
     fn comment(&mut self, token: Token) {
-        let id = self.new_node(Kind::Comment, token.start);
+        let id = self.new_node(Kind::Comment, token.range.start);
         let start = token.range.start + 2;
         let text = self.trimmed(match token.inline {
             true => Range::new(start, token.range.end),
@@ -816,7 +810,7 @@ impl<'a> Parser<'a> {
     fn atrule(&mut self, token: Token) -> Result<(), Rejected> {
         let name = Range::new(token.range.start + 1, token.range.end);
         match self.syntax {
-            Syntax::Css => self.base_atrule(token.start, name),
+            Syntax::Css => self.base_atrule(token.range.start, name),
             Syntax::Scss => {
                 let mut name = name;
                 let mut prev = token;
@@ -826,7 +820,7 @@ impl<'a> Parser<'a> {
                         .next_token(false)?
                         .ok_or_else(|| self.at_end())?;
                     if next.kind == TokenKind::Word
-                        && prev.last.is_some_and(|last| next.start == last + 1)
+                        && prev.last.is_some_and(|last| next.range.start == last + 1)
                     {
                         name.end = next.range.end;
                         prev = next;
@@ -835,7 +829,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                self.base_atrule(token.start, name)
+                self.base_atrule(token.range.start, name)
             }
             Syntax::Less => self.less_atrule(token, name),
         }
@@ -897,7 +891,7 @@ impl<'a> Parser<'a> {
             }
             if brackets.is_empty() {
                 if token.is(b';') {
-                    self.node(id).end = Some(token.start + 1);
+                    self.node(id).end = Some(token.range.start + 1);
                     self.semicolon = true;
                     break;
                 } else if token.is(b'{') {
@@ -1055,7 +1049,7 @@ impl<'a> Parser<'a> {
 
     fn base_rule(&mut self, tokens: &mut Vec<Token>) {
         tokens.pop();
-        let start = tokens.first().map_or(0, |token| token.start);
+        let start = tokens.first().map_or(0, |token| token.range.start);
         let id = self.new_node(Kind::Rule, start);
         let between = self.texts.spaces_and_comments_from_end(tokens);
         let clean_selector = clean(self.css, tokens, false);
@@ -1168,7 +1162,7 @@ impl<'a> Parser<'a> {
         let Some((&first, &last)) = tokens.first().zip(tokens.last()) else {
             return Err(self.at_end());
         };
-        let id = self.new_node(Kind::Decl, first.start);
+        let id = self.new_node(Kind::Decl, first.range.start);
         if last.is(b';') {
             self.semicolon = true;
             tokens.pop();
@@ -1185,7 +1179,7 @@ impl<'a> Parser<'a> {
         let before = self.texts.range_of(&tokens[..start]);
         let node = &mut self.nodes[id as usize];
         node.before = self.texts.join(node.before, before);
-        node.start = tokens[start].start;
+        node.start = tokens[start].range.start;
 
         let prop_len = tokens[start..]
             .iter()
@@ -1327,7 +1321,7 @@ impl<'a> Parser<'a> {
         tokens.pop();
         let id = self.new_node(
             Kind::Decl,
-            tokens.first().ok_or_else(|| self.at_end())?.start,
+            tokens.first().ok_or_else(|| self.at_end())?.range.start,
         );
         self.node(id).is_nested = true;
         let last = tokens
@@ -1346,7 +1340,7 @@ impl<'a> Parser<'a> {
         let before = self.texts.range_of(&tokens[..start]);
         let node = &mut self.nodes[id as usize];
         node.before = self.texts.join(node.before, before);
-        node.start = tokens[start].start;
+        node.start = tokens[start].range.start;
 
         let prop_len = tokens[start..]
             .iter()
@@ -1411,8 +1405,7 @@ impl<'a> Parser<'a> {
         self.tokenizer.back(Some(Token {
             kind: TokenKind::Word,
             range: Range::new(token.range.start, last.range.end),
-            start: token.start,
-            last: Some(last.start),
+            last: Some(last.range.start),
             inline: false,
         }));
         Ok(true)
@@ -1422,7 +1415,7 @@ impl<'a> Parser<'a> {
         if self.less_interpolation(token)? {
             return Ok(());
         }
-        self.base_atrule(token.start, name)?;
+        self.base_atrule(token.range.start, name)?;
 
         // `nodes/variable.js`
         let node = &mut self.nodes[self.last_node as usize];
@@ -1507,7 +1500,6 @@ impl<'a> Parser<'a> {
                     contents.first().map_or(0, |it| it.range.start),
                     contents.last().map_or(0, |it| it.range.end),
                 ),
-                start: tokens[first_paren].start,
                 last: None,
                 inline: false,
             };
@@ -1533,7 +1525,6 @@ impl<'a> Parser<'a> {
                     tokens[start].range.start,
                     tokens[important_end - 1].range.end,
                 ),
-                start: tokens[start].start,
                 last: tokens[start].last,
                 inline: false,
             };
@@ -1623,15 +1614,14 @@ impl<'a> Parser<'a> {
                 end = part.range.end;
                 current = self.tokenizer.next_token(true)?;
             }
-            let id = self.new_node(Kind::Comment, token.start);
+            let id = self.new_node(Kind::Comment, token.range.start);
             let text = self.trimmed(Range::new(token.range.start + 2, end));
             let node = self.node(id);
             node.inline = true;
             node.text = text;
-            // From here on, `postcss-less` counts offsets from the start of the remaining text.
+            // `postcss-less` starts over with the remaining text, and counts offsets from its start. These don't change.
             if let Some(pos) = remaining_input {
                 self.tokenizer.pos = pos;
-                self.tokenizer.shift = pos;
                 self.tokenizer.buffer.clear();
                 self.tokenizer.returned.clear();
                 self.tokenizer.last_bad_paren = None;
@@ -1698,7 +1688,6 @@ fn parse_from(
             syntax,
             rejection: Rejection::default(),
             pos,
-            shift: 0,
             buffer: Vec::new(),
             returned: Vec::new(),
             last_bad_paren: None,

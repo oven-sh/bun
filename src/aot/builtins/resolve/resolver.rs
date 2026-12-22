@@ -401,6 +401,7 @@ pub(super) struct Resolver<'a, 's> {
     pub(super) computed: Vec<ExprId>,
     /// The reads of a member named `constructor` in `computed`.
     pub(super) constructor_reads: Vec<ExprId>,
+    pub(super) spells_constructor: bool,
     calls: Vec<ExprId>,
     pub(super) written_patterns: Vec<ExprId>,
     pub(super) found_or_this: Vec<ExprId>,
@@ -566,6 +567,7 @@ impl<'a, 's> Resolver<'a, 's> {
             output: ResolverOutput::default(),
             computed: Vec::new(),
             constructor_reads: Vec::new(),
+            spells_constructor: false,
             calls: Vec::new(),
             written_patterns: Vec::new(),
             found_or_this: Vec::new(),
@@ -844,8 +846,10 @@ impl<'a, 's> Resolver<'a, 's> {
             }
             evaluated.end = expr.0 + 1;
             let kind = input.hir[expr].kind;
-            if matches!(kind, ExprKind::Call(_) | ExprKind::New(_)) {
-                self.calls.push(expr);
+            match kind {
+                ExprKind::Call(_) | ExprKind::New(_) => self.calls.push(expr),
+                ExprKind::String(known::constructor) => self.spells_constructor = true,
+                _ => {}
             }
             match input.decisions.decision(expr) {
                 Decision::Unknown
@@ -1079,7 +1083,8 @@ impl<'a, 's> Resolver<'a, 's> {
     fn finish(self) -> ResolvedBuiltins {
         let symbols = self.collect_symbol_paths();
         let names_in_patterns = self.collect_paths_read_by_patterns();
-        let may_call_unnamed_evaluator = self.may_read_function_constructor();
+        let may_call_unnamed_evaluator =
+            self.spells_constructor || self.may_read_function_constructor();
         let (input, mut output) = (self.input, self.output);
         output
             .mentioned

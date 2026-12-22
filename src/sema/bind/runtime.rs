@@ -353,10 +353,7 @@ pub(in crate::bind) fn compute(
     input.bound.runtime.appended_symbol_end = input.bound.symbols.len() as u32;
     private_names::compute_private_names(&mut input, private_references);
     stability::compute_stability(&mut input);
-    let has_sloppy_label =
-        block_functions::has_sloppy_labeled_function(input.hir, input.bound, &scopes.strict_scopes);
     let runtime = &mut *input.bound.runtime;
-    runtime.depends_on_sloppy_mode |= has_sloppy_label;
     runtime.strict_scopes = scopes.strict_scopes;
     debug_assert!(runtime.is_sorted());
 }

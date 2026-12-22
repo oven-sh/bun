@@ -2,9 +2,10 @@
 //!
 //! 1. Ask git for the set of changed files relative to HEAD (uncommitted,
 //!    staged, and untracked) or relative to a user-supplied ref.
-//! 2. Run the bundler over every discovered test file with packages marked
-//!    external so node_modules are not entered. This produces the full parse
-//!    graph (transitive imports) without linking or emitting code.
+//! 2. Run the bundler over every discovered test file. Each import is resolved
+//!    as in a test run, but the files of installed packages are not entered.
+//!    This produces the full parse graph (transitive imports) without linking
+//!    or emitting code.
 //! 3. Starting from each changed file that appears in the graph, walk the
 //!    reverse import edges to find every test entry point that can reach it.
 //!
@@ -45,7 +46,7 @@ pub(crate) struct Result<'a> {
     pub(crate) total_tests: usize,
     /// Absolute paths of every local source file that participates in the
     /// module graph (test entry points and everything they transitively
-    /// import, excluding node_modules). Used by `--changed --watch` to watch
+    /// import, excluding installed packages). Used by `--changed --watch` to watch
     /// files that would not otherwise be loaded when a subset of tests runs.
     /// Owned by the caller; each element is individually allocated.
     pub(crate) module_graph_files: Vec<Box<[u8]>>,
@@ -124,8 +125,11 @@ pub(crate) fn filter<'a>(
     let arena: &'static Arena = crate::cli::cli_arena();
     let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
+    let mut args = ctx.args.clone();
+    // A package is resolved with the conditions and main fields of the test run.
+    args.target = Some(bun_options_types::schema::api::Target::Bun);
     let mut scan_transpiler =
-        match Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env)) {
+        match Transpiler::init(arena, log, args, Some(vm.transpiler.get().env)) {
             Ok(t) => t,
             Err(err) => {
                 Output::err_generic(
@@ -135,15 +139,15 @@ pub(crate) fn filter<'a>(
                 Global::exit(1);
             }
         };
-    scan_transpiler.options.target = bun_ast::Target::Bun;
-    // Do not follow bare specifiers into node_modules; changes there are not
-    // considered local edits.
-    scan_transpiler.options.packages = bun_bundler::options::PackagesOption::External;
+    scan_transpiler.options.is_test_scan = true;
+    scan_transpiler.resolver.prefer_module_field = false;
     // The module graph scan is best-effort. A test file that imports
     // something unresolved should still be considered, not abort --changed.
     scan_transpiler.options.ignore_module_resolution_errors = true;
     scan_transpiler.options.output_dir = Box::default();
     scan_transpiler.options.tree_shaking = false;
+    scan_transpiler.options.inlining = false;
+    scan_transpiler.options.minify_syntax = false;
     // A test can set `process.env.NODE_ENV`, so no branch on it is dead.
     scan_transpiler.options.env.behavior =
         bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
@@ -154,8 +158,6 @@ pub(crate) fn filter<'a>(
     scan_transpiler.define_node_env_in_specifiers();
     // `Transpiler::init` already projected resolver.opts, so sync only the
     // fields we changed above.
-    scan_transpiler.resolver.opts.target = scan_transpiler.options.target;
-    scan_transpiler.resolver.opts.packages = bun_resolver::options::Packages::External;
     scan_transpiler.resolver.opts.output_dir = Box::default();
     scan_transpiler.resolver.env_loader = core::ptr::NonNull::new(scan_transpiler.env);
 

@@ -221,9 +221,10 @@ pub(crate) fn post_process(
         let path = bun_paths::fs::Path::init(&file.src_path);
         let debug_id = (FeatureFlags::SOURCE_MAP_DEBUG_ID && is_js)
             .then(|| crate::ContentHasher::run(&code[..hashed_len]));
-        let chunk_abs_dir = options
-            .destination_dir(false)
-            .map(|dir| Path::from_parts(&[dir, bun_paths::dirname_or_root(&file.dest_path)]));
+        let chunk_abs_dir = options.destination_dir(false).map(|dir| {
+            let dir = crate::options::source_map_dir(dir);
+            Path::from_parts(&[&*dir, bun_paths::dirname_or_root(&file.dest_path)])
+        });
         let mut pieces = results.generate_source_map(
             &|_| DataForSourceMap {
                 path: &path,

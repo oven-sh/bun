@@ -4,8 +4,7 @@ import { Server } from "socket.io";
 import request from "supertest";
 import { fail, getPort, success } from "./support/util";
 
-// Hanging tests are disabled because they cause the test suite to hang
-describe.skip("server attachment", () => {
+describe("server attachment", () => {
   describe("http.Server", () => {
     const clientVersion = require("socket.io-client/package.json").version;
 
@@ -14,7 +13,7 @@ describe.skip("server attachment", () => {
       const io = new Server(srv);
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 1000);
+      }, 4_000);
 
       request(srv)
         .get("/socket.io/" + filename)
@@ -40,7 +39,7 @@ describe.skip("server attachment", () => {
       const io = new Server(srv);
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 200);
+      }, 4_000);
       request(srv)
         .get("/socket.io/" + filename)
         .buffer(true)
@@ -66,12 +65,12 @@ describe.skip("server attachment", () => {
 
     it("should serve source map (min)", testSourceMap("socket.io.min.js.map"));
 
-    it.skip("should serve client (gzip)", done => {
+    it("should serve client (gzip)", done => {
       const srv = createServer();
       const io = new Server(srv);
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 200);
+      }, 4_000);
       request(srv)
         .get("/socket.io/socket.io.js")
         .set("accept-encoding", "gzip,br,deflate")
@@ -102,7 +101,7 @@ describe.skip("server attachment", () => {
       const io = new Server(srv);
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 200);
+      }, 4_000);
       request(srv)
         .get("/socket.io/socket.io.js")
         .set("If-None-Match", '"' + clientVersion + '"')
@@ -123,7 +122,7 @@ describe.skip("server attachment", () => {
       const io = new Server(srv);
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 200);
+      }, 4_000);
       request(srv)
         .get("/socket.io/socket.io.js")
         .set("If-None-Match", 'W/"' + clientVersion + '"')
@@ -144,7 +143,7 @@ describe.skip("server attachment", () => {
       const io = new Server(srv, { serveClient: false });
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 200);
+      }, 4_000);
 
       request(srv)
         .get("/socket.io/socket.io.js")
@@ -163,7 +162,7 @@ describe.skip("server attachment", () => {
       const sockets = new Server();
       const timeout = setTimeout(() => {
         fail(done, sockets, new Error("timeout"));
-      }, 200);
+      }, 4_000);
       sockets.attach(srv);
       request(srv)
         .get("/socket.io/socket.io.js")
@@ -207,9 +206,9 @@ describe.skip("server attachment", () => {
       const io = new Server(0);
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 200);
+      }, 4_000);
 
-      request(`http://localhost:${getPort(io)}`)
+      request(`http://127.0.0.1:${getPort(io)}`)
         .get("/socket.io/socket.io.js")
         .expect(200, err => {
           clearTimeout(timeout);
@@ -222,9 +221,9 @@ describe.skip("server attachment", () => {
       const io = new Server().listen(0);
       const timeout = setTimeout(() => {
         fail(done, io, new Error("timeout"));
-      }, 200);
+      }, 4_000);
 
-      request(`http://localhost:${getPort(io)}`)
+      request(`http://127.0.0.1:${getPort(io)}`)
         .get("/socket.io/socket.io.js")
         .expect(200, err => {
           clearTimeout(timeout);

@@ -9,6 +9,8 @@ import { isObject, type DumpedEntry } from "../differential/table-description";
 
 export type { Opened };
 export type Open = (realm: Realm) => Promise<Opened> | Opened;
+// `candidateName`: for a further instance of a class that another opener makes one of.
+type NamedOpen = Open & { className?: string; candidateName?: string };
 
 const keysFolder = join(process.env.AOT_BUILTINS_FOLDER ?? join(import.meta.dir, ".."), "../../js/node/test/fixtures/keys");
 const readKey = (name: string) => readFileSync(join(keysFolder, name), "utf8");
@@ -25,8 +27,8 @@ export function bindingOf(realm: Realm, path: string): any {
   return value;
 }
 
-function hostCandidate(realm: Realm, instanceOf: string, open: Open): Candidate {
-  return openedCandidate(`host:${instanceOf}`, instanceOf, async () => {
+function hostCandidate(realm: Realm, instanceOf: string, open: Open, name = instanceOf): Candidate {
+  return openedCandidate(`host:${name}`, instanceOf, async () => {
     try {
       return await open(realm);
     } catch {
@@ -166,6 +168,21 @@ function expectWithMatchers(): any {
   });
   return expect;
 }
+
+// What `expect.any(Number)` and the like answer, and what they answer after `expect.not`.
+const asymmetricMatchers: [method: string, ...args: unknown[]][] = [
+  ["any", Number],
+  ["anything"],
+  ["arrayContaining", [1]],
+  ["closeTo", 1, 2],
+  ["objectContaining", { a: 1 }],
+  ["stringContaining", "a"],
+  ["stringMatching", /a/],
+];
+const asymmetricMatcherOpeners = asymmetricMatchers.flatMap(([method, ...args]): NamedOpen[] => [
+  () => ({ value: jestOf().expect[method](...args), close: noop }),
+  Object.assign((): Opened => ({ value: jestOf().expect.not[method](...args), close: noop }), { candidateName: `not.${method}` }),
+]);
 
 function openMatcherContext(select: (context: any) => object): Open {
   return () => {
@@ -332,7 +349,7 @@ const openEntryList: Open = async () => {
   return { value, close: noop };
 };
 
-const openers: (Open & { className?: string })[] = [
+const openers: NamedOpen[] = [
   openTLSSocket,
   openServer(() => ({ development: false })),
   openServer(() => ({ development: false, tls: createTLSOptions() })),
@@ -398,6 +415,7 @@ const openers: (Open & { className?: string })[] = [
   openMatcherContext(context => context),
   openMatcherContext(context => context.utils),
   () => ({ value: expectWithMatchers().nativeContractAsymmetric(), close: noop }),
+  ...asymmetricMatcherOpeners,
   openMessagePort,
   () => closing(new BroadcastChannel("native-contract")),
   openWebSocketOverStream,
@@ -415,14 +433,14 @@ const openers: (Open & { className?: string })[] = [
 export async function addHostInstances(
   realm: Realm,
   candidates: Candidate[] = everyCandidate,
-  otherOpeners: readonly Open[] = [],
+  otherOpeners: readonly NamedOpen[] = [],
 ): Promise<string[]> {
   const failures: string[] = [];
   writeFileSync("native-contract-scratch.txt", "text");
   for (const [index, open] of [...openers, ...otherOpeners].entries()) {
     try {
       const first = await open(realm);
-      const token = ("className" in open ? open.className : undefined) ?? realm.classesOf(first.value)[0];
+      const token = open.className ?? realm.classesOf(first.value)[0];
       // The classes above it too: nothing else may lead to the prototype of a class that has no instances of its own.
       let prototype = Reflect.getPrototypeOf(first.value);
       for (const ancestor of token === undefined ? [] : realm.table.ancestryOf(token)) {
@@ -433,7 +451,7 @@ export async function addHostInstances(
       }
       await first.close();
       if (token === undefined || token === "Object") failures.push(`opener ${index}: the table has no class for what it makes`);
-      else if (!everyCandidate.some(candidate => candidate.instanceOf === token)) candidates.push(hostCandidate(realm, token, open));
+      else if (!everyCandidate.some(candidate => candidate.instanceOf === token)) candidates.push(hostCandidate(realm, token, open, open.candidateName));
     } catch (error) {
       failures.push(`opener ${index}: ${String(error).slice(0, 160)}`);
     }

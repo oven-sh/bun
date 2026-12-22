@@ -3,7 +3,7 @@
 // work because hmr-runtime is minified in release builds, which would affect
 // the generated line/column numbers across different build configurations.
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, tempDir } from "harness";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BasicSourceMapConsumer, IndexedSourceMapConsumer, SourceMapConsumer } from "source-map";
@@ -74,18 +74,24 @@ devTest("source map emitted for hmr chunk", {
   },
 });
 
-// Only Linux has such names, and the printer asserts that a module's name is WTF-8.
-test.skipIf(!isLinux || isDebug || isASAN)("source map emitted for a file whose name is not UTF-8", async () => {
+// Only Linux has such names.
+test.skipIf(!isLinux)("source map and module names of files whose names are not UTF-8", async () => {
   using dir = tempDir("source-map-name-not-utf8", {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
-    "index.ts": `import text from "./link.js" with { type: "js" }; console.log(text);`,
+    "index.ts": `
+      import text from "./link.js" with { type: "js" };
+      export * from "./other.js";
+      console.log(text, require("./other.js"), require.resolve("./other.js"), import("./other.js"));
+    `,
     "serve.ts": `
       import html from "./index.html";
       using server = Bun.serve({ port: 0, development: true, routes: { "/": html } });
       const get = async path => (await fetch(new URL(path, server.url))).text();
       const script = await get((await get("/")).match(/src="([^"]+.js)"/)[1]);
       const map = JSON.parse(await get(script.match(/sourceMappingURL=(\\S+)/)[1]));
-      console.log(map.sources.at(-1).split("/").slice(-2).join("/"));
+      const sources = map.sources.filter(source => source.includes("/d%e2/")).map(source => source.split("/").at(-1));
+      const names = script.match(/\\S*"[^"\\n]*d\\ufffd\\/[^"]*"/g).map(name => name.replace(import.meta.dir, ""));
+      console.log(JSON.stringify({ sources: sources.sort(), names: [...new Set(names)].sort() }));
     `,
   });
   const folder = Buffer.concat([Buffer.from(join(String(dir), "d")), Buffer.from([0xe2])]);
@@ -93,6 +99,9 @@ test.skipIf(!isLinux || isDebug || isASAN)("source map emitted for a file whose 
   mkdirSync(folder);
   writeFileSync(name, `export default "text";`);
   symlinkSync(name, join(String(dir), "link.js"));
+  const other = Buffer.concat([folder, Buffer.from("/n"), Buffer.from([0xe2]), Buffer.from(".js")]);
+  writeFileSync(other, `export const other = 1;`);
+  symlinkSync(other, join(String(dir), "other.js"));
 
   await using proc = Bun.spawn({
     cmd: [bunExe(), "serve.ts"],
@@ -102,7 +111,16 @@ test.skipIf(!isLinux || isDebug || isASAN)("source map emitted for a file whose 
     stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("d%e2/m.js%e2\n");
+  expect(JSON.parse(stdout)).toEqual({
+    sources: ["m.js%e2", "n%e2.js"],
+    names: [
+      `"d\ufffd/m.js\ufffd"`,
+      `"d\ufffd/n\ufffd.js"`,
+      `hmr.dynamicImport("d\ufffd/n\ufffd.js"`,
+      `hmr.require("d\ufffd/n\ufffd.js"`,
+      `hmr.requireResolve("/d\ufffd/n\ufffd.js"`,
+    ],
+  });
   expect(exitCode).toBe(0);
 });
 

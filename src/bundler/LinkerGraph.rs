@@ -157,6 +157,12 @@ pub mod js_meta {
         pub(crate) is_imported: bool,
         /// A `require()` in a `try` block loads this file, directly or through other files.
         pub(crate) is_required_in_try: bool,
+        /// Of a CommonJS file: an ES module of its own cycle has an `import` statement of it.
+        pub(crate) is_imported_in_cycle: bool,
+        /// Of a CommonJS file: a file with `gets_names_early` has an `export *` of it.
+        pub(crate) is_in_star_of_cycle: bool,
+        /// Of an ES module on an import cycle: the names of a CommonJS file below its `export *` don't wait until it runs.
+        pub(crate) gets_names_early: bool,
         /// Of a wrapped ES module: `import` statements or `require()` calls lead back to it.
         pub(crate) is_on_cycle: bool,
         /// It has a call, a constant or an enum for the printer's `late_fold` to inline.
@@ -171,6 +177,9 @@ pub mod js_meta {
         pub resolved_exports: ResolvedExports,
         pub resolved_export_star: ExportData,
         pub sorted_and_filtered_export_aliases: SortedAndFilteredExportAliases,
+        /// Of an entry point: the names of the wrapped CommonJS files below its `export *`. Nothing binds to them. The entry point
+        /// reads them from its exports object, after `__reExport()` has put them there.
+        pub runtime_export_aliases: SortedAndFilteredExportAliases,
         pub top_level_symbol_to_parts_overlay: TopLevelSymbolToParts,
         pub cjs_export_copies: CjsExportCopies,
         pub wrapper_part_index: Index,
@@ -178,6 +187,9 @@ pub mod js_meta {
         /// The parameter of the setters on a lifted CommonJS module's namespace
         /// object (`set: (value) => $foo = value`). `Ref::NONE` for other files.
         pub lifted_setter_param: Ref,
+        /// What `import * as ns` of a lifted CommonJS module is where a file uses `ns` itself: unlike `module.exports`, it has `default`.
+        /// `Ref::NONE` if no file does.
+        pub lifted_import_star: Ref,
         pub flags: Flags,
     }
 
@@ -189,11 +201,13 @@ pub mod js_meta {
                 resolved_exports: ResolvedExports::default(),
                 resolved_export_star: ExportData::default(),
                 sorted_and_filtered_export_aliases: AstAlloc::vec(),
+                runtime_export_aliases: AstAlloc::vec(),
                 top_level_symbol_to_parts_overlay: TopLevelSymbolToParts::default(),
                 cjs_export_copies: AstAlloc::vec(),
                 wrapper_part_index: Index::default(),
                 dynamic_import_referenced_aliases: DynamicImportReferencedAliases::default(),
                 lifted_setter_param: Ref::NONE,
+                lifted_import_star: Ref::NONE,
                 flags: Flags::default(),
             }
         }
@@ -206,11 +220,13 @@ pub mod js_meta {
             resolved_exports: ResolvedExports,
             resolved_export_star: ExportData,
             sorted_and_filtered_export_aliases: SortedAndFilteredExportAliases,
+            runtime_export_aliases: SortedAndFilteredExportAliases,
             top_level_symbol_to_parts_overlay: TopLevelSymbolToParts,
             cjs_export_copies: CjsExportCopies,
             wrapper_part_index: Index,
             dynamic_import_referenced_aliases: DynamicImportReferencedAliases,
             lifted_setter_param: Ref,
+            lifted_import_star: Ref,
             flags: Flags,
         }
     }
@@ -549,14 +565,16 @@ pub(crate) fn is_external_dynamic_import(
     record: &bun_ast::ImportRecord,
     source_index: u32,
 ) -> bool {
-    if !code_splitting || record.source_index.get() == source_index {
+    if !code_splitting {
         return false;
     }
     let crosses_chunk = match record.kind {
+        // Also of the file itself: nothing wraps it for that.
         ImportKind::Dynamic => true,
-        ImportKind::Require => record
-            .flags
-            .contains(bun_ast::ImportRecordFlags::CROSS_CHUNK_REQUIRE),
+        ImportKind::Require => {
+            record.source_index.get() != source_index
+                && (record.flags).contains(bun_ast::ImportRecordFlags::CROSS_CHUNK_REQUIRE)
+        }
         _ => false,
     };
     crosses_chunk && entry_point_kinds[record.source_index.get() as usize].is_entry_point()

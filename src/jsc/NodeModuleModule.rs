@@ -110,6 +110,21 @@ pub(crate) fn stat(path: &[u8]) -> i32 {
     }
 }
 
+/// `Module._initPaths()`: from now on `require()` searches `folders` before those of the `NODE_PATH` that the process started with.
+pub(crate) fn set_global_folders(folders: Vec<bun_core::Utf8Bytes<'static>>) {
+    // Such a program looks for no package on disk.
+    if crate::compiled_program::program_of_executable()
+        .is_some_and(|program| !program.allows_code_from_disk)
+    {
+        return;
+    }
+    let vm = VirtualMachine::get();
+    let folders = folders.into_iter().map(|it| it.into_vec().into()).collect();
+    vm.commonjs_global_folders.set(folders);
+    let folders = bun_ptr::BackRef::new(&vm.commonjs_global_folders);
+    (vm.transpiler).configure(move |t| t.resolver.commonjs_global_folders = Some(folders));
+}
+
 pub enum CustomLoader {
     Loader(Loader),
     Custom(Strong),
@@ -183,15 +198,18 @@ pub fn find_longest_registered_extension<'a>(
     vm: &'a VirtualMachine,
     filename: &[u8],
 ) -> Option<&'a CustomLoader> {
+    let extensions = vm.commonjs_custom_extensions.get();
     let basename = bun_paths::basename(filename);
-    let mut next: usize = 0;
+    let mut next = basename
+        .len()
+        .saturating_sub(bun_ast::loader::longest_length(extensions.keys()));
     while let Some(i) = strings::index_of_char_pos(basename, b'.', next) {
         next = i + 1;
         if i == 0 {
             continue;
         }
         let ext = &basename[i..];
-        if let Some(value) = vm.commonjs_custom_extensions.get().get(ext) {
+        if let Some(value) = extensions.get(ext) {
             return Some(value);
         }
     }

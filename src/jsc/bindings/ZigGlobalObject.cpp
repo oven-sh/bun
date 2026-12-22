@@ -353,7 +353,6 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
         // JSC options come from BUN_JSC_* (applied in the callback below), not JSC_*.
         JSC::Config::disableEnvironmentOptions();
 
-        std::set_terminate([]() { Zig__GlobalObject__onCrash(); });
         WTF::initializeMainThread();
 
         // Use JSC::initialize with a callback to set Options during initialization.
@@ -4245,15 +4244,10 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
-extern "C" void Bun__willFetch(void* bunVM, uint32_t graph, const BunString* importer);
+extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
 extern "C" void Bun__didFetch(void* bunVM);
-extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
+extern "C" void Bun__didFetchImport(void* bunVM, uint32_t graph, const BunString* key);
 extern "C" void Bun__willImport(void* bunVM, uint32_t graph, const BunString* key, const BunString* importer);
-
-static uint32_t identifierOf(Bun::JSModuleGraph* graph)
-{
-    return graph ? graph->context().identifier() : 0;
-}
 
 // The files that `bun test --aot` and `bun run --aot` compile are on disk, where each can change.
 static bool isInExecutable(const WTF::String& path)
@@ -4394,10 +4388,14 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
         }
 #endif
     }
-    if (isImportStatement && loader) {
-        auto keyBun = Bun::toString(resolved);
-        auto referrerBun = Bun::toString(referrerString);
-        Bun__willImport(globalObject->bunVM(), identifierOf(Bun::moduleGraphOfLoader(globalObject, loader)), &keyBun, &referrerBun);
+    if (isImportStatement) {
+        const bool isOutsideOfGraphs = loader == globalObject->moduleLoader();
+        auto* graph = isOutsideOfGraphs ? nullptr : Bun::moduleGraphOfLoader(globalObject, loader);
+        if (graph || isOutsideOfGraphs) {
+            auto keyBun = Bun::toString(resolved);
+            auto referrerBun = Bun::toString(referrerString);
+            Bun__willImport(globalObject->bunVM(), Bun::contextIdentifierOf(graph), &keyBun, &referrerBun);
+        }
     }
     return resolvedKey;
 }
@@ -4690,7 +4688,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSC registers what an import statement asks for before it fetches it, and not what import() asks for.
     auto* bunVM = static_cast<Zig::GlobalObject*>(globalObject)->bunVM();
     auto importer = Bun::toString(referrer);
-    Bun__willFetch(bunVM, identifierOf(graph), isFirstFetch ? &importer : nullptr);
+    Bun__willFetch(bunVM, isFirstFetch ? &importer : nullptr);
     JSValue result = Bun::fetchESMSourceCodeAsync(
         static_cast<Zig::GlobalObject*>(globalObject),
         graph,
@@ -4704,7 +4702,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         auto* code = fetched && fetched->status() == JSC::JSPromise::Status::Fulfilled ? dynamicDowncast<JSC::JSSourceCode>(fetched->result()) : nullptr;
         auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
         if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)
-            Bun__didFetchImport(bunVM, &moduleKeyBun);
+            Bun__didFetchImport(bunVM, Bun::contextIdentifierOf(graph), &moduleKeyBun);
     }
     Bun__didFetch(bunVM);
 
@@ -5629,12 +5627,21 @@ bool NativeGlobals::getOwnPropertySlot(JSC::JSObject* object, JSC::JSGlobalObjec
     if (Base::getOwnPropertySlot(object, lexicalGlobalObject, propertyName, slot))
         return true;
 
-    const JSC::HashTableValue* entry = bunGlobalObjectTable.entry(propertyName);
-    if (!entry)
-        return false;
-
     auto& vm = JSC::getVM(lexicalGlobalObject);
     JSC::JSGlobalObject* globalObject = object->globalObject();
+    const JSC::HashTableValue* entry = bunGlobalObjectTable.entry(propertyName);
+    if (!entry) {
+        JSC::JSObject* constructor;
+        if (WTF::equal(propertyName.uid(), "FinalizationRegistry"_s))
+            constructor = globalObject->finalizationRegistryConstructor();
+        else if (WTF::equal(propertyName.uid(), "WeakRef"_s))
+            constructor = globalObject->weakObjectRefConstructor();
+        else
+            return false;
+        object->putDirect(vm, propertyName, constructor, PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+        return Base::getOwnPropertySlot(object, lexicalGlobalObject, propertyName, slot);
+    }
+
     char* fields = std::bit_cast<char*>(globalObject);
     JSValue value;
     if (entry->attributes() & PropertyAttribute::CellProperty)

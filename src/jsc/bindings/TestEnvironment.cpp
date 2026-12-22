@@ -7,6 +7,7 @@
 #include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/AOTRealmStartup.h>
+#include <JavaScriptCore/MicrotaskQueue.h>
 
 const JSC::GlobalObjectMethodTable& methodTableOfProgram(int32_t executionContextId);
 
@@ -15,6 +16,48 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__TestEnvironmen
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalTestEnvironment)));
+}
+
+// Ends a turn of the event loop that is still running after `milliseconds`, such as promises that start each other again.
+extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__TestEnvironment__startCloseLimit(Zig::GlobalObject* globalObject, uint32_t milliseconds)
+{
+    auto& vm = JSC::getVM(globalObject);
+    WebCore::clientData(vm)->testEnvironmentCloseLimit = vm.addTerminationDeadline(MonotonicTime::now() + Seconds::fromMilliseconds(milliseconds));
+}
+
+// Returns whether a turn was ended. Then the file's microtasks and ticks that wait are dropped, or they would go on as before.
+extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__TestEnvironment__endCloseLimit(Zig::GlobalObject* globalObject)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* clientData = WebCore::clientData(vm);
+    auto limit = std::exchange(clientData->testEnvironmentCloseLimit, nullptr);
+    limit->cancel(vm);
+    bool didEndTurn = std::exchange(clientData->didTestEnvironmentCloseLimitEndTurn, false);
+    if (!clientData->scriptAllowed())
+        return false;
+    // If the termination isn't pending any more, native code has taken it elsewhere.
+    if (limit->didFire() && !vm.cancelTermination())
+        didEndTurn = true;
+    // A stop of the VM that was requested in between went with it.
+    if (!clientData->scriptAllowed()) [[unlikely]] {
+        vm.notifyNeedTermination();
+        return false;
+    }
+    if (!didEndTurn)
+        return false;
+
+    // The code that would have put it back was stopped.
+    globalObject->dropAsyncContextAtEventLoop();
+    vm.defaultMicrotaskQueue().clear();
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    auto setup = JSC::JSValue::decode(Bun__TestEnvironment__setupFunction(globalObject));
+    if (!scope.exception()) {
+        auto dropTicks = setup.getObject()->get(globalObject, JSC::Identifier::fromString(vm, "dropTicks"_s));
+        if (!scope.exception())
+            JSC::call(globalObject, dropTicks, JSC::ArgList(), "dropTicks is not a function"_s);
+    }
+    (void)scope.tryClearException();
+    return true;
 }
 
 extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__TestGlobals__getRestoreFunction(Zig::GlobalObject* globalObject)

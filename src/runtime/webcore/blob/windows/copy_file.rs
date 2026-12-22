@@ -188,8 +188,9 @@ impl CopyFile {
         let mut size = sys::stat(to).map_err(with_path)?.st_size;
         if size > self.max_length && self.max_length != MAX_SIZE {
             size = self.max_length;
-            let _ = sys::File::open(to, O::WRONLY, 0)
-                .and_then(|file| sys::ftruncate(file.fd(), size as i64));
+            if let Ok(file) = sys::File::open(to, O::WRONLY, 0) {
+                sys::ftruncate(file.fd(), size as i64).map_err(with_path)?;
+            }
         }
         if let Some(mode) = self.destination_mode {
             sys::chmod(to, mode).map_err(with_path)?;
@@ -362,6 +363,9 @@ impl Transfer {
         };
         let reads_all_first =
             self.is_same_file && self.destination.is_borrowed() && overwrites_source();
+        if self.source_can_block && limit > 0 && !blocking_io.skip(self.source.fd(), self.offset)? {
+            return Ok(0);
+        }
         let chunk_size = match reads_all_first {
             true => limit,
             false => limit.min(CHUNK_SIZE),

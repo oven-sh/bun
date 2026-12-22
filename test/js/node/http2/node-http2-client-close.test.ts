@@ -15,6 +15,8 @@
  * A request made in the tick of connect(), on a transport that createConnection() returns connected, counts as
  * sent: close() waits for it. close() only rejects a request that waits for the socket to connect.
  *
+ * connect() offers a TLS server h2 alone, whatever options.ALPNProtocols says, and speaks HTTP/2 also if none was selected.
+ *
  * Works with both:
  *   bun bd test test/js/node/http2/node-http2-client-close.test.ts
  *   node --test test/js/node/http2/node-http2-client-close.test.ts
@@ -2147,6 +2149,80 @@ test("close() rejects a request made while the socket of createConnection() is s
   } finally {
     server.close();
   }
+});
+
+describe("the protocol of a session", () => {
+  // The peer speaks HTTP/2 whatever the server has selected. Without `selects` it's a server without ALPN.
+  async function connectTo(
+    { selects, plain = false }: { selects?: string; plain?: boolean },
+    optionsFor: (port: number) => http2.SecureClientSessionOptions,
+  ) {
+    let frames: string[] = [];
+    const onConnection = (socket: Duplex) => void (frames = answeringPeer(socket));
+    const server = plain
+      ? net.createServer(onConnection)
+      : tls.createServer({ ...tlsPeerOptions(), ALPNProtocols: selects ? [selects] : undefined }, onConnection);
+    const port = await listen(server);
+    try {
+      const options = { rejectUnauthorized: false, ...optionsFor(port) };
+      const session = http2.connect(`${plain ? "http" : "https"}://127.0.0.1:${port}`, options);
+      const errors: unknown[] = [];
+      let events: string[] = [];
+      session.on("error", error => errors.push((error as NodeJS.ErrnoException).code));
+      session.on("connect", () => {
+        events = watchRequest(session.request({ ":path": "/" }));
+        session.close();
+      });
+      await new Promise<void>(resolve => session.on("close", resolve));
+      return { protocol: session.alpnProtocol, errors, events, requests: frames.filter(f => f.includes("#")) };
+    } finally {
+      server.close();
+    }
+  }
+  const spokenTo = { errors: [], events: answered, requests: ["HEADERS#1"] };
+
+  const lists: Record<string, http2.SecureClientSessionOptions> = {
+    "no list": {},
+    "h2 and http/1.1": { ALPNProtocols: ["h2", "http/1.1"] },
+    "http/1.1 and h2": { ALPNProtocols: ["http/1.1", "h2"] },
+    "http/1.1 alone": { ALPNProtocols: ["http/1.1"] },
+    "a Buffer": { ALPNProtocols: Buffer.from("\x02h2\x08http/1.1") },
+    "a Uint8Array": { ALPNProtocols: new Uint8Array(Buffer.from("\x02h2\x08http/1.1")) },
+  };
+  for (const [name, options] of Object.entries(lists)) {
+    test(`is h2 if the server selects it, with ${name} in the options`, async () => {
+      assert.deepStrictEqual(await connectTo({ selects: "h2" }, () => options), { protocol: "h2", ...spokenTo });
+    });
+
+    test(`is not http/1.1, with ${name} in the options`, async () => {
+      assert.deepStrictEqual(await connectTo({ selects: "http/1.1" }, () => options), {
+        protocol: undefined,
+        errors: ["ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL"],
+        events: [],
+        requests: [],
+      });
+    });
+  }
+
+  test("is false if the server selects none", async () => {
+    assert.deepStrictEqual(await connectTo({}, () => ({})), { protocol: false, ...spokenTo });
+  });
+
+  test("is what a socket of the program has selected", async () => {
+    const createConnection = (port: number) => () =>
+      tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false, ALPNProtocols: ["h2", "http/1.1"] });
+    assert.deepStrictEqual(
+      await connectTo({ selects: "http/1.1" }, port => ({ createConnection: createConnection(port) })),
+      { protocol: "http/1.1", ...spokenTo },
+    );
+  });
+
+  test("is h2c without TLS", async () => {
+    assert.deepStrictEqual(await connectTo({ plain: true }, () => ({ ALPNProtocols: ["http/1.1"] })), {
+      protocol: "h2c",
+      ...spokenTo,
+    });
+  });
 });
 
 if (typeof Bun !== "undefined") {

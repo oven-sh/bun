@@ -203,7 +203,7 @@ pub(super) fn payload_from_js<'a, 'b: 'a>(
             return Ok(Payload::Buffer(buffer));
         }
         if let Some(blob) = message.as_class_ref::<Blob>() {
-            if blob.needs_to_read_file() || blob.is_s3() {
+            if blob.is_on_disk() || blob.is_s3() {
                 return Err(global_this.throw(format_args!(
                     "{fn_name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first"
                 )));

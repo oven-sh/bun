@@ -232,7 +232,7 @@ impl Context<'_, '_> {
             return;
         }
         let is_allowed = |it: &Suggestion| match it.kind {
-            SuggestionKind::Suggestion => true,
+            SuggestionKind::Suggestion | SuggestionKind::FixWithoutComment => true,
             SuggestionKind::DangerousFix | SuggestionKind::DangerousSuggestion => {
                 options.fix_dangerously
             }

@@ -47,10 +47,10 @@ use bun_sema::program::{
 pub use bun_sema::resolve::ScriptKind;
 use bun_sema::resolve::{
     AOT_CONDITION, CaseSensitivity, Host, ModuleDetection, Options, ParseOptions, ProjectFile,
-    ProjectFiles, ancestors, contains_path, displayed_path, get_relative_path_from_directory,
-    inside, is_declaration_file_name, is_javascript, is_javascript_file, is_relative, is_same_path,
-    join, output_declaration_file_name, parent_directory, run_with_current_helpers, to_path,
-    to_path_in, typescript_path,
+    ProjectFiles, WorkUntil, ancestors, contains_path, displayed_path,
+    get_relative_path_from_directory, inside, is_declaration_file_name, is_javascript,
+    is_javascript_file, is_relative, is_same_path, join, output_declaration_file_name,
+    parent_directory, run_with_current_helpers, to_path, to_path_in, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -211,7 +211,7 @@ pub fn for_each_parallel_in_runs(
     let runners = threads.clamp(1, count.div_ceil(run));
     if runs_regions_inline() {
         region.work_off();
-    } else if is_pool_thread() {
+    } else if borrows_only_idle_threads() {
         region.work_off_with_idle_threads(runners - 1);
     } else {
         region_pool().each((), |(), (), _| region.work_off(), &vec![(); runners]);
@@ -229,7 +229,7 @@ pub(crate) fn for_each_parallel_while(
     work: &(dyn Fn(usize) + Sync),
     meanwhile: &mut dyn FnMut(),
 ) {
-    if count == 0 || runs_regions_inline() || is_pool_thread() {
+    if count == 0 || runs_regions_inline() || borrows_only_idle_threads() {
         for_each_parallel_in_runs(caches, threads, count, run, work);
         return meanwhile();
     }
@@ -257,7 +257,7 @@ pub(crate) fn for_each_fitted(
 ) {
     let most = threads.clamp(1, count.div_ceil(run).max(1));
     let first = fitted.threads().min(most);
-    if first == most || runs_regions_inline() || is_pool_thread() {
+    if first == most || runs_regions_inline() || borrows_only_idle_threads() {
         return for_each_parallel_while(caches, first, count, run, work, meanwhile);
     }
     let region = Region::new(caches, count, run, work);
@@ -304,7 +304,7 @@ pub(crate) fn for_each_with_helpers(
         helpers => helpers,
     };
     let region = Region::new(caches, count, run, work);
-    if is_pool_thread() {
+    if borrows_only_idle_threads() {
         region.work_off_with_idle_threads(helpers);
     } else {
         region_pool().each_while(
@@ -327,7 +327,7 @@ pub(crate) fn for_each_with_share(
     work: &(dyn Fn(usize) + Sync),
 ) {
     let region = Region::new(caches, count, run, work);
-    if runs_regions_inline() || is_pool_thread() {
+    if runs_regions_inline() || borrows_only_idle_threads() {
         region.work_off();
         return region.panic.resume();
     }
@@ -341,6 +341,60 @@ pub(crate) fn for_each_with_share(
             region.work_off_with_spare_threads(shares);
         },
     );
+    region.panic.resume();
+}
+
+/// `Host::work_with_spare_threads` for a program that has a share. The calling thread runs that program.
+pub(crate) fn work_with_share(
+    caches: &ThreadCaches,
+    shares: &Arc<Shares>,
+    needed: &(dyn Fn() -> usize + Sync),
+    work: &(dyn Fn(WorkUntil) -> bool + Sync),
+) {
+    if runs_regions_inline() || borrows_only_idle_threads() {
+        work(WorkUntil::Done);
+        return;
+    }
+    let own = shares.helpers_of_this_thread();
+    // A run is all that a spare thread does between joining and leaving.
+    let run = |_: usize| {
+        work(WorkUntil::NothingToDo);
+    };
+    let region = Region::new(caches, usize::MAX, 1, &run);
+    let joinable = Arc::new(JoinableRegion {
+        region: std::ptr::from_ref(&region).cast::<Region<'static>>(),
+        state: AtomicU32::new(0),
+        helpers: Helpers::Spare {
+            shares: Arc::clone(shares),
+            borrowed: AtomicUsize::new(0),
+        },
+    });
+    let work_here = |until: WorkUntil| {
+        let mut is_any_left = false;
+        bun_core::current_work::ensure_build_signal_stack();
+        let has_returned = region.panic.catch(|| is_any_left = work(until));
+        has_returned && is_any_left
+    };
+    region_pool().each_while(
+        (),
+        |(), (), _| {
+            let _lent = caches.lend();
+            work_here(WorkUntil::Done);
+        },
+        &vec![(); own],
+        || {
+            let _lent = caches.lend();
+            loop {
+                if shares.has_spare_threads() {
+                    joinable.borrow_up_to(needed().saturating_sub(own + 1));
+                }
+                if !work_here(WorkUntil::NextStep) {
+                    break;
+                }
+            }
+        },
+    );
+    joinable.close_and_wait_for_helpers();
     region.panic.resume();
 }
 
@@ -413,9 +467,13 @@ impl Shares {
         self.spare.fetch_sub(threads as isize, Ordering::Relaxed);
     }
 
+    fn has_spare_threads(&self) -> bool {
+        self.spare.load(Ordering::Relaxed) > 0
+    }
+
     /// Returns how many it got, at most `wanted`. The borrower lends each one again when it's done with it.
     fn borrow(&self, wanted: usize) -> usize {
-        if wanted == 0 || self.spare.load(Ordering::Relaxed) <= 0 {
+        if wanted == 0 || !self.has_spare_threads() {
             return 0;
         }
         let mut borrowed = 0;
@@ -450,6 +508,66 @@ impl Drop for RunsHere<'_> {
         let thread = std::thread::current().id();
         self.0.state.lock().helpers.retain(|it| it.0 != thread);
     }
+}
+
+/// The threads of the pool need the output to be set up.
+#[cfg(test)]
+fn set_up_output() {
+    static OUTPUT: std::sync::Once = std::sync::Once::new();
+    OUTPUT.call_once(bun_core::output::stdio::init);
+}
+
+#[cfg(test)]
+fn wait_until(is_true: impl Fn() -> bool) {
+    let began = Instant::now();
+    while !is_true() {
+        assert!(began.elapsed().as_secs() < 60, "it's still false");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn threads_that_become_spare_join_work_that_has_begun() {
+    set_up_output();
+    let (caches, shares) = (ThreadCaches::default(), Arc::new(Shares::new(2, 2)));
+    shares.take(0, 1);
+    let steps = AtomicUsize::new(0);
+    let has_joined = AtomicBool::new(false);
+    work_with_share(&caches, &shares, &|| 2, &|until| {
+        match until {
+            WorkUntil::NothingToDo => has_joined.store(true, Ordering::SeqCst),
+            _ if steps.fetch_add(1, Ordering::SeqCst) == 0 => {
+                assert!(!shares.has_spare_threads());
+                // The other program gets its share and ends.
+                shares.take(1, 1);
+                shares.give_back(1);
+            }
+            _ => wait_until(|| has_joined.load(Ordering::SeqCst)),
+        }
+        !has_joined.load(Ordering::SeqCst)
+    });
+    assert!(has_joined.load(Ordering::SeqCst));
+    wait_until(|| shares.spare.load(Ordering::SeqCst) == 1);
+}
+
+/// The calling thread's stack would overflow if it nested deeper each time.
+#[test]
+fn spare_threads_join_and_leave_thousands_of_times() {
+    const TIMES: usize = 20_000;
+    set_up_output();
+    let (caches, shares) = (ThreadCaches::default(), Arc::new(Shares::new(4, 1)));
+    shares.take(0, 1);
+    let times = AtomicUsize::new(0);
+    work_with_share(&caches, &shares, &|| 4, &|until| {
+        if until == WorkUntil::NothingToDo {
+            times.fetch_add(1, Ordering::SeqCst);
+        } else {
+            std::thread::yield_now();
+        }
+        times.load(Ordering::SeqCst) < TIMES
+    });
+    assert!(times.load(Ordering::SeqCst) >= TIMES);
+    wait_until(|| shares.spare.load(Ordering::SeqCst) == 3);
 }
 
 static DEDICATED_POOL: OnceLock<bun_threading::ThreadPool> = OnceLock::new();
@@ -563,29 +681,47 @@ impl Drop for PlaceOfThread {
 fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
     let place = PlaceOfThread::take();
     let sizes = last_round_stack_sizes(memory_for_last_rounds(), place.0);
-    if !sizes
-        .iter()
-        .any(|&size| run_on_new_thread(host, size, work))
-    {
+    if !sizes.iter().any(|&size| run_on_new_thread(size, work)) {
         host.parallel(1, &|_| work());
     }
 }
 
 /// Returns false if there can be no thread with a stack of that `size`.
-fn run_on_new_thread(host: &dyn Host, size: usize, work: &(dyn Fn() + Sync)) -> bool {
+fn run_on_new_thread(size: usize, work: &(dyn Fn() + Sync)) -> bool {
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new().stack_size(size);
         let started = thread.spawn_scoped(scope, || {
             bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
-            host.run_regions_inline(&mut || work());
+            run_regions_inline_during(&mut || work());
         });
         started.is_ok()
     })
 }
 
-/// A pool thread that waited until other pool threads have started its tasks could wait forever, because they may all be waiting like it.
+thread_local! {
+    static BORROWS_ONLY_IDLE_THREADS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until `work` returns, parallel regions that start on the calling thread run on it and on the threads of the pool that
+/// are idle, like they do on a pool thread.
+pub(crate) fn run_regions_on_idle_threads(work: &mut dyn FnMut()) {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BORROWS_ONLY_IDLE_THREADS.set(self.0);
+        }
+    }
+    let _reset = Reset(BORROWS_ONLY_IDLE_THREADS.replace(true));
+    work();
+}
+
 fn is_pool_thread() -> bool {
     !bun_threading::thread_pool::Thread::current().is_null()
+}
+
+/// A pool thread that waited until other pool threads have started its tasks could wait forever, because they may all be waiting like it.
+fn borrows_only_idle_threads() -> bool {
+    is_pool_thread() || BORROWS_ONLY_IDLE_THREADS.get()
 }
 
 /// From now on parallel regions run on their own pool. This is for work that blocks its thread on something Bun's pool
@@ -1031,6 +1167,13 @@ enum Helpers {
         asked: AtomicUsize,
         most: usize,
     },
+    /// Each one works on one run, leaves, and is lent to `shares` again.
+    Spare {
+        shares: Arc<Shares>,
+        borrowed: AtomicUsize,
+    },
+    /// Threads that join by themselves while they wait for something else.
+    Waiting,
 }
 
 // SAFETY: `region` is only read, by `help`, and a `Region` is shared between threads by design.
@@ -1046,6 +1189,7 @@ impl JoinableRegion {
     fn ask(self: &Arc<JoinableRegion>, region: &Region<'_>, own: usize) {
         match &self.helpers {
             Helpers::Idle { left } => self.ask_idle_threads(region, left, own),
+            Helpers::Spare { .. } | Helpers::Waiting => {}
             Helpers::Fitted { .. } if own != 0 => {}
             Helpers::Fitted { fitted, began, .. } => {
                 let for_time = began.elapsed().as_millis() as usize;
@@ -1101,6 +1245,16 @@ impl JoinableRegion {
         self.schedule_helpers(wanted.min(left));
     }
 
+    /// Borrows spare threads until `threads` are borrowed. Only the thread that started the region calls this.
+    fn borrow_up_to(self: &Arc<JoinableRegion>, threads: usize) {
+        let Helpers::Spare { shares, borrowed } = &self.helpers else {
+            return;
+        };
+        let more = shares.borrow(threads.saturating_sub(borrowed.load(Ordering::Relaxed)));
+        borrowed.fetch_add(more, Ordering::Relaxed);
+        self.schedule_helpers(more);
+    }
+
     fn schedule_helpers(self: &Arc<JoinableRegion>, helpers: usize) {
         use bun_threading::thread_pool::{Batch, Task};
         #[repr(C)]
@@ -1112,6 +1266,10 @@ impl JoinableRegion {
         impl bun_threading::OwnedTask for Helper {
             fn run(self: Box<Self>) {
                 self.region.help();
+                if let Helpers::Spare { shares, borrowed } = &self.region.helpers {
+                    borrowed.fetch_sub(1, Ordering::Relaxed);
+                    shares.lend(1);
+                }
             }
         }
         if helpers == 0 {
@@ -1139,15 +1297,24 @@ impl JoinableRegion {
         }
         // SAFETY: `state` counts this thread.
         let region = unsafe { &*self.region };
-        region.work_off_asking(&|own| self.ask(region, own));
-        self.state
-            .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
+        if let Helpers::Spare { .. } = self.helpers {
+            let _lent = region.caches.lend();
+            region.works_on_next_run();
+        } else {
+            region.work_off_asking(&|own| self.ask(region, own));
+            self.state
+                .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
+        }
         let before = self
             .state
             .fetch_sub(JoinableRegion::ONE_HELPER, Ordering::Release);
         if before == JoinableRegion::IS_CLOSED | JoinableRegion::ONE_HELPER {
             bun_threading::Futex::wake(&self.state, 1);
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & JoinableRegion::IS_CLOSED != 0
     }
 
     fn close_and_wait_for_helpers(&self) {
@@ -4286,8 +4453,8 @@ impl Host for WithOutputs<'_> {
             None => self.disk.parallel_while(count, work, meanwhile),
         }
     }
-    fn run_regions_inline(&self, work: &mut dyn FnMut()) {
-        self.disk.run_regions_inline(work);
+    fn run_regions_on_idle_threads(&self, work: &mut dyn FnMut()) {
+        self.disk.run_regions_on_idle_threads(work);
     }
     fn is_single_threaded(&self) -> bool {
         (self.built_now).is_some_and(|built_now| self.helpers(built_now) == 0)
@@ -4418,6 +4585,11 @@ fn check_with_references(
         })
         .collect();
     drop(configuration);
+    // Nothing is type checked then, so nothing reads what the projects that it references emit.
+    let root_stops = !reports_references
+        && root_index.is_some_and(|it| {
+            stops_at_its_options(request, &projects[it].project, &about_references[it])
+        });
     // A file that belongs to a referenced project is checked there, with that project's options.
     let roots: Vec<Vec<Vec<u8>>> = projects.iter().map(|p| p.project.files.clone()).collect();
     let root_paths: Vec<Vec<Vec<u8>>> = (roots.iter())
@@ -4472,11 +4644,12 @@ fn check_with_references(
     let mut is_excluded: Vec<bool> = (has_named.iter().enumerate())
         // A project that's only read is read from its sources, by the program that reads it.
         .map(|(index, has)| {
-            !has || reads_sources && !reports_references && Some(index) != root_index
+            let is_only_read = !reports_references && Some(index) != root_index;
+            !has || is_only_read && (reads_sources || root_stops)
         })
         .collect();
     let mut pending: Vec<usize> = (0..count)
-        .filter(|&index| has_named[index] && !reads_sources)
+        .filter(|&index| has_named[index] && !reads_sources && !root_stops)
         .collect();
     while let Some(index) = pending.pop() {
         let referenced = references[index].iter();
@@ -4924,6 +5097,34 @@ fn check_with_references(
         build_session.before_the_process_ends.set(Some(host));
     }
     report
+}
+
+/// True if `project` has an error about its options or references, so that no file of it is type checked, and nothing
+/// lists the files that it would have read. `about_references`: see `check_with_references`.
+fn stops_at_its_options(
+    request: &Request,
+    project: &config::Project,
+    about_references: &[ConfigError],
+) -> bool {
+    let options = &project.options;
+    // `emitDeclarationFile` reports in spite of it.
+    let emits = options.emits_declarations && !options.no_emit_on_error && !options.is_incremental;
+    let lists = [
+        &b"explainFiles"[..],
+        b"listFiles",
+        b"listFilesOnly",
+        b"traceResolution",
+    ];
+    let is_listing = |(name, value): &(Vec<u8>, Json)| {
+        lists.contains(&name.as_slice()) && *value == Json::Bool(true)
+    };
+    let mut errors = project.errors.iter().chain(about_references);
+    // `Report::files_not_checked` counts declaration files that would be checked.
+    request.stops_like_tsc
+        && options.skip_lib_check
+        && !emits
+        && !project.raw_compiler_options.iter().any(is_listing)
+        && errors.any(|it| it.kind == ConfigErrorKind::Options)
 }
 
 /// For what `tsc` has no command for: files that are passed as paths or found in a page, and that are checked in
@@ -5796,9 +5997,9 @@ fn check_named_files(
         found_by_pass: pass.map(|it| it.found),
         reparser: spares_trees.then_some(bun_sema::program::Reparser {
             host,
-            with_more_stack: |host, work| {
-                if !run_on_new_thread(host, LAST_ROUND_STACK_SIZES[1], work) {
-                    run_on_new_thread(host, WORKER_STACK_SIZE as usize, work);
+            with_more_stack: |_, work| {
+                if !run_on_new_thread(LAST_ROUND_STACK_SIZES[1], work) {
+                    run_on_new_thread(WORKER_STACK_SIZE as usize, work);
                 }
             },
         }),
@@ -6535,6 +6736,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             waiting: usize,
             /// Counts commits and discards.
             changes: u64,
+            /// The files that are asked about in parts now. A worker that waits takes part.
+            files_in_parts: Vec<Arc<JoinableRegion>>,
         }
         let activity = Guarded::new(Activity::default());
         let activity_has_changed = bun_threading::Condvar::new();
@@ -6771,7 +6974,32 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         (0..count).for_each(ask_part);
                         meanwhile();
                     } else {
-                        host.parallel_while(count, &ask_part, meanwhile);
+                        let caches = ThreadCaches::default();
+                        let region = Region::new(&caches, count, 1, &ask_part);
+                        let joinable = Arc::new(JoinableRegion {
+                            region: std::ptr::from_ref(&region).cast::<Region<'static>>(),
+                            state: AtomicU32::new(0),
+                            helpers: Helpers::Waiting,
+                        });
+                        {
+                            let mut activity = activity.lock();
+                            activity.files_in_parts.push(Arc::clone(&joinable));
+                            for _ in 0..activity.waiting.min(count.saturating_sub(1)) {
+                                activity_has_changed.notify_one();
+                            }
+                        }
+                        let ask_next_part = |_: usize| {
+                            region.works_on_next_run();
+                        };
+                        region
+                            .panic
+                            .catch(|| host.parallel_while(count, &ask_next_part, meanwhile));
+                        activity
+                            .lock()
+                            .files_in_parts
+                            .retain(|it| !Arc::ptr_eq(it, &joinable));
+                        joinable.close_and_wait_for_helpers();
+                        region.panic.resume();
                     }
                     !was_discarded.into_inner()
                 };
@@ -7114,6 +7342,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         // commits or discards a file and already has its next file wakes one waiting worker. So does a worker that
         // takes a file to recheck and leaves another one behind.
         //
+        // While a file is asked about in parts, the workers that wait take some of them.
+        //
         // Every wait ends, because every active worker eventually finds no file. The last one to do so takes the first
         // unchecked file if that was discarded, and otherwise wakes all the others. A worker that wakes up to no change
         // and no active worker returns. A waiting worker holds no lock and no file.
@@ -7185,7 +7415,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 if file.is_some() && is_called_again {
                     return true;
                 }
-                let mut activity = activity.lock();
+                let activity_of_round = activity;
+                let mut activity = activity_of_round.lock();
                 activity.active -= 1;
                 is_active = false;
                 if file.is_some() {
@@ -7206,6 +7437,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     activity_has_changed.notify_all();
                 }
                 while activity.changes == seen && activity.active != 0 && has_file_to_recheck() {
+                    let in_parts = activity.files_in_parts.iter().find(|it| !it.is_closed());
+                    if let Some(parts) = in_parts.map(Arc::clone) {
+                        drop(activity);
+                        parts.help();
+                        activity = activity_of_round.lock();
+                        continue;
+                    }
                     activity.waiting += 1;
                     activity_has_changed.wait_guarded(&mut activity);
                     activity.waiting -= 1;

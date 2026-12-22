@@ -19,7 +19,7 @@ fn e_string_init(data: &[u8]) -> E::EString {
 
 // File-split mixin pattern: a direct `impl P` block.
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn maybe_relocate_vars_to_top_level(
         &mut self,
         decls: &[G::Decl],
@@ -402,9 +402,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if used_as == UsedAs::CallTarget
-                            && name == b"require"
-                            && !p.is_module_require_hidden(name_loc)
+                        let calls_require = used_as == UsedAs::CallTarget && name == b"require";
+                        if calls_require && p.keeps_module_require() {
+                            p.module_requires_kept += 1;
+                        } else if calls_require
+                            && !p.is_module_require_hidden(target.loc)
                             && !(p.is_module_initialized
                                 && p.reassignments.may_assign(b"module", p.define))
                         {
@@ -642,6 +644,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
                 js_ast::ExprData::EImportMeta(_) => {
+                    if name == b"require"
+                        && used_as == UsedAs::Initializer
+                        && p.options.replaces_require_of_bun_output
+                    {
+                        p.forget_import_meta(target.loc);
+                        p.record_usage_of_runtime_require();
+                        return Some(p.value_for_require(loc));
+                    }
+
                     let is_assigned = used_as.is_assigned();
                     p.note_property_of_import_meta(target.loc, name, is_assigned);
 
@@ -788,6 +799,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     p.note_commonjs_export_use(name, ref_, used_as);
 
                                     p.record_usage(ref_);
+                                    p.module_exports_name_count += 1;
 
                                     return Some(p.new_expr(
                                         // Record this as from module.exports
@@ -862,6 +874,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     loc,
                                 });
                             }
+                        } else if !enabled {
+                            return Some(Expr {
+                                data: js_ast::ExprData::EUndefined(E::Undefined),
+                                loc,
+                            });
                         } else {
                             // This error is a bit out of place since the HMR
                             // API is validated in the parser instead of at

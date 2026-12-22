@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4e269ff7a1aa9c3f01d9c74dff4f11572a810e10de4169da5d9f736712c44ae3.
+// Written against that file with the SHA-256 8581ec95f4956ff21f3a3cfe9ad9125e21b1abd2e501fa1e7979246d5899dfb6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -1177,6 +1177,19 @@ function shapedValue(exchange: Exchange, index: number): $Node.HttpHeaderValue {
   return plainShapedValue(exchange, index);
 }
 
+// The other text has no such lists, so a test that has replaced push or slice sees no call of them.
+function append<T>(list: T[], value: T): void {
+  if (CAN_REPLACE_BUILT_INS) $arrayPush(list, value);
+  else list.push(value);
+}
+
+function copyOf(list: string[]): string[] {
+  if (!CAN_REPLACE_BUILT_INS) return list.slice();
+  const copy: string[] = [];
+  for (let i = 0; i < list.length; i++) $arrayPush(copy, list[i]);
+  return copy;
+}
+
 function namesOf(shape: HeaderShape): string[] {
   let names = shape.names;
   if (names === null) {
@@ -1184,8 +1197,8 @@ function namesOf(shape: HeaderShape): string[] {
     const keys: string[] = [];
     for (let index = 0; index < shape.count; index++) {
       const node = shapeAt(shape, index);
-      names.push(node.name);
-      keys.push(node.key);
+      append(names, node.name);
+      append(keys, node.key);
     }
     shape.names = names;
     shape.keys = keys;
@@ -1212,7 +1225,7 @@ function childOf(parent: HeaderShape, name: string, key: string): HeaderShape | 
   if (headerShapeCount === kMaxHeaderShapes || isArrayIndex(key)) return null;
   headerShapeCount++;
   const child = new HeaderShape(parent, name, key, bitsOfHeaderKey(key));
-  children.push(child);
+  append(children, child);
   return child;
 }
 
@@ -1889,7 +1902,7 @@ OutgoingMessage.prototype.getHeaderNames = function getHeaderNames(this: $Node.O
   const exchange = this.$exchange;
   // oxlint-disable-next-line bun/no-duplicate-conditional-property-access
   if (exchange !== undefined && exchange.response === this && exchange.shape !== spilledHeadersShape)
-    return keysOf(exchange.shape).slice();
+    return copyOf(keysOf(exchange.shape));
   return this[kOutHeaders] !== null ? ObjectKeys(this[kOutHeaders]) : [];
 };
 
@@ -1899,7 +1912,7 @@ OutgoingMessage.prototype.getRawHeaderNames = function getRawHeaderNames(this: $
   const exchange = this.$exchange;
   // oxlint-disable-next-line bun/no-duplicate-conditional-property-access
   if (exchange !== undefined && exchange.response === this && exchange.shape !== spilledHeadersShape)
-    return namesOf(exchange.shape).slice();
+    return copyOf(namesOf(exchange.shape));
   const headersMap = this[kOutHeaders];
   if (headersMap === null) return [];
 
@@ -2293,7 +2306,10 @@ OutgoingMessage.prototype.end = function end(
 
   const finish = onFinish.bind(undefined, this);
   // As in Node, a last write to a connection that was gone before end() doesn't complete the message or call the callback.
-  const lastWrite = this[kSocket]?.destroyed ? nop : finish;
+  // Nor does that of a request whose socket has failed a write. For a response it fails the callback.
+  const socket = this[kSocket];
+  const isGone = socket?.destroyed || (socket?.errored && this[kFinishesWithoutLastWrite] === undefined);
+  const lastWrite = isGone ? nop : finish;
 
   if (this._hasBody && this.chunkedEncoding) {
     this._send("0\r\n" + this._trailer + "\r\n", "latin1", lastWrite);

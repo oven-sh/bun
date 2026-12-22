@@ -20,7 +20,7 @@ pub(crate) use super::bun_test;
 use crate::generated_bindgen::expect::{js_Expect, js_ExpectTypeOf};
 use crate::generated_bindgen::jest::{Bun__Jest__returnUndefined, Bun__Jest__setDefaultTimeout};
 use super::pretty_format::{self, JestPrettyFormat};
-use super::scope_functions::{create_bound, Mode as ScopeKind, ScopeFunctions};
+use super::scope_functions::{create_bound, default_timeout_ms, FunctionKind, Mode as ScopeKind, ScopeFunctions};
 use super::snapshot::Snapshots;
 use super::timers::fake_timers;
 use super::{vi_utils, vi_wait};
@@ -570,6 +570,15 @@ pub(crate) fn file_generation() -> u32 {
         runner.node_test_used.set(true);
         runner.bun_test_root.file_generation.get()
     })
+}
+
+/// Reached only from `node:test`, for a `before()` or `after()` with a `timeout` of its own. That one ends the hook, and
+/// bun:test's only a hook that blocks the event loop, so it is never the earlier one nor shorter than without the option.
+pub(crate) fn node_test_hook_timeout(own: f64) -> f64 {
+    match default_timeout_ms(FunctionKind::Hook) {
+        0 => 0.0,
+        ms => own.max(f64::from(ms)),
+    }
 }
 
 /// Reached only from `node:test` (`t.skip()` / `t.todo()` at runtime): overrides

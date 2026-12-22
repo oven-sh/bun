@@ -185,6 +185,43 @@ impl PackageJSON {
                 .filter_map(move |row| Some((row.value.as_str()?, group.behavior())))
         })
     }
+
+    /// Whether the package says that it works without `specifier`. Reads the text again, as only an import that can't be resolved asks.
+    pub fn lists_as_optional(&self, specifier: &[u8]) -> bool {
+        let Some(name) = Package::parse_name(specifier) else {
+            return false;
+        };
+        let log = js_ast::Log::default();
+        let Ok(json) = json_parser::ParsedJson::parse_package_json(&self.source, &log) else {
+            return false;
+        };
+        let row = |list: &[u8]| json.root.get(list)?.get(name);
+        row(b"optionalDependencies").is_some()
+            || row(b"peerDependenciesMeta")
+                .and_then(|it| it.get(b"optional")?.as_bool())
+                .unwrap_or(false)
+    }
+
+    /// The packages that this one may import. Reads the text again, as only a build with `--external` asks.
+    pub(crate) fn list_dependency_names(&self) -> Vec<Vec<u8>> {
+        let log = js_ast::Log::default();
+        let Ok(json) = json_parser::ParsedJson::parse_package_json(&self.source, &log) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for group in [
+            &b"dependencies"[..],
+            b"optionalDependencies",
+            b"peerDependencies",
+        ] {
+            let rows = json.root.get(group).map(|it| it.data);
+            if let Some(js_ast::ExprData::EObjectJSON(rows)) = rows {
+                let rows = rows.get().properties().iter();
+                names.extend(rows.map(|row| row.key.slice().to_vec()));
+            }
+        }
+        names
+    }
 }
 
 #[derive(Default)]

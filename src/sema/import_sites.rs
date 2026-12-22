@@ -21,9 +21,10 @@ pub use alternatives::is_escaped_in_url;
 pub use call_sites::{
     MockWordsInText, RequireCall, RequireCallForm, WORDS_THAT_MOCK_LOOKS_FOR_IN_FACTORY,
     does_import_meta_resolve_ask_resolver, ends_in_call_that_reads_frame_of_caller,
-    find_heritage_constructed, find_heritage_of_super_call, find_module_printed_as_require,
-    find_require_call, is_linked_by_bundler, is_module_call_of_plugin, is_name_read_by_transpiler,
-    is_name_written_out, may_spell_word_that_mock_looks_for, names_word_that_mock_looks_for,
+    find_heritage_constructed, find_heritage_of_super_call, find_module_of_require_call,
+    find_module_printed_as_require, find_require_call, is_linked_by_bundler,
+    is_module_call_of_plugin, is_name_read_by_transpiler, is_name_written_out,
+    may_spell_word_that_mock_looks_for, names_word_that_mock_looks_for,
 };
 pub(crate) use call_sites::{
     call_site_arguments, call_site_kind, is_free_common_js, is_in_with_scope, is_process,
@@ -63,7 +64,9 @@ pub use statements::{SitesByName, find_sites_by_name, find_statement_sites};
 pub(crate) use touched_exports::{
     is_module_that_reaches_modules, reaches_modules_unnamed, touches_export,
 };
-pub use wrapper_variables::{reads_what_wrapper_hands_in, redeclares_what_wrapper_hands_in};
+pub use wrapper_variables::{
+    may_call_replaced_require, reads_what_wrapper_hands_in, redeclares_what_wrapper_hands_in,
+};
 pub use written_arms::{
     find_names_folded_by_transpiler, find_names_read_by_transpiler, find_written_arms,
 };

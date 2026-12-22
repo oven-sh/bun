@@ -14,10 +14,28 @@ pub struct Labels<'a> {
     jumps: Vec<(u32, Name<'a>)>,
 }
 
-/// True if `statement`'s label can be removed: no comment is lost, `body` doesn't become a directive, and it doesn't
-/// continue the previous statement.
+/// True if `body` could be a directive without `statement`'s label.
 ///
 /// `known` remembers whether the parent of a statement and its labels can have directives.
+fn becomes_directive<'a>(
+    statement: Stmt<'a>,
+    body: Stmt<'a>,
+    known: &mut AncestorMemo<'a, bool>,
+) -> bool {
+    let has_directives = known.find(Node::Stmt(statement), |_, ancestor| match ancestor {
+        Node::Stmt(it) if it.tag() == StmtTag::Labeled => None,
+        Node::File(_) => Some(true),
+        Node::Func(func) => Some(func.kind() != FnKind::StaticBlock),
+        _ => Some(false),
+    });
+    has_directives == Some(true)
+        && body
+            .as_expr()
+            .is_some_and(|e| e.as_string().is_some() || ast_utils::is_static_template_literal(e))
+}
+
+/// True if `statement`'s label can be removed: no comment is lost, `body` doesn't become a directive, and it doesn't
+/// continue the previous statement.
 fn is_fixable<'a>(
     statement: Stmt<'a>,
     label: Ident<'a>,
@@ -29,16 +47,7 @@ fn is_fixable<'a>(
         return false;
     }
 
-    let has_directives = known.find(Node::Stmt(statement), |_, ancestor| match ancestor {
-        Node::Stmt(it) if it.tag() == StmtTag::Labeled => None,
-        Node::File(_) => Some(true),
-        Node::Func(func) => Some(func.kind() != FnKind::StaticBlock),
-        _ => Some(false),
-    });
-    if has_directives == Some(true)
-        && let Some(e) = body.as_expr()
-        && (e.as_string().is_some() || ast_utils::is_static_template_literal(e))
-    {
+    if becomes_directive(statement, body, known) {
         return false;
     }
 
@@ -127,8 +136,11 @@ impl Rule for NoUnusedLabels {
                 continue;
             };
             cx.report(label, UNUSED).data("name", label).fix(|fixer| {
-                // oxlint always replaces the statement with its body.
+                // oxlint replaces the statement with its body, even if that's a directive.
                 if fixer.file().language().is_oxlint() {
+                    if becomes_directive(statement, body, &mut known) {
+                        return None;
+                    }
                     return Some(fixer.replace(statement, body.text()));
                 }
                 is_fixable(statement, label, body, &mut known)

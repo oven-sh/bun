@@ -1,7 +1,6 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 
-use bun_core::BoundedArray;
 use bun_core::Output;
 use bun_core::strings;
 use bun_event_loop::ConcurrentTask::ConcurrentTask;
@@ -21,7 +20,7 @@ use bun_jsc::{
 use bun_jsc::{JsCell, WrapperGuard};
 use bun_ptr::{RefPtr, ThreadSafeRefCount};
 use bun_sys::{self, SystemErrno};
-use bun_threading::Mutex;
+use bun_threading::{Guarded, Mutex};
 use bun_watcher::WatchItemKind;
 
 use crate::generated_bindgen::node_fs_watcher::js_FSWatcher as js;
@@ -68,8 +67,7 @@ pub(crate) struct FSWatcher {
 
     /// The JS wrapper holds one ref, and so does each task queued for the JS thread.
     ref_count: ThreadSafeRefCount<FSWatcher>,
-    /// What the next task delivers. On POSIX, under the lock of `PathWatcherManager`.
-    pending_events: JsCell<Events>,
+    waiting: Guarded<WaitingEvents>,
 
     /// Armed until `detach()`: the watcher closes with the context that started it.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
@@ -102,15 +100,22 @@ impl FSWatcher {
     }
 }
 
+/// The events that the JS thread hasn't taken yet.
+#[derive(Default)]
+struct WaitingEvents {
+    events: Vec<Event>,
+    /// A task that takes them is on its way to the JS thread.
+    has_task: bool,
+}
+
 pub(crate) struct FSWatchTask {
-    events: Events,
     concurrent_task: ConcurrentTask,
     ctx: RefPtr<FSWatcher>,
 }
 
 impl BoxedTask for FSWatchTask {
     const TAG: TaskTag = task_tag::FSWatchTask;
-    /// A batch of events the watcher thread posted that nobody will emit.
+    /// The events are dropped with the watcher.
     fn release_unrun(self: Box<Self>) {}
     /// The watcher closes with the context that started it (`abort_handle`); a batch that arrives
     /// afterwards finds it closed.
@@ -119,12 +124,15 @@ impl BoxedTask for FSWatchTask {
     }
 }
 
-type Events = BoundedArray<Event, 8>;
-
 impl FSWatchTask {
-    /// JS thread: deliver each batched event to the listener.
+    /// JS thread: deliver every event that waits to the listener.
     pub(crate) fn run(&mut self) -> JsResult<()> {
-        for event in self.events.as_slice() {
+        let WaitingEvents { events, .. } = core::mem::take(&mut *self.ctx.waiting.lock());
+        for (i, event) in events.iter().enumerate() {
+            // Microtasks run between two events, as in Node.js.
+            if i > 0 && self.ctx.ctx.event_loop().drain_microtasks().is_err() {
+                break;
+            }
             let emitted = match event {
                 Event::Rename(file_path) => self.ctx.emit::<{ EventType::Rename }>(file_path),
                 Event::Change(file_path) => self.ctx.emit::<{ EventType::Change }>(file_path),
@@ -157,12 +165,8 @@ impl FSWatchTask {
 }
 
 impl FSWatcher {
-    fn append_event(self: &RefPtr<Self>, event: Event) {
-        if self.pending_events.get().len() == 8 {
-            self.enqueue_events();
-        }
-        self.pending_events
-            .with_mut(|events| events.append_assume_capacity(event));
+    fn append_event(&self, event: Event) {
+        self.waiting.lock().events.push(event);
     }
 
     fn enqueue_abort(self: &RefPtr<Self>) {
@@ -171,19 +175,22 @@ impl FSWatcher {
     }
 
     fn enqueue_events(self: &RefPtr<Self>) {
-        if self.pending_events.get().is_empty() {
-            return;
+        {
+            let mut waiting = self.waiting.lock();
+            if waiting.events.is_empty() || waiting.has_task {
+                return;
+            }
+            waiting.has_task = true;
         }
+        // A closed watcher delivers nothing more.
         let Some(ctx) = self.ref_task() else {
-            self.pending_events.with_mut(Events::clear);
             return;
         };
-        let batch = Box::new(FSWatchTask {
-            events: self.pending_events.take(),
+        let task = Box::new(FSWatchTask {
             concurrent_task: ConcurrentTask::default(),
             ctx,
         });
-        let _ = (self.handle).post_intrusive(batch, |batch| &mut batch.concurrent_task);
+        let _ = (self.handle).post_intrusive(task, |task| &mut task.concurrent_task);
     }
 }
 
@@ -287,6 +294,15 @@ impl FSWatcher {
         }
 
         this.append_event(event);
+    }
+
+    /// Whether the last event that waits is a "change" of `path`, so that the listener has yet to look at it.
+    #[cfg(not(windows))]
+    pub(crate) fn has_waiting_change(ctx: *mut c_void, path: &[u8]) -> bool {
+        matches!(
+            Self::from_ctx(&ctx).waiting.lock().events.last(),
+            Some(Event::Change(waiting)) if **waiting == *path
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -742,7 +758,7 @@ impl FSWatcher {
         let watcher = RefPtr::new(FSWatcher {
             ctx: bun_ptr::BackRef::new(vm_ref),
             handle: vm_ref.handle(),
-            pending_events: JsCell::new(Events::new()),
+            waiting: Guarded::default(),
             mutex: Mutex::default(),
             signal: JsCell::new(args.signal),
             persistent: Cell::new(args.persistent),

@@ -392,7 +392,11 @@ impl Resolver<'_> {
     }
 
     /// Where `<place>/node_modules/<package>` leads: packages may be links into a store.
-    fn find_folder_of_package(&mut self, place: &[u8], package: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn find_folder_of_package(
+        &mut self,
+        place: &[u8],
+        package: &[u8],
+    ) -> Option<Vec<u8>> {
         let folder = Path::from_parts(&[place, NODE_MODULES, package]);
         let directory = self.read_dir_info_ignore_error(&folder)?;
         let real_path = match directory.abs_real_path {

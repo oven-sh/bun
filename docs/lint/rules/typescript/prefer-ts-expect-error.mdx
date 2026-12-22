@@ -14,7 +14,7 @@ deprecated: true
 
 `@ts-ignore` hides every type error on the next line, forever. When the error is fixed, the comment stays, and the next real error on that line is hidden too. `@ts-expect-error` does the same job, but TypeScript complains once there's no error left to hide, so you know to delete it.
 
-`--fix` replaces `@ts-ignore` with `@ts-expect-error`.
+`--fix-dangerously` replaces `@ts-ignore` with `@ts-expect-error`. `--fix` doesn't, because `@ts-expect-error` is an error itself where there's nothing to ignore.
 
 typescript-eslint has deprecated this rule. Use `@typescript-eslint/ban-ts-comment` instead.
 

@@ -536,11 +536,7 @@ impl PipeCell {
     }
 
     pub(crate) fn stream(&self) -> Option<crate::webcore::ReadableStream> {
-        let stream = js::pipe_stream(self.0.get()?);
-        if stream.is_empty() {
-            return None;
-        }
-        crate::webcore::ReadableStream::from_js_direct(stream)
+        ReadableSinkController::stream(self.0.get()?)
     }
 
     pub(crate) fn take_stream(&self) -> Option<crate::webcore::ReadableStream> {
@@ -646,6 +642,7 @@ pub enum SourceHandle {
     FetchResponseBody(BackRef<crate::webcore::fetch::fetch_tasklet::FetchTasklet>),
     ServerRequestBody(crate::server::AnyRequestContext),
     S3DownloadBody(BackRef<crate::webcore::s3::client::S3HttpDownloadStreamingTask>),
+    Parts(BackRef<crate::webcore::blob::parts::PartsStream>),
     HTMLRewriter(BackRef<crate::api::html_rewriter::RewriterPipe>),
     /// `bun:internal-for-testing` only: `ready()` re-enters the stream's
     /// `on_cancel`, making consumed-during-`signal_drained` re-entrancy
@@ -654,21 +651,6 @@ pub enum SourceHandle {
 }
 
 impl SourceHandle {
-    /// Of the file that is still read for this source, if there is one.
-    pub(crate) fn stat_file(self) -> Option<sys::Stat> {
-        let mut source = self;
-        loop {
-            source = match source {
-                SourceHandle::FileReader(reader) => return reader.stat_file(),
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
-                SourceHandle::HTMLRewriter(pipe) => {
-                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
-                }
-                _ => return None,
-            };
-        }
-    }
-
     /// Disconnect the upstream source: JSController → detach; ByteStream → clear its SinkHandle.
     pub(crate) fn detach(self, global: &JSGlobalObject) {
         match self {
@@ -717,6 +699,7 @@ impl SourceHandle {
                     p.on_stream_cancelled()
                 })
             }
+            SourceHandle::Parts(p) => drop(p.release()),
             SourceHandle::ServerRequestBody(_) => {}
             SourceHandle::HTMLRewriter(p) => {
                 bun_removable_features::removable_body!(HtmlRewriter, Abort, { p.on_close(err) })
@@ -763,37 +746,6 @@ impl SourceHandle {
         }
     }
 
-    /// Whether this is a file that is read, maybe by other rewrites.
-    pub(crate) fn is_file(self) -> bool {
-        let mut source = self;
-        loop {
-            source = match source {
-                SourceHandle::FileReader(_) => return true,
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
-                SourceHandle::HTMLRewriter(pipe) => {
-                    return removable_body_behind_value!(HtmlRewriter, { pipe.input_is_file() });
-                }
-                _ => return false,
-            };
-        }
-    }
-
-    /// This rewrite, or one whose output it reads, has read all of a file: only a handler is waited for. The file was no larger than one
-    /// read, or it would be read on only after the handler.
-    pub(crate) fn waits_for_handler_only(self) -> bool {
-        let mut source = self;
-        loop {
-            source = match source {
-                _ if source.has_all_input() => return source.is_file(),
-                SourceHandle::ByteStream(bytes) => bytes.producer.get(),
-                SourceHandle::HTMLRewriter(pipe) => {
-                    removable_body_behind_value!(HtmlRewriter, { pipe.input_source() })
-                }
-                _ => return false,
-            };
-        }
-    }
-
     fn close_js_controller(global: &JSGlobalObject, cpp: JSValue, reason: JSValue) {
         crate::dispatch::fold(ReadableSinkController::on_close(cpp, global, reason));
     }
@@ -822,6 +774,7 @@ impl SourceHandle {
             SourceHandle::S3DownloadBody(p) => {
                 removable_body_behind_value!(S3Client, { p.on_stream_drained() })
             }
+            SourceHandle::Parts(p) => removable_body_behind_value!(Bodies, { p.on_ready() }),
             SourceHandle::TestingCancelOnDrain(p) => {
                 p.on_cancel();
             }
@@ -837,6 +790,7 @@ impl SourceHandle {
         match self {
             SourceHandle::FetchResponseBody(p) => p.on_body_stream_collected(),
             SourceHandle::S3DownloadBody(p) => p.on_stream_collected(),
+            SourceHandle::Parts(p) => drop(p.release()),
             SourceHandle::None
             | SourceHandle::JSController(_)
             | SourceHandle::ServerRequestBody(_)
@@ -858,6 +812,7 @@ impl SourceHandle {
         match self {
             SourceHandle::FetchResponseBody(p) => p.on_start(),
             SourceHandle::S3DownloadBody(p) => p.on_consumer_attached(),
+            SourceHandle::Parts(p) => removable_body_behind_value!(Bodies, { p.on_ready() }),
             // Remaining variants leave `on_start` at the trait default (no-op).
             SourceHandle::None
             | SourceHandle::JSController(_)

@@ -639,7 +639,12 @@ impl Package<u64> {
                             .iter()
                             .enumerate()
                         {
-                            if dependency.name_hash == key.hash {
+                            if dependency.name_hash == key.hash
+                                && dependency
+                                    .name
+                                    .slice(string_builder.string_bytes.as_slice())
+                                    == key.slice(&manifest.string_buf)
+                            {
                                 if group == DependencyGroup::Optional {
                                     duplicate_at = Some(j);
                                     break;
@@ -1070,6 +1075,7 @@ impl Diff {
                 let to_dep = &to_deps[to_i];
                 from_dep.name_hash == to_dep.name_hash
                     && from_dep.behavior.difference(Behavior::BUNDLED) == to_dep.behavior
+                    && from_dep.name.eql(to_dep.name, from_buf!(), to_buf!())
             });
 
             let Some(cur_to_i) = found else {
@@ -1208,15 +1214,6 @@ impl Diff {
                 if is_explicit_update_target
                     || (from_dep.version.tag() == dependency::version::Tag::Tarball
                         && pm.repins_tarball(from_dep, from_buf!(), named_update_here))
-                    || locked.is_some_and(|locked| {
-                        Self::locked_version_is_out_of_range(
-                            &pm.lockfile,
-                            locked,
-                            to_lockfile,
-                            to_deps,
-                            cur_to_i,
-                        )
-                    })
                     // Bun 1.4 and older could leave out the packages that a workspace depends on.
                     // These are the rows that `verify_resolutions` fails the install for.
                     || (!frozen
@@ -1745,42 +1742,6 @@ impl Diff {
         }
     }
 
-    /// A one-sided merge can leave a pin that the unchanged range rules out. Only flags clear cases.
-    fn locked_version_is_out_of_range(
-        from_lockfile: &Lockfile,
-        locked: PackageID,
-        to_lockfile: &Lockfile,
-        to_deps: &[Dependency],
-        to_i: usize,
-    ) -> bool {
-        let to_dep = &to_deps[to_i];
-        let packages = &from_lockfile.packages;
-        let to_buf = to_lockfile.buffers.string_bytes.as_slice();
-        let declared = to_lockfile.catalogs.resolve_range(to_buf, to_dep);
-        let (Some(ResolutionKind::Npm(resolved)), Some(npm)) = (
-            (packages.items_resolution().get(locked)).map(ResolutionType::kind),
-            declared.try_npm(),
-        ) else {
-            return false;
-        };
-        let from_buf = from_lockfile.buffers.string_bytes.as_slice();
-        // bun.lock binds rows by name, so an optional row that never resolved can point anywhere.
-        !to_dep.behavior.is_peer()
-            && !to_dep.behavior.is_optional()
-            // `*` can pin the prerelease that `latest` points at, which no range "satisfies".
-            && !resolved.version.tag.has_pre()
-            && (npm.name).eql(packages.items_name()[locked], to_buf, from_buf)
-            && !to_lockfile.overrides.has_rule_for_name(to_dep.name_hash)
-            && !(npm.version).satisfies(resolved.version, to_buf, from_buf)
-            // A name in two groups gets one version, which only has to fit one of the ranges.
-            && (to_deps.iter())
-                .filter(|other| {
-                    other.name_hash == to_dep.name_hash && !other.behavior.is_workspace()
-                })
-                .count()
-                == 1
-    }
-
     /// `to` is about to replace `from_id`. Its dependencies keep the resolutions that `generate`
     /// would let the root's dependencies keep.
     pub(crate) fn keep_resolutions(pm: &mut PackageManager, from_id: PackageID, to: &Package) {
@@ -1797,14 +1758,7 @@ impl Diff {
             let to_dep = &lockfile.buffers.dependencies[to_i];
             let kept = Self::locked_for(lockfile, from, to_dep, |from_dep, locked| {
                 lockfile.packages.items_resolution()[locked].tag != ResolutionTag::Folder
-                    && ((Dependency::eql(to_dep, from_dep, buf, buf)
-                        && !Self::locked_version_is_out_of_range(
-                            lockfile,
-                            locked,
-                            lockfile,
-                            to.dependencies.get(&lockfile.buffers.dependencies),
-                            to_i.index() - to.dependencies.begin() as usize,
-                        ))
+                    && (Dependency::eql(to_dep, from_dep, buf, buf)
                         || Self::locked_version_satisfies(lockfile, locked, to_dep, buf))
             });
             if let Some(locked) = kept {
@@ -1823,7 +1777,11 @@ impl Diff {
         from.ids().find_map(|from_i| {
             let from_dep = &lockfile.buffers.dependencies[from_i];
             let locked = lockfile.buffers.resolutions[from_i];
-            if from_dep.name_hash != to_dep.name_hash || from_dep.behavior != to_dep.behavior {
+            let buf = lockfile.buffers.string_bytes.as_slice();
+            if from_dep.name_hash != to_dep.name_hash
+                || from_dep.behavior != to_dep.behavior
+                || !from_dep.name.eql(to_dep.name, buf, buf)
+            {
                 return None;
             }
             (locked.within(lockfile.packages.items_resolution()))
@@ -1907,6 +1865,7 @@ impl Diff {
 /// The fields of `PackageManager` that parsing a package.json uses.
 pub struct PackageParseContext<'a> {
     link_workspace_packages: bool,
+    is_global: bool,
     known_npm_aliases: &'a mut NpmAliasMap,
     workspace_root_name_hash: &'a mut PackageNameHash,
     workspace_root_version: &'a mut Box<[u8]>,
@@ -1940,6 +1899,7 @@ impl PackageManager {
     ) -> (&mut Lockfile, RootParseContext<'_>, PackageParseContext<'_>) {
         let ctx = PackageParseContext {
             link_workspace_packages: self.options.link_workspace_packages,
+            is_global: self.options.global,
             known_npm_aliases: &mut self.known_npm_aliases,
             workspace_root_name_hash: &mut self.workspace_root_name_hash,
             workspace_root_version: &mut self.workspace_root_version,
@@ -2038,7 +1998,8 @@ impl Package<u64> {
         let nameless_alias = dependency::nameless_npm_alias(version);
         if external_alias.value.is_empty() || nameless_alias.is_some() {
             // Packages that others publish do have these, and that is not this project's error.
-            if !kind.is_project() {
+            // Bun 1.4.3 and older could write `"": "."` to the global package.json.
+            if !kind.is_project() || (ctx.is_global && external_alias.value.is_empty()) {
                 log.add_warning_fmt_no_excerpt(
                     source,
                     key_loc,
@@ -2410,7 +2371,11 @@ impl Package<u64> {
             let entry = duplicate_checker_map.entry(external_alias.hash);
             if let zig_hash_map::MapEntry::Occupied(original) = &entry {
                 // duplicate dependencies are allowed in optionalDependencies
-                if group == DependencyGroup::Optional {
+                if group == DependencyGroup::Optional
+                    && (package_dependencies.iter())
+                        .filter(|dep| dep.name_hash == this_dep.name_hash)
+                        .all(|dep| dep.name.eql(this_dep.name, buf, buf))
+                {
                     for package_dep in package_dependencies.iter_mut() {
                         if package_dep.name_hash == this_dep.name_hash
                             && !package_dep.behavior.is_workspace()

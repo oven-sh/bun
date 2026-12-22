@@ -46,6 +46,7 @@ use bun_resolver::node_fallbacks;
 use bun_resolver::{GlobalCache, ResultUnion as ResolveResultUnion};
 
 use crate::api::SSLContextCache::SSLContextCache;
+use crate::cli::startup_options;
 use crate::cli::upgrade_command::FileSystemTmpdirExt as _;
 use crate::generated_bindgen::jsc_hooks::{Bun__onRejectPreload, Bun__onResolvePreload};
 use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
@@ -102,6 +103,9 @@ pub(crate) struct RuntimeState {
     pub(crate) matcher_pass: Cell<*const crate::test_runner::expect::expect_deferred::Pass>,
     /// For the `node:fs` calls that have no binding object. See [`with_node_fs`].
     node_fs: JsCell<Option<crate::node::fs::NodeFS>>,
+    /// Of `fs.Utf8Stream`.
+    pub(crate) unsettled_writes:
+        core::cell::RefCell<crate::node::settleable_write::UnsettledWrites>,
     /// Installed while `process.on("memoryPressure", ...)` has a listener.
     pub(crate) memory_pressure_watcher: crate::node::memory_pressure::WatcherSlot,
     pub(crate) browsers: crate::webview::Browsers,
@@ -309,6 +313,7 @@ fn init_runtime_state(
         test_runner: Cell::new(None),
         matcher_pass: Cell::new(ptr::null()),
         node_fs: JsCell::new(None),
+        unsettled_writes: Default::default(),
         memory_pressure_watcher: Default::default(),
         browsers: Default::default(),
         spare_codec_memory: JsCell::default(),
@@ -1001,7 +1006,7 @@ fn has_blob_url(blob_id: &[u8]) -> bool {
 fn name_text_of_blob_url(blob_id: &[u8], vm: &VirtualMachine) -> Option<Vec<u8>> {
     let registry = crate::webcore::object_url_registry::ObjectURLRegistry::singleton();
     let blob = registry.resolve_and_dupe(blob_id)?;
-    let loader = blob.get_loader(vm).filter(|_| !blob.needs_to_read_file());
+    let loader = blob.get_loader(vm).filter(|_| !blob.is_on_disk());
     loader.map(|it| bun_aot::module_keys::name_of_text(it, blob.shared_view()))
 }
 
@@ -1120,6 +1125,8 @@ mod without_on_load_plugins {
             if let Some(blob) =
                 ObjectURLRegistry::singleton().resolve_and_dupe(&specifier[b"blob:".len()..])
             {
+                let blob = crate::webcore::blob::parts::in_memory(&blob)
+                    .map_err(|_| bun_jsc::CrateError::ModuleNotFound)?;
                 let blob: &'a Blob = source_blob.insert(blob);
                 loader = blob.get_loader(jsc_vm);
 
@@ -1283,17 +1290,18 @@ fn parse_worker_exec_argv_flags(
     let mut flags = WorkerExecArgvFlags {
         allow_addons: true,
         allow_ffi_cc: true,
+        preloads: Vec::new(),
         invalid: None,
     };
-    if crate::cli::startup_options::may_refuse_options() {
-        let words = exec_argv.iter().map(|arg| arg.to_owned_slice_z());
-        let words: Vec<_> = words.collect();
+    let words: Vec<_> = exec_argv.iter().map(|arg| arg.to_owned_slice_z()).collect();
+    let may_refuse_options = startup_options::may_refuse_options();
+    if may_refuse_options {
         let words: Vec<&[u8]> = words.iter().map(|word| word.as_bytes()).collect();
-        crate::cli::startup_options::warn_of_ignored_options(&words);
+        startup_options::warn_of_ignored_options(&words);
     }
-    for arg in exec_argv {
-        let owned = arg.to_owned_slice_z();
-        let bytes = owned.as_bytes();
+    let mut imports = Vec::new();
+    let mut words = words.iter().map(|word| word.as_bytes());
+    while let Some(bytes) = words.next() {
         if bytes.first() != Some(&b'-') {
             break;
         }
@@ -1308,9 +1316,41 @@ fn parse_worker_exec_argv_flags(
             bytes.strip_prefix(b"--disallow-code-generation-from-strings".as_slice()),
             Some([] | [b'=', ..])
         ) {
-            flags.invalid.get_or_insert(owned);
+            flags
+                .invalid
+                .get_or_insert_with(|| bun_core::ZBox::from_bytes(bytes));
+        }
+
+        let (name, value) = match bun_core::strings::index_of_char_usize(bytes, b'=') {
+            Some(at) => (&bytes[..at], Some(&bytes[at + 1..])),
+            None => (bytes, None),
+        };
+        let files = match name {
+            b"-r" | b"--require" => &mut flags.preloads,
+            b"--import" => &mut imports,
+            _ => {
+                if value.is_none() && startup_options::takes_next_word(name) {
+                    words.next();
+                }
+                continue;
+            }
+        };
+        let next_word = || words.next().filter(|word| !word.starts_with(b"-"));
+        match value.or_else(next_word) {
+            Some(file) => {
+                if !may_refuse_options || startup_options::can_preload(name) {
+                    files.push(Box::from(file));
+                }
+            }
+            None => {
+                let message = [name, b" requires an argument"].concat();
+                flags
+                    .invalid
+                    .get_or_insert_with(|| bun_core::ZBox::from_bytes(&message));
+            }
         }
     }
+    flags.preloads.append(&mut imports);
     Some(flags)
 }
 
@@ -2759,13 +2799,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
     }
 }
 
-/// Register the just-opened file
+/// Register the file that was just read
 /// with the dev-server watcher (if enabled, absolute, and not in
 /// `node_modules`). Factored out of the two call sites.
 #[inline]
 fn maybe_watch_file(
     jsc_vm: &VirtualMachine,
-    input_file: &mut Option<bun_sys::File>,
+    input_file: &mut Option<Option<bun_sys::File>>,
     is_node_override: bool,
     path: &Fs::Path,
     hash: u32,
@@ -2773,16 +2813,15 @@ fn maybe_watch_file(
     let Some(watcher) = jsc_vm.bun_watcher.get() else {
         return;
     };
-    if input_file.is_none() {
-        return;
-    }
     if is_node_override
         || !bun_paths::is_absolute(path.text)
         || bun_core::strings::contains(path.text, b"node_modules")
     {
         return;
     }
-    let _ = watcher.add_file(input_file.take(), path.text, hash);
+    if let Some(file) = input_file.take() {
+        let _ = watcher.add_file(file, path.text, hash);
+    }
 }
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.
@@ -3197,7 +3236,7 @@ pub(crate) fn loader_for_path(
     }
     let name = path.name();
     let ext = name.ext;
-    let result = Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
+    let result = Loader::from_file_name(name.filename, loaders)
         // The bundler leaves such a file to the runtime.
         .filter(|&loader| loader != Loader::Copy)
         .or_else(|| Loader::from_string(ext));
@@ -3401,6 +3440,8 @@ fn get_loader_and_virtual_source<'a>(
         {
             Some(blob) => {
                 // The caller's slot keeps the blob alive for `'a`.
+                let blob = crate::webcore::blob::parts::in_memory(&blob)
+                    .map_err(|_| crate::Error::BlobNotFound)?;
                 let blob: &'a crate::webcore::Blob = source_blob.insert(blob);
                 loader = blob.get_loader(jsc_vm);
 
@@ -3821,6 +3862,7 @@ fn transpile_file<const DATA_ONLY: bool>(
     module_loader: JSValue,
 ) -> *mut c_void {
     use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
+    use bun_resolver::data_url::DataURL;
 
     let force_loader_type: Option<Loader> = force_loader_from_api_u8(force_loader);
 
@@ -3854,6 +3896,31 @@ fn transpile_file<const DATA_ONLY: bool>(
         }
     };
     let had_blob = lr.is_blob;
+
+    if is_commonjs_require
+        && lr.path.text.starts_with(b"data:")
+        && type_attribute_str
+            .and_then(Loader::from_type_attribute)
+            .is_none()
+        && !DataURL::parse_without_check(lr.path.text).is_ok_and(|url| url.is_script())
+    {
+        log.add_resolve_error(
+            None,
+            bun_ast::Range::NONE,
+            format_args!("Cannot find module '{specifier}' from '{referrer}'"),
+            _specifier.slice(),
+            ImportKind::Require,
+            bun_ast::Error::ModuleNotFound,
+        );
+        *ret = ErrorableResolvedSource::err(bun_jsc::virtual_machine::process_fetch_log(
+            global,
+            specifier,
+            referrer,
+            &mut log,
+            bun_jsc::CrateError::ModuleNotFound,
+        ));
+        return ptr::null_mut();
+    }
 
     // ── force_loader / require.extensions override ──────────────────────────
     if let Some(loader_type) = force_loader_type {
@@ -4558,6 +4625,38 @@ fn is_tmpdir_mounted_noexec() -> bool {
     false
 }
 
+/// Whether `path` is a regular file with exactly these contents, and not a link to one. `owner`: the user it has to belong to.
+fn is_written_file(
+    folder: bun_sys::Fd,
+    path: &bun_core::ZStr,
+    contents: &[u8],
+    owner: Option<u32>,
+) -> bool {
+    use bun_sys::{File, O, S};
+
+    const MOST_AT_ONCE: usize = 256 * 1024;
+    let flags = O::RDONLY | O::CLOEXEC | O::NOFOLLOW | O::NONBLOCK;
+    let Ok(file) = File::openat(folder, path, flags, 0) else {
+        return false;
+    };
+    let Ok(stat) = bun_sys::fstat(file.fd()) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let is_of_other = owner.is_some_and(|owner| stat.st_uid != owner);
+    // There the files lie in a folder that only the user can write.
+    #[cfg(windows)]
+    let (is_of_other, _) = (false, owner);
+    if is_of_other || !S::ISREG(stat.st_mode as u32) || stat.st_size as usize != contents.len() {
+        return false;
+    }
+    let mut buffer = vec![0; contents.len().min(MOST_AT_ONCE)];
+    contents.chunks(MOST_AT_ONCE).all(|expected| {
+        let read = &mut buffer[..expected.len()];
+        matches!(file.read_all(read), Ok(length) if length == expected.len()) && *read == *expected
+    })
+}
+
 /// A random number that stays the same for this process and all its threads.
 fn number_of_process() -> u64 {
     static NUMBER: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -4645,16 +4744,8 @@ fn write_embedded_file(
     let in_tmpdir = |name: &[u8]| {
         bun_paths::Path::resolve(&[bun_core::top_level_dir(), Fs::RealFS::tmpdir_path(), name])
     };
-    // `lstatat` so a planted symlink fails the ISREG check instead of being
-    // followed.
-    let is_whole_and_ours = |name: &bun_core::ZStr| {
-        let Ok(st) = bun_sys::lstatat(tmpdir_fd, name) else {
-            return false;
-        };
-        let size_ok = st.st_size as usize == file_contents.len();
-        let ours = st.st_uid == uid && bun_sys::S::ISREG(st.st_mode as u32);
-        size_ok && ours
-    };
+    let is_whole_and_ours =
+        |name: &bun_core::ZStr| is_written_file(tmpdir_fd, name, file_contents, Some(uid));
     // Reuse the canonical file from a previous run if it is still there.
     // A relative one is in the working directory, where a file of ours can have any author.
     let is_in_place =
@@ -4702,11 +4793,7 @@ fn write_embedded_file(
     let extname = bstr::BStr::new(extname);
     let in_folder = |name: String| bun_paths::Path::resolve(&[folder.as_bytes(), name.as_bytes()]);
     let path = in_folder(format!("{:x}.{extname}", bun_wyhash::hash(file_contents)));
-    let is_whole = || {
-        bun_sys::lstat(&path).is_ok_and(|it| {
-            bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == file_contents.len()
-        })
-    };
+    let is_whole = || is_written_file(bun_sys::Fd::cwd(), &path, file_contents, None);
     if is_whole() {
         return Ok(path);
     }
@@ -4821,11 +4908,7 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     };
     for (path, contents) in files {
         let to = written_path(path);
-        let is_written = || {
-            bun_sys::lstat(&to).is_ok_and(|it| {
-                bun_sys::S::ISREG(it.st_mode as u32) && it.st_size as usize == contents.len()
-            })
-        };
+        let is_written = || is_written_file(bun_sys::Fd::cwd(), &to, contents, None);
         if is_written() {
             continue;
         }

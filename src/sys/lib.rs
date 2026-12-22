@@ -682,6 +682,11 @@ pub mod dir_iterator {
         pub fn next(&mut self) -> Result<Option<IteratorResult<'_>>> {
             self.state.next(self.dir)
         }
+        /// Whether `next()` has an entry without asking the system for more.
+        #[inline]
+        pub fn has_buffered(&self) -> bool {
+            self.state.index < self.state.end_index
+        }
     }
 
     pub fn iterate(dir: Fd) -> WrappedIterator {
@@ -1077,6 +1082,8 @@ pub use mmap::Mmap;
 mod native_test_shims;
 pub mod private_copy;
 pub use file::{File, MaybeOwnedFile, ReadToEndResult};
+mod overwrite;
+pub use overwrite::{OverwriteError, overwrite};
 pub mod dir;
 pub use dir::*;
 
@@ -5419,7 +5426,8 @@ fn nt_clamp_prefix_len(nt: &[u16], vol_rel: &[u16]) -> Option<(usize, bool)> {
 
 /// `normalizePathWindows` — convert a (possibly relative) path into an NT
 /// object name for `NtCreateFile` against `dir_fd`: absolute inputs become
-/// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names.
+/// `\??\C:\…`, dirfd-relative inputs resolve to absolute `\Device\…` names,
+/// and a single name stays as it is.
 #[cfg(windows)]
 pub fn normalize_path_windows(dir_fd: Fd, path: &[u16]) -> Maybe<bun_paths::OSPath> {
     reject_empty_nt_name(path, Tag::open)?;
@@ -5502,9 +5510,12 @@ pub fn normalize_path_windows_opts(
         _ => path,
     };
 
-    // Relative path with no separators or `.` can be passed straight through
-    // to `NtCreateFile` against `RootDirectory`.
-    if !(rel.iter()).any(|&unit| is_sep(unit) || unit == u16::from(b'.')) {
+    const DOT: u16 = b'.' as u16;
+    const COLON: u16 = b':' as u16;
+    // `NtCreateFile` opens a single name in `RootDirectory`, which is the handle itself.
+    let is_file_name =
+        opts.add_nt_prefix && !matches!(path, [DOT] | [DOT, DOT]) && !path.contains(&COLON);
+    if !(rel.iter()).any(|&unit| is_sep(unit) || (unit == DOT && !is_file_name)) {
         out.set(path);
         return Ok(out);
     }
@@ -6143,10 +6154,39 @@ pub fn get_fcntl_flags(_fd: Fd) -> Maybe<FcntlInt> {
 pub fn set_nonblocking(fd: Fd) -> Maybe<()> {
     update_nonblocking(fd, true)
 }
+/// 1 for a standard stream that was blocking until Bun needed it otherwise. Other processes share the pipe, and the flag belongs to the pipe, so
+/// `bun_restore_stdio` takes it away at the exit, as Node.js does.
+#[cfg(unix)]
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static bun_stdio_made_nonblocking: [core::sync::atomic::AtomicI32; 3] =
+    [const { core::sync::atomic::AtomicI32::new(0) }; 3];
+
+#[cfg(unix)]
+fn note_stdio_made_nonblocking(stdio: Fd, by_bun: bool) {
+    let noted = usize::try_from(stdio.native())
+        .ok()
+        .and_then(|index| bun_stdio_made_nonblocking.get(index));
+    if let Some(noted) = noted {
+        noted.store(by_bun.into(), core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `duplicate` is one of `original`, which may be a standard stream. It is blocking by now.
+#[cfg(unix)]
+pub fn set_duplicate_nonblocking(original: Fd, duplicate: Fd) -> Maybe<()> {
+    set_nonblocking(duplicate)?;
+    note_stdio_made_nonblocking(original, true);
+    Ok(())
+}
+
 /// GETFL → toggle O_NONBLOCK → SETFL (only if changed).
 pub fn update_nonblocking(fd: Fd, nonblocking: bool) -> Maybe<()> {
     #[cfg(unix)]
     {
+        if !nonblocking {
+            note_stdio_made_nonblocking(fd, false);
+        }
         let cur = get_fcntl_flags(fd)? as i32;
         let new = if nonblocking {
             cur | O::NONBLOCK
@@ -6251,6 +6291,35 @@ pub fn write_nowait(fd: Fd, buf: &[u8]) -> Maybe<Option<usize>> {
             e => return Err(Error::from_code_int(e, Tag::write).with_fd(fd)),
         }
     }
+}
+
+/// For a file that was opened without `O_TRUNC` and is written from its start: nothing of what it held stays behind `length`.
+///
+/// Before `length` bytes are written: if somebody else cuts the file meanwhile, this can make it longer, and the bytes take the place of
+/// the zeros. Afterwards only if fewer were written. Not every file can be resized, so an error is ignored.
+pub fn cut_to_length(fd: Fd, length: u64) {
+    // Most files are not longer, and a new one is not to be filled with zeros first. XFS keeps the caller waiting until what was written
+    // just before is on the disk. Where nothing is written the call is made anyway: it sets the time of the change, as `O_TRUNC` does.
+    if length > 0 && get_file_size(fd).is_ok_and(|size| size <= length) {
+        return;
+    }
+    let _ = ftruncate(fd, (length & i64::MAX as u64) as i64);
+}
+
+/// `cut_to_length` before the write. It fails for a file on a disk that stays longer, as one does while a process has it mapped.
+#[cfg(windows)]
+pub fn cut_before_write(fd: Fd, length: u64) -> Maybe<()> {
+    if length > 0 && get_file_size(fd).is_ok_and(|size| size <= length) {
+        return Ok(());
+    }
+    let cut = ftruncate(fd, (length & i64::MAX as u64) as i64);
+    if cut.is_err()
+        && windows::is_disk_file(fd)
+        && get_file_size(fd).is_ok_and(|size| size > length)
+    {
+        return cut;
+    }
+    Ok(())
 }
 
 /// `fallocate(fd, 0, offset, len)` on Linux, result discarded; no-op elsewhere.
@@ -8638,16 +8707,27 @@ mod normalize_path_windows_tests {
     }
 
     #[test]
-    fn dot_in_name_resolves_under_base() {
+    fn dot_in_name_stays_relative() {
         let _g = crate::file::tests::FD_TEST_LOCK.lock();
         let tree = TempTree::new("nt_norm_dotname");
         let dir = open_dir_handle(&tree.0);
-        // Dot without separator routes to fd resolution (not the bare
-        // passthrough) and needs no `..` clamp.
+        for name in ["a.b", ".a", "a.", "...", "a"] {
+            assert_eq!(normalize(dir.fd(), name), name);
+        }
+        // Win32 would look for it in the working directory.
         assert_eq!(
-            normalize(dir.fd(), "a.b"),
-            format!("{}\\a.b", normalize(dir.fd(), "."))
+            normalize_opts(dir.fd(), "a.b", false),
+            format!("\\\\?\\GLOBALROOT{}\\a.b", normalize(dir.fd(), "."))
         );
+
+        std::fs::write(tree.0.join("a.b"), b"text").unwrap();
+        let name = wide("a.b");
+        let file = File::from_fd(openat_windows(dir.fd(), &name, O::RDONLY, 0).unwrap());
+        let mut bytes = Vec::new();
+        file.read_to_end_into(&mut bytes).unwrap();
+        assert_eq!(bytes, b"text");
+        let missing = openat_windows(dir.fd(), &wide("b.a"), O::RDONLY, 0);
+        assert_eq!(missing.unwrap_err().get_errno(), E::ENOENT);
     }
 
     #[test]

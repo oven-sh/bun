@@ -130,6 +130,8 @@ pub(crate) struct ReadFile {
     max_length_of_pipe: SizeType,
     buffer: Vec<u8>,
     could_block: bool,
+    /// Bytes in front of a slice of a pipe, which cannot seek. They're counted in `max_length`, read and dropped.
+    bytes_to_skip: SizeType,
 }
 
 #[cfg(not(windows))]
@@ -149,13 +151,23 @@ impl ReadFile {
             max_length_of_pipe: part_of_pipe(blob),
             buffer: Vec::new(),
             could_block: false,
+            bytes_to_skip: 0,
         };
         FdJob::schedule(read, PendingReadFileCompletion::new(completion), cx);
     }
 
     /// The descriptor of stdin, for one, blocks in read().
     fn must_wait(&self, fd: Fd) -> bool {
-        self.could_block && bun_core::is_readable(fd) == bun_core::Pollable::NotReady
+        self.could_block && !bun_io::fd_wait::is_readable(fd)
+    }
+
+    fn drop_skipped_bytes(&mut self) {
+        let count = (self.bytes_to_skip as usize).min(self.buffer.len());
+        if count > 0 {
+            self.buffer.drain(..count);
+            self.bytes_to_skip -= count as SizeType;
+            self.max_length -= count as SizeType;
+        }
     }
 
     #[inline]
@@ -246,7 +258,7 @@ impl FdOp for ReadFile {
         let stat = bun_sys::fstat(fd.get())?;
 
         let mtime = bun_sys::PosixStat::init(&stat).mtime();
-        file.set_last_modified(jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize));
+        file.refresh_last_modified(jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize));
 
         if bun_sys::S::ISDIR(stat.st_mode as _) {
             return Err(directory_error(&file.pathlike));
@@ -267,8 +279,10 @@ impl FdOp for ReadFile {
                 self.read_slice(fd.get(), stat.st_size.max(0) as SizeType)?;
                 return Ok((fd, Step::Done));
             }
-            // A pipe cannot seek, and is read anyway.
-            let _ = bun_sys::set_file_offset(fd.get(), self.offset);
+            if bun_sys::set_file_offset(fd.get(), self.offset).is_err() && self.max_length > 0 {
+                self.bytes_to_skip = self.offset;
+                self.max_length = self.max_length.saturating_add(self.offset);
+            }
         }
 
         // Not if `expected` is 0: procfs reports 0 for files that have content. A pipe in the place of an empty file isn't waited for.
@@ -303,8 +317,12 @@ impl FdOp for ReadFile {
             }
             match self.read_some(fd, max, &mut stack_buffer) {
                 Ok(0) => break,
+                Err(err) if bun_io::fd_wait::is_end_of_terminal(fd, &err) => break,
                 // It may never end.
-                Ok(_) if self.could_block => return Ok(Step::Again),
+                Ok(_) if self.could_block => {
+                    self.drop_skipped_bytes();
+                    return Ok(Step::Again);
+                }
                 Ok(_) => {}
                 Err(err) if err.get_errno() != bun_sys::E::EAGAIN => {
                     self.buffer = Vec::new();

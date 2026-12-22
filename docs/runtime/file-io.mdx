@@ -23,6 +23,8 @@ foo.size; // number of bytes
 foo.type; // MIME type
 ```
 
+A `BunFile` looks up its `size` the first time you read `foo.size` and keeps it. If the file can change, create a new `Bun.file(path)` each time, or call `await foo.stat()` for the current size. The contents are always read to the end of the file, whatever `foo.size` was.
+
 The reference conforms to the [`Blob`](https://developer.mozilla.org/en-US/docs/Web/API/Blob) interface, so you can read the contents in various formats.
 
 ```ts
@@ -41,6 +43,8 @@ You can also create file references from numerical [file descriptors](https://en
 Bun.file(1234);
 Bun.file(new URL(import.meta.url)); // reference to the current file
 ```
+
+Bun doesn't close a file descriptor that you pass to `Bun.file()`. Close it yourself when nothing uses the file anymore. A response from `Bun.serve` uses it until the whole body is sent.
 
 A `BunFile` can point to a location on disk where a file does not exist.
 
@@ -152,6 +156,8 @@ const response = await fetch("https://bun.com");
 await Bun.write("index.html", response);
 ```
 
+If the response breaks off, the promise rejects and the file holds what had arrived. To keep the old file then, write `await response.blob()` instead.
+
 To change a page in place with [`HTMLRewriter`](/runtime/html-rewriter):
 
 ```ts
@@ -163,7 +169,9 @@ const rewriter = new HTMLRewriter().on("img", {
 await Bun.write("index.html", rewriter.transform(new Response(Bun.file("index.html"))));
 ```
 
-`Bun.write()` reads the whole page before it opens the file. A stream of your own, for example from `pipeThrough()`, must not read the file that you write to, because opening the file empties it. Read the whole file first, with `await file.bytes()` or `await file.text()`.
+The file keeps its content until `Bun.write()` has read all of it, also if you pass a `clone()`, or a stream from `tee()` or `pipeThrough()`. `Bun.write()` can't see what a stream of your own reads, for example an async generator. If it reads the file that you write to, the file is emptied first, and `Bun.write()` returns `0`. Read the file before that, with `await file.bytes()` or `await file.text()`.
+
+`Bun.write()` to a slice of a file, as from `file.slice(0, 1024)`, replaces the whole file.
 
 ---
 
@@ -213,6 +221,8 @@ writer.unref();
 // to "re-ref" it later
 writer.ref();
 ```
+
+Don't write to a file with a `FileSink` while you read the same file as a stream. If you write more than you have read, the stream reads your own output, and the file can grow without end. This is the same in Node.js. Read the whole file first, with `await file.text()` or `await file.bytes()`.
 
 ---
 

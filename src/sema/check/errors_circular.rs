@@ -355,6 +355,13 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// The name at `name_of_function`.
+    pub(super) fn atom_of_function_name(&self, file: FileId, func: FnId) -> Option<Atom> {
+        let start = self.name_of_function(file, func)?;
+        let name = self.source_text(file, start, self.end_of_name_at(file, start));
+        self.p.files.atoms.lookup(&name)
+    }
+
     /// The end of `getReturnTypeOfSignature`, where `popTypeResolution` finds the cycle. Reports 2577, 7023 at the
     /// function's name, or 7024 at an unnamed function. For an accessor of an object literal this is the end of
     /// `getTypeOfAccessors`. For `owner`, see `add_diagnostic_of`.

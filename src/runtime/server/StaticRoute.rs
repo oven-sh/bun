@@ -185,6 +185,11 @@ impl StaticRoute {
                     | BodyValue::InternalBlob(_)
                     | BodyValue::WTFStringImpl(_) => {
                         if let BodyValue::Blob(b) = &*body_value {
+                            if b.is_parts() {
+                                return Err(global_this.throw_invalid_arguments(format_args!(
+                                    "A Blob with a Bun.file() in it can't be a static route. Read it first, for example with `new Response(await blob.bytes())`"
+                                )));
+                            }
                             if b.needs_to_read_file() {
                                 return Err(global_this
                                     .throw_todo(b"TODO: support Bun.file(path) in static routes"));
@@ -226,7 +231,7 @@ impl StaticRoute {
 
         // `Bun.file()` of a file embedded in a compiled executable is an in-memory Blob. Serve it like `new Response(blob)`.
         if let Some(blob) = argument.as_class_ref::<Blob>()
-            && !blob.needs_to_read_file()
+            && !blob.is_on_disk()
             && !blob.is_s3()
         {
             return Ok(Some(Self::init_from_any_blob_with_headers(

@@ -9,9 +9,8 @@ use bun_core::{MutableString, ZStr};
 use bun_paths::OSPath;
 use bun_paths::{self as path, OSPathSlice};
 use bun_semver::String as SemverString;
-#[cfg(not(windows))]
-use bun_sys::OpenDirOptions;
-use bun_sys::{self as sys, Dir, EntryKind, Fd, walker_skippable};
+use bun_sha_hmac::SHA256;
+use bun_sys::{self as sys, Dir, EntryKind, Fd, OpenDirOptions, walker_skippable};
 use bun_threading::thread_pool::Batch;
 #[cfg(windows)]
 use bun_threading::wait_group::{Pending, WaitGroup};
@@ -294,29 +293,43 @@ impl StagingLock {
     }
 }
 
-/// The sibling `.bun-tmp-<hash>` a package is linked in before it is renamed onto its real path.
+/// The sibling `.bun-tmp-of-<name>` or `.bun-tmp-<seed>-<name>` that a package is linked in before it is renamed onto its real path.
+/// A name that is too long for that is hashed.
 pub(crate) struct StagingPath<'a>(pub(crate) &'a [u8], pub(crate) Staging);
 
 impl StagingPath<'_> {
     pub(crate) const PREFIX: &'static str = ".bun-tmp-";
+    const MAX_FILE_NAME_LEN: usize = 255;
+    const MAX_NAME_LEN: usize =
+        Self::MAX_FILE_NAME_LEN - Self::PREFIX.len() - "0123456789abcdef-".len();
 }
 
 impl core::fmt::Display for StagingPath<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let seed = match self.1 {
-            Staging::Unlocked(seed) => seed,
-            Staging::Locked | Staging::Off => 0,
-        };
         let name_start = strings::last_index_of_char(self.0, b'/').map_or(0, |slash| slash + 1);
-        let scope = &self.0[..name_start];
-        // Use a hash, because the name itself may already be NAME_MAX bytes long.
-        write!(
-            f,
-            "{}{}{:016x}",
-            bstr::BStr::new(scope),
-            Self::PREFIX,
-            bun_wyhash::hash_with_seed(seed, self.0)
-        )
+        let (scope, name) = self.0.split_at(name_start);
+        write!(f, "{}{}", bstr::BStr::new(scope), Self::PREFIX)?;
+        if name.len() <= Self::MAX_NAME_LEN
+            && let Ok(name) = core::str::from_utf8(name)
+        {
+            return match self.1 {
+                Staging::Unlocked(seed) => write!(f, "{seed:016x}-{name}"),
+                Staging::Locked | Staging::Off => write!(f, "of-{name}"),
+            };
+        }
+
+        let mut hasher = SHA256::init();
+        let hash_len = match self.1 {
+            Staging::Unlocked(seed) => {
+                hasher.update(&seed.to_le_bytes());
+                8
+            }
+            Staging::Locked | Staging::Off => 16,
+        };
+        hasher.update(name);
+        let mut digest = [0; SHA256::DIGEST];
+        hasher.r#final(&mut digest);
+        write!(f, "{}", bun_core::fmt::hex_lower(&digest[..hash_len]))
     }
 }
 
@@ -1710,7 +1723,30 @@ pub(crate) fn move_aside<'a>(
         }
         // Either it doesn't exist or it has to stay. For example, the contents of a mount point
         // (EBUSY) aren't Bun's to delete.
-        Err(_) => None,
+        Err(err) => {
+            if err.get_errno() != sys::E::ENOENT {
+                delete_patch_markers(destination_dir, subpath);
+            }
+            None
+        }
+    }
+}
+
+/// Deletes the `.bun-tag-*` files of a folder that other files are linked into, so that it doesn't
+/// pass for a package with the patch that it had before.
+fn delete_patch_markers(destination_dir: &Dir, subpath: &ZStr) {
+    let options = OpenDirOptions {
+        iterate: true,
+        no_follow: true,
+    };
+    let Ok(dir) = destination_dir.open_dir(subpath.as_bytes(), options) else {
+        return;
+    };
+    let mut iter = sys::iterate_dir(dir.fd());
+    while let Ok(Some(entry)) = iter.next() {
+        if strings::has_prefix(entry.name.slice_u8(), crate::bun_hash_tag) {
+            let _ = sys::unlinkat(&dir, entry.name.as_zstr());
+        }
     }
 }
 
@@ -2065,16 +2101,27 @@ impl PackageFiles<'_> {
                 ..*self
             }
             .install_into(destination_dir, method_, resolution_tag, owner);
-            if let failure @ InstallResult::Failure(_) = staged {
-                return failure;
-            }
-            if rename_staging_into_place(destination_dir.fd(), &staging, dest).is_ok() {
-                staging.keep();
-                return InstallResult::Success;
+            match staged {
+                InstallResult::Success => {
+                    if rename_staging_into_place(destination_dir.fd(), &staging, dest).is_ok() {
+                        staging.keep();
+                        return InstallResult::Success;
+                    }
+                }
+                // Only clonefile finds out here, not in `make_staging_dir`, that the folder can't be created.
+                InstallResult::Failure(reason)
+                    if cfg!(target_os = "macos")
+                        && reason.err == crate::Error::Sys(bun_errno::SystemErrno::EACCES)
+                        && !sys::exists_at(destination_dir, &staging) => {}
+                failure => return failure,
             }
         }
         // No staging (`Staging::Off`, `dest` is occupied, the rename is refused): link in place.
-        self.install_into(destination_dir, method_, resolution_tag, owner)
+        let result = self.install_into(destination_dir, method_, resolution_tag, owner);
+        if let InstallResult::Failure(_) = result {
+            delete_patch_markers(destination_dir, dest);
+        }
+        result
     }
 
     fn install_into(

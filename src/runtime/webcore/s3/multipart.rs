@@ -65,6 +65,9 @@ pub(crate) struct Target {
     pub(crate) request_payer: bool,
 }
 
+/// `Err` has the error of a stream that failed.
+pub(crate) type OnStreamUpload = Box<dyn FnOnce(Result<S3UploadResult<'_>, JSValue>)>;
+
 /// What is left to report besides the pending `flush()` and `end()`.
 #[derive(Default)]
 pub(crate) enum Owed {
@@ -72,8 +75,9 @@ pub(crate) enum Owed {
     Nothing,
     /// The result of `upload_stream`.
     Result {
+        /// Empty if there is a `callback`.
         promise: JSPromiseStrong,
-        callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
+        callback: Option<OnStreamUpload>,
         /// Roots the pump, which only the stream reaches.
         stream: ReadableStreamStrong,
         /// Why the stream failed. It wins over the upload's own error.
@@ -297,7 +301,7 @@ impl NetworkSink {
             drop(stream);
             settled = settled.and_then(|()| settle(promise, accepted));
             if let Some(callback) = callback {
-                callback(result);
+                callback(Ok(result));
             }
         }
         settled
@@ -322,7 +326,7 @@ impl NetworkSink {
                     let _ = promise.reject(&self.global, Ok(reason));
                 }
             });
-            self.fail_from_source(JSValue::ZERO);
+            self.fail_from_source(reason);
         })
     }
 
@@ -338,14 +342,28 @@ impl NetworkSink {
 
     /// The stream failed, so what it wrote is not the whole object.
     fn fail_from_source(self: &RefPtr<Self>, reason: JSValue) {
-        self.owed.with_mut(|owed| {
-            if let Owed::Result { stream_error, .. } = owed
-                && !reason.is_empty_or_undefined_or_null()
-            {
-                stream_error.set(&self.global, reason);
+        const MESSAGE: &str = "ReadableStream ended with an error";
+        let has_reason = !reason.is_empty_or_undefined_or_null();
+        let callback = self.owed.with_mut(|owed| match owed {
+            Owed::Result {
+                callback,
+                stream_error,
+                ..
+            } => {
+                if has_reason {
+                    stream_error.set(&self.global, reason);
+                }
+                callback.take()
             }
+            _ => None,
         });
-        let _ = self.fail(b"UnknownError", b"ReadableStream ended with an error");
+        if let Some(callback) = callback {
+            callback(Err(match has_reason {
+                true => reason,
+                false => self.global.create_error_instance(format_args!("{MESSAGE}")),
+            }));
+        }
+        let _ = self.fail(b"UnknownError", MESSAGE.as_bytes());
     }
 
     /// From the `ByteStream`, which has let go of the sink.

@@ -1727,24 +1727,28 @@ describe.skipIf(!canTrace || isWindows)("function tracer, following children", (
   // headers, Mach-O load commands and signature), which a plain append does not model.
   // Half a second with a release bun, and not alongside the other tests' compilers. Not with a debug or ASAN bun,
   // which is over a gigabyte to copy and compare: the release lanes rewrite the same headers.
-  it.skipIf(isDebug || isASAN)("finds bun's own code unchanged in an executable bun compiled", async () => {
-    using dir = tempDir("orderfile-same-code-compiled", { "app.js": "console.log(1);\n" });
-    const compiled = join(String(dir), "app");
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "build", "--compile", join(String(dir), "app.js"), "--outfile", compiled],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ compiled: /compile\s+\S*app\b/.test(stdout), stderr: stderr.includes("error"), exitCode }).toEqual({
-      compiled: true,
-      stderr: false,
-      exitCode: 0,
-    });
-    expect(sameCode(bunExe(), compiled)).toBe(true);
-  });
+  // Of bun's code an executable of --aot has only what its program may call.
+  it.skipIf(isDebug || isASAN).each(process.platform === "linux" ? ["--compile", "--compile --aot"] : ["--compile"])(
+    "finds bun's own code unchanged in an executable of bun build %s",
+    async flags => {
+      using dir = tempDir("orderfile-same-code-compiled", { "app.js": "console.log(1);\n" });
+      const compiled = join(String(dir), "app");
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", ...flags.split(" "), join(String(dir), "app.js"), "--outfile", compiled],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ compiled: /compile\s+\S*app\b/.test(stdout), stderr: stderr.includes("error"), exitCode }).toEqual({
+        compiled: true,
+        stderr: false,
+        exitCode: 0,
+      });
+      expect(sameCode(bunExe(), compiled)).toBe(true);
+    },
+  );
 
   it.concurrent("refuses to follow children into one shared file", async () => {
     const { stdout, stderr, exitCode, traces } = await traceSelfExec(await following(), "trace.bin");

@@ -2820,7 +2820,9 @@ declare module "bun" {
    */
   interface BunFile extends Blob {
     /**
-     * Offset any operation on the file starting at `begin` and ending at `end`. `end` is relative to 0
+     * Offset any read of the file starting at `begin` and ending at `end`. `end` is relative to 0
+     *
+     * {@link Bun.write}() to a slice replaces the whole file.
      *
      * Similar to [`TypedArray.subarray`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/TypedArray/subarray). Does not copy the file, open the file, or modify the file.
      *
@@ -2833,7 +2835,9 @@ declare module "bun" {
     slice(begin?: number, end?: number, contentType?: string): BunFile;
 
     /**
-     * Offset any operation on the file starting at `begin`
+     * Offset any read of the file starting at `begin`
+     *
+     * {@link Bun.write}() to a slice replaces the whole file.
      *
      * Similar to [`TypedArray.subarray`](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/TypedArray/subarray). Does not copy the file, open the file, or modify the file.
      *
@@ -5606,7 +5610,7 @@ declare module "bun" {
    * const file = Bun.file(fd);
    * ```
    *
-   * @param fileDescriptor An open file descriptor
+   * @param fileDescriptor An open file descriptor. Bun doesn't close it: close it yourself when nothing uses the file anymore
    */
   function file(fileDescriptor: number, options?: BlobPropertyBag): BunFile;
 
@@ -8883,6 +8887,7 @@ declare module "bun" {
        * - `"inherit"`: The process inherits the standard output/error of the current process
        * - `ArrayBufferView`: The process writes to the preallocated buffer. Not implemented.
        * - `number`: The process writes to the file descriptor
+       * - `BunFile`: The process writes to the file. If it exists, it is emptied first
        *
        * At indices >= 3, `"socket-fd"` (POSIX only) is also accepted:
        * creates a socketpair like `"pipe"`, but the parent-end fd exposed
@@ -8916,6 +8921,7 @@ declare module "bun" {
        * - `"inherit"`: The process inherits the standard output/error of the current process
        * - `ArrayBufferView`: The process writes to the preallocated buffer. Not implemented.
        * - `number`: The process writes to the file descriptor
+       * - `BunFile`: The process writes to the file. If it exists, it is emptied first
        *
        * @default "pipe"
        */
@@ -8928,6 +8934,7 @@ declare module "bun" {
        * - `"inherit"`: The process inherits the standard output/error of the current process
        * - `ArrayBufferView`: The process writes to the preallocated buffer. Not implemented.
        * - `number`: The process writes to the file descriptor
+       * - `BunFile`: The process writes to the file. If it exists, it is emptied first
        *
        * @default "inherit" for `spawn`
        * "pipe" for `spawnSync`
@@ -8959,7 +8966,9 @@ declare module "bun" {
         exitCode: number | null,
         signalCode: NodeJS.Signals | number | null,
         /**
-         * If an error occurred in the call to waitpid2, this is the error.
+         * If an error occurred in the call to waitpid2, or if the `ReadableStream` passed as
+         * `stdin` failed before the process exited, this is the error. That of a stream is what it
+         * failed with, such as the argument of `controller.error()`, and need not be an `Error`.
          */
         error?: ErrorLike,
       ): void | Promise<void>;
@@ -11962,12 +11971,13 @@ declare module "bun" {
    * The structure of Bun's lockfile, `bun.lock`
    */
   type BunLockFile = {
-    lockfileVersion: 0 | 1 | 2;
+    /** Bun writes `3` if `overrides` has nested or version-scoped rules */
+    lockfileVersion: 0 | 1 | 2 | 3;
     workspaces: {
       [workspace: string]: BunLockFileWorkspacePackage;
     };
     /** @see https://bun.com/docs/install/overrides */
-    overrides?: Record<string, string>;
+    overrides?: Record<string, string | Record<string, string>>;
     /** @see https://bun.com/docs/install/patch */
     patchedDependencies?: Record<string, string>;
     /** @see https://bun.com/docs/install/lifecycle#trusteddependencies */

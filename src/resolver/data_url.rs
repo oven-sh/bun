@@ -187,6 +187,24 @@ impl<'a> DataURL<'a> {
         bun_http_types::MimeType::MimeType::init(self.mime_type)
     }
 
+    /// Whether the media type is one of JavaScript, TypeScript, JSX or TSX.
+    pub fn is_script(&self) -> bool {
+        let media_type = strings::split(self.mime_type, b";").next();
+        let media_type = strings::trim(media_type.unwrap_or_default(), ASCII_WHITESPACE);
+        let media_type = media_type.to_ascii_lowercase();
+        let Some(name) = media_type
+            .strip_prefix(b"text/")
+            .or_else(|| media_type.strip_prefix(b"application/"))
+        else {
+            return false;
+        };
+        match name.strip_prefix(b"x-").unwrap_or(name) {
+            b"javascript" | b"typescript" | b"jsx" | b"tsx" => true,
+            b"ecmascript" | b"jscript" | b"livescript" | b"node" => true,
+            name => matches!(name.strip_prefix(b"javascript1."), Some([b'0'..=b'9'])),
+        }
+    }
+
     /// Decodes the data from the data URL. Always returns an owned slice.
     pub fn decode_data(&self) -> Result<Vec<u8>, DecodeDataError> {
         // `import` and the bundler also take the URL-safe alphabet.

@@ -1,4 +1,4 @@
-use super::call_sites::expr_kind;
+use super::call_sites::{expr_kind, is_free_common_js};
 use crate::bind::{Binding, Bound, CommonJsVariable, Decl, Parent, PatParent, ScopeKind, SymbolId};
 use crate::fold::{TreeNode, push_children};
 use crate::hir::{ExprId, ExprKind, File, StmtId, StmtKind};
@@ -27,6 +27,19 @@ pub(super) fn names_redeclared_module(hir: &File<'_>, bound: &Bound<'_>, e: Expr
 pub(super) fn redeclares_module(bound: &Bound<'_>) -> bool {
     let mut redeclared = bound.runtime.redeclared_commonjs_variables().iter();
     redeclared.any(|it| it.1 == CommonJsVariable::Module)
+}
+
+/// Whether `call` may call a function that the program has put in place of `module.require`. In a file that declares `module`
+/// again, the build doesn't notice that.
+pub fn may_call_replaced_require(hir: &File<'_>, bound: &Bound<'_>, call: ExprId) -> bool {
+    let calls_require = || match expr_kind(hir, call) {
+        Some(ExprKind::Call(call)) => {
+            let callee = hir.skip_type_assertions(hir[call].callee);
+            is_free_common_js(hir, bound, callee, CommonJsVariable::Require)
+        }
+        _ => false,
+    };
+    redeclares_module(bound) && !calls_require()
 }
 
 fn find_filled_by_wrapper(

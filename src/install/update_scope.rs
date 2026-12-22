@@ -15,6 +15,7 @@ use crate::package_manager::workspace_selection::{self, RootSelection};
 use crate::package_manager::{Importer, UpdateTargetWorkspace};
 use crate::package_manager_real::command_line_arguments::UpdateGroups;
 use crate::package_manager_real::install_with_manager::loaded_lockfile_name;
+use crate::package_manager_real::update_request::anchor_cli_bytes;
 use crate::resolution::Tag as ResolutionTag;
 use crate::{DependencyID, PackageID, PackageManager, PackageNameHash};
 
@@ -201,7 +202,14 @@ struct Pattern {
 
 enum PatternKind {
     Negated,
-    Positive { hit: bool },
+    Positive {
+        hit: bool,
+    },
+    /// A name that was typed next to a group selector.
+    Name {
+        hit: bool,
+        is_selected: bool,
+    },
 }
 
 impl Pattern {
@@ -217,8 +225,13 @@ impl Pattern {
             glob: bun_glob::Prepared::new(glob),
             kind: if negated {
                 PatternKind::Negated
-            } else {
+            } else if is_pattern(raw) {
                 PatternKind::Positive { hit: false }
+            } else {
+                PatternKind::Name {
+                    hit: false,
+                    is_selected: false,
+                }
             },
         }
     }
@@ -313,7 +326,7 @@ fn exit_on_lockfile_load_failure(manager: &mut PackageManager, subject: &[u8]) -
     }
 }
 
-/// Turns patterns and group selectors into the concrete names the named path expects.
+/// Finds the names of the dependencies that patterns and group selectors match.
 pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], groups: UpdateGroups) {
     let positionals = manager.options.positionals;
     let args = positionals.get(1..).unwrap_or(&[]);
@@ -406,7 +419,6 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
         let walk = scope.walkable_rows(lockfile);
         let pkg_res = lockfile.packages.items_resolution();
         let pkg_names = lockfile.packages.items_name();
-        let pkg_name_hashes = lockfile.packages.items_name_hash();
         let deps = lockfile.buffers.dependencies.as_slice();
         let resolutions = lockfile.buffers.resolutions.as_slice();
         let buf = lockfile.buffers.string_bytes.as_slice();
@@ -452,7 +464,8 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                     .iter()
                     .all(|p| matches!(p.kind, PatternKind::Negated));
                 let mut excluded = false;
-                for pattern in patterns.iter_mut() {
+                let mut typed_name = None;
+                for (index, pattern) in patterns.iter_mut().enumerate() {
                     if !matches(&pattern.glob, real)
                         && !(alias != real && matches(&pattern.glob, alias))
                     {
@@ -464,24 +477,34 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                             *hit = true;
                             positive_hit = true;
                         }
+                        PatternKind::Name { hit, .. } => {
+                            *hit = true;
+                            typed_name = Some(index);
+                        }
                     }
                 }
-                if positive_hit
-                    && !excluded
-                    && decided.insert(pkg_name_hashes[target], ()).is_none()
+                if excluded {
+                    continue;
+                }
+                if let Some(index) = typed_name
+                    && let PatternKind::Name { is_selected, .. } = &mut patterns[index].kind
                 {
-                    // The named path matches `npm:` aliases through the real name, so the real name reaches both spellings.
-                    names.push(Box::from(real));
+                    *is_selected = true;
+                }
+                if positive_hit && decided.insert(dep.name_hash, ()).is_none() {
+                    names.push(Box::from(alias));
                 }
             }
         }
     }
 
     let mut failed = false;
-    for pattern in patterns
-        .iter()
-        .filter(|p| matches!(p.kind, PatternKind::Positive { hit: false }))
-    {
+    for pattern in patterns.iter().filter(|p| {
+        matches!(
+            p.kind,
+            PatternKind::Positive { hit: false } | PatternKind::Name { hit: false, .. }
+        )
+    }) {
         failed = true;
         if !groups.is_default() {
             Output::err_generic(
@@ -503,6 +526,10 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
     if failed {
         Global::exit(1);
     }
+    passthrough.extend(patterns.iter().filter_map(|pattern| match pattern.kind {
+        PatternKind::Name { is_selected, .. } => is_selected.then_some(pattern.raw),
+        _ => None,
+    }));
     if names.is_empty() && passthrough.is_empty() {
         if manager.options.should_print_command_name() {
             pretty!(
@@ -532,16 +559,8 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
     }
 
     index_sort::sort_slice_unstable_by(&mut names, |a, b| a.cmp(b));
-    static EXPANDED_NAMES: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
-    static EXPANDED_POSITIONALS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
-    let expanded = EXPANDED_NAMES.get_or_init(|| names);
-    let expanded_positionals = EXPANDED_POSITIONALS.get_or_init(|| {
-        let mut out: Vec<&'static [u8]> =
-            Vec::with_capacity(1 + passthrough.len() + expanded.len());
-        out.push(positionals[0]);
-        out.extend(passthrough.iter().copied());
-        out.extend(expanded.iter().map(|name| &**name));
-        out
-    });
-    manager.options.positionals = expanded_positionals.as_slice();
+    manager.names_matched_by_patterns = names.into_iter().map(anchor_cli_bytes).collect();
+    static TYPED_NAMES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+    let typed_names = TYPED_NAMES.get_or_init(|| [&positionals[..1], &passthrough[..]].concat());
+    manager.options.positionals = typed_names.as_slice();
 }

@@ -122,8 +122,8 @@ pub use identity_context::{
 pub mod array_hash_map;
 pub use array_hash_map::{
     ArrayHashMap, ArrayHashMapExt, AutoContext, CaseInsensitiveAsciiStringArrayHashMap,
-    CaseInsensitiveAsciiStringContext, Entry, GetOrPutResult, MapEntry, OccupiedEntry,
-    StringArrayHashMap, StringHashMap, StringHashMapContext, StringHashMapKey,
+    CaseInsensitiveAsciiStringContext, Entry, GetOrPutResult, KeyedStringContext, MapEntry,
+    OccupiedEntry, StringArrayHashMap, StringHashMap, StringHashMapContext, StringHashMapKey,
     StringHashMapUnownedKey, StringSet, VacantEntry, string_hash_map,
 };
 /// Downstream crates name hashbrown's iterator/entry types in struct fields

@@ -353,7 +353,7 @@ impl PackageManager {
                 }
             }
 
-            path.append(&Path::from_parts(&[dir, b"node_modules/.bin"]));
+            path.append_dir(&Path::from_parts(&[dir, b"node_modules/.bin"]));
         }
 
         match inherited_path {
@@ -491,6 +491,7 @@ pub(crate) fn resolve_bin_dirs_in_path(env: &mut bun_dotenv::Loader) {
             .find_map(|bin| trimmed.strip_suffix(*bin))
             .filter(|dir| bun_paths::is_absolute(dir))
             && let Ok(dir) = Syscall::realpath(&ZBox::from_bytes(dir), &mut real_dir)
+            && EnvPath::can_hold(dir)
         {
             path.extend_from_slice(dir);
             path.extend_from_slice(bin);

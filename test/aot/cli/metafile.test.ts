@@ -1,10 +1,11 @@
 // `--metafile` and `--metafile-md` with `--aot`: the file has the format that `bun build --metafile` writes, and its inputs are
-// those of the same build without `--aot`. What differs is written down here, each with its reason.
+// those of the same build without `--aot`, and the files that have the types. What else differs is written down here, each with its reason.
 import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
-import { copyFileSync, readFileSync, realpathSync, symlinkSync } from "fs";
+import { copyFileSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "path";
+import { isBunTypesFile, withoutBunTypes } from "../harness/bun-types";
 import { built, slot, spawned } from "../harness/commands";
 import { describe, test } from "../supported";
 
@@ -67,9 +68,18 @@ console.log(
   "node_modules/kit/other.js": `export function other() {\n  return "other";\n}\n`,
 };
 const behindTheBarrel = "node_modules/kit/behind-the-barrel.js";
+const typesOfKit = "node_modules/kit/index.d.ts";
 const printed = "42 old late2 worker4 a note barrel function 1 true\n";
 
-const read = (path: string): Metafile => JSON.parse(readFileSync(path, "utf8"));
+/** A metafile without the rows of the types of Bun, which `tempDir` gives every program. */
+function programFilesOnly({ inputs, outputs }: Metafile): Metafile {
+  const ownRows = Object.entries(outputs).map(([path, output]) => [
+    path,
+    { ...output, inputs: withoutBunTypes(output.inputs) },
+  ]);
+  return { inputs: withoutBunTypes(inputs), outputs: Object.fromEntries(ownRows) };
+}
+const read = (path: string) => programFilesOnly(JSON.parse(readFileSync(path, "utf8")));
 const line = (it: Import) =>
   [it.kind, it.path, it.external ? "external" : "", it.original ?? "", it.with?.type ?? ""].join(" ").trimEnd();
 
@@ -101,11 +111,14 @@ describe.concurrent("--metafile with --aot", () => {
         expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: printed, exitCode: 0 });
 
         const [plain, aot] = [read(join(folder, "plain.json")), read(join(folder, "aot.json"))];
-        expect(Object.keys(aot.inputs).sort()).toEqual(Object.keys(plain.inputs).sort());
+        // The type checker reads it, and it is in no output.
+        const { [typesOfKit]: types, ...code } = aot.inputs;
+        expect(types).toEqual({ bytes: program[typesOfKit].length, imports: [] });
+        expect(Object.keys(code).sort()).toEqual(Object.keys(plain.inputs).sort());
         // Nothing reads what it exports, and the package says that it has no side effects.
         expect(Object.keys(aot.inputs)).not.toContain("node_modules/kit/other.js");
 
-        for (const [path, input] of Object.entries(aot.inputs)) {
+        for (const [path, input] of Object.entries(code)) {
           const expected = plain.inputs[path];
           expect({ path, format: input.format }).toEqual({ path, format: expected.format });
           expect({ path, bytes: input.bytes }).toEqual({ path, bytes: expected.bytes });
@@ -153,10 +166,11 @@ describe.concurrent("--metafile with --aot", () => {
         const codeBytes = Object.values(output.inputs).map(it => it.bytesInOutput);
         expect(output.inputs["main.ts"].bytesInOutput).toBeGreaterThan(0);
         expect(output.inputs["lib/late.ts"].bytesInOutput).toBeGreaterThan(0);
+        expect(output.inputs[typesOfKit].bytesInOutput).toBe(0);
         expect(codeBytes.every(bytes => Number.isInteger(bytes) && bytes >= 0)).toBe(true);
         expect(output.bytes).toBeGreaterThan(codeBytes.reduce((sum, bytes) => sum + bytes, 0));
 
-        expect(walk(aot, ["main.ts", "worker.ts"])).toEqual(Object.keys(aot.inputs).sort());
+        expect(walk(aot, ["main.ts", "worker.ts"])).toEqual(Object.keys(code).sort());
 
         const markdown = readFileSync(join(folder, "notes", "aot.md"), "utf8");
         expect(markdown).toContain("# Bundle Analysis Report");
@@ -381,6 +395,14 @@ if (settings.level === "high") console.log("high");
       files: () => ({ "main.mjs": "console.log(NAME);\n", "bunfig.toml": `[define]\nNAME = "'name'"\n` }),
       listed: ["bunfig.toml"],
     },
+    "a loader of bunfig.toml": {
+      files: () => ({
+        "main.mjs": `import data from "./data.foo";\nconsole.log(data.a);\n`,
+        "data.foo": `{ "a": 1 }\n`,
+        "bunfig.toml": `[loader]\n".foo" = "json"\n`,
+      }),
+      listed: ["data.foo", "bunfig.toml"],
+    },
     "a variable of an .env file that has another value in the environment": {
       files: () => ({ "main.mjs": "console.log(process.env.NO_COLOR);\n", ".env": "NO_COLOR=2\n" }),
       flags: ["--env=NO_*"],
@@ -411,6 +433,16 @@ if (settings.level === "high") console.log("high");
       listed: [],
       notListed: ["bunfig.toml"],
     },
+    "a loader of bunfig.toml that --loader replaces": {
+      files: () => ({
+        "main.mjs": `import data from "./data.foo";\nconsole.log(data.a);\n`,
+        "data.foo": `{ "a": 1 }\n`,
+        "bunfig.toml": `[loader]\n".foo" = "text"\n`,
+      }),
+      flags: ["--loader", ".foo:json"],
+      listed: ["data.foo"],
+      notListed: ["bunfig.toml"],
+    },
     "a file beside a database that is not its log": {
       files: () => ({
         "main.mjs": `import path from "./data.db" with { type: "file" };\nconsole.log(path);\n`,
@@ -420,7 +452,7 @@ if (settings.level === "high") console.log("high");
       listed: ["data.db"],
       notListed: ["data.db-wal"],
     },
-    "a bunfig.toml without a define": {
+    "a bunfig.toml without a define or a loader": {
       files: () => ({ "main.mjs": "console.log(1);\n", "bunfig.toml": `telemetry = false\n` }),
       listed: [],
       notListed: ["bunfig.toml"],
@@ -551,7 +583,7 @@ console.log(JSON.stringify(Object.fromEntries(Object.entries(metafile.inputs).ma
           using dir = tempDir("aot-metafile-plugin-" + name, { ...files, "logo.png": "on disk", "build.mjs": build });
           const result = await bun(String(dir), "build.mjs");
           built(result);
-          expect({ name, rows: JSON.parse(result.stdout) }).toEqual({ name, rows });
+          expect({ name, rows: withoutBunTypes(JSON.parse(result.stdout)) }).toEqual({ name, rows });
         }
       }),
     buildLimit,
@@ -567,13 +599,18 @@ console.log(JSON.stringify(Object.fromEntries(Object.entries(metafile.inputs).ma
           "build.mjs": `const { metafile } = await Bun.build({
   entrypoints: ["./main.mjs"], compile: { outfile: "./app", aot: true }, env: "inline", metafile: true,
 });
-console.log(process.env.NODE_ENV, Object.keys(metafile.inputs).join());
+console.log(JSON.stringify({ mode: process.env.NODE_ENV, inputs: metafile.inputs }));
 `,
         });
         const folder = String(dir);
         const { NODE_ENV: _, ...without } = env;
         const builds = await spawned([bunExe(), "build.mjs"], folder, without);
-        expect(builds).toMatchObject({ stdout: "development main.mjs\n", exitCode: 0 });
+        built(builds);
+        const { mode, inputs } = JSON.parse(builds.stdout);
+        expect({ mode, inputs: Object.keys(withoutBunTypes(inputs)) }).toEqual({
+          mode: "development",
+          inputs: ["main.mjs"],
+        });
         const ran = await spawned([executable(folder, "app")], folder, without);
         expect(ran).toMatchObject({ stdout: "production\n", exitCode: 0 });
       }),
@@ -650,7 +687,7 @@ console.log(new Database(path, { readonly: true }).query("select value from kept
   );
 
   test(
-    "what the program finds when it runs is external, and what it never loads is not listed",
+    "what the program finds when it runs is external, and the files with its types are listed",
     () =>
       slot(async () => {
         using dir = tempDir("aot-metafile-external", {
@@ -683,7 +720,15 @@ console.log(typeof marked, typeof test, typeof missing, chosen.name, import.meta
           ),
         );
         const metafile = read(join(folder, "meta.json"));
-        expect(Object.keys(metafile.inputs).sort()).toEqual(["chosen/a.ts", "chosen/b.ts", "main.ts", "resolved.ts"]);
+        expect(Object.keys(metafile.inputs).sort()).toEqual([
+          "chosen/a.ts",
+          "chosen/b.ts",
+          "main.ts",
+          "marked-external.d.ts",
+          "resolved.ts",
+          "shape.ts",
+          "unused.ts",
+        ]);
         expect(metafile.inputs["main.ts"].imports.map(line).sort()).toEqual([
           "import-statement marked-external external",
           "import-statement node:test external",
@@ -696,13 +741,13 @@ console.log(typeof marked, typeof test, typeof missing, chosen.name, import.meta
     buildLimit,
   );
 
-  // A parser makes objects with the members of the type that is written over what it returns.
   test(
-    "lists a file that is read for its types alone if names out of it are in the executable",
+    "lists the files that are read for their types alone",
     () =>
       slot(async () => {
         using dir = tempDir("aot-metafile-types", {
-          "main.ts": `import type { Reply } from "kit";
+          "main.ts": `/// <reference path="./referenced.d.ts" />
+import type { Reply } from "kit";
 import type { Answer } from "./answer";
 import type { Other } from "./other";
 function count(other: Other): number {
@@ -713,8 +758,10 @@ const replies = JSON.parse(process.argv[3] ?? '[{"ok":true}]') as Reply[];
 function unused() {
   return import("./unused");
 }
-console.log(answer.id, replies[0].ok, count({ count: 2 }));
+const referenced: Referenced = { count: 2 };
+console.log(answer.id, replies[0].ok, count(referenced));
 `,
+          "referenced.d.ts": `interface Referenced {\n  count: number;\n}\n`,
           "unused.ts": `import file from "./data.txt" with { type: "file" };\nconsole.log(file, "binturong");\n`,
           "data.txt": "data\n",
           "answer.ts": `import type { Column } from "./column";
@@ -731,15 +778,25 @@ export interface Answer extends Record<Column, string> {
         });
         const folder = String(dir);
         built(await bun(folder, "build", "--compile", "--aot", "--metafile=meta.json", "main.ts", "--outfile", "app"));
-        const file = readFileSync(executable(folder, "app"));
-        const names = ["okapi", "tapir", "serval", "caracal", "binturong", "quokka"];
-        expect(names.filter(name => file.includes(name))).toEqual(names.slice(0, -1));
-
         const { inputs, outputs } = read(join(folder, "meta.json"));
-        const listed = ["answer.ts", "column.ts", "data.txt", "main.ts", "node_modules/kit/reply.d.ts", "unused.ts"];
+        const listed = [
+          "answer.ts",
+          "column.ts",
+          "data.txt",
+          "main.ts",
+          "node_modules/kit/index.d.ts",
+          "node_modules/kit/reply.d.ts",
+          "other.ts",
+          "referenced.d.ts",
+          "unused.ts",
+        ];
         expect(Object.keys(inputs).sort()).toEqual(listed);
         expect(Object.values(outputs).map(output => Object.keys(output.inputs).sort())).toEqual([listed]);
         expect(inputs["column.ts"]).toEqual({ bytes: 43, imports: [] });
+        const [{ inputs: bytes }] = Object.values(outputs);
+        expect(bytes["column.ts"]).toEqual({ bytesInOutput: 0 });
+        const all: Metafile = JSON.parse(readFileSync(join(folder, "meta.json"), "utf8"));
+        expect(Object.keys(all.inputs).filter(isBunTypesFile)).not.toBeEmpty();
 
         const ran = await spawned([executable(folder, "app")], folder, env);
         expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "1 true 2\n", exitCode: 0 });
@@ -1025,6 +1082,33 @@ import("./client/late").then(it => it.late());
   );
 
   test(
+    "a WebAssembly file that the program only names is listed",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-web-assembly", {
+          "main.ts": `import { readFileSync } from "node:fs";
+import { name } from "./glue";
+const { exports } = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(process.argv[2] + "/" + name)));
+console.log((exports as { add(a: number, b: number): number }).add(1, 2));
+`,
+          "glue.ts": `export const name: string = "add.wasm";\n`,
+        });
+        const folder = String(dir);
+        const add = Uint8Array.fromHex(
+          "0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b",
+        );
+        writeFileSync(join(folder, "add.wasm"), add);
+        built(await bun(folder, "build", "--compile", "--aot", "--metafile=meta.json", "main.ts", "--outfile", "app"));
+        const { stdout, stderr, exitCode } = await spawned([executable(folder, "app"), folder], folder, env);
+        expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3\n", stderr: "", exitCode: 0 });
+        const metafile = read(join(folder, "meta.json"));
+        expect(Object.keys(metafile.inputs).sort()).toEqual(["add.wasm", "glue.ts", "main.ts"]);
+        expect(metafile.inputs["add.wasm"]).toEqual({ bytes: add.length, imports: [] });
+      }),
+    buildLimit,
+  );
+
+  test(
     "the import of an HTML page has the kind that the build without --aot gives it",
     () =>
       slot(async () => {
@@ -1079,12 +1163,14 @@ process.stdout.write(
           success: [true, true],
           outputs: [1, 1],
         });
-        const metafile: Metafile = result.inResult;
-        expect(walk(metafile, ["main.ts"])).toEqual(Object.keys(metafile.inputs).sort());
-        expect(Object.keys(metafile.inputs)).toContain(behindTheBarrel);
+        const metafile = programFilesOnly(result.inResult);
+        const { [typesOfKit]: types, ...code } = metafile.inputs;
+        expect(types).toEqual({ bytes: program[typesOfKit].length, imports: [] });
+        expect(walk(metafile, ["main.ts"])).toEqual(Object.keys(code).sort());
+        expect(Object.keys(code)).toContain(behindTheBarrel);
         expect(Object.values(metafile.outputs).map(output => output.entryPoint)).toEqual(["main.ts"]);
 
-        expect(result.inFiles.inputs).toEqual(metafile.inputs);
+        expect(programFilesOnly(result.inFiles).inputs).toEqual(metafile.inputs);
         expect(read(join(folder, "second", "meta", "build.json")).inputs).toEqual(metafile.inputs);
         expect(readFileSync(join(folder, "second", "meta", "build.md"), "utf8")).toStartWith(
           "# Bundle Analysis Report",

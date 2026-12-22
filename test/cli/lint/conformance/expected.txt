@@ -1,6 +1,23 @@
+FAIL eslint/no-unused-vars#226 messages differ
+FAIL eslint/no-unused-vars#230 messages differ
+FAIL eslint/no-unused-vars#231 messages differ
+FAIL typescript-eslint/no-array-constructor#23 messages differ
+FAIL typescript-eslint/no-array-constructor#27 messages differ
+FAIL typescript-eslint/no-array-constructor#31 messages differ
+FAIL typescript-eslint/no-meaningless-void-operator#38 messages differ
+FAIL typescript-eslint/no-unnecessary-type-assertion#166 messages differ
+FAIL typescript-eslint/no-unnecessary-type-assertion#173 messages differ
+FAIL typescript-eslint/prefer-optional-chain#1147 messages differ
 FAIL typescript-eslint/prefer-optional-chain#1151 messages differ
 FAIL typescript-eslint/prefer-readonly#87 messages differ
 FAIL react/jsx-newline#60 messages differ
+FAIL prettier/prettier#50 messages differ
+FAIL prettier/prettier#87 messages differ
+FAIL prettier/prettier#91 messages differ
+FAIL prettier/prettier#148 messages differ
+FAIL prettier/prettier#166 messages differ
+FAIL prettier/prettier#170 messages differ
+FAIL prettier/prettier#181 messages differ
 FAIL markdown/no-space-in-emphasis#145 messages differ
 FAIL markdown/no-space-in-emphasis#151 messages differ
 FAIL markdown/no-space-in-emphasis#157 messages differ
@@ -32,7 +49,7 @@ FAIL markdown/no-space-in-emphasis#205 messages differ
 
 0 cases have their messages in another order
 
-38 cases have a fix that --fix holds back
+55 cases have a fix that --fix holds back
 
-532 rules, 528 without failures, 0 not implemented
-71390 cases passed, 31 failed, 306 skipped
+532 rules, 523 without failures, 0 not implemented
+71373 cases passed, 48 failed, 306 skipped

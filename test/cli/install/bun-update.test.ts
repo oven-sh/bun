@@ -2047,6 +2047,41 @@ describe("bun update <name> semantics", () => {
     });
 
     it.concurrent.each([
+      [["my-*"], { "my-deps": "npm:no-deps@^2.0.0", "no-deps": "^1.0.0" }],
+      [["no-*"], { "my-deps": "npm:no-deps@^2.0.0", "no-deps": "^2.0.0" }],
+      [["*", "!my-*"], { "my-deps": "npm:no-deps@^1.0.0", "no-deps": "^2.0.0" }],
+      [["!no-deps"], { "my-deps": "npm:no-deps@^1.0.0", "no-deps": "^1.0.0" }],
+    ])("bun update %j --latest beside an alias of the same package", async (patterns, expected) => {
+      const dir = await stale(
+        { "my-deps": "npm:no-deps@1.0.0", "no-deps": "1.0.0" },
+        { "my-deps": "npm:no-deps@^1.0.0", "no-deps": "^1.0.0" },
+      );
+      await update(dir, ...patterns, "--latest");
+      await expectInSync(dir, expected);
+    });
+
+    it.concurrent("a pattern matches an alias that has the name of another package", async () => {
+      const dir = await stale(
+        { "no-deps": "npm:a-dep@1.0.1", "my-deps": "npm:no-deps@1.0.0" },
+        { "no-deps": "npm:a-dep@^1.0.1", "my-deps": "npm:no-deps@^1.0.0" },
+      );
+      await update(dir, "no-*");
+      await expectInSync(dir, { "no-deps": "npm:a-dep@^1.0.10", "my-deps": "npm:no-deps@^1.1.0" });
+    });
+
+    it.concurrent("a pattern matches a folder whose package.json has a name with a space", async () => {
+      const dir = await createDir({
+        "package.json": manifest({ "no-deps": "1.0.0", folder: "file:./folder" }),
+        "folder/package.json": { name: "two words", version: "1.0.0" },
+      });
+      await install(dir);
+      await writeFile(join(dir, "package.json"), stringify(manifest({ "no-deps": "^1.0.0", folder: "file:./folder" })));
+      await install(dir);
+      await update(dir, "*");
+      await expectInSync(dir, { "no-deps": "^1.1.0", folder: "file:./folder" });
+    });
+
+    it.concurrent.each([
       ["zzz-*", 'error: no packages in bun.lock match "zzz-*"'],
       ["@types/*@2", "error: a version cannot be combined with a pattern: @types/*@2"],
     ])("bun update %p is an error that writes nothing", async (arg, message) => {
@@ -2116,6 +2151,30 @@ describe("bun update <name> semantics", () => {
         devDependencies: { "no-deps": "~2.0.0" },
       });
       expect(await lockedVersions(dir, "dep-with-tags")).toStrictEqual(["1.0.1"]);
+    });
+
+    const SELECTORS = ["--dev", "--prod", "--no-optional", "--depth 0"];
+
+    it.concurrent.each(SELECTORS)("bun update no-deps %s also updates an alias of no-deps", async flags => {
+      const dir = await stale(
+        { dependencies: { "my-deps": "npm:no-deps@1.0.0" }, devDependencies: { "no-deps": "1.0.0" } },
+        { dependencies: { "my-deps": "npm:no-deps@^1.0.0" }, devDependencies: { "no-deps": "^1.0.0" } },
+      );
+      await update(dir, "no-deps", ...flags.split(" "));
+      await expectInSync(dir, {
+        dependencies: { "my-deps": "npm:no-deps@^1.1.0" },
+        devDependencies: { "no-deps": "^1.1.0" },
+      });
+    });
+
+    it.concurrent.each(SELECTORS)("bun update no-deps %s updates no-deps alone", async flags => {
+      const group = flags === "--dev" ? "devDependencies" : "dependencies";
+      const dir = await stale(
+        { [group]: { "no-deps": "1.0.0", "a-dep": "1.0.1" } },
+        { [group]: { "no-deps": "^1.0.0", "a-dep": "^1.0.1" } },
+      );
+      await update(dir, "no-deps", ...flags.split(" "));
+      await expectInSync(dir, { [group]: { "no-deps": "^1.1.0", "a-dep": "^1.0.1" } });
     });
 
     it.concurrent("--dev with a name declared in another group updates nothing", async () => {

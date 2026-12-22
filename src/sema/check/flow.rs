@@ -220,6 +220,9 @@ pub(super) struct FlowMemo {
     /// `asserted`. So zeros mean not computed, and the list of a large file needs no memory where nobody asks. An
     /// entry whose call has been settled since is stale and gets recomputed.
     calls_before: [Vec<(u32, u64)>; 2],
+    /// The flow nodes that each `Checker::calls_before` in progress has passed, the outermost one's first. For each:
+    /// what the assertion there is about.
+    passed: Vec<(FlowId, SubjectSet)>,
     /// The subjects that the bits of `CallsBefore::asserted` in `calls_before` stand for: those of every assertion
     /// that `calls_before` has passed in the file. See `AssertedSubjects`.
     asserted: FxHashSet<(u32, u32)>,
@@ -238,9 +241,11 @@ pub(super) struct FlowMemo {
     pub(super) type_predicates_in_progress: FxHashMap<(FileId, FnId), usize>,
     /// `flowNodePostSuper`
     flow_node_post_super: FxHashMap<(FileId, FlowId), bool>,
-    /// The shared nodes that `is_reachable_worker` found unreachable with the labels that are reduced right now.
-    /// Without it, each `if` in a `finally` block after a call that never returns doubles the paths to walk.
-    unreachable_with_reduced_labels: crate::util::FxHashSet<FlowId>,
+    /// The shared nodes that the call of `is_reachable` in progress found unreachable with the labels that are reduced right
+    /// now, unless they're in `Program::flow_node_reachable`.
+    unreachable_in_this_walk: crate::util::FxHashSet<FlowId>,
+    /// How often a walk has taken its answer from there for a node whose visit wasn't memoizable.
+    unsettled_answers_used: u64,
     /// `finalArrayType` of an evolving array type whose element type is a union.
     final_array_types: FxHashMap<TypeId, TypeId>,
     /// Not in tsgo. Keyed by a flow node, which is an array mutation or shared, and the `root_key`
@@ -6821,18 +6826,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// nil)`, before it pads the type. `e` is the initializer of a variable or parameter declared
     /// by a binding pattern without a type annotation, and the type is for the pattern's `...rest`.
     /// Under that mode `checkExpressionCachedEx` doesn't assign `links.resolvedType` or touch
-    /// `flowLoopStack`.
+    /// `flowLoopStack`. Also returns whether `e` itself was checked, which its quick type doesn't need.
     pub(super) fn check_declaration_initializer_for_rest(
         &mut self,
         file: FileId,
         e: ExprId,
-    ) -> TypeId {
+    ) -> (TypeId, bool) {
         if !self.provisional.is_empty() {
             self.forget_provisional_types_within(file, e);
         }
         match self.quick_type_of_expr(file, e) {
-            Some(quick) => quick,
-            None => self.check_expression_cached_ex(file, e, CheckMode::REST_BINDING_ELEMENT),
+            Some(quick) => (quick, false),
+            None => {
+                let mode = CheckMode::REST_BINDING_ELEMENT;
+                (self.check_expression_cached_ex(file, e, mode), true)
+            }
         }
     }
 
@@ -7231,13 +7239,28 @@ impl<'p, 's> Checker<'p, 's> {
     /// there's no such node, `NEVER_RETURNS` if there's none and every path ends at a call that
     /// never returns, and `u32::MAX` if it isn't known.
     fn calls_before(&mut self, file: FileId, flow: FlowId, paths: Paths) -> CallsBefore {
+        let first = self.flow_memo.passed.len();
+        let found = self.calls_before_passing(file, flow, paths, first);
+        self.flow_memo.passed.truncate(first);
+        found
+    }
+
+    /// `calls_before`, which adds the nodes that it passes to `FlowMemo::passed`, where its own begin at `first`. It
+    /// recurses at every join, so a list of its own would take most of its stack frame.
+    #[inline(always)]
+    fn calls_before_passing(
+        &mut self,
+        file: FileId,
+        flow: FlowId,
+        paths: Paths,
+        first: usize,
+    ) -> CallsBefore {
         let bound = self.bound(file);
         let at_node = |unsettled: u32| CallsBefore {
             unsettled,
             asserted: SubjectSet::default(),
         };
-        let mut passed: SmallVec<[(FlowId, SubjectSet); 16]> = SmallVec::new();
-        // The index in `passed` of the last loop label with a back edge.
+        // The index in `FlowMemo::passed` of the last loop label with a back edge.
         let mut last_loop = None;
         let mut at = flow;
         let mut found = loop {
@@ -7245,7 +7268,7 @@ impl<'p, 's> Checker<'p, 's> {
             if self.flow_memo.is_up_to_date(file, known.unsettled) {
                 break known;
             }
-            passed.push((at, SubjectSet::default()));
+            self.flow_memo.passed.push((at, SubjectSet::default()));
             at = match bound.flow[at.idx()] {
                 // The walk has the declared type there, but a declaration isn't reachable from it.
                 Flow::Unreachable if paths == Paths::ToDeclaration => {
@@ -7263,7 +7286,7 @@ impl<'p, 's> Checker<'p, 's> {
                         match self.sig_predicate(sig) {
                             Some(predicate) if predicate.asserts => {
                                 let asserted = self.subjects_of_assertion(file, call, predicate);
-                                if let Some(passed) = passed.last_mut() {
+                                if let Some(passed) = self.flow_memo.passed.last_mut() {
                                     passed.1 = asserted;
                                 }
                             }
@@ -7292,7 +7315,7 @@ impl<'p, 's> Checker<'p, 's> {
                     [] => break at_node(0),
                     [entry] => entry,
                     [entry, ..] => {
-                        last_loop = Some(passed.len() - 1);
+                        last_loop = Some(self.flow_memo.passed.len() - 1);
                         entry
                     }
                 },
@@ -7346,7 +7369,8 @@ impl<'p, 's> Checker<'p, 's> {
                 break at_node(0);
             }
         };
-        for (i, &(at, asserted)) in passed.iter().enumerate().rev() {
+        for i in (first..self.flow_memo.passed.len()).rev() {
+            let (at, asserted) = self.flow_memo.passed[i];
             // A loop whose entry is unreachable has neverType, not `unreachableNeverType`.
             if found.unsettled == NEVER_RETURNS && last_loop == Some(i) {
                 found.unsettled = at.0;
@@ -10391,15 +10415,17 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.is_resolving_array_mutation && self.has_added_before(file, expr);
             // In a loop, the check of `a.push(x)` asks for `a` first, and the walk of `a` gets back to `x`.
             let depth = self.flow_type_cache.depth;
-            let is_added_first = depth != usize::MAX
+            let is_added_first = !is_resolved
+                && depth != usize::MAX
                 && self.is_flow_loop_visible(depth)
-                && adds_only_variables(self.hir(file), expr);
+                && (adds_only_variables(self.hir(file), expr)
+                    || self.adds_only_other_names(file, expr));
             if !is_resolved && !is_added_first {
                 self.resolve_array_mutation(file, expr);
             }
             let before = self.type_arguments_from_any;
             let ty = self.add_mutation(file, ty, expr, unmade, delays_union);
-            if !is_resolved && is_added_first {
+            if is_added_first {
                 self.resolve_array_mutation(file, expr);
             }
             if self.type_arguments_from_any != before {
@@ -10408,6 +10434,51 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         }
         self.add_mutation(file, ty, expr, unmade, delays_union)
+    }
+
+    /// True if the values that the array mutation `expr` adds name neither the array nor a function around it. One that does
+    /// may ask for the array again, so it's resolved first. The key in `{ [rows.length]: value }` doesn't count.
+    #[cold]
+    #[inline(never)]
+    fn adds_only_other_names(&self, file: FileId, expr: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let array = Self::array_of_mutation(hir, expr).map(|array| hir[array].kind);
+        let Some(ExprKind::Ident(array)) = array else {
+            return false;
+        };
+        let mut names: SmallVec<[Atom; 4]> = smallvec![array];
+        let mut function = self.enclosing_fn_of_expr(file, expr);
+        while let Some(f) = function {
+            names.extend(self.atom_of_function_name(file, f));
+            function = bound.fns[f.idx()].enclosing.some();
+        }
+        let mut pending: SmallVec<[Node; 8]> = match hir[expr].kind {
+            ExprKind::Call(c) => hir.ids(hir[c].args).map(|arg| hir.node(arg)).collect(),
+            ExprKind::Assign { value, .. } => smallvec![hir.node(value)],
+            _ => return false,
+        };
+        let name_of = |e: ExprId| match hir[e].kind {
+            ExprKind::Ident(name) | ExprKind::Dot { name, .. } => Some(name),
+            _ => None,
+        };
+        while let Some(at) = pending.pop() {
+            let name = match hir.data(at) {
+                NodeData::Expr(e) => name_of(e),
+                NodeData::Prop(p) if hir[p].kind == PropKind::Shorthand => name_of(hir[p].value),
+                _ => None,
+            };
+            if name.is_some_and(|name| names.contains(&name)) {
+                return false;
+            }
+            let is_property = matches!(hir.data(at), NodeData::Prop(_));
+            hir.for_each_child(at, &mut |child| {
+                if !(is_property && matches!(hir.data(child), NodeData::Part(Part::Name, _))) {
+                    pending.push(child);
+                }
+                false
+            });
+        }
+        true
     }
 
     #[cold]
@@ -11768,7 +11839,9 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isReachableFlowNode`
     pub(super) fn is_reachable(&mut self, file: FileId, flow: FlowId) -> bool {
+        let outer = std::mem::take(&mut self.flow_memo.unreachable_in_this_walk);
         let reachable = self.is_reachable_worker(file, flow, &mut Vec::new());
+        self.flow_memo.unreachable_in_this_walk = outer;
         self.last_flow_node = (file, flow, reachable);
         reachable
     }
@@ -11784,8 +11857,8 @@ impl<'p, 's> Checker<'p, 's> {
         // TypeScript calls itself at a shared node and stores the result. A function with 30,000
         // statements has that many in a row, so here these invocations wait in a list, outermost
         // first.
-        let mut shared: SmallVec<[(FlowId, Memoizable); 2]> = SmallVec::new();
-        let mut shared_with_reduced_labels: SmallVec<[FlowId; 2]> = SmallVec::new();
+        // `None` if a label is reduced. The number is `unsettled_answers_used` when the visit began.
+        let mut shared: SmallVec<[(FlowId, Option<(Memoizable, u64)>); 2]> = SmallVec::new();
         // FOR SPEED. Assignments, conditions and idle calls are as reachable as the node before
         // them. `lastFlowNode` only ends the walk for a statement at the statement before it until
         // a reference in between asks about its declaration. To keep n statements from taking
@@ -11831,12 +11904,17 @@ impl<'p, 's> Checker<'p, 's> {
                 {
                     break cached_reachable;
                 }
-                shared.push((flow, self.begin_memoizable()));
-            } else if bound.is_shared(flow) {
-                if (self.flow_memo.unreachable_with_reduced_labels).contains(&flow) {
+                if self.flow_memo.unreachable_in_this_walk.contains(&flow) {
+                    self.flow_memo.unsettled_answers_used += 1;
                     break false;
                 }
-                shared_with_reduced_labels.push(flow);
+                let before = self.flow_memo.unsettled_answers_used;
+                shared.push((flow, Some((self.begin_memoizable(), before))));
+            } else if bound.is_shared(flow) {
+                if self.flow_memo.unreachable_in_this_walk.contains(&flow) {
+                    break false;
+                }
+                shared.push((flow, None));
             }
             match bound.flow[flow.idx()] {
                 Flow::Unreachable => break false,
@@ -11879,9 +11957,9 @@ impl<'p, 's> Checker<'p, 's> {
                     // "Cache is unreliable once we start adjusting labels"
                     self.last_flow_node.1 = FlowId::NONE;
                     reduced.push((label, instead));
-                    let outer = std::mem::take(&mut self.flow_memo.unreachable_with_reduced_labels);
+                    let outer = std::mem::take(&mut self.flow_memo.unreachable_in_this_walk);
                     let reachable = self.is_reachable_worker(file, before, reduced);
-                    self.flow_memo.unreachable_with_reduced_labels = outer;
+                    self.flow_memo.unreachable_in_this_walk = outer;
                     reduced.pop();
                     break reachable;
                 }
@@ -11903,12 +11981,15 @@ impl<'p, 's> Checker<'p, 's> {
         };
         self.note_reachable_like(file, &mut row, flow);
         while let Some((flow, begun)) = shared.pop() {
-            if self.end_memoizable(begun).is_some() {
+            let is_memoizable = begun.is_some_and(|(begun, before)| {
+                self.end_memoizable(begun).is_some()
+                    && self.flow_memo.unsettled_answers_used == before
+            });
+            if is_memoizable {
                 (self.p.flow_node_reachable).rewrite(&mut self.task, (file, flow), reachable);
+            } else if !reachable {
+                self.flow_memo.unreachable_in_this_walk.insert(flow);
             }
-        }
-        if !reachable {
-            (self.flow_memo.unreachable_with_reduced_labels).extend(shared_with_reduced_labels);
         }
         reachable
     }

@@ -128,6 +128,7 @@ impl<'s> Checker<'_, 's> {
         self.import_types_with_arguments.clear();
         self.names_resolved_on_demand.clear();
         self.unvisited_type_nodes.clear();
+        self.unvisited_initializers.clear();
         let hir = self.hir(file);
         // `parseDeclaration`, `parseClassElement`: outside a declaration file only a `declare`
         // sets `NodeFlagsAmbient`.
@@ -211,6 +212,7 @@ impl<'s> Checker<'_, 's> {
                     || self.is_passed_over(file, e)
                     || self.checked_with_contextual_type.contains(&(file, e))
                     || (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some()
+                    || self.is_initializer_visited(file, e)
             });
             unvisited = rest;
             if visited.is_empty() {
@@ -220,6 +222,13 @@ impl<'s> Checker<'_, 's> {
                 self.check_expression(file, e);
             }
             self.check_deferred_nodes(file);
+        }
+        // The check of an earlier file may still visit one.
+        if unvisited
+            .iter()
+            .any(|it| self.unvisited_initializers.contains(&it.1))
+        {
+            self.discard_task_unless_first();
         }
         for (start, e) in unvisited {
             let range = (start, self.end_of_expr(file, e));
@@ -242,6 +251,33 @@ impl<'s> Checker<'_, 's> {
         if !left.is_empty() && (self.reports_unused() || !left.iter().all(is_known)) {
             // The check of an earlier file that refers to this one may still resolve what's left.
             (self.task).wait_for_earlier_files(self.files().module(file).is_closed());
+        }
+    }
+
+    /// True if a query of a task of this file or an earlier one has computed the type of a parameter from its initializer `e`.
+    /// The function has no body. The entry of a later file's task may have come first.
+    fn is_initializer_visited(&self, file: FileId, e: ExprId) -> bool {
+        if !self.unvisited_initializers.contains(&e) {
+            return false;
+        }
+        let rank = self.files().rank_of_file(file);
+        let ranks = self.p.ranks_of_bodiless_initializers.lock();
+        ranks.get(&(file, e)).is_some_and(|&first| first <= rank)
+    }
+
+    /// See `is_initializer_visited`.
+    pub(super) fn note_initializer_visited(&mut self, file: FileId, p: ParamId) {
+        let func = self.bound(file).param_fn[p.idx()];
+        if func.is_some()
+            && !has_body(&self.hir(file)[func])
+            && let Some(visited) = self.task.file
+        {
+            let rank = self.files().rank_of_file(visited);
+            let mut ranks = self.p.ranks_of_bodiless_initializers.lock();
+            let known = ranks
+                .entry((file, self.hir(file)[p].default))
+                .or_insert(rank);
+            *known = rank.min(*known);
         }
     }
 
@@ -308,20 +344,33 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// True if the function `e` is an argument of a call that fails. `inferTypeArguments` calls `checkNodeDeferred` for it
-    /// under `CheckModeSkipContextSensitive`, before `getCandidateForOverloadFailure` does for the call, whose deferred
-    /// check is the one that assigns types to the function's parameters.
+    /// True if the function `e` is an argument of a call that fails, or in an object or array that is one.
+    /// `inferTypeArguments` calls `checkNodeDeferred` for it under `CheckModeSkipContextSensitive`, before
+    /// `getCandidateForOverloadFailure` does for the call, whose deferred check is the one that assigns types to the
+    /// function's parameters.
     fn is_checked_before_failed_call(&mut self, file: FileId, e: ExprId, func: FnId) -> bool {
-        let hir = self.hir(file);
-        let Parent::Expr(call) = self.bound(file).parent_of_expr(e) else {
-            return false;
-        };
-        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
-            return false;
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        // `isContextSensitive` looks for `e` in these.
+        let mut argument = e;
+        let (call, c) = loop {
+            let Some(parent) = bound.parent_expr(argument) else {
+                return false;
+            };
+            match hir[parent].kind {
+                ExprKind::Call(c) | ExprKind::New(c) => break (parent, c),
+                ExprKind::Object(_)
+                | ExprKind::Array(_)
+                | ExprKind::Cond { .. }
+                | ExprKind::Binary {
+                    op: BinOp::Or | BinOp::Nullish,
+                    ..
+                } => argument = parent,
+                _ => return false,
+            }
         };
         // With another number of arguments or type arguments, `resolveCall` doesn't check any of them.
         let is_of_arity = |code: u32| matches!(code, 2554..=2558 | 2575 | 2743);
-        hir[c].callee != e
+        hir[c].callee != argument
             && (self.p.call_diagnostics.get_ref(&self.task, &(file, call)))
                 .is_some_and(|reported| !reported.iter().any(|it| is_of_arity(it.code)))
             && self.is_context_sensitive(file, e)
@@ -854,6 +903,9 @@ impl<'s> Checker<'_, 's> {
         }
         if exits || self.is_binding_pattern_in_ambient_or_type_node(file, name) {
             self.leave_unvisited(file, initializer);
+            if exits && self.is_walking(file) {
+                self.unvisited_initializers.push(initializer);
+            }
         } else {
             self.check_expression(file, initializer);
         }
@@ -873,9 +925,15 @@ impl<'s> Checker<'_, 's> {
             && hir.is_in_ambient_or_type_node(hir.node(name))
     }
 
+    /// Whether what a check finds in `file` goes on the lists of `check_source_file`. A query can check a type node of
+    /// another file, which has its own walk.
+    fn is_walking(&self, file: FileId) -> bool {
+        self.task.file == Some(file) && !self.is_checking_in_flow_loop
+    }
+
     /// Records that the check of `e`'s parent returns before it checks `e`.
     pub(super) fn leave_unvisited(&mut self, file: FileId, e: ExprId) {
-        if e.is_some() && !self.is_checking_in_flow_loop {
+        if e.is_some() && self.is_walking(file) {
             let start = self.start_of(file, e);
             self.unvisited_exprs.push((start, e));
         }
@@ -926,7 +984,7 @@ impl<'s> Checker<'_, 's> {
                         self.grammar_error_at((file, prop.key_pos, end), 18064, &[]);
                     }
                     if is_bodiless && self.is_renamed_binding_element(file, p) {
-                        if !self.is_checking_in_flow_loop {
+                        if self.is_walking(file) {
                             self.renamed_binding_elements_in_types.push(p);
                             if let PropKey::Computed(key) = prop.key {
                                 self.unvisited_exprs.push((prop.key_pos, key));

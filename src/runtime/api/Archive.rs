@@ -125,6 +125,14 @@ fn contents_of(blob: &Blob) -> Option<Blob> {
     Some(contents)
 }
 
+/// A `Blob` with files in it is read when the archive is made of it, like one in memory is copied.
+fn read_parts(global: &JSGlobalObject, blob: Option<&Blob>) -> JsResult<Option<Blob>> {
+    use crate::webcore::blob::parts;
+    let blob = blob.filter(|blob| blob.is_parts());
+    (blob.map(parts::in_memory).transpose())
+        .map_err(|err| global.throw_value(parts::error_to_js(err, global)))
+}
+
 struct StoreRange {
     store: RefPtr<Store>,
     offset: u64,
@@ -687,8 +695,10 @@ impl Contents {
         let expects_format = options.format.is_some() || options.reading.any().is_some();
 
         // For Blob, ref the existing store (zero-copy)
-        if let Some(blob) = data.as_class_ref::<Blob>()
-            && let Some(data) = contents_of(&blob)
+        let blob = data.as_class_ref::<Blob>();
+        let read = read_parts(global, blob.as_deref())?;
+        if let Some(blob) = read.as_ref().or(blob.as_deref())
+            && let Some(data) = contents_of(blob)
                 // An empty Blob has no store. Unless a format is expected of it, it counts as an object without entries.
                 .or_else(|| expects_format.then(|| blob_of(Vec::new())))
         {
@@ -793,10 +803,12 @@ impl Contents {
             if blob.as_ref().is_some_and(|blob| blob.is_s3()) {
                 return Err(refuse("is an S3 file, which has to be downloaded first"));
             }
+            let read = read_parts(global, blob.as_deref())?;
             let on_disk = blob.as_ref().and_then(|blob| file_range(blob));
             let mut array_buffer = None;
-            let data = match &blob {
-                Some(blob) => Utf8Bytes::Borrowed(blob.shared_view()),
+            let bytes = read.as_ref().or(blob.as_deref());
+            let data = match bytes {
+                Some(bytes) => Utf8Bytes::Borrowed(bytes.shared_view()),
                 None => get_entry_data(global, value, &mut array_buffer)?,
             };
             let is_stringified = value.is_object() && !is_contents(value);
@@ -831,7 +843,7 @@ impl Contents {
                 // What it has against the name should come up before anything is overwritten.
                 (Tarball::new().add(&name, b"-", None, now)).map_err(refused)?;
             }
-            let shared = blob.as_ref().and_then(|blob| store_range(blob));
+            let shared = bytes.and_then(store_range);
             files.push(NewFile {
                 name: name.into(),
                 origin: match (on_disk, shared, data) {

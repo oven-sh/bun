@@ -98,7 +98,13 @@ impl Range {
         }
     }
 
-    pub(crate) fn satisfies(self, version: Version, range_buf: &[u8], version_buf: &[u8]) -> bool {
+    #[inline]
+    pub(crate) fn satisfies(
+        &self,
+        version: &Version,
+        range_buf: &[u8],
+        version_buf: &[u8],
+    ) -> bool {
         let has_left = self.has_left();
         let has_right = self.has_right();
 
@@ -145,11 +151,11 @@ impl Range {
                 && version.minor == self.right.version.minor
                 && version.major == self.right.version.major);
 
-        if !self.left.satisfies(version, range_buf, version_buf) {
+        if !self.left.satisfies(&version, range_buf, version_buf) {
             return false;
         }
 
-        if has_right && !self.right.satisfies(version, range_buf, version_buf) {
+        if has_right && !self.right.satisfies(&version, range_buf, version_buf) {
             return false;
         }
 
@@ -317,13 +323,17 @@ impl Comparator {
         }
     }
 
+    #[inline]
     pub(crate) fn satisfies(
-        self,
-        version: Version,
+        &self,
+        version: &Version,
         comparator_buf: &[u8],
         version_buf: &[u8],
     ) -> bool {
-        let order = version.order_without_build(self.version, version_buf, comparator_buf);
+        let order = (version.major.cmp(&self.version.major))
+            .then_with(|| version.minor.cmp(&self.version.minor))
+            .then_with(|| version.patch.cmp(&self.version.patch))
+            .then_with(|| version.order_without_build(self.version, version_buf, comparator_buf));
 
         match order {
             Ordering::Equal => matches!(self.op, Op::Lte | Op::Gte | Op::Eql),

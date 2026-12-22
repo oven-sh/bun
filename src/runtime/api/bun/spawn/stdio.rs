@@ -491,7 +491,14 @@ impl Stdio {
             }
             PartForChild::Pipe(pipe) => *self = Stdio::OwnedFd(pipe),
             PartForChild::Stream => {
-                webcore::blob::read_to_its_end(slice);
+                if slice.is_parts() {
+                    // The child would see the end of its input.
+                    webcore::blob::parts::check_files(slice).map_err(|err| {
+                        global.throw_value(webcore::blob::parts::error_to_js(err, global))
+                    })?;
+                } else {
+                    webcore::blob::read_to_its_end(slice);
+                }
                 let stream = webcore::ReadableStream::from_blob_copy_ref(cx, slice, 0)?;
                 *self = match webcore::ReadableStream::from_js(stream, global)? {
                     Some(stream) => Stdio::FileSlice(stream),
@@ -561,6 +568,16 @@ impl Stdio {
                 "Blobs are immutable, and cannot be used for stdout/stderr"
             )));
         }
+
+        let blob = match &blob {
+            webcore::blob::Any::Blob(parts) if parts.is_parts() && i == 0 => {
+                let bytes = webcore::blob::parts::read_blocking(parts).map_err(|err| {
+                    global.throw_value(webcore::blob::parts::error_to_js(err, global))
+                })?;
+                webcore::blob::Any::from_owned_slice(bytes)
+            }
+            _ => blob,
+        };
 
         // Nothing to write: treat an empty blob the same as "ignore"
         // (/dev/null at fds 0-2, left closed at extra slots).

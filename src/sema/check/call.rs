@@ -604,14 +604,17 @@ impl<'p, 's> Checker<'p, 's> {
         let outer_errors = self.call_resolution_errors.take();
         let is_re_resolved = std::mem::replace(&mut self.is_call_re_resolved, is_in_progress);
         self.last_call_outcome = CallOutcome::Chosen;
+        let is_outer_callee_any = std::mem::replace(&mut self.is_callee_any, false);
         self.resolutions_with_unused_result += u32::from(is_assigned);
         let cycles = self.cycles;
         let (start, end) = (self.hir(file)[call].pos, self.hir(file)[call].end);
         let outer_call = self.types().enter_call(CallSpan { file, start, end });
         let resolved = self.resolve_signature(file, call);
-        // `resolveUntypedCall`
-        let is_untyped_in_cycle =
-            self.cycles != cycles && resolved.sig.is_none() && resolved.ret == TypeId::ANY;
+        let is_callee_any = std::mem::replace(&mut self.is_callee_any, is_outer_callee_any);
+        let is_any_in_cycle = is_callee_any
+            && self.cycles != cycles
+            && resolved.sig.is_none()
+            && resolved.ret == TypeId::ANY;
         self.resolutions_with_unused_result -= u32::from(is_assigned);
         let outcome = std::mem::replace(&mut self.last_call_outcome, CallOutcome::Chosen);
         self.is_call_re_resolved = is_re_resolved;
@@ -697,7 +700,7 @@ impl<'p, 's> Checker<'p, 's> {
             && !self.is_in_flow_loop()
         {
             // A task that sees the call resolved also sees these, because one commit publishes them all.
-            if is_untyped_in_cycle
+            if is_any_in_cycle
                 && let ExprKind::Call(c) | ExprKind::New(c) = self.hir(file)[call].kind
             {
                 self.keep_access_of_any(file, self.hir(file)[c].callee, stored);
@@ -1512,6 +1515,7 @@ impl<'p, 's> Checker<'p, 's> {
             let outer = std::mem::replace(&mut self.untyped_call_resolved_again, again);
             let resolved = self.resolve_untyped_call(file, data.args);
             self.untyped_call_resolved_again = outer;
+            self.is_callee_any = true;
             return ResolvedCall {
                 ret: if callee == TypeId::UNRESOLVED {
                     callee
@@ -3014,6 +3018,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.is_deferred(ty) {
             let constraint = self.base_constraint(ty);
+            // A conditional type without type variables that couldn't be resolved is its own constraint.
+            if constraint == ty {
+                return ty;
+            }
             let actual = self.instantiated_type_part(constraint, node, own, found);
             return if actual == constraint { ty } else { actual };
         }
@@ -3999,6 +4007,18 @@ impl<'p, 's> Checker<'p, 's> {
     ) {
         let hir = self.hir(file);
         let expected = self.sig_params(contextual);
+        // The annotations are those in the JSDoc `@type`.
+        if let Some(full) = self.full_signature(file, func) {
+            let params = self.sig_params(full);
+            for (i, param) in params.iter().enumerate().take_while(|it| !it.1.is_rest()) {
+                if let Some(target) = self.param_type_at(&expected, i) {
+                    self.infer_in_visible_context(level, param.ty, target);
+                }
+            }
+            let (source, target) = (self.sig_return(full), self.sig_return(contextual));
+            self.infer_in_visible_context(level, source, target);
+            return;
+        }
         for (i, p) in hir[func].params.iter().enumerate() {
             if hir[p].flags.contains(Flags::REST) {
                 break;

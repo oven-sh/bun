@@ -1,6 +1,7 @@
 use bstr::ByteSlice;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
+use bun_lint::utils::ts_scope::keeps_value_out_of_rest;
 use rustc_hash::FxHashSet;
 
 /// Checks for arguments that are only used in recursion with no side effects.
@@ -182,7 +183,7 @@ fn report_jsx_property<'a>(
 ) {
     let is_exported = cx.state.is_exported(function);
     let report = cx.report(property, ONLY_USED_IN_RECURSION).data("param_name", property_name);
-    if is_exported {
+    if is_exported || keeps_value_out_of_rest(property.value()) {
         return;
     }
     report.fix_dangerously(|fixer| {

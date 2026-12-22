@@ -74,6 +74,11 @@ bun_core::assert_ffi_discr!(
     LocalCss = 25, GlobalCss = 26,
 );
 
+/// The length of the longest of `extensions`.
+pub fn longest_length<E: AsRef<[u8]>>(extensions: &[E]) -> usize {
+    (extensions.iter().map(|it| it.as_ref().len()).max()).unwrap_or(0)
+}
+
 // E0658: inherent assoc types are nightly-only; lifted to module scope.
 pub type LoaderHashTable = bun_collections::StringArrayHashMap<Loader>;
 
@@ -212,20 +217,37 @@ impl Loader {
     }
 
     /// The loader of the longest extension that has one: for "a.module.css", ".module.css" and then ".css".
+    pub fn from_file_name(file_name: &[u8], loaders: &LoaderHashTable) -> Option<Loader> {
+        Self::from_file_extension(
+            file_name,
+            || longest_length(loaders.keys()),
+            |extension| loaders.get(extension).copied(),
+        )
+    }
+
+    /// [`Self::from_file_name`] for another kind of table. `longest_extension` is the length that none of its extensions exceeds.
     pub fn from_file_extension(
-        mut file_name: &[u8],
+        file_name: &[u8],
+        longest_extension: impl FnOnce() -> usize,
         extension_to_loader: impl Fn(&[u8]) -> Option<Loader>,
     ) -> Option<Loader> {
-        if !bun_core::strings::contains_char(file_name, b'.') {
+        let Some(first_dot) = bun_core::strings::index_of_char_usize(file_name, b'.') else {
             return extension_to_loader(b"");
+        };
+        if let Some(loader) = extension_to_loader(&file_name[first_dot..]) {
+            return Some(loader);
         }
-        loop {
-            let dot = bun_core::strings::index_of_char_usize(file_name, b'.')?;
-            if let Some(loader) = extension_to_loader(&file_name[dot..]) {
+        let mut rest = &file_name[first_dot + 1..];
+        if bun_core::strings::contains_char(rest, b'.') {
+            rest = &rest[rest.len().saturating_sub(longest_extension())..];
+        }
+        while let Some(dot) = bun_core::strings::index_of_char_usize(rest, b'.') {
+            if let Some(loader) = extension_to_loader(&rest[dot..]) {
                 return Some(loader);
             }
-            file_name = &file_name[dot + 1..];
+            rest = &rest[dot + 1..];
         }
+        None
     }
 
     /// The value of `--loader`, or of `[loader]` in bunfig.toml.
@@ -411,4 +433,71 @@ pub enum SideEffects {
     // /// unused imports to these files since running the plugin is a side effect.
     // /// Removing the import would not call the plugin which is observable.
     // NoSideEffectsPureDataFromPlugin,
+}
+
+impl SideEffects {
+    /// What holds for a file when two of its imports disagree, in whichever order they come.
+    pub fn merged_with(self, other: SideEffects) -> SideEffects {
+        use SideEffects::*;
+        match (self, other) {
+            (it @ (NoSideEffectsEmptyAst | NoSideEffectsPureData), _)
+            | (_, it @ (NoSideEffectsEmptyAst | NoSideEffectsPureData))
+            | (it @ HasSideEffects, _)
+            | (_, it @ HasSideEffects)
+            | (it @ NoSideEffectsPlugin, _)
+            | (_, it @ NoSideEffectsPlugin)
+            | (it @ NoSideEffectsPackageJsonArray, _)
+            | (_, it @ NoSideEffectsPackageJsonArray)
+            | (it @ NoSideEffectsPackageJson, NoSideEffectsPackageJson) => it,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn loader_of(file_name: &[u8]) -> Option<Loader> {
+        let mut loaders = LoaderHashTable::default();
+        for (extension, loader) in [
+            (&b".css"[..], Loader::Css),
+            (b".module.css", Loader::LocalCss),
+            (b".d.ts", Loader::Text),
+            (b".ts", Loader::Ts),
+        ] {
+            loaders.put(extension, loader);
+        }
+        Loader::from_file_name(file_name, &loaders)
+    }
+
+    #[test]
+    fn longest_extension_with_a_loader_counts() {
+        assert_eq!(loader_of(b"a.css"), Some(Loader::Css));
+        assert_eq!(loader_of(b"a.module.css"), Some(Loader::LocalCss));
+        assert_eq!(loader_of(b".module.css"), Some(Loader::LocalCss));
+        assert_eq!(loader_of(b"a.b.module.css"), Some(Loader::LocalCss));
+        assert_eq!(loader_of(b"a.b.modulo.css"), Some(Loader::Css));
+        assert_eq!(loader_of(b"a.b.c.d.ts"), Some(Loader::Text));
+        assert_eq!(loader_of(b"a.b.c.e.ts"), Some(Loader::Ts));
+        assert_eq!(loader_of(b"a.b.c.ts."), None);
+        assert_eq!(loader_of(b"a"), None);
+        assert_eq!(loader_of(b""), None);
+    }
+
+    #[test]
+    fn extension_longer_than_all_is_not_looked_up() {
+        let name = [&b"a.b".repeat(1000)[..], b".ts"].concat();
+        let looked_up = Cell::new(0);
+        let loader = Loader::from_file_extension(
+            &name,
+            || 4,
+            |extension| {
+                looked_up.set(looked_up.get() + 1);
+                (extension == b".ts").then_some(Loader::Ts)
+            },
+        );
+        assert_eq!(loader, Some(Loader::Ts));
+        assert!(looked_up.get() <= 3);
+    }
 }

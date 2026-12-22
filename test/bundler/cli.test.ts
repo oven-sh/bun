@@ -9,6 +9,7 @@ import {
   isRoot,
   isWindows,
   normalizeBunSnapshot,
+  processorUse,
   tempDir,
   tmpdirSync,
 } from "harness";
@@ -590,9 +591,10 @@ describe.concurrent("the helpers that --no-bundle inlines", () => {
 
   async function run(cwd: string, ...args: string[]) {
     await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd, stderr: "pipe" });
+    const use = processorUse(proc);
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    return { stdout, cpuTime: Number(proc.resourceUsage()!.cpuTime.user) };
+    return { stdout, use: use() };
   }
 
   test.each([[[]], [["--minify"]]])("work whatever each file declares: %j", async flags => {
@@ -640,8 +642,7 @@ describe.concurrent("the helpers that --no-bundle inlines", () => {
     using dir = tempDir("inlined-helpers", Object.fromEntries(files));
     const build = (target: string) => run(String(dir), "build", "--no-bundle", "*.js", "--outdir=out", target);
     const [inlined, native] = [await build("--target=node"), await build("--target=bun")];
-    const clockTicks = 50_000;
-    expect(inlined.cpuTime).toBeLessThan(native.cpuTime * 3 + clockTicks);
+    expect(inlined.use / native.use).toBeLessThan(3);
   });
 });
 

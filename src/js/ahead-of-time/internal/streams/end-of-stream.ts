@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/end-of-stream.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 20b231d3ac06f49b0bc42d984313e9160654655c50e9808bf8a5f60a08ae1e82.
+// Written against that file with the SHA-256 59c252ce4a0565a6e21de3846ec7cae363398df278da4826a3b7800ced56a011.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/end-of-stream with
@@ -33,6 +33,7 @@ const {
   isReadableStateFinished,
   isWritableStateFinished,
   kIsClosedPromise,
+  streamsKeptForReader,
 } = require("internal/streams/utils");
 
 const streamState = require("internal/streams/state");
@@ -340,6 +341,11 @@ function eos(stream: $Node.AnyStream | ReadableStream | WritableStream, options,
   };
 
   const onfinish = () => {
+    // Only a stream that doesn't destroy itself can be one of them, so the others aren't looked up.
+    if (!willEmitClose && writable && streamsKeptForReader.has(stream)) {
+      callback!.$call(stream, $ERR_STREAM_PREMATURE_CLOSE());
+      return;
+    }
     writableFinished = true;
     // Stream should not be destroyed here. If it is that
     // means that user space is doing something differently and

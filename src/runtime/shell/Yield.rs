@@ -57,6 +57,9 @@ pub(crate) enum Yield {
     BuiltinJsRedirect(NodeId, JsRedirect),
     /// The command is over. Steps it again without the pipe.
     FinishStdinPipe(NodeId, StdinPipe),
+    /// See `IOReader::read_file`.
+    #[cfg(not(windows))]
+    ReadFile(Rc<IOReader>),
     /// See `IOReader::finish_listeners`.
     OnIoReaderDone(Rc<IOReader>, Option<bun_sys::Error>),
     /// See `IOWriter::fail_pending_writers`.
@@ -168,6 +171,8 @@ impl Yield {
                     Ok(()) => Yield::Next(cmd),
                     Err(_) => Yield::Failed(cmd),
                 },
+                #[cfg(not(windows))]
+                Yield::ReadFile(reader) => reader.read_file(interp),
                 Yield::OnIoReaderDone(reader, err) => reader.finish_listeners(interp, err.as_ref()),
                 // `None`: an inline completion made `child` cancel its chunks, so it has finished.
                 Yield::OnIoWriterError(writer, err, child) => writer

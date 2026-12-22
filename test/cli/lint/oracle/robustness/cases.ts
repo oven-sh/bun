@@ -318,6 +318,18 @@ export const cases: Case[] = [
     reports: { "func-names": 60_000 },
     exitCode: 1,
   },
+  // Each declaration looked at every use of the variable.
+  ...[true, false].map(eslint => ({
+    name: `20,000 declarations of one variable, each with a function that reads it, with ${eslint ? "ESLint" : "oxlint"}'s config`,
+    file: "a.js",
+    text: () => rep("var k = i; exports.a = function () { return k };\n", 20_000),
+    rules: { "no-var": "error" },
+    eslint,
+    args: ["--fix", "-f", "unix"],
+    reports: { "no-var": 20_000 },
+    length: "as before" as const,
+    exitCode: 1,
+  })),
   // ── sorting reports in oxlint's order, which looks up each problem's node again ──
   {
     name: "a chain of 60,000 comparisons, each reported at its operator",

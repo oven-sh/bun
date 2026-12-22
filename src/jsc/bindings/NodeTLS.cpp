@@ -14,6 +14,7 @@
 
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
+#include "JSX509Certificate.h"
 #include "node/crypto/CryptoUtil.h"
 #include "ncrypto.h"
 #include "openssl/base.h"
@@ -363,6 +364,27 @@ JSC_DEFINE_HOST_FUNCTION(selectServerName, (JSC::JSGlobalObject * globalObject, 
     }
     auto* selected = tree.find(byteCast<char>(servername.spanIncludingNullTerminator()).data());
     return JSValue::encode(selected ? values.at(*selected - 1) : jsUndefined());
+}
+
+// (der: Uint8Array) => X509Certificate
+JSC_DEFINE_HOST_FUNCTION(x509CertificateFromDER, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* view = dynamicDowncast<JSC::JSArrayBufferView>(callFrame->argument(0));
+    if (!view) return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "der"_s, "an instance of Uint8Array"_s, callFrame->argument(0));
+
+    ncrypto::ClearErrorOnReturn clearErrorOnReturn;
+    auto der = view->span();
+    const unsigned char* position = der.data();
+    ncrypto::X509Pointer certificate(d2i_X509(nullptr, &position, der.size()));
+    if (!certificate) {
+        throwCryptoError(globalObject, scope, ERR_get_error());
+        return {};
+    }
+    auto* structure = globalObject->m_JSX509CertificateClassStructure.get(globalObject);
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSX509Certificate::create(vm, structure, globalObject, WTF::move(certificate))));
 }
 
 // (hash: ArrayBufferView, lastNotBefore?: number, lastNotAfter?: number) => void, where hash is the SHA-256 of a DER SubjectPublicKeyInfo.

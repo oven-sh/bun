@@ -608,6 +608,11 @@ const programs: Record<
     output: "1",
     runs: ["run", "--format=cjs"],
   },
+  "other members of import.meta.hot": {
+    file: "entry.mjs",
+    code: `if (import.meta.hot && import.meta.hot.ours) console.log("hot"); import.meta.hot?.ours?.(1); console.log(typeof import.meta.hot, "ran");`,
+    output: "undefined ran",
+  },
   "keys that are BigInts": {
     code: `class A { 1n = "a"; static 2n = "b"; 3n() { return "c"; } } console.log(new A()[1], A[2], new A()[3]());`,
     output: "a b c",

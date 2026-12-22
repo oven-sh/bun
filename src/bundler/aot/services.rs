@@ -1,4 +1,5 @@
 use super::assets::EmbeddedFiles;
+use super::options::real_file_path;
 use super::plugins::PluginRequests;
 use super::{assets, components, data_loaders, defines, native_plugins, page_bundles};
 use crate::options_impl::BundleOptions;
@@ -6,14 +7,17 @@ use crate::resolve_import::split_file_url;
 use crate::{BundleV2, OutputFile, Transpiler, Worker};
 use bun_alloc::Arena;
 use bun_aot::load::source_provider::{
-    ComponentFile, DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName,
-    PathsOfProgram, RefusedText, Resolution, ResolveRequest, SourceFile,
+    ComponentFile, DataFailure, DeferredLoad, Failed, LibraryOfAddon, LoadRequest, Loaded,
+    ModuleName, PathsOfProgram, RefusedText, Resolution, ResolveRequest, SourceFile,
 };
 use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::scoped::SetForScope;
-use bun_core::{ZBox, strings};
+use bun_core::{Environment, ZBox, strings};
+use bun_exe_format::needed_libraries::{
+    is_library_of_system, is_named_without_path, list_places_of_library, read_needed_libraries,
+};
 use bun_js_parser::{Define, ExpandedImportMetaGlob};
 use bun_paths::{Path, to_native_in_place};
 use bun_react_compiler::Observer;
@@ -30,11 +34,13 @@ use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
 use bun_sema::hir_from_data::DataModule;
 use bun_sema::resolve::{AOT_CONDITION, CodeFailure, CodeImportKind, FileSearch, FoundCode, Host};
-use bun_sema::util::FxHashSet;
+use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to_native};
 use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use core::ptr::NonNull;
+use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 pub(crate) struct BuildContext {
@@ -245,6 +251,8 @@ pub(crate) struct BundlerServices {
     project_directory: OnceLock<Option<Vec<u8>>>,
     names_wanted: NamesWanted,
     names_of_packages: Guarded<NamesOfPackages>,
+    /// The answers of `is_for_other_libc`, which has to read the whole file.
+    files_for_other_libc: Guarded<FxHashMap<Vec<u8>, bool>>,
 }
 
 pub(super) fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
@@ -520,6 +528,7 @@ impl BundlerServices {
             project_directory: OnceLock::new(),
             names_wanted,
             names_of_packages: Guarded::new(NamesOfPackages::default()),
+            files_for_other_libc: Guarded::new(FxHashMap::default()),
         }
     }
 
@@ -1119,10 +1128,31 @@ impl SourceProvider for BundlerServices {
             };
             let is_copy =
                 seen.contains(&contents) && strings::index_of(path, b"obj.target").is_some();
+            let needed = read_needed_libraries(&contents);
+            let is_loadable = !needed.is_some_and(|it| it.is_for_other_libc());
             seen.push(contents);
-            !is_copy
+            !is_copy && is_loadable
         });
         addons
+    }
+
+    fn is_for_other_libc(&self, path: &[u8]) -> bool {
+        let path = &*bun_paths::to_native(path);
+        if self.names_wanted.runs_in_place
+            || !(path.ends_with(b".node") || is_shared_library_name(path))
+            || !is_installed_package_file(path)
+        {
+            return false;
+        }
+        if let Some(&known) = self.files_for_other_libc.lock().get(path) {
+            return known;
+        }
+        let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path);
+        let needed = contents.ok().and_then(|it| read_needed_libraries(&it));
+        let is_for_other_libc = needed.is_some_and(|it| it.is_for_other_libc());
+        let mut known = self.files_for_other_libc.lock();
+        known.insert(path.to_vec(), is_for_other_libc);
+        is_for_other_libc
     }
 
     fn list_libraries_beside_addon(&self, addon: &[u8]) -> Vec<Vec<u8>> {
@@ -1132,6 +1162,99 @@ impl SourceProvider for BundlerServices {
             .and_then(list_folder)
             .map_or_else(Vec::new, |it| it.0);
         libraries.retain(|path| is_shared_library_name(path) && is_machine_code_of_host(path));
+        libraries
+    }
+
+    fn find_libraries_of_addon(&self, addon: &[u8]) -> Vec<LibraryOfAddon> {
+        // Far more than any addon needs. Only images made to keep the build busy come near them.
+        const MOST_LIBRARIES: usize = 256;
+        let mut places_left = 10_000usize;
+
+        let addon = bun_paths::to_native(addon).to_vec();
+        let mut found = vec![addon.clone()];
+        let mut libraries: Vec<LibraryOfAddon> = Vec::new();
+        let mut names_found: Vec<Vec<u8>> = Vec::new();
+        let mut absolute_search_paths: Vec<Vec<u8>> = Vec::new();
+        let mut pending: VecDeque<(Vec<u8>, Rc<[Vec<u8>]>)> = VecDeque::new();
+        pending.push_back((addon, Rc::default()));
+        while let Some((image, inherited)) = pending.pop_front() {
+            let Some(folder) = bun_paths::dirname(&image) else {
+                continue;
+            };
+            let Ok(contents) = bun_sys::File::read_from(bun_sys::Fd::cwd(), &image) else {
+                continue;
+            };
+            let Some(needed) = read_needed_libraries(&contents) else {
+                continue;
+            };
+            drop(contents);
+            let absolute = needed.search_paths.iter().filter(|it| it.starts_with(b"/"));
+            absolute_search_paths.extend(absolute.cloned());
+            let search_paths: Rc<[Vec<u8>]> = needed.search_paths_from(folder, &inherited).into();
+            for name in &needed.names {
+                // A loader doesn't look for a library again that it has loaded by the same name.
+                if names_found.contains(name) {
+                    continue;
+                }
+                let places = list_places_of_library(name, folder, &search_paths);
+                if places.len() > places_left || found.len() > MOST_LIBRARIES {
+                    break;
+                }
+                places_left -= places.len();
+                let is_link = |library: &[u8]| {
+                    let around =
+                        find_node_modules_parent(library).or_else(|| bun_paths::dirname(library));
+                    around.is_some_and(|it| is_reached_through_symlink(it, library))
+                };
+                // The run time loads the libraries first, and then an addon finds them by their names. musl only knows the
+                // name of a library that it has searched for, so there the executable needs it where the addon looks.
+                let is_in_executable = |place: &[u8], library: &[u8]| {
+                    let is_below = |folder: &Vec<u8>| {
+                        let name = place.strip_prefix(&folder[..]);
+                        name.is_some_and(|it| it.starts_with(b"/"))
+                    };
+                    !Environment::IS_MUSL
+                        || !(bun_paths::is_absolute(name)
+                            || absolute_search_paths.iter().any(is_below)
+                            || is_link(library))
+                };
+                let mut library = None;
+                for place in &places {
+                    let path = Path::resolve(&[folder, place]).to_vec();
+                    // A loader goes on when it finds a library for another processor.
+                    if !is_machine_code_of_host(&path) {
+                        continue;
+                    }
+                    let can_be_embedded = is_in_executable(place, &path);
+                    if can_be_embedded || library.is_none() {
+                        library = Some((path, can_be_embedded));
+                    }
+                    if can_be_embedded {
+                        break;
+                    }
+                }
+                let Some((library, can_be_embedded)) = library else {
+                    continue;
+                };
+                if is_named_without_path(name) {
+                    names_found.push(name.clone());
+                }
+                // A link isn't embedded.
+                let library = match is_link(&library) {
+                    true => real_file_path(&library).unwrap_or(library),
+                    false => library,
+                };
+                if is_library_of_system(&library) || found.contains(&library) {
+                    continue;
+                }
+                found.push(library.clone());
+                libraries.push(LibraryOfAddon {
+                    path: library.clone(),
+                    can_be_embedded,
+                });
+                pending.push_back((library, Rc::clone(&search_paths)));
+            }
+        }
         libraries
     }
 

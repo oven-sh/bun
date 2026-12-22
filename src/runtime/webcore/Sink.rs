@@ -11,6 +11,7 @@ use crate::generated_bindgen::sink::{
 };
 use crate::webcore::fetch::FetchRequestBodySink;
 use crate::webcore::file_sink::FileSink;
+use crate::webcore::readable_stream::ReadableStream;
 use crate::webcore::s3::multipart::NetworkSink;
 use crate::webcore::streams::{
     self, HTTPResponseSink, HTTPSResponseSink, Result::Temporary, SourceHandle, Writable,
@@ -529,6 +530,15 @@ impl ReadableSinkController {
             crate::dispatch::fold(Self::detach(controller, global));
         }
         result
+    }
+
+    /// The stream that is pumped. `None` once it has ended.
+    pub(crate) fn stream(controller: JSValue) -> Option<ReadableStream> {
+        let stream = js::pipe_stream(controller);
+        match stream.is_empty() {
+            true => None,
+            false => ReadableStream::from_js_direct(stream),
+        }
     }
 
     pub(crate) fn detach(controller: JSValue, global: &JSGlobalObject) -> JsResult<()> {

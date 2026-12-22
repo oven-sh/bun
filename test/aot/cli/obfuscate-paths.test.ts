@@ -113,6 +113,7 @@ console.log(shown());
   },
   "load-by-module-load": {
     held: ["seenFolder", "seenSubject"],
+    obfuscated: /^2 subject threw Cannot find module '[^\n']+[\\/]seenFolder[\\/]seenSubject\.ts'\n$/,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nimport Module from "node:module";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { const loaded = (Module as any)._load(import.meta.dir + "/seenFolder/" + made + ".ts"); found = loaded === undefined ? "nothing" : loaded.value; } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',

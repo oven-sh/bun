@@ -1748,8 +1748,8 @@ fn open_null_device() -> bun_sys::Result<File> {
     File::open(NULL_DEVICE, bun_sys::O::RDWR, 0)
 }
 
-/// `false` (synchronous writes) if `fstat` fails.
-fn is_pollable(fd: Fd) -> bool {
+/// `false` (synchronous reads and writes) if `fstat` fails.
+pub(crate) fn is_pollable(fd: Fd) -> bool {
     #[cfg(windows)]
     {
         !bun_sys::windows::is_disk_file(fd)
@@ -1958,6 +1958,31 @@ pub(crate) fn shell_openat(
     #[cfg(not(windows))]
     {
         bun_sys::openat(dir, path, flags, perm).map_err(|e| e.with_path(path.as_bytes()))
+    }
+}
+
+/// `shell_openat` for the file of a redirection. `EINTR` when Ctrl+C ended the command before it
+/// started.
+pub(crate) fn redirection_openat(
+    dir: Fd,
+    path: &bun_core::ZStr,
+    flags: i32,
+    perm: bun_sys::Mode,
+    ctrl_c_count: u32,
+) -> bun_sys::Result<Fd> {
+    #[cfg(windows)]
+    {
+        let _ = ctrl_c_count;
+        shell_openat(dir, path, flags, perm)
+    }
+    #[cfg(not(windows))]
+    {
+        bun_spawn::ctrl_c::interruptible_openat(dir, path, flags, perm, ctrl_c_count)
+            .unwrap_or_else(|| {
+                let interrupted = bun_sys::E::EINTR;
+                Err(bun_sys::Error::from_code(interrupted, bun_sys::Tag::open))
+            })
+            .map_err(|e| e.with_path(path.as_bytes()))
     }
 }
 

@@ -437,7 +437,7 @@ mod draft {
     use bun_base64::VLQ;
     use bun_collections::BoundedArray;
     #[cfg(unix)]
-    use bun_core::signal::{DefaultAction, sigaction, sigemptyset};
+    use bun_core::signal::{CurrentAction, DefaultAction, sigaction, sigemptyset};
     use bun_core::strings;
     use bun_core::{Environment, Global, Output, env_var, fmt as bun_fmt, pretty_fmt};
 
@@ -1760,7 +1760,18 @@ mod draft {
         if Environment::ENABLE_ASAN || !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
             return;
         }
-        update_posix_segfault_handler(Some(&mut repeated_crash_action()));
+        let action = repeated_crash_action();
+        for signal in bun_core::CRASH_HANDLER_SIGNALS {
+            // Where the engine has put a handler of its own, it stays: it passes crashes on to the one here.
+            let mut current = CurrentAction::default();
+            if sigaction(signal, None, Some(&mut current)) != 0
+                || current.handler() != action.sa_sigaction
+            {
+                continue;
+            }
+            // SAFETY: valid sigaction pointer; null oldact is permitted.
+            unsafe { libc::sigaction(signal, &raw const action, core::ptr::null_mut()) };
+        }
     }
 
     #[cfg(unix)]
@@ -2960,22 +2971,14 @@ mod draft {
             target_os = "freebsd"
         ))]
         {
-            let Some(path_env) = env_var::PATH::get() else {
-                return;
+            // The one that comes with the system or its packages. Where it's missing, nothing is sent.
+            const CURL: &core::ffi::CStr = if cfg!(target_os = "freebsd") {
+                c"/usr/local/bin/curl"
+            } else if cfg!(target_os = "android") {
+                c"/system/bin/curl"
+            } else {
+                c"/usr/bin/curl"
             };
-            let mut cwd_buf = bun_core::PathBuffer::ZEROED;
-            if bun_core::getcwd(&mut cwd_buf).is_err() {
-                return;
-            }
-            // No heap: this can run in a signal handler.
-            let mut curl = bun_paths::StackPath::<{ bun_paths::MAX_PATH_BYTES }>::new();
-            if !bun_core::strings::tokenize(path_env, b":").any(|dir| {
-                curl.set(dir).is_ok()
-                    && curl.push(b"curl").is_ok()
-                    && bun_sys::is_executable_file_path(&curl)
-            }) {
-                return;
-            }
             let mut cmd_line = BoundedArray::<u8, 4096>::default();
             if cmd_line.append_slice(url).is_err() {
                 return;
@@ -2988,7 +2991,7 @@ mod draft {
             }
 
             let argv: [*const c_char; 4] = [
-                curl.as_ptr(),
+                CURL.as_ptr(),
                 c"-fsSL".as_ptr(),
                 cmd_line.const_slice().as_ptr().cast(),
                 core::ptr::null(),

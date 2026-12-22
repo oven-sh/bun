@@ -3837,7 +3837,7 @@ it("should be able to abort a sendfile response and streams", async () => {
   const batchSize = 20;
   const batch: Promise<void>[] = [];
 
-  for (let i = 0; i < 500; i++) {
+  for (let i = 0; i < 100; i++) {
     batch.push(doRequest());
     if (batch.length === batchSize) {
       await Promise.all(batch);

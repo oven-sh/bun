@@ -283,7 +283,10 @@ If an environment variable is not set, you may see runtime errors like `Referenc
   is not defined` in the browser. In the dev server, `import.meta.env.FOO` is `undefined` then.
 
 A `define` for `import.meta.env` wins over `env`. A `define` for `process.env.FOO` also keeps the variable out of
-`import.meta.env.FOO`, and one for all of `process.env` keeps every variable out of `import.meta.env`.
+`import.meta.env.FOO`.
+
+Under a `define` for all of `process.env`, such as `"process.env" = "{}"`, the variables that `env` names still replace
+`process.env.FOO`, and `import.meta.env.FOO` is `undefined`.
 
 </Note>
 
@@ -502,7 +505,7 @@ Bun automatically handles all common web assets:
 - **Media** (`<video>`, `<audio>`, `<source>`) are copied and hashed
 - Any `<link>` tag with an `href` attribute pointing to a local file is rewritten to the new path, and hashed
 
-Bun resolves all paths relative to your HTML file, so you can organize your project however you want.
+Bun resolves all paths relative to your HTML file, so you can organize your project however you want. A path that starts with `/`, such as `/favicon.png`, is looked for in the current working directory, then in `root`, then next to the HTML file.
 
 <Warning>
 **This is a work in progress**

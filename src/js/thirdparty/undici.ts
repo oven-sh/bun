@@ -280,7 +280,7 @@ async function request(
     throw new Error(`Request failed with status code ${statusCode}`);
   }
 
-  const body = new BodyReadable(resp);
+  const body = new BodyReadable(resp, signal ? { requestSignal: signal } : undefined);
 
   return { statusCode, headers: headers.toJSON(), body, trailers, opaque: kEmptyObject, context: kEmptyObject };
 }

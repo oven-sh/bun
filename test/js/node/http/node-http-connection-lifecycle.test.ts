@@ -206,6 +206,38 @@ test("a reader that pauses gets every byte of a response larger than the socket'
   expect({ received, intact }).toEqual({ received: chunk.length * chunks, intact: true });
 });
 
+test.each([
+  ["after one request", 1, "Connection: close\r\n", false],
+  ["after a third request on the connection", 3, "", false],
+  ["with destroy(), after a third request on the connection", 3, "", true],
+])("req.socket has its byte counts when the server closes it %s", async (_, requests, header, destroys) => {
+  const closed = Promise.withResolvers<{ bytesRead: number; bytesWritten: number }>();
+  let answered = 0;
+  await using server = http.createServer((req, res) => {
+    const { socket } = req;
+    if (++answered === 1) {
+      socket.on("close", () => closed.resolve({ bytesRead: socket.bytesRead, bytesWritten: socket.bytesWritten }));
+    }
+    const isLast = answered === requests;
+    if (isLast && !destroys) res.setHeader("Connection", "close");
+    res.end("hello", () => {
+      if (isLast && destroys) socket.destroy();
+    });
+  });
+  const socket = await connect(await listen(server));
+  let received = "";
+  socket.on("data", chunk => (received += chunk));
+  const head = `GET / HTTP/1.1\r\nHost: ${host}\r\n${header}\r\n`;
+  for (let sent = 1; sent <= requests; sent++) {
+    socket.write(head);
+    if (sent < requests) while (received.split("hello").length <= sent) await once(socket, "data");
+  }
+  const { bytesRead, bytesWritten } = await closed.promise;
+  expect(bytesRead).toBe(head.length * requests);
+  // Node.js counts the heads of the responses too.
+  expect(bytesWritten).toBeGreaterThanOrEqual("hello".length * requests);
+});
+
 test("a proxy that pipes both ways passes on the request, the answer and a refused connection", async () => {
   const upstream = http.createServer((req, res) => {
     res.writeHead(201, { "X-Method": req.method!, "Set-Cookie": ["a=1", "b=2"] });

@@ -941,6 +941,46 @@ test("calls second", () => {
   expect(exitCode).toBe(0);
 });
 
+// In what a test file loads that imports "vitest", the globals come from another module, so the text that JSC compiles is another one.
+describe.concurrent.each([["--isolate"], ["--parallel=1"], ["--parallel=2"]])(
+  "a helper with test globals, used by a test file that imports vitest and by others: %s",
+  flag => {
+    const helper = `export function one() {
+  expect(1).toBe(1);
+}
+export function two() {
+  expect(2).toBe(2);
+}
+export const unused = [() => 1, () => 2];
+`;
+    test.each([
+      ["vitest", "bun:test"],
+      ["bun:test", "vitest"],
+      ["vitest", "@jest/globals"],
+    ])("%s, then %s", async (first, second) => {
+      using dir = tempDir("cov-globals-of-vitest", {
+        "helper.ts": helper,
+        "a.test.ts": `import { it } from "${first}";\nimport { one } from "./helper";\nit("one", one);\n`,
+        "b.test.ts": `import { it } from "${second}";\nimport { two } from "./helper";\nit("two", two);\n`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=lcov", flag, "./a.test.ts", "./b.test.ts"],
+        env: { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 2 pass");
+      const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
+      const record = lcov.split("end_of_record").find(it => it.includes("SF:helper.ts"));
+      expect(record).toMatch(/FNF:4\nFNH:2\n/);
+      expect(record).toMatch(/LF:5\nLH:5\n/);
+      expect(exitCode).toBe(0);
+    });
+  },
+);
+
 // JSC records coverage per SourceProvider, and a file has one for each time
 // it is loaded. Each case has a subject file of its own. Where a case loads
 // its subject twice, one load runs the `if` branch and the other runs the
@@ -1685,4 +1725,252 @@ f(1);
   );
   // Below the threshold.
   expect(exitCode).toBe(1);
+});
+
+// Each key with another query runs the file once more, and a line counts if one of the runs covered it.
+describe.concurrent("a CommonJS file that runs again under a query", () => {
+  const usesOf = {
+    "import()": `(await import("./util.js")).a(); const again = await import("./util.js?again"); again.b(); again.c();`,
+    "require(), then import()": `require("./util.js").a(); const again = await import("./util.js?again"); again.b(); again.c();`,
+    "require()": `require("./util.js").a(); const again = require("./util.js?again"); again.b(); again.c();`,
+    "import() with two queries": `(await import("./util.js")).a(); (await import("./util.js?1")).b(); (await import("./util.js?2")).c();`,
+    "a first run that calls nothing": `require("./util.js"); const again = await import("./util.js?again"); again.a(); again.b(); again.c();`,
+  };
+  const ways = [[], ["--isolate"], ["--parallel=2"]];
+
+  test.each(Object.entries(usesOf).flatMap(([name, uses]) => ways.map(flags => [name, flags, uses] as const)))(
+    "has the lines of all runs: %s %j",
+    async (_, flags, uses) => {
+      using dir = tempDir("coverage-query", {
+        "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = { lines = 1.0, functions = 1.0 }\n`,
+        "util.js": `function a() {\n  return 1;\n}\nfunction b() {\n  return 2;\n}\nfunction c() {\n  return 3;\n}\nmodule.exports = { a, b, c };\n`,
+        "a.test.mjs": `
+          import { test } from "bun:test";
+          import { createRequire } from "node:module";
+          const require = createRequire(import.meta.url);
+          test("loads", async () => { ${uses} });
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "test",
+          "--coverage",
+          "--coverage-reporter=text",
+          "--coverage-reporter=lcov",
+          "--coverage-dir=lcov",
+          ...flags,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith("util.js")) ?? "";
+      expect(row.split("|").map(cell => cell.trim())).toEqual(["util.js", "100.00", "100.00", ""]);
+      const lcov = await Bun.file(path.join(String(dir), "lcov", "lcov.info")).text();
+      expect(lcov).toContain("DA:");
+      expect(lcov).not.toMatch(/^DA:\d+,0$/m);
+      expect(exitCode).toBe(0);
+    },
+  );
+});
+
+// A Bun.ModuleGraph has a require cache of its own, and so has each test file with --isolate=modules.
+test.concurrent.each([
+  [
+    "is imported after it ran, with --isolate=modules",
+    ["--isolate=modules"],
+    `callAll(require("./util.js")); await import(new URL("./util.js?again", import.meta.url).href);`,
+  ],
+  [
+    "runs in a Bun.ModuleGraph after it ran outside",
+    [],
+    `require("./util.js"); callAll(await new Bun.ModuleGraph().import("./util.js"));`,
+  ],
+  [
+    "runs outside after it ran in a Bun.ModuleGraph",
+    [],
+    `await new Bun.ModuleGraph().import("./util.js"); callAll(await import("./util.js"));`,
+  ],
+])("coverage of a CommonJS file that %s", async (_, flags, uses) => {
+  using dir = tempDir("coverage-graph", {
+    "util.js": `const { join } = require("path");\nfunction a() {\n  return join("a", "b");\n}\nfunction b() {\n  return 2;\n}\nmodule.exports = { a, b };\n`,
+    "a.test.mjs": `
+      import { test } from "bun:test";
+      import { createRequire } from "node:module";
+      const require = createRequire(import.meta.url);
+      const callAll = ({ a, b }) => [a(), b()];
+      test("loads", async () => { ${uses} });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage", ...flags],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith("util.js")) ?? "";
+  expect(row.split("|").map(cell => cell.trim())).toEqual(["util.js", "100.00", "100.00", ""]);
+  expect(exitCode).toBe(0);
+});
+
+// Another text of a file replaces the one before it and what that one has run, so every way to load a file has to give JSC the same text.
+test("an import() gives the same text of a CommonJS file as a require()", async () => {
+  const files = {
+    "builtin.js": `exports.a = [require("path"), require("node:fs"), require("fs/promises"), require("bun:jsc")];`,
+    "resolve.js": `exports.a = [require.resolve("fs"), module.require("fs")];`,
+    "dynamic.js": `exports.a = [() => import("fs"), () => import("./builtin.js"), () => import("bun:test")];`,
+    "jest.js": `exports.a = [require("@jest/globals"), require("bun:test")];`,
+    "vitest.js": `exports.a = require("vitest");`,
+    "globals.js": `exports.a = [typeof expect, typeof jest, typeof vi];`,
+    "umd.js": `(function (f) { if (typeof module === "object") module.exports = f(require("util")); })(util => ({ util }));`,
+    "hashbang.js": `#!/usr/bin/env node\nexports.a = require("os");`,
+    "meta.js": `exports.a = [typeof import.meta, require("os")];`,
+    "equals.cts": `import fs = require("fs");\nenum E { A, B }\nexport = { fs, b: E.B };`,
+  };
+  using dir = tempDir("coverage-same-text", {
+    ...Object.fromEntries(
+      Object.entries(files).map(([name, text]) => [
+        name,
+        `${text}\n(globalThis.texts ??= []).push(String(arguments.callee));\n`,
+      ]),
+    ),
+    "a.test.mjs": `
+      import { expect, test } from "bun:test";
+      import { createRequire } from "node:module";
+      const require = createRequire(import.meta.url);
+      test.each(${JSON.stringify(Object.keys(files))})("%s", async name => {
+        globalThis.texts = [];
+        // With a query, a compiled run takes the file's text too.
+        require("./" + name + "?1");
+        await import("./" + name + "?2");
+        await new Bun.ModuleGraph().import("./" + name + "?3");
+        expect(texts).toEqual([texts[0], texts[0], texts[0]]);
+      });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "./a.test.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: expect.stringContaining("bun test"),
+    stderr: expect.stringContaining(`${Object.keys(files).length} pass\n 0 fail`),
+    exitCode: 0,
+  });
+});
+
+describe.concurrent("coverage of a CommonJS file that is loaded in several ways", () => {
+  const util = `const { join } = require("path");\nfunction a() {\n  return join("a", "b");\n}\nfunction b() {\n  return 2;\n}\nmodule.exports = { a, b };\n`;
+  const utilOfJest = `const { jest } = require("@jest/globals");\nfunction a() {\n  return jest.fn();\n}\nfunction b() {\n  return require.resolve("fs");\n}\nmodule.exports = { a, b };\n`;
+  const usesOf = {
+    "require() and import() of one path": [`require("./util.js").a(); (await import("./util.js")).b();`, []],
+    "each run calls another function": [`require("./util.js").a(); (await import("./util.js?again")).b();`, []],
+    "the last run calls nothing": [
+      `const { a, b } = require("./util.js"); a(); b(); await import("./util.js?again");`,
+      [],
+    ],
+    "the first run calls nothing": [
+      `require("./util.js"); const { a, b } = await import("./util.js?again"); a(); b();`,
+      [],
+    ],
+    "module._compile()": [
+      `require("./util.js").a(); const file = require.resolve("./util.js"); const again = new Module(file); again.filename = file; again.paths = []; again._compile(readFileSync(file, "utf8"), file); (await import("./util.js")).b();`,
+      [],
+    ],
+    "delete require.cache[file]": [
+      `require("./util.js").a(); delete require.cache[require.resolve("./util.js")]; (await import("./util.js")).b();`,
+      [],
+    ],
+    "vi.doMock() and vi.importActual()": [
+      `require("./util.js").a(); vi.doMock("./util.js", () => ({})); (await vi.importActual("./util.js")).b();`,
+      [],
+    ],
+    "a Bun.ModuleGraph": [`require("./util.js").a(); (await new Bun.ModuleGraph().import("./util.js")).b();`, []],
+    "no run calls the other function": [`require("./util.js").a(); (await import("./util.js?again")).a();`, ["5-6"]],
+  } as const;
+
+  test.each(
+    Object.entries(usesOf).flatMap(([name, [uses, notRun]]) =>
+      [
+        ["path", util, []],
+        ["path", util, ["--isolate"]],
+        ["path", util, ["--isolate=modules"]],
+        ["path", util, ["--parallel=2"]],
+        ["@jest/globals", utilOfJest, []],
+      ].map(([required, file, flags]) => [name, required, flags, file, uses, notRun] as const),
+    ),
+  )("%s, with require() of %s %j", async (_, _required, flags, file, uses, notRun) => {
+    using dir = tempDir("coverage-ways", {
+      "util.js": file,
+      "a.test.mjs": `
+        import { test, vi } from "bun:test";
+        import Module, { createRequire } from "node:module";
+        import { readFileSync } from "node:fs";
+        const require = createRequire(import.meta.url);
+        test("loads", async () => { ${uses} });
+      `,
+      "b.test.mjs": `import { test } from "bun:test"; test("nothing", () => {});`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--coverage", ...flags],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith("util.js")) ?? "";
+    const isAllRun = notRun.length === 0;
+    expect(row.split("|").map(cell => cell.trim())).toEqual([
+      "util.js",
+      isAllRun ? "100.00" : "50.00",
+      isAllRun ? "100.00" : "66.67",
+      notRun.join(),
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["with fewer lines", `exports.c = () => {\\n  return 3;\\n};\\n`],
+    [
+      "with other functions on the same lines",
+      `exports.c = () => {\\n  return 3;\\n};\\nexports.d = [() => {\\n  return 4;\\n}].map(it => it());\\n`,
+    ],
+  ])("a file that is written anew %s has what its last text has run", async (_, again) => {
+    using dir = tempDir("coverage-written-anew", {
+      "util.js": `exports.a = () => {\n  return 1;\n};\nexports.b = () => {\n  return 2;\n};\n`,
+      "a.test.mjs": `
+        import { test } from "bun:test";
+        import { createRequire } from "node:module";
+        import { writeFileSync } from "node:fs";
+        const require = createRequire(import.meta.url);
+        test("loads", () => {
+          require("./util.js").a();
+          writeFileSync(require.resolve("./util.js"), "${again}");
+          delete require.cache[require.resolve("./util.js")];
+          require("./util.js").c();
+        });
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--coverage"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith("util.js")) ?? "";
+    expect(row.split("|").map(cell => cell.trim())).toEqual(["util.js", "100.00", "100.00", ""]);
+    expect(exitCode).toBe(0);
+  });
 });

@@ -33,6 +33,29 @@ describe("bundler", () => {
     },
   });
 
+  for (const [name, load] of [
+    ["Import", `const { a } = await import("pkg");`],
+    ["Require", `const { a } = require("pkg");`],
+  ]) {
+    itBundled(`barrel/IndexThatUsesWholeExportsWithSplitting${name}`, {
+      files: {
+        "/entry.js": `${load} console.log(a);`,
+        "/node_modules/pkg/package.json": `{ "name": "pkg", "main": "./index.js", "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `
+          export { a } from "./a.js";
+          export { b } from "./b.js";
+          if (globalThis.process) console.log(Object.keys(exports).includes("a"));
+        `,
+        "/node_modules/pkg/a.js": `export const a = "a";`,
+        "/node_modules/pkg/b.js": `export const b = "b";`,
+      },
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      run: { file: "/out/entry.js", stdout: "true\na" },
+    });
+  }
+
   itBundled("barrel/AllExportsNeeded", {
     files: {
       "/entry.js": /* js */ `
@@ -2271,5 +2294,64 @@ describe("bundler", () => {
     const b = await build(String(dirB));
     expect(a).toContain("used value");
     expect(a).toBe(b);
+  });
+
+  // A package.json that leads to a file speaks for it too: "./lib/shelf" finds side effects in a file of "lib", which says
+  // that it has none. The file keeps them whichever of its imports comes first.
+  describe.each(["early.js", "late.js"])("a file found with side effects, %s parsed last", last => {
+    const build = async (files: Record<string, string>) => {
+      const pad = "// " + Buffer.alloc(4_000_000, "x").toString() + "\n";
+      using dir = tempDir("side-effects-order", {
+        "package.json": JSON.stringify({ name: "app" }),
+        "lib/package.json": JSON.stringify({ name: "lib", sideEffects: false }),
+        "lib/shelf/package.json": JSON.stringify({ name: "shelf", main: "../dist/index.js" }),
+        ...files,
+        [last]: pad + files[last],
+      });
+      const out = await Bun.build({ entrypoints: [join(String(dir), "entry.js")] });
+      return await out.outputs[0].text();
+    };
+
+    test("keeps them", async () => {
+      const text = await build({
+        "entry.js": `import "./early.js";\nimport "./late.js";\n`,
+        "early.js": `import "./lib/dist/index.js";\nconsole.log("early");\n`,
+        "late.js": `import "./lib/shelf";\nconsole.log("late");\n`,
+        "lib/dist/index.js": `console.log("THE_SIDE_EFFECT_RAN");\n`,
+      });
+      expect(text).toContain("THE_SIDE_EFFECT_RAN");
+    });
+
+    test("loads what it re-exports", async () => {
+      const text = await build({
+        "entry.js": `import { one } from "./early.js";\nimport "./late.js";\nconsole.log(one);\n`,
+        "early.js": `export { one } from "./lib/dist/index.js";\n`,
+        "late.js": `import "./lib/shelf";\nconsole.log("late");\n`,
+        "lib/dist/index.js": `export { one } from "./one.js";\nexport { two } from "./two/index.js";\n`,
+        "lib/dist/one.js": `export const one = "one";\n`,
+        "lib/dist/two/package.json": JSON.stringify({ name: "two" }),
+        "lib/dist/two/index.js": `console.log("THE_SIDE_EFFECT_RAN");\nexport const two = "two";\n`,
+      });
+      expect(text).toContain("THE_SIDE_EFFECT_RAN");
+    });
+  });
+
+  // Where a package is both imported and required, its imports take the file that "main" names. That goes for an
+  // import by path too, whether it or the import by name comes first.
+  test.each(["by-name.js", "by-path.js"])("a required package is bundled once, %s parsed last", async last => {
+    const files: Record<string, string> = {
+      "entry.js": `import "./by-name.js";\nimport "./by-path.js";\nconsole.log(require("dual").kind);\n`,
+      "by-name.js": `import { kind } from "dual";\nconsole.log(kind);\n`,
+      "by-path.js": `import { kind } from "./node_modules/dual/index.mjs";\nconsole.log(kind);\n`,
+      "node_modules/dual/package.json": JSON.stringify({ name: "dual", main: "./index.cjs", module: "./index.mjs" }),
+      "node_modules/dual/index.cjs": `exports.kind = "FROM_MAIN";\n`,
+      "node_modules/dual/index.mjs": `export const kind = "FROM_MODULE";\n`,
+    };
+    files[last] = "// " + Buffer.alloc(4_000_000, "x").toString() + "\n" + files[last];
+    using dir = tempDir("dual-package-order", files);
+    const out = await Bun.build({ entrypoints: [join(String(dir), "entry.js")] });
+    const text = await out.outputs[0].text();
+    expect(text).toContain("FROM_MAIN");
+    expect(text).not.toContain("FROM_MODULE");
   });
 });

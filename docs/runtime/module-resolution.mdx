@@ -269,6 +269,14 @@ NODE_PATH=./packages:./lib bun run src/index.js  # Unix/macOS
 NODE_PATH="./packages;./lib" bun run src/index.js  # Windows
 ```
 
+A running program can add directories for `require()`, as in Node.js. `import` keeps using the directories from the start:
+
+```js
+process.env.NODE_PATH = __dirname;
+require("node:module")._initPaths();
+const logger = require("lib/logger"); // ./lib/logger.js
+```
+
 ### Custom conditions
 
 The `--conditions` flag specifies the conditions to use when resolving packages from `package.json` `"exports"`.

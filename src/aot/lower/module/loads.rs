@@ -10,7 +10,7 @@ use bun_sema::hir::{
 use bun_sema::import_sites::{
     ImportSite, ImportSiteKind, ImportSpecifier, JsxImport, OwnRequire, RequireCallForm,
     ResolvedForm, ResolvedFrom, does_import_meta_resolve_ask_resolver,
-    find_base_that_a_call_made_of_own_file, find_chosen_require_base,
+    find_base_that_a_call_made_of_own_file, find_chosen_require_base, find_module_of_require_call,
     find_module_printed_as_require, find_names_folded_by_transpiler,
     find_other_values_of_own_require, find_own_require, find_require_call,
     holds_import_meta_require, is_call_of_create_require,
@@ -104,18 +104,6 @@ enum CalleeKnowledge {
 }
 
 #[derive(Copy, Clone)]
-enum NodeBuiltin {
-    InProgram,
-    LeftToHost { name: &'static [u8] },
-}
-
-#[derive(Copy, Clone)]
-struct NameLookedUpInCache {
-    text: ValueId,
-    node_builtin: Option<NodeBuiltin>,
-}
-
-#[derive(Copy, Clone)]
 struct PlannedSite {
     target: ModuleRef,
     is_bare: bool,
@@ -183,11 +171,7 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let may_member_be_replaced = match self.hir[root].kind {
             ExprKind::ImportMeta => self.bound.import_meta_may_be_modified(),
-            _ => {
-                root != callee
-                    && root_path.id == BuiltinId::ModuleRequire
-                    && may_require_get_members(self.hir, self.bound)
-            }
+            _ => root != callee && may_replace_members_of(self.hir, self.bound, root_path.id),
         };
         let may_holder_be_replaced = matches!(self.hir[root].kind, ExprKind::Ident(_))
             && matches!(self.bound.binding(root), Binding::Symbol(_))
@@ -268,7 +252,12 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn is_name_for_transpiler_alone(&self, name: Atom) -> bool {
-        Alias::bun_prefixed_builtin(self.queries.atom_bytes(name)).is_some()
+        self.name_printed_by_transpiler(name).is_some()
+    }
+
+    /// "fs" for "bun:fs". `None` if the transpiler prints the name as it is written.
+    fn name_printed_by_transpiler(&self, name: Atom) -> Option<&[u8]> {
+        Alias::bun_prefixed_builtin(self.queries.atom_bytes(name))
     }
 
     fn builtin_name_as_asked(&self, name: Atom, module: ModuleRef) -> Option<&[u8]> {
@@ -285,20 +274,26 @@ impl FileLowering<'_, '_, '_, '_> {
         name.is_some()
             && is_choice(self.hir.skip_type_assertions(name))
             && !self.is_name_read_by_transpiler(name)
-            && find_names_folded_by_transpiler(self.hir, self.decisions(), name)
-                .iter()
-                .any(|&arm| self.is_name_for_transpiler_alone(arm))
+            && self.holds_name_for_transpiler_alone(name)
     }
 
-    fn find_name_printed_by_transpiler(&self, arm: ExprId, joins_texts: bool) -> Option<&[u8]> {
-        let is_one_text = match self.hir[arm].kind {
-            ExprKind::String(_) => true,
-            ExprKind::Template { exprs } => exprs.len() == 0,
-            _ => false,
-        };
-        if !(joins_texts || is_one_text)
-            || !(self.decisions()).is_constant_under_minify_syntax(self.hir, arm)
-        {
+    fn holds_name_for_transpiler_alone(&self, name: ExprId) -> bool {
+        find_names_folded_by_transpiler(self.hir, self.decisions(), name)
+            .iter()
+            .any(|&arm| self.is_name_for_transpiler_alone(arm))
+    }
+
+    /// Whether the transpiler prints a name of the call other than it is written.
+    fn prints_other_name(&self, form: SiteCall, name: ExprId) -> bool {
+        match form {
+            SiteCall::ArmReadByTranspiler => true,
+            SiteCall::ReadByTranspiler => self.holds_name_for_transpiler_alone(name),
+            SiteCall::SkipsCache | SiteCall::AsWritten => false,
+        }
+    }
+
+    fn find_name_printed_by_transpiler(&self, arm: ExprId) -> Option<&[u8]> {
+        if !(self.decisions()).is_constant_under_minify_syntax(self.hir, arm) {
             return None;
         }
         Alias::bun_prefixed_builtin(self.queries.atom_bytes(self.find_constant_text(arm)?))
@@ -317,7 +312,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
         let is_require_of_file = matches!(hir[callee].kind, ExprKind::Ident(_))
             && bound.binding(callee) == Binding::CommonJs(CommonJsVariable::Require);
-        is_require_of_file || find_module_printed_as_require(hir, bound, callee).is_some()
+        is_require_of_file || find_module_of_require_call(hir, bound, callee).is_some()
     }
 
     fn is_name_read_by_transpiler(&self, name: ExprId) -> bool {
@@ -471,7 +466,7 @@ fn lower_written_import(
             let mut arguments = hir.ids(args);
             let node = arguments.next().unwrap_or(ExprId::NONE);
             let specifier = if lowering.file.has_arm_for_transpiler_alone(node) {
-                lowering.lower_name_as_transpiler_prints_it(node, true)
+                lowering.lower_name_as_transpiler_prints_it(node)
             } else if node.is_some() {
                 lowering.lower_expression(node)
             } else {
@@ -700,7 +695,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let own_require = find_own_require(hir, bound, decisions, made);
         // In a closed world the loader refuses a call that is left as written, so the call checks at run time that the real createRequire() made its callee.
         let is_checked_by_identity = is_maker_replaced
-            && modules.is_closed_world()
+            && self.checks_require_identity()
             && matches!(site.kind, ImportSiteKind::Require(_))
             && matches!(
                 own_require,
@@ -936,6 +931,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Some(loaded)
     }
 
+    /// What code that the build does not see mocks, the loader finds behind a call that is left as written.
+    fn checks_require_identity(&self) -> bool {
+        let modules = self.file.inputs.modules;
+        modules.is_closed_world()
+            || (modules.runs_tests()
+                && matches!(modules.kind(self.file.file), ModuleKind::CommonJs)
+                && !modules.may_run_unseen_code(self.file.queries.files()))
+    }
+
     fn try_lower_create_require(
         &mut self,
         call: ExprId,
@@ -948,7 +952,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let own_require = find_own_require(hir, bound, Some(decisions), call);
         let is_behind_test = is_create_require_behind_get_builtin_module(hir, bound, written);
         let modules = self.file.inputs.modules;
-        let is_checked_by_identity = modules.is_closed_world() && self.may_maker_be_replaced(call);
+        let is_checked_by_identity =
+            self.checks_require_identity() && self.may_maker_be_replaced(call);
         let kept = match own_require {
             Some(OwnRequire::Made)
                 if is_checked_by_identity
@@ -1986,25 +1991,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ModuleRef::Runtime(_) => self.file.builtin_named(written, module),
             _ => None,
         };
-        let Some((name, alias)) = read else {
+        let Some((name, _)) = read else {
             return self.emit_name_as_given(written, given);
         };
-        let is_as_written = name == self.file.queries.atom_bytes(written);
         let name = name.to_vec();
-        let gets_prefix = is_as_written
-            && alias.is_node_builtin()
-            && !name.starts_with(b"node:")
-            && self.file.inputs.modules.tracks_first_load(self.file.file);
-        if !gets_prefix {
-            return self.emit_text(&name);
-        }
-        let file = self.file.module_id();
-        let reads_as_written = self.builder.was_loaded_synchronously(file);
-        self.emit_one_of(
-            reads_as_written,
-            &mut |this| this.emit_text(&name),
-            &mut |this| this.emit_text(alias.path.as_bytes()),
-        )
+        self.emit_text(&name)
     }
 
     fn emit_one_of(
@@ -2061,12 +2052,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             && let Some(name) = self.try_emit_name_that_entry_in_cache_may_answer(module, written)
         {
             let referrer = self.referrer_of(site);
-            if site.form != SiteCall::ReadByTranspiler {
-                return self.emit_require_by_name(name.text, referrer);
-            }
-            return self.emit_require_beside_entry_in_cache(name, referrer, |this| {
-                this.emit_require_of_answer(&site.in_one_arm(true), specifier)
-            });
+            return self.emit_require_by_name(name, referrer);
         }
         self.emit_require_of_answer(site, specifier)
     }
@@ -2075,59 +2061,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         &mut self,
         module: ModuleRef,
         written: Atom,
-    ) -> Option<NameLookedUpInCache> {
+    ) -> Option<ValueId> {
         let modules = self.file.inputs.modules;
         if !modules.is_code_of_program(self.current_module()) {
             return None;
         }
-        let (name, alias) = self.file.builtin_named(written, module)?;
+        let (name, _) = self.file.builtin_named(written, module)?;
         if !modules.may_entry_in_cache_stand_under(name) {
             return None;
         }
         let name = name.to_vec();
-        let node_builtin = match matches!(module, ModuleRef::External { .. }) {
-            true => NodeBuiltin::LeftToHost {
-                name: alias.path.as_bytes(),
-            },
-            false => NodeBuiltin::InProgram,
-        };
-        Some(NameLookedUpInCache {
-            text: self.emit_text(&name),
-            node_builtin: alias.is_node_builtin().then_some(node_builtin),
-        })
-    }
-
-    fn emit_require_beside_entry_in_cache(
-        &mut self,
-        name: NameLookedUpInCache,
-        referrer: ModuleId,
-        mut emit_past_cache: impl FnMut(&mut Self) -> ValueId,
-    ) -> ValueId {
-        let modules = self.file.inputs.modules;
-        let tracked = (name.node_builtin).filter(|_| modules.tracks_first_load(self.file.file));
-        let Some(node_builtin) = tracked else {
-            return self.emit_require_by_name(name.text, referrer);
-        };
-        let file = self.file.module_id();
-        let reads_as_written = self.builder.was_loaded_synchronously(file);
-        self.emit_one_of(
-            reads_as_written,
-            &mut |this| this.emit_require_by_name(name.text, referrer),
-            &mut |this| match node_builtin {
-                NodeBuiltin::LeftToHost { name: with_prefix } => {
-                    let with_prefix = this.emit_text(with_prefix);
-                    this.emit_require_by_name(with_prefix, referrer)
-                }
-                NodeBuiltin::InProgram => emit_past_cache(this),
-            },
-        )
-    }
-
-    pub(in crate::lower) fn note_first_load(&mut self) {
-        if self.file.inputs.modules.tracks_first_load(self.file.file) {
-            let file = self.file.module_id();
-            self.builder.was_loaded_synchronously(file);
-        }
+        Some(self.emit_text(&name))
     }
 
     fn try_emit_call_of_get_builtin_module(
@@ -2557,15 +2501,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         asked_by_name: &[SpelledModule],
     ) -> ValueId {
         let result = self.builder.create_variable(None);
-        let mut strings: Vec<StringId> = Vec::with_capacity(asked_by_name.len());
-        let mut arms: Vec<BlockId> = Vec::with_capacity(asked_by_name.len());
-        for spelled in asked_by_name {
-            strings.push(self.file.intern_atom(spelled.spelling));
-            arms.push(self.create_block());
-        }
+        let arms: Vec<BlockId> = asked_by_name.iter().map(|_| self.create_block()).collect();
+        let (strings, edges) = self.cases_of_names(asked_by_name, &arms);
         let otherwise = self.create_block();
         let done = self.create_block();
-        let edges: Vec<Edge<'static>> = arms.iter().map(|&arm| Edge::to(arm)).collect();
         self.builder
             .switch_string(specifier, &strings, &edges, Edge::to(otherwise));
         for (spelled, &arm) in asked_by_name.iter().zip(&arms) {
@@ -2581,6 +2520,31 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump(done);
         self.continue_in(done);
         self.builder.read_variable(result)
+    }
+
+    /// Each arm is for a name as it is written, and as the transpiler prints it: "fs" for "bun:fs".
+    fn cases_of_names(
+        &mut self,
+        spelled_modules: &[SpelledModule],
+        arms: &[BlockId],
+    ) -> (Vec<StringId>, Vec<Edge<'static>>) {
+        let mut strings: Vec<StringId> = Vec::with_capacity(spelled_modules.len());
+        for spelled in spelled_modules {
+            strings.push(self.file.intern_atom(spelled.spelling));
+        }
+        let mut edges: Vec<Edge<'static>> = arms.iter().map(|&arm| Edge::to(arm)).collect();
+        for (spelled, &arm) in spelled_modules.iter().zip(arms) {
+            let printed = self.file.name_printed_by_transpiler(spelled.spelling);
+            let Some(printed) = printed.map(<[u8]>::to_vec) else {
+                continue;
+            };
+            let printed = self.file.intern_bytes(&printed);
+            if !strings.contains(&printed) {
+                strings.push(printed);
+                edges.push(Edge::to(arm));
+            }
+        }
+        (strings, edges)
     }
 
     fn emit_load_of_what_build_found(
@@ -2615,15 +2579,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return self.emit_load_by_name(load, referrer, specifier, known_of_name);
         }
         let result = self.builder.create_variable(None);
-        let mut strings: Vec<StringId> = Vec::with_capacity(spelled_modules.len());
-        let mut arms: Vec<BlockId> = Vec::with_capacity(spelled_modules.len());
-        for spelled in spelled_modules {
-            strings.push(self.file.intern_atom(spelled.spelling));
-            arms.push(self.create_block());
-        }
+        let arms: Vec<BlockId> = spelled_modules
+            .iter()
+            .map(|_| self.create_block())
+            .collect();
+        let (mut strings, mut edges) = self.cases_of_names(spelled_modules, &arms);
         let mut otherwise = self.create_block();
         let done = self.create_block();
-        let mut edges: Vec<Edge<'static>> = arms.iter().map(|&arm| Edge::to(arm)).collect();
         let names = spelled_modules.iter();
         let names = names.map(|it| self.file.queries.atom_bytes(it.spelling).to_vec());
         let mut cases: Vec<(Vec<u8>, BlockId)> = names.zip(arms.iter().copied()).collect();
@@ -2727,16 +2689,20 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         self.try_emit_name_that_entry_in_cache_may_answer(module, written)
                 {
                     let referrer = self.file.module_id();
-                    if form != SiteCall::ReadByTranspiler {
-                        return self.emit_require_by_name(name.text, referrer);
-                    }
-                    return self.emit_require_beside_entry_in_cache(name, referrer, |this| {
-                        let spelling = this.file.intern_atom(written);
-                        this.emit_require_of_candidate(module, spelling)
-                    });
+                    return self.emit_require_by_name(name, referrer);
                 }
-                let spelling = self.file.intern_atom(written);
-                self.emit_require_of_candidate(module, spelling)
+                let asked = match form {
+                    SiteCall::ReadByTranspiler | SiteCall::ArmReadByTranspiler => {
+                        self.file.name_printed_by_transpiler(written)
+                    }
+                    SiteCall::SkipsCache | SiteCall::AsWritten => None,
+                };
+                let asked = asked.map(<[u8]>::to_vec);
+                let asked = match asked {
+                    Some(printed) => self.file.intern_bytes(&printed),
+                    None => self.file.intern_atom(written),
+                };
+                self.emit_require_of_candidate(module, asked)
             }
             ComputedLoad::Import { options, phase } => {
                 self.emit_import_through_facade(spelled.module, options.filter(|_| phase.is_none()))
@@ -3164,9 +3130,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let hir = self.file.hir;
         let first = (arguments.len() > 0).then(|| hir.id_at(arguments, 0));
         let specifier = match first {
-            Some(name) if site.form == SiteCall::ArmReadByTranspiler => {
-                let joins_texts = !matches!(operation, ModuleOperation::RequireResolve);
-                Some(self.lower_name_as_transpiler_prints_it(name, joins_texts))
+            Some(name)
+                if matches!(site.answer, SiteAnswer::Computed(_))
+                    && self.file.prints_other_name(site.form, name) =>
+            {
+                Some(self.lower_name_as_transpiler_prints_it(name))
             }
             _ => self.lower_computed_specifier(site.answer, first),
         };
@@ -3175,10 +3143,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_operation(operation, site, specifier)
     }
 
-    fn lower_name_as_transpiler_prints_it(&mut self, name: ExprId, joins_texts: bool) -> ValueId {
+    fn lower_name_as_transpiler_prints_it(&mut self, name: ExprId) -> ValueId {
         let printed = self.builder.create_variable(None);
         let done = self.create_block();
-        self.lower_arms_as_transpiler_prints_them(name, joins_texts, printed, done);
+        self.lower_arms_as_transpiler_prints_them(name, printed, done);
         self.continue_in(done);
         self.builder.read_variable(printed)
     }
@@ -3186,7 +3154,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn lower_arms_as_transpiler_prints_them(
         &mut self,
         name: ExprId,
-        joins_texts: bool,
         printed: LocalVariable,
         done: BlockId,
     ) {
@@ -3194,20 +3161,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.lower_conditional_arms(name, false, &mut |this, arm| {
             let inner = this.file.hir.skip_type_assertions(arm);
             let is_choice = matches!(this.file.hir[inner].kind, ExprKind::Cond { .. });
-            if let Some(text) = this
-                .file
-                .find_name_printed_by_transpiler(inner, joins_texts)
-            {
+            if let Some(text) = this.file.find_name_printed_by_transpiler(inner) {
                 let text = text.to_vec();
                 let text = this.emit_text(&text);
                 this.builder.write_variable(printed, text);
             } else if is_choice && inner != name && !this.file.is_statically_resolved(inner) {
-                return this.lower_arms_as_transpiler_prints_them(
-                    inner,
-                    joins_texts,
-                    printed,
-                    done,
-                );
+                return this.lower_arms_as_transpiler_prints_them(inner, printed, done);
             } else {
                 let value = this.lower_expression(arm);
                 this.builder.write_variable(printed, value);
@@ -3248,6 +3207,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         for index in start..arguments.len() {
             self.lower_taken_value_for_effect(hir.id_at(arguments, index));
         }
+    }
+}
+
+/// Whether the program may have put something else in place of a member of `holder` that loads modules.
+pub(crate) fn may_replace_members_of(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    holder: BuiltinId,
+) -> bool {
+    match holder {
+        BuiltinId::ModuleRequire => may_require_get_members(hir, bound),
+        BuiltinId::ModuleObject => hir.keeps_module_require,
+        _ => false,
     }
 }
 
@@ -3342,18 +3314,18 @@ fn lower_tested_call(
         }
         Chain::No | Chain::Continue => {}
     }
-    let values = match site.form {
-        SiteCall::ArmReadByTranspiler => {
+    let name = hir.ids(hir[id].args).next();
+    let prints_other_name =
+        name.is_some_and(|name| lowering.file.prints_other_name(site.form, name));
+    let values = match prints_other_name {
+        true => {
             let mut arguments = hir.ids(hir[id].args);
             let name = arguments.next().expect("the name has arms");
-            let joins_texts = !matches!(operation, ModuleOperation::RequireResolve);
-            let name = lowering.lower_name_as_transpiler_prints_it(name, joins_texts);
+            let name = lowering.lower_name_as_transpiler_prints_it(name);
             let others = arguments.map(|argument| lowering.lower_expression(argument));
             Arguments::Values(std::iter::once(name).chain(others).collect())
         }
-        SiteCall::SkipsCache | SiteCall::AsWritten | SiteCall::ReadByTranspiler => {
-            lowering.lower_arguments(hir[id].args)
-        }
+        false => lowering.lower_arguments(hir[id].args),
     };
     let Arguments::Values(values) = values else {
         unreachable!("a module call with a spread argument is an ordinary call");

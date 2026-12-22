@@ -42,7 +42,7 @@ use crate::webcore::ByteStream;
 use crate::webcore::ReadableStream;
 use crate::webcore::readable_stream::Source as ReadableStreamSource;
 use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
-use crate::webcore::s3::multipart::{NetworkSink, Owed, Target};
+use crate::webcore::s3::multipart::{NetworkSink, OnStreamUpload, Owed, Target};
 use crate::webcore::sink::{JSSink, ReadableSinkController};
 use crate::webcore::streams::{SourceHandle, StreamResult, Writable};
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -375,6 +375,7 @@ pub(crate) fn on_reject_upload_stream(
 }
 
 /// consumes the readable stream and upload to s3
+/// Returns the promise of the upload, or `undefined` for a `fetch`, whose callback gets every result.
 #[inline(never)]
 pub(crate) fn upload_stream(
     credentials: bun_ptr::RefPtr<S3Credentials>,
@@ -389,22 +390,24 @@ pub(crate) fn upload_stream(
     content_encoding: Option<&[u8]>,
     proxy: Option<&[u8]>,
     request_payer: bool,
-    callback: Option<Box<dyn FnOnce(S3UploadResult<'_>)>>,
+    callback: Option<OnStreamUpload>,
 ) -> JSValue {
     bun_removable_features::removable_definition!(S3Client, upload_stream);
+    let reject = |callback: Option<OnStreamUpload>, error: JSValue| match callback {
+        Some(callback) => {
+            callback(Err(error));
+            JSValue::UNDEFINED
+        }
+        None => bun_jsc::JSPromise::rejected_promise(cx.global(), error).to_js(),
+    };
     if readable_stream.is_disturbed(cx.global()) {
-        return bun_jsc::JSPromise::rejected_promise(
-            cx.global(),
-            cx.global()
-                .create_error_instance(format_args!("ReadableStream is already disturbed")),
-        )
-        .to_js();
+        let message = format_args!("ReadableStream is already disturbed");
+        return reject(callback, cx.global().create_error_instance(message));
     }
     if let ReadableStreamSource::Bytes(stream) = readable_stream.source().get()
         && let Some(err) = stream.take_pending_error()
     {
-        let js_err = err.to_js(cx.global());
-        return bun_jsc::JSPromise::rejected_promise(cx.global(), js_err).to_js();
+        return reject(callback, err.to_js(cx.global()));
     }
 
     let target = Target {
@@ -418,8 +421,14 @@ pub(crate) fn upload_stream(
         storage_class,
         request_payer,
     };
-    let promise = bun_jsc::JSPromiseStrong::init(cx.global());
-    let end_promise_value = promise.value();
+    let (promise, end_promise_value) = match callback {
+        Some(_) => (bun_jsc::JSPromiseStrong::empty(), JSValue::UNDEFINED),
+        None => {
+            let promise = bun_jsc::JSPromiseStrong::init(cx.global());
+            let value = promise.value();
+            (promise, value)
+        }
+    };
     let owed = Owed::Result {
         promise,
         callback,

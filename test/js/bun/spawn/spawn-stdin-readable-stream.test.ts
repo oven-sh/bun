@@ -12,7 +12,8 @@ import {
   runFixtureMaxRSS,
   tempDir,
 } from "harness";
-import path from "node:path";
+import { existsSync } from "node:fs";
+import path, { join } from "node:path";
 import { asyncIterableBodyShapes, settled } from "../../web/streams/async-iterable-body-shapes";
 
 describe("spawn stdin ReadableStream", () => {
@@ -434,6 +435,84 @@ describe("spawn stdin ReadableStream", () => {
 
   test("in-flight write from an async iterator stdin when the child dies does not surface an unhandled rejection", async () => {
     await expectNoUnhandledRejectionWhenChildDies(true);
+  });
+
+  // The queue takes longer to write than the child to end, so the write fails inside Bun.spawn(): at the end for a short queue, and before it for a long one.
+  test.skipIf(isWindows).each([1000, 50000])(
+    "a child that ends while Bun.spawn() writes %d chunks gives the program no error",
+    async chunks => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+        let uncaught = 0;
+        process.on("unhandledRejection", () => { uncaught++; });
+        for (let i = 0; i < 10; i++) {
+          const stdin = new ReadableStream({
+            start(controller) {
+              for (let i = 0; i < ${chunks}; i++) controller.enqueue("a");
+              controller.close();
+            },
+          });
+          const child = Bun.spawn({ cmd: ["true"], stdin, stdout: "ignore" });
+          if ((await child.exited) !== 0) console.log("exited with", child.exitCode);
+        }
+        await Bun.sleep(0);
+        console.log("uncaught=" + uncaught);
+        `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "uncaught=0\n", stderr: "", exitCode: 0 });
+    },
+  );
+
+  describe.skipIf(isWindows)("a direct stream that writes to a child that has closed its stdin", () => {
+    // The child creates the file once its stdin is closed, and pull() waits for that.
+    function spawnWithClosedStdin(dir: string, write: (controller: any) => void) {
+      const closed = join(dir, "closed");
+      return spawn({
+        cmd: ["sh", "-c", 'exec 0<&-; : > "$1"', "sh", closed],
+        stdin: new ReadableStream({
+          type: "direct",
+          pull(controller: any) {
+            while (!existsSync(closed)) {}
+            write(controller);
+          },
+        } as any),
+        stdout: "ignore",
+      });
+    }
+
+    test("gives the program no error", async () => {
+      using dir = tempDir("direct-stream-closed-stdin", {});
+      await using proc = spawnWithClosedStdin(String(dir), controller => {
+        controller.write("a");
+        controller.flush();
+      });
+      expect(await proc.exited).toBe(0);
+    });
+
+    test("makes Bun.spawn() throw what it throws itself", () => {
+      using dir = tempDir("direct-stream-own-error", {});
+      let writeError: any;
+      expect(() =>
+        spawnWithClosedStdin(String(dir), controller => {
+          try {
+            controller.write("a");
+            controller.flush();
+          } catch (error) {
+            writeError = error;
+          }
+          throw new TypeError("from pull");
+        }),
+      ).toThrow(new TypeError("from pull"));
+      expect(writeError?.code).toBe("EPIPE");
+    });
   });
 
   // When the child dies mid-write the sink's close path must tear down the

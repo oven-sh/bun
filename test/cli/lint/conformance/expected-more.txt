@@ -1,6 +1,16 @@
 FAIL more/reviews/eslint/no-func-assign#146 messages differ
 FAIL more/reviews/eslint/no-param-reassign#335 messages differ
 FAIL more/reviews/eslint/no-param-reassign#336 messages differ
+FAIL more/reviews/eslint/no-unused-labels#90 messages differ
+FAIL more/reviews/eslint/no-unused-labels#96 messages differ
+FAIL more/reviews/eslint/no-unused-vars#75 messages differ
+FAIL more/reviews/eslint/no-unused-vars#77 messages differ
+FAIL more/reviews/eslint/no-unused-vars#116 messages differ
+FAIL more/reviews/eslint/no-unused-vars#119 messages differ
+FAIL more/reviews/eslint/no-unused-vars#763 messages differ
+FAIL more/reviews/eslint/no-unused-vars#765 messages differ
+FAIL more/reviews/eslint/no-unused-vars#2261 messages differ
+FAIL more/reviews/eslint/no-unused-vars#2263 messages differ
 FAIL more/reviews/eslint/no-useless-rename#402 messages differ
 FAIL more/reviews/eslint/no-useless-rename#405 messages differ
 FAIL more/reviews/eslint/no-useless-rename#407 messages differ
@@ -13,16 +23,93 @@ FAIL more/reviews/eslint/no-useless-rename#417 messages differ
 FAIL more/reviews/eslint/no-useless-rename#419 messages differ
 FAIL more/reviews/eslint/no-useless-rename#420 messages differ
 FAIL more/reviews/eslint/no-useless-rename#421 messages differ
+FAIL more/reviews/eslint/operator-assignment#89 messages differ
+FAIL more/reviews/eslint/prefer-exponentiation-operator#1146 messages differ
+FAIL more/reviews/eslint/prefer-exponentiation-operator#1601 messages differ
+FAIL more/reviews/eslint/prefer-exponentiation-operator#2212 messages differ
+FAIL more/reviews/eslint/require-await#256 messages differ
+FAIL more/reviews/eslint/require-await#257 messages differ
+FAIL more/reviews/typescript-eslint/await-thenable#370 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#4 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#8 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#20 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#93 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#109 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#304 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#310 messages differ
+FAIL more/reviews/typescript-eslint/consistent-generic-constructors#328 messages differ
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#81 messages differ
 FAIL more/reviews/typescript-eslint/consistent-indexed-object-style#92 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-definitions#2 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-definitions#4 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-definitions#5 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-definitions#46 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-definitions#47 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-definitions#50 messages differ
 FAIL more/reviews/typescript-eslint/consistent-type-definitions#53 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-definitions#59 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#302 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#303 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#304 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#305 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#344 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#345 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#346 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#347 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#364 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#366 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#367 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#368 messages differ
+FAIL more/reviews/typescript-eslint/consistent-type-imports#369 messages differ
+FAIL more/reviews/typescript-eslint/no-confusing-non-null-assertion#790 messages differ
+FAIL more/reviews/typescript-eslint/no-confusing-non-null-assertion#791 messages differ
+FAIL more/reviews/typescript-eslint/no-confusing-void-expression#41 messages differ
+FAIL more/reviews/typescript-eslint/no-explicit-any#29 messages differ
+FAIL more/reviews/typescript-eslint/no-import-type-side-effects#8 messages differ
+FAIL more/reviews/typescript-eslint/no-inferrable-types#40 messages differ
+FAIL more/reviews/typescript-eslint/no-inferrable-types#41 messages differ
+FAIL more/reviews/typescript-eslint/no-inferrable-types#48 messages differ
+FAIL more/reviews/typescript-eslint/no-inferrable-types#49 messages differ
+FAIL more/reviews/typescript-eslint/no-inferrable-types#58 messages differ
+FAIL more/reviews/typescript-eslint/no-meaningless-void-operator#72 messages differ
+FAIL more/reviews/typescript-eslint/no-meaningless-void-operator#152 messages differ
+FAIL more/reviews/typescript-eslint/no-unnecessary-boolean-literal-compare#109 messages differ
+FAIL more/reviews/typescript-eslint/no-unnecessary-qualifier#45 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1647 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1648 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1683 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1684 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1685 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1686 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1983 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1985 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#1987 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#2051 messages differ
+FAIL more/reviews/typescript-eslint/no-unused-vars#2053 messages differ
 FAIL more/reviews/typescript-eslint/no-unused-vars#2174 messages differ
 FAIL more/reviews/typescript-eslint/prefer-optional-chain#174 messages differ
 FAIL more/reviews/typescript-eslint/prefer-optional-chain#184 messages differ
+FAIL more/reviews/typescript-eslint/prefer-optional-chain#194 messages differ
+FAIL more/reviews/react/jsx-no-leaked-render#193 messages differ
+FAIL more/reviews/react/jsx-no-leaked-render#195 messages differ
+FAIL more/reviews/react/jsx-no-leaked-render#196 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#34 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#38 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#39 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#157 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#158 messages differ
+FAIL more/oxlint-tsgolint/eslint/no-unused-vars#478 messages differ
+FAIL more/oxlint-tsgolint/eslint/prefer-object-spread#2 messages differ
+FAIL more/oxlint-tsgolint/eslint/prefer-object-spread#25 messages differ
+FAIL more/oxlint-tsgolint/eslint/yoda#2 messages differ
+FAIL more/oxlint-tsgolint/typescript-eslint/ban-tslint-comment#5 messages differ
+FAIL more/typescript-parser/eslint/no-unused-vars#222 messages differ
+FAIL more/typescript-parser/eslint/no-unused-vars#226 messages differ
+FAIL more/typescript-parser/eslint/no-unused-vars#227 messages differ
 
 0 cases have their messages in another order
 
-70 cases have a fix that --fix holds back
+132 cases have a fix that --fix holds back
 
-632 rules, 625 without failures, 0 not implemented
-76535 cases passed, 21 failed, 258 skipped
+632 rules, 603 without failures, 0 not implemented
+76448 cases passed, 108 failed, 258 skipped

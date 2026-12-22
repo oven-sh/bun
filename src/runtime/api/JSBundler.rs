@@ -328,6 +328,20 @@ pub(crate) mod js_bundler {
         global_this.throw_invalid_arguments(format_args!("{}", bstr::BStr::new(&message)))
     }
 
+    /// The system would cut the path off at the NUL and use another file.
+    fn ensure_no_null_bytes(
+        global_this: &JSGlobalObject,
+        option: &str,
+        path: &[u8],
+    ) -> JsResult<()> {
+        if bun_core::strings::contains_char(path, 0) {
+            return Err(global_this.throw_invalid_arguments(format_args!(
+                "{option} must be a string without null bytes"
+            )));
+        }
+        Ok(())
+    }
+
     const TRIM_KEYS: [&[u8]; 4] = [b"allow", b"remove", b"locales", b"log"];
 
     fn throw_invalid_trim(global_this: &JSGlobalObject) -> JsError {
@@ -769,6 +783,7 @@ pub(crate) mod js_bundler {
                 object.get_own(global_this, &BunString::static_("executablePath"))?
             {
                 let slice = executable_path.to_utf8(global_this)?;
+                ensure_no_null_bytes(global_this, "compile.executablePath", slice.slice())?;
                 let path_z = bun_core::ZBox::from_bytes(slice.slice());
                 if bun_sys::exists_at_type(bun_sys::Fd::cwd(), path_z.as_zstr())
                     .unwrap_or(bun_sys::ExistsAtType::Directory)
@@ -798,6 +813,7 @@ pub(crate) mod js_bundler {
                     windows.get_own(global_this, &BunString::static_("icon"))?
                 {
                     let slice = windows_icon_path.to_utf8(global_this)?;
+                    ensure_no_null_bytes(global_this, "compile.windows.icon", slice.slice())?;
                     let path_z = bun_core::ZBox::from_bytes(slice.slice());
                     if bun_sys::exists_at_type(bun_sys::Fd::cwd(), path_z.as_zstr())
                         .unwrap_or(bun_sys::ExistsAtType::Directory)
@@ -849,6 +865,7 @@ pub(crate) mod js_bundler {
 
             if let Some(outfile) = object.get_own(global_this, &BunString::static_("outfile"))? {
                 let slice = outfile.to_utf8(global_this)?;
+                ensure_no_null_bytes(global_this, "compile.outfile", slice.slice())?;
                 this.outfile.append_slice_exact(slice.slice());
             }
 
@@ -856,6 +873,7 @@ pub(crate) mod js_bundler {
                 let mut iter = assets.array_iterator(global_this)?;
                 while let Some(arg) = iter.next()? {
                     let slice = arg.to_utf8(global_this)?;
+                    ensure_no_null_bytes(global_this, "compile.assets", slice.slice())?;
                     this.assets.push(Box::from(slice.slice()));
                 }
             }
@@ -894,6 +912,7 @@ pub(crate) mod js_bundler {
                             "compile.bytecodeOrder must not contain an empty path"
                         )));
                     }
+                    ensure_no_null_bytes(global_this, "compile.bytecodeOrder", slice.slice())?;
                     this.bytecode_order.push(Box::from(slice.slice()));
                     Ok(())
                 };
@@ -1156,12 +1175,14 @@ pub(crate) mod js_bundler {
 
             let mut has_out_dir = false;
             if let Some(slice) = config.get_optional_slice(global_this, b"outdir")? {
+                ensure_no_null_bytes(global_this, "outdir", slice.slice())?;
                 this.outdir.append_slice_exact(slice.slice());
                 has_out_dir = true;
                 drop(slice);
             }
 
             if let Some(slice) = config.get_optional_slice(global_this, b"tsconfig")? {
+                ensure_no_null_bytes(global_this, "tsconfig", slice.slice())?;
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, slice.slice(), bun_paths::from_portable);
                 this.tsconfig_override.append_slice_exact(&path);
@@ -1556,6 +1577,7 @@ pub(crate) mod js_bundler {
             'root: {
                 let path: Utf8Bytes = 'brk: {
                     if let Some(slice) = config.get_optional_slice(global_this, b"root")? {
+                        ensure_no_null_bytes(global_this, "root", slice.slice())?;
                         is_root_written = true;
                         break 'brk match slice.slice() {
                             b"" => Utf8Bytes::Borrowed(b"."),
@@ -1704,6 +1726,7 @@ pub(crate) mod js_bundler {
                     }
                 };
                 let validate = |option: &str, s: &[u8]| -> JsResult<()> {
+                    ensure_no_null_bytes(global_this, option, s)?;
                     if let Some((pos, tail)) = options::find_unterminated_placeholder(s) {
                         return Err(global_this.throw_invalid_arguments(format_args!(
                             "{}: unterminated \"{}\" placeholder (missing \"]\") at position {}",
@@ -1843,18 +1866,21 @@ pub(crate) mod js_bundler {
                     // metafile: "path/to/meta.json" - shorthand for { json: "..." }
                     this.metafile = true;
                     let slice = metafile_value.to_utf8(global_this)?;
+                    ensure_no_null_bytes(global_this, "metafile", slice.slice())?;
                     this.metafile_json_path.append_slice_exact(slice.slice());
                     drop(slice);
                 } else if metafile_value.is_object() {
                     // metafile: { json?: string, markdown?: string }
                     this.metafile = true;
                     if let Some(slice) = metafile_value.get_optional_slice(global_this, b"json")? {
+                        ensure_no_null_bytes(global_this, "metafile.json", slice.slice())?;
                         this.metafile_json_path.append_slice_exact(slice.slice());
                         drop(slice);
                     }
                     if let Some(slice) =
                         metafile_value.get_optional_slice(global_this, b"markdown")?
                     {
+                        ensure_no_null_bytes(global_this, "metafile.markdown", slice.slice())?;
                         this.metafile_markdown_path
                             .append_slice_exact(slice.slice());
                         drop(slice);

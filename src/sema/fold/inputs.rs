@@ -64,6 +64,8 @@ pub struct FoldOptions<'s> {
     pub of_parser: &'s [DefineOfParser<'s>],
     pub user_defined: &'s [DefinePath<'s>],
     pub dropped_calls: &'s [DefinePath<'s>],
+    /// A member that `defines` does not have is undefined.
+    pub objects_without_other_members: &'s [DefinePath<'s>],
     pub dropped_labels: &'s [Atom],
     pub features: &'s [Atom],
     pub features_are_unknown: bool,
@@ -85,6 +87,7 @@ pub enum StoredByMocks<'s> {
 #[derive(Copy, Clone, Debug)]
 pub(super) struct TrieNode<'s> {
     pub(super) edges: &'s [(Atom, u32)],
+    pub(super) other_member: Option<u32>,
     pub(super) value: Option<DefineValue<'s>>,
     pub(super) of_parser: Option<DefineOfParser<'s>>,
     pub(super) is_user_defined: bool,

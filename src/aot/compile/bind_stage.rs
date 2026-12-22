@@ -7,7 +7,7 @@ use super::program_reach::{
     find_left_out_code_seeding_last, find_root_folders_spelled,
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
-use super::{BoundBuild, BoundProject, Build, LoadedBuild};
+use super::{AdjacentWebAssembly, BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span, range_of_node};
@@ -686,7 +686,7 @@ fn find_adjacent_web_assembly(
     files: &Files<'_>,
     left_out: &LeftOutCode,
     provider: &dyn SourceProvider,
-) -> Vec<(FileId, Vec<u8>)> {
+) -> Vec<AdjacentWebAssembly> {
     let is_kept = |file: FileId| left_out.files.binary_search(&file).is_err();
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut found = Vec::new();
@@ -706,14 +706,25 @@ fn find_adjacent_web_assembly(
             {
                 continue;
             }
-            found.extend((provider.read_web_assembly(to_native(&path))).map(|bytes| (file, bytes)));
+            if let Some(bytes) = provider.read_web_assembly(to_native(&path)) {
+                found.push(AdjacentWebAssembly {
+                    named_by: file,
+                    path: to_native(&path).to_vec(),
+                    bytes,
+                });
+            }
         }
     }
     found
 }
 
-/// An addon of a package loads the libraries beside it. One that the package finds when the program runs is looked for in the folder that holds the `package.json`.
-fn embed_files_for_addons(files: &Files<'_>, provider: &dyn SourceProvider) {
+/// An addon of a package loads the libraries beside it, and those that it names in other folders. One that the package finds when the program runs is looked for in the folder that holds the `package.json`.
+fn embed_files_for_addons(
+    diagnostics: &mut Diagnostics,
+    files: &Files<'_>,
+    project_root: &[u8],
+    provider: &dyn SourceProvider,
+) {
     let path_of = |file: FileId| to_native(files.module(file).file_name());
     let Some(entry) = files.entry_points().first().map(|&file| path_of(file)) else {
         return;
@@ -721,8 +732,36 @@ fn embed_files_for_addons(files: &Files<'_>, provider: &dyn SourceProvider) {
     let addons = files.compiled_files().iter().copied();
     for addon in addons.filter(|&file| path_of(file).ends_with(b".node")) {
         let module = path_of(addon);
-        for library in provider.list_libraries_beside_addon(module) {
+        let (beside, needed) = match provider.is_for_other_libc(module) {
+            // It can't be loaded.
+            true => (Vec::new(), Vec::new()),
+            false => (
+                provider.list_libraries_beside_addon(module),
+                provider.find_libraries_of_addon(module),
+            ),
+        };
+        for library in beside {
             provider.embed_file_implicitly(entry, module, &library);
+        }
+        for library in needed {
+            let is_found = library.can_be_embedded
+                && (provider.embed_file_implicitly(entry, module, &library.path)
+                    || provider.is_in_asset(&library.path));
+            if is_found {
+                continue;
+            }
+            let [addon, path] =
+                [module, &library.path[..]].map(|it| compute_display_path(project_root, it));
+            let reason = match library.can_be_embedded {
+                true => [
+                    &b"isn't in the executable, so loading the addon can fail. Embed it with --asset "[..],
+                    &path,
+                ]
+                .concat(),
+                false => b"musl can't find in an executable, so loading the addon can fail. Ship it beside the executable and set LD_LIBRARY_PATH to its folder".to_vec(),
+            };
+            let code = Code::LibraryOfAddonNotEmbedded;
+            diagnostics.add(None, Diagnostic::new(code, None, &[&addon, &path, &reason]));
         }
         if files.entry_points().contains(&addon)
             && let Some(package) = provider.find_package_folder(module)
@@ -2109,7 +2148,12 @@ impl Build<'_> {
                     keep_where_parsers_refused_data(view, &left_out, self.provider);
                     if !self.options.load.runs_tests() {
                         self.describe_guesses(view, &graph, &left_out, contents);
-                        embed_files_for_addons(view.files(), self.provider);
+                        embed_files_for_addons(
+                            &mut self.diagnostics,
+                            view.files(),
+                            &self.options.load.project_root,
+                            self.provider,
+                        );
                         embed_files_resolved(view, &left_out, self.provider);
                         warn_about_unembedded_reads(
                             &mut self.diagnostics,

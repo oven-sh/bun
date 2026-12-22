@@ -124,6 +124,29 @@ describe.concurrent("without a config file", () => {
     expect(two.exitCode).toBe(0);
   });
 
+  test("with --fix, the summary says how many fixes would delete a comment", async () => {
+    const rule = "@typescript-eslint/consistent-type-definitions";
+    const run = (args: string[], count = 1) =>
+      lint({ "a.ts": "export type A = /* b */ { c: 1 };\n".repeat(count) + "export type D = { e: 1 };\n" }, [
+        "--rule",
+        `${rule}: warn`,
+        ...args,
+      ]);
+    const [without, fixed, two, all, json] = await Promise.all([
+      run([]),
+      run(["--fix"]),
+      run(["--fix"], 2),
+      run(["--fix", "--fix-suggestions"]),
+      run(["--fix", "-f", "json"]),
+    ]);
+    const reason = "not fixed, because that would delete a comment. To do it anyway: --fix --fix-suggestions";
+    expect(without.stdout).toEndWith("\n\n2 problems (0 errors, 2 warnings)\n1 can be fixed with --fix\n");
+    expect(fixed.stdout).toEndWith(`\n\n1 problem (0 errors, 1 warning)\n1 ${reason}\n`);
+    expect(two.stdout).toEndWith(`\n\n2 problems (0 errors, 2 warnings)\n2 ${reason}\n`);
+    expect(all.stdout).toBe("");
+    expect(json.stdout).not.toContain("not fixed");
+  });
+
   test("stdout is empty if there are no problems", async () => {
     const { stdout, stderr, exitCode } = await lint({ "a.js": "console.log(1);\n" });
     expect(stdout).toBe("");

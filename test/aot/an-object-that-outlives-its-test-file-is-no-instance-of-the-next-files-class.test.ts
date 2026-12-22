@@ -1,4 +1,4 @@
-// With --isolate every test file has a realm of its own, and what it imports is evaluated anew. An object can outlive its file all the same: `Bun.s3` is one object for
+// With --isolate every test file has a realm of its own, and what it imports is evaluated anew. An object can outlive its file all the same: `objectOfThisVM()` is one object for
 // the whole process, and what a file hangs on it is there for the next. For the next file it is an object of a class that is gone: no instance of the class of that
 // name which the file has imported. Where the run is built in layers the two classes are one class of one program, with one layout, so the compiled `instanceof` has to
 // ask for the realm too. For some hours it did not.
@@ -8,10 +8,11 @@ import { test } from "./supported";
 
 const asks = `
   import { expect, test } from "bun:test";
+  import { objectOfThisVM } from "bun:internal-for-testing";
   import { Box, isBox } from "./box.ts";
   test("what the file before left", () => {
-    const left = (Bun.s3 as any).left;
-    (Bun.s3 as any).left = new Box(5);
+    const left = objectOfThisVM().left;
+    objectOfThisVM().left = new Box(5);
     console.error("LEFT", left === undefined ? "nothing" : [left instanceof Box, isBox(left), isBox(new Box(1))].join());
   });`;
 const files = {

@@ -1060,6 +1060,10 @@ fn spawn_maybe_sync(
                         .global()
                         .throw_value(c.target.blame(&err).to_js(cx.global())));
                 }
+                // It has the path of a file for stdio.
+                if matches!(err.syscall, sys::Tag::open | sys::Tag::read) {
+                    return Err(cx.global().throw_value(err.to_js(cx.global())));
+                }
                 match err.get_errno() {
                     sys::Errno::EACCES
                     | sys::Errno::ENOENT
@@ -1242,6 +1246,14 @@ fn spawn_maybe_sync(
     subprocess.process.set_exit_owner(&subprocess_ref);
 
     promise_for_stream.ensure_still_alive();
+    // `onExit` gets the error of a stream that had failed already.
+    if stdin_stream.is_some()
+        && on_exit_callback.is_cell()
+        && let Some(pump) = promise_for_stream.as_any_promise()
+        && pump.status() == jsc::js_promise::Status::Rejected
+    {
+        pump.set_handled(cx.global().vm());
+    }
 
     #[cfg(unix)]
     let mut posix_ipc_err: Option<sys::Error> = None;

@@ -16,6 +16,42 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/private-members-from-swc-and-babel-in-a-divided-file.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-process-goes-on-after-a-build.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/files-that-a-package-declares-free-of-side-effects-run-in-a-test-run.test.ts": {
+    "default": 2300,
+    "asan": 9200
+  },
+  "aot/a-test-that-replaced-push-or-slice-sees-no-call-from-the-lists-of-header-names.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/an-importer-of-a-file-that-could-not-be-parsed-is-required-once-the-file-is-mended.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/code-from-disk-behind-a-resolve-hook.test.ts": {
+    "default": 4500,
+    "asan": 18000
+  },
+  "aot/init-paths-in-an-executable.test.ts": {
+    "default": 4400,
+    "asan": 17600
+  },
+  "aot/commonjs-files-on-disk-run-in-the-same-order-each-time.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/regular-expressions-made-at-run-time-count-as-extra-memory.test.ts": {
+    "default": 1600,
+    "asan": 6400
+  },
   "aot/ptr-of-bun-ffi-keeps-its-buffer-until-the-caller-returns.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -68,6 +104,10 @@
     "default": 10000,
     "asan": 40000
   },
+  "aot/a-function-in-a-block-beside-an-enum-of-its-name.test.ts": {
+    "default": 1200,
+    "asan": 4800
+  },
   "aot/module-type-by-extension.test.ts": {
     "default": 10000,
     "asan": 40000
@@ -75,6 +115,14 @@
   "aot/the-export-helper-that-the-bundler-writes-is-known.test.ts": {
     "default": 13000,
     "asan": 52000
+  },
+  "aot/the-functions-of-node-fs-have-the-names-that-they-have-in-bun-test.test.ts": {
+    "default": 900,
+    "asan": 1500
+  },
+  "aot/a-file-that-bun-run-does-not-parse-stops-the-build.test.ts": {
+    "default": 5000,
+    "asan": 8500
   },
   "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
     "default": 60000,
@@ -640,6 +688,10 @@
     "asan": 3400
   },
   "aot/one-file-under-several-types-and-queries.test.ts": {
+    "default": 4000,
+    "asan": 5600
+  },
+  "aot/create-require-beside-many-test-files.test.ts": {
     "default": 4000,
     "asan": 5600
   },
@@ -1639,6 +1691,10 @@
   "aot/a-star-keeps-its-place-among-the-stars-of-a-barrel.test.ts": {
     "default": 1800,
     "asan": 2800
+  },
+  "aot/code-on-disk-imports-unused-exports-in-place.test.ts": {
+    "default": 900,
+    "asan": 3600
   },
   "aot/a-statement-imports-a-module-whose-first-fetch-threw-or-still-runs.test.ts": {
     "default": 2700,
@@ -9981,9 +10037,9 @@
     "windows-aarch64": 4500
   },
   "cli/test/parallel-startup-failure.test.ts": {
-    "default": 100,
-    "asan": 438,
-    "musl": 100,
+    "default": 400,
+    "asan": 8000,
+    "musl": 400,
     "windows": 100,
     "windows-aarch64": 100
   },
@@ -21366,6 +21422,10 @@
     "windows": 36,
     "windows-aarch64": 26
   },
+  "js/node/test/parallel/test-fastutf8stream-full-write-utf8.js": {
+    "default": 30,
+    "asan": 80
+  },
   "js/node/test/parallel/test-fastutf8stream-minlength.js": {
     "default": 23,
     "asan": 52,
@@ -21414,6 +21474,14 @@
     "musl": 13,
     "windows": 16,
     "windows-aarch64": 26
+  },
+  "js/node/test/parallel/test-fastutf8stream-write-arraybufferview.js": {
+    "default": 30,
+    "asan": 80
+  },
+  "js/node/test/parallel/test-fastutf8stream-write-buffer.js": {
+    "default": 30,
+    "asan": 80
   },
   "js/node/test/parallel/test-fastutf8stream-write.js": {
     "default": 33,
@@ -42593,11 +42661,11 @@
     "windows-aarch64": 426
   },
   "js/node/test_runner/node-test.test.ts": {
-    "default": 1900,
-    "asan": 7500,
-    "musl": 2200,
-    "windows": 3200,
-    "windows-aarch64": 3200
+    "default": 4100,
+    "asan": 12000,
+    "musl": 4400,
+    "windows": 5800,
+    "windows-aarch64": 5800
   },
   "js/node/timers.promises/timers.promises.test.ts": {
     "default": 200,
@@ -44483,8 +44551,8 @@
     "windows-aarch64": 400
   },
   "js/third_party/socket.io/socket.io-namespaces.test.ts": {
-    "default": 300,
-    "asan": 270,
+    "default": 1500,
+    "asan": 2500,
     "musl": 800,
     "windows": 100,
     "windows-aarch64": 300
@@ -44567,8 +44635,8 @@
     "windows-aarch64": 2900
   },
   "js/third_party/webpack/webpack.test.ts": {
-    "default": 100,
-    "asan": 100,
+    "default": 900,
+    "asan": 3000,
     "musl": 100,
     "windows": 100,
     "windows-aarch64": 100

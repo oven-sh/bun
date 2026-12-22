@@ -92,6 +92,32 @@ impl ArrayHashContext<[u8]> for StringContext {
     }
 }
 
+/// Byte-slice keys, hashed with a key that differs in each process.
+#[derive(Default, Clone, Copy)]
+pub struct KeyedStringContext;
+
+impl ArrayHashContext<[u8]> for KeyedStringContext {
+    #[inline]
+    fn hash(&self, key: &[u8]) -> u32 {
+        bun_alloc::hash_with_process_key(key) as u32
+    }
+    #[inline]
+    fn eql(&self, a: &[u8], b: &[u8], _b_index: usize) -> bool {
+        a == b
+    }
+}
+
+impl ArrayHashContext<&[u8]> for KeyedStringContext {
+    #[inline]
+    fn hash(&self, key: &&[u8]) -> u32 {
+        bun_alloc::hash_with_process_key(key) as u32
+    }
+    #[inline]
+    fn eql(&self, a: &&[u8], b: &&[u8], _b_index: usize) -> bool {
+        a == b
+    }
+}
+
 /// ASCII-lowercased wyhash + ASCII-case-insensitive equality. Used for
 /// env-var maps on Windows.
 #[derive(Default, Clone, Copy)]

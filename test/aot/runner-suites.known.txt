@@ -33,6 +33,8 @@ test/cli/test/coverage.test.ts: a file with ? in its name is not left out of cov
 test/cli/test/coverage.test.ts: both braces of an object are listed and no brace of a block is: // @bun with a source map
 # The next one imports a macro. A macro stops the build of a compiled run with TS100053, as docs/compiler/compatibility.mdx says.
 test/cli/test/coverage.test.ts: objects that are not in the file do not move the lines that are listed
+# The next one writes the file anew while it runs. The counts of the compiled code are then laid over the new text, and a function that only the old one has is listed as not run.
+test/cli/test/coverage.test.ts: coverage of a CommonJS file that is loaded in several ways > a file that is written anew with fewer lines has what its last text has run
 # The next one cannot pass: it waits until `isolatedModuleCacheSourceType()` of bun:internal-for-testing finds a file in the cache of sources that --isolate keeps, and a compiled file never gets there. Its child run never ends.
 test/cli/test/isolation-one-module-fetched-twice.test.ts: --isolate: require() of a file that an import statement is fetching
 test/cli/test/isolation-one-module-fetched-twice.test.ts: --isolate: the default loader of require.extensions is called for a CommonJS file that is cached
@@ -120,6 +122,13 @@ test/js/bun/test/mock/mock-module.test.ts: requiring the original of a module in
 test/js/bun/test/mock/mock-module.test.ts: source phase imports > a module that found no module source in a mock is loaded again once the mock has ended
 # With --aot, require() of a mock still returns its default, also where that is the default of the module itself.
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > also behind a second mock, vi.resetModules(), and a module that was loaded before
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > a getter is not called, and nothing that prints or compares the object shows them
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > an object that can't take them, or has those of another module, is left as it is
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > jest.doMock() with an async factory
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > mock.module() with an async factory
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > require() returns the object of mock.module() with those names
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > require() returns the object of vi.doMock() with those names
+test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > and leaves out names that aren't enumerable > vi.doMock() with an async factory
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the factory's object if it has all of a built-in module, a package or a file
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.doMock()
 test/js/bun/test/mock/mock-module.test.ts: the original of a mocked module > whose default the factory keeps > require() returns the object of jest.mock()

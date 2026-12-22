@@ -701,6 +701,11 @@ impl<'s> Task<'s> {
         members
     }
 
+    /// True if the task has resolved a cycle since it was last idle.
+    pub(super) fn is_in_cycle(&self) -> bool {
+        self.cycle_since_idle.get().is_some()
+    }
+
     /// True if the task has resolved a cycle since its last commit.
     pub(super) fn has_resolved_a_cycle(&self) -> bool {
         self.cycle_since_idle.get().is_some() || !self.logged_at_cycles.borrow().is_empty()

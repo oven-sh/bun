@@ -103,7 +103,7 @@ describe("bundler", () => {
       `,
     },
     run: {
-      stdout: 'hello\n{"foo":123}',
+      stdout: 'hello\n{"default":{"foo":123},"foo":123}',
     },
   });
   itBundled("dce/PackageJsonSideEffectsTrueKeepES6", {
@@ -3841,6 +3841,11 @@ describe("bundler", () => {
           try { console.log(fn()) } catch (e) { console.log(e.name) }
         }
         test(() => { switch (test.length) { case 0: const x = 0; case 1: return x } })
+        test(() => { switch (test.length) { case 0: const x = 0; function f() { return x } case 1: return f() } })
+        test(() => { switch (test.length) { case 0: const x = 0; label: function f() { return x } case 1: return f() } })
+        test(() => { switch (test.length) { case 0: const x = 0; { function f() { return x } } case 1: return f() } })
+        test(() => { switch (test.length) { case 0: const x = 0; var f = () => x; case 1: return f() } })
+        test(() => { switch (test.length) { case 1: const x = 4; function f() { return x } default: return f() } })
         test(() => { const x = 0; return (function () { eval("var x = 1"); return x })() })
         test(() => { const x = 0; return (function () { eval("var x = 2"); { return (() => x)() } })() })
         test(() => { const x = 0; with ({ x: 3 }) return x })
@@ -3849,7 +3854,10 @@ describe("bundler", () => {
     },
     outfile: "/out.cjs",
     format: "cjs",
-    run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n1\n2\n3" })),
+    run: ["/entry.cjs", "/out.cjs"].map(file => ({
+      file,
+      stdout: "ReferenceError\nReferenceError\nReferenceError\nTypeError\nTypeError\n4\n1\n2\n3",
+    })),
   });
   itTranspiledEach("dce/ConstValueInliningDirectEval", {
     files: {

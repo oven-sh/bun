@@ -795,8 +795,16 @@ describe("Bun.Terminal", () => {
     // under test is shared.
     test.skipIf(!isLinux)("terminal is released after the child exits with input it never read", async () => {
       const childSrc = /* js */ `
-        const { readdirSync } = require("node:fs");
-        const openFds = () => readdirSync("/dev/fd").length;
+        const { readdirSync, readlinkSync } = require("node:fs");
+        // Not what another thread has open for a moment: libc asks /sys or /proc/stat how many processors there are.
+        const lasts = fd => {
+          try {
+            return !/^\\/(sys|proc)\\//.test(readlinkSync("/proc/self/fd/" + fd));
+          } catch {
+            return false;
+          }
+        };
+        const openFds = () => readdirSync("/proc/self/fd").filter(lasts).length;
         const N = 4;
         let collected = 0;
         const registry = new FinalizationRegistry(() => collected++);

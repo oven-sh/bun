@@ -223,6 +223,7 @@ impl DirectoryRoute {
             file_type: FileType::File,
             offset: body_offset,
             length: Some(body_len),
+            length_of_pipe: None,
             owner: StreamOwner::DirectoryRoute(route),
         });
     }

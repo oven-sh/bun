@@ -456,6 +456,64 @@ devTest("directory cache bust case #17576", {
     await c.expectMessage(456);
   },
 });
+const tsconfigWithAlias = JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } });
+devTest("tsconfig.json paths lead to a file that was created after the server started", {
+  files: {
+    "tsconfig.json": tsconfigWithAlias,
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { first } from "@/first";
+      console.log(first);
+      import.meta.hot.accept();
+    `,
+    "src/first.ts": `
+      export const first = 123;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(123);
+    await c.expectNoWebSocketActivity(async () => {
+      await dev.write("src/second.ts", `export const second = 456;`);
+    });
+    await dev.write(
+      "index.ts",
+      `
+        import { second } from "@/second";
+        console.log(second);
+      `,
+    );
+    await c.expectMessage(456);
+  },
+});
+devTest("an import through tsconfig.json paths is retried when its file is created", {
+  files: {
+    "tsconfig.json": tsconfigWithAlias,
+    "index.html": emptyHtmlFile({
+      styles: [],
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import { second } from "@/second";
+      console.log("value: " + second);
+    `,
+    "src/first.ts": `
+      export const first = 123;
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", {
+      errors: [`index.ts:1:24: error: Could not resolve: "@/second". Maybe you need to "bun install"?`],
+    });
+    await c.expectReload(async () => {
+      await dev.write("src/second.ts", `export const second = 456;`);
+    });
+    await c.expectMessage("value: 456");
+  },
+});
 devTest("deleting imported file shows error then recovers", {
   skip: [
     "win32", // unlinkSync is having weird behavior
@@ -2420,6 +2478,58 @@ devTest("barrel optimization: multi-file imports preserved across rebuilds", {
       );
     });
     await c.expectMessage("result: ALPHA BETA GAMMA");
+  },
+});
+
+// The second route reads every export of the barrel. The barrel keeps them when only the first one is saved.
+for (const [form, other] of Object.entries({
+  "import *": `import * as all from 'barrel-lib'; export default () => Response.json(Object.values(all));`,
+  "export *": `import * as all from '../all'; export default () => Response.json(Object.values(all));`,
+  "require()": `export default () => Response.json(Object.values(require('barrel-lib')));`,
+  "import()": `export default async () => Response.json(Object.values(await import('barrel-lib')));`,
+})) {
+  devTest(`barrel optimization: server: what ${form} reads is there after a save of a file that imports one name`, {
+    framework: minimalFramework,
+    files: {
+      "all.ts": `export * from 'barrel-lib';`,
+      "routes/index.ts": `import { Alpha } from 'barrel-lib'; export default () => new Response(Alpha);`,
+      "routes/other.ts": other,
+      ...barrelLib,
+    },
+    async test(dev) {
+      const all = JSON.stringify(["ALPHA", "BETA", "GAMMA"]);
+      await dev.fetch("/").equals("ALPHA");
+      await dev.fetch("/other").equals(all);
+      await dev.patch("routes/index.ts", { find: "Response(", replace: `Response("2" + ` });
+      await dev.fetch("/").equals("2ALPHA");
+      await dev.fetch("/other").equals(all);
+    },
+  });
+}
+
+// `outer-lib` hands on Gamma, and both barrels are parsed before the last file asks for it.
+devTest("barrel optimization: server: a name asked for through another barrel is there after a save", {
+  framework: minimalFramework,
+  files: {
+    ...barrelLib,
+    "node_modules/outer-lib/package.json": JSON.stringify({ name: "outer-lib", version: "1.0.0", sideEffects: false }),
+    "node_modules/outer-lib/index.js": `export { Own } from './own.js'; export { Gamma } from 'barrel-lib';`,
+    "node_modules/outer-lib/own.js": `export const Own = "OWN";`,
+    "alpha.ts": `import { Alpha } from 'barrel-lib'; export const alpha = Alpha;`,
+    "own.ts": `import { Own } from 'outer-lib'; export const own = Own;`,
+    ...Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`deep${i}.ts`, `export * from './deep${i + 1}';`])),
+    "deep8.ts": `import { Gamma } from 'outer-lib'; export const gamma = () => Gamma;`,
+    "routes/index.ts": `
+      import { alpha } from '../alpha';
+      import { own } from '../own';
+      import { gamma } from '../deep0';
+      export default () => Response.json([alpha, own, gamma()]);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(JSON.stringify(["ALPHA", "OWN", "GAMMA"]));
+    await dev.patch("alpha.ts", { find: "= Alpha", replace: `= "2" + Alpha` });
+    await dev.fetch("/").equals(JSON.stringify(["2ALPHA", "OWN", "GAMMA"]));
   },
 });
 

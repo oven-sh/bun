@@ -22,12 +22,14 @@ use super::wrapped::WrappedModules;
 use crate::builtins::RuntimeModule;
 use crate::ir::generated::ModuleRequestKind;
 use crate::ir::parallel::{InParallel, for_each_mut};
+use crate::load::sources::parsed_source;
+use crate::test_runs::runs_unseen_code;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{MemberStores, SymbolId};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::hir::{ExprId, FnId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, JsxImport};
-use bun_sema::program::{FileId, Sym};
+use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort, find_by_key};
 use bun_sort::SortByNumber;
@@ -53,6 +55,7 @@ pub struct ModuleGraph {
     pub(super) other_modules: Vec<ModuleRef>,
     pub(super) external_kinds: Vec<((FileId, Atom), ExternalKind)>,
     pub(super) runs_code_out_of_sight: bool,
+    pub(super) may_run_unseen_code: OnceLock<bool>,
     pub(super) synthetic_exports: Vec<SyntheticExport>,
     pub(super) errors: Vec<ModuleFailure>,
     pub(super) failures: Vec<ModuleFailure>,
@@ -227,6 +230,21 @@ impl ModuleGraph {
 
     pub fn runs_code_out_of_sight(&self) -> bool {
         self.runs_code_out_of_sight
+    }
+
+    pub(crate) fn may_run_unseen_code(&self, files: &Files<'_>) -> bool {
+        *self.may_run_unseen_code.get_or_init(|| {
+            let compiled = files.compiled_files().iter().copied();
+            let mut of_program =
+                compiled.filter(|&file| self.is_code_of_program(ModuleRef::File(file)));
+            of_program.any(|file| {
+                parsed_source(files, file).is_some_and(|source| {
+                    source.builtins.mentions_evaluator()
+                        || source.builtins.may_call_unnamed_evaluator()
+                        || runs_unseen_code(source)
+                })
+            })
+        })
     }
 
     pub fn importers_of_uncompiled_code(&self) -> Vec<FileId> {

@@ -1,13 +1,11 @@
 //! File system helpers.
 
 use crate::paths;
-use bun_core::ZBox;
 pub(crate) use bun_lint::paths::PathKind as Kind;
 use bun_paths::{Path, path_buffer_pool};
 use bun_sema::util::FxHashSet;
-use bun_sys::{EntryKind, Fd, File, O, Tmpfile};
+use bun_sys::{EntryKind, Fd, File, O, OverwriteError};
 use bun_threading::Guarded;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// `ENOENT: No such file or directory`
 pub(crate) fn describe(error: &bun_sys::Error) -> Vec<u8> {
@@ -286,155 +284,6 @@ pub(crate) fn real_path(path: &[u8]) -> Option<Vec<u8>> {
     Some(paths::from_native(real.ok()?))
 }
 
-/// Returns a name for a temporary file. It's short and doesn't reuse any of the target file's name, which may already
-/// be at the maximum length. The counter makes names unique within a run. The random number doesn't: every thread
-/// generates the same sequence, and two threads can write the same file if they reached it by different paths.
-fn temporary_name() -> String {
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    format!(".{:016x}{count:x}.tmp", bun_core::fast_random())
-}
-
-/// Renames the file at `from` to `to`, replacing any file there.
-fn rename(from: &[u8], to: &[u8]) -> bun_sys::Result<()> {
-    let (from, to) = (
-        paths::to_native(from.to_vec()),
-        paths::to_native(to.to_vec()),
-    );
-    // On Windows, this call can also replace a file that's open for reading. Not every file system supports it.
-    bun_sys::renameat(Fd::cwd(), &Path::from(&from), Fd::cwd(), &Path::from(&to)).or_else(|error| {
-        match cfg!(windows) {
-            true => bun_sys::rename(&to_syscall_path(&from), &to_syscall_path(&to)),
-            false => Err(error),
-        }
-    })
-}
-
-/// Returns a file's extended attributes: tags, ACL, security label. A file renamed over it doesn't inherit them. `None`
-/// if they can't be read.
-#[cfg(unix)]
-fn attributes(file: &File) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
-    bun_sys::extended_attributes(file.handle()).ok()
-}
-
-/// A file's metadata before it's replaced.
-struct Before {
-    stat: bun_sys::Stat,
-    #[cfg(unix)]
-    attributes: Option<Vec<(Vec<u8>, Vec<u8>)>>,
-}
-
-/// Writes a temporary file next to the one at `real`, then renames it over `real`. `old` is the existing file's
-/// metadata. Returns `false` if nothing changed: the directory isn't writable, the new file would have a different
-/// owner or lack one of the old file's attributes, or the old file is in use.
-fn replace(real: &[u8], text: &[u8], old: &Before) -> bun_sys::Result<bool> {
-    let before = &old.stat;
-    let directory = &real[..real.len() - paths::basename(real).len()];
-    let name = [directory, temporary_name().as_bytes(), b"\0"].concat();
-    let mode = before.st_mode as bun_sys::Mode & 0o7777;
-    let Ok(temporary) = Tmpfile::open(
-        Fd::cwd(),
-        ZBox::from_vec_with_nul(name),
-        O::RDWR | O::CREAT | O::EXCL | O::CLOEXEC,
-        mode,
-    ) else {
-        return Ok(false);
-    };
-    let file = &temporary.file;
-    let created = file.stat()?;
-    if (created.st_uid, created.st_gid) != (before.st_uid, before.st_gid) {
-        return Ok(false);
-    }
-    // The directory gives a new file its label and default ACL, normally the same ones it gave the old file.
-    #[cfg(unix)]
-    {
-        if old.attributes.is_none() || attributes(file) != old.attributes {
-            return Ok(false);
-        }
-    }
-    // Restore the bits that `umask` cleared.
-    if cfg!(unix) && created.st_mode as bun_sys::Mode & 0o7777 != mode {
-        bun_sys::fchmod(file.handle(), mode)?;
-    }
-    file.write_all(text)?;
-    let temporary = temporary.close();
-    if rename(&temporary, real).is_err() {
-        return Ok(false);
-    }
-    temporary.keep();
-    Ok(true)
-}
-
-/// Writes `text` at offset 0 of `file`. On failure, returns the error and the number of bytes already written.
-fn write_at_start(file: &File, text: &[u8]) -> Result<(), (bun_sys::Error, usize)> {
-    let mut bytes_written = 0;
-    while bytes_written < text.len() {
-        match bun_sys::pwrite(file.handle(), &text[bytes_written..], bytes_written as i64) {
-            Ok(0) => {
-                let error = bun_sys::Error::from_code(bun_sys::E::EIO, bun_sys::Tag::write);
-                return Err((error, bytes_written));
-            }
-            Ok(count) => bytes_written += count,
-            Err(error) => return Err((error, bytes_written)),
-        }
-    }
-    Ok(())
-}
-
-/// Overwrites the file at `real` with `text`. Truncates it to the new length only after all of `text` is written. If
-/// the write fails partway (disk full, quota, file size limit), restores the old text.
-fn overwrite(real: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
-    let flags = O::RDWR | O::CLOEXEC | O::NOFOLLOW;
-    let (file, old) = File::openat(Fd::cwd(), real, flags, 0)
-        .and_then(|file| file.read_to_end().map(|old| (file, old)))
-        .map_err(|error| describe(&error))?;
-    let truncate_to = |length: usize| bun_sys::ftruncate(file.handle(), length as i64);
-    let (error, bytes_written) = match write_at_start(&file, text) {
-        Ok(()) => match truncate_to(text.len()) {
-            Ok(()) => return Ok(()),
-            Err(error) => (error, text.len()),
-        },
-        Err(failed) => failed,
-    };
-    // Restore only the overwritten bytes. A file size limit also rejects rewriting existing bytes past the limit, and
-    // on macOS it rejects truncating to the file's current length if that is past the limit.
-    let restored = write_at_start(&file, &old[..bytes_written.min(old.len())])
-        .map_err(|(error, _)| error)
-        .and_then(|()| match bytes_written > old.len() {
-            true => truncate_to(old.len()),
-            false => Ok(()),
-        });
-    let mut why = describe(&error);
-    if restored.is_err() {
-        why.extend_from_slice(b". The file may be damaged: its old text could not be put back");
-    }
-    Err(why)
-}
-
-/// Replaces the text of the file at `real`, a native path with symlinks resolved. Renames a new file over it, so no
-/// reader sees partial text, if that preserves everything else about the file. Otherwise overwrites it in place, like
-/// ESLint and Prettier always do.
-fn write_through(real: &[u8], text: &[u8]) -> Result<(), Vec<u8>> {
-    let is_replaced = || -> bun_sys::Result<bool> {
-        // If you can't write a file, you shouldn't be able to replace it either.
-        let file = File::openat(Fd::cwd(), real, O::RDWR | O::CLOEXEC | O::NOFOLLOW, 0)?;
-        let before = Before {
-            stat: file.stat()?,
-            #[cfg(unix)]
-            attributes: attributes(&file),
-        };
-        // Windows can't rename over an open file.
-        drop(file);
-        // Renaming over one hard link would detach it from the others.
-        Ok(before.stat.st_nlink <= 1 && replace(real, text, &before)?)
-    };
-    match is_replaced() {
-        Ok(true) => Ok(()),
-        Ok(false) => overwrite(real, text),
-        Err(error) => Err(describe(&error)),
-    }
-}
-
 /// Returns the nearest directory, starting at `directory` and walking up, that contains `.git` or `.jj`. Ignore files
 /// use the same rule.
 fn find_repository_root(directory: &[u8]) -> Option<&[u8]> {
@@ -479,28 +328,26 @@ pub(crate) fn write_atomically(
     path: &[u8],
     text: &[u8],
 ) -> Result<(), Vec<u8>> {
-    let resolve = || {
+    let real = {
         let mut buffer = path_buffer_pool::get();
         bun_sys::realpath(&to_syscall_path(path), &mut buffer)
             .map(<[u8]>::to_vec)
-            .map_err(|error| describe(&error))
+            .map_err(|error| describe(&error))?
     };
-    let mut real = resolve();
-    let escapes = |real: &Vec<u8>| escapes_repository(cwd, path, real);
-    // When an open file is renamed over, NTFS moves it to a special directory. If another thread, which reached the file
-    // by a different path, replaces it after it was opened here, the real path points there or can't be determined.
-    // Resolving again finds the new file.
-    if cfg!(windows) && real.as_ref().map_or(true, escapes) {
-        real = resolve();
-    }
-    let real = real?;
-    if escapes(&real) {
+    if escapes_repository(cwd, path, &real) {
         return Err(ESCAPES_REPOSITORY.to_vec());
     }
     if !already_written.0.lock().insert(real.clone()) {
         return Ok(());
     }
-    write_through(&real, text)
+    bun_sys::overwrite(&real, text).map_err(|failed| match failed {
+        OverwriteError::NotOpened(error) | OverwriteError::NotWritten(error) => describe(&error),
+        OverwriteError::Damaged(error) => [
+            &describe(&error)[..],
+            b". The file may be damaged: its old text could not be put back",
+        ]
+        .concat(),
+    })
 }
 
 /// Returns the real path of `path`, where the file and some of its parent directories may not exist yet. A dangling

@@ -1,5 +1,5 @@
 use super::call_sites::{
-    expr_kind, find_module_printed_as_require, find_request_of_exports, is_free_common_js,
+    expr_kind, find_module_of_require_call, find_request_of_exports, is_free_common_js,
     is_free_name,
 };
 use super::parameters::{find_parameter_key_path, find_values_passed_for_pattern};
@@ -1669,7 +1669,7 @@ fn follow_each_side_once(
     };
     for bindings in (0..left.bindings).rev() {
         if is_free_common_js(hir, bound, e, CommonJsVariable::Require)
-            || find_module_printed_as_require(hir, bound, e).is_some()
+            || find_module_of_require_call(hir, bound, e).is_some()
         {
             return Some(OwnRequire::OfFile);
         }

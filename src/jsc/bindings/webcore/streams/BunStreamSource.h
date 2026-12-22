@@ -8,6 +8,7 @@
 #include "root.h"
 #include "StreamsForward.h"
 
+#include "JSReadableByteStreamController.h"
 #include "JSReadableStreamDefaultController.h"
 #include <JavaScriptCore/JSCast.h>
 #include <JavaScriptCore/JSInternalFieldObjectImpl.h>
@@ -63,12 +64,15 @@ public:
     JSC::JSObject* closer() const { return internalField(Field::Closer).get().getObject(); }
     JSC::JSValue drainValue() const { return internalField(Field::DrainValue).get(); }
     JSReadableStreamDefaultController* controller() const { return dynamicDowncast<JSReadableStreamDefaultController>(internalField(Field::Controller).get()); }
+    bool hasController() const { return internalField(Field::Controller).get().isCell(); }
+    // A BYOB reader was asked for. The source writes into the buffers of its reads.
+    JSReadableByteStreamController* byteController() const { return dynamicDowncast<JSReadableByteStreamController>(internalField(Field::Controller).get()); }
 
     void setHandle(JSC::VM& vm, JSC::JSValue v) { internalField(Field::Handle).set(vm, this, v); }
     void setPendingView(JSC::VM& vm, JSC::JSValue v) { internalField(Field::PendingView).set(vm, this, v); }
     void setCloser(JSC::VM& vm, JSC::JSValue v) { internalField(Field::Closer).set(vm, this, v); }
     void setDrainValue(JSC::VM& vm, JSC::JSValue v) { internalField(Field::DrainValue).set(vm, this, v); }
-    void setController(JSC::VM& vm, JSReadableStreamDefaultController* c) { internalField(Field::Controller).set(vm, this, c); }
+    void setController(JSC::VM& vm, JSC::JSCell* c) { internalField(Field::Controller).set(vm, this, c); }
 
     void clearHandle(JSC::VM& vm) { internalField(Field::Handle).set(vm, this, JSC::jsUndefined()); }
     void clearPendingView(JSC::VM& vm) { internalField(Field::PendingView).set(vm, this, JSC::jsUndefined()); }
@@ -83,6 +87,8 @@ public:
     bool m_usesFirstSlab : 1 { false };
     // #closed
     bool m_closed : 1 { false };
+    // A pull for a default controller is under way. It fills the pending view, also if a byte controller takes over meanwhile.
+    bool m_fillsPendingView : 1 { false };
     // Body.textStream(): each pulled byte span is UTF-8-decoded before enqueue.
     bool m_textMode : 1 { false };
     Bun::WebStreams::StreamingUTF8DecodeState m_textState;

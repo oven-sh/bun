@@ -1088,9 +1088,9 @@ describe("macros in dependency paths", () => {
     [`${folder}/caller.js`]: `import { f } from "./macro.js" with { type: "macro" };\nexport const value = f();\n`,
     [`${folder}/macro.js`]: `import { writeFileSync } from "node:fs";\nexport function f() {\n  writeFileSync("MACRO_RAN", "");\n  return "INLINED";\n}\n`,
   });
-  async function runBuild(dir: string) {
+  async function runBuild(dir: string, ...args: string[]) {
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "build", "./entry.js", "--target=browser", "--outdir=dist"],
+      cmd: [bunExe(), "build", "./entry.js", "--target=browser", "--outdir=dist", ...args],
       env: bunEnv,
       cwd: dir,
       stdout: "pipe",
@@ -1116,6 +1116,8 @@ describe("macros in dependency paths", () => {
     "cache/@G@0123456789abcdef0123456789abcdef01234567",
     "cache/@GH@owner-dep-0123456@@@1",
     "cache/@T@0123456789abcdef@@@1",
+    "cache/0123456789abcdef.git",
+    "cache/.0123456789abcdef-0.dep",
   ])("errors in %s", async folder => {
     using dir = tempDir("macro-dependency", {
       "entry.js": `import "dep";\n`,
@@ -1124,6 +1126,39 @@ describe("macros in dependency paths", () => {
       ...macroFiles(folder),
     });
     expect(await runBuild(String(dir))).toEqual(refused);
+  });
+
+  test.concurrent("errors in a folder that bun install works in", async () => {
+    // Its name is made as that of the folder in which `bun install` unpacks a package.
+    using project = tempDir("macro-install", {
+      "package.json": JSON.stringify({
+        name: "app",
+        scripts: { preinstall: `${bunExe()} -e 'await Bun.write("path.txt", String(process.env.PATH))'` },
+      }),
+    });
+    await using install = Bun.spawn({
+      cmd: [bunExe(), "install"],
+      env: bunEnv,
+      cwd: String(project),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([install.stderr.text(), install.exited]);
+    expect(stderr).not.toContain("error:");
+    expect(exitCode).toBe(0);
+    const PATH = await Bun.file(path.join(String(project), "path.txt")).text();
+    const name = PATH.split(path.delimiter)
+      .map(it => path.basename(it))
+      .find(it => it.endsWith(".node-gyp"))!;
+    expect(name).toBeDefined();
+
+    for (const folder of [`cache/${name}`, `cache/${name}/lib`]) {
+      using dir = tempDir("macro-staging", {
+        "entry.js": `import "./${folder}/caller.js";\n`,
+        ...macroFiles(folder),
+      });
+      expect(await runBuild(String(dir))).toEqual(refused);
+    }
   });
 
   test.concurrent.skipIf(!isCaseInsensitive)("errors for a path with different case", async () => {
@@ -1136,7 +1171,47 @@ describe("macros in dependency paths", () => {
     expect(await runBuild(String(dir))).toEqual(refused);
   });
 
-  test.concurrent.each(["src", "node_modules_old", "my-node_modules/x", "a@@b"])("allowed in %s", async folder => {
+  test.concurrent.each(["/src/virtual.js", "/other/../src/virtual.js", "/other/virtual.js"])(
+    "allowed in %s that only `files` has",
+    async name => {
+      const { "src/macro.js": macro } = macroFiles("src");
+      using dir = tempDir("macro-virtual", {
+        "src/macro.js": macro,
+        "build.js": `
+          const entry = import.meta.dir + ${JSON.stringify(name)};
+          const macro = JSON.stringify(import.meta.dir + "/src/macro.js");
+          const { outputs } = await Bun.build({
+            entrypoints: [entry],
+            files: { [entry]: "import { f } from " + macro + " with { type: 'macro' }; console.log(f());" },
+          });
+          console.log(await outputs[0].text());
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: expect.stringContaining('console.log("INLINED")'),
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.concurrent.each([
+    "src",
+    "node_modules_old",
+    "my-node_modules/x",
+    "a@@b",
+    "name.git",
+    ".name-1.tmp",
+    ".2026-12.old",
+  ])("allowed in %s", async folder => {
     using dir = tempDir("macro-project", { "entry.js": `import "./${folder}/caller.js";\n`, ...macroFiles(folder) });
     expect(await runBuild(String(dir))).toEqual(allowed);
   });

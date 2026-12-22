@@ -70,6 +70,13 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
     }
 
+    /// uWS counts the bytes while it owns the connection, and can close it after the handle has let go of it.
+    pub(crate) fn detach_with_byte_counts(&self) {
+        self.bytes_read.set(self.total_bytes_read());
+        self.bytes_written.set(self.total_bytes_written());
+        self.socket.detach();
+    }
+
     /// The bytes that the kernel hasn't taken yet, sealed TLS records too. uWS and the response that has the connection hold them while uWS owns it.
     pub(crate) fn write_queue_size(&self) -> u64 {
         let socket = self.socket.get();
@@ -304,11 +311,7 @@ pub(crate) extern "C" fn Bun__NodeHTTPSocket__addBytesWritten(
 /// uWS closed the connection and is about to free the `us_socket_t`. JavaScript hears of it in `onClose`.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__NodeHTTPSocket__forgetConnection(handle: &SocketHandleRef) {
-    with_handle!(handle, |this| {
-        this.bytes_read.set(this.total_bytes_read());
-        this.bytes_written.set(this.total_bytes_written());
-        this.socket.detach()
-    })
+    with_handle!(handle, |this| this.detach_with_byte_counts())
 }
 
 /// The WebSocket that `become_web_socket` made of the connection closed.

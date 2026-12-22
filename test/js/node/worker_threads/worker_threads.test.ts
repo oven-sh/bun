@@ -371,6 +371,91 @@ describe("execArgv option", async () => {
     await run('["--no-warnings"]', '["--no-warnings"]\n');
   });
   // TODO(@190n) get our handling of non-string array elements in line with Node's
+
+  describe("--require, -r and --import", () => {
+    const note = (name: string) => `(globalThis.loaded ??= []).push("${name}");`;
+    const files = {
+      "a.cjs": note("a.cjs"),
+      "b.cjs": note("b.cjs"),
+      "c.mjs": `await new Promise(resolve => setTimeout(resolve, 1)); ${note("c.mjs")}`,
+      "throws.cjs": "throw new Error('from the preload');",
+      "exits.cjs": "process.exit(7);",
+      "worker.mjs": `import { parentPort } from "node:worker_threads"; parentPort.postMessage(globalThis.loaded ?? []);`,
+      "main.cjs": `
+        const { Worker } = require("node:worker_threads");
+        new Worker("./worker.mjs", { execArgv: process.execArgv }).on("message", loaded => console.log(loaded.join()));
+      `,
+    };
+    const start = (dir: string, words: string[]) => {
+      const execArgv = words.map(word => word.replace("$", dir.replaceAll("\\", "/")));
+      return new Worker(join(dir, "worker.mjs"), { execArgv });
+    };
+
+    it.each<[string[], string[]]>([
+      [["--require", "$/a.cjs"], ["a.cjs"]],
+      [["--require=$/a.cjs"], ["a.cjs"]],
+      [
+        ["-r", "$/b.cjs", "-r", "$/a.cjs"],
+        ["b.cjs", "a.cjs"],
+      ],
+      [["--import", "$/c.mjs"], ["c.mjs"]],
+      [["--import=file://$/a.cjs"], ["a.cjs"]],
+      [
+        ["--import", "$/c.mjs", "-r", "$/a.cjs"],
+        ["a.cjs", "c.mjs"],
+      ],
+      [["--no-warnings", "--conditions", "some", "--import", "$/a.cjs"], ["a.cjs"]],
+      [["--", "-r", "$/a.cjs"], []],
+      [[], []],
+    ])("%j", async (execArgv, expected) => {
+      using dir = tempDir("worker-exec-argv", files);
+      const worker = start(String(dir), execArgv);
+      const exited = once(worker, "exit");
+      expect(await once(worker, "message")).toEqual([expected]);
+      expect(await exited).toEqual([0]);
+    });
+
+    it("an error in the file is the Worker's", async () => {
+      using dir = tempDir("worker-exec-argv-error", files);
+      for (const [file, message] of [
+        ["throws.cjs", "from the preload"],
+        ["missing.cjs", "missing.cjs"],
+      ]) {
+        const worker = start(String(dir), ["-r", "$/" + file]);
+        const exited = new Promise(resolve => worker.on("exit", resolve));
+        const [error] = await once(worker, "error");
+        expect(error.message).toContain(message);
+        expect(await exited).toBe(1);
+      }
+    });
+
+    it("process.exit() in the file ends the Worker", async () => {
+      using dir = tempDir("worker-exec-argv-exit", files);
+      expect(await once(start(String(dir), ["-r", "$/exits.cjs"]), "exit")).toEqual([7]);
+    });
+
+    it.each([[["--require"]], [["-r", "--no-warnings"]], [["--import"]]])("%j lacks its file", execArgv => {
+      expect(() => new Worker("", { eval: true, execArgv })).toThrow(
+        expect.objectContaining({
+          code: "ERR_WORKER_INVALID_EXEC_ARGV",
+          message: `Initiated Worker with invalid execArgv flags: ${execArgv[0]} requires an argument`,
+        }),
+      );
+    });
+
+    it("process.execArgv can be handed on", async () => {
+      using dir = tempDir("worker-exec-argv-handed-on", files);
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--import", "./c.mjs", "-r", "./a.cjs", "main.cjs"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "a.cjs,c.mjs\n", stderr: "", exitCode: 0 });
+    });
+  });
 });
 
 test("node:net autoSelectFamily defaults are per thread", async () => {
@@ -3583,4 +3668,22 @@ test("a ShadowRealm in a worker can import node:worker_threads", async () => {
 
   expect(stdout).toBe("true\n");
   expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  ["uncaughtException", `throw new Error("oops");`],
+  ["uncaughtException", `setImmediate(() => { throw new Error("oops"); });`],
+  ["unhandledRejection", `Promise.reject(new Error("oops"));`],
+])("an '%s' listener of a worker that a test started is called: %s", async (event, body) => {
+  const worker = new Worker(
+    `const { parentPort } = require("node:worker_threads");
+     process.on(${JSON.stringify(event)}, error => parentPort.postMessage(error.message));
+     ${body}`,
+    { eval: true },
+  );
+  const events: unknown[] = [];
+  worker.on("message", message => events.push(["message", message]));
+  worker.on("error", error => events.push(["error", error.message]));
+  const [code] = await once(worker, "exit");
+  expect({ events, code }).toEqual({ events: [["message", "oops"]], code: 0 });
 });

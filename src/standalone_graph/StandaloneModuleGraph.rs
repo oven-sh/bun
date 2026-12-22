@@ -2602,13 +2602,12 @@ pub(crate) fn inject(
             }
         };
 
-        // From the template's bytes: every executable for Windows, and a trimmed one, for ELF if it has compiled code.
+        // From the template's bytes: every executable for Windows, and every trimmed one. A copy would be overwritten from its first byte.
         let is_written_whole = match target.os {
             CompileTargetOs::Windows => true,
-            CompileTargetOs::Linux | CompileTargetOs::Freebsd => {
-                additions.trims() && additions.has_code
+            CompileTargetOs::Linux | CompileTargetOs::Freebsd | CompileTargetOs::Mac => {
+                additions.trims()
             }
-            CompileTargetOs::Mac => additions.trims(),
             _ => false,
         };
         if !is_written_whole && let Err(e) = bun_sys::copy_file(template.fd(), cloned_executable_fd)
@@ -2758,7 +2757,7 @@ pub(crate) fn inject(
                 false => MappedFile::open(self_exe),
             };
             #[cfg(target_os = "linux")]
-            let written_from_cut_mapping = match additions.trims() && additions.has_code {
+            let written_from_cut_mapping = match additions.trims() {
                 true => MappedFile::open(self_exe),
                 false => None,
             }
@@ -2772,6 +2771,7 @@ pub(crate) fn inject(
                     None,
                     payload,
                     additions.symbols,
+                    additions.makes_template(),
                 ))
             });
             #[cfg(not(target_os = "linux"))]
@@ -2791,13 +2791,10 @@ pub(crate) fn inject(
                     }),
                     payload,
                     additions.symbols,
+                    additions.makes_template(),
                 )
             } else {
-                let template = if additions.has_code {
-                    bun_sys::File::read_from(Fd::cwd(), self_exe.as_bytes())
-                } else {
-                    bun_sys::File::borrow(&cloned_executable_fd).read_to_end()
-                };
+                let template = bun_sys::File::read_from(Fd::cwd(), self_exe.as_bytes());
                 let mut input_bytes = match template {
                     Ok(b) => b,
                     Err(err) => {
@@ -2814,6 +2811,7 @@ pub(crate) fn inject(
                     None,
                     payload,
                     additions.symbols,
+                    additions.makes_template(),
                 )
             };
 

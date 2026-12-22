@@ -39,7 +39,7 @@ fn list_to_stmts<'a>(list: StmtList<'a>) -> StmtNodeList {
 // a direct `impl P` block. The 30+ per-variant `s_*` helpers are private; only
 // `visit_and_append_stmt` is surfaced. Full draft body preserved under  mod _draft below.
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     pub(crate) fn visit_and_append_stmt(&mut self, stmts: &mut StmtList<'a>, stmt: &mut Stmt) {
         // Statements nest arbitrarily deep (e.g. hundreds of `{` blocks), and each
         // level stacks a `visit_stmts` + `s_*` frame, so guard here like
@@ -189,7 +189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Silently strip exports of non-local symbols in TypeScript, since
                     // those likely correspond to type-only exports. But report exports of
                     // non-local symbols as errors in JavaScript.
-                    if !TYPESCRIPT {
+                    if !p.options.ts {
                         let r = js_lexer::range_of_identifier(p.source, items[i].name.loc);
                         p.log().add_range_error_fmt(
                             Some(p.source),
@@ -219,7 +219,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Silently strip exports of non-local symbols in TypeScript, since
                     // those likely correspond to type-only exports. But report exports of
                     // non-local symbols as errors in JavaScript.
-                    if !TYPESCRIPT {
+                    if !p.options.ts {
                         let r = js_lexer::range_of_identifier(p.source, items[i].name.loc);
                         p.log().add_range_error_fmt(
                             Some(p.source),
@@ -270,7 +270,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ReplaceableExport::Replace(_) => {
                 // In TypeScript, `declare_symbol` lets a declaration replace an import with the same name.
                 // Report a conflict here instead.
-                if TYPESCRIPT
+                if p.options.ts
                     && let Some(import) = p
                         .current_scope
                         .get_member_with_hash(alias, js_ast::Scope::get_member_hash(alias))
@@ -471,7 +471,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 // Discard type-only export default statements
-                if TYPESCRIPT {
+                if p.options.ts {
                     if let js_ast::ExprData::EIdentifier(ident) = expr.data {
                         if !ident.ref_.is_source_contents_slice() {
                             let symbol = &p.symbols[ident.ref_.inner_index() as usize];
@@ -851,11 +851,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         let open_parens_loc = data.func.open_parens_loc;
         let this_expr_count_before = p.this_expr_count;
+        // A later case can call the function without the declarations of this one.
+        let mut constants = Vec::new();
+        if p.const_values.count() > 0
+            && p.fn_or_arrow_data_visit.scope_of_switch == Some(p.current_scope.loc)
+        {
+            let names: Vec<Ref> = (p.current_scope.members.values())
+                .map(|it| it.ref_)
+                .collect();
+            for name in names {
+                p.take_const_value(name, &mut constants);
+            }
+        }
         data.func = p.visit_func(
             core::mem::take(&mut data.func),
             open_parens_loc,
             Form::Declaration,
         );
+        for (ref_, value) in constants {
+            p.const_values.put(ref_, value);
+        }
         p.in_deleted_export = original_in_deleted;
         p.react_compiler_candidate_name = None;
         let hook_calls = p.react_refresh.replace_hook_calls(prev_hook_calls);
@@ -1260,7 +1275,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 None => data.label = None,
             }
         } else if !p.fn_or_arrow_data_visit.is_inside_loop
-            && !p.fn_or_arrow_data_visit.is_inside_switch
+            && p.fn_or_arrow_data_visit.scope_of_switch.is_none()
         {
             let r = js_lexer::range_of_identifier(p.source, stmt.loc);
             p.log()
@@ -1401,6 +1416,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let is_super_call = (data.value.data.e_call())
             .is_some_and(|call| matches!(call.target.data, js_ast::ExprData::ESuper(_)));
         p.visit_expr(&mut data.value);
+        p.clear_assigned_value(&mut data.value);
         if is_super_call && p.current_scope.kind == js_ast::scope::Kind::FunctionBody {
             p.fn_only_data_visit.is_this_possibly_uninitialized = false;
         }
@@ -1883,6 +1899,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
             p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
             p.visit_loop_head(|p| p.visit_expr(&mut data.value));
+            if let StmtData::SExpr(target) = data.init.data {
+                p.make_implicit_globals_of_loop(&target.value, &mut data.value);
+            }
             data.body = p.visit_loop_body(data.body);
 
             // Check for a variable initializer
@@ -1927,6 +1946,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
         p.visit_loop_head(|p| p.visit_for_loop_init(data.init, true));
         p.visit_loop_head(|p| p.visit_expr(&mut data.value));
+        if let StmtData::SExpr(target) = data.init.data {
+            p.make_implicit_globals_of_loop(&target.value, &mut data.value);
+        }
         data.body = p.visit_loop_body(data.body);
 
         if let StmtData::SLocal(_) = data.init.data {
@@ -2104,16 +2126,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         for stmt in stmts {
             if let StmtData::SLocal(local) = stmt.data {
                 for decl in local.decls.iter() {
-                    if let B::B::BIdentifier(id) = decl.binding.data
-                        && self.symbols[id.r#ref.inner_index() as usize].kind
-                            == js_ast::symbol::Kind::Constant
-                        && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&id.r#ref)
-                    {
-                        self.build_time_values.put(ref_, value);
-                        taken.push((ref_, value));
+                    if let B::B::BIdentifier(id) = decl.binding.data {
+                        self.take_const_value(id.r#ref, taken);
                     }
                 }
             }
+        }
+    }
+
+    fn take_const_value(&mut self, name: Ref, taken: &mut Vec<(Ref, Expr)>) {
+        if self.symbols[name.inner_index() as usize].kind == js_ast::symbol::Kind::Constant
+            && let Some((ref_, value)) = self.const_values.fetch_swap_remove(&name)
+        {
+            self.build_time_values.put(ref_, value);
+            taken.push((ref_, value));
         }
     }
 
@@ -2136,8 +2162,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut lowered_using = false;
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, data.body_loc);
-            let old_is_inside_switch = p.fn_or_arrow_data_visit.is_inside_switch;
-            p.fn_or_arrow_data_visit.is_inside_switch = true;
+            let old_scope_of_switch =
+                (p.fn_or_arrow_data_visit.scope_of_switch).replace(data.body_loc);
 
             // Which cases are dead depends on all of the values, so those come first
             let mut liveness = Vec::new();
@@ -2186,7 +2212,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             for (ref_, value) in constants {
                 p.const_values.put(ref_, value);
             }
-            p.fn_or_arrow_data_visit.is_inside_switch = old_is_inside_switch;
+            p.fn_or_arrow_data_visit.scope_of_switch = old_scope_of_switch;
             p.hoist_functions_in_cases(cases);
 
             if p.options.features.minify_syntax && p.options.features.dead_code_elimination {

@@ -68,6 +68,8 @@ public:
     // Body.textStream(): the native source adapter decodes each chunk as UTF-8
     // text before enqueue.
     bool m_nativeTextMode : 1 { false };
+    // Made by Bun for a body without bytes, so it has no native source.
+    bool m_isEmptyNativeStream : 1 { false };
     // Rust's `BodyFacts` for the bytes of a Request or Response body. tee() copies them to both branches.
     uint8_t m_bodyFacts { 0 };
 
@@ -108,8 +110,12 @@ public:
     {
         if (m_bunMode == BunStreamMode::Default) [[likely]]
             return;
-        materializeSlow(globalObject);
+        materializeSlow(globalObject, NativeControllerKind::Default);
     }
+    // Made by Bun for a Blob, a file, a pipe or a body: a BYOB reader can have it.
+    bool isNativeByteStream() const { return m_isEmptyNativeStream || (m_nativePtr && !m_nativeTextMode); }
+    // As materializeIfNeeded, for a BYOB reader of a native stream.
+    void materializeForBYOB(JSC::JSGlobalObject* globalObject) { materializeSlow(globalObject, NativeControllerKind::Byte); }
     // For a consumer whose contract reports a source failure through the stream: a failed start is not thrown.
     void materializeOrError(JSC::JSGlobalObject*);
 
@@ -149,7 +155,7 @@ public:
 private:
     JSReadableStream(JSC::VM&, JSC::Structure*);
     void finishCreation(JSC::VM&);
-    void materializeSlow(JSC::JSGlobalObject*);
+    void materializeSlow(JSC::JSGlobalObject*, NativeControllerKind);
 };
 
 using JSReadableStreamConstructor = JSStreamConstructor<JSReadableStream>;

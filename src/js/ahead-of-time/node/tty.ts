@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tty.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 339e01857508388db1480bc1a8971d37749dfb33055b001e967b660853e6880b.
+// Written against that file with the SHA-256 4f92e0ccc0d8d7ffbfd6593fab2bb971e1d22f4166fe1d1ca7a76f727e52fc9c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 // Hardcoded module "node:tty"
 
@@ -7,42 +7,21 @@
 // import it just to call `isatty`. In that case, `node:stream` is not needed.
 
 const {
-  setRawMode: ttySetMode,
   isatty,
   getWindowSize: _getWindowSize,
-  rawModeStateSize,
 }: {
-  /** The errno, or 0. */
-  setRawMode(fd: number | null, flag: boolean, state: Uint8Array): number;
   isatty(fd: unknown): boolean;
   /** Fills `size` with [columns, rows]. */
   getWindowSize(fd: number | null, size: number[]): boolean;
-  rawModeStateSize: number;
 } = $cpp("ProcessBindingTTYWrap.cpp", "createBunTTYFunctions");
 
 const { validateInteger } = require("internal/validators");
-
-// libuv stores the mode and the saved termios on each uv_tty_t, so a stream
-// going back to cooked never disturbs another one on the same terminal. Keep
-// that state per ReadStream rather than per process.
-const kRawModeState = Symbol("rawModeState");
 
 type Environment = Record<string, string | undefined>;
 type DoneCallback = (error?: Error | null) => void;
 
 declare global {
   namespace $Node {
-    interface TTYReadStream extends ReadStream {
-      isRaw: boolean;
-      isTTY: boolean;
-      /** On `process.stdin`, which is a native readable. */
-      $bunNativePtr?: $Bindgen.FileInternalReadableStreamSource;
-      [kRawModeState]?: Uint8Array;
-      ref(): this;
-      unref(): this;
-      setRawMode(flag: boolean): this;
-    }
-
     interface TTYWriteStream extends WriteStream {
       columns: number | undefined;
       rows: number | undefined;
@@ -58,80 +37,6 @@ declare global {
     }
   }
 }
-
-function ReadStream(this: $Node.TTYReadStream, fd: number | null): void {
-  if (!(this instanceof ReadStream)) {
-    return new ReadStream(fd) as any;
-  }
-  require("internal/fs/streams").ReadStream.$apply(this, ["", { fd }]);
-  this.isRaw = false;
-  // Only set isTTY to true if the fd is actually a TTY
-  this.isTTY = isatty(fd);
-}
-
-// The class stands below fs.ReadStream, and internal/fs/streams loads node:stream. So it is put there when it is first read.
-function setUpReadStream() {
-  $toClass(ReadStream, "ReadStream", require("internal/fs/streams").ReadStream);
-  Object.defineProperty(ReadStream, "prototype", prototypeOfReadStream);
-  return ReadStream;
-}
-
-const prototypeOfReadStream = {
-  get() {
-    const Prototype = Object.create(require("internal/fs/streams").ReadStream.prototype);
-
-    // Add ref/unref methods to make tty.ReadStream behave like Node.js
-    // where TTY streams have socket-like behavior
-    Prototype.ref = function (this: $Node.TTYReadStream) {
-      // Get the underlying native stream source if available
-      const source = this.$bunNativePtr;
-      if (source?.updateRef) {
-        source.updateRef(true);
-      }
-      return this;
-    };
-
-    Prototype.unref = function (this: $Node.TTYReadStream) {
-      // Get the underlying native stream source if available
-      const source = this.$bunNativePtr;
-      if (source?.updateRef) {
-        source.updateRef(false);
-      }
-      return this;
-    };
-
-    Prototype.setRawMode = function (this: $Node.TTYReadStream, flag: boolean) {
-      flag = !!flag;
-
-      if (process.platform === "win32" && this.fd !== 0) {
-        this.emit("error", new Error("setRawMode failed because it was called on something that is not a TTY"));
-        return this;
-      }
-
-      const state = (this[kRawModeState] ??= new Uint8Array(rawModeStateSize));
-      const err = ttySetMode(this.fd, flag, state);
-      if (err) {
-        this.emit("error", new Error("setRawMode failed with errno: " + err));
-        return this;
-      }
-
-      this.isRaw = flag;
-
-      return this;
-    };
-
-    Prototype._destroy = function (this: $Node.TTYReadStream, err: Error | null, cb: DoneCallback) {
-      if (isStdio(this.fd)) return cb(err);
-      require("internal/fs/streams").ReadStream.prototype._destroy.$call(this, err, cb);
-    };
-
-    Object.defineProperty(ReadStream, "prototype", { value: Prototype });
-
-    return Prototype;
-  },
-  enumerable: true,
-  configurable: true,
-};
 
 type Self = $Node.TTYWriteStream;
 function WriteStream(this: Self, fd: number): void {
@@ -252,12 +157,15 @@ function isStdio(fd: number | null) {
 
 function materializeReadStream<T>(value: T): T {
   Reflect.defineProperty(tty, "ReadStream", { value, writable: true, configurable: true });
+  require("internal/tty/read_stream").setClassOfProgram(() => tty.ReadStream);
   return value;
 }
 
 const tty = {
   get ReadStream() {
-    return materializeReadStream(setUpReadStream());
+    const { getReadStream, setTerminalLoader } = require("internal/tty/read_stream");
+    setTerminalLoader(() => require("internal/tty/terminal"));
+    return materializeReadStream(getReadStream());
   },
   set ReadStream(value) {
     materializeReadStream(value);

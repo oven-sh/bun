@@ -192,6 +192,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.class_members_by_name.is_on = true;
         let answered_lowering = std::mem::replace(&mut self.answers_lowering, true);
+        self.first_instantiation_count = 0;
         let (memo_of_checker, arena) = self.aot_answers.take();
         let closed_cycles_before = self.closed_cycle_count();
         let union_members_compared_before = self.union_members_compared();
@@ -224,6 +225,7 @@ impl<'p, 's> Checker<'p, 's> {
         let memo_of_checker = unsafe { memo_of_checker.outliving_its_borrow() };
         self.aot_answers.put_back(memo_of_checker, arena);
         self.answers_lowering = answered_lowering;
+        self.first_instantiation_count = 0;
         self.reads_types_alone = read_types_alone;
         answer
     }
@@ -255,6 +257,11 @@ impl Drop for Queries<'_, '_, '_> {
 impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     pub fn is_discarded(&self) -> bool {
         self.c.was_discarded()
+    }
+
+    #[cfg(any(test, feature = "test_support"))]
+    pub fn instantiations_computed(&self) -> u64 {
+        self.c.instantiations_computed
     }
 
     pub fn note_idle(&mut self) {

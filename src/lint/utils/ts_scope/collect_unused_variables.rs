@@ -1239,6 +1239,21 @@ fn is_followed_by_rest(property: PatProp<'_>) -> bool {
     )
 }
 
+/// True if `pat` is in a property of an object pattern that ends with a rest element, at any depth. Without that property its
+/// value would be in the rest element.
+pub fn keeps_value_out_of_rest(pat: Pat<'_>) -> bool {
+    let mut node = Node::Pat(pat);
+    loop {
+        match node {
+            Node::PatProp(property) if !property.is_rest() && is_followed_by_rest(property) => {
+                return true;
+            }
+            Node::Pat(_) | Node::PatProp(_) | Node::PatElem(_) => node = node.parent(),
+            _ => return false,
+        }
+    }
+}
+
 /// `no-unused-vars`' `hasRestSibling(id.parent)`, for the identifier of a definition (a `Node::Pat`) or of a reference
 /// (`reference.node()`): it's a property of an object pattern that ends with a rest element.
 pub fn has_rest_sibling(id: Node<'_>) -> bool {

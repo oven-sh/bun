@@ -179,6 +179,8 @@ export const usePsk = b.fn({ args: { socket: SocketHandle, identityHint: b.strin
 export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
+/** Windows only: whether the peer has not acknowledged all that was written. `send()` takes any number of bytes at once there. */
+export const hasUndeliveredOutput = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f64 });
 
 // `bun:internal-for-testing`

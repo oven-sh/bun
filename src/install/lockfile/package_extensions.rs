@@ -193,7 +193,7 @@ fn is_supported_specifier(literal: &[u8]) -> bool {
     let tag = VersionTag::infer(trimmed);
     match tag {
         VersionTag::Npm | VersionTag::DistTag | VersionTag::Git | VersionTag::Github => {}
-        VersionTag::Tarball if dependency::is_remote_tarball(trimmed) => {}
+        VersionTag::Tarball if dependency::is_http_url(trimmed) => {}
         _ => return false,
     }
     dependency::parse_with_tag(
@@ -271,10 +271,10 @@ impl PackageExtensions {
         self.rules.is_empty() && self.applied.is_empty()
     }
 
-    /// Returns true if a rule adds a dependency that is written as `specifier`.
-    pub(crate) fn has_specifier(&self, specifier: &[u8]) -> bool {
+    /// Returns true if a rule adds a dependency whose specifier `matches` accepts.
+    pub(crate) fn any_specifier(&self, matches: impl Fn(&[u8]) -> bool) -> bool {
         (self.rules.iter().flat_map(|rule| &rule.edges))
-            .any(|edge| dependency::trim_literal(&edge.literal) == specifier)
+            .any(|edge| matches(dependency::trim_literal(&edge.literal)))
     }
 
     pub(crate) fn parse(

@@ -68,6 +68,38 @@ describe("node:test", () => {
     });
   });
 
+  test("should run the tests of a module that a test imports", async () => {
+    const { exitCode, stdout, stderr } = await runTests(["32-imports-modules-with-tests.js"]);
+    expect(stdout.split("\n").filter(line => line.startsWith("> "))).toEqual([
+      "> test of an imported module",
+      "> test in a suite of an imported module",
+      "> test that imports a module with tests > test that a function of an imported module declares",
+      "> test that imports a module with tests > test of an imported CommonJS module",
+      "> test that imports a module with tests > test of an imported CommonJS module",
+      "> after the import",
+      "> test with subtests that import > subtest that imports > imported",
+      "> test with subtests that import > suite > nested > imported",
+      "> test with subtests that import > imported",
+    ]);
+    expect({ exitCode, stderr }).toMatchObject({
+      exitCode: 0,
+      stderr: expect.stringContaining("0 fail"),
+    });
+  });
+
+  test("should not make a subtest of what a timer or a promise from the top level declares", async () => {
+    const { exitCode, stdout, stderr } = await runTests(["35-declared-by-no-test.js"]);
+    const refused = (name: string) => `Cannot call ${name}() inside a test. Call it inside describe() instead.`;
+    expect(stdout.split("\n").filter(line => line.startsWith("> "))).toEqual([
+      `> test from a promise: ${refused("test")}`,
+      `> describe from a promise: ${refused("describe")}`,
+      `> test from a timer: ${refused("test")}`,
+      `> describe from a timer: ${refused("describe")}`,
+    ]);
+    expect(stderr).toContain(" 1 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("should run before hooks created on a running test once and validate hook options", async () => {
     const { exitCode, stderr } = await runTests(["06-hook-semantics.js"]);
     expect(stderr).toContain("4 pass");
@@ -135,6 +167,25 @@ describe("node:test", () => {
   test("should forward Infinity and finite timeouts so they override the runner default", async () => {
     const { exitCode, stderr } = await runTests(["11-timeout-overrides.js"], {}, ["--timeout", "100"]);
     expect(stderr).toContain("2 pass");
+    expect({ exitCode, stderr }).toMatchObject({
+      exitCode: 0,
+      stderr: expect.stringContaining("0 fail"),
+    });
+  });
+
+  test("before() and after() with a timeout of their own override the runner default", async () => {
+    const { exitCode, stdout, stderr } = await runTests(["33-hook-timeouts.js"], {}, ["--timeout", "100"]);
+    expect(stdout).toContain("before, before without a limit, before in a suite, test, after in a suite");
+    expect(stderr).toContain("1 pass");
+    expect({ exitCode, stderr }).toMatchObject({
+      exitCode: 0,
+      stderr: expect.stringContaining("0 fail"),
+    });
+  });
+
+  test("before() with a timeout below the runner default may block for longer", async () => {
+    const { exitCode, stderr } = await runTests(["34-hook-blocks-past-its-timeout.js"], {}, ["--timeout", "60000"]);
+    expect(stderr).toContain("1 pass");
     expect({ exitCode, stderr }).toMatchObject({
       exitCode: 0,
       stderr: expect.stringContaining("0 fail"),

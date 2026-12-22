@@ -1,7 +1,8 @@
-use super::declarations::scope_boundary;
 use super::has_simple_parameter_list;
-use crate::atom::Atom;
-use crate::bind::{BoundBuilder, BoundIn, Decl, FnOwner, Parent, PatParent, ScopeId, SymbolId};
+use crate::atom::{Atom, known};
+use crate::bind::{
+    BoundBuilder, BoundIn, Decl, FnOwner, Parent, PatParent, ScopeId, ScopeKind, SymbolId,
+};
 use crate::hir::*;
 use smallvec::SmallVec;
 
@@ -173,14 +174,41 @@ pub(super) fn creates_binding(hir: &File<'_>, bound: &BoundBuilder, decl: Decl) 
     }
 }
 
-fn is_strict_scope(hir: &File<'_>, bound: &BoundBuilder, mut scope: ScopeId) -> bool {
+/// What ends a labeled function with its statement. In other modules Bun declares it in the scope around the label, though modules are strict code.
+fn is_strict_by_directive_or_class(
+    hir: &File<'_>,
+    bound: &BoundBuilder,
+    mut scope: ScopeId,
+) -> bool {
     while scope.is_some() {
-        if let (_, Some(is_strict)) = scope_boundary(hir, bound.scopes[scope.idx()].kind) {
-            return is_strict;
+        match bound.scopes[scope.idx()].kind {
+            ScopeKind::File => {
+                let mut directives = hir.directives(hir.body);
+                return directives.any(|directive| directive.1 == known::use_strict);
+            }
+            ScopeKind::Fn(f) if !hir[f].is_strict() => return false,
+            ScopeKind::Fn(f) if hir.has_use_strict_directive(hir[f].body) => return true,
+            ScopeKind::Class(_) => return true,
+            ScopeKind::Module(m) if hir.is_strict_namespace(m) => return true,
+            _ => {}
         }
         scope = bound.runtime_parent_scope(hir, scope);
     }
     false
+}
+
+pub(super) fn is_labeled_function(hir: &File<'_>, bound: &BoundBuilder, decl: Decl) -> bool {
+    let Decl::Fn(f) = decl else {
+        return false;
+    };
+    let FnOwner::Stmt(statement) = bound.fns[f.idx()].owner else {
+        return false;
+    };
+    matches!(
+        bound.parent_of_stmt(statement),
+        Parent::Stmt(parent)
+            if parent.is_some() && matches!(hir[parent].kind, StmtKind::Labeled { .. })
+    )
 }
 
 pub(super) fn function_position(hir: &File<'_>, bound: &BoundBuilder, f: FnId) -> FunctionPosition {
@@ -201,7 +229,11 @@ pub(super) fn statement_position(
         match bound.parent_of_stmt(statement) {
             Parent::Stmt(parent) if parent.is_some() => match hir[parent].kind {
                 StmtKind::Labeled { .. }
-                    if is_strict_scope(hir, bound, bound.stmt_scope[parent.idx()]) =>
+                    if is_strict_by_directive_or_class(
+                        hir,
+                        bound,
+                        bound.stmt_scope[parent.idx()],
+                    ) =>
                 {
                     return FunctionPosition::ImplicitBlock;
                 }

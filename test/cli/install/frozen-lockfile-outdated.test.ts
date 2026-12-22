@@ -278,6 +278,61 @@ describe.concurrent("--frozen-lockfile passes when", () => {
   });
 });
 
+describe.concurrent("--frozen-lockfile keeps a version outside of its range", () => {
+  async function installedWith(json: PackageJson, edit: (lock: string) => string) {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "hoisted", saveTextLockfile: true },
+      files: { "package.json": JSON.stringify(json) },
+    });
+    expect((await bun(packageDir, "install")).exitCode).toBe(0);
+    const lock = await lockText(packageDir);
+    const edited = edit(lock);
+    expect(edited).not.toBe(lock);
+    await write(join(packageDir, "bun.lock"), edited);
+    return packageDir;
+  }
+
+  test("that `resolutions` asks for next to `overrides`", async () => {
+    const packageDir = await installedWith(
+      {
+        name: "root",
+        dependencies: { "no-deps": "2.0.0", "one-range-dep": "1.0.0" },
+        overrides: { "a-dep": "1.0.1" },
+        resolutions: { "one-range-dep/no-deps": "2.0.0" },
+      },
+      lock => lock.replace(/\n\s*"one-range-dep\/no-deps": .*\n/, "\n"),
+    );
+
+    for (const args of [["install", "--frozen-lockfile"], ["install"]]) {
+      const { stderr, exitCode } = await bun(packageDir, ...args);
+      expect(stderr).not.toContain("asks for");
+      expect(exitCode).toBe(0);
+    }
+  });
+
+  // Bun 1.3 read the range as `>=1.0.0 || 1`.
+  test("that Bun 1.3 resolved, with a warning", async () => {
+    const range = ">=1.0.0 1";
+    const packageDir = await installedWith({ name: "root", dependencies: { "no-deps": "2.0.0" } }, lock =>
+      lock.replace('"no-deps": "2.0.0"', `"no-deps": "${range}"`),
+    );
+    await writeRoot(packageDir, { name: "root", dependencies: { "no-deps": range } });
+    const asksFor = `package.json asks for no-deps@${range}, but bun.lock gives it 2.0.0`;
+
+    for (const args of [["install", "--frozen-lockfile"], ["ci"]]) {
+      const { stderr, exitCode } = await bun(packageDir, ...args);
+      expect(stderr).toContain(`warn: ${asksFor}. Run 'bun install' to resolve it again\n`);
+      expect(await lockText(packageDir)).toContain('"no-deps@2.0.0"');
+      expect(exitCode).toBe(0);
+    }
+
+    const { stderr, exitCode } = await bun(packageDir, "install");
+    expect(stderr).toContain(`note: ${asksFor}. Resolved it again\n`);
+    expect(await lockText(packageDir)).toContain('"no-deps@1.1.0"');
+    expect(exitCode).toBe(0);
+  });
+});
+
 describe.concurrent("--frozen-lockfile fails when", () => {
   // https://github.com/oven-sh/bun/issues/43795: taking one side of a package.json conflict reverts a bump but leaves
   // the lockfile's resolution ahead of it (or behind it). The range in bun.lock and in package.json agree.
@@ -301,7 +356,9 @@ describe.concurrent("--frozen-lockfile fails when", () => {
 
     for (const args of [["install", "--frozen-lockfile"], ["ci"]]) {
       const frozen = await bun(packageDir, ...args);
-      expect(frozen.stderr).toContain(frozenError);
+      expect(frozen.stderr).toContain(
+        `error: ${owner === "root" ? "package.json" : owner} asks for no-deps@2.0.0, but bun.lock gives it 1.0.0\n`,
+      );
       expect(await lockText(packageDir)).toBe(stale);
       expect(frozen.exitCode).toBe(1);
     }
@@ -316,6 +373,72 @@ describe.concurrent("--frozen-lockfile fails when", () => {
     const after = await bun(packageDir, "install", "--frozen-lockfile");
     expect(after.stderr).not.toContain("error:");
     expect(after.exitCode).toBe(0);
+  });
+
+  test.each(["hoisted", "isolated"] as const)(
+    "bun.lock has no row for a package's own version of a dependency, linker: %s",
+    async linker => {
+      const { packageDir } = await registry.createTestDir({
+        bunfigOpts: { linker, saveTextLockfile: true },
+        files: {
+          "package.json": JSON.stringify({
+            name: "root",
+            dependencies: { "no-deps": "2.0.0", "one-range-dep": "1.0.0" },
+          }),
+        },
+      });
+      expect((await bun(packageDir, "install")).exitCode).toBe(0);
+      const lock = await lockText(packageDir);
+      const merged = lock.replace(/\n\s*"one-range-dep\/no-deps": .*\n/, "\n");
+      expect(merged).not.toBe(lock);
+      const asksFor = "one-range-dep asks for no-deps@^1.0.0, but bun.lock gives it 2.0.0";
+
+      for (const keepsNodeModules of [true, false]) {
+        await write(join(packageDir, "bun.lock"), merged);
+        if (!keepsNodeModules) await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+        for (const args of [["install", "--frozen-lockfile"], ["ci"]]) {
+          const frozen = await bun(packageDir, ...args);
+          expect(frozen.stderr).toContain(`error: ${asksFor}\nnote: run 'bun install' and commit bun.lock\n`);
+          expect(await lockText(packageDir)).toBe(merged);
+          expect(frozen.exitCode).toBe(1);
+        }
+
+        const plain = await bun(packageDir, "install");
+        expect(plain.stderr).toContain(`note: ${asksFor}. Resolved it again\n`);
+        // The root still has no-deps@2.0.0, so it wasn't updated to 1.1.0.
+        expect(plain.stdout).not.toContain("no-deps 2.0.0");
+        expect(await lockText(packageDir)).toBe(lock);
+        expect(plain.exitCode).toBe(0);
+      }
+
+      const after = await bun(packageDir, "install", "--frozen-lockfile");
+      expect(after.stderr).not.toContain("asks for");
+      expect(after.exitCode).toBe(0);
+    },
+  );
+
+  test.each([
+    ["a tarball", (port: number) => `http://localhost:${port}/added.tgz`],
+    ["a repository", (port: number) => `git+http://localhost:${port}/added.git`],
+  ] as const)("package.json adds %s, and sends no request to its server", async (_, specifier) => {
+    const { packageDir, lock } = await installed();
+    const requests: string[] = [];
+    using server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return new Response(null, { status: 404 });
+      },
+    });
+    await writeRoot(packageDir, { ...root, dependencies: { ...root.dependencies, added: specifier(server.port!) } });
+
+    const frozen = await bun(packageDir, "install", "--frozen-lockfile");
+
+    expect(frozen.stderr).toContain(frozenError);
+    expect(frozen.stderr).toContain(`${dependenciesNote()}: added was added\n`);
+    expect(requests).toEqual([]);
+    expect(await lockText(packageDir)).toBe(lock);
+    expect(frozen.exitCode).toBe(1);
   });
 
   test("and prints what changed, also as bun install --production", async () => {

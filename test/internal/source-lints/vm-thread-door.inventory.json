@@ -204,6 +204,9 @@
       "PathWatcher"
     ]
   },
+  "src/runtime/node/settleable_write.rs": {
+    "thread spawn": 2
+  },
   "src/runtime/read_ahead.rs": {
     "thread spawn": 1,
     "unsafe impl Send": [

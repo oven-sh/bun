@@ -436,7 +436,16 @@ impl<'p, 's> Checker<'p, 's> {
             } => {
                 let new = self.map_mapper(own, mapper);
                 if new == own {
-                    return ty;
+                    // The outer type parameters of the declaration are in the key of `target.instantiations`, with their
+                    // old type arguments, and so is the alias. `mapTypeWithAlias` drops it for a type that isn't a union.
+                    let has_type_arguments = own != MapperId::IDENTITY;
+                    return match has_type_arguments
+                        && (self.homomorphic_type_variable(file, node, MapperId::IDENTITY))
+                            .is_none()
+                    {
+                        true => self.with_alias_of_instantiation(ty, alias.0, alias.1),
+                        false => ty,
+                    };
                 }
                 self.instantiate_mapped_type(file, node, new, NewAlias::Given(alias.0, alias.1))
             }

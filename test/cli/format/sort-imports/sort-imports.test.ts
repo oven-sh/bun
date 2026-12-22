@@ -22,6 +22,17 @@ const tools = {
   oxfmt: (options: object) => [".oxfmtrc.json", options],
 } as const;
 
+// Where `bun fmt` differs from the recorded output on purpose. prettier-plugin-organize-imports takes an import from between
+// two statements without a `;`, and Prettier then prints both as one: `[1].map(x)(x as any).y()`. `bun fmt` keeps them
+// apart. Each row is the name of a case, the plugin's lines and `bun fmt`'s.
+const differences: Record<string, [byPlugin: string, byBun: string]> = {
+  "organize-inner3/2340": [`[1]\n  .map(x)(x as any)\n  .y(); // c\n`, `[1].map(x);\n(x as any).y(); // c\n`],
+  "organize-between/710": [
+    `(x as any)\n  .y() // c\n  (x as any)\n  .y(); // c\n`,
+    `(x as any).y(); // c\n(x as any).y(); // c\n`,
+  ],
+};
+
 async function format(files: Record<string, string>, names: string[], flags: string[] = []) {
   using dir = tempDir("bun-format-sort-imports", files);
   await using proc = spawn({
@@ -52,7 +63,10 @@ for (const [tool, config] of Object.entries(tools)) {
         const result = await format({ [name]: JSON.stringify(contents), ...files }, names);
         expect(result.stderr).toBe("");
         for (const [index, it] of group.entries()) {
-          expect({ name: it.name, output: result.files[index] }).toEqual({ name: it.name, output: it.output });
+          const [byPlugin, byBun] = differences[it.name] ?? ["", ""];
+          expect(it.output).toContain(byPlugin);
+          const output = it.output.replace(byPlugin, byBun);
+          expect({ name: it.name, output: result.files[index] }).toEqual({ name: it.name, output });
         }
         expect(result.exitCode).toBe(0);
       });

@@ -530,6 +530,11 @@ pub mod posix_spawn {
         Ok((posix_actions, posix_attr))
     }
 
+    /// Whether the `posix_spawn()` of macOS starts the child. It opens the files before it changes the directory, `posix_spawn_bun` after that.
+    pub(crate) fn uses_system_spawn(pty_slave_fd: i32, uid: Option<u32>, gid: Option<u32>) -> bool {
+        cfg!(target_os = "macos") && pty_slave_fd < 0 && uid.is_none() && gid.is_none()
+    }
+
     pub(crate) fn spawn_z(
         path: &CStr,
         actions: Option<&Actions>,
@@ -551,7 +556,7 @@ pub mod posix_spawn {
         //   For other spawns on macOS, we use system posix_spawn which is safer
         //   (Apple's posix_spawn uses a kernel fast-path that avoids fork() entirely).
         #[cfg(target_os = "macos")]
-        if pty_slave_fd < 0 && uid.is_none() && gid.is_none() {
+        if uses_system_spawn(pty_slave_fd, uid, gid) {
             let (posix_actions, posix_attr) = match convert_spawn_objects(actions, attr) {
                 Ok(converted) => converted,
                 Err(e) => return sys::Result::Err(e.with_path(path.to_bytes())),

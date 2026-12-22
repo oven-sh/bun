@@ -19,6 +19,7 @@ import http from "node:http";
 import net from "node:net";
 import vm from "node:vm";
 
+const longValue = Buffer.alloc(256 * 1024, "a").toString();
 const ATTEMPTS = Number(process.env.ATTEMPTS ?? 3000);
 const BUDGET_MS = Number(process.env.BUDGET_MS ?? 30_000);
 
@@ -52,6 +53,9 @@ const server = http.createServer((req, res) => {
   // Every response is a bare header block, so the client can tell where one
   // response ends whichever of the two calls wrote it.
   res.setHeader("content-length", "0");
+  // Sending this takes long enough for a deadline to land between the send and
+  // the return of the native writeHead, also on a busy machine.
+  res.setHeader("x-long", longValue);
   ctx.res = res;
   ctx.target = path.target;
   ctx.t.length = 0;

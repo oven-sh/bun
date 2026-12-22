@@ -67,7 +67,7 @@ impl<'h> Resolver<'h> {
             {
                 CodeResolution::External {
                     specifier: file.path,
-                    kind: ExternalKind::HostValue,
+                    kind: ExternalKind::UncompiledCode,
                 }
             }
             other => other,

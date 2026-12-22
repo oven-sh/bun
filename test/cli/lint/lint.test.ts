@@ -39,7 +39,14 @@ import { basename, dirname, join, parse, posix, sep, win32 } from "node:path";
 import { endChildren, spawn } from "../children";
 import { configurations } from "./oracle/plugins/oxlint/compare-options";
 import whatOxlintReports from "./oracle/plugins/oxlint/expected.json";
-import { directoryOf, filesOf, cases as fixCases, flagSets, withoutHeldBack } from "./oracle/plugins/oxlint/fixes";
+import {
+  type Flags,
+  directoryOf,
+  filesOf,
+  cases as fixCases,
+  flagSets,
+  writtenWith,
+} from "./oracle/plugins/oxlint/fixes";
 import whatOxlintFixes from "./oracle/plugins/oxlint/fixes.expected.json";
 import whatOxlintMarks from "./oracle/plugins/oxlint/labels.json";
 import { filesOf as filesOfMessages, helpsOf, entries as messages, messagesOf } from "./oracle/plugins/oxlint/messages";
@@ -6625,9 +6632,7 @@ maybe(() => { return f; });
             Object.fromEntries(
               some.map(({ it, directory }) => [
                 `${directory}/${it.file}`,
-                flags === "fix"
-                  ? withoutHeldBack(it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags])
-                  : whatOxlintFixes[directory as keyof typeof whatOxlintFixes][flags],
+                writtenWith(flags as Flags, it, whatOxlintFixes[directory as keyof typeof whatOxlintFixes]),
               ]),
             ),
           );
@@ -6794,14 +6799,13 @@ maybe(() => { return f; });
               rules: { "no-var": "error", "no-debugger": "error", "typescript/await-thenable": "error" },
             }),
             "tsconfig.json": tsconfig,
-            // Both `var`s become `const`, so the written text declares `a` twice, which isn't reported.
-            "a.ts": "var a = 1; debugger;\nvar a = 2;\nexport async function f() {\n  await a;\n}\n",
+            "a.ts": "var a = 1; debugger;\nvar b = 2;\nexport async function f() {\n  await a;\n}\n",
           },
           ["--fix", "--type-aware", "-f", "json"],
           { reads: ["a.ts"] },
         );
         expect(files).toEqual({
-          "a.ts": "const a = 1; debugger;\nconst a = 2;\nexport async function f() {\n  await a;\n}\n",
+          "a.ts": "const a = 1; debugger;\nconst b = 2;\nexport async function f() {\n  await a;\n}\n",
         });
         const reports = JSON.parse(raw).diagnostics.map(
           (it: any) => `${it.filename}:${it.labels[0].span.line}:${it.labels[0].span.column} ${it.code}`,
@@ -7383,7 +7387,8 @@ h();
 
     // From ESLint 8.57.1 and 9.39.5.
     test.each([
-      ["8.57.1", ["String(x)", "Number(x)", "Number(x)", "Boolean(x)", "String(x)", "s = String(s)"], []],
+      // `"" + x` and `String(x)` can differ, so `--fix` leaves them, and ESLint 8 has no suggestions here.
+      ["8.57.1", ["Number(x)", "Number(x)", "Boolean(x)"], []],
       ["9.39.5", ["Boolean(x)"], ["String(x)", "Number(x)", "Number(x)", "String(x)", "s = String(s)"]],
     ])("what no-implicit-coercion suggests was a fix in ESLint 8: eslint %s", async (version, fixes, suggestions) => {
       const { raw } = await lint(
@@ -8295,7 +8300,8 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         ["(-y)*1", "(-y)*1", []],
         ["1*-y", "1*-y", []],
         ["+-y", "+-y", []],
-        ["- - -y", "- Number(y)", [[7, 4]]],
+        // `--fix` leaves a double `-` as it is. It keeps a BigInt, and `Number()` doesn't.
+        ["- - -y", "- - -y", [[7, 4]]],
         ["(+y)-0", "(Number(y))-0", [[6, 2]]],
         ["(a*b)-0", "(a*b)-0", []],
         ["(a%b)*1", "(a%b)*1", []],
@@ -8321,8 +8327,8 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
         ["+parseInt(y)", "+parseInt(y)", []],
         ["+y", "Number(y)", [[5, 2]]],
         ["+(y)", "Number(y)", [[5, 4]]],
-        ["- -y", "Number(y)", [[5, 4]]],
-        ["-(-(y))", "Number(y)", [[5, 7]]],
+        ["- -y", "- -y", [[5, 4]]],
+        ["-(-(y))", "-(-(y))", [[5, 7]]],
         ["y-0", "Number(y)", [[5, 3]]],
         ["y*1", "Number(y)", [[5, 3]]],
         ["1*y", "Number(y)", [[5, 3]]],
@@ -8348,7 +8354,7 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
     });
 
     // This also matches oxlint 1.87.0. oxlint treats a parameter and a `var` with the same name as one variable, and
-    // the function body as the scope of the declaration. In the last three rows it writes code that doesn't parse.
+    // the function body as the scope of the declaration.
     test("no-var with an .oxlintrc.json: doesn't fix a `var` that a parameter's default value refers to", async () => {
       const rows: [code: string, written: string | null][] = [
         ["function f(a = 1, g = () => a) { var a; return [a, g()]; }", null],
@@ -8368,11 +8374,38 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
           "function f(a = 1, g = () => a) { function h() { var a; return a; } return [h, g]; }",
           "function f(a = 1, g = () => a) { function h() { let a; return a; } return [h, g]; }",
         ],
-        ["function f(a) { var a; return a; }", "function f(a) { let a; return a; }"],
-        ["function f(a = 1) { var a; return a; }", "function f(a = 1) { let a; return a; }"],
-        ["function f(a) { var a = 1; return a; }", "function f(a) { const a = 1; return a; }"],
       ];
       const names = rows.map((_, at) => `r${at}.cjs`);
+      const files = {
+        ".oxlintrc.json": JSON.stringify({ categories: { correctness: "off" }, rules: { "no-var": "error" } }),
+        ...Object.fromEntries(rows.map(([code], at) => [names[at], code + "\n"])),
+      };
+      const fixed = await lint(files, ["--fix"], { reads: names });
+      expect(names.map(name => fixed.files[name])).toEqual(rows.map(([code, written]) => (written ?? code) + "\n"));
+    });
+
+    // oxlint 1.89.0 writes the same, but leaves the last two as they are.
+    test("no-var with an .oxlintrc.json: doesn't fix a `var` whose name is declared twice", async () => {
+      const rows: [code: string, written: string | null][] = [
+        ["var a = 1; var a = 2;", null],
+        ["var a = 1, a = 2;", null],
+        ["var a; var a; a = 1;", null],
+        ["{ var a = 1; var a = 2; }", null],
+        ["var [a] = [1], { b } = { b: 1 }; var { b } = { b: 2 };", null],
+        ["switch (1) { case 1: var a = 1; var a = 2; }", null],
+        ["function f(a) { var a; return a; }", null],
+        ["function f(a = 1) { var a; return a; }", null],
+        ["function f(a) { var a = 1; return a; }", null],
+        ["function f() { var a = 1; var a = 2; return a; }", null],
+        ["function a() {} var a = 1;", null],
+        ["var a = 1; function a() {}", null],
+        ["try {} catch (a) { var a = 1; }", null],
+        ["(function a() { var a = 1; return a; })();", "(function a() { const a = 1; return a; })();"],
+        ["{ var a = 1; } { var b = 2; }", "{ const a = 1; } { const b = 2; }"],
+        ["interface A { a: 1 } var A = 1;", "interface A { a: 1 } const A = 1;"],
+        ["type A = 1; var A = 1;", "type A = 1; const A = 1;"],
+      ];
+      const names = rows.map((_, at) => `r${at}.ts`);
       const files = {
         ".oxlintrc.json": JSON.stringify({ categories: { correctness: "off" }, rules: { "no-var": "error" } }),
         ...Object.fromEntries(rows.map(([code], at) => [names[at], code + "\n"])),
@@ -8684,6 +8717,257 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       const reports = (name: string) => results.find(it => basename(it.filePath) === name)?.messages;
       const positions = names.map(name => reports(name)?.map(it => `${it.line}:${it.column} ${it.ruleId}`));
       expect(positions).toEqual(rows.map(row => row[1]));
+    });
+
+    describe("keeps a fix apart from the code around it", () => {
+      const configs = (rule: string, options?: string): [string, Record<string, string>][] => {
+        const level = options ? ["error", options] : "error";
+        const oxlintrc = { plugins: ["typescript"], categories: { correctness: "off" }, rules: { [rule]: level } };
+        return [
+          ["a bunfig.toml", { "bunfig.toml": `[lint.rules]\n"${rule}" = ${JSON.stringify(level)}\n` }],
+          ["an .oxlintrc.json", { ".oxlintrc.json": JSON.stringify(oxlintrc) }],
+        ];
+      };
+      const fix = async (config: Record<string, string>, rows: string[][]) => {
+        const file = (at: 0 | 1) => `${rows.map(it => it[at]).join("\n")}\nexport {}\n`;
+        const result = await lint({ ...config, "a.ts": file(0) }, ["--fix", "a.ts"], { reads: ["a.ts"] });
+        expect(result.files["a.ts"]).toBe(file(1));
+      };
+
+      // Every rule's fix gets the space and the `;`.
+      test.each([
+        ["no-unneeded-ternary", "function f() { return(a == b) ? false : true }", "function f() { return a != b }"],
+        ["unicorn/prefer-date-now", "function f() { return+new Date() }", "function f() { return Date.now() }"],
+        ["unicorn/throw-new-error", "throw(Error)()", "throw new (Error)()"],
+        [
+          "unicorn/no-instanceof-array",
+          "function f() { return[a] instanceof Array }",
+          "function f() { return Array.isArray([a]) }",
+        ],
+        ["unicorn/no-useless-spread", "function f() { return[...a.map(b)] }", "function f() { return a.map(b) }"],
+        ["no-extra-boolean-cast", "a()\n!!(a, b) ? a() : b()", "a()\n;(a, b) ? a() : b()"],
+        ["no-extra-boolean-cast", "a();\n!!(a, b) ? a() : b()", "a();\n(a, b) ? a() : b()"],
+        ["no-extra-boolean-cast", "if (a)\n!!(a, b) ? a() : b()", "if (a)\n(a, b) ? a() : b()"],
+        ["unicorn/no-zero-fractions", "a()\n1.0.toFixed(2)", "a()\n;(1).toFixed(2)"],
+        ["unicorn/no-negated-condition", "a()\n!(a || b) ? a() : b()", "a()\n;(a || b) ? b() : a()"],
+        ["logical-assignment-operators", "a()\na || (a = b)", "a()\na ||= b"],
+        ["prefer-exponentiation-operator", "const f = () => Math.pow({}, a)", "const f = () => ({}**a)"],
+      ])("%s: %j", async (rule, before, after) => {
+        const config = { "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` };
+        const result = await lint({ ...config, "a.js": `${before}\n` }, ["--fix", "a.js"], { reads: ["a.js"] });
+        expect(result.files["a.js"]).toBe(`${after}\n`);
+      });
+
+      test("typescript/no-useless-empty-export doesn't remove the `;` of the next line", async () => {
+        const config = { "bunfig.toml": `[lint.rules]\n"typescript/no-useless-empty-export" = "error"\n` };
+        const text = "export const a = b\nexport {}\n;(a || b).c()\n";
+        const result = await lint({ ...config, "a.ts": text }, ["--fix", "a.ts"], { reads: ["a.ts"] });
+        expect(result.files["a.ts"].replace(/\s+/g, " ")).toBe("export const a = b ;(a || b).c() ");
+      });
+
+      // ESLint's fix writes `returna != b`. oxlint's starts with a `!`.
+      test.each(configs("no-unneeded-ternary").slice(0, 1))("no-unneeded-ternary, with %s", async (_, config) => {
+        await fix(config, [
+          ["function f1() { return(a == b) ? false : true }", "function f1() { return a != b }"],
+          ["function f2() { throw(a === b) ? false : true }", "function f2() { throw a !== b }"],
+          ["function* f3() { yield(a == b) ? false : true }", "function* f3() { yield a != b }"],
+          ["if (a) f(); else(a == b) ? false : true", "if (a) f(); else a != b"],
+          ["switch (a) { case(a == b) ? false : true: f() }", "switch (a) { case a != b: f() }"],
+          ["function f4() { return(a) ? false : true }", "function f4() { return!(a) }"],
+          ["function f5() { return (a == b) ? false : true }", "function f5() { return a != b }"],
+          ["const x1 = () => ({}.p == b) ? false : true", "const x1 = () => ({}.p != b)"],
+          ["const x2 = ({}.p == b) ? false : true", "const x2 = {}.p != b"],
+        ]);
+      });
+
+      // ESLint's and oxlint's fixes call, index or continue the line before.
+      test.each(configs("yoda"))("yoda, with %s", async (_, config) => {
+        await fix(config, [
+          ["const x1 = a\n0 === (b) && f()", "const x1 = a\n;(b) === 0 && f()"],
+          ["f()\nnull === [b][0] && f()", "f()\n;[b][0] === null && f()"],
+          ["f()\n0 === `${b}`.length && f()", "f()\n;`${b}`.length === 0 && f()"],
+          ["f()\n0 < -b && f()", "f()\n;-b > 0 && f()"],
+          ["f()\n0 === /b/.lastIndex && f()", "f()\n;/b/.lastIndex === 0 && f()"],
+          ["f();\n0 === (b) && f()", "f();\n(b) === 0 && f()"],
+          ["if (a)\n0 === (b) && f()", "if (a)\n(b) === 0 && f()"],
+          ["{ f() }\n0 === (b) && f()", "{ f() }\n(b) === 0 && f()"],
+          // It would start with a block.
+          ["f()\n0 === {}[a] && f()", "f()\n0 === {}[a] && f()"],
+          ["const x2 = () => 0 === {}[a] && f()", "const x2 = () => 0 === {}[a] && f()"],
+        ]);
+      });
+
+      // ESLint's and oxlint's fixes compare something else.
+      test("yoda with always, for a comparison of a comparison", async () => {
+        const config = { "bunfig.toml": `[lint.rules]\nyoda = ["error", "always"]\n` };
+        await fix(config, [
+          ["f(a > b > 1)", "f(1 < (a > b))"],
+          ["f(a == b === true)", "f(true === (a == b))"],
+          ["f((a > b) > 1)", "f(1 < (a > b))"],
+          ["f(a + b > 1)", "f(1 < a + b)"],
+          ["f(a > b == true)", "f(true == a > b)"],
+        ]);
+      });
+
+      // typescript-eslint's and oxlint's fixes put the arguments into the comment.
+      test.each(configs("typescript/consistent-generic-constructors"))(
+        "consistent-generic-constructors, with %s",
+        async (_, config) => {
+          await fix(config, [
+            ["const x1: // b\n  Map<string, B> = new Map(a)", "const x1 = new Map// b\n<string, B>(a)"],
+            ["const x2: /* b */ Map<string, B> = new Map(a)", "const x2 = new Map/* b */<string, B>(a)"],
+            ["const x3: Map<string, B> = new Map", "const x3 = new Map<string, B>()"],
+          ]);
+        },
+      );
+
+      test.each(configs("typescript/consistent-generic-constructors", "type-annotation"))(
+        "consistent-generic-constructors with type annotations, with %s",
+        async (_, config) => {
+          await fix(config, [
+            ["class C1 { p? = new Map<string, B>(a) }", "class C1 { p?: Map<string, B> = new Map(a) }"],
+            [
+              'class C2 { static "p"? = new Map<string, B>(a) }',
+              'class C2 { static "p"?: Map<string, B> = new Map(a) }',
+            ],
+            ["class C3 { [a]? = new Map<string, B>(a) }", "class C3 { [a]?: Map<string, B> = new Map(a) }"],
+            ["class C4 { [(a)] = new Map<string, B>(a) }", "class C4 { [(a)]: Map<string, B> = new Map(a) }"],
+            ["class C5 { p = new Map<string, B>(a) }", "class C5 { p: Map<string, B> = new Map(a) }"],
+          ]);
+        },
+      );
+    });
+
+    // For the type checker the `@typedef` is a statement of its own.
+    test("one-var joins a declaration that has a JSDoc type in it, in a file with types", async () => {
+      const rules = `"one-var" = "error"\n"typescript/use-unknown-in-catch-callback-variable" = "error"\n`;
+      const text = (middle: string) =>
+        `const a = require("a");\nconst b = require("b"),\n  c = 1${middle} d = 2,\n  /** @typedef {object} T */\n  e = 3;\n`;
+      const all = { "bunfig.toml": `[lint.rules]\n${rules}`, "package.json": "{}", "a.js": text(";\nconst") };
+      const result = await lint(all, ["--fix", "a.js"], { reads: ["a.js"] });
+      expect(result.files["a.js"]).toBe(text(",\n"));
+    });
+
+    describe("holds a fix back where it changes the program", () => {
+      const holds = async (rule: string, oxlintOnly: boolean, name: string, rows: string[][]) => {
+        const [plugin] = rule.split("/");
+        const plugins = rule.includes("/") ? [plugin] : [];
+        const oxlintrc = { plugins, categories: { correctness: "off" }, rules: { [rule]: "error" } };
+        const configs: Record<string, string>[] = [{ ".oxlintrc.json": JSON.stringify(oxlintrc) }];
+        if (!oxlintOnly) configs.push({ "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n` });
+        const file = (at: 0 | 1) => `${rows.map(it => it[at] ?? it[0]).join("\n")}\n`;
+        for (const config of configs) {
+          const result = await lint({ ...config, [name]: file(0) }, ["--fix", name], { reads: [name] });
+          expect(result.files[name]).toBe(file(1));
+          // It's still reported.
+          const isHeld = rows.some(it => it.length === 1);
+          expect(result.exitCode).toBe(isHeld ? 1 : 0);
+        }
+      };
+
+      test("jsx-a11y: an attribute after a spread, or with a call in its value", async () => {
+        await holds("jsx-a11y/scope", false, "a.jsx", [
+          ['a(<td scope="row" />)', "a(<td  />)"],
+          ['a(<td scope="row" {...b} />)', "a(<td  {...b} />)"],
+          ['a(<td {...b} scope="row" />)'],
+          ["a(<td scope={b()} />)"],
+        ]);
+        await holds("jsx-a11y/no-aria-hidden-on-focusable", false, "a.jsx", [
+          ['a(<button aria-hidden="true" />)', "a(<button  />)"],
+          ['a(<button {...b} aria-hidden="true" />)'],
+        ]);
+        await holds("jsx-a11y/aria-unsupported-elements", false, "a.jsx", [
+          ['a(<meta aria-hidden="true" />)', "a(<meta  />)"],
+          ['a(<meta {...b} aria-hidden="true" />)'],
+          ["a(<meta aria-hidden={b()} />)"],
+        ]);
+      });
+
+      test("jest, vitest: an assertion that can fail afterwards", async () => {
+        for (const plugin of ["jest", "vitest"]) {
+          const from = (line: string) => `test("a", async () => { ${line} })`;
+          await holds(`${plugin}/prefer-called-with`, false, "a.test.js", [[from("expect(a).toHaveBeenCalled()")]]);
+          await holds(`${plugin}/prefer-to-contain`, false, "a.test.js", [[from("expect(a.includes(b)).toBe(true)")]]);
+          await holds(`${plugin}/prefer-comparison-matcher`, false, "a.test.js", [[from("expect(a > b).toBe(true)")]]);
+          await holds(`${plugin}/prefer-expect-resolves`, false, "a.test.js", [[from("expect(await a()).toBe(1)")]]);
+          // `b` can throw before it returns a promise.
+          await holds(`${plugin}/no-unneeded-async-expect-function`, false, "a.test.js", [
+            [
+              `async function a() {}\n${from("await expect(async () => { await a() }).rejects.toThrow()")}`,
+              `async function a() {}\n${from("await expect(a()).rejects.toThrow()")}`,
+            ],
+            [from("await expect(async () => { await b() }).rejects.toThrow()")],
+            [from("await expect(async () => { await a(b.c) }).rejects.toThrow()")],
+          ]);
+        }
+        await holds("vitest/prefer-strict-boolean-matchers", false, "a.test.js", [
+          ['test("a", () => { expect(a === b).toBeTruthy() })', 'test("a", () => { expect(a === b).toBe(true) })'],
+          ['test("a", () => { expect(!a).toBeFalsy() })', 'test("a", () => { expect(!a).toBe(false) })'],
+          ['test("a", () => { expect(a).toBeTruthy() })'],
+        ]);
+      });
+
+      test("typescript: a comment", async () => {
+        await holds("typescript/prefer-ts-expect-error", false, "a.ts", [["// @ts-ignore\nconst a = b"]]);
+        await holds("typescript/ban-ts-comment", true, "a.ts", [["// @ts-ignore\nconst a = b"]]);
+        // The line break stays.
+        await holds("typescript/ban-tslint-comment", true, "a.ts", [
+          ["function a() {\n  return // tslint:disable-line\n  b()\n}", "function a() {\n  return\n  b()\n}"],
+        ]);
+        await holds("typescript/ban-tslint-comment", false, "a.ts", [["/* tslint:disable */a()", "a()"]]);
+      });
+
+      test("with an .oxlintrc.json, where oxlint 1.87 fixes it", async () => {
+        await holds("no-new-wrappers", true, "a.js", [["const a = new String(b)"]]);
+        await holds("no-unsafe-negation", true, "a.js", [["if (!a in b) c()"]]);
+        await holds("use-isnan", true, "a.js", [["if (a === NaN) b()"]]);
+        await holds("valid-typeof", true, "a.js", [["if (typeof a === undefined) b()"]]);
+        await holds("no-implicit-coercion", true, "a.js", [
+          ["const a = +b", "const a = Number(b)"],
+          ["const c = b * 1", "const c = Number(b)"],
+          ['const d = "" + b'],
+          ["const e = - -b"],
+          ["const f = !!(b, c)", "const f = Boolean((b, c))"],
+        ]);
+        await holds("no-regex-spaces", true, "a.js", [
+          ["const a = /b   c/", "const a = /b {3}c/"],
+          ['const d = new RegExp("[[a]    ]", "v")'],
+        ]);
+        await holds("no-var", true, "a.js", [
+          ["for (var a = 0; a < 3; a++) b(a)", "for (let a = 0; a < 3; a++) b(a)"],
+          ["for (var c = 0; c < 3; c++) b(() => c)"],
+          ["while (b()) { var d; b(d); d = 1 }"],
+        ]);
+        await holds("react/exhaustive-deps", true, "a.jsx", [
+          ['import { useCallback } from "react"\nexport function A({ b }) { return useCallback(() => b) }'],
+        ]);
+      });
+
+      test("typescript/consistent-type-imports: the import of the function that JSX calls", async () => {
+        const jsx = "export const a = (): h.JSX.Element => <b />";
+        await holds("typescript/consistent-type-imports", false, "a.tsx", [[`import { h } from "preact"\n${jsx}`]]);
+        await holds("typescript/consistent-type-imports", false, "a.tsx", [
+          ['/** @jsx create */\nimport { create } from "./jsx"\nexport const a = (): create.JSX.Element => <b />'],
+        ]);
+        await holds("typescript/consistent-type-imports", false, "a.tsx", [
+          [
+            'import { h } from "preact"\nexport type A = h.JSX.Element',
+            'import type { h } from "preact"\nexport type A = h.JSX.Element',
+          ],
+        ]);
+      });
+
+      // These fixes stay, and don't continue the line before.
+      test("with an .oxlintrc.json, a `;` keeps the lines apart", async () => {
+        await holds("prefer-exponentiation-operator", true, "a.js", [
+          ["a()\nMath.pow((b), c)", "a()\n;(b) ** c"],
+          ["a()\nMath.pow(b, c)", "a()\nb ** c"],
+        ]);
+        await holds("no-unused-labels", true, "a.js", [
+          ["a()\nb: (c)()", "a()\n;(c)()"],
+          ["d: c()", "c()"],
+        ]);
+      });
     });
 
     describe("doesn't write fixes that cause a syntax error", () => {
@@ -11469,9 +11753,11 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       expect(exitCode).toBe(1);
     });
 
-    // It takes all the stack that there is, a quarter of a gigabyte, so nothing runs beside it.
+    // It takes all the stack that the type checker may use, 1 GB, so nothing runs beside it. On x64 a level takes 260 bytes of that in a hardened build and
+    // about 2,000 in any other release build. A debug or ASAN build runs out at the smaller depth.
     test.serial("--type-check fails a file in which the type checker ran out of stack", async () => {
-      const nested = Buffer.alloc(2_000_000, "[]").toString();
+      const depth = isDebug || isASAN ? 1_000_000 : 12_000_000;
+      const nested = Buffer.alloc(2 * depth, "[]").toString();
       const project = { ...unchecked, "a.ts": `export type A = number${nested};\nexport const wrong: string = 1;\n` };
       const { raw, exitCode } = await lint(project, ["--type-aware", "--type-check", "-f", "unix", "a.ts"]);
       expect(raw).toContain("a.ts:1:1: The type checker ran out of stack. Type errors in this file may be missing.");
@@ -11939,6 +12225,36 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
         expect(eslint.files["a.ts"]).toBe(all);
       });
 
+      // Without a `row`, `row !== null && row.size` is `false` and `row && row.size` is `null`, but `row?.size` is `undefined`.
+      test("without a config, --fix-suggestions leaves a chain that can give another value as it is", async () => {
+        const declarations = `type Row = { size: number };\ndeclare const row: Row | null;\n`;
+        // The line, what it becomes, and whether that's the same program.
+        const lines: [string, string, boolean][] = [
+          ["export const a = row !== null && row.size;", "export const a = row?.size;", false],
+          ["export const b = row != null && row.size;", "export const b = row?.size;", false],
+          ["export const c = row && row.size;", "export const c = row?.size;", false],
+          ["export const d = row !== null && row.size === 1;", "export const d = row?.size === 1;", true],
+          ["if (row !== null && row.size) console.log();", "if (row?.size) console.log();", true],
+          ["export const e = row && row.size ? 1 : 2;", "export const e = row?.size ? 1 : 2;", true],
+          ["export const f = Boolean(row && row.size);", "export const f = Boolean(row?.size);", true],
+          ["export const g = String(row && row.size);", "export const g = String(row?.size);", false],
+        ];
+        const code = (isRewritten: (keepsValue: boolean) => boolean) =>
+          declarations + lines.map(([from, to, keepsValue]) => `${isRewritten(keepsValue) ? to : from}\n`).join("");
+        const run = (config: Record<string, string>, flag: string) =>
+          lint({ "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(() => false) }, [flag], {
+            reads: ["a.ts"],
+          });
+        const [suggestions, dangerously, eslint] = await Promise.all([
+          run({ "bunfig.toml": bunfig }, "--fix-suggestions"),
+          run({ "bunfig.toml": bunfig }, "--fix-dangerously"),
+          run({ "eslint.config.js": eslintConfig }, "--fix-suggestions"),
+        ]);
+        expect(suggestions.files["a.ts"]).toBe(code(keepsValue => keepsValue));
+        expect(dangerously.files["a.ts"]).toBe(code(() => true));
+        expect(eslint.files["a.ts"]).toBe(code(() => true));
+      });
+
       // The chain ends inside parentheses that are closed after it, or a comparison has a parenthesized side.
       test.each([
         ["an ESLint config", { "eslint.config.js": eslintConfig }, "row?.size === area(row)"],
@@ -11975,6 +12291,48 @@ export const b7 = row !== null && row.deep !== null && row.deep.c === "x";
         );
         expect(result.files["a.ts"]).toBe(code(1));
       });
+
+      // `node?.root === node` is true without a `node`.
+      test.each([
+        [
+          "an oxlint config, --fix",
+          {
+            ".oxlintrc.json": JSON.stringify({
+              plugins: ["typescript"],
+              rules: { "typescript/prefer-optional-chain": "error" },
+            }),
+          },
+          ["--type-aware", "--fix"],
+        ],
+        [
+          "only a bunfig.toml, --fix --fix-suggestions",
+          { "bunfig.toml": `${bunfig}"@typescript-eslint/no-unnecessary-type-assertion" = "off"\n` },
+          ["--fix", "--fix-suggestions"],
+        ],
+      ])(
+        "with %s, a comparison with the tested variable stays if that could be undefined",
+        async (_, config, flags) => {
+          const declarations = `type N = { root: N | undefined };\ntype M = { root: M | null };\ndeclare const node: N | undefined, sure: N, m: M | null, flag: boolean;\ndeclare const pair: { a: N; b: N } | { a: undefined; b: undefined };\nconst { a, b } = pair;\n`;
+          const chains = [
+            ["node && node.root === node"],
+            ["node && node.root == node!"],
+            ["node && node === node.root"],
+            ["!(node !== undefined && node.root === node)"],
+            ["node && node.root === (flag ? node : sure)"],
+            ["m !== null && m.root == m"],
+            ["a && a.root === b"],
+            ["m !== null && m.root === m", "m?.root === m"],
+            ["node && node.root === sure", "node?.root === sure"],
+            ["!(node !== undefined && node.root !== undefined)", "!(node?.root !== undefined)"],
+          ];
+          const code = (isFixed: boolean) =>
+            `${declarations}${chains.map(it => `if (${(isFixed && it[1]) || it[0]}) flag;\n`).join("")}export {};\n`;
+          const all = { "tsconfig.json": files["tsconfig.json"], ...config, "a.ts": code(false) };
+          const result = await lint(all, flags, { reads: ["a.ts"] });
+          expect(result.files["a.ts"]).toBe(code(true));
+          expect(result.exitCode).toBe(1);
+        },
+      );
 
       test("with an oxlint config, a rewrite that changes the result or runs more code takes --fix-dangerously", async () => {
         const declarations = `type Row = { size: number; total: number; path: string | null };\ndeclare const row: Row | null;\ndeclare function check(path: string): boolean;\n`;

@@ -879,6 +879,11 @@ Date)
               "a": Any<Date>,
             }
           \``)});
+          expect({a: new Date()}).toMatchInlineSnapshot({a: expect.any(Date) as unknown as Date}${v("", `, "bad"`, `, \`
+            {
+              "a": Any<Date>,
+            }
+          \``)});
           expect("😊").toMatchInlineSnapshot(${v("", bad, `\`"😊"\``)});
           expect("\\r").toMatchInlineSnapshot(${v("", bad, `\`
             "

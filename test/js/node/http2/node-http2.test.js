@@ -9679,12 +9679,14 @@ it.skipIf(!isLinux)("streams build no frames for what they have buffered when th
     Buffer.concat = concat;
   }
   await new Promise(resolve => server.close(resolve));
-  // Only the first stream's write completed while the transport was open. The other four had one write in flight and the rest buffered.
+  // Like node, the writes fail after 'close' of their streams and of the session.
+  await new Promise(resolve => setImmediate(resolve));
+  // Only the first write of the first stream was sent while the transport was open.
   expect({ errors, streams, completed, failed, batches }).toEqual({
     errors: [],
     streams: 5,
-    completed: 4000 + 4,
-    failed: { ERR_STREAM_DESTROYED: 4 * 3999 },
+    completed: 1,
+    failed: { ECANCELED: 5 * 4000 - 1 },
     batches: 1,
   });
 });
@@ -11107,6 +11109,97 @@ describe.concurrent("RST_STREAM from the peer while the readable side is open", 
       req.resume();
       await closed(req);
       expect(events.filter(name => name !== "response")).toEqual(["end", "aborted", "finish", "close"]);
+    });
+  });
+
+  describe("rstCode of a stream that is destroyed with an error", () => {
+    async function rstCodeAfter(destroy) {
+      const server = http2.createServer();
+      server.on("stream", stream => {
+        stream.respond({ ":status": 200 });
+        stream.end("body");
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+      try {
+        const controller = new AbortController();
+        const req = client.request({ ":path": "/" }, { signal: controller.signal });
+        req.on("error", () => {});
+        const close = closed(req);
+        await destroy(req, controller, client);
+        await close;
+        return req.rstCode;
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    }
+
+    it("is INTERNAL_ERROR if its 'end' listener destroys it", async () => {
+      const code = await rstCodeAfter(req => {
+        req.resume();
+        req.on("end", () => req.destroy(new Error("enough")));
+      });
+      expect(code).toBe(http2.constants.NGHTTP2_INTERNAL_ERROR);
+    });
+
+    it.each([
+      ["destroys it", req => req.destroy(new Error("enough"))],
+      ["aborts its signal", (_, controller) => controller.abort()],
+    ])("stays NO_ERROR if its 'end' listener calls close() and then %s", async (_, destroy) => {
+      const code = await rstCodeAfter((req, controller) => {
+        req.resume();
+        req.on("end", () => {
+          req.close();
+          destroy(req, controller);
+        });
+      });
+      expect(code).toBe(NGHTTP2_NO_ERROR);
+    });
+
+    it.each([NGHTTP2_NO_ERROR, NGHTTP2_CANCEL])(
+      "is the code of close(%d) if its 'end' listener calls that and then destroys it",
+      async expected => {
+        const onClose = mock();
+        const code = await rstCodeAfter(req => {
+          req.resume();
+          req.on("end", () => {
+            req.close(expected, onClose);
+            req.destroy(new Error("enough"));
+          });
+        });
+        expect(code).toBe(expected);
+        expect(onClose).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("is the code of the first valid close() if its 'end' listener only closes it", async () => {
+      const code = await rstCodeAfter(req => {
+        req.resume();
+        req.on("end", () => {
+          expect(() => req.close("8")).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
+          req.close(NGHTTP2_CANCEL);
+          req.close(NGHTTP2_NO_ERROR);
+        });
+      });
+      expect(code).toBe(NGHTTP2_CANCEL);
+    });
+
+    it("is CANCEL if its 'end' listener aborts its signal", async () => {
+      const code = await rstCodeAfter((req, controller) => {
+        req.resume();
+        req.on("end", () => controller.abort());
+      });
+      expect(code).toBe(NGHTTP2_CANCEL);
+    });
+
+    it("stays NO_ERROR if the response ended before and nobody has read it", async () => {
+      const code = await rstCodeAfter(async (req, _, client) => {
+        await once(req, "response");
+        await resetWasHandled(client);
+        req.destroy(new Error("enough"));
+      });
+      expect(code).toBe(NGHTTP2_NO_ERROR);
     });
   });
 

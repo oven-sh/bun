@@ -327,7 +327,7 @@ const rules: Record<string, Case[]> = {
     { code: `try {} catch (error: «unknown») {}`, output: `try {} catch (error) {}` },
     { code: `try {} catch (error : «unknown» ) {}`, output: `try {} catch (error ) {}` },
     { code: `try {} catch (error: «unknown») {} finally {}`, output: `try {} catch (error) {} finally {}` },
-    { code: `try {} catch (error: /* always */ «unknown») {}`, output: `try {} catch (error) {}` },
+    { code: `try {} catch (error: /* always */ «unknown») {}`, suggestions: [`try {} catch (error) {}`] },
     {
       code: `function f() {\n  try {\n    g();\n  } catch (error: «unknown») {\n    throw error;\n  }\n}`,
       output: `function f() {\n  try {\n    g();\n  } catch (error) {\n    throw error;\n  }\n}`,
@@ -2165,23 +2165,29 @@ const testRules: Record<string, Case[]> = {
     `xtest("a", () => {});`,
   ].map(inBunTest),
 
+  // `expect(load("a"))` reports what `load` throws before it returns a promise as an error of the test, so `--fix` only
+  // removes the function if `load` is an `async` function of the same file.
   "no-unneeded-async-expect-function": [
     {
+      code: `${inTest(`await expect(«async () => {\n    await load("a");\n  }»).rejects.toThrow();`)}\nasync function load() {}`,
+      output: `${inTest(`await expect(load("a")).rejects.toThrow();`)}\nasync function load() {}`,
+    },
+    {
       code: inTest(`await expect(«async () => {\n    await load("a");\n  }»).rejects.toThrow();`),
-      output: inTest(`await expect(load("a")).rejects.toThrow();`),
+      suggestions: [inTest(`await expect(load("a")).rejects.toThrow();`)],
     },
     {
       code: inTest(`await expect(«async () => await load("a")»).resolves.toBe(1);`),
-      output: inTest(`await expect(load("a")).resolves.toBe(1);`),
+      suggestions: [inTest(`await expect(load("a")).resolves.toBe(1);`)],
     },
     {
       code: inTest(`await expect(«async function () {\n    await load("a");\n  }»).rejects.not.toThrow("b");`),
-      output: inTest(`await expect(load("a")).rejects.not.toThrow("b");`),
+      suggestions: [inTest(`await expect(load("a")).rejects.not.toThrow("b");`)],
     },
     // A comment inside the call is kept.
     {
       code: inTest(`await expect(«async () => {\n    await load(/* no name */);\n  }»).rejects.toThrow();`),
-      output: inTest(`await expect(load(/* no name */)).rejects.toThrow();`),
+      suggestions: [inTest(`await expect(load(/* no name */)).rejects.toThrow();`)],
     },
     // Any other comment would be deleted, so these have no fix.
     inTest(`await expect(«async () => {\n    // @ts-expect-error\n    await load(1);\n  }»).rejects.toThrow();`),
@@ -2917,6 +2923,7 @@ test("a", async () => {
     await load(3);
   }).toThrow();
 });
+async function load(n: number) {}
 `;
     const files = { "bunfig.toml": `[lint.rules]\n"${rule}" = "error"\n`, "a.test.ts": code };
     const { stdout } = await lint(files, ["-f", "json", "a.test.ts"]);

@@ -1,5 +1,14 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, bunRun, hideFromStackTrace, integersThatNeedRounding, isDebug, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  hideFromStackTrace,
+  integersThatNeedRounding,
+  isDebug,
+  processorUse,
+  tempDir,
+} from "harness";
 import { join } from "path";
 
 describe("Bun.Transpiler", () => {
@@ -744,6 +753,31 @@ describe("Bun.Transpiler", () => {
       );
     });
 
+    it("a declaration can be named `as` or `satisfies`", () => {
+      const exp = ts.expectPrinted_;
+
+      for (const name of ["as", "satisfies"]) {
+        exp(`type ${name} = 1; x`, "x;\n");
+        exp(`type ${name}\n= 1; x`, "x;\n");
+        exp(`type ${name}<T> = T; x`, "x;\n");
+        exp(`declare type ${name} = 1; x`, "x;\n");
+        exp(`interface ${name} {} x`, "x;\n");
+        exp(`interface ${name}<T> extends A<T> {} x`, "x;\n");
+        exp(`interface ${name} extends A {} x`, "x;\n");
+        exp(`namespace ${name} {} x`, "x;\n");
+        exp(`declare namespace ${name}.b {} x`, "x;\n");
+        exp(`declare module ${name} {} x`, "x;\n");
+        expect(ts.parsed(`namespace ${name} { export const a = 1 }`, false, false)).toContain("a = 1");
+      }
+
+      // A variable with the name of the keyword can still be cast.
+      exp("type as any", "type;\n");
+      exp("type satisfies number; x", "type;\nx;\n");
+      exp("(type as any).a = 1", "type.a = 1;\n");
+      exp("namespace as any; x", "namespace;\nx;\n");
+      exp("type\nas = 1", "type;\nas = 1;\n");
+    });
+
     it("export default interface that is not an interface declaration does not crash", () => {
       const exp = ts.expectPrinted_;
       const err = ts.expectParseError;
@@ -1420,6 +1454,16 @@ function foo() {}
         "let fs: typeof import('fs', { assert: { 'resolution-mode': 'import' } }) = require('fs')",
         'let fs = require("fs");\n',
       );
+      exp("let x: import('a')<b> = c", "let x = c;\n");
+      exp("let x: import('a')<b, import('c')<d>>[] = e", "let x = e;\n");
+      exp("let x: typeof import('a')<b> = c", "let x = c;\n");
+      exp("let x: import('a', { with: { 'resolution-mode': 'require' } })<b> | c = d", "let x = d;\n");
+      exp("function f(a: import('a')<b>): import('a')<b> {}", "function f(a) {}");
+      exp("type A = import('a')<b>; let x = c as any as import('a')<b>;", "let x = c;\n");
+      exp("let x = (a as import('a')) < b", "let x = a < b;\n");
+      exp("let x: import('a')\n<b>c", "let x;\nc;\n");
+      exp("let x = a as import('a')<b>\n(c)", "let x = a;\nc;\n");
+      exp("let x = a as import('a')<b>\n`${c}`", "let x = a;\n`${c}`;\n");
       exp("let x: <T>() => Foo<T>", "let x;\n");
       exp("let x: new <T>() => Foo<T>", "let x;\n");
       exp("let x: <T extends object>() => Foo<T>", "let x;\n");
@@ -1469,6 +1513,10 @@ function foo() {}
       exp("let x: ([e1, e2, ...es]: any) => any", "let x;\n");
       exp("let x: (...[e1, e2, es]: any) => any", "let x;\n");
       exp("let x: (...[e1, e2, ...es]: any) => any", "let x;\n");
+      exp("let x: ([, a, , b, , ...c]: any) => any", "let x;\n");
+      exp("let x: ({ a: [b, , c], [d]: e, ['f']: { g } }: any) => any", "let x;\n");
+      exp("interface A { ([b, , c]: any): any; new ({ [d]: e }: any): any; f([g, , h]: any): any }", "");
+      exp("x = a ? (b) => (c = b) : ([d, , e]) => f", "x = a ? (b) => c = b : ([d, , e]) => f;\n");
       exp("let x: (y, [e1, e2, ...es]: any) => any", "let x;\n");
       exp("let x: (y, ...[e1, e2, es]: any) => any", "let x;\n");
       exp("let x: (y, ...[e1, e2, ...es]: any) => any", "let x;\n");
@@ -6248,13 +6296,13 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
     [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
   }
 
-  async function timeOfBuild(line, step, flags) {
+  async function useOfBuild(line, step, flags) {
     using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
     await using proc = Bun.spawn({ cmd: [bunExe(), "build", ...flags, "entry.ts"], env: bunEnv, cwd: String(dir) });
+    const use = processorUse(proc);
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect({ keepsAlias: stdout.includes(".b"), exitCode }).toEqual({ keepsAlias: false, exitCode: 0 });
-    // Windows counts in ticks of 15.6 ms.
-    return Number(proc.resourceUsage().cpuTime.total) + 15_600;
+    return use();
   }
 
   it.each([
@@ -6267,7 +6315,7 @@ describe.concurrent("a chain of unused import aliases takes linear time", () => 
     ],
     ["shuffled", (i, step) => alias(shuffled[i], step), []],
   ])("%s", async (_, line, flags) => {
-    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => timeOfBuild(line, step, flags)));
+    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => useOfBuild(line, step, flags)));
     expect(chain / unrelated).toBeLessThan(5);
   });
 });

@@ -1995,6 +1995,27 @@ describe.concurrent("lockfile", () => {
     await installNoChanges(dir, "--frozen-lockfile");
   });
 
+  // The root still has no-deps@1.1.0, so the summary must not say that it was updated to 1.0.0.
+  test("a missing row of a nested rule is resolved again without an update line", async () => {
+    const dir = await project({
+      dependencies: { "no-deps": "1.1.0", "one-range-dep": "1.0.0" },
+      overrides: { "one-range-dep": { "no-deps": "1.0.0" } },
+    });
+    await installOk(dir);
+    const lockfile = join(dir, "bun.lock");
+    const before = await file(lockfile).text();
+    const damaged = before.replace(/\n\s*"one-range-dep\/no-deps": .*\n/, "\n");
+    expect(damaged).not.toBe(before);
+    await write(lockfile, damaged);
+    await rm(join(dir, "node_modules"), { recursive: true });
+
+    const { out } = await installOk(dir);
+    expect(out).toContain("+ no-deps@1.1.0");
+    expect(out).not.toContain("no-deps 1.1.0");
+    expect(await file(lockfile).text()).toBe(before);
+    await expectVersionsSeenBy(dir, "no-deps", { ".": "1.1.0", "one-range-dep": "1.0.0" });
+  });
+
   // An overrides change re-resolves every row naming a previously or newly overridden package. By then the root's
   // rows from bun.lock have been replaced by freshly parsed ones and belong to no package; they must not be
   // re-resolved as well: a range that is no longer in package.json would add a package the current row then dedupes

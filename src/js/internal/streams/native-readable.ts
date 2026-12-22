@@ -183,7 +183,19 @@ function read(this: NativeReadable, maxToRead: number) {
       },
     );
   } else {
+    const state = this._readableState;
+    const { length } = state;
     this[kRemainingChunk] = handleResult(this, result, chunk, this[kCloseState][0]);
+    // The decoder has kept all of the chunk, a part of a character. maybeReadMore_() takes that for a source without data and stops, so read on.
+    if (
+      state.length === length &&
+      !state.reading &&
+      !this[kCloseState][0] &&
+      (length === 0 || length < state.highWaterMark)
+    ) {
+      state.reading = true;
+      read.$call(this, maxToRead);
+    }
   }
 }
 
@@ -217,6 +229,10 @@ function pushEof(stream: NativeReadable) {
 // the consumer paused); stop the native reader so kernel backpressure reaches
 // the writer (readStop, like net.Socket). The next `_read()` re-enables it.
 function pushAndCheck(stream: NativeReadable, chunk: Buffer | ArrayBufferView) {
+  const state = stream._readableState;
+  // A read(n) is going on that returns only what was buffered before, so a 'readable' listener hears of this chunk by the event alone.
+  // In Node.js no chunk of a pipe comes during a read().
+  if (state.sync && !state.flowing && state.length > 0) state.needReadable = true;
   if (!stream.push(chunk)) {
     const ptr = stream.$bunNativePtr;
     if (ptr) ptr.setFlowing?.(false);

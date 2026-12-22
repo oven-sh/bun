@@ -303,6 +303,186 @@ describe.concurrent("ReadStream destroy()", () => {
   });
 });
 
+describe.concurrent.skipIf(isWindows)("process.stdin of a terminal", () => {
+  async function run(script: string) {
+    using dir = tempDir("stdin-of-a-terminal", { "main.cjs": script });
+    let output = "";
+    const decoder = new TextDecoder();
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      cwd: String(dir),
+      env: bunEnv,
+      terminal: { data: (_, chunk: Uint8Array) => void (output += decoder.decode(chunk, { stream: true })) },
+    });
+    const exitCode = await proc.exited;
+    return { lines: output.split("\r\n").filter(Boolean), exitCode };
+  }
+
+  const look = `
+    function look(stdin) {
+      const first = Object.getPrototypeOf(stdin);
+      return [Object.getPrototypeOf(first) === require("node:fs").ReadStream.prototype, ...Reflect.ownKeys(first)].map(String).join();
+    }
+    function compare(stdin, tty) {
+      const isOfClass = Object.getPrototypeOf(stdin) === tty.ReadStream.prototype;
+      return [stdin instanceof tty.ReadStream, isOfClass, tty.ReadStream.name, typeof tty.ReadStream.prototype.setRawMode].join();
+    }
+  `;
+  const same = ["true,ref,unref,setRawMode,_read,_destroy", "true,true,ReadStream,function"];
+
+  test("is a tty.ReadStream, also when node:tty is loaded behind it", async () => {
+    const script = `${look}
+      const { stdin } = process;
+      console.log(look(stdin));
+      console.log(compare(stdin, require("node:tty")));
+    `;
+    expect(await run(script)).toEqual({ lines: same, exitCode: 0 });
+  });
+
+  test("is a tty.ReadStream when the class was read before", async () => {
+    const script = `${look}
+      const tty = require("node:tty");
+      tty.ReadStream;
+      const { stdin } = process;
+      console.log(look(stdin));
+      console.log(compare(stdin, tty));
+    `;
+    expect(await run(script)).toEqual({ lines: same, exitCode: 0 });
+  });
+
+  test.each(["before", "after"])(
+    "follows methods that the program wraps on tty.ReadStream.prototype %s it is read",
+    async when => {
+      const script = `
+      const calls = [];
+      if (${when === "after"}) process.stdin;
+      const { prototype } = require("node:tty").ReadStream;
+      const { setRawMode } = prototype;
+      prototype.setRawMode = function (flag) {
+        calls.push(["setRawMode", this === process.stdin, flag].join(" "));
+        return setRawMode.call(this, flag);
+      };
+      prototype.added = () => "added";
+      const { stdin } = process;
+      stdin.setRawMode(true);
+      calls.push("raw " + stdin.isRaw);
+      stdin.setRawMode(false);
+      console.log(calls.join(), stdin.added());
+    `;
+      expect(await run(script)).toEqual({
+        lines: ["setRawMode true true,raw true,setRawMode true false added"],
+        exitCode: 0,
+      });
+    },
+  );
+
+  test("is of the class that the program has put in place of tty.ReadStream", async () => {
+    const script = `
+      const tty = require("node:tty");
+      class First extends tty.ReadStream {}
+      class Second extends tty.ReadStream {}
+      tty.ReadStream = First;
+      tty.ReadStream = Second;
+      console.log([process.stdin.constructor.name, process.stdin instanceof Second, process.stdin instanceof First].join());
+    `;
+    expect(await run(script)).toEqual({ lines: ["Second,true,false"], exitCode: 0 });
+  });
+
+  test("is of the class that the program has stored without reading tty.ReadStream", async () => {
+    const script = `
+      const { ReadStream } = require("node:fs");
+      require("node:tty").ReadStream = class Own extends ReadStream {};
+      console.log(process.stdin.constructor.name);
+    `;
+    expect(await run(script)).toEqual({ lines: ["Own"], exitCode: 0 });
+  });
+});
+
+describe.concurrent.skipIf(isWindows)("ReadStream of a terminal that is not stdin", () => {
+  // `typed` is what is typed after each line of the script's output.
+  async function run(script: string, typed: Record<string, string>) {
+    let output = "";
+    const decoder = new TextDecoder();
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const input = new (require("tty").ReadStream)(require("fs").openSync("/dev/tty", "r"));
+         input.setRawMode(true);
+         ${script}`,
+      ],
+      env: bunEnv,
+      terminal: {
+        data(terminal, chunk: Uint8Array) {
+          output += decoder.decode(chunk, { stream: true });
+          for (const [line, keys] of Object.entries(typed)) {
+            if (!output.includes(line + "\r\n")) continue;
+            delete typed[line];
+            terminal.write(keys);
+          }
+        },
+      },
+    });
+    const exitCode = await proc.exited;
+    return { lines: output.split("\r\n").filter(Boolean), exitCode };
+  }
+
+  test("destroy() from a timer ends the read, and the process exits", async () => {
+    const script = `
+      input.once("data", key => setTimeout(() => {
+        console.log(String(key), input.bytesRead);
+        input.on("close", () => console.log("closed"));
+        input.destroy();
+      }, 10));
+      console.log("ready");
+    `;
+    expect(await run(script, { ready: "a" })).toEqual({ lines: ["ready", "a 1", "closed"], exitCode: 0 });
+  });
+
+  test("a child gets the key that is typed after destroy()", async () => {
+    const child = `
+      process.stdin.setRawMode(true);
+      process.stdin.once("data", key => { console.log("child " + key); process.exit(); });
+      console.log("child is ready");
+    `;
+    const script = `
+      input.once("data", key => setTimeout(() => {
+        input.destroy();
+        require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(child)}], { stdio: "inherit" });
+      }, 10));
+      console.log("ready");
+    `;
+    const { lines, exitCode } = await run(script, { ready: "a", "child is ready": "b" });
+    expect(lines).toEqual(["ready", "child is ready", "child b"]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("functions that the program replaces are not called", async () => {
+    const script = `
+      const refuse = () => { throw new Error("called"); };
+      const prototypes = [Blob, ReadableStream, ReadableStreamDefaultReader, Promise].map(it => it.prototype);
+      const [blob, stream, reader, promise] = prototypes;
+      Bun.file = blob.stream = stream.getReader = reader.read = reader.cancel = promise.catch = refuse;
+      input.once("data", key => setTimeout(() => {
+        console.log(String(key));
+        input.on("close", () => console.log("closed"));
+        input.destroy();
+      }, 10));
+      console.log("ready");
+    `;
+    expect(await run(script, { ready: "a" })).toEqual({ lines: ["ready", "a", "closed"], exitCode: 0 });
+  });
+
+  test("unref() lets the process exit while it waits for a key", async () => {
+    const script = `
+      input.on("data", () => {});
+      input.unref();
+      setTimeout(() => console.log("end"), 10);
+    `;
+    expect(await run(script, {})).toEqual({ lines: ["end"], exitCode: 0 });
+  });
+});
+
 describe.concurrent("WriteStream destroy()", () => {
   async function destroyStdioStreams(exhaustDescriptors: boolean) {
     const script = `

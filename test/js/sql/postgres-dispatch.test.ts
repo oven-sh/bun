@@ -242,7 +242,7 @@ test.concurrent("wire order equals queue order", async () => {
     "prepared statement, nested simple query": wire("simple", "B(outer)", "E", "S", "Q"),
     "first execution": wire("nested", "P", "D", "S", "B(outer)", "E", "S", ...nestedBind),
     // An object with a toString asks for the types first. A string does not.
-    "prepare: false": wire("nested", "P", "D", "S", "P", "B(outer)", "E", "S", "P", "D", ...nestedBind),
+    "prepare: false": wire("nested", "P", "D", "S", "P", "D", "B(outer)", "E", "S", "P", "D", ...nestedBind),
   });
 });
 

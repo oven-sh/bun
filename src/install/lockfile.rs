@@ -39,9 +39,9 @@ use crate::string_builder;
 use crate::update_request::{UpdateRequest, VersionSource};
 use crate::{
     self as Install, DependencyID, ExternalSlice, Features, OptionalPackageID, PackageID,
-    PackageManager, PackageNameAndVersionHash, PackageNameHash, TruncatedPackageNameHash,
-    dependency, dependency::Dependency, dependency::DependencyExt as _, initialize_store,
-    npm as Npm,
+    PackageManager, PackageNameAndVersionHash, PackageNameHash, Repository,
+    TruncatedPackageNameHash, dependency, dependency::Dependency, dependency::DependencyExt as _,
+    initialize_store, npm as Npm,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -578,15 +578,93 @@ impl Lockfile {
         log: &bun_ast::Log,
     ) -> LoadResult {
         let result = self.read_from_dir(dir, options, log);
-        self.finish_load(dir, result)
+        self.finish_load(dir, result, log)
     }
 
-    pub(crate) fn finish_load(&mut self, dir: Fd, result: LoadResult) -> LoadResult {
-        if matches!(result, LoadResult::Ok(_)) {
+    pub(crate) fn finish_load(
+        &mut self,
+        dir: Fd,
+        result: LoadResult,
+        log: &bun_ast::Log,
+    ) -> LoadResult {
+        if let LoadResult::Ok(ok) = &result {
+            if !self.has_distinct_name_hashes(log) {
+                let step = match ok.migrated {
+                    Migrated::None => LoadStep::ParseFile,
+                    _ => LoadStep::Migrating,
+                };
+                return LoadResultErr::of(step, BunError::InvalidLockfile, ok.format);
+            }
             self.convert_windows_paths(dir);
             self.rebase_folder_dependencies();
         }
         result
+    }
+
+    /// Most tables use the hash of a package's name as their key. Returns false, and logs an error,
+    /// if two names in the lockfile have the same hash.
+    pub(crate) fn has_distinct_name_hashes(&self, log: &bun_ast::Log) -> bool {
+        let buf = self.buffers.string_bytes.as_slice();
+        let names = self.packages.items_name();
+        let is_same = |first: SemverString, name: SemverString| {
+            let is_same = first.eql(name, buf, buf);
+            if !is_same {
+                log.add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "\"{}\" and \"{}\" can't be in the same lockfile, because their names have the same hash",
+                        bun_core::fmt::escape_control_chars(first.slice(buf)),
+                        bun_core::fmt::escape_control_chars(name.slice(buf)),
+                    ),
+                );
+            }
+            is_same
+        };
+        if !self.package_index.values().all(|entry| {
+            let ids = entry.as_slice();
+            (ids.iter().skip(1)).all(|&id| is_same(names[ids[0]], names[id]))
+        }) {
+            return false;
+        }
+
+        let mut names_without_package: BunHashMap<
+            PackageNameHash,
+            SemverString,
+            IdentityContext<PackageNameHash>,
+        > = BunHashMap::default();
+        let mut is_distinct = |name: SemverString, name_hash: PackageNameHash| {
+            // The packages with this hash all have the same name, as checked above.
+            let first = match self.packages_named(name_hash).first() {
+                Some(&id) => names[id],
+                None => *names_without_package.entry(name_hash).or_insert(name),
+            };
+            is_same(first, name)
+        };
+        let mut has_distinct_names = |dependency: &Dependency, package: OptionalPackageID| {
+            let is_resolved_name = |name: SemverString| {
+                (package.within(names)).is_some_and(|id| names[id].eql(name, buf, buf))
+            };
+            let name = dependency.name;
+            let package_name = match &dependency.version.value {
+                dependency::Value::Npm(npm) => npm.name,
+                dependency::Value::DistTag(dist_tag) => dist_tag.name,
+                _ => name,
+            };
+            // bun.lockb can have the hash of a dependency's name without the name.
+            (is_resolved_name(name) || name.is_empty() || is_distinct(name, dependency.name_hash))
+                && (package_name.eql(name, buf, buf)
+                    || is_resolved_name(package_name)
+                    || is_distinct(
+                        package_name,
+                        Semver::string::Builder::string_hash(package_name.slice(buf)),
+                    ))
+        };
+        (self.buffers.dependencies.iter())
+            .zip(self.buffers.resolutions.iter())
+            .all(|(dependency, &package)| has_distinct_names(dependency, package))
+            && (self.overrides.values())
+                .all(|dependency| has_distinct_names(dependency, OptionalPackageID::NONE))
     }
 
     fn read_from_dir(
@@ -1095,23 +1173,47 @@ impl Lockfile {
     /// Whether the project, and not only a package that it installs, names the tarball URL `url`.
     pub(crate) fn is_tarball_url_of_project(&self, url: &[u8]) -> bool {
         let buf = self.buffers.string_bytes.as_slice();
-        let dependencies = self.buffers.dependencies.as_slice();
-        let packages = &self.packages;
-        let names_url = |declared: &Dependency| {
+        self.package_extensions.any_specifier(|added| added == url)
+            || self.any_dependency_of_project(|declared| {
+                matches!(
+                    &declared.version.value,
+                    dependency::Value::Tarball(dependency::TarballInfo {
+                        uri: dependency::tarball::Uri::Remote(remote),
+                        ..
+                    }) if remote.slice(buf) == url
+                )
+            })
+    }
+
+    /// Whether the project, and not only a package that it installs, names the git repository
+    /// `url`. With a `committish`, the project has to name that too.
+    fn is_repository_of_project(&self, url: &[u8], committish: Option<&[u8]>) -> bool {
+        let buf = self.buffers.string_bytes.as_slice();
+        let is_same = |named_url: &[u8], named_committish: &[u8]| {
+            named_url == url && committish.is_none_or(|committish| named_committish == committish)
+        };
+        self.package_extensions.any_specifier(|added| {
+            let (named_url, named_committish) = crate::repository_real::split_git_specifier(added);
+            is_same(named_url, named_committish)
+        }) || self.any_dependency_of_project(|declared| {
             matches!(
                 &declared.version.value,
-                dependency::Value::Tarball(dependency::TarballInfo {
-                    uri: dependency::tarball::Uri::Remote(remote),
-                    ..
-                }) if remote.slice(buf) == url
+                dependency::Value::Git(named)
+                    if is_same(named.repo.slice(buf), named.committish.slice(buf))
             )
-        };
-        (self.overrides.values().chain(self.catalogs.values())).any(names_url)
-            || self.package_extensions.has_specifier(url)
+        })
+    }
+
+    /// Does `matches` accept an override, a catalog entry, or a dependency of the root, a workspace
+    /// or a `file:` folder that one of them depends on?
+    fn any_dependency_of_project(&self, matches: impl Fn(&Dependency) -> bool) -> bool {
+        let dependencies = self.buffers.dependencies.as_slice();
+        let packages = &self.packages;
+        (self.overrides.values().chain(self.catalogs.values())).any(&matches)
             || (packages.items_resolution().iter_enumerated())
                 .zip(packages.items_dependencies())
                 .any(|((id, resolution), declared)| {
-                    declared.get(dependencies).iter().any(names_url)
+                    declared.get(dependencies).iter().any(&matches)
                         && match resolution.tag {
                             ResolutionTag::Root | ResolutionTag::Workspace => true,
                             // One that only an override selects may be resolved too late.
@@ -1119,6 +1221,35 @@ impl Lockfile {
                             _ => false,
                         }
                 })
+    }
+
+    /// May package `declarer` depend on `repository`, a `git+file:` one? The root, the workspaces and
+    /// the `file:` folders and `git+file:` repositories that the project names may. Any other package
+    /// may if the project names the same repository and committish.
+    pub(crate) fn may_name_local_repository(
+        &self,
+        declarer: PackageID,
+        repository: &Repository,
+    ) -> bool {
+        let buf = self.buffers.string_bytes.as_slice();
+        let is_of_project = match self.packages.items_resolution()[declarer].kind() {
+            ResolutionKind::Root | ResolutionKind::Workspace(_) => true,
+            ResolutionKind::Folder(_) => {
+                self.is_workspace_declared_path(declarer)
+                    || self.is_override_selected_package(declarer)
+            }
+            ResolutionKind::Git(from) => {
+                let url = from.repo.slice(buf);
+                crate::repository_real::is_local_repository(url)
+                    && self.is_repository_of_project(url, None)
+            }
+            _ => false,
+        };
+        is_of_project
+            || self.is_repository_of_project(
+                repository.repo.slice(buf),
+                Some(repository.committish.slice(buf)),
+            )
     }
 
     /// See `is_dependency_of_local_package`.
@@ -2594,9 +2725,11 @@ impl Lockfile {
 
         if let MapEntry::Occupied(same_name) = &entry {
             let resolutions = self.packages.items_resolution();
-            if let Some(&existing_id) = (same_name.get().as_slice().iter())
-                .find(|&&id| pkg.resolution.eql(&resolutions[id], buf, buf))
-            {
+            let names = self.packages.items_name();
+            // `has_distinct_name_hashes` has to see both names.
+            if let Some(&existing_id) = (same_name.get().as_slice().iter()).find(|&&id| {
+                pkg.resolution.eql(&resolutions[id], buf, buf) && pkg.name.eql(names[id], buf, buf)
+            }) {
                 pkg.meta.id = existing_id;
                 return Ok(existing_id);
             }

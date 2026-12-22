@@ -51,6 +51,15 @@ pub(super) fn remove_dependencies_from_package_json(
     any_changes
 }
 
+/// Bun 1.4.3 and older could write `"": "."` to the global package.json.
+fn remove_unnamed_dependencies(package_json: &mut bun_ast::Expr) -> bool {
+    let mut any_changes = false;
+    for list in DependencyGroup::FOUR {
+        any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop(), b"");
+    }
+    any_changes
+}
+
 pub(super) fn package_json_entry_or_crash<'a>(
     manager: &'a mut PackageManager,
     log: &bun_ast::Log,
@@ -106,6 +115,11 @@ pub fn update_package_json_and_install_with_manager(
             &mut update_requests,
             subcommand,
         );
+        for name in core::mem::take(&mut manager.names_matched_by_patterns) {
+            if !update_requests.iter().any(|request| request.name == name) {
+                update_requests.push(UpdateRequest::from_pattern(name));
+            }
+        }
     }
     update_package_json_and_install_with_manager_with_updates(
         manager,
@@ -263,6 +277,8 @@ fn update_package_json_and_install_with_manager_with_updates(
 
     let dependency_list = manager.options.update;
     let mut any_changes = false;
+    let removed_unnamed =
+        manager.options.global && remove_unnamed_dependencies(&mut current_package_json_root);
 
     let mut not_in_workspace_root: Option<&PatchCommitResult> = None;
     match subcommand {
@@ -349,7 +365,10 @@ fn update_package_json_and_install_with_manager_with_updates(
         subcommand,
         Subcommand::Add | Subcommand::Update | Subcommand::Link
     );
-    if (received_requests && manager.update_target_workspaces.is_none()) || any_changes {
+    if (received_requests && manager.update_target_workspaces.is_none())
+        || any_changes
+        || removed_unnamed
+    {
         super::package_json_write_back::record(manager, current_target, received_requests);
     }
 

@@ -292,7 +292,7 @@ fn find_call_site(
         return Some(CallSite {
             kind: ImportSiteKind::Require(call),
             args: found.args,
-            module_require_object: find_module_printed_as_require(hir, bound, callee),
+            module_require_object: find_module_of_require_call(hir, bound, callee),
         });
     }
     if holds_import_meta_require(hir, bound, callee) {
@@ -662,7 +662,20 @@ pub(crate) fn is_free_common_js(
         && !is_in_with_scope(bound, e)
 }
 
+/// The `module` of the callee `access` if the transpiler prints that callee as `require`.
 pub fn find_module_printed_as_require(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    access: ExprId,
+) -> Option<ExprId> {
+    match hir.keeps_module_require {
+        true => None,
+        false => find_module_of_require_call(hir, bound, access),
+    }
+}
+
+/// The `module` of the callee `access` if that is `module.require`.
+pub fn find_module_of_require_call(
     hir: &File<'_>,
     bound: &Bound<'_>,
     access: ExprId,
@@ -702,7 +715,7 @@ pub fn is_linked_by_bundler(hir: &File<'_>, bound: &Bound<'_>, site: ImportSiteK
     let callee = hir.skip_type_assertions(hir[call].callee);
     hir[call].args.len() == 1
         && (is_free_common_js(hir, bound, callee, CommonJsVariable::Require)
-            || find_module_printed_as_require(hir, bound, callee).is_some())
+            || find_module_of_require_call(hir, bound, callee).is_some())
 }
 
 pub fn is_name_read_by_transpiler(

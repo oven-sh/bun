@@ -1997,7 +1997,7 @@ it("takes the size of the input that follows metadata for a hint", () => {
     [METADATA, text.subarray(0, 3)],
     [FINISH, Buffer.alloc(1 << 20, text)],
   ];
-  expect(digest(drive(zlib.createBrotliCompress({ params: { [QUALITY]: 4 } }), steps, 1 << 16))).toBe("9601 44fc15ad");
+  expect(digest(drive(zlib.createBrotliCompress({ params: { [QUALITY]: 4 } }), steps, 1 << 16))).toBe("9569 46e6b053");
 });
 
 it("emits metadata in several steps", () => {
@@ -3260,6 +3260,21 @@ describe.each([2, 3, 4, 5, 6, 7, 8, 9])("quality %d", quality => {
   });
 });
 
+it.each([
+  [2, 1.05],
+  [3, 1.05],
+  [4, 1.05],
+  [5, 1.1],
+  [6, 1.03],
+])("finds ids that come back after 475 KB at quality %d", (quality, most) => {
+  const random = createCipheriv("aes-128-ctr", Buffer.alloc(16, 5), Buffer.alloc(16)).update(Buffer.alloc(160000));
+  const ids = random.toString("hex").match(/.{32}/g);
+  const rows = Array.from({ length: 25000 }, (_, i) => `${1766100000 + i},${ids[i % ids.length]},${noise[i]}\n`);
+  const log = Buffer.from(rows.join(""));
+  const size = quality => parseInt(roundTrip(log, { [QUALITY]: quality }));
+  expect(size(quality)).toBeLessThan(most * size(9));
+});
+
 describe("a dictionary", () => {
   const random = createCipheriv("aes-128-ctr", Buffer.alloc(16, 4), Buffer.alloc(16)).update(Buffer.alloc(1 << 20));
   const part = (start, length) => random.subarray(start, start + length);
@@ -3273,6 +3288,10 @@ describe("a dictionary", () => {
     for (let at = 0, i = 0; (at += steps[i++ % steps.length]) < copy.length;) copy[at] ^= 1 + (random[at] & 15);
     return copy;
   }
+  it.each([5, 6])("is copied from as long as it goes on matching, for four letters at quality %d", quality => {
+    const letters = Buffer.from(random.map(byte => "ACGT".charCodeAt(byte & 3)));
+    expect(parseInt(roundTrip(edited(letters, 1000), { [QUALITY]: quality }, letters))).toBeLessThan(3000);
+  });
   /** The last stream starts after `offset` bytes. */
   function compress(dictionary, parts, params, { flush = Infinity, offset = 0 } = {}) {
     const input = Buffer.concat([parts].flat(3));
@@ -3371,7 +3390,7 @@ describe("a dictionary", () => {
       () => [part(0, 300_000), pieces(part(0, 300_000), 500, 2000)],
       {},
       {},
-      "12159 4d83d28d,2009 2e46940e,2015 f8aea725",
+      "6008 4bce466e,2009 2e46940e,2015 f8aea725",
     ],
     [
       "other distance codes",
@@ -3427,7 +3446,7 @@ describe("a dictionary", () => {
       () => [part(0, 100_000), Buffer.alloc(1_200_000), pieces(part(0, 100_000), 3000, 10)],
       { [LGWIN]: 20 },
       {},
-      "13874 658bb7fb,15475 197c8ded,12011 6d7e672b",
+      "13850 53209088,15475 197c8ded,12011 6d7e672b",
     ],
     [
       "noise before it",
@@ -3452,7 +3471,7 @@ describe("a dictionary", () => {
       ],
       {},
       {},
-      "610592 42d41944,610592 42d41944,609019 99bc5fdb",
+      "610289 7c80447d,610592 42d41944,609019 99bc5fdb",
     ],
     [
       "short flushes",
@@ -3551,7 +3570,7 @@ describe("a dictionary", () => {
       () => [counter(60_000, 1), counter(30_000, 2)],
       {},
       {},
-      "44075 6e394758,18594 abcce59a,18665 dbc2b5fa",
+      "49084 3f99b0cb,18594 abcce59a,18665 dbc2b5fa",
     ],
     [
       "a counter between flushes",
@@ -3603,7 +3622,7 @@ describe("a dictionary", () => {
       () => [random, pieces(random, 1200, 16).map((it, i) => [it, prose().subarray(100 * i, 100 * i + 100)])],
       { [LGWIN]: 16 },
       {},
-      "55118 4643dfe9,36389 c653c699,35561 f9b0b84d",
+      "52156 fcf4c386,36389 c653c699,35561 f9b0b84d",
     ],
     [
       "noise that has left the window",

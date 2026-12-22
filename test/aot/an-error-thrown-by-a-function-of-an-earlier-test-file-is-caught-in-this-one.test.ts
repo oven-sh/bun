@@ -5,13 +5,14 @@ import { run } from "./harness/run";
 import { testOneByOne as test } from "./supported";
 
 // `bun test --isolate` gives each test file a fresh realm of one VM, and each realm runs an instance of the compiled program of its own.
-// `Bun.s3` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too. A native addon that keeps a reference carries values the same way.
+// `objectOfThisVM()` is one object for the VM, so what a file hangs on it is there for the next file, in plain Bun too. A native addon that keeps a reference carries values the same way.
 // Where this file calls a function of the earlier one, compiled frames of two instances stand in front of one entry into the VM. Unwinding remembered one instance for all of them,
 // left the stack pointer of the handler with the earlier file's instance, and the handler of this file took its own, which was zero: a crash.
 const asks = `import { test } from "bun:test";
+import { objectOfThisVM } from "bun:internal-for-testing";
 import * as ours from "./kit.mjs";
 test("throws", () => {
-  const theirs = Bun.s3.kept;
+  const theirs = objectOfThisVM().kept;
   const tell = (label, run) => {
     let said;
     try { said = "returns " + run(); } catch (e) { said = "throws " + (e instanceof ours.Fault ? "our " : e instanceof theirs.Fault ? "their " : "") + (e?.name ?? typeof e) + " " + (e?.message ?? e); }
@@ -45,7 +46,7 @@ test("throws", () => {
     tell("after all that ours still works:", () => { try { ours.fail(); } catch (e) { return e instanceof ours.Fault; } });
     tell("many times:", () => { let n = 0; for (let i = 0; i < 2000; i++) { try { (i & 1 ? theirs : ours).fail(); } catch (e) { n += e instanceof theirs.Fault ? 1 : 1000; } } return n; });
   }
-  Bun.s3.kept = ours;
+  objectOfThisVM().kept = ours;
 });
 `;
 

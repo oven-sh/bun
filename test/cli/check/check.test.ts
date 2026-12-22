@@ -61,6 +61,10 @@ const withResolveJsonModule = JSON.stringify({
 // `"".repeat` is slow in debug builds of JavaScriptCore.
 const repeat = (text: string, count: number) => Buffer.alloc(text.length * count, text).toString();
 
+// How deep an array type is nested to run the type checker out of stack. It may use 1 GB, and on x64 a level takes 260 bytes of that in a hardened build and about
+// 2,000 in any other release build. A debug or ASAN build runs out at the smaller depth.
+const depthBeyondStack = isDebug || isASAN ? 1_000_000 : 12_000_000;
+
 function project(files: Record<string, string>) {
   return tempDir("bun-check", {
     "tsconfig.json": tsconfig,
@@ -4459,14 +4463,13 @@ after/src/reader.ts(2,14): error TS2322: Type '"second"' is not assignable to ty
 
     // One project checks the shared global file while the others wait for the result. There is no result to share here.
     // The last round has the stack for the first, in a release build without sanitizers. Nothing has it for the second.
-    for (const [depth, reports] of [
-      [100_000, 0],
-      [1_000_000, 5],
-    ]) {
+    for (const [depth, names, reports] of [
+      [100_000, ["a", "b", "c", "d", "e"], 0],
+      [depthBeyondStack, ["a", "b"], 2],
+    ] as const) {
       test.skipIf(reports === 0 && (isDebug || isASAN))(
-        `an array type nested ${depth} deep in a global file: ${reports} of five projects run out of stack`,
+        `an array type nested ${depth} deep in a global file: ${reports} of ${names.length} projects run out of stack`,
         async () => {
-          const names = ["a", "b", "c", "d", "e"];
           const files: Record<string, string> = {
             "tsconfig.json": JSON.stringify({ files: [], references: names.map(name => ({ path: `./${name}` })) }),
             "shared/deep.d.ts": `type Deep = number${repeat("[]", depth)};\ndeclare const one: 1;\n`,
@@ -5676,6 +5679,79 @@ export { Types, Values, Shadowed };
       using dir = project({ "a.ts": `export const a = (;\nexport const b: string = 1;\n` });
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`"a.ts(1,19): error TS1109: Expression expected."`);
+      expect(exitCode).toBe(1);
+    });
+
+    test("a function with a JSDoc `@type` fixes no type parameter of the call it's an argument of", async () => {
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, allowJs: true, checkJs: true },
+        }),
+        "lib.d.ts": `export interface Base { type: string }
+export interface Mine extends Base { type: "mine"; children: Base[] }
+export declare function one<K extends Base>(f: (p: K) => void): K;
+export declare function both<K extends Base>(f: (p: K) => void, g: (p: K) => void): K;
+export declare function same<K extends Base>(f: (p: K) => K): K;
+export declare function bound<K extends Base>(f: (this: K, n: number) => void): K;
+`,
+        "index.js": `import { one, both, same, bound } from "./lib";
+/** @import { Mine, Base } from "./lib" */
+const results = [
+  one(/** @type {(p: Mine) => void} */ function (p) { p.children; }),
+  one(/** @type {(p: Mine) => void} */ p => { p.children; }),
+  one(Math.random() > 0.5 ? /** @type {(p: Mine) => void} */ function (p) {} : () => {}),
+  both(/** @type {(p: Mine) => void} */ function (p) {}, p => { p.children; }),
+  same(/** @type {(p: Mine) => Mine} */ function (p) { return p; }),
+  bound(/** @type {(this: Mine, n: number) => void} */ function (n) { this.children; }),
+];
+/** @type {Mine[]} */
+export const mine = results;
+// Without \`this\` in the type, the call gives it one.
+bound(/** @type {(n: number) => void} */ function (n) { this.type; });
+// An argument without any type comes first, and its parameter makes it \`Base\`.
+both(p => { p.children; }, /** @type {(p: Base) => void} */ function (p) {});
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toBe("index.js(16,15): error TS2339: Property 'children' does not exist on type 'Base'.");
+      expect(exitCode).toBe(1);
+    });
+
+    test("a callee that may be undefined is reported if an argument is assigned in a loop", async () => {
+      const body = (call: string) => `  return () => {
+    let x;
+    while (m.a) x = m.b(x);
+    return ${call};
+  };
+`;
+      const calls = [
+        "cb(x)",
+        "o.f(x)",
+        "list[0](x)",
+        "nullable(x)",
+        "either(x)",
+        "typed(x)",
+        "cb!(x)",
+        "cb?.(x)",
+        "m.c(x)",
+      ];
+      using dir = project({
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, noUncheckedIndexedAccess: true },
+        }),
+        "index.ts": `declare const m: any, cb: Function | undefined, o: { f?: Function }, list: Function[];
+declare const nullable: Function | null, either: Function | null | undefined, typed: ((x: any) => number) | undefined;
+${calls.map((call, i) => `export function f${i}() {\n${body(call)}}\n`).join("")}`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.split("\n")).toEqual([
+        "index.ts(7,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+        "index.ts(14,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+        "index.ts(21,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+        "index.ts(28,12): error TS2721: Cannot invoke an object which is possibly 'null'.",
+        "index.ts(35,12): error TS2723: Cannot invoke an object which is possibly 'null' or 'undefined'.",
+        "index.ts(42,12): error TS2722: Cannot invoke an object which is possibly 'undefined'.",
+      ]);
       expect(exitCode).toBe(1);
     });
 
@@ -9581,9 +9657,9 @@ const wrong: number = "";
       expect(exitCode).toBe(1);
     });
 
-    test("reports running out of stack, and the file's other error, for an array type nested 1,000,000 deep", async () => {
+    test("reports running out of stack, and the file's other error, for an array type nested too deep", async () => {
       using dir = project({
-        "a.ts": `export type T = number${repeat("[]", 1_000_000)};\nexport const wrong: number = "";\n`,
+        "a.ts": `export type T = number${repeat("[]", depthBeyondStack)};\nexport const wrong: number = "";\n`,
       });
       const { stdout, stderr, exitCode } = await check(dir);
       expect(stdout).toBe(`a.ts(2,14): error TS2322: Type 'string' is not assignable to type 'number'.`);

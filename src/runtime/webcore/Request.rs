@@ -331,17 +331,24 @@ impl Request {
     ) -> bun_jsc::WrapperGuard<'_, Self> {
         self.calculate_estimated_byte_size();
         let this = js::wrap(self, global_object);
-        this.set_js_ref_weak();
-
-        this.check_body_stream_ref(global_object);
-        this.keep_stores_of_signal(this.to_js(), global_object);
+        Self::hand_over_to_wrapper(&this, global_object);
         this
     }
 
-    /// A listener that script adds to `signal` later is called with them.
-    fn keep_stores_of_signal(&self, this_value: JSValue, global: &JSGlobalObject) {
+    /// The stream of the body and the signal's object can lead back to the wrapper, so only the wrapper keeps them.
+    pub(crate) fn hand_over_to_wrapper(
+        this: &bun_jsc::WrapperGuard<'_, Self>,
+        global_object: &JSGlobalObject,
+    ) {
+        this.set_js_ref_weak();
+        this.check_body_stream_ref(global_object);
+        this.keep_signal_object(this.to_js(), global_object);
+    }
+
+    /// Only its JS object keeps `signal.reason` alive, and the stores that a listener is called with.
+    fn keep_signal_object(&self, this_value: JSValue, global: &JSGlobalObject) {
         if let Some(signal) = self.signal.get()
-            && let Some(object) = signal.object_with_stores(global)
+            && let Some(object) = signal.js_object(global)
         {
             js::signal_set_cached(this_value, global, object);
         }
@@ -1092,7 +1099,7 @@ impl Request {
         this_value.set_js_ref_weak();
         let this = Self::wrapped_by(this_value);
         this.check_body_stream_ref(cx.global());
-        this.keep_stores_of_signal(this_value.to_js(), cx.global());
+        this.keep_signal_object(this_value.to_js(), cx.global());
         Ok(this_value)
     }
 

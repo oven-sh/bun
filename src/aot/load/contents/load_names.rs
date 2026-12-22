@@ -12,8 +12,8 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, FoldedValue, MadeByCall};
 use bun_sema::hir::{
-    BinOp, Branches, CallId, ExprId, ExprKind, File, FnId, FnKind, ImportId, PatKind, PropId,
-    PropKey, PropKind, Span, StmtKind,
+    BinOp, Branches, CallId, ExprId, ExprKind, File, FnId, FnKind, ImportId, MemberKey, PatKind,
+    PropId, PropKey, PropKind, Span, StmtKind,
 };
 use bun_sema::import_sites::{
     ExportedNames, ImportSite, ImportSiteKind, ImportSpecifier,
@@ -74,6 +74,7 @@ pub(crate) struct NamedLoads {
     pub written_as_values: Vec<RuntimeModule>,
     pub written_as_keys: Vec<RuntimeModule>,
     pub loads_by_unknown_name: bool,
+    pub asks_unknown_object_for_modules: bool,
     pub loads_by_path_alone: bool,
     pub loads_by_unknown_path: bool,
     pub loads_by_unknown_name_without_site: bool,
@@ -1242,6 +1243,17 @@ impl ContentsScan<'_, '_> {
             let has_unknown_name = add_names_in(self, argument, true);
             self.found.names.loads_by_unknown_name |= has_unknown_name;
             self.found.names.loads_by_unknown_name_without_site |= has_unknown_name;
+            return;
+        }
+        // The object may be `process`, which a test hands on without opening what it leads to. The host answers, also with a module that the files import by some of its names.
+        let asks_unknown_object = self.input.runs_tests
+            && self.builtins.builtin_of_expression(callee).is_none()
+            && hir
+                .member_key(callee)
+                .is_some_and(|(_, key)| matches!(key, MemberKey::Name(known::getBuiltinModule)));
+        if asks_unknown_object {
+            let has_unknown_name = add_names_in(self, argument, true);
+            self.found.names.asks_unknown_object_for_modules |= has_unknown_name;
             return;
         }
         if is_made_with_own_require(request, callee)

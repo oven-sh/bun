@@ -59,7 +59,7 @@ impl NoUselessRename {
             {
                 return None;
             }
-            // ESLint leaves out the `type`, and then the name isn't found when the module is loaded.
+            // Before version 10.15, ESLint left out the `type`, so the name wasn't found when the module was loaded.
             Some(fixer.replace(node, [modifier, file.slice(replacement)].concat()))
         });
     }

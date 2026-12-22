@@ -20,7 +20,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "fs";
-import { chmod, mkdir, readlink, rm, symlink } from "fs/promises";
+import { chmod, mkdir, readlink, realpath, rm, symlink } from "fs/promises";
 import {
   bunEnv,
   bunExe,
@@ -324,6 +324,63 @@ test.concurrent("handles cyclic dependencies", async () => {
       "a-dep-b": "1.0.0",
     },
   });
+});
+
+// Each has a bin and depends on the next one, and `c` on itself too. The tarball of `late` arrives when the others are unpacked.
+test.concurrent.each(["a", "b", "c", "c that fails"])("links the bins of a dependency cycle (late: %s)", async name => {
+  const next = { a: "b", b: "c", c: "a" };
+  const late = name[0];
+  const fails = name.endsWith("fails");
+  using dir = tempDir("cyclic-bins", {
+    "package.json": JSON.stringify({ name: "cyclic-bins", dependencies: { a: "1.0.0" } }),
+  });
+  const packageDir = String(dir);
+  const store = join(packageDir, "node_modules", ".bun");
+  const others = Object.keys(next).filter(other => other !== late);
+  await using server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      const { origin, pathname } = new URL(request.url);
+      const name = pathname[1] as keyof typeof next;
+      const dependencies = { [next[name]]: "1.0.0", ...(name === "c" && { c: "1.0.0" }) };
+      const manifest = { name, version: "1.0.0", bin: `${name}.js`, dependencies };
+      if (!pathname.endsWith(".tgz")) {
+        const versions = { "1.0.0": { ...manifest, dist: { tarball: `${origin}/${name}.tgz` } } };
+        return Response.json({ name, versions, "dist-tags": { latest: "1.0.0" } });
+      }
+      if (name === late) {
+        const files = others.map(other => join(store, `${other}@1.0.0`, "node_modules", other, "package.json"));
+        while (!files.every(file => existsSync(file))) await Bun.sleep(1);
+        await Bun.sleep(50);
+        if (fails) return new Response(null, { status: 404 });
+      }
+      const files = {
+        "package/package.json": JSON.stringify(manifest),
+        [`package/${name}.js`]: `#!/usr/bin/env node\nconsole.log("${name}")`,
+      };
+      return new Response(await new Bun.Archive(files, { compress: "gzip" }).bytes());
+    },
+  });
+  const config = `[install]\nlinker = "isolated"\nregistry = "${server.url}"\ncache = ".bun-cache"\n`;
+  await write(join(packageDir, "bunfig.toml"), config);
+  const env = { ...bunEnv, BUN_INSTALL_CACHE_DIR: undefined };
+  const stdio = ["ignore", "ignore", "pipe"] as const;
+
+  // With a lockfile, the packages are linked while others are still downloaded.
+  await using lock = spawn({ cmd: [bunExe(), "install", "--lockfile-only"], cwd: packageDir, env, stdio });
+  expect(await lock.exited).toBe(0);
+  await using proc = spawn({ cmd: [bunExe(), "install"], cwd: packageDir, env, stdio });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  const bins = (entry: string) => readdirSorted(join(store, `${entry}@1.0.0`, "node_modules", ".bin"));
+  expect(await bins("a")).toHaveBins(["a", "b"]);
+  if (fails) {
+    expect(stderr).toContain("404");
+  } else {
+    expect(await bins("b")).toHaveBins(["b", "c"]);
+    expect(await bins("c")).toHaveBins(["a", "c"]);
+  }
+  expect(exitCode).toBe(fails ? 1 : 0);
 });
 
 test.concurrent("a package reached through a dependency cycle dedupes into one store entry", async () => {
@@ -2985,6 +3042,82 @@ describe.concurrent("optional peers", () => {
   });
 });
 
+test.concurrent("an override of a package that another one bundles, and optional peers", async () => {
+  const optionalPeer = (name: string) => ({
+    peerDependencies: { [name]: "*" },
+    peerDependenciesMeta: { [name]: { optional: true } },
+  });
+  const manifests = [
+    { name: "canvas", version: "1.0.0" },
+    { name: "parser", version: "1.0.0", ...optionalPeer("canvas") },
+    { name: "parser", version: "2.0.0", ...optionalPeer("canvas") },
+    { name: "bundles-parser", version: "1.0.0", dependencies: { parser: "^1.0.0" }, bundleDependencies: ["parser"] },
+    { name: "uses-parser", version: "1.0.0", dependencies: { parser: "^2.0.0" } },
+    { name: "extends-parser", version: "1.0.0", optionalDependencies: { canvas: "*" }, ...optionalPeer("parser") },
+  ];
+  await using server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const [, name, version] = new URL(req.url).pathname.split("/");
+      const versions = manifests.filter(manifest => manifest.name === name);
+      if (version) {
+        const files: Record<string, string> = {
+          "package/package.json": JSON.stringify(versions.find(manifest => manifest.version === version)),
+        };
+        if (name === "bundles-parser") {
+          files["package/node_modules/parser/package.json"] = JSON.stringify(manifests[1]);
+        }
+        return new Response(await new Bun.Archive(files, { compress: "gzip" }).blob());
+      }
+      return Response.json({
+        name,
+        "dist-tags": { latest: versions.at(-1)!.version },
+        versions: Object.fromEntries(
+          versions.map(manifest => [
+            manifest.version,
+            { ...manifest, dist: { tarball: `${server.url}${name}/${manifest.version}/package.tgz` } },
+          ]),
+        ),
+      });
+    },
+  });
+  using dir = tempDir("isolated-override-bundled", {
+    "bunfig.toml": `[install]\nregistry = "${server.url}"\nlinker = "isolated"\n`,
+    "package.json": JSON.stringify({
+      name: "root",
+      workspaces: ["packages/*"],
+      devDependencies: { "bundles-parser": "1.0.0" },
+      optionalDependencies: { "extends-parser": "1.0.0" },
+      overrides: { parser: "2.0.0" },
+    }),
+    "packages/member/package.json": JSON.stringify({
+      name: "member",
+      dependencies: { "uses-parser": "1.0.0" },
+      ...optionalPeer("canvas"),
+    }),
+  });
+
+  for (const args of [["--lockfile-only"], []]) {
+    await using proc = spawn({
+      cmd: [bunExe(), "install", ...args],
+      cwd: String(dir),
+      env: installEnv(String(dir)),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).not.toContain("error:");
+    expect(exitCode, stderr).toBe(0);
+  }
+
+  const versionFor = (...path: string[]) =>
+    createRequire(join(realpathSync(join(String(dir), ...path)), "package.json"))("parser/package.json").version;
+  expect({
+    "uses-parser": versionFor("packages", "member", "node_modules", "uses-parser"),
+    "bundles-parser": versionFor("node_modules", "bundles-parser"),
+  }).toEqual({ "uses-parser": "2.0.0", "bundles-parser": "1.0.0" });
+});
+
 // `peer-deps@1.0.0` has `peerDependencies: { "no-deps": "*" }`, so each workspace gets a store entry
 // of its own. The packages are peer-deps@1.0.0, no-deps@1.0.0 and no-deps@1.1.0.
 test.concurrent("the store entries of one package count as one installed package", async () => {
@@ -3871,6 +4004,39 @@ test.concurrent("aliased peer dependency binds to its real package across instal
   await rm(join(packageDir, "packages", "m", "node_modules"), { recursive: true, force: true });
   await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
   expect(await file(aliasLink).json()).toEqual(fresh);
+});
+
+test.concurrent("a peer keeps the root's own dependency across installs from bun.lock", async () => {
+  const { packageDir } = await registry.createTestDir({
+    bunfigOpts: { linker: "isolated" },
+    files: {
+      "package.json": JSON.stringify({
+        name: "peer-of-the-root",
+        dependencies: {
+          "no-deps": "2.0.0",
+          "peer-deps-fixed": "1.0.0",
+          "vendored": "file:./vendored",
+        },
+      }),
+      "vendored/package.json": JSON.stringify({
+        name: "vendored",
+        version: "1.0.0",
+        dependencies: { "no-deps": "npm:a-dep@1.0.1", "peer-deps-fixed": "1.0.0" },
+      }),
+    },
+  });
+  const peer = async () => {
+    const dependent = await realpath(join(packageDir, "node_modules", "peer-deps-fixed"));
+    const { name, version } = await file(join(dependent, "..", "no-deps", "package.json")).json();
+    return `${name}@${version}`;
+  };
+
+  await runBunInstall(installEnv(packageDir), packageDir, { allowWarnings: true });
+  expect(await peer()).toBe("no-deps@2.0.0");
+
+  await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
+  await runBunInstall(installEnv(packageDir), packageDir, { allowWarnings: true, frozenLockfile: true });
+  expect(await peer()).toBe("no-deps@2.0.0");
 });
 
 test.concurrent("optional ranged peer keeps its hoisted-tree binding across installs from bun.lock", async () => {

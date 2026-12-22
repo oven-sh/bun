@@ -326,8 +326,10 @@ async function compileAheadOfTime(app: string, entry: string) {
     exitCode: 0,
   });
   const { free, tested, byName } = JSON.parse(built.stdout.match(/^\{.*$/m)![0]).dependencyAccesses;
+  const inputs = Object.keys(json(join(app, meta)).inputs);
   return {
-    read: javascriptOfPackage(Object.keys(json(join(app, meta)).inputs)),
+    // The metafile also lists the files that the types come from.
+    read: javascriptOfPackage(inputs.filter(path => !path.endsWith(".d.ts"))),
     accessesOfPackages: `${free} of ${free + tested + byName}`,
     ran: await run(app, [executable(app, compiled)]),
   };
@@ -1141,6 +1143,8 @@ describe.concurrent("a package from bun build --library --format=cjs", () => {
         read: ["node_modules/@acme/shapes/index.js", "node_modules/@acme/shapes/version.js"],
         ran: { stdout: printed, stderr: "", exitCode: 0 },
       });
+      const { inputs } = json(join(app, "meta-app.ts.json"));
+      expect(javascriptOfPackage(Object.keys(inputs))).toContain("node_modules/@acme/shapes/index.d.ts");
     },
   );
 

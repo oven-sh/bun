@@ -26,17 +26,13 @@ use bun_ast::DeclaredSymbol;
 use bun_ast::runtime::{ReplaceableExportMap, TestRunRole};
 use bun_ast::{B, E, Expr, G, S, Stmt};
 
-// Named instantiations of `P<'_, TS>`.
-pub type JavaScriptParser<'a, 'log> = P<'a, 'log, false>;
-pub type TSXParser<'a, 'log> = P<'a, 'log, true>;
-
 // In AST crates, ListManaged(T) backed by the arena → bumpalo Vec.
 type BumpVec<'bump, T> = bun_alloc::ArenaVec<'bump, T>;
 
 /// What `Parser::parse_only` parsed.
 pub struct ParsedOnly<'p, 'a, 'log> {
     pub stmts: &'p [js_ast::Stmt],
-    p: &'p P<'a, 'log, false>,
+    p: &'p P<'a, 'log>,
 }
 
 impl<'a> ParsedOnly<'_, 'a, '_> {
@@ -163,6 +159,9 @@ pub struct Options<'a, 'log> {
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
     pub lower_import_meta_main_for_node_js: bool,
+    /// The output has no `import.meta.require`, so "var __require = import.meta.require" of an earlier `bun build --target=bun` takes
+    /// the `require` of this bundle.
+    pub replaces_require_of_bun_output: bool,
 
     /// When using react fast refresh or server components, the framework is
     /// able to customize what import sources are used.
@@ -182,7 +181,7 @@ pub struct Options<'a, 'log> {
     /// module rather than becoming a redirect to what it re-exports.
     pub is_entry_point: bool,
 
-    /// A first pass found that "var require = require || fn" is `fn`.
+    /// A first pass found that "var require = require || fn" is `fn`, or that only calls of `module.require` ask for the wrapper.
     pub is_without_commonjs_wrapper: bool,
 }
 
@@ -272,6 +271,7 @@ impl Options<'_, '_> {
             resolve_dir: None,
             import_meta_main_value: self.import_meta_main_value,
             lower_import_meta_main_for_node_js: self.lower_import_meta_main_for_node_js,
+            replaces_require_of_bun_output: self.replaces_require_of_bun_output,
             framework: self.framework,
             repl_mode: self.repl_mode,
             lower_toml_datetimes: self.lower_toml_datetimes,
@@ -356,6 +356,7 @@ impl Options<'_, '_> {
             resolve_dir: None,
             import_meta_main_value: None,
             lower_import_meta_main_for_node_js: false,
+            replaces_require_of_bun_output: false,
             framework: None,
             repl_mode: false,
             lower_toml_datetimes: loader == options::Loader::Toml,
@@ -446,8 +447,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 }
 
 // ── live `Parser::parse` / `Parser::scan_imports` symbols ────────────────
-// `parse()` is the real const-generic dispatcher. `_parse` carries the correct `<const TS, JX>`
-// shape but its body is blocked on `P::{init, prepare_for_visit_pass,
+// The body of `_parse` is blocked on `P::{init, prepare_for_visit_pass,
 // append_part, to_ast, …}` (gated in P.rs); the full ported body is preserved
 // per-method-gated in the impl block below and replaces this stub once that
 // surface lands.
@@ -467,33 +467,23 @@ impl<'a, 'log> Parser<'a, 'log> {
         {
             self.options.ts = true;
             self.options.jsx.parse = true;
-            return self._parse::<true>(host, cache);
         }
-
-        // JSX is no longer part of the parser's monomorphization (it only
-        // affects a few expr arms — see `parser.rs`); `P::init` reads the
-        // transform mode off `options.jsx.parse` at runtime, so the only
-        // remaining compile-time split is TypeScript.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if self.options.ts {
-                self._parse::<true>(host, cache)
-            } else {
-                self._parse::<false>(host, cache)
-            }
-        }
+        self._parse(host, cache)
     }
 
     /// Parses, and visits nothing: `f` gets the statements as they were written (nothing folded, dropped or bound).
     /// `Err`: the source does not parse.
     #[cold]
     pub fn parse_only<R>(self, f: impl FnOnce(&ParsedOnly<'_, 'a, '_>) -> R) -> Result<R, Error> {
-        let p = &mut JavaScriptParser::init(
+        let p = &mut P::init(
             self.bump,
             self.source,
             self.define,
             self.lexer,
-            self.options,
+            Options {
+                ts: false,
+                ..self.options
+            },
         );
         p.starts_for_parse_only = Some(Default::default());
         if p.lexer.token == js_lexer::T::THashbang {
@@ -524,15 +514,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     pub fn literals_and_comments(mut self) -> Result<Vec<bun_ast::Range>, Error> {
         // `init` has read the first token already.
         self.lexer.restart_with_literals()?;
-        match self.options.ts {
-            true => self.literals_and_comments_in::<true>(),
-            false => self.literals_and_comments_in::<false>(),
-        }
-    }
-
-    #[cold]
-    fn literals_and_comments_in<const TS: bool>(self) -> Result<Vec<bun_ast::Range>, Error> {
-        let p = &mut P::<TS>::init(
+        let p = &mut P::init(
             self.bump,
             self.source,
             self.define,
@@ -557,23 +539,16 @@ impl<'a, 'log> Parser<'a, 'log> {
     }
 
     /// Bundler-only scan pass (see `bundler/cache.rs`). Never reached from
-    /// `bun run`, so keep the `_scan_imports` monomorphizations out of the hot
+    /// `bun run`, so keep `_scan_imports` out of the hot
     /// `.text` between the lexer and the live `_parse` bodies.
     #[cold]
     pub fn scan_imports(self, scan_pass: &mut ScanPassResult<'a>) -> Result<(), Error> {
-        if self.options.ts {
-            self._scan_imports::<true>(scan_pass)
-        } else {
-            self._scan_imports::<false>(scan_pass)
-        }
+        self._scan_imports(scan_pass)
     }
 
     #[cold]
-    fn _scan_imports<const TS: bool>(
-        self,
-        scan_pass: &mut ScanPassResult<'a>,
-    ) -> Result<(), Error> {
-        let p = &mut P::<TS>::init(
+    fn _scan_imports(self, scan_pass: &mut ScanPassResult<'a>) -> Result<(), Error> {
+        let p = &mut P::init(
             self.bump,
             self.source,
             self.define,
@@ -588,7 +563,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         p.import_records =
             crate::p::ImportRecordList::Scan(core::mem::take(&mut scan_pass.import_records));
         p.named_imports = core::mem::take(&mut scan_pass.named_imports);
-        if TS {
+        if p.options.ts {
             p.parse_pass_symbol_uses = Some(core::mem::take(&mut scan_pass.used_symbols));
         }
         let result = Self::scan_imports_with(p);
@@ -601,11 +576,11 @@ impl<'a, 'log> Parser<'a, 'log> {
     }
 
     #[cold]
-    fn scan_imports_with<const TS: bool>(p: &mut P<'a, '_, TS>) -> Result<(), Error> {
+    fn scan_imports_with(p: &mut P<'a, '_>) -> Result<(), Error> {
         // The problem with our scan pass approach is type-only imports.
         // We don't have accurate symbol counts.
         // So we don't have a good way to distinguish between a type-only import and not.
-        if TS {
+        if p.options.ts {
             // Pre-size the name-keyed usage map so the scan pass doesn't
             // re-hash it one identifier reference at a time (≈ one tracked
             // symbol per 16 source bytes). `ensure_total_capacity` is a no-op
@@ -644,7 +619,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
 
         //
-        if TS {
+        if p.options.ts {
             for import_record in p.import_records.items_mut() {
                 // Mark everything as unused
                 // Except:
@@ -710,7 +685,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     }
 }
 
-impl<'a> JavaScriptParser<'a, '_> {
+impl<'a> P<'a, '_> {
     pub(crate) fn lazy_export_ast(
         &mut self,
         expr: Expr,
@@ -855,7 +830,7 @@ enum DateTimeLowerContainer {
 /// shaking may drop unused exports. Iterative: deep dotted TOML headers nest
 /// objects far beyond safe recursion depth.
 fn lower_date_time_literals<'a>(
-    p: &mut JavaScriptParser<'a, '_>,
+    p: &mut P<'a, '_>,
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
 ) {
@@ -880,7 +855,7 @@ fn lower_date_time_literals<'a>(
 }
 
 fn lower_one_date_time_literal<'a>(
-    p: &mut JavaScriptParser<'a, '_>,
+    p: &mut P<'a, '_>,
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
     work: &mut Vec<DateTimeLowerContainer>,
@@ -941,7 +916,7 @@ fn lower_one_date_time_literal<'a>(
     }
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// Whether one of the file's own `import` statements stays. TypeScript drops one whose names are all types.
     fn keeps_import_statement(&self, parts: &[js_ast::Part]) -> bool {
         let mut stmts = parts.iter().flat_map(|part| part.stmts.iter());
@@ -963,7 +938,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             let is_used = |r#ref: js_ast::Ref| {
                 let index = r#ref.inner_index() as usize;
-                match TYPESCRIPT {
+                match self.options.ts {
                     true => self.ts_use_counts[index] != 0,
                     false => self.symbols[index].use_count_estimate != 0,
                 }
@@ -1016,7 +991,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 }
 
 impl<'a, 'log> Parser<'a, 'log> {
-    fn _parse<const TS: bool>(
+    fn _parse(
         self,
         host: Option<&'log mut dyn Host>,
         cache: Option<&mut dyn TranspilerCache>,
@@ -1032,7 +1007,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             orig_error_count,
         } = self;
 
-        let p = &mut P::<TS>::init(bump, source, define, lexer, options);
+        let p = &mut P::init(bump, source, define, lexer, options);
         p.host = host;
         let log_at_start = p.log_position();
 
@@ -1457,6 +1432,10 @@ impl<'a, 'log> Parser<'a, 'log> {
             });
         }
 
+        if let Some(part) = p.declaration_of_module_require() {
+            before.push(part);
+        }
+
         let is_commonjs_by_name =
             matches!(p.options.module_type, options::ModuleType::Cjs) && !p.has_es_module_syntax;
         if p.assigned_var_require.is_valid()
@@ -1579,6 +1558,10 @@ impl<'a, 'log> Parser<'a, 'log> {
                 uses_dirname = false;
                 uses_filename = false;
             }
+        }
+
+        if let Some(part) = p.declaration_of_assigned_values() {
+            before.push(part);
         }
 
         // Finalize referenced-export tracking for `import("str")` /
@@ -1820,7 +1803,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                             || p.has_es_module_syntax
                         {
                             if needs_decl_count == export_names_len {
-                                p.use_exports_for_undeclared_names(&mut parts);
                                 force_esm = true;
                                 break 'break_optimize;
                             }
@@ -2248,17 +2230,20 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
         }
 
-        // "var require = require || fn" was taken for the `require` of the CommonJS wrapper. Only now it is known
-        // whether the file gets one for another reason. If not, start again with `fn`.
-        if p.leaves_out_var_require
+        // "var require = require || fn" was taken for the `require` of the CommonJS wrapper, or "module.require()" was kept for
+        // its `module`. Only now it is known whether the file gets one for another reason. If not, start again without it.
+        let needs_wrapper = p.is_deoptimized_commonjs()
+            || uses_exports_ref
+            || (uses_module_ref && !p.only_calls_module_require())
+            || p.has_top_level_return
+            || p.has_with_scope;
+        let takes_require_of_wrapper = p.leaves_out_var_require
             && p.reassignments.has_var_require_with_fallback
-            && p.options.module_type != options::ModuleType::Cjs
-            && !(exports_kind == js_ast::ExportsKind::Cjs
-                && (p.is_deoptimized_commonjs()
-                    || uses_exports_ref
-                    || uses_module_ref
-                    || p.has_top_level_return
-                    || p.has_with_scope))
+            && p.options.module_type != options::ModuleType::Cjs;
+        let takes_module_of_wrapper =
+            p.module_requires_kept > 0 && p.options.module_type == options::ModuleType::Esm;
+        if (takes_require_of_wrapper || takes_module_of_wrapper)
+            && !(exports_kind == js_ast::ExportsKind::Cjs && needs_wrapper)
         {
             p.restore_log(log_at_start);
             let mut options = core::mem::replace(
@@ -2267,7 +2252,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             );
             options.is_without_commonjs_wrapper = true;
             return Parser::init(options, p.log(), source, define, bump)?
-                ._parse::<TS>(p.host.take(), None);
+                ._parse(p.host.take(), None);
         }
 
         if reject_import_statements {
@@ -2933,7 +2918,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     // because `_parse` consumes `self` by value and destructures it before this
     // call site; the source contents are passed explicitly.
     // called from gated `_parse` body above
-    fn has_bun_pragma(contents: &[u8], has_hashbang: bool) -> Option<crate::AlreadyBundled> {
+    pub fn has_bun_pragma(contents: &[u8], has_hashbang: bool) -> Option<crate::AlreadyBundled> {
         const BUN_PRAGMA: &[u8] = b"// @bun";
         let end = contents.len();
 

@@ -29,6 +29,10 @@ pub struct CodeOptions {
     pub builds_executable: bool,
     pub entry_points_that_run_first: Vec<Vec<u8>>,
     pub ignores_declared_side_effects: bool,
+    /// Also loads the files behind re-exports that nothing asks for.
+    pub loads_whole_barrels: bool,
+    /// Packages whose compiled files are also imported by code that the build doesn't see. Their exports all stay. Sorted.
+    pub packages_shared_with_disk: Vec<Vec<u8>>,
     pub looks_for_type_errors: bool,
     /// `bun check --aot`: also reports type errors in the TypeScript sources of dependencies.
     pub checks_dependency_sources: bool,
@@ -75,6 +79,8 @@ impl CodeOptions {
             builds_executable: false,
             entry_points_that_run_first: Vec::new(),
             ignores_declared_side_effects: false,
+            loads_whole_barrels: false,
+            packages_shared_with_disk: Vec::new(),
             looks_for_type_errors: false,
             checks_dependency_sources: false,
         };

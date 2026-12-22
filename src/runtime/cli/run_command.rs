@@ -20,7 +20,7 @@ use bun_jsc::virtual_machine::{
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
 use bun_options_types::schema::api;
-use bun_paths::{self as paths, DELIMITER, Path};
+use bun_paths::{self as paths, DELIMITER, EnvPath, Path};
 use bun_resolver::package_json::PackageJSON;
 use bun_sys::{self as sys, Fd};
 use bun_which::which;
@@ -1830,19 +1830,7 @@ impl RunCommand {
     /// Returns the path to the
     /// fake `node` shim that points back at the running `bun` binary.
     pub(crate) fn bun_node_file_utf8() -> crate::Result<&'static ZStr> {
-        #[cfg(not(windows))]
-        {
-            Ok(bun_install::RunCommand::bun_node_dir())
-        }
-        #[cfg(windows)]
-        {
-            let shim_dir = bun_install::RunCommand::windows_node_shim_dir()
-                .ok_or(crate::Error::FailedToGetTempPath)?;
-            let mut node = Path::from(shim_dir);
-            node.push(b"node.exe");
-            let stored: &'static [u8] = cli_arena().alloc_slice_copy(node.as_bytes_with_nul());
-            Ok(ZStr::from_slice_with_nul(stored))
-        }
+        bun_install::RunCommand::bun_node_file().ok_or(crate::Error::FailedToGetTempPath)
     }
 
     /// Creates
@@ -1918,7 +1906,8 @@ impl RunCommand {
         }
 
         let fs = bun_paths::fs::FileSystem::instance();
-        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"");
+        let stand_in = bun_install::RunCommand::bun_node_file;
+        let found_node = !force_using_bun && env_loader.load_node_js_config(fs, b"", stand_in);
         // Windows is asked about several folders for this one.
         let bun_node_exe = match found_node {
             true => None,
@@ -1956,7 +1945,7 @@ impl RunCommand {
             }
 
             if force_using_bun {
-                let _ = env_loader.load_node_js_config(fs, bun_node_exe);
+                let _ = env_loader.load_node_js_config(fs, bun_node_exe, stand_in);
             } else {
                 env_loader.map.put(b"NODE", bun_node_exe);
                 env_loader.map.put(b"npm_node_execpath", bun_node_exe);
@@ -1965,14 +1954,17 @@ impl RunCommand {
         }
 
         {
-            if !package_json_dir.is_empty() {
+            if !package_json_dir.is_empty() && EnvPath::can_hold(package_json_dir) {
                 new_path.extend_from_slice(package_json_dir);
                 new_path.push(DELIMITER);
             }
 
             for dir in paths::ancestors(cwd) {
-                new_path.extend_from_slice(&paths::Path::from_parts(&[dir, b"node_modules/.bin"]));
-                new_path.push(DELIMITER);
+                let bin_dir = paths::Path::from_parts(&[dir, b"node_modules/.bin"]);
+                if EnvPath::can_hold(&bin_dir) {
+                    new_path.extend_from_slice(&bin_dir);
+                    new_path.push(DELIMITER);
+                }
             }
 
             new_path.extend_from_slice(&path);

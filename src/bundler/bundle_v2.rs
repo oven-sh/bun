@@ -36,6 +36,7 @@ use crate::PathToSourceIndexMap::{ModuleMap, PathToSourceIndexMap};
 use crate::barrel_imports::RequestedExports;
 use crate::cache::ExternalFreeFunction;
 use crate::options::{self, Target};
+use crate::parse_task::RuntimeExtent;
 use crate::transpiler::Transpiler;
 
 // ── re-exports so callers can reference these via `bundle_v2::…` ──
@@ -121,6 +122,8 @@ pub struct BundleV2<'a> {
     /// If false we can skip TLA validation and propagation.
     pub(crate) has_any_top_level_await_modules: bool,
 
+    pub(crate) runtime_extent: RuntimeExtent,
+
     /// Barrel optimization: tracks which exports have been requested from each
     /// module encountered during barrel BFS. Keys are source indices. Values
     /// track requested export names for deduplication and cycle detection.
@@ -132,6 +135,8 @@ pub struct BundleV2<'a> {
     /// dense and this is probed once per import in `on_parse_task_complete`
     /// (the main-thread parse-phase throughput limiter).
     pub(crate) requested_exports: Vec<Option<RequestedExports>>,
+    /// Barrels with deferred re-exports, which a later import found to have side effects.
+    pub(crate) barrels_with_side_effects: Vec<IndexInt>,
 }
 
 /// For the files whose target is not the one of `BundleV2::transpiler`.
@@ -1429,7 +1434,9 @@ pub mod bv2_impl {
         generate_compile_results, post_process_css_chunks,
     };
     use crate::options::{self, Loader, Target};
-    use crate::parse_task::{self, ParseTask};
+    use crate::parse_task::{
+        self, ParseTask, RuntimeExtent, RuntimeSource, is_helper_of_lowered_syntax,
+    };
     use crate::thread_pool::ThreadPool;
 
     bun_core::declare_scope!(Bundle, visible);
@@ -1865,7 +1872,8 @@ pub mod bv2_impl {
                 // instead of "./chunk-abc.js"). Relative paths break when the HTML is
                 // served from a nested route like "/foo/".
                 ct.options.public_path = b"/".to_vec().into_boxed_slice();
-                crate::defines::narrow_compile_defines(&mut ct.options.define);
+                let define = std::sync::Arc::make_mut(&mut ct.options.define);
+                crate::defines::narrow_compile_defines(define);
             }
 
             // `Box` (global mimalloc heap) so `Drop` runs on the
@@ -2162,7 +2170,8 @@ pub mod bv2_impl {
         /// to, or its specifier.
         ///
         /// An entry point keeps its specifier where that finds its output. So does a package that the
-        /// bundle also imports: its path is only good on this machine.
+        /// bundle also imports: its path is only good on this machine. An executable prints the path:
+        /// by name it would look in the folder that it is started in, and not read `package.json`.
         ///
         /// This must not depend on which file was parsed first. Once a file that only redirects
         /// (`module.exports = require("./lib")`) is parsed, imports of it get the index of its target.
@@ -2234,7 +2243,8 @@ pub mod bv2_impl {
                         && let Some(target) = target_of(record)
                         && ((entry_points.contains(record.path.text)
                             && specifier_finds_output(index, record.original_path))
-                            || (imported.is_set(target)
+                            || (!is_executable
+                                && imported.is_set(target)
                                 && record.path.is_node_module()
                                 && is_package_path(record.original_path)))
                     {
@@ -2935,7 +2945,9 @@ pub mod bv2_impl {
                 finalizers: Vec::new(),
                 drain_defer_task: DeferredBatchTask::default(),
                 has_any_top_level_await_modules: false,
+                runtime_extent: RuntimeExtent::WithoutLoweredSyntax,
                 requested_exports: Vec::new(),
+                barrels_with_side_effects: Vec::new(),
             });
             if let Some(bo) = bake_options {
                 debug_assert_eq!(
@@ -3485,11 +3497,11 @@ pub mod bv2_impl {
 
         /// Common prelude shared by all enqueue_entry_points_* variants: add the runtime task.
         fn enqueue_entry_points_common(&mut self) -> Result<(), Error> {
+            if self.dev_server.is_some() {
+                self.runtime_extent = RuntimeExtent::Whole;
+            }
             // Add the runtime
-            let rt = ParseTask::get_runtime_source(
-                self.transpiler.options.target,
-                self.transpiler.options.output_format,
-            );
+            let rt = self.runtime_source();
             self.graph.input_files.append(crate::Graph::InputFile {
                 source: rt.source,
                 loader: Loader::Js,
@@ -3501,12 +3513,48 @@ pub mod bv2_impl {
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
             self.path_to_source_index_map(self.transpiler.options.target)
                 .put(&b"bun:wrap"[..], Index::RUNTIME.get());
-            let mut runtime_parse_task = Box::new(rt.parse_task);
+            self.schedule_runtime_parse(rt.parse_task);
+            Ok(())
+        }
+
+        fn runtime_source(&self) -> RuntimeSource<'a> {
+            ParseTask::get_runtime_source(
+                self.transpiler.options.target,
+                self.transpiler.options.output_format,
+                self.runtime_extent,
+            )
+        }
+
+        fn schedule_runtime_parse(&mut self, task: ParseTask<'a>) {
+            let mut runtime_parse_task = Box::new(task);
             runtime_parse_task.ctx = Some(bun_ptr::ParentRef::from_ref_mut(self));
             runtime_parse_task.loader = Some(Loader::Js);
             self.increment_scan_counter();
             self.graph.pool().schedule(runtime_parse_task);
-            Ok(())
+        }
+
+        /// The first file that uses lowered syntax has the runtime parsed again, with the helpers for that.
+        fn parse_whole_runtime_if_needed(&mut self, ast: &JSAst<'a>) {
+            if self.runtime_extent == RuntimeExtent::Whole {
+                return;
+            }
+            let is_needed = ast.named_imports.values().iter().any(|import| {
+                let record = &ast.import_records[import.import_record_index as usize];
+                record.source_index == Index::RUNTIME
+                    && (import.alias_is_star
+                        || (import.alias).is_some_and(|it| is_helper_of_lowered_syntax(it.slice())))
+            });
+            if is_needed {
+                self.runtime_extent = RuntimeExtent::Whole;
+                let task = self.runtime_source().parse_task;
+                self.schedule_runtime_parse(task);
+            }
+        }
+
+        /// `parse_whole_runtime_if_needed` has the runtime parsed again, and the first parse may end last.
+        fn is_outdated_runtime(&self, source: &bun_ast::Source) -> bool {
+            source.index.0 == Index::RUNTIME.get()
+                && source.contents.len() != self.runtime_source().source.contents.len()
         }
 
         pub(crate) fn create_linker_graph(&mut self) -> Result<LinkerGraph<'a>, Error> {
@@ -4345,8 +4393,9 @@ pub mod bv2_impl {
                     }
                 }
 
-                // The output path of a copied file -> its output file and its module.
-                let mut copied: bun_collections::StringHashMap<(u32, usize)> = Default::default();
+                // The output path of a copied file -> its output file, unless the path is too long, and its module.
+                let mut copied: bun_collections::StringHashMap<(Option<u32>, usize)> =
+                    Default::default();
                 for (index, mut template) in templates {
                     let loader = loaders[index];
                     {
@@ -4372,6 +4421,9 @@ pub mod bv2_impl {
                         {
                             // An executable reads the loader of an embedded file when it runs.
                             if !is_executable || loaders[other] == loader {
+                                let Some(output_file) = output_file else {
+                                    continue;
+                                };
                                 // The manifest of a page lists the copies of the modules in its own graph.
                                 if targets[index] == Target::Browser
                                     && targets[other] != Target::Browser
@@ -4386,7 +4438,6 @@ pub mod bv2_impl {
                             template.placeholder.hash = Some(template.content_hash(!content_hash));
                             output_path = print(&template);
                         }
-                        copied.put(&output_path, (additional_output_files.len() as u32, index));
                         let source = &mut sources[index];
 
                         if opens_output_paths
@@ -4396,9 +4447,12 @@ pub mod bv2_impl {
                                 &output_path,
                             )
                         {
+                            copied.put(&output_path, (None, index));
                             has_unusable_output_path = true;
                             continue;
                         }
+                        let output_file = additional_output_files.len() as u32;
+                        copied.put(&output_path, (Some(output_file), index));
 
                         // Hand the existing `source.contents` buffer to the
                         // OutputFile — no copy: move the contents
@@ -5573,6 +5627,8 @@ pub mod bv2_impl {
                 let _ = start.css_entry_points.ordered_remove(&entry_point);
             }
 
+            // It runs the code of the project, whose builds have their own scope.
+            let _global_ast_alloc = bun_alloc::ast_alloc::DetachAstHeap::new();
             let finalized = dev_server.finalize_bundle(
                 self,
                 DevServerOutput {
@@ -5847,7 +5903,7 @@ pub mod bv2_impl {
         /// can apply to any package with sideEffects: false or listed in
         /// optimize_imports, so it is always enabled during bundling.
         fn is_barrel_optimization_enabled(&self) -> bool {
-            true
+            !self.transpiler.options.is_test_scan
         }
 
         // TODO: remove ResolveQueue
@@ -5986,6 +6042,26 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
+        /// Whether the importer is a package that lists `record` as optional. An import statement has no place to throw.
+        fn is_optional_for_package(
+            &mut self,
+            importer: &bun_ast::Source,
+            target: Target,
+            record: &ImportRecord,
+        ) -> bool {
+            let can_throw = matches!(
+                record.kind,
+                ImportKind::Require | ImportKind::RequireResolve | ImportKind::Dynamic
+            );
+            if !can_throw || !importer.path.is_node_module() || !is_package_path(record.path.text) {
+                return false;
+            }
+            let resolver = &mut self.transpiler_for_target(target).resolver;
+            let dir = resolver.read_dir_info_ignore_error(importer.path.source_dir());
+            (dir.and_then(|dir| dir.enclosing_package_json))
+                .is_some_and(|package| package.lists_as_optional(record.path.text))
+        }
+
         /// Resolve all unresolved import records for a module, or only `ctx.only_records`.
         /// Skips records that are already resolved (valid source_index), unused, or internal.
         /// Adds the new modules to `resolve_queue`, returns any fatal error. Also used by `resolve_records_of_parsed_file`.
@@ -6334,7 +6410,19 @@ pub mod bv2_impl {
                 let resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     let resolved = match &mut ctx.plugin_answer {
-                        PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
+                        PluginAnswer::Path(answer) => {
+                            let path = answer.path_pair.primary;
+                            // With a loader of its own, the file would go to its onLoad callback once more for an import.
+                            if crate::resolve_import::requires_module_without_extension(
+                                self.transpiler_for_target(target),
+                                import_record,
+                                &path,
+                            ) && !self.plugins().is_some_and(|it| it.has_load_matches(&path))
+                            {
+                                import_record.loader = Some(Loader::Js);
+                            }
+                            Ok(core::mem::take(&mut **answer))
+                        }
                         _ => crate::resolve_import::resolve_import(
                             self.transpiler_for_target(target),
                             heap,
@@ -6424,6 +6512,11 @@ pub mod bv2_impl {
                             if err == _resolver::Error::ModuleNotFound {
                                 let add_error = bun_ast::Log::add_resolve_error_with_text_dupe;
 
+                                if self.is_optional_for_package(source, target, import_record) {
+                                    import_record
+                                        .flags
+                                        .insert(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS);
+                                }
                                 if !import_record
                                     .flags
                                     .contains(bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS)
@@ -6539,7 +6632,7 @@ pub mod bv2_impl {
                                     import_record.kind,
                                     report,
                                 );
-                                if !ours || report {
+                                if (!ours || report) && !self.transpiler.options.is_test_scan {
                                     last_error = Some(err.into());
                                 }
                             }
@@ -6557,6 +6650,17 @@ pub mod bv2_impl {
                     import_record.source_index = Index::INVALID;
                     continue;
                 };
+
+                // A workspace package is linked into node_modules, and its real path is elsewhere.
+                if self.transpiler.options.is_test_scan
+                    && path.is_node_module()
+                    && is_package_path(import_record.original_path)
+                {
+                    import_record
+                        .flags
+                        .insert(bun_ast::ImportRecordFlags::IS_EXTERNAL);
+                    continue;
+                }
 
                 if resolve_result.flags.is_external() {
                     if resolve_result.flags.external_kind()
@@ -6714,10 +6818,22 @@ pub mod bv2_impl {
                     for_dev_server,
                 );
 
+                let secondary = (resolve_result.path_pair.secondary)
+                    .filter(|it| !it.is_disabled && !strings::eql_long(it.text, path.text));
+
                 if let Some(id) = self
                     .path_to_source_index_map(target)
                     .get_keyed(path, key_loader)
                 {
+                    self.merge_side_effects(id, resolve_result.primary_side_effects_data);
+                    if let Some(secondary) = secondary {
+                        let known =
+                            &mut self.graph.input_files.items_secondary_path_mut()[id as usize];
+                        if known.is_empty() {
+                            *known = bun_alloc::AstAlloc::vec_from_slice(secondary.text);
+                            self.graph.has_any_secondary_paths = true;
+                        }
+                    }
                     if self.dev_server.is_some() && loader != Loader::Html {
                         import_record.path =
                             self.graph.input_files.items_source()[id as usize].path;
@@ -6743,6 +6859,10 @@ pub mod bv2_impl {
 
                 let entry = match resolve_queue.entry_ref_keyed(path, key_loader) {
                     EntryRef::Occupied(task) => {
+                        task.side_effects = (task.side_effects)
+                            .merged_with(resolve_result.primary_side_effects_data);
+                        task.secondary_path_for_commonjs_interop =
+                            task.secondary_path_for_commonjs_interop.or(secondary);
                         import_record.path = task.path;
                         continue;
                     }
@@ -6777,14 +6897,7 @@ pub mod bv2_impl {
 
                 resolve_task.loader = Some(import_record_loader);
                 resolve_task.import_attributes = Some(import_record.attributes);
-                if let Some(secondary) = &resolve_result.path_pair.secondary {
-                    if !secondary.is_disabled
-                        && !core::ptr::eq(secondary, path)
-                        && !strings::eql_long(secondary.text, path.text)
-                    {
-                        resolve_task.secondary_path_for_commonjs_interop = Some(*secondary);
-                    }
-                }
+                resolve_task.secondary_path_for_commonjs_interop = secondary;
 
                 match html_import {
                     HtmlImport::No => {}
@@ -6800,6 +6913,22 @@ pub mod bv2_impl {
             }
 
             last_error
+        }
+
+        /// An import found the module of another import, whose answer about side effects can differ.
+        fn merge_side_effects(&mut self, source_index: IndexInt, found: bun_ast::SideEffects) {
+            let row = source_index as usize;
+            let known = &mut self.graph.input_files.items_side_effects_mut()[row];
+            let merged = known.merged_with(found);
+            if merged == *known {
+                return;
+            }
+            *known = merged;
+            let flags = &mut self.graph.input_files.items_flags_mut()[row];
+            if flags.contains(crate::Graph::InputFileFlags::HAS_DEFERRED_REEXPORTS) {
+                flags.remove(crate::Graph::InputFileFlags::HAS_DEFERRED_REEXPORTS);
+                self.barrels_with_side_effects.push(source_index);
+            }
         }
 
         /// Process a resolve queue: create input file slots and schedule parse tasks.
@@ -7357,7 +7486,9 @@ pub mod bv2_impl {
             let mut process_log = true;
 
             if matches!(parse_result.value, parse_task::ResultValue::Success(_)) {
-                barrel_imports::apply_barrel_optimization(this, &mut parse_result);
+                if this.is_barrel_optimization_enabled() {
+                    barrel_imports::apply_barrel_optimization(this, &mut parse_result);
+                }
                 Self::run_resolution_for_parse_task(&mut parse_result, this, &mut resolve_queue);
                 if matches!(parse_result.value, parse_task::ResultValue::Err(_)) {
                     process_log = false;
@@ -7411,6 +7542,8 @@ pub mod bv2_impl {
                         );
                     }
                 }
+                parse_task::ResultValue::Success(result)
+                    if this.is_outdated_runtime(&result.source) => {}
                 parse_task::ResultValue::Success(mut result) => {
                     result.log.append_to(this.transpiler.log());
 
@@ -7552,6 +7685,7 @@ pub mod bv2_impl {
                         }
                     }
                     result.ast.import_records = import_records;
+                    this.parse_whole_runtime_if_needed(&result.ast);
 
                     // `result.ast` is moved into `graph.ast` and `result.source` was
                     // swapped earlier, so snapshot the data the use-directive block

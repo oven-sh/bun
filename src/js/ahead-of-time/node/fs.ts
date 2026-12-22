@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/fs.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 391a2c740c17c25977978983b86383138f13e17050b6604e60e5d49a7aad8ea1.
+// Written against that file with the SHA-256 164e8f3633313a4ffac0b6720950aceb7cbe292fdc13e553c3d3b820a8d0d5f5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:fs"
@@ -1464,7 +1464,7 @@ var exports = {
     materializeStream("FileReadStream", value);
   },
   get Utf8Stream() {
-    return materializeStream("Utf8Stream", require("internal/streams/fast-utf8-stream"));
+    return materializeStream("Utf8Stream", require("internal/streams/fast-utf8-stream")(write));
   },
   set Utf8Stream(value) {
     materializeStream("Utf8Stream", value);
@@ -1491,89 +1491,34 @@ function setName(fn, value) {
 }
 setName(Dirent, "Dirent");
 setName(Stats, "Stats");
-setName(_toUnixTimestamp, "_toUnixTimestamp");
-setName(access, "access");
 setName(accessSync, "accessSync");
-setName(appendFile, "appendFile");
-setName(chmod, "chmod");
-setName(chown, "chown");
 setName(chownSync, "chownSync");
-setName(close, "close");
-setName(copyFile, "copyFile");
 setName(copyFileSync, "copyFileSync");
-setName(cp, "cp");
-setName(cpSync, "cpSync");
-setName(createReadStream, "createReadStream");
-setName(createWriteStream, "createWriteStream");
-setName(exists, "exists");
-setName(existsSync, "existsSync");
-setName(fchmod, "fchmod");
 setName(fchmodSync, "fchmodSync");
-setName(fchown, "fchown");
 setName(fchownSync, "fchownSync");
-setName(fstat, "fstat");
-setName(fsync, "fsync");
 setName(fsyncSync, "fsyncSync");
-setName(ftruncate, "ftruncate");
 setName(ftruncateSync, "ftruncateSync");
-setName(futimes, "futimes");
 setName(futimesSync, "futimesSync");
 if (lchmod) setName(lchmod, "lchmod");
 if (lchmodSync) setName(lchmodSync, "lchmodSync");
-setName(lchown, "lchown");
 setName(lchownSync, "lchownSync");
-setName(link, "link");
 setName(linkSync, "linkSync");
-setName(lstat, "lstat");
-setName(lutimes, "lutimes");
 setName(lutimesSync, "lutimesSync");
-setName(mkdir, "mkdir");
 setName(mkdirSync, "mkdirSync");
-setName(mkdtemp, "mkdtemp");
 setName(mkdtempSync, "mkdtempSync");
-setName(mkdtempDisposableSync, "mkdtempDisposableSync");
-setName(open, "open");
 setName(openSync, "openSync");
-setName(read, "read");
-setName(readFile, "readFile");
-setName(readSync, "readSync");
-setName(readdir, "readdir");
-setName(readlink, "readlink");
 setName(readlinkSync, "readlinkSync");
-setName(readv, "readv");
 setName(readvSync, "readvSync");
-setName(realpath, "realpath");
 setName(realpathSync, "realpathSync");
-setName(rename, "rename");
 setName(renameSync, "renameSync");
-setName(rm, "rm");
-setName(rmSync, "rmSync");
-setName(rmdir, "rmdir");
-setName(rmdirSync, "rmdirSync");
-setName(stat, "stat");
-setName(statfs, "statfs");
 setName(statfsSync, "statfsSync");
-setName(symlink, "symlink");
 setName(symlinkSync, "symlinkSync");
-setName(truncate, "truncate");
 setName(truncateSync, "truncateSync");
-setName(unlink, "unlink");
 setName(unlinkSync, "unlinkSync");
-setName(unwatchFile, "unwatchFile");
-setName(utimes, "utimes");
 setName(utimesSync, "utimesSync");
-setName(watch, "watch");
-setName(watchFile, "watchFile");
-setName(write, "write");
-setName(writeFile, "writeFile");
 setName(writeFileSync, "writeFileSync");
-setName(writeSync, "writeSync");
-setName(writev, "writev");
 setName(writevSync, "writevSync");
-setName(fdatasync, "fdatasync");
 setName(fdatasyncSync, "fdatasyncSync");
-setName(openAsBlob, "openAsBlob");
-setName(opendir, "opendir");
 if (!(IS_COMPILED_AHEAD_OF_TIME && !CAN_LOAD_CODE_AT_RUN_TIME)) {
   setName(appendFileSync, "appendFileSync");
   setName(chmodSync, "chmodSync");

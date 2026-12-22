@@ -18,7 +18,7 @@ pub(crate) struct TriviaBuilder {
     import_comments: Vec<(Loc, Range)>,
 }
 
-impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+impl<'a> P<'a, '_> {
     /// Call this when the current token is the `}`.
     #[inline]
     pub(crate) fn save_close_brace_loc(&mut self, open_brace_loc: Loc) {

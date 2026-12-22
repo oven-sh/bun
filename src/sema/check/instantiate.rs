@@ -164,6 +164,15 @@ impl Recent {
         }
     }
 
+    #[cold]
+    fn forget(&mut self, a: u32, b: u32) {
+        let slot = self.slot(a, b);
+        match self.slots.get_mut(slot) {
+            Some(entry) if entry[..2] == [a, b] => *entry = [0; 4],
+            _ => {}
+        }
+    }
+
     #[inline]
     pub(super) fn put(&mut self, a: u32, b: u32, answer: u32) {
         self.put_tagged(a, b, answer, 0);
@@ -993,6 +1002,46 @@ impl<'p, 's> Checker<'p, 's> {
         types.mapping(mapper).iter().all(is_closed)
     }
 
+    /// True if tsgo reaches the depth limit when it instantiates `ty`, to which a mapper maps `param`, one level below the
+    /// current one. It goes through `T["a"]["b"]` from the last access to `T`, one level for each.
+    pub(super) fn is_access_too_deep(&self, param: TypeId, ty: TypeId) -> bool {
+        let outermost = self.instantiation_depth + 1;
+        let (mut depth, mut next) = (outermost, ty);
+        while depth < 100
+            && let TypeData::IndexedAccess { obj, .. } = *self.data(next)
+        {
+            (depth, next) = (depth + 1, obj);
+        }
+        depth >= 100
+            && param != ty
+            && self.does_access_reach_limit(ty, outermost, &mut Default::default())
+    }
+
+    /// The type arguments of an alias are instantiated before the rest. What is in `instantiated` isn't entered again.
+    #[cold]
+    fn does_access_reach_limit(
+        &self,
+        ty: TypeId,
+        depth: u32,
+        instantiated: &mut crate::util::FxHashSet<TypeId>,
+    ) -> bool {
+        if self.is_closed_type(ty) {
+            return false;
+        }
+        if depth >= 100 {
+            return true;
+        }
+        let TypeData::IndexedAccess { obj, .. } = *self.data(ty) else {
+            return false;
+        };
+        if !instantiated.insert(ty) {
+            return false;
+        }
+        let arguments = self.stored_alias(ty).map_or(&[][..], |alias| &alias.1);
+        (arguments.iter().chain([&obj]))
+            .any(|&part| self.does_access_reach_limit(part, depth + 1, instantiated))
+    }
+
     /// `instantiateType(t, c.restrictiveMapper)` and `instantiateType(t, c.permissiveMapper)`, with
     /// `map` as the mapper. A deferred type records the mapping of each of its outer type
     /// parameters, so a mapper reaches the type parameters `any_type_in` finds and no others.
@@ -1042,6 +1091,12 @@ impl<'p, 's> Checker<'p, 's> {
             // `ObjectFlags::HAS_OTHER_INSTANTIATION`.
             let mapper = self.mapper_of_context_not_mentioned_in(t);
             return (self.instantiate(t, mapper), MapperId::IDENTITY);
+        }
+        if let TypeData::Cond { mapper, .. } = *self.data(t)
+            && (self.types().mapping(mapper).iter())
+                .any(|&(param, ty)| self.is_access_too_deep(param, ty))
+        {
+            return (self.instantiation_too_deep(), MapperId::IDENTITY);
         }
         let pool = &self.type_parameters_in.pool;
         let mentioned = &pool[from as usize..middle as usize];
@@ -1605,7 +1660,11 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let mut absent = None;
         let data = self.data(ty);
-        let skips_table = Self::skips_instantiations_table(data, is_cached_by_tsgo);
+        // `links.instantiations` of a type alias holds what the first request got, also inside a cycle of resolutions, where
+        // another request gets something else. So the result is kept there, and looked up everywhere.
+        let is_alias_result = is_cached_by_tsgo && matches!(data, TypeData::Cond { .. });
+        let skips_lookup =
+            Self::skips_instantiations_table(data, is_cached_by_tsgo) && !is_alias_result;
         if let Some(innermost) = self.index_infos_in_instantiation.last() {
             cold_path();
             if let Some(&(known, is_marked)) = innermost.instantiations.get(&(ty, mapper)) {
@@ -1615,7 +1674,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 return known;
             }
-        } else if !skips_table {
+        } else if !skips_lookup {
             match self.p.instantiations.get_or_hash(&self.task, &(ty, mapper)) {
                 Ok(known) => {
                     self.recent_instantiations
@@ -1652,11 +1711,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.active_mappers.push(mapper);
         }
         let cycles_before = self.cycles;
+        let restarts_before = self.variance_restarts_ended;
         let scope = self.begin_scope();
 
         self.instantiations_computed += 1;
         // See `instantiations_in_progress`. A call that stores nothing in the table doesn't need to be listed.
-        let is_listed = !skips_table && self.task.writes_immediately();
+        let is_listed = !skips_lookup && self.task.writes_immediately();
         let is_inner = is_listed && self.instantiations_in_progress.contains(&(ty, mapper));
         if is_listed {
             self.instantiations_in_progress.push((ty, mapper));
@@ -1700,8 +1760,9 @@ impl<'p, 's> Checker<'p, 's> {
                     true => stored.held_back(),
                     false => stored,
                 };
+                let skips_store = skips_lookup || is_alias_result && !self.task.is_in_cycle();
                 match absent {
-                    _ if skips_table => {}
+                    _ if skips_store => {}
                     Some(spread) => table.rewrite_absent(&self.task, spread, key, result, stored),
                     None => table.rewrite(&self.task, key, result, stored),
                 }
@@ -1713,6 +1774,9 @@ impl<'p, 's> Checker<'p, 's> {
                 result
             }
             _ => {
+                if self.variance_restarts_ended != restarts_before {
+                    self.replace_what_a_restart_stored(ty, mapper, result);
+                }
                 let is_tainted = self.limits != limits_before;
                 // `getObjectTypeInstantiation`, `getConditionalTypeInstantiation` and
                 // `getTypeAliasInstantiation` store a result that contains the limit's error type
@@ -1739,6 +1803,25 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 result
             }
+        }
+    }
+
+    /// While a type's variances are measured again from the start of their cycle, they read as empty further in, and the
+    /// alias instantiation that began it may be asked for there. What it got there has been stored. The outer one
+    /// assigns last.
+    #[cold]
+    #[inline(never)]
+    fn replace_what_a_restart_stored(&mut self, ty: TypeId, mapper: MapperId, result: TypeId) {
+        self.recent_instantiations.forget(ty.0, mapper.0);
+        let key = (ty, mapper);
+        if !matches!(self.data(ty), TypeData::Cond { .. })
+            || self.p.instantiations.get(&self.task, &key).is_none()
+        {
+            return;
+        }
+        let scope = self.begin_scope();
+        if let Ok(stored) = self.end_scope_as(scope, false) {
+            (self.p.instantiations).rewrite(&self.task, key, result, stored.held_back());
         }
     }
 

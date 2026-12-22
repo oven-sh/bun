@@ -302,7 +302,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let type_params = self.type_parameters();
         let anchor = self.pos();
         let odd_parameters = self.odd_parameters;
-        let (this_param, params) = self.parameters(0);
+        let (this_param, params) = self.parameters_in_type();
         let parameters = (odd_parameters, this_param);
         self.expect(T::EqualsGreaterThan);
         let ret = self.type_or_type_predicate();
@@ -512,7 +512,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.type_operator()
     }
 
-    /// `parseInferType`
+    /// `parseInferType`. Out of line, because every type that nests goes through `type_operator`.
+    #[inline(never)]
     fn infer_type(&mut self) -> TypeNodeId {
         let start = self.pos();
         self.next();
@@ -1416,13 +1417,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.finish_type(TypeNodeKind::Heritage { expr, args }, start)
     }
 
+    /// Parses an expression where `bun run` reads a type. See `Lexer::is_in_type`.
+    #[inline(never)]
+    fn expression_in_type<R>(&mut self, parse: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.lx.is_in_type, true);
+        let expression = parse(self);
+        self.lx.is_in_type = saved;
+        expression
+    }
+
     /// `parseExpressionWithTypeArguments`, for an expression that isn't an entity name. The checker reports it.
     #[cold]
     #[inline(never)]
     fn heritage_expression(&mut self, is_checked: bool) -> TypeNodeId {
         let start = self.pos();
         let saved = self.enter_context(0, ctx::TYPE);
-        let mut expr = self.left_hand_side_expression();
+        let mut expr = self.expression_in_type(Self::left_hand_side_expression);
         self.context = saved;
         let mut args = IdList::EMPTY;
         if expr.idx() + 1 == self.f.exprs.len()
@@ -2305,6 +2315,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
     }
 
+    /// The parameters of a function type or a signature. `bun run` reads a type in a computed key of their patterns.
+    #[inline(always)]
+    fn parameters_in_type(&mut self) -> (ParamId, Span<ParamId>) {
+        let saved = std::mem::replace(&mut self.lx.is_in_type, true);
+        let parameters = self.parameters(0);
+        self.lx.is_in_type = saved;
+        parameters
+    }
+
     /// Parses a signature, from its type parameters to its return type.
     fn signature(
         &mut self,
@@ -2321,7 +2340,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             _ => self.full_start().saturating_sub(1),
         };
         let odd_parameters = self.odd_parameters;
-        let (this_param, params) = self.parameters(0);
+        let (this_param, params) = self.parameters_in_type();
         let parameters = (odd_parameters, this_param);
         self.note_odd_accessor_parameters(kind, params);
         // `shouldParseReturnType`: "This is easy to get backward, especially in type contexts, so
@@ -2420,7 +2439,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             // `parsePropertyOrMethodSignature`
             let name_token = self.token();
-            let (key, name_kind, name_pos) = self.property_name();
+            let (key, name_kind, name_pos) = match name_token {
+                T::OpenBracket => self.expression_in_type(Self::property_name),
+                _ => self.property_name(),
+            };
             let is_default = member.flags.contains(Flags::DEFAULT);
             let mut key = declared_key(key, name_token, is_default);
             // `getDeclarationName`: a private name outside a class declares nothing.

@@ -245,6 +245,10 @@ pub mod entry {
             Self(int)
         }
 
+        pub(crate) fn next(self) -> Self {
+            Self(self.0.wrapping_add(1))
+        }
+
         fn cast(self) -> u64 {
             self.0
         }
@@ -542,27 +546,53 @@ pub mod node {
     pub(crate) struct TransitivePeerOrderedArraySetCtx<'a> {
         pub(crate) string_buf: &'a [u8],
         pub(crate) pkg_names: &'a IdSlice<PackageID, SemverString>,
+        pub(crate) pkg_resolutions: &'a IdSlice<PackageID, Resolution>,
+        pub(crate) dependencies: &'a IdSlice<DependencyID, Dependency>,
+    }
+
+    impl<'a> TransitivePeerOrderedArraySetCtx<'a> {
+        pub(crate) fn pkg_name(&self, peer: TransitivePeer) -> &'a [u8] {
+            self.pkg_names[peer.pkg_id].slice(self.string_buf)
+        }
+
+        pub(crate) fn dep_name(&self, peer: TransitivePeer) -> &'a [u8] {
+            self.dependencies[peer.dep_id].name.slice(self.string_buf)
+        }
+
+        pub(crate) fn resolution(&self, peer: TransitivePeer) -> String {
+            let resolution = &self.pkg_resolutions[peer.pkg_id];
+            let posix = bun_core::fmt::PathSep::Posix;
+            resolution.fmt(self.string_buf, posix).to_string()
+        }
+
+        /// Returns true for a package from the registry or from the project, under its own name.
+        pub(crate) fn is_plain(&self, peer: TransitivePeer) -> bool {
+            use crate::resolution::Tag;
+            match self.pkg_resolutions[peer.pkg_id].tag {
+                // The project can have no name.
+                Tag::Root if self.pkg_name(peer).is_empty() => true,
+                Tag::Npm | Tag::Workspace | Tag::Root => self.dep_name(peer) == self.pkg_name(peer),
+                _ => false,
+            }
+        }
     }
 
     impl<'a> OrderedArraySetCtx<TransitivePeer> for TransitivePeerOrderedArraySetCtx<'a> {
-        fn eql(&self, l_item: TransitivePeer, r_item: TransitivePeer) -> bool {
-            let _ = self;
-            l_item.pkg_id == r_item.pkg_id
+        fn eql(&self, l: TransitivePeer, r: TransitivePeer) -> bool {
+            l.pkg_id == r.pkg_id && self.dep_name(l) == self.dep_name(r)
         }
 
         fn order(&self, l: TransitivePeer, r: TransitivePeer) -> Ordering {
-            let l_pkg_id = l.pkg_id;
-            let r_pkg_id = r.pkg_id;
-            if l_pkg_id == r_pkg_id {
+            if self.eql(l, r) {
                 return Ordering::Equal;
             }
-
-            let string_buf = self.string_buf;
-            let pkg_names = self.pkg_names;
-            let l_pkg_name = pkg_names[l_pkg_id];
-            let r_pkg_name = pkg_names[r_pkg_id];
-
-            l_pkg_name.order(r_pkg_name, string_buf, string_buf)
+            let names = (self.pkg_name(l).cmp(self.pkg_name(r)))
+                .then_with(|| self.dep_name(l).cmp(self.dep_name(r)));
+            names.then_with(|| match (self.is_plain(l), self.is_plain(r)) {
+                (true, true) => Ordering::Equal,
+                (false, false) => self.resolution(l).cmp(&self.resolution(r)),
+                (l_is_plain, r_is_plain) => r_is_plain.cmp(&l_is_plain),
+            })
         }
     }
 }

@@ -5770,9 +5770,9 @@ it.each([
   ["nothing", ""],
   ["one ASCII character", "a"],
   ["one character of two bytes", "é"],
-  ["long ASCII text", "abc".repeat(1000)],
-  ["long text that ends in another character", "abc".repeat(1000) + "é"],
-  ["text without ASCII", "é".repeat(100)],
+  ["long ASCII text", Buffer.alloc(3000, "abc").toString()],
+  ["long text that ends in another character", Buffer.alloc(3000, "abc").toString() + "é"],
+  ["text without ASCII", Buffer.alloc(200, "é").toString()],
   ["an emoji and a byte order mark", "\u{1f600} \ufeff"],
   ["a leading byte order mark", "\ufeffabc"],
 ])("toString() decodes %s in a SharedArrayBuffer", (_, text) => {

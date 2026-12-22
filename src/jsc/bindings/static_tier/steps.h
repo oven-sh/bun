@@ -420,6 +420,7 @@ static V part_taken(V taker, V n) {
   if (LIKELY(SHORT_TAG(taker) == ARRAY_TAG)) {
     if (n >= LEN(taker)) return 0;
     if (LIKELY(ELEMENT(taker, n) != HOLE)) return ELEMENT(taker, n);
+    if (LIKELY(is_plain_list(taker))) return 0;
   }
   TAIL counted<taken_counted>(taker, n);
 }

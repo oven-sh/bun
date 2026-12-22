@@ -215,6 +215,11 @@ fn graph_after_disk(path: &[u8]) -> Option<&'static bun_standalone_graph::Graph>
     compiled_program_graph().filter(|_| !bun_standalone_graph::is_bun_standalone_file_path(path))
 }
 
+/// The same, where it may answer for the path. That can cost a `getcwd`.
+fn graph_near(path: &[u8]) -> Option<&'static bun_standalone_graph::Graph> {
+    graph_after_disk(path).filter(|graph| graph.may_answer_for(path))
+}
+
 /// For a removal by the program, which may remove files of its own, also half of a folder.
 pub(crate) fn note_found_on_disk() {
     if let Some(graph) = compiled_program_graph() {
@@ -230,25 +235,16 @@ pub(crate) fn note_process_start() {
 
 /// The program has removed `path` from the disk or renamed it, so the copy in the executable is not what it finds there any more.
 fn forget_in_executable(path: &[u8]) {
-    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+    if let Some(graph) = graph_near(path) {
         graph.forget_source_path(path);
     }
 }
 
 /// `force` has passed over `path`, which the disk does not have.
 fn forget_unasked_files(path: &[u8]) {
-    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+    if let Some(graph) = graph_near(path) {
         graph.forget_unasked_files(path);
     }
-}
-
-/// The program has renamed `old` to `new`. Two names of one file are both left as they are.
-fn forget_renamed_file(old: &[u8], new: &[u8]) {
-    if compiled_program_graph().is_none() || sys::exists(old) {
-        return;
-    }
-    forget_in_executable(old);
-    note_written_file(new);
 }
 
 const FLAGS_OF_WRITES: i32 =
@@ -256,7 +252,7 @@ const FLAGS_OF_WRITES: i32 =
 
 /// The program has written `path` on the disk. Under the root of the executable the file is the same.
 fn note_written_file(path: &[u8]) {
-    if let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path)) {
+    if let Some(graph) = graph_near(path) {
         graph.note_written_file(path);
     }
 }
@@ -299,23 +295,19 @@ pub(crate) fn creation_in_executable(
 }
 
 /// What the program finds in the executable in the folder `path`, if the disk has that and not the sources. It can't be moved or removed with the folder.
-fn holds_more_than_disk(path: &[u8]) -> bool {
+fn holds_more_than_disk(graph: &bun_standalone_graph::Graph, path: &[u8]) -> bool {
     let path = bun_paths::without_trailing_sep(path);
-    graph_after_disk(path).is_some_and(|graph| {
-        graph.may_answer_for(path)
-            && is_on_disk_at(FD::cwd(), path)
-            && !graph.list_beside_disk(path, false).is_empty()
-    })
+    is_on_disk_at(FD::cwd(), path) && !graph.list_beside_disk(path, false).is_empty()
 }
 
 /// Whether a rename over `path` is refused: the executable has a folder there, or more of it than the disk has.
-fn refuses_rename_over(path: &[u8]) -> bool {
-    holds_more_than_disk(path) || is_embedded_folder(path)
+fn refuses_rename_over(graph: &bun_standalone_graph::Graph, path: &[u8]) -> bool {
+    holds_more_than_disk(graph, path) || graph.find_dir(path)
 }
 
 /// Whether `path` is a folder of the executable that is not on disk.
 fn is_embedded_folder(path: &[u8]) -> bool {
-    graph_after_disk(path).is_some_and(|graph| graph.may_answer_for(path) && graph.find_dir(path))
+    graph_near(path).is_some_and(|graph| graph.find_dir(path))
 }
 
 /// The same refusal as `rename()`'s for `mv` in the shell, whose operands are relative to its working directory.
@@ -331,10 +323,11 @@ pub(crate) fn refuse_move(from: (FD, &[u8]), to: (FD, &[u8])) -> Option<sys::Err
     };
     let (old, new) = (resolve(from)?, resolve(to)?);
     let error = |errno: E| sys::Error::from_code(errno, sys::Tag::rename).with_path(from.1);
-    if holds_more_than_disk(&old) {
+    if graph_near(&old).is_some_and(|graph| holds_more_than_disk(graph, &old)) {
         return Some(error(E::EROFS));
     }
-    (sys::exists(&old) && refuses_rename_over(&new)).then(|| error(E::ENOTEMPTY))
+    let is_refused = || graph_near(&new).is_some_and(|graph| refuses_rename_over(graph, &new));
+    (sys::exists(&old) && is_refused()).then(|| error(E::ENOTEMPTY))
 }
 
 /// Whether the disk has `name`, for a program that may find in the executable what it does not have.
@@ -359,7 +352,7 @@ pub(crate) fn note_opened_for_write(path: &[u8], is_whole: bool) {
     #[cfg(not(windows))]
     if is_whole
         && bun_standalone_graph::has_descriptors()
-        && let Some(graph) = graph_after_disk(path).filter(|graph| graph.may_answer_for(path))
+        && let Some(graph) = graph_near(path)
     {
         graph.move_descriptors_to_disk(path, VirtualMachine::is_loaded());
     }
@@ -409,7 +402,7 @@ pub(crate) fn move_waiting_descriptors() {
 
 /// EEXIST for what would make `path`, where the executable holds a file that is not on the disk. A folder that it holds may be made there: whoever writes into it needs it.
 fn creation_over_embedded_file(path: &[u8], syscall: sys::Tag) -> Option<sys::Error> {
-    let graph = graph_after_disk(path).filter(|graph| graph.may_answer_for(path))?;
+    let graph = graph_near(path)?;
     let error = || sys::Error::from_code(E::EEXIST, syscall).with_path(path);
     (has_folder_on_disk(path) && graph.contains_file(path)).then(error)
 }
@@ -437,7 +430,7 @@ pub(crate) fn refuse_open_for_write(path: &[u8], flags: i32) -> Option<sys::Erro
     if let Some(error) = creation_in_executable(path, sys::Tag::open, E::EROFS) {
         return Some(error);
     }
-    let graph = graph_after_disk(path).filter(|graph| graph.may_answer_for(path))?;
+    let graph = graph_near(path)?;
     let exclusive = sys::O::CREAT | sys::O::EXCL;
     if flags & exclusive == exclusive {
         return creation_over_embedded_file(path, sys::Tag::open);
@@ -448,8 +441,7 @@ pub(crate) fn refuse_open_for_write(path: &[u8], flags: i32) -> Option<sys::Erro
 
 /// Whether the executable holds a file at `path` that the disk does not have.
 pub(crate) fn is_embedded_source_file(path: &[u8]) -> bool {
-    graph_after_disk(path)
-        .is_some_and(|graph| graph.may_answer_for(path) && graph.contains_file(path))
+    graph_near(path).is_some_and(|graph| graph.contains_file(path))
 }
 
 /// `refuse_open_for_write` for the file of a shell redirect, which is relative to the shell's working directory.
@@ -471,7 +463,7 @@ pub(crate) fn note_shell_redirect(cwd: &[u8], file: &[u8], flags: i32) {
 /// The shell's `rm -f` passes over what the disk lacks. A folder that the program finds in the executable is there: EISDIR.
 pub(crate) fn find_embedded_shell_folder(cwd: &[u8], operand: &[u8]) -> Option<sys::Error> {
     let path = resolve_shell_operand(cwd, operand);
-    let graph = graph_after_disk(&path).filter(|graph| graph.may_answer_for(&path))?;
+    let graph = graph_near(&path)?;
     let error = || sys::Error::from_code(E::EISDIR, sys::Tag::unlink).with_path(operand);
     graph.find_dir(&path).then(error)
 }
@@ -503,8 +495,7 @@ pub(crate) fn stat_embedded_shell_operand(cwd: &[u8], operand: &[u8]) -> Option<
     if let Some(path) = bun_standalone_graph::find_written_file(&path) {
         return sys::stat(&bun_core::ZBox::from_vec(path.into_vec())).ok();
     }
-    let graph = graph_after_disk(&path).filter(|graph| graph.may_answer_for(&path))?;
-    graph.stat(&path)
+    graph_near(&path)?.stat(&path)
 }
 
 /// As behind `rename()`, for `source`, which the disk had and the shell's `mv` has moved to `target`, unless it is still there.
@@ -522,9 +513,7 @@ fn is_in_executable(path: &[u8]) -> bool {
 
 /// The disk does not have `path`, and the executable does.
 fn is_source_path_in_executable(path: &[u8]) -> bool {
-    graph_after_disk(path).is_some_and(|graph| {
-        graph.may_answer_for(path) && (graph.contains_file(path) || graph.find_dir(path))
-    })
+    graph_near(path).is_some_and(|graph| graph.contains_file(path) || graph.find_dir(path))
 }
 
 /// The executable holds `path`, which is absolute, as a file or a folder.
@@ -553,8 +542,7 @@ fn lies_below_embedded_file(path: &[u8]) -> bool {
     if path.is_empty() {
         return false;
     }
-    let fallback_graph = || graph_after_disk(path).filter(|graph| graph.may_answer_for(path));
-    let Some(graph) = graph_before_disk(path).or_else(fallback_graph) else {
+    let Some(graph) = graph_before_disk(path).or_else(|| graph_near(path)) else {
         return false;
     };
     // `a.txt/` names a folder.
@@ -670,7 +658,8 @@ fn graph_may_answer_for(path: &[u8]) -> bool {
 fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
     let written = args.path.slice();
     report_as_missing(&mut err, path);
-    if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
+    let is_near = graph_may_answer_for(path) || (written != path && graph_may_answer_for(written));
+    if is_near {
         if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
             return Ok(stats_of(&result, args.stats_kind));
         }
@@ -681,7 +670,7 @@ fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<St
         }
     }
     // `throwIfNoEntry` does not apply to ENOTDIR, which `error_for_caller` reports.
-    let is_absent = || cfg!(windows) || !lies_below_embedded_file(written);
+    let is_absent = || cfg!(windows) || !is_near || !lies_below_embedded_file(written);
     if err.get_errno() == E::ENOENT && !args.throw_if_no_entry && is_absent() {
         return Ok(StatOrNotFound::NotFound);
     }
@@ -6906,15 +6895,7 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn rename(&mut self, args: &args::Rename, flavor: Flavor) -> Maybe<ret::Rename> {
-        let result = self.rename_on_disk(args, flavor);
-        if result.is_ok() {
-            forget_renamed_file(args.old_path.slice(), args.new_path.slice());
-        }
-        result
-    }
-
-    fn rename_on_disk(&mut self, args: &args::Rename, _: Flavor) -> Maybe<ret::Rename> {
+    pub(crate) fn rename(&mut self, args: &args::Rename, _: Flavor) -> Maybe<ret::Rename> {
         let (old, new) = (args.old_path.slice(), args.new_path.slice());
         let mut to_buf = Path::new();
         let to = args.new_path.slice_z(&mut to_buf);
@@ -6925,18 +6906,37 @@ impl NodeFS {
         }
         let refused =
             |errno: E| Err(sys::Error::from_code(errno, sys::Tag::rename).with_path_dest(old, new));
-        if holds_more_than_disk(old) {
+        let graph = compiled_program_graph();
+        // The working directory may move with `old`.
+        let key = |path| {
+            (graph.and_then(|_| bun_standalone_graph::normalize_source_path(path)))
+                .unwrap_or_default()
+        };
+        let old_key = key(old);
+        let near_old = graph.filter(|graph| graph.may_answer_for(&old_key));
+        if near_old.is_some_and(|graph| holds_more_than_disk(graph, old)) {
             return refused(E::EROFS);
         }
-        if refuses_rename_over(new) && sys::exists(old) {
+        let new_key = key(new);
+        let near_new = graph.filter(|graph| graph.may_answer_for(&new_key));
+        if near_new.is_some_and(|graph| refuses_rename_over(graph, new)) && sys::exists(old) {
             return refused(E::ENOTEMPTY);
         }
         let from = args.old_path.slice_z(&mut self.sync_error_buf);
-        sys::rename(from, to).map_err(|err| err.with_path_dest(old, new))
+        sys::rename(from, to).map_err(|err| err.with_path_dest(old, new))?;
+        // Two names of one file are both left as they are.
+        if near_old.or(near_new).is_some() && (!sys::exists(old) || key(old) != old_key) {
+            if let Some(graph) = near_old {
+                graph.forget_source_path(&old_key);
+            }
+            note_written_file(&new_key);
+        }
+        Ok(())
     }
 
     pub(crate) fn rmdir(&mut self, args: &args::RmDir, flavor: Flavor) -> Maybe<ret::Rmdir> {
-        if !args.recursive && holds_more_than_disk(args.path.slice()) {
+        let path = args.path.slice();
+        if !args.recursive && graph_near(path).is_some_and(|it| holds_more_than_disk(it, path)) {
             let error = sys::Error::from_code(E::ENOTEMPTY, sys::Tag::rmdir);
             return Err(error.with_path(args.path.slice()));
         }

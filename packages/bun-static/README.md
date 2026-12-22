@@ -669,9 +669,10 @@ Known bugs:
 - In a closed program, a store goes to an inherited accessor or read-only property even if `defineProperty` has hidden that under a key that the build does not know. A callback that is passed on before `super()` can use `this` too early without an error.
 - An async function from the constructor `AsyncFunction`, or from `eval` under another name, does not stop the snapshot. If the top level calls one before anything needs run time and ignores the promise, what follows its first `await` is lost, and a rejection fails the build.
 - Adjacent top-level `const` declarations of a single file become one statement. If one needs run time, so do the others, which can make a program open.
-- Outside of parts, an array pattern that has passed the end of its source goes on if a function that a target's key calls lengthens that.
+- Outside of parts, an array pattern that has passed the end of its source goes on if a function that a target's key calls lengthens that. In any program, if a pattern gives an element of its own source a getter, an elision may not call that and a rest may.
+- A `URL`, `URLSearchParams`, `TextDecoder` or `TextEncoder` cannot be made for a `new.target` whose prototype does not inherit from theirs. The getters of such a `DataView` throw, and `ArrayBuffer.isView` may be false for it.
 - In a closed program, a computed read of `arguments` may find a method of arrays. At the top of a CommonJS file, `arguments` is not what Bun passes. `RegExp.$1` may show a match of the library to a script of `node:vm`.
-- `copy` of `Buffer` accepts another typed array that was given its prototype.
+- `copy` of `Buffer` accepts another typed array that was given its prototype, and so does `setFromHex` of `Uint8Array`.
 - In a closed program, `Object.assign` does not wrap a target that only may be a primitive, or any with `--strict`, and `arguments.length` only takes what an array's does.
 - In a closed program, an error inherits its `stack` until one is stored, so `Object.hasOwn`, descriptors and lists of own names may miss it.
 - An error has a `stack` for `in` even after `delete`, and lists one that `Reflect.set` gives it as only the receiver. In an open program, a `join` that its own separator enters again overflows the stack.

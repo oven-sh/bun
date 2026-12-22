@@ -125,3 +125,10 @@ async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCa
     loaded satisfies Bun.OnLoadResult;
   }
 }
+
+new Bun.Transpiler({ loader: "js", minify: true });
+new Bun.Transpiler({ minify: { whitespace: true, syntax: true, identifiers: false, restructure: true } });
+// @ts-expect-error
+new Bun.Transpiler({ minify: "all" });
+// @ts-expect-error
+new Bun.Transpiler({ minify: { keepNames: true } });

@@ -207,6 +207,14 @@ An array of paths corresponding to the entrypoints of your application. Bun gene
   </Tab>
 </Tabs>
 
+<Note>
+  A build uses all CPU cores for its own files, but a process works on one `Bun.build()` at a time. Calls from
+  [Workers](/runtime/workers) share that limit. So many small builds in flight take about as long as the same builds in
+  sequence. To build many small files faster, pass them as the `entrypoints` of one build, or run the builds in several
+  processes with [`Bun.spawn`](/runtime/child-process). To minify single files with nothing bundled, use
+  [`Bun.Transpiler`](/runtime/transpiler) with `minify: true`.
+</Note>
+
 ### files
 
 A map of file paths to their contents for in-memory bundling: bundle virtual files that don't exist on disk, or override the contents of files that do. This option is only available in the JavaScript API.

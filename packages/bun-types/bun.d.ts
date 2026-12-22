@@ -3163,6 +3163,27 @@ declare module "bun" {
      */
     minifyWhitespace?: boolean;
     /**
+     * Minify the output.
+     *
+     * `true` enables `whitespace`, `syntax` and `identifiers`. Pass an object to choose. A boolean,
+     * or a `whitespace` key, replaces the value of {@link minifyWhitespace}.
+     *
+     * @default false
+     */
+    minify?:
+      | boolean
+      | {
+          whitespace?: boolean;
+          syntax?: boolean;
+          identifiers?: boolean;
+          /**
+           * Also rewrite branches, loops and calls. Implies `syntax`. `minify: true` does not enable it.
+           *
+           * @default false
+           */
+          restructure?: boolean;
+        };
+    /**
      * **Experimental**
      *
      * Enabled by default, use this to disable dead code elimination.
@@ -5137,6 +5158,11 @@ declare module "bun" {
 
   /**
    * Bundles JavaScript, TypeScript, CSS, HTML and other supported files into optimized outputs.
+   *
+   * A build uses all CPU cores for its own files, but a process works on one `Bun.build()` at a
+   * time. Calls from Workers share that limit. To build many small files faster, pass them as the
+   * `entrypoints` of one build, or run the builds in several processes with {@link Bun.spawn}. To
+   * minify single files with nothing bundled, use {@link Bun.Transpiler} with `minify: true`.
    *
    * @param config Build configuration options
    * @returns Promise that resolves to build output containing generated artifacts and build status

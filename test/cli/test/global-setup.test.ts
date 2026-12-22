@@ -83,8 +83,8 @@ function askServer() {
   return { asked, url: server.url.href, [Symbol.asyncDispose]: () => server.stop(true) };
 }
 
-/** Resolves once no process has the pid. */
-async function untilGone(pid: number) {
+/** Resolves once no process has the pid: with true, or with false if that takes longer than `withinMs`. */
+async function untilGone(pid: number, withinMs = Infinity) {
   const isAlive = () => {
     try {
       process.kill(pid, 0);
@@ -93,7 +93,12 @@ async function untilGone(pid: number) {
       return false;
     }
   };
-  while (isAlive()) await Bun.sleep(5);
+  const deadline = performance.now() + withinMs;
+  while (isAlive()) {
+    if (performance.now() > deadline) return false;
+    await Bun.sleep(5);
+  }
+  return true;
 }
 
 /** What the process printed and how it ended. Both pipes are read: a full one would block the process. */
@@ -1219,6 +1224,41 @@ describe.concurrent("--global-setup", () => {
         );
         expect(out).toContain(message);
         expect(exitCode).toBe(1);
+      },
+    );
+
+    // The kernel ends at most the workers with that process, and a worker that is killed ends nothing.
+    test.skipIf(!isPosix)(
+      "what a test file started ends if what setup left running ends the process of --parallel",
+      async () => {
+        using dir = tempDir("global-setup-exit-with-workers", {
+          "setup.ts": `
+            export default function ({ provide }) {
+              const server = Bun.serve({ port: 0, fetch: () => process.exit(1) });
+              provide("url", server.url.href);
+            }
+          `,
+          "a.test.ts": `
+            import { inject, test } from "vitest";
+            test("starts a process", async () => {
+              const child = Bun.spawn({
+                cmd: [process.execPath, "-e", "setInterval(() => {}, 1000)"],
+                env: process.env,
+                stdio: ["ignore", "ignore", "ignore"],
+              });
+              require("node:fs").writeFileSync("pid", String(child.pid));
+              await fetch(inject("url")).catch(() => {});
+              await new Promise(() => {});
+            }, 60_000);
+          `,
+          "b.test.ts": passes,
+        });
+        const { exitCode } = await runIn(String(dir), ["--global-setup", "./setup.ts", ...oneWorker]);
+        const pid = Number(readFileSync(join(String(dir), "pid"), "utf8"));
+        const isGone = await untilGone(pid, 3000);
+        // Not left behind by a run of this test that fails.
+        if (!isGone) process.kill(pid, "SIGKILL");
+        expect({ isGone, exitCode }).toEqual({ isGone: true, exitCode: 1 });
       },
     );
 

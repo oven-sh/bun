@@ -289,8 +289,19 @@ impl<'a> Coordinator<'a> {
             }
             return false;
         }
+        self.note_started(self.spawned_count);
         self.spawned_count += 1;
         true
+    }
+
+    /// The `--global-setup` modules run in this process, and may end it while the worker runs.
+    fn note_started(&self, slot: usize) {
+        #[cfg(unix)]
+        if let Some(process) = &self.workers[slot].process {
+            (self.reporter.jest.global_setup).worker_started(process.pid);
+        }
+        #[cfg(not(unix))]
+        let _ = slot;
     }
 
     /// Once every live worker has been busy for at least `scale_up_after_ms`,
@@ -580,6 +591,8 @@ impl<'a> Coordinator<'a> {
 
     #[optimize(size)]
     fn reap_worker(&mut self, slot: usize, pid: bun_spawn::PidT, status: &SpawnStatus) {
+        #[cfg(unix)]
+        self.reporter.jest.global_setup.worker_ended(pid);
         if let Some(children) = &mut self.children_of_workers {
             children.forget(pid as i64);
         }
@@ -668,7 +681,7 @@ impl<'a> Coordinator<'a> {
         w.reset_pipes();
         if can_respawn {
             match w.start(&self.spawn) {
-                Ok(()) => return,
+                Ok(()) => return self.note_started(slot),
                 Err(e) => Output::err(e, "failed to respawn test worker", ()),
             }
         }
@@ -766,7 +779,7 @@ fn terminate(worker: &Worker) {
 /// spawned. Safe after the worker exited: the pid stays reserved while any
 /// member of the group lives, and an empty group gives ESRCH.
 #[cfg(unix)]
-fn terminate_process_group(pid: libc::pid_t) {
+pub(crate) fn terminate_process_group(pid: libc::pid_t) {
     let _ = bun_spawn::ffi::kill(-pid, libc::SIGTERM);
 }
 

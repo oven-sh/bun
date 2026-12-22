@@ -63,6 +63,10 @@ pub(crate) struct GlobalSetup {
     /// In the process that runs the setup modules: the first test file of the run. It is `process.argv[1]` there, as it
     /// is in a preload, because that process has no main module.
     first_test_file: Cell<Option<Interned>>,
+    /// In that process, with `--parallel`: the pids of the workers that run. Each leads a process group. `None` in any
+    /// other process. On Windows a job ends what the workers started.
+    #[cfg(unix)]
+    worker_groups: RefCell<Option<Vec<i32>>>,
 }
 
 /// How a run with setup modules ended, for `GlobalSetup::finish`.
@@ -286,6 +290,8 @@ impl GlobalSetup {
         files: &[Interned],
     ) {
         self.runs_setup.set(true);
+        #[cfg(unix)]
+        self.worker_groups.replace(Some(Vec::new()));
         self.first_test_file.set(files.first().copied());
         vm.on_unhandled_rejection_ctx.set(None);
         vm.on_unhandled_rejection.set(on_unhandled_rejection);
@@ -352,6 +358,22 @@ impl GlobalSetup {
                 self.finish(vm, Ending::Complete);
             }
             self.directory_of_setup.replace(Some(left_in));
+        }
+    }
+
+    /// The coordinator has started a worker, which leads the process group `pid`.
+    #[cfg(unix)]
+    pub(crate) fn worker_started(&self, pid: i32) {
+        if let Some(groups) = &mut *self.worker_groups.borrow_mut() {
+            groups.push(pid);
+        }
+    }
+
+    /// The coordinator has reaped the worker, and has ended what a test file of it left running.
+    #[cfg(unix)]
+    pub(crate) fn worker_ended(&self, pid: i32) {
+        if let Some(groups) = &mut *self.worker_groups.borrow_mut() {
+            groups.retain(|group| *group != pid);
         }
     }
 
@@ -541,6 +563,12 @@ impl GlobalSetup {
         }
         let exit_code = &vm.exit_handler.exit_code;
         let Some(code_of_run) = self.code_of_run.get() else {
+            // Nothing else ends them here. The kernel ends at most the workers with this process, and they are to end
+            // what their test files started: a server, a browser.
+            #[cfg(unix)]
+            for pid in self.worker_groups.take().unwrap_or_default() {
+                super::parallel::coordinator::terminate_process_group(pid);
+            }
             if exit_code.get() == 0 {
                 bun_core::pretty_errorln!(
                     "<r><red>error<r>: a globalSetup module ended the process with code 0 before the test run ended, so the run fails",

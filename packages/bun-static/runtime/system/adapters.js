@@ -7,7 +7,10 @@ module.exports = {
     const source = $readableStateOf?.(stream);
     const isNative =
       source?.isOfChild || (source?.facts & require("./contents").NATIVE_STREAM && !source.hasFailedToOpen);
-    if (isNative && source.feed) source.isDisturbed = true;
+    if (isNative && source.feed) {
+      source.isDisturbed = true;
+      require("./standardInput").isClaimed ||= source === require("./standardInput").source;
+    }
     return isNative;
   },
   /** If its file cannot be opened, the first read fails. */

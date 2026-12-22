@@ -37,9 +37,10 @@ function input() {
     return (source.pull(take), waiting[waiting.push(Promise.withResolvers()) - 1].promise);
   }
   const releaseLock = () => (source.pull(), waiting.splice(0).forEach(({ reject }) => reject()));
+  const { isClaimed } = standardInput;
   function updateRef(isHeld) {
-    standardInput.isHeld = isHeld;
-    (source.hold(isHeld), standardInput.pipe?.hold(isHeld));
+    source.hold(isHeld);
+    if (!isClaimed) ((standardInput.isHeld = isHeld), standardInput.pipe?.hold(isHeld));
   }
   return {
     get locked() {

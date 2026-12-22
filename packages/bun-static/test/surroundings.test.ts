@@ -58,6 +58,29 @@ test.concurrent.skipIf(!hasTier)("process.stdin lets go of a read of the console
   expect(await run([program], cwd)).toMatchObject({ stdout: "0\n".repeat(5), exitCode: 0 });
 });
 
+test.concurrent.skipIf(!hasTier)("process.stdin does not let go of a read that is not its own", async () => {
+  using directory = tempDir("bun-static-input", {
+    "main.js": `import { Readable } from "node:stream";
+      const streams = { claimed: () => Readable.fromWeb(Bun.stdin.stream()), other: () => Bun.file(0).stream() };
+      if (process.argv[2]) {
+        (async () => {
+          for await (const chunk of streams[process.argv[2]]()) console.log(chunk.length);
+        })();
+        process.stdin.unref();
+        setTimeout(() => console.error("waiting"), 20).unref();
+      } else
+        for (const name in streams) {
+          const child = Bun.spawn([process.execPath, name], { stdin: "pipe", stdout: "inherit", stderr: "pipe" });
+          await child.stderr.getReader().read();
+          (child.stdin.write(name), child.stdin.end());
+          await child.exited;
+        }`,
+  });
+  const cwd = `${directory}`;
+  const program = await buildInParts(join(cwd, "main.js"), cwd, "--check");
+  expect(await run([program], cwd)).toMatchObject({ stdout: "7\n5\n", exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("warnings follow the options of the process", async () => {
   using directory = tempDir("bun-static-warnings", {
     "main.js": `for (const name of ["Alpha", "Beta"]) process.emitWarning("text", name);`,

@@ -16,7 +16,8 @@ async function bun(cwd: string | { cwd: string; BUN_OPTIONS: string }, ...args: 
   return { stdout, stderr, exitCode };
 }
 
-const ofBuild = "--aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order, --aot-small-wasm";
+const ofBuild =
+  "--aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order, --aot-small-wasm";
 const ofRun = "--aot, --aot-allow-code-from-disk";
 const withoutCommand = ofRun + ", --aot-program-file";
 

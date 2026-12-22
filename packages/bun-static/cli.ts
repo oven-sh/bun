@@ -128,6 +128,9 @@ try {
     console.log(`${name} runs in AOT: ${reason}`);
   for (const path of result.workers) console.log(`the worker ${path} runs in AOT`);
   for (const path of result.forked) console.log(`the forked module ${path} runs in AOT`);
+  for (const [name, value] of Object.entries(process.env))
+    if (value && /^BUN_STATIC_(PLANT_|LIES$)/.test(name))
+      console.error(`warning: ${name} is for tests of the compiler, and makes the executable wrong on purpose`);
   for (const caveat of result.caveats) console.error(`warning: ${caveat}`);
   if (values.explain && emitter) console.log((await import("./src/report")).explain(emitter, source));
   else if (values.explain && !values.sealed)

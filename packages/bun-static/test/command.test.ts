@@ -47,6 +47,14 @@ describe.concurrent.skipIf(!hasTier)("the command", () => {
     });
   });
 
+  test.each(["BUN_STATIC_PLANT_REMOVAL", "BUN_STATIC_LIES"])("warns of %s", async name => {
+    using cwd = tempDir("bun-static-command", { ...FILES, ".env": `${name}=1` });
+    expect(await run(cwd, CLI, "main.ts", "-o", "main", "--image")).toMatchObject({
+      stderr: expect.stringMatching(new RegExp(`^warning: ${name} .* wrong on purpose\n$`)),
+      exitCode: 0,
+    });
+  });
+
   test.each([
     ["main.ts -o main --minify", /^error: Unknown option '--minify'\nusage: /, 2],
     ["main.ts -o main --verify-prebuilt", /^error: --verify-prebuilt needs --sealed/, 1],

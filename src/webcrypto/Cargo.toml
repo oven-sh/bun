@@ -1,0 +1,17 @@
+[package]
+name = "bun_webcrypto"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags.workspace = true
+bun_base64.workspace = true
+bun_boringssl.workspace = true
+bun_core.workspace = true
+thiserror.workspace = true

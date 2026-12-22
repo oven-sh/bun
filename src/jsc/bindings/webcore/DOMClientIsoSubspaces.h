@@ -116,8 +116,6 @@ public:
     GCClient::IsoSubspace* m_clientSubspaceForWritableStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultController { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWritableStreamDefaultWriter { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForCryptoKey { nullptr };
-    GCClient::IsoSubspace* m_clientSubspaceForSubtleCrypto { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextDecoderStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForTextEncoderStream { nullptr };
     GCClient::IsoSubspace* m_clientSubspaceForWorkerGlobalScope { nullptr };

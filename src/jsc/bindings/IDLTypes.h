@@ -44,8 +44,6 @@ class JSObject;
 
 namespace WebCore {
 
-class DOMPromise;
-
 template<typename T>
 struct IDLType {
     using ImplementationType = T;
@@ -117,10 +115,6 @@ struct IDLUnsignedLongLong : IDLInteger<uint64_t> {
 };
 
 template<typename T> struct IDLClampAdaptor : IDLInteger<typename T::ImplementationType> {
-    using InnerType = T;
-};
-
-template<typename T> struct IDLEnforceRangeAdaptor : IDLInteger<typename T::ImplementationType> {
     using InnerType = T;
 };
 
@@ -241,10 +235,6 @@ template<typename T> struct IDLFrozenArray : IDLType<Vector<typename T::Sequence
 
     using ParameterType = const Vector<typename T::SequenceStorageType>&;
     using NullableParameterType = const std::optional<Vector<typename T::SequenceStorageType>>&;
-};
-
-template<typename T> struct IDLPromise : IDLWrapper<DOMPromise> {
-    using InnerType = T;
 };
 
 template<typename... Ts>

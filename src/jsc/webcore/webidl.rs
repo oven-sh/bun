@@ -145,6 +145,25 @@ impl Room {
     }
 }
 
+/// `sequence<T>`, which fails where a `WTF::Vector` of elements of that size would.
+pub(super) fn for_each_in_sequence<'a>(
+    cx: &mut JsScope<'a>,
+    sequence: JsLocal<'a>,
+    element_size: usize,
+    mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
+) -> JsResult<()> {
+    if sequence.downcast::<JSObject>().is_none() {
+        let message = format_args!("Value is not a sequence");
+        let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message);
+        return Err(error.into_js_error(cx.global()));
+    }
+    let mut room = Room::for_elements_of(element_size);
+    sequence.try_for_each(cx, |cx, element| {
+        each(cx, element).map_err(|error| error.into_js_error(cx.global()))?;
+        room.take(cx)
+    })
+}
+
 fn convert_pair<'a>(
     cx: &mut JsScope<'a>,
     item: JsLocal<'a>,
@@ -154,21 +173,15 @@ fn convert_pair<'a>(
         let name = string_type.convert(cx, name.as_value())?;
         return Ok(Some((name, string_type.convert(cx, value.as_value())?)));
     }
-    if item.downcast::<JSObject>().is_none() {
-        let message = format_args!("Value is not a sequence");
-        let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message);
-        return Err(error.into_js_error(cx.global()));
-    }
     let (mut name, mut value, mut has_more) = (None, None, false);
-    let mut room = Room::for_elements_of(size_of::<WTFString>());
-    item.try_for_each(cx, |cx, element| {
+    for_each_in_sequence(cx, item, size_of::<WTFString>(), |cx, element| {
         let string = Some(string_type.convert(cx, element)?);
         match (&name, &value) {
             (None, _) => name = string,
             (_, None) => value = string,
             _ => has_more = true,
         }
-        room.take(cx)
+        Ok(())
     })?;
     Ok(name.zip(value).filter(|_| !has_more))
 }

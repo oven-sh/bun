@@ -72,7 +72,7 @@ reentry-points = [
     # Runs queued work.
     "JSC__JSGlobalObject__drainMicrotasks", "JSC__VM__drainMicrotasks",
     "JSC__JSGlobalObject__handleRejectedPromises", "Bun__performTask",
-    "Bun__EventLoopTaskNoContext__performTask", "Bun__runDeferredWork", "Bun__ensureDebugger",
+    "Bun__runDeferredWork", "Bun__ensureDebugger",
     "Bun__startJSDebuggerThread",
     # Emits an event.
     "Bun__handleUncaughtException", "Bun__handleUnhandledRejection", "Bun__emitHandledPromiseEvent",

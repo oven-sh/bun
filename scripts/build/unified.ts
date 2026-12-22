@@ -78,29 +78,8 @@ const noUnify: readonly string[] = [
   // on ordinary lookup at template definition time. That fails if an earlier
   // file in the bundle already parsed JSDOMConvertInterface.h /
   // JSDOMWrapperCache.h before the overload was visible.
-  "src/jsc/bindings/webcore/JSDOMPromiseDeferred.cpp",
   "src/jsc/bindings/sqlite/JSSQLStatement.cpp",
   "src/jsc/bindings/sqlite/NodeSqlite.cpp",
-
-  // WebKit-derived crypto algorithm impls share file-static helper names
-  // (`aesAlgorithm`, `cryptEncrypt`, `ALG128`, `IVSIZE`, ...) — upstream
-  // also compiles these outside unified sources. The remaining ~70
-  // webcrypto files (JS bindings, key types) bundle cleanly.
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_CBC.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_CBCOpenSSL.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_CFB.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_CFBOpenSSL.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_CTR.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_CTROpenSSL.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_GCM.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_GCMOpenSSL.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmAES_KW.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmECDSA.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmHMAC.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmRSASSA_PKCS1_v1_5.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmRSA_OAEP.cpp",
-  "src/jsc/bindings/webcrypto/CryptoAlgorithmRSA_PSS.cpp",
-  "src/jsc/bindings/webcrypto/SubtleCrypto.cpp",
 
   // Redefines ~80 errno/EAI_* macros (the EAI_* ones unconditionally, the
   // rest via `#if !defined`) and uses them to build a switch. The defines

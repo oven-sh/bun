@@ -6,29 +6,9 @@
 #include "CryptoUtil.h"
 #include "ErrorCode.h"
 #include "NodeValidator.h"
-#include "CryptoAlgorithm.h"
-#include "CryptoAlgorithmParameters.h"
-#include "CryptoAlgorithmRegistry.h"
-#include "CryptoKeyAES.h"
-#include "CryptoKeyAKP.h"
-#include "CryptoKeyEC.h"
-#include "CryptoKeyHMAC.h"
-#include "CryptoKeyOKP.h"
-#include "CryptoKeyRSA.h"
-#include "CryptoKeyRaw.h"
-#include "CryptoKey.h"
 #include "CryptoKeyType.h"
-#include "JSCryptoKey.h"
-#include "JSCryptoKeyUsage.h"
-#include "SubtleCrypto.h"
-#include "JSDOMConvertInterface.h"
-#include "JSDOMConvertObject.h"
-#include "JSDOMConvertSequences.h"
-#include "JSDOMConvertStrings.h"
-#include "JSDOMConvertUnion.h"
-#include "JSDOMConvertEnumeration.h"
+#include "GeneratedSubtleCrypto.h"
 #include "JSDOMExceptionHandling.h"
-#include "OpenSSLUtilities.h"
 #include "CryptoGenKeyPair.h"
 #include "JSBuffer.h"
 #include "BunString.h"
@@ -930,19 +910,9 @@ std::optional<bool> KeyObject::equals(const KeyObject& other) const
 
 // The CryptoKey branch of Node's deep equality:
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/util/comparisons.js#L426-L457
-bool KeyObject::cryptoKeysEqual(WebCore::CryptoKey& a, WebCore::CryptoKey& b)
+bool KeyObject::cryptoKeysEqual(JSCryptoKey& a, JSCryptoKey& b)
 {
-    if (a.type() != b.type() || a.extractable() != b.extractable() || a.usagesBitmap() != b.usagesBitmap() || a.algorithmIdentifier() != b.algorithmIdentifier()) {
-        return false;
-    }
-
-    // The other members of `algorithm` (lengths, curve, modulus, exponent) follow from the key material.
-    static constexpr auto hash = [](WebCore::CryptoKey& key) {
-        if (auto* hmac = dynamicDowncast<WebCore::CryptoKeyHMAC>(key)) return hmac->hashAlgorithmIdentifier();
-        if (auto* rsa = dynamicDowncast<WebCore::CryptoKeyRSA>(key)) return rsa->hashAlgorithmIdentifier();
-        return key.algorithmIdentifier();
-    };
-    if (hash(a) != hash(b)) {
+    if (!a.hasSameAttributesAs(&b)) {
         return false;
     }
 
@@ -954,218 +924,30 @@ bool KeyObject::cryptoKeysEqual(WebCore::CryptoKey& a, WebCore::CryptoKey& b)
     return keyA.returnValue().equals(keyB.returnValue()).value_or(false);
 }
 
-static std::optional<Vector<uint8_t>> marshalAsymmetricKey(const ncrypto::EVPKeyPointer& pkey, bool isPublic)
-{
-    return WebCore::marshalEVPKey(pkey.get(), isPublic);
-}
-
-// KeyObject.prototype.toCryptoKey, following Node's per-algorithm dispatch in
-// lib/internal/crypto/keys.js.
-JSValue KeyObject::toCryptoKey(JSGlobalObject* lexicalGlobalObject, ThrowScope& scope, JSValue algorithmValue, JSValue extractableValue, JSValue keyUsagesValue)
-{
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-
-    auto algorithm = WebCore::convert<WebCore::IDLUnion<WebCore::IDLObject, WebCore::IDLDOMString>>(*lexicalGlobalObject, algorithmValue);
-    RETURN_IF_EXCEPTION(scope, {});
-    bool extractable = extractableValue.toBoolean(lexicalGlobalObject);
-    auto keyUsages = WebCore::convert<WebCore::IDLSequence<WebCore::IDLEnumeration<WebCore::CryptoKeyUsage>>>(*lexicalGlobalObject, keyUsagesValue);
-    RETURN_IF_EXCEPTION(scope, {});
-    auto usagesBitmap = WebCore::SubtleCrypto::toCryptoKeyUsageBitmap(keyUsages);
-
-    auto throwDOMException = [&](WebCore::ExceptionCode code, const String& message) -> JSValue {
-        // createDOMException() turns this code into JavaScript's own SyntaxError.
-        if (code == WebCore::SyntaxError) {
-            throwException(lexicalGlobalObject, scope, WebCore::createDOMExceptionObject(lexicalGlobalObject, code, message));
-            return {};
-        }
-        WebCore::propagateException(*lexicalGlobalObject, scope, WebCore::Exception { code, message });
-        return {};
-    };
-
-    auto paramsOrException = WebCore::SubtleCrypto::normalizeImportParameters(*lexicalGlobalObject, WTF::move(algorithm));
-    RETURN_IF_EXCEPTION(scope, {});
-    if (paramsOrException.hasException()) {
-        WebCore::propagateException(*lexicalGlobalObject, scope, paramsOrException.releaseException());
-        return {};
-    }
-    auto params = paramsOrException.releaseReturnValue();
-    auto identifier = params->identifier;
-
-    RefPtr<WebCore::CryptoKey> result;
-    std::optional<WebCore::ExceptionCode> failureCode;
-    String failureMessage;
-    auto keyCallback = [&](WebCore::CryptoKey& key) { result = &key; };
-    auto exceptionCallback = [&](WebCore::ExceptionCode code, const String& message) {
-        failureCode = code;
-        failureMessage = message;
-    };
-
-    if (type() == CryptoKeyType::Secret) {
-        WebCore::CryptoKeyFormat format = WebCore::CryptoKeyFormat::Raw;
-        switch (identifier) {
-        case CryptoAlgorithmIdentifier::HMAC:
-        case CryptoAlgorithmIdentifier::AES_CTR:
-        case CryptoAlgorithmIdentifier::AES_CBC:
-        case CryptoAlgorithmIdentifier::AES_GCM:
-        case CryptoAlgorithmIdentifier::AES_KW:
-        case CryptoAlgorithmIdentifier::HKDF:
-        case CryptoAlgorithmIdentifier::PBKDF2:
-            break;
-        case CryptoAlgorithmIdentifier::ChaCha20_Poly1305:
-            format = WebCore::CryptoKeyFormat::RawSecret;
-            break;
-        default:
-            // AES-CFB lands here on purpose: node v26.3.0 has no AES-CFB in
-            // webcrypto, so toCryptoKey rejects it even though Bun's
-            // subtle.importKey accepts it as an extension.
-            return throwDOMException(WebCore::NotSupportedError, "Unrecognized algorithm name"_s);
-        }
-
-        Vector<uint8_t> keyData;
-        keyData.appendVector(symmetricKey());
-        auto importAlgorithm = WebCore::CryptoAlgorithmRegistry::singleton().create(identifier);
-        importAlgorithm->importKey(format, WebCore::KeyData { WTF::move(keyData) }, *params, extractable, usagesBitmap, WTF::move(keyCallback), WTF::move(exceptionCallback));
-    } else {
-        bool isPublic = type() == CryptoKeyType::Public;
-        switch (identifier) {
-        case CryptoAlgorithmIdentifier::RSASSA_PKCS1_v1_5:
-        case CryptoAlgorithmIdentifier::RSA_PSS:
-        case CryptoAlgorithmIdentifier::RSA_OAEP:
-        case CryptoAlgorithmIdentifier::ECDSA:
-        case CryptoAlgorithmIdentifier::ECDH:
-        case CryptoAlgorithmIdentifier::Ed25519:
-        case CryptoAlgorithmIdentifier::X25519: {
-            // Round-trip through DER so the WebCrypto import performs the same
-            // validation as importKey.
-            auto der = marshalAsymmetricKey(asymmetricKey(), isPublic);
-            if (!der) {
-                ERR_clear_error();
-                return throwDOMException(WebCore::OperationError, ""_s);
-            }
-            auto importAlgorithm = WebCore::CryptoAlgorithmRegistry::singleton().create(identifier);
-            importAlgorithm->importKey(isPublic ? WebCore::CryptoKeyFormat::Spki : WebCore::CryptoKeyFormat::Pkcs8, WebCore::KeyData { WTF::move(*der) }, *params, extractable, usagesBitmap, WTF::move(keyCallback), WTF::move(exceptionCallback));
-            break;
-        }
-        case CryptoAlgorithmIdentifier::ML_DSA_44:
-        case CryptoAlgorithmIdentifier::ML_DSA_65:
-        case CryptoAlgorithmIdentifier::ML_DSA_87:
-        case CryptoAlgorithmIdentifier::ML_KEM_768:
-        case CryptoAlgorithmIdentifier::ML_KEM_1024: {
-            // Node's 'KeyObject' import path wraps the handle directly.
-            WebCore::CryptoKeyUsageBitmap allowedUsages;
-            if (WebCore::CryptoKeyAKP::isMlDsa(identifier))
-                allowedUsages = isPublic ? WebCore::CryptoKeyUsageVerify : WebCore::CryptoKeyUsageSign;
-            else
-                allowedUsages = isPublic
-                    ? WebCore::CryptoKeyUsageEncapsulateKey | WebCore::CryptoKeyUsageEncapsulateBits
-                    : WebCore::CryptoKeyUsageDecapsulateKey | WebCore::CryptoKeyUsageDecapsulateBits;
-            if (usagesBitmap & ~allowedUsages)
-                // Node v26.3.0 says "for a ML-..." here (toCryptoKey) but "for an ML-..." in generateKey.
-                return throwDOMException(WebCore::SyntaxError, makeString("Unsupported key usage for a "_s, WebCore::CryptoAlgorithmRegistry::singleton().name(identifier), " key"_s));
-            if (EVP_PKEY_id(asymmetricKey().get()) != WebCore::CryptoKeyAKP::nidForIdentifier(identifier))
-                return throwDOMException(WebCore::DataError, "Invalid key type"_s);
-            result = WebCore::CryptoKeyAKP::create(identifier, type(), WebCore::EvpPKeyPtr(EVP_PKEY_dup_ref(asymmetricKey().get())), extractable, usagesBitmap);
-            if (!result)
-                return throwDOMException(WebCore::OperationError, ""_s);
-            break;
-        }
-        default:
-            return throwDOMException(WebCore::NotSupportedError, "Unrecognized algorithm name"_s);
-        }
-    }
-
-    if (failureCode)
-        return throwDOMException(*failureCode, failureMessage);
-    if (!result)
-        return throwDOMException(WebCore::OperationError, ""_s);
-
-    if ((result->type() == WebCore::CryptoKeyType::Private || result->type() == WebCore::CryptoKeyType::Secret) && !result->usagesBitmap()) {
-        return throwDOMException(WebCore::SyntaxError,
-            result->type() == WebCore::CryptoKeyType::Private
-                ? "Usages cannot be empty when importing a private key."_s
-                : "Usages cannot be empty when importing a secret key."_s);
-    }
-
-    return WebCore::toJS(lexicalGlobalObject, globalObject, *result);
-}
-
-static std::optional<const Vector<uint8_t>*> getSymmetricKey(const WebCore::CryptoKey& key)
-{
-    switch (key.keyClass()) {
-    case WebCore::CryptoKeyClass::AES:
-        return &downcast<CryptoKeyAES>(key).key();
-    case WebCore::CryptoKeyClass::HMAC:
-        return &downcast<CryptoKeyHMAC>(key).key();
-    case WebCore::CryptoKeyClass::Raw:
-        return &downcast<CryptoKeyRaw>(key).key();
-    default: {
-        return std::nullopt;
-    }
-    }
-}
-
-static ncrypto::EVPKeyPointer getAsymmetricKey(const WebCore::CryptoKey& key)
-{
-    switch (key.keyClass()) {
-    case WebCore::CryptoKeyClass::RSA:
-        return ncrypto::EVPKeyPointer(EVP_PKEY_dup_ref(uncheckedDowncast<CryptoKeyRSA>(key).platformKey()));
-    case WebCore::CryptoKeyClass::EC:
-        return ncrypto::EVPKeyPointer(EVP_PKEY_dup_ref(uncheckedDowncast<CryptoKeyEC>(key).platformKey()));
-    case WebCore::CryptoKeyClass::AKP:
-        return ncrypto::EVPKeyPointer(EVP_PKEY_dup_ref(uncheckedDowncast<CryptoKeyAKP>(key).platformKey()));
-    case WebCore::CryptoKeyClass::OKP:
-        return uncheckedDowncast<CryptoKeyOKP>(key).toEVPKey();
-    case WebCore::CryptoKeyClass::AES:
-    case WebCore::CryptoKeyClass::HMAC:
-    case WebCore::CryptoKeyClass::Raw:
-        break;
-    }
-    return {};
-}
-
 KeyObject KeyObject::create(CryptoKeyType type, RefPtr<KeyObjectData>&& data)
 {
     return KeyObject(type, WTF::move(data));
 }
 
-WebCore::ExceptionOr<KeyObject> KeyObject::create(WebCore::CryptoKey& key)
+extern "C" FfiSlice<uint8_t> Bun__CryptoKey__secret(JSCryptoKey*);
+extern "C" EVP_PKEY* Bun__CryptoKey__toPKey(JSCryptoKey*);
+
+static CryptoKeyType typeOfCryptoKey(JSCryptoKey& key)
 {
-    // Determine KeyCryptoKeyType and Extract Material
-    switch (key.type()) {
-    case WebCore::CryptoKeyType::Secret: {
-        // Extract symmetric key data
-        std::optional<const Vector<uint8_t>*> keyData = getSymmetricKey(key);
-        if (!keyData) {
-            return WebCore::Exception { WebCore::ExceptionCode::CryptoOperationFailedError, "Failed to extract secret key material"_s };
-        }
+    return static_cast<CryptoKeyType>(key.keyType());
+}
 
-        WTF::Vector<uint8_t> copy;
-        copy.appendVector(*keyData.value());
-        return create(WTF::move(copy));
-    }
+WebCore::ExceptionOr<KeyObject> KeyObject::create(JSCryptoKey& key)
+{
+    EnsureStillAliveScope keepAlive(&key);
+    auto type = typeOfCryptoKey(key);
+    if (type == CryptoKeyType::Secret)
+        return create(WTF::Vector<uint8_t>(Bun__CryptoKey__secret(&key).span()));
 
-    case WebCore::CryptoKeyType::Public: {
-        // Extract asymmetric public key data
-        auto keyPtr = getAsymmetricKey(key);
-        if (!keyPtr) {
-            return WebCore::Exception { WebCore::ExceptionCode::CryptoOperationFailedError, "Failed to extract public key material"_s };
-        }
-
-        return create(CryptoKeyType::Public, WTF::move(keyPtr));
-    }
-
-    case WebCore::CryptoKeyType::Private: {
-        // Extract asymmetric private key data
-        auto keyPtr = getAsymmetricKey(key);
-        if (!keyPtr) {
-            return WebCore::Exception { WebCore::ExceptionCode::CryptoOperationFailedError, "Failed to extract private key material"_s };
-        }
-
-        return create(CryptoKeyType::Private, WTF::move(keyPtr));
-    }
-    }
-
-    return WebCore::Exception { WebCore::ExceptionCode::CryptoOperationFailedError, "Unknown key type"_s };
+    ncrypto::EVPKeyPointer keyPtr(Bun__CryptoKey__toPKey(&key));
+    if (!keyPtr)
+        return WebCore::Exception { WebCore::ExceptionCode::CryptoOperationFailedError, type == CryptoKeyType::Public ? "Failed to extract public key material"_s : "Failed to extract private key material"_s };
+    return create(type, WTF::move(keyPtr));
 }
 
 KeyObject KeyObject::create(WTF::Vector<uint8_t>&& symmetricKey)
@@ -1831,19 +1613,19 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
         }
     };
 
-    auto checkCryptoKey = [globalObject, &scope, mode](const CryptoKey& cryptoKey, JSValue keyValue) -> void {
+    auto checkCryptoKey = [globalObject, &scope, mode](CryptoKeyType type, JSValue keyValue) -> void {
         if (mode == PrepareAsymmetricKeyMode::CreatePrivate) {
             ERR::INVALID_ARG_TYPE(scope, globalObject, "key"_s, "string, ArrayBuffer, Buffer, TypedArray, or DataView"_s, keyValue);
             return;
         }
 
-        if (cryptoKey.type() != CryptoKeyType::Private) {
+        if (type != CryptoKeyType::Private) {
             if (mode == PrepareAsymmetricKeyMode::ConsumePrivate || mode == PrepareAsymmetricKeyMode::CreatePublic) {
-                ERR::CRYPTO_INVALID_KEY_OBJECT_TYPE(scope, globalObject, cryptoKey.type(), "private"_s);
+                ERR::CRYPTO_INVALID_KEY_OBJECT_TYPE(scope, globalObject, type, "private"_s);
                 return;
             }
-            if (cryptoKey.type() != CryptoKeyType::Public) {
-                ERR::CRYPTO_INVALID_KEY_OBJECT_TYPE(scope, globalObject, cryptoKey.type(), "private or public"_s);
+            if (type != CryptoKeyType::Public) {
+                ERR::CRYPTO_INVALID_KEY_OBJECT_TYPE(scope, globalObject, type, "private or public"_s);
                 return;
             }
         }
@@ -1857,14 +1639,13 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
     }
 
     if (JSCryptoKey* cryptoKey = dynamicDowncast<JSCryptoKey>(keyValue)) {
-        Ref key = cryptoKey->wrapped();
-        checkCryptoKey(key.get(), keyValue);
+        checkCryptoKey(typeOfCryptoKey(*cryptoKey), keyValue);
         RETURN_IF_EXCEPTION(scope, {});
 
         emitCryptoKeyDeprecationWarning(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
 
-        auto keyObject = create(key.get());
+        auto keyObject = create(*cryptoKey);
         if (keyObject.hasException()) [[unlikely]] {
             WebCore::propagateException(*globalObject, scope, keyObject.releaseException());
             RELEASE_AND_RETURN(scope, {});
@@ -1928,14 +1709,13 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
         }
 
         if (JSCryptoKey* cryptoKey = dynamicDowncast<JSCryptoKey>(dataValue)) {
-            Ref key = cryptoKey->wrapped();
-            checkCryptoKey(key.get(), dataValue);
+            checkCryptoKey(typeOfCryptoKey(*cryptoKey), dataValue);
             RETURN_IF_EXCEPTION(scope, {});
 
             emitCryptoKeyDeprecationWarning(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
 
-            auto keyObject = create(key.get());
+            auto keyObject = create(*cryptoKey);
             if (keyObject.hasException()) [[unlikely]] {
                 WebCore::propagateException(*globalObject, scope, keyObject.releaseException());
                 RELEASE_AND_RETURN(scope, {});
@@ -2110,14 +1890,13 @@ KeyObject KeyObject::prepareSecretKey(JSGlobalObject* globalObject, ThrowScope& 
             }
             return handle;
         } else if (JSCryptoKey* cryptoKey = dynamicDowncast<JSCryptoKey>(keyValue)) {
-            Ref key = cryptoKey->wrapped();
-            if (key->type() != CryptoKeyType::Secret) {
-                ERR::CRYPTO_INVALID_KEY_OBJECT_TYPE(scope, globalObject, key->type(), "secret"_s);
+            if (typeOfCryptoKey(*cryptoKey) != CryptoKeyType::Secret) {
+                ERR::CRYPTO_INVALID_KEY_OBJECT_TYPE(scope, globalObject, typeOfCryptoKey(*cryptoKey), "secret"_s);
                 return {};
             }
             emitCryptoKeyDeprecationWarning(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            auto keyObject = create(key.get());
+            auto keyObject = create(*cryptoKey);
             if (keyObject.hasException()) [[unlikely]] {
                 WebCore::propagateException(globalObject, scope, keyObject.releaseException());
                 return {};

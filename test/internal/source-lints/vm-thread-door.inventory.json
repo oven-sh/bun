@@ -4,18 +4,13 @@
       "Shared"
     ]
   },
-  "src/jsc/CppTask.rs": {
-    "WorkPool::schedule*": 1,
-    "owned_task!": [
-      "ConcurrentCppTask"
-    ]
-  },
   "src/jsc/Debugger.rs": {
     "thread spawn": 1
   },
   "src/jsc/JSArrayBuffer.rs": {
     "unsafe impl Send": [
-      "ArrayBufferContents"
+      "ArrayBufferContents",
+      "UnexposedBuffer"
     ],
     "unsafe impl Sync": [
       "ArrayBufferContents"

@@ -50,7 +50,7 @@
   CloseEvent                      Bun::Bindgen::Generated::Event::getCloseEventConstructor PropertyCallback
   CompressionStream               CompressionStreamConstructorCallback                 PropertyCallback
   CountQueuingStrategy            CountQueuingStrategyConstructorCallback              DontEnum|PropertyCallback
-  CryptoKey                       CryptoKeyConstructorCallback                         PropertyCallback
+  CryptoKey                       Bun::Bindgen::Generated::SubtleCrypto::getCryptoKeyConstructor PropertyCallback
   CustomEvent                     Bun::Bindgen::Generated::Event::getCustomEventConstructor PropertyCallback
   DecompressionStream             DecompressionStreamConstructorCallback               PropertyCallback
   DOMException                    Bun::Bindgen::Generated::DOMException::getDOMExceptionConstructor PropertyCallback
@@ -77,7 +77,7 @@
   ReadableStreamBYOBRequest       ReadableStreamBYOBRequestConstructorCallback         DontEnum|PropertyCallback
   ReadableStreamDefaultController ReadableStreamDefaultControllerConstructorCallback   DontEnum|PropertyCallback
   ReadableStreamDefaultReader     ReadableStreamDefaultReaderConstructorCallback       DontEnum|PropertyCallback
-  SubtleCrypto                    SubtleCryptoConstructorCallback                      PropertyCallback
+  SubtleCrypto                    Bun::Bindgen::Generated::SubtleCrypto::getSubtleCryptoConstructor PropertyCallback
   TextDecoderStream               TextDecoderStreamConstructorCallback                 PropertyCallback
   TextEncoder                     Bun::Bindgen::Generated::TextEncoder::getTextEncoderConstructor PropertyCallback
   TextEncoderStream               TextEncoderStreamConstructorCallback                 PropertyCallback

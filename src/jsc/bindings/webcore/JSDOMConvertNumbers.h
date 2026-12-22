@@ -249,27 +249,6 @@ template<typename T> struct JSConverter<IDLClampAdaptor<T>> {
     }
 };
 
-template<typename T> struct Converter<IDLEnforceRangeAdaptor<T>> : DefaultConverter<IDLEnforceRangeAdaptor<T>> {
-    using ReturnType = typename IDLEnforceRangeAdaptor<T>::ImplementationType;
-
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
-    {
-        return convertToIntegerEnforceRange<ReturnType>(lexicalGlobalObject, value);
-    }
-};
-
-template<typename T> struct JSConverter<IDLEnforceRangeAdaptor<T>> {
-    using Type = typename IDLEnforceRangeAdaptor<T>::ImplementationType;
-
-    static constexpr bool needsState = false;
-    static constexpr bool needsGlobalObject = false;
-
-    static JSC::JSValue convert(Type value)
-    {
-        return JSConverter<T>::convert(value);
-    }
-};
-
 // MARK: -
 // MARK: Floating point types
 

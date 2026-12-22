@@ -1,6 +1,6 @@
 // The classes that src/jsc/bindings keeps in the form of WebKit's CodeGeneratorJS: `static const HashTableValue JS<X>PrototypeTableValues[]` lists the members,
 // and the body of each member states the IDL type of what it makes: `toJS<IDLBoolean>(..)`. The C++ says which members there are and proves what they answer.
-// A global leads to its C++ class by ZigGlobalObject.lut.txt (`CryptoKey CryptoKeyConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey): JSCryptoKey.
+// A global leads to its C++ class by ZigGlobalObject.lut.txt (`ReadableStream ReadableStreamConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream): JSReadableStream.
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isHidden } from "../helpers.ts";
@@ -136,7 +136,7 @@ interface Answers {
 const conversionsThatOnlyRead = new Set(
   `IDLDOMString IDLUSVString IDLByteString IDLBoolean IDLEnumeration IDLByte IDLOctet IDLShort IDLUnsignedShort IDLLong IDLUnsignedLong IDLLongLong
    IDLUnsignedLongLong IDLFloat IDLUnrestrictedFloat IDLDouble IDLUnrestrictedDouble IDLAtomStringAdaptor IDLRequiresExistingAtomStringAdaptor
-   IDLLegacyNullToEmptyStringAdaptor IDLEnforceRangeAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLUnion IDLSequence IDLInterface
+   IDLLegacyNullToEmptyStringAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLUnion IDLSequence IDLInterface
    IDLCallbackFunction IDLCallbackInterface IDLEventListener`.split(/\s+/),
 );
 
@@ -214,11 +214,6 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
       }
       continue;
     }
-    // JSDOMOperationReturningPromise.h: the promise is made ahead of the body and answered whatever the body does. A receiver of another class rejects it.
-    if (/\bIDLOperationReturningPromise<\w+>::call\w*</.test(line)) {
-      answers.idlTypes.push("IDLPromise<IDLAny>");
-      continue;
-    }
     const entered = Array.from(line.matchAll(entersBody));
     if (entered.length > 0) {
       for (const [, receiverClass, bodyBehindTest, staticBody, otherBody] of entered) {
@@ -291,8 +286,6 @@ function typeProvenBy(idlType: string, context: TypeContext): b.TableType | null
   // JSDOMConvertSequences.h: constructArray() over the converted values, at each call.
   if (name === "IDLSequence")
     return proven[0] === null ? null : b.instance("Array").holding({ element: proven[0] }).fresh;
-  // The promise is there. What it is settled with is made later, elsewhere.
-  if (name === "IDLPromise") return b.instance("Promise").holding({ value: b.any, reason: b.any });
   return null;
 }
 

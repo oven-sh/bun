@@ -1,3 +1,4 @@
+import { serialize } from "bun:jsc";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, isWindows } from "harness";
 import { isBuiltin } from "node:module";
@@ -230,6 +231,37 @@ test.skipIf(!canTrim || !!unsupported)(
       exitCode: 0,
       signal: null,
     });
+  },
+  120_000,
+);
+
+test.skipIf(!canTrim)(
+  "what needs the algorithms of WebCrypto says that they were removed",
+  async () => {
+    const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, ["encrypt"]);
+    using dir = tempDir("compile-trim-supports", {
+      "program.js": `
+        const key = require("bun:jsc").deserialize(new Uint8Array([${new Uint8Array(serialize(key))}]));
+        console.log(key.type);
+        console.log(process.argv[2] === "supports" ? SubtleCrypto.supports("digest", "SHA-256") : key.algorithm);
+      `,
+    });
+    const cwd = String(dir);
+    const executable = join(cwd, "program");
+    await Bun.build({
+      entrypoints: [join(cwd, "program.js")],
+      compile: { outfile: executable, trim: { remove: ["web-crypto"] } },
+    });
+    for (const member of ["supports", "algorithm"]) {
+      expect(await spawned([executable, member], cwd)).toEqual({
+        stdout: "secret\n",
+        stderr: expect.stringContaining(
+          "--trim removed crypto.subtle, SubtleCrypto and CryptoKey from this executable",
+        ),
+        exitCode: 70,
+        signal: null,
+      });
+    }
   },
   120_000,
 );

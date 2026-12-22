@@ -385,6 +385,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Stat.bind.ts": null,
   "StringDecoder.bind.ts": null,
   "StructuredClone.bind.ts": 'typeof globalThis & typeof import("bun:jsc")',
+  "SubtleCrypto.bind.ts": null,
   "TOMLObject.bind.ts": "typeof Bun.TOML",
   "Terminal.bind.ts": "typeof Bun",
   "TextDecoder.bind.ts": "{ TextDecoder: typeof TextDecoder }",

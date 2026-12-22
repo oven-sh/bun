@@ -113,8 +113,6 @@ public:
     IsoSubspace* m_subspaceForWritableStream { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultController { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultWriter { nullptr };
-    IsoSubspace* m_subspaceForCryptoKey { nullptr };
-    IsoSubspace* m_subspaceForSubtleCrypto { nullptr };
 
     IsoSubspace* m_subspaceForTextDecoderStream { nullptr };
     IsoSubspace* m_subspaceForTextEncoderStream { nullptr };

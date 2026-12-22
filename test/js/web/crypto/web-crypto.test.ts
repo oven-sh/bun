@@ -1,6 +1,6 @@
 import { spawnSync } from "bun";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { createCipheriv, createSecretKey, KeyObject, type webcrypto } from "node:crypto";
 
 type AlgorithmIdentifier = webcrypto.AlgorithmIdentifier;
@@ -1927,4 +1927,98 @@ it.each(["ECDSA", "ECDH"])("%s: a pkcs8 key that came with a compressed point le
   expect(exported.subarray(-65).toString("hex")).toBe(
     "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
   );
+});
+
+describe("what a script can do in the middle of a call", () => {
+  const { subtle } = crypto;
+  const [secret, iv] = [new Uint8Array(16).fill(1), new Uint8Array(12).fill(2)];
+  const gcmKey = () => subtle.importKey("raw", secret, "AES-GCM", true, ["encrypt"]);
+  function sealed(plaintext: Uint8Array) {
+    const cipher = createCipheriv("aes-128-gcm", secret, iv);
+    return Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  }
+
+  it("sees the name read twice, and then the members in alphabetical order", async () => {
+    const reads: PropertyKey[] = [];
+    const algorithm = new Proxy({ name: "AES-GCM", iv }, { get: (it, key) => (reads.push(key), Reflect.get(it, key)) });
+    await subtle.encrypt(algorithm, await gcmKey(), iv);
+    expect(reads).toEqual(["name", "name", "additionalData", "iv", "tagLength"]);
+  });
+
+  it.each([
+    ["overwrites", (data: Uint8Array<ArrayBuffer>) => data.fill(7), new Uint8Array(4096).fill(7)],
+    ["detaches", (data: Uint8Array<ArrayBuffer>) => (data.buffer.transfer(0), Bun.gc(true)), new Uint8Array(0)],
+  ])("encrypts what is there after a getter %s the data", async (_, change, expected) => {
+    const data = new Uint8Array(4096);
+    const algorithm = {
+      name: "AES-GCM",
+      iv,
+      get tagLength() {
+        change(data);
+        return 128;
+      },
+    };
+    expect(Buffer.from(await subtle.encrypt(algorithm, await gcmKey(), data))).toEqual(sealed(expected));
+  });
+
+  it("does not see a change after the method has returned", async () => {
+    const [data, nonce] = [new Uint8Array(4096), iv.slice()];
+    const promise = subtle.encrypt({ name: "AES-GCM", iv: nonce }, await gcmKey(), data);
+    data.fill(7);
+    nonce.fill(7);
+    expect(Buffer.from(await promise)).toEqual(sealed(new Uint8Array(4096)));
+  });
+});
+
+it.each([
+  ["AES-GCM", 12],
+  ["AES-CBC", 16],
+])("the buffer that %s decrypts into has nothing past the plaintext", async (name, ivLength) => {
+  const key = await crypto.subtle.importKey("raw", new Uint8Array(16), name, false, ["encrypt", "decrypt"]);
+  const algorithm = { name, iv: new Uint8Array(ivLength) };
+  const ciphertext = await crypto.subtle.encrypt(algorithm, key, new Uint8Array([1, 2, 3]));
+  const plaintext = await crypto.subtle.decrypt(algorithm, key, ciphertext);
+  expect([plaintext.byteLength, plaintext.maxByteLength, plaintext.resizable]).toEqual([3, 3, false]);
+  expect([...new Uint8Array(plaintext.transfer(16))]).toEqual([1, 2, 3, ...new Uint8Array(13)]);
+});
+
+it("an RSA key whose modulus is 0 has empty outputs, and verifies nothing", async () => {
+  const { subtle } = crypto;
+  const load = (name: string, usage: "encrypt" | "verify") =>
+    subtle.importKey("jwk", { kty: "RSA", n: "AAA", e: "AQAB" }, { name, hash: "SHA-1" }, true, [usage]);
+  const [data, name] = [new Uint8Array(5), "RSASSA-PKCS1-v1_5"];
+  expect((await subtle.encrypt("RSA-OAEP", await load("RSA-OAEP", "encrypt"), data)).byteLength).toBe(0);
+  expect(await subtle.verify(name, await load(name, "verify"), new Uint8Array(0), data)).toBe(false);
+});
+
+it("unwrapKey calls no getter of a test file that --isolate is done with", async () => {
+  using dir = tempDir("webcrypto-isolate", {
+    "a.test.js": `
+      const { subtle } = crypto;
+      const algorithm = { name: "AES-GCM", iv: new Uint8Array(12) };
+      const key = await subtle.importKey("raw", new Uint8Array(16), algorithm, true, ["wrapKey", "unwrapKey"]);
+      const wrapped = await subtle.wrapKey("jwk", key, key, algorithm);
+      const unwrap = () => void subtle.unwrapKey("jwk", wrapped, key, algorithm, algorithm, true, ["wrapKey"]);
+      const { promise, resolve } = Promise.withResolvers();
+      // Each one starts the next, so one is under way when the file ends.
+      Object.defineProperty(Object.prototype, "qi", { get: () => (console.log("getter"), resolve(), unwrap()) });
+      test("a", () => (unwrap(), promise));
+    `,
+    "b.test.js": `
+      console.log("next file");
+      test("b", async () => {
+        for (let i = 0; i < 100; i++) await crypto.subtle.digest("SHA-256", new Uint8Array(4096));
+      });
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--isolate", "./a.test.js", "./b.test.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toEndWith("getter\nnext file\n");
+  expect(stderr).toContain("2 pass");
+  expect(exitCode).toBe(0);
 });

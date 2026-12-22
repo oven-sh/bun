@@ -47,6 +47,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["ids", "--without parts --check"],
     ["ids", "--without closed"],
     ["ids", "--without inference"],
+    ["plugins", "--without parts"],
+    ["plugins", "--without inference"],
     ["plain", "--without parts --check"],
     ["plain", "--without inference --check"],
   ])("%s %s", async (name, flags) => {

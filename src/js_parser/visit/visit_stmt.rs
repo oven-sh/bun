@@ -939,7 +939,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if p.options.features.react_fast_refresh {
+        // An export that is taken out leaves no function to sign. `s_local` registers what replaces it.
+        if p.options.features.react_fast_refresh && !mark_as_dead {
             if let HookCalls::Seen(hook) = hook_calls {
                 stmts.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
                 stmts.push(p.react_refresh_signature_stmt(&hook, name_ref));

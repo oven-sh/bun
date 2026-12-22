@@ -1053,3 +1053,42 @@ test("bun bake hydrates a page with server props, and loads it again when only i
   });
   await client.expectElemText("button", "count 10");
 });
+
+test("bun bake leaves no Fast Refresh call for a server function that it takes out of the page", async () => {
+  using dir = tempDir("bake-server-function-with-hook-name", {
+    // A call of a name like a hook's gives the function a signature.
+    "app/data.ts": `export const useStart = () => 5;`,
+    "app/pages/index.tsx": `
+      import { useState } from "react";
+      import { useStart } from "../data.ts";
+      export async function getServerSideProps() {
+        return { props: { start: useStart() } };
+      }
+      export default function Home({ start }) {
+        const [count, setCount] = useState(start);
+        return <button onClick={() => setCount(count + 1)}>{"count " + count}</button>;
+      }
+    `,
+  });
+  symlinkSync(join(import.meta.dir, "../../node_modules"), join(String(dir), "node_modules"), "junction");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "bake", "--port=0"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1", NO_COLOR: "1" },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  let text = "";
+  const decoder = new TextDecoder();
+  for await (const chunk of proc.stdout) {
+    text += decoder.decode(chunk);
+    if (/url: \S+/.test(text)) break;
+  }
+  const url = text.match(/url: (\S+)/)![1];
+
+  await using client = new Client(url, { hmr: true });
+  await client.waitForPageLoad();
+  // The page loads in the browser, where the function does not exist.
+  await client.click("button");
+  await client.expectElemText("button", "count 6");
+});

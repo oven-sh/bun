@@ -1753,7 +1753,7 @@ mod posix_impl {
         }
     }
     // EINTR-retry: every wrapper loops on EINTR (matching libuv) except
-    // `close` (see `close`). `$NOCANCEL` only opts out of pthread
+    // `close` and `lseek` (see there). `$NOCANCEL` only opts out of pthread
     // cancellation points; it does not affect EINTR.
     macro_rules! check {
         ($rc:expr, $tag:expr) => {{
@@ -3082,9 +3082,14 @@ mod posix_impl {
         let call = || Ok(check!(safe_libc::fdatasync(fd.native()), Tag::fdatasync));
         call().map(|_| ()).map_err(|err: Error| err.with_fd(fd))
     }
+    /// A device can move to a negative offset, which sets no `errno` or looks like one. So this never retries.
     pub fn lseek(fd: Fd, offset: i64, whence: i32) -> Maybe<i64> {
-        let rc = check!(safe_libc::lseek(fd.native(), offset, whence), Tag::lseek);
-        Ok(rc)
+        // SAFETY: the pointer is to the `errno` of this thread.
+        unsafe { *bun_core::ffi::errno_ptr() = libc::EOVERFLOW };
+        match safe_libc::lseek(fd.native(), offset, whence) {
+            ..0 => Err(err_with(Tag::lseek)),
+            position => Ok(position),
+        }
     }
     pub fn chdir(path: &ZStr) -> Maybe<()> {
         check_p!(safe_libc::chdir(path.into()), Tag::chdir, path);

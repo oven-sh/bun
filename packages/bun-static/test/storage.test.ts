@@ -396,6 +396,23 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     },
   );
 
+  testOfThreads("a server's threads pause for a busy loop, and then go on", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        ${IN_TMPFS}
+        using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        fs.writeFileSync("file", Buffer.alloc(2 ** 19));
+        const start = performance.now();
+        const reads = Array.from({ length: 200 }, () => fs.promises.readFile("file"));
+        fs.promises.writeFile("last", "");
+        while (!fs.existsSync("last"));
+        console.log(performance.now() - start > 200, (await Promise.all(reads)).filter(x => x.length === 2 ** 19).length);`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    expect(await run([output])).toMatchObject({ stdout: "true 200\n", stderr: "", exitCode: 0 });
+  });
+
   testOfMemory("a closed server does not keep the files that it has read", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";

@@ -254,7 +254,7 @@ extern "C" bool Bun__StaticFiles__park(void* suspended, Job*);
 
 struct Pool {
     static constexpr unsigned maxThreads = 16;
-    bool isWaking = false;
+    bool isWaking = false, isOfServer = false;
     std::mutex lock;
     // The last one gets the next job, so that few threads hold memory.
     std::vector<std::condition_variable*> sleepers;
@@ -264,7 +264,9 @@ struct Pool {
     std::list<Job> deferred;
     unsigned computations = 0;
     std::deque<List> finished;
-    unsigned threads = 0, idle = 0;
+    // For the paused threads, which count as idle.
+    std::condition_variable allAreTaken;
+    unsigned threads = 0, idle = 0, paused = 0;
     int signal = -1;
 };
 static Pool& pool()
@@ -295,11 +297,23 @@ static bool isComputation(Arguments job)
 // To wake a thread takes longer than many a job. So one wakes at a time, and wakes the next if there is still work.
 static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 {
+    if (pool().paused && !pool().isWaking && !pool().waiting.empty() && pool().finished.empty())
+        return pool().isWaking = true, locker.unlock(), pool().allAreTaken.notify_one();
     if (pool().isWaking || pool().waiting.empty() || pool().sleepers.empty())
         return locker.unlock();
     auto* sleeper = pool().sleepers.back();
     pool().sleepers.pop_back(), pool().isWaking = true;
     locker.unlock(), sleeper->notify_one();
+}
+
+// With smaller ones, the pauses cost a third more CPU time.
+static bool isLargeFile(unsigned function, const Value& result)
+{
+    auto* reply = std::get_if<List>(&result.held);
+    if (!reply || reply->empty())
+        return false;
+    auto* text = std::get_if<String>(&reply->front().held);
+    return (text ? text->length() : reply->front().bytes().value_or(Bytes()).size()) >= 384 << 10 && nameOf(function) == "fileJob";
 }
 
 static void runNextJob(std::unique_lock<std::mutex>& locker)
@@ -318,6 +332,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
         if (job.suspended && Bun__StaticFiles__park(job.suspended, &job))
             return locker.lock();
     } while (job.suspended);
+    bool isLarge = isLargeFile(job[1].as<unsigned>(), result[1]);
     locker.lock();
     if (isComputation(job)) {
         // This thread goes on with the next.
@@ -328,8 +343,15 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     }
     pool().running.erase(place);
     pool().finished.push_back(std::move(result));
-    if (pool().finished.size() > 1)
+    if (pool().finished.size() > 1) {
+        // Threads read faster than the loop copies, so a file for each client would pile up. Not for long, since the loop may be waiting for a later job.
+        if (isLarge && pool().isOfServer && pool().threads) {
+            pool().idle++, pool().paused++;
+            pool().allAreTaken.wait_until(locker, std::chrono::system_clock::now() + std::chrono::milliseconds(20));
+            pool().idle--, pool().paused--, pool().isWaking = false;
+        }
         return;
+    }
     // The loop would wake only to wait for the lock. Its next job needs no new thread, since this one is about to look.
     pool().idle++, locker.unlock();
     eventfd_write(pool().signal, 1);
@@ -403,6 +425,7 @@ static Value startJob(Arguments job)
         }
         pool().computations++;
     }
+    pool().isOfServer = isServing();
     pool().waiting.emplace_back(job.begin(), job.end());
     findThread(locker);
     return {};
@@ -423,7 +446,7 @@ static Value takeJob(bool clearsSignal)
         eventfd_read(pool().signal, &count);
     std::unique_lock locker(pool().lock);
     if (pool().finished.empty())
-        return {};
+        return unlockAndWake(locker), Value();
     List result = std::move(pool().finished.front());
     pool().finished.pop_front();
     return result;

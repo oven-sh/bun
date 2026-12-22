@@ -213,7 +213,6 @@ describe.concurrent("DEP0169", () => {
       "C:\\a\\node_modules\\b.js",
       "C:/a/node_modules\\b.js",
       "C:\\a\\node_modules/b.js",
-      "node_modules/b.js",
       "/not_node_modules/node_modules/b.js",
       "/\u00fc/node_modules/b.js",
       "/\u65e5\u672c/node_modules/b.js",
@@ -222,12 +221,15 @@ describe.concurrent("DEP0169", () => {
     expect(await run(`for (const filename of ${JSON.stringify(filenames)}) parseIn(filename);`)).toEqual(silent);
   });
 
-  it.each(["node_modules", "/a/node_modules", "/a/not_node_modules/b.js", "/a/node_modules_not/b.js"])(
-    "is emitted for a script named %s",
-    async filename => {
-      expect(await run(`parseIn(${JSON.stringify(filename)});`)).toEqual(warned);
-    },
-  );
+  it.each([
+    "node_modules",
+    "node_modules/b.js",
+    "/a/node_modules",
+    "/a/not_node_modules/b.js",
+    "/a/node_modules_not/b.js",
+  ])("is emitted for a script named %s", async filename => {
+    expect(await run(`parseIn(${JSON.stringify(filename)});`)).toEqual(warned);
+  });
 
   it.each([
     ["dist", "inline", warnedForApplication],

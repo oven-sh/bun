@@ -927,10 +927,9 @@ static bool isBelowNodeModules(StringView fileName)
 {
     constexpr auto folder = "node_modules"_s;
     auto isSeparator = [](char16_t character) { return character == '/' || character == '\\'; };
-    for (size_t start = fileName.find(folder); start != notFound; start = fileName.find(folder, start + 1)) {
+    for (size_t start = fileName.find(folder, 1); start != notFound; start = fileName.find(folder, start + 1)) {
         size_t end = start + folder.length();
-        // The source map of an executable has relative names.
-        if (end < fileName.length() && (!start || isSeparator(fileName[start - 1])) && isSeparator(fileName[end]))
+        if (end < fileName.length() && isSeparator(fileName[start - 1]) && isSeparator(fileName[end]))
             return true;
     }
     return false;
@@ -952,7 +951,9 @@ static bool wasBundledFromNodeModules(JSC::JSGlobalObject* globalObject, const J
     frame.position = { sourcePositions->line.zeroBasedInt(), sourcePositions->column.zeroBasedInt(), -1 };
     frame.source_url = Bun::toStringRef(fileName);
     Bun__remapStackFramePositions(Bun::vm(globalObject), &frame, 1);
-    return isBelowNodeModules(frame.source_url.toWTFString());
+    String source = frame.source_url.toWTFString();
+    // The source map of an executable has relative names, with `/` on every system.
+    return source != fileName && (source.startsWith("node_modules/"_s) || isBelowNodeModules(source));
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/src/node_util.cc#L328

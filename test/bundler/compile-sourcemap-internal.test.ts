@@ -59,11 +59,12 @@ test("compile --sourcemap remaps stack frames to original line:col", async () =>
 test("compile --sourcemap tells url.parse() whether its caller is a library", async () => {
   using dir = tempDir("compile-ism-url", {
     "node_modules/library/index.js": `exports.parse = s => { require("node:url").parse(s); };`,
+    "node_modules_not/index.js": `exports.parse = s => { require("node:url").parse(s); };`,
     "app.js": `
       process.emitWarning = (message, type, code) => console.log(code);
       require("library").parse("http://a/");
       console.log("application");
-      require("node:url").parse("http://a/");
+      require("./node_modules_not").parse("http://a/");
     `,
   });
   const run = async (...cmd: string[]) => {

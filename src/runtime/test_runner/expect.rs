@@ -327,7 +327,7 @@ impl Expect {
 
     /// A promise that settles the way `await value` would, or `None` if `value` isn't thenable.
     #[optimize(size)]
-    fn promise_to_await<'a>(global_this: &'a JSGlobalObject, value: &'a JSValue) -> JsResult<Option<bun_jsc::AnyPromise<'a>>> {
+    pub(crate) fn promise_to_await<'a>(global_this: &'a JSGlobalObject, value: &'a JSValue) -> JsResult<Option<bun_jsc::AnyPromise<'a>>> {
         if let Some(promise) = value.as_any_promise() {
             promise.set_handled(global_this.vm());
             if promise.status() != js_promise::Status::Pending {

@@ -376,6 +376,9 @@ pub struct TestOptions {
     /// Internal: the process that ran the `--global-setup` modules started this one, with its own arguments, to run the
     /// test files. What the modules provide comes over fd 3.
     pub after_global_setup: bool,
+    /// Internal, with `after_global_setup`: the environment has the variables of the env files, which only that process
+    /// could read.
+    pub has_env_files_of_global_setup: bool,
     /// `bun test --changed[=<since>]`. When set, only test files whose
     /// module graph reaches a file changed according to git are run.
     /// None = flag not passed. "" = compare against uncommitted changes.
@@ -524,6 +527,7 @@ impl Default for TestOptions {
             flags_for_workers: Vec::new(),
             global_setup: Vec::new(),
             after_global_setup: false,
+            has_env_files_of_global_setup: false,
             changed: None,
             shard: None,
             timings_files: Vec::new(),

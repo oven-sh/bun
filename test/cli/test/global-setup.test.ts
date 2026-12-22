@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isLinux, isPosix, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { InspectorSession, connect } from "../inspect/junit-reporter";
 import { SocketFramer } from "../inspect/socket-framer";
@@ -341,6 +341,33 @@ describe.concurrent("--global-setup", () => {
     expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 0 });
   });
 
+  test.skipIf(!isPosix)("an env file that is a descriptor of the first process alone", async () => {
+    using dir = tempDir("global-setup-env-descriptor", {
+      "variables": "FROM_DESCRIPTOR=from the descriptor\n",
+      "setup.ts": `export default ({ provide }) => provide("seen by setup", process.env.FROM_DESCRIPTOR);`,
+      "a.test.ts": `
+        import { inject } from "vitest";
+        console.log("OUT=" + JSON.stringify([process.env.FROM_DESCRIPTOR, inject("seen by setup")]));
+      `,
+    });
+    const descriptor = openSync(join(String(dir), "variables"), "r");
+    try {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", "--env-file=/dev/fd/3", "--global-setup", "./setup.ts"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdio: ["ignore", "pipe", "pipe", descriptor],
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ printed: printed(stdout + stderr), exitCode }).toEqual({
+        printed: [["from the descriptor", "from the descriptor"]],
+        exitCode: 0,
+      });
+    } finally {
+      closeSync(descriptor);
+    }
+  });
+
   // A pipe can be read once, and the first process has read it.
   describe.skipIf(!isPosix)("an env file that is a pipe", () => {
     async function runWithPipe(files: Record<string, string>, list: string, args: string[]) {
@@ -447,6 +474,39 @@ describe.concurrent("--global-setup", () => {
     expect(printed(without.out)).not.toEqual(names);
     expect({ printed: printed(withSetup.out), exitCode: withSetup.exitCode }).toEqual({
       printed: printed(without.out),
+      exitCode: 0,
+    });
+  });
+
+  // Some thenables start their work in then(): a Bun Shell command does.
+  test.each(eachWay)("setup and teardown are awaited as await does it: %j", async flags => {
+    const { out, log, exitCode } = await run(
+      {
+        "shell.ts": `
+          import { $ } from "bun";
+          export const setup = () => $\`echo "shell setup" >> log\`;
+          export const teardown = () => $\`echo "shell teardown" >> log\`;
+        `,
+        "thenable.ts": `
+          ${defineLog}
+          const later = (line, value) => ({
+            then(resolve) {
+              setTimeout(() => { log(line); resolve(value); }, 1);
+            },
+          });
+          export default ({ provide }) => {
+            provide("sample", "provided");
+            return later("thenable setup", () => later("thenable teardown"));
+          };
+        `,
+        "a.test.ts": readsSample,
+        "b.test.ts": readsSample,
+      },
+      ["--global-setup", "./shell.ts", "--global-setup", "./thenable.ts", ...flags],
+    );
+    expect(out).toContain(" 2 pass\n 0 fail");
+    expect({ log, exitCode }).toEqual({
+      log: ["shell setup", "thenable setup", "thenable teardown", "shell teardown"],
       exitCode: 0,
     });
   });
@@ -821,6 +881,29 @@ describe.concurrent("--global-setup", () => {
         expect({ log, exitCode }).toEqual({ log: ["module", "setup", "teardown"], exitCode: 1 });
       },
     );
+
+    test.each(eachWay)("a run that failed stays failed, whatever teardown and exit listeners do: %j", async flags => {
+      const endsWith = (ending: string) =>
+        run(
+          {
+            "setup.ts": `${defineLog}\nexport default function () { ${ending} }`,
+            "a.test.ts": fails,
+            "b.test.ts": passes,
+          },
+          ["--global-setup", "./setup.ts", ...flags],
+        );
+      const [exits, listener, exitsInListener] = await Promise.all([
+        endsWith(`return () => { log("teardown"); process.exit(0); };`),
+        endsWith(`process.on("exit", () => { process.exitCode = 0; log("exit listener"); });`),
+        endsWith(`process.on("exit", () => { log("exit listener"); process.exit(0); });`),
+      ]);
+      expect({ log: exits.log, exitCode: exits.exitCode }).toEqual({ log: ["teardown"], exitCode: 1 });
+      expect({ log: listener.log, exitCode: listener.exitCode }).toEqual({ log: ["exit listener"], exitCode: 1 });
+      expect({ log: exitsInListener.log, exitCode: exitsInListener.exitCode }).toEqual({
+        log: ["exit listener"],
+        exitCode: 1,
+      });
+    });
 
     test.each(eachWay)('process.exitCode and process.on("exit") are those of the run: %j', async flags => {
       const withCode = (code: number, testFile: string) =>

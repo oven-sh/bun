@@ -2756,13 +2756,9 @@ impl TestCommand {
         }));
 
         // The worker's environment already holds the coordinator's env file values, and `BUN_OPTIONS` in it can carry `--env-file`.
-        // So does that of the process that the one with the `--global-setup` modules starts, if an env file is a pipe.
-        let has_environment_of_global_setup = ctx.test_options.after_global_setup
-            && run_compiled::names_environment_file_that_is_no_file(
-                ctx.args.env_files.iter().map(|path| &**path),
-            );
+        // So does that of the process that the one with the `--global-setup` modules starts, if that one says so.
         if ctx.test_options.test_worker
-            || has_environment_of_global_setup
+            || ctx.test_options.has_env_files_of_global_setup
             || run_compiled::has_environment_of_first_process()
         {
             ctx.args.env_files.clear();

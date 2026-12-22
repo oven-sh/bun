@@ -86,16 +86,16 @@ pub(crate) fn run_as_coordinator(
         if has_global_setup {
             // No `ensure_debugger` here: the process that runs the tests gets the same flags and environment, and the
             // debugger is for it.
-            let mut argv = Argv::of_same_run(ctx.test_options.seed)?;
-            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, env));
-            // That process reads the env files itself, as it does without setup modules. One that is a pipe can be
-            // read once: then it gets what this process has read, as a worker does.
+            // That process reads the env files itself, as it does without setup modules. If it cannot read one of them,
+            // it gets what this process has read, as a worker does. This process decides, and tells it.
             let env_files = ctx.args.env_files.iter().map(|path| &**path);
-            let environment =
-                match crate::cli::run_compiled::names_environment_file_that_is_no_file(env_files) {
-                    true => env.map.to_envp(),
-                    false => global_setup.environment_of_test_process(),
-                };
+            let hands_on_env_files = global_setup::is_env_file_of_this_process_alone(env_files);
+            let mut argv = Argv::of_same_run(ctx.test_options.seed, hands_on_env_files)?;
+            vm.run_with_api_lock(|| global_setup.run(vm, setup_modules, cwd, env));
+            let environment = match hands_on_env_files {
+                true => env.map.to_envp(),
+                false => global_setup.environment_of_test_process(),
+            };
             let spawn = SpawnContext {
                 vm,
                 // It reads `--cwd` again, from where this process read it.
@@ -321,11 +321,18 @@ impl Argv {
     /// For the `bun test` that runs the files after this process has run the `--global-setup` modules: what this one was
     /// started with, behind the flag that says so. `BUN_OPTIONS` is in its environment. `process.execArgv` leaves the
     /// flag out.
-    fn of_same_run(seed: Option<u32>) -> crate::Result<Argv> {
+    fn of_same_run(seed: Option<u32>, hands_on_env_files: bool) -> crate::Result<Argv> {
         let mut argv = Argv::default();
         let exe = bun_core::self_exe_path().map_err(|_| crate::Error::SelfExePathFailed)?;
         argv.push(exe.as_bytes());
-        argv.option("--test-after-global-setup", Some(seed.unwrap_or(0)));
+        let seed = seed.unwrap_or(0);
+        argv.option(
+            "--test-after-global-setup",
+            Some(core::fmt::from_fn(|f| match hands_on_env_files {
+                true => write!(f, "{seed},env"),
+                false => write!(f, "{seed}"),
+            })),
+        );
         for argument in (bun_core::argv().into_iter()).skip(1 + bun_core::bun_options_argc()) {
             let argument = crate::cli::run_compiled::argument_for_process_of_same_run(argument);
             argv.push(&argument);

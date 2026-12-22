@@ -826,7 +826,7 @@ declare module "vitest" {
   }
   /**
    * Returns the value that a `globalSetup` module passed to `provide(key, value)`, or `undefined` if no module provided
-   * `key`. The value is a copy. Every call in one global object returns the same copy, so with `--isolate` each test file
+   * `key`. The value is a copy. Every call in one test file returns the same copy, and with `--isolate` each test file
    * gets its own.
    */
   export function inject<T extends keyof ProvidedContext & string>(key: T): ProvidedContext[T] | undefined;

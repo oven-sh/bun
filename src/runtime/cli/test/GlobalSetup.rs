@@ -51,6 +51,8 @@ pub(crate) struct GlobalSetup {
     environment_changes: RefCell<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// This process runs the setup modules, and no test file.
     pub(crate) runs_setup: Cell<bool>,
+    /// Once that process is ending: the exit code of the run, which is not 0 if the run failed. See `keep_failure`.
+    code_of_run: Cell<Option<u8>>,
     /// In the process that `supervise` started: the channel to the one that ran the setup modules.
     supervisor: OnceCell<SupervisorLink>,
     /// In that process: how many of the errors in what the setup modules left running are counted here.
@@ -398,36 +400,49 @@ impl GlobalSetup {
         has_failed
     }
 
-    /// Ends the process that ran the setup modules, once the run is reported. Every end of such a run comes by here.
+    /// Ends the process that ran the setup modules, once the run is reported.
     ///
     /// The exit code is `vm.exit_handler.exit_code`, which the setup and teardown functions can set as `process.exitCode`.
     /// They cannot make a run that failed pass. A teardown function that fails, or an error in what the setup modules left
     /// running, makes a run that passed fail. The `process.on("exit")` listeners of the setup modules run.
     pub(crate) fn finish(&self, vm: &VirtualMachine, ending: Ending) -> ! {
-        let exit_code = &vm.exit_handler.exit_code;
-        if let Ending::Complete = ending {
-            let of_run = exit_code.get();
-            let has_failed = vm.run_with_api_lock(|| self.tear_down(vm));
-            let errors =
-                Jest::runner().map_or(0, |runner| runner.unhandled_errors_between_tests.get());
-            if exit_code.get() == 0 {
-                exit_code.set(if of_run == 0 && (has_failed || errors > 0) {
-                    1
-                } else {
-                    of_run
-                });
-            }
+        let code_of_run = vm.exit_handler.exit_code.get();
+        self.code_of_run.set(Some(code_of_run));
+        if let Ending::Complete = ending
+            && vm.run_with_api_lock(|| self.tear_down(vm))
+            && code_of_run == 0
+        {
+            self.code_of_run.set(Some(1));
         }
+        self.keep_failure(vm);
         Output::flush();
         vm.exit_handler.skip_exit_listeners.set(false);
         vm.exit_handler.requested.set(true);
         vm.run_with_api_lock(|| {
             vm.on_exit();
+            self.keep_failure(vm);
             if let Ending::KilledBy(signal) = ending {
                 die_of(signal);
             }
             vm.global_exit()
         })
+    }
+
+    /// In the process that ran the setup modules, once it is ending: a run that failed does not exit with 0, whatever a
+    /// teardown function or an exit listener set as `process.exitCode`. `process.exit()` in one of them comes by here too.
+    pub(crate) fn keep_failure(&self, vm: &VirtualMachine) {
+        let Some(code_of_run) = self.code_of_run.get() else {
+            return;
+        };
+        let errors = Jest::runner().map_or(0, |runner| runner.unhandled_errors_between_tests.get());
+        let failure = match (code_of_run, errors) {
+            (0, 0) => return,
+            (0, _) => 1,
+            (code, _) => code,
+        };
+        if vm.exit_handler.exit_code.get() == 0 {
+            vm.exit_handler.exit_code.set(failure);
+        }
     }
 }
 
@@ -755,15 +770,18 @@ fn load<'a>(vm: &VirtualMachine, module: &'a [u8], cwd: &[u8]) -> Result<Module,
     }
 }
 
-/// What `called` returned, once it has settled if it is a promise. `Err` has what was thrown.
+/// What `called` returned, once it has settled as `await` settles it. `Err` has what was thrown.
 fn settle(vm: &VirtualMachine, what: &str, called: JsResult<JSValue>) -> Result<JSValue, JSValue> {
     let global = vm.global();
     let returned = called.map_err(|thrown| global.take_exception(thrown))?;
-    let Some(promise) = returned.as_any_promise() else {
+    let _protected = returned.protected();
+    // Some thenables start their work in `then()`: a Bun Shell command, a `Bun.sql` query.
+    let awaited = crate::test_runner::Expect::promise_to_await(global, &returned)
+        .map_err(|thrown| global.take_exception(thrown))?;
+    let Some(promise) = awaited else {
         return Ok(returned);
     };
-    let _protected = returned.protected();
-    promise.set_handled(global.vm());
+    let _protected = promise.as_value().protected();
     let waited = vm
         .event_loop()
         .wait_at_top_level(|| promise.status() != js_promise::Status::Pending);
@@ -777,6 +795,20 @@ fn settle(vm: &VirtualMachine, what: &str, called: JsResult<JSValue>) -> Result<
             _ => global.create_error_instance(format_args!("{what} of globalSetup never finished")),
         }),
     }
+}
+
+/// Whether one of the `--env-file` paths can be read by this process alone: a pipe, which can be read once, or a
+/// descriptor that the process it starts does not get. That process then gets the variables that this one has read.
+pub(crate) fn is_env_file_of_this_process_alone<'p>(
+    paths: impl IntoIterator<Item = &'p [u8]> + Clone,
+) -> bool {
+    let names_descriptor = |path: &[u8]| {
+        [&b"/dev/fd/"[..], b"/proc/self/fd/", b"/dev/std"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    };
+    paths.clone().into_iter().any(names_descriptor)
+        || crate::cli::run_compiled::names_environment_file_that_is_no_file(paths)
 }
 
 /// What a setup module left running failed while the test files ran. It counts like an error between tests.

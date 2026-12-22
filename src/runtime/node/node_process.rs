@@ -97,6 +97,9 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
         }
         vm.exit_handler.requested.set(true);
         vm.on_exit();
+        if let Some(runner) = crate::test_runner::jest::Jest::runner() {
+            runner.global_setup.keep_failure(vm);
+        }
         vm.global_exit();
     }
 }

@@ -1046,7 +1046,7 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--test-worker                    (internal) Run as a --parallel worker, receiving files over IPC."
     ),
     parse_param!(
-        "--test-after-global-setup <STR>  (internal) Run the test files for the process that ran the --global-setup modules. The value is its seed."
+        "--test-after-global-setup <STR>  (internal) Run the test files for the process that ran the --global-setup modules. The value is its seed, and 'env' if the environment has what it read from env files."
     ),
     parse_param!(
         "--global-setup <STR>...          Run a module once, before the first test file, in a process that runs no test file. As Vitest's globalSetup: the function it exports gets 'provide' and may return a teardown function."
@@ -2571,8 +2571,13 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
 
     // The process that ran the `--global-setup` modules has shuffled the files with this seed.
-    if let Some(seed) = args.option(b"--test-after-global-setup") {
+    if let Some(value) = args.option(b"--test-after-global-setup") {
+        let (seed, has_env_files) = match strings::split_once_char(value, b',') {
+            Some((seed, rest)) => (seed, rest == b"env"),
+            None => (value, false),
+        };
         ctx.test_options.after_global_setup = true;
+        ctx.test_options.has_env_files_of_global_setup = has_env_files;
         ctx.test_options.seed = strings::parse_int::<u32>(seed, 10).ok();
     }
 }

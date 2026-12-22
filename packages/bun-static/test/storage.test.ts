@@ -339,6 +339,23 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await run([output])).toMatchObject({ stdout: "false 131072\nENOENT\ntrue\n", stderr: "", exitCode: 0 });
   });
 
+  testOfThreads("calls go to threads in a worker whose primary listens for it", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `${READS_ON_LOOP}
+        import cluster from "node:cluster";
+        import net from "node:net";
+        if (cluster.isPrimary) cluster.fork();
+        else
+          net.createServer().listen(0, "127.0.0.1", async () => {
+            console.log(await readsOnLoop(() => fs.promises.readFile("file")));
+            process.exit();
+          });`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    expect(await run([output])).toMatchObject({ stdout: "false\n", stderr: "", exitCode: 0 });
+  });
+
   test.skipIf(totalmem() < 12 * 2 ** 30)("huge.js", async () => {
     using directory = tempDir("bun-static-storage", {});
     const [source, output] = [join(PROGRAMS, "huge.js"), `${directory}/main`];

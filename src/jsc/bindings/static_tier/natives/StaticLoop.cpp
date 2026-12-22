@@ -160,10 +160,12 @@ static bool listens(us_loop_t* loop)
 }
 bool isServing()
 {
+    // Its primary may listen for it.
+    static const bool isClusterWorker = getenv("NODE_UNIQUE_ID");
     // "uws_get_loop" would make one.
     auto* loopOfEngine = uws_exchange_loop(nullptr);
     uws_exchange_loop(loopOfEngine);
-    return acceptors || listens(loopOfLodger) || listens(loopOfEngine);
+    return isClusterWorker || acceptors || listens(loopOfLodger) || listens(loopOfEngine);
 }
 
 // In the data of a descriptor that does not block, and whose callback may find that it has no input after all.

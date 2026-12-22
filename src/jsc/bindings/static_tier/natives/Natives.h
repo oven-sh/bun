@@ -195,7 +195,7 @@ std::span<uint8_t> roomForInput();
 
 namespace Loop {
 void start();
-// Whether this thread has a listening socket, its own or the engine's.
+// Whether this thread has a listening socket, its own or the engine's, or is a worker of node:cluster.
 bool isServing();
 bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);

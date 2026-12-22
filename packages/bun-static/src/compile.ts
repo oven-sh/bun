@@ -67,6 +67,7 @@ import {
   fieldOf,
   HUGE_PAGE,
   imageOf,
+  OUT_OF_TIME,
   progress,
   runBun,
   startCleaner,
@@ -889,12 +890,13 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
     }
     if ("toPrebuild" in result && result.toPrebuild) {
       progress("wrote the executable");
-      await prebuild(
+      const slow = await prebuild(
         file,
         result.image.reduce((size, bytes) => size + bytes.length, 0),
         result.toPrebuild,
         { ...given, verify: given.verify || !!given.record },
       );
+      result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
       progress("evaluated the declarations");
     }
     finish?.();

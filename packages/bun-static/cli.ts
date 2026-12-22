@@ -3,6 +3,7 @@ import { compileFastest } from "./src/bootstrap";
 import { isOfOtherCheckout } from "./src/checkout";
 import { builtDist } from "./src/dist";
 import { ownFile, TARGET } from "./src/home";
+import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
   [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--sealed [--verify-prebuilt] [--with records]] [--with tours]
@@ -124,6 +125,7 @@ try {
   if (result.inParts !== undefined)
     console.log(`${result.inParts} functions are compiled in parts, with dynamic objects: ${result.reason}`);
   else if (result.reason) console.log(`some objects are dynamic: ${result.reason}`);
+  if (clock.hasRunOut) console.log(`a top-level statement ${OUT_OF_TIME}`);
   for (const { name, reason } of emitter?.plan.inference.snapshot.units.values() ?? [])
     console.log(`${name} runs in AOT: ${reason}`);
   for (const path of result.workers) console.log(`the worker ${path} runs in AOT`);

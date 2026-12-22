@@ -74,7 +74,7 @@ function report(lines: string[][], names: Map<number, string>) {
   return lines.map(([, step, reason, subject]) => `${names.get(+step)} ${why(reason, +subject)}\n`).join("");
 }
 
-/** The image has that size, and is at the end of the file. */
+/** The image has that size, and is at the end of the file. Returns the names of the steps that ran out of time. */
 export async function prebuild(file: string, size: number, plan: Plan, options: { verify?: boolean; keep?: string }) {
   function edit(change: (write: (bytes: Uint8Array, at: number) => void, fields: Record<string, number>) => void) {
     const fd = openSync(file, "r+");
@@ -132,7 +132,8 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
   const lines = (text: string, kind: string) =>
     text.split("\n").flatMap(line => (line.startsWith(kind) ? [line.split(" ")] : []));
   const last = log.slice(log.lastIndexOf("start\n"));
-  const names = options.keep || options.verify ? plan.names() : new Map();
+  const slow = lines(log, "left").filter(([, , reason]) => reason === "lasts");
+  const names = options.keep || options.verify || slow.length ? plan.names() : new Map();
   if (options.keep)
     writeFileSync(join(options.keep, "left.txt"), report([...lines(log, "left"), ...lines(last, "held")], names));
   if (options.keep)
@@ -167,4 +168,5 @@ export async function prebuild(file: string, size: number, plan: Plan, options: 
     if (!(fields.heap_size = heap.length)) return;
     write(heap, (fields.heap_offset = Math.ceil((size + notes.length) / RUNTIME.SEGMENT) * RUNTIME.SEGMENT));
   });
+  return slow.map(([, step]): string => names.get(+step));
 }

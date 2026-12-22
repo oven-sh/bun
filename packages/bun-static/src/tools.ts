@@ -13,6 +13,10 @@ export function progress(what: string) {
     );
 }
 
+/** Whether a snapshot has been cut short by the clock, and so by the load of the machine. */
+export const clock = { hasRunOut: false };
+export const OUT_OF_TIME = "took too long during the build and is left to run time, so another build may differ";
+
 /** Removes the directory when its input ends, which it only does if this process is killed. */
 export const startCleaner = (directory: string) =>
   Bun.spawn(["/bin/sh", "-c", 'read line; rm -rf "$0"', directory], {

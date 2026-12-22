@@ -56,6 +56,21 @@ describe.concurrent.skipIf(!hasTier)("the command", () => {
   });
 
   test.each([
+    ["a top-level statement", "--image"],
+    ["endless", "--sealed --verify-prebuilt"],
+  ])("says that %s has taken too long", async (subject, flags) => {
+    using cwd = tempDir("bun-static-command", {
+      "main.ts":
+        "function spin(n) { while (n) n = -n; return n; } export const endless = spin(1); console.log(endless);",
+    });
+    expect(await run(cwd, CLI, "main.ts", "-o", "main", ...flags.split(" "))).toEqual({
+      stdout: expect.stringContaining(`${subject} took too long during the build`),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
     ["main.ts -o main --minify", /^error: Unknown option '--minify'\nusage: /, 2],
     ["main.ts -o main --verify-prebuilt", /^error: --verify-prebuilt needs --sealed/, 1],
     ["main.ts -o main --observe seen", /^error: --observe needs --sealed/, 1],

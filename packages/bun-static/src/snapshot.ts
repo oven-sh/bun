@@ -55,7 +55,7 @@ import {
 } from "./scope";
 import { EARLY_CLOCK, namesForEngine, rulesOf, Signatures } from "./signatures";
 import { ProgramText } from "./text";
-import { ToolFailure } from "./tools";
+import { clock, ToolFailure } from "./tools";
 import { forgetClasses, MAX_BYTES, MAX_LENGTH } from "./types";
 import { EmbeddedModules } from "./wasm";
 import { runsWebAssembly } from "./webassembly/find";
@@ -1475,6 +1475,7 @@ export class Snapshot {
     } catch (error: any) {
       if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
       if (HOME.compiler) throw new ToolFailure("the program needs a JIT");
+      clock.hasRunOut = true;
     }
     if (timeout) patience = Math.max(1, patience - (performance.now() - started));
     return reached;

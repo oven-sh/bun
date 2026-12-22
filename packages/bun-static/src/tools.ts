@@ -53,8 +53,10 @@ export async function runBun(args: string[], input = new Blob(), cwd?: string, b
   return Buffer.from(stdout);
 }
 
+/** Without its checkers, the back end makes wrong code of a malformed procedure. */
+export const CHECKERS = { BUN_STATIC_VERIFY: "1" };
 export const assembleUnlinked = (text: Blob) =>
-  runBun(["--static-tier", "--assemble", "--unlinked", "--live-words"], text);
+  runBun(["--static-tier", "--assemble", "--unlinked", "--live-words"], text, undefined, undefined, CHECKERS);
 
 export const HUGE_PAGE = 2 << 20;
 export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", Uint8Array> & {

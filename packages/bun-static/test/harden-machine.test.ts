@@ -17,6 +17,23 @@ const build = (cwd: string, path: string, ...flags: string[]) =>
 const MODES = { "with inference": [], "in parts": ["--without", "inference"] };
 
 describe.concurrent.skipIf(!described.includes("INTERFACE"))("machine code", () => {
+  test("a malformed procedure is refused", async () => {
+    using cwd = tempDir("bun-static-lines", {
+      "main.js": `
+        import { translate } from "${import.meta.dir}/../src/parts/assemble";
+        import { assembleUnlinked } from "${import.meta.dir}/../src/tools";
+        for (const assemble of [async text => translate([{ procedures: [], text }]), text => assembleUnlinked(new Blob([text]))])
+          for (const type of "iw") {
+            const lines = ["Block 0", "Parameters i " + type, "Get i 0", "Get " + type + " 1", "Add 2 3", "Return 4", "", ""];
+            console.log(await assemble(Buffer.from(lines.join("\\n"))).then(() => "taken", () => "refused"));
+          }`,
+    });
+    // The back end aborts.
+    const cmd = ["sh", "-c", 'ulimit -c 0; exec "$0" main.js', bunExe()];
+    const env = { BUN_ENABLE_CRASH_REPORTING: "0", BUN_CRASH_REPORT_URL: undefined, BUN_STATIC_VERIFY: undefined };
+    expect(await run(cwd, cmd, env)).toBe("taken\nrefused\n".repeat(2));
+  });
+
   test("random procedures do what an interpreter of their lines does", async () => {
     using cwd = tempDir("bun-static-lines", {});
     const cmd = [bunExe(), join(import.meta.dir, "harden/machine/child.ts"), "lines", process.arch, "ci"];

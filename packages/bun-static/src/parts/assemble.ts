@@ -3,6 +3,7 @@
 import { BitWriter } from "../bits";
 import { HOME } from "../home";
 import { bytesOf, NO_WORDS, packLive, readUnlinked } from "../stale";
+import { CHECKERS } from "../tools";
 import { BUILT, SELDOM, UNUSED } from "./groups";
 import { WEIGHT_IF_USED, type Lead, type Leads } from "./leads";
 import { MACHINE, split } from "./split";
@@ -134,7 +135,7 @@ export function translate(parts: { procedures: Procedure[]; text: Uint8Array }[]
     [HOME.bun, "--static-tier", "--assemble", "--unlinked", "--live-words"],
     {
       stdin: Buffer.concat(parts.map(part => part.text)),
-      env: { ...process.env, WTF_numberOfProcessorCores: `${threads}` },
+      env: { ...process.env, ...CHECKERS, WTF_numberOfProcessorCores: `${threads}` },
     },
   );
   if (!success) throw new Error(`bun --static-tier failed:\n${stderr}`);

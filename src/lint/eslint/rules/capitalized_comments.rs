@@ -24,16 +24,28 @@ struct CommentOptions {
     ignore_consecutive_comments: bool,
 }
 
+/// `which` is `"line"` or `"block"`. Its options, if present, replace the shared ones.
+fn options_for<'o>(raw: Object<'o>, which: &str) -> Object<'o> {
+    match raw.has(which) {
+        true => raw.object(which),
+        false => raw,
+    }
+}
+
+/// `ignorePattern`, for the start of a comment.
+fn ignore_pattern(options: Object) -> Option<String> {
+    let pattern = options.str("ignorePattern").filter(|pattern| !pattern.is_empty())?;
+    Some(match pattern.strip_prefix("(?i)") {
+        Some(rest) => format!("(?i)^\\s*(?:{rest})"),
+        None => format!("^\\s*(?:{pattern})"),
+    })
+}
+
 impl CommentOptions {
-    /// `which` is `"line"` or `"block"`. Its options, if present, replace the shared ones.
     fn new(raw: Object, which: &str) -> CommentOptions {
-        let options = match raw.has(which) {
-            true => raw.object(which),
-            false => raw,
-        };
+        let options = options_for(raw, which);
         CommentOptions {
-            ignore_pattern: (options.str("ignorePattern").filter(|pattern| !pattern.is_empty()))
-                .and_then(|pattern| Regex::new(&format!("^\\s*(?:{pattern})"), "u").ok()),
+            ignore_pattern: ignore_pattern(options).and_then(|it| Regex::from_option(it.as_bytes(), "u").ok()),
             ignore_inline_comments: options.bool_or("ignoreInlineComments", false),
             ignore_consecutive_comments: options.bool_or("ignoreConsecutiveComments", false),
         }
@@ -214,6 +226,11 @@ impl Rule for CapitalizedComments {
             line: CommentOptions::new(raw, "line"),
             block: CommentOptions::new(raw, "block"),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        (["line", "block"].iter().filter_map(|it| ignore_pattern(options_for(options.object(1), it))))
+            .try_for_each(|it| options.validate_pattern(it.as_bytes(), "u"))
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {

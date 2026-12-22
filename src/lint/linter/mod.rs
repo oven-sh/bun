@@ -82,7 +82,7 @@ use crate::ast::File;
 use crate::context::{Diagnostic, Severity};
 use crate::js_plugin;
 use crate::language::{ConfigFlavor, Tool};
-use crate::options::{Json, Options};
+use crate::options::{InvalidPattern, Json, Options};
 use crate::oxlint_order::Ran as InOxlint;
 use crate::rule::{Meta, When};
 use crate::rule_set::{RuleBits, RuleSet};
@@ -405,9 +405,25 @@ impl<S: RuleSet> Linter<S> {
         }
     }
 
+    /// The error that `rule` throws for `options` when `tool` loads it.
+    fn load_error(&self, rule: Ran<'_>, options: &[Json], tool: Tool) -> Option<Vec<u8>> {
+        let number = *self.numbers.get(self.registry.index_of(rule.entry)?)?;
+        let id = rule.id().to_vec();
+        let invalid_pattern = match tool {
+            Tool::Eslint => InvalidPattern::IsThrownBy(&id),
+            Tool::Oxlint => InvalidPattern::IsIgnored,
+        };
+        S::validate(number, &Options::to_validate(options, invalid_pattern)).err()
+    }
+
     /// The error that `rule`, which is on, throws for its options.
-    fn options_error<'c>(&self, rule: &'c ConfiguredRule) -> Option<&'c [u8]> {
-        let ask = || Some(Arc::from(self.validate(rule.entry, &rule.options).err()?));
+    fn options_error<'c>(&self, rule: &'c ConfiguredRule, tool: Tool) -> Option<&'c [u8]> {
+        let ran = Ran {
+            entry: rule.entry,
+            configured: Some(rule),
+            severity: rule.severity,
+        };
+        let ask = || self.load_error(ran, &rule.options, tool).map(Arc::from);
         rule.options_error.get_or_init(ask).as_deref()
     }
 
@@ -438,7 +454,7 @@ impl<S: RuleSet> Linter<S> {
                 typed.push(rule.entry.meta);
             }
             if options_error.is_none() {
-                options_error = self.options_error(rule).map(Arc::from);
+                options_error = (self.options_error(rule, config.language.tool())).map(Arc::from);
             }
         }
         order.sort_by_number(|it| it.0);
@@ -601,7 +617,8 @@ impl<S: RuleSet> Linter<S> {
                     severity: rule.severity,
                     in_oxlint: slot.in_oxlint,
                     rule: RuleRef::Shared(instance),
-                    options_error: self.options_error(rule).map(Cow::Borrowed),
+                    options_error: (self.options_error(rule, config.language.tool()))
+                        .map(Cow::Borrowed),
                 });
             }
         }
@@ -1856,10 +1873,17 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
                 .and_then(|it| linter.instance(it));
             let options_error = match shared {
                 Some(_) => existing
-                    .and_then(|it| linter.options_error(it))
+                    .and_then(|it| linter.options_error(it, flavor.tool()))
                     .map(Cow::Borrowed),
                 None if severity == Severity::Off => None,
-                None => linter.validate(entry, options).err().map(Cow::Owned),
+                None => {
+                    let ran = Ran {
+                        entry,
+                        configured: existing,
+                        severity,
+                    };
+                    (linter.load_error(ran, options, flavor.tool())).map(Cow::Owned)
+                }
             };
             let rule = match shared {
                 Some(rule) => RuleRef::Shared(&**rule),

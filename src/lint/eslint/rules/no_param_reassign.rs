@@ -1,4 +1,5 @@
 use bun_lint::prelude::*;
+use bun_lint::regex::SyntaxError;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::estree_compat::is_assignment_target;
 
@@ -6,7 +7,7 @@ use bun_lint::utils::estree_compat::is_assignment_target;
 pub struct NoParamReassign {
     props: bool,
     ignored_property_assignments_for: Vec<Box<[u8]>>,
-    ignored_property_assignments_for_regex: Vec<Regex>,
+    ignored_property_assignments_for_regex: Vec<Result<Regex, SyntaxError>>,
 }
 
 const ASSIGNMENT_TO_FUNCTION_PARAM: &Message = &Message::new(
@@ -69,7 +70,7 @@ fn is_modifying_prop<'a>(identifier: Node<'a>, known: &mut AncestorMemo<'a, bool
 impl NoParamReassign {
     fn is_ignored_property_assignment(&self, name: &[u8]) -> bool {
         self.ignored_property_assignments_for.iter().any(|ignored| **ignored == *name)
-            || self.ignored_property_assignments_for_regex.iter().any(|ignored| ignored.test(name))
+            || self.ignored_property_assignments_for_regex.iter().flatten().any(|ignored| ignored.test(name))
     }
 
     fn check_variable<'a>(&self, pat: Pat<'a>, cx: &mut Cx<'a, Self>) {
@@ -108,6 +109,10 @@ impl NoParamReassign {
                 && matches!(reference.node(), node @ (Node::Expr(_) | Node::Type(_)) if is_modifying_prop(node, &mut cx.state))
                 && !self.is_ignored_property_assignment(reference.name().bytes())
             {
+                // No pattern has matched, so ESLint has compiled them all.
+                if let Some(Err(error)) = self.ignored_property_assignments_for_regex.iter().find(|it| it.is_err()) {
+                    cx.throw_for_pattern(reference, error);
+                }
                 cx.report(reference, ASSIGNMENT_TO_FUNCTION_PARAM_PROP).data("name", reference.name());
             }
         }
@@ -132,7 +137,7 @@ impl Rule for NoParamReassign {
             ignored_property_assignments_for_regex: object
                 .strings("ignorePropertyModificationsForRegex")
                 .into_iter()
-                .filter_map(|pattern| Regex::new(pattern, "u").ok())
+                .map(|pattern| Regex::from_option(pattern.as_bytes(), "u"))
                 .collect(),
         }
     }

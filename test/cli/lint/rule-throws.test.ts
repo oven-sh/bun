@@ -2,6 +2,7 @@
 // JavaScript plugin's rule really throws. A native rule calls `cx.throw()`, which has to look the same.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { dirname } from "node:path";
 import { endChildren, spawn } from "../children";
 
 afterAll(endChildren);
@@ -550,6 +551,258 @@ describe.concurrent("with an ESLint config", () => {
     expect(stderr).toContain(`rror: ${message}\nOccurred while linting <dir>/a.js\n`);
     expect(stderr).not.toContain("Rule:");
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 2 });
+  });
+});
+
+describe.concurrent("a pattern in a rule's options", () => {
+  const ts = "@typescript-eslint/";
+  const eslintConfig = (rule: string, options: unknown[]) => {
+    const rules = { [rule]: ["error", ...options] };
+    const parserOptions = { sourceType: "module", ecmaVersion: 2022 };
+    return rule.includes("/")
+      ? { ".eslintrc.json": JSON.stringify({ root: true, parserOptions, plugins: [dirname(rule)], rules }) }
+      : { "eslint.config.mjs": `export default [{ rules: ${JSON.stringify(rules)} }];` };
+  };
+  const oxlintConfig = (rule: string, options: unknown[]) => {
+    const rules = { [rule]: ["error", ...options] };
+    const plugins = ["typescript", "react"];
+    return { ".oxlintrc.json": JSON.stringify({ plugins, categories: { correctness: "off" }, rules }) };
+  };
+
+  // ESLint 10.12 exits with 2 as well.
+  test.each<[rule: string, options: unknown[], regex: string]>([
+    ["capitalized-comments", ["always", { block: { ignorePattern: "(" } }], "/^\\s*(?:()/u"],
+    [
+      "capitalized-comments",
+      ["always", { block: { ignorePattern: "[" }, line: { ignorePattern: "(" } }],
+      "/^\\s*(?:()/u",
+    ],
+    ["default-case", [{ commentPattern: "(" }], "/(/u"],
+    ["dot-notation", [{ allowPattern: "(" }], "/(/u"],
+    ["id-length", [{ exceptionPatterns: ["a", "("] }], "/(/u"],
+    ["id-match", ["("], "/(/u"],
+    ["new-cap", [{ capIsNewExceptionPattern: "(" }], "/(/u"],
+    ["new-cap", [{ newIsCapExceptionPattern: "(" }], "/(/u"],
+    ["no-fallthrough", [{ commentPattern: "(" }], "/(/u"],
+    ["no-inline-comments", [{ ignorePattern: "(" }], "/(/u"],
+    ["no-restricted-imports", [{ patterns: [{ regex: "(" }] }], "/(/iu"],
+    ["no-unused-vars", [{ argsIgnorePattern: "(" }], "/(/u"],
+    ["no-unused-vars", [{ caughtErrorsIgnorePattern: "(" }], "/(/u"],
+    ["no-unused-vars", [{ destructuredArrayIgnorePattern: "(" }], "/(/u"],
+    ["object-shorthand", ["always", { methodsIgnorePattern: "(" }], "/(/u"],
+    [ts + "ban-ts-comment", [{ "ts-ignore": { descriptionFormat: "(" } }], "/(/"],
+    [ts + "dot-notation", [{ allowPattern: "(" }], "/(/u"],
+    [ts + "naming-convention", [{ selector: "default", format: null, filter: "(" }], "/(/u"],
+    [ts + "naming-convention", [{ selector: "default", format: null, filter: { regex: "(", match: true } }], "/(/u"],
+    [ts + "naming-convention", [{ selector: "default", format: null, custom: { regex: "(", match: true } }], "/(/u"],
+    [ts + "no-empty-object-type", [{ allowWithName: "(" }], "/(/u"],
+    [ts + "no-require-imports", [{ allow: ["("] }], "/(/u"],
+    [ts + "no-restricted-imports", [{ patterns: [{ regex: "(", caseSensitive: true }] }], "/(/u"],
+    [ts + "no-unused-vars", [{ varsIgnorePattern: "(" }], "/(/u"],
+    [ts + "no-var-requires", [{ allow: ["("] }], "/(/u"],
+    [ts + "switch-exhaustiveness-check", [{ defaultCaseCommentPattern: "(" }], "/(/u"],
+    ["import/no-absolute-path", [{ ignore: ["("] }], "/(/"],
+    ["import/no-cycle", [{ ignore: ["("] }], "/(/"],
+    ["import/no-relative-packages", [{ ignore: ["("] }], "/(/"],
+    ["import/no-relative-parent-imports", [{ ignore: ["("] }], "/(/"],
+    ["import/no-unresolved", [{ ignore: ["("] }], "/(/"],
+    ["react-hooks/exhaustive-deps", [{ additionalHooks: "(" }], "/(/"],
+  ])("ends the run if it's invalid: %s %j", async (rule, options, regex) => {
+    const { stdout, stderr, exitCode, tidy } = await lint({ ...eslintConfig(rule, options), "a.js": "a;\n" }, ["a.js"]);
+    expect(stderr).toEndWith(
+      tidy(`error: SyntaxError: Error while loading rule '${rule}': Invalid regular expression: ${regex}: `) +
+        "Unterminated group\nOccurred while linting <dir>/a.js\n",
+    );
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 2 });
+  });
+
+  // ESLint compiles these when it needs them.
+  test.each<[rule: string, options: unknown[], needs: string, doesNotNeed: string]>([
+    ["camelcase", [{ allow: ["a_b", "^("] }], "let b_c;", "let a_b;"],
+    ["handle-callback-err", ["^("], "function f(err) {}", "function f() {}"],
+    ["no-param-reassign", [{ props: true, ignorePropertyModificationsForRegex: ["^("] }], "a => a.b++;", "a => a.b;"],
+    ["no-restricted-exports", [{ restrictedNamedExportsPattern: "^(" }], "export const a = 1;", "export default 1;"],
+    [
+      "no-restricted-exports",
+      [{ restrictedNamedExportsPattern: "^(" }],
+      'export { a } from "a";',
+      'export * from "a";',
+    ],
+    [
+      "no-restricted-imports",
+      [{ patterns: [{ group: ["a"], importNamePattern: "^(" }] }],
+      'import "a";',
+      'import "b";',
+    ],
+    [
+      "no-restricted-imports",
+      [{ patterns: [{ regex: "^a$", importNames: ["b"], importNamePattern: "^(" }] }],
+      'import { c } from "a";',
+      'import { c } from "b";',
+    ],
+    [
+      "no-restricted-imports",
+      [{ patterns: [{ group: ["a"], allowImportNamePattern: "^(" }] }],
+      'export * from "a";',
+      'export * from "b";',
+    ],
+    [
+      ts + "no-restricted-imports",
+      [{ patterns: [{ group: ["a"], importNamePattern: "^(", allowTypeImports: true }] }],
+      'import { b } from "a";',
+      'import type { b } from "a";',
+    ],
+  ])("ends the run once it's needed: %s %j", async (rule, options, needs, doesNotNeed) => {
+    const files = { ...eslintConfig(rule, options), "a.js": needs + "\n", "b.js": doesNotNeed + "\n" };
+    const parser = rule.startsWith(ts) ? ["--parser", ts + "parser"] : [];
+    const [thrown, fine] = await Promise.all([lint(files, ["a.js"]), lint(files, [...parser, "-f", "unix", "b.js"])]);
+    expect(thrown.stderr).toBe(
+      "error: SyntaxError: Invalid regular expression: /^(/u: Unterminated group\n" +
+        `Occurred while linting <dir>/a.js:1\nRule: "${rule}"\n`,
+    );
+    expect([thrown.exitCode, fine.stdout, fine.exitCode]).toEqual([2, "", 0]);
+  });
+
+  test("is invalid if only the engine rejects it", async () => {
+    const files = { ...eslintConfig("id-match", ["\\p{Script=Hrkt}"]), "a.js": "a;\n" };
+    const { stderr, exitCode, tidy } = await lint(files, ["a.js"]);
+    expect(stderr).toContain(tidy("Invalid regular expression: /\\p{Script=Hrkt}/u: Invalid property name\n"));
+    expect(exitCode).toBe(2);
+  });
+
+  test("can't close a group that it hasn't opened", async () => {
+    const { stderr, exitCode } = await lint({ ...eslintConfig("id-match", ["(?i)a)|(b"]), "a.js": "a;\n" }, ["a.js"]);
+    expect(stderr).toContain("Invalid regular expression: /(?i)a)|(b/u: Invalid group\n");
+    expect(exitCode).toBe(2);
+  });
+
+  // ESLint 10.12 reports the same.
+  test.each<[rule: string, options: unknown[], reported: string, fine: string]>([
+    ["no-inline-comments", [{ ignorePattern: "^\\p{WSpace}+b" }], "a; // a", "a; // b"],
+    ["id-match", ["^\\P{WSpace}$"], "let ab;", "let a;"],
+    ["import/no-absolute-path", [{ ignore: ["^/b[^\uD800]"] }], 'import "/a/a";', 'import "/b/a";'],
+    [
+      ts + "naming-convention",
+      [{ selector: "variable", format: ["UPPER_CASE"], filter: "^a[^\uD800]" }],
+      "let ab;",
+      "let ba;",
+    ],
+  ])("is valid if V8 takes it: %s %j", async (rule, options, reported, fine) => {
+    const files = { ...eslintConfig(rule, options), "a.js": reported + "\n", "b.js": fine + "\n" };
+    const { stdout, exitCode } = await lint(files, ["-f", "unix", "a.js", "b.js"]);
+    expect(stdout.match(/\w\.js(?=:\d)/g)).toEqual(["a.js"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("ends the run in a comment", async () => {
+    const files = { "eslint.config.mjs": "export default [{}];", "a.js": '/* eslint id-match: ["error", "("] */\n' };
+    const { stdout, stderr, exitCode } = await lint(files, ["a.js"]);
+    expect(stderr).toBe(
+      "error: SyntaxError: Error while loading rule 'id-match': Invalid regular expression: /(/u: Unterminated group\n" +
+        "Occurred while linting <dir>/a.js\n",
+    );
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 2 });
+  });
+
+  test.each([
+    ['{ rules: { "id-match": ["off", "("] } }', []],
+    ['{ rules: { "id-match": ["warn", "("] } }', ["--quiet"]],
+    ['{}, { files: ["b.js"], rules: { "id-match": ["error", "("] } }', []],
+  ])("doesn't matter if the rule doesn't run: %s %j", async (config, flags) => {
+    const files = { "eslint.config.mjs": `export default [${config}];`, "a.js": "a;\n" };
+    const { stdout, exitCode } = await lint(files, [...flags, "-f", "unix", "a.js"]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["id-match", `"("`, "/(/u"],
+    ["promise/param-names", `{ resolvePattern = "(" }`, "/(/"],
+  ])("is an error in bunfig.toml: %s %s", async (rule, options, regex) => {
+    const bunfig = `[lint.rules]\n"${rule}" = ["warn", ${options}]\n`;
+    const { stdout, stderr, exitCode } = await lint({ "bunfig.toml": bunfig, "a.js": "export {};\n" }, ["a.js"]);
+    expect(stderr).toContain(
+      `error: Invalid options for ${rule}\n  Invalid regular expression: ${regex}: Unterminated group\n` +
+        `    at bunfig.toml:2:${rule.length + 15}\n`,
+    );
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 2 });
+  });
+
+  // oxlint 1.87 reports the same. ESLint rejects these patterns.
+  describe.each([
+    ["oxlint", oxlintConfig],
+    ["ESLint", eslintConfig],
+  ])("can have a leading (?i) and needless escapes with a config for %s", (_, config) => {
+    test.each<[rule: string, options: unknown[], reported: string, fine: string]>([
+      ["no-restricted-imports", [{ patterns: [{ regex: "^@a/b\\-" }] }], 'import "@a/b-c";', 'import "@a/bc";'],
+      ["no-restricted-imports", [{ patterns: [{ regex: "(?i)^@A/" }] }], 'import "@a/b";', 'import "@b/a";'],
+      [
+        "no-restricted-imports",
+        [{ patterns: [{ group: ["a"], importNamePattern: "^\\_" }] }],
+        'import { _b } from "a";',
+        'import { b } from "a";',
+      ],
+      ["no-restricted-exports", [{ restrictedNamedExportsPattern: "\\_$" }], "export let a_;", "export let a;"],
+      ["no-unused-vars", [{ varsIgnorePattern: "^\\p{Lu}\\_" }], "let a_;", "let A_;"],
+      ["no-unused-vars", [{ varsIgnorePattern: "^a\\\\\\_|^b" }], "let a_;", "let b;"],
+      ["id-length", [{ exceptionPatterns: ["(?i)^A$|^B$"] }], "let c;", "let b;"],
+      ["id-match", ["^[a-z\\_]+$"], "let A = 1;", "let a_b = 1;"],
+      ["capitalized-comments", ["always", { ignorePattern: "(?i)WEB\\-" }], "// webpack", "// web-pack"],
+      [
+        ts + "ban-ts-comment",
+        [{ "ts-ignore": { descriptionFormat: "(?i)^: \\p{L}+ B$" } }],
+        "// @ts-ignore: 1 b",
+        "// @ts-ignore: a b",
+      ],
+      [ts + "no-require-imports", [{ allow: ["(?i)^B\\-"] }], 'require("a-a");', 'require("b-a");'],
+      [
+        "react-hooks/exhaustive-deps",
+        [{ additionalHooks: "(?i)^USEA$" }],
+        "function A(a) { useA(() => a, []); }",
+        "function A(a) { useB(() => a, []); }",
+      ],
+      [
+        "no-param-reassign",
+        [{ props: true, ignorePropertyModificationsForRegex: ["^\\_"] }],
+        "a => a.b++;",
+        "_ => _.b++;",
+      ],
+    ])("%s %j", async (rule, options, reported, fine) => {
+      const [a, b] = rule.startsWith(ts) ? ["a.ts", "b.ts"] : ["a.js", "b.js"];
+      const files = { ...config(rule, options), [a]: reported + "\n", [b]: fine + "\n" };
+      const { stdout, exitCode } = await lint(files, ["-f", "unix", a, b]);
+      expect(stdout.match(/\w\.[jt]s(?=:\d)/g)).toEqual([a]);
+      expect(exitCode).toBe(1);
+    });
+  });
+
+  test("is printed as it's written", async () => {
+    const files = { ...eslintConfig("no-unused-vars", [{ varsIgnorePattern: "(?i)^\\_" }]), "a.js": "let a;\n" };
+    const { stdout, exitCode } = await lint(files, ["-f", "unix", "a.js"]);
+    expect(stdout).toContain("Allowed unused vars must match /(?i)^\\_/u.");
+    expect(exitCode).toBe(1);
+  });
+
+  // oxlint 1.87 goes on without an invalid one here, or doesn't have the rule. JavaScript would read the valid ones as
+  // something else.
+  test.each<[rule: string, options: unknown[], code: string]>([
+    ["no-restricted-imports", [{ patterns: [{ regex: "(" }] }], 'import "a";'],
+    [
+      "no-restricted-imports",
+      [{ patterns: [{ group: ["a"], importNames: ["b"], importNamePattern: "(" }] }],
+      'import { c } from "a";',
+    ],
+    ["typescript/dot-notation", [{ allowPattern: "(" }], "a;"],
+    ["typescript/naming-convention", [{ selector: "default", format: null, filter: "(" }], "a;"],
+    ["typescript/switch-exhaustiveness-check", [{ defaultCaseCommentPattern: "(" }], "a;"],
+    ["id-match", ["^\\pL+$"], "let a = 1;"],
+    ["id-match", ["^[[:alpha:]]+$"], "let a = 1;"],
+    ["id-match", ["\\<a\\>"], "let a = 1;"],
+    ["no-restricted-exports", [{ restrictedNamedExportsPattern: "^\\pN" }], "export let pN;"],
+    ["typescript/ban-ts-comment", [{ "ts-ignore": { descriptionFormat: "(?i)\\A: a b" } }], "// @ts-ignore: a b"],
+  ])("never ends the run with an oxlint config: %s %j", async (rule, options, code) => {
+    const result = await lint({ ...oxlintConfig(rule, options), "a.ts": code + "\n" }, ["-f", "json", "a.ts"]);
+    expect(diagnostics(result)).toEqual([]);
+    expect(result.exitCode).toBe(0);
   });
 });
 

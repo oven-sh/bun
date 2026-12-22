@@ -56,7 +56,7 @@ impl Visitor {
                 amd: options.bool_or("amd", false),
             },
             ignore: ignore
-                .filter_map(|it| Regex::from_bytes(it.as_str()?, b"").ok())
+                .filter_map(|it| Regex::from_option(it.as_str()?, "").ok())
                 .collect(),
         }
     }

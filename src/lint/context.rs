@@ -238,6 +238,15 @@ impl<'a, R: Rule> Cx<'a, R> {
         self.base.throw(at.span().start, name, message.into());
     }
 
+    /// For a pattern in the options that ESLint's rule only compiles once it needs it, at `at`. The patterns in oxlint's
+    /// config are for another engine, so there nothing is thrown.
+    #[cold]
+    pub fn throw_for_pattern(&self, at: impl Spanned, error: &crate::regex::SyntaxError) {
+        if !self.language().is_oxlint() {
+            self.throw(at, "SyntaxError", &*error.message);
+        }
+    }
+
     /// The repeat count that JavaScript's `" ".repeat(count)` would use. `None` if it would throw, in which case the
     /// rule throws too (see [`Cx::throw`]). `at` is the node ESLint is visiting. oxlint's built-in rules don't throw.
     /// Use [`Fixer::repeat`] for the text itself.

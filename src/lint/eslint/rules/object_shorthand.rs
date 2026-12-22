@@ -429,10 +429,14 @@ impl Rule for ObjectShorthand {
                 _ => None,
             },
             ignores_constructors: params.bool_or("ignoreConstructors", false),
-            methods_ignore_pattern: pattern.and_then(|it| Regex::new(it, "u").ok()),
+            methods_ignore_pattern: pattern.and_then(|it| Regex::from_option(it.as_bytes(), "u").ok()),
             avoids_quotes: params.bool_or("avoidQuotes", false),
             avoids_explicit_return_arrows: params.bool_or("avoidExplicitReturnArrows", false),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(1), &["methodsIgnorePattern"], "u")
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

@@ -154,8 +154,12 @@ impl Rule for NoEmptyObjectType {
                 _ => AllowInterfaces::Never,
             },
             allow_object_types: object.str("allowObjectTypes") == Some("always"),
-            allow_with_name: object.str("allowWithName").filter(|it| !it.is_empty()).and_then(|it| Regex::new(it, "u").ok()),
+            allow_with_name: object.str("allowWithName").filter(|it| !it.is_empty()).and_then(|it| Regex::from_option(it.as_bytes(), "u").ok()),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["allowWithName"], "u")
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

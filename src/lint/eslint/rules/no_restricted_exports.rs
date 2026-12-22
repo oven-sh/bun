@@ -1,10 +1,11 @@
 use bun_lint::prelude::*;
+use bun_lint::regex::SyntaxError;
 use rustc_hash::FxHashSet;
 
 /// Disallow specified names in exports.
 pub struct NoRestrictedExports {
     restricted_names: Vec<Box<[u8]>>,
-    restricted_name_pattern: Option<Regex>,
+    restricted_name_pattern: Option<Result<Regex, SyntaxError>>,
     /// `export default ..`
     direct: bool,
     /// `export { a as default }`
@@ -34,16 +35,19 @@ const RESTRICTED_NAMESPACE_FROM: &Message =
     &Message::new("restrictedDefault", "Reexporting namespace as default is restricted.");
 
 impl NoRestrictedExports {
-    fn is_restricted_name(&self, name: Name) -> bool {
+    fn is_restricted_name<'a>(&self, name: Name<'a>, statement: Stmt<'a>, cx: &Cx<'a, Self>) -> bool {
         let name = name.bytes();
-        self.restricted_names.iter().any(|it| **it == *name)
-            || name != b"default" && self.restricted_name_pattern.as_ref().is_some_and(|it| it.test(name))
+        let pattern = self.restricted_name_pattern.as_ref().filter(|_| name != b"default");
+        if let Some(Err(error)) = pattern {
+            cx.throw_for_pattern(statement, error);
+        }
+        self.restricted_names.iter().any(|it| **it == *name) || matches!(pattern, Some(Ok(it)) if it.test(name))
     }
 
     /// Checks `name`, written at `at` and exported by `statement`. It can't be `default`. oxlint points at the
     /// statement.
     fn check_declared_name<'a>(&self, name: Name<'a>, at: Span, statement: Stmt<'a>, cx: &Cx<'a, Self>) {
-        if self.is_restricted_name(name) {
+        if self.is_restricted_name(name, statement, cx) {
             let location = if cx.language().is_oxlint() { statement.span() } else { at };
             cx.report(location, RESTRICTED_NAMED).data("name", name);
         }
@@ -59,7 +63,7 @@ impl NoRestrictedExports {
         cx: &Cx<'a, Self>,
     ) {
         let location = if cx.language().is_oxlint() { statement.span() } else { exported.span() };
-        if self.is_restricted_name(exported.name()) {
+        if self.is_restricted_name(exported.name(), statement, cx) {
             cx.report(location, RESTRICTED_NAMED).data("name", exported);
         } else if restricts_default && exported.name().is("default") {
             cx.report(location, if cx.language().is_oxlint() { oxlint_message } else { RESTRICTED_DEFAULT });
@@ -124,7 +128,7 @@ impl NoRestrictedExports {
                         let Some(name) = binding.as_ident() else {
                             return;
                         };
-                        if !self.is_restricted_name(name) || !reported.insert(name) {
+                        if !self.is_restricted_name(name, statement, cx) || !reported.insert(name) {
                             return;
                         }
                         // The type annotation is part of the `Identifier`.
@@ -164,7 +168,7 @@ impl Rule for NoRestrictedExports {
                 .collect(),
             restricted_name_pattern: match options.str("restrictedNamedExportsPattern") {
                 None | Some("") => None,
-                Some(pattern) => Regex::new(pattern, "u").ok(),
+                Some(pattern) => Some(Regex::from_option(pattern.as_bytes(), "u")),
             },
             direct: restricts("direct"),
             named: restricts("named"),

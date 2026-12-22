@@ -63,10 +63,14 @@ impl Rule for NoRequireImports {
         let object = options.object(0);
         NoRequireImports {
             allow: (object.strings("allow").into_iter())
-                .filter_map(|pattern| Regex::new(pattern, "u").ok())
+                .filter_map(|pattern| Regex::from_option(pattern.as_bytes(), "u").ok())
                 .collect(),
             allow_as_import: object.bool_or("allowAsImport", false),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["allow"], "u")
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

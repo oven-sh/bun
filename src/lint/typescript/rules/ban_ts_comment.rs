@@ -30,7 +30,7 @@ impl DirectiveConfig {
             Some(Json::String(_)) => DirectiveConfig::AllowedWithDescription(None),
             Some(option) => match Object::of(Some(option)).str("descriptionFormat") {
                 None | Some("") => DirectiveConfig::Allowed,
-                Some(format) => DirectiveConfig::AllowedWithDescription(Regex::new(format, "").ok().map(Box::new)),
+                Some(format) => DirectiveConfig::AllowedWithDescription(Regex::from_option(format.as_bytes(), "").ok().map(Box::new)),
             },
         }
     }
@@ -231,6 +231,11 @@ impl Rule for BanTsComment {
             ts_ignore: DirectiveConfig::new(options.get("ts-ignore"), DirectiveConfig::Banned),
             ts_nocheck: DirectiveConfig::new(options.get("ts-nocheck"), DirectiveConfig::Banned),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        (["ts-expect-error", "ts-ignore", "ts-nocheck", "ts-check"].iter())
+            .try_for_each(|it| options.validate_patterns(options.object(0).object(it), &["descriptionFormat"], ""))
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {

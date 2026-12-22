@@ -2192,6 +2192,10 @@ impl Rule for NoUnusedVars {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        Base::validate(options)
+    }
+
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().stmts(&[StmtTag::Module]).finish();
         if file.language().is_oxlint() {

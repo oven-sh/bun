@@ -151,8 +151,12 @@ impl Rule for DotNotation {
         let pattern = options.str("allowPattern").filter(|pattern| !pattern.is_empty());
         DotNotation {
             allows_keywords: options.bool_or("allowKeywords", true),
-            allow_pattern: pattern.and_then(|pattern| Regex::new(pattern, "u").ok()),
+            allow_pattern: pattern.and_then(|pattern| Regex::from_option(pattern.as_bytes(), "u").ok()),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["allowPattern"], "u")
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

@@ -205,8 +205,8 @@ impl Rule for NoFallthrough {
         let source = object.str("commentPattern").filter(|pattern| !pattern.is_empty());
         let compiled = source.filter(|pattern| *pattern != BUN_PATTERN);
         NoFallthrough {
-            oxlint_pattern: compiled.and_then(|pattern| Regex::new(pattern, "iu").ok()),
-            comment_pattern: match compiled.and_then(|pattern| Regex::new(pattern, "u").ok()) {
+            oxlint_pattern: compiled.and_then(|pattern| Regex::from_option(pattern.as_bytes(), "iu").ok()),
+            comment_pattern: match compiled.and_then(|pattern| Regex::from_option(pattern.as_bytes(), "u").ok()) {
                 Some(pattern) => CommentPattern::Other(pattern),
                 None if source == Some(BUN_PATTERN) => CommentPattern::BunDefault,
                 None => CommentPattern::EslintDefault,
@@ -214,6 +214,13 @@ impl Rule for NoFallthrough {
             allow_empty_case: object.bool_or("allowEmptyCase", false),
             report_unused_fallthrough_comment: object
                 .bool_or("reportUnusedFallthroughComment", false),
+        }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        match options.object(0).str("commentPattern") {
+            None | Some(BUN_PATTERN) => Ok(()),
+            Some(pattern) => options.validate_pattern(pattern.as_bytes(), "u"),
         }
     }
 

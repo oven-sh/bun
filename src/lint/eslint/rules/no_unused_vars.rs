@@ -1302,6 +1302,12 @@ impl Rule for NoUnusedVars {
         }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        let keys = ["varsIgnorePattern", "argsIgnorePattern", "caughtErrorsIgnorePattern", "destructuredArrayIgnorePattern"];
+        (keys.iter().filter_map(|it| options.object(0).str(it)).filter(|it| *it != "^_"))
+            .try_for_each(|it| options.validate_pattern(it.as_bytes(), "u"))
+    }
+
     // Runs at the end, like upstream, because other rules mark variables as used while they run.
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let mut last_used_arg = None;

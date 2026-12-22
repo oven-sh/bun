@@ -583,12 +583,16 @@ impl Rule for IdMatch {
         let object = options.object(1);
         IdMatch {
             pattern: pattern.to_owned(),
-            regex: Regex::new(pattern, "u").ok(),
+            regex: Regex::from_option(pattern.as_bytes(), "u").ok(),
             checks_class_fields: object.bool_or("classFields", false),
             ignores_destructuring: object.bool_or("ignoreDestructuring", false),
             only_declarations: object.bool_or("onlyDeclarations", false),
             checks_properties: object.bool_or("properties", false),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_pattern(options.str(0).unwrap_or_default().as_bytes(), "u")
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

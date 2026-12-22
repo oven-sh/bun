@@ -108,7 +108,7 @@ impl Exceptions {
             pattern: options
                 .str(pattern)
                 .filter(|it| !it.is_empty())
-                .and_then(|it| Regex::new(it, "u").ok()),
+                .and_then(|it| Regex::from_option(it.as_bytes(), "u").ok()),
         }
     }
 
@@ -221,6 +221,11 @@ impl Rule for NewCap {
             ),
             skips_properties: !options.bool_or("properties", true),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        let keys = ["newIsCapExceptionPattern", "capIsNewExceptionPattern"];
+        options.validate_patterns(options.object(0), &keys, "u")
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

@@ -356,7 +356,7 @@ impl NormalizedMatchRegex {
         };
         Some(NormalizedMatchRegex {
             is_match,
-            regex: Regex::from_bytes(pattern, b"u").ok()?,
+            regex: Regex::from_option(pattern, "u").ok()?,
         })
     }
 }
@@ -1057,6 +1057,14 @@ impl Rule for NamingConvention {
             }
         });
         NamingConvention { options, validators }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.all().iter().map(|it| Object::of(Some(it))).try_for_each(|option| {
+            options.validate_patterns(option.object("custom"), &["regex"], "u")?;
+            options.validate_patterns(option, &["filter"], "u")?;
+            options.validate_patterns(option.object("filter"), &["regex"], "u")
+        })
     }
 
     fn narrow<'a>(&self, _: &'a File<'a>) -> On {

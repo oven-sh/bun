@@ -16,6 +16,7 @@
 //! | JavaScript | Here |
 //! | --- | --- |
 //! | `new RegExp(pattern, flags)` | [`Regex::new`], [`Regex::from_bytes`] |
+//! | the same, for a pattern in a rule's options | [`Regex::from_option`], and [`Options::validate_patterns`](crate::options::Options::validate_patterns) |
 //! | `/pattern/flags` | [`Regex::literal`] |
 //! | `re.test(s)` | [`re.test(s)`](Regex::test) |
 //! | `re.exec(s)`, `s.match(re)` without `g` | [`re.exec_at(s, 0)`](Regex::exec_at): `m[1]` is `m.get(1)`, `m.groups.name` is `m.name("name")`, `m.index` is `m.start()` |
@@ -130,6 +131,30 @@ pub(crate) fn escape_source(text: Cow<'_, [u8]>) -> Cow<'_, [u8]> {
     Cow::Owned(source)
 }
 
+/// The pattern and the flags to try if [`Regex::new`] rejects a pattern in a rule's options. oxlint's engine takes a
+/// leading `(?i)` and escapes such as `\-`, and always knows Unicode. `\<` and `\>` are word boundaries there, and stay
+/// errors. V8 knows `WSpace`, regexpp doesn't.
+fn second_try(pattern: &[u8], flags: &str) -> (Vec<u8>, &'static [u8]) {
+    let after_flag = pattern.strip_prefix(b"(?i)");
+    let ignores_case = after_flag.is_some() || flags.starts_with('i');
+    let (mut out, mut rest) = (Vec::new(), after_flag.unwrap_or(pattern));
+    while let [byte, ..] = *rest {
+        let piece;
+        (piece, rest) = rest.split_at(if byte == b'\\' { rest.len().min(2) } else { 1 });
+        match *piece {
+            [_, it] if strings::contains_char(b" !\"#%&',-:;=@_`~", it) => {
+                out.extend_from_slice(format!("\\x{it:02x}").as_bytes());
+            }
+            [_, b'p' | b'P'] if let Some(after) = rest.strip_prefix(b"{WSpace}") => {
+                out.extend_from_slice(&[piece, b"{space}"].concat());
+                rest = after;
+            }
+            _ => out.extend_from_slice(piece),
+        }
+    }
+    (out, if ignores_case { b"iu" } else { b"u" })
+}
+
 /// Each group name with the indexes of its groups, ordered by the names' first appearance.
 fn group_names(ast: &Ast<'_>) -> Vec<(Box<[u8]>, Vec<u32>)> {
     let mut names: Vec<(Box<[u8]>, Vec<u32>)> = Vec::new();
@@ -219,6 +244,23 @@ impl Regex {
             source: escape_source(Cow::Borrowed(pattern)).into_owned().into(),
             group_count: ast.capturing_groups().count() as u32 + 1,
             names: group_names(&ast),
+        })
+    }
+
+    /// `new RegExp(pattern, flags)` for a pattern in a rule's options, which can have a leading `(?i)` and escapes such as
+    /// `\-`, as in oxlint. `flags` is `""`, `"u"` or `"iu"`. It prints as written, and the error is JavaScript's.
+    pub fn from_option(pattern: &[u8], flags: &str) -> Result<Regex, SyntaxError> {
+        Regex::from_bytes(pattern, flags.as_bytes()).or_else(|error| {
+            let (other_pattern, other_flags) = second_try(pattern, flags);
+            let regex = Regex::from_bytes(&other_pattern, other_flags).map_err(|_| error)?;
+            Ok(Regex {
+                flags: Flags {
+                    ignore_case: flags.starts_with('i'),
+                    ..regex.flags
+                },
+                source: escape_source(Cow::Borrowed(pattern)).into(),
+                ..regex
+            })
         })
     }
 

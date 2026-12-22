@@ -32,6 +32,10 @@ impl Rule for NoUnresolved {
         NoUnresolved { visitor: Visitor::new(options.object(0)) }
     }
 
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["ignore"], "")
+    }
+
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         (file.modules().is_some() && self.visitor.may_visit(file)).then_some(())
     }

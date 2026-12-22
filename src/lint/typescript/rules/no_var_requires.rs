@@ -62,9 +62,13 @@ impl Rule for NoVarRequires {
     fn new(options: &Options) -> Self {
         NoVarRequires {
             allow: (options.object(0).strings("allow").into_iter())
-                .filter_map(|pattern| Regex::new(pattern, "u").ok())
+                .filter_map(|pattern| Regex::from_option(pattern.as_bytes(), "u").ok())
                 .collect(),
         }
+    }
+
+    fn validate(options: &Options) -> Result<(), Vec<u8>> {
+        options.validate_patterns(options.object(0), &["allow"], "u")
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {

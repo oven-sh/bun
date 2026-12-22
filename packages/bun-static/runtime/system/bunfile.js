@@ -282,6 +282,8 @@ class FileFeed {
   }
   open(source) {
     const pieces = this.#pieces();
+    const standardInput = pieces.pipe && require("./standardInput");
+    if (source === standardInput?.source) (standardInput.pipe = pieces.pipe).hold(standardInput.isHeld);
     source.limit = 0;
     source.onCancel = async () => void (await pieces.close());
     source.onCancel.statusOfFile = pieces.status;
@@ -289,7 +291,6 @@ class FileFeed {
       new Promise((resolve, reject) => {
         // Waiting for a pipe on behalf of no reader would keep the process alive.
         if (pieces.pipe) source.onRelease = () => (pieces.pull(), resolve());
-        if (pieces.pipe && this.#store.target === 0) (require("./pipes").Source.ofInputStream = pieces.pipe).hold(true);
         pieces.pull((bytes, error) => {
           if (error) return reject(error);
           resolve(bytes ? source.enqueue(require("./contents").valueOfBytes(bytes, "bytes", true)) : source.close());

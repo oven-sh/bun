@@ -17,8 +17,6 @@ class Source {
   #isHeld = true;
   /** The most that a read takes. */
   limit;
-  /** The one that a stream of Bun.stdin has last pulled. */
-  static ofInputStream;
   constructor(fd, isShared) {
     this.fd = fd;
     this.isShared = isShared;
@@ -41,9 +39,6 @@ class Source {
     this.#callback = void this.#watch.hold(false);
     if (typeof result !== "number" && result.length) return callback(result);
     (this.close(), callback(null, typeof result === "number" ? failure(result, "read") : undefined));
-  }
-  get isAwaited() {
-    return !!this.#callback;
   }
   /** Whether there was something for a reader that waits. */
   readNow() {

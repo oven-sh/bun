@@ -43,10 +43,11 @@ test.concurrent.skipIf(!hasTier)("standard descriptors that the program has clos
 test.concurrent.skipIf(!hasTier)("process.stdin lets go of a read of the console", async () => {
   using directory = tempDir("bun-static-prompt", {
     "main.js": `if (process.argv[2]) {
-        console[Symbol.asyncIterator]().next();
-        setImmediate(() => process.stdin[process.argv[2]]());
+        for (const step of process.argv[2].split(" "))
+          if (step === "read") console[Symbol.asyncIterator]().next();
+          else step === "wait" ? await new Promise(setImmediate) : process.stdin[step]();
       } else
-        for (const how of ["pause", "destroy", "unref"]) {
+        for (const how of ["read wait pause", "read wait destroy", "read wait unref", "read pause", "unref wait read"]) {
           const child = Bun.spawn([process.execPath, how], { stdin: "pipe", timeout: 30000 });
           console.log(await child.exited);
           child.stdin.end();
@@ -54,7 +55,7 @@ test.concurrent.skipIf(!hasTier)("process.stdin lets go of a read of the console
   });
   const cwd = `${directory}`;
   const program = await buildInParts(join(cwd, "main.js"), cwd, "--check");
-  expect(await run([program], cwd)).toMatchObject({ stdout: "0\n0\n0\n", exitCode: 0 });
+  expect(await run([program], cwd)).toMatchObject({ stdout: "0\n".repeat(5), exitCode: 0 });
 });
 
 test.concurrent.skipIf(!hasTier)("warnings follow the options of the process", async () => {

@@ -173,10 +173,11 @@ class Blob {
     if (this.#stream) return this.#stream;
     if (chunkSize != null && typeof chunkSize !== "number") return IN_ENGINE;
     const part = partOf(this);
-    const stream = require("./readable").streamOf(
-      part.source(chunkSize > 0 && chunkSize < 2 ** 51 ? Math.trunc(chunkSize) : 0),
-    );
+    const source = part.source(chunkSize > 0 && chunkSize < 2 ** 51 ? Math.trunc(chunkSize) : 0);
+    const stream = require("./readable").streamOf(source);
     const { range } = part;
+    if (range?.store.target === 0 && this === require("./standardInput").blob)
+      Object.assign(require("./standardInput"), { source, stream });
     const isOnlyOne = typeof range?.store.target === "number" && (!range.isSlice || range.sizeOnDisk() === undefined);
     return isOnlyOne ? (this.#stream = stream) : stream;
   }

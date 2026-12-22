@@ -1,5 +1,7 @@
 // process.stdin, stdout and stderr, and what node:tty needs.
 
+const standardInput = require("./standardInput");
+
 const [FILE, TERMINAL] = [0, 3];
 
 $provideLazily("ProcessBindingTTYWrap.cpp:createBunTTYFunctions", () => ({
@@ -35,13 +37,16 @@ function input() {
     return (source.pull(take), waiting[waiting.push(Promise.withResolvers()) - 1].promise);
   }
   const releaseLock = () => (source.pull(), waiting.splice(0).forEach(({ reject }) => reject()));
-  // Bun has one source for both, so a pause here also lets the process end in spite of a read there.
+  function updateRef(isHeld) {
+    standardInput.isHeld = isHeld;
+    (source.hold(isHeld), standardInput.pipe?.hold(isHeld));
+  }
   return {
     get locked() {
-      return !!Source.ofInputStream?.isAwaited;
+      return !!standardInput.stream?.locked;
     },
     getReader: () => ({ read, releaseLock }),
-    $bunNativePtr: { updateRef: isHeld => (source.hold(isHeld), Source.ofInputStream?.hold(isHeld)) },
+    $bunNativePtr: { updateRef },
   };
 }
 
@@ -69,7 +74,7 @@ $provideLazily("process.stdout", () => standardStream("stdout", 1));
 $provideLazily("process.stderr", () => standardStream("stderr", 2));
 $provideLazily("console._stdout", () => process.stdout);
 $provideLazily("console._stderr", () => process.stderr);
-$provideLazily("Bun.stdin", () => Bun.file(0));
+$provideLazily("Bun.stdin", () => (standardInput.blob = Bun.file(0)));
 $provideLazily("Bun.stdout", () => Bun.file(1));
 $provideLazily("Bun.stderr", () => Bun.file(2));
 $provide("process.openStdin", () => (process.stdin.resume(), process.stdin));

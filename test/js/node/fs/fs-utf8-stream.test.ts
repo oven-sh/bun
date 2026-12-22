@@ -28,6 +28,21 @@ const ways: Record<string, (stream: any) => Promise<unknown>> = {
   },
 };
 
+// Closes the descriptor when the test ends, unless a stream has it by then.
+function descriptor(fd: number) {
+  let owned = true;
+  return {
+    fd,
+    handOver() {
+      owned = false;
+      return fd;
+    },
+    [Symbol.dispose]() {
+      if (owned) fs.closeSync(fd);
+    },
+  };
+}
+
 async function written(options: object, chunks: (string | Buffer)[], finish: (stream: any) => Promise<unknown>) {
   using dir = tempDir("utf8-stream", {});
   const dest = join(String(dir), "file");
@@ -280,6 +295,11 @@ describe.each(["open", "fsync"])("Utf8Stream closes each file that reopen() open
     using dir = tempDir("utf8-stream-reopen", {});
     const failures = { left: 0 };
     const opened: number[] = [];
+    using _ = {
+      [Symbol.dispose]() {
+        for (const fd of opened) fs.closeSync(fd);
+      },
+    };
     const closed: number[] = [];
     const later = (is: string, callback: (...args: any[]) => void, ...args: any[]) =>
       setTimeout(callback, slow === is ? 5 : 0, ...args);
@@ -311,7 +331,6 @@ describe.each(["open", "fsync"])("Utf8Stream closes each file that reopen() open
     await close;
     // A second close() of a file would come with the next 'ready'.
     await Bun.sleep(20);
-    for (const fd of opened) fs.closeSync(fd);
     expect(closed.toSorted()).toEqual(opened.toSorted());
   });
 });
@@ -812,11 +831,11 @@ test.skipIf(isWindows)("Utf8Stream.destroy() gives up a write that waits for a f
   const path = join(String(dir), "pipe");
   mkfifo(path);
   const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
-  const reader = fs.openSync(path, O_RDONLY | O_NONBLOCK);
-  const fd = fs.openSync(path, O_WRONLY | O_NONBLOCK);
+  using _reader = descriptor(fs.openSync(path, O_RDONLY | O_NONBLOCK));
+  using writer = descriptor(fs.openSync(path, O_WRONLY | O_NONBLOCK));
   for (const size of [4096, 1]) {
     expect(() => {
-      while (true) fs.writeSync(fd, Buffer.alloc(size));
+      while (true) fs.writeSync(writer.fd, Buffer.alloc(size));
     }).toThrow("EAGAIN");
   }
   const refused = Promise.withResolvers<void>();
@@ -829,7 +848,7 @@ test.skipIf(isWindows)("Utf8Stream.destroy() gives up a write that waits for a f
       refused.resolve();
     });
   };
-  const stream = new Utf8Stream({ fd, sync: false, fs: { write } });
+  using stream = new Utf8Stream({ fd: writer.handOver(), sync: false, fs: { write } });
   await once(stream, "ready");
   stream.write("for the pipe");
   await refused.promise;
@@ -837,7 +856,6 @@ test.skipIf(isWindows)("Utf8Stream.destroy() gives up a write that waits for a f
   await once(stream, "close");
   // Longer than the stream waits before it tries again.
   await Bun.sleep(300);
-  fs.closeSync(reader);
   expect(attempts).toBe(1);
 });
 
@@ -898,13 +916,13 @@ test.skipIf(isWindows).each([
     const path = join(String(dir), "pipe");
     mkfifo(path);
     const { O_RDONLY, O_WRONLY, O_NONBLOCK } = fs.constants;
-    const reader = fs.openSync(path, O_RDONLY | O_NONBLOCK);
-    const fd = fs.openSync(path, O_WRONLY | O_NONBLOCK);
+    using reader = descriptor(fs.openSync(path, O_RDONLY | O_NONBLOCK));
+    using writer = descriptor(fs.openSync(path, O_WRONLY | O_NONBLOCK));
     const received: Buffer[] = [];
     const read = () => {
       const chunk = Buffer.alloc(1 << 20);
       try {
-        const size = fs.readSync(reader, chunk);
+        const size = fs.readSync(reader.fd, chunk);
         received.push(chunk.subarray(0, size));
       } catch (error: any) {
         if (error.code !== "EAGAIN") throw error;
@@ -913,7 +931,7 @@ test.skipIf(isWindows).each([
     // Reads when the pipe is full.
     const retryEAGAIN = () => (read(), true);
     const ownFs = Object.fromEntries(replaced.map(name => [name, (...args: any[]) => (fs[name] as any)(...args)]));
-    const stream = new Utf8Stream({ fd, sync, retryEAGAIN, fs: ownFs });
+    using stream = new Utf8Stream({ fd: writer.handOver(), sync, retryEAGAIN, fs: ownFs });
     await once(stream, "ready");
     let given = "";
     for (let i = 0; i < 2; i++) {
@@ -925,7 +943,6 @@ test.skipIf(isWindows).each([
     stream.end();
     await once(stream, "close");
     read();
-    fs.closeSync(reader);
     expect(Buffer.concat(received).equals(Buffer.from(given))).toBe(true);
   },
 );

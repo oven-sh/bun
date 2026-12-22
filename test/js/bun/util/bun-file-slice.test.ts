@@ -2006,9 +2006,12 @@ describe("Bun.write() of a stream onto the file that it reads", () => {
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain("2 pass");
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringContaining("bun test"),
+      stderr: expect.stringContaining("2 pass"),
+      exitCode: 0,
+    });
     expect(readFileSync(join(String(dir), "page.html"), "utf8") === pageOf(8)).toBe(true);
-    expect(exitCode).toBe(0);
   });
 });

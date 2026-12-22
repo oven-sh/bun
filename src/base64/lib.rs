@@ -91,7 +91,7 @@ pub fn decode_lenient_buf(
     }
 }
 
-// Out of line, it costs an invalid input 40 instructions.
+// Out of line, it costs an invalid input 20 instructions.
 #[inline(always)]
 fn decode_lenient_fallback(
     mut destination: BorrowedCursor<'_, u8>,

@@ -83,6 +83,27 @@ const PROGRAMS: Record<string, Record<string, string>> = {
     "node_modules/setup/package.json": `{ "name": "setup" }`,
     "node_modules/setup/index.cjs": `console.log("of a package");`,
   },
+  "a .cjs file without exports that has thrown for a require is a module for an import": {
+    "main.mjs": `import load from "./load.cjs";
+      load();
+      await import("./always.cjs").catch(error => console.log("import", error));
+      await import("./once.cjs");
+      await import("setup/always.cjs").catch(error => console.log("import", error));
+      load();`,
+    "package.json": "{}",
+    "load.cjs": `module.exports = () => {
+        for (let n = 0; n < 2; n++) {
+          try { require("./always.cjs"); } catch (error) { console.log("require", error); }
+          try { require("./once.cjs"); } catch (error) { console.log("require", error); }
+          try { require("setup/always.cjs"); } catch (error) { console.log("require", error); }
+        }
+      };`,
+    "always.cjs": `console.log("always", (function () { return typeof this; })()); throw "fails";`,
+    "once.cjs": `console.log("once", (function () { return typeof this; })());
+      if (!globalThis.hasThrown) throw (globalThis.hasThrown = true);`,
+    "node_modules/setup/package.json": `{ "name": "setup", "type": "module" }`,
+    "node_modules/setup/always.cjs": `console.log("package", (function () { return typeof this; })()); throw "fails";`,
+  },
   "CommonJS files run in the order of their imports": AT_SEVERAL_DEPTHS,
   "CommonJS files run in the order of their imports, beside a module on demand": {
     "main.mjs": `import "./app.mjs"; await import("./setup.mjs");`,

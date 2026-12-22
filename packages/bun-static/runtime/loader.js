@@ -616,11 +616,11 @@ var __commonJS = RELATIVES
       if (!cached)
         try {
           if (SHARES && __modules[n].hasFailed && __modules[n].status > FETCHING) throw __modules[n].error;
-          if (SHARES) __modules[n].isGone = false;
+          if (SHARES || TWINS) __modules[n].isGone = false;
           if (PLUGINS && SHARES) __modules[n].hasRun = true;
           body((cached = { exports: {} }).exports, cached);
         } catch (error) {
-          if (SHARES) __modules[n].isGone = true;
+          if (SHARES || TWINS) __modules[n].isGone = true;
           cached = undefined;
           throw error;
         }
@@ -644,10 +644,10 @@ function __importedForm(n) {
   if (first[slot] < 0 || __modules[first[slot]].hasFailed) first[slot] = n;
   return first[slot];
 }
-/** A .cjs file n without the marks of CommonJS is an ES module for an import. It keeps the form in which it first runs. */
+/** A .cjs file n without the marks of CommonJS is an ES module for an import. It keeps the form in which it first runs, unless it throws for a `require`. */
 var __firstForms = new Map();
 function __runsAs(n, form) {
-  if (!__firstForms.has(n)) __firstForms.set(n, form);
+  if (!__firstForms.has(n) || (__firstForms.get(n) === n && __modules[n].isGone)) __firstForms.set(n, form);
   return __firstForms.get(n) === form;
 }
 function __importForm(n, gated) {

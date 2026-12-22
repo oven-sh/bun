@@ -912,6 +912,7 @@ class ModuleLinker {
       MAIN: this.#filenameOf(entry),
       FORMS: this.#forms.size > 0,
       SHARES: this.#shares,
+      TWINS: hasRecords && this.#twins.size > 0,
       NESTS: this.graph.nesting.length > 0,
       CYCLES: this.graph.mayRunEntryInside,
       MARKS: this.#required.values().some(isModule) || this.#forms.size > 0,

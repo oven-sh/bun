@@ -3995,6 +3995,108 @@ describe("rm", () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  // https://github.com/oven-sh/bun/issues/51626
+  it("rmSync with recursive and force returns for a path under a file", () => {
+    using dir = tempDir("rm-under-file", { "file.txt": "x" });
+    const file = join(String(dir), "file.txt");
+    rmSync(join(file, "child"), { recursive: true, force: true });
+    rmSync(join(file, "child", "a", "b"), { recursive: true, force: true });
+    expect(readFileSync(file, "utf8")).toBe("x");
+  });
+
+  it("mkdtempDisposableSync().remove() returns when a file took the place of its parent", () => {
+    using dir = tempDir("rm-under-file-disposable", {});
+    const parent = join(String(dir), "parent");
+    mkdirSync(parent);
+    const disposable = fs.mkdtempDisposableSync(join(parent, "tmp-"));
+    rmSync(parent, { recursive: true });
+    writeFileSync(parent, "x");
+    disposable.remove();
+    expect(readFileSync(parent, "utf8")).toBe("x");
+  });
+
+  it.skipIf(isWindows)("reports the error of node for a path that lstat cannot reach", async () => {
+    using dir = tempDir("rm-unreachable", { "file": "x", "dir/keep": "x" });
+    const root = String(dir);
+    symlinkSync("file", join(root, "link-to-file"));
+    symlinkSync("dir", join(root, "link-to-dir"));
+    symlinkSync("loop", join(root, "loop"));
+
+    const options = {
+      "{}": {},
+      "{force}": { force: true },
+      "{recursive}": { recursive: true },
+      "{recursive,force}": { recursive: true, force: true },
+    };
+    const forms = [
+      (path: string, options: fs.RmOptions) => rmSync(path, options),
+      (path: string, options: fs.RmOptions) => promises.rm(path, options),
+      (path: string, options: fs.RmOptions) => promisify(fs.rm)(path, options),
+    ];
+    const run = async (path: string) => {
+      const results: Record<string, string[]> = {};
+      for (const [name, option] of Object.entries(options)) {
+        results[name] = [];
+        for (const form of forms) {
+          try {
+            // Not join(): it removes the `.` of `file/.`.
+            await form(`${root}/${path}`, option);
+            results[name].push("ok");
+          } catch (e: any) {
+            results[name].push(`${e.code} ${e.syscall}`);
+          }
+        }
+      }
+      return results;
+    };
+
+    // Each row is [rmSync, promises.rm, fs.rm with a callback], as node v26.12.1 reports them.
+    // Node calls lstat before it removes anything. Only rmSync with recursive and force does not.
+    const every = (result: string) => [result, result, result];
+    const unreachable = (code: string, syncRecursiveForce: string) => ({
+      "{}": every(`${code} lstat`),
+      "{force}": every(`${code} lstat`),
+      "{recursive}": every(`${code} lstat`),
+      "{recursive,force}": [syncRecursiveForce, `${code} lstat`, `${code} lstat`],
+    });
+    const underFile = unreachable("ENOTDIR", "ok");
+
+    expect({
+      "file/child": await run("file/child"),
+      "file/child/a/b": await run("file/child/a/b"),
+      "file/": await run("file/"),
+      "file/.": await run("file/."),
+      "link-to-file/child": await run("link-to-file/child"),
+      "loop/child": await run("loop/child"),
+      "long name": await run("x".repeat(300)),
+    }).toEqual({
+      "file/child": underFile,
+      "file/child/a/b": underFile,
+      "file/": underFile,
+      "file/.": underFile,
+      "link-to-file/child": underFile,
+      // For these two, the error of rmSync with recursive and force has no code in node.
+      "loop/child": unreachable("ELOOP", "ELOOP rm"),
+      "long name": unreachable("ENAMETOOLONG", "ENAMETOOLONG rm"),
+    });
+
+    // lstat reaches `link-to-dir/`, so force does not hide that rm cannot remove it.
+    if (isLinux) {
+      expect(() => rmSync(`${root}/link-to-dir/`, { recursive: true, force: true })).toThrow(
+        expect.objectContaining({ code: "ENOTDIR", syscall: "rm" }),
+      );
+      // A failure of unlink keeps its errno.
+      for (const option of [{}, { force: true }]) {
+        expect(() => rmSync("/proc/self/status", option)).toThrow(
+          expect.objectContaining({ code: "EPERM", syscall: "rm" }),
+        );
+      }
+    }
+
+    expect(readFileSync(join(root, "file"), "utf8")).toBe("x");
+    expect(readdirSync(join(root, "dir"))).toEqual(["keep"]);
+  });
+
   it.skipIf(isWindows)("closes a directory that got the number of a closed standard stream", async () => {
     using dir = tempDir("rm-closed-stdin", { "tree/nested/file.txt": "" });
     await using proc = Bun.spawn({

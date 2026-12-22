@@ -6985,7 +6985,7 @@ impl NodeFS {
         result
     }
 
-    fn rm_on_disk(&mut self, args: &args::Rm, _: Flavor) -> Maybe<ret::Rm> {
+    fn rm_on_disk(&mut self, args: &args::Rm, flavor: Flavor) -> Maybe<ret::Rm> {
         if let Some(error) = change_in_executable(args.path.slice(), sys::Tag::rm) {
             return match args.force && error.get_errno() == E::ENOENT {
                 true => Ok(()),
@@ -7007,11 +7007,7 @@ impl NodeFS {
                     return Err(sys::Error::from_code(E::ENOENT, sys::Tag::lstat)
                         .with_path(args.path.slice()));
                 }
-                return Err(sys::Error::from_code(
-                    map_anyerror_to_errno_rm_tree(&err),
-                    sys::Tag::rm,
-                )
-                .with_path(args.path.slice()));
+                return rm_failed(path, args, flavor, map_anyerror_to_errno_rm_tree(&err));
             }
             return Ok(());
         }
@@ -7029,8 +7025,7 @@ impl NodeFS {
                     sys::Error::from_code(E::ENOENT, sys::Tag::lstat).with_path(args.path.slice())
                 );
             }
-            return Err(sys::Error::from_code(map_rm_errno_narrow(e1), sys::Tag::rm)
-                .with_path(args.path.slice()));
+            return rm_failed(dest, args, flavor, e1);
         }
         Ok(())
     }
@@ -8331,11 +8326,10 @@ impl ReaddirEntry for Box<[u8]> {
     }
 }
 
-// There are three distinct error→errno tables: rmdir-recursive,
-// rm-recursive, and rm non-recursive unlink/rmdir. An earlier draft
-// collapsed them into one, which silently mapped AccessDenied→EPERM for `rm`
-// (Node returns EACCES there) and widened the narrow table. Split back out
-// per call site.
+// There are two distinct error→errno tables: rmdir-recursive and
+// rm-recursive. An earlier draft collapsed them into one, which silently
+// mapped AccessDenied→EPERM for `rm` (Node returns EACCES there). Split back
+// out per call site. A non-recursive `rm` reports the errno of `unlink` as it is.
 fn map_anyerror_to_errno(err: &crate::Error) -> E {
     match err.name() {
         "AccessDenied" => E::EPERM,
@@ -8381,17 +8375,33 @@ fn map_anyerror_to_errno_rm_tree(err: &crate::Error) -> E {
     }
 }
 
-// `rm` non-recursive unlink/rmdir fallback — narrower table; anything not
-// listed here falls through to EFAULT.
-//
-// `bun_sys::unlink`/`rmdir` yield a raw errno. Notably raw EPERM —
-// like EISDIR/ENOTDIR/ENOTEMPTY — intentionally falls through to EFAULT here.
-fn map_rm_errno_narrow(e: E) -> E {
-    match e {
-        E::EACCES => E::EACCES,
-        E::ELOOP | E::ENAMETOOLONG | E::ENOMEM | E::EROFS | E::EBUSY | E::ENOENT => e,
-        _ => E::EFAULT,
+/// What node reports for an `rm` that `errno` stopped.
+///
+/// Node's `validateRmOptions` (lib/internal/fs/utils.js) calls `lstat` before it removes
+/// anything, so a path that `lstat` cannot reach fails there, with that syscall. `rmSync` with
+/// `recursive` and `force` skips that `lstat`: `RmSync` (src/node_file.cc) returns when
+/// `symlink_status` finds nothing, and that is ENOTDIR as well as ENOENT.
+#[cold]
+fn rm_failed(path: &ZStr, args: &args::Rm, flavor: Flavor, errno: E) -> Maybe<ret::Rm> {
+    let from_rm = || Err(sys::Error::from_code(errno, sys::Tag::rm).with_path(args.path.slice()));
+    // The errors of a path lookup: for every other one, `lstat` finds the path.
+    if !matches!(errno, E::ENOTDIR | E::ELOOP | E::ENAMETOOLONG | E::EACCES) {
+        return from_rm();
     }
+    let Err(lstat_err) = sys::lstat(path) else {
+        return from_rm();
+    };
+    let lstat_errno = lstat_err.get_errno();
+    if flavor == Flavor::Sync && args.recursive && args.force {
+        return match lstat_errno {
+            E::ENOENT | E::ENOTDIR => Ok(()),
+            _ => from_rm(),
+        };
+    }
+    if lstat_errno == E::ENOENT && args.force {
+        return Ok(());
+    }
+    Err(sys::Error::from_code(lstat_errno, sys::Tag::lstat).with_path(args.path.slice()))
 }
 
 #[unsafe(no_mangle)]

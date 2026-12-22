@@ -21,6 +21,29 @@ test("ipc with json serialization still works when bun is parent and not the chi
   expect(await new Response(child.stderr).text()).toEqual("");
 });
 
+test.skipIf(!nodeExe())("says why it closes the channel of a node child under the default serialization", async () => {
+  const parentSource = `
+    const child = Bun.spawn({
+      cmd: [process.env.NODE_BIN, "-e", 'process.on("disconnect", () => process.exit(42)); process.send({ a: 1 });'],
+      stdio: ["ignore", "inherit", "inherit"],
+      ipc: message => console.log("message", message),
+    });
+    console.log("exit", await child.exited);
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", parentSource],
+    env: { ...bunEnv, NODE_BIN: nodeExe()! },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "exit 42\n",
+    stderr: `IPC message is not in Bun's "advanced" serialization format: it starts with byte 0.\n`,
+    exitCode: 0,
+  });
+});
+
 test.skipIf(!nodeExe())("receives a net.Socket handle from a node child and releases its descriptor", async () => {
   const parentSource = [
     `const net = require("node:net");`,

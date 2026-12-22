@@ -305,6 +305,8 @@ The `serialization` option controls the underlying communication format between 
 - `advanced`: (default) Bun serializes messages using the JSC `serialize` API, which supports cloning [everything `structuredClone` supports](https://developer.mozilla.org/en-US/docs/Web/API/Web_Workers_API/Structured_clone_algorithm). This does not support transferring ownership of objects.
 - `json`: Bun serializes messages using `JSON.stringify` and `JSON.parse`, which does not support as many object types as `advanced` does.
 
+With `json`, a message that is not valid JSON closes the channel. If the child sent it, the parent prints a warning. If the parent sent it, the child throws an uncaught `SyntaxError`.
+
 To disconnect the IPC channel from the parent process, call:
 
 ```ts

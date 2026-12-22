@@ -729,6 +729,12 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     hoist.decls.clear();
                 }
 
+                // `needs_wrapper_ref` saw that every value can be moved out, so its assignment can too.
+                if ast.wrapper_ref.is_empty() && c.redeclares_function_in_module(source_index) {
+                    (stmts.outside_wrapper_prefix).extend_from_slice(inner_stmts.slice());
+                    inner_stmts.truncate(0);
+                }
+
                 let inner_len = inner_stmts.len();
                 if inner_len > 0 {
                     // See the comment in needsWrapperRef for why the symbol

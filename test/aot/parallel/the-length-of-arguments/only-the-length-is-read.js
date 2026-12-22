@@ -29,7 +29,8 @@ class Below extends Made {
 }
 const holder = {
   method(a) {
-    return arguments.length * 10 + (a | 0);
+    // prettier-ignore
+    return (arguments).length * 10 + (a | 0);
   },
   get read() {
     return arguments.length;

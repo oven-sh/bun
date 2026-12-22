@@ -78,7 +78,9 @@ test("refused calls through call and apply are named and quoted as written", () 
     show("as an argument", () => String(f.call(null, 1)));
     show("the second of two in a line", () => [o.ok.call(null, 1), f.call(null, 2)]);
     show("over two lines", () => {
-      const r = f.call(null, 3);
+      // prettier-ignore
+      const r = f.call(
+        null, 3);
       behind++;
       return r;
     });

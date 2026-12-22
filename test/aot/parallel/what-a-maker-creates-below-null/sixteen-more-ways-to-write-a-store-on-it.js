@@ -162,7 +162,8 @@ function unicode() {
   r.ünï = 2;
   r.$ = 3;
   r._ = 4;
-  r.𝓐 = 5;
+  // prettier-ignore
+  r.\u{1d4d0} = 5;
   return r;
 }
 console.log("names beyond ASCII", show(unicode()));

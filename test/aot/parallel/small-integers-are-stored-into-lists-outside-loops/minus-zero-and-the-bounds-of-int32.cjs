@@ -79,7 +79,8 @@ var wholes = [
   parseFloat("7.0"),
   JSON.parse("3.0"),
   JSON.parse("[7.0]")[0],
-  hide(1) * 3,
+  // prettier-ignore
+  hide(1e0) * 3,
   Math.pow(hide(3), 1),
   Math.abs(hide(-3)),
   hide(6.5) - 3.5,

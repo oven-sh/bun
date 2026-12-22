@@ -97,7 +97,8 @@ show("a concatenation with a number", () => Buffer.from("n" + 1 + 2.5 + true + n
 show("a template without substitutions", () => Buffer.from(`a template \xe9`));
 show("a template of constants", () => Buffer.from(`${constString}/${1 + 1}`));
 show("a conditional on a constant", () => Buffer.from(true ? "taken" : "not taken"));
-show("a parenthesized literal with a cast", () => Buffer.from("cast" as string, "latin1" as BufferEncoding));
+// prettier-ignore
+show("a parenthesized literal with a cast", () => Buffer.from(("cast" as string), "latin1" as BufferEncoding));
 show("a method of a literal", () => Buffer.from("upper".toUpperCase()));
 show("a repeated literal", () => Buffer.from("ab".repeat(3), "utf16le"));
 show("String.fromCharCode of constants", () => Buffer.from(String.fromCharCode(0xd83d, 0x61)));

@@ -7,12 +7,9 @@ import * as http from "node:http";
 import * as zlib from "node:zlib";
 import * as workerThreads from "node:worker_threads";
 import * as performanceHooks from "node:perf_hooks";
+// prettier-ignore
 // @ts-ignore
-import nodeFetch, {
-  Headers as NodeFetchHeaders,
-  Request as NodeFetchRequest,
-  Response as NodeFetchResponse,
-} from "node-fetch";
+import nodeFetch, { Headers as NodeFetchHeaders, Request as NodeFetchRequest, Response as NodeFetchResponse } from "node-fetch";
 // @ts-ignore
 import * as undici from "undici";
 

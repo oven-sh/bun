@@ -7,11 +7,8 @@ function attempt(write) {
     return error.constructor.name;
   }
 }
-console.log(
-  attempt(() => Reflect.set(Object.prototype, "marker", 1)),
-  attempt(() => Reflect.deleteProperty(Object.prototype, "toString")),
-  attempt(() => Reflect.set(Array.prototype, "push", 1)),
-);
+// prettier-ignore
+console.log(attempt(() => Reflect.set(Object.prototype, "marker", 1)), attempt(() => Reflect.deleteProperty(Object.prototype, "toString")), attempt(() => Reflect.set(Array.prototype, "push", 1)));
 /* Output:
 false false false
 */

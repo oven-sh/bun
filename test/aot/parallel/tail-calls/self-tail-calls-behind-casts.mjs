@@ -21,7 +21,8 @@ const arrow = (n, a) => (n === 0 ? a : n % 2 === 1 ? arrow(n - 1, a) : /** @type
 function parentheses(n, a) {
   if (n === 0) return a;
   if (n % 2 === 1) return parentheses(n - 1, a);
-  return parentheses(n - 1, a + 1);
+  // prettier-ignore
+  return ((parentheses(n - 1, a + 1)));
 }
 for (const n of [0, 1, 2, 6, 7, 100])
   console.log(n, cast(n, 0), counter(n, 0), swapped(n, 1, 2), arrow(n, 0), parentheses(n, 0));

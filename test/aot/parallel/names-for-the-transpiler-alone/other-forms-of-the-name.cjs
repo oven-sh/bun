@@ -14,7 +14,8 @@ const say = (name, f) => {
 };
 say("an arm beside a list", () => require(flag === 2 ? ["bun:url"][0] : "bun:os"));
 say("a template with a constant", () => require(`bun:${"os"}`));
-say("in parentheses and asserted", () => require("bun:os"));
+// prettier-ignore
+say("in parentheses and asserted", () => require(("bun:os")));
 say("nullish", () => require(maybe ?? "bun:os"));
 say("and", () => require(flag && "bun:os"));
 say("resolve of one", () => require.resolve("bun:os"));

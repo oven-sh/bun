@@ -8,7 +8,8 @@ function f(v, from, step) {
 console.log(
   f(bytes, 0.0, 3.0),
   f(bytes, 6 / 2, 9 / 3),
-  f(bytes, 1, 4),
+  // prettier-ignore
+  f(bytes, 1e0, 4),
   f(bytes, -0, 3),
   f(bytes, 4294967296, 1),
   f(bytes, 9007199254740991, 1),

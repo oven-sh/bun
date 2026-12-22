@@ -37,7 +37,8 @@ function optional(o, keys) {
   for (const k of keys) {
     if (o?.hasOwnProperty(k)) n++;
     if (o.hasOwnProperty?.(k)) n += 100;
-    if (o.hasOwnProperty(k)) n += 10000;
+    // prettier-ignore
+    if ((o.hasOwnProperty)(k)) n += 10000;
   }
   return n;
 }

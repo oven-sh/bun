@@ -14,7 +14,6 @@ var First =
 var Second =
   @static.mark("by a member")
   class {};
-var Third =
-  @yield("in parentheses")
-  class {};
+// prettier-ignore
+var Third = @(yield("in parentheses")) class {};
 console.log(typeof First, typeof Second, typeof Third, log.join(", "));

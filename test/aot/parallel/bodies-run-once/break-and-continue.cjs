@@ -127,10 +127,10 @@
     eval("do { 5; } while (false)"),
     eval("1; do { continue; } while (0)"),
   );
-  do log.push("no block");
-  while (0);
-  do;
-  while (0);
+  // prettier-ignore
+  do log.push("no block"); while (0)
+  // prettier-ignore
+  do ; while (0)
   Promise.all([awaited(1), awaited(5), awaited(Promise.resolve(2))]).then(function (sums) {
     log.push(sums.join());
     console.log(log.join("\n"));

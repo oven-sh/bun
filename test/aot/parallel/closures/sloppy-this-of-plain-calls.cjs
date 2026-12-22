@@ -49,7 +49,8 @@ console.log(
     var f = function () {
       return this;
     };
-    return f() === globalThis && (0, f)() === globalThis && f() === globalThis;
+    // prettier-ignore
+    return f() === globalThis && (0, f)() === globalThis && (f)() === globalThis;
   })(),
 );
 var o = {

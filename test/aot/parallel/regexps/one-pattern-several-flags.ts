@@ -5,7 +5,8 @@ const make = [
   () => /a(b)?/y,
   () => /a(b)?/gy,
   () => /a(b)?/d,
-  () => /a(b)?/dg,
+  // prettier-ignore
+  () => /a(b)?/gd,
   () => /a(b)?/i,
   () => /a(b)?/gi,
   () => /a(b)?/u,

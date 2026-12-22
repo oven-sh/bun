@@ -1902,8 +1902,10 @@ const functions = {
   defaulted,
   inList,
   later,
-  immediately: function () {},
-  immediatelyArrow: () => {},
+  // prettier-ignore
+  immediately: (function () {}),
+  // prettier-ignore
+  immediatelyArrow: (() => {}),
   ofHost: Math.max,
   ofHostBound: Math.max.bind(null),
   constructor: Function.prototype,

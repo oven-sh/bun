@@ -11,7 +11,8 @@ const kind = read => {
 test("typeof a path that a name stands for", () => {
   console.log(
     kind(() => typeof config.flag),
-    kind(() => typeof config.flag),
+    // prettier-ignore
+    kind(() => typeof (config.flag)),
     kind(() => typeof FLAG),
     kind(() => typeof config.there),
   );

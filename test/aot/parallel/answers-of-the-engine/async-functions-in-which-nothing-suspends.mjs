@@ -131,7 +131,8 @@ try {
 } catch (error) {
   report(typeof error);
 }
-report(await { w: 3, usesThis }.usesThis());
+// prettier-ignore
+report(await ({ w: 3, usesThis }).usesThis());
 report(await new Holder(7).read());
 report((await Holder.make(8)).w);
 report(await counts(1, 2, 3));

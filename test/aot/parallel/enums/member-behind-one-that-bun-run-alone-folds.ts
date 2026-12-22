@@ -32,7 +32,8 @@ enum E3 {
 }
 show("E3", E3, [E3.First, E3.Next, E3.Last]);
 enum E4 {
-  First = "a".length,
+  // prettier-ignore
+  First = ("a").length,
   Next,
   Last = Next + 1,
 }

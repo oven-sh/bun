@@ -414,7 +414,10 @@ impl Check<'_, '_> {
             Kind::Element(element) => {
                 self.reader.mark(10 + element.kind as u8);
                 self.reader.name(b"", element.name);
-                match (element.multipart_this_attribute, element.this) {
+                match (
+                    element.multipart_this_attribute,
+                    element.this.map(|it| it.expression),
+                ) {
                     (Some(this_span), _) => self.span(this_span),
                     // `this={"a"}` is the same as `this="a"`, unless the text would mean something other than the
                     // string.
@@ -778,7 +781,9 @@ fn signature(
     sensitivity: HtmlWhitespaceSensitivity,
 ) -> Option<(Signature, u32)> {
     let text = super::trimmed(text);
-    let tree = parsers.tree_of(text).ok()?;
+    let tree = parsers
+        .tree_of(text, 0, super::parser::ReadFor::Formatting)
+        .ok()?;
     let mut check = Check {
         tree: &tree,
         text,

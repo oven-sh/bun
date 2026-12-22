@@ -497,6 +497,8 @@ describe.concurrent.skipIf(!isLinux || isMusl || !cc)(
     // VM's entropy cache. More than 256 bytes is one RAND_bytes call per call.
     it("small sync randomBytes and randomFillSync do not call RAND_bytes per iteration", async () => {
       const RESEED_INTERVAL = 4096;
+      const DIRECT = 4 * RESEED_INTERVAL;
+      const CACHED = 16 * RESEED_INTERVAL;
       const script = `
         const { statSync } = require("fs");
         const c = require("crypto");
@@ -512,8 +514,8 @@ describe.concurrent.skipIf(!isLinux || isMusl || !cc)(
         const view = new DataView(new ArrayBuffer(16));
         const buf256 = Buffer.alloc(256);
         const buf257 = Buffer.alloc(257);
-        const cached = ${16 * RESEED_INTERVAL};
-        const direct = ${4 * RESEED_INTERVAL};
+        const cached = ${CACHED};
+        const direct = ${DIRECT};
         console.log(JSON.stringify({
           control: {
             randomUUID: reseedsDuring(direct, () => c.randomUUID({ disableEntropyCache: true })),
@@ -547,17 +549,21 @@ describe.concurrent.skipIf(!isLinux || isMusl || !cc)(
         exitCode: 0,
       });
       const { control, cached } = JSON.parse(stdout);
-      // Each control makes one RAND_bytes call per iteration, so it must reseed
-      // 4 times. Fewer means the interposer does not see the reseeds, or that
-      // more than 256 bytes came from the cache.
-      expect(Object.entries(control).filter(([, reseeds]) => reseeds < 4)).toEqual([]);
-      // A cached row runs 4 times as many iterations as a control. With one
-      // RAND_bytes call per iteration it makes 4 times as many getrandom calls.
-      // From the cache, the 256-byte row makes an eighth of that and the
-      // 16-byte rows make less. The limit is relative because BoringSSL calls
-      // getrandom on each RAND_bytes call where it has no fork detection.
-      const limit = (control.randomUUID * 4) / 2;
-      expect(Object.entries(cached).filter(([, reseeds]) => reseeds >= limit)).toEqual([]);
+      // Where BoringSSL has no fork detection, it calls getrandom on each
+      // RAND_bytes call and not only on a reseed. The limits follow the mode
+      // that randomUUID({ disableEntropyCache: true }) shows.
+      const perCall = control.randomUUID >= DIRECT / 2;
+      // Each control makes one RAND_bytes call per iteration: DIRECT getrandom
+      // calls, or 4 reseeds. Fewer means the interposer does not see them, or
+      // that more than 256 bytes came from the cache.
+      const floor = perCall ? DIRECT / 2 : 4;
+      expect(Object.entries(control).filter(([, calls]) => calls < floor)).toEqual([]);
+      // With one RAND_bytes call per iteration a cached row makes CACHED
+      // getrandom calls, or 16 reseeds. From the cache, the 256-byte row makes
+      // an eighth of that and the 16-byte rows make less. A thread that starts
+      // during a loop seeds its own DRBG, so allow a few.
+      const limit = perCall ? CACHED / 2 : 8;
+      expect(Object.entries(cached).filter(([, calls]) => calls >= limit)).toEqual([]);
     });
   },
 );

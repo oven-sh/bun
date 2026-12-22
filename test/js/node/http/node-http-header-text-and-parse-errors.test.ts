@@ -107,6 +107,10 @@ function codeThrownBy(action: () => unknown) {
   }
 }
 
+function withTexts(texts: { toString: string; valueOf: string }): any {
+  return { toString: () => texts.toString, valueOf: () => texts.valueOf };
+}
+
 function counter(): any {
   let count = 0;
   return { toString: () => String(++count) };
@@ -145,6 +149,50 @@ describe.each([
       message.end();
     });
     expect(valuesOf(wire, "x-a")).toEqual(["a c"]);
+  });
+
+  // A response with a native handle sends toString(). The others send valueOf(), like Node.
+  const sentAs = (sent: string, other: string) =>
+    wireOf === wireOfResponse
+      ? withTexts({ toString: sent, valueOf: other })
+      : withTexts({ toString: other, valueOf: sent });
+
+  test.each([
+    ["chunked", "identity", "2\r\nok\r\n0\r\nx-a: a\r\n\r\n"],
+    ["identity", "chunked", "ok"],
+  ])("the body is framed by the Transfer-Encoding that is sent: %s", async (sent, other, body) => {
+    for (const value of [sentAs(sent, other), [sentAs(sent, other)]]) {
+      const wire = await wireOf(message => {
+        message.setHeader("Transfer-Encoding", value);
+        message.addTrailers({ "x-a": "a" });
+        message.end("ok");
+      });
+      expect(valuesOf(wire, "Transfer-Encoding")).toEqual([sent]);
+      expect(wire.slice(wire.indexOf("\r\n\r\n") + 4)).toBe(body);
+    }
+  });
+
+  test("strictContentLength compares with the Content-Length that is sent", async () => {
+    const wire = await wireOf((message: any) => {
+      message.strictContentLength = true;
+      message.setHeader("Content-Length", sentAs("2", "5"));
+      message.end("ok");
+    });
+    expect(valuesOf(wire, "Content-Length")).toEqual(["2"]);
+    expect(wire).toEndWith("\r\n\r\nok");
+  });
+
+  test("strictContentLength refuses a body that is not of the Content-Length that is sent", async () => {
+    let code: unknown;
+    await wireOf((message: any) => {
+      message.strictContentLength = true;
+      message.setHeader("Content-Length", sentAs("5", "2"));
+      message.flushHeaders();
+      code = codeThrownBy(() => message.end("ok"));
+      message.strictContentLength = false;
+      if (code) message.end("hello");
+    });
+    expect(code).toBe("ERR_HTTP_CONTENT_LENGTH_MISMATCH");
   });
 
   test("lenient validation applies to elements added later", async () => {
@@ -225,6 +273,53 @@ describe.each([
     const wire = await wireOf(message => message.setHeader("content-disposition", [value]).end("ok"));
     expect(valuesOf(wire, "content-disposition")).toEqual([value]);
   });
+});
+
+test.each([
+  ["transfer-encoding", "chunked", "identity", 2],
+  ["transfer-encoding", "identity", "chunked", 1],
+  ["connection", "keep-alive", "close", 2],
+  ["connection", "close", "keep-alive", 1],
+])("an emitted connection is kept or closed by the %s that is sent: %s", async (name, sent, other, responses) => {
+  for (const [value, uniqueHeaders] of [
+    [withTexts({ valueOf: sent, toString: other }), []],
+    [[withTexts({ valueOf: sent, toString: other })], []],
+    [[withTexts({ valueOf: other, toString: sent })], [name]],
+    [Object.assign([sent], { valueOf: () => other }), [name]],
+  ]) {
+    const server = http.createServer({ uniqueHeaders }, (req, res) => {
+      if (req.url === "/first") res.setHeader(name, value);
+      res.end("ok");
+    });
+    const listener = net.createServer(socket => server.emit("connection", socket));
+    const wire = await exchange(listener, client => {
+      client.write("GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    });
+    expect(valuesOf(wire, name)).toEqual([sent]);
+    expect(wire.match(/HTTP\/1\.1 200/g)).toHaveLength(responses);
+  }
+});
+
+test.each([
+  ["chunked", "identity", undefined],
+  ["identity", "chunked", "ERR_HTTP_TRAILER_INVALID"],
+])("a Trailer header is checked against the Transfer-Encoding that is sent: %s", (sent, other, expected) => {
+  const res = new http.ServerResponse({ method: "GET", httpVersionMajor: 1, httpVersionMinor: 1, headers: {} } as any);
+  res.setHeader("Transfer-Encoding", withTexts({ valueOf: sent, toString: other }));
+  res.setHeader("Trailer", "x-a");
+  expect(codeThrownBy(() => res.writeHead(200))).toBe(expected);
+});
+
+test("a request does not convert its Content-Length again after sending it", async () => {
+  const wire = await wireOfRequest((req: any) => {
+    let length = 2;
+    req.strictContentLength = true;
+    req.setHeader("content-length", { toString: () => "2", valueOf: () => length++ });
+    req.flushHeaders();
+    req.end("ok");
+  });
+  expect(valuesOf(wire, "content-length")).toEqual(["2"]);
+  expect(wire).toEndWith("\r\n\r\nok");
 });
 
 test("a header value of an informational response becomes a string once", async () => {

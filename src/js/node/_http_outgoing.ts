@@ -702,7 +702,8 @@ function storeHeader(self, state, key, value, validate, lenient, canChange) {
     text = replaceInvalidHeaderChars(text, lenient, isContentDispositionField(key) && !!self._contentLength);
   }
   state.header += key + ": " + text + "\r\n";
-  matchHeader(self, state, key, value);
+  // Node always passes `value`, but an object can convert to another text the second time.
+  matchHeader(self, state, key, canChange ? text : value);
 }
 
 function matchHeader(self, state, field, value) {

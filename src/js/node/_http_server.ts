@@ -264,7 +264,7 @@ function strictContentLength(response, hadHeader, fromEnd) {
     !response.hasHeader("transfer-encoding")
   ) {
     if (typeof contentLength !== "number") {
-      contentLength = +contentLength;
+      contentLength = +($isObject(contentLength) ? String(contentLength) : contentLength);
       if (NumberIsNaN(contentLength)) {
         return;
       }
@@ -2990,6 +2990,17 @@ function destroyNow(socket) {
   if (!http.closed) setImmediate(closeHandle, http);
 }
 
+// renderNativeHeaders() writes an object by its toString(). _storeHeader() uses `+`, which prefers valueOf().
+function isSentAsChunked(response, value) {
+  if (!$isObject(value) || response[kHandle]) return chunkExpression.test(String(value));
+  if (!$isArray(value)) return chunkExpression.test("" + value);
+  if (response[kUniqueHeaders]?.$has("transfer-encoding")) return chunkExpression.test("" + value.join("; "));
+  for (let i = 0; i < value.length; i++) {
+    if (chunkExpression.test("" + value[i])) return true;
+  }
+  return false;
+}
+
 // Node validates the `Trailer` header inside _storeHeader, after the body framing has
 // been decided, so `this.chunkedEncoding` is already set. Bun frames the body in uWS
 // and never sets `response.chunkedEncoding`, so reproduce Node's decision here.
@@ -3000,7 +3011,7 @@ function willBeChunked(response) {
   const outHeaders = response[kOutHeaders];
   const te = outHeaders !== null ? outHeaders["transfer-encoding"] : undefined;
   if (te !== undefined) {
-    return chunkExpression.test(String(te[1]));
+    return isSentAsChunked(response, te[1]);
   }
   if (outHeaders !== null && outHeaders["content-length"] !== undefined) return false;
   if (response._hasBody === false) return false;
@@ -3015,7 +3026,7 @@ function bodyEndsAtClose(response) {
   if (outHeaders !== null) {
     if (outHeaders["content-length"] !== undefined) return false;
     const te = outHeaders["transfer-encoding"];
-    if (te !== undefined) return !chunkExpression.test(String(te[1]));
+    if (te !== undefined) return !isSentAsChunked(response, te[1]);
     if (outHeaders["trailer"] !== undefined) return response._removedTE;
   }
   return response._removedTE && (response._removedContLen || typeof response._contentLength !== "number");

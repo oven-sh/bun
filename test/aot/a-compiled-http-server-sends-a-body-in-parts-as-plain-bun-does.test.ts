@@ -27,6 +27,7 @@ const handlers = [
   `res.writeHead(404, "Nothing here", { "content-length": "3" }); res.write("abc"); res.end();`,
   `res.writeHead(304, { "content-length": "3" }); res.write("abc"); res.end();`,
   `res.setHeader("content-length", 3); res.setHeader("set-cookie", ["a=1", "b=2"]); res.write("abc"); res.end();`,
+  `res.strictContentLength = true; res.setHeader("content-length", { toString: () => "3", valueOf: () => 5 }); res.write("abc"); res.end();`,
   `const v = ["a"]; res.setHeader("x-a", v); v.push("b\\x01c"); res.write("abc"); res.end();`,
   `res.writeHead(200, { "content-length": "3", "connection": "close" }); res.write("abc"); res.end();`,
   `res.writeHead(200); res.write("chunk"); res.end();`,

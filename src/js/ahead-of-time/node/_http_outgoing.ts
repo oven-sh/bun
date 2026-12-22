@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_outgoing.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c4e6c67f652db8415b770075fb2973c9495822a433609713ed8c739b5c3a52b7.
+// Written against that file with the SHA-256 32165151604be4c2a7a2f99e463a1e8956fe0b11b38160b409e77c2f432caaa3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_outgoing"
@@ -903,7 +903,8 @@ function storeHeader(
     text = replaceInvalidHeaderChars(text, lenient, isContentDispositionField(key) && !!self._contentLength);
   }
   state.header += key + ": " + text + "\r\n";
-  matchHeader(self, state, key, value);
+  // Node always passes `value`, but an object can convert to another text the second time.
+  matchHeader(self, state, key, canChange ? text : value);
 }
 
 function matchHeader(

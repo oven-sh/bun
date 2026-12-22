@@ -462,7 +462,7 @@ public:
         for (R at = o + 4; at < o + PAGE_OF(o)->size; at += 4) if (R word = UNTYPED(R, R_P(at)); word && cell_with(word) == word && !is_idle(R_P(o), R_P(at))) roots.add({ at, word });
     }
     auto add = [&](auto p) { if ((V)p >= HEAP && V_is_ref((V)p)) need(cell_with((V)p), "the runtime has a free cell", (V)p), roots.add({ 0, start_of_cell((V)p) }); };
-    for (V v : { context_handle, module_errors, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);
+    for (V v : { context_handle, module_errors, withheld_values, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);
     if (!the_bridge) return;
     for (auto& entry : BRIDGE.long_strings) add(entry.string);
     for (auto& member : BRIDGE.members) add(member.handle);

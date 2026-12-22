@@ -610,18 +610,70 @@ describe.concurrent.skipIf(!hasTier || isASAN)("declarations that the build eval
     }
   });
 
-  test("verifying finds a variable that is read before its only assignment", async () => {
+  test("a variable has no value until its module is past the statements that are left", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `
+        try { require("./late.js"); } catch (show) { show(); }
+        require("./other.js");`,
+      "other.js": `
+        export let level;
+        const before = process.env.COLOR && level;
+        level = Math.sqrt(2);
+        setImmediate(() => console.log(before, level));`,
+      "late.js": `
+        export let names, options, first, last;
+        const show = () => console.log(JSON.stringify({ names, options, first, last }));
+        const showIfColored = () => process.env.COLOR && show();
+        const failIfColored = () => { if (process.env.COLOR) throw show; };
+        const a = showIfColored();
+        options = { level: "debug" };
+        const b = showIfColored();
+        names = "a b".split(" ").map(name => ({ name }));
+        [first] = "c d".split(" ");
+        const c = require("./other.js");
+        const d = failIfColored();
+        last = first.repeat(2);
+        show();`,
+    });
+    const profile = ["--profile", `${directory}/profile`];
+    await build(directory, ...SEALED, "--record", profile[1]);
+    await run([join(`${directory}`, "main")]);
+    for (const flags of [[], profile, [...profile, "--verify-prebuilt"]]) {
+      await build(directory, ...SEALED, ...flags);
+      await agrees(directory);
+      expect(await left(directory)).not.toContainAnyKeys(["names", "options", "first", "last", "level"]);
+    }
+  });
+
+  test("the value that a variable has yet to get survives a collection of the build's heap", async () => {
     using directory = tempDir("bun-static-prebuilt", {
       "main.js": `require("./late.js");`,
       "late.js": `
-        let names, options;
-        const show = () => [process.env.COLOR, names?.length, options?.level].join();
-        const before = show();
+        const collect = () => { for (let n = 0; n < 50; n++) Bun.gc(true); };
+        const collected = collect();
+        export const late = Array.from({ length: 50 }, (_, n) => ({ n }));
+        collect();
+        console.log(late.length, late[7].n);`,
+    });
+    const exe = join(`${directory}`, "main");
+    const command = [bunExe(), join(import.meta.dir, "../cli.ts"), exe + ".js", "-o", exe, ...SEALED];
+    expect(await run(command, { BUN_STATIC_INSPECT: "1" })).toMatchObject({ exitCode: 0 });
+    for (const seed of "12345678")
+      expect(await run([exe], { BUN_STATIC_INSPECT: seed })).toEqual({ stdout: "50 7\n", stderr: "", exitCode: 0 });
+  });
+
+  test("verifying finds a variable that is read around a cycle before its only assignment", async () => {
+    using directory = tempDir("bun-static-prebuilt", {
+      "main.js": `require("./late.js");`,
+      "early.js": `import { show } from "./late.js"; export const before = show();`,
+      "late.js": `
+        import { before } from "./early.js";
+        var names, options;
+        export function show() { return [process.env.COLOR, names?.length, options?.level].join(); }
+        options = { level: "debug" };
         names = "a b".split(" ").map(name => name + name);
         const kept = "c d".split(" ").map(name => name + name);
-        console.log(before, show(), kept.length);
-        options = { level: "debug" };
-        console.log(show());`,
+        console.log(before, show(), kept.length);`,
     });
     for (const flag of ["--record", "--profile"]) {
       await build(directory, ...SEALED, flag, `${directory}/profile`);

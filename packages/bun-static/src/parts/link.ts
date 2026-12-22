@@ -798,9 +798,16 @@ export class Linker {
     const differing = unsteady?.length
       ? findUnsteady(unsteady, whereabouts, this.#declarations(), this.front.source)
       : [];
+    const declared: number[] = [];
+    for (const [name, top] of variables) {
+      const after = top.kind === "lazy" ? top.after : top.kind === "variable" && !top.isAssigned && [0, 0];
+      const address = after && variableAt(name, top);
+      if (address) declared.push(address, ...after);
+    }
     return {
       frames: this.#frames,
       modules: graph.length,
+      declared,
       zones: this.#profile && this.#savesPages ? this.#zones : [],
       unsteady: differing.flatMap(d => d.address || []),
       stores: wordsOfStores(await this.front.stores, at, variableAt),

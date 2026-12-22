@@ -105,7 +105,12 @@ struct Prebuild {
   struct Path { u32 target; B is_doubtful; R at; std::span<const Key> keys; };
   // Each has its number of keys in front of those.
   WTF::Vector<u32> paths;
-  struct Module { B was_run, has_code, is_held_up, has_left, alters; u32 start, end; WTF::Vector<R> unfinished; };
+  // Where a module may let other code run: at a step, or at an import if that is 0.
+  struct Pause { u32 step, time, progress; };
+  // As "declared" of a Plan.
+  struct Declared { R at; u32 module, progress; };
+  WTF::Vector<Declared> declared;
+  struct Module { B was_run, has_code, is_held_up, has_left, alters; u32 start, end; WTF::Vector<R> unfinished; WTF::Vector<Pause> pauses; };
   WTF::Vector<Module> modules;
   WTF::Vector<P> of_system;
   u32 step, kind, module;
@@ -127,6 +132,7 @@ struct Prebuild {
   // For one that records: the initializers and variables that are still to be guessed at, and all that another build will evaluate.
   B is_guessing;
   std::span<std::pair<u32, u32>> guesses;
+  // With 1 added, it also has the variables that are withheld.
   HashSet<R> built;
 };
 static Prebuild* prebuild;
@@ -526,14 +532,20 @@ static void verify_end(u32 module) { if (UNLIKELY(program.prebuilt == VERIFIES))
 static void verify_exit(void) {
   if (UNLIKELY(program.prebuilt == VERIFIES)) for (const char* name : prebuild->running.values()) report_mismatch(name, "did not throw or exit");
 }
+RARE void note_pause(u32 step, u32 module) {
+  if (module) prebuild->modules[module].pauses.append({ step, (u32)prebuild->history.size(), PROGRESS(module).steps });
+}
 // Whether a statement has to run. "at" is a variable that says if the build has run it.
 static V part_step(V at, V kind, V module) {
-  if (UNLIKELY(is_prebuilding)) return UNTYPED(V, at) = boolean(begin_step(at, kind, module));
+  if (UNLIKELY(is_prebuilding)) return note_pause(at, module), UNTYPED(V, at) = boolean(begin_step(at, kind, module));
   if (UNLIKELY(program.prebuilt == VERIFIES)) verify_step(module, at);
-  return note_start(at), boolean(UNTYPED(V, at) != boolean(true));
+  return note_start(at), boolean(UNTYPED(V, at) != boolean(true) && (hand_over(module), true));
 }
 // Between two steps, a module may import another.
-static V part_end_step(V module) { return verify_end(module), UNLIKELY(is_prebuilding) && (end_step(), prebuild->modules[module].has_code = true); }
+static V part_end_step(V module) {
+  if (LIKELY(!is_prebuilding)) return verify_end(module), hand_over(module), 0;
+  return end_step(), note_pause(0, module), prebuild->modules[module].has_code = true;
+}
 
 static void note_variable(R at, const Prebuild::Variable& variable, B is_own) {
   auto& b = *prebuild;
@@ -573,9 +585,10 @@ static V part_noting_reveal(V at) {
   if (UNTYPED(V, at) == HOLE) note_start(at);
   return part_reveal(at);
 }
-// With the build's memory, a variable that has no value yet would have had one.
+// With the build's memory, a variable that has no value yet would have had one, unless it is withheld.
 RARE void note_early_use(R at) {
   if (is_prebuilding) leave_step("reads", at);
+  if (prebuild->built.contains(at + 1)) return;
   if (auto name = prebuild->expected.take(at).second) report_mismatch(name, "had another value");
 }
 static V part_at_run_time(V at) { return UNLIKELY(prebuild) ? (note_early_use(at), 0) : 0; }
@@ -612,6 +625,37 @@ static void prebuild_module(u32 n) {
   b.modules[n].start = b.history.size();
   if (PROGRESS(n).steps = 2; *MODULE(n)) generated<V>(*MODULE(n));
   end_step(), finish_variables(n), b.modules[n].end = b.history.size();
+}
+// A statement that is left may look at a variable that its module sets later, or throw. So that only gets its value once a run is past the statement.
+// Returns those variables.
+static WTF::Vector<R> withhold_variables(void) {
+  auto& b = *prebuild;
+  for (auto& module : b.modules) module.pauses.removeAllMatching([](auto& pause) { return pause.step && UNTYPED(V, R_P(pause.step)) == boolean(true); });
+  WTF::Vector<std::tuple<u32, u32, R>> all;
+  for (auto [at, module, progress] : b.declared) {
+    auto variable = b.variables.get(at);
+    auto& pauses = b.modules[module = module ?: variable.module].pauses;
+    u32 before = std::ranges::partition_point(pauses, [&](auto& pause) { return progress ? pause.progress < progress : pause.time <= variable.time; }) - pauses.begin();
+    if (before && b.lists_digests) dprintf(2, "built %u\n", at + 1);
+    else if (before && b.variables.contains(at)) all.append({ module, before, at });
+  }
+  if (all.isEmpty()) return {};
+  std::ranges::sort(all);
+  array_reserve(V_P(withheld_values = new_list(0)), all.size(), 8);
+  WTF::Vector<R> words(b.modules.size(), [](size_t) { return 0; });
+  for (u32 n = 0; n < all.size();) {
+    u32 module = std::get<0>(all[n]);
+    words[module] = words.size();
+    // The end of the module is the last one.
+    for (u32 pause = 0; pause <= b.modules[module].pauses.size(); pause++, words.append(0))
+      for (; n < all.size() && all[n] < std::tuple(module, pause + 1, 0u); n++) {
+        V value = part_push(withheld_values, b.variables.get(std::get<2>(all[n])).value);
+        words.appendList({ std::get<2>(all[n]), (R)value, (R)(value >> 32) });
+      }
+  }
+  std::ranges::copy(words, withheld = (R*)malloc(words.sizeInBytes()));
+  for (R& start : std::span(withheld, b.modules.size())) if (start) start = P_R((P)(withheld + start));
+  return all.map([](auto& entry) { return std::get<2>(entry); });
 }
 // A module is finished if nothing is left of it or of its imports.
 static void prune_modules(void) {
@@ -685,6 +729,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   auto& b = *(prebuild = new Prebuild {});
   b.lists_digests = next();
   while (R at = next()) b.unsteady.add(at);
+  while (R at = next()) b.declared.append({ at, next(), next() });
   b.modules.fill({}, next());
   pure_natives = new WTF::Vector<u32>(next(), [&](size_t) { return next(); });
   WTF::Vector<std::pair<u32, u32>> plan, stretches;
@@ -715,6 +760,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   if (!b.is_trying) drop_spare(), check_finals();
   if (b.lists_digests && !b.is_trying)
     for (auto& step : b.history) if (step.has_run && UNTYPED(V, R_P(step.at)) == boolean(true)) dprintf(2, "digest %u 0\n", step.at);
+  if (!b.is_trying && b.lists_digests) withhold_variables();
   if (parts.lane) {
     if (b.is_trying || b.shared->starts_over) _exit(0);
     for (auto& step : b.history) if (step.has_run && UNTYPED(V, R_P(step.at)) == boolean(true)) dprintf(2, "built %u\n", step.at);
@@ -735,6 +781,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     if (at != variable.value) STORED(R_P(at)) = variable.value;
     if (variable.is_shared) dprintf(2, "shared %u\n", at);
   }
+  auto unset = withhold_variables();
   prune_modules();
   forget_yarr();
   // Nothing on the desk is kept. A buffer of text in this heap would be at a fixed address.
@@ -745,6 +792,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   if (zones && !zones->are_planned() && state.used_pages * PAGE > MIN_ZONED) zones->plan(), b.shared->starts_over = true, _exit(0);
   purge();
   end_tracing();
+  for (R at : unset) UNTYPED(V, R_P(at)) = HOLE;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page);
   // The file need not have the pages that only garbage has used.
   while (page_top > FIRST_PAGE + 1 && page_state[page_top - 1] == CLEAN) page_top--;

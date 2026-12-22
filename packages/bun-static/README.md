@@ -220,8 +220,8 @@ The same goes for built-ins. A declaration is left if it uses a built-in module 
 settings (`inspect`), or a global that the program assigns by name (`Date.now = f`).
 It does not see other changes, such as one to a prototype, nor an asynchronous context.
 
-A variable has its value from the start, also for code that reads it too early, which breaks the rule as well. A bundle does not tell `let log; start(); log = new Logger()`
-from a declaration, so with the bundler's semantics a variable's only assignment counts as one if it is a statement of a module, unless the value is `true`.
+Code that reads a variable before its declaration may see its value already, which breaks the rule as well. So may code that, around a cycle, reads one
+before the first statement of its module. A later assignment is not seen early otherwise, so `let log; start(); log = new Logger()` is fine.
 
 A few differences give no error in any build:
 

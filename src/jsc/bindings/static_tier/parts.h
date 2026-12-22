@@ -405,6 +405,16 @@ static V part_initialized(V subject) { return state.counting.cause == subject &&
 #define MODULE(n) ((u32*)R_P(((R*)R_P(parts.modules))[n]))
 #define EACH_IMPORT(other, n) for (const u16* at = (u16*)(MODULE(n) + 1); u32 other = next_import(at);)
 INLINE u32 next_import(const u16*& at) { return LIKELY(*at != 0xffff) ? *at++ : +UNTYPED(u32, (at += 3) - 2); }
+// By module, what is left of its list from "withhold_variables", or 0. Each pause has pairs of an address and a value, up to a 0.
+static R* withheld;
+// Only for a collection of the build's heap, which does not look there.
+[[gnu::used]] static V withheld_values;
+OUTLINE void hand_over(u32 module) {
+  if (!withheld || !withheld[module]) return;
+  const R* at = (R*)R_P(withheld[module]);
+  for (; *at; at += 3) UNTYPED(V, R_P(*at)) = +UNTYPED(V, at + 1);
+  withheld[module] = P_R((P)(at + 1));
+}
 static V run_module(V n) {
   if (PROGRESS(n).has_failed) return throw_counted(ELEMENT(module_errors, n));
   if ((u64)__builtin_frame_address(0) < STACK_BOTTOM + STACK_GUARD) return overflow_counted(0);
@@ -414,7 +424,7 @@ static V run_module(V n) {
   const Progress* all = &PROGRESS(0);
   EACH_IMPORT(other, n) if (UNLIKELY(std::bit_cast<u32>(all[other]) - 1 >= ALL_STEPS) && (run_module(other), *throwing)) break;
   if (!*throwing && (PROGRESS(n).steps = *module ? 2 : ALL_STEPS, *module)) note_start(n), generated<V>(*module), part_initialized(n), verify_end(n);
-  if (!*throwing) return 0;
+  if (!*throwing) return hand_over(n), 0;
   if (!module_errors) module_errors = new_list(0);
   resize(V_P(module_errors), i64_max(LEN(module_errors), n + 1));
   return PROGRESS(n).has_failed = true, part_store(P_V(DATA(module_errors)) + 8 * n, UNTYPED(V, R_P(parts.thrown)));

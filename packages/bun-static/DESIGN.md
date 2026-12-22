@@ -1038,6 +1038,8 @@ evaluator to agree with. Each top-level statement is a step, with a variable tha
 - **Stores that are left** cannot be tried. `stores.ts` lists the paths that each statement may store to, as data for the build. After a pass, `StaleSteps` resolves those to objects, and
   leaves the steps that have used a variable which leads to one. It knows what they have declared and changed, so one more pass is enough.
   A parameter has a bounded summary of the paths that are stored to. Methods and closures are found in the build's heap, and what they store to is "exposed" to every statement that is left.
+- **Withheld variables.** In the bundler's wrapper of a module, a variable's only assignment looks like a declaration, but a statement before it may test the variable.
+  So those that follow a statement that is left start as holes, and a run copies in their values as it gets past each such statement (`withhold_variables`, `hand_over`).
 - **What is kept.** The image's data replaces the original. The heap is mapped from the file, takes no new objects, and is left out of
   collections but for its weak tables. The changed words of `State` and of the runtime's variables are copied. Those are in
   sections of their own, and `malloc` uses the heap during the build. A word that points at other memory fails the build.

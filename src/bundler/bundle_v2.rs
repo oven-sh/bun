@@ -4393,8 +4393,9 @@ pub mod bv2_impl {
                     }
                 }
 
-                // The output path of a copied file -> its output file and its module.
-                let mut copied: bun_collections::StringHashMap<(u32, usize)> = Default::default();
+                // The output path of a copied file -> its output file, unless the path is too long, and its module.
+                let mut copied: bun_collections::StringHashMap<(Option<u32>, usize)> =
+                    Default::default();
                 for (index, mut template) in templates {
                     let loader = loaders[index];
                     {
@@ -4420,6 +4421,9 @@ pub mod bv2_impl {
                         {
                             // An executable reads the loader of an embedded file when it runs.
                             if !is_executable || loaders[other] == loader {
+                                let Some(output_file) = output_file else {
+                                    continue;
+                                };
                                 // The manifest of a page lists the copies of the modules in its own graph.
                                 if targets[index] == Target::Browser
                                     && targets[other] != Target::Browser
@@ -4434,7 +4438,6 @@ pub mod bv2_impl {
                             template.placeholder.hash = Some(template.content_hash(!content_hash));
                             output_path = print(&template);
                         }
-                        copied.put(&output_path, (additional_output_files.len() as u32, index));
                         let source = &mut sources[index];
 
                         if opens_output_paths
@@ -4444,9 +4447,12 @@ pub mod bv2_impl {
                                 &output_path,
                             )
                         {
+                            copied.put(&output_path, (None, index));
                             has_unusable_output_path = true;
                             continue;
                         }
+                        let output_file = additional_output_files.len() as u32;
+                        copied.put(&output_path, (Some(output_file), index));
 
                         // Hand the existing `source.contents` buffer to the
                         // OutputFile — no copy: move the contents

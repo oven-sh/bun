@@ -3391,6 +3391,30 @@ describe.concurrent("Bun.build with a path longer than the path buffer", () => {
     ).toEqual({ stdout: "false [ true ]\n", stderr: "", exitCode: 0 });
   });
 
+  test.each([false, true])(
+    "fails the build once for an asset that a page shares with the server, with splitting: %p",
+    async splitting => {
+      expect(
+        await run(`
+          const build = await Bun.build({
+            entrypoints: ["/server.js"],
+            files: {
+              "/server.js": 'import page from "./page.html"; import icon from "./icon.png"; console.log(page, icon);',
+              "/page.html": '<img src="./icon.png">',
+              "/icon.png": "icon",
+            },
+            target: "bun",
+            splitting: ${splitting},
+            naming: { asset: long + "/[name]-[hash].[ext]" },
+            outdir: "out",
+            throw: false,
+          });
+          console.log(build.success, build.logs.map(log => /^Output path for .*icon.png" is too long/.test(log.message)));
+        `),
+      ).toEqual({ stdout: "false [ true ]\n", stderr: "", exitCode: 0 });
+    },
+  );
+
   test("fails the build when compile.outfile is too long", async () => {
     const { stdout, stderr, exitCode } = await run(`
       const build = await Bun.build({

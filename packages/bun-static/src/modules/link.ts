@@ -656,7 +656,7 @@ class ModuleLinker {
     );
     for (const [module, twin] of this.#twins) {
       const k = this.#numbers.get(module);
-      if (twin === file && this.#live.has(module)) out.add(`if (!__runsAs(${k}, ${n})) return __loadNow(${k});\n`);
+      if (twin === file && this.#live.has(module)) out.add(`if (!__runsAs(${n}, ${n})) return __loadNow(${k});\n`);
     }
     if (data && !isModule(file)) out.add(`module.exports = ${data}(${file.isOwn});`);
     else if (isModule(file)) {
@@ -836,7 +836,7 @@ class ModuleLinker {
       let body = isWrapped(file) && names.nameFor(file, "init");
       const twin = this.#twins.get(file)!;
       if (body && live.has(twin))
-        body = `() => void (__runsAs(${n}, ${n}) ? ${body}() : ${names.nameFor(twin, "require")}())`;
+        body = `() => void (__runsAs(${this.#numbers.get(twin)}, ${n}) ? ${body}() : ${names.nameFor(twin, "require")}())`;
       const steps = [makes.get(file), linkOf(file)].map(text => (text ? `(__isGone) => {\n${text}\n}` : "void 0"));
       const run =
         body && file.awaits

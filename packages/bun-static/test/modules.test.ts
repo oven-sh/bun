@@ -71,6 +71,18 @@ const PROGRAMS: Record<string, Record<string, string>> = {
     "node_modules/setup/stated.cjs": `console.log("stated of a package");`,
     "node_modules/setup/required.cjs": `console.log("required of a package");`,
   },
+  "an imported .cjs file without exports runs again once it has left require.cache": {
+    "main.mjs": `import "./own.cjs"; import "setup/index.cjs"; import reload from "./reload.cjs";
+      for (const drops of [false, true, false, true]) console.log(drops), reload(drops);`,
+    "package.json": "{}",
+    "reload.cjs": `module.exports = drops => {
+        if (drops) delete require.cache[require.resolve("./own.cjs")], delete require.cache[require.resolve("setup/index.cjs")];
+        require("./own.cjs"), require("setup/index.cjs");
+      };`,
+    "own.cjs": `console.log("own");`,
+    "node_modules/setup/package.json": `{ "name": "setup" }`,
+    "node_modules/setup/index.cjs": `console.log("of a package");`,
+  },
   "CommonJS files run in the order of their imports": AT_SEVERAL_DEPTHS,
   "CommonJS files run in the order of their imports, beside a module on demand": {
     "main.mjs": `import "./app.mjs"; await import("./setup.mjs");`,

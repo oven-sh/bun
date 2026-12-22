@@ -644,7 +644,7 @@ function __importedForm(n) {
   if (first[slot] < 0 || __modules[first[slot]].hasFailed) first[slot] = n;
   return first[slot];
 }
-/** A .cjs file without the marks of CommonJS is the ES module n for an import. It keeps the form in which it first runs. */
+/** A .cjs file n without the marks of CommonJS is an ES module for an import. It keeps the form in which it first runs. */
 var __firstForms = new Map();
 function __runsAs(n, form) {
   if (!__firstForms.has(n)) __firstForms.set(n, form);
@@ -823,6 +823,7 @@ function __store(key, value) {
   const cell = __cells[__names.get(key)];
   if (FORMS && !value)
     Object.assign(__forms.get(__names.get(key))?.group ?? {}, { first: [-1, -1, -1], required: undefined });
+  if (cell && !value) __firstForms.delete(__names.get(key));
   if (cell && !value && !__modules[__names.get(key)].index) __modules[__names.get(key)].hasFailed = false;
   cell ? cell.set(value) : value ? __strangers.set(key, value) : __strangers.delete(key);
   return true;

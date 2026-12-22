@@ -2,6 +2,7 @@
 #include "RemovableFeatures.h"
 
 #include "JavaScriptCore/HeapProfiler.h"
+#include <JavaScriptCore/AOTJSONHooks.h>
 #include <JavaScriptCore/AOTMembersLeftOut.h>
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
 #include "ZigGlobalObject.h"
@@ -526,8 +527,20 @@ static JSC::StreamingJSONParseResult parseJSONLBytes(JSGlobalObject* globalObjec
     while (!bytes.empty() && total.status != Status::Error) {
         size_t newline = WTF::find(byteCast<Latin1Character>(bytes), '\n', std::max(minBatchLength, growthFactor * unfinished.length()));
         size_t batchLength = newline == notFound ? bytes.size() : newline + 1;
-        auto batch = Zig::convertUTF8ToString(bytes.first(batchLength));
+        auto lines = bytes.first(batchLength);
         bytes = bytes.subspan(batchLength);
+#if ENABLE(AOT)
+        if (unfinished.isNull()) {
+            auto end = JSC::AOT::tryParseJSONLines(globalObject, byteCast<char8_t>(lines), values);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (end) {
+                total.charactersConsumed = offset + *end;
+                offset += batchLength;
+                continue;
+            }
+        }
+#endif
+        auto batch = Zig::convertUTF8ToString(lines);
         if (!batch.isNull() && !unfinished.isNull())
             batch = tryMakeString(std::exchange(unfinished, {}), batch);
         text = WTF::move(batch);

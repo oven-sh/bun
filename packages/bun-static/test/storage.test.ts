@@ -39,6 +39,16 @@ async function expectOutput(text: string, stdout: string, variables = {}) {
     expect(await run(cmd, variables)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
 }
 
+const testOfThreads = test.skipIf(!existsSync("/proc/thread-self/io"));
+const READS_ON_LOOP = `import fs from "node:fs";
+  const readByThisThread = () => parseInt(fs.readFileSync("/proc/thread-self/io", "utf8").slice("rchar:".length));
+  async function readsOnLoop(read) {
+    fs.writeFileSync("file", "x".repeat(2 ** 17));
+    const before = readByThisThread();
+    await read();
+    return readByThisThread() - before >= 2 ** 17;
+  }`;
+
 describe.concurrent.skipIf(!hasTier)("storage", () => {
   test.each(readdirSync(PROGRAMS).filter(name => /(?<!^common|^huge)\.js$/.test(name)))("%s", async name => {
     using directory = tempDir("bun-static-storage", {});
@@ -258,7 +268,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     await expectOutput(`console.log(${value});`, stdout, { ICU_DATA: `${data}`, TZ: "Europe/Paris" });
   });
 
-  test.skipIf(!existsSync("/proc/thread-self/io"))("calls go to threads while a server listens", async () => {
+  testOfThreads("calls go to threads while a server listens", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import { once } from "node:events";
         import fs from "node:fs";
@@ -311,6 +321,22 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       expect({ kind, ...result }).toMatchObject({ kind, stdout, exitCode: 0 });
       expect(result.stderr !== "").toBe(kind === "engine");
     }
+  });
+
+  testOfThreads.each(["parts", "closed,parts"])("a server without %s reads a Bun.file on a thread", async without => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `${READS_ON_LOOP}
+        const read = () => Bun.file("file").text();
+        const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        console.log(await readsOnLoop(read), (await read()).length);
+        await Bun.file("missing").bytes().catch(error => console.log(error.code));
+        await server.stop();
+        console.log(await readsOnLoop(read));`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    const built = await run([bunExe(), cli, `${output}.mjs`, "-o", output, "--without", without]);
+    expect((built.stdout + built.stderr).includes("some objects are dynamic")).toBe(without !== "parts");
+    expect(await run([output])).toMatchObject({ stdout: "false 131072\nENOENT\ntrue\n", stderr: "", exitCode: 0 });
   });
 
   test.skipIf(totalmem() < 12 * 2 ** 30)("huge.js", async () => {

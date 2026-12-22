@@ -1237,6 +1237,7 @@ static B host_has_other_zone(void) {
   return WTF::getTimeZoneOverride(zone), zone != BRIDGE.first_zone;
 }
 static i64 host_microtasks(void) { return !is_connected() ? -1 : BRIDGE.realm->microtaskQueue().size(); }
+static B host_is_serving(void) { return Natives::Loop::isServing(); }
 static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }
 INLINE Bun::JSNextTickQueue* tick_queue(void) { return is_connected() ? uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->m_nextTickQueue.get() : nullptr; }
 static B host_has_ticks(void) { return tick_queue() && !tick_queue()->isEmpty(); }

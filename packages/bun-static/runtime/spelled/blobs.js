@@ -57,10 +57,16 @@ const reader = (isForText, convert) =>
   function read() {
     if (($runtimeOnly(), $is(this, "host") || !$is(this, "object"))) return forward(read, this);
     const file = this.$$file ?? badReceiver();
-    const [promise, bytes] = [newPromise(), typeof file === "string" ? readSmall(file) : undefined];
+    // All the clients of a server would wait for a slow disk.
+    const needsThread = engineLeads && $c_host_is_serving();
+    const [promise, bytes] = [newPromise(), typeof file === "string" && !needsThread ? readSmall(file) : undefined];
     const inEngine = () =>
       followInEngine(promise, hostOnly(onBytes(readBytes, this)), x => convert(ownBytes(x, isForText)), false);
-    if (typeof file === "string" && !bytes && (!isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT))
+    if (
+      typeof file === "string" &&
+      !bytes &&
+      (needsThread || !isPlainPath(file) || $c_sys_status(-1, file, 1) !== ENOENT)
+    )
       return inEngine();
     const finish = () => {
       if (file === 0 && (engineLeads || timeouts.length + immediates.length > 0)) return void inEngine();

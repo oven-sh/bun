@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync } from "fs";
-import { bunEnv, bunExe, compileFixture, isDebug, isGlibcVersionAtLeast, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isGlibcVersionAtLeast, isWindows, tempDir } from "harness";
 import { platform } from "os";
 import { join } from "path";
 
@@ -21,9 +21,14 @@ import {
 
 let FFI_FIXTURE_PATH = null;
 let ABI_FIXTURE_PATH = null;
+let BUSY_AT_EXIT_FIXTURE_PATH = null;
 try {
   FFI_FIXTURE_PATH = compileFixture(import.meta.dir + "/ffi-test.c");
   ABI_FIXTURE_PATH = compileFixture(import.meta.dir + "/ffi-abi-fixture.c");
+  // It uses POSIX threads.
+  if (!isWindows) {
+    BUSY_AT_EXIT_FIXTURE_PATH = compileFixture(import.meta.dir + "/ffi-busy-at-exit.c", { flags: ["-pthread"] });
+  }
 } catch (e) {
   if (!String(e?.message ?? e).includes("no C compiler")) throw e;
   console.warn(`[ffi.test] fixture-dependent tests skipped: ${e?.message ?? e}`);
@@ -1164,6 +1169,79 @@ it("JSCallback tolerates worker.terminate() arriving inside the callback", async
     stderr: "",
     exitCode: 0,
     signalCode: null,
+  });
+});
+
+// The exit handler of ffi-busy-at-exit.c ends the process with 86 if a thread is in the library.
+// Bun does not wait for a Worker before the process ends, so it must not run that handler:
+// exit() would, on the thread that ends the process.
+// ASAN builds end with exit(), for the leak check.
+describe.skipIf(!BUSY_AT_EXIT_FIXTURE_PATH || isASAN)("a process that ends beside a Worker inside a library", () => {
+  const files = {
+    "worker.js": `
+      import { dlopen } from "bun:ffi";
+      import { workerData } from "node:worker_threads";
+
+      const { symbols } = dlopen(${JSON.stringify(BUSY_AT_EXIT_FIXTURE_PATH)}, {
+        block_forever: { args: ["ptr"], returns: "void" },
+      });
+      symbols.block_forever(workerData);
+    `,
+    "enter.js": `
+      import { Worker } from "node:worker_threads";
+
+      // Resolves once the Worker is inside the library. The library stores the flag, so nothing wakes a waiter.
+      export async function workerInsideLibrary() {
+        const entered = new Int32Array(new SharedArrayBuffer(4));
+        const worker = new Worker(new URL("./worker.js", import.meta.url), { workerData: entered });
+        worker.unref();
+        let failure;
+        worker.on("error", error => (failure = error));
+        worker.on("exit", code => (failure ??= new Error("the Worker ended with code " + code)));
+        while (Atomics.load(entered, 0) !== 1) {
+          if (failure) throw failure;
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+    `,
+    "main.js": `
+      import { workerInsideLibrary } from "./enter.js";
+
+      await workerInsideLibrary();
+      console.log("a worker is in the library");
+      if (process.argv[2] === "process.exit()") process.exit(0);
+    `,
+    "busy.test.js": `
+      import { test } from "bun:test";
+      import { workerInsideLibrary } from "./enter.js";
+
+      test("a worker is in the library when the run ends", workerInsideLibrary);
+    `,
+  };
+  // With BUN_DESTRUCT_VM_ON_EXIT the main thread waits for its Workers, and this one never returns.
+  const env = { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "0" };
+
+  async function run(args) {
+    using dir = tempDir("ffi-busy-at-exit", files);
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+  }
+
+  it.concurrent.each(["process.exit()", "a return of the main module"])("with %s", async how => {
+    expect(await run(["main.js", how])).toEqual({
+      stdout: "a worker is in the library\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  });
+
+  it.concurrent("with the end of a `bun test` run", async () => {
+    const { stderr, exitCode, signalCode } = await run(["test", "./busy.test.js"]);
+    expect(stderr).toContain("1 pass");
+    if (exitCode !== 0) expect(stderr).toBe("");
+    expect({ exitCode, signalCode }).toEqual({ exitCode: 0, signalCode: null });
   });
 });
 

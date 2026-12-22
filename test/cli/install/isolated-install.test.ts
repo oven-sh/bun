@@ -27,6 +27,7 @@ import {
   bunRun,
   githubTarball,
   isLinux,
+  isRoot,
   isWindows,
   pack,
   readdirSorted,
@@ -9255,6 +9256,23 @@ describe.concurrent("hoist", () => {
     await registry.writeBunfig(packageDir, { linker: "isolated" });
     await runBunInstall(installEnv(packageDir), packageDir, { savesLockfile: false });
     expect(await readdirSorted(fallback)).toEqual(["@types", "no-deps", "two-range-deps"]);
+  });
+
+  test.skipIf(isWindows || isRoot)("a fallback link that hoistPattern drops and that stays is a warning", async () => {
+    const { packageDir } = await registry.createTestDir({
+      bunfigOpts: { linker: "isolated" },
+      files: { "package.json": JSON.stringify({ name: "hoist-stuck", dependencies: { "one-dep": "1.0.0" } }) },
+    });
+    const fallback = join(packageDir, "node_modules", ".bun", "node_modules");
+    expect(await installCounted(packageDir)).toMatchObject({ exitCode: 0 });
+
+    await registry.writeBunfig(packageDir, { linker: "isolated", hoistPattern: ["no-*"] });
+    await chmod(fallback, 0o555);
+    const { stderr, exitCode } = await installCounted(packageDir).finally(() => chmod(fallback, 0o755));
+    expect(stderr.match(/^(error|warn): .*$/gm)).toEqual([
+      "warn: failed to remove node_modules/.bun/node_modules/one-dep: EACCES",
+    ]);
+    expect(exitCode).toBe(0);
   });
 
   test("hoist = false takes precedence over hoistPattern", async () => {

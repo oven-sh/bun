@@ -2,6 +2,7 @@ use bstr::BStr;
 
 use bun_core::strings;
 use bun_core::{Global, Output};
+use bun_paths::Path;
 use bun_sys::{Dir, Fd, FdDirExt};
 
 use bun_install::Features;
@@ -10,7 +11,7 @@ use bun_install::lockfile_real::Lockfile;
 use bun_install::lockfile_real::package::{Package, PackageKind};
 use bun_install::package_manager_real::{
     self as pm, CommandLineArguments, PackageManager, Subcommand, attempt_to_create_package_json,
-    options::LogLevel, package_manager_options, setup_global_dir,
+    global_link_dir_path, options::LogLevel, package_manager_options, setup_global_dir,
     update_package_json_and_install_with_manager,
 };
 
@@ -162,13 +163,11 @@ pub(crate) fn open_global_node_modules(
     }
 }
 
-/// Links the package's bins into the global bin dir, or (`unlink`) removes them from it.
-pub(crate) fn link_global_bins(
+fn link_global_bins(
     manager: &PackageManager,
     node_modules: &Dir,
     lockfile: &Lockfile,
     package: &Package,
-    unlink: bool,
 ) -> Option<bun_install::Error> {
     if package.bin.tag == bin::Tag::None {
         return None;
@@ -199,11 +198,7 @@ pub(crate) fn link_global_bins(
         err: None,
         skipped_due_to_missing_bin: false,
     };
-    if unlink {
-        bin_linker.unlink(true);
-    } else {
-        bin_linker.link(true);
-    }
+    bin_linker.link(true);
     bin_linker.err
 }
 
@@ -220,7 +215,16 @@ fn link(ctx: command::Context) -> crate::Result<()> {
 
         let node_modules: Dir = open_global_node_modules(manager, &mut *ctx)?;
 
-        let _ = node_modules.delete_tree(name);
+        if let Err(e) = node_modules.delete_tree(name) {
+            if manager.options.log_level != LogLevel::Silent {
+                bun_core::pretty_errorln!(
+                    "<r><red>error:<r> failed to remove {}: {}",
+                    bun_core::fmt::quote(&Path::resolve(&[global_link_dir_path(manager), name])),
+                    BStr::new(e.name()),
+                );
+            }
+            Global::crash();
+        }
 
         // create scope if specified
         if name[0] == b'@'
@@ -268,7 +272,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
             }
         }
 
-        if let Some(e) = link_global_bins(manager, &node_modules, &lockfile, &package, false) {
+        if let Some(e) = link_global_bins(manager, &node_modules, &lockfile, &package) {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
                     "<r><red>error:<r> failed to link the package's bin: {}",

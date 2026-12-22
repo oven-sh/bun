@@ -931,7 +931,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         if let Some(InstallCtx::Hoisted { unfinished, .. }) = &self.ctx {
             for (tree_id, folder_name) in unfinished.borrow().iter() {
                 crate::package_installer::remove_placed_package(
-                    &self.manager().lockfile,
+                    self.manager(),
                     *tree_id,
                     folder_name,
                 );
@@ -947,7 +947,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
         let deleted = match self.ctx.take() {
             Some(InstallCtx::Hoisted { tree_id, .. }) => {
                 crate::package_installer::remove_placed_package(
-                    &self.manager().lockfile,
+                    self.manager(),
                     tree_id,
                     &self.package_name,
                 );

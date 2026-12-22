@@ -784,35 +784,8 @@ impl<'a> Linker<'a> {
         })
     }
 
-    fn make_bin_dir(&self) {
-        let _ = sys::Dir::cwd().make_path(&bin_dir_path(self.node_modules_path));
-    }
-
-    /// The global bin directory also has files that Bun didn't create, so only a link into
-    /// `global_owner` is removed.
-    fn unlink_bin_or_shim(abs_dest: &ZStr, global_owner: Option<&[u8]>) {
-        #[cfg(not(windows))]
-        {
-            if let Some(owner) = global_owner {
-                let mut link_buf = path::path_buffer_pool::get();
-                match sys::readlink(abs_dest, link_buf.as_mut_slice()) {
-                    Ok(len) if Self::link_leads_into(abs_dest, &link_buf[..len], owner) => {}
-                    _ => return,
-                }
-            }
-            let _ = sys::unlink(abs_dest);
-        }
-
-        #[cfg(windows)]
-        {
-            let shim_paths = WindowsShimPaths::new(abs_dest);
-            let had_bunx_file = sys::unlink_w(&shim_paths.bunx).is_ok();
-            // An `.exe` without its `.bunx` is a program, `bun.exe` for one.
-            if global_owner.is_some() && !had_bunx_file {
-                return;
-            }
-            let _ = sys::unlink_w(&shim_paths.exe);
-        }
+    fn make_bin_dir(&self) -> sys::Maybe<()> {
+        sys::Dir::cwd().make_path(&bin_dir_path(self.node_modules_path))
     }
 
     /// Returns true if the symlink at `abs_dest` with the target `link` points into `abs_dir`. The
@@ -895,11 +868,16 @@ impl<'a> Linker<'a> {
         if let Err(err) = result {
             self.err.get_or_insert(err);
             #[cfg(windows)]
-            Self::unlink_bin_or_shim(
-                abs_dest,
-                (global || Self::is_behind_link(&mut self.is_behind_link, self.node_modules_path))
-                    .then_some(&b""[..]),
-            );
+            {
+                let shim_paths = WindowsShimPaths::new(abs_dest);
+                // An `.exe` without its `.bunx` is a program, `bun.exe` for one.
+                if sys::unlink_w(&shim_paths.bunx).is_ok()
+                    || !(global
+                        || Self::is_behind_link(&mut self.is_behind_link, self.node_modules_path))
+                {
+                    let _ = sys::unlink_w(&shim_paths.exe);
+                }
+            }
             if let Some(seen) = self.seen.as_deref_mut() {
                 seen.remove(abs_dest.as_bytes());
             }
@@ -1083,7 +1061,7 @@ impl<'a> Linker<'a> {
                     return Err(err);
                 }
 
-                self.make_bin_dir();
+                self.make_bin_dir()?;
                 open_bunx_file()?
             }
         };
@@ -1150,7 +1128,7 @@ impl<'a> Linker<'a> {
 
         // `.bin` hasn't been created yet. The global bin dir is not created here.
         if !global && matches!(&result, Err(err) if err.get_errno() == sys::Errno::ENOENT) {
-            self.make_bin_dir();
+            self.make_bin_dir()?;
             result = sys::symlink_running_executable(rel_target, abs_dest);
         }
 
@@ -1435,58 +1413,6 @@ impl<'a> Linker<'a> {
                     let abs_target = abs_target_dir.push_scoped(entry_name);
                     let abs_dest = dest_dir.push_scoped(entry_name);
                     self.link_bin_or_create_shim(&abs_target, &abs_dest, global, true);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn unlink(&mut self, global: bool) {
-        if let Err(err) = self.try_unlink(global) {
-            self.err = Some(err);
-        }
-    }
-
-    fn try_unlink(&self, global: bool) -> Result<(), Error> {
-        let package_dir = self.target_package_dir()?;
-        let mut dest_dir = self.destination_dir(global)?;
-        let (bin, string_buf, extern_string_buf) =
-            (self.bin, self.string_buf, self.extern_string_buf);
-
-        debug_assert!(bin.tag != Tag::None);
-
-        let mut unlink_name = |name: &[u8]| {
-            if !name.is_empty() {
-                let owner = global.then_some(package_dir.as_bytes());
-                Self::unlink_bin_or_shim(&dest_dir.push_scoped(name), owner);
-            }
-        };
-
-        match bin.kind() {
-            Kind::None => {}
-            Kind::File(_) => unlink_name(Dependency::unscoped_package_name(self.package_name)),
-            Kind::NamedFile([name, _]) => {
-                unlink_name(normalized_bin_name(name.slice(string_buf)));
-            }
-            Kind::Map(map) => {
-                for i in (map.begin()..map.end()).step_by(2) {
-                    let name = extern_string_buf[i as usize].slice(string_buf);
-                    unlink_name(normalized_bin_name(name));
-                }
-            }
-            Kind::Dir(dir) => {
-                let target = path::from_portable(dir.slice(string_buf));
-                if target.is_empty() {
-                    return Ok(());
-                }
-                let abs_target_dir = bin_target_path(&package_dir, &target);
-                let target_dir = sys::Dir::from_fd(sys::open_dir_absolute(&abs_target_dir)?);
-
-                let mut iter = sys::iterate_dir(target_dir.fd());
-                while let Some(entry) = iter.next().unwrap_or(None) {
-                    if is_bin_entry(&entry) {
-                        unlink_name(entry.name.slice_u8());
-                    }
                 }
             }
         }

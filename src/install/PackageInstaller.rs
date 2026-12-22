@@ -456,14 +456,16 @@ pub(crate) fn abs_node_modules_path(
 
 /// For a workspace or a `link:` package, this only removes the link.
 pub(crate) fn remove_placed_package(
-    lockfile: &Lockfile,
+    manager: &PackageManager,
     tree_id: lockfile::tree::Id,
     alias: &[u8],
 ) {
+    let lockfile = &*manager.lockfile;
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let Some(Ok(node_modules)) =
-        abs_node_modules_path(lockfile, string_buf, tree_id).map(|path| Dir::open(&path))
-    else {
+    let Some(path) = abs_node_modules_path(lockfile, string_buf, tree_id) else {
+        return;
+    };
+    let Ok(node_modules) = Dir::open(&path) else {
         return;
     };
     // Rename first: a delete can stop midway, and a half-deleted package must not pass `verify`.
@@ -482,7 +484,7 @@ pub(crate) fn remove_placed_package(
         }
         let _ = node_modules.delete_tree(alias);
     }
-    crate::prune::prune_bins(&node_modules);
+    crate::prune::prune_bins(manager, &node_modules, &path);
 }
 
 /// Only checks the path rules. Used for the name of the project itself, of a workspace, or of a
@@ -910,7 +912,7 @@ impl PackageInstaller<'_> {
             }),
         ) {
             // The next install runs the scripts.
-            remove_placed_package(&manager.lockfile, entry.tree_id, &name);
+            remove_placed_package(manager, entry.tree_id, &name);
             if !entry.optional {
                 self.on_scripts_error(manager, log_level, "spawn life-cycle", &name, err);
             }

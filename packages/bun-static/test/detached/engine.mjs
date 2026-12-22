@@ -35,6 +35,12 @@ async function main() {
         fs.closeSync(fd);
       }
   fs.rmSync(path);
+  try {
+    // The list is read up to its first hole, as it may have billions.
+    port1.postMessage(0, Object.defineProperty([], 1, { get: () => console.log("read") }));
+  } catch (error) {
+    console.log(error.name);
+  }
   port1.close();
   await Promise.all(workers.map(it => it.terminate()));
 }

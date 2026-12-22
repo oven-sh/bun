@@ -1230,7 +1230,11 @@ function bridge(roots, units, open) {
       : Object(options) === options && (ownValue(options, "transfer") ?? ownValue(options, "transferList"));
     if (!open || !Array.isArray(list)) return Reflect.apply(f, self, args);
     const [moved, kept] = [[], []];
-    for (const o of list) if (isArrayBuffer(o) && isStatic(o)) (request(Op.STAYS, o) ? kept : moved).push(o);
+    for (const o of list) {
+      // The call throws there, and a sparse list may be very long.
+      if (Object(o) !== o) break;
+      if (isArrayBuffer(o) && isStatic(o)) (request(Op.STAYS, o) ? kept : moved).push(o);
+    }
     for (const o of kept) binding.pinBuffer(o, true);
     try {
       return Reflect.apply(f, self, args);

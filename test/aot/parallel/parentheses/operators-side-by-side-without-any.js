@@ -72,11 +72,11 @@ const pairs = (a, b, c) => [
   a ?? b ^ c, a ?? b | c, a ?? b ?? c,
 ];
 const operands = JSON.parse(
-  '[[7, null, -3], [null, null, "4"], [5, 7, 3], [false, "4", true], [2, -3, -3], [0, null, -1]]',
+  '[[7, null, -3], [null, null, "4"], [5, 7, 3], [false, "4", true], [2, -3, -3], [0, null, -1], [1e308, 10, 0.1]]',
 );
 for (const [a, b, c] of operands) console.log(pairs(a, b, c).map(String).join(" "));
 
-const [one, keys] = JSON.parse('[1, { "1": 0, "-1": 0, "false": 0, "number": 0 }]');
+const [none, one, keys] = JSON.parse('[0, 1, { "1": 0, "-1": 0, "false": 0, "number": 0 }]');
 console.log(-one in keys, typeof one in keys, one + one in keys, one << one in keys, one < one in keys, one in keys < 2);
-console.log(one == one in keys, 3 & one in keys, 2 | one in keys, one && "none" in keys, one ?? "none" in keys);
-console.log(!keys instanceof Object, one < 2 instanceof Object, keys instanceof Object < 2, false == keys instanceof Array);
+console.log(one == one in keys, 3 & one in keys, 2 | one in keys, none && one in keys, one || none in keys, one ?? "none" in keys);
+console.log(!one instanceof Object, -one < 2 instanceof Object, keys instanceof Object < 2, false == keys instanceof Array);

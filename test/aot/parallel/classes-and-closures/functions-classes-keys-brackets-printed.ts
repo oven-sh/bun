@@ -188,9 +188,10 @@ showMembers("values", {
       fail();
     }
   },
-  ["parenthesized"]: () => {
+  // prettier-ignore
+  ["parenthesized"]: (() => {
     fail();
-  },
+  }),
   ["async arrow"]: async () => {},
   ["async function"]: async function () {},
   ["generator function"]: function* () {

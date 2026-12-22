@@ -118,7 +118,7 @@ test("a global Bun that the project declares is the project's", async () => {
 
 describe("without a tsconfig.json and without @types/bun", () => {
   const usesBuiltIn =
-    "note: Checked with the type definitions built into Bun. For your editor to have them, run: bun add -d @types/bun";
+    "note: Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test). For your editor to have them, run: bun add -d @types/bun";
   const notInstalled =
     "note: Bun's type definitions (console, fetch, Bun, bun:test) are not installed. Run: bun add -d @types/bun";
   const cannotFindConsole =
@@ -213,6 +213,10 @@ describe("without a tsconfig.json and without @types/bun", () => {
       files: { "packages/app/package.json": JSON.stringify({ devDependencies: { "@types/bun": "1.2.0" } }) },
       note: "note: 1 dependency in package.json is not installed. Run: bun install",
     },
+    "names @types/bun in a package.json with a comment and a trailing comma": {
+      files: { "packages/app/package.json": `{\n  // types\n  "devDependencies": { "@types/bun": "1.2.0", },\n}\n` },
+      note: notInstalled,
+    },
     "names bun-types in the package.json of its workspace": {
       files: { "package.json": JSON.stringify({ workspaces: ["packages/*"], dependencies: { "bun-types": "*" } }) },
       note: notInstalled,
@@ -241,28 +245,75 @@ describe("without a tsconfig.json and without @types/bun", () => {
     });
   }
 
+  // What `bun install` put above a file counts for the file, whatever directory the check starts in.
+  const smallTypesIn = (directory: string) =>
+    Object.fromEntries(
+      Object.entries(smallTypes).map(([path, text]) => [
+        `${directory}/${path.replace("types/", "node_modules/@types/")}`,
+        text,
+      ]),
+    );
+
   test.concurrent(
     "a file of a project that has installed the types is checked with those, from any directory",
     async () => {
-      const installed = Object.fromEntries(
-        Object.entries(smallTypes).map(([path, text]) => [
-          `project/${path.replace("types/", "node_modules/@types/")}`,
-          text,
-        ]),
-      );
       using dir = tempDir("check-installed-bun-types", {
-        ...installed,
-        "project/a.ts": `import { inspect } from "bun";\nexport const shown: string = inspect(1);\n`,
+        ...smallTypesIn("project"),
+        "project/a.ts": `export const shown: string = Bun.inspect(1);\nexport const version = Bun.version;\n`,
         "elsewhere/empty.ts": "",
       });
-      const file = join(String(dir), "project", "a.ts");
-      const { stdout, stderr, exitCode } = await run(
-        [bunExe(), "check", file, "--listFiles"],
-        join(String(dir), "elsewhere"),
-      );
-      expect(listedIn(stdout.split("\n"), "/$bun/")).toEqual([]);
-      expect(stderr).not.toContain(usesBuiltIn);
-      expect(exitCode).toBe(0);
+      for (const [cwd, file] of [
+        [String(dir), join("project", "a.ts")],
+        [join(String(dir), "elsewhere"), join(String(dir), "project", "a.ts")],
+      ]) {
+        const [checked, listed] = await Promise.all([
+          run([bunExe(), "check", file], cwd),
+          run([bunExe(), "check", file, "--listFiles"], cwd),
+        ]);
+        expect(checked.stdout).toEndWith(
+          `a.ts(2,28): error TS2339: Property 'version' does not exist on type 'typeof import("bun")'.\n`,
+        );
+        expect(checked.stderr).not.toContain(usesBuiltIn);
+        expect(checked.stderr).not.toContain(notInstalled);
+        expect(listedIn(listed.stdout.split("\n"), "/$bun/")).toEqual([]);
+      }
+    },
+  );
+
+  test.concurrent("a file is checked with the @types/node of its project, from a directory above", async () => {
+    using dir = tempDir("check-installed-bun-types", {
+      "app/node_modules/@types/node/package.json": packageJson("@types/node"),
+      "app/node_modules/@types/node/index.d.ts": `declare var process: { own: true };\n`,
+      "app/a.ts": `/// <reference types="node" />\nexport const own: true = process.own;\nexport const version: string = Bun.version;\n`,
+    });
+    const file = join("app", "a.ts");
+    const { stdout, stderr, exitCode } = await run([bunExe(), "check", file, "--listFiles"], String(dir));
+    const nodeTypes = listedIn(stdout.split("\n"), "@types/node/index.d.ts");
+    expect(nodeTypes.map(line => line.startsWith("/$bun/"))).toEqual([false]);
+    expect(stderr).toContain(usesBuiltIn);
+    expect(exitCode).toBe(0);
+  });
+
+  // The project itself has no types of Bun, so the program has the ones that Bun holds, and no second copy beside them.
+  test.concurrent(
+    "a file that the program imports from a package with its own @types/bun finds the same types",
+    async () => {
+      using dir = tempDir("check-installed-bun-types", {
+        ...smallTypesIn("packages/app"),
+        "packages/app/src/util.ts": `import { file } from "bun";\nexport const text: Promise<string> = file("a.ts").text();\n`,
+        "scripts/build.ts": `import { text } from "../packages/app/src/util.ts";\nconsole.log(Bun.version, await text);\n`,
+      });
+      const file = join("scripts", "build.ts");
+      const [checked, listed] = await Promise.all([
+        run([bunExe(), "check", file], String(dir)),
+        run([bunExe(), "check", file, "--listFiles"], String(dir)),
+      ]);
+      expect(checked.stdout).toBe("");
+      expect(checked.stderr).toContain(usesBuiltIn);
+      expect(checked.exitCode).toBe(0);
+      const files = listed.stdout.split("\n");
+      expect(listedIn(files, "packages/app/node_modules")).toEqual([]);
+      expect(listedIn(files, "/$bun/packages/node_modules/@types/bun/index.d.ts")).toHaveLength(1);
     },
   );
 
@@ -278,14 +329,26 @@ describe("without a tsconfig.json and without @types/bun", () => {
 
   test.concurrent("a tsconfig.json cannot name the directory of the types that Bun holds", async () => {
     const tsconfig = options({ typeRoots: ["/$bun/packages/node_modules/@types"], types: ["bun"] });
-    const files = { "tsconfig.json": tsconfig, "a.ts": usesGlobalBun, "bare/b.ts": usesGlobalBun };
-    // Neither alone nor in a request with a program that is checked with them.
-    for (const args of [[], ["a.ts", "bare/b.ts"]]) {
-      const checked = await check(files, ...args);
-      expect(checked.stdout).toContain("error TS2688: Cannot find type definition file for 'bun'.");
-      expect(checked.stdout.filter(line => line.startsWith("bare/"))).toEqual([]);
-      expect(checked.exitCode).toBe(1);
-    }
+    const files = {
+      "configured/tsconfig.json": tsconfig,
+      "configured/a.ts": usesGlobalBun,
+      "bare/b.ts": `export const version: number = Bun.version;\n`,
+    };
+    const cannotFindTypes = "error TS2688: Cannot find type definition file for 'bun'.";
+    const alone = await check(files, "configured/a.ts");
+    expect(alone.stdout).toContain(cannotFindTypes);
+    expect(alone.stderr).not.toContain(usesBuiltIn);
+    expect(alone.exitCode).toBe(1);
+    // Nor in a request with a program that is checked with them.
+    const together = await check(files, "configured/a.ts", "bare/b.ts");
+    expect(together.stdout).toContain(cannotFindTypes);
+    expect(together.stdout).toContain(
+      "bare/b.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.",
+    );
+    // One note about Bun's types: the one that says what to do about an error.
+    expect(together.stderr).toContain(notInstalled);
+    expect(together.stderr).not.toContain(usesBuiltIn);
+    expect(together.exitCode).toBe(1);
   });
 
   test.concurrent("--types and --typeRoots have it checked with what is installed", async () => {
@@ -341,14 +404,18 @@ describe("without a tsconfig.json and without @types/bun", () => {
     });
   });
 
-  const entryPoints: Record<string, { cmd: (file: string) => string[]; ran?: string }> = {
-    "bun --check": { cmd: file => ["--check", file], ran: "true\n" },
-    "bun run --check": { cmd: file => ["run", "--check", file], ran: "true\n" },
-    "bun test --check": { cmd: file => ["test", "--check", file] },
-    "bun build --check": { cmd: file => ["build", "--target", "bun", "--check", file, "--outdir", "out-" + file] },
+  // A build reports each error through its own log, which has no notes.
+  const entryPoints: Record<string, { cmd: (file: string) => string[]; ran?: string; hasNotes: boolean }> = {
+    "bun --check": { cmd: file => ["--check", file], ran: "true\n", hasNotes: true },
+    "bun run --check": { cmd: file => ["run", "--check", file], ran: "true\n", hasNotes: true },
+    "bun test --check": { cmd: file => ["test", "--check", file], hasNotes: true },
+    "bun build --check": {
+      cmd: file => ["build", "--target", "bun", "--check", file, "--outdir", "out-" + file],
+      hasNotes: false,
+    },
   };
 
-  for (const [what, { cmd, ran }] of Object.entries(entryPoints)) {
+  for (const [what, { cmd, ran, hasNotes }] of Object.entries(entryPoints)) {
     test.concurrent(`${what} checks with them, and says so only beside an error`, async () => {
       using dir = tempDir("check-installed-bun-types", {
         "right.test.ts": `import { expect, test } from "bun:test";\nif (Bun.main !== import.meta.path) test("x", () => expect(Bun.version).toBeString());\nelse console.log(Bun.version.length > 0);\n`,
@@ -364,6 +431,7 @@ describe("without a tsconfig.json and without @types/bun", () => {
       expect(right.exitCode).toBe(0);
       expect(wrong.stdout + wrong.stderr).toContain("TS2339: Property 'nothing' does not exist on type 'string'.");
       expect(wrong.stdout + wrong.stderr).not.toContain("Cannot find");
+      expect(wrong.stderr.includes(usesBuiltIn)).toBe(hasNotes);
       expect(wrong.exitCode).toBe(1);
     });
   }

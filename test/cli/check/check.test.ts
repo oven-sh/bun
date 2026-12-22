@@ -4084,7 +4084,7 @@ export const a: number[] = [file, one, two];
         scripts/build.ts(1,19): error TS7006: Parameter 'x' implicitly has an 'any' type."
       `);
       expect(stderr).toMatchInlineSnapshot(`
-        "note: Checked with the type definitions built into Bun. For your editor to have them, run: bun add -d @types/bun
+        "note: Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test). For your editor to have them, run: bun add -d @types/bun
         Found 2 errors in 2 files, checked 5 files across 5 projects [time]
 
           1  packages/strict/index.ts:3

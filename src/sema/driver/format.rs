@@ -793,7 +793,7 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         pretty!(
             out,
             style.color,
-            "<blue>note<r><d>:<r> Checked with the type definitions built into Bun. For your editor to have them, run: <cyan>bun add -d @types/bun<r>\n"
+            "<blue>note<r><d>:<r> Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test). For your editor to have them, run: <cyan>bun add -d @types/bun<r>\n"
         );
     }
     if report.follows_references {

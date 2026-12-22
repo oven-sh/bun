@@ -970,9 +970,14 @@ pub struct Options {
     /// The `node_modules/@types` that has Bun's types as the executable holds them (`Host::is_file` answers for it), for a
     /// project that has not installed them. The project is checked as one that has: the packages count as installed in a
     /// `node_modules` above every directory. So this is the last of `effective_type_roots`, and its `node_modules` is the
-    /// last that an import is looked up in. `type_root_of_last_resort` is another thing: it also excuses what a build
-    /// cannot know.
+    /// last that an import is looked up in. The program has no other copy of `@types/bun` or `bun-types`: a file in a
+    /// package that has installed one finds this one. `type_root_of_last_resort` is another thing: it also excuses what a
+    /// build cannot know.
     pub embedded_type_root: Option<Vec<u8>>,
+    /// Without a configuration file, the project of a file is where the file is: the directories of the root files and above
+    /// them that have a `node_modules` and are not above `base_dir`. Their `node_modules/@types` are among the
+    /// `effective_type_roots`, behind the ones above `base_dir`.
+    pub directories_of_files_with_packages: Vec<Vec<u8>>,
     /// The project has Bun's types installed and its `types` don't name them, so `tsc` doesn't read them. A build does.
     pub names_bun_types_by_itself: bool,
     /// The file that "aot" names counts only where the package has no TypeScript or declaration file without it.
@@ -1134,10 +1139,16 @@ impl Options {
         if let Some(roots) = &self.type_roots {
             return roots.clone();
         }
-        ancestors(&self.base_dir)
+        self.directories_of_type_roots()
             .map(|dir| join(dir, b"node_modules/@types"))
             .chain(self.embedded_type_root.clone())
             .collect()
+    }
+
+    /// The directories whose `node_modules/@types` are type roots where the project states no `typeRoots`.
+    fn directories_of_type_roots(&self) -> impl Iterator<Item = &[u8]> {
+        let of_files = self.directories_of_files_with_packages.iter();
+        ancestors(&self.base_dir).chain(of_files.map(Vec::as_slice))
     }
 
     /// The effective `moduleResolution` is `node16` or `nodenext`.
@@ -4793,16 +4804,22 @@ impl<'h> Resolver<'h> {
     /// through its ancestors, the package and then, for types, its `@types`.
     fn node_modules_once(&self, spec: &[u8], from_dir: &[u8], look: Look) -> Found {
         // An install puts `@types/bun` and what it needs in the `node_modules` of the project. The packages that the
-        // executable holds count as installed there: a file of theirs looks in its own package, then above the project.
-        // Their `node_modules` is the last one that every file looks in.
+        // executable holds count as installed there: a file of theirs looks in its own package, then where the project has
+        // its type roots. Their `node_modules` is the last one that every file looks in.
         let embedded = self.options.directory_of_embedded_packages();
         let package =
             embedded.and_then(|dir| from_dir.strip_prefix(dir)?.strip_prefix(b"/node_modules/"));
         let outside_package = package.map(|below| from_dir.len() - below.len());
         let own = ancestors(from_dir)
             .take_while(|dir| outside_package.is_none_or(|end| dir.len() >= end));
-        let of_project = outside_package.map(|_| ancestors(&self.options.base_dir));
+        let of_project = outside_package.map(|_| self.options.directories_of_type_roots());
         let dirs = own.chain(of_project.into_iter().flatten());
+        // One program has one copy of Bun's types. A package that a file of the program imports can have installed
+        // another, which the project itself has not.
+        let (name, _) = split_package_name(spec);
+        let is_only_embedded = |dir: &[u8], names: &[&[u8]]| {
+            embedded.is_some_and(|embedded| embedded != dir) && names.contains(&name)
+        };
         for dir in dirs
             .filter(|dir| !dir.ends_with(b"/node_modules"))
             .chain(embedded)
@@ -4812,11 +4829,13 @@ impl<'h> Resolver<'h> {
                 look.trace(6148, &[Arg::Path(&modules)]);
                 continue;
             }
-            match self.in_modules(&modules, spec, look) {
-                Found::No => {}
-                found => return found,
+            if !is_only_embedded(dir, &[b"bun-types", b"@types/bun"]) {
+                match self.in_modules(&modules, spec, look) {
+                    Found::No => {}
+                    found => return found,
+                }
             }
-            if !look.declarations {
+            if !look.declarations || is_only_embedded(dir, &[b"bun"]) {
                 continue;
             }
             let types = [modules.as_slice(), b"/@types"].concat();

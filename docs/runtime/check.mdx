@@ -284,7 +284,7 @@ bun check index.ts
 ```
 
 ```txt
-note: Checked with the type definitions built into Bun. For your editor to have them, run: bun add -d @types/bun
+note: Without a tsconfig.json, Bun checks with its built-in type definitions (console, fetch, Bun, bun:test). For your editor to have them, run: bun add -d @types/bun
 ✓ No type errors in 1 file [5.12ms]
 ```
 
@@ -293,14 +293,17 @@ note: Checked with the type definitions built into Bun. For your editor to have 
 The built-in copy is not used if:
 
 - a `tsconfig.json` applies to the file. `tsc` has no built-in copy, and the project is checked as `tsc` checks it. An empty `tsconfig.json` is enough to turn the built-in copy off.
-- `@types/bun` or `bun-types` is in a `node_modules` directory above the file, or a `package.json` above the file lists one of them. `bun install` decides which types that project has.
+- `@types/bun` is installed in a `node_modules` directory above the working directory or above a file you check. The installed package is used.
+- a `package.json` above them lists `@types/bun` or `bun-types`, and the package is not installed. Run `bun install`.
 - you pass `--types` or `--typeRoots`.
 
-If the project has its own `node_modules/@types/node`, that package is used in place of the built-in `@types/node`.
+These rules apply to all the files without a `tsconfig.json` that one command checks, because they are checked together.
+
+If the project has its own `node_modules/@types/node`, that package is used in place of the built-in `@types/node`. A program has one copy of Bun's types. If a file you check imports from a package that has its own `@types/bun`, that file is checked with the built-in copy too.
 
 [`bun build --dts`](/bundler#dts) and [`bun lint`](/lint) read installed types only. A declaration file that you publish can only name types that its project has installed.
 
-A file that passed without Bun's types can report an error with them. Examples are a `// @ts-expect-error` above `console.log`, and your own declaration of a global that Bun also declares.
+A file that passed without Bun's types can report an error with them. Examples are a `// @ts-expect-error` above `console.log`, and your own `declare global` for a name that Bun also declares. To check such a file as before, add a `tsconfig.json`.
 
 ## Incremental checks
 

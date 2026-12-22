@@ -260,7 +260,12 @@ function compactOwned(chunks) {
   if (total >= 2 ** 20 && total <= 2 ** 21 && sizes.every(size => size < 2 ** 20))
     chunks.push(joinBytes(chunks.splice(-32)));
 }
+function checkSum(chunks) {
+  if (chunks.reduce((size, chunk) => size + (ArrayBuffer.isView(chunk) ? chunk.byteLength : 0), 0) >= 2 ** 31)
+    throw new RangeError("Out of memory");
+}
 function joinAnything(chunks) {
+  if (chunks.some(x => typeof x === "string")) checkSum(chunks);
   const views = chunks.map(x => (typeof x === "string" ? Buffer.from(x) : anyBytesIn(x)));
   if (views.includes(undefined)) throw new TypeError("Expected an ArrayBuffer, ArrayBufferView, or string chunk");
   const out = new Uint8Array(views.reduce((size, view) => size + view.length, 0));
@@ -270,8 +275,7 @@ function joinAnything(chunks) {
 /** It may empty the list. */
 const joinText = chunks => $sys.joinAscii(chunks, false) ?? joinAnyText(chunks);
 function joinAnyText(chunks) {
-  if (chunks.reduce((size, chunk) => size + (ArrayBuffer.isView(chunk) ? chunk.byteLength : 0), 0) >= 2 ** 31)
-    throw new RangeError("Out of memory");
+  checkSum(chunks);
   // Texts in a row are joined first, since a pair of surrogates may be split between them.
   let [pieces, text] = [[], ""];
   for (const chunk of chunks) {

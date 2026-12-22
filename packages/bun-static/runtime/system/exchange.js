@@ -417,7 +417,7 @@ class Exchange {
     try {
       if (this.stage !== DONE) this[event](value);
     } catch (error) {
-      this.fail(error);
+      this.fail(error, event === "data" && this.coding);
     }
   }
   error(code, message = MESSAGES[code] && `${code}: ${MESSAGES[code]}`, facts, Class = TypeError) {
@@ -543,6 +543,8 @@ class Exchange {
     this.received += this.unreadSize - unreadSize;
     if (this.stage === DONE) this.finish(at === bytes.length || isLastChunk(bytes, at));
     if (this.source) this.deliver();
+    // The body could not be decoded.
+    if (this.failure && link.pool) link.close();
     if (this.link?.user && this.unreadSize > MAX_UNREAD) (this.letGo(), link.socket.pause());
   }
   /** Only the stream has this now, and the connection is closed if that goes. */

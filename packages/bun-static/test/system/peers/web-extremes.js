@@ -19,6 +19,41 @@ const scenes = {
     const get = async byte => (await fetch(`http://127.0.0.1:${server.address().port}/${byte}`)).text();
     return Promise.all([7, 6, 0x78, 3].map(byte => get(byte).catch(error => error.code)));
   },
+  async damage() {
+    const [seen, whole] = [[], Bun.gzipSync("text")];
+    const server = net.createServer().listen(0, "127.0.0.1").unref();
+    await once(server, "listening");
+    for (const [body, end] of [
+      [whole, "junk\r\n"],
+      [whole.with(-5, ~whole.at(-5)), "0\r\n\r\n"],
+    ]) {
+      const response = fetch(`http://127.0.0.1:${server.address().port}/`);
+      const [socket] = await once(server, "connection");
+      const closed = new Promise(resolve => socket.on("error", resolve).on("close", resolve));
+      await once(socket, "data");
+      socket.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n");
+      const read = (await response).body.getReader().read();
+      socket.write(Buffer.concat([`${body.length.toString(16)}\r\n`, body, `\r\n${end}`].map(it => Buffer.from(it))));
+      seen.push(await read.catch(error => error.code));
+      await closed;
+    }
+    return seen;
+  },
+  async join() {
+    const [bytes, chunks] = [new Uint8Array(2 ** 20), ["a"]];
+    while (chunks.length <= 2 ** 11) chunks.push(bytes);
+    const stream = new ReadableStream({ start: it => (chunks.forEach(chunk => it.enqueue(chunk)), it.close()) });
+    return [
+      await stream.bytes().then(
+        it => it.length,
+        error => error.name,
+      ),
+    ];
+  },
+  async imported() {
+    const { default: exported } = await import("abort-controller");
+    return [exported.AbortController === AbortController, exported.AbortSignal === AbortSignal];
+  },
   async decode() {
     const bytes = new Uint8Array(new SharedArrayBuffer(4096)).fill(97);
     const code = `onmessage = ({ data }) => { for (postMessage(1); ; data.fill(97, 0, 3)) data.set([227, 129, 130]); }`;

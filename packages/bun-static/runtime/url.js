@@ -231,7 +231,11 @@ provideClass(
     this.$$pairs = newPairs();
     if (!$is(source, "object")) parseQuery(pairsOf(this), wellFormed(source));
     else if (source[Symbol.iterator] == null)
-      for (const key of namesOf(source, false)) addPair(this, wellFormed(key), wellFormed(ownValue(source, key)));
+      for (const key of namesOf(source, false)) {
+        const value = ownValue(source, key);
+        // The conversion of an earlier value may have deleted it.
+        if (!__open || value !== undefined || hasOwn(source, key)) addPair(this, wellFormed(key), wellFormed(value));
+      }
     else
       for (const entry of source) {
         const pair = arrayFrom($is(entry, "array") ? entry : sequenceOnly(entry), wellFormed);

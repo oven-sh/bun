@@ -136,6 +136,9 @@ test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", asy
   expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference"])).toMatchObject({ exitCode: 0 });
   for (const [scene, line, variables] of [
     ["deflate", "ZlibError,ZlibError,,", { BUN_STATIC_STATS: "requests" }],
+    ["damage", "InvalidHTTPResponse,ZlibError", { BUN_STATIC_STATS: "requests" }],
+    ["join", "RangeError", { BUN_STATIC_STATS: "requests" }],
+    ["imported", "true,true", {}],
     ["decode", "3,RangeError", {}],
   ] as const)
     expect(await run([output, scene], variables)).toEqual({ stdout: `${line}\n`, stderr: "", exitCode: 0 });

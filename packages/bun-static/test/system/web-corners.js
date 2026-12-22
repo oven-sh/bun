@@ -5,6 +5,10 @@ try {
 } catch (error) {
   log(error.name, error.code, error.message);
 }
+{
+  const record = { a: { toString: () => delete record.c }, b: undefined, c: 3 };
+  log(`${new URLSearchParams(record)}`);
+}
 performance.measure("measure", { start: 1, end: 2 });
 performance.mark("mark", { startTime: 1 });
 log(performance.getEntries().map(({ name }) => name));

@@ -4,6 +4,9 @@
 function bridge(roots, units, open) {
   const binding = process.binding("static_tier");
   const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect, weight } = binding;
+  // The program may put something in their place that leads back here.
+  const { Date, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
+  const { getBuiltinModule } = process;
   /** What a date or a URL was when it was last sent. */
   const times = new WeakMap();
   const shared = new Map();
@@ -169,7 +172,8 @@ function bridge(roots, units, open) {
   function accessor(o, key, how) {
     const { f } = {
       f(value) {
-        return how === "get" ? Reflect.get(o, key, this) : Reflect.set(o, key, value, this);
+        const holder = firstAccessors.get(o)?.get(key) ?? o;
+        return how === "get" ? Reflect.get(holder, key, this) : Reflect.set(holder, key, value, this);
       },
     };
     return isTracing ? Object.defineProperty(f, "name", { value: `${how} ${String(key)}` }) : f;
@@ -221,7 +225,7 @@ function bridge(roots, units, open) {
       for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addWeakUser(f);
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
-    if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(process.getBuiltinModule("tls").TLSSocket);
+    if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(getBuiltinModule("tls").TLSSocket);
     if (open?.postsMessages) findSerializers(name.replace("node:", ""), module);
     if (__givers) findGivers(name.replace("node:", ""), module);
     if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);
@@ -257,8 +261,8 @@ function bridge(roots, units, open) {
     return o;
   }
   /** One that the program knows has been through `loaded`. */
-  const moduleAt = name => (roots.has(name) ? builtin(`["${name}"]`) : process.getBuiltinModule(name));
-  const memberAt = (module, path) => path.split(".").reduce((o, key) => (key ? o[key] : o), moduleAt(module));
+  const moduleAt = name => (roots.has(name) ? builtin(`["${name}"]`) : getBuiltinModule(name));
+  const memberAt = (module, path) => path.split(".").reduce((o, key) => (key ? firstAt(o, key) : o), moduleAt(module));
   /** Behind the names is a list of their values. */
   function withProperties(o, names) {
     const values = names.pop();
@@ -291,7 +295,9 @@ function bridge(roots, units, open) {
           const empty = Object.setPrototypeOf(new ArrayBuffer(0), Object.getPrototypeOf(b));
           return ((o = copy(kind, o, id, a, empty, 0, 0)), transfer.call(empty), o);
         }
-        return a === "Buffer" ? Buffer.from(b, c, d) : new globalThis[a](b, c, d);
+        return a === "Buffer"
+          ? Buffer.from(b, c, d)
+          : new (firstValues.get(globalThis)?.get(a) ?? globalThis[a])(b, c, d);
       case "decorated":
         if (isWrapper(a)) return a;
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
@@ -1262,9 +1268,17 @@ function bridge(roots, units, open) {
   const replaced = new WeakMap();
   /** What the engine itself had, where the program has replaced a member of the system library. */
   const firstValues = new WeakMap();
+  const firstAt = (o, key) => firstValues.get(o)?.get(key) ?? o[key];
+  /** For each accessor of a prototype that the program has replaced, an object that still has it. */
+  const firstAccessors = new WeakMap();
   const processPrototype = Reflect.getPrototypeOf(process);
   const additions = new WeakMap();
-  const callOriginal = (o, name, args) => Reflect.apply(replaced.get(o)?.get(name) ?? o[name], o, args);
+  const callOriginal = (o, name, args) =>
+    Reflect.apply(
+      firstAt(Object.hasOwn(o, name) || firstValues.get(o)?.has(name) ? o : Object.getPrototypeOf(o), name),
+      o,
+      args,
+    );
   /** See spelled/intl.js. */
   function fromSetup(setup) {
     const [locale, ...lines] = setup.split("\n");
@@ -1277,16 +1291,17 @@ function bridge(roots, units, open) {
   /** The default formatters serve one zone. With a list of locales, one is made for the current zone. */
   const isInLaterZone = name => firstZones.getOrInsert(name, variables.TZ) !== variables.TZ;
   const QUESTIONS = {
-    "this use of Intl": (setup, kind, name, x) => (kind === "Date" ? new Date(x) : x)[name](...fromSetup(setup)),
+    "this use of Intl": (setup, kind, name, x) =>
+      callOriginal(kind === "Date" ? new Date(x) : x, name, fromSetup(setup)),
     "arithmetic on a BigInt": (op, a, b) => OPERATORS[op](a, b).toString(16),
     "encoding text": (text, from, to) => Buffer.from(text, from).toString(to),
     "this input to a host API": (module, name, ...args) => callOriginal(MODULES[module](), name, args),
     "this access to a Buffer": (length, name, ...args) => Buffer.allocUnsafe(length)[name](...args),
     "joining buffers": (at, x) =>
       (at < 0 ? Buffer.concat([Buffer.alloc(0)], x) : Buffer.concat([...Array(at).fill(Buffer.alloc(0)), x])).length,
-    "making a date": (how, ...args) => (how === "new" ? +new Date(...args) : Date[how](...args)),
+    "making a date": (how, ...args) => (how === "new" ? +new Date(...args) : callOriginal(Date, how, args)),
     "this method of a date": (time, name, ...args) =>
-      name.startsWith("toLocale") && isInLaterZone(name) ? new Date(time)[name]([]) : new Date(time)[name](...args),
+      callOriginal(new Date(time), name, name.startsWith("toLocale") && isInLaterZone(name) ? [[]] : args),
     "converting to a BigInt": x => BigInt(x).toString(16),
     "this method of a primitive": (x, name, ...args) => x[name](...args),
     "a format string in console.log": (fd, ...items) => callOriginal(console, fd === 1 ? "log" : "error", items),
@@ -1327,7 +1342,7 @@ function bridge(roots, units, open) {
     const pathOf = x => (x?.protocol === "file:" ? Bun.fileURLToPath(x.href) : x);
     const parts = [pathOf(cwd) ?? "", pathOf(name)];
     if (parts.some(part => typeof part !== "string")) return name;
-    return __forks.get(process.getBuiltinModule("node:path").resolve("/$bunfs/root", ...parts)) ?? name;
+    return __forks.get(getBuiltinModule("node:path").resolve("/$bunfs/root", ...parts)) ?? name;
   }
   if (__processes) {
     const { fork: original } = __processes;
@@ -1432,7 +1447,8 @@ function bridge(roots, units, open) {
       for (const [id, { _destroyed }] of timers) if (_destroyed) request(Op.TIMER, id, true);
       timerLimit = 2 * timers.size + 64;
     },
-    format: (name, setup) => new Intl[name](...fromSetup(setup)),
+    // Without a computed read of Intl itself, AOT would lock its classes.
+    format: (name, setup) => new (firstValues.get(Intl)?.get(name) ?? Intl[name])(...fromSetup(setup)),
     claimWarning(code) {
       const { emitWarning } = process;
       let isFirst = false;
@@ -1441,7 +1457,7 @@ function bridge(roots, units, open) {
       const hides =
         !Object.hasOwn(process, "noDeprecation") &&
         Reflect.defineProperty(process, "noDeprecation", { value: false, configurable: true });
-      process.getBuiltinModule("node:util").deprecate(() => {}, "", code)();
+      getBuiltinModule("node:util").deprecate(() => {}, "", code)();
       if (hides) delete process.noDeprecation;
       return ((process.emitWarning = emitWarning), isFirst);
     },
@@ -1570,7 +1586,7 @@ function bridge(roots, units, open) {
       Proxy,
     ];
     const kept = new Set([...language, ...language.map(C => C.prototype), Iterator.prototype]);
-    const { env, getBuiltinModule } = process;
+    const { env } = process;
     const { bind } = Function.prototype;
     let evaluate;
     /** In a chain of frames of node:async_hooks, the "storage" whose value is the static context. */
@@ -1615,9 +1631,9 @@ function bridge(roots, units, open) {
         return result.done ? end : result.value;
       },
       callMember: (module, path, ...args) => memberAt(module, path)(...args),
-      setMember: (module, key, value) => void (process.getBuiltinModule(module)[key] = value),
+      setMember: (module, key, value) => void (getBuiltinModule(module)[key] = value),
       mirror(module, key, value) {
-        const o = process.getBuiltinModule(module);
+        const o = getBuiltinModule(module);
         const first = firstValues.getOrInsert(o, new Map()).getOrInsert(key, o[key]);
         Reflect.set(o, key, value ?? first);
       },
@@ -1626,14 +1642,14 @@ function bridge(roots, units, open) {
       prototypeBeside: (o, isFunction) => Object.getPrototypeOf(binding.blankBeside(o, isFunction || undefined)),
       bind: (f, ...args) => Reflect.apply(bind, f, args),
       subscribe(module, name, f) {
-        const channel = process.getBuiltinModule(module).channel(name);
+        const channel = getBuiltinModule(module).channel(name);
         // All of them have the same one.
         channel.unsubscribe((subscriber ??= f));
         if (f) channel.subscribe(subscriber);
       },
       /** Tells static code of every other subscriber and store. A channel takes this prototype once it has one. */
       followChannels(module, _, f) {
-        const channel = process.getBuiltinModule(module).channel(Symbol());
+        const channel = getBuiltinModule(module).channel(Symbol());
         const active = (channel.subscribe(f), Object.getPrototypeOf(channel));
         channel.unsubscribe(f);
         for (const key of ["subscribe", "unsubscribe", "bindStore", "unbindStore"])
@@ -1650,8 +1666,8 @@ function bridge(roots, units, open) {
       weaken: o => WeakRef.prototype.deref.bind(new WeakRef(o)),
       makeError: binding.makeError,
       native: nativeAt,
-      addLoader: (_, extension, load) => void (process.getBuiltinModule("module")._extensions[extension] = load),
-      moduleCache: () => process.getBuiltinModule("module")._cache,
+      addLoader: (_, extension, load) => void (getBuiltinModule("module")._extensions[extension] = load),
+      moduleCache: () => getBuiltinModule("module")._cache,
       describeResponse: binding.describeResponse,
       pairsInLines: text => text.split("\0").map(line => line.split("\n")),
       amend: (o, ...list) => void binding.amend(o, list),
@@ -1675,12 +1691,7 @@ function bridge(roots, units, open) {
       },
       wakeAfter: (delay, f) => void setTimeout(f, delay).unref(),
       original: path =>
-        path
-          .split(".")
-          .reduce(
-            (o, key) => (key.includes(":") ? moduleAt(key) : (firstValues.get(o)?.get(key) ?? o[key])),
-            globalThis,
-          ),
+        path.split(".").reduce((o, key) => (key.includes(":") ? moduleAt(key) : firstAt(o, key)), globalThis),
       isInGraph: () => !!Bun.ModuleGraph.current,
       trackContexts: binding.trackContexts,
       /** Makes each "run" in progress look at the frames again, as any "disable" does. */
@@ -1695,7 +1706,7 @@ function bridge(roots, units, open) {
         else frame.prev = frameFor(context, frame.prev);
       },
       module(name) {
-        const module = process.getBuiltinModule(name);
+        const module = getBuiltinModule(name);
         return module && loaded(name, module);
       },
       reparent(o, prototype) {
@@ -1747,6 +1758,10 @@ function bridge(roots, units, open) {
         // Taking the samples later would run the program's code.
         if (key === "nextTick" || Object.hasOwn(o, "prependListener") || Object.hasOwn(o, "_destroy"))
           Object.keys(SAMPLES).forEach(symbolsOf);
+        if (!replaced.get(o)?.has(key) && Object.hasOwn(o, "constructor")) {
+          const d = Reflect.getOwnPropertyDescriptor(o, key);
+          if (d?.get) firstAccessors.getOrInsert(o, new Map()).set(key, Object.create(null, { [key]: d }));
+        }
         replaced.getOrInsert(o, new Map()).getOrInsert(key, old);
         if (isStatic(old)) firstValues.getOrInsert(o, new Map()).getOrInsertComputed(key, () => o[key]);
         // A built-in such as console.log arrives as the engine's own. Other values may be settings, which have to stay current.

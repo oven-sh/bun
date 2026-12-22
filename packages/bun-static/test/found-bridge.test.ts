@@ -66,6 +66,10 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["wrapped-console", "--without parts"],
     ["wrapped-console", "--without inference"],
     ["wrapped-console", "--without inference --sealed"],
+    ["wrapped-classes", "--without parts"],
+    ["wrapped-classes", "--without inference"],
+    ["wrapped-members", "--without parts"],
+    ["wrapped-members", "--without inference"],
   ])("%s %s", async (name, flags) => {
     using directory = tempDir("bun-static-found", {});
     const [entry, exe] = [join(import.meta.dir, `found/bridge/${name}.js`), `${directory}/main`];

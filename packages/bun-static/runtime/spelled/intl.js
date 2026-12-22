@@ -120,7 +120,11 @@ function provideFormat(name, formatFor, members) {
       const a =
         takesList && $is(given, "object") && !$is(given, "array") && !$is(given, "host") ? itemsToFormat(given) : given;
       const format = ($runtimeOnly(), $is(this, "host") ? undefined : this.$$format);
-      return (ours && format ? ours(format, a, b) : undefined) ?? narrow(showTo(realOf(this)[key], realOf(this), a, b));
+      // An open program may have replaced the method in the engine's prototype too.
+      return (
+        (ours && format ? ours(format, a, b) : undefined) ??
+        narrow(showTo(__open && key !== bound ? method : realOf(this)[key], realOf(this), a, b))
+      );
     }
     function get() {
       if ($is(this, "host")) return hostOnly(this[key]);

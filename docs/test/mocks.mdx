@@ -341,7 +341,7 @@ test("mock.module", async () => {
 });
 ```
 
-Like the rest of Bun, module mocks support both `import` and `require`. `require()` can't wait for an async factory. If the factory hasn't been called yet, `require()` of the mocked module returns the original, and `require()` of a module that imports it throws. `require()` can load a helper that has hoisted `vi.mock()` or `jest.mock()` calls and imports, unless one of those imports has to wait, for such a factory or for a top-level `await`.
+Like the rest of Bun, module mocks support both `import` and `require`. `require()` can't wait for an async factory. If the factory hasn't been called yet, `require()` of the mocked module returns the original, and `require()` of a module that imports it throws. `require()` can load a helper that has hoisted `vi.mock()` or `jest.mock()` calls and imports, unless one of those imports has to wait, for such a factory or for a top-level `await`. While a mock factory runs, such a helper always waits for its imports, so a factory has to load it with `await import()`.
 
 ### Overriding Already Imported Modules
 

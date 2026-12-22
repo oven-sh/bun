@@ -1630,15 +1630,17 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
     RETURN_IF_EXCEPTION(scope, {});
 
     String referrer = makeString(url.fileSystemPath(), url.queryWithLeadingQuestionMark());
+    // Once it has waited, a module that imports it back waits for it. Only import() tells the loader that it waits for that module in turn.
+    auto* referrerEntry = loader->registryEntry(JSC::Identifier::fromString(vm, referrer));
+    if (!referrerEntry || !isModuleEvaluating(referrerEntry->record()))
+        return JSValue::encode(jsUndefined());
     // A plugin sees the import() that it stands for.
     auto& onResolvePlugins = defaultGlobalObject(globalObject)->onResolvePlugins;
     onResolvePlugins.isResolvingImportCall = true;
     auto key = loader->resolve(globalObject, JSC::Identifier::fromString(vm, specifier), JSC::Identifier::fromString(vm, referrer), nullptr, /* useImportMap */ true);
     onResolvePlugins.isResolvingImportCall = false;
     RETURN_IF_EXCEPTION(scope, {});
-    // Once it has waited, its importers wait for it.
-    if (auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, referrer)); entry && isModuleEvaluating(entry->record()))
-        plugins.modulesImportingWithoutWaiting.add(referrer);
+    plugins.modulesImportingWithoutWaiting.add(referrer);
 
     const auto leaveToImportCall = [&](JSObject* fetch) {
         plugins.importLeftPending = Zig::BunPlugin::OnLoad::ImportLeftPending { specifier, url.fileSystemPath(), key.string(), JSC::Strong<JSObject> { vm, fetch } };
@@ -1660,9 +1662,7 @@ JSC_DEFINE_HOST_FUNCTION(Zig::functionImportMeta__importWithoutWaiting, (JSC::JS
         SetForScope leavesLoadPending(plugins.isImportingWithoutWaiting, true);
         promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
     }
-    JSObject* fetch = plugins.keyOfFetchLeftPending == key.string() ? plugins.fetchLeftPending.get() : nullptr;
-    plugins.keyOfFetchLeftPending = {};
-    plugins.fetchLeftPending.clear();
+    JSObject* fetch = plugins.takeFetchLeftPending(key.string());
     RETURN_IF_EXCEPTION(scope, {});
     promise->markAsHandled();
     if (promise->status() == JSPromise::Status::Rejected) {
@@ -4635,11 +4635,13 @@ JSC::JSPromise* GlobalObject::importModuleWithLoader(Zig::GlobalObject* globalOb
             return imported;
     }
 
+    // A module that import.meta.importWithoutWaiting() loads does not wait for its own import() calls, so they run after that load, not within it.
+#if ENABLE(AOT)
+    SetForScope suspendedQueue(vm.m_suspendedSynchronousModuleQueue, plugins.isImportingWithoutWaiting ? vm.m_synchronousModuleQueue : vm.m_suspendedSynchronousModuleQueue);
+#endif
     auto result = loader->requestImportModuleForKey(globalObject, key, referrer, WTF::move(parameters), nullptr, phase, referrerAsyncOrder);
-    if (plugins.fetchLeftPending) [[unlikely]] {
-        plugins.keyOfFetchLeftPending = {};
-        plugins.fetchLeftPending.clear();
-    }
+    if (plugins.fetchLeftPending) [[unlikely]]
+        plugins.clearFetchLeftPending();
     if (scope.exception()) [[unlikely]] {
         return JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope);
     }
@@ -4787,11 +4789,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     };
 
     JSC::JSObject* fetchLeftPending = nullptr;
-    if (plugins.fetchLeftPending && !entry && plugins.keyOfFetchLeftPending == moduleKey) [[unlikely]] {
-        fetchLeftPending = plugins.fetchLeftPending.get();
-        plugins.keyOfFetchLeftPending = {};
-        plugins.fetchLeftPending.clear();
-    }
+    if (plugins.fetchLeftPending && !entry && plugins.keyOfFetchLeftPending == moduleKey) [[unlikely]]
+        fetchLeftPending = plugins.takeFetchLeftPending(moduleKey);
 
     // require(esm) needs the entire dependency graph to load without yielding
     // to microtasks. The async fetch path goes through the transpiler thread
@@ -5367,6 +5366,9 @@ static void didEvaluateModuleImportingWithoutWaiting(Zig::GlobalObject* globalOb
         return;
     auto* record = dynamicDowncast<JSC::CyclicModuleRecord>(moduleRecord);
     if (!record || !record->hasTLA() || record->status() != JSC::CyclicModuleRecord::Status::Evaluating || stateOfModuleBody(record) != ModuleBodyState::RunningOrDone)
+        return;
+    // What waits for the module already goes on only if it ends as an asynchronous one.
+    if (!record->asyncParentModules().isEmpty())
         return;
     record->setAsyncEvaluationOrder({});
     // The reactions on the old one would finish the evaluation a second time.

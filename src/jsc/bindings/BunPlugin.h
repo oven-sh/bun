@@ -187,6 +187,18 @@ public:
         // The root of such a load, if its fetch is pending, for example on an onLoad() callback.
         String keyOfFetchLeftPending;
         JSC::Strong<JSC::JSObject> fetchLeftPending;
+        void clearFetchLeftPending()
+        {
+            keyOfFetchLeftPending = {};
+            fetchLeftPending.clear();
+        }
+        // Null if the pending fetch is another module's. No fetch is pending afterwards.
+        JSC::JSObject* takeFetchLeftPending(const String& key)
+        {
+            auto* fetch = keyOfFetchLeftPending == key ? fetchLeftPending.get() : nullptr;
+            clearFetchLeftPending();
+            return fetch;
+        }
         // What import.meta.importWithoutWaiting() returned undefined for. The import() that follows goes on with it, so that no plugin is called twice.
         struct ImportLeftPending {
             String specifier;
@@ -291,8 +303,7 @@ public:
             moduleMocksWithTurn.clear();
             modulesGivenTimeToRequestImports.clear();
             modulesImportingWithoutWaiting.clear();
-            keyOfFetchLeftPending = {};
-            fetchLeftPending.clear();
+            clearFetchLeftPending();
             importLeftPending.reset();
             loadRoots.clear();
             loadRootsDuringFactories.clear();

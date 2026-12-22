@@ -650,6 +650,60 @@ describe.concurrent("in a file that a test imports", () => {
     ).toEqual([["from", "db", "db"]]);
   });
 
+  test("what it imports after a top-level await can import it back", async () => {
+    expect(
+      await events({
+        ...dep,
+        "slow.ts": `await Bun.sleep(1); export const slow = "slow";`,
+        "back.ts": `import { name } from "./setup"; export const back = () => name();`,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { slow } from "./slow";
+          import { back } from "./back";
+          ${mocksDep}
+          export function name() { return "setup"; }
+          export const both = () => [slow, back()];
+        `,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { both } from "./setup";
+          test("print", () => console.log(JSON.stringify(both())));
+        `,
+      }),
+    ).toEqual([["slow", "setup"]]);
+  });
+
+  test("an import() that nothing awaits runs after it", async () => {
+    expect(
+      await events({
+        ...dep,
+        "lazy.ts": `import { name } from "./setup"; events.push("lazy " + name);`,
+        "starts-lazy.ts": `
+          (globalThis.events ??= []).push("starts lazy");
+          export const lazy = import("./lazy");
+        `,
+        "setup.ts": `
+          import { jest } from "bun:test";
+          import { lazy } from "./starts-lazy";
+          import { other } from "./other";
+          ${mocksDep}
+          export const name = "setup";
+          events.push(other);
+          export const done = () => lazy;
+        `,
+        "other.ts": `export const other = "other";`,
+        "hoist.test.ts": `
+          import { test } from "bun:test";
+          import { done } from "./setup";
+          test("print", async () => {
+            await done();
+            console.log(JSON.stringify(events));
+          });
+        `,
+      }),
+    ).toEqual([["starts lazy", "other", "lazy setup"]]);
+  });
+
   test("it waits for a top-level await and for an async factory", async () => {
     expect(
       await events({

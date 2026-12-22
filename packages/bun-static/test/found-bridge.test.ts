@@ -51,6 +51,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["recompiled", "--without closed,parts"],
     ["recompiled", "--without inference"],
     ["recompiled", "--without inference,system"],
+    ["restored", "--without closed,parts"],
+    ["restored", "--without inference"],
     ["depths", "--without closed --check"],
     ["depths", "--without inference"],
     ...(isASAN ? [] : [["garbage", "--without closed"]]),

@@ -553,7 +553,9 @@ function keepChange(change) {
     // Nor do those keep a value that the program has put there and then replaced.
     const [earliest, latest, old] = [named[first][3], named[last][3], change[4]];
     if (hasValue(latest) && latest.value === old && !($is(old, "object") && isBuiltin(old))) change[4] = undefined;
-    if (isTotal && hasValue(earliest)) earliest.value = d?.value;
+    // But the engine may call a method before it hears that this is gone, and that an inherited one shows again.
+    const isMethod = hasValue(earliest) && typeof earliest.value === "function" && o.$$path !== '["globalThis"]';
+    if (isTotal && hasValue(earliest) && (!isMethod || typeof d?.value === "function")) earliest.value = d?.value;
   }
   if (first < last && isTotal) {
     const before = kind === "change" && named[last][3];

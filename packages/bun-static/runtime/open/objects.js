@@ -486,9 +486,9 @@ function copyExcept(to, source, except) {
     if (isStillOwn(from, key)) $define(to, key, from[key]);
   }
 }
-function keysToCopy(o, mode) {
+function keysToCopy(o, mode, isList) {
   const keys = listOnly(listKeys(o, isProxy(o) ? mode | WITH_UNLISTED : mode));
-  if ($is(o, "indexed") || isExotic(o)) needRoomToCopy(keys.length);
+  if ($is(o, "indexed") || isExotic(o)) needRoomToCopy(keys.length, isList);
   return keys;
 }
 const isStillOwn = (o, key) => isRemote(o) || isListed(o, key);
@@ -547,7 +547,7 @@ function keysOf(subject, inherited) {
     if (lastShrunkHost && $is(o, "host") && o.$$id === lastShrunkHost) lastShrunkHost = 0;
     if (isRemote(o)) return listOf(engine("keysOf", o, 0));
     if (isExotic(o))
-      return typeof subject === "string" ? keysOf(withCharacters(o.$$target, "0"), true) : keysOfProxy(o);
+      return typeof subject === "string" ? keysOf(withListedCharacters(o.$$target), true) : keysOfProxy(o);
   }
   const keys = listOnly(listKeys(o, WITH_NAMES));
   if (!inherited || !$c_dyn_inherits_keys(o)) return keys;
@@ -557,7 +557,7 @@ function keysOf(subject, inherited) {
 /** Also those that are not listed: a loop asks about each when it gets there. */
 function keysOfProxy(o) {
   "use shared";
-  const keys = keysToCopy(o, WITH_NAMES);
+  const keys = keysToCopy(o, WITH_NAMES, true);
   const above = keysOf(prototypeOf(o), true);
   const count = keys.length;
   if (count > 8 && above.length > 8) {
@@ -607,11 +607,15 @@ function withCharacters(wrapper, key) {
   "use shared";
   const [o, text] = [objectOnly(wrapper), textOnly(wrapper.$$primitive)];
   if (digitValue(textOnly(key).charCodeAt(0)) < 10 && $c_dyn_flags(o, 0) < 0) {
-    // Their keys are usually listed next.
-    needRoomToCopy(2 * text.length);
+    needRoomToCopy(text.length);
     for (let i = 0; i < text.length; i++) $c_dyn_put(o, i, text.charAt(i), READ_ONLY | PERMANENT);
   }
   return o;
+}
+/** The same, if their keys may be listed next. */
+function withListedCharacters(wrapper) {
+  const [o, { length }] = [withCharacters(wrapper, "0"), textOnly(wrapper.$$primitive)];
+  return (length > HUGE / 8 && needRoomToGrow(48 * length), o);
 }
 const isProxyOf = (x, o) => $is(x, "object") && isExotic(x) && x.$$target === o;
 /** A trap that is not here goes to the target. So names are read without a hook, and HOOKS has the elements. */
@@ -623,7 +627,7 @@ const LONG_WRAPPER = {
   getOwnPropertyDescriptor: (o, key) => describe(withCharacters(o, key), key),
   defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, d),
   deleteProperty: (o, key) => Reflect.deleteProperty(withCharacters(o, key), key),
-  ownKeys: o => ownKeys(withCharacters(o, "0")),
+  ownKeys: o => ownKeys(withListedCharacters(o)),
   preventExtensions: o => Reflect.preventExtensions(withCharacters(o, "0")),
 };
 
@@ -687,7 +691,8 @@ function entriesOf(subject, withKeys) {
   const known = $c_dyn_entries(subject, +withKeys);
   if (known) return known;
   const [o, out] = [toObject(subject), []];
-  for (const key of keysToCopy(o, WITH_NAMES)) if (isStillOwn(o, key)) $push(out, withKeys ? [key, o[key]] : o[key]);
+  for (const key of keysToCopy(o, WITH_NAMES, true))
+    if (isStillOwn(o, key)) (needRoomForNext(out.length), $push(out, withKeys ? [key, o[key]] : o[key]));
   return out;
 }
 __native(Object, function (x) {
@@ -710,7 +715,8 @@ implement(Object, {
     for (const source of sources) {
       if (!source || $c_dyn_assign(to, source)) continue;
       const from = toObject(source);
-      for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS)) if (isStillOwn(from, key)) to[key] = from[key];
+      for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS, $is(to, "indexed")))
+        if (isStillOwn(from, key)) to[key] = from[key];
     }
     return to;
   },

@@ -355,7 +355,7 @@ function cloneOf(x, copies, depth) {
       ? $call(MAP_WALK, x, (value, key) => $call(MAP_SET, out, inner(key), inner(value)))
       : $call(SET_WALK, x, value => $call(SET_ADD, out, inner(value)));
   if (isRecord)
-    for (const key of keysToCopy(x, WITH_NAMES))
+    for (const key of keysToCopy(x, WITH_NAMES, true))
       $c_dyn_flags(x, key) & ACCESSOR ? (isPlain = false) : $define(out, key, inner(x[key]));
   if ($is(x, "array")) out.length = x.length;
   return isPlain ? out : copies;

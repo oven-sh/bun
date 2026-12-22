@@ -388,7 +388,7 @@ function serveObject(request, o, values) {
   if (request === Op.TRACE) return o ? holdOwned() : traceTables();
 
   if (!$is(o, "object")) return cannot("this request of the engine");
-  if (o.$$handler === LONG_WRAPPER) return serveObject(request, withCharacters(o.$$target, "0"), values);
+  if (o.$$handler === LONG_WRAPPER) return serveObject(request, withListedCharacters(o.$$target), values);
   switch (request) {
     case Op.CALL:
       return callForEngine(o, name, values);

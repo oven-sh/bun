@@ -318,9 +318,11 @@ function needRoomToGrow(bytes) {
   "use rare";
   isHeapNearlyFull() ? throwTooLong() : needRoom($min(bytes + $min(bytes / 4, 4 * HUGE) + HUGE, 2 ** 32 - 1));
 }
+/** For a list of so many small values that have just been made. It takes none of them, which would mix their types. */
+const needRoomForNext = count => void ((count & 16383) === 16383 && needRoomToGrow(16 * count));
 /** Appends a text that has just been made. */
 function pushText(list, text) {
-  if ((list.length & 16383) === 16383) needRoomToGrow(16 * list.length);
+  needRoomForNext(list.length);
   $push(list, text);
 }
 function repeatFar(s, length) {
@@ -1789,13 +1791,13 @@ function keysOf(o, inherited) {
   else if (!inherited) $nonnull(o);
   return append(out, names);
 }
-/** For a caller that makes an entry or a property for each of so many indices, which is far more than the elements take. */
-const needRoomToCopy = count => void (count > HUGE / 8 && needRoomToGrow(112 * count));
+/** For a caller that makes so many elements of a list, or else properties or entries of a table, which take far more. */
+const needRoomToCopy = (count, isList) => void (count > HUGE / 8 && needRoomToGrow((isList ? 24 : 112) * count));
 /** As keysOf, for a caller that only reads the list. */
 function namesOf(o, inherited) {
   if (!$is(o, "object") || $is(o, "indexed") || $is(o, "remote")) {
     const keys = keysOf(o, inherited);
-    return (inherited || needRoomToCopy(keys.length), keys);
+    return (inherited || needRoomToCopy(keys.length, true), keys);
   }
   const names = [];
   inherited ? $keys(names, o, 1) : $keys(names, o, 0);
@@ -1835,7 +1837,11 @@ implement(Object, {
   entries(o) {
     $nonnull(o, "Object.entries requires that input parameter not be null or undefined");
     const out = [];
-    for (const key of namesOf(o, false)) if (isStillOwn(o, key)) $push(out, [key, ownValue(o, key)]);
+    for (const key of namesOf(o, false))
+      if (isStillOwn(o, key)) {
+        if ($is(o, "indexed") || typeof o === "string") needRoomForNext(out.length);
+        $push(out, [key, ownValue(o, key)]);
+      }
     return out;
   },
   fromEntries(entries) {

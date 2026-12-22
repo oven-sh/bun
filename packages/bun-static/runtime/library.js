@@ -453,7 +453,9 @@ const copier = defines =>
   function copySlowly(to, from, ...except) {
     "use sparse";
     if (from == null) return;
-    for (const key of namesOf(from, false)) {
+    const keys = namesOf(from, false);
+    if ($is(from, "indexed") || typeof from === "string") needRoomToCopy(keys.length, $is(to, "indexed"));
+    for (const key of keys) {
       if (except.includes(key) || !isStillOwn(from, key)) continue;
       const value = $is(from, "indexed") || !$is(from, "object") ? from[key] : $ownValue(from, key);
       defines ? $define(to, key, value) : (to[key] = value);

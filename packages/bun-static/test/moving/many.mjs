@@ -13,6 +13,7 @@ const list = (item, count) => `[${Buffer.alloc((item.length + 1) * count, item +
 function contentOf(name) {
   if (name === "parse") return list("[]", 8e6);
   if (name === "text") return `"${Buffer.alloc(5e6, "a")}"`;
+  if (name.startsWith("fitting")) return list("0", 1e6);
   return list("0", name === "print" ? 67e6 : /entries|spread|assign|sources/.test(name) ? 2.2e6 : 4.1e6);
 }
 function apply(name, text) {
@@ -22,6 +23,9 @@ function apply(name, text) {
   if (name === "entries") return Object.entries(value);
   if (name === "spread" || name === "text") return { ...value };
   if (name === "assign") return Object.assign({}, value);
+  if (name === "fitting-values") return Object.values(value);
+  if (name === "fitting-assign") return Object.assign([], value);
+  if (name === "fitting-stringify") return JSON.stringify(new Uint8Array(value.length));
   if (name === "sort") return value.sort();
   if (name === "print") console.log(value);
   return value;
@@ -33,7 +37,10 @@ if (name) {
   try {
     apply(name, text);
   } catch (error) {
-    if (!(error instanceof RangeError)) throw error;
+    if (!(error instanceof RangeError) || name.startsWith("fitting")) throw error;
   }
   console.log(apply(name, "[0]")[0] !== undefined && ballast.every(x => !x[0]) ? "done" : "wrong");
-} else console.log("parse,sources,keys,names,entries,spread,text,assign,sort,print");
+} else
+  console.log(
+    "parse,sources,keys,names,entries,spread,text,assign,sort,print,fitting-values,fitting-assign,fitting-stringify",
+  );

@@ -49,6 +49,8 @@ INLINE B on_heap(V v) { return v - HEAP < HEAP_END - HEAP && (check_alive(v), tr
 INLINE void clear_spare_registers(void) {
 #if defined(__aarch64__)
   asm volatile("mov x13, 0; mov x14, 0; mov x15, 0" : : : "x13", "x14", "x15");
+#else
+  asm volatile("xor %%r10d, %%r10d" : : : "r10");
 #endif
 }
 INLINE P alloc_by_bin(u32 bin) {

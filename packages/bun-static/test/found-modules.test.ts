@@ -156,6 +156,16 @@ describe.skipIf(!hasTier)("found by the tests of Bun", () => {
 });
 
 describe.skipIf(!hasTier)("found in modules and scopes", () => {
+  for (const [entry, text] of [
+    ["main.cjs", 'console.log(require("built"));'],
+    ["main.mjs", 'import built from "built"; console.log(built);'],
+  ])
+    agrees(`a package of ${entry} has a __toESM of its own`, {
+      [entry]: text,
+      "node_modules/built/index.js": `var __toESM = (mod, isNodeMode) => (isNodeMode || !mod.__esModule ? { default: mod } : mod);
+        module.exports = [__toESM(require("marked"), 1).default, __toESM(require("marked")).default];`,
+      "node_modules/marked/index.js": 'exports.__esModule = true; exports.default = "inner";',
+    });
   agrees(
     "this makes a script of a file that is linked",
     {

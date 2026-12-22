@@ -174,7 +174,7 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
       requests.set(callee.name, (requests.get(callee.name) ?? 0) + 1 + repeats);
       if (isTried) tried.add(callee.name);
     }
-    if (callee?.name === "__toESM") imports.push(n);
+    if (callee?.name === "__toESM" && helpers.has(callee.name)) imports.push(n);
     if (callee?.name === "__promiseAll" && helpers.has("__esm") && !isWrapped) joins.push(callee);
     if (callee?.name === "__reExport" && helpers.has(callee.name) && n.arguments[1]?.name)
       stars.set(n.arguments[1], file);
@@ -290,6 +290,7 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
       init?.callee?.name === "__commonJS" &&
       init.arguments[0].type === "FunctionExpression" &&
       init.arguments[0];
+    const earlierImports = imports.length;
     if (helper === "__commonJS" && text(init).startsWith("(cb, mod) => () => (mod ||"))
       replace(init, hasRelatives ? FULL_HELPER : PLAIN_HELPER);
     else if (helper === "__export" && text(init).includes("get: all[name]")) replace(init, EXPORT_HELPER);
@@ -297,6 +298,9 @@ export function emulateLoader({ source, origins, metafile }: Bundle, entry: stri
       replace(init, IMPORT_HELPER);
     else if (s.type === "ExportDefaultDeclaration" && isUnwrapped) replace(s, "");
     else visit(s, !!wrapper);
+    // The bundler does not rename a variable that hides a helper which is not needed there.
+    if (imports.length > earlierImports && /\b__toESM = |\bfunction __toESM\(/.test(text(s)))
+      imports.length = earlierImports;
     if (isBundled && isExact && !file.includes("/node_modules/"))
       (wrapper ? wrapper.body.body : [s]).forEach(restoreKeyword);
     if (wrapper) visitFile(s, id.name, wrapper);

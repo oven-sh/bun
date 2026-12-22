@@ -604,6 +604,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
   protocols that the source does not spell, `return()` through a `yield*` whose source yields again, and other corners. `test/corpus.ts` lists the programs that differ.
 - A weak collection keeps a key that is a symbol. Unless the program is in parts, one that has never had more than eight entries keeps them.
 - **Unless the program is in parts, some objects that the build has made are never freed**, nor is what they lead to: those that are constants in the code, captured by a closure of the build, or weak keys, and at times those that an array of the build has had. In a program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, none is freed. A linked queue that starts with such a node grows without bound, unless it clears the link of a node that it removes.
+- A function that can reach `ptr` of `bun:ffi` keeps its variables longer than other functions do, at most until it returns, so their memory is freed later.
 - A variable that is not read again only keeps its buffer where the build finds the way from its function to `ptr` or to a native function ([held variables](DESIGN.md#held-variables)). It does not follow computed names or tables of functions. A buffer that nothing holds is reused sooner than in Bun, and `transfer` gives a buffer that `ptr` has seen a new address.
 - A dead symbol keeps its description until its place is used again. Millions with computed descriptions take hundreds of MB.
 - Unless the program is in parts, a finished generator keeps its last value.
@@ -719,5 +720,5 @@ Known bugs:
 - A `.cjs` file with no sign of CommonJS may run twice if it is both required and imported, or else its namespace has a `default`. After a failed `import()`, `require` may throw the same error where Bun runs the file again. A file that runs again keeps its template objects.
 - In a cycle of modules, a class or a default export that Bun moves to the top of its file may still be in its dead zone. A read of a member of an enum may miss a store through an alias.
 - In a closed program, an `arguments` object that outlives its call does not follow its parameters. In any program, a script of `node:vm` has its own `process.versions`.
-- `Duplex` misses earlier changes to `Writable.prototype`. `structuredClone` may ignore `markAsUncloneable`. `Bun.embeddedFiles` also lists the data that the build has found. In parts, a method named `stack` hides that of an error, and the reason of an aborted signal has no `line`.
+- `Duplex` misses earlier changes to `Writable.prototype`. `Bun.embeddedFiles` also lists the data that the build has found. In parts, a method named `stack` hides that of an error, and the reason of an aborted signal has no `line`.
 - Needless refusals: copying into `process.env`.

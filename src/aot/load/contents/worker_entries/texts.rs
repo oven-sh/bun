@@ -126,6 +126,7 @@ impl ContentsScan<'_, '_> {
         let mut is_known = true;
         if !is_constant {
             for value in self.find_values_given(argument) {
+                self.made_of_source_paths.get_mut().clear();
                 let behind_object_url = match is_evaluated {
                     true => None,
                     false => self.find_texts_behind_object_url(value),
@@ -133,7 +134,11 @@ impl ContentsScan<'_, '_> {
                 if let Some((held, r#type)) = behind_object_url {
                     let held = held.iter().map(|contents| (atoms.intern(contents), r#type));
                     self.found.texts_behind_object_urls.extend(held);
+                    self.keep_source_paths_of_code();
                 } else if let Some(text) = self.find_text(value, &mut Vec::new()) {
+                    if is_evaluated || is_url_with_text(&text) {
+                        self.keep_source_paths_of_code();
+                    }
                     texts.push(atoms.intern(&text));
                 } else {
                     is_known = false;
@@ -150,6 +155,10 @@ impl ContentsScan<'_, '_> {
             }
         }
         is_known
+    }
+
+    fn keep_source_paths_of_code(&mut self) {
+        (self.found.source_paths_in_code).append(self.made_of_source_paths.get_mut());
     }
 
     pub(super) fn is_told_to_evaluate(&self, options: ExprId) -> bool {
@@ -299,12 +308,28 @@ impl ContentsScan<'_, '_> {
             ExprKind::TaggedTemplate(tagged) => self.find_raw_text(tagged, names),
             ExprKind::Ident(_) => self.find_text_under_name(expression, names),
             ExprKind::Call(call) => self.find_text_of_call(call, names),
-            ExprKind::New(call) => self.find_href_of_new_url(call, names),
+            ExprKind::New(call) => {
+                self.note_in_place_of_source_paths(|| self.find_href_of_new_url(call, names))
+            }
             ExprKind::Dot { .. } | ExprKind::Index { .. } => {
                 self.find_text_of_member(expression, names)
             }
             _ => None,
         }
+    }
+
+    fn note_in_place_of_source_paths(
+        &self,
+        find_path: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let before = self.made_of_source_paths.borrow().len();
+        let path = find_path()?;
+        let mut made = self.made_of_source_paths.borrow_mut();
+        if made.len() > before {
+            made.truncate(before);
+            made.push(path.clone());
+        }
+        Some(path)
     }
 
     fn find_raw_text(&self, tagged: CallId, names: &mut Vec<SymbolId>) -> Option<Vec<u8>> {
@@ -325,7 +350,9 @@ impl ContentsScan<'_, '_> {
     fn find_text_under_name(&self, name: ExprId, names: &mut Vec<SymbolId>) -> Option<Vec<u8>> {
         let &FinishedFile { hir, bound, .. } = self.request;
         if let Binding::CommonJs(variable) = bound.binding(name) {
-            return self.find_source_path(name, variable);
+            let path = self.find_source_path(name, variable)?;
+            self.made_of_source_paths.borrow_mut().push(path.clone());
+            return Some(path);
         }
         if let Some(separator) = self.find_separator(name) {
             return Some(separator);
@@ -409,10 +436,12 @@ impl ContentsScan<'_, '_> {
             return encode(&self.find_text(hir.ids(hir[call].args).next()?, names)?);
         }
         if let Some(function) = self.find_export_of(known.paths, callee) {
-            return self.find_path_made(function, call, names);
+            let find = || self.find_path_made(function, call, names);
+            return self.note_in_place_of_source_paths(find);
         }
         if let Some(function) = self.find_export_of(known.urls, callee) {
-            return self.find_text_made_of_url(function, call, names);
+            let find = || self.find_text_made_of_url(function, call, names);
+            return self.note_in_place_of_source_paths(find);
         }
         match hir.member_key(callee) {
             Some((url, MemberKey::Name(method)))

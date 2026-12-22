@@ -75,6 +75,7 @@ pub(crate) struct FileContents {
     pub folders_of_templates: Vec<Atom>,
     pub texts_behind_object_urls: Vec<(Atom, Option<Atom>)>,
     pub code_by_levels_above_root: Vec<(usize, Atom, Option<Option<Atom>>)>,
+    pub source_paths_in_code: Vec<Vec<u8>>,
     pub worker_constructor: WorkerConstructorUse,
     pub starts_worker_out_of_sight: bool,
     pub node_workers_out_of_sight: Vec<NodeWorkerOutOfSight>,

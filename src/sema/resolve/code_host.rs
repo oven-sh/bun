@@ -131,6 +131,11 @@ pub trait CodeHost: Host {
         bun_paths::is_absolute(specifier)
     }
 
+    /// What `written` is here, if it is a path of this machine as another platform spells it.
+    fn read_path_spelled_for_target(&self, _written: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
     fn create_module_from_data_url(&self, _url: &[u8]) -> Option<Vec<u8>> {
         None
     }

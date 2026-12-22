@@ -53,22 +53,28 @@ use crate::link::{Leftovers, LinkedFunctions, run_beside, run_one_after_the_othe
 use crate::load::contents::ProgramContents;
 use crate::load::contents::entry_points::{
     NameOfLoad, is_relative_path, join_below_root, name_from_working_directory,
+    spell_root_of_executable,
 };
-use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
+use crate::load::contents::worker_entries::{
+    find_file_named_as_in_executable, read_file_url, source_path_of, without_separators_of_run,
+};
 use crate::load::host::{FilesReadByModules, UnreachedFile, ValueSources};
+use crate::load::module_paths::PathStyle;
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
 use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform};
 use crate::module_keys::is_name_of_text;
 use crate::module_list::ModuleList;
 use crate::modules::ModuleGraph;
-use crate::options::{Options, PathOptions};
+use crate::options::Options;
 use crate::report::{ModuleOrigin, Outline, SourceTexts};
 use crate::statistics::{
     LimitValues, Stage, StageClock, Statistics, log_part_of_time_outside_stages,
     log_time_outside_stages,
 };
 use bun_ast::Log;
-use bun_options_types::aot_options::{ExplainSet, TargetPlatform};
+use bun_core::strings::replace_char;
+use bun_options_types::aot_options::{ExplainSet, TargetPlatform, spell_for_build_machine};
+use bun_paths::Path;
 use bun_sema::atom::Interner;
 use bun_sema::check::aot::BuiltinTypeSymbols;
 use bun_sema::program::FileId;
@@ -82,6 +88,7 @@ use bun_sys::{Fd, File};
 use core::fmt;
 use core::time::Duration;
 use rustc_hash::FxHashMap;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
@@ -267,7 +274,6 @@ struct FrontEndOutput {
     texts: SourceTexts,
     entry_points: Vec<EntryPointPaths>,
     folders: Vec<FolderPaths>,
-    #[cfg(not(test))]
     holds_source_paths: bool,
     modules: Option<ListedModules>,
 }
@@ -378,31 +384,46 @@ fn describe_missing_library_modules(
 fn names_one_of<'f>(
     name: &[u8],
     mut files: impl Iterator<Item = &'f EntryPointPaths>,
-    paths: &PathOptions,
+    options: &Options<'_>,
     levels_above_root: usize,
+    holds_source_paths: bool,
 ) -> bool {
-    let below_root = [&paths.module_prefix[..], name].concat();
-    let on_disk = find_file_named_as_in_executable(paths, levels_above_root, name)
+    let paths = &options.paths;
+    let style = match is_name_of_text(name) {
+        true => PathStyle::Posix,
+        false => PathStyle::of_module_prefix(paths),
+    };
+    let portable = without_separators_of_run(name.to_vec(), style);
+    let below_root = [&paths.module_prefix[..], &portable].concat();
+    let find_source = || {
+        let path = spell_for_build_machine(options.aot.platform, &paths.root_directory, name);
+        let path = path.filter(|_| holds_source_paths)?;
+        Some(Path::resolve(&[&read_file_url(&path).unwrap_or(path)]).to_vec())
+    };
+    let on_disk = find_file_named_as_in_executable(paths, levels_above_root, &portable)
+        .or_else(find_source)
         .or_else(|| find_file_named_as_in_executable(paths, levels_above_root, &below_root))
         .map(|path| source_path_of(&path));
-    let looked_under = match is_relative_path(name) {
-        true => {
-            let root = paths.module_prefix.iter();
-            let root: Vec<u8> = root
-                .map(|&byte| if byte == b'\\' { b'/' } else { byte })
-                .collect();
-            vec![
-                join_below_root(&root, levels_above_root, name),
-                name_from_working_directory(name),
-            ]
-        }
+    let mut looked_under = match is_relative_path(&portable) {
+        true => vec![
+            join_below_root(
+                &spell_root_of_executable(paths),
+                levels_above_root,
+                &portable,
+            ),
+            name_from_working_directory(&portable),
+        ],
         false => Vec::new(),
     };
+    looked_under.push(portable);
     files.any(|file| {
-        file.public_path == name
-            || file.source_path == name
+        let public_path = match style {
+            PathStyle::Windows => replace_char(&file.public_path, b'\\', b'/'),
+            PathStyle::Posix => Cow::Borrowed(&file.public_path[..]),
+        };
+        file.source_path == name
             || Some(&file.source_path) == on_disk.as_ref()
-            || looked_under.contains(&file.public_path)
+            || looked_under.iter().any(|it| *it == *public_path)
     })
 }
 
@@ -876,7 +897,7 @@ impl<'a> Build<'a> {
                 .iter()
                 .chain(&self.started_workers.names);
             let levels = self.started_workers.levels_above_root;
-            if names_one_of(name, compiled, &options.paths, levels) {
+            if names_one_of(name, compiled, options, levels, output.holds_source_paths) {
                 continue;
             }
             self.started_workers.code = CodeOfWorkers::Unseen;

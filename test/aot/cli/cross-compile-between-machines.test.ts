@@ -104,7 +104,10 @@ describe(`on ${self}`, () => {
     const outfile = join(folder, "built", name, exe("program", target));
     mkdirSync(dirname(outfile), { recursive: true });
     const flags = [`--target=${target}`, `--compile-executable-path=${await bunOf(target)}`, `--outfile=${outfile}`];
-    built(await spawned([await bunOf(self), "compile", ...args, ...flags], cwd, env));
+    const build = await spawned([await bunOf(self), "compile", ...args, ...flags], cwd, env);
+    built(build);
+    // A Worker that seems to start from a file that isn't compiled.
+    if (name === "project") expect(build.stderr).not.toContain("TS100081");
     const file = readFileSync(outfile);
     rmSync(outfile);
     return file;
@@ -119,6 +122,19 @@ describe(`on ${self}`, () => {
     const flags = [`--target=${target}`, "--no-compile-runtime", `--outfile=${outfile}`];
     built(await spawned([await bunOf(self), "compile", ...entryPoints, ...flags], cwd, env));
     return readFileSync(outfile);
+  }
+
+  /** cross-compile.test.ts has the other direction. */
+  async function findLoadedByText(target: string) {
+    const names = ["inside", "outside"];
+    using dir = tempDirWithBunTypes("cross-compile-external", {
+      ...Object.fromEntries(names.map(name => [`${name}.cjs`, `console.log("text of ${name}.");`])),
+      "main.cjs": `const { Worker } = require("node:worker_threads");
+new Worker('require("' + __dirname + '/inside.cjs"); require("' + __dirname + '/outside.cjs");', { eval: true });
+`,
+    });
+    const file = await compile(target, String(dir), "external", "main.cjs", "--external=./outside.cjs");
+    return names.filter(name => file.includes(`text of ${name}.`));
   }
 
   /** The hash of each executable, and its image, which tells what differs. */
@@ -150,6 +166,7 @@ describe(`on ${self}`, () => {
     send("program-file", target, Bun.gzipSync(await compileProgramFile(target, join(String(dir), "app"))));
     await sendExecutable("obfuscated", join(String(toObfuscate), "app"), ...entryPoints, buildFlags.obfuscate);
     await sendExecutable("suite", dirname(suite), suite);
+    if (isWindows(self) && !isWindows(target)) expect(await findLoadedByText(target)).toEqual(["inside"]);
     rmSync(join(folder, target), { recursive: true });
   });
 

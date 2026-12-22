@@ -272,6 +272,46 @@ fn spell_windows_path_for_posix(path: &[u8]) -> Vec<u8> {
     spelled
 }
 
+/// The path of the machine that builds for which `spell_for_target` answers `spelled`, or its URL. It lies on the drive or the share of `root`.
+pub fn spell_for_build_machine(
+    platform: Option<TargetPlatform>,
+    root: &[u8],
+    spelled: &[u8],
+) -> Option<Vec<u8>> {
+    match platform.filter(|it| !it.spells_paths_like_build_machine())? {
+        TargetPlatform::Windows => read_posix_path_spelled_for_windows(spelled),
+        _ => read_windows_path_spelled_for_posix(bun_paths::volume(root), spelled),
+    }
+}
+
+fn read_posix_path_spelled_for_windows(spelled: &[u8]) -> Option<Vec<u8>> {
+    if let Some(below) = spelled.strip_prefix(b"file:///C:/") {
+        return Some([b"file:///", below].concat());
+    }
+    let path = spelled.strip_prefix(b"C:")?;
+    matches!(path, [b'/' | b'\\', ..])
+        .then(|| bun_core::strings::replace_char(path, b'\\', b'/').into_owned())
+}
+
+fn read_windows_path_spelled_for_posix(volume: &[u8], spelled: &[u8]) -> Option<Vec<u8>> {
+    if let Some(spelled) = spelled.strip_prefix(b"file://") {
+        let mut path = read_windows_path_spelled_for_posix(volume, spelled)?;
+        bun_core::strings::replace_char_in_place(&mut path, b'\\', b'/');
+        let scheme: &[u8] = if path.starts_with(b"//") {
+            b"file:"
+        } else {
+            b"file:///"
+        };
+        return Some([scheme, &path].concat());
+    }
+    let below = spelled.strip_prefix(&spell_windows_path_for_posix(volume)[..])?;
+    match below {
+        [] => Some([volume, b"/"].concat()),
+        [b'/', ..] => Some([volume, below].concat()),
+        _ => None,
+    }
+}
+
 impl AotOptions {
     pub fn hides_names(&self) -> bool {
         self.obfuscates && !self.keeps_names
@@ -364,6 +404,49 @@ mod tests {
             (b"", b""),
         ] {
             assert_eq!(spell_windows_path_for_posix(windows), posix);
+        }
+    }
+
+    #[test]
+    fn path_spelled_for_the_target_is_read_back() {
+        for (spelled, posix) in [
+            (&br"C:\home\a\b.js"[..], Some(&b"/home/a/b.js"[..])),
+            (br"C:\home\a/b.js", Some(b"/home/a/b.js")),
+            (b"C:/home/a/", Some(b"/home/a/")),
+            (b"file:///C:/home/a%20b?c", Some(b"file:///home/a%20b?c")),
+            (b"file:///B:/%7EBUN/root/a.js", None),
+            (b"B:/~BUN/root/a.js", None),
+            (b"C:a", None),
+            (b"/home/a", None),
+            (b"./a", None),
+        ] {
+            let read = read_posix_path_spelled_for_windows(spelled);
+            assert_eq!(read.as_deref(), posix);
+        }
+        for (volume, spelled, windows) in [
+            (&b"D:"[..], &b"/D/a/b.js"[..], Some(&b"D:/a/b.js"[..])),
+            (b"d:", b"/D/a/", Some(b"d:/a/")),
+            (b"D:", b"/D", Some(b"D:/")),
+            (b"D:", b"file:///D/a%20b?c", Some(b"file:///D:/a%20b?c")),
+            (b"D:", b"file:///$bunfs/root/a.js", None),
+            (b"D:", b"/C/a/b.js", None),
+            (b"D:", b"/Data/b.js", None),
+            (b"D:", b"/$bunfs/root/a.js", None),
+            (b"D:", b"./a", None),
+            (
+                br"\\server\share",
+                b"/server/share/a",
+                Some(br"\\server\share/a"),
+            ),
+            (
+                br"\\server\share",
+                b"file:///server/share/a",
+                Some(b"file://server/share/a"),
+            ),
+            (br"\\server\share", b"/server/other/a", None),
+        ] {
+            let read = read_windows_path_spelled_for_posix(volume, spelled);
+            assert_eq!(read.as_deref(), windows);
         }
     }
 

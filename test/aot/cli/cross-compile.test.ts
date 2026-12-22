@@ -237,13 +237,17 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
       String.raw`B:\~BUN\root\node_modules\prebuilt\prebuilds\pe.node`,
       String.raw`B:\~BUN\root\node_modules\tool\lib\joined.cjs`,
       String.raw`B:\~BUN\root\node_modules\tool\lib\plugin.cjs`,
+      String.raw`B:\~BUN\root\src\a\summed.ts`,
       String.raw`B:\~BUN\root\src\a\worker.ts`,
       String.raw`B:\~BUN\root\src\aB.ts`,
+      String.raw`B:\~BUN\root\src\beside.cjs`,
       String.raw`B:\~BUN\root\src\folder\lib\entry.cjs`,
+      String.raw`B:\~BUN\root\src\itself.cjs`,
       String.raw`B:\~BUN\root\src\kid.ts`,
       String.raw`B:\~BUN\root\src\lib\answer.ts`,
       String.raw`B:\~BUN\root\src\main.ts`,
       String.raw`B:\~BUN\root\src\spins.ts`,
+      expect.stringMatching(/^blob:/),
       expect.stringMatching(/^blob:/),
     ]);
 
@@ -253,6 +257,8 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
         .split(mount)
         .slice(1)
         .map(rest => /^[\w./\\-]*/.exec(rest)![0].replaceAll("\\", "/"))
+        // texts/start.cjs starts fewer Workers on Windows.
+        .filter(name => !["root/blob", "root/texts/many/pattern.cjs", "root/texts/nested.cjs"].includes(name))
         .sort();
     const names = namesBehindImage("there", /B:[\\/]~BUN[\\/]/);
     const [[addonHere, libraryHere], [addon, library]] = [
@@ -428,6 +434,124 @@ fs.readFileSync(new URL("../../public/far.txt", import.meta.url));
         rootBelowApp: "",
       },
     ]);
+  });
+
+  test.skipIf(isWindows)("a build for Windows knows the file of a Worker by each path that finds it", async () => {
+    using dir = tempDir("cross-compile-worker-names", {
+      "job.cjs": "",
+      "typed.ts": "",
+      "lib/renamed.ts": "",
+      "lib/job.cjs": "",
+      [String.raw`one\name.cjs`]: "",
+    });
+    const folder = realpathSync(String(dir));
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    const target = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=template.exe"];
+    const warnings = async (main: string, names: string[], ...args: string[]) => {
+      const starts = names.map(name => `if (Bun.isMainThread) new Worker(${name});`);
+      writeFileSync(join(folder, main), starts.join("\n"));
+      const result = await compile(folder, main, ...args, `--outfile=out/${main}.exe`);
+      built(result);
+      return result.stderr.match(/TS\d+/g);
+    };
+    const [here, there] = ["", "C:"].map(drive => JSON.stringify(drive + join(folder, "job.cjs")));
+    expect(
+      await Promise.all([
+        warnings(
+          "sources.cjs",
+          ["__filename", `require.resolve("./job.cjs")`, here, there, `"file:///" + ${there}`],
+          ...target,
+        ),
+        warnings("sums.mjs", [`import.meta.dir + "/job.cjs"`, "`${import.meta.dir}/typed.js`"], ...target),
+        warnings("naming.mjs", [`"./renamed.js"`], "lib/renamed.ts", "--entry-naming=[name].[ext]", ...target),
+        warnings("left.mjs", [String.raw`".\\lib\\job.cjs"`, String.raw`"./lib\\job.cjs"`], "lib/job.cjs", ...target),
+        warnings("missing.cjs", [`"C:/no/such/job.cjs"`], ...target),
+        // An executable that holds no __filename does not know the folder of its build.
+        warnings("unknown.mjs", [there], "job.cjs", ...target),
+        warnings("native.mjs", [`"./one/name.cjs"`], String.raw`one\name.cjs`),
+      ]),
+    ).toEqual([null, null, null, null, ["TS100081"], ["TS100081"], ["TS100081"]]);
+  });
+
+  test.skipIf(isWindows)("a build for Windows follows the paths that the text of a Worker holds", async () => {
+    const followed = [
+      ...["required", "escaped", "imported", "queried", "many/one", "many/two", "either", "started", "forked"],
+      ...["resolved", "resolved-else", "inner", "in-url", "passed", "../joined"],
+    ];
+    const external = ["external", "external-as-written", "node_modules/external-package/job"];
+    const ofTarget = ["../above", "../app-data/beside"];
+    const names = [...followed, ...external, ...ofTarget];
+    using dir = tempDir("cross-compile-worker-texts", {
+      ...Object.fromEntries(names.map(name => [join("app", `${name}.cjs`), `console.log("text of ${name}.");`])),
+      "app/loader.cjs": `exports.load = name => require(name);`,
+      "app/node_modules/external-package/package.json": `{ "name": "external-package" }`,
+    });
+    const folder = join(realpathSync(String(dir)), "app");
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    const build = async (name: string, drive: string, separator: string, ...args: string[]) => {
+      const there = drive + folder;
+      const url = `file://${drive && "/"}${there}`;
+      const texts = [
+        `require("${there}/required")`,
+        `require(${JSON.stringify(`${there}/escaped.cjs`.replaceAll("/", separator))})`,
+        `import("${url}/imported.cjs")`,
+        `import("${url}/queried.cjs?query")`,
+        `require(process.env.NAME ? "${there}/many/" + process.env.NAME : "${there}/many/one.cjs")`,
+        `require(process.env.NAME ? "${there}/either.cjs" : "${there}/missing.cjs")`,
+        `new Worker("${there}/many/../started.cjs")`,
+        `require("node:child_process").fork("${there}/forked.cjs")`,
+        `new Worker(require.resolve(process.env.NAME ? "${there}/resolved.cjs" : "${there}/resolved-else.cjs"))`,
+        `new (require("node:worker_threads").Worker)('require("${there}/inner.cjs")', { eval: true })`,
+        `import('data:text/javascript,import "${there}/in-url.cjs"')`,
+        `require("${there}/loader.cjs").load("${there}/passed.cjs")`,
+        `require("${there}/required"); delete require.cache["${there}/required.cjs"]`,
+        ...external.map(name => `const folder = "${there}"; require(folder + "/${name}.cjs")`),
+        ...(drive ? ofTarget.map(name => `require("${join(there, name)}.cjs")`) : []),
+      ];
+      // Between quotes, the __dirname of Windows is full of escapes.
+      writeFileSync(
+        join(folder, `${name}.cjs`),
+        `const { Worker } = require("node:worker_threads"), path = require("node:path"), url = require("node:url");
+${texts.map(text => `new Worker(${JSON.stringify(text)} + " // " + __dirname, { eval: true });`).join("\n")}
+new Worker('import("' + url.pathToFileURL(path.join(path.dirname(__dirname), "joi" + "ned.cjs")).href + '")', { eval: true });
+`,
+      );
+      const externals = ["./external.cjs", `${there}/external-as-*`, "external-package"].map(it => `--external=${it}`);
+      const result = await compile(folder, `${name}.cjs`, ...externals, ...args, `--outfile=out/${name}.exe`);
+      built(result);
+      const { image } = readImage(join(folder, "out", `${name}.exe`));
+      return {
+        held: names.filter(name => image.includes(`text of ${name}.`)),
+        said: result.stderr.match(/TS\d+/g)!.sort(),
+      };
+    };
+    const target = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=template.exe"];
+    const expected = { held: followed, said: ["TS100064", "TS100064", "TS100064", "TS100091"] };
+    const builds = [build("here", "", "/"), build("there", "C:", "\\", ...target)];
+    expect(await Promise.all(builds)).toEqual([expected, expected]);
+  });
+
+  test.skipIf(isWindows)("a build for Windows leaves to the target the paths that no text was given", async () => {
+    using dir = tempDir("cross-compile-paths-of-target", {
+      "data/of-text.json": `"text of text"`,
+      "data/of-target.json": `"text of target"`,
+    });
+    const folder = realpathSync(String(dir));
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    writeFileSync(
+      join(folder, "main.cjs"),
+      `const { Worker } = require("node:worker_threads"), path = require("node:path");
+new Worker('require("C:${folder}/data/of-text.json") // ' + path.join(__dirname, "data", "of-text.json"), { eval: true });
+new Worker(path.join(__dirname, "job" + process.env.NAME));
+new Worker(__dirname + "/job.cjs");
+`,
+    );
+    writeFileSync(join(folder, "job.cjs"), `require("C:${folder}/data/of-target.json");`);
+    const target = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=template.exe"];
+    built(await compile(folder, "main.cjs", ...target, "--outfile=out/main.exe"));
+    const { file } = readImage(join(folder, "out", "main.exe"));
+    const texts = ["text of text", "text of target", "/data/of-target.json"];
+    expect(texts.filter(text => file.includes(text))).toEqual(["text of text", "/data/of-target.json"]);
   });
 
   test("a machine that can't run a module of WebAssembly compiles it", async () => {

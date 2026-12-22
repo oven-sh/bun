@@ -42,11 +42,18 @@ import path from "node:path";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { above } from "../../shared/above.ts";
 import note from "../../shared/note.txt" with { type: "file" };
+import { startWorkersOfTexts } from "../texts/start.cjs";
 import entry from "./folder/lib/entry.cjs";
+import { startWorkersBySourcePaths } from "./itself.cjs";
 
 const require = createRequire(import.meta.url);
 const hidden = (text: string) => [...text].reverse().reverse().join("");
 const answerOf = (other: NodeWorker | ChildProcess) => new Promise(resolve => other.once("message", resolve));
+const messageOf = (worker: Worker) =>
+  new Promise((resolve, reject) => {
+    worker.onmessage = event => (worker.terminate(), resolve(event.data));
+    worker.onerror = reject;
+  });
 
 console.log("platform", process.platform, os.platform(), process.arch, os.arch());
 console.log("separators", path.sep, path.delimiter, JSON.stringify(os.EOL));
@@ -56,6 +63,9 @@ console.log("worker by URL", await answerOf(new NodeWorker(new URL("./a/worker.t
 console.log("worker by path", await answerOf(new NodeWorker(path.join(import.meta.dir, "aB.ts"))));
 console.log("worker by a hidden name", await answerOf(new NodeWorker(path.join(import.meta.dir, hidden("a"), hidden("worker.ts")))));
 console.log("worker above", await answerOf(new NodeWorker(new URL("../../shared/job.ts", import.meta.url))));
+console.log("worker by a sum", await messageOf(new Worker(import.meta.dir + "/a/summed.ts")));
+console.log("workers by source paths", ...(await Promise.all(startWorkersBySourcePaths().map(messageOf))));
+console.log("loaded by texts", ...(await Promise.all(startWorkersOfTexts().map(answerOf))));
 console.log("package by a hidden name", require(hidden("tool/plugin")).name);
 console.log("alias by a hidden name", (await import(hidden("@lib/answer.ts"))).answer);
 const folder = path.join(import.meta.dir, hidden("folder"));
@@ -145,6 +155,33 @@ parentPort!.postMessage("spins");
 let turns = 0;
 for (;;) turns = (turns + 1) | 0;
 `,
+  "app/src/a/summed.ts": `postMessage("summed");\nexport {};\n`,
+  "app/src/itself.cjs": `exports.startWorkersBySourcePaths = () => [new Worker(__filename), new Worker(require.resolve("./beside.cjs"))];
+if (!Bun.isMainThread) postMessage("itself");
+`,
+  "app/src/beside.cjs": `postMessage("beside");\n`,
+  // Not in src: main.ts hides the name of a Worker there, so the build takes in every file that may be one.
+  "app/texts/start.cjs": `const { pathToFileURL } = require("node:url");
+const { Worker } = require("node:worker_threads");
+exports.startWorkersOfTexts = () => {
+  const workers = [new Worker('const folder = "' + pathToFileURL(__dirname).href + '"; import(folder + "/url.cjs");', { eval: true })];
+  // Between quotes, a path of Windows is full of escapes.
+  if (process.platform !== "win32") {
+    workers.push(
+      new Worker('const folder = "' + __dirname + '"; require(folder + "/path.cjs");', { eval: true }),
+      new Worker('const folder = "' + __dirname + '"; const name = [..."nrettap"].reverse().join(""); require(name ? folder + "/many/" + name + ".cjs" : folder + "/many/pattern.cjs");', { eval: true }),
+      new Worker('const folder = "' + __dirname + '", { Worker, parentPort } = require("node:worker_threads"); new Worker(folder + "/nested.cjs").once("message", it => parentPort.postMessage(it));', { eval: true }),
+    );
+  }
+  return workers;
+};
+`,
+  ...Object.fromEntries(
+    ["url", "path", "many/pattern", "nested"].map(name => [
+      `app/texts/${name}.cjs`,
+      `require("node:worker_threads").parentPort.postMessage("${name}");\n`,
+    ]),
+  ),
   "app/src/kid.ts": `process.send!("kid", () => process.disconnect!());\n`,
   "app/src/folder/package.json": `{ "main": "./lib/entry.cjs" }`,
   "app/src/folder/lib/entry.cjs": `exports.name = "entry";\n`,
@@ -195,6 +232,12 @@ export const projectToObfuscate = {
     `" + __filename + "`,
     "index.cjs",
   ),
+  "app/texts/start.cjs": `const { Worker } = require("node:worker_threads");
+exports.startWorkersOfTexts = () =>
+  (process.platform === "win32" ? ["url"] : ["url", "path", "many/pattern", "nested"]).map(
+    workerData => new Worker('const { parentPort, workerData } = require("node:worker_threads"); parentPort.postMessage(workerData);', { eval: true, workerData }),
+  );
+`,
 };
 
 /** In the folder `app`. */
@@ -212,6 +255,9 @@ export function outputOn(platform: string, arch: string) {
     "worker by path aB",
     "worker by a hidden name a/worker",
     "worker above job",
+    "worker by a sum summed",
+    "workers by source paths itself beside",
+    isWindows ? "loaded by texts url" : "loaded by texts url path many/pattern nested",
     "package by a hidden name plugin",
     "alias by a hidden name 42",
     `folder by a hidden name entry true ${spelled("root/src/folder/lib/entry.cjs")}`,

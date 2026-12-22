@@ -69,7 +69,7 @@ impl NoJasmineGlobals {
                 && !value.is_parenthesized()
             {
                 report.fix_where_safe(
-                    || op.is_none(),
+                    || op.is_none() && !is_stored_or_passed(expr),
                     |fixer| fixer.replace(expr, format!("jest.setTimeout({number})")),
                 );
             }
@@ -97,6 +97,14 @@ impl NoJasmineGlobals {
                 _ => report.data("what", "jasmine global").help(COMMON_HELP_TEXT),
             };
         }
+    }
+}
+
+/// In `old = jasmine.a = 5`, `old` would get the `jest` object.
+fn is_stored_or_passed(assignment: Expr<'_>) -> bool {
+    match assignment.parent() {
+        Node::Expr(it) => matches!(it.tag(), ExprTag::Assign | ExprTag::Call | ExprTag::New),
+        it => matches!(it, Node::VarDecl(_) | Node::Prop(_) | Node::Member(_) | Node::Param(_)),
     }
 }
 

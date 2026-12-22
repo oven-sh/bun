@@ -1333,6 +1333,49 @@ export function Timer({ ms, cb }) {
     expect(texts["a.test.js"]).toBe("jasmine.DEFAULT_TIMEOUT_INTERVAL += 5;\njest.setTimeout(6);\n");
   });
 
+  test("jest/no-jasmine-globals: --fix leaves an assignment whose value is stored or passed", async () => {
+    const files = {
+      "bunfig.toml": '[lint.rules]\n"jest/no-jasmine-globals" = "error"\n',
+      "kept.test.js": `export let a = (jasmine.DEFAULT_TIMEOUT_INTERVAL = 1);
+a = jasmine.DEFAULT_TIMEOUT_INTERVAL = 2;
+a = { b: (jasmine.DEFAULT_TIMEOUT_INTERVAL = 3) };
+a = (c = (jasmine.DEFAULT_TIMEOUT_INTERVAL = 4)) => c;
+a = class {
+  d = (jasmine.DEFAULT_TIMEOUT_INTERVAL = 5);
+};
+a((jasmine.DEFAULT_TIMEOUT_INTERVAL = 6));
+a = new a((jasmine.DEFAULT_TIMEOUT_INTERVAL = 7));
+`,
+      "fixed.test.js": `beforeAll(() => (jasmine.DEFAULT_TIMEOUT_INTERVAL = 1));
+beforeAll(() => void (jasmine.DEFAULT_TIMEOUT_INTERVAL = 2));
+beforeAll(function () {
+  return (jasmine.DEFAULT_TIMEOUT_INTERVAL = 3);
+});
+`,
+    };
+    const [safe, dangerous] = await Promise.all([lint(files, ["--fix"]), lint(files, ["--fix-dangerously"])]);
+    expect(safe.texts).toEqual({
+      ...files,
+      "fixed.test.js": `beforeAll(() => (jest.setTimeout(1)));
+beforeAll(() => void (jest.setTimeout(2)));
+beforeAll(function () {
+  return (jest.setTimeout(3));
+});
+`,
+    });
+    expect(dangerous.texts["kept.test.js"]).toBe(`export let a = (jest.setTimeout(1));
+a = jest.setTimeout(2);
+a = { b: (jest.setTimeout(3)) };
+a = (c = (jest.setTimeout(4))) => c;
+a = class {
+  d = (jest.setTimeout(5));
+};
+a((jest.setTimeout(6)));
+a = new a((jest.setTimeout(7)));
+`);
+    expect([safe.exitCode, dangerous.exitCode]).toEqual([1, 0]);
+  });
+
   // ESLint's --fix applies all of these. The project type checks before those fixes and fails after them.
   test("--fix skips fixes that would cause type errors", async () => {
     const kept = {

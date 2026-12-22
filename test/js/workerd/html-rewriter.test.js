@@ -1855,7 +1855,9 @@ describe("HTMLRewriter", () => {
   // lol-html compiles the selectors when `transform()` builds its rewriter. A
   // chain of combinators is one node deep per compound, and a compiler that
   // recurses per level overflows the native stack: at about 17,000 compounds
-  // on an 8 MB stack, and under 300 at the deepest JS frame of a Worker.
+  // on an 8 MB stack, and at 265 where a Worker has used up its JS stack. The
+  // pinned lol-html has to contain oven-sh/lol-html#19 (2.7.2 line) or
+  // oven-sh/lol-html#1 (3.0.1 line): no other check fails without them.
   it.concurrent.each(
     [" ", " > "].flatMap(combinator => ["main", "worker", "worker-deepest-frame"].map(where => [combinator, where])),
   )("a chain of 100000 %j combinators compiles (%s)", async (combinator, where) => {

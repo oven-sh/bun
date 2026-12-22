@@ -90,7 +90,7 @@ class Load {
   reopen() {
     if (!this.origin || this.#guard) return;
     const { target, cwd, identity } = this.origin;
-    if (identityOf(this.#open(cwd && cwd !== process.cwd() ? `${cwd}/${target}` : target)) !== identity)
+    if (identityOf(this.#open(cwd && cwd !== $prelude.directory() ? `${cwd}/${target}` : target)) !== identity)
       throw codedTypeError("ESTALE", "The file was replaced before it was uploaded");
   }
   close() {
@@ -126,7 +126,7 @@ class Load {
       if (usesPosition) $sys.fileSkip(own, this.size);
       // Only for plain HTTP does Bun take a descriptor for each request.
       if (isPlain || !hasTooManyFiles()) return;
-      const cwd = typeof fd === "string" && fd[0] !== "/" && process.cwd();
+      const cwd = typeof fd === "string" && fd[0] !== "/" && $prelude.directory();
       ((this.origin = { target: fd, cwd, identity: identityOf(own) }), this.close());
     }
   }

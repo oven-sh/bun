@@ -755,12 +755,12 @@ INLINE B is_too_long(JSValue x) {
   u64 bytes = room_to_cross(x);
   return UNLIKELY(bytes) && !program_has_room(bytes);
 }
-static void put_gift(JSValue, u64 depth);
+static void put_gift(JSValue);
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
   if (JSObject* o = x.getObject()) {
-    if (UNLIKELY(o == BRIDGE.gift)) return JSC::gcUnprotect(std::exchange(BRIDGE.gift, nullptr)), put_gift(x, 0);
+    if (UNLIKELY(o == BRIDGE.gift)) return JSC::gcUnprotect(std::exchange(BRIDGE.gift, nullptr)), put_gift(x);
     if (JSValue id = static_id(o); id.isNumber()) return put(Tag::Static), put(id.asNumber());
     if (UNLIKELY(o->isErrorInstance())) note_crossing(o, false);
     if (o->type() == JSC::ProxyObjectType) o = uncheckedDowncast<JSC::JSWeakMap>(PART(Adapted))->get(o).getObject() ?: o;

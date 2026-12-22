@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statfsSync } from "node:fs";
 import { release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 const PROGRAMS = join(import.meta.dir, "storage");
@@ -372,6 +372,75 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       const result = await run([output, kind], { BUN_STATIC_STATS: "requests" });
       expect({ kind, ...result }).toMatchObject({ kind, stdout, exitCode: 0 });
       expect(result.stderr !== "").toBe(kind === "engine");
+    }
+  });
+
+  testOfThreads("after unref(), a server only counts while it has clients", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `${READS_ON_LOOP}
+        import { once } from "node:events";
+        import { readFile } from "node:fs/promises";
+        import http from "node:http";
+        import http2 from "node:http2";
+        import net from "node:net";
+        import tls from "node:tls";
+        const usesLoop = () => readsOnLoop(() => readFile(inTmpfs));
+        // A slow call also sends the next ones to threads, for up to five seconds.
+        async function returnsToLoop() {
+          for (const end = performance.now() + 15e3; performance.now() < end; ) if (await usesLoop()) return true;
+          return false;
+        }
+        const [kind, hostname, keys] = [process.argv[2], "127.0.0.1", ${JSON.stringify(tls)}];
+        const mayStartEngine = at => at === process.argv[3] && new Function("/* bun:jsc */ return " + process.pid)();
+        const greet = socket => socket.on("error", () => {}).resume().write("a");
+        async function ofNode(server) {
+          await once(server.listen(0, hostname), "listening");
+          return Object.assign(server, { port: server.address().port, stop: server.close });
+        }
+        const listen = {
+          listen: () => Bun.listen({ port: 0, hostname, socket: { data: socket => socket.write("" + socket.fd) } }),
+          net: () => ofNode(net.createServer(greet)),
+          tls: () => ofNode(tls.createServer(keys, greet)),
+          http: () => ofNode(http.createServer({ keepAliveTimeout: 0 }, (_, response) => response.end())),
+          http2: () => ofNode(http2.createServer()),
+        }[kind];
+        async function connect({ port }) {
+          const client = (kind === "tls" ? tls : net).connect({ port, host: hostname, ca: keys.cert });
+          if (kind !== "http2") client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+          await once(client.on("error", () => {}), "data");
+          return client;
+        }
+        mayStartEngine("first");
+        const [server, other] = [await listen(), await listen()];
+        mayStartEngine("listening");
+        other.unref(), other.unref();
+        const seen = { oneHeld: await usesLoop() };
+        server.ref(), server.unref();
+        seen.idle = await returnsToLoop();
+        other.stop(), other.unref(), server.ref();
+        seen.heldAgain = await usesLoop();
+        const [first, second] = [await connect(server), await connect(server)];
+        mayStartEngine("connected");
+        other.ref(), server.unref(), first.destroy();
+        // An accept alone counts for 100 ms.
+        await Bun.sleep(150);
+        seen.withClient = await usesLoop();
+        second.destroy();
+        seen.idleAgain = await returnsToLoop();
+        const last = await connect(server);
+        seen.withNext = await usesLoop();
+        server.stop();
+        console.log(JSON.stringify({ ...seen, stopped: await returnsToLoop() }));
+        last.destroy();`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    const seen = { oneHeld: false, idle: true, heldAgain: false, withClient: false, idleAgain: true, withNext: false };
+    const stdout = JSON.stringify({ ...seen, stopped: true }) + "\n";
+    for (const kind of ["net", "tls", "http", "http2", "listen", "net first", "net listening", "net connected"]) {
+      const result = await run([output, ...kind.split(" ")], { BUN_STATIC_STATS: "requests" });
+      expect({ kind, ...result }).toMatchObject({ kind, stdout, exitCode: 0 });
+      expect([kind, result.stderr !== ""]).toEqual([kind, kind.includes(" ")]);
     }
   });
 

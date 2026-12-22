@@ -148,7 +148,7 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 - `require.cache` cannot be frozen or get a permanent property, and is another object than a `Module._cache` that is read by a computed name.
 - It uses the methods and iterators of arrays as the program has left them.
 - A printed error has no lines of source. A custom `inspect` runs twice if a later value of the same message takes the engine.
-- Most asynchronous calls on local files block, unless a server is listening. `fetch` makes no progress while the program is busy. A thread sends the short requests of a program that keeps making many at once.
+- Most asynchronous calls on local files block, unless a server is listening. After `unref()`, one of `node:net` or `node:http` only counts while it has clients. `fetch` makes no progress while the program is busy. A thread sends the short requests of a program that keeps making many at once.
 - With an `agent`, in a program that uses no module for TLS, `node-fetch` is the engine's, and its response is no instance of the imported `Response`.
 - A change to `http.STATUS_CODES` or to the prototype of `Request`, `Response`, `Headers` or `ReadableStream` does not reach the engine's servers. One to that of `IncomingMessage` does not reach a client.
 - `_http_common` is the engine's, so neither it nor a replaced `HTTPParser` has to do with the parsers of `node:http`. The `_handle` of a socket has only what Bun's modules use, and one of `Bun.connect` in its place fails with `EISCONN`.

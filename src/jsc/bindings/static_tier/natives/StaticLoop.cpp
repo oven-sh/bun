@@ -150,8 +150,20 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
 }
 
 // Those of acceptors.js.
-static int acceptors;
-static void countAcceptors(int change) { acceptors += change; }
+static int acceptors, heldAcceptors;
+static void countAcceptors(int change, int changeOfHeld) { acceptors += change, heldAcceptors += changeOfHeld; }
+// Their open connections. Network::accepted lacks those whose descriptor the program has seen.
+static BitVector* clients;
+static MonotonicTime lastAccept;
+void noteClient(int fd)
+{
+    if (!clients)
+        clients = new BitVector;
+    clients->ensureSize(std::bit_ceil(fd + 1u)), clients->quickSet(fd);
+    lastAccept = MonotonicTime::now();
+}
+// A busy server whose connections are short often has none that is open.
+static bool hasClients() { return clients && (!clients->isEmpty() || MonotonicTime::now() - lastAccept < 100_ms); }
 // A loop has a group for each server and each kind of client.
 static bool listens(us_loop_t* loop)
 {
@@ -167,7 +179,7 @@ bool isServing()
     // "uws_get_loop" would make one.
     auto* loopOfEngine = uws_exchange_loop(nullptr);
     uws_exchange_loop(loopOfEngine);
-    return isClusterWorker || acceptors || listens(loopOfLodger) || listens(loopOfEngine);
+    return isClusterWorker || heldAcceptors || (acceptors && hasClients()) || listens(loopOfLodger) || listens(loopOfEngine);
 }
 
 // In the data of a descriptor that does not block, and whose callback may find that it has no input after all.
@@ -657,7 +669,12 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     bool isText = bytes.empty() && after.isEmpty();
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
-static int closeDescriptor(int fd) { return awaitOutbox(fd), close(Network::disownClient(fd)) && errno != EINTR ? -errno : 0; }
+static int closeDescriptor(int fd)
+{
+    if (clients && fd >= 0)
+        clients->clear(fd);
+    return awaitOutbox(fd), close(Network::disownClient(fd)) && errno != EINTR ? -errno : 0;
+}
 static bool postToEngine(int queue);
 
 std::span<const Native> all()

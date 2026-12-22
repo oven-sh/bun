@@ -6,6 +6,7 @@ const MAX_BATCH = 512;
 /** A subclass has onAccept(fd). */
 class Acceptor {
   #watch;
+  #isHeld = true;
   constructor(fd, unix) {
     const { Watch, READABLE } = require("./loop");
     [this.fd, this.unix] = [fd, unix];
@@ -22,24 +23,30 @@ class Acceptor {
       }
     });
     this.#watch.want(READABLE);
-    $sys.countAcceptors(1);
+    $sys.countAcceptors(1, 1);
   }
   getsockname(out) {
     const name = $sys.socketName(this.fd, false);
     if (name) [out.family, out.address, out.port] = [name[1], name[0], name[2]];
   }
+  #hold(isHeld) {
+    if (!this.#watch || isHeld === this.#isHeld) return;
+    this.#watch.hold(isHeld);
+    $sys.countAcceptors(0, isHeld ? 1 : -1);
+    this.#isHeld = isHeld;
+  }
   ref() {
-    this.#watch?.hold(true);
+    this.#hold(true);
   }
   unref() {
-    this.#watch?.hold(false);
+    this.#hold(false);
   }
   stop() {
     if (!this.#watch) return;
     if (this.unix?.charCodeAt(0)) $sys.socketUnlink(this.unix);
     (this.#watch.want(0), $sys.closeDescriptor(this.fd));
     [this.#watch, this.fd] = [undefined, -1];
-    $sys.countAcceptors(-1);
+    $sys.countAcceptors(-1, this.#isHeld ? -1 : 0);
   }
 }
 

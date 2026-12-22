@@ -192,7 +192,8 @@ function bridge(roots, units, open) {
   }
   /** Native code calls this before it makes a context or sets a time limit, however the program has come by node:vm. */
   function expectRealms(refusesTimeout) {
-    if (refusesTimeout)
+    // The build cannot see what code from disk spells, and that code can always be stopped.
+    if (refusesTimeout && !__readsDisk)
       throw new TypeError('A statically compiled program can only set a timeout if it spells "node:vm" and "timeout"');
     if (hasRealms) return;
     if (tamed.size) refuseTaming();

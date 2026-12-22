@@ -86,4 +86,28 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     expect(build).toMatchObject({ exitCode: 0 });
     expect(await run(exe)).toEqual(expected);
   });
+
+  test.each(["parts", "inference"])("code from disk may set a timeout, without %s", async mode => {
+    using directory = tempDir("bun-static-found", {
+      "program/main.mjs": `(await import(process.argv[2])).default(n => n + 1);`,
+      "plugin.mjs": `import { runInNewContext } from "node:vm";
+        export default next => {
+          for (const code of ["for (;;);", "for (;;) next(1);"])
+            try {
+              console.log(runInNewContext("next(1)", { next }, { timeout: 60_000 }));
+              runInNewContext(code, { next }, { timeout: 20 });
+            } catch (error) {
+              console.log(error.code);
+            }
+        };`,
+    });
+    const [cli, exe] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    const flags = ["-o", exe, "--without", mode, "--allow-code-from-disk"];
+    expect(await run(bunExe(), cli, `${directory}/program/main.mjs`, ...flags)).toMatchObject({ exitCode: 0 });
+    expect(await run(exe, `${directory}/plugin.mjs`)).toMatchObject({
+      stdout: "2\nERR_SCRIPT_EXECUTION_TIMEOUT\n".repeat(2),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });

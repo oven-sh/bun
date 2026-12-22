@@ -447,7 +447,8 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
     const knowsRealPaths =
       hasRealPaths && (!DATA.test(file) || (!writes && (wanted.startsWith(BESIDE + "/") || resolved.has(file))));
     const names = [name, name.replace(/\.\w+$/, ""), name.replace(/\/index\.\w+$/, "")].filter(
-      other => other === name || (kind === "require" ? resolveName(other, path, true) : fileOf(other)) === file,
+      other =>
+        other === name || (/require|resolve/.test(kind) ? resolveName(other, path, true) : fileOf(other)) === file,
     );
     const bases = knowsRealPaths ? [virtual, real] : [virtual];
     const keys =

@@ -100,6 +100,12 @@ describe.skipIf(!hasTier)("a computed name without an extension", () => {
   });
   const main = (from: string) => `import load from "${from}/load.js";
     for (const name of ["a", "b", "c", "d"]) console.log(load.required(name).file, (await load.imported(name)).file);`;
+  agrees("that a package resolves first", {
+    "main.mjs": main("dual"),
+    ...files("node_modules/dual"),
+    "node_modules/dual/load.js": `exports.required = name => require(require.resolve("./forms/" + name));
+      exports.imported = name => import(require.resolve("./forms/" + name));`,
+  });
   for (const flags of [[], PARTS]) {
     agrees("in the program", { "main.mjs": main("./own"), ...files("own") }, ...flags);
     agrees("in a package", { "main.mjs": main("dual"), ...files("node_modules/dual") }, ...flags);

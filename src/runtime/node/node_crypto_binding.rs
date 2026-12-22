@@ -474,10 +474,9 @@ fn assert_size(
 
 /// Node makes one CSPRNG call per sync `randomBytes`/`randomFillSync` call. Here 1 to
 /// `MAX_REQUEST` bytes come from the VM's entropy cache, as for `randomInt` and
-/// `getRandomValues`: one `RAND_bytes` call (~0.5 µs) per 2048 bytes handed out.
-/// The length test comes first: an empty or a long request never makes the VM's rare data.
+/// `getRandomValues`. Other lengths must not make the VM's rare data.
 fn fill_sync(global: &JSGlobalObject, out: &mut [u8]) {
-    if out.len().wrapping_sub(1) >= EntropyCache::MAX_REQUEST {
+    if out.is_empty() || out.len() > EntropyCache::MAX_REQUEST {
         return boringssl::rand_bytes(out);
     }
     global.bun_vm().rare_data().fill_with_entropy(out);

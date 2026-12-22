@@ -892,7 +892,8 @@ describe.each([
   });
 });
 
-it.skipIf(isWindows).each([
+// On macOS write() never returns if the data is a mapping of the page that it writes to.
+it.skipIf(!isLinux).each([
   ["writeFileSync", writeFileSync],
   ["Bun.write", Bun.write],
 ])("%s takes its data from a mapping of the file that it replaces", async (_, write) => {

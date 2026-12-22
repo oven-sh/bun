@@ -58,13 +58,16 @@ bun_core::define_scoped_log!(debug_tree_shake, crate::linker_context_mod::TreeSh
 // Module declarations live in `lib.rs::linker_context`.
 pub(crate) use crate::linker_context::scan_imports_and_exports::scan_imports_and_exports;
 
+use crate::linker_context::batches::MIN_BATCH_LEN;
 pub(crate) use crate::linker_context::compute_chunks::compute_chunks;
 pub use crate::linker_context::metafile_builder as MetafileBuilder;
 // do_step5 / create_exports_for_file are inherent methods on LinkerContext (see
 // `linker_context/doStep5.rs`), not free functions — no item re-export.
 pub(crate) use crate::linker_context::compute_cross_chunk_dependencies::compute_cross_chunk_dependencies;
 pub(crate) use crate::linker_context::generate_chunks_in_parallel::generate_chunks_in_parallel;
-pub(crate) use crate::linker_context::rename_symbols_in_chunk::rename_symbols_in_chunk;
+pub(crate) use crate::linker_context::rename_symbols_in_chunk::{
+    BatchSymbols, rename_symbols_in_chunk,
+};
 
 pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) bundle: &'l BundleV2<'a>,
@@ -408,6 +411,18 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             import_cycle_of_async_file: Default::default(),
         };
 
+        let files: Vec<u32> = (0..this.graph.ast.len() as u32).collect();
+        let graph = &this.graph;
+        let rows = this.map_files(&files, |file| {
+            (graph.copy_symbols_of(file), graph.own_exports_of(file))
+        });
+        let all_symbols = &mut this.graph.symbols.symbols_for_source;
+        all_symbols.reserve_exact(files.len());
+        for ((symbols, exports), row) in rows.zip(this.graph.meta.items_resolved_exports_mut()) {
+            all_symbols.push(symbols);
+            *row = exports;
+        }
+
         if this.options.output_format == Format::Cjs {
             this.unbound_module_ref = this.graph.generate_new_symbol(
                 Index::RUNTIME.get(),
@@ -448,15 +463,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         Ok(this)
     }
 
-    pub(crate) fn compute_data_for_source_map(&mut self) {
+    pub(crate) fn compute_data_for_source_map(&mut self, mut files: Vec<Index>) {
         debug_assert!(self.options.source_maps != SourceMapOption::None);
-        let reachable: &[Index] = &self.graph.reachable_files;
         // line offsets block sooner and are faster to compute, so we should schedule those first
         let mut batch =
             self.source_maps
                 .line_offsets
-                .create_batch(self.bundle, &self.graph, reachable);
-        let mut files = reachable.to_vec();
+                .create_batch(self.bundle, &self.graph, &files);
         files.retain(|index| !self.expects_contents_from_map(index.get()));
         if self.options.css_source_maps == SourceMapOption::None {
             files.retain(|index| self.parse_graph().css_asts[index.get() as usize].is_none());
@@ -642,8 +655,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     #[inline(never)]
     pub(crate) fn link(&mut self, log: &Log) -> Result<Box<[Chunk<'a>]>, LinkError> {
-        if self.options.source_maps != SourceMapOption::None {
-            self.compute_data_for_source_map();
+        // With more files these tasks would hold up the parallel steps, and many would be for dead files.
+        let maps_every_file = self.graph.reachable_files.len() <= MIN_BATCH_LEN;
+        if self.options.source_maps != SourceMapOption::None && maps_every_file {
+            self.compute_data_for_source_map(self.graph.reachable_files.clone());
         }
 
         self.process_html_import_files(log)?;
@@ -715,6 +730,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         }
 
         self.tree_shaking_and_code_splitting()?;
+        if self.options.source_maps != SourceMapOption::None && !maps_every_file {
+            let mut files = self.graph.reachable_files.clone();
+            // A stylesheet can be printed without being live.
+            files.retain(|file| {
+                self.graph.files_live.is_set(file.get() as usize)
+                    || self.parse_graph().css_asts[file.get() as usize].is_some()
+            });
+            self.compute_data_for_source_map(files);
+        }
         if self.options.input_source_maps {
             self.start_loading_input_source_maps();
         }
@@ -743,7 +767,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             self.check_for_memory_corruption();
         }
 
-        self.graph.symbols.follow_all();
+        let graph = &self.graph;
+        let files: Vec<u32> = (0..graph.ast.len() as u32).collect();
+        let files = self.map_files(&files, move |file| {
+            graph.symbols.has_link_to_link(file).then_some(file)
+        });
+        self.graph.symbols.follow_all(files.flatten());
 
         Ok(chunks)
     }
@@ -896,12 +925,17 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         Ok(())
     }
 
-    // CONCURRENCY: `each_ptr` callback — runs on worker threads, one task per
+    // CONCURRENCY: `each_iter` callback — runs on worker threads, one task per
     // `chunk_index`. Writes only to `output`.
-    pub(crate) fn generate_js_renamer(&self, chunk: &Chunk, output: &mut ChunkOutput<'_, 'a>) {
+    pub(crate) fn generate_js_renamer(
+        &self,
+        chunk: &Chunk,
+        batches: &[BatchSymbols],
+        output: &mut ChunkOutput<'_, 'a>,
+    ) {
         let _worker = crate::thread_pool::Worker::get(self.bundle);
         if let crate::chunk::Content::Javascript(_) = chunk.content {
-            output.renamer = rename_symbols_in_chunk(self, chunk, output);
+            output.renamer = rename_symbols_in_chunk(self, chunk, batches, output);
         }
     }
 
@@ -1377,6 +1411,27 @@ pub struct MatchImport {
     other_source_index: u32,
     other_name_loc: Loc, // Optional, goes with otherSourceIndex, ignore if zero,
     r#ref: Ref,
+}
+
+impl MatchImport {
+    fn namespace_alias(&self) -> bun_alloc::AstBox<G::NamespaceAlias> {
+        bun_alloc::ast_box(G::NamespaceAlias {
+            namespace_ref: self.namespace_ref,
+            alias: self.alias,
+            ..Default::default()
+        })
+    }
+
+    fn import_data(&self, re_exports: bun_alloc::AstVec<Dependency>) -> crate::ImportData {
+        crate::ImportData {
+            re_exports,
+            data: ImportTracker {
+                source_index: crate::Index::init(self.source_index),
+                import_ref: self.r#ref,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -3115,7 +3170,7 @@ struct TypeAccess {
 }
 
 /// What following an import to its export needs.
-struct ImportMatcher<'m, 'a> {
+struct ImportMatcher<'m, 'a, Symbols = &'m mut bun_ast::symbol::Map<'a>> {
     bundle: &'m BundleV2<'a>,
     ast: &'m MultiArrayList<JSAst<'a>>,
     meta_flags: &'m [crate::js_meta::Flags],
@@ -3125,19 +3180,26 @@ struct ImportMatcher<'m, 'a> {
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
     output_format: Format,
-    symbols: &'m mut bun_ast::symbol::Map<'a>,
+    symbols: Symbols,
     cycle_detector: &'m mut Vec<ImportTracker>,
     log: &'m Log,
 }
 
-impl<'m, 'a> ImportMatcher<'m, 'a> {
+/// The part of matching one file's imports that does not depend on the files before it.
+#[derive(Default)]
+pub(crate) struct EarlyMatches {
+    namespace_aliases: Vec<(Ref, bun_alloc::AstBox<G::NamespaceAlias>)>,
+    /// The indices of the `named_imports` that are left, in the order to match them in.
+    unmatched: Vec<u32>,
+    /// An import is bound to a namespace, so `resolve_import_property_accesses` may find something.
+    binds_namespace: bool,
+}
+
+impl<'m, 'a, Symbols: core::ops::Deref<Target = bun_ast::symbol::Map<'a>>>
+    ImportMatcher<'m, 'a, Symbols>
+{
     fn get_source(&self, index: crate::IndexInt) -> &'m Source<'a> {
         &self.bundle.graph.input_files.items_source()[index as usize]
-    }
-
-    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol<'a> {
-        let symbol = self.symbols.get_mut(ref_);
-        symbol.expect("infallible: ref in symbol table")
     }
 
     fn is_esm_namespace_ref(&self, source_index: crate::IndexInt, ref_: Ref) -> bool {
@@ -3394,6 +3456,253 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 || symbol.import_item_status == ImportItemStatus::MaybeType;
         }
         false
+    }
+
+    /// The record of a named import in `source_index` is an `import()` or a
+    /// `require()`, so the name is read off the call's result.
+    fn is_call_record(&self, source_index: crate::IndexInt, record_index: u32) -> bool {
+        self.ast.items_import_records()[source_index as usize]
+            .as_slice()
+            .get(record_index as usize)
+            .is_some_and(|record| matches!(record.kind, ImportKind::Dynamic | ImportKind::Require))
+    }
+
+    /// An item read off an `import()` / `require()` result is bound only to an
+    /// export the importer may read directly. Otherwise it reads as written:
+    /// `ns.a` off the namespace object, or the local a pattern binds.
+    fn call_record_binds(&self, source_index: crate::IndexInt, record_index: u32) -> bool {
+        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
+            [record_index as usize];
+        // Its own chunk: the name is a binding of the loaded module.
+        record.source_index.is_valid()
+            && !is_external_dynamic_import(self.code_splitting, self.entry_point_kinds, record, source_index)
+            // `require()` returns this export, not the namespace.
+            && !(record.kind == ImportKind::Require
+                && self.resolved_exports[record.source_index.get() as usize]
+                    .contains(b"module.exports"))
+    }
+
+    /// "bun" is printed as `globalThis.Bun`, which is its own default export but has
+    /// no `default` property: bind the import like `import * as X`. `ns.default` on
+    /// `import * as ns` (a generated item) stays a property access, as in ESM output.
+    fn is_default_import_of_bun(
+        &self,
+        import_ref: Ref,
+        named_import: &NamedImport,
+        source_index: crate::IndexInt,
+    ) -> bool {
+        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
+            [named_import.import_record_index as usize];
+        self.output_format != Format::InternalBakeDev
+            && record.tag == bun_ast::ImportRecordTag::Bun
+            && record.phase == bun_ast::ImportPhase::Evaluation
+            && named_import.namespace_ref.is_valid()
+            && named_import
+                .alias
+                .is_some_and(|alias| alias.slice() == b"default")
+            && !self
+                .symbols
+                .get_const(import_ref)
+                .is_some_and(|symbol| symbol.import_item_status == ImportItemStatus::Generated)
+    }
+
+    /// Whether the export an item of such a record matched can stand in for it.
+    fn binds_call_item(
+        &self,
+        source_index: crate::IndexInt,
+        import_ref: Ref,
+        named_import: &NamedImport,
+        result: &MatchImport,
+    ) -> bool {
+        // A lifted CommonJS export changes through `exports.x = …`, which the
+        // parser does not record as an assignment.
+        if !matches!(result.kind, MatchImportKind::Normal)
+            || self.ast.items_flags()[result.source_index as usize]
+                .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+        {
+            return false;
+        }
+        // `ns.a` is a live read, but a pattern copies the value: a local it
+        // binds stays a copy of an export that can change.
+        let is_pattern_local = self
+            .symbols
+            .get_const(import_ref)
+            .is_some_and(|symbol| symbol.namespace_alias.is_none());
+        if !is_pattern_local {
+            return true;
+        }
+        let Some(export) = self.symbols.get_const(result.r#ref) else {
+            return true;
+        };
+        // Assigned by code, by a direct `eval`, or by an external module.
+        if export.has_been_assigned_to()
+            || export.must_not_be_renamed()
+            || export.kind == bun_ast::symbol::Kind::Import
+        {
+            return false;
+        }
+        // A `require()` can run while the importee initializes. Only a function
+        // declaration and a namespace object have their value before that.
+        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
+            [named_import.import_record_index as usize];
+        record.kind != ImportKind::Require
+            || export.kind.is_function()
+            || self.is_esm_namespace_ref(result.source_index, result.r#ref)
+    }
+
+    /// Must `X.name()` keep `X` as `this`, where `X.name` is export `ref_`?
+    fn method_call_needs_this(&self, source_index: crate::IndexInt, ref_: Ref) -> bool {
+        self.ast.items_flags()[source_index as usize].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
+            && !self
+                .symbols
+                .get_const(ref_)
+                .is_some_and(|symbol| symbol.call_ignores_this())
+    }
+
+    /// `ns.name()` for `import * as ns`. An unbound item prints as `ns.name`.
+    fn method_call_item_needs_this(
+        &self,
+        import_ref: Ref,
+        named_import: &NamedImport,
+        result: &MatchImport,
+    ) -> bool {
+        self.output_format != Format::InternalBakeDev
+            && named_import.namespace_ref.is_valid()
+            && self
+                .symbols
+                .get_const(import_ref)
+                .is_some_and(|symbol| symbol.called_as_method() && symbol.namespace_alias.is_some())
+            && self.method_call_needs_this(result.source_index, result.r#ref)
+    }
+
+    /// `match_import_with_export`, or `None` where that may log, mark a symbol or depend on earlier files.
+    fn match_plain_import(
+        &self,
+        mut tracker: ImportTracker,
+        re_exports: &mut Vec<Dependency>,
+    ) -> Option<MatchImport> {
+        // A longer chain may be a cycle.
+        const MAX_HOPS: usize = 16;
+        let named_imports = self.ast.items_named_imports();
+        for hop in 0..MAX_HOPS {
+            let importer = tracker.source_index.get();
+            let advanced = self.advance_import_tracker(&tracker, None);
+            match advanced.status {
+                ImportTrackerStatus::Found
+                    if advanced.import_data.is_empty() && !advanced.default_alias_of.is_valid() => {
+                }
+                ImportTrackerStatus::External
+                    if hop == 0 && self.output_format.keep_es6_import_export_syntax() =>
+                {
+                    return Some(MatchImport::default());
+                }
+                ImportTrackerStatus::Cjs if hop == 0 => {
+                    let import = named_imports[importer as usize].get(&tracker.import_ref)?;
+                    if !import.namespace_ref.is_valid() {
+                        return Some(MatchImport::default());
+                    }
+                    return Some(MatchImport {
+                        kind: MatchImportKind::Namespace,
+                        namespace_ref: import.namespace_ref,
+                        alias: import.alias?,
+                        ..Default::default()
+                    });
+                }
+                _ => return None,
+            }
+
+            re_exports.extend(advanced.initialized_by);
+            let parts = top_level_symbol_to_parts(
+                self.top_level_symbol_to_parts_overlay,
+                self.ast.items_top_level_symbols_to_parts(),
+                importer,
+                tracker.import_ref,
+            );
+            re_exports.extend(Dependency::on_symbol(importer, tracker.import_ref, parts));
+
+            tracker = advanced.value;
+            if !named_imports[tracker.source_index.get() as usize].contains(&tracker.import_ref) {
+                return Some(MatchImport {
+                    kind: MatchImportKind::Normal,
+                    source_index: tracker.source_index.get(),
+                    r#ref: tracker.import_ref,
+                    name_loc: tracker.name_loc,
+                    ..Default::default()
+                });
+            }
+        }
+        None
+    }
+
+    /// Stops at the first import that is not plain: the order of `imports_to_bind` reaches the output.
+    fn match_leading_plain_imports(
+        &self,
+        source_index: crate::IndexInt,
+        imports_to_bind: &mut crate::RefImportData,
+    ) -> EarlyMatches {
+        let named_imports = &self.ast.items_named_imports()[source_index as usize];
+        let (keys, values) = (named_imports.keys(), named_imports.values());
+        let mut order = index_sort::identity(keys.len());
+        index_sort::sort_indices(&mut order, &mut |a, b| {
+            keys[a as usize]
+                .inner_index()
+                .cmp(&keys[b as usize].inner_index())
+        });
+
+        let mut early = EarlyMatches {
+            binds_namespace: imports_to_bind.count() > 0,
+            ..Default::default()
+        };
+        let mut re_exports = Vec::new();
+        let mut rest = &order[..];
+        while let [i, after @ ..] = rest {
+            let (import_ref, import) = (keys[*i as usize], &values[*i as usize]);
+            if self.is_call_record(source_index, import.import_record_index) {
+                break;
+            }
+            let tracker = ImportTracker {
+                source_index: crate::Index::init(source_index),
+                import_ref,
+                ..Default::default()
+            };
+            re_exports.clear();
+            let Some(result) = self.match_plain_import(tracker, &mut re_exports) else {
+                break;
+            };
+            match result.kind {
+                MatchImportKind::Ignore => {}
+                MatchImportKind::Namespace => {
+                    early
+                        .namespace_aliases
+                        .push((import_ref, result.namespace_alias()));
+                }
+                MatchImportKind::Normal
+                    if !self.method_call_item_needs_this(import_ref, import, &result) =>
+                {
+                    early.binds_namespace |=
+                        self.is_esm_namespace_ref(result.source_index, result.r#ref);
+                    if imports_to_bind.count() == 0 {
+                        // A wrapper imports its runtime function.
+                        let is_wrapped =
+                            self.meta_flags[source_index as usize].wrap != WrapKind::None;
+                        imports_to_bind.ensure_total_capacity(rest.len() + usize::from(is_wrapped));
+                    }
+                    let re_exports = bun_alloc::AstAlloc::vec_from_slice(&re_exports);
+                    imports_to_bind.put(import_ref, result.import_data(re_exports));
+                }
+                _ => break,
+            }
+            rest = after;
+        }
+        early.unmatched = rest.to_vec();
+        early
+    }
+}
+
+impl<'m, 'a> ImportMatcher<'m, 'a> {
+    fn symbol_mut(&mut self, ref_: Ref) -> &mut bun_ast::Symbol<'a> {
+        let symbol = self.symbols.get_mut(ref_);
+        symbol.expect("infallible: ref in symbol table")
     }
 
     /// Walks an import chain (through re-exports) to its final target and
@@ -3833,123 +4142,6 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         result
     }
 
-    /// The record of a named import in `source_index` is an `import()` or a
-    /// `require()`, so the name is read off the call's result.
-    fn is_call_record(&self, source_index: crate::IndexInt, record_index: u32) -> bool {
-        self.ast.items_import_records()[source_index as usize]
-            .as_slice()
-            .get(record_index as usize)
-            .is_some_and(|record| matches!(record.kind, ImportKind::Dynamic | ImportKind::Require))
-    }
-
-    /// An item read off an `import()` / `require()` result is bound only to an
-    /// export the importer may read directly. Otherwise it reads as written:
-    /// `ns.a` off the namespace object, or the local a pattern binds.
-    fn call_record_binds(&self, source_index: crate::IndexInt, record_index: u32) -> bool {
-        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
-            [record_index as usize];
-        // Its own chunk: the name is a binding of the loaded module.
-        record.source_index.is_valid()
-            && !is_external_dynamic_import(self.code_splitting, self.entry_point_kinds, record, source_index)
-            // `require()` returns this export, not the namespace.
-            && !(record.kind == ImportKind::Require
-                && self.resolved_exports[record.source_index.get() as usize]
-                    .contains(b"module.exports"))
-    }
-
-    /// "bun" is printed as `globalThis.Bun`, which is its own default export but has
-    /// no `default` property: bind the import like `import * as X`. `ns.default` on
-    /// `import * as ns` (a generated item) stays a property access, as in ESM output.
-    fn is_default_import_of_bun(
-        &self,
-        import_ref: Ref,
-        named_import: &NamedImport,
-        source_index: crate::IndexInt,
-    ) -> bool {
-        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
-            [named_import.import_record_index as usize];
-        self.output_format != Format::InternalBakeDev
-            && record.tag == bun_ast::ImportRecordTag::Bun
-            && record.phase == bun_ast::ImportPhase::Evaluation
-            && named_import.namespace_ref.is_valid()
-            && named_import
-                .alias
-                .is_some_and(|alias| alias.slice() == b"default")
-            && !self
-                .symbols
-                .get_const(import_ref)
-                .is_some_and(|symbol| symbol.import_item_status == ImportItemStatus::Generated)
-    }
-
-    /// Whether the export an item of such a record matched can stand in for it.
-    fn binds_call_item(
-        &self,
-        source_index: crate::IndexInt,
-        import_ref: Ref,
-        named_import: &NamedImport,
-        result: &MatchImport,
-    ) -> bool {
-        // A lifted CommonJS export changes through `exports.x = …`, which the
-        // parser does not record as an assignment.
-        if !matches!(result.kind, MatchImportKind::Normal)
-            || self.ast.items_flags()[result.source_index as usize]
-                .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
-        {
-            return false;
-        }
-        // `ns.a` is a live read, but a pattern copies the value: a local it
-        // binds stays a copy of an export that can change.
-        let is_pattern_local = self
-            .symbols
-            .get_const(import_ref)
-            .is_some_and(|symbol| symbol.namespace_alias.is_none());
-        if !is_pattern_local {
-            return true;
-        }
-        let Some(export) = self.symbols.get_const(result.r#ref) else {
-            return true;
-        };
-        // Assigned by code, by a direct `eval`, or by an external module.
-        if export.has_been_assigned_to()
-            || export.must_not_be_renamed()
-            || export.kind == bun_ast::symbol::Kind::Import
-        {
-            return false;
-        }
-        // A `require()` can run while the importee initializes. Only a function
-        // declaration and a namespace object have their value before that.
-        let record = &self.ast.items_import_records()[source_index as usize].as_slice()
-            [named_import.import_record_index as usize];
-        record.kind != ImportKind::Require
-            || export.kind.is_function()
-            || self.is_esm_namespace_ref(result.source_index, result.r#ref)
-    }
-
-    /// Must `X.name()` keep `X` as `this`, where `X.name` is export `ref_`?
-    fn method_call_needs_this(&self, source_index: crate::IndexInt, ref_: Ref) -> bool {
-        self.ast.items_flags()[source_index as usize].contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
-            && !self
-                .symbols
-                .get_const(ref_)
-                .is_some_and(|symbol| symbol.call_ignores_this())
-    }
-
-    /// `ns.name()` for `import * as ns`. An unbound item prints as `ns.name`.
-    fn method_call_item_needs_this(
-        &self,
-        import_ref: Ref,
-        named_import: &NamedImport,
-        result: &MatchImport,
-    ) -> bool {
-        self.output_format != Format::InternalBakeDev
-            && named_import.namespace_ref.is_valid()
-            && self
-                .symbols
-                .get_const(import_ref)
-                .is_some_and(|symbol| symbol.called_as_method() && symbol.namespace_alias.is_some())
-            && self.method_call_needs_this(result.source_index, result.r#ref)
-    }
-
     /// Records a `Normal`/`NormalAndNamespace` match for `import_ref`.
     fn bind_matched_import(
         &mut self,
@@ -3958,24 +4150,9 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         result: &MatchImport,
         re_exports: bun_alloc::AstVec<Dependency>,
     ) {
-        imports_to_bind.put(
-            import_ref,
-            crate::ImportData {
-                re_exports,
-                data: ImportTracker {
-                    source_index: crate::Index::init(result.source_index),
-                    import_ref: result.r#ref,
-                    ..Default::default()
-                },
-            },
-        );
+        imports_to_bind.put(import_ref, result.import_data(re_exports));
         if result.kind == MatchImportKind::NormalAndNamespace {
-            self.symbol_mut(import_ref).namespace_alias =
-                Some(bun_alloc::ast_box(G::NamespaceAlias {
-                    namespace_ref: result.namespace_ref,
-                    alias: result.alias,
-                    ..Default::default()
-                }));
+            self.symbol_mut(import_ref).namespace_alias = Some(result.namespace_alias());
         }
     }
 
@@ -4302,13 +4479,52 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 && ast_flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM))
     }
 
-    /// Resolves every named import in one file to its matching export,
+    /// Matches, in parallel, what can be matched in any order. Returns one result for each of `files`.
+    pub(crate) fn match_imports_early(&mut self, files: &[Index]) -> Vec<EarlyMatches> {
+        let column = self.graph.meta.items_imports_to_bind_mut();
+        let mut rows: Vec<_> = (files.iter())
+            .map(|file| {
+                (
+                    file.get(),
+                    core::mem::take(&mut column[file.get() as usize]),
+                )
+            })
+            .collect();
+        let c = &*self;
+        let batches = c.map_batches(rows.chunks_mut(c.batch_len(files.len())), |rows, _| {
+            let meta = &c.graph.meta;
+            let matcher = ImportMatcher {
+                bundle: c.bundle,
+                ast: &c.graph.ast,
+                meta_flags: meta.items_flags(),
+                resolved_exports: meta.items_resolved_exports(),
+                resolved_export_star: meta.items_resolved_export_star(),
+                top_level_symbol_to_parts_overlay: meta.items_top_level_symbol_to_parts_overlay(),
+                entry_point_kinds: c.graph.files.items_entry_point_kind(),
+                code_splitting: c.graph.code_splitting,
+                output_format: c.options.output_format,
+                symbols: &c.graph.symbols,
+                cycle_detector: &mut Vec::new(),
+                log: &Log::init(),
+            };
+            (rows.iter_mut())
+                .map(|(file, row)| matcher.match_leading_plain_imports(*file, row))
+                .collect::<Vec<_>>()
+        });
+        for (file, row) in rows {
+            self.graph.meta.items_imports_to_bind_mut()[file as usize] = row;
+        }
+        batches.into_iter().flatten().collect()
+    }
+
+    /// Resolves the named imports of one file that `early` left to their matching exports,
     /// recording the bindings in its `imports_to_bind`.
     pub(crate) fn match_imports_with_exports_for_file(
         &mut self,
         log: &Log,
         cycle_detector: &mut Vec<ImportTracker>,
         source_index: crate::IndexInt,
+        early: EarlyMatches,
         member_resolutions: &mut ImportMemberResolutions,
     ) {
         let meta = self.graph.meta.split_mut();
@@ -4328,22 +4544,19 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             log,
         };
 
-        // Note: `ArrayHashMap` has no in-place key sort and `NamedImport` is
-        // non-Clone (owns a `Vec`), so we sort an index vector over the live
-        // keys/values instead — same observable iteration order (ascending
-        // `inner_index`). We never mutate the map.
+        for (import_ref, alias) in early.namespace_aliases {
+            matcher.symbol_mut(import_ref).namespace_alias = Some(alias);
+        }
+        if early.unmatched.is_empty() && !early.binds_namespace {
+            return;
+        }
+
         let named_imports = &matcher.ast.items_named_imports()[source_index as usize];
         let (keys, values) = (named_imports.keys(), named_imports.values());
-        let mut order = index_sort::identity(keys.len());
-        index_sort::sort_indices(&mut order, &mut |a, b| {
-            keys[a as usize]
-                .inner_index()
-                .cmp(&keys[b as usize].inner_index())
-        });
 
         // Items of `ns.name()` left unbound, each with its `ns`.
         let mut method_call_items: HashMap<Ref, Ref> = HashMap::default();
-        for &i in &order {
+        for &i in &early.unmatched {
             let i = i as usize;
             let (import_ref, named_import) = (keys[i], &values[i]);
 
@@ -4386,12 +4599,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     matcher.bind_matched_import(imports_to_bind, import_ref, &result, re_exports);
                 }
                 MatchImportKind::Namespace => {
-                    matcher.symbol_mut(import_ref).namespace_alias =
-                        Some(bun_alloc::ast_box(G::NamespaceAlias {
-                            namespace_ref: result.namespace_ref,
-                            alias: result.alias,
-                            ..Default::default()
-                        }));
+                    matcher.symbol_mut(import_ref).namespace_alias = Some(result.namespace_alias());
                 }
                 MatchImportKind::Cycle => {
                     let source = matcher.get_source(source_index);

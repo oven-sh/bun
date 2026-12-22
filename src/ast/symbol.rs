@@ -532,12 +532,12 @@ impl<'a> Map<'a> {
     }
 
     // Takes `&self` (not `&mut self`) — the only caller
-    // (`computeCrossChunkDependencies::walk`) runs concurrently across worker
+    // (`computeCrossChunkDependencies::walk_files`) runs concurrently across worker
     // threads. `Symbol.chunk_index` is `AtomicU32`, so the per-slot write is a
     // sound interior mutation through `&Symbol`; no raw-pointer or `&mut Map`
     // escape is needed. Relaxed ordering: see the field doc — the worker-pool
     // join is the only required happens-before edge, and the linker invariant
-    // places all declarations of a given symbol in a single chunk (same
+    // places all declarations of a given symbol in a single file (same
     // worker), so cross-thread writes target disjoint slots. A
     // `debug_assert!` documents that invariant.
     pub fn assign_chunk_index(&self, decls_: &crate::DeclaredSymbolList, chunk_index: u32) {
@@ -554,7 +554,7 @@ impl<'a> Map<'a> {
                 // declarations are all assigned to one chunk, so any prior
                 // value is either INVALID or this same chunk (overwrite from a
                 // sibling `var` decl in the same chunk — see esbuild comment in
-                // `walk`). If this fires, two chunks raced on one symbol.
+                // `walk_files`). If this fires, two chunks raced on one symbol.
                 debug_assert!(
                     {
                         let prev = symbol.chunk_index.load(Ordering::Relaxed);
@@ -670,14 +670,21 @@ impl<'a> Map<'a> {
         self.symbols_for_source.get_mut(src)?.get_mut(idx)
     }
 
-    pub fn follow_all(&mut self) {
+    /// Whether `follow_all` has anything to do for the file. Unlike `follow`, this only reads.
+    pub fn has_link_to_link(&self, source_index: u32) -> bool {
+        self.symbols_for_source[source_index as usize]
+            .iter()
+            .any(|it| it.has_link() && self.get_const(it.link.get()).is_some_and(Symbol::has_link))
+    }
+
+    pub fn follow_all(&mut self, source_indices: impl Iterator<Item = u32>) {
         // The returned `Ctx` is RAII and ends the span on drop.
         let _trace = bun_perf::trace(bun_perf::PerfEvent::SymbolsFollowAll);
         // `link` is `Cell<Ref>`, so we can iterate the table by shared ref and
         // mutate `link` in place; `follow()` only takes `&self` and only touches
         // `link`, so the nested shared borrows coexist.
-        for symbols in self.symbols_for_source.iter() {
-            for symbol in symbols.iter() {
+        for source_index in source_indices {
+            for symbol in &self.symbols_for_source[source_index as usize] {
                 if !symbol.has_link() {
                     continue;
                 }

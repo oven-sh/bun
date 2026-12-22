@@ -621,7 +621,7 @@ impl ChunkOutput<'_, '_> {
                 for piece in pieces.slice() {
                     let data = pieces.data(piece);
 
-                    if enable_source_map_shifts {
+                    if enable_source_map_shifts && piece.query.kind() != QueryKind::None {
                         let mut data_offset = source_map::LineColumnOffset::default();
                         data_offset.advance(data);
                         shift.before.add(data_offset);

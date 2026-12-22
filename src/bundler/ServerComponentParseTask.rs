@@ -136,6 +136,7 @@ fn task_callback(
     bundled_ast.wrapper_ref = hmr_api_ref;
 
     Ok(Success {
+        has_re_exports: crate::barrel_imports::has_re_exports(&bundled_ast),
         ast: bundled_ast,
         stylesheet: None,
         source,

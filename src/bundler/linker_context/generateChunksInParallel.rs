@@ -64,10 +64,14 @@ pub(crate) fn generate_compile_results<'a>(
             c.renamer_rows =
                 crate::linker_context::rename_symbols_in_chunk::renamer_rows(c, chunks);
         }
-        c.worker_pool().each_ptr(
-            (&*c, &*chunks),
-            |&(c, chunks), output, i| c.generate_js_renamer(&chunks[i], output),
-            outputs,
+        let symbols = crate::linker_context::rename_symbols_in_chunk::collect_symbols(c, chunks);
+        c.worker_pool().each_iter(
+            &*c,
+            |c, ((chunk, output), batches)| {
+                c.generate_js_renamer(chunk, &core::mem::take(batches), output)
+            },
+            outputs.len(),
+            chunks.iter().zip(outputs.iter_mut()).zip(symbols).rev(),
         );
         if !c.options.minify_identifiers {
             // Top-level names are final; name each file's nested scopes in
@@ -131,25 +135,44 @@ pub(crate) fn generate_compile_results<'a>(
         (0..total_count).map(|_| CompileResult::default()).collect();
 
     debug!(" START {} compiling part ranges", total_count);
+    let mut tasks: Vec<_> = split_compile_results(chunks, &mut compile_results)
+        .enumerate()
+        .flat_map(|(chunk_index, mut rest)| {
+            let (c, chunk, len) = (&*c, &chunks[chunk_index], rest.len());
+            core::iter::from_fn(move || {
+                let first = len - rest.len();
+                let mut files = (first..len).map_while(|i| file_of_compile_result(chunk, i));
+                let count = c.files_in_task(total_count, &mut files);
+                Some((chunk_index, first, rest.split_off_mut(..count)?))
+            })
+        })
+        .collect();
+    // A wrapped file is one task however large it is. If that starts last, every other thread waits for it.
+    const LARGE_FILE: usize = 128 * 1024;
+    let size_of_file = |chunk_index: usize, i: usize| {
+        file_of_compile_result(&chunks[chunk_index], i)
+            .map_or(0, |file| c.get_source(file.get()).contents.len())
+    };
+    let mut large: Vec<_> = tasks
+        .extract_if(.., |it| size_of_file(it.0, it.1) > LARGE_FILE)
+        .collect();
+    large.shared_sort_by(|a, b| size_of_file(b.0, b.1).cmp(&size_of_file(a.0, a.1)));
+    let task_count = large.len() + tasks.len();
     c.worker_pool().each_iter(
-        (&*c, &*chunks, &*outputs),
-        |&(c, chunks, outputs), (chunk_index, first, results)| {
+        (
+            &*c,
+            &*chunks,
+            &*outputs,
+            bun_threading::Guarded::new(large.into_iter().chain(tasks)),
+        ),
+        |(c, chunks, outputs, tasks), _| {
+            let (chunk_index, first, results) = tasks.lock().next().expect("one per call");
             for (i, result) in results.iter_mut().enumerate() {
-                *result = generate_compile_result(c, chunks, outputs, *chunk_index, *first + i);
+                *result = generate_compile_result(c, chunks, outputs, chunk_index, first + i);
             }
         },
-        total_count,
-        split_compile_results(chunks, &mut compile_results)
-            .enumerate()
-            .flat_map(|(chunk_index, mut rest)| {
-                let (c, chunk, len) = (&*c, &chunks[chunk_index], rest.len());
-                core::iter::from_fn(move || {
-                    let first = len - rest.len();
-                    let mut files = (first..len).map_while(|i| file_of_compile_result(chunk, i));
-                    let count = c.files_in_task(total_count, &mut files);
-                    Some((chunk_index, first, rest.split_off_mut(..count)?))
-                })
-            }),
+        task_count,
+        0..task_count,
     );
     debug!("  DONE {} compiling part ranges", total_count);
 

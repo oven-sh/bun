@@ -111,9 +111,18 @@ pub(crate) fn write_pieces(
     dir: Fd,
     path: &[u8],
     pieces: &bun_core::string_joiner::StringJoiner,
+    is_executable: bool,
 ) -> bun_sys::Maybe<bun_sys::File> {
     const BLOCK_SIZE: usize = 512 << 10;
-    let file = create(dir, path, false)?;
+    let file = create(dir, path, is_executable)?;
+    if let Some(only) = pieces
+        .node_slices()
+        .next()
+        .filter(|it| it.len() == pieces.len)
+    {
+        file.write_all(only)?;
+        return Ok(file);
+    }
     let mut block = Vec::with_capacity(pieces.len.min(BLOCK_SIZE));
     for mut piece in pieces.node_slices() {
         while let Some(end_of_block) = piece.split_off(..BLOCK_SIZE - block.len()) {

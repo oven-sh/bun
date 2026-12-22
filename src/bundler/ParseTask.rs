@@ -169,6 +169,9 @@ pub(crate) struct Success<'a> {
 
     pub(crate) loader: Loader,
 
+    /// `barrel_imports::has_re_exports`, asked while the AST is in the cache of the thread that made it.
+    pub(crate) has_re_exports: bool,
+
     /// The package name from package.json, used for barrel optimization.
     pub(crate) package_name: ast::StoreStr,
 
@@ -2389,6 +2392,7 @@ pub mod parse_worker {
         *step = Step::Resolve;
 
         Ok(Success {
+            has_re_exports: crate::barrel_imports::has_re_exports(&ast),
             ast,
             stylesheet,
             source: source.clone(),

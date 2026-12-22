@@ -2,6 +2,7 @@ use crate::mal_prelude::*;
 use bun_collections::{VecExt, index_sort};
 use bun_sort::SortByNumber;
 use core::cmp::Ordering;
+use core::hint::{Locality, prefetch_read};
 
 use crate::bundled_ast::Flags as AstFlags;
 use bun_ast::StmtData;
@@ -15,13 +16,58 @@ use crate::chunk::{ChunkOutput, Content};
 use crate::options::Format;
 use crate::{Chunk, LinkerContext, StableRef, ThreadPool, WrapKind};
 
-/// TODO: investigate if we need to parallelize this function
-/// esbuild does parallelize it.
-// CONCURRENCY: called from `LinkerContext::generate_js_renamer` (`each_ptr`
+/// What a chunk's renamer needs from some consecutive files of the chunk.
+#[derive(Default)]
+pub(crate) struct BatchSymbols<'a> {
+    reserved_names: bun_collections::ArrayHashMap<&'a [u8], ()>,
+    /// With `minify_identifiers`. The two lists below are for without.
+    counts: Option<SymbolCounts>,
+    top_level: Vec<Ref>,
+    nested_scopes: Vec<(u32, Option<u32>)>,
+}
+
+struct SymbolCounts {
+    freq: bun_ast::CharFreq,
+    nested: Box<MinifyRenamer>,
+    top_level: Vec<StableSymbolCount>,
+}
+
+/// Per chunk. Reading the files is most of the work of a renamer, and one chunk can have all of them.
+pub(crate) fn collect_symbols<'a>(
+    c: &LinkerContext<'_, 'a>,
+    chunks: &[Chunk],
+) -> Vec<Vec<BatchSymbols<'a>>> {
+    let files_by_chunk = chunks.iter().map(|chunk| match &chunk.content {
+        Content::Javascript(js) => &js.files_in_chunk_order[..],
+        _ => &[],
+    });
+    c.map_batches_by_chunk(files_by_chunk, |_, files| {
+        let mut batch = BatchSymbols::default();
+        // Under the dev server each module reserves its own names (`run_nested_rename_task`).
+        if c.dev_server.is_none() {
+            for &file in files {
+                renamer::for_each_reserved_name_in_scope(
+                    &c.graph.ast.items_module_scope()[file as usize],
+                    &c.graph.symbols,
+                    &mut |name| batch.reserved_names.put(name, ()),
+                );
+            }
+        }
+        if c.options.minify_identifiers {
+            batch.counts = Some(count_symbols(c, files));
+        } else {
+            list_symbols(c, files, &mut batch);
+        }
+        batch
+    })
+}
+
+// CONCURRENCY: called from `LinkerContext::generate_js_renamer` (`each_iter`
 // callback) — runs on worker threads, one task per chunk.
 pub(crate) fn rename_symbols_in_chunk<'a>(
     c: &LinkerContext<'_, 'a>,
     chunk: &Chunk,
+    batches: &[BatchSymbols],
     output: &mut ChunkOutput,
 ) -> ChunkRenamer<'a> {
     let _trace = bun_core::perf::trace("Bundler.renameSymbolsInChunk");
@@ -34,15 +80,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
 
     let ast = &c.graph.ast;
     let all_module_scopes = ast.items_module_scope();
-    let all_parts = ast.items_parts();
-    let all_wrapper_refs = ast.items_wrapper_ref();
-    let all_import_records = ast.items_import_records();
-    let ast_flags_col = ast.items_flags();
-    let char_freq_col = ast.items_char_freq();
-    let exports_ref_col = ast.items_exports_ref();
-    let module_ref_col = ast.items_module_ref();
     let nested_slot_counts_col = ast.items_nested_scope_slot_counts();
-    let all_flags = c.graph.meta.items_flags();
     let cjs_export_copies_col = c.graph.meta.items_cjs_export_copies();
 
     // An entry point chunk ends with `generate_entry_point_tail_js`, which
@@ -61,15 +99,8 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
 
     let mut reserved_names =
         renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
-    // Under the dev server each module reserves its own names (`run_nested_rename_task`).
-    if c.dev_server.is_none() {
-        for &source_index in files_in_order {
-            renamer::compute_reserved_names_for_scope(
-                &all_module_scopes[source_index as usize],
-                symbols,
-                &mut reserved_names,
-            );
-        }
+    for name in batches.iter().flat_map(|it| it.reserved_names.keys()) {
+        reserved_names.put(name, 1);
     }
 
     let sorted_imports_from_other_chunks: Vec<StableRef> = {
@@ -114,75 +145,16 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         let mut minify_renamer = MinifyRenamer::init(&first_top_level_slots, reserved_names);
 
         let mut top_level_symbols: Vec<StableSymbolCount> = Vec::new();
-        let mut top_level_symbols_all: Vec<StableSymbolCount> = Vec::new();
 
         let stable_source_indices = c.graph.stable_source_indices.slice();
         let mut freq = bun_ast::CharFreq { freqs: [0i32; 64] };
 
-        for &source_index in files_in_order {
-            if let Some(char_freq) = &char_freq_col[source_index as usize] {
-                freq.include(char_freq);
-            }
+        for counts in batches.iter().filter_map(|it| it.counts.as_ref()) {
+            freq.include(&counts.freq);
+            minify_renamer.add_nested_counts(&counts.nested);
+            top_level_symbols.extend_from_slice(&counts.top_level);
         }
 
-        for &source_index in files_in_order {
-            let ast_flags = ast_flags_col[source_index as usize];
-            let uses_exports_ref = ast_flags.contains(AstFlags::USES_EXPORTS_REF);
-            let uses_module_ref = ast_flags.contains(AstFlags::USES_MODULE_REF);
-            let exports_ref = exports_ref_col[source_index as usize];
-            let module_ref = module_ref_col[source_index as usize];
-            let parts = &all_parts[source_index as usize];
-
-            top_level_symbols.clear();
-
-            if uses_exports_ref {
-                minify_renamer.accumulate_symbol_use_count(
-                    symbols,
-                    &mut top_level_symbols,
-                    exports_ref,
-                    1,
-                    stable_source_indices,
-                );
-            }
-            if uses_module_ref {
-                minify_renamer.accumulate_symbol_use_count(
-                    symbols,
-                    &mut top_level_symbols,
-                    module_ref,
-                    1,
-                    stable_source_indices,
-                );
-            }
-
-            let parts_live = &c.graph.parts_live[source_index as usize];
-            for (part_index, part) in parts.as_slice().iter().enumerate() {
-                if !parts_live.is_set(part_index) {
-                    continue;
-                }
-
-                minify_renamer.accumulate_symbol_use_counts(
-                    symbols,
-                    &mut top_level_symbols,
-                    &part.symbol_uses,
-                    stable_source_indices,
-                );
-
-                for declared_ref in part.declared_symbols.refs() {
-                    minify_renamer.accumulate_symbol_use_count(
-                        symbols,
-                        &mut top_level_symbols,
-                        *declared_ref,
-                        1,
-                        stable_source_indices,
-                    );
-                }
-            }
-
-            top_level_symbols.sort_by_number(StableSymbolCount::order);
-            top_level_symbols_all.extend_from_slice(&top_level_symbols);
-        }
-
-        top_level_symbols.clear();
         for stable_ref in &sorted_imports_from_other_chunks {
             // `StableRef` is `repr(packed)`; copy the field to avoid an unaligned ref.
             let ref_ = { stable_ref.r#ref };
@@ -203,8 +175,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 stable_source_indices,
             );
         }
-        top_level_symbols_all.extend_from_slice(&top_level_symbols);
-        minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all);
+        minify_renamer.allocate_top_level_symbol_slots(&top_level_symbols);
         if c.options.keep_names && c.options.output_format != Format::InternalBakeDev {
             let mut files = (files_in_order.iter())
                 .filter(|&&index| index != bun_ast::Index::RUNTIME.get())
@@ -243,6 +214,123 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     // later part's top-level symbol (#41054).
     let mut nested_scopes = Vec::new();
 
+    for batch in batches {
+        let symbol_at = |i: usize| symbols.get_const(*batch.top_level.get(i)?);
+        for (i, &ref_) in batch.top_level.iter().enumerate() {
+            if let Some(symbol) = symbol_at(i + 8) {
+                prefetch_read(symbol, Locality::L1);
+            }
+            if let Some(symbol) = symbol_at(i + 4) {
+                prefetch_read(symbol.original_name.as_ptr(), Locality::L1);
+            }
+            r.add_top_level_symbol(symbols, ref_);
+        }
+        nested_scopes.extend_from_slice(&batch.nested_scopes);
+    }
+
+    // After the files, so a user binding with the same name keeps it and the
+    // copy takes the numbered one.
+    for &copy in entry_point_cjs_export_copies {
+        r.add_top_level_symbol(symbols, copy);
+    }
+
+    output.nested_scopes_to_rename = nested_scopes;
+    ChunkRenamer::Number(r)
+}
+
+fn count_symbols(c: &LinkerContext, files_in_order: &[u32]) -> SymbolCounts {
+    let (symbols, ast) = (&c.graph.symbols, &c.graph.ast);
+    let all_parts = ast.items_parts();
+    let ast_flags_col = ast.items_flags();
+    let char_freq_col = ast.items_char_freq();
+    let exports_ref_col = ast.items_exports_ref();
+    let module_ref_col = ast.items_module_ref();
+    let stable_source_indices = c.graph.stable_source_indices.slice();
+
+    let mut minify_renamer = MinifyRenamer::init(&SlotCounts::default(), Default::default());
+    let mut top_level_symbols: Vec<StableSymbolCount> = Vec::new();
+    let mut top_level_symbols_all: Vec<StableSymbolCount> = Vec::new();
+    let mut freq = bun_ast::CharFreq { freqs: [0i32; 64] };
+
+    for &source_index in files_in_order {
+        if let Some(char_freq) = &char_freq_col[source_index as usize] {
+            freq.include(char_freq);
+        }
+    }
+
+    for &source_index in files_in_order {
+        let ast_flags = ast_flags_col[source_index as usize];
+        let uses_exports_ref = ast_flags.contains(AstFlags::USES_EXPORTS_REF);
+        let uses_module_ref = ast_flags.contains(AstFlags::USES_MODULE_REF);
+        let exports_ref = exports_ref_col[source_index as usize];
+        let module_ref = module_ref_col[source_index as usize];
+        let parts = &all_parts[source_index as usize];
+
+        top_level_symbols.clear();
+
+        if uses_exports_ref {
+            minify_renamer.accumulate_symbol_use_count(
+                symbols,
+                &mut top_level_symbols,
+                exports_ref,
+                1,
+                stable_source_indices,
+            );
+        }
+        if uses_module_ref {
+            minify_renamer.accumulate_symbol_use_count(
+                symbols,
+                &mut top_level_symbols,
+                module_ref,
+                1,
+                stable_source_indices,
+            );
+        }
+
+        let parts_live = &c.graph.parts_live[source_index as usize];
+        for (part_index, part) in parts.as_slice().iter().enumerate() {
+            if !parts_live.is_set(part_index) {
+                continue;
+            }
+
+            minify_renamer.accumulate_symbol_use_counts(
+                symbols,
+                &mut top_level_symbols,
+                &part.symbol_uses,
+                stable_source_indices,
+            );
+
+            for declared_ref in part.declared_symbols.refs() {
+                minify_renamer.accumulate_symbol_use_count(
+                    symbols,
+                    &mut top_level_symbols,
+                    *declared_ref,
+                    1,
+                    stable_source_indices,
+                );
+            }
+        }
+
+        top_level_symbols.sort_by_number(StableSymbolCount::order);
+        top_level_symbols_all.extend_from_slice(&top_level_symbols);
+    }
+
+    SymbolCounts {
+        freq,
+        nested: minify_renamer,
+        top_level: StableSymbolCount::sum_by_symbol(&top_level_symbols_all),
+    }
+}
+
+fn list_symbols(c: &LinkerContext, files_in_order: &[u32], batch: &mut BatchSymbols) {
+    let (top_level, nested_scopes) = (&mut batch.top_level, &mut batch.nested_scopes);
+    let (symbols, ast) = (&c.graph.symbols, &c.graph.ast);
+    let all_module_scopes = ast.items_module_scope();
+    let all_parts = ast.items_parts();
+    let all_wrapper_refs = ast.items_wrapper_ref();
+    let all_import_records = ast.items_import_records();
+    let all_flags = c.graph.meta.items_flags();
+
     for &source_index in files_in_order {
         // A dev server module is a closure that nothing outside refers to, like a
         // CommonJS closure. `bun build --format=internal_bake_dev` links across files.
@@ -267,7 +355,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             // about collisions with other CommonJS modules. Set up the scopes such
             // that it appears as if the file was structured this way all along.
             WrapKind::Cjs => {
-                r.add_top_level_symbol(symbols, all_wrapper_refs[source_index as usize]);
+                top_level.push(all_wrapper_refs[source_index as usize]);
 
                 // External import statements will be hoisted outside of the CommonJS
                 // wrapper if the output format supports import statements. We need to
@@ -283,16 +371,16 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                                         .source_index
                                         .is_valid()
                                     {
-                                        r.add_top_level_symbol(symbols, import.namespace_ref);
+                                        top_level.push(import.namespace_ref);
                                         if let Some(default_name) = &import.default_name {
                                             if let Some(ref_) = default_name.ref_.to_nullable() {
-                                                r.add_top_level_symbol(symbols, ref_);
+                                                top_level.push(ref_);
                                             }
                                         }
 
                                         for item in import.items.slice() {
                                             if let Some(ref_) = item.name.ref_.to_nullable() {
-                                                r.add_top_level_symbol(symbols, ref_);
+                                                top_level.push(ref_);
                                             }
                                         }
                                     }
@@ -302,7 +390,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                                         .source_index
                                         .is_valid()
                                     {
-                                        r.add_top_level_symbol(symbols, export_.namespace_ref);
+                                        top_level.push(export_.namespace_ref);
                                     }
                                 }
                                 StmtData::SExportFrom(export_) => {
@@ -310,11 +398,11 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                                         .source_index
                                         .is_valid()
                                     {
-                                        r.add_top_level_symbol(symbols, export_.namespace_ref);
+                                        top_level.push(export_.namespace_ref);
 
                                         for item in export_.items.slice() {
                                             if let Some(ref_) = item.name.ref_.to_nullable() {
-                                                r.add_top_level_symbol(symbols, ref_);
+                                                top_level.push(ref_);
                                             }
                                         }
                                     }
@@ -343,7 +431,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             // minify everything inside the closure without introducing a new scope
             // since all top-level variables will be hoisted outside of the closure.
             WrapKind::Esm => {
-                r.add_top_level_symbol(symbols, all_wrapper_refs[source_index as usize]);
+                top_level.push(all_wrapper_refs[source_index as usize]);
             }
 
             WrapKind::None => {}
@@ -355,7 +443,11 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 continue;
             }
 
-            r.add_top_level_declared_symbols(symbols, &part.declared_symbols);
+            bun_ast::DeclaredSymbol::for_each_top_level_symbol(
+                &part.declared_symbols,
+                top_level,
+                |list, ref_| list.push(symbols.follow(ref_)),
+            );
             let children = &all_module_scopes[source_index as usize].children;
             for i in part.scopes[0]..part.scopes[1] {
                 if matches!(&children[i as usize], Some(child) if child.visit_span().is_some()) {
@@ -364,15 +456,6 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             }
         }
     }
-
-    // After the files, so a user binding with the same name keeps it and the
-    // copy takes the numbered one.
-    for &copy in entry_point_cjs_export_copies {
-        r.add_top_level_symbol(symbols, copy);
-    }
-
-    output.nested_scopes_to_rename = nested_scopes;
-    ChunkRenamer::Number(r)
 }
 
 bun_core::declare_scope!(ChunkRenamer, hidden);

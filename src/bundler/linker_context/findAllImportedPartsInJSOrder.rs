@@ -8,6 +8,7 @@ use bun_hash::{FxHashMap, FxHashSet};
 use bun_sema::components::strongly_connected_components;
 use bun_threading::Guarded;
 
+use crate::linker_context::batches::PerFile;
 use crate::linker_context::merge_small_chunks::part_has_no_side_effects;
 use crate::options::Loader;
 use crate::{Chunk, EntryPoint, Index, IndexInt, LinkerContext, PartRange, chunk, js_meta::Wrap};
@@ -52,7 +53,8 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
         c: &'f LinkerContext<'f, 'a>,
         chunk_of_file: &'f [u32],
         order: &'f WalkOrder,
-        edges: Option<&'f FileEdges>,
+        imports: Option<FileImports>,
+        printed_parts: PrintedParts,
     }
 
     // One chunk per task. Each task writes only its own `Chunk` and, for
@@ -62,7 +64,8 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
         c: this,
         chunk_of_file: &chunk_of_file,
         order: &order,
-        edges: plan.edges.as_ref(),
+        imports: this.graph.code_splitting.then(|| file_imports(this)),
+        printed_parts: printed_parts(this),
     };
     let chunks_len = chunks.len();
     this.worker_pool().each_ptr(
@@ -77,7 +80,8 @@ pub(crate) fn find_all_imported_parts_in_js_order<'a>(
                 u32::try_from(index).expect("int cast"),
                 ctx.chunk_of_file,
                 ctx.order,
-                ctx.edges,
+                ctx.imports.as_ref(),
+                &ctx.printed_parts,
                 chunks_len,
             ));
         },
@@ -123,13 +127,15 @@ pub(crate) fn find_imported_parts_in_js_order(
     chunk_index: u32,
     chunk_of_file: &[u32],
     order: &WalkOrder,
-    edges: Option<&FileEdges>,
+    imports: Option<&FileImports>,
+    printed_parts: &PrintedParts,
     chunks_len: usize,
 ) -> Result<(), bun_alloc::AllocError> {
     let runs: &[PartRun] = &order.runs_of_chunk[chunk_index as usize];
 
     let mut layout = ChunkLayout {
         c: this,
+        printed_parts,
         files: Vec::with_capacity(chunk.files_with_parts_in_chunk.count()),
         part_ranges: Vec::new(),
         parts_prefix: Vec::new(),
@@ -172,14 +178,14 @@ pub(crate) fn find_imported_parts_in_js_order(
     parts_in_chunk_order.extend_from_slice(&namespace_objects);
     parts_in_chunk_order.extend_from_slice(&part_ranges);
 
-    let reached_chunks = if let Some(edges) = edges {
+    let reached_chunks = if let Some(imports) = imports {
         reached_chunks_in_order(
             this,
             chunk,
             chunk_index,
             chunk_of_file,
             order,
-            edges,
+            imports,
             chunks_len,
         )?
     } else {
@@ -248,7 +254,7 @@ struct WalkPlan {
     entry_id_of_file: Vec<u32>,
     /// With code splitting: `load_rank`.
     rank: Vec<u32>,
-    edges: Option<FileEdges>,
+    edges: FileEdges,
 }
 
 impl WalkPlan {
@@ -263,7 +269,7 @@ impl WalkPlan {
             slot_of_chunk: vec![0; chunks.len()],
             entry_id_of_file: Vec::new(),
             rank: Vec::new(),
-            edges: code_splitting.then(|| FileEdges::new(c)),
+            edges: FileEdges::new(c),
         };
 
         if code_splitting {
@@ -298,7 +304,7 @@ impl WalkPlan {
         }
 
         // The entry point that loads first among the chunk's entry points owns the chunk.
-        if let Some(edges) = &plan.edges {
+        if code_splitting {
             plan.entry_id_of_file = vec![u32::MAX; files_len];
             for (entry_id, &source_index) in entry_points.iter().enumerate() {
                 let slot = &mut plan.entry_id_of_file[source_index as usize];
@@ -306,7 +312,7 @@ impl WalkPlan {
                     *slot = entry_id as u32;
                 }
             }
-            plan.rank = load_rank(c, edges, &plan.entry_id_of_file);
+            plan.rank = load_rank(c, &plan.edges, &plan.entry_id_of_file);
         }
         for (chunk_index, chunk) in chunks.iter().enumerate() {
             if !matches!(chunk.content, chunk::Content::Javascript(_)) {
@@ -366,9 +372,9 @@ fn find_safe_walks<'a>(
         safe: Guarded<Option<(usize, EntryWalk)>>,
     }
 
-    let Some(edges) = &plan.edges else {
+    if !c.graph.code_splitting {
         return Vec::new();
-    };
+    }
     let mut reads: Option<(LoadTimeReads, ReadsScratch)> = None;
     let mut unsafe_chunks: Vec<UnsafeChunk> = Vec::new();
     // The rank and id of an entry point, and an index in `unsafe_chunks`.
@@ -386,7 +392,7 @@ fn find_safe_walks<'a>(
         if !reads.is_broken_by(c, &owned.runs, scratch) {
             continue;
         }
-        let Some(read_order) = ReadOrder::new(c, plan, edges, reads, owned) else {
+        let Some(read_order) = ReadOrder::new(c, plan, &plan.edges, reads, owned) else {
             continue;
         };
         let mut bits = entry_bits.iterator::<true, true>();
@@ -638,7 +644,6 @@ impl LoadTimeReads {
     fn new(c: &LinkerContext) -> LoadTimeReads {
         let all_parts = c.graph.ast.items_parts();
         let flags = c.graph.meta.items_flags();
-        let css = &c.parse_graph().css_asts;
         let mut first_part_id: Vec<u32> = Vec::with_capacity(all_parts.len());
         let mut file_of_part: Vec<IndexInt> = Vec::new();
         for (file, parts) in all_parts.iter().enumerate() {
@@ -652,36 +657,47 @@ impl LoadTimeReads {
         let mut edges: Vec<(u32, u32)> = Vec::new();
         let mut id_of_symbol: FxHashMap<(IndexInt, u32), u32> = FxHashMap::default();
         let mut seen = FxHashSet::default();
-        for source_index in c.graph.reachable_files.iter() {
-            let file = source_index.get() as usize;
-            if !c.graph.files_live.is_set(file) || css[file].is_some() {
-                continue;
+        let live_parts = |source_index: u32| {
+            let file = source_index as usize;
+            let is_script =
+                c.graph.files_live.is_set(file) && c.parse_graph().css_asts[file].is_none();
+            let first_id = first_part_id[file];
+            (c.graph.ast.items_parts()[file].iter().enumerate())
+                .filter(move |&(index, _)| is_script && c.graph.parts_live[file].is_set(index))
+                .map(move |(index, part)| (first_id + index as u32, part))
+        };
+        let effects_by_file = PerFile::new(c, |file, effects| {
+            // A wrapped file runs when it is called, and a namespace object prints ahead of every file.
+            if flags[file as usize].wrap == Wrap::None && file != Index::RUNTIME.value() {
+                let namespace = first_part_id[file as usize] + bun_ast::NAMESPACE_EXPORT_PART_INDEX;
+                effects.extend(
+                    live_parts(file)
+                        .filter(|it| it.0 != namespace)
+                        .map(|(id, part)| (id, LoadEffect::of(part))),
+                );
             }
-            for (part_index, part) in all_parts[file].as_slice().iter().enumerate() {
-                if !c.graph.parts_live[file].is_set(part_index) {
-                    continue;
+        });
+        let dependencies_by_file = PerFile::new(c, |file, dependencies| {
+            for (id, part) in live_parts(file) {
+                dependencies.extend(part.dependencies.iter().map(|&it| (id, it)));
+            }
+        });
+        for source_index in c.graph.reachable_files.iter() {
+            for &(id, effect) in effects_by_file.of(source_index.get()) {
+                effects[id as usize] = effect;
+            }
+            for &(id, dependency) in dependencies_by_file.of(source_index.get()) {
+                let other = dependency.source_index.get();
+                let mut dependent = id;
+                if let DependencyTarget::Symbol(symbol) = dependency.target {
+                    dependent = *id_of_symbol.entry((other, symbol)).or_insert_with(|| {
+                        file_of_part.push(other);
+                        file_of_part.len() as u32 - 1
+                    });
+                    edges.push((dependent, id));
                 }
-                let id = first_part_id[file] + part_index as u32;
-                // A wrapped file runs when it is called, and a namespace object prints ahead of every file.
-                if flags[file].wrap == Wrap::None
-                    && file as u32 != Index::RUNTIME.value()
-                    && part_index as u32 != bun_ast::NAMESPACE_EXPORT_PART_INDEX
-                {
-                    effects[id as usize] = LoadEffect::of(part);
-                }
-                for dependency in part.dependencies.iter() {
-                    let other = dependency.source_index.get();
-                    let mut dependent = id;
-                    if let DependencyTarget::Symbol(symbol) = dependency.target {
-                        dependent = *id_of_symbol.entry((other, symbol)).or_insert_with(|| {
-                            file_of_part.push(other);
-                            file_of_part.len() as u32 - 1
-                        });
-                        edges.push((dependent, id));
-                    }
-                    let parts = c.graph.unseen_parts_of(dependency, &mut seen).iter();
-                    edges.extend(parts.map(|it| (first_part_id[other as usize] + it, dependent)));
-                }
+                let parts = c.graph.unseen_parts_of(&dependency, &mut seen).iter();
+                edges.extend(parts.map(|it| (first_part_id[other as usize] + it, dependent)));
             }
         }
         effects.resize(file_of_part.len(), LoadEffect::Hoisted);
@@ -860,57 +876,21 @@ struct FileEdge {
 }
 
 pub(crate) struct FileEdges {
-    edges_start: Vec<u32>,
-    edges: Vec<FileEdge>,
-    imports_start: Vec<u32>,
-    imports: Vec<(IndexInt, bool)>,
+    edges: PerFile<FileEdge>,
 }
 
 impl FileEdges {
     fn new(c: &LinkerContext) -> FileEdges {
-        let all_parts = c.graph.ast.items_parts();
-        let mut all = FileEdges {
-            edges_start: Vec::with_capacity(all_parts.len() + 1),
-            edges: Vec::new(),
-            imports_start: Vec::with_capacity(all_parts.len() + 1),
-            imports: Vec::new(),
-        };
-        for (file, parts) in all_parts.iter().enumerate() {
-            all.edges_start.push(all.edges.len() as u32);
-            let edges = &mut all.edges;
-            for_each_edge(
-                c,
-                file as IndexInt,
-                true,
-                |part_index, requires_run, edge| {
-                    edges.push(FileEdge {
-                        part_index,
-                        requires_run,
-                        edge,
-                    });
-                },
-            );
-            all.imports_start.push(all.imports.len() as u32);
-            let records = c.graph.ast.items_import_records()[file].as_slice();
-            let is_file_live = c.graph.files_live.is_set(file);
-            for (part_index, part) in parts.as_slice().iter().enumerate() {
-                for &record_id in part.import_record_indices.slice() {
-                    let record: &ImportRecord = &records[record_id as usize];
-                    let requires_run = record.kind != ImportKind::Stmt;
-                    if record.source_index.is_valid()
-                        && (!requires_run
-                            || is_file_live && c.graph.parts_live[file].is_set(part_index))
-                        // Don't follow import() dependencies
-                        && !c.is_external_dynamic_import(record, file as IndexInt)
-                    {
-                        all.imports.push((record.source_index.get(), requires_run));
-                    }
-                }
-            }
-        }
-        all.edges_start.push(all.edges.len() as u32);
-        all.imports_start.push(all.imports.len() as u32);
-        all
+        let edges = PerFile::new(c, |file, edges| {
+            for_each_edge(c, file, |part_index, requires_run, edge| {
+                edges.push(FileEdge {
+                    part_index,
+                    requires_run,
+                    edge,
+                });
+            });
+        });
+        FileEdges { edges }
     }
 
     #[inline]
@@ -923,30 +903,52 @@ impl FileEdges {
     }
 
     fn edges_of(&self, source_index: IndexInt) -> &[FileEdge] {
-        let file = source_index as usize;
-        let (start, end) = (self.edges_start[file], self.edges_start[file + 1]);
-        &self.edges[start as usize..end as usize]
-    }
-
-    #[inline]
-    fn for_each_import(&self, source_index: IndexInt, runs: bool, mut each: impl FnMut(IndexInt)) {
-        let file = source_index as usize;
-        let (start, end) = (self.imports_start[file], self.imports_start[file + 1]);
-        for &(other, requires_run) in &self.imports[start as usize..end as usize] {
-            if runs || !requires_run {
-                each(other);
-            }
-        }
+        self.edges.of(source_index)
     }
 }
 
+/// The files that a file imports within its load, and whether it has to run for that.
+type FileImports = PerFile<(IndexInt, bool)>;
+
+fn file_imports(c: &LinkerContext) -> FileImports {
+    PerFile::new(c, |source_index, imports| {
+        let file = source_index as usize;
+        let records = c.graph.ast.items_import_records()[file].as_slice();
+        let is_file_live = c.graph.files_live.is_set(file);
+        for (part_index, part) in c.graph.ast.items_parts()[file].iter().enumerate() {
+            for &record_id in part.import_record_indices.slice() {
+                let record: &ImportRecord = &records[record_id as usize];
+                let requires_run = record.kind != ImportKind::Stmt;
+                if record.source_index.is_valid()
+                    && (!requires_run
+                        || is_file_live && c.graph.parts_live[file].is_set(part_index))
+                    && !c.is_external_dynamic_import(record, source_index)
+                {
+                    imports.push((record.source_index.get(), requires_run));
+                }
+            }
+        }
+    })
+}
+
+/// Per part: where it starts in the source, if it is printed.
+type PrintedParts = PerFile<Option<i32>>;
+
+fn printed_parts(c: &LinkerContext) -> PrintedParts {
+    PerFile::new(c, |source_index, starts| {
+        let file = source_index as usize;
+        let parts = c.graph.ast.items_parts()[file].iter().enumerate();
+        starts.extend(parts.map(|(index, part)| {
+            let is_printed = c.graph.parts_live[file].is_set(index)
+                && (index as u32 == bun_ast::NAMESPACE_EXPORT_PART_INDEX
+                    || c.should_include_part(source_index, part));
+            is_printed.then(|| part.stmts.slice().first().map_or(0, |stmt| stmt.loc.start))
+        }));
+    })
+}
+
 /// A file runs where it is imported, not where its bindings are used: `part.dependencies` does not order what runs.
-fn for_each_edge(
-    c: &LinkerContext,
-    source_index: IndexInt,
-    runs: bool,
-    mut each: impl FnMut(u32, bool, Edge),
-) {
+fn for_each_edge(c: &LinkerContext, source_index: IndexInt, mut each: impl FnMut(u32, bool, Edge)) {
     let records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
     let css = &c.parse_graph().css_asts;
     let is_page = c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html;
@@ -965,7 +967,7 @@ fn for_each_edge(
         return;
     }
 
-    let walk = PartsToWalk::new(c, source_index, runs);
+    let walk = PartsToWalk::new(c, source_index);
     // The namespace export part (index 0) counts last: what it names goes after what the `import` statements import.
     const _: () = assert!(bun_ast::NAMESPACE_EXPORT_PART_INDEX == 0);
     for part_index in walk.order() {
@@ -997,12 +999,12 @@ struct PartsToWalk<'a> {
 }
 
 impl<'a> PartsToWalk<'a> {
-    fn new(c: &'a LinkerContext, source_index: IndexInt, runs: bool) -> PartsToWalk<'a> {
+    fn new(c: &'a LinkerContext, source_index: IndexInt) -> PartsToWalk<'a> {
         let file = source_index as usize;
         PartsToWalk {
             parts: c.graph.ast.items_parts()[file].as_slice(),
             parts_live: &c.graph.parts_live[file],
-            runs: runs && c.graph.files_live.is_set(file),
+            runs: c.graph.files_live.is_set(file),
         }
     }
 
@@ -1350,19 +1352,14 @@ impl EntryWalk {
                 });
             };
 
-            let mut lead = |part_index: u32, edge: Edge| match edge {
+            let lead = |part_index: u32, edge: Edge| match edge {
                 Edge::Import(other) => import(part_index, other, loader),
                 Edge::LoadNow(other) => {
                     import(part_index, other, plan.entry_id_of_file[other as usize])
                 }
                 Edge::LoadLater(_) => {}
             };
-            match &plan.edges {
-                Some(edges) => edges.for_each(source_index, runs, lead),
-                None => for_each_edge(c, source_index, runs, |part_index, _, edge| {
-                    lead(part_index, edge)
-                }),
-            }
+            plan.edges.for_each(source_index, runs, lead);
             if let Some(slot) = slot {
                 stack.push(WalkFrame::Place {
                     run: PartRun {
@@ -1380,6 +1377,7 @@ impl EntryWalk {
 
 struct ChunkLayout<'a, 'ctx> {
     c: &'a LinkerContext<'a, 'ctx>,
+    printed_parts: &'a PrintedParts,
     files: Vec<IndexInt>,
     part_ranges: Vec<PartRange>,
     parts_prefix: Vec<PartRange>,
@@ -1395,12 +1393,9 @@ impl ChunkLayout<'_, '_> {
         source_index: IndexInt,
         part_index: IndexInt,
     ) {
-        let parts = self.c.graph.ast.items_parts()[source_index as usize].as_slice();
-        let part_start = |part_index: IndexInt| -> i32 {
-            match parts[part_index as usize].stmts.slice().first() {
-                Some(stmt) => stmt.loc.start,
-                None => 0,
-            }
+        let starts = self.printed_parts.of(source_index);
+        let part_start = |part_index: IndexInt| {
+            starts[part_index as usize].expect("a range has only printed parts")
         };
         let max = RANGE_SOURCE_BYTES_MAX;
         let ranges = if in_prefix {
@@ -1433,16 +1428,11 @@ impl ChunkLayout<'_, '_> {
         let can_be_split =
             self.c.graph.meta.items_flags()[source_index as usize].wrap == Wrap::None;
         if can_be_split {
-            let parts_live = &self.c.graph.parts_live[source_index as usize];
+            let starts = self.printed_parts.of(source_index);
             let end = if leaves { parts.len() as u32 } else { run.end };
             for part_index in run.begin..end {
                 let is_namespace_export = part_index == bun_ast::NAMESPACE_EXPORT_PART_INDEX;
-                if parts_live.is_set(part_index as usize)
-                    && (is_namespace_export
-                        || self
-                            .c
-                            .should_include_part(source_index, &parts[part_index as usize]))
-                {
+                if starts[part_index as usize].is_some() {
                     let is_runtime = source_index == Index::RUNTIME.value();
                     // The part is empty in the dev server format, which takes one range per file.
                     if is_namespace_export
@@ -1496,7 +1486,7 @@ fn reached_chunks_in_order(
     chunk_index: u32,
     chunk_of_file: &[u32],
     order: &WalkOrder,
-    edges: &FileEdges,
+    imports: &FileImports,
     chunks_len: usize,
 ) -> Result<Vec<u32>, bun_alloc::AllocError> {
     #[derive(Copy, Clone)]
@@ -1549,9 +1539,11 @@ fn reached_chunks_in_order(
 
             let is_file_in_chunk = entry_bits.eql(&file_entry_bits[source_index as usize]);
             let mark = stack.len();
-            edges.for_each_import(source_index, is_file_in_chunk, |other| {
-                stack.push(Frame::Enter(other));
-            });
+            for &(other, requires_run) in imports.of(source_index) {
+                if is_file_in_chunk || !requires_run {
+                    stack.push(Frame::Enter(other));
+                }
+            }
             if !is_file_in_chunk {
                 stack.push(Frame::Leave(source_index));
             }

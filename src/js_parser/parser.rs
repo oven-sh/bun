@@ -1713,7 +1713,8 @@ pub enum WrapMode {
 ///         - A function declaration, or a function that is the whole initializer of a `const` / `let` / `var`
 ///           declarator, is signed by a statement after its own: `const X = () => {}; _s(X, "<hash>")`. This keeps
 ///           the name that the binding gives to the function.
-///         - Any other function expression becomes the argument of the call: `memo(_s(() => {}, "<hash>"))`
+///         - Any other function becomes the argument of the call: `memo(_s(() => {}, "<hash>"))`. That includes
+///           `export default function X() {}`, which becomes `const X = _s(function X() {}, "<hash>")`.
 ///         - If a user-defined hook is called, the alterate form is used:
 ///           `_s(hook, "<hash>", forceReset, () => [useCustom1, useCustom2])`
 ///
@@ -1767,9 +1768,9 @@ pub struct ReactRefresh {
     /// the start of the function, and then add the call to `_s(func, ...)`.
     pub(crate) hook_calls: HookCalls,
 
-    /// `_s(X, ...)` calls for the declarators of the `S::Local` statements being visited, with the binding of each.
-    /// `s_local` puts them after its statement.
-    pub(crate) signatures_after_stmt: Vec<(Ref, Expr)>,
+    /// `_s(X, ...);` statements for the declarators of the `S::Local` statements being visited, with the binding of
+    /// each. `s_local` puts them after its statement.
+    pub(crate) signatures_after_stmt: Vec<(Ref, Stmt)>,
 }
 
 impl Default for ReactRefresh {

@@ -1859,12 +1859,19 @@ describe("bundler", () => {
         files: {
           "/index.tsx": /* js */ `
             const signed: string[] = [];
-            (globalThis as any).$RefreshSig$ = () => (fn?: Function, key?: string) => {
-              if (key) signed.push(fn!.name);
+            const signatures = new Map<unknown, string>();
+            (globalThis as any).$RefreshSig$ = () => (fn?: Function, key?: string, force?: boolean, hooks?: () => unknown[]) => {
+              if (key) {
+                signed.push(fn!.name);
+                // Like the runtime, which keeps the first signature of a function.
+                if (!signatures.has(fn)) signatures.set(fn, JSON.stringify([key, force, hooks?.()?.length]));
+              }
               return fn;
             };
             (globalThis as any).$RefreshReg$ = () => {};
             function useThing() { return 1; }
+            function useOther() { return 2; }
+            function useState<T>(initial: T) { return [initial]; }
             const memo = <T,>(f: T) => f;
 
             export const Arrow = () => useThing();
@@ -1897,6 +1904,7 @@ describe("bundler", () => {
               Arrow, Fn, Let, Var, Local, useCustom, First, Second, Cast, Async, WithInner, InBlock!, InIf!,
               ...nested(true),
             ].map(f => f.name);
+            const named = signed.splice(0).filter(Boolean);
 
             // These are not declarations, so the function is the argument of the signature call.
             export const Memo = memo(() => useThing());
@@ -1905,27 +1913,173 @@ describe("bundler", () => {
             }
             let inForHead = "";
             for (const Loop = () => useThing(); !inForHead; ) inForHead = typeof Loop;
-            const wrapped = [typeof Memo, typeof Namespace.Member, inForHead, called];
+            const wrapped = [typeof Memo, typeof Namespace.Member, inForHead, called, signed.splice(0).join()];
 
-            console.log(JSON.stringify({ declarators, signed, wrapped }));
+            // A signature is the same in both forms.
+            const same = (a: unknown, b: unknown) => signatures.has(a) && signatures.get(a) === signatures.get(b);
+            const differ = (a: unknown, b: unknown) => signatures.has(a) && signatures.has(b) && !same(a, b);
+            const State = () => useState(0)[0];
+            const MemoState = memo(() => useState(0)[0]);
+            const MemoOther = memo(() => useOther());
+            const sameSignature = [
+              same(Arrow, Memo),
+              same(State, MemoState),
+              differ(Arrow, MemoOther),
+              differ(Arrow, State),
+            ];
+
+            // The declarator signs its own function, and no function inside of that one.
+            const DefaultArg = (cb = () => useOther()) => useThing() + cb();
+            const DefaultOnly = (cb = () => useOther()) => cb();
+            const Returns = () => () => useOther();
+            const inner = [DefaultArg(), DefaultOnly(), Returns()()];
+            const ownFunction = [
+              same(DefaultArg, Arrow),
+              signatures.has(DefaultOnly),
+              signatures.has(Returns),
+              same(Returns(), MemoOther),
+            ];
+
+            // Each function of a "var" that one statement binds twice keeps its own signature.
+            function twice() {
+              var Twice = () => useThing(), first = Twice, Twice = () => useOther();
+              return [first, Twice];
+            }
+            if (signed) {
+              var Again = () => useThing(), againFirst = Again, [Again] = [() => useOther()];
+            }
+            const [first, last] = twice();
+            const boundTwice = [
+              same(first, Arrow),
+              same(last, MemoOther),
+              last.name,
+              same(againFirst!, Arrow),
+              same(Again!, MemoOther),
+            ];
+
+            console.log(JSON.stringify({ declarators, named, wrapped, sameSignature, inner, ownFunction, boundTwice }));
           `,
         },
         backend: "cli",
         reactFastRefresh: true,
         minifySyntax,
-        onAfterBundle(api) {
-          expect(signatures(api.readFile("out.js"))).toBe(18);
-        },
         run: {
           stdout: JSON.stringify({
             declarators,
-            // Every function is signed once. Only the functions that are not in a declaration have no name.
-            signed: [...declarators, "", "", ""],
-            wrapped: ["function", "function", "function", 1],
+            named: declarators,
+            // Each is signed once, without a name.
+            wrapped: ["function", "function", "function", 1, ",,"],
+            sameSignature: [true, true, true, true],
+            inner: [3, 2, 2],
+            ownFunction: [true, false, false, true],
+            boundTwice: [true, true, "Twice", true, true],
           }),
         },
       });
     }
+
+    // A function has the name with the transform that it has without it. The positions in `unnamed` are the known
+    // exceptions: like react-refresh's Babel plugin, the transform signs those in place, as the argument of a call.
+    test.concurrent("jsx/FastRefreshKeepsWhatAFunctionIs", async () => {
+      const positions: Record<string, string> = {
+        constArrow: `const X = () => useThing();`,
+        constFunction: `const X = function () { return useThing(); };`,
+        namedFunction: `const X = function Named() { return useThing(); };`,
+        letArrow: `let X = () => useThing();`,
+        varArrow: `var X = () => useThing();`,
+        asyncArrow: `const X = async () => useThing();`,
+        parameters: `const X = (a: number, b: number) => useThing() + a + b;`,
+        declaration: `function X() { return useThing(); }`,
+        assignment: `let X; X = () => useThing();`,
+        logicalAssignment: `let X: any; X ??= () => useThing();`,
+        objectDefault: `const { X = () => useThing() } = {} as any;`,
+        arrayDefault: `const [X = () => useThing()] = [] as any[];`,
+        property: `const X = { X: () => useThing() }.X;`,
+        staticField: `class C_X { static X = () => useThing(); } const X = C_X.X;`,
+        forHead: `let X: any; for (const Named = () => useThing(); !X; ) X = Named;`,
+      };
+      const unnamed = [
+        ...["assignment", "logicalAssignment", "objectDefault", "arrayDefault", "property", "staticField", "forHead"],
+      ];
+      const names = Object.keys(positions);
+      using dir = tempDir("jsx-fast-refresh-keeps-names", {
+        "index.tsx": `
+          (globalThis as any).$RefreshSig$ = () => (fn: unknown) => fn;
+          (globalThis as any).$RefreshReg$ = () => {};
+          function useThing() { return 1; }
+          ${names.map(name => positions[name].replaceAll("X", "X_" + name)).join("\n")}
+          console.log(JSON.stringify([${names.map(name => "X_" + name)}].map(f => [typeof f, f.name, f.length])));
+        `,
+      });
+      const run = async (reactFastRefresh: boolean) => {
+        const built = await Bun.build({
+          entrypoints: [String(dir) + "/index.tsx"],
+          outdir: String(dir) + (reactFastRefresh ? "/on" : "/off"),
+          target: "bun",
+          development: true,
+          reactFastRefresh,
+        });
+        await using proc = Bun.spawn({ cmd: [bunExe(), built.outputs[0].path], env: bunEnv, stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+        const functions: [string, string, number][] = JSON.parse(stdout);
+        return Object.fromEntries(names.map((name, i) => [name, functions[i]]));
+      };
+      const [off, on] = await Promise.all([run(false), run(true)]);
+      for (const name of unnamed) {
+        expect(off[name][1]).not.toBe("");
+        off[name][1] = "";
+      }
+      expect(on).toEqual(off);
+    });
+
+    // The React Compiler and the transform give a function that a declarator names to each other.
+    test.concurrent("jsx/FastRefreshSignsWhatTheReactCompilerCompiles", async () => {
+      using dir = tempDir("jsx-fast-refresh-react-compiler", {
+        "index.tsx": `
+          import { useState, memo } from "react";
+          export const Arrow = (props: { a: number }) => {
+            const [count] = useState(0);
+            return <b title={String(props.a)}>{count}</b>;
+          };
+          export const Fn = function (props: { a: number }) {
+            const [count] = useState(1);
+            return <i>{[props.a, count]}</i>;
+          };
+          export const Memo = memo((props: { a: number }) => {
+            const [count] = useState(2);
+            return <u>{[props.a, count]}</u>;
+          });
+          export function outer() {
+            const Nested = (props: { a: number }) => {
+              const [count] = useState(3);
+              return <s>{[props.a, count]}</s>;
+            };
+            return Nested;
+          }
+        `,
+      });
+      const build = async (reactCompiler: boolean) => {
+        const built = await Bun.build({
+          entrypoints: [String(dir) + "/index.tsx"],
+          external: ["react", "react/*"],
+          development: true,
+          reactFastRefresh: true,
+          reactCompiler,
+        });
+        const text = await built.outputs[0].text();
+        return {
+          compiled: text.split("= _c(").length - 1,
+          // `_s(Name, "<hash>")` after the statement, and `_s(function, "<hash>")` around a function.
+          after: [...text.matchAll(/^\s*_s\d*\((\w+), "([^"]+)"/gm)].map(match => match.slice(1)),
+          around: [...text.matchAll(/^\s*\}, "([^"]+)"/gm)].map(match => match[1]),
+        };
+      };
+      const [plain, compiled] = await Promise.all([build(false), build(true)]);
+      expect(plain.after.map(([name]) => name)).toEqual(["Arrow", "Fn", "Nested"]);
+      expect(plain.around).toHaveLength(1);
+      expect(compiled).toEqual({ ...plain, compiled: 4 });
+    });
 
     // The call in the method counts for neither function. The one in the function inside it does.
     itBundled("jsx/FastRefreshFunctionsAroundAndInsideAMethod", {

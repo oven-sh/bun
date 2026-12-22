@@ -941,19 +941,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.options.features.react_fast_refresh {
             if let HookCalls::Seen(hook) = hook_calls {
-                let signature_cb = hook.signature_cb;
-                stmts.push(p.get_react_refresh_hook_signal_decl(signature_cb));
-                let init = p.get_react_refresh_hook_signal_init(
-                    &hook,
-                    Expr::init_identifier(name_ref, bun_ast::Loc::EMPTY),
-                );
-                stmts.push(p.s(
-                    S::SExpr {
-                        value: init,
-                        ..Default::default()
-                    },
-                    bun_ast::Loc::EMPTY,
-                ));
+                stmts.push(p.get_react_refresh_hook_signal_decl(hook.signature_cb));
+                stmts.push(p.react_refresh_signature_stmt(&hook, name_ref));
             }
 
             if p.is_in_module_scope() {

@@ -358,7 +358,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Iterate by index so kept entries can be written back through `decls[j]`
         // while scanning ahead.
         'outer: for i in 0..decls.len() {
-            let decl = &mut decls[i];
+            let (decl, later) = decls[i..].split_first_mut().expect("infallible: i < len");
 
             self.visit_binding(decl.binding, None);
 
@@ -399,13 +399,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 if self.options.features.react_fast_refresh {
                     self.react_refresh.last_hook_seen = None;
-                    // Only where `s_local` puts the statement, or the assignments of a relocated `var`, in `stmts`.
+                    // Only where `s_local` puts the statement, or the assignments of a relocated `var`, in `stmts`, and
+                    // where the binding still holds the function after the statement.
                     if let BData::BIdentifier(id) = decl.binding.data
                         && matches!(val.data, ExprData::EArrow(_) | ExprData::EFunction(_))
                         && replacement.is_none()
                         && !kind.is_using()
                         && !(is_export && self.enclosing_namespace_arg_ref.is_some())
                         && !(self.leaves_out_var_require && self.is_var_require(id.r#ref))
+                        && !(kind == LocalKind::KVar && self.is_bound_again(id.r#ref, later))
                     {
                         self.react_compiler_candidate_name = Some(id.r#ref);
                         self.react_compiler_candidate_parent = CandidateParent::SignedDeclarator;
@@ -683,6 +685,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         j
+    }
+
+    /// `var a = 1, a = 2`: whether one of `later`, the declarators after that of `binding`, gives it a value again.
+    /// Each declaration of a `var` has a symbol of its own, linked to the one that stands for all of them.
+    fn is_bound_again(&self, binding: Ref, later: &[G::Decl]) -> bool {
+        let binding = js_ast::symbol::follow_symbols(&self.symbols, binding);
+        later.iter().any(|decl| {
+            let mut binds = false;
+            if decl.value.is_some() {
+                decl.binding.for_each_identifier(|name| {
+                    binds |= js_ast::symbol::follow_symbols(&self.symbols, name.ref_).eql(binding);
+                });
+            }
+            binds
+        })
     }
 
     /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.

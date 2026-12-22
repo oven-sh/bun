@@ -149,6 +149,45 @@ devTest("react keeps the state of an arrow function component that calls a hook"
     expect(await c.elemText("button")).toBe("clicks 3");
   },
 });
+// The dev server keeps a declaration of several names as one statement.
+devTest("react keeps the state of each component that one declaration names", {
+  fixture: "react-spa-simple",
+  async test(dev) {
+    await using c = await dev.client();
+    expect(await c.elemText("h1")).toBe("Hello World");
+
+    await dev.write(
+      "App.tsx",
+      `
+        import { useState } from "react";
+        const same = <T,>(component: T) => component;
+        export const Counter = () => {
+            const [count, setCount] = useState(0);
+            return <button onClick={() => setCount(count + 1)}>count {count}</button>;
+          },
+          Label = () => {
+            const [text] = useState("label");
+            return <p>{Counter.name} {Label.name} {text}</p>;
+          },
+          Same = same(Counter);
+        export default function App() {
+          return <><Same /><Label /></>;
+        }
+      `,
+    );
+    for (let i = 0; i < 3; i++) await c.click("button");
+    expect(await c.elemText("button")).toBe("count 3");
+    expect(await c.elemText("p")).toBe("Counter Label label");
+
+    await dev.patch("App.tsx", { find: "count {count}", replace: "clicks {count}" });
+    expect(await c.elemText("button")).toBe("clicks 3");
+
+    // Another initial state is another signature, so React mounts the component again.
+    await dev.patch("App.tsx", { find: "useState(0)", replace: "useState(10)" });
+    expect(await c.elemText("button")).toBe("clicks 10");
+    expect(await c.elemText("p")).toBe("Counter Label label");
+  },
+});
 // https://github.com/oven-sh/bun/issues/17447
 devTest("react refresh should register and track hook state", {
   framework: minimalFramework,

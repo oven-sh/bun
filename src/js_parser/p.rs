@@ -7807,17 +7807,38 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *function = self.get_react_refresh_hook_signal_init(ctx, *function);
             return;
         };
-        let call = self.get_react_refresh_hook_signal_init(
-            ctx,
-            Expr::init_identifier(binding, bun_ast::Loc::EMPTY),
+        debug_assert!(
+            !(self.react_refresh.signatures_after_stmt.iter()).any(|(r, _)| {
+                js_ast::symbol::follow_symbols(&self.symbols, *r)
+                    .eql(js_ast::symbol::follow_symbols(&self.symbols, binding))
+            }),
+            "two functions of one statement are signed by the same binding"
         );
-        self.record_usage(binding);
+        let signature = self.react_refresh_signature_stmt(ctx, binding);
         self.react_refresh
             .signatures_after_stmt
-            .push((binding, call));
+            .push((binding, signature));
     }
 
-    /// Moves the `_s(X, ...)` calls for the bindings of `decls` to `stmts`.
+    /// `_s(name, "<hash>", ...);` for a function that its own statement binds to `name`. It goes after that statement.
+    pub(crate) fn react_refresh_signature_stmt(
+        &mut self,
+        ctx: &crate::HookContext,
+        name: Ref,
+    ) -> Stmt {
+        let loc = bun_ast::Loc::EMPTY;
+        let value = self.get_react_refresh_hook_signal_init(ctx, Expr::init_identifier(name, loc));
+        self.record_usage(name);
+        self.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            loc,
+        )
+    }
+
+    /// Moves the `_s(X, ...);` statements for the bindings of `decls` to `stmts`.
     pub(crate) fn append_react_refresh_signatures(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
@@ -7832,14 +7853,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             };
             let signatures = &mut self.react_refresh.signatures_after_stmt;
             if let Some(at) = signatures.iter().position(|(r, _)| r.eql(id.r#ref)) {
-                let (_, value) = signatures.remove(at);
-                stmts.push(self.s(
-                    S::SExpr {
-                        value,
-                        ..Default::default()
-                    },
-                    bun_ast::Loc::EMPTY,
-                ));
+                stmts.push(signatures.remove(at).1);
             }
         }
     }

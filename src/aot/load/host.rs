@@ -1835,7 +1835,6 @@ impl CodeHost for LoadHost<'_> {
         (self.plugins).resolve_dir(self.modules_with_queries.file_behind(path))
     }
 
-    /// Not for a file that replaces the text of a file on disk: that one is compiled as the file on disk is.
     fn is_given_in_memory(&self, path: &[u8]) -> bool {
         let load = &self.input.options.load;
         if load.in_memory_file_keys.is_empty() {

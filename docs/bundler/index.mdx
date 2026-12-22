@@ -258,7 +258,7 @@ await Bun.build({
 });
 ```
 
-A key that is the absolute path of a file on disk replaces only the contents of that file. Bun compiles the module like the file: with the `"type"` and `"sideEffects"` of its `package.json` and with the `tsconfig.json` of its directory. A key with no file on disk is compiled with the options of the build, such as `jsx` and `tsconfig`. No `package.json` or `tsconfig.json` on disk applies to it.
+A key that is the absolute path of a file on disk is compiled with the settings of that file: the `"type"` and `"sideEffects"` of its `package.json`, and the `tsconfig.json` of its directory.
 
 #### Mix disk and virtual files
 

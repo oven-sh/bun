@@ -60,8 +60,8 @@ pub struct LoadOptions {
     pub react_compiler_filter: Option<PathFilter>,
     pub in_memory_files: Vec<(Vec<u8>, Vec<u8>)>,
     pub in_memory_file_keys: Vec<(Vec<u8>, Vec<u8>)>,
-    /// The paths of those of `in_memory_files` that replace the text of a file on disk and nothing else, in order.
-    /// Such a file is compiled as the file on disk is: with the tsconfig.json of its directory.
+    /// The paths of those of `in_memory_files` that the disk has a file at, in order. Such a file is compiled as the file on
+    /// disk is: with the tsconfig.json of its directory.
     pub in_memory_files_over_disk: Vec<Vec<u8>>,
     pub entry_texts: Vec<EntryText>,
     pub omits_builtin_modules: bool,

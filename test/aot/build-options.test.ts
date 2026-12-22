@@ -45,6 +45,17 @@ buildBothWays("compile/aot/options of Bun.build", {
     options: `files: { [join(folder, "spelled.ts")]: ${JSON.stringify(countsStoresOfField)}, [join(folder, "found.ts")]: ${JSON.stringify(countsStoresOfField)} }`,
     prints: "1 1\n",
   },
+  // Neither key is the path that the disk has for a file: one is the path of a directory and one is relative.
+  "files: no tsconfig.json says how a module in memory at a path that is no file is compiled": {
+    files: {
+      "tsconfig.json": `{ "compilerOptions": { "useDefineForClassFields": false, "allowImportingTsExtensions": true, "noEmit": true }, "files": ["main.ts"] }`,
+      "main.ts": `import { stores as directory } from "./directory.ts"; import { stores as relative } from "./relative.ts"; console.log(directory, relative);`,
+      "directory.ts/keep.txt": "",
+      "relative.ts": `export const stores: number = -1;`,
+    },
+    options: `files: { [join(folder, "directory.ts")]: ${JSON.stringify(countsStoresOfField)}, "./relative.ts": ${JSON.stringify(countsStoresOfField)} }`,
+    prints: "0 0\n",
+  },
   "files: the entry point is in memory": {
     alone: true,
     files: { "lib.ts": `export const a = "disk lib";` },

@@ -1319,23 +1319,125 @@ describe("bundler files option", () => {
       });
     });
 
+    // The resolver keeps a record of a directory that it did not find, for as long as the process runs.
     test("a key in a directory that does not exist leaves the directory to a later build", async () => {
-      using dir = tempDir("files-key-missing-directory", { "entry.js": `import "./later/module.js";` });
+      using dir = tempDir("files-key-missing-directory", { "entry.js": `import "./later/view.jsx";` });
       const root = String(dir);
       const entrypoints = [join(root, "entry.js")];
-      const first = await build({ entrypoints, files: { [join(root, "later/module.js")]: `console.log("memory");` } });
-      expect({ logs: first.logs, text: first.outputs[0].text }).toEqual({
-        logs: [],
-        text: expect.stringContaining(`"memory"`),
-      });
+      expect(jsxImportSource(await build({ entrypoints, files: { [join(root, "later/view.jsx")]: view } }))).toEqual(
+        optionsOfBuild,
+      );
       mkdirSync(join(root, "later"));
-      writeFileSync(join(root, "later/module.js"), `console.log("disk");`);
-      const second = await build({ entrypoints });
-      expect({ logs: second.logs, text: second.outputs[0].text }).toEqual({
-        logs: [],
-        text: expect.stringContaining(`"disk"`),
-      });
+      writeFileSync(join(root, "later/view.jsx"), view);
+      writeFileSync(join(root, "later/tsconfig.json"), app["app/tsconfig.json"]);
+      expect(jsxImportSource(await build({ entrypoints }))).toEqual({ logs: [], jsxImportSource: "preact" });
     });
+
+    // The key is not the path that the disk has for the file, so nothing of the directory is read for it.
+    test("a key behind a link to a directory builds beside a tsconfig.json that does not parse", async () => {
+      using dir = tempDir("files-key-link-bad-tsconfig", {
+        "app/tsconfig.json": `{ "compilerOptions": `,
+        "app/view.jsx": view,
+        "entry.js": `import "./link/view.jsx"; console.log("entry");`,
+      });
+      const root = String(dir);
+      symlinkSync(join(root, "app"), join(root, "link"), "junction");
+      const files = { [join(root, "link/view.jsx")]: view };
+      expect(jsxImportSource(await build({ entrypoints: [join(root, "entry.js")], files }))).toEqual(optionsOfBuild);
+    });
+
+    // With `preserveSymlinks` the resolver gives a link its own path, so the key of a link is the path of a file.
+    test.skipIf(isWindows)("a key that is a link to a file builds like the link when links are preserved", async () => {
+      using dir = tempDir("files-key-link-to-file", {
+        ...app,
+        "app/package.json": JSON.stringify({ name: "app" }),
+        "app/view.jsx": view,
+        "spelled.js": `import "./app/link.jsx";`,
+        "found.js": `import "./app/link";`,
+        "both.js": `import "./spelled.js"; import "./found.js";`,
+      });
+      const root = String(dir);
+      symlinkSync(join(root, "app/view.jsx"), join(root, "app/link.jsx"));
+      const files = { [join(root, "app/link.jsx")]: view };
+      const entrypoints = [join(root, "both.js")];
+      const fromDisk = await build({
+        entrypoints,
+        preserveSymlinks: true,
+        plugins: [createdBy("spelled", "link.jsx")],
+      });
+      expect(fromDisk.logs).toEqual([]);
+      for (const first of ["spelled", "found"] as const) {
+        const plugins = [createdBy(first, "link.jsx")];
+        expect(await build({ entrypoints, preserveSymlinks: true, files, plugins })).toEqual(fromDisk);
+      }
+      expect(jsxImportSource(await build({ entrypoints: [join(root, "spelled.js")], files }))).toEqual(optionsOfBuild);
+    });
+
+    // A key over a file on disk takes the route of the file for every kind of import and every loader.
+    test.each([
+      [
+        "CSS modules, @import and url()",
+        {
+          "entry.js": `import styles from "./app/box.module.css"; import "./app/page.css"; console.log(styles.box);`,
+          "app/box.module.css": `.box { color: red; }`,
+          "app/page.css": `@import "./base.css"; .page { background: url("./logo.svg"); }`,
+          "app/base.css": `.base { color: blue; }`,
+          "app/logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>`,
+        },
+        "entry.js",
+        ["app/box.module.css", "app/page.css", "app/base.css"],
+      ],
+      [
+        "an HTML page with a stylesheet and a script",
+        {
+          "app/index.html": `<!doctype html><link rel="stylesheet" href="./page.css"><script type="module" src="./main.js"></script>`,
+          "app/page.css": `.page { color: red; }`,
+          "app/main.js": `console.log("main");`,
+        },
+        "app/index.html",
+        ["app/index.html", "app/page.css", "app/main.js"],
+      ],
+      [
+        "one file under two loaders",
+        {
+          "entry.js": `import text from "./app/data.json" with { type: "text" }; import data from "./app/data.json"; console.log(text, data.n);`,
+          "app/data.json": `{ "n": 1 }`,
+        },
+        "entry.js",
+        ["app/data.json"],
+      ],
+      [
+        "require(), require.resolve() and import()",
+        {
+          "entry.js": `console.log(require("./app/required.js"), require.resolve("./app/required.js")); import("./app/lazy.js").then(console.log);`,
+          "app/required.js": `module.exports = "required";`,
+          "app/lazy.js": `export default "lazy";`,
+        },
+        "entry.js",
+        ["app/required.js", "app/lazy.js"],
+      ],
+      [
+        "require() of a program without an extension in node_modules, under both spellings",
+        {
+          "entry.js": `console.log(require("./node_modules/pkg/program"), require("pkg/program"));`,
+          "node_modules/pkg/package.json": JSON.stringify({ name: "pkg" }),
+          "node_modules/pkg/program": `module.exports = "program";`,
+        },
+        "entry.js",
+        ["node_modules/pkg/program"],
+      ],
+    ] as [string, Record<string, string>, string, string[]][])(
+      "builds like the files on disk: %s",
+      async (_, tree, entry, keys) => {
+        using dir = tempDir("files-key-loaders", { "app/package.json": JSON.stringify({ name: "app" }), ...tree });
+        const root = String(dir);
+        const config = { entrypoints: [join(root, entry)], target: "bun" } as const;
+        const fromDisk = await build(config);
+        expect(fromDisk.logs).toEqual([]);
+        const files = Object.fromEntries(keys.map(key => [join(root, key), tree[key]]));
+        expect(await build({ ...config, files })).toEqual(fromDisk);
+      },
+    );
 
     // Like a file that onResolve names with no key for it: see "plugin/file that onResolve names is compiled
     // with the options of the build" in bundler_plugin.test.ts.

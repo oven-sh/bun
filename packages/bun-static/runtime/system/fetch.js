@@ -233,7 +233,7 @@ function planOf(call, bound) {
     fields,
     upgrades,
     load: body.kind
-      ? require("./uploads").loadOf(body, upgrades ? "" : method, !!compression.encoding, isPlain)
+      ? require("./uploads").loadOf(body, upgrades ? "" : method, !!compression.encoding, isPlain, signal)
       : undefined,
     proxies,
     compression,

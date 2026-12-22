@@ -126,22 +126,23 @@ class Load {
       if (!isPlain && hasTooManyFiles()) ((this.origin = { target: fd, identity: identityOf(own) }), this.close());
     }
   }
-  constructor(body, compresses, isPlain) {
+  constructor(body, compresses, isPlain, isRefused) {
     body.lift(false);
     const { kind, content } = body;
     if (kind === STREAM || kind === FAILED) return void (this.source = body.source());
     body.take();
     if (kind !== BLOB) return void this.#takeContent(content);
     if (content.hasOwnType) this.type = content.type;
-    content.range ? this.#takeFile(content, compresses, isPlain) : this.#takeContent(content.bytes);
+    const { range } = content;
+    // The descriptor keeps its position for the next attempt.
+    if (isRefused && range?.size && typeof range.store.target === "number") return void (this.file = content);
+    range ? this.#takeFile(content, compresses, isPlain) : this.#takeContent(content.bytes);
   }
 }
-function loadOf(body, method, compresses, isPlain) {
-  const load = new Load(body, compresses, isPlain);
-  if (
-    (method === "GET" || method === "HEAD" || method === "TRACE") &&
-    (load.source || load.file || load.content?.length)
-  ) {
+function loadOf(body, method, compresses, isPlain, signal) {
+  const takesNone = method === "GET" || method === "HEAD" || method === "TRACE";
+  const load = new Load(body, compresses, isPlain, takesNone || !!signal?.aborted);
+  if (takesNone && (load.source || load.file || load.content?.length)) {
     load.close();
     throw codedTypeError("ERR_INVALID_ARG_VALUE", "fetch() request with GET/HEAD method cannot have body.");
   }

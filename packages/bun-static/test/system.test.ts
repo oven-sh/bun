@@ -85,7 +85,11 @@ test.concurrent.skipIf(!hasTier)("an upload over TLS takes the rest of a descrip
         for (const header of [0, 100, 3_999_000, 4e6]) {
           const fd = fs.openSync("file");
           fs.readSync(fd, Buffer.alloc(4e6), 0, header, null);
-          const sent = fetch(process.argv[2] + route, { method: "POST", body: Bun.file(fd), tls: { rejectUnauthorized: false } });
+          const send = more =>
+            fetch(process.argv[2] + route, { method: "POST", body: Bun.file(fd), tls: { rejectUnauthorized: false }, ...more });
+          for (const refused of [{ signal: AbortSignal.abort() }, { method: "GET" }])
+            console.log(await send(refused).then(String, error => error.name));
+          const sent = send();
           console.log(header, fs.readFileSync(fd).length, fs.closeSync(fd), await (await sent).text());
         }`,
   });

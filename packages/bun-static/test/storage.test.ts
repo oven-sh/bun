@@ -40,6 +40,9 @@ async function expectOutput(text: string, stdout: string, variables = {}) {
 }
 
 const testOfMemory = test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET);
+const testOfLimits = test.skipIf(
+  isASAN || !!process.env.BUN_STATIC_TARGET || !Bun.which("prlimit") || totalmem() < 2 ** 33,
+);
 const testOfThreads = test.skipIf(!existsSync("/proc/thread-self/io"));
 const [EXT4, XFS] = [0xef53, 0x58465342];
 const testOfCache = test.skipIf(
@@ -514,6 +517,30 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect((built.stdout + built.stderr).includes("dynamic")).toBe(without !== "parts");
     expect(await run([output])).toEqual({ ...(await run([bunExe(), `${output}.mjs`])), stderr: "", exitCode: 0 });
   });
+
+  testOfLimits("a server's text is not empty when there is no memory to decode it", () =>
+    expectOutput(
+      `import { spawn } from "node:child_process";
+      import fs from "node:fs";
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      const field = (file, name) => parseInt(fs.readFileSync("/proc/self/" + file, "utf8").split(name + ":")[1]);
+      const read = () => fs.promises.readFile("file", "utf8").then(x => x.length === 12e6 + 1, error => error.code === "ENOMEM");
+      fs.writeFileSync("file", Buffer.alloc(12e6, "a")), fs.appendFileSync("file", "\\u3042");
+      // The threads start before the limit, which ends before the loop takes their results.
+      await Promise.all(Array.from({ length: 16 }, read));
+      const script = "prlimit -p $PPID --as=$0:; : > limited; timeout 60 cat fifo > /dev/null; prlimit -p $PPID --as=unlimited:; : > lifted";
+      await Bun.spawn(["mkfifo", "fifo"]).exited;
+      spawn("sh", ["-c", script, "" + (field("status", "VmSize") + 2e4) * 1024], { stdio: "inherit" });
+      while (!fs.existsSync("limited")) Bun.sleepSync(1);
+      const reads = Array.from({ length: 120 }, read);
+      fs.promises.appendFile("fifo", "\\n");
+      while (!fs.existsSync("lifted")) Bun.sleepSync(1);
+      console.log((await Promise.all(reads)).every(Boolean));`,
+      "true\n",
+      // So that libc has room for what a thread sets up on first use.
+      { MALLOC_ARENA_MAX: "1", MALLOC_TOP_PAD_: "4000000" },
+    ),
+  );
 
   testOfThreads("other jobs pass the files that paused threads have yet to read", async () => {
     using directory = tempDir("bun-static-storage", {

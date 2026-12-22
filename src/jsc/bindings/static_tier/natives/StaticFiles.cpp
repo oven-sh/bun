@@ -139,6 +139,12 @@ static Value fileCall(Arguments given)
     return callNative(fileJob, given);
 }
 
+// Empty if there is no memory for it. The usual way to read reports that.
+static String textOf(Bytes bytes, StringView encoding)
+{
+    return std::get<String>(std::get<List>(fileJob("decode", { 0, encoding, {} }, { 0, {}, bytes }, 0, 0, 0, 0).held)[0].held);
+}
+
 // Replies with all of a regular file, if it has just that size. That is its text if ASCII or UTF-8 will do, and otherwise its bytes.
 extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, bool takesASCII, bool takesUTF8)
 {
@@ -166,10 +172,12 @@ extern "C" bool Bun__StaticFiles__readExactly(List* reply, int fd, size_t size, 
     bytes = byteCast<uint8_t>(characters).first(size);
     if (takesASCII)
         reply->emplace_back(String(StringImpl::createSubstringSharingImpl(*storage, 0, size)));
-    else if (takesUTF8)
-        reply->push_back(std::move(std::get<List>(fileJob("decode", { 0, "utf8"_s, {} }, { 0, {}, bytes }, 0, 0, 0, 0).held)[0]));
-    else
+    else if (!takesUTF8)
         reply->emplace_back(Block { { bytes.data(), [storage = std::move(storage)](uint8_t*) {} }, size });
+    else if (String text = textOf(bytes, "utf8"_s); !text.isEmpty())
+        reply->emplace_back(std::move(text));
+    else
+        return false;
     return true;
 }
 
@@ -337,8 +345,10 @@ static Value cachedContent(const Argument& file, const Argument& encoding)
     Buffer bytes(size);
     if (!readCached(fd, bytes.mutableSpan()))
         return {};
-    if (encoding.text != "buffer"_s && encoding.text != "text"_s)
-        return fileJob("decode", encoding, { 0, {}, bytes.mutableSpan() }, 0, 0, 0, 0);
+    if (encoding.text != "buffer"_s && encoding.text != "text"_s) {
+        String text = textOf(bytes.mutableSpan(), encoding.text);
+        return text.isEmpty() ? Value() : Value(List { std::move(text), 0 });
+    }
     List reply;
     return reply.reserve(2), reply.emplace_back(std::move(bytes)), reply.emplace_back(0), std::move(reply);
 }

@@ -734,7 +734,7 @@ RARE u64 room_for_long(JSValue x, u64 length) {
   if (length >= MAX_LENGTH) return HEAP_END;
   if (x.isSymbol()) return 0;
   auto* text = JSC::asString(x)->tryGetValueImpl();
-  return text && original_of_long(text) ? 0 : PAGE + 16 + (length << !JSC::asString(x)->is8Bit());
+  return text && original_of_long(text) ? 0 : (with_fence(16 + (length << !JSC::asString(x)->is8Bit())) + PAGE - 1) & -PAGE;
 }
 // In bytes of the program's heap, or 0 if that is too little to ask for.
 INLINE u64 room_to_cross(JSValue x) {

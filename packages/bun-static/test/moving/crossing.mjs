@@ -54,5 +54,17 @@ async function check(way) {
   for (let n = 0; n < 10; n++) assert.equal(await way(), LENGTH);
   console.log("done");
 }
-if (process.argv[2]) setTimeout(check, 0, ways[process.argv[2]]);
-else console.log(Object.keys(ways).join("\n"));
+// A string fits where another of its length has been.
+function fillGap() {
+  const kept = [];
+  leave(960);
+  assert.throws(() => {
+    for (;;) kept.push(engine.result());
+  }, /Out of memory/);
+  kept[2] = kept[4] = kept[6] = "";
+  assert.equal(engine.result().length, LENGTH);
+  assert.equal(kept.filter(text => text.endsWith("a")).length, kept.length - 3);
+  console.log("done");
+}
+if (process.argv[2]) setTimeout(process.argv[2] === "gap" ? fillGap : check, 0, ways[process.argv[2]]);
+else console.log([...Object.keys(ways), "gap"].join("\n"));

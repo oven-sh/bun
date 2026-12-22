@@ -129,6 +129,18 @@ test.concurrent.skipIf(!hasTier)("an old timeout fires after the numbers of time
   expect(await run([output], { BUN_STATIC_STATS: "requests" })).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
 });
 
+test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(PROGRAMS, "peers/web-extremes.js"), `${directory}/main`];
+  const cli = join(import.meta.dir, "../cli.ts");
+  expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference"])).toMatchObject({ exitCode: 0 });
+  for (const [scene, line, variables] of [
+    ["deflate", "ZlibError,ZlibError,,", { BUN_STATIC_STATS: "requests" }],
+    ["decode", "3,RangeError", {}],
+  ] as const)
+    expect(await run([output, scene], variables)).toEqual({ stdout: `${line}\n`, stderr: "", exitCode: 0 });
+});
+
 test.concurrent.skipIf(!hasTier)("the options of Bun hold without the engine", async () => {
   using directory = tempDir("bun-static-system", {});
   const [source, ours, theirs] = [join(PROGRAMS, "peers/options.js"), `${directory}/ours`, `${directory}/theirs`];

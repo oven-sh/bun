@@ -96,6 +96,13 @@ provideClass(
     },
   },
 );
+/** A worker could change shared bytes between two looks at them. */
+function unshared(bytes) {
+  if (!(__open && engineLeads && isSharedBuffer(bytes.$$buffer))) return bytes;
+  if (bytes.length > HUGE) needRoom(bytes.length);
+  const copy = $typed("Buffer", bytes.length);
+  return ($c_bytes_move(copy, 0, bytes, 0, bytes.length), copy);
+}
 provideClass(
   "TextDecoder",
   function (label = "utf-8", options = undefined) {
@@ -132,13 +139,14 @@ provideClass(
       if (input !== undefined && !$is(input, "object")) refuse("decoder", "decode", input);
       if (options != null && typeof options !== "object" && typeof options !== "function")
         refuse("decoder", "decode", undefined, options);
+      if ($is(input, "host") && input.byteLength > (__leavesBytes ? 2 ** 29 : MAX_BYTES)) refuseLargeFile();
       const isBuffer = $is(input, "host")
         ? engine("isAnyArrayBuffer", input)
         : !ArrayBuffer.isView(input) && (input instanceof ArrayBuffer || isSharedBuffer(input));
       if (!isBuffer && $is(input, "object") && ($is(input, "host") || !ArrayBuffer.isView(input)))
         refuse("decoder", "decode", 0);
       const [bytes, { held }] = [
-        bytesOf(!isBuffer ? (input ?? "") : input.byteLength ? new Uint8Array(input) : ""),
+        unshared(bytesOf(!isBuffer ? (input ?? "") : input.byteLength ? new Uint8Array(input) : "")),
         state,
       ];
       if (state.encoding === "latin1") return fromWindows1252(bytes);

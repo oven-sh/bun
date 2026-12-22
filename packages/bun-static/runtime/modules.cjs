@@ -37,8 +37,12 @@ const validator = (expected, test) => (value, name) => {
 /** A name that does not end in a number, or an address as it would be written. */
 const PLAIN_DOMAIN = /^(?:[\w*-]+\.)*[A-Za-z*][\w*-]*$|^(?:(?:25[0-5]|(?:2[0-4]|1\d|[1-9])?\d)(?:\.(?!$)|$)){4}$/;
 const isPlainDomain = x => typeof x === "string" && x.length < 254 && PLAIN_DOMAIN.test(x) && !/xn--/i.test(x);
-const domainToASCII = name => (isPlainDomain(name) ? name.toLowerCase() : engineModule("node:url").domainToASCII(name));
-const domainToUnicode = name => engineModule("node:url").domainToUnicode(name);
+function domainToASCII(name) {
+  return isPlainDomain(name) ? name.toLowerCase() : engineModule("node:url").domainToASCII(...arguments);
+}
+function domainToUnicode(_name) {
+  return engineModule("node:url").domainToUnicode(...arguments);
+}
 /** The parser of hosts would cut a name at "/", decode "%" and take numbers for an address. Certificates are checked against the result. */
 function idnaToASCII(name) {
   if (/^[\0-@[-\x7f]*$/.test(name) && !name.includes("xn--")) return name;

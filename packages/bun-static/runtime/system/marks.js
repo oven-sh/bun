@@ -85,8 +85,12 @@ function find(key, args, name, type) {
   );
   if (($prelude.engineLeads() && !Object.hasOwn(CLASSES, type)) || (!args.length && key !== "getEntries"))
     for (const entry of inEngine(key, ...args)) if (!Object.hasOwn(CLASSES, entry.entryType)) found.push(entry);
-  return found.sort((a, b) => a.startTime - b.startTime);
+  return found.sort((a, b) => a.startTime - b.startTime || (b.entryType === "mark") - (a.entryType === "mark"));
 }
+// The engine's clock has started later.
+$provide("performance.toJSON", function toJSON() {
+  return Object.assign(inEngine("toJSON"), { timeOrigin: performance.timeOrigin });
+});
 $provide("performance.getEntries", () => find("getEntries", []));
 $provide("performance.getEntriesByType", (...args) => find("getEntriesByType", args, undefined, `${args[0]}`));
 $provide("performance.getEntriesByName", (...args) => find("getEntriesByName", args, `${args[0]}`, args[1]));

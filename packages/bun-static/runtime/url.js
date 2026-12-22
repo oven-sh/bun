@@ -48,6 +48,7 @@ provideClass(
   function (text, base) {
     $runtimeOnly();
     if (!(this instanceof URL)) return refuse("globalThis", "URL");
+    if (!arguments.length) throw new CodedTypeError("Not enough arguments", "ERR_MISSING_ARGS");
     if (this.constructor !== URL) return subclassInEngine(this, URL, text, base);
     this.$$isCopied = true;
     this.$$href = validURL(wellFormed(text), optionalText(base));

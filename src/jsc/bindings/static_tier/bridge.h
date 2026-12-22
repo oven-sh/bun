@@ -1266,7 +1266,7 @@ static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++;
   switchStack(&programStack, engineStack, serve);
   while (UNLIKELY(BRIDGE.wanted_room)) {
-    if (STRESSING) provoke();
+    if (STRESSING && (provoke(), until_collection < 0)) collect(AMID_OBJECT);
     has_room(std::exchange(BRIDGE.wanted_room, 0)), switchStack(&programStack, nullptr, [] { return engineStack; });
   }
   if (UNLIKELY(careful_switches)) careful_switches--, scrub_stack();

@@ -51,8 +51,8 @@ function inOrder(addresses) {
 }
 
 class Connection {
-  /** How much was unsent when it closed. */
-  lost;
+  /** How much will never be sent. */
+  #lost = 0;
   channel = undefined;
   #attempts = new Set();
   #timer;
@@ -153,6 +153,9 @@ class Connection {
   onDrain(errno) {
     if (!errno) this.handlers.drain?.();
   }
+  onLoss(size) {
+    this.#lost += size;
+  }
   onEnd() {
     this.onClose(0);
   }
@@ -167,7 +170,14 @@ class Connection {
 
   /** Takes a static Uint8Array, after open. A failure shows when the input has been read. */
   write(bytes) {
-    return this.channel.write(bytes) === true;
+    const lost = this.#lost;
+    const status = this.channel.write(bytes);
+    if (typeof status === "number" && this.#lost === lost) this.#lost += bytes.length;
+    return status === true;
+  }
+  /** Neither a failure nor the end makes it less. */
+  get unsent() {
+    return this.#lost + this.channel.unsent;
   }
   /** As write, for the whole of a message, which a thread may send. */
   post(bytes) {
@@ -191,7 +201,6 @@ class Connection {
     this.#isHeld = isHeld;
   }
   close(resets) {
-    this.lost ??= this.channel?.unsent;
     this.#isClosed = true;
     (this.#giveUp(), this.channel?.close(resets));
   }

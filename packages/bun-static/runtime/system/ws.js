@@ -317,12 +317,11 @@ class Client extends Dialled {
     });
   }
   get bufferedAmount() {
-    return this.#neverSent + ((this.frames && this.#connection?.channel.unsent) || 0);
+    return this.#neverSent + ((this.frames && this.#connection?.unsent) || 0);
   }
   flush() {
-    const channel = this.#connection?.channel;
-    const rest = this.frames.outputFor(channel);
-    if (rest && channel.write(rest) < 0) this.#neverSent += rest.length;
+    const rest = this.frames.outputFor(this.#connection?.channel);
+    if (rest) this.#connection.write(rest);
   }
   end() {
     this.#connection?.end();

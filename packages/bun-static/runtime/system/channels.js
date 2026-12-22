@@ -3,6 +3,7 @@
 // Each calls its "owner": onOpen(), onData(bytes), onEnd(), onDrain(errno) and onClose(errno). Closing it calls nothing.
 // onData also gets whether the event loop has called it, so that jobs may run.
 // write(bytes) returns true, false if onDrain will follow, or an errno. The bytes must not change until then.
+// An owner may also have onLoss(size), which hears of output that has waited and is dropped, even by closing.
 
 const { Backlog, discard, isCrowded } = require("./backlogs");
 const { MAX_UNSHARED, copiesOf } = require("./copies");
@@ -46,9 +47,10 @@ function advance(channel, count) {
   const isSent = first instanceof Backlog ? !first.length : (channel.offset += count) >= first.length;
   return isSent && (channel.queue.shift(), (channel.offset = 0), true);
 }
-function dropQueue(channel) {
+function dropQueue(channel, size) {
   for (const part of channel.queue) discard(part);
   [channel.queue, channel.offset] = [[], 0];
+  if (size) channel.owner.onLoss?.(size);
 }
 /** Saves a call of the kernel for each of many small writes. */
 function joinFirst(queue) {
@@ -114,7 +116,7 @@ class Channel {
           ? first.write(this.fd, this.isSocket)
           : $sys.writeSome(this.fd, first, this.offset, this.isSocket);
       if (count === EAGAIN) return false;
-      if (count < 0) return (dropQueue(this), (this.unsent = 0), count);
+      if (count < 0) return (dropQueue(this, this.unsent), (this.unsent = 0), count);
       this.unsent -= count;
       if (!advance(this, count)) return false;
     }
@@ -202,7 +204,7 @@ class Channel {
     (this.watch.want(0), noteSent());
     if (resets) $sys.socketResetOnClose(this.fd);
     if (this.fd > 2) $sys.closeDescriptor(this.fd);
-    dropQueue(this);
+    dropQueue(this, this.unsent);
     [this.fd, this.watch, this.unsent] = [-1, undefined, 0];
   }
 }
@@ -296,7 +298,7 @@ class SecureChannel {
       if (count > 0 && this.waiting && this.below.stream && (held += count) < MAX_HELD) continue;
       held = 0;
       const status = count < 0 ? count : this.#send();
-      if (status < 0) return (dropQueue(this), (this.waiting = 0), status);
+      if (status < 0) return (dropQueue(this, this.waiting + Math.max(count, 0)), (this.waiting = 0), status);
       if (!count) break;
     }
     if (this.wantsEnd && !this.waiting) (this.#sayGoodbye(), this.below.end());
@@ -399,6 +401,9 @@ class SecureChannel {
     if (!this.isEstablished || (this.wantsEnd && !this.unsent)) this.onClose(0);
     else if (!this.hasEnded && !this.isClosed) ((this.hasEnded = true), this.owner.onEnd());
   }
+  onLoss(size) {
+    this.owner.onLoss?.(size);
+  }
   // These two come from the TLS below this, to a proxy.
   onEvent() {}
   onFailure(error) {
@@ -450,7 +455,7 @@ class SecureChannel {
     if (this.isEstablished && !resets && !this.waiting) this.#sayGoodbye();
     $sys.tlsFree(this.id);
     if (this.token) this.token.release = undefined;
-    (dropQueue(this), (this.waiting = 0));
+    (dropQueue(this, this.waiting), (this.waiting = 0));
     this.below.close(resets);
   }
 }

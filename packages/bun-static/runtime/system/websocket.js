@@ -372,6 +372,7 @@ class WebSocket extends EventTarget {
       throw new RangeError(
         `The data size must not be greater than ${MAX_CONTROL} bytes. Received ${sizeOf(payload)} bytes.`,
       );
+    if (this.#atEnd && opcode < CLOSE) this.#neverSent += sizeOf(payload);
     this.#write(opcode, payload);
   }
   #write(opcode, payload) {
@@ -393,16 +394,14 @@ class WebSocket extends EventTarget {
   }
   get #unsent() {
     return Math.min(
-      this.#neverSent +
-        (this.#pongs?.size ?? 0) +
-        ((this.#state && (this.#connection?.lost ?? this.#connection?.channel.unsent)) || 0),
+      this.#neverSent + (this.#pongs?.size ?? 0) + ((this.#state && this.#connection?.unsent) || 0),
       2 ** 32 - 1,
     );
   }
   #terminate() {
     if (this.#state === CONNECTING) return this.#fail("WebSocket is closed before the connection is established");
     const [code, reason] = this.#farewell ?? [1006, ""];
-    this.#finish(code, reason, undefined, !!this.#farewell && !this.#connection?.channel.unsent);
+    this.#finish(code, reason, undefined, !!this.#farewell && !this.#connection?.unsent);
   }
 
   get URL() {

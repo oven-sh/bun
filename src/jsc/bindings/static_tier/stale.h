@@ -56,11 +56,11 @@ static struct {
 } known_calls;
 
 // Returns its work, as the marker counts that.
-template<typename Visit> OUTLINE UNSANITIZED i64 each_stale_word(Visit visit) {
+template<typename Visit> OUTLINE UNSANITIZED i64 each_stale_word(Visit visit, u32 more_frames = 0) {
   auto has_caller = [](u64* fp) { return has_own_caller(fp) && *fp > (u64)fp && *fp < state.stack_top; };
   u64* fp = (u64*)__builtin_frame_address(0);
   u32 depth = 0;
-  for (u64* ahead = fp; has_caller(ahead); ahead = (u64*)*ahead) if (++depth > MOST_FRAMES + state.used_pages / 4) fp = (u64*)*fp;
+  for (u64* ahead = fp; has_caller(ahead); ahead = (u64*)*ahead) if (++depth > MOST_FRAMES + more_frames + state.used_pages / 4) fp = (u64*)*fp;
 
   if (!program.live_words) return 0;
   i64 work = 0;
@@ -108,6 +108,7 @@ OUTLINE UNSANITIZED void wipe_ended_frames(void) {
 }
 
 // This tests the table. A zero stays, since "is_stray" looks at the upper half of an address.
+// The inspector may take a page before the collection, which then skips the words of one more frame.
 static void poison_stale_words(void) {
-  each_stale_word([](P at) { if (UNTYPED(u32, at)) UNTYPED(u32, at) = 0xbad; });
+  each_stale_word([](P at) { if (UNTYPED(u32, at)) UNTYPED(u32, at) = 0xbad; }, 1);
 }

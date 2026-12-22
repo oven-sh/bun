@@ -51,6 +51,7 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
 
   test.each([
     ["counter.mjs", "--without=parts"],
+    ["deep.mjs", "--without=inference"],
   ])(
     "and numbers are no roots for the inspector, %s",
     async (name, flag) => {

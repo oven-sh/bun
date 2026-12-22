@@ -225,6 +225,15 @@ const SPELLINGS = {
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
+const STACKS = [DisposableStack, AsyncDisposableStack];
+/** Of any realm. */
+function isStack(o: unknown, kind: (typeof STACKS)[number]) {
+  try {
+    return (Reflect.get(kind.prototype, "disposed", o), true);
+  } catch {
+    return false;
+  }
+}
 /** In characters. */
 export const SMALL_SOURCE = 1.5e6;
 /** What the compiler writes into the source. These are constants, and evaluated text must not find them on the global object. */
@@ -1618,6 +1627,9 @@ export class Snapshot {
     if (types.isSharedArrayBuffer(o)) this.refuse("a shared buffer made during the build");
     if (types.isArrayBuffer(o) && o.resizable) this.refuse("resizable buffers");
     if (types.isGeneratorObject(o)) this.refuse("a generator object made during the build");
+    if ((JSON as any).isRawJSON(o)) this.refuse("raw JSON made during the build");
+    if (!this.parts && STACKS.some(kind => this.words.has(kind.name) && isStack(o, kind)))
+      this.refuse("a disposable stack made during the build");
     for (const source of [...hidden.filter(Boolean), visible]) {
       // Its elements come first, and can have no attributes.
       const elements = source === o && types.isTypedArray(o) ? Reflect.get(Uint8Array.prototype, "length", o) : 0;

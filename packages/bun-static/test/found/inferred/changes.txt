@@ -21,3 +21,6 @@ let closed = 0; Iterator.prototype.return = () => (closed++, {}); | for (const x
 let closed = 0; Object.getPrototypeOf(""[Symbol.iterator]()).return = () => (closed++, {}); | for (const x of "a" + zero) break; return closed;
 let closed = 0; Object.getPrototypeOf([].values()).return = () => (closed++, {}); | for (const x of [zero, 1]) break; return closed;
 let closed = 0; Object.prototype.return = () => (closed++, {}); | for (const x of [zero, 1]) break; return closed;
+const id = JSON.rawJSON("12345678901234567890"); | return JSON.stringify({ id, zero });
+let done = 0; const stack = new DisposableStack(); stack.defer(() => done++); | stack.dispose(); return done + zero;
+const stack = new (class extends AsyncDisposableStack {})(); | return stack.disposed + zero;

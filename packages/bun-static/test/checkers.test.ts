@@ -54,6 +54,7 @@ const NEVER_SENDS: Mistake = [
 ];
 const LOST_TEXT: Mistake = ["borrows.ts", /const made = this.sortMadeBy\(i\);/, "if (sort === TEXT) return; $&"];
 const NEVER_RUNS: Mistake = ["borrows.ts", / && !body.facts.at\(i.index\).isReached/, ""];
+const ALL_NUMBERS: Mistake = ["../image.ts", /\(N\|\[Niuf\]/, "([NRP]|[Niuf]"];
 
 const TYPES = `${Array.from("abcdefgh", (f, n) => `function ${f.repeat(n + 1)}(s) { const x = s.isWellFormed(); globalThis.x = x; }\n${f.repeat(n + 1)}("" + process.pid);`).join("\n")}
 console.log("right");`;
@@ -223,6 +224,14 @@ console.log(JSON.stringify(kept));`;
     const checked = await build("--profile", profile, "--check", "--explain");
     expect(checked.text).toMatch(finding ?? /:2:\d+: (string|object|function).*owned by the/);
     if (!finding) expect(await run({}, exe)).toEqual(expected);
+  });
+
+  test("is found by the inspector if a reference is said to be a number", async () => {
+    using directory = tempDir("bun-static-checkers", {});
+    const [exe, cli] = [join(String(directory), "main"), plant(String(directory), ALL_NUMBERS)];
+    const [source, env] = [join(import.meta.dir, "stale/counter.mjs"), { BUN_STATIC_INSPECT: "1" }];
+    expect(await run(env, bunExe(), cli, source, "-o", exe, "--without=parts")).toMatchObject({ exitCode: 0 });
+    expect((await run(env, exe)).text).toContain("inspector: what a root points at");
   });
 
   async function fuzz(kind: string, mistakes: Mistake[], cases: number, seed: number) {

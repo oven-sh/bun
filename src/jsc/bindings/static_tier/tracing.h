@@ -255,11 +255,13 @@ static Vector remains;
 OUTLINE void leave_remains(void);
 // Texts, hashes and numbers share the cards of the image with references. They last, so each would keep whatever gets its address, for good.
 // What src/image.ts says of each word has two bits. The low half of a value is a reference if the other half is 0.
-INLINE B is_number(P at) {
-  enum { NO_REFERENCE = 1, LOW_HALF };
+enum { NO_REFERENCE = 1, LOW_HALF, UNINSPECTED };
+INLINE u32 kind_of_word(P at) {
   u64 offset = (u64)at - IMAGE;
-  if (offset >= program.data_size || !program.word_kinds) return false;
-  u32 kind = notes[program.word_kinds + offset / 16] >> offset % 16 / 2 & 3;
+  return offset >= program.data_size || !program.word_kinds ? 0 : notes[program.word_kinds + offset / 16] >> offset % 16 / 2 & 3;
+}
+INLINE B is_number(P at) {
+  u32 kind = kind_of_word(at);
   return kind == NO_REFERENCE || (kind == LOW_HALF && UNTYPED(u32, at + 4));
 }
 // See tour.h.

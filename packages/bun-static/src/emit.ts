@@ -146,7 +146,7 @@ import { HIDDEN } from "./scope";
 import { functionName, isHidden, type Key } from "./snapshot";
 import { base, isQuiet, type Block, type Instr } from "./ssa";
 import { DEEP } from "./tails";
-import { TooWide } from "./tools";
+import { seedOfInspector, TooWide } from "./tools";
 import { Turns } from "./turns";
 import * as T from "./types";
 import { constantOf, isNever, type Type } from "./types";
@@ -2504,7 +2504,10 @@ export class Emitter {
       this.typed(load(this.#thrown), thrown.type, "V"),
     ]);
     define("uncaught", [], [store(this.throwing, NO), withReserve(report), native("sys_exit", 1)]);
-    for (const { at } of stored) image.holds(Number(at.base.x), at.rep);
+    for (const { at } of stored)
+      if (seedOfInspector() && /^[Niu]\d+$/.test(at.rep))
+        image.hideFromInspector(Number(at.base.x), plan.sizeOf(at.rep));
+      else image.holds(Number(at.base.x), at.rep);
     const [main] = this.#invoke(roots.main, []);
     const stores = stored.map(({ g, at }) => g.initialized && store(at, as(this.literal(g.value, true), at.rep)));
     define("set_globals", [], stores);

@@ -39,7 +39,7 @@ export function hashOf(text: string, mayBeWide = true) {
 const maskFor = (count: number) => 2 ** Math.ceil(Math.log2(3 * count + 1)) - 1;
 
 /** What a word of the image may ever hold. As in tracing.h. */
-const [NO_REFERENCE, LOW_HALF] = [1, 2];
+const [NO_REFERENCE, LOW_HALF, UNINSPECTED] = [1, 2, 3];
 /** As in mortal.h. */
 const [OBJECT, STORAGE, BYTES] = [0, 1, 2];
 const SEES_DEATHS = /(?<![\w$])(WeakRef|FinalizationRegistry|FFI)(?![\w$])|\bbun:ffi\b|require\("[^"]*\.node"\)/;
@@ -152,6 +152,10 @@ export class Image {
   /** The collector skips these bytes, so nothing may ever store a reference there. */
   holdsNumbers(at: number, bytes: number): number {
     return (this.#setKind(at, bytes, NO_REFERENCE), at);
+  }
+  /** For an integer variable, which may equal an address. The inspector does not believe the other kinds, since it tests them. */
+  hideFromInspector(at: number, bytes: number) {
+    this.#setKind(at, bytes, UNINSPECTED);
   }
   /** Nothing may ever store anything else there. */
   holds(at: number, rep: Rep): number {

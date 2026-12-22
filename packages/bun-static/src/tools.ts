@@ -6,6 +6,8 @@ import { HOME } from "./home";
 import { PROGRAM_FIELDS, RUNTIME } from "./runtime";
 import type { PackedSource } from "./source";
 
+export const seedOfInspector = () => parseInt(process.env.BUN_STATIC_INSPECT ?? "") >>> 0;
+
 export function progress(what: string) {
   if (process.env.BUN_STATIC_STATS)
     console.error(
@@ -77,7 +79,7 @@ export function imageOf(
   const header: Record<string, number> = {
     ...fields,
     interface: RUNTIME.INTERFACE,
-    inspects: parseInt(process.env.BUN_STATIC_INSPECT ?? "") >>> 0,
+    inspects: seedOfInspector(),
     data_size: data.length,
     code_size: code.length,
     notes_size: notes.length + table.length + quotes.length + source.bytes.length + frames.length,

@@ -67,11 +67,19 @@ let [jobCount, jobWatch] = [0];
 /** Returns whether any had finished. */
 function takeJobs() {
   const [before, sheddings] = [jobs.size, $prelude.shedLoad()];
-  for (let done; jobs.size && (done = $sys.takeJob());) {
-    const { callback, context } = jobs.get(done[0]);
-    ($sys.setContext(context), $prelude.soon(callback, done[1]), jobs.delete(done[0]), $prelude.hold(-1));
-    // The other results stay outside the heap until the program has dealt with these.
-    if ($prelude.shedLoad() !== sheddings && (jobWatch.turns = Infinity)) break;
+  try {
+    // The signal may come after its job has been taken.
+    for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
+      const { callback, context } = jobs.get(done[0]);
+      ($sys.setContext(context), $prelude.soon(callback, done[1]), jobs.delete(done[0]), $prelude.hold(-1));
+      if ($prelude.shedLoad() === sheddings) continue;
+      // The other results stay outside the heap until the program has dealt with these.
+      ((jobWatch.turns = Infinity), $sys.setJobSignal());
+      break;
+    }
+  } catch (error) {
+    // No signal would come for the rest.
+    throw ($prelude.soon(takeJobs), error);
   }
   return ($sys.setContext(undefined), jobs.size < before);
 }

@@ -328,9 +328,12 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     }
     pool().running.erase(place);
     pool().finished.push_back(std::move(result));
-    // It is readable for as long as there are any.
-    if (pool().finished.size() == 1)
-        eventfd_write(pool().signal, 1);
+    if (pool().finished.size() > 1)
+        return;
+    // The loop would wake only to wait for the lock. Its next job needs no new thread, since this one is about to look.
+    pool().idle++, locker.unlock();
+    eventfd_write(pool().signal, 1);
+    locker.lock(), pool().idle--;
 }
 
 static void* runJobs(void*)
@@ -412,11 +415,13 @@ extern "C" void Bun__StaticLoop__resume(Job* job)
     findThread(locker);
 }
 
-static Value takeJob()
+static void setJobSignal() { eventfd_write(pool().signal, 1); }
+// Only a result that finds no other sets the signal, so whoever clears it has to take them all, or set it again.
+static Value takeJob(bool clearsSignal)
 {
-    std::unique_lock locker(pool().lock);
-    if (eventfd_t count; pool().finished.size() <= 1)
+    if (eventfd_t count; clearsSignal)
         eventfd_read(pool().signal, &count);
+    std::unique_lock locker(pool().lock);
     if (pool().finished.empty())
         return {};
     List result = std::move(pool().finished.front());
@@ -528,7 +533,7 @@ static int closeDescriptor(int fd) { return awaitOutbox(fd), close(Network::diso
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(countAcceptors), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor) };
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(countAcceptors), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor) };
     return natives;
 }
 

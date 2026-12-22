@@ -905,6 +905,69 @@ describe.concurrent("--global-setup", () => {
       });
     });
 
+    test.each(eachWay)(
+      "a teardown that failed fails the run, also if the next one ends the process: %j",
+      async flags => {
+        const { out, log, exitCode } = await run(
+          {
+            "exits.ts": `${defineLog}\nexport default () => () => { log("teardown that exits"); process.exit(0); };`,
+            "throws.ts": `export default () => () => { throw new Error("teardown failed on purpose"); };`,
+            "a.test.ts": passes,
+            "b.test.ts": passes,
+          },
+          ["--global-setup", "./exits.ts", "--global-setup", "./throws.ts", ...flags],
+        );
+        expect(out).toContain("error: teardown failed on purpose");
+        expect({ log, exitCode }).toEqual({ log: ["teardown that exits"], exitCode: 1 });
+      },
+    );
+
+    // A migration script that a setup module imports may end with process.exit(0).
+    test.each(eachWay)(
+      "a setup module that ends the process with 0 before the run has ended fails the run: %j",
+      async flags => {
+        const message = "error: a globalSetup module ended the process with code 0 before the test run ended";
+        const endsIn = (setup: string) =>
+          run({ "setup.ts": setup, "a.test.ts": passes, "b.test.ts": passes }, [
+            "--global-setup",
+            "./setup.ts",
+            ...flags,
+          ]);
+        const [whileLoading, inSetup, withCode] = await Promise.all([
+          endsIn(`process.exit(0);`),
+          endsIn(`export default async function () { await Bun.sleep(1); process.exit(0); }`),
+          endsIn(`export default function () { process.exit(3); }`),
+        ]);
+        for (const { out, exitCode } of [whileLoading, inSetup]) {
+          expect(out).toContain(message);
+          expect(out).not.toContain("a.test.ts:");
+          expect(exitCode).toBe(1);
+        }
+        expect(withCode.out).not.toContain(message);
+        expect(withCode.exitCode).toBe(3);
+
+        // What setup left running ends the process while the test files run.
+        const { out, exitCode } = await run(
+          {
+            "setup.ts": `
+            export default function ({ provide }) {
+              const server = Bun.serve({ port: 0, fetch: () => process.exit(0) });
+              provide("url", server.url.href);
+            }
+          `,
+            "a.test.ts": `
+            import { inject, test } from "vitest";
+            test("asks", async () => void (await fetch(inject("url")).catch(() => {})));
+          `,
+            "b.test.ts": passes,
+          },
+          ["--global-setup", "./setup.ts", ...flags],
+        );
+        expect(out).toContain(message);
+        expect(exitCode).toBe(1);
+      },
+    );
+
     test.each(eachWay)('process.exitCode and process.on("exit") are those of the run: %j', async flags => {
       const withCode = (code: number, testFile: string) =>
         run(
@@ -946,7 +1009,9 @@ describe.concurrent("--global-setup", () => {
   });
 
   describe.skipIf(!isPosix)("signals", () => {
-    async function runUntilAsked(files: Record<string, string>, flags: string[], signal: "SIGTERM" | "SIGINT") {
+    type Signal = "SIGTERM" | "SIGINT" | "SIGHUP";
+    const numberOf = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
+    async function runUntilAsked(files: Record<string, string>, flags: string[], signal: Signal) {
       const { promise: asked, resolve: onAsked } = Promise.withResolvers<void>();
       await using server = Bun.serve({
         port: 0,
@@ -1049,9 +1114,10 @@ describe.concurrent("--global-setup", () => {
     test.each([
       [[], "SIGTERM"],
       [[], "SIGINT"],
+      [[], "SIGHUP"],
       [["--parallel=2"], "SIGTERM"],
       [["--parallel=2"], "SIGINT"],
-    ] as [string[], "SIGTERM" | "SIGINT"][])("a signal ends the run without teardown: %j %s", async (flags, signal) => {
+    ] as [string[], Signal][])("a signal ends the run without teardown: %j %s", async (flags, signal) => {
       const waits = `
         import { test } from "bun:test";
         test("waits", async () => {
@@ -1075,7 +1141,7 @@ describe.concurrent("--global-setup", () => {
         flags,
         signal,
       );
-      const code = 128 + (signal === "SIGINT" ? 2 : 15);
+      const code = 128 + numberOf[signal];
       // Without --parallel the signal is passed on to the process that runs every file, and this one ends as that one did.
       expect({ log, exitCode, signalCode }).toEqual({
         log: ["setup", "exit listener with " + code],

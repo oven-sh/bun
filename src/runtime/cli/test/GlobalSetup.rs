@@ -51,7 +51,8 @@ pub(crate) struct GlobalSetup {
     environment_changes: RefCell<Vec<(Vec<u8>, Option<Vec<u8>>)>>,
     /// This process runs the setup modules, and no test file.
     pub(crate) runs_setup: Cell<bool>,
-    /// Once that process is ending: the exit code of the run, which is not 0 if the run failed. See `keep_failure`.
+    /// Once that process has reported the run: the exit code of the run, which is not 0 if the run failed. See
+    /// `keep_failure`.
     code_of_run: Cell<Option<u8>>,
     /// In the process that `supervise` started: the channel to the one that ran the setup modules.
     supervisor: OnceCell<SupervisorLink>,
@@ -380,12 +381,11 @@ impl GlobalSetup {
         Ok(())
     }
 
-    /// Runs the teardown functions, those of the last module first. An error of one is printed, and the others still
-    /// run. Returns whether one failed.
+    /// Runs the teardown functions, those of the last module first. An error of one is printed and fails a run that
+    /// passed, and the others still run.
     #[optimize(size)]
-    fn tear_down(&self, vm: &VirtualMachine) -> bool {
+    fn tear_down(&self, vm: &VirtualMachine) {
         let global = vm.global();
-        let mut has_failed = false;
         loop {
             let Some(teardown) = self.teardowns.borrow_mut().pop() else {
                 break;
@@ -393,11 +393,13 @@ impl GlobalSetup {
             let called = teardown.get().call(global, JSValue::UNDEFINED, &[]);
             if let Err(thrown) = settle(vm, "The teardown function", called) {
                 bun_test::print_error(vm, global, thrown, None);
-                has_failed = true;
+                // At once: the next teardown function may end the process.
+                if self.code_of_run.get() == Some(0) {
+                    self.code_of_run.set(Some(1));
+                }
             }
         }
         Output::flush();
-        has_failed
     }
 
     /// Ends the process that ran the setup modules, once the run is reported.
@@ -406,13 +408,9 @@ impl GlobalSetup {
     /// They cannot make a run that failed pass. A teardown function that fails, or an error in what the setup modules left
     /// running, makes a run that passed fail. The `process.on("exit")` listeners of the setup modules run.
     pub(crate) fn finish(&self, vm: &VirtualMachine, ending: Ending) -> ! {
-        let code_of_run = vm.exit_handler.exit_code.get();
-        self.code_of_run.set(Some(code_of_run));
-        if let Ending::Complete = ending
-            && vm.run_with_api_lock(|| self.tear_down(vm))
-            && code_of_run == 0
-        {
-            self.code_of_run.set(Some(1));
+        self.code_of_run.set(Some(vm.exit_handler.exit_code.get()));
+        if let Ending::Complete = ending {
+            vm.run_with_api_lock(|| self.tear_down(vm));
         }
         self.keep_failure(vm);
         Output::flush();
@@ -428,10 +426,22 @@ impl GlobalSetup {
         })
     }
 
-    /// In the process that ran the setup modules, once it is ending: a run that failed does not exit with 0, whatever a
-    /// teardown function or an exit listener set as `process.exitCode`. `process.exit()` in one of them comes by here too.
+    /// In the process that runs the setup modules, where it is about to end: a run that failed does not exit with 0,
+    /// whatever a teardown function or an exit listener set as `process.exitCode`. `process.exit()` comes by here too.
+    /// Ahead of `finish` it ends a run whose test files have not all run, and that run has failed.
     pub(crate) fn keep_failure(&self, vm: &VirtualMachine) {
+        if !self.runs_setup.get() {
+            return;
+        }
+        let exit_code = &vm.exit_handler.exit_code;
         let Some(code_of_run) = self.code_of_run.get() else {
+            if exit_code.get() == 0 {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r>: a globalSetup module ended the process with code 0 before the test run ended, so the run fails",
+                );
+                Output::flush();
+                exit_code.set(1);
+            }
             return;
         };
         let errors = Jest::runner().map_or(0, |runner| runner.unhandled_errors_between_tests.get());
@@ -440,8 +450,8 @@ impl GlobalSetup {
             (0, _) => 1,
             (code, _) => code,
         };
-        if vm.exit_handler.exit_code.get() == 0 {
-            vm.exit_handler.exit_code.set(failure);
+        if exit_code.get() == 0 {
+            exit_code.set(failure);
         }
     }
 }
@@ -822,27 +832,27 @@ fn on_unhandled_rejection(vm: &VirtualMachine, global: &JSGlobalObject, rejectio
     }
 }
 
-/// SIGINT and SIGTERM in the process that `supervise` runs in, while the other process runs the test files. That one is to
-/// end the run as it does without setup modules, so a signal that names this process alone is passed on to it.
+/// The signals that ask a process to end, in the process that `supervise` runs in, while the other process runs the test
+/// files. That one is to end the run as it does without setup modules, so a signal that names this process alone is
+/// passed on to it, and this one waits for it.
 #[cfg(unix)]
 mod signals {
     use core::ffi::{c_int, c_void};
     use core::sync::atomic::{AtomicBool, Ordering};
 
-    pub(super) const PASSED_ON: [c_int; 2] = [libc::SIGINT, libc::SIGTERM];
-    static RECEIVED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
-    static TO_PASS_ON: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+    pub(super) const PASSED_ON: [c_int; 4] =
+        [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    static RECEIVED: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+    static TO_PASS_ON: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 
     extern "C" fn note(signal: c_int, info: *const libc::siginfo_t, _: *const c_void) {
-        let index = match signal {
-            libc::SIGINT => 0,
-            libc::SIGTERM => 1,
-            _ => return,
+        let Some(index) = PASSED_ON.iter().position(|passed_on| *passed_on == signal) else {
+            return;
         };
         RECEIVED[index].store(true, Ordering::SeqCst);
-        // Ctrl+C: the terminal has sent it to the other process too. Only Linux says who sent a signal.
+        // From the terminal (Ctrl+C, Ctrl+\, a hangup): the other process has it too. Only Linux says who sent a signal.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if signal == libc::SIGINT && !info.is_null() {
+        if !info.is_null() {
             // SAFETY: with `SA_SIGINFO` the kernel passes a valid `siginfo_t`.
             let code = unsafe { (*info).si_code };
             if code == libc::SI_KERNEL {

@@ -814,7 +814,14 @@ export const compile = (entry: string, options: CompileOptions) =>
   makeExecutable(entry, options, options.noBundle ? compileBundle : compileProgram);
 export async function makeExecutable(entry: string, given: CompileOptions, makeImage: typeof compileProgram) {
   const outfile = resolve(given.outfile);
-  if (resolve(entry) === outfile) throw new Error(`the output would overwrite "${entry}"`);
+  const outputs = [outfile, given.record, given.saveProfile, given.observe].flatMap(path =>
+    path ? resolve(path) : [],
+  );
+  for (const path of [entry, ...(given.otherEntries ?? [])])
+    if (outputs.includes(resolve(path))) throw new Error(`the output would overwrite "${path}"`);
+  if (given.verify && !given.sealed) throw new Error("--verify-prebuilt needs --sealed");
+  if (given.observe && !given.sealed) throw new Error("--observe needs --sealed");
+  if (given.saveProfile && !given.profile) throw new Error("--save-profile needs a recording as --profile");
   if (statSync(outfile, { throwIfNoEntry: false })?.isFile() === false)
     throw new Error(`"${outfile}" is not a regular file`);
   const others = embeddedEntries(entry, given);

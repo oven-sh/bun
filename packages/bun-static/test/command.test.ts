@@ -1,0 +1,45 @@
+// What the command says to a mistake.
+
+import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, tempDir } from "../../../test/harness";
+import { hasTier } from "./tier";
+
+const CLI = join(import.meta.dir, "../cli.ts");
+const FILES = { "main.ts": "console.log(1);", "worker.ts": "console.log(2);", "broken.ts": "\nlet x = ;" };
+
+async function run(cwd: string, ...args: string[]) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(cwd), stderr: "pipe", env: bunEnv });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.concurrent.skipIf(!hasTier)("the command", () => {
+  test("--help", async () => {
+    expect(await run(".", CLI, "--help")).toEqual({
+      stdout: expect.stringMatching(/^usage: /),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    ["main.ts -o main --minify", /^error: Unknown option '--minify'\nusage: /, 2],
+    ["main.ts -o main --verify-prebuilt", /^error: --verify-prebuilt needs --sealed/, 1],
+    ["main.ts -o main --observe seen", /^error: --observe needs --sealed/, 1],
+    ["main.ts -o main --save-profile saved", /^error: --save-profile needs a recording/, 1],
+    ["main.ts -o main --record main.ts", /^error: the output would overwrite "main.ts"/, 1],
+    ["main.ts worker.ts -o worker.ts", /^error: the output would overwrite "worker.ts"/, 1],
+    ["broken.ts -o main", /^error: Unexpected ;\n.*\/broken.ts:2:9/, 1],
+  ])("refuses %s", async (args, message, exitCode) => {
+    using cwd = tempDir("bun-static-command", FILES);
+    expect(await run(cwd, CLI, ...args.split(" "))).toEqual({
+      stdout: "",
+      stderr: expect.stringMatching(message),
+      exitCode,
+    });
+    const found = readdirSync(`${cwd}`).map(name => [name, readFileSync(`${cwd}/${name}`, "utf8")]);
+    expect(Object.fromEntries(found)).toEqual(FILES);
+  });
+});

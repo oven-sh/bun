@@ -626,6 +626,18 @@ function isScriptByWith(path: string) {
     return false;
   }
 }
+/** The errors of the transpiler call every file "input". */
+function transpileEntry(entry: string, text: string, options: Bun.TranspilerOptions) {
+  try {
+    return transpile(entry, text, options);
+  } catch (error: any) {
+    const errors: BuildMessage[] = error.errors ?? [error];
+    if (!errors.every(({ position }) => position)) throw error;
+    throw new Error(
+      errors.map(({ message, position: at }) => `${message}\n  in ${entry}:${at!.line}:${at!.column}`).join("\n"),
+    );
+  }
+}
 /** The entry, if it can do without the bundler. */
 async function transpileAlone(entry: string, open: boolean) {
   const loader = /\.[cm]?js$/.test(entry) ? "jsx" : loaderOf(entry);
@@ -634,7 +646,7 @@ async function transpileAlone(entry: string, open: boolean) {
   const text = await Bun.file(entry).text();
   if (text.length > 10 * LARGE_FILE && HIDES_IMPORTS.test(text)) return;
   const isOdd = /\.c?js$/.test(entry) && text.length < LARGE_FILE && ODD_NAMES.test(text);
-  const origins = transpile(entry, isOdd ? respell(text) : text, options);
+  const origins = transpileEntry(entry, isOdd ? respell(text) : text, options);
   const alone = origins.text;
   const mayBeScript =
     !/\.m[jt]s$/.test(entry) &&

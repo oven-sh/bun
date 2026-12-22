@@ -65,6 +65,19 @@ impl Checker<'_, '_> {
             return;
         };
         // `resolveName(node, GetFirstIdentifier(node).Text(), SymbolFlagsAlias, nil, false, true)`
+        // FOR SPEED: nearly always it's the `E` of `E.A`, which needs no table of parents.
+        let options = self.module_options(file);
+        if let crate::bind::Parent::Expr(parent) = self.bound(file).parent_of_expr(e)
+            && parent.is_some()
+            && matches!(hir[e].kind, ExprKind::Ident(_))
+            && matches!(hir[parent].kind, ExprKind::Dot { .. })
+            && !self.bound(file).is_in_type_query(e)
+            && !is_parenthesized(hir, e)
+            && !((options.isolated_modules_reported || options.verbatim_module_syntax)
+                && self.aliases_is_ambient_const_enum(symbol))
+        {
+            return;
+        }
         let first = first_identifier(hir, e);
         let resolves_to_import = match hir[first].kind {
             ExprKind::Ident(name) if self.module_options(file).verbatim_module_syntax => {

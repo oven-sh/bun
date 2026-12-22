@@ -273,6 +273,17 @@ test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
+  "a buffer stays attached while it is being compressed, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-release", {});
+    const entry = join(import.meta.dir, "detached/codecs.mjs");
+    await build(cwd, entry, flag);
+    expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), entry));
+  },
+  600_000,
+);
+
 // The inspector also collects while a view is only held by the stack, and an object is unfinished.
 test.concurrent.skipIf(!hasTier || isASAN).each([OPEN, "--sealed"])(
   "every kind of collection keeps the memory of a detached view, %s",

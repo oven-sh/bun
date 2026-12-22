@@ -1,6 +1,7 @@
 // The native half of node:fs. The arguments are checked here, as node_fs.rs does, and the engine gets a call that has a wrong one.
 
 const { Stats, BigIntStats, Dirent, statsOf, exactStatsOf, entriesOf, volumeOf, exactVolumeOf } = require("./stats");
+const { holdViews, releaseViews } = require("./attached");
 let real;
 const realBinding = () => (real ??= $engineNative("node_fs_binding.bind.ts:binding"));
 
@@ -298,26 +299,6 @@ function request(name, call, callback) {
   }
   require("./loop").inThread(finish, $sys.fileJob, name, file, other, a, b, c, d);
 }
-/** The unfinished calls with views, each at its place. Only a transfer moves them to the counts by buffer, which cost more. */
-const uncounted = [];
-const users = $prelude.newPrivateMap();
-function countUser(call, change) {
-  const views = Array.isArray(call.views) ? call.views : [call.views];
-  for (let n = 0; n < views.length; n++) {
-    const buffer = $prelude.bufferOfBytes(views[n]);
-    const count = (users.get(buffer) ?? 0) + change;
-    count ? users.set(buffer, count) : users.delete(buffer);
-  }
-}
-$prelude.hooks.staysAttached = buffer => {
-  while (uncounted.length) countUser(uncounted.pop(), 1);
-  return users.size > 0 && users.get(buffer) > 0;
-};
-function releaseViews(call) {
-  if (uncounted[call.place] !== call) return countUser(call, -1);
-  const last = uncounted.pop();
-  if (last !== call) uncounted[(last.place = call.place)] = last;
-}
 function start(name, call, resolve, reject, key) {
   request(name, call, reply => {
     if (call.views) releaseViews(call);
@@ -332,7 +313,7 @@ function start(name, call, resolve, reject, key) {
     }
     resolve(value);
   });
-  if (call.views) uncounted[(call.place = uncounted.length)] = call;
+  if (call.views) holdViews(call);
 }
 /** Undefined if the arguments are for the engine. */
 function parsed(parse, args) {

@@ -101,10 +101,12 @@ function atOnce(name, mode) {
     const finish = result => {
       $sys.codecClose(id);
       if (result === ENOMEM) throw new RangeError("Out of memory");
-      if (!result) return $inEngine(`Bun.${name}`)(data, ...rest);
+      if (!result) return $inEngine(`Bun.${name}`)(input, ...rest);
       return mode < BROTLI_DECODE ? new Uint8Array(result[0].buffer) : result[0];
     };
     if (name.endsWith("Sync")) return finish($sys.codecWhole(id, input, 2 ** 28));
+    const { holdViews, releaseViews } = require("./attached");
+    const call = holdViews({ views: input, place: 0 });
     return new Promise(resolve => {
       // A short input can expand to any size.
       if (input.length <= 4096 && mode === ZSTD_ENCODE) $prelude.soon(resolve, $sys.codecWhole(id, input, 2 ** 28));
@@ -116,7 +118,7 @@ function atOnce(name, mode) {
           input,
           2 ** 28,
         );
-    }).then(finish);
+    }).then(result => (releaseViews(call), finish(result)));
   };
   return Object.defineProperty(f, "name", { value: name });
 }

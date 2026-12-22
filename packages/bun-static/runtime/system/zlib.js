@@ -1,6 +1,7 @@
 // The native half of node:zlib.
 
 const { tokenFor } = require("./compression");
+const { holdViews, releaseViews } = require("./attached");
 const realBinding = name => $engineNative(`node_zlib_binding.bind.ts:${name}`);
 const [DEFLATE, GZIP, DEFLATE_RAW, BROTLI_ENCODE, ZSTD_ENCODE] = [1, 3, 5, 9, 10];
 const ENOMEM = -12;
@@ -57,9 +58,11 @@ class Handle {
     return this.#succeeded(result) && (this.#state.set(result), true);
   }
   /** "result" is what "native" returned if that was quick. */
-  #answer(use, isQuick, result, native, ...args) {
+  #answer(use, input, isQuick, result, native, ...args) {
+    const call = input && holdViews({ views: input, place: 0 });
     const finish = result => {
       ((this.#isBusy = false), $sys.setContext(this.#context));
+      if (call) releaseViews(call);
       if (this.#isClosed) this.#release();
       use(result);
     };
@@ -108,11 +111,11 @@ class Handle {
     const args = [flush, bytes, from, count, out, at, room];
     const isQuick = count <= this.#quickLength && room <= 2 ** 20;
     const use = result => this.#record(result) && this.#callback();
-    this.#answer(use, isQuick, isQuick && $sys.codecStep(this.#id, ...args), $sys.codecStep, ...args);
+    this.#answer(use, bytes, isQuick, isQuick && $sys.codecStep(this.#id, ...args), $sys.codecStep, ...args);
   }
   #goOn(steps, result) {
     const { done, value } = steps.next(result);
-    if (!done) this.#answer(next => this.#goOn(steps, next), false, undefined, $sys.codecStep, ...value);
+    if (!done) this.#answer(next => this.#goOn(steps, next), undefined, false, undefined, $sys.codecStep, ...value);
     else if (this.#record(value)) this.#callback();
   }
   writeAllSync(input, most) {
@@ -128,12 +131,13 @@ class Handle {
     const bytes = $steadyBytes(input);
     const isQuick = bytes.length <= this.#quickLength;
     const most = Math.min(limit, isQuick ? 2 ** 20 : Infinity);
-    const use = result =>
+    const use = result => {
+      // Without a result, the steps start again from there, and a buffer of the engine's may be gone by now.
+      this.buffer = bytes;
       result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
-    return (
-      this.#answer(use, isQuick, isQuick && $sys.codecWhole(this.#id, bytes, most), $sys.codecWhole, bytes, most),
-      true
-    );
+    };
+    this.#answer(use, bytes, isQuick, isQuick && $sys.codecWhole(this.#id, bytes, most), $sys.codecWhole, bytes, most);
+    return true;
   }
   reset() {
     if (this.#isBusy) throw new Error("Cannot reset zlib stream while a write is in progress");

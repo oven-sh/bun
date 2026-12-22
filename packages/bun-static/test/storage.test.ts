@@ -359,6 +359,8 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         }[process.argv[2]];
         const seen = { before: await returnsToLoop() };
         const [first, second] = [await listen(), await listen()];
+        // Without a client, the others count after a second.
+        if (!["serve", "engine"].includes(process.argv[2])) await Bun.sleep(1050);
         seen.withTwo = await usesLoop();
         first.stop(), first.stop();
         seen.withOne = await usesLoop();
@@ -372,6 +374,62 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       const result = await run([output, kind], { BUN_STATIC_STATS: "requests" });
       expect({ kind, ...result }).toMatchObject({ kind, stdout, exitCode: 0 });
       expect(result.stderr !== "").toBe(kind === "engine");
+    }
+  });
+
+  testOfThreads("a new server counts from its first client, or after a second", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `${READS_ON_LOOP}
+        import { once } from "node:events";
+        import { readFile } from "node:fs/promises";
+        import http from "node:http";
+        import net from "node:net";
+        const usesLoop = () => readsOnLoop(() => readFile(inTmpfs));
+        let count = 0;
+        async function listen() {
+          const [path, module] = ["socket" + count++, { net, http }[process.argv[2]]];
+          const server = module?.createServer().listen(path) ?? Bun.listen({ unix: path, socket: { data() {} } });
+          if (module) await once(server, "listening");
+          return { path, unref: () => server.unref(), stop: () => (module ? server.close() : server.stop()) };
+        }
+        // A slow machine may miss the second, and a slow call sends the next ones to threads.
+        async function listenOnLoop() {
+          for (const end = performance.now() + 30e3; performance.now() < end; ) {
+            const server = await listen();
+            if (await usesLoop()) return server;
+            server.stop();
+          }
+          console.log("a new server always counts"), process.exit();
+        }
+        const visit = ({ path }) => net.connect(path).on("error", () => {}).resume().end();
+        const steps = {
+          async visited(server) {
+            await once(visit(server), "close");
+            // An accept alone counts for 100 ms.
+            await Bun.sleep(150);
+          },
+          // The loop gets no turn to accept it.
+          async queued(server) {
+            visit(server);
+            await new Promise(process.nextTick);
+            Bun.sleepSync(5);
+          },
+          old: () => Bun.sleepSync(1050),
+        };
+        for (const [name, step] of Object.entries(steps)) {
+          const server = await listenOnLoop();
+          await step(server);
+          const [alone, other] = [await usesLoop(), await listen()];
+          console.log(name, alone, await usesLoop());
+          other.stop(), server.unref();
+        }`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    const stdout = "visited false false\nqueued false false\nold false false\n";
+    for (const kind of ["net", "http", "listen"]) {
+      const result = await run([output, kind], { BUN_STATIC_STATS: "requests" });
+      expect({ kind, ...result }).toMatchObject({ kind, stdout, stderr: "", exitCode: 0 });
     }
   });
 
@@ -414,6 +472,8 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         const [server, other] = [await listen(), await listen()];
         mayStartEngine("listening");
         other.unref(), other.unref();
+        // Without a client, it counts after a second.
+        await Bun.sleep(1050);
         const seen = { oneHeld: await usesLoop() };
         server.ref(), server.unref();
         seen.idle = await returnsToLoop();

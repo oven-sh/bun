@@ -23,7 +23,7 @@ class Acceptor {
       }
     });
     this.#watch.want(READABLE);
-    $sys.countAcceptors(1, 1);
+    $sys.countAcceptors(fd, 1, 1);
   }
   getsockname(out) {
     const name = $sys.socketName(this.fd, false);
@@ -32,7 +32,7 @@ class Acceptor {
   #hold(isHeld) {
     if (!this.#watch || isHeld === this.#isHeld) return;
     this.#watch.hold(isHeld);
-    $sys.countAcceptors(0, isHeld ? 1 : -1);
+    $sys.countAcceptors(this.#watch.fd, 0, isHeld ? 1 : -1);
     this.#isHeld = isHeld;
   }
   ref() {
@@ -45,8 +45,8 @@ class Acceptor {
     if (!this.#watch) return;
     if (this.unix?.charCodeAt(0)) $sys.socketUnlink(this.unix);
     (this.#watch.want(0), $sys.closeDescriptor(this.fd));
+    $sys.countAcceptors(this.#watch.fd, -1, this.#isHeld ? -1 : 0);
     [this.#watch, this.fd] = [undefined, -1];
-    $sys.countAcceptors(-1, this.#isHeld ? -1 : 0);
   }
 }
 

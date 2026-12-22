@@ -205,9 +205,9 @@ std::span<uint8_t> roomForInput();
 namespace Loop {
 void start();
 // Whether this thread has a listening socket, its own or the engine's, or is a worker of node:cluster.
-// After unref(), one of acceptors.js only counts while there are clients.
+// One of acceptors.js counts from its first client or after a second, and after unref() only while there are clients.
 bool isServing();
-void noteClient(int fd);
+void noteClient(int listener, int fd);
 bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);
 // Since the runtime has last cleared it.

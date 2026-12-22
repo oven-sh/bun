@@ -151,12 +151,50 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
 
 // Those of acceptors.js.
 static int acceptors, heldAcceptors;
-static void countAcceptors(int change, int changeOfHeld) { acceptors += change, heldAcceptors += changeOfHeld; }
+// The held ones that do not count yet, since many a program soon calls unref() or close(). Any more count at once.
+static struct YoungAcceptors {
+    struct Entry {
+        int fd = 0;
+        MonotonicTime until;
+    };
+    std::array<Entry, 8> entries;
+    int count = 0;
+    MonotonicTime nextLook;
+
+    void add(int fd)
+    {
+        if (std::cmp_less(count, entries.size()))
+            entries[count++] = { fd, MonotonicTime::now() + 1_s }, nextLook = {};
+    }
+    void removeIf(auto test) { count = std::remove_if(entries.begin(), entries.begin() + count, test) - entries.begin(); }
+    void remove(int fd)
+    {
+        removeIf([&](auto& entry) { return entry.fd == fd; });
+    }
+    // The loop accepts nobody during a burst of calls, so this also looks for a client that is waiting.
+    void update()
+    {
+        auto now = MonotonicTime::now();
+        if (now < nextLook)
+            return;
+        nextLook = now + 1_ms;
+        removeIf([&](auto& entry) {
+            pollfd queue { entry.fd, POLLIN, 0 };
+            return now >= entry.until || poll(&queue, 1, 0) > 0;
+        });
+    }
+} young;
+static void countAcceptors(int fd, int change, int changeOfHeld)
+{
+    acceptors += change, heldAcceptors += changeOfHeld;
+    change > 0 ? young.add(fd) : young.remove(fd);
+}
 // Their open connections. Network::accepted lacks those whose descriptor the program has seen.
 static BitVector* clients;
 static MonotonicTime lastAccept;
-void noteClient(int fd)
+void noteClient(int listener, int fd)
 {
+    young.remove(listener);
     if (!clients)
         clients = new BitVector;
     clients->ensureSize(std::bit_ceil(fd + 1u)), clients->quickSet(fd);
@@ -179,7 +217,9 @@ bool isServing()
     // "uws_get_loop" would make one.
     auto* loopOfEngine = uws_exchange_loop(nullptr);
     uws_exchange_loop(loopOfEngine);
-    return isClusterWorker || heldAcceptors || (acceptors && hasClients()) || listens(loopOfLodger) || listens(loopOfEngine);
+    if (young.count)
+        young.update();
+    return isClusterWorker || heldAcceptors > young.count || (acceptors && hasClients()) || listens(loopOfLodger) || listens(loopOfEngine);
 }
 
 // In the data of a descriptor that does not block, and whose callback may find that it has no input after all.

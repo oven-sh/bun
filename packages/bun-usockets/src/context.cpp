@@ -143,9 +143,8 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
          * `next` at the closed-socket list), so no pointer into the queue
          * survives a dispatch: re-scan from the head after every close. The
          * group->iterator trick from the walk above doesn't apply here — the
-         * low-prio close branch never touches it. `budget` keeps a deferred
-         * TLS close (never observed for parked mid-handshake sockets; the
-         * assert below encodes that) from turning the re-scan into a spin. */
+         * low-prio close branch never touches it. `budget` bounds the
+         * re-scan. A close that is deferred ends here, as in the walk above. */
         struct us_internal_loop_data_t *ld = &group->loop->data;
         for (uint32_t budget = group->low_prio_count; budget && group->low_prio_count; budget--) {
             struct us_socket_t *q = ld->low_prio_head;
@@ -156,6 +155,9 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
                 break;
             }
             us_socket_close(q, thread_ends ? LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN : LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, 0);
+            if (!us_socket_is_closed(q)) {
+                us_internal_socket_close_raw(q, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, 0);
+            }
         }
         US_ASSERT(group->low_prio_count == 0);
     }

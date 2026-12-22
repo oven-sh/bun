@@ -350,6 +350,8 @@ function listKeys(subject, mode) {
     }
     return keys;
   }
+  // To check the answer of a trap would take several times the room of the keys.
+  if (o.$$handler === LONG_WRAPPER) return listKeys(withListedCharacters(o.$$target), mode);
   const out = [];
   for (const key of listOnly(trap(o, "ownKeys", ownKeys)))
     if (mode & (typeof key === "string" ? WITH_NAMES : WITH_SYMBOLS) && (mode & WITH_UNLISTED || isListed(o, key)))
@@ -618,7 +620,7 @@ function withListedCharacters(wrapper) {
   return (length > HUGE / 8 && needRoomToGrow(48 * length), o);
 }
 const isProxyOf = (x, o) => $is(x, "object") && isExotic(x) && x.$$target === o;
-/** A trap that is not here goes to the target. So names are read without a hook, and HOOKS has the elements. */
+/** A trap that is not here goes to the target. So names are read without a hook. HOOKS has the elements, and listKeys the keys. */
 const LONG_WRAPPER = {
   __proto__: null,
   set: (o, key, value, self) =>
@@ -627,7 +629,6 @@ const LONG_WRAPPER = {
   getOwnPropertyDescriptor: (o, key) => describe(withCharacters(o, key), key),
   defineProperty: (o, key, d) => Reflect.defineProperty(withCharacters(o, key), key, d),
   deleteProperty: (o, key) => Reflect.deleteProperty(withCharacters(o, key), key),
-  ownKeys: o => ownKeys(withListedCharacters(o)),
   preventExtensions: o => Reflect.preventExtensions(withCharacters(o, "0")),
 };
 

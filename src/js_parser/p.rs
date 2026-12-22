@@ -27,10 +27,10 @@ use crate::{
     DeferredImportNamespace, EXPORTS_STRING_NAME as exports_string_name, ExprBindingTuple,
     FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit, FoundLabel, HookCalls,
     ImportItemForNamespaceMap, InvalidLoc, JSXImport, JSXTransformType, Jest,
-    LOC_MODULE_SCOPE as loc_module_scope, LocList, MacroState, ParseStatementOptions, ParsedPath,
-    PrependTempRefsOpts, ReactRefresh, Ref, RefMap, RefRefMap, RuntimeImports, StrictModeFeature,
-    StringBoolMap, SymbolSet, ThenCatchChain, TransposeState, UsedAs, WrapMode, fs,
-    is_eval_or_arguments, options, statement_cares_about_scope,
+    LOC_MODULE_SCOPE as loc_module_scope, LocList, MacroState, MergedFunction,
+    ParseStatementOptions, ParsedPath, PrependTempRefsOpts, ReactRefresh, Ref, RefMap, RefRefMap,
+    RuntimeImports, StrictModeFeature, StringBoolMap, SymbolSet, ThenCatchChain, TransposeState,
+    UsedAs, WrapMode, fs, is_eval_or_arguments, options, statement_cares_about_scope,
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
@@ -285,7 +285,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     /// Names that both a top-level function and a `var` declare, as in `function f() {} { var f }`.
     /// Module code rejects that.
-    pub(crate) functions_merged_with_var: RefMap,
+    pub(crate) functions_merged_with_var: HashMap<Ref, MergedFunction>,
 
     pub(crate) is_file_considered_to_have_esm_exports: bool,
 
@@ -2846,6 +2846,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut module_scope = core::mem::take(self.current_scope);
         self.hoist_symbols(&mut module_scope, &mut BumpVec::new_in(self.arena));
         *self.current_scope = module_scope;
+        for &labeled in &self.labeled_functions {
+            // "label: function f() {} function f() {}" keeps only the second, which is a declaration.
+            if self.symbols[labeled.inner_index() as usize]
+                .remove_overwritten_function_declaration()
+            {
+                continue;
+            }
+            let function = js_ast::symbol::follow_symbols(&self.symbols, labeled);
+            if let Some(merged) = self.functions_merged_with_var.get_mut(&function) {
+                *merged = MergedFunction::Labeled;
+            }
+        }
         let var_require = self.find_var_of_module(b"require");
         let assigns_require = var_require.is_some()
             && (self.reassignments.assigns_require()
@@ -3214,7 +3226,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     && Symbol::is_kind_function(existing_kind)
                                 {
                                     self.functions_merged_with_var
-                                        .insert(member_in_scope.ref_, ());
+                                        .insert(member_in_scope.ref_, MergedFunction::Declaration);
                                 }
                                 continue 'next_member;
                             }
@@ -4612,12 +4624,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 && kind == js_ast::symbol::Kind::Hoisted))
                     {
                         // "var foo; function foo() {}" or "function foo() {} var foo;"
-                        self.functions_merged_with_var.insert(existing.ref_, ());
+                        self.functions_merged_with_var
+                            .insert(existing.ref_, MergedFunction::Declaration);
                     }
                     // Each declaration gets a new symbol, and `append_part` looks up the last one.
                     // So add each of them, also the second "var" of "function f() {} if (a) var f; if (b) var f".
                     if self.functions_merged_with_var.contains_key(&existing.ref_) {
-                        self.functions_merged_with_var.insert(ref_, ());
+                        self.functions_merged_with_var
+                            .insert(ref_, MergedFunction::Declaration);
                     }
                 }
                 MR::BecomePrivateGetSetPair => {
@@ -4973,11 +4987,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 };
                 // "function f() {} { var f = 2 }" => "function f() {} { f = 2 }". The function already declares "f",
                 // and a top-level "var f" next to it is a syntax error in an ES module.
-                // "label: function f() {}" is turned into a variable itself, so it still needs the "var f".
                 if self.options.bundle
-                    && self.functions_merged_with_var.contains_key(&ref_)
-                    && !(self.labeled_functions.iter())
-                        .any(|&it| js_ast::symbol::follow_symbols(&self.symbols, it) == ref_)
+                    && let Some(MergedFunction::Declaration) =
+                        self.functions_merged_with_var.get(&ref_)
                 {
                     continue;
                 }

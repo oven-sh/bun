@@ -1040,6 +1040,15 @@ pub(crate) type StringBoolMap = StringHashMap<bool>;
 pub(crate) type RefMap = HashMap<Ref, ()>;
 pub(crate) type RefRefMap = HashMap<Ref, Ref>;
 
+/// A top-level function that has the name of a `var`.
+#[derive(Clone, Copy)]
+pub(crate) enum MergedFunction {
+    /// `function f() {}` declares `f`.
+    Declaration,
+    /// `label: function f() {}` is turned into a variable itself, so it still needs the `var f`.
+    Labeled,
+}
+
 /// Symbols of this file, for a set that every identifier is looked up in.
 #[derive(Default)]
 pub(crate) struct SymbolSet(Vec<bool>);

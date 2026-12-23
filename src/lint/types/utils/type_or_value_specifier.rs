@@ -1,7 +1,7 @@
 //! `TypeOrValueSpecifier.ts`, `typeOrValueSpecifiers/*.ts`
 
 use super::{Names, has_room_on_the_stack};
-use crate::ast::{Expr, ExprKind, Ident, Node, Pat};
+use crate::ast::{Expr, ExprKind};
 use crate::language::Tool;
 use crate::options::Json;
 use crate::paths::join_normalized;
@@ -378,33 +378,7 @@ impl<'a> StaticallyNamed<'a> for Expr<'a> {
     }
 }
 
-impl<'a> StaticallyNamed<'a> for Ident<'a> {
-    fn get_static_name(self) -> Option<&'a [u8]> {
-        let name = self.bytes();
-        match self.is_string() {
-            true => Some(name),
-            false => Some(name.strip_prefix(b"#").unwrap_or(name)),
-        }
-    }
-}
-
-impl<'a> StaticallyNamed<'a> for Pat<'a> {
-    fn get_static_name(self) -> Option<&'a [u8]> {
-        self.as_ident().map(|name| name.bytes())
-    }
-}
-
-impl<'a> StaticallyNamed<'a> for Node<'a> {
-    fn get_static_name(self) -> Option<&'a [u8]> {
-        match self {
-            Node::Expr(it) => it.get_static_name(),
-            Node::Pat(it) => it.get_static_name(),
-            _ => None,
-        }
-    }
-}
-
-/// `valueMatchesSpecifier(node, specifier, program, type)`: true if `node`, an [`Expr`], a [`Pat`] or an [`Ident`], has
+/// `valueMatchesSpecifier(node, specifier, program, type)`: true if `node` has
 /// the name, and for a package specifier, if its type `ty` is also declared there.
 pub fn value_matches_specifier<'a>(
     node: impl StaticallyNamed<'a>,

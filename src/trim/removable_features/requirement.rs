@@ -81,6 +81,8 @@ mod tests {
             let features = requirement.required_features();
             assert!(features.contains(Feature::Interpreter));
             assert!(features.contains(Feature::RuntimeTranspiler));
+            // `--watch` and `--hot` put a server without a `development` option in development.
+            assert!(features.contains(Feature::BunInfo));
             assert!(!features.contains(Feature::Jit));
             assert!(!features.contains(Feature::Tools));
         }

@@ -23,7 +23,8 @@ const nodeServers = "node:http and node:https servers";
 const laterProtocols = "HTTP/2 and HTTP/3 in Bun.serve";
 const client = "the HTTP client behind fetch, S3 and WebSocket";
 const s3 = ["S3 response parsing", "Bun.s3, Bun.S3Client and s3: URLs"];
-const byOptionsOfServer = [interpreter, temporal, bundler, nodeServers, laterProtocols, "TLS", client];
+const information = "the development server's /bun:info route";
+const byOptionsOfServer = [interpreter, temporal, bundler, nodeServers, laterProtocols, "TLS", client, information];
 const handler = `fetch() { return new Response("a"); }`;
 
 describe.concurrent("the options of Bun.serve", () => {
@@ -51,7 +52,66 @@ describe.concurrent("the options of Bun.serve", () => {
   test("a literal exported by default, which the host starts, keeps what its options name", async () => {
     const features = await kept(`export default { port: 3000, tls: { key: "a", cert: "b" }, ${handler} };`);
     expect(features).toContain("TLS");
-    expect(features.filter(feature => [bundler, nodeServers, laterProtocols].includes(feature))).toEqual([]);
+    expect(features.filter(feature => [bundler, nodeServers, laterProtocols, information].includes(feature))).toEqual(
+      [],
+    );
+  });
+  // Nothing reads the operands of a call that is found through require().
+  test.each([
+    ["require()", `require("bun").serve`],
+    ["module.require()", `module.require("bun").serve`],
+    ["import.meta.require()", `import.meta.require("bun").serve`],
+    ["createRequire()", `import { createRequire } from "node:module"; createRequire(import.meta.url)("bun").serve`],
+  ])("a server that %s finds: every feature stays", async (_, serve) => {
+    expect(await kept(`${serve}({ port: 3000, ${handler} });`)).toEqual(
+      expect.arrayContaining([bundler, nodeServers, laterProtocols, "TLS", information]),
+    );
+  });
+});
+
+// ServerConfig::from_js reads `development` with ToBoolean, unless it is an object. Only a server in development has the route.
+describe.concurrent("the `development` option of Bun.serve", () => {
+  test.each([
+    ["false", `Bun.serve({ port: 3000, development: false, ${handler} });`],
+    ["null", `Bun.serve({ port: 3000, development: null as never, ${handler} });`],
+    ["undefined", `Bun.serve({ port: 3000, development: undefined, ${handler} });`],
+    ["0", `Bun.serve({ port: 3000, development: 0 as never, ${handler} });`],
+    ["NaN", `Bun.serve({ port: 3000, development: NaN as never, ${handler} });`],
+    ["an empty string", `Bun.serve({ port: 3000, development: "" as never, ${handler} });`],
+    ["false, in a literal of data alone", `Bun.serve({ port: 3000, development: false } as never);`],
+    ["0, in a literal of data alone", `Bun.serve({ port: 3000, development: 0 } as never);`],
+    ["false, in a default export", `export default { port: 3000, development: false, ${handler} };`],
+    [
+      "false, in a server that the module bun starts",
+      `import { serve } from "bun"; serve({ port: 3000, development: false, ${handler} });`,
+    ],
+    [
+      "nothing, in a server of node:http",
+      `import { createServer } from "node:http"; createServer(() => {}).listen(3000);`,
+    ],
+  ])("a literal that writes %s keeps nothing of /bun:info", async (_, text) => {
+    const features = await kept(text);
+    expect(features).toContain("Bun.serve");
+    expect(features).not.toContain(information);
+  });
+  test.each([
+    ["true", `Bun.serve({ port: 3000, development: true, ${handler} });`],
+    ["1", `Bun.serve({ port: 3000, development: 1 as never, ${handler} });`],
+    ["a string", `Bun.serve({ port: 3000, development: "no" as never, ${handler} });`],
+    ["true, in a literal of data alone", `Bun.serve({ port: 3000, development: true } as never);`],
+    ["an object", `Bun.serve({ port: 3000, development: { hmr: false }, ${handler} });`],
+    ["what the run decides", `Bun.serve({ port: 3000, development: process.argv.length > 2, ${handler} });`],
+    [
+      "true, in an object that is spread",
+      `const shared = { development: true }; Bun.serve({ ...shared, port: 3000, ${handler} });`,
+    ],
+    ["true, in a default export", `export default { port: 3000, development: true, ${handler} };`],
+    [
+      "false, in options that are written on later",
+      `const options: Record<string, unknown> = { port: 3000, development: false, ${handler} }; options.development = true; Bun.serve(options as never);`,
+    ],
+  ])("a literal that writes %s keeps /bun:info", async (_, text) => {
+    expect(await kept(text)).toContain(information);
   });
 });
 

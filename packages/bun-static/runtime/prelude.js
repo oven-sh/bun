@@ -1595,6 +1595,8 @@ const tableMethods = {
     "use shared";
     const keys = this.$$keys;
     const size = this.$$size;
+    // As in tables.h. Bun's tables end earlier.
+    if (size > 7 * 2 ** 23) refuseLength(0, "");
     const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | (size ? 15 : 3)));
     const old = this.$$table;
     const before = bucketsOf(old);

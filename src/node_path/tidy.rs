@@ -1,5 +1,8 @@
 //! `path.posix` for 8-bit characters. What looks at all of them is a kernel of `bun_highway`.
 
+#[cfg(proof)]
+mod proof;
+
 use core::mem::MaybeUninit;
 use core::ops::Range;
 
@@ -167,19 +170,28 @@ pub fn resolve_absolute_posix_latin1<'b>(
 }
 
 #[inline(always)]
+#[mordant::trusted("calls C++")]
+#[mordant::requires(int(end) <= path.view().len())]
+#[mordant::ensures(proof::is_before(result, proof::start(path.view(), int(end))))]
 fn last_slash(path: &[u8], end: usize) -> Option<usize> {
     bun_highway::last_index_of_slash(&path[..end])
 }
 
 #[inline(always)]
+#[mordant::trusted("calls C++")]
+#[mordant::requires(int(end) <= path.view().len())]
+#[mordant::ensures(proof::is_before(result, proof::mark(path.view(), int(end))))]
 fn last_slash_or_dot(path: &[u8], end: usize) -> Option<usize> {
     bun_highway::last_index_of_slash_or_dot(&path[..end])
 }
 
 /// `path.len()` less the slashes at its end, but at least `least`.
 #[inline(always)]
+#[mordant::ensures(int(result) == proof::trimmed(path.view(), path.view().len(), int(least)))]
 fn end_without_slashes(path: &[u8], least: usize) -> usize {
     let mut end = path.len();
+    #[mordant::invariant(proof::trimmed(path.view(), int(end), int(least))
+        == proof::trimmed(path.view(), path.view().len(), int(least)))]
     while end > least && path[end - 1] == SLASH {
         end -= 1;
     }
@@ -188,15 +200,36 @@ fn end_without_slashes(path: &[u8], least: usize) -> usize {
 
 /// [`crate::basename_posix_t`] without a suffix.
 #[inline(always)]
+#[mordant::ensures(proof::cuts(path.view(), &result, proof::basename(path.view())))]
+#[mordant::ensures(int(result.end) == proof::trimmed(path.view(), path.view().len(), int(0)))]
+#[mordant::ensures(int(result.start) == proof::start(path.view(), int(result.end)))]
 pub fn basename_posix_latin1(path: &[u8]) -> Range<usize> {
+    #[mordant::by(let all = path.view(); let len = all.len())]
+    #[mordant::by(let last = proof::trimmed(all, len, int(0)))]
+    #[mordant::by(proof::trims(all, len, int(0)))]
+    #[mordant::by(proof::under(all, last))]
+    #[mordant::by(proof::names(all, len))]
     let end = end_without_slashes(path, 0);
     last_slash(path, end).map_or(0, |slash| slash + 1)..end
 }
 
 /// [`crate::basename_posix_t`] with a suffix that is not empty and no longer than `path`.
 #[inline(always)]
+#[mordant::ensures(implies!(
+    suffix.len() <= path.len(),
+    proof::cuts(path.view(), &result, proof::basename_without(path.view(), suffix.view()))
+))]
+#[mordant::ensures(result.start <= result.end && result.end <= path.len())]
 pub fn basename_without_suffix_posix_latin1(path: &[u8], suffix: &[u8]) -> Range<usize> {
     debug_assert!(!suffix.is_empty() && suffix.len() <= path.len());
+    #[mordant::by(let all = path.view(); let len = all.len(); let tail = suffix.view())]
+    #[mordant::by(let last = proof::trimmed(all, len, int(0)))]
+    #[mordant::by(if 0 < tail.len() && tail.len() <= len {
+        proof::trims(all, len, int(0));
+        proof::under(all, last);
+        proof::stems(all, tail, len);
+        proof::within(all, tail, last, tail.len(), proof::start(all, last));
+    })]
     if suffix == path {
         return 0..0;
     }
@@ -217,7 +250,16 @@ pub fn basename_without_suffix_posix_latin1(path: &[u8], suffix: &[u8]) -> Range
 
 /// [`crate::dirname_posix_t`]: that many of the first characters, or a literal.
 #[inline(always)]
+#[mordant::ensures(match result {
+    Ok(end) => end < path.len() && path.view().take(int(end)).same(&proof::dirname(path.view())),
+    Err(text) => text.view().same(&proof::dirname(path.view())),
+})]
 pub fn dirname_posix_latin1(path: &[u8]) -> Result<usize, &'static [u8]> {
+    #[mordant::by(let all = path.view(); let len = all.len())]
+    #[mordant::by(let last = proof::trimmed(all, len, int(1)))]
+    #[mordant::by(proof::trims(all, len, int(1)))]
+    #[mordant::by(proof::under(all, last))]
+    #[mordant::by(proof::folder(all, len))]
     if path.is_empty() {
         return Err(b".");
     }
@@ -231,7 +273,16 @@ pub fn dirname_posix_latin1(path: &[u8]) -> Result<usize, &'static [u8]> {
 
 /// [`crate::extname_posix_t`]: from the last dot of the name, unless the name starts with it or is "..".
 #[inline(always)]
+#[mordant::ensures(proof::cuts(path.view(), &result, proof::extname(path.view())))]
 pub fn extname_posix_latin1(path: &[u8]) -> Range<usize> {
+    #[mordant::by(let all = path.view(); let len = all.len())]
+    #[mordant::by(let last = proof::trimmed(all, len, int(0)))]
+    #[mordant::by(proof::trims(all, len, int(0)))]
+    #[mordant::by(proof::looks(all, int(0), len))]
+    #[mordant::by(proof::marks(all, last))]
+    #[mordant::by(if proof::mark(all, last) > 1 {
+        proof::under(all, proof::mark(all, last) - 2);
+    })]
     let end = end_without_slashes(path, 0);
     let Some(dot) = last_slash_or_dot(path, end) else {
         return 0..0;
@@ -255,7 +306,18 @@ pub struct ParsedPosixLatin1 {
 }
 
 #[inline(always)]
+#[mordant::ensures(proof::cuts(path.view(), &result.root, proof::parse(path.view()).0))]
+#[mordant::ensures(proof::cuts(path.view(), &result.dir, proof::parse(path.view()).1))]
+#[mordant::ensures(proof::cuts(path.view(), &result.base, proof::parse(path.view()).2))]
+#[mordant::ensures(proof::cuts(path.view(), &result.ext, proof::parse(path.view()).3))]
+#[mordant::ensures(proof::cuts(path.view(), &result.name, proof::parse(path.view()).4))]
 pub fn parse_posix_latin1(path: &[u8]) -> ParsedPosixLatin1 {
+    #[mordant::by(let all = path.view(); let len = all.len())]
+    #[mordant::by(let end_0 = proof::trimmed(all, len, int(0)))]
+    #[mordant::by(let end_1 = proof::trimmed(all, len, int(1)))]
+    #[mordant::by(proof::trims(all, len, int(0)); proof::looks(all, int(0), len))]
+    #[mordant::by(proof::trims(all, len, int(1)); proof::looks(all, int(1), len))]
+    #[mordant::by(proof::marks(all, end_0); proof::marks(all, end_1))]
     let root = usize::from(!path.is_empty() && path[0] == SLASH);
     let end = end_without_slashes(path, root);
     // The slash that is the root ends no folder.

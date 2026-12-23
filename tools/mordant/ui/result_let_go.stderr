@@ -1,0 +1,108 @@
+warning: `commit_file` changes data, and nothing looks at its `result_let_go::LetGoError`
+  --> $DIR/result_let_go.rs:54:13
+   |
+LL |     let _ = commit_file(0);
+   |             ^^^^^^^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+   = note: `#[warn(failed_write_let_go)]` on by default
+
+warning: `store` changes data, and nothing looks at its `result_let_go::LetGoError`
+  --> $DIR/result_let_go.rs:63:13
+   |
+LL |     let _ = store(0);
+   |             ^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: `commit_file` changes data, and nothing looks at its `result_let_go::LetGoError`
+  --> $DIR/result_let_go.rs:86:17
+   |
+LL |         let _ = commit_file(1);
+   |                 ^^^^^^^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:28:13
+   |
+LL |     let _ = check(0);
+   |             ^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+   = note: `#[warn(result_let_go)]` on by default
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:29:9
+   |
+LL |     _ = check(1);
+   |         ^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:33:10
+   |
+LL |     drop(check(2));
+   |          ^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:37:19
+   |
+LL |     let _result = check(3);
+   |                   ^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:41:13
+   |
+LL |     let _ = check(4).map(u32::from);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:45:13
+   |
+LL |     let _ = check(4).map_err(|_| LetGoError);
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:49:13
+   |
+LL |     let _ = check(5);
+   |             ^^^^^^^^
+   |
+   = help: pass the error on with `?`, or allow this lint here with the reason
+
+warning: nothing looks at the `result_let_go::LetGoError` of `finish`
+  --> $DIR/result_let_go.rs:79:13
+   |
+LL |     let _ = sink.finish();
+   |             ^^^^^^^^^^^^^
+   |
+   = help: handle the error, or allow this lint here with the reason
+
+warning: `.ok()` treats input that `parse_pattern` refuses as no input
+  --> $DIR/result_let_go.rs:91:5
+   |
+LL |     parse_pattern(n).ok()
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = help: report the error to whoever wrote the input
+
+warning: nothing looks at the `result_let_go::LetGoError` of `check`
+  --> $DIR/result_let_go.rs:95:13
+   |
+LL |     let _ = check(n);
+   |             ^^^^^^^^
+   |
+   = help: pass the error on with `?`, or allow this lint here with the reason
+
+warning: 13 warnings emitted
+

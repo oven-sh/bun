@@ -15,6 +15,7 @@ impl SendWindow {
     }
 
     #[inline]
+    #[mordant::ensures(int(result) == if self.0 > 0 { int(self.0) } else { int(0) })]
     pub fn available(self) -> usize {
         self.0.max(0) as usize
     }
@@ -48,6 +49,7 @@ pub struct RecvWindow {
 }
 
 impl RecvWindow {
+    #[mordant::ensures(result.size == i64::from(initial) && result.consumed == 0)]
     pub fn new(initial: u32) -> Self {
         RecvWindow {
             size: i64::from(initial),
@@ -79,6 +81,10 @@ impl RecvWindow {
     }
 
     /// The increment of the next WINDOW_UPDATE, or 0. Gives those octets back to the peer.
+    #[mordant::ensures(result <= MAX_WINDOW_SIZE && self.size == old(self.size))]
+    #[mordant::ensures(int(self.consumed) + int(result) == int(old(self.consumed)))]
+    #[mordant::ensures(self.consumed <= 0 || result == MAX_WINDOW_SIZE)]
+    #[mordant::ensures(self.consumed >= 0 || result == 0)]
     pub fn take_update(&mut self) -> u32 {
         let increment = self.consumed.clamp(0, i64::from(MAX_WINDOW_SIZE));
         self.consumed -= increment;

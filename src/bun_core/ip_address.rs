@@ -2,6 +2,9 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+#[cfg(proof)]
+mod proof;
+
 /// The one place this module touches C.
 #[cfg(not(windows))]
 mod sys {
@@ -128,6 +131,7 @@ pub fn strip_ipv6_brackets(host: &[u8]) -> &[u8] {
 
 /// An address as BIND's and libuv's `inet_ntop` print it. `Display` of `Ipv6Addr` differs for `::1.2.3.4`.
 #[derive(Clone, Copy)]
+#[mordant::invariant(self.len <= 39)]
 pub struct IpText {
     bytes: [u8; Self::MAX_LEN],
     len: u8,
@@ -136,6 +140,10 @@ pub struct IpText {
 impl IpText {
     pub const MAX_LEN: usize = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".len();
 
+    #[mordant::ensures(match ip {
+        IpAddr::V4(it) => proof::written(&result).same(&proof::dotted(it.octets().view(), int(4))),
+        IpAddr::V6(_) => true,
+    })]
     pub fn new(ip: IpAddr) -> Self {
         let mut text = Self {
             bytes: [0; Self::MAX_LEN],
@@ -148,13 +156,21 @@ impl IpText {
         text
     }
 
+    #[mordant::requires(self.len < 39)]
+    #[mordant::ensures(self.len == old(self.len) + 1)]
+    #[mordant::ensures(proof::written(self).same(&old(proof::written(self)).push(byte)))]
     fn push(&mut self, byte: u8) {
         self.bytes[usize::from(self.len)] = byte;
         self.len += 1;
     }
 
+    #[mordant::requires(self.len <= 24)]
+    #[mordant::ensures(proof::appends(old(proof::written(self)), self, ip, int(4)))]
     fn push_v4(&mut self, ip: Ipv4Addr) {
+        #[mordant::invariant(int(self.len) <= int(old(self.len)) + proof::most(iterations(), 3))]
+        #[mordant::invariant(proof::appends(old(proof::written(self)), self, ip, iterations()))]
         for (i, octet) in ip.octets().into_iter().enumerate() {
+            #[mordant::by(proof::three_figures(octet))]
             if i != 0 {
                 self.push(b'.');
             }
@@ -168,9 +184,12 @@ impl IpText {
         }
     }
 
+    #[mordant::requires(self.len == 0)]
     fn push_v6(&mut self, ip: Ipv6Addr) {
         let segments = ip.segments();
         let (mut zeros, mut run_start) = (0..0, 0);
+        #[mordant::invariant(int(run_start) <= iterations() && int(zeros.end) <= iterations())]
+        #[mordant::invariant(zeros.start < zeros.end || zeros.end == 0)]
         for (i, &segment) in segments.iter().enumerate() {
             if segment != 0 {
                 run_start = i + 1;
@@ -180,6 +199,12 @@ impl IpText {
         }
         let ends_in_v4 = zeros == (0..6) || (zeros == (0..5) && segments[5] == 0xffff);
 
+        #[mordant::invariant(int(self.len) <= proof::most(iterations(), 4))]
+        #[mordant::invariant(implies!(
+            int(zeros.start) < iterations() && iterations() <= int(zeros.end),
+            int(self.len) <= 5 * int(zeros.start) + 1
+        ))]
+        #[mordant::invariant(implies!(ends_in_v4, iterations() <= 6 && self.len <= 6))]
         for (i, &segment) in segments.iter().enumerate() {
             if zeros.contains(&i) {
                 if i == zeros.start {
@@ -194,6 +219,8 @@ impl IpText {
                 return self.push_v4(Ipv4Addr::from_bits(ip.to_bits() as u32));
             }
             let digits = (segment | 1).ilog2() / 4 + 1;
+            #[mordant::by(let before = int(self.len))]
+            #[mordant::invariant(int(self.len) == before + iterations())]
             for digit in (0..digits).rev() {
                 self.push(b"0123456789abcdef"[usize::from(segment >> (digit * 4) & 15)]);
             }
@@ -207,6 +234,7 @@ impl IpText {
 impl core::ops::Deref for IpText {
     type Target = [u8];
 
+    #[mordant::ensures(result.view().same(&proof::written(self)))]
     fn deref(&self) -> &[u8] {
         &self.bytes[..usize::from(self.len)]
     }

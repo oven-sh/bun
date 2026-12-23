@@ -9,8 +9,11 @@
 
 #![feature(rustc_private)]
 
+extern crate rustc_ast;
+extern crate rustc_attr_ir;
 extern crate rustc_driver;
 extern crate rustc_interface;
+extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
 
@@ -20,16 +23,25 @@ rustc_driver::override_c_allocator_in_binary!();
 use std::env;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use rustc_interface::interface;
-use rustc_session::config::ErrorOutputType;
+use rustc_attr_ir::OptimizeAttr;
+use rustc_driver::Compilation;
+use rustc_interface::{DEFAULT_QUERY_PROVIDERS, interface};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrs;
+use rustc_middle::ty::TyCtxt;
+use rustc_session::config::{ErrorOutputType, OutputType, OutputTypes};
 use rustc_session::{EarlyDiagCtxt, Session};
 use rustc_span::Symbol;
 
 use mordant::BASELINE_WRITE_ENV;
-use mordant::protocol::{CONFIG_ENV, FACTS_ENV, LIST_ARG};
+use mordant::proof;
+use mordant::protocol::{
+    CONFIG_ENV, FACTS_ENV, LIST_ARG, PROOF_ENV, PROOF_SMT_ENV, PROOF_SOLVER_ENV,
+    PROOF_UNPUBLISHED_ENV, REGISTER_TOOL,
+};
 
 /// Extra rustc flags for the linted crates only, split on whitespace:
 /// `MORDANT_RUSTFLAGS="-D warnings"`. `RUSTFLAGS` would also rebuild every
@@ -54,11 +66,61 @@ fn main() -> ExitCode {
             print_lints();
             return ExitCode::SUCCESS;
         }
-        // A workspace wrapper gets rustc's path first; run as rustc, it does not.
-        if args.get(1).map(Path::new).and_then(Path::file_stem) == Some("rustc".as_ref()) {
+        let reads_as_shipped = args.get(1).is_some_and(|it| it == proof::PLAIN_ARG);
+        if reads_as_shipped {
             args.remove(1);
         }
-        if is_info_query(&args) {
+        // Under `prove` this wraps every compilation, and cargo passes its path again for a member.
+        let is_member = take_program(&mut args, "mordant-driver");
+        // A workspace wrapper gets rustc's path first; run as rustc, it does not.
+        take_program(&mut args, "rustc");
+        if reads_as_shipped {
+            proof::watch();
+            rustc_driver::compiler_entrypoint(&args, &mut ShippedCallbacks);
+        } else if env::var_os(PROOF_ENV).is_some() && is_started_by_build_script() {
+            // It tests what the compiler accepts, and has to get the answer of a normal build.
+            args.extend(proof::flags_for_probe(&args));
+            rustc_driver::compiler_entrypoint(&args, &mut PlainCallbacks);
+        } else if env::var_os(PROOF_ENV).is_some() {
+            proof::watch();
+            // Cargo passes a long command line as `@file`.
+            let expanded = rustc_driver::args::arg_expand_all(&early_dcx, &args[1..]);
+            args.splice(1.., expanded);
+            // Build scripts and proc macros are compiled for the host, without `--target`.
+            let ships = args.iter().any(|it| it.starts_with("--target"));
+            if ships {
+                args.extend(proof::flags_that_keep_mir());
+            }
+            let registers = |root: &String| {
+                root.ends_with(".rs")
+                    && fs::read_to_string(root).is_ok_and(|it| it.contains(REGISTER_TOOL))
+            };
+            let names_us = |root: &String| {
+                fs::read_to_string(root).is_ok_and(|it| it.contains("tool(mordant"))
+            };
+            if ships && !is_member && args.iter().any(|it| registers(it) && names_us(it)) {
+                early_dcx.early_fatal("`prove` only checks attributes in workspace members");
+            }
+            let reads_clauses = ships && is_member && args.iter().any(registers);
+            let is_library = (args.windows(2)).any(|it| it[0] == "--crate-type" && it[1] == "lib");
+            let mut callbacks = if !args.iter().any(|it| it.ends_with(".rs")) {
+                ProofCallbacks::Nothing
+            } else if reads_clauses {
+                args.extend(proof::flags_that_read_clauses());
+                ProofCallbacks::Prove
+            } else if ships {
+                args.extend(proof::flags_that_check_callers(is_member));
+                ProofCallbacks::CheckCallers { is_member }
+            } else {
+                // A library is proved where it is compiled for the target.
+                let may_register = is_member && is_library;
+                ProofCallbacks::RecordHostCrate { may_register }
+            };
+            rustc_driver::compiler_entrypoint(&args, &mut callbacks);
+            if is_member && ships && callbacks != ProofCallbacks::Nothing {
+                early_dcx.early_fatal("the compiler stopped before anything was checked");
+            }
+        } else if is_info_query(&args) {
             rustc_driver::compiler_entrypoint(&args, &mut PlainCallbacks);
         } else {
             args.push(LINTING_CFG.to_string());
@@ -75,6 +137,19 @@ fn main() -> ExitCode {
         }
         ExitCode::SUCCESS
     })
+}
+
+fn is_started_by_build_script() -> bool {
+    env::var_os("NUM_JOBS").is_some() && env::var_os("CARGO_CRATE_NAME").is_none()
+}
+
+/// Removes the first argument if it is the path of `program`.
+fn take_program(args: &mut Vec<String>, program: &str) -> bool {
+    let is_first = args.get(1).map(Path::new).and_then(Path::file_stem) == Some(program.as_ref());
+    if is_first {
+        args.remove(1);
+    }
+    is_first
 }
 
 fn print_lints() {
@@ -117,6 +192,96 @@ struct PlainCallbacks;
 
 impl rustc_driver::Callbacks for PlainCallbacks {}
 
+/// What is left to do for the crate.
+#[derive(PartialEq)]
+enum ProofCallbacks {
+    Prove,
+    CheckCallers { is_member: bool },
+    RecordHostCrate { may_register: bool },
+    Nothing,
+}
+
+impl ProofCallbacks {
+    fn run(self, tcx: TyCtxt<'_>) {
+        match self {
+            ProofCallbacks::Prove => proof::check(tcx),
+            ProofCallbacks::CheckCallers { is_member } => proof::check_callers(tcx, is_member),
+            ProofCallbacks::RecordHostCrate { .. } => proof::record_host_crate(tcx),
+            ProofCallbacks::Nothing => {}
+        }
+    }
+}
+
+impl rustc_driver::Callbacks for ProofCallbacks {
+    fn config(&mut self, config: &mut interface::Config) {
+        if *self == Self::Prove {
+            config.file_loader = Some(Box::new(proof::Loader));
+        }
+        // Neither flags nor `#[optimize]` may turn on more MIR passes.
+        (config.opts.unstable_opts.mir_enable_passes).retain(|(_, is_on)| !is_on);
+        config.override_queries = Some(|_, providers| {
+            providers.queries.codegen_fn_attrs = |tcx, def| CodegenFnAttrs {
+                optimize: OptimizeAttr::Default,
+                ..(DEFAULT_QUERY_PROVIDERS.queries.codegen_fn_attrs)(tcx, def)
+            };
+        });
+    }
+
+    fn after_crate_root_parsing(
+        &mut self,
+        _: &interface::Compiler,
+        krate: &mut rustc_ast::Crate,
+    ) -> Compilation {
+        if *self == Self::Prove {
+            proof::unregister_tool(krate);
+        }
+        Compilation::Continue
+    }
+
+    fn after_expansion(&mut self, _: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
+        if let Self::CheckCallers { .. }
+        | Self::RecordHostCrate {
+            may_register: false,
+        } = self
+        {
+            proof::refuse_tool(tcx);
+        }
+        if let Self::Prove | Self::CheckCallers { is_member: true } = self {
+            proof::check_environment(tcx);
+        }
+        // Last, because it adds to the variables that `check_environment` looks at.
+        track_state(tcx.sess);
+        proof::analyze(tcx);
+        Compilation::Continue
+    }
+
+    fn after_analysis(&mut self, _: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
+        mem::replace(self, Self::Nothing).run(tcx);
+        Compilation::Continue
+    }
+}
+
+struct ShippedCallbacks;
+
+impl rustc_driver::Callbacks for ShippedCallbacks {
+    /// Must not replace the outputs or the incremental cache of the parent run.
+    fn config(&mut self, config: &mut interface::Config) {
+        config.opts.output_types = OutputTypes::new(&[(OutputType::Metadata, None)]);
+        config.opts.incremental = None;
+    }
+
+    fn after_expansion(&mut self, _: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
+        proof::print_attributes(tcx);
+        proof::analyze(tcx);
+        Compilation::Continue
+    }
+
+    fn after_analysis(&mut self, _: &interface::Compiler, tcx: TyCtxt<'_>) -> Compilation {
+        proof::print_normal_build(tcx);
+        Compilation::Stop
+    }
+}
+
 struct MordantCallbacks;
 
 impl rustc_driver::Callbacks for MordantCallbacks {
@@ -151,14 +316,25 @@ impl rustc_driver::Callbacks for MordantCallbacks {
 /// read: cargo replayed the warnings weighed against the old one.
 fn track_state(sess: &Session) {
     let mut env_depinfo = sess.env_depinfo.borrow_mut();
-    for var in [CONFIG_ENV, RUSTFLAGS_ENV, FACTS_ENV, BASELINE_WRITE_ENV] {
+    for var in [
+        CONFIG_ENV,
+        RUSTFLAGS_ENV,
+        FACTS_ENV,
+        BASELINE_WRITE_ENV,
+        PROOF_ENV,
+        PROOF_SMT_ENV,
+        PROOF_SOLVER_ENV,
+        PROOF_UNPUBLISHED_ENV,
+    ] {
         env_depinfo.insert((
             Symbol::intern(var),
             env::var(var).ok().map(|value| Symbol::intern(&value)),
         ));
     }
     let mut file_depinfo = sess.file_depinfo.borrow_mut();
-    for file in [env::current_exe().ok(), mordant::baseline_path()] {
+    let solver = env::var_os(PROOF_ENV).and(env::var_os(PROOF_SOLVER_ENV));
+    let solver = solver.map(PathBuf::from);
+    for file in [env::current_exe().ok(), mordant::baseline_path(), solver] {
         if let Some(file) = file.as_deref().and_then(Path::to_str) {
             file_depinfo.insert(Symbol::intern(file));
         }

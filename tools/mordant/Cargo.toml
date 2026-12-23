@@ -9,7 +9,7 @@ publish = false
 
 # Links the compiler's own crates, so it stays out of the workspace that it lints.
 [workspace]
-members = ["world"]
+members = ["attributes", "ghost", "model", "prove", "world"]
 
 [lints.rust]
 # `mordant-driver` sets `--cfg mordant` while it lints, and a plain `cargo build`
@@ -21,6 +21,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mordant)'] }
 [dependencies]
 annotate-snippets = "0.12"
 clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "ab650f430a436892e88820e2058d6b987961812c" }
+mordant_prove = { path = "prove" }
 mordant_world = { path = "world" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -738,6 +738,13 @@ struct Shifter {
 }
 
 impl Shifter {
+    #[mordant::ensures(match result {
+        Ok(shifted) if value == 0 => shifted == 0,
+        Ok(shifted) => range_min <= value && value <= range_max
+            && int(shifted) == int(value) + int(amount),
+        Err(_) => value != 0
+            && (value < range_min || value > range_max || int(value) + int(amount) > 0xffff_ffff),
+    })]
     fn do_(value: u64, amount: u64, range_min: u64, range_max: u64) -> Result<u32, MachoError> {
         if value == 0 {
             return Ok(0);
@@ -757,6 +764,14 @@ impl Shifter {
     }
 
     #[inline]
+    #[mordant::ensures(match result {
+        Ok(()) if old(*field) == 0 => *field == 0,
+        Ok(()) => int(*field) == int(old(*field)) + int(self.amount),
+        Err(_) => *field == old(*field),
+    })]
+    #[mordant::ensures(result.is_ok() == (old(*field) == 0 || int(self.start) <= int(old(*field))
+        && int(old(*field)) <= int(self.linkedit_fileoff) + int(self.linkedit_filesize)
+        && int(old(*field)) + int(self.amount) <= 0xffff_ffff))]
     fn shift_one(&self, field: &mut u32) -> Result<(), MachoError> {
         *field = Self::do_(
             *field as u64,

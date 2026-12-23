@@ -1,0 +1,323 @@
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:46:9
+   |
+LL |     let _t = Receipt::new();
+   |         ^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+   = note: `#[warn(not_ended)]` on by default
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:49:9
+   |
+LL |     let t = Receipt::new();
+   |         ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:55:9
+   |
+LL |     let t = Receipt::new();
+   |         ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:60:5
+   |
+LL |     drop(Receipt::new())
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:63:5
+   |
+LL |     std::mem::forget(Receipt::new())
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:66:5
+   |
+LL |     sink(Receipt::new())
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:69:9
+   |
+LL |     let _o = Some(Receipt::new());
+   |         ^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this drops it
+  --> $DIR/not_ended.rs:74:1
+   |
+LL | }
+   | ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:76:5
+   |
+LL |     v.clear()
+   |     ^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:79:9
+   |
+LL |     let h = Holder {
+   |         ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this writes over it
+  --> $DIR/not_ended.rs:86:5
+   |
+LL |     *slot = Receipt::new();
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this writes over it
+  --> $DIR/not_ended.rs:90:5
+   |
+LL |     t = Receipt::new();
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:95:9
+   |
+LL |     let _f = move || t.end();
+   |         ^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this hides it in a trait object
+  --> $DIR/not_ended.rs:98:38
+   |
+LL |     let _b: Box<dyn std::any::Any> = Box::new(Receipt::new());
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this drops it
+  --> $DIR/not_ended.rs:103:1
+   |
+LL | }
+   | ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:104:21
+   |
+LL | pub fn bad_none_arm(o: Option<Receipt>) -> bool {
+   |                     ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this function can let it go
+  --> $DIR/not_ended.rs:167:26
+   |
+LL |     let f: fn(Receipt) = drop;
+   |                          ^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:174:5
+   |
+LL |     run(Receipt::new(), drop)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:176:19
+   |
+LL | pub fn bad_second(p: (Receipt, Receipt)) -> u32 {
+   |                   ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this drops it
+  --> $DIR/not_ended.rs:182:1
+   |
+LL | }
+   | ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:184:5
+   |
+LL |     Box::leak(Box::new(Receipt::new()));
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this writes over it
+  --> $DIR/not_ended.rs:187:5
+   |
+LL |     *slot = Receipt::none();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and the destructor leaves it in this field
+  --> $DIR/not_ended.rs:190:5
+   |
+LL |     t: Receipt,
+   |     ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:213:5
+   |
+LL |     o.map(drop);
+   |     ^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:216:12
+   |
+LL |     o.map(|_t| 1)
+   |            ^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:219:5
+   |
+LL |     r.ok()
+   |     ^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and the destructor leaves it in this field
+  --> $DIR/not_ended.rs:228:5
+   |
+LL |     t: Receipt,
+   |     ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:237:9
+   |
+LL |     let mut t = Receipt::none();
+   |         ^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this drops it
+  --> $DIR/not_ended.rs:247:44
+   |
+LL | pub fn bad_list(_list: Option<Box<Node>>) {}
+   |                                            ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:250:9
+   |
+LL |     let _s = Slot(Some(Receipt::new()));
+   |         ^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:254:5
+   |
+LL |     o.map(move |n| n + t.end())
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:258:5
+   |
+LL |     call(Receipt::new())
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:264:18
+   |
+LL | pub fn bad_inner(o: (Named, u32)) -> String {
+   |                  ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:267:17
+   |
+LL | pub fn bad_half(o: Option<(Receipt, Receipt)>) {
+   |                 ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:278:18
+   |
+LL | pub fn bad_array(pair: [Receipt; 2]) -> u32 {
+   |                  ^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this writes over it
+  --> $DIR/not_ended.rs:287:5
+   |
+LL |     h.t = Receipt::new();
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this is left behind on some path
+  --> $DIR/not_ended.rs:296:9
+   |
+LL |     let _t = Receipt::default();
+   |         ^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:302:5
+   |
+LL |     in_closure(Some(Receipt::new()))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this drops it
+  --> $DIR/not_ended.rs:330:37
+   |
+LL | pub fn bad_ticket(_t: own::Ticket) {}
+   |                                     ^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: a value has to be ended, and this call can let it go
+  --> $DIR/not_ended.rs:375:5
+   |
+LL |     Sink(Receipt::new()).finish(Receipt::new())
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: call a method that takes it by value on every path, or hand it on
+
+warning: 40 warnings emitted
+

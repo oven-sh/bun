@@ -5,10 +5,13 @@
 extern crate rustc_abi;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
+extern crate rustc_const_eval;
 extern crate rustc_data_structures;
 extern crate rustc_errors;
 extern crate rustc_hir;
 extern crate rustc_index;
+extern crate rustc_infer;
+extern crate rustc_lexer;
 extern crate rustc_lint;
 extern crate rustc_metadata;
 extern crate rustc_middle;
@@ -17,6 +20,8 @@ extern crate rustc_parse;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
+extern crate rustc_target;
+extern crate rustc_trait_selection;
 
 use rustc_data_structures::sync;
 use rustc_structures::LintName;
@@ -57,6 +62,7 @@ mod parallel_params;
 mod parallel_vecs;
 mod param_wider_than_callers;
 mod pointer_origin;
+pub mod proof;
 pub mod protocol;
 mod return_wider_than_body;
 mod runtime_typestate;
@@ -69,6 +75,7 @@ mod stale_panic_message;
 mod stale_safety_comment;
 mod stringified_error;
 mod stringly_error;
+mod trusted_without_proof;
 mod tuple_wants_struct;
 mod unchecked_construction;
 mod unchecked_input_len;
@@ -377,6 +384,7 @@ fn register(
     r.add(true, move || freed_while_borrowed::FreedWhileBorrowed {
         config,
     });
+    r.add(true, || trusted_without_proof::TrustedWithoutProof);
     r.add(true, TupleWantsStruct::default);
     r.add(true, padded_option::PaddedOption::default);
     r.add(true, || InterchangeableAliases);

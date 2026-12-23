@@ -1,0 +1,2 @@
+[bun_lint_eslint]
+"result_let_go:src/lint/eslint/rules/camelcase.rs" = 1

@@ -29,6 +29,7 @@ use crate::stale_baseline::Stale;
 
 mod over_baseline;
 mod printer;
+mod prove;
 mod report;
 mod stale_baseline;
 mod unused_pub;
@@ -46,6 +47,7 @@ const USAGE: &str = "\
 Run mordant's lints over a cargo workspace.
 
 Usage: cargo mordant [--fix] [<cargo check options>]
+       cargo mordant prove [<cargo check options>]
 
 Options:
       --fix      Run `cargo fix` instead of `cargo check`, applying the fixes
@@ -64,6 +66,9 @@ Every other option goes to `cargo check` as written: `--workspace`,
 `--all-targets`, `-p <package>`, `--keep-going` and so on. `unused_pub`
 counts a use from every target the run builds, so pass `--all-targets` for
 what tests, benches and examples use to count.
+
+`prove` proves the `#[mordant::..]` attributes with z3, which MORDANT_Z3 names
+if it is not in the PATH. With no `-p` it takes each member that registers the tool.
 
 The two baseline options take what the run does not build for gone, so give
 them every `--target` and feature that the baseline covers.
@@ -94,6 +99,7 @@ struct Package {
 
 #[derive(serde::Deserialize)]
 struct Target {
+    name: String,
     kind: Vec<String>,
     src_path: PathBuf,
     #[serde(rename = "required-features", default)]
@@ -106,6 +112,8 @@ struct Dependency {
     name: String,
     /// Set for a path dependency, which is how one member names another.
     path: Option<PathBuf>,
+    /// The version requirement, `*` if the manifest has none.
+    req: String,
     /// `dev`, `build`, or unset.
     kind: Option<String>,
 }
@@ -277,7 +285,7 @@ fn main() -> ExitCode {
         args.retain(|a| a != flag);
         args.len() < before
     };
-    let subcommand = if take("--fix") { "fix" } else { "check" };
+    let fixes = take("--fix");
     let stale = match (take("--deny-stale-baseline"), take("--lower-baseline")) {
         (_, true) => Stale::Lower,
         (true, false) => Stale::Deny,
@@ -316,6 +324,17 @@ fn main() -> ExitCode {
     let Some(meta) = metadata(&cargo, option_value(&args, "--manifest-path")) else {
         return fail("could not read the workspace from `cargo metadata`");
     };
+    if args.first().is_some_and(|a| a == "prove") {
+        if fixes || stale != Stale::Ignore {
+            return fail("`prove` runs no lint, so it has nothing to fix and no baseline");
+        }
+        let tools = prove::Toolchain {
+            cargo: &cargo,
+            rustc: &rustc,
+            driver: &driver,
+        };
+        return prove::run(&tools, &meta, args.split_off(1));
+    }
     // The text to hand the compilations, unless they inherit it.
     let config = if env::var_os(protocol::CONFIG_ENV).is_some() {
         None
@@ -337,7 +356,7 @@ fn main() -> ExitCode {
     let facts = meta.target_directory.join("mordant").join("unused_pub");
 
     let mut command = Command::new(&cargo);
-    command.arg(subcommand);
+    command.arg(if fixes { "fix" } else { "check" });
     if option_value(&args, "--target-dir").is_none() {
         command
             .arg("--target-dir")

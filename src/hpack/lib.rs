@@ -1,4 +1,6 @@
 //! HPACK, the header compression of HTTP/2 (RFC 7541). Parts derive from ls-hpack (LICENSE.md).
+#![feature(register_tool)]
+#![register_tool(mordant)]
 #![forbid(unsafe_code)]
 // Header blocks come from anywhere and a panic aborts the process.
 #![deny(

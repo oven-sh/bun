@@ -19,6 +19,7 @@ pub use reach::Reach;
 pub(crate) use sites::is_fn_trait;
 use sites::{Action, Carriers, Cell, Site, Sites};
 pub(crate) use types::{parts, tys_in};
+pub(crate) use unseen::borrows;
 use values::Value;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

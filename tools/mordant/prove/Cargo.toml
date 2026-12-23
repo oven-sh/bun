@@ -1,0 +1,10 @@
+[package]
+name = "mordant_prove"
+version = "0.1.0"
+description = "Turns functions and their attributes into z3 queries"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mordant)'] }

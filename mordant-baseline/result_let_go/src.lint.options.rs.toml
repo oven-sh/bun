@@ -1,0 +1,2 @@
+[bun_lint]
+"result_let_go:src/lint/options.rs" = 1

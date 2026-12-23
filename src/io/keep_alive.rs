@@ -20,6 +20,8 @@ enum Status {
 
 impl KeepAlive {
     #[inline]
+    #[mordant::ensures(self.status.get() == old(self.status.get()))]
+    #[mordant::ensures(result == (self.status.get() == Status::Active))]
     pub fn is_active(&self) -> bool {
         self.status.get() == Status::Active
     }

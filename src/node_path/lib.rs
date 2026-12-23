@@ -2,6 +2,8 @@
 //! (src/runtime/node/path.rs) and the paths of `bun lint` and `bun fmt` are these.
 
 #![feature(adt_const_params)]
+#![feature(register_tool, stmt_expr_attributes)]
+#![register_tool(mordant)]
 
 mod tidy;
 pub use tidy::{

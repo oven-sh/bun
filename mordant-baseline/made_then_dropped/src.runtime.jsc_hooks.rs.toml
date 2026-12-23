@@ -1,0 +1,2 @@
+[bun_runtime]
+"made_then_dropped:src/runtime/jsc_hooks.rs" = 1

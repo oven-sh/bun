@@ -197,6 +197,14 @@ pub fn unparsed_rest(mut buffer: Vec<u8>, parsed: usize) -> Vec<u8> {
 }
 
 /// The payload range between the Pad Length octet and the padding (§6.1). `pad_length` is the payload's first octet.
+#[mordant::ensures(match result {
+    Ok(range) if header.flags & 0x8 == 0 => range.start == 0 && range.end == header.length as usize,
+    Ok(range) => range.start == 1
+        && pad_length.is_some_and(|pad| int(range.end) + int(pad) == int(header.length))
+        && range.start <= range.end,
+    Err(_) => header.flags & 0x8 != 0
+        && pad_length.is_none_or(|pad| u32::from(pad) >= header.length),
+})]
 pub fn unpadded_range(
     header: &FrameHeader,
     pad_length: Option<u8>,

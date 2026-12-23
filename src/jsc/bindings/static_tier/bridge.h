@@ -1414,6 +1414,14 @@ BINDING(expectRealms) { return JSC::AOT::setStaticStackLimit(realm->vm(), state.
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
 // See anchor_tied.
 OUTLINE void note_source(void) { if (!BRIDGE.keeps_wrappers && !std::exchange(BRIDGE.may_tie, true)) hold_all(); }
+// Takes an object with a static id. False if that is no wrapper.
+BINDING(anchorWrapper) {
+  JSObject* o = JSC::asObject(ARGUMENT(0));
+  anchor_wrapper(o);
+  JSValue id = static_id(o);
+  auto found = id.isNumber() ? BRIDGE.anchored.find(table_key(id.asNumber())) : BRIDGE.anchored.end();
+  return JSC::jsBoolean(found != BRIDGE.anchored.end() && found->value.get() == o);
+}
 // Returns whether wrappers outlast the engine's own collections.
 BINDING(anchorTied) { return anchor_tied(), JSC::jsBoolean(BRIDGE.keeps_wrappers || BRIDGE.may_tie); }
 // Takes `own_tables`, which have to stay alive.

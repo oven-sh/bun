@@ -1474,7 +1474,7 @@ function bridge(roots, units, open) {
   if (open) for (const f of [WeakMap.prototype.set, WeakSet.prototype.add]) addWeakUser(f);
   // An entry must not go when its key's wrapper is collected.
   const pinned = new Set();
-  const pin = o => (isStatic(o) && pinned.add(o), o);
+  const pin = o => (isStatic(o) && !binding.anchorWrapper(o) && pinned.add(o), o);
   // prettier-ignore
   const adapters = new Map([
     [WeakMap, class WeakMap extends globalThis.WeakMap { set(key, value) { return super.set(pin(key), value); } }],

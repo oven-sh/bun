@@ -459,6 +459,7 @@ When passing an existing `Terminal` object:
 1. The returned object contains a `success` property that indicates whether the process exited with a zero exit code.
 2. The `stdout` and `stderr` properties are instances of `Buffer` instead of `ReadableStream`.
 3. There is no `stdin` property. Use `Bun.spawn` to incrementally write to the subprocess's input stream.
+4. When a child exits without a signal, `Bun.spawnSync()` omits `signalCode`, so reading it returns `undefined`. With `Bun.spawn()`, `proc.signalCode` is `null` after `await proc.exited`.
 
 ```ts
 const proc = Bun.spawnSync(["echo", "hello"]);

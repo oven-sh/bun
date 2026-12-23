@@ -1,5 +1,5 @@
 use super::module_items::{ModuleItems, finish_file};
-use bun_ast::{ImportRecord, Loc, Ref, Stmt, StmtData, StmtTag, flags};
+use bun_ast::{ExprTag, G, ImportRecord, Loc, Ref, Stmt, StmtData, StmtTag, flags};
 use bun_core::StackCheck;
 use bun_react_compiler::{AddedImport, CompiledFunction, ObservedSymbol, SymbolOrigin};
 use bun_sema::atom::{Atom, Interner};
@@ -13,12 +13,32 @@ use bun_sema::session::Arena;
 use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-#[derive(Debug)]
-pub(super) struct UnsupportedNode(pub &'static str);
+#[derive(Copy, Clone)]
+pub(crate) enum UnsupportedNode {
+    Expression(ExprTag),
+    Statement(StmtTag),
+    Property(G::PropertyKind),
+    Nesting,
+    ImportRecord,
+    TypeScriptParameter,
+    Using,
+    SymbolWithoutName,
+    FunctionAtUnknownPosition,
+}
 
 impl UnsupportedNode {
-    pub(super) fn statement(tag: StmtTag) -> UnsupportedNode {
-        UnsupportedNode(tag.into())
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            UnsupportedNode::Expression(tag) => tag.into(),
+            UnsupportedNode::Statement(tag) => tag.into(),
+            UnsupportedNode::Property(kind) => kind.into(),
+            UnsupportedNode::Nesting => "nesting",
+            UnsupportedNode::ImportRecord => "import record",
+            UnsupportedNode::TypeScriptParameter => "TypeScript parameter",
+            UnsupportedNode::Using => "using",
+            UnsupportedNode::SymbolWithoutName => "symbol without a name",
+            UnsupportedNode::FunctionAtUnknownPosition => "function at an unknown position",
+        }
     }
 }
 
@@ -327,7 +347,7 @@ impl<'a, 's> TreeWriter<'a, 's> {
             body = self.file.list(&statements);
         }
         if self.function.has_unknown_symbol {
-            return Err(UnsupportedNode("symbol without a name"));
+            return Err(UnsupportedNode::SymbolWithoutName);
         }
         self.add_body_start(function);
         let is_async = compiled.flags.contains(flags::Function::IsAsync);
@@ -487,7 +507,7 @@ impl<'a, 's> TreeWriter<'a, 's> {
         outlined_from: FnId,
     ) -> Written<Option<StmtId>> {
         let StmtData::SFunction(outlined) = &statement.data else {
-            return Err(UnsupportedNode::statement(statement.data.tag()));
+            return Err(UnsupportedNode::Statement(statement.data.tag()));
         };
         let declaration = self.write_function_declaration(&outlined.func, statement.loc)?;
         match self.find_place_around(outlined_from) {

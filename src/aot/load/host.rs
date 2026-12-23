@@ -44,7 +44,8 @@ use crate::builtins::table::{RuntimeModule, object_replacing_namespace};
 use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
-    FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
+    FileDiagnostic, InternalError, LoadMessages, Refusal, log_diagnostic, range_of_node,
+    syntax_errors_of,
 };
 use crate::load::builtin_uses::{self, BuiltinUseInput};
 use crate::load::bun_run_parser::{ReadText, find_text_read_differently, parses_in_bun_run};
@@ -91,8 +92,7 @@ use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
 use crate::load::source_provider::{ModuleName, SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
-    FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
-    parsed_source_mut,
+    FileWithQuery, ParsedSource, PluginModuleName, SourceKind, parsed_source_mut,
 };
 use crate::load::stores_to_exports;
 use crate::load::test_runner_names;
@@ -104,28 +104,25 @@ use crate::statistics::{Stage, StepClock};
 
 const BUNDLE_MODULE: &[u8] = b"bun:bundle";
 const EMPTY_MODULE: &[u8] = b"export {};";
-const JSON_PARSE_ERROR: &[u8] = b"JSON Parse error: Unable to parse JSON string";
 const PAGE_NOT_NAMED_AS_ONE: &[u8] = b"export default undefined;\n\
     throw new Error(\"bun test --aot imports an HTML page only from a file that is named as one, like page.html\");\n";
 const EXTENSIONS_OF_ENTRY_POINT_SOURCES: [&[u8]; 7] =
     [b"ts", b"tsx", b"jsx", b"mjs", b"mts", b"cjs", b"cts"];
 
-fn describe_parse_failure(hir: &hir::File<'_>, text: &[u8]) -> Option<Vec<u8>> {
+fn describe_parse_failure(hir: &hir::File<'_>, text: &[u8]) -> Option<Refusal> {
     let types_in_javascript = || {
         let mut diagnostics = hir.diagnostics.iter();
         diagnostics.find(|it| it.kind == hir::DiagnosticKind::Js)
     };
     let first = syntax_errors_of(hir).next().or_else(types_in_javascript)?;
-    let mut sentence = Vec::new();
-    if let Some((_, template)) = bun_sema::messages::message(first.code) {
-        bun_sema::messages::format(&mut sentence, template, &first.args);
-    }
     let before = &text[..text.len().min(first.start as usize)];
     let line = bun_core::strings::count_char(before, b'\n') + 1;
     let bytes_of_line = before.iter().rev().take_while(|&&byte| byte != b'\n');
     let column = bytes_of_line.count() + 1;
-    sentence.extend_from_slice(format!(" ({line}:{column})").as_bytes());
-    Some(sentence)
+    Some(Refusal::EarlyError {
+        error: first.clone(),
+        at: (line as u32, column as u32),
+    })
 }
 
 fn ask_by_syntax<'r, 's>(
@@ -1044,9 +1041,9 @@ impl<'a> LoadHost<'a> {
             Some(HostLoaderKind::Loader(loader)) => return loader,
             Some(HostLoaderKind::ByName) => {}
             None => {
-                let path = BStr::new(to_native(path));
-                let message = format!("unknown host loader {} for {path}", loader.0);
-                (self.input.messages).report_internal_error(message.into_bytes());
+                let path = path.to_vec();
+                let error = InternalError::UnknownHostLoader { loader, path };
+                (self.input.messages).report_internal_error(error);
             }
         }
         loader_by_name(path)
@@ -2192,8 +2189,8 @@ impl CodeHost for LoadHost<'_> {
                 return parsed;
             }
             let failure = match text.iter().all(u8::is_ascii_whitespace) {
-                true => JSON_PARSE_ERROR_FOR_BLANK_TEXT,
-                false => JSON_PARSE_ERROR,
+                true => Refusal::BlankJson,
+                false => Refusal::InvalidJson,
             };
             let empty_module_options = CompileParseOptions {
                 path,
@@ -2209,7 +2206,7 @@ impl CodeHost for LoadHost<'_> {
                 host_values: &[],
                 payload: Some(Box::new(ParsedSource {
                     plugin_module,
-                    parse_failure: is_refused_by_json_parse.then(|| failure.to_vec()),
+                    parse_failure: is_refused_by_json_parse.then_some(failure),
                     refused_at: is_blank_json_of_executable
                         .then(|| (Loader::Json, bun_ast::Location::default())),
                     byte_count: text.len(),

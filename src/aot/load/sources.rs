@@ -21,7 +21,7 @@ pub(crate) use self::freeze::{
 };
 use crate::builtins::id::BuiltinId;
 use crate::builtins::{Resolved, ResolvedBuiltins, RuntimeFunction, RuntimeModule, table};
-use crate::diagnostics::{FileDiagnostic, LoadMessages};
+use crate::diagnostics::{FileDiagnostic, LoadMessages, Refusal};
 use crate::load::contents::FileContents;
 use crate::load::contents::load_names::NamedModule;
 use crate::load::module_paths::compute_display_path;
@@ -84,8 +84,6 @@ pub(crate) struct FileWithQuery {
     pub query: Box<[u8]>,
 }
 
-pub(crate) const JSON_PARSE_ERROR_FOR_BLANK_TEXT: &[u8] = b"JSON Parse error: Unexpected EOF";
-
 pub(crate) struct ParsedSource {
     pub kind: SourceKind,
     pub loader: Loader,
@@ -94,7 +92,7 @@ pub(crate) struct ParsedSource {
     pub web_assembly: Option<Vec<u8>>,
     pub has_compiled_components: bool,
     pub depends_on_more_than_source: bool,
-    pub parse_failure: Option<Vec<u8>>,
+    pub parse_failure: Option<Refusal>,
     pub refused_at: Option<(Loader, Location)>,
     pub said_where_type_is_written: Option<LoadMessages>,
     pub is_language_assumed: bool,

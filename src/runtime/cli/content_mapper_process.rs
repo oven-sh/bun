@@ -24,7 +24,8 @@ use bun_io::{
 };
 use bun_ptr::AliasableBox;
 use bun_sema_driver::host::{
-    Call, CallError, Connection, Json, Mapper, Transport, receive_from_content_mapper, to_native,
+    Call, CallError, Connection, Json, Mapper, RequestError, StartError, Transport,
+    receive_from_content_mapper, to_native,
 };
 use bun_spawn::SpawnResultExt as _;
 use bun_spawn::{ProcessExit, ProcessExitKind, ProcessHandle, SpawnOptions, Status, Stdio};
@@ -141,15 +142,15 @@ impl Programs {
             connection: Connection::default(),
         });
         programs.push(Arc::clone(&program));
-        if let Err(detail) = self.start_io_thread() {
-            program.connection.end(CallError::NotStarted { detail });
+        if let Err(error) = self.start_io_thread() {
+            program.connection.end(NotStarted::Thread(error).into());
         } else if !self.send(Command::Start(Arc::clone(&program))) {
             program.connection.end(closed());
         }
         program
     }
 
-    fn start_io_thread(&self) -> Result<(), Vec<u8>> {
+    fn start_io_thread(&self) -> std::io::Result<()> {
         let mut io_thread = self.io_thread.lock();
         // After `close`, `send` refuses the command.
         if io_thread.is_some() || self.inbox.0.lock().is_closed {
@@ -157,10 +158,7 @@ impl Programs {
         }
         let inbox = Arc::clone(&self.inbox.0);
         let builder = std::thread::Builder::new().name("ContentMappers".to_owned());
-        match builder.spawn(move || run_io_thread(&inbox)) {
-            Ok(handle) => *io_thread = Some(handle),
-            Err(error) => return Err(error.to_string().into_bytes()),
-        }
+        *io_thread = Some(builder.spawn(move || run_io_thread(&inbox))?);
         Ok(())
     }
 }
@@ -214,8 +212,50 @@ impl Drop for Programs {
 }
 
 fn closed() -> CallError {
-    CallError::Failed {
-        detail: b"ipc: connection closed".to_vec(),
+    CallError::Failed(RequestError::Closed)
+}
+
+#[derive(Debug)]
+enum NotStarted {
+    Thread(std::io::Error),
+    NotInPath,
+    PermissionDenied,
+    NoSuchFile,
+    NulInArgument,
+    Exec {
+        executable: Vec<u8>,
+        error: bun_sys::Error,
+    },
+    Spawn {
+        executable: Vec<u8>,
+        error: bun_spawn::Error,
+    },
+    Pipe(bun_sys::Error),
+}
+
+impl StartError for NotStarted {
+    fn message(&self, command: &[u8]) -> Vec<u8> {
+        let exec = |name: &[u8], why: &[u8]| [b"fork/exec ", name, b": ", why].concat();
+        match self {
+            NotStarted::Thread(error) => error.to_string().into_bytes(),
+            NotStarted::NotInPath => {
+                let variable: &[u8] = if cfg!(windows) { b"%PATH%" } else { b"$PATH" };
+                let not_found = b"\": executable file not found in ";
+                [b"exec: \"", command, not_found, variable].concat()
+            }
+            NotStarted::PermissionDenied => exec(command, b"permission denied"),
+            NotStarted::NoSuchFile => exec(command, b"no such file or directory"),
+            NotStarted::NulInArgument => exec(command, b"invalid argument"),
+            NotStarted::Exec { executable, error } => exec(executable, error.name()),
+            NotStarted::Spawn { executable, error } => exec(executable, error.name().as_bytes()),
+            NotStarted::Pipe(error) => [b"pipe: ", error.name()].concat(),
+        }
+    }
+}
+
+impl From<NotStarted> for CallError {
+    fn from(error: NotStarted) -> CallError {
+        CallError::NotStarted(Arc::new(error))
     }
 }
 
@@ -292,8 +332,8 @@ impl Child {
     fn start(program: Arc<Program>, event_loop: EventLoopHandle) -> Option<AliasableBox<Child>> {
         match Child::spawn(&program) {
             Ok(spawned) => Some(Child::adopt(program, event_loop, spawned)),
-            Err(detail) => {
-                program.connection.end(CallError::NotStarted { detail });
+            Err(error) => {
+                program.connection.end(error.into());
                 None
             }
         }
@@ -301,7 +341,7 @@ impl Child {
 
     /// No shell is involved: the arguments are passed as they are declared. The program runs in its package's
     /// directory with this process's environment, and shares its standard error.
-    fn spawn(program: &Program) -> Result<bun_spawn::SpawnResult, Vec<u8>> {
+    fn spawn(program: &Program) -> Result<bun_spawn::SpawnResult, NotStarted> {
         let directory = to_native(&program.directory);
         let name = program.argv.first().map_or(&b""[..], |it| &it[..]);
         let search_path = bun_core::env_var::PATH.get().unwrap_or_default();
@@ -313,21 +353,17 @@ impl Child {
         };
         let Some(executable) = found else {
             if bun_core::strings::index_of_any(name, b"/\\").is_none() {
-                let variable: &[u8] = if cfg!(windows) { b"%PATH%" } else { b"$PATH" };
-                let not_found = b"\": executable file not found in ";
-                return Err([b"exec: \"", name, not_found, variable].concat());
+                return Err(NotStarted::NotInPath);
             }
             let path = bun_paths::Path::resolve(&[directory, name]);
-            let why: &[u8] = match bun_sys::exists(&path) {
-                true => b": permission denied",
-                false => b": no such file or directory",
-            };
-            return Err([b"fork/exec ", name, why].concat());
+            return Err(match bun_sys::exists(&path) {
+                true => NotStarted::PermissionDenied,
+                false => NotStarted::NoSuchFile,
+            });
         };
-        let has_nul = || [b"fork/exec ", name, b": invalid argument"].concat();
         let mut arguments = Vec::new();
         for argument in program.argv.iter().skip(1) {
-            arguments.push(CString::new(&argument[..]).map_err(|_| has_nul())?);
+            arguments.push(CString::new(&argument[..]).map_err(|_| NotStarted::NulInArgument)?);
         }
         let arguments = arguments.iter().map(|it| ZStr::from_cstr(it));
         let argv: Vec<&ZStr> = core::iter::once(executable).chain(arguments).collect();
@@ -341,11 +377,11 @@ impl Child {
             linux_pdeathsig: Some(bun_sys::SignalCode::SIGKILL.0),
             ..Default::default()
         };
-        let describe = |why: &[u8]| [b"fork/exec ", executable.as_bytes(), b": ", why].concat();
+        let executable = executable.as_bytes().to_vec();
         match bun_spawn::spawn_process_z(&options, &argv, None) {
             Ok(Ok(spawned)) => Ok(spawned),
-            Ok(Err(error)) => Err(describe(error.name())),
-            Err(error) => Err(describe(error.name().as_bytes())),
+            Ok(Err(error)) => Err(NotStarted::Exec { executable, error }),
+            Err(error) => Err(NotStarted::Spawn { executable, error }),
         }
     }
 
@@ -383,8 +419,7 @@ impl Child {
             exit.dispatch(&rusage);
         }
         if let Err(error) = started {
-            let detail = [b"pipe: ", error.name()].concat();
-            child.connection().end(CallError::NotStarted { detail });
+            child.connection().end(NotStarted::Pipe(error).into());
             child.kill();
         }
         child

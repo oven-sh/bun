@@ -8,16 +8,12 @@ use bun_sema::hir::{
 use bun_sema::node::NodeData;
 
 use super::edges::Construct;
-use crate::diagnostics::{Int32Flow, Int32FlowValue, range_of_node};
+use crate::diagnostics::{Int32Flow, Int32FlowSubject, Int32FlowValue, range_of_node};
 use crate::ir::{DeclaredType, FunctionKey, PositionFlags};
 use crate::lower::{CheckerTypeId, FileLowering, FunctionLowering};
 
 fn concat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
-}
-
-fn quoted(name: &[u8]) -> Vec<u8> {
-    concat(&[b"'", name, b"'"])
 }
 
 fn parenthesized(text: &[u8]) -> Vec<u8> {
@@ -98,11 +94,10 @@ fn function_name<'p>(
     None
 }
 
-fn property_text(name: &[u8], owner: Option<Vec<u8>>) -> Vec<u8> {
-    let property = concat(&[b"Property ", &quoted(name)]);
-    match owner.filter(|owner| !owner.is_empty()) {
-        Some(owner) => concat(&[&property, b" of ", &quoted(&owner)]),
-        None => property,
+fn property_subject(name: &[u8], owner: Option<Vec<u8>>) -> Int32FlowSubject {
+    Int32FlowSubject::Property {
+        name: name.to_vec(),
+        owner: owner.filter(|owner| !owner.is_empty()),
     }
 }
 
@@ -115,18 +110,21 @@ fn type_name(file: &mut FileLowering<'_, '_, '_, '_>, ty: CheckerTypeId) -> Opti
     Some(file.queries.type_text(ty))
 }
 
-fn binding_text(file: &FileLowering<'_, '_, '_, '_>, symbol: SymbolId) -> Vec<u8> {
+fn binding_subject(file: &FileLowering<'_, '_, '_, '_>, symbol: SymbolId) -> Int32FlowSubject {
     let bound = file.bound;
     let declared = bound.symbol(symbol);
     if let Some(&Decl::Param(pattern)) = declared.decls.first()
         && let PatParent::Param(parameter) = bound.pat_parent[pattern.idx()]
     {
-        return file.own_parameter_text(parameter);
+        return file.own_parameter_subject(parameter);
     }
-    quoted(name_text(file, declared.name))
+    Int32FlowSubject::Named(name_text(file, declared.name).to_vec())
 }
 
-fn class_field_text(file: &FileLowering<'_, '_, '_, '_>, member: MemberId) -> Option<Vec<u8>> {
+fn class_field_subject(
+    file: &FileLowering<'_, '_, '_, '_>,
+    member: MemberId,
+) -> Option<Int32FlowSubject> {
     let (PropKey::Name(name) | PropKey::Private(name)) = file.hir[member].key else {
         return None;
     };
@@ -135,7 +133,7 @@ fn class_field_text(file: &FileLowering<'_, '_, '_, '_>, member: MemberId) -> Op
         class: file.bound.member_class(member)?,
     };
     let owner = class_name(file, class).map(<[u8]>::to_vec);
-    Some(property_text(name_text(file, name), owner))
+    Some(property_subject(name_text(file, name), owner))
 }
 
 fn text_of<'p>(file: &FileLowering<'_, '_, 'p, '_>, expression: ExprId) -> &'p [u8] {
@@ -155,36 +153,31 @@ fn is_any(file: &mut FileLowering<'_, '_, '_, '_>, expression: ExprId) -> bool {
 }
 
 impl FileLowering<'_, '_, '_, '_> {
-    fn parameter_text(&self, function: FunctionRef, parameter: ParamId) -> Vec<u8> {
+    fn parameter_subject(&self, function: FunctionRef, parameter: ParamId) -> Int32FlowSubject {
         let hir = self.queries.files().hir(function.file);
-        let label = match hir[hir[parameter].pat].kind {
-            PatKind::Ident(name) => Some(quoted(name_text(self, name))),
+        let mut parameters = hir[function.function].params.iter();
+        let function = function_name(self, function).map(<[u8]>::to_vec);
+        match hir[hir[parameter].pat].kind {
+            PatKind::Ident(name) => Int32FlowSubject::Parameter {
+                name: name_text(self, name).to_vec(),
+                function,
+            },
             PatKind::Missing | PatKind::Object(_) | PatKind::Array(_) => {
-                let mut parameters = hir[function.function].params.iter();
-                let position = parameters.position(|other| other == parameter);
-                position.map(|position| (position + 1).to_string().into_bytes())
+                let index = parameters.position(|other| other == parameter);
+                Int32FlowSubject::ParameterWithoutName { index, function }
             }
-        };
-        let mut text = b"Parameter".to_vec();
-        if let Some(label) = label {
-            text.push(b' ');
-            text.extend(label);
         }
-        if let Some(name) = function_name(self, function) {
-            text.extend(concat(&[b" of ", &quoted(name)]));
-        }
-        text
     }
 
-    fn own_parameter_text(&self, parameter: ParamId) -> Vec<u8> {
+    fn own_parameter_subject(&self, parameter: ParamId) -> Int32FlowSubject {
         let function = FunctionRef {
             file: self.file,
             function: self.bound.param_fn[parameter.idx()],
         };
-        self.parameter_text(function, parameter)
+        self.parameter_subject(function, parameter)
     }
 
-    fn member_text(&mut self, access: ExprId) -> Option<Vec<u8>> {
+    fn member_subject(&mut self, access: ExprId) -> Option<Int32FlowSubject> {
         let (object, key) = self.hir.member_key(access)?;
         let name = match key {
             MemberKey::Name(name) | MemberKey::PrivateName(name) => name,
@@ -194,10 +187,10 @@ impl FileLowering<'_, '_, '_, '_> {
             Ok(ty) => type_name(self, ty),
             Err(_) => None,
         };
-        Some(property_text(name_text(self, name), owner))
+        Some(property_subject(name_text(self, name), owner))
     }
 
-    fn literal_property_text(&mut self, value: ExprId) -> Option<Vec<u8>> {
+    fn literal_property_subject(&mut self, value: ExprId) -> Option<Int32FlowSubject> {
         let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
             return None;
         };
@@ -209,54 +202,54 @@ impl FileLowering<'_, '_, '_, '_> {
             Ok(Some(ty)) => type_name(self, ty),
             Ok(None) | Err(_) => None,
         };
-        Some(property_text(name_text(self, name), owner))
+        Some(property_subject(name_text(self, name), owner))
     }
 
-    fn result_text(&self, function: FunctionKey) -> Vec<u8> {
+    fn result_subject(&self, function: FunctionKey) -> Int32FlowSubject {
         let name = match function {
             FunctionKey::Source(function) => function_name(self, function),
             _ => None,
         };
-        match name {
-            Some(name) => concat(&[b"The return value of ", &quoted(name)]),
-            None => b"The return value".to_vec(),
-        }
+        let function = name.map(<[u8]>::to_vec);
+        Int32FlowSubject::Result { function }
     }
 
-    fn assignment_target_text(&mut self, target: ExprId) -> Option<Vec<u8>> {
+    fn assignment_target_subject(&mut self, target: ExprId) -> Option<Int32FlowSubject> {
         match self.hir[target].kind {
-            ExprKind::Ident(_) => Some(quoted(text_of(self, target))),
-            _ => self.member_text(target),
+            ExprKind::Ident(_) => Some(Int32FlowSubject::Named(text_of(self, target).to_vec())),
+            _ => self.member_subject(target),
         }
     }
 
-    fn text_of_position_around(&mut self, stored: ExprId) -> Option<Vec<u8>> {
+    fn subject_around(&mut self, stored: ExprId) -> Option<Int32FlowSubject> {
         match self.hir[stored].kind {
             ExprKind::Assign {
                 op: Some(_),
                 target,
                 ..
-            } => return self.assignment_target_text(target),
+            } => return self.assignment_target_subject(target),
             ExprKind::Unary {
                 op: UnOp::PreInc | UnOp::PostInc | UnOp::PreDec | UnOp::PostDec,
                 operand,
-            } => return self.assignment_target_text(operand),
+            } => return self.assignment_target_subject(operand),
             _ => {}
         }
         match self.bound.parent_of_expr(stored) {
             Parent::VarInit(variable) => match self.hir[self.hir[variable].pat].kind {
-                PatKind::Ident(name) => Some(quoted(name_text(self, name))),
+                PatKind::Ident(name) => {
+                    Some(Int32FlowSubject::Named(name_text(self, name).to_vec()))
+                }
                 PatKind::Missing | PatKind::Object(_) | PatKind::Array(_) => None,
             },
-            Parent::ParamDefault(parameter) => Some(self.own_parameter_text(parameter)),
-            Parent::MemberInit(member) => class_field_text(self, member),
-            Parent::Prop(_) => self.literal_property_text(stored),
+            Parent::ParamDefault(parameter) => Some(self.own_parameter_subject(parameter)),
+            Parent::MemberInit(member) => class_field_subject(self, member),
+            Parent::Prop(_) => self.literal_property_subject(stored),
             Parent::Expr(parent) => match self.hir[parent].kind {
                 ExprKind::Assign {
                     op: None,
                     target,
                     value,
-                } if value == stored => self.assignment_target_text(target),
+                } if value == stored => self.assignment_target_subject(target),
                 _ => None,
             },
             _ => None,
@@ -423,7 +416,7 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
-    fn add_int32_flow(&mut self, position: u32, subject: Vec<u8>, value: Int32FlowValue) {
+    fn add_int32_flow(&mut self, position: u32, subject: Int32FlowSubject, value: Int32FlowValue) {
         let file = self.file;
         self.diagnostics.add_int32_flow(Int32Flow {
             file,
@@ -450,12 +443,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let at = self.position();
         let subject = match construct {
-            Construct::Assertion => Some(b"This expression".to_vec()),
+            Construct::Assertion => Some(Int32FlowSubject::Assertion),
             Construct::Flow | Construct::CallResult(_) | Construct::InstantiatedCallResult => {
-                self.file.text_of_position_around(stored)
+                self.file.subject_around(stored)
             }
         };
-        let subject = subject.unwrap_or_else(|| b"The value".to_vec());
+        let subject = subject.unwrap_or(Int32FlowSubject::Value);
         let value = self.file.describe_flowing_expression(stored);
         self.file.add_int32_flow(at, subject, value);
     }
@@ -469,7 +462,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return;
         };
         let at = self.position();
-        let subject = self.file.result_text(self.key);
+        let subject = self.file.result_subject(self.key);
         let value = self.file.describe_flowing_expression(returned);
         self.file.add_int32_flow(at, subject, value);
     }
@@ -484,7 +477,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return;
         }
         let at = self.position();
-        let subject = binding_text(self.file, symbol);
+        let subject = binding_subject(self.file, symbol);
         let value = match stored {
             Some(stored) => self.file.describe_flowing_expression(stored),
             None => {
@@ -505,7 +498,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return;
         }
         let at = self.position();
-        let Some(subject) = self.file.member_text(access) else {
+        let Some(subject) = self.file.member_subject(access) else {
             return;
         };
         let value = match stored {
@@ -530,7 +523,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let Some(parameter) = parameters.iter().nth(index) else {
             return;
         };
-        let subject = self.file.parameter_text(callee, parameter);
+        let subject = self.file.parameter_subject(callee, parameter);
         let value = match stored {
             Some(stored) => self.file.describe_flowing_expression(stored),
             None => Int32FlowValue::SpreadArgument,

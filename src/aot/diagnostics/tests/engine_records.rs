@@ -1,7 +1,7 @@
 use bun_ast::{Kind, Log};
 
 use super::super::Diagnostics;
-use super::super::engine_records::{internal_error_text, package_with_slow_code};
+use super::super::engine_records::package_with_slow_code;
 use super::{describe, kinds_and_texts, text, written};
 use crate::diagnostic_codes::Code;
 use crate::engine::{
@@ -111,11 +111,9 @@ fn written_record(kind: UserDiagnosticKind, location: SourceLocation) -> Log {
 fn internal_text(record: &InternalErrorRecord, engine_text: &str) -> String {
     let texts = texts();
     let mut locator = ModuleLocator::new(&texts);
-    text(&internal_error_text(
-        record,
-        engine_text.as_bytes(),
-        &mut locator,
-    ))
+    let mut diagnostics = Diagnostics::new();
+    diagnostics.add_internal_error_record(record, engine_text.as_bytes(), &mut locator);
+    text(&diagnostics.internal_errors[0].message())
 }
 
 fn add_at_witness(code: Code, arguments: &[&[u8]], location: SourceLocation) -> Diagnostics {

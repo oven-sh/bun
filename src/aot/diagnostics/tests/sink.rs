@@ -14,6 +14,7 @@ use super::super::{
 use super::{checker_error, describe, file_named, kinds_and_texts, text, with_effect, written};
 use crate::compile::testing::with_project_view;
 use crate::diagnostic_codes::Code;
+use crate::ir::generated::InternalErrorKind;
 use crate::statistics::Stage;
 
 const TWO_FILES: [(&str, &str); 2] = [
@@ -87,11 +88,16 @@ fn notes_without_location_print_after_located_messages() {
 #[test]
 fn internal_errors_print_last_and_once() {
     let mut diagnostics = Diagnostics::new();
-    for index in (0..25).rev() {
-        diagnostics.report_internal_error(Stage::LinkAndEmit, format!("{index:02}").into_bytes());
+    let kind = InternalErrorKind::UseNotDominated;
+    for index in (0..25).rev().chain([0]) {
+        diagnostics.add_internal_error(InternalError::Engine {
+            kind,
+            said_by_engine: format!("{index:02}").into_bytes(),
+            position: None,
+        });
     }
-    diagnostics.report_internal_error(Stage::LinkAndEmit, b"00".to_vec());
-    diagnostics.report_internal_error(Stage::Load, b"zz".to_vec());
+    let path = b"zz".to_vec();
+    diagnostics.add_internal_error(InternalError::LoadedAsCode { path });
     diagnostics.add(None, Diagnostic::new(Code::MacrosDisabled, None, &[]));
     assert!(diagnostics.has_errors());
     assert!(diagnostics.has_internal_errors());
@@ -101,10 +107,13 @@ fn internal_errors_print_last_and_once() {
     assert_eq!(printed.len(), 1 + 26);
     assert_eq!(log.errors.get() as usize, 1 + 26);
     assert_eq!(printed[0].1, "TS100053: Macros are disabled");
-    assert_eq!(printed[1].1, "internal compiler error (Load): zz");
-    assert_eq!(printed[2].1, "internal compiler error (LinkAndEmit): 00");
-    assert_eq!(printed[3].1, "internal compiler error (LinkAndEmit): 01");
-    assert_eq!(printed[26].1, "internal compiler error (LinkAndEmit): 24");
+    let of_load = "internal compiler error (Load): zz was loaded as code";
+    assert_eq!(printed[1].1, of_load);
+    let stage = kind.stage().name();
+    let of_engine = |text| format!("internal compiler error ({stage}): UseNotDominated: {text}");
+    assert_eq!(printed[2].1, of_engine("00"));
+    assert_eq!(printed[3].1, of_engine("01"));
+    assert_eq!(printed[26].1, of_engine("24"));
     let msgs = log.msgs.take();
     assert!(msgs[1].notes.is_empty());
     assert_eq!(msgs[26].notes[0].text.as_ref(), BUG_REPORT_REQUEST);
@@ -114,16 +123,14 @@ fn internal_errors_print_last_and_once() {
 fn internal_error_alone_fails_build() {
     let mut diagnostics = Diagnostics::new();
     assert!(!diagnostics.has_errors());
-    diagnostics.add_internal_error(InternalError {
-        stage: Stage::Any,
-        message: b"broken".to_vec(),
-    });
+    diagnostics.add_internal_error(InternalError::NeitherImageNorError);
     assert!(diagnostics.has_errors());
     assert_eq!(
         kinds_and_texts(&written(diagnostics)),
         [(
             Kind::Err,
-            "internal compiler error (Any): broken".to_string()
+            "internal compiler error (Any): the engine returned neither an image nor an error"
+                .to_string()
         )]
     );
 }
@@ -198,7 +205,8 @@ fn with_log_keeps_strings_of_finished_calls() {
 fn load_messages_carry_diagnostics_and_internal_errors() {
     let messages = LoadMessages::default();
     messages.with_log(|log| log_diagnostic(log, Code::MacrosDisabled, &[]));
-    messages.report_internal_error(b"no such loader".to_vec());
+    let path = b"a.ts".to_vec();
+    messages.report_internal_error(InternalError::NoPayload { path });
     let mut diagnostics = Diagnostics::new();
     diagnostics.add_load_messages(&messages);
     assert!(diagnostics.has_internal_errors());
@@ -208,7 +216,7 @@ fn load_messages_carry_diagnostics_and_internal_errors() {
             (Kind::Err, "TS100053: Macros are disabled".to_string()),
             (
                 Kind::Err,
-                "internal compiler error (Load): no such loader".to_string()
+                "internal compiler error (Load): no payload for a.ts".to_string()
             ),
         ]
     );
@@ -333,9 +341,9 @@ fn errors_found_at_load_are_taken_and_others_stay() {
             let end = start;
             buffer.report(code, Span { file, start, end }, &[argument]);
         }
-        let sentence = buffer.take_errors_found_at_load(view);
+        let refusal = buffer.take_errors_found_at_load(view);
         assert_eq!(
-            sentence.as_deref().map(text),
+            refusal.map(|it| text(&it.message())),
             Some("Invalid regular expression: missing ) (2:7)".to_string())
         );
         assert_eq!(codes_in(&buffer), [Code::ModuleNotFound]);
@@ -356,7 +364,7 @@ fn warnings_alone_give_no_error_found_at_load() {
             severity: Severity::Warning,
             ..Diagnostic::new(Code::AmbiguousExport, Some(span), &[b"x"])
         });
-        assert_eq!(buffer.take_errors_found_at_load(view), None);
+        assert!(buffer.take_errors_found_at_load(view).is_none());
         assert_eq!(
             codes_in(&buffer),
             [Code::ShadowRealmIsAbsent, Code::AmbiguousExport]

@@ -16,9 +16,10 @@ use bun_sema_driver::{
 };
 use bun_sort::SharedSort;
 
-use super::sink::{append_location, to_driver_diagnostic, to_log_message};
+use super::sink::{to_driver_diagnostic, to_log_message};
 use super::{
-    Diagnostic, Diagnostics, ProgramView, Severity, Span, SpanLocator, new_driver_diagnostic,
+    Diagnostic, Diagnostics, InternalError, ProgramView, Refusal, Severity, Span, SpanLocator,
+    new_driver_diagnostic,
 };
 use crate::builtins::table;
 use crate::diagnostic_codes::Code;
@@ -93,13 +94,13 @@ impl Diagnostics {
                     continue;
                 }
                 Effect::InternalError => {
-                    let mut message = format!("TS{}: ", diagnostic.code).into_bytes();
-                    message.extend_from_slice(&diagnostic.text);
-                    if !diagnostic.path.is_empty() {
-                        let path = to_native(&diagnostic.path);
-                        append_location(&mut message, path, diagnostic.line, diagnostic.column);
-                    }
-                    self.report_internal_error(stage, message);
+                    let path = &diagnostic.path;
+                    self.add_internal_error(InternalError::Diagnostic {
+                        stage,
+                        shown_path: (!path.is_empty()).then(|| to_native(path).to_vec()),
+                        diagnostic: Box::new(diagnostic),
+                        source: Vec::new(),
+                    });
                     continue;
                 }
             };
@@ -107,6 +108,12 @@ impl Diagnostics {
                 log_message(&diagnostic).expect("the driver drops suggestions and messages");
             message.kind = kind;
             self.add_message(diagnostic.code, message);
+            if let (2307, [specifier]) = (diagnostic.code, &diagnostic.args[..])
+                && diagnostic.message_chain.is_empty()
+                && let Some(added) = self.entries.last_mut()
+            {
+                added.module_not_found = Some(specifier.clone());
+            }
         }
     }
 
@@ -186,9 +193,9 @@ impl Diagnostics {
                 } => continue,
                 ModuleFailureKind::NotAProgram { .. } => {
                     let source = parsed_source(view.files(), failure.importer);
-                    let reason = source.and_then(|source| source.parse_failure.as_deref());
+                    let reason = source.and_then(|source| source.parse_failure.as_ref());
                     let path = module_name(view, ModuleRef::File(failure.importer));
-                    let reason = reason.unwrap_or_default();
+                    let reason = &reason.map(Refusal::message).unwrap_or_default();
                     match source.and_then(|source| source.refused_at.as_ref()) {
                         Some((loader, _)) => {
                             let kind = type_attribute_of(*loader).as_bytes();
@@ -214,14 +221,11 @@ impl Diagnostics {
             let code = diagnostic.code;
             self.add_with_locator(Some(&mut locator), diagnostic);
             if let ModuleFailureKind::UnresolvedAtLoad { specifier, .. } = failure.kind
-                && let Some((_, template)) = messages::message(2307)
                 && let Some(added) = self.entries.last()
                 && added.key.4 == code.number()
             {
-                let mut text = b"TS2307: ".to_vec();
-                messages::format(&mut text, template, &[atoms.bytes(specifier)]);
                 let file = added.key.1.clone();
-                self.missing_at_load.insert((file, text));
+                (self.missing_at_load).insert((file, atoms.bytes(specifier).into()));
             }
         }
     }
@@ -267,8 +271,7 @@ impl Diagnostics {
                     None
                 }
                 IncompleteBecause::OutOfStack { .. } => {
-                    let message = file.message(path);
-                    self.report_internal_error(Stage::Check, message);
+                    self.add_internal_error(InternalError::NotFullyChecked(file.clone()));
                     continue;
                 }
             };
@@ -358,15 +361,16 @@ pub(crate) fn syntax_errors_of<'a>(hir: &'a File<'_>) -> impl Iterator<Item = &'
 pub(crate) fn describe_first_fold_error(
     view: ProgramView<'_, '_>,
     file: FileId,
-) -> Option<Vec<u8>> {
+) -> Option<Refusal> {
     let files = view.files();
     let first = files.analysis(file).errors.first()?;
     let diagnostic = fold_error_diagnostic(files.hir(file), &files.atoms, file, first);
     let located = to_driver_diagnostic(Some(&mut SpanLocator::new(view)), &diagnostic);
-    let mut sentence = located.text;
-    let position = format!(" ({}:{})", located.line, located.column);
-    sentence.extend_from_slice(position.as_bytes());
-    Some(sentence)
+    Some(Refusal::Compiler {
+        code: diagnostic.code,
+        arguments: diagnostic.arguments,
+        at: Some((located.line, located.column)),
+    })
 }
 
 pub(super) fn fold_error_diagnostic(

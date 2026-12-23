@@ -1,5 +1,6 @@
 use bun_ast::runtime::ReactCompilerMode;
 use bun_ast::{Loader, Log};
+use bun_react_compiler::diagnostics::{CompilerDiagnostic, ErrorCategory};
 use bun_sema::hir::{ExprTag, FnBody};
 use bun_sema::hir_from_data::{DataValue, HostValue};
 use bun_sema::resolve::TreeChange;
@@ -12,7 +13,7 @@ use super::{
 use crate::compile::testing::default_settings;
 use crate::diagnostics::{Diagnostics, LoadMessages};
 use crate::load::react_compiler::names_bound_again::find_name_bound_elsewhere;
-use crate::load::react_compiler::{ReactCompiler, may_hold_component_or_hook};
+use crate::load::react_compiler::{ReactCompiler, UnsupportedNode, may_hold_component_or_hook};
 use crate::load::source_provider::WithoutServices;
 
 struct NodeShapes {
@@ -258,12 +259,14 @@ fn rule_violation_leaves_the_function_as_written() {
 fn generation_error_is_a_build_error() {
     let messages = LoadMessages::default();
     let compiler = ReactCompiler::new(ReactCompilerMode::Client, &WithoutServices, &messages);
-    compiler.report_compiler_error("Invalid type configuration for module", MAIN_PATH);
+    let reason = "Invalid type configuration for module";
+    let error = CompilerDiagnostic::new(ErrorCategory::Config, reason, None);
+    compiler.report_compiler_error(&error.into(), MAIN_PATH);
     let (log, has_internal_errors) = write_messages(&messages);
     assert!(!has_internal_errors);
     assert_eq!((log.msgs.len(), log.errors.get()), (1, 1));
     let expected =
-        b"React Compiler: Invalid type configuration for module in \"/project/main.tsx\"";
+        b"React Compiler: Error: Invalid type configuration for module\n in \"/project/main.tsx\"";
     let msgs = log.msgs.take();
     assert_eq!(&*msgs[0].data.text, expected);
 }
@@ -272,11 +275,12 @@ fn generation_error_is_a_build_error() {
 fn unsupported_node_is_an_internal_error() {
     let messages = LoadMessages::default();
     let compiler = ReactCompiler::new(ReactCompilerMode::Client, &WithoutServices, &messages);
-    compiler.report_unsupported_node("EClass", MAIN_PATH);
+    let node = UnsupportedNode::Expression(bun_ast::ExprTag::EClass);
+    compiler.report_unsupported_node(node, MAIN_PATH);
     let (log, has_internal_errors) = write_messages(&messages);
     assert!(has_internal_errors);
     assert_eq!(log.msgs.len(), 1);
-    let expected = b"React Compiler output has a EClass node in /project/main.tsx";
+    let expected = b"React Compiler output has a e_class node in /project/main.tsx";
     let msgs = log.msgs.take();
     assert!(msgs[0].data.text.ends_with(expected));
 }

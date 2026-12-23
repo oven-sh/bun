@@ -718,21 +718,84 @@ pub struct Call<'a> {
 }
 
 /// Why a [`Call`] has no result.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum CallError {
-    /// The process couldn't be started.
-    NotStarted {
-        detail: Vec<u8>,
-    },
+    NotStarted(Arc<dyn StartError>),
     /// The process exited without answering.
     Exited {
         code: i32,
     },
     TimedOut,
-    /// The mapper answered with an error, or the connection broke.
-    Failed {
-        detail: Vec<u8>,
+    Failed(RequestError),
+}
+
+/// Why a [`Transport`] couldn't start a process.
+pub trait StartError: std::fmt::Debug + Send + Sync {
+    /// `command` is the first word of `Mapper::exec`.
+    fn message(&self, command: &[u8]) -> Vec<u8>;
+}
+
+#[derive(Clone, Debug)]
+pub enum RequestError {
+    /// `ErrConnClosed`
+    Closed,
+    ClosedBecause(ProtocolError),
+    /// The mapper answered with an error.
+    Remote {
+        code: i32,
+        #[cfg_attr(mordant, allow(stringly_error))] // What the mapper said.
+        text: Vec<u8>,
     },
+}
+
+impl RequestError {
+    fn message(&self) -> Vec<u8> {
+        match self {
+            RequestError::Closed => b"ipc: connection closed".to_vec(),
+            RequestError::ClosedBecause(cause) => {
+                [b"ipc: connection closed\n", &cause.message()[..]].concat()
+            }
+            RequestError::Remote { code, text } => {
+                [b"ipc: remote error [", &number(code)[..], b"]: ", text].concat()
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ProtocolError {
+    NoContentLength,
+    InvalidHeader { line: Vec<u8> },
+    NegativeContentLength(i64),
+    ContentLengthOutOfRange { digits: Vec<u8> },
+    ContentLengthIsNoNumber { digits: Vec<u8> },
+    InvalidMessage,
+}
+
+impl ProtocolError {
+    fn message(&self) -> Vec<u8> {
+        let invalid = &b"jsonrpc: invalid content length: "[..];
+        let unparsed = |digits: &[u8], why: &[u8]| {
+            let parsing = b"parse error: strconv.ParseInt: parsing ";
+            [invalid, parsing, &go_quoted(digits)[..], b": ", why].concat()
+        };
+        match self {
+            ProtocolError::NoContentLength => b"jsonrpc: no content length".to_vec(),
+            ProtocolError::InvalidHeader { line } => {
+                [b"jsonrpc: invalid header: ", &go_quoted(line)[..]].concat()
+            }
+            ProtocolError::NegativeContentLength(length) => {
+                [invalid, b"negative value ", &number(length)[..]].concat()
+            }
+            ProtocolError::ContentLengthOutOfRange { digits } => {
+                unparsed(digits, b"value out of range")
+            }
+            ProtocolError::ContentLengthIsNoNumber { digits } => {
+                unparsed(digits, b"invalid syntax")
+            }
+            ProtocolError::InvalidMessage => b"jsonrpc: invalid message".to_vec(),
+        }
+    }
 }
 
 /// The connection to the mappers' processes.
@@ -778,8 +841,8 @@ impl FrameDecoder {
     }
 
     /// Returns the next complete message, or `None` if more bytes are needed. The buffer only grows by the bytes that
-    /// arrive, whatever length a header announces. An error is the text of the original's error.
-    fn next(&mut self) -> Result<Option<&[u8]>, Vec<u8>> {
+    /// arrive, whatever length a header announces.
+    fn next(&mut self) -> Result<Option<&[u8]>, ProtocolError> {
         while self.reading == FramePart::Header {
             let from = self.searched.max(self.consumed);
             let Some(found) = strings::index_of_char_usize(&self.buffer[from..], b'\n') else {
@@ -790,13 +853,14 @@ impl FrameDecoder {
             self.consumed += line.len();
             if line == b"\r\n" {
                 if self.content_length == 0 {
-                    return Err(b"jsonrpc: no content length".to_vec());
+                    return Err(ProtocolError::NoContentLength);
                 }
                 self.reading = FramePart::Message;
                 break;
             }
             let Some(colon) = strings::index_of_char_usize(line, b':') else {
-                return Err([b"jsonrpc: invalid header: ", &go_quoted(line)[..]].concat());
+                let line = line.to_vec();
+                return Err(ProtocolError::InvalidHeader { line });
             };
             if &line[..colon] == b"Content-Length" {
                 self.content_length = parse_content_length(line[colon + 1..].trim_ascii())?;
@@ -813,22 +877,19 @@ impl FrameDecoder {
 }
 
 /// `strconv.ParseInt`, and the errors of `jsonrpc.Reader.Read` about it.
-fn parse_content_length(digits: &[u8]) -> Result<u64, Vec<u8>> {
+fn parse_content_length(digits: &[u8]) -> Result<u64, ProtocolError> {
     use std::num::IntErrorKind::{NegOverflow, PosOverflow};
-    let invalid = &b"jsonrpc: invalid content length: "[..];
     let parsed = str::from_utf8(digits).map(str::parse::<i64>);
-    let why: &[u8] = match parsed {
-        Ok(Ok(length)) => {
-            let negative = || [invalid, b"negative value ", &number(length)[..]].concat();
-            return u64::try_from(length).map_err(|_| negative());
-        }
+    if let Ok(Ok(length)) = parsed {
+        return u64::try_from(length).map_err(|_| ProtocolError::NegativeContentLength(length));
+    }
+    let digits = digits.to_vec();
+    Err(match parsed {
         Ok(Err(error)) if matches!(error.kind(), PosOverflow | NegOverflow) => {
-            b"value out of range"
+            ProtocolError::ContentLengthOutOfRange { digits }
         }
-        _ => b"invalid syntax",
-    };
-    let parsing = b"parse error: strconv.ParseInt: parsing ";
-    Err([invalid, parsing, &go_quoted(digits)[..], b": ", why].concat())
+        _ => ProtocolError::ContentLengthIsNoNumber { digits },
+    })
 }
 
 /// Go's `%q`
@@ -986,12 +1047,10 @@ impl Connection {
             });
             self.has_changed.notify_all();
             if handled.is_err() {
-                break b"jsonrpc: invalid message".to_vec();
+                break ProtocolError::InvalidMessage;
             }
         };
-        let terminal = CallError::Failed {
-            detail: [b"ipc: connection closed\n", &cause[..]].concat(),
-        };
+        let terminal = CallError::Failed(RequestError::ClosedBecause(cause));
         self.end(terminal.clone());
         Err(terminal)
     }
@@ -1003,11 +1062,8 @@ impl Connection {
     }
 }
 
-/// `ErrConnClosed`
 fn closed() -> CallError {
-    CallError::Failed {
-        detail: b"ipc: connection closed".to_vec(),
-    }
+    CallError::Failed(RequestError::Closed)
 }
 
 /// What `AsyncConn.Run` does with one message. A reply, if the message needs one, is added to `replies`.
@@ -1026,10 +1082,10 @@ fn handle_message(
     let error = match fields.get(b"error") {
         Some(error) => {
             let error = Fields::of(error)?;
-            let (code, text) = (error.int32(b"code")?, error.string(b"message")?);
-            Some(CallError::Failed {
-                detail: [b"ipc: remote error [", &number(code)[..], b"]: ", text].concat(),
-            })
+            Some(CallError::Failed(RequestError::Remote {
+                code: error.int32(b"code")?,
+                text: error.string(b"message")?.to_vec(),
+            }))
         }
         None => None,
     };
@@ -1081,13 +1137,19 @@ enum PositionEncoding {
 }
 
 /// `InitializeError`
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum InitializeError {
-    ProcessStart { command: Vec<u8>, detail: Vec<u8> },
-    ProcessExit { code: i32 },
+    ProcessStart {
+        command: Vec<u8>,
+        error: Arc<dyn StartError>,
+    },
+    ProcessExit {
+        code: i32,
+    },
     NoResponse,
-    InvalidResponse { detail: &'static [u8] },
-    Request { detail: Vec<u8> },
+    EmptyResponse,
+    MalformedResponse,
+    Request(RequestError),
     PositionEncoding(Vec<u8>),
     EmptyDiagnosticSource,
     ReservedDiagnosticSource(Vec<u8>),
@@ -1115,7 +1177,7 @@ pub enum DirectiveErrorKind {
 }
 
 /// `TransformError`, `spanmap.MappingError` and `SupplementalFileCollisionError`
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum TransformError {
     Initialize(InitializeError),
     Project(ProjectError),
@@ -1150,15 +1212,22 @@ impl InitializeError {
     fn problem(&self, label: &[u8]) -> Problem {
         let problem = Problem::new(18099, &[label], ConfigLocation::Nowhere);
         match self {
-            InitializeError::ProcessStart { command, detail } => {
-                problem.with(1, 18100, &[command, detail])
+            InitializeError::ProcessStart { command, error } => {
+                problem.with(1, 18100, &[command, &error.message(command)])
             }
             InitializeError::ProcessExit { code } => problem.with(1, 18101, &[&number(code)]),
             InitializeError::NoResponse => {
                 problem.with(1, 18102, &[&number(INITIALIZE_TIMEOUT_SECONDS)])
             }
-            InitializeError::InvalidResponse { detail } => problem.with(1, 18103, &[detail]),
-            InitializeError::Request { detail } => problem.with(1, 18104, &[detail]),
+            InitializeError::EmptyResponse => {
+                problem.with(1, 18103, &[b"jsontext: unexpected EOF"])
+            }
+            InitializeError::MalformedResponse => problem.with(
+                1,
+                18103,
+                &[b"it isn't an object with the expected properties"],
+            ),
+            InitializeError::Request(error) => problem.with(1, 18104, &[&error.message()]),
             InitializeError::PositionEncoding(encoding) => problem.with(1, 18087, &[encoding]),
             InitializeError::EmptyDiagnosticSource => problem.with(1, 18088, &[]),
             InitializeError::ReservedDiagnosticSource(source) => problem.with(1, 18089, &[source]),
@@ -1381,24 +1450,19 @@ impl Processes {
             )]),
         });
         let response = response.map_err(|error| match error {
-            CallError::NotStarted { detail } => InitializeError::ProcessStart {
+            CallError::NotStarted(error) => InitializeError::ProcessStart {
                 command: mapper.exec.first().cloned().unwrap_or_default(),
-                detail,
+                error,
             },
             CallError::Exited { code } => InitializeError::ProcessExit { code },
             CallError::TimedOut => InitializeError::NoResponse,
-            CallError::Failed { detail } => InitializeError::Request { detail },
+            CallError::Failed(error) => InitializeError::Request(error),
         })?;
-        let response = response.ok_or(InitializeError::InvalidResponse {
-            detail: b"jsontext: unexpected EOF",
-        })?;
-        let invalid = InitializeError::InvalidResponse {
-            detail: b"it isn't an object with the expected properties",
-        };
-        let fields = Fields::of(&response).map_err(|_| invalid.clone())?;
-        let encoding = fields.string(b"positionEncoding");
-        let encoding = encoding.map_err(|_| invalid.clone())?;
-        let source = fields.string(b"diagnosticSource").map_err(|_| invalid)?;
+        let response = response.ok_or(InitializeError::EmptyResponse)?;
+        let invalid = |Malformed| InitializeError::MalformedResponse;
+        let fields = Fields::of(&response).map_err(invalid)?;
+        let encoding = fields.string(b"positionEncoding").map_err(invalid)?;
+        let source = fields.string(b"diagnosticSource").map_err(invalid)?;
         let encoding = match encoding {
             b"utf-8" => PositionEncoding::Utf8,
             b"utf-16" => PositionEncoding::Utf16,
@@ -2281,9 +2345,9 @@ mod tests {
             let first = scope.spawn(|| processes.connection_for(&a));
             assert!(wait(&transport.a_started));
             let second = processes.connection_for(&b);
-            assert_eq!(second.map(|it| it.diagnostic_source), Ok(b"b".to_vec()));
+            assert_eq!(second.unwrap().diagnostic_source, b"b");
             let first = first.join().unwrap();
-            assert_eq!(first.map(|it| it.diagnostic_source), Ok(b"a".to_vec()));
+            assert_eq!(first.unwrap().diagnostic_source, b"a");
         });
     }
 }

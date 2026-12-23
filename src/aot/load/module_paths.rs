@@ -18,7 +18,6 @@ use crate::load::plugin_modules::ENTRY_TEXT_NAMESPACE;
 use crate::load::sources::{ModulePaths, PluginModuleName, SourceKind, parsed_source};
 use crate::module_keys::path_of_form_with_prefixes;
 use crate::options::PathOptions;
-use crate::statistics::Stage;
 use crate::test_run_loads::add_paths_read_under_queries;
 
 pub(super) fn file_ids(file_count: usize) -> impl Iterator<Item = FileId> {
@@ -470,17 +469,9 @@ fn check_unique_public_paths_of(
     let Some([first, second]) = find_files_with_one_public_path(modules) else {
         return Ok(());
     };
-    let parts: [&[u8]; 6] = [
-        b"two modules have the path ",
-        first.public_path,
-        b": ",
-        first.display_path,
-        b", ",
-        second.display_path,
-    ];
-    Err(InternalError {
-        stage: Stage::Load,
-        message: parts.concat(),
+    Err(InternalError::PublicPathShared {
+        public_path: first.public_path.to_vec(),
+        display_paths: [first, second].map(|it| it.display_path.to_vec()),
     })
 }
 
@@ -493,6 +484,7 @@ mod tests {
     use crate::load::loaders::to_host_loader_of_attribute;
     use crate::module_keys::{loader_name, path_of_form};
     use crate::options::default_loaders;
+    use crate::statistics::Stage;
 
     fn as_text() -> HostLoader {
         to_host_loader(Loader::Text, b"a.ts")
@@ -1006,10 +998,10 @@ mod tests {
         ];
         let expected = b"two modules have the path /same: /project/first.ts, /project/third.ts";
         let error = check_unique_public_paths(modules.into_iter()).unwrap_err();
-        assert!(matches!(error.stage, Stage::Load));
-        assert_eq!(error.message, expected);
+        assert!(matches!(error.stage(), Stage::Load));
+        assert_eq!(error.message(), expected);
         let error = check_unique_public_paths(modules.into_iter().rev()).unwrap_err();
-        assert_eq!(error.message, expected);
+        assert_eq!(error.message(), expected);
         assert!(check_unique_public_paths(modules.into_iter().take(2)).is_ok());
     }
 }

@@ -88,6 +88,7 @@ pub struct AotBuild {
     /// `Resolver::find_further_package_names`
     pub further_package_names: Vec<FurtherPackageName>,
     /// `CompiledProgram::refused_data`
+    #[cfg_attr(mordant, allow(stringly_error))] // Bytes of the executable.
     pub refused_data: Vec<u8>,
     pub files_for_file_system: FilesForFileSystem,
     /// Whether `AotBuildRequest::replaced_file` is a source of the program or an embedded file.

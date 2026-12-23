@@ -664,15 +664,13 @@ fn finish_marks_internal_errors() {
     let options = project.options(BUNDLED_LIBS);
     let caches = ThreadCaches::default();
     let mut build = Build::new(&options, &WithoutServices, &caches, LimitValues::for_host());
-    build.diagnostics.add_internal_error(InternalError {
-        stage: Stage::LinkAndEmit,
-        message: b"broken".to_vec(),
-    });
+    (build.diagnostics).add_internal_error(InternalError::FunctionNotPassedOn);
     let mut log = Log::init();
     let failed = expect_failure(build.finish::<()>(Err(Stage::LinkAndEmit), &mut log));
     assert_eq!(failed.stage, Stage::LinkAndEmit);
     assert!(failed.is_internal_error);
-    let message = "internal compiler error (LinkAndEmit): broken";
+    let message = "internal compiler error (LinkAndEmit): \
+        the program refers to a function that the link stage did not pass on";
     assert!(has_message(&log, Kind::Err, message));
 }
 
@@ -1755,7 +1753,8 @@ fn library_module_that_is_evaluated_without_code_is_named() {
             missing_library_modules: lacked,
             ..ResultRecords::default()
         };
-        records.with_result(|engine| describe_missing_library_modules(engine, &paths))
+        let error = records.with_result(|engine| describe_missing_library_modules(engine, &paths));
+        error.map(|it| bstr::BStr::new(&it.message()).to_string())
     };
     assert_eq!(describe(&[]), None);
 

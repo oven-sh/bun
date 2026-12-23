@@ -559,9 +559,9 @@ fn equal_public_paths_are_internal_error() {
         assert!(freeze_sources(input, &run_serially).is_ok());
         let frozen = freeze_with_entry_point_names(input, &["app.js", "app.js"]);
         let error = frozen.err().expect("both entry points are named app.js");
-        assert_eq!(error.stage, Stage::Load);
+        assert_eq!(error.stage(), Stage::Load);
         let prefix = b"two modules have the path /$bunfs/root/app.js: ";
-        assert_eq!(error.message.strip_prefix(prefix), Some(&b"a.ts, b.ts"[..]));
+        assert_eq!(error.message(), [&prefix[..], b"a.ts, b.ts"].concat());
     });
 }
 
@@ -579,9 +579,9 @@ fn projects_cannot_share_a_public_path() {
             runtime: application,
         })
         .unwrap_err();
-        assert_eq!(error.stage, Stage::Load);
+        assert_eq!(error.stage(), Stage::Load);
         let prefix = b"two modules have the path /$bunfs/root/main.ts: ";
-        assert!(error.message.starts_with(prefix));
+        assert!(error.message().starts_with(prefix));
     });
 }
 
@@ -848,8 +848,8 @@ fn compiled_file_without_payload_is_internal_error() {
         let error = freeze_sources(input, &run_serially)
             .err()
             .expect("main.ts has no payload");
-        assert_eq!(error.stage, Stage::Load);
-        assert_eq!(error.message, b"no payload for /project/main.ts");
+        assert_eq!(error.stage(), Stage::Load);
+        assert_eq!(error.message(), b"no payload for /project/main.ts");
     });
 }
 

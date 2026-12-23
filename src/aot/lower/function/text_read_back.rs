@@ -144,7 +144,36 @@ impl ChangesOfText {
 pub(super) struct Difference {
     pub start: u32,
     pub end: u32,
-    pub message: Vec<u8>,
+    mismatch: Mismatch,
+}
+
+enum Mismatch {
+    DoesNotParse { shown: Vec<u8> },
+    NotInPrintedText(What, Vec<u8>),
+    InPrintedTextAlone(What, Vec<u8>),
+    NotInKeptText(What, Vec<u8>),
+    InKeptTextAlone(What, Vec<u8>),
+}
+
+impl Difference {
+    pub(super) fn message(&self) -> Vec<u8> {
+        let (what, name, rest) = match &self.mismatch {
+            Mismatch::DoesNotParse { shown } => {
+                return [b"it does not parse: ", &shown[..]].concat();
+            }
+            Mismatch::NotInPrintedText(what, name) => (what, name, " is not in the printed text"),
+            Mismatch::InPrintedTextAlone(what, name) => {
+                let rest = " stands in the printed text and not in the tree";
+                (what, name, rest)
+            }
+            Mismatch::NotInKeptText(what, name) => (what, name, " is not in the text"),
+            Mismatch::InKeptTextAlone(what, name) => {
+                (what, name, " stands in the text and not in the tree")
+            }
+        };
+        let space: &[u8] = if name.is_empty() { b"" } else { b" " };
+        [what.describe().as_bytes(), space, name, rest.as_bytes()].concat()
+    }
 }
 
 struct Stretches(Vec<(u32, u32)>);
@@ -370,17 +399,6 @@ fn find_part_that_lacks<'a, 't: 'a>(
     })
 }
 
-fn say(part: &Part<'_>, rest: &str) -> Vec<u8> {
-    let name: &[u8] = if part.name.is_empty() { b"" } else { b" " };
-    [
-        part.what.describe().as_bytes(),
-        name,
-        part.name,
-        rest.as_bytes(),
-    ]
-    .concat()
-}
-
 type Wrapper = (&'static [u8], &'static [u8]);
 
 const WRAPPERS: [Wrapper; 3] = [(b"(", b"\n)"), (b"({", b"\n})"), (b"(class {", b"\n})")];
@@ -593,11 +611,11 @@ pub(super) fn find_difference_in_printed_functions(
         .map(|it| (it.0.start, it.1))
         .collect();
     texts.0.iter().find_map(|&(start, end)| {
-        let differs = |message: Vec<u8>| {
+        let differs = |mismatch| {
             Some(Difference {
                 start,
                 end,
-                message,
+                mismatch,
             })
         };
         let at = printed_at.get(&start)?;
@@ -606,8 +624,8 @@ pub(super) fn find_difference_in_printed_functions(
         let Some((read_back, wrapper)) = reader.read(text) else {
             let (_, wrapper) = reader_of_file.read(original)?;
             let at = reader.read_in(text, wrapper).err()?;
-            let shown = &text[at.saturating_sub(24)..text.len().min(at + 8)];
-            return differs([b"it does not parse: ", shown].concat());
+            let shown = text[at.saturating_sub(24)..text.len().min(at + 8)].to_vec();
+            return differs(Mismatch::DoesNotParse { shown });
         };
         *count_read_back += 1;
         let whole = Stretches(vec![(wrapper.0.len() as u32, u32::MAX)]);
@@ -627,7 +645,7 @@ pub(super) fn find_difference_in_printed_functions(
             return Some(Difference {
                 start: lost.start,
                 end: lost.end,
-                message: say(lost, " is not in the printed text"),
+                mismatch: Mismatch::NotInPrintedText(lost.what, lost.name.to_vec()),
             });
         }
         let has_jsx = jsx.0.iter().any(|it| start <= it.0 && it.1 <= end);
@@ -646,7 +664,7 @@ pub(super) fn find_difference_in_printed_functions(
         };
         let made = of_text.iter().filter(|part| !is_expected(part));
         let made = find_unmatched_part(made, of_tree.iter().copied())?;
-        differs(say(made, " stands in the printed text and not in the tree"))
+        differs(Mismatch::InPrintedTextAlone(made.what, made.name.to_vec()))
     })
 }
 
@@ -703,11 +721,11 @@ pub(super) fn find_difference_in_kept_texts(
     }
 
     texts.0.iter().find_map(|&(start, end)| {
-        let differs = |message: Vec<u8>| {
+        let differs = |mismatch| {
             Some(Difference {
                 start,
                 end,
-                message,
+                mismatch,
             })
         };
         let original = &hir.text[start as usize..end as usize];
@@ -719,8 +737,8 @@ pub(super) fn find_difference_in_kept_texts(
         let Some((read_back, wrapper)) = reader.read(text) else {
             let (_, wrapper) = reader_of_file.read(original)?;
             let at = reader.read_in(text, wrapper).err()?;
-            let shown = &text[at.saturating_sub(24)..text.len().min(at + 8)];
-            return differs([b"it does not parse: ", shown].concat());
+            let shown = text[at.saturating_sub(24)..text.len().min(at + 8)].to_vec();
+            return differs(Mismatch::DoesNotParse { shown });
         };
         *count_read_back += 1;
         let shift = wrapper.0.len() as u32;
@@ -739,7 +757,7 @@ pub(super) fn find_difference_in_kept_texts(
             return Some(Difference {
                 start: lost.start,
                 end: lost.end,
-                message: say(lost, " is not in the text"),
+                mismatch: Mismatch::NotInKeptText(lost.what, lost.name.to_vec()),
             });
         }
         let copied = of_text.iter().filter(|part| {
@@ -747,7 +765,7 @@ pub(super) fn find_difference_in_kept_texts(
                 && !(names_await && part.what == What::Await)
         });
         let made = find_part_that_lacks(copied, of_tree())?;
-        differs(say(made, " stands in the text and not in the tree"))
+        differs(Mismatch::InKeptTextAlone(made.what, made.name.to_vec()))
     })
 }
 
@@ -807,7 +825,7 @@ mod tests {
         let texts = vec![(start, text.len() as u32)];
         let path = path.as_bytes();
         find_difference_in_kept_texts(&hir, &atoms, &ranges, texts, changes, path, &mut 0)
-            .map(|difference| String::from_utf8(difference.message).unwrap())
+            .map(|difference| String::from_utf8(difference.message()).unwrap())
     }
 
     fn read_back_printed(written: &str, printed: &str) -> Option<String> {
@@ -841,7 +859,7 @@ mod tests {
         find_difference_in_printed_functions(
             &hir, &atoms, &ranges, &beside, changes, b"a.js", &mut 0,
         )
-        .map(|difference| String::from_utf8(difference.message).unwrap())
+        .map(|difference| String::from_utf8(difference.message()).unwrap())
     }
 
     #[test]

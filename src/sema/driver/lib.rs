@@ -2031,6 +2031,12 @@ impl Diagnostic {
         Some([source, (self.code as i32).to_string().as_bytes()].concat())
     }
 
+    /// The `{0}` of TypeScript's message. A content mapper's own error has none: its `args` hold its text.
+    fn first_argument(&self) -> Option<&[u8]> {
+        let first = self.args.first()?;
+        self.external_source.is_empty().then_some(first)
+    }
+
     /// `getDiagnosticPath`
     pub fn found_in(&self) -> &[u8] {
         self.found_at.as_ref().map_or(&self.path, |it| &it.path)
@@ -2726,19 +2732,13 @@ fn dependencies_not_installed(
         if strings::contains(&reported.path, b"/node_modules/") {
             continue;
         }
-        let before: &[u8] = match reported.code {
-            2307 => b"Cannot find module '",
-            2688 => b"Cannot find type definition file for '",
-            2882 => b"Cannot find module or type declarations for side-effect import of '",
-            _ => b"",
-        };
-        let specifier = match reported.text.strip_prefix(before) {
+        let specifier: &[u8] = match (reported.code, reported.first_argument()) {
             // `console`, `Bun`, `bun:test`
-            _ if format::is_about_bun_types(reported) => b"bun'",
-            Some(specifier) if !before.is_empty() => specifier,
+            _ if format::is_about_bun_types(reported) => b"bun",
+            // `Cannot find module`, `Cannot find type definition file`, and the same for a side-effect import
+            (2307 | 2688 | 2882, Some(specifier)) => specifier,
             _ => continue,
         };
-        let specifier = &specifier[..strings::index_of_char_usize(specifier, b'\'').unwrap_or(0)];
         if specifier.is_empty()
             || bun_sema::resolve::is_relative(specifier)
             || strings::contains_char(specifier, b':')

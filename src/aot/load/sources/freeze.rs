@@ -24,7 +24,6 @@ use crate::load::module_paths::{
 };
 use crate::load::project::{PerProject, ProjectId};
 use crate::options::{Options, PathOptions};
-use crate::statistics::Stage;
 
 pub(crate) struct FreezeInput<'a, 's> {
     pub project: ProjectId,
@@ -158,8 +157,8 @@ pub(crate) fn freeze_sources(
         let level_of = |file: FileId| find_level_above_root(files, &paths.root_directory, file);
         let lies_too_high = |file: &&FileId| level_of(**file).is_some_and(|it| it >= fixed.max(1));
         if let Some(&file) = files.compiled_files().iter().find(lies_too_high) {
-            let message = b"the folders of the executable end below this file: ";
-            return Err(create_load_error(message, files.module(file).file_name()));
+            let path = files.module(file).file_name().to_vec();
+            return Err(InternalError::FileAboveHighestFolder { path });
         }
     }
     Ok(FrozenSources {
@@ -184,13 +183,6 @@ pub(crate) fn check_unique_paths_across_projects(
         compiled_files.map(move |&file| (file, sources.module_paths(file)))
     });
     check_unique_public_paths(application.chain(runtime))
-}
-
-fn create_load_error(message: &[u8], file_name: &[u8]) -> InternalError {
-    InternalError {
-        stage: Stage::Load,
-        message: [message, to_native(file_name)].concat(),
-    }
 }
 
 fn runtime_module_of(kind: SourceKind) -> Option<RuntimeModule> {
@@ -243,7 +235,8 @@ fn freeze_file(
     let compiled = files.compiled(file);
     let payload = parsed_source(files, file);
     if compiled.is_some() && payload.is_none() {
-        return Err(create_load_error(b"no payload for ", module.file_name()));
+        let path = module.file_name().to_vec();
+        return Err(InternalError::NoPayload { path });
     }
     let kind = payload.map_or(SourceKind::TypesOnly, |payload| payload.kind);
     let host_module = compiled.and_then(|compiled| compiled.host_module);

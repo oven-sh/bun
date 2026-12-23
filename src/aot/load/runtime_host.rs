@@ -4,7 +4,6 @@ mod tests;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use bstr::BStr;
 use bun_builtin_sources::Manifest;
 use bun_sema::atom::Interner;
 use bun_sema::resolve::{
@@ -12,13 +11,13 @@ use bun_sema::resolve::{
     HostPayload, HostResolution, ModuleDetection, ParsedCode, ParsedFile, ScriptKind,
 };
 use bun_sema::session::Arena;
-use bun_sema_driver::host::{Disk, to_native};
+use bun_sema_driver::host::Disk;
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 use bun_threading::Guarded;
 
 use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::compile::runtime_reach::{LoadInput, ReachWhileLoading};
-use crate::diagnostics::LoadMessages;
+use crate::diagnostics::{InternalError, LoadMessages};
 use crate::load::builtin_uses::{self, BuiltinUseInput};
 use crate::load::disk_delegation::{
     delegate_host_services_to_disk, delegate_runtime_config_parsers_to_disk,
@@ -67,9 +66,9 @@ impl RuntimeHost<'_> {
             Some(RuntimeFileKind::Functions) => SourceKind::RuntimeFunctions,
             Some(RuntimeFileKind::Declarations) => SourceKind::TypesOnly,
             Some(RuntimeFileKind::Configuration) | None => {
-                let path = BStr::new(to_native(path));
-                let message = format!("{path} was loaded as code");
-                self.messages.report_internal_error(message.into_bytes());
+                let path = path.to_vec();
+                self.messages
+                    .report_internal_error(InternalError::LoadedAsCode { path });
                 SourceKind::TypesOnly
             }
         }

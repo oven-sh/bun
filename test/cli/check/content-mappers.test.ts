@@ -234,6 +234,20 @@ App.vue(1,13): error TS2322: Type 'number' is not assignable to type 'string'.`,
     );
   });
 
+  test("the mapper's own errors name nothing to install, whatever TypeScript means by their codes", async () => {
+    const own = [
+      { start: 1, length: 8, messageText: "bun: bad template", code: 2307 },
+      { start: 2, length: 7, messageText: "gone/tag is bad", code: 2882 },
+    ];
+    using dir = project({
+      mapper: changed(`r.diagnostics = ${JSON.stringify(own)}`),
+      files: { "package.json": JSON.stringify({ dependencies: { gone: "1" } }) },
+    });
+    const { stdout, stderr } = await check(dir, ["--runExternalCode"]);
+    expect(stdout).toBe(`App.vue(1,2): error m2307: bun: bad template\nApp.vue(1,3): error m2882: gone/tag is bad`);
+    expect(stderr).not.toContain("installed");
+  });
+
   test("directives that ignore and expect errors", async () => {
     const mapper = `serve({ transform: ({ content }) => {
       const r = script(content);

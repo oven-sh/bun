@@ -1,4 +1,4 @@
-use crate::diagnostics::LoadMessages;
+use crate::diagnostics::{LoadMessages, Refusal};
 use crate::load::source_provider::{DataFailure, SourceFile, SourceProvider};
 use bun_ast::{Kind, Loader, Location};
 use bun_sema::atom::{Atom, Interner};
@@ -15,7 +15,7 @@ pub(crate) struct ParsedDataModule<'s> {
     pub hir: File<'s>,
     pub host_values: &'s [(ExprId, HostValue<'s>)],
     pub web_assembly: Option<Vec<u8>>,
-    pub failure: Option<Vec<u8>>,
+    pub failure: Option<Refusal>,
     pub failed_at: Option<Location>,
 }
 
@@ -34,7 +34,7 @@ pub(crate) fn parse_data_module<'s>(
         if matches!(module, Err(DataFailure::InvalidText))
             && let Some(first) = msgs.iter().position(|it| it.kind == Kind::Err)
         {
-            failure = Some(msgs[first].data.text.to_vec());
+            failure = Some(Refusal::Logged(Box::new(msgs[first].clone())));
             failed_at.clone_from(&msgs[first].data.location);
             for message in msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
                 message.kind = Kind::Warn;
@@ -461,7 +461,7 @@ mod tests {
         let undefined = [(default, HostValue::Data(&DataValue::Undefined))];
         assert_eq!(parsed.host_values, undefined);
         assert!(parsed.web_assembly.is_none());
-        assert_eq!(parsed.failure, None);
+        assert!(parsed.failure.is_none());
         assert_eq!(written_log(&messages).errors.get(), 1);
     }
 
@@ -485,7 +485,7 @@ mod tests {
             &|_, _| {},
         );
         let said = &b"\"/project/a.json\" is not valid JSON"[..];
-        assert_eq!(parsed.failure.as_deref(), Some(said));
+        assert_eq!(parsed.failure.map(|it| it.message()).as_deref(), Some(said));
         let log = written_log(&messages);
         assert_eq!((log.errors.get(), log.warnings.get()), (0, 1));
     }

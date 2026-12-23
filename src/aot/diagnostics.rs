@@ -2,6 +2,8 @@ mod engine_records;
 mod front_end;
 mod ignore_comments;
 mod int32_flows;
+mod internal_error;
+mod refusal;
 #[cfg(test)]
 mod shared;
 mod sink;
@@ -25,12 +27,13 @@ pub(crate) use self::engine_records::package_with_slow_code;
 pub(crate) use self::front_end::{describe_first_fold_error, module_name, syntax_errors_of};
 use self::ignore_comments::IgnoreComment;
 pub(crate) use self::ignore_comments::IgnoreCommentOptions;
-pub use self::shared::{InternalError, Severity};
+pub(crate) use self::internal_error::{InternalError, RemovedModule};
+pub(crate) use self::refusal::Refusal;
+pub use self::shared::Severity;
 pub use self::sink::log_diagnostic;
 pub(crate) use self::spans::range_of_node;
 use crate::diagnostic_codes::Code;
 use crate::load::Sources;
-use crate::statistics::Stage;
 
 pub(crate) const COMPILER_DIAGNOSTIC_CLASS: DiagnosticClass = DiagnosticClass::EarlyError;
 
@@ -94,10 +97,32 @@ pub(crate) enum Int32FlowValue {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Int32FlowSubject {
+    Named(Vec<u8>),
+    Property {
+        name: Vec<u8>,
+        owner: Option<Vec<u8>>,
+    },
+    Parameter {
+        name: Vec<u8>,
+        function: Option<Vec<u8>>,
+    },
+    ParameterWithoutName {
+        index: Option<usize>,
+        function: Option<Vec<u8>>,
+    },
+    Result {
+        function: Option<Vec<u8>>,
+    },
+    Assertion,
+    Value,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Int32Flow {
     pub file: FileId,
     pub position: u32,
-    pub subject: Vec<u8>,
+    pub subject: Int32FlowSubject,
     pub value: Int32FlowValue,
 }
 
@@ -210,9 +235,7 @@ pub(crate) struct LoadMessages {
 }
 
 impl LoadMessages {
-    pub(crate) fn report_internal_error(&self, message: Vec<u8>) {
-        let stage = Stage::Load;
-        let error = InternalError { stage, message };
+    pub(crate) fn report_internal_error(&self, error: InternalError) {
         self.lists.lock().internal_errors.push(error);
     }
 
@@ -325,13 +348,15 @@ pub(crate) fn new_driver_diagnostic(
 struct Entry {
     key: (bool, Vec<u8>, i64, i64, u32, Vec<u8>),
     message: Msg,
+    /// The specifier that a TS2307 is about.
+    module_not_found: Option<Box<[u8]>>,
 }
 
 pub(crate) struct Diagnostics {
     entries: Vec<Entry>,
     internal_errors: Vec<InternalError>,
     error_count: u32,
-    missing_at_load: FxHashSet<(Vec<u8>, Vec<u8>)>,
+    missing_at_load: FxHashSet<(Vec<u8>, Box<[u8]>)>,
     int32_flows: FxHashMap<(Vec<u8>, u32), Int32Flow>,
     ignore_comments: Vec<IgnoreComment>,
     withheld: Vec<Entry>,

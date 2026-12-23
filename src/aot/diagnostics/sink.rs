@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     COMPILER_DIAGNOSTIC_CLASS, Diagnostic, DiagnosticBuffer, Diagnostics, Entry, InternalError,
-    LoadMessages, ProgramView, Severity, Span, SpanLocator, new_driver_diagnostic,
+    LoadMessages, ProgramView, Refusal, Severity, Span, SpanLocator, new_driver_diagnostic,
 };
 use crate::diagnostic_codes::Code;
 use crate::statistics::Stage;
@@ -33,6 +33,7 @@ impl Entry {
         Entry {
             key: (is_closing_note, file, line, column, code, text),
             message,
+            module_not_found: None,
         }
     }
 }
@@ -65,10 +66,6 @@ impl Diagnostics {
             self.error_count += 1;
         }
         self.entries.push(Entry::new(code, message));
-    }
-
-    pub(super) fn report_internal_error(&mut self, stage: Stage, message: Vec<u8>) {
-        self.internal_errors.push(InternalError { stage, message });
     }
 
     pub(crate) fn add(&mut self, view: Option<ProgramView<'_, '_>>, diagnostic: Diagnostic) {
@@ -115,15 +112,18 @@ impl Diagnostics {
             Effect::Dropped => {}
             Effect::InternalError => {
                 let located = to_driver_diagnostic(locator.as_deref_mut(), &diagnostic);
-                let mut message = format!("TS{}: ", code.number()).into_bytes();
-                message.extend_from_slice(&located.text);
+                let (mut shown_path, mut source) = (None, Vec::new());
                 if let (Some(locator), Some(span)) = (locator, diagnostic.span) {
                     let view = locator.view();
-                    let path = view.sources.module_paths(span.file).display_path;
-                    append_location(&mut message, path, located.line, located.column);
-                    append_source_text(&mut message, view.files(), span);
+                    shown_path = Some(view.sources.module_paths(span.file).display_path.to_vec());
+                    source = printed_source_text(view.files(), span).to_vec();
                 }
-                self.report_internal_error(Stage::Lower, message);
+                self.add_internal_error(InternalError::Diagnostic {
+                    stage: Stage::Lower,
+                    diagnostic: Box::new(located),
+                    shown_path,
+                    source,
+                });
             }
         }
     }
@@ -173,10 +173,9 @@ impl Diagnostics {
     fn drop_second_error_of_import(&mut self) {
         let missing = std::mem::take(&mut self.missing_at_load);
         self.entries.retain(|entry| {
-            let (_, file, _, _, code, text) = &entry.key;
-            *code != 2307
-                || entry.message.kind != Kind::Warn
-                || !missing.contains(&(file.clone(), text.clone()))
+            let module = entry.module_not_found.clone();
+            entry.message.kind != Kind::Warn
+                || !module.is_some_and(|it| missing.contains(&(entry.key.1.clone(), it)))
         });
     }
 
@@ -190,7 +189,7 @@ impl Diagnostics {
         for entry in self.entries {
             write_message(log, entry.message);
         }
-        write_internal_errors(log, self.internal_errors);
+        write_internal_errors(log, &self.internal_errors);
     }
 }
 
@@ -219,17 +218,17 @@ impl DiagnosticBuffer {
     pub(crate) fn take_errors_found_at_load(
         &mut self,
         view: ProgramView<'_, '_>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Refusal> {
         let found = self.diagnostics.iter().filter(|it| is_found_at_load(it));
         let first = found.min_by_key(|diagnostic| diagnostic.span)?;
         let located = to_driver_diagnostic(Some(&mut SpanLocator::new(view)), first);
-        let mut sentence = located.text;
-        if first.span.is_some() {
-            let position = format!(" ({}:{})", located.line, located.column);
-            sentence.extend_from_slice(position.as_bytes());
-        }
+        let refusal = Refusal::Compiler {
+            code: first.code,
+            arguments: first.arguments.clone(),
+            at: first.span.map(|_| (located.line, located.column)),
+        };
         self.diagnostics.retain(|it| !is_found_at_load(it));
-        Some(sentence)
+        Some(refusal)
     }
 }
 
@@ -247,19 +246,17 @@ pub(super) fn write_message(log: &Log, message: Msg) {
     log.add_msg(message);
 }
 
-fn write_internal_errors(log: &mut Log, mut errors: Vec<InternalError>) {
-    errors
-        .shared_sort_by(|a, b| (a.stage as usize, &a.message).cmp(&(b.stage as usize, &b.message)));
-    errors.dedup_by(|next, previous| {
-        next.stage == previous.stage && next.message == previous.message
-    });
-    let count = errors.len();
-    for (index, error) in errors.iter().enumerate() {
+fn write_internal_errors(log: &mut Log, errors: &[InternalError]) {
+    let mut shown: Vec<_> = errors.iter().map(|it| (it.stage(), it.message())).collect();
+    shown.shared_sort();
+    shown.dedup();
+    let count = shown.len();
+    for (index, (stage, message)) in shown.iter().enumerate() {
         let text = [
             b"internal compiler error (".as_slice(),
-            error.stage.name().as_bytes(),
+            stage.name().as_bytes(),
             b"): ",
-            error.message.as_slice(),
+            message.as_slice(),
         ]
         .concat();
         let notes: Box<[Data]> = if index + 1 == count {
@@ -292,17 +289,10 @@ pub(super) fn append_location(message: &mut Vec<u8>, path: &[u8], line: u32, col
     message.extend_from_slice(format!(":{line}:{column}").as_bytes());
 }
 
-fn append_source_text(message: &mut Vec<u8>, files: &Files<'_>, span: Span) {
+fn printed_source_text<'a>(files: &'a Files<'_>, span: Span) -> &'a [u8] {
     let text = &files.hir(span.file).text[..];
     let end = (span.end as usize).min(span.start as usize + MAX_PRINTED_SOURCE_BYTES);
-    let Some(source) = text
-        .get(span.start as usize..end)
-        .filter(|source| !source.is_empty())
-    else {
-        return;
-    };
-    message.extend_from_slice(b": ");
-    message.extend_from_slice(source);
+    text.get(span.start as usize..end).unwrap_or_default()
 }
 
 pub(super) fn to_driver_diagnostic(

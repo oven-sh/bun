@@ -2,8 +2,7 @@ use crate::check::aot::DiagnosticClass;
 use crate::check::errors_aliases::Directives;
 use crate::check::sink::Reported;
 use crate::check::{Checker, Requested};
-use crate::hir::{DiagnosticKind, FileKind, Flags};
-use crate::messages;
+use crate::hir::{Diagnostic, DiagnosticKind, FileKind, Flags};
 use crate::program::FileId;
 
 impl Checker<'_, '_> {
@@ -56,12 +55,13 @@ impl Checker<'_, '_> {
             .iter()
             .filter(|d| d.class == DiagnosticClass::EarlyError);
         if let Some(first) = early_errors.min_by_key(|d| (d.start, d.code)) {
-            let mut sentence = Vec::new();
-            if let Some((_, template)) = messages::message(first.code) {
-                messages::format(&mut sentence, template, &first.args);
-            }
+            let at = (first.start, first.end);
             self.file_with_early_error = Some(file);
-            self.first_early_error = (sentence, first.start);
+            self.first_early_error = Some(Diagnostic {
+                args: first.args.clone(),
+                class: first.class,
+                ..Diagnostic::new(DiagnosticKind::Checker, at, first.code, &[])
+            });
         }
         found
     }
@@ -70,10 +70,9 @@ impl Checker<'_, '_> {
         self.file_with_early_error == Some(file)
     }
 
-    pub fn first_early_error(&self, file: FileId) -> Option<(&[u8], u32)> {
-        let (sentence, start) = &self.first_early_error;
-        self.found_early_error(file)
-            .then_some((&sentence[..], *start))
+    pub fn first_early_error(&self, file: FileId) -> Option<&Diagnostic> {
+        let first = self.first_early_error.as_ref();
+        first.filter(|_| self.found_early_error(file))
     }
 
     pub(in crate::check) fn early_errors_of_unchecked_file(

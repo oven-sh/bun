@@ -540,6 +540,7 @@ fn sorts_before_directory_contents(path: &[u8], directory: &[u8]) -> bool {
 pub struct RefusedData<'a> {
     /// What the engine's parser of JSON throws. Every other parser is Bun's, and throws a `BuildMessage`.
     pub is_syntax_error: bool,
+    #[cfg_attr(mordant, allow(stringly_error))] // What the executable stores and throws.
     pub message: &'a [u8],
     pub line: i32,
     pub column: i32,

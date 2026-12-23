@@ -3344,8 +3344,8 @@ pub struct Checker<'p, 's> {
     relation_entries_for_query: Option<i32>,
     /// The last file of a build in which `check_file` found an early error.
     file_with_early_error: Option<FileId>,
-    /// The first of those errors in the text: its message, and the offset where it starts.
-    first_early_error: (Vec<u8>, u32),
+    /// The first of those errors in the text.
+    first_early_error: Option<hir::Diagnostic>,
     /// The output `get_declaration_diagnostics` leaves for `checked`.
     declaration_file: Option<Vec<u8>>,
     /// `reparseTopLevelAwait`: the statements of that file that end up in an await context. Sorted.

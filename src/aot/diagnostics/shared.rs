@@ -1,7 +1,5 @@
 use bun_sema::messages::Category;
 
-use crate::statistics::Stage;
-
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Severity {
     Error,
@@ -16,10 +14,4 @@ impl Severity {
             Severity::Warning | Severity::Note => Category::Warning,
         }
     }
-}
-
-#[derive(Debug)]
-pub struct InternalError {
-    pub stage: Stage,
-    pub message: Vec<u8>,
 }

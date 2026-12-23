@@ -40,7 +40,7 @@ impl TreeWriter<'_, '_> {
 
     pub(super) fn write_binding(&mut self, binding: &Binding) -> Written<PatId> {
         if !self.stack.is_safe_to_recurse() {
-            return Err(UnsupportedNode("nesting"));
+            return Err(UnsupportedNode::Nesting);
         }
         let kind = match binding.data {
             BindingData::BIdentifier(identifier) => PatKind::Ident(self.name_of(identifier.r#ref)),
@@ -61,7 +61,7 @@ impl TreeWriter<'_, '_> {
         replaced: Option<(Param, bool)>,
     ) -> Written<Param> {
         if !parameter.ts_decorators.is_empty() || parameter.is_typescript_ctor_field {
-            return Err(UnsupportedNode("TypeScript parameter"));
+            return Err(UnsupportedNode::TypeScriptParameter);
         }
         let pat = self.write_binding(&parameter.binding)?;
         let default = self.write_expression_or_none(parameter.default.as_ref())?;

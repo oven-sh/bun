@@ -388,7 +388,8 @@ impl FileLowering<'_, '_, '_, '_> {
                 end: difference.end,
             };
             let code = Code::FunctionSourceReparseMismatch;
-            self.diagnostics.report(code, span, &[&difference.message]);
+            self.diagnostics
+                .report(code, span, &[&difference.message()]);
         }
     }
 
@@ -410,7 +411,8 @@ impl FileLowering<'_, '_, '_, '_> {
                 end: difference.end,
             };
             let code = Code::FunctionSourceReparseMismatch;
-            self.diagnostics.report(code, span, &[&difference.message]);
+            self.diagnostics
+                .report(code, span, &[&difference.message()]);
         }
     }
 

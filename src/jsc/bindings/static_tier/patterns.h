@@ -2,13 +2,14 @@
 // The patterns that a program with the system library makes at run time. Yarr compiles and matches them, which needs no VM.
 
 // The program of one. Its source is behind this, in UTF-16.
-struct YarrProgram { u32 groups, mark, serial, flags, length; };
+struct __attribute__((packed, aligned(4))) YarrProgram { u32 groups, mark; u64 serial : 48, flags : 16; u32 length; };
+static_assert(sizeof(YarrProgram) == 20);
 // In place of a length. A long source is not copied: the string is the only property of the program's typed array.
 constexpr u32 SOURCE_APART = ~0u;
 // Null if it is behind the program.
 static StringView source_apart(YarrProgram* p, P code) { return p->length == SOURCE_APART ? view_of(V_P(SLOT(body_of(code), 0))) : StringView(); }
 // No destructor tells when a pattern is gone, so only the latest ones stay compiled. Each may be used as sticky or not.
-struct YarrEntry { u32 serial; JSC::Yarr::BytecodePattern* forms[2]; };
+struct YarrEntry { u64 serial; JSC::Yarr::BytecodePattern* forms[2]; };
 LARGE_TABLE(YarrEntry, yarr_entries, 1 << 16);
 static u32 yarr_room = 1024, yarr_misses;
 
@@ -63,7 +64,8 @@ static B has_only_plain_classes(StringView source) {
 }
 static JSC::Yarr::BytecodePattern* yarr_form(YarrProgram* p, B sticky, StringView apart = {}) {
   using namespace JSC::Yarr;
-  static u32 serials;
+  // A lasting pattern keeps its number, so none may come again.
+  static u64 serials;
   if (!yarr_allocator) yarr_allocator = new YarrAllocator;
   YarrEntry* entry = yarr_entries + (p->serial & (yarr_room - 1));
   if (!p->serial || entry->serial != p->serial) {

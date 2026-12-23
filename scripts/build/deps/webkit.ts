@@ -1,8 +1,9 @@
 /**
- * WebKit commit — determines prebuilt download URL + what to checkout
- * for local mode. Override via `--webkit-version=<hash>` to test a branch.
+ * WebKit commit — determines the download URL of `--webkit=prebuilt`.
+ * Override via `--webkit-version=<hash>` to test a branch.
  * From https://github.com/oven-sh/WebKit releases.
  *
+ * `bun run jsc:import` changes it, together with vendor/jsc.
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
@@ -19,22 +20,21 @@ export const WEBKIT_PREVIEW_COMMIT: string | undefined = undefined;
  *
  * Two modes via `cfg.webkit`:
  *
- * **prebuilt** (CI and every profile but the `-local` ones): Download tarball
+ * **prebuilt** (`--webkit=prebuilt`): Download tarball
  *   from oven-sh/WebKit releases. Tarball name encodes {os, arch, musl,
  *   debug|lto, asan, assertions} — each is a separate ABI — and coverage and hardened. ASAN MUST match bun's setting:
  *   WTF::Vector layout changes with ASAN (see WTF/Vector.h:682), so mixing →
  *   silent memory corruption.
  *
- * **local**: Source at `vendor/WebKit/`, or `$BUN_WEBKIT_PATH` if set. User
- *   clones manually (clone takes 10+ min — too slow for the build system
- *   to do). Set `BUN_WEBKIT_PATH` to share one clone across worktrees. It is
+ * **local**: Source at `vendor/jsc/`, or with `--webkit=local` at
+ *   `$BUN_WEBKIT_PATH` if set. Every profile takes this mode. It is
  *   compiled in our own graph like every other dep, no cmake ("Local
  *   mode: direct build" below). Generated headers land in the BUILD dir.
  */
 
 import { spawnSync } from "node:child_process";
 import { hash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findAotSourceListProblems, handwrittenAotFiles } from "../aot-source-lists.ts";
@@ -50,6 +50,7 @@ import {
   linuxIcuRoot,
   usesBranchProtection,
 } from "../flags.ts";
+import { withWtfTests } from "../jsc-tests.ts";
 import { quote } from "../shell.ts";
 import {
   depBuildDir,
@@ -62,6 +63,7 @@ import {
   type Source,
   type SourceGroup,
 } from "../source.ts";
+import { buildsIcu, builtIcu, icuSteps, zstdDecoder } from "./icu.ts";
 
 // ───────────────────────────────────────────────────────────────────────────
 // Prebuilt URL computation
@@ -108,6 +110,19 @@ export function previewCommit(version: string, commit: string | undefined): stri
     file: "scripts/build/deps/webkit.ts",
     hint: isPreview ? "Set it to the whole sha of the commit that the tag ends with." : "Set it to undefined.",
   });
+}
+
+/**
+ * Returns the `process.versions.webkit` string of `--webkit=prebuilt`. A tag
+ * becomes the bare sha, and so does the pinned version if it is a preview. Any
+ * other preview becomes `preview-pr-<N>-<sha8>`.
+ */
+export function webkitVersionName(webkitVersion: string): string {
+  if (webkitVersion === WEBKIT_VERSION) {
+    const commit = previewCommit(WEBKIT_VERSION, WEBKIT_PREVIEW_COMMIT);
+    if (commit !== undefined) return commit;
+  }
+  return webkitVersion.startsWith("autobuild-") ? webkitVersion.slice("autobuild-".length) : webkitVersion;
 }
 
 /** The sha256 of every tarball of `WEBKIT_VERSION`'s release. Written by scripts/pin-webkit.ts. */
@@ -205,6 +220,19 @@ export function webkitAotFile(cfg: Config, name: WebKitAotFile): string {
 
 const engineDeclarations = "AOTBuiltinEngineDeclarations.json";
 
+/** A checkout need not be git's, so it is told from another as the build tells a changed file: by name, size and mtime. */
+function versionOfCheckout(wk: WebKitBuild): string {
+  const filesUnder = (dir: string): string[] =>
+    readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+      if (entry.name.startsWith(".") || entry.name === "__pycache__") return [];
+      const path = dir + sep + entry.name;
+      if (!entry.isFile()) return entry.isDirectory() ? filesUnder(path) : [];
+      const { size, mtimeMs } = statSync(path);
+      return `${path}\0${size}\0${mtimeMs}\n`;
+    });
+  return `local-${hash("sha256", [wk.JSC, wk.WTF, wk.BM].flatMap(filesUnder).sort().join("")).slice(0, 16)}`;
+}
+
 /** What Bun's code generators read and write in the engine (../aot.ts). With the prebuilt, one file stands for each folder: the fetch edge extracts all of the tarball. */
 export function webkitEngineSources(cfg: Config): EngineSources {
   const schema = webkitAotFile(cfg, "AOTSchema.def");
@@ -215,6 +243,7 @@ export function webkitEngineSources(cfg: Config): EngineSources {
   if (cfg.webkit === "prebuilt") {
     return {
       ...common,
+      version: webkitVersionName(cfg.webkitVersion),
       javaScriptCore: undefined,
       schemaInputs: [schema, schemaGenerator],
       schemaGeneratedDirectory: undefined,
@@ -228,6 +257,7 @@ export function webkitEngineSources(cfg: Config): EngineSources {
   const lists = checkoutLists(wk).jsc;
   return {
     ...common,
+    version: cfg.jscHash ?? versionOfCheckout(wk),
     javaScriptCore: wk.JSC,
     schemaInputs: [
       ...lists.paths("JavaScriptCore_AOT_SCHEMA_INPUTS"),
@@ -561,12 +591,12 @@ function buildOptions(cfg: Config): Array<[name: string, value: number]> {
 }
 
 /**
- * No BUN_WEBKIT_VERSION, which the prebuilt's has: bun keys the bytecode cache
- * on it, and a checkout being edited has no version (ZigGlobalObject.cpp then
- * falls back to the time of the build).
+ * BUN_WEBKIT_VERSION keys the bytecode cache of JSC's own programs (bun sets its own key). Only in CI: every source
+ * includes this header, so each edit would recompile all.
  */
 function cmakeConfigHeader(cfg: Config): string {
   const defines = buildOptions(cfg).map(([name, value]) => `#define ${name} ${value}\n`);
+  if (cfg.ci && cfg.vendoredJsc) defines.push(`#define BUN_WEBKIT_VERSION "${cfg.jscHash}"\n`);
   return `#ifndef CMAKECONFIG_H\n#define CMAKECONFIG_H\n\n${defines.join("")}\n#endif /* CMAKECONFIG_H */\n`;
 }
 
@@ -793,14 +823,14 @@ function checkoutLists(wk: WebKitBuild): WebKitLists {
   assert(existsSync(join(wk.JSC, "Sources.txt")), `local WebKit checkout not found at ${wk.W}`, {
     hint: process.env.BUN_WEBKIT_PATH
       ? `$BUN_WEBKIT_PATH is set to '${process.env.BUN_WEBKIT_PATH}' but that path does not contain a WebKit checkout`
-      : "Clone oven-sh/WebKit to vendor/WebKit/, or set $BUN_WEBKIT_PATH to an existing clone (useful for worktrees)",
+      : "Check out vendor/jsc, or set $BUN_WEBKIT_PATH to a clone of oven-sh/WebKit",
   });
   const lists = webkitLists(wk);
   assert(lists.jsc.values("JavaScriptCore_AOT_SCHEMA_INPUTS").length > 0, "this WebKit checkout has no aot/AOT.cmake", {
-    hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/WebKit",
+    hint: "Bun needs a checkout whose JavaScriptCore has the AoT compiler: update $BUN_WEBKIT_PATH or vendor/jsc",
   });
   assert(existsSync(join(wk.JSC, "offlineasm", "asm.ts")), "this WebKit checkout has no offlineasm/asm.ts", {
-    hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/WebKit",
+    hint: "Bun needs a checkout whose JavaScriptCore has its generators in TypeScript: update $BUN_WEBKIT_PATH or vendor/jsc",
   });
   return lists;
 }
@@ -835,7 +865,13 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
   return {
     kind: "direct",
     sources: [],
-    headers: { "cmakeconfig.h": cmakeConfigHeader(cfg), ...forwarding, ...jscSources.files },
+    headers: {
+      "cmakeconfig.h": cmakeConfigHeader(cfg),
+      ...forwarding,
+      ...jscSources.files,
+      ...wtf.headers,
+      ...fortifyHeaders(cfg),
+    },
     stale: [...staleFrameworkHeaders(wk, forwarding), ...generatedFilesThatHideSources(wk)],
     groups: [
       bmallocGroup(wk, flags, lists.bmalloc),
@@ -878,6 +914,8 @@ function webkitLocalIncludes(cfg: Config): string[] {
 // bun takes the headers and the data of an ICU4C, and has src/icu for its
 // code, whose names carry the version of the prebuilt's ICU4C.
 //
+// icu.ts builds it for --webkit=vendored. With --webkit=local:
+//
 // Not built here. Linux uses all of the system's (headers on the default search
 // path, -licu* in bun.ts), or the static one $BUN_ICU_ROOT names, such as the
 // include/ and lib/ of a prebuilt WebKit. macOS links the SDK's libicucore, whose
@@ -898,7 +936,7 @@ const staticIcuLibs = (codeRoot: string, dataRoot: string): IcuLibs => ({
 function icuIncludes(wk: WebKitBuild): string[] {
   const { cfg } = wk;
   if (cfg.darwin) return [join(wk.WTF, "icu")];
-  if (cfg.windows) return [join(builtIcuDir(wk), "include")];
+  if (cfg.windows || cfg.vendoredJsc) return [join(builtIcuDir(wk), "include")];
   if (cfg.abi === "android") return [join(androidIcuRoot(), "include")];
   const root = linuxIcuRoot(cfg);
   return root === undefined ? [] : [join(root, "include")];
@@ -906,6 +944,7 @@ function icuIncludes(wk: WebKitBuild): string[] {
 
 function icuLibs(wk: WebKitBuild): IcuLibs {
   const { cfg } = wk;
+  if (buildsIcu(cfg)) return { data: [builtIcu(cfg).data], code: [builtIcu(cfg).code] };
   if (cfg.abi === "android") return staticIcuLibs(androidIcuRoot(), androidIcuRoot());
   if (cfg.windows) {
     const lib = (name: string) => join(builtIcuDir(wk), "lib", name);
@@ -926,6 +965,10 @@ function icuBuild(wk: WebKitBuild): string[] {
   const { cfg } = wk;
   const { data, code } = icuLibs(wk);
   const dir = builtIcuDir(wk);
+  if (buildsIcu(cfg)) {
+    wk.steps.push(...icuSteps(cfg));
+    return [builtIcu(cfg).header];
+  }
   if (cfg.hardened) {
     const script = join(cfg.cwd, "scripts", "build", "hardened-icu.sh");
     gen(wk, {
@@ -1005,6 +1048,17 @@ const webkitWarningFlags: readonly string[] = [
   "-Wno-character-conversion",
 ];
 
+/** musl has no _FORTIFY_SOURCE of its own. On Alpine, clang brings these headers; a sysroot does not have them. */
+const takesFortifyHeaders = (cfg: Config): boolean => cfg.abi === "musl" && cfg.release && cfg.sysroot !== undefined;
+
+/** Alpine's package fortify-headers 1.1-r5, as `headers` entries so that the engine's key has them. */
+function fortifyHeaders(cfg: Config): Record<string, string> {
+  if (!takesFortifyHeaders(cfg)) return {};
+  const dir = join(import.meta.dirname, "fortify-headers");
+  const files = [dir, join(dir, "sys")].flatMap(d => filesIn(d, ".h"));
+  return Object.fromEntries(files.map(file => [join("fortify", relative(dir, file)), readFileSync(file, "utf8")]));
+}
+
 function webkitFlags(wk: WebKitBuild): WebKitFlags {
   const { cfg, q, WTF } = wk;
   // WebKit's own additions on top of the dep-global flags
@@ -1030,6 +1084,8 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
         "/GR-",
         "/analyze-",
         "/bigobj",
+        "/Brepro", // No time stamp in an object.
+        ...(cfg.lto ? ["/clang:-g1"] : []), // Every link would carry the types through LTO.
         "/utf-8",
         "/validate-charset",
         ...(cfg.release ? ["/Ob2"] : ["/Ob0", "/FS"]),
@@ -1066,6 +1122,9 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
         // musl: optimized for size (-Os wins over the dep-global -O level), as
         // the Alpine builds have always shipped JSC.
         ...(cfg.abi === "musl" && cfg.release ? ["-Os"] : []),
+        // The defaults of Alpine's clang, which those builds had.
+        ...(cfg.abi === "musl" ? ["-fstack-protector-strong", "-fstack-clash-protection"] : []),
+        ...(takesFortifyHeaders(cfg) ? ["-D_FORTIFY_SOURCE=2", "-isystem", q(join(wk.B, "fortify"))] : []),
       ];
   // Release: WebKit's <iostream> ban (an #error stub found before the real
   // header — OptionsJSCOnly.cmake), so no TU drags std::ios_base::Init in.
@@ -1191,18 +1250,29 @@ function bmallocGroup(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists):
 
 // ─── WTF ───
 
+const isForWebCore = (source: string): boolean =>
+  /^(URLHelpers|CollatorICU|UnicodeExtras)\.cpp$/.test(basename(source));
+const wtfSourcesForWebCore = (wk: WebKitBuild): string[] =>
+  webkitLists(wk).wtf.paths("WTF_SOURCES").filter(isForWebCore);
+
 function wtfGroup(
   wk: WebKitBuild,
   flags: WebKitFlags,
   lists: LibraryLists,
   icuOutputs: string[],
-): { group: SourceGroup; migHeaders: string[] } {
+): { group: SourceGroup; migHeaders: string[]; headers: Record<string, string> } {
   const { cfg, WTF, WTF_DS } = wk;
   // macOS: WTF's signal handling (wasm fault trapping, VM traps) speaks Mach
   // exceptions through MIG-generated RPC stubs (PlatformJSCOnly.cmake's APPLE
   // branch, which also puts the two .c files in WTF_SOURCES).
   const migOutputs: string[] = [];
-  if (cfg.darwin) {
+  const headers: Record<string, string> = {};
+  const withoutMig = cfg.darwin && cfg.vendoredJsc;
+  if (withoutMig) {
+    for (const name of ["MachExceptionsServer.h", "mach_excServer.c"]) {
+      headers[relative(wk.B, join(WTF_DS, name))] = readFileSync(join(import.meta.dirname, "mach-exc", name), "utf8");
+    }
+  } else if (cfg.darwin) {
     assert(cfg.osxSysroot !== undefined, "darwin target without a macOS SDK path");
     const defs = join(WTF, "wtf", "mac", "MachExceptions.defs");
     migOutputs.push(
@@ -1244,7 +1314,8 @@ function wtfGroup(
       // Likewise without three files for WebCore, which call parts of ICU that src/icu does not have.
       sources: lists
         .paths("WTF_SOURCES")
-        .filter(s => !s.endsWith(".mm") && !/^(URLHelpers|CollatorICU|UnicodeExtras)\.cpp$/.test(basename(s))),
+        .filter(s => !(withoutMig && basename(s) === "mach_excUser.c"))
+        .filter(s => !s.endsWith(".mm") && !isForWebCore(s)),
       includes: [...lists.paths("WTF_PRIVATE_INCLUDE_DIRECTORIES"), ...flags.bmallocConsumerIncludes],
       cflags: [
         ...flags.common,
@@ -1257,6 +1328,7 @@ function wtfGroup(
       orderOnly: [...migOutputs, ...icuOutputs],
     },
     migHeaders: migOutputs.filter(f => f.endsWith(".h")),
+    headers,
   };
 }
 
@@ -1583,7 +1655,7 @@ function checkAotSourceLists(wk: WebKitBuild): void {
   const problems = findAotSourceListProblems(wk.JSC);
   if (problems.length > 0) {
     throw new BuildError(problems.sort().join("\n"), {
-      hint: "bun scripts/build/aot-source-lists.ts writes the lists of aot/ for the tree as it is",
+      hint: `bun scripts/build/aot-source-lists.ts${wk.cfg.vendoredJsc ? " --webkit=vendor/jsc" : ""} writes the lists of aot/ for the tree as it is`,
     });
   }
 }
@@ -1830,7 +1902,7 @@ function lastBundlerRuns(wk: WebKitBuild): BundlerRuns {
 }
 
 /**
- * CMake, which builds what ships, takes 16. This graph is for work on the engine, where one source is touched far more
+ * CI takes 16, as CMake does. Other builds are for work on the engine, where one source is touched far more
  * often than all are compiled. All of aot/ at 16 jobs, each source alone | 8 | 16 in a bundle: 190 | 124 | 107 s of wall,
  * 2,740 | 1,530 | 1,350 s of CPU. One touched source: 2.5 | 8.4 | 13.1 s.
  */
@@ -1877,7 +1949,9 @@ function jscSourceList(wk: WebKitBuild, lists: LibraryLists): JSCSources {
       .filter(s => /\.(cpp|c)$/.test(s))
       .map(s => resolve(!/[\\/]/.test(s) && !existsSync(join(wk.JSC, s)) ? wk.DS : wk.JSC, s));
   };
-  const aotOptions = wk.cfg.unifiedSources ? ["--max-bundle-size", `${aotBundleSize}`] : ["--print-all-sources"];
+  const aotOptions = wk.cfg.unifiedSources
+    ? ["--max-bundle-size", `${wk.cfg.ci ? 16 : aotBundleSize}`]
+    : ["--print-all-sources"];
   const aot = unifiedSources("JavaScriptCoreAOT", aotOptions);
   const compiledForSize = new Map<string, string>();
   for (const { framework, attribute } of aotListsCompiledForSize) {
@@ -1982,7 +2056,10 @@ function jscGroup(
           // unrolled in the link, so this counts where the objects are machine code.
           if (cfg.release && attribute === undefined) extra.push("-mllvm=-unroll-runtime=false");
           // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
-          if ((bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp"))
+          if (
+            !(cfg.ci && cfg.vendoredJsc) &&
+            (bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp")
+          )
             extra.push("-DENABLE_AOT_FAULT_INJECTION=1");
           // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement
           // (aot/AOT.cmake has the same flags).
@@ -2027,6 +2104,8 @@ export interface JSCProgram {
   /** The text of those of `sources` that configure makes up. */
   files: Record<string, string>;
   cxxflags: string[];
+  /** What one source is compiled with on top of `cxxflags`. */
+  flagsOf?: (source: string) => string[];
   ldflags: string[];
   libs?: string[];
   /** Crates of bun that it links. */
@@ -2173,7 +2252,11 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
       cflags: [...jsc.targetFlags, `-DBUILDING_${name}`, "-DSTATICALLY_LINKED_WITH_JavaScriptCore"],
       cxxflags: jsc.cxx,
     }).cxx,
-    ldflags: [...standaloneExeLinkFlags(cfg), ...ldflags],
+    ldflags: [
+      ...standaloneExeLinkFlags(cfg),
+      ...ldflags,
+      ...(cfg.ci && !cfg.darwin && !cfg.windows ? ["-Wl,--strip-debug"] : []),
+    ],
     libs: icuLibs(wk).code,
   });
   const testb3 = readdirSync(join(wk.JSC, "b3"))
@@ -2202,8 +2285,14 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     ],
     [],
   );
-  const readingIcuData = (program: JSCProgram) =>
-    linuxIcuRoot(cfg) !== undefined ? readingPrebuiltIcuData(cfg, program) : program;
+  const readingIcuData = (program: JSCProgram): JSCProgram => {
+    const decoder = zstdDecoder(cfg);
+    if (decoder !== undefined) {
+      const cxxflags = [...program.cxxflags, "-DBUN_ICU_ZSTD=1", `-I${wk.q(decoder.include)}`];
+      return { ...program, cxxflags, libs: [...icuLibs(wk).code, decoder.lib] };
+    }
+    return buildsIcu(cfg) || linuxIcuRoot(cfg) !== undefined ? readingPrebuiltIcuData(cfg, program) : program;
+  };
   return [
     readingIcuData(jscShell),
     program("testFFI", ["ffi/tests/testFFI.cpp", ...embedder], []),
@@ -2212,6 +2301,7 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
     program("testmasm", ["assembler/testmasm.cpp", ...embedder], []),
     program("testRegExp", ["testRegExp.cpp", ...embedder], []),
     { ...readingIcuData(testaot), pch: [{ header: join(wk.JSC, "aot", "tests", "AOTTestPrefix.h") }] },
+    ...(cfg.jscTests ? [withWtfTests(cfg, readingIcuData(program("TestWTF", wtfSourcesForWebCore(wk), [])))] : []),
   ];
 }
 
@@ -2219,32 +2309,27 @@ export function jscPrograms(cfg: Config): JSCProgram[] {
 // The Dependency
 // ───────────────────────────────────────────────────────────────────────────
 
+function prebuiltSource(cfg: Config): Extract<Source, { kind: "prebuilt" }> {
+  return {
+    kind: "prebuilt",
+    url: prebuiltUrl(cfg),
+    // Identity = version + suffix. Suffix ensures profile switches
+    // (debug ↔ release, asan toggle) trigger re-download. Without it,
+    // same version stamp would skip, leaving the wrong ABI on disk.
+    identity: `${cfg.webkitVersion}${prebuiltSuffix(cfg)}`,
+    destDir: prebuiltDestDir(cfg),
+    // Nothing pins what `--webkit-version` asks for.
+    ...(webkitReleaseTag(cfg.webkitVersion) === webkitReleaseTag(WEBKIT_VERSION) && { sha256sums: webkitSha256Sums }),
+    // macOS: bundled ICU headers conflict with system ICU.
+    ...(cfg.darwin && { rmAfterExtract: ["include/unicode"] }),
+  };
+}
+
 export const webkit: Dependency = {
   name: "WebKit",
-  versionMacro: "WEBKIT",
 
   source: cfg => {
-    if (cfg.webkit === "prebuilt") {
-      const src: Source = {
-        kind: "prebuilt",
-        url: prebuiltUrl(cfg),
-        // Identity = version + suffix. Suffix ensures profile switches
-        // (debug ↔ release, asan toggle) trigger re-download. Without it,
-        // same version stamp would skip, leaving the wrong ABI on disk.
-        identity: `${cfg.webkitVersion}${prebuiltSuffix(cfg)}`,
-        destDir: prebuiltDestDir(cfg),
-        contentsDecideGraph: true,
-      };
-      // Nothing pins what `--webkit-version` asks for.
-      if (webkitReleaseTag(cfg.webkitVersion) === webkitReleaseTag(WEBKIT_VERSION)) {
-        src.sha256sums = webkitSha256Sums;
-      }
-      // macOS: bundled ICU headers conflict with system ICU.
-      if (cfg.darwin) {
-        src.rmAfterExtract = ["include/unicode"];
-      }
-      return src;
-    }
+    if (cfg.webkit === "prebuilt") return { ...prebuiltSource(cfg), contentsDecideGraph: true };
 
     // Never fetched: config.ts gives local mode a `localDeps` entry, which
     // redirects this to the checkout like any `--local-deps` dep.

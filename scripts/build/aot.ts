@@ -4,6 +4,8 @@ import type { CodegenFields } from "./config.ts";
 import { assert } from "./error.ts";
 
 export interface EngineSources {
+  /** `process.versions.webkit`, and what bytecode is keyed on. Every edit to the engine changes it. */
+  version: string;
   /** `Source/JavaScriptCore` of the checkout this graph compiles. Undefined when it links a prebuilt WebKit. */
   javaScriptCore: string | undefined;
   /** `Source/JavaScriptCore/aot`, of the checkout or of the prebuilt WebKit. The generators are files of it. */

@@ -1,0 +1,92 @@
+# Several modules in wrappers of one file, the body of each written in its text: `function f1 module=m0` is the body of m1. The function of m1 that m2 calls can run only behind the body of m1, where every request of m1 completes and nobody can ask for m1 again behind an error of its body (CachesEvaluationError). So what it reads was stored.
+# main.js: var require_size = wrap((exports) => { var size = 16; exports.read = read; function read() { return size } });  var require_use = wrap(() => { require_size().read() });
+# m3 and m4 are the same without the mark: m4 may call the reader of m3 where the body of m3 has thrown.
+# RUN: link variables mechanisms=all
+# CHECK: variable g0 proven=16 {{*}}filled
+# CHECK: variable g2 proven=f4 {{*}}filled
+# CHECK: variable g3 proven=undefined|
+# CHECK: variable g5 proven=undefined|f8
+# A variable that the file exports stays as it begins: an importer may read it early.
+# CHECK: variable g6 proven=undefined|
+
+variable g0 name="size" module=m0 declared={type=anything} initialization=Undefined flags=[IsImmutable]
+variable g1 name="read" module=m0 declared={type=f4 flags=[IsFromCompiler]} initialization=Function function=f4 flags=[IsImmutable]
+variable g2 name="read" module=m1 declared={type=anything} initialization=Undefined
+variable g3 name="size" module=m0 declared={type=anything} initialization=Undefined flags=[IsImmutable]
+variable g4 name="read" module=m0 declared={type=f8 flags=[IsFromCompiler]} initialization=Function function=f8 flags=[IsImmutable]
+variable g5 name="read" module=m3 declared={type=anything} initialization=Undefined
+variable g6 name="shown" module=m0 declared={type=anything} initialization=Undefined
+module m0 path="main.js" displayPath="main.js" body=f0 requests=[{target=m2 kind=Require completes=true}, {target=m4 kind=Require completes=true}] exports=[{name="shown" variable=g6}]
+module m1 path="#1" displayPath="main.js" kind=CommonJs flags=[CachesEvaluationError] requireResult=ModuleExports body=f1
+module m2 path="#2" displayPath="main.js" kind=CommonJs flags=[CachesEvaluationError] requireResult=ModuleExports body=f2 requests=[{target=m1 kind=Require completes=true}]
+module m3 path="#3" displayPath="main.js" kind=CommonJs requireResult=ModuleExports body=f5
+module m4 path="#4" displayPath="main.js" kind=CommonJs requireResult=ModuleExports body=f6 requests=[{target=m3 kind=Require completes=true}]
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    EvaluateModule module=m2 referrer=m0 [isBare]
+    EvaluateModule module=m4 referrer=m0 [isBare]
+    v2 = Undefined
+    Return v2
+}
+function f1 module=m0 position=100 sourceRange={start=100 end=200} kind=CommonJsModule thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Integer integer=16
+    PutModuleVariable v0 variable=g0
+    PutModuleVariable v0 variable=g6
+    v3 = GetModuleVariable variable=g1
+    PutModuleVariable v3 variable=g2
+    v5 = Undefined
+    Return v5
+}
+function f2 module=m0 position=300 sourceRange={start=300 end=400} kind=CommonJsModule thisType={type=anything} results=[{type=anything}] {
+  b0():
+    EvaluateModule module=m1 referrer=m2 [isBare]
+    v1 = NewClosure function=f3
+    v2 = Undefined
+    v3 = Call v1, v2
+    Return v3
+}
+function f3 module=m0 position=320 sourceRange={start=320 end=340} thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = GetModuleVariable variable=g2
+    v1 = Undefined
+    v2 = Call v0, v1 calleeName="read"
+    Return v2
+}
+function f4 name="read" module=m0 position=120 sourceRange={start=120 end=140} thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = GetModuleVariable variable=g0
+    Return v0
+}
+function f5 module=m0 position=500 sourceRange={start=500 end=600} kind=CommonJsModule thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Integer integer=16
+    PutModuleVariable v0 variable=g3
+    v2 = GetModuleVariable variable=g4
+    PutModuleVariable v2 variable=g5
+    v4 = Undefined
+    Return v4
+}
+function f6 module=m0 position=700 sourceRange={start=700 end=800} kind=CommonJsModule thisType={type=anything} results=[{type=anything}] {
+  b0():
+    EvaluateModule module=m3 referrer=m4 [isBare]
+    v1 = NewClosure function=f7
+    v2 = Undefined
+    v3 = Call v1, v2
+    Return v3
+}
+function f7 module=m0 position=720 sourceRange={start=720 end=740} thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = GetModuleVariable variable=g5
+    v1 = Undefined
+    v2 = Call v0, v1 calleeName="read"
+    v3 = GetModuleVariable variable=g4
+    v4 = Call v3, v1 calleeName="read"
+    Return v4
+}
+function f8 name="read" module=m0 position=520 sourceRange={start=520 end=540} thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = GetModuleVariable variable=g3
+    Return v0
+}

@@ -1,0 +1,30 @@
+# A function that is called by its name shows the global object to code out of sight, which finds what is stored on it.
+# OPTIONS: exclude=CodeOutsideImage,UnlistedGlobals
+# RUN: link functions mechanisms=all
+# CHECK-NOT: function f1 callers-known
+
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = Builtin builtin=GlobalThis
+    v2 = CallDirect v1, v0 function=f2
+    v3 = PropGet v1 key="registered"
+    v4 = Integer integer=1
+    v5 = Call v3, -, v4 calleeName="registered"
+    Return
+}
+function f1 name="registered" module=m0 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    Return v0
+}
+function f2 name="register" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    PropSet v0, v1 key="registered" mode=Strict
+    v3 = Builtin builtin=GlobalThis
+    v4 = PropGet v3 key="console" [isFreeName]
+    v5 = PropGet v4 key="log"
+    v6 = Call v5, v4, v0 calleeKey="log" calleeName="console.log"
+    Return
+}

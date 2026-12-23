@@ -1,0 +1,96 @@
+enum StringRangeMethod { | engine Slice Substring Substr SingleIndex SingleRelativeIndex }
+enum RegExpMatchForm { | engine Test Exec Search Match Parts }
+flags PropertyDescriptorFlags { | engine HasValue HasWritable IsWritable HasEnumerable IsEnumerable HasConfigurable IsConfigurable HasGet HasSet IsOfPropertyMap }
+
+family ObjectCreation Selected..Placed
+operation DefineOwnProperty (object: Any/inspects+returns+definesName+runs(OwnKeys), computedKey: PropertyKey/inspects, value?: Any/retains(object), getter?: Any/retains(object), setter?: Any/retains(object), descriptorFlags: PropertyDescriptorFlags, orderWordAfter?: OrderWord) -> natural(same(object)) ; DefinesProperty UsesRuntime ResolvesRopes reads(Elements, ArrayStorage) writes(MemberGuards, Elements, ArrayStorage) ; replaces = CallBuiltin, NewObject, SetLiteralPrototype ; runtime = DefineOwnProperty ; form = Runtime
+operation DefineAccessors (object: Object/inspects+definesName, keys: List<PropertyKey>, getterMask: UInt32, enumerableMask: UInt32, functions...: Callable/retains(object)) -> none ; DefinesProperty writes(ArrayStorage, Elements) ; replaces = DefineGetter, DefineSetter ; runtime = DefineAccessors ; form = Runtime
+
+family Operator Selected..Placed
+operation IntegerBound (number: Number/inspects, comparison: Opcode) [numberIsOnLeft] -> natural(integer) ; none ; form = Open
+operation NumberOrNaN (value: Any/inspects) -> natural(number) ; none ; form = Open
+
+family PromiseIntrinsic Selected..Placed
+operation FulfillFreshPromise (promise: Object/inspects+writesContents, value: Any/retains(promise)) -> none ; writes(PromiseState) ; relies = NotThenable ; replaces = ReturnAsyncResult, ResolvePromise ; runsOwnerBarrier = true ; remembersOwner = true ; form = Open
+
+family String Selected..Placed
+operation Substring (string: String/inspects, start: Integer/inspects, end: Integer/inspects) -> natural(string) ; CreatesString ; Prepared..Placed ; interpreted = Allocation ; replaces = CallBuiltin, ElemGet ; runtime = Substring ; hasOwnFoldingRule = true ; form = Closed
+operation FlattenString (string: String/inspects+returns, isRead...: Boolean/inspects) [| engine mayStayRope] -> natural(FlatString) ; ResolvesRopes ; Prepared..Placed ; replaces = CallBuiltin, ElemGet, StrictEq, Substring, StringEqualsLiteral, StringOrderToCharacter, StringStartsWithLiteral, StringEndsWithLiteral, StringIndexOfLiteral, StringIndexOfCharacter, StringLastIndexOfLiteral, GetStringCodeUnit, GetStringLength ; runtime = Flatten ; form = Closed
+operation OpenString (string: String/inspects+returns) -> natural(string) ; reads(StringStorage) ; Prepared..Placed ; replaces = CallBuiltin, ElemGet, GetStringCodeUnit ; form = Open
+operation TryResolveRope (string: String/inspects, isRead...: Boolean/inspects) -> natural(boolean) ; reads(StringStorage) writes(StringStorage) ; Prepared..Placed ; replaces = CallBuiltin, ElemGet, GetStringCodeUnit ; runtime = TryResolveRope ; form = Open
+operation StringRange (length: Integer/inspects, first: Number/inspects, second?: Number/inspects, method: StringRangeMethod) -> results(natural(int[0, 2147483647]), natural(int[0, 2147483647])) ; none ; Prepared..Placed ; form = Open
+operation StringOrder (left: String/inspects, right: String/inspects) -> natural(int[-1, 1]) ; ResolvesRopes ; replaces = Less, LessEq, Greater, GreaterEq, CallBuiltin ; runtime = CompareStrings ; form = Closed
+operation WordOfText (string: String/inspects) -> natural(TextWord) ; none ; replaces = CallBuiltin ; form = Open
+operation ReverseWordOfText (word: TextWord/inspects) -> natural(TextWord) ; none ; form = Open
+operation HasTextInCell (string: String/inspects, word: TextWord/inspects) -> natural(int[0, 255]) ; none ; form = Open
+operation LocaleCompareToWord (string: String/inspects, other: String/inspects, word: TextWord/inspects, reversedWord: TextWord/inspects, flag: Integer/inspects) -> natural(int[-1, 1]) ; CreatesString ; replaces = CallBuiltin ; runtime = StringLocaleCompare ; form = Closed
+operation StringOrderToCharacter (string: String/inspects, codeUnit: UInt32) -> natural(int[-1, 1]) ; ResolvesRopes ; replaces = Less, LessEq, Greater, GreaterEq ; form = Open
+operation StringEqualsLiteral (string: String/inspects, length?: Integer/inspects, flat?: String/inspects, literal: String) [| engine hasLeftLoop] -> natural(boolean) ; reads(StringStorage) ; proves = Equality ; branches = May ; replaces = StrictEq, Eq ; runtime = StringEqualsLiteral ; formDependsOnLoop = true ; openUnder = EmptyLiteral, LengthOfSubject, FlatSubject ; closedUnder = Always, LiteralComparedByStub ; openIn = Loop
+operation ValueEqualsLiteral (value: Any/inspects, length?: Integer/inspects, literal: String) [| engine hasLeftLoop] -> natural(boolean) ; reads(StringStorage) ; proves = Equality ; branches = May ; replaces = StrictEq ; runtime = StringEqualsLiteral ; formDependsOnLoop = true ; openUnder = EmptyLiteral, LengthOfSubject ; closedUnder = Always, LiteralComparedByStub ; openIn = Loop
+operation StringStartsWithLiteral (string: String/inspects, literal: String) -> natural(boolean) ; ResolvesRopes ; branches = May ; replaces = CallBuiltin ; form = Open
+operation StringEndsWithLiteral (string: String/inspects, literal: String) -> natural(boolean) ; ResolvesRopes ; branches = May ; replaces = CallBuiltin ; form = Open
+operation StringIndexOfLiteral (string: String/inspects, position: Integer/inspects, start?: Integer/inspects, end?: Integer/inspects, literal: String) -> natural(int[-1, 2147483647]) ; ResolvesRopes ; replaces = CallBuiltin ; runtime = StringIndexOfLiteral ; form = Runtime
+operation StringIndexOfCharacter (string: String/inspects, position: Integer/inspects, start?: Integer/inspects, end?: Integer/inspects, codeUnit: UInt32) -> natural(int[-1, 2147483647]) ; ResolvesRopes ; replaces = CallBuiltin ; runtime = StringIndexOfCharacter ; form = Runtime
+operation StringLastIndexOfLiteral (string: String/inspects, position: Integer/inspects, start?: Integer/inspects, end?: Integer/inspects, literal: String) -> natural(int[-1, 2147483647]) ; ResolvesRopes ; Prepared..Placed ; replaces = CallBuiltin ; runtime = StringLastIndexOfLiteral ; form = Runtime
+operation StringRangeEqualsLiteral (string: String/inspects, start: Integer/inspects, end: Integer/inspects, literal: String) -> natural(boolean) ; ResolvesRopes ; branches = May ; replaces = CallBuiltin, Substring, StrictEq, Eq ; form = Closed
+operation StringRangeToNumber (string: String/inspects, start: Integer/inspects, end: Integer/inspects) -> natural(number) ; ResolvesRopes ; replaces = CallBuiltin, Substring, ToNumber, ToNumeric ; form = Runtime
+operation StringRangeParseInt (string: String/inspects, start: Integer/inspects, end: Integer/inspects, radix?: Integer/inspects) -> natural(number) ; ResolvesRopes ; replaces = CallBuiltin, Substring ; form = Runtime
+operation FindStringRangeInMap (map: Object/inspects, string: String/inspects, start: Integer/inspects, end: Integer/inspects) -> natural(int[-2, 8796093022207]) ; ResolvesRopes reads(CollectionStorage, CollectionEntries) ; replaces = CallBuiltin, Substring ; form = Runtime
+operation SubstringOrUndefined (string: String/inspects, start: Integer/inspects, end: Integer/inspects) -> natural(string | undefined) ; CreatesString ; interpreted = Allocation ; replaces = CallBuiltin, ElemGet ; form = Closed
+operation BoundsOfStringSplit (string: String/inspects, literal: String, count: UInt32) [countsEveryPiece] -> results(natural(int[-1, 2147483647]), natural(int[-1, 2147483647]), ..) ; ResolvesRopes ; replaces = CallBuiltin ; form = Open
+operation NewStringSplitArray (contents: Type, string: String/inspects, separator: String/inspects) -> allocation(Array<contents>) ; CreatesString ; interpreted = Allocation ; replaces = CallBuiltin ; form = Runtime
+
+family StringBuilderPart Selected..Placed ; replaces = StringBuilderAppend, Substring, CallBuiltin
+operation StringBuilderAppendConstant (builder: StringBuilder/inspects, string: String) -> none ; AppendsToBuilder ; runtime = StringBuilderAppendString ; form = Open
+operation StringBuilderAppendInteger (builder: StringBuilder/inspects, value: Integer/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppend ; form = Open
+operation StringBuilderAppendNumber (builder: StringBuilder/inspects, value: Number/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppend ; form = Open
+operation StringBuilderAppendString (builder: StringBuilder/inspects, value: String/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppendString ; form = Closed
+operation StringBuilderAppendStringRange (builder: StringBuilder/inspects, string: String/inspects, start: Integer/inspects, end: Integer/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppendStringRange ; form = Open
+operation StringBuilderAppendBoolean (builder: StringBuilder/inspects, value: Boolean/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppend ; form = Open
+operation StringBuilderAppendCodeUnit (builder: StringBuilder/inspects, value: Integer/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppendString ; form = Open
+operation StringBuilderAppendStringOrNullish (builder: StringBuilder/inspects, value: Any/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppend ; form = Closed
+operation StringBuilderAppendValue (builder: StringBuilder/inspects, value: Any/inspects) -> none ; AppendsToBuilder ; runtime = StringBuilderAppend ; form = Runtime
+engine operation StackStringBuilderAppendConstant (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, string: String) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppend ; base = builder ; form = Open
+engine operation StackStringBuilderAppendInteger (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, value: Integer/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppend ; base = builder ; form = Open
+engine operation StackStringBuilderAppendNumber (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, value: Number/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppend ; base = builder ; form = Open
+engine operation StackStringBuilderAppendString (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, value: String/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppend ; base = builder ; form = Closed
+engine operation StackStringBuilderAppendStringRange (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, string: String/inspects, start: Integer/inspects, end: Integer/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppendStringRange ; base = builder ; form = Closed
+engine operation StackStringBuilderAppendBoolean (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, value: Boolean/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppend ; base = builder ; form = Open
+engine operation StackStringBuilderAppendCodeUnit (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, value: Integer/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppendCodeUnit ; base = builder ; form = Open
+engine operation StackStringBuilderAppendStringOrNullish (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, value: Any/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppend ; base = builder ; form = Closed
+engine operation StackStringBuilderAppendValue (builder: StringBuilder/inspects, cursor: BuilderCursor/inspects, value: Any/inspects) -> natural(BuilderCursor) ; AppendsToBuilder ; runtime = StackStringBuilderAppend ; base = builder ; form = Runtime
+
+family CollectionIntrinsic Selected..Placed
+operation GetValueAtPlaceInMap (map: Object/inspects+readsContents, place: Integer/inspects) -> unknown => declared(map) ; reads(CollectionStorage, CollectionEntries) ; replaces = CallBuiltin ; form = Open
+operation FindKeyInMap (map: Object/inspects, key: Any/inspects) -> natural(int[-2, 8796093022207]) ; reads(CollectionStorage, CollectionEntries) ; replaces = CallBuiltin ; form = Closed
+operation CollectionColumns (collection: Object/inspects) [keysAreCells keysAreStrings readsValues areCachedInFrame] -> results(natural(int[0, 9007199254740991]), natural(int[0, 9007199254740991]), natural(int[0, 9007199254740991]), natural(int[0, 9007199254740991])) ; reads(CollectionStorage) ; form = Open
+operation GetMapValueByTag (map: Object/inspects+readsContents, key: Any/inspects, tags: Integer/inspects, mask?: Integer/inspects, keys?: Integer/inspects, values?: Integer/inspects, test?: Boolean/inspects) [keysAreCells] -> unknown => declared(map) ; reads(CollectionStorage, CollectionEntries) ; replaces = CallBuiltin ; form = Closed
+operation HasKeyByTag (collection: Object/inspects, key: Any/inspects, tags: Integer/inspects, mask?: Integer/inspects, keys?: Integer/inspects) [keysAreCells searchesSet] -> natural(boolean) ; reads(CollectionStorage, CollectionEntries) ; replaces = CallBuiltin ; form = Closed
+operation GetMapValueByStringTag (map: Object/inspects+readsContents, key: Any/inspects, tags: Integer/inspects, mask?: Integer/inspects, keys?: Integer/inspects, values?: Integer/inspects, test?: Boolean/inspects) -> unknown => declared(map) ; CreatesConstant ResolvesRopes reads(CollectionStorage, CollectionEntries) ; replaces = CallBuiltin ; form = Closed
+operation HasStringKeyByTag (collection: Object/inspects, key: Any/inspects, tags: Integer/inspects, mask?: Integer/inspects, keys?: Integer/inspects) [searchesSet] -> natural(boolean) ; CreatesConstant ResolvesRopes reads(CollectionStorage, CollectionEntries) ; replaces = CallBuiltin ; form = Closed
+operation MovesOfEntriesInCollections () -> natural(int[0, 9007199254740991]) ; reads(CollectionStorage) ; form = Open
+operation TryPutValueAtPlaceInMap (map: Object/inspects+writesContents, place: Integer/inspects, moves: Integer/inspects, value: Any/retains(map)) -> natural(boolean) ; reads(CollectionStorage) writes(CollectionEntries) ; replaces = CallBuiltin ; form = Open
+
+family ResolvedCall Selected..Placed
+operation ResolveCallTarget (callee: Any/inspects, argumentCount: UInt32) -> natural(CodeAddress) ; none ; form = Closed
+operation CallResolved (callee: Any/calls, target: CodeAddress/inspects, thisValue?: Any/retains, arguments...: Any/retains, calleeKey?: PropertyKey, calleeName?: String, calledBuiltin?: Builtin, with CallStamp) -> unknown ; unknownCode by Call ; accessClass = IndirectCall ; replaces = Call ; runsBeforeCallee = true ; form = Closed
+operation RegExpMatchLiteral (overload: BuiltinOverload, string: String/inspects, regExp?: Object/inspects, pattern: String, regExpFlags: RegExpFlags, matchForm: RegExpMatchForm) -> declared(overload) ; CreatesString reads(RegExpState) writes(RegExpState) ; relies = Pristine ; replaces = CallBuiltin ; form = Closed
+operation RegExpMatchLiteralInParts (string: String/inspects, regExp?: Object/inspects, pattern: String, regExpFlags: RegExpFlags) -> natural(boolean) ; CreatesString reads(RegExpState) writes(RegExpState) ; relies = Pristine ; replaces = CallBuiltin ; form = Closed
+operation MatchHeldRegExpParts (overload: BuiltinOverload, regExp: Object/inspects, string: String/inspects, lastIndex?: Integer/inspects, pattern: String, regExpFlags: RegExpFlags, count: UInt32) [isPrivate isExpected] -> natural(boolean) ; unknownCode ; replaces = CallBuiltin ; form = Closed
+operation GetRegExpLastIndex (regExp: Object/inspects) -> natural(int[0, 2147483647]) ; reads(RegExpState) ; replaces = CallBuiltin ; form = Open
+operation BoundsOfRegExpMatch (count: UInt32) -> results(natural(int[-1, 2147483647]), natural(int[-1, 2147483647]), ..) ; reads(RegExpState) ; replaces = CallBuiltin ; form = Open
+operation StringLengthWithoutMatches (overload: BuiltinOverload, string: String/inspects, regExp: Object/inspects) -> natural(int[0, 2147483647]) ; unknownCode ; replaces = CallBuiltin ; form = Closed
+engine operation MatchRegExpIntoFrame (overload: BuiltinOverload, regExp: Object/inspects, string: String/inspects, pattern?: String, regExpFlags: RegExpFlags) [isPrivate isExpected] -> natural(MatchRecord) ; unknownCode ; replaces = CallBuiltin ; form = Closed
+engine operation IsMatchInFrame (match: MatchRecord/inspects) -> natural(boolean) ; reads(RegExpState) ; replaces = CallBuiltin ; form = Open
+engine operation FrameMatchLength (match: MatchRecord/inspects) -> natural(int[0, 2147483647]) ; reads(RegExpState) ; replaces = CallBuiltin ; form = Open
+engine operation FrameMatchBounds (match: MatchRecord/inspects, index: Integer/inspects) -> results(natural(int[-1, 2147483647]), natural(int[-1, 2147483647])) ; reads(RegExpState) ; replaces = CallBuiltin ; form = Open
+engine operation NewArrayOfRegExpMatch (contents: Type, string: String/inspects, regExp: Object/inspects, match: MatchRecord/inspects) -> allocation(Array<contents>) ; CreatesString reads(RegExpState) ; interpreted = Allocation ; replaces = CallBuiltin ; form = Runtime
+engine operation GetMatchArrayGroups (matchArray: Object/inspects) -> natural(object) ; reads(RegExpState) ; replaces = CallBuiltin ; form = Open
+operation NewRegExpMatchArray (contents: Type, string: String/inspects, pattern: String, regExpFlags: RegExpFlags) -> allocation(Array<contents>) ; CreatesString reads(RegExpState) ; interpreted = Allocation ; replaces = CallBuiltin ; form = Runtime
+
+family InlineBuiltin Selected..Placed ; replaces = CallBuiltin
+operation CallInline (inlineBuiltin: InlineBuiltin, inlineParameters: List<UInt32>, overload: BuiltinOverload, receiver?: Any/retains+returns+calls, arguments...: Any/retains+returns+calls, calleeName?: String) [| engine isDoneInPlace] -> declared(overload) ; unknownCode by Inline ; accessClass = DirectCall ; formDependsOnLoop = true ; form = Closed
+terminator TryCallInline (inlineBuiltin: InlineBuiltin, inlineParameters: List<UInt32>, overload: BuiltinOverload, receiver?: Any/retains+returns+calls, arguments...: Any/retains+returns+calls) -> done(declared(overload)), miss ; unknownCode by Inline ; accessClass = DirectCall
+
+family Control Selected..Placed
+terminator TestAndBranch (condition: Boolean/inspects) -> taken(proof), notTaken(proof) ; none ; replaces = Branch

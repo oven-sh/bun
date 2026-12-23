@@ -1,0 +1,41 @@
+# The layout does not list "ky", so a store under a computed key reaches none of its fields under that name. The setter is handed the value all the same, and nobody else is.
+#   const made = { b: "y" }, row = { n: 1 };  Object.defineProperty(made, "ky", { set(v) { v.n = "text"; } });  made["k" + suffix] = row;  "ky" in made;
+# RUN: link fields layouts mechanisms=all
+# CHECK: field L2.0 "n" proven={{*}}string{{*}} writers-known
+# CHECK: layout L1 {{*}}stays-with-compiled-code
+
+layout L0 fields=[{key="set" declared={type=anything}}] ownFieldCount=1
+layout L1 module=m0 fields=[{key="b" declared={type=anything} flags=[IsRequired]}] ownFieldCount=1
+layout L2 module=m0 fields=[{key="n" declared={type=anything} flags=[IsRequired]}] ownFieldCount=1
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = String string="y"
+    v1 = NewObject -, v0 layout=L1 fields=[0]
+    v2 = FinishObject v1
+    v3 = Integer integer=1
+    v4 = NewObject -, v3 layout=L2 fields=[0]
+    v5 = FinishObject v4
+    v6 = Builtin builtin=Object
+    v7 = Builtin builtin=ObjectDefineProperty
+    v8 = String string="ky"
+    v9 = NewClosure function=f1
+    v10 = NewObject -, v9 layout=L0 fields=[0]
+    v11 = FinishObject v10
+    v12 = Call v7, v6, v2, v8, v11
+    v13 = String string="k"
+    v14 = Builtin builtin=GlobalThis
+    v15 = PropGet v14 key="suffix" [isFreeName]
+    v16 = Add v13, v15
+    ElemSet v2, v16, v5
+    v18 = PropHas v2 key="ky"
+    Return v18
+}
+function f1 name="set" module=m0 kind=Method length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = String string="text"
+    PropSet v0, v1 key="n"
+    v3 = Undefined
+    Return v3
+}

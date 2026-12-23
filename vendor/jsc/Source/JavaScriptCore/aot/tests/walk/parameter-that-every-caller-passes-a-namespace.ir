@@ -1,0 +1,67 @@
+# library.js: export function add(a, b) { return a + b }
+# user.js: export function use(handlers) { let sum = 0; while (sum < 3) sum = handlers.add(sum, 1); return sum }
+# main.js: import * as ns from "./library.js"; import { use } from "./user.js"; print(use(ns))
+# user.js does not import library.js, so the entry of `use` that calls by value may not name the namespace. Nobody in sight passes another object, so the body reads the variable of library.js all the same.
+# RUN: walk f3 mechanisms=all
+# CHECK-LABEL: code f3:Body
+# CHECK: b0(v0: L(m0)
+# CHECK-NOT: = PropGet
+# RUN(ENTRY): walk f3:GenericCallEntry mechanisms=all
+# ENTRY-NOT: testedType=L(m0)
+# RUN(RUNS): run-in-shell mechanisms=all
+# RUNS: 3
+# RUNS-NEXT: exited with 0
+# RUN(HELD): walk f3 mechanisms=all testing=CheckProofsAtRunTime
+# HELD: = GetModuleVariable {{*}}variable=g0
+# HELD: = PropGet {{*}}key="add"
+# HELD: = StrictEq
+# RUN(CHECKED): run-in-shell mechanisms=all testing=CheckProofsAtRunTime
+# CHECKED: 3
+# CHECKED-NEXT: exited with 0
+# RUN(CLOSED): run-in-shell mechanisms=none
+# CLOSED: 3
+# CLOSED-NEXT: exited with 0
+
+module m0 path="/library.js" displayPath="library.js" flags=[IsImportedAsNamespace] body=f1 exports=[{name="add" variable=g0}] namespaceLayout=L(m0)
+module m1 path="/user.js" displayPath="user.js" body=f4 exports=[{name="use" variable=g1}]
+module m2 path="/main.js" displayPath="main.js" body=f0 requests=[{target=m0 completes=true}, {target=m1 completes=true}]
+entry module=m2
+variable g0 name="add" module=m0 declared={type=function} initialization=Function function=f2 flags=[IsImmutable]
+variable g1 name="use" module=m1 declared={type=function} initialization=Function function=f3 flags=[IsImmutable]
+function f0 name="main" module=m2 kind=Module results=[{type=anything}] {
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = GetModuleVariable variable=g1
+    v3 = ModuleNamespace module=m0
+    v4 = Call v2, -, v3 calleeName="use"
+    v5 = Call v1, -, v4 calleeName="print"
+    Return
+}
+function f1 name="library" module=m0 kind=Module results=[{type=anything}] {
+    Return
+}
+function f2 name="add" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Add v0, v1
+    Return v2
+}
+function f3 name="use" module=m1 length=1 parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Integer integer=0
+    v2 = Integer integer=1
+    v3 = Integer integer=3
+    Jump -> next b1(v1)
+  b1(v4):
+    LoopHint
+    v6 = Less v4, v3
+    Branch v6 -> taken b2(), notTaken b3()
+  b2():
+    v7 = PropGet v0 key="add"
+    v8 = Call v7, v0, v4, v2 calleeKey="add" calleeName="handlers.add"
+    Jump -> next b1(v8)
+  b3():
+    Return v4
+}
+function f4 name="user" module=m1 kind=Module results=[{type=anything}] {
+    Return
+}

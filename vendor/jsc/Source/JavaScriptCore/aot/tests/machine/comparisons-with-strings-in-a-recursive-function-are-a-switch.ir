@@ -1,0 +1,58 @@
+# if (kind === "add") .. else if (kind === "mul") .. else if (kind === "sub") .., in a function that calls itself: comparisons of one value with texts are compiled as a switch, as they are in a loop.
+# The value is asked once whether it is a string, and its characters are loaded once.
+# RUN: emit f1:Body mechanisms=none+TypedOperations+Guesses+Folding+UnboxedNumbers+DirectCalls+Inlining
+# CHECK-LABEL: unit f1:Body
+# CHECK: = Load16Z({{*}}offset = 0, {{*}}characters8
+# CHECK-NOT: = Load16Z({{*}}characters8
+
+variable g0 name="weightOf" module=m0 declared={type=f1 flags=[IsFromCompiler]} initialization=Function function=f1 flags=[IsImmutable]
+module m0 path="main.ts" displayPath="main.ts" body=f0 namespaceLayout=L(m0)
+entry module=m0
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = GetModuleVariable variable=g0
+    v1 = Builtin builtin=GlobalThis
+    v2 = PropGet v1 key="input" [isFreeName]
+    v3 = Convert v2 declared={type=undefined|null|"add"|"mul"|"neg"|"sub" flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion
+    v4 = Call v0, -, v3 calleeName="weightOf" [isNeverInlined]
+    PropSet v1, v4 key="answer" mode=Strict
+    v6 = Undefined
+    Return v6
+}
+function f1 name="weightOf" module=m0 flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=undefined|null|"add"|"mul"|"neg"|"sub" flags=[OmitsNull, OmitsUndefined]}] results=[{type=number}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|"add"|"mul"|"neg"|"sub"):
+    v1 = String string="add"
+    v2 = StrictEq v0, v1
+    Branch v2 -> taken b1(), notTaken b2()
+  b1():
+    v3 = Integer integer=1
+    v4 = Convert v3 declared={type=number}
+    Return v4
+  b2():
+    v5 = String string="mul"
+    v6 = StrictEq v0, v5
+    Branch v6 -> taken b3(), notTaken b4()
+  b3():
+    v7 = Integer integer=2
+    v8 = Convert v7 declared={type=number}
+    Return v8
+  b4():
+    v9 = String string="sub"
+    v10 = StrictEq v0, v9
+    Branch v10 -> taken b5(), notTaken b6()
+  b5():
+    v11 = Integer integer=3
+    v12 = Convert v11 declared={type=number}
+    Return v12
+  b6():
+    v13 = GetModuleVariable variable=g0
+    v14 = Builtin builtin=GlobalThis
+    v15 = PropGet v14 key="input" [isFreeName]
+    v16 = Convert v15 declared={type=undefined|null|"add"|"mul"|"neg"|"sub" flags=[OmitsNull, OmitsUndefined]} illTypedCause=Assertion
+    v17 = Call v13, -, v16 calleeName="weightOf" [isNeverInlined]
+    v18 = Convert v17 declared={type=number}
+    v19 = Integer integer=1
+    v20 = Add v18, v19
+    v21 = Convert v20 declared={type=number}
+    Return v21
+}

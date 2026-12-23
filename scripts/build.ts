@@ -39,6 +39,7 @@ import {
 } from "./build/ci.ts";
 import { formatConfig, formatConfigUnchanged, type Config, type PartialConfig } from "./build/config.ts";
 import {
+  checkEngineGenerators,
   codegenConfigOf,
   configOf,
   configure,
@@ -48,6 +49,7 @@ import {
   summaryFiles,
   type ConfigureInput,
 } from "./build/configure.ts";
+import { unusableFile, unusableKey } from "./build/engine-store.ts";
 import { BuildError } from "./build/error.ts";
 import { build } from "./build/execute.ts";
 import type { Graph } from "./build/graph.ts";
@@ -133,7 +135,16 @@ async function main(): Promise<void> {
         if (!asking) graph.writeFiles();
         return graph;
       };
-      const exitCode = await build(first, configureAgain, args.targets, { ...args, env, progress });
+      const attempt = (graph: Graph) => build(graph, configureAgain, args.targets, { ...args, env, progress });
+      const unusable = unusableKey(first.buildDir);
+      let exitCode = await attempt(first);
+      // Not after a signal.
+      if (exitCode > 0 && exitCode < 128 && unusableKey(first.buildDir) !== unusable) {
+        status(`[engine] Compiling it instead. Delete ${first.abs(unusableFile)} to try the archive again.`);
+        checkEngineGenerators();
+        output = "";
+        exitCode = await attempt(configureAgain());
+      }
       return { exitCode, output, graph };
     } catch (error) {
       if (!(error instanceof BuildError)) throw error;
@@ -167,7 +178,23 @@ async function main(): Promise<void> {
     validateBunConfig(wanted);
     const unlock = await lock(wanted);
     const cfg = asking ? wanted : await provision(wanted);
-    const result = configure(cfg, toolchain);
+    let result = configure(cfg, toolchain);
+    const { engine } = result.output;
+    if (!asking && cfg.engineStore !== undefined && engine?.isPublished === false) {
+      const lookUp = [
+        join(import.meta.dirname, "build", "engine-lookup.ts"),
+        JSON.stringify(cfg.engineStore),
+        cfg.cacheDir,
+        engine.key,
+        ...(cfg.buildkite ? ["--wait"] : []),
+      ];
+      const found = spawnSync(process.execPath, lookUp, {
+        env: commandEnv({}, false),
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      if (found.status === 0) result = configure(cfg, toolchain);
+    }
+    if (!asking && cfg.webkit === "local" && !result.output.engine?.fromArchive) checkEngineGenerators();
     const written = writeFiles(result.graph);
     return {
       ...result,
@@ -348,7 +375,7 @@ function reportTimings(cfg: Config, graph: Graph, write: (text: string) => void)
   const chart = join(cfg.buildDir, timingsChartName());
   writeFileSync(chart, chartHtml(build));
   write(`\n${bold("chart")}  ${relative(process.cwd(), chart)}\n`);
-  if (isBuildkite) publishTimings(cfg, chart);
+  if (isBuildkite && cfg.buildkite) publishTimings(cfg, chart);
 }
 
 /**
@@ -472,6 +499,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   unifiedSources: "boolean",
   archiveDeps: "boolean",
   timeTrace: "boolean",
+  jscTests: "boolean",
   rustCodegenUnits: "number",
   rustIncremental: "boolean",
   rustLto: "boolean",
@@ -480,6 +508,8 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   ci: "boolean",
   buildkite: "boolean",
   webkit: "string",
+  engineStore: "string",
+  engineOnly: "boolean",
   localDeps: "string",
   packageManager: "string",
   buildDir: "string",
@@ -680,7 +710,7 @@ Options:
                                   canary, valgrind, hardened, requireMdwe,
                                   lockEnvironment, guardedPages, hardenedMalloc,
                                   executeOnlyStart,
-                                  webkit (prebuilt|local),
+                                  webkit (vendored|prebuilt|local),
                                   local-deps (name=path[,name=path] — build a
                                   vendored dep from a local checkout),
                                   package-manager (bun|npm, installs the

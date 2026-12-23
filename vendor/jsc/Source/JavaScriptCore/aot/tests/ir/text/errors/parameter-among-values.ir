@@ -1,0 +1,10 @@
+# A Parameter comes from the head of a block, never from its values
+# RUN: print
+# DIAGNOSTIC: IRTextError
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="f" parameters=[{type=number}] results=[{type=undefined}] {
+  b0(v0: number):
+    v1 = Parameter
+    Return
+}

@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { root as sourcesRoot, type Sources } from "../glob-sources.ts";
 import { builtinUsesJson, emitAotCodegen, type EngineSources } from "./aot.ts";
 import { generateBuildOptionsRs } from "./buildOptionsRs.ts";
-import { webkitVersionName, type CodegenFields } from "./config.ts";
+import type { CodegenFields } from "./config.ts";
 import { BuildError, assert } from "./error.ts";
 import type { Graph } from "./graph.ts";
 import { generateJsonByteClass } from "./jsonByteClass.ts";
@@ -712,7 +712,7 @@ function emitJsModules(ctx: Ctx): void {
       typesPath: cfg.typesDir,
       modulesPath,
       typesOnly: typesOnlySchemas(cfg, sources),
-      webkitVersion: webkitVersionName(cfg.webkitVersion),
+      webkitVersion: ctx.engine?.version ?? "none",
       ...guarded.options,
     },
   });

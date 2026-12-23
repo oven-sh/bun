@@ -1,0 +1,19 @@
+# a number that may be a fraction does not fit an int32
+# RUN: verify-code
+# CHECK: {{*}}the form of the record is none that its proven type allows
+# -- code
+# code f0:Body {
+#   b0(v0: anything @JSValue, v1: anything @JSValue) entry=0:
+#     v2: boolean @Boolean = TypeTest v0 testedType=undefined
+#     v3: fractional @Int32 = NumberOrNaN v0
+#     Return v0
+# }
+# -- end of code
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="picks" parameters=[{type=anything}, {type=i32}] results=[{type=anything}] {
+  b0(v0: anything, v1: i32):
+    v2 = String string="abcdefgh"
+    Return v0
+}
+entry module=m0

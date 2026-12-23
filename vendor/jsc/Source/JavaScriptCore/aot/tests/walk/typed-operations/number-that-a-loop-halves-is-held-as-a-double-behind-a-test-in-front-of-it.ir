@@ -1,0 +1,59 @@
+# function halve(a, b) { let n = a + 1, x = b + 1; while (n >= 8) { n = n / 2; x = x >>> 1 } return n + x }
+# `n` and `x` enter the loop as numbers or strings, and each turn makes a number of both. In front of the loop both are tested: it holds `n` as a double then. A string that enters goes to the other copy of the loop.
+# RUN: walk f1 mechanisms=all
+# CHECK: ({{*}}: number @Double{{*}}isLoopHead=true
+# RUN(RUNS): run-in-shell mechanisms=all globalThis.sequence = (list => () => list.shift())([99, 63, "9", 63, 99, "6", 0.5, 2, NaN, "x"]);
+# RUNS: 10.25
+# RUNS-NEXT: 9.6875
+# RUNS-NEXT: 9.25
+# RUNS-NEXT: 4.5
+# RUNS-NEXT: NaNx1
+# RUNS-NEXT: exited with 0
+
+module m0 path="/main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="halve" module=m0 declared={type=function} initialization=Function function=f1 flags=[IsImmutable]
+function f0 name="main" module=m0 kind=Module results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="print" [isFreeName]
+    v2 = PropGet v0 key="sequence" [isFreeName]
+    v3 = GetModuleVariable variable=g0
+    v4 = Integer integer=0
+    v5 = Integer integer=1
+    v6 = Integer integer=5
+    Jump -> next b1(v4)
+  b1(v7):
+    LoopHint
+    v9 = Less v7, v6
+    Branch v9 -> taken b2(), notTaken b3()
+  b2():
+    v10 = Call v2 calleeName="sequence"
+    v11 = Call v2 calleeName="sequence"
+    v12 = Call v3, -, v10, v11 calleeName="halve"
+    v13 = Call v1, -, v12 calleeName="print"
+    v14 = Add v7, v5
+    Jump -> next b1(v14)
+  b3():
+    Return
+}
+function f1 name="halve" module=m0 length=2 parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Integer integer=1
+    v3 = Integer integer=2
+    v4 = Integer integer=8
+    v5 = Add v0, v2
+    v6 = Add v1, v2
+    Jump -> next b1(v5, v6)
+  b1(v7, v8):
+    LoopHint
+    v10 = GreaterEq v7, v4
+    Branch v10 -> taken b2(), notTaken b3()
+  b2():
+    v11 = Div v7, v3
+    v12 = URShift v8, v2
+    Jump -> next b1(v11, v12)
+  b3():
+    v13 = Add v7, v8
+    Return v13
+}

@@ -75,6 +75,12 @@
     "node:test": "node ./scripts/runner.node.ts --quiet --exec-path=$npm_execpath --node-tests ",
     "node:test:cp": "bun ./scripts/fetch-node-test.ts ",
     "clean": "bun scripts/build/clean.ts",
+    "jsc:test": "bun ./scripts/jsc-test.ts",
+    "jsc:merge": "bun ./scripts/jsc.ts merge",
+    "jsc:apply": "bun ./scripts/jsc.ts apply",
+    "jsc:patch": "bun ./scripts/jsc.ts patch",
+    "jsc:import": "bun ./scripts/jsc.ts import",
+    "jsc:export": "bun ./scripts/jsc.ts export",
     "pin-webkit": "bun ./scripts/pin-webkit.ts",
     "sync-webkit-source": "bun ./scripts/sync-webkit-source.ts"
   }

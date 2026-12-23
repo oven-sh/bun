@@ -1,0 +1,7 @@
+aot/stubs/AOTStubAssemblerOperationCalls.cpp
+aot/stubs/AOTStubBlob.cpp
+aot/stubs/AOTStubsFieldReads.cpp
+aot/stubs/AOTStubsFieldStores.cpp
+aot/stubs/AOTStubsPropertyProbes.cpp
+aot/stubs/AOTStubsPropertyReadHandlers.cpp
+aot/stubs/AOTStubsPropertyStoreHandlers.cpp

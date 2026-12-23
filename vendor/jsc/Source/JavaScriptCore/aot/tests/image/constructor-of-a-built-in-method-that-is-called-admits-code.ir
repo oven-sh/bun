@@ -1,0 +1,18 @@
+# something.at.constructor(something)
+# What is read under the name of a method is taken for a function, also off a value that the build knows nothing about: its constructor evaluates the text it is called with.
+# OPTIONS: exclude=CodeOutsideImage
+# RUN: image
+# CHECK: flags {{*}}AdmitsUnknownJavaScript
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="something" [isFreeName]
+    v2 = PropGet v1 key="at"
+    v3 = PropGet v2 key="constructor"
+    v4 = Call v3, v2, v1 calleeKey="constructor" calleeName="constructor"
+    v5 = Undefined
+    Return v5
+}

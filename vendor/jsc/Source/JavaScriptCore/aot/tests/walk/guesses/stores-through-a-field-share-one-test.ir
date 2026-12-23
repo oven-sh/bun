@@ -1,0 +1,83 @@
+# function Scanner() { this.index = 0; this.line = 1; }
+# function Parser() { this.scanner = new Scanner; this.last = { index: 0, line: 0 }; }
+# Parser.prototype.next = function () { this.last.index = this.scanner.index; this.last.line = this.scanner.line; };
+# sink(Parser, Scanner); const p = new Parser; for (let i = 0; i < n; i++) p.next();
+# Anyone may call `next` on anything. Its stores are into a field of `this`, whose class is known where `this` is a Parser. One test in front answers for both stores, so neither runs code that could change what was read.
+# RUN: walk f3:Body mechanisms=all
+# CHECK-LABEL: code f3:Body
+# CHECK: PutSlot {{*}}key="index" {{*}}level=Proven
+# CHECK: PutSlot {{*}}key="line" {{*}}level=Proven
+# RUN(WHOLE): walk f3:Body mechanisms=all
+# WHOLE-LABEL: code f3:Body
+# WHOLE-NOT: PutSlot {{*}}level=Expected
+layout L0 kind=Instance name="Scanner" module=m0 constructor=f1 fields=[{key="index" declared={type=anything} flags=[IsRequired]}, {key="line" declared={type=anything} flags=[IsRequired]}] flags=[IsConstructorFunction] place=0 ownFieldCount=2
+layout L1 kind=Instance name="Parser" module=m0 position=100 constructor=f2 fields=[{key="last" declared={type=undefined|null|L2 flags=[IsFromCompiler, IsExpected]} flags=[IsRequired]}, {key="scanner" declared={type=undefined|null|L0 flags=[IsFromCompiler, IsExpected]} flags=[IsRequired]}] flags=[IsConstructorFunction] place=100 ownFieldCount=2
+layout L2 module=m0 position=190 fields=[{key="index" declared={type=anything} flags=[IsRequired]}, {key="line" declared={type=anything} flags=[IsRequired]}] place=190 ownFieldCount=2
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+variable g0 name="Scanner" module=m0 declared={type=f1 flags=[IsFromCompiler]} initialization=Function function=f1 flags=[IsImmutable] place=0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f2
+    v1 = Convert v0 declared={type=f2 flags=[IsFromCompiler]}
+    v2 = PropGet v1 key="prototype" @253
+    v3 = NewClosure function=f3 @270
+    PropSet v2, v3 key="next" @255
+    v5 = GetModuleVariable variable=g0 @587
+    v6 = Builtin builtin=GlobalThis @590
+    v7 = PropGet v6 key="sink" [isFreeName] @590
+    v8 = Call v7, -, v1, v5 @600
+    v9 = Construct v1 calleeName="Parser" @683
+    v10 = PropGet v6 key="n" [isFreeName] @690
+    v11 = ToNumber v10 @702
+    v12 = Integer @729
+    v13 = Convert v12 declared={type=number flags=[IsExpected]} @729
+    Jump -> next b1(v13) @727
+  b1(v14):
+    LoopHint @727
+    v16 = Less v14, v11 @731
+    Branch v16 -> taken b2(), notTaken b3() @731
+  b2():
+    v17 = PropGet v9 key="next" @739
+    v18 = Call v17, v9 calleeKey="next" calleeName="p.next" @741
+    v19 = Increment v14 @735
+    v20 = Convert v19 declared={type=number flags=[IsExpected]} @735
+    Jump -> next b1(v20) @735
+  b3():
+    v21 = Undefined @748
+    Return v21 @748
+}
+function f1 name="Scanner" module=m0 sourceRange={end=62} flags=[HasThis, HasExplicitName] thisType={type=L0 flags=[IsExpected]} results=[{type=anything}] {
+  b0(v0: L0):
+    v1 = Integer @24
+    PropSet v0, v1 key="index" @13
+    v3 = Integer integer=1 @42
+    PropSet v0, v3 key="line" @26
+    v5 = Undefined @44
+    Return v5 @44
+}
+function f2 name="Parser" module=m0 position=100 sourceRange={start=102 end=255} flags=[HasThis, HasExplicitName] thisType={type=L1 flags=[IsExpected]} results=[{type=anything}] {
+  b0(v0: L1):
+    v1 = GetModuleVariable variable=g0 @177
+    v2 = Construct v1 calleeName="Scanner" @173
+    PropSet v0, v2 key="scanner" @160
+    v4 = Integer @191
+    v5 = NewObject -, v4, v4 layout=L2 fields=[0, 1] @190
+    v6 = FinishObject v5 @190
+    PropSet v0, v6 key="last" @216
+    v8 = Undefined @216
+    Return v8 @216
+}
+function f3 module=m0 position=270 sourceRange={start=273 end=574} flags=[HasThis] thisType={type=L1 flags=[IsExpected]} results=[{type=anything}] {
+  b0(v0: L1):
+    v1 = PropGet v0 key="last" @281
+    v2 = PropGet v0 key="scanner" @297
+    v3 = PropGet v2 key="index" @302
+    PropSet v1, v3 key="index" @286
+    v5 = PropGet v0 key="last" @316
+    v6 = PropGet v0 key="scanner" @331
+    v7 = PropGet v6 key="line" @336
+    PropSet v5, v7 key="line" @321
+    v9 = Undefined @515
+    Return v9 @515
+}

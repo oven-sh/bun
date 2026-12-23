@@ -75,6 +75,21 @@ test("ci.ts asks for a build's zips by the name that scripts/build/ci.ts gives t
   expect(targets.map(target => computeBunTriplet(target as Config))).toEqual(targets.map(getTargetTriplet));
 });
 
+test("a build of main, which is the canary, takes no engine archive", () => {
+  const body = /^function getBuildArgs\(target: Target, options: PipelineOptions\): string (\{[\s\S]*?^\})/m.exec(
+    ciScript,
+  );
+  if (body === null) throw new Error("getBuildArgs was not found in .buildkite/ci.ts");
+  const getBuildArgs = new Function("target", "options", "isMainBranch", body[1]);
+  const compiling = (isMain: boolean) =>
+    targets.filter(target =>
+      getBuildArgs(target, { canary: true }, () => isMain)
+        .split(" ")
+        .includes("--engine-store=off"),
+    );
+  expect({ main: compiling(true), pullRequest: compiling(false) }).toEqual({ main: targets, pullRequest: [] });
+});
+
 test("upload-s3.ts sends the path of each file of a release as aws4fetch signs it", async () => {
   // What aws4fetch 1.0.17 signs for the path of an S3 host (dist/aws4fetch.esm.mjs:125-137). It sends the path as it is.
   const signed = (pathname: string) =>

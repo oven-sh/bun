@@ -1,0 +1,44 @@
+# class Ref {}   type Refs = { id: Ref }, rows { id: number }: one layout, whose field is declared as either
+# function same(a, b) { return a.id === b.id; }   sink(Ref, same, make);
+# A comparison says nothing of an object: where the types leave both open, the number is asked for in front.
+# RUN: walk f2:Body mechanisms=all
+# CHECK-LABEL: code f2:Body
+# CHECK-NOT: = ShapeTest {{*}}layouts=[L0]
+# CHECK: Return
+# RUN(SHELL): run-in-shell globalThis.sink = (Ref, same, make) => { const r = new Ref(); print(same(make(1), make(1)), same(make(1), make(2)), same(make(r), make(r)), same(make(r), make(new Ref())), same(make(1), make(1.5)), same(make("a"), make("a")), same(make(NaN), make(NaN)), same(make(0), make(-0)), same(make(undefined), make(undefined)), same(make(null), make(undefined)), same(make(2n), make(2n))); };
+# SHELL: true false true false false true false true true false true
+# SHELL-NEXT: exited with 0
+layout L0 kind=Instance name="Ref" module=m0 constructor=f1
+layout L1 module=m0 fields=[{key="id" declared={type=undefined|null|number|L0 flags=[IsExpected]} flags=[IsRequired]}] ownFieldCount=1
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = NewClosure function=f1
+    v1 = NewClass v0 layout=L0
+    v2 = FinishClass v1 layout=L0
+    v3 = NewClosure function=f2
+    v4 = NewClosure function=f3
+    v5 = Builtin builtin=GlobalThis
+    v6 = PropGet v5 key="sink" [isFreeName]
+    v7 = Call v6, -, v2, v3, v4
+    Return v7
+}
+function f1 name="Ref" module=m0 kind=BaseConstructor flags=[HasNewTarget, HasExplicitName] thisType={type=anything} parameters=[] results=[{type=object flags=[IsFromCompiler]}] constructedClass=L0 {
+  b0(v0: anything):
+    v1 = GetConstructPrototype v0 layout=L0
+    v2 = NewObject v1 layout=L0
+    Return v2
+}
+function f2 name="same" module=m0 length=2 thisType={type=anything} parameters=[{type=undefined|null|L1 flags=[IsExpected]}, {type=undefined|null|L1 flags=[IsExpected]}] results=[{type=anything}] {
+  b0(v0: undefined|null|L1, v1: undefined|null|L1):
+    v2 = PropGet v0 key="id" @10
+    v3 = PropGet v1 key="id" @11
+    v4 = StrictEq v2, v3 @12
+    Return v4
+}
+function f3 name="make" module=m0 length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = NewObject -, v0 layout=L1 fields=[0]
+    Return v1
+}

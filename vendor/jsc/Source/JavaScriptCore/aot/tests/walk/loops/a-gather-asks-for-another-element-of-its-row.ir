@@ -1,0 +1,246 @@
+# The read of one element of a row does not show that another one is there.
+# -- source: main.ts
+# function multiply(left: number[][], right: number[][], product: number[][], width: number, depth: number) {
+#   const column = new Array(depth);
+#   for (let x = 0; x < width; x++) {
+#     for (let z = 0; z < depth; z++) {
+#       const element = right[z][x];
+#       if (right[z][z] !== undefined) column[z] = element;
+#     }
+#     for (let y = 0; y < width; y++) {
+#       let sum = 0;
+#       for (let z = 0; z < depth; z++) sum += left[y][z] * column[z];
+#       product[y][x] = sum;
+#     }
+#   }
+# }
+# function table(shortRow: number): number[][] {
+#   const rows: number[][] = [];
+#   for (let y = 0; y < 12; y++) {
+#     const row: number[] = [];
+#     for (let x = 0; x < (y === shortRow ? 5 : 12); x++) row.push(y * 10 + x + 0.5);
+#     rows.push(row);
+#   }
+#   if (shortRow === 7) delete rows[5][5];
+#   return rows;
+# }
+# for (let round = 0; round < 8; round++) {
+#   const product = table(-1);
+#   multiply(table(-1), table(round), product, 4 + (round & 1), 11 + (round & 1));
+#   console.log(product[0][0]);
+# }
+# -- end of source
+# RUN: compile mechanisms=all
+# STATISTIC: GatherLoops = 0
+# CHECK: image not empty
+
+module m0 path="main.ts" displayPath="main.ts" body=f0 namespaceLayout=L(m0)
+module m1 path="/$bun/js/engine/ArrayIteratorPrototype.ts" displayPath="/$bun/js/engine/ArrayIteratorPrototype.ts" flags=[IsLibrary] namespaceLayout=L(m1)
+entry module=m0
+data d0 root=Array{contents=undefined|null|Array<number>} module=m0
+data d1 root=Array{contents=number} module=m0
+function f0 module=m0 kind=Module flags=[IsChecked] thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1 @0
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]} @0
+    v2 = NewClosure function=f2 @0
+    v3 = Convert v2 declared={type=f2 flags=[IsFromCompiler]} @0
+    v4 = Integer @805
+    v5 = Convert v4 declared={type=number} @805
+    Jump -> next b1(v5) @797
+  b1(v6: number):
+    LoopHint @797
+    v8 = Integer integer=8 @816
+    v9 = Less v6, v8 @808
+    Branch v9 -> taken b2(), notTaken b3() @808
+  b2():
+    v10 = Integer integer=-1 @854
+    v11 = Call v3, -, v10 calleeName="table" @848
+    v12 = Integer integer=-1 @876
+    v13 = Call v3, -, v12 calleeName="table" @870
+    v14 = Call v3, -, v6 calleeName="table" @881
+    v15 = Integer integer=4 @904
+    v16 = Integer integer=1 @917
+    v17 = BitAnd v6, v16 @909
+    v18 = Add v15, v17 @904
+    v19 = Integer integer=11 @921
+    v20 = Integer integer=1 @935
+    v21 = BitAnd v6, v20 @927
+    v22 = Add v19, v21 @921
+    v23 = Call v1, -, v13, v14, v11, v18, v22 calleeName="multiply" @861
+    v24 = Builtin builtin=GlobalThis @942
+    v25 = PropGet v24 key="console" [isFreeName] @942
+    v26 = Convert v25 declared={type=builtin(Console) flags=[IsExpected]} @942
+    v27 = PropGet v26 key="log" @942
+    v28 = PropGet v26 key="log" @942
+    v29 = Integer @954
+    v30 = ElemGet v11, v29 @954
+    v31 = Integer @954
+    v32 = ElemGet v30, v31 @962
+    v33 = Call v28, v26, v32 calleeKey="log" calleeName="console.log" @950
+    v34 = Increment v6 @819
+    v35 = Convert v34 declared={type=number} @819
+    Jump -> next b1(v35) @819
+  b3():
+    v36 = Undefined @819
+    Return v36 @819
+}
+function f1 name="multiply" module=m0 flags=[IsChecked, HasExplicitName] length=5 thisType={type=anything} parameters=[{type=undefined|null|Array<undefined|null|Array<number>> flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|Array<undefined|null|Array<number>> flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|Array<undefined|null|Array<number>> flags=[OmitsNull, OmitsUndefined]}, {type=number}, {type=number}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|Array<undefined|null|Array<number>>, v1: undefined|null|Array<undefined|null|Array<number>>, v2: undefined|null|Array<undefined|null|Array<number>>, v3: number, v4: number):
+    v5 = Builtin builtin=Array @129
+    v6 = Construct v5, -, v4 calleeName="Array" @129
+    v7 = Convert v6 declared={type=undefined|null|Array flags=[OmitsNull, OmitsUndefined]} illTypedCause=DeclarationWithoutBody @125
+    v8 = Integer @158
+    v9 = Convert v8 declared={type=number} @158
+    Jump -> next b1(v9) @154
+  b1(v10: number):
+    LoopHint @154
+    v12 = Less v10, v3 @161
+    Branch v12 -> taken b2(), notTaken b15() @161
+  b2():
+    v13 = Integer @196
+    v14 = Convert v13 declared={type=number} @196
+    Jump -> next b3(v14) @192
+  b3(v15: number):
+    LoopHint @192
+    v17 = Less v15, v4 @199
+    Branch v17 -> taken b4(), notTaken b8() @199
+  b4():
+    v18 = ElemGet v1, v15 @239
+    v19 = ElemGet v18, v10 @245
+    v20 = ElemGet v1, v15 @262
+    v21 = ElemGet v20, v15 @268
+    v22 = TypeTest v21 testedType=undefined @262
+    Branch v22 -> taken b5(| 0), notTaken b6(| 0) @262
+  b5(v23):
+    Jump -> next b7() @262
+  b6(v24):
+    ElemSet v7, v15, v19 @289
+    Jump -> next b7() @289
+  b7():
+    v26 = Increment v15 @210
+    v27 = Convert v26 declared={type=number} @210
+    Jump -> next b3(v27) @210
+  b8():
+    v28 = Integer @333
+    v29 = Convert v28 declared={type=number} @333
+    Jump -> next b9(v29) @329
+  b9(v30: number):
+    LoopHint @329
+    v32 = Less v30, v3 @336
+    Branch v32 -> taken b10(), notTaken b14() @336
+  b10():
+    v33 = Integer @370
+    v34 = Convert v33 declared={type=number} @370
+    v35 = Integer @392
+    v36 = Convert v35 declared={type=number} @392
+    Jump -> next b11(v34, v36) @388
+  b11(v37: number, v38: number):
+    LoopHint @388
+    v40 = Less v38, v4 @395
+    Branch v40 -> taken b12(), notTaken b13() @395
+  b12():
+    v41 = ElemGet v0, v30 @418
+    v42 = ElemGet v41, v38 @423
+    v43 = ElemGet v7, v38 @431
+    v44 = Mul v42, v43 @418
+    v45 = Add v37, v44 @418
+    v46 = Convert v45 declared={type=number} @411
+    v47 = Increment v38 @406
+    v48 = Convert v47 declared={type=number} @406
+    Jump -> next b11(v46, v48) @406
+  b13():
+    v49 = ElemGet v2, v30 @448
+    ElemSet v49, v10, v37 @456
+    v51 = Increment v30 @347
+    v52 = Convert v51 declared={type=number} @347
+    Jump -> next b9(v52) @347
+  b14():
+    v53 = Increment v10 @172
+    v54 = Convert v53 declared={type=number} @172
+    Jump -> next b1(v54) @172
+  b15():
+    v55 = Undefined @172
+    Return v55 @172
+}
+function f2 name="table" module=m0 position=481 flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=number}] results=[{type=undefined|null|Array<undefined|null|Array<number>> flags=[OmitsNull, OmitsUndefined]}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: number):
+    v1 = Data data=d0 @555
+    v2 = Convert v1 declared={type=undefined|null|Array<undefined|null|Array<number>> flags=[OmitsNull, OmitsUndefined]} @555
+    v3 = Integer @574
+    v4 = Convert v3 declared={type=number} @574
+    Jump -> next b1(v4) @570
+  b1(v5: number):
+    LoopHint @570
+    v7 = Integer integer=12 @581
+    v8 = Less v5, v7 @577
+    Branch v8 -> taken b2(), notTaken b9() @577
+  b2():
+    v9 = Data data=d1 @618
+    v10 = Convert v9 declared={type=undefined|null|Array<number> flags=[OmitsNull, OmitsUndefined]} @618
+    v11 = Integer @639
+    v12 = Convert v11 declared={type=number} @639
+    Jump -> next b3(v12) @635
+  b3(v13: number):
+    LoopHint @635
+    v15 = StrictEq v5, v0 @647
+    Branch v15 -> taken b4(), notTaken b5() @647
+  b4():
+    v16 = Integer integer=5 @664
+    Jump -> next b6(v16) @664
+  b5():
+    v17 = Integer integer=12 @668
+    Jump -> next b6(v17) @668
+  b6(v18):
+    v19 = Less v13, v18 @642
+    Branch v19 -> taken b7(), notTaken b8() @642
+  b7():
+    v20 = PropGet v10 key="push" @678
+    v21 = Integer integer=10 @691
+    v22 = Mul v5, v21 @687
+    v23 = Add v22, v13 @687
+    v24 = Double number=0.5 @700
+    v25 = Add v23, v24 @687
+    v26 = Call v20, v10, v25 calleeKey="push" calleeName="row.push" @682
+    v27 = Convert v26 declared={type=number} illTypedCause=DeclarationWithoutBody @678
+    v28 = Increment v13 @673
+    v29 = Convert v28 declared={type=number} @673
+    Jump -> next b3(v29) @673
+  b8():
+    v30 = PropGet v2 key="push" @710
+    v31 = Call v30, v2, v10 calleeKey="push" calleeName="rows.push" @715
+    v32 = Convert v31 declared={type=number} illTypedCause=DeclarationWithoutBody @710
+    v33 = Increment v5 @585
+    v34 = Convert v33 declared={type=number} @585
+    Jump -> next b1(v34) @585
+  b9():
+    v35 = Integer integer=7 @749
+    v36 = StrictEq v0, v35 @736
+    Branch v36 -> taken b10(), notTaken b11() @736
+  b10():
+    v37 = Integer integer=5 @759
+    v38 = ElemGet v2, v37 @759
+    v39 = Integer integer=5 @759
+    v40 = ElemDelete v38, v39 @767
+    Jump -> next b11() @767
+  b11():
+    Return v2 @780
+}
+function f3 name="next" module=m1 position=25 kind=Method role=Library flags=[HasThis, IsChecked, IsHiddenInStackTraces, HasExplicitName] enclosingRuntimeFunction=ArrayIteratorPrototypeNext thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame] {
+  b0(v0: anything):
+    v1 = HasJSType v0 first=5 last=5 @78
+    v2 = ToBoolean v1 @78
+    Branch v2 -> taken b1(| 0), notTaken b2(| 0) @78
+  b1(v3):
+    v4 = Convert v0 declared={type=object flags=[IsFromCompiler, IsClaim]} @229
+    v5 = StepArrayIterator v4 @229
+    v6 = ResultAt v5 index=1 @286
+    v7 = ResultAt v5 @334
+    v8 = Convert v7 declared={type=boolean flags=[IsFromCompiler, IsClaim]} @266
+    v9 = CreateIteratorResult v6, v8 @266
+    Return v9 @266
+  b2(v10):
+    v11 = ThrowNewError errorKind=TypeError message="%ArrayIteratorPrototype%.next requires that |this| be an Array Iterator instance" @110
+    Unreachable @110
+}
+runtimefunction id=ArrayIteratorPrototypeNext function=f3 visibility=Private

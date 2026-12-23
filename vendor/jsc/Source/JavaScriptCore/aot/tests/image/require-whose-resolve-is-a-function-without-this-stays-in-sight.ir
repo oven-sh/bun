@@ -1,0 +1,25 @@
+# require.resolve = () => 1; require.resolve(1);
+# The control of require-whose-resolve-is-a-function-that-reads-this-has-gone-out-of-sight.ir: nothing can come by `require`.
+# OPTIONS: exclude=CodeOutsideImage
+# RUN: image
+# CHECK: flags
+# CHECK-NOT: LoadsModulesByName
+
+module m0 path="/main.cjs" displayPath="main.cjs" kind=CommonJs flags=[CachesEvaluationError] exportRule=CommonJs requireResult=ModuleExports body=f0 exportsVariable=g0
+entry module=m0
+variable g0 name="exports" module=m0 declared={type=anything} initialization=Undefined
+function f0 name="main" module=m0 kind=CommonJsModule flags=[IsSloppy] results=[{type=anything}] {
+    v0 = Integer integer=0
+    PutModuleVariable v0 variable=g0
+    v2 = ModuleBuiltin builtin=ModuleRequire module=m0
+    v3 = NewClosure function=f1
+    PropSet v2, v3 key="resolve"
+    v5 = Integer integer=1
+    v6 = PropGet v2 key="resolve"
+    v7 = Call v6, v2, v5
+    Return
+}
+function f1 module=m0 results=[{type=anything}] {
+    v0 = Integer integer=1
+    Return v0
+}

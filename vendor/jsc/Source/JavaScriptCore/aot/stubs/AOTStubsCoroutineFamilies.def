@@ -1,0 +1,34 @@
+/*
+ * Copyright (C) 2026 Oven, Inc. All rights reserved.
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+v(NewPromise, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NewPromise)
+v(NewPromiseBeforeBody, CalledByCode, (FirstArgument, SecondArgument, ThirdArgument, FourthArgument, FifthArgument, SixthArgument), FormAxis, 0, 0, X86_64Only, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NewPromiseBeforeBody)
+v(ReturnFulfilledPromise, CalledByCode, (), NoAxis, 0, 0, X86_64Only, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, ReturnFulfilledPromise)
+v(PromiseThen, CalledByCode, (OnFulfilled, OnRejected), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, PromiseThen)
+v(NewReactionChain, CalledByCode, (), CountAxis | SlowPathRecurs, 0, 4, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NewReactionChain)
+v(StartReactionChain, CalledByCode, (OfPromise, OfValue), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StartReactionChain)
+v(IsNotThenable, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, Leaf, ClobbersOnlyScratch, AsOperation, IsNotThenable)
+v(ResolveReturnedPromise, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ResolveReturnedPromise)
+v(ReturnAsyncResult, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ReturnAsyncResult)
+v(ReturnAsyncResultInTailPosition, CalledByCode, (RestoresNothing, RestoresRBX, RestoresR15, RestoresBoth, UndefinedRestoresNothing, UndefinedRestoresRBX, UndefinedRestoresR15, UndefinedRestoresBoth), FormAxis, 0, 0, X86_64Only, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ReturnAsyncResultInTailPosition)
+
+v(AwaitBySavingFrame, CalledByCode, (Value, ResultOfCallWithoutPromise, ValueInModuleBody, Resolution), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, AwaitBySavingFrame)
+v(AwaitWithSavedFrame, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, AwaitBySavingFrame)
+v(SuspendGenerator, CalledByCode, (Yield, AsyncAwait, AsyncYield, AsyncYieldAfterAwait), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, SuspendGenerator)
+
+v(StepGenerator, CalledByCode, (IsUnmodifiedGenerator, IsGenerator, IsUnmodified, None), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StepGenerator)
+v(ResumeSteppedGenerator, CalledByCode, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, ResumeSteppedGenerator)
+v(EnterSavedFrame, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterSavedFrame)
+v(ResumeNextJob, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterSavedFrame)
+v(HandlerOfJobReturn, InternalEntry, (), NoAxis, 0, 0, X86_64Only, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterSavedFrame)
+v(EnterHandlerOfJob, EnteredByRuntime, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterSavedFrame)
+v(EnterGeneratorFrame, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, EnterGeneratorFrame)
+v(RestoreSavedFrameToStack, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RestoreSavedFrameToStack)
+
+v(StepAsyncGenerator, CalledByCode, (InAsyncFunction, InAsyncGenerator), FormAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, StepAsyncGenerator)
+v(RunAsyncGeneratorStep, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RunAsyncGeneratorStep)
+v(StepAsyncIteratorInEngine, InternalEntry, (), NoAxis, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersLikeCall, AsOperation, RunAsyncGeneratorStep)
+v(NewHeapFrame, CalledByCode, (), SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NewHeapFrame)
+v(NewAsyncGenerator, CalledByCode, (OfProgram, OfLibrary), FormAxis | SlowPathRecurs, 0, 0, AllISAs, NoISA, NoChoice, Never, MayCall, ClobbersOnlyScratch, AsOperation, NewAsyncGenerator)

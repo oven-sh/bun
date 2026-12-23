@@ -1,0 +1,6 @@
+
+PASS AbstractModuleSource is not a global
+PASS AbstractModuleSource intrinsic
+PASS AbstractModuleSourceProto intrinsic
+PASS AbstractModuleSourceProto toStringTag brand check
+

@@ -1,0 +1,8 @@
+# a module of code outside the image has a type attribute, with which the loader of the host is asked, and so does a file of the image whose path ends in its type; nothing asks the loader for a value of the host
+# RUN: verify
+# DIAGNOSTIC: InvalidModule 1
+
+module m0 path="main" displayPath="main" requests=[{target=m1 completes=true}, {target=m2 completes=true}, {target=m3 completes=true}]
+module m1 path="./good.txt" displayPath="./good.txt" kind=External typeAttribute="toml" referrer=m0
+module m2 path="goodFile?ts" displayPath="goodFile" typeAttribute="ts"
+module m3 path="badHostValue" displayPath="badHostValue" kind=External exportRule=CommonJsIgnoringAnnotation externalKind=HostValue typeAttribute="toml" referrer=m0

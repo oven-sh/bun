@@ -1,0 +1,21 @@
+# a parameter does not say what it holds
+# RUN: verify-code
+# CHECK: OpcodeNotInForm: {{*}}an argument of an edge is a list of keys and values in a row, and a parameter does not say so
+# -- code
+# code f0:Body {
+#   b0(v0: anything @JSValue) entry=0:
+#     v1: Array @JSValue = CallBuiltin -, v0 overload=CompilerHelpersOwnEntriesFlat/0 traits=[mayThrow, mayThrowByRule, mayCollect, mayCallUnknownCode, mayBeTerminated, mayWriteObservableState, mayTouchMemory, mayWriteOutsideObjects]
+#     Jump -> next b1(v1)
+#   b1(v2: Array @JSValue):
+#     Return v2
+# }
+# -- end of code
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="picks" parameters=[{type=anything}] results=[{type=anything}] {
+  b0(v0: anything):
+    v1 = Builtin builtin=ObjectEntries
+    v2 = Call v1, -, v0 calleeName="entries"
+    Return v2
+}
+entry module=m0

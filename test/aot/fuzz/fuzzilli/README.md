@@ -48,12 +48,12 @@ bun test/aot/fuzz/fuzzilli/run-alone.ts --bun build/release/bun --work /tmp/alon
 
 ## Run Fuzzilli
 
-You need Linux, Swift 6.3 and a WebKit checkout.
+You need Linux, Swift 6.3 and ICU's development package.
 
 Build Bun with coverage. `--fuzzilli-compiler-only=on` limits C++ coverage to the functions in `scripts/build/fuzzilli-compiler-coverage.txt`. In Rust, only the crates named `bun_aot*` and `bun_sema*` report coverage.
 
 ```sh
-BUN_WEBKIT_PATH=<WebKit> bun scripts/build.ts --profile=release-local --asan=on --assertions=on \
+bun scripts/build.ts --profile=release-local --asan=on --assertions=on \
   --fuzzilli=on --fuzzilli-compiler-only=on --rust-lto=off --build-dir=build/fuzzilli
 ```
 

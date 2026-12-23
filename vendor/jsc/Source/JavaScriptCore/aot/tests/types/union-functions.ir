@@ -1,0 +1,17 @@
+# Lists of functions and of built-ins unite. function and object keep what is listed beside them: it says what to expect, and rules nothing out.
+# The closure of a function is an argument: as the type of a parameter, a function that is only a signature stands for any function.
+# RUN: union f1 f2 function builtin(ArrayPrototypePush) object undefined
+# CHECK: t0 | t1 = f1|f2
+# CHECK: t0 | t2 = function|f1
+# CHECK: t0 | t3 = builtin(ArrayPrototypePush)|f1
+# CHECK: t0 | t4 = object|f1
+# CHECK: t0 | t5 = undefined|f1
+# CHECK: t2 | t3 = function|builtin(ArrayPrototypePush)
+# CHECK: t3 | t4 = object|builtin(ArrayPrototypePush)
+# CHECK: laws hold
+
+module m0 path="main.js" displayPath="main.js"
+function f0 name="types" role=Signature results=[{type=undefined}]
+function f1 name="first" role=Signature results=[{type=anything}]
+function f2 name="second" role=Signature results=[{type=anything}]
+entry module=m0

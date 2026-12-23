@@ -309,6 +309,12 @@ export class Graph {
     this.edges.push(edge);
   }
 
+  /** For another edge to write their outputs. */
+  removeEdges(edges: ReadonlySet<Edge>): void {
+    for (const edge of edges) for (const out of [...edge.outputs, ...edge.implicitOutputs]) this.producers.delete(out);
+    this.edges.splice(0, Infinity, ...this.edges.filter(edge => !edges.has(edge)));
+  }
+
   /** A name for a group of other targets. */
   phony(name: string, deps: string[]): void {
     this.build({ outputs: [name], rule: "phony", inputs: deps });

@@ -1,0 +1,3 @@
+
+PASS Import a Wasm module that cannot be encoded in UTF-8
+

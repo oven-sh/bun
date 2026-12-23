@@ -419,7 +419,7 @@ export async function extractZip(zipPath: string, dest: string): Promise<void> {
  * A missing prebuilt tarball is a bad pin, not a network blip. The
  * `autobuild-preview-pr-*` WebKit tags are the sharp edge: GitHub deletes the
  * preview release when the PR merges or closes, so every build 404s at once.
- * Say so, and say which line to edit.
+ * Say so, and say what to run.
  */
 function prebuiltDownloadError(name: string, url: string, cause: unknown): Error {
   const message = cause instanceof Error ? cause.message : String(cause);
@@ -431,9 +431,9 @@ function prebuiltDownloadError(name: string, url: string, cause: unknown): Error
       file: "scripts/build/deps/webkit.ts",
       hint:
         "WEBKIT_VERSION points at an `autobuild-preview-pr-*` tag. Those releases only exist " +
-        "while the WebKit PR is open — this one has merged, closed, or been re-tagged. Set " +
-        "WEBKIT_VERSION in scripts/build/deps/webkit.ts to the merged main sha (see " +
-        "https://github.com/oven-sh/WebKit/releases).",
+        "while the WebKit PR is open — this one has merged, closed, or been re-tagged. Run " +
+        "`bun run jsc:import <clone> <merged main sha>` and `bun run pin-webkit` (see " +
+        "https://github.com/oven-sh/WebKit/releases). If the tag came from --webkit-version, change that instead.",
     });
   }
   if (missing) {

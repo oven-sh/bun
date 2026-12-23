@@ -1,0 +1,103 @@
+# function count(t, n) { let c = 0; for (let i = 0; i < n; i++) { if (t[i].kind === 2) c++; } return c; }
+# function countTrue(t, n) { let c = 0; for (let i = 0; i < n; i++) { if (t[i].active) c++; } return c; }
+# function countText(t, n) { let c = 0; for (let i = 0; i < n; i++) c += t[i].name.length; return c; }  sink(count, countTrue, countText);
+# Nothing is known of the elements of `t`. No loop calculates with a field. The loops that compare one or take its length are built again with the field read at its site; the loop that tests one is not.
+# RUN: walk f1:Body mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: = GetValueAtSiteOrAbsent {{*}}key="kind"
+# RUN(TRUE): walk f2:Body mechanisms=all
+# TRUE-LABEL: code f2:Body
+# TRUE-NOT: = GetValueAtSiteOrAbsent
+# RUN(TEXT): walk f3:Body mechanisms=all
+# TEXT-LABEL: code f3:Body
+# TEXT: = GetValueAtSiteOrAbsent {{*}}key="name"
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=GlobalThis
+    v1 = PropGet v0 key="sink" [isFreeName]
+    v2 = NewClosure function=f1
+    v3 = NewClosure function=f2
+    v4 = NewClosure function=f3
+    v5 = Call v1, -, v2, v3, v4
+    Return v5
+}
+function f1 name="count" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Integer
+    v3 = Convert v2 declared={type=number flags=[IsExpected]}
+    v4 = Integer
+    v5 = Convert v4 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v3, v5)
+  b1(v6, v7):
+    LoopHint
+    v9 = Less v7, v1
+    Branch v9 -> taken b2(), notTaken b5()
+  b2():
+    v10 = ElemGet v0, v7 @10
+    v11 = PropGet v10 key="kind" @20
+    v12 = Integer integer=2
+    v13 = StrictEq v11, v12 @30
+    Branch v13 -> taken b3(), notTaken b4(v6) @40
+  b3():
+    v14 = Increment v6 @50
+    v15 = Convert v14 declared={type=number flags=[IsExpected]} @50
+    Jump -> next b4(v15)
+  b4(v16):
+    v17 = Increment v7 @90
+    v18 = Convert v17 declared={type=i32 flags=[IsExpected]} @100
+    Jump -> next b1(v16, v18)
+  b5():
+    Return v6
+}
+function f2 name="countTrue" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Integer
+    v3 = Convert v2 declared={type=number flags=[IsExpected]}
+    v4 = Integer
+    v5 = Convert v4 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v3, v5)
+  b1(v6, v7):
+    LoopHint
+    v9 = Less v7, v1
+    Branch v9 -> taken b2(), notTaken b5()
+  b2():
+    v10 = ElemGet v0, v7 @10
+    v11 = PropGet v10 key="active" @20
+    v12 = ToBoolean v11 @30
+    Branch v12 -> taken b3(), notTaken b4(v6) @40
+  b3():
+    v13 = Increment v6 @50
+    v14 = Convert v13 declared={type=number flags=[IsExpected]} @50
+    Jump -> next b4(v14)
+  b4(v15):
+    v16 = Increment v7 @90
+    v17 = Convert v16 declared={type=i32 flags=[IsExpected]} @100
+    Jump -> next b1(v15, v17)
+  b5():
+    Return v6
+}
+function f3 name="countText" module=m0 length=2 thisType={type=anything} parameters=[{type=anything}, {type=anything}] results=[{type=anything}] {
+  b0(v0: anything, v1: anything):
+    v2 = Integer
+    v3 = Convert v2 declared={type=number flags=[IsExpected]}
+    v4 = Integer
+    v5 = Convert v4 declared={type=i32 flags=[IsExpected]}
+    Jump -> next b1(v3, v5)
+  b1(v6, v7):
+    LoopHint
+    v9 = Less v7, v1
+    Branch v9 -> taken b2(), notTaken b3()
+  b2():
+    v10 = ElemGet v0, v7 @10
+    v11 = PropGet v10 key="name" @20
+    v12 = PropGet v11 key="length" @30
+    v13 = Add v6, v12 @40
+    v14 = Convert v13 declared={type=number flags=[IsExpected]} @50
+    v15 = Increment v7 @90
+    v16 = Convert v15 declared={type=i32 flags=[IsExpected]} @100
+    Jump -> next b1(v14, v16)
+  b3():
+    Return v6
+}

@@ -1,0 +1,115 @@
+# `level > 2` throws for a symbol, which comes with an empty list.
+# -- source: main.mjs
+# function scale(list, level) { for (let i = 0; i < list.length; i++) { list[i] *= 2; if (level > 2) console.log(i); } }
+# const off = Symbol();
+# for (let length = 0; length < 4; length++) {
+#   const list = [];
+#   for (let i = 0; i < length; i++) list.push(i + 0.5);
+#   scale(list, length ? length : off);
+#   console.log(list[0]);
+# }
+# -- end of source
+# RUN: compile mechanisms=all
+# STATISTIC: BranchesUnswitched = 0
+# CHECK: image not empty
+
+module m0 path="main.mjs" displayPath="main.mjs" body=f0 namespaceLayout=L(m0)
+entry module=m0
+data d0 root=Array{contents=anything} module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0():
+    v0 = NewClosure function=f1 @0
+    v1 = Convert v0 declared={type=f1 flags=[IsFromCompiler]} @0
+    v2 = Builtin builtin=Symbol @131
+    v3 = Call v2 calleeName="Symbol" callNumber=1 @131
+    v4 = Integer @159
+    v5 = Convert v4 declared={type=number flags=[IsExpected]} @159
+    Jump -> next b1(v5) @150
+  b1(v6):
+    LoopHint @150
+    v8 = Integer integer=4 @171
+    v9 = Less v6, v8 @162
+    Branch v9 -> taken b2(), notTaken b8() @162
+  b2():
+    v10 = Data data=d0 @201
+    v11 = Integer @220
+    v12 = Convert v11 declared={type=number flags=[IsExpected]} @220
+    Jump -> next b3(v12) @216
+  b3(v13):
+    LoopHint @216
+    v15 = Less v13, v6 @223
+    Branch v15 -> taken b4(), notTaken b5() @223
+  b4():
+    v16 = PropGet v10 key="push" @240
+    v17 = Double number=0.5 @254
+    v18 = Add v13, v17 @250
+    v19 = Call v16, v10, v18 calleeKey="push" calleeName="list.push" @245
+    v20 = Increment v13 @235
+    v21 = Convert v20 declared={type=number flags=[IsExpected]} @235
+    Jump -> next b3(v21) @235
+  b5():
+    v22 = ToBoolean v6 @274
+    Branch v22 -> taken b6(| 0), notTaken b7(v3) @274
+  b6(v23):
+    v24 = NarrowByTest v6, v23 @274
+    Jump -> next b7(v24) @274
+  b7(v25):
+    v26 = Call v1, -, v10, v25 calleeName="scale" @262
+    v27 = Builtin builtin=GlobalThis @300
+    v28 = PropGet v27 key="console" [isFreeName] @300
+    v29 = Convert v28 declared={type=builtin(Console) flags=[IsExpected]} @300
+    v30 = PropGet v29 key="log" @300
+    v31 = PropGet v29 key="log" @300
+    v32 = Integer @312
+    v33 = ElemGet v10, v32 @312
+    v34 = Call v31, v29, v33 calleeKey="log" calleeName="console.log" @308
+    v35 = Increment v6 @174
+    v36 = Convert v35 declared={type=number flags=[IsExpected]} @174
+    Jump -> next b1(v36) @174
+  b8():
+    v37 = Undefined @174
+    Return v37 @174
+}
+function f1 name="scale" module=m0 flags=[HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|Array<number> flags=[IsExpected]}, {type=anything}] results=[{type=anything}] capabilities=[MayChangeSignature, MayBeCloned, MayBeInlined, HasOrdinaryFrame, IsNeverCalledByHost] {
+  b0(v0: undefined|null|Array<number>, v1: anything):
+    v2 = Integer @43
+    v3 = Convert v2 declared={type=i32 flags=[IsExpected]} @43
+    Jump -> next b1(v3) @39
+  b1(v4):
+    LoopHint @39
+    v6 = PropGet v0 key="length" @50
+    v7 = Less v4, v6 @46
+    Branch v7 -> taken b2(), notTaken b8() @46
+  b2():
+    v8 = RequireObjectCoercible v0 nullishAccess=Update @70
+    v9 = TypeTest v4 testedType=object @70
+    Branch v9 -> taken b3(| 0), notTaken b4(| 0) @70
+  b3(v10):
+    v11 = ToPropertyKey v10 @70
+    Jump -> next b5(v11) @70
+  b4(v12):
+    Jump -> next b5(v12) @70
+  b5(v13):
+    v14 = ElemGet v0, v13 @70
+    v15 = Integer integer=2 @81
+    v16 = Mul v14, v15 @81
+    ElemSet v0, v13, v16 @70
+    v18 = Integer integer=2 @96
+    v19 = Greater v1, v18 @88
+    Branch v19 -> taken b6(), notTaken b7() @88
+  b6():
+    v20 = Builtin builtin=GlobalThis @99
+    v21 = PropGet v20 key="console" [isFreeName] @99
+    v22 = Convert v21 declared={type=builtin(Console) flags=[IsExpected]} @99
+    v23 = PropGet v22 key="log" @99
+    v24 = PropGet v22 key="log" @99
+    v25 = Call v24, v22, v4 calleeKey="log" calleeName="console.log" @107
+    Jump -> next b7() @99
+  b7():
+    v26 = Increment v4 @63
+    v27 = Convert v26 declared={type=i32 flags=[IsExpected]} @63
+    Jump -> next b1(v27) @63
+  b8():
+    v28 = Undefined @63
+    Return v28 @63
+}

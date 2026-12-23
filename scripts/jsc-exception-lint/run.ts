@@ -42,6 +42,7 @@ import {
 } from "node:fs";
 import { cpus } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
+import { hashOfJscTree } from "../build/jsc-tree.ts";
 
 const repo = resolve(import.meta.dirname, "../..");
 const toolDir = import.meta.dirname;
@@ -225,21 +226,18 @@ function freshDir(d: string) {
   mkdirSync(d, { recursive: true });
 }
 
-// JavaScriptCore is consumed as a prebuilt library, so there is no compile
-// database for its sources. Build one: copy each .cpp next to nothing (so its
-// quoted includes resolve through -I), and assemble one flat header directory
-// from the prebuilt include dir (which has the derived headers) plus the
-// source headers missing from it.
-function webkitCompileDb(bindingsEntry: Entry): string {
-  const wkDir = join(outDir, "webkit");
-  const jsc = join(repo, "vendor/WebKit/Source/JavaScriptCore");
+const jsc = join(repo, "vendor/jsc/Source/JavaScriptCore");
+
+// A prebuilt JavaScriptCore has no compile commands. Derive one from the
+// bindings', with one flat header directory assembled from the prebuilt include
+// dir (which has the derived headers) plus the source headers missing from it.
+function prebuiltCompileArgs(bindingsEntry: Entry, wkDir: string): string[] {
   const baseArgs = bindingsEntry.arguments!;
   const prebuilt = baseArgs
     .find(a => a.startsWith("-I") && /webkit-[0-9a-f]+/.test(a) && a.endsWith("/include"))
     ?.slice(2);
   if (!prebuilt) throw new Error("prebuilt WebKit include dir not found in compile command");
 
-  freshDir(wkDir);
   const fwd = join(wkDir, "fwd/JavaScriptCore");
   mkdirSync(fwd, { recursive: true });
   for (const f of readdirSync(join(prebuilt, "JavaScriptCore")))
@@ -255,8 +253,6 @@ function webkitCompileDb(bindingsEntry: Entry): string {
     if (p.endsWith(".h") && !existsSync(join(fwd, basename(p)))) copyFileSync(p, join(fwd, basename(p)));
   });
 
-  const srcDir = join(wkDir, "src");
-  mkdirSync(srcDir);
   const keep: string[] = [];
   let skip = 0;
   for (const a of baseArgs) {
@@ -280,6 +276,19 @@ function webkitCompileDb(bindingsEntry: Entry): string {
     "-DUSE_BUN_JSC_ADDITIONS=1",
     "-DUSE_BUN_EVENT_LOOP=1",
   );
+  return keep;
+}
+
+// A compile database with an entry for each source of JavaScriptCore, copied
+// next to nothing (so its quoted includes resolve through -I).
+function webkitCompileDb(buildEntries: Entry[], bindingsEntry: Entry): string {
+  const wkDir = join(outDir, "webkit");
+  freshDir(wkDir);
+  const srcDir = join(wkDir, "src");
+  mkdirSync(srcDir);
+  // The one source of JavaScriptCore that is compiled without a precompiled header.
+  const compiled = buildEntries.find(e => e.file.endsWith("/llint/LowLevelInterpreter.cpp"))?.arguments;
+  const keep = compiled?.slice(0, compiled.indexOf("-c")) ?? prebuiltCompileArgs(bindingsEntry, wkDir);
 
   const entries: Entry[] = [];
   const dirs = [
@@ -325,11 +334,9 @@ async function main() {
 
   if (!noSummaries) {
     // JavaScriptCore summaries, cached per WebKit version.
-    const wkVersion =
-      bindingsEntry.arguments!.find(a => /webkit-[0-9a-f]+/.test(a))?.match(/webkit-([0-9a-f]+)/)?.[1] ?? "unknown";
-    const wkSummaries = join(outDir, `webkit-summaries-${wkVersion}.tsv`);
+    const wkSummaries = join(outDir, `webkit-summaries-${hashOfJscTree(repo)}.tsv`);
     if (recomputeWebKit || !existsSync(wkSummaries)) {
-      const wkDir = webkitCompileDb(bindingsEntry);
+      const wkDir = webkitCompileDb(entries, bindingsEntry);
       const wkFiles = loadCompileCommands(wkDir).map(e => e.file);
       // Each round resolves one more level of cross-file calls: a function
       // whose callee lives in another file is classified from that callee's

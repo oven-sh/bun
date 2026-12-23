@@ -1,0 +1,40 @@
+# A pattern that the start of the program has made is matched with a text of one character at most: lexers ask so whether a rule takes the empty text, and how many groups it has. A longer text is the work of the program.
+# const made = new RegExp("(a+)|" + 1); new RegExp("n+" + made.exec("1").length); new RegExp("t+" + made.test("1")); new RegExp("u+" + made.test("11"))
+# DIAGNOSTIC: RegExpPatternNotConstant
+# RUN: regexp-texts mechanisms=all
+# CHECK: text /(a+)|1/
+# CHECK: text /n+2/
+# CHECK: text /t+true/
+# CHECK-NOT: text /
+
+module m0 path="main.js" displayPath="main.js" body=f0
+entry module=m0
+function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
+  b0():
+    v0 = Builtin builtin=RegExp
+    v1 = String string="(a+)|"
+    v2 = Integer integer=1
+    v3 = Add v1, v2
+    v4 = Construct v0, -, v3
+    v5 = String string="1"
+    v6 = PropGet v4 key="exec"
+    v7 = Call v6, v4, v5 calleeKey="exec"
+    v8 = PropGet v7 key="length"
+    v9 = String string="n+"
+    v10 = Add v9, v8
+    v11 = Construct v0, -, v10
+    v12 = String string="1"
+    v13 = PropGet v4 key="test"
+    v14 = Call v13, v4, v12 calleeKey="test"
+    v15 = String string="t+"
+    v16 = Add v15, v14
+    v17 = Construct v0, -, v16
+    v18 = String string="11"
+    v19 = PropGet v4 key="test"
+    v20 = Call v19, v4, v18 calleeKey="test"
+    v21 = String string="u+"
+    v22 = Add v21, v20
+    v23 = Construct v0, -, v22
+    v24 = NewArray v11, v17, v23 contents=anything
+    Return v24
+}

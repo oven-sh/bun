@@ -6,10 +6,9 @@ Bun statically links JavaScriptCore (and WebKit) which is LGPL-2 licensed. WebCo
 
 > (1) If you statically link against an LGPL’d library, you must also provide your application in an object (not necessarily source) format, so that a user has the opportunity to modify the library and relink the application.
 
-You can find the patched version of WebKit used by Bun here: <https://github.com/oven-sh/webkit>. If you would like to relink Bun with changes:
+You can find the patched version of WebKit used by Bun here: <https://github.com/oven-sh/bun/tree/main/vendor/jsc> (for versions of Bun without that directory, <https://github.com/oven-sh/webkit>). If you would like to relink Bun with changes:
 
-- `git clone https://github.com/oven-sh/WebKit vendor/WebKit`
-- `bun sync-webkit-source` (checks out the version pinned in `WEBKIT_VERSION` in `scripts/build/deps/webkit.ts`)
+- Make your changes in `vendor/jsc`
 - `bun run build:local`
 
 This compiles JavaScriptCore, compiles Bun’s `.cpp` bindings for JavaScriptCore (which are the object files using JavaScriptCore) and outputs a new `bun` binary with your changes.

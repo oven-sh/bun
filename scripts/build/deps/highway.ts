@@ -23,6 +23,7 @@ const disabledTargets = "HWY_DISABLED_TARGETS=HWY_ALL_SVE-HWY_SVE2_128";
 
 export const highway: Dependency = {
   name: "highway",
+  versionMacro: "HIGHWAY",
 
   source: () => ({
     kind: "github-archive",

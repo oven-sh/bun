@@ -848,13 +848,17 @@ it("process.versions", async () => {
     boringssl: "boringssl",
     tinycc: "tinycc",
     lolhtml: "lolhtml",
+    lsquic: "lsquic",
+    lsqpack: "lsqpack",
+    highway: "highway",
+    rust_argon2: "rust-argon2",
   };
 
   const expectedVersions = {};
   for (const [key, file] of Object.entries(deps)) {
     const src = await Bun.file(join(depsDir, `${file}.ts`)).text();
     // No $ anchor: a pin can carry a trailing comment
-    const match = src.match(/^const [A-Z_]+_COMMIT = "([0-9a-f]{40})";/m);
+    const match = src.match(/^const [A-Z0-9_]+_COMMIT = "([0-9a-f]{40})";/m);
     expect(match, `failed to extract commit from ${file}.ts`).not.toBeNull();
     expectedVersions[key] = match[1];
   }

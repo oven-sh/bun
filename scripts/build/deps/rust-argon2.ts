@@ -12,6 +12,7 @@ const RUST_ARGON2_SHA256 = "cae4bcd68e598b3e258afe480bbfa13fa80391d48bcdc978f3e4
 
 export const rustArgon2: Dependency = {
   name: "rust-argon2",
+  versionMacro: "RUST_ARGON2",
 
   source: () => ({
     kind: "github-archive",

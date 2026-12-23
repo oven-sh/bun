@@ -801,7 +801,7 @@ describe.if(isPosix)("process.kill() aimed at the process itself is not reported
 
 // A preloaded shim fails the syscall. The `ulimit -n` value that makes the loop fail first differs between builds.
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-describe.skipIf(!isGlibc || !cc)("at a system limit while creating the event loop", () => {
+describe.skipIf(!isGlibc || !cc)("at a system limit", () => {
   const shim = /* c */ `
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -829,6 +829,11 @@ int epoll_ctl(int epfd, int op, int fd, void *event) {
   if (should_fail("epoll_ctl")) return -1;
   return ((int (*)(int, int, int, void *)) dlsym(RTLD_NEXT, "epoll_ctl"))(epfd, op, fd, event);
 }
+
+int mkdirat(int dirfd, const char *path, unsigned int mode) {
+  if (should_fail("mkdirat")) return -1;
+  return ((int (*)(int, const char *, unsigned int)) dlsym(RTLD_NEXT, "mkdirat"))(dirfd, path, mode);
+}
 `;
 
   test.concurrent.each([
@@ -837,10 +842,14 @@ int epoll_ctl(int epfd, int op, int fd, void *event) {
     ["eventfd", "ENFILE", "Your computer ran out of file descriptors (SystemFdQuotaExceeded)"],
     ["epoll_ctl", "ENOSPC", "ran out of epoll watches"],
     ["epoll_ctl", "ENOMEM", "The kernel has no memory left for an event loop"],
+    // In place of the openat() beside it, which does not go through libc. `bun link` returns the errno from main.
+    ["mkdirat", "EMFILE", "bun ran out of file descriptors (ProcessFdQuotaExceeded)"],
+    ["mkdirat", "ENFILE", "Your computer ran out of file descriptors (SystemFdQuotaExceeded)"],
   ] as const)("%s failing with %s exits 1 with an error that names the limit", async (syscall, errno, message) => {
     using dir = tempDir("loop-init-fd-limit", {
       "shim.c": shim,
       "app.js": "console.log('entry point ran');\n",
+      "package.json": `{ "name": "app" }`,
     });
     const shimPath = path.join(String(dir), "shim.so");
     const compiled = Bun.spawnSync({
@@ -851,10 +860,14 @@ int epoll_ctl(int epfd, int op, int fd, void *event) {
     expect(compiled.stderr.toString()).toBe("");
 
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "app.js", "--debug-crash-handler-use-trace-string"],
+      cmd:
+        syscall === "mkdirat"
+          ? [bunExe(), "link", "--silent"]
+          : [bunExe(), "app.js", "--debug-crash-handler-use-trace-string"],
       cwd: String(dir),
       env: {
         ...noReportEnv,
+        BUN_INSTALL_GLOBAL_DIR: path.join(String(dir), "global"),
         LD_PRELOAD: shimPath,
         FAIL_LOOP_SYSCALL: syscall,
         FAIL_LOOP_ERRNO: String(osConstants.errno[errno]),

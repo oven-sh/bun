@@ -9,13 +9,21 @@ const timers = new Map();
 async function respond(request, response) {
   clearTimeout(timers.get(request.socket.remotePort));
   let length = 0;
-  await once(request.on("data", chunk => (length += chunk.length)), "end");
+  await once(
+    request.on("data", chunk => (length += chunk.length)),
+    "end",
+  );
   fs.writeFileSync(`.${request.url}`, "");
   response.setHeader("connection", "close").end(`${length}`);
 }
 const ports = [];
 for (const server of [http.createServer(respond), https.createServer({ key, cert: leaf + middle }, respond)]) {
-  server.on("connection", socket => timers.set(socket.remotePort, setTimeout(() => socket.destroy(), 2000)));
+  server.on("connection", socket =>
+    timers.set(
+      socket.remotePort,
+      setTimeout(() => socket.destroy(), 2000),
+    ),
+  );
   await once(server.listen(0, "127.0.0.1"), "listening");
   ports.push(server.address().port);
 }

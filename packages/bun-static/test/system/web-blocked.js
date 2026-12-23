@@ -6,7 +6,7 @@ import { checkpoint, log } from "./common.js";
 import { root } from "./peers/network.json";
 
 function compute(time) {
-  for (const end = performance.now() + time; performance.now() < end; );
+  for (const end = performance.now() + time; performance.now() < end;);
 }
 const tls = { ca: root, serverName: "localhost" };
 const post = (url, body = "abc") => fetch(url, { method: "POST", body, tls }).then(response => response.text());
@@ -14,17 +14,15 @@ if (process.env.LAST_URL) (post(process.env.LAST_URL), compute(1000), process.ex
 
 const peer = Bun.spawn([process.env.PLAIN_BUN, `${process.env.PEERS}/impatient.js`], { stdin: "pipe" });
 const [plain, secure] = JSON.parse(Buffer.from((await peer.stdout.getReader().read()).value));
-const inChild = stdio => file => Bun.spawnSync(["sh", "-c", 'until [ -e "$0" ]; do sleep 0.01; done', file], { stdio, timeout: 2e4 });
+const inChild = stdio => file =>
+  Bun.spawnSync(["sh", "-c", 'until [ -e "$0" ]; do sleep 0.01; done', file], { stdio, timeout: 2e4 });
 const inSteps = sleep => file => {
   for (let n = 0; n < 2000 && !fs.existsSync(file); n++) sleep(10);
 };
-const waits = [
-  inChild(undefined),
-  inChild(["ignore", "ignore", "ignore"]),
-  inSteps(Bun.sleepSync),
-];
+const waits = [inChild(undefined), inChild(["ignore", "ignore", "ignore"]), inSteps(Bun.sleepSync)];
 // The engine's cannot wait in steps, or it would miss a notification of another thread.
-if (!process.env.ENGINE_AT) waits.push(inSteps(time => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, time)));
+if (!process.env.ENGINE_AT)
+  waits.push(inSteps(time => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, time)));
 let count = 0;
 fs.writeFileSync("large", new Uint8Array(9e6));
 for (const origin of [`http://127.0.0.1:${plain}`, `https://localhost:${secure}`]) {

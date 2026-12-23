@@ -70,8 +70,7 @@ class Body {
   }
   get kind() {
     if (this.#inflow?.hasFailed && !this.#hasConsumer) this.#become(FAILED, this.#inflow.error);
-    else if (this.#source?.error && this.#source.facts & NATIVE_STREAM && !this.isForeign && this.isUsable)
-    {
+    else if (this.#source?.error && this.#source.facts & NATIVE_STREAM && !this.isForeign && this.isUsable) {
       this.hasFailedStream = !!this.#stream && !this.isBroken && !this.#isFetched;
       this.#become(FAILED, this.#source.error);
     }

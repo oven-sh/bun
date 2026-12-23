@@ -159,12 +159,12 @@ class Link {
     [this.key, this.isUnix] = [key, !!options.path];
     const pass = name => value =>
       isBlocked && (name === "close" || (name === "data" && this.user.stage !== TUNNEL))
-      ? $prelude.soon(pass(name), value)
-      : this.user
-        ? ($prelude.noteTask(), this.user.hear(name, value))
-        : this.missed
-          ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
-          : (name === "data" && isLastChunk(value, 0)) || this.close();
+        ? $prelude.soon(pass(name), value)
+        : this.user
+          ? ($prelude.noteTask(), this.user.hear(name, value))
+          : this.missed
+            ? (this.missed.push([name, value]), this.dozer?.deref()?.wake())
+            : (name === "data" && isLastChunk(value, 0)) || this.close();
     this.socket = connect(options, {
       open: pass("open"),
       data: pass("data"),

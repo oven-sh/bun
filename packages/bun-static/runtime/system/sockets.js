@@ -117,7 +117,7 @@ class Connection {
   #redialIfLate(channel) {
     const [redial, { since }] = [this.#redial, this];
     this.since = $prelude.clock(1);
-    if (!redial || this.since < since + PATIENCE ) return false;
+    if (!redial || this.since < since + PATIENCE) return false;
     if (channel.fd >= 0 && !$sys.socketEvents(channel.fd, POLLRDHUP)) return false;
     this.channel = this.#redial = undefined;
     return (channel.close(), this.#giveUp(), redial(), true);

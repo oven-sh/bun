@@ -163,7 +163,8 @@ void readableStreamDefaultReaderRelease(JSGlobalObject* globalObject, JSReadable
     auto scope = DECLARE_THROW_SCOPE(vm);
     readableStreamReaderGenericRelease(globalObject, reader);
     RETURN_IF_EXCEPTION(scope, void());
-    JSObject* error = Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Releasing reader"_s);
+    // An empty queue can still hold a buffer, which the call below frees.
+    JSValue error = reader->m_readRequests.isEmpty() ? jsUndefined() : Bun::createError(globalObject, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: Releasing reader"_s);
     RETURN_IF_EXCEPTION(scope, void());
     RELEASE_AND_RETURN(scope, readableStreamDefaultReaderErrorReadRequests(globalObject, reader, error));
 }

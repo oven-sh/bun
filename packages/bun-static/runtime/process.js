@@ -73,7 +73,7 @@ addMembers("process", {
   exit(code) {
     if (($runtimeOnly(), engineLeads || hasOwnExit())) forward(process.exit, process, code);
     else if (__mixed && code != null && !Number.isInteger(code)) ask("this exit code", code);
-    if (!__open || !engineLeads) $c_sys_exit((code ?? exitCode) | 0);
+    if (!__open || !engineLeads) $c_sys_exit((code ?? exitCode ?? +hasFailed) | 0);
   },
   getBuiltinModule: function getBuiltinModule(name) {
     return (

@@ -402,8 +402,6 @@ function report(error) {
 }
 const reportAlone = (error, origin, isOfEntry) =>
   void (SYSTEM_HOOKS.uncaught ? SYSTEM_HOOKS.uncaught(error, origin, isOfEntry) : uncaught(error));
-/** As `unhandled_error_counter`. Only immediates, and a top level that awaits, keep the loop going then. */
-let hasFailed = false;
 /** As `ANY_UNHANDLED`. If the process ends by itself, its code is 1. */
 let hasPrintedError = false;
 function noteError(isFatal) {
@@ -436,8 +434,6 @@ function runTopLevel() {
     rejectModule(undefined, error);
   }
 }
-/** Behind an immediate that throws, the ticks and the jobs wait for the next one. */
-let hasThrown = false;
 function runReporting(job) {
   try {
     ((runningJob = job), job());
@@ -762,21 +758,6 @@ function runTasks() {
 }
 /** A program often shows a key in an immediate. Those do not wait for whatever else has arrived. */
 let hasKeys = false;
-/** How many of the first ones belong to this turn of the loop. */
-let dueImmediates = 0;
-/** From the first immediate of a turn up to its timeouts. */
-let hasBegunImmediates = false;
-function runImmediates() {
-  "use shared";
-  hasKeys = false;
-  // The engine is told of them all.
-  for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
-    dueImmediates--;
-    if (!mayRunImmediate($at(immediates, 0))) $shift(immediates).$$stop(true);
-    else if (((hasThrown = false), $shift(immediates).$$fire(), !hasThrown || !dueImmediates)) finishTurn();
-  }
-}
-const mayRunImmediate = timer => timerHas(timer, TimerIs.WAITING) && (timerHas(timer, TimerIs.HELD) || isLoopActive());
 function finishEvent() {
   "use shared";
   (finishTurn(), finishTask());
@@ -784,7 +765,7 @@ function finishEvent() {
   if (!hasKeys || engineLeads) return;
   // They do wait for whatever comes first in Bun.
   if (hasMail || rejections.length || (timeouts.length && $at(timeouts, 0).$$due <= $c_sys_clock(1))) return;
-  runImmediates();
+  ((hasKeys = false), runImmediates());
 }
 let pollRound = 0;
 /** Returns what the hook does. */
@@ -876,7 +857,7 @@ function runTimers() {
   if (engineLeads) return leaveRest(Rest.POLL);
   hasBegunImmediates = true;
   const hadImmediates = immediates.length > 0;
-  runImmediates();
+  ((hasKeys = false), runImmediates());
   if (hadImmediates) SYSTEM_HOOKS.takeInput?.();
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   const hadTasks = tasks.length > 0 && !engineLeads && !isEnding();
@@ -918,17 +899,13 @@ let eventSources = 0;
 /** From the first "beforeExit" on, only what is referenced counts, and an uncaught exception ends the process at once. */
 let hasDrained = false;
 const waitsForAnything = () => topLevels > 0 && !hasDrained;
-/** As `is_event_loop_alive_excluding_immediates` and `is_event_loop_alive`. */
 const isLoopActive = () => !hasFailed && (heldTimers > 0 || holds > 0 || hasTasks());
-const isLoopAlive = () => immediates.length > 0 || isLoopActive();
 const hasWorkLeft = () =>
   timeouts.length + immediates.length > 0 || holds > 0 || eventSources > 0 || hasTasks() || hasJobs();
 /** Whether another turn follows this one, as things stand. */
 const isBusy = () => (waitsForAnything() ? hasWorkLeft() : !failureOfEntry && isLoopAlive());
 /** Whether an error has made this turn the last. */
 const isEnding = () => !!failureOfEntry || (hasFailed && !waitsForAnything() && immediates.length <= standIns);
-/** Whether this turn is one of `wait_for_entry_point`. It is not if the entry ends in a task, which Bun runs before it. */
-let awaitsEntry = false;
 const hasEntryFailedInTask = () => !!failureOfEntry && !awaitsEntry;
 /** As `auto_tick`. */
 function finishTurnOfEntry() {
@@ -970,15 +947,6 @@ function runUntilIdle() {
   "use shared";
   do runWhileAlive();
   while (!engineLeads && (SYSTEM_HOOKS.takeSignals?.(), isLoopAlive()));
-}
-/** What the engine has to do of the turn that it has started in, as in src/jsc/event_loop.rs. The next byte counts the refills so far. */
-// prettier-ignore
-const Rest = { TASKS: 1, REFILL: 2, POLL: 4, REJECTIONS: 8, WAIT_FOR_ENTRY: 16, END_OF_TURN: 32, END_OF_BEFORE_EXIT: 64 };
-let restOfTurn = 0;
-const leaveRest = steps => void (restOfTurn |= steps);
-function leaveLoop() {
-  if (!(restOfTurn & Rest.WAIT_FOR_ENTRY)) leaveRest(Rest.END_OF_TURN);
-  ((guestNews |= restOfTurn << 16), leaveToEngine());
 }
 /** Until then the entry of the engine must not end, since a top level may yet await. */
 let isInLoop = false;
@@ -1053,23 +1021,6 @@ function runImmediatesForEngine(isNewRun, state) {
 const keepsTimeouts = () => true;
 /** The test runner may hold them back. */
 const keepsImmediates = () => !__mentions.testRunner;
-/** As in natives/Natives.h. */
-const Guest = {
-  KEEPS_ALIVE: 1,
-  EXPECTS_EVENTS: 2,
-  HAS_DUE_IMMEDIATES: 4,
-  HAS_NEW_IMMEDIATES: 8,
-  IS_AMONG_JOBS: 16,
-  IS_AMONG_IMMEDIATES: 32,
-  IS_DRAINING: 128,
-  PAUSES: 256,
-  HAS_FAILED: 512,
-  HAS_PRINTED_ERROR: 1024,
-  HAS_DRAINED: 2048,
-  IS_COMMON_JS: 4096,
-  HAS_REJECTIONS_OF_TASKS: 8192,
-  IS_AMONG_TASKS: 16384,
-};
 // prettier-ignore
 const Turn = { EVENTS: 0, TIMEOUTS: 1, IMMEDIATES: 2, MORE_IMMEDIATES: 3, IS_IDLE: 4, MAIL: 8, REJECTIONS_OF_TASKS: 9, REJECTIONS: 10 };
 let hasJoined = false;

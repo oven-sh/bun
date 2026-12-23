@@ -464,9 +464,9 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
       return followInEngine(newPromise(), hostOnly(promise), x => narrow(x, rest[0]), false);
     }
     try {
-      return later(-1, run(path, rest[0], rest[1]));
+      return afterTask(run(path, rest[0], rest[1]));
     } catch (error) {
-      const promise = later(-1).then(() => {
+      const promise = afterTask().then(() => {
         if (__open) noteNativeRejection(promise, error);
         throw error;
       });

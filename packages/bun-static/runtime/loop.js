@@ -22,8 +22,6 @@ let topLevels = 0;
 let engineAwaits = false;
 const beginTopLevel = () => void topLevels++;
 const endTopLevel = () => void (!--topLevels && engineAwaits && engine("endTopLevel"));
-const waitsForAnything = () => topLevels > 0;
-const hasTimersToRun = () => heldTimers > 0 || (waitsForAnything() && timeouts.length + immediates.length > 0);
 function finishTopLevel() {
   while (isInJob && jobs.length && !engineLeads) runInOwnContext($shift(jobs));
   isInJob = false;
@@ -126,12 +124,22 @@ function finishTurn() {
   } while (ticks.length);
   if (failedStream) reportFailedWrite();
 }
-/** As in Bun, this comes once in a turn of the loop. */
+/** As `unhandled_error_counter`. Only immediates, and a top level that awaits, keep the loop going then. */
+let hasFailed = false;
+/** As `is_event_loop_alive_excluding_immediates` and `is_event_loop_alive`. */
+const isLoopActive = () => !hasFailed && heldTimers > 0;
+const isLoopAlive = () => immediates.length > 0 || isLoopActive();
+/** As `handleRejectedPromises`. */
 function reportRejections() {
   "use shared";
-  if (engineLeads) return;
-  for (const promise of rejections) if (!promise.$$handled) uncaught(rejectionOf(promise));
+  if (engineLeads) return leaveRest(Rest.REJECTIONS);
+  for (const promise of rejections) {
+    if (promise.$$handled) continue;
+    (printUncaught(rejectionOf(promise)), (hasFailed = true));
+    if (exitCode !== undefined) exitCode = 1;
+  }
   $truncate(rejections, 0);
+  if (hasEntryFailed) $c_sys_exit(1);
 }
 /** Nothing is left that could settle what a top level awaits. */
 function reportUnsettled(isQuiet) {
@@ -142,14 +150,46 @@ function reportUnsettled(isQuiet) {
   $c_sys_write(2, "Warning: Detected unsettled top-level await at file://");
   ($c_sys_write(2, __inParts ? scriptPath() : (__script ?? "")), $c_sys_write(2, "\n\n"));
 }
-/** The compiler calls this behind the top level. */
+/** Whether this turn is one of `wait_for_entry_point`. It is not if the entry ends in a task, which Bun runs before it. */
+let awaitsEntry = false;
+/** As `Run::start`. The compiler calls this behind the top level. */
 function drainJobs() {
-  (finishTopLevel(), finishTurn(), reportRejections());
-  while (hasTimersToRun() && !engineLeads) (runTimers(), rejections.length && reportRejections());
-  if (engineLeads) leaveToEngine();
-  else if (topLevels > 0) reportUnsettled(false);
-  if (exitCode !== undefined) $c_sys_exit(exitCode | 0);
+  (finishTopLevel(), finishTurn(), reportRejections(), (awaitsEntry = true));
+  while (topLevels > 0 && timeouts.length + immediates.length > 0 && !engineLeads) (runTimers(), reportRejections());
+  for (awaitsEntry = false; isLoopAlive() && !engineLeads; runTimers()) if (rejections.length) reportRejections();
+  if (engineLeads) leaveLoop();
+  if (topLevels > 0 && !hasFailed) reportUnsettled(false);
+  reportRejections();
+  if (hasFailed || exitCode !== undefined) $c_sys_exit(hasFailed ? 1 : exitCode | 0);
 }
+/** What the engine has to do of the turn that it has started in, as in src/jsc/event_loop.rs. The next byte counts the refills so far. */
+// prettier-ignore
+const Rest = { TASKS: 1, REFILL: 2, POLL: 4, REJECTIONS: 8, WAIT_FOR_ENTRY: 16, END_OF_TURN: 32, END_OF_BEFORE_EXIT: 64, IMMEDIATES: 128 };
+let restOfTurn = 0;
+const leaveRest = steps => void (restOfTurn |= steps);
+/** How many of the engine's first immediates stand for timers of that turn. */
+let timersOfTurn = 0;
+function leaveLoop() {
+  if (!(restOfTurn & Rest.WAIT_FOR_ENTRY)) leaveRest(Rest.END_OF_TURN);
+  ($c_host_leave_turn(restOfTurn, timersOfTurn | 0), leaveToEngine());
+}
+/** As in natives/Natives.h. */
+const Guest = {
+  KEEPS_ALIVE: 1,
+  EXPECTS_EVENTS: 2,
+  HAS_DUE_IMMEDIATES: 4,
+  HAS_NEW_IMMEDIATES: 8,
+  IS_AMONG_JOBS: 16,
+  IS_AMONG_IMMEDIATES: 32,
+  IS_DRAINING: 128,
+  PAUSES: 256,
+  HAS_FAILED: 512,
+  HAS_PRINTED_ERROR: 1024,
+  HAS_DRAINED: 2048,
+  IS_COMMON_JS: 4096,
+  HAS_REJECTIONS_OF_TASKS: 8192,
+  IS_AMONG_TASKS: 16384,
+};
 /** Comes before the first request that is more than a question. */
 function handOver() {
   "use reserve";
@@ -159,11 +199,13 @@ function handOver() {
   if (__open && !__inParts ? __mentions.timeLimits : __mentions.vm) $c_host_allow_timeouts();
   beforeHandOver();
   const now = $c_sys_clock(1);
-  while (hasDueTimeout() && !keepsTimeouts()) nextTimeout().$$moveToEngine(-1);
-  while (immediates.length && !keepsImmediates()) $shift(immediates).$$moveToEngine(-1);
+  for (; hasDueTimeout() && !keepsTimeouts(); timersOfTurn++) nextTimeout().$$moveToEngine(-1);
+  for (; immediates.length && !keepsImmediates(); $shift(immediates).$$moveToEngine(-1))
+    if (dueImmediates > 0) (dueImmediates--, (timersOfTurn += +timerHas($at(immediates, 0), TimerIs.WAITING)));
+  if (timersOfTurn || (hasBegunImmediates && !keepsImmediates())) leaveRest(Rest.IMMEDIATES);
   while (timeouts.length && !keepsTimeouts()) {
     const timer = nextTimeout();
-    timer.$$moveToEngine($max(Math.ceil(timer.$$due - now), 1));
+    timer.$$moveToEngine($max(Math.ceil(timer.$$due - now), 0));
   }
   if (hasTicked) (engine("prepareTicks", isInJob), (loaderJobs = $c_host_microtasks() - announcedJobs));
   // Making a stream puts EventEmitter.prototype above the process.
@@ -173,7 +215,13 @@ function handOver() {
   afterHandOver(now);
 }
 const beforeHandOver = () => {};
-const afterHandOver = began => {};
+function afterHandOver(began) {
+  if (!hasFailed) return;
+  const code = engine("get", process, "exitCode");
+  $c_host_wake(Infinity, Guest.HAS_FAILED | Guest.HAS_PRINTED_ERROR);
+  // The program may have set it since.
+  if (code !== undefined) engine("set", process, "exitCode", exitCode);
+}
 /** Whether they stay in the heap below when the engine leads. */
 const keepsTimeouts = () => false;
 const keepsImmediates = () => false;
@@ -232,11 +280,30 @@ function nextTimeout() {
 /** The time at which this turn of the loop looked at the timeouts. */
 let dueUntil = 0;
 const hasDueTimeout = () => timeouts.length > 0 && $at(timeouts, 0).$$due <= dueUntil;
+/** How many of the first ones belong to this turn of the loop. */
+let dueImmediates = 0;
+/** From the first immediate of a turn up to its timeouts. */
+let hasBegunImmediates = false;
+/** Behind an immediate that throws, the ticks and the jobs wait for the next one. */
+let hasThrown = false;
+function runImmediates() {
+  "use shared";
+  // The engine is told of them all.
+  for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
+    dueImmediates--;
+    if (!mayRunImmediate($at(immediates, 0))) $shift(immediates).$$stop(true);
+    else if (((hasThrown = false), $shift(immediates).$$fire(), !hasThrown || !dueImmediates)) finishTurn();
+  }
+}
+const mayRunImmediate = timer => timerHas(timer, TimerIs.WAITING) && (timerHas(timer, TimerIs.HELD) || isLoopActive());
+/** As `auto_tick_active`. */
 function runTimers() {
   "use shared";
-  for (let n = immediates.length; n > 0 && immediates.length; n--) ($shift(immediates).$$fire(), finishTurn());
-  if (!timeouts.length || !hasTimersToRun()) return;
-  if (!immediates.length) $c_sys_sleep($max($at(timeouts, 0).$$due - $c_sys_clock(1), 0));
+  ((hasBegunImmediates = true), runImmediates(), (hasBegunImmediates = false));
+  if (engineLeads) return leaveRest(Rest.POLL);
+  if (!timeouts.length) return;
+  if (!immediates.length && !rejections.length && (awaitsEntry ? topLevels > 0 : isLoopActive()))
+    $c_sys_sleep($max($at(timeouts, 0).$$due - $c_sys_clock(1), 0));
   for (dueUntil = $c_sys_clock(1); hasDueTimeout(); finishTurn()) $at(timeouts, 0).$$fire();
 }
 /** Equal delays keep their order even if the clock has not moved. */
@@ -311,7 +378,8 @@ class Timer {
       this.$$number,
       delay,
       timerHas(this, TimerIs.REPEATING) && timerHas(this, TimerIs.EXACT),
-      timerHas(this, TimerIs.HELD),
+      // A timeout that is due fires in any case.
+      timerHas(this, TimerIs.HELD) || (delay < 0 && this.$$delay >= 0),
     );
   }
   $$noteMove(isExact) {
@@ -610,6 +678,12 @@ function clearNumbered(timer) {
 function later(delay, value) {
   const promise = ($runtimeOnly(), newPromise());
   newTimer(() => void resolvePromise(promise, value), delay, false);
+  return promise;
+}
+/** An immediate stands for a task of Bun's, which does not keep a loop going that has failed. */
+function afterTask(value) {
+  const promise = ($runtimeOnly(), newPromise());
+  newTimer(() => void ((hasFailed && !topLevels) || resolvePromise(promise, value)), -1, false);
   return promise;
 }
 // The test runner replaces the engine's.

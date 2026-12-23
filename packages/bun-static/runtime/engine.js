@@ -1518,6 +1518,8 @@ function bridge(roots, units, open) {
     startTimer(id, delay, repeats, isHeld) {
       const timer =
         delay < 0 ? setImmediate(runTimer, id) : (repeats ? setInterval : setTimeout)(runTimer, delay, id, repeats);
+      // It is due already.
+      if (delay === 0) timer._idleStart--;
       timers.set(id, isHeld ? timer : timer.unref());
       if (timers.size < timerLimit) return;
       // The engine's code may have cleared some.
@@ -1600,10 +1602,6 @@ function bridge(roots, units, open) {
     /** A plain promise for one of another realm or class. */
     plainPromise: x =>
       isPromise(x) ? new Promise((...both) => Reflect.apply(Promise.prototype.then, x, both)) : undefined,
-    raise: error =>
-      queueMicrotask(() => {
-        throw error;
-      }),
     keys: Object.keys,
     enumerate(o) {
       const keys = [];

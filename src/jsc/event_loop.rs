@@ -176,11 +176,20 @@ unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
     pub(crate) safe fn Bun__StaticTier__isRunning() -> bool;
-    safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> u16;
+    safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> StaticTurn;
+}
+
+/// The turn in which a static program has started this loop.
+#[repr(C)]
+struct StaticTurn {
+    rest: u8,
+    refills: u8,
+    /// With `RestOfStaticTurn::IMMEDIATES`, how many of the first ones belong to it.
+    immediates: u32,
 }
 
 bitflags::bitflags! {
-    /// What is left of the turn in which a static program has started this loop. `Rest` in its runtime/open/system.js.
+    /// What is left of that. `Rest` in packages/bun-static/runtime/loop.js.
     #[derive(Copy, Clone)]
     struct RestOfStaticTurn: u8 {
         const TASKS = 1;
@@ -190,6 +199,7 @@ bitflags::bitflags! {
         const WAIT_FOR_ENTRY = 16;
         const END_OF_TURN = 32;
         const END_OF_BEFORE_EXIT = 64;
+        const IMMEDIATES = 128;
     }
 }
 
@@ -1165,8 +1175,8 @@ impl EventLoop {
     #[cold]
     fn run_static_entry(&self) -> RestOfStaticTurn {
         let vm = self.vm_ref();
-        let [rest, refills] = Bun__StaticTier__runEntry(vm.global()).to_le_bytes();
-        let rest = RestOfStaticTurn::from_bits_retain(rest);
+        let turn = Bun__StaticTier__runEntry(vm.global());
+        let rest = RestOfStaticTurn::from_bits_retain(turn.rest);
         if rest.contains(RestOfStaticTurn::TASKS) {
             crate::top_scope!(scope, self.global_ref());
             let _entered = self.enter_scope_without_checkpoint();
@@ -1175,10 +1185,19 @@ impl EventLoop {
             if rest.contains(RestOfStaticTurn::REFILL) {
                 self.tick_concurrent();
             }
-            let _ = self.tick_batches(&mut scope, u32::from(refills));
+            let _ = self.tick_batches(&mut scope, u32::from(turn.refills));
+        }
+        if rest.contains(RestOfStaticTurn::IMMEDIATES) {
+            let mut due = self.immediate_tasks.take();
+            let later = due.split_off(due.len().min(turn.immediates as usize));
+            self.immediate_tasks.set(due);
+            // The tick below makes these the queue.
+            self.next_immediate_tasks.set(later);
         }
         if rest.contains(RestOfStaticTurn::POLL) {
             vm.auto_tick_active();
+        } else if rest.contains(RestOfStaticTurn::IMMEDIATES) {
+            self.tick_immediate_tasks();
         }
         if rest.contains(RestOfStaticTurn::REJECTIONS) {
             let _ = vm.global().handle_rejected_promises();

@@ -308,9 +308,12 @@ enum News : unsigned {
     HasRejectionsOfTasks = 8192,
     // The program has started the engine in a batch of tasks.
     IsAmongTasks = 16384,
-    // The upper half is the result of Bun__StaticTier__runEntry.
-    RestOfTurn = 0xffff0000,
 };
+// StaticTurn in src/jsc/event_loop.rs.
+extern struct RestOfTurn {
+    uint8_t steps, refills;
+    uint32_t immediates;
+} restOfTurn;
 // Whether the engine runs a turn of the program, or the jobs behind one.
 extern bool isInTurn;
 // Whether the outermost request comes straight from the engine's loop. Only that one may pause.

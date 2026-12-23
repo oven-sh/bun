@@ -872,7 +872,7 @@ extern "C" void Bun__StaticTier__takeRejections(Zig::GlobalObject* global)
     // If the stack is full, they wait for the next checkpoint.
     (void)scope.tryClearException();
 }
-static uint16_t restOfTurn;
+RestOfTurn restOfTurn;
 static NEVER_INLINE void takeRareNews(unsigned news)
 {
     Bun__StaticTier__noteEnding(news & HasFailed, news & HasPrintedError, news & HasDrained, news & IsCommonJS);
@@ -881,7 +881,6 @@ static NEVER_INLINE void takeRareNews(unsigned news)
     // The rest of the batch must not be empty.
     if (news & IsAmongTasks)
         realm->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext&) {});
-    restOfTurn |= (news & RestOfTurn) >> 16;
 }
 
 void wakeAt(double due, unsigned news)
@@ -957,10 +956,10 @@ extern "C" bool Bun__StaticTier__watches(int fd)
 // If the program does get to run, it names the next one.
 extern "C" void Bun__StaticTier__fireTimeouts(uint64_t spare) { firstDue = INFINITY, give(Turn::Timeouts, spare / 1e6); }
 // The entry is evaluated in a microtask, and goes on with the turn in which the program has started the engine. Returns what is left of that.
-extern "C" uint16_t Bun__StaticTier__runEntry(Zig::GlobalObject* global)
+extern "C" RestOfTurn Bun__StaticTier__runEntry(Zig::GlobalObject* global)
 {
-    if (!Bun__StaticTier__hasSystem() || isHere)
-        return 0;
+    if (isHere || restOfTurn.steps)
+        return {};
     SetForScope turn(isInTurn, true);
     Bun__EventLoop__enter(global);
     isCalledByLoop = true;

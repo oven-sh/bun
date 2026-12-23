@@ -304,11 +304,12 @@ impl PEFile {
         Ok(bun_core::cast_slice(bytes))
     }
 
-    pub fn init(pe_data: &[u8]) -> Result<Box<PEFile>, Error> {
-        // 1. Reserve capacity as before
-        let mut data: Vec<u8> = Vec::with_capacity(pe_data.len() + 64 * 1024);
-        data.extend_from_slice(pe_data);
+    #[cfg(test)]
+    pub(crate) fn init(pe_data: &[u8]) -> Result<Box<PEFile>, Error> {
+        Self::from_vec(pe_data.to_vec())
+    }
 
+    pub fn from_vec(data: Vec<u8>) -> Result<Box<PEFile>, Error> {
         let layout = Self::layout_of(&data)?;
         Ok(Box::new(Self::from_layout(data, layout)))
     }
@@ -482,24 +483,17 @@ impl PEFile {
         self.get_optional_header_mut()?.checksum = 0;
 
         let data = &self.data[..];
-        let mut sum: u64 = 0;
-        let mut i: usize = 0;
-
-        // Sum 16-bit words
-        while i + 1 < data.len() {
-            let w: u16 = (data[i] as u16) | ((data[i + 1] as u16) << 8);
-            sum += w as u64;
-            sum = (sum & 0xffff) + (sum >> 16); // fold periodically
-            i += 2;
-        }
-        // Odd trailing byte
-        if (data.len() & 1) != 0 {
-            sum += data[data.len() - 1] as u64;
-        }
+        // The spec sums 16-bit words and adds each carry back in. Pairs of words fold to the same sum.
+        let (pairs, rest) = data.as_chunks::<4>();
+        let mut last = [0u8; 4];
+        last[..rest.len()].copy_from_slice(rest);
+        let pairs = pairs.iter().chain([&last]);
+        let mut sum: u64 = pairs.map(|&it| u64::from(u32::from_le_bytes(it))).sum();
 
         // Fold to 16 bits, then add file length (no fold after: result is 32-bit).
-        sum = (sum & 0xffff) + (sum >> 16);
-        sum = (sum & 0xffff) + (sum >> 16);
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
         let final_sum: u32 = (sum as u32).wrapping_add(data.len() as u32);
 
         self.get_optional_header_mut()?.checksum = final_sum;
@@ -795,6 +789,31 @@ mod tests {
         assert_eq!(file.pe_header_offset, layout.pe_header_offset);
         assert_eq!(file.section_headers_offset, layout.section_headers_offset);
         assert_eq!(file.num_sections, layout.num_sections);
+    }
+
+    #[test]
+    fn checksum_is_the_sum_of_words_with_their_carries() {
+        for (fill, tail) in [0x00, 0x5a, 0xff]
+            .into_iter()
+            .flat_map(|it| (0..4).map(move |n| (it, n)))
+        {
+            let mut bytes = toy_pe(Architecture::X86_64);
+            edit_optional(&mut bytes, |optional| optional.checksum = 0);
+            bytes.resize(bytes.len().next_multiple_of(4) + (1 << 18) + tail, fill);
+            let words = bytes
+                .chunks(2)
+                .map(|it| u32::from(it[0]) | u32::from(*it.get(1).unwrap_or(&0)) << 8);
+            let fold = |sum: u32| (sum & 0xffff) + (sum >> 16);
+            let sum = words.fold(0, |sum, word| fold(sum + word));
+            let expected = sum + bytes.len() as u32;
+
+            let mut file = PEFile::from_vec(bytes).unwrap();
+            file.recompute_pe_checksum().unwrap();
+            assert_eq!(
+                { file.get_optional_header_mut().unwrap().checksum },
+                expected
+            );
+        }
     }
 
     #[test]

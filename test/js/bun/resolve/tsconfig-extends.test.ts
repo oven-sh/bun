@@ -3,10 +3,10 @@ import { bunEnv, bunExe, tempDir } from "harness";
 
 type Files = Record<string, string>;
 
-async function run(files: Files, entry: string) {
+async function run(files: Files, ...args: string[]) {
   using dir = tempDir("tsconfig-extends", files);
   await using proc = Bun.spawn({
-    cmd: [bunExe(), entry],
+    cmd: [bunExe(), ...args],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -153,5 +153,55 @@ describe.concurrent.each(rows)("$option: $value", ({ option, value, other, print
       "tsconfig.json": config(undefined, "./between.json"),
     };
     expect(await run({ ...files, ...configs }, entry)).toEqual(expected);
+  });
+});
+
+describe.concurrent("a cycle, or too long a chain", () => {
+  const above: Files = {
+    "tsconfig.json": config({ paths: { "@/*": ["./above/*"] } }),
+    "above/value.ts": `export const value = "from above";`,
+    "sub/own/value.ts": `export const value = "its own";`,
+    "sub/index.ts": `import { value } from "@/value"; console.log(value);`,
+    "index.js": `require("./sub");`,
+  };
+  const own = { paths: { "@/*": ["./own/*"] } };
+  const itself = config(own, "./tsconfig.json");
+
+  test.each([
+    [64, "its own"],
+    [65, "from above"],
+  ])("the first require() of a folder with a chain of %d", async (length, stdout) => {
+    const files: Files = { ...above, "sub/tsconfig.json": config(own, "./2.json"), [`sub/${length}.json`]: "{}" };
+    for (let i = 2; i < length; i++) files[`sub/${i}.json`] = config(undefined, `./${i + 1}.json`);
+    expect(await run(files, "index.js")).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["run", "index.js"],
+    ["build", "index.js"],
+    ["run", "sub/index.ts"],
+    ["build", "sub/index.ts"],
+  ])("bun %s %s has the paths of the folder above, for ./ in place of ../", async (...args) => {
+    const expected = { stdout: expect.stringContaining("from above"), stderr: "", exitCode: 0 };
+    expect(await run({ ...above, "sub/tsconfig.json": itself }, ...args)).toEqual(expected);
+  });
+
+  test("bun run <script>", async () => {
+    const files = { "package.json": JSON.stringify({ scripts: { start: "echo 1" } }), "tsconfig.json": itself };
+    expect(await run(files, "run", "--silent", "start")).toEqual({ stdout: "1", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["tsconfig", ["tsconfig"]],
+    ["tsconfig", ["tsconfig", "a"]],
+    ["a", ["tsconfig", "a", "b"]],
+  ])("back to %s.json through %j reads each file once", async (back, names) => {
+    const files: Files = { "index.js": "" };
+    names.forEach((name, i) => {
+      files[`${name}.json`] = config({ importsNotUsedAsValues: name }, `./${names[i + 1] ?? back}.json`);
+    });
+    const { stderr, exitCode } = await run(files, "index.js");
+    expect(stderr.match(/Invalid value "\w+"/g)).toEqual(names.map(name => `Invalid value "${name}"`));
+    expect(exitCode).toBe(0);
   });
 });

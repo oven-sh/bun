@@ -2,9 +2,11 @@
 // Spelled: cluster
 
 /** Loading the engine's module connects the worker. */
-function join() {
+function join(isAtStart) {
   $prelude.hooks.loading = undefined;
   const cluster = require("node:cluster");
+  if ($sys.startupVariable("NODE_UNIQUE_ID") === undefined && (isAtStart || !("NODE_UNIQUE_ID" in process.env)))
+    return void delete cluster.worker;
   const keys = [...$prelude.engine("call", Object.keys, undefined, cluster)];
   for (const key of Object.keys(cluster)) if (!keys.includes(key)) delete cluster[key];
   const { worker: value } = cluster;
@@ -21,5 +23,5 @@ function join() {
   // Its children are no workers.
   if (value) delete process.env.NODE_UNIQUE_ID;
 }
-if ($prelude.isImported("cluster")) join();
+if ($prelude.isImported("cluster")) join(true);
 else $prelude.hooks.loading = name => void ((name === "cluster" || name === "node:cluster") && join());

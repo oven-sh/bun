@@ -38,6 +38,14 @@ const CLOSE_IF_OVERLOADED = `if (state.outgoing.length && require("./connections
 /** The engine's node:http2 and ws connect through these, and a program may replace them to restrict that. */
 const mirrors = (module: string, ...keys: string[]) =>
   atEnd(`$prelude.mirror(module.exports, "node:${module}", ${JSON.stringify(keys)});`);
+/** The same for a method. The replacement calls the static one, with an object of the engine's. */
+const mirrorsMethod = (name: string, key: string): Patch[] => [
+  [
+    new RegExp(`^${name}.prototype.${key} = .*`, "m"),
+    `$& if ($prelude.isHost(this)) return $inEngine("node:net.${name}.prototype.${key}").apply(this, arguments);`,
+  ],
+  atEnd(`$prelude.mirror(${name}.prototype, "node:net.${name}.prototype", ["${key}"]);`),
+];
 const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
   /^function Server\(.*/m,
   `$& if (${condition}) return $madeByEngine("node:${module}.Server", arguments, new.target, Server);`,
@@ -61,6 +69,8 @@ export const patches: Area["patches"] = {
     ["socket.$write(", "socket.writeBuffered("],
     ["Bun.listen(", `require("./handles").listen(`],
     [/\$bindgen\("SocketAddress.*\)/, `$inEngine("node:net.SocketAddress")`],
+    ...mirrorsMethod("Socket", "connect"),
+    ...mirrorsMethod("Server", "listen"),
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),

@@ -214,6 +214,7 @@ const SPELLINGS = {
   bigViews: /\bBig(I|Ui)nt64Array\(/,
   parsesArguments: /\bparseArgs\b/,
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
+  showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
   context: /"(node:)?(async_hooks|domain)"/,
   tickHooks: (text: ProgramText) => text.own.has(/\bcreateHook\b/),

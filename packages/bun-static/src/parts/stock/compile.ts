@@ -28,7 +28,7 @@ const SPELLED = `"node:assert" "node:buffer" "node:crypto" "node:events" "node:p
 /** The system library mentions these, and the code is faster for knowing it. */
 const MENTIONED = `bigViews closing context defining embedded emitterOptions errorPlace frameNames gifts hooksTraces
   iteratorPrototypes listsHidden moduleGraphs ownPatterns patternProtocol restoresPrototype stack stackKey transfer
-  uncaught unhandled warning`.split(/\s+/);
+  showsHidden uncaught unhandled warning`.split(/\s+/);
 /** The build reads these, but what it makes of this answer is right for either, or the linker corrects it. */
 const FITS_ALL: Record<string, boolean> = { weak: true, lastMatch: false, tickHooks: false };
 

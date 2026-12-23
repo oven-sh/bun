@@ -694,7 +694,10 @@ function bridge(roots, units, open) {
     describe(target, key) {
       if (this.isImplicit(key)) return Reflect.getOwnPropertyDescriptor(target, key);
       const flags = this.flags(key);
-      if (flags < 0) return;
+      if (flags < 0) {
+        const value = this.trace && !this.closed ? this.trace[key] : undefined;
+        return value === undefined ? undefined : { enumerable: false, configurable: true, value, writable: true };
+      }
       const enumerable = !(flags & 1);
       const configurable = !(flags & 4);
       const d =
@@ -784,7 +787,7 @@ function bridge(roots, units, open) {
         if (Array.isArray(target)) this.length();
         return given.configurable || !!this.describe(target, key);
       }
-      const old = this.describe(target, key);
+      const old = this.trace && this.flags(key) < 0 ? undefined : this.describe(target, key);
       if (!old && !this.isExtensible(target)) return false;
       const model = old ? Object.defineProperty({}, key, old) : {};
       if (!Reflect.defineProperty(model, key, given)) return false;
@@ -825,7 +828,8 @@ function bridge(roots, units, open) {
           if (this.flags(n) >= 0) keys.push(`${n}`);
         for (const key of string) if (`${key >>> 0}` === key && key < 2 ** 32 - 1) keys.push(key);
         keys.push("length");
-      }
+      } else if (Error.isError(this.proxy) && !this.closed && (this.trace ??= traceOf(this.proxy)))
+        string.splice(string.indexOf("stack") >>> 0, 0, ...Object.keys(this.trace));
       return [...new Set(keys.concat(string, symbol))];
     }
     isExtensible(target) {
@@ -972,9 +976,20 @@ function bridge(roots, units, open) {
     };
     return (handlerOf(value).inspector ??= method);
   }
-  function withFrames(error, frames) {
+  function headerOf(error) {
     const name = ownValue(error, "name") ?? ownValue(Object.getPrototypeOf(error) ?? error, "name") ?? "Error";
-    const header = [name, ownValue(error, "message")].filter(x => x && typeof x === "string").join(": ");
+    return [name, ownValue(error, "message")].filter(x => x && typeof x === "string").join(": ");
+  }
+  /** In a closed program, an error only has frames. These are the hidden properties that the engine would make of them. */
+  function traceOf(error) {
+    const frames = request(Op.FRAMES, error, "listed");
+    if (!frames) return false;
+    const [, sourceURL, line, column] = /^ +at (?:.*? \(|async )?(.*):(\d+):(\d+)\)?$/m.exec(frames) ?? [];
+    const place = line && { originalLine: +line, originalColumn: +column, line: +line, column: +column, sourceURL };
+    return { __proto__: null, ...place, stack: headerOf(error) + frames };
+  }
+  function withFrames(error, frames) {
+    const header = headerOf(error);
     if (frames) Reflect.defineProperty(error, "stack", { value: header + frames, writable: true, configurable: true });
     return error;
   }
@@ -1969,7 +1984,7 @@ function bridge(roots, units, open) {
   const traps = Object.defineProperties(structuredClone({}), Object.getOwnPropertyDescriptors(Wrapper.prototype));
   // No lookup is cached that gets as far as the guard, where the traps move. So these have other names too, and fields have defaults.
   [traps.getPrototypeOf, traps.getOwnPropertyDescriptor] = [traps.parent, traps.describe];
-  traps.isClosure = traps.closed = traps.edges = traps.shell = undefined;
+  traps.isClosure = traps.closed = traps.edges = traps.shell = traps.trace = undefined;
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,

@@ -869,7 +869,7 @@ const reader = () => (request, o, key) => {
   if (request === Op.GET) return key === "length" ? o.length : o[key];
   if (request === Op.FLAGS) return $hasOwn(o, key) ? wrapperFlags(flagsOf(o, key), $raw("peek", o, key)) : -1;
   if (request === Op.KIND) return kindOf(o);
-  if (request === Op.FRAMES) return o instanceof Error ? framesOf(o, 0) : "";
+  if (request === Op.FRAMES) return o instanceof Error && (__mentions.showsHidden || !key) ? framesOf(o, 0) : "";
   if (key === "dense") return denseLengthOf(o);
   const keys = [];
   $keys(keys, o, 10);

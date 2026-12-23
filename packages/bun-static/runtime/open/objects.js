@@ -341,7 +341,7 @@ function listKeys(subject, mode) {
   const o = toObject(subject);
   if (isRemote(o)) return listOf(engine("keysOf", o, mode));
   if (!isExotic(o)) {
-    if (mode & WITH_UNLISTED && __mentions.listsHidden) ownStack(o);
+    if (mode & WITH_UNLISTED && (__mentions.listsHidden || __mentions.showsHidden)) ownStack(o);
     if ($is(o, "indexed") && mode & WITH_NAMES && o.length > HUGE / 8) needRoomForIndices(o);
     const keys = $c_dyn_keys(o, mode);
     if (mode & WITH_UNLISTED && mode & WITH_NAMES && hasLastIndex(o, "lastIndex")) {

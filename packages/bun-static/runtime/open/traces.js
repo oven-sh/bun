@@ -196,7 +196,7 @@ function captureStack(o) {
     const header = $hasOwn(o, "$$error")
       ? headerOf(plainMember(o, "name", o.$$errorCode ? 3 : 2, "Error"), plainMember(o, "message", 1, ""))
       : "Error";
-    if (__mentions.listsHidden && lacksStack(o)) placeError(o);
+    if ((__mentions.listsHidden || __mentions.showsHidden) && lacksStack(o)) placeError(o);
     $c_dyn_put(
       o,
       "stack",

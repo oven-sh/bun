@@ -351,6 +351,17 @@ expectType<Mock<(name: string) => string>>(myNormalSpiedMethod);
 const spy = spyOn(console, "log");
 expectType(spy.mock.calls).is<any[][]>();
 expectType(expect(spy).toHaveBeenCalledOnce()).is<void>();
+expectType(expect(spy).toReturn()).is<void>();
+expectType(expect(spy).lastReturnedWith(42)).is<void>();
+expectType(expect(spy).nthReturnedWith(1, 42)).is<void>();
+expect(spy).not.toReturn();
+expect(spy).not.lastReturnedWith(42);
+expect(spy).not.nthReturnedWith(1, 42);
+expectType(expect(Promise.resolve(spy)).resolves.toReturn()).is<Promise<void>>();
+expectType(expect(Promise.resolve(spy)).resolves.lastReturnedWith(42)).is<Promise<void>>();
+expectType(expect(Promise.resolve(spy)).resolves.nthReturnedWith(1, 42)).is<Promise<void>>();
+// @ts-expect-error
+expect(spy).nthReturnedWith("1", 42);
 
 jest.spyOn(console, "log");
 jest.fn(() => 123 as const);

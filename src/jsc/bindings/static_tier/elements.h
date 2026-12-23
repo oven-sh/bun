@@ -20,6 +20,8 @@ INLINE void with_bits(P view, u64 size, auto action) {
   P data = BYTES_OF(view);
   size == 1 ? action((u8*)data) : size == 2 ? action((u16*)data) : size == 4 ? action((u32*)data) : action((u64*)data);
 }
+// For a copy of bytes while a built-in works. It does not collect.
+INLINE P alloc_spare(u64 size) { return (goes_outside(size) ? alloc_outside(size, false) : nullptr) ?: alloc(size); }
 
 // Sorting
 
@@ -82,10 +84,9 @@ template<typename T> OUTLINE void sort_many(T* items, u64 count) {
     return;
   }
   u64 room = STRESSING && count > 256 && stress.below(2) ? 256 : count * sizeof(T) <= 1 << 28 ? count : (1 << 18) / sizeof(T);
-  if (lacks_pages_for(room * sizeof(T))) room = std::min(room, (1 << 17) / sizeof(T));
-  T* spare = (T*)alloc(room * sizeof(T));
+  T* spare = (T*)alloc_spare(room * sizeof(T));
   room == count ? sort_by_digits(items, spare, count) : sort_in_parts(items, count, { spare, room }, STRESSING ? stress.below(20) : 40);
-  dealloc((P)spare);
+  dealloc_bytes((P)spare);
 }
 static void typed_sort(P view, u64 format) {
   with_bits(view, format_size(format), [=]<typename T>(T* items) {
@@ -187,14 +188,14 @@ static void typed_convert(P to, u64 format, u64 at, P from, u64 given) {
   if (format == given || (size == format_size(given) && format < FIRST_FLOAT && given < FIRST_FLOAT && (format != CLAMPED_FORMAT || given))) return typed_move(to, at, from, 0, count, size);
   f64 few[256];
   B overlaps = BYTES_OF(to) + at * size < BYTES_OF(from) + count * format_size(given) && BYTES_OF(from) < BYTES_OF(to) + (at + count) * size;
-  u64 room = overlaps ? count : std::size(few);
-  f64* numbers = overlaps ? (f64*)alloc(8 * room) : few;
-  for (u64 done = 0; done < count; done += room) {
-    room = i64_min(room, count - done);
-    with_elements(from, given, [=](auto* items) { std::copy(items + done, items + done + room, numbers); });
-    store_numbers(to, format, at + done, numbers, room, given + I8_TAG <= I32_TAG);
+  Typed source { {}, count, BYTES_OF(from) };
+  if (u64 bytes = count * format_size(given); overlaps) source.bytes = (P)memcpy(alloc_spare(bytes), source.bytes, bytes);
+  for (u64 done = 0, room; done < count; done += room) {
+    room = i64_min(std::size(few), count - done);
+    with_elements((P)&source, given, [&](auto* items) { std::copy(items + done, items + done + room, few); });
+    store_numbers(to, format, at + done, few, room, given + I8_TAG <= I32_TAG);
   }
-  if (overlaps) dealloc((P)numbers);
+  if (overlaps) dealloc_bytes(source.bytes);
 }
 static void typed_reverse(P view, u64 size) { with_bits(view, size, [=](auto* items) { std::reverse(items, items + LEN(view)); }); }
 static P str_of_units(P view) {

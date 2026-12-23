@@ -261,7 +261,8 @@ function splitterOf(decoder, method) {
   throw new CodedTypeError(`Can only call StringDecoder.${method} on instances of StringDecoder`, "ERR_INVALID_THIS");
 }
 /** The engine decodes it, since its text may still be short enough. */
-const isHugeView = x => ($is(x, "typed") ? x.length : $is(x, "host") ? x.byteLength : 0) >= 2 ** 29;
+const isHugeView = x =>
+  $is(x, "typed") ? x.length >= 2 ** 29 : $is(x, "host") && $c_host_view_size(idOf(x) | 0, 0) >>> 0 >= 2 ** 29;
 function isAttachedView(x) {
   if ($is(x, "typed")) return !isEmptied(x);
   if (!ArrayBuffer.isView(x)) return false;
@@ -308,6 +309,8 @@ provideClass(
       if (__open && $is(this, "host")) return arguments.length ? forward(write, this, data) : forward(write, this);
       const state = splitterOf(this, "write");
       if ($is(data, "typed") && endsWhole(state, data)) return $c_bytes_text(data, 0, data.length, 1);
+      if ($is(data, "typed") && isBytes(data) && data.length && data.length <= HUGE && !(__open && state.other))
+        return decodeNext(state, data, 0, false);
       if (data === undefined) needArguments(arguments.length, 1);
       if (typeof data === "string") return data;
       if (!isAttachedView(data))

@@ -50,6 +50,10 @@ class Sink {
   current;
   hasStarted = false;
   onErroringInWrite;
+  /** See mirrors.js. */
+  mirror;
+  /** The engine has the stream, and only that writes to this. */
+  hasMoved = false;
   constructor(write, close, abort, { limit, size }) {
     [this.onWrite, this.onClose, this.onAbort, this.limit, this.size] = [write, close, abort, limit, size];
     this.isFull = limit <= 0;
@@ -57,8 +61,8 @@ class Sink {
   start(result) {
     react(
       promiseOf(result),
-      () => ((this.hasStarted = true), this.#advance()),
-      error => ((this.hasStarted = true), this.#rejected(error)),
+      () => ((this.hasStarted = true), this.mirror?.start(), this.#advance()),
+      error => ((this.hasStarted = true), this.mirror?.start(), this.#rejected(error)),
     );
     return this;
   }
@@ -77,6 +81,7 @@ class Sink {
     if (this.pen) this.pen.ready = this.isFull ? new Outcome() : this.pen.ready.settle();
   }
   #advance() {
+    this.mirror?.catchUp();
     if (!this.hasStarted || this.current) return;
     if (this.state === ERRORING) return this.#finishErroring();
     if (!this.queue.items.length) return;
@@ -102,8 +107,10 @@ class Sink {
     this.state === OPEN ? this.fail(error) : this.#finishErroring();
   }
   fail(error) {
+    this.mirror?.catchUp();
     if (this.state !== OPEN) return;
     [this.state, this.error] = [ERRORING, error];
+    if (this.hasMoved) this.mirror.fail(error);
     if (this.pen) this.pen.ready = this.pen.ready.settle(() => error);
     if (this.current && this.current !== this.closing) this.onErroringInWrite?.();
     this.#advance();
@@ -178,11 +185,13 @@ class Pen {
     if (sink.hasEnded()) this.closed.settle(makeError);
   }
   release() {
-    if (!this.sink) return;
+    const { sink } = this;
+    if (!sink) return;
     let error;
     const makeError = () => (error ??= invalidState("Writer has been released"));
     [this.ready, this.closed] = [this.ready.settle(makeError), this.closed.settle(makeError)];
-    this.sink = this.sink.pen = undefined;
+    this.sink = sink.pen = undefined;
+    sink.mirror?.takeQueue();
   }
 }
 
@@ -212,6 +221,7 @@ function pipe(source, destination, options, throwsAtOnce) {
   if (!sink || !isDictionary(options)) return;
   const { preventAbort, preventCancel, preventClose, signal } = options ?? {};
   if (signal !== undefined && !(signal instanceof AbortSignal)) return;
+  if (source.hasMoved || sink.hasMoved) return;
   if (source.isLocked || sink.pen)
     throw invalidState(`The ${source.isLocked ? "Readable" : "Writable"}Stream is locked`);
   try {
@@ -294,20 +304,10 @@ function pipe(source, destination, options, throwsAtOnce) {
   return (step(), result.promise);
 }
 
-/** The engine's stream writes to this one, and only locks it then. */
 function makeRealStream() {
   const sink = $writableStateOf(this);
-  let pen;
-  const locked = () => (pen ??= new Pen(sink)).sink;
-  const release = () => (pen = pen?.release());
-  return constructInEngine(WritableStream, WritableStream, [
-    {
-      start: controller => void upon(sink.ending.promise, undefined, error => controller.error(error)),
-      write: chunk => locked().write(chunk).finally(release),
-      close: () => locked().close().finally(release),
-      abort: reason => locked().abort(reason).finally(release),
-    },
-  ]);
+  const mirror = (sink.mirror = new (require("./mirrors").SinkMirror)(sink));
+  return (mirror.takeQueue(), mirror.real);
 }
 class WritableStream {
   #sink;
@@ -329,7 +329,7 @@ class WritableStream {
     this.#sink.start(start && Reflect.apply(start, given, [controller]));
   }
   get locked() {
-    return !!this.#sink.pen || (!!$prelude.crossed(this) && IN_ENGINE);
+    return !!this.#sink.pen;
   }
   abort(reason = undefined) {
     return this.#sink.pen ? refusal("Cannot abort a locked WritableStream") : this.#sink.abort(reason);
@@ -341,7 +341,8 @@ class WritableStream {
     return new WritableStreamDefaultWriter(this);
   }
   static {
-    asInterface(this, ($writableStateOf = o => ($isObject(o) && #sink in o ? o.#sink : undefined)));
+    $hasWritableBrand = o => $isObject(o) && #sink in o;
+    asInterface(this, ($writableStateOf = o => ($isObject(o) && #sink in o && !o.#sink.hasMoved ? o.#sink : undefined)));
     inspectsAs(
       this,
       o =>
@@ -557,7 +558,8 @@ class TransformStreamDefaultController {
     this.#transformer = transformer;
   }
   get desiredSize() {
-    return this.#transformer.source.desiredSize;
+    const { source } = this.#transformer;
+    return source.outlet?.hasController === false ? null : source.desiredSize;
   }
   enqueue(chunk = undefined) {
     this.#transformer.enqueue(chunk);

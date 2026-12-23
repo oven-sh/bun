@@ -79,8 +79,9 @@ class Message {
   /** Makes the engine's object with the function, which takes the body and the headers. */
   move(o, make) {
     const { body, fields, headers } = this;
-    const [{ kind, isDisturbed }, isHeld] = [body, !body.isUsable];
-    const file = !fields && !isHeld && body.movableFile;
+    body.showFailure();
+    const { kind } = body;
+    const file = !fields && body.isUsable && body.movableFile;
     if (file) {
       // A server treats a file differently once there are headers.
       const real = (this.real = make(require("./blobs").realBlobOf(file.part)));
@@ -88,20 +89,11 @@ class Message {
       if (body.stream) $prelude.engine("list", body.stream);
       return withOwnProperties(real, o);
     }
-    // The engine takes no stream that is in use, and none has a type.
+    // No stream of the engine has a type.
     const own = kind === STREAM && body.type ? this.ensureFields() : fields;
     const pairs = own && !own.movedWith ? initOf(own) : undefined;
     const { stream, type } = body;
-    const real = (this.real =
-      isHeld && stream && !body.isForeign
-        ? require("./readable").whileUnclaimed(
-            stream,
-            () => make(stream, pairs),
-            () => usedUp(make("", pairs)),
-          )
-        : isHeld || isDisturbed
-          ? usedUp(make("", pairs))
-          : make(contentForEngine(body), pairs));
+    const real = (this.real = withBodyInEngine(body, content => make(content, pairs)));
     if (fields && pairs && type && !fields.has("content-type")) real.headers.delete("content-type");
     // The engine has a copy, and the two objects may be collected much later.
     if (kind === TEXT || kind === BYTES || kind === BLOB)
@@ -117,6 +109,13 @@ class Message {
     if (this.fields?.movedWith) amended(this.fields.movedWith, real);
     return real;
   }
+}
+function withBodyInEngine(body, make) {
+  const { kind, content, stream } = body;
+  // The engine's constructors take no stream that is in use.
+  if (!body.isUsable) return stream ? amended(make(null), stream) : usedUp(make(""));
+  if (kind !== FAILED || body.hasFailedStream) return make(contentForEngine(body));
+  return amended(make(null), body.asStream(), true, content);
 }
 const usedUp = real => (real.text(), real);
 function contentForEngine(body) {

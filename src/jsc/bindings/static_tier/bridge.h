@@ -1143,6 +1143,20 @@ BINDING(amend) {
   ReadableStream__markAsStaticBody(JSValue::encode(ARGUMENT(0)));
   return JSValue::decode(Bun__StaticWeb__amend(realm, JSValue::encode(ARGUMENT(0)), JSValue::encode(ARGUMENT(1))));
 }
+extern "C" uint8_t ReadableStream__pollForStaticSource(JSC::EncodedJSValue possibleReadableStream);
+BINDING(pollStream) { return JSC::jsNumber(ReadableStream__pollForStaticSource(JSValue::encode(ARGUMENT(0)))); }
+extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadableStream, uint8_t flags);
+BINDING(showUseOfStream) { return ReadableStream__showStaticUse(JSValue::encode(ARGUMENT(0)), ARGUMENT(1).asNumber()), JSC::jsUndefined(); }
+extern "C" JSC::EncodedJSValue WebStream__closedPromise(JSC::JSGlobalObject*, JSC::EncodedJSValue possibleStream);
+BINDING(endingOfStream) { return JSValue::decode(WebStream__closedPromise(realm, JSValue::encode(ARGUMENT(0)))); }
+extern "C" void WritableStream__markAsStarted(JSC::EncodedJSValue possibleWritableStream);
+BINDING(startWritable) { return WritableStream__markAsStarted(JSValue::encode(ARGUMENT(0))), JSC::jsUndefined(); }
+extern "C" JSC::EncodedJSValue WritableStream__storedError(JSC::EncodedJSValue possibleWritableStream);
+// The second argument if it has none.
+BINDING(errorOfWritable) {
+  JSValue error = JSValue::decode(WritableStream__storedError(JSValue::encode(ARGUMENT(0))));
+  return error ? error : ARGUMENT(1);
+}
 BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGUMENT(0).asNumber()).mapped())(realm); }
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
@@ -1270,7 +1284,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(fulfill) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(isIdle) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorTied)
-  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(offered)
+  X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(pollStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(originOf) X(callThen) X(blankBeside)
 #undef X
   return binding;

@@ -16,7 +16,7 @@ use bun_resolver::data_url::DataURL;
 use bun_url::form_urlencoded;
 
 use super::blob::store::{Data, mime_from_path_ext};
-use super::body::Value;
+use super::body::{BodyMixin, Value, ValueError};
 use super::form_data::for_each_multipart_entry;
 use super::node_types::PathOrFileDescriptor;
 use super::{BlobExt as _, EncodingLabel, ReadableStream, Request, Response, TextDecoder};
@@ -307,6 +307,8 @@ fn describe_response(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValu
 
 /// Gives a new Blob, Response or stream what its constructor does not take. The list is from `runtime/system`.
 /// For a Headers, it has the new Response or Request that is to share them.
+/// For a new Response or Request, it may instead have the stream of its body, which may be in use,
+/// and whether the body has failed with the value that follows.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__amend(
     global: &JSGlobalObject,
@@ -316,7 +318,11 @@ extern "C" fn Bun__StaticWeb__amend(
     let list = Amendments { global, list };
     bun_jsc::to_js_host_call(global, || {
         if let Some(response) = value.as_class_ref::<Response>() {
-            list.apply_to_response(&response)?;
+            if !list.apply_to_body(&*response)? {
+                list.apply_to_response(&response)?;
+            }
+        } else if let Some(request) = value.as_class_ref::<Request>() {
+            list.apply_to_body(&*request)?;
         } else if let Some(blob) = value.as_class_ref::<Blob>() {
             list.apply_to_blob(&blob)?;
         } else if let Some(headers) = HeadersRef::cast(global, value) {
@@ -350,6 +356,22 @@ impl Amendments<'_> {
     }
     fn facts(&self, index: u32) -> JsResult<BodyFacts> {
         Ok(BodyFacts::from_bits_truncate(self.number(index)? as u8))
+    }
+
+    /// False unless the list is of a body.
+    fn apply_to_body(&self, owner: &impl BodyMixin) -> JsResult<bool> {
+        let Some(stream) = ReadableStream::from_js_direct(self.at(0)?) else {
+            return Ok(false);
+        };
+        let value = if self.flag(1)? {
+            let error = bun_jsc::strong::Optional::create(self.at(2)?, self.global);
+            Value::Error(ValueError::JSValue(error))
+        } else {
+            Value::from_readable_stream_without_lock_check(stream, self.global)
+        };
+        *owner.get_body_value() = value;
+        owner.check_body_stream_ref(self.global);
+        Ok(true)
     }
 
     fn apply_to_response(&self, response: &Response) -> JsResult<()> {

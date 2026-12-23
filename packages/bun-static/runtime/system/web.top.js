@@ -6,6 +6,8 @@ var $formEntriesOf;
 var $hasReadableBrand;
 /** Undefined also for a stream whose state the engine has taken. */
 var $readableStateOf;
+var $hasWritableBrand;
+/** The same. */
 var $writableStateOf;
 var $hasTransformBrand;
 var $hasPortBrand;
@@ -19,7 +21,7 @@ function $inheritsReadableStream(x) {
   return !!$hasReadableBrand?.(x) || $isEngineInstance(x, "ReadableStream");
 }
 function $inheritsWritableStream(x) {
-  return !!$writableStateOf?.(x) || $isEngineInstance(x, "WritableStream");
+  return !!$hasWritableBrand?.(x) || $isEngineInstance(x, "WritableStream");
 }
 function $inheritsTransformStream(x) {
   return !!$hasTransformBrand?.(x) || ($prelude.isHost(x) && require("support").$inheritsTransformStream(x));

@@ -7,6 +7,7 @@ import {
   chance,
   cut,
   int,
+  isTame,
   junk,
   log,
   main,
@@ -18,6 +19,7 @@ import {
   some,
   steps,
   text,
+  throughEngine,
   times,
   view,
   wait,
@@ -295,6 +297,12 @@ main(async () => {
       },
       () => [int(4)],
     ),
+    ...(isTame
+      ? []
+      : [
+          on(messages, "cross", m => throughEngine(m) === m),
+          on(messages, "cross body", m => throughEngine(m.body) === m.body),
+        ]),
     on(messages, "cancel", m => void m.body?.cancel().catch(error => log("cancel", error))),
     (key = pick("readableStreamToText", "readableStreamToBytes", "readableStreamToArray")) =>
       chance(0.3) && wait(key, () => Bun[key](stream())),

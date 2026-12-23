@@ -27,6 +27,12 @@ function endedSource(error, hasFailed) {
   return (hasFailed ? source.fail(error) : source.finish(), source);
 }
 const sourceOfPart = part => part.source(0, part.range?.forBody());
+/** Unlike the branches of "tee", those of a body that is at hand do not wait for each other to be cancelled. */
+function clonesInEngine(stream) {
+  const response = newInEngine("Response", stream);
+  const clone = callInEngine("Response", "clone", response, []);
+  return [readInEngine("Response", "body", response), readInEngine("Response", "body", clone)];
+}
 function plainText(text) {
   const whole = text.toWellFormed();
   return whole.charCodeAt(0) === 0xfeff ? whole.slice(1) : whole;
@@ -125,7 +131,7 @@ class Body {
     if (this.#hasConsumer || this.#inflow) return this.#hasConsumer;
     return this.isForeign
       ? readInEngine("ReadableStream", Symbol.for("nodejs.stream.disturbed"), this.#stream)
-      : this.#source.isDisturbed || !!this.#source.mirror?.isDisturbed();
+      : this.#source.isDisturbed;
   }
   get isLocked() {
     return this.isForeign ? readInEngine("ReadableStream", "locked", this.#stream) : !!this.#source?.isLocked;
@@ -271,8 +277,12 @@ class Body {
     return promise;
   }
 
-  clone() {
+  /** Of a download, which would otherwise only fail once it is read. */
+  showFailure() {
     this.#source?.feed?.showFailure?.();
+  }
+  clone() {
+    this.showFailure();
     if (this.kind === STREAM && !this.#source?.feed?.readsOnce?.()) this.lift();
     const kind = this.#kind;
     if (kind === NULL) return this;
@@ -287,7 +297,7 @@ class Body {
     const source = !this.isForeign && this.source();
     const [ours, theirs] = source
       ? require("./readable").tee(source, source.facts)
-      : callInEngine("ReadableStream", "tee", this.#stream, []);
+      : clonesInEngine(this.#stream);
     [this.#source, this.#stream] = [$readableStateOf?.(ours), ours];
     const copy = Body.ofSource($readableStateOf?.(theirs), theirs);
     return ((copy.#mime = this.#mime), copy);

@@ -16,9 +16,8 @@ use super::surrounding_nodes::{
 use super::{Attachment, CommentContext, IgnoreEffect, Marker, Owner};
 use crate::js::ast_nodes::{AsAstNodes, AstNodes as N, ExpressionStatement};
 use crate::js::comments::CommentExt;
-use crate::js::print::flow::is_unknown_members_mark;
 use crate::js::print::flow::{
-    as_declared_predicate, is_declared_class, is_flow_opaque_type, is_flow_record,
+    as_declared_predicate, is_declared_class, is_flow_opaque_type, is_unknown_members_mark,
 };
 use bun_lint::ast::{
     BinOp, Case, Expr, ExprKind, Flags, FnBody, Func, List, Member, Node, Param, PatKind, PropKind,
@@ -79,14 +78,26 @@ fn is_block(owner: Owner<'_>) -> bool {
     )
 }
 
-/// One step of [`Rules::is_name_of_type_query_or_jsx_element`]. Returns the member access that `e` is the object of, or
-/// else the answer.
+/// One step of [`Rules::is_name_of_type_query_or_jsx_element`]. Returns the expression around `e` that the answer
+/// depends on, or else the answer.
 fn member_access_or_is_name(e: Expr<'_>) -> Result<Expr<'_>, bool> {
     match e.parent() {
         Node::Expr(parent) if matches!(parent.kind(), ExprKind::Dot { .. }) => Ok(parent),
+        // Flow's `declare class A extends b.c(D.E<F>) {}`
+        Node::Expr(parent)
+            if matches!(
+                parent.kind(),
+                ExprKind::Call(_) | ExprKind::Instantiation { .. }
+            ) && parent.file().is_flow() =>
+        {
+            Ok(parent)
+        }
+        Node::Class(class) => Err(is_declared_class(class)),
         Node::Expr(parent) => Err(matches!(parent.kind(), ExprKind::Jsx(jsx)
             if jsx.tag() == Some(e) || jsx.close_tag() == Some(e))),
-        Node::Type(ty) => Err(matches!(ty.kind(), TypeKind::Typeof { .. })),
+        Node::Type(ty) => {
+            Err(matches!(ty.kind(), TypeKind::Typeof { .. }) && as_declared_predicate(ty).is_none())
+        }
         _ => Err(false),
     }
 }
@@ -184,12 +195,6 @@ impl<'a> Rules<'_, 'a, '_> {
 
     fn is_function_like(&self, node: N<'a>) -> bool {
         match node {
-            // Flow's `HookDeclaration` and `ComponentDeclaration` aren't in Prettier's list.
-            N::Function(func)
-                if self.cx.file.is_flow() && flow::is_hook_or_component_declaration(func) =>
-            {
-                false
-            }
             N::Function(func) => func.has_body() || !matches!(func.owner(), Node::Stmt(_)),
             N::MethodDefinition(member) => !self.is_private_member_of_babel(member),
             N::ObjectProperty(_) => self.cx.is_babel() && is_object_method(node),
@@ -331,6 +336,7 @@ impl<'a> Rules<'_, 'a, '_> {
             return Some(attachment);
         }
         node.and_then(|node| self.handle_comment_in_options_of_import_type(node))
+            .or_else(|| self.handle_comment_before_parenthesis_of_function_type(node?))
             .or_else(|| self.handle_closure_type_cast_comments())
             .or_else(|| node.and_then(|node| self.handle_by_enclosing_node(node, ignored_node)))
             .or_else(|| self.handle_union_type_leading_comments(ignored_node))
@@ -375,7 +381,8 @@ impl<'a> Rules<'_, 'a, '_> {
         Some(Attachment::leading(following_node))
     }
 
-    /// True if `e` is the `a.b`, or the `a.b` in the `a.b.c`, of `typeof a.b.c` or `<a.b.c />`.
+    /// True if `e` is the `a.b`, or the `a.b` in the `a.b.c`, of `typeof a.b.c` or `<a.b.c />`, or a part of what Flow's
+    /// `declare class` extends.
     fn is_name_of_type_query_or_jsx_element(&self, e: Expr<'a>) -> bool {
         (self.cx.is_name_of_type_query_or_jsx_element).find(e, member_access_or_is_name)
     }
@@ -424,14 +431,6 @@ impl<'a> Rules<'_, 'a, '_> {
             return has_no_arguments.then(|| Attachment::dangling(Owner::Node(node)));
         }
         let func = function_of(node).filter(|func| !has_parameters(*func))?;
-        // Flow's `FunctionTypeAnnotation` isn't in Prettier's list, so the comment leads the next node:
-        // `() => /* comment */ A`.
-        if self.cx.file.is_flow()
-            && flow::function_type(func) == Some(FunctionType::FunctionTypeAnnotation)
-        {
-            let return_type = self.cx.owner_of_type(func.return_type()?);
-            return Some(Attachment::leading(return_type));
-        }
         if self.is_real_function_like(node) {
             return Some(Attachment::dangling(Owner::Node(node)));
         }
@@ -451,10 +450,9 @@ impl<'a> Rules<'_, 'a, '_> {
             N::BinaryExpression(e) if self.cx.file.is_flow() && flow::is_match_or_pattern(e) => {
                 self.handle_match_or_pattern_comments(ignored_node)
             }
-            // Prettier has no other rule for Flow's `match`, and none for `opaque type` and `record`.
+            // Prettier has no other rule for Flow's `match`, and none for `opaque type`.
             _ if self.cx.file.is_flow() && flow::is_part_of_match(node) => None,
             N::TSInterfaceDeclaration(statement) if is_flow_opaque_type(statement) => None,
-            N::Class(class) if is_flow_record(class) => None,
             // Flow's `A</* comment */>`. For Prettier the enclosing node is the empty `TypeParameterInstantiation`.
             N::TSTypeReference(ty)
                 if self.cx.file.is_flow()
@@ -505,6 +503,12 @@ impl<'a> Rules<'_, 'a, '_> {
             // The `a.b` of `typeof a.b` is a `TSQualifiedName` in ESTree, and the `a.b` of `<a.b />` is a
             // `JSXMemberExpression`.
             N::StaticMemberExpression(e) if self.is_name_of_type_query_or_jsx_element(e) => None,
+            // `DeclareClassExtendsCall`
+            N::CallExpression(e)
+                if self.cx.file.is_flow() && self.is_name_of_type_query_or_jsx_element(e) =>
+            {
+                None
+            }
             // `handleMemberExpressionComments`
             N::StaticMemberExpression(_)
             | N::ComputedMemberExpression(_)
@@ -1011,15 +1015,15 @@ impl<'a> Rules<'_, 'a, '_> {
     ///   function type, which starts at the `(`. Prettier prints `f/* comment */ (): void`.
     /// - `{ m /* comment */ (): void }`: the function type starts at the `m`, so the comment leads the next node in it.
     ///   Prettier prints `m(): /* comment */ void`.
-    /// - `{ get a /* comment */ (): void }`: the comment trails the `a`.
+    /// - `{ get a /* comment */ (): void }`, `{ static a /* comment */ (): void }`: the comment trails the `a`.
     fn handle_comment_before_parenthesis_of_function_type(
         &self,
         node: N<'a>,
     ) -> Option<Attachment<'a>> {
-        let func = function_of(node)?;
-        if func.open_paren() != Some(self.context.comment.next_token_start())
+        let func = function_of(node).filter(|_| self.cx.file.is_flow())?;
+        if flow::function_type(func)? == FunctionType::ComponentTypeAnnotation
             || !func.type_params().is_empty()
-            || flow::function_type(func) == Some(FunctionType::ComponentTypeAnnotation)
+            || func.open_paren() != Some(self.context.comment.next_token_start())
         {
             return None;
         }
@@ -1029,10 +1033,8 @@ impl<'a> Rules<'_, 'a, '_> {
                 ..Attachment::leading(Owner::Node(N::FormalParameters(func)))
             }),
             N::TSMethodSignature(member)
-                if matches!(
-                    member.kind(),
-                    bun_lint::ast::MemberKind::Getter | bun_lint::ast::MemberKind::Setter
-                ) =>
+                if (self.preceding_node)
+                    .is_some_and(|key| member.span().start < self.cx.span_of(key).start) =>
             {
                 self.preceding_node.map(Attachment::trailing)
             }
@@ -1058,7 +1060,30 @@ impl<'a> Rules<'_, 'a, '_> {
             && self.following_node.is_none())
         .then(|| Attachment {
             ignore: IgnoreEffect::Unignored,
-            ..Attachment::dangling(Owner::Node(node))
+            ..Attachment::dangling_with_marker(Owner::Node(node), Marker::AfterSignature)
+        })
+    }
+
+    /// Flow: `function f() /* comment */ : A;`. See [`flow::is_implicitly_declared`].
+    fn handle_comment_after_implicit_function_type(&self, node: N<'a>) -> Option<Attachment<'a>> {
+        let func = function_of(node).filter(|it| flow::is_implicitly_declared(*it))?;
+        let return_type = func.return_type().map(|it| self.cx.owner_of_type(it));
+        let is_in_signature = (self.following_node).is_some_and(|it| Some(it) != return_type)
+            || !self.prev_token_ends_with(b':')
+                && b"(,)".iter().any(|&it| self.next_token_starts_with(it));
+        if is_in_signature {
+            return None;
+        }
+        Some(match (node, self.context.text_position) {
+            // `handleMethodNameComments`
+            (N::MethodDefinition(_), Remaining) => Attachment::trailing(Owner::Node(node)),
+            _ => Attachment {
+                ignore: IgnoreEffect::Unignored,
+                ..Attachment::dangling_with_marker(
+                    Owner::Node(N::Function(func)),
+                    Marker::AfterSignature,
+                )
+            },
         })
     }
 
@@ -1068,8 +1093,9 @@ impl<'a> Rules<'_, 'a, '_> {
             && function_of(node).is_some_and(|it| flow::function_type(it).is_some())
         {
             return self
-                .handle_comment_before_parenthesis_of_function_type(node)
-                .or_else(|| self.handle_comment_after_declared_predicate(node))
+                .handle_comment_after_declared_predicate(node)
+                .or_else(|| self.handle_comment_after_implicit_function_type(node))
+                .or_else(|| self.handle_method_name_comments(node))
                 .or_else(|| match self.context.text_position {
                     OwnLine | EndOfLine => self.handle_last_function_parameter_comments(node),
                     Remaining => None,
@@ -1101,8 +1127,7 @@ impl<'a> Rules<'_, 'a, '_> {
         let is_parameter = |owner: Owner<'a>| {
             is_parameter(owner) || matches!(owner, Owner::Node(N::TSThisParameter(_)))
         };
-        // `type A = (a: B) // comment⏎ => C`. In `declare component` the comment has to be before the `)`. A hook type
-        // has no rule.
+        // `type A = (a: B) // comment⏎ => C`. In `declare component` the comment has to be before the `)`.
         if self.cx.file.is_flow()
             && let Some(function_type) = function_of(node).and_then(flow::function_type)
         {
@@ -1111,10 +1136,7 @@ impl<'a> Rules<'_, 'a, '_> {
                 FunctionType::ComponentTypeAnnotation if matches!(node, N::Function(_)) => {
                     self.next_token_starts_with(b')')
                 }
-                FunctionType::FunctionTypeAnnotation | FunctionType::ComponentTypeAnnotation => {
-                    !self.following_node.is_some_and(is_parameter)
-                }
-                FunctionType::HookTypeAnnotation => false,
+                _ => !self.following_node.is_some_and(is_parameter),
             }
             .then(|| Attachment::trailing(preceding_node));
         }
@@ -1447,6 +1469,13 @@ impl<'a> Rules<'_, 'a, '_> {
         let (N::TSImportType(ty) | N::TSTypeQuery(ty)) = node else {
             return None;
         };
+        // Flow's `ImportType` has no options, and ends at the `)`.
+        if self.cx.file.is_flow()
+            && matches!(ty.kind(), TypeKind::Import { .. })
+            && self.next_token_starts_with(b')')
+        {
+            return self.preceding_node.map(Attachment::trailing);
+        }
         let attributes = self.cx.owner_of_expr(ty.import_attributes()?.object());
         // For oxfmt also the first comment in `"a", /* comment */ /** @type {T} */ { .. }`.
         let is_on_line_of_options = self.cx.options.flavor.is_oxfmt()

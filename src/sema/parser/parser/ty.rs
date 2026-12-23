@@ -13,7 +13,7 @@ use bun_sema::check::services::SignatureKind;
 use bun_sema::hir::*;
 
 /// The flags a type member gets from its name. `name_token`: the name's first token.
-fn flags_of_type_member_name(name_token: T, name_kind: NameKind, key: PropKey) -> Flags {
+pub(super) fn flags_of_type_member_name(name_token: T, name_kind: NameKind, key: PropKey) -> Flags {
     match name_kind {
         NameKind::StringLiteral => Flags::STRING_NAME,
         NameKind::NumericLiteral => Flags::LITERAL_NAME,
@@ -1658,7 +1658,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `parseImportType`
-    fn import_type(&mut self) -> TypeNodeId {
+    pub(super) fn import_type(&mut self) -> TypeNodeId {
         let start = self.pos();
         let is_typeof = self.eat(T::TypeOf);
         self.expect(T::Import);
@@ -1707,6 +1707,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         // `checkImportType` doesn't check the list.
         let args = match argument.is_none() {
+            true if self.is_flow() => self.flow_type_arguments_unless_empty(),
             true => self.type_arguments_of_type_reference(self.reports_like_oxc()),
             false => {
                 (spec, mode) = (Atom::NONE, ResolutionMode::None);
@@ -1813,7 +1814,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     }
 
     /// `parseTemplateType`
-    fn template_type(&mut self) -> TypeNodeId {
+    pub(super) fn template_type(&mut self) -> TypeNodeId {
         let start = self.pos();
         // The first text, then each type and the text after it.
         let base = self.s.ids.len();
@@ -1821,7 +1822,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.s.ids.push(self.lx.atom.0);
         self.next();
         loop {
-            let ty = self.ty();
+            let ty = match self.is_flow() {
+                true => self.flow_type(),
+                false => self.ty(),
+            };
             // `parseLiteralOfTemplateSpan`
             if self.token() != T::CloseBrace {
                 self.expected(T::CloseBrace);

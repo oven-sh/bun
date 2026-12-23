@@ -8093,13 +8093,15 @@ module.exports = {};
 
   // The depth limit depends on the stack size, and a thread has four times as much stack on Windows, where `keyof ` is
   // formatted.
-  test.each(["@", "keyof ", "renders ", "infer A extends ", "component() renders "])(
+  test.each(["@", "keyof ", "readonly ", "renders ", "infer A extends ", "component() renders ", "new () => ", "`${"])(
     "very deeply nested code is rejected or formatted without overflowing the stack: 100,000 times `%s`",
     async word => {
       const text = word === "@" ? word.repeat(100_000) : `// @flow\ntype A = ${word.repeat(100_000)}x;`;
-      const result = await format({ "deep.js": text + "\n" }, ["--check", "deep.js"]);
-      expect(result.stdout + "\n" + result.stderr).toMatch(/^(?:error: .+\n    at deep\.js\b|deep\.js$)/m);
-      expect(result.exitCode).toBe(result.stderr.includes("error:") ? 2 : 1);
+      for (const parser of [[], ["--parser", "flow"]]) {
+        const result = await format({ "deep.js": text + "\n" }, ["--check", ...parser, "deep.js"]);
+        expect(result.stdout + "\n" + result.stderr).toMatch(/^(?:error: .+\n    at deep\.js\b|deep\.js$)/m);
+        expect(result.exitCode).toBe(result.stderr.includes("error:") ? 2 : 1);
+      }
     },
   );
 
@@ -8291,6 +8293,312 @@ const b = (x: mixed): implies x is { a: () => void } => true;
 `;
     const result = await format({ "a.js": code }, ["--parser", "flow", "--check", "a.js"]);
     expect(result.stderr).not.toContain("a.js");
+    expect(result.exitCode).toBe(0);
+  });
+
+  /** Returns the snippets that `bun fmt` doesn't report as a syntax error, or changes. */
+  async function accepted(snippets: string[], args: string[]) {
+    const files = Object.fromEntries(snippets.map((code, i) => [`${i}.js`, code + "\n"]));
+    const result = await format(files, [...args, ...Object.keys(files)], { reads: Object.keys(files) });
+    return snippets.filter(
+      (code, i) => !syntaxErrorIn(`${i}.js`).test(result.stderr) || result.files[`${i}.js`] !== code + "\n",
+    );
+  }
+
+  test.each(["flow", "babel-flow"])("Flow: what --parser %s rejects", async parser => {
+    const snippets = [
+      "abstract class A { abstract a!: T }",
+      "class A { static a!: T }",
+      "class A { declare a!: T }",
+      "class A { a!: T = 1 }",
+      "class A { a! }",
+      "class A { +m() {} }",
+      "class A { readonly m() {} }",
+      "class A { writeonly m() {} }",
+      "class A { m(): T; }",
+      "let a!;",
+      "let a!: T = 1;",
+      "declare var a!: T;",
+      "type A = { +m(): T };",
+      "type A = { writeonly m(): T };",
+      "type A = { a };",
+      "type A = { a: T\nb: T };",
+      "type A = ({ a }: T) => void;",
+      "global {}",
+      "function f(): void;",
+      "export = function f(): T;",
+      "function* f() { yi\\u0065ld(a) }",
+      "async function f() { aw\\u0061it(a) }",
+      "async function f() { class C { p = await 0 } }",
+      "recor\\u{64} A {}",
+      "componen\\u{74} A() {}",
+      "opaqu\\u{65} type A = B",
+      "asyn\\u{63} component A() {}",
+      "declare class A extends b(C<>) {}",
+      "declare class A extends b<>(C) {}",
+      'type A = import("a").B<>;',
+      "a<>`b`;",
+      "class A { +static {} }",
+      "class A { async a }",
+      "class A { declare a() {} }",
+      "export default async record A {}",
+      "async opaque type A = B;",
+      "declare async abstract class A {}",
+      "readonly abstract\nclass A {}",
+      "x = { abstract\nclass() {} };",
+      "x = { public a: 1 };",
+      "class A { const a = 1 }",
+      "class A { export a() {} }",
+      'import typeof a = require("b");',
+      'declare module "a" { opaque type B; }',
+      'declare module "a" { let b!: C; }',
+      "declare class A { #a: B }",
+      'declare module "a" { component B(in: c); }',
+      'declare module "a" { hook useB(?c): d; }',
+    ];
+    expect(await accepted(snippets, ["--parser", parser])).toEqual([]);
+  });
+
+  test("Flow: what only --parser flow rejects", async () => {
+    const snippets = [
+      "a = 09e1;",
+      "const a;",
+      "var { a };",
+      "while (a) function f() {}",
+      "for (var a = 1 in b);",
+      "class interface {}",
+      'import interface from "b";',
+      "<!-- a",
+      "using a = b;",
+      "async function f() { await using a = b; }",
+      "for (using a of b);",
+      "for await (a of b);",
+      "new.target;",
+      'export * as "a" from "b";',
+      'import { "a" as b } from "c";',
+      "for (a = (b = c in d) => {};;);",
+      "(<a />) < b;",
+      "<é />;",
+      "<a b=<c /> />;",
+    ];
+    expect(await accepted(snippets, ["--parser", "flow"])).toEqual([]);
+    expect(await accepted(snippets, ["--parser", "babel-flow"])).toEqual(snippets);
+    const inferred = Object.fromEntries(snippets.map((code, i) => [`${i}.js.flow`, code + "\n"]));
+    expect(await formatChecked(inferred, ["*.js.flow"])).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["async function f()", "for await (a of b);"],
+    ["async function f()", "await [a, b];"],
+    ["declare namespace A", "const a: T;"],
+  ])("Flow: --parser flow formats a range in `%s`: %s", async (head, statement) => {
+    const code = `${head} {\n  ${statement}\n}\n`;
+    const range = [`--range-start=${head.length + 5}`, `--range-end=${code.length - 2}`];
+    const files = { "a.js": code.replace(";", " ;") };
+    const result = await format(files, ["--parser", "flow", ...range, "a.js"], { reads: ["a.js"] });
+    expect(result.files).toEqual({ "a.js": code });
+  });
+
+  test("Flow: --parser flow goes by the name of the file", async () => {
+    const declarations = "const a: T;\nnamespace B {}\n";
+    const files = {
+      "a.js.flow": declarations,
+      "a.flow": declarations,
+      "script.js": 'import a from "a";\nvar static;\n',
+      "module.mjs": "await a;\nfor await (b of c);\n",
+      "invalid-1.js": declarations,
+      "invalid-2.js": "await a;\n",
+    };
+    const names = Object.keys(files);
+    const result = await format(files, ["--parser", "flow", ...names], { reads: names });
+    expect(result.files).toEqual(files);
+    expect(names.filter(name => syntaxErrorIn(name).test(result.stderr))).toEqual(
+      names.filter(name => name.startsWith("invalid")),
+    );
+    expect((await format({}, ["--parser", "flow"], { stdin: declarations })).raw).toBe(declarations);
+  });
+
+  // Prettier 3.10.3 drops a modifier, a `?`, a default value or parentheses from these, or throws.
+  test("Flow: prints everything that the code says", async () => {
+    const code = `abstract class A {
+  abstract a?: T;
+  abstract b();
+  declare abstract c: T;
+  @d abstract e: T;
+  @f abstract g(): void;
+}
+export declare var h: T;
+export declare class I {}
+export declare function j(): void;
+declare class K {
+  private [k: string]: T;
+  private #a;
+  abstract get b(): T;
+  override [[c]]: T;
+  public static: T;
+}
+declare namespace L {
+  function a(b: T /* 1 */ = 1): void;
+  class C {
+    d(): void;
+    get e(): T;
+  }
+}
+declare module "m";
+declare hook useN(a: T): boolean %checks(a);
+type O = { +readonly a: T };
+type P = [(A extends B ? C : D)[], ?(A extends B ? C : D)];
+type Q = [keyof (A extends B ? C : D), (A extends B ? C : D)["a"]];
+type R = [(hook () => A)[], (hook () => A) | B, keyof (() => A) | B];
+type S = (hook () => A) extends B ? C : D;
+type T = A extends (infer B extends C) | D ? E : F;
+type U<const /* 1 */ A, in /* 2 */ out B> = A;
+`;
+    const result = await formatChecked({ "a.js": code }, ["--parser", "flow", "a.js"], { reads: ["a.js"] });
+    expect(result.files).toEqual({ "a.js": code });
+  });
+
+  // Prettier 3.10.3 rejects these or changes what they mean, with one of the two parsers or with both.
+  test.each(["flow", "babel-flow"])("Flow: --parser %s leaves valid code as it is", async parser => {
+    const code = `const A = React.memo<component(...Props)>(B);
+f<?component(a: T), { a: component(b: T) }, hook () => void, renders* A>(a);
+a?.<component(b: T)>();
+f(a < component, b > c);
+type B = [keyof { a: T }, keyof [A, B], keyof "a", renders { a: T }];
+type C = keyof // c
+B;
+type D = {
+  readonly // c
+  [K in T]: V,
+};
+type F = interface { a: A } & B;
+declare component Fade(in: boolean);
+declare class G {
+  static readonly [K in T]: V;
+  private readonly [K in T]: V;
+  proto(): T;
+  proto<T>(): T;
+}
+x = (a): A extends B ? C : D => e;
+x = (a): (A extends B ? C : (D) => E) => f;
+x = (a): (A extends B ? C : () => (D) => E) => f;
+x = (a): (keyof () => (D) => E) => f;
+x = (a): a is (infer B extends (C) => D) => e;
+type H = [(hook () => infer A extends B)?];
+type I = C extends (hook () => infer B extends X) ? D : E;
+type J = A | (hook () => B) extends C ? D : E;
+type K = A | keyof (() => B) extends C ? D : E;
+x = a ? (b: T) : (e) => f;
+x = a ? (b = c) : (d) => e;
+x = a ? (y) => ({ y }) : (z) => z;
+x = a ? async(b) : (c) => d;
+record package {}
+`;
+    const result = await formatChecked({ "a.js": code }, ["--parser", parser, "a.js"], { reads: ["a.js"] });
+    expect(result.files).toEqual({ "a.js": code });
+  });
+
+  test.each(["flow", "babel-flow"])("Flow: for --parser %s, a word at the end of a line is a name", async parser => {
+    const fields = ["declare", "public", "protected", "private", "abstract", "override", "readonly", "writeonly"];
+    const before = (next: string, end: string) => fields.map(name => `  ${name}${end}\n  ${next}\n`).join("");
+    const code = (end: string) => `class A {
+${before("static {}", end)}${before("a() {}", end)}}
+abstract class B {
+${before("static {}", end)}}
+x = a${end}
+as(b)${end}
+component${end}
+Foo()${end}
+declare${end}
+class C {}
+if (a) abstract${end}
+class D {}
+x = abstract${end}
+class E {}
+`;
+    const result = await formatChecked({ "a.js": code("") }, ["--parser", parser, "a.js"], { reads: ["a.js"] });
+    expect(result.files).toEqual({ "a.js": code(";") });
+    const args = ["--debug-check", "--no-semi", "--parser", parser, "a.js"];
+    expect(await format({ "a.js": code(";") + "abstract;\nclass F {}\n" }, args)).toMatchObject({ exitCode: 0 });
+  });
+
+  test("Flow: --parser flow reads what it has printed", async () => {
+    const files = { "a.js": "x = { 09.e1: 09.e1 };\ntype A = 09.e1;\n", "b.js": "type T = new () => (A) => B;\n" };
+    const args = ["--arrow-parens=avoid", "--parser", "flow", "a.js", "b.js"];
+    expect((await formatChecked(files, args, { reads: ["a.js", "b.js"] })).files).toEqual(files);
+  });
+
+  const flow = ["--parser", "flow"];
+  const noSemi = ["--no-semi", ...flow];
+  test.each([
+    [flow, "abstract class A { static public\na }", "abstract class A {\n  static public;\n  a;\n}"],
+    [flow, "abstract class A { override\nstatic a }", "abstract class A {\n  override;\n  static a;\n}"],
+    [flow, "class A { static // c\noverride readonly a }", "class A {\n  // c\n  static override readonly a;\n}"],
+    [flow, "class A { static override constructor() {} }", "class A {\n  static override constructor() {}\n}"],
+    [flow, "x = 09.e0", "x = 09;"],
+    [[], "export = function f(a): T %checks(a);", "export = function f(a): T %checks(a);"],
+    [flow, 'type A = import("a").B\n<C>', 'type A = import("a").B<C>;'],
+    [flow, 'type A = import("a"\n// c\n)<B>', 'type A = import(\n  "a"\n  // c\n)<B>;'],
+    [noSemi, "abstract class A { static declare; a }", "abstract class A {\n  static declare\n  a\n}"],
+    [noSemi, "class A { declare?; +readonly; a }", "class A {\n  declare?;\n  +readonly\n  a\n}"],
+    [["--no-semi", "--parser", "babel-flow"], "abstract class A { public; a }", "abstract class A {\n  public\n  a\n}"],
+    [flow, "x = (writeonly a) => (writeonly) => b", "x = (writeonly a) => (writeonly) => b;"],
+    [noSemi, "class A { a(): B; is(): C; extends(): D }", "class A {\n  a(): B;\n  is(): C;\n  extends(): D\n}"],
+    [noSemi, "class A { a: B; is: C; extends: D }", "class A {\n  a: B\n  is: C;\n  extends: D\n}"],
+    [noSemi, "class A { a: ?() => B; is: C }", "class A {\n  a: ?() => B;\n  is: C\n}"],
+    [noSemi, "class A { a: () => void; is: C }", "class A {\n  a: () => void\n  is: C\n}"],
+    [
+      noSemi,
+      "class A { /* prettier-ignore */ a(): B; is: C }",
+      "class A {\n  /* prettier-ignore */ a(): B;\n  is: C\n}",
+    ],
+    [flow, "x = (writeonly satisfies A).b", "x = (writeonly satisfies A).b;"],
+    [noSemi, "switch (a) { case b: c = abstract; d }", "switch (a) {\n  case b:\n    c = abstract\n    d\n}"],
+    [
+      noSemi,
+      "switch (a) { case b: c = abstract; class D {} }",
+      "switch (a) {\n  case b:\n    c = (abstract)\n    class D {}\n}",
+    ],
+    [noSemi, "abstract; a", "abstract\na"],
+    [noSemi, "abstract; class A {}", ";(abstract)\nclass A {}"],
+    [noSemi, "export default abstract; class A {}", "export default (abstract)\nclass A {}"],
+    [noSemi, "if (a) b = abstract; class A {}", "if (a) b = (abstract)\nclass A {}"],
+    [noSemi, "a = new abstract; class A {}", "a = new abstract()\nclass A {}"],
+    [noSemi, "type A = typeof abstract; class B {}", "type A = typeof abstract\nclass B {}"],
+    [noSemi, "type A = abstract; new B()", "type A = abstract\nnew B()"],
+  ])("Flow: with %j, %j is printed as something that stays", async (args, input, output) => {
+    const files = { "a.js.flow": input + "\n", "b.js.flow": output + "\n" };
+    const result = await formatChecked(files, [...args, "*.js.flow"], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ "a.js.flow": output + "\n", "b.js.flow": output + "\n" });
+  });
+
+  test.each([
+    ["x = ", "a < {get [", "]() {}}"],
+    ["type A = ", "(...{[(a: ", ") => b]: c}: d) => e"],
+  ])("Flow: what is tried as a type isn't parsed twice at each level: %s%s", async (before, open, close) => {
+    const result = await format({ "a.js": `// @flow\n${before}${open.repeat(40)}c${close.repeat(40)};\n` }, [
+      "--check",
+    ]);
+    expect(result.exitCode).toBeOneOf([1, 2]);
+  });
+
+  // Prettier 3.10.3 leaves the `;` out, which makes the name a modifier of the next member.
+  test.each([
+    ["flow", ["declare", "public", "protected", "private", "abstract", "override", "readonly", "writeonly"]],
+    ["babel-flow", ["declare"]],
+  ])("Flow: with --no-semi and --parser %s, a property named like a modifier keeps its `;`", async (parser, words) => {
+    const names = ["declare", "public", "protected", "private", "abstract", "override", "readonly", "writeonly"];
+    const input = `class A {\n${names.map(name => `  "${name}";\n  a;\n`).join("")}}\n`;
+    const expected = `class A {\n${names.map(name => `  ${name}${words.includes(name) ? ";" : ""}\n  a\n`).join("")}}\n`;
+    const files = { "a.js": input, "b.js": input.replaceAll('"', "") };
+    const result = await formatChecked(files, ["--no-semi", "--parser", parser, "*.js"], { reads: ["a.js", "b.js"] });
+    expect(result.files).toEqual({ "a.js": expected, "b.js": expected });
+  });
+
+  test("Flow: with --arrow-parens=avoid, a parameter with a modifier keeps its parentheses", async () => {
+    const files = { "a.js": "a = (readonly b) => c;\n" };
+    const result = await format(files, ["--arrow-parens=avoid", "--parser", "flow", "a.js"], { reads: ["a.js"] });
+    expect(result.files).toEqual(files);
     expect(result.exitCode).toBe(0);
   });
 
@@ -8795,7 +9103,8 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     async parser => {
       const code = "a = /** @type {B} */ (c).d;\n";
       const files = { "a.js": code, "b.jsx": code, "c.mjs": code, "d.cjs": code };
-      expect(await different(files, ["--parser", parser, ...Object.keys(files)])).toEqual([]);
+      const result = await format(files, ["-l", "--parser", parser, ...Object.keys(files)]);
+      expect(result).toMatchObject({ stdout: "", stderr: "", exitCode: 0 });
     },
   );
 
@@ -9568,6 +9877,7 @@ try {
       ["js", "x = class ", "/* c */ ", "extends A {};"],
       ["ts", `const [a${Buffer.alloc(count, ",")}]\n`, "// c\n", ": T = b;"],
       ["ts", "class A {\nb(", "@a /* c */ { d }: T,\n", ") {}\n}"],
+      ["js.flow", "function f(a: T ", "/* c */ ", "): void;"],
     ];
     const texts = shapes.map(([, before, unit, after]) => before + unit.repeat(count) + after);
     const ordinary =

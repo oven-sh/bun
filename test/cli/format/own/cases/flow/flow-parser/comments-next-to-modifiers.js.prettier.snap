@@ -1,0 +1,81 @@
+----------------------------------
+{ parser: "flow", printWidth: 80 }
+----------------------------------
+type A = {
+  readonly /* 1 */ a: T,
+  +/* 2 */ b: T,
+  writeonly c: T, // 3
+};
+type B = {
+  +readonly /* 1 */ [K in T]: V,
+  + /* 2 */ [K in T]: V,
+  readonly // 3
+  [K in T]: V,
+};
+type C = [readonly /* 1 */ a: T, +/* 2 */ b: T];
+type D<in  /* 1 */T, + /* 2 */V: W, X: /* 3 */ Y, Z = /* 4 */ T> = T;
+abstract class E {
+  readonly /* 1 */ a: T;
+  public // 2
+  b: T;
+  declare // 3
+  c: T;
+}
+class F {
+  constructor(
+    private /* 1 */ a /* 2 */ : T /* 3 */ = /* 4 */ 1,
+    readonly /* 5 */ b: T,
+  ) {}
+}
+class G {
+  +[a /* 1 */]: T;
+}
+type H = { +[Symbol.iterator /* 1 */]: T, +/* 2 */ @@iterator /* 3 */: T };
+declare class I {
+  static a /* 1 */(b: T): U;
+  static c(d: T): U; // 2
+}
+let g: /* 1 */ /* 2 */ T;
+let h: /* 1 */ T;
+
+-----------------------------------
+{ parser: "flow", printWidth: 100 }
+-----------------------------------
+type A = {
+  readonly /* 1 */ a: T,
+  +/* 2 */ b: T,
+  writeonly c: T, // 3
+};
+type B = {
+  +readonly /* 1 */ [K in T]: V,
+  + /* 2 */ [K in T]: V,
+  readonly // 3
+  [K in T]: V,
+};
+type C = [readonly /* 1 */ a: T, +/* 2 */ b: T];
+type D<in  /* 1 */T, + /* 2 */V: W, X: /* 3 */ Y, Z = /* 4 */ T> = T;
+abstract class E {
+  readonly /* 1 */ a: T;
+  public // 2
+  b: T;
+  declare // 3
+  c: T;
+}
+class F {
+  constructor(
+    private /* 1 */ a /* 2 */ : T /* 3 */ = /* 4 */ 1,
+    readonly /* 5 */ b: T,
+  ) {}
+}
+class G {
+  +[a /* 1 */]: T;
+}
+type H = { +[Symbol.iterator /* 1 */]: T, +/* 2 */ @@iterator /* 3 */: T };
+declare class I {
+  static a /* 1 */(b: T): U;
+  static c(d: T): U; // 2
+}
+let g: /* 1 */ /* 2 */ T;
+let h: /* 1 */ T;
+
+===================== End =====================

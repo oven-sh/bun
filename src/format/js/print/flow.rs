@@ -6,7 +6,7 @@
 
 use super::class::dangling_comments_with_marker;
 use super::function::FormatFunctionBody;
-use super::function_type::{write_ts_call_signature_declaration, write_ts_method_signature};
+use super::function_type::{write_accessor_keyword, write_ts_call_signature_declaration};
 use super::import_declaration::FormatStringLiteral;
 use super::object_like::ObjectLike;
 use super::parameters::FormatFormalParameters;
@@ -18,6 +18,7 @@ use crate::js::format::{
     ExprOptions, FormatTypeAnnotation, format_name, format_node, identifier, name_without_comments,
     write_expression,
 };
+use crate::js::utils::assignment_like::AssignmentLike;
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::object::{format_computed_or_property_key, key_requires_quotes};
 use crate::js::utils::typescript::is_simple_type;
@@ -27,30 +28,59 @@ use smallvec::SmallVec;
 
 // ───────────────────────────── modifiers ─────────────────────────────
 
-/// `static`, `proto`, `readonly`, `+`: copied from the source, in source order.
+/// `readonly `, `+`. A `Variance` is a node for Prettier, so its comments come after the space.
+fn write_variance_at(span: Span, f: &mut Formatter<'_>) {
+    format_name(span, f, |f| {
+        write!(f, [source_text(span), (span.len() > 1).then_some(" ")])
+    });
+}
+
+/// The modifiers in source order, except that `override` comes after `abstract`.
 struct FormatModifiers<'a>(List<'a, Modifier<'a>>);
 
 impl<'a> Format<'a> for FormatModifiers<'a> {
     fn fmt(&self, f: &mut Formatter<'a>) {
-        for modifier in self.0.iter() {
+        let mut modifiers: SmallVec<[Modifier<'a>; 4]> = self.0.iter().collect();
+        if let Some(at) = (modifiers.array_windows())
+            .position(|[a, b]| (a.flag(), b.flag()) == (Flags::OVERRIDE, Flags::ABSTRACT))
+        {
+            modifiers.swap(at, at + 1);
+        }
+        for modifier in modifiers {
             let span = modifier.token_span();
-            format_name(span, f, |f| write!(f, source_text(span)));
-            write!(f, (span.len() > 1).then_some(space()));
+            if modifier.is_flow_variance() {
+                write_variance_at(span, f);
+            } else {
+                format_name(span, f, |f| write!(f, source_text(span)));
+                write!(f, space());
+            }
         }
     }
 }
 
-/// `+`, `-`, `in`, `out`: Flow's `Variance`, which is a node for Prettier.
-pub(crate) fn is_variance(modifier: Modifier<'_>) -> bool {
-    modifier.flag().intersects(Flags::IN | Flags::OUT)
+/// Writes the variance of a class property or a parameter property.
+pub(crate) fn write_variance<'a>(modifiers: List<'a, Modifier<'a>>, f: &mut Formatter<'a>) {
+    for modifier in modifiers.iter().filter(|it| it.is_flow_variance()) {
+        write_variance_at(modifier.token_span(), f);
+    }
 }
 
-/// Writes the `+` or `-` of a class property.
-pub(crate) fn write_variance_sign<'a>(modifiers: List<'a, Modifier<'a>>, f: &mut Formatter<'a>) {
-    for modifier in modifiers.iter().filter(|it| is_variance(*it)) {
-        let span = modifier.token_span();
-        format_name(span, f, |f| write!(f, source_text(span)));
-    }
+/// True if the name of `member` is a modifier even before a line break, and isn't one in JavaScript.
+pub(crate) fn is_named_like_modifier<'a>(member: Member<'a>, f: &Formatter<'a>) -> bool {
+    let Some(KeyKind::Ident(name) | KeyKind::String(name)) = member.key().map(Key::kind) else {
+        return false;
+    };
+    let flag = match name.bytes() {
+        b"declare" => Flags::AMBIENT,
+        _ if f.context().has_babel_tree() => return false,
+        b"public" | b"protected" | b"private" => Flags::PUBLIC,
+        b"abstract" => Flags::ABSTRACT,
+        b"override" => Flags::OVERRIDE,
+        b"readonly" | b"writeonly" => Flags::READONLY,
+        _ => return false,
+    };
+    !member.flags().contains(Flags::OPTIONAL)
+        && flag.can_follow_in_flow(member.modifiers().iter().map(Modifier::flag).collect())
 }
 
 /// True if `modifiers` contains the keyword `word`, which TypeScript has no flag for.
@@ -112,7 +142,9 @@ pub(crate) fn write_type_cast_expression<'a>(e: Expr<'a>, f: &mut Formatter<'a>)
 
 /// `interface { }` as a type, which is an intersection in the tree.
 pub(crate) fn is_interface_type(ty: TypeNode<'_>) -> bool {
-    ty.tag() == TypeTag::Intersection && ty.first_token() == b"interface"
+    matches!(ty.kind(), TypeKind::Intersection(parts)
+        if ty.first_token() == b"interface"
+            && parts.first().is_some_and(|it| it.span().start > ty.span().start))
 }
 
 /// What a function or a function type can start with in Flow only.
@@ -144,6 +176,16 @@ pub(crate) fn keyword_of_function_type<'a>(
     FunctionKeyword::of(ty.first_token())
 }
 
+/// The keyword that `func`'s declaration starts with.
+pub(crate) fn keyword_of_declaration(func: Func<'_>) -> Option<FunctionKeyword> {
+    let Node::Stmt(statement) = func.owner() else {
+        return None;
+    };
+    (statement.modifiers().iter())
+        .map(|modifier| statement.file().slice(modifier.token_span()))
+        .find_map(FunctionKeyword::of)
+}
+
 /// True if `ty` is an `OptionalIndexedAccessType`: `A?.[B]`, or the `A?.[B][C]` around it.
 fn is_optional_indexed_access(mut ty: TypeNode<'_>) -> bool {
     while let TypeKind::IndexedAccess { obj, .. } = ty.kind() {
@@ -161,9 +203,13 @@ fn is_optional_indexed_access(mut ty: TypeNode<'_>) -> bool {
 /// True for a parameter of a function type, a signature or a declared function. That's Flow's `FunctionTypeParam`, as
 /// opposed to a pattern with a type annotation.
 pub(crate) fn is_function_type_param(param: Param<'_>) -> bool {
-    param
-        .func()
-        .is_some_and(|func| !func.has_body() && !func.is_arrow())
+    param.pat().tag() == PatTag::Missing
+        || param.func().is_some_and(|func| {
+            !func.has_body()
+                && !func.is_arrow()
+                && param.default().is_none()
+                && keyword_of_declaration(func) != Some(FunctionKeyword::Component)
+        })
 }
 
 /// True if `ty` is the return type or a parameter type of a function type, a signature or a declared function. In
@@ -223,6 +269,91 @@ fn is_return_type_of_arrow(ty: TypeNode<'_>) -> bool {
     matches!(outer.parent(), Node::Func(owner) if owner.is_arrow() && owner.return_type() == Some(outer))
 }
 
+/// Prettier's `isOptionalTupleMember`
+fn is_optional_tuple_member(node: Node<'_>) -> bool {
+    matches!(node, Node::TupleElem(element) if element.is_flow_optional_type())
+}
+
+/// `?T`, `keyof T`, `readonly T`, `renders T`
+fn is_prefix_type(ty: TypeNode<'_>) -> bool {
+    matches!(
+        ty.tag(),
+        TypeTag::JSDoc | TypeTag::Keyof | TypeTag::Readonly | TypeTag::Unique
+    )
+}
+
+/// True if a `|`, a `&` or an `extends` follows `ty`. A type that ends with any type would take it in, which Prettier
+/// overlooks in `(hook () => A) | B`, `(infer A extends B) | C` and `keyof (() => A) | B`.
+fn is_before_operator(mut ty: TypeNode<'_>) -> bool {
+    while let Node::Type(parent) = ty.parent() {
+        match parent.kind() {
+            TypeKind::Union(types) | TypeKind::Intersection(types) => {
+                return types.last() != Some(ty)
+                    || matches!(parent.parent(), Node::Type(outer)
+                        if matches!(outer.kind(), TypeKind::Cond { check, .. } if check == parent));
+            }
+            TypeKind::Cond { check, .. } => return check == ty,
+            _ if is_prefix_type(parent) => ty = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `ty`, the type that it ends with unless that one is in parentheses, and so on.
+fn last_parts(ty: TypeNode<'_>) -> impl Iterator<Item = TypeNode<'_>> {
+    std::iter::successors(Some(ty), |ty| {
+        let last = match ty.kind() {
+            TypeKind::Cond { no: it, .. }
+            | TypeKind::Keyof(it)
+            | TypeKind::Readonly(it)
+            | TypeKind::Unique(it) => Some(it),
+            TypeKind::Union(types) | TypeKind::Intersection(types) => types.last(),
+            TypeKind::Fn(func) => func.return_type(),
+            TypeKind::Infer(param) => param.constraint(),
+            TypeKind::Predicate { ty, .. } => ty,
+            _ => ty.flow_nullable_operand(),
+        };
+        last.filter(|it| !needs_parentheses(*it))
+    })
+}
+
+/// True if an `is` after `ty` makes a type guard.
+pub(crate) fn takes_is(ty: TypeNode<'_>) -> bool {
+    last_parts(ty).last().is_some_and(|it| {
+        matches!(it.kind(), TypeKind::Predicate { ty: None, .. })
+            || matches!(it.parent(), Node::Func(_))
+                && it.text() != b"void"
+                && bun_lint::utils::text::is_identifier_name(it.text())
+    })
+}
+
+/// True if the token after `ty` would be mixed up with its end, which Prettier only sees near the top of `ty`.
+fn end_is_ambiguous(ty: TypeNode<'_>) -> bool {
+    let parent = ty.parent();
+    let is_before_question_mark = is_optional_tuple_member(parent)
+        || matches!(parent, Node::Type(it)
+            if matches!(it.kind(), TypeKind::Cond { extends, .. } if extends == ty));
+    if is_before_question_mark {
+        // `A extends () => infer B extends C ? D : E`
+        return (last_parts(ty).skip_while(|it| it.tag() != TypeTag::Fn))
+            .any(|it| matches!(it.kind(), TypeKind::Infer(param) if param.constraint().is_some()));
+    }
+    let is_before_arrow = match parent {
+        Node::Type(it) => it.tag() == TypeTag::Predicate && is_return_type_of_arrow(it),
+        _ => ty.tag() != TypeTag::Predicate && is_return_type_of_arrow(ty),
+    };
+    // `(a): keyof (B) => C => d`
+    is_before_arrow
+        && last_parts(ty).any(|it| {
+            matches!(it.kind(), TypeKind::Fn(func) if func.kind() == FnKind::FunctionType
+                && keyword_of_function_type(it, func).is_none()
+                && func.type_params().is_empty()
+                && (func.params_with_this().next())
+                    .is_some_and(|it| it.pat().tag() == PatTag::Missing && !it.is_rest()))
+        })
+}
+
 /// Prettier's `needsParentheses` for Flow types.
 pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
     // The `=>` of a function type in an object type would be parsed as the arrow function's `=>`. Prettier also prints
@@ -231,6 +362,7 @@ pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
         && is_return_type_of_arrow(ty)
         && !ty.flow_nullable_operand().is_some_and(needs_parentheses)
         && includes_function_type_in_object_type(Node::Type(ty), false)
+        || end_is_ambiguous(ty)
     {
         return true;
     }
@@ -241,33 +373,43 @@ pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
     let parent_tag = parent.map(TypeNode::tag);
     let is_object_type = parent
         .is_some_and(|it| matches!(it.kind(), TypeKind::IndexedAccess { obj, .. } if obj == ty));
+    let is_before_bracket = is_object_type || parent_tag == Some(TypeTag::Array);
+    let is_before_postfix = is_before_bracket || is_optional_tuple_member(ty.parent());
     match ty.tag() {
-        TypeTag::Unique => {
-            is_object_type
+        TypeTag::Unique | TypeTag::Readonly | TypeTag::UniqueSymbol => {
+            is_before_postfix
                 || matches!(
                     parent_tag,
-                    Some(TypeTag::Array | TypeTag::JSDoc | TypeTag::Unique)
+                    Some(TypeTag::JSDoc | TypeTag::Unique | TypeTag::Readonly)
                 )
         }
-        TypeTag::Typeof | TypeTag::Keyof => is_object_type || parent_tag == Some(TypeTag::Array),
+        TypeTag::Typeof => is_before_bracket,
+        TypeTag::Import => is_before_bracket && ty.first_token() == b"typeof",
         TypeTag::Array => parent_tag == Some(TypeTag::JSDoc),
         TypeTag::Intersection if is_interface_type(ty) => false,
         TypeTag::Union | TypeTag::Intersection => {
-            is_object_type
+            is_before_postfix
                 || matches!(
                     parent_tag,
                     Some(
                         TypeTag::Unique
+                            | TypeTag::Readonly
                             | TypeTag::Keyof
-                            | TypeTag::Array
                             | TypeTag::JSDoc
                             | TypeTag::Intersection
                             | TypeTag::Union
                     )
                 )
         }
-        TypeTag::Infer | TypeTag::JSDoc => is_object_type || parent_tag == Some(TypeTag::Array),
+        TypeTag::Keyof | TypeTag::JSDoc => is_before_postfix,
+        TypeTag::Infer => {
+            is_before_postfix
+                || matches!(ty.kind(), TypeKind::Infer(param) if param.constraint().is_some())
+                    && is_before_operator(ty)
+        }
         TypeTag::Cond => match ty.parent() {
+            // Prettier drops those of `(A extends B ? C : D)[]` and `?(A extends B ? C : D)`.
+            _ if is_before_postfix || parent.is_some_and(is_prefix_type) => true,
             Node::Type(parent) => match parent.kind() {
                 TypeKind::Cond { check, extends, .. } => check == ty || extends == ty,
                 TypeKind::Union(_) | TypeKind::Intersection(_) => true,
@@ -279,6 +421,12 @@ pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
             _ => false,
         },
         TypeTag::Fn => match ty.kind() {
+            // Prettier never prints any.
+            TypeKind::Fn(func)
+                if keyword_of_function_type(ty, func) == Some(FunctionKeyword::Hook) =>
+            {
+                is_before_bracket || is_before_operator(ty)
+            }
             TypeKind::Fn(func) => function_type_needs_parentheses(ty, func),
             _ => false,
         },
@@ -294,12 +442,11 @@ pub(crate) fn needs_parentheses(ty: TypeNode<'_>) -> bool {
 }
 
 fn function_type_needs_parentheses<'a>(ty: TypeNode<'a>, func: Func<'a>) -> bool {
-    match keyword_of_function_type(ty, func) {
-        Some(FunctionKeyword::Hook) => return false,
-        Some(FunctionKeyword::Component) if func.return_type().is_none() => return false,
-        Some(FunctionKeyword::Component) | None => {}
+    // `component()`
+    if func.return_type().is_none() {
+        return false;
     }
-    if is_return_type_of_arrow(ty) {
+    if is_return_type_of_arrow(ty) || is_before_operator(ty) {
         return true;
     }
     let parent = ty.parent();
@@ -314,12 +461,6 @@ fn function_type_needs_parentheses<'a>(ty: TypeNode<'a>, func: Func<'a>) -> bool
         match parent.kind() {
             TypeKind::IndexedAccess { obj, .. } if obj == ty => return true,
             TypeKind::Cond { check, .. } if check == ty => return true,
-            TypeKind::Cond { extends, .. } if extends == ty => {
-                return matches!(
-                    func.return_type().map(TypeNode::kind),
-                    Some(TypeKind::Infer(param)) if param.constraint().is_some()
-                );
-            }
             _ => {}
         }
         if parent.tag() == TypeTag::JSDoc {
@@ -327,6 +468,7 @@ fn function_type_needs_parentheses<'a>(ty: TypeNode<'a>, func: Func<'a>) -> bool
         }
     }
     match (ancestor, parent) {
+        _ if is_optional_tuple_member(ancestor) => true,
         (Node::Type(ancestor), _) if !is_interface_type(ancestor) => {
             matches!(
                 ancestor.tag(),
@@ -443,7 +585,7 @@ pub(crate) fn write_declared_predicate<'a>(ty: TypeNode<'a>, f: &mut Formatter<'
     write!(f, return_type);
     let belongs_to_declared_function = matches!(
         ty.parent(),
-        Node::Func(func) if !func.has_body() && matches!(func.owner(), Node::Stmt(_))
+        Node::Func(func) if !func.has_body() && matches!(func.owner(), Node::Stmt(_) | Node::Expr(_))
     );
     if !belongs_to_declared_function {
         write!(f, [return_type.map(|_| space()), "%checks(", expr, ")"]);
@@ -519,24 +661,36 @@ fn write_component_parameters_and_renders<'a>(func: Func<'a>, f: &mut Formatter<
 
 // ───────────────────────────── parameters ─────────────────────────────
 
-pub(crate) fn is_component<'a>(func: Func<'a>, f: &Formatter<'a>) -> bool {
-    match func.owner() {
-        Node::Stmt(statement) => has_word(statement.modifiers(), b"component", f),
-        Node::Type(ty) => keyword_of_function_type(ty, func) == Some(FunctionKeyword::Component),
-        _ => false,
-    }
+pub(crate) fn is_component(func: Func<'_>) -> bool {
+    let keyword = match func.owner() {
+        Node::Type(ty) => keyword_of_function_type(ty, func),
+        _ => keyword_of_declaration(func),
+    };
+    keyword == Some(FunctionKeyword::Component)
 }
 
-/// Writes a parameter without a name, which is just a type, and returns true. For any other parameter it only writes
-/// the Flow-specific prefix: the `a as` of a component parameter.
+/// `private readonly a?: T`. The left side of Prettier's `printParameterProperty`.
+pub(crate) fn write_parameter_property_left<'a>(param: Param<'a>, f: &mut Formatter<'a>) {
+    write!(
+        f,
+        [
+            FormatModifiers(param.modifiers()),
+            param.pat(),
+            param.is_optional().then_some("?"),
+            param.ty().map(FormatTypeAnnotation)
+        ]
+    );
+}
+
+/// Writes a parameter property, or a parameter without a name, which is just a type, and returns true. For any other
+/// parameter it only writes the Flow-specific prefix: the `a as` of a component parameter.
 pub(crate) fn write_parameter_start<'a>(param: Param<'a>, f: &mut Formatter<'a>) -> bool {
     let is_unnamed = param.pat().tag() == PatTag::Missing;
-    let outer_name = match param.modifiers().is_empty() {
-        true => param
-            .flow_outer_name()
-            .filter(|_| param.func().is_some_and(|func| is_component(func, f))),
-        false => None,
-    };
+    if param.is_parameter_property() {
+        AssignmentLike::ParameterProperty(param).fmt(f);
+        return true;
+    }
+    let outer_name = (param.flow_outer_name()).filter(|_| param.func().is_some_and(is_component));
     if let Some(span) = outer_name {
         format_name(span, f, |f| match f.source_text().text_for(&span).first() {
             Some(b'"' | b'\'') => write!(f, FormatStringLiteral { span }),
@@ -564,7 +718,6 @@ pub(crate) fn write_parameter_start<'a>(param: Param<'a>, f: &mut Formatter<'a>)
 /// parameter and the type after the `=>`, so a comment before the `=>` trails the parameter.
 pub(crate) fn arrow_after_parameters(func: Func<'_>) -> Option<u32> {
     let is_function_type = func.file().is_flow()
-        && func.kind() == FnKind::FunctionType
         && !func.params().is_empty()
         && matches!(func.owner(), Node::Type(ty)
             if keyword_of_function_type(ty, func) != Some(FunctionKeyword::Component));
@@ -581,6 +734,7 @@ pub(crate) fn is_shorthand_function_type(func: Func<'_>) -> bool {
         return false;
     };
     if func.params().len() != 1
+        || func.kind() == FnKind::ConstructorType
         || func.this_param().is_some()
         || !func.type_params().is_empty()
         || only.is_rest()
@@ -595,8 +749,15 @@ pub(crate) fn is_shorthand_function_type(func: Func<'_>) -> bool {
         Node::Member(member) => is_function_type && !member.is_static(),
         Node::Param(param) => is_function_type && !is_function_type_param(param),
         Node::VarDecl(_) => is_function_type,
-        // The value of an indexer, `[k: K]: (A) => B`, keeps its parentheses.
-        Node::Func(owner) if owner.kind() == FnKind::IndexSignature => false,
+        // `[k: K]: (A) => B` and `new () => (A) => B` keep their parentheses.
+        Node::Func(owner)
+            if matches!(
+                owner.kind(),
+                FnKind::IndexSignature | FnKind::ConstructorType
+            ) =>
+        {
+            false
+        }
         Node::Func(owner) => is_function_type || matches!(owner.owner(), Node::Type(_)),
         Node::Stmt(statement) => {
             statement.tag() == StmtTag::TypeAlias && !is_declared(statement.modifiers())
@@ -656,23 +817,24 @@ pub(crate) fn write_type_parameter_bound<'a>(
     f: &mut Formatter<'a>,
 ) {
     match param.flow_token_after_name() == b":" {
-        true => write!(f, FormatTypeAnnotation(bound)),
+        true => write!(f, [": ", bound]),
         false => write!(f, [" extends ", bound]),
     }
 }
 
-/// `+a?: T`, `...a: T`, `...T`, `...`
+/// `+a?: T`, `T?`, `...a: T`, `...T`, `...`
 pub(crate) fn write_tuple_element<'a>(element: TupleElem<'a>, f: &mut Formatter<'a>) {
     let (variance, label) = element.flow_variance_and_label();
     write!(f, element.is_rest().then_some("..."));
     if let Some(span) = variance {
-        write!(f, [source_text(span), (span.len() > 1).then_some(space())]);
+        write_variance_at(span, f);
     }
     if let Some(label) = label {
         let label = identifier(label);
         write!(f, [label, element.is_optional().then_some("?"), ": "]);
     }
-    write!(f, element.flow_type());
+    let optional = element.is_flow_optional_type().then_some("?");
+    write!(f, [element.flow_type(), optional]);
 }
 
 /// `[...]`. The comments dangle in the tuple type, and Prettier's `printArray` prints them after the dots. Returns true
@@ -784,6 +946,24 @@ pub(crate) fn write_object_type_member<'a>(member: Member<'a>, f: &mut Formatter
     if member.is_flow_spread() {
         return write!(f, ["...", member.ty()]);
     }
+    match member.init() {
+        Some(_) => AssignmentLike::ObjectTypeProperty(member).fmt(f),
+        None => write_object_type_member_left(member, f),
+    }
+}
+
+/// All of `member` but the initializer that a property of a declared class can have.
+pub(crate) fn write_object_type_member_left<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
+    let content = format_with(|f| match member.ty().map(|it| it.kind()) {
+        Some(TypeKind::Mapped(mapped)) if member.key().is_none() && member.func().is_none() => {
+            write_mapped_type_property(member, mapped, f)
+        }
+        _ => write_modifiers_key_and_value(member, f),
+    });
+    write!(f, group(&content));
+}
+
+fn write_modifiers_key_and_value<'a>(member: Member<'a>, f: &mut Formatter<'a>) {
     let node = member.as_ast_nodes();
     write!(f, FormatModifiers(member.modifiers()));
     let optional = member.flags().contains(Flags::OPTIONAL).then_some("?");
@@ -794,7 +974,9 @@ pub(crate) fn write_object_type_member<'a>(member: Member<'a>, f: &mut Formatter
                 [
                     "[",
                     signature.params().first(),
-                    "]: ",
+                    "]",
+                    optional,
+                    ": ",
                     signature.return_type()
                 ]
             );
@@ -804,44 +986,52 @@ pub(crate) fn write_object_type_member<'a>(member: Member<'a>, f: &mut Formatter
             write!(f, leading_comments(AstNodes::FormalParameters(func)));
             write_ts_call_signature_declaration(func, f);
         }
-        (_, Some(func)) => match (
-            member.flow_internal_slot(),
-            member.key().map(|it| it.kind()),
-        ) {
-            (Some(slot), _) => {
-                write!(f, ["[[", identifier(slot), "]]"]);
-                write_ts_call_signature_declaration(func, f);
-            }
-            (None, Some(KeyKind::Ident(name))) if name.bytes().starts_with(b"@@") => {
-                write!(f, text(name.bytes()));
-                write_ts_call_signature_declaration(func, f);
-            }
-            _ => write_ts_method_signature(member, func, f),
-        },
-        (_, None) => {
-            if let Some(TypeKind::Mapped(mapped)) = member.ty().map(|it| it.kind()) {
-                return write_mapped_type_property(mapped, f);
-            }
+        (kind, func) => {
+            write_accessor_keyword(kind, f);
             match (member.flow_internal_slot(), member.key()) {
                 (Some(slot), _) => write!(f, ["[[", identifier(slot), "]]"]),
                 (None, Some(key)) => match key.kind() {
                     KeyKind::Ident(name) if name.bytes().starts_with(b"@@") => {
-                        write!(f, text(name.bytes()));
+                        let start = key.span(f.file()).start;
+                        let span = Span::new(start, start + name.bytes().len() as u32);
+                        format_name(span, f, |f| write!(f, source_text(span)));
                     }
                     _ => format_computed_or_property_key(key, node, f),
                 },
                 (None, None) => {}
             }
-            write!(f, [optional, ": ", member.ty()]);
+            write!(f, optional);
+            match func {
+                Some(func) => write_ts_call_signature_declaration(func, f),
+                None => write!(f, [member.ty().map(|_| ": "), member.ty()]),
+            }
         }
     }
 }
 
-/// `[K in T]?: V`. Prettier's `printFlowMappedTypeProperty`.
-fn write_mapped_type_property<'a>(mapped: Mapped<'a>, f: &mut Formatter<'a>) {
-    let param = mapped.param();
+/// `+readonly [K in T as U]?: V`. Prettier's `printFlowMappedTypeProperty`.
+fn write_mapped_type_property<'a>(member: Member<'a>, mapped: Mapped<'a>, f: &mut Formatter<'a>) {
+    let mut is_after_word = false;
+    for span in member.modifiers().iter().map(Modifier::token_span) {
+        write!(f, is_after_word.then_some(space()));
+        format_name(span, f, |f| write!(f, source_text(span)));
+        is_after_word = span.len() > 1;
+    }
+    if let Some(variance) = member.modifiers().last().map(Modifier::token_span) {
+        let comments = f.comments().of_name(variance.start).trailing;
+        let has_space =
+            !comments.iter().any(|it| it.is_line()) && (!comments.is_empty() || variance.len() > 1);
+        write!(f, [line_suffix_boundary(), has_space.then_some(space())]);
+    }
+    let (param, name_type) = (mapped.param(), mapped.name_type());
     let name = identifier(param.name());
-    let key = format_args!(name, " in ", param.constraint());
+    let key = format_args!(
+        name,
+        " in ",
+        param.constraint(),
+        name_type.map(|_| " as "),
+        name_type
+    );
     let optional = match mapped.optional() {
         MappedModifier::None => "",
         MappedModifier::Add if mapped.is_optional_with_plus() => "+?",
@@ -850,12 +1040,12 @@ fn write_mapped_type_property<'a>(mapped: Mapped<'a>, f: &mut Formatter<'a>) {
     };
     write!(
         f,
-        group(&format_args!(
+        [
             group(&format_args!("[", soft_block_indent(&key), "]")),
             optional,
             ": ",
             mapped.ty()
-        ))
+        ]
     );
 }
 
@@ -964,7 +1154,7 @@ enum ClassKeyword {
 /// Writes `declare class` and `record`. Returns true if `class` is one of them.
 #[inline(never)]
 pub(crate) fn write_class<'a>(class: Class<'a>, f: &mut Formatter<'a>) -> bool {
-    let keyword = if is_record(class, f) {
+    let keyword = if is_flow_record(class) {
         ClassKeyword::Record
     } else if is_declared_class(class) {
         ClassKeyword::Class
@@ -982,6 +1172,49 @@ impl<'a> Format<'a> for FormatHeritageClauses<'a> {
     fn fmt(&self, f: &mut Formatter<'a>) {
         f.join_with(soft_line_break_or_space())
             .entries_with_trailing_separator(self.0.iter(), ",", TrailingSeparator::Disallowed);
+    }
+}
+
+/// `A.B`, and the `DeclareClassExtendsCall` `a.b<C>(D<E>)`, after the `extends` of a declared class.
+struct FormatBaseOfDeclaredClass<'a>(Expr<'a>);
+
+impl<'a> Format<'a> for FormatBaseOfDeclaredClass<'a> {
+    fn fmt(&self, f: &mut Formatter<'a>) {
+        let e = self.0;
+        let (name, type_args, argument) = match e.kind() {
+            ExprKind::Call(call) => (call.callee(), call.type_args(), call.args().first()),
+            ExprKind::Instantiation { expr, type_args } => (expr, type_args, None),
+            _ => return write_qualified_name(e, f),
+        };
+        if !f.context_mut().has_stack_left() {
+            return;
+        }
+        format_node(e.as_chain_element(), f, |f| {
+            write_qualified_name(name, f);
+            write!(f, type_arguments(type_args, Node::Expr(e)));
+            if let Some(argument) = argument.map(FormatBaseOfDeclaredClass) {
+                let argument = format_args!("(", soft_block_indent(&argument), ")");
+                write!(f, [line_suffix_boundary(), group(&argument)]);
+            }
+        });
+    }
+}
+
+/// `A.B.C`, which is a type for Prettier.
+fn write_qualified_name<'a>(name: Expr<'a>, f: &mut Formatter<'a>) {
+    // From the outside in: each `A.B` and its `B`.
+    let mut qualified_names: SmallVec<[(AstNodes<'a>, Ident<'a>); 4]> = SmallVec::new();
+    let mut leftmost = name;
+    while let ExprKind::Dot { obj, name, .. } = leftmost.kind() {
+        qualified_names.push((leftmost.as_chain_element(), name));
+        leftmost = obj;
+    }
+    for &(node, _) in qualified_names.iter() {
+        write!(f, leading_comments(node));
+    }
+    write!(f, leftmost);
+    for &(node, name) in qualified_names.iter().rev() {
+        write!(f, [".", identifier(name), trailing_comments(node)]);
     }
 }
 
@@ -1012,25 +1245,10 @@ fn write_declared_class_or_record<'a>(
             (None, None) => false,
         };
 
-    let format_extends = format_with(|f| {
-        // `A.B.C`, from the outside in: each `A.B` and its `B`.
-        let mut qualified_names: SmallVec<[(AstNodes<'a>, Ident<'a>); 4]> = SmallVec::new();
-        let mut leftmost = class.extends();
-        while let Some(e) = leftmost
-            && let ExprKind::Dot { obj, name, .. } = e.kind()
-        {
-            qualified_names.push((e.as_chain_element(), name));
-            leftmost = Some(obj);
-        }
-        for &(node, _) in qualified_names.iter() {
-            write!(f, leading_comments(node));
-        }
-        write!(f, leftmost);
-        for &(node, name) in qualified_names.iter().rev() {
-            write!(f, [".", identifier(name), trailing_comments(node)]);
-        }
-        write!(f, type_arguments(class.extends_args(), Node::Class(class)));
-    });
+    let format_extends = format_args!(
+        class.extends().map(FormatBaseOfDeclaredClass),
+        type_arguments(class.extends_args(), Node::Class(class))
+    );
     let (format_mixins, format_implements) = (
         FormatHeritageClauses(mixins),
         FormatHeritageClauses(implements),
@@ -1108,7 +1326,11 @@ fn write_declared_class_or_record<'a>(
     };
     write!(
         f,
-        [is_declared(class.modifiers()).then_some("declare "), word]
+        [
+            is_declared(class.modifiers()).then_some("declare "),
+            (class.flags().contains(Flags::ABSTRACT)).then_some("abstract "),
+            word
+        ]
     );
     if group_mode {
         let heritage_id = f.group_id("heritageGroup");
@@ -1162,15 +1384,13 @@ pub(crate) fn write_component_or_keyword<'a>(
     func: Func<'a>,
     f: &mut Formatter<'a>,
 ) -> Option<&'static str> {
-    let Node::Stmt(statement) = func.owner() else {
-        return Some("function");
-    };
-    let modifiers = statement.modifiers();
-    if !has_word(modifiers, b"component", f) {
-        let keyword = if has_word(modifiers, b"hook", f) {
-            "hook"
-        } else {
-            "function"
+    let is_declared =
+        matches!(func.owner(), Node::Stmt(statement) if is_declared(statement.modifiers()));
+    let keyword = keyword_of_declaration(func);
+    if keyword != Some(FunctionKeyword::Component) {
+        let keyword = match keyword {
+            Some(_) => "hook",
+            None => "function",
         };
         if func.has_body() {
             return Some(keyword);
@@ -1179,7 +1399,7 @@ pub(crate) fn write_component_or_keyword<'a>(
         write!(
             f,
             [
-                is_declared(modifiers).then_some("declare "),
+                is_declared.then_some("declare "),
                 keyword,
                 space(),
                 name,
@@ -1189,25 +1409,16 @@ pub(crate) fn write_component_or_keyword<'a>(
         );
         write_ts_call_signature_declaration(func, f);
         if let Some((_, expr)) = func.return_type().and_then(as_declared_predicate) {
-            // `%checks(a) /* comment */`
-            let comments = f.comments().of_node(AstNodes::Function(func)).dangling;
-            write!(
-                f,
-                [
-                    " %checks(",
-                    expr,
-                    ")",
-                    FormatTrailingComments::Comments(comments)
-                ]
-            );
+            write!(f, [" %checks(", expr, ")"]);
         }
+        write_comments_after_signature(func, f);
         write!(f, OptionalSemicolon);
         return None;
     }
     write!(
         f,
         [
-            is_declared(modifiers).then_some("declare "),
+            is_declared.then_some("declare "),
             func.is_async().then_some("async "),
             "component ",
             func.name().map(|name| identifier(name)),
@@ -1220,6 +1431,13 @@ pub(crate) fn write_component_or_keyword<'a>(
         false => write!(f, OptionalSemicolon),
     }
     None
+}
+
+/// See [`Marker::AfterSignature`].
+pub(crate) fn write_comments_after_signature<'a>(func: Func<'a>, f: &mut Formatter<'a>) {
+    let node = AstNodes::Function(func);
+    let comments = dangling_comments_with_marker(node, Marker::AfterSignature, f);
+    write!(f, FormatTrailingComments::Comments(comments));
 }
 
 /// `of string `, after the name of an enum.
@@ -1723,12 +1941,7 @@ fn write_match_or_pattern<'a>(pattern: Expr<'a>, parent: PatternParent, f: &mut 
 
 // ───────────────────────────── records ─────────────────────────────
 
-/// True if `class` is `record A { }`.
-fn is_record<'a>(class: Class<'a>, f: &Formatter<'a>) -> bool {
-    has_word(class.modifiers(), b"record", f)
-}
-
-/// Same, for a class in any file.
+/// True if `class`, which can be in any file, is `record A { }`.
 pub(crate) fn is_flow_record(class: Class<'_>) -> bool {
     class.file().is_flow() && has_word_in(class.file(), class.modifiers(), b"record")
 }

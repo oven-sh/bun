@@ -22,7 +22,7 @@ type F = (
   a: B, // 1
 ) => C;
 
-type G = () => /* 1 */ void;
+type G = (/* 1 */) => void;
 
 type H = (this: /* 1 */ B, a: C) => void;
 
@@ -43,7 +43,7 @@ type K1 = {
   <T> /* 3 */(): void,
 };
 
-type L = { m(): /* 1 */ void };
+type L = { m(/* 1 */): void };
 
 type M = /* 1 */ hook () => void;
 
@@ -101,7 +101,7 @@ type F = (
   a: B, // 1
 ) => C;
 
-type G = () => /* 1 */ void;
+type G = (/* 1 */) => void;
 
 type H = (this: /* 1 */ B, a: C) => void;
 
@@ -118,7 +118,7 @@ type K = {
 
 type K1 = { m<T> /* 1 */(): void, n<T>(/* 2 */ a: T): void, <T> /* 3 */(): void };
 
-type L = { m(): /* 1 */ void };
+type L = { m(/* 1 */): void };
 
 type M = /* 1 */ hook () => void;
 

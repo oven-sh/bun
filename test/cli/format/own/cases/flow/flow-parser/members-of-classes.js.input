@@ -1,0 +1,31 @@
+abstract class A {
+  abstract a: T;
+  protected abstract m<T>(a: T): void;
+  public abstract override n(): void;
+  public static override b = 1;
+  static +c: T = 1;
+  private readonly d: T;
+  writeonly e: T;
+  declare public f: T;
+  declare readonly g: T;
+  h!: T;
+  i?: T;
+  public; static; override; abstract = 1; readonly: T; writeonly() {}
+  public
+  j: T;
+  readonly
+  k: T;
+  l = await 0
+  m: T n() {}
+}
+class B {
+  constructor(private a: T, public readonly b?: T, writeonly c: T = 1, readonly, d: U) {}
+}
+class C {
+  constructor(private aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: Bbbbbbbbbbbbbbbbbbbbbbbbbbbbb = ccccccccccccccccccccccccccccccccccc) {}
+}
+export default abstract class {}
+x = abstract class D {};
+x = (readonly a: T) => {};
+abstract
+class E {}

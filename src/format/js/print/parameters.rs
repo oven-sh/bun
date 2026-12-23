@@ -408,6 +408,7 @@ pub(crate) fn can_avoid_parentheses<'a>(arrow: Func<'a>, f: &Formatter<'a>) -> b
                 && !param.is_optional()
                 && param.default().is_none()
                 && matches!(param.pat().kind(), PatKind::Ident(_))
+                && !has_modifier(param)
                 && !parameter_has_comment(param, f)
         })
         && (f.comments().of_node(arrow.as_ast_nodes()).dangling).is_empty()
@@ -420,7 +421,14 @@ pub(crate) fn should_hug_function_parameters<'a>(
     f: &Formatter<'a>,
 ) -> bool {
     let list = func.params();
-    if list.len() > 1 || list.last().is_some_and(Param::is_rest) {
+    // In a function type of Flow, the node of `...[a]: T` is the pattern.
+    let is_rest_element = |it: Param<'a>| {
+        it.is_rest()
+            && !(matches!(it.pat().tag(), PatTag::Array | PatTag::Object)
+                && f.file().is_flow()
+                && !func.has_body())
+    };
+    if list.len() > 1 || list.last().is_some_and(is_rest_element) {
         return false;
     }
     if let Some(this_param) = func.this_param() {
@@ -447,7 +455,7 @@ pub(crate) fn should_hug_function_parameters<'a>(
     };
     is_huggable
         && !has_modifier(only_parameter)
-        && !(f.file().is_flow() && super::flow::is_component(func, f))
+        && !(f.file().is_flow() && super::flow::is_component(func))
         && !parameter_has_comment(only_parameter, f)
 }
 

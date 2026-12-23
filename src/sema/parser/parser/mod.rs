@@ -27,7 +27,7 @@ use crate::token::T;
 use crate::{Language, Options, Parsed, Rejected, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern, known};
 use bun_sema::hir::*;
-use bun_sema::resolve::ScriptKind;
+use bun_sema::resolve::{FlowFile, FlowGaps, ParserFamily, ScriptKind};
 use bun_sema::util::SharedSort;
 pub(crate) use declared::Declared;
 pub(crate) use recover::ListKind;
@@ -455,7 +455,7 @@ pub(crate) fn run<'a>(
     lx.comments = std::mem::take(&mut file.comments);
     lx.literals = std::mem::take(&mut file.literals);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
-    let is_flow = options.dialect.flow && options.language.is_javascript_code();
+    let is_flow = options.dialect.flow.is_some() && options.language.is_javascript_code();
     let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
 
     let Harvest {
@@ -549,6 +549,7 @@ fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     lx.recovers = options.recovers;
     lx.attach_comments = options.attach_comments;
     lx.family = options.dialect.family;
+    lx.is_flow = options.dialect.flow.is_some();
     lx.records_literals = options.compiles;
     lx.records_html_opens =
         options.dialect.is_oxc() || lx.is_ecmascript && options.dialect.module_or_script;
@@ -559,7 +560,10 @@ fn set_language(lx: &mut Lexer<'_>, options: &Options) {
     lx.is_jsx = options.language.has_jsx();
     lx.is_ecmascript = options.dialect.ecmascript && options.language.is_javascript_code();
     lx.has_ecmascript_dialect = options.dialect.ecmascript;
-    lx.is_script = (lx.is_ecmascript || options.dialect.is_oxc()) && options.dialect.script;
+    lx.is_script = (lx.is_ecmascript || options.dialect.is_oxc())
+        && options.dialect.script
+        && !matches!(options.dialect.family,
+            ParserFamily::FlowParser(it) if it != FlowGaps::Accepted);
     lx.decodes_ill_formed_text = options.compiles || options.reads_as_bun_run;
 }
 
@@ -763,7 +767,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     ) -> Self {
         let is_ecmascript = options.dialect.ecmascript && options.language.is_javascript_code();
         let type_syntax = match options.language {
-            Language::Js | Language::Jsx if options.dialect.flow => TypeSyntax::Flow,
+            Language::Js | Language::Jsx if options.dialect.flow.is_some() => TypeSyntax::Flow,
             Language::Js | Language::Jsx | Language::Json => TypeSyntax::Untyped,
             Language::Tsx | Language::Ts | Language::Declaration => {
                 match options.dialect.is_oxc() {
@@ -773,7 +777,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             }
         };
         let mut context = ctx::TOP_LEVEL | ctx::OUTSIDE_BODIES;
-        if options.language == Language::Declaration {
+        if options.language == Language::Declaration
+            || options.dialect.flow == Some(FlowFile::Declarations)
+        {
             context |= ctx::AMBIENT;
         }
         // oxc parses a declaration file like any other file.
@@ -900,6 +906,12 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[inline(always)]
     pub(crate) fn is_flow_parser(&self) -> bool {
         self.is_flow() && !self.options.dialect.is_babel()
+    }
+
+    /// True if JavaScript that `flow-parser` lacks is an error.
+    #[inline(always)]
+    pub(crate) fn has_gaps_of_flow_parser(&self) -> bool {
+        GENERAL && self.lx.family == ParserFamily::FlowParser(FlowGaps::Rejected)
     }
 
     /// True if a `<` after an expression can start type arguments.

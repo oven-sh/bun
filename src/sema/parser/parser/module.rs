@@ -375,7 +375,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `canParseModuleExportName`
     fn can_parse_module_export_name(&self) -> bool {
-        self.token().is_identifier_or_keyword() || self.token() == T::String
+        self.token().is_identifier_or_keyword()
+            || self.token() == T::String && !self.has_gaps_of_flow_parser()
     }
 
     /// `parseModuleExportName`
@@ -534,11 +535,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.next_after_name();
         }
         let (mut type_only, mut phase) = (false, ImportPhase::Evaluation);
-        if let Some((_, keyword_pos, T::Type | T::TypeOf)) = identifier {
+        if let Some((_, keyword_pos, keyword @ (T::Type | T::TypeOf))) = identifier {
             let is_modifier = (self.token() != T::From
                 || self.is_identifier() && matches!(self.peek(), T::From | T::Equals))
                 && (self.is_identifier() || matches!(self.token(), T::Asterisk | T::OpenBrace));
             if is_modifier {
+                if keyword == T::TypeOf && self.peek() == T::Equals {
+                    self.fail();
+                }
                 self.unfinish_name(keyword_pos);
                 type_only = true;
                 identifier = None;
@@ -732,7 +736,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if !self.options.language.is_javascript() && !self.options.attach_comments {
             return true;
         }
-        self.options.dialect.family != ParserFamily::Estree
+        !matches!(
+            self.options.dialect.family,
+            ParserFamily::Estree | ParserFamily::FlowParser(_)
+        )
     }
 
     /// `parseImportEqualsDeclaration`, at the `=`.
@@ -770,8 +777,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 expression = self.expression_as_required_module();
             }
             self.expect(T::CloseParen);
-            // ESTree's `TSExternalModuleReference`.
-            self.finish_name(reference_start, self.prev_end());
+            // ESTree's `TSExternalModuleReference`. Flow's has the range of the string.
+            if !self.is_flow() {
+                self.finish_name(reference_start, self.prev_end());
+            }
             ImportEqualsTarget::Require(spec)
         } else {
             // `parseEntityName`
@@ -851,6 +860,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[cold]
     #[inline(never)]
     fn right_side_of_dot_in_module_reference_slow(&mut self) -> Option<(Atom, u32)> {
+        if self.is_flow() {
+            return Some(self.identifier_name());
+        }
         let token = self.token();
         // "The entity is part of a JSDoc-style generic."
         if token == T::LessThan {
@@ -991,6 +1003,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let modifiers = self.take_modifiers(base);
         let is_export_equals = self.token() == T::Equals;
         self.next();
+        if is_export_equals
+            && self.token() == T::Function
+            && self.is_flow()
+            && self.has_context(ctx::AMBIENT)
+        {
+            return self.flow_export_assignment_of_function(start, modifiers);
+        }
         // `parseExportAssignment` calls `setAwaitContext(true)`.
         let saved = match self.is_ecmascript {
             true => self.enter_context(0, ctx::DISALLOW_IN),

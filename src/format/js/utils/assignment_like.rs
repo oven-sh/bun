@@ -14,6 +14,7 @@ use crate::js::print::arrow_function_expression::FormatJsArrowFunctionExpression
 use crate::js::print::binary_like_expression::BinaryLikeExpression;
 use crate::js::print::class::write_comments_between_modifiers;
 use crate::js::print::decorators::FormatDecorators;
+use crate::js::print::flow;
 use crate::js::print::patterns::FormatBindingPropertyValue;
 use crate::js::print::type_parameters::type_arguments;
 use crate::prelude::*;
@@ -28,6 +29,10 @@ pub(crate) enum AssignmentLike<'a> {
     BindingProperty(PatProp<'a>),
     PropertyDefinition(Member<'a>),
     AccessorProperty(Member<'a>),
+    /// Flow's `declare class A { a: T = 1 }`
+    ObjectTypeProperty(Member<'a>),
+    /// Flow's `private a: T = 1`
+    ParameterProperty(Param<'a>),
 }
 
 /// Where an assignment breaks if it doesn't fit on the line.
@@ -221,8 +226,9 @@ fn write_property_definition_left<'a>(member: Member<'a>, f: &mut Formatter<'a>)
     if !modifiers.is_empty() {
         write!(f, FormatDecorators::from_member(member));
         write_comments_between_modifiers(member, f);
-        let present_flags = modifiers
-            .iter()
+        let is_flow = f.file().is_flow();
+        let present_flags = (modifiers.iter())
+            .filter(|it| !(is_flow && it.is_flow_variance()))
             .fold(Flags::empty(), |all, it| all | it.flag());
         for (flag, keyword) in [
             (Flags::AMBIENT, "declare "),
@@ -239,8 +245,8 @@ fn write_property_definition_left<'a>(member: Member<'a>, f: &mut Formatter<'a>)
                 write!(f, keyword);
             }
         }
-        if present_flags.intersects(Flags::IN | Flags::OUT) {
-            crate::js::print::flow::write_variance_sign(modifiers, f);
+        if is_flow {
+            flow::write_variance(modifiers, f);
         }
     }
     match member.key() {
@@ -323,9 +329,10 @@ impl<'a> AssignmentLike<'a> {
             }
             AssignmentLike::ObjectProperty(property) => property.key()?,
             AssignmentLike::BindingProperty(property) => property.key()?,
-            AssignmentLike::PropertyDefinition(_) | AssignmentLike::AccessorProperty(_) => {
-                return None;
-            }
+            AssignmentLike::PropertyDefinition(_)
+            | AssignmentLike::AccessorProperty(_)
+            | AssignmentLike::ObjectTypeProperty(_)
+            | AssignmentLike::ParameterProperty(_) => return None,
         };
         if !matches!(key.kind(), KeyKind::Ident(_)) || f.options().quote_properties.is_consistent()
         {
@@ -413,6 +420,14 @@ impl<'a> AssignmentLike<'a> {
                 write_property_definition_left(property, f);
                 false
             }
+            AssignmentLike::ObjectTypeProperty(property) => {
+                flow::write_object_type_member_left(property, f);
+                false
+            }
+            AssignmentLike::ParameterProperty(param) => {
+                flow::write_parameter_property_left(param, f);
+                false
+            }
         }
     }
 
@@ -426,7 +441,9 @@ impl<'a> AssignmentLike<'a> {
             Self::ObjectProperty(_) | Self::BindingProperty(_) => write!(f, ":"),
             Self::VariableDeclarator(_)
             | Self::PropertyDefinition(_)
-            | Self::AccessorProperty(_) => write!(f, " ="),
+            | Self::AccessorProperty(_)
+            | Self::ObjectTypeProperty(_)
+            | Self::ParameterProperty(_) => write!(f, " ="),
         }
     }
 
@@ -582,7 +599,9 @@ impl<'a> AssignmentLike<'a> {
             AssignmentLike::AssignmentExpression(assignment) => assignment.right(),
             AssignmentLike::ObjectProperty(property) => property.value(),
             AssignmentLike::PropertyDefinition(property)
-            | AssignmentLike::AccessorProperty(property) => property.init(),
+            | AssignmentLike::AccessorProperty(property)
+            | AssignmentLike::ObjectTypeProperty(property) => property.init(),
+            AssignmentLike::ParameterProperty(param) => param.default(),
             AssignmentLike::BindingProperty(_) => None,
         }
     }
@@ -592,9 +611,10 @@ impl<'a> AssignmentLike<'a> {
         match *self {
             Self::AssignmentExpression(_) => false,
             Self::VariableDeclarator(declarator) => declarator.init().is_none(),
-            Self::PropertyDefinition(property) | Self::AccessorProperty(property) => {
-                property.init().is_none()
-            }
+            Self::PropertyDefinition(property)
+            | Self::AccessorProperty(property)
+            | Self::ObjectTypeProperty(property) => property.init().is_none(),
+            Self::ParameterProperty(param) => param.default().is_none(),
             // The value of `{ a = 1 }` includes the name.
             Self::BindingProperty(property) => property.is_shorthand(),
             Self::ObjectProperty(property) => property.kind() == PropKind::Shorthand,
@@ -883,9 +903,10 @@ impl<'a> AssignmentLike<'a> {
             Self::AssignmentExpression(assignment) => assignment.as_ast_nodes(),
             Self::ObjectProperty(property) => property.as_ast_nodes(),
             Self::BindingProperty(property) => AstNodes::BindingProperty(property),
-            Self::PropertyDefinition(member) | Self::AccessorProperty(member) => {
-                member.as_ast_nodes()
-            }
+            Self::PropertyDefinition(member)
+            | Self::AccessorProperty(member)
+            | Self::ObjectTypeProperty(member) => member.as_ast_nodes(),
+            Self::ParameterProperty(param) => param.as_ast_nodes(),
         }
     }
 
@@ -909,9 +930,14 @@ impl<'a> AssignmentLike<'a> {
             }
             Self::ObjectProperty(property) => key_end(property.key()),
             Self::BindingProperty(property) => key_end(property.key()),
-            Self::PropertyDefinition(member) | Self::AccessorProperty(member) => member
+            Self::PropertyDefinition(member)
+            | Self::AccessorProperty(member)
+            | Self::ObjectTypeProperty(member) => member
                 .ty()
                 .map_or_else(|| key_end(member.key()), |ty| ty.span().end),
+            Self::ParameterProperty(param) => param
+                .ty()
+                .map_or_else(|| param.pat().span().end, |ty| ty.span().end),
         }
     }
 }

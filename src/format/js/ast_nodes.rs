@@ -1248,6 +1248,10 @@ impl<'a> AstNodes<'a> {
                     false => statement.export_span().unwrap_or_else(|| statement.span()),
                 }
             }
+            // Flow's `ImportEqualsDeclaration` holds its `export`.
+            N::TSImportEqualsDeclaration(statement) if statement.file().is_flow() => {
+                statement.span()
+            }
             N::CatchClause(statement) => statement
                 .catch_clause_span()
                 .unwrap_or_else(|| statement.span()),

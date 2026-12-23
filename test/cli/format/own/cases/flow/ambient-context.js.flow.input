@@ -1,0 +1,8 @@
+const a: T;
+function f(a: T): U;
+export function g<T>(a: T): U
+export default function (a: T): U;
+namespace A { function f(): void; }
+global { var b: T }
+class B { [k: string]: T; static +[k: string]?: T }
+export = function h(): T;

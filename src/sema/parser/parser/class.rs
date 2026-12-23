@@ -70,8 +70,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => flags,
             false => flags - Flags::DEFAULT,
         };
-        let class_flags =
-            self.ambient() | flags & (Flags::ABSTRACT | Flags::EXPORT | Flags::DEFAULT);
+        let mut class_flags = flags & (Flags::ABSTRACT | Flags::EXPORT | Flags::DEFAULT);
+        // In Flow that's `declare class`, which has other members.
+        if !self.is_flow() {
+            class_flags |= self.ambient();
+        }
         // An unnamed default export is positioned at `export`.
         let is_export = |it: &&Modifier| it.kind == ModifierKind::Keyword(Flags::EXPORT);
         let modifiers = self.s.modifiers.get(base..).unwrap_or_default();
@@ -125,7 +128,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.finish_expr(ExprKind::Class(class), start)
     }
 
-    /// `parseDecoratedExpression`
+    /// `parseDecoratedExpression`, and Flow's `abstract class {}`
     pub(crate) fn decorated_expression(&mut self) -> ExprId {
         let start = self.pos();
         let base = self.s.modifiers.len();
@@ -140,7 +143,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.fail();
             return ExprId::NONE;
         }
-        let keyword = self.pos();
+        let keyword = match self.s.modifiers.last() {
+            Some(last) if flags.contains(Flags::ABSTRACT) && self.is_flow() => last.pos,
+            _ => self.pos(),
+        };
         let class = self.class((start, keyword), base, flags & Flags::ABSTRACT);
         if self.reads_jsdoc() {
             self.class_jsdoc(class, start);
@@ -423,7 +429,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 }
                 continue;
             }
-            self.class_element(members);
+            self.class_element(members, flags);
         }
         self.leave_list(lists);
         if self.lx.private_names.len() > private_names.0 {
@@ -556,8 +562,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.declared_private_names.truncate(declared);
     }
 
-    /// `parseClassElement`: pushes the member on the member stack, where the class's members start at `base`.
-    fn class_element(&mut self, base: usize) {
+    /// `parseClassElement`: pushes the member on the member stack, where the class's members start at `base`. `class`:
+    /// the flags of the class.
+    fn class_element(&mut self, base: usize, class: Flags) {
         let start = self.start();
         let first_modifier = self.s.modifiers.len();
         let token = self.token();
@@ -571,6 +578,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => self.modifiers(ModifiersOf::ClassMember),
             false => Flags::empty(),
         };
+        if self.is_flow() {
+            flags = self.flow_class_member_modifiers(first_modifier, flags, class);
+        }
         let index = (self.s.members.len() - base) as u32;
         for modifier in first_modifier..self.s.modifiers.len() {
             if let ModifierKind::Decorator(decorator) = self.s.modifiers[modifier].kind {
@@ -601,6 +611,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             && self.token() == T::OpenBracket
             && self.is_index_signature()
         {
+            if self.is_flow() {
+                return self.flow_indexer_of_class(start, first_modifier, flags);
+            }
             // It's positioned after its decorators.
             let is_keyword = |it: &&Modifier| matches!(it.kind, ModifierKind::Keyword(_));
             let own_modifiers = self.s.modifiers.get(first_modifier..).unwrap_or_default();
@@ -634,9 +647,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         flags |= self.ambient();
         let is_generator = kind == MemberKind::Property && self.eat(T::Asterisk);
-        if matches!(self.token(), T::Plus | T::Minus) && self.is_flow() {
-            self.flow_variance();
-        }
         let name_token = self.token();
         let name_end = self.lx.end;
         // `tryParseConstructorDeclaration` moves past the keyword with `nextToken`, which reports the escape.
@@ -810,7 +820,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.context = inner;
             // `parseSemicolonAfterPropertyName`
             if self.token() == T::OpenParen && self.recovers()
-                || !self.eat_semicolon() && !self.can_parse_semicolon()
+                || !self.eat_semicolon()
+                    && !self.can_parse_semicolon()
+                    && !(self.is_flow_parser() && self.flow_property_ends_here(&member))
             {
                 let is_identifier =
                     name_token.is_identifier_or_keyword() && name_token != T::PrivateIdentifier;
@@ -840,6 +852,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         if self.options.language.is_javascript() {
             self.check_js_member(&member, question);
+        }
+        if self.is_flow() {
+            self.flow_check_class_member(&member, declared_flags);
         }
         let before = self.s.members.get(base..).unwrap_or_default();
         let is_notable = match (member.kind, member.key) {

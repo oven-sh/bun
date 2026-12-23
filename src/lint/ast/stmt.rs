@@ -793,7 +793,7 @@ impl<'a> Stmt<'a> {
             Node::Func(func) if func.kind() != super::FnKind::StaticBlock => {
                 func.body_statements()?
             }
-            Node::Stmt(parent) => parent.as_module()?.innermost().body(),
+            Node::Stmt(parent) if !self.file.is_flow() => parent.as_module()?.innermost().body(),
             _ => return None,
         };
         // Caches where the statement list starts and where its leading strings end. If there are many leading strings,

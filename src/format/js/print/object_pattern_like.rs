@@ -55,7 +55,7 @@ impl<'a> ObjectPatternLike<'a> {
 
     /// It's the function's only parameter, and breaks instead of the parentheses.
     fn is_hugged_parameter(&self, f: &Formatter<'a>) -> bool {
-        matches!(self.parent(), AstNodes::FormalParameter(param)
+        matches!(self.parent(), AstNodes::FormalParameter(param) | AstNodes::FormalParameterRest(param)
             if param.func().is_some_and(|func| should_hug_function_parameters(func, false, f)))
     }
 

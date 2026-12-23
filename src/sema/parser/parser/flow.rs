@@ -1,7 +1,10 @@
 //! Flow types and declarations, parsed the way `flow-parser` parses them (`Dialect::flow`).
 //!
 //! The HIR has no Flow-specific nodes. Only a formatter ever gets such a file (`FileIn::is_flow`), and it prints from
-//! TypeScript's nodes, which are reused like this:
+//! TypeScript's nodes. What Flow shares with TypeScript is the node that TypeScript has for it: `keyof T`, `readonly T`,
+//! `unique symbol`, template literal, constructor and `import("a")` types, `[T?]`, `abstract`, `override` and
+//! accessibility, parameter properties, `a!`, `a!: T`, namespaces, `import a = b`, `export = a`, `export as namespace A`.
+//! The rest reuses them like this:
 //!
 //! | Flow | HIR |
 //! | --- | --- |
@@ -9,16 +12,18 @@
 //! | `boolean`, `bool` | `Ref` with the name `boolean`, because Prettier prints `bool` as `boolean` |
 //! | `?T` | `JSDoc { Nullable, Prefix }` |
 //! | `T?.[K]` | `IndexedAccess`. The token after `T` is the `?.` |
+//! | `\| T`, `& T` | `T` |
 //! | `renders T`, `renders? T`, `renders* T` | `Unique(T)`, which starts with the operator |
-//! | `A => B`, `(A, b: B, ...C) => D` | `Fn`. A parameter without a name has no `pat` |
+//! | `A => B`, `(A, b: B, ...C) => D` | `Fn`. A parameter without a name has no `pat`, one with only a pattern no `ty` |
 //! | `hook (A) => B`, `component(a: A, ...B) renders C` | `Fn`, which starts with the word. `ret` is the `renders C` |
 //! | `{\| a: A \|}` | `Object`, which starts with `{\|` |
 //! | `...T`, and `...` at the end of an object type | `Member { Property, no key, REST }`, the latter without `ty` |
-//! | `[K]: V`, `[k: K]: V` | `IndexSignature`, whose parameter has a `pat` or none |
-//! | `[[slot]]: T`, `[[slot]](): T` | `Property` or `Method` with `COMPUTED_NAME` |
-//! | `[K in T]: V` in an object type | `Member { Property, no key }` whose `ty` is a `Mapped` with the span of the member |
-//! | `+`, `-`, `in`, `out`, `readonly`, `writeonly`, `static`, `proto` | a `Modifier` at the token. A word that TypeScript has no flag for has none |
-//! | `interface extends A { }` as a type | `Intersection` of `A` and the `Object`, which starts with `interface` |
+//! | `[K]: V`, `[k: K]?: V` | `IndexSignature`, whose parameter has a `pat` or none |
+//! | `[[slot]]: T`, `[[slot]](): T` | `Property` or `Method` with `COMPUTED_NAME`. `name_pos` is at the word, and at the `[` in `["a"](): T` |
+//! | `new (): T` in an object type | `Method` with the name `new` |
+//! | `[K in T as U]: V` in an object type | `Member { Property, no key }` whose `ty` is a `Mapped` with the span of the member. The `+readonly` before it is among the modifiers of the member |
+//! | `+`, `-`, `in`, `out`, `readonly`, `writeonly`, `static`, `proto` | a `Modifier` at the token. `+` is `OUT`, `-` and `writeonly` are `IN`, `proto` has no flag |
+//! | `interface extends A { }` as a type | `Intersection` of `A` and the `Object`, which starts with `interface`, before its first type |
 //! | `[+a: A, b?: B, ...C, ...]` | `Tuple`. An element starts at its variance. The last `...` has no `ty` |
 //! | `x is T`, `implies x is T` | `Predicate`, the latter with `asserts` |
 //! | `: T %checks` | `Predicate { param: "%checks", ty: T }` as the return type |
@@ -26,8 +31,11 @@
 //! | `<T: Bound = Default>` | `TypeParam`. The token after the name is the `:` or `extends` |
 //! | `(e: T)` | `As`, whose span is that of the parentheses |
 //! | `opaque type A: B = C`, `opaque type A super B extends C = D` | `Interface` with the modifier `opaque`, the bounds as `extends` and the type as `other_heritage` |
-//! | `declare class A mixins B` | `Class`, `AMBIENT`, with `B` in `other_implements` and the members of an object type |
-//! | `declare function f(A): B` | `Fn` without a body, with the parameters of a function type |
+//! | `declare class A mixins B` | `Class`, `AMBIENT`, with `B` in `other_implements` and the members of an object type. A property can lack its `ty`, like `#a`, and have an `init` |
+//! | `declare class A extends b(C<D>)` | `extends` is a `Call` whose argument is an `Instantiation` |
+//! | `declare function f(A): B` | `Fn` without a body, `AMBIENT`, with the parameters of a function type |
+//! | `function f(a: A): B;`, `m(a: A): B;` in a class | `Fn` without a body, with the parameters of a function |
+//! | `export = function f(): T;` | `ExportAssign` of a function expression, which can lack its body |
 //! | `declare module.exports: T` | `TypeAlias` with the name `module.exports` |
 //! | `declare export default T` | `TypeAlias` whose name is the `default` |
 //! | `declare export { a }`, `declare export * from "a"` | the export, with `declare` among its modifiers |
@@ -41,12 +49,13 @@
 //! | a pattern | an expression. `a \| b`: `BitOr`. `a as b`: `In`. `a if (b)`: `And`. `const a`: `Unary(Void)`, which starts with the keyword. `...`: a spread of `Missing`. `const a` in an object pattern: a property without a key. `A { b: c }`: as `R { a: 1 }` |
 //! | `record A implements B { a: T = b, c() { } }` | `Class` with the word as its last modifier. A property ends before its `,` |
 //!
-//! There's no second parser here to compare against. The source of truth is what Prettier 3.9.9 prints with
-//! `--parser flow` (flow-parser 0.322) and `--parser babel-flow`, both for its tests in `tests/format/flow` and for
-//! real files run through the npm package.
+//! There's no second parser here to compare against. The source of truth is what Prettier 3.10.3 prints with
+//! `--parser flow` (flow-parser 0.343) and `--parser babel-flow`, both for its tests in `tests/format/flow` and for
+//! real files run through the npm package. Babel's plugin knows less syntax. It gets the same grammar here, apart from
+//! `flow_type_of_typescript` and `abstract⏎class`. Where JavaScript inserts a `;` after a word, it's a name.
 
 use super::runtime_syntax::Prologue;
-use super::stmt::Start;
+use super::stmt::{ModifiersOf, Start, modifier_flag};
 use super::{Parser, PartOf, ctx, take_span};
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
@@ -63,6 +72,21 @@ enum Body {
     Class,
 }
 
+const FUNCTION_TYPE: (FnKind, Flags) = (FnKind::FunctionType, Flags::empty());
+
+const ACCESSIBILITY: [T; 3] = [T::Public, T::Protected, T::Private];
+
+const MEMBER_MODIFIERS: [T; 6] = [
+    T::Declare,
+    T::Public,
+    T::Protected,
+    T::Private,
+    T::Abstract,
+    T::Override,
+];
+
+const VARIANCE: Flags = Flags::IN.union(Flags::OUT).union(Flags::READONLY);
+
 /// Builds a record property from its name alone. `name_token` is the name's first token.
 fn record_property(
     name_token: T,
@@ -75,13 +99,22 @@ fn record_property(
         _ => key,
     };
     Member {
-        kind: MemberKind::Property,
         key,
         flags: flags | super::class::member_name_flags(name_token, name_kind, key),
+        name_pos,
+        ..empty_member(start)
+    }
+}
+
+fn empty_member(start: u32) -> Member {
+    Member {
+        kind: MemberKind::Property,
+        key: PropKey::None,
+        flags: Flags::empty(),
         ty: TypeNodeId::NONE,
         init: ExprId::NONE,
         func: FnId::NONE,
-        name_pos,
+        name_pos: start,
         start,
         loc: TextRange::default(),
         modifiers: Span::EMPTY,
@@ -93,7 +126,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// True if the token is the name `word`, which isn't a TypeScript keyword.
     #[inline]
-    fn is_word(&self, word: &[u8]) -> bool {
+    pub(super) fn is_word(&self, word: &[u8]) -> bool {
         self.token() == T::Identifier && !self.lx.has_escape && self.lx.text() == word
     }
 
@@ -118,6 +151,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             pos: self.pos(),
         });
         self.next();
+    }
+
+    /// The same for a modifier that comments are attached to: a `Variance`.
+    fn modifier_node(&mut self, flag: Flags) {
+        let (pos, end) = (self.pos(), self.lx.end);
+        self.modifier_token(flag);
+        self.finish_name(pos, end);
     }
 
     /// Consumes any word. Returns its text, start and end.
@@ -148,13 +188,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let mut ty = self.flow_union_type();
         if self.eat(T::Extends) {
             // `A extends infer B extends C ? D : E` is `A extends (infer B extends C) ? D : E`.
-            let outer = self.enter_context(ctx::DISALLOW_CONDITIONAL_TYPES, 0);
+            let outer = self.enter_context(
+                ctx::DISALLOW_CONDITIONAL_TYPES,
+                ctx::NO_ANONYMOUS_FUNCTION_TYPE,
+            );
             let extends = self.flow_union_type();
             self.context = outer;
             self.expect(T::Question);
             let yes = self.flow_type();
             self.expect(T::Colon);
-            let no = self.flow_type();
+            let no = self.flow_type_in(context & ctx::NO_ANONYMOUS_FUNCTION_TYPE);
             let kind = TypeNodeKind::Cond {
                 check: ty,
                 extends,
@@ -220,8 +263,30 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         let base = self.s.params.len();
         self.push_unnamed_parameter(start, ty, Flags::empty());
-        let params = take_span!(self, params, base);
-        self.flow_function_type_rest(start.pos, Span::EMPTY, (ParamId::NONE, params), start.pos)
+        let params = (ParamId::NONE, take_span!(self, params, base));
+        self.flow_function_type_rest(FUNCTION_TYPE, start.pos, Span::EMPTY, params, start.pos)
+    }
+
+    /// Parses the rest of a function type that starts at `start`, from its type parameters on.
+    fn flow_function_type(&mut self, kind: (FnKind, Flags), start: u32) -> TypeNodeId {
+        let type_params = match self.token() {
+            T::LessThan | T::LessThanLessThan => self.flow_type_parameters(),
+            _ => Span::EMPTY,
+        };
+        let anchor = self.pos();
+        let params = self.flow_function_type_parameters();
+        self.flow_function_type_rest(kind, start, type_params, params, anchor)
+    }
+
+    /// `new (a: A) => B`, `abstract new (a: A) => B`
+    fn flow_constructor_type(&mut self) -> TypeNodeId {
+        let start = self.pos();
+        let flags = match self.eat(T::Abstract) {
+            true => Flags::ABSTRACT,
+            false => Flags::empty(),
+        };
+        self.next();
+        self.flow_function_type((FnKind::ConstructorType, flags), start)
     }
 
     /// Pushes a function type parameter that consists only of the type `ty`.
@@ -243,6 +308,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// parameters.
     fn flow_function_type_rest(
         &mut self,
+        (kind, flags): (FnKind, Flags),
         start: u32,
         type_params: Span<TypeParamId>,
         (this_param, params): (ParamId, Span<ParamId>),
@@ -251,8 +317,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.expect(T::EqualsGreaterThan);
         let ret = self.flow_return_type(self.context & ctx::NO_ANONYMOUS_FUNCTION_TYPE);
         let func = self.f.add_fn(Func {
-            kind: FnKind::FunctionType,
-            flags: Flags::empty(),
+            kind,
+            flags,
             name: Atom::NONE,
             name_pos: start,
             type_params,
@@ -422,10 +488,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             T::Boolean => return self.flow_type_called(b"boolean"),
             T::Identifier if self.is_word(b"bool") => return self.flow_type_called(b"boolean"),
             T::LessThan | T::LessThanLessThan => {
-                let type_params = self.flow_type_parameters();
-                let anchor = self.pos();
-                let params = self.flow_function_type_parameters();
-                return self.flow_function_type_rest(start, type_params, params, anchor);
+                return self.flow_function_type(FUNCTION_TYPE, start);
             }
             T::OpenParen => return self.flow_function_type_or_group(),
             T::OpenBrace => {
@@ -433,30 +496,71 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 return self.finish_type(TypeNodeKind::Object(members), start);
             }
             T::OpenBracket => return self.flow_tuple_type(),
+            _ if self.is_flow_parser()
+                && let Some(ty) = self.flow_type_of_typescript() =>
+            {
+                return ty;
+            }
             T::TypeOf => return self.type_query(),
             T::Interface => return self.flow_interface_type(),
-            T::KeyOf => {
-                self.next();
-                let operand = self.flow_prefix_type();
-                return self.finish_type(TypeNodeKind::Keyof(operand), start);
-            }
+            T::KeyOf => return self.flow_type_operator(TypeNodeKind::Keyof),
             T::Infer => return self.flow_infer_type(),
             T::Identifier if self.is_word(b"renders") => {
                 return self.flow_renders_type(PartOf::Type);
             }
             T::Identifier if self.is_word(b"component") => return self.flow_component_type(),
-            T::Identifier
-                if self.is_word(b"hook") && matches!(self.peek(), T::OpenParen | T::LessThan) =>
-            {
+            T::Identifier if self.is_word(b"hook") && self.is_before_signature() => {
                 self.next();
-                let type_params = self.type_parameters();
-                let anchor = self.pos();
-                let params = self.flow_function_type_parameters();
-                return self.flow_function_type_rest(start, type_params, params, anchor);
+                return self.flow_function_type(FUNCTION_TYPE, start);
             }
             _ => return self.flow_generic_type(),
         };
         self.token_type(TypeNodeKind::Keyword(keyword))
+    }
+
+    /// The types that start like a name or an expression, which is what Babel takes them for: `` a < `b` > (c) ``.
+    fn flow_type_of_typescript(&mut self) -> Option<TypeNodeId> {
+        let start = self.pos();
+        Some(match self.token() {
+            T::NoSubstitutionTemplate => {
+                self.untagged_template_piece();
+                self.token_type(TypeNodeKind::StringLit(self.lx.atom))
+            }
+            T::TemplateHead => self.template_type(),
+            T::TypeOf | T::Import if self.is_at_import_type() => self.import_type(),
+            T::Readonly => self.flow_type_operator(TypeNodeKind::Readonly),
+            T::Unique if self.peek() == T::Symbol => {
+                self.next();
+                self.next();
+                self.finish_type(TypeNodeKind::UniqueSymbol, start)
+            }
+            // It can be `type A = abstract; new B()` without the `;`.
+            T::Abstract if self.peek() == T::New => {
+                self.try_parse(|p| Some(p.flow_constructor_type()))?
+            }
+            T::New if self.is_before_signature() => self.flow_constructor_type(),
+            _ => return None,
+        })
+    }
+
+    /// `keyof T`, `readonly T`
+    fn flow_type_operator(&mut self, operator: fn(TypeNodeId) -> TypeNodeKind) -> TypeNodeId {
+        let start = self.pos();
+        self.next();
+        let operand = self.flow_prefix_type();
+        self.finish_type(operator(operand), start)
+    }
+
+    fn is_before_signature(&mut self) -> bool {
+        matches!(self.peek(), T::OpenParen | T::LessThan)
+    }
+
+    /// `import("a")`, `typeof import("a")`. There are no attributes.
+    fn is_at_import_type(&mut self) -> bool {
+        self.look_ahead(|p| {
+            p.eat(T::TypeOf);
+            p.eat(T::Import) && p.eat(T::OpenParen) && p.eat(T::String) && p.eat(T::CloseParen)
+        })
     }
 
     /// `renders T`, `renders? T`, `renders* T`. After the parameters of a component declaration, `T` can be a union.
@@ -588,6 +692,18 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.take_ids(base)
     }
 
+    /// The same if there's a `<`, where the tree has no place for `<>`.
+    pub(crate) fn flow_type_arguments_unless_empty(&mut self) -> IdList<TypeNodeId> {
+        if !matches!(self.token(), T::LessThan | T::LessThanLessThan) {
+            return IdList::EMPTY;
+        }
+        let args = self.flow_type_arguments();
+        if args.is_empty() {
+            self.fail();
+        }
+        args
+    }
+
     /// At a `<`: parses the type arguments of a call or a record expression, if that's what this is. `is_in_new` is set
     /// for a `new` expression, which doesn't need an argument list.
     pub(crate) fn flow_type_arguments_in_expression(
@@ -610,7 +726,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.try_parse(|p| {
             let type_arguments = p.flow_type_arguments();
             let is_before_braces = p.token() == T::OpenBrace && !p.newline_before();
-            (is_in_new || p.token() == T::OpenParen || is_before_braces).then_some(type_arguments)
+            let is_before_template = p.is_flow_parser()
+                && matches!(p.token(), T::NoSubstitutionTemplate | T::TemplateHead);
+            if is_before_template && type_arguments.is_empty() {
+                p.fail();
+            }
+            (is_in_new || p.token() == T::OpenParen || is_before_braces || is_before_template)
+                .then_some(type_arguments)
         })
     }
 
@@ -639,23 +761,22 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             flags |= Flags::CONST;
             self.modifier_token(Flags::CONST);
         }
-        let variance = match self.token() {
-            T::Plus => Flags::OUT,
-            T::Minus => Flags::IN,
-            // `in` and `out` can also be the parameter's name.
-            T::In | T::Out
-                if self.peek().is_identifier_or_keyword() && self.peek() != T::Extends =>
+        let sign = self.flow_variance_sign();
+        flags |= sign;
+        for word in [T::In, T::Out] {
+            // It can also be the parameter's name.
+            if self.token() == word
+                && sign.is_empty()
+                && self.peek().is_identifier_or_keyword()
+                && self.peek() != T::Extends
             {
-                match self.token() {
-                    T::In => Flags::IN,
-                    _ => Flags::OUT,
+                flags |= modifier_flag(word);
+                // `in out` is one node.
+                match word == T::In && self.peek() == T::Out {
+                    true => self.modifier_token(Flags::IN),
+                    false => self.modifier_node(modifier_flag(word)),
                 }
             }
-            _ => Flags::empty(),
-        };
-        if !variance.is_empty() {
-            flags |= variance;
-            self.modifier_token(variance);
         }
         let (name, pos) = self.identifier_name();
         let constraint = match self.token() {
@@ -702,17 +823,48 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.eat(T::DotDotDot) {
             flags |= Flags::REST;
         }
-        if !self.is_at_label() {
-            let ty = self.flow_type();
-            return self.push_unnamed_parameter(start, ty, flags);
+        if self.is_at_label() {
+            let (name, pos, end) = self.word();
+            let pat = self.add_pat(PatKind::Ident(name), pos, end);
+            return self.flow_function_type_parameter_rest(start, pat, flags);
         }
-        let (name, pos, end) = self.word();
-        let pat = self.add_pat(PatKind::Ident(name), pos, end);
+        if self.is_at_pattern(flags) {
+            let pat = self.identifier_or_pattern();
+            return self.flow_function_type_parameter_rest(start, pat, flags);
+        }
+        let ty = self.flow_type();
+        self.push_unnamed_parameter(start, ty, flags);
+    }
+
+    /// True at the pattern of the parameter `...[a]: T`. It has no default values, so the tokens up to the first one
+    /// that a pattern can't have are enough.
+    fn is_at_pattern(&mut self, flags: Flags) -> bool {
+        matches!(self.token(), T::OpenBrace | T::OpenBracket)
+            && flags.contains(Flags::REST)
+            && self.look_ahead(|p| {
+                let mut depth = 0u32;
+                loop {
+                    match p.token() {
+                        T::OpenBrace | T::OpenBracket => depth += 1,
+                        T::CloseBrace | T::CloseBracket => depth -= 1,
+                        T::Comma | T::Colon | T::DotDotDot => {}
+                        _ if p.is_literal_property_name() => {}
+                        _ => return false,
+                    }
+                    p.next();
+                    if depth == 0 {
+                        return matches!(p.token(), T::Colon | T::Question);
+                    }
+                }
+            })
+    }
+
+    /// Parses what follows the name or the pattern `pat` of a function type parameter.
+    fn flow_function_type_parameter_rest(&mut self, start: Start, pat: PatId, mut flags: Flags) {
         if self.eat(T::Question) {
             flags |= Flags::OPTIONAL;
         }
-        self.expect(T::Colon);
-        let ty = self.flow_type();
+        let ty = self.type_annotation();
         self.s.params.push(Param {
             pat,
             ty,
@@ -769,12 +921,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.next();
         let base = self.s.params.len();
         let allows_function = !self.has_context(ctx::NO_ANONYMOUS_FUNCTION_TYPE);
-        let mut is_function =
-            matches!(self.token(), T::CloseParen | T::DotDotDot) || self.is_at_label();
-        if !is_function {
+        if !matches!(self.token(), T::CloseParen | T::DotDotDot)
+            && !self.is_at_label()
+            && !self.is_at_pattern(Flags::empty())
+        {
             let first = self.start();
             let ty = self.flow_type();
-            is_function = allows_function
+            let is_function = allows_function
                 && match self.token() {
                     T::Comma => true,
                     T::CloseParen => self.peek() == T::EqualsGreaterThan,
@@ -790,10 +943,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.flow_function_type_parameter_list();
         self.expect(T::CloseParen);
         let params = self.take_function_type_parameters(base);
-        self.flow_function_type_rest(start, Span::EMPTY, params, start)
+        self.flow_function_type_rest(FUNCTION_TYPE, start, Span::EMPTY, params, start)
     }
 
-    /// `[A, b: B, +c?: C, ...D, ...]`
+    /// `[A, B?, c: C, +d?: D, ...E, ...]`
     fn flow_tuple_type(&mut self) -> TypeNodeId {
         let start = self.pos();
         self.next();
@@ -817,12 +970,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => TupleElemForm::Rest,
             false => TupleElemForm::Required,
         };
-        if !has_dots {
-            let is_variance =
-                matches!(self.token(), T::Plus | T::Minus) || self.is_at_variance_keyword();
-            if is_variance {
-                self.next();
-            }
+        let is_variance = !has_dots
+            && (matches!(self.token(), T::Plus | T::Minus) || self.is_at_variance_keyword())
+            && self.look_ahead(|p| {
+                p.next();
+                p.is_at_label()
+            });
+        if is_variance {
+            self.next_after_name();
         }
         if self.is_at_label() {
             (name, ..) = self.word();
@@ -837,6 +992,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         // A bare `...` means there can be more elements.
         if !(has_dots && name.is_none() && self.token() == T::CloseBracket) {
             ty = self.flow_type();
+            if name.is_none() && !has_dots && self.eat(T::Question) {
+                form = TupleElemForm::Optional;
+            }
         }
         self.s.tuple_elems.push(TupleElem {
             ty,
@@ -851,34 +1009,65 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// True if the token is `readonly` or `writeonly` before a property name, a tuple element name or an indexer.
     fn is_at_variance_keyword(&mut self) -> bool {
-        (self.token() == T::Readonly || self.is_word(b"writeonly")) && {
-            let next = self.peek();
-            next.is_identifier_or_keyword()
-                || matches!(next, T::String | T::Number | T::BigInt | T::OpenBracket)
+        (self.token() == T::Readonly || self.is_word(b"writeonly")) && self.is_before_member_name()
+    }
+
+    /// True if the token, which is a word, is a modifier of a member and not its name.
+    fn is_before_member_name(&mut self) -> bool {
+        match self.peek() {
+            T::String | T::Number | T::BigInt | T::OpenBracket => true,
+            // `@@iterator`
+            T::At => self.has_context(ctx::TYPE),
+            next => next.is_identifier_or_keyword(),
         }
     }
 
-    /// Parses the `+` or `-` before a class member's name. The member can't be a method.
-    pub(crate) fn flow_variance(&mut self) {
-        self.flow_variance_token();
-        let is_before_method = self.look_ahead_parsing(|p| {
-            p.property_name();
-            matches!(p.token(), T::OpenParen | T::LessThan)
+    /// Pushes `+` or `-` on the modifier stack, if the token is one of them. Returns its flag.
+    fn flow_variance_sign(&mut self) -> Flags {
+        let flag = match self.token() {
+            T::Plus => Flags::OUT,
+            T::Minus => Flags::IN,
+            _ => return Flags::empty(),
+        };
+        // The `+` of `+readonly [K in T]: V` isn't one.
+        let is_before_readonly = self.look_ahead(|p| {
+            p.next();
+            p.token() == T::Readonly && p.is_at_variance_keyword()
         });
-        if is_before_method {
-            self.fail();
+        match is_before_readonly {
+            true => self.modifier_token(flag),
+            false => self.modifier_node(flag),
         }
+        flag
     }
 
-    /// Pushes `+`, `-`, `readonly` or `writeonly` on the modifier stack, if the token is one of them.
-    fn flow_variance_token(&mut self) {
-        match self.token() {
-            T::Plus => self.modifier_token(Flags::OUT),
-            T::Minus => self.modifier_token(Flags::IN),
-            T::Readonly if self.is_at_variance_keyword() => self.modifier_token(Flags::READONLY),
-            T::Identifier if self.is_at_variance_keyword() => self.modifier_token(Flags::empty()),
-            _ => {}
+    /// The same for `readonly` and `writeonly`.
+    fn flow_variance_keyword(&mut self) -> Flags {
+        if !self.is_at_variance_keyword() {
+            return Flags::empty();
         }
+        let flag = match self.token() {
+            T::Readonly => Flags::READONLY,
+            _ => Flags::IN,
+        };
+        self.modifier_node(flag);
+        flag
+    }
+
+    /// The same for one of `words` before the name of a member.
+    fn flow_member_modifier(&mut self, words: &[T]) -> Flags {
+        if !words.contains(&self.token()) || !self.is_before_member_name() {
+            return Flags::empty();
+        }
+        let flag = modifier_flag(self.token());
+        self.modifier_token(flag);
+        flag
+    }
+
+    /// True if there's a variance among `modifiers`.
+    fn has_variance(&self, modifiers: Span<ModifierId>) -> bool {
+        (self.f.modifier_list(modifiers).iter())
+            .any(|it| matches!(it.kind, ModifierKind::Keyword(flag) if flag.intersects(VARIANCE)))
     }
 
     // ───────────────────────────── object types ─────────────────────────────
@@ -928,8 +1117,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let type_params = self.type_parameters();
         let anchor = self.pos();
         let (this_param, params) = self.flow_function_type_parameters();
-        self.expect(T::Colon);
-        let ret = self.flow_return_type(0);
+        let ret = match self.eat(T::Colon) {
+            true => self.flow_return_type(0),
+            false => TypeNodeId::NONE,
+        };
         self.f.add_fn(Func {
             kind,
             flags,
@@ -953,62 +1144,57 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let start = self.pos();
             self.next();
             self.next();
-            let end = self.lx.end;
+            if self.pos() != start + 2 {
+                return self.fail();
+            }
+            self.lx.start = start;
+            (member.key, member.name_pos) = (PropKey::Name(self.atom(self.lx.text())), start);
             self.identifier_name();
-            let text = self
-                .lx
-                .src
-                .get(start as usize..end as usize)
-                .unwrap_or_default();
-            (member.key, member.name_pos) = (PropKey::Name(self.atom(text)), start);
             return;
         }
-        if self.token() == T::OpenBracket {
+        let name_token = self.token();
+        if name_token == T::OpenBracket && !self.is_at_computed_name() {
             return self.fail();
         }
         let (key, name_kind, name_pos) = self.property_name();
         (member.key, member.name_pos) = (key, name_pos);
-        match name_kind {
-            NameKind::StringLiteral => member.flags |= Flags::STRING_NAME,
-            NameKind::NumericLiteral => member.flags |= Flags::LITERAL_NAME,
-            _ => {}
-        }
+        member.flags |= super::ty::flags_of_type_member_name(name_token, name_kind, key);
+    }
+
+    /// At a `[`: true if it starts the name of a method, `[a.b](): T`, or of a property. `[a.b]: T` is an indexer, except
+    /// for a well-known symbol.
+    fn is_at_computed_name(&mut self) -> bool {
+        self.look_ahead(|p| {
+            p.next();
+            let is_symbol = p.is_word(b"Symbol") && p.peek() == T::Dot && p.is_flow_parser();
+            p.eat(T::Minus);
+            while p.is_literal_property_name() {
+                p.next();
+                if !p.eat(T::Dot) {
+                    break;
+                }
+            }
+            p.eat(T::CloseBracket)
+                && (is_symbol || {
+                    p.eat(T::Question);
+                    matches!(p.token(), T::OpenParen | T::LessThan)
+                })
+        })
     }
 
     fn flow_object_type_member(&mut self, body: Body) -> Member {
         let start = self.start();
-        let mut member = Member {
-            kind: MemberKind::Property,
-            key: PropKey::None,
-            flags: Flags::empty(),
-            ty: TypeNodeId::NONE,
-            init: ExprId::NONE,
-            func: FnId::NONE,
-            name_pos: start.pos,
-            start: start.pos,
-            loc: TextRange::default(),
-            modifiers: Span::EMPTY,
-        };
+        let mut member = empty_member(start.pos);
         let first_modifier = self.s.modifiers.len();
         self.flow_object_type_member_rest(body, start, &mut member);
+        member.modifiers = self.take_modifiers(first_modifier);
         // A method, accessor or call property can't have a variance.
-        let is_variance = |it: &Modifier| match it.kind {
-            ModifierKind::Keyword(flag) if flag.is_empty() => {
-                self.lx.src.get(it.pos as usize) == Some(&b'w')
-            }
-            ModifierKind::Keyword(flag) => {
-                flag.intersects(Flags::IN | Flags::OUT | Flags::READONLY)
-            }
-            ModifierKind::Decorator(_) => false,
-        };
-        let own_modifiers = self.s.modifiers.get(first_modifier..).unwrap_or_default();
         if member.func.is_some()
             && member.kind != MemberKind::IndexSignature
-            && own_modifiers.iter().any(is_variance)
+            && self.has_variance(member.modifiers)
         {
             self.fail();
         }
-        member.modifiers = self.take_modifiers(first_modifier);
         member.loc = TextRange {
             pos: start.full,
             end: self.prev_end(),
@@ -1030,25 +1216,39 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             }
             return;
         }
-        // `static` and `proto` are names before `:` and `?`. Before a method's parameters they're names too, except for
-        // `static` in `declare class`.
+        if body == Body::Class {
+            member.flags |= self.flow_member_modifier(&ACCESSIBILITY);
+        }
+        // `static` and `proto` are names before `:`, `?` and `=`. Before a method's parameters they're names too, except
+        // for `static` in `declare class`.
         let is_static = self.token() == T::Static;
         if is_static || self.is_word(b"proto") {
             let is_modifier = match self.peek() {
-                T::Colon | T::Question => false,
+                T::Colon | T::Question | T::Equals => false,
                 T::OpenParen | T::LessThan => body == Body::Class && is_static,
                 _ => true,
             };
-            if is_modifier && is_static {
-                member.flags |= Flags::STATIC;
-                self.modifier_token(Flags::STATIC);
-            } else if is_modifier {
-                self.modifier_token(Flags::empty());
+            if is_modifier {
+                member.flags |= modifier_flag(self.token());
+                self.modifier_token(modifier_flag(self.token()));
             }
         }
-        self.flow_variance_token();
+        if body == Body::Class {
+            // In any order.
+            let is_override = !self.flow_member_modifier(&[T::Override]).is_empty();
+            self.flow_member_modifier(&[T::Abstract]);
+            if !is_override {
+                self.flow_member_modifier(&[T::Override]);
+            }
+        }
+        // `+readonly [K in T]: V` has both.
+        self.flow_variance_sign();
+        self.flow_variance_keyword();
         match self.token() {
-            T::OpenBracket => return self.flow_bracketed_member(start, member),
+            T::PrivateIdentifier if body == Body::Class => return self.flow_property_name(member),
+            T::OpenBracket if !self.is_at_computed_name() => {
+                return self.flow_bracketed_member(start, member);
+            }
             T::OpenParen | T::LessThan => {
                 member.kind = MemberKind::CallSignature;
                 let kind = FnKind::CallSignature;
@@ -1067,7 +1267,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if matches!(self.token(), T::Get | T::Set)
             && !matches!(
                 self.peek(),
-                T::Colon | T::Question | T::OpenParen | T::LessThan
+                T::Colon | T::Question | T::OpenParen | T::LessThan | T::Equals
             )
         {
             (member.kind, fn_kind) = match self.token() {
@@ -1077,6 +1277,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.next();
         }
         self.flow_property_name(member);
+        if member.kind == MemberKind::Property && self.eat(T::Question) {
+            member.flags |= Flags::OPTIONAL;
+        }
         if member.kind != MemberKind::Property || matches!(self.token(), T::OpenParen | T::LessThan)
         {
             if member.kind == MemberKind::Property {
@@ -1088,14 +1291,18 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 self.flow_method_signature(fn_kind, flags, name, member.name_pos, start.pos);
             return;
         }
-        if self.eat(T::Question) {
-            member.flags |= Flags::OPTIONAL;
+        member.ty = self.type_annotation();
+        if body == Body::Class {
+            let cleared = ctx::TYPE | ctx::YIELD | ctx::AWAIT | ctx::DISALLOW_IN | ctx::TOP_LEVEL;
+            let saved = self.enter_context(0, cleared);
+            member.init = self.optional_initializer();
+            self.context = saved;
+        } else if member.ty.is_none() {
+            self.fail();
         }
-        self.expect(T::Colon);
-        member.ty = self.flow_type();
     }
 
-    /// `[[slot]]: T`, `[K]: V`, `[k: K]: V`, `[K in T]: V`, at the `[`.
+    /// `[[slot]]: T`, `[K]: V`, `[k: K]?: V`, `[K in T]: V`, at the `[`.
     fn flow_bracketed_member(&mut self, start: Start, member: &mut Member) {
         let bracket = self.pos();
         self.next();
@@ -1128,9 +1335,19 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return;
         }
         let base = self.s.params.len();
-        self.flow_function_type_parameter();
+        match self.is_at_label() {
+            true => self.flow_function_type_parameter(),
+            false => {
+                let start = self.start();
+                let ty = self.flow_type();
+                self.push_unnamed_parameter(start, ty, Flags::empty());
+            }
+        }
         let params = take_span!(self, params, base);
         self.expect(T::CloseBracket);
+        if self.eat(T::Question) {
+            member.flags |= Flags::OPTIONAL;
+        }
         self.expect(T::Colon);
         let ty = self.flow_type();
         member.kind = MemberKind::IndexSignature;
@@ -1152,12 +1369,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         });
     }
 
-    /// `[K in T]: V`, `[K in T]?: V`, at the `K`. `start` is the member's start.
+    /// `[K in T]: V`, `[K in T as U]?: V`, at the `K`. `start` is the member's start.
     fn flow_mapped_type_property(&mut self, start: u32) -> TypeNodeId {
         let (name, pos) = self.identifier_name();
         self.expect(T::In);
         let constraint = self.flow_type();
         let param_end = self.prev_end();
+        let name_ty = match self.eat(T::As) {
+            true => self.flow_type(),
+            false => TypeNodeId::NONE,
+        };
         self.expect(T::CloseBracket);
         let mut question_token = MappedToken::None;
         match self.token() {
@@ -1189,13 +1410,167 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         });
         let mapped = self.f.add_mapped(Mapped {
             param,
-            name_ty: TypeNodeId::NONE,
+            name_ty,
             ty,
             readonly_token: MappedToken::None,
             question_token,
             members: Span::EMPTY,
         });
         self.finish_type(TypeNodeKind::Mapped(mapped), start)
+    }
+
+    // ───────────────────────────── classes and functions ─────────────────────────────
+
+    /// Pushes the modifiers of a class member that TypeScript's grammar has left, and adds them to `flags`, which has
+    /// those on the stack from `base` on. `class`: the flags of the class.
+    pub(crate) fn flow_class_member_modifiers(
+        &mut self,
+        base: usize,
+        mut flags: Flags,
+        class: Flags,
+    ) -> Flags {
+        loop {
+            // A `Variance`.
+            if let Some(last) = self.s.modifiers.get(base..).and_then(|it| it.last())
+                && last.kind == ModifierKind::Keyword(Flags::READONLY)
+            {
+                self.finish_name(last.pos, self.prev_end());
+            }
+            if matches!(self.token(), T::Plus | T::Minus) {
+                flags |= self.flow_variance_sign();
+                if self.token() == T::Static && self.peek() == T::OpenBrace {
+                    self.fail();
+                }
+                return flags;
+            }
+            // At the end of a line the word is a field of JavaScript, which has no abstract classes.
+            let can_be_modifier = self.look_ahead(|p| {
+                let word = modifier_flag(p.token());
+                p.next();
+                let next = modifier_flag(p.token());
+                !(next == Flags::STATIC && p.peek() == T::OpenBrace)
+                    && (!p.newline_before()
+                        || class.contains(Flags::ABSTRACT)
+                            && p.is_flow_parser()
+                            && word.can_follow_in_flow(flags)
+                            && (next.is_empty()
+                                || next.can_follow_in_flow(flags | word)
+                                || !p.next_can_follow_modifier()))
+            });
+            if !can_be_modifier {
+                return flags;
+            }
+            let flag = self.flow_member_modifier(&MEMBER_MODIFIERS);
+            if flag.is_empty() {
+                return flags | self.flow_variance_keyword();
+            }
+            flags |= flag | self.modifiers(ModifiersOf::ClassMember);
+        }
+    }
+
+    /// `[k: K]?: V;` in a class that isn't a `declare class`, at the `[`.
+    pub(crate) fn flow_indexer_of_class(&mut self, start: Start, base: usize, flags: Flags) {
+        self.flow_reject_decorators(base);
+        let mut member = Member {
+            flags,
+            modifiers: self.take_modifiers(base),
+            ..empty_member(start.pos)
+        };
+        let saved = self.enter_context(ctx::TYPE, 0);
+        self.flow_bracketed_member(start, &mut member);
+        self.context = saved;
+        self.semicolon();
+        member.loc = TextRange {
+            pos: start.full,
+            end: self.prev_end(),
+        };
+        self.s.members.push(member);
+    }
+
+    /// `flow-parser` needs no `;` and no line break after more than a name: `a = await 0` is `a = await; 0`.
+    pub(crate) fn flow_property_ends_here(&self, member: &Member) -> bool {
+        (member.ty.is_some() || member.init.is_some() || member.flags.contains(Flags::OPTIONAL))
+            && !matches!(self.token(), T::OpenBracket | T::OpenParen)
+            && !self.has_context(ctx::AWAIT | ctx::YIELD)
+    }
+
+    /// `declared` are the flags of the modifiers of `member`.
+    pub(crate) fn flow_check_class_member(&mut self, member: &Member, declared: Flags) {
+        let of_the_other_kind = match member.func.is_some() {
+            true => VARIANCE | Flags::AMBIENT | Flags::ACCESSOR,
+            false => Flags::ASYNC,
+        };
+        if declared.intersects(of_the_other_kind | Flags::CONST | Flags::EXPORT)
+            || member.flags.contains(Flags::DEFINITE)
+                && declared.intersects(Flags::STATIC | Flags::ABSTRACT)
+        {
+            self.fail();
+        }
+        self.flow_check_definite_assignment(member.flags, member.ty, member.init);
+    }
+
+    /// `a!: T`
+    pub(crate) fn flow_check_definite_assignment(
+        &mut self,
+        flags: Flags,
+        ty: TypeNodeId,
+        init: ExprId,
+    ) {
+        if flags.contains(Flags::DEFINITE)
+            && (ty.is_none() || init.is_some() || flags.contains(Flags::AMBIENT))
+        {
+            self.fail();
+        }
+    }
+
+    /// Pushes the modifiers of a parameter on the modifier stack: `private readonly a`, `@a b`.
+    pub(crate) fn flow_parameter_modifiers(&mut self) -> Flags {
+        if self.token() == T::At {
+            while self.token() == T::At {
+                self.decorator();
+            }
+            return Flags::empty();
+        }
+        let flags = self.flow_member_modifier(&ACCESSIBILITY) | self.flow_variance_keyword();
+        if !flags.is_empty() && !self.is_binding_identifier() {
+            self.fail();
+        }
+        flags
+    }
+
+    /// True if a function can end after its signature.
+    pub(crate) fn flow_can_lack_body(&self, kind: FnKind, flags: Flags) -> bool {
+        let is_ambient = self.has_context(ctx::AMBIENT);
+        !flags.intersects(Flags::ASYNC | Flags::GENERATOR)
+            && match kind {
+                FnKind::Decl => is_ambient,
+                _ => {
+                    self.has_context(ctx::CLASS_MEMBER)
+                        && (is_ambient || flags.contains(Flags::ABSTRACT))
+                }
+            }
+    }
+
+    /// `export = function f(): T;` in an ambient context, at `function`.
+    pub(crate) fn flow_export_assignment_of_function(
+        &mut self,
+        start: Start,
+        modifiers: Span<ModifierId>,
+    ) -> StmtId {
+        let keyword = self.pos();
+        self.next();
+        let flags = match self.eat(T::Asterisk) {
+            true => Flags::GENERATOR,
+            false => Flags::empty(),
+        };
+        let (name, name_pos) = self.identifier();
+        let func = self.function_rest(FnKind::Decl, flags, name, name_pos, keyword);
+        self.f[func].kind = FnKind::Expr;
+        let expression = self.finish_expr(ExprKind::Fn(func), keyword);
+        if has_body(&self.f[func]) {
+            self.semicolon();
+        }
+        self.add_stmt(StmtKind::ExportAssign(expression), start, modifiers)
     }
 
     // ───────────────────────────── expressions ─────────────────────────────
@@ -1206,6 +1581,24 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let ty = self.flow_type();
         self.expect(T::CloseParen);
         self.finish_expr(ExprKind::As { expr, ty }, open)
+    }
+
+    /// At `abstract`. In `@abstract class A {}` it's a name.
+    pub(crate) fn flow_is_at_abstract_class_expression(&mut self) -> bool {
+        !self.has_context(ctx::DECORATOR)
+            && self.look_ahead(|p| {
+                p.next();
+                p.token() == T::Class && !p.newline_before()
+            })
+    }
+
+    /// `(<a />) < b`, at the operator. `flow-parser` takes it for the start of a second element.
+    pub(crate) fn flow_reject_adjacent_jsx_element(&mut self, left: ExprId) {
+        if let Some(ExprKind::Jsx(id)) = self.f.exprs.get(left.idx()).map(|it| it.kind)
+            && (self.f.jsx.get(id.idx())).is_some_and(|it| it.tag.is_some())
+        {
+            self.fail();
+        }
     }
 
     // ───────────────────────────── declarations ─────────────────────────────
@@ -1241,15 +1634,18 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         let word = match self.f.exprs.last() {
             Some(&Expr {
-                kind: ExprKind::Ident(word),
+                kind: ExprKind::Ident(_),
                 pos,
+                end,
                 ..
-            }) if pos == start.pos && expression.idx() + 1 == self.f.exprs.len() => word,
-            _ => Atom::NONE,
+            }) if pos == start.pos && expression.idx() + 1 == self.f.exprs.len() => {
+                self.lx.src.get(pos as usize..end as usize)
+            }
+            _ => None,
         };
         let base = self.s.modifiers.len();
         let is_before_word = self.flow_is_at_declaration_word();
-        let (flag, first) = match self.lx.text_of(word) {
+        let (flag, first) = match word.unwrap_or_default() {
             b"async" if is_before_word => (Flags::ASYNC, None),
             b"opaque" => (Flags::empty(), Some(b'o')),
             b"component" => (Flags::empty(), Some(b'c')),
@@ -1296,12 +1692,16 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         flags: Flags,
         first: Option<u8>,
     ) -> StmtId {
-        let is_ambient = flags.contains(Flags::AMBIENT) || self.has_context(ctx::AMBIENT);
+        if flags.contains(Flags::ASYNC) && matches!(first, Some(b'o' | b'r')) {
+            self.fail();
+        }
         match first {
             Some(b'o') => self.flow_opaque_type(start, base, flags),
             Some(b'c') => self.flow_component(start, base, flags),
             Some(b'r') => self.flow_record(start, base, flags),
-            _ if is_ambient => self.flow_declare_function_rest(start, base, flags),
+            _ if flags.contains(Flags::AMBIENT) => {
+                self.flow_declare_function_rest(start, base, flags)
+            }
             _ => {
                 let (name, name_pos) = self.identifier();
                 let fn_flags = flags & (Flags::EXPORT | Flags::DEFAULT | Flags::ASYNC);
@@ -1325,6 +1725,14 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// Called when the modifiers on the stack from `base` on, whose flags are `flags`, aren't all JavaScript modifiers.
     /// A `declare` before `export` belongs to the `export`, not to what's exported, so its flag is cleared.
     pub(crate) fn flow_declare_before_export(&mut self, base: usize, flags: Flags) {
+        let javascript = Flags::EXPORT | Flags::DEFAULT | Flags::ASYNC;
+        if !(javascript | Flags::AMBIENT | Flags::ABSTRACT | Flags::CONST).contains(flags)
+            || flags.contains(Flags::ASYNC)
+                && self.token() != T::Function
+                && !self.flow_is_at_declaration_word()
+        {
+            self.fail();
+        }
         if flags.contains(Flags::AMBIENT | Flags::EXPORT)
             && let Some(first) = self.s.modifiers.get_mut(base)
             && first.kind == ModifierKind::Keyword(Flags::AMBIENT)
@@ -1383,7 +1791,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let alias = self.f.add_alias(Alias {
             name,
             name_pos,
-            flags: flags | self.ambient(),
+            flags,
             type_params,
             ty,
             stmt: StmtId::NONE,
@@ -1419,18 +1827,17 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.s.ids.push(upper.0);
         }
         let extends = self.take_ids(bounds);
-        let other_heritage = match self.eat(T::Equals) {
-            true => {
-                let ty = self.flow_type();
-                self.f.list(&[ty])
-            }
-            false => IdList::EMPTY,
-        };
+        let mut other_heritage = IdList::EMPTY;
+        if self.token() == T::Equals || !flags.contains(Flags::AMBIENT) {
+            self.expect(T::Equals);
+            let ty = self.flow_type();
+            other_heritage = self.f.list(&[ty]);
+        }
         self.semicolon();
         let interface = Interface {
             name,
             name_pos,
-            flags: flags | self.ambient(),
+            flags,
             type_params,
             extends,
             other_heritage,
@@ -1453,7 +1860,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let interface = Interface {
             name,
             name_pos,
-            flags: flags | self.ambient(),
+            flags,
             type_params,
             extends,
             other_heritage: IdList::EMPTY,
@@ -1466,30 +1873,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `declare class A<T> extends B<T> mixins C implements D { }`, at `class`.
     pub(crate) fn flow_declare_class(&mut self, start: Start, base: usize, flags: Flags) -> StmtId {
         self.flow_reject_decorators(base);
-        if flags.contains(Flags::ABSTRACT) {
-            self.fail();
-        }
         self.next();
         let (name, name_pos) = self.identifier();
         let type_params = self.type_parameters();
-        let (mut extends, mut extends_args) = (ExprId::NONE, IdList::EMPTY);
-        if self.eat(T::Extends) {
-            let first = self.pos();
-            loop {
-                let (name, name_pos, end) = self.word();
-                let kind = match extends.is_none() {
-                    true => ExprKind::Ident(name),
-                    false => self.f.dot((extends, Chain::No), (name, name_pos), end),
-                };
-                extends = self.add_expr(kind, first, end);
-                if !self.eat(T::Dot) {
-                    break;
-                }
-            }
-            if self.token() == T::LessThan {
-                extends_args = self.flow_type_arguments();
-            }
-        }
+        let (extends, extends_args) = match self.eat(T::Extends) {
+            true => self.flow_base_of_declared_class(),
+            false => (ExprId::NONE, IdList::EMPTY),
+        };
         let mut other_implements = IdList::EMPTY;
         if self.is_word(b"mixins") {
             self.next();
@@ -1504,7 +1894,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let class = self.f.add_class(Class {
             name,
             name_pos,
-            flags: Flags::AMBIENT | flags & (Flags::EXPORT | Flags::DEFAULT),
+            flags: flags & (Flags::AMBIENT | Flags::ABSTRACT | Flags::EXPORT | Flags::DEFAULT),
             type_params,
             extends,
             extends_args,
@@ -1517,6 +1907,62 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             modifiers,
         });
         self.add_stmt(StmtKind::Class(class), start, modifiers)
+    }
+
+    /// `A.B<C>`, `a.b<C>(D<E>)` after the `extends` of a `declare class`. Returns the type arguments separately, unless
+    /// it's a call.
+    fn flow_base_of_declared_class(&mut self) -> (ExprId, IdList<TypeNodeId>) {
+        if self.is_too_deep() {
+            return (ExprId::NONE, IdList::EMPTY);
+        }
+        let start = self.pos();
+        let mut base = ExprId::NONE;
+        loop {
+            let (name, name_pos, end) = self.word();
+            let kind = match base.is_none() {
+                true => ExprKind::Ident(name),
+                false => self.f.dot((base, Chain::No), (name, name_pos), end),
+            };
+            base = self.add_expr(kind, start, end);
+            if !self.eat(T::Dot) {
+                break;
+            }
+        }
+        let is_before_type_args = self.token() == T::LessThan;
+        let type_args = match is_before_type_args {
+            true => self.flow_type_arguments(),
+            false => IdList::EMPTY,
+        };
+        if is_before_type_args
+            && type_args.is_empty()
+            && matches!(self.token(), T::OpenParen | T::CloseParen)
+        {
+            self.fail();
+        }
+        if !self.eat(T::OpenParen) {
+            return (base, type_args);
+        }
+        let argument_start = self.pos();
+        let (mut argument, instantiation_args) = self.flow_base_of_declared_class();
+        if (self.f.exprs.get(argument.idx())).is_some_and(|it| it.end < self.prev_end()) {
+            let kind = ExprKind::Instantiation {
+                expr: argument,
+                type_args: self.f.store_list(instantiation_args),
+            };
+            argument = self.finish_expr(kind, argument_start);
+        }
+        let close_pos = self.pos();
+        self.expect(T::CloseParen);
+        let call = Call {
+            callee: base,
+            args: self.f.list(&[argument]),
+            type_args: self.f.store_list(type_args),
+            close_pos,
+            chain: Chain::No,
+            is_pure: false,
+        };
+        let call = self.f.add_call(call);
+        (self.finish_expr(ExprKind::Call(call), start), IdList::EMPTY)
     }
 
     /// `declare function f<T>(A, b: B): C %checks(e);`, at `function`.
@@ -1608,13 +2054,18 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         while self.is_in_list(T::CloseBrace) {
             let member = self.start();
             let (mut name, mut init) = (Atom::NONE, ExprId::NONE);
-            if !self.eat(T::DotDotDot) {
+            let mut name_kind = NameKind::Identifier;
+            if self.token() == T::String {
+                (name, name_kind) = (self.lx.atom, NameKind::StringLiteral);
+                self.next_after_string();
+                init = self.optional_initializer();
+            } else if !self.eat(T::DotDotDot) {
                 (name, _) = self.identifier_name();
                 init = self.optional_initializer();
             }
             self.s.enum_members.push(EnumMember {
                 name,
-                name_kind: NameKind::Identifier,
+                name_kind,
                 computed_name: ExprId::NONE,
                 init,
                 pos: member.pos,
@@ -1632,7 +2083,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         let declaration = self.f.add_enum(Enum {
             name,
             name_pos,
-            flags: self.ambient() | flags & Flags::EXPORT,
+            flags: flags & (Flags::AMBIENT | Flags::CONST | Flags::EXPORT),
             members,
             stmt: StmtId::NONE,
         });
@@ -1646,14 +2097,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
 
     /// `component A<T>(a: B, 'c' as d: E = 1, ...f: G) renders H { }`, at the name.
     fn flow_component(&mut self, start: Start, base: usize, flags: Flags) -> StmtId {
-        let is_ambient = flags.contains(Flags::AMBIENT) || self.has_context(ctx::AMBIENT);
+        let is_declared = flags.contains(Flags::AMBIENT);
         let (name, name_pos) = self.identifier();
         let type_params = self.type_parameters();
         let anchor = self.pos();
-        let params = match is_ambient {
-            true => self.flow_component_type_parameters(),
-            false => self.flow_component_parameters(),
-        };
+        let params = self.flow_component_parameters(is_declared);
         let ret = match self.is_word(b"renders") {
             true => self.flow_renders_type(PartOf::Declaration),
             false => TypeNodeId::NONE,
@@ -1662,9 +2110,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true => ctx::AWAIT,
             false => 0,
         };
-        // In an ambient context, such as a `.js.flow` file, it has no body either.
         let (body, open) = match self.token() {
-            T::OpenBrace if !is_ambient => self.function_block(context, Prologue::Directives),
+            T::OpenBrace if !is_declared => self.function_block(context, Prologue::Directives),
             _ => {
                 self.semicolon();
                 (FnBody::None, 0)
@@ -1694,13 +2141,25 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.add_stmt(StmtKind::Fn(func), start, modifiers)
     }
 
-    /// Parses the parameters of a component with a body, at the `(`.
-    fn flow_component_parameters(&mut self) -> Span<ParamId> {
+    /// Parses the parameters of a component declaration, at the `(`.
+    fn flow_component_parameters(&mut self, is_declared: bool) -> Span<ParamId> {
         self.expect(T::OpenParen);
         let base = self.s.params.len();
         while self.is_in_list(T::CloseParen) {
             let start = self.start();
             let mut flags = Flags::empty();
+            // Hermes has those of a component type here: `...A<B>`, `'a': B`, `in: B`.
+            if is_declared
+                && (matches!(self.token(), T::DotDotDot | T::String)
+                    || self.token().is_reserved_word())
+                && self.peek() != T::As
+            {
+                self.flow_component_type_parameter();
+                match self.eat(T::Comma) {
+                    true => continue,
+                    false => break,
+                }
+            }
             if self.eat(T::DotDotDot) {
                 flags |= Flags::REST;
             } else if self.token() == T::String || self.peek() == T::As {
@@ -1733,33 +2192,34 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         take_span!(self, params, base)
     }
 
-    /// Parses the parameters of a component type or a `declare component`, at the `(`: `a: A`, `'b'?: B`, `...C`,
-    /// `...c: C`.
+    /// Parses the parameters of a component type, at the `(`.
     fn flow_component_type_parameters(&mut self) -> Span<ParamId> {
         self.expect(T::OpenParen);
         let base = self.s.params.len();
-        let saved = self.enter_context(ctx::TYPE, 0);
         while self.is_in_list(T::CloseParen) {
-            if self.token() != T::String {
-                self.flow_function_type_parameter();
-            } else {
-                let start = self.start();
-                self.next();
-                let flags = match self.eat(T::Question) {
-                    true => Flags::OPTIONAL,
-                    false => Flags::empty(),
-                };
-                self.expect(T::Colon);
-                let ty = self.flow_type();
-                self.push_unnamed_parameter(start, ty, flags);
-            }
+            self.flow_component_type_parameter();
             if !self.eat(T::Comma) {
                 break;
             }
         }
-        self.context = saved;
         self.expect(T::CloseParen);
         take_span!(self, params, base)
+    }
+
+    /// `a: A`, `'b'?: B`, `...C`, `...c: C`
+    fn flow_component_type_parameter(&mut self) {
+        if self.token() != T::String {
+            return self.flow_function_type_parameter();
+        }
+        let start = self.start();
+        self.next();
+        let flags = match self.eat(T::Question) {
+            true => Flags::OPTIONAL,
+            false => Flags::empty(),
+        };
+        self.expect(T::Colon);
+        let ty = self.flow_type();
+        self.push_unnamed_parameter(start, ty, flags);
     }
 
     /// `component<T>(a: A, ...B) renders C`

@@ -187,8 +187,9 @@ struct Group {
     needs_init: Vec<u32>,
     provides_init: Vec<u32>,
     /// Position in a topological order of the live groups' static imports
-    /// (importer before imported).
-    topo: u32,
+    /// (importer before imported). `number_topologically` leaves the labels
+    /// far apart so `move_after` can put a group between two others.
+    topo: u64,
     /// `Some(target)` once folded into another group.
     merged_into: Option<usize>,
     /// ... by rule 2, which checked `needs_init` against the target.
@@ -297,6 +298,15 @@ struct Scratch {
     /// `candidate` plus the side-effect-free groups the target's extra entries
     /// would start loading.
     newly_loaded: Vec<usize>,
+    /// The groups `move_after` moves.
+    moved: Vec<usize>,
+    /// Per group, how many labels after its `topo` no live group uses. Empty
+    /// from a numbering until the first `move_after`.
+    room: Vec<u64>,
+    /// The `topo` and `room` that `trade_labels` shares out.
+    labels: Vec<(u64, u64)>,
+    /// Calls of `trade_labels`, for the log.
+    trades: usize,
 }
 
 impl Scratch {
@@ -354,9 +364,15 @@ fn inits_provided(
 /// groups' imports already form a cycle, which `entry_bits` cannot produce (an
 /// importer's key is a subset of the imported file's); `reaches` would then
 /// prune wrongly, so rule 2 stops.
-fn number_topologically(groups: &mut [Group], indegree: &mut Vec<u32>) -> bool {
+fn number_topologically(
+    groups: &mut [Group],
+    indegree: &mut Vec<u32>,
+    scratch: &mut Scratch,
+) -> bool {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
+    let spacing = topo_spacing(groups.len());
+    scratch.room.clear();
     indegree.clear();
     indegree.resize(groups.len(), 0);
     for g in 0..groups.len() {
@@ -376,10 +392,10 @@ fn number_topologically(groups: &mut [Group], indegree: &mut Vec<u32>) -> bool {
             ready.push(Reverse((groups[g].loaded_count, g)));
         }
     }
-    let mut next = 0u32;
+    let mut next = 0u64;
     while let Some(Reverse((_, g))) = ready.pop() {
+        next += spacing;
         groups[g].topo = next;
-        next += 1;
         for i in 0..groups[g].deps.len() {
             let d = resolve(groups, groups[g].deps[i]);
             if d == g {
@@ -394,6 +410,145 @@ fn number_topologically(groups: &mut [Group], indegree: &mut Vec<u32>) -> bool {
     let acyclic = (0..groups.len()).all(|g| groups[g].merged_into.is_some() || indegree[g] == 0);
     debug_assert!(acyclic, "static import cycle between chunks");
     acyclic
+}
+
+/// The distance between the labels `number_topologically` hands out.
+fn topo_spacing(group_count: usize) -> u64 {
+    u64::MAX / (group_count as u64 + 1)
+}
+
+/// `move_after` takes 1/256 of the labels that are free after the group it
+/// moves others after, and each group it places keeps that many free after
+/// itself. So thousands of moves after one group find free labels. A chain of
+/// moves, each after a group the move before placed, uses them up after
+/// `topo_spacing(n).ilog2() / MOVE_SHARE_SHIFT` moves, about seven.
+const MOVE_SHARE_SHIFT: u32 = 8;
+/// A move of many groups takes at most half of the free labels.
+const MOVE_MAX_SHARE: u64 = 2;
+
+/// Repairs `topo` after a fold gave `pivot` an import of, or an importer an
+/// import of, the groups in `scratch.moved`, which sort before `pivot`: they
+/// and whatever they import that sorts before `pivot` move to just after it,
+/// in the order they had. Nothing else moves, so the work is bounded by the
+/// groups that were out of place and not by the graph. Where the labels
+/// after `pivot` are used up, `trade_labels` reorders without new ones.
+/// False if the new import closed a cycle, which `reaches` ruled out.
+fn move_after(groups: &mut [Group], pivot: usize, scratch: &mut Scratch) -> bool {
+    let bound = groups[pivot].topo;
+    let epoch = scratch.next_epoch();
+    let Scratch {
+        visited,
+        moved,
+        room,
+        ..
+    } = &mut *scratch;
+    moved.retain(|&g| core::mem::replace(&mut visited[g], epoch) != epoch);
+    let mut next = 0;
+    while let Some(&g) = moved.get(next) {
+        next += 1;
+        for &d in &groups[g].deps {
+            let d = resolve(groups, d);
+            if d == pivot {
+                return false;
+            }
+            if groups[d].topo < bound && core::mem::replace(&mut visited[d], epoch) != epoch {
+                moved.push(d);
+            }
+        }
+    }
+    moved.sort_by_number(|&g| groups[g].topo);
+    if room.is_empty() {
+        room.resize(groups.len(), topo_spacing(groups.len()) - 1);
+    }
+    let free = room[pivot];
+    let count = moved.len() as u64;
+    let step = (free / (MOVE_MAX_SHARE * count)).min((free >> MOVE_SHARE_SHIFT).max(1));
+    if step == 0 {
+        trade_labels(groups, pivot, scratch);
+        return true;
+    }
+    // Everything a moved group imports and leaves behind already sorts after
+    // `pivot`'s free labels, groups that moved here before included, so the
+    // block takes the top of them.
+    let first = bound + (free - step * count) + 1;
+    for (i, &g) in moved.iter().enumerate() {
+        groups[g].topo = first + step * i as u64;
+        room[g] = step - 1;
+    }
+    room[pivot] = free - step * count;
+    if cfg!(debug_assertions) {
+        for &g in moved.iter() {
+            debug_assert_topo_between_edges(groups, g);
+        }
+    }
+    true
+}
+
+/// `move_after` when `pivot` has too few free labels after it: `pivot`, what
+/// imports it from after the first of `scratch.moved`, and the moved groups
+/// share out the labels they hold, the importers first (Pearce and Kelly, "A
+/// Dynamic Topological Sort Algorithm for Directed Acyclic Graphs"). The work
+/// is bounded by those groups. `scratch.moved` is sorted. None of it imports
+/// `pivot`, so no importer of `pivot` is in it.
+fn trade_labels(groups: &mut [Group], pivot: usize, scratch: &mut Scratch) {
+    scratch.trades += 1;
+    let epoch = scratch.next_epoch();
+    let Scratch {
+        visited,
+        stack,
+        moved,
+        room,
+        labels,
+        ..
+    } = scratch;
+    let after = groups[moved[0]].topo;
+    stack.clear();
+    stack.push(pivot);
+    visited[pivot] = epoch;
+    let mut next = 0;
+    while let Some(&g) = stack.get(next) {
+        next += 1;
+        for &importer in &groups[g].importers {
+            let importer = resolve(groups, importer);
+            if importer != g
+                && groups[importer].topo > after
+                && core::mem::replace(&mut visited[importer], epoch) != epoch
+            {
+                stack.push(importer);
+            }
+        }
+    }
+    stack.sort_by_number(|&g| groups[g].topo);
+    labels.clear();
+    labels.extend(
+        stack
+            .iter()
+            .chain(moved.iter())
+            .map(|&g| (groups[g].topo, room[g])),
+    );
+    labels.sort_by_number(|&(topo, _)| topo);
+    // Free labels follow the label they come after, not the group.
+    for (&g, &(topo, free)) in stack.iter().chain(moved.iter()).zip(labels.iter()) {
+        groups[g].topo = topo;
+        room[g] = free;
+    }
+    if cfg!(debug_assertions) {
+        for &g in stack.iter().chain(moved.iter()) {
+            debug_assert_topo_between_edges(groups, g);
+        }
+    }
+}
+
+fn debug_assert_topo_between_edges(groups: &[Group], g: usize) {
+    for (list, importers) in [(&groups[g].importers, true), (&groups[g].deps, false)] {
+        for &other in list {
+            let other = resolve(groups, other);
+            debug_assert!(
+                other == g || (groups[other].topo < groups[g].topo) == importers,
+                "topo is not an order of the chunks' imports"
+            );
+        }
+    }
 }
 
 /// Walks `candidate`'s dependencies: each must already be loaded wherever
@@ -1331,8 +1486,13 @@ pub(crate) fn merge_small_chunks(
         epoch: 0,
         stack: Vec::new(),
         newly_loaded: Vec::new(),
+        moved: Vec::new(),
+        room: Vec::new(),
+        labels: Vec::new(),
+        trades: 0,
     };
     let mut indegree: Vec<u32> = Vec::new();
+    let (mut numberings, mut repairs, mut repair_moves) = (0usize, 0usize, 0usize);
     let mut by_preference: Vec<(u32, core::cmp::Reverse<u64>, usize)> =
         Vec::with_capacity(group_count);
     // See `Group::checked_at`.
@@ -1366,7 +1526,8 @@ pub(crate) fn merge_small_chunks(
                 groups_by_entry[entry_id].push(group_index)
             });
         }
-        if !number_topologically(groups, &mut indegree) {
+        numberings += 1;
+        if !number_topologically(groups, &mut indegree, &mut scratch) {
             break;
         }
         let max_headroom = budget.headroom.iter().copied().max().unwrap_or(0);
@@ -1566,27 +1727,66 @@ pub(crate) fn merge_small_chunks(
                 groups[target].bits.set_union(&candidate_bits);
             }
             // Keep `topo` an order of the import graph: the target takes over
-            // the candidate's edges, which is only certainly fine where it
+            // the candidate's edges, which is fine as it is where the target
             // sat between the candidate's importers and dependencies already.
+            // Otherwise either the target moves after the last importer, or
+            // the dependencies before it move after it. Never both: an
+            // importer sorts before the candidate's dependencies.
             let topo = groups[target].topo;
-            let out_of_order = |list: &[usize], before: bool| {
-                list.iter()
-                    .map(|&g| resolve(groups, g))
-                    .any(|g| g != target && g != candidate && (groups[g].topo < topo) != before)
+            let other_live = |&g: &usize| {
+                let g = resolve(groups, g);
+                (g != target && g != candidate).then_some(g)
             };
-            let renumber = out_of_order(&groups[candidate].importers, true)
-                || out_of_order(&groups[candidate].deps, false);
+            let last_importer = groups[candidate]
+                .importers
+                .iter()
+                .filter_map(other_live)
+                .filter(|&g| groups[g].topo > topo)
+                .max_by_key(|&g| groups[g].topo);
+            scratch.moved.clear();
+            scratch.moved.extend(
+                groups[candidate]
+                    .deps
+                    .iter()
+                    .filter_map(other_live)
+                    .filter(|&g| groups[g].topo < topo),
+            );
             fold(groups, candidate, target);
             groups[candidate].hoisted = true;
             folded_pure += 1;
             progressed = true;
-            if renumber && !number_topologically(groups, &mut indegree) {
+            let pivot = match last_importer {
+                None if scratch.moved.is_empty() => continue,
+                None => Some(target),
+                Some(importer) if scratch.moved.is_empty() => {
+                    scratch.moved.push(target);
+                    Some(importer)
+                }
+                Some(_) => {
+                    debug_assert!(false, "an importer sorts before its imports' imports");
+                    None
+                }
+            };
+            if pivot.is_some_and(|pivot| move_after(groups, pivot, &mut scratch)) {
+                repairs += 1;
+                repair_moves += scratch.moved.len();
+                continue;
+            }
+            numberings += 1;
+            if !number_topologically(groups, &mut indegree, &mut scratch) {
                 progressed = false;
                 break;
             }
         }
         if !progressed {
             break;
+        }
+        if cfg!(debug_assertions) {
+            for g in 0..group_count {
+                if groups[g].merged_into.is_none() {
+                    debug_assert_topo_between_edges(groups, g);
+                }
+            }
         }
     }
     // The `init_x()` / `require_x()` calls of a file rule 2 moved were shown
@@ -1611,8 +1811,15 @@ pub(crate) fn merge_small_chunks(
 
     rekey_files(this, group_of_file, groups)?;
     debug!(
-        "mergeSmallChunks: {} chunks folded into chunks with the same load conditions, {} side-effect-free chunks folded into a superset in {} passes (min size {} bytes)",
-        folded_same, folded_pure, passes, min_chunk_size
+        "mergeSmallChunks: {} chunks folded into chunks with the same load conditions, {} side-effect-free chunks folded into a superset in {} passes (min size {} bytes), chunks ordered {} times, {} chunks moved in the order by {} folds, {} without free labels",
+        folded_same,
+        folded_pure,
+        passes,
+        min_chunk_size,
+        numberings,
+        repair_moves,
+        repairs,
+        scratch.trades
     );
     Ok(())
 }

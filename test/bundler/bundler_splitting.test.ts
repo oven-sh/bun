@@ -5076,6 +5076,273 @@ describe("bundler", () => {
     });
   });
 
+  // https://github.com/oven-sh/bun/issues/51593
+  // While --min-chunk-size folds chunks it keeps them in an order of their imports, which is how it tells that a
+  // fold would close an import cycle. A fold can leave chunks on the wrong side of the chunk that took it. Those
+  // move to the right side and the rest of the order stays as it is, where every such fold used to order all of
+  // the chunks again.
+  describe("splitting/MinChunkSizeChunkOrder", () => {
+    type Input = {
+      files: Record<string, string>;
+      entrypoints: string[];
+      target?: string;
+      minChunkSize?: number;
+      rounds?: number;
+    };
+    const buildScript = /* js */ `
+      import input from "./input.json";
+      const { files, entrypoints, target, minChunkSize = 16384, rounds = 1 } = input;
+      const result = { outputs: {}, cpu: {}, shared: [] };
+      for (let round = 0; round < rounds; round++) {
+        for (const [name, min] of [["unfolded", 0], ["folded", minChunkSize]]) {
+          const start = process.cpuUsage();
+          const build = await Bun.build({ entrypoints, files, target, splitting: true, minChunkSize: min });
+          const { user, system } = process.cpuUsage(start);
+          result.cpu[name] = Math.min(result.cpu[name] ?? Infinity, user + system);
+          result.outputs[name] = build.outputs.length;
+          if (min && build.outputs.length < 100) {
+            // The chunks with more than one module. A module is known by the "f_<id>" or "S_<id>" it defines.
+            const sources = await Promise.all(build.outputs.map(output => output.text()));
+            result.shared = sources
+              .map(source => [...new Set(source.matchAll(/(?:function f_|globalThis\\.S_)(\\d+)/g).map(m => +m[1]))])
+              .filter(ids => ids.length > 1)
+              .map(ids => ids.sort((a, b) => a - b).join(" "))
+              .sort();
+          }
+        }
+      }
+      console.log(JSON.stringify(result));
+    `;
+    // Builds without and with folding in a child process. A debug build also reports how the order was kept:
+    // how often all of the chunks were ordered, how many chunks moved after how many folds, and how many of
+    // those folds found no free place in the order and made the chunks trade places.
+    async function build(input: Input) {
+      using dir = tempDir("splitting-chunk-order", { "build.js": buildScript, "input.json": JSON.stringify(input) });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build.js"],
+        env: isDebug ? { ...bunEnv, BUN_DEBUG_LinkerCtx: "1" } : bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const result = stdout.match(/^\{"outputs".*$/m)?.[0];
+      if (!result) throw new Error(`no result\nstdout:\n${stdout.slice(-2000)}\nstderr:\n${stderr.slice(-2000)}`);
+      const order = (stdout + stderr).match(
+        /in (\d+) passes \(min size \d+ bytes\), chunks ordered (\d+) times, (\d+) chunks moved in the order by (\d+) folds, (\d+) without free labels/,
+      );
+      expect(exitCode).toBe(0);
+      return {
+        ...(JSON.parse(result) as Record<"outputs" | "cpu", Record<"unfolded" | "folded", number>> & {
+          shared: string[];
+        }),
+        order: order && {
+          orderedOncePerPass: order[1] === order[2],
+          moved: +order[3],
+          folds: +order[4],
+          traded: +order[5],
+        },
+      };
+    }
+
+    // The graph of the issue, with exports that are used so that the folded chunks have code: every route
+    // imports two small modules, and each of those two smaller ones.
+    function manyRoutes(count: number): Input {
+      const files: Record<string, string> = { "/index.js": "" };
+      for (let i = 0; i < count; i++) {
+        files["/index.js"] += `import("./p${i}.js");`;
+        files[`/p${i}.js`] =
+          `import { m as a } from "./m${i}.js"; import { m as b } from "./m${(i + 1) % count}.js"; console.log(a, b);`;
+        files[`/m${i}.js`] =
+          `import { h as a } from "./h${i >> 1}.js"; import { h as b } from "./h${((i * 3) % count) >> 1}.js"; export const m = () => [a, b];`;
+        files[`/h${i >> 1}.js`] = `export const h = () => ${i >> 1};`;
+      }
+      return { files, entrypoints: ["/index.js"] };
+    }
+
+    // The order is reported by a debug log, which release builds do not have.
+    test.skipIf(!isDebug)("the chunks are ordered once per pass, not once per fold", async () => {
+      const { outputs, order } = await build(manyRoutes(1000));
+      expect({ outputs, order }).toEqual({
+        outputs: { unfolded: 2501, folded: 2278 },
+        order: { orderedOncePerPass: true, moved: 210, folds: 176, traded: 0 },
+      });
+    });
+
+    // Ordering all of the chunks after a fold made the build with folding take 1.8 times the CPU time of the
+    // build without. It takes 0.9 times as much: it writes fewer chunks. A debug build is too slow for this
+    // many routes, and has the test above.
+    test.skipIf(isDebug || isASAN)("folding does not slow down a build of many routes", async () => {
+      const { outputs, cpu } = await build({ ...manyRoutes(4000), rounds: 3 });
+      expect(outputs).toEqual({ unfolded: 10001, folded: 7101 });
+      const clockTicks = 50_000;
+      expect(cpu.folded).toBeLessThan(cpu.unfolded * 1.3 + clockTicks);
+    });
+
+    const pad = (source: string, size: number) =>
+      size > source.length + 4 ? source + "/*" + Buffer.alloc(size - source.length - 4, "x") + "*/" : source;
+    const imports = (ids: number[]) => ids.map(id => `import { f_${id} } from "./m_${id}.js";\n`).join("");
+    type Module = (id: number) => string;
+    // A module with a side effect: it statically imports `statics` and can `import()` each of `loads`.
+    const page =
+      (statics: number[], { loads = [] as number[], size = 0 } = {}): Module =>
+      id => {
+        const items = [...statics.map(i => `f_${i}`), ...loads.map(i => `() => import("./m_${i}.js")`)];
+        return pad(`${imports(statics)}globalThis.S_${id} = [${items.join(", ")}];\n`, size);
+      };
+    // A module without one.
+    const lib =
+      (statics: number[], { size = 0 } = {}): Module =>
+      id =>
+        pad(
+          `${imports(statics)}export function f_${id}() { return [${statics.map(i => `f_${i}`).join(", ")}]; }\n`,
+          size,
+        );
+    const libWithEffect =
+      ({ size = 0 } = {}): Module =>
+      id =>
+        pad(`globalThis.S_${id} = [];\nexport function f_${id}() { return ${id}; }\n`, size);
+
+    // D_0 .. D_n are as large as the smallest chunk that stays, and c_k is small and imports D_k. Two entry
+    // points import c_k and D_(k-1), so c_k folds into the chunk of D_(k-1), and D_k has to move after that
+    // chunk. Each fold is into the chunk that the fold before moved.
+    function foldsIntoTheChunkMovedLast(n: number) {
+      const D = (k: number) => 1 + k;
+      const c = (k: number) => n + 1 + k;
+      const modules: Module[] = [libWithEffect({ size: 64 * (n + 2) * 550 })];
+      for (let k = 0; k <= n; k++) modules[D(k)] = lib([], { size: 400 + 2 * (n - k) });
+      for (let k = 1; k <= n; k++) modules[c(k)] = lib([D(k)]);
+      const entrypoints: string[] = [];
+      const entry = (statics: number[]) => {
+        entrypoints.push(`/m_${modules.length}.js`);
+        modules.push(page(statics));
+      };
+      const ks = Array.from({ length: n + 1 }, (_, k) => k);
+      entry([0, ...ks.map(D).reverse(), ...ks.slice(1).map(c)]);
+      for (const k of ks) for (const _ of "PQ") entry([0, D(Math.max(k - 1, 0)), ...(k ? [c(k)] : [])]);
+      return { modules, entrypoints, minChunkSize: 300 };
+    }
+
+    // `shared` is the chunks with more than one module. A release build tells a wrong order only by a fold that
+    // should not happen: the first case has one. The others are for a debug build, which asserts after every
+    // move that the chunks are in an order of their imports, and `order` shows that the case still gets there.
+    test.each<{
+      name: string;
+      modules: Module[];
+      entrypoints?: string[];
+      minChunkSize?: number;
+      shared: string[];
+      order: { moved: number; folds: number; traded: number };
+    }>([
+      {
+        // Two folds leave a chunk that the folded chunk imports before the chunk that took the fold. With the
+        // order left like that, m_7 would fold into m_11's chunk, and that chunk and the chunk of m_9 and m_10
+        // would import each other.
+        name: "what a folded chunk imports moves after the chunk that took it",
+        modules: [
+          page([], { loads: [1, 2, 3, 4, 6], size: 43154 }),
+          page([8, 7]),
+          page([14]),
+          page([10, 9], { loads: [5] }),
+          page([11]),
+          page([7]),
+          page([12]),
+          lib([9]),
+          lib([10]),
+          lib([12]),
+          lib([11]),
+          lib([]),
+          lib([13]),
+          lib([14]),
+          lib([]),
+        ],
+        shared: ["1 8", "7 9 10 11 12 13 14"],
+        order: { moved: 2, folds: 2, traded: 0 },
+      },
+      {
+        // One fold here goes into a chunk that is ordered before a chunk that imports the folded one.
+        name: "a chunk that takes a fold moves after what imports the folded chunk",
+        modules: [
+          page([], { loads: [1, 2, 3, 4, 5, 13, 14] }),
+          page([6, 7, 9, 10, 12], { size: 40215 }),
+          page([8, 9, 12], { size: 40138 }),
+          page([9, 12, 15, 16, 17], { size: 40221 }),
+          page([7, 8, 9, 11]),
+          page([6, 10, 8, 11, 12]),
+          lib([]),
+          lib([8]),
+          lib([]),
+          lib([]),
+          lib([11]),
+          lib([]),
+          lib([]),
+          page([15, 17], { size: 40105 }),
+          page([16, 17], { size: 40105 }),
+          libWithEffect(),
+          libWithEffect(),
+          libWithEffect(),
+        ],
+        shared: ["6 10 12", "7 9", "8 11"],
+        order: { moved: 3, folds: 3, traded: 0 },
+      },
+      {
+        // m_7 folds into m_8's chunk. It imports m_9 and m_10, and m_9 imports m_10: both move, m_9 first.
+        name: "chunks that move together keep their order",
+        modules: [
+          page([], { loads: [1, 2, 3, 4, 5, 6] }),
+          page([7, 8]),
+          page([7, 8]),
+          page([9]),
+          page([8], { size: 43000 }),
+          page([10]),
+          page([8], { size: 43000 }),
+          lib([9, 10]),
+          lib([]),
+          lib([10]),
+          lib([]),
+        ],
+        shared: ["7 8"],
+        order: { moved: 2, folds: 1, traded: 0 },
+      },
+      {
+        // m_9 and m_10 fold into m_13's chunk, one after the other. The first fold moves m_12 after that chunk
+        // and the second moves m_11, which imports m_12.
+        name: "a chunk moves to before the chunks that moved earlier and that it imports",
+        modules: [
+          page([], { loads: [1, 2, 3, 4, 5, 6, 7, 8] }),
+          page([9, 10, 13], { size: 40000 }),
+          page([9, 13], { size: 40000 }),
+          page([10, 13], { size: 40000 }),
+          page([11]),
+          page([12]),
+          page([13], { size: 40000 }),
+          page([13], { size: 40000 }),
+          page([13], { size: 40000 }),
+          lib([12]),
+          lib([11]),
+          lib([12]),
+          lib([]),
+          libWithEffect(),
+        ],
+        shared: ["9 10 13"],
+        order: { moved: 2, folds: 2, traded: 0 },
+      },
+      {
+        // After about seven such folds there is no free place left after the chunk that moved last, and the
+        // chunks trade places.
+        name: "chunks trade places where there is no free place in the order",
+        ...foldsIntoTheChunkMovedLast(12),
+        shared: ["1 14", "10 23", "11 24", "13 25", "2 15", "3 16", "4 17", "5 18", "6 19", "7 20", "8 21", "9 22"],
+        order: { moved: 11, folds: 11, traded: 3 },
+      },
+    ])("$name", async ({ modules, entrypoints = ["/m_0.js"], minChunkSize, shared, order }) => {
+      const files = Object.fromEntries(modules.map((source, id) => [`/m_${id}.js`, source(id)]));
+      const result = await build({ files, entrypoints, target: "bun", minChunkSize });
+      expect(result.shared).toEqual(shared);
+      if (isDebug) expect(result.order).toEqual({ orderedOncePerPass: true, ...order });
+    });
+  });
+
   // shared.js exports the first `x`, which the parser links to the second. A chunk
   // that imports it finds the bundle-wide name (`x2` here) through that link.
   itBundled("splitting/CrossChunkNameOfRedeclaredExport", {

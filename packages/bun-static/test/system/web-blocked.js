@@ -13,7 +13,7 @@ const post = (url, body = "abc") => fetch(url, { method: "POST", body, tls }).th
 if (process.env.LAST_URL) (post(process.env.LAST_URL), compute(1000), process.exit());
 
 const peer = Bun.spawn([process.env.PLAIN_BUN, `${process.env.PEERS}/impatient.js`], { stdin: "pipe" });
-const [plain, secure] = JSON.parse(Buffer.from((await peer.stdout.getReader().read()).value));
+const [plain, secure, eager] = JSON.parse(Buffer.from((await peer.stdout.getReader().read()).value));
 const inChild = stdio => file =>
   Bun.spawnSync(["sh", "-c", 'until [ -e "$0" ]; do sleep 0.01; done', file], { stdio, timeout: 2e4 });
 const inSteps = sleep => file => {
@@ -51,6 +51,12 @@ if (address === "127.0.0.1") {
   const text = post(`http://${os.hostname()}:${plain}/named`);
   waits[0]("named");
   log("named", fs.existsSync("named"), await text);
+}
+
+for (let n = 0; n < 3; n++) {
+  const response = fetch(`https://localhost:${eager}`, { tls });
+  Bun.sleepSync(300);
+  log(await (await response).text());
 }
 
 // A failure is still a task.

@@ -33,7 +33,7 @@ function lookUp(host, callback) {
   if (/(^|\.)localhost\.?$/i.test(host)) return callback(["::1", "127.0.0.1"]);
   const known = names.get(host);
   if (known?.waiting) return void known.waiting.push(callback);
-  if (known?.until > performance.now()) return callback(known.found);
+  if (known?.until > $prelude.clock(1)) return callback(known.found);
   const entry = { waiting: [callback], until: 0, found: undefined };
   if (names.size >= MAX_NAMES) names.clear();
   names.set(host, entry);
@@ -44,7 +44,7 @@ function lookUp(host, callback) {
         found.filter(a => (a.includes(":") === found[0].includes(":")) === x),
       );
       entry.found = found = [...new Set([...same.flatMap((a, n) => [a, others[n] ?? a]), ...others])];
-      entry.until = performance.now() + NAME_LIFETIME;
+      entry.until = $prelude.clock(1) + NAME_LIFETIME;
     }
     for (const f of entry.waiting) f(found);
     entry.waiting = undefined;
@@ -96,6 +96,9 @@ class Connection {
       $prelude.soon(() => this.#stage === "lookup" && dial());
     };
     path === undefined ? lookUp(this.host, take) : take([path]);
+  }
+  get isClosed() {
+    return this.#isClosed;
   }
   get isOpen() {
     return this.#stage === "transfer";

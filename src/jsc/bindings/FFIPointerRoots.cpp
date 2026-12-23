@@ -76,6 +76,19 @@ FFIPointerRoots::Caller FFIPointerRoots::callerInBytecode(const JSC::CallFrame* 
     return caller;
 }
 
+// Where the root of `place` is, or else where it belongs.
+ALWAYS_INLINE size_t FFIPointerRoots::indexFor(Place place) const
+{
+    // Most often it is the same call as last time, or the next one in the function.
+    for (size_t i : { m_lastIndex, m_lastIndex + 1 }) {
+        if (i < m_roots.size() && m_roots[i].caller.place() == place)
+            return i;
+    }
+    if (m_roots.isEmpty() || m_roots.last().caller.place() < place)
+        return m_roots.size();
+    return std::ranges::partition_point(m_roots, [&](const Root& root) { return root.caller.place() < place; }) - m_roots.begin();
+}
+
 std::optional<FFIPointerRoots::Caller> FFIPointerRoots::callerOf(JSC::CallFrame* frameOfPtr) const
 {
     auto* frame = frameOfPtr->callerFrame();
@@ -89,10 +102,13 @@ std::optional<FFIPointerRoots::Caller> FFIPointerRoots::callerOf(JSC::CallFrame*
     // Compiled code calls a host function through a stub. Walking the stack takes most of the time of `ptr()`. A function
     // has one size of frame, so a stub that was called from the same place and has its frame at the same address has the
     // same caller.
-    for (size_t i = m_roots.size(); i-- && m_roots[i].caller.frame == m_roots.last().caller.frame;) {
-        auto& caller = m_roots[i].caller;
-        if (caller.stubFrame == frame && caller.callSite == frame->returnPCForInspection() && isRunning(caller, frameOfPtr))
-            return caller;
+    if (!m_roots.isEmpty()) {
+        Place place { frame->returnPCForInspection(), m_roots.last().caller.frame };
+        if (size_t i = indexFor(place); i < m_roots.size()) {
+            auto& caller = m_roots[i].caller;
+            if (caller.place() == place && caller.stubFrame == frame && isRunning(caller, frameOfPtr))
+                return caller;
+        }
     }
     return callerByWalkingStack(frameOfPtr);
 }
@@ -142,18 +158,14 @@ void FFIPointerRoots::add(JSC::JSCell* buffer, JSC::CallFrame* frameOfPtr)
 
     // A root of a deeper frame can be last: isRunning() can say yes for a function that has returned, and the frame that a
     // tail call replaced can have been deeper than the one that took its place.
-    size_t end = m_roots.size();
-    while (end && m_roots[end - 1].caller.frame < caller->frame)
-        --end;
-    for (size_t i = end; i-- && m_roots[i].caller.frame == caller->frame;) {
-        auto& other = m_roots[i].caller;
-        if (other.callSite == caller->callSite && other.callSiteIndex == caller->callSiteIndex) {
-            // The caller too: this can be a later call of the function, from another place.
-            m_roots[i] = { buffer, *caller };
-            return;
-        }
+    size_t i = indexFor(caller->place());
+    m_lastIndex = i;
+    if (i < m_roots.size() && m_roots[i].caller.place() == caller->place()) {
+        // The caller too: this can be a later call of the function, from another place.
+        m_roots[i] = { buffer, *caller };
+        return;
     }
-    m_roots.insert(end, Root { buffer, *caller });
+    m_roots.insert(i, Root { buffer, *caller });
 }
 
 // The mutator is stopped, so its stack can be read from the collector's thread too.

@@ -1118,7 +1118,7 @@ function bridge(roots, units, open) {
     const shell = handlerOf(o)?.shell;
     if (shell?.kind === "Error") return isInertError(shell.copy) ? null : undefined;
     if (!shell || !(shell.kind === "Object" || shell.kind === "Array" || (open && isCollection(shell)))) return;
-    if (shell.searchedIn !== shell.epoch) [shell.searchedIn, shell.isFlat] = [shell.epoch, isFlat(shell)];
+    if (shell.searchedIn !== shell.epoch) [shell.searchedIn, shell.isFlat] = [shell.epoch, hasOnlyLeaves(shell)];
     if (shell.isFlat) return;
     const members = membersToClone(o, shell, () => count + getterCalls);
     return latest => ((count = latest), members.next().value);
@@ -1132,7 +1132,7 @@ function bridge(roots, units, open) {
       return !d || (!d.get && Object(d.value) !== d.value);
     });
   const isCollection = ({ kind }) => kind === "Map" || kind === "Set";
-  function isFlat({ copy, kind, isWhole }) {
+  function hasOnlyLeaves({ copy, kind, isWhole }) {
     const isLeaf = x => typeof x !== "object" || !x;
     if (isWhole && kind === "Array") return [].every.call(copy, isLeaf);
     // Nothing of an object is read after its last member.

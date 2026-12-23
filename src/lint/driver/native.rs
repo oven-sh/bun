@@ -378,7 +378,8 @@ fn severity_in(options: &Options, category: &[u8]) -> Option<Severity> {
     latest_first.find(|it| is_about(&it.1)).map(|it| it.0)
 }
 
-const TYPESCRIPT: &[u8] = b"**/*.{ts,mts,cts,tsx}";
+/// The files whose script is TypeScript. An Astro component is one: its script and its `<script>` elements are.
+const TYPESCRIPT: &[u8] = b"**/*.{ts,mts,cts,tsx,astro}";
 
 /// Controls whether TypeScript files get type information in this run.
 #[derive(Copy, Clone, PartialEq, Eq)]

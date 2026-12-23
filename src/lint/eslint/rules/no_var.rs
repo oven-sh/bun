@@ -707,6 +707,11 @@ impl Rule for NoVar {
         if is_allowed {
             return;
         }
+        // A second copy of a classic script may declare a `var` again.
+        let scope = Node::Stmt(statement).scope().variable_scope();
+        if cx.file().is_shared_with_page(scope) {
+            return;
+        }
         // oxlint reports only the `var` keyword.
         let location = var_keyword(statement).filter(|_| is_oxlint).unwrap_or(span);
         cx.report(location, UNEXPECTED_VAR)

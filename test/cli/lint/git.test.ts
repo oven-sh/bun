@@ -371,6 +371,34 @@ describe.concurrent.each(commands)("bun %s", command => {
     expect(read(root, "c.js")).toBe(before);
   });
 
+  // `bun fmt` doesn't read Astro components.
+  test.if(command === "lint")("--staged and --changed select Astro components, check them and rewrite them", async () => {
+    const component = (code: string) => `---\n${code}---\n\n<p>{a}</p>\n`;
+    using repo = await repository({ "same.astro": component(tidy), "changed.astro": component(tidy) });
+    const { root } = repo;
+    write(root, "changed.astro", component(before));
+    write(root, "staged.astro", component(before));
+    await git(root, "add", "-A");
+    write(root, "untracked.astro", component(before));
+    expect(await selected(root, root, [command, "--staged"])).toEqual(["changed.astro", "staged.astro"]);
+    const all = ["changed.astro", "staged.astro", "untracked.astro"];
+    expect(await selected(root, root, [command, "--changed"])).toEqual(all);
+
+    const checking = { lint: ["lint", "--rule", "prefer-const: error"], fmt: ["fmt", "--check"] };
+    const check = await bun(root, [...checking[command], "--staged"]);
+    expect(check.stdout + check.stderr).toContain("changed.astro");
+    expect(check.stdout + check.stderr).not.toContain("untracked.astro");
+    expect(check.exitCode).toBe(1);
+
+    const { stderr, exitCode } = await bun(root, [...writing[command], "--staged"]);
+    expect({ exitCode, stderr: exitCode === 0 ? "" : stderr }).toEqual({ exitCode: 0, stderr: "" });
+    for (const name of ["changed.astro", "staged.astro"]) {
+      expect(await git(root, "show", `:${name}`)).toBe(component(after[command]));
+    }
+    expect(read(root, "untracked.astro")).toBe(component(before));
+    expect((await bun(root, [...checking[command], "--staged"])).exitCode).toBe(0);
+  });
+
   test("--changed stages nothing", async () => {
     using repo = await repository({ "a.js": tidy });
     const { root } = repo;

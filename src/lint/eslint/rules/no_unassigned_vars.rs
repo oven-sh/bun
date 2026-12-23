@@ -51,6 +51,10 @@ impl Rule for NoUnassignedVars {
         let Some(symbol) = decl.pat().symbol() else {
             return;
         };
+        // Another script of the page may assign it.
+        if cx.file().is_shared_with_page(symbol.scope()) {
+            return;
+        }
         let is_oxlint = cx.language().is_oxlint();
         // In oxc, a declaration's initializer isn't a write: `var a; var a = 1;`.
         let has_writes = symbol.has_writes()

@@ -1047,17 +1047,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
       stderr: chunk => void (said += chunk),
     });
     rmSync(folder, { recursive: true, force: true });
-    return {
-      said,
-      verdicts,
-      unfinished: [...started].filter(testPath => !verdicts.has(testPath)),
-      died:
-        exitCode !== 0 && exitCode !== 1
-          ? `${describeFailure(error) ?? `exit code ${exitCode}`}${crashes ?? ""}`
-          : unexpectedLine !== undefined
-            ? `it printed a line that is no result: ${unexpectedLine}`
-            : undefined,
-    };
+    let died: Failure | undefined;
+    if (exitCode !== 0 && exitCode !== 1) died = { kind: "driver died", failure: error, crashes };
+    else if (unexpectedLine !== undefined) died = { kind: "driver printed", line: unexpectedLine };
+    return { said, verdicts, unfinished: [...started].filter(testPath => !verdicts.has(testPath)), died };
   };
 
   // Installs share a cache, so they run one at a time.
@@ -1754,6 +1747,22 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
             output.stderr.trimEnd(),
           ].filter(Boolean);
 
+    const failAotProgram = (testPath: string, error: Failure, outputs: (string | undefined)[] = []) => {
+      const title = join("test", testPath).replaceAll("\\", "/");
+      const stdout = [["bun", aotDriver, ...flagsOfAotDriver(execPath), title].join(" "), "", ...outputs].join("\n");
+      const failure: TestResult = {
+        testPath: title,
+        ok: false,
+        status: "fail",
+        error,
+        tests: [],
+        errors: [],
+        stdout,
+        stdoutPreview: stdout + "\n",
+      };
+      return runTest(title, async () => failure, false, 1);
+    };
+
     const reportAotProgram = (testPath: string, verdict: AotVerdict) => {
       const title = join("test", testPath).replaceAll("\\", "/");
       const result: TestResult = {
@@ -1778,34 +1787,17 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         okResults.push({ ...result, duration: verdict.compileMs + verdict.runMs + verdict.plainMs });
         return;
       }
-      const stdout = [
-        ["bun", aotDriver, ...flagsOfAotDriver(execPath), title].join(" "),
-        "",
+      return failAotProgram(testPath, { kind: "aot", stage: verdict.stage, message: verdict.message }, [
         ...describeAotOutput(`expected, from bun ${title}`, verdict.expected),
         ...describeAotOutput("actual, compiled ahead of time", verdict.actual),
         ...describeAotOutput("the build behind the same frames", verdict.buildAgain),
         ...describeAotOutput("expected, behind the same frames", verdict.expectedAgain),
         ...describeAotOutput("actual, behind the same frames", verdict.actualAgain),
-      ].join("\n");
-      const failure: TestResult = {
-        ...result,
-        ok: false,
-        status: "fail",
-        error: { kind: "aot", stage: verdict.stage, message: verdict.message },
-        stdout,
-        stdoutPreview: stdout + "\n",
-      };
-      return runTest(title, async () => failure, false, 1);
+      ]);
     };
 
     const runAotPrograms = async (files: string[]) => {
       startGroup(`Running ${files.length} programs compiled ahead of time (${aotWidth}-wide)`);
-      const failsDriver = (file: string, message: string): AotVerdict => ({
-        file,
-        state: "fail",
-        stage: "driver",
-        message,
-      });
       for (let left = files; left.length;) {
         const { said, verdicts, unfinished, died } = await (earlyAotDriver ??
           runAotDriver(bunFor(execPath, "aot/"), left));
@@ -1814,17 +1806,15 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         for (const [testPath, verdict] of verdicts) await reportAotProgram(testPath, verdict);
         left = left.filter(testPath => !verdicts.has(testPath));
         if (died === undefined || unfinished.length === 0) {
-          const why = died ?? `${aotDriver} ended without a result for it`;
-          for (const testPath of left) await reportAotProgram(testPath, failsDriver(testPath, why));
+          for (const testPath of left) await failAotProgram(testPath, died ?? { kind: "driver ended" });
           return;
         }
         // The driver died with these in its hands. Alone, each shows whether it is the one.
         for (const testPath of unfinished) {
           const alone = await runAotDriver(bunFor(execPath, "aot/"), [testPath]);
-          await reportAotProgram(
-            testPath,
-            alone.verdicts.get(testPath) ?? failsDriver(testPath, alone.died ?? "no result"),
-          );
+          const verdict = alone.verdicts.get(testPath);
+          if (verdict) await reportAotProgram(testPath, verdict);
+          else await failAotProgram(testPath, alone.died ?? { kind: "driver ended alone" });
         }
         left = left.filter(testPath => !unfinished.includes(testPath));
       }
@@ -2173,7 +2163,10 @@ type Failure =
   | { kind: "unchecked exception"; thrown: RegExpExecArray | null; unchecked: RegExpExecArray | null; count: number }
   | { kind: "leak"; first?: { kind: string; bytes: string; objects: string; frame: string | undefined }; count: number }
   | { kind: "batch"; statusOfWorker: string | undefined; failure: Failure | undefined }
-  | { kind: "aot"; stage: string; message: string };
+  | { kind: "aot"; stage: string; message: string }
+  | { kind: "driver died"; failure: Failure | undefined; crashes: string | undefined }
+  | { kind: "driver printed"; line: string }
+  | { kind: "driver ended" | "driver ended alone" };
 
 function describeFailure(failure: Failure | undefined): string | undefined {
   const repoRel = (p: string | undefined) => p?.replace(/^(?:\.\.?[\\/])+/, "");
@@ -2216,6 +2209,14 @@ function describeFailure(failure: Failure | undefined): string | undefined {
       return `${failure.statusOfWorker ?? describeFailure(failure.failure)} in the parallel batch`;
     case "aot":
       return `${failure.stage}: ${failure.message}`;
+    case "driver died":
+      return `driver: ${describeFailure(failure.failure)}${failure.crashes ?? ""}`;
+    case "driver printed":
+      return `driver: it printed a line that is no result: ${failure.line}`;
+    case "driver ended":
+      return `driver: ${aotDriver} ended without a result for it`;
+    case "driver ended alone":
+      return "driver: no result";
     default:
       return failure?.kind;
   }
@@ -2392,13 +2393,8 @@ async function spawnWithTimeout(options: SpawnOptions): Promise<SpawnResult> {
   if (exitCode === 0) {
     // ...
   } else if (spawnError) {
-    const { stack, message } = spawnError;
-    if (/timed? ?out/.test(message)) {
-      error = { kind: "timeout" };
-    } else {
-      error = { kind: "spawn error" };
-      buffer = stack || message;
-    }
+    error = { kind: "spawn error" };
+    buffer = spawnError.stack || spawnError.message;
   } else if ((match = buffer.match(/ERROR: Unchecked JS exception:/g))) {
     // Format from JSC's VM::verifyExceptionCheckNeedIsSatisfied / ExceptionEventLocation::printInternal:
     //   "{functionName} @ {__FILE__}:{line}"
@@ -3119,7 +3115,7 @@ async function installCiRemapServer(execPath: string): Promise<boolean> {
  */
 async function startCiRemapServer(execPath: string, installsEnded: Promise<void>): Promise<void> {
   const { promise: portPromise, resolve: portResolve } = Promise.withResolvers<{ port: number }>();
-  const { promise: errorPromise, resolve: errorResolve } = Promise.withResolvers<Error | string>();
+  const { promise: errorPromise, resolve: errorResolve } = Promise.withResolvers<Error | Failure>();
   let exiting = false;
 
   const server = spawn(execPath, ["run", "--silent", "ci-remap-server", execPath, cwd, String(getCommit())], {
@@ -3130,7 +3126,8 @@ async function startCiRemapServer(execPath: string, installsEnded: Promise<void>
   server.unref();
   server.on("error", errorResolve);
   server.on("exit", (code, signal) => {
-    if (!exiting && (code !== 0 || signal !== null)) errorResolve(signal ? signal : "code " + code);
+    if (!exiting && (code !== 0 || signal !== null))
+      errorResolve(signal ? { kind: "signal", signal } : { kind: "exit", code });
   });
   function onBeforeExit() {
     exiting = true;
@@ -3144,15 +3141,15 @@ async function startCiRemapServer(execPath: string, installsEnded: Promise<void>
     portResolve({ port: parseInt(line) });
   });
 
-  const result: unknown = await Promise.race([
+  const result = await Promise.race([
     portPromise,
-    errorPromise.catch((e: unknown) => e),
-    installsEnded.then(() => setTimeoutPromise(5000, "timeout", { ref: false })),
+    errorPromise,
+    installsEnded.then(() => setTimeoutPromise<Failure>(5000, { kind: "timeout" }, { ref: false })),
   ]);
-  if (typeof result !== "object" || result === null || !("port" in result) || typeof result.port != "number") {
+  if (!("port" in result)) {
     process.off("beforeExit", onBeforeExit);
     server.kill?.();
-    console.warn("ci-remap server did not start:", result);
+    console.warn("ci-remap server did not start:", "kind" in result ? describeFailure(result) : result);
   } else {
     console.log("crash reports parsed on port", result.port);
     remapPort = result.port;

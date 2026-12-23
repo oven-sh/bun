@@ -223,7 +223,6 @@ function isExecutable(p: string): boolean {
   }
 }
 
-/** The parsed X.Y.Z. */
 function getToolVersion(exe: string, versionArg: string): { version: string } | NoVersion {
   const result = askVersion(exe, versionArg);
   if ("failure" in result) return result;

@@ -40,6 +40,7 @@ static B may_map_heap_to(u64 end) {
 }
 // So no cell lies on both sides of 4 GB, nor where small negative numbers point. The empty entries of caches are among those.
 static void block_last_lower_pages(void) {
+  if (UPPER_END <= UPPER) return;
   page_top = UPPER / PAGE, state.used_pages += page_top - LOWER_PAGES;
   for (u64 n = LOWER_PAGES; n < page_top; n++) page_state[n] = USED, state.pages[n] = Page { .head = LOWER_PAGES };
   Page& head = state.pages[LOWER_PAGES];

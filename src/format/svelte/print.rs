@@ -1124,12 +1124,15 @@ impl<'a, 'o> Printer<'a, 'o> {
             EmbeddedTag::Style if lang == b"less" => Some(Parser::Less),
             EmbeddedTag::Style if matches!(lang, b"sass" | b"scss") => Some(Parser::Scss),
             EmbeddedTag::Style => Some(Parser::Css),
-            // There is no plugin for Pug.
             EmbeddedTag::PugTemplate => None,
         };
         let is_ignored = comments
             .last()
             .is_some_and(|it| self.is_ignore_directive(it.0));
+        // Version 3 of the plugin formats it with the plugin for Pug. Version 4 doesn't find that.
+        if matches!(tag, EmbeddedTag::PugTemplate) && !is_ignored {
+            self.options.note_language(b"pug");
+        }
         let body = match parser.filter(|_| self.is_supported_language(attributes) && !is_ignored) {
             // The plugin parses every script as JavaScript: `<p>{{a}}</p>` in a `text/template` is JSX, which gets a
             // `;`, and `x^2 + y^2` in a `math/tex` becomes `x ^ (2 + y) ^ 2;`.

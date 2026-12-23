@@ -25,13 +25,14 @@ pub(crate) fn is_installed(directory: &[u8], name: &[u8]) -> bool {
 pub(crate) fn finds_plugin(cwd: &[u8], name: &[u8]) -> bool {
     let portable = paths::from_native(name);
     let path = paths::resolve(cwd, &portable);
-    let exists = |ending: &[u8]| fs::kind(&[&path, ending].concat()).is_some();
+    let is_file = |ending: &[u8]| fs::is_file(&[&path, ending].concat());
+    let is_module = |ending: &[u8]| is_file(ending) || is_file(&[b"/index", ending].concat());
     let endings: [&[u8]; 6] = [b".js", b".cjs", b".mjs", b".ts", b".cts", b".mts"];
     let is_path = name.starts_with(b".") || paths::is_absolute(&portable);
     name.starts_with(b"file:")
-        || exists(b"")
+        || is_file(b"")
         || match is_path {
-            true => endings.into_iter().any(exists),
+            true => is_file(b"/package.json") || endings.into_iter().any(is_module),
             false => is_installed(cwd, name),
         }
 }

@@ -401,6 +401,21 @@ describe.concurrent("prettier/prettier", () => {
     expect(exitCode).toBe(1);
   });
 
+  test.each([
+    ["bun/format", ""],
+    ["prettier/prettier", 'plugins = ["prettier"]'],
+  ])("%s in bunfig.toml checks the code around a block in a plugin's language", async (rule, plugins) => {
+    const { reports } = await lint({
+      ...installed(),
+      "node_modules/eslint-plugin-prettier/index.js": `exports.rules = { prettier: ${theirs} };`,
+      "node_modules/prettier-plugin-sql/package.json": "{}",
+      ".prettierrc": '{ "plugins": ["prettier-plugin-sql"] }',
+      "bunfig.toml": `[lint]\n${plugins}\n\n[lint.rules]\n"${rule}" = "error"\n`,
+      "a.js": "export default  (md) => md`\n~~~sql\na\n~~~\n`;\n",
+    });
+    expect(reports["a.js"]).toEqual(['1:16-1:17 delete [15,16] "" Delete `·`']);
+  });
+
   test("bun/format: one package's formatter config doesn't affect another package's files", async () => {
     const { stdout } = await run(
       {

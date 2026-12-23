@@ -418,7 +418,7 @@ In Prettier's flavor, a whole file is handed to the project's Prettier if
 - it has code in such a language: a code block, TOML front matter, an element with `lang`. The printers call `FormatOptions::note_language` where Prettier calls `inferParser`, and the driver asks after it has formatted the file,
 - or the config or `--plugin` lists a plugin that is neither built in nor in that table. What it does can't be told from its exports.
 
-`--allow-unsupported` turns the last two off. So does an option that only Bun has, because Prettier would drop it (`is_only_for_bun`).
+`--allow-unsupported` turns the last two off, and `parser`. An option that only Bun has turns the last two off where it takes effect, because Prettier would drop it: add a new one to `is_only_for_bun`.
 
 - **Where**: `src/lint/driver/fmt/prettier.rs`, which talks to the host of the JS plugins of `bun lint`: `src/lint/js_plugin/prettier.rs` and `worker/prettier.js`.
 - **When**: `prettier` and every plugin that the configuration names are installed. Prettier loads all of them, also those that are built in here. Else the files are named and left as they are, or, in the second case, the code is.

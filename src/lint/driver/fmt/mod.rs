@@ -1392,7 +1392,7 @@ fn is_for_prettier(
     path: Option<&[u8]>,
 ) -> bool {
     match language {
-        Language::Other if configs.lists_language_plugin(scope, path) => {
+        Language::Other if configs.may_be_read_by_plugin(scope, path) => {
             configs.may_run_prettier(scope)
         }
         _ => configs.needs_prettier(scope, path),
@@ -1818,8 +1818,11 @@ impl Run<'_> {
         };
         let mut formatted = format_text(&options);
         let missing = configs.not_installed_for_code((scope, path), &options.options, &text);
-        if formatted.is_ok() && missing.is_some_and(|it| it.is_empty()) {
-            return self.format_stdin_with_prettier((configs, scope), path, (name, &text));
+        if let Some(missing) = missing.filter(|_| formatted.is_ok()) {
+            if missing.is_empty() {
+                return self.format_stdin_with_prettier((configs, scope), path, (name, &text));
+            }
+            self.warn_not_installed(&missing);
         }
         if let Some(tailwind) = options
             .options
@@ -1939,6 +1942,7 @@ impl Run<'_> {
             }
         };
         let unwritten_bytes = AtomicUsize::new(0);
+        let not_installed_for_code: Guarded<Vec<Vec<u8>>> = Guarded::new(Vec::new());
         // Leaves the warnings in `scratch`. `None` if it's to be called again with `may_write`.
         let format_target =
             |target: &Target, mut options: Resolved, scratch: &mut Scratches, may_write: bool| {
@@ -1981,10 +1985,13 @@ impl Run<'_> {
                     return None;
                 }
                 let file = (&*target.scope, Some(&target.path[..]));
-                let missing = configs.not_installed_for_code(file, &options.options, &text);
-                if missing.is_some_and(|it| it.is_empty()) {
-                    scratch.warnings.clear();
-                    return Some(Done::ForPrettier);
+                if let Some(missing) = configs.not_installed_for_code(file, &options.options, &text)
+                {
+                    if missing.is_empty() {
+                        scratch.warnings.clear();
+                        return Some(Done::ForPrettier);
+                    }
+                    (not_installed_for_code.lock()).extend(missing.into_iter().map(<[u8]>::to_vec));
                 }
                 if (options.options.tailwind.as_deref()).is_some_and(Tailwind::has_missed) {
                     scratch.warnings.clear();
@@ -2432,6 +2439,12 @@ impl Run<'_> {
                         errors_in_options.push(message);
                     }
                 }
+                Some(Done::NotByPrettier(why @ Unformatted::NoParser))
+                    if target.ignores_unknown || options.ignore_unknown =>
+                {
+                    self.has_skipped_files = true;
+                    self.warn(&[&display_name[..], b": ", &prettier::describe(why)].concat());
+                }
                 Some(Done::NotByPrettier(why)) => {
                     failed += 1;
                     self.error(&[&display_name[..], b": ", &prettier::describe(why)].concat());
@@ -2490,7 +2503,7 @@ impl Run<'_> {
             }
         };
         // The reason is printed at the end.
-        self.has_skipped_files = left_for_plugins.0 > 0
+        self.has_skipped_files |= left_for_plugins.0 > 0
             || !others.is_empty()
             || (classes_are_unknown.is_some() && !options.allow_unsupported);
         // oxfmt has no `--debug-check`, so that flag behaves as it does without a config.
@@ -2594,13 +2607,16 @@ impl Run<'_> {
             Some(error) => self.error(&error),
             None => {}
         }
+        let for_code = crate::doctor::sorted(std::mem::take(&mut *not_installed_for_code.lock()));
+        not_installed.retain(|it| !for_code.iter().any(|name| name == it));
+        not_installed.extend(for_code.iter().map(|it| &it[..]));
+        self.warn_not_installed(&not_installed);
         if let (count @ 1.., names) = &left_for_plugins {
-            self.warn_not_installed(&std::mem::take(&mut not_installed));
             self.report_skipped_for_plugins(*count, names);
         }
         // The emulated tool would have formatted or checked these files, so this is an error and is printed last.
         if !others.is_empty() {
-            self.report_unsupported(&mut others, &not_installed);
+            self.report_unsupported(&mut others, &[]);
         }
         self.out
     }
@@ -2627,7 +2643,7 @@ impl Run<'_> {
                 &[
                     &b"Not installed: "[..],
                     &plugins,
-                    b"\n  Install prettier and every plugin in your config, and bun fmt will use them for these files.",
+                    b"\n  Install prettier and every plugin in your config, and bun fmt will use them for the files that need a plugin.",
                 ]
                 .concat(),
             );

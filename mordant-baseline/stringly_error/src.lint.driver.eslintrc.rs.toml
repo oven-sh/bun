@@ -1,2 +1,2 @@
 [bun_lint_driver]
-"stringly_error:src/lint/driver/eslintrc.rs" = 3
+"stringly_error:src/lint/driver/eslintrc.rs" = 1

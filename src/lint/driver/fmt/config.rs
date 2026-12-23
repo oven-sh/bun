@@ -611,7 +611,7 @@ pub(super) fn is_invalid_value(error: &[u8]) -> bool {
 fn check_print_width(value: &[u8]) -> Result<(), Fatal> {
     match bun_core::fmt::parse_decimal::<u32>(value) {
         Some(1..=320) => Ok(()),
-        _ => Err(Fatal(
+        _ => Err(Fatal::Fmt(
             b"Invalid printWidth: The line width should be between 1 and 320".to_vec(),
         )),
     }
@@ -620,7 +620,7 @@ fn check_print_width(value: &[u8]) -> Result<(), Fatal> {
 fn check_tab_width(value: &[u8]) -> Result<(), Fatal> {
     match bun_core::fmt::parse_decimal::<u32>(value) {
         Some(0..=24) => Ok(()),
-        _ => Err(Fatal(
+        _ => Err(Fatal::Fmt(
             b"Invalid tabWidth: The indent width should be between 0 and 24".to_vec(),
         )),
     }
@@ -1116,7 +1116,7 @@ enum Lookup {
 pub(crate) struct Configs<'c> {
     options: Cow<'c, Options>,
     environment: &'c Environment<'c>,
-    by_directory: Guarded<FxHashMap<Vec<u8>, Found>>,
+    by_directory: Guarded<FxHashMap<Vec<u8>, Result<Arc<Scope>, Box<Fatal>>>>,
     /// `[[fmt.overrides]]`. Globs are relative to `bunfig_base_directory`.
     overrides: Vec<Override>,
     /// [`Options::bunfig_base_directory`]
@@ -1254,7 +1254,7 @@ impl<'c> Configs<'c> {
             };
             configs.lookup = Lookup::Named(match configs.load(&path, chosen) {
                 Ok(Some(config)) => Ok(config),
-                Ok(None) if VITE_CONFIG_NAMES.contains(&name) => Err(Fatal(
+                Ok(None) if VITE_CONFIG_NAMES.contains(&name) => Err(Fatal::Fmt(
                     [
                         b"Failed to load configuration file.\nExpected a `fmt` field in the default export of ",
                         &path[..],
@@ -1302,7 +1302,7 @@ impl<'c> Configs<'c> {
     /// Validates the configuration the run starts with. oxfmt stops if it's invalid.
     pub(crate) fn check(&self) -> Result<(), Fatal> {
         if let Lookup::Named(Err(error)) = &self.lookup {
-            return Err(Fatal(error.0.clone()));
+            return Err(error.clone());
         }
         if self.flavor() == Flavor::Oxfmt {
             // `build_and_validate`: the configuration, plus the first `[*]` section of the `.editorconfig` for options
@@ -1365,7 +1365,7 @@ impl<'c> Configs<'c> {
         }
         let read = || {
             self.options.pipes.read(path).map_err(|error| {
-                Fatal(
+                Fatal::Fmt(
                     [
                         b"Cannot read the configuration file ",
                         path,
@@ -1381,7 +1381,7 @@ impl<'c> Configs<'c> {
             evaluate::evaluate(self.environment, evaluate::PRETTIER, path)
         };
         let fail = |why: &[u8]| {
-            Fatal([b"Cannot load the configuration file ", path, b":\n", why].concat())
+            Fatal::Fmt([b"Cannot load the configuration file ", path, b":\n", why].concat())
         };
         let parse =
             |notation| json::parse_as(notation, &read()?).map_err(|why| fail(why.message()));
@@ -1413,7 +1413,7 @@ impl<'c> Configs<'c> {
             }
         } else if name.ends_with(b".json") || name.ends_with(b".jsonc") {
             json::parse(&read()?)
-                .ok_or_else(|| Fatal([b"JSON Error in \"", path, b"\""].concat()))?
+                .ok_or_else(|| Fatal::Fmt([b"JSON Error in \"", path, b"\""].concat()))?
         } else if !name.iter().skip(1).any(|it| *it == b'.') {
             // `.prettierrc`, or a `--config` file without an extension, like `/dev/null`. It's YAML, which is a
             // superset of JSON.
@@ -1482,7 +1482,7 @@ impl<'c> Configs<'c> {
                 .flat_map(strings_of)
                 .find_map(glob_error)
         {
-            return Err(Fatal(
+            return Err(Fatal::Fmt(
                 [
                     &b"Failed to parse configuration.\n"[..],
                     &pattern_error.message(),
@@ -1498,7 +1498,7 @@ impl<'c> Configs<'c> {
             && let Some(pattern) = (ignored.iter().filter_map(Json::as_str))
                 .find(|it| strings::split(it, b"/").any(|part| part == b".."))
         {
-            return Err(Fatal(
+            return Err(Fatal::Fmt(
                 [
                     b"Failed to parse configuration.\nInvalid pattern `",
                     pattern,
@@ -1510,7 +1510,7 @@ impl<'c> Configs<'c> {
         if flavor == Flavor::Oxfmt
             && let Some(line) = gitignore::rejected_line(ignored.iter().filter_map(Json::as_str))
         {
-            return Err(Fatal(
+            return Err(Fatal::Fmt(
                 [
                     b"Failed to parse configuration.\nFailed to add ignore pattern `",
                     &line[..],
@@ -1608,7 +1608,7 @@ impl<'c> Configs<'c> {
             if let [first, second, ..] = candidates[..]
                 && second < OXFMT_NAME_COUNT
             {
-                return Err(Fatal(
+                return Err(Fatal::Fmt(
                     [
                         b"Both '",
                         NAMES[first],
@@ -1732,7 +1732,7 @@ impl<'c> Configs<'c> {
         for ancestor in paths::ancestors(directory) {
             match self.by_directory.lock().get(ancestor) {
                 Some(known) => {
-                    above = Some(known.clone());
+                    above = Some(known.clone().map_err(|it| *it));
                     break;
                 }
                 None => missing.push(ancestor),
@@ -1754,10 +1754,10 @@ impl<'c> Configs<'c> {
             };
             self.by_directory
                 .lock()
-                .insert(directory.to_vec(), found.clone());
+                .insert(directory.to_vec(), found.clone().map_err(Box::new));
             above = Some(found);
         }
-        above.unwrap_or_else(|| Err(Fatal(b"The path of a directory is empty.".to_vec())))
+        above.unwrap_or_else(|| Err(Fatal::Fmt(b"The path of a directory is empty.".to_vec())))
     }
 
     /// [`Configs::for_directory`] for a directory whose parent's scope is `above`.
@@ -1774,7 +1774,7 @@ impl<'c> Configs<'c> {
         let found = self.scope(directory, entries, Some(above), await_turn);
         self.by_directory
             .lock()
-            .insert(directory.to_vec(), found.clone());
+            .insert(directory.to_vec(), found.clone().map_err(Box::new));
         found
     }
 
@@ -2079,7 +2079,7 @@ impl<'c> Configs<'c> {
     }
 
     fn options_of(&self, scope: &Scope, path: Option<&[u8]>, may: May) -> Result<Resolved, Fatal> {
-        let before = |what: May| (may >= what).then_some(()).ok_or(Fatal(Vec::new()));
+        let before = |what: May| (may >= what).then_some(()).ok_or(Fatal::Fmt(Vec::new()));
         let before_warning = || before(May::Warn);
         let directory = path.map_or(&self.environment.cwd[..], paths::dirname);
         let config = self.config_of(scope)?;
@@ -2148,7 +2148,7 @@ impl<'c> Configs<'c> {
             && let Some(width_error) =
                 flags.find_map(|it| not_an_integer(it.0, &it.1, Origin::Flag))
         {
-            return Err(Fatal(width_error));
+            return Err(Fatal::Fmt(width_error));
         }
         if is_oxfmt {
             check_widths(|name| all.iter().rfind(|it| it.0 == name).map(|it| it.1))?;
@@ -2200,7 +2200,7 @@ impl<'c> Configs<'c> {
             if let Some(entries) = &mut plugin_entries
                 && let Some(entry) = tailwind::plugin_option(name, value)
             {
-                let entry = entry.map_err(Fatal)?;
+                let entry = entry.map_err(Fatal::Fmt)?;
                 entries.retain(|it: &(Vec<u8>, Json)| it.0 != entry.0);
                 entries.push(entry);
                 continue;
@@ -2222,7 +2222,7 @@ impl<'c> Configs<'c> {
                     sets_package_json_sorting = true;
                 }
                 b"packageSortOrder" if package_json.is_some() => {
-                    let first = package_sort_order(value).map_err(Fatal)?;
+                    let first = package_sort_order(value).map_err(Fatal::Fmt)?;
                     package_json = Some(PackageJsonPlugin {
                         first,
                         ..Default::default()
@@ -2240,7 +2240,7 @@ impl<'c> Configs<'c> {
                     if resolved.options.svelte.is_on =>
                 {
                     if resolved.options.set(name, value).is_err() {
-                        return Err(Fatal(
+                        return Err(Fatal::Fmt(
                             [b"Invalid ", name, b" value: ", value, b"."].concat(),
                         ));
                     }
@@ -2255,7 +2255,7 @@ impl<'c> Configs<'c> {
                 name if (name == b"svelte" || name.starts_with(b"svelte.")) && is_known(name) => {}
                 name if name == b"jsdoc" || name.starts_with(b"jsdoc.") => {
                     if resolved.options.set(name, value).is_err() {
-                        return Err(Fatal(
+                        return Err(Fatal::Fmt(
                             [b"Invalid ", name, b" value: ", value, b"."].concat(),
                         ));
                     }
@@ -2285,7 +2285,7 @@ impl<'c> Configs<'c> {
                     }
                 }
                 name if OPTIONS.contains(&name) && resolved.options.set(name, value).is_err() => {
-                    return Err(Fatal(
+                    return Err(Fatal::Fmt(
                         match not_an_integer(name, value, Origin::ConfigFile) {
                             Some(width_error) if !is_oxfmt => width_error,
                             _ => [b"Invalid ", name, b" value: ", value, b"."].concat(),
@@ -2414,7 +2414,7 @@ impl<'c> Configs<'c> {
         if let Some((_, compiled)) = known.iter().find(|it| it.0 == settings) {
             return Ok(compiled.clone());
         }
-        let compiled = settings.compile().map_err(Fatal)?;
+        let compiled = settings.compile().map_err(Fatal::Fmt)?;
         (self.first_sort_imports).get_or_init(|| (settings.clone(), compiled.clone()));
         known.push((settings, compiled.clone()));
         Ok(compiled)

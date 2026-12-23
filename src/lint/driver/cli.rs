@@ -1,7 +1,7 @@
 //! `bun lint`'s command line: ESLint's flags, the ones shared with `bun check` (`--threads`, `--timing`, `--cwd`), and
 //! the oxlint flags that its users have in their scripts.
 
-use crate::args::{Argument, Group, Param, error};
+use crate::args::{Argument, Group, Param};
 pub use crate::args::{Help, UsageError};
 use crate::bunfig::BunfigOrigin;
 use crate::configs::{Flavor, is_category, plugin_shorthand};
@@ -385,7 +385,7 @@ impl ToolSpecificFlag {
     }
 
     /// The flag as written, and the tool it belongs to.
-    fn spelling_and_tool(&self) -> (Vec<u8>, &'static [u8]) {
+    pub(crate) fn spelling_and_tool(&self) -> (Vec<u8>, &'static [u8]) {
         let flag: Vec<u8> = match self.name {
             b"allow" => b"-A".to_vec(),
             b"warn" => b"-W".to_vec(),
@@ -402,8 +402,6 @@ impl ToolSpecificFlag {
         ([&flag[..], space, &self.value].concat(), tool_name)
     }
 }
-
-pub(crate) const INVALID_FIX_TYPE: &[u8] = b"Invalid Options:\n- 'fixTypes' must be an array of any of \"directive\", \"problem\", \"suggestion\", and \"layout\".";
 
 /// ESLint's `fixTypes`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -432,12 +430,6 @@ impl Wildcard {
 
     pub fn plugin(&self) -> &[u8] {
         Wildcard::plugin_of(&self.id).unwrap_or_default()
-    }
-
-    /// The error for a wildcard that is set to `"warn"` or `"error"`.
-    pub fn must_be_off(id: &[u8]) -> Vec<u8> {
-        let hint: &[u8] = b"To turn rules on, name them or use [lint.categories]";
-        [b"\"", id, b"\" can only be \"off\"\n  ", hint].concat()
     }
 }
 
@@ -696,34 +688,30 @@ fn list(value: &[u8]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-pub(crate) fn severity(name: &[u8], value: &[u8]) -> Result<Severity, UsageError> {
+pub(crate) fn severity(name: &'static [u8], value: &[u8]) -> Result<Severity, UsageError> {
     match value {
         b"off" | b"0" => Ok(Severity::Off),
         b"warn" | b"1" => Ok(Severity::Warn),
         b"error" | b"2" => Ok(Severity::Error),
-        _ => error(&[
-            b"Option ",
+        _ => Err(UsageError::NotSeverity {
             name,
-            b": '",
-            value,
-            b"' not one of off, warn, error, 0, 1, or 2.",
-        ]),
+            value: value.to_vec(),
+        }),
     }
 }
 
-fn object(name: &[u8], value: &[u8], into: &mut Vec<(Vec<u8>, Json)>) -> Result<(), UsageError> {
+fn object(
+    name: &'static [u8],
+    value: &[u8],
+    into: &mut Vec<(Vec<u8>, Json)>,
+) -> Result<(), UsageError> {
     let entries = match name {
         b"rule" => bun_lint::linter::parse_levn_rules(value),
         _ => bun_lint::linter::parse_levn_object(value),
     };
     let Some(entries) = entries else {
-        return error(&[
-            b"Invalid value for option '",
-            name,
-            b"' - expected type Object, received value: ",
-            value,
-            b".",
-        ]);
+        let value = value.to_vec();
+        return Err(UsageError::NotObject { name, value });
     };
     merge(into, entries);
     Ok(())
@@ -791,9 +779,7 @@ impl Options {
                 self.flavor = Some(match text {
                     b"eslint" => Tool::Eslint,
                     b"oxlint" => Tool::Oxlint,
-                    _ => {
-                        return error(&[b"--flavor must be eslint or oxlint, not \"", text, b"\""]);
-                    }
+                    _ => return Err(UsageError::UnknownFlavor(text.to_vec())),
                 })
             }
             b"rule" => {
@@ -805,7 +791,7 @@ impl Options {
                     let severity = setting.as_array().and_then(|it| it.first());
                     let severity = severity.unwrap_or(&setting);
                     if bun_lint::linter::severity_of(severity) != Some(Severity::Off) {
-                        return Err(UsageError(Wildcard::must_be_off(&id)));
+                        return Err(UsageError::WildcardNotOff(id));
                     }
                     self.wildcards.push(Wildcard { id, key_at: None });
                 }
@@ -831,9 +817,7 @@ impl Options {
                         b"problem" => FixType::Problem,
                         b"suggestion" => FixType::Suggestion,
                         b"layout" => FixType::Layout,
-                        _ => {
-                            return error(&[INVALID_FIX_TYPE]);
-                        }
+                        _ => return Err(UsageError::InvalidFixType),
                     });
                 }
             }
@@ -850,13 +834,7 @@ impl Options {
                 .and_then(|it| it.parse().ok())
             {
                 Some(count) => self.max_warnings = count,
-                None => {
-                    return error(&[
-                        b"Invalid value for option 'max-warnings' - expected type Int, received value: ",
-                        text,
-                        b".",
-                    ]);
-                }
+                None => return Err(UsageError::InvalidMaxWarnings(text.to_vec())),
             },
             b"format" => self.format = owned(),
             b"output-file" => self.output_file = owned(),
@@ -883,15 +861,9 @@ impl Options {
                     // For oxlint, 0 means one thread per core.
                     Some(count) if count > 0 || name == b"threads" => self.threads = count,
                     _ if name == b"concurrency" => {
-                        return error(&[
-                            b"Option concurrency: '",
-                            text,
-                            b"' is not a positive integer, 'auto' or 'off'.",
-                        ]);
+                        return Err(UsageError::InvalidConcurrency(text.to_vec()));
                     }
-                    _ => {
-                        return error(&[b"--threads takes a number, not \"", text, b"\""]);
-                    }
+                    _ => return Err(UsageError::InvalidThreads(text.to_vec())),
                 },
             },
             b"timing" => self.timing = is_on,
@@ -928,7 +900,7 @@ impl Options {
                         id: text.to_vec(),
                         key_at: None,
                     }),
-                    Some(_) => return Err(UsageError(Wildcard::must_be_off(text))),
+                    Some(_) => return Err(UsageError::WildcardNotOff(text.to_vec())),
                 }
             }
             b"deny-warnings" => self.deny_warnings = is_on,
@@ -942,15 +914,7 @@ impl Options {
             b"native-plugin-rules" => match NativePlugins::parse(text) {
                 Ok(which) => self.native_plugin_rules = which,
                 Err(UnknownPlugin(name)) => {
-                    return error(&[
-                        b"Unknown plugin \"",
-                        name,
-                        b"\" in --native-plugin-rules\n  Available plugins: ",
-                        NativePlugins::names()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                            .as_bytes(),
-                    ]);
+                    return Err(UsageError::UnknownNativePlugin(name.to_vec()));
                 }
             },
             b"eslintrc" => self.eslintrc = is_on,
@@ -971,11 +935,7 @@ impl Options {
                 });
             }
             b"cache-strategy" if !matches!(text, b"metadata" | b"content") => {
-                return error(&[
-                    b"Option cache-strategy: '",
-                    text,
-                    b"' not one of metadata or content.",
-                ]);
+                return Err(UsageError::InvalidCacheStrategy(text.to_vec()));
             }
             b"stats" | b"debug" | b"flag" | b"cache-file" | b"cache-location"
             | b"cache-strategy" => {}
@@ -998,17 +958,9 @@ impl Options {
         self.tool_specific_flags.clear();
     }
 
-    /// Returns the first flag that can't work with a `flavor` config, as written, and the tool it belongs to.
-    pub(crate) fn first_unsupported_flag(
-        &self,
-        flavor: Flavor,
-    ) -> Option<(Vec<u8>, &'static [u8])> {
-        let mut flags = self.tool_specific_flags.iter();
-        Some(
-            flags
-                .find(|it| it.is_unsupported_with(flavor))?
-                .spelling_and_tool(),
-        )
+    /// Returns the first flag that can't work with a `flavor` config.
+    pub(crate) fn first_unsupported_flag(&self, flavor: Flavor) -> Option<&ToolSpecificFlag> {
+        (self.tool_specific_flags.iter()).find(|it| it.is_unsupported_with(flavor))
     }
 
     /// `args` is everything after `lint` on the command line.
@@ -1045,7 +997,7 @@ impl Options {
     }
 
     /// Reads any named pipes passed to `--config` and `--ignore-path`. See [`fs::NamedPipes::load`].
-    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), Vec<u8>> {
+    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), fs::PipeError> {
         let mut named = Vec::new();
         if !self.config_is_from_bunfig {
             named.extend(self.config.clone());
@@ -1298,24 +1250,18 @@ impl Options {
                 b"--no-native-plugin-rules" => rewritten.push(b"--native-plugin-rules=false"),
                 _ if arg.starts_with(b"--debug=") => {
                     let debug_options = &arg[b"--debug=".len()..];
-                    let cannot_parse = [b"couldn't parse `", debug_options, b"`: "].concat();
                     for option in strings::split(debug_options, b",") {
                         rewritten.push(match option {
                             b"files" if debug_options == b"files" => b"--list-files",
                             b"files" => {
-                                return error(&[
-                                    &cannot_parse[..],
-                                    b"debug option 'files' cannot be combined with other debug options",
-                                ]);
+                                return Err(UsageError::DebugFilesCombined(debug_options.to_vec()));
                             }
                             b"timings" => b"--timing",
                             _ => {
-                                return error(&[
-                                    &cannot_parse[..],
-                                    b"'",
-                                    option,
-                                    b"' is not a known debug option",
-                                ]);
+                                return Err(UsageError::UnknownDebugOption {
+                                    options: debug_options.to_vec(),
+                                    option: option.to_vec(),
+                                });
                             }
                         });
                     }

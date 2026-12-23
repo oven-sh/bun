@@ -380,7 +380,7 @@ pub(crate) fn lint(
                 files += 1;
                 if seen.insert(Arc::as_ptr(config)) {
                     if let Some(error) = &config.error {
-                        return Err(Fatal(error.message()));
+                        return Err(error.clone().into());
                     }
                     rules.add(config, loader.wants_types(&target.loaded, config));
                 }

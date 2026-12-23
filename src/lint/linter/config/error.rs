@@ -470,14 +470,14 @@ impl ConfigError {
                     b"\n\nPlease remove the \"plugins\" setting from either config or remove either plugin installation.",
                 ]
             }
-            ExtendedConfigNotLoaded(why) => &[why.message()],
+            ExtendedConfigNotLoaded(why) => &[&why.message()],
             LegacyPluginNotLoaded(name, importer, why) => &[
                 b"Failed to load plugin '",
                 name,
                 b"' declared in '",
                 importer,
                 b"': ",
-                why.message(),
+                &why.message(),
             ],
             ParserNotLoaded(name, importer, why) => &[
                 b"Failed to load parser '",
@@ -485,7 +485,7 @@ impl ConfigError {
                 b"' declared in '",
                 importer,
                 b"': ",
-                why.message(),
+                &why.message(),
             ],
         };
         parts.concat()

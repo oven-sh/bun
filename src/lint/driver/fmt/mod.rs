@@ -17,7 +17,7 @@ pub use bun_format::options::Flavor as FormatFlavor;
 pub(crate) use files::Exclusions;
 
 use crate::doctor::{Modules, watching};
-use crate::run::{Environment, Fatal, Outcome, Pool};
+use crate::run::{Environment, Outcome, Pool};
 use crate::{fs, git, paths};
 use bstr::BStr;
 use bun_collections::index_sort::sort_slice_by;
@@ -1481,7 +1481,7 @@ impl Run<'_> {
         configs.name(paths::dirname(&path));
         let scope = match configs.for_directory(paths::dirname(&path)) {
             Ok(scope) => scope,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error.message()),
         };
         let language = language_of(configs, &scope, &path);
         let is_ignored = ignored.ignores_file(&path, configs.config_ignores(&scope));
@@ -1500,7 +1500,7 @@ impl Run<'_> {
         }
         let mut options = match configs.options_for(&scope, &path) {
             Ok(options) => options,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error.message()),
         };
         // oxfmt echoes a Svelte component that it isn't set up to format.
         let is_skipped_by_oxfmt = language == Language::Unknown
@@ -1566,7 +1566,7 @@ impl Run<'_> {
         let found = scope.and_then(|scope| Ok((configs.options_without_name(&scope)?, scope)));
         let (mut options, scope) = match found {
             Ok(found) => found,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error.message()),
         };
         // `--config-precedence` can make a config file without `parser` win over the flag.
         let Some(parser) = options.options.parser.clone() else {
@@ -1781,7 +1781,7 @@ impl Run<'_> {
         let only = (options.only.as_ref()).map(|it| git::Files::read(it, self.environment, false));
         let only = match only.transpose() {
             Ok(only) => only,
-            Err(Fatal(error)) => return self.fail(&error),
+            Err(error) => return self.fail(&error.message()),
         };
         let is_partly_staged = |target: &Target| {
             only.as_ref()
@@ -1825,7 +1825,7 @@ impl Run<'_> {
             match fs::write_atomically(&written_files, cwd, &target.path, formatted) {
                 Ok(()) => Done::Different(before + began.elapsed()),
                 Err(why) => {
-                    let name = paths::relative(cwd, &target.path);
+                    let (name, why) = (paths::relative(cwd, &target.path), why.message());
                     Done::Failed([b"Unable to write file \"", &name[..], b"\":\n", &why].concat())
                 }
             }
@@ -1980,7 +1980,7 @@ impl Run<'_> {
             (!needs_all_files).then_some(&meanwhile),
         ) {
             Ok(expanded) => expanded,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+            Err(error) => return self.fail_to_start(configs.flavor(), &error.message()),
         };
         if let Some(only) = &only {
             expanded.retain(|it| match it {
@@ -2106,7 +2106,7 @@ impl Run<'_> {
                     self.out.stdout = report;
                     self.out
                 }
-                Err(Fatal(error)) => self.fail_to_start(configs.flavor(), &error),
+                Err(error) => self.fail_to_start(configs.flavor(), &error.message()),
             };
         }
         if options.list_files {
@@ -2142,7 +2142,7 @@ impl Run<'_> {
             }
             let done = match configs.options_for(&target.scope, &target.path) {
                 Ok(options) => format_target(target, options, scratch, true),
-                Err(error) => Some(Done::Failed(error.0)),
+                Err(error) => Some(Done::Failed(error.message())),
             };
             if !scratch.warnings.is_empty() {
                 let all = std::mem::take(&mut scratch.warnings);
@@ -2330,10 +2330,11 @@ impl Run<'_> {
         }
         if let Some(only) = &only {
             if !partly_staged.is_empty() {
-                self.error(&only.partly_staged_error(&mut partly_staged, "formatted"));
+                let error = only.partly_staged_error(&mut partly_staged, git::Rewrite::Format);
+                self.error(&error.message());
             }
-            if let Err(Fatal(error)) = only.stage(&written_paths) {
-                self.error(&error);
+            if let Err(error) = only.stage(&written_paths) {
+                self.error(&error.message());
             }
         }
         for warning in std::mem::take(&mut *configs.warnings.lock()) {
@@ -2523,8 +2524,8 @@ impl Run<'_> {
                 let other = other.map(|it| &it.path[..]);
                 crate::init::FORMAT.add(other, self.options.bunfig_above(), self.environment)
             }
-            Ok(Err(Fatal(error))) => self.fail_to_start(configs.flavor(), &error),
-            Err(Fatal(error)) => self.fail_to_start(configs.flavor(), error),
+            Ok(Err(error)) => self.fail_to_start(configs.flavor(), &error.message()),
+            Err(error) => self.fail_to_start(configs.flavor(), &error.message()),
         }
     }
 
@@ -2585,7 +2586,7 @@ impl Run<'_> {
             configs.name(paths::dirname(&path));
             let scope = match configs.for_directory(paths::dirname(&path)) {
                 Ok(scope) => scope,
-                Err(Fatal(error)) => return self.fail(&error),
+                Err(error) => return self.fail(&error.message()),
             };
             return match &scope.config {
                 Some(config) => {
@@ -2601,8 +2602,8 @@ impl Run<'_> {
                 }
             };
         }
-        if let Err(Fatal(error)) = configs.check() {
-            return self.fail_to_start(configs.flavor(), &error);
+        if let Err(error) = configs.check() {
+            return self.fail_to_start(configs.flavor(), &error.message());
         }
         let from_flag = options.format.iter().rfind(|it| it.0 == b"parser");
         let is_unknown = |it: &&(&[u8], Vec<u8>)| Kind::from_parser(&it.1).is_none();
@@ -2634,7 +2635,7 @@ impl Run<'_> {
         } else {
             let mut ignored = match Ignored::new(options, &environment.cwd, conventions) {
                 Ok(ignored) => ignored,
-                Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
+                Err(error) => return self.fail_to_start(configs.flavor(), &error.message()),
             };
             match &options.stdin_filepath {
                 Some(name) => self.format_stdin(&configs, &ignored, name),
@@ -2679,6 +2680,6 @@ fn run_in(options: &Options, environment: &Environment, modules: Option<&Modules
     };
     match loaded {
         Ok(()) => run.execute(),
-        Err(why) => run.fail(&why),
+        Err(why) => run.fail(&why.message()),
     }
 }

@@ -87,7 +87,9 @@ use bun_sort::SortByNumber;
 use cache::Cache;
 pub use error::{ConfigError, RuleProblem};
 pub(crate) use eslintrc::InvalidParserOptions;
-pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
+pub use eslintrc::{
+    Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadError, LoadLegacy,
+};
 pub use flat::{LoadLocatedPlugin, NamedPlugin, Note, OlderPlugin};
 use ignore_lines::IgnoreLines;
 use merge::RuleSetting;

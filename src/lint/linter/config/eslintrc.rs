@@ -29,6 +29,7 @@ use crate::linter::{schema, write_json};
 use crate::options::Json;
 use crate::paths::{self, Style};
 use bun_core::strings;
+use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 /// A config file, or something treated as one: `.eslintignore`, the command line.
@@ -57,6 +58,17 @@ pub enum LegacyKind {
     Parser,
 }
 
+/// The error of whoever reads the files. Its type is in a crate that depends on this one.
+pub trait LoadError: Send + Sync {
+    fn message(&self) -> Vec<u8>;
+}
+
+impl fmt::Debug for dyn LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        bstr::BStr::new(&self.message()).fmt(f)
+    }
+}
+
 /// Why something a file refers to can't be used.
 #[derive(Clone, Debug)]
 pub enum LegacyFailure {
@@ -67,15 +79,16 @@ pub enum LegacyFailure {
     Thrown(Vec<u8>),
     /// The script that loads it has nothing for it.
     NotLoaded,
-    /// What [`LoadLegacy`] says about a file that it can't read or run.
-    Unreadable(Vec<u8>),
+    /// [`LoadLegacy`] can't read or run a file.
+    Unreadable(Arc<dyn LoadError>),
 }
 
 impl LegacyFailure {
-    pub fn message(&self) -> &[u8] {
+    pub fn message(&self) -> Vec<u8> {
         match self {
-            Self::Missing(text) | Self::Thrown(text) | Self::Unreadable(text) => text,
-            Self::NotLoaded => b"The file could not be loaded.",
+            Self::Missing(text) | Self::Thrown(text) => text.clone(),
+            Self::NotLoaded => b"The file could not be loaded.".to_vec(),
+            Self::Unreadable(error) => error.message(),
         }
     }
 }

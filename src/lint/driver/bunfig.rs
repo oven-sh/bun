@@ -9,16 +9,16 @@
 //!
 //! Bun's bunfig.toml loader finds and parses the file, then calls into this module.
 
-use crate::args::{Param, UsageError, error};
+use crate::args::{Param, UsageError};
 use crate::cli::Wildcard;
 use crate::format::Format;
-use bun_ast::expr::Data;
+use bun_ast::expr::{Data, Tag};
 use bun_ast::{Expr, Loc};
 use bun_clap::Values;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::language::Tool;
-use bun_lint::linter::config::glob_error;
+use bun_lint::linter::config::{InvalidGlob, glob_error};
 use bun_lint::linter::{EntryPart, Step, write_json};
 use bun_lint::options::Json;
 use bun_lint::utils::text::number_to_string;
@@ -35,22 +35,136 @@ pub enum BunfigOrigin {
 /// An error in a section, and its location in the file.
 pub struct BunfigError {
     pub at: Loc,
-    pub message: Vec<u8>,
+    reason: Reason,
 }
 
-fn reject<T>(at: Loc, parts: &[&[u8]]) -> Result<T, BunfigError> {
-    Err(BunfigError {
-        at,
-        message: parts.concat(),
-    })
+enum Reason {
+    /// The key's flag rejects the value.
+    Usage(UsageError),
+    WrongType {
+        expected: Types,
+        received: Tag,
+    },
+    /// One of [`Table::actions`].
+    Action {
+        key: Vec<u8>,
+        flag: &'static [u8],
+    },
+    /// `meant` is the key to suggest, if any.
+    UnknownKey {
+        key: Vec<u8>,
+        section: Vec<u8>,
+        meant: Option<Vec<u8>>,
+    },
+    FormatSection,
+    OverridesIsTable {
+        section: &'static [u8],
+    },
+    OverrideWithoutFiles,
+    InvalidSeverity {
+        subject: Vec<u8>,
+        value: Json,
+    },
+    InvalidGlobal {
+        name: Vec<u8>,
+        value: Json,
+    },
+    EmptyPluginName,
+    PluginWithoutSpecifier,
+    FractionalMaxWarnings,
+    TooDeep,
+    SortImports(Vec<u8>),
+    Glob(InvalidGlob),
 }
 
-fn expected<T>(what: &str, value: &Expr) -> Result<T, BunfigError> {
-    let received = value.data.tag_name().as_bytes();
-    reject(
-        value.loc,
-        &[b"expected ", what.as_bytes(), b" but received ", received],
-    )
+/// The types that a value can have.
+type Types = &'static [Tag];
+
+impl Reason {
+    fn message(&self) -> Vec<u8> {
+        match self {
+            Reason::Usage(UsageError::InvalidFixType) => {
+                b"Unknown fix type\n  Expected \"directive\", \"problem\", \"suggestion\", or \"layout\"".to_vec()
+            }
+            Reason::Usage(
+                error @ UsageError::InvalidFormatOption {
+                    name: b"svelte.sortOrder",
+                    ..
+                },
+            ) => [
+                &error.message()[..],
+                b"\n  Use \"none\", or all four parts in the order you want: \"options-scripts-markup-styles\"",
+            ]
+            .concat(),
+            Reason::Usage(error) => error.message(),
+            Reason::WrongType { expected, received } => {
+                let expected: Vec<&str> = expected.iter().map(|it| it.type_name()).collect();
+                let (expected, received) = (expected.join(" or "), received.type_name());
+                format!("expected {expected} but received {received}").into_bytes()
+            }
+            Reason::Action { key, flag } => [
+                b"\"",
+                &key[..],
+                b"\" cannot be set in bunfig.toml\n  Use --",
+                flag,
+                b" on the command line",
+            ]
+            .concat(),
+            Reason::UnknownKey {
+                key,
+                section,
+                meant,
+            } => {
+                let mut message = [b"Unknown key \"", &key[..], b"\" in [", section, b"]"].concat();
+                if let Some(meant) = meant {
+                    message.extend([b"\n  Did you mean \"", &meant[..], b"\"?"].concat());
+                }
+                message
+            }
+            Reason::FormatSection => b"Unknown section [format]\n  Did you mean [fmt]?".to_vec(),
+            Reason::OverridesIsTable { section } => [
+                b"\"overrides\" is an array of tables\n  Write [[",
+                *section,
+                b".overrides]], with two brackets",
+            ]
+            .concat(),
+            Reason::OverrideWithoutFiles => b"an override needs \"files\"".to_vec(),
+            Reason::InvalidSeverity { subject, value } => {
+                crate::native::invalid_severity(subject, value)
+            }
+            Reason::InvalidGlobal { name, value } => {
+                let mut message = Vec::new();
+                write_json(&mut message, value);
+                message.extend_from_slice(b" is not a valid value for the global ");
+                message.extend_from_slice(name);
+                message.extend_from_slice(b"\n  Expected \"readonly\", \"writable\", or \"off\"");
+                message
+            }
+            Reason::EmptyPluginName => b"A plugin's name can't be empty".to_vec(),
+            Reason::PluginWithoutSpecifier => {
+                b"A plugin needs a specifier\n  A path, or the name of a package".to_vec()
+            }
+            Reason::FractionalMaxWarnings => b"maxWarnings must be a whole number".to_vec(),
+            Reason::TooDeep => b"this value is nested too deeply".to_vec(),
+            Reason::SortImports(message) => message.clone(),
+            Reason::Glob(error) => error.message(),
+        }
+    }
+}
+
+impl std::fmt::Display for BunfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        bstr::BStr::new(&self.reason.message()).fmt(f)
+    }
+}
+
+fn reject<T>(at: Loc, reason: Reason) -> Result<T, BunfigError> {
+    Err(BunfigError { at, reason })
+}
+
+fn expected<T>(expected: Types, value: &Expr) -> Result<T, BunfigError> {
+    let received = value.data.tag();
+    reject(value.loc, Reason::WrongType { expected, received })
 }
 
 /// `Options::set`
@@ -166,20 +280,12 @@ impl Table {
         }
         let positive = |flag: &&'static [u8]| flag.strip_prefix(b"no-").unwrap_or(flag);
         if let Some(flag) = (self.actions.iter()).find(|flag| key_of(positive(flag)) == key) {
-            return reject(
-                at,
-                &[
-                    b"\"",
-                    key,
-                    b"\" cannot be set in bunfig.toml\n  Use --",
-                    flag,
-                    b" on the command line",
-                ],
-            );
+            let key = key.to_vec();
+            return reject(at, Reason::Action { key, flag });
         }
         let section = self.section.as_bytes();
         match self.renamed.iter().find(|it| key_of(it.1) == key) {
-            Some((meant, _)) => reject(at, &[&not_a_key(key, section, Some(meant))]),
+            Some((meant, _)) => reject(at, not_a_key(key, section, Some(meant.to_vec()))),
             None => unknown_key(key, at, section, self.keys()),
         }
     }
@@ -190,13 +296,12 @@ impl Table {
     }
 }
 
-/// Error message for `key`, which isn't a key of the `section` table. `meant` is the key to suggest, if any.
-fn not_a_key(key: &[u8], section: &[u8], meant: Option<&[u8]>) -> Vec<u8> {
-    let mut message = [b"Unknown key \"", key, b"\" in [", section, b"]"].concat();
-    if let Some(meant) = meant {
-        message.extend_from_slice(&[b"\n  Did you mean \"", meant, b"\"?"].concat());
+fn not_a_key(key: &[u8], section: &[u8], meant: Option<Vec<u8>>) -> Reason {
+    Reason::UnknownKey {
+        key: key.to_vec(),
+        section: section.to_vec(),
+        meant,
     }
-    message
 }
 
 /// Rejects `key`, which isn't one of `keys` (all the keys of the `section` table), and suggests the closest one.
@@ -210,13 +315,15 @@ fn unknown_key<T>(
         .map(|it| (strings::edit_distance(key.iter().copied(), &it[..]), it))
         .min_by_key(|it| it.0)
         .filter(|it| it.0 <= key.len().max(3) / 3);
-    let closest = closest.as_ref().map(|it| &it.1[..]);
-    reject(at, &[&not_a_key(key, section, closest)])
+    reject(at, not_a_key(key, section, closest.map(|it| it.1)))
 }
 
 fn at(value: &Expr) -> impl Fn(UsageError) -> BunfigError {
     let at = value.loc;
-    move |UsageError(message)| BunfigError { at, message }
+    move |error| BunfigError {
+        at,
+        reason: Reason::Usage(error),
+    }
 }
 
 /// Applies `value` as the value of the flag `param`.
@@ -224,23 +331,23 @@ fn apply_value(param: &'static Param, value: &Expr, set: &mut Set) -> Result<(),
     let name = param.names.long.unwrap_or_default();
     match (param.takes_value, &value.data) {
         (Values::None, Data::EBoolean(it)) => set(name, None, it.value).map_err(at(value)),
-        (Values::None, _) => expected("boolean", value),
+        (Values::None, _) => expected(&[Tag::EBoolean], value),
         (Values::Many, Data::EArray(items)) => items.slice().iter().try_for_each(|item| {
-            set(name, Some(&text_of(param, item, "string")?), true).map_err(at(item))
+            set(name, Some(&text_of(param, item, &[Tag::EString])?), true).map_err(at(item))
         }),
         (Values::Many, _) => {
-            set(name, Some(&text_of(param, value, "array")?), true).map_err(at(value))
+            set(name, Some(&text_of(param, value, &[Tag::EArray])?), true).map_err(at(value))
         }
-        _ => set(name, Some(&text_of(param, value, "string")?), true).map_err(at(value)),
+        _ => set(name, Some(&text_of(param, value, &[Tag::EString])?), true).map_err(at(value)),
     }
 }
 
 /// The text you'd write after the flag `param` to pass `value`. A flag takes a number if the help shows its value as
 /// `<n>`. `what` is the expected type to mention in the error when the flag takes a string.
-fn text_of(param: &Param, value: &Expr, what: &str) -> Result<Vec<u8>, BunfigError> {
+fn text_of(param: &Param, value: &Expr, what: Types) -> Result<Vec<u8>, BunfigError> {
     match (&mut bun_lint::json::from_parsed(value), param.id.value) {
         (Some(Json::Number(number)), b"n") => Ok(number_to_string(*number)),
-        (_, b"n") => expected("number", value),
+        (_, b"n") => expected(&[Tag::ENumber], value),
         (Some(Json::String(text)), _) => Ok(std::mem::take(text)),
         _ => expected(what, value),
     }
@@ -254,7 +361,7 @@ struct Key {
 /// The keys of the table `section`, with their values.
 fn entries(section: &Expr) -> Result<Vec<(Key, &Expr)>, BunfigError> {
     let Data::EObject(table) = &section.data else {
-        return expected("object", section);
+        return expected(&[Tag::EObject], section);
     };
     let entries = table.properties.iter().filter_map(|it| {
         let (key, value) = (it.key.as_ref()?, it.value.as_ref()?);
@@ -388,10 +495,10 @@ impl ValueType {
             | (ValueType::Array, Data::EArray(_)) => Ok(()),
             (ValueType::Strings, Data::EArray(items)) => (items.slice().iter())
                 .find(|it| !it.is_string())
-                .map_or(Ok(()), |it| expected("string", it)),
-            (ValueType::Boolean, _) => expected("boolean", value),
-            (ValueType::String, _) => expected("string", value),
-            (ValueType::Strings | ValueType::Array, _) => expected("array", value),
+                .map_or(Ok(()), |it| expected(&[Tag::EString], it)),
+            (ValueType::Boolean, _) => expected(&[Tag::EBoolean], value),
+            (ValueType::String, _) => expected(&[Tag::EString], value),
+            (ValueType::Strings | ValueType::Array, _) => expected(&[Tag::EArray], value),
         }
     }
 }
@@ -400,15 +507,15 @@ impl ValueType {
 #[derive(Copy, Clone)]
 enum As {
     /// As one JSON value. The function validates it.
-    Json(fn(&[u8]) -> Result<(), Vec<u8>>),
+    Json(fn(&[u8]) -> Result<(), Reason>),
     /// As one entry per option.
     Parts,
 }
 
-fn check_sort_imports(json: &[u8]) -> Result<(), Vec<u8>> {
+fn check_sort_imports(json: &[u8]) -> Result<(), Reason> {
     let mut sort = bun_format::sort_imports::Settings::default();
     sort.set(b"sortImports", json);
-    sort.compile().map(|_| ())
+    sort.compile().map(|_| ()).map_err(Reason::SortImports)
 }
 
 /// A `[fmt]` key that takes `true`, `false`, or a table of options.
@@ -500,7 +607,7 @@ impl Feature {
                 return options.set(self.flag, None, it.value).map_err(at(value));
             }
             Data::EObject(_) => entries(value)?,
-            _ => return expected("boolean or object", value),
+            _ => return expected(&[Tag::EBoolean, Tag::EObject], value),
         };
         let mut parts = Vec::new();
         for (key, value) in table {
@@ -525,16 +632,8 @@ impl Feature {
                 .set(name, &text)
                 .is_err()
             {
-                let hint: &[u8] = match name {
-                    b"svelte.sortOrder" => {
-                        b"\n  Use \"none\", or all four parts in the order you want: \"options-scripts-markup-styles\""
-                    }
-                    _ => b"",
-                };
-                return reject(
-                    value.loc,
-                    &[b"Invalid ", name, b" value: ", &text, b".", hint],
-                );
+                let error = UsageError::InvalidFormatOption { name, value: text };
+                return Err(at(value)(error));
             }
             parts.push((name, text));
         }
@@ -543,7 +642,7 @@ impl Feature {
             As::Json(check) => {
                 write_json(&mut whole, &json_of(value)?);
                 let at = value.loc;
-                check(&whole).map_err(|message| BunfigError { at, message })?;
+                check(&whole).map_err(|reason| BunfigError { at, reason })?;
             }
             As::Parts => whole.extend_from_slice(b"true"),
         }
@@ -556,10 +655,7 @@ impl Feature {
 /// Parses `file`'s `[fmt]` section.
 pub fn format(file: &Expr) -> Result<Option<crate::fmt::cli::Options>, BunfigError> {
     if let Some(section) = file.get(b"format") {
-        return reject(
-            section.loc,
-            &[b"Unknown section [format]\n  Did you mean [fmt]?"],
-        );
+        return reject(section.loc, Reason::FormatSection);
     }
     let Some(section) = file.get(b"fmt") else {
         return Ok(None);
@@ -599,7 +695,8 @@ fn set_in_format(
                     .set(name, value)
                     .is_err() =>
             {
-                error(&[b"Invalid ", *name, b" value: ", &value[..], b"."])
+                let value = value.clone();
+                Err(UsageError::InvalidFormatOption { name, value })
             }
             _ => Ok(()),
         }
@@ -614,10 +711,10 @@ fn patterns(value: &Expr) -> Result<Vec<Vec<u8>>, BunfigError> {
             ValueType::Strings.check(value)?;
             all.drain(..).filter_map(Json::into_string).collect()
         }
-        _ => return expected("string or array", value),
+        _ => return expected(&[Tag::EString, Tag::EArray], value),
     };
     match all.iter().find_map(|it| glob_error(it)) {
-        Some(pattern_error) => reject(value.loc, &[&pattern_error.message()]),
+        Some(pattern_error) => reject(value.loc, Reason::Glob(pattern_error)),
         None => Ok(all),
     }
 }
@@ -666,25 +763,18 @@ fn overrides(value: &Expr) -> Result<Vec<crate::fmt::cli::Override>, BunfigError
 }
 
 /// The tables in `value`, which is the `overrides` array of `section`.
-fn tables_of<'e>(value: &'e Expr, section: &[u8]) -> Result<&'e [Expr], BunfigError> {
+fn tables_of<'e>(value: &'e Expr, section: &'static [u8]) -> Result<&'e [Expr], BunfigError> {
     match &value.data {
         Data::EArray(items) => Ok(items.slice()),
-        Data::EObject(_) => reject(
-            value.loc,
-            &[
-                b"\"overrides\" is an array of tables\n  Write [[",
-                section,
-                b".overrides]], with two brackets",
-            ],
-        ),
-        _ => expected("array", value),
+        Data::EObject(_) => reject(value.loc, Reason::OverridesIsTable { section }),
+        _ => expected(&[Tag::EArray], value),
     }
 }
 
 /// Rejects `item`, an entry of `overrides`, if it has no `files` to say what it applies to.
 fn needs_files(item: &Expr, files: &[Vec<u8>]) -> Result<(), BunfigError> {
     match files.is_empty() {
-        true => reject(item.loc, &[b"an override needs \"files\""]),
+        true => reject(item.loc, Reason::OverrideWithoutFiles),
         false => Ok(()),
     }
 }
@@ -829,15 +919,13 @@ const _: () = assert!(
 fn severity_of(subject: &[u8], value: &Expr) -> Result<Severity, BunfigError> {
     let setting_json = json_of(value)?;
     let severity = bun_lint::linter::severity_of(&setting_json);
-    severity.map_or_else(
-        || {
-            reject(
-                value.loc,
-                &[&crate::native::invalid_severity(subject, &setting_json)],
-            )
+    severity.ok_or_else(|| BunfigError {
+        at: value.loc,
+        reason: Reason::InvalidSeverity {
+            subject: subject.to_vec(),
+            value: setting_json,
         },
-        Ok,
-    )
+    })
 }
 
 /// Byte offset of a value in bunfig.toml, and of the values nested in it.
@@ -919,13 +1007,13 @@ pub struct BunfigPlugin {
 /// oxlint's `jsPlugins`.
 fn plugins(value: &Expr) -> Result<(Vec<Vec<u8>>, Vec<BunfigPlugin>), BunfigError> {
     let Data::EArray(items) = &value.data else {
-        return expected("array", value);
+        return expected(&[Tag::EArray], value);
     };
     let (mut specifiers, mut plugin_entries) = (Vec::new(), Vec::new());
     for item in items.slice() {
         let text = |value: &Expr| match json_of(value)?.as_str() {
             Some(text) => Ok(text.to_vec()),
-            None => expected("string", value),
+            None => expected(&[Tag::EString], value),
         };
         let (mut specifier, mut alias) = (None, None);
         match &item.data {
@@ -936,7 +1024,7 @@ fn plugins(value: &Expr) -> Result<(Vec<Vec<u8>>, Vec<BunfigPlugin>), BunfigErro
                         b"name" => {
                             let name = text(value)?;
                             if name.is_empty() {
-                                return reject(value.loc, &[b"A plugin's name can't be empty"]);
+                                return reject(value.loc, Reason::EmptyPluginName);
                             }
                             alias = Some(name);
                         }
@@ -955,10 +1043,7 @@ fn plugins(value: &Expr) -> Result<(Vec<Vec<u8>>, Vec<BunfigPlugin>), BunfigErro
             _ => specifier = Some(text(item)?),
         }
         let Some(specifier) = specifier else {
-            return reject(
-                item.loc,
-                &[b"A plugin needs a specifier\n  A path, or the name of a package"],
-            );
+            return reject(item.loc, Reason::PluginWithoutSpecifier);
         };
         specifiers.push(specifier);
         plugin_entries.push(BunfigPlugin {
@@ -980,10 +1065,7 @@ pub struct BunfigRule {
 
 fn json_of(value: &Expr) -> Result<Json, BunfigError> {
     let json = bun_lint::json::from_parsed(value);
-    json.map_or_else(
-        || reject(value.loc, &[b"this value is nested too deeply"]),
-        Ok,
-    )
+    json.map_or_else(|| reject(value.loc, Reason::TooDeep), Ok)
 }
 
 /// The return type of [`rules`]: the individual rules, each one's location, and the wildcards.
@@ -1001,7 +1083,7 @@ fn rules(table: &Expr) -> Result<Rules, BunfigError> {
         let key_at = rule.at.start.max(0) as usize;
         if Wildcard::plugin_of(&rule.name).is_some() {
             if bun_lint::linter::severity_of(&json_of(first)?) != Some(Severity::Off) {
-                return reject(first.loc, &[&Wildcard::must_be_off(&rule.name)]);
+                return Err(at(first)(UsageError::WildcardNotOff(rule.name)));
             }
             wildcards.push(Wildcard {
                 id: rule.name,
@@ -1062,12 +1144,8 @@ fn globals(table: &Expr) -> Result<Vec<(Vec<u8>, Json)>, BunfigError> {
             Some(Json::String(it)) if it == b"readonly" => b"readonly",
             Some(Json::String(it)) if it == b"off" => b"off",
             _ => {
-                let mut message = Vec::new();
-                write_json(&mut message, &json_of(value)?);
-                message.extend_from_slice(b" is not a valid value for the global ");
-                message.extend_from_slice(&name.name);
-                message.extend_from_slice(b"\n  Expected \"readonly\", \"writable\", or \"off\"");
-                return reject(value.loc, &[&message]);
+                let (at, name, value) = (value.loc, name.name, json_of(value)?);
+                return reject(at, Reason::InvalidGlobal { name, value });
             }
         };
         Ok((name.name, Json::String(kind.to_vec())))
@@ -1100,17 +1178,9 @@ pub fn lint(file: &Expr) -> Result<Option<crate::cli::Options>, BunfigError> {
             }
             b"maxWarnings" => match json_of(value)? {
                 Json::Number(count) if count.fract() == 0.0 => options.max_warnings = count as i64,
-                Json::Number(_) => {
-                    return reject(value.loc, &[b"maxWarnings must be a whole number"]);
-                }
-                _ => return expected("number", value),
+                Json::Number(_) => return reject(value.loc, Reason::FractionalMaxWarnings),
+                _ => return expected(&[Tag::ENumber], value),
             },
-            b"fixType" => LINT.set(&key, value, set).map_err(|mut failure| {
-                if failure.message == crate::cli::INVALID_FIX_TYPE {
-                    failure.message = b"Unknown fix type\n  Expected \"directive\", \"problem\", \"suggestion\", or \"layout\"".to_vec();
-                }
-                failure
-            })?,
             // With the flag, an unknown name is only reported when the report is printed.
             b"format" => {
                 LINT.set(&key, value, set)?;
@@ -1119,7 +1189,7 @@ pub fn lint(file: &Expr) -> Result<Option<crate::cli::Options>, BunfigError> {
                     .iter()
                     .all(|it| Format::by_name(name, *it).is_none())
                 {
-                    return reject(value.loc, &[&Format::unknown_format_error(name)]);
+                    return Err(at(value)(UsageError::UnknownFormat(name.to_vec())));
                 }
             }
             b"nativePluginRules" => {
@@ -1129,15 +1199,16 @@ pub fn lint(file: &Expr) -> Result<Option<crate::cli::Options>, BunfigError> {
                     // A trailing comma makes it a list, whatever it contains.
                     Data::EArray(items) => {
                         let names = items.slice().iter();
-                        let names =
-                            names.map(|it| text_of(LINT.param(NATIVE_PLUGIN_RULES), it, "string"));
+                        let names = names.map(|it| {
+                            text_of(LINT.param(NATIVE_PLUGIN_RULES), it, &[Tag::EString])
+                        });
                         [
                             names.collect::<Result<Vec<_>, _>>()?.join(&b","[..]),
                             b",".to_vec(),
                         ]
                         .concat()
                     }
-                    _ => return expected("boolean or array", value),
+                    _ => return expected(&[Tag::EBoolean, Tag::EArray], value),
                 };
                 set(NATIVE_PLUGIN_RULES, Some(&text), true).map_err(at(value))?;
             }

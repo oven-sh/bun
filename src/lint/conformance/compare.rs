@@ -1,8 +1,10 @@
 //! Compares a test case's recorded ESLint output with what's reported now.
 
-use bstr::BString;
+use bstr::{BStr, BString};
 use bun_lint::fix::{Fix, SuggestionKind};
-use bun_lint::linter::{LintMessage, RuleId, Suggestion, Utf16Offsets};
+use bun_lint::linter::{
+    ConfigError, LintMessage, RuleId, Suggestion, Utf16Offsets, is_parse_error,
+};
 use bun_lint::options::Json;
 use bun_lint::runner::RuleEntry;
 use bun_lint::utils::sort;
@@ -70,9 +72,7 @@ impl Outcome {
         let mut fixes: Vec<_> = messages.iter().filter_map(fix_of).collect();
         Outcome {
             has_held_back_fix: messages.iter().any(|it| held_back(it).is_some()),
-            has_parse_errors: messages
-                .iter()
-                .any(|it| it.is_fatal && it.message.starts_with(b"Parsing error")),
+            has_parse_errors: messages.iter().any(is_parse_error),
             messages: messages
                 .iter()
                 .map(|it| Reported::new(entry, code, it))
@@ -210,7 +210,8 @@ pub struct Counts {
 
 /// Sorts the messages, because the order of messages that start at the same position depends on ESLint's node visiting
 /// order.
-fn in_order(mut messages: Vec<Reported>) -> Vec<Reported> {
+fn in_order(messages: &[Reported]) -> Vec<&Reported> {
+    let mut messages: Vec<&Reported> = messages.iter().collect();
     sort::sort_by(&mut messages, |a, b| {
         (a.line, a.column, a.end, &a.message_id, &a.message).cmp(&(
             b.line,
@@ -223,10 +224,75 @@ fn in_order(mut messages: Vec<Reported>) -> Vec<Reported> {
     messages
 }
 
-/// Why a case fails, as a short summary and full details.
-pub struct Problem {
-    pub summary: &'static str,
-    pub details: String,
+/// Why a case fails.
+pub enum Problem {
+    OptionsRefused(ConfigError),
+    NotInProgram,
+    ParseErrors,
+    MessagesDiffer {
+        expected: Vec<Reported>,
+        actual: Vec<Reported>,
+    },
+    OrderDiffers {
+        expected: Vec<Reported>,
+        actual: Vec<Reported>,
+    },
+    HelpDiffers {
+        expected: Vec<BString>,
+        actual: String,
+    },
+    OutputDiffers {
+        expected: Option<BString>,
+        actual: Option<BString>,
+    },
+    /// `key` is the output's name in the recorded case.
+    OxlintOutputDiffers {
+        key: &'static [u8],
+        expected: BString,
+        actual: BString,
+    },
+}
+
+impl Problem {
+    pub fn summary(&self) -> &'static str {
+        match self {
+            Problem::OptionsRefused(_) => "the options are refused",
+            Problem::NotInProgram => "the file is not part of the program",
+            Problem::ParseErrors => "the parser rejects the code",
+            Problem::MessagesDiffer { .. } => "messages differ",
+            Problem::OrderDiffers { .. } => "the order differs",
+            Problem::HelpDiffers { .. } => "the help differs",
+            Problem::OutputDiffers { .. } | Problem::OxlintOutputDiffers { .. } => "output differs",
+        }
+    }
+
+    pub fn details(&self) -> String {
+        match self {
+            Problem::OptionsRefused(error) => format!("  {}", BStr::new(&error.message())),
+            Problem::NotInProgram | Problem::ParseErrors => String::new(),
+            Problem::MessagesDiffer { expected, actual } => {
+                let (expected, actual) = (in_order(expected), in_order(actual));
+                format!("  expected: {expected:#?}\n  actual: {actual:#?}")
+            }
+            Problem::OrderDiffers { expected, actual } => {
+                format!("  expected: {expected:#?}\n  actual: {actual:#?}")
+            }
+            Problem::HelpDiffers { expected, actual } => {
+                format!("  expected: {expected:?}\n  actual: {actual:?}")
+            }
+            Problem::OutputDiffers { expected, actual } => {
+                format!("  expected: {expected:?}\n  actual: {actual:?}")
+            }
+            Problem::OxlintOutputDiffers {
+                key,
+                expected,
+                actual,
+            } => {
+                let key = bstr::BStr::new(key);
+                format!("  {key}\n  expected: {expected:?}\n  actual: {actual:?}")
+            }
+        }
+    }
 }
 
 /// Checks `messages`, reported for `code`, against oxlint's recorded output. It compares the messages without their
@@ -270,9 +336,9 @@ pub(crate) fn oxlint_problem(
             }
             help if helps.iter().any(|it| **it == help) => {}
             help => {
-                return Some(Problem {
-                    summary: "the help differs",
-                    details: format!("  expected: {helps:?}\n  actual: {help:?}"),
+                return Some(Problem::HelpDiffers {
+                    expected: helps.into_iter().map(BString::from).collect(),
+                    actual: help.to_owned(),
                 });
             }
         }
@@ -310,14 +376,10 @@ pub(crate) fn oxlint_problem(
             Some(0) => {}
             Some(_) => has_held_back_fix = true,
             None => {
-                return Some(Problem {
-                    summary: "output differs",
-                    details: format!(
-                        "  {}\n  expected: {:?}\n  actual: {:?}",
-                        bstr::BStr::new(key),
-                        bstr::BStr::new(&expected),
-                        bstr::BStr::new(outputs.get(step).map_or(&[][..], Vec::as_slice))
-                    ),
+                return Some(Problem::OxlintOutputDiffers {
+                    key,
+                    expected: expected.into(),
+                    actual: outputs.get(step).map_or(&[][..], Vec::as_slice).into(),
                 });
             }
         }
@@ -329,27 +391,20 @@ pub(crate) fn oxlint_problem(
 
 /// Checks `outcome` against the recorded case. `outcome` is `None` if the code wasn't linted at all.
 pub fn problem_of(outcome: Option<Outcome>, case: &Json, counts: &Counts) -> Option<Problem> {
-    let problem = |summary, details| Some(Problem { summary, details });
     let Some(outcome) = outcome else {
-        return problem("the file is not part of the program", String::new());
+        return Some(Problem::NotInProgram);
     };
     if outcome.has_parse_errors {
-        return problem("the parser rejects the code", String::new());
+        return Some(Problem::ParseErrors);
     }
     let (actual, expected) = (outcome.messages, expected_messages(case));
     if actual != expected {
-        let order = || format!("  expected: {expected:#?}\n  actual: {actual:#?}");
-        let unsorted_details = counts.fails_on_order.then(order);
-        let (actual, expected) = (in_order(actual), in_order(expected));
-        if actual != expected {
-            return problem(
-                "messages differ",
-                format!("  expected: {expected:#?}\n  actual: {actual:#?}"),
-            );
+        if in_order(&actual) != in_order(&expected) {
+            return Some(Problem::MessagesDiffer { expected, actual });
         }
         counts.reordered_cases.fetch_add(1, Ordering::Relaxed);
-        if let Some(details) = unsorted_details {
-            return problem("the order differs", details);
+        if counts.fails_on_order {
+            return Some(Problem::OrderDiffers { expected, actual });
         }
     }
     let (actual, expected) = (
@@ -357,10 +412,10 @@ pub fn problem_of(outcome: Option<Outcome>, case: &Json, counts: &Counts) -> Opt
         string_of(case, b"output").map(bstr::BStr::new),
     );
     if actual != expected {
-        return problem(
-            "output differs",
-            format!("  expected: {expected:?}\n  actual: {actual:?}"),
-        );
+        return Some(Problem::OutputDiffers {
+            expected: expected.map(BString::from),
+            actual: actual.map(BString::from),
+        });
     }
     (counts.cases_with_held_back_fix)
         .fetch_add(usize::from(outcome.has_held_back_fix), Ordering::Relaxed);

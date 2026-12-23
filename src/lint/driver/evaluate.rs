@@ -2,7 +2,7 @@
 //! file in a separate process, which prints the file's exports as JSON.
 
 use crate::paths;
-use crate::run::{Environment, Fatal, Script, Source};
+use crate::run::{Environment, Fatal, Script, ScriptError, Source};
 use bun_core::strings;
 use bun_lint::linter::write_json;
 use bun_lint::options::Json;
@@ -87,17 +87,8 @@ pub(crate) fn evaluate_with(
     path: &[u8],
     argument: &[u8],
 ) -> Result<Json, Fatal> {
-    run(environment, source, path, argument).map_err(|why| {
-        Fatal(
-            [
-                b"Cannot load the configuration file ",
-                path,
-                b":\n",
-                &why[..],
-            ]
-            .concat(),
-        )
-    })
+    run(environment, source, path, argument)
+        .map_err(|why| Fatal::ConfigScriptFailed(path.to_vec(), why))
 }
 
 /// Runs the script `source` with the argument `input` and returns its result. The script treats `directory` as the
@@ -107,7 +98,7 @@ pub(crate) fn evaluate_input(
     source: Source,
     directory: &[u8],
     input: &[u8],
-) -> Result<Json, Vec<u8>> {
+) -> Result<Json, ScriptError> {
     // The file doesn't exist. Only its directory matters.
     run(environment, source, &paths::join(directory, b"-"), input)
 }
@@ -118,8 +109,7 @@ fn run(
     source: Source,
     path: &[u8],
     argument: &[u8],
-) -> Result<Json, Vec<u8>> {
-    const SILENT: &[u8] = b"It exited before it exported a config.";
+) -> Result<Json, ScriptError> {
     let text = |it: &[u8]| Json::String(it.to_vec());
     let command_line = environment.command_line.iter().map(|it| text(it));
     // See evaluate-start.js.
@@ -139,14 +129,8 @@ fn run(
         cwd: &environment.cwd,
         loads_all: false,
     };
-    let printed = (environment.run_script)(&script).map_err(|why| match why.trim_ascii_end() {
-        // It exited without printing anything, as with `process.exit(1)`.
-        b"" => SILENT.to_vec(),
-        why => why.to_vec(),
-    })?;
-    let Some(entries) = finish_payload(&printed) else {
-        return Err(SILENT.to_vec());
-    };
+    let printed = (environment.run_script)(&script)?;
+    let entries = finish_payload(&printed).ok_or(ScriptError::NoResult)?;
     let large = entries.iter().find(|it| it.0 == b"large");
     let large = large.and_then(|it| it.1.as_array()).unwrap_or_default();
     let large = large.iter().filter_map(Json::as_str).map(<[u8]>::to_vec);

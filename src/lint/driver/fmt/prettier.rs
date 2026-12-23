@@ -105,7 +105,7 @@ impl<'e> Prettier<'e> {
         }
         if writes {
             fs::write_atomically(&self.written_files, &self.cwd, path, &formatted)
-                .map_err(|why| fail(b"Unable to write", &why))?;
+                .map_err(|why| fail(b"Unable to write", &why.message()))?;
         }
         Ok(true)
     }

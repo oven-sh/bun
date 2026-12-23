@@ -383,10 +383,7 @@ fn run_case(
     if let Some(error) = &config.error
         && !has_null(case.get(b"options"))
     {
-        return Ok(Some(Problem {
-            summary: "the options are refused",
-            details: format!("  {}", BStr::new(&error.message())),
-        }));
+        return Ok(Some(Problem::OptionsRefused(error.clone())));
     }
     let in_directory = |directory: &[u8]| match filename.first() {
         Some(b'<' | b'/') => Some(filename.to_vec()),
@@ -488,8 +485,8 @@ fn describe(index: usize, case: &Json, problem: &Problem, into: &mut String) {
         BStr::new(string_of(case, b"tsconfig").unwrap_or_default()),
         BStr::new(&options),
         BStr::new(string_of(case, b"code").unwrap_or_default()),
-        problem.summary,
-        problem.details,
+        problem.summary(),
+        problem.details(),
     );
 }
 
@@ -674,7 +671,7 @@ pub fn run(bundle: &Bundle<'_>, flags: &Flags<'_>, host: &dyn Host) {
         let mut full_descriptions = String::new();
         for (index, problem) in failures {
             if !flags.table {
-                output_line!("FAIL {id}#{index} {}", problem.summary);
+                output_line!("FAIL {id}#{index} {}", problem.summary());
             }
             if flags.verbose || flags.report.is_some() {
                 describe(

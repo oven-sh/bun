@@ -516,7 +516,7 @@ impl Ignored {
         // before it.
         let cannot_read = |file: &[u8], error: &bun_sys::Error| {
             let file = paths::relative(cwd, file);
-            Fatal([b"Unable to read '", &file[..], b"': ", &fs::describe(error)].concat())
+            Fatal::Fmt([b"Unable to read '", &file[..], b"': ", &fs::describe(error)].concat())
         };
         let mut excludes = match is_oxfmt || options.ignore_path.is_some() {
             true => None,
@@ -537,7 +537,7 @@ impl Ignored {
         for file in options.ignore_path.as_deref().unwrap_or(default) {
             let file = paths::resolve(cwd, &paths::from_native(file));
             if is_oxfmt && options.ignore_path.is_some() && !fs::is_file(&file) {
-                return Err(Fatal([&file[..], b": File not found"].concat()));
+                return Err(Fatal::Fmt([&file[..], b": File not found"].concat()));
             }
             let excludes = excludes.take();
             match options.pipes.read(&file) {
@@ -1013,7 +1013,7 @@ pub(crate) fn expand_as_oxfmt(
         // Something that exists isn't a pattern, whatever it looks like.
         match strings::index_of_any(normalized, b"*?[{").is_some() && !bun_sys::exists(&path) {
             true => match glob_error(normalized) {
-                Some(pattern_error) => return Err(Fatal(pattern_error.message())),
+                Some(pattern_error) => return Err(Fatal::Fmt(pattern_error.message())),
                 None => globs.push(oxc_glob(normalized)),
             },
             false => targets.push(path),

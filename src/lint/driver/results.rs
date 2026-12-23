@@ -96,9 +96,15 @@ impl FileResult {
 
     /// oxlint's error for the file at `path`, which it can't open. It then continues with the next file. `error` is
     /// formatted like Rust prints it. For oxlint the problem belongs to no file, so `belongs_to_file` is false.
-    pub(crate) fn unopened(path: Vec<u8>, error: &[u8], belongs_to_file: bool) -> FileResult {
+    pub(crate) fn unopened(
+        path: Vec<u8>,
+        error: &bun_sys::Error,
+        belongs_to_file: bool,
+    ) -> FileResult {
+        let number = format!(" (os error {})", error.errno);
+        let error = [error.msg().unwrap_or(b"unknown error"), number.as_bytes()].concat();
         let start: &[u8] = b"Failed to open file ";
-        let message = [start, &path, b" with error \"", error, b"\""].concat();
+        let message = [start, &path, b" with error \"", &error, b"\""].concat();
         let path = if belongs_to_file { path } else { Vec::new() };
         FileResult::about(path, Severity::Error, &message)
     }

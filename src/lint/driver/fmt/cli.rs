@@ -654,7 +654,7 @@ impl Options {
     }
 
     /// Reads any named pipes passed to `--config` and `--ignore-path`. See [`fs::NamedPipes::load`].
-    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), Vec<u8>> {
+    pub(crate) fn load_pipes(&mut self, cwd: &[u8]) -> Result<(), fs::PipeError> {
         let mut named = Vec::new();
         if !self.config_is_from_bunfig {
             named.extend(self.config.clone());

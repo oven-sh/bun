@@ -6579,6 +6579,142 @@ test.concurrent("a module that imports a mock whose factory has failed with the 
   );
 });
 
+describe.concurrent("a module that failed to evaluate is not evaluated again because a module mock exists", () => {
+  const files = {
+    // The require() call makes this a CommonJS file.
+    "bad.cjs": `
+      globalThis.evaluations = (globalThis.evaluations ?? 0) + 1;
+      require("node:path");
+      throw new Error("bad.cjs failed");
+    `,
+    "a.mjs": `import "./bad.cjs";`,
+    "b.mjs": `import "./bad.cjs";`,
+    "requires.cjs": `
+      exports.errors = [];
+      for (const file of ["./a.mjs", "./b.mjs"]) {
+        try {
+          require(file);
+        } catch (error) {
+          exports.errors.push(error);
+        }
+      }
+    `,
+    "user.js": `
+      import { errors } from "./requires.cjs";
+      globalThis.users = (globalThis.users ?? 0) + 1;
+      export { errors };
+    `,
+    "required.test.js": `
+      import { expect, test } from "bun:test";
+      test("by the second module that requires an importer of it", async () => {
+        const { errors } = await import("./user.js");
+        expect((await import("./user.js")).errors).toBe(errors);
+        expect(errors.map(error => error.message)).toEqual(["bad.cjs failed", "bad.cjs failed"]);
+        expect(errors[1]).toBe(errors[0]);
+        expect([globalThis.evaluations, globalThis.users]).toEqual([1, 1]);
+      });
+    `,
+  };
+
+  test.each([
+    ["mock.module", `mock.module("./unrelated.js", () => ({}));`],
+    ["vi.mock", `vi.mock("./unrelated.js", () => ({}));`],
+    ["vi.doMock", `vi.doMock("./unrelated.js", () => ({}));`],
+    ["jest.mock", `jest.mock("./unrelated.js", () => ({}));`],
+    ["jest.doMock", `jest.doMock("./unrelated.js", () => ({}));`],
+  ])("with %s()", async (_, mockUnrelated) => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "unrelated.js": `export {};`,
+        "required.test.js": `
+          import { jest, mock, vi } from "bun:test";
+          ${mockUnrelated}
+          ${files["required.test.js"]}
+        `,
+      },
+      1,
+    );
+  });
+
+  test("with a mock of an earlier test file, or of a preload", async () => {
+    const mocks = `require("bun:test").mock.module("./unrelated.js", () => ({}));`;
+    const earlier = { ...files, "earlier.test.js": `${mocks} require("bun:test").test("mocks", () => {});` };
+    await Promise.all([
+      expectFixturesToPass(earlier, 2, ["./earlier.test.js", "./required.test.js"]),
+      expectFixturesToPass({ ...files, "preload.js": mocks }, 1, ["--preload", "./preload.js"]),
+    ]);
+  });
+
+  test("by import()", async () => {
+    await expectFixturesToPass(
+      {
+        ...files,
+        "imported.test.js": `
+          import { expect, mock, test } from "bun:test";
+          mock.module("./unrelated.js", () => ({}));
+          test("of a second importer, and of the module", async () => {
+            const errors = [];
+            for (const file of ["./a.mjs", "./b.mjs", "./bad.cjs", "./bad.cjs"]) errors.push(await import(file).catch(error => error));
+            expect(errors.map(error => error.message)).toEqual(Array(4).fill("bad.cjs failed"));
+            expect(errors.map(error => error === errors[0])).toEqual([true, true, true, true]);
+            expect(globalThis.evaluations).toBe(1);
+          });
+        `,
+      },
+      1,
+      ["./imported.test.js"],
+    );
+  });
+});
+
+test.concurrent(
+  "a module whose load failed while another load of it is pending loads again after vi.resetModules()",
+  async () => {
+    await expectFixturesToPass(
+      {
+        "k.js": `export const x = "file";`,
+        "user.js": `import { x } from "./k.js"; export const seen = x;`,
+        "broken.js": `import { nope } from "./empty.js";`,
+        "empty.js": `export {};`,
+        "resets.test.js": `
+        import { plugin } from "bun";
+        import { expect, test, vi } from "bun:test";
+        let calls = 0;
+        const firstGate = Promise.withResolvers(), secondCall = Promise.withResolvers();
+        plugin({
+          setup(build) {
+            build.onLoad({ filter: /[\\\\/]k\\.js$/ }, async () => {
+              const call = ++calls;
+              if (call === 1) {
+                await firstGate.promise;
+                await import("./broken.js");
+              }
+              if (call === 2) {
+                secondCall.resolve();
+                await new Promise(() => {});
+              }
+              return { contents: "export const x = 'call " + call + "';", loader: "js" };
+            });
+          },
+        });
+        test("and asks onLoad again", async () => {
+          const first = import("./k.js");
+          import("./user.js");
+          await secondCall.promise;
+          firstGate.resolve();
+          await expect(first).rejects.toThrow("Export named 'nope' not found");
+          await expect(import("./k.js")).rejects.toThrow("Export named 'nope' not found");
+          vi.resetModules();
+          expect([(await import("./k.js")).x, calls]).toEqual(["call 3", 3]);
+        });
+      `,
+      },
+      1,
+    );
+  },
+);
+
 describe.concurrent("modules a preload loaded and a test file evicted are restored for the next file", () => {
   const files = {
     "preload.js": `

@@ -3859,8 +3859,9 @@ static bool isGivenToPendingLoad(Zig::GlobalObject* globalObject, const String& 
 }
 #endif
 
-// JSC parks the error of a failed import() in a new entry that nothing fetches, so a module that imports it would wait forever.
-static bool isNeverFetched(JSC::ModuleRegistryEntry* entry)
+// The entry has an error and no record: making the module failed (a CommonJS file that threw, a module that does not parse), or a top-level load of
+// the key failed while another load's fetch of it was in flight. In the second case the entry gets its record when that fetch settles.
+static bool hasFailedWithoutRecord(JSC::ModuleRegistryEntry* entry)
 {
     return !entry->record() && entry->status() > JSC::ModuleRegistryEntry::Status::FetchFailed;
 }
@@ -4060,7 +4061,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             if (record && asks.add(record).isNewEntry)
                 asking.append({ record, pendingLoad });
         }
-        if (isNeverFetched(entry.get()))
+        if (hasFailedWithoutRecord(entry.get()))
             evict.abandonedModules.append(key);
         // It may have failed because of a mock, and JSC forgets a failed module's requests, so it's never found as an importer.
         auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record);
@@ -4173,7 +4174,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     }
 #endif
 
-    // A load stuck behind an abandoned fetch never finishes, so the entries waiting on it don't have to stay.
+    // A load stuck behind an abandoned fetch never finishes, and an entry that failed while its fetch is in flight keeps its error. Neither stays, nor do the entries waiting on it.
     Vector<String> neverLoads;
     for (auto& key : evict.abandonedModules) {
         auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, key));
@@ -10125,13 +10126,6 @@ void evictModulesThatHaveLoaded(Zig::GlobalObject* globalObject)
     Zig::ModulesToEvict evict;
     evict.hasLoadSettled = true;
     Zig::evictModulesAndTheirImporters(globalObject, WTF::move(evict));
-}
-
-void evictModuleThatNothingFetches(Zig::GlobalObject* globalObject, const JSC::Identifier& key)
-{
-    auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(key);
-    if (entry && Zig::isNeverFetched(entry)) [[unlikely]]
-        Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { key.string() });
 }
 
 JSC::JSObject* resultOfModuleMock(JSC::JSObject* moduleMock)

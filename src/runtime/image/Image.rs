@@ -20,11 +20,12 @@ use bun_core::ZBox;
 use bun_core::base64;
 use bun_core::zstr;
 use bun_core::{EncodedSlice, ZStr, strings};
-use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    self as jsc, ArrayBuffer, EncodedSliceJsc as _, JSGlobalObject, JSPromise, JSValue, JsCell,
-    JsClass as _, JsRef, JsResult, StringJsc as _, Strong, SysErrorJsc as _,
+    self as jsc, ArrayBuffer, EncodedSliceJsc as _, JSArrayBufferView, JSGlobalObject, JSPromise,
+    JSValue, JsCell, JsClass as _, JsRef, JsResult, PinnedArrayBuffer, StringJsc as _, Strong,
+    SysErrorJsc as _, ThreadIsolated, ThreadIsolatedArg,
 };
 use bun_sys as sys;
 
@@ -66,8 +67,7 @@ pub(crate) struct Image {
     /// synchronously after the first await.
     last_width: Cell<i32>,
     last_height: Cell<i32>,
-    /// Strong while at least one `PendingTask` is alive, weak otherwise. The
-    /// Strong→wrapper→sourceJS-slot chain is what keeps the borrowed ArrayBuffer
+    /// Strong while at least one `PendingTask` is alive, weak otherwise. It keeps `self`
     /// alive across the WorkPool roundtrip; switching to weak when idle lets GC
     /// collect the wrapper.
     pub(crate) this_ref: JsRef,
@@ -94,12 +94,10 @@ pub(crate) enum Source {
     /// cached slot. We never cache the raw pointer here — it could be detached
     /// or (for resizable, which we reject) reallocated. Each use re-fetches:
     ///  - `doMetadata` (sync, JS thread): `asArrayBuffer` → probe; no copy.
-    ///  - `schedule()` (JS thread): `asArrayBuffer` → `pin()` → hand the
+    ///  - `schedule()` (JS thread): `pin_for_task()` → hand the
     ///    fresh slice to the worker; `then()` (JS thread) unpins. The pin
     ///    only lives for the task, never touches `finalize` (which runs
-    ///    during GC sweep), and only forces `possiblySharedBuffer()`
-    ///    materialisation when actually going off-thread — and that costs no
-    ///    more than the dupe it replaces.
+    ///    during GC sweep).
     JsBuffer,
     /// Owned — Blob inputs (the Blob's store may be sliced/freed independently)
     /// and decoded data: URLs.
@@ -117,17 +115,6 @@ pub(crate) enum Source {
 
 // `Vec<u8>`, `ZString`, and
 // `Strong` all implement `Drop`, so no explicit `Drop` body is needed.
-
-// Image-specific (pins typed-array storage for the off-thread pipeline); no `bun_jsc` wrapper.
-unsafe extern "C" {
-    /// 0 = detached/null, 1 = small, or a view of a `WebAssembly.Memory` — dupe,
-    /// 2 = pinned (caller must unpin).
-    safe fn JSC__JSValue__borrowBytesForOffThread(
-        v: JSValue,
-        out_ptr: &mut *const u8,
-        out_len: &mut usize,
-    ) -> i32;
-}
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::EnumString)]
@@ -659,87 +646,62 @@ fn error_with_code(global: &JSGlobalObject, code: &'static ZStr, msg: &'static Z
     err
 }
 
-#[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
-enum PinError {
-    #[error("detached")]
-    Detached,
-}
+/// `JSArrayBufferView::fastSizeLimit`.
+const FAST_TYPED_ARRAY_MAX_ELEMENTS: usize = 1000;
 
 impl Image {
     /// Pin the source ArrayBuffer for the duration of one off-thread task and
     /// return a slice that's safe for the worker to read. Unpinned in `then()`.
     ///
-    /// We deliberately DON'T copy: the encoded input can be tens of MB and
+    /// We deliberately DON'T copy (except small views and Wasm memory): the encoded input can be tens of MB and
     /// nobody mutates a buffer they just handed to a decoder. The contract is
     /// documented and `.shared`/`.resizable` are refused at construction. The
     /// codec layer is hardened so a hostile mid-decode mutation degrades to
     /// `DecodeFailed`, not OOB/heap-leak. (If the attacker already runs
     /// JS in-process the threat model is moot anyway; the surface that matters
-    /// is hostile *bytes*, which the codec validation handles.)
+    /// is hostile *bytes*, which the codec validation handles.) `Err` is the error to reject with.
     fn pin_for_task(
         &self,
         this_value: JSValue,
-        _global: &JSGlobalObject,
-    ) -> Result<(Input, Pin), PinError> {
+        global: &JSGlobalObject,
+    ) -> Result<TaskInput, JSValue> {
+        if let Some(input) = self.native_input() {
+            return Ok(TaskInput::Unpinned(input));
+        }
+        let view = Self::source_view(this_value, global).ok_or_else(|| {
+            let message = zstr!("Image: source ArrayBuffer was detached");
+            error_with_code(global, zstr!("ERR_INVALID_STATE"), message)
+        })?;
+        let is_fast_typed_array = view.len <= FAST_TYPED_ARRAY_MAX_ELEMENTS
+            && (JsLocal::new(JsHeap::from_global(global), view.value).downcast())
+                .is_some_and(|view: JsLocal<'_, JSArrayBufferView>| !view.has_buffer());
+        if !is_fast_typed_array
+            && let Some(pinned) =
+                PinnedArrayBuffer::pin_range_unless_freeable(global, view.value, 0, view.byte_len)
+        {
+            return Ok(TaskInput::Pinned(pinned));
+        }
+        let copied = view.byte_slice().to_vec();
+        Ok(TaskInput::Unpinned(Input::Copied(copied)))
+    }
+
+    /// `None` if the source is a JS buffer.
+    fn native_input(&self) -> Option<Input> {
         match self.source.get() {
-            Source::JsBuffer => {
-                let Some(v) = js::source_js_get_cached(this_value) else {
-                    return Err(PinError::Detached);
-                };
-                // Classify the storage mode WITHOUT promoting it. A fresh
-                // `new Uint8Array(N)` (the common path — `await res.bytes()`,
-                // `Buffer.from(file)`) is `OversizeTypedArray`: bytes in
-                // fastMalloc, no JSArrayBuffer wrapper, can't be detached or
-                // moved. Calling `possiblySharedBuffer()` on that would
-                // `slowDownAndWasteMemory()` → copy + allocate a wrapper for
-                // every input. The classifier returns the slice directly and
-                // tells us whether anything actually needs pinning.
-                let mut ptr: *const u8 = core::ptr::null();
-                let mut len: usize = 0;
-                match JSC__JSValue__borrowBytesForOffThread(v, &mut ptr, &mut len) {
-                    0 => Err(PinError::Detached),
-                    // FastTypedArray (≤ fastSizeLimit elements, GC-movable): tiny
-                    // by definition — dupe instead of forcing JSC to copy via
-                    // tryCreate(span()) + allocate a butterfly. Or a view of a
-                    // WebAssembly.Memory.
-                    1 => {
-                        if len == 0 {
-                            Err(PinError::Detached)
-                        } else {
-                            // SAFETY: classifier guarantees `ptr[0..len]` is
-                            // valid for the duration of this call (JS thread).
-                            let copied = unsafe { bun_core::ffi::slice(ptr, len) }.to_vec();
-                            Ok((Input::Copied(copied), Pin::NONE))
-                        }
-                    }
-                    // Pinned by the helper (unpin when done).
-                    2 => {
-                        if len == 0 {
-                            v.unpin_array_buffer();
-                            Err(PinError::Detached)
-                        } else {
-                            // SAFETY: pinned until the returned `Pin` drops (with the job's
-                            // Js side, or the sync caller's scope).
-                            let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
-                            Ok((Input::Borrowed(bun_ptr::RawSlice::new(bytes)), Pin(v)))
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
+            Source::JsBuffer => None,
             // SAFETY: `Owned` bytes outlive the task because `this_ref` is held
             // Strong while pending_tasks > 0 (see `schedule()`).
-            Source::Owned(b) => Ok((
-                Input::Borrowed(bun_ptr::RawSlice::new(b.as_slice())),
-                Pin::NONE,
-            )),
-            Source::Path(p) => Ok((
-                Input::Path(std::ptr::from_ref::<ZStr>(p.as_zstr())),
-                Pin::NONE,
-            )),
-            // schedule() peels this off before pin_for_task is reached.
+            Source::Owned(b) => Some(Input::Borrowed(bun_ptr::RawSlice::new(b.as_slice()))),
+            Source::Path(p) => Some(Input::Path(std::ptr::from_ref::<ZStr>(p.as_zstr()))),
+            // schedule() peels this off before native_input is reached.
             Source::Blob(_) => unreachable!(),
         }
+    }
+
+    /// `None` if the JS buffer is detached or empty.
+    fn source_view(this_value: JSValue, global: &JSGlobalObject) -> Option<ArrayBuffer> {
+        let view = js::source_js_get_cached(this_value)?.as_array_buffer(global)?;
+        (!view.byte_slice().is_empty()).then_some(view)
     }
 }
 
@@ -1076,24 +1038,16 @@ impl Image {
         deliver: Deliver,
     ) -> JSValue {
         let this = pending.image(cx);
-        let (input, pin) = match this.pin_for_task(this.this_ref.get_or_undefined(), cx.global()) {
-            Ok(i) => i,
-            Err(PinError::Detached) => {
+        let input = match this.pin_for_task(this.this_ref.get_or_undefined(), cx.global()) {
+            // SAFETY: built by `pin_for_task`, and `pending` roots the image while the job runs.
+            Ok(input) => unsafe { ThreadIsolated::new(input) },
+            Err(error) => {
                 drop(deliver);
-                return JSPromise::rejected_promise(
-                    cx.global(),
-                    error_with_code(
-                        cx.global(),
-                        zstr!("ERR_INVALID_STATE"),
-                        zstr!("Image: source ArrayBuffer was detached"),
-                    ),
-                )
-                .as_value(cx.global());
+                return JSPromise::rejected_promise(cx.global(), error).as_value(cx.global());
             }
         };
         let work = PipelineTask {
             pipeline: this.pipeline.get(),
-            input,
             kind,
             max_pixels: this.max_pixels,
             auto_orient: this.auto_orient,
@@ -1103,11 +1057,10 @@ impl Image {
         let promise_value = promise.value();
         jsc::Job::<PipelineTask>::schedule(
             cx,
-            work,
+            (work, input),
             PipelineJs {
                 promise,
                 deliver,
-                _pin: pin,
                 image: pending,
             },
         );
@@ -1141,7 +1094,7 @@ impl Image {
                 return Err(global.throw(format_args!("{REFUSE}")));
             };
             // Braced so the `else` can't dangle onto the inner `if` — a null
-            // store would otherwise fall through to `pin_for_task`'s `.blob =>
+            // store would otherwise fall through to `native_input`'s `.blob =>
             // unreachable`. (The Strong-held wrapper makes that nominally
             // unreachable, but this path should throw, not abort, when it isn't.)
             if let Some(store) = blob.store.get() {
@@ -1160,22 +1113,22 @@ impl Image {
                 return Err(global.throw(format_args!("{REFUSE}")));
             }
         }
-        let (input, _pin) = match self.pin_for_task(this_value, global) {
-            Ok(i) => i,
-            Err(PinError::Detached) => {
-                return Err(global.throw(format_args!("Image: source ArrayBuffer was detached")));
-            }
+        // No JS runs before the task is done, so a JS buffer needs no pin.
+        let input = self.native_input().or_else(|| {
+            let view = Self::source_view(this_value, global)?;
+            Some(Input::Borrowed(bun_ptr::RawSlice::new(view.byte_slice())))
+        });
+        let Some(input) = input else {
+            return Err(global.throw(format_args!("Image: source ArrayBuffer was detached")));
         };
-        // `_pin` unpins at scope exit, after `run()` is done with the bytes.
         let mut task = PipelineTask {
             pipeline: self.pipeline.get(),
-            input,
             kind: Kind::Encode(self.pipeline.get().output),
             max_pixels: self.max_pixels,
             auto_orient: self.auto_orient,
             result: TaskResult::Err(codecs::Error::DecodeFailed),
         };
-        task.run();
+        task.run(&TaskInput::Unpinned(input));
         let result = mem::replace(
             &mut task.result,
             TaskResult::Err(codecs::Error::DecodeFailed),
@@ -1309,36 +1262,17 @@ impl ReadBytesHandler for BlobReadChain {
 /// (or probe). Also run synchronously by `encode_for_body`.
 pub(crate) struct PipelineTask {
     pipeline: Pipeline,
-    input: Input,
     kind: Kind,
     max_pixels: u64,
     auto_orient: bool,
     result: TaskResult,
 }
-// SAFETY: `input` borrows bytes that are pinned (`Pin`) or owned by the Image
-// the job's Js side keeps alive; read only under the pool borrow. The rest is owned.
-unsafe impl Send for PipelineTask {}
 
 /// The JS-thread half of a scheduled `PipelineTask`.
 pub(crate) struct PipelineJs {
     promise: jsc::JSPromiseStrong,
     deliver: Deliver,
-    _pin: Pin,
     image: PendingTask,
-}
-
-/// An ArrayBuffer pinned by `JSC__JSValue__borrowBytesForOffThread` (mode 2)
-/// so user code cannot transfer/detach it while the pool reads; unpinned on drop.
-pub(crate) struct Pin(JSValue);
-impl Pin {
-    const NONE: Pin = Pin(JSValue::ZERO);
-}
-impl Drop for Pin {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            self.0.unpin_array_buffer();
-        }
-    }
 }
 
 /// One pending operation's hold on its `Image`: keeps the wrapper Strong while
@@ -1372,20 +1306,27 @@ impl Drop for PendingTask {
 }
 
 impl jsc::JobContext for PipelineTask {
-    type OffThread = Self;
+    type OffThread = (Self, ThreadIsolated<TaskInput>);
     type Js = PipelineJs;
-    fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
-        this.run();
+    fn run(
+        (this, input): &mut Self::OffThread,
+        done: bun_jsc::Completion<Self>,
+    ) -> Option<bun_jsc::Completion<Self>> {
+        this.run(input);
         Some(done)
     }
-    fn then(this: Self, js: PipelineJs, cx: &jsc::JsThread<'_>) -> jsc::JsResult<()> {
+    fn then(
+        (this, _input): Self::OffThread,
+        js: PipelineJs,
+        cx: &jsc::JsThread<'_>,
+    ) -> jsc::JsResult<()> {
         PipelineTask::then(this, js, cx)
     }
 }
 
-/// Bytes for the worker: a pinned/owned slice, a copy, or a path to read there.
+/// Bytes for the worker: a borrowed slice, a copy, or a path to read there.
 pub(crate) enum Input {
-    // Borrows pinned ArrayBuffer or `image.source.owned`; the owning `Image`
+    // Borrows `image.source.owned`, or the ArrayBuffer in `encode_for_body`; the owning `Image`
     // is held via BACKREF for the task's lifetime — `RawSlice` invariant.
     Borrowed(bun_ptr::RawSlice<u8>),
     // Borrows `image.source.path` (NUL-terminated); the owning `Image` is
@@ -1394,6 +1335,15 @@ pub(crate) enum Input {
     /// FastTypedArray inputs are tiny and GC-movable: copied instead of pinned.
     Copied(Vec<u8>),
 }
+
+/// The input of a `PipelineTask`. Separate from `Input`, which a fourth variant would make larger.
+pub(crate) enum TaskInput {
+    Pinned(PinnedArrayBuffer),
+    Unpinned(Input),
+}
+
+// SAFETY: `pin_for_task` copies, or pins and roots, a JS buffer, and borrows only what the `Image` owns.
+unsafe impl ThreadIsolatedArg for TaskInput {}
 
 pub(crate) enum Deliver {
     Uint8Array,
@@ -1440,16 +1390,17 @@ pub(crate) enum TaskResult {
 
 impl PipelineTask {
     /// Runs on a `WorkPool` thread. No JSC access.
-    pub(crate) fn run(&mut self) {
-        // `self.input` was prepared on the JS thread by `pin_for_task`: either a
+    pub(crate) fn run(&mut self, input: &TaskInput) {
+        // `input` was prepared on the JS thread by `pin_for_task` or `encode_for_body`: either a
         // pinned ArrayBuffer slice (pin lives until `then()` unpins), an owned
         // buffer, or a path to read here.
         let owned_file: Vec<u8>;
         let input: &[u8] = 'input: {
-            let p = match &self.input {
-                Input::Borrowed(bytes) => break 'input bytes.slice(),
-                Input::Copied(bytes) => break 'input bytes,
-                Input::Path(p) => *p,
+            let p = match input {
+                TaskInput::Pinned(buffer) => break 'input buffer.slice(),
+                TaskInput::Unpinned(Input::Borrowed(bytes)) => break 'input bytes.slice(),
+                TaskInput::Unpinned(Input::Copied(bytes)) => break 'input bytes,
+                TaskInput::Unpinned(Input::Path(p)) => *p,
             };
             // SAFETY: `p` borrows `image.source.path`, which outlives the task
             // because `this_ref` is held Strong while pending_tasks > 0.
@@ -1656,8 +1607,7 @@ impl PipelineTask {
         };
     }
 
-    /// Back on the JS thread: publish dims, deliver the result. The pin and
-    /// the hold on the Image are released when `js` drops at the end.
+    /// Back on the JS thread: publish dims, deliver the result. `js` roots the Image until it drops at the end.
     pub(crate) fn then(mut self, mut js: PipelineJs, cx: &jsc::JsThread<'_>) -> JsResult<()> {
         let global = cx.global();
         let promise = js.promise.swap();

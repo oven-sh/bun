@@ -7624,6 +7624,144 @@ it("fs.write keeps the source buffer attached while the write is in flight", asy
   expect(readFileSync(file, "latin1")).toBe("DDDDDDDD");
 });
 
+// Such an array has no ArrayBuffer until something asks for one.
+describe("a typed array of more than 1,000 elements stays attached", () => {
+  const content = Buffer.alloc(4096, 0x41);
+  const transferAndOverwrite = (buffer: ArrayBuffer) => void new Uint8Array(buffer.transfer()).fill(0x42);
+
+  it.each(["read", "write", "writeFile", "appendFile"] as const)("when transfer() runs during fs.%s", async name => {
+    using dir = tempDir("fs-pin-large-view", { "file.bin": name === "read" ? content : "" });
+    const file = join(String(dir), "file.bin");
+    const fd = openSync(file, "r+");
+    const view = new Uint8Array(4096).fill(name === "read" ? 0 : 0x41);
+    try {
+      const pending = promisify(fs[name] as Function)(fd, view);
+      transferAndOverwrite(view.buffer);
+      const byteLengthDuringCall = view.byteLength;
+      await pending;
+      expect(byteLengthDuringCall).toBe(4096);
+      expect(Buffer.from(view)).toEqual(content);
+      expect(readFileSync(file)).toEqual(content);
+
+      transferAndOverwrite(view.buffer);
+      expect(view.byteLength).toBe(0);
+    } finally {
+      closeSync(fd);
+    }
+  });
+
+  it.if(isLinux)("and is not collected when the caller of fs.promises.writeFile drops it", async () => {
+    using dir = tempDir("fs-pin-dropped-view", {});
+    const fifo = join(String(dir), "fifo");
+    mkfifo(fifo, 0o666);
+    // The write waits until the FIFO has a reader.
+    const start = (view: Uint8Array) => [new WeakRef(view), fs.promises.writeFile(fifo, view)] as const;
+    const [weak, pending] = start(new Uint8Array(4096).fill(0x41));
+    // A WeakRef holds its target until the tick ends.
+    await new Promise(resolve => setImmediate(resolve));
+    Bun.gc(true);
+    const view = weak.deref();
+    if (view) transferAndOverwrite(view.buffer as ArrayBuffer);
+    const byteLengthDuringWrite = view?.byteLength;
+    const written = readFileSync(fifo);
+    await pending;
+    expect(byteLengthDuringWrite).toBe(4096);
+    expect(written).toEqual(content);
+  });
+
+  it.if(isLinux).each([1, 2])(
+    "and is not collected when it is removed from an array of %d passed to fs.readv",
+    async count => {
+      using dir = tempDir("fs-pin-removed-view", {});
+      const fifo = join(String(dir), "fifo");
+      mkfifo(fifo, 0o666);
+      const fd = openSync(fifo, "r+");
+      try {
+        const views = Array.from({ length: count }, () => new Uint8Array(4096));
+        const weak = new WeakRef(views[0]);
+        // The read waits until the FIFO has data.
+        const pending = promisify(fs.readv)(fd, views);
+        views.length = 0;
+        await new Promise(resolve => setImmediate(resolve));
+        Bun.gc(true);
+        const view = weak.deref();
+        if (view) transferAndOverwrite(view.buffer);
+        writeSync(fd, content);
+        await pending;
+        expect(view).toEqual(new Uint8Array(content));
+      } finally {
+        closeSync(fd);
+      }
+    },
+  );
+
+  function createPaddedPathBuffer(dir: string) {
+    const path = new Uint8Array(1010).fill("/".charCodeAt(0));
+    path.set(Buffer.from(dir));
+    path.set(Buffer.from("a.txt"), path.length - "a.txt".length);
+    return path;
+  }
+
+  it.if(isPosix)("while it is the path argument of fs.readFile", async () => {
+    using dir = tempDir("fs-pin-long-path", { "a.txt": "content" });
+    const path = createPaddedPathBuffer(String(dir));
+    const pending = promisify(fs.readFile)(path as Buffer, "utf8");
+    transferAndOverwrite(path.buffer);
+    expect(path.byteLength).toBe(1010);
+    expect(await pending).toBe("content");
+  });
+
+  it.if(isPosix)("while it is the path argument of fs.readFileSync", () => {
+    using dir = tempDir("fs-pin-long-path-sync", { "a.txt": "content" });
+    const path = createPaddedPathBuffer(String(dir));
+    const text = readFileSync(path as Buffer, {
+      get encoding() {
+        transferAndOverwrite(path.buffer);
+        return "utf8" as const;
+      },
+    });
+    expect(path.byteLength).toBe(1010);
+    expect(text).toBe("content");
+  });
+});
+
+it.each([1, 2])("transfer() detaches the %d buffer(s) of an fs.writev that has finished", async count => {
+  using dir = tempDir("fs-writev-unpin", {});
+  const fd = openSync(join(String(dir), "file.bin"), "w");
+  try {
+    const views = Array.from({ length: count }, () => new Uint8Array(16));
+    const pending = promisify(fs.writev)(fd, views);
+    for (const view of views) view.buffer.transfer();
+    const byteLengthsDuringCall = views.map(view => view.byteLength);
+    await pending;
+    expect(byteLengthsDuringCall).toEqual(Array(count).fill(16));
+    for (const view of views) view.buffer.transfer();
+    expect(views.map(view => view.byteLength)).toEqual(Array(count).fill(0));
+  } finally {
+    closeSync(fd);
+  }
+});
+
+it("transfer() detaches the buffers of an fs.writev that rejected a later element", () => {
+  const view = new Uint8Array(16);
+  expect(() => fs.writev(1, [view, "not a view" as any], () => {})).toThrow("Expected ArrayBufferView[]");
+  view.buffer.transfer();
+  expect(view.byteLength).toBe(0);
+});
+
+it("fs.read with a length of 0 lets transfer() detach the buffer", async () => {
+  const fd = openSync(import.meta.path, "r");
+  try {
+    const view = new Uint8Array(16);
+    const pending = promisify(fs.read)(fd, view, 0, 0, null);
+    view.buffer.transfer();
+    expect(view.byteLength).toBe(0);
+    expect((await pending).bytesRead).toBe(0);
+  } finally {
+    closeSync(fd);
+  }
+});
+
 it("fs.promises.writeFile keeps the source buffer attached while the write is in flight", async () => {
   using dir = tempDir("fs-writefile-pin", {});
   const file = join(String(dir), "out.bin");

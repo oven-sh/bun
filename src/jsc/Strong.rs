@@ -4,6 +4,7 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 
 use bun_ptr::CellExt as _;
@@ -45,6 +46,31 @@ impl Drop for Strong {
     fn drop(&mut self) {
         // SAFETY: the last use of `self.handle`. No copy outlives a method call.
         unsafe { self.handle.destroy() };
+    }
+}
+
+/// As [`Strong`], but `Drop` also releases the slot during shutdown, so the final collection can free the value.
+pub(crate) struct StrongUntilJscVmTeardown(ManuallyDrop<Strong>);
+
+impl StrongUntilJscVmTeardown {
+    pub(crate) fn create(value: JSValue, global: &JSGlobalObject) -> Self {
+        Self(ManuallyDrop::new(Strong::create(value, global)))
+    }
+
+    /// `None` once the final collection can have freed the slot.
+    pub(crate) fn get(&self) -> Option<JSValue> {
+        let vm = crate::virtual_machine::VirtualMachine::get_or_null();
+        debug_assert!(vm.is_some(), "used off the JS thread");
+        (!vm?.event_loop.global_is_going()).then(|| self.0.get())
+    }
+}
+
+impl Drop for StrongUntilJscVmTeardown {
+    fn drop(&mut self) {
+        if self.get().is_some() {
+            // SAFETY: the last use of the handle, whose slot has not been freed.
+            unsafe { Bun__StrongRef__delete(self.0.handle.0) };
+        }
     }
 }
 

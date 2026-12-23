@@ -39,7 +39,7 @@ const compressionStream = <Init extends object, Params extends object>(
     rustTraits: ["crate::node::node_zlib_binding::CompressionStreamImpl"],
     estimatedSize: true,
     construct: { args: { mode: b.u8.validateInteger(firstMode, lastMode) }, length: 0 },
-    internalFields: ["writeCallback", "errorCallback", "pendingInput", "pendingOutput", "writeResult"],
+    internalFields: ["writeCallback", "errorCallback", "writeResult"],
     proto: {
       close: {},
       init: { ...method, ...init },

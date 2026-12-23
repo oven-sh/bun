@@ -208,7 +208,7 @@ impl JobContext for RandomFillJob {
         } = this
         {
             let target = js.memory.as_ref().unwrap_or(&js.value).value();
-            if !ArrayBuffer::write_to_live(target, offset, &scratch) {
+            if ArrayBuffer::write_to_live(target, offset, &scratch).is_none() {
                 let error = global.err(
                     jsc::ErrorCode::CRYPTO_OPERATION_FAILED,
                     format_args!("The buffer was detached or resized before it was filled"),
@@ -607,7 +607,7 @@ fn random_fill<'a>(
         return Err(global.throw_out_of_memory());
     }
 
-    let (memory, view_offset) = buf.find_wasm_memory().unzip();
+    let (memory, view_offset) = ArrayBuffer::find_wasm_memory(buf.value).unzip();
     schedule(
         &cx.js_thread(),
         callback,

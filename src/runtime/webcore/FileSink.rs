@@ -373,12 +373,9 @@ impl FileSink {
     /// This sink opened its file itself, for the script that is running: if that is a
     /// `Bun.ModuleGraph`'s, the file is closed with the graph. (The host's sinks are left to
     /// flush at exit as they always have.)
-    pub(crate) fn close_with_graph(&self, context: &bun_jsc::ScriptExecutionContext) {
+    pub(crate) fn close_with_graph(self: &RefPtr<Self>, context: &bun_jsc::ScriptExecutionContext) {
         if let Some(context) = self.js_vm().and_then(|vm| vm.as_graph_context(context)) {
-            // SAFETY: a started sink is heap-allocated; it leaves its context in `on_close`.
-            unsafe {
-                bun_jsc::AbortHandle::arm_owner(core::ptr::from_ref(self).cast_mut(), context);
-            }
+            bun_jsc::AbortHandle::arm_owner(self, context);
         }
     }
 
@@ -386,7 +383,7 @@ impl FileSink {
     /// `bun test --isolate` the copy is closed with the test file that made it. Left to the
     /// finalizer, it would be closed by some collection in the middle of a later file.
     #[cfg(unix)]
-    fn close_with_test_file(&self, context: &bun_jsc::ScriptExecutionContext) {
+    fn close_with_test_file(self: &RefPtr<Self>, context: &bun_jsc::ScriptExecutionContext) {
         let Some(vm) = self.js_vm() else {
             return;
         };
@@ -396,10 +393,7 @@ impl FileSink {
         if let Some(context) = vm.as_context_that_stops_early(context) {
             self.closes_with_test_file.set(true);
             self.abort_handle.set_only_waits_to_be_closed();
-            // SAFETY: a started sink is heap-allocated; it leaves its context in `on_close`.
-            unsafe {
-                bun_jsc::AbortHandle::arm_owner(core::ptr::from_ref(self).cast_mut(), context);
-            }
+            bun_jsc::AbortHandle::arm_owner(self, context);
         }
     }
 
@@ -535,7 +529,7 @@ impl FileSink {
     }
 
     pub(crate) fn setup(
-        &self,
+        self: &RefPtr<Self>,
         options: &Options,
         context: &bun_jsc::ScriptExecutionContext,
     ) -> sys::Result<()> {
@@ -601,16 +595,18 @@ impl FileSink {
         {
             self.settle_inflight_file_write();
             if self.force_sync.get() {
-                self.writer.start_sync(self, opened.file.into())?;
+                self.writer.start_sync(&**self, opened.file.into())?;
                 self.writer.update_ref(false);
                 return sys::Result::Ok(());
             }
         }
 
-        match self
-            .writer
-            .start(self, event_loop, opened.file, opened.target.is_pollable())
-        {
+        match self.writer.start(
+            &**self,
+            event_loop,
+            opened.file,
+            opened.target.is_pollable(),
+        ) {
             sys::Result::Err(err) => return sys::Result::Err(err),
             sys::Result::Ok(()) => {
                 // Only keep the event loop ref'd while there's a pending write in progress.
@@ -669,7 +665,7 @@ impl FileSink {
     }
 
     pub(crate) fn start(
-        &self,
+        self: &RefPtr<Self>,
         stream_start: &streams::Start,
         context: &bun_jsc::ScriptExecutionContext,
     ) -> sys::Result<()> {
@@ -1291,26 +1287,28 @@ impl FileSink {
     }
 }
 
-bun_jsc::impl_abort_handle_owner!(FileSink, abort_handle, |this, cause| {
-    // What is buffered is dropped with the graph: the writer closes without draining (a reader
-    // that never reads would keep it open for ever), and a parked write gives up its promise and
-    // the wrapper it pins, as when an attached process exits.
-    // SAFETY: trait contract — `this` is live (armed ⇒ `on_close` has not run).
-    let this = unsafe { (*this).ref_guard() };
-    if this.closes_with_test_file.get() {
-        return this.close_at_retirement(cause);
+bun_core::intrusive_field!(FileSink, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: `drop` does not move `abort_handle`, and detaches the controller before it runs script.
+// Only the creating thread takes and releases refs, none at count 0.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for FileSink {
+    fn on_abort(self: RefPtr<Self>, cause: bun_jsc::AbortCause) {
+        if self.closes_with_test_file.get() {
+            return self.close_at_retirement(cause);
+        }
+        self.done.set(true);
+        #[cfg(windows)]
+        if !self.writer.owns_fd() {
+            // Never closed, so `on_close` does not follow: settle a piped stream here.
+            self.settle_stream_done();
+            self.release_pipe();
+        }
+        // What is buffered is dropped: a reader that never reads would keep a draining writer open for ever.
+        self.writer.close(&*self);
+        // Settles the pending write and unroots the wrapper, as `on_attached_process_exit` does.
+        self.run_pending();
+        self.keep_alive_ref.set(None);
     }
-    this.done.set(true);
-    #[cfg(windows)]
-    if !this.writer.owns_fd() {
-        // Never closed, so `on_close` does not follow: settle a piped stream here.
-        this.settle_stream_done();
-        this.release_pipe();
-    }
-    this.writer.close(&*this);
-    this.run_pending();
-    this.keep_alive_ref.set(None);
-});
+}
 
 /// The task of [`FileSink::run_pending_later`].
 impl bun_event_loop::Taskable for FileSink {

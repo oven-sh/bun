@@ -83,10 +83,13 @@ pub(crate) enum Owed {
     Unreported,
 }
 
-bun_jsc::impl_abort_handle_owner!(NetworkSink, abort_handle, |this, _cause| {
-    // SAFETY: trait contract.
-    unsafe { RefPtr::init_ref(this) }.abort();
-});
+bun_core::intrusive_field!(NetworkSink, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: no `Drop` and no `destroy_box`. Only the creating thread takes and releases refs, none at count 0.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for NetworkSink {
+    fn on_abort(self: RefPtr<Self>, _: bun_jsc::AbortCause) {
+        self.abort();
+    }
+}
 
 /// Fails the upload of a `writer()` that was collected before `end()`, outside the GC sweep.
 pub(crate) struct WriterCollected;
@@ -129,8 +132,7 @@ impl NetworkSink {
             owed: JsCell::new(owed),
         });
         this.self_ref.set(Some(this.clone()));
-        // SAFETY: heap-allocated, and it leaves its context when it finishes.
-        unsafe { bun_jsc::AbortHandle::arm_owner(this.as_ptr(), cx.context()) };
+        bun_jsc::AbortHandle::arm_owner(&this, cx.context());
         this
     }
 

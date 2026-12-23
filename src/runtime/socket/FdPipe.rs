@@ -59,7 +59,7 @@ impl FdPipe {
         pipe.owner.set(Some(owner));
         // SAFETY: fully initialised and heap-pinned. Dropping it disarms `abort_handle` and detaches `socket`.
         unsafe {
-            bun_jsc::AbortHandle::arm_owner(this, context);
+            bun_jsc::AbortHandle::arm_owner_raw(this, context);
             pipe.handle.set(this);
             SocketWithOwner::new(&pipe.socket, SocketTCP::from_transport(&pipe.handle)).attach();
         }

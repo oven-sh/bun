@@ -109,10 +109,7 @@ pub(crate) struct CronJob {
 pub(crate) struct CronTick;
 
 bun_event_loop::impl_timer_owner!(CronJob; from_timer_ptr => event_loop_timer);
-bun_jsc::impl_abort_handle_owner!(CronJob, abort_handle, |this, _cause| {
-    // SAFETY: trait contract: `this` is live.
-    unsafe { (*this).stop_now() }
-});
+bun_jsc::impl_abort_handle_owner!(CronJob: JsPayload, abort_handle, |this, _cause| this.stop_now());
 
 impl CronJob {
     pub(crate) fn register<'a>(
@@ -160,7 +157,7 @@ impl CronJob {
         }
         job.poll_ref.ref_(bun_io::js_vm_ctx());
         // SAFETY: `stop_now` leaves the context before `root` lets go of the wrapper.
-        unsafe { AbortHandle::arm_owner(job.as_ptr(), cx.context()) };
+        unsafe { AbortHandle::arm_owner_raw(job.as_ptr(), cx.context()) };
         timer_all().update(&raw const job.event_loop_timer, &next_time);
         Ok(js_value)
     }

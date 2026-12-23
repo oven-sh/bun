@@ -6625,6 +6625,38 @@ it("http2 respondWithFD does not respond on a stream that was destroyed before f
   expect(stdout).toBe("done\n");
   expect(exitCode).toBe(0);
 });
+it("http2 session.destroy() during Bun.ModuleGraph dispose() lets both calls return", async () => {
+  const fixture = `
+    const { once } = require("node:events");
+    const http2 = require("node:http2");
+    const [transport, peer] = require("node:stream").duplexPair();
+    http2.createSecureServer(${JSON.stringify(TLS_CERT)}).emit("connection", peer);
+    const socket = require("node:tls").connect({ socket: transport, ALPNProtocols: ["h2"], rejectUnauthorized: false });
+    await once(socket, "secureConnect");
+    const graph = new Bun.ModuleGraph();
+    const session = graph.run(() => http2.connect("https://localhost", { createConnection: () => socket }));
+    await once(session, "localSettings");
+    await new Promise(setImmediate);
+    // dispose() sends this frame.
+    session.ping(() => {});
+    Object.defineProperty(transport, "write", {
+      configurable: true,
+      get() {
+        delete transport.write;
+        session.destroy();
+        Bun.gc(true);
+        console.log("destroyed");
+        return transport.write;
+      },
+    });
+    graph.dispose();
+    console.log("disposed");
+    process.exit(0);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "destroyed\ndisposed\n", stderr: "", exitCode: 0 });
+});
 it("http2 client.request() on a destroyed or closed session uses the right error codes", async () => {
   // Node: destroyed session -> ERR_HTTP2_INVALID_SESSION,
   // closed (GOAWAY-pending) session -> ERR_HTTP2_GOAWAY_SESSION.

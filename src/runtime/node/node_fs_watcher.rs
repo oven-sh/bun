@@ -75,15 +75,17 @@ pub(crate) struct FSWatcher {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
-bun_jsc::impl_abort_handle_owner!(FSWatcher, abort_handle, |this, cause| {
-    // SAFETY: trait contract — `this` is live (armed ⇒ not yet detached).
-    unsafe {
+bun_core::intrusive_field!(FSWatcher, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: no `Drop` and no `destroy_box`. The watcher thread only has access until `detach()`, which `finalize` calls
+// before the wrapper's ref is released. No ref is taken at count 0.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for FSWatcher {
+    fn on_abort(self: RefPtr<Self>, cause: bun_jsc::AbortCause) {
         match cause {
-            bun_jsc::AbortCause::Signal(reason) => RefPtr::init_ref(this).emit_abort(reason),
-            bun_jsc::AbortCause::ContextStopped(_) => (*this).close_without_event(),
+            bun_jsc::AbortCause::Signal(reason) => self.emit_abort(reason),
+            bun_jsc::AbortCause::ContextStopped(_) => self.close_without_event(),
         }
     }
-});
+}
 
 impl FSWatcher {
     /// `self`'s address as `*mut Self` for path-watcher / abort-signal /
@@ -445,8 +447,7 @@ impl FSWatcher {
                 // safely abort next tick
                 self.enqueue_abort();
             } else {
-                // SAFETY: this is the live boxed FSWatcher; `detach()` disarms the handle.
-                unsafe { bun_jsc::AbortHandle::follow_owner(self.as_ptr(), s.clone()) };
+                bun_jsc::AbortHandle::follow_signal(&self, s.clone());
             }
         }
 
@@ -756,10 +757,9 @@ impl FSWatcher {
             ref_count: ThreadSafeRefCount::init(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<FSWatcher>(),
         });
-        let ctx = watcher.as_ptr();
 
         watcher.path_watcher.set(if !is_aborted {
-            match path_watcher::watch(vm_ref, file_path, args.recursive, ctx.cast()) {
+            match path_watcher::watch(vm_ref, file_path, args.recursive, watcher.as_ptr().cast()) {
                 Ok(r) => Some(r),
                 // A file in an executable never changes.
                 Err(err)
@@ -784,9 +784,8 @@ impl FSWatcher {
             None
         });
         let listener = args.listener.with_async_context_if_needed(args.global_this);
+        bun_jsc::AbortHandle::arm_owner(&watcher, args.context);
         let watcher = watcher.init_js(args.global_this, listener);
-        // SAFETY: `ctx` is heap-allocated; `detach()` disarms it before it is finalized.
-        unsafe { bun_jsc::AbortHandle::arm_owner(ctx, args.context) };
         Ok(watcher.js_this.get_or_undefined())
     }
 }

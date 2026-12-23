@@ -132,6 +132,15 @@ async function throwError(type: string, cause: unknown): Promise<never> {
   exit();
 }
 
+function isMissingModule(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const { code, specifier } = error as Error & ResolveMessage;
+  // An `import` of a missing package has the code of a missing file.
+  return code === "MODULE_NOT_FOUND" || (code === "ERR_MODULE_NOT_FOUND" && /^\.{0,2}(\/|$)/.test(specifier));
+}
+
 async function init(): Promise<Lambda> {
   const handlerName = env("_HANDLER");
   const index = handlerName.lastIndexOf(".");
@@ -141,7 +150,7 @@ async function init(): Promise<Lambda> {
   try {
     file = await import(filePath);
   } catch (cause) {
-    if (cause instanceof ResolveMessage && cause.code === "ERR_MODULE_NOT_FOUND" && cause.specifier === filePath) {
+    if (isMissingModule(cause)) {
       return throwError("FileDoesNotExist", `Did not find a file named '${fileName}'`);
     }
     return throwError("InitError", cause);

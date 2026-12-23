@@ -7,6 +7,7 @@ import type { Contents } from "../computed";
 import { nearest, virtualPath } from "../loader";
 import { awaitsIn, isFunction, type Node, type Var } from "../scope";
 import type { Undeclared } from "../sloppy";
+import { unitsIn, unitsReached } from "./awaits";
 import {
   compilerOptionsFor,
   constantOf,
@@ -89,6 +90,14 @@ export function resolveName(name: string, from: string, isRequired = false) {
     if (!/^[./#]|^file:/.test(name) && !hasPackages(from) && !isLocal()) return;
     return isRequired ? createRequire(from).resolve(name) : Bun.resolveSync(name, dirname(from));
   } catch {}
+}
+
+/** Whether its exports lead to a variable that gets its value behind an await. */
+function exportsLate({ text, body, exports }: File) {
+  const [units, functions] = [unitsIn(text, body), new Set(body.filter(isFunction).map(f => f.start))];
+  const words = [...exports.values()].filter(local => typeof local === "string");
+  const reached = unitsReached([{ names: [], words }], units);
+  return units.slice(units.findIndex(unit => unit.awaits)).some(u => reached.has(u) && !functions.has(u.start));
 }
 
 export class Graph {
@@ -383,11 +392,16 @@ export class Graph {
     const imported = withDependencies(files.flatMap(file => this.targetsOf(file, "import")));
     // A module that waits holds up only those that import it, and not around a cycle.
     const awaitedBy = (file: File) => file.dependencies.filter(other => order.indexOf(other) < order.indexOf(file));
+    // Its own import()s never do.
+    const mayWaitForEntry = () =>
+      imported.has(entry) &&
+      withDependencies(files.flatMap(file => (file === entry ? [] : this.targetsOf(file, "import")))).has(entry) &&
+      exportsLate(entry);
     const isOvertaken = (file: File, n: number) =>
       file.awaits &&
       (required.has(file) ||
         (file === entry
-          ? files.some(other => this.targetsOf(other, "import").includes(entry))
+          ? files.some(other => this.targetsOf(other, "import").includes(entry)) || mayWaitForEntry()
           : this.isCyclic(file) ||
             order.slice(n).some(later => imported.has(later) || !reach([later], awaitedBy).has(file))));
     let end =

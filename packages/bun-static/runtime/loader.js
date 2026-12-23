@@ -272,11 +272,13 @@ function __loadInside(n) {
     [__tasks, __isSync] = [outer, wasSync];
   }
 }
-async function __loadInSteps(n, gated) {
+async function __loadInSteps(n, gated, own) {
   if (__tasks && !__isSync) await 0;
   const outcome = __loadRoot(n, () => __isSync && __evaluate(n, gated));
   await __whenLoaded(outcome);
-  (__outcomeOf(outcome), __evaluate(n, gated));
+  __outcomeOf(outcome);
+  if (LEADS && __isInDoubt(n, own, gated)) for (let job = 0; job < 256; job++) await 0;
+  __evaluate(n, LEADS && __modules[n].status < EVALUATING ? __gatedBy(own, gated) : gated);
   await (AWAITS ? __completion(n) : 0);
   for (let job = 0; job < 2; job++) await 0;
 }
@@ -306,7 +308,8 @@ function __visit(n, stack, gated) {
     const other = __modules[__modules[k].root];
     if (other.hasFailed) throw other.error;
     if (other.ancestor < m.ancestor && stack.includes(k)) m.ancestor = other.ancestor;
-    if (AWAITS && other.order && !gated.includes(k)) (m.pending++, other.parents.push(n));
+    if (AWAITS && other.order && !gated.includes(k) && !(LEADS && gated.includes(other.root)))
+      (m.pending++, other.parents.push(n));
   }
   if (AWAITS && (m.pending || m.awaits)) m.order = ++__visits;
   if (!m.pending) __run(m);
@@ -321,9 +324,36 @@ function __run(m) {
   m.run = undefined;
   if (run) run();
 }
+/** The promises of the bodies that are under way. */
+var __underWay = new Map();
+var __noteBody = (m, promise) => (__underWay.set(m, promise), promise);
+/** An import() waits neither for a referrer that was pending, which is listed first, nor for the modules that wait for it. The others listed only seem to. */
+function __gatedBy({ promise, wasPending }, listed) {
+  const gated = [];
+  for (const [m, body] of __underWay) {
+    const waits = __later.leadsTo?.(promise, body);
+    const n = waits === false ? -1 : __modules.indexOf(m);
+    if (waits ?? listed.includes(n, 1)) gated.push(n);
+  }
+  for (const n of gated) for (const k of __modules[n].parents) if (!gated.includes(k)) gated.push(k);
+  if (wasPending && __modules[listed[0]].root === listed[0]) gated.push(listed[0]);
+  return gated;
+}
+/** Whether it would wait for a module that only seems to wait for it. Bun reads files meanwhile, so that one gets some more jobs. */
+function __isInDoubt(n, own, listed) {
+  if (__modules[n].status >= EVALUATING || !listed.some((k, at) => at && __underWay.has(__modules[k]))) return false;
+  const [gated, reached] = [__gatedBy(own, listed), new Set([n])];
+  for (const k of reached) {
+    const m = __modules[k];
+    if (gated.includes(k) || gated.includes(m.root)) continue;
+    if (m.order && listed.includes(k, 1)) return true;
+    if (m.status < EVALUATING || __modules[m.root].order) for (const next of m.imports) reached.add(next);
+  }
+  return false;
+}
 /** The body of a module that awaits. */
 var __awaiting = (n, body) => () =>
-  void body().then(
+  void (LEADS ? __noteBody(__modules[n], body()) : body()).then(
     () => __fulfill(__modules[n]),
     error => __reject(__modules[n], error),
   );
@@ -331,7 +361,9 @@ var __awaiting = (n, body) => () =>
 var __resumed = [];
 var __soon = job => void (__requiring ? __resumed.push(job) : Promise.resolve().then(job));
 /** A body that yields what it awaits. Under a `require`, Bun does not wait for a promise that has settled. */
-var __stepping = (n, body) => () => __step(__modules[n], body(), false, undefined);
+var __stepping = (n, body) => () => __goOn(__modules[n], body(), false, undefined);
+var __goOn = (m, steps, throws, value) =>
+  LEADS ? __noteBody(m, __step(m, steps, throws, value)) : __step(m, steps, throws, value);
 async function __step(m, steps, throws, value) {
   for (;;) {
     try {
@@ -344,7 +376,7 @@ async function __step(m, steps, throws, value) {
     const status =
       __requiring && value instanceof Promise && value.constructor === Promise ? Bun.peek.status(value) : "pending";
     if (status === "rejected") value.catch(() => {});
-    if (status !== "pending") return __soon(() => __step(m, steps, status === "rejected", Bun.peek(value)));
+    if (status !== "pending") return __soon(() => __goOn(m, steps, status === "rejected", Bun.peek(value)));
     try {
       ((value = await value), (throws = false));
     } catch (error) {
@@ -357,6 +389,7 @@ function __resumeFrom(first) {
 }
 function __settle(m) {
   m.order = 0;
+  if (LEADS) __underWay.delete(m);
   for (const waiter of m.waiters) waiter();
 }
 function __reject(m, error) {
@@ -459,10 +492,17 @@ function __deferred(n, namespace) {
 var __leadingLoad;
 /** How many ES modules are being required. */
 var __requiring = 0;
-var __loadLater = (n, gated) =>
-  NESTS ? ((__modules[n].isAskedFor ||= __requiring > 0), __loadInSteps(n, gated)) : __loadInLevels(n, gated);
+function __loadLater(n, gated) {
+  const outer = CONTEXTS && __later.swapContext?.(undefined);
+  const own = LEADS && { promise: undefined, wasPending: gated.length > 0 && __modules[gated[0]].order > 0 };
+  if (NESTS) __modules[n].isAskedFor ||= __requiring > 0;
+  const promise = NESTS ? __loadInSteps(n, gated, own) : __loadInLevels(n, gated, own);
+  if (LEADS) own.promise = promise;
+  if (CONTEXTS) __later.swapContext?.(outer);
+  return promise;
+}
 /** This takes as many jobs as it does in an executable of AOT. */
-async function __loadInLevels(n, gated) {
+async function __loadInLevels(n, gated, own) {
   const load = __startLoad(n, false);
   const isUnderRequire = __requiring > 0;
   let jobs = 4;
@@ -486,7 +526,8 @@ async function __loadInLevels(n, gated) {
   while (__leadingLoad && __leadingLoad !== load) await 0;
   __leadingLoad = undefined;
   __finishLoad(load);
-  __evaluate(n, gated);
+  if (LEADS && __isInDoubt(n, own, gated)) for (let job = 0; job < 256; job++) await 0;
+  __evaluate(n, LEADS && __modules[n].status < EVALUATING ? __gatedBy(own, gated) : gated);
   await (AWAITS ? __completion(n) : 0);
   for (let job = 0; job < 2; job++) await 0;
 }
@@ -545,7 +586,11 @@ function __exportsOf(exports, heedsMark) {
   const found = Object.create(null);
   found.default = exports;
   if (!__isObject(exports)) return found;
-  const isMarked = heedsMark && !Object.getOwnPropertyDescriptor(exports, "__esModule")?.get && exports.__esModule;
+  const isMarked =
+    heedsMark &&
+    !Object.getOwnPropertyDescriptor(exports, "__esModule")?.get &&
+    exports.__esModule &&
+    !(MARKS && __marked.includes(exports));
   const keys = Object.getOwnPropertyNames(exports);
   const isPlain = typeof exports === "object" && keys.every(key => !Object.getOwnPropertyDescriptor(exports, key)?.get);
   for (const key of keys) {
@@ -560,14 +605,19 @@ function __exportsOf(exports, heedsMark) {
   }
   return found;
 }
-/** The namespaces that have been required. */
+/** The namespaces that have been required, or that the program has marked. An import does not see that. */
 var __marked = [];
 var __mark = namespace => (__marked.includes(namespace) || __marked.push(namespace), namespace);
+function __setMark(value) {
+  if (value) __mark(this);
+  else if (__marked.includes(this)) __marked.splice(__marked.indexOf(this), 1);
+}
 var __aboveNamespaces = Object.create(null, {
   __esModule: {
     get() {
       return (MARKS && __marked.includes(this)) || undefined;
     },
+    set: SETS_MARKS ? __setMark : undefined,
   },
   [Symbol.for("nodejs.util.inspect.custom")]: {
     value() {
@@ -582,6 +632,9 @@ var __aboveNamespaces = Object.create(null, {
 /** The members are getters, or values that never change. */
 function __namespace(members) {
   if (REFLECTS) return __exotic(Object.setPrototypeOf(members, null));
+  // As "withoutFrost" of src/loader.ts.
+  if (ASKS_IF_FROZEN && Object.keys(members).length)
+    return Object.seal(Object.defineProperty(members, Symbol.toStringTag, { value: "Module", writable: true }));
   return Object.freeze(Object.defineProperty(members, Symbol.toStringTag, { value: "Module" }));
 }
 /** A name that two of the `copies` have is ambiguous. Each of `known` says whether it is there, and reads it. */
@@ -616,7 +669,8 @@ function __exoticParts(members, tag) {
   __membersOf.set(target, members);
   const traps = {
     get: (_, key, self) => (key in members ? members[key] : Reflect.get(target, key, self)),
-    set: () => false,
+    set: (_, key, value, self) =>
+      SETS_MARKS && key === "__esModule" && !(key in members) && (__setMark.call(self, value), true),
     ownKeys: () => [...names, Symbol.toStringTag],
     getOwnPropertyDescriptor: (_, key) => (refresh(key), Reflect.getOwnPropertyDescriptor(target, key)),
     defineProperty(_, key, wanted) {

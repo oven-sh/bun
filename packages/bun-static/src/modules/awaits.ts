@@ -28,6 +28,10 @@ function acts(root: Node) {
   return false;
 }
 
+/** Such a program can tell that Bun runs the modules of an import() in no asynchronous context. */
+export const HAS_CONTEXTS = /\bAsyncLocalStorage\b|"(node:)?domain"\)|from "(node:)?domain"/;
+export const LEAVE_CONTEXT = "__later.swapContext?.(void 0)";
+
 export interface Unit {
   /** What it gives a value to. */
   names: string[];
@@ -42,7 +46,7 @@ export const unitsIn = (text: string, body: Iterable<Node>) =>
     awaits: awaits(unit),
     acts: !!value && acts(value),
   }));
-/** In Bun, an import() does not wait for a module that awaits its promise. That one has to lead to it, which this tells by words. */
+/** In Bun, an import() does not wait for a module that awaits its promise. Where the promises do not tell, this guesses it by words. */
 export function unitsReached(roots: Unit[], units: Unit[]) {
   const named = new Map<string, Unit[]>();
   for (const unit of units) for (const name of unit.names) named.getOrInsert(name, []).push(unit);
@@ -54,31 +58,65 @@ export function unitsReached(roots: Unit[], units: Unit[]) {
  * The table has where each list starts, and then the lists: whether the module awaits, and its imports. An ancestor is 0 off the stack.
  * An import() waits neither for its referrer, nor for the modules that are waiting for it and those above them. "Asking" is on its way to its first await.
  * One of a module that awaits is a job ahead of the others, unless one of those is under way and has no more levels of files to read.
+ * It may take some jobs until a module awaits the promise, so one that would wait for a module that began before it asks again.
+ * A line with a word in capitals at its end is only for the programs that need it.
  */
-const EVALUATION = `var __State, __Asking, __Flattest;
+const EVALUATION = `var __State, __Asking, __Flattest, __UnderWay, __LastEnd;
 function __Word(n) { return (__Table.charCodeAt(2 * n) << 15) | __Table.charCodeAt(2 * n + 1); }
 function __(n, referrer, waiting) {
   const stack = [], column = () => new Int32Array(COUNT);
   const s = (__State ??= { visits: 0, root: column().fill(-1), ancestor: column(), order: column(), pending: column(), parents: new Map(), waiters: new Map(), errors: new Map() });
-  const gated = new Set(waiting.filter(k => s.order[k]));
-  for (const k of gated) for (const parent of s.parents.get(k) ?? []) gated.add(parent);
-  if (referrer >= 0 && s.order[referrer]) gated.add(referrer);
+  const gated = __Gated(s, referrer, waiting);
+  const end = (__LastEnd = [0]); // LEADS
   try {
     __Visit(s, s.root[n] < 0 ? n : s.root[n], stack, gated);
   } catch (error) {
     for (const k of stack) __Reject(s, k, error);
     throw error;
   }
+  end[0] = s.visits; // LEADS
   const root = s.root[n];
   return new Promise((resolve, reject) => {
     const answer = () => (s.errors.has(root) ? reject(s.errors.get(root)) : resolve());
     s.order[root] ? __Add(s.waiters, root, answer) : answer();
   });
 }
-async function __Later(n, depth, referrer, waiting, scripts) {
+function __Gated(s, referrer, waiting) {
+  const gated = new Set(waiting.filter(k => s.order[k]));
+  for (const k of gated) for (const parent of s.parents.get(k) ?? []) gated.add(parent);
+  if (referrer >= 0 && s.order[referrer] && s.root[referrer] === referrer) gated.add(referrer);
+  return gated;
+}
+function __Waiting(promise, guessed) { // LEADS
+  const found = []; // LEADS
+  for (const [k, body] of __UnderWay) if (LATER.leadsTo?.(promise, body) ?? guessed.includes(k)) found.push(k); // LEADS
+  return found; // LEADS
+} // LEADS
+function __Meets(s, n, since, seen) { // LEADS
+  const root = s.root[n]; // LEADS
+  if (seen.has(n) || seen.has(root)) return false; // LEADS
+  if ((seen.add(n), root >= 0)) return s.order[root] > 0 && s.order[root] <= since; // LEADS
+  for (let at = __Word(n) + 1; at < __Word(n + 1); at++) if (__Meets(s, __Word(at), since, seen)) return true; // LEADS
+  return false; // LEADS
+} // LEADS
+function __Later(n, depth, referrer, waiting, scripts) {
+  const outer = LATER.swapContext?.(void 0); // CONTEXTS
+  const own = [], promise = __Load(n, depth, referrer, waiting, scripts, own);
+  own.push(promise); // LEADS
+  LATER.swapContext?.(outer); // CONTEXTS
+  return promise;
+}
+async function __Load(n, depth, referrer, waiting, scripts, own) {
+  if (referrer >= 0 && !__State?.order[referrer]) referrer = -1; // LEADS
+  const since = __LastEnd; // LEADS
   if (__Asking >= 0) waiting.push(__Asking);
   if (depth >= __Flattest) await 0;
   await 0;
+  if (__UnderWay?.size && __State.root[n] < 0) { // LEADS
+    if (since && __Meets(__State, n, since[0], __Gated(__State, referrer, __Waiting(own[0], waiting)))) // LEADS
+      for (let job = 0; job < (waiting.length ? 256 : 32); job++) await 0; // LEADS
+    waiting = __Waiting(own[0], waiting); // LEADS
+  } // LEADS
   scripts?.();
   await __(n, referrer, waiting);
 }
@@ -113,10 +151,12 @@ function __Visit(s, n, stack, gated) {
 function __Run(s, n) {
   const promise = __Body(n);
   __Asking = -1;
+  if (promise) (__UnderWay ??= new Map()).set(n, promise); // LEADS
   return promise?.then(() => __Fulfill(s, n), error => __Reject(s, n, error));
 }
 function __Settle(s, n) {
   s.order[n] = 0;
+  __UnderWay?.delete(n); // LEADS
   for (const waiter of __Take(s.waiters, n)) waiter();
 }
 function __Reject(s, n, error) {
@@ -147,6 +187,7 @@ export class AwaitingModules {
   #numbers = new Map<string, number>();
   #imports = new Map<string, number[]>();
   #stem = "__awaited";
+  #requested = new Set<string>();
   /** Those that have an await of their own. */
   awaiting = new Set<string>();
   edits: Edit[] = [];
@@ -207,6 +248,7 @@ export class AwaitingModules {
   }
   /** For an import(). "scripts" runs its CommonJS files. */
   request(wrapper: string, depth: number, referrer = "", waiting: string[], scripts?: string) {
+    this.#requested.add(wrapper);
     const from = this.has(referrer) ? this.#numberOf(referrer) : -1;
     return `${this.#stem}Later(${this.#numberOf(wrapper)}, ${depth}, ${from}, [${waiting.map(this.#numberOf)}]${scripts ? `, () => ${scripts}` : ""})`;
   }
@@ -224,7 +266,12 @@ export class AwaitingModules {
       /^\d/.test(name) ? "" : `    case ${n}: return ${this.awaiting.has(name) ? "" : "void "}${name}();\n`,
     );
     const stem = this.#stem;
-    return `${EVALUATION.replaceAll("__", stem).replaceAll("COUNT", `${names.length}`)}
+    const needs: Record<string, boolean> = {
+      LEADS: this.#requested.values().some(name => this.#imports.get(name)?.some(k => this.has(names[k]))),
+      CONTEXTS: HAS_CONTEXTS.test(this.source),
+    };
+    const text = EVALUATION.replace(/^(.*) \/\/ ([A-Z]+)\n/gm, (_, line, need) => (needs[need] ? line + "\n" : ""));
+    return `${text.replaceAll("__", stem).replaceAll("LATER", "__later").replaceAll("COUNT", `${names.length}`)}
 var ${stem}Table = "${table.join("")}";
 function ${stem}Body(${stem}Number) {\n  switch (${stem}Number) {\n${cases.join("")}  }\n}\n`;
   }

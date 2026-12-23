@@ -6,11 +6,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { contentsOf, type Contents } from "../computed";
 import { isInModulePackage, nearest, returns } from "../loader";
-import { statementsOf } from "../parse";
+import { expressionAt, statementsOf } from "../parse";
 import { AHEAD, children, isFunction, type Node } from "../scope";
 import { findInCode, hasInCode, testForCode } from "../skim";
 import { applyEdits, saysUseStrict, WITH, type Edit } from "../sloppy";
-import { AwaitingModules, unitsIn, unitsReached } from "./awaits";
+import { AwaitingModules, HAS_CONTEXTS, LEAVE_CONTEXT, unitsIn, unitsReached } from "./awaits";
+import { cyclesIn, waysIntoCycles, withBarrels } from "./cycles";
 import { reach } from "./graph";
 import { sectionsOf, type Section } from "./sections";
 
@@ -28,11 +29,11 @@ const REQUEST =
   /\((init_(?:[\w$]|\\u\{\w+\})+)\(\) \|\| Promise\.resolve\(\)\.then\(\1\)\)|(?<![\w$.])((?:require|init)_(?:[\w$]|\\u\{\w+\})+)\(\)(?! \{)/g;
 const PLAIN_REQUEST =
   /\bPromise\.resolve\(\)(?=\.then\(\(\) => (?:\(|__toESM\()?((?:require_|init_|exports_)(?:[\w$]|\\u\{\w+\})+|\{\}\)))/g;
-const importsOf = (contents: Contents, path: string) =>
+export const importsOf = (contents: Contents, path: string) =>
   contents.get(path)?.flatMap(({ file, kind }) => (kind === "import-statement" ? file : [])) ?? [];
 
 /** Each after those that it leads to. */
-function postorder<T>(roots: Iterable<T>, next: (from: T) => Iterable<T>) {
+export function postorder<T>(roots: Iterable<T>, next: (from: T) => Iterable<T>) {
   const [seen, order, path, rests] = [new Set<T>(), [] as T[], [] as T[], [Iterator.from(roots)]];
   while (rests.length) {
     const { done, value } = rests.at(-1)!.next();
@@ -58,7 +59,7 @@ function isMarked(path: string, text: string) {
   return returns(statement.declarations[0].init.arguments[0].body);
 }
 
-interface Module {
+export interface Module {
   path: string;
   sections: Section[];
   text: string;
@@ -79,22 +80,25 @@ export class Order {
   #eager: Module[] = [];
   /** Whether a wrapper awaits. Those of a file that is a bundle itself do not count. */
   #awaits: boolean;
+  #hasContexts: boolean;
 
   constructor(
     private source: string,
     metafile: Bun.BuildMetafile,
     entry: string,
+    forCycles?: Contents,
   ) {
-    const [contents, modules] = [(this.#contents = contentsOf(metafile)), this.#modules];
+    const [contents, modules] = [(this.#contents = forCycles ?? contentsOf(metafile)), this.#modules];
     const imported = new Set(contents.keys().flatMap(path => importsOf(contents, path)));
     const scripts = Object.entries(metafile.inputs)
       .flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : []))
       .filter(path => imported.has(path));
     const helpers = source.slice(0, Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
     this.#awaits = helpers.includes("var __esm = ") && source.includes(" = __esm(async ");
-    if (!(scripts.length || this.#awaits) || !contents.has(entry)) return;
+    this.#hasContexts = source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source);
+    if (!(scripts.length || this.#awaits || this.#hasContexts || forCycles) || !contents.has(entry)) return;
     // Those sections are parsed, so one must not start in a template.
-    const isCode = this.#awaits ? testForCode(source) : undefined;
+    const isCode = this.#awaits || forCycles ? testForCode(source) : undefined;
     const all = Map.groupBy(sectionsOf(source, metafile, isCode), ({ path }) => path);
     for (const path of contents.keys()) {
       const sections = all.get(path) ?? [];
@@ -117,6 +121,12 @@ export class Order {
           m.imports.push(byWrapper.get(name)!);
     }
     this.#eager = postorder([modules.get(entry)!], m => m.imports);
+  }
+  /** The files that the bundler must not pass over. */
+  static waysIn(source: string, metafile: Bun.BuildMetafile, entry: string) {
+    const contents = withBarrels(contentsOf(metafile));
+    if (!contents.has(entry) || !cyclesIn(contents).cycles.length) return new Set<string>();
+    return waysIntoCycles(contents, new Order(source, metafile, entry, contents).#modules, entry);
   }
   /** The files that may run as those of the entry's graph do. */
   #belowScripts() {
@@ -295,12 +305,17 @@ export class Order {
       this.#contents.get(path)!.flatMap(i => (i.kind === "dynamic-import" && this.#modules.get(i.file)) || []);
     const takesTurns = this.#awaits && modules.flatMap(laterOf).some(m => awaited.has(m.wrapper));
     for (const from of modules) {
-      const later = takesTurns ? laterOf(from) : [];
+      const later = takesTurns || this.#hasContexts ? laterOf(from) : [];
       for (const { start, end } of later.length ? from.sections : [])
         for (const { 0: call, 1: name, index } of findInCode(this.source.slice(start, end), PLAIN_REQUEST)) {
           const root = later.find(m => m.wrapper === name);
-          if (root || !/^(require|init)_/.test(name))
-            edits.push([start + index, start + index + call.length, awaited.turn(root ? depthOf(root) : 0)]);
+          const at = start + index + call.length;
+          if (takesTurns && (root || !/^(require|init)_/.test(name)))
+            edits.push([start + index, at, awaited.turn(root ? depthOf(root) : 0)]);
+          if (!root || !this.#hasContexts) continue;
+          const { body } = expressionAt(this.source, at + ".then(".length, end - at);
+          const [open, close] = body.expressions ? ["", ""] : "()";
+          edits.push([body.start, body.start, `${open}${LEAVE_CONTEXT}, `], [body.end, body.end, close]);
         }
       const sites = new Map<string, [Module, string?]>();
       for (const { file, kind } of this.#contents.get(from.path)!) {

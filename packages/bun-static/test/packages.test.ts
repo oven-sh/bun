@@ -408,3 +408,111 @@ agrees(
   },
   [PARTS],
 );
+
+// Names, marks and texts
+
+agrees("the only import is an import() of a name beyond ASCII", {
+  "main.mjs": `console.log((await import("p/設定.mjs")).default);`,
+  "p/設定.mjs": `export default 1;`,
+});
+agrees("a namespace can be marked", {
+  "main.mjs": `import * as a from "p/a.mjs"; import b from "p/b.cjs";
+  const mark = m => ((m.__esModule ??= true), m);
+  console.log(mark(a).__esModule, b);`,
+  "p/a.mjs": `export const x = 1;`,
+  "p/b.cjs": `"use strict"; const m = require("./c.mjs"); m.__esModule = true; module.exports = m.y;`,
+  "p/c.mjs": `export const y = 2;`,
+});
+agrees("a namespace is sealed and not frozen", {
+  "main.mjs": `import * as a from "p/a.mjs"; ${ATTEMPT}
+  for (const m of [a, await import("p/a.mjs")]) console.log(Object.isFrozen(m), Object.isSealed(m), attempt(() => (m.x = 2)));`,
+  "p/a.mjs": `export const x = 1;`,
+});
+agrees("the default of a file that exports a required module is its namespace", {
+  "main.mjs": `import a from "p/a.cjs"; import b from "p/b.cjs"; console.log(typeof a, a.x, a.default, a === b);`,
+  "p/a.cjs": `module.exports = require("./m.mjs");`,
+  "p/b.cjs": `const m = require("./m.mjs"); console.log(m.x); module.exports = m;`,
+  "p/m.mjs": `export const x = 1; export default 2;`,
+});
+agrees("the text of a function has no checks of dead zones", {
+  "main.mjs": `import { read } from "p/a.mjs"; console.log(new Function("late", "return " + read)([5])(true));`,
+  "p/a.mjs": `import "./b.mjs"; export function read(now) { return now ? late[0] + late.length : 0; }
+  read(process.argv.length > 9); export const late = [1];`,
+  "p/b.mjs": `import { read } from "./a.mjs"; read(process.argv.length > 9);`,
+});
+agrees("the text of a function requires as it was written", {
+  "main.mjs": `import f from "p/a.cjs"; console.log(new Function("require", "return " + f)(() => ({ sep: 1 }))(), f());`,
+  "p/a.cjs": `module.exports = () => require("path").sep;`,
+});
+
+// Cycles in a package without side effects
+
+for (const main of [`import { i } from "p/i.mjs"; console.log(i);`, `console.log((await import("p/i.mjs")).i);`])
+  agrees(`a cycle is entered where its barrel enters it: ${main}`, {
+    "main.mjs": main,
+    "p/package.json": `{ "sideEffects": false }`,
+    "p/i.mjs": `import { base } from "./all.mjs"; export const i = base.make();`,
+    "p/all.mjs": `export * from "./index.mjs";`,
+    "p/index.mjs": `export { derived } from "./derived.mjs"; export { base } from "./base.mjs";`,
+    "p/base.mjs": `import { derived } from "./derived.mjs"; export const base = { name: "base", make: () => derived };`,
+    "p/derived.mjs": `import { base } from "./base.mjs"; export const derived = { of: base.name };`,
+  });
+
+// What surrounds an import()
+
+const EVERY_LOADER = [INFERRED, OPEN, LINKED, SEALED, ["--without=inference,bundler", "--check"]];
+for (const rest of ["", "await 0;"])
+  agrees(
+    `an import() runs its modules in no context ${rest}`,
+    {
+      "main.mjs": `import { AsyncLocalStorage } from "node:async_hooks";
+      const storage = new AsyncLocalStorage();
+      globalThis.show = where => console.log(where, storage.getStore());
+      storage.run(1, async () => {
+        const loading = import("p/a.mjs");
+        show("asked"), await loading, await import("p/b.cjs").then(() => show("then")), show("loaded");
+      });`,
+      "p/a.mjs": `${rest} show("a");`,
+      "p/b.cjs": `module.exports = show("b"); setTimeout(show, 0, "timer");`,
+    },
+    EVERY_LOADER,
+  );
+agrees(
+  "an import() does not wait for a module that awaits it by way of a table",
+  {
+    "main.mjs": `import("p/root.mjs").then(() => console.log("done"));`,
+    "p/root.mjs": `import "./setup.mjs"; import "./core.mjs";`,
+    "p/table.mjs": `export const table = []; export const add = f => table.push(f);`,
+    "p/setup.mjs": `import { add } from "./table.mjs"; add(async () => import("./plugin.mjs").finally(() => {}));`,
+    "p/core.mjs": `import { table } from "./table.mjs"; export const early = 1; await Promise.all(table.map(f => f()));`,
+    "p/plugin.mjs": `import { early } from "./core.mjs"; console.log(early);`,
+  },
+  EVERY_LOADER,
+);
+const PRELOADS = {
+  "p/core.mjs": `import { start } from "./start.mjs"; await start(); export const late = [1];`,
+  "p/start.mjs": `export async function start() { import("./plugin.mjs"); for (let n = 0; n < 1000; n++) await 0; }`,
+  "p/plugin.mjs": `import { late } from "./core.mjs"; console.log(late[0]);`,
+};
+agrees(
+  "an import() waits for a module that only starts it",
+  { "main.mjs": `import("p/core.mjs");`, ...PRELOADS },
+  EVERY_LOADER,
+);
+agrees("an import() waits for an entry that only starts it", PRELOADS, EVERY_LOADER);
+agrees(
+  "an import() does not wait for a module that awaits it some jobs later",
+  {
+    "main.mjs": `import("p/core.mjs").then(() => console.log("done"));`,
+    "p/core.mjs": `import { start } from "./start.mjs"; const loading = start(); for (let n = 0; n < 50; n++) await 0; await loading;`,
+    "p/start.mjs": `export const start = () => import("./plugin.mjs");`,
+    "p/plugin.mjs": `import "./core.mjs";`,
+  },
+  EVERY_LOADER,
+);
+agrees("an import() waits for a referrer that was not pending yet", {
+  "main.mjs": `import("p/root.mjs");`,
+  "p/root.mjs": `import "./early.mjs"; export function load() { import("./plugin.mjs"); } await 0; console.log("root");`,
+  "p/early.mjs": `import { load } from "./root.mjs"; load(); for (let n = 0; n < 1000; n++) await 0;`,
+  "p/plugin.mjs": `import "./root.mjs"; console.log("plugin");`,
+});

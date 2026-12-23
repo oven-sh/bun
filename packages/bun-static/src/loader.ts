@@ -90,6 +90,16 @@ var __aboveExports = ((above) => above).bind(null, Object.create(null, {
     },
   },
 }))`;
+/** A namespace with names is not frozen. It only has getters, so its tag stays writable where a program asks that. */
+const withoutFrost = (helper: string) =>
+  helper
+    .replace(/(\((?:target|to|entry), Symbol\.toStringTag, \{ value: "Module")/g, "$1, writable: true")
+    .replaceAll("Object.freeze(", "Object.seal(")
+    .replaceAll("Object.isFrozen(", "Object.isSealed(");
+export const ASKS_IF_FROZEN = /\.isFrozen\b|\bisFrozen\b[^{}]{0,200}\} = Object\b/;
+/** Bun lets a program set that on a namespace. */
+export const SETS_MARK =
+  /(?:\.__esModule(?<!exports\d*\.__esModule)|\["__esModule"\](?<!exports\d*\["__esModule"\])) (?:\?\?|\|\|)?= |\.assign\([\w$]+, \{\s*__esModule:/;
 /** For `__toCommonJS`. To change the prototype at run time would take dynamic objects. */
 const withClosedResult = (helper: string) =>
   helper
@@ -121,6 +131,13 @@ const IMPORT_HELPER = `(mod, isNodeMode, isClosed) => {
   if (isObject) cache.set(mod, to);
   return isClosed ? Object.freeze(to) : to;
 }`;
+/** An import does not see the mark of a namespace. */
+const IMPORT_HELPER_FOR_NAMESPACES = IMPORT_HELPER.replace(
+  "if (!hasDefault)",
+  `if (isObject && Object.getPrototypeOf(mod) === __aboveExports())
+    isMarked = false, keys = keys.filter((key) => key !== "__esModule");
+  $&`,
+);
 export const SERVE = `if (__default && typeof __default.fetch === "function" && typeof __default.stop !== "function") {
   const { development, protocol, hostname, port } = Bun.serve(__default);
   console.debug("Started " + (development ? "development " : "") + "server: " + protocol + "://" + hostname + ":" + port);
@@ -302,11 +319,11 @@ export function emulateLoader(
   );
   /** The namespaces that get more names later. */
   const extended = new Set(source.matchAll(/__reExport\(([\w$]+)/g).map(([, name]) => name));
-  // Bun lets a program set that.
-  const marksNamespaces = /\.__esModule = (?<!exports\d*\.__esModule = )|\.assign\([\w$]+, \{\s*__esModule:/.test(
-    source,
-  );
-  let [hasNamespaces, converter]: [boolean, Node?] = [false];
+  const marksNamespaces = SETS_MARK.test(source);
+  const restricted = source.includes("isFrozen") && ASKS_IF_FROZEN.test(source) ? withoutFrost : String;
+  let [hasNamespaces, converter, importer]: [boolean, Node?, Node?] = [false];
+  /** Whether the exports of a CommonJS file may be the result of that converter. */
+  let exportsNamespace = false;
 
   const isExact = source.length < MAX_EXACT_SOURCE;
   for (const s of statementsOf(source)) {
@@ -332,9 +349,9 @@ export function emulateLoader(
     if (helper === "__commonJS" && text(init).startsWith("(cb, mod) => () => (mod ||"))
       replace(init, hasRelatives ? FULL_HELPER : PLAIN_HELPER);
     else if (helper === "__export" && text(init).includes("get: all[name]"))
-      hasNamespaces = !!replace(init, EXPORT_HELPER);
+      hasNamespaces = !!replace(init, restricted(EXPORT_HELPER));
     else if (helper === "__toESM" && IMPORT_HELPER.match(/(?<![".])__\w+/g)!.every(name => topLevel.has(name)))
-      replace(init, IMPORT_HELPER);
+      importer = init;
     else if (helper === "__toCommonJS") converter = init;
     else if (s.type === "ExportDefaultDeclaration" && isUnwrapped) replace(s, "");
     else visit(s, !!wrapper);
@@ -348,6 +365,8 @@ export function emulateLoader(
     if (isBundled && isExact && !file.includes("/node_modules/"))
       (wrapper ? wrapper.body.body : [s]).forEach(restoreKeyword);
     if (wrapper) visitFile(s, id.name, wrapper);
+    if (converter && wrapper?.params?.[1])
+      exportsNamespace ||= text(s).includes("__toCommonJS(") && /\.exports = (?!\{|function|class )/.test(text(s));
     if (helpers.has("__esm") && init?.callee?.name === "__esm") hoistVariables(s, init.arguments[0]);
     for (const [name, local] of exportsOf(s)) exported.set(name, local);
     if (s.type === "ExportDefaultDeclaration" && !main && !/Function|Class/.test(s.declaration.type)) {
@@ -364,7 +383,15 @@ export function emulateLoader(
   const lasting = [...databases, ...exported.values()];
   const keeper = lasting.length && /"(bun|node):sqlite"/.test(source) ? `\n;() => [${lasting}];` : "";
 
-  if (hasNamespaces && converter) replace(converter, withClosedResult(text(converter)));
+  exportsNamespace &&= hasNamespaces;
+  if (converter) {
+    let helper = hasNamespaces ? withClosedResult(text(converter)) : text(converter);
+    if (exportsNamespace) helper = helper.replace("Object.isFrozen(from) ?", 'from[Symbol.toStringTag] === "Module" ?');
+    if (marksNamespaces || (exportsNamespace && /\.__esModule = |\b__esModule: /.test(source)))
+      helper = helper.replace("{ value: true }", "{ value: true, writable: true }").replace(".freeze(", ".seal(");
+    replace(converter, restricted(helper));
+  }
+  if (importer) replace(importer, restricted(exportsNamespace ? IMPORT_HELPER_FOR_NAMESPACES : IMPORT_HELPER));
   for (const [name, at] of throwing)
     if (tried.has(name) && requests.get(name)! > 1 && name !== main) edits.push([at, at, `"${RUNS_AGAIN}";`]);
   // The bundler may use these without declaring them.

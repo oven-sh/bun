@@ -3,12 +3,14 @@
 import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
 import {
+  ASKS_IF_FROZEN,
   asksForRelatives,
   COMMON_JS_ENTRY,
   isInModulePackage,
   metaOf,
   READS_PATHS,
   SERVE,
+  SETS_MARK,
   variablesIn,
   virtualPath,
 } from "../loader";
@@ -16,7 +18,7 @@ import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
 import { isClass, isFunction, isHoistedClass, type Node, type Var } from "../scope";
 import { declarationsOf } from "../sloppy";
-import { unitsIn, unitsReached } from "./awaits";
+import { HAS_CONTEXTS, unitsIn, unitsReached } from "./awaits";
 import { Bindings, namesOf, type Binding, type Resolution } from "./bindings";
 import {
   constantOf,
@@ -156,6 +158,8 @@ class ModuleLinker {
   #knowsRealPaths: boolean;
   /** Whether a CommonJS file is both imported and required. */
   #shares = false;
+  /** Whether an import() may meet a module that awaits, below the one that it asks for. */
+  #followsLeads: boolean;
   /** The files that have code in the program. */
   #live = new Set<File>();
   #required = new Set<File>();
@@ -183,6 +187,8 @@ class ModuleLinker {
     [this.#files, this.#features] = [files, featuresOf(graph)];
     this.#twins = graph.findTwins(this.#features.requiresAnything);
     this.#flat = graph.findFlat(this.#twins);
+    const asked = this.#features.computesImports ? files : files.flatMap(file => graph.targetsOf(file, "import"));
+    this.#followsLeads = inOrder(asked.flatMap(file => file.dependencies)).some(f => f.awaits && !this.#flat.has(f));
     this.#stepped = graph.findStepped();
     this.#partial = graph.findPartial();
     this.#replaced = graph.findReplaced();
@@ -357,7 +363,8 @@ class ModuleLinker {
     const leadsHere = (other: File) =>
       other === file ||
       (!this.#flat.has(other) && this.#reached.getOrInsertComputed(other, this.#reachedBy)(file, start));
-    return `[${this.#files.flatMap((other, n) => (other.awaits && leadsHere(other) ? n : []))}]`;
+    const guessed = this.#files.flatMap((other, n) => (other.awaits && leadsHere(other) ? n : []));
+    return `[${this.#followsLeads ? [this.#numbers.get(file), ...guessed] : guessed}]`;
   }
   #call(file: File, { name, kind, target, node, isDeferred }: Request) {
     const { RELATIVES, COMPUTES, CACHE, HOOKS } = this.#features;
@@ -671,6 +678,9 @@ class ModuleLinker {
 
   // Files
 
+  get #requiresModules() {
+    return this.#required.values().some(isModule) || this.#forms.size > 0;
+  }
   /** The statements that give the imports from a file their values. */
   #make(file: File) {
     const members = [...(this.#names.members.get(file) ?? [])];
@@ -708,7 +718,7 @@ class ModuleLinker {
         copy || key !== "default"
           ? read(copy || "__value", key)
           : heedsMark
-            ? `${has} && __value.__esModule ? __value.default : __value`
+            ? `${has} && __value.__esModule${this.#requiresModules ? " && !__marked.includes(__value)" : ""} ? __value.default : __value`
             : "__value";
       text += `\n${flag ? `if (${this.#declare(flag)} = ${has}) ` : ""}${this.#declare(name)} = ${isData && key === "__esModule" ? true : value};`;
     }
@@ -1020,11 +1030,15 @@ class ModuleLinker {
     start(entry);
     if (isWrapped(entry) && eager.some(file => file.awaits)) out.add("await __completion(0);\n");
 
+    const spells = (pattern: RegExp) => live.values().some(file => pattern.test(file.text));
+    const setsMarks = spells(SETS_MARK) || (this.#requiresModules && spells(/\.__esModule = |\b__esModule: /));
     const origins = out.add(ending).finish({
       ...STATES,
       ABSENT,
       ...this.#features,
       AWAITS: this.#files.some(file => file.awaits && isWrapped(file)),
+      LEADS: this.#followsLeads,
+      CONTEXTS: spells(HAS_CONTEXTS),
       STEPS: this.#stepped.size > 0,
       MAIN: this.#filenameOf(entry),
       FORMS: this.#forms.size > 0,
@@ -1032,7 +1046,9 @@ class ModuleLinker {
       TWINS: hasRecords && this.#twins.size > 0,
       NESTS: this.graph.nesting.length > 0,
       CYCLES: this.graph.mayRunEntryInside,
-      MARKS: this.#required.values().some(isModule) || this.#forms.size > 0,
+      MARKS: this.#requiresModules || setsMarks,
+      SETS_MARKS: setsMarks,
+      ASKS_IF_FROZEN: spells(ASKS_IF_FROZEN),
     });
     for (const file of live) if (file.format === "cjs") origins.commonJS.add(shownPath(relative("", file.path)));
     return { origins, names: names.originalNames };

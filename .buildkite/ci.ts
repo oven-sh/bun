@@ -59,6 +59,11 @@ function isReleaseBuild(): boolean {
   return isReleaseBranch() && !!isBuildManual();
 }
 
+/** Neither main, nor a release branch, nor the merge queue in front of main, nor a build that somebody started by hand. */
+function isPullRequestBuild(): boolean {
+  return !isMainBranch() && !isReleaseBranch() && !isMergeQueue() && !isBuildManual();
+}
+
 function parseBoolean(value = ""): boolean | undefined {
   if (/^(true|yes|1|on)$/i.test(value)) {
     return true;
@@ -174,6 +179,14 @@ type Platform = Target & {
   excludeTests?: string[];
   /** Debian and Ubuntu each run a part of test/aot (distroOfAotTest() in scripts/runner.node.ts), in as many shards as evens the two. */
   shardsForPartOfAot?: number;
+  /**
+   * How many shards a pull request runs, where that is another number than main's. They run the same tests: each has more of them,
+   * so that it ends when those of Windows and of AddressSanitizer do, some 27 minutes into a build. What a machine needs before
+   * its first test is paid once a shard.
+   */
+  shardsOnPullRequest?: number;
+  /** On a pull request it runs its part of test/aot alone. Debian, with the same Bun and the same glibc, runs the tests of every lane. */
+  onlyAotOnPullRequest?: boolean;
 };
 
 type AzureVmTier = "build" | "test";
@@ -259,8 +272,24 @@ const testPlatforms: Platform[] = [
   { os: "darwin", arch: "aarch64", release: "26", tier: "latest" },
   { os: "darwin", arch: "aarch64", release: "14", tier: "previous" },
   { os: "darwin", arch: "x64", release: "14", tier: "latest" },
-  { os: "linux", arch: "aarch64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
-  { os: "linux", arch: "x64", distro: "debian", release: "13", tier: "latest", shardsForPartOfAot: 14 },
+  {
+    os: "linux",
+    arch: "aarch64",
+    distro: "debian",
+    release: "13",
+    tier: "latest",
+    shardsForPartOfAot: 14,
+    shardsOnPullRequest: 12,
+  },
+  {
+    os: "linux",
+    arch: "x64",
+    distro: "debian",
+    release: "13",
+    tier: "latest",
+    shardsForPartOfAot: 14,
+    shardsOnPullRequest: 10,
+  },
   { os: "linux", arch: "x64", profile: "asan", distro: "debian", release: "13", tier: "latest" },
   // A Bun built with --hardened=on never reads the environment variables that tests steer Bun with, so it runs the tests
   // that are written for it. On any other build they skip themselves. The last two never do.
@@ -292,10 +321,44 @@ const testPlatforms: Platform[] = [
       "aot/the-build-under-test",
     ],
   })),
-  { os: "linux", arch: "aarch64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
-  { os: "linux", arch: "x64", distro: "ubuntu", release: "25.04", tier: "latest", shardsForPartOfAot: 26 },
-  { os: "linux", arch: "aarch64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
-  { os: "linux", arch: "x64", abi: "musl", distro: "alpine", release: "3.23", tier: "latest" },
+  {
+    os: "linux",
+    arch: "aarch64",
+    distro: "ubuntu",
+    release: "25.04",
+    tier: "latest",
+    shardsForPartOfAot: 26,
+    shardsOnPullRequest: 18,
+    onlyAotOnPullRequest: true,
+  },
+  {
+    os: "linux",
+    arch: "x64",
+    distro: "ubuntu",
+    release: "25.04",
+    tier: "latest",
+    shardsForPartOfAot: 26,
+    shardsOnPullRequest: 14,
+    onlyAotOnPullRequest: true,
+  },
+  {
+    os: "linux",
+    arch: "aarch64",
+    abi: "musl",
+    distro: "alpine",
+    release: "3.23",
+    tier: "latest",
+    shardsOnPullRequest: 6,
+  },
+  {
+    os: "linux",
+    arch: "x64",
+    abi: "musl",
+    distro: "alpine",
+    release: "3.23",
+    tier: "latest",
+    shardsOnPullRequest: 7,
+  },
   { os: "windows", arch: "x64", release: "2019", tier: "oldest" },
   { os: "windows", arch: "aarch64", release: "11", tier: "latest" },
 ];
@@ -902,6 +965,9 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
     // binary; run in .github/workflows/source-lints.yml instead
     args.push("--exclude=internal/source-lints");
     args.push(...(platform.excludeTests ?? []).map(test => `--exclude=${test}`));
+    if (platform.onlyAotOnPullRequest && isPullRequestBuild()) {
+      args.push("--only-tests-split-across-lanes", "--vendor=false");
+    }
   }
 
   const depends: string[] = [];
@@ -935,7 +1001,9 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
             : 4
           : os === "windows"
             ? 8
-            : (profile !== "asan" && platform.shardsForPartOfAot) || 20,
+            : (isPullRequestBuild() && platform.shardsOnPullRequest) ||
+              (profile !== "asan" && platform.shardsForPartOfAot) ||
+              20,
     ...(platform.tier === "beta" ? { soft_fail: true } : {}),
     // The beta lane runs the whole suite as one shard on one box (~35 min).
     // The runner ends a batch 5 minutes before the limit.
@@ -1679,6 +1747,7 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
     tier: "latest",
     // None of test/aot runs here: this only picks the number of shards and the kind of machine.
     shardsForPartOfAot: 12,
+    shardsOnPullRequest: 5,
     excludeTests: [
       // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
       "aot/",

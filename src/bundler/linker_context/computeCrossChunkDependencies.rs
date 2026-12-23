@@ -500,11 +500,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             {
                 let redundant = match &mut redundant {
                     Some(redundant) => redundant,
-                    None => redundant.insert(RedundantBareImports::new(
-                        c,
-                        chunks,
-                        &mut evaluation_rank,
-                    )),
+                    None => {
+                        redundant.insert(RedundantBareImports::new(c, chunks, &mut evaluation_rank))
+                    }
                 };
                 redundant.remove_from(chunks, chunk_index, &mut evaluation_rank, &mut bare_imports);
             }

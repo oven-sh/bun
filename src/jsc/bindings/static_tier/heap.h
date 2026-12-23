@@ -773,9 +773,11 @@ static u32 view_epoch;
 static struct { R view; u32 epoch; } latest_views[32];
 static u32 view_count;
 INLINE auto& latest_view(u32 n) { return latest_views[(view_count - n) % std::size(latest_views)]; }
-// Once dyn_detach has searched the same pages often: the views from before an epoch, each below its DATA, sorted. It lasts until the next collection.
-static struct { WTF::Vector<u64>* entries; u32 epoch, pages; u64 searched_pages; } view_index;
+// Once dyn_detach has searched the same pages often: the views from before an epoch, each below its DATA. Neither of those moves.
+// All but the last few are sorted. Any of them may have been freed.
+static struct { WTF::Vector<u64>* entries; u32 epoch, view_count, pages, idle_collections; u64 sorted, limit, searched_pages; } view_index;
 INLINE void drop_view_index(void) { delete std::exchange(view_index, {}).entries; }
+INLINE void age_view_index(void) { if (view_index.idle_collections++ > 2) drop_view_index(); }
 INLINE void note_view(P view) {
   if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
   if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch, view_count++, latest_view(0) = { P_R(view), view_epoch };

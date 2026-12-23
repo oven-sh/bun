@@ -1058,7 +1058,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   fit_mark_stack(), recall_ages();
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
-  is_collecting = true, collections++, end_runs(), drop_view_index();
+  is_collecting = true, collections++, end_runs(), age_view_index();
   std::ranges::fill(dropped_boxes, 0), empty_region();
   if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
   else if (HAS_PARTS) review_survivors(reason & AGAIN);

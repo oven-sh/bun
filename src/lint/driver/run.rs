@@ -19,7 +19,8 @@ use bun_lint::formats::Reason;
 use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
 use bun_lint::language::{Parser, Tool};
 use bun_lint::linter::{
-    FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
+    FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, WithoutTypes, formatting_rule,
+    is_parse_error,
 };
 use bun_sema::resolve::ScriptKind;
 use bun_sema::util::FxHashSet;
@@ -524,6 +525,40 @@ struct Suppressed {
     saved: Option<Saved>,
 }
 
+/// Why a file with rules that need types was linted without types.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NoTypes {
+    /// Nothing turned types on.
+    Off,
+    /// The file has a processor. The code that a processor returns is linted without types.
+    Processor,
+    /// The text comes from standard input without `--stdin-filename`.
+    NoFileName,
+    /// Types are on and the type checker has nothing for the file: no program has it, or it wasn't asked.
+    NotChecked,
+}
+
+impl NoTypes {
+    const ALL: [NoTypes; 4] = [
+        NoTypes::Off,
+        NoTypes::Processor,
+        NoTypes::NoFileName,
+        NoTypes::NotChecked,
+    ];
+}
+
+/// The rules that were skipped for one [reason](NoTypes).
+#[derive(Default)]
+struct Skipped<'r> {
+    /// Their IDs as they appear in reports.
+    rules: Vec<Vec<u8>>,
+    seen: FxHashSet<*const bun_lint::rule::Meta>,
+    /// The config whose rules were added last.
+    last: Option<*const ResolvedConfig>,
+    /// The files, for [`NoTypes::NotChecked`].
+    files: Vec<&'r [u8]>,
+}
+
 struct Linted {
     results: Vec<FileResult>,
     files: usize,
@@ -728,6 +763,9 @@ impl Run<'_> {
             paths::to_native(path.clone())
         };
         let on_circular_fixes = |path: &[u8]| warn_about_circular_fixes(loader, path);
+        if !loader.wants_types(&loaded, config) {
+            context.types_are_off.lock().push(Arc::clone(config));
+        }
         if let Some(framework) = loaded.framework(&path) {
             let result = context.verify_text_by(
                 display_path,
@@ -942,9 +980,8 @@ impl Run<'_> {
         let started = Instant::now();
         let mut without_types: Vec<&Target> = Vec::with_capacity(supported.len());
         let mut with_types: Vec<(&Target, Typed)> = Vec::new();
-        let mut rules_without_types: Vec<&'static str> = Vec::new();
-        // The configs whose rules are already in that list. Many files share a config.
-        let (mut listed, mut last) = (FxHashSet::default(), None);
+        // `Context::types_are_off`. Many files share a config.
+        let (mut types_are_off, mut last) = (FxHashSet::default(), None);
         for target in &supported {
             let Status::Matched(config) = &target.status else {
                 without_types.push(target);
@@ -954,9 +991,6 @@ impl Run<'_> {
                 without_types.push(target);
                 continue;
             }
-            let needing = config
-                .configured()
-                .filter(|it| it.severity != Severity::Off && it.entry.meta.needs_types());
             if loader.wants_types(&target.loaded, config) {
                 match config.has_enabled(|it| it.triggers_type_check()) || context.checks_types {
                     true => with_types.push((
@@ -972,28 +1006,10 @@ impl Run<'_> {
                 continue;
             }
             without_types.push(target);
-            let config = Arc::as_ptr(config);
-            if last.replace(config) == Some(config) || !listed.insert(config) {
-                continue;
+            let key = Arc::as_ptr(config);
+            if last.replace(key) != Some(key) && types_are_off.insert(key) {
+                context.types_are_off.lock().push(Arc::clone(config));
             }
-            for rule in needing.map(|it| it.entry.meta.name) {
-                if !rules_without_types.contains(&rule) {
-                    rules_without_types.push(rule);
-                }
-            }
-        }
-        // oxlint silently skips these too.
-        if !rules_without_types.is_empty() && !is_oxlint {
-            let count = format!("{}", rules_without_types.len()).into_bytes();
-            let (rules, them): (&[u8], &[u8]) = match rules_without_types.len() {
-                1 => (b" rule that needs type information\n  ", b" to run it."),
-                _ => (b" rules that need type information\n  ", b" to run them."),
-            };
-            let remedy: &[u8] = match self.options.type_aware {
-                Some(false) => b"Remove typeAware = false or --no-type-aware",
-                _ => b"Use --type-aware",
-            };
-            loader.warn(&[b"Skipped ", &count, rules, remedy, them]);
         }
         let with_engine = (supported.iter()).filter(|it| needs(it) != Needs::Nothing);
         let shared = with_engine.clone().filter(|it| needs(it) < Needs::Heavy);
@@ -1176,6 +1192,123 @@ impl Run<'_> {
         })
     }
 
+    /// Warns about the built-in rules that need types and didn't run on the files of `results`, which were linted
+    /// without types. There's one warning for each [reason](NoTypes).
+    fn warn_about_rules_without_types(
+        &self,
+        loader: &Loader,
+        context: &Context,
+        results: &[FileResult],
+    ) {
+        let mut records = results.iter().filter_map(|it| {
+            let linted = it
+                .linted
+                .as_ref()
+                .filter(|it| !it.without_types.is_none())?;
+            Some((&it.path[..], &linted.config, &linted.without_types))
+        });
+        let Some(first) = records.next() else {
+            return;
+        };
+        let types_are_off = context.types_are_off.lock();
+        let types_are_off: FxHashSet<_> = types_are_off.iter().map(Arc::as_ptr).collect();
+        let has_no_name = self.options.stdin
+            && (self.options.stdin_filename.as_deref()).is_none_or(<[u8]>::is_empty);
+        // They have a warning of their own.
+        let not_type_checked = context.not_type_checked.lock();
+        let is_noted = |path: &[u8]| not_type_checked.iter().any(|it| it.path == path);
+        let mut skipped = NoTypes::ALL.map(|_| Skipped::default());
+        for (path, config, without_types) in std::iter::once(first).chain(records) {
+            let key = Arc::as_ptr(config);
+            let reason = if config.processor.is_some() {
+                NoTypes::Processor
+            } else if has_no_name {
+                NoTypes::NoFileName
+            } else if types_are_off.contains(&key) {
+                NoTypes::Off
+            } else if is_noted(path) {
+                continue;
+            } else {
+                NoTypes::NotChecked
+            };
+            let skipped = &mut skipped[reason as usize];
+            if reason == NoTypes::NotChecked {
+                skipped.files.push(path);
+            }
+            // Many files share a config.
+            let is_of_config = matches!(without_types, WithoutTypes::OfConfig);
+            if is_of_config && skipped.last.replace(key) == Some(key) {
+                continue;
+            }
+            for rule in without_types.rules(config) {
+                if skipped.seen.insert(std::ptr::from_ref(*rule)) {
+                    skipped.rules.push(RuleId::Known(rule).to_vec());
+                }
+            }
+        }
+        for (reason, mut skipped) in NoTypes::ALL.into_iter().zip(skipped) {
+            bun_lint::utils::sort::sort_unstable(&mut skipped.rules);
+            skipped.rules.dedup();
+            let count = skipped.rules.len();
+            if count == 0 {
+                continue;
+            }
+            let number = format!("{count}").into_bytes();
+            let (rules, it): (&[u8], &[u8]) = match count {
+                1 => (b" rule that needs type information", b"it"),
+                _ => (b" rules that need type information", b"them"),
+            };
+            let some_of = |all: &[Vec<u8>]| {
+                let more: &[u8] = if all.len() > 3 { b", .." } else { b"" };
+                let first: Vec<&[u8]> = all.iter().take(3).map(|it| &it[..]).collect();
+                [&first.join(&b", "[..]), more].concat()
+            };
+            match reason {
+                NoTypes::Off => {
+                    let remedy: &[u8] = match self.options.type_aware {
+                        Some(false) => b"\n  Remove typeAware = false or --no-type-aware to run ",
+                        _ => b"\n  Use --type-aware to run ",
+                    };
+                    loader.warn(&[b"Skipped ", &number, rules, remedy, it, b"."]);
+                }
+                NoTypes::Processor => loader.warn(&[
+                    b"Skipped ",
+                    &number,
+                    rules,
+                    b" in files that have a processor: ",
+                    &some_of(&skipped.rules),
+                    b"\n  The code that a processor returns is linted without types.",
+                ]),
+                NoTypes::NoFileName => loader.warn(&[
+                    b"Skipped ",
+                    &number,
+                    rules,
+                    b"\n  Use --stdin-filename to run ",
+                    it,
+                    b".",
+                ]),
+                NoTypes::NotChecked => {
+                    let files = skipped.files.iter().map(|path| {
+                        let path = paths::from_native(path);
+                        paths::relative_escaped(&self.environment.cwd, &path)
+                    });
+                    let files: Vec<Vec<u8>> = files.collect();
+                    let rules: &[u8] = match count {
+                        1 => b" rule that needs it did not run there.",
+                        _ => b" rules that need it did not run there.",
+                    };
+                    loader.warn(&[
+                        b"There is no type information for ",
+                        &some_of(&files),
+                        b"\n  ",
+                        &number,
+                        rules,
+                    ]);
+                }
+            }
+        }
+    }
+
     fn execute(mut self) -> Outcome {
         let (options, environment) = (self.options, self.environment);
         if options.version {
@@ -1330,6 +1463,7 @@ impl Run<'_> {
         let memory = UntilExit::new(bun_sema::session::Session::new());
         let (skipped_in_comments, not_type_checked) =
             (Guarded::new(Vec::new()), Guarded::new(Vec::new()));
+        let types_are_off = Guarded::new(Vec::new());
         let without_include = Guarded::new(Vec::new());
         let broken_fixes = Guarded::new(Vec::new());
         let handed_back = Guarded::new(Vec::new());
@@ -1352,6 +1486,7 @@ impl Run<'_> {
         let invalid_tsconfigs = Guarded::new(Default::default());
         let context = Context {
             skipped_in_comments: &skipped_in_comments,
+            types_are_off: &types_are_off,
             not_type_checked: &not_type_checked,
             without_include: &without_include,
             broken_fixes: &broken_fixes,
@@ -1433,6 +1568,8 @@ impl Run<'_> {
             },
             false => self.lint_files(&loader, &context, &pool, &mut phases),
         };
+        let results = linted.as_ref().map_or(&[][..], |it| &it.results);
+        self.warn_about_rules_without_types(&loader, &context, results);
         let warnings = std::mem::take(&mut *loader.warnings.lock());
         for warning in warnings
             .iter()

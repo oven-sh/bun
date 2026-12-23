@@ -10,7 +10,8 @@ use crate::results::FileResult;
 use bun_lint::js_plugin::{
     self, Block, EslintFailure, Processor, Route, read_messages, write_messages,
 };
-use bun_lint::linter::{FileConfig, LintResult, LintStatus, ResolvedConfig, RuleId};
+use bun_lint::linter::{FileConfig, LintResult, LintStatus, ResolvedConfig, RuleId, WithoutTypes};
+use bun_lint::rule::Meta;
 use std::sync::Arc;
 
 #[derive(Copy, Clone)]
@@ -135,7 +136,11 @@ impl Context<'_, '_> {
             text,
             ..file
         };
-        let result = self.verify_routed(loaded, block, &own);
+        let mut result = self.verify_routed(loaded, block, &own);
+        // The caller only has the file's config.
+        if let WithoutTypes::OfConfig = result.without_types {
+            result.without_types = WithoutTypes::These(own.rules_that_need_types().to_vec());
+        }
         // The file's other blocks are still linted, so the warning lists only this one.
         if result.status == LintStatus::NeedsAnotherLinter {
             self.needs_eslint.lock().push((path, loaded.flavor));
@@ -190,6 +195,8 @@ impl Context<'_, '_> {
     ) -> LintResult {
         let path = paths::to_native(it.path.to_vec());
         let mut needs_another_linter = false;
+        // The processor only gets the blocks' messages.
+        let mut without_types: Vec<&'static Meta> = Vec::new();
         let mut lint = |supports_autofix: bool, blocks: Vec<Block>| {
             let file = Text {
                 fixes: match supports_autofix && it.fixes != Fixes::Disabled {
@@ -209,6 +216,11 @@ impl Context<'_, '_> {
                 }
                 // An unread result only gets here if the block is the whole file.
                 needs_another_linter |= result.status == LintStatus::NeedsAnotherLinter;
+                for rule in result.without_types.rules(config) {
+                    if !without_types.iter().any(|it| std::ptr::eq(*it, *rule)) {
+                        without_types.push(rule);
+                    }
+                }
                 let (Block::Unnamed(text) | Block::Named { text, .. }) = block;
                 write_messages(&mut lists, &result.messages, &result.suppressed, text);
             }
@@ -226,6 +238,10 @@ impl Context<'_, '_> {
                 LintResult {
                     messages,
                     suppressed,
+                    without_types: match without_types.is_empty() {
+                        true => WithoutTypes::None,
+                        false => WithoutTypes::These(without_types),
+                    },
                     ..LintResult::default()
                 }
             }

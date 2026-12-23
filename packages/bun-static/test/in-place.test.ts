@@ -69,3 +69,23 @@ test.concurrent.skipIf(!hasTier).each([
   expect(stdout).toBe("2000\n");
   expect(requests).toBeLessThan(200);
 });
+
+test.concurrent.skipIf(!hasTier).each(["inference", "closed"])(
+  "a walk over a string makes no properties, without %s",
+  async without => {
+    const source = `import { readFileSync } from "node:fs";
+    const peak = () => +/VmHWM:\\s*(\\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1];
+    const [text, before] = ["a\\u2603".repeat(1e6 * process.argv.length), peak()];
+    for (const name of ["forEach", "some", "findLastIndex", "reduce", "reduceRight"]) {
+      let sum = 0;
+      Array.prototype[name].call(text, (a, b) => void (sum += (name[0] === "r" ? b : a).charCodeAt(0)));
+      console.log(sum);
+    }
+    console.log([].map.call(text.slice(0, 17), (c, i, o) => typeof o + o[i] + c).join());
+    console.log(!import.meta.path.includes("$bunfs") || peak() - before < 100_000);`;
+    using directory = tempDir("bun-static-in-place", { "main.js": source });
+    const [entry, exe] = [`${directory}/main.js`, `${directory}/main`];
+    await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, "--without", without]);
+    expect(await run([exe])).toEqual(await run([bunExe(), entry]));
+  },
+);

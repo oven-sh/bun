@@ -164,14 +164,17 @@ function replaceElements(o, length, start, count, items) {
   for (let n = 0; n < items.length; n++) o[start + n] = items[n];
   return setListLength(o, length + growth);
 }
+/** Of a receiver and its object, below the length. That of a string would make a property for each of its characters. */
+const hasItem = (x, o, i) => typeof x === "string" || i in o;
+const itemIn = (x, o, i) => (typeof x === "string" ? x[i] : o[i]);
 function walkList(x, args, name) {
   "use shared";
   const o = listReceiver(x, name);
   const [length, f, self] = [lengthOfAny(o), listCallback(nth(args, 0), name), nth(args, 1)];
   const out = name === "map" || name === "filter" ? newOfSpecies(o, name === "map" ? length : 0) : undefined;
   for (let i = 0, count = 0; (i = pastHoles(o, i, 1)) < length; i++) {
-    if (!(i in o)) continue;
-    const item = o[i];
+    if (!hasItem(x, o, i)) continue;
+    const item = itemIn(x, o, i);
     const result = $call(f, self, item, i, o);
     if (out) name === "map" ? $define(out, i, result) : result && $define(out, count++, item);
     else if (result ? name === "some" : name === "every") return true;
@@ -184,7 +187,7 @@ function findInList(x, args, name, step, wantsIndex) {
   const [length, f] = [lengthOfAny(o), listCallback(nth(args, 0), name)];
   for (let i = step > 0 ? 0 : length - 1; i >= 0 && i < length; i += step) {
     stopIfLate();
-    const item = o[i];
+    const item = itemIn(x, o, i);
     if ($call(f, nth(args, 1), item, i, o)) return wantsIndex ? i : item;
   }
   if (wantsIndex) return -1;
@@ -195,7 +198,7 @@ function reduceList(x, args, name, step) {
   const [length, f] = [lengthOfAny(o), listCallback(nth(args, 0), name)];
   let [sum, hasSum] = [nth(args, 1), args.length > 1];
   for (let i = step > 0 ? 0 : length - 1; (i = pastHoles(o, i, step)) >= 0 && i < length; i += step)
-    if (i in o) ((sum = hasSum ? f(sum, o[i], i, o) : o[i]), (hasSum = true));
+    if (hasItem(x, o, i)) ((sum = hasSum ? f(sum, itemIn(x, o, i), i, o) : itemIn(x, o, i)), (hasSum = true));
   return hasSum ? sum : throwTypeError(`${name} of empty array with no initial value`);
 }
 function searchList(o, length, args, step) {

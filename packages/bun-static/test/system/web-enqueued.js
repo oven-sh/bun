@@ -88,3 +88,8 @@ new ReadableStream({
     }),
 });
 log(wrong);
+
+// The views that were made last do not stay for the next call.
+const refs = Array.from({ length: 16 }, () => new WeakRef(new Uint8Array(new ArrayBuffer(8))));
+for (let n = 0; n < 3; n++) (await new Promise(setImmediate), Bun.gc(true));
+log(refs.filter(ref => ref.deref()).length < 8);

@@ -467,22 +467,30 @@ function answerLater(f) {
 const fileJobs = new Map();
 const lentToJobs = new Map();
 let lastFileJob = 0;
-/** The timer that looks for replies, and how long it has paused. */
-let fileJobTimer;
-let fileJobPause = 0;
 function takeReply(id, count) {
   const receive = fileJobs.get(id);
   (fileJobs.delete(id), lentToJobs.delete(id), receive?.(count));
 }
-/** There is no other input, so the loop waits here. That of the engine only does for a moment, and then looks from time to time. */
+/** Whether the engine is going to call "pollFileJobs". */
+let isFilePollPlanned = false;
+/** There is no other input, so the loop waits here. That of the engine gets a task. */
 function takeFileJobs() {
   "use shared";
-  const idle = immediates.length + waitingTasks.length ? 0 : timeouts.length ? $at(timeouts, 0).$$due - $c_sys_clock(1) : 2 ** 30;
+  const isBusy = engineLeads || immediates.length + waitingTasks.length + rejections.length > 0 || !mayLoopWait();
+  const idle = isBusy ? 0 : timeouts.length ? $at(timeouts, 0).$$due - $c_sys_clock(1) : 2 ** 30;
+  const isTask = engineLeads;
   let [taken, count] = [0, 0];
-  while (taken < 32 && (count = callNative(Native.takePlainJob, taken || fileJobPause ? 0 : engineLeads ? 1 : idle)))
-    (taken++, takeReply($c_native_take_number(count - 1) | 0, (count - 1) | 0));
-  fileJobPause = taken || !engineLeads ? 0 : $min(fileJobPause + 1, 20);
-  fileJobTimer = fileJobs.size ? newTimer(takeFileJobs, fileJobPause || -1, false) : undefined;
+  try {
+    while (taken < 32 && (count = callNative(Native.takePlainJob, taken ? 0 : idle))) {
+      (taken++, (lateFileJobs = (lateFileJobs - 1) | 0));
+      takeReply($c_native_take_number(count - 1) | 0, (count - 1) | 0);
+    }
+  } finally {
+    if (isTask && (isFilePollPlanned = lateFileJobs > 0)) taken ? soon(takeFileJobs) : callNative(Native.expectPlainJob);
+  }
+}
+function planFilePoll() {
+  if (pollFileJobs && !isFilePollPlanned) ((isFilePollPlanned = true), soon(pollFileJobs));
 }
 function beginFileJob(name, path, a, b, isLong, receive) {
   "use shared";
@@ -494,8 +502,8 @@ function beginFileJob(name, path, a, b, isLong, receive) {
 function expectReply(count) {
   "use shared";
   if (count) return takeReply(lastFileJob, count);
-  if (fileJobPause) (fileJobTimer?.$$cancel(), (fileJobTimer = undefined), (fileJobPause = 0));
-  fileJobTimer ??= newTimer(takeFileJobs, -1, false);
+  ((lateFileJobs = (lateFileJobs + 1) | 0), (pollFileJobs = takeFileJobs));
+  if (engineLeads) planFilePoll();
 }
 /** Calls back, perhaps at once, with the length of the reply of filePlainJob in StaticFiles.cpp. */
 function startFileJob(name, path, other, a, b, receive) {

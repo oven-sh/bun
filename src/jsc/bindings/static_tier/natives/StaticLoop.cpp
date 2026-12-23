@@ -449,6 +449,8 @@ struct Pool {
     // Likewise for takePlainJob, which waits for the number to be 1.
     std::list<Job> finishedPlain, takenPlain;
     std::atomic<uint32_t> hasPlain = 0;
+    // Or else this is called once. See expectPlainJob.
+    std::atomic<void (*)()> tellEngine = nullptr;
     // Of the files that the loop has yet to copy. And since when it could have copied the next.
     size_t bytesAhead = 0;
     MonotonicTime waitsSince;
@@ -582,7 +584,13 @@ static bool addFinished(Job& job)
         pool().hasPlain = 1;
     return list.size() == 1;
 }
-static void tellLoop(bool isPlain) { isPlain ? wake(pool().hasPlain) : void(eventfd_write(pool().signal, 1)); }
+static void tellLoop(bool isPlain)
+{
+    if (!isPlain)
+        return void(eventfd_write(pool().signal, 1));
+    auto tellEngine = pool().tellEngine.exchange(nullptr);
+    tellEngine ? tellEngine() : wake(pool().hasPlain);
+}
 
 static void runNextJob(std::unique_lock<std::mutex>& locker)
 {
@@ -1148,12 +1156,13 @@ static int closeDescriptor(int fd)
 }
 static bool postToEngine(int queue);
 static bool engineHasRejections();
+static void expectPlainJob();
 
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob) };
     return natives;
 }
 
@@ -1477,6 +1486,23 @@ extern "C" bool Bun__StaticTier__runImmediates(bool isFirst, bool isAlive, bool 
 } // namespace Guest
 
 bool Loop::engineHasRejections() { return Guest::isHere && Guest::realm->hasRejectedPromisesToReport(); }
+
+// For a task of the program that has found no reply. It gets another when there may be one.
+void Loop::expectPlainJob()
+{
+    static const auto context = Guest::realm->scriptExecutionContext()->identifier();
+    Bun__StaticTier__holdLoop(true);
+    pool().tellEngine = [] {
+        WebCore::ScriptExecutionContext::postTaskTo(context, [](auto&) {
+            Bun__StaticTier__holdLoop(false);
+            Bun__EventLoop__runCallback2(Guest::realm, Guest::taskCallback, JSC::encodedJSUndefined(), Guest::encode(-1), Guest::encode(0));
+        });
+    };
+    if (pool().hasPlain)
+        return tellLoop(true);
+    std::unique_lock locker(pool().lock);
+    unlockAndHurry(locker);
+}
 
 // For mail.js. Returns whether the program will get a turn for it.
 bool Loop::postToEngine(int queue)

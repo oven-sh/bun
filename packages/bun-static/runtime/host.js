@@ -915,6 +915,7 @@ function serve(request, values) {
       return serveTick(o);
     case Op.TIMER:
       if (o === 0) return runWaitingTask();
+      if (pollFileJobs && o === -1) return pollFileJobs();
       return void (name
         ? timersInEngine.get(numberOnly(o) | 0)?.$$cancel()
         : timersInEngine.get(numberOnly(o) | 0)?.$$fire());

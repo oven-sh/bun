@@ -2167,7 +2167,7 @@ function bridge(roots, units, open) {
   let timerLimit = 64;
   const { setTimeout, setInterval, setImmediate } = globalThis;
   const runTimer = (id, repeats) => (repeats || timers.delete(id), request(Op.TIMER, id));
-  const runTask = () => request(Op.TIMER, 0);
+  const runTask = kind => request(Op.TIMER, kind);
   const isPlainView = o =>
     (o.constructor === Uint8Array || o.constructor === Buffer) && ArrayBuffer.isView(o) && o.length > 64;
   /** An error of Bun's asynchronous calls gets its stack from the functions that await it, and these are static. */

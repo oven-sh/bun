@@ -77,6 +77,26 @@ test.concurrent.skipIf(!hasTier || isASAN)("frees what the engine has serialized
   expect(parseInt((await run(exe)).stdout)).toBeLessThan(50e6);
 });
 
+test.concurrent.skipIf(!hasTier || isASAN).each(["parts", "parts,closed"])(
+  "frees long lists that the engine has printed, --without %s",
+  async without => {
+    using directory = tempDir("bun-static-compute", {
+      "main.mjs": `const list = length => Array.from({ length }, (_, id) => ({ id, name: "name " + id, tags: [id], at: { id } }));
+        // The engine has a wrapper of this one, which has to stay.
+        const held = list(200), event = new CustomEvent("a", { detail: held });
+        let [first, most] = [0, 0];
+        for (let round = 0; round < 50 * process.argv.length; round++) {
+          Bun.inspect(list(20000)), Bun.inspect(held);
+          [first, most] = [first || process.memoryUsage.rss(), Math.max(most, process.memoryUsage.rss())];
+        }
+        console.log(event.detail === held ? most - first : "lost");`,
+    });
+    const exe = `${directory}/main`;
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), `${exe}.mjs`, "-o", exe, "--without", without);
+    expect(parseInt((await run(exe)).stdout)).toBeLessThan(50e6);
+  },
+);
+
 const COLUMNS = JSON.stringify(Array.from({ length: 60 }, (_, n) => `column${n}`));
 test.concurrent.skipIf(!hasTier || isASAN).each([
   [

@@ -4,7 +4,7 @@
 
 use crate::bunfig::BunfigRule;
 use crate::cli::{Options, Wildcard};
-use crate::configs::{CATEGORIES, is_category, plugin_longhand, severity_name};
+use crate::configs::{CATEGORIES, Flavor, Loader, is_category, plugin_longhand, severity_name};
 use crate::{Linter, fs, paths};
 use bun_core::strings;
 use bun_lint::context::Severity;
@@ -12,23 +12,238 @@ use bun_lint::js_plugin::Plugin as JsPlugin;
 use bun_lint::json::object;
 use bun_lint::language::Tool;
 use bun_lint::linter::{
-    EntryPart, Missing, NamedPlugin, Registry, RuleId, Step, mistake_in_options, oxlint_category,
-    parse_rule_id, severity_of, write_json,
+    EntryPart, Missing, NamedPlugin, OptionMistake, Registry, RuleId, Step, mistake_in_options,
+    oxlint_category, parse_rule_id, severity_of, write_json,
 };
 use bun_lint::options::Json;
 use bun_lint::rule::{Frameworks, Meta, Plugin};
 
 /// An invalid rule setting, or a plugin that can't be used.
-pub(crate) struct Mistake {
+#[derive(Clone)]
+pub(crate) enum Problem {
+    /// A rule for JSON or Markdown. `--rules` lists it, but only an ESLint config can assign its language to files.
+    RuleNeedsLanguage {
+        id: Vec<u8>,
+        language: &'static str,
+    },
+    MissingRule {
+        id: Vec<u8>,
+        why: Missing,
+        name_source: NameSource,
+    },
+    /// `ids` are the rules that `name`, which has no prefix, can mean.
+    AmbiguousRule {
+        name: Vec<u8>,
+        ids: Vec<Vec<u8>>,
+    },
+    UnknownPluginRule {
+        id: Vec<u8>,
+        plugin: Box<[u8]>,
+        closest: Option<Box<[u8]>>,
+    },
+    UnknownPlugin {
+        plugin: Vec<u8>,
+        similar: Vec<u8>,
+    },
+    InvalidSeverity {
+        id: Vec<u8>,
+        value: Json,
+    },
+    InvalidOption(OptionMistake),
+    PluginSchemaRejects {
+        id: Vec<u8>,
+        lines: Vec<u8>,
+    },
+    RuleThrows {
+        id: Vec<u8>,
+        thrown: Vec<u8>,
+    },
+    /// `file` is relative to the working directory.
+    WildcardWithOtherConfig {
+        id: Vec<u8>,
+        flavor: Flavor,
+        file: Option<Vec<u8>>,
+    },
+    PluginWithoutSpecifier,
+    PluginNotLoaded {
+        specifier: Vec<u8>,
+        why: NotLoaded,
+    },
+    PluginNameIsBuiltIn {
+        name: Vec<u8>,
+        package: Vec<u8>,
+        flavor: Flavor,
+    },
+    InvalidPluginName {
+        name: Vec<u8>,
+        specifier: Vec<u8>,
+    },
+    DuplicatePluginName {
+        name: Vec<u8>,
+        specifier: Vec<u8>,
+    },
+}
+
+/// Why a plugin can't be loaded. `package` is the one that the specifier stands for.
+#[derive(Clone)]
+pub(crate) enum NotLoaded {
+    NoEntryPoint { package: Vec<u8> },
+    NoPrettierPlugin { package: Vec<u8> },
+    NeitherInstalled { package: Vec<u8> },
+    NotAPlugin { package: Vec<u8> },
+    Host(Vec<u8>),
+}
+
+impl Problem {
     /// The text printed after `error: `.
-    pub(crate) message: Vec<u8>,
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            Problem::RuleNeedsLanguage { id, language } => &[
+                b"\"",
+                id,
+                b"\" needs an ESLint config\n  Set language: \"",
+                language.as_bytes(),
+                b"\" for the files in an eslint.config.js",
+            ],
+            Problem::MissingRule {
+                id,
+                why,
+                name_source,
+            } => &[&missing_rule(id, why, *name_source)],
+            Problem::AmbiguousRule { name, ids } => &[
+                &ids.len().to_string().into_bytes(),
+                b" rules are called \"",
+                name,
+                b"\"\n  Choose one: ",
+                &ids.join(&b", "[..]),
+            ],
+            Problem::UnknownPluginRule {
+                id,
+                closest: Some(closest),
+                ..
+            } => &[
+                b"Unknown rule \"",
+                id,
+                b"\"\n  Did you mean \"",
+                closest,
+                b"\"?",
+            ],
+            Problem::UnknownPluginRule { id, plugin, .. } => &[
+                b"Unknown rule \"",
+                id,
+                b"\"\n  The plugin \"",
+                plugin,
+                b"\" has no rule by that name",
+            ],
+            Problem::UnknownPlugin { plugin, similar } => &[
+                b"Unknown plugin \"",
+                plugin,
+                b"\"\n  Did you mean \"",
+                similar,
+                b"/*\"?",
+            ],
+            Problem::InvalidSeverity { id, value } => &[&invalid_severity(id, value)],
+            Problem::InvalidOption(mistake) => &[&mistake.message],
+            Problem::PluginSchemaRejects { id, lines } => &[
+                b"Invalid options for ",
+                id,
+                b"\n",
+                // ESLint indents with tabs.
+                &strings::replace_owned(strings::trim(lines, b"\n"), b"\t", b"  "),
+            ],
+            Problem::RuleThrows { id, thrown } => &[b"Invalid options for ", id, b"\n  ", thrown],
+            Problem::WildcardWithOtherConfig { id, flavor, file } => &[
+                b"\"",
+                id,
+                b"\" only works with Bun's own lint config\n  ",
+                &Loader::describe(*flavor, file.as_deref()),
+            ],
+            Problem::PluginWithoutSpecifier => {
+                &[b"A plugin needs a specifier\n  A path, or the name of a package"]
+            }
+            Problem::PluginNotLoaded { specifier, why } => &[
+                b"Cannot load the plugin \"",
+                specifier,
+                b"\"\n  ",
+                &why.message(specifier),
+            ],
+            Problem::PluginNameIsBuiltIn {
+                name,
+                package,
+                flavor,
+            } => &[
+                b"The plugin \"",
+                name,
+                match flavor {
+                    Flavor::BuiltIn => b"\" is built in\n  Its rules work without it, so remove it from plugins\n  To run the package as well, give it another name: { name = \"",
+                    Flavor::Oxlint if Plugin::spelled(name).all(|it| it.has_no_rules()) => b"\" needs another name\n  oxlint keeps that one for its own rules, which bun lint doesn't have: { name = \"",
+                    _ => b"\" needs another name\n  That one is a built-in plugin's: { name = \"",
+                },
+                name,
+                b"-js\", specifier = \"",
+                package,
+                b"\" }",
+            ],
+            Problem::InvalidPluginName { name, specifier } => &[
+                b"\"",
+                name,
+                b"\" can't be the name of a plugin\n  Give it another: { name = \"..\", specifier = \"",
+                specifier,
+                b"\" }",
+            ],
+            Problem::DuplicatePluginName { name, specifier } => &[
+                b"Two plugins are called \"",
+                name,
+                b"\"\n  Give this one another name: { name = \"",
+                name,
+                b"-2\", specifier = \"",
+                specifier,
+                b"\" }",
+            ],
+        };
+        parts.concat()
+    }
+}
+
+impl NotLoaded {
+    fn message(&self, specifier: &[u8]) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            NotLoaded::NoEntryPoint { package } => &[
+                package,
+                b" is installed, but its entry point cannot be found\n  Check \"main\" and \"exports\" in its package.json",
+            ],
+            NotLoaded::NoPrettierPlugin { package } => &[
+                package,
+                b" is not installed\n  Without Prettier, turn on bun/format instead of prettier/prettier",
+            ],
+            NotLoaded::NeitherInstalled { package } => {
+                &[b"Neither ", package, b" nor ", specifier, b" is installed"]
+            }
+            NotLoaded::NotAPlugin { package } => &[
+                package,
+                b" is not installed, and the package ",
+                specifier,
+                b" is not an ESLint plugin",
+            ],
+            NotLoaded::Host(why) => {
+                let why = why.strip_prefix(b"ResolveMessage: ").unwrap_or(why);
+                return why.strip_suffix(b" imported from .").unwrap_or(why).to_vec();
+            }
+        };
+        parts.concat()
+    }
+}
+
+/// A [`Problem`], and where it is.
+pub(crate) struct Mistake {
+    pub(crate) problem: Problem,
     /// Byte offset in the bunfig. `None` if it came from the command line.
     at: Option<usize>,
 }
 
 impl Mistake {
-    pub(crate) fn new(message: Vec<u8>, at: Option<usize>) -> Mistake {
-        Mistake { message, at }
+    pub(crate) fn new(problem: Problem, at: Option<usize>) -> Mistake {
+        Mistake { problem, at }
     }
 
     /// Formats the error like Bun's other errors, with a code frame from `bunfig` ([`Options::bunfig`]).
@@ -51,7 +266,7 @@ impl Mistake {
         let message = bun_ast::Msg {
             kind: bun_ast::Kind::Err,
             data: bun_ast::Data {
-                text: self.message.clone().into(),
+                text: self.problem.message().into(),
                 location,
             },
             ..Default::default()
@@ -66,9 +281,8 @@ impl Mistake {
     }
 }
 
-/// Error message for `id`, which is `name` with `plugin`'s prefix, when the plugin has no such rule. It's printed after
-/// `error: `.
-fn unknown_plugin_rule(plugin: &JsPlugin, id: &[u8], name: &[u8]) -> Vec<u8> {
+/// The error for `id`, which is `name` with `plugin`'s prefix, when the plugin has no such rule.
+fn unknown_plugin_rule(plugin: &JsPlugin, id: &[u8], name: &[u8]) -> Problem {
     let skipped = plugin.name.len() + 1;
     let closest = (plugin.rules.iter())
         .map(|it| {
@@ -82,19 +296,11 @@ fn unknown_plugin_rule(plugin: &JsPlugin, id: &[u8], name: &[u8]) -> Vec<u8> {
         })
         .min_by_key(|it| it.0)
         .filter(|it| it.0 <= name.len().max(3) / 3);
-    let mut message = [b"Unknown rule \"", id, b"\"\n  "].concat();
-    match closest {
-        Some((_, closest)) => message.extend([b"Did you mean \"", &closest[..], b"\"?"].concat()),
-        None => message.extend(
-            [
-                b"The plugin \"",
-                &plugin.name[..],
-                b"\" has no rule by that name",
-            ]
-            .concat(),
-        ),
+    Problem::UnknownPluginRule {
+        id: id.to_vec(),
+        plugin: plugin.name.clone(),
+        closest: closest.map(|it| it.1.clone()),
     }
-    message
 }
 
 /// Where an unknown rule name came from.
@@ -105,21 +311,23 @@ pub(crate) enum NameSource {
     Explain,
 }
 
-/// Error message for `id`, which isn't the name of any rule. Goes after `error: `.
-pub(crate) fn unknown_rule(registry: &Registry, id: &[u8], name_source: NameSource) -> Vec<u8> {
-    let prefix = parse_rule_id(id).0;
-    // A rule for JSON or Markdown. `--rules` lists it, but only an ESLint config can assign its language to files.
-    if let Some(language) = registry.find(id).and_then(|it| it.meta.languages.first()) {
-        return [
-            b"\"",
+/// The error for `id`, which isn't the name of any rule.
+pub(crate) fn unknown_rule(registry: &Registry, id: &[u8], name_source: NameSource) -> Problem {
+    let id = id.to_vec();
+    match registry.find(&id).and_then(|it| it.meta.languages.first()) {
+        Some(language) => Problem::RuleNeedsLanguage { id, language },
+        None => Problem::MissingRule {
+            why: registry.why_missing(&id),
             id,
-            b"\" needs an ESLint config\n  Set language: \"",
-            language.as_bytes(),
-            b"\" for the files in an eslint.config.js",
-        ]
-        .concat();
+            name_source,
+        },
     }
-    match registry.why_missing(id) {
+}
+
+/// Error message for [`Problem::MissingRule`].
+fn missing_rule(id: &[u8], why: &Missing, name_source: NameSource) -> Vec<u8> {
+    let prefix = parse_rule_id(id).0;
+    match why {
         Missing::Formatting => {
             [b"\"", id, b"\" is a formatting rule\n  bun fmt does that"].concat()
         }
@@ -175,7 +383,7 @@ pub(crate) fn unknown_rule(registry: &Registry, id: &[u8], name_source: NameSour
             b"Unknown rule \"",
             id,
             b"\"\n  Did you mean \"",
-            &close,
+            close,
             b"\"?",
         ]
         .concat(),
@@ -234,11 +442,11 @@ fn check_wildcard(
     if is_intentionally_missing || !rules_of_plugin(registry, js_plugins, plugin).is_empty() {
         return Ok(());
     }
-    let message = match similar_plugin(registry, js_plugins, plugin) {
-        Some(similar) => {
-            let hint = [b"Did you mean \"", similar, b"/*\"?"].concat();
-            [b"Unknown plugin \"", plugin, b"\"\n  ", &hint].concat()
-        }
+    let problem = match similar_plugin(registry, js_plugins, plugin) {
+        Some(similar) => Problem::UnknownPlugin {
+            plugin: plugin.to_vec(),
+            similar: similar.to_vec(),
+        },
         None => {
             let name_source = wildcard
                 .key_at
@@ -246,7 +454,7 @@ fn check_wildcard(
             unknown_rule(registry, id, name_source)
         }
     };
-    Err(Mistake::new(message, wildcard.key_at))
+    Err(Mistake::new(problem, wildcard.key_at))
 }
 
 /// `rule_locations` has the bunfig.toml locations of the first `rule_locations.len()` rules. The rest came from
@@ -272,7 +480,10 @@ fn check(
             let severity_location =
                 rule_location.map(|it| it.offsets.items.first().unwrap_or(&it.offsets));
             Mistake {
-                message: invalid_severity(id, parts.first().unwrap_or(&Json::Null)),
+                problem: Problem::InvalidSeverity {
+                    id: id.clone(),
+                    value: parts.first().cloned().unwrap_or(Json::Null),
+                },
                 at: severity_location.map(|it| it.at),
             }
         };
@@ -284,7 +495,7 @@ fn check(
                     continue;
                 }
                 return Err(Mistake {
-                    message: unknown_plugin_rule(plugin, id, name),
+                    problem: unknown_plugin_rule(plugin, id, name),
                     at: rule_location.map(|it| it.key_at),
                 });
             };
@@ -295,19 +506,9 @@ fn check(
                 Some(_) => match rule.validate(given) {
                     Ok(()) => continue,
                     Err(lines) => {
-                        // ESLint indents with tabs.
-                        let lines: Vec<u8> = (strings::trim(&lines, b"\n").iter())
-                            .flat_map(|it| {
-                                if *it == b'\t' {
-                                    &b"  "[..]
-                                } else {
-                                    std::slice::from_ref(it)
-                                }
-                            })
-                            .copied()
-                            .collect();
+                        let id = id.clone();
                         return Err(Mistake {
-                            message: [b"Invalid options for ", &id[..], b"\n", &lines].concat(),
+                            problem: Problem::PluginSchemaRejects { id, lines },
                             at: rule_location
                                 .map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
                         });
@@ -325,7 +526,7 @@ fn check(
                 continue;
             }
             return Err(Mistake {
-                message: unknown_rule(
+                problem: unknown_rule(
                     registry,
                     id,
                     rule_location.map_or(NameSource::Flag, |_| NameSource::Bunfig),
@@ -355,14 +556,15 @@ fn check(
                 });
             let path: Vec<Step> = after_severity.collect();
             return Err(Mistake {
-                message: mistake.message,
                 at: rule_location.map(|it| it.offsets.find(&path, mistake.part)),
+                problem: Problem::InvalidOption(mistake),
             });
         }
         // Some errors get past the schema, like an invalid selector or regular expression.
         if let Some(Err(thrown)) = entry.map(|it| linter.validate(it, given)) {
+            let id = id.clone();
             return Err(Mistake {
-                message: [b"Invalid options for ", &id[..], b"\n  ", &thrown].concat(),
+                problem: Problem::RuleThrows { id, thrown },
                 at: rule_location.map(|it| it.offsets.find(&[Step::Index(1)], EntryPart::Value)),
             });
         }

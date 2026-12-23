@@ -181,46 +181,15 @@ struct Directory {
     frameworks: Frameworks,
 }
 
-fn no_files_found(pattern: &[u8]) -> Fatal {
-    Fatal(
-        [
-            b"No files matching the pattern \"",
-            pattern,
-            b"\" were found.\nPlease check for typing mistakes in the pattern.",
-        ]
-        .concat(),
-    )
-}
-
-/// The error Node's `fs.statSync(path)` throws.
-fn cannot_follow(code: &str, label: &str, path: &[u8]) -> Fatal {
-    let path = paths::to_native(path.to_vec());
-    let parts = [
-        code.as_bytes(),
-        b": ",
-        label.as_bytes(),
-        b", stat '",
-        &path,
-        b"'",
-    ];
-    Fatal(parts.concat())
-}
-
 /// ESLint 8's `statSafeSync`: `None` if nothing exists at `path`.
 fn eslint_8_stat_error(error: &bun_sys::Error, path: &[u8]) -> Option<Fatal> {
-    let (code, label) = error.uv_code_label()?;
-    (error.get_errno() != bun_sys::E::ENOENT).then(|| cannot_follow(code, label, path))
+    error.uv_code_label()?;
+    (error.get_errno() != bun_sys::E::ENOENT)
+        .then(|| Fatal::CannotFollow(path.to_vec(), error.clone()))
 }
 
-/// ESLint's `assertConfigurationExists`, for the file at `path`.
-fn config_file_missing(path: &[u8]) -> Fatal {
-    let path = paths::to_native(path.to_vec());
-    let start: &[u8] = b"Could not find config file.\n  No eslint.config.* was found next to ";
-    Fatal([start, &path[..], b" or in a parent directory."].concat())
-}
-
-fn all_files_ignored(pattern: &[u8]) -> Fatal {
-    let text = br#"You are linting "$", but all of the files matching the glob pattern "$" are ignored.
+/// `$` is the pattern.
+pub(crate) const ALL_FILES_IGNORED: &[u8] = br#"You are linting "$", but all of the files matching the glob pattern "$" are ignored.
 
 If you don't want to lint these files, remove the pattern "$" from the list of arguments.
 
@@ -233,8 +202,6 @@ If you do want to lint these files, explicitly list one or more of the files fro
     https://eslint.org/docs/latest/use/configure/configuration-files#specify-files-with-arbitrary-extensions
 
   * If the file is ignored because it is located outside of the base path, change the location of your config file to be in a parent directory."#;
-    Fatal(bun_core::strings::replace_owned(text, b"$", pattern))
-}
 
 /// ESLint's `globMatch`: true if any file at all matches.
 fn matches_any_file(base_path: &[u8], matcher: &Matcher) -> bool {
@@ -339,7 +306,7 @@ fn search(
         let lacks_file = loader.lacks_eslint_config_file(&own);
         if lacks_file && let Some(file) = entries.iter().find(|it| !it.is_directory()) {
             let path = paths::join(&directory.path, &file.name);
-            return Err(config_file_missing(&path));
+            return Err(Fatal::ConfigFileMissing(path));
         }
         let is_hidden = directory.is_hidden && Arc::ptr_eq(&own, &directory.inherited);
         // The listing already tells us whether there's a package.json, so most directories inherit the answer.
@@ -425,8 +392,9 @@ fn search(
                 if !is_hidden || loader.looks_for_configurations_in(&own, &entry.name) {
                     // ESLint 8 keeps following the loop until the system returns ELOOP.
                     if is_loop {
-                        let label = "too many symbolic links encountered";
-                        return Err(cannot_follow("ELOOP", label, &path));
+                        let error =
+                            bun_sys::Error::from_code(bun_sys::E::ELOOP, bun_sys::Tag::open);
+                        return Err(Fatal::CannotFollow(path, error));
                     }
                     let real =
                         real.unwrap_or_else(|| paths::join(&directory.trail.real, &entry.name));
@@ -504,7 +472,7 @@ pub(crate) fn list_as_eslint_8(
     };
     let loader = Loader::for_eslint_8(linter, &options, environment, js_plugins);
     let patterns: Vec<Vec<u8>> = patterns.iter().map(|it| it.to_vec()).collect();
-    let mut targets = find_files(&loader, pool, &patterns, true).map_err(|error| error.0)?;
+    let mut targets = find_files(&loader, pool, &patterns, true).map_err(|it| it.message())?;
     bun_lint::utils::sort::sort_by(&mut targets, |a, b| a.path.cmp(&b.path));
     // `ConfigurationNotFoundError`
     let mut directories = targets.iter().map(|it| paths::dirname(&it.path));
@@ -569,7 +537,7 @@ pub(crate) fn find_files(
     let (patterns, exclusions) = split_exclusions(loader, patterns);
     let patterns = &patterns[..];
     if let (true, Some(first)) = (patterns.is_empty() && error_on_unmatched_pattern, first) {
-        return Err(no_files_found(first));
+        return Err(Fatal::NoFilesMatch(first.clone()));
     }
     let mut found = Vec::new();
     let mut searches = vec![Search {
@@ -628,7 +596,7 @@ pub(crate) fn find_files(
             Some((fs::Kind::File, size)) => {
                 let loaded = loader.for_directory(paths::dirname(&path))?;
                 if loader.lacks_eslint_config_file(&loaded) {
-                    return Err(config_file_missing(&path));
+                    return Err(Fatal::ConfigFileMissing(path));
                 }
                 let status = match loader.ignores_named_file(&pattern, &path, &loaded) {
                     true => Status::Ignored,
@@ -668,12 +636,12 @@ pub(crate) fn find_files(
     if let Some(missing) = missing
         && error_on_unmatched_pattern
     {
-        return Err(no_files_found(&missing));
+        return Err(Fatal::NoFilesMatch(missing));
     }
     if let Some(excluded_argument) = excluded_argument
         && error_on_unmatched_pattern
     {
-        return Err(all_files_ignored(&excluded_argument));
+        return Err(Fatal::AllFilesIgnored(excluded_argument));
     }
     let mut unmatched = None;
     let wanted = || searches.iter().filter(|it| !it.patterns.is_empty());
@@ -712,8 +680,8 @@ pub(crate) fn find_files(
         let (search, wanted) = (&searches[index], &searches[index].patterns[pattern]);
         let matcher = Matcher::new(&paths::relative(&search.base_path, &wanted.pattern));
         return Err(match matches_any_file(&search.base_path, &matcher) {
-            true => all_files_ignored(&wanted.raw),
-            false => no_files_found(&wanted.raw),
+            true => Fatal::AllFilesIgnored(wanted.raw.clone()),
+            false => Fatal::NoFilesMatch(wanted.raw.clone()),
         });
     }
     pool.sort_by_path(&mut found, |it| &it.path);
@@ -753,7 +721,7 @@ pub(crate) fn find_files_not_on_disk<'f>(
         let directory = paths::dirname(file);
         let loaded = loader.for_directory(directory)?;
         if loader.lacks_eslint_config_file(&loaded) {
-            return Err(config_file_missing(file));
+            return Err(Fatal::ConfigFileMissing(file.to_vec()));
         }
         let is_ignored = (loader.ignore_files_at(directory, &loaded, &|| true)).is_none_or(|it| {
             it.is_ignored(file, PathKind::File)

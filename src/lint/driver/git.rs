@@ -5,9 +5,9 @@
 //! where the index is. These calls start no program that `git diff --name-only` wouldn't start itself: no pager, no
 //! external diff, no textconv, no submodule scan, no fetch.
 
-use crate::args::{UsageError, error};
+use crate::args::UsageError;
 use crate::embedded::Framework;
-use crate::run::{Environment, Fatal};
+use crate::run::{Environment, SpawnError};
 use crate::{fs, paths};
 use bun_core::strings;
 use bun_sema::resolve::ScriptKind;
@@ -50,7 +50,118 @@ pub struct Finished {
 pub enum NotRun {
     /// `git` isn't in `PATH`.
     NotFound,
-    Failed(Vec<u8>),
+    Failed(SpawnError),
+}
+
+/// Why `--staged` or `--changed` failed. `stderr` is git's.
+pub(crate) enum GitError {
+    NotRun(Only, NotRun),
+    NoRepository {
+        only: Only,
+        stderr: Vec<u8>,
+    },
+    UnreadableRepository {
+        only: Only,
+        stderr: Vec<u8>,
+    },
+    UnreadableBlob {
+        display_path: Vec<u8>,
+        id: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    UnknownRevision(Vec<u8>),
+    NoCommits,
+    NoDefaultBranch,
+    NotStaged {
+        stderr: Vec<u8>,
+    },
+    /// The files that weren't written, because they're [partly staged](Files::is_partly_staged).
+    PartlyStaged {
+        display_paths: Vec<Vec<u8>>,
+        skipped: Rewrite,
+    },
+}
+
+/// What a run does to the files that it writes.
+#[derive(Copy, Clone)]
+pub(crate) enum Rewrite {
+    Fix,
+    Format,
+}
+
+impl GitError {
+    #[optimize(size)]
+    pub(crate) fn message(&self) -> Vec<u8> {
+        match self {
+            GitError::NotRun(only, NotRun::NotFound) => {
+                let flag = only.flag();
+                format!("Cannot find git in PATH\n  {flag} asks git for the files").into_bytes()
+            }
+            GitError::NotRun(_, NotRun::Failed(why)) => {
+                [&b"Cannot run git\n  "[..], &why.message()].concat()
+            }
+            GitError::NoRepository { only, stderr } => {
+                let flag = only.flag();
+                with_git_stderr(&format!("{flag} needs a git repository"), stderr)
+            }
+            GitError::UnreadableRepository { only, stderr } => {
+                let first = format!("{} cannot read the git repository", only.flag());
+                with_git_stderr(&first, stderr)
+            }
+            GitError::UnreadableBlob {
+                display_path,
+                id,
+                stderr,
+            } => {
+                let (display_path, id) = (bstr::BStr::new(display_path), bstr::BStr::new(id));
+                let first =
+                    format!("--staged cannot read what is staged of {display_path} (blob {id})");
+                with_git_stderr(&first, stderr)
+            }
+            GitError::UnknownRevision(revision) => {
+                let rest = b"\" is not a branch, tag or commit in this repository";
+                [b"\"", &revision[..], rest].concat()
+            }
+            GitError::NoCommits => {
+                b"--changed has nothing to compare with, because this repository has no commits\n  Use --staged for the files that you have added".to_vec()
+            }
+            GitError::NoDefaultBranch => {
+                let [first, second, third] = DEFAULT_BRANCHES.map(|it| it.1);
+                format!("--changed cannot find the default branch\n  It tried {first}, {second} and {third}. Name a branch or a commit with --changed=<ref>")
+                    .into_bytes()
+            }
+            GitError::NotStaged { stderr } => with_git_stderr(
+                "Cannot stage the files that were written\n  Stage them with git add",
+                stderr,
+            ),
+            GitError::PartlyStaged {
+                display_paths,
+                skipped,
+            } => {
+                let done: &[u8] = match skipped {
+                    Rewrite::Fix => b"fixed",
+                    Rewrite::Format => b"formatted",
+                };
+                let remedy: &[u8] =
+                    b"\n  Stage the rest with git add, or put it away with git stash --keep-index. Then run this again.";
+                let reason: &[u8] = b" both staged and unstaged changes, so ";
+                match &display_paths[..] {
+                    [path] => [path, &b" has"[..], reason, b"it was not ", done, remedy].concat(),
+                    all => [
+                        all.len().to_string().as_bytes(),
+                        b" files have",
+                        reason,
+                        b"they were not ",
+                        done,
+                        b"\n  ",
+                        &all.join(&b"\n  "[..]),
+                        remedy,
+                    ]
+                    .concat(),
+                }
+            }
+        }
+    }
 }
 
 /// `git diff` that prints NUL-terminated paths relative to the repository root, whatever the user's git config says.
@@ -92,7 +203,7 @@ impl Only {
             // `--no-staged`
             _ if !is_on => *into = into.take().filter(|it| *it != only),
             Some(other) if other.flag() != only.flag() => {
-                return error(&[b"--staged and --changed cannot be used together"]);
+                return Err(UsageError::StagedAndChanged);
             }
             _ => *into = Some(only),
         }
@@ -112,16 +223,16 @@ impl Only {
     }
 }
 
-/// An error that starts with `first`, with git's stderr indented below it.
-fn with_git_stderr(first: &str, finished: &Finished) -> Fatal {
+/// A message that starts with `first`, with git's stderr indented below it.
+fn with_git_stderr(first: &str, stderr: &[u8]) -> Vec<u8> {
     let mut text = first.as_bytes().to_vec();
-    for line in strings::split(&finished.stderr, b"\n").map(<[u8]>::trim_ascii_end) {
+    for line in strings::split(stderr, b"\n").map(<[u8]>::trim_ascii_end) {
         if !line.is_empty() {
             text.extend_from_slice(b"\n  ");
             text.extend_from_slice(line);
         }
     }
-    Fatal(text)
+    text
 }
 
 /// Returns the blob `stored`, converted to the line endings a checkout would write. Git can store LF for a file that it
@@ -171,7 +282,7 @@ impl<'e> Files<'e> {
         only: &'e Only,
         environment: &'e Environment<'e>,
         follows_imports: bool,
-    ) -> Result<Files<'e>, Fatal> {
+    ) -> Result<Files<'e>, GitError> {
         let mut files = Files {
             only,
             environment,
@@ -180,13 +291,12 @@ impl<'e> Files<'e> {
             index_contents: FxHashMap::default(),
             not_on_disk: Vec::new(),
         };
-        let flag = only.flag();
         // `--show-toplevel` is only here to fail where there's no work tree, like inside `.git`. `--show-cdup` is the
         // relative path from here to the root, so it doesn't matter how `cwd` is spelled.
         let found = files.git(&[b"rev-parse", b"--show-toplevel", b"--show-cdup"], b"")?;
         if !found.is_ok {
-            let first = format!("{flag} needs a git repository");
-            return Err(with_git_stderr(&first, &found));
+            let (only, stderr) = (only.clone(), found.stderr);
+            return Err(GitError::NoRepository { only, stderr });
         }
         let printed = found.stdout.strip_suffix(b"\n").unwrap_or(&found.stdout);
         let up =
@@ -225,26 +335,17 @@ impl<'e> Files<'e> {
         Ok(files)
     }
 
-    fn git(&self, args: &[&[u8]], input: &[u8]) -> Result<Finished, Fatal> {
+    fn git(&self, args: &[&[u8]], input: &[u8]) -> Result<Finished, GitError> {
         let command = Command {
             args,
             input,
             cwd: &self.environment.cwd,
         };
-        (self.environment.run_git)(&command).map_err(|why| match why {
-            NotRun::NotFound => {
-                let flag = self.only.flag();
-                Fatal(
-                    format!("Cannot find git in PATH\n  {flag} asks git for the files")
-                        .into_bytes(),
-                )
-            }
-            NotRun::Failed(why) => Fatal([&b"Cannot run git\n  "[..], &why].concat()),
-        })
+        (self.environment.run_git)(&command).map_err(|why| GitError::NotRun(self.only.clone(), why))
     }
 
     /// Runs git and parses its output, which is NUL-terminated paths relative to `top`.
-    fn names(&self, top: &[u8], args: &[&[u8]]) -> Result<FxHashSet<Vec<u8>>, Fatal> {
+    fn names(&self, top: &[u8], args: &[&[u8]]) -> Result<FxHashSet<Vec<u8>>, GitError> {
         let finished = self.git(args, b"")?;
         if !finished.is_ok {
             return Err(self.unreadable(&finished));
@@ -253,17 +354,17 @@ impl<'e> Files<'e> {
         Ok(names.map(|it| paths::join(top, it)).collect())
     }
 
-    fn diff(&self, top: &[u8], args: &[&[u8]]) -> Result<FxHashSet<Vec<u8>>, Fatal> {
+    fn diff(&self, top: &[u8], args: &[&[u8]]) -> Result<FxHashSet<Vec<u8>>, GitError> {
         self.names(top, &[&DIFF[..], &[b"--name-only"], args].concat())
     }
 
-    fn unreadable(&self, finished: &Finished) -> Fatal {
-        let first = format!("{} cannot read the git repository", self.only.flag());
-        with_git_stderr(&first, finished)
+    fn unreadable(&self, finished: &Finished) -> GitError {
+        let (only, stderr) = (self.only.clone(), finished.stderr.clone());
+        GitError::UnreadableRepository { only, stderr }
     }
 
     /// Fills in `index_contents`. An index entry that's a symlink doesn't count as a file, whatever it is on disk.
-    fn read_index(&mut self, top: &[u8], follows_imports: bool) -> Result<(), Fatal> {
+    fn read_index(&mut self, top: &[u8], follows_imports: bool) -> Result<(), GitError> {
         let finished = self.git(&[&DIFF[..], &[b"--raw", b"--no-abbrev"]].concat(), b"")?;
         if !finished.is_ok {
             return Err(self.unreadable(&finished));
@@ -312,11 +413,11 @@ impl<'e> Files<'e> {
                 after.split_at_checked(bun_core::fmt::parse_decimal::<usize>(size)?)
             });
             let Some((content, after)) = content.filter(|_| read.is_ok) else {
-                let display_path = paths::relative(&self.environment.cwd, &path);
-                let (display_path, id) = (bstr::BStr::new(&display_path), bstr::BStr::new(id));
-                let first =
-                    format!("--staged cannot read what is staged of {display_path} (blob {id})");
-                return Err(with_git_stderr(&first, &read));
+                return Err(GitError::UnreadableBlob {
+                    display_path: paths::relative(&self.environment.cwd, &path),
+                    id: id.to_vec(),
+                    stderr: read.stderr,
+                });
             };
             let content = with_checkout_line_endings(&path, content);
             self.index_contents.insert(path, content);
@@ -327,11 +428,8 @@ impl<'e> Files<'e> {
 
     /// Resolves `revision` to a commit ID. Later git calls only get the ID, because they could parse `revision` as a
     /// flag or a range.
-    fn commit(&self, revision: &[u8]) -> Result<Vec<u8>, Fatal> {
-        let unknown = || {
-            let rest = b"\" is not a branch, tag or commit in this repository";
-            Fatal([b"\"", revision, rest].concat())
-        };
+    fn commit(&self, revision: &[u8]) -> Result<Vec<u8>, GitError> {
+        let unknown = || GitError::UnknownRevision(revision.to_vec());
         if revision.starts_with(b"-") {
             return Err(unknown());
         }
@@ -341,22 +439,16 @@ impl<'e> Files<'e> {
     }
 
     /// Returns the merge base of `HEAD` and the default branch.
-    fn merge_base_with_default_branch(&self) -> Result<Vec<u8>, Fatal> {
+    fn merge_base_with_default_branch(&self) -> Result<Vec<u8>, GitError> {
         for (branch, _) in DEFAULT_BRANCHES {
             if let Some(id) = object_id(&self.git(&[b"merge-base", b"HEAD", branch], b"")?) {
                 return Ok(id.to_vec());
             }
         }
         if self.commit(b"HEAD").is_err() {
-            return Err(Fatal(
-                b"--changed has nothing to compare with, because this repository has no commits\n  Use --staged for the files that you have added".to_vec(),
-            ));
+            return Err(GitError::NoCommits);
         }
-        let [first, second, third] = DEFAULT_BRANCHES.map(|it| it.1);
-        Err(Fatal(
-            format!("--changed cannot find the default branch\n  It tried {first}, {second} and {third}. Name a branch or a commit with --changed=<ref>")
-                .into_bytes(),
-        ))
+        Err(GitError::NoDefaultBranch)
     }
 
     /// Returns `path` (absolute) spelled the way the lists spell it. An argument can reach the work tree through a
@@ -419,49 +511,21 @@ impl<'e> Files<'e> {
         }
     }
 
-    /// Explains why `files` (absolute paths, all [partly staged](Files::is_partly_staged)) weren't written. `done` is
-    /// what didn't happen to them, like "fixed".
-    #[optimize(size)]
-    pub(crate) fn partly_staged_error(&self, files: &mut [Vec<u8>], done: &str) -> Vec<u8> {
+    /// `files` are absolute paths.
+    pub(crate) fn partly_staged_error(&self, files: &mut [Vec<u8>], skipped: Rewrite) -> GitError {
         bun_lint::utils::sort::sort_unstable(files);
         let relative_paths = files
             .iter()
             .map(|it| paths::relative(&self.environment.cwd, it));
-        let remedy: &[u8] =
-            b"\n  Stage the rest with git add, or put it away with git stash --keep-index. Then run this again.";
-        let reason: &[u8] = b" both staged and unstaged changes, so ";
-        match files.len() {
-            1 => [
-                &relative_paths.collect::<Vec<_>>().concat()[..],
-                b" has",
-                reason,
-                b"it was not ",
-                done.as_bytes(),
-                remedy,
-            ]
-            .concat(),
-            count => {
-                let mut text = [
-                    count.to_string().as_bytes(),
-                    b" files have",
-                    reason,
-                    b"they were not ",
-                    done.as_bytes(),
-                ]
-                .concat();
-                for name in relative_paths {
-                    text.extend_from_slice(b"\n  ");
-                    text.extend_from_slice(&name);
-                }
-                text.extend_from_slice(remedy);
-                text
-            }
+        GitError::PartlyStaged {
+            display_paths: relative_paths.collect(),
+            skipped,
         }
     }
 
     /// Re-stages `rewritten_files`: absolute paths of files that were fully staged and that this run rewrote. Same as
     /// `git add`, except that paths are never treated as patterns and there can be any number of them.
-    pub(crate) fn stage(&self, rewritten_files: &[Vec<u8>]) -> Result<(), Fatal> {
+    pub(crate) fn stage(&self, rewritten_files: &[Vec<u8>]) -> Result<(), GitError> {
         if *self.only != Only::Staged || rewritten_files.is_empty() {
             return Ok(());
         }
@@ -474,10 +538,9 @@ impl<'e> Files<'e> {
         let finished = self.git(&[b"update-index", b"-z", b"--stdin"], &input)?;
         match finished.is_ok {
             true => Ok(()),
-            false => Err(with_git_stderr(
-                "Cannot stage the files that were written\n  Stage them with git add",
-                &finished,
-            )),
+            false => Err(GitError::NotStaged {
+                stderr: finished.stderr,
+            }),
         }
     }
 }

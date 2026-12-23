@@ -39,19 +39,38 @@ impl ConfigFiles {
     }
 }
 
-fn cannot_read(path: &[u8], why: &[u8]) -> Vec<u8> {
-    let text = [b"Cannot read config file: ", path, b"\nError: ", why].concat();
-    match path.ends_with(b".json") {
-        // `failed-to-read-json`
-        true => [b"Failed to read JSON file at ", path, b":\n\n", &text].concat(),
-        false => text,
+/// Why a config file can't be read.
+#[derive(Clone)]
+pub(crate) enum Unreadable {
+    Sys(bun_sys::Error),
+    NotLoaded,
+    InvalidJson,
+    InvalidYaml(Vec<u8>),
+    DuplicatedKey(Vec<u8>),
+    /// `loadPackageJSONConfigFile` throws for a `package.json` that has no `eslintConfig`.
+    LacksField,
+}
+
+impl Unreadable {
+    pub(crate) fn message(&self, path: &[u8]) -> Vec<u8> {
+        let why: &[u8] = match self {
+            Unreadable::Sys(error) => &fs::describe(error),
+            Unreadable::NotLoaded => NOT_LOADED,
+            Unreadable::InvalidJson => b"Invalid JSON.",
+            Unreadable::InvalidYaml(why) | Unreadable::DuplicatedKey(why) => why,
+            Unreadable::LacksField => b"package.json file doesn't have 'eslintConfig' field.",
+        };
+        let text = [b"Cannot read config file: ", path, b"\nError: ", why].concat();
+        match path.ends_with(b".json") && !matches!(self, Unreadable::LacksField) {
+            // `failed-to-read-json`
+            true => [b"Failed to read JSON file at ", path, b":\n\n", &text].concat(),
+            false => text,
+        }
     }
 }
 
-/// The error `loadPackageJSONConfigFile` throws for the `package.json` at `path`, which has no `eslintConfig`.
-fn lacks_field(path: &[u8]) -> Vec<u8> {
-    let why: &[u8] = b"\nError: package.json file doesn't have 'eslintConfig' field.";
-    [b"Cannot read config file: ", path, why].concat()
+fn cannot_read(path: &[u8], why: Unreadable) -> Fatal {
+    Fatal::CannotReadEslintrc(path.to_vec(), why)
 }
 
 /// A failure for something that exists but can't be used.
@@ -97,7 +116,7 @@ impl Modules<'_> {
     }
 
     /// Runs the script for the file at `path`, which is `entry` or a config it extends.
-    fn run(&mut self, path: &[u8], entry: &[u8]) -> Result<(), Vec<u8>> {
+    fn run(&mut self, path: &[u8], entry: &[u8]) -> Result<(), Fatal> {
         let plugins_from = Json::String(self.plugins_from(entry).to_vec());
         let mut argument = vec![
             (&b"pluginsFrom"[..], plugins_from),
@@ -111,8 +130,7 @@ impl Modules<'_> {
         }
         let mut text = Vec::new();
         write_json(&mut text, &object(argument));
-        let printed = evaluate::evaluate_with(self.environment, evaluate::ESLINTRC, path, &text);
-        let printed = printed.map_err(|Fatal(why)| why)?;
+        let printed = evaluate::evaluate_with(self.environment, evaluate::ESLINTRC, path, &text)?;
         self.printed.push((path.to_vec(), printed));
         Ok(())
     }
@@ -121,7 +139,7 @@ impl Modules<'_> {
     /// refers to, including the plugin configs it extends, so another file's run can't be reused. `from` is the file
     /// that refers to the thing being looked up. The script may know it under a different path than this program does,
     /// because of a symlink.
-    fn find(&mut self, keys: &[&[u8]], from: &[u8], entry: &[u8]) -> Result<Option<Json>, Vec<u8>> {
+    fn find(&mut self, keys: &[&[u8]], from: &[u8], entry: &[u8]) -> Result<Option<Json>, Fatal> {
         for path in [entry, from] {
             if !self.printed.iter().any(|it| it.0 == path) {
                 self.run(path, entry)?;
@@ -149,7 +167,7 @@ impl Modules<'_> {
                 None => Ok(found),
             },
             Ok(None) => Err(failed(NOT_LOADED.to_vec())),
-            Err(why) => Err(failed(why)),
+            Err(why) => Err(failed(why.message())),
         }
     }
 }
@@ -164,30 +182,32 @@ const NOT_LOADED: &[u8] = b"The file could not be loaded.";
 
 /// `loadConfigFile`: the config in the file at `path`. `None` for a `package.json` without `eslintConfig`, or a program
 /// that exports nothing.
-fn read(path: &[u8], modules: &mut Modules) -> Result<Option<Json>, Vec<u8>> {
+fn read(path: &[u8], modules: &mut Modules) -> Result<Option<Json>, Fatal> {
     let name = paths::basename(path);
     if is_program(name) {
         return match modules.find(&[b"files", path], path, path)? {
             Some(Json::Null) => Ok(None),
             Some(found) => match error_of(&found) {
-                // It's already the complete message.
-                Some(why) => Err(why.to_vec()),
+                Some(why) => Err(Fatal::EslintrcThrows(why.to_vec())),
                 None => Ok(Some(found)),
             },
-            None => Err(cannot_read(path, NOT_LOADED)),
+            None => Err(cannot_read(path, Unreadable::NotLoaded)),
         };
     }
     let text = modules.pipes.read(path);
-    let text = text.map_err(|error| cannot_read(path, &fs::describe(&error)))?;
-    let json = || json::parse(&text).ok_or_else(|| cannot_read(path, b"Invalid JSON."));
+    let text = text.map_err(|error| cannot_read(path, Unreadable::Sys(error)))?;
+    let json = || json::parse(&text).ok_or_else(|| cannot_read(path, Unreadable::InvalidJson));
     // js-yaml throws.
-    let repeated = || crate::fmt::duplicated_mapping_key(&text).map(|why| cannot_read(path, &why));
+    let repeated = || {
+        crate::fmt::duplicated_mapping_key(&text)
+            .map(|why| cannot_read(path, Unreadable::DuplicatedKey(why)))
+    };
     // `yaml.load(text) || {}`
     let yaml = || match json::parse_as(Notation::Yaml, &text) {
         _ if let Some(why) = repeated() => Err(why),
         Ok(Json::Null) => Ok(Json::Object(Vec::new())),
         Ok(value) => Ok(value),
-        Err(why) => Err(cannot_read(path, &why)),
+        Err(why) => Err(cannot_read(path, Unreadable::InvalidYaml(why))),
     };
     if name == b"package.json" {
         let has_no_config = |it: Json| it.get(b"eslintConfig").is_none();
@@ -195,7 +215,7 @@ fn read(path: &[u8], modules: &mut Modules) -> Result<Option<Json>, Vec<u8>> {
             Some(package) => Ok(package.get(b"eslintConfig").cloned()),
             // It's nested deeper than a config can be, which only matters if there is a config in it.
             None if json_parse(&text).is_ok_and(has_no_config) => Ok(None),
-            None => Err(cannot_read(path, b"Invalid JSON.")),
+            None => Err(cannot_read(path, Unreadable::InvalidJson)),
         };
     }
     Ok(Some(if name.ends_with(b".json") {
@@ -256,10 +276,10 @@ pub(crate) fn named(
     base_path: &[u8],
     modules: &mut Modules,
 ) -> Result<LegacyFile, Fatal> {
-    let json = match read(path, modules).map_err(Fatal)? {
+    let json = match read(path, modules)? {
         Some(json) => json,
         None if paths::basename(path) == b"package.json" => {
-            return Err(Fatal(lacks_field(path)));
+            return Err(cannot_read(path, Unreadable::LacksField));
         }
         None => Json::Object(Vec::new()),
     };
@@ -280,7 +300,7 @@ fn in_directory(
     for name in NAMES {
         let path = paths::join(directory, name);
         if fs::is_file(&path)
-            && let Some(json) = read(&path, modules).map_err(Fatal)?
+            && let Some(json) = read(&path, modules)?
         {
             return Ok(Some(LegacyFile {
                 name: name_of(&path, cwd),
@@ -387,23 +407,12 @@ pub(crate) fn ignore_file(
                     cwd,
                     all.clone(),
                 ))),
-                Some(_) => Err(Fatal(
-                    b"Package.json eslintIgnore property requires an array of paths".to_vec(),
-                )),
+                Some(_) => Err(Fatal::EslintIgnoreIsNotArray),
             };
         }
     };
-    let text = pipes.read(file).map_err(|error| {
-        Fatal(
-            [
-                b"Cannot read .eslintignore file: ",
-                file,
-                b"\nError: ",
-                &fs::describe(&error),
-            ]
-            .concat(),
-        )
-    })?;
+    let text =
+        (pipes.read(file)).map_err(|error| Fatal::CannotReadEslintignore(file.to_vec(), error))?;
     let text = strings::without_utf8_bom(&text);
     let lines = strings::split(text, b"\n").map(|line| line.strip_suffix(b"\r").unwrap_or(line));
     let lines = lines.filter(|line| !line.trim_ascii().is_empty() && !line.starts_with(b"#"));
@@ -431,8 +440,8 @@ pub(crate) fn load(
             let file = paths::resolve(paths::dirname(from), request);
             // It can be read without running JavaScript.
             if is_path && fs::is_file(&file) && !is_program(&file) {
-                let Some(config) = read(&file, modules).map_err(failed)? else {
-                    return Err(failed(lacks_field(&file)));
+                let Some(config) = read(&file, modules).map_err(|it| failed(it.message()))? else {
+                    return Err(failed(Unreadable::LacksField.message(&file)));
                 };
                 return Ok(object(vec![
                     (b"path", Json::String(file)),

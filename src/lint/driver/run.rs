@@ -1,7 +1,7 @@
 //! `bun lint`: ESLint's `cli.execute`.
 
-use crate::cli::Options;
-use crate::configs::{self, Flavor, Loaded, Loader};
+use crate::cli::{Options, ToolSpecificFlag, UsageError};
+use crate::configs::{self, Flavor, Loaded, Loader, OxlintConfigError};
 use crate::discover::{self, Status, Target};
 use crate::doctor::{self, Modules};
 use crate::format::{self, Format};
@@ -10,17 +10,20 @@ use crate::lint::{Context, elapsed};
 use crate::results::{Counts, FileResult};
 use crate::suppressions::{self, Saved, Suppressions};
 use crate::typed::{self, Typed};
-use crate::{Linter, explain, fs, git, paths};
+use crate::{Linter, eslintrc, explain, fs, git, native, paths};
 use bstr::BStr;
 use bun_collections::index_sort;
+use bun_core::output::ErrName;
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::formats::Reason;
-use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
+use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Refusals, Route, Work, realms_for};
 use bun_lint::language::{Parser, Tool};
 use bun_lint::linter::{
-    FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
+    ConfigError, FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule,
+    is_parse_error,
 };
+use bun_lint::rule::Plugin;
 use bun_sema::resolve::ScriptKind;
 use bun_sema::util::FxHashSet;
 use bun_sort::SharedSort;
@@ -84,6 +87,48 @@ impl Script<'_> {
     ];
 }
 
+/// Why a process didn't start. The error's type is from a crate above this one.
+#[derive(Clone)]
+pub struct SpawnError(Arc<dyn ErrName + Send + Sync>);
+
+impl SpawnError {
+    pub fn new(error: impl ErrName + Send + Sync + 'static) -> SpawnError {
+        SpawnError(Arc::new(error))
+    }
+
+    pub(crate) fn message(&self) -> Vec<u8> {
+        [b"Could not start a process: ", self.0.name()].concat()
+    }
+}
+
+/// Why a [`Script`] has no result.
+#[derive(Clone)]
+pub enum ScriptError {
+    NoExecutablePath,
+    NotStarted(SpawnError),
+    /// It failed, and printed this.
+    Stderr(Vec<u8>),
+    NoResult,
+}
+
+impl ScriptError {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        match self {
+            ScriptError::NoExecutablePath => {
+                b"Could not find the path of the running executable.".to_vec()
+            }
+            ScriptError::NotStarted(error) => error.message(),
+            ScriptError::Stderr(printed) if !printed.trim_ascii_end().is_empty() => {
+                printed.trim_ascii_end().to_vec()
+            }
+            // It exited without printing anything, as with `process.exit(1)`.
+            ScriptError::Stderr(_) | ScriptError::NoResult => {
+                b"It exited before it exported a config.".to_vec()
+            }
+        }
+    }
+}
+
 /// Everything `bun lint` needs from the process it runs in.
 pub struct Environment<'e> {
     /// The working directory: absolute, and converted by [`from_native_path`](crate::from_native_path).
@@ -100,8 +145,8 @@ pub struct Environment<'e> {
     pub libs: bun_sema_driver::Libs<'e>,
     /// Writes the start of a long report to standard output. The rest is in [`Outcome::stdout`].
     pub print_early: &'e (dyn Fn(&[u8]) + Sync),
-    /// Runs a script to completion. `Ok` is what it printed to standard output. `Err` is why it failed.
-    pub run_script: &'e (dyn Fn(&Script) -> Result<Vec<u8>, Vec<u8>> + Sync),
+    /// Runs a script to completion. `Ok` is what it printed to standard output.
+    pub run_script: &'e (dyn Fn(&Script) -> Result<Vec<u8>, ScriptError> + Sync),
     /// Runs git and waits for it to exit.
     pub run_git: &'e (dyn Fn(&git::Command) -> Result<git::Finished, git::NotRun> + Sync),
     /// The command line of this process, without the executable.
@@ -152,20 +197,195 @@ fn is_agent_for_oxlint() -> bool {
             || has(b"TERM_PROGRAM", b"kiro"))
 }
 
-/// Error text for `error`, an invalid config found while resolving a file that uses `loaded`. With an oxlint config the
-/// message goes to stdout and has to match oxlint's, so it isn't changed.
-fn invalid_config(loader: &Loader, loaded: &Loaded, error: &[u8]) -> Vec<u8> {
+/// `error` is an invalid config found while resolving a file that uses `loaded`. With an oxlint config the message goes
+/// to stdout and has to match oxlint's, so it isn't changed.
+fn invalid_config(loader: &Loader, loaded: &Loaded, error: &[u8]) -> Fatal {
+    let message = error.to_vec();
+    let error = ConfigError { message };
     match loaded.flavor {
         Flavor::Eslint | Flavor::EslintRc => {
             loader.prefix_with_source(loaded.file.as_deref(), error)
         }
-        Flavor::Oxlint | Flavor::BuiltIn => error.to_vec(),
+        Flavor::Oxlint | Flavor::BuiltIn => Fatal::InvalidConfig(error),
     }
 }
 
-/// The message for an error that stops the whole run. ESLint throws and exits with 2.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub(crate) struct Fatal(pub(crate) Vec<u8>);
+/// An error that stops the whole run. ESLint throws and exits with 2. A `Vec<u8>` is a path, unless it says otherwise.
+#[derive(Clone)]
+pub(crate) enum Fatal {
+    EmptyPattern,
+    /// Has the pattern.
+    NoFilesMatch(Vec<u8>),
+    /// Has the pattern.
+    AllFilesIgnored(Vec<u8>),
+    /// The error Node's `fs.statSync(path)` throws.
+    CannotFollow(Vec<u8>, bun_sys::Error),
+    CannotReadStdin(bun_sys::Error),
+    CannotRead(Vec<u8>, bun_sys::Error),
+    CannotWrite(Vec<u8>, fs::WriteError),
+    NoSuppressionsFile,
+    CannotParseSuppressions(Vec<u8>),
+    NotSuppressions(Vec<u8>),
+    /// ESLint's `assertConfigurationExists`, for the file to lint.
+    ConfigFileMissing(Vec<u8>),
+    CannotReadConfig(Vec<u8>, bun_sys::Error),
+    ConfigScriptFailed(Vec<u8>, ScriptError),
+    ConfigIsNotJson(Vec<u8>),
+    ConfigExportsNothing(Vec<u8>),
+    /// One of [`configs::VITE_CONFIG_NAMES`], passed with `--config`. A file found by lookup is skipped instead.
+    NoLintField(Vec<u8>),
+    InvalidConfig(ConfigError),
+    InvalidConfigFile(Vec<u8>, ConfigError),
+    InvalidRuleFlag(ConfigError),
+    InvalidOxlintConfig(Vec<u8>, OxlintConfigError),
+    TwoOxlintConfigs {
+        names: [Vec<u8>; 2],
+        directory: Vec<u8>,
+    },
+    OnlyEslintrc(Vec<u8>),
+    CannotReadEslintrc(Vec<u8>, eslintrc::Unreadable),
+    /// Has the message of what `evaluate-eslintrc.js` caught.
+    EslintrcThrows(Vec<u8>),
+    CannotReadEslintignore(Vec<u8>, bun_sys::Error),
+    EslintIgnoreIsNotArray,
+    /// Has the message of what `evaluate-eslintrc.js` caught.
+    RulesdirThrows(Vec<u8>),
+    RulesdirNotLoaded,
+    /// `file` is the config file, relative to the working directory.
+    FlagOfOtherTool {
+        flag: ToolSpecificFlag,
+        flavor: Flavor,
+        file: Option<Vec<u8>>,
+    },
+    Mistake(native::Problem),
+    Fmt(Vec<u8>),
+}
+
+impl From<ConfigError> for Fatal {
+    fn from(error: ConfigError) -> Fatal {
+        Fatal::InvalidConfig(error)
+    }
+}
+
+impl Fatal {
+    pub(crate) fn message(&self) -> Vec<u8> {
+        let parts: &[&[u8]] = match self {
+            Fatal::EmptyPattern => {
+                &[b"'patterns' must be a non-empty string or an array of non-empty strings"]
+            }
+            Fatal::NoFilesMatch(pattern) => &[
+                b"No files matching the pattern \"",
+                pattern,
+                b"\" were found.\nPlease check for typing mistakes in the pattern.",
+            ],
+            Fatal::AllFilesIgnored(pattern) => &[&strings::replace_owned(
+                discover::ALL_FILES_IGNORED,
+                b"$",
+                pattern,
+            )],
+            Fatal::CannotFollow(path, error) => {
+                let (code, label) = error.uv_code_label().unwrap_or_default();
+                &[
+                    code.as_bytes(),
+                    b": ",
+                    label.as_bytes(),
+                    b", stat '",
+                    &paths::to_native(path.clone()),
+                    b"'",
+                ]
+            }
+            Fatal::CannotReadStdin(error) => {
+                &[b"Cannot read standard input: ", &fs::describe(error)]
+            }
+            Fatal::CannotRead(path, error) => &[b"Cannot read ", path, b": ", &fs::describe(error)],
+            Fatal::CannotWrite(path, why) => &[b"Cannot write ", path, b": ", &why.message()],
+            Fatal::NoSuppressionsFile => &[
+                b"The suppressions file does not exist. Please run the command with `--suppress-all` or `--suppress-rule` to create it.",
+            ],
+            Fatal::CannotParseSuppressions(path) => {
+                &[b"Failed to parse suppressions file at ", path]
+            }
+            Fatal::NotSuppressions(path) => &[b"Not a suppressions file: ", path],
+            Fatal::ConfigFileMissing(path) => &[
+                b"Could not find config file.\n  No eslint.config.* was found next to ",
+                &paths::to_native(path.clone()),
+                b" or in a parent directory.",
+            ],
+            Fatal::CannotReadConfig(path, error) => &[
+                b"Cannot read the configuration file ",
+                path,
+                b": ",
+                &fs::describe(error),
+            ],
+            Fatal::ConfigScriptFailed(path, why) => &[
+                b"Cannot load the configuration file ",
+                path,
+                b":\n",
+                &why.message(),
+            ],
+            Fatal::ConfigIsNotJson(path) => {
+                &[b"The configuration file ", path, b" is not valid JSON."]
+            }
+            Fatal::ConfigExportsNothing(path) => {
+                &[b"The configuration file ", path, b" exports nothing."]
+            }
+            Fatal::NoLintField(path) => {
+                &[b"Expected a `lint` field in the default export of ", path]
+            }
+            Fatal::InvalidConfig(error) => &[&error.message],
+            Fatal::InvalidConfigFile(path, error) => {
+                &[b"Invalid config in ", path, b"\n", &error.message]
+            }
+            Fatal::InvalidRuleFlag(error) => &[b"Invalid config in --rule\n", &error.message],
+            Fatal::InvalidOxlintConfig(path, why) => &[
+                b"Cannot use the configuration file ",
+                path,
+                b":\n",
+                &why.message(path),
+            ],
+            Fatal::TwoOxlintConfigs { names, directory } => &[
+                b"Both '",
+                &names[0],
+                b"' and '",
+                &names[1],
+                b"' found in ",
+                directory,
+                b".\nDelete one of the configuration files.",
+            ],
+            Fatal::OnlyEslintrc(directory) => &[
+                b"ESLINT_USE_FLAT_CONFIG is true, but ",
+                directory,
+                b" has an .eslintrc config and no eslint.config.js",
+            ],
+            Fatal::CannotReadEslintrc(path, why) => &[&why.message(path)],
+            Fatal::CannotReadEslintignore(path, error) => &[
+                b"Cannot read .eslintignore file: ",
+                path,
+                b"\nError: ",
+                &fs::describe(error),
+            ],
+            Fatal::EslintIgnoreIsNotArray => {
+                &[b"Package.json eslintIgnore property requires an array of paths"]
+            }
+            Fatal::RulesdirThrows(thrown) => &[b"--rulesdir: ", thrown],
+            Fatal::RulesdirNotLoaded => &[b"--rulesdir: the rules could not be loaded"],
+            Fatal::FlagOfOtherTool { flag, flavor, file } => {
+                let (flag, tool_name) = flag.spelling_and_tool();
+                return [
+                    &flag[..],
+                    b" is an ",
+                    tool_name,
+                    b" flag and has no effect here\n  ",
+                    &Loader::describe(*flavor, file.as_deref()),
+                ]
+                .concat();
+            }
+            Fatal::Mistake(problem) => &[&problem.message()],
+            Fatal::EslintrcThrows(message) | Fatal::Fmt(message) => &[message],
+        };
+        parts.concat()
+    }
+}
 
 pub(crate) struct Pool {
     caches: bun_sema_driver::ThreadCaches,
@@ -578,8 +798,8 @@ impl Run<'_> {
     }
 
     /// Rejects the command line. Both tools print that to standard error.
-    fn reject(mut self, text: &[u8]) -> Outcome {
-        self.error(text);
+    fn reject(mut self, error: &UsageError) -> Outcome {
+        self.error(&error.message());
         self.out.exit_code = match self.emulates_oxlint() {
             true => 1,
             false => 2,
@@ -594,13 +814,21 @@ impl Run<'_> {
         self.out
     }
 
+    fn reject_mistake(mut self, mistake: &native::Mistake) -> Outcome {
+        let Environment { cwd, stderr, .. } = self.environment;
+        let printed = mistake.print(cwd, &self.options.bunfig, stderr.colors);
+        self.out.stderr.extend(printed);
+        self.out.exit_code = 2;
+        self.out
+    }
+
     fn emulates_oxlint(&self) -> bool {
         self.emulates_oxlint
             .unwrap_or_else(|| configs::emulates_oxlint(self.options.flavor, &self.environment.cwd))
     }
 
     /// `flavor` is that of the working directory's config.
-    fn format(&self, flavor: Flavor) -> Result<Format, Vec<u8>> {
+    fn format(&self, flavor: Flavor) -> Result<Format, UsageError> {
         let name: &[u8] = match &self.options.format {
             Some(name) => &name[..],
             // This format shows the code, so an agent doesn't have to open the files.
@@ -610,69 +838,62 @@ impl Run<'_> {
             None if matches!(flavor, Flavor::Oxlint | Flavor::BuiltIn) => b"default",
             None => b"stylish",
         };
-        Format::by_name(name, flavor.tool()).ok_or_else(|| Format::unknown_format_error(name))
+        Format::by_name(name, flavor.tool()).ok_or_else(|| UsageError::UnknownFormat(name.to_vec()))
     }
 
     /// Returns the error for an option combination that ESLint's `cli.execute` rejects.
-    fn rejection(&self) -> Option<Vec<u8>> {
+    fn rejection(&self) -> Option<UsageError> {
         let options = self.options;
-        let text: &[u8] = if options.print_config.is_some() && !options.patterns.is_empty() {
-            b"The --print-config option must be used with exactly one file name."
+        let error = if options.print_config.is_some() && !options.patterns.is_empty() {
+            UsageError::PrintConfigWithPatterns
         } else if options.print_config.is_some() && options.stdin {
-            b"The --print-config option is not available for piped-in code."
+            UsageError::PrintConfigWithStdin
         } else if options.fix && options.fix_dry_run {
-            b"The --fix option and the --fix-dry-run option cannot be used together."
+            UsageError::Conflict(b"fix", b"fix-dry-run")
         } else if options.stdin && options.fix {
-            b"The --fix option is not available for piped-in code; use --fix-dry-run instead."
+            UsageError::FixWithStdin
         } else if options.fix_type.is_some() && !options.fix && !options.fix_dry_run {
-            b"The --fix-type option requires either --fix or --fix-dry-run."
+            UsageError::FixTypeWithoutFix
         } else if options.report_unused_disable_directives
             && options.report_unused_disable_directives_severity.is_some()
         {
-            b"The --report-unused-disable-directives option and the --report-unused-disable-directives-severity option cannot be used together."
+            UsageError::Conflict(
+                b"report-unused-disable-directives",
+                b"report-unused-disable-directives-severity",
+            )
         } else if options.ext.as_ref().is_some_and(Vec::is_empty) {
-            b"The --ext option value cannot be empty."
+            UsageError::NoExtensions
         } else if let Some(index) = options
             .ext
             .as_ref()
             .and_then(|all| all.iter().position(Vec::is_empty))
         {
-            return Some(
-                format!("The --ext option arguments cannot be empty strings. Found an empty string at index {index}.")
-                    .into_bytes(),
-            );
+            UsageError::EmptyExtension(index)
         } else if options.suppress_all && options.suppress_rule.is_some() {
-            b"The --suppress-all option and the --suppress-rule option cannot be used together."
+            UsageError::Conflict(b"suppress-all", b"suppress-rule")
         } else if options.suppress_all && options.prune_suppressions {
-            b"The --suppress-all option and the --prune-suppressions option cannot be used together."
+            UsageError::Conflict(b"suppress-all", b"prune-suppressions")
         } else if options.suppress_rule.is_some() && options.prune_suppressions {
-            b"The --suppress-rule option and the --prune-suppressions option cannot be used together."
+            UsageError::Conflict(b"suppress-rule", b"prune-suppressions")
         } else if options.stdin
             && (options.suppress_all
                 || options.suppress_rule.is_some()
                 || options.prune_suppressions)
         {
-            b"The --suppress-all, --suppress-rule, and --prune-suppressions options cannot be used with piped-in code."
+            UsageError::SuppressionsWithStdin
         } else if let Some(project) = (options.tsconfig.as_ref())
             .map(|it| paths::resolve(&self.environment.cwd, &paths::from_native(it)))
             .filter(|it| fs::kind(it).is_none())
         {
-            return Some(
-                [
-                    b"The tsconfig file \"",
-                    &paths::to_native(project)[..],
-                    b"\" does not exist, Please provide a valid tsconfig file.",
-                ]
-                .concat(),
-            );
+            UsageError::TsconfigMissing(project)
         } else {
             let flag = options
                 .ignored_flags
                 .iter()
                 .find(|flag| **flag != b"cache")?;
-            return Some([b"bun lint does not support --", *flag].concat());
+            UsageError::UnsupportedFlag(flag)
         };
-        Some(text.to_vec())
+        Some(error)
     }
 
     /// ESLint's `lintText`.
@@ -712,7 +933,7 @@ impl Run<'_> {
         let route = loaded.routes(config, &path);
         // For files that ESLint lints, it reports an invalid config itself.
         if let Some(error) = config.error.as_ref().filter(|_| route != Route::Eslint) {
-            return Err(Fatal(invalid_config(loader, &loaded, error)));
+            return Err(invalid_config(loader, &loaded, error));
         }
         if route == Route::Unsupported && config.route_without_processor(&path) == Route::Eslint {
             context.needs_eslint.lock().push((path, loaded.flavor));
@@ -847,9 +1068,7 @@ impl Run<'_> {
             .iter()
             .any(|pattern| pattern.trim_ascii().is_empty())
         {
-            return Err(Fatal(
-                b"'patterns' must be a non-empty string or an array of non-empty strings".to_vec(),
-            ));
+            return Err(Fatal::EmptyPattern);
         }
         let started = Instant::now();
         // oxlint doesn't complain about an argument that matches nothing, as long as some file is found.
@@ -890,7 +1109,7 @@ impl Run<'_> {
             _ => None,
         });
         if let Some(error) = invalid {
-            return Err(Fatal(error));
+            return Err(error);
         }
         let (supported, unsupported): (Vec<Target>, Vec<Target>) =
             targets
@@ -908,15 +1127,8 @@ impl Run<'_> {
                 }
                 _ => false,
             });
-        let because: &[u8] = b"only an ESLint config can have a processor";
         let with_processor: Vec<Vec<u8>> = with_processor.into_iter().map(|it| it.path).collect();
-        not_linted(
-            loader,
-            &self.environment.cwd,
-            &with_processor,
-            [because; 2],
-            b"",
-        );
+        not_linted(loader, with_processor, NotLinted::HasProcessor);
         let for_eslint = for_eslint.into_iter().map(|it| (it.path, it.loaded.flavor));
         context.needs_eslint.lock().extend(for_eslint);
         let known_to_need_eslint = context.needs_eslint.lock().len();
@@ -1212,7 +1424,7 @@ impl Run<'_> {
             match explain::explain(&registry, rule, environment, options.color) {
                 Ok(page) => self.out.stdout = page,
                 Err(why) => {
-                    self.error(&why);
+                    self.error(&why.message());
                     self.out.exit_code = 2;
                 }
             }
@@ -1246,7 +1458,7 @@ impl Run<'_> {
                     options.bunfig_above(),
                     environment,
                 ),
-                Err(Fatal(error)) => self.fail(&error),
+                Err(error) => self.fail(&error.message()),
             };
         }
         // An unreadable config is reported when a file is linted with it.
@@ -1256,14 +1468,12 @@ impl Run<'_> {
         self.emulates_oxlint =
             Some(tool == Tool::Oxlint || cwd_config.is_none() && loader.emulates_oxlint());
         if let Some(rejection) = loader.refused() {
-            return self.reject_flag(rejection);
+            return self.reject_flag(&rejection.message());
         }
         // Recorded as the loader's mistake, which is printed next.
         let _ = cwd_config.as_ref().map(|it| loader.check_wildcards(it));
         if let Some(mistake) = loader.mistake() {
-            self.out.stderr.extend_from_slice(mistake);
-            self.out.exit_code = 2;
-            return self.out;
+            return self.reject_mistake(mistake);
         }
         let store = bun_lint_graph::Store::new(&environment.cwd);
         let store = if flavor == Flavor::BuiltIn {
@@ -1315,7 +1525,7 @@ impl Run<'_> {
                     self.out.stdout = report;
                     self.out
                 }
-                Err(Fatal(error)) => self.fail(&error),
+                Err(error) => self.fail(&error.message()),
             };
         }
         let timing = Timing {
@@ -1339,7 +1549,7 @@ impl Run<'_> {
         let only = (options.only.as_ref()).map(|it| git::Files::read(it, environment, true));
         let only = match only.transpose() {
             Ok(only) => only,
-            Err(Fatal(error)) => return self.reject_flag(&error),
+            Err(error) => return self.reject_flag(&error.message()),
         };
         if let Some(only) = &only {
             store.provide(only.already_read(false));
@@ -1397,11 +1607,14 @@ impl Run<'_> {
                     if file.is_empty()
                         && matches!(loaded.flavor, Flavor::Eslint | Flavor::EslintRc) =>
                 {
-                    let message = b"Value for 'print-config' of type 'path' required.";
-                    return reject_command_line(message, environment);
+                    let error = UsageError::ValueRequired {
+                        name: b"print-config",
+                        value_type: b"path",
+                    };
+                    return reject_command_line(&error, environment);
                 }
                 Ok(loaded) => loader.config_of(&loaded, &path),
-                Err(Fatal(error)) => return self.fail(&error),
+                Err(error) => return self.fail(&error.message()),
             };
             self.out.stdout = crate::print_config::print(match &config {
                 FileConfig::Matched(config) => Some(config),
@@ -1427,9 +1640,7 @@ impl Run<'_> {
         let linted = match options.stdin {
             true => match fs::read_stdin() {
                 Ok(text) => self.lint_text(&loader, &context, text),
-                Err(error) => Err(Fatal(
-                    [&b"Cannot read standard input: "[..], &fs::describe(&error)].concat(),
-                )),
+                Err(error) => Err(Fatal::CannotReadStdin(error)),
             },
             false => self.lint_files(&loader, &context, &pool, &mut phases),
         };
@@ -1444,49 +1655,14 @@ impl Run<'_> {
         for (eslint_path, oxlint_path) in ignored_eslint_config.iter().filter(|_| !options.silent) {
             self.note_ignored_config(eslint_path, oxlint_path);
         }
-        let add_skipped = |ids: &[Vec<u8>], where_and_why: &[u8]| {
-            if ids.is_empty() {
-                return;
-            }
-            let noun: &[u8] = match ids.len() {
-                1 => b" rule",
-                _ => b" rules",
-            };
-            loader.add_unsupported(&[
-                ids.len().to_string().as_bytes(),
-                noun,
-                b" did not run",
-                where_and_why,
-                &ids.join(&b", "[..]),
-                match linter.registry().replaces_plugin(b"@typescript-eslint") {
-                    true => &b""[..],
-                    false => {
-                        b"\n  Use --native-plugin-rules=@typescript-eslint to run the built-in versions."
-                    }
-                },
-            ]);
-        };
         let without_types = js_plugins.rules_skipped_for_types();
-        let without_types: Vec<Vec<u8>> = without_types.into_iter().map(Vec::from).collect();
-        add_skipped(
-            &without_types,
-            b" because there is no type information for the files: ",
-        );
+        if !without_types.is_empty() {
+            loader.add_unsupported(Unsupported::RulesWithoutTypes(without_types));
+        }
         let refusals = js_plugins.refusals();
-        let refused = refusals.rules.iter().map(|rule| {
-            let unknown: Vec<&[u8]> = rule.unknown.iter().map(|it| &**it).collect();
-            [&rule.id[..], b" (", &unknown.join(&b", "[..]), b")"].concat()
-        });
-        let refused: Vec<Vec<u8>> = refused.collect();
-        let noun = if refusals.files == 1 { "file" } else { "files" };
-        add_skipped(
-            &refused,
-            format!(
-                " in {} {noun} because rules that run in JavaScript cannot read this from a type: ",
-                refusals.files
-            )
-            .as_bytes(),
-        );
+        if !refusals.rules.is_empty() {
+            loader.add_unsupported(Unsupported::RefusedRules(refusals));
+        }
         for (reason, files) in std::mem::take(&mut *handed_back.lock()) {
             // This only happens where no formatter is wired up, and means nothing to the user.
             if reason != Reason::NoFormatter {
@@ -1574,42 +1750,13 @@ impl Run<'_> {
         in_comments.retain(|it| !not_built_in.record_formatting_rule(it));
         if !in_comments.is_empty() {
             bun_lint::utils::sort::sort_by(&mut in_comments, |a, b| a.cmp(b));
-            let noun: &[u8] = match in_comments.len() {
-                1 => b" rule enabled in a comment",
-                _ => b" rules enabled in comments",
-            };
-            // With no config file there's no plugin package these rules could come from, so skip the advice.
-            loader.add_unsupported(&[
-                in_comments.len().to_string().as_bytes(),
-                noun,
-                b" did not run: ",
-                &in_comments.join(&b", "[..]),
-                match flavor == Flavor::BuiltIn {
-                    true => &b""[..],
-                    false => b"\n  Enable at least one rule from the same plugin in your config.",
-                },
-            ]);
+            loader.add_unsupported(Unsupported::RulesInComments(in_comments, flavor));
         }
         let mut unread: Vec<Vec<u8>> = std::mem::take(&mut *unread.lock());
         if !unread.is_empty() {
             bun_lint::utils::sort::sort_unstable(&mut unread);
             unread.dedup();
-            let noun: &[u8] = match unread.len() {
-                1 => b" file was not linted because only the parser in your config can read it: ",
-                _ => {
-                    b" files were not linted because only the parser in your config can read them: "
-                }
-            };
-            let first: Vec<Vec<u8>> = (unread.iter().take(3))
-                .map(|it| paths::relative_escaped(&environment.cwd, it))
-                .collect();
-            loader.add_unsupported(&[
-                unread.len().to_string().as_bytes(),
-                noun,
-                &first.join(&b", "[..]),
-                if unread.len() > 3 { b", .." } else { b"" },
-                b"\n  To lint with that parser, install eslint: bun add -d eslint",
-            ]);
+            loader.add_unsupported(Unsupported::Unread(unread));
         }
         let mut needs_eslint = std::mem::take(&mut *needs_eslint.lock());
         bun_lint::utils::sort::sort_by(&mut needs_eslint, |a, b| a.0.cmp(&b.0));
@@ -1621,15 +1768,8 @@ impl Run<'_> {
                 .map(|it| it.0.clone())
                 .collect()
         };
-        let because: [&[u8]; 2] = [
-            b"it needs eslint, which is not installed",
-            b"they need eslint, which is not installed",
-        ];
-        let hint = b"\n  Run bun add -d eslint";
-        not_linted(&loader, &environment.cwd, &of(true), because, hint);
-        // An `.eslintrc` has no languages, so only a custom parser can read such a file.
-        let because: &[u8] = b"the parser in your config only works with an eslint.config.js";
-        not_linted(&loader, &environment.cwd, &of(false), [because; 2], b"");
+        not_linted(&loader, of(true), NotLinted::NeedsEslint);
+        not_linted(&loader, of(false), NotLinted::NeedsFlatConfig);
         let mut seen: Vec<&Arc<_>> = Vec::new();
         let results = linted.iter().flat_map(|it| &it.results);
         let configs = results.filter_map(|it| it.linted.as_ref());
@@ -1641,17 +1781,15 @@ impl Run<'_> {
         }
         let mut unsupported = std::mem::take(&mut *loader.unsupported.lock());
         if options.allow_unsupported {
-            for line in unsupported.drain(..) {
-                self.warn(&line);
+            for it in unsupported.drain(..) {
+                self.warn(&it.message(&environment.cwd, linter.registry()));
             }
         }
         if let Some(rejection) = loader.refused() {
-            return self.reject_flag(rejection);
+            return self.reject_flag(&rejection.message());
         }
         if let Some(mistake) = loader.mistake() {
-            self.out.stderr.extend_from_slice(mistake);
-            self.out.exit_code = 2;
-            return self.out;
+            return self.reject_mistake(mistake);
         }
         let Linted {
             results,
@@ -1659,7 +1797,7 @@ impl Run<'_> {
             listed,
         } = match linted {
             Ok(linted) => linted,
-            Err(Fatal(error)) => return self.fail(&error),
+            Err(error) => return self.fail(&error.message()),
         };
         let mut results = UntilExit::new(results);
         if let Some(listed) = listed {
@@ -1693,8 +1831,8 @@ impl Run<'_> {
                     failure.lock().get_or_insert(error);
                 }
             });
-            if let Some(Fatal(error)) = failure.get_mut().take() {
-                return self.fail(&error);
+            if let Some(error) = failure.get_mut().take() {
+                return self.fail(&error.message());
             }
             results.extend(picked.iter_mut().filter_map(|it| it.get_mut().take()));
         }
@@ -1710,8 +1848,8 @@ impl Run<'_> {
 
         let (mut fixed, mut fixes) = (0, 0);
         // Printed after the report, which also covers all the other files.
-        let mut not_written: Vec<Vec<u8>> = Vec::new();
-        let mut not_staged: Vec<Vec<u8>> = Vec::new();
+        let mut not_written: Vec<Fatal> = Vec::new();
+        let mut not_staged: Vec<git::GitError> = Vec::new();
         if options.fix {
             let portable = |it: &FileResult| paths::from_native(&it.path);
             let changed: Vec<&FileResult> = results.iter().filter(|it| it.is_fixed).collect();
@@ -1724,7 +1862,7 @@ impl Run<'_> {
                 let done = match result.text_to_write() {
                     // Never write an empty file instead. Fixes that delete everything produce an empty text, which is
                     // `Some` and gets saved.
-                    None => Err(b"the fixed code was lost. This is a bug in Bun.".to_vec()),
+                    None => Err(fs::WriteError::FixedCodeLost),
                     Some(text) => {
                         fs::write_atomically(&written_files, &environment.cwd, &result.path, text)
                     }
@@ -1735,8 +1873,7 @@ impl Run<'_> {
                         fixes_written.fetch_add(result.fixes as u64, Ordering::Relaxed);
                     }
                     Err(why) => {
-                        let line = [b"Cannot write ", &result.path[..], b": ", &why].concat();
-                        failures.lock().push(line);
+                        (failures.lock()).push(Fatal::CannotWrite(result.path.clone(), why));
                     }
                 }
             });
@@ -1748,12 +1885,13 @@ impl Run<'_> {
                     .filter(|it| only.is_partly_staged(it))
                     .collect();
                 if !partly_staged.is_empty() {
-                    not_staged.push(only.partly_staged_error(&mut partly_staged, "fixed"));
+                    not_staged
+                        .push(only.partly_staged_error(&mut partly_staged, git::Rewrite::Fix));
                 }
-                not_staged.extend(only.stage(written_paths.get_mut()).err().map(|it| it.0));
+                not_staged.extend(only.stage(written_paths.get_mut()).err());
             }
             not_written = std::mem::take(failures.get_mut());
-            bun_lint::utils::sort::sort_unstable(&mut not_written);
+            bun_lint::utils::sort::sort_by_cached_key(&mut not_written, Fatal::message);
             fixed = changed.len() - not_written.len();
             fixes = fixes_written.into_inner() as usize;
         }
@@ -1762,7 +1900,7 @@ impl Run<'_> {
             true => Suppressed::default(),
             false => match self.apply_suppressions(&mut results, flavor) {
                 Ok(suppressed) => suppressed,
-                Err(Fatal(error)) => return self.fail(&error),
+                Err(error) => return self.fail(&error.message()),
             },
         };
         for result in results.iter_mut() {
@@ -1894,9 +2032,8 @@ impl Run<'_> {
                 );
             }
             if let Err(why) = fs::write_new(&environment.cwd, &path, &output) {
-                return self.fail(
-                    &[&b"There was a problem writing the output file:\n"[..], &why].concat(),
-                );
+                let start: &[u8] = b"There was a problem writing the output file:\n";
+                return self.fail(&[start, &why.message()].concat());
             }
         } else if !output.is_empty() {
             self.out.stdout = output;
@@ -1954,9 +2091,9 @@ impl Run<'_> {
         if options.timing {
             self.write_timing(&timing, &phases, &pool, &js_plugins.loading());
         }
-        not_staged.iter().for_each(|it| self.error(it));
+        not_staged.iter().for_each(|it| self.error(&it.message()));
         if !not_written.is_empty() {
-            not_written.iter().for_each(|it| self.failed(it));
+            not_written.iter().for_each(|it| self.failed(&it.message()));
             return self.out;
         }
         if !not_staged.is_empty() {
@@ -1973,10 +2110,11 @@ impl Run<'_> {
         if !unsupported.is_empty() {
             let hint: &[u8] =
                 b"\n  Everything else was linted. Use --allow-unsupported to make this a warning.";
-            for (at, line) in unsupported.iter().enumerate() {
+            for (at, it) in unsupported.iter().enumerate() {
+                let line = it.message(&environment.cwd, linter.registry());
                 match at + 1 == unsupported.len() {
                     true => self.error(&[&line[..], hint].concat()),
-                    false => self.error(line),
+                    false => self.error(&line),
                 }
             }
             self.out.exit_code = 2;
@@ -2039,9 +2177,7 @@ impl Run<'_> {
         let writes = options.suppress_all || options.suppress_rule.is_some();
         let exists = fs::is_file(&path);
         if location.is_some() && !exists && !writes {
-            return Err(Fatal(
-                b"The suppressions file does not exist. Please run the command with `--suppress-all` or `--suppress-rule` to create it.".to_vec(),
-            ));
+            return Err(Fatal::NoSuppressionsFile);
         }
         if !writes && !options.prune_suppressions && !exists {
             return Ok(Suppressed::default());
@@ -2212,14 +2348,176 @@ struct Phases {
     formatting: f64,
 }
 
-/// Tells the user that the files at `paths` weren't linted. `because` is the reason, worded for one file and for
-/// several.
-fn not_linted(loader: &Loader, cwd: &[u8], paths: &[Vec<u8>], because: [&[u8]; 2], hint: &[u8]) {
-    if paths.is_empty() {
-        return;
+/// Something a configuration asks for that isn't supported. Silently doing less than the tool being replaced and
+/// finding no problems is worse than failing.
+#[derive(PartialEq, Eq)]
+pub(crate) enum Unsupported {
+    /// `file` is the config file. `None` for ESLint 8's, which are merged.
+    UnknownRules {
+        plugin: Vec<u8>,
+        rules: Vec<Vec<u8>>,
+        file: Option<Vec<u8>>,
+    },
+    RulesWithoutTypes(Vec<Box<[u8]>>),
+    RefusedRules(Refusals),
+    RulesInComments(Vec<Box<[u8]>>, Flavor),
+    /// The files that only the config's parser can read.
+    Unread(Vec<Vec<u8>>),
+    NotLinted(Vec<Vec<u8>>, NotLinted),
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum NotLinted {
+    HasProcessor,
+    NeedsEslint,
+    /// An `.eslintrc` has no languages, so only a custom parser can read such a file.
+    NeedsFlatConfig,
+}
+
+impl Unsupported {
+    fn message(&self, cwd: &[u8], registry: &Registry) -> Vec<u8> {
+        let skipped = |ids: &[Box<[u8]>], where_and_why: &[u8]| {
+            [
+                ids.len().to_string().as_bytes(),
+                if ids.len() == 1 { b" rule" } else { b" rules" },
+                b" did not run",
+                where_and_why,
+                &ids.join(&b", "[..]),
+                match registry.replaces_plugin(b"@typescript-eslint") {
+                    true => b"",
+                    false => {
+                        b"\n  Use --native-plugin-rules=@typescript-eslint to run the built-in versions."
+                    }
+                },
+            ]
+            .concat()
+        };
+        let first_few = |paths: &[Vec<u8>]| {
+            let first: Vec<Vec<u8>> = (paths.iter().take(3))
+                .map(|it| paths::relative_escaped(cwd, it))
+                .collect();
+            let more: &[u8] = if paths.len() > 3 { b", .." } else { b"" };
+            [&first.join(&b", "[..])[..], more].concat()
+        };
+        match self {
+            Unsupported::UnknownRules {
+                plugin,
+                rules,
+                file,
+            } => {
+                let (noun, is, it): (&[u8], &[u8], &[u8]) = match rules.len() {
+                    1 => (b" rule in ", b" is", b"it"),
+                    _ => (b" rules in ", b" are", b"them"),
+                };
+                let file = file.as_ref().map(|it| paths::relative(cwd, it));
+                let mut message = [
+                    rules.len().to_string().as_bytes(),
+                    noun,
+                    file.as_deref().unwrap_or(b"your .eslintrc config"),
+                    is,
+                    b" not supported: ",
+                    &rules.join(&b", "[..]),
+                ]
+                .concat();
+                if Plugin::from_oxlint_prefix(plugin).is_some_and(Plugin::has_no_rules) {
+                    let hint: [&[u8]; 7] = [
+                        b"\n  bun lint has no \"",
+                        plugin,
+                        b"\" rules. Turn ",
+                        it,
+                        b" off or remove ",
+                        it,
+                        b".",
+                    ];
+                    message.extend(hint.concat());
+                }
+                message
+            }
+            Unsupported::RulesWithoutTypes(ids) => skipped(
+                ids,
+                b" because there is no type information for the files: ",
+            ),
+            Unsupported::RefusedRules(Refusals { rules, files }) => {
+                let refused = rules.iter().map(|rule| {
+                    let unknown = rule.unknown.join(&b", "[..]);
+                    [&rule.id[..], b" (", &unknown, b")"].concat().into()
+                });
+                let noun = if *files == 1 { "file" } else { "files" };
+                skipped(
+                    &refused.collect::<Vec<_>>(),
+                    format!(
+                        " in {files} {noun} because rules that run in JavaScript cannot read this from a type: "
+                    )
+                    .as_bytes(),
+                )
+            }
+            Unsupported::RulesInComments(ids, flavor) => [
+                ids.len().to_string().as_bytes(),
+                match ids.len() {
+                    1 => b" rule enabled in a comment",
+                    _ => b" rules enabled in comments",
+                },
+                b" did not run: ",
+                &ids.join(&b", "[..]),
+                // With no config file there's no plugin package these rules could come from, so skip the advice.
+                match flavor {
+                    Flavor::BuiltIn => b"",
+                    _ => b"\n  Enable at least one rule from the same plugin in your config.",
+                },
+            ]
+            .concat(),
+            Unsupported::Unread(paths) => [
+                paths.len().to_string().as_bytes(),
+                match paths.len() {
+                    1 => {
+                        b" file was not linted because only the parser in your config can read it: "
+                    }
+                    _ => {
+                        b" files were not linted because only the parser in your config can read them: "
+                    }
+                },
+                &first_few(paths),
+                b"\n  To lint with that parser, install eslint: bun add -d eslint",
+            ]
+            .concat(),
+            Unsupported::NotLinted(paths, why) => [
+                paths.len().to_string().as_bytes(),
+                match paths.len() {
+                    1 => b" file was",
+                    _ => b" files were",
+                },
+                b" not linted because ",
+                match (why, paths.len()) {
+                    (NotLinted::HasProcessor, _) => b"only an ESLint config can have a processor",
+                    (NotLinted::NeedsEslint, 1) => b"it needs eslint, which is not installed",
+                    (NotLinted::NeedsEslint, _) => b"they need eslint, which is not installed",
+                    (NotLinted::NeedsFlatConfig, _) => {
+                        b"the parser in your config only works with an eslint.config.js"
+                    }
+                },
+                b" (",
+                &count_by_extension(paths),
+                b"): ",
+                &first_few(paths),
+                match why {
+                    NotLinted::NeedsEslint => b"\n  Run bun add -d eslint",
+                    NotLinted::HasProcessor | NotLinted::NeedsFlatConfig => b"",
+                },
+            ]
+            .concat(),
+        }
     }
-    let is_single = paths.len() == 1;
-    // The extensions, most frequent first, and the first few files.
+}
+
+/// Tells the user that the files at `paths` weren't linted.
+fn not_linted(loader: &Loader, paths: Vec<Vec<u8>>, why: NotLinted) {
+    if !paths.is_empty() {
+        loader.add_unsupported(Unsupported::NotLinted(paths, why));
+    }
+}
+
+/// `2 *.vue, 1 *.svelte`, most frequent first.
+fn count_by_extension(paths: &[Vec<u8>]) -> Vec<u8> {
     let mut kinds: Vec<(&[u8], usize)> = Vec::new();
     for path in paths {
         let name = paths::basename(path);
@@ -2233,25 +2531,7 @@ fn not_linted(loader: &Loader, cwd: &[u8], paths: &[Vec<u8>], because: [&[u8]; 2
     let kinds: Vec<Vec<u8>> = (kinds.iter())
         .map(|it| [format!("{} *", it.1).as_bytes(), &paths::escaped(it.0)].concat())
         .collect();
-    let first: Vec<Vec<u8>> = (paths.iter().take(3))
-        .map(|it| paths::relative_escaped(cwd, it))
-        .collect();
-    loader.add_unsupported(&[
-        paths.len().to_string().as_bytes(),
-        if is_single {
-            b" file was"
-        } else {
-            b" files were"
-        },
-        b" not linted because ",
-        because[usize::from(!is_single)],
-        b" (",
-        &kinds.join(&b", "[..]),
-        b"): ",
-        &first.join(&b", "[..]),
-        if paths.len() > 3 { b", .." } else { b"" },
-        hint,
-    ]);
+    kinds.join(&b", "[..])
 }
 
 fn warn_about_circular_fixes(loader: &Loader, path: &[u8]) {
@@ -2262,8 +2542,8 @@ fn warn_about_circular_fixes(loader: &Loader, path: &[u8]) {
     ]);
 }
 
-/// The outcome for a command line that can't be parsed. `message` is the error.
-pub fn reject_command_line(message: &[u8], environment: &Environment) -> Outcome {
+/// The outcome for a command line that can't be parsed.
+pub fn reject_command_line(error: &UsageError, environment: &Environment) -> Outcome {
     let run = Run {
         options: &Options::default(),
         environment,
@@ -2272,7 +2552,7 @@ pub fn reject_command_line(message: &[u8], environment: &Environment) -> Outcome
         emulates_oxlint: None,
         modules: None,
     };
-    let mut out = run.reject(message);
+    let mut out = run.reject(error);
     pretty!(
         &mut out.stderr,
         environment.stderr.colors,
@@ -2296,7 +2576,7 @@ pub fn run(options: &Options, environment: &Environment) -> Outcome {
         };
         match &loaded {
             Ok(()) => run.execute(),
-            Err(why) => run.reject_flag(why),
+            Err(why) => run.reject_flag(&why.message()),
         }
     };
     match options.doctor {

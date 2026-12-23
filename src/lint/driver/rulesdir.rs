@@ -32,7 +32,8 @@ pub(crate) fn load(environment: &Environment, directories: &[Vec<u8>]) -> Result
     if let Some(location) = rules.and_then(|it| it.get(b"location")) {
         return Ok(location.clone());
     }
-    let why = rules.and_then(|it| it.get(b"$error")?.as_str());
-    let why = why.unwrap_or(b"the rules could not be loaded");
-    Err(Fatal([b"--rulesdir: ", why].concat()))
+    Err(match rules.and_then(|it| it.get(b"$error")?.as_str()) {
+        Some(thrown) => Fatal::RulesdirThrows(thrown.to_vec()),
+        None => Fatal::RulesdirNotLoaded,
+    })
 }

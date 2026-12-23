@@ -511,7 +511,7 @@ impl Classes {
             &Json::Object(vec![(b"groups".to_vec(), Json::Array(groups.collect()))]),
         );
         let answer = evaluate_input(environment, TAILWIND, &environment.cwd, &text)
-            .map_err(|why| fail(&why))?;
+            .map_err(|why| fail(&why.message()))?;
         let failures: Vec<Vec<u8>> = (version_mismatch.into_iter())
             .chain(
                 known

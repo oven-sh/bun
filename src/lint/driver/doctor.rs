@@ -16,7 +16,7 @@ use bstr::BStr;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::{self, Host, Route};
 use bun_lint::json::{object, text};
-use bun_lint::linter::{FileConfig, ResolvedConfig, RuleId, parse_rule_id};
+use bun_lint::linter::{ConfigError, FileConfig, ResolvedConfig, RuleId, parse_rule_id};
 use bun_lint::options::Json;
 use bun_sema::util::FxHashSet;
 use bun_threading::Guarded;
@@ -380,7 +380,8 @@ pub(crate) fn lint(
                 files += 1;
                 if seen.insert(Arc::as_ptr(config)) {
                     if let Some(error) = &config.error {
-                        return Err(Fatal(error.clone()));
+                        let message = error.clone();
+                        return Err(Fatal::InvalidConfig(ConfigError { message }));
                     }
                     rules.add(config, loader.wants_types(&target.loaded, config));
                 }

@@ -167,11 +167,7 @@ pub(crate) fn quantize(rgba: &[u8], w: u32, h: u32, opts: Options) -> QuantizeRe
 /// The diffusion itself can't be vectorised (data dependence on the previous
 /// pixel), but the per-pixel palette search goes through the highway kernel.
 fn map_floyd_steinberg(rgba: &[u8], w: u32, h: u32, palette: &[u8], indices: &mut [u8]) {
-    // Two rows of accumulated error, ×4 channels. i32 not i16: when the
-    // palette doesn't span the source range (e.g. colors:2, both entries near
-    // 0, source has 255s) the residual grows without bound across the row —
-    // each pixel's error is `cand − nearest`, and `cand = src + carried` keeps
-    // climbing. i16 overflows there; two w×4 i32 rows are still negligible.
+    // Two rows of accumulated error in sixteenths of a level, ×4 channels.
     // `cur` carries error pushed *into* the current row from the row above;
     // `nxt` collects error for the row below.
     let stride: usize = w as usize * 4;
@@ -188,28 +184,32 @@ fn map_floyd_steinberg(rgba: &[u8], w: u32, h: u32, palette: &[u8], indices: &mu
             let (left, right) = (off.checked_sub(4), Some(off + 4).filter(|&it| it < stride));
             let (ahead, behind) = if ltr { (right, left) } else { (left, right) };
 
-            // Candidate colour = source + accumulated error (clamped for the
-            // search; the *unclamped* error is what propagates so rounding
-            // doesn't accumulate bias).
-            let mut cand: [i32; 4] = [0; 4];
+            // Source + carried error, in sixteenths, kept inside 0..255. `cand`: nearest level.
+            let mut wanted: [i32; 4] = [0; 4];
+            let mut cand: [u8; 4] = [0; 4];
             for c in 0..4usize {
-                cand[c] = i32::from(rgba[px * 4 + c]) + cur[off + c];
+                wanted[c] = (16 * i32::from(rgba[px * 4 + c]) + cur[off + c]).clamp(0, 16 * 255);
+                cand[c] = ((wanted[c] + 8) >> 4) as u8;
             }
 
-            let idx = nearest_palette(palette, cand.map(clamp255));
+            let idx = nearest_palette(palette, cand);
             indices[px] = idx;
 
             for c in 0..4usize {
-                let err: i32 = cand[c] - i32::from(palette[idx as usize * 4 + c]);
+                let err: i32 = wanted[c] - 16 * i32::from(palette[idx as usize * 4 + c]);
+                // Three shares round toward zero; the pixel below takes the rest, so they sum to `err`.
+                let to_ahead = err * 7 / 16;
+                let to_below_behind = err * 3 / 16;
+                let to_below_ahead = err / 16;
                 // Push to the four neighbours.
                 if let Some(ahead) = ahead {
-                    cur[ahead + c] += (err * 7) >> 4;
-                    nxt[ahead + c] += err >> 4;
+                    cur[ahead + c] += to_ahead;
+                    nxt[ahead + c] += to_below_ahead;
                 }
                 if let Some(behind) = behind {
-                    nxt[behind + c] += (err * 3) >> 4;
+                    nxt[behind + c] += to_below_behind;
                 }
-                nxt[off + c] += (err * 5) >> 4;
+                nxt[off + c] += err - to_ahead - to_below_behind - to_below_ahead;
             }
         }
         // Slide: next row's error becomes current; clear next.
@@ -218,11 +218,6 @@ fn map_floyd_steinberg(rgba: &[u8], w: u32, h: u32, palette: &[u8], indices: &mu
 
         y += 1;
     }
-}
-
-#[inline]
-fn clamp255(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
 }
 
 /// Recompute a box's tight min/max over its pixel slice.

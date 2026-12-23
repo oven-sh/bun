@@ -6636,10 +6636,10 @@ pub mod bv2_impl {
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                             && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
                         {
-                            if entry.can_export_types {
-                                import_record
-                                    .flags
-                                    .insert(bun_ast::ImportRecordFlags::IMPORTS_CACHED_TYPESCRIPT);
+                            if !entry.can_export_types {
+                                import_record.flags.insert(
+                                    bun_ast::ImportRecordFlags::IMPORTS_CACHED_NON_TYPESCRIPT,
+                                );
                             }
                             let rel = bun_paths::Path::relative(
                                 Fs::FileSystem::get().top_level_dir(),

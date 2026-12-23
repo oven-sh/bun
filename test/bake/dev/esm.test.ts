@@ -1558,6 +1558,34 @@ devTest("import cycle: a CommonJS module that two modules of the cycle import", 
     await c.expectMessage("a sees 42");
   },
 });
+// `a.ts` has two entries for `c.json` in its imports. The loader binds both when `c.json` completes.
+devTest("import cycle: a module that imports a file twice, once with a type attribute", {
+  files: {
+    "index.html": emptyHtmlFile({
+      scripts: ["index.ts"],
+    }),
+    "index.ts": `
+      import './a';
+    `,
+    "a.ts": `
+      import { fromB } from './b';
+      import plain from './c.json';
+      import typed from './c.json' with { type: "json" };
+      export function readC() { return plain.value + typed.value; }
+      console.log('a sees ' + fromB);
+    `,
+    "b.ts": `
+      import { readC } from './a';
+      import c from './c.json';
+      export const fromB = readC() + c.value;
+    `,
+    "c.json": `{ "value": 14 }`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a sees 42");
+  },
+});
 // `c.cjs` runs when `a.ts` loads its imports. It requires `a.ts`, so the
 // cycle is linked while `module.exports` of `c.cjs` is not final.
 devTest("import cycle: a CommonJS module that requires a module of the cycle while it runs", {
@@ -3643,6 +3671,50 @@ const linkCases: Record<
       "app.js": `import { A, B, C, c } from "./mid.js"; console.log(A + B + C + c);`,
     },
     logs: "AppleBananaCherryCherry",
+  },
+  // The import and export statements of `swr/dist/_internal/index.mjs` and of the two files around it (swr 2.3.3).
+  // https://github.com/oven-sh/bun/issues/18007
+  "swr": {
+    entry: "app.js",
+    files: {
+      "node_modules/swr/package.json": `{ "name": "swr", "version": "2.3.3", "type": "module", "main": "./dist/index/index.mjs" }`,
+      "node_modules/swr/dist/_internal/config.mjs": `
+        import * as revalidateEvents from './events.mjs';
+        const IS_REACT_LEGACY = false, IS_SERVER = false, OBJECT = Object, UNDEFINED = undefined;
+        const isFunction = v => typeof v == "function", mergeObjects = (a, b) => ({ ...a, ...b });
+        const SWRConfig = {}, defaultConfig = { events: revalidateEvents };
+        export { IS_REACT_LEGACY as I, OBJECT as O, UNDEFINED as U, isFunction as a, defaultConfig as d, SWRConfig as g, mergeObjects as m, IS_SERVER as r };
+      `,
+      "node_modules/swr/dist/_internal/events.mjs": `
+        const FOCUS_EVENT = 0, RECONNECT_EVENT = 1;
+        export { FOCUS_EVENT, RECONNECT_EVENT };
+      `,
+      "node_modules/swr/dist/_internal/constants.mjs": `
+        const INFINITE_PREFIX = '$inf$';
+        export { INFINITE_PREFIX };
+      `,
+      "node_modules/swr/dist/_internal/types.mjs": ``,
+      "node_modules/swr/dist/_internal/index.mjs": `
+        import { a as isFunction, m as mergeObjects, d as defaultConfig } from './config.mjs';
+        export { I as IS_REACT_LEGACY, r as IS_SERVER, O as OBJECT, g as SWRConfig, U as UNDEFINED } from './config.mjs';
+        import * as revalidateEvents from './events.mjs';
+        export { revalidateEvents };
+        import { INFINITE_PREFIX } from './constants.mjs';
+        export { INFINITE_PREFIX } from './constants.mjs';
+        export * from './types.mjs';
+        const withArgs = hook => isFunction(hook) ? INFINITE_PREFIX : mergeObjects(defaultConfig, {});
+        export { defaultConfig, isFunction, mergeObjects, withArgs };
+      `,
+      "node_modules/swr/dist/index/index.mjs": `
+        import { OBJECT as OBJECT$1, SWRConfig as SWRConfig$1, defaultConfig, withArgs, UNDEFINED as UNDEFINED$1, isFunction as isFunction$1, revalidateEvents, IS_SERVER, IS_REACT_LEGACY, mergeObjects } from '../_internal/index.mjs';
+        export { withArgs as preload } from '../_internal/index.mjs';
+        const SWRConfig = OBJECT$1.defineProperty(SWRConfig$1, "defaultValue", { value: defaultConfig });
+        const useSWR = () => [IS_SERVER, IS_REACT_LEGACY, UNDEFINED$1, typeof isFunction$1, typeof mergeObjects, revalidateEvents.FOCUS_EVENT].join();
+        export { SWRConfig, useSWR as default };
+      `,
+      "app.js": `import useSWR, { SWRConfig, preload } from "swr"; console.log(useSWR() + typeof SWRConfig + typeof preload);`,
+    },
+    logs: "false,false,,function,function,0objectfunction",
   },
   "exports": {
     entry: "app.js",

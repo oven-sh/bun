@@ -1513,33 +1513,43 @@ devTest("a 'use client' component with `export *` of a stylesheet is registered 
   },
 });
 // The dev server links the imports of each file alone. A name that a file exports again from TypeScript can be a
-// type. The file of this import is in the SSR graph, where another file put it before.
-devTest("a JavaScript file can export a type again from a TypeScript file of the SSR graph", {
-  framework: { fileSystemRouterTypes: minimalFramework.fileSystemRouterTypes, serverComponents: separateSSRGraph },
-  files: {
-    "routes/index.ts": `
-      import "../ssr-side.ts" with { bunBakeGraph: "ssr" };
-      import { v } from "../hop1.js";
-      export default () => new Response("v: " + v);
-    `,
-    "ssr-side.ts": `import "./types.ts";`,
-    "hop1.js": `export * from "./hop2.js";`,
-    "hop2.js": `export * from "./hop3.js";`,
-    "hop3.js": `export * from "./barrel.js";`,
-    "barrel.js": `import { T, v } from "./types.ts" with { bunBakeGraph: "ssr" }; export { T, v };`,
-    "types.ts": `export type T = number; export const v = 1;`,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("v: 1");
-    await dev.write("types.ts", `export type T = number; export const v = 2;`);
-    await dev.fetch("/").equals("v: 2");
-    await dev.write(
-      "barrel.js",
-      `import { T, v } from "./types.ts" with { bunBakeGraph: "ssr" }; export { T, v }; // saved`,
-    );
-    await dev.fetch("/").equals("v: 2");
-  },
-});
+// type. The first import of a file puts it in the graph of its importer, so `types.ts` is in the SSR graph only if
+// a file of that graph imports it.
+for (const [where, first, files] of [
+  [
+    "that a file of the SSR graph imports",
+    `import "../ssr-side.ts" with { bunBakeGraph: "ssr" };`,
+    { "ssr-side.ts": `import "./types.ts";` },
+  ],
+  ["that only this import reaches", ``, {}],
+] as const) {
+  devTest(`a JavaScript file can export a type again from a TypeScript file of the SSR graph ${where}`, {
+    framework: { fileSystemRouterTypes: minimalFramework.fileSystemRouterTypes, serverComponents: separateSSRGraph },
+    files: {
+      "routes/index.ts": `
+        ${first}
+        import { v } from "../hop1.js";
+        export default () => new Response("v: " + v);
+      `,
+      ...files,
+      "hop1.js": `export * from "./hop2.js";`,
+      "hop2.js": `export * from "./hop3.js";`,
+      "hop3.js": `export * from "./barrel.js";`,
+      "barrel.js": `import { T, v } from "./types.ts" with { bunBakeGraph: "ssr" }; export { T, v };`,
+      "types.ts": `export type T = number; export const v = 1;`,
+    },
+    async test(dev) {
+      await dev.fetch("/").equals("v: 1");
+      await dev.write("types.ts", `export type T = number; export const v = 2;`);
+      await dev.fetch("/").equals("v: 2");
+      await dev.write(
+        "barrel.js",
+        `import { T, v } from "./types.ts" with { bunBakeGraph: "ssr" }; export { T, v }; // saved`,
+      );
+      await dev.fetch("/").equals("v: 2");
+    },
+  });
+}
 devTest("deinit with a free-list slot in DirectoryWatchStore.dependencies", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

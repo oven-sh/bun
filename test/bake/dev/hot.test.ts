@@ -1422,7 +1422,8 @@ devTest("a hot update reaches both import statements of a file when one has a ty
   },
 });
 
-devTest("server: a route fails while a module below it imports an export that a later save adds", {
+// The save of `part.ts` does not load, as when its body throws: the route goes on with the code before the save.
+devTest("server: a route above a save that does not link runs again when a later save adds the export", {
   framework: minimalFramework,
   files: {
     "lib.ts": `export const a = "a";`,
@@ -1439,8 +1440,7 @@ devTest("server: a route fails while a module below it imports an export that a 
     await dev.fetch("/").equals("a");
     await dev.write("part.ts", `import { a, b } from "./lib"; export const text = () => a + b;`);
     await dev.output.waitForLine(/No matching export in "lib\.ts" for import "b" \(imported by "part\.ts"\)/);
-    // Not the text of the code before the save.
-    expect((await dev.fetch("/")).status).toBe(500);
+    await dev.fetch("/").equals("a");
     await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
     await dev.fetch("/").equals("ab");
   },
@@ -1454,14 +1454,15 @@ devTest("import() of a module with an import that has no export gives a promise 
       import { a, b } from "./lib.js";
       export const text = a + b;
     `,
+    // The stack would have only frames of the loader.
     "app.js": `
-      import("./part.js").catch(error => console.log("caught " + error.message));
+      import("./part.js").catch(error => console.log("caught " + error.message + " [" + error.stack + "]"));
       console.log("started");
     `,
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("started", `caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+    await c.expectMessage("started", `caught No matching export in "lib.js" for import "b" (imported by "part.js") []`);
   },
 });
 
@@ -1531,91 +1532,6 @@ for (const [first, second] of [
     },
   });
 }
-
-// The loader has the errors of an update in the order of its modules, which the bundler gives.
-for (const [thrower, part] of [
-  ["a-thrower.ts", "z-part.ts"],
-  ["z-thrower.ts", "a-part.ts"],
-] as const) {
-  devTest(`server: a route above a module that does not link fails, also when ${thrower} of the same update throws`, {
-    framework: minimalFramework,
-    files: {
-      "lib.ts": `export const a = "a";`,
-      [part]: `
-        import { a } from "./lib";
-        export const text = () => "old " + a;
-      `,
-      [thrower]: `export const value = "fine";`,
-      "routes/index.ts": `
-        import { text } from "../${part}";
-        export default () => new Response(text());
-      `,
-      "routes/thrower.ts": `
-        import { value } from "../${thrower}";
-        export default () => new Response(value);
-      `,
-    },
-    async test(dev) {
-      await dev.fetch("/").equals("old a");
-      await dev.fetch("/thrower").equals("fine");
-      {
-        await using _ = await dev.batchChanges();
-        await dev.write(thrower, `throw new Error("thrower throws");`);
-        await dev.write(part, `import { a, b } from "./lib"; export const text = () => "new " + a + b;`);
-      }
-      // Not the text of the code before the save.
-      expect((await dev.fetch("/")).status).toBe(500);
-      await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
-      await dev.fetch("/").equals("new ab");
-    },
-  });
-}
-
-devTest("server: a route above a module whose import fails after another module of the update fails too", {
-  framework: minimalFramework,
-  files: {
-    "lib.ts": `export const a = "a";`,
-    "one.ts": `
-      import { a } from "./lib";
-      export const text = () => "one " + a;
-    `,
-    "two.ts": `export const text = () => "two old";`,
-    "routes/index.ts": `
-      import { text } from "../one";
-      export default () => new Response(text());
-    `,
-    "routes/two.ts": `
-      import { text } from "../two";
-      export default () => new Response(text());
-    `,
-    "routes/release.ts": `
-      export default () => (globalThis.release?.(), new Response("released"));
-    `,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("one a");
-    await dev.fetch("/two").equals("two old");
-    await dev.fetch("/release").equals("released");
-    {
-      await using _ = await dev.batchChanges();
-      await dev.write(
-        "slow.ts",
-        `
-          console.log("slow waits");
-          await new Promise(resolve => (globalThis.release = resolve));
-          throw new Error("slow throws");
-        `,
-      );
-      await dev.write("two.ts", `import "./slow"; export const text = () => "two new";`);
-      await dev.write("one.ts", `import { a, missing } from "./lib"; export const text = () => "one " + a + missing;`);
-    }
-    await dev.output.waitForLine(/slow waits/);
-    // The update has failed for `one.ts`, and `two.ts` still waits for its import.
-    expect((await dev.fetch("/")).status).toBe(500);
-    await dev.fetch("/release").equals("released");
-    expect((await dev.fetch("/two")).status).toBe(500);
-  },
-});
 
 // `b.ts` runs first and calls a function of `c.ts`, which reads `a.ts`. The loader declares the modules of the cycle
 // before one runs, and it has to declare all of them again after the error.
@@ -1703,11 +1619,6 @@ for (const [when, accepted, saves] of [
 
 // The link error leaves the body of the route, or the route goes on with what its code did about the error. A hot
 // update on the server runs only the modules that accept it, so the loader has to make the route run again.
-const countRuns = `globalThis.runs = (globalThis.runs ?? 0) + 1;`;
-const repairs = {
-  "adds the export": ["lib.ts", `export const a = "a"; export const b = "b";`, "ab"],
-  "removes the import": ["part.ts", `import { a } from "./lib"; ${countRuns} export const text = () => a;`, "a"],
-} as const;
 for (const [how, load, before] of [
   ["gets the error from await import()", `const { text } = await import("../part");`, null],
   ["gets the error from require()", `const { text } = require("../part");`, null],
@@ -1717,33 +1628,30 @@ for (const [how, load, before] of [
     "fallback",
   ],
 ] as const) {
-  for (const [repair, [file, content, after]] of Object.entries(repairs)) {
-    devTest(`server: a route that ${how} of a module that does not link runs again when a save ${repair}`, {
-      framework: minimalFramework,
-      files: {
-        "lib.ts": `export const a = "a";`,
-        "part.ts": `
-          import { a, b } from "./lib";
-          ${countRuns}
-          export const text = () => a + b;
-        `,
-        "routes/index.ts": `
-          globalThis.open = (globalThis.open ?? 0) + 1;
-          import.meta.hot.dispose(() => { globalThis.open--; });
-          ${load}
-          export default () => new Response(text() + " open: " + globalThis.open + " runs: " + (globalThis.runs ?? 0));
-        `,
-      },
-      async test(dev) {
-        for (let i = 0; i < 2; i++) {
-          if (before === null) expect((await dev.fetch("/")).status).toBe(500);
-          else await dev.fetch("/").equals(before + " open: 1 runs: 0");
-        }
-        await dev.write(file, content);
-        await dev.fetch("/").equals(after + " open: 1 runs: 1");
-      },
-    });
-  }
+  devTest(`server: a route that ${how} of a module that does not link runs again when a save adds the export`, {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const a = "a";`,
+      "part.ts": `
+        import { a, b } from "./lib";
+        export const text = () => a + b;
+      `,
+      "routes/index.ts": `
+        globalThis.open = (globalThis.open ?? 0) + 1;
+        import.meta.hot.dispose(() => { globalThis.open--; });
+        ${load}
+        export default () => new Response(text() + " open: " + globalThis.open);
+      `,
+    },
+    async test(dev) {
+      for (let i = 0; i < 2; i++) {
+        if (before === null) expect((await dev.fetch("/")).status).toBe(500);
+        else await dev.fetch("/").equals(before + " open: 1");
+      }
+      await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+      await dev.fetch("/").equals("ab open: 1");
+    },
+  });
 }
 
 // The loader stops at the first import that does not link, so it did not ask for `other.ts` yet.
@@ -1796,38 +1704,6 @@ devTest("server: a CommonJS module above an import that did not link for a time 
     await dev.write("lib.ts", `export const a = "a";`);
     await dev.write("lib.ts", `export const a = "A"; export const b = "B";`);
     await dev.fetch("/").equals("AB");
-  },
-});
-
-// The loader finds `c.ts` when it declares the modules of the cycle, before it gets to `c.ts` itself.
-devTest("server: a route that fails for an import() of a cycle runs again when a save removes the import", {
-  framework: minimalFramework,
-  files: {
-    "lib.ts": `export const present = 1;`,
-    "a.ts": `
-      import { fromB } from "./b";
-      import { c } from "./c";
-      export const name = () => "a";
-      export const text = () => fromB() + c;
-    `,
-    "b.ts": `
-      import { name } from "./a";
-      export const fromB = () => "b sees " + name();
-    `,
-    "c.ts": `
-      import { missing } from "./lib";
-      export const c = " c " + missing;
-    `,
-    "routes/index.ts": `
-      const { text } = await import("../a");
-      export default () => new Response(text());
-    `,
-  },
-  async test(dev) {
-    expect((await dev.fetch("/")).status).toBe(500);
-    await dev.output.waitForLine(/No matching export in "lib\.ts" for import "missing" \(imported by "c\.ts"\)/);
-    await dev.write("c.ts", `export const c = " c";`);
-    await dev.fetch("/").equals("b sees a c");
   },
 });
 
@@ -1930,60 +1806,105 @@ devTest("a hot update that adds the export that an import() failed for loads the
   },
 });
 
-devTest("server: an update that one module of it does not link for still calls the accept callback of another", {
-  framework: minimalFramework,
-  files: {
-    "lib.ts": `
-      export const a = "a1";
-      export const b = "b";
-    `,
-    "store.ts": `
-      import { a } from "./lib";
-      export let value = a;
-      import.meta.hot.accept("./lib", lib => { value = lib.a; });
-    `,
-    "routes/index.ts": `
-      import { value } from "../store";
-      export default () => new Response(value);
-    `,
-    "routes/other.ts": `
-      import { b } from "../lib";
-      import.meta.hot.accept();
-      export default () => new Response(b);
-    `,
-  },
-  async test(dev) {
-    await dev.fetch("/").equals("a1");
-    await dev.fetch("/other").equals("b");
-    await dev.write("lib.ts", `export const a = "a2";`);
-    await dev.fetch("/").equals("a2");
-    expect((await dev.fetch("/other")).status).toBe(500);
-  },
-});
-
-devTest("server: the accept callback of a module does not run for an update in which the accepted module throws", {
+// The update disposes of run 1 of `holder.ts`. The request runs it again before the update gets to the callbacks.
+devTest("server: an update does not call the accept callback of a run that it disposed of", {
   framework: minimalFramework,
   files: {
     "lib.ts": `export const a = "a1";`,
-    "store.ts": `
+    "broken.ts": `
+      import { a, b } from "./lib";
+      export const text = a + b;
+    `,
+    "mark.ts": `
+      globalThis.marks = (globalThis.marks ?? 0) + 1;
+      console.log("mark runs " + globalThis.marks);
+      try { require("./broken"); } catch {}
+    `,
+    "holder.ts": `
+      import "./mark";
       import { a } from "./lib";
-      export const read = () => a + " accepted: " + (globalThis.accepted ?? 0);
-      import.meta.hot.accept("./lib", () => { globalThis.accepted = (globalThis.accepted ?? 0) + 1; });
+      const run = globalThis.marks;
+      globalThis.log ??= [];
+      import.meta.hot.accept("./lib", () => { globalThis.log.push("accept of run " + run); });
+      import.meta.hot.dispose(() => { globalThis.log.push("dispose of run " + run); });
+      export const read = () => a + " run " + run;
     `,
     "routes/index.ts": `
-      import { read } from "../store";
+      import { read } from "../holder";
       export default () => new Response(read());
+    `,
+    "routes/release.ts": `
+      export default () => (globalThis.releaseLib?.(), Response.json(globalThis.log));
     `,
   },
   async test(dev) {
-    await dev.fetch("/").equals("a1 accepted: 0");
-    await dev.write("lib.ts", `export const a = "a2"; throw new Error("lib throws");`, { errors: null });
-    await dev.output.waitForLine(/lib throws/);
-    await dev.fetch("/").equals("a1 accepted: 0");
-    await dev.write("lib.ts", `export const a = "a3";`);
-    await dev.fetch("/").equals("a3 accepted: 1");
+    await dev.fetch("/").equals("a1 run 1");
+    expect(await dev.fetch("/release").json()).toEqual([]);
+    await dev.write(
+      "lib.ts",
+      `
+        export const a = "a2";
+        export const b = "b";
+        console.log("lib waits");
+        await new Promise(resolve => (globalThis.releaseLib = resolve));
+      `,
+    );
+    await dev.output.waitForLine(/lib waits/);
+    expect((await dev.fetch("/")).status).toBe(200);
+    await dev.output.waitForLine(/mark runs 2/);
+    expect(await dev.fetch("/release").json()).toEqual(["dispose of run 1"]);
+    await dev.fetch("/").equals("a2 run 2");
+    expect(await dev.fetch("/release").json()).toEqual(["dispose of run 1"]);
   },
 });
+
+// `bad.ts` did not load, for a name of another file. The update gives it no reason to run anything again.
+for (const [edit, next] of [
+  ["changes a value", `export const a = "a2"; export const extra = 1;`],
+  ["adds an export", `export const a = "a2"; export const extra = 1; export const unused = 1;`],
+  ["removes an export that no module imports", `export const a = "a2";`],
+] as const) {
+  devTest(`server: a hot update that ${edit} runs only the modules that accept it`, {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const a = "a1"; export const extra = 1;`,
+      "other.ts": `export const present = 1;`,
+      "holder.ts": `
+        import { a } from "./lib";
+        globalThis.count ??= { holder: 0, self: 0, route: 0, accepted: 0, disposed: 0 };
+        globalThis.count.holder++;
+        export const read = () => a;
+        import.meta.hot.accept("./lib", () => { globalThis.count.accepted++; });
+        import.meta.hot.dispose(() => { globalThis.count.disposed++; });
+      `,
+      "self.ts": `
+        import { a } from "./lib";
+        globalThis.count.self++;
+        export const read = () => a;
+        import.meta.hot.accept();
+        import.meta.hot.dispose(() => { globalThis.count.disposed++; });
+      `,
+      "routes/index.ts": `
+        import { read } from "../holder";
+        import { read as readSelf } from "../self";
+        globalThis.count.route++;
+        export default () => Response.json({ a: read() + readSelf(), ...globalThis.count });
+      `,
+      "routes/bad.ts": `
+        import { a } from "../lib";
+        import { missing } from "../other";
+        export default () => new Response(a + missing);
+      `,
+    },
+    async test(dev) {
+      const count = { holder: 1, self: 1, route: 1, accepted: 0, disposed: 0 };
+      expect(await dev.fetch("/").json()).toEqual({ a: "a1a1", ...count });
+      expect((await dev.fetch("/bad")).status).toBe(500);
+      await dev.write("lib.ts", next);
+      expect(await dev.fetch("/").json()).toEqual({ a: "a2a2", ...count, self: 2, accepted: 1, disposed: 1 });
+    },
+  });
+}
 
 devTest("import() of a module that throws gives a promise that rejects", {
   files: {

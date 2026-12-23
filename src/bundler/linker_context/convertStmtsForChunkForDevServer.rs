@@ -371,9 +371,14 @@ fn import_to_link(
             ImportRecordTag::BakeResolveToSsrGraph => bun_ast::Target::ServerComponentsSsr,
             _ => ast.target,
         };
-        match c.parse_graph().build_graphs[target].get_keyed(&record.path, key_loader) {
+        let graphs = &c.parse_graph().build_graphs;
+        let index = (graphs[target].get_keyed(&record.path, key_loader))
+            // The first import of a file puts it in the graph of its importer.
+            .or_else(|| graphs[ast.target].get_keyed(&record.path, key_loader));
+        match index {
             Some(index) => loaders[index as usize].is_typescript(),
-            None => (record.flags).contains(ImportRecordFlags::IMPORTS_CACHED_TYPESCRIPT),
+            // An error for a name that can be a type is worse than a name that the loader does not check.
+            None => !(record.flags).contains(ImportRecordFlags::IMPORTS_CACHED_NON_TYPESCRIPT),
         }
     };
     let is_unlinked = |name: bun_ast::Ref| {

@@ -274,6 +274,14 @@ pub(crate) mod form_data;
 #[path = "webcore/static_tier.rs"]
 mod static_tier;
 
+/// Whether only the static tier has changed the object's structure, in order to watch it.
+fn is_pristine_in_static_tier(object: bun_jsc::JSValue) -> bool {
+    unsafe extern "C" {
+        safe fn Bun__StaticTier__isPristine(object: bun_jsc::JSValue) -> bool;
+    }
+    Bun__StaticTier__isPristine(object)
+}
+
 #[path = "webcore/ScriptExecutionContext.rs"]
 pub(crate) mod script_execution_context;
 

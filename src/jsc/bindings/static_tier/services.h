@@ -163,6 +163,9 @@ static i64 host_origin(u64 id) {
   JSObject* f = BRIDGE.has_realms && BRIDGE.hosts[id] ? Binding::origin_of(BRIDGE.hosts[id].get()) : nullptr;
   return !f ? 0 : f->structure()->realm() != BRIDGE.realm ? 1 : handler_of(f) ? 2 : 0;
 }
+extern "C" uint8_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStream);
+static i64 host_poll_stream(u64 id) { return BRIDGE.hosts[id] ? WebStream__pollForStaticTier(JSValue::encode(BRIDGE.hosts[id].get())) : 0; }
+static B host_runs_code(void) { return is_connected() && BRIDGE.runs_code; }
 // Whether the engine's code has surely not made a global variable of this name. It has to have been sent once.
 static B host_lacks_global(P key) {
   auto* known = is_connected() && (u64)key < HEAP && LEN(key) && !isASCIIDigit(str_code(key, 0)) ? BRIDGE.constants.get(P_R(key)) : nullptr;

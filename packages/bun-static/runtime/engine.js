@@ -301,6 +301,13 @@ function bridge(roots, units, open) {
     firstPrototypes.getOrInsertComputed(o, () =>
       Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
     );
+  /** For an object that the program never sees, so that its changes to the prototype do not apply. */
+  const withFirstMembers = o => Object.setPrototypeOf(o, firstPrototypeOf(Object.getPrototypeOf(o)));
+  /** See mirrors.js. One function takes the controller, and the other what lets the stream start. */
+  function newStream(name, steps, highWaterMark, size, take, takeStart) {
+    steps.start = controller => (take(withFirstMembers(controller)), new Promise(takeStart));
+    return new (firstAt(globalThis, name))(steps, { __proto__: null, highWaterMark, size });
+  }
   /** What stands for the program's process.env, and a function that returns the object that has its variables. */
   let environment, currentVariables;
   function newEnvironment(variables, handler) {
@@ -432,6 +439,7 @@ function bridge(roots, units, open) {
     (times.set(o, now), request(Op.RENEW, o, kind, now));
   }
   const giveBack = buffer => request(Op.DETACH, buffer);
+  const adopt = real => request(Op.RENEW, real, "properties");
 
   // The engine's collector does not know what wrappers and handles keep alive, so it is run when their weight has grown.
 
@@ -1736,11 +1744,38 @@ function bridge(roots, units, open) {
       amend: (o, ...list) => void binding.amend(o, list),
       pin: pinBuffer,
       /** For an object that only the library has. */
-      withFirstMembers: o => Object.setPrototypeOf(o, firstPrototypeOf(Object.getPrototypeOf(o))),
-      pollStream: binding.pollStream,
+      newReadable: (highWaterMark, size, take, pull, cancel, type, autoAllocateChunkSize) =>
+        newStream(
+          "ReadableStream",
+          { __proto__: null, pull, cancel, type, autoAllocateChunkSize },
+          highWaterMark,
+          size,
+          take,
+          () => {},
+        ),
+      newWritable(highWaterMark, size, take, write, close, abort, onSignal, takeStart) {
+        const start = controller => (
+          controller.signal.addEventListener("abort", () => onSignal(controller.signal.reason)),
+          take(controller)
+        );
+        const stream = newStream(
+          "WritableStream",
+          { __proto__: null, write, close, abort },
+          highWaterMark,
+          size,
+          start,
+          begin => takeStart && takeStart(begin),
+        );
+        return (takeStart || binding.startWritable(stream), stream);
+      },
+      withFirstMembers,
+      lockWritable: stream => withFirstMembers(new (firstAt(globalThis, "WritableStreamDefaultWriter"))(stream)),
+      unlockWritable: writer => writer.releaseLock(),
+      watchReal: binding.watchReal,
+      takeQueueOfStream: binding.takeQueueOfStream,
       showUseOfStream: binding.showUseOfStream,
-      endingOfStream: binding.endingOfStream,
-      startWritable: binding.startWritable,
+      whenStreamEnds: (stream, ...both) =>
+        void Reflect.apply(Promise.prototype.then, binding.endingOfStream(stream), both),
       errorOfWritable: binding.errorOfWritable,
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
@@ -2030,7 +2065,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
     likenessOf, optionOf, isOrdinary, reclaim, giveBack, update, expectRealms, identify, traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, replacements, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
+    SERIALIZERS, replacements, adopt, nativeHooks, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
   if (open) binding.watchSources(copyIds, originals, times, decorations);
   if (open && units.length) binding.expectCode(false);
   const isWaiting = binding.run();

@@ -235,7 +235,13 @@ function fieldsFrom(init) {
 }
 function pairsOf(fields) {
   const [pairs, list] = [[], fields.forResponse()];
-  for (let n = 0; n < list.length; n += 2) pairs.push([list[n].spelling, list[n + 1]]);
+  for (let n = 0; n < list.length; n += 2) {
+    const pair = [list[n].spelling, list[n + 1]];
+    pairs.push(pair);
+    // An empty last value leaves a space, which would be trimmed.
+    const separator = list[n].key === "cookie" ? "; " : ", ";
+    for (; pair[1].endsWith(separator); pair[1] = pair[1].slice(0, -2)) pairs.push([pair[0], ""]);
+  }
   return pairs;
 }
 /** What the engine's constructors take. */

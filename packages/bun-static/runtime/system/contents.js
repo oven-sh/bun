@@ -1,6 +1,6 @@
 // What a Blob or a body holds, as Blob in src/jsc/webcore_types.rs. What is only true of files is in bunfile.js.
 
-const { decodeText, copyOf } = require("./interfaces");
+const { decodeText, copyOf, newInEngine, readInEngine } = require("./interfaces");
 
 /** What is known about the bytes of a body. They were a string, or they come through a stream that the program has not made. */
 const [WAS_TEXT, NATIVE_STREAM] = [1, 2];
@@ -71,11 +71,11 @@ class Part {
     return this.range?.describe();
   }
   /** A promise of all of it. */
-  read(how) {
+  read(how, convert = valueOfBlobBytes) {
     if (how === "blob") return Promise.resolve(require("./blobs").blobOf(this));
     if (this.range) return this.range.read(bytes => valueOfBlobBytes(bytes, how, true), how === "text");
     try {
-      const value = valueOfBlobBytes(this.bytes, how, false);
+      const value = convert(this.bytes, how, false);
       if (how === "text") this.isAscii ||= value.length === this.bytes.length && !!value && !value.includes("\ufffd");
       return Promise.resolve(value);
     } catch (error) {
@@ -126,9 +126,10 @@ class MemoryFeed {
     return this.ownsBytes ? this.#part.bytes : this.#part;
   }
   read(how) {
-    return this.#part.read(how);
+    return this.#part.read(how, this.ownsBytes ? valueOfBytes : valueOfBlobBytes);
   }
   makeReal() {
+    if (this.ownsBytes) return readInEngine("Response", "body", newInEngine("Response", this.#part.bytes));
     return require("./blobs").realBlobOf(this.#part).stream(this.#chunkSize);
   }
 }

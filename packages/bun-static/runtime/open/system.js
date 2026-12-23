@@ -182,9 +182,19 @@ function memberForEngine(o, key) {
 function mirrorInterface(prototype, name) {
   [prototype.$$twinIn, prototype.$$interface] = ["", name];
   $c_dyn_watch(objectOnly(prototype));
+  afterConstruction = fallBackToInterface;
+}
+/** Those interfaces are classes, which take Object.prototype if "new.target" has no prototype. Bun's take their own. */
+function fallBackToInterface(made, F, target) {
+  if (isRemote(made) || isRemote(F)) return;
+  // A function of the engine may be of another realm.
+  if (!isRemote(target) && $prototypeOf(objectOnly(made)) !== Object.prototype) return;
+  for (let o = F.prototype; $is(o, "object"); o = $prototypeOf(objectOnly(o)))
+    if ($hasOwn(o, "$$interface")) return void ($is(target.prototype, "object") || changePrototype(made, o));
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
+  if ($hasOwn(o, "$$beforeChange")) return (o.$$beforeChange(key, d), true);
   if ($hasOwn(o, "$$interface")) {
     tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
     return true;
@@ -401,7 +411,8 @@ let listLimit = 0;
 function mostListBytes() {
   "use shared";
   if (listLimit) return listLimit;
-  const lowered = firstVariable("BUN_GARBAGE_COLLECTOR_LEVEL") && firstVariable("BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT");
+  const lowered =
+    firstVariable("BUN_GARBAGE_COLLECTOR_LEVEL") && firstVariable("BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT");
   return (listLimit = +lowered || 2 ** 31 - 1);
 }
 const hasTooManyPairs = count => count >= 1024 && 16 * count >= mostListBytes();
@@ -1076,6 +1087,13 @@ const SYSTEM = {
   mirrorInterface: (prototype, name) => mirrorInterface(prototype, name),
   /** For an object that has crossed. The function runs before each further time. */
   whenSent: (o, f) => void (o.$$whenSent = f),
+  pollStream: real => $c_host_poll_stream(real.$$id | 0),
+  engineRunsScripts: () => $c_host_runs_code(),
+  /** For such an object and the engine's. One function runs before static code changes a property, the other after a script has. */
+  watchProperties(o, real, beforeChange, afterScript) {
+    [o.$$twinIn, o.$$beforeChange, o.$$afterScript] = ["", beforeChange, afterScript];
+    ($c_dyn_watch(objectOnly(o)), engine("watchReal", real));
+  },
   bufferOfBytes: x => ($is(x, "typed") && x.$$size === 1 ? bufferOf(x) : undefined),
   numberForm: options => $c_dyn_number_form(options),
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),

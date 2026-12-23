@@ -19,11 +19,6 @@ const either = (d: Difference, line: RegExp) => line.test(d.ours) || line.test(d
 export const KNOWN: Known[] = [
   ends(
     "bodies",
-    "as in the standard, a Request that is both input and options gives up its body",
-    d => d.before.includes(">Request <Request> <Request>") && d.ours.includes("INVALID_STATE"),
-  ),
-  ends(
-    "bodies",
     "a long body comes in one chunk",
     d => d.ours === 'drain [[],Buffer""]' && /…\d{5}.*^>reader/ms.test(d.before),
   ),
@@ -47,14 +42,6 @@ export const KNOWN: Known[] = [
     "clients",
     "Bun's collector ends the link of a signal to a complete body",
     d => /Length: 3.*>wrap.*>collect.*>abort/s.test(d.before) && / rejects/.test(d.ours),
-  ),
-  within("bodies", "Bun respells a type that it knows", /^blob/, / ?charset=[\w-]+/),
-  ends(
-    "bodies",
-    "as in the standard, the field and not the form gives a Blob its type",
-    d =>
-      /^blob.*x-www-form/.test(d.theirs) &&
-      /content-type.*URLSearchParams|URLSearchParams.*content-type/is.test(d.before),
   ),
   ends(
     "servers",
@@ -122,19 +109,6 @@ export const KNOWN: Known[] = [
   ends("files", "Bun has no file behind an empty slice", d => /^file.stat throws TypeError/.test(d.theirs)),
 
   ends(
-    "bodies",
-    "Bun decodes UTF-16 in a body that has been a Blob",
-    d =>
-      /^(text|json) /.test(d.theirs) &&
-      d.before.includes("ÿþ") &&
-      /clone|<(Blob|Request|Response|ReadableStream)>/.test(d.before),
-  ),
-  ends(
-    "bodies",
-    "as in the standard, a chunk has to be bytes",
-    d => /^(blob|readableStreamToBlob) rejects TypeError\(\)/.test(d.ours) && d.before.includes(">chunks"),
-  ),
-  ends(
     "events",
     "the engine takes over a target or an event that is in use",
     d =>
@@ -188,17 +162,6 @@ export const KNOWN: Known[] = [
       (/rejects/.test(d.theirs) || /"HEAD |Content-Length:"/.test(d.before)),
   ),
   ends(
-    "clients",
-    "bytes behind the last frame of zstd are dropped",
-    d => d.theirs.includes("ZstdDecompressionError") && d.ours.startsWith("fetch [["),
-  ),
-  within(
-    "bodies",
-    "the type that Bun guesses for a Blob",
-    /^blob/,
-    /text\/(plain|javascript);charset=utf-8|application\/javascript/,
-  ),
-  ends(
     "sockets",
     "impossible versions of TLS are refused a tick sooner or later",
     d => either(d, /NO_SUPPORTED_VERSIONS/) && d.all.includes("NO_SUPPORTED_VERSIONS"),
@@ -244,12 +207,6 @@ export const KNOWN: Known[] = [
         d.before,
       ) && either(d, /ALREADY_USED|INVALID_STATE|^Re\w+ throws|^facts \[true|^body \[<\w+>,true/),
   ),
-  within("bodies", "as in the standard, an empty slice has its type", /^slice \[0,/, /".*"/),
-  ends(
-    "bodies",
-    "as in the standard, a body has no lone surrogates and loses only one mark of its encoding",
-    d => /^(text|readableStreamToText|json) /.test(d.theirs) && /\\ud[8-f]|\ufeff|ï»¿/.test(d.before),
-  ),
   within("files", "as in Node.js, an inferred program reports a path as it was given", /\ufffd/, /\ufffd|\\ud800/g),
   within("files", "as in Node.js, an inferred program leaves a long path to the kernel", /ENAMETOOLONG/, /\(.*/),
   ends(
@@ -278,25 +235,13 @@ export const KNOWN: Known[] = [
       d.before.includes("file.slice") &&
       /^file.size 0|^file.exists true/.test(d.theirs),
   ),
-  within("clients", "the type that Bun guesses for a Blob", /^fetch/, /text\/plain;charset=utf-8/),
   ends(
     "clients",
     "a redirect reuses the tunnel",
     d => d.theirs.startsWith('request "CONNECT') && d.before.includes('request "CONNECT'),
   ),
   within("bodies", "which of two wrong arguments is refused", /^(Request|Response|Headers) throws/, /\w+Error\(.*/),
-  within(
-    "bodies",
-    "Bun gives a Uint8Array for an ArrayBuffer",
-    /^(arrayBuffer|readableStreamToArrayBuffer) Uint8/,
-    / (Uint8Array|ArrayBuffer)(".*"(?=…))?/,
-  ),
   within("bodies", "Bun encodes a type twice", /^blob/, /Ã©|é/g),
-  ends(
-    "bodies",
-    "Bun shares the stream of a Request that serves as options",
-    d => /^>Request .* <Request>$/m.test(d.before) && /^(body|facts)/.test(d.theirs),
-  ),
   ends(
     "flows",
     "Bun.write makes no file of an empty stream",
@@ -332,12 +277,6 @@ export const KNOWN: Known[] = [
       d.ours.split(",")[0] === d.theirs.split(",")[0] &&
       (d.ours[0] === "s" || /<Blob>.*$/.test(d.before)),
   ),
-  within(
-    "bodies",
-    "Bun does not normalize a URL that comes with a Request for options",
-    /^facts .*(A:443|é|\/c")/,
-    /"http[^"]*"/,
-  ),
   ends(
     "clients",
     "what has arrived can be read after a failure, and a complete body after an abort",
@@ -370,19 +309,6 @@ export const KNOWN: Known[] = [
     "events",
     "an odd argument gives the engine a target that is in use",
     d => (d.isWild || d.mode.startsWith("open")) && either(d, /^(heard|crowded|past|repeat|events\.once)/),
-  ),
-  rare(
-    "bodies",
-    "a type that Bun remembers of an earlier body",
-    d =>
-      /^(blob \[|headers \[)/.test(d.theirs) &&
-      /^>(Request|Response).*<(Request|Response|Blob|ReadableStream)>/m.test(d.before) &&
-      d.ours.replace(/"[^]*|\W/g, "") === d.theirs.replace(/"[^]*|\W/g, ""),
-  ),
-  rare(
-    "bodies",
-    "a lone surrogate at the end of a long body",
-    d => /^text .*😀/.test(d.theirs) && d.ours.split("/")[0] === d.theirs.split("/")[0],
   ),
   within("bodies", "which of two wrong fields is refused", /^Response.\w+ throws TypeError/, /\(.*/),
   rare(
@@ -417,7 +343,6 @@ export const KNOWN: Known[] = [
     d => d.theirs.startsWith("node res.close") && d.ours.startsWith("node res.close") && d.before.includes("…"),
   ),
   within("clients", "Bun encodes a type twice", /^fetch \[\[.*[ÂÃ][^"]*",\d+\]\]$/, /\["[^"]*"(?=,\d+\]\]$)/),
-  within("bodies", "a type with an empty second value", /^blob/, /, (?=")/),
   rare(
     "clients",
     "compressed data that lacks its end, in a reply that lacks its own",
@@ -443,7 +368,6 @@ export const KNOWN: Known[] = [
     "an inferred program goes on for a turn after a rejection",
     d => d.mode.startsWith("open") && /^>(rejects|catchesLate)/m.test(d.before),
   ),
-  within("bodies", "a type with a second value", /^blob/, /, [^"]*/),
   rare(
     "bodies",
     "an iterator of Headers that the engine has taken meanwhile",
@@ -472,11 +396,6 @@ export const KNOWN: Known[] = [
     "clients",
     "an empty line before the head on a new connection",
     d => d.ours.includes("Malformed") && d.before.includes('>reply "\\r\\n'),
-  ),
-  rare(
-    "clients",
-    "a single byte of deflate",
-    d => d.theirs.includes("ZlibError") && /"deflate".*"content-length","1"/.test(d.ours),
   ),
   within("paths", "the answer of Bun depends on how the strings are stored", /^basename/, /\/+(?="$)/),
 ];

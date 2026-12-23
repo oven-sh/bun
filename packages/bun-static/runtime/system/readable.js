@@ -4,7 +4,7 @@
 
 // prettier-ignore
 const { IN_ENGINE, OURS, nothing, amended, constructInEngine, callInEngine, readInEngine, asInterface, asBareInterface, listStatics, inspectsAs, hide,
-  codedTypeError, invalidState, isDictionary, enforcedSize, isListFull, checkGrowth, withFirstMembers, withOwnProperties } = require("./interfaces");
+  codedTypeError, invalidState, isDictionary, enforcedSize, isListFull, checkGrowth, withOwnProperties } = require("./interfaces");
 
 const upon = (promise, fulfilled, rejected) => $prelude.promiseThen.call(promise, fulfilled, rejected);
 /** The same, if nothing needs the result. */
@@ -293,7 +293,7 @@ class Source {
   }
   /** The request has "resolve" and "reject". */
   read(request) {
-    this.isDisturbed = true;
+    if (!this.#isDisturbed) this.isDisturbed = true;
     if (this.state !== OPEN) return this.answerEnded(request);
     if (!this.queue.items.length) return (this.lock.requests.push(request), this.pull());
     request.resolve({ value: this.takeChunk(), done: false });
@@ -329,7 +329,7 @@ class Lock {
   read() {
     const { source } = this;
     if (source.queue.items.length)
-      return ((source.isDisturbed = true), Promise.resolve({ value: source.takeChunk(), done: false }));
+      return ((source.isDisturbed ||= true), Promise.resolve({ value: source.takeChunk(), done: false }));
     if (this.requests.length && this.isCrowded()) return Promise.reject(new RangeError("Out of memory"));
     const request = new Deferred();
     return (source.read(request), request.promise);
@@ -384,7 +384,7 @@ const refusal = what => Promise.reject(invalidState(what));
 class EngineSource extends Source {
   #reader;
   constructor(stream) {
-    const reader = withFirstMembers(callInEngine("ReadableStream", "getReader", stream, []));
+    const reader = $prelude.engine("withFirstMembers", callInEngine("ReadableStream", "getReader", stream, []));
     super(undefined, async reason => reader.cancel(reason), 0);
     this.#reader = reader;
   }
@@ -401,7 +401,7 @@ class EngineSource extends Source {
   }
 }
 /** Of a stream of either tier. */
-const sourceOf = stream => $readableStateOf(stream) ?? new EngineSource(stream);
+const sourceOf = stream => $readableStateOf(stream, true) ?? new EngineSource(stream);
 /** What the two branches of a stream of any type do about cancellation and errors. */
 class Fork {
   #cancelled = new Deferred();
@@ -478,7 +478,8 @@ function makeRealStream() {
   const real = moved || (source.mirror = new (require("./mirrors").SourceMirror)(source)).real;
   source.hasMoved = !!moved;
   if (source.facts) amended(real, source.facts);
-  return (withOwnProperties(real, this), source.mirror?.takeQueue(), real);
+  withOwnProperties(real, this, () => source.hasMoved || source.mirror.takeQueue());
+  return (source.mirror?.takeQueue(), real);
 }
 let mirrorOf;
 
@@ -651,7 +652,10 @@ class ReadableStream {
   static {
     mirrorOf = o => o.#source.mirror;
     $hasReadableBrand = o => $isObject(o) && #source in o;
-    $readableStateOf = o => ($isObject(o) && #source in o && !o.#source.hasMoved ? o.#source : undefined);
+    $readableStateOf = (o, isToLock) => {
+      const source = $isObject(o) && #source in o ? o.#source : undefined;
+      return !source?.hasMoved || (isToLock && source.outlet?.returnQueue()) ? source : undefined;
+    };
     listStatics(asInterface(this, $readableStateOf), "from");
     hide(this.prototype, Symbol.asyncIterator, this.prototype.values);
     const forNode = {
@@ -722,7 +726,7 @@ class ReadableStreamDefaultReader {
   #lock;
   #stream;
   constructor(stream) {
-    const source = $readableStateOf(stream);
+    const source = $readableStateOf(stream, true);
     if (!source) return constructInEngine(ReadableStreamDefaultReader, new.target, [stream]);
     this.#lock = new Lock(source);
     this.#stream = stream;

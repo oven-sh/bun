@@ -992,11 +992,16 @@ static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
     LEN(o) = 0;
   };
   empty(bytes);
+  B is_new = latest_view(std::size(latest_views) - 1).epoch < epoch;
+  for (u32 k = 0; is_new && latest_view(k).epoch >= epoch; k++) {
+    u32 view = latest_view(k).view, n = view >> PAGE_BITS, at = view % PAGE;
+    if (const Page& page = state.pages[n]; page_state[n] == USED && has_objects(page) && at < page.carved && !(at % page.size)) empty(R_P(view));
+  }
   auto next = [](B* at) {
     if (B *own = has_views + first_own_page, *gap = own - pages_in_gap; at <= gap) at = (B*)memchr(at, true, gap - at) ?: own;
     return (B*)memchr(at, true, has_views + page_top - at);
   };
-  for (B* at = has_views + FIRST_PAGE; (at = next(at)); at++)
+  for (B* at = has_views + FIRST_PAGE; !is_new && (at = next(at)); at++)
     if (u64 n = at - has_views; view_epochs[n] >= epoch && std::exchange(*at, false) && page_state[n] == USED && has_objects(state.pages[n]))
       for (P o = PAGE_START(n), end = o + state.pages[n].carved; o < end; o += state.pages[n].size)
         if (has_tag(P_V(o), I8_TAG, BYTES_TAG) && (empty(o), LEN(o)) && !(EXTRA(o) & OWNS_DATA)) has_views[n] = true;

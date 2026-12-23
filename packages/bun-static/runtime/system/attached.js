@@ -7,7 +7,7 @@ const users = $prelude.newPrivateMap();
 function countUser(call, change, tellsEngine = true) {
   const views = Array.isArray(call.views) ? call.views : [call.views];
   for (let n = 0; n < views.length; n++) {
-    const buffer = $prelude.isHost(views[n]) ? views[n].buffer : $prelude.bufferOfBytes(views[n]);
+    const buffer = $prelude.isHost(views[n]) ? (views[n].buffer ?? views[n]) : $prelude.bufferOfBytes(views[n]);
     const count = (users.get(buffer) ?? 0) + change;
     count ? users.set(buffer, count) : users.delete(buffer);
     if (tellsEngine && count === +(change > 0) && $prelude.engineHas(buffer)) $prelude.engine("pin", buffer, !!count);

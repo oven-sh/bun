@@ -472,6 +472,24 @@ describeLink("a trimmable link", () => {
     expectCleanRuns(result);
   });
 
+  test("tells the static tier where its clusters are", async () => {
+    const names = ["common", "of_engine", "occasional", "unlisted"];
+    using dir = tempDir("trim-elf", {
+      ...sources,
+      "main.c": `${start} ${names.map((name, n) => mixingFunction(name, 3 + 2 * n)).join("\n")}
+        volatile unsigned Bun__StaticTier__clusters[8] = { 1, 1 };
+        static int is_in(int first, int (*function)(int)) {
+          volatile unsigned* ranges = Bun__StaticTier__clusters + first;
+          unsigned long at = (unsigned long)function;
+          return (at >= ranges[0] && at < ranges[1]) || (at >= ranges[2] && at < ranges[3]);
+        }
+        static int kind_of(int (*function)(int)) { return is_in(0, function) + 2 * is_in(4, function); }
+        ${mainReturning("kind_of(common) != 1 || kind_of(occasional) != 2 || kind_of(of_engine) || kind_of(unlisted)")}`,
+      "mine.txt": linesOfClusters([["common"], ["of_engine"], ["occasional"]]).join("\n"),
+    });
+    expectCleanRuns(await linked(String(dir), { linkFlags: ["-Wl,--symbol-ordering-file=mine.txt"] }));
+  });
+
   test("keeps what programs lack of all clusters in one piece", () => {
     const names = [0, 1].flatMap(cluster =>
       ["retained", "outside", "inside"].map((name, n) => ({ cluster, rank: 0, group: n - 1, name: name + cluster })),

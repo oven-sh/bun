@@ -59,3 +59,39 @@ export function placeInClusters(graph: SectionGraph, orderFile: string, isCode: 
   for (const [node, place] of functions.sort(([, a], [, b]) => a.rank - b.rank)) add(node, place, 0);
   return places;
 }
+
+/** Of a variable in static_tier/reads.h, which decides by it what to read from the disk. */
+export const rangesSection = ".data.Bun__StaticTier__clusters";
+// As clustersOf of scripts/orderfile/generate.ts numbers them: what most static programs enter, and what some do.
+const [commonCluster, occasionalCluster] = [0, 2];
+const rangesPerCluster = 2;
+const maxGap = 4096;
+
+/** Its value: the ranges of the common code and constants, then the two of the occasional code. See namesOfClusters. */
+export function rangesOfClusters(
+  graph: SectionGraph,
+  orderFile: string,
+  policy: Pick<OutputPolicy, "isCode" | "isMovable">,
+) {
+  const places = placeInClusters(graph, orderFile, policy.isCode);
+  const nodes = [...places.keys()]
+    .filter(node => policy.isMovable(graph.output[node]!))
+    .sort((a, b) => graph.address[a]! - graph.address[b]!);
+  function largest(isWanted: (node: number) => boolean) {
+    const ranges: [from: number, to: number][] = [];
+    for (const node of nodes.filter(isWanted)) {
+      const from = graph.address[node]!;
+      if (from > (ranges.at(-1)?.[1] ?? -Infinity) + maxGap) ranges.push([from, from]);
+      ranges.at(-1)![1] = from + graph.size[node]!;
+    }
+    return ranges.sort((a, b) => b[1] - b[0] - (a[1] - a[0])).slice(0, rangesPerCluster);
+  }
+  const common = largest(node => places.get(node)!.cluster === commonCluster);
+  const occasional = largest(
+    node => places.get(node)!.cluster === occasionalCluster && policy.isCode(graph.output[node]!),
+  );
+  const words = new Uint32Array(4 * rangesPerCluster);
+  words.set(common.flat());
+  words.set(occasional.flat(), 2 * rangesPerCluster);
+  return words;
+}

@@ -1,6 +1,6 @@
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { closeSync, readFileSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { BUILT, groupsOf, Sets, UNUSED } from "../src/parts/groups";
@@ -40,6 +40,23 @@ function canWatchWrites() {
   if (fd < 0) return false;
   using _ = { [Symbol.dispose]: () => closeSync(fd) };
   return !ioctl(fd, UFFDIO_API, BigUint64Array.of(UFFD_API, WP_ASYNC, 0n));
+}
+/** Drops a file from the page cache, and returns whether its file system has done so. */
+function evict(path: string) {
+  const { posix_fadvise, mincore, mmap, munmap } = dlopen("libc.so.6", {
+    posix_fadvise: { args: ["int", "i64", "i64", "int"], returns: "int" },
+    mincore: { args: ["ptr", "u64", "ptr"], returns: "int" },
+    mmap: { args: ["ptr", "u64", "int", "int", "int", "i64"], returns: "ptr" },
+    munmap: { args: ["ptr", "u64"], returns: "int" },
+  }).symbols;
+  const [fd, { size }, DONTNEED] = [openSync(path, "r"), statSync(path), 4];
+  using _ = { [Symbol.dispose]: () => closeSync(fd) };
+  fsyncSync(fd);
+  posix_fadvise(fd, 0, 0, DONTNEED);
+  const [PROT_READ, MAP_SHARED] = [1, 1];
+  const [bytes, cached] = [mmap(null, size, PROT_READ, MAP_SHARED, fd, 0), new Uint8Array(size / 4096 + 1)];
+  expect([mincore(bytes, size, cached), munmap(bytes, size)]).toEqual([0, 0]);
+  return !cached.includes(1);
 }
 
 test("a profile keeps many runs apart, however many sets of them there are", () => {
@@ -158,6 +175,48 @@ console.log(readFileSync("/proc/self/smaps", "latin1"), rows[process.argv.length
       [IMAGE, CODE, notes, HEAP].map(from => [from, canWatchWrites()]),
     );
   });
+
+  test.each(["", "--sealed", "--sealed --profile profile", "--without pages"])(
+    "are all that a start from the disk reads of what programs share, with the options %p",
+    async flags => {
+      using cwd = tempDir("bun-static-pages", {
+        "main.mjs": `import { readFileSync, writeFileSync } from "node:fs";
+const words = process.argv.slice(2).concat("b a \\u00e4".split(new RegExp(" " + (process.argv[9] ?? "+"))));
+function described() { return new Error(words.sort(new Intl.Collator("de").compare).join()); }
+console.log(described().message, /at (\\w+)/.exec(described().stack)[1], String(described).includes("compare"));
+if (process.argv[2]) console.log(Object.keys(require(process.argv[2])).length);
+writeFileSync("smaps", readFileSync("/proc/self/smaps"));`,
+      });
+      const cli = join(import.meta.dir, "../cli.ts");
+      const command = ["env", "-u", "BUN_STATIC_MIN_PLANNED", bunExe(), cli, "main.mjs", "-o", "main"];
+      const without = flags.includes("pages") ? ["--without=inference,pages"] : ["--without=inference"];
+      if (flags.includes("profile")) {
+        expect(await run(cwd, ...command, ...without, "--sealed", "--record=profile")).toMatchObject({ exitCode: 0 });
+        expect(await run(cwd, "./main")).toMatchObject({ exitCode: 0 });
+      }
+      const more = flags.startsWith("--sealed") ? flags.split(" ") : [];
+      expect(await run(cwd, ...command, ...without, ...more)).toMatchObject({ exitCode: 0 });
+
+      const { IMAGE, CODE } = (await import("../src/runtime")).RUNTIME;
+      async function adviceOf(...args: string[]) {
+        const expected = await run(cwd, bunExe(), "main.mjs", ...args);
+        expect(await run(cwd, "./main", ...args)).toEqual({ ...expected, exitCode: 0 });
+        const mappings = Array.from(
+          readFileSync(join(cwd, "smaps"), "latin1").matchAll(/^(\w+)-\w+ .*\/main$[^]*?^VmFlags:(.*)/gm),
+          ([, from, flags]) => ({ from: parseInt(from, 16), flags }),
+        );
+        return {
+          byPage: mappings.some(({ from, flags }) => from === IMAGE && flags.includes(" rr")),
+          inPieces: mappings.some(({ from, flags }) => from >= CODE && flags.includes(" dd")),
+        };
+      }
+      for (const args of [[], ["node:punycode"]]) {
+        const isSparing = evict(join(cwd, "main")) && !flags.includes("pages");
+        expect(await adviceOf(...args)).toEqual({ byPage: isSparing, inPieces: isSparing });
+        expect(await adviceOf(...args)).toEqual({ byPage: false, inPieces: false });
+      }
+    },
+  );
 
   test("have the moves in front of like calls once", async () => {
     let seed = 1;

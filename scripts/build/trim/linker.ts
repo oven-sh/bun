@@ -82,5 +82,7 @@ export interface LinkerFormat extends OutputPolicy {
   // Adds the new names to `order`. Returns original path → edited copy.
   nameUnnamedSections(order: SectionOrder, writable: string[]): Map<string, string>;
   writeTable(table: Buffer): void;
+  // ELF: tells the executable where its clusters are.
+  writeClusters?(graph: SectionGraph): void;
   tidyUp(): void;
 }

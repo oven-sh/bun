@@ -40,8 +40,8 @@ static int open_watcher(void) {
   return close(fd), kept;
 }
 // Into mappings of that size, by an advice that makes no difference to a file.
-static void cut(u64 from, u64 to, u64 size, u64 shift) {
-  for (u64 at = (from & -size) + shift; at < to; at += 2 * size) advise_pages(std::max(at, from), std::min(at + size, to), MADV_NOHUGEPAGE);
+static void cut(u64 from, u64 to, u64 size, u64 shift, int advice = MADV_NOHUGEPAGE) {
+  for (u64 at = (from & -size) + shift; at < to; at += 2 * size) advise_pages(std::max(at, from), std::min(at + size, to), advice);
 }
 // A folio is only mapped whole if it fits in a mapping, and the kernel reads no code past the end of one.
 static void map_sparsely(u64 from, u64 to, u64 code_per_read = 0) {
@@ -73,8 +73,11 @@ static void plan_reads_of_bun(const char* path, u64 offset, B maps_by_page, B is
   plan_segments();
 }
 // Nothing waits for it. One call is only sure to read 128 KB.
+static void read_ahead(u64 from, u64 to) {
+  for (; from < to; from += 64 << 10) advise_pages(from, std::min(to, from + (64 << 10)), MADV_WILLNEED);
+}
 static void read_soon(u64 from, u64 to) {
-  for (; paging.is_cold && from < to; from += 64 << 10) advise_pages(from, std::min(to, from + (64 << 10)), MADV_WILLNEED);
+  if (paging.is_cold) read_ahead(from, to);
 }
 // Huge pages of code are much cheaper to map, if the file system has them. Without MADV_RANDOM, the kernel reads one more than it needs.
 // Returns what those cover.

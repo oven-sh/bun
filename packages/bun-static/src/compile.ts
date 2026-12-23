@@ -67,6 +67,7 @@ import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
 import {
   assembleUnlinked,
   fieldOf,
+  hasColdReads,
   HUGE_PAGE,
   imageOf,
   OUT_OF_TIME,
@@ -544,7 +545,7 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
     readSync(fd, bytes, 0, count, from),
     bytes
   );
-  const [elf, fields] = [read(0, 64), read(at + name.length, 40)];
+  const [elf, fields] = [read(0, 64), read(at + name.length, 48)];
   const headers = read(elf.readUInt32LE(32), 56 * elf.readUInt16LE(56));
   closeSync(fd);
   if (at < 0) throw new Error("the executable has no static tier");
@@ -562,10 +563,11 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   fields.writeBigUInt64LE(BigInt(size + padding.length));
   fields[8] = +hasPayload;
   fields[16] = fieldOf(image, "has_system") + +hasOptions;
+  fields[40] = +(hasColdReads(image) || !!(fieldOf(image, "reads") && fieldOf(image, "has_system")));
   function write(plansReads: number) {
     const fd = openSync(file, "r+");
     fields[24] = plansReads;
-    writeSync(fd, fields.fill(0, 32), 0, fields.length, at + name.length);
+    writeSync(fd, fields.fill(0, 32, 40), 0, fields.length, at + name.length);
     closeSync(fd);
   }
   // Planned reads take hundreds of mappings, and the evaluation of declarations would copy those for each of its processes.

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { ownFile } from "./home";
 import { chunksOf } from "./parts/chunks";
 import { TRAINING } from "./parts/profile";
+import { USUAL_RUNS } from "./parts/reads";
 import { SYSTEM_BODY, systemLibrary } from "./system";
 
 const LEAST_SHARE = 0.8;
@@ -36,7 +37,7 @@ function record(directory: string) {
   const [entry, program, recording, saved] = ["main.js", "main", "recording", "saved"].map(name =>
     join(directory, name),
   );
-  const files = readdirSync(ownFile("../bench/training"))
+  const files = readdirSync(ownFile("../bench/training"), { recursive: true, encoding: "utf8" })
     .filter(name => /(?<!^common)\.js$/.test(name))
     .sort();
   const pathOf = (name: string) => JSON.stringify(ownFile("../bench/training", name));
@@ -50,7 +51,7 @@ function record(directory: string) {
     if (!success) throw new Error(`${stderr}`);
   }
   build("--record", recording);
-  for (const name of files) {
+  for (const name of files.flatMap(name => Array(name.startsWith("usual/") ? USUAL_RUNS : 1).fill(name))) {
     const [cwd, env] = [mkdtempSync(join(directory, "run-")), { TRAINING: name, BUN_STATIC_STATS: "1" }];
     const { success, stderr } = Bun.spawnSync([program], { cwd, env, timeout: 300_000 });
     if (!success) throw new Error(`${name} has failed\n${stderr.subarray(-2000)}`);

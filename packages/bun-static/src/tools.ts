@@ -70,6 +70,7 @@ export type Sections = Record<"data" | "code" | "notes" | "quotes" | "frames", U
 export function imageOf(
   fields: Record<string, number>,
   { data, code, notes, kinds, live, quotes, source, frames }: Sections,
+  coldReads: number[] = [],
 ) {
   progress(`assembled ${code.length} bytes`);
   if (code.length > RUNTIME.CARDS - RUNTIME.CODE) throw new Error("unsupported: this much machine code");
@@ -91,12 +92,15 @@ export function imageOf(
     frames: notes.length + table.length + quotes.length + source.bytes.length,
   };
   const head = Buffer.alloc(RUNTIME.SEGMENT);
-  PROGRAM_FIELDS.forEach((name, n) => head.writeUInt32LE(header[name] ?? 0, RUNTIME.HEADER_OFFSET + 4 * n));
+  const words = [...PROGRAM_FIELDS.map(name => header[name] ?? 0), ...coldReads];
+  words.forEach((word, n) => head.writeUInt32LE(word, RUNTIME.HEADER_OFFSET + 4 * n));
   return [head, data, code, notes, table, quotes, source.bytes, frames] as const;
 }
 export type ImageBytes = ReturnType<typeof imageOf>;
 export const fieldOf = ([head]: ImageBytes, name: string) =>
   head.readUInt32LE(RUNTIME.HEADER_OFFSET + 4 * PROGRAM_FIELDS.indexOf(name));
+export const hasColdReads = ([head]: ImageBytes) =>
+  !!head.readBigUInt64LE(RUNTIME.HEADER_OFFSET + 4 * PROGRAM_FIELDS.length);
 export function writeSymbols(directory: string, symbols: (readonly [number, string])[], size: number) {
   const lines = symbols.map(
     ([at, name], n) =>

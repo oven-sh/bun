@@ -9,11 +9,12 @@ import {
   statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { BuildError } from "../error.ts";
 import { isElfObject } from "./binary-reader.ts";
-import { placeInClusters, type Place } from "./clusters.ts";
+import { placeInClusters, rangesOfClusters, rangesSection, type Place } from "./clusters.ts";
 import { openElf } from "./elf-file.ts";
 import { readElfGraph } from "./elf-graph.ts";
 import { nameSections, splitMergeableSections } from "./elf-object-editor.ts";
@@ -222,6 +223,21 @@ export function elf(linker: Linker): LinkerFormat {
       try {
         const room = file.sections.find(section => section.name === trimTableSection);
         writeTableIntoSection(file.fd, table, output, trimTableSection, room);
+      } finally {
+        closeSync(file.fd);
+      }
+    },
+    writeClusters(graph) {
+      const node = graph.section.indexOf(rangesSection);
+      if (node < 0) return;
+      const ranges = rangesOfClusters(graph, commandOrder, { isCode, isMovable });
+      if (graph.size[node] !== ranges.byteLength) {
+        throw new BuildError(`section ${rangesSection} has ${graph.size[node]} bytes instead of ${ranges.byteLength}`);
+      }
+      const file = openElf(resolve(output), "r+")!;
+      try {
+        const { address, offset } = file.sections.find(({ name }) => name === graph.output[node])!;
+        writeSync(file.fd, ranges, 0, ranges.byteLength, offset + graph.address[node]! - address);
       } finally {
         closeSync(file.fd);
       }

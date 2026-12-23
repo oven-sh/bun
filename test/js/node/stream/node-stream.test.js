@@ -2282,3 +2282,33 @@ it("Readable.fromWeb's native source accepts pull(view) without the flags array"
     delete Object.prototype.setFlowing;
   }
 });
+
+// ref() and unref() of a native stream set the one flag of its reader. They are not counted, and they return the stream.
+it("Readable.fromWeb() of a subprocess pipe does not hold the event loop after ref(), ref(), unref()", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const child = Bun.spawn({
+         cmd: [process.execPath, "-e", 'process.stdout.write("hello"); process.stdin.resume();'],
+         stdin: "pipe",
+         stdout: "pipe",
+         stderr: "inherit",
+       });
+       child.unref();
+       // Only a parent that wrongly stays alive reaches this. The test has timed out by then, and nothing else ends the pair.
+       setTimeout(() => process.exit(1), 10_000).unref();
+       const readable = require("node:stream").Readable.fromWeb(child.stdout);
+       readable.ref();
+       readable.once("data", chunk => {
+         readable.ref();
+         console.log("data " + chunk, readable.unref() === readable);
+       });`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "data hello true\n", stderr: "", exitCode: 0 });
+});

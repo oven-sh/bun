@@ -202,7 +202,7 @@ function missingExportError(importer: Id, dep: Id, name: string) {
 }
 
 /** The error for the first import of the code that `id` has now that names an export its module cannot have. */
-function findLinkError(id: Id, only?: Id): SyntaxError | undefined {
+function findLinkError(id: Id): SyntaxError | undefined {
   const unloaded = unloadedModuleRegistry[id];
   if (!Array.isArray(unloaded)) return;
   const deps = unloaded[ESMProps.imports];
@@ -210,7 +210,7 @@ function findLinkError(id: Id, only?: Id): SyntaxError | undefined {
     const dep = deps[i] as Id;
     const namesEnd = i + 2 + (deps[i + 1] as number);
     const unloadedDep = unloadedModuleRegistry[dep];
-    if (Array.isArray(unloadedDep) && (only === undefined || dep === only)) {
+    if (Array.isArray(unloadedDep)) {
       const missing = findMissingExport(unloadedDep, dep, deps, i + 2, namesEnd);
       if (missing !== undefined) return missingExportError(id, dep, missing);
     }
@@ -515,7 +515,11 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
   let mod = registry.get(id);
   if (mod) {
     const { state } = mod;
-    if (state === State.Error) throw mod.failure;
+    if (state === State.Error) {
+      // The hot update that repairs the module has to find the modules that got this error.
+      if (importer) mod.importers.add(importer);
+      throw mod.failure;
+    }
     if (state === State.Stale) {
       mod.state = State.Pending;
       mod.generation++;
@@ -577,7 +581,11 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
   let mod = registry.get(id)!;
   if (mod) {
     const { state } = mod;
-    if (state === State.Error) throw mod.failure;
+    if (state === State.Error) {
+      // The hot update that repairs the module has to find the modules that got this error.
+      if (importer) mod.importers.add(importer);
+      throw mod.failure;
+    }
     if (state === State.Stale) {
       mod.state = State.Pending;
       mod.generation++;
@@ -1457,10 +1465,8 @@ function sameNames(a: string[], b: string[]) {
 interface LinkChanges {
   /** Loaded modules whose export names change, and the modules that forward those names with `export *`. */
   sources: Set<HMRModule> | undefined;
-  /** Pairs of an importer that did not load and a source that lacked a name that the importer imports from it. */
-  unlinked: HMRModule[];
-  /** Modules of the update that did not load for a name that one of their imports lacked. */
-  resaved: HMRModule[] | undefined;
+  /** The modules that did not load and whose code does not link, each with the message of its error. */
+  unlinked: Map<HMRModule, string> | undefined;
 }
 
 /**
@@ -1469,11 +1475,12 @@ interface LinkChanges {
  */
 function findLinkChanges(modules: Record<Id, UnloadedModule>): LinkChanges | undefined {
   let sources: Set<HMRModule> | undefined;
-  let resaved: HMRModule[] | undefined;
   let changed = false;
+  // The update can let a module link that did not: it has other names, or other code for that module.
+  let canRepair = false;
   for (const id in modules) {
     const mod = registry.get(id);
-    if (mod && mod.state === State.Stale && mod.importers.size > 0 && findLinkError(id)) (resaved ??= []).push(mod);
+    if (mod && mod.state === State.Stale) canRepair = true;
     const before: UnloadedModule | undefined = unloadedModuleRegistry[id];
     const after = modules[id];
     const wasEsm = Array.isArray(before);
@@ -1487,21 +1494,23 @@ function findLinkChanges(modules: Record<Id, UnloadedModule>): LinkChanges | und
     ) {
       continue;
     }
-    changed = true;
+    canRepair = changed = true;
     if (mod && mod.importers.size > 0) (sources ??= new Set()).add(mod);
   }
-  const unlinked: HMRModule[] = [];
-  if (sources) {
-    // The set grows while the loop runs.
-    for (const source of sources) {
-      findStarImporters(source, sources);
-      for (const importer of source.importers) {
-        if (importer.state === State.Stale && findLinkError(importer.id, source.id)) unlinked.push(importer, source);
-      }
+  // The set grows while the loop runs.
+  if (sources) for (const source of sources) findStarImporters(source, sources);
+  let unlinked: Map<HMRModule, string> | undefined;
+  if (canRepair) {
+    // Not by the importers of a module: the loader stops at the first import that does not link, and a module
+    // that did not load is no `export *` importer yet.
+    for (const mod of registry.values()) {
+      if (mod.state !== State.Stale) continue;
+      const error = findLinkError(mod.id);
+      if (error) (unlinked ??= new Map()).set(mod, error.message);
     }
   }
   if (changed) staticExports.clear();
-  return sources || resaved ? { sources, unlinked, resaved } : undefined;
+  return sources || unlinked ? { sources, unlinked } : undefined;
 }
 
 /**
@@ -1509,7 +1518,7 @@ function findLinkChanges(modules: Record<Id, UnloadedModule>): LinkChanges | und
  * modules that accept it. Returns the modules that have the result of an earlier load and that the update does not
  * run, where the update changes whether a module below them links.
  */
-function findOutdatedModules({ sources, unlinked, resaved }: LinkChanges, reloads: Set<HMRModule>): HMRModule[] {
+function findOutdatedModules({ sources, unlinked }: LinkChanges, reloads: Set<HMRModule>): HMRModule[] {
   const outdated: HMRModule[] = [];
   if (sources) {
     // An importer that ran and names an export that is gone. A module above it that the update runs does not load.
@@ -1522,19 +1531,23 @@ function findOutdatedModules({ sources, unlinked, resaved }: LinkChanges, reload
     }
     findRanAbove(broken, reloads, false, outdated);
   }
-  // A module that did not load for a name that its import has now, or that the update gives other code.
-  const repaired: HMRModule[] = resaved ?? [];
-  for (let i = 0; i < unlinked.length; i += 2) {
-    if (!findLinkError(unlinked[i].id, unlinked[i + 1].id)) repaired.push(unlinked[i]);
+  if (unlinked) {
+    // A module that did not load and that links now, or that fails for another import now.
+    const repaired: HMRModule[] = [];
+    for (const [mod, message] of unlinked) {
+      if (findLinkError(mod.id)?.message !== message) repaired.push(mod);
+    }
+    findRanAbove(repaired, reloads, true, outdated);
   }
-  findRanAbove(repaired, reloads, true, outdated);
   return outdated;
 }
 
 /**
  * Adds to `found` the modules of `from` and above that ran or have an error, without the ones that the update runs.
  * `stopsAtAccepting`: a module that the update runs and that ran before accepts the update for the modules above
- * it. `importers` also has the modules that imported a module once, so this can find more than is needed.
+ * it. A module with an accept callback for another module does not: the update does not run it, so it keeps what
+ * it did about the error. `importers` also has the modules that imported a module once, so this can find more
+ * than is needed.
  */
 function findRanAbove(from: HMRModule[], reloads: Set<HMRModule>, stopsAtAccepting: boolean, found: HMRModule[]) {
   const above = new Set(from);
@@ -1542,8 +1555,13 @@ function findRanAbove(from: HMRModule[], reloads: Set<HMRModule>, stopsAtAccepti
     const { state } = it;
     if (reloads.has(it)) {
       if (stopsAtAccepting && state !== State.Stale && state !== State.Error) continue;
-    } else if (state === State.Loaded || state === State.Error) {
-      // A module in `State.Error` can have the error of an `import()` or a `require()` of a module below it.
+    } else if (
+      state === State.Loaded ||
+      // It can have the error of an `import()` or a `require()` of a module below it.
+      state === State.Error ||
+      // The server leaves a module in a top-level await as it is. In the browser the page loads again for it.
+      (side === "client" && state === State.Evaluating)
+    ) {
       found.push(it);
     }
     for (const importer of it.importers) above.add(importer);

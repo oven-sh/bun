@@ -1845,6 +1845,129 @@ devTest("a save of a module that did not link loads the page again if a module b
   },
 });
 
+// The second route gets the error that `mid.ts` kept, and the loader does not load `mid.ts` again for it.
+devTest("server: each route that got the kept error of a module runs again when a save adds the export", {
+  framework: minimalFramework,
+  files: {
+    "lib.ts": `export const a = "a";`,
+    "part.ts": `
+      import { a, b } from "./lib";
+      export const text = () => a + b;
+    `,
+    "mid.ts": `
+      const { text } = await import("./part");
+      export { text };
+    `,
+    "routes/index.ts": `
+      const { text } = await import("../mid");
+      export default () => new Response("index " + text());
+    `,
+    "routes/other.ts": `
+      const { text } = await import("../mid");
+      export default () => new Response("other " + text());
+    `,
+  },
+  async test(dev) {
+    expect((await dev.fetch("/")).status).toBe(500);
+    expect((await dev.fetch("/other")).status).toBe(500);
+    await dev.write("lib.ts", `export const a = "a"; export const b = "b";`);
+    await dev.fetch("/other").equals("other ab");
+    await dev.fetch("/").equals("index ab");
+  },
+});
+
+// `barrel.ts` did not load, so the loader does not know it as a module that forwards the names of `lib.ts`.
+devTest(
+  "server: a route that fails for an import() of a cycle runs again when a save adds the export to an `export *` source",
+  {
+    framework: minimalFramework,
+    files: {
+      "lib.ts": `export const present = 1;`,
+      "barrel.ts": `export * from "./lib";`,
+      "a.ts": `
+      import { fromB } from "./b";
+      import { c } from "./c";
+      export const name = () => "a";
+      export const text = () => fromB() + c;
+    `,
+      "b.ts": `
+      import { name } from "./a";
+      export const fromB = () => "b sees " + name();
+    `,
+      "c.ts": `
+      import { missing } from "./barrel";
+      export const c = " c " + missing;
+    `,
+      "routes/index.ts": `
+      const { text } = await import("../a");
+      export default () => new Response(text());
+    `,
+    },
+    async test(dev) {
+      expect((await dev.fetch("/")).status).toBe(500);
+      await dev.output.waitForLine(/No matching export in "barrel\.ts" for import "missing" \(imported by "c\.ts"\)/);
+      await dev.write("lib.ts", `export const present = 1; export const missing = "m";`);
+      await dev.fetch("/").equals("b sees a c m");
+    },
+  },
+);
+
+// `app.js` has an accept callback for `lib.js`. The update calls it and does not run `app.js`, which has the
+// fallback for `part.js`.
+devTest("a hot update that adds a missing export loads the page again for a module with an accept callback", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `export const a = "Apple";`,
+    "part.js": `
+      import { a, b } from "./lib.js";
+      export const text = a + b;
+    `,
+    "app.js": `
+      import { a } from "./lib.js";
+      import.meta.hot.accept("./lib.js", () => console.log("accepted"));
+      try {
+        console.log("loaded " + (await import("./part.js")).text);
+      } catch (error) {
+        console.log("caught " + error.message);
+      }
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`caught No matching export in "lib.js" for import "b" (imported by "part.js")`);
+    await c.expectReload(async () => {
+      await dev.write("lib.js", `export const a = "Apple"; export const b = "Banana";`);
+    });
+    await c.expectMessage("loaded AppleBanana");
+  },
+});
+
+// `lib.js` accepts the update, and `app.js` is in its top-level await. Nothing runs `app.js` again.
+devTest("a hot update that removes an export loads the page again for an importer in a top-level await", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["app.js"] }),
+    "lib.js": `
+      export const a = "Apple";
+      export const b = "Banana";
+      import.meta.hot.accept();
+    `,
+    "app.js": `
+      import { a, b } from "./lib.js";
+      console.log("app waits");
+      await new Promise(resolve => (globalThis.release = resolve));
+      console.log("app " + a + b);
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/", { errors: [] });
+    await c.expectMessage("app waits");
+    await c.expectReload(async () => {
+      await dev.write("lib.js", `export const a = "Apple"; import.meta.hot.accept();`, { errors: null });
+    });
+    await c.expectErrorOverlay([noExport("lib.js", "b", "app.js")]);
+  },
+});
+
 // The loader stops at the first import that does not link, so it did not ask for `other.ts` yet.
 devTest("server: a route above a module with two imports that do not link runs again after a save for each", {
   framework: minimalFramework,

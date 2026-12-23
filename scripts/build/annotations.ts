@@ -111,7 +111,7 @@ export function formatAnnotationToHtml(annotation: Annotation): string {
     html += " - ";
   }
 
-  html += title;
+  html += escapeHtml(title);
 
   const buildLabel = getBuildLabel();
   if (buildLabel) {
@@ -209,16 +209,18 @@ export function parseAnnotations(content: string): AnnotationResult {
     // e.g. error[E0308]: mismatched types
     //        --> src/http/lib.rs:553:5
     // The header line carries the level + (optional) code; the location
-    // arrives on the following `-->` line (absent for diagnostics without a
-    // span, e.g. "error: linking with `cc` failed"). The body runs until the
-    // blank line rustc emits after every diagnostic, so the annotation
-    // contains the rendered span + help/note lines; the cap is only a guard
-    // against output that never has one.
+    // arrives on the `-->` line behind the message, which can have more lines
+    // (absent for diagnostics without a span, e.g. "error: linking with `cc`
+    // failed"). The body runs until the blank line rustc emits after every
+    // diagnostic, so the annotation contains the rendered span + help/note
+    // lines; the cap is only a guard against output that never has one.
     const rustHeader = line.match(/^(error|warning)(\[[A-Z0-9]+\])?: (.+)$/);
-    if (rustHeader && !/\b(generated|emitted)\b/.test(line) /* "warning: 3 warnings emitted" */) {
+    // Not the lines that count: "warning: 3 warnings emitted", "warning: `bun_http` (lib) generated 1 warning".
+    if (rustHeader && !/\b(?:generated \d+ warnings?(?: \(.*\))?|\d+ warnings? emitted)$/.test(line)) {
       const [, level, code, title] = rustHeader;
       const { lines: body } = readUntil(/^$/, 30);
-      const locMatch = stripAnsi(body[0] ?? "").match(/-->\s+(.+?):(\d+):(\d+)/);
+      const afterMessage = body.map(stripAnsi).find(next => /^\s*(?:-->|\d*\s*\||=|note\b|help\b)/.test(next));
+      const locMatch = afterMessage?.match(/^\s*-->\s+(.+?):(\d+):(\d+)/);
       const annotation = parseAnnotation({
         source: "rustc",
         level,

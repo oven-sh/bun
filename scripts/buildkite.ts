@@ -617,6 +617,7 @@ interface BuildkiteAnnotation {
   append?: boolean;
 }
 
+/** Whether the agent took the annotation: not where there is no agent, and not after the second attempt failed too. */
 export function reportAnnotationToBuildkite({
   context,
   label,
@@ -624,9 +625,9 @@ export function reportAnnotationToBuildkite({
   style = "error",
   priority = 3,
   append = true,
-}: BuildkiteAnnotation): void {
+}: BuildkiteAnnotation): boolean {
   if (!isBuildkite) {
-    return;
+    return false;
   }
   // BuildKite rejects annotation contexts > 100 chars (`400 Bad Request: This
   // context is too long`). rustc diagnostic titles routinely exceed that and
@@ -653,7 +654,7 @@ export function reportAnnotationToBuildkite({
       },
     );
     if (status === 0) {
-      return;
+      return true;
     }
     const cause = error?.message || signal || (status == null ? "timed out" : `exit code ${status}`);
     if (attempt === 1) {
@@ -665,6 +666,7 @@ export function reportAnnotationToBuildkite({
     console.error(`buildkite-agent annotate failed for '${label}' after retry (${cause}), giving up`);
     if (stderr) console.error(stderr);
   }
+  return false;
 }
 
 /**

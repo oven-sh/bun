@@ -21,13 +21,26 @@
  * Bun's library or much of it. This step has the processors for them, and no shard of the tests waits for it.
  *
  * Windows has a list of its own, which needs neither.
+ *
+ * On Buildkite a test program that fails is an annotation of the build, under its name, with the end of what it
+ * printed, and so is an error of rustc in the test build (scripts/rust-test-report.ts). The job is then marked as
+ * reported, if the agent took each of them. A test build that fails with no error of rustc, a run with arguments and
+ * whatever else ends the script are left to .buildkite/hooks/pre-exit.
  */
 
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { readdirSync } from "node:fs";
-import { delimiter, dirname, join, relative, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { isBuildkite } from "./buildkite.ts";
+import { formatAnnotationToHtml } from "./build/annotations.ts";
+import { isBuildkite, markBuildkiteStepReported, reportAnnotationToBuildkite } from "./buildkite.ts";
+import {
+  buildErrors,
+  failedProgram,
+  readerOfCargoMessages,
+  type BuildError,
+  type TestExecutable,
+} from "./rust-test-report.ts";
 
 const repo = resolve(import.meta.dirname, "..");
 const isWindows = process.platform === "win32";
@@ -117,6 +130,8 @@ if (process.env.CI && !isWindows && !bunUnderTest) {
 interface TestProgram {
   name: string;
   status: number | NodeJS.Signals | null;
+  /** Of one that failed: what it printed, for the report. */
+  output?: Buffer;
 }
 
 /** What it prints is shown when it ends. */
@@ -131,14 +146,15 @@ function start(name: string, command: string, args: string[], options: { cwd: st
     program.on("error", error => {
       running.delete(program);
       console.error(`\x1b[31m[test]\x1b[0m ${name}: ${error.message}`);
-      done({ name, status: 1 });
+      done({ name, status: 1, output: Buffer.from(error.message) });
     });
     program.on("close", (code, signal) => {
       running.delete(program);
       const seconds = ((performance.now() - started) / 1000).toFixed(1);
       console.log(`\x1b[36m[test]\x1b[0m ${name} (${seconds} s)`);
-      process.stdout.write(Buffer.concat(output));
-      done({ name, status: code ?? signal });
+      const printed = Buffer.concat(output);
+      process.stdout.write(printed);
+      done({ name, status: code ?? signal, ...(code !== 0 && { output: printed }) });
     });
   });
 }
@@ -189,9 +205,8 @@ const env = {
   [flagsOfHost]: "-Cforce-frame-pointers=yes -Zthreads=8",
 };
 
-if (extraArgs.length || isWindows) {
-  const args = extraArgs.length ? extraArgs : ["--lib", ...windowsCrates.flatMap(crate => ["-p", crate])];
-  await run("cargo", ["test", "--no-fail-fast", ...args], env);
+if (extraArgs.length) {
+  await run("cargo", ["test", "--no-fail-fast", ...extraArgs], env);
   process.exit(0);
 }
 
@@ -223,9 +238,9 @@ const libraryFolders = [
 ];
 
 /** As `cargo test` starts it: in the folder of its package, with the libraries of the toolchain in reach. */
-function startProgram(executable: string, manifestPath: string, target: string) {
+function startProgram({ name, executable, manifestPath }: TestExecutable) {
   const cwd = dirname(manifestPath);
-  return start(`${relative(repo, cwd)} ${target}`, executable, programArgs, {
+  return start(name, executable, programArgs, {
     cwd,
     env: {
       ...env,
@@ -236,22 +251,48 @@ function startProgram(executable: string, manifestPath: string, target: string) 
   });
 }
 
-const buildArgs = ["test", "--no-run", "--no-fail-fast", "--message-format=json-render-diagnostics"];
-buildArgs.push(...crates.flatMap(crate => ["-p", crate]));
+/**
+ * An annotation of the build for each failed program, as scripts/runner.node.ts has one for a failed test file, and
+ * for each error of rustc in a test build that failed, as scripts/build/ci.ts has one for an error of a build.
+ *
+ * The job is marked, and .buildkite/hooks/pre-exit then adds nothing, when the agent took each annotation, there was
+ * one, and a test build that failed has an error of rustc. A build that a build script or a signal ended has none, and
+ * that job is left to the hook.
+ */
+function report(failed: TestProgram[], errorsOfFailedBuild: BuildError[] | undefined) {
+  const errors = buildErrors(errorsOfFailedBuild ?? []);
+  const programs = failed.map(({ output, ...program }) => failedProgram({ ...program, output: `${output ?? ""}` }));
+  // It ends at the first one that the agent does not take.
+  const isEachTaken = [...errors, ...programs].every(({ context, annotation, priority }) =>
+    reportAnnotationToBuildkite({ label: context, content: formatAnnotationToHtml(annotation), priority }),
+  );
+  if (isEachTaken && errors.length + programs.length && (!errorsOfFailedBuild || errors.length)) {
+    markBuildkiteStepReported();
+  }
+}
+
+// The report reads rustc's diagnostics as records, and this script prints them. Where nothing reports, cargo prints
+// them itself, between the lines of its progress.
+const messageFormat = isBuildkite ? "json-diagnostic-rendered-ansi" : "json-render-diagnostics";
+const buildArgs = ["test", "--no-run", "--no-fail-fast", `--message-format=${messageFormat}`];
+// Of `windowsCrates` only the tests in the libraries run, and no example of the documentation.
+buildArgs.push(
+  ...(isWindows ? ["--lib"] : []),
+  ...(isWindows ? windowsCrates : crates).flatMap(crate => ["-p", crate]),
+);
 console.log(`\x1b[36m[test]\x1b[0m cargo ${buildArgs.join(" ")}`);
 const build = spawn("cargo", buildArgs, { cwd: repo, env, stdio: ["ignore", "pipe", "inherit"] });
 const built = new Promise<number | NodeJS.Signals | null>(done =>
   build.on("close", (code, signal) => done(code ?? signal)),
 );
+const messages = readerOfCargoMessages(repo);
 for await (const line of createInterface({ input: build.stdout })) {
-  if (!line.startsWith("{")) continue;
-  const message = JSON.parse(line);
-  if (message.reason === "compiler-artifact" && message.profile.test && message.executable) {
-    programs.push(startProgram(message.executable, message.manifest_path, message.target.name));
-  }
+  const { program, text } = messages.read(line);
+  if (program) programs.push(startProgram(program));
+  if (text) process.stderr.write(text);
 }
 const buildStatus = await built;
-if (buildStatus === 0) {
+if (buildStatus === 0 && !isWindows) {
   const args = ["test", "--doc", ...cratesWithExamples.flatMap(crate => ["-p", crate])];
   programs.push(start(`cargo ${args.join(" ")}`, "cargo", args, { cwd: repo, env }));
 }
@@ -263,4 +304,11 @@ if (buildStatus !== 0) {
   console.error(`\x1b[31m[test]\x1b[0m cargo ended with ${buildStatus}`);
 }
 console.log(`\x1b[36m[test]\x1b[0m ${programs.length - failed.length} of ${programs.length} test programs pass`);
+if (isBuildkite && (failed.length || buildStatus !== 0)) {
+  try {
+    report(failed, buildStatus === 0 ? undefined : messages.errors);
+  } catch (error) {
+    console.error(error);
+  }
+}
 process.exit(failed.length || buildStatus !== 0 ? 1 : 0);

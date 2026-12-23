@@ -447,13 +447,17 @@ static u64 bytes_behind(JSObject* o) {
   if (o->type() <= JSC::LastJSCObjectType) return 0;
   return std::max(o->estimatedSizeInBytes(BRIDGE.realm->vm()), Bun__StaticWeb__contentSize(JSValue::encode(o)));
 }
-INLINE u64 host_weight(u64 id) { return WRAPPER_BYTES / 4 + BRIDGE.sizes[id] / 16 + BRIDGE.watched_ids.get(id) * WRAPPER_BYTES / 2; }
+// In place of an access, for a small view among very many handles. It is hardly ever part of a cycle, so it is no reason to look for those.
+constexpr u8 CRUMB = 255;
+INLINE B is_crumb(u64 id) { return BRIDGE.accesses[id] == CRUMB; }
+INLINE u64 host_weight(u64 id) { return (is_crumb(id) ? 0 : WRAPPER_BYTES / 4) + BRIDGE.sizes[id] / 16 + BRIDGE.watched_ids.get(id) * WRAPPER_BYTES / 2; }
 static i32 host_id(JSObject* o) {
   if (i32 known = BRIDGE.hosts.id_of(o)) return known;
   if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.add_slot(), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
   i32 id = BRIDGE.free_ids.takeLast();
   BRIDGE.hosts.set(id, o), BRIDGE.accesses[id] = 0;
   u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
+  if (UNLIKELY(BRIDGE.hosts.size() - BRIDGE.free_ids.size() > (STRESSING ? 64 : 1 << 16)) && o->type() == JSC::Uint8ArrayType && size <= Hosts::MAX_PARKED) BRIDGE.accesses[id] = CRUMB;
   BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
   return id;
 }
@@ -1709,9 +1713,9 @@ static i64 host_collected(void) {
   }
   return 0;
 }
-// A form may have got files since it arrived. A loop over a long one causes many sweeps, so only its end counts.
+// A form may have got files since it arrived. A loop over a long one causes many sweeps, so only its end counts, and only now and then.
 static void measure_again(JSObject* o, u64 id) {
-  if (o->type() <= JSC::LastJSCObjectType) return;
+  if (is_crumb(id) || o->type() <= JSC::LastJSCObjectType || (BRIDGE.sizes[id] > 4 << 20 && collections % 17)) return;
   u32 size = std::clamp<u64>(Bun__StaticWeb__contentSize(JSValue::encode(o), 4096), BRIDGE.sizes[id], UINT32_MAX);
   BRIDGE.weight -= host_weight(id);
   BRIDGE.held_bytes += size - std::exchange(BRIDGE.sizes[id], size);
@@ -1732,7 +1736,7 @@ static B host_is_traced(u64 id, u64 count) {
   NO_ROOT B is_short;
   if (std::exchange(asked_in, BRIDGE.turns) != BRIDGE.turns) is_short = count > 1 << 16 && is_much(64 * count);
   if (BRIDGE.hosts[id].is_parked()) return false;
-  JSObject* o = is_short ? BRIDGE.hosts[id].get() : nullptr;
+  JSObject* o = is_short || is_crumb(id) ? BRIDGE.hosts[id].get() : nullptr;
   if (!o || o->structure()->outOfLineSize()) return true;
   if (JSC::isTypedArrayType(o->type())) return false;
   if (!JSC::isJSArray(o) || !BRIDGE.realm->isOriginalArrayStructure(o->structure()) || o->getArrayLength() > 16) return true;

@@ -252,7 +252,7 @@ static f64 host_access_as(u64 access, u64 id, f64 a, f64 b, u64 truths) {
 // The same for a function of the engine.
 static f64 host_access(u64 function, u64 id, f64 a, f64 b, u64 truths) {
   JSObject* o = BRIDGE.hosts[id].get();
-  if (!o || (o->type() != JSC::DataViewType && o->type() != JSC::Uint8ArrayType)) return NAN;
+  if (!o || (o->type() != JSC::DataViewType && o->type() != JSC::Uint8ArrayType) || is_crumb(function)) return NAN;
   u8& access = BRIDGE.accesses[function];
   return host_access_as(access = access ?: access_of(BRIDGE.hosts[function].get(), o), id, a, b, truths);
 }

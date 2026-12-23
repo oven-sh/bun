@@ -201,3 +201,8 @@ check("the length of three numbers rounds each product", () =>
     .flatMap((x, _, all) => all.map(y => [Math.hypot(x, y, one), Math.hypot(x * one, x, y)].join()))
     .join(),
 );
+check("matchAll from far behind the end", () => {
+  const pattern = /./g;
+  for (const index of [2 ** 31, 2 ** 32, Infinity])
+    ((pattern.lastIndex = index * one), step([..."ab".matchAll(pattern)].length));
+});

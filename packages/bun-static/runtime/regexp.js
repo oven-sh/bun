@@ -1085,7 +1085,7 @@ implement(String.prototype, {
     const re = toRegExp(target, "g");
     if (!re.$$pattern.global)
       throwTypeError("String.prototype.matchAll argument must not be a non-global regular expression");
-    const from = $max(indexOf(re.$$lastIndex), 0);
+    const from = $min($max(indexOf(re.$$lastIndex), 0), UNBOUNDED);
     needRoomToRead(s);
     return new MatchSteps(re.$$pattern, s, from && re.$$pattern.unicode && splitsPair(s, from) ? from - 1 : from);
   },

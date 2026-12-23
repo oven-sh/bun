@@ -21,6 +21,7 @@ use super::server_body::ServerInitContext;
 use super::web_socket_server_context::WebSocketServerContext;
 use super::{AnyRoute, AnyServer};
 use crate::generated_bindgen::server::{NodeHTTPServeOptions, ServeSwitches};
+use crate::removed_feature::throw_for_removed_feature;
 use crate::server::jsc::{JSGlobalObject, JSPropertyIterator, JSValue, JsResult, Strong};
 use bun_core::fmt as bun_fmt;
 pub(crate) use bun_options_types::schema::api::AllowedHosts;
@@ -1213,6 +1214,10 @@ impl ServerConfig {
         }
 
         if let Some(on_request_) = arg.get_truthy(global, "onNodeHTTPRequest")? {
+            // The build keeps the feature for every call whose options it reads. A call by a name from run time comes here without it.
+            if is_removed(Feature::NodeHttp) {
+                return Err(throw_for_removed_feature(global, Feature::NodeHttp));
+            }
             if !on_request_.is_callable() {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "Expected onNodeHTTPRequest to be a function",

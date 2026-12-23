@@ -168,6 +168,9 @@ if (!canTrim)
           [serves(""), "returned\n"],
           [serves("development: true, "), "returned\n"],
           [serves("http2: true, "), "threw ERR_FEATURE_REMOVED\n"],
+          [serves("onNodeHTTPRequest() {}, "), "threw ERR_FEATURE_REMOVED\n"],
+          // TLS stays for WebSocket, which the same text could name. So a server with `tls` comes as far as its key, which is none.
+          [serves('tls: { key: "x", cert: "y" }, '), "threw ERR_OSSL_PEM_NO_START_LINE\n"],
           // console.table is the engine's function, and what prints the table is Bun's.
           ["console.table([{ a: 1 }]);", "threw ERR_FEATURE_REMOVED\n"],
         ];

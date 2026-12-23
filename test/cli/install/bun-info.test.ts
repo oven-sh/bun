@@ -397,9 +397,9 @@ describe.concurrent("bun info", () => {
       const testDir = await setupTest();
       const { output, error, code } = await runCommand([bunExe(), "pm", "view", "@"], testDir, false);
 
-      expect(code).toBe(1);
-      expect(error).toContain("Method Not Allowed");
+      expect(error).toBe(`\n405 Method Not Allowed: ${server.url.href}@\n\n - GET is not allowed\n`);
       expect(output).toBe("");
+      expect(code).toBe(1);
     });
 
     it("should handle scoped packages", async () => {

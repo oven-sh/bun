@@ -786,6 +786,16 @@ describe.concurrent("a 404 from the registry", () => {
       () => Response.json({ error: "Not found" }, { status: 404 }),
       "\n - Not found\n",
     ],
+    [
+      "a body that explains it in `message`",
+      () => Response.json({ message: "no such package" }, { status: 404 }),
+      "\n - no such package\n",
+    ],
+    [
+      "a body with `error` and `message`",
+      () => Response.json({ message: "404 Not Found", error: "Not found" }, { status: 404 }),
+      "\n - Not found\n",
+    ],
     ["a body that is not JSON", () => new Response("<h1>Not Found</h1>", { status: 404 }), ""],
   ])("to the PUT, with %s, is not reported as a package that does not exist", async (_, notFound, registryError) => {
     // The package exists: a GET of the same URL is answered with 200.
@@ -881,6 +891,25 @@ describe.concurrent("a 404 from the registry", () => {
     expect(exitCode).toBe(1);
   });
 
+  test("prints the registry's error without the credentials that it quotes", async () => {
+    const token = "npm_" + Buffer.alloc(36, "a");
+    using mock = mockRegistry((_req, _recorded, mock) =>
+      Response.json(
+        { error: `PUT http://someuser:hunter2@localhost:${mock.port}${pathname} with ${token}: no access` },
+        { status: 404 },
+      ),
+    );
+    using dir = packageDir(mock);
+
+    const { err, exitCode } = await publish(env, String(dir));
+    expect(err).toBe(
+      `\n404 Not Found: http://localhost:${mock.port}${pathname}\n` +
+        `\n - PUT http://***@localhost:${mock.port}${pathname} with ***: no access\n` +
+        putRefused(mock.port),
+    );
+    expect(exitCode).toBe(1);
+  });
+
   test.each(unprintable)("prints %s in the registry's error escaped", async (_, raw, spelled) => {
     using mock = mockRegistry(() => Response.json({ error: `no${raw}pe` }, { status: 404 }));
     using dir = packageDir(mock);
@@ -891,6 +920,20 @@ describe.concurrent("a 404 from the registry", () => {
     );
     expect(exitCode).toBe(1);
   });
+});
+
+test.concurrent("a refusal that the registry explains in `message` is printed", async () => {
+  using mock = mockRegistry(() => Response.json({ message: "Please enable 2fa for your account" }, { status: 403 }));
+  using dir = tempDir("publish-403-message", {
+    "package.json": JSON.stringify({ name: "message-pkg", version: "1.0.0" }),
+    "bunfig.toml": mockBunfig(mock),
+  });
+
+  const { err, exitCode } = await publish(env, String(dir));
+  expect(err).toBe(
+    `\n403 Forbidden: http://localhost:${mock.port}/message-pkg\n\n - Please enable 2fa for your account\n`,
+  );
+  expect(exitCode).toBe(1);
 });
 
 describe.concurrent("can publish with only _auth from .npmrc", () => {

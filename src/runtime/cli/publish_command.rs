@@ -801,11 +801,13 @@ impl PublishCommand {
         let publish_req_body: &'static [u8] =
             crate::cli::cli_adopt(Self::construct_publish_request_body(manager, ctx));
 
+        // `--otp`
+        let configured_otp = Some(manager.options.publish_config.otp).filter(|otp| !otp.is_empty());
         let publish_headers = Self::construct_publish_headers(
             manager,
             registry,
             Some(publish_req_body.len()),
-            Some(manager.options.publish_config.otp).filter(|otp| !otp.is_empty()),
+            configured_otp,
         )?;
 
         let mut response_buf = MutableString::init(1024);
@@ -861,7 +863,7 @@ impl PublishCommand {
             Npm::response_error(
                 publish_url.href,
                 &res,
-                publish_request(false),
+                publish_request(configured_otp.is_some()),
                 &mut response_buf,
             )?;
         }

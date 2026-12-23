@@ -170,7 +170,7 @@ pub enum RegistryRequest<'a> {
         version: &'a [u8],
         /// The registry that the credentials are for.
         registry: &'a [u8],
-        /// The request carried a one-time password.
+        /// The request carried a one-time password in `npm-otp`.
         otp_sent: bool,
     },
     /// The `GET` of the manifest of `name`.
@@ -197,11 +197,13 @@ pub fn response_error(
             Err(_) => break 'message None,
         };
 
-        let error_expr = parsed.root.get(b"error");
-        let Some(error) = error_expr.as_ref().and_then(|e| e.as_utf8_string_literal()) else {
-            break 'message None;
-        };
-        Some(error.to_vec())
+        // Most registries explain a failure in `error`, some only in `message`.
+        [b"error".as_slice(), b"message"]
+            .into_iter()
+            .find_map(|key| {
+                let text = parsed.root.get(key)?.as_utf8_string_literal()?.to_vec();
+                (!text.is_empty()).then_some(text)
+            })
     };
 
     bun_core::pretty_errorln!(
@@ -227,7 +229,8 @@ pub fn response_error(
             bun_core::pretty_errorln!("\n - Received invalid OTP");
             Global::crash();
         }
-        bun_core::pretty_errorln!("\n - {}", bun_fmt::escape_control_chars(msg));
+        // The registry can quote the request, credentials included.
+        bun_core::pretty_errorln!("\n - {}", bun_fmt::for_terminal(bstr::BStr::new(msg)));
     }
 
     if res.status_code() == 404 {

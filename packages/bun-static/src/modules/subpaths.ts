@@ -33,9 +33,14 @@ export function subpathsOf(path: string, contents: Contents): string[] {
     }
   return [...new Set(names)].filter(name => {
     const file = resolveName(name, path);
-    return file && contents.has(file) && !contents.data?.has(file) && file === resolveName(name, path, true);
+    if (!file || !contents.has(file) || contents.data?.has(file) || mayBePartial(file, contents)) return false;
+    return file === resolveName(name, path, true);
   });
 }
+/** Of data, a statement may only take some members, and the rest is not for the executable. */
+const mayBePartial = (path: string, contents: Contents) =>
+  !/\.[cm]?[jt]sx?$/.test(path) &&
+  contents.values().some(list => list.some(({ file, kind }) => file === path && kind === "import-statement"));
 function importsIn(manifest: string) {
   try {
     return Object.entries(JSON.parse(manifest).imports);

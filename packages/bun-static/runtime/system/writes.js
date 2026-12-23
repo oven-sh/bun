@@ -102,7 +102,7 @@ function readsDestination(source, file) {
 function writeStream(to, body) {
   const { ERRORED, refusal } = require("./readable");
   const source = body.source();
-  source.feed?.showFailure?.();
+  source.origin?.showFailure();
   if (source.state === ERRORED) return Promise.reject(source.error);
   if (readsDestination(source, to.file)) {
     if (source.feed)

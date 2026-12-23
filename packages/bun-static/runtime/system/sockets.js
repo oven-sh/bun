@@ -219,6 +219,9 @@ class Connection {
   resume() {
     this.channel?.pause(false);
   }
+  readAfterReset() {
+    return this.channel.readAfterReset();
+  }
   hold(isHeld) {
     this.channel?.hold(isHeld);
     if (!this.channel) for (const channel of this.#attempts) channel.hold(isHeld);

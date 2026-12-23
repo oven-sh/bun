@@ -289,6 +289,7 @@ class Download {
   }
   /** A reader would first get what has arrived. */
   showFailure() {
+    this.#exchange.lookAhead();
     const { failure, plan } = this.#exchange;
     if (failure || plan.signal?.aborted) this.cancel(failure ? failure.error : plan.signal.reason);
   }
@@ -316,7 +317,7 @@ class Exchange {
   received = 0;
   source;
   decoder;
-  /** What was decoded before there was a reader. The decoder has more. */
+  /** What was decoded before a reader asked for it. */
   firstPiece;
   failure;
   /** What has the content, if that is for "leaveRoom". */
@@ -673,7 +674,7 @@ class Exchange {
       reason => feed.cancel(reason),
       0,
     );
-    this.source.feed = feed;
+    this.source.feed = this.source.origin = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => this.link?.socket.hold(!!this.upload);
     this.source.onWaitForEnd = () => this.link?.user === this && this.link.socket.hold(true);
@@ -792,7 +793,32 @@ class Exchange {
     }
     if (this.decoder.hasMore) return ((this.firstPiece = bytes), false);
     if (bytes.length) this.unread.push(bytes);
-    return (this.decoder.close(), true);
+    this.unreadSize = bytes.length;
+    this.coding = this.decoder = this.decoder.close();
+    return true;
+  }
+  /** Finds the failures that Bun has seen by now, since it decodes what arrives and watches a connection that it has paused. */
+  lookAhead() {
+    const [{ link }, context] = [this, $sys.context()];
+    if (link?.missed && !link.dozer)
+      while (this.link && (link.missed?.length || link.socket.readAfterReset())) if (link.missed) this.wake();
+    $sys.setContext(context);
+    if (!this.coding || this.failure || (this.stage === DONE && this.source.feed && this.decodeAhead())) return;
+    if (this.firstPiece?.length >= MAX_CHUNK || !(this.unreadSize || this.decoder?.hasMore)) return;
+    try {
+      const piece = this.takePiece();
+      if (piece.length) this.firstPiece = this.firstPiece ? joinOwned([this.firstPiece, piece]) : piece;
+    } catch {
+      this.fail(this.decodingError());
+    }
+  }
+  takePiece() {
+    let bytes;
+    if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
+    return this.coding ? this.decode(bytes) : bytes;
+  }
+  get hasUnread() {
+    return this.unreadSize > 0 || !!this.firstPiece || !!this.decoder?.hasMore;
   }
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
@@ -801,10 +827,9 @@ class Exchange {
     const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
     if (this.stage === DONE && source.accepts() && this.plan.signal?.aborted) return this.abort();
     try {
-      while (source.lock?.requests.length && (this.unreadSize || this.decoder?.hasMore)) {
-        let bytes;
-        if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
-        if (this.coding) [bytes, this.firstPiece] = [this.firstPiece ?? this.decode(bytes)];
+      while (source.lock?.requests.length && this.hasUnread) {
+        const bytes = this.firstPiece ?? this.takePiece();
+        this.firstPiece = undefined;
         if (bytes.length) source.enqueue(bytes);
       }
       if (this.stage === DONE && !this.unreadSize && !this.failure) this.decoder?.checkRest();
@@ -812,7 +837,7 @@ class Exchange {
       return this.fail(this.decodingError(), true);
     }
     if (link?.user === this) link.socket.hold(!!source.lock || !!this.upload);
-    if (this.unreadSize || this.decoder?.hasMore || !source.accepts()) return;
+    if (this.hasUnread || !source.accepts()) return;
     if (this.stage === DONE) {
       if (this.failure) return this.fail(this.failure.error, true);
       if (this.isCutShort && this.decoder?.isFinished === false) return this.fail(this.error("ECONNRESET"), true);

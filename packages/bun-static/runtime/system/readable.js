@@ -141,6 +141,8 @@ class Source {
    * "lift()" for all of it as a Part or as bytes, "read(how)" for a promise of all of it, and "makeReal()" for the engine's own stream.
    */
   feed;
+  /** What it reads from, if that has "showFailure()", which fails the stream now if a read would only find a failure later. */
+  origin;
   /** Those of contents.js. */
   facts = 0;
   mirror;
@@ -237,7 +239,7 @@ class Source {
   #end(state, makeError) {
     const { lock } = this;
     this.state = state;
-    this.onPull = this.onCancel = this.size = this.feed = undefined;
+    this.onPull = this.onCancel = this.size = this.feed = this.origin = undefined;
     (this.queue.clear(), this.#ending?.settle(makeError), lock?.closed.settle(makeError));
     if (!lock?.requests.length || (lock.isBYOB && state === CLOSED)) return;
     for (const request of lock.requests.splice(0)) this.answerEnded(request);
@@ -380,6 +382,11 @@ class Fork {
     this.branches.forEach(branch => branch.fail(error));
     upon(this.source.cancel(error), () => this.settle(), nothing);
   }
+  showFailure() {
+    const { source } = this;
+    source.origin?.showFailure();
+    if (source.state === ERRORED) this.branches.forEach(branch => branch.fail(source.error));
+  }
   /** Of the present lock. */
   passErrorOn() {
     const { lock } = this;
@@ -414,6 +421,7 @@ function tee(source, facts) {
   const fork = new Fork(source, !!facts && !!(facts & require("./contents").NATIVE_STREAM));
   fork.branches = source.isOfBytes ? source.branches(fork) : teeOfValues(fork);
   fork.passErrorOn();
+  if (source.origin) fork.branches.forEach(branch => (branch.origin = fork));
   return fork.branches.map(branch => ((branch.facts = facts), streamOf(branch)));
 }
 

@@ -1083,6 +1083,7 @@ impl BlobExt for Blob {
             .to_js());
         };
 
+        let mirrored_file = readable_stream.ask_static_tier(cx.global())?;
         if let Some(err) = readable_stream.error_if_failed(cx.global()) {
             return Ok(JSPromise::rejected_promise(cx.global(), err).to_js());
         }
@@ -1090,6 +1091,7 @@ impl BlobExt for Blob {
         let is_path = matches!(file.pathlike, PathOrFileDescriptor::Path(_));
         let reads_the_destination = readable_stream
             .stat_file()
+            .or(mirrored_file)
             .is_some_and(|source| is_same_regular_file(&source, stat_file(file)));
         if (reads_the_destination || (is_path && readable_stream.waits_for_handler_only()))
             && has_content_to_lose(&file.pathlike)

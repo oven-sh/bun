@@ -24,7 +24,10 @@ export { join };
 };
 
 const WRITTEN = ["index.aot.ts", "index.d.ts", "index.js", "join.d.ts"];
-const filesIn = (folder: string) => readdirSync(folder, { recursive: true }).map(String).sort();
+const filesIn = (folder: string) =>
+  readdirSync(folder, { recursive: true })
+    .map(path => String(path).replaceAll("\\", "/"))
+    .sort();
 const described = (root: string, outputs: Bun.BuildArtifact[]) =>
   outputs
     .map(({ path, kind, loader }) => [path.replace(root, "").replaceAll("\\", "/").replace(/^\.\//, ""), kind, loader])
@@ -171,6 +174,56 @@ export { join };
       ["warn", `"./legacy.js" has no types, so your users get "any" for it`],
     ]);
     expect(readFileSync(join(root, "out/index.d.ts"), "utf8")).toBe(`export { a } from "./legacy.js";\n`);
+  });
+
+  test.each<[string, object, object, [string, string][], string[]]>([
+    [
+      "is not a dependency",
+      {},
+      {},
+      [["warn", `"some-sdk" is not in "dependencies", so your users get "any" for it`]],
+      ["index.aot.ts", "index.d.ts", "index.js"],
+    ],
+    [
+      "is not a dependency, with packages: external",
+      {},
+      { packages: "external" },
+      [],
+      ["index.aot.ts", "index.d.ts", "index.js"],
+    ],
+    [
+      "is not a dependency, and is in external",
+      {},
+      { external: ["some-sdk"] },
+      [],
+      ["index.aot.ts", "index.d.ts", "index.js"],
+    ],
+    [
+      `has a name in "imports"`,
+      { imports: { "#some-sdk": "some-sdk" } },
+      {},
+      [],
+      ["_node_modules/some-sdk/index.d.ts", "index.aot.ts", "index.d.ts", "index.js"],
+    ],
+  ])("only types are imported from a package that %s", async (_, fields, options, logs, written) => {
+    const specifier = "imports" in fields ? "#some-sdk" : "some-sdk";
+    using dir = tempDir("build-api-dts-unlisted", {
+      "tsconfig.json": project["tsconfig.json"],
+      "package.json": JSON.stringify({ name: "greeter", devDependencies: { "some-sdk": "1.0.0" }, ...fields }),
+      "node_modules/some-sdk/package.json": JSON.stringify({ name: "some-sdk", version: "1.0.0", types: "index.d.ts" }),
+      "node_modules/some-sdk/index.d.ts": `export interface User {\n  id: number;\n}\n`,
+      "src/index.ts": `import type { User } from "${specifier}";\nexport function getUser(): User {\n  return { id: 1 };\n}\n`,
+    });
+    const root = String(dir);
+    const built = await Bun.build({
+      entrypoints: [join(root, "src/index.ts")],
+      outdir: join(root, "out"),
+      tsconfig: join(root, "tsconfig.json"),
+      dts: true,
+      ...options,
+    });
+    expect(built.logs.map(log => [log.level, log.message])).toEqual(logs);
+    expect(filesIn(join(root, "out")).filter(path => path.includes("."))).toEqual(written);
   });
 
   test("minify.syntax and minify.whitespace: every file", async () => {

@@ -16,7 +16,7 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, ImportKind, ImportedDefault, Lost, Target, Written,
+    Declarations, Described, Import, ImportKind, ImportedDefault, Lost, Target, Unlisted, Written,
     assigns_untyped_import, export_only_the_value, write_imports,
 };
 use bun_sema_driver::host::{package_around, to_native};
@@ -126,7 +126,7 @@ pub(crate) fn add_declaration_files(
         .map(|placed| (&placed.file.source[..], &placed.path[..]))
         .chain((in_outdir.iter()).map(|(source, (path, _))| (&source[..], &path[..])))
         .collect();
-    warn_about_missing_types(&placed, log);
+    warn_about_missing_types(&placed, (format.is_some(), writes_package_json), log);
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
         let module_format = if path.ends_with(b".d.cts")
@@ -155,20 +155,73 @@ pub(crate) fn add_declaration_files(
 }
 
 /// About the files that the entry points lead to. Nobody sees the types of the others.
-fn warn_about_missing_types(placed: &[Placed], log: &Log) {
+fn warn_about_missing_types(
+    placed: &[Placed],
+    (is_bundled, writes_package_json): (bool, bool),
+    log: &Log,
+) {
     if !Kind::Warn.should_print(log.level.get()) {
         return;
     }
     let paths: BTreeSet<&[u8]> = placed.iter().map(|it| &it.path[..]).collect();
     let mut warned = FxHashSet::default();
+    let mut unlisted = FxHashSet::default();
+    let mut inferred = Vec::new();
+    let warn = |text: String, location: &Option<bun_ast::Location>, notes: [Option<String>; 2]| {
+        let note = |it: String| range_data(None, Range::NONE, it.into_bytes());
+        log.add_and_count(Msg {
+            kind: Kind::Warn,
+            data: Data {
+                text: text.into_bytes().into(),
+                location: location.clone(),
+            },
+            notes: notes.into_iter().flatten().map(note).collect(),
+            ..Default::default()
+        });
+    };
+    let error = |path: &[u8]| {
+        let path = quote(path);
+        format!("Without \"skipLibCheck\", they also get an error in {path}")
+    };
+    let lost = |import: &Import| match &import.lost {
+        Lost::Types => "get \"any\" for it".into(),
+        Lost::Inherited(heir) => format!("can't use what {} inherits from it", quote(heir)),
+        Lost::Exports => "can't import what \"export *\" takes from it".into(),
+    };
+    let mut warn_about_unlisted = |import: &Import, path: &[u8], named, why: &Unlisted| {
+        let package = split_package_name(named).0;
+        if !unlisted.insert((package, std::mem::discriminant(&import.lost))) {
+            return;
+        }
+        // Without a bundle, the JavaScript imports what the statement names, unless it only names types.
+        let may_run = !is_bundled && import.kind == ImportKind::Value;
+        // `--library` writes a `package.json` without `imports`, and an `.aot.ts` file with the specifier as it is.
+        let can_copy = !may_run && !writes_package_json;
+        let (package, effect) = (quote(package), lost(import));
+        let text = format!("{package} is not in \"dependencies\", so your users {effect}");
+        let notes = [
+            Some(error(path)),
+            Some(how_to_list(named, why, (may_run, can_copy))),
+        ];
+        warn(text, &why.location, notes);
+    };
     for index in find_reachable(placed, |it| it == Reason::EntryPoint) {
         let Placed { path, file, .. } = &placed[index];
         let Declarations { text, imports, .. } = &file.declarations;
         for import in imports {
+            let specifier = || &text[import.start as usize + 1..import.end as usize - 1];
+            if let Some((name, why)) = import.unlisted() {
+                let named = name.unwrap_or_else(specifier);
+                match why.is_inferred {
+                    true => inferred.push((import, &path[..], named, why)),
+                    false => warn_about_unlisted(import, path, named, why),
+                }
+                continue;
+            }
             let Some((why, location)) = import.untyped() else {
                 continue;
             };
-            let specifier = &text[import.start as usize + 1..import.end as usize - 1];
+            let specifier = specifier();
             let directory = bun_paths::dirname(path).filter(|_| is_relative(specifier));
             if !warned.insert((directory, specifier, std::mem::discriminant(&import.lost))) {
                 continue;
@@ -188,35 +241,47 @@ fn warn_about_missing_types(placed: &[Placed], log: &Log) {
             ];
             let names_other_types =
                 is_relative(specifier) && types.iter().any(|it| paths.contains(&it[..]));
-            let path = quote(path);
-            let error = format!("Without \"skipLibCheck\", they also get an error in {path}");
-            let lost = match &import.lost {
-                Lost::Types => "get \"any\" for it".into(),
-                Lost::Inherited(heir) => format!("can't use what {} inherits from it", quote(heir)),
-                Lost::Exports => "can't import what \"export *\" takes from it".into(),
-            };
             let wrong = || "get \"any\" or the wrong types for it".into();
             let (for_what, effect, error) = match why {
                 // They can have the file.
                 Untyped::Loaded => (" for this import attribute", wrong(), None),
                 _ if names_other_types => ("", wrong(), None),
-                _ => ("", lost, Some(error)),
+                _ => ("", lost(import), Some(error(path))),
             };
             let notes = [error, how_to_add_types(why, specifier, is_asset)];
-            let note = |it: String| range_data(None, Range::NONE, it.into_bytes());
             let specifier = quote(specifier);
             let text = format!("{specifier} has no types{for_what}, so your users {effect}");
-            log.add_and_count(Msg {
-                kind: Kind::Warn,
-                data: Data {
-                    text: text.into_bytes().into(),
-                    location: location.clone(),
-                },
-                notes: notes.into_iter().flatten().map(note).collect(),
-                ..Default::default()
-            });
+            warn(text, location, notes);
         }
     }
+    // The statement that imports the package says more than the file of a type that is inferred from it.
+    for (import, path, named, why) in inferred {
+        warn_about_unlisted(import, path, named, why);
+    }
+}
+
+/// `specifier` names the package. `may_run`: the JavaScript may import it too. `can_copy`: a name in `imports` works.
+fn how_to_list(specifier: &[u8], why: &Unlisted, (may_run, can_copy): (bool, bool)) -> String {
+    let package = split_package_name(specifier).0;
+    let types = quote(&[b"@types/", &mangle_scoped(package)[..]].concat()).to_string();
+    let listed = match (why.has_types_package, may_run) {
+        (true, true) => format!("it and {types}"),
+        (true, false) => types,
+        (false, _) => "it".into(),
+    };
+    let add = format!("Add {listed} to \"dependencies\" or \"peerDependencies\"");
+    if why.is_inferred {
+        return format!("A type that is inferred in this file names it. {add}");
+    }
+    if !can_copy {
+        return add;
+    }
+    let alias = [b"#", specifier].concat();
+    format!(
+        "{add}. To publish a copy of its types instead, add \"imports\": {{ {alias}: {} }} to package.json and import {alias}",
+        quote(specifier),
+        alias = quote(&alias),
+    )
 }
 
 fn how_to_add_types(why: &Untyped, specifier: &[u8], is_asset: bool) -> Option<String> {
@@ -503,7 +568,7 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
             let is_source = bun_paths::strip_prefix(source, root_directory).is_some();
             let matches = |name: &[u8]| !is_source && match_pattern(name, specifier).is_some();
             if !is_relative(specifier) && names.iter().any(|it| it == specifier || matches(it)) {
-                import.target = Target::Package(None);
+                import.target = Target::Package(None, None);
             }
         }
     }
@@ -648,8 +713,8 @@ fn make_paths_unique(placed: &mut [Placed], kept: &BTreeSet<Vec<u8>>) {
 /// How one import of the declaration file at `from` is written. `paths` are by source.
 fn written_import(import: &Import, from: &[u8], paths: &BTreeMap<&[u8], &[u8]>) -> Written {
     match &import.target {
-        Target::Package(None) => return Written::Keep,
-        Target::Package(Some(name)) => return Written::Package(name.clone()),
+        Target::Package(None, _) => return Written::Keep,
+        Target::Package(Some(name), _) => return Written::Package(name.clone()),
         _ => {}
     }
     let Some(path) = import.source().and_then(|source| paths.get(source)) else {

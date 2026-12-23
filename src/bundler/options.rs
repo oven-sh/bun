@@ -1158,6 +1158,9 @@ pub struct TypeChecked<'a, 'i> {
     pub root_dir: Option<&'a [u8]>,
     /// Of a module specifier. `None`: only types are imported, and no option names it.
     pub linkage_of: &'i (dyn Fn(&[u8]) -> Option<bun_sema::check::Linkage> + Sync),
+    /// `packages` is `External`. A bundle has no import record for a package that only types are imported from, so
+    /// `linkage_of` is `None` for it all the same.
+    pub are_packages_external: bool,
     /// For the check to fill, if it emits declaration files.
     pub declared_exports: &'i mut Vec<DeclaredExports>,
 }

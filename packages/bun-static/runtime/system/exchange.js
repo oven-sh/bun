@@ -158,7 +158,7 @@ class Link {
   constructor(key, options) {
     [this.key, this.isUnix] = [key, !!options.path];
     const pass = name => value =>
-      isBlocked && (name === "close" || (name === "data" && this.user.stage !== TUNNEL))
+      isBlocked && (name === "close" || (name === "data" && this.user?.stage !== TUNNEL))
         ? $prelude.soon(pass(name), value)
         : this.user
           ? ($prelude.noteTask(), this.user.hear(name, value))

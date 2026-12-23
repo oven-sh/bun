@@ -775,23 +775,33 @@ test.skipIf(!isLinux)(
   120_000,
 );
 
-const llvmStrip = Bun.which("llvm-strip");
+// GNU strip writes the file anew from its section headers, so each segment of the payload has to have a section.
+const gnuStrip = Bun.which("strip");
+const isGnuStrip =
+  !!gnuStrip &&
+  Bun.spawnSync({ cmd: [gnuStrip, "--version"], stderr: "ignore" }).stdout.toString().startsWith("GNU ");
+const strippers: [string, string | null][] = [
+  ["llvm-strip", Bun.which("llvm-strip")],
+  ["GNU strip", isGnuStrip ? gnuStrip : null],
+];
 
-test.skipIf(!isLinux || !llvmStrip)(
-  "llvm-strip leaves one copy of the payload",
-  async () => {
-    const { executable, file: before } = await buildServer();
-    const stripped = executable + "-stripped";
-    expect((await run([llvmStrip!, "-o", stripped, executable])).exitCode).toBe(0);
-    const after = readFileSync(stripped);
-    const header = before.subarray(findImage(before), findImage(before) + imageHeader.prefixSize);
-    expect(after.indexOf(header)).toBeGreaterThan(0);
-    expect(after.indexOf(header)).toBe(after.lastIndexOf(header));
-    const { stdout, exitCode } = await run([stripped]);
-    expect({ firstLine: stdout.split("\n")[0], exitCode }).toEqual({ firstLine: "5", exitCode: 0 });
-  },
-  120_000,
-);
+for (const [name, strip] of strippers) {
+  test.skipIf(!isLinux || !strip)(
+    `${name} leaves one copy of the payload`,
+    async () => {
+      const { executable, file: before } = await buildServer();
+      const stripped = executable + "-stripped-by-" + name.replace(" ", "-");
+      expect(await run([strip!, "-o", stripped, executable])).toMatchObject({ stderr: "", exitCode: 0 });
+      const after = readFileSync(stripped);
+      const header = before.subarray(findImage(before), findImage(before) + imageHeader.prefixSize);
+      expect(after.indexOf(header)).toBeGreaterThan(0);
+      expect(after.indexOf(header)).toBe(after.lastIndexOf(header));
+      const { stdout, exitCode } = await run([stripped]);
+      expect({ firstLine: stdout.split("\n")[0], exitCode }).toEqual({ firstLine: "5", exitCode: 0 });
+    },
+    120_000,
+  );
+}
 
 const withoutProc = [
   "unshare",

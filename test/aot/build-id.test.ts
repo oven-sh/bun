@@ -79,22 +79,36 @@ describe.concurrent("where it shows", () => {
     const { id, app } = await ran();
     expect(readGnuBuildId(app)).toBe(readGnuBuildId(bunExe()).slice(0, 32) + id.slice(0, 8));
   });
-  const strip = Bun.which("llvm-strip") ?? Bun.which("strip");
-  test.skipIf(!isLinux || !strip)("strip keeps it, and readelf shows it as a note of Bun", async () => {
-    const { id, app } = await ran();
-    using dir = tempDir("aot-build-id", {});
-    const stripped = join(String(dir), "stripped");
-    copyFileSync(app, stripped);
-    expect((await run([strip!, stripped], String(dir))).exitCode).toBe(0);
-    expect(await asked(stripped, String(dir))).toEqual({ stdout: id + "\n", stderr: "", exitCode: 0 });
-    expect(readFromFile(stripped)).toEqual([id]);
-    const readelf = Bun.which("llvm-readelf") ?? Bun.which("readelf");
-    if (readelf) {
-      const notes = (await run([readelf, "-n", stripped], String(dir))).stdout;
-      expect(notes).toMatch(/\.note\.bun\.build-id[^]*?\bBun\s+0x0*10\b/);
-      expect(notes.replace(/\s/g, "")).toContain(id);
-    }
-  });
+  // GNU strip and objcopy write the file anew from its section headers. llvm-strip copies its segments.
+  const isGnu = (tool: string | null) =>
+    !!tool && Bun.spawnSync({ cmd: [tool, "--version"], stderr: "ignore" }).stdout.toString().startsWith("GNU ");
+  const strippers: [string, string[] | undefined][] = [
+    ["llvm-strip", [Bun.which("llvm-strip")!]],
+    ["GNU strip", [Bun.which("strip")!]],
+    ["GNU objcopy --strip-all", [Bun.which("objcopy")!, "--strip-all"]],
+  ];
+  for (const [name, strip] of strippers) {
+    const isMissing = name.startsWith("GNU") ? !isGnu(strip![0]) : !strip![0];
+    test.skipIf(!isLinux || isMissing)(
+      `${name} keeps it and the program, and readelf shows it as a note of Bun`,
+      async () => {
+        const { id, app } = await ran();
+        using dir = tempDir("aot-build-id", {});
+        const stripped = join(String(dir), "stripped");
+        const output = name.includes("objcopy") ? [app, stripped] : ["-o", stripped, app];
+        expect(await run([...strip!, ...output], String(dir))).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+        expect(await run([stripped], String(dir))).toEqual({ stdout: "ran\n", stderr: "", exitCode: 0 });
+        expect(await asked(stripped, String(dir))).toEqual({ stdout: id + "\n", stderr: "", exitCode: 0 });
+        expect(readFromFile(stripped)).toEqual([id]);
+        const readelf = Bun.which("llvm-readelf") ?? Bun.which("readelf");
+        if (readelf) {
+          const notes = (await run([readelf, "-n", stripped], String(dir))).stdout;
+          expect(notes).toMatch(/\.note\.bun\.build-id[^]*?\bBun\s+0x0*10\b/);
+          expect(notes.replace(/\s/g, "")).toContain(id);
+        }
+      },
+    );
+  }
 });
 
 describe.concurrent.skipIf(isASAN)("the link of a crash report", () => {

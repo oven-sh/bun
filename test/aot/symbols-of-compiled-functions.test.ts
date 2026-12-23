@@ -31,6 +31,7 @@ function sectionsOf(file: Buffer) {
     return {
       name: file.readUInt32LE(at),
       type: file.readUInt32LE(at + 4),
+      flags: Number(file.readBigUInt64LE(at + 8)),
       address: Number(file.readBigUInt64LE(at + 16)),
       offset: Number(file.readBigUInt64LE(at + 24)),
       size: Number(file.readBigUInt64LE(at + 32)),
@@ -97,7 +98,12 @@ describe.skipIf(!isLinux)("--aot-symbols", () => {
 
     const own = withThem.symbols.filter(isOfTheTest);
     expect(own.map(symbol => symbol.name)).toContain("fibonacciOfTheTest main.ts:1");
-    const { address, size } = withThem.payload;
+    // Each segment of the payload has a section named `.bun`. The code is in the executable one.
+    const SHF_EXECINSTR = 4;
+    const ofCode = withThem.sections.filter(section => section.name === ".bun" && section.flags & SHF_EXECINSTR);
+    expect(ofCode).toHaveLength(1);
+    const [{ address, size }] = ofCode;
+    expect(address).toBeGreaterThan(withThem.payload.address);
     for (const symbol of own) {
       expect(symbol).toMatchObject({ isLocal: true, isFunction: true, section: ".bun" });
       expect(symbol.size).toBeGreaterThan(0);

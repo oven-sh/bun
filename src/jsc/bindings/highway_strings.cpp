@@ -1448,9 +1448,6 @@ size_t IndexOfNeedsEscapeForJavaScriptStringImplQuote(const uint8_t* HWY_RESTRIC
 // (MemMemPickAnchors) line up are memcmp'd. A false-positive budget bounds
 // memcmp work at ~2·|haystack| bytes and hands the remainder to
 // MemMemTwoWayFallback for a linear worst case.
-//
-// A branch on a common first anchor (`"` in JSON) mispredicts, so in long 8-bit
-// haystacks MemMemSkip branches on both anchors at once, then on a third byte.
 static constexpr size_t kNotFound = ~static_cast<size_t>(0);
 static constexpr size_t kFallback = ~static_cast<size_t>(1);
 
@@ -1529,56 +1526,11 @@ static HWY_INLINE size_t MemMemBlockReverse(D d, const Char* haystack, size_t i,
     return kNotFound;
 }
 
-// Nonzero in the lanes at `at` that are not `expected`.
-template<class D, typename Char = hn::TFromD<D>>
-static HWY_INLINE hn::Vec<D> MemMemDiffer(D d, const Char* at, hn::Vec<D> expected)
-{
-    return hn::Xor(hn::LoadU(d, at), expected);
-}
-
-template<class D, class V = hn::Vec<D>>
-static HWY_INLINE bool MemMemHasZeroLane(D d, V v0, V v1, V v2, V v3)
-{
-    return !hn::AllFalse(d, hn::Eq(hn::Min(hn::Min(v0, v1), hn::Min(v2, v3)), hn::Zero(d)));
-}
-
-static constexpr size_t kMemMemBlocksPerGroup = 4;
-
-// How many of the first (kForward) or last of `count` candidate starts cannot match, in whole groups of blocks.
-template<bool kForward, class D, typename Char = hn::TFromD<D>>
-static HWY_INLINE size_t MemMemSkip(D d, const Char* starts, size_t count, const Char* needle, size_t first, size_t second)
-{
-    constexpr size_t kGroupsAfterFirstAnchor = 64;
-    const size_t N = hn::Lanes(d), group = kMemMemBlocksPerGroup * N, end = count - count % group;
-    const size_t third = (first + second) / 2;
-    const auto va = hn::Set(d, needle[first]), vb = hn::Set(d, needle[second]), vc = hn::Set(d, needle[third]);
-    size_t skipped = 0;
-    while (skipped < end) {
-        for (; skipped < end; skipped += group) {
-            const Char* a = starts + (kForward ? skipped : count - skipped - group) + first;
-            if (MemMemHasZeroLane(d, MemMemDiffer(d, a, va), MemMemDiffer(d, a + N, va), MemMemDiffer(d, a + 2 * N, va), MemMemDiffer(d, a + 3 * N, va))) break;
-        }
-        for (const size_t stop = std::min(end, skipped + kGroupsAfterFirstAnchor * group); skipped < stop; skipped += group) {
-            const Char* at = starts + (kForward ? skipped : count - skipped - group);
-            const Char *a = at + first, *b = at + second, *c = at + third;
-            const auto v0 = hn::Or(MemMemDiffer(d, a, va), MemMemDiffer(d, b, vb));
-            const auto v1 = hn::Or(MemMemDiffer(d, a + N, va), MemMemDiffer(d, b + N, vb));
-            const auto v2 = hn::Or(MemMemDiffer(d, a + 2 * N, va), MemMemDiffer(d, b + 2 * N, vb));
-            const auto v3 = hn::Or(MemMemDiffer(d, a + 3 * N, va), MemMemDiffer(d, b + 3 * N, vb));
-            if (HWY_LIKELY(!MemMemHasZeroLane(d, v0, v1, v2, v3))) continue;
-            if (MemMemHasZeroLane(d, hn::Or(v0, MemMemDiffer(d, c, vc)), hn::Or(v1, MemMemDiffer(d, c + N, vc)),
-                    hn::Or(v2, MemMemDiffer(d, c + 2 * N, vc)), hn::Or(v3, MemMemDiffer(d, c + 3 * N, vc))))
-                return skipped;
-        }
-    }
-    return skipped;
-}
-
 // Requires end (= number of candidate starts) >= Lanes(d): the last block
 // overlaps the one before it (already-tested lanes masked off) instead of
 // leaving a scalar tail. Every lane's start < end, so both anchor loads are
 // in bounds.
-template<bool kForward, bool kSkips = false, class D, typename Char = hn::TFromD<D>>
+template<bool kForward, class D, typename Char = hn::TFromD<D>>
 static HWY_INLINE size_t MemMemSearchVec(D d, const Char* haystack, size_t end,
     const Char* needle, size_t needle_len, size_t anchor_a, size_t anchor_b,
     size_t* budget, size_t* resume)
@@ -1588,11 +1540,9 @@ static HWY_INLINE size_t MemMemSearchVec(D d, const Char* haystack, size_t end,
     const auto vb = hn::Set(d, needle[anchor_b]);
     if constexpr (kForward) {
         size_t i = 0;
-        while (i + N <= end) {
+        for (; i + N <= end; i += N) {
             size_t r = MemMemBlockForward(d, haystack, i, 0, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
             if (r != kNotFound) return r;
-            i += N;
-            if (kSkips && i % (kMemMemBlocksPerGroup * N) == 0) i += MemMemSkip<true>(d, haystack + i, end - i, needle, anchor_a, anchor_b);
         }
         if (i < end) {
             return MemMemBlockForward(d, haystack, end - N, i - (end - N), needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
@@ -1603,7 +1553,6 @@ static HWY_INLINE size_t MemMemSearchVec(D d, const Char* haystack, size_t end,
             i -= N;
             size_t r = MemMemBlockReverse(d, haystack, i, N, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
             if (r != kNotFound) return r;
-            if (kSkips && (end - i) % (kMemMemBlocksPerGroup * N) == 0) i -= MemMemSkip<false>(d, haystack, i, needle, anchor_b, anchor_a);
         }
         if (i > 0) {
             return MemMemBlockReverse(d, haystack, 0, i, needle, needle_len, anchor_a, anchor_b, va, vb, budget, resume);
@@ -1624,11 +1573,6 @@ static size_t MemMemSearch(const Char* haystack, size_t haystack_len,
     const size_t end = haystack_len - needle_len + 1;
 
     const hn::ScalableTag<Char> d;
-    if constexpr (sizeof(Char) == 1) {
-        constexpr size_t kMinBlocksToSkip = 32;
-        if (end >= kMinBlocksToSkip * hn::Lanes(d))
-            return MemMemSearchVec<kForward, true>(d, haystack, end, needle, needle_len, anchor_a, anchor_b, &budget, resume);
-    }
     if (end >= hn::Lanes(d))
         return MemMemSearchVec<kForward>(d, haystack, end, needle, needle_len, anchor_a, anchor_b, &budget, resume);
     const hn::CappedTag<Char, 16 / sizeof(Char)> d128;

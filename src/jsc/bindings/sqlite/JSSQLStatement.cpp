@@ -253,11 +253,7 @@ VersionSqlite3::~VersionSqlite3()
 extern "C" void Bun__sqliteCheckpointForTermination(sqlite3* db)
 {
     sqlite3_busy_timeout(db, 0);
-    // TRUNCATE changes `PRAGMA data_version` for every other connection, even through a read-only one.
-    for (int index = 0; const char* schema = sqlite3_db_name(db, index); ++index) {
-        if (sqlite3_db_readonly(db, schema) != 1)
-            sqlite3_wal_checkpoint_v2(db, schema, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
-    }
+    sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
 }
 
 // Called from the exiting VM's teardown once script is forbidden and its child workers are

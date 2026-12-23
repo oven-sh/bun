@@ -3,6 +3,7 @@ import { bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { test } from "./harness/default-timeout";
 import { run } from "./harness/run";
+import { withoutCoreDump } from "./harness/without-core-dump";
 
 test("while they live", async () => {
   using dir = tempDir("heap-limit", {
@@ -22,7 +23,7 @@ test("while they live", async () => {
   const limit = "--compile-exec-argv=--max-old-space-size=32";
   const build = [bunExe(), "build", "--compile", "--aot", limit, "main.mjs", "--outfile", executable];
   expect(await run(build, cwd)).toMatchObject({ exitCode: 0 });
-  const { stdout, stderr, exitCode } = await run([executable], cwd);
+  const { stdout, stderr, exitCode } = await run(withoutCoreDump([executable]), cwd);
   expect(stdout).toBe("30\n");
   expect(stderr).toContain("JavaScript heap out of memory");
   expect(exitCode).not.toBe(0);

@@ -611,9 +611,13 @@ type ProxiedHmrSocket = ServerWebSocket<{ index: number; fate: HmrFate; upstream
 function proxyHmrSockets(dev: Dev, fates: HmrFate[]) {
   const sockets = fates.map(() => Promise.withResolvers<ProxiedHmrSocket | undefined>());
   const pageSentFrame = Promise.withResolvers<void>();
-  // All of these reject when the page exits. A case does not wait for every one of them.
+  // A case does not wait for every one of these. All of them reject when the page exits, and when the dev server
+  // closes a socket that the proxy relays.
   const signals = [...sockets, pageSentFrame];
   for (const { promise } of signals) promise.catch(() => {});
+  const fail = (error: Error) => {
+    for (const { reject } of signals) reject(error);
+  };
   let upgrades = 0;
   const server = Bun.serve<ProxiedHmrSocket["data"]>({
     port: 0,
@@ -633,7 +637,12 @@ function proxyHmrSockets(dev: Dev, fates: HmrFate[]) {
           const upstream = (ws.data.upstream = new WebSocket(dev.baseUrl + "/_bun/hmr"));
           upstream.binaryType = "arraybuffer";
           upstream.onmessage = event => ws.send(event.data);
-          upstream.onclose = () => ws.close();
+          upstream.onclose = event => {
+            // The `close` handler below takes `upstream` away first, so the page did not start this close.
+            if (ws.data.upstream !== upstream) return;
+            fail(new Error(`The dev server closed HMR socket ${ws.data.index + 1} of the page (code ${event.code}).`));
+            ws.close();
+          };
         } else if (fate === "drop") {
           ws.close();
         } else if (fate === "mismatch") {
@@ -647,7 +656,9 @@ function proxyHmrSockets(dev: Dev, fates: HmrFate[]) {
         pageSentFrame.resolve();
       },
       close(ws) {
-        ws.data.upstream?.close();
+        const { upstream } = ws.data;
+        ws.data.upstream = undefined;
+        upstream?.close();
       },
     },
   });
@@ -655,9 +666,7 @@ function proxyHmrSockets(dev: Dev, fates: HmrFate[]) {
     /** Opens the page through the proxy. */
     async client(options?: Parameters<Dev["client"]>[1]) {
       const client = await dev.client(server.url.href, options);
-      client.once("exit", () => {
-        for (const { reject } of signals) reject(new Error("The page exited."));
-      });
+      client.once("exit", () => fail(new Error("The page exited.")));
       return client;
     },
     /** Resolves when the proxy has dealt with HMR socket `n` of the page, counted from 1. */

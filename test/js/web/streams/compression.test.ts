@@ -392,6 +392,16 @@ describe("CompressionStream and DecompressionStream", () => {
       const read = new Response(new Blob([withJunk]).stream().pipeThrough(new DecompressionStream("zstd"))).text();
       await expect(read).rejects.toMatchObject({ code: "ERR_TRAILING_JUNK_AFTER_STREAM_END" });
     });
+
+    test("delivers a zstd frame before it rejects the garbage after it", async () => {
+      const stream = new DecompressionStream("zstd");
+      const reader = stream.readable.getReader();
+      const first = reader.read();
+      const withJunk = Buffer.concat([zlib.zstdCompressSync("hello"), Buffer.from([0xde, 0xad, 0xbe, 0xef])]);
+      (stream.writable.getWriter().write(withJunk) as Promise<void>).catch(() => {});
+      expect(Buffer.from((await first).value).toString()).toBe("hello");
+      await expect(reader.read()).rejects.toMatchObject({ code: "ERR_TRAILING_JUNK_AFTER_STREAM_END" });
+    });
   });
 
   describe("all formats", () => {

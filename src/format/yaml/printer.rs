@@ -425,12 +425,22 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.start_align(2);
             }
             let tree = self.tree;
+            let last = self.last_descendant(node);
+            let keeps_line_breaks = matches!(last.kind, Kind::BlockFolded | Kind::BlockLiteral)
+                && last.chomping == Chomping::Keep
+                && strings::split_once_char(self.source(last), b'\n')
+                    .is_some_and(|(_, content)| strings::contains_char(content, b'\n'));
+            let is_at_end = is_last_descendant && self.is_last_document && self.key_depth == 0;
             for comment in tree.items(node.end_comments) {
-                self.out.hard_line();
-                if is_previous_line_empty(
-                    self.text,
-                    self.node(comment).position.start.offset as usize,
-                ) {
+                let start = self.node(comment).position.start.offset as usize;
+                // A `|+` scalar has printed its own line breaks. Prettier adds more, which changes the string.
+                let follows_kept_lines = keeps_line_breaks
+                    && (self.text.get(last.position.end.offset as usize..start))
+                        .is_some_and(|between| between.iter().all(u8::is_ascii_whitespace));
+                if !(follows_kept_lines && is_at_end) {
+                    self.out.hard_line();
+                }
+                if !follows_kept_lines && is_previous_line_empty(self.text, start) {
                     self.out.hard_line();
                 }
                 self.print(comment, false);
@@ -786,9 +796,10 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         for (index, line) in raw_lines.iter_mut().enumerate() {
             *line = match (index == 0, index + 1 == count) {
                 (true, true) => line,
-                (false, false) => strings::trim_js_whitespace(line),
-                (true, false) => strings::trim_js_whitespace_end(line),
-                (false, true) => strings::trim_js_whitespace_start(line),
+                // Only spaces and tabs are white space in YAML. Prettier also trims U+00A0 and U+3000.
+                (false, false) => line.trim_ascii(),
+                (true, false) => line.trim_ascii_end(),
+                (false, true) => line.trim_ascii_start(),
             };
         }
         if self.prose_wrap == ProseWrap::Preserve {
@@ -981,7 +992,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             Chomping::Keep => self.out.token("+"),
             Chomping::Strip => self.out.token("-"),
         }
+        let lines = self.block_value_line_contents(node, item_column, is_last_descendant);
         if let Some(comment) = node.indicator_comment {
+            // The empty line after it is content. Prettier prints it twice.
+            if !lines.is_empty() {
+                self.suppress_next_empty_line(comment);
+            }
             // oxfmt doesn't count it when it checks whether the `|` fits after the key.
             if self.flavor == Flavor::Oxfmt {
                 self.out.start_line_suffix();
@@ -992,7 +1008,6 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.out.end_line_suffix();
             }
         }
-        let lines = self.block_value_line_contents(node, item_column, is_last_descendant);
         match node.indent {
             None => {
                 self.out.start_indent(IndentCommand::Dedent);

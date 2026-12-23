@@ -350,6 +350,48 @@ static std::optional<uint32_t> parseSgrCode(const Char* body, const Char* end)
     return std::nullopt;
 }
 
+// True when an SGR with several parameters resets, closes or replaces the style that openCode set.
+template<typename Char>
+static bool compoundSgrEnds(const Char* body, const Char* end, uint32_t openCode)
+{
+    if (end == body || end[-1] != 'm')
+        return false;
+    const uint32_t closeCode = ANSI::sgrCloseCode(openCode);
+    bool ends = false;
+    uint32_t code = 0;
+    bool inSubParameters = false;
+    unsigned skip = 0; // arguments of 38, 48 and 58 that are still to come
+    bool modeIsNext = false;
+    for (const Char* it = body; it < end; ++it) {
+        const Char c = *it;
+        if (c >= '0' && c <= '9') {
+            if (!inSubParameters && code < 100000)
+                code = code * 10 + (c - '0');
+        } else if (c == ':') {
+            inSubParameters = true;
+        } else if (c == ';' || c == 'm') {
+            if (modeIsNext) {
+                skip = code == 5 ? 1 : code == 2 ? 3
+                                                 : 0;
+                modeIsNext = false;
+            } else if (skip > 0) {
+                skip--;
+            } else {
+                if (code == openCode && !inSubParameters)
+                    ends = false;
+                else if (code == 0 || code == closeCode || ANSI::sgrCloseCode(code) == closeCode)
+                    ends = true;
+                modeIsNext = !inSubParameters && (code == 38 || code == 48 || code == 58);
+            }
+            code = 0;
+            inSubParameters = false;
+        } else {
+            return false;
+        }
+    }
+    return ends;
+}
+
 // A hyperlink is OSC 8: introducer, "8;", params, ';', URI, then BEL / ESC \ /
 // C1 ST. `link` covers "params;URI" so id= params are kept when re-opening;
 // an empty URI closes the current link.
@@ -431,6 +473,8 @@ static const Char* trackEscape(const Char* seq, const Char* end, std::optional<u
                 escapeCode = std::nullopt;
             else
                 escapeCode = *code;
+        } else if (escapeCode && compoundSgrEnds(body, seqEnd, *escapeCode)) {
+            escapeCode = std::nullopt;
         }
         return seqEnd;
     }

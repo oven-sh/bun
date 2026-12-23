@@ -587,7 +587,14 @@ impl JSValkeyClient {
 
         let address = match uri {
             valkey::Protocol::StandaloneUnix | valkey::Protocol::StandaloneTlsUnix => {
-                valkey::Address::Unix(hostname_slice.into())
+                // The URL parser encodes spaces and non-ASCII bytes.
+                let path = bun_url::PercentEncoding::decode_lenient_alloc(hostname_slice);
+                if strings::contains_char(&path, 0) {
+                    return Err(cx.global().throw_invalid_arguments(format_args!(
+                        "The unix socket path must not contain null bytes",
+                    )));
+                }
+                valkey::Address::Unix(path)
             }
             _ => valkey::Address::Host {
                 host: hostname_slice.into(),
@@ -748,9 +755,12 @@ impl JSValkeyClient {
         ))
     }
 
-    /// The script that created the client is gone (its `Bun.ModuleGraph` was disposed).
-    fn context_stopped(&self) -> bool {
+    /// The script that created the client is gone: its `Bun.ModuleGraph` was disposed, or
+    /// `bun test --isolate` retired its realm, whose context is the next file's too.
+    fn context_stopped(&self, object: Object<'_>) -> bool {
         !self.vm.is_context_live(self.context)
+            || (self.vm.test_isolation_enabled.get()
+                && object.to_js().is_from_retired_test_isolation_realm())
     }
 
     pub(crate) fn reconnect(self: &RefPtr<Self>, object: Object<'_>) {
@@ -804,7 +814,7 @@ impl JSValkeyClient {
 
     fn open_socket(&self, hold: RefPtr<Hold>) -> Result<(), (RefPtr<Hold>, Option<Strong>)> {
         // What script of a disposed `Bun.ModuleGraph` starts does not start.
-        if self.context_stopped() {
+        if self.context_stopped(hold.object()) {
             return Err((hold, None));
         }
 
@@ -1130,7 +1140,7 @@ impl JSValkeyClient {
     ) -> JsResult<()> {
         let _update = UpdatePollRefOnDrop(self, object);
         AutoFlusher::unregister_deferred_microtask_with_type(&**self, self.vm);
-        let owner_is_gone = self.context_stopped();
+        let owner_is_gone = self.context_stopped(object);
         let lost = self
             .client
             .with_mut(|client| client.lost(attempt, owner_is_gone));

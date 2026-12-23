@@ -2042,32 +2042,12 @@ impl Function {
                         "  napi_env arg{} = (napi_env)&Bun__thisFFIModuleNapiEnv;\n  argsPtr++;\n",
                         i
                     )?;
-                } else if *arg == ABIType::NapiValue {
+                } else {
+                    // TinyCC compiles an assignment to faster code than an initializer.
                     writeln!(
                         writer,
-                        "  EncodedJSValue arg{} = {{ .asInt64 = *argsPtr++ }};",
-                        i
+                        "  EncodedJSValue arg{i};\n  arg{i}.asInt64 = *argsPtr++;"
                     )?;
-                } else if arg.needs_a_cast_in_c() {
-                    if i < self.arg_types.len() - 1 {
-                        writeln!(
-                            writer,
-                            "  EncodedJSValue arg{} = {{ .asInt64 = *argsPtr++ }};",
-                            i
-                        )?;
-                    } else {
-                        write!(
-                            writer,
-                            "  EncodedJSValue arg{};\n  arg{}.asInt64 = *argsPtr;\n",
-                            i, i
-                        )?;
-                    }
-                } else {
-                    if i < self.arg_types.len() - 1 {
-                        writeln!(writer, "  int64_t arg{} = *argsPtr++;", i)?;
-                    } else {
-                        writeln!(writer, "  int64_t arg{} = *argsPtr;", i)?;
-                    }
                 }
             }
         }
@@ -2076,6 +2056,25 @@ impl Function {
         arg_buf[0..3].copy_from_slice(b"arg");
 
         // Convert first so a conversion that throws returns before the handle scope opens and the native call runs.
+        let small_ints =
+            || (self.arg_types.iter().enumerate()).filter(|(_, arg)| arg.is_small_int());
+        if small_ints().next().is_some() {
+            // One branch when all of them are int32 values.
+            writer.write_all(b"  if ((")?;
+            for (i, _) in small_ints() {
+                write!(writer, "arg{i}.asInt64 & ")?;
+            }
+            writer.write_all(b"NumberTag) != NumberTag) {\n    bool threw = false;\n")?;
+            for (i, arg) in small_ints() {
+                writeln!(
+                    writer,
+                    "    if (!JSVALUE_IS_INT32(arg{i})) arg{i}.asInt64 = JSVALUE_TO_SLOT_SLOW(JS_GLOBAL_OBJECT, {}, &threw, arg{i}.asInt64);\n    if (threw) return 0;",
+                    *arg as i32
+                )?;
+            }
+            writer.write_all(b"  }\n")?;
+        }
+
         let mut declared_threw = false;
         for (i, arg) in self.arg_types.iter().enumerate() {
             if !arg.arg_conversion_can_throw() {
@@ -2121,10 +2120,8 @@ impl Function {
             let arg_name = &arg_buf[0..3 + length_buf];
             if arg.arg_conversion_can_throw() {
                 write!(writer, "converted{}", i)?;
-            } else if arg.needs_a_cast_in_c() {
-                write!(writer, "{}", arg.to_c(arg_name))?;
             } else {
-                writer.write_all(arg_name)?;
+                write!(writer, "{}", arg.to_c(arg_name))?;
             }
         }
         writer.write_all(b");\n")?;
@@ -2281,8 +2278,7 @@ impl CompilerRT {
         }
     }
 
-    /// Stage every header into `bun_cc`; fails if any entry could not be written --
-    /// e.g. a pre-planted symlinked entry refused by the no-follow write.
+    /// Stage every header into `bun_cc`; fails if any entry could not be written.
     fn populate_compiler_rt_dir(
         bun_cc: &bun_sys::Dir,
         path: &ZStr,
@@ -2302,7 +2298,8 @@ impl CompilerRT {
     }
 
     /// Write one staged header without following a pre-planted symlinked
-    /// entry inside the header directory.
+    /// entry inside the header directory. Other processes of this user compile
+    /// against that directory, so a header is replaced whole.
     fn write_compiler_rt_file(
         dir: &bun_sys::Dir,
         name: &[u8],
@@ -2310,16 +2307,25 @@ impl CompilerRT {
     ) -> bun_sys::Result<()> {
         #[cfg(unix)]
         {
+            let mut staged = name.to_vec();
+            let _ = write!(&mut staged, ".{:x}.tmp", bun_core::fast_random());
             let file = dir.open_file(
-                name,
+                &staged,
                 bun_sys::O::WRONLY
                     | bun_sys::O::CREAT
-                    | bun_sys::O::TRUNC
+                    | bun_sys::O::EXCL
                     | bun_sys::O::CLOEXEC
                     | bun_sys::O::NOFOLLOW,
                 0o644,
             )?;
+            let (staged, name) = (ZBox::from_vec(staged), ZBox::from_bytes(name));
             file.write_all(source)
+                .and_then(|()| {
+                    bun_sys::renameat(dir.fd(), staged.as_zstr(), dir.fd(), name.as_zstr())
+                })
+                .inspect_err(|_| {
+                    let _ = bun_sys::unlinkat(dir.fd(), staged.as_zstr());
+                })
         }
         #[cfg(windows)]
         {

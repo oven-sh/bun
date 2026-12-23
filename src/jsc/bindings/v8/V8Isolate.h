@@ -2,6 +2,7 @@
 
 #include "v8.h"
 #include "V8Local.h"
+#include "shim/Handle.h"
 
 namespace v8 {
 
@@ -46,8 +47,8 @@ enum GCCallbackFlags {
 using InterruptCallback = void (*)(Isolate* isolate, void* data);
 using NearHeapLimitCallback = size_t (*)(void* data, size_t current_heap_limit, size_t initial_heap_limit);
 
-// The only fields here are "roots," which are the global locations of V8's versions of nullish and
-// boolean values. These are computed as offsets from an Isolate pointer in many V8 functions so
+// The "roots" are the global locations of V8's versions of nullish and boolean values and of the
+// empty string. These are computed as offsets from an Isolate pointer in many V8 functions so
 // they need to have the correct layout.
 class Isolate final {
 public:
@@ -60,6 +61,7 @@ public:
     static constexpr int kNullValueRootIndex = 2;
     static constexpr int kTrueValueRootIndex = 3;
     static constexpr int kFalseValueRootIndex = 4;
+    static constexpr int kEmptyStringRootIndex = 5;
 
     Isolate(shim::GlobalInternals* globalInternals);
 
@@ -114,10 +116,12 @@ public:
     // (kExternalEntityTableSize) into the isolate-data layout ahead of the roots array.
     uintptr_t m_padding[84];
 
-    std::array<TaggedPointer, 5> m_roots;
+    std::array<TaggedPointer, 6> m_roots;
 
     // Placed after m_roots so the kIsolateRootsOffset static_assert is unaffected.
     shim::HeapProfilerImpl m_heapProfiler;
+    // Not visited: the VM keeps the empty string alive.
+    shim::ObjectLayout m_emptyString;
 };
 
 } // namespace v8

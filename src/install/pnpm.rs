@@ -645,6 +645,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             log,
             importer_versions,
         )?;
+        parse_manifest_bin(lockfile, &mut root_pkg, &root_manifest)?;
 
         root_pkg.meta.id = PackageID::ROOT;
         root_pkg.resolution = Resolution::init_root();
@@ -750,6 +751,11 @@ pub(crate) fn migrate_pnpm_lockfile(
                 // A link that does not fit a path buffer names no workspace.
                 let link_path_buf = join_top_level_dir(&[workspace_path, link_path])
                     .ok_or(MigratePnpmLockfileError::NonExistentWorkspaceDependency)?;
+
+                // The root has no entry in `workspace_paths`.
+                if pkg_map.get(link_path_buf.as_bytes()) == Some(&PackageID::ROOT) {
+                    continue;
+                }
 
                 for existing_workspace_path in lockfile.workspace_paths.values() {
                     if join_top_level_dir(&[existing_workspace_path.slice(string_bytes!(lockfile))])
@@ -1782,6 +1788,12 @@ fn update_package_json_after_migration(
     // root-level fields.
     if let Some(pnpm_obj) = json.get_object(b"pnpm") {
         if let Some(overrides) = pnpm_obj.get(b"overrides").filter(is_non_empty_object) {
+            // pnpm applies both. Bun does not read `resolutions` once `overrides` exists.
+            if json.get(b"overrides").is_none()
+                && let Some(resolutions) = json.get_object(b"resolutions")
+            {
+                let _ = copy_into_root(&mut json, &bump, b"overrides", &resolutions, None);
+            }
             if copy_into_root(&mut json, &bump, b"overrides", &overrides, None) {
                 copied.push("copied pnpm.overrides to overrides");
             }

@@ -79,8 +79,14 @@ pub(crate) enum Owed {
         /// Why the stream failed. It wins over the upload's own error.
         stream_error: bun_jsc::strong::Optional,
     },
-    /// A `writer()` failed with nothing pending: it takes writes until `end()`.
-    Unreported,
+    /// A `writer()` failed with nobody to tell: it takes writes until `end()`.
+    /// The error waits for the next `flush()` or `end()`.
+    Unreported(Option<UnreportedError>),
+}
+
+pub(crate) struct UnreportedError {
+    code: Box<[u8]>,
+    message: Box<[u8]>,
 }
 
 bun_jsc::impl_abort_handle_owner!(NetworkSink, abort_handle, |this, _cause| {
@@ -259,9 +265,13 @@ impl NetworkSink {
         let owed = self.owed.take();
         let mut _drain = None;
         if let Owed::Nothing = owed {
-            if !flush.has_value() && !end.has_value() {
-                if let S3UploadResult::Failure(_) = result {
-                    self.owed.set(Owed::Unreported);
+            let is_pending = flush.has_value() || end.has_value();
+            if !is_pending || VirtualMachine::get().reports_to_nobody() {
+                if let S3UploadResult::Failure(error) = result {
+                    self.owed.set(Owed::Unreported(Some(UnreportedError {
+                        code: error.code.into(),
+                        message: error.message.into(),
+                    })));
                 }
                 return Ok(());
             }
@@ -301,6 +311,28 @@ impl NetworkSink {
             }
         }
         settled
+    }
+
+    fn has_unreported_error(&self) -> bool {
+        matches!(self.owed.get(), Owed::Unreported(Some(_)))
+    }
+
+    /// A promise that rejects with the error nobody has seen yet. Only the first call gets it.
+    fn take_unreported(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        // The script of a disposed graph hears nothing, so the error stays for whoever else holds the writer.
+        if self.has_unreported_error() && global.bun_vm().reports_to_nobody() {
+            return Some(JSPromise::create(global).to_js());
+        }
+        let UnreportedError { code, message } = self.owed.with_mut(|owed| match owed {
+            Owed::Unreported(error) => error.take(),
+            _ => None,
+        })?;
+        let error = S3Error {
+            code: &code,
+            message: &message,
+        };
+        let error = s3_error_to_js(&error, global, Some(&self.target.path));
+        Some(JSPromise::rejected_promise(global, error).to_js())
     }
 
     /// From here only the promise of `upload_stream` settles.
@@ -372,7 +404,7 @@ impl NetworkSink {
     fn write_chunk(&self, chunk: EncodedChunk<'_>, len: usize) -> Writable<'_> {
         let len = len as BlobSizeType;
         if self.is_ended() {
-            let unreported = matches!(self.owed.get(), Owed::Unreported);
+            let unreported = matches!(self.owed.get(), Owed::Unreported(_));
             return Writable::Owned(if unreported { len } else { 0 });
         }
         // Nothing of a context that stopped is sent, so nothing is taken: the writer waits for the abort.
@@ -444,16 +476,22 @@ impl JsSinkType for NetworkSink {
         Ok(())
     }
 
-    fn end_from_js(&self, _: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
+    fn end_from_js(&self, cx: &bun_jsc::JsThread<'_>) -> sys::Result<JSValue> {
         self.finish_input();
         if self.upload.get().is_finished() {
-            self.owed.set(Owed::Nothing);
-            return Ok(JSValue::js_number(0.0));
+            let rejected = self.take_unreported(cx.global());
+            if !self.has_unreported_error() {
+                self.owed.set(Owed::Nothing);
+            }
+            return Ok(rejected.unwrap_or_else(|| JSValue::js_number(0.0)));
         }
         Ok(self.end_promise.value_or_init(&self.global))
     }
 
     fn flush_from_js(&self, cx: &bun_jsc::JsThread<'_>, _wait: bool) -> sys::Result<JSValue> {
+        if let Some(rejected) = self.take_unreported(cx.global()) {
+            return Ok(rejected);
+        }
         if !self.flush_promise.has_value() && self.upload.get().is_idle() {
             let zero = JSValue::js_number(0.0);
             return Ok(JSPromise::resolved_promise_value(cx.global(), zero));

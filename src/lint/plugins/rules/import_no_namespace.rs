@@ -88,11 +88,9 @@ impl<'a> Member<'a> {
             let property = match parent.kind() {
                 _ if !ast_utils::is_member_expression(parent) => return None,
                 ExprKind::Dot { name, .. } if !parent.is_private_member() => Cow::Borrowed(name.bytes()),
-                ExprKind::Index { index, .. } => match index.as_ident() {
-                    Some(name) => Cow::Borrowed(name.bytes()),
-                    None if ast_utils::is_literal(index) => ast_utils::get_static_string_value(index)?,
-                    None => return None,
-                },
+                ExprKind::Index { index, .. } if ast_utils::is_literal(index) => {
+                    ast_utils::get_static_string_value(index)?
+                }
                 _ => return None,
             };
             return Some(Member { node: parent.into(), span: parent.span(), property });

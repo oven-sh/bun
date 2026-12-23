@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e8e5781f2703c8509bbb7d1d4964fa1c6624fc9915e678dd0ad837b861885ff9.
+// Written against that file with the SHA-256 99bd63edf01069554998c09ae3a238eb5461c39c27cfb3c1963f48bdd7b12a8e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -900,7 +900,8 @@ function processClientData(socket: $Node.HttpClientSocket, d: Buffer, parser: $N
     ) {
       socket.removeListener("data", socketOnData);
       socket.removeListener("end", socketOnEnd);
-      socket.removeListener("drain", ondrain);
+      // A request that is still writing its body needs the socket's 'drain'; responseKeepAlive() removes it then.
+      if (req.finished) socket.removeListener("drain", ondrain);
       freeParser(parser, req, socket);
     }
   }
@@ -1045,6 +1046,7 @@ function responseKeepAlive(req: $Node.ClientRequest) {
   socket.removeListener("error", socketErrorListener);
   socket.removeListener("data", socketOnData);
   socket.removeListener("end", socketOnEnd);
+  socket.removeListener("drain", ondrain);
 
   // TODO(ronag): Between here and emitFreeNT the socket
   // has no 'error' handler.

@@ -933,6 +933,15 @@ describe("Bun.wrapAnsi", () => {
       expect(result).toBe("\x1b[38;2;255;128;0mOrange\ntext\x1b[0m");
     });
 
+    test("a style ended by a multi-parameter SGR is not reopened", () => {
+      expect(Bun.wrapAnsi("\x1b[31merr\x1b[39;49m aaa", 4)).toBe("\x1b[31merr\x1b[39;49m\naaa");
+      expect(Bun.wrapAnsi("\x1b[8mpw\x1b[0;32m ok then", 5)).toBe("\x1b[8mpw\x1b[0;32m ok\nthen");
+      expect(Bun.wrapAnsi("\x1b[31ma\x1b[38;5;40mbb ccc", 4)).toBe("\x1b[31ma\x1b[38;5;40mbb\nccc");
+      // Still in force: set again, or 39 is the argument of 48.
+      expect(Bun.wrapAnsi("\x1b[31ma\x1b[0;31mb cc", 2)).toBe("\x1b[31ma\x1b[0;31mb\x1b[39m\n\x1b[31mcc");
+      expect(Bun.wrapAnsi("\x1b[31ma\x1b[48;5;39mb cc", 2)).toBe("\x1b[31ma\x1b[48;5;39mb\x1b[39m\n\x1b[31mcc");
+    });
+
     test("multiple styles (bold + color) preserved", () => {
       const input = "\x1b[1m\x1b[31mBold Red text here\x1b[0m";
       const result = Bun.wrapAnsi(input, 5);

@@ -90,6 +90,15 @@ fn is_in_html_attribute(options: &FormatOptions) -> bool {
     options.in_html.place.is_in_attribute()
 }
 
+/// True if `text` is in a `<script>` of an HTML template and has the placeholder of a `${}`. What is pasted there has
+/// to fit the quotes around it.
+pub(crate) fn has_substitution_of_html_template(text: &[u8], options: &FormatOptions) -> bool {
+    options.html_template_depth > 0
+        && options.in_html.root == HtmlRoot::Program
+        && options.in_html.place == HtmlPlace::Content
+        && bun_core::strings::contains(text, crate::html::in_js::PLACEHOLDER_START)
+}
+
 struct StringInformation {
     current_quote: QuoteStyle,
     /// The one that needs fewer escapes.
@@ -155,6 +164,10 @@ impl<'a> FormatLiteralStringToken<'a> {
             information
         };
         let content = self.raw_content();
+        if has_substitution_of_html_template(content, options) {
+            let text = Cow::Borrowed(self.string);
+            return CleanedStringLiteralText { text };
+        }
         let text = match self.parent_kind {
             StringLiteralParentKind::Expression => self.normalize_string_literal(&information()),
             StringLiteralParentKind::JsxAttribute => {

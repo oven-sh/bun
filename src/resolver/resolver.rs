@@ -2041,10 +2041,18 @@ impl<'a> Resolver<'a> {
                 import_path = with_drive;
             }
             let mut entry = MatchResult::default();
-            if self
-                .load_as_file_or_directory(import_path, kind, &mut entry)
-                .is_success()
-            {
+            let is_found = {
+                let mut this = self.extension_order_scope();
+                if !matches!(this.extension_order, options::ExtOrder::RequiredByPackage)
+                    && (strings::path_contains_node_modules_folder(import_path)
+                        || (cfg!(windows) && strings::contains(import_path, b"/node_modules/")))
+                {
+                    this.extension_order = this.opts.extension_order.kind(kind, true);
+                }
+                this.load_as_file_or_directory(import_path, kind, &mut entry)
+                    .is_success()
+            };
+            if is_found {
                 return ResultUnion::Success(Result {
                     dirname_fd: entry.dirname_fd,
                     path_pair: entry.path_pair,

@@ -2,7 +2,8 @@
 //! [`sort-package-json`](https://crates.io/crates/sort-package-json) crate (MIT license, VoidZero Inc. and
 //! contributors).
 //!
-//! Besides what the header of `sort_package_json.rs` lists, this differs from the crate in two ways:
+//! Besides what the header of `sort_package_json.rs` lists, this differs from the crate in three ways:
+//! - The crate sorts `extensionKind`, which is in the order of preference. Here it keeps its order.
 //! - From a list like `keywords`, the crate drops whatever isn't a string. Here such a list is left alone.
 //! - The crate sorts nothing if `serde_json` can't read the text: it isn't strict JSON, or it's nested more than 127 deep.
 
@@ -131,7 +132,7 @@ const FIELDS: Properties = &[
     ("activationEvents", Over::UniqueSorted),
     ("extensionPack", Over::UniqueSorted),
     ("extensionDependencies", Over::UniqueSorted),
-    ("extensionKind", Over::UniqueSorted),
+    ("extensionKind", Over::Unique),
     ("icon", AS_IS),
     ("badges", AS_IS),
     ("galleryBanner", AS_IS),

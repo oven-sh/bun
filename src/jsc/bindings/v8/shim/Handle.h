@@ -112,5 +112,12 @@ struct Handle {
     ObjectLayout m_object;
 };
 
+// What a v8::Global points to. The object itself is kept alive by a Handle in globalHandles().
+struct GlobalNode {
+    TaggedPointer m_slot;
+    // V8's inline functions keep the class id and the node state here.
+    uint64_t m_nodeFields { 0 };
+};
+
 } // namespace shim
 } // namespace v8

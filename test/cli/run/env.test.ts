@@ -398,6 +398,15 @@ test.concurrent(".env escaped dollar sign", async () => {
   expect(stdout).toBe("foo $FOO");
 });
 
+test.concurrent(".env variable that names itself", async () => {
+  using dir = tempDir("dotenv-self", {
+    ".env": "UNSET=${UNSET:-a}\nEXPORTED=${EXPORTED:-b}\nFLAGS=$FLAGS-x",
+    "index.ts": "console.log(process.env.UNSET, process.env.EXPORTED, process.env.FLAGS);",
+  });
+  const { stdout } = await bunRun(`${dir}/index.ts`, { EXPORTED: "c" });
+  expect(stdout).toBe("a c -x");
+});
+
 test.concurrent(".env doesnt crash with 159 bytes", async () => {
   using dir = tempDir("dotenv-159", {
     ".env":

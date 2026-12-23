@@ -225,7 +225,12 @@ function dispatchToPool(this: Client, query: Query, handle: QueryHandle) {
   if (pool.closed) {
     return query.reject(pool.connectionClosedError());
   }
-  pool.connect((query[_waiter] = onQueryConnected.bind(pool, query, handle)));
+  // A COPY stream holds its connection until the caller ends it, so nothing may wait behind it. With one connection
+  // there is no other place to wait, and a transaction by hand has to survive the release.
+  pool.connect(
+    (query[_waiter] = onQueryConnected.bind(pool, query, handle)),
+    !!(query[_flags] & SQLQueryFlags.copy) && (this.options as { max?: number }).max !== 1,
+  );
 }
 
 function refusal(scope: Scope): Error {
@@ -252,8 +257,23 @@ function settleIfIdle(scope: Scope) {
   }
 }
 
+/// MySQL's ER_LOCK_DEADLOCK: the server has rolled the whole transaction back, with its savepoints.
+function isDeadlock(error: unknown) {
+  return error instanceof MySQLError && (error as { errno?: unknown }).errno === 1213;
+}
+
 function forget(this: Scope, query: Query) {
   this.running.delete(query);
+  if (this.kind !== Kind.reservation && $peekPromiseStatus(query) === 2) {
+    const error = $peekPromiseSettledValue(query);
+    // What follows would run in autocommit.
+    if (isDeadlock(error)) {
+      const transaction = transactionOf(this);
+      shut(transaction);
+      transaction.error ??= error;
+      transaction.failure ??= { error };
+    }
+  }
   settleIfIdle(this);
 }
 
@@ -496,7 +516,7 @@ async function end(scope: Scope, commit: boolean, grace: number | undefined) {
       }
       cancelRunning(scope);
     }
-    if (scope.connection === null) {
+    if (scope.connection === null || (scope.kind === Kind.savepoint && isDeadlock(transactionOf(scope).error))) {
       throw nothingToEnd;
     }
     // SQLite rolled it back by itself.
@@ -587,8 +607,10 @@ async function run(scope: Scope, callback: TransactionCallback) {
     }
     return settle(scope, scope.reject, err === nothingToEnd ? failure.error : withCause(err, failure.error));
   }
-  if (failure !== null) {
-    return settle(scope, scope.reject, failure.error);
+  // `scope.failure`: a statement that the callback did not await deadlocked ahead of COMMIT.
+  const failed = failure ?? scope.failure;
+  if (failed !== null) {
+    return settle(scope, scope.reject, failed.error);
   }
   // PostgreSQL answers the COMMIT of an aborted transaction with the tag ROLLBACK.
   if (scope.kind === Kind.transaction && answer?.command === "ROLLBACK") {
@@ -640,7 +662,13 @@ function inCallerContext<Rest extends unknown[]>(
     : AsyncContextFrame.run.bind(undefined, AsyncContextFrame.current(), fn, undefined, scope, callback);
 }
 
-function begin(this: Client | Scope, distributed: boolean, optionsOrFn: unknown, fn?: unknown) {
+function begin(
+  this: Client | Scope,
+  _reserved: Bun.ReservedSQL | null,
+  distributed: boolean,
+  optionsOrFn: unknown,
+  fn?: unknown,
+) {
   const pool = this.pool;
   const reservation = this instanceof Scope ? this : null;
   if (reservation !== null ? !reservation.accepting : pool.closed) {
@@ -774,7 +802,7 @@ function releaseDropped(scope: Scope) {
 }
 
 /// Does not wait for the hand-back: the caller can be the callback of a transaction that it waits for.
-function release(this: Scope) {
+function release(this: Scope, _reserved?: Bun.ReservedSQL) {
   if (this.accepting) {
     this.accepting = false;
     if (isIdle(this)) {
@@ -800,7 +828,7 @@ async function endReservation(scope: Scope, grace: number) {
   }
 }
 
-async function closeReservation(this: Scope, options?: CloseOptions) {
+async function closeReservation(this: Scope, _reserved: Bun.ReservedSQL, options?: CloseOptions) {
   const grace = closeTimeoutMs(options) ?? 0;
   if (this.accepting) {
     this.accepting = false;
@@ -1017,18 +1045,19 @@ function makeHandle(target: Client | Scope) {
   if (target instanceof Client) {
     handle.connect = connectClient.bind(target, handle);
     handle.flush = flushClient.bind(target);
-    handle.begin = handle.transaction = begin.bind(target, false);
-    handle.beginDistributed = handle.distributed = begin.bind(target, true);
+    handle.begin = handle.transaction = begin.bind(target, null, false);
+    handle.beginDistributed = handle.distributed = begin.bind(target, null, true);
     handle.close = handle.end = closeClient.bind(target);
     handle[Symbol.asyncDispose] = closeClient.bind(target, undefined);
   } else {
     handle.connect = connectScope.bind(target, handle);
     handle.flush = flushScope.bind(target);
     if (isReservation) {
-      handle.begin = handle.transaction = begin.bind(target, false);
-      handle.beginDistributed = handle.distributed = begin.bind(target, true);
-      handle.close = handle.end = closeReservation.bind(target);
-      handle.release = handle[Symbol.dispose] = handle[Symbol.asyncDispose] = release.bind(target);
+      // Bound to the handle: a method that the caller took off it keeps the reservation.
+      handle.begin = handle.transaction = begin.bind(target, handle, false);
+      handle.beginDistributed = handle.distributed = begin.bind(target, handle, true);
+      handle.close = handle.end = closeReservation.bind(target, handle);
+      handle.release = handle[Symbol.dispose] = handle[Symbol.asyncDispose] = release.bind(target, handle);
     } else {
       handle.begin = handle.transaction = beginInsideTransaction.bind(target, "begin");
       handle.beginDistributed = handle.distributed = beginInsideTransaction.bind(target, "beginDistributed");

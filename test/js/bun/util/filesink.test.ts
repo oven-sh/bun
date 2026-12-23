@@ -1,6 +1,18 @@
+import { dlopen } from "bun:ffi";
 import { createSocketPair, fileSinkInternals } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, getMaxFD, isLinux, isMacOS, isPosix, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  getMaxFD,
+  isLinux,
+  isMacOS,
+  isPosix,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+  tmpdirSync,
+} from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "node:path";
 
@@ -188,6 +200,7 @@ import { spawn, type SpawnOptions } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import tty from "node:tty";
 import util from "node:util";
 
 it("end doesn't close when backed by a file descriptor", async () => {
@@ -1471,6 +1484,36 @@ describe("a stream piped into a FileSink on a pipe is pumped to its end", () => 
   });
 });
 
+// Linux only: the first chunk is more than the 64 KiB the pipe holds, and one read makes room for the rest.
+it.skipIf(!isLinux)("the flush at the end of a tick covers what a resumed pull() writes to another file", async () => {
+  using dir = tempDir("filesink-write-in-pull", {});
+  const fifo = join(String(dir), "fifo");
+  mkfifo(fifo, 0o666);
+  const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+  const log = Bun.file(join(String(dir), "log")).writer();
+  let pulls = 0;
+  const stream = new ReadableStream(
+    {
+      pull(controller) {
+        if (pulls++ === 0) return controller.enqueue(new Uint8Array(70000));
+        log.write("done");
+        controller.close();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  try {
+    const written = Bun.write(Bun.file(fifo), stream);
+    setImmediate(() => fs.readSync(readFd, Buffer.alloc(65536)));
+    await written;
+    await new Promise(setImmediate);
+    expect(fs.readFileSync(join(String(dir), "log"), "utf8")).toBe("done");
+  } finally {
+    fs.closeSync(readFd);
+    await log.end();
+  }
+});
+
 // FileSink::on_close tells the owner of the sink that it closed, and a Subprocess then drops its ref
 // on its stdin sink. That is the only ref when script never read `proc.stdin`, and on_close used the
 // sink after it (ASAN: heap-use-after-free in settle_stream_done). Outside tests only the stop phase
@@ -1528,6 +1571,85 @@ it("fs.promises.writeFile with iterables under GC pressure does not crash", asyn
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({ stdout: "ok", stderr: "", exitCode: 0 });
+});
+
+it.skipIf(!isLinux)("Bun.write() of a stream rejects when a write fails right after the pipe drained", async () => {
+  const { socketpair } = dlopen(libcPathForDlopen(), {
+    socketpair: { args: ["i32", "i32", "i32", "ptr"], returns: "i32" },
+  }).symbols;
+  // AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK: a packet that is larger than the send buffer fails with EMSGSIZE.
+  const fds = new Int32Array(2);
+  expect(socketpair(1, 5 | 2048, 0, fds)).toBe(0);
+  const untilEAGAIN = (io: (fd: number, buffer: Buffer) => number, fd: number) => {
+    try {
+      for (const buffer = Buffer.alloc(50000); ;) io(fd, buffer);
+    } catch {}
+  };
+  try {
+    untilEAGAIN(fs.writeSync, fds[1]);
+    const cancelled = Promise.withResolvers<string>();
+    const stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(50000));
+        controller.enqueue(new Uint8Array(16 * 1024 * 1024));
+      },
+      cancel: reason => cancelled.resolve(reason.code),
+    });
+    const written = Bun.write(Bun.file(fds[1]), stream);
+    setImmediate(untilEAGAIN, fs.readSync, fds[0]);
+    expect(await written.catch(e => e.code)).toBe("EMSGSIZE");
+    expect(await cancelled.promise).toBe("EMSGSIZE");
+  } finally {
+    fs.closeSync(fds[0]);
+    fs.closeSync(fds[1]);
+  }
+});
+
+describe.skipIf(!isLinux)("when the flush at the end of a tick fails", () => {
+  it.each(["flush", "end", "close"])("the next %s() throws its error", async method => {
+    const sink = Bun.file("/dev/full").writer() as any;
+    expect(sink.write("x")).toBe(1);
+    await new Promise(setImmediate);
+    expect(() => sink[method]()).toThrow(expect.objectContaining({ code: "ENOSPC", syscall: "write" }));
+    expect(() => sink[method]()).not.toThrow();
+  });
+
+  it("fs.promises.writeFile() of an async iterable rejects", async () => {
+    async function* chunks() {
+      yield "a";
+      await new Promise(setImmediate);
+      yield "b";
+    }
+    expect(await fs.promises.writeFile("/dev/full", chunks()).catch(error => error.code)).toBe("ENOSPC");
+  });
+
+  it.each([
+    ["ENOSPC", undefined],
+    ["ERR_REASON", Object.assign(new Error("destroyed"), { code: "ERR_REASON" })],
+  ])("destroy() of a stream on the sink emits %s and releases the fd", async (code, reason) => {
+    const fd = fs.openSync("/dev/full", "w");
+    try {
+      const stream = new tty.WriteStream(fd);
+      stream.write("x");
+      await new Promise(setImmediate);
+      expect(await new Promise(resolve => stream.on("error", resolve).destroy(reason))).toHaveProperty("code", code);
+      expect(stream).toHaveProperty("fd", null);
+    } finally {
+      fs.closeSync(fd);
+    }
+  });
+
+  it("end() does not throw for a pipe whose reader has left", async () => {
+    using dir = tempDir("filesink-reader-left", {});
+    const fifo = join(String(dir), "fifo");
+    mkfifo(fifo, 0o666);
+    const readFd = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const sink = Bun.file(fifo).writer();
+    sink.write("x");
+    fs.closeSync(readFd);
+    await new Promise(setImmediate);
+    expect(await sink.end()).toBeNumber();
+  });
 });
 
 it("end() reports the error if a write() could not flush what was buffered", async () => {
@@ -1981,4 +2103,65 @@ it.skipIf(!isWindows)("start() works on a writer that was closed with queued dat
   await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
   expect(await proc.stdout.text()).toBe("true\n");
   expect(await proc.exited).toBe(0);
+});
+
+it("a writer that is collected still writes what it has buffered", async () => {
+  using dir = tempDir("filesink-collected", {});
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `for (let i = 0; i < 20; i++) Bun.file("out" + i).writer().write("data");
+       Bun.gc(true);
+       await new Promise(setImmediate);
+       let missing = 0;
+       for (let i = 0; i < 20; i++) missing += (await Bun.file("out" + i).text()) !== "data";
+       console.log(missing);`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+it.skipIf(!isPosix)("a writer that is collected waits for room in a pipe", async () => {
+  using dir = tempDir("filesink-collected-fifo", {});
+  mkfifo(join(String(dir), "fifo"), 0o666);
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { openSync, readSync, writeSync, constants } = require("node:fs");
+       const untilItWouldBlock = io => {
+         let total = 0;
+         try {
+           for (let n; (n = io()) > 0; ) total += n;
+         } catch (e) {
+           if (e.code !== "EAGAIN") throw e;
+         }
+         return total;
+       };
+       const page = Buffer.alloc(512);
+       const reader = openSync("fifo", constants.O_RDONLY | constants.O_NONBLOCK);
+       const filler = openSync("fifo", constants.O_WRONLY | constants.O_NONBLOCK);
+       let left = untilItWouldBlock(() => writeSync(filler, page)) + untilItWouldBlock(() => writeSync(filler, "x"));
+       for (let i = 0; i < 20; i++) left += Bun.file("fifo").writer().write("data");
+       Bun.gc(true);
+       for (let i = 0; i < 2; i++) await new Promise(setImmediate);
+       while (left > 0) {
+         left -= untilItWouldBlock(() => readSync(reader, page));
+         await new Promise(setImmediate);
+       }
+       console.log(left);`,
+    ],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });

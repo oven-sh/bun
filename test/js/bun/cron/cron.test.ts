@@ -1790,6 +1790,34 @@ describe("cron execution mode", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    [["--cron-title=fork-job", "--cron-period=* * * * *"]],
+    [["--cron-title", "fork-job", "--cron-period", "* * * * *"]],
+  ])("fork() does not run its child as a cron job: %j", async flags => {
+    using dir = tempDir("bun-cron-test", {
+      "child.js": `console.log("child", JSON.stringify(process.execArgv));`,
+      "job.js": `
+        import { fork } from "node:child_process";
+        import { once } from "node:events";
+        export default {
+          async scheduled() {
+            console.log("exit", (await once(fork(import.meta.dir + "/child.js"), "exit"))[0]);
+          },
+        };
+      `,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "run", ...flags, "--smol", `${dir}/job.js`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+
+    expect(await proc.stdout.text()).toBe('child ["--smol"]\nexit 0\n');
+    expect(await proc.exited).toBe(0);
+  });
+
   test("scheduled handler receives scheduledTime as number", async () => {
     using dir = tempDir("bun-cron-test", {
       "time-check.ts": `

@@ -142,7 +142,8 @@ impl EncodedPattern {
                 Part::Group(_) => continue,
             }
         }
-        i == path.len()
+        // A final text part steps over a separator that is not there.
+        i == path.len() || i == path.len() + 1
     }
 }
 

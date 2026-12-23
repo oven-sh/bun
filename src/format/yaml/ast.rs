@@ -1309,7 +1309,16 @@ fn should_own_end_comment(nodes: &[Node<'_>], id: Id, comment: Position) -> bool
         return false;
     }
     match node.kind {
-        Kind::SequenceItem => comment.start.column > node.position.start.column,
+        // Prettier puts it under the text of a block scalar, which makes it a line of that text.
+        Kind::SequenceItem => {
+            comment.start.column > node.position.start.column
+                && !node.children.first().is_some_and(|child| {
+                    matches!(
+                        nodes[child.index()].kind,
+                        Kind::BlockFolded | Kind::BlockLiteral
+                    )
+                })
+        }
         Kind::MappingKey | Kind::MappingValue => {
             let parent_column = node
                 .parent

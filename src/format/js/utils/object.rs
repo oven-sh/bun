@@ -2,8 +2,8 @@
 
 use super::number::format_trimmed_number;
 use super::string::{
-    FormatLiteralStringToken, StringLiteralParentKind, is_canonical_simple_number,
-    is_name_without_quotes, is_simple_number,
+    FormatLiteralStringToken, StringLiteralParentKind, has_substitution_of_html_template,
+    is_canonical_simple_number, is_name_without_quotes, is_simple_number,
 };
 use super::tailwindcss::{
     context_of_string, has_white_space, sorted_string_literal, sorted_template_text,
@@ -160,7 +160,12 @@ fn printed_key<'a>(
         return with_normalized_newlines(Cow::Owned([&b"`"[..], &sorted, b"`"].concat()));
     }
     match key.kind() {
-        KeyKind::Ident(name) if should_quote_keys(parent, f) => quoted(name.bytes(), f),
+        KeyKind::Ident(name)
+            if should_quote_keys(parent, f)
+                && !has_substitution_of_html_template(source, f.options()) =>
+        {
+            quoted(name.bytes(), f)
+        }
         KeyKind::Ident(_) | KeyKind::Private(_) | KeyKind::Computed(_) => Cow::Borrowed(source),
         KeyKind::String(_) => match unquoted(source, Some(parent), f) {
             Some(content) if should_unquote_keys(parent, f) => Cow::Borrowed(content),
@@ -206,8 +211,13 @@ fn unquoted<'a>(
     f: &Formatter<'a>,
 ) -> Option<&'a [u8]> {
     let content = string.get(1..string.len().saturating_sub(1))?;
+    if has_substitution_of_html_template(content, f.options()) {
+        return None;
+    }
     let is_javascript = f.file().is_javascript();
     let is_safe = match parent {
+        // Angular's lexer only has ASCII names. Prettier prints `{ größe: a }`, which Angular rejects.
+        _ if f.options().in_html.root.is_angular() && !content.is_ascii() => false,
         Some(AstNodes::TSMethodSignature(_)) if content == b"new" => false,
         // With `strictPropertyInitialization`, TypeScript treats a property with a quoted name
         // differently.

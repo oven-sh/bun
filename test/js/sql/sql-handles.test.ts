@@ -2022,14 +2022,24 @@ describe("what a handle keeps", () => {
     }
   };
   /** Whether a query that waits for the one connection of the pool gets it. */
-  const isGivenBack = async (sql: SQL) => {
+  const isGivenBack = async (sql: SQL, collections = 50) => {
     let served = false;
     const query = sql.unsafe("SELECT 'next'").then(() => void (served = true));
-    await passes(50, () => served);
+    await passes(collections, () => served);
     if (served) await query;
     else query.catch(() => {});
     return served;
   };
+
+  describe.each(adapters)("$adapter: a method that was taken off its reservation keeps it", entry => {
+    test.each(["release", "close", "begin", "beginDistributed"] as const)("%s", method =>
+      withServer(entry, async ({ sql }) => {
+        const take = async () => (await sql.reserve())[method];
+        const kept = await take();
+        expect([await isGivenBack(sql, 5), typeof kept]).toEqual([false, "function"]);
+      }),
+    );
+  });
 
   test.each(adapters)("$adapter: a dropped reservation goes back when what runs on it has settled", entry =>
     withServer(entry, async ({ sql, log, hold }) => {

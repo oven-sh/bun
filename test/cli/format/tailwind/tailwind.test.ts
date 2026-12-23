@@ -381,6 +381,17 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
     expect(result).toMatchObject({ files: [`${input}a  ;\n`], exitCode: 2 });
   });
 
+  test("a string in a logical expression next to `+` keeps its space", async () => {
+    const files = {
+      ...version4,
+      ".oxfmtrc.json": '{ "sortTailwindcss": {} }',
+      "a.jsx": '<a className={"a" + (b ?? " p-4 flex")} />;\n',
+    };
+    const result = await format(files, ["a.jsx"]);
+    expect(result.files).toEqual(['<a className={"a" + (b ?? " flex p-4")} />;\n']);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("classes that Tailwind doesn't know come first, in their original order", async () => {
     const files = { ...version4, ".oxfmtrc.json": '{ "sortTailwindcss": true }' };
     const result = await format({ ...files, "a.jsx": '<a className="p-4 card flex big" />;\n' }, ["a.jsx"]);
@@ -602,6 +613,17 @@ if (now.join() !== before.join()) throw new Error("There is " + now.filter(it =>
       expect(written.files).toEqual(expected.with(2, allows ? '<a className="p-4 flex" />;\na;\n' : expected[2]));
       expect(written.exitCode).toBe(allows ? 0 : 2);
     }
+  });
+
+  test("doesn't sort an @apply with a line comment", async () => {
+    const files = {
+      ...version4,
+      ".oxfmtrc.json": '{ "sortTailwindcss": {} }',
+      "a.scss": "a {\n  @apply p-4 // b\n    flex;\n  color: red;\n}\n",
+    };
+    const result = await format(files, ["a.scss"]);
+    expect(result.files).toEqual(["a {\n  @apply p-4 // b\n    flex;\n  color: red;\n}\n"]);
+    expect(result.exitCode).toBe(0);
   });
 
   test("doesn't run anything for files without classes", async () => {

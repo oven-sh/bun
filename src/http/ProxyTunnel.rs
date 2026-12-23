@@ -437,20 +437,22 @@ impl ProxyTunnel {
         (lent_wrapper.or(self.wrapper.as_ref())).expect("lent by run_wrapper")
     }
 
-    /// Outer socket became writable.
+    /// Outer socket became writable. Returns whether it took bytes that it had refused.
     pub(crate) fn on_writable(
         &self,
         socket: OuterSocket,
         lent_wrapper: Option<&SSLWrapper>,
-    ) -> Result<(), TunnelClosed> {
+    ) -> Result<bool, TunnelClosed> {
         scoped_log!(http_proxy_tunnel, "ProxyTunnel onWritable");
         let mut handler = EncryptHandler {
             socket,
             result: Ok(()),
         };
+        let wrapper = self.wrapper(lent_wrapper);
+        let refused = wrapper.refused_ciphertext();
         // Sends what the socket refused, then cycles through the SSL state machine.
-        self.wrapper(lent_wrapper).flush(&mut handler);
-        handler.result
+        wrapper.flush(&mut handler);
+        (handler.result).map(|()| wrapper.refused_ciphertext() < refused)
     }
 
     /// Encrypted bytes arrived on the outer socket of `client`, which has a tunnel.

@@ -416,6 +416,18 @@ test.concurrent.each<[string, Workspace[]]>([
   await expectAddedOnlyTo(dir, before, edited);
 });
 
+test.concurrent.each(["workspace:*", "workspace:../.."])("a relation follows %s to the root", async spec => {
+  const dir = await makeMonorepo({ api: { name: "api", dependencies: { root: spec } } });
+  await installOk(dir);
+  const before = await allPackageJsonTexts(dir);
+
+  const { stderr, exitCode } = await run(["add", "no-deps", "--filter", "...^root"], dir);
+  expect(stderr).toBe("Saved lockfile\n");
+  expect(exitCode).toBe(0);
+
+  await expectAddedOnlyTo(dir, before, ["api"]);
+});
+
 test.concurrent("a negated relation subtracts the whole closure", async () => {
   {
     const dir = await makeMonorepo(GRAPH);

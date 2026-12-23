@@ -1866,8 +1866,9 @@ impl Tree {
                 if dependency.behavior.is_workspace() {
                     return HoistDependencyResult::Hoisted; // 1
                 }
-                // same package lists this name in another dependency group
-                if METHOD == BuilderMethod::Filter {
+                // Same package lists this name in another dependency group. An optional peer never
+                // installs a copy of its own, so it cannot take the place.
+                if METHOD == BuilderMethod::Filter && !dependency.behavior.is_optional_peer() {
                     return HoistDependencyResult::Contested {
                         id: self_id,
                         pkg_id: package_id,

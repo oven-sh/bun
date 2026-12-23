@@ -2849,6 +2849,30 @@ test.concurrent.each([
   expect(second.exitCode).toBe(0);
 });
 
+test.concurrent.skipIf(isWindows).each(["", "#pkg-a"])(
+  "resolves a signed commit when log.showSignature is set (%p)",
+  async committish => {
+    using dir = tempDir("git-dep-show-signature", { "gpg": "#!/bin/sh\necho 'gpg: Signature made' >&2\n" });
+    const root = String(dir);
+    chmodSync(join(root, "gpg"), 0o755);
+    writeFileSync(join(root, "config"), `[log]\nshowSignature = true\n[gpg]\nprogram = ${join(root, "gpg")}\n`);
+    const bare = await makeSharedRepo(root, [{ name: "pkg", branch: "pkg-a" }]);
+    const sh = new Bun.$.Shell().cwd(bare).env(gitEnv);
+    const signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----";
+    const commit = (await sh`git cat-file commit pkg-a`.text()).replace("\n\n", `\n${signature}\n\n`);
+    const signed = (await sh`git hash-object -t commit -w --stdin < ${Buffer.from(commit)}`.text()).trim();
+    await git(bare, "update-ref", "refs/heads/pkg-a", signed);
+    await git(bare, "symbolic-ref", "HEAD", "refs/heads/pkg-a");
+    const project = writeProject(root, { pkg: `git+${pathToFileURL(bare)}${committish}` });
+
+    const env = { GIT_CONFIG_GLOBAL: join(root, "config") };
+    const { stderr, exitCode } = await runInstall(project, join(root, "cache"), env);
+    expect(diagnostics(stderr)).toEqual([]);
+    expect((await lockedPackages(project)).pkg[2]).toBe(signed);
+    expect(exitCode).toBe(0);
+  },
+);
+
 // It's neither a URL nor an scp-style path, so git would read it as a directory in the project and clone that.
 test.concurrent.skipIf(isWindows)("does not hand a bare word to git clone", async () => {
   const { calls, stderr, exitCode } = await failingGitCalls("git+:latest");
@@ -2874,7 +2898,20 @@ test.concurrent("does not read a committish as an option of git", async () => {
   expect(exitCode).toBe(1);
 });
 
-// So does a bun.lock. Neither the URL nor the commit of a row is an option of git.
+test.concurrent("does not read a committish as a path in the project", async () => {
+  using dir = tempDir("git-dep-path-committish", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "pkg", branch: "pkg-a" }]);
+  await git(bare, "symbolic-ref", "HEAD", "refs/heads/pkg-a");
+  const project = writeProject(root, { pkg: `git+${pathToFileURL(bare)}#index.js` });
+  writeFileSync(join(project, "index.js"), "");
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "cache"), {});
+  expect(diagnostics(stderr)).toContain(`error: no commit matching "index.js" found for "pkg" (but repository exists)`);
+  expect(exitCode).toBe(1);
+});
+
+// A bun.lock can come from anyone too. Neither the URL nor the commit of a row is an option of git.
 test.concurrent.each([
   ["URL", (url: string, sha: string) => [`pkg@git+--upload-pack=touch written-by-git#${sha}`, {}, sha]],
   ["commit", (url: string) => [`pkg@${url}#--output=written-by-git`, {}, "--output=written-by-git"]],

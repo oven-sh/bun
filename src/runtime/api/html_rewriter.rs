@@ -1657,6 +1657,13 @@ impl Drop for LentUnit {
     }
 }
 
+const MAX_CHECKPOINT_DEPTH: u32 = 16;
+
+thread_local! {
+    /// Microtask checkpoints of handlers that are on this thread's stack.
+    static CHECKPOINT_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
 /// The message reaches JS when no error was recorded.
 #[cold]
 fn stopped() -> lol_html::HandlerResult {
@@ -1728,11 +1735,17 @@ impl RewriterPipe {
         };
 
         // One checkpoint settles an `async` handler that never truly waits. Any other suspends the rewrite.
+        // The checkpoint runs other rewrites, whose handlers come here too: past a few levels, suspend instead.
+        let depth = CHECKPOINT_DEPTH.get();
         if promise.status() == jsc::js_promise::Status::Pending
-            && (global.drain_microtasks_and_next_ticks().is_err()
-                || !global.clear_exception_except_termination())
+            && (depth < MAX_CHECKPOINT_DEPTH || self.sync_return_type.is_some())
         {
-            return stopped();
+            CHECKPOINT_DEPTH.set(depth + 1);
+            let drained = global.drain_microtasks_and_next_ticks();
+            CHECKPOINT_DEPTH.set(depth);
+            if drained.is_err() || !global.clear_exception_except_termination() {
+                return stopped();
+            }
         }
 
         match promise.status() {

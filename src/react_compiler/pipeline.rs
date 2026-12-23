@@ -159,6 +159,11 @@ pub(crate) fn compile_fn(
     let mut env = Environment::with_config(env_config.clone());
     env.fn_type = fn_type;
     env.output_mode = context.output_mode;
+    // An outlined function moves out of the function, to where that name is not in scope.
+    if host.uses_own_name() {
+        env.config.enable_function_outlining = false;
+        env.config.enable_jsx_outlining = false;
+    }
     // ProgramContext owns these `String`s for the whole compile; `StoreStr`
     // borrows their bytes under the same lifetime contract as arena slices.
     let borrow = |s: &Option<String>| s.as_deref().map(|s| StoreStr::new(s.as_bytes()));

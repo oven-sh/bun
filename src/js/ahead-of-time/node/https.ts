@@ -1,11 +1,14 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 65116180c1a302a0da287cecd10e831f07991c8b4b2a7b74aca12224a676611a.
+// Written against that file with the SHA-256 8533f2ea461535225c8f3a1eaeb580ef9edf75407428f13f100eba419e8fec0a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
 // The client portions (Agent, request, get) are a port of Node.js's lib/https.js
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js
-const http = require("node:http");
+// Loads node:_http_server, which fills httpServerParts.
+require("node:http");
+const { ClientRequest } = require("node:_http_client");
+const { Agent: HttpAgent } = require("node:_http_agent");
 const { isIP } = require("internal/net/isIP");
 const { isURL, urlToHttpOptions } = require("internal/url");
 const { kEmptyObject, once } = require("internal/shared");
@@ -65,7 +68,7 @@ function request(...args: [input?: unknown, options?: unknown, cb?: unknown]) {
   options._defaultAgent = https.globalAgent;
   ArrayPrototypeUnshift.$call(args, options);
 
-  return new http.ClientRequest(...(args as any));
+  return new ClientRequest(...(args as any));
 }
 
 function get(input, options, cb) {
@@ -405,7 +408,7 @@ function Agent(options): void {
   options = { __proto__: null, ...options };
   options.defaultPort ??= 443;
   options.protocol ??= "https:";
-  http.Agent.$call(this, options);
+  HttpAgent.$call(this, options);
 
   this.maxCachedSessions = this.options.maxCachedSessions;
   if (this.maxCachedSessions === undefined) this.maxCachedSessions = 100;
@@ -415,7 +418,7 @@ function Agent(options): void {
     list: [],
   };
 }
-$toClass(Agent, "Agent", http.Agent);
+$toClass(Agent, "Agent", HttpAgent);
 Agent.prototype.createConnection = createConnection;
 
 // `"" + value` is "[object ...]" for every value but a string, a Buffer, a TypedArray or an array of those.
@@ -465,7 +468,7 @@ function pfxPoolKey(pfx: unknown, passphrase: unknown) {
  * Gets a unique name for a set of options.
  */
 Agent.prototype.getName = function getName(options = kEmptyObject) {
-  let name = http.Agent.prototype.getName.$call(this, options);
+  let name = HttpAgent.prototype.getName.$call(this, options);
 
   const {
     ca,

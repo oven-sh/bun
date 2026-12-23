@@ -1440,6 +1440,17 @@ impl<'a> LinkerContext<'_, 'a> {
                 // Then include the part range
                 hasher.write_ints(&[part_range.part_index_begin, part_range.part_index_end]);
             }
+
+            // An entry point whose file lives in another chunk prints no part, so two of them can print the same text.
+            if js.parts_in_chunk_in_order.is_empty() && chunk.entry_point.is_entry_point() {
+                let source: &Source = &sources[chunk.entry_point.source_index() as usize];
+                hasher.write(source.path.namespace);
+                hasher.write(if source.path.is_file() {
+                    source.path.pretty
+                } else {
+                    source.path.text
+                });
+            }
         }
 
         // Hash the output path template as part of the content hash because we want

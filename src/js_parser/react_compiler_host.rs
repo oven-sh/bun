@@ -51,7 +51,18 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
     fn import_records(&self) -> &[js_ast::ImportRecord<'_>] {
         self.p.import_records.items()
     }
+    fn uses_own_name(&self) -> bool {
+        (self.p.react_compiler_own_name)
+            .is_some_and(|name| self.p.symbols[name.inner_index() as usize].use_count_estimate > 0)
+    }
+    fn cannot_be_props(&self, parameter: js_ast::Loc) -> bool {
+        self.p.react_compiler_non_props.contains(&parameter)
+    }
     fn is_module_level(&self, ref_: js_ast::Ref) -> bool {
+        // Declared in the scope of the arguments, but not by anything that the compiler replaces.
+        if self.p.react_compiler_own_name == Some(ref_) {
+            return true;
+        }
         let Some(symbol) = self.p.symbols.get(ref_.inner_index() as usize) else {
             return false;
         };
@@ -69,6 +80,9 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
         let name = symbol.original_name;
         let mut all = self.p.import_items_for_namespace.iter();
         all.find_map(|(namespace, items)| (items.get(name)?.ref_ == item).then_some(*namespace))
+    }
+    fn is_import_item(&self, ref_: js_ast::Ref) -> bool {
+        self.p.is_import_item.contains(ref_)
     }
     fn is_raw_template(&self, ref_: js_ast::Ref) -> bool {
         self.p.runtime_imports.at(b"__rawTemplate") == Some(ref_)
@@ -299,6 +313,79 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 .then_some(true)
             }
             _ => None,
+        }
+    }
+
+    /// Skips the type of a parameter, and notes it for the React Compiler if props can't have that type.
+    pub(crate) fn skip_parameter_type(
+        &mut self,
+        parameter: js_ast::Loc,
+    ) -> Result<(), crate::Error> {
+        if self.options.features.react_compiler.is_enabled() {
+            let before = self.lexer.snapshot();
+            // A syntax error is reported when the type is read again below.
+            self.lexer.is_log_disabled = true;
+            if matches!(self.scan_non_props_type(), Ok(true)) {
+                self.react_compiler_non_props.push(parameter);
+            }
+            self.lexer.restore(&before);
+        }
+        self.skip_type_script_type(js_ast::op::Level::Lowest)
+    }
+
+    /// Whether the type is a primitive, a literal, an array, a tuple or a function, which
+    /// babel-plugin-react-compiler's `isValidPropsAnnotation` rejects. May stop in the middle of the type.
+    fn scan_non_props_type(&mut self) -> Result<bool, crate::Error> {
+        use crate::lexer::T;
+        use crate::typescript::{SkipTypeOptions, SkipTypeOptionsBitset};
+        use js_ast::op::Level;
+
+        let mut is_non_props = match self.lexer.token {
+            T::TIdentifier => matches!(
+                self.lexer.identifier,
+                b"abstract" | b"bigint" | b"boolean" | b"never" | b"number" | b"string" | b"symbol"
+            ),
+            T::TStringLiteral
+            | T::TNoSubstitutionTemplateLiteral
+            | T::TTemplateHead
+            | T::TNumericLiteral
+            | T::TBigIntegerLiteral
+            | T::TMinus
+            | T::TTrue
+            | T::TFalse
+            | T::TOpenBracket
+            | T::TLessThan
+            | T::TNew => true,
+            T::TOpenParen => {
+                let before = self.lexer.snapshot();
+                let is_function = self.try_skip_type_script_arrow_args_with_backtracking()?;
+                self.lexer.restore(&before);
+                is_function
+            }
+            _ => false,
+        };
+        let head = SkipTypeOptionsBitset::only(SkipTypeOptions::StopBeforeSuffix);
+        self.skip_type_script_type_with_opts::<false>(Level::Lowest, head, None)?;
+        loop {
+            match self.lexer.token {
+                T::TDot => {
+                    self.lexer.next()?;
+                    self.lexer.next()?;
+                    let _ = self.skip_type_script_type_arguments::<{ crate::parser::TypeArgumentsIn::Type }>()?;
+                    is_non_props = false;
+                }
+                T::TOpenBracket => {
+                    self.lexer.next()?;
+                    is_non_props = self.lexer.token == T::TCloseBracket;
+                    if !is_non_props {
+                        self.skip_type_script_type(Level::Lowest)?;
+                    }
+                    self.lexer.expect(T::TCloseBracket)?;
+                }
+                T::TComma | T::TCloseParen => return Ok(is_non_props),
+                // A union, an intersection, a conditional type, or a default value, which hides the type from Babel.
+                _ => return Ok(false),
+            }
         }
     }
 

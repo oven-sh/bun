@@ -193,6 +193,16 @@ extern "C" uint64_t Bun__Lint__collectBetweenFiles(JSGlobalObject* globalObject,
     return heap.totalBytesAllocated();
 }
 
+extern "C" void Bun__Lint__releaseHeapAccess(JSGlobalObject* globalObject)
+{
+    globalObject->vm().heap.releaseAccess();
+}
+
+extern "C" void Bun__Lint__acquireHeapAccess(JSGlobalObject* globalObject)
+{
+    globalObject->vm().heap.acquireAccess();
+}
+
 NEVER_INLINE void addLintFunction(JSGlobalObject* globalObject, JSObject* object, ASCIILiteral name, unsigned length, NativeFunction function)
 {
     VM& vm = globalObject->vm();

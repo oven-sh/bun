@@ -442,6 +442,17 @@ describe("bundler", () => {
       stdout: "react\nreact\nreact\nreact\nundefined\nreact\nreact\nreact\nreact\nreact\nreact\n1 react\nreact\nreact",
     },
   });
+
+  itBundled("cjs2esm/UnwrappedModuleRequireInheritsFromObjectPrototype", {
+    files: {
+      "/entry.js": /* js */ `
+        const React = require("react");
+        console.log(typeof React.constructor, React.hasOwnProperty("useId"), require("react").hasOwnProperty("no"));
+      `,
+      "/node_modules/react/index.js": `exports.useId = () => 1;`,
+    },
+    run: { stdout: "function true false" },
+  });
   // A require() of an unwrapped package that initializes a destructuring
   // declaration is kept as a require expression that remembers it was
   // unwrapped, and prints as the namespace object. One inside try/catch is

@@ -198,6 +198,11 @@ fn run_git(command: &git::Command) -> Result<git::Finished, git::NotRun> {
         .map(Box::<[u8]>::from)
         .collect();
     let adapt = |variables: &mut bun_dotenv::Map| {
+        if variables.get(b"GIT_WORK_TREE").is_none()
+            && (variables.get(b"GIT_DIR")).is_some_and(|it| command.finds_by_itself(it))
+        {
+            variables.remove(b"GIT_DIR");
+        }
         for (name, value) in git::Command::VARIABLES {
             variables.put(name, value);
         }

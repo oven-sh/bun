@@ -1028,6 +1028,43 @@ describe("scripted server", () => {
     }
   });
 
+  test.each<[string, (tx: Bun.TransactionSQL) => PromiseLike<unknown>, string[]]>([
+    ["a transaction", tx => tx.unsafe("UPDATE"), ["UPDATE"]],
+    ["a savepoint", tx => tx.savepoint(sp => sp.unsafe("UPDATE")), ["SAVEPOINT s0", "UPDATE"]],
+  ])("a deadlock in %s ends the transaction, even if the callback goes on", async (_, deadlock, sent) => {
+    const commands: string[] = [];
+    const { port, server } = await mysqlServer({
+      onCommand(socket, payload) {
+        if (payload[0] !== COM_QUERY) return;
+        const text = payload.toString("latin1", 1);
+        commands.push(text);
+        socket.write(text === "UPDATE" ? mysqlErrPacket(1, 1213, "40001", "Deadlock found") : mysqlOkPacket(1));
+      },
+    });
+    try {
+      await using sql = new SQL({ url: `mysql://root@127.0.0.1:${port}/db`, max: 1 });
+      const errno = (promise: PromiseLike<unknown>) =>
+        promise.then(
+          () => "resolved",
+          err => err.errno,
+        );
+      const inside: unknown[] = [];
+      const transaction = await errno(
+        sql.begin(async tx => {
+          inside.push(await errno(deadlock(tx)), await errno(tx.unsafe("INSERT")));
+        }),
+      );
+      expect({ inside, transaction, commands }).toEqual({
+        inside: [1213, 1213],
+        transaction: 1213,
+        commands: ["START TRANSACTION", ...sent, "ROLLBACK"],
+      });
+      expect(await errno(sql.begin(async tx => void tx.unsafe("UPDATE").execute()))).toBe(1213);
+    } finally {
+      server.close();
+    }
+  });
+
   /** A result of one row, which names the query that it answers. */
   const owner = (name: string, startSeq: number, statusFlags?: number) =>
     mysqlTextResultSet(startSeq, [{ name: "owner", type: 0xfd }], [[name]], statusFlags);

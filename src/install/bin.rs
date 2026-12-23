@@ -1136,6 +1136,31 @@ impl<'a> Linker<'a> {
         Ok(())
     }
 
+    /// The OS follows a relative target from the link's real directory, which differs from
+    /// `abs_dest_dir` below a symlink such as `node_modules/<workspace>`.
+    #[cfg(not(windows))]
+    fn relative_target_in_other_folder(
+        &self,
+        abs_dest_dir: &[u8],
+        abs_target: &ZStr,
+    ) -> Result<Path, Error> {
+        let dest_dir = Path::from(abs_dest_dir);
+        let mut dest_buf = path::path_buffer_pool::get();
+        if !sys::exists(&dest_dir) {
+            self.make_bin_dir();
+        }
+        let real_dest_dir = sys::realpath(&dest_dir, &mut dest_buf)?;
+        if real_dest_dir == abs_dest_dir {
+            return Ok(Path::relative(abs_dest_dir, abs_target));
+        }
+
+        let target_dir = Path::from(path::dirname(abs_target).unwrap_or_default());
+        let mut target_buf = path::path_buffer_pool::get();
+        let real_target_dir = sys::realpath(&target_dir, &mut target_buf)?;
+        let real_target = Path::from_parts(&[real_target_dir, path::basename(abs_target)]);
+        Ok(Path::relative(real_dest_dir, &real_target))
+    }
+
     #[cfg(not(windows))]
     fn create_symlink(
         &mut self,
@@ -1144,7 +1169,12 @@ impl<'a> Linker<'a> {
         global: bool,
     ) -> Result<(), Error> {
         let abs_dest_dir = path::dirname(abs_dest).unwrap_or_default();
-        let rel_target: &ZStr = &Path::relative(abs_dest_dir, abs_target);
+        // A package and the `.bin` beside it are below the same symlinks.
+        let rel_target: &ZStr = &if global || self.target_node_modules_path.is_none() {
+            Path::relative(abs_dest_dir, abs_target)
+        } else {
+            self.relative_target_in_other_folder(abs_dest_dir, abs_target)?
+        };
 
         let mut result = sys::symlink_running_executable(rel_target, abs_dest);
 

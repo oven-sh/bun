@@ -1798,6 +1798,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let outlined_len = rc.outlined_len();
             let compiled = {
                 let arena = p.arena;
+                p.react_compiler_own_name =
+                    (pending.own_name).filter(|&r| Some(r) != pending.binding);
                 let host = &mut crate::react_compiler_host::ReactCompilerHost::new(p);
                 bun_react_compiler::maybe_compile_pending(
                     &mut rc,
@@ -1808,6 +1810,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     name,
                 )
             };
+            p.react_compiler_own_name = None;
             if !pending.is_top_level {
                 p.react_compiler_outlined_from_nested
                     .extend(rc.take_outlined_from(outlined_len));

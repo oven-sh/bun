@@ -313,6 +313,8 @@ impl FileRoute {
             || req.header(b"if-range").is_some()
         {
             let Ok(lmd) = self.last_modified_date() else {
+                // The VM is terminating. uWS aborts the process if a handler leaves the request unanswered.
+                resp.force_close();
                 return Serve::Done;
             };
             lmd

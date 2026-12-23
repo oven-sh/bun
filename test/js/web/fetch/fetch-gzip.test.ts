@@ -572,6 +572,38 @@ describe("corrupt compressed responses", () => {
     }
   }
 
+  it("writes nothing to stderr", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const encoding = new URL(req.url).pathname.slice(1);
+        return new Response(bodies[encoding][0], { headers: { "Content-Encoding": encoding } });
+      },
+    });
+    const fixture = /* js */ `
+      for (const encoding of ${JSON.stringify(Object.keys(bodies))}) {
+        const url = process.argv[1] + encoding;
+        const whole = await (await fetch(url)).bytes().catch(e => e.code);
+        const streamed = await Array.fromAsync((await fetch(url)).body).catch(e => e.code);
+        console.log(encoding, whole, streamed);
+      }
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture, server.url.href],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: Object.entries(bodies)
+        .map(([encoding, [, code]]) => `${encoding} ${code} ${code}\n`)
+        .join(""),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   it("redirect with a malformed chunked body: follow succeeds, manual surfaces the body error", async () => {
     // Redirects are followed on the response head (WHATWG HTTP-redirect fetch),
     // so a parse failure in the discarded 3xx body must not affect redirect:
@@ -1559,17 +1591,12 @@ describe("Content-Encoding: deflate, zlib-wrapped or raw", () => {
     try {
       results = JSON.parse(stdout);
     } catch {}
-    expect({
-      results,
-      errorLines: stderr.split("\n").filter(line => line.includes("Decompression error")).length,
-      exitCode,
-    }).toEqual({
+    expect({ results, stderr, exitCode }).toEqual({
       results: {
         ...Object.fromEntries(Object.keys(decodes).map(body => [body, everyCell("ok")])),
         ...Object.fromEntries(Object.keys(fails).map(body => [body, everyCell("ZlibError")])),
       },
-      // Only a body that fails prints an error: one line for each of its nine cells.
-      errorLines: Object.keys(fails).length * 9,
+      stderr: "",
       exitCode: 0,
     });
   });

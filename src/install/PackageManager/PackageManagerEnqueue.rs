@@ -2887,18 +2887,31 @@ fn enqueue_local_tarball(
     // can be reallocated concurrently by the main thread while processing
     // other dependencies (e.g. `appendPackage` / `StringBuilder.append`
     // in `Package.fromNPM`).
-    let (tarball_path, normalize) =
-        match local_tarball_base_dir(&this.lockfile, subject.dependency(), path) {
-            None => (stored_string(&from_portable_rooted(path)), true),
-            Some(base_dir) => (
-                stored_string(&Path::resolve(&[
-                    FileSystem::get().top_level_dir(),
-                    base_dir,
-                    &from_portable(path),
-                ])),
-                false,
-            ),
-        };
+    let top_level_dir = FileSystem::get().top_level_dir();
+    let mut base_dir = local_tarball_base_dir(&this.lockfile, subject.dependency(), path);
+    // The root comes first: overrides and catalogs are relative to it.
+    if base_dir.is_none()
+        && let Task::Subject::Package { id, reached_by } = subject
+        && let Some(workspace) =
+            workspace_with_tarball_of_peer(&this.lockfile, reached_by, id, path)
+        && !bun_sys::exists(&Path::resolve(&[
+            top_level_dir,
+            &from_portable_rooted(path),
+        ]))
+    {
+        base_dir = Some(workspace);
+    }
+    let (tarball_path, normalize) = match base_dir {
+        None => (stored_string(&from_portable_rooted(path)), true),
+        Some(base_dir) => (
+            stored_string(&Path::resolve(&[
+                top_level_dir,
+                base_dir,
+                &from_portable(path),
+            ])),
+            false,
+        ),
+    };
 
     let job = Task::Job::Extract {
         tarball: ExtractTarball {
@@ -2923,21 +2936,67 @@ fn enqueue_local_tarball(
     Task::Task::create(this, task_id, job)
 }
 
+/// A peer dependency usually names a range, so it doesn't say where its tarball is. Returns the
+/// directory of a workspace that depends on `package_id` with `path`. `None` if a package that
+/// is not a workspace does too, or if two workspaces mean different files.
+fn workspace_with_tarball_of_peer<'a>(
+    lockfile: &'a Lockfile::Lockfile,
+    dependency_id: DependencyID,
+    package_id: PackageID,
+    path: &[u8],
+) -> Option<&'a [u8]> {
+    if !lockfile.buffers.dependencies[dependency_id]
+        .behavior
+        .is_peer()
+    {
+        return None;
+    }
+    let top_level_dir = FileSystem::get().top_level_dir();
+    let file_in = |dir: &[u8]| Path::resolve(&[top_level_dir, dir, &from_portable(path)]);
+    let mut found: Option<&[u8]> = None;
+    for (list, owner) in
+        (lockfile.packages.items_dependencies().iter()).zip(lockfile.packages.items_resolution())
+    {
+        for id in list.ids() {
+            if lockfile.buffers.resolutions[id].get() != Some(package_id)
+                || !declares_local_tarball(lockfile, id, path)
+            {
+                continue;
+            }
+            let ResolutionKind::Workspace(dir) = owner.kind() else {
+                return None;
+            };
+            let dir = lockfile.str(dir);
+            if found.is_some_and(|found| file_in(found).as_bytes() != file_in(dir).as_bytes()) {
+                return None;
+            }
+            found = Some(dir);
+        }
+    }
+    found
+}
+
+fn declares_local_tarball(
+    lockfile: &Lockfile::Lockfile,
+    dependency_id: DependencyID,
+    path: &[u8],
+) -> bool {
+    matches!(
+        &lockfile.buffers.dependencies[dependency_id].version.value,
+        dependency::Value::Tarball(dependency::TarballInfo {
+            uri: dependency::tarball::Uri::Local(declared_path),
+            ..
+        }) if lockfile.str(declared_path) == path
+    )
+}
+
 /// The workspace or `file:` folder directory that `path` is relative to; `None` is the top-level dir.
 fn local_tarball_base_dir<'a>(
     lockfile: &'a Lockfile::Lockfile,
     dependency_id: DependencyID,
     path: &[u8],
 ) -> Option<&'a [u8]> {
-    let declared = &lockfile.buffers.dependencies[dependency_id].version;
-    let declared_by_parent = matches!(
-        &declared.value,
-        dependency::Value::Tarball(dependency::TarballInfo {
-            uri: dependency::tarball::Uri::Local(declared_path),
-            ..
-        }) if lockfile.str(declared_path) == path
-    );
-    if !declared_by_parent {
+    if !declares_local_tarball(lockfile, dependency_id, path) {
         // Overrides, resolutions and catalogs are all written in the root package.json.
         return None;
     }

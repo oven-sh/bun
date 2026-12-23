@@ -270,6 +270,20 @@ const cases: Case[] = [
       "packages/pkg2/node_modules/two-range-deps": "two-range-deps@1.0.0",
     },
   },
+  {
+    name: "a package that was first reached under an alias",
+    bunfig: ["no-deps"],
+    packageJson: { name: "workspace-root", workspaces: ["packages/*"] },
+    files: {
+      "packages/pkg1/package.json": JSON.stringify({
+        name: "pkg1",
+        dependencies: { "alias": "npm:no-deps@1.0.0", "no-deps": "1.0.0" },
+      }),
+    },
+    stdout: ["1 package installed"],
+    store: ["no-deps@1.0.0", "node_modules"],
+    links: { "node_modules/no-deps": "no-deps@1.0.0" },
+  },
 ];
 
 describe("publicHoistPattern", () => {

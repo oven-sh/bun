@@ -510,6 +510,8 @@ pub(crate) fn relation_graph(
     let mut index_by_hash: HashMap<PackageNameHash, u32> = HashMap::with_capacity(targets.len());
     for (i, target) in targets.iter().enumerate() {
         let Some(hash) = target.name_hash else {
+            // "workspace:" also links the root package.
+            index_by_path.insert(b".", i as u32);
             continue;
         };
         index_by_hash.insert(hash, i as u32);

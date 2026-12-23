@@ -22,6 +22,20 @@ test.concurrent.skipIf(isWindows)(
       result.cwdIsRoot = process.cwd() === root;
       result.resolve = path.resolve("x") === path.join(root, "x");
       result.relativeRead = fs.readFileSync(path.basename(asset), "utf8");
+      const requests: string[] = [];
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: request => (requests.push(new URL(request.url).pathname), new Response()),
+      });
+      const s3: any = { endpoint: server.url.origin, bucket: "bucket", accessKeyId: "a", secretAccessKey: "b" };
+      const note = (error: any) => requests.push(error.code);
+      await new Bun.S3Client(s3).write("dir/key", "x").catch(note);
+      await Bun.file("s3://dir/read", s3).text().catch(note);
+      await Bun.write("s3://dir/written", "x", s3).catch(note);
+      server.stop(true);
+      result.s3Requests = requests;
+      result.mkdirNamedLikeS3 = code(() => fs.mkdirSync("s3://dir", { recursive: true }));
       result.childStartsOutside = String(Bun.spawnSync(["pwd"]).stdout).trim() === before;
       result.chdirIntoFile = code(() => process.chdir(asset));
       result.chdirNowhere = code(() => process.chdir(root + "/nowhere"));
@@ -59,13 +73,24 @@ test.concurrent.skipIf(isWindows)(
       stderr: "pipe",
     });
     expect({ stderr: await build.stderr.text(), exitCode: await build.exited }).toMatchObject({ exitCode: 0 });
-    const { stdout, stderr, exitCode } = await runCommand([executable], String(dir));
+    // An inherited proxy would get the S3 requests instead of the server.
+    const { stdout, stderr, exitCode } = await runCommand([executable], String(dir), {
+      ...bunEnv,
+      HTTP_PROXY: undefined,
+      HTTPS_PROXY: undefined,
+      ALL_PROXY: undefined,
+      http_proxy: undefined,
+      https_proxy: undefined,
+      all_proxy: undefined,
+    });
     expect({ result: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
       result: {
         chdir: "fine",
         cwdIsRoot: true,
         resolve: true,
         relativeRead: "hello asset",
+        s3Requests: ["/bucket/dir/key", "/bucket/dir/read", "/bucket/dir/written"],
+        mkdirNamedLikeS3: "EROFS",
         childStartsOutside: true,
         chdirIntoFile: "ENOTDIR",
         chdirNowhere: "ENOENT",

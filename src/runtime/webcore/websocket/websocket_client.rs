@@ -1322,14 +1322,17 @@ impl<const SSL: bool> Client<SSL> {
     }
 
     pub(crate) fn has_backpressure(&self) -> bool {
-        if self.send_buffer.borrow().readable_length() > 0 {
-            return true;
-        }
-        self.tunnel().is_some_and(|t| t.has_backpressure())
+        self.buffered_amount() > 0
     }
 
     pub(crate) fn buffered_amount(&self) -> usize {
+        let sealed = if SSL {
+            self.tcp.get().ssl_spill_len() as usize
+        } else {
+            0
+        };
         self.send_buffer.borrow().readable_length()
+            + sealed
             + self.tunnel().map_or(0, |t| t.buffered_amount())
     }
 

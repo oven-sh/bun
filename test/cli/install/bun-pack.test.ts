@@ -2059,6 +2059,19 @@ ${">>>>>>>"} feature
     });
   }
 
+  test.each([
+    ["workspace:pkgs/plain", "0.5.0"],
+    ["workspace:", "0.5.0"],
+    ["workspace:^ ", "^0.5.0"],
+  ])("replaces %j with the version of the workspace of that name", async (spec, published) => {
+    using dir = createDirectoryWorkspace({ dependencies: { plain: spec } });
+
+    await pack(join(dir, "pkgs", "ui"), bunEnv);
+
+    const tarball = readTarball(join(dir, "pkgs", "ui", "acme-ui-2.0.0.tgz"));
+    expect(JSON.parse(tarball.entries[0].contents).dependencies).toEqual({ plain: published });
+  });
+
   test("replaces workspace: directories with the version of the workspace in that directory", async () => {
     using dir = createDirectoryWorkspace({
       dependencies: {

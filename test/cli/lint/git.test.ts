@@ -476,6 +476,27 @@ describe.concurrent.each(commands)("bun %s", command => {
     expect(await git(root, "status", "--porcelain")).toBe("");
   });
 
+  test.skipIf(isWindows).each(["linked work tree", "separate git directory"])(
+    "works in a pre-commit hook that enters a subdirectory, %s",
+    async kind => {
+      using repo = await repository({ "app/a.js": tidy });
+      using other = tempDir("bun-lint-git-other", {});
+      const elsewhere = join(realpathSync(String(other)), "it");
+      const isLinked = kind === "linked work tree";
+      if (isLinked) await git(repo.root, "worktree", "add", "-q", "-b", "linked", elsewhere);
+      else await git(repo.root, "init", "-q", "--template=", "--separate-git-dir", elsewhere);
+      const [root, gitDirectory] = isLinked ? [elsewhere, join(repo.root, ".git")] : [repo.root, elsewhere];
+      const words = [bunExe(), ...writing[command], "--staged"].map(it => `'${it}'`).join(" ");
+      write(gitDirectory, "hooks/pre-commit", `#!/bin/sh\ncd app && exec ${words}\n`);
+      chmodSync(join(gitDirectory, "hooks/pre-commit"), 0o755);
+
+      write(root, "app/a.js", before);
+      await git(root, "add", "app/a.js");
+      await git(root, "commit", "-q", "-m", "what is staged");
+      expect(await git(root, "show", "HEAD:app/a.js")).toBe(after[command]);
+    },
+  );
+
   test.skipIf(isWindows)("git never runs programs named in the repository's config", async () => {
     using repo = await repository({ "a.js": tidy, "b.js": tidy, ".gitattributes": "*.js diff=mine\n" });
     const { root } = repo;

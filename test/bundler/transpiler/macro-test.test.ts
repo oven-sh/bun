@@ -2,6 +2,7 @@ import { escapeHTML } from "bun" with { type: "macro" };
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { existsSync, symlinkSync } from "node:fs";
+import { SourceMap, type SourceMapping } from "node:module";
 import path from "node:path";
 import defaultMacro, {
   addStrings,
@@ -459,6 +460,45 @@ test.concurrent("a macro that returns an empty JSON Blob doesn't change what an 
     stderr: "",
     exitCode: 0,
   });
+});
+
+test.concurrent("the JSON that a macro returns is mapped to the call", async () => {
+  const lines = [
+    `import { json } from "./m.ts" with { type: "macro" };`,
+    `console.log(json());`,
+    `console.log("end");`,
+  ];
+  using dir = tempDir("macro-json-source-map", {
+    "m.ts": `export const json = () => Response.json({ first: [1, { second: "value" }], third: null });`,
+    "index.ts": lines.join("\n") + "\n",
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "index.ts", "--sourcemap=external", "--outdir=out"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "inherit",
+  });
+  expect(await proc.exited).toBe(0);
+  const code = await Bun.file(path.join(String(dir), "out", "index.js")).text();
+  const map = new SourceMap(await Bun.file(path.join(String(dir), "out", "index.js.map")).json());
+  const positions = ["first", "1", "second", "value", "third", "null"].map(word => {
+    const before = code.slice(0, code.indexOf(word)).split("\n");
+    const { originalLine, originalColumn } = map.findEntry(before.length - 1, before.at(-1)!.length) as SourceMapping;
+    return [originalLine, originalColumn];
+  });
+  expect(positions).toEqual(Array(6).fill([1, lines[1].indexOf("json")]));
+});
+
+test.concurrent("a macro can return JSON that is longer than a file whose last line is not ASCII", async () => {
+  using dir = tempDir("macro-json-longer-than-file", {
+    "m.ts": `export const json = () => Response.json(Array.from({ length: 200 }, (_, i) => i));`,
+    "index.ts": `import { json } from "./m.ts" with { type: "macro" };\nconsole.log(json().at(-1), "é");`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.ts"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toEndWith("199 é\n");
+  expect(exitCode).toBe(0);
 });
 
 // The classification follows the MIME essence, not the category table the runtime uses for blob types:

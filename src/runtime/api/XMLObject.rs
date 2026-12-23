@@ -145,6 +145,7 @@ pub(crate) fn stringify<'a>(
         stack_check: StackCheck::init(),
         builder: wtf::StringBuilder::init(),
         indent: 0,
+        in_text: 0,
         space: Space::init(global, space_value)?,
         visiting: HashMap::default(),
     };
@@ -261,6 +262,8 @@ struct Stringifier {
     stack_check: StackCheck,
     builder: wtf::StringBuilder,
     indent: usize,
+    /// Open elements that have text: nothing inside them is indented.
+    in_text: usize,
     space: Space,
     // NOTE: `JSValue` keys live on the heap here, but every entry is also
     // live on the native stack via the recursion chain, so the conservative
@@ -387,7 +390,8 @@ impl Stringifier {
             return Ok(());
         }
         self.builder.append_lchar(b'>');
-        let pretty = self.space.is_pretty() && !has_text;
+        let pretty = self.space.is_pretty() && !has_text && self.in_text == 0;
+        self.in_text += usize::from(has_text);
         if pretty {
             self.indent += 1;
         }
@@ -422,6 +426,7 @@ impl Stringifier {
                 }
             }
         }
+        self.in_text -= usize::from(has_text);
         if pretty {
             self.indent -= 1;
             self.newline();
@@ -744,7 +749,8 @@ impl Stringifier {
 
         // Pass 2: child elements and text, in key order. Element-only
         // content is indented when pretty-printing.
-        let pretty = self.space.is_pretty() && !has_text;
+        let pretty = self.space.is_pretty() && !has_text && self.in_text == 0;
+        self.in_text += usize::from(has_text);
         if pretty {
             self.indent += 1;
         }
@@ -767,6 +773,7 @@ impl Stringifier {
             }
             self.stringify_compact_element(global, &key, child, pretty)?;
         }
+        self.in_text -= usize::from(has_text);
         if pretty {
             self.indent -= 1;
             self.newline();

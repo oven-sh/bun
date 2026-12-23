@@ -1003,21 +1003,25 @@ impl GitSubprocess {
             &[
                 &git_dir,
                 b"log",
+                b"--no-show-signature",
                 b"--format=%H",
                 b"-1",
                 b"--no-walk=unsorted",
                 b"--ignore-missing",
                 b"refs/remotes/origin/HEAD",
                 b"HEAD",
+                b"--",
             ]
         } else {
             &[
                 &git_dir,
                 b"log",
+                b"--no-show-signature",
                 b"--format=%H",
                 b"-1",
                 b"--end-of-options",
                 committish,
+                b"--",
             ]
         };
         Ok(Next::Watch(self.spawn(task, args)?, Step::Log))

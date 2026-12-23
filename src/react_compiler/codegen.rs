@@ -200,7 +200,7 @@ impl<'h> Codegen<'h> {
         self.host.record_usage(ref_);
         if ref_.is_symbol() {
             if let Some(sym) = self.host.symbols().get(ref_.inner_index() as usize) {
-                if sym.kind == bun_ast::symbol::Kind::Import {
+                if sym.kind == bun_ast::symbol::Kind::Import || self.host.is_import_item(ref_) {
                     return Expr::init(E::ImportIdentifier::new(ref_), loc);
                 }
             }

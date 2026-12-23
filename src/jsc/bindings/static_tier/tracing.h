@@ -270,8 +270,8 @@ INLINE B ends_slice(Marker&), admit_to_slice(Marker&, R);
 INLINE void read_frame_in_slice(Marker&, P);
 // See dormant.h.
 OUTLINE void clear_awake_marks(void), mark_for_sleepers(Marker&);
-RARE void prepare_sleepers(u32 reason), verify_with_sleepers(Marker&), provoke_sleep(void);
-RARE B do_sleepers_hold_much(void);
+RARE void verify_with_sleepers(Marker&), provoke_sleep(void);
+RARE B prepare_sleepers(u32 reason), do_sleepers_hold_much(void);
 // All that it holds is then taken care of. A large cell sleeps page by page.
 INLINE B is_cell_asleep(R cell) { return is_asleep(cell) && PAGE_OF(cell)->size; }
 // See mortal.h.
@@ -990,6 +990,7 @@ INLINE Usage age_survivors(u64 n, u32 reason) {
   }
   return state.pages[n].has_young = cells.young, cells;
 }
+OUTLINE Usage sweep_with_sleepers(Marker&);
 static Usage sweep_pages(Marker& m) {
   Usage usage {};
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
@@ -1066,7 +1067,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   B is_due = (HAS_PARTS ? old_bytes() + is_growing * (allowance - until_collection) > full_at : is_full_due(reason)) || (STRESSING && stress.seed && !stress.below(8));
   is_due |= trimmed_bytes > (4 << 20) + 2 * full_work;
   if ((reason & FOR_OWNERS && settling_work <= 0) || (is_due && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
-  B has_sleepers = UNLIKELY(sleeping_pages) && reason & FULLY && (prepare_sleepers(reason), sleeping_pages);
+  B has_sleepers = UNLIKELY(sleeping_pages) && reason & FULLY && prepare_sleepers(reason);
   if (reason & FULLY && !(reason & TOURED) && !has_sleepers && program.heap_size && (marked_bytes > complete_at || (STRESSING && stress.seed && !stress.below(4)))) reason |= COMPLETELY;
   if (!(reason & FULLY) && HAS_PARTS && (STRESSING && stress.seed ? stress.below(4) : !trust)) reason |= AGAIN;
   if (reason & (FULLY | AGAIN) && HAS_PARTS && !is_prebuilding && !has_finished && (STRESSING && stress.seed ? stress.below(2) : rest_of_epoch && !trust)) reason |= AMID_EPOCH;
@@ -1132,7 +1133,7 @@ OUTLINE void mark_and_sweep(u32 reason) {
   else for (R frame : frames) note_store(R_P(frame));
   if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
   u64 used_before = state.used_pages;
-  Usage usage = sweep_pages(m);
+  Usage usage = UNLIKELY(page_sleep) ? sweep_with_sleepers(m) : sweep_pages(m);
   usage.used -= windows, usage.live -= windows;
   if (is_touring) prune_tour();
   if (!m.is_young()) tour_delay -= !!tour_delay;

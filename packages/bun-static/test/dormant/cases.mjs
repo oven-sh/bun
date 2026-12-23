@@ -2,6 +2,7 @@
 import assert from "node:assert";
 import { execFileSync } from "node:child_process";
 import { closeSync, openSync, promises, readFileSync, readSync, writeSync } from "node:fs";
+import { createGzip, gunzipSync } from "node:zlib";
 import { below, digest, thing } from "./things.mjs";
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
@@ -26,6 +27,12 @@ async function sleep() {
   while (asleep() < 15) await wait(100);
   for (const before = resident(); resident() > before - 0.6 * asleep();) await wait(100);
   await wait(500);
+}
+async function sleepAgain() {
+  const before = asleep();
+  globalThis.more = Array.from({ length: 50_000 }, (_, n) => row(n));
+  for (const end = performance.now() + 5000; performance.now() < end;);
+  while (asleep() < before + 4) await wait(100);
 }
 /** Enough of it gets old for some full collections. */
 function churn() {
@@ -81,6 +88,32 @@ const CASES = {
     holders = holders.length = 0;
     Bun.gc(true);
     assert(refs.filter(ref => ref.deref()).length < 3);
+  },
+  async "frees dead pages without expanding them"() {
+    const more = Array.from({ length: 300_000 }, (_, n) => row(n));
+    rows = [];
+    await sleep();
+    more.length = 0;
+    Bun.gc(true);
+    assert(asleep() < 1);
+  },
+  async "stays asleep through another rest"() {
+    await sleep();
+    await sleepAgain();
+    [globalThis.unread, rows] = [rows, []];
+  },
+  async "keeps what dormant owners have open"() {
+    const streams = Array.from({ length: 50 }, () => createGzip());
+    await Promise.all(streams.map(stream => new Promise(done => stream.write("abc", done))));
+    await sleep();
+    // This makes the library look at all that is open, but not at the owners.
+    for (let n = 0; n < 1000; n++) {
+      const decoder = new TextDecoder("shift_jis");
+      (decoder.decode(Buffer.of(0x82), { stream: true }), decoder.decode());
+    }
+    await sleepAgain();
+    for (const stream of streams)
+      assert(gunzipSync(Buffer.concat(await stream.end("def").toArray())).toString() === "abcdef");
   },
   async "frees the buffers of dead holders"() {
     const holders = Array.from({ length: 20_000 }, (_, n) => ({ bytes: n % 200 ? null : Buffer.alloc(1 << 20, 1) }));

@@ -739,7 +739,7 @@ function runTasksForEngine() {
 }
 function rest() {
   "use shared";
-  (SYSTEM.collect(), $c_sys_rest());
+  ($c_sys_begin_rest(), SYSTEM.collect(), $c_sys_rest());
 }
 function beforeServing(request) {
   if (request === Op.CALL || request === Op.SETTLED || request === Op.JOB || request === Op.TIMER) $c_sys_pause();

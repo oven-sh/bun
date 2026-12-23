@@ -6,6 +6,7 @@
 //
 // The invariant: a page that is asleep has not changed since a rest, so it only has old cells, and those only hold old ones.
 // A full collection takes the cells of dormant pages for alive, and what they hold for roots. It may read such a page, but never has to.
+// A review is a full collection that is told nothing of this. It wakes what it reads, so the pages that it frees are never expanded.
 
 class Dormancy {
   // Each may take two of the mappings that the system allows a process, and all may have to wake in one pause.
@@ -30,15 +31,21 @@ class Dormancy {
   // Where compressing goes on.
   u64 next_page = 0, next_bunk = 0, last_split = 0;
   f64 next_slice = 0;
-  // In terms of "earned": when all waking is paid for, and since when some page has been dormant.
-  f64 paid_at = -INFINITY, dormant_since = 0;
+  // In terms of "earned": when all waking is paid for, since when some page has been dormant, and when the last rest was.
+  f64 paid_at = -INFINITY, dormant_since = 0, last_rest = 0;
+  // The pages that fell asleep at the second of those, and the most that have been dormant since.
+  u64 first_sleepers = 0, most_dormant = 0;
+  // Bytes of cells that are awake: those that only dormant pages hold, and as many of them as have been doubted in vain.
+  i64 only_held = 0, trusted = 0;
+  // The pages in use before a review that a doubt has brought about.
+  u64 doubted_pages = 0;
   // Whether a full collection has had to take dormant cells for alive, and whether the last one has kept too much for their sake.
   B may_have_garbage = false, is_doubtful = false;
   i64 stress_credit = 4000;
 
   // These are left as the zeros of a new mapping, and take no memory until they are used.
   struct { u32 end, gaps; } bunks[BUNKS];
-  Sleep stages[PAGE_LIMIT + 1];
+  Sleep stages[PAGE_LIMIT + 1], all_awake[PAGE_LIMIT + 1];
   // It has bytes that are reached without a look at the page, and may be handed to the system or to another thread.
   B is_exposed[PAGE_LIMIT];
   // Of each dormant page: where its Sleeper is in "room", plus 1. One that has only zeros has none.
@@ -120,7 +127,8 @@ class Dormancy {
 
   // Waking
 
-  void wake(u64 from, u64 to) {
+  // The contents of "freed" are not needed.
+  void wake(u64 from, u64 to, u64 freed = 0) {
     // A process that has no mappings left can still change whole ones.
     if (!protect(from, to, PROT_READ | PROT_WRITE)) {
       while (stages[from - 1]) from--;
@@ -129,8 +137,9 @@ class Dormancy {
     }
     for (u64 n = from; n < to; n++) {
       if (sleeping_pages--; std::exchange(stages[n], AWAKE) == DROWSY) continue;
-      if (places[n]) madvise(PAGE_START(n), PAGE, POPULATE_WRITE), expand(n, PAGE_START(n)), discard(n);
-      dormant--, stale++, lost++, woken++, paid_at += PAGE_COST;
+      if (places[n] && n != freed) madvise(PAGE_START(n), PAGE, POPULATE_WRITE), expand(n, PAGE_START(n));
+      if (places[n]) discard(n);
+      if (dormant--, stale++; n != freed) lost++, woken++, paid_at += PAGE_COST;
     }
   }
   void wake_drowsy(void) { if (sleeping_pages > dormant) each_run(DROWSY, [&](u64 from, u64 to) { lost += to - from, wake(from, to); }); }
@@ -168,14 +177,14 @@ class Dormancy {
   void compress(u64 from, u64 to) {
     if (!protect(from, to, PROT_READ)) return wake(from, to);
     alignas(16) char contents[PAGE];
-    if (!dormant) dormant_since = earned(), may_have_garbage = false, forget_held();
+    if (!dormant) dormant_since = earned(), may_have_garbage = false, first_sleepers = sleeping_pages, most_dormant = 0, forget_held();
     for (u64 n = from; n < to; n++) {
       memcpy(contents, PAGE_START(n), PAGE);
       if (Page& page = state.pages[n]; page.size) {
         each_cell(n, [&](P p, B is_live) { if (!is_live) memset(contents + (u64)p % PAGE, 0, page.size); });
         memset(contents + page.carved, 0, PAGE - page.carved);
       }
-      if (store(n, contents)) hold(n, contents), stages[n] = DORMANT, dormant++, compressed++;
+      if (store(n, contents)) hold(n, contents), stages[n] = DORMANT, most_dormant = std::max(most_dormant, ++dormant), compressed++;
     }
     if (!protect(from, to, PROT_NONE)) return wake(from, to);
     // This splits a huge page. Otherwise the system would only take its parts back once it is short of memory.
@@ -204,6 +213,16 @@ class Dormancy {
     Mover::each_page([&](u64 n, Page& page) { if (!stages[n]) bytes += page.size ? count_bits(live_bits, n) * page.size : has_bit(live_bits, page.head * PAGE) * PAGE; });
     return bytes;
   }
+  B needs_review(u32 reason, B was_doubtful) {
+    // The program or the runtime may look at what these have found. What a rest would release can wait.
+    if (reason & (COMPLETELY | SHELVING) || (reason & (FOR_OWNERS | ON_REQUEST) && !is_resting) || question || is_crowded()) return true;
+    if (STRESSING) return !stress.below(16);
+    if (was_doubtful && !is_held_stale()) return doubted_pages = state.used_pages, true;
+    // The new ones may have replaced the others.
+    if (is_resting && dormant > first_sleepers * 3 / 2 + LEAST_PAGES) return true;
+    // This has been paid for in advance. At work, it may also make a new peak.
+    return until_review(is_resting ? 1 : 4) <= 0 && (paid_at -= dormant * PAGE_COST, true);
+  }
 
 public:
   // MADV_COLD
@@ -221,13 +240,13 @@ public:
 
   // No other thread has an address in such a page. The fault cannot be in the allocator either, which may therefore be used.
   B take_fault(u64 address) {
-    if (address >= page_top * PAGE || !is_asleep(address) || !pthread_equal(thread, pthread_self())) return false;
+    if (address >= page_top * PAGE || !stages[address / PAGE] || !pthread_equal(thread, pthread_self())) return false;
     int error = errno;
     return wake(address / PAGE, address / PAGE + 1), paid_at += FAULT_COST, errno = error, true;
   }
   void wake_all(void) { wake_drowsy(), each_run(DORMANT, [&](u64 from, u64 to) { wake(from, to); }); }
   void free(u64 from, u64 to) {
-    for (u64 n = from; n < to; n++) if (is_exposed[n] = false; stages[n]) wake(n, n + 1);
+    for (u64 n = from; n < to; n++) if (is_exposed[n] = false; stages[n]) wake(n, n + 1, n);
   }
 
   // Right after a collection that has made all cells old.
@@ -265,21 +284,27 @@ public:
     // These call for another rest, even if the heap does not grow.
     B has_lost = lost > LEAST_PAGES + dormant / 16, wants_review = dormant && may_have_garbage;
     if (is_rest_wanted || !(has_lost || wants_review) || !is_possible()) return 1 << 30;
-    f64 unpaid = has_lost ? paid_at - earned() : until_review(1);
+    // The time that it takes goes with all of the heap, and has to be earned too.
+    f64 now_earned = earned(), unpaid = std::max(has_lost ? paid_at - now_earned : until_review(1), last_rest + rest_cost - now_earned);
     return unpaid > 0 ? 1000 * unpaid + 1000 : (is_rest_wanted = true, 1);
   }
-  void end_rest(void) { lost = 0; }
+  void end_rest(void) { lost = 0, last_rest = earned(); }
 
-  // Before a full collection. Those that the program or the runtime may look at have to be exact.
-  void prepare(u32 reason) {
-    wake_drowsy();
+  // Before a full collection. Returns whether that is to leave dormant pages alone.
+  B prepare(u32 reason) {
     B was_doubtful = std::exchange(is_doubtful, false);
-    if (reason & (COMPLETELY | FOR_OWNERS | ON_REQUEST | SHELVING) || question || is_crowded()) return wake_all();
-    if (STRESSING) return !stress.below(16) ? wake_all() : stress.below(4) ? (void)0 : renew_held();
-    if (was_doubtful && !is_held_stale()) return wake_all();
-    // This has been paid for in advance. At work, it may also make a new peak.
-    if (until_review(reason & TIGHTLY ? 1 : 4) <= 0) return paid_at -= dormant * PAGE_COST, wake_all();
-    if (was_doubtful || stale > dormant / (reason & TIGHTLY ? 8 : 2)) renew_held();
+    if (wake_drowsy(); !dormant) return false;
+    if (needs_review(reason, was_doubtful)) return page_sleep = all_awake, false;
+    if (STRESSING ? !stress.below(4) : was_doubtful || stale > dormant / (is_resting ? 8 : 2)) renew_held();
+    return true;
+  }
+  Usage sweep(Marker& m) {
+    B is_review = std::exchange(page_sleep, stages) != stages;
+    Usage usage = sweep_pages(m);
+    if (is_review) wake_all();
+    // Pages that compressed strings have left were no garbage.
+    if (i64 before = std::exchange(doubted_pages, 0)) trusted = has_more_to_compress || (before - (i64)state.used_pages) * (i64)PAGE < only_held / 4 ? only_held + only_held / 2 : 0;
+    return usage;
   }
   void clear_marks(void) {
     for (u64 n = first_own() / PAGE; n < page_top; n++) if (!stages[n] || !state.pages[n].size) std::fill_n(live_bits + n * WORDS_OF_PAGE, WORDS_OF_PAGE, 0);
@@ -293,7 +318,11 @@ public:
         for (u64 bits = held[at] & (page.is_loose ? ~0ul : ~live_bits[at]); bits; bits &= bits - 1) m.guess(start_of_cell((64 * at + __builtin_ctzl(bits) + 1) * GRANULE - 1));
     });
     m.finish(), may_have_garbage = true;
-    is_doubtful = marked_awake() - before > (i64)(dormant * PAGE - stored) / (is_held_stale() ? 16 : 2) + (512 << 10);
+    // Owners that are dormant have not been counted.
+    for (u64 at = 0; m.reason & FOR_OWNERS && at < page_top * WORDS_OF_PAGE; at++) if (held[at]) lone_bits[at] &= ~held[at];
+    // Pages that have merely woken are no worse than they would be without any sleep.
+    i64 saved = dormant * PAGE - stored, spare = is_held_stale() ? saved / 16 : saved / 2 + (most_dormant - dormant) * PAGE;
+    only_held = marked_awake() - before, is_doubtful = only_held > spare + trusted + (512 << 10);
   }
   B should_collect_again(void) { return sleeping_pages ? is_doubtful : std::exchange(is_doubtful, false); }
 
@@ -337,7 +366,8 @@ RARE void provoke_sleep(void) {
 OUTLINE f64 go_on_dozing(f64 now) { return dormancy->go_on(now); }
 RARE void wake_all_pages(void) { if (sleeping_pages) dormancy->wake_all(); }
 RARE void wake_freed_pages(u64 from, u64 to) { dormancy->free(from, to); }
-RARE void prepare_sleepers(u32 reason) { dormancy->prepare(reason); }
+OUTLINE Usage sweep_with_sleepers(Marker& m) { return dormancy->sweep(m); }
+RARE B prepare_sleepers(u32 reason) { return dormancy->prepare(reason); }
 OUTLINE void clear_awake_marks(void) { dormancy->clear_marks(); }
 OUTLINE void mark_for_sleepers(Marker& m) { dormancy->mark_held(m); }
 RARE B do_sleepers_hold_much(void) { return dormancy->should_collect_again(); }

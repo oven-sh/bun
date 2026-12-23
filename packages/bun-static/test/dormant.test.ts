@@ -15,7 +15,8 @@ async function run(cwd: string, cmd: string[], env = {}) {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ cmd, env, stderr, exitCode }).toMatchObject({ exitCode: 0 });
-  return { stdout, pages: Number(/pages compressed: (\d+)/.exec(stderr)?.[1] ?? 0) };
+  const [, pages = 0, woken = 0] = /pages compressed: (\d+), woken: (\d+)/.exec(stderr) ?? [];
+  return { stdout, pages: +pages, woken: +woken };
 }
 const pathOf = (name: string) => join(import.meta.dir, "dormant", name);
 const build = (cwd: string, name: string, ...flags: string[]) =>
@@ -48,10 +49,13 @@ describe.concurrent.skipIf(!hasSmallPages || isASAN)("pages", () => {
     using cwd = tempDir("bun-static-dormant", {});
     await build(cwd, "cases.mjs", "--with=dormancy", "--without=inference");
     const names = (await run(cwd, ["./main"])).stdout.trim().split("\n");
-    for (const [n, { stdout, pages }] of (await Promise.all(names.map(name => run(cwd, ["./main", name])))).entries()) {
+    for (const [n, { stdout, pages, woken }] of (
+      await Promise.all(names.map(name => run(cwd, ["./main", name])))
+    ).entries()) {
       expect(stdout).toBe("done\n");
       // The engine ends the process without statistics.
       if (names[n] !== "starts the engine") expect(pages).toBeGreaterThan(1500);
+      if (/^(frees dead pages|stays asleep)/.test(names[n])) expect(woken).toBeLessThan(pages / 5);
     }
   });
 });

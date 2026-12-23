@@ -5,7 +5,7 @@ static u64 pages_at_rest;
 // The last move has saved much until it ran out of credit, so another rest is worth its time. See cold.h.
 static B has_more_to_compress;
 // See dormant.h.
-NO_ROOT B is_rest_wanted;
+NO_ROOT B is_rest_wanted, is_resting;
 OUTLINE f64 go_on_dozing(f64 now);
 // In milliseconds of the thread: when the last rest ended, and how long it took.
 static f64 rested_at, rest_cost = 5;
@@ -94,6 +94,8 @@ static f64 sys_until_rest(f64 now) {
   return left < 0 ? (stop_refilling(), delay) : std::min(delay, left + 1);
 }
 static void sys_pause(void) { loop_turns++, pause_between_jobs(allowance * 5 / 16), shed_load(); }
+// The library then collects for itself, to find what it can release.
+static void sys_begin_rest(void) { is_resting = true; }
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);
@@ -104,7 +106,7 @@ static void sys_rest(void) {
   // Of these, only a part is in use between two turns.
   advise((u64)(state.re_stack.items + state.re_stack.length), (u64)(state.re_stack.items + state.re_stack.capacity), MADV_DONTNEED);
   advise((u64)text + 2 * text_top, (u64)text + 2 * text_capacity, MADV_DONTNEED);
-  rest_tracing(), doze();
+  rest_tracing(), doze(), is_resting = false;
   forget_source();
   advise(STACK_BOTTOM, (u64)currentStackPointer() - SEGMENT, MADV_DONTNEED);
   Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);

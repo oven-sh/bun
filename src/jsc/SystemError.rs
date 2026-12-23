@@ -1,7 +1,7 @@
 use core::ffi::c_int;
 use core::fmt;
 
-use bun_core::{EncodedSlice, String};
+use bun_core::{CStrRef, EncodedSlice, String};
 
 use crate::bindgen::{JsHeap, JsLocal};
 use crate::js_object::Enumerable;
@@ -172,33 +172,29 @@ pub fn verify_error_to_js(err: bun_uws::us_bun_verify_error_t, global: &JSGlobal
 fn ssl_error_detail(packed: u32, global: &JSGlobalObject) -> JSValue {
     use bun_boringssl::c;
     const ERR_LIB_SYS: u32 = 2;
-    let number = packed & 0xfff;
-    let has_name = match packed >> 24 {
-        ERR_LIB_SYS => number < 127,
-        _ => c::ERR_reason_symbol_name(packed).is_some(),
+    let (library, reason) = (packed >> 24, packed & 0xfff);
+    let text = |text: CStrRef<'_>| EncodedSlice::utf8(text.to_cstr().to_bytes()).to_js(global);
+    let number = |kind: &str, number: u32| {
+        EncodedSlice::utf8(format!("{kind}({number})").as_bytes()).to_js(global)
     };
-    let unnamed = format!("reason({number})");
-    let reason = match has_name {
-        // SAFETY: nothing below calls `strerror`.
-        true => unsafe { c::ERR_reason_error_string(packed) }
-            .to_cstr()
-            .to_bytes(),
-        false => unnamed.as_bytes(),
+    // Number 0 has a text but no symbol, and so has an errno.
+    let has_text = match library {
+        ERR_LIB_SYS => reason < 127,
+        _ => reason == 0 || c::ERR_reason_symbol_name(packed).is_some(),
+    };
+    let reason = match has_text {
+        // SAFETY: `text` copies it.
+        true => text(unsafe { c::ERR_reason_error_string(packed) }),
+        false => number("reason", reason),
+    };
+    let library = match library == 0 || c::ERR_lib_symbol_name(packed).is_some() {
+        true => text(c::ERR_lib_error_string(packed)),
+        false => number("lib", library),
     };
     let detail = JSValue::create_empty_object(global, 3);
-    for (key, text) in [
-        (
-            &b"library"[..],
-            c::ERR_lib_error_string(packed).to_cstr().to_bytes(),
-        ),
-        (
-            b"function",
-            c::ERR_func_error_string(packed).to_cstr().to_bytes(),
-        ),
-        (b"reason", reason),
-    ] {
-        detail.put(global, key, EncodedSlice::utf8(text).to_js(global));
-    }
+    detail.put(global, b"library", library);
+    detail.put(global, b"function", text(c::ERR_func_error_string(packed)));
+    detail.put(global, b"reason", reason);
     detail
 }
 

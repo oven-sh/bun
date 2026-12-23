@@ -1154,6 +1154,7 @@ unsafe extern "C" {
     pub safe fn ERR_func_error_string(packed_error: u32) -> CStrRef<'static>;
     /// SAFETY: for `ERR_LIB_SYS` this is `strerror`'s string, so `'a` ends before the next `strerror`.
     pub fn ERR_reason_error_string<'a>(packed_error: u32) -> CStrRef<'a>;
+    pub safe fn ERR_lib_symbol_name(packed_error: u32) -> Option<CStrRef<'static>>;
     pub safe fn ERR_reason_symbol_name(packed_error: u32) -> Option<CStrRef<'static>>;
     pub safe fn ERR_load_ERR_strings();
     pub safe fn ERR_load_crypto_strings();

@@ -23,6 +23,7 @@ import {
   isFunction,
   needsCell,
   says,
+  AHEAD,
   symbolOfMethod,
   syncedImport,
   type Fn,
@@ -850,7 +851,7 @@ export class PartLowering extends OpenLowering {
     const { parent, node, scope } = this.fn;
     const { operator, left, callee } = n.expression ?? {};
     if (this.part.isSystem || callee?.name === "__later") return callee ? UNRELATED : DECLARATION;
-    if (callee && syncedImport(n.expression)) return UNRELATED;
+    if ((callee && syncedImport(n.expression)) || n.label?.name === AHEAD) return UNRELATED;
     if (node.async || n.kind?.includes("using") || (parent && scope.vars.values().some(v => v.refs.length)))
       return UNTRIED;
     if (n.declarations && !n.declarations[0].init) return UNRELATED;

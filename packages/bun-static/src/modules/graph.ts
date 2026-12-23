@@ -19,7 +19,7 @@ import {
   typeIn,
   type Request,
 } from "./file";
-import { patchesIn } from "./patches";
+import { filesBefore, patchesIn } from "./patches";
 import { bareNamesOf } from "./subpaths";
 
 export interface Host {
@@ -261,8 +261,16 @@ export class Graph {
       file.requests.filter(r => r.kind === "require" && r.target.format === "host"),
     );
     const modules = new Set(required.map(({ target }) => hostName(target)));
-    for (const file of files.filter(file => file.origins && !late.has(file)))
-      for (const [module, key] of patchesIn(file.text, modules)) replaced.getOrInsert(module, new Set()).add(key);
+    const known = new Map<string, Set<File>>();
+    const before = (module: string) =>
+      filesBefore(
+        files.filter(file => file.requests.some(r => r.kind === "statement" && hostName(r.target) === module)),
+        this.entry,
+        (file, kinds) => this.targetsOf(file, ...(["statement", "require", "import"] as const).slice(0, kinds)),
+      );
+    for (const file of files.filter(file => file.origins))
+      for (const [module, key] of patchesIn(file.text, modules))
+        if (known.getOrInsertComputed(module, before).has(file)) replaced.getOrInsert(module, new Set()).add(key);
     for (const file of replaced.size ? files : [])
       for (const { kind, target } of file.requests)
         if (kind === "import" || (kind === "statement" && eager.has(file))) replaced.delete(hostName(target));

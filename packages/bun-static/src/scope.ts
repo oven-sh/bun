@@ -76,6 +76,9 @@ export interface PrivateName {
   own?: Node;
 }
 
+/** The label of a statement that runs a CommonJS file ahead of its place in a bundle. */
+export const AHEAD = "__ahead";
+
 export const isFunction = (n: Node) =>
   n?.type === "ArrowFunctionExpression" || n?.type === "FunctionExpression" || n?.type === "FunctionDeclaration";
 export const isAwait = (n: Node) => n.type === "AwaitExpression" || n.await || n.kind === "await using";

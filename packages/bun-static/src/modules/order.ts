@@ -1,127 +1,248 @@
 // Bun runs the CommonJS files of a graph before any of its ES modules. A bundle runs each where it is imported.
-// They only move ahead of the first module that could tell, since the build can run those before it by itself.
+// Those of the entry's graph only move ahead of the first module that could tell, since the build can run those before it by itself.
+// Those of a later graph run where that is asked for. Inside of its wrapper, they would hide its imports from the outline of parts.
 
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { contentsOf, type Contents } from "../computed";
+import { isInModulePackage, nearest, returns } from "../loader";
 import { statementsOf } from "../parse";
-import { children, isFunction, type Node } from "../scope";
-import { applyEdits, type Edit } from "../sloppy";
+import { AHEAD, children, isFunction, type Node } from "../scope";
+import { findInCode, hasInCode } from "../skim";
+import { applyEdits, saysUseStrict, WITH, type Edit } from "../sloppy";
 import { reach } from "./graph";
-import { sectionsOf } from "./sections";
+import { sectionsOf, type Section } from "./sections";
 
 /** What two modules can share without importing each other. */
 const SHARED =
-  /(?<![\w$.])(?:(?:process|console|Bun|global|self|window)[.[](?!env\.\w*NODE_ENV)|globalThis\b|(?:import|require|init)_[\w$]|typeof [A-Z]\w\w|Reflect\.\w*etadata|set(?:Timeout|Interval|Immediate)\(|queueMicrotask\(|(?:Object|Array|String|Number|Function|Promise|Symbol|Error|BigInt|Date|JSON|Math)\.[\w.]+ (?:\?\?|\|\|)?= )/;
-const CHANGES =
-  /\b(?:process\.env|global|globalThis|(?:Object|Array|String|Promise)\.prototype)(?:\.[\w$]+|\[.*\]) (?:\?\?|\|\|)?= /;
-const WRAPPER = /^var ((?:require|init)_[\w$]+) = __(?:commonJS|esm)\w*\(.*/m;
+  /(?:process|console|Bun|global|self|window)[.[](?!env\.\w*NODE_ENV)|globalThis\b|(?:import|require|init)_[\w$]|typeof [A-Z]\w\w|Reflect\.\w*etadata|set(?:Timeout|Interval|Immediate)\(|queueMicrotask\(|(?:Object|Array|String|Number|Function|Promise|Symbol|Error|BigInt|Date|JSON|Math)\.[\w.]+ (?:\?\?|\|\|)?= /;
+/** The name of a global or a member of a built-in that gets a value. */
+const ADDED =
+  /\b(?:global|globalThis|(Object|Array|String|Number|Function|Promise|Symbol|RegExp|Map|Set|BigInt|Date|JSON|Math)(\.prototype)?)(?:\.([\w$]+) (?:\?\?|\|\|)?= |, "([\w$]+)", \{)/g;
+const WHOLE_BUILTIN = /\bimport (?:\* as )?([\w$]+)(?:, .*)? from "(?!(?:node:)?(?:path|url)")/gm;
+const WRAPPER = /^var ((?:require|init)_[\w$]+) = +(?:__(?:commonJS|esm)\w*\(.*|\(\) => \{\};)/m;
+const CALL = /\b(?:require|init)_[\w$]+(?=\(\))/g;
 const importsOf = (contents: Contents, path: string) =>
   contents.get(path)?.flatMap(({ file, kind }) => (kind === "import-statement" ? file : [])) ?? [];
 
-export function importOrder(path: string, contents: Contents, seen = new Set([path]), order: string[] = []) {
-  for (const file of importsOf(contents, path)) if (!seen.has(file)) importOrder(file, contents, seen.add(file), order);
-  return (order.push(path), order);
+/** Each after those that it leads to. */
+function postorder<T>(roots: Iterable<T>, next: (from: T) => Iterable<T>) {
+  const [seen, order, path, rests] = [new Set<T>(), [] as T[], [] as T[], [Iterator.from(roots)]];
+  while (rests.length) {
+    const { done, value } = rests.at(-1)!.next();
+    if (done) (rests.pop(), path.length && order.push(path.pop()!));
+    else if (!seen.has(value)) (seen.add(value), path.push(value), rests.push(Iterator.from(next(value))));
+  }
+  return order;
+}
+export const importOrder = (path: string, contents: Contents) => postorder([path], from => importsOf(contents, from));
+
+/** An import takes a file for an ES module unless it has a sign of CommonJS, whatever its extension. */
+function isMarked(path: string, text: string) {
+  const wrapper = WRAPPER.exec(text);
+  if (!wrapper || !existsSync(path)) return true;
+  const written = readFileSync(path, "utf8");
+  if (!wrapper[0].includes("function() {") && /\b(exports|module|this)\b/.test(written)) return true;
+  const seemsScript =
+    /require|__(dir|file)name/.test(text.slice(wrapper.index + wrapper[0].length)) ||
+    saysUseStrict(written) ||
+    /"type":\s*"commonjs"/.test(nearest("package.json", path));
+  if ((seemsScript && !/\.m[jt]s$/.test(path) && !isInModulePackage(path)) || hasInCode(text, WITH)) return true;
+  const [statement] = statementsOf(text, wrapper.index);
+  return returns(statement.declarations[0].init.arguments[0].body);
+}
+
+interface Module {
+  path: string;
+  sections: Section[];
+  text: string;
+  wrapper?: string;
+  /** Those that the bundle runs for it. */
+  imports: Module[];
+  /** Only a CommonJS file that a statement imports has one. */
+  bit?: bigint;
+  /** The bits of its graph. */
+  scripts: bigint;
 }
 
 export class Order {
   #contents: Contents;
-  #scripts: Set<string>;
-  #sections;
-  #texts = new Map<string, string>();
+  #modules = new Map<string, Module>();
   #shares = new Map<string, boolean>();
-  #tells = new Map<string, boolean>();
-  #wrappers = new Map<string, RegExpExecArray | null>();
+  #shared?: RegExp;
+  #eager: Module[] = [];
 
   constructor(
     private source: string,
     metafile: Bun.BuildMetafile,
-    private entry: string,
+    entry: string,
   ) {
-    const inputs = Object.entries(metafile.inputs);
-    this.#contents = contentsOf(metafile);
-    this.#scripts = new Set(inputs.flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : [])));
-    this.#sections = Map.groupBy(this.#scripts.size ? sectionsOf(source, metafile) : [], ({ path }) => path);
-    for (const [path, list] of this.#sections)
-      this.#texts.set(path, list.map(({ start, end }) => source.slice(start, end)).join(""));
+    const [contents, modules] = [(this.#contents = contentsOf(metafile)), this.#modules];
+    const imported = new Set(contents.keys().flatMap(path => importsOf(contents, path)));
+    const scripts = Object.entries(metafile.inputs)
+      .flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : []))
+      .filter(path => imported.has(path));
+    if (!scripts.length || !contents.has(entry)) return;
+    const all = Map.groupBy(sectionsOf(source, metafile), ({ path }) => path);
+    for (const path of contents.keys()) {
+      const sections = all.get(path) ?? [];
+      const text = sections.map(({ start, end }) => source.slice(start, end)).join("");
+      modules.set(path, { path, sections, text, wrapper: WRAPPER.exec(text)?.[1], imports: [], scripts: 0n });
+    }
+    for (const [n, m] of scripts.map(path => modules.get(path)!).entries())
+      if (m.text && isMarked(m.path, m.text)) m.scripts = m.bit = 1n << BigInt(n);
+    const byWrapper = new Map(modules.values().map(m => [m.wrapper, m]));
+    for (const m of modules.values()) {
+      const stated = importsOf(contents, m.path).flatMap(path => modules.get(path) ?? []);
+      if (!stated.length) continue;
+      const called = new Set(m.text.match(CALL));
+      m.imports = stated.filter(({ wrapper }) => !wrapper || called.has(wrapper));
+      // The bundler passes over a file that only exports what others have, if its package has no side effects.
+      for (const { file } of contents.get(m.path)!) called.delete(modules.get(file)?.wrapper!);
+      for (const name of called)
+        if (name.startsWith("init_") && byWrapper.has(name) && m.text.includes(name + "();"))
+          m.imports.push(byWrapper.get(name)!);
+    }
+    this.#eager = postorder([modules.get(entry)!], m => m.imports);
   }
-  #wrapperOf(path: string) {
-    return this.#wrappers.getOrInsertComputed(path, () => WRAPPER.exec(this.#texts.get(path) ?? ""));
+  /** The files that may run as those of the entry's graph do. */
+  #belowScripts() {
+    return reach(
+      this.#eager.flatMap(m => (m.bit ? m.path : [])),
+      path => this.#contents.get(path)?.flatMap(i => (i.kind === "dynamic-import" ? [] : i.file)) ?? [],
+    );
+  }
+  #findShared() {
+    const names = new Set<string>();
+    for (const path of this.#belowScripts())
+      for (const [, holder, inner, key, quoted] of this.#modules.get(path)?.text.matchAll(ADDED) ?? []) {
+        const [name, builtin] = [key ?? quoted, globalThis[holder as "Object"]];
+        // A polyfill leaves what is there.
+        if (
+          holder
+            ? !(name in (inner ? (builtin.prototype ?? {}) : builtin))
+            : !/^[A-Z]/.test(name) || !(name in globalThis)
+        )
+          names.add((holder ? "(?<![\\w$])" : "(?<![\\w$.])") + RegExp.escape(name) + "(?![\\w$])");
+      }
+    return RegExp(["(?<![\\w$.])(?:" + SHARED.source + ")", ...names].join("|"));
   }
   #mayShare(path: string) {
     return this.#shares.getOrInsertComputed(path, () =>
-      this.#contents.has(path) ? SHARED.test(this.#texts.get(path) ?? "") : !/[:/](path|url)$/.test(path),
+      this.#modules.has(path) ? this.#shared!.test(this.#modules.get(path)!.text) : !/[:/](path|url)$/.test(path),
     );
   }
   /** Whether the top level of a file may touch what is shared. */
-  #couldTell(path: string) {
-    const text = this.#texts.get(path) ?? "";
+  #couldTell({ path, text, wrapper }: Module) {
+    if (wrapper?.startsWith("require_")) return true;
+    const shared = RegExp((this.#shared ??= this.#findShared()), "y");
+    const builtins = new Set(text.matchAll(WHOLE_BUILTIN).map(([, name]) => name));
     let isReached: boolean | undefined;
     const reaches = () => (isReached ??= importOrder(path, this.#contents).some(file => this.#mayShare(file)));
     const isOfBundler = (name = "") => /^(__(export|toESM|reExport)$|(require|init)_)/.test(name);
     const tells = (n: Node): boolean => {
       const callee = n.callee ?? n.tag;
-      if (isFunction(n) || /^(Import|Export)\w*Declaration/.test(n.type) || isOfBundler(callee?.name)) return false;
+      if (isFunction(n) || /^(Import|Export)\w*Declaration/.test(n.type)) return false;
+      if (isOfBundler(callee?.name))
+        return callee.name[0] !== "_" && this.#contents.get(path)!.some(i => i.kind === "require-call");
       if (callee?.name?.startsWith("__esm")) return !!n.arguments[0].body && tells(n.arguments[0].body);
-      if (/^(Await|Throw)/.test(n.type) || callee?.property?.name === "then") return true;
+      if (/^(Await|Throw)/.test(n.type) || callee?.property?.name === "then" || builtins.has(n.name)) return true;
       const isPlain = /^(Object|Symbol|Math|Array|String|RegExp|(Weak)?(Map|Set)|\w+\dArray)$/.test(
         (callee?.object ?? callee)?.name,
       );
       if (callee && !isPlain && reaches()) return true;
       if ((n.id ?? n.left)?.name?.startsWith("import_")) return false;
-      return SHARED.exec(text.substr(n.start, 80))?.index === 0 && !n.expression ? true : children(n).some(tells);
+      shared.lastIndex = n.start;
+      return (!n.expression && shared.test(text)) || children(n).some(tells);
     };
-    return this.#tells.getOrInsertComputed(path, () => statementsOf(text).some(tells));
+    return statementsOf(text).some(tells);
   }
-  /** The first module that could tell, and the CommonJS files that the bundle runs after it. */
-  #overtaken(order: string[]) {
-    const isScript = (path: string) => this.#scripts.has(path) && this.#texts.has(path);
-    const before = order.slice(0, order.findLastIndex(isScript) + 1);
-    const first = before.findIndex(path => !this.#scripts.has(path) && this.#couldTell(path));
-    return { first: order[first], scripts: first < 0 ? [] : before.slice(first).filter(isScript) };
+  /** The first module that could tell, and all that the bundle runs from there to its last CommonJS file. */
+  #overtaken() {
+    const before = this.#eager.slice(0, this.#eager.findLastIndex(m => m.bit) + 1);
+    return before.slice(before.findIndex(m => !m.bit && this.#couldTell(m)) >>> 0);
   }
   /** Those that have to move, but whose exports the bundler has made variables. */
   get unwrapped() {
-    if (this.#scripts.values().every(path => !this.#texts.has(path) || this.#wrapperOf(path))) return [];
-    const { scripts } = this.#overtaken(importOrder(this.entry, this.#contents));
-    return scripts.filter(path => !this.#wrapperOf(path) && this.#couldTell(path));
+    const isFlat = (m: Module) => m.bit && !m.wrapper;
+    if (!this.#eager.some(isFlat)) return [];
+    return this.#overtaken().flatMap(m => (isFlat(m) && this.#couldTell(m) ? m.path : []));
+  }
+  #editsOfEntry(): Edit[] {
+    const [[first], entry] = [this.#overtaken(), this.#eager.at(-1)!];
+    if (!first) return [];
+    const at = entry.wrapper
+      ? Math.max(...["", "await "].map(word => this.source.lastIndexOf(`\n${word}${entry.wrapper}();`))) + 1
+      : first.wrapper
+        ? this.#eager.reduce((at, m) => (m.wrapper || !m.text ? at : Math.min(at, m.sections[0].start)), Infinity)
+        : first.sections.at(-1)!.start;
+    const scripts = this.#eager.filter(m => m.bit && m.wrapper && m.sections.at(-1)!.start < at);
+    return [[at, at, scripts.map(m => `${AHEAD}: ${m.wrapper}();\n`).join("")]];
+  }
+  /** Those of the bits, in the order in which Bun runs them. A synchronous load goes by breadth. */
+  #scriptsOf(root: Module, bits: bigint, isRequired: boolean) {
+    const found: Module[] = [];
+    function* next(m: Module) {
+      if (m.bit && m.bit & bits) (found.push(m), (bits ^= m.bit));
+      for (const other of m.imports) if (other.scripts & bits) yield other;
+    }
+    isRequired ? reach([root], m => [...next(m)]) : postorder([root], next);
+    return found.filter(m => m.wrapper);
+  }
+  #editsOfRequests() {
+    const [modules, edits] = [postorder(this.#modules.values(), m => m.imports), [] as Edit[]];
+    const importers = new Map(modules.map(m => [m, [] as Module[]]));
+    for (const m of modules) for (const other of m.imports) importers.get(other)!.push(m);
+    const work = new Set(modules);
+    for (const m of work) {
+      work.delete(m);
+      for (const other of importers.get(m)!) if (other.scripts !== (other.scripts |= m.scripts)) work.add(other);
+    }
+
+    let [stem, added] = ["__importScript", ""];
+    while (this.source.includes(stem)) stem += "_";
+    const names = new Map<string, string>();
+    const declare = (key: string, declaration: (name: string) => string) =>
+      names.getOrInsertComputed(key, () => ((added += declaration(stem + names.size)), stem + names.size));
+    // One that has thrown does not run again, as it would for `require`. The others still run, and the first error counts.
+    const stepOf = ({ wrapper }: Module) =>
+      declare(
+        wrapper!,
+        f =>
+          `var ${f}Failure;\nfunction ${f}(first) { try { ${f}Failure || ${wrapper}(); } catch (error) { ${f}Failure = [error]; } return first || ${f}Failure; }\n`,
+      );
+    const joined = (steps: string[]) =>
+      declare(
+        `${steps}`,
+        f => `function ${f}() { var e; ${steps.map(s => `e = ${s}(e); `).join("")}if (e) throw e[0]; }\n`,
+      ) + "()";
+
+    const early = this.#belowScripts();
+    for (const from of modules) {
+      const sites = new Map<string, string>();
+      for (const { file, kind } of this.#contents.get(from.path)!) {
+        const [root, isRequired] = [this.#modules.get(file), kind === "require-call"];
+        if (!root?.wrapper || root.bit || !(isRequired || kind === "dynamic-import")) continue;
+        // Those of its own graph have run before it can ask.
+        const done = from.scripts | (isRequired && early.has(from.path) ? 0n : this.#eager.at(-1)!.scripts);
+        const scripts = this.#scriptsOf(root, root.scripts & ~done, isRequired);
+        if (scripts.length) sites.getOrInsertComputed(root.wrapper, () => joined(scripts.map(stepOf)));
+      }
+      for (const { start, end } of sites.size ? from.sections : [])
+        for (const { 0: name, index } of findInCode(this.source.slice(start, end), CALL)) {
+          if (!sites.has(name)) continue;
+          const [at, after] = [start + index, start + index + name.length + 2];
+          // The wrapper of a graph that awaits gives the promise of the import.
+          const [head, tail] = this.source.startsWith(".then(", after) ? ["(async () => (", "))()"] : ["(", ")"];
+          edits.push([at, at, `${head}${sites.get(name)}, `], [after, after, tail]);
+        }
+    }
+    const top = modules.reduce((at, m) => Math.min(at, m.sections[0]?.start ?? at), this.source.length);
+    return [[top, top, added && "\n" + added] as Edit, ...edits];
   }
   /** Each stays where it is too. The second call only gives its exports. */
   get corrected() {
-    if (!this.#scripts.size) return this.source;
-    const [contents, edits] = [this.#contents, [] as Edit[]];
-    const requests = [...contents.values()].flat().filter(({ kind }) => /^(dynamic-import|require-call)$/.test(kind));
-    const imported = new Set([this.entry, ...requests.flatMap(i => (i.kind === "dynamic-import" ? i.file : []))]);
-    const eager = importOrder(this.entry, contents);
-    const roots = new Set([this.entry, ...requests.map(({ file }) => file)]).difference(this.#scripts);
-    // Each root repeats the calls. If those could be many, only a file that changes something moves in a later graph.
-    const later = this.#scripts.difference(new Set(eager));
-    const isFew = (roots.size - 1) * later.size < 2000;
-    const movable = new Set(later.values().filter(path => isFew || CHANGES.test(this.#texts.get(path) ?? "")));
-    for (const root of movable.size ? roots : roots.intersection(new Set([this.entry]))) {
-      const whole = root === this.entry ? eager : importOrder(root, contents, new Set([root, ...eager]));
-      const order = whole.filter(path => !later.has(path) || movable.has(path));
-      const wrapper = this.#wrapperOf(root);
-      const { first, scripts: late } = this.#overtaken(order);
-      if (!late.length || (!wrapper && root !== this.entry)) continue;
-      const isAtStart = wrapper || this.#wrapperOf(first);
-      // A synchronous load goes by breadth.
-      const all = imported.has(root) ? order : [...reach([root], path => importsOf(contents, path))];
-      const scripts = all.filter(path => this.#scripts.has(path) && order.includes(path));
-      const flat = order.filter(path => this.#texts.has(path) && !this.#wrapperOf(path));
-      const at = wrapper
-        ? this.source.indexOf(wrapper[0], this.#sections.get(root)![0].start) + wrapper[0].length
-        : isAtStart
-          ? Math.min(...flat.map(path => this.#sections.get(path)![0].start))
-          : this.#sections.get(first)!.at(-1)!.start;
-      const calls = scripts.flatMap(path => {
-        const name = this.#wrapperOf(path)?.[1];
-        const isCalled = (from: string) =>
-          importsOf(contents, from).includes(path) && this.#texts.get(from)?.includes(`${name}()`);
-        return name && (wrapper || this.#sections.get(path)![0].start < at) && order.some(isCalled) ? `${name}();` : [];
-      });
-      if (!wrapper) edits.push([at, at, calls.map(call => `${call}\n`).join("")]);
-      else if (wrapper[0].endsWith("{")) edits.push([at, at, calls.map(call => `\n  ${call}`).join("")]);
-    }
-    return applyEdits(this.source, edits);
+    if (!this.#eager.length) return this.source;
+    return applyEdits(this.source, [...this.#editsOfRequests(), ...this.#editsOfEntry()]);
   }
 }

@@ -17,7 +17,7 @@ import { sectionsOf } from "./sections";
 
 /** A larger program may be compiled in parts, whose outline knows the bundler's modules. Linked, it takes a tenth more memory, so only the strong signs count. */
 const MAX_SMALL_BUNDLE = 1_000_000;
-export const MAX_LINKED_BUNDLE = 16_000_000;
+const MAX_LINKED_BUNDLE = 16_000_000;
 /** In a large program, a larger file is taken for a bundle, which spells everything. */
 const MAX_WRITTEN_FILE = 300_000;
 
@@ -45,7 +45,9 @@ const HOOKS_LOADER =
 export function caveatsOfModules({ source, metafile }: Bundle, lessons: Lessons, isLinked: boolean) {
   const [sections, caveats] = [sectionsOf(source, metafile!), new Set<string>()];
   const shown = (path: string) => JSON.stringify(relative("", path));
-  for (const { index } of findInCode(source, HOOKS_LOADER)) {
+  for (const { 0: hook, index } of findInCode(source, HOOKS_LOADER)) {
+    const extension = /\["(.*)"\]/.exec(hook)?.[1];
+    if (extension && !Object.keys(metafile!.inputs).some(name => name.endsWith(extension))) continue;
     const { path, start, end } = sections.findLast(({ start }) => start < index) ?? {};
     if (
       !path ||

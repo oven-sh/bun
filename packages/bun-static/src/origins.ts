@@ -259,6 +259,13 @@ export class Origins {
     const at = this.#offsetOf(n);
     return /\b(let|const) ?$/.exec(this.map.sourcesContent[files[n]]?.substring(at - 7, at))?.[1];
   }
+  /** Whether the program has a variable there, and not a member of something. */
+  isVariableAt(position: number) {
+    const [positions, files] = this.#columns;
+    const n = lastUpTo(positions, position);
+    const variable = Object.assign(/(?<![^.]\.\s*)[\w$]+\s*(?:[(`<)]|(?:\?\.|!)\()/y, { lastIndex: this.#offsetOf(n) });
+    return variable.test(this.map.sourcesContent[files[n]] ?? "");
+  }
   /** What the functions and classes that the bundler has renamed were called. */
   names() {
     const [positions, files] = this.#columns;

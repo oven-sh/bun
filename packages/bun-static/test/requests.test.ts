@@ -20,7 +20,9 @@ async function buildAndRun(files: Files, ...flags: string[]) {
   }
   const expected = await run(bunExe(), entry);
   expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
-  const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "program", "--check", ...flags);
+  // With checks, nothing is prebuilt.
+  if (!flags.includes("--sealed")) flags.push("--check");
+  const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", "program", ...flags);
   return { expected, built, actual: built.exitCode ? built : await run(`${cwd}/program`) };
 }
 
@@ -127,6 +129,28 @@ const PROGRAMS: Record<string, Files> = {
     "node_modules/lazy2/b.cjs": `console.log("b"); module.exports=1`,
     "node_modules/lazy2/c.cjs": `console.log("c"); module.exports=1`,
   },
+  "one that throws there runs once, and so do the others": {
+    "main.mjs": `import "app/index.mjs";`,
+    "node_modules/app/index.mjs": `const show = error => process.on("exit", () => console.log(error.message));
+      import("./a.mjs").catch(show).then(() => import("./b.mjs")).catch(show).then(() => import("./a.mjs")).catch(show);`,
+    "node_modules/app/a.mjs": `import "./first.mjs"; import "./shared.mjs";`,
+    "node_modules/app/b.mjs": `import "./first.mjs"; import "./shared.mjs";`,
+    "node_modules/app/first.mjs": `console.log("first");`,
+    "node_modules/app/shared.mjs": `import "./bad.cjs"; import "./good.cjs";`,
+    "node_modules/app/bad.cjs": `console.log("bad"); module.exports = JSON.parse("{");`,
+    "node_modules/app/good.cjs": `module.exports = console.log("good");`,
+  },
+  "a module can tell by the name of a global": {
+    "main.mjs": `import { kind } from "reader"; import "setter"; console.log(kind);`,
+    "node_modules/reader/index.mjs": `export const kind = typeof addedEarly;`,
+    "node_modules/setter/index.js": `module.exports = globalThis.addedEarly = 1;`,
+  },
+  "a file without a sign of CommonJS keeps its place": {
+    "main.mjs": `import "app/first.mjs"; import "app/unmarked.cjs"; import "app/marked.cjs";`,
+    "node_modules/app/first.mjs": `console.log("first");`,
+    "node_modules/app/unmarked.cjs": `console.log("unmarked");`,
+    "node_modules/app/marked.cjs": `module.exports = console.log("marked");`,
+  },
   "a package that awaits does not hold up the next one": {
     "main.mjs": `import "a"; import "b"; console.log("main")`,
     "node_modules/a/index.js": `await new Promise(resolve => (globalThis.go = resolve)); console.log("a"); export {};`,
@@ -139,6 +163,18 @@ const PROGRAMS: Record<string, Files> = {
       os.hostname = () => "named";
       for (const key of ["arch"]) os[key] = () => "computed";
       exports.patch = fs => void (fs.readlinkSync = () => "given");`,
+  },
+  "also if that package is loaded later itself": {
+    "main.mjs": `await import("./tracing.mjs"); await import("./app.mjs");`,
+    "tracing.mjs": `import "patcher";`,
+    "app.mjs": `import { type } from "os"; console.log(type());`,
+    "node_modules/patcher/index.js": `require("os").type = () => "patched";`,
+  },
+  "a namespace that exports a function of CommonJS is its receiver": {
+    "main.mjs": `import "app/index.mjs";`,
+    "node_modules/app/index.mjs": `import * as all from "./all.mjs"; import { kind } from "./lib.cjs"; console.log(all.read(), kind?.());`,
+    "node_modules/app/all.mjs": `export { read, value } from "./lib.cjs";`,
+    "node_modules/app/lib.cjs": `"use strict"; module.exports = { value: 1, read() { return this.value; }, kind() { return this?.value; } };`,
   },
   "a function that is imported from CommonJS is called without a receiver": {
     "main.mjs": `import f, { g } from "lib"; import * as all from "lib"; import { again, other } from "via"; import plain from "plain";
@@ -195,8 +231,9 @@ describe.concurrent.skipIf(!hasTier)("a warning tells of", () => {
     [
       "the hook of a package",
       {
-        "main.cjs": `require("hook");`,
-        "node_modules/hook/index.js": `require.extensions[".conf"] = () => {};`,
+        "main.cjs": `require("hook"); require("./a.txt");`,
+        "a.txt": `text`,
+        "node_modules/hook/index.js": `require.extensions[".txt"] = () => {};`,
       },
       '"node_modules/hook/index.js" hooks require()',
     ],
@@ -258,12 +295,71 @@ test.concurrent.skipIf(!hasTier)("the program's hooks get the files of the disk"
         module._compile = (text, name) => compile.call(module, text.replace("41", "42"), name);
         usual(module, path);
       };
-      for (const name of ["a.conf", "b.js", "b.js"]) console.log(attempt(() => require(hidden(process.cwd() + "/disk/" + name))));`,
+      for (const name of ["a.conf", "b.js", "b.js", "c.js"]) console.log(attempt(() => require(hidden(process.cwd() + "/disk/" + name))));`,
     "own.js": `exports.a = 1;`,
     "disk/a.conf": `one`,
     "disk/b.js": `console.log("runs"); module.exports = 41;`,
+    "disk/c.js": `module.exports = require("./b.js") + require("./d.js") + require("./a.conf");`,
+    "disk/d.js": `module.exports = 41;`,
   };
   const { expected, actual } = await buildAndRun(files, "--allow-code-from-disk");
+  expect(actual).toEqual(expected);
+});
+
+test.concurrent.skipIf(!hasTier)("no warning tells of a hook that no module is for", async () => {
+  const { built } = await buildAndRun({
+    "main.cjs": `require("hook");`,
+    "node_modules/hook/index.js": `require.extensions[".conf"] = () => {};`,
+  });
+  expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("a hook only gets the files with its extension", async () => {
+  const { expected, actual } = await buildAndRun({
+    "main.cjs": `${CODE_OF} require("./own.js");
+      require.extensions[".js"] = (module, path) => console.log(require("path").basename(path));
+      for (const name of ["a.js", "b.conf"]) attempt(() => require(JSON.parse(JSON.stringify(process.cwd() + "/disk/" + name))));`,
+    "own.js": `exports.a = 1;`,
+    "disk/a.js": ``,
+    "disk/b.conf": ``,
+  });
+  expect(actual).toEqual(expected);
+});
+
+describe.concurrent.skipIf(!hasTier)("a sealed build", () => {
+  const SEALED = ["--without", "inference,linker", "--sealed"];
+  test("sees what a call without a receiver changes", async () => {
+    const files = {
+      "main.mjs": `import { configure } from "lib"; import { store } from "./store.mjs";
+        const done = configure(store, process.argv.length);
+        const seen = store.n;
+        console.log(seen, done);`,
+      "store.mjs": `class Store { n = 0; get() { return this.n; } } export const store = new Store();`,
+      "node_modules/lib/index.js": `module.exports = { configure(store, n) { store.n = n; return 1; }, other() { return this || 1; } };`,
+    };
+    const { expected, actual } = await buildAndRun(files, ...SEALED);
+    expect(actual).toEqual(expected);
+  });
+  test("goes on behind a CommonJS file that runs ahead", async () => {
+    using kept = tempDir("bun-static-requests", {});
+    const files = {
+      "main.mjs": `import { mode, table } from "./table.mjs"; import lib from "lib"; console.log(mode, table.get("b"), lib);`,
+      "table.mjs": `export const mode = process.env.MODE; export const table = new Map(["a", "b"].map((key, n) => [key, n]));`,
+      "node_modules/lib/index.js": `module.exports = process.env.MODE = "set";`,
+    };
+    const { expected, actual } = await buildAndRun(files, ...SEALED, "--keep", `${kept}`);
+    expect(actual).toEqual(expected);
+    expect(await Bun.file(`${kept}/left.txt`).text()).not.toContain("follows a statement");
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("CommonJS files run first in a program above 16 MB too", async () => {
+  const files = {
+    "main.mjs": `import { text } from "./first.mjs"; import "lib"; console.log(text.length);`,
+    "first.mjs": `console.log("first"); export const text = "${Buffer.alloc(17e6, "text ")}";`,
+    "node_modules/lib/index.js": `module.exports = console.log("lib");`,
+  };
+  const { expected, actual } = await buildAndRun(files);
   expect(actual).toEqual(expected);
 });
 
@@ -277,7 +373,7 @@ test.concurrent.skipIf(!hasTier)("many later graphs do not each repeat the calls
   };
   for (let n = 0; n < 50; n++) {
     files[`later${n}.mjs`] = `import "./all.mjs"; console.log(${n});`;
-    files[`script${n}.cjs`] = `module.exports = process.env.NAME${n};`;
+    files[`script${n}.cjs`] = `module.exports = console.log("script", ${n});`;
   }
   const { expected, actual } = await buildAndRun(files, "--without", "linker");
   expect(actual).toEqual(expected);
@@ -285,5 +381,5 @@ test.concurrent.skipIf(!hasTier)("many later graphs do not each repeat the calls
   const entry = `${directory}/main.mjs`;
   const { outputs, metafile } = await Bun.build({ entrypoints: [entry], metafile: true });
   const { corrected } = new Order(await outputs[0].text(), metafile!, entry);
-  expect([/require_script7\(/g, /require_setter\(/g].map(call => corrected.match(call)!.length)).toEqual([1, 51]);
+  expect([/require_script7\(/g, /require_setter\(/g].map(call => corrected.match(call)!.length)).toEqual([2, 2]);
 });

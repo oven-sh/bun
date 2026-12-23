@@ -53,9 +53,9 @@ import {
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
 import { Order } from "./modules/order";
-import { withoutReceivers } from "./modules/receivers";
+import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
-import { caveatsOfModules, declaresReserved, MAX_LINKED_BUNDLE, showsLoader } from "./modules/signs";
+import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
 import { bareNamesOf } from "./modules/subpaths";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
@@ -645,8 +645,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       )
         lessons.wrapped.add(path);
     }
-    if (source.length <= MAX_LINKED_BUNDLE)
-      for (const path of new Order(source, metafile!, entry).unwrapped) lessons.wrapped.add(path);
+    for (const path of new Order(source, metafile!, entry).unwrapped) lessons.wrapped.add(path);
     let findsMore = false;
     const hidesWorkers = source.length < MAX_ASKED_SOURCE && NAMES_WORKER.test(source) && HIDES_WORKERS.test(source);
     const isCheap = source.length < MAX_CHEAP_SOURCE;
@@ -857,9 +856,8 @@ function openDatabases(source: string) {
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
 function load(bundle: Bundle, entry: string, isScript = false) {
   useNames(bundle.origins.names());
-  let source = openDatabases(emulateLoader(bundle, entry, isScript));
-  if (bundle.metafile && source.length <= MAX_LINKED_BUNDLE)
-    source = withoutReceivers(new Order(source, bundle.metafile, entry).corrected, bundle.metafile);
+  let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle)));
+  if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
   source = applyEdits(

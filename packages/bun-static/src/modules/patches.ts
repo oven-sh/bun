@@ -28,6 +28,20 @@ export function* patchesIn(text: string, modules: Set<string>) {
   }
 }
 
+/** The files that run before any of the importers of a module is loaded, if at all. `next` follows statements, then `require` too, then all. */
+export function filesBefore<T>(importers: T[], entry: T, next: (file: T, kinds: 1 | 2 | 3) => T[]) {
+  const parents = new Map<T, T[]>();
+  for (const file of reach([entry], file => next(file, 3)))
+    for (const other of next(file, 1)) parents.getOrInsert(other, []).push(file);
+  const later = reach(importers, file => parents.get(file) ?? []);
+  if (later.has(entry)) return new Set<T>();
+  const without = (kinds: 2 | 3) => reach([entry], file => next(file, kinds).filter(other => !later.has(other)));
+  return without(3)
+    .difference(reach(later, file => next(file, 2)))
+    .union(without(2));
+}
+const KINDS = ["import-statement", "require-call", "dynamic-import"];
+
 /** Those that a bundle imports by name. Unless the first import `isLate`, it races with the patch in Bun. */
 export function unseenPatches(source: string, metafile: Bun.BuildMetafile, contents: Contents, entry: string) {
   const importsOf = (path: string) => contents.get(path)?.filter(({ kind }) => kind === "import-statement") ?? [];
@@ -43,13 +57,22 @@ export function unseenPatches(source: string, metafile: Bun.BuildMetafile, conte
     [entry],
     path => contents.get(path)?.flatMap(i => (i.kind === "dynamic-import" ? [] : i.file)) ?? [],
   );
+  const known = new Map<string, Set<string>>();
+  const before = (module: string) =>
+    filesBefore(
+      [...contents.keys().filter(path => importsOf(path).some(({ name }) => plain(name) === module))],
+      entry,
+      (path, kinds) => contents.get(path)?.flatMap(i => (KINDS.slice(0, kinds).includes(i.kind) ? i.file : [])) ?? [],
+    );
+  const mayPrecede = (path: string, module: string) =>
+    (early.has(module) ? loaded : known.getOrInsertComputed(module, before)).has(path);
   // Otherwise that package patches a copy.
   const counts = (path: string) => !path.includes("/graceful-fs/") || source.includes(".gracefulify(");
   return (modules.size ? sectionsOf(source, metafile) : [])
     .filter(({ path }) => counts(path))
     .flatMap(({ path, start, end }) =>
       [...patchesIn(source.slice(start, end), modules)]
-        .filter(([module, key]) => named.get(module)!.includes(key) && (loaded.has(path) || !early.has(module)))
+        .filter(([module, key]) => named.get(module)!.includes(key) && mayPrecede(path, module))
         .map(([module, key]) => ({ path, name: `${module}.${key}`, isLate: !early.has(module) })),
     );
 }

@@ -128,9 +128,13 @@ export function exportsOf(s: Node): [string, string][] {
 }
 
 /** `isScript` says that the source is an entry of CommonJS that did not need the bundler. */
-export function emulateLoader({ source, origins, metafile }: Bundle, entry: string, isScript: boolean) {
+export function emulateLoader(
+  { source, origins, metafile }: Bundle,
+  entry: string,
+  isScript: boolean,
+  edits: Edit[] = [],
+) {
   const isBundled = !!metafile;
-  const edits: Edit[] = [];
   const [undeclared, topLevel] = [new Map<string, boolean>(), new Set<string>()];
   const sloppyFiles = new Map<string, boolean>();
   const isSloppy = (path: string) => sloppyFiles.getOrInsertComputed(path, readsAsSloppy);

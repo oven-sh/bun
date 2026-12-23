@@ -20,7 +20,7 @@ if (mode === "imports") {
   for (let seed = Number(first); seed < end; seed += 4) {
     const batch = [];
     for (let s = seed; s < Math.min(end, seed + 4); s++) {
-      // For Bun a build with a require() keeps every import: one graph in four says that it still builds and runs.
+      // For Bun a build with a require() keeps every import: one graph in four says that it writes the same files.
       batch.push(checkRedundantImports(target, s, "bun", s % 4 === 0), checkRedundantImports(target, s, "node"));
     }
     for (const [index, result] of (await Promise.all(batch)).entries()) {

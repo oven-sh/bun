@@ -303,8 +303,8 @@ export async function checkGraph(bun: string, seed: number): Promise<GraphResult
  * "differs": the bundle without the redundant bare imports does not print what the bundle with all of them prints, or
  * only it fails to build or to run. "skipped": the graph could not be judged, because the bundle with every import
  * fails by itself (`problems` says how).
- * `dropped`: the bare imports left out, in the unfolded and the folded bundle together. With none there is nothing to
- * compare, and the bundles are not run.
+ * `dropped`: the bare imports left out, in the unfolded and the folded bundle together. With none, the two builds have
+ * to write the same files, and the bundles are not run.
  */
 export type ImportsResult = { seed: number; status: "ok" | "skipped" | "differs"; dropped: number; problems: string[] };
 
@@ -379,7 +379,11 @@ export async function checkRedundantImports(
       const [full, short] = [`${folding}-full`, `${folding}-short`];
       const left = bareImports(join(cwd, full)) - bareImports(join(cwd, short));
       dropped += left;
-      if (left === 0) return;
+      if (left === 0) {
+        if (!sameFiles(join(cwd, full), join(cwd, short)))
+          problems.push(`${folding}: the files differ, but no bare import was left out`);
+        return;
+      }
       for (const entry of graph.entries) {
         const js = entry.replace(/\.ts$/, ".js");
         const [all, fewer] = await Promise.all([

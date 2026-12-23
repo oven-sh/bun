@@ -5258,6 +5258,18 @@ describe("bundler", () => {
       entryPoints: ["/z.js"],
       imports: { e: ["p0+p", "bare c", "bare l"] },
     },
+    // Nor what a package that is not bundled calls while Bun loads it for a require().
+    DynamicImportByCallbackInsideExternalRequire: {
+      files: {
+        "/main.js": `import "./hook.js";` + entryUnderSharedChunk["/main.js"],
+        "/hook.js": `globalThis.hook = () => import("./e.js"); export {};`,
+        "/z.js": `import "./hook.js"; await 0;`,
+        "/c.js": `require("pkg"); ${c}`,
+      },
+      runtimeFiles: pkg("module", `globalThis.hook(); export {};`),
+      entryPoints: ["/z.js"],
+      imports: { e: ["p0+p", "bare c", "bare l"] },
+    },
     // The linker does not see what loads e.js here, but e.js is a user entry point.
     ComputedRequire: {
       files: { "/c.js": requiresEByName + c },
@@ -5373,9 +5385,15 @@ describe("bundler", () => {
       runtimeFiles: pkg("module", ""),
       imports: { e: ["p0+p", "bare c"] },
     },
+    // Nor that the package makes no import() of e.js, by a value, while a require() loads it.
     ExternalRequire: {
       files: { "/c.js": `require("pkg"); ${importsE} ${c}` },
       runtimeFiles: pkg("commonjs", ""),
+      imports: { e: ["p0+p", "bare c", "bare l"] },
+    },
+    // A module that the runtime provides calls nothing of the bundle.
+    BuiltinRequire: {
+      files: { "/c.js": `require("node:path"); ${importsE} ${c}` },
       imports: { e: ["p0+p"] },
     },
     // A user entry point that awaits cannot be require()d, so nothing evaluates its import() of e.js at once.
@@ -5793,7 +5811,8 @@ describe("bundler", () => {
 
   // Random graphs (splitting-fuzz.ts), each bundled with every bare import and without the redundant ones: both
   // print the same. With `requires`, modules call require(). In 298, 1019 and 4287 one then loads an entry point
-  // while a chunk above it is at its imports: for Bun, where that is a split require(), no import is left out.
+  // while a chunk above it is at its imports. For Bun that is a split require(): no import is left out, and the
+  // files of the two builds are the same.
   for (const [seed, target, requires, dropped] of [
     [6, "bun", false, 4],
     [90, "bun", false, 4],
@@ -5804,8 +5823,8 @@ describe("bundler", () => {
     [178, "node", true, 6],
     [4287, "node", true, 2],
   ] as const) {
-    const name = `graph ${seed}${requires ? "" : " without require()"} prints the same for ${target}`;
-    test.concurrent(`splitting/RedundantBareImport: ${name}`, async () => {
+    const name = dropped ? `prints the same for ${target}` : `keeps every import for ${target}`;
+    test.concurrent(`splitting/RedundantBareImport: graph ${seed} ${name}`, async () => {
       expect(await checkRedundantImports(bunExe(), seed, target, requires)).toEqual({
         seed,
         status: "ok",

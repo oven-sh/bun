@@ -11,12 +11,13 @@
 //!   that order.
 //!
 //! Both hold whatever was loaded before, as long as each loaded chunk has finished. A chunk is
-//! only met half way through its imports where a `require()` loads an ES module: Bun evaluates
-//! what that module imports, and each `import()` made while it loads, before the `require()`
-//! returns.
+//! only met half way through its imports where a `require()` loads a file that may be an ES
+//! module, which a `.js` file of a package is until Bun has read it: Bun evaluates what that
+//! file imports, and each `import()` made while it loads, before the `require()` returns.
 //!
-//! - With a split `require()` in the build, every list stays whole: the code that it runs can
-//!   make any `import()` of the build, through a value that the linker does not follow.
+//! - With such a `require()` in the build, every list stays whole: the code that it runs can
+//!   make any `import()` of the build, through a value that the linker does not follow. It is
+//!   a split `require()`, or the `require()` of a module that is not bundled.
 //! - Code that the linker does not see can `require()` the file of a user entry point. The
 //!   chunks that this can meet at their imports stay (`LOADED_BY_REQUIRE`). Here an `import()`
 //!   made through such a value is not followed: nothing in the build says that there is a
@@ -170,11 +171,10 @@ pub(crate) struct RedundantBareImports {
     decided: Vec<Option<Box<[u32]>>>,
 }
 
-/// An `import` of a module that is not bundled and may have a top-level `await` of its own:
-/// not one that the runtime provides.
-fn imports_external_module(record: &ImportRecord) -> bool {
-    record.kind == ImportKind::Stmt
-        && !record.source_index.is_valid()
+/// The module of `record` is not bundled, and not one that the runtime provides: it may have a
+/// top-level `await` of its own, and code that calls back into the bundle while it loads.
+fn is_of_external_module(record: &ImportRecord) -> bool {
+    !record.source_index.is_valid()
         && !record
             .flags
             .intersects(ImportRecordFlags::IS_UNUSED | ImportRecordFlags::IMPORTS_CHUNK)
@@ -217,6 +217,7 @@ impl RedundantBareImports {
         if has_split_require || c.options.raw_text_module_syntax().top_level_await {
             return RedundantBareImports::default();
         }
+        let targets = c.graph.ast.items_target();
         let count = chunks.len();
         let mut flags = vec![0u8; count];
 
@@ -255,8 +256,17 @@ impl RedundantBareImports {
                             {
                                 *flags |= MAY_AWAIT;
                             }
-                        } else if imports_external_module(record) {
-                            waits_for_external[chunk_index] = true;
+                        } else if is_of_external_module(record) {
+                            match record.kind {
+                                ImportKind::Stmt => waits_for_external[chunk_index] = true,
+                                // It can evaluate any `import()` target while any chunk is at
+                                // its imports, like a split `require()`. Not in Node.js, which
+                                // leaves an `import()` made inside a `require()` for later.
+                                ImportKind::Require if targets[source_index as usize].is_bun() => {
+                                    return RedundantBareImports::default();
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }

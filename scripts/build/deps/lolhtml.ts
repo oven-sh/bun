@@ -25,8 +25,8 @@ import type { Dependency } from "../source.ts";
 // base commit is recorded here so a rebase onto a new upstream tag is
 // `git rebase --onto <new-tag> <LOLHTML_UPSTREAM_BASE> bun` in the fork.
 const LOLHTML_UPSTREAM_BASE = "77127cd2b8545998756e8d64e36ee2313c4bb312"; // v2.7.2
-const LOLHTML_COMMIT = "725ce499aa9b71e38b7a2d0a9fbb6d7294a4079e";
-const LOLHTML_SHA256 = "0c110af99a036acff0e30aec86c8c82888d414e317cbae04a6501742e6abd7ae";
+const LOLHTML_COMMIT = "55c2cb23636cba7ac57419aba0575d96d0780a4b";
+const LOLHTML_SHA256 = "b6a07c894d8ddf7361909968cad7ec5736499afc7619c55e352dd444bf1f9f25";
 void LOLHTML_UPSTREAM_BASE;
 
 export const lolhtml: Dependency = {

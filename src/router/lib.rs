@@ -921,6 +921,10 @@ pub mod pattern {
                         }
                     }
                     Value::Dynamic(dynamic) => {
+                        if matches!(path_, [] | [b'/', ..]) {
+                            return false;
+                        }
+
                         if let Some(i) = strings::index_of_char_usize(path_, b'/') {
                             params.push(param(dynamic, path_, i));
                             path_ = &path_[i + 1..];

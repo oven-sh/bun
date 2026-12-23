@@ -3294,8 +3294,154 @@ it.each(["hello", "héllo"])("sends text/plain for the string body %j after .bod
     expected[shape] = { type: "text/plain;charset=utf-8", text: body };
   }
   expect(actual).toEqual(expected);
-  expect(shapes.checked(new Response(body)).headers.get("content-type")).toBeNull();
-  expect(shapes.rewrapped(new Response(body)).headers.get("content-type")).toBeNull();
+  // The header list has the spelling of https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+  expect(shapes.checked(new Response(body)).headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+  expect(shapes.rewrapped(new Response(body)).headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+});
+
+// https://github.com/oven-sh/bun/issues/51310
+describe("the Content-Type of a Response that has the type of a string body", () => {
+  const lower = "text/plain;charset=utf-8";
+  // What the header list has: https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+  const upper = "text/plain;charset=UTF-8";
+  class SubResponse extends Response {}
+  const blob = () => new Blob(["hi"], { type: "a/b" });
+  const deleted = (body: string) => {
+    const res = new Response(body);
+    res.headers.delete("content-type");
+    return res;
+  };
+  // [shape, the type while nothing has read the headers, the type after]
+  const shapes: [string, () => Response, string | null, string | null][] = [
+    ["a string", () => new Response("hello"), lower, upper],
+    ["a string, with headers", () => new Response("hello", { headers: { "x-a": "1" } }), lower, upper],
+    ["an empty string", () => new Response(""), lower, upper],
+    ["a clone", () => new Response("hello").clone(), lower, upper],
+    ["a subclass", () => new SubResponse("hello"), lower, upper],
+    // The copy has the header list of the string Response, whatever its own body is.
+    [
+      "bytes, with a string Response as init",
+      () => new Response(new Uint8Array([104, 105]), new Response("x")),
+      lower,
+      upper,
+    ],
+    ["a typed Blob, with a string Response as init", () => new Response(blob(), new Response("x")), lower, upper],
+    ["no body, with a string Response as init", () => new Response(null, new Response("x")), lower, upper],
+    [
+      "bytes, with a string Request as init",
+      () => new Response(new Uint8Array([104, 105]), new Request("http://example.com/", { method: "POST", body: "x" })),
+      lower,
+      upper,
+    ],
+    [
+      "a file, with a string Response as init",
+      () => new Response(Bun.file(import.meta.path), new Response("x")),
+      lower,
+      upper,
+    ],
+    // A subclass is read through its getters, which gives the list the type.
+    [
+      "bytes, with a subclass as init",
+      () => new Response(new Uint8Array([104, 105]), new SubResponse("x")),
+      upper,
+      upper,
+    ],
+    ["HTMLRewriter output", () => new HTMLRewriter().transform(new Response("<p></p>")), lower, upper],
+    ["a string, after headers.delete()", () => deleted("hello"), lower, lower],
+    ["an empty string, after headers.delete()", () => deleted(""), null, null],
+    ["a string with status 204", () => new Response("hello", { status: 204 }), null, null],
+    ["an empty string with status 304", () => new Response("", { status: 304 }), null, null],
+    ["bytes", () => new Response(new Uint8Array([104, 105])), "application/octet-stream", "application/octet-stream"],
+    ["no body", () => new Response(), null, null],
+  ];
+
+  it.each(["GET", "HEAD"])(
+    "%s sends the same media type before and after a handler reads the headers",
+    async method => {
+      using server = Bun.serve({
+        port: 0,
+        fetch: req => {
+          const url = new URL(req.url);
+          const res = shapes[Number(url.pathname.slice(1))][1]();
+          if (url.search === "?read") res.headers.has("x-read");
+          return res;
+        },
+      });
+      const actual: Record<string, unknown> = {};
+      const expected: Record<string, unknown> = {};
+      for (const [index, [name, , unread, read]] of shapes.entries()) {
+        const type = async (search: string) =>
+          (await fetch(new URL(index + search, server.url), { method })).headers.get("content-type");
+        actual[name] = [await type(""), await type("?read")];
+        expected[name] = [unread, read];
+      }
+      expect(actual).toEqual(expected);
+    },
+  );
+
+  it("a static route sends the same types", async () => {
+    const read = new Response("hello");
+    read.headers.has("x-read");
+    using server = Bun.serve({
+      port: 0,
+      routes: {
+        "/string": new Response("hello"),
+        "/empty": new Response(""),
+        "/read": read,
+        "/blob-copy": new Response(blob(), new Response("x")),
+        "/bytes-copy": new Response(new Uint8Array([104, 105]), new Response("x")),
+        "/file-copy": new Response(Bun.file(import.meta.path), new Response("x")),
+      },
+      fetch: () => new Response(null, { status: 404 }),
+    });
+    const actual: Record<string, unknown> = {};
+    for (const path of ["/string", "/empty", "/read", "/blob-copy", "/bytes-copy", "/file-copy"]) {
+      actual[path] = (await fetch(new URL(path, server.url))).headers.get("content-type");
+    }
+    expect(actual).toEqual({
+      "/string": lower,
+      "/empty": lower,
+      "/read": upper,
+      "/blob-copy": lower,
+      "/bytes-copy": lower,
+      "/file-copy": lower,
+    });
+  });
+
+  // What a framework does that merges its own headers into the Response of a handler.
+  it("code that adds a Content-Type only if there is none finds the one of a string body", async () => {
+    const merges: Record<string, (res: Response) => unknown> = {
+      "set() unless has()": res => res.headers.has("content-type") || res.headers.set("content-type", "text/html"),
+      "set() if get() is null": res =>
+        res.headers.get("content-type") === null && res.headers.set("content-type", "text/html"),
+      "append()": res => res.headers.append("content-type", "text/html"),
+      "set()": res => res.headers.set("content-type", "text/html"),
+      "new Response(body, { headers })": () => {},
+    };
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => {
+        const name = decodeURIComponent(new URL(req.url).pathname.slice(1));
+        if (name === "new Response(body, { headers })") {
+          return new Response("<p>hi</p>", { headers: { "content-type": "text/html" } });
+        }
+        const res = new Response("<p>hi</p>");
+        merges[name](res);
+        return res;
+      },
+    });
+    const actual: Record<string, unknown> = {};
+    for (const name of Object.keys(merges)) {
+      actual[name] = (await fetch(new URL(encodeURIComponent(name), server.url))).headers.get("content-type");
+    }
+    expect(actual).toEqual({
+      "set() unless has()": upper,
+      "set() if get() is null": upper,
+      "append()": upper + ", text/html",
+      "set()": "text/html",
+      "new Response(body, { headers })": "text/html",
+    });
+  });
 });
 
 it("unix socket connection in Bun.serve", async () => {

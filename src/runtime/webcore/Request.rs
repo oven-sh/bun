@@ -9,7 +9,9 @@ use super::response::HeadersRef;
 use crate::api::AnyRequestContext;
 use crate::generated_bindgen::response::js_Request as js;
 use crate::webcore::BlobExt as _;
-use crate::webcore::body::{self, BodyHiveHandle, BodyMixin, Value as BodyValue};
+use crate::webcore::body::{
+    self, BodyHiveHandle, BodyMixin, ExtractedType, HeadersCopy, Value as BodyValue,
+};
 use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, FetchHeaders, ReadableStream, Response};
@@ -79,6 +81,8 @@ pub(crate) struct Request {
     /// Bun.serve's RequestContext holds a weak reference, which can outlive the wrapper.
     pub(crate) weak_ptr_data: WeakPtrData,
     pub(crate) flags: Flags,
+    /// What `headers` is still to take. It fills padding.
+    owed_content_type: Cell<ExtractedType>,
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
 }
@@ -200,8 +204,10 @@ impl Request {
         &self,
         global_this: &JSGlobalObject,
     ) -> JsResult<&HeadersRef> {
+        let mut owed = self.owed_content_type.take();
         if let Some(headers) = self.headers.get() {
             // headers is already set
+            ExtractedType::settle(&mut owed, headers, global_this)?;
             return Ok(headers);
         }
 
@@ -212,7 +218,10 @@ impl Request {
             // we don't have a request context, so we need to create an empty headers object
             let headers = HeadersRef::create_empty();
             let body = self.body_value();
-            let mut result = body.put_content_type_default(&headers, global_this);
+            let mut result = ExtractedType::settle(&mut owed, &headers, global_this);
+            if result.is_ok() {
+                result = body.put_content_type_default(&headers, global_this);
+            }
             // Only this header list takes the type of a Blob whose unread stream() is the body.
             if result.is_ok()
                 && let BodyValue::Locked(locked) = body
@@ -251,8 +260,16 @@ impl Request {
         Ok(self.ensure_fetch_headers(global_this)?.to_js(global_this))
     }
 
-    pub(crate) fn clone_headers(&self) -> Option<HeadersRef> {
-        (self.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this)
+    pub(crate) fn clone_headers(&self) -> HeadersCopy {
+        HeadersCopy {
+            list: (self.get_fetch_headers_unless_empty()).map(FetchHeaders::clone_this),
+            owed_content_type: self.owed_content_type.get(),
+        }
+    }
+
+    /// The type that `fetch()` sends for this body if nothing else decides the headers.
+    pub(crate) fn owed_content_type(&self) -> ExtractedType {
+        self.owed_content_type.get()
     }
 
     pub(crate) fn get_content_type(&self) -> Option<bun_core::Utf8Bytes<'_>> {
@@ -267,6 +284,9 @@ impl Request {
             }
         }
 
+        if let Some(content_type) = self.owed_content_type.get().header_value() {
+            return Some(bun_core::Utf8Bytes::Borrowed(content_type));
+        }
         let content_type = self.body_value().content_type().as_slice();
         (!content_type.is_empty()).then_some(bun_core::Utf8Bytes::Borrowed(content_type))
     }
@@ -284,18 +304,19 @@ impl Request {
     /// TODO: do we need this?
     pub(crate) fn init2(
         url: BunString,
-        headers: Option<HeadersRef>,
+        headers: HeadersCopy,
         body: BodyHiveHandle,
         method: OwnedMethod,
     ) -> Request {
         Request {
             url: JsCell::new(url),
-            headers: headers.map_or_default(OnceCell::from),
+            headers: headers.list.map_or_default(OnceCell::from),
             signal: OnceCell::new(),
             body,
             js_ref: JsRef::empty(),
             method,
             flags: Flags::default(),
+            owed_content_type: Cell::new(headers.owed_content_type),
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
@@ -888,19 +909,20 @@ impl Request {
     fn from_members(
         url: BunString,
         method: OwnedMethod,
-        headers: Option<HeadersRef>,
+        headers: HeadersCopy,
         signal: Option<AbortSignalRef>,
         body: BodyValue,
         flags: Flags,
     ) -> Request {
         Request {
             url: JsCell::new(url),
-            headers: headers.map_or_default(OnceCell::from),
+            headers: headers.list.map_or_default(OnceCell::from),
             signal: signal.map_or_default(OnceCell::from),
             body: body::hive_alloc(body),
             js_ref: JsRef::empty(),
             method,
             flags,
+            owed_content_type: Cell::new(headers.owed_content_type),
             request_context: Cell::new(AnyRequestContext::NULL),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
@@ -955,6 +977,8 @@ impl Request {
             input: input.map(request_init::Input::Object),
         };
 
+        // Of `init.body`. The type of a copied body is with the header list that it comes from.
+        let mut extracted = ExtractedType::None;
         let body = sources.object_member(|object| {
             let copy = match Pristine::of(&object) {
                 Pristine::Request(request) => copy_body(&*request, cx)?,
@@ -974,7 +998,7 @@ impl Request {
             {
                 return Err(global.throw_type_error(format_args!("keepalive")));
             }
-            BodyValue::from_js(global, value).map(Some)
+            BodyValue::extract(global, value, &mut extracted).map(Some)
         })?;
 
         if url.is_empty() {
@@ -1007,12 +1031,15 @@ impl Request {
             })
         })?;
 
-        // `Some(None)`: an empty list, which still replaces the headers of `input`.
+        // `Some` of no list: an empty list, which still replaces the headers of `input`.
         let headers = sources.object_member(|object| match Pristine::of(&object) {
             Pristine::Request(request) => Ok(Some(request.clone_headers())),
-            Pristine::Response(response) => Ok(Some(response.clone_init_headers())),
+            Pristine::Response(response) => Ok(Some(response.clone_headers())),
             Pristine::No => match object.fast_get(global, bun_jsc::BuiltinName::Headers)? {
-                Some(value) => HeadersInit::copy_from_js(global, value).map(Some),
+                Some(value) => Ok(Some(HeadersCopy {
+                    list: HeadersInit::copy_from_js(global, value)?,
+                    owed_content_type: ExtractedType::None,
+                })),
                 None => Ok(None),
             },
         })?;
@@ -1063,19 +1090,23 @@ impl Request {
         }
 
         let body = body.unwrap_or(BodyValue::Null);
-        let mut headers = headers.flatten();
-        if let Some(headers) = &mut headers {
-            body.put_content_type_default(headers, global)?;
+        let method = method.unwrap_or_else(|| Method::GET.into());
+        let mut headers = headers.unwrap_or_default();
+        // A type that the copied list is still to take comes before the type of this body.
+        if headers.owed_content_type == ExtractedType::None {
+            headers.owed_content_type = extracted;
+            if let Some(list) = &headers.list {
+                body.put_content_type_default(list, global)?;
+            }
+        }
+        // `fetch()` sends an empty body with a method that has none as no body, so it has no type.
+        if matches!(body, BodyValue::Empty)
+            && method.known().is_some_and(|verb| !verb.has_request_body())
+        {
+            headers.owed_content_type = ExtractedType::None;
         }
 
-        let req = Self::from_members(
-            href,
-            method.unwrap_or_else(|| Method::GET.into()),
-            headers,
-            signal.flatten(),
-            body,
-            flags,
-        );
+        let req = Self::from_members(href, method, headers, signal.flatten(), body, flags);
         req.calculate_estimated_byte_size();
         Ok(req)
     }
@@ -1148,6 +1179,7 @@ impl Request {
                 scheme,
                 ..Flags::default()
             },
+            owed_content_type: Cell::new(ExtractedType::None),
             request_context: Cell::new(request_context),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,

@@ -13,6 +13,11 @@ for (let n = 0; n < 5 * count; n++) {
   // Only a view may be left of it.
   kept[at] = n % 3 ? bytes : n % 2 ? bytes.subarray(bytes.length - 40) : bytes.slice(1);
 }
+// The library has typed arrays of its own.
+const map = new Map();
+for (let n = 0; n < 3 * count; n++) map.set(n, n);
+for (const [key, value] of map)
+  if (((sum += map.get(key) + value), key < 20 * count)) (map.delete(key), map.set(key + 3 * count, 1));
 const last = ballast[count - 1];
 const [words, buffer] = [new Int32Array(last.buffer, 8), Buffer.from(last.buffer)];
 words[1000] = buffer.write("caf\u00e9", 5e5);

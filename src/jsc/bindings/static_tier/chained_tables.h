@@ -20,7 +20,7 @@ constexpr i64 MAX_CHAIN = 32;
 INLINE i64 search_chain(const ChainedTable* t, u32 hash, auto is_key) {
   u32 length = LEN(t->table), buckets = length & length >> 1;
   if (UNLIKELY(length & 1)) return ~MAX_CHAIN;
-  const u32* words = (u32*)DATA(t->table);
+  const u32* words = (u32*)BYTES_OF(t->table);
   i64 misses = 0;
   for (u64 n = words[hash & (buckets - 1)]; n; n = words[buckets + 2 * n - 1], misses++)
     if (words[buckets + 2 * n - 2] == hash && is_key(ELEMENT(t->keys, n - 1))) return recent_position = n - 1;
@@ -44,7 +44,7 @@ static i64 dyn_find_key(V o, V key) {
 // As "link", for the first entries of another table, none of which is deleted.
 static void relink_chains(P to, P from, u64 count) {
   u64 buckets = LEN(to) & LEN(to) >> 1;
-  u32 *heads = (u32*)DATA(to), *entries = heads + buckets, *old = (u32*)DATA(from) + (LEN(from) & LEN(from) >> 1);
+  u32 *heads = (u32*)BYTES_OF(to), *entries = heads + buckets, *old = (u32*)BYTES_OF(from) + (LEN(from) & LEN(from) >> 1);
   for (u64 n = 0; n < count; n++) {
     u32 hash = entries[2 * n] = old[2 * n];
     entries[2 * n + 1] = std::exchange(heads[hash & (buckets - 1)], n + 1);
@@ -74,12 +74,12 @@ static V dyn_next_entry(V o, V end, V unsure) {
   if (UNLIKELY(t->size != i64_V(length))) {
     // The first step keeps track of the oldest entry.
     if (!n) return unsure;
-    for (const i32* hashes = (i32*)DATA(t->table) + V_i64(t->buckets); n < length && hashes[2 * n] < 0;) n++;
+    for (const i32* hashes = (i32*)BYTES_OF(t->table) + V_i64(t->buckets); n < length && hashes[2 * n] < 0;) n++;
   }
   if (n >= length) return steps->index = i64_V(MAX_LENGTH), steps->serial = f64_V(INFINITY), end;
   if (UNLIKELY(n >= LEN(values))) return unsure;
   steps->serial = steps->index = i64_V(n), recent_position = n;
-  if (UNLIKELY(t->removed != i64_V(0))) steps->serial = f64_V(n < LEN(t->serials) ? UNTYPED(f64, DATA(t->serials) + 8 * n) : n + V_f64(t->removed));
+  if (UNLIKELY(t->removed != i64_V(0))) steps->serial = f64_V(n < LEN(t->serials) ? UNTYPED(f64, BYTES_OF(t->serials) + 8 * n) : n + V_f64(t->removed));
   if (char kind = *DATA(steps->kind); kind != 'e') return ELEMENT(kind == 'k' ? t->keys : values, n);
   return new_entry(ELEMENT(t->keys, n), ELEMENT(values, n));
 }

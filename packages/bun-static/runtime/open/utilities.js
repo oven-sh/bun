@@ -71,6 +71,8 @@ for (const name of ["createHash", "createHmac", "Hash.prototype", "Hmac.prototyp
 function addToDigest(state, size, data) {
   if (!$is(state, "typed")) return false;
   if (typeof data === "string") $c_bytes_hash_text(state, numberOnly(size) | 0, data);
+  else if (hasHugeBytes && $is(data, "typed") && isHuge(data))
+    for (let at = 0; at < data.length; at += 2 ** 24) addToDigest(state, size, data.subarray(at, at + 2 ** 24));
   else if ($is(data, "typed")) $c_bytes_hash(state, numberOnly(size) | 0, 1, data.$$size === 1 ? data : bytesOf(data));
   else return false;
   return true;

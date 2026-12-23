@@ -1,7 +1,7 @@
 // More of node:crypto.
 // Spelled: "(node:)?crypto"
 
-const isInput = x => typeof x === "string" || $is(x, "typed");
+const isInput = x => typeof x === "string" || ($is(x, "typed") && x.length * x.$$size <= MAX_BYTES);
 const textOrBytes = x => (typeof x === "string" ? x : bytesOf(hostOnly(x)));
 provide("node:crypto", {
   hash: function hash(name, data, encoding = "hex") {

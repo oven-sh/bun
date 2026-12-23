@@ -61,7 +61,7 @@ RARE Frame frame_in_text(InText place) {
   auto [at, quote] = quoted_at(place.function, place.key - IN_TEXT);
   auto [text, site] = quote;
   u32 form = routine_of(CAPTURE(place.function, ITS_UNIT))->form;
-  Frame frame { .name = (const u8*)"", .file = (const u8*)DATA(V_P(ELEMENT(support, FILE_NAME))), .callee = place.function };
+  Frame frame { .name = (const u8*)"", .file = (const u8*)BYTES_OF(V_P(ELEMENT(support, FILE_NAME))), .callee = place.function };
   frame.flags = form >= FUNCTION ? OF_CONSTRUCTOR : form == ASYNC || form == ASYNC_GENERATOR ? RESUMES : 0;
   if (P name = own_text(place.function, "name"); name && form == METHOD && (view_of(name).startsWith("get "_s) || view_of(name).startsWith("set "_s))) frame.flags = OF_ACCESSOR;
   frame.flags |= OF_TEXT;

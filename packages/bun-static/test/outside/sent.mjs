@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 
@@ -17,7 +18,7 @@ if (how === "http")
   );
 if (how === "numbers") {
   const numbers = new Float64Array(size / 8);
-  const sum = data => require("node:crypto").createHash("md5").update(data).digest("hex");
+  const sum = data => createHash("sha256").update(data).digest("hex");
   if (sum(numbers) === sum(new Uint8Array(+size)))
     console.log(Math.min(new Blob([numbers]).size, new Blob([numbers.buffer]).size));
 }

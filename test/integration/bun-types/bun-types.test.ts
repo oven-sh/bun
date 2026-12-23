@@ -411,6 +411,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "csrf_jsc.bind.ts": "typeof Bun.CSRF",
   "css_internals.bind.ts": null,
   "declared_results_testing.bind.ts": null,
+  "dispatcher.bind.ts": null,
   "dns.bind.ts": "typeof Bun.dns",
   "dns_internals.bind.ts": null,
   "environment.bind.ts": null,

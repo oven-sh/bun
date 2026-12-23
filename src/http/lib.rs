@@ -37,6 +37,7 @@ pub mod http_thread;
 pub mod init_error;
 #[path = "InternalState.rs"]
 pub mod internal_state;
+pub mod lookup;
 #[path = "ProxyTunnel.rs"]
 pub mod proxy_tunnel;
 #[path = "RequestOwner.rs"]
@@ -229,6 +230,12 @@ pub struct Flags {
     pub redirect_credentials: RedirectCredentialsPolicy,
     /// While all connections are taken, this request lets the ones without the flag go first.
     pub yields_to_other_requests: bool,
+    /// Dials only what the owner answers to a [`lookup::LookupRequest`].
+    pub asks_owner_for_addresses: bool,
+    /// A redirect to another origin stays on the unix socket.
+    pub pins_unix_socket: bool,
+    /// A redirect to another origin fails.
+    pub pins_origin: bool,
 }
 
 impl Default for Flags {
@@ -254,6 +261,9 @@ impl Default for Flags {
             h3_alt_svc_failed: false,
             redirect_credentials: RedirectCredentialsPolicy::SameOrigin,
             yields_to_other_requests: false,
+            asks_owner_for_addresses: false,
+            pins_unix_socket: false,
+            pins_origin: false,
         }
     }
 }
@@ -512,6 +522,7 @@ pub struct HTTPClientResult<'a> {
     /// A guess at how much follows `body`, if that is decompressed.
     pub likely_len_of_rest: Option<usize>,
     pub certificate_info: Option<CertificateInfo>,
+    pub lookup_request: Option<Box<lookup::LookupRequest>>,
     /// `errno` of the failed `connect(2)` when `fail` is `ConnectionRefused`.
     pub connect_errno: Option<bun_errno::SystemErrno>,
     /// The proxy's reply to CONNECT when `fail` is `ProxyConnectFailed`. Kept
@@ -646,7 +657,11 @@ pub struct ProxySettings<'a> {
 
 impl<'a> ProxySettings<'a> {
     /// Returns `None` when neither proxy is set: no re-evaluation is needed.
-    fn new(http_proxy: Option<&[u8]>, https_proxy: Option<&[u8]>, no_proxy: &[u8]) -> Option<Self> {
+    pub fn new(
+        http_proxy: Option<&[u8]>,
+        https_proxy: Option<&[u8]>,
+        no_proxy: &[u8],
+    ) -> Option<Self> {
         let http_proxy = http_proxy.unwrap_or(b"");
         let https_proxy = https_proxy.unwrap_or(b"");
         if http_proxy.is_empty() && https_proxy.is_empty() {
@@ -691,6 +706,33 @@ impl<'a> ProxySettings<'a> {
         };
         Self::new(Some(proxy_href), Some(proxy_href), no_proxy)
     }
+
+    /// Whether a hop to `url` goes through a proxy.
+    pub fn applies_to(&self, url: &URL<'_>) -> bool {
+        let (proxies, no_proxy) = self.buf.split_at(self.no_proxy_start);
+        proxies.is_empty()
+            || !select_proxy(proxies, self.https_proxy_start, no_proxy, url).is_empty()
+    }
+}
+
+/// Where in `proxies` the one for `url` is. Empty for none.
+fn select_proxy(
+    proxies: &[u8],
+    https_proxy_start: usize,
+    no_proxy: &[u8],
+    url: &URL<'_>,
+) -> core::ops::Range<usize> {
+    let href = if url.is_http() {
+        0..https_proxy_start
+    } else {
+        https_proxy_start..proxies.len()
+    };
+    if !href.is_empty()
+        && bun_dotenv::no_proxy::matches(no_proxy, url.hostname, url.get_port_auto())
+    {
+        return 0..0;
+    }
+    href
 }
 
 pub(crate) struct Proxy<'a> {
@@ -718,16 +760,7 @@ impl<'a> Proxy<'a> {
         if proxies.is_empty() {
             return false;
         }
-        let mut href = if url.is_http() {
-            0..self.https_proxy_start
-        } else {
-            self.https_proxy_start..proxies.len()
-        };
-        if !href.is_empty()
-            && bun_dotenv::no_proxy::matches(no_proxy, url.hostname, url.get_port_auto())
-        {
-            href = 0..0;
-        }
+        let href = select_proxy(proxies, self.https_proxy_start, no_proxy, url);
         if proxies[href.clone()] == *self.current.get().href {
             return false;
         }
@@ -737,9 +770,29 @@ impl<'a> Proxy<'a> {
     }
 }
 
+/// How to verify one TLS peer, and what to show it.
+#[derive(Clone)]
+pub struct PeerTls {
+    pub props: Option<ssl_config::SharedPtr>,
+    pub reject_unauthorized: bool,
+}
+
+/// Takes the place of `tls_props` and `reject_unauthorized` on a hop that goes through a proxy.
+pub struct ProxiedTls {
+    pub proxy: PeerTls,
+    pub target: PeerTls,
+}
+
+/// The two ends that a hop can shake hands with. They are the same one without a proxy.
+#[derive(Clone, Copy)]
+pub(crate) enum Peer {
+    Socket,
+    Target,
+}
+
 /// What owns a started request between two events. `HTTPThread` routes other threads' messages by it.
 pub(crate) enum Carrier {
-    /// In `HttpThread::held`: the response has arrived, and its body waits for the consumer or the next decode pass. Or a redirect waits for the headers of its hop.
+    /// In `HttpThread::held`: the response has arrived, and its body waits for the consumer or the next decode pass. Or a redirect waits for the headers of its hop, or a dial for its addresses.
     None,
     /// HTTP/1.1, from the dial on. Also the first request of an HTTP/2 connection until ALPN answers.
     Tcp(bun_uws::SocketCell<false>),
@@ -791,6 +844,7 @@ pub struct HTTPClient<'a> {
 
     pub(crate) state: InternalState<'a>,
     pub(crate) tls_props: Option<ssl_config::SharedPtr>,
+    pub(crate) proxied_tls: Option<Box<ProxiedTls>>,
     /// The custom SSL context used for this request (None = default context).
     /// Set by HTTPThread.connect() when using custom TLS configs.
     pub(crate) custom_ssl_ctx: Option<RefPtr<HttpsContext>>,
@@ -1090,19 +1144,19 @@ use bun_http_types::ETag::HeaderEntryColumns;
 /// Priority: tls_props.server_name > client.url.hostname. The Host request
 /// header is an HTTP field only and never selects the TLS peer identity.
 pub(crate) fn get_tls_hostname<'c>(client: &'c HTTPClient<'_>, allow_proxy_url: bool) -> &'c [u8] {
-    if allow_proxy_url {
-        if let Some(proxy) = client.http_proxy() {
-            return strip_ipv6_brackets(proxy.hostname);
-        }
-    }
+    let (props, hostname) = match client.http_proxy().filter(|_| allow_proxy_url) {
+        // The `server_name` of options that the target shares is the target's.
+        Some(proxy) => (
+            (client.proxied_tls.as_ref()).and_then(|tls| tls.proxy.props.as_ref()),
+            proxy.hostname,
+        ),
+        None => (client.tls_props_of(Peer::Target), client.url.get().hostname),
+    };
     // Prefer the explicit TLS server_name (e.g. from Node.js servername option)
-    if let Some(props) = &client.tls_props
-        && let Some(server_name) = props.get().server_name_bytes()
-        && !server_name.is_empty()
-    {
-        return strip_ipv6_brackets(server_name);
-    }
-    strip_ipv6_brackets(client.url.get().hostname)
+    let server_name = props
+        .and_then(|props| props.get().server_name_bytes())
+        .filter(|server_name| !server_name.is_empty());
+    strip_ipv6_brackets(server_name.unwrap_or(hostname))
 }
 
 // ── support types ───────────────────────────────────────────────────────
@@ -1560,9 +1614,28 @@ impl Carrier {
 // ───────────────────────────── impl HTTPClient ─────────────────────────────
 
 impl<'a> HTTPClient<'a> {
+    fn proxied_tls_of(&self, peer: Peer) -> Option<&PeerTls> {
+        let tls = self.proxied_tls.as_deref()?;
+        self.http_proxy()?;
+        Some(match peer {
+            Peer::Socket => &tls.proxy,
+            Peer::Target => &tls.target,
+        })
+    }
+
+    pub(crate) fn tls_props_of(&self, peer: Peer) -> Option<&ssl_config::SharedPtr> {
+        (self.proxied_tls_of(peer)).map_or(self.tls_props.as_ref(), |tls| tls.props.as_ref())
+    }
+
+    pub(crate) fn rejects_unauthorized(&self, peer: Peer) -> bool {
+        (self.proxied_tls_of(peer)).map_or(self.flags.reject_unauthorized, |tls| {
+            tls.reject_unauthorized
+        })
+    }
+
     /// How this request authenticates the target's TLS peer on a fresh handshake.
     pub(crate) fn target_verification(&self) -> PeerVerification {
-        if !self.flags.reject_unauthorized {
+        if !self.rejects_unauthorized(Peer::Target) {
             PeerVerification::None
         } else if self.signals.get(signals::Field::CertErrors) {
             PeerVerification::Callback
@@ -1575,7 +1648,7 @@ impl<'a> HTTPClient<'a> {
     /// handshake (an HTTPS proxy's own certificate always takes the native path).
     pub(crate) fn socket_verification(&self) -> PeerVerification {
         if self.http_proxy().is_some() {
-            if self.flags.reject_unauthorized {
+            if self.rejects_unauthorized(Peer::Socket) {
                 PeerVerification::Native
             } else {
                 PeerVerification::None
@@ -1615,8 +1688,8 @@ impl<'a> HTTPClient<'a> {
     /// `rejectUnauthorized: false` only a JS `checkServerIdentity` callback
     /// does, and like Node only when the chain itself verified; its verdict
     /// is then not enforced.
-    pub(crate) fn wants_server_identity_check(&self) -> bool {
-        self.flags.reject_unauthorized
+    pub(crate) fn wants_server_identity_check(&self, peer: Peer) -> bool {
+        self.rejects_unauthorized(peer)
             || (self.signals.get(signals::Field::CertErrors)
                 && !self.flags.did_have_handshaking_error)
     }
@@ -1625,10 +1698,11 @@ impl<'a> HTTPClient<'a> {
         &mut self,
         socket: HttpSocket<IS_SSL>,
         ssl: &mut boringssl::c::SSL,
-        allow_proxy_url: bool,
+        peer: Peer,
     ) -> ControlFlow<NextStep> {
-        if self.wants_server_identity_check() {
-            let enforce = self.flags.reject_unauthorized;
+        if self.wants_server_identity_check(peer) {
+            let enforce = self.rejects_unauthorized(peer);
+            let allow_proxy_url = matches!(peer, Peer::Socket);
             if let Some(cert_chain) = boringssl::c::SSL_get_peer_cert_chain(ssl) {
                 if let Some(x509) = boringssl::c::sk_X509_value(cert_chain, 0) {
                     let hostname = get_tls_hostname(self, allow_proxy_url);
@@ -1647,6 +1721,8 @@ impl<'a> HTTPClient<'a> {
                         self.state.certificate_info = Some(CertificateInfo {
                             cert,
                             hostname: Box::<[u8]>::from(hostname),
+                            is_verdict_enforced: enforce,
+                            is_tunneled: !allow_proxy_url,
                         });
 
                         // Park the connection until the JS-side
@@ -1783,7 +1859,7 @@ impl<'a> HTTPClient<'a> {
 
                 configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
 
-                if self.flags.reject_unauthorized {
+                if self.rejects_unauthorized(Peer::Socket) {
                     socket.set_inline_reject();
                 }
 
@@ -1912,6 +1988,10 @@ impl<'a> HTTPClient<'a> {
         if self.signals.get(signals::Field::CertErrors) {
             return false;
         }
+        // It resolves names by itself, too.
+        if self.flags.asks_owner_for_addresses {
+            return false;
+        }
         if matches!(
             self.flags.forced_protocol,
             Some(Protocol::Http1_1 | Protocol::Http2)
@@ -2005,8 +2085,11 @@ impl<'a> HTTPClient<'a> {
             && matches!(self.state.original_request_body, HTTPRequestBody::Bytes(_))
     }
 
-    /// False while only the program can move the request on: nothing reads the body, or all of it has arrived and a reader pulls it.
+    /// False while only the program can move the request on: it looks up an address, nothing reads the body, or all of it has arrived and a reader pulls it.
     pub(crate) fn needs_slot(&self) -> bool {
+        if self.state.flags.waiting_for == Some(WaitingFor::Lookup) {
+            return false;
+        }
         let is_pulled = self.left_transport()
             && self.state.flags.is_consumer_known
             && !self.signals.wants_whole_body();
@@ -2211,6 +2294,19 @@ impl<'a> HTTPClient<'a> {
         }
 
         if any { combined } else { 0 }
+    }
+
+    /// What else keeps a pooled socket from other requests: the credentials and the TLS options of its tunnel.
+    pub(crate) fn route_hash(&self, is_tunnel: bool) -> u64 {
+        if !is_tunnel {
+            // The owner may allow an address as a proxy and refuse it as a target.
+            return u64::from(self.flags.asks_owner_for_addresses && self.http_proxy().is_some());
+        }
+        // Inverted, so that the default options differ from having those of the socket.
+        let target_tls = self.proxied_tls.as_ref().map_or(0, |tls| {
+            !(tls.target.props.as_deref()).map_or(0, SSLConfig::content_hash)
+        });
+        self.proxy_auth_hash().wrapping_add(target_tls)
     }
 
     /// Returns the SSL context for this client - either the custom context
@@ -2462,8 +2558,15 @@ impl<'a> HTTPClient<'a> {
         debug_assert!(self.redirect_type == FetchRedirect::Follow);
 
         // With `unix` the URL's authority is a placeholder, so a same-origin hop stays on the socket.
-        if !is_same_origin_url(self.connected_url(), self.url.get()) {
+        if !self.flags.pins_unix_socket && !is_same_origin_url(self.connected_url(), self.url.get())
+        {
             self.unix_socket_path = b"";
+        }
+        if self.flags.pins_origin
+            && let Some(prev_url) = &self.prev_url
+            && !is_same_origin_url(prev_url.get(), self.url.get())
+        {
+            return Err(crate::Error::RedirectLeavesOrigin);
         }
 
         // TODO: should this check be before decrementing the redirect count?
@@ -2608,6 +2711,10 @@ impl InFlightRequest {
             // h3 never routes through `check_server_identity`; refuse the
             // combination instead of silently skipping the JS callback.
             if self.signals.get(signals::Field::CertErrors) {
+                return self.fail(crate::Error::HTTP3Unsupported);
+            }
+            // It resolves names by itself, too.
+            if self.flags.asks_owner_for_addresses {
                 return self.fail(crate::Error::HTTP3Unsupported);
             }
             if !IS_SSL {
@@ -2886,7 +2993,7 @@ impl<'a> HTTPClient<'a> {
                 Protocol::Http1_1,
                 &request,
                 this.url.get().href,
-                !this.flags.reject_unauthorized,
+                !this.rejects_unauthorized(Peer::Target),
                 this.request_body(),
                 this.verbose == HTTPVerboseLevel::Curl,
             );
@@ -3928,7 +4035,7 @@ impl<'a> HTTPClient<'a> {
     }
 
     /// Reports what has arrived so far, as a result that is not the last one.
-    fn send_partial_result(&mut self) {
+    pub(crate) fn send_partial_result(&mut self) {
         self.trace_request_stage();
         self.hold_slot(self.needs_slot());
         let mut result = self.to_result();
@@ -3998,13 +4105,18 @@ impl<'a> HTTPClient<'a> {
                 t.record_verification(self);
             }
             let had_tunnel = tunnel.is_some();
+            let last_handshake = if had_tunnel {
+                Peer::Target
+            } else {
+                Peer::Socket
+            };
             Self::ssl_ctx_mut(self.get_ssl_ctx::<IS_SSL>()).release_socket(
                 socket,
-                self.flags.did_have_handshaking_error && !self.flags.reject_unauthorized,
+                self.flags.did_have_handshaking_error && !self.rejects_unauthorized(last_handshake),
                 self.pooled_socket_verification(),
                 self.connected_url().hostname,
                 self.connected_url().get_port_auto(),
-                self.tls_props.as_ref(),
+                self.tls_props_of(Peer::Socket),
                 tunnel,
                 if had_tunnel {
                     self.url.get().hostname
@@ -4016,11 +4128,7 @@ impl<'a> HTTPClient<'a> {
                 } else {
                     0
                 },
-                if had_tunnel {
-                    self.proxy_auth_hash()
-                } else {
-                    0
-                },
+                self.route_hash(had_tunnel),
                 None,
                 self.unix_socket_path,
                 self.pool_for_release(),
@@ -4115,6 +4223,7 @@ impl<'a> HTTPClient<'a> {
                     body_size,
                     likely_len_of_rest: None,
                     certificate_info: None,
+                    lookup_request: None,
                     can_stream,
                     protocol: self.flags.protocol,
                     left_transport: self.left_transport(),
@@ -4136,6 +4245,7 @@ impl<'a> HTTPClient<'a> {
             body_size,
             likely_len_of_rest: self.state.likely_len_of_rest(),
             certificate_info,
+            lookup_request: self.state.lookup_request.take(),
             can_stream,
             protocol: self.flags.protocol,
             left_transport: self.left_transport(),

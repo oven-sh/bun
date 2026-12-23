@@ -36,7 +36,7 @@ export const Request = b.class({
   types: [table.viewType("Request"), table.exactType("$Bindgen.Request")],
   lockedMembers: ["prototype"],
   construct: { args: { input: b.any, init: b.any }, ...js, passStructure: true, length: 0 },
-  internalFields: ["stream"],
+  internalFields: ["stream", "dispatcher"],
   proto: {
     arrayBuffer: body.arrayBuffer,
     blob: body.blob,

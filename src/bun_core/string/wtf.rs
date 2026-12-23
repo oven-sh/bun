@@ -47,8 +47,17 @@ impl WTFString {
         length: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u8>),
     ) -> Result<Self, AllocError> {
+        Ok(Self::try_latin1_if_filled(length, fill)?.expect("it is filled"))
+    }
+
+    /// `None` unless `fill` writes `length` characters.
+    #[inline]
+    pub fn try_latin1_if_filled(
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>),
+    ) -> Result<Option<Self>, AllocError> {
         if length == 0 {
-            return Ok(Self::empty());
+            return Ok(Some(Self::empty()));
         }
         // SAFETY: nothing else has the string, which has room for `length` characters. It is only returned if all are written.
         let (string, characters) = unsafe {
@@ -58,20 +67,28 @@ impl WTFString {
         };
         let mut characters = BorrowedBuf::from(characters);
         fill(characters.unfilled());
-        assert!(characters.len() == length);
-        Ok(string)
+        Ok((characters.len() == length).then_some(string))
     }
 
     /// As [`try_latin1_with`](Self::try_latin1_with).
     #[inline]
-    fn try_utf16_with(
+    pub fn try_utf16_with(
         length: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u16>),
     ) -> Result<Self, AllocError> {
+        Ok(Self::try_utf16_if_filled(length, fill)?.expect("it is filled"))
+    }
+
+    /// `None` unless `fill` writes `length` characters.
+    #[inline]
+    pub fn try_utf16_if_filled(
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u16>),
+    ) -> Result<Option<Self>, AllocError> {
         if length == 0 {
-            return Ok(Self::empty());
+            return Ok(Some(Self::empty()));
         }
-        // SAFETY: as in `try_latin1_with`.
+        // SAFETY: as in `try_latin1_if_filled`.
         let (string, characters) = unsafe {
             let string = WTFStringImpl__tryCreateUninitialized16(length).ok_or(AllocError)?;
             let start = string.m_ptr.utf16.cast_mut().cast::<MaybeUninit<u16>>();
@@ -79,8 +96,7 @@ impl WTFString {
         };
         let mut characters = BorrowedBuf::from(characters);
         fill(characters.unfilled());
-        assert!(characters.len() == length);
-        Ok(string)
+        Ok((characters.len() == length).then_some(string))
     }
 
     #[inline]
@@ -242,7 +258,7 @@ fn append_widened(to: BorrowedCursor<'_, u16>, latin1: &[u8]) {
 }
 
 #[inline]
-fn append_mapped<T: Copy, U: Copy>(
+pub fn append_mapped<T: Copy, U: Copy>(
     mut to: BorrowedCursor<'_, U>,
     from: &[T],
     map: impl Fn(T) -> U,

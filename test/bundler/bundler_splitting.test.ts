@@ -5083,7 +5083,8 @@ describe("bundler", () => {
     outdir: "/out",
     onAfterBundle(api) {
       expect(importedChunks(api, "page1.entry")).toEqual(["first+second", "bare leaf"]);
-      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1"]);
+      // A require() of page2 or page3 that the linker does not see can evaluate the chunk of leaf.js at any time.
+      expect(importedChunks(api, "lazy")).toEqual(["early+util+page1", "bare leaf"]);
       launchHashedEntry(api, "page1");
     },
     run: { file: "/out/page1.js", stdout: "leaf\nfirst\nsecond\nearly\n1 3\n3\nlazy 3" },
@@ -5167,15 +5168,16 @@ describe("bundler", () => {
   });
 
   // main.js and e.js import the chunk of p.js, which imports c.js and then l.js. Where c.js loads e.js, e.js runs
-  // with that chunk not yet at l.js. x.js and y.js only give c.js and l.js chunks of their own.
+  // with that chunk not yet at l.js. x.js and y.js only give c.js and l.js chunks of their own. The three user entry
+  // points await, so that no require() can load one of them while the chunks of another are being evaluated.
   const entryUnderSharedChunk = {
-    "/main.js": `import "./p0.js"; import { p } from "./p.js"; console.log("main", p());`,
+    "/main.js": `import "./p0.js"; import { p } from "./p.js"; console.log("main", p()); await 0;`,
     "/e.js": `import "./p0.js"; import { p } from "./p.js"; console.log("e sees", globalThis.L); globalThis.later = () => p();`,
     "/p0.js": `console.log("p0");`,
     "/p.js": `import { c } from "./c.js"; import { l } from "./l.js"; export const p = () => c + l;`,
     "/l.js": `globalThis.L = "set"; console.log("l"); export const l = 1;`,
-    "/x.js": `import { c } from "./c.js"; console.log(c);`,
-    "/y.js": `import { l } from "./l.js"; console.log(l);`,
+    "/x.js": `import { c } from "./c.js"; console.log(c); await 0;`,
+    "/y.js": `import { l } from "./l.js"; console.log(l); await 0;`,
   };
   const c = `console.log("c"); export const c = 1;`;
   type EntryUnderSharedChunk = Pick<BundlerTestInput, "files" | "runtimeFiles" | "banner" | "plugins"> & {
@@ -5247,6 +5249,12 @@ describe("bundler", () => {
     ComputedRequire: {
       files: { "/c.js": requiresEByName + c },
       entryPoints: ["/e.js"],
+      imports: { e: ["p0+p", "bare c", "bare l"] },
+    },
+    // Nor what loads d.js, a second user entry point. Bun evaluates its import() of e.js before the require() returns.
+    DynamicImportInsideComputedRequireOfUserEntryPoint: {
+      files: { "/c.js": `require(["./d", "js"].join(".")); ${c}`, "/d.js": `import("./e.js"); export {};` },
+      entryPoints: ["/d.js"],
       imports: { e: ["p0+p", "bare c", "bare l"] },
     },
     SplitRequireInCallback: {
@@ -5345,16 +5353,28 @@ describe("bundler", () => {
       files: { "/c.js": `require("./d.js"); ${importsE} ${c}`, "/d.js": `export {};` },
       imports: { e: ["p0+p"] },
     },
-    // No chunk here awaits, so c.js is in line for the package like any other importer.
+    // A file here awaits, so the chunk of c.js may be passed over while it waits for the package.
     ExternalImport: {
       files: { "/c.js": `import "pkg"; ${importsE} ${c}` },
       runtimeFiles: pkg("module", ""),
-      imports: { e: ["p0+p"] },
+      imports: { e: ["p0+p", "bare c"] },
     },
     ExternalRequire: {
       files: { "/c.js": `require("pkg"); ${importsE} ${c}` },
       runtimeFiles: pkg("commonjs", ""),
       imports: { e: ["p0+p"] },
+    },
+    // A user entry point that awaits cannot be require()d, so nothing evaluates its import() of e.js at once.
+    SecondUserEntryPointThatAwaits: {
+      files: { "/c.js": importsE + c, "/d.js": `await 0; import("./e.js");` },
+      entryPoints: ["/d.js"],
+      imports: { e: ["p0+p"] },
+    },
+    // One that does not await can be, while main.js is at its imports.
+    SecondUserEntryPoint: {
+      files: { "/c.js": importsE + c, "/d.js": `import("./e.js"); export {};` },
+      entryPoints: ["/d.js"],
+      imports: { e: ["p0+p", "bare c", "bare l"] },
     },
   })) {
     itBundlesEntryUnderSharedChunk(`After${name}`, {
@@ -5516,14 +5536,58 @@ describe("bundler", () => {
   // Node.js walks the imports of a chunk recursively, and its stack holds about 760 levels. A chunk stays imported
   // where it would be deeper than 250: target i keeps one bare import in 249, so the last of 1,000 keeps 4 and not
   // 999. Past that depth the number still grows with the square of the number of targets, 498 times slower.
+  // Not concurrent: the build of 1,000 files takes the time of the tests that run beside it. A debug build takes
+  // seconds for it, so there the chain only just passes the depth, and Node.js would load it with any list.
   test("splitting/RedundantBareImport/DeepChainOfTargets", async () => {
-    const count = 1000;
+    const [count, kept] = isDebug || isASAN ? [300, 51] : [1000, 1510];
     using dir = tempDir("splitting-deep-chain", chainOfTargets(count));
-    expect(await buildChain(String(dir), "node")).toBe(1510);
+    expect(await buildChain(String(dir), "node")).toBe(kept);
     const node = nodeExe();
     if (node) await loadsLast(String(dir), count, node);
-    // Its loader does not recurse. A debug build takes seconds to load 1,000 files.
-    if (!isDebug && !isASAN) await loadsLast(String(dir), count, bunExe());
+    await loadsLast(String(dir), count, bunExe());
+  });
+
+  // What one bare import would save is not worth a walk of the 300 imports of the chunk below it: page.js keeps
+  // its import of the chunk of setup.js, which the chunk of all.js would evaluate first.
+  test.concurrent("splitting/RedundantBareImport/KeptWhereTheWalkIsOutOfProportion", async () => {
+    const leaves = Array.from({ length: 300 }, (_, i) => i);
+    using dir = tempDir("splitting-walk-budget", {
+      "entry.js": `
+        export const page = () => import("./page.js");
+        export const others = [() => import("./uses-setup.js"), () => import("./uses-all.js")];
+        export const each = [${leaves.map(i => `() => import("./uses${i}.js")`).join(", ")}];
+      `,
+      "page.js": `import "./setup.js"; import { all } from "./all.js"; console.log(all);`,
+      "setup.js": `
+        ${leaves.map(i => `import { v${i} } from "./leaf${i}.js";`).join("\n")}
+        export const setup = ${leaves.map(i => `v${i}`).join(" + ")};
+        console.log("setup");
+      `,
+      "all.js": `import { setup } from "./setup.js"; export const all = setup;`,
+      "uses-setup.js": `import "./setup.js";`,
+      "uses-all.js": `import { all } from "./all.js"; console.log(all);`,
+      ...Object.fromEntries(
+        leaves.flatMap(i => [
+          [`leaf${i}.js`, `export const v${i} = ${i};`],
+          [`uses${i}.js`, `import { v${i} } from "./leaf${i}.js"; console.log(v${i});`],
+        ]),
+      ),
+      "run.js": `const { page } = await import("./out/entry.js"); await page();`,
+    });
+    const result = await Bun.build({
+      entrypoints: [join(String(dir), "entry.js")],
+      outdir: join(String(dir), "out"),
+      splitting: true,
+      target: "bun",
+    });
+    expect(result.logs).toEqual([]);
+    const texts = await Promise.all(result.outputs.map(output => output.text()));
+    expect(bareImportsIn(texts.filter(text => text.includes("console.log(all)")))).toBe(2);
+    expect(await run([bunExe(), "run.js"], String(dir), env)).toEqual({
+      stdout: "setup\n44850\n",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   // Which of two import()s that are pending together gets evaluated first is up to the loader: Node.js takes one
@@ -5656,22 +5720,23 @@ describe("bundler", () => {
   }
 
   // The chunk of y.js imports nothing from the chunk of z.js, so only the entry point's import runs z.js first.
+  const onlyTheEntryPointLoadsZ = {
+    "/main.js": `await import("./a.js"); await import("./b.js"); await import("./c.js");`,
+    "/a.js": `import { y } from "./y.js"; console.log(y > 2);`,
+    "/b.js": `import { y } from "./y.js"; console.log(y > 2);`,
+    "/c.js": `import "./z.js"; console.log("c");`,
+    "/y.js": `import "./z.js"; console.log("y"); export const y = Math.random();`,
+    "/z.js": `console.log("z");`,
+  };
   itBundled("splitting/RedundantBareImport/KeptWhereOnlyTheEntryPointLoadsIt", {
-    files: {
-      "/a.js": `import { y } from "./y.js"; console.log(y > 2);`,
-      "/b.js": `import { y } from "./y.js"; console.log(y > 2);`,
-      "/c.js": `import "./z.js"; console.log("c");`,
-      "/y.js": `import "./z.js"; console.log("y"); export const y = Math.random();`,
-      "/z.js": `console.log("z");`,
-    },
-    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    files: onlyTheEntryPointLoadsZ,
     splitting: true,
     target: "bun",
     outdir: "/out",
     onAfterBundle(api) {
       expect(importedChunks(api, "a")).toEqual(["bare z", "y"]);
     },
-    run: { file: "/out/a.js", stdout: "z\ny\nfalse" },
+    run: { file: "/out/main.js", stdout: "z\ny\nfalse\nfalse\nc" },
   });
 
   // `dropRedundantImportsForTesting: false` keeps every bare import. The files are the same where a browser loads
@@ -5689,17 +5754,7 @@ describe("bundler", () => {
           entrypoints: ["/server.js"],
           target: "bun",
         },
-        nothingRedundant: {
-          files: {
-            "/a.js": `import { y } from "./y.js"; console.log(y);`,
-            "/b.js": `import { y } from "./y.js"; console.log(y);`,
-            "/c.js": `import "./z.js";`,
-            "/y.js": `import "./z.js"; console.log("y"); export const y = 1;`,
-            "/z.js": `console.log("z");`,
-          },
-          entrypoints: ["/a.js", "/b.js", "/c.js"],
-          target: "bun",
-        },
+        nothingRedundant: { files: onlyTheEntryPointLoadsZ, entrypoints: ["/main.js"], target: "bun" },
         server: { files: pagesSharingLeaf, entrypoints: ["/main.js"], target: "bun" },
       };
     const changed: Record<string, boolean> = {};

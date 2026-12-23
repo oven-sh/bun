@@ -294,8 +294,6 @@ export interface BundlerTestInput {
   minChunkSize?: number;
   /** `false` skips chunk folding (`merge_small_chunks`). Internal to Bun's tests: api backend only. */
   foldChunks?: boolean;
-  /** `false` keeps every bare import of an entry point's chunk. Internal to Bun's tests: api backend only. */
-  dropRedundantImports?: boolean;
   reactCompiler?: boolean;
   reactFastRefresh?: boolean;
   reactCompilerOutputMode?: "client" | "ssr";
@@ -583,7 +581,6 @@ function expectBundled(
     cssTarget,
     minChunkSize,
     foldChunks,
-    dropRedundantImports,
     target,
     todo: notImplemented,
     treeShaking,
@@ -750,9 +747,6 @@ function expectBundled(
   if (ESBUILD && foldChunks !== undefined) {
     throw new UnsupportedOptionError("foldChunks not possible in esbuild backend");
   }
-  if (ESBUILD && dropRedundantImports !== undefined) {
-    throw new UnsupportedOptionError("dropRedundantImports not possible in esbuild backend");
-  }
   if (ESBUILD && splitRequire !== undefined) {
     throw new UnsupportedOptionError("splitRequire not possible in esbuild backend");
   }
@@ -908,9 +902,6 @@ function expectBundled(
       }
       if (foldChunks !== undefined) {
         throw new Error("foldChunks not possible in backend=CLI (API-only option)");
-      }
-      if (dropRedundantImports !== undefined) {
-        throw new Error("dropRedundantImports not possible in backend=CLI (API-only option)");
       }
       const cmd = (
         !ESBUILD
@@ -1350,7 +1341,6 @@ function expectBundled(
           lineLimit,
           minChunkSize,
           ...(foldChunks === undefined ? {} : { foldChunksForTesting: foldChunks }),
-          ...(dropRedundantImports === undefined ? {} : { dropRedundantImportsForTesting: dropRedundantImports }),
           target,
           reactCompiler,
           reactCompilerOutputMode,

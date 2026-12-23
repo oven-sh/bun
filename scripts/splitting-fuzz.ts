@@ -37,7 +37,8 @@ if (mode === "imports") {
     console.error("no bundle got shorter: does <bun> read dropRedundantImportsForTesting (--expose-internals gate)?");
     process.exit(1);
   }
-  process.exit(tally.differs ? 1 : 0);
+  // Every graph of this check builds and runs: one that does not has not been compared.
+  process.exit(tally.differs || tally.skipped ? 1 : 0);
 }
 const tally = { ok: 0, skipped: 0, worse: 0, folded: 0 };
 const parallel = 8;

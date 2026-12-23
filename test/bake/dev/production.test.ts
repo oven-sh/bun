@@ -499,6 +499,48 @@ export default function () {
     expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("()=>{if(first)second()}");
   });
 
+  // The loader of a production build takes one level of imports per turn, so the chunk with the shorter way down
+  // finishes first. page1 needs three chunks, one of which imports another. It finishes before page4 because its own
+  // chunk imports all three: a server chunk here keeps every import of the chunks that it needs.
+  test.concurrent("two pending import()s finish in the order of their chunks", async () => {
+    const fileSystemRouterTypes = [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
+    const page = `import { a } from "./first.ts"; import { b } from "./second.ts"; order.push("page" + a + b);`;
+    using dir = tempDir("bake-production-pending-imports", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes })} } };`,
+      "server.ts": `export const prerender = async meta => ({ files: { "/index.html": await meta.pageModule.default() } });`,
+      "routes/index.ts": `
+        export default async () => {
+          globalThis.order = [];
+          await Promise.all([import("../lib/page1.ts"), import("../lib/page4.ts")]);
+          globalThis.others = () => [import("../lib/page2.ts"), import("../lib/page3.ts"), import("../lib/page5.ts")];
+          return order.join(" ");
+        };
+      `,
+      "lib/page1.ts": page,
+      "lib/page2.ts": page,
+      "lib/page3.ts": `import { c } from "./leaf.ts"; order.push("page3:" + c);`,
+      "lib/page4.ts": `import { d } from "./other.ts"; order.push("page4:" + d);`,
+      "lib/page5.ts": `import { d } from "./other.ts"; order.push("page5:" + d);`,
+      "lib/first.ts": `order.push("first"); export const a = 1;`,
+      "lib/second.ts": `import { c } from "./leaf.ts"; order.push("second"); export const b = c + 1;`,
+      "lib/leaf.ts": `order.push("leaf"); export const c = 2;`,
+      "lib/other.ts": `order.push("other"); export const d = 4;`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe(
+      "leaf first second page13 other page4:4",
+    );
+  });
+
   // A production build has no client references without a separate SSR graph.
   // The build used to abort instead of reporting the file: in the parser when it
   // wraps an exported value, and in the linker when it has nothing to wrap.

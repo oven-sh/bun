@@ -345,7 +345,9 @@ export async function checkGraph(bun: string, seed: number): Promise<GraphResult
 }
 
 /**
- * "differs": the bundle without the redundant bare imports does not print what the bundle with all of them prints.
+ * "differs": the bundle without the redundant bare imports does not print what the bundle with all of them prints, or
+ * only it fails to build or to run. "skipped": the graph could not be judged, because the bundle with every import
+ * fails by itself (`problems` says how).
  * `dropped`: the bare imports left out, in the unfolded and the folded bundle together. With none there is nothing to
  * compare, and the bundles are not run.
  */
@@ -376,33 +378,42 @@ export async function checkRedundantImports(
     ...graph.files,
     "package.json": `{ "type": "module" }`,
     "build.ts": `
+      const drop = process.argv[2] === "short";
       for (const fold of [false, true]) {
-        for (const drop of [false, true]) {
-          const outdir = (fold ? "folded" : "unfolded") + (drop ? "-short" : "-full");
-          const result = await Bun.build({
-            entrypoints: ${JSON.stringify(graph.entries)}.map(entry => import.meta.dir + "/" + entry),
-            outdir: import.meta.dir + "/" + outdir,
-            splitting: true,
-            target: "${target}",
-            format: "esm",
-            foldChunksForTesting: fold,
-            // Also folds the chunks that run nothing into a chunk that more entry points load.
-            minChunkSize: fold ? 100_000 : 0,
-            dropRedundantImportsForTesting: drop,
-          });
-          if (!result.success) throw new Error(outdir + ": " + result.logs.join("\\n"));
-        }
+        const outdir = (fold ? "folded" : "unfolded") + (drop ? "-short" : "-full");
+        const result = await Bun.build({
+          entrypoints: ${JSON.stringify(graph.entries)}.map(entry => import.meta.dir + "/" + entry),
+          outdir: import.meta.dir + "/" + outdir,
+          splitting: true,
+          target: "${target}",
+          format: "esm",
+          foldChunksForTesting: fold,
+          // Also folds the chunks that run nothing into a chunk that more entry points load.
+          minChunkSize: fold ? 100_000 : 0,
+          dropRedundantImportsForTesting: drop,
+        });
+        if (!result.success) throw new Error(outdir + ": " + result.logs.join("\\n"));
       }
     `,
   });
   const cwd = String(dir);
-  const build = await run([bun, "build.ts"], cwd, env);
-  if (build.exitCode !== 0) {
-    return { seed, status: "skipped", dropped: 0, problems: ["the build failed: " + build.stderr.slice(0, 400)] };
+  // Each in a process of its own: one that stops says which of the two builds stopped it.
+  const [fullBuild, shortBuild] = await Promise.all([
+    run([bun, "build.ts", "full"], cwd, env),
+    run([bun, "build.ts", "short"], cwd, env),
+  ]);
+  if (fullBuild.exitCode !== 0) {
+    const problem = "the build with every import failed: " + fullBuild.stderr.slice(0, 400);
+    return { seed, status: "skipped", dropped: 0, problems: [problem] };
+  }
+  if (shortBuild.exitCode !== 0) {
+    const problem = "only the build without the redundant imports failed: " + shortBuild.stderr.slice(0, 400);
+    return { seed, status: "differs", dropped: 0, problems: [problem] };
   }
 
   const runtime = (target === "node" && nodeExe()) || bun;
   const problems: string[] = [];
+  const skipped: string[] = [];
   let dropped = 0;
   await Promise.all(
     ["unfolded", "folded"].map(async folding => {
@@ -416,7 +427,11 @@ export async function checkRedundantImports(
           run([runtime, join(full, js)], cwd, env),
           run([runtime, join(short, js)], cwd, env),
         ]);
-        if (all.stdout !== fewer.stdout || all.exitCode !== fewer.exitCode) {
+        if (all.exitCode !== 0) {
+          skipped.push(`${folding} ${entry}: the bundle with every import failed: ` + all.stderr.slice(0, 400));
+        } else if (fewer.exitCode !== 0) {
+          problems.push(`${folding} ${entry}: only the bundle without them failed: ` + fewer.stderr.slice(0, 400));
+        } else if (all.stdout !== fewer.stdout) {
           const [was, is] = [all.stdout.split("\n"), fewer.stdout.split("\n")];
           const line = was.findIndex((text, index) => text !== is[index]);
           problems.push(`${folding} ${entry}, line ${line + 1}: ${was[line]} with every import, ${is[line]} without`);
@@ -424,5 +439,6 @@ export async function checkRedundantImports(
       }
     }),
   );
-  return { seed, status: problems.length ? "differs" : "ok", dropped, problems };
+  const status = problems.length ? "differs" : skipped.length ? "skipped" : "ok";
+  return { seed, status, dropped, problems: problems.length ? problems : skipped };
 }

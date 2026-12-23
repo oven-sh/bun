@@ -16,6 +16,7 @@ pub(crate) use bun_lint::ast::comments::Comment;
 use bun_lint::ast::{File, Node};
 use bun_lint::language::PrettierParser;
 use bun_lint::span::Span;
+use bun_sema::resolve::ScriptKind;
 use std::cell::Cell;
 
 /// Checks on a comment's text that only the formatter needs.
@@ -278,11 +279,13 @@ impl FileComments {
 
 pub(crate) static NO_COMMENTS: FileComments = FileComments::EMPTY;
 
-/// True if the parentheses after `/** @type {T} */` stay in the tree. These parsers have no `ParenthesizedExpression`,
-/// or `postprocess` removes all of them.
+/// True if the parentheses after `/** @type {T} */` stay in the tree. Some of Prettier's parsers drop them in
+/// JavaScript too, which removes the cast.
 pub(crate) fn keeps_type_casts(file: &File<'_>, flavor: Flavor) -> bool {
-    use PrettierParser::{Espree, Flow, OxcTs, TypeScript};
-    flavor.is_oxfmt() || !matches!(file.prettier_parser(), Espree | Flow | OxcTs | TypeScript)
+    use PrettierParser::{OxcTs, TypeScript};
+    flavor.is_oxfmt()
+        || !matches!(file.prettier_parser(), OxcTs | TypeScript)
+        || ScriptKind::from_file_name(file.path()).is_some_and(ScriptKind::is_javascript)
 }
 
 /// Returns the sorted offsets of every `(` that directly follows a type cast comment. If such a `(` wraps an

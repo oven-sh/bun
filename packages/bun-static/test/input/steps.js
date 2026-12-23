@@ -1,7 +1,7 @@
 // Each argument is a step. Descriptor 3 is the other end of stdin, so that input comes at a known moment.
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, readFileSync, readSync, writeSync } from "node:fs";
+import { closeSync, readdirSync, readFileSync, readSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { finished, Readable } from "node:stream";
 import { isatty } from "node:tty";
@@ -74,6 +74,20 @@ const steps = {
     return continued.then(() => clearTimeout(timer));
   },
   deafen: () => process.stdin.setRawMode(false).off("data", onKeys).unref(),
+  /** Nothing but a read keeps the process alive until then. */
+  feedLater: () => setTimeout(steps.feed, 50).unref(),
+  timeout: () => Bun.sleep(20),
+  async drop() {
+    const count = () => readdirSync("/proc/self/fd").length;
+    const most = count() + 50;
+    for (let n = 0; n < 200; n++)
+      Bun.file(n % 2 ? "/dev/stdin" : 0)
+        .stream()
+        .getReader()
+        .releaseLock();
+    for (let n = 0; n < 100 && count() > most; n++) (Bun.gc(true), await Bun.sleep(5));
+    log(count() <= most);
+  },
   task: () => Bun.file("/").stat(),
   readSync: () => log(readSync(0, Buffer.alloc(100))),
   engine: () => inEngine(""),

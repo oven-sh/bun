@@ -32,7 +32,8 @@ export const patches: Area["patches"] = {
   "internal/fixed_queue": [[/\$newArrayWithSize/g, "new Array"]],
   "internal/streams/native-readable": [
     [/\$newCppFunction\([^)]*\)/, `require("./adapters").transferToNativeReadable`],
-    [/\$putByIdDirectPrivate\(.*/, `require("./interfaces").hide(stream, "$$bunNativePtr", bunNativePtr);`],
+    [/\$putByIdDirectPrivate\(.*/, `require("./adapters").handles.set(stream, bunNativePtr);`],
+    [/(\w+)\.\$bunNativePtr/g, `require("./adapters").handles.get($1)`],
   ],
   "internal/webstreams_adapters": [
     [`require("internal/primordials")`, `require("./adapters")`],

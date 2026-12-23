@@ -283,8 +283,6 @@ std::string_view nameOf(unsigned number);
 void describe();
 
 namespace Input {
-// Takes the epoll descriptor of the engine's loop.
-void shareReservations(int);
 // As "claimInput" and "lendInput" in runtime/open/system.js.
 JSC::JSValue claim(JSC::JSGlobalObject*);
 JSC::JSValue lend(JSC::JSGlobalObject*, JSC::JSValue getStream);

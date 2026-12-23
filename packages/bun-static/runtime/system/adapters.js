@@ -7,6 +7,8 @@ module.exports = {
     const source = $readableStateOf?.(stream);
     if (source?.feed?.needsReader?.()) return (source.markConsumed(), source.takeFeed().useReader(source).reader);
   },
+  /** The FileReader of each native Readable. */
+  handles: new WeakMap(),
   /** Undefined unless the engine has the stream and its FileReader. */
   readableInEngine(stream, options) {
     if ($readableStateOf?.(stream) || !$prelude.engine("handleOfStream", stream)?.setFlowing) return;

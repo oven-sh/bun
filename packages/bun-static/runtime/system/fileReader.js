@@ -12,17 +12,19 @@ const [NOT_STARTED, FLOWING, PAUSED] = [0, 1, 2];
 /** The upper bits of a mode. */
 const [S_IFIFO, S_IFDIR, S_IFSOCK] = [1, 4, 12];
 /** What a read gives instead of bytes. */
-const [END, EPERM, EAGAIN, EEXIST, EISDIR] = [0, -1, -11, -17, -21];
+const [END, EPERM, EAGAIN, EISDIR] = [0, -1, -11, -21];
 const [HIGH_WATER_MARK, USUAL_PIPE, SCRATCH, SHORT_READ] = [2 ** 14, 2 ** 16, 2 ** 18, 2 ** 12];
 /** For reads that are short, or whose size is not known. */
 let scratch;
+/** Since one has let the loop have a turn. */
+let pullsOfFiles = 0;
+/** The readers of stdin that wait for an event. Bun.file(0) makes more than one. */
+const rivals = [];
+const isStandardTarget = target => typeof target === "number" && target < 3;
 const failure = (errno, syscall, fd) => require("./errors").systemError(errno, syscall, undefined, undefined, fd);
 
-const READS_PER_TURN = 32;
-/**
- * A turn of the loop has so many reads, and then the bytes that are queued by then.
- * Bun only has that for a socket. With a pipe it takes a pause of the writer, which a reader of another speed might never see.
- */
+const READS_PER_TURN = 4;
+/** A turn of the loop has so many reads, and then the bytes that are queued by then. */
 class TurnBudget {
   #turn;
   #reads = 0;
@@ -42,9 +44,6 @@ class TurnBudget {
 class FileReader {
   #feed;
   #fd = -1;
-  /** The standard descriptor that Bun would read in place of that copy, or -1. */
-  #standard = -1;
-  #hasReserved = false;
   #type = FILE;
   #isTerminal = false;
   #guard;
@@ -64,7 +63,14 @@ class FileReader {
   #isArmed = false;
   #lateRound = 0;
   #isHeld = true;
+  /** The release of a lock has let go of the process, and not process.stdin. */
+  #isReleased = false;
+  /** Whether a read of its stream waits. Otherwise it only reads ahead. */
+  #isAwaited = false;
+  #isRival = false;
   #wasShort = true;
+  /** While it delivers all that there was. A stream pulls again at once, and need not ask the kernel. */
+  #isDrained = false;
   #hasFailed = false;
   isDone = false;
   /** That of a read, until a pull gets it. */
@@ -84,7 +90,7 @@ class FileReader {
 
   start() {
     const { target } = this.#feed;
-    const isStandard = typeof target === "number" && target < 3;
+    const isStandard = isStandardTarget(target);
     const fd = (this.#fd = isStandard ? $sys.openInput(target) : this.#feed.takeDescriptor());
     if (fd !== target) this.#guard = guardOf(fd);
     this.#watch = new Watch(fd, events => this.#onEvent(events)).hold(this.#isHeld);
@@ -93,11 +99,11 @@ class FileReader {
     if (errno || kind === S_IFDIR) throw (this.#close(), failure(errno || EISDIR, "fstat", errno ? fd : undefined));
     this.#isTerminal = isStandard && $sys.streamKind(fd) === TERMINAL;
     const isNonblocking = (this.#isTerminal || !isStandard) && $sys.isNonblocking(fd);
-    if (isStandard && !isNonblocking) this.#standard = target;
     if (kind === S_IFSOCK) this.#type = SOCKET;
     else if (kind === S_IFIFO || this.#isTerminal || (isNonblocking && this.#canBePolled()))
       this.#type = isNonblocking ? NONBLOCKING_PIPE : PIPE;
     this.#size = size;
+    if (this.#type === FILE && !size) this.#chunkSize = USUAL_PIPE;
     [this.#at, this.#toSkip, this.#limit] = this.#feed.extent(this.#type === FILE);
     this.#flow = FLOWING;
     if (this.#limit) this.#arm();
@@ -111,12 +117,30 @@ class FileReader {
     const size = (this.#view = view)?.length ?? this.#chunkSize;
     if (this.#isTerminal) $prelude.askForKeys();
     let bytes = this.drain();
-    if (!bytes && !this.isDone && !this.#isArmed && this.#flow !== PAUSED) bytes = this.#readForPull(size);
+    if (!bytes && !this.isDone && !this.#isArmed && this.#flow !== PAUSED) {
+      if (this.#type === FILE && ++pullsOfFiles > READS_PER_TURN) return this.#pullLater(view, closer);
+      this.#isDrained && !view ? this.#arm() : (bytes = this.#readForPull(size));
+      this.#isDrained = false;
+    }
     if (bytes) return ((closer[0] = this.isDone && !this.#error), this.#fitted(bytes));
     if (!this.isDone) return (this.#pending = new Deferred()).promise;
     const error = this.#error;
     if (!error) return false;
     throw ((this.#error = undefined), error);
+  }
+  /** A file never makes it wait, and may be endless. Timers and other input get their turn in between. */
+  #pullLater(view, closer) {
+    const pending = (this.#pending = new Deferred());
+    pullsOfFiles = 0;
+    $prelude.soon(() => {
+      if (this.#pending !== pending || this.isDone || this.#flow === PAUSED) return;
+      try {
+        this.#takePending().resolve(this.pull(view, closer));
+      } catch (error) {
+        pending.reject(error);
+      }
+    });
+    return pending.promise;
   }
   #fitted(bytes) {
     return bytes.length <= this.#view?.length ? (this.#view.set(bytes), bytes.length) : bytes;
@@ -128,6 +152,19 @@ class FileReader {
     return this.#buffered.length > 1 ? joinOwned(this.#buffered.splice(0)) : this.#buffered.pop();
   }
   updateRef(isHeld) {
+    this.#isReleased = false;
+    this.#hold(isHeld);
+  }
+  noteRelease() {
+    this.#isReleased ||= this.#isHeld;
+    this.#hold(false);
+  }
+  /** After a release, the process only stays while a read waits. */
+  noteReads(isWaiting) {
+    this.#isAwaited = isWaiting;
+    if (this.#isReleased) this.#hold(isWaiting);
+  }
+  #hold(isHeld) {
     this.#isHeld = isHeld;
     this.#successor ? this.#successor.updateRef(isHeld) : this.#watch?.hold(isHeld);
   }
@@ -150,9 +187,8 @@ class FileReader {
     this.#end();
   }
 
-  /** A file of the engine's, with what has yet to be read. Its reader may wait from now on. */
+  /** A file of the engine's, with what has yet to be read. */
   realRest() {
-    this.#release();
     const { target } = this.#feed;
     const file = $inEngine("Bun.file")(this.#isTerminal || target === 0 ? target : this.#fd);
     return this.#limit < Infinity ? file.slice(this.#at, this.#at + this.#limit) : file.slice(this.#at);
@@ -172,18 +208,14 @@ class FileReader {
   }
   #arm() {
     if (this.#isPaused || this.#type === FILE) return;
-    const isFree = this.#standard < 0 || (this.#hasReserved ||= $sys.reserveInput(this.#standard));
-    const errno = isFree ? this.#watch.want(READABLE) : EEXIST;
+    const errno = this.#watch.want(READABLE);
     if (errno) return this.#fail(errno, "epoll_ctl");
     this.#isArmed = true;
+    if (!this.#isRival && this.#feed.target === 0) ((this.#isRival = true), rivals.push(this));
     $prelude.awaitNextPoll();
   }
-  #release() {
-    if (this.#hasReserved) $sys.releaseInput(this.#standard);
-    this.#hasReserved = false;
-  }
   #disarm() {
-    this.#release();
+    if (this.#isRival) ((this.#isRival = false), rivals.splice(rivals.indexOf(this), 1));
     [this.#isArmed, this.#lateRound] = [false, 0];
     this.#watch?.want(0);
   }
@@ -203,15 +235,25 @@ class FileReader {
     if (!this.#bufferedSize) this.onClose = void this.onClose?.();
   }
   #fail(errno, syscall = this.#type === FILE ? "pread" : this.#type === SOCKET ? "recv" : "read") {
-    const fd = this.#standard < 0 ? this.#fd : this.#standard;
+    const { target } = this.#feed;
+    const fd = isStandardTarget(target) && this.#type === PIPE ? target : this.#fd;
     const error = failure(errno, syscall, syscall === "read" ? fd : undefined);
     this.#close();
     this.#pending ? this.#takePending().reject(error) : (this.#error = error);
   }
 
+  #isAsked() {
+    return this.#view ? !!this.#pending : this.#isAwaited;
+  }
+  /** Reading ahead must not take input that another stream has been asked for. */
+  #givesWay() {
+    if (rivals.length <= +this.#isRival || this.#feed.target !== 0) return false;
+    return !this.#isAsked() && rivals.some(other => other.#isAsked());
+  }
   /** Bytes, or else END or an errno. */
   #readOnce(most, isReady) {
     if (!this.#limit) return END;
+    if (this.#givesWay()) return EAGAIN;
     const [fd, isFile] = [this.#fd, this.#type === FILE];
     // A read of a pipe may block, and one of a terminal stops a job in the background.
     if (!isFile && !isReady && !$sys.inputEvents(fd)) return EAGAIN;
@@ -234,7 +276,7 @@ class FileReader {
   }
   /** How much there is to read, or less than zero. Devices do not tell, nor do the files of the kernel and those that grow. */
   #queued(isReady) {
-    if (this.#type === FILE) return this.#size - this.#at;
+    if (this.#type === FILE) return this.#size || this.#wasShort ? this.#size - this.#at : Infinity;
     // A copy of a few bytes costs less than the question.
     return isReady && this.#wasShort ? -1 : $sys.queuedInput(this.#fd);
   }
@@ -280,9 +322,12 @@ class FileReader {
       // A pull that the last chunk causes has to find it done.
       if (reason === END) this.#close();
       bytes &&= this.#withoutSkipped(bytes);
-      const goesOn = !bytes || this.#deliver(bytes, isInEvent);
-      if (reason !== undefined) return this.#stop(reason);
       const hasHungUp = events & (HUNG_UP | FAILED);
+      const isAllOfPipe = isPipe && !this.#isTerminal && !hasHungUp && bytes?.length < SCRATCH;
+      this.#isDrained = reason === EAGAIN || isAllOfPipe;
+      const goesOn = !bytes || this.#deliver(bytes, isInEvent);
+      this.#isDrained = false;
+      if (reason !== undefined) return this.#stop(reason);
       if (this.isDone || !(goesOn || hasHungUp)) return;
       // A pipe has one read for each event, until its writer has gone.
       if (isPipe && !(hasHungUp && (events = $sys.inputEvents(this.#fd)))) return this.#arm();

@@ -9,6 +9,7 @@ function streamOfInput() {
   if ((stream ??= $prelude.lendInput(streamOfInput))) return stream;
   const source = part.source();
   (feed = source.feed).useReader(source);
+  source.fileStream.readsWhileUnlocked = true;
   return (stream = require("./readable").streamOf(source));
 }
 /** Its "$bunNativePtr". */

@@ -72,7 +72,7 @@ describe.skipIf(!hasTier)("stdin", () => {
   beforeAll(async () => {
     libc = openLibrary();
     directory = tempDir("bun-static-input", { short: "one\ntwo\n", steps: {}, long: {} });
-    writeFileSync(join(`${directory}`, "numbers"), Array.from({ length: 300_000 }, (_, n) => n).join("\n"));
+    writeFileSync(join(`${directory}`, "numbers"), Array.from({ length: 1_000_000 }, (_, n) => n).join("\n"));
     const build = (name: string) => buildInParts(sourceOf(name), join(`${directory}`, name), "--check");
     await Promise.all(["steps", "long"].map(build));
   });
@@ -112,16 +112,50 @@ describe.skipIf(!hasTier)("stdin", () => {
       "lines resume feed wait end",
     ),
   );
-  test.concurrent("the loop does not wait for it twice", () =>
-    compare(
-      ["pipe", "socket"],
-      "listen other wait feed wait end",
-      "other errors listen wait feed wait end",
-      "listen cross other wait feed wait end",
-      "other engineRead wait feed wait end",
-      "cross other errors listen wait feed wait end",
-    ),
+  async function expectOutput(kind: Kind, line: string, stdout: RegExp) {
+    for (const steps of [line, `engine ${line}`]) {
+      const result = await resultOf([programOf("steps"), ...steps.split(" ")], kind);
+      expect({ steps, ...result }).toMatchObject({
+        steps,
+        stdout: expect.stringMatching(stdout),
+        stderr: "",
+        exitCode: 0,
+      });
+    }
+  }
+  test.concurrent("one of two streams gets each chunk", async () => {
+    for (const readers of ["listen other", "listen cross other", "cross other listen"])
+      await expectOutput(
+        "pipe",
+        `${readers} wait feed wait end`,
+        /^(true\n|false\n)?\w+ "line 1\\n"\n(end\n|other \n){2}$/,
+      );
+  });
+  test.concurrent("reading ahead takes nothing from another stream", async () => {
+    for (const readers of ["ref other", "other ref"])
+      await expectOutput("pipe", `${readers} wait feed wait end`, /^Uint8Array "line 1\\n"\nother \n$/);
+  });
+  test.concurrent("the process waits for the read of a later reader", async () => {
+    await expectOutput("pipe", "feed line wait line feedLater", /^line line 1\nline line 2\n$/);
+    for (const steps of ["read", "lock cross read", "read cross"])
+      await expectOutput("pipe", `lock release ${steps} feedLater`, /read "line 1\\n"\n$/);
+  });
+  test.concurrent("a stream that is dropped takes no input and keeps no descriptor", () =>
+    expectOutput("pipe", "feed drop line", /^true\nline line 1\n$/),
   );
+  test.concurrent("timers run while an endless device is read", async () => {
+    for (const steps of [
+      "resume timeout pause",
+      "engine resume timeout pause",
+      "resume timeout pause timeout resume timeout destroy",
+    ]) {
+      const result = await run(
+        ["sh", "-c", `timeout 30 "$0" ${steps} < /dev/zero`, programOf("steps")],
+        `${directory}`,
+      );
+      expect({ steps, ...result }).toEqual({ steps, stdout: "", stderr: "", exitCode: 0 });
+    }
+  });
   test.concurrent("the next reader gets what has been read ahead", () =>
     compare(
       STREAMS,
@@ -157,7 +191,17 @@ describe.skipIf(!hasTier)("stdin", () => {
     ),
   );
   test.concurrent("it does not keep the process alive once it is let go", () =>
-    compare(STREAMS, "lock release", "lock release pause read", "line feed wait", "feed first unref", "write unref"),
+    compare(
+      STREAMS,
+      "lock release",
+      "lock release lock",
+      "lock release read pause",
+      "lock release unref read",
+      "unref lock release read",
+      "line feed wait",
+      "feed first unref",
+      "write unref",
+    ),
   );
   test.concurrent.each(["edit", "editSync", "suspend"])("a raw terminal is lent and taken back: %s", lend =>
     compare(

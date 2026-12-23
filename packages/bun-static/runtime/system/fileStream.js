@@ -12,6 +12,8 @@ class FileStream {
   #closer = [false];
   /** The promise of a pull, until its chunk has been enqueued. */
   #awaited;
+  /** Only that of Bun.stdin does. Another may have been dropped, and cannot be collected while it waits for input. */
+  readsWhileUnlocked = false;
   constructor(source, feed) {
     [this.#source, this.reader] = [source, new FileReader(feed)];
   }
@@ -24,8 +26,14 @@ class FileStream {
     source.onCancel.statusOfFile = () => reader.statusOfFile();
     source.onLock = () => reader.setFlowing(true);
     // A mirror locks it for each read.
-    source.onRelease = () => source.mirror || reader.updateRef(false);
+    source.onRelease = () =>
+      source.mirror || (reader.noteRelease(), this.readsWhileUnlocked || reader.setFlowing(false));
+    const { read } = source;
+    source.read = request => (reader.noteReads(true), read.call(source, request), this.#noteReads());
     source.start();
+  }
+  #noteReads() {
+    this.reader.noteReads(this.#source.lock?.requests.length > 0);
   }
   #close = () => this.#source.close();
   #fail = error => this.#source.fail(error);
@@ -33,7 +41,7 @@ class FileStream {
     let result;
     try {
       const drained = this.reader.drain();
-      if (drained) return (this.#source.enqueue(drained), DONE);
+      if (drained) return (this.#source.enqueue(drained), this.#noteReads(), DONE);
       result = this.reader.pull(undefined, this.#closer);
     } catch (error) {
       return Promise.reject(error);
@@ -46,7 +54,7 @@ class FileStream {
   };
   #take(chunk) {
     if (!chunk) return later(this.#close);
-    this.#source.enqueue(chunk);
+    (this.#source.enqueue(chunk), this.#noteReads());
     if (this.#closer[0]) later(this.#close);
   }
 
@@ -77,14 +85,16 @@ class FileStream {
   /** Until its lock is released, the source passes all on to that reader of the engine's. */
   #serveLock(real, realReader) {
     const source = this.#source;
-    let lastRead = DONE;
+    let [lastRead, waiting] = [DONE, 0];
+    const count = difference => this.reader.noteReads((waiting += difference) > 0);
     const fail = error => source.lock && source.fail(error);
     source.read = request => {
       source.isDisturbed = true;
+      count(1);
       react(
         (lastRead = promiseOf(realReader.read())),
-        ({ value, done }) => (done && source.finish(), request.resolve({ value, done })),
-        error => (fail(error), request.reject(error)),
+        ({ value, done }) => (count(-1), done && source.finish(), request.resolve({ value, done })),
+        error => (count(-1), fail(error), request.reject(error)),
       );
     };
     source.onCancel = reason => promiseOf(realReader.cancel(reason));
